@@ -176,7 +176,6 @@ using TexturePixels = std::variant<Rgba8Pixels, Ktx2Pixels>;
 
 // Uploads the pixels, generates the mip chain of a mipmapped RGBA8 image, and binds the sampler at `sampler_slot`.
 TextureEntry CreateTextureEntry(const mtl::Context &, TextureUploadBatch &, mtl::BindlessSet &, uint32_t sampler_slot, const TexturePixels &, TextureParams, float max_anisotropy);
-uint32_t AllocateSamplerSlot(mtl::BindlessSet &);
 std::pair<uint32_t, uint32_t> AllocateIblCubeSlots(mtl::BindlessSet &); // {diffuse, specular}
 
 // Synchronous mip-0 readback in the image's native RGBA8/BGRA8 order.

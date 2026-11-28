@@ -245,7 +245,6 @@ TextureEntry CreateTextureEntry(
     return {.Image = std::move(image), .Sampler = std::move(sampler), .SamplerSlot = sampler_slot, .Params = std::move(params)};
 }
 
-uint32_t AllocateSamplerSlot(mtl::BindlessSet &slots) { return slots.Allocate(SlotType::Sampler); }
 std::pair<uint32_t, uint32_t> AllocateIblCubeSlots(mtl::BindlessSet &slots) {
     return {slots.Allocate(SlotType::CubeSampler), slots.Allocate(SlotType::CubeSampler)};
 }
@@ -556,7 +555,7 @@ state::Entity TextureAt(const state::Registry &r, uint32_t sampler_slot) {
     return state::Null;
 }
 state::Entity AddTexture(state::Registry &r, uint32_t source_image, uint32_t source_texture, TextureParams params) {
-    const auto slot = AllocateSamplerSlot(r.Resources.get<mtl::BindlessSet>());
+    const auto slot = r.Resources.get<mtl::BindlessSet>().AllocateRecordedSampler();
     r.Resources.get<TextureStore>().PendingUploads.emplace_back(PendingTextureUpload{.SamplerSlot = slot, .ImageIndex = source_image, .Params = params});
     const auto e = r.create();
     r.emplace<MaterializedTexture>(e, slot, source_image, source_texture, std::move(params));
@@ -579,8 +578,8 @@ void ReleaseUnlistedTextures(state::Registry &r, std::span<const MaterializedTex
     auto &textures = r.Resources.get<TextureStore>();
     const auto unlisted = [&](const TextureEntry &t) {
         return std::ranges::none_of(manifest, [&](const MaterializedTexture &item) {
-                   return item.SamplerSlot == t.SamplerSlot && item.SourceImageIndex == t.SourceImageIndex && item.Params == t.Params;
-               });
+            return item.SamplerSlot == t.SamplerSlot && item.SourceImageIndex == t.SourceImageIndex && item.Params == t.Params;
+        });
     };
     for (const auto &t : textures.Textures) {
         if (unlisted(t)) ReleaseTextureSlots(slots, std::span{&t, 1u});

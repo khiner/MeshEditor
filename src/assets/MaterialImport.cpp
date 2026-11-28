@@ -59,7 +59,7 @@ std::expected<std::vector<uint32_t>, std::string> ImportObjPlyMaterials(state::R
 
         const auto &loaded = loaded_textures.at(texture_path);
         const auto &decoded = loaded.Image;
-        const auto sampler_slot = AllocateSamplerSlot(slots);
+        const auto sampler_slot = slots.AllocateRecordedSampler();
         auto texture = CreateTextureEntry(
             ctx, obj_batch, slots, sampler_slot, Rgba8Pixels{decoded.Pixels, decoded.Width, decoded.Height},
             TextureParams{
@@ -95,13 +95,14 @@ std::expected<std::vector<uint32_t>, std::string> ImportObjPlyMaterials(state::R
         const auto base_color_texture = resolve_texture_slot(source.BaseColorTexturePath, TextureColorSpace::Srgb);
         const auto normal_texture = resolve_texture_slot(source.NormalTexturePath, TextureColorSpace::Linear);
         const auto entity = AddMaterial(r, PBRMaterial{
-            .BaseColorFactor = source.BaseColorFactor,
-            .BaseColorTexture = {.Slot = base_color_texture},
-            .MetallicFactor = std::clamp(source.MetallicFactor, 0.f, 1.f),
-            .RoughnessFactor = std::clamp(source.RoughnessFactor, 0.f, 1.f),
-            .NormalTexture = {.Slot = normal_texture},
-            .AlphaMode = (source.BaseColorFactor.w < 1.f || source.HasAlphaTexture) ? MaterialAlphaMode::Blend : MaterialAlphaMode::Opaque,
-        }, material_name);
+                                               .BaseColorFactor = source.BaseColorFactor,
+                                               .BaseColorTexture = {.Slot = base_color_texture},
+                                               .MetallicFactor = std::clamp(source.MetallicFactor, 0.f, 1.f),
+                                               .RoughnessFactor = std::clamp(source.RoughnessFactor, 0.f, 1.f),
+                                               .NormalTexture = {.Slot = normal_texture},
+                                               .AlphaMode = (source.BaseColorFactor.w < 1.f || source.HasAlphaTexture) ? MaterialAlphaMode::Blend : MaterialAlphaMode::Opaque,
+                                           },
+                                        material_name);
         scene_material_indices[material_index] = r.get<const Material>(entity).Index;
         gltf::MaterialSourceMeta meta;
         if (base_color_texture != InvalidSlot) meta.TextureSlots[MTS_BaseColor] = source_texture_indices.at(base_color_texture);

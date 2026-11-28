@@ -176,7 +176,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         for (const auto [_, t] : r.view<const MaterializedTexture>().each()) {
             // A renamed texture node renames its GPU texture.
             if (const auto entry = std::ranges::find(textures.Textures, t.SamplerSlot, &TextureEntry::SamplerSlot); entry != textures.Textures.end()) entry->Params.Name = t.Params.Name;
-            if (!slots.Reserve(SlotType::Sampler, t.SamplerSlot)) continue;
+            if (!slots.ReserveRecordedSampler(t.SamplerSlot)) continue;
             textures.PendingUploads.emplace_back(PendingTextureUpload{.SamplerSlot = t.SamplerSlot, .ImageIndex = t.SourceImageIndex, .Params = t.Params});
         }
     }

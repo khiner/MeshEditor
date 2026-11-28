@@ -186,6 +186,17 @@ void ExtrudedClosedRegionVisibility(Fixture &f) {
     f.Do(action::view::SetInteractionMode{InteractionMode::Object});
 }
 
+// A reopened document creates each of its viewports, whose targets take sampler slots, before its textures take theirs again.
+void TexturesReopenWithTwoViewports(Fixture &f) {
+    auto &r = f.R;
+    f.Do(action::io::LoadGltf{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/BoxTextured/glTF/BoxTextured.gltf"});
+    f.Do(action::view::AddViewport{});
+    const auto viewport = FirstViewport(r);
+    f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
+    r.patch<ViewCameraState>(viewport, [](auto &v) { v.Active = ViewCamera{vec3{1, 1, 1.5f}, vec3{}, v.Active.Data}; });
+    f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::MaterialPreview});
+}
+
 // Drawing and object/face picking agree on visibility across viewport and material culling policies.
 void ViewportBackfacePolicy(Fixture &f) {
     auto &r = f.R;
@@ -447,6 +458,7 @@ void TestProject() {
         Scenario(f, other, "unkeyed animated pose", UnkeyedPoseAuthoring);
         Scenario(f, other, "extruded closed region visibility", ExtrudedClosedRegionVisibility);
         Scenario(f, other, "viewport backface policy", ViewportBackfacePolicy);
+        Scenario(f, other, "textures reopen with two viewports", TexturesReopenWithTwoViewports);
         TestRayTracing(f);
     }
     Scenario(f, other, "object hierarchy", ObjectHierarchy);

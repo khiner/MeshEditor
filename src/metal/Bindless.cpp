@@ -18,6 +18,19 @@ BindlessSet::BindlessSet(const Context &ctx) : Ctx(ctx) {
     ctx.AddResident(ArgumentBuffer.get());
 }
 
+namespace {
+constexpr uint32_t SamplerCapacity = SlotCapacity(BindKind::Sampler);
+
+// The allocator's lowest free index when it is below `end`, or InvalidSlot with nothing allocated.
+uint32_t TryTake(RangeAllocator &allocator, uint32_t end) {
+    RangeAllocator::Transaction transaction{allocator};
+    const auto index = allocator.Allocate(1).Offset;
+    if (index >= end) return InvalidSlot;
+    transaction.Commit();
+    return index;
+}
+} // namespace
+
 // Lowest-free allocation keeps scene replay byte-identical regardless of release order.
 uint32_t BindlessSet::Allocate(SlotType type) {
     const auto slot = TryAllocate(type);
@@ -28,14 +41,23 @@ uint32_t BindlessSet::Allocate(SlotType type) {
 }
 uint32_t BindlessSet::TryAllocate(SlotType type) {
     auto &allocator = Allocators[size_t(type)];
-    RangeAllocator::Transaction transaction{allocator};
-    const auto slot = allocator.Allocate(1).Offset;
-    if (slot >= SlotCapacity(BindingDefs[size_t(type)].Kind)) return InvalidSlot;
-    transaction.Commit();
+    if (type != SlotType::Sampler) return TryTake(allocator, SlotCapacity(BindingDefs[size_t(type)].Kind));
+    const auto index = TryTake(FarSamplers, SamplerCapacity - allocator.HighWaterMark());
+    return index == InvalidSlot ? InvalidSlot : SamplerCapacity - 1u - index;
+}
+uint32_t BindlessSet::AllocateRecordedSampler() {
+    const auto slot = TryTake(Allocators[size_t(SlotType::Sampler)], SamplerCapacity - FarSamplers.HighWaterMark());
+    if (slot == InvalidSlot) throw std::runtime_error(std::format("Ran out of 'Sampler' bindless slots ({})", SamplerCapacity));
     return slot;
 }
-bool BindlessSet::Reserve(SlotType type, uint32_t slot) { return Allocators[size_t(type)].Reserve({slot, 1}); }
-void BindlessSet::Release(TypedSlot slot) { Allocators[size_t(slot.Type)].Free({slot.Slot, 1}); }
+bool BindlessSet::ReserveRecordedSampler(uint32_t slot) {
+    return slot < SamplerCapacity - FarSamplers.HighWaterMark() && Allocators[size_t(SlotType::Sampler)].Reserve({slot, 1});
+}
+void BindlessSet::Release(TypedSlot slot) {
+    // The recorded sampler slots end at their allocator's high-water mark, and the far-end slots begin past it.
+    if (slot.Type == SlotType::Sampler && slot.Slot >= Allocators[size_t(slot.Type)].HighWaterMark()) FarSamplers.Free({SamplerCapacity - 1u - slot.Slot, 1});
+    else Allocators[size_t(slot.Type)].Free({slot.Slot, 1});
+}
 
 size_t BindlessSet::EntryOffset(SlotType type, uint32_t slot) const {
     return BindlessOffset(type) + size_t(slot) * SlotStride(BindingDefs[size_t(type)].Kind);
