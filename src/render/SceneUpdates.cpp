@@ -39,10 +39,8 @@ uint8_t SceneState(const state::Registry &r, state::Entity e, state::Entity scen
 }
 } // namespace
 
-void WriteInstanceState(const state::Registry &r, GpuBuffers &buffers, state::Entity e, uint32_t slot, uint8_t base) {
-    for (uint32_t i = 0u; i < buffers.Scenes.size(); ++i) {
-        buffers.Instances.States[i].Update(BytesOf(SceneState(r, e, buffers.Scenes[i], base)), uint64_t(slot) * sizeof(uint8_t));
-    }
+void WriteInstanceState(const state::Registry &r, state::Entity e, uint32_t slot, uint8_t base) {
+    for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) shown.States.GetMutableSpan<uint8_t>()[slot] = SceneState(r, e, scene, base);
 }
 
 bool IsSilhouetteEligible(const state::Registry &r, state::Entity mesh_entity) {
@@ -64,7 +62,8 @@ void RetallyMesh(state::Registry &r, state::Entity mesh_entity) {
     r.emplace_or_replace<TalliedRecord>(mesh_entity, *id);
     const auto *models = r.try_get<const ModelsBuffer>(mesh_entity);
     const Range range = models ? Range{models->InstanceRange.Offset, models->InstanceCount} : Range{};
-    const auto scene_states = buffers.Instances.States | std::views::transform([&](const mtl::Buffer &states) { return states.GetSpan<uint8_t>(range); }) | std::ranges::to<std::vector>();
+    std::vector<std::span<const uint8_t>> scene_states;
+    for (const auto [_, shown] : r.view<const SceneBuffers>().each()) scene_states.push_back(shown.States.GetSpan<uint8_t>(range));
     const auto drawn = [&](uint32_t i) { return std::ranges::any_of(scene_states, [i](std::span<const uint8_t> states) { return (states[i] & InstanceStateHidden) == 0u; }); };
     // A drawn selected instance of an eligible mesh takes the Silhouette flag, except the mesh's primary edit instance.
     const auto outlined = [&] {
@@ -258,49 +257,38 @@ bool BuildDemandedClusterLods(state::Registry &r, mtl::ComputeChain &chain) {
 
 bool SyncShownScenes(state::Registry &r) {
     auto &buffers = r.Resources.get<GpuBuffers>();
-    auto shown = ShownScenes(r);
-    if (shown == buffers.Scenes) return false;
-    std::vector<mtl::Buffer> states, lights;
-    states.reserve(shown.size());
-    lights.reserve(shown.size());
+    const auto shown = ShownScenes(r);
+    std::vector<state::Entity> held{std::from_range, r.view<const SceneBuffers>()};
+    // A destroyed scene took its buffers with it.
+    bool changed = held.size() != std::exchange(buffers.ShownSceneCount, uint32_t(shown.size()));
+    for (const auto scene : held) {
+        if (!std::ranges::binary_search(shown, scene)) changed |= r.remove<SceneBuffers>(scene) != 0u;
+    }
     const auto slot_count = buffers.Instances.TransformBuffer.Count<Transform>();
     for (const auto scene : shown) {
-        if (const auto it = std::ranges::find(buffers.Scenes, scene); it != buffers.Scenes.end()) {
-            const auto i = size_t(it - buffers.Scenes.begin());
-            states.emplace_back(std::move(buffers.Instances.States[i]));
-            lights.emplace_back(std::move(buffers.Lights[i]));
-            continue;
-        }
-        const auto bytes = states.emplace_back(buffers.Ctx, 0, SlotType::InstanceStateBuffer).SetCount<uint8_t>(slot_count);
+        if (r.all_of<SceneBuffers>(scene)) continue;
+        changed = true;
+        const auto bytes = r.emplace<SceneBuffers>(scene, mtl::Buffer{buffers.Ctx, 0, SlotType::InstanceStateBuffer}, mtl::Buffer{buffers.Ctx, sizeof(LightRecord), SlotType::LightBuffer}).States.SetCount<uint8_t>(slot_count);
         std::ranges::fill(bytes, uint8_t{0});
         for (const auto [e, render] : r.view<const RenderInstance>().each()) {
             if (render.BufferIndex != UINT32_MAX) bytes[render.BufferIndex] = SceneState(r, e, scene, InstanceStateBits(r, e));
         }
-        lights.emplace_back(buffers.Ctx, sizeof(LightRecord), SlotType::LightBuffer);
     }
-    buffers.Scenes = std::move(shown);
-    buffers.Instances.States = std::move(states);
-    buffers.Lights = std::move(lights);
+    if (!changed) return false;
     for (const auto mesh_entity : r.view<const ModelsBuffer>()) RetallyMesh(r, mesh_entity);
     return true;
 }
 
-uint32_t ShownSceneIndex(const state::Registry &r, state::Entity scene) {
-    const auto &scenes = r.Resources.get<const GpuBuffers>().Scenes;
-    const auto it = std::ranges::find(scenes, scene);
-    return it != scenes.end() ? uint32_t(it - scenes.begin()) : 0u;
-}
-
 bool DeriveRenderInstances(state::Registry &r, bool rescope) {
-    const auto &buffers = r.Resources.get<GpuBuffers>();
-    const auto scene_states = buffers.Instances.States | std::views::transform([](const mtl::Buffer &states) { return states.GetMutableSpan<uint8_t>(); }) | std::ranges::to<std::vector>();
+    std::vector<std::pair<state::Entity, std::span<uint8_t>>> scene_states;
+    for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) scene_states.emplace_back(scene, shown.States.GetMutableSpan<uint8_t>());
     std::vector<state::Entity> retallied;
     const auto write_hidden = [&](state::Entity e, const RenderInstance &render) {
         if (render.BufferIndex == UINT32_MAX) return;
         bool changed = false;
-        for (uint32_t i = 0u; i < scene_states.size(); ++i) {
-            auto &state = scene_states[i][render.BufferIndex];
-            const auto next = uint8_t((state & ~InstanceStateHidden) | (HiddenIn(r, e, buffers.Scenes[i]) ? InstanceStateHidden : 0u));
+        for (const auto &[scene, states] : scene_states) {
+            auto &state = states[render.BufferIndex];
+            const auto next = uint8_t((state & ~InstanceStateHidden) | (HiddenIn(r, e, scene) ? InstanceStateHidden : 0u));
             changed |= next != state;
             state = next;
         }
@@ -405,8 +393,12 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
         for (const auto erased : by_owner) {
             const auto owner = erased.front().Owner;
             auto &mb = r.edit<ModelsBuffer>(owner);
-            buffers.Instances.CompactErase({mb.InstanceRange.Offset, mb.InstanceCount}, erased, &PendingSlotRemovals::Removal::Index);
-            mb.InstanceCount -= uint32_t(std::ranges::size(erased));
+            // The survivors move to the front of the range, and the slots past them hold no instance.
+            const Range active{mb.InstanceRange.Offset, mb.InstanceCount};
+            ForEachSurvivorRun(active, erased, [&](uint32_t from, uint32_t to, uint32_t count) { CopyInstances(r, from, to, count); }, &PendingSlotRemovals::Removal::Index);
+            const auto erased_count = uint32_t(std::ranges::size(erased));
+            ClearInstanceStates(r, {active.Offset + active.Count - erased_count, erased_count});
+            mb.InstanceCount -= erased_count;
             const auto first = erased.front().Index;
             compacted.emplace_back(owner, Range{first, mb.InstanceRange.Offset + mb.InstanceCount - first});
         }
@@ -443,7 +435,7 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
     };
     uint32_t capacity = 0u;
     for (const auto group : groups) capacity += new_capacity(group.front().first, uint32_t(std::ranges::size(group)));
-    auto block = buffers.Instances.Allocate(capacity);
+    auto block = AllocateInstances(r, capacity);
     const auto carve = [&](uint32_t count) {
         const Range range{block.Offset, count};
         block.Offset += count;
@@ -453,7 +445,7 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
     std::vector<state::Entity> newly_inserted;
     newly_inserted.reserve(placements.size());
     std::vector<uint32_t> object_ids, inserted_slots;
-    std::vector<uint8_t> bases, states;
+    std::vector<uint8_t> bases;
     std::vector<InstanceRecord> instance_records;
     for (const auto group : groups) {
         const auto buffer_entity = group.front().first;
@@ -465,17 +457,16 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
         if (new_total > mb.InstanceRange.Count) {
             const auto old_range = mb.InstanceRange;
             mb.InstanceRange = carve(grown);
-            buffers.Instances.CopyInstances(old_range.Offset, mb.InstanceRange.Offset, mb.InstanceCount);
+            CopyInstances(r, old_range.Offset, mb.InstanceRange.Offset, mb.InstanceCount);
             const auto ids = buffers.Instances.ObjectIdBuffer.GetSpan<uint32_t>();
             const auto list = buffers.GpuInstanceSlots.GetMutableSpan<uint32_t>();
             for (uint32_t i = 0u; i < mb.InstanceCount; ++i) list[SlotPosition(list, ids, old_range.Offset + i)] = mb.InstanceRange.Offset + i;
             RebaseRenderInstances(r, ids, {mb.InstanceRange.Offset, mb.InstanceCount});
-            buffers.Instances.Free(old_range);
+            FreeInstances(r, old_range);
             slots_changed = true;
         }
         object_ids.resize(n);
         bases.resize(n);
-        states.resize(n);
         instance_records.assign(n, {});
         const auto base_index = mb.InstanceRange.Offset + mb.InstanceCount;
         const auto *mesh_buffers = TryRecordOf(r, buffer_entity);
@@ -493,9 +484,9 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
         }
         // Transform slots stay unwritten here, and the world-transform recompute and the bone display pass write them before submit.
         buffers.Instances.ObjectIdBuffer.Update(BytesOf(object_ids), uint64_t(base_index) * sizeof(uint32_t));
-        for (uint32_t i = 0u; i < buffers.Scenes.size(); ++i) {
-            for (uint32_t j = 0; j < n; ++j) states[j] = SceneState(r, group[j].second, buffers.Scenes[i], bases[j]);
-            buffers.Instances.States[i].Update(BytesOf(states), uint64_t(base_index) * sizeof(uint8_t));
+        for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) {
+            const auto states = shown.States.GetMutableSpan<uint8_t>({base_index, n});
+            for (uint32_t j = 0; j < n; ++j) states[j] = SceneState(r, group[j].second, scene, bases[j]);
         }
         buffers.Instances.RecordBuffer.Update(BytesOf(instance_records), uint64_t(base_index) * sizeof(InstanceRecord));
         std::ranges::fill(buffers.Instances.GetMutableBounds({base_index, n}), AABB{});

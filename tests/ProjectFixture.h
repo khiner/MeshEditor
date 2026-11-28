@@ -205,7 +205,7 @@ inline void CheckLayout(Fixture &f) {
     for (const auto [entity, models] : r.view<const ModelsBuffer>().each()) {
         const auto *record = TryRecordOf(r, entity);
         if (!record) continue;
-        const auto states = buffers.Instances.States.front().GetSpan<uint8_t>({models.InstanceRange.Offset, models.InstanceCount});
+        const auto states = r.get<const SceneBuffers>(*r.view<const SceneBuffers>().begin()).States.GetSpan<uint8_t>({models.InstanceRange.Offset, models.InstanceCount});
         if (std::ranges::any_of(states, [](uint8_t state) { return (state & InstanceStateHidden) == 0u; }) && meshes.MeshletCount(*record) > 0u) {
             for (uint32_t topology = 0u; topology < 3u; ++topology) topology_meshes[topology] += (record->RenderTopologies >> topology) & 1u;
             const auto flags = record->RenderTopologies ? render.MeshRecords.Get({record->StoreId, 1u})[0].Display.Flags : 0u;
@@ -296,9 +296,9 @@ inline void CheckInstances(Fixture &f) {
             fail(e, "not placed in its mesh's instance range");
             continue;
         }
-        for (uint32_t i = 0u; i < buffers.Scenes.size(); ++i) {
-            const bool hidden = (buffers.Instances.States[i].GetSpan<uint8_t>()[render->BufferIndex] & InstanceStateHidden) != 0u;
-            if (hidden != HiddenIn(r, e, buffers.Scenes[i])) fail(e, "hidden bit");
+        for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) {
+            const bool hidden = (shown.States.GetSpan<uint8_t>()[render->BufferIndex] & InstanceStateHidden) != 0u;
+            if (hidden != HiddenIn(r, e, scene)) fail(e, "hidden bit");
         }
         ++placed[geometry.Entity];
     }

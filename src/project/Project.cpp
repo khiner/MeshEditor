@@ -116,7 +116,7 @@ void Project::TrackStores() {
                     const auto object_entity = render_instances.entity_at(ObjectIndex(object_ids[slot]));
                     if (const auto *ri = object_entity != state::Null ? R.try_get<const RenderInstance>(object_entity) : nullptr; ri && ri->Entity == e) R.remove<RenderInstance>(object_entity);
                 }
-                FreeInstanceRange(R, models->InstanceRange);
+                FreeInstances(R, models->InstanceRange);
             }
             R.Resources.get<MeshStore>().FinishRestore();
             Entities.FinishRestore(removed); },

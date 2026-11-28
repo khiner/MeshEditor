@@ -46,6 +46,7 @@
 #include "viewport/ViewportInteractionState.h"
 #include "viewport/ViewportScene.h"
 
+#include "render/GpuBufferOps.h"
 #include "render/GpuBuffers.h"
 
 Viewport::Viewport(mtl::BufferContext &buffers, mtl::BindlessSet &slots)
@@ -97,6 +98,8 @@ std::vector<state::Entity> ShownScenes(const state::Registry &r) {
     }
     if (scenes.empty()) scenes.push_back(ActingScene(r));
     SortUnique(scenes);
+    // A document without a scene shows none.
+    std::erase(scenes, state::Null);
     return scenes;
 }
 
@@ -316,7 +319,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
             const auto previous_offset = GpuBuffers::SceneViewUboOffset(sample_weights.size());
             const bool same_views = std::ranges::all_of(group, [&](state::Entity viewport) {
                 auto current_view = SceneViewOf(r, viewport, CurrentRenderView(r, viewport));
-                previous.ApplyTo(current_view, ShownSceneIndex(r, SceneOf(r, viewport)));
+                previous.ApplyTo(current_view, SceneOf(r, viewport));
                 const auto &previous_view = *reinterpret_cast<const SceneViewUBO *>(r.get<const Viewport>(viewport).SceneViewUBO.Contents().data() + previous_offset);
                 return std::memcmp(&previous_view, &current_view, sizeof(current_view)) == 0; // NOLINT(bugprone-suspicious-memory-comparison)
             });
@@ -325,7 +328,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
                 same_buffer(previous.ArmatureDeform, buffers.ArmatureDeformBuffer.Buffer) &&
                 same_buffer(previous.MorphWeights, buffers.MorphWeightBuffer.Buffer) &&
                 same_buffer(*previous.Materials, buffers.Materials) &&
-                std::ranges::equal(previous.Lights, buffers.Lights, same_buffer)) {
+                std::ranges::all_of(previous.Lights, [&](const auto &lights) { return same_buffer(lights.second, r.get<const SceneBuffers>(lights.first).Lights); })) {
                 ++sample_weights.back();
                 continue;
             }
@@ -333,10 +336,10 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         const uint32_t instance = uint32_t(sample_weights.size()) + 1u;
         if (buffers.BlurPoses.size() < instance) buffers.BlurPoses.emplace_back(buffers.Ctx);
         auto &pose = buffers.BlurPoses[instance - 1u];
-        buffers.CaptureRenderPose(pose, instance > 1u ? &buffers.BlurPoses[instance - 2u] : nullptr);
+        CaptureRenderPose(r, pose, instance > 1u ? &buffers.BlurPoses[instance - 2u] : nullptr);
         for (const auto viewport : group) {
             auto view = SceneViewOf(r, viewport, CurrentRenderView(r, viewport));
-            pose.ApplyTo(view, ShownSceneIndex(r, SceneOf(r, viewport)));
+            pose.ApplyTo(view, SceneOf(r, viewport));
             r.edit<Viewport>(viewport).SceneViewUBO.Update(BytesOf(view), GpuBuffers::SceneViewUboOffset(instance));
         }
         sample_weights.push_back(1u);
@@ -492,6 +495,7 @@ void DeinitViewport(state::Registry &r) {
     r.Resources.erase<ViewportRenderResources>();
     r.Resources.erase<SelectionSlots>();
     r.clear<Viewport>();
+    r.clear<SceneBuffers>();
     r.Resources.erase<FrameState>();
     r.Resources.erase<GpuSceneState>();
     physics::Deinit(r);

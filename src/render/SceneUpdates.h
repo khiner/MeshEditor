@@ -30,11 +30,9 @@ void RefreshClusterLodAttributes(state::Registry &, mtl::ComputeChain &, std::sp
 // Builds the cluster hierarchy for each face mesh that lacks one and that an unpinned instance draws, and returns whether any mesh took one.
 // The primitives' refreshed LOD attributes record on the chain.
 bool BuildDemandedClusterLods(state::Registry &, mtl::ComputeChain &);
-// Keeps one state buffer and one light buffer per shown scene, fills the states of each newly shown scene, and retallies every mesh when the shown scenes change.
+// Keeps SceneBuffers on each shown scene and no other, fills the states of each newly shown scene, and retallies every mesh when the shown scenes change.
 // Returns whether the shown scenes changed.
 bool SyncShownScenes(state::Registry &);
-// The scene's position among the shown scenes, or zero when the scene is not shown.
-uint32_t ShownSceneIndex(const state::Registry &, state::Entity scene);
 // Derives a RenderInstance for the ObjectGeometry of each entity in RenderChanges::InstanceVisibility, and writes its hidden bit into a placed instance's state in each shown scene.
 // A rescope rewrites the hidden bit of every placed instance.
 // Returns whether a placed instance's visibility changed.
@@ -49,6 +47,6 @@ bool HiddenIn(const state::Registry &, state::Entity, state::Entity scene);
 // The instance's Selected, Active and Hidden state bits.
 uint8_t InstanceStateBits(const state::Registry &, state::Entity);
 // Writes the base state into the slot of each shown scene's states, with the hidden bit also set in each scene the instance is outside.
-void WriteInstanceState(const state::Registry &, GpuBuffers &, state::Entity, uint32_t slot, uint8_t base);
+void WriteInstanceState(const state::Registry &, state::Entity, uint32_t slot, uint8_t base);
 // Whether a mesh's selected instances outline through the screen-space silhouette, which face meshes do and extras, bones, and joints do not.
 bool IsSilhouetteEligible(const state::Registry &, state::Entity mesh_entity);

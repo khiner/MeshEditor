@@ -25,7 +25,44 @@ void UpdatePosedMeshletBlocks(state::Registry &r, const MeshStore::Record &owner
         return owner.MeshletData && std::ranges::any_of(members.subspan(first, std::min<size_t>(Span, members.size() - first)), [&](const MeshElementBlock &value) { return value.Owner == owner.MeshletData.Index && value.Count != 0u; }); }, owner.RenderTopologies);
 }
 
-void FreeInstanceRange(state::Registry &r, Range range) { r.Resources.get<GpuBuffers>().Instances.Free(range); }
+namespace {
+void ForEachInstanceBuffer(state::Registry &r, auto &&fn) {
+    auto &instances = r.Resources.get<GpuBuffers>().Instances;
+    fn(instances.TransformBuffer, sizeof(Transform));
+    fn(instances.ObjectIdBuffer, sizeof(uint32_t));
+    fn(instances.BoundsBuffer, sizeof(AABB));
+    fn(instances.RecordBuffer, sizeof(InstanceRecord));
+    for (const auto scene : r.view<const SceneBuffers>()) fn(r.edit<SceneBuffers>(scene).States, sizeof(uint8_t));
+}
+} // namespace
+
+void ClearInstanceStates(const state::Registry &r, Range range) {
+    for (const auto [_, scene] : r.view<const SceneBuffers>().each()) std::ranges::fill(scene.States.GetMutableSpan<uint8_t>(range), uint8_t{0});
+}
+
+Range AllocateInstances(state::Registry &r, uint32_t count) {
+    const auto range = r.Resources.get<GpuBuffers>().Instances.Allocator.Allocate(count);
+    if (range.Count == 0) return range;
+    ForEachInstanceBuffer(r, [end = uint64_t(range.Offset) + range.Count](mtl::Buffer &buffer, size_t size) {
+        const auto required = end * size;
+        buffer.Reserve(required);
+        buffer.UsedSize = std::max(buffer.UsedSize, required);
+    });
+    ClearInstanceStates(r, range);
+    return range;
+}
+void FreeInstances(state::Registry &r, Range range) {
+    ClearInstanceStates(r, range);
+    r.Resources.get<GpuBuffers>().Instances.Allocator.Free(range);
+}
+void FreeInstances(state::Registry &r, std::vector<Range> ranges) {
+    for (const auto range : ranges) ClearInstanceStates(r, range);
+    r.Resources.get<GpuBuffers>().Instances.Allocator.Free(std::move(ranges));
+}
+void CopyInstances(state::Registry &r, uint32_t src_offset, uint32_t dst_offset, uint32_t count) {
+    if (count == 0 || src_offset == dst_offset) return;
+    ForEachInstanceBuffer(r, [&](mtl::Buffer &buffer, size_t size) { buffer.Move(uint64_t(src_offset) * size, uint64_t(dst_offset) * size, count * size); });
+}
 
 InstanceArena::InstanceArena(mtl::BufferContext &ctx)
     : TransformBuffer(ctx, 0, SlotType::ModelBuffer),
@@ -33,32 +70,9 @@ InstanceArena::InstanceArena(mtl::BufferContext &ctx)
       BoundsBuffer(ctx, 0, SlotType::Buffer),
       RecordBuffer(ctx, 0, SlotType::Buffer) {}
 
-Range InstanceArena::Allocate(uint32_t count) {
-    const auto range = Allocator.Allocate(count);
-    if (range.Count == 0) return range;
-    EnsureCapacity(range.Offset + range.Count);
-    ClearStates(range);
-    return range;
-}
-
-void InstanceArena::CopyInstances(uint32_t src_offset, uint32_t dst_offset, uint32_t count) {
-    if (count == 0 || src_offset == dst_offset) return;
-    ForEachBuffer([&](mtl::Buffer &buf, size_t sz) {
-        buf.Move(uint64_t(src_offset) * sz, uint64_t(dst_offset) * sz, count * sz);
-    });
-}
-
 void InstanceArena::Reset() {
     Allocator = {};
-    ForEachBuffer([](mtl::Buffer &buf, size_t) { buf.UsedSize = 0; });
-}
-
-void InstanceArena::EnsureCapacity(uint64_t end) {
-    ForEachBuffer([end](mtl::Buffer &buf, size_t sz) {
-        const auto required = end * sz;
-        buf.Reserve(required);
-        buf.UsedSize = std::max(buf.UsedSize, required);
-    });
+    for (auto *buffer : {&TransformBuffer, &ObjectIdBuffer, &BoundsBuffer, &RecordBuffer}) buffer->UsedSize = 0;
 }
 
 GpuBuffers::GpuBuffers(const mtl::Context &ctx, mtl::BindlessSet &slots)
@@ -101,7 +115,7 @@ GpuBuffers::GpuBuffers(const mtl::Context &ctx, mtl::BindlessSet &slots)
 }
 
 void Reset(GpuBuffers &b, state::Registry &) {
-    for (auto &lights : b.Lights) lights.SetUsedSize(0);
+    b.ShownSceneCount = 0;
     if (b.Materials.Count<PBRMaterial>() > 1) b.Materials.SetCount<PBRMaterial>(1u);
     b.PosedPositions.Reset();
     b.PosedMorphNormalDeltas.Reset();
@@ -206,38 +220,30 @@ std::span<const PBRMaterial> GpuBuffers::MaterialsFor(const SceneViewUBO &view) 
     return (pose ? *pose->Materials : Materials).GetSpan<PBRMaterial>();
 }
 
-std::span<const uint8_t> GpuBuffers::InstanceStatesFor(const SceneViewUBO &view) const {
-    const auto it = std::ranges::find(Instances.States, view.InstanceStateSlot, &mtl::Buffer::Slot);
-    return it == Instances.States.end() ? std::span<const uint8_t>{} : it->GetSpan<uint8_t>();
-}
-
-std::span<const LightRecord> GpuBuffers::LightsFor(const SceneViewUBO &view) const {
-    const auto *pose = RenderPoseFor(view);
-    const auto &lights = pose ? pose->Lights : Lights;
-    const auto buffer = std::ranges::find_if(lights, [&](const auto &b) { return b.Slot == view.LightSlot; });
-    if (buffer == lights.end()) throw std::runtime_error("Missing scene light buffer");
-    return buffer->GetSpan<LightRecord>();
-}
-
-void GpuBuffers::CaptureRenderPose(RenderPose &dst, const RenderPose *previous) const {
+void CaptureRenderPose(const state::Registry &r, GpuBuffers::RenderPose &dst, const GpuBuffers::RenderPose *previous) {
     static constexpr auto copy_whole = [](const mtl::Buffer &src, mtl::Buffer &dst) {
         dst.Reserve(src.UsedSize);
         dst.Update(src.Contents().subspan(0, src.UsedSize));
         dst.UsedSize = src.UsedSize;
     };
-    copy_whole(Instances.TransformBuffer, dst.Transforms);
-    copy_whole(ArmatureDeformBuffer.Buffer, dst.ArmatureDeform);
-    copy_whole(MorphWeightBuffer.Buffer, dst.MorphWeights);
-    const auto material_bytes = Materials.GetSpan<std::byte>();
+    const auto &buffers = r.Resources.get<const GpuBuffers>();
+    copy_whole(buffers.Instances.TransformBuffer, dst.Transforms);
+    copy_whole(buffers.ArmatureDeformBuffer.Buffer, dst.ArmatureDeform);
+    copy_whole(buffers.MorphWeightBuffer.Buffer, dst.MorphWeights);
+    const auto material_bytes = buffers.Materials.GetSpan<std::byte>();
     const auto matches = [&](const auto &snapshot) {
         return snapshot && std::ranges::equal(snapshot->template GetSpan<std::byte>(), material_bytes);
     };
     if (previous && matches(previous->Materials)) dst.Materials = previous->Materials;
     else if (!matches(dst.Materials)) {
         if (!dst.Materials || dst.Materials.use_count() != 1) dst.Materials = std::make_shared<mtl::Buffer>(dst.Transforms.Ctx, 0, SlotType::MaterialBuffer);
-        copy_whole(Materials, *dst.Materials);
+        copy_whole(buffers.Materials, *dst.Materials);
     }
-    dst.Lights.erase(dst.Lights.begin() + std::min(dst.Lights.size(), Lights.size()), dst.Lights.end());
-    while (dst.Lights.size() < Lights.size()) dst.Lights.emplace_back(dst.Transforms.Ctx, 0, SlotType::LightBuffer);
-    for (size_t i = 0; i < Lights.size(); ++i) copy_whole(Lights[i], dst.Lights[i]);
+    // A pose keeps the light buffer of each scene that stays shown.
+    std::erase_if(dst.Lights, [&](const auto &lights) { return !r.valid(lights.first) || !r.all_of<SceneBuffers>(lights.first); });
+    for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) {
+        auto held = std::ranges::find(dst.Lights, scene, &std::pair<state::Entity, mtl::Buffer>::first);
+        if (held == dst.Lights.end()) held = dst.Lights.emplace(held, scene, mtl::Buffer{dst.Transforms.Ctx, 0, SlotType::LightBuffer});
+        copy_whole(shown.Lights, held->second);
+    }
 }

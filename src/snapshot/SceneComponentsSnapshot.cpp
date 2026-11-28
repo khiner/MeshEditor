@@ -3,6 +3,7 @@
 #include "animation/AnimationData.h"
 #include "animation/MorphWeights.h"
 #include "mesh/MeshComponents.h"
+#include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
 #include "render/LightComponents.h"
 #include "render/ObjectGeometry.h"
@@ -26,7 +27,7 @@ void RegisterScene(Tables &tables) {
         TypeList<
             RenderInstance, WorldTransform, ModelsBuffer, LastEvaluatedFrame, PlaybackFrame,
             PosedLayout, MeshEditWork, MeshVertexOverlays, BoundsRun, TalliedRecord,
-            MeshletPositionsDirty, ClusterLodDirty, ClusterLodDemand, MeshDisplayDirty, MeshLayoutDirty, MeshBoundsDirty>{}
+            MeshletPositionsDirty, ClusterLodDirty, ClusterLodDemand, MeshDisplayDirty, MeshLayoutDirty, MeshBoundsDirty, SceneBuffers>{}
     );
 }
 } // namespace snapshot::detail

@@ -52,4 +52,4 @@ struct DrawnPatterns {
     PbrFeatureMask Features{};
     bool Transparent{};
 };
-DrawnPatterns DrawnPatternFeatures(const MaterialPatterns &, const MeshStore &, const GpuBuffers &, const SceneViewUBO &);
+DrawnPatterns DrawnPatternFeatures(const MaterialPatterns &, const MeshStore &, const GpuBuffers &, const SceneViewUBO &, std::span<const uint8_t> instance_states);

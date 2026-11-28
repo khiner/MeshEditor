@@ -1034,6 +1034,9 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const auto &slots = r.Resources.get<const mtl::BindlessSet>();
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto &meshes = r.Resources.get<MeshStore>();
+    const auto scene = SceneOf(r, viewport_entity);
+    const auto &scene_buffers = r.get<const SceneBuffers>(scene);
+    const auto instance_states = scene_buffers.States.GetSpan<uint8_t>();
     auto &pipelines = GetPipelines(r);
     const auto logical_extent = r.get<const ViewportPanel>(viewport_entity).Extent;
     auto &viewport = r.edit<Viewport>(viewport_entity);
@@ -1069,7 +1072,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         if (!ctx.Device->supportsFamily(MTL::GPUFamilyApple10) || !ctx.Device->supportsRaytracing()) viewport.RayTracingStatus = "Ray tracing requires an M5 or newer GPU.";
         else {
             const bool classify = !is_edit_mode && !canonical.IsTransforming && canonical.RayShadowSamples > 1u && lighting.UseSceneLights && canonical.LightCount;
-            usage = RayTracingMaterialUsage(meshes, buffers, canonical, classify);
+            usage = RayTracingMaterialUsage(meshes, buffers, canonical, instance_states, classify);
             // Edit-mode hidden faces require per-hit rejection.
             if (!is_edit_mode && !HasFeature(pbr_features, PbrFeature::Transmission) && (usage.OpaqueSingleSided || usage.OpaqueDoubleSided)) {
                 pbr_features |= PbrFeature::OpaqueShadows;
@@ -1091,10 +1094,15 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     auto &ray_view = view_at(ubo_offset);
     ray_view.LightTileSlot = InvalidSlot;
     ray_view.RayAreaLightSlot = InvalidSlot;
+    // The lights of the view's pose, which a motion blur step captured.
+    const auto lights = [&] {
+        const auto *pose = buffers.RenderPoseFor(ray_view);
+        return (pose ? pose->LightsOf(scene) : scene_buffers.Lights).GetSpan<LightRecord>();
+    }();
     if (ray_tracing && lighting.UseSceneLights && ray_view.LightCount >= 32u &&
-        std::ranges::any_of(buffers.LightsFor(ray_view), [](const auto &light) { return light.Type != LightType::Directional && light.Range > 0.f && std::isfinite(light.Range); }))
+        std::ranges::any_of(lights, [](const auto &light) { return light.Type != LightType::Directional && light.Range > 0.f && std::isfinite(light.Range); }))
         pbr_features |= PbrFeature::TiledLights;
-    if (lighting.UseSceneLights && ray_view.LightCount && std::ranges::any_of(buffers.LightsFor(ray_view), [](const auto &light) { return IsAreaLight(light.Type); }))
+    if (lighting.UseSceneLights && ray_view.LightCount && std::ranges::any_of(lights, [](const auto &light) { return IsAreaLight(light.Type); }))
         pbr_features |= PbrFeature::AreaLights;
     if (ray_tracing && HasFeature(pbr_features, PbrFeature::AreaLights) && ray_view.RayShadowSamples > 1u)
         pbr_features |= PbrFeature::MultipleShadowSamples;
@@ -1133,7 +1141,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     uint64_t hit_instances{};
     if (ray_tracing && draw_scene) {
         if (!viewport.Rays) viewport.Rays = std::make_unique<RayTracingScene>(chain.Cmd.Ctx);
-        hit_instances = viewport.Rays->Build(chain, meshes, buffers, ray_view, r, pipelines.Main);
+        hit_instances = viewport.Rays->Build(chain, meshes, buffers, ray_view, instance_states, r, pipelines.Main);
         ray_tracing = hit_instances != 0;
         ray_view.RayInstanceCount = viewport.Rays->InstanceCount();
     }
@@ -1149,7 +1157,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
     // A material in view that computes inputs makes its computed lobes live, and the points it shades read them from the pattern words.
     auto &patterns = r.Resources.get<MaterialPatterns>();
-    const auto drawn_patterns = show_rendered ? DrawnPatternFeatures(patterns, meshes, buffers, canonical) : DrawnPatterns{};
+    const auto drawn_patterns = show_rendered ? DrawnPatternFeatures(patterns, meshes, buffers, canonical, instance_states) : DrawnPatterns{};
     pbr_features |= drawn_patterns.Features;
     const auto main_extent = targets.Screen->SceneColorImage.Extent;
     auto *const pattern_targets = targets.EnsurePatternResources(r.Resources.get<const mtl::Context>(), buffers.Ctx, HasFeature(pbr_features, PbrFeature::Patterns) ? patterns.Words : 0u, ray_tracing ? main_extent.Width * main_extent.Height * RayLightingLobeCount(ray_glass, traced_diffuse) : 0u, drawn_patterns.Transparent);
@@ -1220,7 +1228,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         append(materials);
         append(buffers.ViewportThemeUBO.GetSpan<std::byte>());
         append(viewport.WorkspaceLightsUBO.GetSpan<std::byte>());
-        for (const auto &states : buffers.Instances.States) append(states.GetSpan<std::byte>());
+        for (const auto [_, shown] : r.view<const SceneBuffers>().each()) append(shown.States.GetSpan<std::byte>());
         for (const auto &texture : r.Resources.get<const TextureStore>().Textures) {
             append(std::array{(*texture.Image)->gpuResourceID()._impl, texture.Sampler->gpuResourceID()._impl});
         }
@@ -1233,9 +1241,9 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const auto shading_hash = store::HashBytes(shading);
         shading.clear();
         const auto light_transforms = buffers.Instances.TransformBuffer.GetSpan<Transform>();
-        for (const auto &lights : buffers.Lights) {
-            append(lights.GetSpan<std::byte>());
-            for (const auto &light : lights.GetSpan<LightRecord>())
+        for (const auto [_, shown] : r.view<const SceneBuffers>().each()) {
+            append(shown.Lights.GetSpan<std::byte>());
+            for (const auto &light : shown.Lights.GetSpan<LightRecord>())
                 append(light_transforms[light.TransformSlotOffset.Offset]);
         }
         const auto light_hash = store::HashBytes(shading);
@@ -1265,9 +1273,9 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     // Both workspace buffers must fit every shutter pose before the first GPU consumer is encoded.
     const auto max_pose_lights = [&] {
         uint32_t max_lights = ray_view.LightCount;
-        for (const auto &lights : buffers.Lights) max_lights = std::max(max_lights, lights.Count<LightRecord>());
+        for (const auto [_, shown] : r.view<const SceneBuffers>().each()) max_lights = std::max(max_lights, shown.Lights.Count<LightRecord>());
         for (const auto &pose : buffers.BlurPoses)
-            for (const auto &lights : pose.Lights) max_lights = std::max(max_lights, lights.Count<LightRecord>());
+            for (const auto &[_, pose_lights] : pose.Lights) max_lights = std::max(max_lights, pose_lights.Count<LightRecord>());
         return max_lights;
     };
     const auto reserve_lighting = [&](std::unique_ptr<mtl::Buffer> &buffer, uint64_t bytes) {
@@ -1861,7 +1869,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
 
         if (has_silhouette) {
             main.SilhouetteEdgeColor.Bind(encoder);
-            const auto active_entity = FindActiveEntity(r, SceneOf(r, viewport_entity));
+            const auto active_entity = FindActiveEntity(r, scene);
             const auto active_bone = FindActiveBone(r);
             const bool armature_mode = FindArmatureObject(r, active_entity) != state::Null;
             uint32_t active_object_id = 0;
@@ -2331,7 +2339,7 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
     }();
     const auto *pending = r.try_get<const PendingTransform>(state::Document);
     const auto &mesh_slots = meshes.Slots();
-    const auto scene_index = ShownSceneIndex(r, scene);
+    const auto &scene_buffers = r.get<const SceneBuffers>(scene);
     const auto &patterns = r.Resources.get<const MaterialPatterns>();
     SceneViewUBO view{
         .RayMaxRoughness = settings.RayTracing.MaxRoughness,
@@ -2342,8 +2350,8 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .RayGiThickness = settings.RayTracing.FastGiThickness,
         .RayReflections = settings.RayTracing.Reflections,
         .RayTransmissionShadows = settings.RayTracing.TransmissionShadows,
-        .LightCount = buffers.Lights[scene_index].Count<LightRecord>(),
-        .LightSlot = buffers.Lights[scene_index].Slot,
+        .LightCount = scene_buffers.Lights.Count<LightRecord>(),
+        .LightSlot = scene_buffers.Lights.Slot,
         .UseSceneLightsRender = use_scene_lights ? 1u : 0u,
         .BackfaceCulling = is_pbr_mode                                                         ? BackfaceCullingMode::Material :
             settings.ViewportShading == ViewportShadingMode::Solid && settings.BackfaceCulling ? BackfaceCullingMode::Always :
@@ -2383,7 +2391,7 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .PrimitiveMaterialSlot = mesh_slots.PrimitiveMaterial,
         .MeshRecordSlot = render.MeshRecords.Buffer.Slot,
         .InstanceRecordSlot = buffers.Instances.RecordBuffer.Slot,
-        .InstanceStateSlot = buffers.Instances.States[scene_index].Slot,
+        .InstanceStateSlot = scene_buffers.States.Slot,
         .BoneXRay = settings.ViewportShading == ViewportShadingMode::Wireframe ? 1u : 0u,
         .XRayAlpha = XRayActive(settings) && settings.ViewportShading == ViewportShadingMode::Solid ? XRayOpacity(settings) : 1.f,
         .OverlayBehindOpacity = OverlayBehindOpacity(settings, interaction_mode),

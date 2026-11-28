@@ -527,11 +527,11 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             return a.Type == b.Type && a.Size == b.Size && a.Range == b.Range && a.InnerConeCos == b.InnerConeCos && a.OuterConeCos == b.OuterConeCos;
         };
         std::vector<LightRecord> records;
-        for (uint32_t i = 0u; i < buffers.Scenes.size(); ++i) {
+        for (const auto scene : r.view<const SceneBuffers>()) {
             records.clear();
             for (const auto entity : light_entities) {
                 const auto slot = r.get<const RenderInstance>(entity).BufferIndex;
-                if (slot == UINT32_MAX || HiddenIn(r, entity, buffers.Scenes[i])) continue;
+                if (slot == UINT32_MAX || HiddenIn(r, entity, scene)) continue;
                 const auto &light = r.get<const SceneLight>(entity);
                 records.push_back({
                     .TransformSlotOffset = {buffers.Instances.TransformBuffer.Slot, slot},
@@ -544,7 +544,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
                     .Size = light.Size,
                 });
             }
-            auto &lights = buffers.Lights[i];
+            auto &lights = r.edit<SceneBuffers>(scene).Lights;
             if (!std::ranges::equal(lights.GetSpan<LightRecord>(), records, same_shape)) scene_state.OverlayJobsDirty = true;
             std::ranges::copy(records, lights.SetCount<LightRecord>(uint32_t(records.size())).begin());
         }
@@ -629,7 +629,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         bool states_written = false;
         const auto write_instance_state = [&](state::Entity object_entity) {
             if (const auto *ri = r.try_get<const RenderInstance>(object_entity); ri && ri->BufferIndex != UINT32_MAX) {
-                WriteInstanceState(r, buffers, object_entity, ri->BufferIndex, InstanceStateBits(r, object_entity));
+                WriteInstanceState(r, object_entity, ri->BufferIndex, InstanceStateBits(r, object_entity));
                 states_written = true;
             }
         };
@@ -862,10 +862,10 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
 
             const auto hidden = [&](state::Entity e) { return r.all_of<Hidden>(e) ? InstanceStateHidden : uint8_t{0}; };
             for (const auto b : bone_entities) {
-                if (const auto *ri = r.try_get<RenderInstance>(b)) WriteInstanceState(r, buffers, b, ri->BufferIndex, uint8_t(compute_state(b, BoneSel::Body) | hidden(b)));
+                if (const auto *ri = r.try_get<RenderInstance>(b)) WriteInstanceState(r, b, ri->BufferIndex, uint8_t(compute_state(b, BoneSel::Body) | hidden(b)));
                 const auto &joints = r.get<const BoneJointEntities>(b);
                 for (const auto &[je, part] : {std::pair{joints.Head, BoneSel::Root}, {joints.Tail, BoneSel::Tip}}) {
-                    if (const auto *ri = r.try_get<const RenderInstance>(je)) WriteInstanceState(r, buffers, je, ri->BufferIndex, uint8_t(compute_state(b, part) | hidden(je)));
+                    if (const auto *ri = r.try_get<const RenderInstance>(je)) WriteInstanceState(r, je, ri->BufferIndex, uint8_t(compute_state(b, part) | hidden(je)));
                 }
             }
             request();

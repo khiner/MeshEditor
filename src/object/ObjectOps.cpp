@@ -13,6 +13,7 @@
 #include "mesh/MeshCreate.h"
 #include "object/PendingSync.h"
 #include "physics/PhysicsTypes.h"
+#include "render/GpuBufferOps.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
 #include "render/ObjectGeometry.h"
@@ -118,7 +119,7 @@ void ProcessObjectRemovals(state::Registry &r) {
     auto &meshes = r.Resources.get<MeshStore>();
     auto &buffers = r.Resources.get<GpuBuffers>();
     meshes.Release(pending->StoreIds);
-    buffers.Instances.Free(std::move(pending->InstanceRanges));
+    FreeInstances(r, std::move(pending->InstanceRanges));
     buffers.ArmatureDeformBuffer.Release(std::move(pending->DeformRanges));
     buffers.MorphWeightBuffer.Release(std::move(pending->MorphRanges));
     buffers.BoundsReduceEntries.Release(std::move(pending->BoundsEntryRanges));

@@ -24,28 +24,20 @@
 #include "render/RenderSchema.h"
 #include "render/VertexBoundsStore.h"
 
+// Derived: the per-scene bytes of a scene some viewport shows, on the scene entity.
+struct SceneBuffers {
+    // One state byte per instance slot: the instance's base state, with the hidden bit also set when the instance is outside the scene.
+    // A slot without an instance holds zero, so a pass over every slot skips it.
+    mtl::Buffer States;
+    // The scene's lights that draw.
+    mtl::Buffer Lights;
+};
+
 // Per-instance GPU data behind one RangeAllocator, so every buffer shares the same instance offsets.
-// A slot without an instance contains a zero state in every state buffer, so a pass over every slot skips it.
+// The instance operations in GpuBufferOps.h allocate, free and move slots here and in each shown scene's states together.
 struct InstanceArena {
     InstanceArena(mtl::BufferContext &ctx);
 
-    Range Allocate(uint32_t count);
-    void Free(Range range) {
-        ClearStates(range);
-        Allocator.Free(range);
-    }
-    void Free(std::vector<Range> ranges) {
-        for (const auto range : ranges) ClearStates(range);
-        Allocator.Free(std::move(ranges));
-    }
-
-    template<typename Index = std::identity>
-    void CompactErase(Range active, const auto &indices, Index index = {}) {
-        ForEachSurvivorRun(active, indices, [&](uint32_t from, uint32_t to, uint32_t count) { CopyInstances(from, to, count); }, index);
-        const auto erased = uint32_t(std::ranges::size(indices));
-        ClearStates({active.Offset + active.Count - erased, erased});
-    }
-    void CopyInstances(uint32_t src_offset, uint32_t dst_offset, uint32_t count);
     const AABB &GetBounds(uint32_t index) const { return reinterpret_cast<const AABB *>(BoundsBuffer.Contents().data())[index]; }
     std::span<AABB> GetMutableBounds(Range range) const { return BoundsBuffer.GetMutableSpan<AABB>(range); }
     std::span<Transform> GetMutableTransforms() const {
@@ -57,25 +49,6 @@ struct InstanceArena {
     void Reset();
 
     mtl::Buffer TransformBuffer, ObjectIdBuffer, BoundsBuffer, RecordBuffer;
-    // One state byte per slot for each shown scene, in GpuBuffers::Scenes order.
-    // A scene's states hold the instance's base state, with the hidden bit also set when the instance is outside the scene.
-    std::vector<mtl::Buffer> States;
-
-private:
-    // NOLINTNEXTLINE(readability-make-member-function-const)
-    void ClearStates(Range range) {
-        for (const auto &states : States) std::ranges::fill(states.GetMutableSpan<uint8_t>(range), uint8_t{0});
-    }
-    void ForEachBuffer(auto &&fn) {
-        fn(TransformBuffer, sizeof(Transform));
-        fn(ObjectIdBuffer, sizeof(uint32_t));
-        fn(BoundsBuffer, sizeof(AABB));
-        fn(RecordBuffer, sizeof(InstanceRecord));
-        for (auto &states : States) fn(states, sizeof(uint8_t));
-    }
-
-    void EnsureCapacity(uint64_t end);
-
     RangeAllocator Allocator;
 };
 
@@ -114,8 +87,8 @@ struct GpuBuffers {
     BufferArena<mat4> ArmatureDeformBuffer{Ctx, SlotType::ArmatureDeformBuffer};
     BufferArena<float> MorphWeightBuffer{Ctx, SlotType::MorphWeightBuffer};
     InstanceArena Instances;
-    // The shown scenes in entity index order, which Instances.States and Lights follow.
-    std::vector<state::Entity> Scenes;
+    // The scenes holding SceneBuffers at the last sync of the shown scenes.
+    uint32_t ShownSceneCount{};
 
     mtl::Buffer MeshletWorkRanges, MeshletWorkBlocks, MeshletWorkState, MeshletWorkDispatchArgs;
     std::array<mtl::Buffer, 2> LodFrontiers;
@@ -173,14 +146,16 @@ struct GpuBuffers {
 
         mtl::Buffer Transforms, ArmatureDeform, MorphWeights;
         std::shared_ptr<mtl::Buffer> Materials;
-        // Each shown scene's lights, in GpuBuffers::Scenes order.
-        std::vector<mtl::Buffer> Lights;
+        // Each shown scene's lights.
+        std::vector<std::pair<state::Entity, mtl::Buffer>> Lights;
 
-        void ApplyTo(::SceneViewUBO &view, uint32_t scene_index) const {
+        // The lights of a scene shown at the capture.
+        const mtl::Buffer &LightsOf(state::Entity scene) const { return std::ranges::find(Lights, scene, &std::pair<state::Entity, mtl::Buffer>::first)->second; }
+        void ApplyTo(::SceneViewUBO &view, state::Entity scene) const {
             view.ModelSlotOverride = Transforms.Slot;
             view.ArmatureDeformSlot = ArmatureDeform.Slot;
             view.MorphWeightsSlot = MorphWeights.Slot;
-            view.LightSlot = Lights[scene_index].Slot;
+            view.LightSlot = LightsOf(scene).Slot;
             view.MaterialSlot = Materials->Slot;
         }
     };
@@ -191,16 +166,9 @@ struct GpuBuffers {
     static constexpr uint32_t RayViewUboOffset(uint32_t instance) { return SceneViewUboOffset(MaxBlurSteps + 1u + 2u * instance); }
     static constexpr uint32_t RayViewUboBytes() { return SceneViewUboOffset(3u * (MaxBlurSteps + 1u)); }
 
-    // Requires the scene evaluated at the capture time.
-    void CaptureRenderPose(RenderPose &dst, const RenderPose *previous = nullptr) const;
     const RenderPose *RenderPoseFor(const ::SceneViewUBO &) const;
     std::span<const PBRMaterial> MaterialsFor(const ::SceneViewUBO &) const;
-    // The state of each instance by slot in the scene the view shows, or none for a view of no scene.
-    std::span<const uint8_t> InstanceStatesFor(const ::SceneViewUBO &) const;
-    std::span<const LightRecord> LightsFor(const ::SceneViewUBO &) const;
 
-    // Each shown scene's lights, in Scenes order.
-    std::vector<mtl::Buffer> Lights;
     mtl::Buffer Materials;
     // Each geometry graph's op values, in the block its OpValueBlock holds.
     BufferArena<uint32_t> OpValues{Ctx, SlotType::Buffer};

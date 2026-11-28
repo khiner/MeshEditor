@@ -19,7 +19,7 @@ struct RayTracingMaterials {
     bool CullOpaqueBackfaces{};
     bool OpaqueSingleSided{true}, OpaqueDoubleSided{true};
 };
-RayTracingMaterials RayTracingMaterialUsage(const MeshStore &, const GpuBuffers &, const SceneViewUBO &, bool classify_casters);
+RayTracingMaterials RayTracingMaterialUsage(const MeshStore &, const GpuBuffers &, const SceneViewUBO &, std::span<const uint8_t> instance_states, bool classify_casters);
 
 // Acceleration structures reference canonical position arenas; only indices and hit mappings are derived.
 class RayTracingScene {
@@ -28,7 +28,7 @@ public:
     ~RayTracingScene();
     RayTracingScene(const RayTracingScene &) = delete;
     // Returns the hit instance buffer address for this sample, or zero for an empty scene.
-    uint64_t Build(mtl::PassChain &, const MeshStore &, const GpuBuffers &, const SceneViewUBO &, const state::Registry &, const MainPipeline &);
+    uint64_t Build(mtl::PassChain &, const MeshStore &, const GpuBuffers &, const SceneViewUBO &, std::span<const uint8_t> instance_states, const state::Registry &, const MainPipeline &);
     void Bind(mtl::Command &, uint64_t hit_instances) const;
     void InvalidatePositions(bool canonical_geometry = false);
     bool HasDeformationHistory() const;
