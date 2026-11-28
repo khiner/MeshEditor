@@ -9,6 +9,7 @@
 #include "mesh/SelectedChains.h"
 #include "metal/Gpu.h"
 #include "physics/ColliderUpdate.h"
+#include "render/RenderStores.h"
 #include "render/SceneUpdates.h"
 
 #include "Parallel.h"
@@ -172,8 +173,10 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         const auto new_frame = int(std::floor(pf));
         if (new_frame != playback.CurrentFrame) r.patch<TimelinePlayback>(state::Document, [&](auto &p) { p.CurrentFrame = new_frame; });
     }
+    // A registry that borrows its shading leaves the textures, environments and sampler anisotropy to their owner.
+    const bool owns_shading = OwnsShading(r);
     // Textures materialize before the graphs cook, which sample them.
-    if (!render_changes.MaterializedTextures.empty()) {
+    if (owns_shading && !render_changes.MaterializedTextures.empty()) {
         for (const auto [_, t] : r.view<const MaterializedTexture>().each()) {
             // A renamed texture node renames its GPU texture.
             if (const auto entry = std::ranges::find(textures.Textures, t.SamplerSlot, &TextureEntry::SamplerSlot); entry != textures.Textures.end()) entry->Params.Name = t.Params.Name;
@@ -181,7 +184,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             textures.PendingUploads.emplace_back(PendingTextureUpload{.SamplerSlot = t.SamplerSlot, .ImageIndex = t.SourceImageIndex, .Params = t.Params});
         }
     }
-    if (!textures.PendingUploads.empty()) {
+    if (owns_shading && !textures.PendingUploads.empty()) {
         const auto *src = r.try_get<const gltf::SourceAssets>(state::Document);
         static const std::vector<gltf::Image> empty_images;
         const auto &gltf_images = src ? src->Images : empty_images;
@@ -251,12 +254,13 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         for (const auto [_, viewport] : r.view<Viewport>().each())
             if (viewport.Targets.RayTracing) viewport.Targets.RayTracing->Frames = 0;
         graph::ResetPrograms(r);
-        RebuildStudioEnvironments(r);
+        if (owns_shading) RebuildStudioEnvironments(r);
         request();
     }
 
     // The source of each shown scene's image light loads once, and a source that fails leaves its scene the empty world.
     for (const auto scene : r.view<const SceneBuffers, const ImageLight>()) {
+        if (!owns_shading) break;
         const auto index = r.get<const ImageLight>(scene).Source;
         if (environments.Imported.contains(index)) continue;
         auto &imported = environments.Imported[index];
@@ -790,7 +794,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         request();
     }
     if (const float requested = ClampMaxAnisotropy(ToMaxAnisotropy(r.get<const AnisotropicFilter>(state::Document).Value));
-        requested != r.Resources.get<const ActiveSamplerAnisotropy>().Value) {
+        owns_shading && requested != r.Resources.get<const ActiveSamplerAnisotropy>().Value) {
         r.Resources.get<ActiveSamplerAnisotropy>().Value = requested;
         RebuildTextureSamplers(ctx, slots, textures, requested);
         request();

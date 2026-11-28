@@ -74,7 +74,7 @@ void Project::TrackStores() {
     auto &meshes = R.Resources.get<MeshStore>();
     meshes.Track(History);
 
-    R.Resources.get<GpuBuffers>().Materials.Track(History, "material.values", mtl::HostValuePageBytes);
+    R.Resources.get<MaterialRecords>().Track(History, "material.values", mtl::HostValuePageBytes);
     R.Resources.get<GpuBuffers>().MorphWeightBuffer.Track(History, "morph.weights", mtl::HostValuePageBytes);
     R.Resources.get<GpuBuffers>().OpValues.Track(History, "op.values", mtl::HostValuePageBytes);
     History.Callbacks = {
@@ -399,7 +399,7 @@ void Project::AfterRestore() {
     }
     if (sources_changed || manifest_changed) R.Resources.get<RenderChanges>().MaterializedTextures.emplace(state::Document);
     auto &buffers = R.Resources.get<GpuBuffers>();
-    const bool materials_changed = !buffers.Materials.History()->Trie.TakeChanged().empty();
+    const bool materials_changed = !R.Resources.get<MaterialRecords>().History()->Trie.TakeChanged().empty();
     if (materials_changed) {
         R.Resources.get<RenderChanges>().Materials.emplace(state::Document);
         R.Resources.get<graph::GraphChanges>().Pages.emplace(state::Document);

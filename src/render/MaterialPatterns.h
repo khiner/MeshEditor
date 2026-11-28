@@ -10,6 +10,7 @@
 #include <memory>
 
 struct GpuBuffers;
+struct PBRMaterial;
 struct MeshStore;
 struct SceneViewUBO;
 namespace state {
@@ -52,4 +53,4 @@ struct DrawnPatterns {
     PbrFeatureMask Features{};
     bool Transparent{};
 };
-DrawnPatterns DrawnPatternFeatures(const MaterialPatterns &, const MeshStore &, const GpuBuffers &, const SceneViewUBO &, std::span<const uint8_t> instance_states);
+DrawnPatterns DrawnPatternFeatures(const MaterialPatterns &, const MeshStore &, const GpuBuffers &, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states);

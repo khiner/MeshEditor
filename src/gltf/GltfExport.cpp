@@ -336,7 +336,7 @@ std::optional<std::string> BakeConflict(const state::Registry &r, state::Entity 
     const auto shares = [&](uint32_t slot, PbrInput a, PbrInput b) { return computes(a) != computes(b) && textured(slot); };
     if (shares(MTS_MetallicRoughness, PbrInput::Metallic, PbrInput::Roughness)) return std::format("Material '{}' computes one of metallic and roughness and holds a texture for the other", record.Name);
     if (shares(MTS_Anisotropy, PbrInput::AnisotropyStrength, PbrInput::AnisotropyRotation)) return std::format("Material '{}' computes one of anisotropy strength and rotation and holds a texture for the other", record.Name);
-    const auto alpha_mode = r.Resources.get<const GpuBuffers>().Materials.GetSpan<PBRMaterial>()[record.Index].AlphaMode;
+    const auto alpha_mode = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[record.Index].AlphaMode;
     if (computes(PbrInput::BaseColor) && alpha_mode != MaterialAlphaMode::Opaque && textured(MTS_BaseColor)) return std::format("Material '{}' computes its base color and holds a base color texture for its alpha", record.Name);
     return {};
 }
@@ -360,7 +360,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     const auto *src_assets = r.try_get<const gltf::SourceAssets>(state::Document);
     static const gltf::SourceAssets EmptySourceAssets{};
     const auto &sa = src_assets ? *src_assets : EmptySourceAssets;
-    const auto material_count = buffers.Materials.Count<PBRMaterial>();
+    const auto material_count = r.Resources.get<const MaterialRecords>().Count<PBRMaterial>();
     const auto material_entities = MaterialsByIndex(r);
 
     std::unordered_map<state::Entity, uint32_t> mesh_entity_to_index;
@@ -818,7 +818,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     };
     // The material record at the index as its source holds it, with its animated values at rest.
     const auto rest_record = [&](uint32_t i) {
-        auto pbr = buffers.Materials.GetSpan<PBRMaterial>()[i];
+        auto pbr = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[i];
         OverlayRest(r, material_entities[i], state::Key<Material>(), std::as_writable_bytes(std::span{&pbr, 1}));
         return pbr;
     };

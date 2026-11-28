@@ -88,7 +88,7 @@ std::expected<std::vector<uint32_t>, std::string> ImportObjPlyMaterials(state::R
     };
 
     std::vector<uint32_t> scene_material_indices(materials.size(), 0u);
-    buffers.Materials.Reserve((buffers.Materials.Count<PBRMaterial>() + materials.size()) * sizeof(PBRMaterial));
+    r.Resources.get<MaterialRecords>().Reserve((r.Resources.get<MaterialRecords>().Count<PBRMaterial>() + materials.size()) * sizeof(PBRMaterial));
     for (uint32_t material_index = 0; material_index < materials.size(); ++material_index) {
         const auto &source = materials[material_index];
         const auto material_name = source.Name.empty() ? std::format("Material{}", material_index) : source.Name;

@@ -62,7 +62,8 @@ const PBRViewportLighting &ActivePbrLighting(const state::Registry &, state::Ent
 bool RealTransmission(const state::Registry &, state::Entity viewport, const ViewportDisplay &, uint32_t mesh_features);
 
 // Build the process-lifetime engine and create the document entity.
-void InitEngine(state::Registry &);
+// With a shading owner, the registry draws that registry's materials in place and holds none of its own.
+void InitEngine(state::Registry &, state::Registry *shading_owner = nullptr);
 // Drops everything the mtl::Gpu compiled from the shaders, and each of its registries recompiles when it next settles.
 void DropCompiledShaders(mtl::Gpu &);
 void DeinitViewport(state::Registry &);

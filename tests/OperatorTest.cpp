@@ -1212,7 +1212,7 @@ void Separations(GraphFixture &f, Fixture &other) {
                 uvs.push_back({p.x, p.y});
                 colors.push_back({p.x / 10.f, p.y, 0.f, 1.f});
             }
-            const auto material = r.Resources.get<GpuBuffers>().Materials.Append(PBRMaterial{});
+            const auto material = r.Resources.get<MaterialRecords>().Append(PBRMaterial{});
             source.Primitives.MaterialIndices = {material, 0u, material};
             source.Primitives.ElementPrimitiveIndices.assign(c.Faces.empty() ? c.Vertices : c.Faces.size(), 0u);
             if (c.Faces.size() >= 2u) source.Primitives.ElementPrimitiveIndices[1] = 1u;

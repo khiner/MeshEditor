@@ -8,7 +8,7 @@
 #include <fstream>
 
 std::span<const PBRMaterial> GetMaterials(const state::Registry &r) {
-    return r.Resources.get<const GpuBuffers>().Materials.GetSpan<PBRMaterial>();
+    return r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
 }
 
 void UpdatePosedMeshletBlocks(state::Registry &r, const MeshStore::Record &owner, std::span<const uint32_t> addresses) {
@@ -75,8 +75,8 @@ void InstanceArena::Reset() {
     for (auto *buffer : {&TransformBuffer, &ObjectIdBuffer, &BoundsBuffer, &RecordBuffer}) buffer->UsedSize = 0;
 }
 
-GpuBuffers::GpuBuffers(const mtl::Context &ctx, mtl::BindlessSet &slots, const mtl::Texture &eevee_lut)
-    : Ctx{ctx, slots},
+GpuBuffers::GpuBuffers(mtl::BufferContext &ctx, const mtl::Texture &eevee_lut)
+    : Ctx{ctx},
       EeveeLut{eevee_lut},
       GpuInstanceSlots{Ctx, 0, SlotType::Buffer},
       Instances{Ctx},
@@ -94,7 +94,6 @@ GpuBuffers::GpuBuffers(const mtl::Context &ctx, mtl::BindlessSet &slots, const m
       OverlayJobBlocks{Ctx, 0, SlotType::Buffer},
       VisibleOverlayJobs{Ctx, 0, SlotType::Buffer},
       OverlayJobDispatchArgs{Ctx, sizeof(MeshDispatchArgs), SlotType::Buffer},
-      Materials{Ctx, sizeof(PBRMaterial), SlotType::MaterialBuffer},
       ViewportThemeUBO{Ctx, sizeof(ViewportThemeUbo)},
       ObjectPickKeys{Ctx, sizeof(uint32_t)},
       ObjectPickSeenBitset{Ctx, sizeof(uint32_t)},
@@ -117,9 +116,13 @@ EeveeLut::EeveeLut(const mtl::Context &ctx) {
     }
 }
 
+void Reset(MaterialRecords &materials, state::Registry &) {
+    // The default record stays.
+    if (materials.Count<PBRMaterial>() > 1) materials.SetCount<PBRMaterial>(1u);
+}
+
 void Reset(GpuBuffers &b, state::Registry &) {
     b.ShownSceneCount = 0;
-    if (b.Materials.Count<PBRMaterial>() > 1) b.Materials.SetCount<PBRMaterial>(1u);
     b.PosedPositions.Reset();
     b.PosedMorphNormalDeltas.Reset();
     b.PosedVertexNormals.Reset();
@@ -218,9 +221,10 @@ const GpuBuffers::RenderPose *GpuBuffers::RenderPoseFor(const SceneViewUBO &view
     return &*pose;
 }
 
-std::span<const PBRMaterial> GpuBuffers::MaterialsFor(const SceneViewUBO &view) const {
-    const auto *pose = RenderPoseFor(view);
-    return (pose ? *pose->Materials : Materials).GetSpan<PBRMaterial>();
+std::span<const PBRMaterial> MaterialsFor(const state::Registry &r, const SceneViewUBO &view) {
+    const auto *pose = r.Resources.get<const GpuBuffers>().RenderPoseFor(view);
+    const mtl::Buffer &materials = r.Resources.get<const MaterialRecords>();
+    return (pose ? *pose->Materials : materials).GetSpan<PBRMaterial>();
 }
 
 void CaptureRenderPose(const state::Registry &r, GpuBuffers::RenderPose &dst, const GpuBuffers::RenderPose *previous) {
@@ -233,14 +237,15 @@ void CaptureRenderPose(const state::Registry &r, GpuBuffers::RenderPose &dst, co
     copy_whole(buffers.Instances.TransformBuffer, dst.Transforms);
     copy_whole(buffers.ArmatureDeformBuffer.Buffer, dst.ArmatureDeform);
     copy_whole(buffers.MorphWeightBuffer.Buffer, dst.MorphWeights);
-    const auto material_bytes = buffers.Materials.GetSpan<std::byte>();
+    const auto &materials = r.Resources.get<const MaterialRecords>();
+    const auto material_bytes = materials.GetSpan<std::byte>();
     const auto matches = [&](const auto &snapshot) {
         return snapshot && std::ranges::equal(snapshot->template GetSpan<std::byte>(), material_bytes);
     };
     if (previous && matches(previous->Materials)) dst.Materials = previous->Materials;
     else if (!matches(dst.Materials)) {
         if (!dst.Materials || dst.Materials.use_count() != 1) dst.Materials = std::make_shared<mtl::Buffer>(dst.Transforms.Ctx, 0, SlotType::MaterialBuffer);
-        copy_whole(buffers.Materials, *dst.Materials);
+        copy_whole(materials, *dst.Materials);
     }
     // A pose keeps the light buffer of each scene that stays shown.
     std::erase_if(dst.Lights, [&](const auto &lights) { return !r.valid(lights.first) || !r.all_of<SceneBuffers>(lights.first); });

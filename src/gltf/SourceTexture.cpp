@@ -49,8 +49,8 @@ std::optional<NormalMapRef> MeshMaterialNormalMap(const state::Registry &r, stat
     // Material bindings contain the remapped GPU indices.
     const auto &buffers = r.Resources.get<const GpuBuffers>();
     const uint32_t material = materials.front();
-    if (material >= buffers.Materials.Count<PBRMaterial>()) return {};
-    const auto &pbr = buffers.Materials.GetSpan<PBRMaterial>()[material];
+    if (material >= r.Resources.get<const MaterialRecords>().Count<PBRMaterial>()) return {};
+    const auto &pbr = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[material];
     if (pbr.NormalTexture.Slot == InvalidSlot) return {};
 
     // Resolve the uploaded source image through the sampler slot.

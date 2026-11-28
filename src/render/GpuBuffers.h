@@ -30,6 +30,13 @@ struct EeveeLut {
     mtl::Texture Texture;
 };
 
+// The material records, one PBRMaterial per record index.
+// A registry owns its records, or borrows those of the registry whose materials it draws.
+struct MaterialRecords : mtl::Buffer {
+    using mtl::Buffer::Buffer;
+};
+void Reset(MaterialRecords &, state::Registry &);
+
 // Derived: the per-scene bytes of a scene some viewport shows, on the scene entity.
 struct SceneBuffers {
     // One state byte per instance slot: the instance's base state, with the hidden bit also set when the instance is outside the scene.
@@ -82,10 +89,10 @@ struct GpuBuffers {
         return (sizeof(::SceneViewUBO) + ViewUboAlignment - 1) / ViewUboAlignment * ViewUboAlignment;
     }
 
-    GpuBuffers(const mtl::Context &ctx, mtl::BindlessSet &slots, const mtl::Texture &eevee_lut);
+    GpuBuffers(mtl::BufferContext &ctx, const mtl::Texture &eevee_lut);
     const RenderArenas *Render{};
 
-    mtl::BufferContext Ctx;
+    mtl::BufferContext &Ctx; // The buffer context of the registry's bindless set.
     const mtl::Texture &EeveeLut;
 
     // Every instance slot in drawing order, by descending object ID, so coplanar ties resolve the same way across loads.
@@ -173,9 +180,6 @@ struct GpuBuffers {
     static constexpr uint32_t RayViewUboBytes() { return SceneViewUboOffset(3u * (MaxBlurSteps + 1u)); }
 
     const RenderPose *RenderPoseFor(const ::SceneViewUBO &) const;
-    std::span<const PBRMaterial> MaterialsFor(const ::SceneViewUBO &) const;
-
-    mtl::Buffer Materials;
     // Each geometry graph's op values, in the block its OpValueBlock holds.
     BufferArena<uint32_t> OpValues{Ctx, SlotType::Buffer};
 

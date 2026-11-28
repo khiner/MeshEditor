@@ -328,7 +328,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
                 same_buffer(previous.Transforms, buffers.Instances.TransformBuffer) &&
                 same_buffer(previous.ArmatureDeform, buffers.ArmatureDeformBuffer.Buffer) &&
                 same_buffer(previous.MorphWeights, buffers.MorphWeightBuffer.Buffer) &&
-                same_buffer(*previous.Materials, buffers.Materials) &&
+                same_buffer(*previous.Materials, r.Resources.get<const MaterialRecords>()) &&
                 std::ranges::all_of(previous.Lights, [&](const auto &lights) { return same_buffer(lights.second, r.get<const SceneBuffers>(lights.first).Lights); })) {
                 ++sample_weights.back();
                 continue;
@@ -412,13 +412,13 @@ bool RayTracingActive(const Viewport &viewport) {
     return !uniforms.empty() && uniforms.front().RayActive != 0u;
 }
 
-void InitEngine(state::Registry &r) {
+void InitEngine(state::Registry &r, state::Registry *shading_owner) {
     // The registry borrows what the mtl::Gpu holds for the whole process, and reaches what the mtl::Gpu recompiles through it.
     auto &gpu = r.Resources.get<mtl::Gpu>();
     const auto &ctx = r.Resources.borrow(gpu.get<mtl::Context>());
     r.Resources.borrow(gpu.emplace<mtl::LibraryCache>(ctx, Paths::Shaders(), Paths::Base() / "cache" / "Pipelines.mtl4a"));
     r.Resources.borrow(gpu.emplace<ViewportConsumerFence>());
-    InitRenderStoreContext(r, ctx);
+    InitRenderStoreContext(r, ctx, shading_owner);
     auto &slots = r.Resources.get<mtl::BindlessSet>();
     if (!gpu.find<MeshPipelines>()) GetMeshPipelines(r).PrewarmAsync();
     physics::Init(r);
@@ -439,7 +439,6 @@ void InitEngine(state::Registry &r) {
     auto &buffers = r.Resources.get<GpuBuffers>();
     buffers.Render = &meshes.Render();
     r.Resources.emplace<action::Errors>();
-    InitDefaultMaterial(r);
     // These engine resources outlive documents.
     const auto &sel_slots = r.Resources.emplace<SelectionSlots>(slots);
     slots.SetBuffer({SlotType::Buffer, sel_slots.ObjectPickKey}, *buffers.ObjectPickKeys);
@@ -452,6 +451,8 @@ void InitEngine(state::Registry &r) {
     r.Resources.emplace<ViewportRenderResources>();
     r.Resources.emplace<PanelsState>();
 
+    // A borrowed environment store holds its owner's empty world and studio environments.
+    if (shading_owner) return;
     auto &environments = r.Resources.get<EnvironmentStore>();
     const auto images_dir = Paths::Res() / "images";
     // Blender's default world background color in linear RGB, as a flat ambient-only IBL for scenes without a world.

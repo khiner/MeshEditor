@@ -101,7 +101,7 @@ void WriteField(state::Registry &r, state::Entity e, const ChannelTarget &target
     if (target.Component == state::Key<Material>()) {
         const auto *material = r.try_get<const Material>(e);
         if (!material) return;
-        auto &materials = r.Resources.get<GpuBuffers>().Materials;
+        auto &materials = r.Resources.get<MaterialRecords>();
         const auto offset = uint64_t(material->Index) * sizeof(PBRMaterial) + target.Offset;
         if (std::ranges::equal(materials.Contents().subspan(offset, source.size()), source)) return;
         materials.Update(source, offset);

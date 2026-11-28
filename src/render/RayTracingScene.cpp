@@ -99,11 +99,10 @@ bool RayTracingScene::PreviousCameraInsideMedium() const { return Data->CameraMe
 uint32_t RayTracingScene::InstanceCount() const { return Data->Top ? uint32_t(Data->Instances.Length() / sizeof(MTL::IndirectAccelerationStructureInstanceDescriptor)) : 0u; }
 uint64_t RayTracingScene::Revision() const { return Data->Revision; }
 uint64_t RayTracingScene::GeometryRevision() const { return Data->GeometryRevision; }
-RayTracingMaterials RayTracingMaterialUsage(const MeshStore &meshes, const GpuBuffers &buffers, const SceneViewUBO &view, std::span<const uint8_t> states, bool classify_casters) {
+RayTracingMaterials RayTracingMaterialUsage(const MeshStore &meshes, const GpuBuffers &buffers, std::span<const PBRMaterial> materials, std::span<const uint8_t> states, bool classify_casters) {
     RayTracingMaterials usage;
     if (states.empty()) return {};
     const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
-    const auto materials = buffers.MaterialsFor(view);
     enum class Casters { None,
                          SingleSided,
                          DoubleSided,
@@ -155,7 +154,7 @@ void RayTracingScene::Bind(mtl::Command &cmd, uint64_t hit_instances) const {
     cmd.SetBuffer(*Data->Environment, 0, 8);
     cmd.SetBuffer(*Data->Motion, 0, 10);
 }
-uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, const GpuBuffers &buffers, const SceneViewUBO &view, std::span<const uint8_t> states, const state::Registry &registry, const MainPipeline &pipelines) {
+uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, const GpuBuffers &buffers, const SceneViewUBO &view, std::span<const PBRMaterial> materials, std::span<const uint8_t> states, const state::Registry &registry, const MainPipeline &pipelines) {
     const profile::CpuScope scope{"BuildRayTracingScene"};
     // Frame submissions complete before the next frame mutates the shared scene arenas.
     auto &out = *Data;
@@ -197,7 +196,6 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
 
     if (pose) out.PoseSnapshotValid = false;
     const auto transforms = (pose ? pose->Transforms : buffers.Instances.TransformBuffer).GetSpan<Transform>();
-    const auto materials = buffers.MaterialsFor(view);
     const auto meshRecords = meshes.Arenas().Render.MeshRecords.Buffer.GetSpan<MeshRecord>();
     const auto slots = states.empty() ? std::span<const uint32_t>{} : buffers.GpuInstanceSlots.GetSpan<uint32_t>();
     std::vector<MTL::IndirectAccelerationStructureInstanceDescriptor> native;

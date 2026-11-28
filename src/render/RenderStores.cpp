@@ -12,8 +12,25 @@
 #include "state/Registry.h"
 #include "viewport/ViewportDisplay.h"
 
-void InitRenderStoreContext(state::Registry &r, const mtl::Context &ctx) {
-    r.Resources.emplace<mtl::BindlessSet>(ctx);
+bool OwnsShading(const state::Registry &r) { return !r.Resources.find<ShadingOwner>(); }
+const state::Registry &ShadingRegistry(const state::Registry &r) {
+    const auto *lent = r.Resources.find<ShadingOwner>();
+    return lent ? lent->R : r;
+}
+
+void InitRenderStoreContext(state::Registry &r, const mtl::Context &ctx, state::Registry *shading_owner) {
+    if (shading_owner) {
+        const auto &owner = shading_owner->Resources;
+        r.Resources.emplace<ShadingOwner>(*shading_owner);
+        r.Resources.borrow(owner.get<mtl::BindlessSet>());
+        r.Resources.borrow(owner.get<mtl::BufferContext>());
+        r.Resources.borrow(owner.get<ActiveSamplerAnisotropy>());
+        r.Resources.borrow(owner.get<TextureStore>());
+        r.Resources.borrow(owner.get<EnvironmentStore>());
+        r.Resources.borrow(owner.get<MaterialRecords>());
+        return;
+    }
+    r.Resources.emplace<mtl::BufferContext>(ctx, r.Resources.emplace<mtl::BindlessSet>(ctx));
     r.Resources.emplace<ActiveSamplerAnisotropy>(ClampMaxAnisotropy(ToMaxAnisotropy(AnisotropicFilter{}.Value)));
     r.Resources.emplace<TextureStore>();
     r.Resources.emplace<EnvironmentStore>();
@@ -44,23 +61,25 @@ void RegisterRenderStoreHandlers(state::Registry &r) {
 }
 mtl::BufferContext &InitRenderStores(state::Registry &r) {
     auto &gpu = r.Resources.get<mtl::Gpu>();
-    const auto &ctx = gpu.get<const mtl::Context>();
-    auto &buffers = r.Resources.emplace<GpuBuffers>(ctx, r.Resources.get<mtl::BindlessSet>(), gpu.emplace<EeveeLut>(ctx).Texture);
+    auto &buffers = r.Resources.emplace<GpuBuffers>(r.Resources.get<mtl::BufferContext>(), gpu.emplace<EeveeLut>(gpu.get<const mtl::Context>()).Texture);
+    // The default record draws a primitive without a material.
+    if (OwnsShading(r)) r.Resources.emplace<MaterialRecords>(buffers.Ctx, sizeof(PBRMaterial), SlotType::MaterialBuffer).Append(PBRMaterial{.MetallicFactor = 0.f, .DoubleSided = 1u});
     return buffers.Ctx;
 }
-void InitDefaultMaterial(state::Registry &r) {
-    r.Resources.get<GpuBuffers>().Materials.Append(PBRMaterial{.MetallicFactor = 0.f, .DoubleSided = 1u});
-}
 void DeinitTextureStores(state::Registry &r) {
-    auto &slots = r.Resources.get<mtl::BindlessSet>();
-    auto &textures = r.Resources.get<TextureStore>();
-    const auto &environments = r.Resources.get<EnvironmentStore>();
-    ReleaseEnvironmentSamplerSlots(slots, environments);
-    ReleaseTextureSlots(slots, textures.Textures);
+    if (OwnsShading(r)) {
+        auto &slots = r.Resources.get<mtl::BindlessSet>();
+        ReleaseEnvironmentSamplerSlots(slots, r.Resources.get<const EnvironmentStore>());
+        ReleaseTextureSlots(slots, r.Resources.get<TextureStore>().Textures);
+    }
     r.Resources.erase<EnvironmentStore>();
     r.Resources.erase<TextureStore>();
 }
 void DeinitRenderStores(state::Registry &r) {
+    r.Resources.erase<MaterialRecords>();
     r.Resources.erase<GpuBuffers>();
 }
-void DeinitRenderStoreContext(state::Registry &r) { r.Resources.erase<mtl::BindlessSet>(); }
+void DeinitRenderStoreContext(state::Registry &r) {
+    r.Resources.erase<mtl::BufferContext>();
+    r.Resources.erase<mtl::BindlessSet>();
+}

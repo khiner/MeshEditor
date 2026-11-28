@@ -67,7 +67,7 @@ const mtl::RenderPipeline &LitPipeline(state::Registry &r, MaterialPatterns::Pre
 }
 // The lobes the preview of the material record shades: those its values make live, without transmission, and those its graph's computed inputs make live.
 PbrFeatureMask PreviewFeatures(const state::Registry &r, uint32_t material) {
-    const auto features = PbrFeaturesOf(r.Resources.get<const GpuBuffers>().Materials.GetSpan<PBRMaterial>(), std::array{material}) & ~FeatureBit(PbrFeature::Transmission);
+    const auto features = PbrFeaturesOf(r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>(), std::array{material}) & ~FeatureBit(PbrFeature::Transmission);
     const auto patterns = PatternRecords(r.Resources.get<const MaterialPatterns>());
     return features | (material < patterns.size() && patterns[material].Program.Index != InvalidOffset ? PatternFeatures(patterns[material].Inputs) : PbrFeatureMask{});
 }

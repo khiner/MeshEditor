@@ -46,14 +46,14 @@ enum class SlotType : uint8_t {
 GPU_CONSTANT uint32_t SlotTypeCount = uint32_t(SlotType::Count);
 
 // Shared capacities keep CPU and GPU slot indices identical.
-// Corpus peaks are 40 buffers, 85 samplers, and 14 images, and arena-backed resources do not scale with scene size.
+// A registry holds about 150 slots of the Buffer type whatever its scene, since arena-backed resources do not scale with scene size, and a set holds the buffers of each registry that borrows it.
 constexpr uint32_t SlotCapacity(BindKind kind) {
     switch (kind) {
         case BindKind::Uniform:
         case BindKind::UniformDynamic: return 1;
         case BindKind::Image:
         case BindKind::Sampler: return 1024;
-        case BindKind::Buffer: return 256;
+        case BindKind::Buffer: return 512;
     }
     return 0;
 }
@@ -127,7 +127,7 @@ template<typename ImageT> struct BindlessSetT {
     GpuArray<BindlessBufferRef, SlotCapacity(BindKind::Buffer)> CornerColorBuffer;
     GpuArray<BindlessBufferRef, SlotCapacity(BindKind::Buffer)> CornerUvBuffer;
 };
-GPU_CONSTANT uint32_t BindlessTableSize = 79872;
+GPU_CONSTANT uint32_t BindlessTableSize = 118784;
 
 #ifdef __METAL_VERSION__
 using BindlessSet = BindlessSetT<texture2d<float, access::read>>;

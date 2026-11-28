@@ -1,4 +1,5 @@
 #include "GraphFixture.h"
+#include "TestGpu.h"
 #include "action/Io.h"
 #include "gpu/PbrFeature.h"
 #include "graph/MaterialGraphs.h"
@@ -636,9 +637,99 @@ void ExportRoundTrips(GraphFixture &f, GraphFixture &g, GraphFixture &h) {
 }
 } // namespace
 
+// A second registry on the mtl::Gpu draws the document's materials in place on a mesh of its own, with ray tracing: a graph material that reads a named attribute, and a material of values alone.
+// Each edit of a material reaches the second registry's next frame, a named attribute resolves on its own mesh, and the document's bytes, sampler anisotropy and replay stay as they were.
+void BorrowedShading(GraphFixture &f) {
+    boost::ut::test("borrowed shading") = [&f] {
+        const Scratch scratch{f, "borrowed-shading"};
+        auto &r = f.R;
+        const auto built = Build(f, TintCube(AttributeDomain::Vertex));
+        // The document's anisotropic filtering leaves its default.
+        MaterialView(f);
+        f.Do(action::object::AddMaterial{0u, built.Mesh});
+        const auto graphed = NewestMaterial(f);
+        f.Do(AddMaterialGraph{graphed});
+        const auto read = f.Append(graphed, "geompropvalue", {Literal("default", vec3{.1f, .2f, .9f}), Text("geomprop", "tint")});
+        LinkInput(f, graphed, read, PbrInput::BaseColor);
+        f.Do(action::object::AddMaterial{1u, built.Mesh});
+        const auto plain = NewestMaterial(f);
+        SetField(f, plain, Offset(&PBRMaterial::BaseColorFactor), vec4{.9f, .1f, .1f, 1.f});
+        f.Image();
+        const auto anisotropy = r.Resources.get<const ActiveSamplerAnisotropy>().Value;
+        auto document = f.P->History.MaterializeLive();
+
+        state::Registry b;
+        b.Resources.borrow(*TestGpu);
+        InitEngine(b, &r);
+        SetupDocument(b);
+        action::io::Apply(b, action::io::LoadDefaultScene{});
+        ProcessComponentEvents(b);
+        const auto viewport = FirstViewport(b);
+        b.replace<ViewportPanel>(viewport, ViewportPanel{.Extent = {64, 64}});
+        b.patch<ViewportDisplay>(viewport, [](auto &display) {
+            display.ViewportShading = display.FillMode = ViewportShadingMode::Rendered;
+            display.ShowOverlays = false;
+            display.RayTracing.Enabled = true;
+        });
+        // The second registry's cube draws the material at the document's record index.
+        const auto draw = [&](state::Entity material) {
+            auto &meshes = b.Resources.get<MeshStore>();
+            for (const auto mesh : b.view<const graph::GeometryGraph>()) std::ranges::fill(meshes.EditPrimitiveMaterials(*DrawnStoreId(b, mesh)), r.get<const Material>(material).Index);
+        };
+        const auto image = [&] {
+            // The document settles before the registry that draws its materials.
+            f.P->Settle();
+            ProcessComponentEvents(b);
+            for (int frame = 0; frame < 8; ++frame) {
+                b.edit<Viewport>(viewport).RenderRequested = true;
+                SubmitViewports(b);
+                WaitForRender(b);
+            }
+            expect(RayTracingActive(b.get<const Viewport>(viewport)));
+            const auto &shown = b.get<const Viewport>(viewport).Targets.Screen->FinalColorImage;
+            return ReadbackImageRgba8(TestGpu->get<const mtl::Context>(), shown, 0, 0, shown.Extent);
+        };
+        const auto unchanged = [&] { return f.P->History.MaterializeLive() == document && r.Resources.get<const ActiveSamplerAnisotropy>().Value == anisotropy; };
+
+        const auto unlit = image();
+        draw(graphed);
+        // The second registry's cube stores no "tint", so the read shows its default, which the edit changes.
+        const auto blue = image();
+        expect(blue != unlit);
+        expect(unchanged());
+        SetLiteral(f, read, "default", vec3{.9f, .2f, .1f});
+        document = f.P->History.MaterializeLive();
+        const auto red = image();
+        // The two defaults differ in which of the first and third channels is the stronger.
+        const auto first_stronger = [](std::span<const std::byte> pixels) {
+            uint64_t first = 0, third = 0;
+            for (size_t i = 0; i + 4u <= pixels.size(); i += 4u) {
+                first += uint8_t(pixels[i]);
+                third += uint8_t(pixels[i + 2u]);
+            }
+            return first > third;
+        };
+        expect(first_stronger(red) != first_stronger(blue));
+
+        draw(plain);
+        const auto first = image();
+        expect(first != red);
+        SetField(f, plain, Offset(&PBRMaterial::BaseColorFactor), vec4{.1f, .9f, .1f, 1.f});
+        document = f.P->History.MaterializeLive();
+        expect(image() != first);
+        expect(unchanged());
+
+        WaitForRender(b);
+        DeinitViewport(b);
+        f.Audit();
+        f.ValidateReplay();
+    };
+}
+
 void TestMaterialGraphs() {
     if (!Render) return;
     GraphFixture f, g, h;
     Equivalences(f);
+    BorrowedShading(f);
     ExportRoundTrips(f, g, h);
 }

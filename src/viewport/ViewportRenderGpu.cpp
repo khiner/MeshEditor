@@ -53,6 +53,7 @@
 #include "project/store/Hash.h"
 #include "render/ClusterLod.h"
 #include "render/Encoding.h"
+#include "render/GpuBufferOps.h"
 #include "render/GpuSceneState.h"
 #include "render/MaterialComponents.h"
 #include "render/MaterialPatterns.h"
@@ -62,6 +63,7 @@
 #include "render/ObjectGeometry.h"
 #include "render/Pipelines.h"
 #include "render/RayFilm.h"
+#include "render/RenderStores.h"
 #include "render/SceneUpdates.h"
 #include "render/Textures.h"
 #include "scene/CameraLens.h"
@@ -1061,6 +1063,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     if (lighting.UseSceneLights) pbr_features |= PbrFeature::SceneLights;
     const auto view_at = [&](uint32_t offset) -> SceneViewUBO & { return *reinterpret_cast<SceneViewUBO *>(viewport.SceneViewUBO.Contents().data() + offset); };
     auto &canonical = view_at(ubo_offset);
+    const auto materials = MaterialsFor(r, canonical);
     RayTracingMaterials usage;
     bool ray_tracing = show_rendered && settings.RayTracing.Enabled && settings.DebugChannel == DebugChannel::None;
     viewport.RayTracingStatus.clear();
@@ -1073,7 +1076,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         if (!ctx.Device->supportsFamily(MTL::GPUFamilyApple10) || !ctx.Device->supportsRaytracing()) viewport.RayTracingStatus = "Ray tracing requires an M5 or newer GPU.";
         else {
             const bool classify = !is_edit_mode && !canonical.IsTransforming && canonical.RayShadowSamples > 1u && lighting.UseSceneLights && canonical.LightCount;
-            usage = RayTracingMaterialUsage(meshes, buffers, canonical, instance_states, classify);
+            usage = RayTracingMaterialUsage(meshes, buffers, materials, instance_states, classify);
             // Edit-mode hidden faces require per-hit rejection.
             if (!is_edit_mode && !HasFeature(pbr_features, PbrFeature::Transmission) && (usage.OpaqueSingleSided || usage.OpaqueDoubleSided)) {
                 pbr_features |= PbrFeature::OpaqueShadows;
@@ -1109,7 +1112,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         pbr_features |= PbrFeature::MultipleShadowSamples;
     if (HasFeature(pbr_features, PbrFeature::MultipleShadowSamples) && (ray_blended || ray_glass) && !usage.ComplexCasterSlots.empty())
         pbr_features |= PbrFeature::BoundedAreaShadows;
-    const auto materials = buffers.MaterialsFor(ray_view);
     ray_view.RayActive = ray_tracing;
     const bool real_transmission = !ray_tracing && RealTransmission(r, viewport_entity, settings, scene_state.MeshPbrFeatures);
     const auto &samplers = viewport.Samplers;
@@ -1142,7 +1144,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     uint64_t hit_instances{};
     if (ray_tracing && draw_scene) {
         if (!viewport.Rays) viewport.Rays = std::make_unique<RayTracingScene>(chain.Cmd.Ctx);
-        hit_instances = viewport.Rays->Build(chain, meshes, buffers, ray_view, instance_states, r, pipelines.Main);
+        hit_instances = viewport.Rays->Build(chain, meshes, buffers, ray_view, materials, instance_states, r, pipelines.Main);
         ray_tracing = hit_instances != 0;
         ray_view.RayInstanceCount = viewport.Rays->InstanceCount();
     }
@@ -1158,7 +1160,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
     // A material in view that computes inputs makes its computed lobes live, and the points it shades read them from the pattern words.
     auto &patterns = r.Resources.get<MaterialPatterns>();
-    const auto drawn_patterns = show_rendered ? DrawnPatternFeatures(patterns, meshes, buffers, canonical, instance_states) : DrawnPatterns{};
+    const auto drawn_patterns = show_rendered ? DrawnPatternFeatures(patterns, meshes, buffers, materials, instance_states) : DrawnPatterns{};
     pbr_features |= drawn_patterns.Features;
     const auto main_extent = targets.Screen->SceneColorImage.Extent;
     auto *const pattern_targets = targets.EnsurePatternResources(r.Resources.get<const mtl::Context>(), buffers.Ctx, HasFeature(pbr_features, PbrFeature::Patterns) ? patterns.Words : 0u, ray_tracing ? main_extent.Width * main_extent.Height * RayLightingLobeCount(ray_glass, traced_diffuse) : 0u, drawn_patterns.Transparent);
@@ -1236,7 +1238,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         }
         append(meshes.Arenas().PrimitiveMaterials.Buffer.GetSpan<std::byte>());
         // A pattern's values are its inputs, as a material's record is its own.
-        for (const auto values : patterns.Values) append(buffers.OpValues.Get(values));
+        for (const auto values : patterns.Values) append(ShadingRegistry(r).Resources.get<const GpuBuffers>().OpValues.Get(values));
         append(denoise);
         append(traced_diffuse);
         if (ray_view.RayFastGI) append(settings.RayTracing.FastGiResolution);
@@ -1333,7 +1335,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         (need_visibility || wire_meshlets || bone_meshlets > 0u || normal_meshlets > 0u ||
          element_overlay_meshlets > 0u);
     const bool xray_fill = xray && show_fill && meshlet_fill;
-    const bool transparent = xray_fill || (!ray_tracing && show_rendered && (real_transmission || std::ranges::any_of(buffers.Materials.GetSpan<PBRMaterial>(), [](const auto &m) { return m.AlphaMode == MaterialAlphaMode::Blend; })));
+    const bool transparent = xray_fill || (!ray_tracing && show_rendered && (real_transmission || std::ranges::any_of(r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>(), [](const auto &m) { return m.AlphaMode == MaterialAlphaMode::Blend; })));
     const auto &current_view_proj = ray_view.ViewProj;
     const bool disocclusion_possible = viewport.OcclusionStale ||
         std::memcmp(&current_view_proj, &targets.Screen->DepthPyramidViewProj, sizeof(mat4)) != 0; // NOLINT(bugprone-suspicious-memory-comparison)
@@ -2389,7 +2391,7 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .PosedFaceNormalNodesSlot = buffers.PosedFaceNormals.Nodes.Buffer.Slot,
         .PosedMorphNormalDeltaSlot = buffers.PosedMorphNormalDeltas.Values.Buffer.Slot,
         .PosedMorphNormalNodesSlot = buffers.PosedMorphNormalDeltas.Nodes.Buffer.Slot,
-        .MaterialSlot = buffers.Materials.Slot,
+        .MaterialSlot = r.Resources.get<const MaterialRecords>().Slot,
         .PrimitiveMaterialSlot = mesh_slots.PrimitiveMaterial,
         .MeshRecordSlot = render.MeshRecords.Buffer.Slot,
         .InstanceRecordSlot = buffers.Instances.RecordBuffer.Slot,

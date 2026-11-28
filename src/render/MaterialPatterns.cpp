@@ -32,7 +32,7 @@ uint32_t PatternLodAttributes(const MaterialPattern &pattern, bool authored_tang
     return (needs & OpNeedsTexcoords ? Texcoords : 0u) | (authored_tangents && (needs & OpNeedsTangent) ? uint32_t(MeshAttributeBit_Tangent) : 0u);
 }
 
-DrawnPatterns DrawnPatternFeatures(const MaterialPatterns &patterns, const MeshStore &meshes, const GpuBuffers &buffers, const SceneViewUBO &view, std::span<const uint8_t> instance_states) {
+DrawnPatterns DrawnPatternFeatures(const MaterialPatterns &patterns, const MeshStore &meshes, const GpuBuffers &buffers, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states) {
     if (!patterns.Records || instance_states.empty()) return {};
     const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
     std::vector<uint32_t> drawn;
@@ -40,7 +40,6 @@ DrawnPatterns DrawnPatternFeatures(const MaterialPatterns &patterns, const MeshS
         if (const auto mesh = instances[slot].Mesh; mesh != InvalidOffset && !(instance_states[slot] & InstanceStateHidden)) drawn.push_back(mesh);
     }
     SortUnique(drawn);
-    const auto materials = buffers.MaterialsFor(view);
     const auto records = PatternRecords(patterns);
     DrawnPatterns drawn_patterns;
     uint32_t inputs = 0u;

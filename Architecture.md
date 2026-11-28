@@ -1,4 +1,4 @@
-# Architecture & engineering policies
+#Architecture &engineering policies
 
 - Target Apple Silicon on macOS 27 or later.
     - Use host-visible unified-memory buffers for direct CPU/GPU writes.
@@ -10,16 +10,15 @@
 - One `mtl::Gpu` per process owns the device-lifetime resources: the context and queue, shader libraries, pipelines and programs.
   Every registry borrows it, so registries share one queue and each pipeline compiles once.
 - `state::Registry` owns entity allocation, native component pages, domain resources, and dirty sets.
+    - A registry can draw another registry's materials in place: it borrows that registry's bindless set, material records, textures and environments, holds none of its own, and never writes them.
+      Its pattern records are its own, since they resolve named attributes on its own meshes.
     - Component and resource access uses fixed compile-time schema slots, with no runtime type lookup.
     - Keep component definitions, registration, and encoding in their owning domain TUs.
     - Each component is Persistent, Workspace, or Derived, declared in its domain's snapshot registration.
       Workspace components belong to the Persistent component that defines their entity's kind, are emplaced and removed with it, and belong to the identity through its returns from history.
       A fresh identity starts from defaults.
-      Every recorded action references the workspace page version captured before it runs; document navigation leaves the live workspace in place.
-      Action payloads contain intent, and execution reads document state and the captured workspace.
-    - Reads return const values.
-      Use `edit` to capture before a write, or `patch` to also publish an update.
-      Mutable views capture each value they expose; use const views for reading.
+      Every recorded action references the workspace page version captured before it runs;
+document navigation leaves the live workspace in place.Action payloads contain intent, and execution reads document state and the captured workspace.- Reads return const values.Use `edit` to capture before a write, or `patch` to also publish an update.Mutable views capture each value they expose; use const views for reading.
     - Create/update/destroy publish lifecycle changes.
       Destroy handlers observe the old value.
       A scene reset drops components without handlers, and each resource holding scene state declares `Reset(T &, Registry &)` to restore its post-init state.

@@ -20,7 +20,7 @@ uint32_t PbrFeaturesOf(std::span<const PBRMaterial> materials, std::span<const u
 }
 
 std::vector<state::Entity> MaterialsByIndex(const state::Registry &r) {
-    std::vector<state::Entity> entities(r.Resources.get<const GpuBuffers>().Materials.Count<PBRMaterial>(), state::Null);
+    std::vector<state::Entity> entities(r.Resources.get<MaterialRecords>().Count<PBRMaterial>(), state::Null);
     for (const auto [e, material] : r.view<const Material>().each()) entities[material.Index] = e;
     return entities;
 }
@@ -37,7 +37,7 @@ uint32_t MaterialIndexOf(const state::Registry &r, state::Entity material) {
 }
 
 state::Entity AddMaterial(state::Registry &r, const PBRMaterial &value, std::string name) {
-    auto &materials = r.Resources.get<GpuBuffers>().Materials;
+    auto &materials = r.Resources.get<MaterialRecords>();
     const auto used = MaterialsByIndex(r);
     // The default record at index 0 is never free.
     const auto index = uint32_t(std::find(used.begin() + 1, used.end(), state::Null) - used.begin());

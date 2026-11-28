@@ -352,7 +352,7 @@ void Apply(state::Registry &r, const Action &action) {
             [&]<typename T>(const UpdateMaterial<T> &a) {
                 const auto *material = r.valid(a.Material) ? r.try_get<const Material>(a.Material) : nullptr;
                 if (!material) return Fail(r, "The material does not exist");
-                r.Resources.get<GpuBuffers>().Materials.Update(std::as_bytes(std::span{&a.Value, 1}), uint64_t(material->Index) * sizeof(PBRMaterial) + a.Offset);
+                r.Resources.get<MaterialRecords>().Update(std::as_bytes(std::span{&a.Value, 1}), uint64_t(material->Index) * sizeof(PBRMaterial) + a.Offset);
                 r.Resources.get<RenderChanges>().Materials.emplace(a.Material);
                 if constexpr (std::same_as<T, uint32_t>) {
                     // A texture slot is an unsigned field, and the document page shows it as a reference.

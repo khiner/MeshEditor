@@ -893,7 +893,7 @@ SceneCounts CountScene(SceneFixture &f) {
         .MeshHandles = f.R.storage<MeshHandle>().size(),
         .Textures = c.get<TextureStore>().Textures.size(),
         .PendingUploads = c.get<TextureStore>().PendingUploads.size(),
-        .Materials = c.get<GpuBuffers>().Materials.Count<PBRMaterial>(),
+        .Materials = c.get<MaterialRecords>().Count<PBRMaterial>(),
         .MaterialNames = f.R.storage<Material>().size(),
         .MaterializedTextures = f.R.storage<MaterializedTexture>().size(),
         .Environments = c.get<EnvironmentStore>().Imported.size(),

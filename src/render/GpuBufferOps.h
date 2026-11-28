@@ -16,5 +16,7 @@ void CopyInstances(state::Registry &, uint32_t src_offset, uint32_t dst_offset, 
 // Zeroes the slots' states in each shown scene.
 void ClearInstanceStates(const state::Registry &, Range);
 
+// The material records the view draws: those of its motion blur pose, or the live ones.
+std::span<const PBRMaterial> MaterialsFor(const state::Registry &, const SceneViewUBO &);
 // Copies the poses, materials and each shown scene's lights of the scene evaluated at the capture time.
 void CaptureRenderPose(const state::Registry &, GpuBuffers::RenderPose &dst, const GpuBuffers::RenderPose *previous = nullptr);

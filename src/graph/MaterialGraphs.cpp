@@ -15,6 +15,7 @@
 #include "render/MaterialPatterns.h"
 #include "render/MaterialPreview.h"
 #include "render/RenderChanges.h"
+#include "render/RenderStores.h"
 #include "render/Textures.h"
 #include "scene/Entity.h"
 #include "state/Registry.h"
@@ -31,6 +32,8 @@ namespace graph {
 struct MaterialGraphChanges {
     state::DirtySet Changed, Meshes;
     uint64_t Revision{};
+    // In a registry that borrows its shading, the owner's revision its pattern records hold.
+    uint64_t Borrowed{~uint64_t{0}};
     struct Preview {
         state::Entity Material;
         NodePath Path;
@@ -163,9 +166,10 @@ void CompileMaterials(state::Registry &r, std::span<const state::Entity> materia
 
 // Appends the pattern's image table of the textures, and its attribute directory where its program reads named attributes, to the words, at the word offsets the pattern takes.
 // The directory holds the count of mesh records, the word of a table holding no attribute, then each record's table word, which is InvalidOffset for a record `drawn` lacks.
-void AppendTables(const state::Registry &r, std::vector<uint32_t> &words, MaterialPattern &pattern, std::span<const state::Entity> textures, std::span<const ops::Attribute> attributes, std::span<const uint32_t> drawn) {
+// The textures are those of `materials`, the registry holding the material, and the records those of `meshes`, the store of the registry that draws it.
+void AppendTables(const state::Registry &materials, const MeshStore &meshes, std::vector<uint32_t> &words, MaterialPattern &pattern, std::span<const state::Entity> textures, std::span<const ops::Attribute> attributes, std::span<const uint32_t> drawn) {
     pattern.Program.Images.Offset = uint32_t(words.size());
-    for (const auto texture : textures) words.append_range(std::bit_cast<std::array<uint32_t, 2>>(DocumentImage(r, texture).Texture));
+    for (const auto texture : textures) words.append_range(std::bit_cast<std::array<uint32_t, 2>>(DocumentImage(materials, texture).Texture));
     if (attributes.empty()) return;
     const auto append = [&](std::span<const OpAttributeRef> table) {
         const auto at = uint32_t(words.size());
@@ -178,29 +182,31 @@ void AppendTables(const state::Registry &r, std::vector<uint32_t> &words, Materi
     words.push_back(0u);
     words.resize(words.size() + ids, InvalidOffset);
     words[pattern.Program.Attributes.Offset + 1u] = append(std::vector<OpAttributeRef>(attributes.size()));
-    const auto &meshes = r.Resources.get<const MeshStore>();
     for (const auto id : drawn) words[pattern.Program.Attributes.Offset + 2u + id] = append(MaterialAttributes(meshes, id, ops::Domain::Surface, attributes));
 }
 
 // Writes the pattern of each material by record index, then each pattern's image table and attribute directory, into a new records buffer, or releases it where no material computes inputs.
 // Records that hold what the buffer holds leave it as it is.
+// The materials and their programs are those of the registry whose shading `r` draws with, and the mesh records the patterns resolve named attributes on are its own.
 // Returns whether the records changed.
 bool WritePatterns(state::Registry &r) {
     auto &patterns = r.Resources.get<MaterialPatterns>();
     auto &buffers = r.Resources.get<GpuBuffers>();
-    const auto programs = r.view<const MaterialProgram, const Material>();
-    if (std::ranges::none_of(programs, [&](state::Entity e) { return r.get<const MaterialProgram>(e).Program.has_value(); })) {
+    const auto &m = ShadingRegistry(r);
+    const auto value_slot = m.Resources.get<const GpuBuffers>().OpValues.Buffer.Slot;
+    const auto programs = m.view<const MaterialProgram, const Material>();
+    if (std::ranges::none_of(programs, [&](state::Entity e) { return m.get<const MaterialProgram>(e).Program.has_value(); })) {
         const bool held = bool(patterns.Records);
         if (held) Reset(patterns, r);
         return held;
     }
-    const auto count = buffers.Materials.Count<PBRMaterial>();
+    const auto count = r.Resources.get<const MaterialRecords>().Count<PBRMaterial>();
     patterns.Count = count;
     patterns.Values.clear();
     patterns.Words = 0u;
     // A pattern reading named attributes reads, for the mesh drawing it, the attribute table resolved on that mesh's record, which each drawn record holds.
     std::vector<uint32_t> drawn;
-    if (std::ranges::any_of(programs, [&](state::Entity e) { return !r.get<const MaterialProgram>(e).Attributes.empty(); })) {
+    if (std::ranges::any_of(programs, [&](state::Entity e) { return !m.get<const MaterialProgram>(e).Attributes.empty(); })) {
         for (const auto e : r.view<const EvaluatedMesh>())
             if (const auto id = DrawnStoreId(r, e)) drawn.push_back(*id);
         for (const auto e : r.view<const MeshHandle>())
@@ -211,13 +217,13 @@ bool WritePatterns(state::Registry &r) {
     std::vector<uint32_t> words(count * sizeof(MaterialPattern) / sizeof(uint32_t)); // The records, then their tables
     for (const auto [material, program, record] : programs.each()) {
         if (!program.Program || record.Index >= count) continue;
-        const auto *block = r.try_get<const OpValueBlock>(material);
+        const auto *block = m.try_get<const OpValueBlock>(material);
         auto &pattern = records[record.Index] = {
-            .Program = {.Index = *program.Program, .Needs = program.Needs, .Values = {buffers.OpValues.Buffer.Slot, (block ? block->Block.Offset : 0u) + program.Base}},
+            .Program = {.Index = *program.Program, .Needs = program.Needs, .Values = {value_slot, (block ? block->Block.Offset : 0u) + program.Base}},
             .Inputs = program.Inputs,
             .Words = program.Words,
         };
-        AppendTables(r, words, pattern, program.Images, program.Attributes, drawn);
+        AppendTables(m, r.Resources.get<const MeshStore>(), words, pattern, program.Images, program.Attributes, drawn);
         if (block) patterns.Values.push_back(block->Block);
         patterns.Words = std::max(patterns.Words, program.Words);
     }
@@ -348,7 +354,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         document.Outputs.emplace_back(input, SurfaceInputType(socket));
         computed[socket] = uint32_t(o);
     }
-    const auto &record = r.Resources.get<const GpuBuffers>().Materials.GetSpan<PBRMaterial>()[r.get<const Material>(material).Index];
+    const auto &record = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[r.get<const Material>(material).Index];
     const auto words = [](auto... values) { return mx::Value{std::vector<uint32_t>{std::bit_cast<uint32_t>(values)...}}; };
     const auto color = [&](vec3 c) { return words(c.x, c.y, c.z); };
     // Each gltf_pbr input a Surface input computes reads its graph output, and the material's values give the others.
@@ -542,6 +548,17 @@ void NoteMaterialValues(state::Registry &r) { ++r.Resources.get<MaterialGraphCha
 void SettleMaterialGraphs(state::Registry &r) {
     auto &all_changes = r.Resources.get<MaterialGraphChanges>();
     auto &changes = all_changes.Changed;
+    // A registry that borrows its shading compiles nothing, and its patterns follow the owner's materials and its own meshes.
+    if (!OwnsShading(r)) {
+        const auto revision = ShadingRegistry(r).Resources.get<const MaterialGraphChanges>().Revision;
+        const bool meshes = !all_changes.Meshes.empty();
+        all_changes.Meshes.clear();
+        changes.clear();
+        if (std::exchange(all_changes.Borrowed, revision) == revision && !meshes) return;
+        WritePatterns(r);
+        r.Resources.get<RenderChanges>().Materials.emplace(state::Document);
+        return;
+    }
     // A mesh's change reaches the attribute tables of the patterns that read named attributes.
     const bool attributes = !all_changes.Meshes.empty() && std::ranges::any_of(r.view<const MaterialProgram>(), [&](state::Entity e) { return !r.get<const MaterialProgram>(e).Attributes.empty(); });
     all_changes.Meshes.clear();
@@ -571,9 +588,12 @@ void SettleMaterialGraphs(state::Registry &r) {
 
 void ResetPrograms(state::Registry &r) {
     r.Resources.get<MaterialPatterns>().Previews.reset();
-    std::vector<state::Entity> materials{std::from_range, r.view<const MaterialGraph>()};
-    SortUnique(materials);
-    CompileMaterials(r, materials);
+    // A borrower's owner compiled its programs when it settled at the epoch.
+    if (OwnsShading(r)) {
+        std::vector<state::Entity> materials{std::from_range, r.view<const MaterialGraph>()};
+        SortUnique(materials);
+        CompileMaterials(r, materials);
+    }
     if (WritePatterns(r)) r.Resources.get<RenderChanges>().Materials.emplace(state::Document);
 }
 
@@ -617,7 +637,7 @@ std::optional<ImageTextures> MaterialPreviewOf(state::Registry &r, state::Entity
         };
         // The program's tables, where an attribute directory of no mesh record reads its table holding no attribute.
         std::vector<uint32_t> words;
-        AppendTables(r, words, pattern, graph.Images | std::views::transform(&OpImage::Texture) | std::ranges::to<std::vector>(), compiled.Program->Attributes, {});
+        AppendTables(r, r.Resources.get<const MeshStore>(), words, pattern, graph.Images | std::views::transform(&OpImage::Texture) | std::ranges::to<std::vector>(), compiled.Program->Attributes, {});
         if (!words.empty()) {
             tables.emplace(buffers.Ctx, std::as_bytes(std::span{words}), SlotType::Buffer, mtl::BufferLifetime::Workspace);
             pattern.Program.Images.Slot = tables->Slot;

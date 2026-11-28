@@ -1386,7 +1386,8 @@ ImportedMaterials ImportMaterials(state::Registry &r, const fastgltf::Asset &ass
 
     out.IndexByGltfMaterial.reserve(source_materials.size());
     out.EntityByGltfMaterial.reserve(source_materials.size());
-    buffers.Materials.Reserve((buffers.Materials.Count<PBRMaterial>() + source_materials.size()) * sizeof(PBRMaterial));
+    auto &records = r.Resources.get<MaterialRecords>();
+    records.Reserve((records.Count<PBRMaterial>() + source_materials.size()) * sizeof(PBRMaterial));
     for (uint32_t material_index = 0; material_index < source_materials.size(); ++material_index) {
         const auto src_name = material_index < asset.materials.size() ? std::string_view(asset.materials[material_index].name) : std::string_view{"DefaultMaterial"};
         const auto material_name = src_name.empty() ? std::format("Material{}", material_index) : std::string{src_name};
@@ -1456,7 +1457,7 @@ MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshe
     }
 
     auto created = CreateMeshes(r, sources);
-    const auto materials = r.Resources.get<const GpuBuffers>().Materials.GetSpan<PBRMaterial>();
+    const auto materials = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
     MeshEntities entities(source_meshes.size(), {state::Null, state::Null, state::Null});
     for (uint32_t part = 0; part < parts.size(); ++part) {
         auto &layout = layouts[part];
