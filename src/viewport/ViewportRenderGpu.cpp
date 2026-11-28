@@ -2327,9 +2327,9 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
     const auto &active_lighting = ActivePbrLighting(r, viewport_entity, settings);
     const bool use_scene_lights = is_pbr_mode && active_lighting.UseSceneLights;
     const bool use_scene_world = is_pbr_mode && active_lighting.UseSceneWorld;
-    const auto ibl = use_scene_world ? environments.SceneWorld.Ibl : StudioIbl(r, r.get<const StudioEnvironment>(viewport_entity).Name);
     const auto scene = SceneOf(r, viewport_entity);
     const auto *image_light = r.try_get<const ImageLight>(scene);
+    const auto ibl = use_scene_world ? MakeIblSamplers(SceneWorld(environments, image_light)) : StudioIbl(r, r.get<const StudioEnvironment>(viewport_entity).Name);
     const float env_intensity = use_scene_world && image_light ? image_light->Intensity : active_lighting.EnvIntensity;
     const mat3 env_rotation = [&]() -> mat3 {
         if (use_scene_world) return image_light ? ToMat3(image_light->Rotation) : mat3{1.f};

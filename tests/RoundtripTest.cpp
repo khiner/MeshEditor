@@ -655,6 +655,13 @@ size_t CompareGltfJson(const fs::path &a_path, const fs::path &b_path, std::stri
         const auto asset_b = gltf::ParseGltfAsset(b_path);
         if (asset_a && asset_b) {
             CompareMeshGeometry(*asset_a, *asset_b, all_diffs);
+            // Channels are re-emitted in another order, so each animation compares its channel count.
+            if (asset_a->animations.size() == asset_b->animations.size()) {
+                for (size_t i = 0; i < asset_a->animations.size(); ++i) {
+                    const auto count_a = asset_a->animations[i].channels.size(), count_b = asset_b->animations[i].channels.size();
+                    if (count_a != count_b) all_diffs.emplace_back(std::format("animationChannelCounts[{}]", i), std::format("{} vs {}", count_a, count_b));
+                }
+            }
             // External image URIs are relative to each exported document, so compare the referenced files.
             for (size_t i = 0; i < std::min(asset_a->images.size(), asset_b->images.size()); ++i) {
                 const auto *uri_a = std::get_if<fastgltf::sources::URI>(&asset_a->images[i].data);
@@ -872,9 +879,9 @@ void CheckCustomAttributes(state::Registry &r, bool integer_ids) {
 
 // Every count a load changes, so a failed load can prove it changed none of them.
 struct SceneCounts {
-    size_t Entities, MeshHandles, Textures, PendingUploads, Materials, MaterialNames, MaterializedTextures;
+    size_t Entities, MeshHandles, Textures, PendingUploads, Materials, MaterialNames, MaterializedTextures, Environments;
     uint64_t VertexBytes;
-    bool PendingEnvironment, SourceAssets;
+    bool SourceAssets;
     bool operator==(const SceneCounts &) const = default;
 };
 SceneCounts CountScene(SceneFixture &f) {
@@ -887,8 +894,8 @@ SceneCounts CountScene(SceneFixture &f) {
         .Materials = c.get<GpuBuffers>().Materials.Count<PBRMaterial>(),
         .MaterialNames = f.R.storage<Material>().size(),
         .MaterializedTextures = f.R.storage<MaterializedTexture>().size(),
+        .Environments = c.get<EnvironmentStore>().Imported.size(),
         .VertexBytes = c.get<MeshStore>().Arenas().Vertices.Buffer.UsedSize,
-        .PendingEnvironment = c.get<EnvironmentStore>().PendingImport.has_value(),
         .SourceAssets = f.R.all_of<gltf::SourceAssets>(state::Document),
     };
 }

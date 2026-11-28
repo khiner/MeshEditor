@@ -50,12 +50,16 @@ struct AnimationChannel {
     std::vector<float> Times;
     std::vector<float> Values;
     std::vector<float> Rest;
+
+    bool operator==(const AnimationChannel &) const = default;
 };
 
 // An entity's channels in one scene animation.
 struct AnimationClip {
     uint32_t Animation;
     std::vector<AnimationChannel> Channels;
+
+    bool operator==(const AnimationClip &) const = default;
 };
 
 struct AnimationClips {

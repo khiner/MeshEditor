@@ -31,6 +31,7 @@ template<> inline constexpr field::SpecTable<SceneLight> Specs<SceneLight>{
 struct ImageLight {
     quat Rotation{1, 0, 0, 0};
     float Intensity{1.f};
+    uint32_t Source{}; // The light's images, by index among the source assets' image-based lights.
 
     bool operator==(const ImageLight &) const = default;
 };

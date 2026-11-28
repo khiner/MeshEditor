@@ -3,10 +3,13 @@
 #include "RunSuites.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
+#include "gltf/GltfScene.h"
 #include "graph/Graph.h"
 #include "materialx/Library.h"
 #include "project/Assets.h"
+#include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
+#include "render/Textures.h"
 #include "selection/SelectionState.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
@@ -195,6 +198,25 @@ void TexturesReopenWithTwoViewports(Fixture &f) {
     f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
     r.patch<ViewCameraState>(viewport, [](auto &v) { v.Active = ViewCamera{vec3{1, 1, 1.5f}, vec3{}, v.Active.Data}; });
     f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::MaterialPreview});
+}
+
+// Each scene draws with the world of its own image light, and a scene without one with the empty world.
+void SceneImageLights(Fixture &f, std::string_view fixture, std::array<std::string_view, 2> worlds) {
+    auto &r = f.R;
+    f.Do(action::io::LoadGltf{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures" / fixture / std::format("{}.gltf", fixture)});
+    const auto viewport = FirstViewport(r);
+    f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Rendered});
+    // The floor fills the frame, so each image shows the light its scene's world casts.
+    f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
+    r.patch<ViewCameraState>(viewport, [](auto &v) { v.Active = ViewCamera{vec3{0, 1, .5f}, vec3{}, v.Active.Data}; });
+    std::array<std::vector<std::byte>, 2> images;
+    for (const auto scene : SortedEntities(r.view<const Scene>())) {
+        const auto index = r.get<const SourceIndex>(scene).Value;
+        f.Do(action::view::SetViewportScene{viewport, scene});
+        images[index] = f.Image();
+        expect(SceneWorld(r.Resources.get<const EnvironmentStore>(), r.try_get<const ImageLight>(scene)).Name == worlds[index]) << fixture << "scene" << index;
+    }
+    expect(images[0] != images[1]) << fixture;
 }
 
 // Drawing and object/face picking agree on visibility across viewport and material culling policies.
@@ -459,6 +481,9 @@ void TestProject() {
         Scenario(f, other, "extruded closed region visibility", ExtrudedClosedRegionVisibility);
         Scenario(f, other, "viewport backface policy", ViewportBackfacePolicy);
         Scenario(f, other, "textures reopen with two viewports", TexturesReopenWithTwoViewports);
+        Scenario(f, other, "image light on another scene", [](Fixture &f) { SceneImageLights(f, "ImageLightOtherScene", {"EmptySceneWorld", "Warm"}); });
+        Scenario(f, other, "image light on the default scene", [](Fixture &f) { SceneImageLights(f, "ImageLightDefaultScene", {"Warm", "EmptySceneWorld"}); });
+        Scenario(f, other, "image light per scene", [](Fixture &f) { SceneImageLights(f, "ImageLightPerScene", {"Warm", "Cool"}); });
         TestRayTracing(f);
     }
     Scenario(f, other, "object hierarchy", ObjectHierarchy);

@@ -453,7 +453,6 @@ void InitEngine(state::Registry &r) {
     const auto images_dir = Paths::Res() / "images";
     // Blender's default world background color in linear RGB, as a flat ambient-only IBL for scenes without a world.
     environments.EmptySceneWorld = BuildFlatColorEnvironment(ctx, slots, vec3{0.05f}, "EmptySceneWorld");
-    environments.SceneWorld = {.Ibl = MakeIblSamplers(environments.EmptySceneWorld), .Name = environments.EmptySceneWorld.Name};
 
     std::error_code ec;
     for (const auto &entry : std::filesystem::directory_iterator{images_dir / "studiolights" / "world", ec}) {

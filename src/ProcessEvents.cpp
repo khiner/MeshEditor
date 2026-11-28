@@ -254,34 +254,23 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         request();
     }
 
-    if (!render_changes.SceneWorld.empty()) {
+    // The source of each shown scene's image light loads once, and a source that fails leaves its scene the empty world.
+    for (const auto scene : r.view<const SceneBuffers, const ImageLight>()) {
+        const auto index = r.get<const ImageLight>(scene).Source;
+        if (environments.Imported.contains(index)) continue;
+        auto &imported = environments.Imported[index];
+        request();
         const auto *src = r.try_get<const gltf::SourceAssets>(state::Document);
-        if (src && src->ImageBasedLight && !environments.ImportedSceneWorld && !environments.PendingImport) {
-            const auto [diffuse_slot, specular_slot] = AllocateIblCubeSlots(slots);
-            environments.PendingImport = PendingEnvironmentImport{*src->ImageBasedLight, diffuse_slot, specular_slot};
-            environments.ClearRequested = false;
+        if (!src || index >= src->ImageBasedLights.size()) continue;
+        const auto &source = src->ImageBasedLights[index];
+        const auto [diffuse_slot, specular_slot] = AllocateIblCubeSlots(slots);
+        if (auto environment = MaterializeEnvironmentImport(r, slots, source, diffuse_slot, specular_slot, src->Images)) {
+            imported = std::move(*environment);
+        } else {
+            action::Fail(r, std::format("Cannot load EXT_lights_image_based '{}': {}", source.Name, environment.error()));
+            ReleaseCubeSamplerSlot(slots, diffuse_slot);
+            ReleaseCubeSamplerSlot(slots, specular_slot);
         }
-    }
-    // Cancel a stale pending EXT-IBL import before applying a later scene-world clear.
-    if (environments.ClearRequested) Reset(environments, r);
-    if (auto &pending_env = environments.PendingImport) {
-        if (const auto *src = r.try_get<const gltf::SourceAssets>(state::Document)) {
-            auto pre = MaterializeEnvironmentImport(r, slots, *pending_env, src->Images);
-            if (pre) {
-                auto &env = environments;
-                if (env.ImportedSceneWorld) {
-                    ReleaseCubeSamplerSlot(slots, env.ImportedSceneWorld->DiffuseEnv.SamplerSlot);
-                    ReleaseCubeSamplerSlot(slots, env.ImportedSceneWorld->SpecularEnv.SamplerSlot);
-                }
-                env.ImportedSceneWorld = std::move(*pre);
-                env.SceneWorld = {.Ibl = MakeIblSamplers(*env.ImportedSceneWorld), .Name = env.ImportedSceneWorld->Name};
-            } else {
-                action::Fail(r, std::format("Cannot load EXT_lights_image_based '{}': {}", pending_env->Source.Name, pre.error()));
-                ReleaseCubeSamplerSlot(slots, pending_env->DiffuseCubeSlot);
-                ReleaseCubeSamplerSlot(slots, pending_env->SpecularCubeSlot);
-            }
-        }
-        pending_env.reset();
     }
     // A selection edit captures the elements an edit mode change or a box select leaves selected into its node.
     const bool captures = r.all_of<graph::SelectionEditing>(state::Document) && r.any_of<PendingSetEditMode, PendingBoxSelect>(state::Document);
@@ -1215,7 +1204,6 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     render.PbrMeshFeatures.bind(r).on<PbrMeshFeatures>(On::Create | On::Update | On::Destroy);
     render.ActiveMaterialVariant.bind(r).on<MaterialVariants>(On::Create | On::Update);
     render.MaterializedTextures.bind(r).on<MaterializedTexture>(On::Create | On::Update);
-    render.SceneWorld.bind(r).on<gltf::SourceAssets>(On::Create | On::Update);
     render.SceneLight.bind(r).on<SceneLight>(On::Create | On::Update).on<RenderInstance>(On::Create).on<Hidden>(On::Destroy);
     render.MorphWeights.bind(r);
     render.SceneLighting.bind(r).on<ImageLight>(On::Create | On::Update);

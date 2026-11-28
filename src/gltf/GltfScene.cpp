@@ -915,13 +915,10 @@ SceneLight ConvertLight(const fastgltf::Light &light) {
     return pl;
 }
 
-std::optional<ImageBasedLight> ConvertIBL(const fastgltf::Asset &asset, size_t scene_index) {
-    const auto ibl_idx = ToIndex(asset.scenes[scene_index].imageBasedLightIndex, asset.imageBasedLights.size());
-    if (!ibl_idx) return std::nullopt;
-    const auto &src_ibl = asset.imageBasedLights[*ibl_idx];
+ImageBasedLight ConvertIBL(const fastgltf::ImageBasedLight &src_ibl, size_t index) {
     ImageBasedLight ibl{
         .SpecularImageSize = src_ibl.specularImageSize,
-        .Name = src_ibl.name.empty() ? std::format("ImageBasedLight{}", *ibl_idx) : std::string{src_ibl.name},
+        .Name = src_ibl.name.empty() ? std::format("ImageBasedLight{}", index) : std::string{src_ibl.name},
     };
     ibl.SpecularImageIndicesByMip.reserve(src_ibl.specularImages.size());
     for (const auto &mip : src_ibl.specularImages) {
@@ -966,7 +963,7 @@ void SelectObjects(state::Registry &r, std::vector<NodeEntity> ordered) {
     if (active != state::Null) r.emplace<Active>(active);
     for (const auto &[_, e] : ordered) r.emplace<Selected>(e);
 }
-std::expected<SourceAssets, std::string> ReadSourceAssets(state::Registry &r, const fastgltf::Asset &asset, const std::filesystem::path &stored_path, ExtrasMap &&extras, uint32_t scene_index) {
+std::expected<SourceAssets, std::string> ReadSourceAssets(state::Registry &r, const fastgltf::Asset &asset, const std::filesystem::path &stored_path, ExtrasMap &&extras) {
     SourceAssets sa{
         .Copyright = asset.assetInfo ? std::string{asset.assetInfo->copyright} : std::string{},
         .Generator = asset.assetInfo ? std::string{asset.assetInfo->generator} : std::string{},
@@ -974,8 +971,9 @@ std::expected<SourceAssets, std::string> ReadSourceAssets(state::Registry &r, co
         .AssetExtras = asset.assetInfo ? std::string{asset.assetInfo->extras} : std::string{},
         .AssetExtensions = asset.assetInfo ? std::string{asset.assetInfo->extensions} : std::string{},
         .ExtrasByEntity = std::move(extras),
-        .ImageBasedLight = ConvertIBL(asset, scene_index),
     };
+    sa.ImageBasedLights.reserve(asset.imageBasedLights.size());
+    for (size_t i = 0; i < asset.imageBasedLights.size(); ++i) sa.ImageBasedLights.emplace_back(ConvertIBL(asset.imageBasedLights[i], i));
     sa.ExtensionsRequired.reserve(asset.extensionsRequired.size());
     for (const auto &e : asset.extensionsRequired) sa.ExtensionsRequired.emplace_back(e);
     sa.Samplers.reserve(asset.samplers.size());
@@ -2225,7 +2223,7 @@ std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &sourc
     const auto scene_index = uint32_t(asset.defaultScene.value_or(0));
     if (scene_index >= asset.scenes.size()) return std::unexpected{LoadError{.Message = std::format("glTF '{}' has invalid default scene index.", source_path.string())}};
 
-    auto source_assets = ReadSourceAssets(r, asset, stored_path, std::move(extras), scene_index);
+    auto source_assets = ReadSourceAssets(r, asset, stored_path, std::move(extras));
     if (!source_assets) return std::unexpected{LoadError{.Message = std::move(source_assets.error())}};
     auto source_materials = ReadMaterials(asset);
 
@@ -2284,20 +2282,16 @@ std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &sourc
     for (uint32_t i = 0; i < asset.scenes.size(); ++i) {
         if (const auto light = ToIndex(asset.scenes[i].imageBasedLightIndex, asset.imageBasedLights.size())) {
             const auto &src_ibl = asset.imageBasedLights[*light];
-            r.emplace_or_replace<ImageLight>(scene_entities[i], ImageLight{Normalize(std::bit_cast<quat>(src_ibl.rotation)), std::max(0.f, src_ibl.intensity)});
+            r.emplace_or_replace<ImageLight>(scene_entities[i], ImageLight{Normalize(std::bit_cast<quat>(src_ibl.rotation)), std::max(0.f, src_ibl.intensity), *light});
+        } else {
+            r.remove<ImageLight>(scene_entities[i]);
         }
     }
     const bool imported_animation = ImportAnimations(r, asset, objects, armatures.Objects, materials.EntityByGltfMaterial, scene_entities);
 
-    auto &environments = r.Resources.get<EnvironmentStore>();
-    if (const auto &source_ibl = source_assets->ImageBasedLight) {
-        const auto [diffuse_slot, specular_slot] = AllocateIblCubeSlots(r.Resources.get<mtl::BindlessSet>());
-        environments.PendingImport = PendingEnvironmentImport{*source_ibl, diffuse_slot, specular_slot};
-        environments.ClearRequested = false;
-    } else {
-        environments.ClearRequested = true;
-    }
-    r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = source_assets->ImageBasedLight ? 1.f : 0.f;
+    // The environments of the replaced source assets release, and each shown scene's image light loads its new source.
+    ResetImportedEnvironments(r);
+    r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = r.all_of<ImageLight>(acting) ? 1.f : 0.f;
 
     {
         std::vector<NodeEntity> selected;

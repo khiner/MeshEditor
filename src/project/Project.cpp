@@ -391,8 +391,7 @@ void Project::AfterRestore() {
     // Restored sources can contain other pixels at a manifest's slots, so every texture and the IBL decode again.
     if (sources_changed) {
         ReleaseImportedTextures(R);
-        ResetImportedEnvironment(R);
-        R.Resources.get<RenderChanges>().SceneWorld.emplace(state::Document);
+        ResetImportedEnvironments(R);
     } else if (manifest_changed) {
         std::vector<MaterializedTexture> listed;
         for (const auto [_, texture] : R.view<const MaterializedTexture>().each()) listed.push_back(texture);

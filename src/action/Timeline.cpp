@@ -1,6 +1,5 @@
 #include "action/Timeline.h"
 #include "Variant.h"
-#include "gltf/SourceAssets.h"
 #include "render/LightComponents.h"
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
@@ -22,9 +21,8 @@ int WrapFrame(int frame, const TimelineRange &range) {
 void Apply(state::Registry &r, const Action &action) {
     // The active viewport presents the scene in its next frame step, with its authored lighting when it has some.
     const auto enter_presentation = [&] {
-        const auto *source_assets = r.try_get<const gltf::SourceAssets>(state::Document);
-        const bool explicit_ibl = source_assets && source_assets->ImageBasedLight.has_value();
         const auto scene = FrameScene(r);
+        const bool explicit_ibl = r.all_of<ImageLight>(scene);
         const bool scene_lights = std::ranges::any_of(r.view<const SceneLight>(), [&](state::Entity e) { return InScene(r, e, scene); });
         const auto lighting = explicit_ibl ? PresentationLighting::SceneImageLight :
             scene_lights                   ? PresentationLighting::SceneLights :

@@ -497,7 +497,25 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
 
     const auto scenes_ordered = OrderedScenes(r);
     const auto acting_scene = FrameScene(r);
-    const auto image_light_scenes = sa.ImageBasedLight ? scenes_ordered | std::views::filter([&](state::Entity e) { return r.all_of<ImageLight>(e); }) | std::ranges::to<std::vector>() : std::vector<state::Entity>{};
+    const auto rest_image_light = [&](state::Entity scene) {
+        auto light = r.get<const ImageLight>(scene);
+        OverlayRest(r, scene, state::Key<ImageLight>(), std::as_writable_bytes(std::span{&light, 1}));
+        return light;
+    };
+    // Scenes whose image lights are equal at rest and in animation share one exported light, which the first of them writes.
+    std::vector<state::Entity> image_light_scenes;
+    std::unordered_map<state::Entity, size_t> image_light_of;
+    for (const auto scene : scenes_ordered) {
+        if (const auto *light = r.try_get<const ImageLight>(scene); !light || light->Source >= sa.ImageBasedLights.size()) continue;
+        const auto rest = rest_image_light(scene);
+        const auto *clips = animation::ClipsOf(r, scene);
+        const auto first = std::ranges::find_if(image_light_scenes, [&](state::Entity other) {
+            const auto *other_clips = animation::ClipsOf(r, other);
+            return rest_image_light(other) == rest && (clips && other_clips ? clips->Clips == other_clips->Clips : clips == other_clips);
+        });
+        image_light_of.emplace(scene, size_t(first - image_light_scenes.begin()));
+        if (first == image_light_scenes.end()) image_light_scenes.emplace_back(scene);
+    }
 
     const auto compute_roots = [&](state::Entity scene) {
         std::vector<size_t> roots;
@@ -947,6 +965,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                             if (const auto it = light_entity_to_index.find(entity); it != light_entity_to_index.end()) target = pointer_channel(*row, it->second);
                             break;
                         case gltf::PointerSpace::ImageLight:
+                            // The first scene of a shared light writes its channels.
                             if (const auto it = std::ranges::find(image_light_scenes, entity); it != image_light_scenes.end()) target = pointer_channel(*row, size_t(it - image_light_scenes.begin()));
                             break;
                     }
@@ -1743,28 +1762,22 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         });
     }
 
-    if (const auto &src_ibl = sa.ImageBasedLight) {
-        fastgltf::ImageBasedLight source_ibl{.specularImageSize = src_ibl->SpecularImageSize, .name = src_ibl->Name};
-        source_ibl.specularImages.reserve(src_ibl->SpecularImageIndicesByMip.size());
-        for (const auto &mip : src_ibl->SpecularImageIndicesByMip) {
+    for (const auto se : image_light_scenes) {
+        const auto light = rest_image_light(se);
+        const auto &src_ibl = sa.ImageBasedLights[light.Source];
+        auto &ibl = asset.imageBasedLights.emplace_back(fastgltf::ImageBasedLight{.specularImageSize = src_ibl.SpecularImageSize, .name = src_ibl.Name});
+        ibl.intensity = light.Intensity;
+        ibl.rotation = fastgltf::math::fquat(light.Rotation.x, light.Rotation.y, light.Rotation.z, light.Rotation.w);
+        ibl.specularImages.reserve(src_ibl.SpecularImageIndicesByMip.size());
+        for (const auto &mip : src_ibl.SpecularImageIndicesByMip) {
             std::array<size_t, 6> faces{};
             for (size_t face = 0; face < 6; ++face) faces[face] = mip[face];
-            source_ibl.specularImages.emplace_back(faces);
+            ibl.specularImages.emplace_back(faces);
         }
-        if (src_ibl->IrradianceCoefficients) {
+        if (src_ibl.IrradianceCoefficients) {
             std::array<fastgltf::math::fvec3, 9> coeffs{};
-            for (size_t i = 0; i < 9; ++i) {
-                const auto &c = (*src_ibl->IrradianceCoefficients)[i];
-                coeffs[i] = std::bit_cast<fastgltf::math::fvec3>(c);
-            }
-            source_ibl.irradianceCoefficients = coeffs;
-        }
-        for (const auto se : image_light_scenes) {
-            auto light = r.get<const ImageLight>(se);
-            OverlayRest(r, se, state::Key<ImageLight>(), std::as_writable_bytes(std::span{&light, 1}));
-            auto &ibl = asset.imageBasedLights.emplace_back(source_ibl);
-            ibl.intensity = light.Intensity;
-            ibl.rotation = fastgltf::math::fquat(light.Rotation.x, light.Rotation.y, light.Rotation.z, light.Rotation.w);
+            for (size_t i = 0; i < 9; ++i) coeffs[i] = std::bit_cast<fastgltf::math::fvec3>((*src_ibl.IrradianceCoefficients)[i]);
+            ibl.irradianceCoefficients = coeffs;
         }
     }
 
@@ -1772,7 +1785,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     for (const auto se : scenes_ordered) {
         if (se == acting_scene) acting_emitted = asset.scenes.size();
         auto &scene = asset.scenes.emplace_back(fastgltf::Scene{.nodeIndices = compute_roots(se), .name = r.get<const Name>(se).Value});
-        if (const auto it = std::ranges::find(image_light_scenes, se); it != image_light_scenes.end()) scene.imageBasedLightIndex = size_t(it - image_light_scenes.begin());
+        if (const auto it = image_light_of.find(se); it != image_light_of.end()) scene.imageBasedLightIndex = it->second;
     }
     asset.defaultScene = acting_emitted.value_or(0);
 

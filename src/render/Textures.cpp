@@ -13,6 +13,7 @@
 #include "project/Assets.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
+#include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
 #include "render/Pipelines.h"
 #include "render/TextureRefs.h"
@@ -197,30 +198,35 @@ void ReleaseCubeSamplerSlot(mtl::BindlessSet &slots, uint32_t sampler_slot) {
     slots.Release({SlotType::CubeSampler, sampler_slot});
 }
 
-void ResetImportedEnvironment(state::Registry &r) {
-    auto &env = r.Resources.get<EnvironmentStore>();
-    if (env.ImportedSceneWorld) {
-        auto &slots = r.Resources.get<mtl::BindlessSet>();
-        ReleaseCubeSamplerSlot(slots, env.ImportedSceneWorld->DiffuseEnv.SamplerSlot);
-        ReleaseCubeSamplerSlot(slots, env.ImportedSceneWorld->SpecularEnv.SamplerSlot);
-        env.ImportedSceneWorld.reset();
+namespace {
+void ReleaseCubeSlots(mtl::BindlessSet &slots, const EnvironmentPrefiltered &environment) {
+    ReleaseCubeSamplerSlot(slots, environment.DiffuseEnv.SamplerSlot);
+    ReleaseCubeSamplerSlot(slots, environment.SpecularEnv.SamplerSlot);
+}
+void ReleaseImportedSlots(mtl::BindlessSet &slots, const EnvironmentStore &environments) {
+    for (const auto &[_, imported] : environments.Imported) {
+        if (imported) ReleaseCubeSlots(slots, *imported);
     }
-    env.SceneWorld = {.Ibl = MakeIblSamplers(env.EmptySceneWorld), .Name = env.EmptySceneWorld.Name};
+}
+} // namespace
+
+void ResetImportedEnvironments(state::Registry &r) {
+    auto &environments = r.Resources.get<EnvironmentStore>();
+    ReleaseImportedSlots(r.Resources.get<mtl::BindlessSet>(), environments);
+    environments.Imported.clear();
+}
+
+const EnvironmentPrefiltered &SceneWorld(const EnvironmentStore &environments, const ImageLight *light) {
+    const auto imported = light ? environments.Imported.find(light->Source) : environments.Imported.end();
+    return imported != environments.Imported.end() && imported->second ? *imported->second : environments.EmptySceneWorld;
 }
 
 void ReleaseEnvironmentSamplerSlots(mtl::BindlessSet &slots, const EnvironmentStore &environments) {
     for (const auto &hdri : environments.Hdris) {
-        if (hdri.Prefiltered) {
-            ReleaseCubeSamplerSlot(slots, hdri.Prefiltered->DiffuseEnv.SamplerSlot);
-            ReleaseCubeSamplerSlot(slots, hdri.Prefiltered->SpecularEnv.SamplerSlot);
-        }
+        if (hdri.Prefiltered) ReleaseCubeSlots(slots, *hdri.Prefiltered);
     }
-    if (environments.ImportedSceneWorld) {
-        ReleaseCubeSamplerSlot(slots, environments.ImportedSceneWorld->DiffuseEnv.SamplerSlot);
-        ReleaseCubeSamplerSlot(slots, environments.ImportedSceneWorld->SpecularEnv.SamplerSlot);
-    }
-    ReleaseCubeSamplerSlot(slots, environments.EmptySceneWorld.DiffuseEnv.SamplerSlot);
-    ReleaseCubeSamplerSlot(slots, environments.EmptySceneWorld.SpecularEnv.SamplerSlot);
+    ReleaseImportedSlots(slots, environments);
+    ReleaseCubeSlots(slots, environments.EmptySceneWorld);
 }
 
 TextureEntry CreateTextureEntry(
@@ -251,10 +257,9 @@ std::pair<uint32_t, uint32_t> AllocateIblCubeSlots(mtl::BindlessSet &slots) {
 
 std::expected<EnvironmentPrefiltered, std::string> MaterializeEnvironmentImport(
     const state::Registry &r, mtl::BindlessSet &slots,
-    const PendingEnvironmentImport &pending, const std::vector<gltf::Image> &images
+    const gltf::ImageBasedLight &ibl, uint32_t diffuse_slot, uint32_t specular_slot, const std::vector<gltf::Image> &images
 ) {
     const auto &ctx = r.Resources.get<const mtl::Context>();
-    const auto &ibl = pending.Source;
     std::vector<CubemapMipFacesF32> specular_mips;
     specular_mips.reserve(ibl.SpecularImageIndicesByMip.size());
     uint32_t specular_base_size = 0u;
@@ -308,7 +313,7 @@ std::expected<EnvironmentPrefiltered, std::string> MaterializeEnvironmentImport(
         specular_mips.emplace_back(std::move(faces));
     }
 
-    auto specular_env = CreateCubemapEntryFromMipFacesF32(ctx, slots, pending.SpecularCubeSlot, specular_mips, ibl.Name + "_specular");
+    auto specular_env = CreateCubemapEntryFromMipFacesF32(ctx, slots, specular_slot, specular_mips, ibl.Name + "_specular");
     if (!specular_env) return std::unexpected{std::move(specular_env.error())};
 
     std::vector<CubemapMipFacesF32> diffuse_mips;
@@ -316,7 +321,7 @@ std::expected<EnvironmentPrefiltered, std::string> MaterializeEnvironmentImport(
     if (ibl.IrradianceCoefficients) diffuse_mips.emplace_back(BuildDiffuseCubemapFromIrradiance(*ibl.IrradianceCoefficients));
     else diffuse_mips.emplace_back(specular_mips.back());
 
-    auto diffuse_env = CreateCubemapEntryFromMipFacesF32(ctx, slots, pending.DiffuseCubeSlot, diffuse_mips, ibl.Name + "_diffuse");
+    auto diffuse_env = CreateCubemapEntryFromMipFacesF32(ctx, slots, diffuse_slot, diffuse_mips, ibl.Name + "_diffuse");
     if (!diffuse_env) return std::unexpected{std::move(diffuse_env.error())};
 
     return EnvironmentPrefiltered{.DiffuseEnv = std::move(*diffuse_env), .SpecularEnv = std::move(*specular_env), .Name = ibl.Name};
@@ -420,7 +425,7 @@ EnvironmentPrefiltered CreateIblFromHdri(
 IblSamplers StudioIbl(state::Registry &r, std::string_view name) {
     auto &environments = r.Resources.get<EnvironmentStore>();
     auto &hdris = environments.Hdris;
-    if (hdris.empty()) return environments.SceneWorld.Ibl;
+    if (hdris.empty()) return MakeIblSamplers(environments.EmptySceneWorld);
     const auto it = std::ranges::find(hdris, name, &HdriEntry::Name);
     auto &hdri = it != hdris.end() ? *it : hdris.front();
     if (!hdri.Prefiltered) hdri.Prefiltered = CreateIblFromHdri(r.Resources.get<const mtl::Context>(), r.Resources.get<mtl::BindlessSet>(), GetPipelines(r), hdri.Path, hdri.Name);
@@ -431,8 +436,7 @@ void RebuildStudioEnvironments(state::Registry &r) {
     auto &slots = r.Resources.get<mtl::BindlessSet>();
     for (auto &hdri : r.Resources.get<EnvironmentStore>().Hdris) {
         if (!hdri.Prefiltered) continue;
-        ReleaseCubeSamplerSlot(slots, hdri.Prefiltered->DiffuseEnv.SamplerSlot);
-        ReleaseCubeSamplerSlot(slots, hdri.Prefiltered->SpecularEnv.SamplerSlot);
+        ReleaseCubeSlots(slots, *hdri.Prefiltered);
         hdri.Prefiltered.reset();
     }
 }
@@ -598,13 +602,4 @@ void Reset(TextureStore &textures, state::Registry &r) {
     textures.PendingUploads.clear();
 }
 
-void Reset(EnvironmentStore &env, state::Registry &r) {
-    if (auto &pending = env.PendingImport) {
-        auto &slots = r.Resources.get<mtl::BindlessSet>();
-        ReleaseCubeSamplerSlot(slots, pending->DiffuseCubeSlot);
-        ReleaseCubeSamplerSlot(slots, pending->SpecularCubeSlot);
-        pending.reset();
-    }
-    env.ClearRequested = false;
-    ResetImportedEnvironment(r);
-}
+void Reset(EnvironmentStore &, state::Registry &r) { ResetImportedEnvironments(r); }

@@ -1,0 +1,13 @@
+{
+  "asset": {"version": "2.0"},
+  "extensionsUsed": ["EXT_lights_image_based"],
+  "extensions": {"EXT_lights_image_based": {"lights": [{"name": "Warm", "irradianceCoefficients": [[0.799342, 0.417048, 0.139016], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], "specularImageSize": 2, "specularImages": [[0, 1, 2, 3, 4, 5]]}]}},
+  "scene": 0,
+  "scenes": [{"name": "Lit", "nodes": [0], "extensions": {"EXT_lights_image_based": {"light": 0}}}, {"name": "Plain", "nodes": [0]}],
+  "nodes": [{"name": "Floor", "mesh": 0}],
+  "meshes": [{"name": "Floor", "primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2}]}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-1, 0, -1], "max": [1, 0, 1]}, {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"}, {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48, "target": 34962}, {"buffer": 0, "byteOffset": 48, "byteLength": 48, "target": 34962}, {"buffer": 0, "byteOffset": 96, "byteLength": 12, "target": 34963}],
+  "buffers": [{"byteLength": 108, "uri": "data:application/octet-stream;base64,AACAvwAAAAAAAIC/AACAPwAAAAAAAIC/AACAPwAAAAAAAIA/AACAvwAAAAAAAIA/AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAACAAEAAAADAAIA"}],
+  "images": [{"name": "WarmPosX", "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGN4VqEBRAwQCgAtrgYZVHPERgAAAABJRU5ErkJggg=="}, {"name": "WarmNegX", "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGN4VqEBRAwQCgAtrgYZVHPERgAAAABJRU5ErkJggg=="}, {"name": "WarmPosY", "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGN4VqEBRAwQCgAtrgYZVHPERgAAAABJRU5ErkJggg=="}, {"name": "WarmNegY", "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGN4VqEBRAwQCgAtrgYZVHPERgAAAABJRU5ErkJggg=="}, {"name": "WarmPosZ", "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGN4VqEBRAwQCgAtrgYZVHPERgAAAABJRU5ErkJggg=="}, {"name": "WarmNegZ", "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGN4VqEBRAwQCgAtrgYZVHPERgAAAABJRU5ErkJggg=="}]
+}

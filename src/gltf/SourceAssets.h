@@ -107,7 +107,7 @@ struct SourceAssets {
     std::vector<Texture> Textures;
     std::vector<Image> Images;
     std::vector<Sampler> Samplers;
-    std::optional<ImageBasedLight> ImageBasedLight; // Source IBL definition.
+    std::vector<ImageBasedLight> ImageBasedLights; // The source EXT_lights_image_based lights, which a scene's ImageLight refers to by index.
 };
 } // namespace gltf
 

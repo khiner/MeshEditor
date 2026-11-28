@@ -9,6 +9,7 @@
 #include "state/Entity.h"
 #include <expected>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <variant>
 
@@ -97,25 +98,13 @@ struct HdriEntry {
     std::optional<EnvironmentPrefiltered> Prefiltered;
 };
 
-struct EnvironmentSelection {
-    IblSamplers Ibl;
-    std::string Name;
-};
-
-struct PendingEnvironmentImport {
-    gltf::ImageBasedLight Source;
-    uint32_t DiffuseCubeSlot, SpecularCubeSlot;
-};
+struct ImageLight;
 
 struct EnvironmentStore {
     std::vector<HdriEntry> Hdris;
-    std::optional<EnvironmentPrefiltered> ImportedSceneWorld;
-    EnvironmentPrefiltered EmptySceneWorld; // 1x1 flat-color cubemap used without an EXT_lights_image_based asset.
-    EnvironmentSelection SceneWorld;
-    // An EXT_lights_image_based import the next event pass materializes.
-    std::optional<PendingEnvironmentImport> PendingImport;
-    // Release the imported scene world on the next event pass.
-    bool ClearRequested{};
+    // The environment of each image light source a shown scene has drawn with, by source index, or none for a source that failed to load.
+    std::map<uint32_t, std::optional<EnvironmentPrefiltered>> Imported;
+    EnvironmentPrefiltered EmptySceneWorld; // 1x1 flat-color cubemap, the world of a scene without an image light.
 
     EnvironmentStore() = default;
     EnvironmentStore(const EnvironmentStore &) = delete;
@@ -195,8 +184,12 @@ struct DecodedTexture {
 std::expected<DecodedTexture, std::string> DecodeTextureSource(const state::Registry &, const PendingTextureUpload &, const std::vector<gltf::Image> &);
 // Uploads the decoded pixels and binds the sampler at the upload's slot.
 TextureEntry MaterializeTextureEntry(const mtl::Context &, TextureUploadBatch &, mtl::BindlessSet &, const PendingTextureUpload &, const DecodedTexture &, float max_anisotropy);
-std::expected<EnvironmentPrefiltered, std::string> MaterializeEnvironmentImport(const state::Registry &, mtl::BindlessSet &, const PendingEnvironmentImport &, const std::vector<gltf::Image> &);
-void ResetImportedEnvironment(state::Registry &);
+// Decodes and prefilters the light's images into cubemaps at the two cube sampler slots.
+std::expected<EnvironmentPrefiltered, std::string> MaterializeEnvironmentImport(const state::Registry &, mtl::BindlessSet &, const gltf::ImageBasedLight &, uint32_t diffuse_slot, uint32_t specular_slot, const std::vector<gltf::Image> &);
+// Releases every imported environment, so each shown scene's image light loads its source again.
+void ResetImportedEnvironments(state::Registry &);
+// The world a scene with the image light draws: its source's environment once loaded, and else the empty world.
+const EnvironmentPrefiltered &SceneWorld(const EnvironmentStore &, const ImageLight *);
 // Releases the imported and pending scene worlds and selects the empty one.
 void Reset(EnvironmentStore &, state::Registry &);
 // Release imported GPU textures while retaining the default white texture.
