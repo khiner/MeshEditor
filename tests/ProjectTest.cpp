@@ -515,6 +515,8 @@ int main(int argc, char **argv) {
 
     if (!Render) std::println("Skipping rendered-image comparisons (--no-render).");
     Paths::Init(MESHEDITOR_BUILD_DIR, MESHEDITOR_BUILD_DIR);
+    mtl::Gpu gpu;
+    TestGpu = &gpu;
     if (!benchmarks.empty()) {
         WriteRayTracingBenchmarks(benchmarks);
         return RunSuites();

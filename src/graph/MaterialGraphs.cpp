@@ -7,6 +7,7 @@
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshStore.h"
 #include "metal/Dispatch.h"
+#include "metal/Gpu.h"
 #include "ops/Evaluate.h"
 #include "project/Assets.h"
 #include "render/GpuBuffers.h"
@@ -569,11 +570,7 @@ void SettleMaterialGraphs(state::Registry &r) {
 }
 
 void ResetPrograms(state::Registry &r) {
-    r.Resources.erase<ops::Drivers>();
-    r.Resources.erase<mtl::ProgramRegistry>();
-    auto &patterns = r.Resources.get<MaterialPatterns>();
-    patterns.Pipelines.reset();
-    patterns.Previews.reset();
+    r.Resources.get<MaterialPatterns>().Previews.reset();
     std::vector<state::Entity> materials{std::from_range, r.view<const MaterialGraph>()};
     SortUnique(materials);
     CompileMaterials(r, materials);

@@ -1,6 +1,7 @@
 #include "viewport/ViewportRenderGpu.h"
 #include "gpu/FastGiPushConstants.h"
 #include "graph/Graph.h"
+#include "metal/Gpu.h"
 
 #include "Camera.h"
 #include "Profile.h"
@@ -1175,17 +1176,18 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         view->PatternFragmentWords = fragments.Words;
         view->PatternFragmentCapacity = fragments.Capacity;
     }
-    if (pattern_targets && !patterns.Pipelines) {
-        auto &libraries = r.Resources.get<mtl::LibraryCache>();
+    auto &gpu = r.Resources.get<mtl::Gpu>();
+    if (pattern_targets && !gpu.find<PatternPasses>()) {
+        auto &libraries = gpu.get<mtl::LibraryCache>();
         const auto driver = [&](const char *name) { return mtl::ComputePipeline{libraries, {.Path = "SurfacePattern.metal", .Name = name, .BinaryLinking = true}}; };
         const auto kernel = [&](const char *name) { return mtl::ComputePipeline{libraries, {"SurfacePattern.metal", name}}; };
-        auto &programs = r.Resources.get<mtl::ProgramRegistry>();
-        patterns.Pipelines = std::make_unique<MaterialPatterns::Passes>(
+        auto &programs = gpu.get<mtl::ProgramRegistry>();
+        gpu.emplace<PatternPasses>(
             kernel("SurfacePatternClassify"), kernel("SurfacePatternArguments"), kernel("SurfacePatternHitArguments"),
             mtl::AddDriver(programs, driver("SurfacePatternDriver")), mtl::AddDriver(programs, driver("SurfacePatternHitDriver"))
         );
     }
-    const auto *pbr = show_rendered ? &pipelines.Main.Compiler.Variant(pbr_features, r.Resources.find<mtl::ProgramRegistry>()) : nullptr;
+    const auto *pbr = show_rendered ? &pipelines.Main.Compiler.Variant(pbr_features, r.Resources.get<mtl::Gpu>().find<mtl::ProgramRegistry>()) : nullptr;
     // Previous completed medium state schedules the cache; current GPU state still gates every lookup.
     const bool opaque_layer = pbr && pbr->OpaqueLayer && viewport.Rays->PreviousCameraInsideMedium();
     mtl::RenderEncoder encoder;
@@ -1363,7 +1365,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
     // The programs of the patterned materials write their pixels' pattern words before the passes that shade the visibility image read them.
     if (pattern_targets && need_visibility) {
-        const auto &passes = *patterns.Pipelines;
+        const auto &passes = gpu.get<const PatternPasses>();
         const auto &work = pattern_targets->Work;
         chain.BeginBlit(MTL::StageFragment)->fillBuffer(*work, NS::Range::Make(0, sizeof(uint32_t)), 0);
         const auto compute = chain.BeginCompute("SurfacePattern", MTL::StageFragment | MTL::StageBlit);
@@ -1651,7 +1653,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 shade->dispatchThreadgroups(rt.Work.Address() + sizeof(uint32_t), {64, ray_lobes, 1});
                 // The samples whose first surface computes inputs wait for the hit driver to write its words, and the resuming kernel shades them.
                 if (pattern_targets) {
-                    const auto &passes = *patterns.Pipelines;
+                    const auto &passes = gpu.get<const PatternPasses>();
                     const auto hits_arguments = pattern_targets->Hits->Address() + sizeof(uint32_t);
                     mtl::ComputeBarrier(shade);
                     passes.HitArguments.Bind(shade);

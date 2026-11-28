@@ -7,6 +7,7 @@
 #include "mesh/MeshPipelines.h"
 #include "mesh/Neighborhood.h"
 #include "mesh/SelectedChains.h"
+#include "metal/Gpu.h"
 #include "physics/ColliderUpdate.h"
 #include "render/SceneUpdates.h"
 
@@ -242,13 +243,13 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         request();
     }
 
-    const bool recompiled = std::exchange(r.Resources.get<FrameState>().RecompileShaders, false);
-    if (recompiled) {
+    auto &frame_state = r.Resources.get<FrameState>();
+    auto &gpu = r.Resources.get<mtl::Gpu>();
+    auto &libraries = gpu.get<mtl::LibraryCache>();
+    if (std::exchange(frame_state.RecompileShaders, false)) DropCompiledShaders(gpu);
+    if (std::exchange(frame_state.ShaderEpoch, libraries.Epoch) != libraries.Epoch) {
         for (const auto [_, viewport] : r.view<Viewport>().each())
             if (viewport.Targets.RayTracing) viewport.Targets.RayTracing->Frames = 0;
-        r.Resources.get<mtl::LibraryCache>().Clear();
-        r.Resources.erase<Pipelines>();
-        r.Resources.erase<MeshPipelines>();
         graph::ResetPrograms(r);
         RebuildStudioEnvironments(r);
         request();

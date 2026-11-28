@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal/Gpu.h"
 #include "project/Project.h"
 #include "state/Registry.h"
 
@@ -9,6 +10,6 @@ struct Engine {
     std::unique_ptr<project::Project> P;
     bool Audio;
 
-    explicit Engine(bool audio);
+    Engine(mtl::Gpu &, bool audio);
     ~Engine();
 };

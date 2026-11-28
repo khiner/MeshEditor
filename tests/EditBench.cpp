@@ -14,6 +14,7 @@
 #include "mesh/Neighborhood.h"
 #include "mesh/Primitives.h"
 #include "mesh/SpatialFaceWork.h"
+#include "metal/Gpu.h"
 #include "metal/MetalCpp.h"
 #include "object/ObjectOps.h"
 #include "project/Recording.h"
@@ -799,7 +800,8 @@ Result BenchEdit(Session &s) {
 Result Bench(const Run &run, Report *table) {
     const TestDir dir{"mesheditor-edit-bench"};
     Paths::Init(MESHEDITOR_BUILD_DIR, dir.Path);
-    Engine engine{false};
+    mtl::Gpu gpu;
+    Engine engine{gpu, false};
     auto &r = engine.R;
     auto &p = *engine.P;
     Session s{r, p, run, table};

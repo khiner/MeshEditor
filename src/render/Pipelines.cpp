@@ -2,6 +2,7 @@
 #include "gpu/BackgroundConstant.h"
 #include "gpu/EditOverlayConstant.h"
 #include "gpu/MeshVertexConstant.h"
+#include "metal/Gpu.h"
 #include "state/Registry.h"
 
 using mtl::AdditiveBlend, mtl::Blend, mtl::NoBlend, mtl::NoWrite, mtl::PremultipliedBlend;
@@ -257,7 +258,4 @@ Pipelines::Pipelines(mtl::LibraryCache &libraries)
       SpecularPrefilter{libraries, {"IblPrefilter.metal", "SpecularPrefilterKernel"}},
       MipDownsample{libraries, {"MipDownsample.metal", "MipDownsampleKernel"}} {}
 
-Pipelines &GetPipelines(state::Registry &r) {
-    if (auto *pipelines = r.Resources.find<Pipelines>()) return *pipelines;
-    return r.Resources.emplace<Pipelines>(r.Resources.get<mtl::LibraryCache>());
-}
+Pipelines &GetPipelines(state::Registry &r) { return r.Resources.get<mtl::Gpu>().emplace<Pipelines>(r.Resources.get<mtl::LibraryCache>()); }

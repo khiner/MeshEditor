@@ -22,5 +22,5 @@ struct ViewportIcons {
     TimelineIcons Timeline;
 };
 
-// Emplaces the ViewportIcons context singleton and uploads each SVG into its bitmap texture.
+// Uploads each SVG into its bitmap texture as the mtl::Gpu's ViewportIcons, once per process, and borrows them into the registry.
 void LoadViewportIcons(state::Registry &);

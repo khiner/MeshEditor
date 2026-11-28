@@ -75,8 +75,9 @@ void InstanceArena::Reset() {
     for (auto *buffer : {&TransformBuffer, &ObjectIdBuffer, &BoundsBuffer, &RecordBuffer}) buffer->UsedSize = 0;
 }
 
-GpuBuffers::GpuBuffers(const mtl::Context &ctx, mtl::BindlessSet &slots)
+GpuBuffers::GpuBuffers(const mtl::Context &ctx, mtl::BindlessSet &slots, const mtl::Texture &eevee_lut)
     : Ctx{ctx, slots},
+      EeveeLut{eevee_lut},
       GpuInstanceSlots{Ctx, 0, SlotType::Buffer},
       Instances{Ctx},
       MeshletWorkRanges{Ctx, 0, SlotType::Buffer},
@@ -99,18 +100,20 @@ GpuBuffers::GpuBuffers(const mtl::Context &ctx, mtl::BindlessSet &slots)
       ObjectPickSeenBitset{Ctx, sizeof(uint32_t)},
       ObjectBoxBitset{Ctx, sizeof(uint32_t)},
       ElementPickKey{Ctx, sizeof(uint32_t)},
-      ElementPickId{Ctx, sizeof(uint32_t)} {
+      ElementPickId{Ctx, sizeof(uint32_t)} {}
+
+EeveeLut::EeveeLut(const mtl::Context &ctx) {
     constexpr size_t size = 19u * 64u * 64u * 4u * sizeof(float);
     std::vector<float> values(size / sizeof(float));
     std::ifstream input(Paths::Res() / "eevee/utility.bin", std::ios::binary);
     if (!input.read(reinterpret_cast<char *>(values.data()), size) || input.peek() != std::char_traits<char>::eof()) {
         throw std::runtime_error("Invalid EEVEE utility table");
     }
-    EeveeLut = mtl::CreateTexture2DArray(ctx, MTL::PixelFormatRGBA16Float, {64, 64}, 19, MTL::TextureUsageShaderRead);
+    Texture = mtl::CreateTexture2DArray(ctx, MTL::PixelFormatRGBA16Float, {64, 64}, 19, MTL::TextureUsageShaderRead);
     std::array<_Float16, 64 * 64 * 4> layer;
     for (uint32_t z = 0; z < 19; ++z) {
         for (size_t i = 0; i < layer.size(); ++i) layer[i] = _Float16(values[z * layer.size() + i]);
-        mtl::Upload(EeveeLut, 0, std::as_bytes(std::span{layer}), 64 * 4 * sizeof(_Float16), z);
+        mtl::Upload(Texture, 0, std::as_bytes(std::span{layer}), 64 * 4 * sizeof(_Float16), z);
     }
 }
 

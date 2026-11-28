@@ -4,6 +4,7 @@
 #include "mesh/GeometryRefresh.h"
 #include "mesh/MeshCreate.h"
 #include "mesh/MeshTopology.h"
+#include "metal/Gpu.h"
 #include "state/Registry.h"
 
 #include <boost/ut.hpp>
@@ -12,12 +13,15 @@
 // A registry with a mesh store on a Metal context and no editor, for headless geometry operations.
 struct GeometryFixture {
     NS::SharedPtr<NS::AutoreleasePool> Pool{NS::TransferPtr(NS::AutoreleasePool::alloc()->init())};
-    mtl::Context Context;
+    mtl::Gpu Gpu;
+    mtl::Context &Context{Gpu.emplace<mtl::Context>()};
     mtl::BindlessSet Slots{Context};
     mtl::BufferContext Buffers{Context, Slots};
     state::Registry Scene;
     GeometryFixture() {
-        Scene.Resources.emplace<mtl::LibraryCache>(Context, Paths::Shaders());
+        Scene.Resources.borrow(Gpu);
+        Scene.Resources.borrow(Context);
+        Scene.Resources.borrow(Gpu.emplace<mtl::LibraryCache>(Context, Paths::Shaders()));
         Scene.Resources.emplace<MeshStore>(Buffers);
     }
     MeshStore &Store() { return Scene.Resources.get<MeshStore>(); }

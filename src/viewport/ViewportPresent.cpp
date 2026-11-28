@@ -34,10 +34,6 @@ void InitViewportMedia(state::Registry &r) {
     LoadViewportIcons(r);
 }
 
-void DeinitViewportMedia(state::Registry &r) {
-    r.Resources.erase<ViewportIcons>();
-}
-
 void DisplayViewport(state::Registry &r, state::Entity viewport, bool active) {
     auto &dl = *ImGui::GetWindowDrawList();
     dl.ChannelsSetCurrent(0);

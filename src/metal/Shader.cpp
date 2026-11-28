@@ -12,6 +12,7 @@ LibraryCache::LibraryCache(LibraryCache &&) noexcept = default;
 void LibraryCache::Clear() {
     const AutoreleaseScope pool;
     Entries.clear();
+    ++Epoch;
 }
 
 void RenderPipeline::Bind(RenderEncoder encoder) const {

@@ -16,18 +16,18 @@ namespace state {
 struct Registry;
 } // namespace state
 
+// An mtl::Gpu resource: the pattern pass's pipelines and the ray hit driver's, created by the first frame that draws a patterned material.
+struct PatternPasses {
+    mtl::ComputePipeline Classify, Arguments, HitArguments;
+    mtl::ComputeDriver &Driver, &HitDriver;
+};
+
 // Derived: the pattern of each of the Count materials by record index, then the tables they read, while some material's graph computes inputs.
 struct MaterialPatterns {
     std::unique_ptr<mtl::Buffer> Records;
     uint32_t Count{};
     std::vector<Range> Values; // Each pattern's words of the op value store
     uint32_t Words{}; // The most words a pattern writes
-    // The pattern pass's pipelines and the ray hit driver's, created by the first frame that draws a patterned material.
-    struct Passes {
-        mtl::ComputePipeline Classify, Arguments, HitArguments;
-        mtl::ComputeDriver &Driver, &HitDriver;
-    };
-    std::unique_ptr<Passes> Pipelines;
     // The material preview's pipelines and sphere, created by the first preview: the sphere's triangle ids, the display, the sphere's corners and their count, the program driver once a preview evaluates a program, and the lit pipelines by features.
     struct PreviewPasses {
         mtl::RenderPipeline Sphere;

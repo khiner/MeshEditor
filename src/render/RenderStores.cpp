@@ -3,6 +3,7 @@
 #include "armature/ArmatureComponents.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshStores.h"
+#include "metal/Gpu.h"
 #include "object/PendingSync.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
@@ -42,7 +43,9 @@ void RegisterRenderStoreHandlers(state::Registry &r) {
     }>();
 }
 mtl::BufferContext &InitRenderStores(state::Registry &r) {
-    auto &buffers = r.Resources.emplace<GpuBuffers>(r.Resources.get<const mtl::Context>(), r.Resources.get<mtl::BindlessSet>());
+    auto &gpu = r.Resources.get<mtl::Gpu>();
+    const auto &ctx = gpu.get<const mtl::Context>();
+    auto &buffers = r.Resources.emplace<GpuBuffers>(ctx, r.Resources.get<mtl::BindlessSet>(), gpu.emplace<EeveeLut>(ctx).Texture);
     return buffers.Ctx;
 }
 void InitDefaultMaterial(state::Registry &r) {

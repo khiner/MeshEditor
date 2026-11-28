@@ -7,6 +7,8 @@
 - A mesh entity's geometry is the cook of its `GeometryGraph`, so operators edit meshes only by appending or changing nodes.
 - UI and event code emits actions whose `Apply` handlers mutate document state.
     - Direct writes are also permitted in Derived or reactive systems, engine/GPU write-back, and background-worker continuations.
+- One `mtl::Gpu` per process owns the device-lifetime resources: the context and queue, shader libraries, pipelines and programs.
+  Every registry borrows it, so registries share one queue and each pipeline compiles once.
 - `state::Registry` owns entity allocation, native component pages, domain resources, and dirty sets.
     - Component and resource access uses fixed compile-time schema slots, with no runtime type lookup.
     - Keep component definitions, registration, and encoding in their owning domain TUs.

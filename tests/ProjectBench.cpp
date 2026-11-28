@@ -16,7 +16,8 @@ namespace {
 bool RunBench(const char *name, auto &&bench) {
     const TestDir dir{name};
     Paths::SetProject(dir);
-    Engine engine{true};
+    mtl::Gpu gpu;
+    Engine engine{gpu, true};
     try {
         auto &p = *engine.P;
         expect(p.New(dir, true));

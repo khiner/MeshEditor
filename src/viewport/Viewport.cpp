@@ -1,4 +1,5 @@
 #include "viewport/Viewport.h"
+#include "metal/Gpu.h"
 
 #include "render/ViewportSubmission.h"
 
@@ -412,11 +413,14 @@ bool RayTracingActive(const Viewport &viewport) {
 }
 
 void InitEngine(state::Registry &r) {
-    const auto &ctx = r.Resources.get<const mtl::Context>();
+    // The registry borrows what the mtl::Gpu holds for the whole process, and reaches what the mtl::Gpu recompiles through it.
+    auto &gpu = r.Resources.get<mtl::Gpu>();
+    const auto &ctx = r.Resources.borrow(gpu.get<mtl::Context>());
+    r.Resources.borrow(gpu.emplace<mtl::LibraryCache>(ctx, Paths::Shaders(), Paths::Base() / "cache" / "Pipelines.mtl4a"));
+    r.Resources.borrow(gpu.emplace<ViewportConsumerFence>());
     InitRenderStoreContext(r, ctx);
     auto &slots = r.Resources.get<mtl::BindlessSet>();
-    r.Resources.emplace<mtl::LibraryCache>(ctx, Paths::Shaders(), Paths::Base() / "cache" / "Pipelines.mtl4a");
-    GetMeshPipelines(r).PrewarmAsync();
+    if (!gpu.find<MeshPipelines>()) GetMeshPipelines(r).PrewarmAsync();
     physics::Init(r);
     RegisterSceneComponentHandlers(r);
     snapshot::BindRetention(r);
@@ -437,7 +441,6 @@ void InitEngine(state::Registry &r) {
     r.Resources.emplace<action::Errors>();
     InitDefaultMaterial(r);
     // These engine resources outlive documents.
-    r.Resources.emplace<ViewportConsumerFence>();
     const auto &sel_slots = r.Resources.emplace<SelectionSlots>(slots);
     slots.SetBuffer({SlotType::Buffer, sel_slots.ObjectPickKey}, *buffers.ObjectPickKeys);
     slots.SetBuffer({SlotType::Buffer, sel_slots.ElementPickKey}, *buffers.ElementPickKey);
@@ -445,7 +448,7 @@ void InitEngine(state::Registry &r) {
     slots.SetBuffer({SlotType::Buffer, sel_slots.ObjectPickSeenBits}, *buffers.ObjectPickSeenBitset);
     slots.SetBuffer({SlotType::Buffer, sel_slots.ObjectBoxBitset}, *buffers.ObjectBoxBitset);
     r.Resources.emplace<GpuSceneState>();
-    r.Resources.emplace<FrameState>();
+    r.Resources.emplace<FrameState>().ShaderEpoch = gpu.get<const mtl::LibraryCache>().Epoch;
     r.Resources.emplace<ViewportRenderResources>();
     r.Resources.emplace<PanelsState>();
 
@@ -461,6 +464,15 @@ void InitEngine(state::Registry &r) {
         }
     }
     std::ranges::sort(environments.Hdris, {}, &HdriEntry::Name);
+}
+
+void DropCompiledShaders(mtl::Gpu &gpu) {
+    gpu.get<mtl::LibraryCache>().Clear();
+    gpu.erase<ops::Drivers>();
+    gpu.erase<PatternPasses>();
+    gpu.erase<mtl::ProgramRegistry>();
+    gpu.erase<Pipelines>();
+    gpu.erase<MeshPipelines>();
 }
 
 void SetupDocument(state::Registry &r) {
@@ -498,10 +510,6 @@ void DeinitViewport(state::Registry &r) {
     r.Resources.erase<FrameState>();
     r.Resources.erase<GpuSceneState>();
     physics::Deinit(r);
-    r.Resources.erase<ops::Drivers>();
-    r.Resources.erase<mtl::ProgramRegistry>();
-    r.Resources.erase<MeshPipelines>();
-    r.Resources.erase<Pipelines>();
     if (r.valid(state::Document)) r.destroy(state::Document);
     r.Resources.erase<snapshot::Retention>();
     // The store releases every mesh in one batch, and MeshHandle destruction still needs it present.

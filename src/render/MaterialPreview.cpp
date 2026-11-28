@@ -1,7 +1,8 @@
 #include "render/MaterialPreview.h"
+#include "mesh/Primitives.h"
+#include "metal/Gpu.h"
 #include "metal/PassChain.h"
 #include "metal/RenderTarget.h"
-#include "mesh/Primitives.h"
 #include "numeric/QuaternionMath.h"
 #include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
@@ -100,7 +101,8 @@ std::shared_ptr<const PreviewImage> RenderMaterialPreview(state::Registry &r, Sc
     auto &passes = PreviewPipelines(r);
     // The program the preview evaluates: the value's, or the pattern of a material whose graph computes inputs.
     const auto records = PatternRecords(patterns);
-    const auto pattern = value ? std::optional{value->Program} : material < records.size() && records[material].Program.Index != InvalidOffset ? std::optional{records[material]} : std::nullopt;
+    const auto pattern = value ? std::optional{value->Program} : material < records.size() && records[material].Program.Index != InvalidOffset ? std::optional{records[material]} :
+                                                                                                                                                 std::nullopt;
     const auto triangles = mtl::CreateTexture2D(ctx, Format::Uint, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead);
     const auto depth = mtl::CreateTexture2D(ctx, Format::Depth, extent, MTL::TextureUsageRenderTarget);
     const auto radiance = value ? mtl::Texture{} : mtl::CreateTexture2D(ctx, Format::HdrColor, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead);
@@ -131,7 +133,7 @@ std::shared_ptr<const PreviewImage> RenderMaterialPreview(state::Registry &r, Sc
         render->setViewport({0.0, 0.0, double(extent.Width), double(extent.Height), 0.0, 1.0});
         render->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(passes.CornerCount));
         if (pattern) {
-            if (!passes.Driver) passes.Driver = &mtl::AddDriver(r.Resources.get<mtl::ProgramRegistry>(), mtl::ComputePipeline{r.Resources.get<mtl::LibraryCache>(), {.Path = "SurfacePattern.metal", .Name = "SurfacePatternPreviewDriver", .BinaryLinking = true}});
+            if (!passes.Driver) passes.Driver = &mtl::AddDriver(r.Resources.get<mtl::Gpu>().get<mtl::ProgramRegistry>(), mtl::ComputePipeline{r.Resources.get<mtl::LibraryCache>(), {.Path = "SurfacePattern.metal", .Name = "SurfacePatternPreviewDriver", .BinaryLinking = true}});
             const auto compute = chain.BeginCompute("MaterialPreviewPattern", MTL::StageFragment);
             bind();
             command.SetBytes(*pattern, BufferIndex_PushConstants);

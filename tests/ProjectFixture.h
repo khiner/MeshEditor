@@ -2,6 +2,7 @@
 
 #include "Compress.h"
 #include "MeshChecks.h"
+#include "TestGpu.h"
 #include "TestPaths.h"
 #include "WorkspaceState.h"
 #include "action/Build.h"
@@ -75,7 +76,7 @@ inline Shape Describe(const MeshStore &meshes, uint32_t id) { return Describe(me
 struct Fixture : Engine {
     // Runs after each action, commit and navigation, told whether the present node replays from its actions.
     std::function<void(bool replays)> Step;
-    Fixture() : Engine{true} {}
+    Fixture() : Engine{*TestGpu, true} {}
     void Begin(const std::filesystem::path &dir) {
         Step = {};
         R.Resources.get<action::Errors>().Messages.clear();

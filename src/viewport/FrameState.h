@@ -72,4 +72,6 @@ struct FrameState {
     bool Scrubbing{false};
     bool Capturing{false};
     bool RecompileShaders{false};
+    // The shader library epoch the registry's programs and studio environments were compiled at.
+    uint64_t ShaderEpoch{};
 };

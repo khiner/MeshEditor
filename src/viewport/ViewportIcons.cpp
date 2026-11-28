@@ -1,4 +1,5 @@
 #include "viewport/ViewportIcons.h"
+#include "metal/Gpu.h"
 
 #include "Paths.h"
 #include "metal/MetalContext.h"
@@ -6,9 +7,14 @@
 #include "state/Registry.h"
 
 void LoadViewportIcons(state::Registry &r) {
+    auto &gpu = r.Resources.get<mtl::Gpu>();
+    if (auto *icons = gpu.find<ViewportIcons>()) {
+        r.Resources.borrow(*icons);
+        return;
+    }
     const auto dir = Paths::Res() / "svg";
     const auto &ctx = r.Resources.get<const mtl::Context>();
-    r.Resources.emplace<ViewportIcons>(
+    r.Resources.borrow(gpu.emplace<ViewportIcons>(
         ViewportIcons{
             .Transform = {
                 .Select = LoadSvg(ctx, dir / "select.svg"),
@@ -39,5 +45,5 @@ void LoadViewportIcons(state::Registry &r) {
                 .NextKeyframe = LoadSvg(ctx, dir / "next_keyframe.svg"),
             },
         }
-    );
+    ));
 }

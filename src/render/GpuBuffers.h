@@ -24,6 +24,12 @@
 #include "render/RenderSchema.h"
 #include "render/VertexBoundsStore.h"
 
+// An mtl::Gpu resource: the EEVEE lookup tables of res/eevee/utility.bin.
+struct EeveeLut {
+    explicit EeveeLut(const mtl::Context &);
+    mtl::Texture Texture;
+};
+
 // Derived: the per-scene bytes of a scene some viewport shows, on the scene entity.
 struct SceneBuffers {
     // One state byte per instance slot: the instance's base state, with the hidden bit also set when the instance is outside the scene.
@@ -76,11 +82,11 @@ struct GpuBuffers {
         return (sizeof(::SceneViewUBO) + ViewUboAlignment - 1) / ViewUboAlignment * ViewUboAlignment;
     }
 
-    GpuBuffers(const mtl::Context &ctx, mtl::BindlessSet &slots);
+    GpuBuffers(const mtl::Context &ctx, mtl::BindlessSet &slots, const mtl::Texture &eevee_lut);
     const RenderArenas *Render{};
 
     mtl::BufferContext Ctx;
-    mtl::Texture EeveeLut;
+    const mtl::Texture &EeveeLut;
 
     // Every instance slot in drawing order, by descending object ID, so coplanar ties resolve the same way across loads.
     mtl::Buffer GpuInstanceSlots;

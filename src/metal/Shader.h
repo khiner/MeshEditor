@@ -61,6 +61,7 @@ struct LibraryCache {
     uint32_t SourceLibraryCompileCount() const { return SourceLibraries; }
 
     const Context &Ctx;
+    uint64_t Epoch{}; // Counts the clears, each of which outdates everything compiled from the libraries.
 
 private:
     struct Entry {

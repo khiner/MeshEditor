@@ -8,6 +8,7 @@
 #include "mesh/PositionOperations.h"
 #include "mesh/ScratchPasses.h"
 #include "metal/Dispatch.h"
+#include "metal/Gpu.h"
 #include "state/Registry.h"
 
 #include <bit>
@@ -21,7 +22,8 @@ OpGeometry GeometryOf(const MeshStore &meshes, uint32_t id, Domain domain) {
     const bool vertex = domain == Domain::Vertex, corner = domain == Domain::Corner;
     return {
         .Positions = vertex || corner ? meshes.Slots().Vertices : InvalidSlot,
-        .Normals = vertex || corner ? a.BaseVertexNormals.Buffer.Slot : domain == Domain::Face ? a.BaseFaceNormals.Buffer.Slot : InvalidSlot,
+        .Normals = vertex || corner ? a.BaseVertexNormals.Buffer.Slot : domain == Domain::Face ? a.BaseFaceNormals.Buffer.Slot :
+                                                                                                 InvalidSlot,
         .FaceNormals = corner ? a.BaseFaceNormals.Buffer.Slot : InvalidSlot,
         .FaceSharpness = corner ? a.FaceSharpness.Buffer.Slot : InvalidSlot,
         .ClassMode = corner ? meshes.Get(id).Classification : InvalidOffset,
@@ -29,7 +31,8 @@ OpGeometry GeometryOf(const MeshStore &meshes, uint32_t id, Domain domain) {
         .NormalSectors = corner ? layers.NormalSectors : SlotOffset{},
         .CustomNormals = corner ? layers.CustomNormals : SlotOffset{},
         .Tangents = corner ? layers.CornerTangent : SlotOffset{},
-        .Colors = vertex ? layers.VertexColor : corner ? layers.CornerColor : SlotOffset{},
+        .Colors = vertex ? layers.VertexColor : corner ? layers.CornerColor :
+                                                         SlotOffset{},
         .Texcoords = corner ? layers.CornerUvs : GpuArray<SlotOffset, 4>{},
         .ColorAbsent = vertex ? a.VertexColors.Absent : a.CornerColors.Absent,
         .Connectivity = corner ? meshes.GetConnectivityRef(id) : ConnectivityRef{},
@@ -121,7 +124,7 @@ void LinkCompiled(state::Registry &r, Drivers &drivers) {
     }
     drivers.Unlinked.clear();
     if (pending.empty()) return;
-    const auto indices = mtl::AddPrograms(r.Resources.get<mtl::ProgramRegistry>(), sources);
+    const auto indices = mtl::AddPrograms(r.Resources.get<mtl::Gpu>().get<mtl::ProgramRegistry>(), sources);
     for (size_t i = 0; i < pending.size(); ++i) pending[i]->Index = indices[i];
 }
 
@@ -149,11 +152,11 @@ Domain DomainOf(AttributeDomain domain) {
 }
 
 Drivers &GetDrivers(state::Registry &r) {
-    if (auto *drivers = r.Resources.find<Drivers>()) return *drivers;
-    auto &programs = r.Resources.emplace<mtl::ProgramRegistry>(r.Resources.get<mtl::LibraryCache>().Ctx);
+    if (auto *drivers = r.Resources.get<mtl::Gpu>().find<Drivers>()) return *drivers;
+    auto &programs = r.Resources.get<mtl::Gpu>().emplace<mtl::ProgramRegistry>(r.Resources.get<mtl::LibraryCache>().Ctx);
     const auto &pipelines = GetMeshPipelines(r);
     const auto add = [&](MeshPass pass) -> mtl::ComputeDriver & { return mtl::AddDriver(programs, pipelines[pass]); };
-    return r.Resources.emplace<Drivers>(add(MeshPass::OpElements), add(MeshPass::OpMasks), add(MeshPass::OpPositions), add(MeshPass::OpPoint), programs, pipelines);
+    return r.Resources.get<mtl::Gpu>().emplace<Drivers>(add(MeshPass::OpElements), add(MeshPass::OpMasks), add(MeshPass::OpPositions), add(MeshPass::OpPoint), programs, pipelines);
 }
 
 std::vector<OpAttributeRef> AttributeTable(const MeshStore &meshes, Domain domain, std::span<const uint32_t> attributes) {
@@ -162,8 +165,8 @@ std::vector<OpAttributeRef> AttributeTable(const MeshStore &meshes, Domain domai
     for (const auto attribute : attributes) {
         const auto held = attribute == InvalidOffset ? StoringDomain(domain) : DomainOf(meshes.GetAttribute(attribute).Domain);
         const auto element = held == StoringDomain(domain) ? (weighted ? OpElement::Corners : OpElement::Own) : !Through(held, domain) ? std::optional<OpElement>{} :
-            held == Domain::Vertex                                                                                                    ? (weighted ? OpElement::Vertices : OpElement::Vertex) :
-                                                                                                                                        OpElement::Face;
+            held == Domain::Vertex                                                                                                     ? (weighted ? OpElement::Vertices : OpElement::Vertex) :
+                                                                                                                                         OpElement::Face;
         table.push_back(attribute != InvalidOffset && element ? OpAttributeRef{meshes.AttributeRef(attribute), *element} : OpAttributeRef{});
     }
     return table;

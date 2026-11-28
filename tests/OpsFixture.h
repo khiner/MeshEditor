@@ -2,6 +2,7 @@
 
 #include "GeometryFixture.h"
 #include "MeshWalk.h"
+#include "metal/Gpu.h"
 #include "ops/Evaluate.h"
 
 #include <random>
@@ -41,7 +42,7 @@ inline std::vector<uint32_t> RandomWords(mx::Type type, std::mt19937 &rng) {
 // A mesh with the op drivers, their program registry and a value store.
 struct OpsFixture : GeometryFixture {
     explicit OpsFixture(MeshSource source = {.Data = UnitQuad()}, std::optional<MTL::MathMode> math_mode = {})
-        : Id{Create(std::move(source))}, Programs{Scene.Resources.emplace<mtl::ProgramRegistry>(Context, math_mode)} {}
+        : Id{Create(std::move(source))}, Programs{Gpu.emplace<mtl::ProgramRegistry>(Context, math_mode)} {}
 
     uint32_t Id;
     mtl::ProgramRegistry &Programs;
@@ -56,8 +57,8 @@ struct OpsFixture : GeometryFixture {
     uint32_t Count(ops::Domain domain) {
         const auto mesh = Get(Id);
         return domain == ops::Domain::Vertex ? mesh.VertexCount() : domain == ops::Domain::Edge ? mesh.EdgeCount() :
-            domain == ops::Domain::Face                                                        ? mesh.FaceCount() :
-                                                                                                 mesh.HalfEdgeCount();
+            domain == ops::Domain::Face                                                         ? mesh.FaceCount() :
+                                                                                                  mesh.HalfEdgeCount();
     }
     // Records the program at every element of the domain into new attributes, and returns them.
     std::vector<uint32_t> RecordElements(mtl::ComputeChain &chain, ops::Domain domain, const ops::Program &program, uint32_t index, SlotOffset values, std::span<const OpImageTexture> images = {}) {

@@ -1,9 +1,11 @@
 #include "editor/Engine.h"
 #include "editor/AudioIntegration.h"
+#include "metal/Gpu.h"
 #include "viewport/Viewport.h"
 
-Engine::Engine(bool audio) : Audio(audio) {
-    R.Resources.emplace<mtl::Context>();
+Engine::Engine(mtl::Gpu &gpu, bool audio) : Audio(audio) {
+    gpu.emplace<mtl::Context>();
+    R.Resources.borrow(gpu);
     P = std::make_unique<project::Project>(R);
     InitEngine(R);
     P->TrackStores();

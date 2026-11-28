@@ -63,10 +63,11 @@ bool RealTransmission(const state::Registry &, state::Entity viewport, const Vie
 
 // Build the process-lifetime engine and create the document entity.
 void InitEngine(state::Registry &);
+// Drops everything the mtl::Gpu compiled from the shaders, and each of its registries recompiles when it next settles.
+void DropCompiledShaders(mtl::Gpu &);
 void DeinitViewport(state::Registry &);
 
 void InitViewportMedia(state::Registry &);
-void DeinitViewportMedia(state::Registry &);
 
 // Runs each displayed viewport's frame step, then records and submits a nonblocking frame for each one that requested it.
 // Call WaitForRender() before the ImGui frame samples the final images.

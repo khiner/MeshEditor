@@ -6,6 +6,7 @@
 #include "action/Timeline.h"
 #include "action/View.h"
 #include "metal/AutoreleaseScope.h"
+#include "metal/Gpu.h"
 #include "viewport/ViewportSchema.h"
 
 #include "Compress.h"
@@ -918,15 +919,14 @@ struct ValidationEngine {
     mtl::Texture App;
     std::optional<ValidationUi> Ui;
 
-    ValidationEngine() {
-        Core.emplace(true);
+    explicit ValidationEngine(mtl::Gpu &gpu) {
+        Core.emplace(gpu, true);
         InitViewportMedia(Core->R);
     }
     ~ValidationEngine() {
         WaitForRender(Core->R);
         Ui.reset();
         App = {};
-        DeinitViewportMedia(Core->R);
         Core.reset();
         std::error_code ec;
         fs::remove_all(Directory, ec);
@@ -942,7 +942,8 @@ struct ValidationSession {
     mtl::ResidentBuffer Differences;
 
     ValidationSession(state::Registry &r)
-        : Compare(r.Resources.get<mtl::LibraryCache>(), {"ValidationCompare.metal", "CompareValidationImages"}),
+        : Restored(r.Resources.get<mtl::Gpu>()),
+          Compare(r.Resources.get<mtl::LibraryCache>(), {"ValidationCompare.metal", "CompareValidationImages"}),
           Differences(r.Resources.get<const mtl::Context>(), 2 * sizeof(uint32_t)) {}
 };
 namespace {
@@ -1058,20 +1059,8 @@ ValidationResult RestoreForValidation(
     }
     timings.ResetMs += reset_ms;
     auto *draw_data = RenderValidationApp(restored, inputs);
-    // The restored engine's own textures are resident on its queue, so they join the live residency set until the live render completes.
     WaitForRender(restored);
-    const auto atlas_texture = [&](ImTextureID id) { return any_of(*draw_data->Textures, [id](const auto *texture) { return texture->TexID == id; }); };
-    std::vector<MTL::Texture *> textures;
-    for (const auto *list : draw_data->CmdLists) {
-        for (const auto &cmd : list->CmdBuffer) {
-            const auto id = cmd.GetTexID();
-            if (id == ImTextureID_Invalid || atlas_texture(id)) continue;
-            if (auto *texture = reinterpret_cast<MTL::Texture *>(id); !std::ranges::contains(textures, texture)) textures.push_back(texture);
-        }
-    }
-    for (auto *texture : textures) ctx.AddResident(texture);
     RenderAppImage(ctx, ui, draw_data, engine.App);
-    for (auto *texture : textures) ctx.RemoveResident(texture);
     timings.RenderMs += ElapsedMs(begin);
     begin = SteadyClock::now();
     result.State = engine.Core->P->History.MaterializeLive();
@@ -1113,8 +1102,6 @@ void CompareValidationImages(state::Registry &r, ValidationSession &session, std
     }
     auto *differences = reinterpret_cast<uint32_t *>(session.Differences.Contents().data());
     std::fill_n(differences, restored.size(), UINT32_MAX);
-    // The restored engine's viewport image is resident on its own queue, so the compare makes it resident on the live one until it completes.
-    ctx.AddResident(*restored_viewport);
     auto command = ctx.Begin();
     {
         mtl::PassChain chain{command};
@@ -1130,7 +1117,6 @@ void CompareValidationImages(state::Registry &r, ValidationSession &session, std
         }
     }
     const auto completion = ctx.Run(std::move(command));
-    ctx.RemoveResident(*restored_viewport);
     if (!completion.Error.empty()) throw std::runtime_error(completion.Error);
     for (uint32_t i = 0; i < restored.size(); ++i) {
         if (differences[i] == UINT32_MAX) continue;
@@ -1722,8 +1708,9 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
 
     MacPlatform::Window window;
 
+    mtl::Gpu gpu;
     std::optional<Engine> engine;
-    engine.emplace(true);
+    engine.emplace(gpu, true);
     auto &r = engine->R;
     const auto &ctx = r.Resources.get<const mtl::Context>();
     InitViewportMedia(r);
@@ -1927,7 +1914,6 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
 #ifdef DEBUG_BUILD
     validation_session.reset();
 #endif
-    DeinitViewportMedia(r);
     profile::Report();
     profile::Deinit();
     ui.reset();
@@ -2089,9 +2075,10 @@ void RunHeadlessEngine(auto &&scenes) {
     if (temporary.Path.empty()) throw std::runtime_error("Cannot create headless working directory.");
     HeadlessDirectory = temporary.Path;
 
-    Engine engine{true};
+    mtl::Gpu gpu;
+    Engine engine{gpu, true};
     auto &r = engine.R;
-    const auto &ctx = r.Resources.get<const mtl::Context>();
+    const auto &ctx = gpu.get<const mtl::Context>();
 #ifdef VALIDATE_ACTIONS
     ValidationUi ui;
     mtl::ImGuiRenderer renderer{r.Resources.get<mtl::LibraryCache>(), mtl::Format::Color};
@@ -2110,7 +2097,6 @@ void RunHeadlessEngine(auto &&scenes) {
 #ifdef VALIDATE_ACTIONS
     r.Resources.erase<std::unique_ptr<ValidationSession>>();
     HeadlessValidationRenderer = nullptr;
-    DeinitViewportMedia(r);
 #endif
     profile::Report();
     profile::Deinit();

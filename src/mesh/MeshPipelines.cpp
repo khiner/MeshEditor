@@ -1,4 +1,5 @@
 #include "mesh/MeshPipelines.h"
+#include "metal/Gpu.h"
 
 #include "Field.h"
 #include "Profile.h"
@@ -126,8 +127,5 @@ const mtl::ComputePipeline &MeshPipelines::operator[](MeshPass pass) const {
     return *pipeline;
 }
 
-MeshPipelines &GetMeshPipelines(state::Registry &r) {
-    if (auto *pipelines = r.Resources.find<MeshPipelines>()) return *pipelines;
-    return r.Resources.emplace<MeshPipelines>(r.Resources.get<mtl::LibraryCache>());
-}
-const MeshPipelines &GetMeshPipelines(const state::Registry &r) { return r.Resources.get<const MeshPipelines>(); }
+MeshPipelines &GetMeshPipelines(state::Registry &r) { return r.Resources.get<mtl::Gpu>().emplace<MeshPipelines>(r.Resources.get<mtl::LibraryCache>()); }
+const MeshPipelines &GetMeshPipelines(const state::Registry &r) { return r.Resources.get<mtl::Gpu>().get<const MeshPipelines>(); }

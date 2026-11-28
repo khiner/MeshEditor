@@ -1,9 +1,11 @@
 #include "MeshWalk.h"
 #include "Paths.h"
 #include "RunSuites.h"
+#include "TestGpu.h"
 #include "action/Errors.h"
 #include "audio/ModalModelFile.h"
 #include "editor/Engine.h"
+#include "metal/Gpu.h"
 #include "project/Assets.h"
 #include "project/Recording.h"
 #include <barrier>
@@ -794,7 +796,7 @@ const ModalModelData SampleModal{
 };
 
 struct SceneFixture : Engine {
-    SceneFixture() : Engine{false} {}
+    SceneFixture() : Engine{*TestGpu, false} {}
     void Check(bool ok) {
         boost::ut::expect(ok);
         if (ok) return;
@@ -996,6 +998,8 @@ int main(int argc, const char **argv) {
     if (argc > 1) cfg<override> = {.filter = argv[1]};
 
     Paths::Init(MESHEDITOR_BUILD_DIR, MESHEDITOR_BUILD_DIR);
+    mtl::Gpu gpu;
+    TestGpu = &gpu;
 
     const auto tmp_root = MakeRoundtripDir();
     Paths::SetProject(tmp_root);
