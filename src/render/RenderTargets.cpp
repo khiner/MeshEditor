@@ -168,7 +168,7 @@ RenderTargets::RayTracingResourcesT::RayTracingResourcesT(const mtl::Context &ct
     const auto ray_samples = [&](bool active = true) {
         return mtl::CreateTexture2D(ctx, MTL::PixelFormatRGBA32Float, active ? samples : mtl::Extent2D{1, 1}, usage);
     };
-    Radiance = texture(MTL::PixelFormatRGBA32Float);
+    Radiance = texture(MTL::PixelFormatRGBA16Float);
     Guide = texture(MTL::PixelFormatRGBA32Float);
     HitGuide = texture(MTL::PixelFormatRGBA32Float);
     ClosureNormal = texture(MTL::PixelFormatRG16Float);

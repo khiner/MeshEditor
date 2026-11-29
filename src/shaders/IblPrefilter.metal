@@ -26,7 +26,8 @@ kernel void EquirectToCubemapKernel(
 
     // Equirect images put V=0 at the north pole, and lat 0 is the south pole.
     const float4 color = equirect_map.sample(equirect_sampler, float2(lon, 1.0f - lat), level(0.0f));
-    cube_face.write(color, uint2(px), face);
+    // The filtered cubes hold half floats, so the source clamps to the largest finite half.
+    cube_face.write(min(color, 65504.0f), uint2(px), face);
 }
 
 kernel void DiffuseIrradianceKernel(

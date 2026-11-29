@@ -121,14 +121,17 @@ std::expected<CubemapEntry, std::string> CreateCubemapEntryFromMipFacesF32(
         }
     }
 
-    constexpr auto format = MTL::PixelFormatRGBA32Float;
-    auto image = mtl::CreateTextureCube(ctx, format, base_size, MTL::TextureUsageShaderRead, uint32_t(mip_faces.size()));
+    auto image = mtl::CreateTextureCube(ctx, MTL::PixelFormatRGBA16Float, base_size, MTL::TextureUsageShaderRead, uint32_t(mip_faces.size()));
 
+    // The cube holds half floats, so each value clamps to the largest finite half.
+    std::vector<_Float16> halves;
     for (uint32_t mip = 0; mip < mip_faces.size(); ++mip) {
         const uint32_t size = std::max(1u, base_size >> mip);
         for (uint32_t face = 0; face < 6u; ++face) {
             const auto &src = mip_faces[mip][face].Pixels;
-            mtl::Upload(image, mip, BytesOf(std::span<const float>{src}), size * 4u * sizeof(float), face);
+            halves.resize(src.size());
+            std::ranges::transform(src, halves.begin(), [](float value) { return _Float16(std::min(value, 65504.f)); });
+            mtl::Upload(image, mip, std::as_bytes(std::span{halves}), size * 4u * sizeof(_Float16), face);
         }
     }
 
@@ -365,11 +368,11 @@ EnvironmentPrefiltered CreateIblFromHdri(
     const auto raw_cube_write = mtl::CreateCubeMipView(raw_cube, 0);
 
     const uint32_t diff_size = 32;
-    auto diff_cube = mtl::CreateTextureCube(ctx, rgba32f, diff_size, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
+    auto diff_cube = mtl::CreateTextureCube(ctx, MTL::PixelFormatRGBA16Float, diff_size, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
     const auto diff_write = mtl::CreateCubeMipView(diff_cube, 0);
 
     const uint32_t spec_size = 256, spec_mips = mtl::MipLevelCount(spec_size, spec_size);
-    auto spec_cube = mtl::CreateTextureCube(ctx, rgba32f, spec_size, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite, spec_mips);
+    auto spec_cube = mtl::CreateTextureCube(ctx, MTL::PixelFormatRGBA16Float, spec_size, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite, spec_mips);
     std::vector<mtl::Texture> spec_writes;
     spec_writes.reserve(spec_mips);
     for (uint32_t mip = 0; mip < spec_mips; ++mip) {

@@ -565,7 +565,8 @@ kernel void PbrOpaqueLayer(
     ctx.Secondary = ctx.Opaque = true;
     ctx.Outgoing = view.ScreenPixelScale < 0.0f ? transpose(view.ViewRotation.Unpack()) * float3(0, 0, 1) : normalize(float3(view.CameraPosition) - decoded.V.WorldPosition);
     ctx.Footprint = float(visibility.get_width()) / float(primary_visibility.get_width());
-    radiance.write(ShadeSecondary(scene, ctx, uint(MeshPrimitiveTopology::Triangle), float2(0), rays), pixel);
+    // The target holds half floats, so radiance clamps to the largest finite half.
+    radiance.write(min(ShadeSecondary(scene, ctx, uint(MeshPrimitiveTopology::Triangle), float2(0), rays), 65504.0f), pixel);
     geometry.write(float4(depth.read(pixel), as_type<float>(decoded.InstanceSlot + 1u), 0, 0), pixel);
     normal.write(float4(EncodeRayNormal(decoded.GeometricNormal), 0, 0), pixel);
     const auto resolved = ResolveVisibilityId(visibility.read(pixel).r, bindless, view, theme, workspace, pc.Visibility);
