@@ -319,7 +319,8 @@ void Context::TrimPageCache(uint64_t keep_bytes) const {
 NS::SharedPtr<MTL::Buffer> Context::ReserveSparseAddresses(uint64_t bytes) const {
     const AutoreleaseScope pool;
     if (!std::has_single_bit(bytes)) throw std::invalid_argument("Sparse address reservations require a power-of-two size.");
-    auto buffer = NS::TransferPtr(Device->newBuffer(bytes, MTL::ResourceStorageModePrivate, MTL::SparsePageSize256));
+    static_assert(PhysicalPageBytes == 64u << 10);
+    auto buffer = NS::TransferPtr(Device->newBuffer(bytes, MTL::ResourceStorageModePrivate, MTL::SparsePageSize64));
     if (!buffer) throw std::runtime_error("Failed to reserve sparse Metal addresses.");
     AddResident(buffer.get());
     return buffer;

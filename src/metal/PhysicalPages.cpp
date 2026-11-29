@@ -23,7 +23,8 @@ struct PhysicalPageSlab : std::enable_shared_from_this<PhysicalPageSlab> {
         const auto descriptor = NS::TransferPtr(MTL::HeapDescriptor::alloc()->init());
         descriptor->setType(MTL::HeapTypePlacement);
         descriptor->setStorageMode(MTL::StorageModeShared);
-        descriptor->setMaxCompatiblePlacementSparsePageSize(MTL::SparsePageSize256);
+        static_assert(PhysicalPageBytes == 64u << 10);
+        descriptor->setMaxCompatiblePlacementSparsePageSize(MTL::SparsePageSize64);
         descriptor->setSize(PhysicalSlabBytes);
         auto heap = NS::TransferPtr(Owner->Ctx.Device->newHeap(descriptor.get()));
         if (!heap) throw std::runtime_error("Failed to allocate canonical Metal pages.");

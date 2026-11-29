@@ -2044,6 +2044,16 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
 }
 
+// The most visible entries a scene cull emits.
+// A meshlet takes one entry per material route, one more on a wire instance, and one more for each overlay flag of its instance.
+uint64_t SceneCullVisibleBound(const GpuBuffers &buffers, uint64_t meshlets, bool transmission) {
+    uint64_t bound = meshlets * (1u + transmission);
+    for (const auto flag : {MeshletInstanceFlag::Wire, MeshletInstanceFlag::Bone, MeshletInstanceFlag::BoneJoint, MeshletInstanceFlag::FaceNormal, MeshletInstanceFlag::EdgeOverlay}) {
+        bound += buffers.FlagWork(uint32_t(flag)).Meshlets;
+    }
+    return bound;
+}
+
 } // namespace
 
 void RecordOverlayJobCull(
@@ -2124,7 +2134,7 @@ void RecordMeshletCull(
         buffers.FlagWork(config.RequiredInstanceFlags);
     buffers.EnsureMeshletVisibilityCapacity(
         output,
-        primary.Meshlets * (1u + transmission), primary.Nodes, primary.Meshlets
+        config.EditOutput ? primary.Meshlets : SceneCullVisibleBound(buffers, primary.Meshlets, transmission), primary.Nodes, primary.Meshlets
     );
     const auto pc = [&] {
         auto pc = MakeMeshletCullSlotsPc(buffers, viewport, output);
@@ -2310,7 +2320,7 @@ void ReserveFrameScratch(state::Registry &r) {
     }
     buffers.WireCoverageBuffer.Reserve(coverage * sizeof(uint32_t));
     const GpuBuffers::MeshletFlagWork all{buffers.LodNodeCount, buffers.MeshletInstanceCount};
-    const auto visible = all.Meshlets * (1u + transmission);
+    const auto visible = SceneCullVisibleBound(buffers, all.Meshlets, transmission);
     buffers.EnsureMeshletVisibilityCapacity(buffers.SceneCull, visible, all.Nodes, all.Meshlets);
     buffers.EnsureMeshletVisibilityCapacity(buffers.SilhouetteCull, visible, all.Nodes, all.Meshlets);
     const auto &edit = buffers.FlagWork(uint32_t(MeshletInstanceFlag::EditOverlay));

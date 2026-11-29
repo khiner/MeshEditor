@@ -9,8 +9,9 @@ class Buffer;
 class Heap;
 } // namespace MTL
 
-// Canonical buffers and page clones map physical pages of this size.
-inline constexpr uint64_t PhysicalPageBytes = 256u << 10;
+// Canonical buffers and page clones map physical pages of this size, so a buffer holding any bytes holds at least one.
+// Metal maps a buffer page by page, which a larger page makes faster for a large buffer.
+inline constexpr uint64_t PhysicalPageBytes = 64u << 10;
 
 namespace mtl {
 struct Context;

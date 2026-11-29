@@ -4,7 +4,6 @@
 // - KHR_mesh_quantization attributes decode to FLOAT and save as FLOAT.
 // - EXT_meshopt_compression buffer views decode and save uncompressed.
 // - EXT_mesh_gpu_instancing retains TRS attributes only.
-// - EXT_lights_image_based retains the default scene's source IBL images, which every scene's light shares.
 // - KHR_animation_pointer channels to properties outside the pointer rows are dropped.
 // Unsupported conversions:
 // - KHR_draco_mesh_compression does not provide geometry to the importer.
