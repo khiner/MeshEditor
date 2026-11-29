@@ -109,7 +109,11 @@ std::expected<MeshDataWithMaterials, std::string> ReadObj(const std::filesystem:
         );
 
         if (attrs.Normals) append_attr(attrs.Normals, attrib.normals, index.normal_index, vec3{0.f});
-        if (attrs.TexCoords0) append_attr(attrs.TexCoords0, attrib.texcoords, index.texcoord_index, vec2{0.f});
+        if (attrs.TexCoords0) {
+            append_attr(attrs.TexCoords0, attrib.texcoords, index.texcoord_index, vec2{0.f});
+            // OBJ texture coordinates run up from the image's bottom row, and a mesh's run down from its top row.
+            attrs.TexCoords0->back().y = 1.f - attrs.TexCoords0->back().y;
+        }
 
         vertex_cache.emplace(key, vertex_index);
         return vertex_index;
