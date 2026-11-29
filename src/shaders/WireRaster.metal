@@ -78,7 +78,7 @@ kernel void WireRasterKernel(
 
     const float2 viewport = float2(scene.View.ViewportSize);
     const uint2 extent = uint2(scene.View.ViewportSize);
-    device atomic_uint *coverage_words = BindlessBufferMutable(atomic_uint, bindless.Buffer, pc.CoverageSlot);
+    device atomic_uint *coverage_words = BindlessBufferMutable(atomic_uint, bindless, pc.CoverageSlot);
     const float2 p0 = ndc_to_uv(clip0.xy / clip0.w) * viewport;
     const float2 p1 = ndc_to_uv(clip1.xy / clip1.w) * viewport;
 

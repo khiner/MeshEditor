@@ -30,10 +30,10 @@ kernel void EditFaceUvs(uint i [[thread_position_in_grid]],
     const uint face = ElementWorkDomain{b, pc.Faces}.Handle(i);
     const ConnectivityView conn{b, pc.Connectivity};
     const auto range = conn.FaceHalfedges(face);
-    PermuteCorners(BindlessBufferMutable(packed_float2, b.CornerUvBuffer, pc.Attribute.Slot), pc.Attribute, range, pc.Operation);
+    PermuteCorners(BindlessBufferMutable(packed_float2, b, pc.Attribute.Slot), pc.Attribute, range, pc.Operation);
     // Zero tangents select the renderer's derivative frame using the material's UV set.
     if (pc.Tangents.Slot != InvalidSlot) {
-        auto tangents = BindlessBufferMutable(packed_float4, b.CornerTangentBuffer, pc.Tangents.Slot);
+        auto tangents = BindlessBufferMutable(packed_float4, b, pc.Tangents.Slot);
         for (uint h = range.x; h < range.y; ++h) tangents[pc.Tangents.Offset + h] = packed_float4(0.f);
     }
 }
@@ -44,5 +44,5 @@ kernel void EditFaceColors(uint i [[thread_position_in_grid]],
     if (i >= pc.Count) return;
     const uint face = ElementWorkDomain{b, pc.Faces}.Handle(i);
     const ConnectivityView conn{b, pc.Connectivity};
-    PermuteCorners(BindlessBufferMutable(packed_float4, b.CornerColorBuffer, pc.Attribute.Slot), pc.Attribute, conn.FaceHalfedges(face), pc.Operation);
+    PermuteCorners(BindlessBufferMutable(packed_float4, b, pc.Attribute.Slot), pc.Attribute, conn.FaceHalfedges(face), pc.Operation);
 }

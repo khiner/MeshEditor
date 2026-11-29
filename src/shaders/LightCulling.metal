@@ -15,11 +15,11 @@ kernel void LightCull(device const BindlessSet &bindless [[buffer(0)]], device u
     const uint light_index = (word % words_per_tile) * 32u + lane;
     bool visible = false;
     if (light_index < view.LightCount) {
-        const auto light = BindlessBuffer(LightRecord, bindless.LightBuffer, view.LightSlot)[light_index];
+        const auto light = BindlessBuffer(LightRecord, bindless, view.LightSlot)[light_index];
         visible = true;
         if (light.Type != LightType::Directional && light.Range > 0.0f && isfinite(light.Range)) {
             const uint slot = view.ModelSlotOverride != InvalidSlot ? view.ModelSlotOverride : light.TransformSlotOffset.Slot;
-            const auto transform = BindlessBuffer(Transform, bindless.ModelBuffer, slot)[light.TransformSlotOffset.Offset];
+            const auto transform = BindlessBuffer(Transform, bindless, slot)[light.TransformSlotOffset.Offset];
             visible = LightSphereInTile(float3(transform.P), light.Range, view.ViewProj.Unpack(),
                 uint2(tile_index % tiles_x, tile_index / tiles_x), float2(view.ViewportSize));
         }
@@ -32,9 +32,9 @@ kernel void LightCull(device const BindlessSet &bindless [[buffer(0)]], device u
 kernel void LightPrepare(device const BindlessSet &bindless [[buffer(0)]], device PreparedAreaLight *prepared [[buffer(1)]],
     constant SceneViewUBO &view [[buffer(2)]], uint index [[thread_position_in_grid]]) {
     if (index >= view.LightCount) return;
-    const auto light = BindlessBuffer(LightRecord, bindless.LightBuffer, view.LightSlot)[index];
+    const auto light = BindlessBuffer(LightRecord, bindless, view.LightSlot)[index];
     if (!IsAreaLight(light.Type)) { prepared[index] = {}; return; }
     const uint slot = view.ModelSlotOverride != InvalidSlot ? view.ModelSlotOverride : light.TransformSlotOffset.Slot;
-    const auto world = BindlessBuffer(Transform, bindless.ModelBuffer, slot)[light.TransformSlotOffset.Offset];
+    const auto world = BindlessBuffer(Transform, bindless, slot)[light.TransformSlotOffset.Offset];
     prepared[index] = PrepareAreaLight(light, world, index);
 }

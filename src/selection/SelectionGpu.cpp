@@ -429,9 +429,9 @@ void ReserveObjectPicking(state::Registry &r, uint32_t count) {
     buffers.ObjectPickEpochTag = 0;
     auto &slots = r.Resources.get<mtl::BindlessSet>();
     const auto &selection = r.Resources.get<const SelectionSlots>();
-    slots.SetBuffer({SlotType::Buffer, selection.ObjectPickKey}, *buffers.ObjectPickKeys);
-    slots.SetBuffer({SlotType::Buffer, selection.ObjectPickSeenBits}, *buffers.ObjectPickSeenBitset);
-    slots.SetBuffer({SlotType::Buffer, selection.ObjectBoxBitset}, *buffers.ObjectBoxBitset);
+    slots.SetBuffer(selection.ObjectPickKey, *buffers.ObjectPickKeys);
+    slots.SetBuffer(selection.ObjectPickSeenBits, *buffers.ObjectPickSeenBitset);
+    slots.SetBuffer(selection.ObjectBoxBitset, *buffers.ObjectBoxBitset);
 }
 
 uint32_t PrepareObjectQuery(state::Registry &r) {

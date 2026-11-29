@@ -120,7 +120,7 @@ inline uint BezierEnd(TopoContext ctx, device const MeshTopologyJob &job, uint h
 inline uint BezierAround(TopoContext ctx, device const MeshTopologyJob &job, uint h) { return ctx.SrcNext(job, ctx.SrcOpposite(job, h)); }
 inline float3 BezierFaceNormal(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     const auto src = ctx.Src(job);
-    return float3(BindlessBuffer(packed_float3, ctx.B.Buffer, ctx.Pc.Source.BaseFaceNormalSlot)[src.FaceAddress(src.HalfedgeFace(h))]);
+    return float3(BindlessBuffer(packed_float3, ctx.B, ctx.Pc.Source.BaseFaceNormalSlot)[src.FaceAddress(src.HalfedgeFace(h))]);
 }
 inline float3 BezierNormalAt(TopoContext ctx, device const MeshTopologyJob &job, uint h) { return TopoDerivedCornerNormal(ctx, ctx.Pc.Source, job.SrcLayers, ctx.Src(job), ctx.SrcPrev(job, h)); }
 inline float3 BezierEdge(TopoContext ctx, device const MeshTopologyJob &job, uint h) { return ctx.SrcPosition(job, BezierEnd(ctx, job, h)) - ctx.SrcPosition(job, ctx.SrcFrom(job, h)); }

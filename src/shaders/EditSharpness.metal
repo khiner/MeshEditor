@@ -11,9 +11,9 @@ struct EditSharpnessContext {
     bool VertexSelected(uint vertex_id) const {
         return WorkRank(B, Pc.VertexSelection, vertex_id) != InvalidOffset;
     }
-    uint Selected(SlotOffset at, uint i) const { return BindlessBuffer(uint, B.Buffer, at.Slot)[at.Offset + i]; }
-    void WriteFace(uint face, uint value) const { BindlessBufferMutable(uchar, B.Buffer, Pc.FaceSharpnessSlot)[Connectivity().FaceAddress(face)] = uchar(value); }
-    void WriteEdge(uint edge, uint value) const { BindlessBufferMutable(uchar, B.Buffer, Pc.EdgeSharpnessSlot)[Connectivity().EdgeAddress(edge)] = uchar(value); }
+    uint Selected(SlotOffset at, uint i) const { return BindlessBuffer(uint, B, at.Slot)[at.Offset + i]; }
+    void WriteFace(uint face, uint value) const { BindlessBufferMutable(uchar, B, Pc.FaceSharpnessSlot)[Connectivity().FaceAddress(face)] = uchar(value); }
+    void WriteEdge(uint edge, uint value) const { BindlessBufferMutable(uchar, B, Pc.EdgeSharpnessSlot)[Connectivity().EdgeAddress(edge)] = uchar(value); }
     void WriteVertexEdge(uint vertex_id, uint edge) const {
         if (edge == InvalidOffset) return;
         const auto conn = Connectivity();
@@ -48,7 +48,7 @@ kernel void EditSharpnessKernel(JOB_TABLE_ARGS(EditSharpnessJob)) {
         const auto conn = ctx.Connectivity();
         const uint2 faces = conn.EdgeFaces(edge);
         if (faces.x != InvalidOffset && faces.y != InvalidOffset) {
-            device const packed_float3 *normals = BindlessBuffer(packed_float3, b.Buffer, pc.FaceNormalsSlot);
+            device const packed_float3 *normals = BindlessBuffer(packed_float3, b, pc.FaceNormalsSlot);
             value = dot(float3(normals[conn.FaceAddress(faces.x)]), float3(normals[conn.FaceAddress(faces.y)])) < pc.CosAngle ? 1u : 0u;
         }
     }

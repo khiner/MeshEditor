@@ -23,7 +23,7 @@ inline float3 CornerNormal(
     const bool mixed = draw.CornerClassMode == uint(CornerClassMode::Mixed);
     const uint source_face = mixed ? scene.CornerFace(draw, vertex_id) : InvalidOffset;
     const bool flat = draw.CornerClassMode == uint(CornerClassMode::UniformFace) ||
-        (mixed && BindlessBuffer(uchar, scene.B.Buffer, scene.View.FaceSharpnessSlot)[scene.FaceAddress(draw, source_face)] != 0u);
+        (mixed && BindlessBuffer(uchar, scene.B, scene.View.FaceSharpnessSlot)[scene.FaceAddress(draw, source_face)] != 0u);
     const uint root = mixed && !flat ? CornerSectorRoot(scene.B, draw.CornerSectors, vertex_id) : InvalidOffset;
     float3 normal;
     if (flat) {
@@ -33,8 +33,8 @@ inline float3 CornerNormal(
     } else {
         const uint posed = PoseAttributeIndex(scene.B, scene.View.PosedSectorNodesSlot, draw.SectorNamespace, scene.CornerAddress(draw, root));
         normal = posed != InvalidOffset ?
-            float3(BindlessBuffer(packed_float3, scene.B.Buffer, scene.View.PosedSectorValuesSlot)[posed]) :
-            float3(BindlessBuffer(NormalSector, scene.B.Buffer, draw.NormalSectors.Slot)[draw.NormalSectors.Offset + root].Normal);
+            float3(BindlessBuffer(packed_float3, scene.B, scene.View.PosedSectorValuesSlot)[posed]) :
+            float3(BindlessBuffer(NormalSector, scene.B, draw.NormalSectors.Slot)[draw.NormalSectors.Offset + root].Normal);
     }
     if (draw.CustomNormals.Slot != InvalidSlot) {
         const float2 offset = CustomNormalOffset(scene.B, draw.CustomNormals, vertex_id);

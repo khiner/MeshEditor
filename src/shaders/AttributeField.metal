@@ -3,7 +3,7 @@
 #include "gpu/AttributeField.h"
 
 inline float3 FieldPosition(device const BindlessSet &b, uint vertex_slot, ConnectivityView conn, uint v) {
-    return float3(BindlessBuffer(Vertex, b.VertexBuffer, vertex_slot)[conn.VertexAddress(v)].Position);
+    return float3(BindlessBuffer(Vertex, b, vertex_slot)[conn.VertexAddress(v)].Position);
 }
 inline bool FieldSharesFace(ConnectivityView conn, uint e, uint other) {
     const uint2 a = conn.EdgeFaces(e), c = conn.EdgeFaces(other);
@@ -61,7 +61,7 @@ inline void FieldWriteBool(device const BindlessSet &b, NamedAttributeRef output
     WriteNamedAttribute(b, output, AttributeType::Bool, handle, uint4(value ? 1u : 0u, 0u, 0u, 0u));
 }
 inline bool FieldSeed(device const BindlessSet &b, constant NeighborFieldJob &pc, uint handle) { return ReadNamedAttribute(b, pc.Seed, AttributeType::Bool, handle).x != 0u; }
-inline device uint *FieldWords(device const BindlessSet &b, SlotOffset run) { return BindlessBufferMutable(uint, b.Buffer, run.Slot) + run.Offset; }
+inline device uint *FieldWords(device const BindlessSet &b, SlotOffset run) { return BindlessBufferMutable(uint, b, run.Slot) + run.Offset; }
 inline bool FieldTakes(device const BindlessSet &b, constant NeighborFieldJob &pc, uint handle) { return pc.Restrict.Slot == InvalidSlot || FieldWords(b, pc.Restrict)[handle] != 0u; }
 
 // Boundary: edges with fewer than two faces, the vertices on them, or the faces touching them.
@@ -186,7 +186,7 @@ struct FieldTriangles {
 };
 inline FieldTriangles FieldFaceTriangles(device const BindlessSet &b, constant NeighborFieldJob &pc, ConnectivityView conn, uint f) {
     const uint2 range = conn.FaceHalfedges(f);
-    return {ReadElements<packed_uint3>(b, pc.TriangleSlot, pc.Connectivity.Tables.Triangles), BindlessBuffer(uint, b.ObjectIdBuffer, pc.FaceTriangleStartSlot)[conn.FaceAddress(f)], range.y - range.x - 2u};
+    return {ReadElements<packed_uint3>(b, pc.TriangleSlot, pc.Connectivity.Tables.Triangles), BindlessBuffer(uint, b, pc.FaceTriangleStartSlot)[conn.FaceAddress(f)], range.y - range.x - 2u};
 }
 inline bool FieldTriangleHas(uint3 triangle, uint corner) { return any(triangle == corner); }
 inline float3 FieldTriangleNormal(device const BindlessSet &b, constant NeighborFieldJob &pc, ConnectivityView conn, uint3 triangle) {
@@ -361,8 +361,8 @@ kernel void AttributeFieldConvertDomain(JOB_TABLE_ARGS(DomainConversionJob)) {
 kernel void AttributeSelectionMasks(JOB_TABLE_ARGS(AttributeMaskJob)) {
     JOB_THREAD(pc, i);
     if (i >= pc.Words) return;
-    const uint block = BindlessBuffer(uint, b.Buffer, pc.Blocks.Slot)[pc.Blocks.Offset + i / MeshElementBlockWords], word = i % MeshElementBlockWords;
-    const MeshElementBlock membership = BindlessBuffer(MeshElementBlock, b.Buffer, pc.MembershipSlot)[block];
-    const uint value = pc.Attribute.ValuesSlot != InvalidSlot ? BindlessBuffer(uint, b.Buffer, pc.Attribute.ValuesSlot)[(pc.Attribute.Offset + membership.Local * MeshElementBlockSize) / 32u + word] : 0u;
-    BindlessBufferMutable(uint, b.Buffer, pc.Masks.Slot)[pc.Masks.Offset + block * MeshElementBlockWords + word] = value;
+    const uint block = BindlessBuffer(uint, b, pc.Blocks.Slot)[pc.Blocks.Offset + i / MeshElementBlockWords], word = i % MeshElementBlockWords;
+    const MeshElementBlock membership = BindlessBuffer(MeshElementBlock, b, pc.MembershipSlot)[block];
+    const uint value = pc.Attribute.ValuesSlot != InvalidSlot ? BindlessBuffer(uint, b, pc.Attribute.ValuesSlot)[(pc.Attribute.Offset + membership.Local * MeshElementBlockSize) / 32u + word] : 0u;
+    BindlessBufferMutable(uint, b, pc.Masks.Slot)[pc.Masks.Offset + block * MeshElementBlockWords + word] = value;
 }

@@ -33,7 +33,7 @@ inline bool PrepareAreaEmitter(const thread Scene &scene, LightRecord light, flo
     const float falloff = light.Range > 0.0f ? saturate(1.0f - pow(length(emitter.Center) / light.Range, 4.0f)) : 1.0f;
     if (falloff == 0.0f) return false;
     const PreparedAreaLight prepared = light_index != InvalidOffset && scene.View.RayAreaLightSlot != InvalidSlot ?
-        BindlessBuffer(PreparedAreaLight, scene.B.Buffer, scene.View.RayAreaLightSlot)[light_index] : PrepareAreaLight(light, world, light_index);
+        BindlessBuffer(PreparedAreaLight, scene.B, scene.View.RayAreaLightSlot)[light_index] : PrepareAreaLight(light, world, light_index);
     if (!prepared.Valid || dot(float3(prepared.Z), emitter.Center) <= 0.0f) return false;
     emitter.NoiseRotation = prepared.NoiseRotation;
     emitter.X = prepared.X;

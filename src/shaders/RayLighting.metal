@@ -557,7 +557,7 @@ kernel void PbrOpaqueLayer(
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility);
     if (!decoded.Valid || (NonTriangleTopology && decoded.Topology != uint(MeshPrimitiveTopology::Triangle))) return;
     // A surface whose material computes inputs is not cached, so rays that hit it shade it from its computed inputs.
-    if (EnablePatterns && BindlessBuffer(MaterialPattern, bindless.Buffer, view.PatternSlot)[decoded.V.MaterialIndex].Program.Index != InvalidOffset) return;
+    if (EnablePatterns && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[decoded.V.MaterialIndex].Program.Index != InvalidOffset) return;
     const Scene scene{bindless, view, theme, workspace};
     const RayScene rays{acceleration, instances, triangles, environment, lut};
     PbrContext ctx{scene, decoded.V};
@@ -888,7 +888,7 @@ kernel void PbrRayShade(
         const DecodedSurface hit = traced.Surface;
         const uint4 hit_identity = traced.Identity;
         // A first surface whose material computes inputs waits for the hit driver, and the resuming kernel shades the sample.
-        if (EnablePatterns && !PatternResume && !cached && hit.Valid && BindlessBuffer(MaterialPattern, bindless.Buffer, view.PatternSlot)[hit.V.MaterialIndex].Program.Index != InvalidOffset) {
+        if (EnablePatterns && !PatternResume && !cached && hit.Valid && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[hit.V.MaterialIndex].Program.Index != InvalidOffset) {
             return DeferPatternHit(pattern_hits, pattern_queue[queue_index], queue_index, hit_identity);
         }
         if (!cached) incoming = TraceRayRadiance(scene, rays, hit, ray.xyz, origin.w, glass ? nullptr : &camera_media, hit.Valid ? length(hit.V.WorldPosition - position.xyz) : INFINITY, nullptr,

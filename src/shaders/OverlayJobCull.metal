@@ -23,8 +23,8 @@ inline uint OverlayJobPresent(
     constant SceneViewUBO &view, device const BindlessSet &bindless,
     constant OverlayJobCullPushConstants &pc, uint i
 ) {
-    const OverlayJob job = BindlessBuffer(OverlayJob, bindless.Buffer, pc.JobsSlot)[i];
-    const uint state = uint(BindlessBuffer(uchar, bindless.InstanceStateBuffer, view.InstanceStateSlot)[job.InstanceIndex]);
+    const OverlayJob job = BindlessBuffer(OverlayJob, bindless, pc.JobsSlot)[i];
+    const uint state = uint(BindlessBuffer(uchar, bindless, view.InstanceStateSlot)[job.InstanceIndex]);
     return OverlayJobEnabled(view, job, state, pc.ExtrasOnly != 0u) ? 1u : 0u;
 }
 
@@ -41,7 +41,7 @@ kernel void OverlayJobBlockCount(
     if (i < pc.JobCount) present = OverlayJobPresent(view, bindless, pc, i);
     const uint2 compact = CompactPresent(present, thread_index, lane, simd_counts, OverlayCullSimdGroups);
     if (thread_index == 0u) {
-        BindlessBufferMutable(uint, bindless.Buffer, pc.BlockStateSlot)[block] = compact.y;
+        BindlessBufferMutable(uint, bindless, pc.BlockStateSlot)[block] = compact.y;
     }
 }
 
@@ -51,7 +51,7 @@ kernel void OverlayJobPrefix(
     constant OverlayJobCullPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
     if (thread_index != 0u) return;
-    device uint *blocks = BindlessBufferMutable(uint, bindless.Buffer, pc.BlockStateSlot);
+    device uint *blocks = BindlessBufferMutable(uint, bindless, pc.BlockStateSlot);
     const uint block_count = (pc.JobCount + OverlayCullBlockSize - 1u) / OverlayCullBlockSize;
     uint total = 0u;
     for (uint block = 0u; block < block_count; ++block) {
@@ -59,7 +59,7 @@ kernel void OverlayJobPrefix(
         blocks[block] = total;
         total += count;
     }
-    BindlessBufferMutable(MeshDispatchArgs, bindless.Buffer, pc.DispatchArgsSlot)[0] = {total, 1u, 1u};
+    BindlessBufferMutable(MeshDispatchArgs, bindless, pc.DispatchArgsSlot)[0] = {total, 1u, 1u};
 }
 
 kernel void OverlayJobEmit(
@@ -75,6 +75,6 @@ kernel void OverlayJobEmit(
     if (i < pc.JobCount) present = OverlayJobPresent(view, bindless, pc, i);
     const uint2 compact = CompactPresent(present, thread_index, lane, simd_counts, OverlayCullSimdGroups);
     if (present == 0u) return;
-    const uint block_offset = BindlessBuffer(uint, bindless.Buffer, pc.BlockStateSlot)[block];
-    BindlessBufferMutable(uint, bindless.Buffer, pc.VisibleSlot)[block_offset + compact.x] = i;
+    const uint block_offset = BindlessBuffer(uint, bindless, pc.BlockStateSlot)[block];
+    BindlessBufferMutable(uint, bindless, pc.VisibleSlot)[block_offset + compact.x] = i;
 }

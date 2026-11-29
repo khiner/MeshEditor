@@ -14,7 +14,7 @@ inline float FilterWeight(constant ImageFilterPushConstants &pc, float k) {
 // The input texel, clamped to the input, with zero past its stride.
 inline float4 FilterTexel(device const BindlessSet &b, constant ImageFilterPushConstants &pc, int2 at) {
     const uint2 texel = uint2(clamp(at, int2(0), int2(pc.InWidth, pc.InHeight) - 1));
-    device const float *values = BindlessBuffer(float, b.Buffer, pc.Input.Slot) + pc.Input.Offset + (texel.y * pc.InWidth + texel.x) * pc.Stride;
+    device const float *values = BindlessBuffer(float, b, pc.Input.Slot) + pc.Input.Offset + (texel.y * pc.InWidth + texel.x) * pc.Stride;
     float4 value = float4(0.0f);
     for (uint c = 0u; c < pc.Stride; ++c) value[c] = values[c];
     return value;
@@ -30,7 +30,7 @@ inline void Filter(device const BindlessSet &b, constant ImageFilterPushConstant
         sum += weight * FilterTexel(b, pc, center + k * step);
         total += weight;
     }
-    device float *output = BindlessBufferMutable(float, b.Buffer, pc.Output.Slot) + pc.Output.Offset + i * pc.Stride;
+    device float *output = BindlessBufferMutable(float, b, pc.Output.Slot) + pc.Output.Offset + i * pc.Stride;
     for (uint c = 0u; c < pc.Stride; ++c) output[c] = sum[c] / total;
 }
 

@@ -11,7 +11,7 @@ const boost::ut::suite MetalBuffer = [] {
         mtl::Context ctx;
         mtl::BindlessSet slots{ctx};
         mtl::BufferContext buffers{ctx, slots};
-        mtl::Buffer output{buffers, BytesOf(uint32_t{10}), SlotType::Buffer, mtl::BufferLifetime::Workspace};
+        mtl::Buffer output{buffers, BytesOf(uint32_t{10}), mtl::BufferLifetime::Workspace};
         NS::Error *error = nullptr;
         const auto library = NS::TransferPtr(ctx.Device->newLibrary(mtl::Str(R"(
             kernel void add(device uint &value [[buffer(0)]], constant uint &amount [[buffer(1)]]) {
@@ -65,7 +65,7 @@ const boost::ut::suite MetalBuffer = [] {
         std::optional<mtl::Buffer> clone;
         constexpr uint32_t Original = 0x12345678u;
         {
-            mtl::Buffer source{buffers, 0u, SlotType::Buffer};
+            mtl::Buffer source{buffers, 0u};
             source.SetUsedSize(mtl::HistoryPageBytes);
             source.Update(BytesOf(Original));
             const std::array pages{0u};

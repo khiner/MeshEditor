@@ -68,9 +68,9 @@ struct InstanceArena {
 // A cull owns only the list and indirect arguments consumed by later draws.
 struct MeshletCullOutput {
     explicit MeshletCullOutput(mtl::BufferContext &ctx)
-        : Visible{ctx, 0, SlotType::Buffer},
-          Routes{ctx, sizeof(MeshletRouteState), SlotType::Buffer},
-          DispatchArgs{ctx, 0, SlotType::Buffer} {}
+        : Visible{ctx, 0},
+          Routes{ctx, sizeof(MeshletRouteState)},
+          DispatchArgs{ctx, 0} {}
 
     mtl::Buffer Visible, Routes, DispatchArgs;
     uint32_t ChunkCount{};
@@ -97,8 +97,8 @@ struct GpuBuffers {
 
     // Every instance slot in drawing order, by descending object ID, so coplanar ties resolve the same way across loads.
     mtl::Buffer GpuInstanceSlots;
-    BufferArena<mat4> ArmatureDeformBuffer{Ctx, SlotType::ArmatureDeformBuffer};
-    BufferArena<float> MorphWeightBuffer{Ctx, SlotType::MorphWeightBuffer};
+    BufferArena<mat4> ArmatureDeformBuffer{Ctx};
+    BufferArena<float> MorphWeightBuffer{Ctx};
     InstanceArena Instances;
     // The scenes holding SceneBuffers at the last sync of the shown scenes.
     uint32_t ShownSceneCount{};
@@ -153,9 +153,9 @@ struct GpuBuffers {
 
     struct RenderPose {
         RenderPose(mtl::BufferContext &ctx)
-            : Transforms(ctx, 0, SlotType::ModelBuffer),
-              ArmatureDeform(ctx, 0, SlotType::ArmatureDeformBuffer),
-              MorphWeights(ctx, 0, SlotType::MorphWeightBuffer) {}
+            : Transforms(ctx, 0),
+              ArmatureDeform(ctx, 0),
+              MorphWeights(ctx, 0) {}
 
         mtl::Buffer Transforms, ArmatureDeform, MorphWeights;
         std::shared_ptr<mtl::Buffer> Materials;
@@ -181,26 +181,26 @@ struct GpuBuffers {
 
     const RenderPose *RenderPoseFor(const ::SceneViewUBO &) const;
     // Each geometry graph's op values, in the block its OpValueBlock holds.
-    BufferArena<uint32_t> OpValues{Ctx, SlotType::Buffer};
+    BufferArena<uint32_t> OpValues{Ctx};
 
     mtl::Buffer ViewportThemeUBO;
 
     // One entry per run of mesh instance slots sharing a deform state, in each laid-out mesh's range.
-    BufferArena<BoundsEntry> BoundsReduceEntries{Ctx, SlotType::BoundsEntryBuffer};
+    BufferArena<BoundsEntry> BoundsReduceEntries{Ctx};
     VertexBoundsStore VertexBounds{Ctx};
     PoseAttributeStore<vec3> PosedPositions{Ctx};
     // Local-space posed meshlet AABBs.
     PoseAttributeStore<AABB> PosedMeshletBounds{Ctx};
     // One entry per posed bounds entry whose normals derive, in each laid-out mesh's range.
-    BufferArena<NormalDeriveEntry> NormalDeriveEntries{Ctx, SlotType::Buffer};
-    BufferArena<uint32_t> PreludeTiles{Ctx, SlotType::Buffer};
+    BufferArena<NormalDeriveEntry> NormalDeriveEntries{Ctx};
+    BufferArena<uint32_t> PreludeTiles{Ctx};
     // Derived normals keyed by canonical vertex, sector record, and face, respectively.
     PoseAttributeStore<vec3> PosedVertexNormals{Ctx};
     PoseAttributeStore<vec3> PosedSectors{Ctx};
     PoseAttributeStore<vec3> PosedFaceNormals{Ctx};
     PoseAttributeStore<vec3> PosedMorphNormalDeltas{Ctx};
     // Bounds tiles hold entry and node keys, and derive tiles hold entry and block keys with face blocks first.
-    mtl::Buffer SparseBoundsTiles{Ctx, 0, SlotType::Buffer}, SparseDeriveTiles{Ctx, 0, SlotType::Buffer}, SparsePosedMeshletBoundsJobs{Ctx, 0, SlotType::Buffer};
+    mtl::Buffer SparseBoundsTiles{Ctx, 0}, SparseDeriveTiles{Ctx, 0}, SparsePosedMeshletBoundsJobs{Ctx, 0};
 
     // Visibility IDs index the visible list and require matching cull and raster generations for decoding.
     uint32_t MeshletVisibleGeneration{0};
@@ -209,8 +209,8 @@ struct GpuBuffers {
     mtl::Buffer ObjectPickKeys, ObjectPickSeenBitset, ObjectBoxBitset;
     uint32_t ObjectPickEpochTag{}; // Zero clears the persistent keys before the first pick and after wraparound.
     mtl::Buffer ElementPickKey, ElementPickId;
-    BufferArena<uint32_t> GeometryWork{Ctx, SlotType::Buffer};
-    mtl::Buffer WireCoverageBuffer{Ctx, 0, SlotType::Buffer};
+    BufferArena<uint32_t> GeometryWork{Ctx};
+    mtl::Buffer WireCoverageBuffer{Ctx, 0};
 };
 
 // Resets every per-scene arena, table, and tally to the scene-load baseline, keeping the GPU allocations.

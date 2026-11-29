@@ -3,14 +3,14 @@
 #include "gpu/ElementWorkSortPushConstants.h"
 
 inline ElementWorkSortJob WorkSortJob(device const BindlessSet &b, constant ElementWorkSortPushConstants &pc, uint domain) {
-    return reinterpret_cast<device const ElementWorkSortJob *>(BindlessBuffer(uint, b.Buffer, pc.Jobs.Slot) + pc.Jobs.Offset)[domain];
+    return reinterpret_cast<device const ElementWorkSortJob *>(BindlessBuffer(uint, b, pc.Jobs.Slot) + pc.Jobs.Offset)[domain];
 }
 
 inline RadixSortView WorkSort(device const BindlessSet &b, constant ElementWorkSortPushConstants &pc, uint domain) {
     const auto job = WorkSortJob(b, pc, domain);
     const ElementWork work = job.Work;
-    device uint *data = BindlessBufferMutable(uint, b.Buffer, work.Storage.Slot) + work.Storage.Offset;
-    device uint *temporary = BindlessBufferMutable(uint, b.Buffer, pc.Jobs.Slot) + job.TemporaryOffset;
+    device uint *data = BindlessBufferMutable(uint, b, work.Storage.Slot) + work.Storage.Offset;
+    device uint *temporary = BindlessBufferMutable(uint, b, pc.Jobs.Slot) + job.TemporaryOffset;
     const uint count = data[0], blocks = (count + 255u) / 256u;
     return {data + WorkHeaderWords, data + WorkHeaderWords + work.Capacity * WorkBlockWords,
             temporary, temporary + work.Capacity, temporary + work.Capacity + 16u * blocks,

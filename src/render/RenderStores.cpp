@@ -63,7 +63,7 @@ mtl::BufferContext &InitRenderStores(state::Registry &r) {
     auto &gpu = r.Resources.get<mtl::Gpu>();
     auto &buffers = r.Resources.emplace<GpuBuffers>(r.Resources.get<mtl::BufferContext>(), gpu.emplace<EeveeLut>(gpu.get<const mtl::Context>()).Texture);
     // The default record draws a primitive without a material.
-    if (OwnsShading(r)) r.Resources.emplace<MaterialRecords>(buffers.Ctx, sizeof(PBRMaterial), SlotType::MaterialBuffer).Append(PBRMaterial{.MetallicFactor = 0.f, .DoubleSided = 1u});
+    if (OwnsShading(r)) r.Resources.emplace<MaterialRecords>(buffers.Ctx, sizeof(PBRMaterial)).Append(PBRMaterial{.MetallicFactor = 0.f, .DoubleSided = 1u});
     return buffers.Ctx;
 }
 void DeinitTextureStores(state::Registry &r) {

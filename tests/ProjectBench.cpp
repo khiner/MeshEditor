@@ -79,7 +79,7 @@ int main() {
     mtl::BufferContext buffers{ctx, slots};
     for (const uint64_t mib : {1, 16, 64}) {
         const TestDir dir{"mesheditor-project-bench"};
-        mtl::Buffer buffer{buffers, 0};
+        mtl::Buffer buffer{buffers, 0, mtl::NoSlot{}};
         buffer.SetUsedSize(mib * MiB);
         const auto initial = buffer.GetMutableRange(0, buffer.UsedSize);
         std::ranges::fill(initial, std::byte{});

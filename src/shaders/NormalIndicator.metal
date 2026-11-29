@@ -44,7 +44,7 @@ inline void FaceNormalSegment(const thread Scene &scene, DrawData draw, uint ele
     float area = 0.f;
     const uint first = scene.FaceTriangles(scene.View.FaceTriangleStartSlot)[scene.FaceAddress(draw, element)];
     for (uint i = 0u; i < loop.y - loop.x - 2u; ++i) {
-        const uint3 h = uint3(BindlessBuffer(packed_uint3, scene.B.Buffer, draw.TriangleSlot)[HandleAddress<MeshElementBlockSize>(scene.B, draw.Connectivity.Tables.Triangles, first + i)]);
+        const uint3 h = uint3(BindlessBuffer(packed_uint3, scene.B, draw.TriangleSlot)[HandleAddress<MeshElementBlockSize>(scene.B, draw.Connectivity.Tables.Triangles, first + i)]);
         const float3 a = scene.GetLocalPosition(draw, scene.CornerVertex(draw, h.x));
         const float3 b = scene.GetLocalPosition(draw, scene.CornerVertex(draw, h.y));
         const float3 c = scene.GetLocalPosition(draw, scene.CornerVertex(draw, h.z));

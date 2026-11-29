@@ -8,7 +8,7 @@ struct BakeTriangle {
 };
 inline BakeTriangle BakeTriangleOf(device const BindlessSet &b, SlotOffset uvs, uint3 corners, uint width, uint height) {
     BakeTriangle t;
-    for (uint c = 0u; c < 3u; ++c) t.Q[c] = float2(BindlessBuffer(packed_float2, b.CornerUvBuffer, uvs.Slot)[uvs.Offset + corners[c]]) * float2(width, height);
+    for (uint c = 0u; c < 3u; ++c) t.Q[c] = float2(BindlessBuffer(packed_float2, b, uvs.Slot)[uvs.Offset + corners[c]]) * float2(width, height);
     return t;
 }
 // Twice the triangle's signed area.

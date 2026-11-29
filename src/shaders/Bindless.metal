@@ -83,10 +83,10 @@ struct JobRuns {
     void Fail() const { atomic_store_explicit(AtomicWord(Words), 1u, memory_order_relaxed); }
 };
 // The scratch of a job table pass, which holds its jobs.
-inline JobRuns ScratchOf(device const BindlessSet &b, constant JobTablePushConstants &table) { return {BindlessBufferMutable(uint, b.Buffer, table.Jobs.Slot)}; }
+inline JobRuns ScratchOf(device const BindlessSet &b, constant JobTablePushConstants &table) { return {BindlessBufferMutable(uint, b, table.Jobs.Slot)}; }
 // The job of threadgroup `group` in a job table pass, with `tile` set to the group's tile within the job.
 template<typename Job> inline constant Job &TileJobOf(constant Job *jobs, device const BindlessSet &b, constant JobTablePushConstants &pc, uint group, thread uint &tile) {
-    return jobs[TileJob(BindlessBuffer(uint, b.Buffer, pc.Tiles.Slot) + pc.Tiles.Offset, group, tile)];
+    return jobs[TileJob(BindlessBuffer(uint, b, pc.Tiles.Slot) + pc.Tiles.Offset, group, tile)];
 }
 // A layered pass's tile is its threadgroup's x position.
 template<typename Job> inline constant Job &TileJobOf(constant Job *jobs, device const BindlessSet &b, constant JobTablePushConstants &pc, uint3 group, thread uint &tile) { return TileJobOf(jobs, b, pc, group.x, tile); }
@@ -94,7 +94,7 @@ template<typename Job> inline constant Job &TileJobOf(constant Job *jobs, device
 template<typename Record> struct TableJobContext {
     JobRuns Storage;
     uint Offset;
-    TableJobContext(device const BindlessSet &b, SlotOffset record) : Storage{BindlessBufferMutable(uint, b.Buffer, record.Slot)}, Offset(record.Offset) {}
+    TableJobContext(device const BindlessSet &b, SlotOffset record) : Storage{BindlessBufferMutable(uint, b, record.Slot)}, Offset(record.Offset) {}
     device const Record &Job() const { return *reinterpret_cast<device const Record *>(Storage.Words + Offset); }
     template<typename T> device T *Run(uint offset) const { return Storage.Run<T>(offset); }
     void Fail() const { Storage.Fail(); }
@@ -103,11 +103,11 @@ template<typename Record> struct TableJobContext {
 
 // The arena address of a record-relative handle of a domain with `BlockSize`-slot blocks, through the record's table run.
 template<uint BlockSize, typename SetT> inline uint HandleAddress(device const SetT &b, SlotOffset table, uint handle) {
-    return Resolve<BlockSize>(BindlessBuffer(uint, b.Buffer, table.Slot) + table.Offset, handle);
+    return Resolve<BlockSize>(BindlessBuffer(uint, b, table.Slot) + table.Offset, handle);
 }
 // The first table entry of the arena's set at index `set`, through which the set's handles resolve, or null for an absent set.
 template<typename SetT> inline device const uint *SetTable(device const SetT &b, SetArenaSlots arena, uint set) {
-    return set == InvalidOffset ? nullptr : BindlessBuffer(uint, b.Buffer, arena.Table) + BindlessBuffer(MeshElementSet, b.Buffer, arena.Sets)[set].First;
+    return set == InvalidOffset ? nullptr : BindlessBuffer(uint, b, arena.Table) + BindlessBuffer(MeshElementSet, b, arena.Sets)[set].First;
 }
 template<typename T> struct ElementValues {
     device T *Values;
@@ -116,10 +116,10 @@ template<typename T> struct ElementValues {
     device T &operator[](uint handle) const { return Values[Address(handle)]; }
 };
 template<typename T> inline ElementValues<const T> ReadElements(device const BindlessSet &b, uint values_slot, SlotOffset table) {
-    return {BindlessBuffer(T, b.Buffer, values_slot), BindlessBuffer(uint, b.Buffer, table.Slot) + table.Offset};
+    return {BindlessBuffer(T, b, values_slot), BindlessBuffer(uint, b, table.Slot) + table.Offset};
 }
 template<typename T> inline ElementValues<T> WriteElements(device const BindlessSet &b, uint values_slot, SlotOffset table) {
-    return {BindlessBufferMutable(T, b.Buffer, values_slot), BindlessBuffer(uint, b.Buffer, table.Slot) + table.Offset};
+    return {BindlessBufferMutable(T, b, values_slot), BindlessBuffer(uint, b, table.Slot) + table.Offset};
 }
 
 
@@ -129,7 +129,7 @@ inline uint MorphTargetIndex(SlotOffset morph, uint handle, uint target, uint ta
 }
 inline uint4 ReadNamedAttribute(device const BindlessSet &b, NamedAttributeRef attribute, AttributeType type, uint handle) {
     const uint index = attribute.Offset + handle;
-    device const uint *words = BindlessBuffer(uint, b.Buffer, attribute.ValuesSlot);
+    device const uint *words = BindlessBuffer(uint, b, attribute.ValuesSlot);
     if (type == AttributeType::Bool) return uint4(MaskBit(words, index) ? 1u : 0u, 0u, 0u, 0u);
     const uint n = AttributeComponents(type);
     uint4 value = uint4(0u);
@@ -138,7 +138,7 @@ inline uint4 ReadNamedAttribute(device const BindlessSet &b, NamedAttributeRef a
 }
 inline void WriteNamedAttribute(device const BindlessSet &b, NamedAttributeRef attribute, AttributeType type, uint handle, uint4 value) {
     const uint index = attribute.Offset + handle;
-    device uint *words = BindlessBufferMutable(uint, b.Buffer, attribute.ValuesSlot);
+    device uint *words = BindlessBufferMutable(uint, b, attribute.ValuesSlot);
     if (type == AttributeType::Bool) {
         WriteMaskBit(words, index, value.x != 0u);
         return;
@@ -150,7 +150,7 @@ inline void WriteNamedAttribute(device const BindlessSet &b, NamedAttributeRef a
 // The index of the posed value at arena address `record` in the pose's two-level radix tree at `root`, or InvalidOffset when the pose has none.
 inline uint PoseAttributeIndex(device const BindlessSet &b, uint nodes_slot, uint root, uint record) {
     if (root == InvalidOffset) return InvalidOffset;
-    device const PoseAttributeNode *nodes = BindlessBuffer(PoseAttributeNode,b.Buffer,nodes_slot);
+    device const PoseAttributeNode *nodes = BindlessBuffer(PoseAttributeNode,b,nodes_slot);
     const uint child = nodes[root].Children[record >> (8u + PoseAttributeRadixBits)];
     if (!child) return InvalidOffset;
     const uint value = nodes[child-1u].Children[(record >> 8u)&PoseAttributeRadixMask];
@@ -159,15 +159,15 @@ inline uint PoseAttributeIndex(device const BindlessSet &b, uint nodes_slot, uin
 
 // The sector root handle of a corner handle, or InvalidOffset for a corner without one or a record without sector roots.
 inline uint CornerSectorRoot(device const BindlessSet &b, SlotOffset sectors, uint h) {
-    return sectors.Slot != InvalidSlot ? BindlessBuffer(uint, b.Buffer, sectors.Slot)[sectors.Offset + h] : InvalidOffset;
+    return sectors.Slot != InvalidSlot ? BindlessBuffer(uint, b, sectors.Slot)[sectors.Offset + h] : InvalidOffset;
 }
 
 inline uint TriangleCornerHandle(device const BindlessSet &b, uint slot, ConnectivityRef connectivity, uint first, uint corner) {
-    return BindlessBuffer(packed_uint3, b.Buffer, slot)[HandleAddress<MeshElementBlockSize>(b, connectivity.Tables.Triangles, first + corner / 3u)][corner % 3u];
+    return BindlessBuffer(packed_uint3, b, slot)[HandleAddress<MeshElementBlockSize>(b, connectivity.Tables.Triangles, first + corner / 3u)][corner % 3u];
 }
 inline uint TriangleFaceHandle(device const BindlessSet &b, ConnectivityRef connectivity, uint slot, uint triangle) {
-    const uint h = BindlessBuffer(packed_uint3, b.Buffer, slot)[HandleAddress<MeshElementBlockSize>(b, connectivity.Tables.Triangles, triangle)].x;
-    return BindlessBuffer(uint, b.Buffer, connectivity.HalfedgeFacesSlot)[HandleAddress<MeshElementBlockSize>(b, connectivity.Tables.Halfedges, h)];
+    const uint h = BindlessBuffer(packed_uint3, b, slot)[HandleAddress<MeshElementBlockSize>(b, connectivity.Tables.Triangles, triangle)].x;
+    return BindlessBuffer(uint, b, connectivity.HalfedgeFacesSlot)[HandleAddress<MeshElementBlockSize>(b, connectivity.Tables.Halfedges, h)];
 }
 
 // The pose namespace an instance draws with: its own under per-instance deformation, else its mesh's shared one.
@@ -240,26 +240,26 @@ struct SceneT {
     // Projection matrices use Metal's positive-Y-up clip space.
     float4x4 ViewProj() const { return View.ViewProj.Unpack(); }
 
-    device const Vertex *Vertices(uint slot) const { return BindlessBuffer(Vertex, B.VertexBuffer, slot); }
-    device const Transform *Models(uint slot) const { return BindlessBuffer(Transform, B.ModelBuffer, slot); }
-    device const uint *Indices(uint slot) const { return BindlessBuffer(uint, B.IndexBuffer, slot); }
-    device const uchar *Bytes(uint slot) const { return BindlessBuffer(uchar, B.Buffer, slot); }
-    device const uint *FaceTriangles(uint slot) const { return BindlessBuffer(uint, B.ObjectIdBuffer, slot); }
-    device const BoundsEntry *BoundsEntries(uint slot) const { return BindlessBuffer(BoundsEntry, B.BoundsEntryBuffer, slot); }
-    device const MeshRecord *MeshRecords(uint slot) const { return BindlessBuffer(MeshRecord, B.Buffer, slot); }
-    device const uchar *InstanceStates(uint slot) const { return BindlessBuffer(uchar, B.InstanceStateBuffer, slot); }
-    device const BoneDeformVertex *BoneDeforms(uint slot) const { return BindlessBuffer(BoneDeformVertex, B.BoneDeformBuffer, slot); }
-    device const mat4 *ArmatureDeforms(uint slot) const { return BindlessBuffer(mat4, B.ArmatureDeformBuffer, slot); }
-    device const MorphTargetVertex *MorphTargets(uint slot) const { return BindlessBuffer(MorphTargetVertex, B.MorphTargetBuffer, slot); }
-    device const float *MorphWeights(uint slot) const { return BindlessBuffer(float, B.MorphWeightBuffer, slot); }
-    device const LightRecord *Lights(uint slot) const { return BindlessBuffer(LightRecord, B.LightBuffer, slot); }
-    device const PBRMaterial *Materials(uint slot) const { return BindlessBuffer(PBRMaterial, B.MaterialBuffer, slot); }
-    device const uint *PrimitiveMaterials(uint slot) const { return BindlessBuffer(uint, B.PrimitiveMaterialBuffer, slot); }
+    device const Vertex *Vertices(uint slot) const { return BindlessBuffer(Vertex, B, slot); }
+    device const Transform *Models(uint slot) const { return BindlessBuffer(Transform, B, slot); }
+    device const uint *Indices(uint slot) const { return BindlessBuffer(uint, B, slot); }
+    device const uchar *Bytes(uint slot) const { return BindlessBuffer(uchar, B, slot); }
+    device const uint *FaceTriangles(uint slot) const { return BindlessBuffer(uint, B, slot); }
+    device const BoundsEntry *BoundsEntries(uint slot) const { return BindlessBuffer(BoundsEntry, B, slot); }
+    device const MeshRecord *MeshRecords(uint slot) const { return BindlessBuffer(MeshRecord, B, slot); }
+    device const uchar *InstanceStates(uint slot) const { return BindlessBuffer(uchar, B, slot); }
+    device const BoneDeformVertex *BoneDeforms(uint slot) const { return BindlessBuffer(BoneDeformVertex, B, slot); }
+    device const mat4 *ArmatureDeforms(uint slot) const { return BindlessBuffer(mat4, B, slot); }
+    device const MorphTargetVertex *MorphTargets(uint slot) const { return BindlessBuffer(MorphTargetVertex, B, slot); }
+    device const float *MorphWeights(uint slot) const { return BindlessBuffer(float, B, slot); }
+    device const LightRecord *Lights(uint slot) const { return BindlessBuffer(LightRecord, B, slot); }
+    device const PBRMaterial *Materials(uint slot) const { return BindlessBuffer(PBRMaterial, B, slot); }
+    device const uint *PrimitiveMaterials(uint slot) const { return BindlessBuffer(uint, B, slot); }
     uint VertexAddress(DrawData draw, uint v) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Vertices, v); }
     uint CornerAddress(DrawData draw, uint h) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Halfedges, h); }
     uint EdgeAddress(DrawData draw, uint e) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Edges, e); }
     uint FaceAddress(DrawData draw, uint f) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Faces, f); }
-    uint ElementPrimitive(SlotOffset primitives, uint handle) const { return BindlessBuffer(uint, B.ElementPrimitiveBuffer, primitives.Slot)[primitives.Offset + handle]; }
+    uint ElementPrimitive(SlotOffset primitives, uint handle) const { return BindlessBuffer(uint, B, primitives.Slot)[primitives.Offset + handle]; }
     uint CornerVertex(DrawData draw, uint corner) const {
         return Indices(draw.IndexSlotOffset.Slot)[CornerAddress(draw, corner)];
     }
@@ -267,18 +267,18 @@ struct SceneT {
         return Indices(draw.IndexSlotOffset.Slot)[draw.IndexSlotOffset.Offset + index];
     }
     uint CornerFace(DrawData draw, uint corner) const {
-        return BindlessBuffer(uint, B.Buffer, draw.Connectivity.HalfedgeFacesSlot)[CornerAddress(draw, corner)];
+        return BindlessBuffer(uint, B, draw.Connectivity.HalfedgeFacesSlot)[CornerAddress(draw, corner)];
     }
     uint TriangleFace(DrawData draw, uint triangle) const {
         return TriangleFaceHandle(B, draw.Connectivity, draw.TriangleSlot, triangle);
     }
     // Corner layers at a corner's handle, or a point or line draw's color at a vertex handle.
-    float4 CornerTangent(SlotOffset at, uint h) const { return float4(BindlessBuffer(packed_float4, B.CornerTangentBuffer, at.Slot)[at.Offset + h]); }
-    float4 CornerColor(SlotOffset at, uint h) const { return float4(BindlessBuffer(packed_float4, B.CornerColorBuffer, at.Slot)[at.Offset + h]); }
-    float2 CornerUv(SlotOffset at, uint h) const { return float2(BindlessBuffer(packed_float2, B.CornerUvBuffer, at.Slot)[at.Offset + h]); }
+    float4 CornerTangent(SlotOffset at, uint h) const { return float4(BindlessBuffer(packed_float4, B, at.Slot)[at.Offset + h]); }
+    float4 CornerColor(SlotOffset at, uint h) const { return float4(BindlessBuffer(packed_float4, B, at.Slot)[at.Offset + h]); }
+    float2 CornerUv(SlotOffset at, uint h) const { return float2(BindlessBuffer(packed_float2, B, at.Slot)[at.Offset + h]); }
 
     // Weight-summed authored morph normal deltas, indexed like the posed positions.
-    device const packed_float3 *PosedMorphNormalDeltas(uint slot) const { return BindlessBuffer(packed_float3, B.Buffer, slot); }
+    device const packed_float3 *PosedMorphNormalDeltas(uint slot) const { return BindlessBuffer(packed_float3, B, slot); }
 
     float4 SampleTex(uint slot, float2 uv) const { return B.Sampler[slot].Texture.sample(B.Sampler[slot].Sampler, uv); }
     float4 SampleTexGrad(uint slot, float2 uv, float2 dx, float2 dy) const {
@@ -290,7 +290,7 @@ struct SceneT {
     float4 SampleCube(uint slot, float3 dir) const { return B.CubeSampler[slot].Texture.sample(B.CubeSampler[slot].Sampler, dir); }
     float4 SampleCubeLod(uint slot, float3 dir, float lod) const { return B.CubeSampler[slot].Texture.sample(B.CubeSampler[slot].Sampler, dir, level(lod)); }
 
-    device const InstanceRecord *InstanceRecords(uint slot) const { return BindlessBuffer(InstanceRecord, B.Buffer, slot); }
+    device const InstanceRecord *InstanceRecords(uint slot) const { return BindlessBuffer(InstanceRecord, B, slot); }
 
     // The draw context of a bounds entry: its first instance's mesh and deform state with the mesh's edit selection.
     DrawData BoundsDraw(BoundsEntry entry) const {
@@ -303,7 +303,7 @@ struct SceneT {
     // Mesh-local position at a vertex's arena address: the pose pre-pass's current-pose position when the draw has one.
     float3 LocalPositionAt(DrawData draw, uint address) const {
         const uint posed = PoseAttributeIndex(B, View.PosedPositionNodesSlot, draw.PositionNamespace, address);
-        return posed != InvalidOffset ? float3(BindlessBuffer(packed_float3, B.Buffer, View.PosedPositionSlot)[posed]) :
+        return posed != InvalidOffset ? float3(BindlessBuffer(packed_float3, B, View.PosedPositionSlot)[posed]) :
             float3(Vertices(draw.VertexSlot)[address].Position);
     }
     float3 GetLocalPosition(DrawData draw, uint v) const { return LocalPositionAt(draw, VertexAddress(draw, v)); }
@@ -311,15 +311,15 @@ struct SceneT {
     float3 GetVertexNormal(DrawData draw, uint v) const {
         const uint address = VertexAddress(draw, v);
         const uint posed = PoseAttributeIndex(B, View.PosedVertexNormalNodesSlot, draw.VertexNormalNamespace, address);
-        return posed != InvalidOffset ? float3(BindlessBuffer(packed_float3, B.Buffer, View.PosedVertexNormalSlot)[posed]) :
-            float3(BindlessBuffer(packed_float3, B.Buffer, View.BaseVertexNormalSlot)[address]);
+        return posed != InvalidOffset ? float3(BindlessBuffer(packed_float3, B, View.PosedVertexNormalSlot)[posed]) :
+            float3(BindlessBuffer(packed_float3, B, View.BaseVertexNormalSlot)[address]);
     }
 
     float3 GetFaceNormal(DrawData draw, uint face) const {
         const uint address = FaceAddress(draw, face);
         const uint posed = PoseAttributeIndex(B, View.PosedFaceNormalNodesSlot, draw.FaceNormalNamespace, address);
-        return posed != InvalidOffset ? float3(BindlessBuffer(packed_float3, B.Buffer, View.PosedFaceNormalSlot)[posed]) :
-            float3(BindlessBuffer(packed_float3, B.Buffer, View.BaseFaceNormalSlot)[address]);
+        return posed != InvalidOffset ? float3(BindlessBuffer(packed_float3, B, View.PosedFaceNormalSlot)[posed]) :
+            float3(BindlessBuffer(packed_float3, B, View.BaseFaceNormalSlot)[address]);
     }
 
     // A pick id is an element's arena address plus one, unique across records, and zero means no hit.

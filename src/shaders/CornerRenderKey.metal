@@ -10,15 +10,15 @@ struct CornerRenderKey {
     uint FaceSharpnessSlot;
     uint Address(uint corner) const { return HandleAddress<MeshElementBlockSize>(B, Mesh.Connectivity.Tables.Halfedges, corner); }
     uint VertexIndex(uint corner) const {
-        return BindlessBuffer(uint,B.IndexBuffer,Mesh.IndexSlotOffset.Slot)[Address(corner)];
+        return BindlessBuffer(uint,B,Mesh.IndexSlotOffset.Slot)[Address(corner)];
     }
     uint Face(uint corner) const {
-        return BindlessBuffer(uint,B.Buffer,Mesh.Connectivity.HalfedgeFacesSlot)[Address(corner)];
+        return BindlessBuffer(uint,B,Mesh.Connectivity.HalfedgeFacesSlot)[Address(corner)];
     }
     uint Class(uint c) const {
         if (Mesh.CornerClassMode == uint(CornerClassMode::UniformVertex)) return uint(CornerClass::Vertex);
         if (Mesh.CornerClassMode == uint(CornerClassMode::UniformFace)) return uint(CornerClass::Face);
-        if (BindlessBuffer(uchar, B.Buffer, FaceSharpnessSlot)[HandleAddress<MeshElementBlockSize>(B, Mesh.Connectivity.Tables.Faces, Face(c))] != 0u) return uint(CornerClass::Face);
+        if (BindlessBuffer(uchar, B, FaceSharpnessSlot)[HandleAddress<MeshElementBlockSize>(B, Mesh.Connectivity.Tables.Faces, Face(c))] != 0u) return uint(CornerClass::Face);
         return uint(CornerSectorRoot(B, Mesh.Layers.CornerSectors, c) == InvalidOffset ? CornerClass::Vertex : CornerClass::Seam);
     }
     uint ClassIdentity(uint c, uint kind, bool flat) const {
@@ -41,14 +41,14 @@ struct CornerRenderKey {
         uint at = 0u;
         for (uint set = 0u; set < 4u; ++set) {
             if (layers.CornerUvs[set].Slot == InvalidSlot) continue;
-            if (word < at + 2u) return as_type<uint>(BindlessBuffer(packed_float2, B.CornerUvBuffer, layers.CornerUvs[set].Slot)[layers.CornerUvs[set].Offset + c][word - at]);
+            if (word < at + 2u) return as_type<uint>(BindlessBuffer(packed_float2, B, layers.CornerUvs[set].Slot)[layers.CornerUvs[set].Offset + c][word - at]);
             at += 2u;
         }
         if (layers.CornerTangent.Slot != InvalidSlot) {
-            if (word < at + 4u) return as_type<uint>(BindlessBuffer(packed_float4, B.CornerTangentBuffer, layers.CornerTangent.Slot)[layers.CornerTangent.Offset + c][word - at]);
+            if (word < at + 4u) return as_type<uint>(BindlessBuffer(packed_float4, B, layers.CornerTangent.Slot)[layers.CornerTangent.Offset + c][word - at]);
             at += 4u;
         }
-        return as_type<uint>(BindlessBuffer(packed_float4, B.CornerColorBuffer, layers.CornerColor.Slot)[layers.CornerColor.Offset + c][word - at]);
+        return as_type<uint>(BindlessBuffer(packed_float4, B, layers.CornerColor.Slot)[layers.CornerColor.Offset + c][word - at]);
     }
     uint AttributeWords() const {
         const ElementLayers layers = Mesh.Layers;

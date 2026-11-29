@@ -42,8 +42,8 @@ struct BufferContext {
     void FenceRetiredBuffers(uint64_t serial);
     // Releases the retired buffers from `first` on at once, since every GPU reader of theirs has completed or none read them.
     void ReleaseRetiredBuffers(size_t first = 0u);
-    // A free slot, reclaiming retired readers' slots only when the table is full.
-    uint32_t AllocateSlot(SlotType);
+    // A free buffer slot, reclaiming retired readers' slots only when the table is full.
+    uint32_t AllocateSlot();
     // A workspace of at least `bytes` that starts with `prefix` and reads zero after it.
     ResidentBuffer AcquireWorkspace(uint64_t bytes, std::span<const std::byte> prefix);
 
@@ -58,7 +58,7 @@ struct BufferContext {
     };
     struct RetiredBuffer {
         std::shared_ptr<SparseBuffer> Storage;
-        TypedSlot Binding{SlotType::Buffer, InvalidSlot};
+        uint32_t Slot{InvalidSlot};
         UsedWorkspace Workspace;
     };
     std::vector<RetiredBuffer> Retired;
@@ -89,10 +89,15 @@ struct BufferFootprint {
 // Its slot and pages retire after those readers complete.
 std::vector<Buffer> CloneFootprints(BufferContext &, std::span<const BufferFootprint>);
 
+// Selects the buffer constructor that takes no slot.
+struct NoSlot {};
+
+// Shaders read a buffer through its slot of the bindless set.
 struct Buffer {
-    Buffer(BufferContext &, uint64_t size, SlotType, BufferLifetime = BufferLifetime::Canonical);
-    Buffer(BufferContext &, std::span<const std::byte>, SlotType, BufferLifetime = BufferLifetime::Canonical);
-    Buffer(BufferContext &, uint64_t size);
+    Buffer(BufferContext &, uint64_t size, BufferLifetime = BufferLifetime::Canonical);
+    Buffer(BufferContext &, std::span<const std::byte>, BufferLifetime = BufferLifetime::Canonical);
+    // A buffer without a slot, which a pass binds by buffer index.
+    Buffer(BufferContext &, uint64_t size, NoSlot);
 
     Buffer(const Buffer &) = delete;
     Buffer(Buffer &&) noexcept;
@@ -156,8 +161,6 @@ private:
     void BindTracked();
     void Retire();
     void UpdateSlot();
-
-    SlotType Type{};
 };
 
 } // namespace mtl

@@ -51,7 +51,7 @@ MaterialPatterns::PreviewPasses &PreviewPipelines(state::Registry &r) {
     if (!patterns.Previews) {
         auto &libraries = r.Resources.get<mtl::LibraryCache>();
         const auto corners = SphereCorners();
-        mtl::Buffer corner_buffer{r.Resources.get<GpuBuffers>().Ctx, std::span{corners}.size_bytes()};
+        mtl::Buffer corner_buffer{r.Resources.get<GpuBuffers>().Ctx, std::span{corners}.size_bytes(), mtl::NoSlot{}};
         corner_buffer.Update(std::as_bytes(std::span{corners}));
         patterns.Previews.emplace(
             mtl::MakeRenderPipeline(libraries, {"MaterialPreview.metal", "PreviewSphereVertex"}, mtl::FunctionRef{"MaterialPreview.metal", "PreviewSphereFragment"}, {{Format::Uint}, Format::Depth}, {mtl::NoBlend}, mtl::DepthState{}),
@@ -107,7 +107,7 @@ std::shared_ptr<const PreviewImage> RenderMaterialPreview(state::Registry &r, Sc
     const auto depth = mtl::CreateTexture2D(ctx, Format::Depth, extent, MTL::TextureUsageRenderTarget);
     const auto radiance = value ? mtl::Texture{} : mtl::CreateTexture2D(ctx, Format::HdrColor, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead);
     auto image = std::make_shared<PreviewImage>(mtl::CreateTexture2D(ctx, Format::Color, extent, MTL::TextureUsageShaderWrite | MTL::TextureUsageShaderRead));
-    const auto words = pattern ? std::optional<mtl::Buffer>{std::in_place, buffers.Ctx, (PatternWordsHeader + uint64_t(extent.Width) * extent.Height * pattern->Words) * sizeof(uint32_t), SlotType::Buffer, mtl::BufferLifetime::Workspace} : std::nullopt;
+    const auto words = pattern ? std::optional<mtl::Buffer>{std::in_place, buffers.Ctx, (PatternWordsHeader + uint64_t(extent.Width) * extent.Height * pattern->Words) * sizeof(uint32_t), mtl::BufferLifetime::Workspace} : std::nullopt;
     view.PatternSlot = patterns.Records ? patterns.Records->Slot : InvalidSlot;
     view.PatternWordSlot = words ? words->Slot : InvalidSlot;
     view.PatternStride = pattern ? pattern->Words : 0u;

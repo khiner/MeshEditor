@@ -18,7 +18,7 @@ using ::test::Patchwork, ::test::PlanCase, ::test::Region, ::test::TopologyCase,
 // Writes selections as mask blocks into an arena the test owns, one block run per domain with room for the blocks an edit inserts.
 struct MaskWriter {
     BufferArena<SelectionBlock> Blocks;
-    explicit MaskWriter(mtl::BufferContext &buffers) : Blocks{buffers, SlotType::Buffer} {}
+    explicit MaskWriter(mtl::BufferContext &buffers) : Blocks{buffers} {}
     SelectionMasks Write(std::span<const uint32_t> handles, uint32_t capacity) {
         const auto range = Blocks.Allocate((capacity + MeshElementBlockSize - 1u) / MeshElementBlockSize + 64u);
         auto blocks = Blocks.GetMutable(range);

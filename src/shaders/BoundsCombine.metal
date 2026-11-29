@@ -18,27 +18,27 @@ kernel void BoundsCombineKernel(
     if (entry.BoundsNamespace==InvalidOffset) {
         AABB box{packed_float3(AabbEmptyMin),packed_float3(AabbEmptyMax)};
         if (entry.VertexRoot.Slot!=InvalidSlot) {
-            const SelectionAggregate aggregate=BindlessBuffer(SelectionAggregate,bindless.Buffer,entry.VertexRoot.Slot)[entry.VertexRoot.Offset];
+            const SelectionAggregate aggregate=BindlessBuffer(SelectionAggregate,bindless,entry.VertexRoot.Slot)[entry.VertexRoot.Offset];
             if (aggregate.LiveCount) box=aggregate.Bounds;
         }
         for (uint k=tid;k<entry.InstanceCount;k+=256u)
-            BindlessBufferMutable(AABB,bindless.Buffer,pc.BoundsSlot)[entry.FirstInstance+k]=box;
+            BindlessBufferMutable(AABB,bindless,pc.BoundsSlot)[entry.FirstInstance+k]=box;
         return;
     }
     const uint child=VertexBoundsIndex(bindless,pc,entry,pc.Level-1u,tile.y*256u+tid);
     float3 lo=AabbEmptyMin, hi=AabbEmptyMax;
     if (child != InvalidOffset) {
-        const AABB box=BindlessBuffer(AABB,bindless.Buffer,pc.ValuesSlot)[child];
+        const AABB box=BindlessBuffer(AABB,bindless,pc.ValuesSlot)[child];
         lo=float3(box.Min); hi=float3(box.Max);
     }
     FoldSharedAabb(shared_min,shared_max,BoundsFoldLanes,tid,lo,hi);
     const AABB box{packed_float3(shared_min[0]),packed_float3(shared_max[0])};
     if (tid == 0u) {
         const uint destination=VertexBoundsIndex(bindless,pc,entry,pc.Level,tile.y);
-        if (destination != InvalidOffset) BindlessBufferMutable(AABB,bindless.Buffer,pc.ValuesSlot)[destination]=box;
+        if (destination != InvalidOffset) BindlessBufferMutable(AABB,bindless,pc.ValuesSlot)[destination]=box;
     }
     if (pc.Level == VertexBoundsLevels-1u) {
         for (uint k=tid; k<entry.InstanceCount; k+=256u)
-            BindlessBufferMutable(AABB,bindless.Buffer,pc.BoundsSlot)[entry.FirstInstance+k]=box;
+            BindlessBufferMutable(AABB,bindless,pc.BoundsSlot)[entry.FirstInstance+k]=box;
     }
 }

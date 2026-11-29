@@ -34,7 +34,7 @@ struct SelectionIndexView {
 
 // Derived block ownership and partial aggregates over the canonical block aggregates the GPU writes.
 struct SelectionIndex {
-    explicit SelectionIndex(mtl::BufferContext &ctx) : Aggregates{ctx, SlotType::Buffer} {}
+    explicit SelectionIndex(mtl::BufferContext &ctx) : Aggregates{ctx} {}
     SelectionIndexView Read(uint32_t root, std::span<const SelectionAggregate> leaves) const {
         return {Nodes, leaves, root < Roots.size() ? Roots[root] : InvalidOffset};
     }

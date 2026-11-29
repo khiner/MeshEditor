@@ -4,9 +4,9 @@
 #include "gpu/SpatialFaceQueryJob.h"
 
 inline bool SpatialFaceAffected(device const BindlessSet &b, constant SpatialFaceQueryJob &pc, uint face) {
-    device const uint *ranges = BindlessBuffer(uint, b.Buffer, pc.FaceRangeSlot);
-    const ElementValues<const uint> corners{BindlessBuffer(uint, b.IndexBuffer, pc.CornerSlot), BindlessBuffer(uint, b.Buffer, pc.Tables.Halfedges.Slot) + pc.Tables.Halfedges.Offset};
-    const ElementValues<const Vertex> vertices{BindlessBuffer(Vertex, b.VertexBuffer, pc.VertexSlot), BindlessBuffer(uint, b.Buffer, pc.Tables.Vertices.Slot) + pc.Tables.Vertices.Offset};
+    device const uint *ranges = BindlessBuffer(uint, b, pc.FaceRangeSlot);
+    const ElementValues<const uint> corners{BindlessBuffer(uint, b, pc.CornerSlot), BindlessBuffer(uint, b, pc.Tables.Halfedges.Slot) + pc.Tables.Halfedges.Offset};
+    const ElementValues<const Vertex> vertices{BindlessBuffer(Vertex, b, pc.VertexSlot), BindlessBuffer(uint, b, pc.Tables.Vertices.Slot) + pc.Tables.Vertices.Offset};
     const uint address = HandleAddress<MeshElementBlockSize>(b, pc.Tables.Faces, face);
     const uint first = ranges[2u * address], last = ranges[2u * address + 1u];
     if (pc.Mode == 0u) {

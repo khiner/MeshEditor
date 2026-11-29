@@ -65,10 +65,10 @@ void CopyInstances(state::Registry &r, uint32_t src_offset, uint32_t dst_offset,
 }
 
 InstanceArena::InstanceArena(mtl::BufferContext &ctx)
-    : TransformBuffer(ctx, 0, SlotType::ModelBuffer),
-      ObjectIdBuffer(ctx, 0, SlotType::ObjectIdBuffer),
-      BoundsBuffer(ctx, 0, SlotType::Buffer),
-      RecordBuffer(ctx, 0, SlotType::Buffer) {}
+    : TransformBuffer(ctx, 0),
+      ObjectIdBuffer(ctx, 0),
+      BoundsBuffer(ctx, 0),
+      RecordBuffer(ctx, 0) {}
 
 void InstanceArena::Reset() {
     Allocator = {};
@@ -78,28 +78,28 @@ void InstanceArena::Reset() {
 GpuBuffers::GpuBuffers(mtl::BufferContext &ctx, const mtl::Texture &eevee_lut)
     : Ctx{ctx},
       EeveeLut{eevee_lut},
-      GpuInstanceSlots{Ctx, 0, SlotType::Buffer},
+      GpuInstanceSlots{Ctx, 0},
       Instances{Ctx},
-      MeshletWorkRanges{Ctx, 0, SlotType::Buffer},
-      MeshletWorkBlocks{Ctx, 0, SlotType::Buffer},
-      MeshletWorkState{Ctx, sizeof(::MeshletWorkState), SlotType::Buffer},
-      MeshletWorkDispatchArgs{Ctx, sizeof(MeshDispatchArgs), SlotType::Buffer},
-      LodFrontiers{{mtl::Buffer{Ctx, 0, SlotType::Buffer}, mtl::Buffer{Ctx, 0, SlotType::Buffer}}},
-      LodFrontierStates{Ctx, 2 * sizeof(::LodFrontierState), SlotType::Buffer},
-      LodFrontierBlockStates{Ctx, 0, SlotType::Buffer},
-      LodExpandArgs{Ctx, 2 * sizeof(MeshDispatchArgs), SlotType::Buffer},
-      MeshletClassifications{Ctx, 0, SlotType::Buffer},
-      MeshletCullBlocks{Ctx, 0, SlotType::Buffer},
-      OverlayJobs{Ctx, 0, SlotType::Buffer},
-      OverlayJobBlocks{Ctx, 0, SlotType::Buffer},
-      VisibleOverlayJobs{Ctx, 0, SlotType::Buffer},
-      OverlayJobDispatchArgs{Ctx, sizeof(MeshDispatchArgs), SlotType::Buffer},
-      ViewportThemeUBO{Ctx, sizeof(ViewportThemeUbo)},
-      ObjectPickKeys{Ctx, sizeof(uint32_t)},
-      ObjectPickSeenBitset{Ctx, sizeof(uint32_t)},
-      ObjectBoxBitset{Ctx, sizeof(uint32_t)},
-      ElementPickKey{Ctx, sizeof(uint32_t)},
-      ElementPickId{Ctx, sizeof(uint32_t)} {}
+      MeshletWorkRanges{Ctx, 0},
+      MeshletWorkBlocks{Ctx, 0},
+      MeshletWorkState{Ctx, sizeof(::MeshletWorkState)},
+      MeshletWorkDispatchArgs{Ctx, sizeof(MeshDispatchArgs)},
+      LodFrontiers{{mtl::Buffer{Ctx, 0}, mtl::Buffer{Ctx, 0}}},
+      LodFrontierStates{Ctx, 2 * sizeof(::LodFrontierState)},
+      LodFrontierBlockStates{Ctx, 0},
+      LodExpandArgs{Ctx, 2 * sizeof(MeshDispatchArgs)},
+      MeshletClassifications{Ctx, 0},
+      MeshletCullBlocks{Ctx, 0},
+      OverlayJobs{Ctx, 0},
+      OverlayJobBlocks{Ctx, 0},
+      VisibleOverlayJobs{Ctx, 0},
+      OverlayJobDispatchArgs{Ctx, sizeof(MeshDispatchArgs)},
+      ViewportThemeUBO{Ctx, sizeof(ViewportThemeUbo), mtl::NoSlot{}},
+      ObjectPickKeys{Ctx, sizeof(uint32_t), mtl::NoSlot{}},
+      ObjectPickSeenBitset{Ctx, sizeof(uint32_t), mtl::NoSlot{}},
+      ObjectBoxBitset{Ctx, sizeof(uint32_t), mtl::NoSlot{}},
+      ElementPickKey{Ctx, sizeof(uint32_t), mtl::NoSlot{}},
+      ElementPickId{Ctx, sizeof(uint32_t), mtl::NoSlot{}} {}
 
 EeveeLut::EeveeLut(const mtl::Context &ctx) {
     constexpr size_t size = 19u * 64u * 64u * 4u * sizeof(float);
@@ -244,14 +244,14 @@ void CaptureRenderPose(const state::Registry &r, GpuBuffers::RenderPose &dst, co
     };
     if (previous && matches(previous->Materials)) dst.Materials = previous->Materials;
     else if (!matches(dst.Materials)) {
-        if (!dst.Materials || dst.Materials.use_count() != 1) dst.Materials = std::make_shared<mtl::Buffer>(dst.Transforms.Ctx, 0, SlotType::MaterialBuffer);
+        if (!dst.Materials || dst.Materials.use_count() != 1) dst.Materials = std::make_shared<mtl::Buffer>(dst.Transforms.Ctx, 0);
         copy_whole(materials, *dst.Materials);
     }
     // A pose keeps the light buffer of each scene that stays shown.
     std::erase_if(dst.Lights, [&](const auto &lights) { return !r.valid(lights.first) || !r.all_of<SceneBuffers>(lights.first); });
     for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) {
         auto held = std::ranges::find(dst.Lights, scene, &std::pair<state::Entity, mtl::Buffer>::first);
-        if (held == dst.Lights.end()) held = dst.Lights.emplace(held, scene, mtl::Buffer{dst.Transforms.Ctx, 0, SlotType::LightBuffer});
+        if (held == dst.Lights.end()) held = dst.Lights.emplace(held, scene, mtl::Buffer{dst.Transforms.Ctx, 0});
         copy_whole(shown.Lights, held->second);
     }
 }

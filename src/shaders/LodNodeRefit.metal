@@ -5,7 +5,7 @@
 #include "gpu/LodNodeRefitPushConstants.h"
 
 inline void RefitError(device const BindlessSet &b,constant LodNodeRefitPushConstants &pc) {
-    atomic_store_explicit(BindlessBufferMutable(atomic_uint,b.Buffer,pc.ErrorSlot),1u,memory_order_relaxed);
+    atomic_store_explicit(BindlessBufferMutable(atomic_uint,b,pc.ErrorSlot),1u,memory_order_relaxed);
 }
 
 struct RefitSet {
@@ -21,8 +21,8 @@ struct RefitSet {
 };
 
 inline RefitSet ReadRefitSet(device const BindlessSet &b, SetArenaSlots arena, uint set) {
-    const MeshElementSet header=set==InvalidOffset ? MeshElementSet{} : BindlessBuffer(MeshElementSet,b.Buffer,arena.Sets)[set];
-    return {BindlessBuffer(uint,b.Buffer,arena.Table)+header.First,BindlessBuffer(MeshElementBlock,b.Buffer,arena.Blocks),set,header.BlockCount};
+    const MeshElementSet header=set==InvalidOffset ? MeshElementSet{} : BindlessBuffer(MeshElementSet,b,arena.Sets)[set];
+    return {BindlessBuffer(uint,b,arena.Table)+header.First,BindlessBuffer(MeshElementBlock,b,arena.Blocks),set,header.BlockCount};
 }
 
 // Reads one node's refit samples, with the record's node, member, meshlet and group sets read once per thread.
@@ -36,25 +36,25 @@ struct LodRefitReader {
     EnclosingSphereSample Read(uint i) const {
         if (Node.ChildCount) {
             const uint address=Nodes.Address(Node.ChildOffset+i);
-            if (address==InvalidOffset || BindlessBuffer(uint,B.Buffer,Pc.ParentSlot)[address]!=Id) {
+            if (address==InvalidOffset || BindlessBuffer(uint,B,Pc.ParentSlot)[address]!=Id) {
                 RefitError(B,Pc); return {float4(0.f),0.f};
             }
-            const auto value=BindlessBuffer(LodNode,B.Buffer,Pc.NodeSlot)[address];
+            const auto value=BindlessBuffer(LodNode,B,Pc.NodeSlot)[address];
             if (!value.MeshletCount) return {float4(0.f,0.f,0.f,-1.f),0.f};
             return {float4(float3(value.Center),value.Radius),value.Error};
         }
         const uint member=Members.Address(Node.Members+i/2u);
-        const uint cluster=member==InvalidOffset ? InvalidOffset : Meshlets.Address(BindlessBuffer(uint,B.Buffer,Pc.MemberSlot)[member]);
+        const uint cluster=member==InvalidOffset ? InvalidOffset : Meshlets.Address(BindlessBuffer(uint,B,Pc.MemberSlot)[member]);
         if (cluster==InvalidOffset) {
             RefitError(B,Pc); return {float4(0.f),0.f};
         }
-        const auto record=BindlessBuffer(MeshletRecord,B.Buffer,Pc.MeshletSlot)[cluster];
+        const auto record=BindlessBuffer(MeshletRecord,B,Pc.MeshletSlot)[cluster];
         if (record.GroupIndex==InvalidOffset) return {float4(float3(record.Center),record.Radius),INFINITY};
         const uint group_address=Groups.Address(record.GroupIndex);
         if (group_address==InvalidOffset) {
             RefitError(B,Pc); return {float4(0.f),0.f};
         }
-        const auto group=BindlessBuffer(ClusterGroup,B.Buffer,Pc.GroupSlot)[group_address];
+        const auto group=BindlessBuffer(ClusterGroup,B,Pc.GroupSlot)[group_address];
         return {i&1u ? float4(float3(group.Center),group.Radius) : float4(float3(record.Center),record.Radius),group.Error};
     }
 };
@@ -66,7 +66,7 @@ kernel void LodNodeRefit(device const BindlessSet &b [[buffer(BufferIndex_Bindle
     uint job_id [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],uint simd [[simdgroup_index_in_threadgroup]]) {
     if (job_id>=pc.Count) return;
-    const LodNodeRefitJob job=reinterpret_cast<device const LodNodeRefitJob *>(BindlessBuffer(uint,b.Buffer,pc.Jobs.Slot)+pc.Jobs.Offset)[job_id];
+    const LodNodeRefitJob job=reinterpret_cast<device const LodNodeRefitJob *>(BindlessBuffer(uint,b,pc.Jobs.Slot)+pc.Jobs.Offset)[job_id];
     const uint id=job.Node;
     const RefitSet nodes=ReadRefitSet(b,pc.Nodes,job.NodeSet);
     const uint address=nodes.Address(id);
@@ -74,7 +74,7 @@ kernel void LodNodeRefit(device const BindlessSet &b [[buffer(BufferIndex_Bindle
         if (!tid) RefitError(b,pc);
         return;
     }
-    device LodNode &output=BindlessBufferMutable(LodNode,b.Buffer,pc.NodeSlot)[address];
+    device LodNode &output=BindlessBufferMutable(LodNode,b,pc.NodeSlot)[address];
     const LodNode node=output;
     threadgroup_barrier(mem_flags::mem_device);
     if ((node.ChildCount && node.Members!=InvalidOffset) || (!node.ChildCount && node.Members==InvalidOffset)) {

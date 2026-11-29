@@ -17,12 +17,12 @@ inline void WriteElementPick(
     const uint distance_sq = uint(delta.x * delta.x + delta.y * delta.y);
     if (distance_sq > q.RadiusSq) return;
 
-    device atomic_uint *key = BindlessBufferMutable(atomic_uint, bindless.Buffer, q.KeySlot);
+    device atomic_uint *key = BindlessBufferMutable(atomic_uint, bindless, q.KeySlot);
     const uint packed = PackElementPickKey(distance_sq, depth);
     if (q.IdSlot == InvalidSlot) {
         atomic_fetch_min_explicit(key, packed, memory_order_relaxed);
         return;
     }
     if (packed != atomic_load_explicit(key, memory_order_relaxed)) return;
-    atomic_fetch_min_explicit(BindlessBufferMutable(atomic_uint, bindless.Buffer, q.IdSlot), id, memory_order_relaxed);
+    atomic_fetch_min_explicit(BindlessBufferMutable(atomic_uint, bindless, q.IdSlot), id, memory_order_relaxed);
 }

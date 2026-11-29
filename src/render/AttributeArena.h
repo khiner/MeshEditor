@@ -6,7 +6,7 @@
 template<typename Node, typename T, uint32_t PayloadCount, uint32_t RadixBits, uint32_t Levels>
 class AttributeArena {
 public:
-    explicit AttributeArena(mtl::BufferContext &ctx) : Nodes(ctx, SlotType::Buffer), Values(ctx, SlotType::Buffer) {}
+    explicit AttributeArena(mtl::BufferContext &ctx) : Nodes(ctx), Values(ctx) {}
     BufferArena<Node> Nodes;
     BufferArena<std::array<T, PayloadCount>> Values;
 

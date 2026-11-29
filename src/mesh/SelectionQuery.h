@@ -9,7 +9,7 @@
 // The append list needs no initialization beyond its scalar count.
 struct SelectionQuery {
     explicit SelectionQuery(mtl::BufferContext &ctx)
-        : Masks(ctx, 0, SlotType::Buffer), Words(ctx, 0, SlotType::Buffer), Count(ctx, 0, SlotType::Buffer) {}
+        : Masks(ctx, 0), Words(ctx, 0), Count(ctx, 0) {}
     void Reserve(uint32_t elements) {
         const auto bytes = ((uint64_t(elements) + 31u) / 32u) * sizeof(uint32_t);
         // Retry each reservation independently after a partial allocation failure.

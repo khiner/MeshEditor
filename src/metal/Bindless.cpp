@@ -12,14 +12,15 @@ BindlessSet::BindlessSet(BindlessSet &&) noexcept = default;
 
 BindlessSet::BindlessSet(const Context &ctx) : Ctx(ctx) {
     const AutoreleaseScope pool;
-    ArgumentBuffer = NS::TransferPtr(ctx.Device->newBuffer(BindlessTableSize, MTL::ResourceStorageModeShared));
+    ArgumentBuffer = NS::TransferPtr(ctx.Device->newBuffer(sizeof(::BindlessSet), MTL::ResourceStorageModeShared));
     if (!ArgumentBuffer) throw std::runtime_error("Failed to allocate the bindless argument buffer.");
-    std::memset(ArgumentBuffer->contents(), 0, BindlessTableSize);
+    std::memset(ArgumentBuffer->contents(), 0, sizeof(::BindlessSet));
     ctx.AddResident(ArgumentBuffer.get());
 }
 
 namespace {
-constexpr uint32_t SamplerCapacity = SlotCapacity(BindKind::Sampler);
+constexpr uint32_t SamplerCapacity = SlotCapacity(SlotType::Sampler);
+constexpr std::array<std::string_view, SlotTypeCount> SlotTypeNames{"Image", "Sampler", "CubeSampler", "Buffer"};
 
 // The allocator's lowest free index when it is below `end`, or InvalidSlot with nothing allocated.
 uint32_t TryTake(RangeAllocator &allocator, uint32_t end) {
@@ -34,14 +35,12 @@ uint32_t TryTake(RangeAllocator &allocator, uint32_t end) {
 // Lowest-free allocation keeps scene replay byte-identical regardless of release order.
 uint32_t BindlessSet::Allocate(SlotType type) {
     const auto slot = TryAllocate(type);
-    if (slot == InvalidSlot) {
-        throw std::runtime_error(std::format("Ran out of '{}' bindless slots ({})", BindingDefs[size_t(type)].Name, SlotCapacity(BindingDefs[size_t(type)].Kind)));
-    }
+    if (slot == InvalidSlot) throw std::runtime_error(std::format("Ran out of '{}' bindless slots ({})", SlotTypeNames[size_t(type)], SlotCapacity(type)));
     return slot;
 }
 uint32_t BindlessSet::TryAllocate(SlotType type) {
     auto &allocator = Allocators[size_t(type)];
-    if (type != SlotType::Sampler) return TryTake(allocator, SlotCapacity(BindingDefs[size_t(type)].Kind));
+    if (type != SlotType::Sampler) return TryTake(allocator, SlotCapacity(type));
     const auto index = TryTake(FarSamplers, SamplerCapacity - allocator.HighWaterMark());
     return index == InvalidSlot ? InvalidSlot : SamplerCapacity - 1u - index;
 }
@@ -59,40 +58,22 @@ void BindlessSet::Release(TypedSlot slot) {
     else Allocators[size_t(slot.Type)].Free({slot.Slot, 1});
 }
 
-size_t BindlessSet::EntryOffset(SlotType type, uint32_t slot) const {
-    return BindlessOffset(type) + size_t(slot) * SlotStride(BindingDefs[size_t(type)].Kind);
-}
+::BindlessSet &BindlessSet::Entries() const { return *static_cast<::BindlessSet *>(ArgumentBuffer->contents()); }
 
-uint64_t *BindlessSet::EntryAt(SlotType type, uint32_t slot) const {
-    return reinterpret_cast<uint64_t *>(static_cast<std::byte *>(ArgumentBuffer->contents()) + EntryOffset(type, slot));
-}
-
-void BindlessSet::SetBuffer(TypedSlot slot, MTL::Buffer *buffer, uint64_t offset) {
-    const auto kind = BindingDefs[size_t(slot.Type)].Kind;
-    if (kind == BindKind::Uniform || kind == BindKind::UniformDynamic) return;
-    if (!buffer) {
-        *EntryAt(slot.Type, slot.Slot) = 0;
-        return;
-    }
-    *EntryAt(slot.Type, slot.Slot) = buffer->gpuAddress() + offset;
-    Ctx.AddResident(buffer);
+void BindlessSet::SetBuffer(uint32_t slot, MTL::Buffer *buffer, uint64_t offset) {
+    Entries().Buffer[slot] = buffer ? buffer->gpuAddress() + offset : 0;
+    if (buffer) Ctx.AddResident(buffer);
 }
 
 void BindlessSet::SetTexture(uint32_t slot, MTL::Texture *texture) {
-    *EntryAt(SlotType::Image, slot) = texture ? texture->gpuResourceID()._impl : 0;
+    Entries().Image[slot] = texture ? texture->gpuResourceID()._impl : 0;
     if (texture) Ctx.AddResident(texture);
 }
 
 void BindlessSet::SetSampler(TypedSlot slot, MTL::Texture *texture, MTL::SamplerState *sampler) {
-    auto *entry = EntryAt(slot.Type, slot.Slot);
-    entry[0] = texture ? texture->gpuResourceID()._impl : 0;
-    entry[1] = sampler ? sampler->gpuResourceID()._impl : 0;
+    const uint64_t texture_id = texture ? texture->gpuResourceID()._impl : 0, sampler_id = sampler ? sampler->gpuResourceID()._impl : 0;
+    if (slot.Type == SlotType::CubeSampler) Entries().CubeSampler[slot.Slot] = {texture_id, sampler_id};
+    else Entries().Sampler[slot.Slot] = {texture_id, sampler_id};
     if (texture) Ctx.AddResident(texture);
-}
-
-void BindlessSet::Clear(TypedSlot slot) {
-    const auto stride = SlotStride(BindingDefs[size_t(slot.Type)].Kind);
-    if (stride == 0) return;
-    std::memset(EntryAt(slot.Type, slot.Slot), 0, stride);
 }
 } // namespace mtl

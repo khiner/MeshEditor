@@ -13,7 +13,7 @@ class VertexBoundsStore : public AttributeArena<VertexBoundsMapNode, AABB, 32u, 
     using Arena::Release;
 
 public:
-    explicit VertexBoundsStore(mtl::BufferContext &ctx) : Arena(ctx), Members(ctx, 0u, SlotType::Buffer) {}
+    explicit VertexBoundsStore(mtl::BufferContext &ctx) : Arena(ctx), Members(ctx, 0u) {}
     using Keys = std::array<std::vector<uint32_t>, VertexBoundsLevels>;
     struct Prepared {
         std::span<const uint32_t> Roots;

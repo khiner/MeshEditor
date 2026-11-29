@@ -4,7 +4,7 @@
 
 inline bool EditSelectionBit(const thread Scene &scene, SlotOffset range, uint address) {
     if (range.Slot == InvalidSlot) return false;
-    const uint word = BindlessBuffer(uint, scene.B.Buffer, range.Slot)[(range.Offset * 32u + address) >> 5u];
+    const uint word = BindlessBuffer(uint, scene.B, range.Slot)[(range.Offset * 32u + address) >> 5u];
     return ((word >> (address & 31u)) & 1u) != 0u;
 }
 
@@ -24,7 +24,7 @@ inline EditSelectionSummary EditSelectionInfo(const thread Scene &scene, DrawDat
     if (draw.Selection.Summary.Slot == InvalidSlot) {
         return {.ActiveHandle = InvalidOffset};
     }
-    return BindlessBuffer(EditSelectionSummary, scene.B.Buffer, draw.Selection.Summary.Slot)[draw.Selection.Summary.Offset];
+    return BindlessBuffer(EditSelectionSummary, scene.B, draw.Selection.Summary.Slot)[draw.Selection.Summary.Offset];
 }
 
 inline bool EditVertexTouchesActive(const thread Scene &scene, DrawData draw, uint vertex_id, EditSelectionSummary summary) {

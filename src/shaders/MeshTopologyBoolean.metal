@@ -3,7 +3,7 @@
 #include "MeshBooleanShared.metal"
 #include "MeshTopologyContext.metal"
 
-inline JobRuns TopoBooleanStorage(TopoContext ctx, device const MeshTopologyJob &job) { return {BindlessBufferMutable(uint, ctx.B.Buffer, job.Boolean.Slot)}; }
+inline JobRuns TopoBooleanStorage(TopoContext ctx, device const MeshTopologyJob &job) { return {BindlessBufferMutable(uint, ctx.B, job.Boolean.Slot)}; }
 
 // The weights of p over a triangle's corners: exact near a corner, without the far corner near an edge, and by areas inside.
 inline float3 TopoBarycentric(float3 p, float3 a, float3 b, float3 c) {

@@ -14,7 +14,7 @@ std::atomic<uint64_t> NextSubmissionSerial{};
 } // namespace
 
 ComputeChain::ComputeChain(BufferContext &buffers, uint64_t scratch_words)
-    : Buffers(buffers), Scratch(buffers, SlotType::Buffer, BufferLifetime::Workspace),
+    : Buffers(buffers), Scratch(buffers, BufferLifetime::Workspace),
       SubmissionSerial(NextSubmissionSerial.fetch_add(1u, std::memory_order_relaxed)) {
     Scratch.ReserveAdditional(scratch_words);
     Scratch.Allocate(1u);
@@ -32,7 +32,7 @@ ComputeChain::~ComputeChain() {
     // A chain that never committed leaves its scratch unread, so the scratch releases without a fence.
     if (!Committed) {
         const auto first = Buffers.Retired.size();
-        Scratch.Buffer = Buffer{Buffers, 0u};
+        Scratch.Buffer = Buffer{Buffers, 0u, NoSlot{}};
         Buffers.ReleaseRetiredBuffers(first);
     }
 }

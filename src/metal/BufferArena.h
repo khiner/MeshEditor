@@ -5,8 +5,7 @@
 
 template<typename T>
 struct BufferArena {
-    BufferArena(mtl::BufferContext &ctx, SlotType slot_type, mtl::BufferLifetime lifetime = mtl::BufferLifetime::Canonical) : Buffer(ctx, 0, slot_type, lifetime) {}
-    explicit BufferArena(mtl::BufferContext &ctx) : Buffer(ctx, 0) {}
+    explicit BufferArena(mtl::BufferContext &ctx, mtl::BufferLifetime lifetime = mtl::BufferLifetime::Canonical) : Buffer(ctx, 0, lifetime) {}
 
     void Track(store::History &history, const std::string &name, uint64_t page_bytes) {
         Buffer.Track(history, name + ".bytes", page_bytes);

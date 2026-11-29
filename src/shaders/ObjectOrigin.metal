@@ -19,7 +19,7 @@ vertex ObjectOriginVaryings ObjectOriginVertex(
     constant ObjectOriginPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
     const Scene scene{bindless, view, theme, workspace};
-    const uint slot = BindlessBuffer(uint, bindless.Buffer, pc.InstanceMapSlot)[order];
+    const uint slot = BindlessBuffer(uint, bindless, pc.InstanceMapSlot)[order];
     const ObjectOriginVaryings culled{float4(2.0f, 2.0f, 2.0f, 1.0f), float2(0.0f), float3(0.0f)};
     const uint state = uint(scene.InstanceStates(view.InstanceStateSlot)[slot]);
     if ((state & (STATE_SELECTED | STATE_ACTIVE)) == 0u || (state & STATE_HIDDEN) != 0u) return culled;

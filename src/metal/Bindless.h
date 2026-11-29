@@ -30,16 +30,14 @@ struct BindlessSet {
     bool ReserveRecordedSampler(uint32_t slot);
     void Release(TypedSlot);
 
-    void SetBuffer(TypedSlot, MTL::Buffer *, uint64_t offset = 0);
+    void SetBuffer(uint32_t slot, MTL::Buffer *, uint64_t offset = 0);
     void SetTexture(uint32_t slot, MTL::Texture *);
     void SetSampler(TypedSlot, MTL::Texture *, MTL::SamplerState *);
-    void Clear(TypedSlot);
 
     MTL::Buffer *Table() const { return ArgumentBuffer.get(); }
 
 private:
-    size_t EntryOffset(SlotType, uint32_t slot) const;
-    uint64_t *EntryAt(SlotType, uint32_t slot) const;
+    ::BindlessSet &Entries() const;
 
     const Context &Ctx;
     NS::SharedPtr<MTL::Buffer> ArgumentBuffer;

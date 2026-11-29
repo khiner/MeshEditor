@@ -13,7 +13,7 @@ struct MeshletPayloads {
     device const MeshletTriangle *LocalTriangles;
 };
 inline MeshletPayloads ReadMeshletPayloads(device const BindlessSet &b, MeshletPayloadSlots slots, MeshletPayloadBases bases) {
-    return {BindlessBuffer(uint, b.Buffer, slots.TriangleIds) + bases.TriangleIds, BindlessBuffer(uint, b.Buffer, slots.VertexCorners) + bases.VertexCorners, BindlessBuffer(MeshletTriangle, b.Buffer, slots.LocalTriangles) + bases.LocalTriangles};
+    return {BindlessBuffer(uint, b, slots.TriangleIds) + bases.TriangleIds, BindlessBuffer(uint, b, slots.VertexCorners) + bases.VertexCorners, BindlessBuffer(MeshletTriangle, b, slots.LocalTriangles) + bases.LocalTriangles};
 }
 
 inline uint MeshletSourceVertex(MeshletPayloads payloads, MeshletRecord meshlet, uint i) {

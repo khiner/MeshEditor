@@ -268,7 +268,7 @@ bool SyncShownScenes(state::Registry &r) {
     for (const auto scene : shown) {
         if (r.all_of<SceneBuffers>(scene)) continue;
         changed = true;
-        const auto bytes = r.emplace<SceneBuffers>(scene, mtl::Buffer{buffers.Ctx, 0, SlotType::InstanceStateBuffer}, mtl::Buffer{buffers.Ctx, sizeof(LightRecord), SlotType::LightBuffer}).States.SetCount<uint8_t>(slot_count);
+        const auto bytes = r.emplace<SceneBuffers>(scene, mtl::Buffer{buffers.Ctx, 0}, mtl::Buffer{buffers.Ctx, sizeof(LightRecord)}).States.SetCount<uint8_t>(slot_count);
         std::ranges::fill(bytes, uint8_t{0});
         for (const auto [e, render] : r.view<const RenderInstance>().each()) {
             if (render.BufferIndex != UINT32_MAX) bytes[render.BufferIndex] = SceneState(r, e, scene, InstanceStateBits(r, e));

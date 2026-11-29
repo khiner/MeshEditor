@@ -13,7 +13,7 @@ struct BeautifyContext {
     device uint *Edge(uint e) const { return Runs.Run(Pc.Edges) + BeautifyEdgeWords * e; }
     KeyTable Table() const { return {Runs.Run(Pc.Table), Pc.TableMask}; }
     uint Vertex(uint n) const { return Node(n)[1]; }
-    float3 Position(uint n) const { return float3(BindlessBuffer(struct Vertex, B.VertexBuffer, Pc.VertexSlot)[View.VertexAddress(Vertex(n))].Position); }
+    float3 Position(uint n) const { return float3(BindlessBuffer(struct Vertex, B, Pc.VertexSlot)[View.VertexAddress(Vertex(n))].Position); }
     // True for a faced mesh edge that the soup did not own at the start.
     bool MeshExists(uint2 key) const {
         const uint e = View.EdgeBetween(key.x, key.y);

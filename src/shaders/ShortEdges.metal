@@ -6,7 +6,7 @@ struct ShortEdgeContext {
     ShortEdgesJob Job;
     ConnectivityView View;
     device const Vertex *Vertices;
-    ShortEdgeContext(device const BindlessSet &b, ShortEdgesJob job) : B(b), Job(job), View{b, job.Connectivity}, Vertices(BindlessBuffer(Vertex, b.VertexBuffer, job.VertexSlot)) {}
+    ShortEdgeContext(device const BindlessSet &b, ShortEdgesJob job) : B(b), Job(job), View{b, job.Connectivity}, Vertices(BindlessBuffer(Vertex, b, job.VertexSlot)) {}
     // The live halfedge at thread i when it is its edge's first, or InvalidOffset.
     uint EdgeHalfedgeAt(uint i) const {
         const uint h = BlockHandle(i, B, Job.Blocks);
@@ -21,7 +21,7 @@ kernel void FlagShortEdges(JOB_TABLE_ARGS(ShortEdgesJob)) {
     const uint h = ctx.EdgeHalfedgeAt(i);
     if (h == InvalidOffset) return;
     if (distance(ctx.Position(ctx.View.VertexOf(h)), ctx.Position(ctx.View.From(h))) >= ctx.Job.Distance) return;
-    BindlessBufferMutable(uint, b.Buffer, ctx.Job.Flag.Slot)[ctx.Job.Flag.Offset] = 1u;
+    BindlessBufferMutable(uint, b, ctx.Job.Flag.Slot)[ctx.Job.Flag.Offset] = 1u;
 }
 
 // A vertex next to an end of an edge in a face splits the faces on the edge when it lies within the distance of the edge's interior.
@@ -54,7 +54,7 @@ kernel void FindJunctions(JOB_TABLE_ARGS(ShortEdgesJob)) {
     const uint2 faces = ctx.View.EdgeFaces(ctx.View.Edge(h));
     if (faces.x == InvalidOffset && faces.y == InvalidOffset) return;
     if (faces.x != InvalidOffset && faces.y != InvalidOffset && !ctx.View.FaceHas(faces.x, junction) && !ctx.View.FaceHas(faces.y, junction)) return;
-    device uint *list = BindlessBufferMutable(uint, b.Buffer, ctx.Job.Junctions.Slot) + ctx.Job.Junctions.Offset;
+    device uint *list = BindlessBufferMutable(uint, b, ctx.Job.Junctions.Slot) + ctx.Job.Junctions.Offset;
     const uint slot = atomic_fetch_add_explicit(AtomicWord(list), 1u, memory_order_relaxed);
     if (slot >= ctx.Job.Capacity) return;
     list[1u + 2u * slot] = ctx.View.Edge(h);

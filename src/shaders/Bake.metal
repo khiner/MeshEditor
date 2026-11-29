@@ -7,12 +7,12 @@
 inline uint BakeTriangleAddress(device const BindlessSet &b, DomainBlocks blocks, uint i) {
     const uint k = i / MeshElementBlockSize, lane = i % MeshElementBlockSize;
     if (k >= blocks.Count) return InvalidOffset;
-    const uint block = BindlessBuffer(uint, b.Buffer, blocks.Blocks.Slot)[blocks.Blocks.Offset + k];
-    device const MeshElementBlock &membership = BindlessBuffer(MeshElementBlock, b.Buffer, blocks.MembershipSlot)[block];
+    const uint block = BindlessBuffer(uint, b, blocks.Blocks.Slot)[blocks.Blocks.Offset + k];
+    device const MeshElementBlock &membership = BindlessBuffer(MeshElementBlock, b, blocks.MembershipSlot)[block];
     return SlotLive(membership, lane) ? block * MeshElementBlockSize + lane : InvalidOffset;
 }
 inline BakeTriangle BakeTriangleAt(device const BindlessSet &b, thread const BakeJob &job, uint address) {
-    return BakeTriangleOf(b, job.Uvs, uint3(BindlessBuffer(packed_uint3, b.Buffer, job.TrianglesSlot)[address]), job.Width, job.Height);
+    return BakeTriangleOf(b, job.Uvs, uint3(BindlessBuffer(packed_uint3, b, job.TrianglesSlot)[address]), job.Width, job.Height);
 }
 // The first and last column and row of the texels whose centers lie in the triangle's bounds, empty when the last precedes the first.
 inline float4 BakeBounds(BakeTriangle t, uint width, uint height) {
@@ -33,7 +33,7 @@ inline float2 BakeSpan(BakeTriangle t, float4 bounds, float row) {
     }
     return float2(max(bounds.x, ceil(low - 0.5f) - 1.0f), min(bounds.z, floor(high - 0.5f) + 1.0f));
 }
-inline device uint *BakeWords(device const BindlessSet &b, SlotOffset words) { return BindlessBufferMutable(uint, b.Buffer, words.Slot) + words.Offset; }
+inline device uint *BakeWords(device const BindlessSet &b, SlotOffset words) { return BindlessBufferMutable(uint, b, words.Slot) + words.Offset; }
 // The distance in texels from the position to the triangle.
 inline float BakeDistance(device const BindlessSet &b, thread const BakeJob &job, uint address, float2 c) {
     const BakeTriangle t = BakeTriangleAt(b, job, address);

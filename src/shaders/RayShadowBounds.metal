@@ -10,8 +10,8 @@ kernel void PrepareRayShadowBounds(device const BindlessSet &bindless [[buffer(0
     bool valid = true;
     for (uint i = lane; i < pc.InstanceCount; i += 32u) {
         const uint instance = slots[i];
-        const AABB local = BindlessBuffer(AABB, bindless.Buffer, pc.BoundsSlot)[instance];
-        const Transform world = BindlessBuffer(Transform, bindless.ModelBuffer, pc.ModelSlot)[instance];
+        const AABB local = BindlessBuffer(AABB, bindless, pc.BoundsSlot)[instance];
+        const Transform world = BindlessBuffer(Transform, bindless, pc.ModelSlot)[instance];
         const auto box = TransformBounds(local, world);
         const float3 extent = abs(box.Ax) + abs(box.Ay) + abs(box.Az);
         // Include rounding when large local coordinates and translation cancel.

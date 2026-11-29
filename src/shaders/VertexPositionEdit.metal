@@ -5,9 +5,9 @@
 #include "EditTransform.metal"
 
 inline uint EditVertexAddress(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return HandleAddress<MeshElementBlockSize>(b, pc.Connectivity.Tables.Vertices, v); }
-inline float3 EditPosition(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return float3(BindlessBuffer(Vertex, b.VertexBuffer, pc.VertexSlot)[EditVertexAddress(b, pc, v)].Position); }
-inline float3 EditFaceNormal(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint f) { return float3(BindlessBuffer(packed_float3, b.Buffer, pc.FaceNormalSlot)[HandleAddress<MeshElementBlockSize>(b, pc.Connectivity.Tables.Faces, f)]); }
-inline float3 EditVertexNormal(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return float3(BindlessBuffer(packed_float3, b.Buffer, pc.VertexNormalSlot)[EditVertexAddress(b, pc, v)]); }
+inline float3 EditPosition(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return float3(BindlessBuffer(Vertex, b, pc.VertexSlot)[EditVertexAddress(b, pc, v)].Position); }
+inline float3 EditFaceNormal(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint f) { return float3(BindlessBuffer(packed_float3, b, pc.FaceNormalSlot)[HandleAddress<MeshElementBlockSize>(b, pc.Connectivity.Tables.Faces, f)]); }
+inline float3 EditVertexNormal(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return float3(BindlessBuffer(packed_float3, b, pc.VertexNormalSlot)[EditVertexAddress(b, pc, v)]); }
 // The per-vertex input from the Input attribute, or the factor where the edit has none.
 inline float4 EditInput(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) {
     if (pc.Input.ValuesSlot == InvalidSlot) return float4(pc.Factor);
@@ -15,7 +15,7 @@ inline float4 EditInput(device const BindlessSet &b, constant VertexPositionEdit
 }
 
 inline float3 SnapSymmetryPosition(uint i,uint v,float3 before,device const BindlessSet &b,constant VertexPositionEditPushConstants &pc) {
-    const uint partner=BindlessBuffer(uint,b.Buffer,pc.Parameters.Slot)[pc.Parameters.Offset+i];
+    const uint partner=BindlessBuffer(uint,b,pc.Parameters.Slot)[pc.Parameters.Offset+i];
     const uint axis=ctz(pc.Axes);
     float3 position=before;
     if (partner==v) position[axis]=0.f;
@@ -110,14 +110,14 @@ kernel void PlanarFacePlanes(JOB_TABLE_ARGS(VertexPositionEditPushConstants)) {
     }
     if (total > 0.f) center /= total;
     const float3 normal = EditFaceNormal(b, pc, face);
-    auto planes = reinterpret_cast<device packed_float4 *>(BindlessBufferMutable(uint, b.Buffer, pc.Planes.Slot) + pc.Planes.Offset);
+    auto planes = reinterpret_cast<device packed_float4 *>(BindlessBufferMutable(uint, b, pc.Planes.Slot) + pc.Planes.Offset);
     planes[i] = packed_float4(float4(normal, -dot(normal, center)));
 }
 
 inline float3 PlanarPosition(uint v,float3 before,device const BindlessSet &b,constant VertexPositionEditPushConstants &pc) {
     const ConnectivityView topology{b, pc.Connectivity};
     const ElementWorkDomain faces{b, pc.Faces};
-    const auto planes = reinterpret_cast<device const packed_float4 *>(BindlessBuffer(uint, b.Buffer, pc.Planes.Slot) + pc.Planes.Offset);
+    const auto planes = reinterpret_cast<device const packed_float4 *>(BindlessBuffer(uint, b, pc.Planes.Slot) + pc.Planes.Offset);
     float3 target = 0.f;
     uint count = 0u;
     for (const auto item : topology.Fan(v)) {
@@ -148,31 +148,31 @@ kernel void PositionStatisticsGather(JOB_TABLE_ARGS(VertexPositionEditPushConsta
     const bool bounds=pc.Operation==PositionEditOp::Warp;
     float2 value=bounds ? float2(INFINITY,-INFINITY) : float2(0.f);
     if (i<pc.Count) {
-        const uint v=BindlessBuffer(uint,b.Buffer,pc.Handles.Slot)[pc.Handles.Offset+i];
+        const uint v=BindlessBuffer(uint,b,pc.Handles.Slot)[pc.Handles.Offset+i];
         const float3 position=EditPosition(b,pc,v);
         if (bounds) {
-            device const auto &warp=*reinterpret_cast<device const WarpParameters *>(BindlessBuffer(uint,b.Buffer,pc.Parameters.Slot)+pc.Parameters.Offset);
+            device const auto &warp=*reinterpret_cast<device const WarpParameters *>(BindlessBuffer(uint,b,pc.Parameters.Slot)+pc.Parameters.Offset);
             value=float2(dot(position,float3(warp.Plane.X))+warp.Plane.Offset.x);
         } else value.x=distance(position,float3(pc.Center));
     }
     threadgroup float2 partials[8];
     const float2 total=PositionStatistics(value,lane,bounds,partials);
-    if (lane==0u) reinterpret_cast<device packed_float2 *>(BindlessBufferMutable(float,b.Buffer,pc.ReductionBlocks.Slot)+pc.ReductionBlocks.Offset)[tile]=packed_float2(total);
+    if (lane==0u) reinterpret_cast<device packed_float2 *>(BindlessBufferMutable(float,b,pc.ReductionBlocks.Slot)+pc.ReductionBlocks.Offset)[tile]=packed_float2(total);
 }
 
 // Each tile of a job reduces its run of partials into the job's output partial of that tile.
 kernel void PositionStatisticsReduce(JOB_TABLE_ARGS(PositionReducePushConstants)) {
     JOB_THREAD(pc, i);
-    const auto input=reinterpret_cast<device const packed_float2 *>(BindlessBuffer(float,b.Buffer,pc.Input.Slot)+pc.Input.Offset);
+    const auto input=reinterpret_cast<device const packed_float2 *>(BindlessBuffer(float,b,pc.Input.Slot)+pc.Input.Offset);
     const float2 value=i<pc.Count ? float2(input[i]) : pc.Bounds ? float2(INFINITY,-INFINITY) : float2(0.f);
     threadgroup float2 partials[8];
     const float2 total=PositionStatistics(value,lane,pc.Bounds!=0u,partials)*pc.Scale;
-    if (lane==0u) reinterpret_cast<device packed_float2 *>(BindlessBufferMutable(float,b.Buffer,pc.Output.Slot)+pc.Output.Offset)[tile]=packed_float2(total);
+    if (lane==0u) reinterpret_cast<device packed_float2 *>(BindlessBufferMutable(float,b,pc.Output.Slot)+pc.Output.Offset)[tile]=packed_float2(total);
 }
 
 inline float3 ToSpherePosition(float3 before,device const BindlessSet &b,constant VertexPositionEditPushConstants &pc) {
     const float3 delta = before - float3(pc.Center);
-    const float radius = length(delta), mean = BindlessBuffer(float, b.Buffer, pc.ReductionResult.Slot)[pc.ReductionResult.Offset];
+    const float radius = length(delta), mean = BindlessBuffer(float, b, pc.ReductionResult.Slot)[pc.ReductionResult.Offset];
     return float3(pc.Center) + NormalizeOrZero(delta) * mix(radius, mean, pc.Factor);
 }
 
@@ -187,10 +187,10 @@ inline float3 ShearPosition(float3 before,device const BindlessSet &b,constant V
 }
 
 inline float3 WarpPosition(float3 before,device const BindlessSet &b,constant VertexPositionEditPushConstants &pc) {
-    device const WarpParameters &warp=*reinterpret_cast<device const WarpParameters *>(BindlessBuffer(uint,b.Buffer,pc.Parameters.Slot)+pc.Parameters.Offset);
+    device const WarpParameters &warp=*reinterpret_cast<device const WarpParameters *>(BindlessBuffer(uint,b,pc.Parameters.Slot)+pc.Parameters.Offset);
     float lo=warp.Minimum,hi=warp.Maximum;
     if (pc.Flags&PositionEditWarpAutoRange) {
-        const auto bounds=BindlessBuffer(float,b.Buffer,pc.ReductionResult.Slot)+pc.ReductionResult.Offset;
+        const auto bounds=BindlessBuffer(float,b,pc.ReductionResult.Slot)+pc.ReductionResult.Offset;
         lo=bounds[0]; hi=bounds[1];
     }
     float3 position=before;
@@ -207,7 +207,7 @@ inline float3 WarpPosition(float3 before,device const BindlessSet &b,constant Ve
 
 inline float3 BendPosition(float3 before,device const BindlessSet &b,constant VertexPositionEditPushConstants &pc) {
     // The half-angle identity avoids subtracting nearly equal cosines around a distant pivot.
-    device const BendParameters &bend=*reinterpret_cast<device const BendParameters *>(BindlessBuffer(uint,b.Buffer,pc.Parameters.Slot)+pc.Parameters.Offset);
+    device const BendParameters &bend=*reinterpret_cast<device const BendParameters *>(BindlessBuffer(uint,b,pc.Parameters.Slot)+pc.Parameters.Offset);
     const float x=dot(before,float3(bend.Plane.X))+bend.Plane.Offset.x;
     const float y=dot(before,float3(bend.Plane.Y))+bend.Plane.Offset.y;
     float factor=x/bend.Radius;
@@ -226,7 +226,7 @@ inline float PositionRandom(uint handle,uint seed,uint stream) {
 }
 
 inline float3 RandomizePosition(uint v,float3 before,float factor,device const BindlessSet &b,constant VertexPositionEditPushConstants &pc) {
-    device const RandomizeParameters &settings=*reinterpret_cast<device const RandomizeParameters *>(BindlessBuffer(uint,b.Buffer,pc.Parameters.Slot)+pc.Parameters.Offset);
+    device const RandomizeParameters &settings=*reinterpret_cast<device const RandomizeParameters *>(BindlessBuffer(uint,b,pc.Parameters.Slot)+pc.Parameters.Offset);
     const float magnitude=mix(PositionRandom(v,settings.Seed,0x9e3779b9u),1.f,settings.Uniform);
     const float z=2.f*PositionRandom(v,settings.Seed,0x243f6a88u)-1.f;
     const float angle=6.28318530718f*PositionRandom(v,settings.Seed,0xb7e15162u);
@@ -249,7 +249,7 @@ inline float3 RandomizePosition(uint v,float3 before,float factor,device const B
 }
 
 inline float3 VertexSlideDelta(uint v,device const BindlessSet &b,constant VertexPositionEditPushConstants &pc) {
-    device const VertexSlideParameters &settings=*reinterpret_cast<device const VertexSlideParameters *>(BindlessBuffer(uint,b.Buffer,pc.Parameters.Slot)+pc.Parameters.Offset);
+    device const VertexSlideParameters &settings=*reinterpret_cast<device const VertexSlideParameters *>(BindlessBuffer(uint,b,pc.Parameters.Slot)+pc.Parameters.Offset);
     const float3 before=EditPosition(b,pc,v);
     const ConnectivityView topology{b,pc.Connectivity};
     float best=-INFINITY;
@@ -269,8 +269,8 @@ kernel void VertexSlideReference(
     device const BindlessSet &b [[buffer(BufferIndex_Bindless)]],
     constant VertexPositionEditPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    device const VertexSlideParameters &settings=*reinterpret_cast<device const VertexSlideParameters *>(BindlessBuffer(uint,b.Buffer,pc.Parameters.Slot)+pc.Parameters.Offset);
-    BindlessBufferMutable(float,b.Buffer,pc.ReductionResult.Slot)[pc.ReductionResult.Offset]=length(VertexSlideDelta(settings.Reference,b,pc));
+    device const VertexSlideParameters &settings=*reinterpret_cast<device const VertexSlideParameters *>(BindlessBuffer(uint,b,pc.Parameters.Slot)+pc.Parameters.Offset);
+    BindlessBufferMutable(float,b,pc.ReductionResult.Slot)[pc.ReductionResult.Offset]=length(VertexSlideDelta(settings.Reference,b,pc));
 }
 
 inline float3 VertexSlidePosition(uint v,float3 before,device const BindlessSet &b,constant VertexPositionEditPushConstants &pc) {
@@ -278,7 +278,7 @@ inline float3 VertexSlidePosition(uint v,float3 before,device const BindlessSet 
     float3 position=before+delta*pc.Factor;
     if (pc.Flags&PositionEditSlideEven) {
         const float edge_length=length(delta);
-        const float distance=pc.Factor*BindlessBuffer(float,b.Buffer,pc.ReductionResult.Slot)[pc.ReductionResult.Offset];
+        const float distance=pc.Factor*BindlessBuffer(float,b,pc.ReductionResult.Slot)[pc.ReductionResult.Offset];
         position=before;
         if (edge_length>1.1920928955078125e-7f)
             position+=(pc.Flags&PositionEditSlideFlipped ? delta : float3(0.f))+
@@ -288,14 +288,14 @@ inline float3 VertexSlidePosition(uint v,float3 before,device const BindlessSet 
 }
 
 inline float3 EdgeSlidePosition(uint i,float3 before,device const BindlessSet &b,constant VertexPositionEditPushConstants &pc) {
-    device const auto &rails=reinterpret_cast<device const EdgeSlideDirections *>(BindlessBuffer(uint,b.Buffer,pc.Parameters.Slot)+pc.Parameters.Offset)[i];
+    device const auto &rails=reinterpret_cast<device const EdgeSlideDirections *>(BindlessBuffer(uint,b,pc.Parameters.Slot)+pc.Parameters.Offset)[i];
     const float3 positive=float3(rails.Positive),negative=float3(rails.Negative);
     float3 delta=0.f;
     if (pc.Flags&PositionEditSlideEven) {
         const float length_between=length(positive-negative);
         if (length_between>1.1920928955078125e-7f) {
             const bool flipped=pc.Flags&PositionEditSlideFlipped;
-            const float reference=BindlessBuffer(float,b.Buffer,pc.ReductionResult.Slot)[pc.ReductionResult.Offset];
+            const float reference=BindlessBuffer(float,b,pc.ReductionResult.Slot)[pc.ReductionResult.Offset];
             const float distance=reference*((flipped ? pc.Factor : -pc.Factor)+1.f)*.5f;
             const float t=min(length_between,distance)/length_between;
             const float3 a=flipped ? negative : positive,z=flipped ? positive : negative,line=z-a;
@@ -310,7 +310,7 @@ inline float3 EdgeSlidePosition(uint i,float3 before,device const BindlessSet &b
 }
 
 inline float3 TransformPosition(float3 before, device const BindlessSet &b, constant VertexPositionEditPushConstants &pc) {
-    const auto parameters = reinterpret_cast<device const TransformPositionParameters *>(BindlessBuffer(uint, b.Buffer, pc.Parameters.Slot) + pc.Parameters.Offset);
+    const auto parameters = reinterpret_cast<device const TransformPositionParameters *>(BindlessBuffer(uint, b, pc.Parameters.Slot) + pc.Parameters.Offset);
     float3 position = mix(before, apply_geometry_edit_transform(before, parameters->Frame, float3(parameters->Pivot), float3(parameters->Mirror), parameters->Delta), pc.Factor);
     for (uint axis = 0u; axis < 3u; ++axis)
         if (!(pc.Axes & (1u << axis))) position[axis] = before[axis];
@@ -332,7 +332,7 @@ inline float3 PlacePosition(uint v, float3 before, float3 first, device const Bi
 // Gathers the moved position of each listed vertex, where `input(v)` is the per-vertex input of vertex v.
 template<typename Input> inline void GatherPosition(uint i, device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, Input input) {
     if (i>=pc.Count) return;
-    const uint v=BindlessBuffer(uint,b.Buffer,pc.Handles.Slot)[pc.Handles.Offset+i];
+    const uint v=BindlessBuffer(uint,b,pc.Handles.Slot)[pc.Handles.Offset+i];
     const float3 before=EditPosition(b,pc,v);
     const bool reads_input=pc.Operation==PositionEditOp::Attribute || pc.Operation==PositionEditOp::Place || pc.Operation==PositionEditOp::Smooth || pc.Operation==PositionEditOp::ShrinkFatten || pc.Operation==PositionEditOp::Randomize;
     const float4 value=reads_input ? input(v) : float4(0.f);
@@ -355,7 +355,7 @@ template<typename Input> inline void GatherPosition(uint i, device const Bindles
         case PositionEditOp::EdgeSlide: position=EdgeSlidePosition(i,before,b,pc); break;
         default: break;
     }
-    auto output=reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b.Buffer,pc.Positions.Slot)+pc.Positions.Offset);
+    auto output=reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b,pc.Positions.Slot)+pc.Positions.Offset);
     output[i]=packed_float3(position);
 }
 
@@ -381,13 +381,13 @@ kernel void ListEditedVertices(JOB_TABLE_ARGS(EditedVerticesJob)) {
     JOB_TILE_THREAD(job, slot, MeshElementBlockSize);
     const uint v = BlockHandle(slot, b, job.Blocks);
     if (v == InvalidOffset) return;
-    BindlessBufferMutable(uint, b.Buffer, job.Handles.Slot)[job.Handles.Offset + ElementOrdinal(b, job.Blocks, tile, lane)] = v;
+    BindlessBufferMutable(uint, b, job.Handles.Slot)[job.Handles.Offset + ElementOrdinal(b, job.Blocks, tile, lane)] = v;
 }
 
 kernel void WriteEditedPositions(JOB_TABLE_ARGS(EditedVerticesJob)) {
     JOB_TILE_THREAD(job, i, EditedVerticesTile);
     if (i >= job.Count) return;
-    const uint v = BindlessBuffer(uint, b.Buffer, job.Handles.Slot)[job.Handles.Offset + i];
-    const auto positions = reinterpret_cast<device const packed_float3 *>(BindlessBuffer(uint, b.Buffer, job.Positions.Slot) + job.Positions.Offset);
-    BindlessBufferMutable(Vertex, b.VertexBuffer, job.VertexSlot)[HandleAddress<MeshElementBlockSize>(b, job.VertexTable, v)].Position = positions[i];
+    const uint v = BindlessBuffer(uint, b, job.Handles.Slot)[job.Handles.Offset + i];
+    const auto positions = reinterpret_cast<device const packed_float3 *>(BindlessBuffer(uint, b, job.Positions.Slot) + job.Positions.Offset);
+    BindlessBufferMutable(Vertex, b, job.VertexSlot)[HandleAddress<MeshElementBlockSize>(b, job.VertexTable, v)].Position = positions[i];
 }

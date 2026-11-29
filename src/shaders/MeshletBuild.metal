@@ -19,7 +19,7 @@ struct MeshletBuilder {
     device const BindlessSet &B;
     constant MeshletBuildPushConstants &Pc;
     MeshletBuildJob J;
-    device uint *S() const { return BindlessBufferMutable(uint, B.Buffer, Pc.ScratchSlot); }
+    device uint *S() const { return BindlessBufferMutable(uint, B, Pc.ScratchSlot); }
     device atomic_uint *A() const { return AtomicWord(S()); }
     device uint *Stats() const { return S() + J.StatsOffset; }
     device uint *Prim(uint p) const { return S() + J.PrimitiveScratchOffset + 8u * p; }
@@ -40,7 +40,7 @@ struct MeshletBuilder {
     }
     uint TriangleVertex(uint t, uint c) const {
         const uint corner = TriangleCorner(t,c);
-        return J.Mesh.TriangleSlot != InvalidSlot ? Conn().VertexOf(corner) : BindlessBuffer(uint,B.IndexBuffer,J.Mesh.IndexSlotOffset.Slot)[corner];
+        return J.Mesh.TriangleSlot != InvalidSlot ? Conn().VertexOf(corner) : BindlessBuffer(uint,B,J.Mesh.IndexSlotOffset.Slot)[corner];
     }
     uint VertexIndex(uint corner) const {
         if (J.Topology == 2u) return Element(corner);
@@ -49,7 +49,7 @@ struct MeshletBuilder {
         const uint h = Conn().EdgeHalfedge(Element(corner/2u));
         return Conn().VertexOf(corner%2u == 0u ? Conn().Opposite(h) : h);
     }
-    float3 Position(uint v) const { return float3(BindlessBuffer(Vertex, B.VertexBuffer, J.Mesh.VertexSlot)[Conn().VertexAddress(v)].Position); }
+    float3 Position(uint v) const { return float3(BindlessBuffer(Vertex, B, J.Mesh.VertexSlot)[Conn().VertexAddress(v)].Position); }
     uint CornersPerElement() const { return J.Topology == 0u ? 3u : J.Topology == 1u ? 2u : 1u; }
     float3 Center(uint e) const {
         float3 p = float3(0);
@@ -61,7 +61,7 @@ struct MeshletBuilder {
         const auto primitives = J.Topology == 0u ? J.Mesh.Layers.FacePrimitives : J.Mesh.Layers.VertexPrimitives;
         if (primitives.Slot == InvalidSlot) return 0u;
         const uint owner = J.Topology == 0u ? TriangleFaceHandle(B,J.Mesh.Connectivity,J.Mesh.TriangleSlot,Element(e)) : VertexIndex(e * CornersPerElement());
-        return BindlessBuffer(uint,B.ElementPrimitiveBuffer,primitives.Slot)[primitives.Offset+owner];
+        return BindlessBuffer(uint,B,primitives.Slot)[primitives.Offset+owner];
     }
     uint Primitive(uint e) const { return WorkRank(B,J.Materials,SourcePrimitive(e)); }
     CornerRenderKey Keys() const { return {B,J.Mesh,Pc.FaceSharpnessSlot}; }
@@ -98,7 +98,7 @@ inline uint SpatialKeyCoordinate(float value, float lo, float hi, uint mask) {
 }
 
 #define BUILD_ARGS uint batch_group [[threadgroup_position_in_grid]], device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]], constant MeshletBuildPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
-#define BUILD_CONTEXT const uint2 tile_entry = BindlessBuffer(uint2,bindless.Buffer,pc.TilesSlot)[pc.FirstTile+batch_group]; const MeshletBuilder b{bindless, pc, BindlessBuffer(MeshletBuildJob, bindless.Buffer, pc.JobsSlot)[tile_entry.x]}; const auto j = b.J
+#define BUILD_CONTEXT const uint2 tile_entry = BindlessBuffer(uint2,bindless,pc.TilesSlot)[pc.FirstTile+batch_group]; const MeshletBuilder b{bindless, pc, BindlessBuffer(MeshletBuildJob, bindless, pc.JobsSlot)[tile_entry.x]}; const auto j = b.J
 
 // Line and point builds skip edges and vertices that a face already draws.
 kernel void MeshletBuildElements(uint lane [[thread_index_in_threadgroup]], BUILD_ARGS) {
@@ -117,9 +117,9 @@ kernel void MeshletBuildMaterials(uint lane [[thread_index_in_threadgroup]], BUI
     const uint i=tile_entry.y*256u+lane;
     if (i >= j.ElementCount) return;
     if (j.Elements.Storage.Slot != InvalidSlot) {
-        const uint count = BindlessBuffer(uint,bindless.Buffer,j.Elements.Storage.Slot)[j.Elements.Storage.Offset+5u];
+        const uint count = BindlessBuffer(uint,bindless,j.Elements.Storage.Slot)[j.Elements.Storage.Offset+5u];
         if ((count > j.ElementCount || (j.ElementBlockIds.Slot == InvalidSlot && count != j.ElementCount)) && i == 0u) {
-            atomic_store_explicit(BindlessBufferMutable(atomic_uint,bindless.Buffer,j.Materials.Storage.Slot)+j.Materials.Storage.Offset+1u,1u,memory_order_relaxed);
+            atomic_store_explicit(BindlessBufferMutable(atomic_uint,bindless,j.Materials.Storage.Slot)+j.Materials.Storage.Offset+1u,1u,memory_order_relaxed);
         }
         if (i >= count) return;
     }
@@ -127,7 +127,7 @@ kernel void MeshletBuildMaterials(uint lane [[thread_index_in_threadgroup]], BUI
     if (j.ExistingPrimitive != InvalidOffset) return;
     const uint material = b.SourcePrimitive(i);
     if (material >= j.Materials.Count) {
-        atomic_store_explicit(BindlessBufferMutable(atomic_uint,bindless.Buffer,j.Materials.Storage.Slot)+j.Materials.Storage.Offset+1u,1u,memory_order_relaxed);
+        atomic_store_explicit(BindlessBufferMutable(atomic_uint,bindless,j.Materials.Storage.Slot)+j.Materials.Storage.Offset+1u,1u,memory_order_relaxed);
     } else MarkWork(bindless,j.Materials,material);
 }
 
@@ -297,8 +297,8 @@ kernel void MeshletBuildClusters(uint lane [[thread_index_in_threadgroup]], uint
     const uint primitive = tile[0], first = tile[1], count = tile[2];
     const uint vertex_base = first * b.CornersPerElement();
     device uint *refs = b.S() + j.VertexScratchOffset + vertex_base;
-    device uint *triangles = BindlessBufferMutable(uint, bindless.Buffer, pc.TriangleIdsSlot) + j.TriangleAddress + first;
-    device uchar *local = BindlessBufferMutable(uchar, bindless.Buffer, pc.LocalTrianglesSlot) + (j.LocalTriangleAddress + first) * 3u;
+    device uint *triangles = BindlessBufferMutable(uint, bindless, pc.TriangleIdsSlot) + j.TriangleAddress + first;
+    device uchar *local = BindlessBufferMutable(uchar, bindless, pc.LocalTrianglesSlot) + (j.LocalTriangleAddress + first) * 3u;
     if (j.Topology != 0u) {
         const uint endpoints = b.CornersPerElement();
         for (uint i = lane; i < count; i += BuildClusterThreads) {
@@ -475,7 +475,7 @@ kernel void MeshletBuildEmit(uint lane [[thread_index_in_threadgroup]], BUILD_AR
     if (tile_id >= b.Stats()[6]) return;
     device const uint *tile = b.Tile(tile_id), *counts = b.Counts(tile_id);
     const uint primitive = tile[0], vertex_base = tile[1] * b.CornersPerElement();
-    device uint *vertices = BindlessBufferMutable(uint, bindless.Buffer, pc.VertexRefsSlot);
+    device uint *vertices = BindlessBufferMutable(uint, bindless, pc.VertexRefsSlot);
     for (uint v = lane; v < counts[1]; v += 256u) {
         const uint source = b.S()[j.VertexScratchOffset + vertex_base + v];
         vertices[j.VertexAddress + counts[3] + v] = j.Topology == 0u ?
@@ -487,10 +487,10 @@ kernel void MeshletBuildEmit(uint lane [[thread_index_in_threadgroup]], BUILD_AR
         record.TriangleOffset += j.TriangleOffset;
         if (j.Topology == 0u) record.LocalTriangleOffset += j.LocalTriangleOffset;
         record.Topology = j.Topology;
-        if (j.ExistingPrimitive == InvalidOffset) BindlessBufferMutable(uint,bindless.Buffer,pc.LodLeavesSlot)[j.MeshletAddress+counts[2]+m] = j.NodeHandle+record.Primitive;
+        if (j.ExistingPrimitive == InvalidOffset) BindlessBufferMutable(uint,bindless,pc.LodLeavesSlot)[j.MeshletAddress+counts[2]+m] = j.NodeHandle+record.Primitive;
         record.Primitive = j.ExistingPrimitive == InvalidOffset ? record.Primitive+j.PrimitiveHandle : j.ExistingPrimitive;
         record.GroupIndex = j.ExistingGroup;
-        BindlessBufferMutable(MeshletRecord, bindless.Buffer, pc.MeshletsSlot)[j.MeshletAddress + counts[2] + m] = record;
+        BindlessBufferMutable(MeshletRecord, bindless, pc.MeshletsSlot)[j.MeshletAddress + counts[2] + m] = record;
 
     }
 }
@@ -501,14 +501,14 @@ kernel void MeshletBuildPrimitives(uint lane [[thread_index_in_threadgroup]], BU
     if (p >= j.PrimitiveCount || j.ExistingPrimitive != InvalidOffset) return;
     device const uint *prim = b.Prim(p);
     const uint node = prim[7] ? j.NodeHandle + p : InvalidOffset;
-    BindlessBufferMutable(uint,bindless.Buffer,pc.LodParentsSlot)[j.NodeAddress+p] = InvalidOffset;
+    BindlessBufferMutable(uint,bindless,pc.LodParentsSlot)[j.NodeAddress+p] = InvalidOffset;
     const uint source_primitive = WorkGroupElement(bindless,j.Materials,p);
-    BindlessBufferMutable(uint,bindless.Buffer,pc.PrimitiveRoutesSlot)[j.PrimitiveRoutes + 3u*source_primitive + j.Topology] = j.PrimitiveHandle+p;
-    BindlessBufferMutable(PrimitiveRecord, bindless.Buffer, pc.PrimitivesSlot)[j.PrimitiveAddress + p] = {
+    BindlessBufferMutable(uint,bindless,pc.PrimitiveRoutesSlot)[j.PrimitiveRoutes + 3u*source_primitive + j.Topology] = j.PrimitiveHandle+p;
+    BindlessBufferMutable(PrimitiveRecord, bindless, pc.PrimitivesSlot)[j.PrimitiveAddress + p] = {
         .PrimitiveIndex = source_primitive, .Topology = j.Topology, .PrimitiveMaterialOffset = j.Mesh.PrimitiveMaterialOffset,
         .TriangleOffset = j.TriangleOffset + prim[1], .TriangleCount = prim[0],
         .MeshletCount = prim[7], .Level0Count = prim[7], .LodRootNode = node, .LodFinestNode = node,
         .LodAttributes = ~0u,
     };
-    BindlessBufferMutable(LodNode, bindless.Buffer, pc.NodesSlot)[j.NodeAddress + p] = {.Error = INFINITY, .FirstMeshlet = j.MeshletHandle + prim[6], .MeshletCount = prim[7], .Members = InvalidOffset};
+    BindlessBufferMutable(LodNode, bindless, pc.NodesSlot)[j.NodeAddress + p] = {.Error = INFINITY, .FirstMeshlet = j.MeshletHandle + prim[6], .MeshletCount = prim[7], .Members = InvalidOffset};
 }

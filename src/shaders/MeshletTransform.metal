@@ -98,7 +98,7 @@ inline void ForwardMesh(
     }
     if (MeshletElementHidden(scene,work,pc,thread_index/(triangles_topology ? 3u : 6u))) out.Position=float4(0.f);
     if (SplitPatterns) {
-        const bool patterned = triangles_topology && BindlessBuffer(MaterialPattern, bindless.Buffer, view.PatternSlot)[out.MaterialIndex].Program.Index != InvalidOffset;
+        const bool patterned = triangles_topology && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[out.MaterialIndex].Program.Index != InvalidOffset;
         if (patterned != DrawsPatterned(out)) out.Position = float4(0.0f);
     }
     output.set_vertex(thread_index, out);

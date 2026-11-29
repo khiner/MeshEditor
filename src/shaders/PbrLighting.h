@@ -120,7 +120,7 @@ inline float3 AreaShadowVisibility(const thread Scene &scene, const thread RaySc
     const RayGeometry geometry = rays.Geometry();
     const uint count = max(scene.View.RayShadowSamples, 1u);
 #ifdef BOUNDED_AREA_SHADOWS
-    device const auto *lights = &BindlessBuffer(PreparedAreaLight, scene.B.Buffer, scene.View.RayAreaLightSlot)[0];
+    device const auto *lights = &BindlessBuffer(PreparedAreaLight, scene.B, scene.View.RayAreaLightSlot)[0];
     const AreaShadowBounds bounds = *reinterpret_cast<device const AreaShadowBounds *>(lights + scene.View.LightCount);
     const bool clear = media.Count == 0u && AreaConnectionClear(position, emitter.Center, abs(emitter.X) + abs(emitter.Y), bounds);
 #endif

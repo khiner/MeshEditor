@@ -1,7 +1,7 @@
 #include "MeshTopologyContext.metal"
 #include "gpu/TopologyIdentityJob.h"
 
-inline device uint *IdentityOutput(device const BindlessSet &b, SlotOffset map) { return BindlessBufferMutable(uint,b.Buffer,map.Slot)+map.Offset; }
+inline device uint *IdentityOutput(device const BindlessSet &b, SlotOffset map) { return BindlessBufferMutable(uint,b,map.Slot)+map.Offset; }
 // The identity passes read the batch storage their jobs locate, with every other topology constant at its default.
 constant MeshTopologyPushConstants IdentityTopology{};
 
@@ -47,7 +47,7 @@ kernel void TopologyIdentityRetain(JOB_TABLE_ARGS(TopologyIdentityJob)) {
 kernel void TopologyIdentityReplaced(JOB_TABLE_ARGS(TopologyIdentityJob)) {
     IDENTITY_THREAD();
     if (i >= job.SrcHalfedgeCount) return;
-    const auto fail = [&] { atomic_store_explicit(BindlessBufferMutable(atomic_uint,b.Buffer,identity.ErrorSlot),1u,memory_order_relaxed); };
+    const auto fail = [&] { atomic_store_explicit(BindlessBufferMutable(atomic_uint,b,identity.ErrorSlot),1u,memory_order_relaxed); };
     const uint h = ctx.SrcHalfedgeDomain(job).Handle(i);
     if (h >= identity.ReplacedElements[0].Count) { fail(); return; }
     if (ctx.Src(job).HalfedgeFace(h) == InvalidOffset) {
@@ -60,7 +60,7 @@ kernel void TopologyIdentityReplaced(JOB_TABLE_ARGS(TopologyIdentityJob)) {
     if (range.y < range.x || range.y-range.x < 3u || h < range.x || h >= range.y) { fail(); return; }
     MarkWork(b,identity.ReplacedElements[0],h);
     if (h-range.x < range.y-range.x-2u) {
-        const uint first = BindlessBuffer(uint,b.ObjectIdBuffer,identity.FaceTriangleStartSlot)[ctx.SrcAddress(job,2u,ctx.SrcFaceDomain(job).Handle(face))];
+        const uint first = BindlessBuffer(uint,b,identity.FaceTriangleStartSlot)[ctx.SrcAddress(job,2u,ctx.SrcFaceDomain(job).Handle(face))];
         const ulong triangle = ulong(first)+h-range.x;
         if (triangle >= identity.ReplacedElements[1].Count) { fail(); return; }
         MarkWork(b,identity.ReplacedElements[1],uint(triangle));
@@ -83,9 +83,9 @@ kernel void TopologyIdentityAssign(JOB_TABLE_LAYERED_ARGS(TopologyIdentityJob)) 
     if (i >= inserted.Count) return;
     const uint ordinal = WorkGroupElement(b,identity.NewElements[d],i);
     if (ordinal == InvalidOffset) {
-        atomic_store_explicit(BindlessBufferMutable(atomic_uint,b.Buffer,identity.ErrorSlot),1u,memory_order_relaxed);
+        atomic_store_explicit(BindlessBufferMutable(atomic_uint,b,identity.ErrorSlot),1u,memory_order_relaxed);
         return;
     }
     IdentityOutput(b,identity.Outputs[d])[ordinal] = inserted.Handles.Slot == InvalidSlot ? inserted.First+i :
-        BindlessBuffer(uint,b.Buffer,inserted.Handles.Slot)[inserted.Handles.Offset+i];
+        BindlessBuffer(uint,b,inserted.Handles.Slot)[inserted.Handles.Offset+i];
 }

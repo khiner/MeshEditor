@@ -61,7 +61,7 @@ void BufferContext::RecycleWorkspace(UsedWorkspace workspace) {
 }
 void BufferContext::Release(std::span<RetiredBuffer> buffers) {
     for (auto &buffer : buffers) {
-        if (buffer.Binding.Slot != InvalidSlot) Slots.Release(buffer.Binding);
+        if (buffer.Slot != InvalidSlot) Slots.Release({SlotType::Buffer, buffer.Slot});
         if (buffer.Workspace.Buffer) RecycleWorkspace(std::move(buffer.Workspace));
     }
 }
@@ -99,11 +99,11 @@ void BufferContext::ReleaseRetiredBuffers(size_t first) {
     Retired.resize(first);
 }
 
-uint32_t BufferContext::AllocateSlot(SlotType type) {
-    const auto slot = Slots.TryAllocate(type);
+uint32_t BufferContext::AllocateSlot() {
+    const auto slot = Slots.TryAllocate(SlotType::Buffer);
     if (slot != InvalidSlot) return slot;
     if (!Retirements.empty() || !Retired.empty()) ReclaimRetiredBuffers(true);
-    return Slots.Allocate(type);
+    return Slots.Allocate(SlotType::Buffer);
 }
 
 std::string BufferContext::DebugHeapUsage() const {
@@ -121,19 +121,19 @@ std::string BufferContext::DebugHeapUsage() const {
     );
 }
 
-Buffer::Buffer(BufferContext &ctx, uint64_t size, SlotType slot_type, BufferLifetime lifetime)
-    : Ctx(ctx), Slot(ctx.AllocateSlot(slot_type)), Lifetime(lifetime), Type(slot_type) {
+Buffer::Buffer(BufferContext &ctx, uint64_t size, BufferLifetime lifetime)
+    : Ctx(ctx), Slot(ctx.AllocateSlot()), Lifetime(lifetime) {
     Reserve(size);
 }
 
-Buffer::Buffer(BufferContext &ctx, std::span<const std::byte> data, SlotType slot_type, BufferLifetime lifetime)
-    : Buffer(ctx, data.size(), slot_type, lifetime) { Update(data); }
+Buffer::Buffer(BufferContext &ctx, std::span<const std::byte> data, BufferLifetime lifetime)
+    : Buffer(ctx, data.size(), lifetime) { Update(data); }
 
-Buffer::Buffer(BufferContext &ctx, uint64_t size) : Ctx(ctx) { Reserve(size); }
+Buffer::Buffer(BufferContext &ctx, uint64_t size, NoSlot) : Ctx(ctx) { Reserve(size); }
 
 Buffer::Buffer(Buffer &&other) noexcept
     : Ctx(other.Ctx), Slot(other.Slot), UsedSize(other.UsedSize),
-      Storage(std::move(other.Storage)), Workspace(std::move(other.Workspace)), PreviousWorkspaces(std::move(other.PreviousWorkspaces)), Lifetime(other.Lifetime), Tracked(std::move(other.Tracked)), Type(other.Type) {
+      Storage(std::move(other.Storage)), Workspace(std::move(other.Workspace)), PreviousWorkspaces(std::move(other.PreviousWorkspaces)), Lifetime(other.Lifetime), Tracked(std::move(other.Tracked)) {
     BindTracked();
     other.Slot = InvalidSlot;
 }
@@ -141,14 +141,13 @@ Buffer::Buffer(Buffer &&other) noexcept
 Buffer &Buffer::operator=(Buffer &&other) noexcept {
     if (this != &other) {
         Retire();
-        if (Slot != InvalidSlot) Ctx.Slots.Release({Type, Slot});
+        if (Slot != InvalidSlot) Ctx.Slots.Release({SlotType::Buffer, Slot});
         Slot = other.Slot;
         UsedSize = other.UsedSize;
         Storage = std::move(other.Storage);
         Workspace = std::move(other.Workspace);
         PreviousWorkspaces = std::move(other.PreviousWorkspaces);
         Lifetime = other.Lifetime;
-        Type = other.Type;
         Tracked = std::move(other.Tracked);
         BindTracked();
         other.Slot = InvalidSlot;
@@ -164,7 +163,7 @@ void Buffer::BindTracked() {
 
 Buffer::~Buffer() {
     Retire();
-    if (Slot != InvalidSlot) Ctx.Slots.Release({Type, Slot});
+    if (Slot != InvalidSlot) Ctx.Slots.Release({SlotType::Buffer, Slot});
 }
 
 void Buffer::RetirePreviousWorkspaces() {
@@ -175,18 +174,18 @@ void Buffer::RetirePreviousWorkspaces() {
 void Buffer::Retire() {
     RetirePreviousWorkspaces();
     if (Workspace) {
-        Ctx.Retired.push_back({.Binding = {Type, Slot}, .Workspace = {std::move(Workspace), UsedSize}});
+        Ctx.Retired.push_back({.Slot = Slot, .Workspace = {std::move(Workspace), UsedSize}});
         Slot = InvalidSlot;
     }
     if (Storage) {
-        Ctx.Retired.push_back({std::move(Storage), {Type, Slot}});
+        Ctx.Retired.push_back({std::move(Storage), Slot});
         Slot = InvalidSlot;
     }
 }
 
 void Buffer::UpdateSlot() {
     if (Slot == InvalidSlot) return;
-    Ctx.Slots.SetBuffer({Type, Slot}, **this);
+    Ctx.Slots.SetBuffer(Slot, **this);
 }
 
 MTL::Buffer *Buffer::operator*() const { return Workspace ? *Workspace : Storage ? Storage->Gpu.get() :
@@ -365,7 +364,7 @@ std::vector<Buffer> CloneFootprints(BufferContext &ctx, std::span<const BufferFo
             const auto offset = pages[i] % HistoryPagesPerPhysical * HistoryPageBytes;
             std::memcpy(copies[first + p]->Contents().data() + offset, bytes + uint64_t(pages[i]) * HistoryPageBytes, HistoryPageBytes);
         }
-        auto &clone = clones.emplace_back(ctx, 0u, source->Slot == InvalidSlot ? SlotType::Buffer : source->Type);
+        auto &clone = clones.emplace_back(ctx, 0u);
         clone.Storage = std::make_shared<SparseBuffer>(source->Storage, physical[f], std::span{copies}.subspan(first, physical[f].size()));
         clone.UpdateSlot();
         first += physical[f].size();

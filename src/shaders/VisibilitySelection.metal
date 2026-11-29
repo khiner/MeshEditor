@@ -6,12 +6,12 @@
 inline uint OutlinedObjectId(uint id, device const BindlessSet &bindless, constant SceneViewUBO &view, VisibilityShadingPushConstants pc) {
     if (id == VisibilityBackground) return 0u;
     const uint visible_index = (id >> uint(VisibilityId::TriangleBits)) & VisibilityIndexMask;
-    const VisibleMeshlet visible = BindlessBuffer(VisibleMeshlet, bindless.Buffer, pc.VisibleMeshletSlot)[visible_index];
-    const uint slot = BindlessBuffer(uint, bindless.Buffer, pc.InstanceMapSlot)[visible.Instance];
-    device const MeshDisplay &display = BindlessBuffer(MeshRecord, bindless.Buffer, view.MeshRecordSlot)[visible.Mesh].Display;
-    const uint state = uint(BindlessBuffer(uchar, bindless.InstanceStateBuffer, view.InstanceStateSlot)[slot]);
+    const VisibleMeshlet visible = BindlessBuffer(VisibleMeshlet, bindless, pc.VisibleMeshletSlot)[visible_index];
+    const uint slot = BindlessBuffer(uint, bindless, pc.InstanceMapSlot)[visible.Instance];
+    device const MeshDisplay &display = BindlessBuffer(MeshRecord, bindless, view.MeshRecordSlot)[visible.Mesh].Display;
+    const uint state = uint(BindlessBuffer(uchar, bindless, view.InstanceStateSlot)[slot]);
     const uint flags = InstanceFlags(display.Flags, display.PrimaryEditInstanceIndex, slot, state);
-    return (flags & uint(MeshletInstanceFlag::Silhouette)) != 0u ? BindlessBuffer(InstanceRecord, bindless.Buffer, pc.InstanceSlot)[slot].ObjectId : 0u;
+    return (flags & uint(MeshletInstanceFlag::Silhouette)) != 0u ? BindlessBuffer(InstanceRecord, bindless, pc.InstanceSlot)[slot].ObjectId : 0u;
 }
 
 // Writes each 2x2 block's nearest unoutlined depth to the occluder pyramid's first level.

@@ -47,7 +47,7 @@ struct OpsFixture : GeometryFixture {
     uint32_t Id;
     mtl::ProgramRegistry &Programs;
     ops::Drivers &Drivers{ops::GetDrivers(Scene)};
-    BufferArena<uint32_t> Values{Buffers, SlotType::Buffer};
+    BufferArena<uint32_t> Values{Buffers};
     uint32_t Attributes{};
 
     uint32_t Index(const ops::Program &program) { return mtl::AddPrograms(Programs, std::array{program.Source}).front(); }

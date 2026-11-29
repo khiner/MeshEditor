@@ -38,7 +38,7 @@ struct TiledLightIterator {
             const uint tiles_x = (uint(scene.View.LightTileViewport.x) + LightTileSize - 1u) / LightTileSize;
             result.TileOffset = (tile.y * tiles_x + tile.x) * ((count + 31u) / 32u);
         }
-        result.Words = BindlessBuffer(uint, scene.B.Buffer, scene.View.LightTileSlot);
+        result.Words = BindlessBuffer(uint, scene.B, scene.View.LightTileSlot);
         return result;
     }
 

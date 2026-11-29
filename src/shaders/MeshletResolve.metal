@@ -21,18 +21,18 @@ inline MeshletWork ResolveMeshletWork(
     const thread Scene &scene, constant MeshletDrawPushConstants &pc, uint group_index
 ) {
     device const BindlessSet &bindless = scene.B;
-    const MeshletRouteState routes = BindlessBuffer(MeshletRouteState, bindless.Buffer, pc.RouteStateSlot)[0];
+    const MeshletRouteState routes = BindlessBuffer(MeshletRouteState, bindless, pc.RouteStateSlot)[0];
     const uint visible_index = routes.Offsets[pc.Route] + pc.VisibleOffset + group_index;
-    const VisibleMeshlet work = BindlessBuffer(VisibleMeshlet, bindless.Buffer, pc.VisibleMeshletSlot)[visible_index];
-    const uint instance_slot = BindlessBuffer(uint, bindless.Buffer, pc.InstanceMapSlot)[work.Instance];
-    const InstanceRecord instance = BindlessBuffer(InstanceRecord, bindless.Buffer, pc.InstanceSlot)[instance_slot];
+    const VisibleMeshlet work = BindlessBuffer(VisibleMeshlet, bindless, pc.VisibleMeshletSlot)[visible_index];
+    const uint instance_slot = BindlessBuffer(uint, bindless, pc.InstanceMapSlot)[work.Instance];
+    const InstanceRecord instance = BindlessBuffer(InstanceRecord, bindless, pc.InstanceSlot)[instance_slot];
     const MeshRecord mesh = scene.MeshRecords(scene.View.MeshRecordSlot)[work.Mesh];
     const uint flags = InstanceFlags(mesh.Display.Flags, mesh.Display.PrimaryEditInstanceIndex, instance_slot, uint(scene.InstanceStates(scene.View.InstanceStateSlot)[instance_slot]));
     if ((flags & pc.RequiredInstanceFlags) != pc.RequiredInstanceFlags) {
         return {.Instance = instance, .VisibleIndex = visible_index, .MeshletAddress = work.MeshletAddress};
     }
-    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, bindless.Buffer, pc.MeshletSlot)[work.MeshletAddress];
-    const PrimitiveRecord primitive = BindlessBuffer(PrimitiveRecord, bindless.Buffer, pc.PrimitiveSlot)[work.PrimitiveAddress];
+    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, bindless, pc.MeshletSlot)[work.MeshletAddress];
+    const PrimitiveRecord primitive = BindlessBuffer(PrimitiveRecord, bindless, pc.PrimitiveSlot)[work.PrimitiveAddress];
     return {
         .Instance = instance,
         .Meshlet = meshlet,
@@ -70,7 +70,7 @@ inline uint3 MeshletCornerIds(
     device const BindlessSet &bindless, MeshletPayloads payloads,
     MeshletRecord meshlet, DrawData draw, uint triangle, uint local_triangle
 ) {
-    if (!MeshletCoarse(meshlet)) return uint3(BindlessBuffer(packed_uint3, bindless.Buffer, draw.TriangleSlot)[HandleAddress<MeshElementBlockSize>(bindless, draw.Connectivity.Tables.Triangles, triangle)]);
+    if (!MeshletCoarse(meshlet)) return uint3(BindlessBuffer(packed_uint3, bindless, draw.TriangleSlot)[HandleAddress<MeshElementBlockSize>(bindless, draw.Connectivity.Tables.Triangles, triangle)]);
     const MeshletTriangle local = payloads.LocalTriangles[meshlet.LocalTriangleOffset + local_triangle];
     uint3 corners;
     for (uint c = 0u; c < 3u; ++c) corners[c] = MeshletSourceVertex(payloads, meshlet, uint(local[c] & uint(MeshletGeometryEncoding::LocalIndexMask)));

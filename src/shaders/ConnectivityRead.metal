@@ -20,8 +20,8 @@ struct ConnectivityFan {
 inline uint BlockHandle(uint i, device const BindlessSet &b, DomainBlocks blocks) {
     const uint k = i / MeshElementBlockSize, lane = i % MeshElementBlockSize;
     if (k >= blocks.Count) return InvalidOffset;
-    const uint block = BindlessBuffer(uint, b.Buffer, blocks.Blocks.Slot)[blocks.Blocks.Offset + k];
-    device const MeshElementBlock &membership = BindlessBuffer(MeshElementBlock, b.Buffer, blocks.MembershipSlot)[block];
+    const uint block = BindlessBuffer(uint, b, blocks.Blocks.Slot)[blocks.Blocks.Offset + k];
+    device const MeshElementBlock &membership = BindlessBuffer(MeshElementBlock, b, blocks.MembershipSlot)[block];
     if (!SlotLive(membership, lane)) return InvalidOffset;
     return membership.Local * MeshElementBlockSize + lane;
 }
@@ -45,11 +45,11 @@ struct ConnectivityView {
     ConnectivityView(device const BindlessSet &b, ConnectivityRef at)
         : B(b), At(at), VertexTable(TableRun(b, at.Tables.Vertices)), HalfedgeTable(TableRun(b, at.Tables.Halfedges)),
           EdgeTable(TableRun(b, at.Tables.Edges)), FaceTable(TableRun(b, at.Tables.Faces)),
-          Corners(at.CornersSlot == InvalidSlot ? nullptr : BindlessBuffer(uint, b.IndexBuffer, at.CornersSlot)), Opposites(Stream<uint>(b, at.OppositesSlot)),
+          Corners(at.CornersSlot == InvalidSlot ? nullptr : BindlessBuffer(uint, b, at.CornersSlot)), Opposites(Stream<uint>(b, at.OppositesSlot)),
           HalfedgeEdges(Stream<uint>(b, at.HalfedgeEdgesSlot)), HalfedgeFaces(Stream<uint>(b, at.HalfedgeFacesSlot)), EdgeHalfedges(Stream<uint>(b, at.EdgesSlot)),
           FaceRanges(Stream<packed_uint2>(b, at.FaceRangesSlot)) {}
-    static device const uint *TableRun(device const BindlessSet &b, SlotOffset table) { return table.Slot == InvalidSlot ? nullptr : BindlessBuffer(uint, b.Buffer, table.Slot) + table.Offset; }
-    template<typename T> static device const T *Stream(device const BindlessSet &b, uint slot) { return slot == InvalidSlot ? nullptr : BindlessBuffer(T, b.Buffer, slot); }
+    static device const uint *TableRun(device const BindlessSet &b, SlotOffset table) { return table.Slot == InvalidSlot ? nullptr : BindlessBuffer(uint, b, table.Slot) + table.Offset; }
+    template<typename T> static device const T *Stream(device const BindlessSet &b, uint slot) { return slot == InvalidSlot ? nullptr : BindlessBuffer(T, b, slot); }
 
     uint VertexAddress(uint v) const { return Resolve<MeshElementBlockSize>(VertexTable, v); }
     uint HalfedgeAddress(uint h) const { return Resolve<MeshElementBlockSize>(HalfedgeTable, h); }
@@ -58,13 +58,13 @@ struct ConnectivityView {
     uint VertexOf(uint h) const { return Corners[HalfedgeAddress(h)]; }
     uint From(uint h) const { return VertexOf(Previous(h)); }
 
-    uint2 Incoming(uint v) const { if (At.VertexCornersSlot == InvalidSlot) return uint2(InvalidOffset, 0u); return uint2(BindlessBuffer(packed_uint2,B.Buffer,At.VertexCornersSlot)[VertexAddress(v)]); }
-    uint2 FanItem(uint index) const { return uint2(BindlessBuffer(packed_uint2,B.Buffer,At.FanItemsSlot)[index]); }
+    uint2 Incoming(uint v) const { if (At.VertexCornersSlot == InvalidSlot) return uint2(InvalidOffset, 0u); return uint2(BindlessBuffer(packed_uint2,B,At.VertexCornersSlot)[VertexAddress(v)]); }
+    uint2 FanItem(uint index) const { return uint2(BindlessBuffer(packed_uint2,B,At.FanItemsSlot)[index]); }
     uint FanCorner(uint index) const { return FanItem(index).x; }
     ConnectivityFan Fan(uint v) const {
         const uint2 range = Incoming(v);
         if (!range.y) return {};
-        return {BindlessBuffer(packed_uint2,B.Buffer,At.FanItemsSlot),range.x,range.y};
+        return {BindlessBuffer(packed_uint2,B,At.FanItemsSlot),range.x,range.y};
     }
     uint Next(uint h, uint face) const {
         if (face == InvalidOffset) return InvalidOffset;
@@ -158,7 +158,7 @@ struct ConnectivityView {
         return found;
     }
 
-    device const uint *Words(uint slot) const { return BindlessBuffer(uint,B.Buffer,slot); }
+    device const uint *Words(uint slot) const { return BindlessBuffer(uint,B,slot); }
 
     uint Outgoing(uint v) const { return Words(At.OutgoingSlot)[VertexAddress(v)]; }
     uint Opposite(uint h) const { return Opposites[HalfedgeAddress(h)]; }

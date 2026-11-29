@@ -83,7 +83,7 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
     const bool derives = std::ranges::any_of(meshes, [](const SelectionMeshUpdate &mesh) { return mesh.Source != InvalidOffset; });
     const Range staged_range{list_range.Offset + list_range.Count, derives ? uint32_t(MeshElementBlockWords * entry_bound) : 0u};
     const auto work_words = uint64_t(staged_range.Offset + staged_range.Count);
-    const auto work = std::make_shared<mtl::Buffer>(BufferContext(), work_words * sizeof(uint32_t), SlotType::Buffer, mtl::BufferLifetime::Workspace);
+    const auto work = std::make_shared<mtl::Buffer>(BufferContext(), work_words * sizeof(uint32_t), mtl::BufferLifetime::Workspace);
     profile::RecordCounter("SelectionWorkspaceBytes", work_words * sizeof(uint32_t));
     {
         const auto words = work->SetCount<uint32_t>(uint32_t(work_words));

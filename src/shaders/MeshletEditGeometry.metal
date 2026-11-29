@@ -9,7 +9,7 @@ struct MeshletEditEdgeGeometry {
 inline uint MeshletEditEdge(device const BindlessSet &bindless, const thread MeshletWork &work, uint local_triangle, uint edge_corner) {
     if (work.Draw.TriangleSlot == InvalidSlot) return InvalidOffset;
     const uint triangle = work.Payloads.TriangleIds[work.Meshlet.TriangleOffset + local_triangle];
-    const uint3 corners = uint3(BindlessBuffer(packed_uint3, bindless.Buffer, work.Draw.TriangleSlot)[HandleAddress<MeshElementBlockSize>(bindless, work.Draw.Connectivity.Tables.Triangles, triangle)]);
+    const uint3 corners = uint3(BindlessBuffer(packed_uint3, bindless, work.Draw.TriangleSlot)[HandleAddress<MeshElementBlockSize>(bindless, work.Draw.Connectivity.Tables.Triangles, triangle)]);
     const ConnectivityView conn{bindless, work.Draw.Connectivity};
     const uint next = corners[(edge_corner + 1u) % 3u];
     return conn.Next(corners[edge_corner]) == next && conn.EdgeFirst(next) ? conn.Edge(next) : InvalidOffset;

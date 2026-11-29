@@ -97,7 +97,7 @@ RenderTargets::PatternResourcesT *RenderTargets::EnsurePatternResources(const mt
     const auto heads = Patterns->Ring + ray_samples * stride;
     Patterns->Fragments = {.Heads = heads, .Entries = heads + (fragments ? pixels : 0u), .Words = heads + (fragments ? pixels + 2u * capacity : 0u), .Capacity = capacity};
     const auto bytes = (uint64_t(Patterns->Fragments.Words) + uint64_t(capacity) * stride) * sizeof(uint32_t);
-    if (!Patterns->Words) Patterns->Words = std::make_unique<mtl::Buffer>(buffers, bytes, SlotType::Buffer, mtl::BufferLifetime::Workspace);
+    if (!Patterns->Words) Patterns->Words = std::make_unique<mtl::Buffer>(buffers, bytes, mtl::BufferLifetime::Workspace);
     else Patterns->Words->Reserve(bytes);
     return Patterns.get();
 }

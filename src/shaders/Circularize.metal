@@ -9,13 +9,13 @@ kernel void Circularize(
     constant VertexPositionEditPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
     if (i>=pc.ChainCount) return;
-    const auto words=BindlessBuffer(uint,b.Buffer,pc.Parameters.Slot);
+    const auto words=BindlessBuffer(uint,b,pc.Parameters.Slot);
     const auto chain=reinterpret_cast<device const EdgeChain *>(words+pc.Parameters.Offset)[i];
     const uint n=chain.Count;
     const auto inputs=words+chain.InputOffset;
-    const auto handles=BindlessBuffer(uint,b.Buffer,pc.Handles.Slot)+pc.Handles.Offset;
-    auto positions=reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b.Buffer,pc.Positions.Slot)+pc.Positions.Offset);
-    const auto normals=BindlessBuffer(packed_float3,b.Buffer,pc.VertexNormalSlot);
+    const auto handles=BindlessBuffer(uint,b,pc.Handles.Slot)+pc.Handles.Offset;
+    auto positions=reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b,pc.Positions.Slot)+pc.Positions.Offset);
+    const auto normals=BindlessBuffer(packed_float3,b,pc.VertexNormalSlot);
     const float3 origin=float3(positions[inputs[0]]);
     float3 center=0.f,normal_sum=0.f;
     for (uint k=0u;k<n;++k) { center+=float3(positions[inputs[k]])-origin; normal_sum+=float3(normals[HandleAddress<MeshElementBlockSize>(b,pc.Connectivity.Tables.Vertices,handles[inputs[k]])]); }

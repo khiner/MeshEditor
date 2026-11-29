@@ -178,9 +178,9 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
     const auto &pipelines = GetMeshPipelines(r);
     Layout layout;
     auto &membership = chain.Scratch;
-    mtl::Buffer scratch{buffers.Ctx, 0u, SlotType::Buffer, mtl::BufferLifetime::Workspace};
-    mtl::Buffer job_buffer{buffers.Ctx, 0u, SlotType::Buffer, mtl::BufferLifetime::Workspace};
-    mtl::Buffer tile_buffer{buffers.Ctx, 0u, SlotType::Buffer, mtl::BufferLifetime::Workspace};
+    mtl::Buffer scratch{buffers.Ctx, 0u, mtl::BufferLifetime::Workspace};
+    mtl::Buffer job_buffer{buffers.Ctx, 0u, mtl::BufferLifetime::Workspace};
+    mtl::Buffer tile_buffer{buffers.Ctx, 0u, mtl::BufferLifetime::Workspace};
     std::vector<ElementWork> element_work, gathered_work;
     std::vector<MeshletBuildJob> jobs;
     // All jobs for a destination are adjacent and publish one allocation together.

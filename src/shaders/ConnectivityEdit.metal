@@ -14,10 +14,10 @@ kernel void ConnectivityEditWork(JOB_TABLE_LAYERED_ARGS(ConnectivityEditJob)) {
         const uint index = i-job.Counts[domain];
         if (index >= emitted.Count) return;
         handle = emitted.Handles.Slot == InvalidSlot ? emitted.First+index :
-            BindlessBuffer(uint,b.Buffer,emitted.Handles.Slot)[emitted.Handles.Offset+index];
+            BindlessBuffer(uint,b,emitted.Handles.Slot)[emitted.Handles.Offset+index];
     }
     if (handle >= job.After[domain].Count) {
-        atomic_store_explicit(BindlessBufferMutable(atomic_uint,b.Buffer,job.ErrorSlot),1u,memory_order_relaxed);
+        atomic_store_explicit(BindlessBufferMutable(atomic_uint,b,job.ErrorSlot),1u,memory_order_relaxed);
         return;
     }
     MarkWork(b,job.After[domain],handle);

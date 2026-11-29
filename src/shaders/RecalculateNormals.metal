@@ -12,7 +12,7 @@ struct NormalRecalcContext {
     NormalRecalcContext(device const BindlessSet &b, constant JobTablePushConstants &table, constant RecalculateNormalsJob &pc) : B(b), Pc(pc), View{b, pc.Connectivity}, Runs(ScratchOf(b, table)) {}
     uint Face(uint i) const { return BlockHandle(i, B, Pc.Blocks); }
     uint Halfedge(uint i) const { return BlockHandle(i, B, Pc.HalfedgeBlocks); }
-    float3 Position(uint h) const { return float3(BindlessBuffer(Vertex, B.VertexBuffer, Pc.VertexSlot)[View.VertexAddress(View.VertexOf(h))].Position); }
+    float3 Position(uint h) const { return float3(BindlessBuffer(Vertex, B, Pc.VertexSlot)[View.VertexAddress(View.VertexOf(h))].Position); }
     uint Root(uint face) const { return Runs.Run(Pc.Labels)[face] >> 1u; }
     uint Parity(uint face) const { return Runs.Run(Pc.Labels)[face] & 1u; }
     device uint *Component(uint root) const { return Runs.Run(Pc.Components) + NormalComponentWords * root; }

@@ -169,7 +169,7 @@ inline ExtrasLineVertex ExtrasLineClipVertex(
     const thread Scene &scene, constant OverlayJobDrawPushConstants &pc,
     OverlayJob job, uint line, uint end, thread float4 &clip
 ) {
-    const uint object_id = BindlessBuffer(InstanceRecord, scene.B.Buffer, pc.InstanceSlot)[job.InstanceIndex].ObjectId;
+    const uint object_id = BindlessBuffer(InstanceRecord, scene.B, pc.InstanceSlot)[job.InstanceIndex].ObjectId;
     auto vertex_at = ExtrasLineVertexAt(job, line, end, scene.View.LookThroughObjectId != 0u && object_id == scene.View.LookThroughObjectId);
     const Transform world = scene.Models(pc.ModelSlot)[job.InstanceIndex];
     vertex_at.Position = ObjectExtrasWorldPos(scene, world, vertex_at.Position, vertex_at.Class);
@@ -181,8 +181,8 @@ inline ExtrasLineVertex ExtrasLineClipVertex(
 inline OverlayJob ResolveOverlayJob(
     device const BindlessSet &bindless, constant OverlayJobDrawPushConstants &pc, uint group
 ) {
-    const uint job = BindlessBuffer(uint, bindless.Buffer, pc.VisibleSlot)[group];
-    return BindlessBuffer(OverlayJob, bindless.Buffer, pc.JobsSlot)[job];
+    const uint job = BindlessBuffer(uint, bindless, pc.VisibleSlot)[group];
+    return BindlessBuffer(OverlayJob, bindless, pc.JobsSlot)[job];
 }
 
 inline float4 OverlayJobClipVertex(
@@ -199,7 +199,7 @@ inline float4 OverlayJobClipVertex(
     const Transform world = scene.Models(pc.ModelSlot)[job.InstanceIndex];
     float3 local;
     if (job.Kind == OverlayJobKind::Bounds) {
-        const AABB bounds = BindlessBuffer(AABB, bindless.Buffer, pc.BoundsSlot)[job.InstanceIndex];
+        const AABB bounds = BindlessBuffer(AABB, bindless, pc.BoundsSlot)[job.InstanceIndex];
         if (any(float3(bounds.Min) > float3(bounds.Max))) return float4(2, 2, 2, 1);
         const uint corner = BoxEdgeCorners[element * 2u + end];
         local = mix(
@@ -207,8 +207,8 @@ inline float4 OverlayJobClipVertex(
             float3(float(corner & 1u), float((corner >> 1u) & 1u), float((corner >> 2u) & 1u))
         );
     } else {
-        const uint point = BindlessBuffer(uint, bindless.Buffer, pc.TetEdgeIndexSlot)[job.IndexOffset + element * 2u + end];
-        local = float3(BindlessBuffer(packed_float3, bindless.Buffer, pc.TetPositionSlot)[job.SourceOffset + point]);
+        const uint point = BindlessBuffer(uint, bindless, pc.TetEdgeIndexSlot)[job.IndexOffset + element * 2u + end];
+        local = float3(BindlessBuffer(packed_float3, bindless, pc.TetPositionSlot)[job.SourceOffset + point]);
     }
     float4 clip = scene.ViewProj() * float4(trs_transform_point(world, local), 1.0f);
     if (job.Kind == OverlayJobKind::TetWire) clip.z -= NdcOffsetFactor(scene);
@@ -247,6 +247,6 @@ inline float4 OverlayJobClipVertex(
 
     uint end_class;
     const float4 end = OverlayJobClipVertex(scene, bindless, pc, job, job.FirstElement + thread_index, 1u, end_class);
-    const uint object_id = BindlessBuffer(InstanceRecord, bindless.Buffer, pc.InstanceSlot)[job.InstanceIndex].ObjectId;
+    const uint object_id = BindlessBuffer(InstanceRecord, bindless, pc.InstanceSlot)[job.InstanceIndex].ObjectId;
     EmitStroke(output, thread_index, scene, clip, end, color, object_id);
 }

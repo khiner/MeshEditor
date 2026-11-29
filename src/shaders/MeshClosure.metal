@@ -19,7 +19,7 @@ kernel void MeshClosureCount(JOB_TABLE_ARGS(MeshClosureJob), uint sl [[thread_in
         if (h != InvalidOffset) count = conn.Incoming(conn.VertexOf(h)).y + conn.Incoming(conn.From(h)).y;
     }
     const uint total = simd_sum(count);
-    if (sl == 0u && total) atomic_fetch_add_explicit(BindlessBufferMutable(atomic_uint, b.Buffer, job.Incidence.Slot) + job.Incidence.Offset, total, memory_order_relaxed);
+    if (sl == 0u && total) atomic_fetch_add_explicit(BindlessBufferMutable(atomic_uint, b, job.Incidence.Slot) + job.Incidence.Offset, total, memory_order_relaxed);
 }
 
 kernel void MeshClosureExpand(JOB_TABLE_ARGS(MeshClosureJob)) {
@@ -75,14 +75,14 @@ kernel void MeshClosureEdgeVertices(JOB_TABLE_ARGS(MeshClosureJob)) {
 }
 
 inline void FaceTriangleError(device const BindlessSet &b, constant FaceTriangleJob &job) {
-    atomic_store_explicit(BindlessBufferMutable(atomic_uint, b.Buffer, job.Error.Slot) + job.Error.Offset, 1u, memory_order_relaxed);
+    atomic_store_explicit(BindlessBufferMutable(atomic_uint, b, job.Error.Slot) + job.Error.Offset, 1u, memory_order_relaxed);
 }
 // Whether a handle below `bound` is a live element of the set `owner` through its table run.
 inline bool FaceTriangleOwned(device const BindlessSet &b, SlotOffset table, uint slot, uint owner, uint handle, uint bound) {
     if (handle >= bound) return false;
-    const uint entry = BindlessBuffer(uint, b.Buffer, table.Slot)[table.Offset + handle / MeshElementBlockSize];
+    const uint entry = BindlessBuffer(uint, b, table.Slot)[table.Offset + handle / MeshElementBlockSize];
     if (entry == InvalidOffset) return false;
-    const auto block = BindlessBuffer(MeshElementBlock, b.Buffer, slot)[entry];
+    const auto block = BindlessBuffer(MeshElementBlock, b, slot)[entry];
     return block.Owner == owner && SlotLive(block, handle % MeshElementBlockSize);
 }
 
@@ -92,22 +92,22 @@ kernel void MeshClosureTriangles(JOB_TABLE_ARGS(FaceTriangleJob)) {
     if (face == InvalidOffset) return;
     if (!FaceTriangleOwned(b, job.Tables.Faces, job.FaceBlocksSlot, job.FaceOwner, face, job.FaceHandles)) { FaceTriangleError(b, job); return; }
     const uint address = HandleAddress<MeshElementBlockSize>(b, job.Tables.Faces, face);
-    const uint2 corners = uint2(BindlessBuffer(packed_uint2, b.Buffer, job.FaceRangesSlot)[address]);
-    const uint first = BindlessBuffer(uint, b.ObjectIdBuffer, job.FaceTrianglesSlot)[address];
+    const uint2 corners = uint2(BindlessBuffer(packed_uint2, b, job.FaceRangesSlot)[address]);
+    const uint first = BindlessBuffer(uint, b, job.FaceTrianglesSlot)[address];
     if (corners.y < corners.x || corners.y - corners.x < 3u || corners.y > job.CornerHandles ||
         ulong(first) + corners.y - corners.x - 2u > job.TriangleHandles) {
         FaceTriangleError(b, job);
         return;
     }
     const uint count = corners.y - corners.x - 2u;
-    if (lane == 0u) atomic_fetch_add_explicit(BindlessBufferMutable(atomic_uint, b.Buffer, job.Total.Slot) + job.Total.Offset, count, memory_order_relaxed);
+    if (lane == 0u) atomic_fetch_add_explicit(BindlessBufferMutable(atomic_uint, b, job.Total.Slot) + job.Total.Offset, count, memory_order_relaxed);
     for (uint i = lane; i < count; i += 32u) {
         const uint t = first + i;
         if (!FaceTriangleOwned(b, job.Tables.Triangles, job.TriangleBlocksSlot, job.TriangleOwner, t, job.TriangleHandles)) {
             FaceTriangleError(b, job);
             continue;
         }
-        const uint3 triangle = uint3(BindlessBuffer(packed_uint3, b.Buffer, job.TrianglesSlot)[HandleAddress<MeshElementBlockSize>(b, job.Tables.Triangles, t)]);
+        const uint3 triangle = uint3(BindlessBuffer(packed_uint3, b, job.TrianglesSlot)[HandleAddress<MeshElementBlockSize>(b, job.Tables.Triangles, t)]);
         if (any(triangle < corners.x) || any(triangle >= corners.y)) { FaceTriangleError(b, job); continue; }
         MarkWork(b, job.Triangles, t);
     }

@@ -21,7 +21,7 @@ kernel void PosePrepassKernel(
     const uint vertex_id = tile.y*256u+local_id;
     float3 lo=AabbEmptyMin, hi=AabbEmptyMax;
     if (BoundsVertexLive(bindless,entry,tile.y,local_id)) {
-        const uint i=BindlessBuffer(MeshElementBlock,bindless.Buffer,entry.VertexBlocksSlot)[tile.y].Local*MeshElementBlockSize+local_id;
+        const uint i=BindlessBuffer(MeshElementBlock,bindless,entry.VertexBlocksSlot)[tile.y].Local*MeshElementBlockSize+local_id;
         float3 pos = float3(scene.Vertices(draw.VertexSlot)[vertex_id].Position);
         float3 normal = float3(0);
         float3 morph_normal_delta = float3(0);
@@ -29,17 +29,17 @@ kernel void PosePrepassKernel(
         pos = ApplyArmatureDeform(scene, draw, pos, i, normal);
         if (draw.PositionNamespace != InvalidOffset) {
             const uint at=PoseAttributeIndex(bindless,view.PosedPositionNodesSlot,draw.PositionNamespace,vertex_id);
-            BindlessBufferMutable(packed_float3,bindless.Buffer,view.PosedPositionSlot)[at]=packed_float3(pos);
+            BindlessBufferMutable(packed_float3,bindless,view.PosedPositionSlot)[at]=packed_float3(pos);
         }
         if (draw.MorphShadingAuthored != 0u) {
             const uint at=PoseAttributeIndex(bindless,view.PosedMorphNormalNodesSlot,draw.MorphNormalNamespace,vertex_id);
-            BindlessBufferMutable(packed_float3,bindless.Buffer,view.PosedMorphNormalDeltaSlot)[at]=packed_float3(morph_normal_delta);
+            BindlessBufferMutable(packed_float3,bindless,view.PosedMorphNormalDeltaSlot)[at]=packed_float3(morph_normal_delta);
         }
         lo=pos; hi=pos;
     }
     FoldSharedAabb(shared_min,shared_max,BoundsFoldLanes,local_id,lo,hi);
     if (local_id == 0u) {
         const uint destination=VertexBoundsIndex(bindless,pc,entry,0u,tile.y);
-        BindlessBufferMutable(AABB,bindless.Buffer,pc.ValuesSlot)[destination]={packed_float3(shared_min[0]),packed_float3(shared_max[0])};
+        BindlessBufferMutable(AABB,bindless,pc.ValuesSlot)[destination]={packed_float3(shared_min[0]),packed_float3(shared_max[0])};
     }
 }

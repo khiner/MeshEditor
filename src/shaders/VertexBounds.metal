@@ -7,22 +7,22 @@
 inline uint VertexBoundsFind(device const BindlessSet &b, uint nodes_slot, uint members_slot, uint root, uint record) {
     uint id=root;
     if (id==InvalidOffset) return id;
-    device const VertexBoundsMapNode *nodes=BindlessBuffer(VertexBoundsMapNode,b.Buffer,nodes_slot);
+    device const VertexBoundsMapNode *nodes=BindlessBuffer(VertexBoundsMapNode,b,nodes_slot);
     for (uint depth=3u; depth--;) {
         const uint child=nodes[id].Children[(record>>(5u+depth*7u))&127u];
         if (!child) return InvalidOffset;
         id=child-1u;
     }
-    const uint members=BindlessBuffer(uint,b.Buffer,members_slot)[id];
+    const uint members=BindlessBuffer(uint,b,members_slot)[id];
     return members & (1u<<(record%32u)) ? id*32u+record%32u : InvalidOffset;
 }
 inline uint VertexBoundsIndex(device const BindlessSet &b, constant BoundsReducePushConstants &pc, BoundsEntry entry, uint level, uint key) {
     return VertexBoundsFind(b,pc.NodesSlot,pc.MembersSlot,entry.BoundsNamespace,VertexBoundsKey(level,key));
 }
 inline bool BoundsVertexLive(device const BindlessSet &b, BoundsEntry entry, uint block, uint lane) {
-    const MeshElementBlock membership=BindlessBuffer(MeshElementBlock,b.Buffer,entry.VertexBlocksSlot)[block];
+    const MeshElementBlock membership=BindlessBuffer(MeshElementBlock,b,entry.VertexBlocksSlot)[block];
     return membership.Owner == entry.VertexOwner && SlotLive(membership, lane);
 }
 inline uint2 VertexBoundsTile(device const BindlessSet &b, constant BoundsReducePushConstants &pc, uint group) {
-    return uint2(BindlessBuffer(packed_uint2,b.Buffer,pc.TileMapSlot)[pc.FirstTile+group]);
+    return uint2(BindlessBuffer(packed_uint2,b,pc.TileMapSlot)[pc.FirstTile+group]);
 }

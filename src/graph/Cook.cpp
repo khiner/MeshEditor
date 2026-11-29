@@ -1676,7 +1676,7 @@ Outcome Run(state::Registry &r, const InstanceOnPoints &p, uint32_t id, const Ma
 // A record's masks are the entries of the blocks it owns, which hold one node's selection at a time.
 struct MaskArenas {
     explicit MaskArenas(mtl::BufferContext &buffers)
-        : Domains{BufferArena<SelectionBlock>{buffers, SlotType::Buffer, mtl::BufferLifetime::Workspace}, BufferArena<SelectionBlock>{buffers, SlotType::Buffer, mtl::BufferLifetime::Workspace}, BufferArena<SelectionBlock>{buffers, SlotType::Buffer, mtl::BufferLifetime::Workspace}} {}
+        : Domains{BufferArena<SelectionBlock>{buffers, mtl::BufferLifetime::Workspace}, BufferArena<SelectionBlock>{buffers, mtl::BufferLifetime::Workspace}, BufferArena<SelectionBlock>{buffers, mtl::BufferLifetime::Workspace}} {}
     std::array<BufferArena<SelectionBlock>, 3> Domains;
 };
 // The record's masks, whose mirrors cover the blocks it owns.
@@ -2757,7 +2757,7 @@ ImageValue StoreImage(state::Registry &r, CookRound &round, const ImageHolder &h
     auto offset = round.TexelPages.empty() ? 0u : (round.TexelPages.back().UsedSize / sizeof(float) + PageAlignment - 1u) / PageAlignment * PageAlignment;
     if (round.TexelPages.empty() || offset + words > capacity(round.TexelPages.back())) {
         const auto page_words = std::max({words, FirstPageWords, round.TexelPages.empty() ? 0u : 2u * capacity(round.TexelPages.back())});
-        round.TexelPages.emplace_back(round.Buffers, page_words * sizeof(float), SlotType::Buffer, mtl::BufferLifetime::Workspace);
+        round.TexelPages.emplace_back(round.Buffers, page_words * sizeof(float), mtl::BufferLifetime::Workspace);
         offset = 0u;
     }
     auto &page = round.TexelPages.back();

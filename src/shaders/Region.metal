@@ -92,7 +92,7 @@ inline bool CrossingBefore(RegionCrossing a, RegionCrossing c, float tolerance) 
 }
 
 inline float3 RecordPosition(device const BindlessSet &b, constant RegionSegmentsJob &pc, ConnectivityView view, uint corner) {
-    const float3 p = float3(BindlessBuffer(Vertex, b.VertexBuffer, pc.VertexSlot)[view.VertexAddress(view.VertexOf(corner))].Position);
+    const float3 p = float3(BindlessBuffer(Vertex, b, pc.VertexSlot)[view.VertexAddress(view.VertexOf(corner))].Position);
     return pc.Rotation.Unpack() * p + float3(pc.Translation);
 }
 inline float2 PlaneCoordinates(constant RegionSegmentsJob &pc, float3 d) { return float2(dot(d, float3(pc.U)), dot(d, float3(pc.V))); }
@@ -104,14 +104,14 @@ inline bool Selected(device const BindlessSet &b, constant RegionSegmentsJob &pc
     if (!pc.Cusps) return true;
     const uint face = view.HalfedgeFace(h);
     const float3 normal = float3(pc.Normal);
-    device const packed_float3 *normals = BindlessBuffer(packed_float3, b.Buffer, pc.FaceNormalSlot);
+    device const packed_float3 *normals = BindlessBuffer(packed_float3, b, pc.FaceNormalSlot);
     if (dot(pc.Rotation.Unpack() * float3(normals[view.FaceAddress(face)]), normal) < 0.f) return false;
     const uint opposite = view.Opposite(h);
     if (opposite == InvalidOffset) return true;
     const uint other = view.HalfedgeFace(opposite);
     return other == InvalidOffset || dot(pc.Rotation.Unpack() * float3(normals[view.FaceAddress(other)]), normal) < 0.f;
 }
-inline device uint *Aliases(device const BindlessSet &b, constant RegionSegmentsJob &pc) { return BindlessBufferMutable(uint, b.Buffer, pc.Aliases.Slot) + pc.Aliases.Offset; }
+inline device uint *Aliases(device const BindlessSet &b, constant RegionSegmentsJob &pc) { return BindlessBufferMutable(uint, b, pc.Aliases.Slot) + pc.Aliases.Offset; }
 inline uint Resolve(device const uint *aliases, uint v) {
     for (uint n = 0u; n < 64u && aliases[v] != v; ++n) v = aliases[v];
     return v;
@@ -148,15 +148,15 @@ kernel void RegionSegmentAlias(JOB_TABLE_ARGS(RegionSegmentsJob)) {
 kernel void RegionSegmentCount(JOB_TABLE_ARGS(RegionSegmentsJob)) {
     JOB_THREAD(pc, f);
     if (f > pc.FaceCount) return;
-    device uint *counts = BindlessBufferMutable(uint, b.Buffer, pc.Counts.Slot) + pc.Counts.Offset;
+    device uint *counts = BindlessBufferMutable(uint, b, pc.Counts.Slot) + pc.Counts.Offset;
     if (f == pc.FaceCount) {
         counts[f] = 0u;
         return;
     }
     const ConnectivityView view{b, pc.Connectivity};
-    device packed_float2 *positions = reinterpret_cast<device packed_float2 *>(BindlessBufferMutable(uint, b.Buffer, pc.Positions.Slot) + pc.Positions.Offset);
-    device atomic_uint *bounds = AtomicWord(BindlessBufferMutable(uint, b.Buffer, pc.Bounds.Slot) + pc.Bounds.Offset) + 4u * pc.Operand;
-    device atomic_uint *deviation = AtomicWord(BindlessBufferMutable(uint, b.Buffer, pc.Deviation.Slot) + pc.Deviation.Offset);
+    device packed_float2 *positions = reinterpret_cast<device packed_float2 *>(BindlessBufferMutable(uint, b, pc.Positions.Slot) + pc.Positions.Offset);
+    device atomic_uint *bounds = AtomicWord(BindlessBufferMutable(uint, b, pc.Bounds.Slot) + pc.Bounds.Offset) + 4u * pc.Operand;
+    device atomic_uint *deviation = AtomicWord(BindlessBufferMutable(uint, b, pc.Deviation.Slot) + pc.Deviation.Offset);
     uint count = 0u;
     ForEachFaceSegment(b, pc, view, f, [&](uint h, uint2 ends) {
         ++count;
@@ -177,10 +177,10 @@ kernel void RegionSegmentCount(JOB_TABLE_ARGS(RegionSegmentsJob)) {
 kernel void RegionSegmentEmit(JOB_TABLE_ARGS(RegionSegmentsJob)) {
     JOB_THREAD(pc, f);
     if (f >= pc.FaceCount) return;
-    device const uint *counts = BindlessBuffer(uint, b.Buffer, pc.Counts.Slot) + pc.Counts.Offset;
+    device const uint *counts = BindlessBuffer(uint, b, pc.Counts.Slot) + pc.Counts.Offset;
     if (counts[f] == counts[f + 1u]) return;
     const ConnectivityView view{b, pc.Connectivity};
-    device RegionSegment *segments = reinterpret_cast<device RegionSegment *>(BindlessBufferMutable(uint, b.Buffer, pc.Segments.Slot) + pc.Segments.Offset);
+    device RegionSegment *segments = reinterpret_cast<device RegionSegment *>(BindlessBufferMutable(uint, b, pc.Segments.Slot) + pc.Segments.Offset);
     uint slot = pc.SegmentBase + counts[f];
     ForEachFaceSegment(b, pc, view, f, [&](uint, uint2 ends) {
         RegionSegment segment;

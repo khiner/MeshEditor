@@ -281,26 +281,26 @@ bool MaskAny(const BufferArena<uint32_t> &masks, const auto &arena, ElementSetRe
 } // namespace
 
 RenderArenas::RenderArenas(mtl::BufferContext &ctx)
-    : ExtrasFaces{ctx, SlotType::IndexBuffer},
-      ExtrasEdges{ctx, SlotType::IndexBuffer},
-      Meshlets{ctx, SlotType::Buffer},
-      MeshletSpatialNodes{ctx, SlotType::Buffer},
-      MeshletLodLeaves{ctx, SlotType::Buffer},
-      PositionDirty{ctx, SlotType::Buffer},
-      MeshletTriangleIds{ctx, SlotType::Buffer},
-      MeshletVertexCorners{ctx, SlotType::Buffer},
-      MeshletLocalTriangles{ctx, SlotType::Buffer},
-      ClusterGroups{ctx, SlotType::Buffer},
-      GroupLinks{ctx, SlotType::Buffer},
-      DirtyGroups{ctx, SlotType::Buffer},
-      GroupClusterIds{ctx, SlotType::Buffer},
-      LodNodes{ctx, SlotType::Buffer},
-      LodParents{ctx, SlotType::Buffer},
-      LodMembers{ctx, SlotType::Buffer},
-      Primitives{ctx, SlotType::Buffer},
-      PrimitiveRoutes{ctx, SlotType::Buffer},
-      MeshRecords{ctx, SlotType::Buffer},
-      ElementMeshlets{{{ctx, SlotType::Buffer, InvalidOffset}, {ctx, SlotType::Buffer, InvalidOffset}, {ctx, SlotType::Buffer, InvalidOffset}}} {}
+    : ExtrasFaces{ctx},
+      ExtrasEdges{ctx},
+      Meshlets{ctx},
+      MeshletSpatialNodes{ctx},
+      MeshletLodLeaves{ctx},
+      PositionDirty{ctx},
+      MeshletTriangleIds{ctx},
+      MeshletVertexCorners{ctx},
+      MeshletLocalTriangles{ctx},
+      ClusterGroups{ctx},
+      GroupLinks{ctx},
+      DirtyGroups{ctx},
+      GroupClusterIds{ctx},
+      LodNodes{ctx},
+      LodParents{ctx},
+      LodMembers{ctx},
+      Primitives{ctx},
+      PrimitiveRoutes{ctx},
+      MeshRecords{ctx},
+      ElementMeshlets{{{ctx, InvalidOffset}, {ctx, InvalidOffset}, {ctx, InvalidOffset}}} {}
 
 void RenderArenas::SyncMirrors() {
     MeshletSpatialNodes.Mirror({0, Meshlets.Capacity()});
@@ -359,51 +359,51 @@ MeshletPayloadSlots RenderArenas::PayloadSlots() const {
 }
 
 AttributeArenas::AttributeArenas(mtl::BufferContext &ctx)
-    : Floats{ctx, SlotType::Buffer}, Vec2s{ctx, SlotType::Buffer}, Vec3s{ctx, SlotType::Buffer}, Vec4s{ctx, SlotType::Buffer}, Ints{ctx, SlotType::Buffer}, Bools{ctx, SlotType::Buffer} {}
+    : Floats{ctx}, Vec2s{ctx}, Vec3s{ctx}, Vec4s{ctx}, Ints{ctx}, Bools{ctx} {}
 
 MeshArenas::MeshArenas(mtl::BufferContext &ctx)
-    : Vertices{ctx, SlotType::VertexBuffer},
-      FaceTriangles{ctx, SlotType::ObjectIdBuffer},
-      FaceSharpness{ctx, SlotType::Buffer},
-      FaceCorners{ctx, SlotType::IndexBuffer},
-      Triangles{ctx, SlotType::Buffer},
-      OutgoingHalfedges{ctx, SlotType::Buffer},
-      VertexCorners{ctx, SlotType::Buffer},
+    : Vertices{ctx},
+      FaceTriangles{ctx},
+      FaceSharpness{ctx},
+      FaceCorners{ctx},
+      Triangles{ctx},
+      OutgoingHalfedges{ctx},
+      VertexCorners{ctx},
       VertexFans{ctx},
-      OppositeHalfedges{ctx, SlotType::Buffer},
-      HalfedgeEdges{ctx, SlotType::Buffer},
-      HalfedgeFaces{ctx, SlotType::Buffer},
-      FaceRanges{ctx, SlotType::Buffer},
-      EdgeHalfedges{ctx, SlotType::Buffer},
-      VertexSelection{ctx, SlotType::Buffer},
-      EdgeSelection{ctx, SlotType::Buffer},
-      FaceSelection{ctx, SlotType::Buffer},
-      VertexHidden{ctx, SlotType::Buffer},
-      EdgeHidden{ctx, SlotType::Buffer},
-      FaceHidden{ctx, SlotType::Buffer},
-      VertexAggregates{ctx, SlotType::Buffer}, EdgeAggregates{ctx, SlotType::Buffer}, FaceAggregates{ctx, SlotType::Buffer},
+      OppositeHalfedges{ctx},
+      HalfedgeEdges{ctx},
+      HalfedgeFaces{ctx},
+      FaceRanges{ctx},
+      EdgeHalfedges{ctx},
+      VertexSelection{ctx},
+      EdgeSelection{ctx},
+      FaceSelection{ctx},
+      VertexHidden{ctx},
+      EdgeHidden{ctx},
+      FaceHidden{ctx},
+      VertexAggregates{ctx}, EdgeAggregates{ctx}, FaceAggregates{ctx},
       SelectionTree{ctx},
       Query{ctx},
-      SelectionSummary{ctx, SlotType::Buffer},
-      EdgeSharpness{ctx, SlotType::Buffer},
-      CustomNormals{ctx, SlotType::Buffer},
-      PointNormals{ctx, SlotType::Buffer},
-      CornerTangents{ctx, SlotType::CornerTangentBuffer},
-      CornerColors{ctx, SlotType::CornerColorBuffer, vec4{1.f}},
-      VertexColors{ctx, SlotType::CornerColorBuffer, vec4{1.f}},
-      CornerUvs{{{ctx, SlotType::CornerUvBuffer}, {ctx, SlotType::CornerUvBuffer}, {ctx, SlotType::CornerUvBuffer}, {ctx, SlotType::CornerUvBuffer}}},
-      FacePrimitives{ctx, SlotType::ElementPrimitiveBuffer},
-      VertexPrimitives{ctx, SlotType::ElementPrimitiveBuffer},
-      PrimitiveMaterials{ctx, SlotType::PrimitiveMaterialBuffer},
-      Skin{ctx, SlotType::BoneDeformBuffer},
-      Morph{ctx, SlotType::MorphTargetBuffer},
-      TetPositions{ctx, SlotType::Buffer},
-      TetEdgeIndices{ctx, SlotType::Buffer},
-      SoundVertices{ctx, SlotType::Buffer},
-      CornerSectors{ctx, SlotType::Buffer, InvalidOffset},
-      NormalSectors{ctx, SlotType::Buffer},
-      BaseVertexNormals{ctx, SlotType::Buffer},
-      BaseFaceNormals{ctx, SlotType::Buffer},
+      SelectionSummary{ctx},
+      EdgeSharpness{ctx},
+      CustomNormals{ctx},
+      PointNormals{ctx},
+      CornerTangents{ctx},
+      CornerColors{ctx, vec4{1.f}},
+      VertexColors{ctx, vec4{1.f}},
+      CornerUvs{{{ctx}, {ctx}, {ctx}, {ctx}}},
+      FacePrimitives{ctx},
+      VertexPrimitives{ctx},
+      PrimitiveMaterials{ctx},
+      Skin{ctx},
+      Morph{ctx},
+      TetPositions{ctx},
+      TetEdgeIndices{ctx},
+      SoundVertices{ctx},
+      CornerSectors{ctx, InvalidOffset},
+      NormalSectors{ctx},
+      BaseVertexNormals{ctx},
+      BaseFaceNormals{ctx},
       Named{ctx},
       Render{ctx} {}
 
@@ -510,7 +510,7 @@ MeshStore::MeshStore(mtl::BufferContext &ctx)
           .BaseVertexNormal = Buffers.BaseVertexNormals.Buffer.Slot,
           .BaseFaceNormal = Buffers.BaseFaceNormals.Buffer.Slot,
       },
-      BlockLists{ctx, SlotType::Buffer} {}
+      BlockLists{ctx} {}
 MeshStore::~MeshStore() {
     for (auto &kept : Kept) Release(kept.Pinned);
 }
@@ -2997,7 +2997,6 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
     UpdateSelection(r, chain, updates);
     return outputs | std::views::transform(&Output::Id) | std::ranges::to<std::vector>();
 }
-
 
 void MeshStore::CloneRenderRecords(CloneCopies &copies, std::span<const uint32_t> source_ids, std::span<const uint32_t> clone_ids) {
     auto &render = Buffers.Render;

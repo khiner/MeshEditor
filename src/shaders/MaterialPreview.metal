@@ -35,7 +35,7 @@ kernel void MaterialPreviewDisplay(
         const float4 color = radiance.read(pixel);
         return display.write(float4(color.a > 0.0f ? linearToDisplay(color.rgb / color.a) : float3(0.0f), color.a), pixel);
     }
-    device const float *words = BindlessBuffer(float, b.Buffer, view.PatternWordSlot) + PatternPixelWord(view, pixel);
+    device const float *words = BindlessBuffer(float, b, view.PatternWordSlot) + PatternPixelWord(view, pixel);
     const uint components = view.PatternStride;
     float3 value = components == 1u ? float3(words[0]) : float3(words[0], words[1], components > 2u ? words[2] : 0.0f);
     value = pc.Display == PreviewDisplay::Vector ? value * 0.5f + 0.5f : linearTosRGB(max(value, 0.0f));

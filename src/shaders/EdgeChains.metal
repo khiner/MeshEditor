@@ -69,11 +69,11 @@ kernel void SpaceEvenlyGather(
     constant VertexPositionEditPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
     if (i>=pc.ChainCount) return;
-    auto storage=BindlessBufferMutable(uint,b.Buffer,pc.Parameters.Slot);
+    auto storage=BindlessBufferMutable(uint,b,pc.Parameters.Slot);
     const auto chain=reinterpret_cast<device const EdgeChain *>(storage+pc.Parameters.Offset)[i];
     const uint n=chain.Count,segments=n-uint(!chain.Closed);
     const auto handles=storage+chain.InputOffset;
-    const auto vertices=BindlessBuffer(Vertex,b.VertexBuffer,pc.VertexSlot);
+    const auto vertices=BindlessBuffer(Vertex,b,pc.VertexSlot);
     const auto position=[&](uint k) { return float3(vertices[HandleAddress<MeshElementBlockSize>(b,pc.Connectivity.Tables.Vertices,handles[k])].Position); };
     auto knots=reinterpret_cast<device float *>(storage+chain.WorkOffset);
     auto upper=knots+n+1u;
@@ -89,7 +89,7 @@ kernel void SpaceEvenlyGather(
     const bool valid=distinct && isfinite(total);
     const bool cubic=valid && (pc.Flags & PositionEditCurveCubic);
     if (cubic) SolveEdgeCurve(n,chain.Closed,knots,upper,solution,position);
-    auto output=reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b.Buffer,pc.Positions.Slot)+pc.Positions.Offset);
+    auto output=reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b,pc.Positions.Slot)+pc.Positions.Offset);
     uint segment=0u;
     const uint first=chain.Closed ? 0u : 1u,end=chain.Closed ? n : n-1u;
     for (uint k=first;k<end;++k) {
@@ -114,7 +114,7 @@ kernel void RelaxEdgeLoopsGather(
     constant VertexPositionEditPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
     if (i>=pc.ChainCount) return;
-    auto storage=BindlessBufferMutable(uint,b.Buffer,pc.Parameters.Slot);
+    auto storage=BindlessBufferMutable(uint,b,pc.Parameters.Slot);
     const auto chain=reinterpret_cast<device const EdgeChain *>(storage+pc.Parameters.Offset)[i];
     const uint n=chain.Count,first=chain.Closed ? 0u : 1u,end=chain.Closed ? n : n-1u;
     auto state=reinterpret_cast<device packed_float3 *>(storage+chain.WorkOffset);
@@ -122,9 +122,9 @@ kernel void RelaxEdgeLoopsGather(
     auto targets=knots+n+1u;
     auto upper=targets+n;
     auto solution=reinterpret_cast<device packed_float4 *>(upper+n);
-    const auto vertices=BindlessBuffer(Vertex,b.VertexBuffer,pc.VertexSlot);
+    const auto vertices=BindlessBuffer(Vertex,b,pc.VertexSlot);
     for (uint k=0u;k<n;++k) state[k]=vertices[HandleAddress<MeshElementBlockSize>(b,pc.Connectivity.Tables.Vertices,storage[chain.InputOffset+k])].Position;
-    auto output=reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b.Buffer,pc.Positions.Slot)+pc.Positions.Offset)+chain.OutputOffset;
+    auto output=reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b,pc.Positions.Slot)+pc.Positions.Offset)+chain.OutputOffset;
     for (uint k=first;k<end;++k) output[k-first]=state[k];
     uint cursor=chain.PhaseOffset;
     for (uint phase=0u;phase<2u;++phase) {
@@ -169,11 +169,11 @@ kernel void CurveBetweenSelected(
     constant VertexPositionEditPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
     if (i>=pc.ChainCount) return;
-    auto storage=BindlessBufferMutable(uint,b.Buffer,pc.Parameters.Slot);
+    auto storage=BindlessBufferMutable(uint,b,pc.Parameters.Slot);
     const auto chain=reinterpret_cast<device const EdgeChain *>(storage+pc.Parameters.Offset)[i];
     const uint n=chain.Count,segments=n-uint(!chain.Closed);
     const auto inputs=storage+chain.InputOffset;
-    auto positions=reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b.Buffer,pc.Positions.Slot)+pc.Positions.Offset);
+    auto positions=reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b,pc.Positions.Slot)+pc.Positions.Offset);
     const auto position=[&](uint k) { return float3(positions[inputs[k]]); };
     auto distances=reinterpret_cast<device float *>(storage+chain.WorkOffset);
     auto knots=distances+n+1u,upper=knots+n+1u;
@@ -192,8 +192,8 @@ kernel void CurveBetweenSelected(
     const auto anchor_position=[&](uint k) { return position(anchors[k]); };
     const bool cubic=pc.Flags & PositionEditCurveCubic;
     if (cubic) SolveEdgeCurve(count,chain.Closed,knots,upper,solution,anchor_position);
-    const auto handles=BindlessBuffer(uint,b.Buffer,pc.Handles.Slot)+pc.Handles.Offset;
-    const auto normals=BindlessBuffer(packed_float3,b.Buffer,pc.VertexNormalSlot);
+    const auto handles=BindlessBuffer(uint,b,pc.Handles.Slot)+pc.Handles.Offset;
+    const auto normals=BindlessBuffer(packed_float3,b,pc.VertexNormalSlot);
     uint segment=0u;
     const uint knot_segments=count-uint(!chain.Closed);
     for (uint k=0u;k<point_count;++k) {

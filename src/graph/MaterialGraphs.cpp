@@ -239,7 +239,7 @@ bool WritePatterns(state::Registry &r) {
         set_slots({reinterpret_cast<MaterialPattern *>(words.data()), count}, patterns.Records->Slot);
         if (std::ranges::equal(std::as_bytes(std::span{words}), patterns.Records->Contents().first(patterns.Records->UsedSize))) return false;
     }
-    patterns.Records = std::make_unique<mtl::Buffer>(buffers.Ctx, std::as_bytes(std::span{words}), SlotType::Buffer);
+    patterns.Records = std::make_unique<mtl::Buffer>(buffers.Ctx, std::as_bytes(std::span{words}));
     set_slots(patterns.Records->GetMutableSpan<MaterialPattern>({0u, count}), patterns.Records->Slot);
     return true;
 }
@@ -421,7 +421,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size) {
     const auto bake_input = [&](uint16_t socket, const OpGraph &graph, state::Entity mesh, auto &&record) {
         const auto components = mx::Words(SurfaceInputType(socket));
         const auto stride = ops::TexelStride(components);
-        const mtl::Buffer output{buffers.Ctx, uint64_t(size) * size * stride * sizeof(float), SlotType::Buffer, mtl::BufferLifetime::Workspace};
+        const mtl::Buffer output{buffers.Ctx, uint64_t(size) * size * stride * sizeof(float), mtl::BufferLifetime::Workspace};
         const auto images = graph.Images | std::views::transform([&](const OpImage &image) { return DocumentImage(r, image.Texture).Texture; }) | std::ranges::to<std::vector>();
         mtl::ComputeChain chain{meshes.BufferContext()};
         record(chain, images, output.Slot);
@@ -639,7 +639,7 @@ std::optional<ImageTextures> MaterialPreviewOf(state::Registry &r, state::Entity
         std::vector<uint32_t> words;
         AppendTables(r, r.Resources.get<const MeshStore>(), words, pattern, graph.Images | std::views::transform(&OpImage::Texture) | std::ranges::to<std::vector>(), compiled.Program->Attributes, {});
         if (!words.empty()) {
-            tables.emplace(buffers.Ctx, std::as_bytes(std::span{words}), SlotType::Buffer, mtl::BufferLifetime::Workspace);
+            tables.emplace(buffers.Ctx, std::as_bytes(std::span{words}), mtl::BufferLifetime::Workspace);
             pattern.Program.Images.Slot = tables->Slot;
             if (!compiled.Program->Attributes.empty()) pattern.Program.Attributes.Slot = tables->Slot;
         }

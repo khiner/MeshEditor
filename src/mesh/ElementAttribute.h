@@ -26,7 +26,7 @@ template<typename Block> void FillRange(BufferArena<Block> &arena, Range range, 
 template<typename T>
 struct ElementAttribute {
     using Block = std::array<T, MeshElementBlockSize>;
-    ElementAttribute(mtl::BufferContext &ctx, SlotType type, T absent = T{}) : Absent{absent}, Values(ctx, type) {}
+    ElementAttribute(mtl::BufferContext &ctx, T absent = T{}) : Absent{absent}, Values(ctx) {}
 
     // The range's binding, which kernels index by handle, or no slot for an empty range.
     SlotOffset Ref(Range range) const { return range.Count ? SlotOffset{Values.Buffer.Slot, range.Offset * MeshElementBlockSize} : SlotOffset{}; }

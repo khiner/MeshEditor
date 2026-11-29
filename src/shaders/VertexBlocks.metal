@@ -25,11 +25,11 @@ inline bool VertexBlockVisible(
     const thread Scene &scene, constant VertexBlockPushConstants &pc, uint block, Transform world, float margin, float depth_pull
 ) {
     AABB bounds;
-    if (pc.LeafSlot != InvalidSlot) bounds = BindlessBuffer(SelectionAggregate, scene.B.Buffer, pc.LeafSlot)[block].Bounds;
+    if (pc.LeafSlot != InvalidSlot) bounds = BindlessBuffer(SelectionAggregate, scene.B, pc.LeafSlot)[block].Bounds;
     else {
         const uint at = VertexBoundsFind(scene.B, pc.BoundsNodesSlot, pc.BoundsMembersSlot, pc.BoundsNamespace, VertexBoundsKey(0u, block));
         if (at == InvalidOffset) return true;
-        bounds = BindlessBuffer(AABB, scene.B.Buffer, pc.BoundsValuesSlot)[at];
+        bounds = BindlessBuffer(AABB, scene.B, pc.BoundsValuesSlot)[at];
     }
     if (scene.View.IsTransforming != 0u && scene.View.InteractionMode != InteractionMode::Edit) return true;
     const OrientedBounds box = TransformBounds(bounds, world);
@@ -45,7 +45,7 @@ inline bool VertexBlockVisible(
 inline VertexBlockLane ResolveVertexBlockLane(
     const thread Scene &scene, constant VertexBlockPushConstants &pc, uint group, uint lane, float margin = 0.0f, float depth_pull = 0.0f
 ) {
-    const uint block = BindlessBuffer(uint, scene.B.Buffer, pc.Blocks.Slot)[pc.Blocks.Offset + group / VertexBlockGroups];
+    const uint block = BindlessBuffer(uint, scene.B, pc.Blocks.Slot)[pc.Blocks.Offset + group / VertexBlockGroups];
     const InstanceRecord instance = scene.InstanceRecords(scene.View.InstanceRecordSlot)[pc.Instance];
     const MeshRecord mesh = scene.MeshRecords(scene.View.MeshRecordSlot)[instance.Mesh];
     const DrawData draw = ComposeDraw(mesh, instance, pc.Instance);
@@ -54,7 +54,7 @@ inline VertexBlockLane ResolveVertexBlockLane(
     if (simd_is_first()) visible = (scene.InstanceState(draw) & STATE_HIDDEN) == 0u && VertexBlockVisible(scene, pc, block, MeshletWorld(scene, draw), margin, depth_pull) ? 1u : 0u;
     visible = simd_broadcast_first(visible);
     const uint slot = (group % VertexBlockGroups) * VertexBlockLanes + lane;
-    const MeshElementBlock members = BindlessBuffer(MeshElementBlock, scene.B.Buffer, pc.MembershipSlot)[block];
+    const MeshElementBlock members = BindlessBuffer(MeshElementBlock, scene.B, pc.MembershipSlot)[block];
     const uint handle = members.Local * MeshElementBlockSize + slot;
     const bool present = visible != 0u && SlotLive(members, slot) &&
         !EditElementHidden(scene,draw,Element::Vertex,handle);

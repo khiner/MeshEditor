@@ -15,7 +15,7 @@ kernel void FinalizeElementWorkKernel(
 inline void MarkOwnedMeshlet(device const BindlessSet &b, constant GeometryEditJob &job, device const uint *meshlets, uint topology, uint handle) {
     const auto map=job.ElementMeshlets[topology];
     if (map.Slot == InvalidSlot) return;
-    const uint owner = BindlessBuffer(uint,b.Buffer,map.Slot)[map.Offset+handle];
+    const uint owner = BindlessBuffer(uint,b,map.Slot)[map.Offset+handle];
     if (owner != InvalidOffset) MarkWork(b,job.MeshletAddresses,Resolve<RenderBlockSize>(meshlets,owner));
 }
 
@@ -41,7 +41,7 @@ kernel void GeometryEditKernel(JOB_TABLE_ARGS(GeometryEditJob)) {
     } else {
         const uint f = WorkElement(b, job.Faces, invocation);
         if (f == InvalidOffset) return;
-        device const uint *triangles = BindlessBuffer(uint, b.ObjectIdBuffer, job.FaceTriangleStartSlot);
+        device const uint *triangles = BindlessBuffer(uint, b, job.FaceTriangleStartSlot);
         const ConnectivityView conn{b, job.Connectivity};
         const uint2 loop = conn.FaceHalfedges(f);
         const uint first = triangles[conn.FaceAddress(f)], end = first + loop.y - loop.x - 2u;

@@ -9,16 +9,16 @@ struct CornerClassificationContext {
     CornerClassificationJob Job;
     ConnectivityView Conn;
     uint Vertex;
-    device atomic_uint *State() const { return BindlessBufferMutable(atomic_uint,B.Buffer,Pc.StorageSlot)+Pc.ScratchOffset+Job.State; }
+    device atomic_uint *State() const { return BindlessBufferMutable(atomic_uint,B,Pc.StorageSlot)+Pc.ScratchOffset+Job.State; }
     NormalSectorTraversal Sectors() const {
-        return {Conn, BindlessBuffer(uchar,B.Buffer,Pc.FaceSharpnessSlot), BindlessBuffer(uchar,B.Buffer,Pc.EdgeSharpnessSlot)};
+        return {Conn, BindlessBuffer(uchar,B,Pc.FaceSharpnessSlot), BindlessBuffer(uchar,B,Pc.EdgeSharpnessSlot)};
     }
     bool Flat(uint h) const { return Sectors().Flat(h); }
     bool Sharp(uint h) const { return Sectors().Sharp(h); }
     bool HasRoots() const { return Job.CornerSectors.Slot != InvalidSlot; }
-    uint Root(uint h) const { return HasRoots() ? BindlessBuffer(uint,B.Buffer,Job.CornerSectors.Slot)[Job.CornerSectors.Offset+h] : InvalidOffset; }
+    uint Root(uint h) const { return HasRoots() ? BindlessBuffer(uint,B,Job.CornerSectors.Slot)[Job.CornerSectors.Offset+h] : InvalidOffset; }
     void Write(uint h, uint root) const {
-        if (HasRoots()) BindlessBufferMutable(uint,B.Buffer,Job.CornerSectors.Slot)[Job.CornerSectors.Offset+h] = root;
+        if (HasRoots()) BindlessBufferMutable(uint,B,Job.CornerSectors.Slot)[Job.CornerSectors.Offset+h] = root;
     }
     uint Flags(uint2 fan) const {
         uint flags = 0u;
@@ -38,7 +38,7 @@ struct CornerClassificationContext {
 };
 
 inline CornerClassificationContext ClassificationLane(device const BindlessSet &b, constant CornerClassificationPushConstants &pc, uint group, uint lane) {
-    device const uint *storage = BindlessBuffer(uint,b.Buffer,pc.StorageSlot);
+    device const uint *storage = BindlessBuffer(uint,b,pc.StorageSlot);
     const uint2 tile = reinterpret_cast<device const uint2 *>(storage+pc.TileMapOffset)[pc.FirstTile+group];
     const CornerClassificationJob job = reinterpret_cast<device const CornerClassificationJob *>(storage+pc.JobsOffset)[tile.x];
     uint v;
@@ -46,7 +46,7 @@ inline CornerClassificationContext ClassificationLane(device const BindlessSet &
         const uint i = tile.y*256u+lane;
         v = i < job.VertexCount ? WorkGroupElement(b,job.Vertices,i) : InvalidOffset;
     } else {
-        const MeshElementBlock block = BindlessBuffer(MeshElementBlock,b.Buffer,pc.VertexBlocksSlot)[tile.y];
+        const MeshElementBlock block = BindlessBuffer(MeshElementBlock,b,pc.VertexBlocksSlot)[tile.y];
         v = SlotLive(block, lane) ? block.Local*MeshElementBlockSize+lane : InvalidOffset;
     }
     return {b,pc,job,{b,job.Connectivity},v};

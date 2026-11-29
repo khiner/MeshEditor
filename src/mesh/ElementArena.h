@@ -33,7 +33,7 @@ template<typename T, uint32_t Size = MeshElementBlockSize>
 struct ElementArena {
     static constexpr uint32_t BlockSize = Size, BlockWords = (Size + 31u) / 32u;
 
-    ElementArena(mtl::BufferContext &ctx, SlotType slot_type) : Buffer(ctx, 0, slot_type), Blocks(ctx, SlotType::Buffer), Sets(ctx, SlotType::Buffer), Table(ctx, SlotType::Buffer) {}
+    explicit ElementArena(mtl::BufferContext &ctx) : Buffer(ctx, 0), Blocks(ctx), Sets(ctx), Table(ctx) {}
 
     void Track(store::History &history, const std::string &name, uint64_t page_bytes) {
         Blocks.Track(history, name + ".blocks", page_bytes);

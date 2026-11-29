@@ -4,7 +4,7 @@
 constant float2 DerivedNormalOffset = float2(-1.f, 0.f);
 // A negative polar angle or a record without the layer selects the derived normal.
 inline float2 CustomNormalOffset(device const BindlessSet &b, SlotOffset normals, uint h) {
-    return normals.Slot != InvalidSlot ? float2(BindlessBuffer(packed_float2, b.Buffer, normals.Slot)[normals.Offset + h]) : DerivedNormalOffset;
+    return normals.Slot != InvalidSlot ? float2(BindlessBuffer(packed_float2, b, normals.Slot)[normals.Offset + h]) : DerivedNormalOffset;
 }
 
 struct CornerNormalFrame {

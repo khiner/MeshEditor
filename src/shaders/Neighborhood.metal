@@ -4,7 +4,7 @@
 // Listed element i's record.
 inline NeighborhoodRecord RecordOf(device const BindlessSet &b, constant NeighborhoodPushConstants &pc, uint i) {
     if (pc.Records == InvalidOffset) return {pc.Connectivity.Tables, pc.FacePrimitives};
-    device const uint *scratch = BindlessBuffer(uint, b.Buffer, pc.ScratchSlot);
+    device const uint *scratch = BindlessBuffer(uint, b, pc.ScratchSlot);
     return reinterpret_cast<device const NeighborhoodRecord *>(scratch + pc.RecordTable)[scratch[pc.Records + i]];
 }
 inline ConnectivityRef WithTables(ConnectivityRef at, ElementTables tables) {
@@ -21,7 +21,7 @@ struct GatherContext {
     // The context of listed element i, or of the listing's one record for a pass over no single element.
     GatherContext(device const BindlessSet &b, constant NeighborhoodPushConstants &pc, uint i = 0u)
         : B(b), Pc(pc), Record(RecordOf(b, pc, i)), View{b, WithTables(pc.Connectivity, Record.Tables)} {}
-    device uint *Run(uint offset) const { return BindlessBufferMutable(uint, B.Buffer, Pc.ScratchSlot) + offset; }
+    device uint *Run(uint offset) const { return BindlessBufferMutable(uint, B, Pc.ScratchSlot) + offset; }
     uint Element(uint i) const { return Run(Pc.Elements)[i]; }
 };
 
@@ -70,26 +70,26 @@ kernel void NeighborhoodExtent(JOB_TABLE_ARGS(VertexExtentJob)) {
     JOB_THREAD(job, i);
     const ConnectivityView view{b, job.Connectivity};
     const uint v = BlockHandle(i, b, job.Blocks);
-    const float3 p = v == InvalidOffset ? float3(0.f) : abs(float3(BindlessBuffer(Vertex, b.VertexBuffer, job.VertexSlot)[view.VertexAddress(v)].Position));
+    const float3 p = v == InvalidOffset ? float3(0.f) : abs(float3(BindlessBuffer(Vertex, b, job.VertexSlot)[view.VertexAddress(v)].Position));
     const float largest = simd_max(max(0.f, max(p.x, max(p.y, p.z))));
-    if (simd_is_first()) atomic_fetch_max_explicit(reinterpret_cast<device atomic_uint *>(BindlessBufferMutable(uint, b.Buffer, job.Extent.Slot) + job.Extent.Offset), as_type<uint>(largest), memory_order_relaxed);
+    if (simd_is_first()) atomic_fetch_max_explicit(reinterpret_cast<device atomic_uint *>(BindlessBufferMutable(uint, b, job.Extent.Slot) + job.Extent.Offset), as_type<uint>(largest), memory_order_relaxed);
 }
 
 kernel void NeighborhoodFacePrimitives(uint i [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant NeighborhoodPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
     if (i >= pc.ElementCount) return;
     const GatherContext ctx{b, pc, i};
-    ctx.Run(pc.Items)[i] = BindlessBuffer(uint, b.ElementPrimitiveBuffer, ctx.Record.FacePrimitives.Slot)[ctx.Record.FacePrimitives.Offset + ctx.Element(i)];
+    ctx.Run(pc.Items)[i] = BindlessBuffer(uint, b, ctx.Record.FacePrimitives.Slot)[ctx.Record.FacePrimitives.Offset + ctx.Element(i)];
 }
 kernel void NeighborhoodVertexNormals(uint i [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant NeighborhoodPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
     if (i >= pc.ElementCount) return;
     const GatherContext ctx{b, pc, i};
-    device const packed_float3 *normals = BindlessBuffer(packed_float3, b.Buffer, pc.VertexNormalSlot);
+    device const packed_float3 *normals = BindlessBuffer(packed_float3, b, pc.VertexNormalSlot);
     reinterpret_cast<device packed_float3 *>(ctx.Run(pc.Positions))[i] = normals[ctx.View.VertexAddress(ctx.Element(i))];
 }
 kernel void NeighborhoodFaceNormals(uint i [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant NeighborhoodPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
     if (i >= pc.ElementCount) return;
     const GatherContext ctx{b, pc, i};
-    device const packed_float3 *normals = BindlessBuffer(packed_float3, b.Buffer, pc.FaceNormalSlot);
+    device const packed_float3 *normals = BindlessBuffer(packed_float3, b, pc.FaceNormalSlot);
     reinterpret_cast<device packed_float3 *>(ctx.Run(pc.Positions))[i] = normals[ctx.View.FaceAddress(ctx.Element(i))];
 }
 // Each listed edge's ends, from its first halfedge's origin to its vertex.
@@ -145,15 +145,15 @@ kernel void NeighborhoodVertexCornerFill(uint i [[thread_position_in_grid]], dev
 kernel void NeighborhoodPositions(uint i [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant NeighborhoodPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
     if (i >= pc.ElementCount) return;
     const GatherContext ctx{b, pc, i};
-    device const Vertex *vertices = BindlessBuffer(Vertex, b.VertexBuffer, pc.VertexSlot);
+    device const Vertex *vertices = BindlessBuffer(Vertex, b, pc.VertexSlot);
     reinterpret_cast<device packed_float3 *>(ctx.Run(pc.Positions))[i] = vertices[ctx.View.VertexAddress(ctx.Element(i))].Position;
 }
 
 // The nearest live vertex to each query point among its candidate blocks, the lowest handle on ties, reduced in one threadgroup per point.
 kernel void NeighborhoodNearest(uint point [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant NeighborhoodPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
     const GatherContext ctx{b, pc};
-    device const Vertex *vertices = BindlessBuffer(Vertex, b.VertexBuffer, pc.VertexSlot);
-    device const MeshElementBlock *blocks = BindlessBuffer(MeshElementBlock, b.Buffer, pc.VertexBlocksSlot);
+    device const Vertex *vertices = BindlessBuffer(Vertex, b, pc.VertexSlot);
+    device const MeshElementBlock *blocks = BindlessBuffer(MeshElementBlock, b, pc.VertexBlocksSlot);
     const float3 query = float3(reinterpret_cast<device const packed_float3 *>(ctx.Run(pc.Positions))[point]);
     device const uint *first = ctx.Run(pc.Counts) + point;
     float nearest = INFINITY;

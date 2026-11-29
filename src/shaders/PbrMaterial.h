@@ -61,7 +61,7 @@ inline uint PixelPatternWord(constant SceneViewUBO &view, uint topology, uint2 p
 
 // The first word of the inputs a transparent fragment's pattern computed, found in its pixel's fragment list by its triangle's key, or zero for a fragment the list lacks.
 inline uint FragmentPatternWord(device const BindlessSet &b, constant SceneViewUBO &view, uint2 pixel, uint key) {
-    device const uint *words = BindlessBuffer(uint, b.Buffer, view.PatternWordSlot);
+    device const uint *words = BindlessBuffer(uint, b, view.PatternWordSlot);
     for (uint entry = words[view.PatternFragmentHeads + pixel.y * view.PatternWidth + pixel.x]; entry != PatternListEnd; entry = words[view.PatternFragmentEntries + 2u * entry + 1u]) {
         if (words[view.PatternFragmentEntries + 2u * entry] == key) return view.PatternFragmentWords + entry * view.PatternStride;
     }
@@ -124,9 +124,9 @@ struct PbrContext {
     }
 
     // Whether the surface point's pattern computes the input, and its computed value.
-    uint MaterialPatternInputs() const { return BindlessBuffer(MaterialPattern, S.B.Buffer, S.View.PatternSlot)[In.MaterialIndex].Inputs; }
+    uint MaterialPatternInputs() const { return BindlessBuffer(MaterialPattern, S.B, S.View.PatternSlot)[In.MaterialIndex].Inputs; }
     bool Computes(PbrInput input) const { return EnablePatterns && PatternWord != 0u && ((MaterialPatternInputs() >> uint(input)) & 1u) != 0u; }
-    device const float *PatternValue(PbrInput input) const { return BindlessBuffer(float, S.B.Buffer, S.View.PatternWordSlot) + PatternWord + PbrInputWord(MaterialPatternInputs(), input); }
+    device const float *PatternValue(PbrInput input) const { return BindlessBuffer(float, S.B, S.View.PatternWordSlot) + PatternWord + PbrInputWord(MaterialPatternInputs(), input); }
     float Computed(PbrInput input) const { return *PatternValue(input); }
     float3 Computed3(PbrInput input) const {
         device const float *value = PatternValue(input);

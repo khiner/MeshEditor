@@ -1283,7 +1283,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         return max_lights;
     };
     const auto reserve_lighting = [&](std::unique_ptr<mtl::Buffer> &buffer, uint64_t bytes) {
-        if (!buffer) buffer = std::make_unique<mtl::Buffer>(buffers.Ctx, bytes, SlotType::Buffer, mtl::BufferLifetime::Workspace);
+        if (!buffer) buffer = std::make_unique<mtl::Buffer>(buffers.Ctx, bytes, mtl::BufferLifetime::Workspace);
         else buffer->Reserve(bytes);
         return buffer->Slot;
     };

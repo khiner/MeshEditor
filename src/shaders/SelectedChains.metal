@@ -12,7 +12,7 @@ struct ChainContext {
     JobRuns Runs;
 
     ChainContext(device const BindlessSet &b, constant JobTablePushConstants &table, constant SelectedChainsJob &pc)
-        : B(b), Pc(pc), View{b, pc.Connectivity}, Vertices(BindlessBuffer(Vertex, b.VertexBuffer, pc.VertexSlot)), Runs(ScratchOf(b, table)) {}
+        : B(b), Pc(pc), View{b, pc.Connectivity}, Vertices(BindlessBuffer(Vertex, b, pc.VertexSlot)), Runs(ScratchOf(b, table)) {}
     device packed_uint2 *PairRun(uint offset) const { return reinterpret_cast<device packed_uint2 *>(Runs.Run(offset)); }
     uint Handle(uint i) const { return BlockHandle(i, B, Pc.Blocks); }
     float3 Position(uint v) const { return float3(Vertices[View.VertexAddress(v)].Position); }

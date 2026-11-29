@@ -52,9 +52,9 @@
 
 Viewport::Viewport(mtl::BufferContext &buffers, mtl::BindlessSet &slots)
     : Samplers(slots),
-      SceneViewUBO(buffers, GpuBuffers::ViewUboStride() * (GpuBuffers::MaxBlurSteps + 1)),
-      WorkspaceLightsUBO(buffers, sizeof(WorkspaceLights)),
-      MeshletCoarseCount(buffers, sizeof(uint32_t), SlotType::Buffer) {}
+      SceneViewUBO(buffers, GpuBuffers::ViewUboStride() * (GpuBuffers::MaxBlurSteps + 1), mtl::NoSlot{}),
+      WorkspaceLightsUBO(buffers, sizeof(WorkspaceLights), mtl::NoSlot{}),
+      MeshletCoarseCount(buffers, sizeof(uint32_t)) {}
 
 bool Displayed(const state::Registry &r, state::Entity viewport) {
     return r.get<const ViewportPanel>(viewport).Open && r.get<const Viewport>(viewport).Shown;
@@ -441,11 +441,11 @@ void InitEngine(state::Registry &r, state::Registry *shading_owner) {
     r.Resources.emplace<action::Errors>();
     // These engine resources outlive documents.
     const auto &sel_slots = r.Resources.emplace<SelectionSlots>(slots);
-    slots.SetBuffer({SlotType::Buffer, sel_slots.ObjectPickKey}, *buffers.ObjectPickKeys);
-    slots.SetBuffer({SlotType::Buffer, sel_slots.ElementPickKey}, *buffers.ElementPickKey);
-    slots.SetBuffer({SlotType::Buffer, sel_slots.ElementPickId}, *buffers.ElementPickId);
-    slots.SetBuffer({SlotType::Buffer, sel_slots.ObjectPickSeenBits}, *buffers.ObjectPickSeenBitset);
-    slots.SetBuffer({SlotType::Buffer, sel_slots.ObjectBoxBitset}, *buffers.ObjectBoxBitset);
+    slots.SetBuffer(sel_slots.ObjectPickKey, *buffers.ObjectPickKeys);
+    slots.SetBuffer(sel_slots.ElementPickKey, *buffers.ElementPickKey);
+    slots.SetBuffer(sel_slots.ElementPickId, *buffers.ElementPickId);
+    slots.SetBuffer(sel_slots.ObjectPickSeenBits, *buffers.ObjectPickSeenBitset);
+    slots.SetBuffer(sel_slots.ObjectBoxBitset, *buffers.ObjectBoxBitset);
     r.Resources.emplace<GpuSceneState>();
     r.Resources.emplace<FrameState>().ShaderEpoch = gpu.get<const mtl::LibraryCache>().Epoch;
     r.Resources.emplace<ViewportRenderResources>();

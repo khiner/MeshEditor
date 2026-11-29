@@ -28,7 +28,7 @@ fragment float4 WireResolveFragment(
     const Scene scene{bindless, view, theme, workspace};
     const uint2 extent = uint2(scene.View.ViewportSize);
     const uint2 pixel = uint2(in.Position.xy);
-    device const uint *words = BindlessBuffer(uint, bindless.Buffer, pc.CoverageSlot);
+    device const uint *words = BindlessBuffer(uint, bindless, pc.CoverageSlot);
     const uint coverage = words[pixel.y * extent.x + pixel.x];
     if (coverage == 0u) discard_fragment();
     float4 color = float4(0.0f);

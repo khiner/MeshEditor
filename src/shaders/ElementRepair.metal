@@ -15,11 +15,11 @@ kernel void ElementRepairMark(JOB_TABLE_ARGS(ElementRepairJob)) {
     bool live = false;
     if (entry != InvalidOffset) {
         const uint slot = handle % MeshElementBlockSize;
-        live = SlotLive(BindlessBuffer(MeshElementBlock, b.Buffer, job.MembershipSlot[d])[entry], slot);
+        live = SlotLive(BindlessBuffer(MeshElementBlock, b, job.MembershipSlot[d])[entry], slot);
     }
     const bool draws = live && (d == 0u ? view.Incoming(handle).y == 0u : view.HalfedgeFace(view.EdgeHalfedge(handle)) == InvalidOffset);
     uint owner = InvalidOffset;
-    if (job.Owners[d].Slot != InvalidSlot && handle < job.OwnerBound[d]) owner = BindlessBuffer(uint, b.Buffer, job.Owners[d].Slot)[job.Owners[d].Offset + handle];
+    if (job.Owners[d].Slot != InvalidSlot && handle < job.OwnerBound[d]) owner = BindlessBuffer(uint, b, job.Owners[d].Slot)[job.Owners[d].Offset + handle];
     device uint *bits = nullptr;
     if (draws && owner == InvalidOffset) bits = ScratchOf(b, table).Run(job.Added[d]);
     else if (!draws && owner != InvalidOffset) bits = ScratchOf(b, table).Run(job.Removed[d]);

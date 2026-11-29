@@ -17,15 +17,15 @@ inline void WriteObjectSelect(
     const uint bit = id - 1u;
     if (q.BoxResultSlot != InvalidSlot &&
         pixel.x >= q.Box.x && pixel.x <= q.Box.z && pixel.y >= q.Box.y && pixel.y <= q.Box.w) {
-        device atomic_uint *bits = BindlessBufferMutable(atomic_uint, bindless.Buffer, q.BoxResultSlot);
+        device atomic_uint *bits = BindlessBufferMutable(atomic_uint, bindless, q.BoxResultSlot);
         atomic_fetch_or_explicit(&bits[bit >> 5u], 1u << (bit & 31u), memory_order_relaxed);
     }
     if (q.BestKeySlot == InvalidSlot) return;
     const int2 delta = int2(pixel) - int2(q.TargetPx);
     const uint dist_sq = uint(delta.x * delta.x + delta.y * delta.y);
     if (dist_sq > q.RadiusSq) return;
-    device atomic_uint *keys = BindlessBufferMutable(atomic_uint, bindless.Buffer, q.BestKeySlot);
+    device atomic_uint *keys = BindlessBufferMutable(atomic_uint, bindless, q.BestKeySlot);
     atomic_fetch_min_explicit(&keys[bit], PackObjectPickKey(q.EpochInv, dist_sq, depth), memory_order_relaxed);
-    device atomic_uint *seen = BindlessBufferMutable(atomic_uint, bindless.Buffer, q.SeenBitsSlot);
+    device atomic_uint *seen = BindlessBufferMutable(atomic_uint, bindless, q.SeenBitsSlot);
     atomic_fetch_or_explicit(&seen[bit >> 5u], 1u << (bit & 31u), memory_order_relaxed);
 }

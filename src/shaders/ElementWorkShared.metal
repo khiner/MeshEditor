@@ -4,7 +4,7 @@
 
 inline uint WorkElement(device const BindlessSet &bindless, ElementWork work, uint invocation) {
     if (work.Storage.Slot == InvalidSlot) return invocation < work.Count ? invocation : InvalidOffset;
-    device const uint *data = BindlessBuffer(uint, bindless.Buffer, work.Storage.Slot) + work.Storage.Offset;
+    device const uint *data = BindlessBuffer(uint, bindless, work.Storage.Slot) + work.Storage.Offset;
     if (invocation / 256u >= data[2]) return InvalidOffset;
     const uint slot = data[WorkHeaderWords + work.Capacity * WorkBlockWords + invocation / 256u];
     device const uint *block = data + WorkHeaderWords + slot * WorkBlockWords;
@@ -15,7 +15,7 @@ inline uint WorkElement(device const BindlessSet &bindless, ElementWork work, ui
 // Returns true only to the invocation that first inserts the element.
 inline bool InsertWork(device const BindlessSet &bindless, ElementWork work, uint element) {
     if (element >= work.Count || work.Storage.Slot == InvalidSlot) return false;
-    device atomic_uint *data = BindlessBufferMutable(atomic_uint, bindless.Buffer, work.Storage.Slot) + work.Storage.Offset;
+    device atomic_uint *data = BindlessBufferMutable(atomic_uint, bindless, work.Storage.Slot) + work.Storage.Offset;
     const uint key = element / 256u + 1u;
     uint slot = WorkHash(key - 1u, work.Capacity), probe = 0u;
     while (probe < work.Capacity) {
@@ -57,7 +57,7 @@ inline uint SelectLiveElement(device const uint *live, uint block, uint rank) {
 // noinline keeps the topology kernels fast to compile.
 __attribute__((noinline)) uint WorkGroupElement(device const BindlessSet &bindless, ElementWork work, uint ordinal) {
     if (work.Storage.Slot == InvalidSlot) return ordinal < work.Count ? ordinal : InvalidOffset;
-    device const uint *data = BindlessBuffer(uint, bindless.Buffer, work.Storage.Slot) + work.Storage.Offset;
+    device const uint *data = BindlessBuffer(uint, bindless, work.Storage.Slot) + work.Storage.Offset;
     if (ordinal >= data[5]) return InvalidOffset;
     device const uint *prefix = data + WorkHeaderWords + work.Capacity * (WorkBlockWords + 1u);
     device const uint *slots = data + WorkHeaderWords + work.Capacity * WorkBlockWords;
@@ -73,7 +73,7 @@ __attribute__((noinline)) uint WorkGroupElement(device const BindlessSet &bindle
 __attribute__((noinline)) uint WorkRank(device const BindlessSet &bindless, ElementWork work, uint element) {
     if (element >= work.Count) return InvalidOffset;
     if (work.Storage.Slot == InvalidSlot) return element;
-    device const uint *data = BindlessBuffer(uint, bindless.Buffer, work.Storage.Slot) + work.Storage.Offset;
+    device const uint *data = BindlessBuffer(uint, bindless, work.Storage.Slot) + work.Storage.Offset;
     const uint key = element / 256u + 1u;
     uint slot = WorkHash(key - 1u, work.Capacity);
     for (uint probe = 0u; probe < work.Capacity; ++probe, slot = (slot + 1u) & (work.Capacity - 1u)) {
@@ -91,7 +91,7 @@ __attribute__((noinline)) uint WorkRank(device const BindlessSet &bindless, Elem
 
 inline void FinishWork(device const BindlessSet &bindless, ElementWork work, uint tid, threadgroup uint *totals) {
     if (work.Storage.Slot == InvalidSlot) return;
-    device uint *data = BindlessBufferMutable(uint, bindless.Buffer, work.Storage.Slot) + work.Storage.Offset;
+    device uint *data = BindlessBufferMutable(uint, bindless, work.Storage.Slot) + work.Storage.Offset;
     device uint *prefix = data + WorkHeaderWords + work.Capacity * (WorkBlockWords + 1u);
     const uint slice = (data[0] + 255u) / 256u, begin = tid * slice, end = min(begin + slice, data[0]);
     uint sum = 0u;

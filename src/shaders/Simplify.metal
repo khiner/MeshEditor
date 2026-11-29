@@ -11,8 +11,8 @@ struct SimplifyAt {
     constant SimplifyPass &Pass;
     device SimplifyJob &Job;
     SimplifyAt(device const BindlessSet &b, constant JobTablePushConstants &table, constant SimplifyPass *jobs, uint group, uint lane)
-        : B(b), Pass(TileJobOf(jobs, b, table, group, I)), Job(*reinterpret_cast<device SimplifyJob *>(BindlessBufferMutable(uint, b.Buffer, Pass.Job.Slot) + Pass.Job.Offset)) { I = I * JobTileThreads + lane; }
-    device uint *Words(uint offset) const { return BindlessBufferMutable(uint, B.Buffer, Pass.Job.Slot) + offset; }
+        : B(b), Pass(TileJobOf(jobs, b, table, group, I)), Job(*reinterpret_cast<device SimplifyJob *>(BindlessBufferMutable(uint, b, Pass.Job.Slot) + Pass.Job.Offset)) { I = I * JobTileThreads + lane; }
+    device uint *Words(uint offset) const { return BindlessBufferMutable(uint, B, Pass.Job.Slot) + offset; }
     // The collapses the election pass of the parity elected.
     device uint &Elected(uint parity) const { return Words(Job.Counts)[SimplifyElected + (parity & 1u)]; }
     // Whether the trim runs: the election converged with collapses whose reduction exceeds the budget.
@@ -31,17 +31,17 @@ struct SimplifyMesh {
     SimplifyMesh(const thread SimplifyAt &at)
         : B(at.B), Job(at.Job), Slot(at.Pass.Job.Slot), VertexSlot(at.Job.Arenas.VertexSlot), FaceNormalSlot(at.Job.Arenas.BaseFaceNormalSlot), QuadricRun(at.Job.Quadrics), FlagRun(at.Job.Flags), SelectedBits(at.Job.Selected), Conn(at.B, at.Job.Connectivity) {}
 
-    device uint *Words(uint offset) const { return BindlessBufferMutable(uint, B.Buffer, Slot) + offset; }
+    device uint *Words(uint offset) const { return BindlessBufferMutable(uint, B, Slot) + offset; }
     device float *Floats(uint offset) const { return reinterpret_cast<device float *>(Words(offset)); }
     device float *Quadric(uint v) const { return Floats(QuadricRun) + SimplifyQuadricWords * v; }
-    float3 Position(uint v) const { return float3(BindlessBuffer(Vertex, B.VertexBuffer, VertexSlot)[Conn.VertexAddress(v)].Position); }
-    float3 FaceNormal(uint f) const { return float3(BindlessBuffer(packed_float3, B.Buffer, FaceNormalSlot)[Conn.FaceAddress(f)]); }
+    float3 Position(uint v) const { return float3(BindlessBuffer(Vertex, B, VertexSlot)[Conn.VertexAddress(v)].Position); }
+    float3 FaceNormal(uint f) const { return float3(BindlessBuffer(packed_float3, B, FaceNormalSlot)[Conn.FaceAddress(f)]); }
     // An edge's ends, lower handle first.
     uint2 Ends(uint e) const {
         const uint2 ends = Conn.EdgeEnds(e);
         return uint2(min(ends.x, ends.y), max(ends.x, ends.y));
     }
-    bool Selected(uint v) const { return MaskBit(BindlessBuffer(uint, B.Buffer, SelectedBits.Slot) + SelectedBits.Offset, v); }
+    bool Selected(uint v) const { return MaskBit(BindlessBuffer(uint, B, SelectedBits.Slot) + SelectedBits.Offset, v); }
     uint Flags(uint v) const { return Words(FlagRun)[v]; }
     bool Adjacent(uint v, uint n) const { return Conn.FaceSides(v, n) != 0u; }
     template<typename Visit> void ForAffected(uint a, uint b, Visit visit) const {
@@ -135,13 +135,13 @@ kernel void SimplifyEdgeLocks(JOB_TABLE_ARGS(SimplifyPass)) {
     if (e == InvalidOffset) return;
     const SimplifyMesh m{at};
     device const SimplifyJob &pc = at.Job;
-    bool locked = BindlessBuffer(uchar, b.Buffer, pc.Arenas.EdgeSharpnessSlot)[m.Conn.EdgeAddress(e)] != 0u;
+    bool locked = BindlessBuffer(uchar, b, pc.Arenas.EdgeSharpnessSlot)[m.Conn.EdgeAddress(e)] != 0u;
     const uint h = m.Conn.EdgeHalfedge(e), o = m.Conn.Opposite(h);
     const uint2 faces = m.Conn.EdgeFaces(e), ends = m.Ends(e);
     locked = locked || m.Conn.FaceSides(ends.x, ends.y) > 2u;
     if (faces.x != InvalidOffset && faces.y != InvalidOffset) {
         if (pc.Layers.FacePrimitives.Slot != InvalidSlot) {
-            device const uint *primitives = BindlessBuffer(uint, b.ElementPrimitiveBuffer, pc.Layers.FacePrimitives.Slot) + pc.Layers.FacePrimitives.Offset;
+            device const uint *primitives = BindlessBuffer(uint, b, pc.Layers.FacePrimitives.Slot) + pc.Layers.FacePrimitives.Offset;
             locked = locked || primitives[faces.x] != primitives[faces.y];
         }
         // The corners at the arriving end are h and the one before o, and at the leaving end the one before h and o.
@@ -150,15 +150,15 @@ kernel void SimplifyEdgeLocks(JOB_TABLE_ARGS(SimplifyPass)) {
             const uint c = pairs[side].x, k = pairs[side].y;
             for (uint set = 0u; set < 4u; ++set) {
                 if (!(pc.CornerAttributes & (MeshAttributeBit_TexCoord0 << set))) continue;
-                device const packed_float2 *uvs = BindlessBuffer(packed_float2, b.CornerUvBuffer, pc.Layers.CornerUvs[set].Slot) + pc.Layers.CornerUvs[set].Offset;
+                device const packed_float2 *uvs = BindlessBuffer(packed_float2, b, pc.Layers.CornerUvs[set].Slot) + pc.Layers.CornerUvs[set].Offset;
                 locked = locked || any(float2(uvs[c]) != float2(uvs[k]));
             }
             if (pc.CornerAttributes & MeshAttributeBit_Color0) {
-                device const packed_float4 *colors = BindlessBuffer(packed_float4, b.CornerColorBuffer, pc.Layers.CornerColor.Slot) + pc.Layers.CornerColor.Offset;
+                device const packed_float4 *colors = BindlessBuffer(packed_float4, b, pc.Layers.CornerColor.Slot) + pc.Layers.CornerColor.Offset;
                 locked = locked || any(float4(colors[c]) != float4(colors[k]));
             }
             if (pc.CornerAttributes & MeshAttributeBit_Tangent) {
-                device const packed_float4 *tangents = BindlessBuffer(packed_float4, b.CornerTangentBuffer, pc.Layers.CornerTangent.Slot) + pc.Layers.CornerTangent.Offset;
+                device const packed_float4 *tangents = BindlessBuffer(packed_float4, b, pc.Layers.CornerTangent.Slot) + pc.Layers.CornerTangent.Offset;
                 locked = locked || any(float4(tangents[c]) != float4(tangents[k]));
             }
         }

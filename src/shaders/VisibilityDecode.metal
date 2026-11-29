@@ -180,12 +180,12 @@ inline ResolvedVisibility ResolveVisibilityPrimitive(
 ) {
     if (id == VisibilityBackground) return {};
     const uint visible_index = (id >> uint(VisibilityId::TriangleBits)) & VisibilityIndexMask;
-    const VisibleMeshlet visible = BindlessBuffer(VisibleMeshlet, bindless.Buffer, pc.VisibleMeshletSlot)[visible_index];
-    const uint instance_slot = BindlessBuffer(uint, bindless.Buffer, pc.InstanceMapSlot)[visible.Instance];
-    const InstanceRecord instance = BindlessBuffer(InstanceRecord, bindless.Buffer, pc.InstanceSlot)[instance_slot];
-    const MeshRecord mesh = BindlessBuffer(MeshRecord, bindless.Buffer, view.MeshRecordSlot)[visible.Mesh];
-    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, bindless.Buffer, pc.MeshletSlot)[visible.MeshletAddress];
-    const PrimitiveRecord primitive = BindlessBuffer(PrimitiveRecord, bindless.Buffer, pc.PrimitiveSlot)[visible.PrimitiveAddress];
+    const VisibleMeshlet visible = BindlessBuffer(VisibleMeshlet, bindless, pc.VisibleMeshletSlot)[visible_index];
+    const uint instance_slot = BindlessBuffer(uint, bindless, pc.InstanceMapSlot)[visible.Instance];
+    const InstanceRecord instance = BindlessBuffer(InstanceRecord, bindless, pc.InstanceSlot)[instance_slot];
+    const MeshRecord mesh = BindlessBuffer(MeshRecord, bindless, view.MeshRecordSlot)[visible.Mesh];
+    const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, bindless, pc.MeshletSlot)[visible.MeshletAddress];
+    const PrimitiveRecord primitive = BindlessBuffer(PrimitiveRecord, bindless, pc.PrimitiveSlot)[visible.PrimitiveAddress];
     const DrawData draw = ComposeDraw(mesh, instance, instance_slot, meshlet.Topology);
     return {.Instance = instance, .Meshlet = meshlet, .Primitive = primitive, .Draw = draw, .Payloads = ReadMeshletPayloads(bindless, pc.Payloads, mesh.Display.Payloads), .ElementId = 0u, .LocalTriangle = id & VisibilityTriangleMask, .Valid = true};
 }

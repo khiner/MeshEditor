@@ -623,7 +623,7 @@ kernel void TopologyZeroVertices(TOPOLOGY_ARGS) {
 kernel void TopologySimplifyTargets(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(v);
     if (job.Op != MeshTopologyOp::Decimate || v >= job.SrcVertexCount) return;
-    device uint *words = BindlessBufferMutable(uint, bindless.Buffer, job.Simplify.Slot);
+    device uint *words = BindlessBufferMutable(uint, bindless, job.Simplify.Slot);
     device const SimplifyJob &record = *reinterpret_cast<device const SimplifyJob *>(words + job.Simplify.Offset);
     const auto src = ctx.Src(job);
     const uint handle = ctx.SrcVertexDomain(job).Handle(v);
@@ -1414,10 +1414,10 @@ kernel void TopologyFaceTables(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in_s
     TOPOLOGY_THREAD(fd);
     const bool active = fd < job.DstFaceCount;
     device uint *triangle_sources = job.DstTriangleSources.Slot != InvalidSlot ?
-        BindlessBufferMutable(uint,bindless.Buffer,job.DstTriangleSources.Slot) + job.DstTriangleSources.Offset : nullptr;
+        BindlessBufferMutable(uint,bindless,job.DstTriangleSources.Slot) + job.DstTriangleSources.Offset : nullptr;
     // Vertex gathering has finished, so its provenance scratch holds each polygon's ear links and then its projected corners and ear costs.
     device uint *scratch=ctx.VertexMap(job);
-    const auto vertices=BindlessBuffer(Vertex,bindless.VertexBuffer,pc.Destination.VertexSlot);
+    const auto vertices=BindlessBuffer(Vertex,bindless,pc.Destination.VertexSlot);
     // Calls `visit` with face f's corner count, corner positions, scratch and triangle writer.
     const auto polygon=[&](uint f,auto visit) {
         const uint2 range = ctx.DstFaceRange(job, f);
@@ -1426,7 +1426,7 @@ kernel void TopologyFaceTables(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in_s
         const uint corner = job.DstCornerOffset + range.x;
         const uint source = ctx.FaceMap(job)[f];
         const uint source_triangle = triangle_sources && source != InvalidOffset ?
-            BindlessBuffer(uint,bindless.ObjectIdBuffer,pc.Source.FaceTriangleStartSlot)[ctx.SrcAddress(job,2u,ctx.SrcFaceDomain(job).Handle(source))] : InvalidOffset;
+            BindlessBuffer(uint,bindless,pc.Source.FaceTriangleStartSlot)[ctx.SrcAddress(job,2u,ctx.SrcFaceDomain(job).Handle(source))] : InvalidOffset;
         return visit(range.y-range.x,[&](uint i) { return vec3(vertices[ctx.DstAddress(job,0u,ctx.DstCorners(job)[range.x+i])].Position); },
             scratch+3u*range.x,reinterpret_cast<device float *>(scratch+3u*job.DstHalfedgeCount)+3u*range.x,[&](uvec3 triangle,uint t) {
                 triangles[first+t]=packed_uint3(uint3(triangle)+corner);
@@ -1521,7 +1521,7 @@ kernel void TopologyGatherVertices(TOPOLOGY_ARGS) {
         float3 normal = sources.Blend([&](uint v) { return float3(src[v]); });
         if (sources.Blended) normal = NormalizeOrZero(normal);
         normal = TopoCopyNormal(ctx, job, first, d, normal);
-        BindlessBufferMutable(packed_float3, bindless.Buffer, pc.Destination.BaseVertexNormalSlot)[ctx.DstAddress(job,0u,ctx.DstVertexDomain(job).Handle(d))] = packed_float3(normal);
+        BindlessBufferMutable(packed_float3, bindless, pc.Destination.BaseVertexNormalSlot)[ctx.DstAddress(job,0u,ctx.DstVertexDomain(job).Handle(d))] = packed_float3(normal);
     }
     if (job.VertexAttributes & MeshAttributeBit_Color0) {
         ctx.SetDstVertexColor(job, d, layers & MeshAttributeBit_Color0 ? sources.Blend([&](uint v) { return ctx.SrcVertexColor(job, v); }) : float4(1.f));
@@ -1529,8 +1529,8 @@ kernel void TopologyGatherVertices(TOPOLOGY_ARGS) {
     const uint nearest = sources.Nearest();
     if (job.HasVertexPrimitives&2u) {
         const auto from=job.SrcLayers.VertexPrimitives,to=job.DstLayers.VertexPrimitives;
-        const uint primitive=(job.HasVertexPrimitives&1u) ? BindlessBuffer(uint,bindless.ElementPrimitiveBuffer,from.Slot)[from.Offset+ctx.SrcVertexDomain(job).Handle(nearest)] : 0u;
-        BindlessBufferMutable(uint,bindless.ElementPrimitiveBuffer,to.Slot)[to.Offset+ctx.DstVertexDomain(job).Handle(d)]=
+        const uint primitive=(job.HasVertexPrimitives&1u) ? BindlessBuffer(uint,bindless,from.Slot)[from.Offset+ctx.SrcVertexDomain(job).Handle(nearest)] : 0u;
+        BindlessBufferMutable(uint,bindless,to.Slot)[to.Offset+ctx.DstVertexDomain(job).Handle(d)]=
             job.PrimitiveWork.Storage.Slot!=InvalidSlot ? WorkRank(bindless,job.PrimitiveWork,primitive) : primitive;
     }
     if (job.HasSkin) {
@@ -1614,7 +1614,7 @@ kernel void TopologyGatherCorners(TOPOLOGY_ARGS) {
     }
     const uint layers = job.SourceLayers;
     if (job.CornerAttributes & MeshAttributeBit_Tangent) {
-        const bool keeps = (layers & MeshAttributeBit_Tangent) && TopoFaceKeepsTangents(ctx, job, BindlessBuffer(Vertex, bindless.VertexBuffer, pc.Destination.VertexSlot), h);
+        const bool keeps = (layers & MeshAttributeBit_Tangent) && TopoFaceKeepsTangents(ctx, job, BindlessBuffer(Vertex, bindless, pc.Destination.VertexSlot), h);
         ctx.SetDstCornerTangent(job, h, keeps ? sources.Blend([&](uint a) { return ctx.SrcCornerTangent(job, a); }) : float4(0.f));
     }
     if (job.CornerAttributes & MeshAttributeBit_Color0) {
@@ -1633,7 +1633,7 @@ kernel void TopologyGatherCorners(TOPOLOGY_ARGS) {
 
 inline CornerNormalFrame TopoCornerFrame(TopoContext ctx, constant MeshTopologyArenas &arenas, ConnectivityView conn, uint h, float3 normal) {
     const auto position = [&](uint corner) {
-        return float3(BindlessBuffer(Vertex,ctx.B.VertexBuffer, arenas.VertexSlot)[conn.VertexAddress(conn.VertexOf(corner))].Position);
+        return float3(BindlessBuffer(Vertex,ctx.B, arenas.VertexSlot)[conn.VertexAddress(conn.VertexOf(corner))].Position);
     };
     return ComputeCornerFrame(normal, position(h), position(conn.Next(h)), position(conn.Previous(h)));
 }
@@ -1641,7 +1641,7 @@ inline CornerNormalFrame TopoCornerFrame(TopoContext ctx, constant MeshTopologyA
 kernel void TopologyCustomNormals(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(d);
     if (!(job.CornerAttributes & MeshAttributeBit_Normal)) return;
-    device packed_float2 *custom_normals = BindlessBufferMutable(packed_float2, bindless.Buffer, job.DstLayers.CustomNormals.Slot) + job.DstLayers.CustomNormals.Offset;
+    device packed_float2 *custom_normals = BindlessBufferMutable(packed_float2, bindless, job.DstLayers.CustomNormals.Slot) + job.DstLayers.CustomNormals.Offset;
     if (d < job.RetainedNormalCornerCount) {
         const uint h = WorkGroupElement(bindless,job.RetainedNormalCorners,d);
         if (ctx.Src(job).HalfedgeFace(h) != InvalidOffset && WorkRank(bindless,job.SrcHalfedgeWork,h) == InvalidOffset) {

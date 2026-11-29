@@ -43,12 +43,12 @@ inline float3 FlattenLeastSquares(float3 diagonal,float3 off) {
 // Subsequent batches observe earlier projections when face regions or remaining wire groups share a vertex.
 kernel void FlattenGroups(JOB_TABLE_ARGS(VertexPositionEditPushConstants)) {
     JOB_TILE(pc);
-    const auto words=BindlessBuffer(uint,b.Buffer,pc.Parameters.Slot)+pc.Parameters.Offset;
-    const uint offset=BindlessBuffer(uint,b.Buffer,pc.Planes.Slot)[pc.Planes.Offset+tile];
+    const auto words=BindlessBuffer(uint,b,pc.Parameters.Slot)+pc.Parameters.Offset;
+    const uint offset=BindlessBuffer(uint,b,pc.Planes.Slot)[pc.Planes.Offset+tile];
     const uint count=words[offset],faces=words[offset+1u];
     const auto vertices=words+offset+2u;
     const auto face_offsets=vertices+count;
-    auto positions=reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b.Buffer,pc.Positions.Slot)+pc.Positions.Offset);
+    auto positions=reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b,pc.Positions.Slot)+pc.Positions.Offset);
     threadgroup float4 work[256];
     threadgroup float3 normal;
     const float3 origin=float3(positions[vertices[0]]);
@@ -58,7 +58,7 @@ kernel void FlattenGroups(JOB_TABLE_ARGS(VertexPositionEditPushConstants)) {
     if (pc.Flags & PositionEditFlattenDirection) {
         if (!lane) normal=pc.Direction;
     } else if ((pc.Flags & PositionEditFlattenNormals) && faces) {
-        const auto normals=BindlessBuffer(packed_float3,b.Buffer,pc.FaceNormalSlot);
+        const auto normals=BindlessBuffer(packed_float3,b,pc.FaceNormalSlot);
         float3 sum=0.f;
         for (uint k=lane;k<faces;k+=256u) {
             const auto face=words+face_offsets[k];

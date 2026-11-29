@@ -17,7 +17,7 @@ kernel void SurfacePatternClassify(
         const ResolvedVisibility resolved = ResolveVisibilityId(visibility.read(pixel).r, bindless, view, theme, workspace, pc);
         const Scene scene{bindless, view, theme, workspace};
         listed = resolved.Valid && MeshletPrimitiveTopology(resolved.Meshlet) == uint(MeshPrimitiveTopology::Triangle) &&
-            BindlessBuffer(MaterialPattern, bindless.Buffer, view.PatternSlot)[SurfaceMaterialIndex(scene, resolved)].Program.Index != InvalidOffset;
+            BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[SurfaceMaterialIndex(scene, resolved)].Program.Index != InvalidOffset;
     }
     const uint rank = simd_prefix_exclusive_sum(uint(listed));
     const uint count = simd_sum(uint(listed));
@@ -48,13 +48,13 @@ kernel void SurfacePatternDriver(
     const ResolvedVisibility resolved = ResolveVisibilityId(visibility.read(pixel).r, bindless, view, theme, workspace, pc);
     if (!resolved.Valid || MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle)) return;
     const Scene scene{bindless, view, theme, workspace};
-    const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless.Buffer, view.PatternSlot)[SurfaceMaterialIndex(scene, resolved)];
+    const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[SurfaceMaterialIndex(scene, resolved)];
     if (pattern.Program.Index == InvalidOffset) return;
     OpPoint p, neighbors[2];
     float2 texcoords[12];
     PatternPoint(p, bindless, view, pattern, neighbors, texcoords);
     PixelSurfacePoint(scene, resolved, float2(pixel) + 0.5f, pattern.Program.Needs, PatternAttributes(bindless, pattern, resolved.Instance.Mesh), p, neighbors, texcoords);
-    CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless.Buffer, view.PatternWordSlot) + PatternPixelWord(view, pixel));
+    CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless, view.PatternWordSlot) + PatternPixelWord(view, pixel));
 }
 
 // Calls the preview's program at each pixel of the preview sphere, and writes its output words in order to the pixel's pattern words.
@@ -75,7 +75,7 @@ kernel void SurfacePatternPreviewDriver(
     float2 texcoords[12];
     PatternPoint(p, bindless, view, pattern, neighbors, texcoords);
     PreviewSurfacePoint(bindless, float2(pixel) + 0.5f, triangle, corners, view, pattern.Program.Needs, PatternAttributes(bindless, pattern, InvalidOffset), p, neighbors, texcoords);
-    CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless.Buffer, view.PatternWordSlot) + PatternPixelWord(view, pixel));
+    CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless, view.PatternWordSlot) + PatternPixelWord(view, pixel));
 }
 
 // Writes the dispatch arguments of the ray samples a hit kernel listed, and clears the list for the next hit kernel.
@@ -104,13 +104,13 @@ kernel void SurfacePatternHitDriver(
     const Scene scene{bindless, view, theme, workspace};
     const RayGeometry geometry{acceleration, instances, triangles};
     const uint4 hit = PatternHitIdentity(sample, entry.y);
-    const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless.Buffer, view.PatternSlot)[ResolveRayTriangle(scene, geometry, hit.x, hit.y).Material(scene)];
+    const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[ResolveRayTriangle(scene, geometry, hit.x, hit.y).Material(scene)];
     OpPoint p, neighbors[2];
     float2 texcoords[12];
     PatternPoint(p, bindless, view, pattern, neighbors, texcoords);
     const uint mesh = scene.InstanceRecords(view.InstanceRecordSlot)[instances[hit.x].InstanceSlot].Mesh;
     HitSurfacePoint(scene, geometry, hit, sample.OriginFootprint.w, pattern.Program.Needs, PatternAttributes(bindless, pattern, mesh), p, neighbors, texcoords);
-    CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless.Buffer, view.PatternWordSlot) + PatternRingWord(view, listed));
+    CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless, view.PatternWordSlot) + PatternRingWord(view, listed));
 }
 
 // Fills the point at a transparent fragment with the fields `needs` asks for, in its object's space, and its neighbors with those at the next pixel along x and y.
@@ -149,7 +149,7 @@ inline void FragmentSurfacePoint(const thread MeshletPatternVaryings &in, uint n
     constant VisibilityShadingPushConstants &pc [[buffer(BufferIndex_PushConstants)]],
     OpPrograms programs [[buffer(BufferIndex_PatternPrograms)]]
 ) {
-    const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless.Buffer, view.PatternSlot)[in.MaterialIndex];
+    const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[in.MaterialIndex];
     OpPoint p, neighbors[2];
     float2 texcoords[12];
     PatternPoint(p, bindless, view, pattern, neighbors, texcoords);
@@ -161,7 +161,7 @@ inline void FragmentSurfacePoint(const thread MeshletPatternVaryings &in, uint n
         SurfaceElements(p, bindless, PatternAttributes(bindless, pattern, resolved.Instance.Mesh), triangle.CornerIds, triangle.VertexIds, scene.CornerFace(resolved.Draw, triangle.CornerIds[0]), weights);
         for (uint axis = 0u; axis < 2u && (pattern.Program.Needs & OpNeedsNeighbors); ++axis) SurfaceElements(neighbors[axis], bindless, p.Attributes, triangle.CornerIds, triangle.VertexIds, p.Face, weights);
     }
-    device uint *words = BindlessBufferMutable(uint, bindless.Buffer, view.PatternWordSlot);
+    device uint *words = BindlessBufferMutable(uint, bindless, view.PatternWordSlot);
     const uint entry = atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(words), 1u, memory_order_relaxed);
     if (entry >= view.PatternFragmentCapacity) return;
     CallPattern(programs, bindless, pattern, p, words + view.PatternFragmentWords + entry * view.PatternStride);

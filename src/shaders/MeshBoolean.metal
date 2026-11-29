@@ -165,8 +165,8 @@ kernel void BooleanVertices(JOB_TABLE_ARGS(SlotOffset)) {
     const uint address = view.VertexAddress(handle);
     const float3x3 m = job.Rotation.Unpack();
     const float3x3 normals = NormalTransform(m);
-    float3 p = float3(BindlessBuffer(Vertex, b.VertexBuffer, job.VertexSlot)[address].Position);
-    float3 n = float3(BindlessBuffer(packed_float3, b.Buffer, job.VertexNormalSlot)[address]);
+    float3 p = float3(BindlessBuffer(Vertex, b, job.VertexSlot)[address].Position);
+    float3 n = float3(BindlessBuffer(packed_float3, b, job.VertexNormalSlot)[address]);
     if (side) {
         p = m * p + float3(job.Translation);
         n = normals * n;
@@ -178,7 +178,7 @@ kernel void BooleanVertices(JOB_TABLE_ARGS(SlotOffset)) {
     int count = 0;
     for (const uint2 item : view.Fan(handle)) {
         if (item.y == InvalidOffset || count < 0) continue;
-        float3 plane = float3(BindlessBuffer(packed_float3, b.Buffer, job.FaceNormalSlot)[view.FaceAddress(item.y)]);
+        float3 plane = float3(BindlessBuffer(packed_float3, b, job.FaceNormalSlot)[view.FaceAddress(item.y)]);
         if (side) plane = normals * plane;
         if (!(dot(plane, plane) > 0.f)) continue;
         plane = normalize(plane);
@@ -232,7 +232,7 @@ kernel void BooleanTriangles(JOB_TABLE_ARGS(SlotOffset)) {
     const uint vertex_base = side ? job.Vertices[0] : 0u;
     const ConnectivityView connectivity{b, job.Connectivity};
     const uint2 range = connectivity.FaceHalfedges(handle);
-    const uint first = BindlessBuffer(uint, b.ObjectIdBuffer, job.FaceTriangleStartSlot)[connectivity.FaceAddress(handle)];
+    const uint first = BindlessBuffer(uint, b, job.FaceTriangleStartSlot)[connectivity.FaceAddress(handle)];
     const auto triangles = ReadElements<packed_uint3>(b, job.TriangleSlot, job.Connectivity.Tables.Triangles);
     device const packed_float3 *positions = ctx.Run<packed_float3>(job.Positions);
     const uint base = ctx.Run<uint>(job.FaceTriangleFirst)[f];
@@ -411,9 +411,9 @@ kernel void BooleanConverge(
     device const BindlessSet &b [[buffer(BufferIndex_Bindless)]],
     constant JobTablePushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    if (j >= BindlessBuffer(uint, b.Buffer, pc.Tiles.Slot)[pc.Tiles.Offset]) return;
-    const SlotOffset record = reinterpret_cast<device const SlotOffset *>(BindlessBuffer(uint, b.Buffer, pc.Jobs.Slot) + pc.Jobs.Offset)[j];
-    const JobRuns storage{BindlessBufferMutable(uint, b.Buffer, record.Slot)};
+    if (j >= BindlessBuffer(uint, b, pc.Tiles.Slot)[pc.Tiles.Offset]) return;
+    const SlotOffset record = reinterpret_cast<device const SlotOffset *>(BindlessBuffer(uint, b, pc.Jobs.Slot) + pc.Jobs.Offset)[j];
+    const JobRuns storage{BindlessBufferMutable(uint, b, record.Slot)};
     device uint *state = storage.Run<uint>(storage.Run<const BooleanJob>(record.Offset)->LabelState);
     if (state[1] == 0u) state[0] = 1u;
     state[1] = 0u;

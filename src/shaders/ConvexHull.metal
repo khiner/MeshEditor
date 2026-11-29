@@ -11,7 +11,7 @@
 // A hull kernel's thread `index`, the bindless set and the job.
 #define HULL_ARGS(index) uint index [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant HullJob &job [[buffer(BufferIndex_PushConstants)]]
 // Declares a hull kernel's scratch runs.
-#define HULL_CONTEXT const JobRuns ctx{BindlessBufferMutable(uint, b.Buffer, job.Scratch)}
+#define HULL_CONTEXT const JobRuns ctx{BindlessBufferMutable(uint, b, job.Scratch)}
 
 // The set holding point p among sets ordered by first point.
 template<typename Sets> inline uint SetContaining(Sets sets, uint count, uint p) {
@@ -57,16 +57,16 @@ inline HullFace MakeFace(HullPoints points, uint3 v, uint set, float tolerance) 
     return face;
 }
 inline float3 VertexPosition(device const BindlessSet &b, constant HullPointsJob &pc, ConnectivityRef at, uint handle) {
-    return float3(BindlessBuffer(Vertex, b.VertexBuffer, pc.VertexSlot)[ConnectivityView{b, at}.VertexAddress(handle)].Position);
+    return float3(BindlessBuffer(Vertex, b, pc.VertexSlot)[ConnectivityView{b, at}.VertexAddress(handle)].Position);
 }
 inline device packed_float3 *HullPositions(device const BindlessSet &b, constant HullPointsJob &pc) {
-    return reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint, b.Buffer, pc.Positions.Slot) + pc.Positions.Offset);
+    return reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint, b, pc.Positions.Slot) + pc.Positions.Offset);
 }
 
 kernel void HullGather(JOB_TABLE_ARGS(HullPointsJob)) {
     JOB_THREAD(pc, i);
     if (i >= pc.Count) return;
-    const uint handle = BindlessBuffer(uint, b.Buffer, pc.FirstHandles.Slot)[pc.FirstHandles.Offset + i];
+    const uint handle = BindlessBuffer(uint, b, pc.FirstHandles.Slot)[pc.FirstHandles.Offset + i];
     HullPositions(b, pc)[i] = packed_float3(VertexPosition(b, pc, pc.First, handle));
 }
 
@@ -74,11 +74,11 @@ kernel void HullGather(JOB_TABLE_ARGS(HullPointsJob)) {
 kernel void HullSums(JOB_TABLE_ARGS(HullPointsJob)) {
     JOB_THREAD(pc, p);
     if (p >= pc.Count) return;
-    device const HullSumSet *sets = reinterpret_cast<device const HullSumSet *>(BindlessBuffer(uint, b.Buffer, pc.Sets.Slot) + pc.Sets.Offset);
+    device const HullSumSet *sets = reinterpret_cast<device const HullSumSet *>(BindlessBuffer(uint, b, pc.Sets.Slot) + pc.Sets.Offset);
     const HullSumSet set = sets[SetContaining(sets, pc.SetCount, p)];
     const uint j = p - set.First;
-    const uint a = BindlessBuffer(uint, b.Buffer, pc.FirstHandles.Slot)[pc.FirstHandles.Offset + set.FirstA + j / set.CountB];
-    const uint c = BindlessBuffer(uint, b.Buffer, pc.SecondHandles.Slot)[pc.SecondHandles.Offset + set.FirstB + j % set.CountB];
+    const uint a = BindlessBuffer(uint, b, pc.FirstHandles.Slot)[pc.FirstHandles.Offset + set.FirstA + j / set.CountB];
+    const uint c = BindlessBuffer(uint, b, pc.SecondHandles.Slot)[pc.SecondHandles.Offset + set.FirstB + j % set.CountB];
     HullPositions(b, pc)[p] = packed_float3(VertexPosition(b, pc, pc.First, a) + pc.SecondSign * VertexPosition(b, pc, pc.Second, c) + float3(pc.SecondOffset));
 }
 

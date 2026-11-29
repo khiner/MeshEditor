@@ -17,14 +17,14 @@ struct ConnContext {
     device const BindlessSet &B;
     constant TiledJobPushConstants &Pc;
 
-    device uint *Storage() const { return BindlessBufferMutable(uint, B.Buffer, Pc.StorageSlot); }
+    device uint *Storage() const { return BindlessBufferMutable(uint, B, Pc.StorageSlot); }
     device const MeshConnectivityJob *Jobs() const { return reinterpret_cast<device const MeshConnectivityJob *>(Storage() + Pc.JobsOffset); }
     device const uint2 *Tiles() const { return reinterpret_cast<device const uint2 *>(Storage() + Pc.TileMapOffset); }
     device uint *Scratch() const { return Storage() + Pc.ScratchOffset; }
     device atomic_uint *AtomicScratch() const { return AtomicWord(Scratch()); }
-    device const uint *Table(SlotOffset table) const { return BindlessBuffer(uint, B.Buffer, table.Slot) + table.Offset; }
-    ElementValues<const uint> Corners(MeshConnectivityJob job) const { return {BindlessBuffer(uint, B.IndexBuffer, job.Connectivity.CornersSlot), Table(job.Connectivity.Tables.Halfedges)}; }
-    device uint *Words(SlotOffset at) const { return BindlessBufferMutable(uint, B.Buffer, at.Slot); }
+    device const uint *Table(SlotOffset table) const { return BindlessBuffer(uint, B, table.Slot) + table.Offset; }
+    ElementValues<const uint> Corners(MeshConnectivityJob job) const { return {BindlessBuffer(uint, B, job.Connectivity.CornersSlot), Table(job.Connectivity.Tables.Halfedges)}; }
+    device uint *Words(SlotOffset at) const { return BindlessBufferMutable(uint, B, at.Slot); }
     ElementValues<uint> Outgoing(MeshConnectivityJob job) const { return WriteElements<uint>(B, job.Connectivity.OutgoingSlot, job.Connectivity.Tables.Vertices); }
     ElementValues<atomic_uint> AtomicOutgoing(MeshConnectivityJob job) const { return WriteElements<atomic_uint>(B, job.Connectivity.OutgoingSlot, job.Connectivity.Tables.Vertices); }
     ElementValues<uint> Opposites(MeshConnectivityJob job) const { return WriteElements<uint>(B, job.Connectivity.OppositesSlot, job.Connectivity.Tables.Halfedges); }
@@ -46,7 +46,7 @@ struct ConnContext {
     }
     uint EdgeHandle(MeshConnectivityJob job, uint index) const {
         const ElementHandleRange edges = job.EdgeHandles;
-        return edges.Handles.Slot == InvalidSlot ? edges.First + index : BindlessBuffer(uint, B.Buffer, edges.Handles.Slot)[edges.Handles.Offset + index];
+        return edges.Handles.Slot == InvalidSlot ? edges.First + index : BindlessBuffer(uint, B, edges.Handles.Slot)[edges.Handles.Offset + index];
     }
     uint Prev(MeshConnectivityJob job, uint h) const {
         const uint f = Owners(job)[h];

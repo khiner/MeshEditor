@@ -30,7 +30,7 @@ inline device CollapseSum *CollapseSums(TopoContext ctx, device const MeshTopolo
 }
 inline uint CollapseVertex(TopoContext ctx, device const MeshTopologyJob &job, uint rank) {
     return job.CollapseVertices.Slot == InvalidSlot ? rank :
-        ctx.SrcVertexDomain(job).Index(BindlessBuffer(uint, ctx.B.Buffer, job.CollapseVertices.Slot)[job.CollapseVertices.Offset + rank]);
+        ctx.SrcVertexDomain(job).Index(BindlessBuffer(uint, ctx.B, job.CollapseVertices.Slot)[job.CollapseVertices.Offset + rank]);
 }
 inline uint CollapseKey(RadixSortView sort, uint i, uint level) {
     const ulong end = min((ulong(i) + 1u) << (8u * level), ulong(sort.Count));

@@ -25,7 +25,7 @@ kernel void OpMasksDriver(JOB_TABLE_ARGS(OpMasksJob), OpPrograms programs [[buff
     const OpPoint p = OpPointAt(b, job.Call, e);
     uint out[OpMaxOutputWords];
     OpRun(programs, b, job.Call.Program, p, out);
-    if (out[0] != 0u) WriteMaskBit(BindlessBufferMutable(uint, b.Buffer, job.Masks.Slot) + job.Masks.Offset, e.Address, true);
+    if (out[0] != 0u) WriteMaskBit(BindlessBufferMutable(uint, b, job.Masks.Slot) + job.Masks.Offset, e.Address, true);
 }
 
 kernel void OpPointDriver(
@@ -37,7 +37,7 @@ kernel void OpPointDriver(
     OpStart(p, b, pc.Program, pc.Frame, pc.Time);
     uint out[OpMaxOutputWords];
     OpRun(programs, b, pc.Program, p, out);
-    device uint *result = BindlessBufferMutable(uint, b.Buffer, pc.Result.Slot) + pc.Result.Offset;
+    device uint *result = BindlessBufferMutable(uint, b, pc.Result.Slot) + pc.Result.Offset;
     for (uint w = 0u; w < pc.Words; ++w) result[w] = out[w];
 }
 
@@ -51,7 +51,7 @@ kernel void OpTexelsDriver(JOB_TABLE_ARGS(OpTexelsJob), OpPrograms programs [[bu
     uint out[OpMaxOutputWords], components = 0u;
     if (const uint held = OpWords(b, job.Texels)[i]) {
         const ConnectivityView conn{b, job.Call.Geometry.Connectivity};
-        const uint3 corners = uint3(BindlessBuffer(packed_uint3, b.Buffer, job.TrianglesSlot)[held - 1u]);
+        const uint3 corners = uint3(BindlessBuffer(packed_uint3, b, job.TrianglesSlot)[held - 1u]);
         const BakeTriangle t = BakeTriangleOf(b, job.Call.Geometry.Texcoords[job.UvSet], corners, job.Width, job.Height);
         // Without a margin, every texel that holds a triangle is one the triangle covers.
         const bool inside = job.Margin == 0u || BakeCovers(t, center);

@@ -16,15 +16,15 @@ struct WeldContext {
     device const BindlessSet &B;
     constant TiledJobPushConstants &Pc;
 
-    device uint *Storage() const { return BindlessBufferMutable(uint, B.Buffer, Pc.StorageSlot); }
+    device uint *Storage() const { return BindlessBufferMutable(uint, B, Pc.StorageSlot); }
     device const VertexWeldJob *Jobs() const { return reinterpret_cast<device const VertexWeldJob *>(Storage() + Pc.JobsOffset); }
     device const uint2 *Tiles() const { return reinterpret_cast<device const uint2 *>(Storage() + Pc.TileMapOffset); }
     device uint *Scratch() const { return Storage() + Pc.ScratchOffset; }
-    device uint *PositionWords(VertexWeldJob job) const { return BindlessBufferMutable(uint, B.VertexBuffer, job.Positions.Slot) + job.Positions.Offset * WeldPositionWords; }
-    device uint *Corners(VertexWeldJob job) const { return BindlessBufferMutable(uint, B.IndexBuffer, job.Corners.Slot) + job.Corners.Offset; }
+    device uint *PositionWords(VertexWeldJob job) const { return BindlessBufferMutable(uint, B, job.Positions.Slot) + job.Positions.Offset * WeldPositionWords; }
+    device uint *Corners(VertexWeldJob job) const { return BindlessBufferMutable(uint, B, job.Corners.Slot) + job.Corners.Offset; }
     device atomic_uint *AtomicScratch() const { return AtomicWord(Scratch()); }
-    device uint *DeformWords(VertexWeldJob job) const { return BindlessBufferMutable(uint, B.BoneDeformBuffer, job.Skin.Slot); }
-    device uint *MorphWords(VertexWeldJob job) const { return BindlessBufferMutable(uint, B.MorphTargetBuffer, job.Morph.Slot); }
+    device uint *DeformWords(VertexWeldJob job) const { return BindlessBufferMutable(uint, B, job.Skin.Slot); }
+    device uint *MorphWords(VertexWeldJob job) const { return BindlessBufferMutable(uint, B, job.Morph.Slot); }
 
     uint2 Tile(uint group_id) const { return Tiles()[Pc.FirstTile + group_id]; }
 };

@@ -6,10 +6,10 @@ struct VisibilityContext {
     constant EditVisibilityPushConstants &Pc;
     ConnectivityView View;
     VisibilityContext(device const BindlessSet &b, constant EditVisibilityPushConstants &pc) : B(b), Pc(pc), View{b, pc.Connectivity} {}
-    device uint *Run(uint offset) const { return BindlessBufferMutable(uint, B.Buffer, Pc.ScratchSlot) + offset; }
+    device uint *Run(uint offset) const { return BindlessBufferMutable(uint, B, Pc.ScratchSlot) + offset; }
     uint Handle(uint domain, uint i) const { return BlockHandle(i, B, Pc.Blocks[domain]); }
     uint Address(uint domain, uint handle) const { return domain == 0u ? View.VertexAddress(handle) : domain == 1u ? View.EdgeAddress(handle) : View.FaceAddress(handle); }
-    bool Masked(uint slot, uint address) const { return MaskBit(BindlessBuffer(uint, B.Buffer, slot), address); }
+    bool Masked(uint slot, uint address) const { return MaskBit(BindlessBuffer(uint, B, slot), address); }
     bool Hidden(uint domain, uint handle) const { return Masked(Pc.HiddenSlot[domain], Address(domain, handle)); }
     bool Selected(uint domain, uint handle) const { return Masked(Pc.SelectionSlot[domain], Address(domain, handle)); }
     bool Changed(uint domain, uint handle) const { return MaskBit(Run(Pc.Changes[domain]), handle); }
