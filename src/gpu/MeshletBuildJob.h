@@ -12,7 +12,6 @@ GPU_CONSTANT uint32_t MeshletBuildClusterThreads = 32u;
 
 struct MeshletBuildJob {
     MeshRecord Mesh DEFAULT();
-    SlotOffset AuxIndices DEFAULT();
     uint32_t Topology DEFAULT();
     uint32_t ElementCount DEFAULT();
     uint32_t PrimitiveCount DEFAULT();

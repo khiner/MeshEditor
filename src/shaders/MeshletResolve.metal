@@ -11,6 +11,7 @@ struct MeshletWork {
     MeshletRecord Meshlet;
     PrimitiveRecord Primitive;
     DrawData Draw;
+    SlotOffset AuxIndices; // The mesh's bone adjacency and ring index run
     MeshletPayloads Payloads;
     uint VisibleIndex, MeshletAddress;
     bool Valid;
@@ -37,6 +38,7 @@ inline MeshletWork ResolveMeshletWork(
         .Meshlet = meshlet,
         .Primitive = primitive,
         .Draw = ComposeDraw(mesh, instance, instance_slot, meshlet.Topology),
+        .AuxIndices = mesh.AuxIndices,
         .Payloads = ReadMeshletPayloads(bindless, pc.Payloads, mesh.Display.Payloads),
         .VisibleIndex = visible_index,
         .MeshletAddress = work.MeshletAddress,

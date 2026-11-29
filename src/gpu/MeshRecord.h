@@ -8,6 +8,7 @@ struct MeshRecord {
     MeshDisplay Display DEFAULT();
     uint32_t VertexSlot DEFAULT(InvalidSlot);
     SlotOffset IndexSlotOffset DEFAULT(); // Corner vertex handles, or an extras record's bone and joint index run
+    SlotOffset AuxIndices DEFAULT(); // An extras record's bone adjacency and ring index run
     uint32_t ModelSlot DEFAULT(InvalidSlot);
     uint32_t TriangleSlot DEFAULT(InvalidSlot);
     uint32_t CornerClassMode DEFAULT(InvalidOffset);
@@ -17,5 +18,5 @@ struct MeshRecord {
     uint32_t PrimitiveMaterialOffset DEFAULT(InvalidOffset);
     ElementLayers Layers DEFAULT();
     // Rounds the record to whole cache lines, so each record's display fields start one.
-    GpuArray<uint32_t, 8> Padding DEFAULT();
+    GpuArray<uint32_t, 6> Padding DEFAULT();
 };

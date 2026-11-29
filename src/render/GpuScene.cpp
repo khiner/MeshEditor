@@ -12,6 +12,7 @@ MeshRecord BuildMeshRecord(const GpuBuffers &buffers, const MeshStore &meshes, u
         return {
             .VertexSlot = arenas.Vertices.Buffer.Slot,
             .IndexSlotOffset = {render.ExtrasFaces.Buffer.Slot, record.ExtrasFaces.Offset},
+            .AuxIndices = {render.ExtrasEdges.Buffer.Slot, record.ExtrasEdges.Offset},
             .ModelSlot = buffers.Instances.TransformBuffer.Slot,
             .Connectivity = {.Tables = meshes.GetElementTables(store_id)},
         };

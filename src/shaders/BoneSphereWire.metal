@@ -39,7 +39,7 @@ using BoneSphereWireMeshOutput = metal::mesh<EdgeQuadVaryings, void, 128u, 64u, 
     if (thread_index >= 32u) return;
 
     DrawData draw = work.Draw;
-    draw.IndexSlotOffset = work.Primitive.AuxIndices;
+    draw.IndexSlotOffset = work.AuxIndices;
     const auto a = BoneSphereWirePosition(scene, draw, thread_index * 2u);
     const auto b = BoneSphereWirePosition(scene, draw, thread_index * 2u + 1u);
     const float4 color = float4(bone_joint_wire_color(scene, scene.InstanceState(draw)), 1.0f);

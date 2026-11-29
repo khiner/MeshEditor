@@ -1,11 +1,9 @@
 #pragma once
 
-#include "gpu/SlotOffset.h"
+#include "gpu/Types.h"
 
 // One primitive's meshlet range and LOD roots.
 struct PrimitiveRecord {
-    // Optional kind-specific indices for bone adjacency and ring geometry.
-    SlotOffset AuxIndices DEFAULT();
     uint32_t PrimitiveIndex DEFAULT();
     uint32_t Topology DEFAULT(); // Triangle, line or point, and one material can have all three
     uint32_t PrimitiveMaterialOffset DEFAULT(InvalidOffset);

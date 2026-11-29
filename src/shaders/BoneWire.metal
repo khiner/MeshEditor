@@ -95,7 +95,7 @@ using BoneWireMeshOutput = metal::mesh<EdgeQuadVaryings, void, 48u, 24u, metal::
     if (thread_index >= 12u) return;
 
     DrawData draw = work.Draw;
-    draw.IndexSlotOffset = work.Primitive.AuxIndices;
+    draw.IndexSlotOffset = work.AuxIndices;
     const auto a = BoneWireMeshVertexAt(scene, draw, thread_index * 2u);
     const auto b = BoneWireMeshVertexAt(scene, draw, thread_index * 2u + 1u);
     EmitStroke(output, thread_index, scene, a.Position, b.Position, a.Color);

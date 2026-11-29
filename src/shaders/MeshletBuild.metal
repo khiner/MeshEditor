@@ -505,7 +505,7 @@ kernel void MeshletBuildPrimitives(uint lane [[thread_index_in_threadgroup]], BU
     const uint source_primitive = WorkGroupElement(bindless,j.Materials,p);
     BindlessBufferMutable(uint,bindless.Buffer,pc.PrimitiveRoutesSlot)[j.PrimitiveRoutes + 3u*source_primitive + j.Topology] = j.PrimitiveHandle+p;
     BindlessBufferMutable(PrimitiveRecord, bindless.Buffer, pc.PrimitivesSlot)[j.PrimitiveAddress + p] = {
-        .AuxIndices = j.AuxIndices, .PrimitiveIndex = source_primitive, .Topology = j.Topology, .PrimitiveMaterialOffset = j.Mesh.PrimitiveMaterialOffset,
+        .PrimitiveIndex = source_primitive, .Topology = j.Topology, .PrimitiveMaterialOffset = j.Mesh.PrimitiveMaterialOffset,
         .TriangleOffset = j.TriangleOffset + prim[1], .TriangleCount = prim[0],
         .MeshletCount = prim[7], .Level0Count = prim[7], .LodRootNode = node, .LodFinestNode = node,
         .LodAttributes = ~0u,
