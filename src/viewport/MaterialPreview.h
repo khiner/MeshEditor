@@ -46,8 +46,9 @@ void Reset(MaterialPreviewScene &, state::Registry &);
 
 // The image of the preview of the material, or of the first output of the node at `path` in its graph, at `extent` logical pixels.
 // The frame's viewport submission renders the image, so the frame that asks draws it.
-const mtl::Texture &ShowMaterialPreview(state::Registry &, state::Entity material, std::span<const state::Entity> path, numeric::uvec2 extent);
+// Returns null while the pipelines the preview shades with compile in the background and its last frame drew another display.
+const mtl::Texture *ShowMaterialPreview(state::Registry &, state::Entity material, std::span<const state::Entity> path, numeric::uvec2 extent);
 // Renders the preview the frame's UI showed.
 void SubmitMaterialPreview(state::Registry &);
-// Whether the last viewport submission ray traced a preview, whose image then refines over frames.
-bool MaterialPreviewTraced(const state::Registry &);
+// Whether the image of the preview the last viewport submission rendered differs from a first frame's: its rays refine over frames, or it waits for its pipelines.
+bool MaterialPreviewInProgress(const state::Registry &);

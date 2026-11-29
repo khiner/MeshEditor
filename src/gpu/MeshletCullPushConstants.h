@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/MeshElementSet.h"
+#include "gpu/MeshletRoute.h"
 
 struct MeshletCullPushConstants {
     uint32_t InstanceCount DEFAULT();
@@ -43,7 +44,7 @@ struct MeshletCullPushConstants {
     uint32_t DispatchChunkSize DEFAULT();
     uint32_t RouteMode DEFAULT();
     uint32_t RequiredInstanceFlags DEFAULT();
-    uint32_t RouteMask DEFAULT(0x1ffu);
+    uint32_t RouteMask DEFAULT(AllMeshletRoutes());
     uint32_t PyramidSamplerSlot DEFAULT(InvalidSlot);
     // Counts coarse clusters selected across classification blocks.
     uint32_t CoarseCountSlot DEFAULT(InvalidSlot);

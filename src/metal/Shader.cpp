@@ -146,6 +146,8 @@ LibraryCache::LibraryCache(const Context &ctx, std::filesystem::path shaders_dir
     }
 }
 
+std::unique_ptr<LibraryCache> LibraryCache::CompileCache() const { return std::make_unique<LibraryCache>(Ctx, ShadersDir, ArchivePath, ArchiveMode::Read); }
+
 std::unique_ptr<LibraryCache> LibraryCache::PrewarmCache() const {
     if (!Archive) throw std::runtime_error("Offline pipeline archive is unavailable.");
     return std::make_unique<LibraryCache>(Ctx, ShadersDir, ArchivePath, ArchiveMode::ReadOnly);

@@ -15,3 +15,5 @@ enum class MeshletRoute : uint32_t {
     Overlay = 8,
     Count = 9,
 };
+// The route mask that holds every route.
+constexpr uint32_t AllMeshletRoutes() { return (1u << uint32_t(MeshletRoute::Count)) - 1u; }

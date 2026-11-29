@@ -1,11 +1,23 @@
 #pragma once
 
+#include "gpu/PbrFeature.h"
 #include "metal/Buffer.h"
 #include "render/RayTracingScene.h"
 #include "render/RenderTargets.h"
 #include "viewport/RenderView.h"
 #include "viewport/VideoRecording.h"
 #include "viewport/ViewportRenderGpu.h"
+
+// How a viewport's frames shade.
+struct FrameShading {
+    // The display of the last frame whose pipelines were ready, and the features those pipelines are specialized by.
+    ViewportDisplay Display;
+    PbrFeatureMask Features{};
+    // Of the frame the viewport last asked for.
+    RayTracingMaterials Usage;
+    bool TransparentPatterns{false}; // A drawn material that computes inputs blends or transmits.
+    bool Traces{false}; // The frame's display asks for ray tracing and the device traces rays.
+};
 
 // The live render state of a viewport entity, with the GPU resources its frames render into.
 struct Viewport {
@@ -16,6 +28,8 @@ struct Viewport {
     // The viewport can draw overlays, outlines and wires, and holds the targets they draw into.
     // Set before the viewport first sizes its targets.
     bool Overlays{true};
+    // The pipelines the viewport's display shades with compile in the background, and its frames draw with the display and features of Shading meanwhile.
+    bool Compiling{false};
     state::Entity RenderedScene{state::Null}; // The scene the last submitted frame rendered.
     std::optional<VideoRecording> Recording{};
 
@@ -29,6 +43,7 @@ struct Viewport {
     // Coarse clusters the last cull's cut selected, which the classification accumulates.
     mtl::Buffer MeshletCoarseCount;
     RenderView FrameView{}; // The view instance zero of SceneViewUBO holds.
+    FrameShading Shading;
     RenderPhase RecordedPhase{RenderPhase::Full}; // The phase of the last submitted frame, which a pick's Prepare recording leaves alone.
     // The document or the view changed since the last submitted frame.
     bool RenderRequested{true};
@@ -38,7 +53,11 @@ struct Viewport {
 
 // Requests the viewport's frame and marks its depth pyramid stale.
 void RequestFrame(state::Registry &, state::Entity viewport);
+// The display the viewport's frames draw with: its own, or its last frame's while pipelines compile.
+const ViewportDisplay &FrameDisplay(const state::Registry &, state::Entity viewport);
 RenderView CurrentRenderView(const state::Registry &, state::Entity viewport);
+// Whether pipelines compile for a viewport the registry displays or for the material preview its UI shows.
+bool AwaitingPipelines(const state::Registry &);
 void PrepareSelectionViewport(state::Registry &, state::Entity viewport);
 void ReconcileWorkspace(state::Registry &);
 

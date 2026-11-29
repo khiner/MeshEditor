@@ -26,6 +26,7 @@
 
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
+#include <imspinner.h>
 
 #include <bit>
 #include <format>
@@ -2877,7 +2878,17 @@ void DrawMaterialPreview(state::Registry &r, state::Entity material, std::span<c
     }
     const float width = std::floor(std::min(GetContentRegionAvail().x, GetFontSize() * 16.f));
     if (width < 1.f) return;
-    Image(ImTextureRef{mtl::ImGuiTextureId(*ShowMaterialPreview(r, material, path, uvec2{uint32_t(width)}))}, {width, width});
+    if (const auto *image = ShowMaterialPreview(r, material, path, uvec2{uint32_t(width)})) {
+        Image(ImTextureRef{mtl::ImGuiTextureId(**image)}, {width, width});
+    } else {
+        // The pipelines the preview shades with are compiling.
+        const auto corner = GetCursorScreenPos();
+        const float radius = GetTextLineHeight();
+        SetCursorScreenPos(corner + ImVec2{width * .5f - radius, width * .5f - radius});
+        ImSpinner::SpinnerRotateSegmentsPulsar("##preview", radius, 2.f, GetColorU32(ImGuiCol_Text), 1.1f, 3, 3);
+        SetCursorScreenPos(corner);
+        Dummy({width, width});
+    }
     // A node's value draws unlit, so the world does not reach it.
     if (path.empty()) ui::DrawFields<MaterialPreview>(ui::Edit{r, material});
     else ui::DrawFields<MaterialPreview, &MaterialPreview::World>(ui::Edit{r, material});

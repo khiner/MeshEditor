@@ -1063,34 +1063,16 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool overlay_scene_depth = overlay_behind < 1.f;
     const bool show_overlays = viewport.Overlays && settings.ShowOverlays;
     auto &scene_state = r.Resources.get<GpuSceneState>();
-    const auto &lighting = ActivePbrLighting(r, viewport_entity, settings);
-    auto pbr_features = scene_state.MeshPbrFeatures & MeshMaterialFeatures;
-    if (lighting.UseSceneLights) pbr_features |= PbrFeature::SceneLights;
+    const auto pbr_features = viewport.Shading.Features;
+    const auto &usage = viewport.Shading.Usage;
     const auto view_at = [&](uint32_t offset) -> SceneViewUBO & { return *reinterpret_cast<SceneViewUBO *>(viewport.SceneViewUBO.Contents().data() + offset); };
     auto &canonical = view_at(ubo_offset);
     const auto materials = MaterialsFor(r, canonical);
-    RayTracingMaterials usage;
-    bool ray_tracing = show_rendered && settings.RayTracing.Enabled && settings.DebugChannel == DebugChannel::None;
-    viewport.RayTracingStatus.clear();
     if (!settings.RayTracing.Enabled) {
         viewport.Rays.reset();
         targets.RayTracing.reset();
     }
-    if (ray_tracing) {
-        const auto &ctx = r.Resources.get<mtl::Context>();
-        if (!ctx.Device->supportsFamily(MTL::GPUFamilyApple10) || !ctx.Device->supportsRaytracing()) viewport.RayTracingStatus = "Ray tracing requires an M5 or newer GPU.";
-        else {
-            const bool classify = !is_edit_mode && !canonical.IsTransforming && canonical.RayShadowSamples > 1u && lighting.UseSceneLights && canonical.LightCount;
-            usage = RayTracingMaterialUsage(meshes, buffers, materials, instance_states, classify);
-            // Edit-mode hidden faces require per-hit rejection.
-            if (!is_edit_mode && !HasFeature(pbr_features, PbrFeature::Transmission) && (usage.OpaqueSingleSided || usage.OpaqueDoubleSided)) {
-                pbr_features |= PbrFeature::OpaqueShadows;
-                if (usage.OpaqueSingleSided) pbr_features |= PbrFeature::CullShadowBackfaces;
-            }
-        }
-        ray_tracing = viewport.RayTracingStatus.empty();
-    }
-    const bool ray_blended = usage.Coverage || usage.BlendedTransmission;
+    const bool ray_tracing = HasFeature(pbr_features, PbrFeature::RayTracing);
     const bool ray_glass = HasFeature(pbr_features, PbrFeature::Transmission);
     const bool traced_diffuse = settings.RayTracing.Diffuse == DiffuseLighting::RayTraced;
     const uint32_t canonical_ubo_offset = ubo_offset;
@@ -1103,22 +1085,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     auto &ray_view = view_at(ubo_offset);
     ray_view.LightTileSlot = InvalidSlot;
     ray_view.RayAreaLightSlot = InvalidSlot;
-    // The lights of the view's pose, which a motion blur step captured.
-    const auto lights = [&] {
-        const auto *pose = buffers.RenderPoseFor(ray_view);
-        return (pose ? pose->LightsOf(scene) : scene_buffers.Lights).GetSpan<LightRecord>();
-    }();
-    if (ray_tracing && lighting.UseSceneLights && ray_view.LightCount >= 32u &&
-        std::ranges::any_of(lights, [](const auto &light) { return light.Type != LightType::Directional && light.Range > 0.f && std::isfinite(light.Range); }))
-        pbr_features |= PbrFeature::TiledLights;
-    if (lighting.UseSceneLights && ray_view.LightCount && std::ranges::any_of(lights, [](const auto &light) { return IsAreaLight(light.Type); }))
-        pbr_features |= PbrFeature::AreaLights;
-    if (ray_tracing && HasFeature(pbr_features, PbrFeature::AreaLights) && ray_view.RayShadowSamples > 1u)
-        pbr_features |= PbrFeature::MultipleShadowSamples;
-    if (HasFeature(pbr_features, PbrFeature::MultipleShadowSamples) && (ray_blended || ray_glass) && !usage.ComplexCasterSlots.empty())
-        pbr_features |= PbrFeature::BoundedAreaShadows;
-    ray_view.RayActive = ray_tracing;
-    const bool real_transmission = !ray_tracing && RealTransmission(r, viewport_entity, settings, scene_state.MeshPbrFeatures);
+    const bool real_transmission = !ray_tracing && RealTransmission(r, viewport_entity, settings, pbr_features);
     const auto &samplers = viewport.Samplers;
     if (std::exchange(scene_state.OverlayJobsDirty, false)) BuildOverlayJobs(r, buffers, scene_state.Displays.BoundingBoxes);
     const bool render_silhouette = show_overlays && settings.Overlays.OutlineSelected && !is_excite_mode &&
@@ -1147,28 +1114,16 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
     if (phase == RenderPhase::Prepare) return;
     uint64_t hit_instances{};
-    if (ray_tracing && draw_scene) {
+    if (viewport.Shading.Traces && draw_scene) {
         if (!viewport.Rays) viewport.Rays = std::make_unique<RayTracingScene>(chain.Cmd.Ctx);
         hit_instances = viewport.Rays->Build(chain, meshes, buffers, ray_view, materials, instance_states, r, pipelines.Main);
-        ray_tracing = hit_instances != 0;
         ray_view.RayInstanceCount = viewport.Rays->InstanceCount();
     }
     ray_view.RayActive = ray_tracing;
     if (!ray_tracing && targets.RayTracing) targets.RayTracing->Frames = 0;
-    if (buffers.DrawsNonTriangles()) pbr_features |= PbrFeature::NonTriangleTopology;
-    if (ray_tracing) {
-        pbr_features |= PbrFeature::RayTracing;
-        if (usage.Opaque) pbr_features |= PbrFeature::OpaqueReceiver;
-        if (ray_blended) pbr_features |= PbrFeature::AlphaBlend;
-        if (traced_diffuse) pbr_features |= PbrFeature::TraceDiffuse;
-        if (settings.RayTracing.Reflections) pbr_features |= PbrFeature::TraceReflections;
-    }
-    // A material in view that computes inputs makes its computed lobes live, and the points it shades read them from the pattern words.
     auto &patterns = r.Resources.get<MaterialPatterns>();
-    const auto drawn_patterns = show_rendered ? DrawnPatternFeatures(patterns, meshes, buffers, materials, instance_states) : DrawnPatterns{};
-    pbr_features |= drawn_patterns.Features;
     const auto main_extent = targets.Screen->SceneColorImage.Extent;
-    auto *const pattern_targets = targets.EnsurePatternResources(r.Resources.get<const mtl::Context>(), buffers.Ctx, HasFeature(pbr_features, PbrFeature::Patterns) ? patterns.Words : 0u, ray_tracing ? main_extent.Width * main_extent.Height * RayLightingLobeCount(ray_glass, traced_diffuse) : 0u, drawn_patterns.Transparent);
+    auto *const pattern_targets = targets.EnsurePatternResources(r.Resources.get<const mtl::Context>(), buffers.Ctx, HasFeature(pbr_features, PbrFeature::Patterns) ? patterns.Words : 0u, ray_tracing ? main_extent.Width * main_extent.Height * RayLightingLobeCount(ray_glass, traced_diffuse) : 0u, viewport.Shading.TransparentPatterns);
     const auto timeline_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
     for (auto *view : {&canonical, &ray_view}) {
         view->PatternWordSlot = pattern_targets ? pattern_targets->Words->Slot : InvalidSlot;
@@ -1299,7 +1254,8 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const auto prepare = chain.BeginCompute("LightPrepare", MTL::StageAll);
         encode::BindCompute(prepare, main.LightPrepare, slots, buffers, viewport, ubo_offset);
         prepare.Cmd->SetBuffer(**prepared, 0, 1);
-        prepare->dispatchThreads({ray_view.LightCount, 1, 1}, {32, 1, 1});
+        // A frame that shades with the features of its last one may have no light.
+        if (ray_view.LightCount) prepare->dispatchThreads({ray_view.LightCount, 1, 1}, {32, 1, 1});
         if (HasFeature(pbr_features, PbrFeature::BoundedAreaShadows)) {
             const auto *pose = buffers.RenderPoseFor(ray_view);
             const auto &models = pose ? pose->Transforms : buffers.Instances.TransformBuffer;
@@ -1322,7 +1278,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const auto cull = chain.BeginCompute("LightCull", MTL::StageAll);
         encode::BindCompute(cull, main.LightCull, slots, buffers, viewport, ubo_offset);
         cull.Cmd->SetBuffer(**words, 0, 1);
-        cull->dispatchThreadgroups({tiles * ((ray_view.LightCount + 31u) / 32u), 1, 1}, {32, 1, 1});
+        if (ray_view.LightCount) cull->dispatchThreadgroups({tiles * ((ray_view.LightCount + 31u) / 32u), 1, 1}, {32, 1, 1});
         profile::RecordCounter("LightTileBytes", bytes);
     }
     const bool has_silhouette = render_silhouette && meshlet_fill;
@@ -1356,7 +1312,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                         normal_meshlets > 0u || element_overlay_meshlets > 0u ?
                     0u :
                     uint32_t(MeshletInstanceFlag::Silhouette),
-                .RouteMask = 0x1ffu & ~(1u << uint32_t(MeshletRoute::EditOverlay)),
+                .RouteMask = AllMeshletRoutes() & ~(1u << uint32_t(MeshletRoute::EditOverlay)),
                 .UboOffset = ubo_offset,
                 .PyramidSamplerSlot = pyramid,
             }
@@ -1768,7 +1724,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                         if (viewport.Rays->HasDeformationHistory()) viewport.Rays->BindPreviousPositions(chain.Cmd);
                         else accumulate.Cmd->SetBuffer(*rt.RayQueue, 0, 12);
                     }
-                    accumulate.Cmd->SetBytes(RayFilmReprojectPushConstants{film, camera_view_proj, rt.PreviousCameraProj, rt.PreviousViewProj, clip_to_world, Inverse(rt.PreviousViewProj), uint32_t(object_motion), visibility_pc, uint32_t(viewport.Rays->HasDeformationHistory()), uint32_t(ray_glass || ray_blended)}, 1);
+                    accumulate.Cmd->SetBytes(RayFilmReprojectPushConstants{film, camera_view_proj, rt.PreviousCameraProj, rt.PreviousViewProj, clip_to_world, Inverse(rt.PreviousViewProj), uint32_t(object_motion), visibility_pc, uint32_t(viewport.Rays->HasDeformationHistory()), uint32_t(ray_glass || usage.Coverage || usage.BlendedTransmission)}, 1);
                     BindTextures(chain.Cmd, 4, {*next.Geometry, *previous.Geometry, *next.Normal, *previous.Normal, *targets.Screen->VisibilityDepth, *next.MaterialValidity, *previous.MaterialValidity});
                     accumulate.Cmd->SetTexture(*rt.Guide, 13);
                 } else accumulate.Cmd->SetBytes(film, 1);
@@ -2312,16 +2268,15 @@ void RecordBlurStepsCommandBuffer(state::Registry &r, state::Entity viewport, mt
 
 void ReserveFrameScratch(state::Registry &r) {
     auto &buffers = r.Resources.get<GpuBuffers>();
-    const auto &scene_state = r.Resources.get<const GpuSceneState>();
     uint64_t coverage = 0u;
     bool transmission = false;
     for (const auto [viewport, live] : r.view<const Viewport>().each()) {
         if (!ViewportImageReady(live)) continue;
-        if (r.get<const ViewportDisplay>(viewport).RayTracing.Enabled)
-            r.edit<Viewport>(viewport).SceneViewUBO.SetUsedSize(GpuBuffers::RayViewUboBytes());
+        const auto &display = FrameDisplay(r, viewport);
+        if (display.RayTracing.Enabled) r.edit<Viewport>(viewport).SceneViewUBO.SetUsedSize(GpuBuffers::RayViewUboBytes());
         const auto extent = live.Targets.Screen->SceneColorImage.Extent;
         if (live.Overlays) coverage = std::max<uint64_t>(coverage, uint64_t(extent.Width) * extent.Height);
-        transmission |= RealTransmission(r, viewport, r.get<const ViewportDisplay>(viewport), scene_state.MeshPbrFeatures);
+        transmission |= RealTransmission(r, viewport, display, live.Shading.Features);
     }
     buffers.WireCoverageBuffer.Reserve(coverage * sizeof(uint32_t));
     const GpuBuffers::MeshletFlagWork all{buffers.LodNodeCount, buffers.MeshletInstanceCount};
@@ -2430,6 +2385,83 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
     };
     render_view.ApplyTo(view);
     return view;
+}
+
+namespace {
+bool AsksRays(const ViewportDisplay &display) { return !WorkbenchShading(display.ViewportShading) && display.RayTracing.Enabled && display.DebugChannel == DebugChannel::None; }
+
+// How a frame `display` draws shades the scene as it is.
+FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, const ViewportDisplay &display) {
+    const auto &buffers = r.Resources.get<const GpuBuffers>();
+    const auto &meshes = r.Resources.get<const MeshStore>();
+    const auto &scene_buffers = r.get<const SceneBuffers>(SceneOf(r, viewport_entity));
+    const auto instance_states = scene_buffers.States.GetSpan<uint8_t>();
+    const auto materials = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
+    const auto &lighting = ActivePbrLighting(r, viewport_entity, display);
+    const auto lights = lighting.UseSceneLights ? scene_buffers.Lights.GetSpan<LightRecord>() : std::span<const LightRecord>{};
+    const bool many_shadow_samples = display.RayTracing.ShadowSamples > 1;
+    const bool is_edit_mode = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
+    const bool show_rendered = !WorkbenchShading(display.ViewportShading);
+    FrameShading shading{.Display = display, .Features = r.Resources.get<const GpuSceneState>().MeshPbrFeatures & MeshMaterialFeatures};
+    auto &features = shading.Features;
+    auto &usage = shading.Usage;
+    if (lighting.UseSceneLights) features |= PbrFeature::SceneLights;
+    if (std::ranges::any_of(lights, [](const auto &light) { return IsAreaLight(light.Type); })) features |= PbrFeature::AreaLights;
+    if (buffers.DrawsNonTriangles()) features |= PbrFeature::NonTriangleTopology;
+    shading.Traces = AsksRays(display) && TracesRays(r.Resources.get<const mtl::Context>());
+    if (shading.Traces) {
+        const bool classify = !is_edit_mode && !r.all_of<PendingTransform>(state::Document) && many_shadow_samples && !lights.empty();
+        usage = RayTracingMaterialUsage(meshes, buffers, materials, instance_states, classify);
+    }
+    // Rays trace once the scene has an instance to hit.
+    if (usage.Traceable) {
+        const bool blended = usage.Coverage || usage.BlendedTransmission;
+        features |= PbrFeature::RayTracing;
+        if (usage.Opaque) features |= PbrFeature::OpaqueReceiver;
+        if (blended) features |= PbrFeature::AlphaBlend;
+        if (display.RayTracing.Diffuse == DiffuseLighting::RayTraced) features |= PbrFeature::TraceDiffuse;
+        if (display.RayTracing.Reflections) features |= PbrFeature::TraceReflections;
+        // Edit-mode hidden faces require per-hit rejection.
+        if (!is_edit_mode && !HasFeature(features, PbrFeature::Transmission) && (usage.OpaqueSingleSided || usage.OpaqueDoubleSided)) {
+            features |= PbrFeature::OpaqueShadows;
+            if (usage.OpaqueSingleSided) features |= PbrFeature::CullShadowBackfaces;
+        }
+        if (lights.size() >= 32u &&
+            std::ranges::any_of(lights, [](const auto &light) { return light.Type != LightType::Directional && light.Range > 0.f && std::isfinite(light.Range); }))
+            features |= PbrFeature::TiledLights;
+        if (HasFeature(features, PbrFeature::AreaLights) && many_shadow_samples) {
+            features |= PbrFeature::MultipleShadowSamples;
+            if ((blended || HasFeature(features, PbrFeature::Transmission)) && !usage.ComplexCasterSlots.empty()) features |= PbrFeature::BoundedAreaShadows;
+        }
+    }
+    // A material in view that computes inputs makes its computed lobes live, and the points it shades read them from the pattern words.
+    if (show_rendered) {
+        const auto drawn = DrawnPatternFeatures(r.Resources.get<const MaterialPatterns>(), meshes, buffers, materials, instance_states);
+        features |= drawn.Features;
+        shading.TransparentPatterns = drawn.Transparent;
+    }
+    return shading;
+}
+} // namespace
+
+void StepShading(state::Registry &r, state::Entity viewport_entity, const ViewportDisplay &frame) {
+    auto &compiler = GetPipelines(r).Main.Compiler;
+    // A viewport whose pipelines compile asks again once the compile ends.
+    if (const auto &live = r.get<const Viewport>(viewport_entity); !live.RenderRequested && (!live.Compiling || compiler.Compiling())) return;
+    const auto &asked = r.get<const ViewportDisplay>(viewport_entity);
+    auto shading = ShadingOf(r, viewport_entity, asked);
+    const bool ready = WorkbenchShading(asked.ViewportShading) || compiler.Ready(shading.Features);
+    auto &viewport = r.edit<Viewport>(viewport_entity);
+    if (viewport.Compiling && ready) RequestFrame(r, viewport_entity);
+    viewport.Compiling = !ready;
+    // A frame other than the one the viewport's display asks for shades with the display and features of the last that was.
+    if (!ready || frame != asked) {
+        if (frame != asked) shading = ShadingOf(r, viewport_entity, frame);
+        shading.Display = viewport.Shading.Display;
+        shading.Features = viewport.Shading.Features;
+    }
+    viewport.Shading = std::move(shading);
+    viewport.RayTracingStatus = AsksRays(frame) && !viewport.Shading.Traces ? "Ray tracing requires an M5 or newer GPU." : "";
 }
 
 void WriteViewUniforms(state::Registry &r, state::Entity viewport_entity, const RenderView &view) {

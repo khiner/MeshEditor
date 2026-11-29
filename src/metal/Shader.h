@@ -44,6 +44,9 @@ struct LibraryCache {
     MTL::Library *Get(const std::filesystem::path &relative_path, const std::vector<std::string> &defines = {});
     // Independent read-only cache of the same archive, for background pipeline creation.
     std::unique_ptr<LibraryCache> PrewarmCache() const;
+    // Independent cache of the same archive that compiles what the archive lacks, for background compilation.
+    // What it compiles enters the system compile cache, from which this cache then creates the same pipeline without compiling.
+    std::unique_ptr<LibraryCache> CompileCache() const;
     void Clear();
     // Replaces the archive with every pipeline this write-mode cache created.
     // Call it once, after the last pipeline.

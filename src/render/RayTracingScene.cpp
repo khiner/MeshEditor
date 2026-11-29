@@ -96,7 +96,7 @@ void RayTracingScene::InvalidatePositions(bool canonical_geometry) {
     Data->CanonicalGeometryDirty |= canonical_geometry;
 }
 bool RayTracingScene::PreviousCameraInsideMedium() const { return Data->CameraMedia().Count != 0u; }
-uint32_t RayTracingScene::InstanceCount() const { return Data->Top ? uint32_t(Data->Instances.Length() / sizeof(MTL::IndirectAccelerationStructureInstanceDescriptor)) : 0u; }
+uint32_t RayTracingScene::InstanceCount() const { return Data->Top && Data->Instances ? uint32_t(Data->Instances.Length() / sizeof(MTL::IndirectAccelerationStructureInstanceDescriptor)) : 0u; }
 uint64_t RayTracingScene::Revision() const { return Data->Revision; }
 uint64_t RayTracingScene::GeometryRevision() const { return Data->GeometryRevision; }
 bool TracesRays(const mtl::Context &ctx) { return ctx.Device->supportsFamily(MTL::GPUFamilyApple10) && ctx.Device->supportsRaytracing(); }
@@ -121,6 +121,7 @@ RayTracingMaterials RayTracingMaterialUsage(const MeshStore &meshes, const GpuBu
         }
         const auto *record = meshes.TryGet(mesh);
         if (!record || !record->TriangleCount) continue;
+        usage.Traceable = true;
         const auto assignments = meshes.Arenas().PrimitiveMaterials.Get(record->PrimitiveMaterials);
         meshes.ForEachPrimitive(*record, [&](ElementHandle, const PrimitiveRecord &primitive) {
             if (primitive.Topology != 0u || !primitive.TriangleCount) return;
@@ -345,8 +346,26 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     }
     profile::RecordCounter("RayPositionNamespaces", position_roots.size());
     profile::RecordCounter("RayDistinctPoseInputs", pose_equivalents.size());
+    const auto build_top = [&](uint64_t instances, uint64_t bytes, uint64_t count, bool resize) {
+        acceleration();
+        const auto desc = NS::TransferPtr(MTL4::InstanceAccelerationStructureDescriptor::alloc()->init());
+        desc->setInstanceDescriptorType(MTL::AccelerationStructureInstanceDescriptorTypeIndirect);
+        desc->setInstanceDescriptorStride(sizeof(MTL::IndirectAccelerationStructureInstanceDescriptor));
+        desc->setInstanceDescriptorBuffer({instances, bytes});
+        desc->setInstanceCount(count);
+        if (resize) out.Top = std::make_unique<Structure>(ctx, desc.get());
+        encoder->barrierAfterEncoderStages(MTL::StageAccelerationStructure, MTL::StageAccelerationStructure, MTL4::VisibilityOptionDevice);
+        out.Top->Build(encoder, desc.get());
+    };
     if (native.empty()) {
-        out.Top.reset();
+        // A structure without instances, which a frame that shades with the features of its last one traces without a hit.
+        // Metal takes no null instance buffer, and reads nothing of this one.
+        if (!out.Top || out.Instances) {
+            out.Instances = {};
+            build_top(out.Environment.Address(), out.Environment.Length(), 0u, true);
+            ++out.Revision;
+            ++out.GeometryRevision;
+        }
         out.PreviousPositions = {};
         out.PoseSnapshotValid = false;
         return {};
@@ -418,16 +437,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     if (history_invalid || mappings_changed || identity_changed) ++out.GeometryRevision;
     profile::RecordCounter("RayTlasBuilds", update_top);
     if (!update_top) return hit_instances;
-    acceleration();
-    const auto desc = NS::TransferPtr(MTL4::InstanceAccelerationStructureDescriptor::alloc()->init());
-    desc->setInstanceDescriptorType(MTL::AccelerationStructureInstanceDescriptorTypeIndirect);
-    desc->setInstanceDescriptorStride(sizeof(native[0]));
     // CPU encoding continues through every shutter sample before this command executes.
-    const uint64_t instance_address = pose ? chain.Cmd.Upload(native_bytes) : out.Instances.Address();
-    desc->setInstanceDescriptorBuffer({instance_address, native_bytes.size()});
-    desc->setInstanceCount(native.size());
-    if (resize_top) out.Top = std::make_unique<Structure>(ctx, desc.get());
-    encoder->barrierAfterEncoderStages(MTL::StageAccelerationStructure, MTL::StageAccelerationStructure, MTL4::VisibilityOptionDevice);
-    out.Top->Build(encoder, desc.get());
+    build_top(pose ? chain.Cmd.Upload(native_bytes) : out.Instances.Address(), native_bytes.size(), native.size(), resize_top);
     return hit_instances;
 }

@@ -4,6 +4,7 @@
 #include "audio/AudioSystem.h"
 #include "metal/ImGuiTexture.h"
 #include "render/GpuBuffers.h"
+#include "render/Pipelines.h"
 #include "render/Textures.h"
 #include "scene/CameraLens.h"
 #include "viewport/ViewCameraOps.h"
@@ -45,11 +46,12 @@ void DisplayViewport(state::Registry &r, state::Entity viewport, bool active) {
 
     dl.ChannelsSetCurrent(1);
     DrawOverlay(r, r.Resources.get<FrameState>(), viewport, active);
-    const auto &status = r.get<const Viewport>(viewport).RayTracingStatus;
-    if (!status.empty()) {
+    const auto &live = r.get<const Viewport>(viewport);
+    // A compile that has ended by the frame after it began shows nothing.
+    if (const char *status = live.Compiling && GetPipelines(r).Main.Compiler.Compiling() ? "Compiling shaders" : live.RayTracingStatus.c_str(); *status) {
         const auto p = ImGui::GetCursorScreenPos();
         const auto extent = r.get<const ViewportPanel>(viewport).Extent;
-        dl.AddText(p + ImVec2{8, float(extent.y) - ImGui::GetTextLineHeight() - 8}, IM_COL32(255, 190, 90, 255), status.c_str());
+        dl.AddText(p + ImVec2{8, float(extent.y) - ImGui::GetTextLineHeight() - 8}, IM_COL32(255, 190, 90, 255), status);
     }
 }
 

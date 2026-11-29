@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Range.h"
+#include "gpu/MeshletRoute.h"
 #include "gpu/MeshletRouteMode.h"
 #include "metal/Command.h"
 
@@ -20,6 +21,7 @@ struct Pipelines;
 struct RenderView;
 struct SceneViewUBO;
 struct Viewport;
+struct ViewportDisplay;
 
 struct MeshVertexChanges {
     state::Entity Entity;
@@ -42,7 +44,7 @@ struct PixelRect {
 struct MeshletCullConfig {
     MeshletRouteMode Mode{MeshletRouteMode::Single};
     uint32_t RequiredInstanceFlags{0};
-    uint32_t RouteMask{0x1ffu};
+    uint32_t RouteMask{AllMeshletRoutes()};
     uint32_t UboOffset{0};
     uint32_t PyramidSamplerSlot{InvalidSlot};
     bool ExactEditGeometry{false};
@@ -92,6 +94,9 @@ constexpr bool IsBlurAccumulate(RenderPhase p) { return p == RenderPhase::BlurAc
 // The view uniforms the viewport's frame reads at `view`, which prefiltering the viewport's studio environment on first use completes.
 SceneViewUBO SceneViewOf(state::Registry &, state::Entity viewport, const RenderView &);
 // Writes the viewport's view uniforms at `view` into instance zero, and its workspace lights.
+// Decides how the viewport's frame, which `frame` draws, shades.
+// While the pipelines the viewport's display shades with compile in the background, the viewport keeps the display of its last frame, and a frame shades with the features of the last one.
+void StepShading(state::Registry &, state::Entity viewport, const ViewportDisplay &frame);
 void WriteViewUniforms(state::Registry &, state::Entity viewport, const RenderView &);
 
 // Size the shared scratch buffers for the largest viewport that has an image.

@@ -11,10 +11,13 @@
 #include "mesh/MeshCreate.h"
 #include "mesh/MeshStore.h"
 #include "metal/Gpu.h"
+#include "metal/PassChain.h"
+#include "metal/RenderTarget.h"
 #include "numeric/Angles.h"
 #include "numeric/QuaternionMath.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBuffers.h"
+#include "render/Pipelines.h"
 #include "render/SceneUpdates.h"
 #include "state/Registry.h"
 #include "viewport/FrameState.h"
@@ -133,7 +136,7 @@ void MaterialPreviewScene::Close::operator()(state::Registry *b) const {
 }
 void Reset(MaterialPreviewScene &preview, state::Registry &) { preview = {}; }
 
-const mtl::Texture &ShowMaterialPreview(state::Registry &r, state::Entity material, std::span<const state::Entity> path, uvec2 extent) {
+const mtl::Texture *ShowMaterialPreview(state::Registry &r, state::Entity material, std::span<const state::Entity> path, uvec2 extent) {
     auto *preview = r.Resources.find<MaterialPreviewScene>();
     if (!preview) preview = &r.Resources.emplace<MaterialPreviewScene>();
     if (!preview->R) Build(r, *preview);
@@ -141,9 +144,26 @@ const mtl::Texture &ShowMaterialPreview(state::Registry &r, state::Entity materi
     b.Resources.get<FrameState>().DisplayFramebufferScale = r.Resources.get<const FrameState>().DisplayFramebufferScale;
     if (b.get<const ViewportPanel>(preview->Viewport).Extent != extent) b.patch<ViewportPanel>(preview->Viewport, [&](ViewportPanel &panel) { panel.Extent = extent; });
     // The image the UI draws this frame holds its size from here on, and the frame's submission fills it.
-    SyncViewportRenderResources(b, preview->Viewport, RenderExtentPx(b, preview->Viewport));
+    const bool sized = SyncViewportRenderResources(b, preview->Viewport, RenderExtentPx(b, preview->Viewport));
     preview->Asked = MaterialPreviewScene::Subject{material, {path.begin(), path.end()}};
-    return b.get<const Viewport>(preview->Viewport).Targets.Screen->FinalColorImage;
+    const auto &viewport = b.get<const Viewport>(preview->Viewport);
+    const auto &image = viewport.Targets.Screen->FinalColorImage;
+    // A viewport that changes its display records nothing for a frame, and a new image then shows as empty.
+    if (sized) {
+        const auto &ctx = b.Resources.get<const mtl::Context>();
+        auto command = ctx.Begin();
+        {
+            mtl::PassChain chain{command};
+            const std::array colors{mtl::ClearColor(*image)};
+            const auto pass = mtl::MakePassDescriptor(colors);
+            chain.BeginRender(pass.get(), "MaterialPreviewClear");
+        }
+        ctx.Commit(std::move(command));
+    }
+    // Another display is the lit material in place of a node's value, or Solid, which is no preview of the subject.
+    // A compile that has ended by the frame after it began shows no spinner.
+    const bool waits = viewport.Compiling && viewport.Shading.Display != b.get<const ViewportDisplay>(preview->Viewport);
+    return waits && GetPipelines(b).Main.Compiler.Compiling() ? nullptr : &image;
 }
 
 void SubmitMaterialPreview(state::Registry &r) {
@@ -190,7 +210,9 @@ void SubmitMaterialPreview(state::Registry &r) {
     SubmitViewports(b);
 }
 
-bool MaterialPreviewTraced(const state::Registry &r) {
+bool MaterialPreviewInProgress(const state::Registry &r) {
     const auto *preview = r.Resources.find<MaterialPreviewScene>();
-    return preview && preview->Shown && RayTracingActive(preview->R->get<const Viewport>(preview->Viewport));
+    if (!preview || !preview->Shown) return false;
+    const auto &viewport = preview->R->get<const Viewport>(preview->Viewport);
+    return viewport.Compiling || RayTracingActive(viewport);
 }

@@ -18,6 +18,7 @@ bool TracesRays(const mtl::Context &);
 
 struct RayTracingMaterials {
     bool Coverage{}, BlendedTransmission{}, Opaque{};
+    bool Traceable{}; // An instance draws triangles, which the scene's acceleration structure holds.
     // All casters outside these instances obey the same opaque triangle culling policy.
     std::vector<uint32_t> ComplexCasterSlots;
     bool CullOpaqueBackfaces{};

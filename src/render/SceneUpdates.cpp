@@ -504,8 +504,8 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
 bool SyncViewportRenderResources(state::Registry &r, state::Entity viewport_entity, uvec2 extent) {
     const auto render_extent = std::bit_cast<mtl::Extent2D>(extent);
     if (render_extent.Width == 0 || render_extent.Height == 0) return false;
-    const bool want_transmission = RealTransmission(r, viewport_entity, r.get<const ViewportDisplay>(viewport_entity), r.Resources.get<const GpuSceneState>().MeshPbrFeatures);
     auto &viewport = r.edit<Viewport>(viewport_entity);
+    const bool want_transmission = RealTransmission(r, viewport_entity, FrameDisplay(r, viewport_entity), viewport.Shading.Features);
     auto &targets = viewport.Targets;
 
     const auto &ctx = r.Resources.get<const mtl::Context>();

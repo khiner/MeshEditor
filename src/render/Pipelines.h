@@ -9,6 +9,8 @@
 #include "render/RenderSchema.h"
 #include "state/Entity.h"
 
+#include <future>
+
 namespace Format = mtl::Format;
 
 // The PBR pipelines specialized to one viewport feature mask.
@@ -42,11 +44,22 @@ struct PbrCompiler {
     // The variant for the mask, compiled on first use.
     // A mask with the patterns feature links the programs of `programs` into its pattern list pass.
     const PbrVariant &Variant(PbrFeatureMask, mtl::ProgramRegistry *programs);
+    // Whether Variant returns the mask's variant without a long compile, which is always so without Background and for an archived variant.
+    // A mask that would compile starts compiling in the background instead, one mask at a time, and is ready once that finishes.
+    bool Ready(PbrFeatureMask);
+    // Whether a background compile is running.
+    bool Compiling() const;
+
+    // An interactive app compiles variants in the background and draws on meanwhile.
+    bool Background{false};
 
 private:
     mtl::LibraryCache &Libraries;
     mtl::PassFormats SceneFormats;
     std::vector<PbrVariant> Variants;
+    // The compile of a mask's pipelines into the system compile cache on a background thread, which returns the mask.
+    std::future<PbrFeatureMask> Warm;
+    std::vector<PbrFeatureMask> Warmed; // The masks whose pipelines the cache holds.
 };
 
 struct MainPipeline {

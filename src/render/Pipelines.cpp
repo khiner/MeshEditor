@@ -2,6 +2,8 @@
 #include "gpu/BackgroundConstant.h"
 #include "gpu/EditOverlayConstant.h"
 #include "gpu/MeshVertexConstant.h"
+#include "gpu/MeshletVisibilityConstant.h"
+#include "gpu/RayTemporalConstant.h"
 #include "metal/Gpu.h"
 #include "state/Registry.h"
 
@@ -106,9 +108,12 @@ const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask, mtl::ProgramRegistry
     if (patterns) {
         const auto mesh = MeshletSplitVertex("MeshletPatternMesh", non_triangle);
         variant.TransparentPatterns = mtl::MakeMeshPipeline(Libraries, mesh, PbrFunction("PbrTransparentPatternFragment", raster), SceneFormats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteLessEqual);
-        variant.PatternList = &mtl::AddDriver(*programs, [&libraries = Libraries, mesh, depth = SceneFormats.Depth](const NS::Array *functions) {
-            return mtl::MakeMeshPipeline(libraries, mesh, FunctionRef{.Path = "SurfacePattern.metal", .Name = "SurfacePatternListFragment", .BinaryLinking = true}, {{}, depth}, {}, DepthTestNoWriteLessEqual, functions);
-        });
+        // A background compile passes no programs, and leaves the pattern list pass, which links them, to the variant's first use.
+        if (programs) {
+            variant.PatternList = &mtl::AddDriver(*programs, [&libraries = Libraries, mesh, depth = SceneFormats.Depth](const NS::Array *functions) {
+                return mtl::MakeMeshPipeline(libraries, mesh, FunctionRef{.Path = "SurfacePattern.metal", .Name = "SurfacePatternListFragment", .BinaryLinking = true}, {{}, depth}, {}, DepthTestNoWriteLessEqual, functions);
+            });
+        }
     }
     if (HasFeature(mask, PbrFeature::RayTracing)) {
         const auto triangles = mask & ~FeatureBit(PbrFeature::NonTriangleTopology);
@@ -137,6 +142,25 @@ const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask, mtl::ProgramRegistry
     return Variants.emplace_back(std::move(variant));
 }
 
+bool PbrCompiler::Ready(PbrFeatureMask mask) {
+    if (!Background || std::ranges::contains(Variants, mask, &PbrVariant::Mask) || std::ranges::contains(ArchivedVariants, mask)) return true;
+    if (Warm.valid()) {
+        if (Compiling()) return false;
+        Warmed.push_back(Warm.get());
+    }
+    if (std::ranges::contains(Warmed, mask)) return true;
+    Warm = std::async(std::launch::async, [&libraries = Libraries, formats = SceneFormats, mask] {
+        // A failed compile leaves the variant to compile on its first use, which reports the error.
+        try {
+            PbrCompiler{*libraries.CompileCache(), formats}.Variant(mask, nullptr);
+        } catch (...) {}
+        return mask;
+    });
+    return false;
+}
+
+bool PbrCompiler::Compiling() const { return Warm.valid() && Warm.wait_for(std::chrono::seconds{0}) != std::future_status::ready; }
+
 MainPipeline::MainPipeline(mtl::LibraryCache &libraries)
     : Background{CreateBackgroundPipeline(libraries, SceneFormats(), {Blend}, false)},
       TransmissionComposite{CreateQuadPipeline(libraries, SceneFormats(), "TransmissionComposite.metal", "TransmissionCompositeFragment", PremultipliedBlend)},
@@ -162,8 +186,8 @@ MainPipeline::MainPipeline(mtl::LibraryCache &libraries)
       RayShadowBounds{libraries, {"RayShadowBounds.metal", "PrepareRayShadowBounds"}},
       RayBilateral{libraries, {"RayTemporal.metal", "RayBilateral"}},
       RayAccumulate{libraries, {"RayTemporal.metal", "RayAccumulate"}},
-      RayFilmReproject{libraries, {"RayTemporal.metal", "RayFilmReproject", {BoolConstant(0u, false)}}},
-      RayFilmReprojectLayer{libraries, {"RayTemporal.metal", "RayFilmReproject", {BoolConstant(0u, true)}}},
+      RayFilmReproject{libraries, {"RayTemporal.metal", "RayFilmReproject", {BoolConstant(RayTemporalConstant::FilmLayer, false)}}},
+      RayFilmReprojectLayer{libraries, {"RayTemporal.metal", "RayFilmReproject", {BoolConstant(RayTemporalConstant::FilmLayer, true)}}},
       RayEnvironmentRows{libraries, {"RayEnvironment.metal", "RayEnvironmentRowsKernel"}},
       RayEnvironmentMarginal{libraries, {"RayEnvironment.metal", "RayEnvironmentMarginalKernel"}},
       RayClassify{libraries, {"RayClassify.metal", "RayClassify"}},
@@ -177,8 +201,8 @@ MainPipeline::MainPipeline(mtl::LibraryCache &libraries)
       TransparencyResolve{CreateQuadPipeline(libraries, SceneFormats(), "Transparency.metal", "TransparencyResolveFragment", NoBlend)},
       MeshletVisibilityOpaque{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityOpaqueFragment"}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
       MeshletVisibilityCoverage{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityPrimitiveFragment"}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
-      MeshletVisibilityLayer{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityLayerFragment", {BoolConstant(0u, false)}}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
-      MeshletVisibilityMotion{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityLayerFragment", {BoolConstant(0u, true)}}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
+      MeshletVisibilityLayer{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityLayerFragment", {BoolConstant(MeshletVisibilityConstant::MotionLayer, false)}}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
+      MeshletVisibilityMotion{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityLayerFragment", {BoolConstant(MeshletVisibilityConstant::MotionLayer, true)}}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
       MeshletEditEdges{StrokePipeline(libraries, {"MeshletEditOverlay.metal", "MeshletEditEdgeMesh"}, true)},
       MeshletEditSmoothEdges{StrokePipeline(libraries, {"MeshletEditOverlay.metal", "MeshletEditEdgeMesh"})},
       VertexBlockPoints{CreateMeshPipeline(libraries, FunctionRef{"VertexPoint.metal", "VertexPointFragment"}, OverlayFormats(), {Blend}, DepthTestNoWriteLessEqual, {"VertexBlockOverlay.metal", "VertexBlockPointMesh"})},

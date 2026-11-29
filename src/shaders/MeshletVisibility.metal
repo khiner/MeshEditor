@@ -1,5 +1,6 @@
 #include "VisibilityCoverage.metal"
-constant bool MotionLayer [[function_constant(0)]];
+#include "gpu/MeshletVisibilityConstant.h"
+constant bool MotionLayer [[function_constant(uint(MeshletVisibilityConstant::MotionLayer))]];
 
 fragment uint MeshletVisibilityOpaqueFragment(uint primitive_id [[primitive_id]]) {
     return primitive_id;

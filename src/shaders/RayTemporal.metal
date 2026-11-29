@@ -11,7 +11,8 @@
 #include "RayWork.h"
 #include "RayHistory.h"
 #include "RayDeformationSurface.h"
-constant bool FilmLayer [[function_constant(0)]];
+#include "gpu/RayTemporalConstant.h"
+constant bool FilmLayer [[function_constant(uint(RayTemporalConstant::FilmLayer))]];
 #include "gpu/RayFilmPushConstants.h"
 #include "gpu/RayReconstructPushConstants.h"
 using namespace eevee_denoise;

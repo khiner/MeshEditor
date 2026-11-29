@@ -201,11 +201,8 @@ bool WritePatterns(state::Registry &r) {
     const auto value_slot = m.Resources.get<const GpuBuffers>().OpValues.Buffer.Slot;
     const auto programs = m.view<const MaterialProgram, const Material>();
     const auto &value = r.Resources.get<const MaterialGraphChanges>().Value;
-    if (!value && std::ranges::none_of(programs, [&](state::Entity e) { return m.get<const MaterialProgram>(e).Program.has_value(); })) {
-        const bool held = bool(patterns.Records);
-        if (held) Reset(patterns, r);
-        return held;
-    }
+    // Records that are held stay without a program, since a frame that shades with the features of its last one reads them.
+    if (!patterns.Records && !value && std::ranges::none_of(programs, [&](state::Entity e) { return m.get<const MaterialProgram>(e).Program.has_value(); })) return false;
     const auto count = r.Resources.get<const MaterialRecords>().Count<PBRMaterial>();
     patterns.Count = count;
     patterns.Values.clear();

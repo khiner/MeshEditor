@@ -42,6 +42,7 @@
 #include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
+#include "render/Pipelines.h"
 #include "render/Textures.h"
 #include "scene/CameraLens.h"
 #include "scene/Entity.h"
@@ -1092,7 +1093,7 @@ void CompareValidationImages(state::Registry &r, ValidationSession &session, std
     const std::array<const mtl::Texture *, 2> expected{&session.Live, &r.get<const Viewport>(FirstViewport(r)).Targets.Screen->FinalColorImage};
     const std::array<const mtl::Texture *, 2> restored{&session.Restored.App, &restored_viewport};
     const std::array names{std::format("{}-app", restore), std::format("{}-viewport", restore)};
-    const bool traced_app = MaterialPreviewTraced(r) || std::ranges::any_of(r.view<const Viewport>(), [&](state::Entity e) {
+    const bool traced_app = MaterialPreviewInProgress(r) || std::ranges::any_of(r.view<const Viewport>(), [&](state::Entity e) {
                                 return Displayed(r, e) && RayTracingActive(r.get<const Viewport>(e));
                             });
     const std::array compare{!traced_app, !RayTracingActive(r.get<const Viewport>(FirstViewport(r)))};
@@ -1717,6 +1718,9 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
     auto &r = engine->R;
     const auto &ctx = r.Resources.get<const mtl::Context>();
     InitViewportMedia(r);
+    // An interactive app draws on while pipelines compile, and a render or a benchmark draws each frame as asked.
+    const bool interactive = capture.RenderBasename.empty() && capture.BenchFrames == 0;
+    GetPipelines(r).Main.Compiler.Background = interactive;
 
     auto *const layer = window.Layer();
     layer->setDevice(ctx.Device.get());
@@ -1724,7 +1728,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
     // The layer's own residency set keeps its drawables resident, so the app holds no drawable past its frame.
     ctx.Queue->addResidencySet(layer->residencySet());
     // Disable present pacing for fixed-step rendering and throughput benchmarks.
-    layer->setDisplaySyncEnabled(capture.RenderBasename.empty() && capture.BenchFrames == 0);
+    layer->setDisplaySyncEnabled(interactive);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -1869,7 +1873,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
             const bool ui_matches_scene = ui_revision == scene_revision && ui_hash && ui_hash == previous_ui_hash;
             previous_ui_hash = ui_hash;
             // Background progress is transient; compare only frames drawn after it disappears.
-            const bool validation_ready = validate && !Session(r).HasStaged() && ui_gesture_settled && !ui_has_pending_solves && !HasPendingModalSolves(r);
+            const bool validation_ready = validate && !Session(r).HasStaged() && ui_gesture_settled && !ui_has_pending_solves && !HasPendingModalSolves(r) && !AwaitingPipelines(r);
             const bool present_frame = !validation_ready || ui_matches_scene;
 #else
             constexpr bool present_frame{true};
@@ -2007,7 +2011,7 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
         }
 #ifdef VALIDATE_ACTIONS
         const auto revision = std::pair{Session(r).Revision, RestoreGeneration};
-        if (settled && revision != validated_revision && !Session(r).HasStaged() && !HasPendingModalSolves(r)) {
+        if (settled && revision != validated_revision && !Session(r).HasStaged() && !HasPendingModalSolves(r) && !AwaitingPipelines(r)) {
             const ValidationInputs inputs{
                 .WorkingDir = Paths::Project(),
                 .Workspace = CaptureWorkspace(r),

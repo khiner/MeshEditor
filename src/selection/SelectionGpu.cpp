@@ -34,7 +34,7 @@ bool ElementQuery(const state::Registry &r) {
 } // namespace
 
 bool SelectionThrough(const state::Registry &r, state::Entity viewport) {
-    const auto &display = r.get<const ViewportDisplay>(viewport);
+    const auto &display = FrameDisplay(r, viewport);
     return ElementQuery(r) ? XRayFlag(display) : XRayActive(display);
 }
 

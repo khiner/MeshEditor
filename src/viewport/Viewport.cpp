@@ -109,7 +109,7 @@ DisplayUnion VisibleDisplays(const state::Registry &r) {
     DisplayUnion displays;
     for (const auto viewport : r.view<const Viewport>()) {
         if (!Displayed(r, viewport)) continue;
-        const auto &display = r.get<const ViewportDisplay>(viewport);
+        const auto &display = FrameDisplay(r, viewport);
         const bool overlays = display.ShowOverlays, material = !WorkbenchShading(display.ViewportShading);
         displays.Overlays |= overlays;
         displays.Bones |= overlays && display.Overlays.Bones;
@@ -201,8 +201,13 @@ void TakePendingViewSetup(state::Registry &r, state::Entity viewport) {
     r.replace_if_changed(viewport, rendered);
 }
 
+const ViewportDisplay &FrameDisplay(const state::Registry &r, state::Entity viewport) {
+    const auto &live = r.get<const Viewport>(viewport);
+    return live.Compiling ? live.Shading.Display : r.get<const ViewportDisplay>(viewport);
+}
+
 RenderView CurrentRenderView(const state::Registry &r, state::Entity viewport) {
-    return {ViewCameraOf(r, viewport), RenderExtentPx(r, viewport), r.get<const ViewportDisplay>(viewport)};
+    return {ViewCameraOf(r, viewport), RenderExtentPx(r, viewport), FrameDisplay(r, viewport)};
 }
 
 void ReconcileWorkspace(state::Registry &r) {
@@ -222,9 +227,9 @@ void ReconcileWorkspace(state::Registry &r) {
 namespace {
 RenderView StepViewport(state::Registry &r, state::Entity viewport) {
     const auto view = CurrentRenderView(r, viewport);
-    const bool targets_changed = SyncViewportRenderResources(r, viewport, uvec2{view.Extent.x, view.Extent.y});
-    const auto &live = r.get<const Viewport>(viewport);
-    if (targets_changed || live.RenderedScene != SceneOf(r, viewport) || live.FrameView != view) RequestFrame(r, viewport);
+    if (const auto &live = r.get<const Viewport>(viewport); live.RenderedScene != SceneOf(r, viewport) || live.FrameView != view) RequestFrame(r, viewport);
+    StepShading(r, viewport, view.Display);
+    if (SyncViewportRenderResources(r, viewport, uvec2{view.Extent.x, view.Extent.y})) RequestFrame(r, viewport);
     return view;
 }
 
@@ -243,7 +248,7 @@ void SubmitFrame(state::Registry &r, state::Entity viewport, const RenderView &v
 }
 
 bool MotionBlurActive(const state::Registry &r, state::Entity viewport) {
-    const auto &display = r.get<const ViewportDisplay>(viewport);
+    const auto &display = FrameDisplay(r, viewport);
     if (display.ViewportShading != ViewportShadingMode::MaterialPreview && display.ViewportShading != ViewportShadingMode::Rendered) return false;
     const auto &frame_state = r.Resources.get<const FrameState>();
     if (!display.MotionBlur && !frame_state.Capturing) return false;
@@ -261,7 +266,7 @@ struct BlurSchedule {
 };
 
 BlurSchedule ScheduleOf(const state::Registry &r, state::Entity viewport) {
-    const auto &display = r.get<const ViewportDisplay>(viewport);
+    const auto &display = FrameDisplay(r, viewport);
     const auto mb = EffectiveMotionBlur(display);
     const bool fast = mb.Method == MotionBlurMethod::Fast;
     const auto &range = r.get<const TimelineRange>(state::Document);
@@ -365,7 +370,9 @@ void SubmitViewports(state::Registry &r) {
     const profile::CpuScope scope{"SubmitViewports"};
     std::vector<std::pair<state::Entity, RenderView>> displayed;
     for (const auto viewport : r.view<const Viewport>()) {
-        if (Displayed(r, viewport)) displayed.emplace_back(viewport, StepViewport(r, viewport));
+        if (!Displayed(r, viewport)) continue;
+        // A change of the display the viewport's frames draw with waits for the next frame, whose scene state follows it.
+        if (const auto view = StepViewport(r, viewport); view.Display == FrameDisplay(r, viewport)) displayed.emplace_back(viewport, view);
     }
 
     std::vector<state::Entity> blurring;
@@ -407,6 +414,12 @@ void SubmitViewports(state::Registry &r) {
     ReserveFrameScratch(r);
     for (const auto &[viewport, view] : sharp) SubmitFrame(r, viewport, view);
     SubmitMaterialPreview(r);
+}
+
+bool AwaitingPipelines(const state::Registry &r) {
+    const auto *preview = r.Resources.find<MaterialPreviewScene>();
+    return (preview && preview->Shown && preview->R->get<const Viewport>(preview->Viewport).Compiling) ||
+        std::ranges::any_of(r.view<const Viewport>(), [&](state::Entity viewport) { return Displayed(r, viewport) && r.get<const Viewport>(viewport).Compiling; });
 }
 
 bool RayTracingActive(const Viewport &viewport) {

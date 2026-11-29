@@ -620,8 +620,9 @@ float MeanDifference(std::span<const std::byte> a, std::span<const std::byte> b)
 std::vector<std::byte> PreviewImage(Fixture &f, state::Entity material, std::span<const state::Entity> path = {}) {
     f.P->Settle();
     const mtl::Texture *image{};
-    for (int frame = 0; frame < 8; ++frame) {
-        image = &ShowMaterialPreview(f.R, material, path, {96u, 96u});
+    // The preview draws once the pipelines it shades with have compiled.
+    for (int frame = 0; frame < 8; frame += image != nullptr) {
+        image = ShowMaterialPreview(f.R, material, path, {96u, 96u});
         SubmitViewports(f.R);
         WaitForRender(f.R);
     }
