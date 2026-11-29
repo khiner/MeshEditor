@@ -13,14 +13,12 @@
 #include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
 #include "render/MaterialPatterns.h"
-#include "render/MaterialPreview.h"
 #include "render/RenderChanges.h"
 #include "render/RenderStores.h"
 #include "render/Textures.h"
 #include "scene/Entity.h"
 #include "state/Registry.h"
 #include "timeline/Timeline.h"
-#include "viewport/Viewport.h"
 #include "viewport/ViewportEvents.h"
 
 #include <format>
@@ -28,19 +26,26 @@
 namespace graph {
 // The materials whose graphs changed, the meshes' nodes among them, and anything else every pattern reads: the material records and the document's textures.
 // Meshes holds the meshes whose records or material assignments changed, whose named attributes a pattern may read.
-// Revision counts the changes of anything a preview shows, and each preview the panels hold keeps the revision it shows.
+// Revision counts the changes of anything a preview shows.
 struct MaterialGraphChanges {
     state::DirtySet Changed, Meshes;
     uint64_t Revision{};
     // In a registry that borrows its shading, the owner's revision its pattern records hold.
     uint64_t Borrowed{~uint64_t{0}};
-    struct Preview {
+    // In a registry that borrows its shading, the program that computes the base color of its default record, and the material whose value block the program reads.
+    struct ValueProgram {
         state::Entity Material;
-        NodePath Path;
-        uint64_t Revision;
-        std::weak_ptr<const PreviewImage> Image;
+        MaterialProgram Program;
     };
-    std::vector<Preview> Previews;
+    std::optional<ValueProgram> Value;
+    // Whether the node HasPreviewValue last asked about has a value, as of the revision.
+    struct PreviewValue {
+        state::Entity Material;
+        std::vector<state::Entity> Path;
+        uint64_t Revision;
+        bool Value;
+    };
+    std::optional<PreviewValue> Checked;
 };
 
 namespace {
@@ -195,7 +200,8 @@ bool WritePatterns(state::Registry &r) {
     const auto &m = ShadingRegistry(r);
     const auto value_slot = m.Resources.get<const GpuBuffers>().OpValues.Buffer.Slot;
     const auto programs = m.view<const MaterialProgram, const Material>();
-    if (std::ranges::none_of(programs, [&](state::Entity e) { return m.get<const MaterialProgram>(e).Program.has_value(); })) {
+    const auto &value = r.Resources.get<const MaterialGraphChanges>().Value;
+    if (!value && std::ranges::none_of(programs, [&](state::Entity e) { return m.get<const MaterialProgram>(e).Program.has_value(); })) {
         const bool held = bool(patterns.Records);
         if (held) Reset(patterns, r);
         return held;
@@ -206,7 +212,7 @@ bool WritePatterns(state::Registry &r) {
     patterns.Words = 0u;
     // A pattern reading named attributes reads, for the mesh drawing it, the attribute table resolved on that mesh's record, which each drawn record holds.
     std::vector<uint32_t> drawn;
-    if (std::ranges::any_of(programs, [&](state::Entity e) { return !m.get<const MaterialProgram>(e).Attributes.empty(); })) {
+    if ((value && !value->Program.Attributes.empty()) || std::ranges::any_of(programs, [&](state::Entity e) { return !m.get<const MaterialProgram>(e).Attributes.empty(); })) {
         for (const auto e : r.view<const EvaluatedMesh>())
             if (const auto id = DrawnStoreId(r, e)) drawn.push_back(*id);
         for (const auto e : r.view<const MeshHandle>())
@@ -215,10 +221,9 @@ bool WritePatterns(state::Registry &r) {
     }
     std::vector<MaterialPattern> records(count);
     std::vector<uint32_t> words(count * sizeof(MaterialPattern) / sizeof(uint32_t)); // The records, then their tables
-    for (const auto [material, program, record] : programs.each()) {
-        if (!program.Program || record.Index >= count) continue;
+    const auto write = [&](state::Entity material, const MaterialProgram &program, uint32_t index) {
         const auto *block = m.try_get<const OpValueBlock>(material);
-        auto &pattern = records[record.Index] = {
+        auto &pattern = records[index] = {
             .Program = {.Index = *program.Program, .Needs = program.Needs, .Values = {value_slot, (block ? block->Block.Offset : 0u) + program.Base}},
             .Inputs = program.Inputs,
             .Words = program.Words,
@@ -226,7 +231,11 @@ bool WritePatterns(state::Registry &r) {
         AppendTables(m, r.Resources.get<const MeshStore>(), words, pattern, program.Images, program.Attributes, drawn);
         if (block) patterns.Values.push_back(block->Block);
         patterns.Words = std::max(patterns.Words, program.Words);
+    };
+    for (const auto [material, program, record] : programs.each()) {
+        if (program.Program && record.Index < count) write(material, program, record.Index);
     }
+    if (value) write(value->Material, value->Program, 0u);
     std::memcpy(words.data(), records.data(), count * sizeof(MaterialPattern));
     // Each record's image table and attribute directory are in the records buffer.
     const auto set_slots = [&](std::span<MaterialPattern> records, uint32_t slot) {
@@ -544,6 +553,7 @@ void RegisterMaterialGraphHandlers(state::Registry &r) {
 }
 
 void NoteMaterialValues(state::Registry &r) { ++r.Resources.get<MaterialGraphChanges>().Revision; }
+uint64_t MaterialsRevision(const state::Registry &r) { return r.Resources.get<const MaterialGraphChanges>().Revision; }
 
 void SettleMaterialGraphs(state::Registry &r) {
     auto &all_changes = r.Resources.get<MaterialGraphChanges>();
@@ -587,7 +597,6 @@ void SettleMaterialGraphs(state::Registry &r) {
 }
 
 void ResetPrograms(state::Registry &r) {
-    r.Resources.get<MaterialPatterns>().Previews.reset();
     // A borrower's owner compiled its programs when it settled at the epoch.
     if (OwnsShading(r)) {
         std::vector<state::Entity> materials{std::from_range, r.view<const MaterialGraph>()};
@@ -597,57 +606,47 @@ void ResetPrograms(state::Registry &r) {
     if (WritePatterns(r)) r.Resources.get<RenderChanges>().Materials.emplace(state::Document);
 }
 
-std::optional<ImageTextures> MaterialPreviewOf(state::Registry &r, state::Entity material, std::span<const state::Entity> path) {
+namespace {
+// The node at `path` in the material's graph and the type of its first output, where a preview can show the output as a color.
+std::optional<std::tuple<CookPlan, OpLayout, uint32_t, uint16_t, mx::Type>> PreviewOutput(const state::Registry &r, state::Entity material, std::span<const state::Entity> path) {
+    if (!r.valid(material) || !r.all_of<MaterialGraph>(material)) return {};
+    auto plan = Plan(r, material);
+    const auto node = IndexOf(plan, path);
+    if (node == NoNode || !IsInlineOp(r, plan, node)) return {};
+    auto layout = LayoutOf(r, plan);
+    const auto socket = uint16_t(DefinitionOf(Authored(r, plan.Nodes[node]).get<const Op>(plan.Nodes[node].Entity).Node)->Inputs);
+    const auto type = OutputType(r, plan, layout, node, socket);
+    if (!type || mx::Words(*type) == 0u || mx::Words(*type) > 4u) return {};
+    return std::tuple{std::move(plan), std::move(layout), node, socket, *type};
+}
+} // namespace
+
+bool HasPreviewValue(state::Registry &r, state::Entity material, std::span<const state::Entity> path) {
     auto &changes = r.Resources.get<MaterialGraphChanges>();
-    std::erase_if(changes.Previews, [](const auto &preview) { return preview.Image.expired(); });
-    const auto held = std::ranges::find_if(changes.Previews, [&](const auto &preview) { return preview.Material == material && std::ranges::equal(preview.Path, path); });
-    const auto texture_of = [](std::shared_ptr<const PreviewImage> image) {
-        return ImageTextures{.Image = *image->Display, .Shown = *image->Display, .Width = image->Display.Extent.Width, .Height = image->Display.Extent.Height, .Hold = std::move(image)};
-    };
-    if (held != changes.Previews.end() && held->Revision == changes.Revision) return texture_of(held->Image.lock());
-    const auto viewports = r.view<const Viewport>();
-    if (viewports.empty() || !r.valid(material) || !r.all_of<Material>(material)) return {};
-    constexpr mtl::Extent2D Extent{256u, 256u};
-    const auto view = PreviewView(r, r.get<const Viewport>(*viewports.begin()).SceneViewUBO.GetSpan<SceneViewUBO>()[0], Extent);
-    const auto index = r.get<const Material>(material).Index;
-    std::optional<PreviewValue> value;
-    std::optional<mtl::Buffer> tables;
-    if (!path.empty()) {
-        // The node's first output, evaluated by a program of its own at the sphere's points.
-        const auto plan = Plan(r, material);
-        const auto node = IndexOf(plan, path);
-        if (node == NoNode || !IsInlineOp(r, plan, node)) return {};
-        const auto layout = LayoutOf(r, plan);
-        const auto socket = uint16_t(DefinitionOf(Authored(r, plan.Nodes[node]).get<const Op>(plan.Nodes[node].Entity).Node)->Inputs);
-        const auto type = OutputType(r, plan, layout, node, socket);
-        if (!type || mx::Words(*type) == 0u || mx::Words(*type) > 4u) return {};
+    if (auto &checked = changes.Checked; !checked || checked->Revision != changes.Revision || checked->Material != material || !std::ranges::equal(checked->Path, path)) {
+        checked = {material, {path.begin(), path.end()}, changes.Revision, PreviewOutput(r, material, path).has_value()};
+    }
+    return changes.Checked->Value;
+}
+
+void ShowNodeValue(state::Registry &r, state::Registry &borrower, state::Entity material, std::span<const state::Entity> path) {
+    auto &value = borrower.Resources.get<MaterialGraphChanges>().Value;
+    value.reset();
+    if (const auto output = PreviewOutput(r, material, path)) {
+        const auto &[plan, layout, node, socket, type] = *output;
         auto graph = OpGraphOf(r, plan, layout, std::array{std::pair{node, socket}}, FiltersOf(r, plan));
-        const bool vector = *type == mx::Type::Vector2 || *type == mx::Type::Vector3 || *type == mx::Type::Vector4;
-        // An integer or boolean shows as the float it converts to.
-        if (*type == mx::Type::Integer || *type == mx::Type::Boolean) ConvertOutput(graph, 0u, mx::Type::Float, node);
+        // The output reaches a color through the conversions MaterialX declares: a number as a gray, and a vector's first three components as red, green and blue.
+        using enum mx::Type;
+        if (type == Integer || type == Boolean) ConvertOutput(graph, 0u, Float, node);
+        if (type == Vector2 || type == Vector4) ConvertOutput(graph, 0u, Vector3, node);
+        if (type != Color3) ConvertOutput(graph, 0u, Color3, node);
         auto &drivers = ops::GetDrivers(r);
         const auto &compiled = ops::CompileShared(drivers, graph.Graph, ops::Domain::Surface);
         ops::LinkCompiled(r, drivers);
-        if (!compiled.Program) return {};
-        auto &buffers = r.Resources.get<GpuBuffers>();
-        const auto *block = r.try_get<const OpValueBlock>(material);
-        MaterialPattern pattern{
-            .Program = {.Index = *compiled.Index, .Needs = compiled.Program->Needs, .Values = {buffers.OpValues.Buffer.Slot, (block ? block->Block.Offset : 0u) + graph.Base}},
-            .Words = mx::Words(compiled.Program->Outputs.front()),
-        };
-        // The program's tables, where an attribute directory of no mesh record reads its table holding no attribute.
-        std::vector<uint32_t> words;
-        AppendTables(r, r.Resources.get<const MeshStore>(), words, pattern, graph.Images | std::views::transform(&OpImage::Texture) | std::ranges::to<std::vector>(), compiled.Program->Attributes, {});
-        if (!words.empty()) {
-            tables.emplace(buffers.Ctx, std::as_bytes(std::span{words}), mtl::BufferLifetime::Workspace);
-            pattern.Program.Images.Slot = tables->Slot;
-            if (!compiled.Program->Attributes.empty()) pattern.Program.Attributes.Slot = tables->Slot;
+        if (compiled.Program) {
+            value.emplace(material, MaterialProgram{.Program = *compiled.Index, .Needs = compiled.Program->Needs, .Inputs = 1u << uint32_t(PbrInput::BaseColor), .Words = 3u, .Base = graph.Base, .Images = graph.Images | std::views::transform(&OpImage::Texture) | std::ranges::to<std::vector>(), .Attributes = compiled.Program->Attributes});
         }
-        value = PreviewValue{.Program = pattern, .Display = vector ? PreviewDisplay::Vector : PreviewDisplay::Color};
     }
-    auto image = RenderMaterialPreview(r, view, Extent, index, value);
-    if (held != changes.Previews.end()) *held = {material, NodePath{path.begin(), path.end()}, changes.Revision, image};
-    else changes.Previews.push_back({material, NodePath{path.begin(), path.end()}, changes.Revision, image});
-    return texture_of(std::move(image));
+    if (WritePatterns(borrower)) borrower.Resources.get<RenderChanges>().Materials.emplace(state::Document);
 }
 } // namespace graph

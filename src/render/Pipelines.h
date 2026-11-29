@@ -1,10 +1,10 @@
 #pragma once
 
 #include "gpu/Element.h"
+#include "gpu/PbrFeature.h"
 #include "metal/Command.h"
 #include "metal/Program.h"
 #include "metal/Shader.h"
-#include "gpu/PbrFeature.h"
 
 #include "render/RenderSchema.h"
 #include "state/Entity.h"
@@ -25,7 +25,14 @@ struct PbrVariant {
 };
 
 // The material preview's lit pipeline for the features, writing radiance to one HDR color attachment.
-mtl::RenderPipeline MakePbrPreviewPipeline(mtl::LibraryCache &, PbrFeatureMask);
+
+// The feature masks of the variants the pipeline archive holds.
+inline constexpr auto ArchivedVariants = [] {
+    using enum PbrFeature;
+    constexpr auto scene = FeatureBit(SceneLights), lines = FeatureBit(NonTriangleTopology), patterns = FeatureBit(Patterns);
+    constexpr auto lights = scene | AreaLights, lit = lights | OpaqueReceiver | OpaqueShadows | TraceDiffuse | TraceReflections | RayTracing;
+    return std::array{PbrFeatureMask{}, patterns, lines, lines | patterns, scene, scene | patterns, scene | lines, scene | lines | patterns, lit, lit | patterns, lights | patterns};
+}();
 
 // Specializes PBR pipelines to the features each viewport shades with and to the output attachments.
 // Variants stay compiled, so a frame in flight keeps the pipelines it bound.

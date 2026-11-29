@@ -4,8 +4,8 @@
 #include "metal/Buffer.h"
 #include "metal/Image.h"
 #include "metal/Mipmaps.h"
-#include "render/RenderSchema.h"
 #include "project/store/Hash.h"
+#include "render/RenderSchema.h"
 
 struct SampledTexture {
     MTL::Texture *Texture{nullptr};
@@ -29,7 +29,7 @@ struct RenderSamplerSlots {
 // The screen-space targets and the lazily allocated transmission and motion-blur targets.
 struct RenderTargets {
     struct ScreenT {
-        ScreenT(const mtl::Context &, mtl::Extent2D, mtl::BindlessSet &);
+        ScreenT(const mtl::Context &, mtl::Extent2D, mtl::BindlessSet &, bool overlays);
         ~ScreenT();
 
         struct PyramidMip {
@@ -132,7 +132,8 @@ struct RenderTargets {
     };
     std::unique_ptr<PatternResourcesT> Patterns;
 
-    void SetExtent(const mtl::Context &, mtl::Extent2D, mtl::BindlessSet &);
+    // Without overlays, the targets only overlays, outlines and wires draw into hold one texel.
+    void SetExtent(const mtl::Context &, mtl::Extent2D, mtl::BindlessSet &, bool overlays);
     // Returns whether the allocation changed.
     bool EnsureTransmissionResources(const mtl::Context &, mtl::Extent2D, bool wanted);
     bool EnsureMotionBlurResources(const mtl::Context &, bool fast);

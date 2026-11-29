@@ -27,18 +27,19 @@ RenderTargets::ScreenT::Pyramid MakePyramid(const mtl::Context &ctx, mtl::Extent
 }
 } // namespace
 
-RenderTargets::ScreenT::ScreenT(const mtl::Context &ctx, mtl::Extent2D extent, mtl::BindlessSet &slots)
+// The targets of a viewport without overlays retain a single texel so their bindings stay valid.
+RenderTargets::ScreenT::ScreenT(const mtl::Context &ctx, mtl::Extent2D extent, mtl::BindlessSet &slots, bool overlays)
     // Visibility depth remains paired with its IDs throughout shading and selection.
     : VisibilityDepth{mtl::CreateTexture2D(ctx, Format::Depth, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)},
       // Scratch depth exists only inside a pass that clears it, so it holds no memory.
       ScratchDepth{mtl::CreateTexture2D(ctx, Format::Depth, extent, MTL::TextureUsageRenderTarget, 1, MTL::StorageModeMemoryless)},
       VisibilityImage{mtl::CreateTexture2D(ctx, Format::Uint, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)},
-      SilhouetteImage{mtl::CreateTexture2D(ctx, Format::Float2, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)},
+      SilhouetteImage{mtl::CreateTexture2D(ctx, Format::Float2, overlays ? extent : mtl::Extent2D{1, 1}, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)},
       SceneColorImage{mtl::CreateTexture2D(ctx, Format::HdrColor, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite)},
-      OverlayColorImage{mtl::CreateTexture2D(ctx, Format::Color, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)},
+      OverlayColorImage{mtl::CreateTexture2D(ctx, Format::Color, overlays ? extent : mtl::Extent2D{1, 1}, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)},
       FinalColorImage{mtl::CreateTexture2D(ctx, Format::Color, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)},
       DepthPyramid{MakePyramid(ctx, extent, slots)},
-      OutlineOccluderPyramid{MakePyramid(ctx, extent, slots)},
+      OutlineOccluderPyramid{MakePyramid(ctx, overlays ? extent : mtl::Extent2D{1, 1}, slots)},
       NearestSampler{mtl::CreateSampler(ctx, MTL::SamplerMinMagFilterNearest, MTL::SamplerMipFilterNearest, MTL::SamplerAddressModeClampToEdge)},
       Slots{slots} {}
 
@@ -63,8 +64,8 @@ RenderTargets::MotionBlurResourcesT::MotionBlurResourcesT(const mtl::Context &ct
     TileIndirection = mtl::ResidentBuffer{ctx, 2u * tiles.Width * tiles.Height * sizeof(uint32_t)};
 }
 
-void RenderTargets::SetExtent(const mtl::Context &ctx, mtl::Extent2D extent, mtl::BindlessSet &slots) {
-    Screen = std::make_unique<ScreenT>(ctx, extent, slots);
+void RenderTargets::SetExtent(const mtl::Context &ctx, mtl::Extent2D extent, mtl::BindlessSet &slots, bool overlays) {
+    Screen = std::make_unique<ScreenT>(ctx, extent, slots, overlays);
     Transmission.reset();
     MotionBlur.reset();
     RayTracing.reset();

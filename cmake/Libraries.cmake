@@ -166,7 +166,6 @@ mesheditor_library(MeshEditorRender
     src/render/ClusterLodRepair.cpp
     src/render/GpuBufferOps.cpp
     src/render/MaterialPatterns.cpp
-    src/render/MaterialPreview.cpp
     src/render/Materials.cpp
     src/render/GpuScene.cpp
     src/render/MeshletPatchWork.cpp
@@ -269,6 +268,7 @@ mesheditor_library(MeshEditorEditor
     src/snapshot/SnapshotRoles.cpp
     src/snapshot/Workspace.cpp
     src/VideoRecorder.cpp
+    src/viewport/MaterialPreview.cpp
     src/viewport/Viewport.cpp
     src/viewport/ViewportOps.cpp
 )

@@ -5,6 +5,7 @@
 #include "mesh/MeshStore.h"
 #include "render/GpuBuffers.h"
 #include "state/Registry.h"
+#include "viewport/MaterialPreview.h"
 #include "viewport/Viewport.h"
 
 void SubmitRecordedFrame(state::Registry &r, state::Entity viewport, mtl::Command &&command, RenderPhase phase) {
@@ -42,6 +43,7 @@ bool ViewportImageReady(const Viewport &viewport) {
 
 void WaitForRender(state::Registry &r) {
     const mtl::AutoreleaseScope native_scope;
+    if (const auto *preview = r.Resources.find<MaterialPreviewScene>(); preview && preview->R) WaitForRender(*preview->R);
     auto &resources = r.Resources.get<ViewportRenderResources>();
     if (!resources.RenderPending) return;
 

@@ -13,6 +13,9 @@ struct PBRMaterial;
 struct MainPipeline;
 struct SceneViewUBO;
 
+// Whether the device traces rays as the renderer's shaders need.
+bool TracesRays(const mtl::Context &);
+
 struct RayTracingMaterials {
     bool Coverage{}, BlendedTransmission{}, Opaque{};
     // All casters outside these instances obey the same opaque triangle culling policy.

@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Export the shapes of Blender's material preview scene as OBJ files in res/preview."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+Revision = '9477fa4eb0b99a6a92c95899c32b51e31aead8b1'
+Source = 'release/datafiles/preview.blend'
+# Each exported file by the collection it holds the meshes of, which a preview shape's label is.
+Shapes = {collection: collection.replace(' ', '') for collection in ('Flat', 'Sphere', 'Cube', 'Shader Ball', 'Cloth', 'Fluid')}
+
+# Runs inside Blender: shows every collection, then exports each shape's meshes with their modifiers at viewport levels in Y-up meters.
+Export = '''
+import bpy, sys
+out, shapes = sys.argv[sys.argv.index("--") + 1], eval(sys.argv[sys.argv.index("--") + 2])
+layer = bpy.context.scene.view_layers[0]
+def show(collection):
+    collection.exclude = collection.hide_viewport = collection.collection.hide_viewport = False
+    for child in collection.children: show(child)
+show(layer.layer_collection)
+for o in bpy.data.objects:
+    o.hide_viewport = o.hide_select = False
+    if o.name in layer.objects: o.hide_set(False)
+layer.update()
+for collection, name in shapes.items():
+    bpy.ops.object.select_all(action='DESELECT')
+    for o in bpy.data.collections[collection].objects:
+        if o.type == 'MESH': o.select_set(True)
+    bpy.ops.wm.obj_export(filepath=f"{out}/{name}.obj", export_selected_objects=True, apply_modifiers=True, export_eval_mode='DAG_EVAL_VIEWPORT',
+                          export_normals=True, export_uv=True, export_materials=True, export_triangulated_mesh=False, export_object_groups=False,
+                          export_smooth_groups=False, forward_axis='NEGATIVE_Z', up_axis='Y', path_mode='STRIP')
+'''
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('blender', type=Path, help='Blender source checkout')
+parser.add_argument('--binary', type=Path, default=Path('/Applications/Blender.app/Contents/MacOS/Blender'), help='Blender executable')
+args = parser.parse_args()
+# The file is in git-lfs, which the filters resolve.
+blend = subprocess.check_output(['git', '-C', str(args.blender), 'cat-file', '--filters', f'{Revision}:{Source}'])
+output = Path(__file__).resolve().parents[1] / 'res/preview'
+output.mkdir(exist_ok=True)
+with tempfile.TemporaryDirectory() as scratch:
+    source = Path(scratch) / 'preview.blend'
+    source.write_bytes(blend)
+    script = Path(scratch) / 'export.py'
+    script.write_text(Export)
+    subprocess.run([str(args.binary), '-b', str(source), '--python', str(script), '--', scratch, repr(Shapes)], check=True, stdout=subprocess.DEVNULL)
+    for name in Shapes.values():
+        (output / f'{name}.obj').write_text('\n'.join(line for line in (Path(scratch) / f'{name}.obj').read_text().splitlines() if not line.startswith('#')) + '\n')
+        # A material keeps its name and diffuse color alone, without the specular term the exporter gives every material.
+        materials = [line for line in (Path(scratch) / f'{name}.mtl').read_text().splitlines() if line.startswith(('newmtl ', 'Kd '))]
+        (output / f'{name}.mtl').write_text('\n'.join(line + '\nKs 0 0 0' if line.startswith('Kd ') else line for line in materials) + '\n')
+version = subprocess.check_output([str(args.binary), '--version'], text=True).splitlines()[0]
+provenance = {
+    'source': f'https://projects.blender.org/blender/blender/src/commit/{Revision}/{Source}',
+    'revision': Revision, 'license': 'GPL-2.0-or-later', 'copyright': 'Blender Authors',
+    'source_sha256': hashlib.sha256(blend).hexdigest(),
+    'exporter': version,
+    'layout': 'One OBJ per preview shape, Y up in meters, with the modifiers applied at their viewport levels. The material named Preview marks the faces that draw the previewed material, and each other material gives its faces their diffuse color.',
+    'files': {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(output.glob('*.obj')) + sorted(output.glob('*.mtl'))},
+}
+(output / 'provenance.json').write_text(json.dumps(provenance, indent=2) + '\n')
+print(f'Wrote {len(provenance["files"])} files to {output}', file=sys.stderr)

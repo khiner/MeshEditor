@@ -21,6 +21,7 @@
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceUi.h"
 #include "viewport/FrameState.h"
+#include "viewport/MaterialPreview.h"
 #include "viewport/ViewportConsumerFence.h"
 
 #include <imgui_internal.h>
@@ -2843,7 +2844,7 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
     if (editable && r.all_of<MaterialGraph>(page.Root) && (kind == KindOf<Surface> || kind == KindOf<Op>)) {
         auto path = page.Path;
         if (kind == KindOf<Op>) path.push_back(active);
-        DrawMaterialPreview(r, panel, page.Root, path);
+        DrawMaterialPreview(r, page.Root, path);
     }
     DrawInlineSelection(r, page, node, interactive);
     EndDisabled();
@@ -2868,16 +2869,18 @@ void SettleCanvas(const state::Registry &r, NodesPanel &panel) {
 }
 } // namespace
 
-void DrawMaterialPreview(state::Registry &r, NodesPanel &panel, state::Entity material, std::span<const state::Entity> path) {
+void DrawMaterialPreview(state::Registry &r, state::Entity material, std::span<const state::Entity> path) {
     SeparatorText("Preview");
-    const auto image = MaterialPreviewOf(r, material, path);
-    if (!image) {
+    if (!path.empty() && !HasPreviewValue(r, material, path)) {
         TextWrapped("The preview appears once the node computes a value.");
         return;
     }
-    HoldShownImage(r, path.empty() ? panel.Preview : panel.NodeImage, image->Hold);
-    const float width = std::min(GetContentRegionAvail().x, GetFontSize() * 16.f);
-    Image(ImTextureRef{mtl::ImGuiTextureId(image->Shown)}, {width, width * float(image->Height) / float(image->Width)});
+    const float width = std::floor(std::min(GetContentRegionAvail().x, GetFontSize() * 16.f));
+    if (width < 1.f) return;
+    Image(ImTextureRef{mtl::ImGuiTextureId(*ShowMaterialPreview(r, material, path, uvec2{uint32_t(width)}))}, {width, width});
+    // A node's value draws unlit, so the world does not reach it.
+    if (path.empty()) ui::DrawFields<MaterialPreview>(ui::Edit{r, material});
+    else ui::DrawFields<MaterialPreview, &MaterialPreview::World>(ui::Edit{r, material});
 }
 void HoldShownImage(const state::Registry &r, NodesPanel::ShownImage &shown, std::shared_ptr<const void> hold) {
     shown.Frame = GetFrameCount();

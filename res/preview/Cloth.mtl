@@ -1,0 +1,6 @@
+newmtl Cloth_Sphere
+Kd 0.800000 0.800000 0.800000
+Ks 0 0 0
+newmtl Preview
+Kd 1.000000 0.114698 0.074633
+Ks 0 0 0

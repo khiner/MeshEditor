@@ -1,7 +1,6 @@
 // Fast math that keeps Inf and NaN semantics.
 #pragma METAL fp math_mode(relaxed)
 #include "PbrLighting.h"
-#include "PreviewSurface.h"
 #include "Transparency.metal"
 
 // Scene lights and image-based lighting of a rasterized surface.
@@ -52,26 +51,6 @@ fragment TransparencyStore PbrTransparentFragment(MeshletVertexVaryings meshlet_
 fragment TransparencyStore PbrTransparentPatternFragment(MeshletPatternVaryings meshlet_in [[stage_in]], TRANSPARENT_FRAGMENT_ARGS) {
     const uint pattern_word = FragmentPatternWord(bindless, view, uint2(meshlet_in.Position.xy), meshlet_in.Key);
     return ShadeTransparent(meshlet_in, values, uint(MeshPrimitiveTopology::Triangle), pattern_word, bindless, view, theme, workspace, acceleration, instances, triangles, environment, light_lut);
-}
-
-// The material preview's lit sphere, whose pixels of a material that computes inputs read the words the preview's pattern pass computed.
-fragment float4 PbrPreviewFragment(
-    QuadVaryings quad [[stage_in]],
-    texture2d<uint, access::read> triangles [[texture(0)]],
-    SCENE_ARGS,
-    device const PreviewCorner *corners [[buffer(BufferIndex_PreviewCorners)]],
-    constant MaterialPreviewPushConstants &pc [[buffer(BufferIndex_PushConstants)]],
-    texture2d_array<float> light_lut [[texture(15)]]
-) {
-    const uint2 pixel = uint2(quad.Position.xy);
-    const uint triangle = triangles.read(pixel).r;
-    if (triangle == VisibilityBackground) discard_fragment();
-    const DecodedSurface decoded = DecodePreviewSurface(quad.Position.xy, triangle, corners, view, pc.Material);
-    const Scene scene{bindless, view, theme, workspace};
-    PbrContext ctx{scene, decoded.V};
-    ctx.LightLut = light_lut;
-    ctx.SetSurface(decoded, PixelPatternWord(view, decoded.Topology, pixel));
-    return ShadeRaster(scene, view, ctx, uint(MeshPrimitiveTopology::Triangle), decoded.PointCoord);
 }
 
 fragment float4 PbrVisibilityFragment(

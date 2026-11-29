@@ -97,26 +97,22 @@ __attribute__((always_inline)) inline PbrImageLight ImageLight(const thread Scen
 // Keep each transmissive query outside the emitter-sampling loop's compiled body.
 // Keep these call boundaries: inlining reproduced glass speckles under instrumentation.
 template<bool Glass = true>
-__attribute__((noinline)) float3 AreaRayTransmittance(const thread Scene &scene, const thread RayGeometry &rays,
-    float3 origin, float3 direction, float maximum, bool transmit_glass, RayMediumState media = {}) {
+__attribute__((noinline)) float3 AreaRayTransmittance(const thread Scene &scene, const thread RayGeometry &rays, float3 origin, float3 direction, float maximum, bool transmit_glass, RayMediumState media = {}) {
     return RayTransmittance<Glass>(scene, rays, origin, direction, maximum, transmit_glass, media);
 }
 
-__attribute__((noinline)) float3 AreaRayTransmittanceEmpty(const thread Scene &scene, const thread RayGeometry &rays,
-    float3 origin, float3 direction, float maximum, bool transmit_glass) {
+__attribute__((noinline)) float3 AreaRayTransmittanceEmpty(const thread Scene &scene, const thread RayGeometry &rays, float3 origin, float3 direction, float maximum, bool transmit_glass) {
     return RayTransmittance(scene, rays, origin, direction, maximum, transmit_glass);
 }
 
-__attribute__((noinline)) bool AreaRayOccluded(const thread Scene &scene, const thread RayGeometry &rays,
-    float3 origin, float3 direction, float maximum) {
+__attribute__((noinline)) bool AreaRayOccluded(const thread Scene &scene, const thread RayGeometry &rays, float3 origin, float3 direction, float maximum) {
     return RayOccluded(scene, rays, origin, direction, maximum, OpaqueShadows, CullShadowBackfaces);
 }
 
 #ifdef BOUNDED_AREA_SHADOWS
 #include "AreaShadowConnection.h"
 #endif
-inline float3 AreaShadowVisibility(const thread Scene &scene, const thread RayScene &rays,
-    float3 position, float3 normal, const thread AreaEmitter &emitter, float2 noise, const thread RayMediumState &media) {
+inline float3 AreaShadowVisibility(const thread Scene &scene, const thread RayScene &rays, float3 position, float3 normal, const thread AreaEmitter &emitter, float2 noise, const thread RayMediumState &media) {
     const RayGeometry geometry = rays.Geometry();
     const uint count = max(scene.View.RayShadowSamples, 1u);
 #ifdef BOUNDED_AREA_SHADOWS
@@ -153,8 +149,7 @@ __attribute__((always_inline)) inline uint RaySeed(const thread Scene &scene, co
 // Scales the light by its visibility along shadow rays.
 // Returns false for a light that cannot reach the closure.
 // The primary pass of a camera pixel shares `primary_noise` across lights when each light takes one shadow ray.
-__attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, LightRecord record, thread PbrLight &light,
-    thread uint &rng, bool primary, float2 primary_noise) {
+__attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, LightRecord record, thread PbrLight &light, thread uint &rng, bool primary, float2 primary_noise) {
     constant SceneViewUBO &view = scene.View;
     const thread MeshVaryings &in = ctx.In;
     // Reject zero-contribution punctual lights before tracing their visibility.
@@ -193,7 +188,8 @@ __attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene
             else if (!lit) light.Radiance = float3(0);
         }
 #else
-        else if (RayOccluded(scene, rt.Geometry(), origin, shadow_direction, maximum, OpaqueShadows, CullShadowBackfaces)) light.Radiance = float3(0);
+        else if (RayOccluded(scene, rt.Geometry(), origin, shadow_direction, maximum, OpaqueShadows, CullShadowBackfaces))
+            light.Radiance = float3(0);
 #endif
     }
     return true;
@@ -257,7 +253,7 @@ __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene 
             case DebugChannel::Alpha: dbg = float3(base_color.a); break;
             case DebugChannel::Occlusion: dbg = float3(ao); break;
             case DebugChannel::Emissive: dbg = linearTosRGB(emissive); break;
-            case DebugChannel::BaseColor: dbg = linearTosRGB(base_color.rgb); break;
+            case DebugChannel::BaseColor: dbg = linearTosRGB(max(base_color.rgb, 0.0f)); break;
             case DebugChannel::Metallic: dbg = float3(cl.Metallic); break;
             case DebugChannel::Roughness: dbg = float3(cl.Roughness); break;
             case DebugChannel::ClearcoatFactor: dbg = float3(cl.Clearcoat); break;

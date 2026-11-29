@@ -57,6 +57,7 @@
 #include "ui/InterfaceUi.h"
 #include "ui/MacBackend.h"
 #include "viewport/FrameState.h"
+#include "viewport/MaterialPreview.h"
 #include "viewport/RenderExtent.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/Viewport.h"
@@ -1059,6 +1060,8 @@ ValidationResult RestoreForValidation(
     }
     timings.ResetMs += reset_ms;
     auto *draw_data = RenderValidationApp(restored, inputs);
+    // The restored UI drew its material preview, which a viewport submission renders.
+    SubmitMaterialPreview(restored);
     WaitForRender(restored);
     RenderAppImage(ctx, ui, draw_data, engine.App);
     timings.RenderMs += ElapsedMs(begin);
@@ -1089,9 +1092,9 @@ void CompareValidationImages(state::Registry &r, ValidationSession &session, std
     const std::array<const mtl::Texture *, 2> expected{&session.Live, &r.get<const Viewport>(FirstViewport(r)).Targets.Screen->FinalColorImage};
     const std::array<const mtl::Texture *, 2> restored{&session.Restored.App, &restored_viewport};
     const std::array names{std::format("{}-app", restore), std::format("{}-viewport", restore)};
-    const bool traced_app = std::ranges::any_of(r.view<const Viewport>(), [&](state::Entity e) {
-        return Displayed(r, e) && RayTracingActive(r.get<const Viewport>(e));
-    });
+    const bool traced_app = MaterialPreviewTraced(r) || std::ranges::any_of(r.view<const Viewport>(), [&](state::Entity e) {
+                                return Displayed(r, e) && RayTracingActive(r.get<const Viewport>(e));
+                            });
     const std::array compare{!traced_app, !RayTracingActive(r.get<const Viewport>(FirstViewport(r)))};
     for (uint32_t i = 0; i < restored.size(); ++i) {
         if (restored[i]->Extent != expected[i]->Extent) {
@@ -2015,6 +2018,9 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
                 .MousePos = {-FLT_MAX, -FLT_MAX},
             };
             auto *draw_data = RenderValidationApp(r, inputs);
+            // The UI drew its material preview, which a viewport submission renders.
+            SubmitMaterialPreview(r);
+            WaitForRender(r);
             ValidateRoundTrip(r, nullptr, draw_data, validation_session, *HeadlessValidationRenderer);
             validated_revision = revision;
         }

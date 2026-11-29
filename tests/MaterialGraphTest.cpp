@@ -1,12 +1,11 @@
 #include "GraphFixture.h"
-#include "TestGpu.h"
 #include "action/Io.h"
 #include "gpu/PbrFeature.h"
 #include "graph/MaterialGraphs.h"
 #include "materialx/Library.h"
 #include "render/MaterialComponents.h"
-#include "render/MaterialPreview.h"
 #include "viewport/FrameState.h"
+#include "viewport/MaterialPreview.h"
 #include "viewport/ViewportDisplay.h"
 
 using boost::ut::expect;
@@ -154,25 +153,6 @@ std::vector<std::byte> RayImage(Fixture &f) {
     const auto &image = f.R.get<const Viewport>(FirstViewport(f.R)).Targets.Screen->FinalColorImage;
     return ReadbackImageRgba8(f.R.Resources.get<const mtl::Context>(), image, 0, 0, image.Extent);
 }
-// The largest difference of a channel between the view's image and its material's preview rendered with the view's camera, at the preview sphere's pixels.
-// A pixel at the sphere's edge differs in coverage, so the sphere's pixels whose four neighbors it also covers compare, of which there are more than a thousand.
-int PreviewDifference(Fixture &f, state::Entity material, std::span<const std::byte> image) {
-    const auto &viewport = f.R.get<const Viewport>(FirstViewport(f.R));
-    const auto extent = viewport.Targets.Screen->FinalColorImage.Extent;
-    const auto rendered = RenderMaterialPreview(f.R, viewport.SceneViewUBO.GetSpan<SceneViewUBO>()[0], extent, f.R.get<const Material>(material).Index, {});
-    const auto preview = ReadbackImageRgba8(f.R.Resources.get<const mtl::Context>(), rendered->Display, 0, 0, extent);
-    const auto covered = [&](size_t x, size_t y) { return x < extent.Width && y < extent.Height && preview[(y * extent.Width + x) * 4u + 3u] == std::byte{255}; };
-    int largest = 0;
-    uint32_t sphere = 0;
-    for (size_t p = 0; p < preview.size(); p += 4u) {
-        const size_t x = (p / 4u) % extent.Width, y = (p / 4u) / extent.Width;
-        if (!covered(x, y) || !covered(x - 1u, y) || !covered(x + 1u, y) || !covered(x, y - 1u) || !covered(x, y + 1u)) continue;
-        ++sphere;
-        for (size_t c = 0; c < 3u; ++c) largest = std::max(largest, std::abs(int(preview[p + c]) - int(image[p + c])));
-    }
-    expect(sphere > 1000u);
-    return largest;
-}
 // The cube's position mapped into [0.25, 0.75] on each axis, by a multiply and an add.
 state::Entity PositionColor(GraphFixture &f, state::Entity m) {
     const auto multiply = f.Append(m, "multiply", {From("in1", f.Append(m, "position")), Literal("in2", .25f)});
@@ -234,12 +214,8 @@ struct GraphEquivalence {
     Side Reference, Graphed;
     // Ray traces the view, with a mirror floor whose reflection rays hit the scene.
     bool Ray{};
-    // Each material has a preview, and the two previews are alike too.
-    bool Preview{};
     // Each image renders alike again after the shaders recompile.
     bool Recompile{};
-    // Each image is within one level of its material's preview rendered with the view's camera.
-    bool Lit{};
     // The two images differ by at most one level, since a blended pass samples a texture.
     // A program called through a function table samples it with explicit gradients and the blended material with automatic mip selection, which round differently.
     bool Blended{};
@@ -262,7 +238,6 @@ GraphEquivalence ConstantRow(std::string name, const ConstantCase &c, std::funct
             LinkInput(f, material, constant, c.Input);
             return Built{material, ray ? Edit{} : Edit{[&f, constant, c] { SetConstant(f, constant, "value", c.Other); }}}; },
         .Ray = ray,
-        .Preview = !ray,
     };
 }
 // The cube of the case's features and setup.
@@ -292,7 +267,6 @@ GraphEquivalence TextureRow(std::string name, const TextureCase &c, bool ray) {
             LinkInput(f, material, c.Graph(f, material, texture), c.Input);
             return Built{material, {}}; },
         .Ray = ray,
-        .Preview = !ray,
         .Blended = std::string_view{c.Name}.starts_with("blended"),
     };
 }
@@ -314,7 +288,6 @@ std::vector<GraphEquivalence> GraphEquivalences() {
         f.Do(action::object::ShadeSelected{ShadeMode::Smooth});
         SetField(f, material, Offset(&PBRMaterial::RoughnessFactor), .4f);
         return material; }, false));
-    rows.back().Lit = true;
     // A texture input a graph's image lookup computes renders as the material holding the texture does.
     const auto textures = TextureCases();
     for (const auto &c : textures) rows.push_back(TextureRow(std::format("texture {}", c.Name), c, false));
@@ -330,7 +303,7 @@ std::vector<GraphEquivalence> GraphEquivalences() {
             return Built{material, [&f, node] { SetLiteral(f, node, "uvtiling", vec2{3.f, 2.f}); }};
         };
     };
-    rows.push_back({.Name = "checkerboard base_color", .Reference = checkerboard({.9f, .6f, .2f}, {.1f, .2f, .5f}, {0.f, 0.f}), .Graphed = checkerboard({.1f, .2f, .5f}, {.9f, .6f, .2f}, {1.f, 0.f}), .Preview = true});
+    rows.push_back({.Name = "checkerboard base_color", .Reference = checkerboard({.9f, .6f, .2f}, {.1f, .2f, .5f}, {0.f, 0.f}), .Graphed = checkerboard({.1f, .2f, .5f}, {.9f, .6f, .2f}, {1.f, 0.f})});
     // With ray tracing, a mirror floor's reflection rays hit the cube, whose material's graph computes its inputs at the hits as its pixels' pattern does.
     // Each constant input of an opaque cube and a texture lookup render as the material holding them does, and a graph material's own field holds another value.
     // A reflection ray computes the inputs of its first surface only, so a blended cube's far side reads its data inputs.
@@ -400,10 +373,6 @@ std::vector<GraphEquivalence> GraphEquivalences() {
     }
     return rows;
 }
-// The images a side renders, before and after its edit, and its material's previews with them.
-struct Shown {
-    std::vector<std::vector<std::byte>> Images, Previews;
-};
 // The largest difference of a channel between two images.
 int Difference(std::span<const std::byte> a, std::span<const std::byte> b) {
     int largest = 0;
@@ -418,18 +387,14 @@ void Equivalences(GraphFixture &f) {
                 const Scratch scratch{f, std::format("{}-{}", row.Name, name)};
                 const auto [material, edit] = side(f);
                 if (row.Ray) MirrorFloor(f);
-                Shown shown;
+                std::vector<std::vector<std::byte>> shown;
                 const auto show = [&] {
                     const auto image = row.Ray ? RayImage(f) : f.Image();
                     if (row.Recompile) {
                         f.R.Resources.get<FrameState>().RecompileShaders = true;
                         expect(f.Image() == image);
                     }
-                    if (row.Lit) expect(PreviewDifference(f, material, image) <= 1);
-                    const auto preview = row.Preview ? MaterialPreviewOf(f.R, material, {}) : std::nullopt;
-                    expect(preview.has_value() == row.Preview);
-                    if (preview) shown.Previews.push_back(ReadbackImageRgba8(f.R.Resources.get<const mtl::Context>(), std::static_pointer_cast<const PreviewImage>(preview->Hold)->Display, 0, 0, {preview->Width, preview->Height}));
-                    shown.Images.push_back(image);
+                    shown.push_back(image);
                 };
                 show();
                 if (edit) {
@@ -440,9 +405,8 @@ void Equivalences(GraphFixture &f) {
             };
             const auto reference = shown("reference", row.Reference), graphed = shown("graphed", row.Graphed);
             const auto within = [&row](const std::vector<std::byte> &a, const std::vector<std::byte> &b) { return a.size() == b.size() && Difference(a, b) <= int(row.Blended); };
-            expect(std::ranges::equal(graphed.Images, reference.Images, within));
-            expect(graphed.Previews == reference.Previews);
-            if (reference.Images.size() == 2u) expect(reference.Images[1] != reference.Images[0]);
+            expect(std::ranges::equal(graphed, reference, within));
+            if (reference.size() == 2u) expect(reference[1] != reference[0]);
         };
     }
 }
@@ -637,90 +601,115 @@ void ExportRoundTrips(GraphFixture &f, GraphFixture &g, GraphFixture &h) {
 }
 } // namespace
 
-// A second registry on the mtl::Gpu draws the document's materials in place on a mesh of its own, with ray tracing: a graph material that reads a named attribute, and a material of values alone.
-// Each edit of a material reaches the second registry's next frame, a named attribute resolves on its own mesh, and the document's bytes, sampler anisotropy and replay stay as they were.
-void BorrowedShading(GraphFixture &f) {
-    boost::ut::test("borrowed shading") = [&f] {
-        const Scratch scratch{f, "borrowed-shading"};
-        auto &r = f.R;
+// Whether the image's first channel sums higher than its third.
+bool FirstStronger(std::span<const std::byte> pixels) {
+    uint64_t first = 0, third = 0;
+    for (size_t i = 0; i + 4u <= pixels.size(); i += 4u) {
+        first += uint8_t(pixels[i]);
+        third += uint8_t(pixels[i + 2u]);
+    }
+    return first > third;
+}
+// The mean difference of a byte between two images of one size.
+float MeanDifference(std::span<const std::byte> a, std::span<const std::byte> b) {
+    uint64_t sum = 0;
+    for (size_t i = 0; i < a.size(); ++i) sum += uint64_t(std::abs(int(a[i]) - int(b[i])));
+    return float(sum) / float(a.size());
+}
+// The preview's image of the material, or of the first output of the node at the path in its graph, after the frames a UI would draw it in.
+std::vector<std::byte> PreviewImage(Fixture &f, state::Entity material, std::span<const state::Entity> path = {}) {
+    f.P->Settle();
+    const mtl::Texture *image{};
+    for (int frame = 0; frame < 8; ++frame) {
+        image = &ShowMaterialPreview(f.R, material, path, {96u, 96u});
+        SubmitViewports(f.R);
+        WaitForRender(f.R);
+    }
+    return ReadbackImageRgba8(f.R.Resources.get<const mtl::Context>(), *image, 0, 0, image->Extent);
+}
+// A material's preview draws it on each shape, each with its own image, and follows the material's edits.
+// A graph's read of a named attribute resolves on the preview's shape, which stores none, so it shows the read's default.
+// The document's bytes, sampler anisotropy and replay stay as they were.
+void MaterialPreviews(GraphFixture &f) {
+    boost::ut::test("material preview") = [&f] {
+        const Scratch scratch{f, "preview"};
+        const auto material = MaterialCube(f, 0u);
+        SetField(f, material, Offset(&PBRMaterial::BaseColorFactor), vec4{.9f, .1f, .1f, 1.f});
+        std::vector<std::vector<std::byte>> shapes;
+        for (const auto shape : field::EnumValues<PreviewShape>) {
+            f.Do(action::UpdateOf<&MaterialPreview::Shape>(material, shape));
+            f.P->Settle();
+            const auto document = f.P->History.MaterializeLive();
+            shapes.push_back(PreviewImage(f, material));
+            expect(f.P->History.MaterializeLive() == document);
+            // A viewport image holds blue first, and the material is red.
+            expect(!FirstStronger(shapes.back()));
+        }
+        for (size_t a = 0; a < shapes.size(); ++a)
+            for (size_t b = a + 1u; b < shapes.size(); ++b) expect(shapes[a] != shapes[b]);
+        SetField(f, material, Offset(&PBRMaterial::BaseColorFactor), vec4{.1f, .1f, .9f, 1.f});
+        expect(FirstStronger(PreviewImage(f, material)));
+        // The document's cube stores "tint", and its anisotropic filtering leaves its default.
         const auto built = Build(f, TintCube(AttributeDomain::Vertex));
-        // The document's anisotropic filtering leaves its default.
         MaterialView(f);
         f.Do(action::object::AddMaterial{0u, built.Mesh});
         const auto graphed = NewestMaterial(f);
         f.Do(AddMaterialGraph{graphed});
         const auto read = f.Append(graphed, "geompropvalue", {Literal("default", vec3{.1f, .2f, .9f}), Text("geomprop", "tint")});
         LinkInput(f, graphed, read, PbrInput::BaseColor);
-        f.Do(action::object::AddMaterial{1u, built.Mesh});
-        const auto plain = NewestMaterial(f);
-        SetField(f, plain, Offset(&PBRMaterial::BaseColorFactor), vec4{.9f, .1f, .1f, 1.f});
         f.Image();
-        const auto anisotropy = r.Resources.get<const ActiveSamplerAnisotropy>().Value;
-        auto document = f.P->History.MaterializeLive();
-
-        state::Registry b;
-        b.Resources.borrow(*TestGpu);
-        InitEngine(b, &r);
-        SetupDocument(b);
-        action::io::Apply(b, action::io::LoadDefaultScene{});
-        ProcessComponentEvents(b);
-        const auto viewport = FirstViewport(b);
-        b.replace<ViewportPanel>(viewport, ViewportPanel{.Extent = {64, 64}});
-        b.patch<ViewportDisplay>(viewport, [](auto &display) {
-            display.ViewportShading = display.FillMode = ViewportShadingMode::Rendered;
-            display.ShowOverlays = false;
-            display.RayTracing.Enabled = true;
-        });
-        // The second registry's cube draws the material at the document's record index.
-        const auto draw = [&](state::Entity material) {
-            auto &meshes = b.Resources.get<MeshStore>();
-            for (const auto mesh : b.view<const graph::GeometryGraph>()) std::ranges::fill(meshes.EditPrimitiveMaterials(*DrawnStoreId(b, mesh)), r.get<const Material>(material).Index);
-        };
-        const auto image = [&] {
-            // The document settles before the registry that draws its materials.
-            f.P->Settle();
-            ProcessComponentEvents(b);
-            for (int frame = 0; frame < 8; ++frame) {
-                b.edit<Viewport>(viewport).RenderRequested = true;
-                SubmitViewports(b);
-                WaitForRender(b);
-            }
-            expect(RayTracingActive(b.get<const Viewport>(viewport)));
-            const auto &shown = b.get<const Viewport>(viewport).Targets.Screen->FinalColorImage;
-            return ReadbackImageRgba8(TestGpu->get<const mtl::Context>(), shown, 0, 0, shown.Extent);
-        };
-        const auto unchanged = [&] { return f.P->History.MaterializeLive() == document && r.Resources.get<const ActiveSamplerAnisotropy>().Value == anisotropy; };
-
-        const auto unlit = image();
-        draw(graphed);
-        // The second registry's cube stores no "tint", so the read shows its default, which the edit changes.
-        const auto blue = image();
-        expect(blue != unlit);
-        expect(unchanged());
+        const auto anisotropy = f.R.Resources.get<const ActiveSamplerAnisotropy>().Value;
+        expect(FirstStronger(PreviewImage(f, graphed)));
         SetLiteral(f, read, "default", vec3{.9f, .2f, .1f});
-        document = f.P->History.MaterializeLive();
-        const auto red = image();
-        // The two defaults differ in which of the first and third channels is the stronger.
-        const auto first_stronger = [](std::span<const std::byte> pixels) {
-            uint64_t first = 0, third = 0;
-            for (size_t i = 0; i + 4u <= pixels.size(); i += 4u) {
-                first += uint8_t(pixels[i]);
-                third += uint8_t(pixels[i + 2u]);
+        expect(!FirstStronger(PreviewImage(f, graphed)));
+        expect(f.R.Resources.get<const ActiveSamplerAnisotropy>().Value == anisotropy);
+        f.Audit();
+        f.ValidateReplay();
+    };
+}
+// A node's preview draws its first output as a color at the shape's center, through the sRGB transfer: a number as a gray, and a vector's first three components as red, green and blue.
+// A node without such an output has no preview, and the material's preview draws lit again afterwards.
+void ValuePreviews(GraphFixture &f) {
+    struct Value {
+        mx::Type Type;
+        std::vector<uint32_t> Words;
+        vec3 Color;
+    };
+    const auto floats = [](std::initializer_list<float> values) { return values | std::views::transform([](float v) { return std::bit_cast<uint32_t>(v); }) | std::ranges::to<std::vector>(); };
+    const std::vector<Value> values{
+        {mx::Type::Float, floats({.5f}), vec3{.5f}},
+        {mx::Type::Integer, {1u}, vec3{1.f}},
+        {mx::Type::Boolean, {1u}, vec3{1.f}},
+        {mx::Type::Vector2, floats({.2f, .7f}), {.2f, .7f, 0.f}},
+        {mx::Type::Vector3, floats({.2f, .7f, .4f}), {.2f, .7f, .4f}},
+        {mx::Type::Vector4, floats({.2f, .7f, .4f, .9f}), {.2f, .7f, .4f}},
+        {mx::Type::Color3, floats({.8f, .3f, .1f}), {.8f, .3f, .1f}},
+        {mx::Type::Color4, floats({.8f, .3f, .1f, .5f}), {.8f, .3f, .1f}},
+    };
+    boost::ut::test("node value preview") = [&f, values] {
+        const Scratch scratch{f, "value-preview"};
+        const auto material = MaterialCube(f, 0u);
+        f.Do(AddMaterialGraph{material});
+        const auto lit = PreviewImage(f, material);
+        for (const auto &value : values) {
+            const auto node = f.Append(material, "constant");
+            f.Do(OpInputOf(node, "value", action::nodes::OpLiteral{value.Type, value.Words}));
+            const std::array path{node};
+            expect(HasPreviewValue(f.R, material, path));
+            const auto image = PreviewImage(f, material, path);
+            expect(MeanDifference(image, lit) > 8.f);
+            const auto side = size_t(std::sqrt(image.size() / 4u));
+            const auto *center = &image[(side / 2u * side + side / 2u) * 4u];
+            for (size_t c = 0; c < 3u; ++c) {
+                const float encoded = std::pow(value.Color[c], 1.f / 2.2f);
+                // A viewport image holds blue first.
+                expect(std::abs(int(center[2u - c]) - int(std::lround(encoded * 255.f))) <= 1) << std::format("type {} channel {}: {} for {}", uint32_t(value.Type), c, int(center[2u - c]), std::lround(encoded * 255.f));
             }
-            return first > third;
-        };
-        expect(first_stronger(red) != first_stronger(blue));
-
-        draw(plain);
-        const auto first = image();
-        expect(first != red);
-        SetField(f, plain, Offset(&PBRMaterial::BaseColorFactor), vec4{.1f, .9f, .1f, 1.f});
-        document = f.P->History.MaterializeLive();
-        expect(image() != first);
-        expect(unchanged());
-
-        WaitForRender(b);
-        DeinitViewport(b);
+        }
+        const std::array surface{SurfaceNodeOf(f.R, material)};
+        expect(!HasPreviewValue(f.R, material, surface));
+        // The material's preview draws lit again, as its first image within the noise of its rays.
+        expect(MeanDifference(PreviewImage(f, material), lit) < 2.f);
         f.Audit();
         f.ValidateReplay();
     };
@@ -730,6 +719,7 @@ void TestMaterialGraphs() {
     if (!Render) return;
     GraphFixture f, g, h;
     Equivalences(f);
-    BorrowedShading(f);
+    MaterialPreviews(f);
+    ValuePreviews(f);
     ExportRoundTrips(f, g, h);
 }

@@ -20,7 +20,7 @@ std::string UsesText(uint32_t uses);
 // Holds the textures of the image Properties draws this frame, or none, and releases the ones it held once the UI frame before this one completes.
 void HoldShownImage(const state::Registry &, NodesPanel::ShownImage &, std::shared_ptr<const void> hold);
 // Draws the preview of the material, or of the output of the op node at `path` in its graph, filling the panel's width, or else the status.
-void DrawMaterialPreview(state::Registry &, NodesPanel &, state::Entity material, std::span<const state::Entity> path);
+void DrawMaterialPreview(state::Registry &, state::Entity material, std::span<const state::Entity> path);
 // The uses of each subgraph, counted again when the graph revision advances.
 const UseCounts &UsesOf(const state::Registry &, NodesPanel &);
 // Draws the ports of a subgraph's interface, which a built-in subgraph shows read-only.

@@ -26,6 +26,7 @@ struct ShadingOwner;
 struct PatternPasses;
 struct EeveeLut;
 struct Material;
+struct MaterialPreview;
 struct MeshMaterialAssignment;
 struct MeshMaterialSlotSelection;
 struct MaterialVariants;
@@ -39,7 +40,7 @@ struct MaterializedTexture;
 struct ViewportRenderResources;
 struct MaterialPatterns;
 
-using RenderSchema = state::Schema<state::RenderBase, state::RenderCount, GpuBuffers, PosedLayout, MeshEditWork, MeshVertexOverlays, BoundsRun, TalliedRecord, MeshletPositionsDirty, ClusterLodDirty, ClusterLodDemand, MeshDisplayDirty, MeshLayoutDirty, MeshBoundsDirty, GpuSceneState, ObjectGeometry, Hidden, Visibility, SceneLight, ImageLight, Material, MeshMaterialAssignment, MeshMaterialSlotSelection, MaterialVariants, PbrMeshFeatures, Pipelines, RenderChanges, ActiveSamplerAnisotropy, TextureStore, EnvironmentStore, MaterializedTexture, ViewportRenderResources, MaterialPatterns, SceneBuffers, PatternPasses, EeveeLut, MaterialRecords, ShadingOwner>;
+using RenderSchema = state::Schema<state::RenderBase, state::RenderCount, GpuBuffers, PosedLayout, MeshEditWork, MeshVertexOverlays, BoundsRun, TalliedRecord, MeshletPositionsDirty, ClusterLodDirty, ClusterLodDemand, MeshDisplayDirty, MeshLayoutDirty, MeshBoundsDirty, GpuSceneState, ObjectGeometry, Hidden, Visibility, SceneLight, ImageLight, Material, MaterialPreview, MeshMaterialAssignment, MeshMaterialSlotSelection, MaterialVariants, PbrMeshFeatures, Pipelines, RenderChanges, ActiveSamplerAnisotropy, TextureStore, EnvironmentStore, MaterializedTexture, ViewportRenderResources, MaterialPatterns, SceneBuffers, PatternPasses, EeveeLut, MaterialRecords, ShadingOwner>;
 template<typename T>
     requires RenderSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = RenderSchema::Of<T>();

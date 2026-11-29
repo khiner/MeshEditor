@@ -99,6 +99,8 @@ bool RayTracingScene::PreviousCameraInsideMedium() const { return Data->CameraMe
 uint32_t RayTracingScene::InstanceCount() const { return Data->Top ? uint32_t(Data->Instances.Length() / sizeof(MTL::IndirectAccelerationStructureInstanceDescriptor)) : 0u; }
 uint64_t RayTracingScene::Revision() const { return Data->Revision; }
 uint64_t RayTracingScene::GeometryRevision() const { return Data->GeometryRevision; }
+bool TracesRays(const mtl::Context &ctx) { return ctx.Device->supportsFamily(MTL::GPUFamilyApple10) && ctx.Device->supportsRaytracing(); }
+
 RayTracingMaterials RayTracingMaterialUsage(const MeshStore &meshes, const GpuBuffers &buffers, std::span<const PBRMaterial> materials, std::span<const uint8_t> states, bool classify_casters) {
     RayTracingMaterials usage;
     if (states.empty()) return {};

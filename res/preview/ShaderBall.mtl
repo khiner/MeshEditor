@@ -1,0 +1,15 @@
+newmtl Preview
+Kd 1.000000 0.114698 0.074633
+Ks 0 0 0
+newmtl X-DarkGray
+Kd 0.033105 0.033105 0.033105
+Ks 0 0 0
+newmtl X-MidGray
+Kd 0.088982 0.088982 0.088982
+Ks 0 0 0
+newmtl X-MidGray.001
+Kd 0.088982 0.088982 0.088982
+Ks 0 0 0
+newmtl X-White
+Kd 0.640000 0.640000 0.640000
+Ks 0 0 0

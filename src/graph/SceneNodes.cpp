@@ -317,7 +317,7 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
             }
             ui::Describe("Add node graph", "Compute the material's inputs with a node graph. Unlinked inputs, alpha and transmission keep the values below.");
         }
-        DrawMaterialPreview(r, panel, entity, {});
+        DrawMaterialPreview(r, entity, {});
         ui::DrawFields<PBRMaterial>(ui::MaterialEdit{r, entity});
         DrawUsers(r, panel, entity);
     } else if (const auto *texture = r.try_get<const MaterializedTexture>(entity)) {
@@ -371,9 +371,7 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
 
 void DrawPropertiesPanel(state::Registry &r, NodesPanel &nodes, Panel &panel, bool interactive) {
     // Properties releases an image it drew before the last frame and has not drawn since.
-    for (auto *shown : {&nodes.NodeImage, &nodes.Preview}) {
-        if (shown->Hold && shown->Frame + 1 < GetFrameCount()) HoldShownImage(r, *shown, {});
-    }
+    if (auto &shown = nodes.NodeImage; shown.Hold && shown.Frame + 1 < GetFrameCount()) HoldShownImage(r, shown, {});
     if (!panel.Visible) return;
     if (Begin(panel.Name, &panel.Visible)) {
         RenderInteractionControls(r);

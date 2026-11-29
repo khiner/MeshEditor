@@ -86,10 +86,6 @@ RenderPipeline MeshletElementRaster(mtl::LibraryCache &libraries, FunctionRef me
 }
 } // namespace
 
-mtl::RenderPipeline MakePbrPreviewPipeline(mtl::LibraryCache &libraries, PbrFeatureMask mask) {
-    return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, PbrFunction("PbrPreviewFragment", mask), {{Format::HdrColor}}, std::vector<BlendState>{NoBlend}, DepthOff);
-}
-
 PbrCompiler::PbrCompiler(mtl::LibraryCache &libraries, PassFormats scene) : Libraries(libraries), SceneFormats(std::move(scene)) {}
 
 const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask, mtl::ProgramRegistry *programs) {

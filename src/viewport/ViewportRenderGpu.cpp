@@ -1061,7 +1061,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const float overlay_behind = OverlayBehindOpacity(settings, interaction_mode);
     const bool overlays_through = overlay_behind > 0.f;
     const bool overlay_scene_depth = overlay_behind < 1.f;
-    const bool show_overlays = settings.ShowOverlays;
+    const bool show_overlays = viewport.Overlays && settings.ShowOverlays;
     auto &scene_state = r.Resources.get<GpuSceneState>();
     const auto &lighting = ActivePbrLighting(r, viewport_entity, settings);
     auto pbr_features = scene_state.MeshPbrFeatures & MeshMaterialFeatures;
@@ -1328,14 +1328,14 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool has_silhouette = render_silhouette && meshlet_fill;
     const bool need_visibility = meshlet_fill && (show_fill || has_silhouette || overlay_scene_depth);
     const auto wire_flag = uint32_t(WireFlagOf(settings));
-    const bool wire_meshlets = draw_overlays && buffers.FlagWork(wire_flag).Meshlets > 0u;
+    const bool wire_meshlets = draw_overlays && viewport.Overlays && buffers.FlagWork(wire_flag).Meshlets > 0u;
     const uint64_t bone_meshlets = draw_overlays && show_overlays && settings.Overlays.Bones ?
         buffers.FlagWork(uint32_t(MeshletInstanceFlag::Bone)).Meshlets +
             buffers.FlagWork(uint32_t(MeshletInstanceFlag::BoneJoint)).Meshlets :
         0u;
     const uint64_t normal_meshlets = draw_overlays && show_overlays && settings.Selection.FaceNormals ? buffers.FlagWork(uint32_t(MeshletInstanceFlag::FaceNormal)).Meshlets : 0u;
     const uint64_t element_overlay_meshlets = draw_overlays && show_overlays ? buffers.FlagWork(uint32_t(MeshletInstanceFlag::EdgeOverlay)).Meshlets : 0u;
-    const bool vertex_overlays = draw_overlays && !r.view<const MeshVertexOverlays>().empty();
+    const bool vertex_overlays = draw_overlays && viewport.Overlays && !r.view<const MeshVertexOverlays>().empty();
     const bool cull_scene_meshlets =
         (need_visibility || wire_meshlets || bone_meshlets > 0u || normal_meshlets > 0u ||
          element_overlay_meshlets > 0u);
@@ -2320,7 +2320,7 @@ void ReserveFrameScratch(state::Registry &r) {
         if (r.get<const ViewportDisplay>(viewport).RayTracing.Enabled)
             r.edit<Viewport>(viewport).SceneViewUBO.SetUsedSize(GpuBuffers::RayViewUboBytes());
         const auto extent = live.Targets.Screen->SceneColorImage.Extent;
-        coverage = std::max<uint64_t>(coverage, uint64_t(extent.Width) * extent.Height);
+        if (live.Overlays) coverage = std::max<uint64_t>(coverage, uint64_t(extent.Width) * extent.Height);
         transmission |= RealTransmission(r, viewport, r.get<const ViewportDisplay>(viewport), scene_state.MeshPbrFeatures);
     }
     buffers.WireCoverageBuffer.Reserve(coverage * sizeof(uint32_t));

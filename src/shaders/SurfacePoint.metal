@@ -1,7 +1,6 @@
 #pragma once
 // The surface points at which materials' programs compute their inputs.
 #include "OpCall.metal"
-#include "PreviewSurface.h"
 #include "RayPatternHits.h"
 #include "VisibilityDecode.metal"
 #include "gpu/MaterialPattern.h"
@@ -157,22 +156,4 @@ inline void HitSurfacePoint(const thread Scene &scene, const thread RayGeometry 
         if (needs & OpNeedsPosition) neighbor.Position = p.Position + (corners.Position[axis + 1u] - corners.Position[0]) * footprint;
         NeighborTexcoords(neighbor, texcoords, axis, 0xFu, needs);
     }
-}
-
-// Fills the point at a pixel of the preview sphere with the fields `needs` asks for, and its neighbors with those at the next pixel along x and y.
-// The sphere's world space is its object's space, its first texture coordinate set holds its coordinates, and its points hold no named attribute.
-inline void PreviewSurfacePoint(device const BindlessSet &b, float2 pixel, uint triangle, device const PreviewCorner *corners, constant SceneViewUBO &view, uint needs, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
-    const PreviewTriangle resolved = ResolvePreviewTriangle(pixel, triangle, corners, view);
-    const thread PreviewCorner (&c)[3] = resolved.Corners;
-    SurfaceCorners fields;
-    float2 uvs[4][3];
-    for (uint i = 0u; i < 3u; ++i) {
-        fields.Position[i] = float3(c[i].Position);
-        fields.Normal[i] = float3(c[i].Normal);
-        fields.Tangent[i] = float3(c[i].Tangent);
-        fields.Color[i] = float4(1.0f);
-        uvs[0][i] = float2(c[i].Uv);
-    }
-    if (attributes) SurfaceElements(p, b, attributes, uint3(0u), uint3(0u), 0u, resolved.Weights.Value);
-    WeightedSurfacePoint(fields, uvs, 1u, resolved.Weights, needs, p, neighbors, texcoords);
 }

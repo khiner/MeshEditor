@@ -26,7 +26,7 @@ template<> inline constexpr field::SpecTable<SceneLight> Specs<SceneLight>{
     {&SceneLight::Type, {.Help = "Directional lights shine from infinitely far away, point lights in all directions, and spot lights in a cone; rectangles and ellipses emit from a finite surface"}},
 };
 
-// The scene's EXT_lights_image_based light on the document entity.
+// A scene's EXT_lights_image_based light, on the scene entity.
 // Rotation turns the environment and Intensity scales it.
 struct ImageLight {
     quat Rotation{1, 0, 0, 0};

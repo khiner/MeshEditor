@@ -1,0 +1,23 @@
+{
+  "source": "https://projects.blender.org/blender/blender/src/commit/9477fa4eb0b99a6a92c95899c32b51e31aead8b1/release/datafiles/preview.blend",
+  "revision": "9477fa4eb0b99a6a92c95899c32b51e31aead8b1",
+  "license": "GPL-2.0-or-later",
+  "copyright": "Blender Authors",
+  "source_sha256": "703261170a8bc0d73f7c4a5563c9b3243db2befce8bf1e4a480936baec50b92f",
+  "exporter": "Blender 5.3.0",
+  "layout": "One OBJ per preview shape, Y up in meters, with the modifiers applied at their viewport levels. The material named Preview marks the faces that draw the previewed material, and each other material gives its faces their diffuse color.",
+  "files": {
+    "Cloth.obj": "0a92fc6d38b58ceb2a4ea5a38d172e62b2a9c97b3d0f24c415731e957ca7d03f",
+    "Cube.obj": "48521e685774e2e9820b0e9a311ca1a732c4a012f9b56c1fe356f4fae4f2d8e0",
+    "Flat.obj": "479be0da2ea4ac7d56be7a6a05fe31d671f908bdd2cafff7b56c3b8ddc3ef9f3",
+    "Fluid.obj": "e81104aeeab5025a3931071c072ea7892c6858a0f560404e08682eaa256291d6",
+    "ShaderBall.obj": "81fc97f8052a2f9d54015be902f13f73ceb3de133de23de00324d9318a202adf",
+    "Sphere.obj": "002db0fd7ce63f27420518cf2b76c7b5d1ad323a7f9ff0797272464c37151e64",
+    "Cloth.mtl": "6a77d540a027c4a2483ee6ba59ce2fbbccee9b2e8f5182722e5ccc2026886b2c",
+    "Cube.mtl": "9d050e4522eb0ee80fddd355cfe67ad065a6c08447fce3c7c2f4fd4fce56b298",
+    "Flat.mtl": "9d050e4522eb0ee80fddd355cfe67ad065a6c08447fce3c7c2f4fd4fce56b298",
+    "Fluid.mtl": "9d050e4522eb0ee80fddd355cfe67ad065a6c08447fce3c7c2f4fd4fce56b298",
+    "ShaderBall.mtl": "b95f298818f8f746e9de06f627af8ea7da0de7df2ca5ce6d22c67f1c27470ca9",
+    "Sphere.mtl": "9d050e4522eb0ee80fddd355cfe67ad065a6c08447fce3c7c2f4fd4fce56b298"
+  }
+}

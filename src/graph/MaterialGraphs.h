@@ -28,9 +28,14 @@ struct MaterialProgram {
 void RegisterMaterialGraphHandlers(state::Registry &);
 // Notes that a literal of a material's graph, or of a subgraph a graph may use, changed, which the previews show.
 void NoteMaterialValues(state::Registry &);
-// The preview of the material on a sphere under fixed lighting, or of the first output of the op node at `path` in its graph shown at the sphere's points, or none for a node whose output has no value.
-// Renders it when the material, its graph or its textures changed since the image a panel holds was rendered, and the panel's hold keeps the image.
-std::optional<ImageTextures> MaterialPreviewOf(state::Registry &, state::Entity material, std::span<const state::Entity> path);
+// A count that advances when a settle pass finds a graph, a material record or a texture changed, which a preview of a material shows.
+uint64_t MaterialsRevision(const state::Registry &);
+// Whether the node at `path` in the material's graph has a first output a preview can show as a color.
+// The answer for the node last asked about is kept until the materials revision advances.
+bool HasPreviewValue(state::Registry &, state::Entity material, std::span<const state::Entity> path);
+// Makes the default record of `borrower`, which draws the registry's materials, compute its base color as the first output of the node at `path` in the material's graph.
+// The default record computes nothing for an empty path and for a node whose output has no color or whose program faults.
+void ShowNodeValue(state::Registry &, state::Registry &borrower, state::Entity material, std::span<const state::Entity> path);
 // The material as a MaterialX document: its graph's op nodes as MaterialX nodes, a graph output for each linked Surface input, and the material's values for the gltf_pbr inputs no output computes.
 // A subgraph's nodes are written in place of the subgraph node, and a blur reads as its input, as the material computes them.
 std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Registry &, state::Entity material);

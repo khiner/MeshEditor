@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Field.h"
 #include "render/RenderSchema.h"
 #include "state/Entity.h"
 
@@ -14,6 +15,26 @@ struct PBRMaterial;
 struct Material {
     uint32_t Index;
     std::string Name;
+};
+// The shape a material's preview draws it on, by the name Blender's preview scene gives it.
+enum class PreviewShape : uint8_t {
+    Flat,
+    Sphere,
+    Cube,
+    ShaderBall,
+    Cloth,
+    Fluid,
+};
+// How a material's preview shows it.
+struct MaterialPreview {
+    PreviewShape Shape{PreviewShape::Sphere};
+    bool World{false}; // Light the preview with the shown scene's image light.
+
+    bool operator==(const MaterialPreview &) const = default;
+};
+template<> inline constexpr field::SpecTable<MaterialPreview> Specs<MaterialPreview>{
+    {&MaterialPreview::Shape, {.Help = "Object the preview draws the material on"}},
+    {&MaterialPreview::World, {.Help = "Light the preview with the image light of the active viewport's scene"}},
 };
 // Each material's entity by record index, with Null at the default record and at free indices.
 std::vector<state::Entity> MaterialsByIndex(const state::Registry &);

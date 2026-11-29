@@ -39,6 +39,7 @@
 #include "ui/InterfaceTheme.h"
 #include "viewport/FrameState.h"
 #include "viewport/InteractionComponents.h"
+#include "viewport/MaterialPreview.h"
 #include "viewport/RenderExtent.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/ViewportComponents.h"
@@ -405,6 +406,7 @@ void SubmitViewports(state::Registry &r) {
     }
     ReserveFrameScratch(r);
     for (const auto &[viewport, view] : sharp) SubmitFrame(r, viewport, view);
+    SubmitMaterialPreview(r);
 }
 
 bool RayTracingActive(const Viewport &viewport) {
@@ -504,6 +506,8 @@ void AddDefaultSceneContent(state::Registry &r) {
 }
 
 void DeinitViewport(state::Registry &r) {
+    // The preview registry draws with this registry's shading, so it goes first.
+    r.Resources.erase<MaterialPreviewScene>();
     r.Resources.erase<ViewportRenderResources>();
     r.Resources.erase<SelectionSlots>();
     r.clear<Viewport>();

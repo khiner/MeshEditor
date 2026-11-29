@@ -123,7 +123,7 @@ struct NodesPanel : Panel {
         std::shared_ptr<const void> Hold;
         int Frame{};
     };
-    ShownImage NodeImage, Preview; // A node's image or output, and a material's preview
+    ShownImage NodeImage; // A node's image
 };
 
 struct PanelsState {

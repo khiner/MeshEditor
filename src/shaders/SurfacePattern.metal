@@ -57,27 +57,6 @@ kernel void SurfacePatternDriver(
     CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless, view.PatternWordSlot) + PatternPixelWord(view, pixel));
 }
 
-// Calls the preview's program at each pixel of the preview sphere, and writes its output words in order to the pixel's pattern words.
-// The program's record holds its value block, image table and attribute directory, whose absent table its points read.
-kernel void SurfacePatternPreviewDriver(
-    uint2 pixel [[thread_position_in_grid]],
-    texture2d<uint, access::read> triangles [[texture(0)]],
-    device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]],
-    constant SceneViewUBO &view [[buffer(BufferIndex_SceneView)]],
-    device const PreviewCorner *corners [[buffer(BufferIndex_PreviewCorners)]],
-    constant MaterialPattern &pattern [[buffer(BufferIndex_PushConstants)]],
-    OpPrograms programs [[buffer(BufferIndex_Programs)]]
-) {
-    if (pixel.x >= triangles.get_width() || pixel.y >= triangles.get_height()) return;
-    const uint triangle = triangles.read(pixel).r;
-    if (triangle == VisibilityBackground) return;
-    OpPoint p, neighbors[2];
-    float2 texcoords[12];
-    PatternPoint(p, bindless, view, pattern, neighbors, texcoords);
-    PreviewSurfacePoint(bindless, float2(pixel) + 0.5f, triangle, corners, view, pattern.Program.Needs, PatternAttributes(bindless, pattern, InvalidOffset), p, neighbors, texcoords);
-    CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless, view.PatternWordSlot) + PatternPixelWord(view, pixel));
-}
-
 // Writes the dispatch arguments of the ray samples a hit kernel listed, and clears the list for the next hit kernel.
 kernel void SurfacePatternHitArguments(device uint *hits [[buffer(BufferIndex_PatternHits)]]) {
     const uint count = hits[0];

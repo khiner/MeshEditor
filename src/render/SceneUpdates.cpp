@@ -520,7 +520,7 @@ bool SyncViewportRenderResources(state::Registry &r, state::Entity viewport_enti
 
     // The ImGui consumer finishes sampling the old resources before they are recreated.
     (void)ctx.Wait(r.Resources.get<const ViewportConsumerFence>().Value);
-    targets.SetExtent(ctx, render_extent, slots);
+    targets.SetExtent(ctx, render_extent, slots, viewport.Overlays);
     targets.EnsureTransmissionResources(ctx, render_extent, want_transmission);
     {
         const profile::CpuScope scope{"UpdateSamplerSlots"};

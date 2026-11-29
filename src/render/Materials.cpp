@@ -45,6 +45,7 @@ state::Entity AddMaterial(state::Registry &r, const PBRMaterial &value, std::str
     else materials.Update(std::as_bytes(std::span{&value, 1}), uint64_t(index) * sizeof(PBRMaterial));
     const auto e = r.create();
     r.emplace<Material>(e, index, std::move(name));
+    r.emplace<MaterialPreview>(e);
     return e;
 }
 

@@ -10,6 +10,7 @@ struct AudioOutputMix;
 struct ColliderMaterial;
 struct ColliderPolicy;
 struct CollisionFilter;
+struct MaterialPreview;
 struct MaterialVariants;
 struct ModalGain;
 struct ModalSoundControls;
@@ -41,7 +42,7 @@ namespace action {
 using UpdatableComponents = TypeList<
     Transform, PosedLocal, BoneDelta, TransformGizmoState, OrbitToActive, ShadeSmoothAngle,
     ViewportDisplay, AnisotropicFilter, ViewportTheme, InterfaceTheme, TimelineTheme, TimelineNavigation, MaterialPreviewLighting, RenderedLighting,
-    SceneLight, ImageLight, Perspective, Orthographic, MaterialVariants,
+    SceneLight, ImageLight, Perspective, Orthographic, MaterialVariants, MaterialPreview,
     Animations,
     PhysicsSimulationSettings, PhysicsMaterial, PhysicsMotion, PhysicsVelocity, ColliderPolicy, CollisionFilter, PhysicsJoint, ColliderMaterial, TriggerNodes,
     ModalGain, ModalTuning, ModalSoundControls, Striker, SurfaceSoundControls, AudioOutputMix,

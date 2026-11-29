@@ -13,6 +13,9 @@ struct Viewport {
 
     // The panel drew the viewport this frame, which the UI writes each frame, and always without a UI.
     bool Shown{true};
+    // The viewport can draw overlays, outlines and wires, and holds the targets they draw into.
+    // Set before the viewport first sizes its targets.
+    bool Overlays{true};
     state::Entity RenderedScene{state::Null}; // The scene the last submitted frame rendered.
     std::optional<VideoRecording> Recording{};
 
