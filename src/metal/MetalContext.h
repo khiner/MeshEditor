@@ -43,6 +43,7 @@ struct Command;
 NS::SharedPtr<NS::String> Str(std::string_view);
 
 // A resource in the queue's residency set for its lifetime.
+// A memoryless resource holds no memory and stays outside the set, as Metal requires.
 template<typename T> struct Resident {
     Resident();
     Resident(const Context &, NS::SharedPtr<T>);

@@ -37,7 +37,6 @@ std::expected<std::vector<uint32_t>, std::string> ImportObjPlyMaterials(state::R
 
     const auto &ctx = r.Resources.get<const mtl::Context>();
     auto &slots = r.Resources.get<mtl::BindlessSet>();
-    auto &buffers = r.Resources.get<GpuBuffers>();
     auto &textures = r.Resources.get<TextureStore>();
     auto &sources = r.get_or_emplace<gltf::SourceAssets>(state::Document);
     const auto sampler_index = uint32_t(sources.Samplers.size());

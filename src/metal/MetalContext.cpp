@@ -28,8 +28,9 @@ NS::SharedPtr<MTL::Buffer> NewSharedBuffer(const Context &ctx, uint64_t bytes) {
 } // namespace
 
 template<typename T> Resident<T>::Resident() = default;
-template<typename T> Resident<T>::Resident(const Context &ctx, NS::SharedPtr<T> handle) : Handle(std::move(handle)), Ctx(&ctx) {
-    Ctx->AddResident(Handle.get());
+template<typename T> Resident<T>::Resident(const Context &ctx, NS::SharedPtr<T> handle)
+    : Handle(std::move(handle)), Ctx(Handle->storageMode() == MTL::StorageModeMemoryless ? nullptr : &ctx) {
+    if (Ctx) Ctx->AddResident(Handle.get());
 }
 template<typename T> Resident<T>::Resident(Resident &&other) noexcept : Handle(std::move(other.Handle)), Ctx(std::exchange(other.Ctx, nullptr)) {}
 template<typename T> Resident<T> &Resident<T>::operator=(Resident &&other) noexcept {

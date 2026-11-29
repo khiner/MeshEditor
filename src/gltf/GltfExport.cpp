@@ -345,7 +345,6 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     const profile::CpuScope scope{"SaveGltf"};
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto &pipelines = GetMeshPipelines(r);
-    const auto &buffers = r.Resources.get<const GpuBuffers>();
 
     const auto ordered_by_source = [&](const auto &view, auto &&index_of) {
         auto ordered = std::ranges::to<std::vector<state::Entity>>(view);

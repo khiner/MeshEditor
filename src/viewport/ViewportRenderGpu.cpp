@@ -78,6 +78,11 @@
 #include "viewport/ViewportInteractionState.h"
 
 namespace {
+// A pass's own depth, cleared at its start and discarded at its end.
+mtl::DepthAttachment ScratchDepth(const RenderTargets::ScreenT &screen) {
+    return {*screen.ScratchDepth, MTL::LoadActionClear, MTL::StoreActionDontCare};
+}
+
 struct ExtrasLine {
     ExtrasLineKind Kind{};
     vec4 Params{};
@@ -1418,7 +1423,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const auto blit = chain.BeginBlit(MTL::StageFragment);
         blit->fillBuffer(words, NS::Range::Make(0, sizeof(uint32_t)), 0);
         blit->fillBuffer(words, NS::Range::Make(uint64_t(lists.Heads) * sizeof(uint32_t), uint64_t(lists.Entries - lists.Heads) * sizeof(uint32_t)), 0xFF);
-        const auto pass = mtl::MakePassDescriptor({}, !xray ? mtl::LoadDepth(*targets.Screen->VisibilityDepth) : mtl::ClearDepth(*targets.Screen->ScratchDepth));
+        const auto pass = mtl::MakePassDescriptor({}, !xray ? mtl::LoadDepth(*targets.Screen->VisibilityDepth) : ScratchDepth(*targets.Screen));
         encoder = encode::BeginScenePass(chain, pass.get(), "SurfacePatternList", {{MTL::StageBlit | MTL::StageDispatch, MTL::StageMesh | MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
         mtl::Bind(encoder, *pbr->PatternList, BufferIndex_PatternPrograms);
         // A fragment resolves its triangle from its key to read named attributes.
@@ -1451,7 +1456,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const std::array colors{
             mtl::ClearColor(*targets.Screen->SceneColorImage),
         };
-        const auto depth = show_fill && meshlet_fill && !xray ? mtl::LoadDepth(*targets.Screen->VisibilityDepth) : mtl::ClearDepth(*targets.Screen->ScratchDepth);
+        const auto depth = show_fill && meshlet_fill && !xray ? mtl::LoadDepth(*targets.Screen->VisibilityDepth) : ScratchDepth(*targets.Screen);
         const auto pass = mtl::MakePassDescriptor(colors, depth);
         if (transparent) configure_transparency(pass);
         encoder = encode::BeginScenePass(
@@ -1866,7 +1871,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             has_silhouette ? mtl::DiscardColor(*targets.Screen->OverlayColorImage) : mtl::ClearColor(*targets.Screen->OverlayColorImage),
         };
         const auto overlay_depth = has_silhouette ? mtl::DepthAttachment{*targets.Screen->ScratchDepth, MTL::LoadActionDontCare, MTL::StoreActionDontCare} :
-            overlays_through                      ? mtl::ClearDepth(*targets.Screen->ScratchDepth) :
+            overlays_through                      ? ScratchDepth(*targets.Screen) :
                                                     mtl::LoadDepth(*targets.Screen->VisibilityDepth);
         const auto overlay_pass = mtl::MakePassDescriptor(overlay_colors, overlay_depth);
         encoder = encode::BeginScenePass(chain, overlay_pass.get(), "OverlayPass", {{MTL::StageDispatch, MTL::StageVertex | MTL::StageMesh | MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
@@ -1976,7 +1981,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             const std::array bone_colors{
                 mtl::LoadColor(*targets.Screen->OverlayColorImage),
             };
-            const auto bone_pass = mtl::MakePassDescriptor(bone_colors, {*targets.Screen->ScratchDepth, MTL::LoadActionClear, MTL::StoreActionDontCare});
+            const auto bone_pass = mtl::MakePassDescriptor(bone_colors, ScratchDepth(*targets.Screen));
             encoder = encode::BeginScenePass(chain, bone_pass.get(), "BoneXRay", {{MTL::StageDispatch, MTL::StageMesh | MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
 
             const auto draw_bones = [&](const mtl::RenderPipeline &pipeline, MeshletInstanceFlag flag, uint32_t threads, float depth_bias = 0.f) {
@@ -2218,7 +2223,7 @@ void RecordSilhouetteDepthPass(
     RecordMeshletCompaction(compute, pipelines, buffers);
 
     const std::array colors{mtl::ClearColor(*screen.SilhouetteImage)};
-    const auto pass = mtl::MakePassDescriptor(colors, {*screen.ScratchDepth, MTL::LoadActionClear, MTL::StoreActionDontCare});
+    const auto pass = mtl::MakePassDescriptor(colors, ScratchDepth(screen));
     const auto encoder = encode::BeginScenePass(
         chain, pass.get(), "SilhouetteDepth", {{MTL::StageDispatch, MTL::StageMesh | MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}},
         screen.SilhouetteImage.Extent, slots, buffers, viewport, ubo_offset

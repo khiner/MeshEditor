@@ -1325,7 +1325,6 @@ struct ImportedMaterials {
 };
 
 ImportedMaterials ImportMaterials(state::Registry &r, const fastgltf::Asset &asset, const SourceAssets &sa, std::span<const PBRMaterial> source_materials, std::span<const MaterialSourceMeta> metas) {
-    auto &buffers = r.Resources.get<GpuBuffers>();
     ImportedMaterials out;
 
     std::unordered_map<uint64_t, uint32_t> texture_slot_cache;
