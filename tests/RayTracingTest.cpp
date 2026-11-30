@@ -1,5 +1,5 @@
 #include "File.h"
-#include "ProjectFixture.h"
+#include "GraphFixture.h"
 #include "animation/Fields.h"
 #include "gltf/GltfScene.h"
 #include "image/ImageDecode.h"
@@ -23,7 +23,8 @@ enum class FixtureScene { Studio,
                           Lights64,
                           Blocker,
                           Emitter,
-                          Skin };
+                          Skin,
+                          Patterns };
 constexpr auto GlassPath = "res/examples/RayTracingGlass/RayTracingGlass.gltf", AreaPath = "tests/fixtures/RayTracingArea.gltf";
 constexpr std::pair<FixtureScene, const char *> Scenes[]{
     {FixtureScene::Studio, "res/examples/RayTracing/RayTracing.gltf"},
@@ -38,6 +39,7 @@ constexpr std::tuple<FixtureScene, const char *, const char *> BenchmarkScenes[]
     {FixtureScene::Lights64, AreaPath, "lights-64"},
     {FixtureScene::Blocker, AreaPath, "blocker"},
     {FixtureScene::Emitter, AreaPath, "emitter"},
+    {FixtureScene::Patterns, "res/examples/RayTracing/RayTracing.gltf", "patterns"},
 };
 
 state::Entity Node(const Fixture &f, uint32_t index) {
@@ -98,6 +100,16 @@ void Load(Fixture &f, FixtureScene scene, const char *path, mtl::Extent2D extent
     } else if (scene == FixtureScene::Skin) {
         f.Do(action::animation::SelectAnimation{0});
         f.Do(action::timeline::SetFrame{1});
+    }
+}
+
+// Gives every material a graph that computes its base color from the surface position, so the surfaces in view and the ones their rays hit read computed inputs.
+void ComputeBaseColors(GraphFixture &f) {
+    for (const auto material : SortedEntities(f.R.view<const Material>())) {
+        f.Do(action::nodes::AddMaterialGraph{material});
+        const auto scaled = f.Append(material, "multiply", {From("in1", f.Append(material, "position")), Literal("in2", .25f)});
+        const auto color = f.Append(material, "add", {From("in1", scaled), Literal("in2", .5f)});
+        f.Do(action::nodes::Link{material, color, f.Out(color), graph::SurfaceNodeOf(f.R, material), uint16_t(PbrInput::BaseColor)});
     }
 }
 
@@ -217,12 +229,13 @@ void TestRayTracing(Fixture &f) {
 
 void WriteRayTracingBenchmarks(const fs::path &dir) {
     boost::ut::test("ray tracing benchmark documents") = [&] {
-        Fixture f;
+        GraphFixture f;
         fs::create_directories(dir);
         for (const auto &[scene, path, name] : BenchmarkScenes) {
             const TestDir project{"ray-benchmark"};
             f.Begin(project);
             Load(f, scene, path, {1280, 800});
+            if (scene == FixtureScene::Patterns) ComputeBaseColors(f);
             const auto workspace = workspace::Serialize(workspace::Capture(f.R, PanelsState{}));
             boost::ut::expect(f.P->SaveArchive(dir / std::format("{}.actions", name), project::ArchiveForm::Actions, workspace));
             boost::ut::expect(f.P->Close());

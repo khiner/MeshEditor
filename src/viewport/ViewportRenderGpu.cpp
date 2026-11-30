@@ -1121,9 +1121,18 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
     ray_view.RayActive = ray_tracing;
     if (!ray_tracing && targets.RayTracing) targets.RayTracing->Frames = 0;
+    const auto step = uint32_t(settings.RayTracing.Resolution);
+    const uint32_t ray_lobes = RayLightingLobeCount(ray_glass, traced_diffuse);
+    // The reflection ray carries the coat, the diffuse ray carries diffuse transmission, and sheen takes the diffuse ray or else the reflection ray.
+    const bool trace_coat = HasFeature(pbr_features, PbrFeature::Clearcoat) && settings.RayTracing.Reflections;
+    const bool trace_diffuse_transmission = HasFeature(pbr_features, PbrFeature::DiffuseTrans) && traced_diffuse;
+    const bool trace_sheen = HasFeature(pbr_features, PbrFeature::Sheen) && (settings.RayTracing.Reflections || traced_diffuse);
+    const bool trace_surface = ray_tracing && draw_scene && meshlet_fill;
+    auto *const ray_targets = trace_surface ? &targets.EnsureRayTracingResources(chain.Cmd.Ctx, step, ray_lobes, ray_view.RayFastGI != 0u, ray_glass, trace_coat, trace_diffuse_transmission, trace_sheen) : nullptr;
     auto &patterns = r.Resources.get<MaterialPatterns>();
     const auto main_extent = targets.Screen->SceneColorImage.Extent;
-    auto *const pattern_targets = targets.EnsurePatternResources(r.Resources.get<const mtl::Context>(), buffers.Ctx, HasFeature(pbr_features, PbrFeature::Patterns) ? patterns.Words : 0u, ray_tracing ? main_extent.Width * main_extent.Height * RayLightingLobeCount(ray_glass, traced_diffuse) : 0u, viewport.Shading.TransparentPatterns);
+    // The ray kernels list at most one sample for each entry of the ray queue.
+    auto *const pattern_targets = targets.EnsurePatternResources(r.Resources.get<const mtl::Context>(), buffers.Ctx, HasFeature(pbr_features, PbrFeature::Patterns) ? patterns.Words : 0u, ray_targets ? ray_targets->RayCapacity * ray_lobes : 0u, viewport.Shading.TransparentPatterns);
     const auto timeline_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
     for (auto *view : {&canonical, &ray_view}) {
         view->PatternWordSlot = pattern_targets ? pattern_targets->Words->Slot : InvalidSlot;
@@ -1162,20 +1171,13 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
 
     const auto &main = pipelines.Main;
     const mat4 camera_view_proj = ray_view.ViewProj;
-    const auto step = uint32_t(settings.RayTracing.Resolution);
     const bool denoise = settings.RayTracing.Denoise;
     const uint32_t samples = denoise ? ray_view.RaySamples : 1u;
     const bool quincunx_glass = ray_glass && denoise && step >= 4u;
-    const uint32_t ray_lobes = RayLightingLobeCount(ray_glass, traced_diffuse);
-    // The reflection ray carries the coat, the diffuse ray carries diffuse transmission, and sheen takes the diffuse ray or else the reflection ray.
-    const bool trace_coat = HasFeature(pbr_features, PbrFeature::Clearcoat) && settings.RayTracing.Reflections;
-    const bool trace_diffuse_transmission = HasFeature(pbr_features, PbrFeature::DiffuseTrans) && traced_diffuse;
-    const bool trace_sheen = HasFeature(pbr_features, PbrFeature::Sheen) && (settings.RayTracing.Reflections || traced_diffuse);
-    const bool trace_surface = ray_tracing && draw_scene && meshlet_fill;
     bool history_valid = false, object_motion = false, scene_changed = false;
     vec2 film_jitter{};
     if (trace_surface) {
-        auto &rt = targets.EnsureRayTracingResources(chain.Cmd.Ctx, step, ray_lobes, ray_view.RayFastGI != 0u, ray_glass, trace_coat, trace_diffuse_transmission, trace_sheen);
+        auto &rt = *ray_targets;
         auto signature_view = ray_view;
         signature_view.ViewProj = mat4{1};
         signature_view.ViewRotation = mat3{1};
@@ -1186,6 +1188,8 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         signature_view.PendingTranslation = {};
         signature_view.PendingRotation = quat{1, 0, 0, 0};
         signature_view.PendingScale = vec3{1};
+        // The pattern words' buffer and where its fragment lists start follow the ray queue's capacity, which changes nothing a frame shades.
+        signature_view.PatternWordSlot = signature_view.PatternFragmentHeads = signature_view.PatternFragmentEntries = signature_view.PatternFragmentWords = 0u;
         std::vector<std::byte> shading;
         const auto append = [&](const auto &value) { shading.append_range(BytesOf(value)); };
         append(signature_view);
@@ -1645,9 +1649,13 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 deformation->dispatchThreads({main_extent.Width, main_extent.Height, 1}, ThreadgroupSize::Tile8);
             }
             rt.HistoryIndex ^= 1u;
+            // With one lobe the traced radiance is dead once reconstructed, so the filtered radiance takes its texture, and the first history holds the previous one.
+            const bool reuse_radiance = ray_lobes == 1u;
+            const auto &previous_radiance = reuse_radiance ? rt.History[0].Radiance : previous.Radiance;
+            const auto &filtered_radiance = reuse_radiance ? rt.Radiance : next.Radiance;
             for (uint32_t lobe = 0; lobe < lobes; ++lobe) {
                 const auto &radiance = lobe ? rt.Transmission : rt.Radiance;
-                const auto &filtered = lobe ? next.Transmission : next.Radiance;
+                const auto &filtered = lobe ? next.Transmission : filtered_radiance;
                 const auto &moments = lobe ? next.TransmissionMoments : next.Moments;
                 const RayReconstructPushConstants reconstruction{
                     .ClipToWorld = clip_to_world,
@@ -1682,7 +1690,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                     const auto temporal = chain.BeginCompute("RayTemporal", MTL::StageDispatch);
                     main.RayTemporal.Bind(temporal);
                     chain.Cmd.SetTexture(*rt.Spatial, 0);
-                    BindTextures(chain.Cmd, 3, {*rt.SpatialInfo, *(lobe ? previous.Transmission : previous.Radiance), *previous.MaterialValidity, *(lobe ? previous.TransmissionMoments : previous.Moments), *filtered});
+                    BindTextures(chain.Cmd, 3, {*rt.SpatialInfo, *(lobe ? previous.Transmission : previous_radiance), *previous.MaterialValidity, *(lobe ? previous.TransmissionMoments : previous.Moments), *filtered});
                     chain.Cmd.SetTexture(*moments, 9);
                     BindTextures(chain.Cmd, 11, {*next.Geometry, *previous.Geometry, *previous.Normal});
                     temporal->dispatchThreadgroups(dispatch, ThreadgroupSize::Tile8);
@@ -1696,6 +1704,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                     bilateral->dispatchThreadgroups(dispatch, ThreadgroupSize::Tile8);
                 }
             }
+            if (reuse_radiance) std::swap(rt.Radiance, rt.History[0].Radiance);
             if (ray_view.RayFastGI) {
                 const auto gi_step = uint32_t(settings.RayTracing.FastGiResolution);
                 const auto gi_extent = main_extent.Blocks(gi_step);

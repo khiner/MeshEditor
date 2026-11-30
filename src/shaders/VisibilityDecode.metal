@@ -253,9 +253,10 @@ inline DecodedSurface DecodeVisibilityResolved(
     const DrawData draw = resolved.Draw;
     const uint triangle = resolved.Triangle;
     const uint topology = MeshletPrimitiveTopology(meshlet);
+    // Both topologies fill one array, since the driver reserves memory by the size of a function's locals.
+    MeshVaryings corners[3];
     if (topology != uint(MeshPrimitiveTopology::Triangle)) {
         const uint logical_element = resolved.LocalTriangle / 2u;
-        MeshVaryings corners[3];
         float2 point_coords[3];
         for (uint corner = 0u; corner < 3u; ++corner) {
             const uint quad_corner = line_quad_corner((resolved.LocalTriangle & 1u) * 3u + corner);
@@ -296,7 +297,6 @@ inline DecodedSurface DecodeVisibilityResolved(
     const bool flat_face = (packed_first & uint(MeshletGeometryEncoding::FlatTriangleBit)) != 0u;
 
     const MeshletTriangleCorners triangle_corners = ResolveMeshletCorners(scene, draw, resolved.Payloads, meshlet, triangle, resolved.LocalTriangle);
-    MeshVaryings corners[3];
     for (uint corner = 0u; corner < 3u; ++corner) {
         corners[corner] = TransformVertex(
             scene, draw, triangle_corners.CornerIds[corner], triangle_corners.CornerIds[corner], triangle_corners.VertexIds[corner],

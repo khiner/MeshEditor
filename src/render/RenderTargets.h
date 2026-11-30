@@ -102,6 +102,7 @@ struct RenderTargets {
         struct HistoryT {
             mtl::Texture Radiance, MaterialValidity, Moments, Transmission, TransmissionMoments, Geometry, Normal;
         };
+        // With one lobe only the first history holds radiance: each frame's filtered radiance takes the traced radiance's texture, and the two then trade textures.
         std::array<HistoryT, 2> History;
         // The accumulated film, which each frame's accumulation writes over that frame's guide, and the two then trade textures.
         mtl::Texture Film;

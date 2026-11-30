@@ -95,6 +95,8 @@ RenderTargets::PatternResourcesT *RenderTargets::EnsurePatternResources(const mt
     const auto heads = Patterns->Ring + ray_samples * stride;
     Patterns->Fragments = {.Heads = heads, .Entries = heads + (fragments ? pixels : 0u), .Words = heads + (fragments ? pixels + 2u * capacity : 0u), .Capacity = capacity};
     const auto bytes = (uint64_t(Patterns->Fragments.Words) + uint64_t(capacity) * stride) * sizeof(uint32_t);
+    // A buffer only grows, so a layout under half its size takes a new one.
+    if (Patterns->Words && bytes <= Patterns->Words->Contents().size() / 2u) Patterns->Words.reset();
     if (!Patterns->Words) Patterns->Words = std::make_unique<mtl::Buffer>(buffers, bytes, mtl::BufferLifetime::Workspace);
     else Patterns->Words->Reserve(bytes);
     return Patterns.get();
@@ -205,7 +207,7 @@ RenderTargets::RayTracingResourcesT::RayTracingResourcesT(const mtl::Context &ct
     for (auto &history : History) {
         history.Geometry = texture(MTL::PixelFormatRG32Float);
         history.Normal = texture(MTL::PixelFormatRG16Float);
-        history.Radiance = texture(MTL::PixelFormatRGBA16Float);
+        history.Radiance = texture(MTL::PixelFormatRGBA16Float, lobes > 1u || &history == &History[0]);
         history.MaterialValidity = texture(MTL::PixelFormatR32Uint);
         history.Moments = texture(MTL::PixelFormatR16Float);
         history.Transmission = texture(MTL::PixelFormatRGBA16Float, lobes > 1u);
