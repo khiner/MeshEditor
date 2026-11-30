@@ -28,7 +28,6 @@ struct PhysicsSimulationSettings;
 struct PhysicsVelocity;
 struct PosedLocal;
 struct SceneLight;
-struct ShadeSmoothAngle;
 struct Striker;
 struct SurfaceSoundControls;
 struct TransformGizmoState;
@@ -40,7 +39,7 @@ struct TimelineTheme;
 
 namespace action {
 using UpdatableComponents = TypeList<
-    Transform, PosedLocal, BoneDelta, TransformGizmoState, OrbitToActive, ShadeSmoothAngle,
+    Transform, PosedLocal, BoneDelta, TransformGizmoState, OrbitToActive,
     ViewportDisplay, AnisotropicFilter, ViewportTheme, InterfaceTheme, TimelineTheme, TimelineNavigation, MaterialPreviewLighting, RenderedLighting,
     SceneLight, ImageLight, Perspective, Orthographic, MaterialVariants, MaterialPreview,
     Animations,

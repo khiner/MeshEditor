@@ -1,0 +1,16 @@
+{
+  "source": "https://projects.blender.org/blender/blender/src/commit/9477fa4eb0b99a6a92c95899c32b51e31aead8b1/release/datafiles/icons_svg",
+  "revision": "9477fa4eb0b99a6a92c95899c32b51e31aead8b1",
+  "license": "GPL-2.0-or-later",
+  "copyright": "Blender Authors",
+  "layout": "Each file holds its source icon's shapes and transforms unchanged, as plain SVG sized to 64 px, without the editor's namespaces and metadata.",
+  "files": {
+    "mode_object.svg": "object_datamode.svg",
+    "mode_edit.svg": "editmode_hlt.svg",
+    "mode_pose.svg": "pose_hlt.svg",
+    "mode_excite.svg": "force_harmonic.svg",
+    "select_vertex.svg": "vertexsel.svg",
+    "select_edge.svg": "edgesel.svg",
+    "select_face.svg": "facesel.svg"
+  }
+}

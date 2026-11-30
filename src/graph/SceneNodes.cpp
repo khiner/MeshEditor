@@ -374,9 +374,7 @@ void DrawPropertiesPanel(state::Registry &r, NodesPanel &nodes, Panel &panel, bo
     if (auto &shown = nodes.NodeImage; shown.Hold && shown.Frame + 1 < GetFrameCount()) HoldShownImage(r, shown, {});
     if (!panel.Visible) return;
     if (Begin(panel.Name, &panel.Visible)) {
-        RenderInteractionControls(r);
         const auto geometry = DrawNodeParameters(r, nodes, interactive);
-        RenderSelectionActions(r);
         if (const auto active = FindActiveNode(r); active != state::Null && (geometry == state::Null || GetMeshEntity(r, active) == geometry)) {
             auto name = r.all_of<Scene>(active) ? SceneLabel(r, active) : ItemName(r, active);
             SeparatorText(name.c_str());

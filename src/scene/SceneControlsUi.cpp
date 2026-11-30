@@ -24,7 +24,6 @@
 #include "scene/CameraLens.h"
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
-#include "selection/SelectionGpu.h"
 #include "selection/SelectionState.h"
 #include "ui/ChoiceCombo.h"
 #include "ui/GoTo.h"
@@ -531,128 +530,42 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
     PopID();
 }
 
-void RenderInteractionControls(state::Registry &r) {
-    const auto interaction_mode = r.get<const Interaction>(state::Document).Mode;
-    const auto edit_mode = r.get<const EditMode>(state::Document).Value;
-    PushID("InteractionMode");
-    AlignTextToFramePadding();
-    TextUnformatted("Interaction mode:");
-    auto interaction_mode_value = int(interaction_mode);
-    bool interaction_mode_changed = false;
-    const auto active_entity = FindActiveEntity(r);
-    const auto *selection_task = r.try_get<const graph::SelectionEditing>(state::Document);
-    const bool active_is_armature = !selection_task && FindArmatureObject(r, active_entity) != state::Null;
-    const auto &flags = r.get<const SelectionFlags>(state::Document);
-    const bool edit_allowed = flags.AllMeshes || active_is_armature;
-    const bool pose_allowed = active_is_armature;
-    for (const auto mode : r.get<const EnabledInteractionModes>(state::Document).Value) {
-        if (mode == InteractionMode::Edit && !edit_allowed) continue;
-        if (mode != InteractionMode::Pose || pose_allowed) {
-            SameLine();
-            interaction_mode_changed |= RadioButton(field::EnumLabel(mode), &interaction_mode_value, int(mode));
+void DrawObjectMenu(state::Registry &r) {
+    const auto item = [](const char *label, bool enabled) { return MenuItem(label, nullptr, false, enabled); };
+    const bool selected = !SelectedIn(r).empty(), meshes = !r.get<const SelectionFlags>(state::Document).Meshes.empty();
+    if (item("Duplicate Objects", CanDuplicate(r))) Duplicate(r);
+    if (item("Duplicate Linked", CanDuplicateLinked(r))) action::Emit(action::object::DuplicateLinked{}, action::Phase::Stage);
+    Separator();
+    if (BeginMenu("Link to Scene", selected && r.view<const Scene>().size() > 1)) {
+        for (const auto e : gltf::OrderedScenes(r)) {
+            if (e != FrameScene(r) && MenuItem(SceneLabel(r, e).c_str())) action::Emit(action::scene::LinkSelected{e});
         }
+        EndMenu();
     }
-    if (interaction_mode_changed) action::Emit(action::view::SetInteractionMode{.Mode = InteractionMode(interaction_mode_value)});
-    if (interaction_mode == InteractionMode::Edit || interaction_mode == InteractionMode::Excite) {
-        ui::Edit{r, FindActiveViewport(r)}.Draw<&OrbitToActive::Value>("Orbit to active");
-    }
-    if (interaction_mode == InteractionMode::Edit && !active_is_armature) {
-        AlignTextToFramePadding();
-        TextUnformatted("Edit mode:");
-        auto type_interaction_mode = int(edit_mode);
-        for (const auto element : SelectionElements) {
-            SameLine();
-            if (RadioButton(field::EnumLabel(element), &type_interaction_mode, int(element))) action::Emit(action::view::SetEditMode{.Mode = element});
+    if (BeginMenu("Unlink from Scene", selected)) {
+        std::vector<state::Entity> unlinkable;
+        for (const auto e : SelectedIn(r)) {
+            if (const auto &scenes = RootMembership(r, e)->Scenes; scenes.size() > 1) unlinkable.append_range(scenes);
         }
-        const auto *active_geometry = active_entity != state::Null ? r.try_get<const ObjectGeometry>(active_entity) : nullptr;
-        const auto active_mesh = selection_task ? selection_task->Mesh : active_geometry && HasMesh(r, active_geometry->Entity) ? active_geometry->Entity :
-                                                                                                                                  state::Null;
-        const auto *active_stats = active_mesh != state::Null ? GetElementSelectionSummary(r, active_mesh, edit_mode) : nullptr;
-        const uint32_t selected_count = active_stats ? active_stats->SelectedCount : 0u;
-        const auto sharpness = flags.ElementSharpness;
-        if (active_mesh != state::Null) Text("Editing %s: %u selected", label(edit_mode).data(), selected_count);
-        if (edit_mode != Element::None) {
-            if (sharpness != SelectionSharpness::None) {
-                const bool mixed = sharpness == SelectionSharpness::Mixed;
-                if (mixed) PushItemFlag(ImGuiItemFlags_MixedValue, true);
-                if (edit_mode == Element::Face) {
-                    if (bool set_smooth = sharpness == SelectionSharpness::Smooth; Checkbox("Smooth faces", &set_smooth)) action::Emit(action::object::SetSelectedSharp{Element::Face, !set_smooth});
-                } else if (bool set_sharp = sharpness == SelectionSharpness::Sharp; Checkbox(edit_mode == Element::Edge ? "Sharp edges" : "Sharp vertices", &set_sharp)) {
-                    action::Emit(action::object::SetSelectedSharp{edit_mode == Element::Edge ? Element::Edge : Element::Vertex, set_sharp});
-                }
-                if (mixed) PopItemFlag();
-            }
+        SortUnique(unlinkable);
+        if (unlinkable.empty()) TextDisabled("Every selected object is in one scene");
+        for (const auto e : gltf::OrderedScenes(r)) {
+            if (std::ranges::binary_search(unlinkable, e) && MenuItem(SceneLabel(r, e).c_str())) action::Emit(action::scene::UnlinkSelected{e});
         }
+        EndMenu();
     }
-    PopID();
-}
-
-void RenderSelectionActions(state::Registry &r) {
-    if (SelectedIn(r).empty()) return;
-    SeparatorText("Selection actions");
-    const auto &flags = r.get<const SelectionFlags>(state::Document);
-    if (flags.AnyVisible || flags.AnyHidden) {
-        const bool mixed_visible = flags.AnyVisible && flags.AnyHidden;
-        if (mixed_visible) PushItemFlag(ImGuiItemFlags_MixedValue, true);
-        if (bool set_visible = flags.AnyVisible && !flags.AnyHidden; Checkbox("Visible", &set_visible)) action::Emit(action::object::SetVisible{set_visible});
-        if (mixed_visible) PopItemFlag();
-
-        if (const auto sharpness = flags.FaceSharpness; sharpness != SelectionSharpness::None) {
-            const bool mixed_smooth = sharpness == SelectionSharpness::Mixed;
-            SameLine();
-            if (mixed_smooth) PushItemFlag(ImGuiItemFlags_MixedValue, true);
-            if (bool set_smooth = sharpness == SelectionSharpness::Smooth; Checkbox("Smooth shading", &set_smooth)) action::Emit(action::object::ShadeSelected{set_smooth ? graph::ShadeMode::Smooth : graph::ShadeMode::Flat});
-            if (mixed_smooth) PopItemFlag();
-            if (Button("Smooth by angle")) action::Emit(action::object::ShadeSelected{graph::ShadeMode::ByAngle, r.get<const ShadeSmoothAngle>(state::Document).Value});
-            SameLine();
-            SetNextItemWidth(GetFontSize() * 6);
-            ui::Edit{r, state::Document}.Draw<&ShadeSmoothAngle::Value>("##SmoothByAngle");
-        }
+    Separator();
+    if (item("Shade Smooth", meshes)) action::Emit(action::object::ShadeSelected{graph::ShadeMode::Smooth});
+    if (item("Shade Auto Smooth", meshes)) action::Emit(action::object::ShadeSelected{graph::ShadeMode::ByAngle, graph::Shade{}.Angle});
+    if (item("Shade Flat", meshes)) action::Emit(action::object::ShadeSelected{graph::ShadeMode::Flat});
+    Separator();
+    if (BeginMenu("Show/Hide", selected)) {
+        if (MenuItem("Show Selected")) action::Emit(action::object::SetVisible{true});
+        if (MenuItem("Hide Selected")) action::Emit(action::object::SetVisible{false});
+        EndMenu();
     }
-    if (CanDuplicate(r) && Button("Duplicate")) Duplicate(r);
-    if (CanDuplicateLinked(r)) {
-        SameLine();
-        if (Button("Duplicate linked")) action::Emit(action::object::DuplicateLinked{}, action::Phase::Stage);
-    }
-    if (CanDelete(r) && Button("Delete")) Delete(r);
-    {
-        const auto acting = FrameScene(r);
-        BeginDisabled(r.view<const Scene>().size() == 1);
-        if (Button("Link to scene")) OpenPopup("##LinkScene");
-        EndDisabled();
-        SameLine();
-        if (Button("Unlink from scene")) OpenPopup("##UnlinkScene");
-        if (BeginPopup("##LinkScene")) {
-            for (const auto e : gltf::OrderedScenes(r)) {
-                if (e != acting && MenuItem(SceneLabel(r, e).c_str())) action::Emit(action::scene::LinkSelected{e});
-            }
-            EndPopup();
-        }
-        if (BeginPopup("##UnlinkScene")) {
-            std::vector<state::Entity> unlinkable;
-            for (const auto e : SelectedIn(r)) {
-                if (const auto &scenes = RootMembership(r, e)->Scenes; scenes.size() > 1) unlinkable.append_range(scenes);
-            }
-            SortUnique(unlinkable);
-            if (unlinkable.empty()) TextDisabled("Every selected object is in one scene");
-            for (const auto e : gltf::OrderedScenes(r)) {
-                if (std::ranges::binary_search(unlinkable, e) && MenuItem(SceneLabel(r, e).c_str())) action::Emit(action::scene::UnlinkSelected{e});
-            }
-            EndPopup();
-        }
-    }
-    if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Pose && !r.view<const BoneSelection>().empty()) {
-        AlignTextToFramePadding();
-        TextUnformatted("Clear transform:");
-        SameLine();
-        if (Button("All")) action::Emit(action::bone::ClearSelectedTransforms{.Position = true, .Rotation = true, .Scale = true});
-        SameLine();
-        if (Button("Position")) action::Emit(action::bone::ClearSelectedTransforms{.Position = true});
-        SameLine();
-        if (Button("Rotation")) action::Emit(action::bone::ClearSelectedTransforms{.Rotation = true});
-        SameLine();
-        if (Button("Scale")) action::Emit(action::bone::ClearSelectedTransforms{.Scale = true});
-    }
+    Separator();
+    if (item("Delete", CanDelete(r))) Delete(r);
 }
 
 void RenderControls(state::Registry &r) {
@@ -720,6 +633,7 @@ void RenderControls(state::Registry &r) {
                 CameraLens lens = camera.Data;
                 ui::Gesture(RenderCameraLensEditor(lens, camera.Distance, viewport_aspect), [&] { return action::view::SetViewCameraLens{viewport, lens}; });
             }
+            ui::Edit{r, viewport}.Draw<&OrbitToActive::Value>("Orbit to active");
             EndTabItem();
         }
 

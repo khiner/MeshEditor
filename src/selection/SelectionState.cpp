@@ -26,7 +26,7 @@ ModeScope ScopeOf(const state::Registry &r) {
     const auto mode = r.get<const Interaction>(state::Document).Mode;
     const bool armature = !r.all_of<graph::SelectionEditing>(state::Document) && FindArmatureObject(r, FindActiveEntity(r)) != state::Null;
     const bool bone_edit = mode == InteractionMode::Edit && armature;
-    return {mode, bone_edit, bone_edit || (mode == InteractionMode::Pose && armature), mode == InteractionMode::Edit && !bone_edit};
+    return {mode, armature, bone_edit, bone_edit || (mode == InteractionMode::Pose && armature), mode == InteractionMode::Edit && !bone_edit};
 }
 
 namespace {
@@ -77,38 +77,10 @@ bool PivotMoved(const state::Registry &r, const ModeScope &scope, const Transfor
     return std::ranges::any_of(roots.Roots, [&](state::Entity e) { return moved.contains(e); });
 }
 
-SelectionSharpness Sharpness(bool any_smooth, bool any_sharp, bool mixed) {
-    if (mixed || (any_smooth && any_sharp)) return SelectionSharpness::Mixed;
-    if (any_smooth) return SelectionSharpness::Smooth;
-    return any_sharp ? SelectionSharpness::Sharp : SelectionSharpness::None;
-}
-
-// The live sharpness flags of the mesh's faces.
-uint8_t FaceFlags(const state::Registry &r, state::Entity mesh_entity) {
-    const auto faces = r.Resources.get<const MeshStore>().GetSelectionRoot(*DrawnStoreId(r, mesh_entity), Element::Face).Flags;
-    return uint8_t(((faces & SelectionLiveSharp) ? 1u : 0u) | ((faces & SelectionLiveSmooth) ? 2u : 0u));
-}
-
-// A fully smooth mesh has no sharp faces, while partial sharpness is mixed.
-// Every live face marks its mesh's face root sharp or smooth, so a mesh with neither has no faces.
-SelectionSharpness FaceSharpness(const std::array<uint32_t, 4> &meshes) { return Sharpness(meshes[2] > 0u, meshes[1] + meshes[3] > 0u, meshes[3] > 0u); }
-
 // The flags that read the meshes' geometry and element selections.
-void ComputeElementFlags(const state::Registry &r, const ModeScope &scope, std::span<const state::Entity> selected, const EditPrimaries &primaries, SelectionFlags &out) {
+void ComputeElementFlags(const state::Registry &r, const ModeScope &scope, std::span<const state::Entity> selected, SelectionFlags &out) {
     const auto *task = r.try_get<const graph::SelectionEditing>(state::Document);
     const auto element = r.get<const EditMode>(state::Document).Value;
-    bool element_sharp = false, element_smooth = false;
-    if (scope.MeshEdit) {
-        for (const auto &[mesh_entity, _] : primaries.All) {
-            const auto *summary = GetElementSelectionSummary(r, mesh_entity, element);
-            if (!summary) continue;
-            element_sharp |= (summary->SharpnessFlags & 1u) != 0u;
-            element_smooth |= (summary->SharpnessFlags & 2u) != 0u;
-            if (element_sharp && element_smooth) break;
-        }
-    }
-    out.ElementSharpness = Sharpness(element_smooth, element_sharp, false);
-
     out.HasTransformTarget = [&] {
         if (task) return false;
         if (scope.Bone) return !r.view<const BoneSelection>().empty();
@@ -124,18 +96,14 @@ void ComputeElementFlags(const state::Registry &r, const ModeScope &scope, std::
     }();
 }
 
-void ComputeFlags(const state::Registry &r, const ModeScope &scope, std::span<const state::Entity> selected, const EditPrimaries &primaries, SelectionFlags &out) {
+void ComputeFlags(const state::Registry &r, const ModeScope &scope, std::span<const state::Entity> selected, SelectionFlags &out) {
     const auto *task = r.try_get<const graph::SelectionEditing>(state::Document);
     out.Meshes.clear();
     out.AllMeshes = std::ranges::none_of(selected, [&](state::Entity e) { const auto *kind = r.try_get<const ObjectKind>(e); return kind && kind->Value != ObjectType::Mesh; });
-    out.AnyVisible = out.AnyHidden = false;
     for (const auto e : selected) {
         const auto *geometry = r.try_get<const ObjectGeometry>(e);
         if (!geometry) continue;
         if (HasMesh(r, geometry->Entity)) out.Meshes.push_back(geometry->Entity);
-        if (r.all_of<SubElementOf>(e)) continue;
-        if (r.all_of<Hidden>(e)) out.AnyHidden = true;
-        else out.AnyVisible = true;
     }
     if (task) {
         out.Meshes = {task->Mesh};
@@ -147,27 +115,7 @@ void ComputeFlags(const state::Registry &r, const ModeScope &scope, std::span<co
     out.Transformable = !edit_locked;
     out.Scalable = !edit_locked && std::ranges::none_of(selected, [&](state::Entity e) { return r.all_of<ScaleLocked>(e); });
 
-    out.FaceFlags.clear();
-    out.FaceFlagMeshes = {};
-    for (const auto mesh_entity : out.Meshes) {
-        out.FaceFlags.push_back(FaceFlags(r, mesh_entity));
-        ++out.FaceFlagMeshes[out.FaceFlags.back()];
-    }
-    out.FaceSharpness = FaceSharpness(out.FaceFlagMeshes);
-    ComputeElementFlags(r, scope, selected, primaries, out);
-}
-
-// Refreshes the face sharpness of a selection whose meshes' geometry changed.
-void RefreshFaceSharpness(const state::Registry &r, const state::DirtySet &geometry, SelectionFlags &out) {
-    for (const auto mesh_entity : geometry) {
-        const auto at = std::ranges::lower_bound(out.Meshes, mesh_entity);
-        if (at == out.Meshes.end() || *at != mesh_entity) continue;
-        auto &flags = out.FaceFlags[size_t(at - out.Meshes.begin())];
-        --out.FaceFlagMeshes[flags];
-        flags = FaceFlags(r, mesh_entity);
-        ++out.FaceFlagMeshes[flags];
-    }
-    out.FaceSharpness = FaceSharpness(out.FaceFlagMeshes);
+    ComputeElementFlags(r, scope, selected, out);
 }
 
 void ComputeKeyframes(const state::Registry &r, const ModeScope &scope, std::span<const state::Entity> selected, SelectedKeyframes &out) {
@@ -313,12 +261,8 @@ std::vector<state::Entity> UpdateSelectionState(state::Registry &r) {
         ComputePivot(r, scope, r.edit<TransformRoots>(state::Document));
     }
 
-    if (flags_changed) ComputeFlags(r, scope, selected, r.get<const EditPrimaries>(state::Document), r.edit<SelectionFlags>(state::Document));
-    else if (element_flags_changed) {
-        auto &flags = r.edit<SelectionFlags>(state::Document);
-        RefreshFaceSharpness(r, mesh_changes.Geometry, flags);
-        if (scope.MeshEdit) ComputeElementFlags(r, scope, selected, r.get<const EditPrimaries>(state::Document), flags);
-    }
+    if (flags_changed) ComputeFlags(r, scope, selected, r.edit<SelectionFlags>(state::Document));
+    else if (element_flags_changed && scope.MeshEdit) ComputeElementFlags(r, scope, selected, r.edit<SelectionFlags>(state::Document));
 
     if (keyframes_changed) {
         ComputeKeyframes(r, scope, selected, r.edit<SelectedKeyframes>(state::Document));

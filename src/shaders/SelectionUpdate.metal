@@ -189,15 +189,10 @@ kernel void UpdateSelectionBlocks(
         const float3 position = float3(BindlessBuffer(Vertex, b, pc.VerticesSlot)[address].Position);
         low = position;
         high = position;
-        if (selected) {
-            sum = position;
-            device const uchar *sharpness = BindlessBuffer(uchar, b, pc.EdgeSharpnessSlot);
-            const auto conn = ctx.Conn;
-            conn.ForEachIncidentEdge(handle, [&](uint edge) { flags |= sharpness[conn.EdgeAddress(edge)] ? SelectionSelectedSharp : SelectionSelectedSmooth; });
-        }
+        if (selected) sum = position;
     } else if (live) {
         const bool sharp = BindlessBuffer(uchar, b, domain == 1u ? pc.EdgeSharpnessSlot : pc.FaceSharpnessSlot)[address] != 0u;
-        flags = (sharp ? SelectionLiveSharp : SelectionLiveSmooth) | (selected ? (sharp ? SelectionSelectedSharp : SelectionSelectedSmooth) : 0u);
+        flags = sharp ? SelectionLiveSharp : SelectionLiveSmooth;
         if (domain != 1u) {
             const uint2 loop = ctx.Conn.FaceHalfedges(handle);
             device const Vertex *vertices = BindlessBuffer(Vertex, b, pc.VerticesSlot);

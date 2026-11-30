@@ -497,7 +497,7 @@ void SetupDocument(state::Registry &r) {
     r.emplace_or_replace<ViewportTheme>(state::Document, Defaults::ViewportTheme);
     defaults(TypeList<graph::NodeTheme, InterfaceTheme, TimelineTheme, EnabledInteractionModes, TransformGizmoState, AnisotropicFilter>{});
     physics::ApplySimulationSettings(r, r.emplace_or_replace<PhysicsSimulationSettings>(state::Document));
-    defaults(TypeList<AudioOutputMix, Striker, ModalSoundControls, PlaybackFrame, LastEvaluatedFrame, TimelineView, TimelineRange, TimelinePlayback, TimelineNavigation, Animations, ShadeSmoothAngle, BoxSelectState, GizmoInteraction, TransformRoots, EditPrimaries, SelectionFlags, SelectedKeyframes, OutlinerRows>{});
+    defaults(TypeList<AudioOutputMix, Striker, ModalSoundControls, PlaybackFrame, LastEvaluatedFrame, TimelineView, TimelineRange, TimelinePlayback, TimelineNavigation, Animations, BoxSelectState, GizmoInteraction, TransformRoots, EditPrimaries, SelectionFlags, SelectedKeyframes, OutlinerRows>{});
     SurfaceSetupDocument(r);
 }
 

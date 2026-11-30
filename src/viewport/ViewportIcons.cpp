@@ -30,6 +30,17 @@ void LoadViewportIcons(state::Registry &r) {
                 .MaterialPreview = LoadSvg(ctx, dir / "shading_texture.svg"),
                 .Rendered = LoadSvg(ctx, dir / "shading_rendered.svg"),
             },
+            .Mode = {
+                .Object = LoadSvg(ctx, dir / "mode_object.svg"),
+                .Edit = LoadSvg(ctx, dir / "mode_edit.svg"),
+                .Excite = LoadSvg(ctx, dir / "mode_excite.svg"),
+                .Pose = LoadSvg(ctx, dir / "mode_pose.svg"),
+            },
+            .Element = {
+                .Vertex = LoadSvg(ctx, dir / "select_vertex.svg"),
+                .Edge = LoadSvg(ctx, dir / "select_edge.svg"),
+                .Face = LoadSvg(ctx, dir / "select_face.svg"),
+            },
             .Overlay = LoadSvg(ctx, dir / "overlay.svg"),
             .XRay = LoadSvg(ctx, dir / "xray.svg"),
             .GoTo = LoadSvg(ctx, dir / "go_to.svg"),

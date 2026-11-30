@@ -6,10 +6,10 @@
 
 #include <unordered_set>
 
-// The interaction mode and whether the selection it transforms is bones, bone rest poses, or mesh elements.
+// The interaction mode, whether the active object is an armature, and whether the selection the mode transforms is bones, bone rest poses, or mesh elements.
 struct ModeScope {
     InteractionMode Mode;
-    bool BoneEdit, Bone, MeshEdit;
+    bool Armature, BoneEdit, Bone, MeshEdit;
 };
 ModeScope ScopeOf(const state::Registry &);
 
@@ -36,25 +36,12 @@ struct TransformRoots {
     quat PivotRotation{1, 0, 0, 0};
 };
 
-// Whether the shaded elements are smooth, sharp, or both.
-enum class SelectionSharpness : uint8_t {
-    None, // No faces or elements to shade.
-    Smooth,
-    Sharp,
-    Mixed,
-};
-
 struct SelectionFlags {
     std::vector<state::Entity> Meshes; // The meshes that selected objects draw, sorted.
     bool AllMeshes{true}; // Every selected object is a mesh object.
-    bool AnyVisible{false}, AnyHidden{false}; // Over selected objects that are not sub-elements.
     bool Transformable{true}; // The selection transforms, which a mesh that a scale-locked object draws blocks in Edit mode.
     bool Scalable{true}; // It also scales, which a scale-locked selected entity blocks.
     bool HasTransformTarget{false}; // The gizmo has something to move.
-    SelectionSharpness FaceSharpness{SelectionSharpness::None}; // Of the selected face meshes' faces.
-    SelectionSharpness ElementSharpness{SelectionSharpness::None}; // Of the primaries' selected elements, in mesh Edit mode only.
-    std::vector<uint8_t> FaceFlags; // The live sharpness of each of Meshes' faces: 1 when any face is sharp, 2 when any is smooth.
-    std::array<uint32_t, 4> FaceFlagMeshes{}; // The number of Meshes with each FaceFlags value.
 };
 
 // Timeline frames holding a key on any channel of the selected objects' active clips or of the active mesh's displayed material.

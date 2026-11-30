@@ -1966,7 +1966,6 @@ void MeshStore::PublishSelectionSummary(uint32_t id) {
     summary.PositionSum = vertices.PositionSum;
     summary.SelectedCount = selected ? selected->Selected : 0u;
     summary.SelectedVertexCount = vertices.Selected;
-    summary.SharpnessFlags = selected ? selected->Flags & (SelectionSelectedSharp | SelectionSelectedSmooth) : 0u;
 }
 
 void MeshStore::SetSelectionBaseline(uint32_t id, Element element, std::vector<std::pair<uint32_t, SelectionBlock>> blocks, uint32_t active) {

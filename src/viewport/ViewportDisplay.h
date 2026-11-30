@@ -54,7 +54,7 @@ template<> inline constexpr field::SpecTable<MotionBlur> Specs<MotionBlur>{
 };
 
 struct ViewportOverlays {
-    bool Grid{true}, Extras{true}, Bones{true}, Origins{true}, OutlineSelected{true};
+    bool Grid{true}, Extras{true}, Bones{true}, Origins{true}, OutlineSelected{true}, Statistics{true};
     bool operator==(const ViewportOverlays &) const = default;
 };
 template<> inline constexpr field::SpecTable<ViewportOverlays> Specs<ViewportOverlays>{
@@ -63,6 +63,7 @@ template<> inline constexpr field::SpecTable<ViewportOverlays> Specs<ViewportOve
     {&ViewportOverlays::Bones, {.Help = "Armature bones"}},
     {&ViewportOverlays::Origins, {.Help = "Origin points of selected and active objects"}},
     {&ViewportOverlays::OutlineSelected, {.Help = "Outline around selected objects"}},
+    {&ViewportOverlays::Statistics, {.Help = "Count of the selected elements in Edit mode"}},
 };
 
 // Overlays on selected objects.

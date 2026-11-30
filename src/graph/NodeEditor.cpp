@@ -2774,6 +2774,10 @@ void DrawFault(const state::Registry &r, const state::Registry &a, const NodePag
     PopStyleColor();
 }
 // Draws the image the page's mesh holds for the occurrence of the Bake node or filter, filling the panel's width, or else the status.
+// The width the window's content has while its vertical scrollbar shows.
+// An item whose height follows this width leaves the scrollbar's presence as it is, where one that follows the present width shows and hides it on alternate frames.
+float ScrolledContentWidth() { return GetContentRegionAvail().x - (GetCurrentWindowRead()->ScrollbarY ? 0.f : GetStyle().ScrollbarSize); }
+
 void DrawNodeImage(state::Registry &r, NodesPanel &panel, const NodePage &page, state::Entity node, const char *status) {
     SeparatorText("Image");
     auto path = page.Path;
@@ -2784,7 +2788,7 @@ void DrawNodeImage(state::Registry &r, NodesPanel &panel, const NodePage &page, 
         return;
     }
     HoldShownImage(r, panel.NodeImage, image->Hold);
-    const float width = GetContentRegionAvail().x;
+    const float width = ScrolledContentWidth();
     Image(ImTextureRef{mtl::ImGuiTextureId(image->Shown)}, {width, width * float(image->Height) / float(image->Width)});
 }
 // Draws the node's parameters, op inputs and inline selection, and a built-in subgraph's node shows them read-only.
@@ -2876,7 +2880,7 @@ void DrawMaterialPreview(state::Registry &r, state::Entity material, std::span<c
         TextWrapped("The preview appears once the node computes a value.");
         return;
     }
-    const float width = std::floor(std::min(GetContentRegionAvail().x, GetFontSize() * 16.f));
+    const float width = std::floor(std::min(ScrolledContentWidth(), GetFontSize() * 16.f));
     if (width < 1.f) return;
     if (const auto *image = ShowMaterialPreview(r, material, path, uvec2{uint32_t(width)})) {
         Image(ImTextureRef{mtl::ImGuiTextureId(**image)}, {width, width});

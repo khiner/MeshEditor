@@ -2,11 +2,9 @@
 
 #include "gpu/AABB.h"
 
-// Selected bits cover selected edges and faces, and the edges incident to selected vertices.
-GPU_CONSTANT uint32_t SelectionSelectedSharp = 1u;
-GPU_CONSTANT uint32_t SelectionSelectedSmooth = 2u;
-GPU_CONSTANT uint32_t SelectionLiveSharp = 4u;
-GPU_CONSTANT uint32_t SelectionLiveSmooth = 8u;
+// The flags of an edge or face block: a live element of it is sharp, or smooth.
+GPU_CONSTANT uint32_t SelectionLiveSharp = 1u;
+GPU_CONSTANT uint32_t SelectionLiveSmooth = 2u;
 
 // One canonical 256-element block of a selectable domain.
 // Vertex blocks sum selected positions.

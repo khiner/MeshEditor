@@ -10,6 +10,12 @@ struct ViewportIconsTransform {
 struct ViewportIconsShading {
     std::unique_ptr<SvgResource> Wireframe, Solid, MaterialPreview, Rendered;
 };
+struct ViewportIconsMode {
+    std::unique_ptr<SvgResource> Object, Edit, Excite, Pose;
+};
+struct ViewportIconsElement {
+    std::unique_ptr<SvgResource> Vertex, Edge, Face;
+};
 struct TimelineIcons {
     std::unique_ptr<SvgResource> Play, PlayReverse, Pause, JumpStart, JumpEnd, FramePrev, FrameNext, PrevKeyframe, NextKeyframe;
 };
@@ -18,6 +24,8 @@ struct TimelineIcons {
 struct ViewportIcons {
     ViewportIconsTransform Transform;
     ViewportIconsShading Shading;
+    ViewportIconsMode Mode;
+    ViewportIconsElement Element;
     std::unique_ptr<SvgResource> Overlay, XRay, GoTo;
     TimelineIcons Timeline;
 };

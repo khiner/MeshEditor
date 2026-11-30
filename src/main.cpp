@@ -643,8 +643,8 @@ EditorPanelsFrame BeginEditorPanels(
             r.edit<Viewport>(viewport).Shown = true;
             if (interactive && viewport == active) Interact(r, frame_state);
             auto &draw_list = *GetWindowDrawList();
-            draw_list.ChannelsSplit(2);
-            draw_list.ChannelsSetCurrent(1);
+            draw_list.ChannelsSplit(3);
+            draw_list.ChannelsSetCurrent(2);
             InteractOverlay(r, frame_state, viewport, viewport == active);
             if (frame.Viewports.empty()) DrawModalJobsOverlay(r);
             const auto content_region = GetContentRegionAvail();

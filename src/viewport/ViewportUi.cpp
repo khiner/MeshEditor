@@ -30,6 +30,7 @@
 #include "scene/CameraLens.h"
 #include "scene/Defaults.h"
 #include "scene/Entity.h"
+#include "scene/SceneControlsUi.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionGpu.h"
 #include "selection/SelectionState.h"
@@ -243,7 +244,8 @@ void UpdateMeshDrag(state::Registry &r, FrameState &frame) {
     drag.Staged = value;
 }
 
-void DrawMeshOperatorMenus(state::Registry &r) {
+// A menu opened this frame from the header opens at `anchor`.
+void DrawMeshOperatorMenus(state::Registry &r, std::optional<ImVec2> anchor) {
     using namespace action::mesh;
     const auto op = [](const char *label, auto a, action::Phase phase = action::Phase::Record) {
         if (MenuItem(label)) action::Emit(std::move(a), phase);
@@ -294,6 +296,9 @@ void DrawMeshOperatorMenus(state::Registry &r) {
         submenu("Merge Vertices", merge_items);
         submenu("Separate", separate_items);
         op("Dissolve Vertices", Dissolve{DissolveMode::Vertices});
+        Separator();
+        op("Mark Sharp", action::object::SetSelectedSharp{Element::Vertex, true});
+        op("Clear Sharp", action::object::SetSelectedSharp{Element::Vertex, false});
     };
     const auto edge_items = [&] {
         op("Edge Slide", EdgeSlide{.ViewSpace = true});
@@ -315,6 +320,9 @@ void DrawMeshOperatorMenus(state::Registry &r) {
         op("Edge Split", EdgeSplit{});
         op("Rip", EdgeSplit{.SelectCopies = true}, action::Phase::Stage);
         op("Dissolve Edges", Dissolve{DissolveMode::Edges});
+        Separator();
+        op("Mark Sharp", action::object::SetSelectedSharp{Element::Edge, true});
+        op("Clear Sharp", action::object::SetSelectedSharp{Element::Edge, false});
     };
     const auto face_items = [&] {
         op("Extrude Faces", Extrude{ExtrudeMode::Region}, action::Phase::Stage);
@@ -345,6 +353,9 @@ void DrawMeshOperatorMenus(state::Registry &r) {
         op("Flip Normals", FlipNormals{});
         op("Recalculate Outside", RecalculateNormals{});
         op("Dissolve Faces", Dissolve{DissolveMode::Faces});
+        Separator();
+        op("Shade Smooth", action::object::SetSelectedSharp{Element::Face, false});
+        op("Shade Flat", action::object::SetSelectedSharp{Element::Face, true});
     };
     const auto cleanup_items = [&] {
         op("Delete Loose", action::mesh::Delete{DeleteMode::Loose});
@@ -385,12 +396,22 @@ void DrawMeshOperatorMenus(state::Registry &r) {
         items();
         EndPopup();
     };
+    // A menu of the header drops from its name there, so it has no title of its own.
+    const auto header_menu = [&](const char *id, auto items) {
+        if (anchor) SetNextWindowPos(*anchor);
+        if (!BeginPopup(id)) return;
+        items();
+        EndPopup();
+    };
     popup("##MeshDelete", "Delete", delete_items);
     popup("##MeshMerge", "Merge", merge_items);
     popup("##MeshVertex", "Vertex", vertex_items);
     popup("##MeshEdge", "Edge", edge_items);
     popup("##MeshFace", "Face", face_items);
     popup("##MeshContext", "Mesh", mesh_items);
+    header_menu("##HeaderVertex", vertex_items);
+    header_menu("##HeaderEdge", edge_items);
+    header_menu("##HeaderFace", face_items);
     PopStyleVar();
 }
 
@@ -778,6 +799,15 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
     // The guard holds through release because IsSingleClicked fires on release.
     if (active && !IsMouseDown(ImGuiMouseButton_Left)) frame.OverlayControlsHovered = false;
     const bool any_popup_open = IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    // The header bar lies over the top of the viewport, in the color of Blender's.
+    const float header_padding = overlay_corner_gap * 0.5f;
+    const auto header_min = std::bit_cast<ImVec2>(viewport_rect.pos) + GetWindowContentRegionMin();
+    const ImVec2 header_max{viewport_rect.pos.x + GetWindowContentRegionMax().x, header_min.y + header_button_size.y + overlay_corner_gap};
+    const float below_header = header_max.y + overlay_corner_gap;
+    const auto scope = ScopeOf(r);
+    GetWindowDrawList()->AddRectFilled(header_min, header_max, IM_COL32(0x30, 0x30, 0x30, 0xb3));
+    if (IsWindowHovered() && IsMouseHoveringRect(header_min, header_max)) frame.OverlayControlsHovered = true;
+    std::optional<ImVec2> menu_anchor;
 
     const auto saved_cursor = GetCursorScreenPos();
     PushItemFlag(ImGuiItemFlags_Disabled, active_transform);
@@ -789,7 +819,106 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         const auto gesture = r.get<const BoxSelectState>(state::Document).Gesture;
         static constexpr float gap{4};
 
-        SetCursorScreenPos(std::bit_cast<ImVec2>(viewport_rect.pos) + GetWindowContentRegionMin() + ImVec2{overlay_corner_gap, overlay_corner_gap});
+        // The interaction mode, with the modes the active object takes.
+        const auto mode_icon = [&](InteractionMode mode) {
+            const auto &m = icons.Mode;
+            return (mode == InteractionMode::Object ? m.Object : mode == InteractionMode::Edit ? m.Edit :
+                        mode == InteractionMode::Pose                                          ? m.Pose :
+                                                                                                 m.Excite)
+                .get();
+        };
+        const auto mode_label = [](InteractionMode mode) { return std::string{field::EnumLabel(mode)} + " Mode"; };
+        const float mode_icon_size = header_button_size.y * ui::IconScale, mode_padding = (header_button_size.y - mode_icon_size) * 0.5f;
+        const auto mode_width = [&](InteractionMode mode) { return mode_icon_size + mode_padding * 3.f + CalcTextSize(mode_label(mode).c_str()).x; };
+        // Draws the mode's icon and label in a row of the header's height from `min`.
+        const auto draw_mode = [&](ImVec2 min, InteractionMode mode) {
+            const vec2 corner{min.x + mode_padding, min.y + mode_padding};
+            mode_icon(mode)->DrawIcon(corner, corner + vec2{mode_icon_size});
+            GetWindowDrawList()->AddText({corner.x + mode_icon_size + mode_padding, min.y + (header_button_size.y - GetFontSize()) * 0.5f}, GetColorU32(ImGuiCol_Text), mode_label(mode).c_str());
+        };
+        SetCursorScreenPos(header_min + ImVec2{overlay_corner_gap, header_padding});
+        ui::BeginIconButtonGroup(ImGuiAxis_X, header_button_size, 2, rounding);
+        bool open_modes = ui::IconButton("##InteractionMode", nullptr, IsPopupOpen("##InteractionModes"), true, mode_width(scope.Mode));
+        const auto mode_min = GetItemRectMin(), mode_max = GetItemRectMax();
+        draw_mode(mode_min, scope.Mode);
+        open_modes |= ui::IconButton("##InteractionModeArrow", nullptr, IsPopupOpen("##InteractionModes"), true, header_button_size.y * 0.55f);
+        ui::DropdownArrow();
+        ui::EndIconButtonGroup();
+        const float mode_right = GetItemRectMax().x;
+        if (IsItemHovered()) frame.OverlayControlsHovered = true;
+        if (open_modes) OpenPopup("##InteractionModes");
+        SetNextWindowPos({mode_min.x, mode_max.y + 2.f});
+        PushStyleVar(ImGuiStyleVar_WindowPadding, {8, 8});
+        if (BeginPopup("##InteractionModes")) {
+            frame.OverlayControlsHovered = true;
+            const auto &modes = r.get<const EnabledInteractionModes>(state::Document).Value;
+            const float row_width = std::ranges::max(modes | std::views::transform(mode_width));
+            for (const auto mode : modes) {
+                if ((mode == InteractionMode::Edit && !flags.AllMeshes && !scope.Armature) || (mode == InteractionMode::Pose && !scope.Armature)) continue;
+                PushID(int(mode));
+                if (Selectable("##Mode", mode == scope.Mode, 0, {row_width, header_button_size.y}) && mode != scope.Mode) action::Emit(action::view::SetInteractionMode{.Mode = mode});
+                draw_mode(GetItemRectMin(), mode);
+                PopID();
+            }
+            EndPopup();
+        }
+        PopStyleVar();
+
+        // A menu of the header, which opens below its name and lists what `items` draws.
+        const auto header_menu = [&](const char *name, auto items) {
+            SetCursorScreenPos({mode_right + gap * 2.f, mode_min.y});
+            PushStyleColor(ImGuiCol_Button, 0);
+            if (Button(name, {0, header_button_size.y})) OpenPopup(name);
+            PopStyleColor();
+            SetNextWindowPos({GetItemRectMin().x, header_max.y});
+            PushStyleVar(ImGuiStyleVar_WindowPadding, {8, 8});
+            if (BeginPopup(name)) {
+                frame.OverlayControlsHovered = true;
+                items();
+                EndPopup();
+            }
+            PopStyleVar();
+        };
+        if (scope.Mode == InteractionMode::Object) header_menu("Object", [&] { DrawObjectMenu(r); });
+        if (scope.Mode == InteractionMode::Pose) {
+            header_menu("Pose", [&] {
+                if (!BeginMenu("Clear Transform", !r.view<const BoneSelection>().empty())) return;
+                if (MenuItem("All")) action::Emit(action::bone::ClearSelectedTransforms{.Position = true, .Rotation = true, .Scale = true});
+                if (MenuItem("Position")) action::Emit(action::bone::ClearSelectedTransforms{.Position = true});
+                if (MenuItem("Rotation")) action::Emit(action::bone::ClearSelectedTransforms{.Rotation = true});
+                if (MenuItem("Scale")) action::Emit(action::bone::ClearSelectedTransforms{.Scale = true});
+                EndMenu();
+            });
+        }
+        // The element Edit mode selects.
+        if (scope.MeshEdit) {
+            const auto edit_mode = r.get<const EditMode>(state::Document).Value;
+            const auto element_button = [&](const char *id, const SvgResource *icon, Element element) {
+                if (ui::IconButton(id, icon, edit_mode == element)) action::Emit(action::view::SetEditMode{.Mode = element});
+            };
+            SetCursorScreenPos({mode_right + gap, mode_min.y});
+            ui::BeginIconButtonGroup(ImGuiAxis_X, header_button_size, 3, rounding);
+            element_button("##Vertex", icons.Element.Vertex.get(), Element::Vertex);
+            element_button("##Edge", icons.Element.Edge.get(), Element::Edge);
+            element_button("##Face", icons.Element.Face.get(), Element::Face);
+            ui::EndIconButtonGroup();
+            if (IsItemHovered()) frame.OverlayControlsHovered = true;
+            // The menus of each element's operators.
+            if (!r.all_of<graph::SelectionEditing>(state::Document)) {
+                SetCursorScreenPos({GetItemRectMax().x + gap * 2.f, mode_min.y});
+                PushStyleColor(ImGuiCol_Button, 0);
+                for (const auto &[name, id] : {std::pair{"Vertex", "##HeaderVertex"}, std::pair{"Edge", "##HeaderEdge"}, std::pair{"Face", "##HeaderFace"}}) {
+                    if (Button(name, {0, header_button_size.y})) {
+                        OpenPopup(id);
+                        menu_anchor = ImVec2{GetItemRectMin().x, header_max.y};
+                    }
+                    SameLine(0, 0);
+                }
+                PopStyleColor();
+            }
+        }
+
+        SetCursorScreenPos({mode_min.x, below_header});
         ui::BeginIconButtonGroup(ImGuiAxis_Y, tool_button_size, 2, rounding);
         if (ui::IconButton("##SelectBox", icons.Transform.SelectBox.get(), transform_type == None && gesture == SelectionGesture::Box)) action::Emit(action::view::SetActiveTool{Tool::SelectBox});
         if (ui::IconButton("##SelectClick", icons.Transform.Select.get(), transform_type == None && gesture == SelectionGesture::Click)) action::Emit(action::view::SetActiveTool{Tool::SelectClick});
@@ -811,7 +940,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
     const float shading_arrow_w = header_button_size.y * 0.55f;
     const float shading_group_width = header_button_size.x * 4.f + shading_arrow_w + ui::IconButtonSeam * 4.f;
     const auto buttons_gap = 6.f;
-    const auto shading_start = std::bit_cast<ImVec2>(viewport_rect.pos + vec2{GetWindowContentRegionMax().x - shading_group_width, GetWindowContentRegionMin().y}) + ImVec2{-overlay_corner_gap, overlay_corner_gap};
+    const ImVec2 shading_start{header_max.x - shading_group_width - overlay_corner_gap, header_min.y + header_padding};
 
     {
         const auto shading_button = [&](const char *id, const SvgResource *icon, ViewportShadingMode mode) {
@@ -1053,8 +1182,13 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
     SetCursorScreenPos(saved_cursor);
 
     const auto *task = r.try_get<const graph::SelectionEditing>(state::Document);
+    if (active && scope.MeshEdit && !task) DrawMeshOperatorMenus(r, menu_anchor);
+    // Text as far right of the tool buttons as below the header, where the top of its capitals is.
+    // Text draws at whole pixels, so its line starts at the nearest one.
+    const float text_indent = tool_button_size.x + overlay_corner_gap * 2.f;
+    SetCursorScreenPos({header_min.x, std::round(below_header - GetFontBaked()->FindGlyph('H')->Y0)});
+    Indent(text_indent);
     if (task) {
-        SetCursorScreenPos(std::bit_cast<ImVec2>(viewport_rect.pos + vec2{80.f, 12.f}));
         if (task->Port) Text("Edit selection: %s", graph::PortOf(r, task->Node, *task->Port)->Name.c_str());
         else graph::VisitKind(r.get<const graph::GraphNode>(task->Node).Kind, []<typename K> { Text("Edit selection: %s", field::TypeLabel<K>.c_str()); });
         SameLine();
@@ -1063,11 +1197,17 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         if (Button("Cancel (Esc)")) action::Cancel();
         if (IsAnyItemHovered()) frame.OverlayControlsHovered = true;
         TextUnformatted("Input geometry | 1 Vertices  2 Edges  3 Faces");
-        SetCursorScreenPos(saved_cursor);
     }
+    if (const auto &display = r.get<const ViewportDisplay>(viewport); scope.MeshEdit && display.ShowOverlays && display.Overlays.Statistics) {
+        const auto mesh = task ? task->Mesh : GetActiveMeshEntity(r);
+        const auto *summary = mesh != state::Null ? GetElementSelectionSummary(r, mesh, r.get<const EditMode>(state::Document).Value) : nullptr;
+        if (mesh != state::Null) Text("%u selected", summary ? summary->SelectedCount : 0u);
+    }
+    Unindent(text_indent);
+    SetCursorScreenPos(saved_cursor);
     const auto camera = ViewCameraOf(r, viewport);
     {
-        const auto pos = viewport_rect.pos + vec2{GetWindowContentRegionMax().x - OrientationGizmoSize, GetWindowContentRegionMin().y} + vec2{-overlay_corner_gap, overlay_corner_gap * 2 + header_button_size.y};
+        const vec2 pos{header_max.x - OrientationGizmoSize - overlay_corner_gap, below_header};
         const auto axes = colors::MakeAxes(r.get<const ViewportTheme>(state::Document).AxisColors);
         if (active) {
             const auto interaction = OrientationGizmo::Interact(pos, OrientationGizmoSize, camera, !active_transform && !any_popup_open);
@@ -1129,10 +1269,6 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
 
         gizmo.RenderTransform = gizmo_transform;
         if (interact_result) gizmo.RenderTransform->P = interact_result->Start.P + interact_result->Delta.P;
-    }
-
-    if (mode_scope.MeshEdit && !task) {
-        DrawMeshOperatorMenus(r);
     }
 
     // The latch is a handoff from the operator's Apply to this overlay, consumed here rather than through an action.
