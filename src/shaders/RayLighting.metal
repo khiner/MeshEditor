@@ -533,7 +533,7 @@ inline float3 TraceRayPixel(const thread Scene &scene, const thread RayScene &ra
 }
 
 // The scene and ray tracing arguments of every lit ray kernel.
-#define RAY_KERNEL_ARGS SCENE_ARGS, instance_acceleration_structure acceleration [[buffer(5)]], device const RayTracingInstance *instances [[buffer(6)]], device const uint *triangles [[buffer(7)]], device const float *environment [[buffer(8)]], texture2d_array<float> lut [[texture(15)]]
+#define RAY_KERNEL_ARGS SCENE_ARGS, instance_acceleration_structure acceleration [[buffer(5)]], device const RayTracingInstance *instances [[buffer(6)]], device const uint *triangles [[buffer(7)]], RayIntersections intersections [[buffer(BufferIndex_Intersections)]], device const float *environment [[buffer(8)]], texture2d_array<float> lut [[texture(15)]]
 // The history and motion arguments of a ray kernel that reads cached light.
 #define RAY_HISTORY_ARGS texture2d<float, access::read> feedback [[texture(16)]], texture2d<float, access::read> history_geometry [[texture(17)]], texture2d<float, access::read> history_normal [[texture(18)]], texture2d<uint, access::read> history_material [[texture(19)]], device const RayMotionTransform *motion [[buffer(10)]]
 
@@ -559,7 +559,7 @@ kernel void PbrOpaqueLayer(
     // A surface whose material computes inputs is not cached, so rays that hit it shade it from its computed inputs.
     if (EnablePatterns && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[decoded.V.MaterialIndex].Program.Index != InvalidOffset) return;
     const Scene scene{bindless, view, theme, workspace};
-    const RayScene rays{acceleration, instances, triangles, environment, lut};
+    const RayScene rays{acceleration, instances, triangles, intersections, environment, lut};
     PbrContext ctx{scene, decoded.V};
     ctx.SetSurface(decoded, 0u);
     ctx.Secondary = ctx.Opaque = true;
@@ -598,7 +598,7 @@ kernel void PbrRayDirect(
     device uint *work [[buffer(9)]],
     constant RayLightingPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    const RayScene rays{acceleration, instances, triangles, environment, lut};
+    const RayScene rays{acceleration, instances, triangles, intersections, environment, lut};
     // Inside a medium, prepare glass once and compact the opaque primary pixels.
     const bool compact = EnableTransmission && RayCameraState(rays).Count != 0u;
     if (PreparePrimary && !compact) {
@@ -695,7 +695,7 @@ kernel void PbrRayGlassWeights(
     texture2d<float, access::write> glass_shape [[texture(21)]],
     constant RayLightingPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    const RayScene rays{acceleration, instances, triangles, environment, lut};
+    const RayScene rays{acceleration, instances, triangles, intersections, environment, lut};
     if (RayCameraState(rays).Count != 0u || !RayGuideGlass(guide_image.read(pixel))) return;
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility);
     const Scene scene{bindless, view, theme, workspace};
@@ -726,7 +726,7 @@ kernel void PbrRaySpecial(
     const uint2 pixel = RayWorkPixel(work, index, visibility.get_width());
     if (RayGuideDeferred(guide_image.read(pixel))) return;
     const Scene scene{bindless, view, theme, workspace};
-    const RayScene rays{acceleration, instances, triangles, environment, lut, feedback, history_geometry, history_normal, history_material,
+    const RayScene rays{acceleration, instances, triangles, intersections, environment, lut, feedback, history_geometry, history_normal, history_material,
         motion, pc.PreviousViewProj.Unpack(), pc.HistoryValid != 0u, pc.ApplyMotion != 0u, pc.PreviousClipToWorld.Unpack()};
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility);
     float4 guide{};
@@ -773,7 +773,7 @@ kernel void PbrRayGenerate(
     const float4 guide = guide_image.read(pixel);
     if (!RayGuideDeferred(guide)) return;
     const Scene scene{bindless, view, theme, workspace};
-    const RayScene rays{acceleration, instances, triangles, environment, lut};
+    const RayScene rays{acceleration, instances, triangles, intersections, environment, lut};
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility);
     PbrContext ctx{scene, decoded.V};
     ctx.SetSurface(decoded, PixelPatternWord(view, decoded.Topology, pixel));
@@ -870,7 +870,7 @@ kernel void PbrRayShade(
     float hit_distance = active ? -1.0f : -2.0f;
     if (valid) {
         const Scene scene{bindless, view, theme, workspace};
-        RayScene rays{acceleration, instances, triangles, environment, lut, feedback, history_geometry, history_normal, history_material,
+        RayScene rays{acceleration, instances, triangles, intersections, environment, lut, feedback, history_geometry, history_normal, history_material,
             motion, pc.PreviousViewProj.Unpack(), pc.HistoryValid != 0u, pc.ApplyMotion != 0u, pc.PreviousClipToWorld.Unpack()};
         if (EnableOpaqueReceiver) {
             rays.OpaqueRadiance = opaque_radiance;

@@ -22,7 +22,7 @@ kernel void RayCameraMedia(
         while (r.min_distance < r.max_distance) {
             const auto hit = query.intersect(r, acceleration, 2u);
             if (hit.type == intersection_type::none) break;
-            if (hit.instance_id == instance && !RayElementHidden(scene, rt, hit.instance_id, hit.primitive_id)) {
+            if (hit.instance_id == instance && !RayElementHidden(scene, ResolveRayTriangle(scene, rt, hit.instance_id, hit.primitive_id))) {
                 const auto surface = DecodeRaySurface(scene, rt, hit.instance_id, hit.primitive_id, hit.triangle_barycentric_coord);
                 if (dot(surface.GeometricNormal, direction) > 0.0f && media.Count < RayMediumCapacity) {
                     uint at = media.Count++;

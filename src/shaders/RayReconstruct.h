@@ -57,7 +57,7 @@ kernel void RayReconstruct(
     const float3 world = RayWorldPoint(float2(pixel), depth.read(pixel), float2(extent), pc.ClipToWorld.Unpack());
     const float3 normal = DecodeRayNormal(g.xy);
     const Scene scene{bindless, view, theme, workspace};
-    const RayScene rays{acceleration, instances, triangles, environment, lut};
+    const RayScene rays{acceleration, instances, triangles, intersections, environment, lut};
     // A reflection ray that carries several lobes reconstructs by their values at every roughness.
     const bool ratio = pc.Denoise != 0u && ((TraceExtraLobes && pc.Lobe == 0u && RayGuideSharedReflection(g)) || roughness > (RayGuideGlass(g) ? 0.02f : 0.08f));
     float3 sum(0), moment(0);

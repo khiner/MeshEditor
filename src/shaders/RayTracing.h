@@ -7,15 +7,19 @@
 #include <metal_raytracing>
 using namespace raytracing;
 
+// Entry 0 of the intersection functions is `RayHitAccepted`.
+using RayIntersections = intersection_function_table<triangle_data, instancing>;
 struct RayGeometry {
     instance_acceleration_structure Acceleration;
     device const RayTracingInstance *Instances;
     device const uint *Triangles;
+    RayIntersections Intersections;
 };
 struct RayScene {
     instance_acceleration_structure Acceleration;
     device const RayTracingInstance *Instances;
     device const uint *Triangles;
+    RayIntersections Intersections;
     device const float *Environment;
     texture2d_array<float> Lut;
     texture2d<float, access::read> Feedback, HistoryGeometry, HistoryNormal;
@@ -28,7 +32,7 @@ struct RayScene {
     texture2d<uint, access::read> OpaqueIdentity;
     float4x4 ClipToWorld;
     bool OpaqueValid = false;
-    RayGeometry Geometry() const { return {Acceleration, Instances, Triangles}; }
+    RayGeometry Geometry() const { return {Acceleration, Instances, Triangles, Intersections}; }
 };
 
 struct RayTriangle {
@@ -45,10 +49,8 @@ inline RayTriangle ResolveRayTriangle(const thread Scene &scene, const thread Ra
             rt.Triangles[mapping.TriangleOffset + primitive_id], instance.ObjectId};
 }
 // Match raster visibility without rebuilding the acceleration structure for hide/reveal.
-inline bool RayElementHidden(const thread Scene &scene, const thread RayGeometry &rt, uint instance_id, uint primitive_id) {
-    if (scene.View.InteractionMode != InteractionMode::Edit) return false;
-    const auto hit = ResolveRayTriangle(scene, rt, instance_id, primitive_id);
-    return EditElementHidden(scene, hit.Draw, Element::Face, hit.Face(scene));
+inline bool RayElementHidden(const thread Scene &scene, const thread RayTriangle &hit) {
+    return scene.View.InteractionMode == InteractionMode::Edit && EditElementHidden(scene, hit.Draw, Element::Face, hit.Face(scene));
 }
 inline float3 RayGeometricNormal(const thread Scene &scene, DrawData draw, float3 edge1, float3 edge2) {
     const float3 normal = normalize(cross(edge1, edge2));
@@ -126,54 +128,72 @@ struct RayHit {
     DecodedSurface Surface;
     uint4 Identity;
 };
-inline RayHit TraceRayHit(const thread Scene &scene, const thread RayScene &rt, float3 origin, float3 direction, bool skip_transmission = false, thread float3 *cached_light = nullptr, thread bool *cache_hit = nullptr) {
-    const RayGeometry geometry = rt.Geometry();
-    ray r{origin, direction, 0.0f, INFINITY};
-    intersector<triangle_data, instancing> query;
-    query.assume_geometry_type(geometry_type::triangle);
-    if (cached_light) query.set_triangle_front_facing_winding(winding::clockwise);
-    while (r.min_distance < r.max_distance) {
-        const auto hit = query.intersect(r, rt.Acceleration);
-        if (hit.type == intersection_type::none) return {};
-        if (RayElementHidden(scene, geometry, hit.instance_id, hit.primitive_id)) {
-            r.min_distance = nextafter(hit.distance, INFINITY);
-            continue;
-        }
-        if (skip_transmission) {
-            device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[ResolveRayTriangle(scene, geometry, hit.instance_id, hit.primitive_id).Material(scene)];
-            if (!material.Unlit && material.Transmission.Factor > 0.0f) {
-                r.min_distance = nextafter(hit.distance, INFINITY);
-                continue;
-            }
-        }
-        if (cached_light && rt.OpaqueValid) {
-            const uint material_index = ResolveRayTriangle(scene, geometry, hit.instance_id, hit.primitive_id).Material(scene);
-            device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[material_index];
-            if (m.AlphaMode == MaterialAlphaMode::Opaque && (m.DoubleSided || hit.triangle_front_facing)) {
-                DecodedSurface cached{};
-                cached.V.WorldPosition = origin + hit.distance * direction;
-                if (RayOpaqueFeedback(scene, rt, cached.V.WorldPosition, direction, hit.instance_id, hit.primitive_id, material_index, *cached_light, cached.GeometricNormal)) {
-                    if ((dot(cached.GeometricNormal, direction) < 0.0f) != hit.triangle_front_facing) cached.GeometricNormal *= -1.0f;
-                    cached.Valid = *cache_hit = true;
-                    cached.V.MaterialIndex = material_index;
-                    cached.InstanceSlot = rt.Instances[hit.instance_id].InstanceSlot;
-                    return {cached, uint4(0)};
-                }
-            }
-        }
-        DecodedSurface surface = DecodeRaySurface(scene, geometry, hit.instance_id, hit.primitive_id, hit.triangle_barycentric_coord);
-        device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[surface.V.MaterialIndex];
-        bool accepted = material.DoubleSided != 0u || (!material.Unlit && material.Transmission.Factor > 0.0f && material.Volume.ThicknessFactor > 0.0f) || dot(surface.GeometricNormal, direction) < 0.0f;
-        if (accepted && material.AlphaMode == MaterialAlphaMode::Mask)
-            accepted = RaySurfaceAlpha(scene, surface, material) >= material.AlphaCutoff;
-        if (accepted) return {surface, uint4(hit.instance_id, hit.primitive_id, as_type<uint2>(hit.triangle_barycentric_coord))};
-        r.min_distance = nextafter(hit.distance, INFINITY);
-    }
-    return {};
-}
 __attribute__((noinline)) float RayOcclusionAlpha(const thread Scene &scene, const thread RayGeometry &rt, uint instance, uint primitive, float2 barycentric, device const PBRMaterial &material) {
     const DecodedSurface surface = DecodeRaySurface(scene, rt, instance, primitive, barycentric);
     return RaySurfaceAlpha(scene, surface, material);
+}
+// What `RayHitAccepted` tests the triangles a ray crosses against.
+struct RayHitFilter {
+    // The members of the scene, which a payload holds by address.
+    device const BindlessSet *B;
+    constant SceneViewUBO *View;
+    constant ViewportThemeUbo *Theme;
+    constant WorkspaceLights *Workspace;
+    RayGeometry Geometry;
+    // The ray passes through surfaces that transmit light.
+    bool SkipTransmission;
+    // The instance and primitive of a triangle the ray passes through, or invalid for none.
+    uint2 Passed;
+};
+inline RayHitFilter MakeRayHitFilter(const thread Scene &scene, const thread RayGeometry &rt, bool skip_transmission = false) {
+    return {&scene.B, &scene.View, &scene.Theme, &scene.Workspace, rt, skip_transmission, uint2(InvalidOffset)};
+}
+// Whether a triangle a ray crosses is a surface the ray meets.
+// Metal calls it for every triangle the ray crosses, so a triangle it rejects hides no other triangle at the same distance.
+[[intersection(triangle, triangle_data, instancing)]]
+bool RayHitAccepted(uint instance [[instance_id]], uint primitive [[primitive_id]], float2 barycentric [[barycentric_coord]], bool front [[front_facing]], ray_data RayHitFilter &filter [[payload]]) {
+    if (all(filter.Passed == uint2(instance, primitive))) return false;
+    const Scene scene{*filter.B, *filter.View, *filter.Theme, *filter.Workspace};
+    const RayGeometry geometry = filter.Geometry;
+    const RayTriangle triangle = ResolveRayTriangle(scene, geometry, instance, primitive);
+    if (RayElementHidden(scene, triangle)) return false;
+    device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[triangle.Material(scene)];
+    const bool transmissive = !material.Unlit && material.Transmission.Factor > 0.0f;
+    if (filter.SkipTransmission && transmissive) return false;
+    if (!front && !material.DoubleSided && !(transmissive && material.Volume.ThicknessFactor > 0.0f)) return false;
+    return material.AlphaMode != MaterialAlphaMode::Mask || RayOcclusionAlpha(scene, geometry, instance, primitive, barycentric, material) >= material.AlphaCutoff;
+}
+// The nearest triangle along a ray that `RayHitAccepted` accepts, or the first one found when `any`.
+// A triangle's front is the side the meshes wind it from.
+inline auto RayAcceptedHit(ray r, thread RayHitFilter &filter, bool any = false) {
+    intersector<triangle_data, instancing> query;
+    query.assume_geometry_type(geometry_type::triangle);
+    query.force_opacity(forced_opacity::non_opaque);
+    query.set_triangle_front_facing_winding(winding::clockwise);
+    query.accept_any_intersection(any);
+    return query.intersect(r, filter.Geometry.Acceleration, 0xffu, filter.Geometry.Intersections, filter);
+}
+inline RayHit TraceRayHit(const thread Scene &scene, const thread RayScene &rt, float3 origin, float3 direction, bool skip_transmission = false, thread float3 *cached_light = nullptr, thread bool *cache_hit = nullptr) {
+    const RayGeometry geometry = rt.Geometry();
+    RayHitFilter filter = MakeRayHitFilter(scene, geometry, skip_transmission);
+    const auto hit = RayAcceptedHit(ray{origin, direction, 0.0f, INFINITY}, filter);
+    if (hit.type == intersection_type::none) return {};
+    if (cached_light && rt.OpaqueValid) {
+        const uint material_index = ResolveRayTriangle(scene, geometry, hit.instance_id, hit.primitive_id).Material(scene);
+        device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[material_index];
+        if (m.AlphaMode == MaterialAlphaMode::Opaque && (m.DoubleSided || hit.triangle_front_facing)) {
+            DecodedSurface cached{};
+            cached.V.WorldPosition = origin + hit.distance * direction;
+            if (RayOpaqueFeedback(scene, rt, cached.V.WorldPosition, direction, hit.instance_id, hit.primitive_id, material_index, *cached_light, cached.GeometricNormal)) {
+                if ((dot(cached.GeometricNormal, direction) < 0.0f) != hit.triangle_front_facing) cached.GeometricNormal *= -1.0f;
+                cached.Valid = *cache_hit = true;
+                cached.V.MaterialIndex = material_index;
+                cached.InstanceSlot = rt.Instances[hit.instance_id].InstanceSlot;
+                return {cached, uint4(0)};
+            }
+        }
+    }
+    return {DecodeRaySurface(scene, geometry, hit.instance_id, hit.primitive_id, hit.triangle_barycentric_coord), uint4(hit.instance_id, hit.primitive_id, as_type<uint2>(hit.triangle_barycentric_coord))};
 }
 inline bool RayOpaqueOccluded(instance_acceleration_structure acceleration, float3 origin, float3 direction, float maximum, bool cull_backfaces) {
     if (maximum <= 0.0f) return false;
@@ -188,28 +208,8 @@ inline bool RayOpaqueOccluded(instance_acceleration_structure acceleration, floa
 inline bool RayOccluded(const thread Scene &scene, const thread RayGeometry &rt, float3 origin, float3 direction, float maximum, bool opaque, bool cull_backfaces) {
     if (opaque) return RayOpaqueOccluded(rt.Acceleration, origin, direction, maximum, cull_backfaces);
     if (maximum <= 0.0f) return false;
-    intersector<triangle_data, instancing> query;
-    query.assume_geometry_type(geometry_type::triangle);
-    query.set_triangle_front_facing_winding(winding::clockwise);
-    ray r{origin, direction, 0.0f, maximum};
-    while (r.min_distance < r.max_distance) {
-        const auto hit = query.intersect(r, rt.Acceleration, 0xff);
-        if (hit.type == intersection_type::none) return false;
-        if (RayElementHidden(scene, rt, hit.instance_id, hit.primitive_id)) {
-            r.min_distance = nextafter(hit.distance, INFINITY);
-            continue;
-        }
-        const uint material_index = ResolveRayTriangle(scene, rt, hit.instance_id, hit.primitive_id).Material(scene);
-        device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[material_index];
-        const bool front = hit.triangle_front_facing;
-        if (material.DoubleSided || front) {
-            if (material.AlphaMode != MaterialAlphaMode::Mask) return true;
-            const float alpha = RayOcclusionAlpha(scene, rt, hit.instance_id, hit.primitive_id, hit.triangle_barycentric_coord, material);
-            if (alpha >= material.AlphaCutoff) return true;
-        }
-        r.min_distance = nextafter(hit.distance, INFINITY);
-    }
-    return false;
+    RayHitFilter filter = MakeRayHitFilter(scene, rt);
+    return RayAcceptedHit(ray{origin, direction, 0.0f, maximum}, filter, true).type != intersection_type::none;
 }
 inline uint RayHash(uint x) { return HashMix(x); }
 inline float RayRandom(thread uint &state) {
@@ -265,30 +265,26 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
     float3 weight(1);
     float previous = 0.0f;
     ray r{origin, direction, 0.0f, maximum};
-    intersector<triangle_data, instancing> query;
-    query.assume_geometry_type(geometry_type::triangle);
-    query.set_triangle_front_facing_winding(winding::clockwise);
-    uint layer = 0u;
-    while (layer < 64u) {
-        const auto hit = query.intersect(r, rt.Acceleration, 0xff);
+    RayHitFilter filter = MakeRayHitFilter(scene, rt);
+    float taken = 0.0f;
+    for (uint layer = 0u; layer < 64u; ++layer) {
+        const auto hit = RayAcceptedHit(r, filter);
         if (hit.type == intersection_type::none) {
             if constexpr (Glass) return weight * RayMediumAttenuation(scene, media, maximum - previous);
             else return weight;
         }
-        if (RayElementHidden(scene, rt, hit.instance_id, hit.primitive_id)) {
-            r.min_distance = nextafter(hit.distance, INFINITY);
-            continue;
-        }
-        ++layer;
+        // A second surface can share this one's distance, so the ray resumes just before it and passes through this triangle.
+        // It resumes past the distance after the second.
+        const bool second = hit.distance == taken;
+        taken = hit.distance;
+        filter.Passed = second ? uint2(InvalidOffset) : uint2(hit.instance_id, hit.primitive_id);
+        r.min_distance = second ? hit.distance : nextafter(hit.distance, -INFINITY);
         const auto triangle = ResolveRayTriangle(scene, rt, hit.instance_id, hit.primitive_id);
         const thread DrawData &draw = triangle.Draw;
         const uint material_index = triangle.Material(scene);
         device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[material_index];
         const bool glass = Glass && !material.Unlit && material.Transmission.Factor > 0.0f;
         const bool solid = glass && material.Volume.ThicknessFactor > 0.0f;
-        const bool front = hit.triangle_front_facing;
-        r.min_distance = nextafter(hit.distance, INFINITY);
-        if (!solid && !material.DoubleSided && !front) continue;
         const bool blend = material.AlphaMode == MaterialAlphaMode::Blend;
         if ((!glass || !transmit_glass) && !blend && material.AlphaMode != MaterialAlphaMode::Mask) return float3(0);
         // An untextured shadow boundary needs coverage, tint and the geometric normal.
@@ -311,7 +307,7 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
             }
         } else surface = DecodeRaySurface(scene, rt, hit.instance_id, hit.primitive_id, hit.triangle_barycentric_coord);
         const float alpha = material.AlphaMode == MaterialAlphaMode::Opaque ? 1.0f : clamp(RaySurfaceAlpha(scene, surface, material), 0.0f, 1.0f);
-        if ((material.AlphaMode == MaterialAlphaMode::Mask && alpha < material.AlphaCutoff) || (blend && alpha == 0.0f)) continue;
+        if (blend && alpha == 0.0f) continue;
         const float segment = hit.distance - previous;
         if constexpr (Glass) weight *= RayMediumAttenuation(scene, media, segment);
         previous = hit.distance;

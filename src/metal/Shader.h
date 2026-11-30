@@ -55,6 +55,8 @@ struct LibraryCache {
     MTL4::Compiler *PipelineCompiler() const { return Compiler.get(); }
     MTL4::CompilerTaskOptions *CompileOptions() const { return Lookup.get(); }
     bool ArchiveOnly() const { return Mode == ArchiveMode::ReadOnly; }
+    // False for a compile cache, whose pipelines no command binds.
+    bool BindsPipelines() const { return !CompileOnly; }
     NS::SharedPtr<MTL::ComputePipelineState> FindComputePipeline(const MTL4::ComputePipelineDescriptor *) const;
     NS::SharedPtr<MTL::RenderPipelineState> FindRenderPipeline(const MTL4::PipelineDescriptor *) const;
     void NotePipelineCreated() { ++CompileMisses; }
@@ -75,6 +77,7 @@ private:
     std::unordered_map<std::string, Entry> Entries;
     std::filesystem::path ArchivePath;
     ArchiveMode Mode;
+    bool CompileOnly{false};
     NS::SharedPtr<MTL4::PipelineDataSetSerializer> Serializer;
     NS::SharedPtr<MTL4::Compiler> Compiler;
     NS::SharedPtr<MTL4::Archive> Archive; // Read modes look pipelines up here.
@@ -91,6 +94,8 @@ struct FunctionRef {
     std::vector<std::string> Defines{};
     // The compute or fragment function calls binary functions linked into its pipeline.
     bool BinaryLinking{false};
+    // The intersection function of the same library that the compute or fragment function's intersectors call, linked into its pipeline.
+    std::string Intersection{};
 };
 
 struct PassFormats {
@@ -130,6 +135,9 @@ struct RenderPipeline {
 
     NS::SharedPtr<MTL::RenderPipelineState> PipelineState;
     NS::SharedPtr<MTL::DepthStencilState> DepthStencilState;
+    // The table of the fragment function's intersection function, which `Bind` binds at `BufferIndex_Intersections`.
+    // A compile cache's pipeline has none.
+    std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> Intersections;
 };
 
 RenderPipeline MakeRenderPipeline(
@@ -148,6 +156,9 @@ struct ComputePipeline {
     void Bind(ComputeEncoder) const;
 
     NS::SharedPtr<MTL::ComputePipelineState> PipelineState;
+    // The table of the function's intersection function, which `Bind` binds at `BufferIndex_Intersections`.
+    // A compile cache's pipeline has none.
+    std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> Intersections;
 };
 
 } // namespace mtl

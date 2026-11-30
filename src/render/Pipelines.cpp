@@ -49,8 +49,9 @@ RenderPipeline CreateMeshPipeline(
     return mtl::MakeMeshPipeline(libraries, std::move(mesh), std::move(fragment), formats, blends, depth);
 }
 
-FunctionRef PbrFunction(const char *name, PbrFeatureMask mask, const char *library = "pbr.metal") {
-    FunctionRef function{library, name};
+// `traces` links the function that accepts the triangles its rays cross.
+FunctionRef PbrFunction(const char *name, PbrFeatureMask mask, const char *library = "pbr.metal", bool traces = false) {
+    FunctionRef function{.Path = library, .Name = name, .Intersection = traces ? "RayHitAccepted" : ""};
     for (uint32_t index = 0; index < uint32_t(PbrFeature::BoundedAreaShadows); ++index)
         function.Constants.push_back(BoolConstant(index, HasFeature(mask, PbrFeature(index))));
     return function;
@@ -98,16 +99,18 @@ const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask, mtl::ProgramRegistry
         return mtl::MakeRenderPipeline(Libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, PbrFunction("PbrVisibilityFragment", features), SceneFormats, std::vector<BlendState>{Blend}, DepthOff);
     };
     const bool transmission = HasFeature(mask, PbrFeature::Transmission);
+    // A blended surface traces its shadows as it shades.
+    const auto transparent = [&](const char *name) { return PbrFunction(name, raster, "pbr.metal", HasFeature(mask, PbrFeature::AlphaBlend)); };
     const bool non_triangle = HasFeature(mask, PbrFeature::NonTriangleTopology), patterns = HasFeature(mask, PbrFeature::Patterns);
     PbrVariant variant{
         .Mask = mask,
-        .Transparent = mtl::MakeMeshPipeline(Libraries, patterns ? MeshletSplitVertex("MeshletForwardMesh", non_triangle) : MeshletVertex(non_triangle), PbrFunction("PbrTransparentFragment", raster), SceneFormats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual),
+        .Transparent = mtl::MakeMeshPipeline(Libraries, patterns ? MeshletSplitVertex("MeshletForwardMesh", non_triangle) : MeshletVertex(non_triangle), transparent("PbrTransparentFragment"), SceneFormats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual),
         .Visibility = visibility(raster),
         .Prepass = transmission ? std::optional{visibility(raster | PbrFeature::TransmissionPrepass)} : std::nullopt,
     };
     if (patterns) {
         const auto mesh = MeshletSplitVertex("MeshletPatternMesh", non_triangle);
-        variant.TransparentPatterns = mtl::MakeMeshPipeline(Libraries, mesh, PbrFunction("PbrTransparentPatternFragment", raster), SceneFormats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual);
+        variant.TransparentPatterns = mtl::MakeMeshPipeline(Libraries, mesh, transparent("PbrTransparentPatternFragment"), SceneFormats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual);
         // A background compile passes no programs, and leaves the pattern list pass, which links them, to the variant's first use.
         if (programs) {
             variant.PatternList = &mtl::AddDriver(*programs, [&libraries = Libraries, mesh, depth = SceneFormats.Depth](const NS::Array *functions) {
@@ -118,7 +121,7 @@ const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask, mtl::ProgramRegistry
     if (HasFeature(mask, PbrFeature::RayTracing)) {
         const auto triangles = mask & ~FeatureBit(PbrFeature::NonTriangleTopology);
         const auto kernel = [&](const char *name, PbrFeatureMask features, const char *library = "RayLighting.metal") {
-            return mtl::ComputePipeline{Libraries, PbrFunction(name, features, library)};
+            return mtl::ComputePipeline{Libraries, PbrFunction(name, features, library, true)};
         };
         variant.RayDirect = kernel("PbrRayDirect", mask, HasFeature(mask, PbrFeature::BoundedAreaShadows) ? "RayDirectBounded.metal" : "RayLighting.metal");
         if (HasFeature(mask, PbrFeature::AreaLights) && !HasFeature(mask, PbrFeature::MultipleShadowSamples) && !transmission && !HasFeature(mask, PbrFeature::AlphaBlend)) {
@@ -236,12 +239,7 @@ SelectionFragmentPipeline::SelectionFragmentPipeline(mtl::LibraryCache &librarie
           MeshletElementRaster(libraries, {"MeshletEditOverlay.metal", "MeshletSelectEdgeMesh"}, false, true),
           MeshletElementRaster(libraries, {"MeshletEditOverlay.metal", "MeshletSelectEdgeMesh"}, true, true),
       },
-      MeshletFaceXRayPointsBitsetBox{MeshletElementRaster(libraries, {"MeshletEditOverlay.metal", "MeshletSelectFacePointMesh"}, true, true)},
-      MeshletEdgeXRayPointsBitsetBox{MeshletElementRaster(libraries, {"MeshletEditOverlay.metal", "MeshletSelectEdgePointMesh"}, true, true)},
-      ObjectPick{CreateMeshPipeline(libraries, FunctionRef{"VisibilitySelection.metal", "MeshletObjectPickFragment"}, SelectionFormats(), {}, DepthOff, MeshletVisibilityVertex())},
-      OverlayJobLines{CreateMeshPipeline(libraries, FunctionRef{"SelectionFragment.metal", "SelectionStrokeFragment"}, SelectionFormats(), {}, DepthOff, {"OverlayJobLine.metal", "OverlayJobLineMesh"})},
-      BoneSolid{CreateMeshPipeline(libraries, FunctionRef{"SelectionFragment.metal", "SelectionFragment"}, SelectionFormats(), {}, DepthOff, {"BoneSolid.metal", "BoneSolidMesh"})},
-      BoneSphere{CreateMeshPipeline(libraries, FunctionRef{"SelectionFragment.metal", "SelectionFragment"}, SelectionFormats(), {}, DepthOff, {"BoneSphere.metal", "BoneSphereMesh"})} {}
+      MeshletFaceXRayPointsBitsetBox{MeshletElementRaster(libraries, {"MeshletEditOverlay.metal", "MeshletSelectFacePointMesh"}, true, true)}, MeshletEdgeXRayPointsBitsetBox{MeshletElementRaster(libraries, {"MeshletEditOverlay.metal", "MeshletSelectEdgePointMesh"}, true, true)}, ObjectPick{CreateMeshPipeline(libraries, FunctionRef{"VisibilitySelection.metal", "MeshletObjectPickFragment"}, SelectionFormats(), {}, DepthOff, MeshletVisibilityVertex())}, OverlayJobLines{CreateMeshPipeline(libraries, FunctionRef{"SelectionFragment.metal", "SelectionStrokeFragment"}, SelectionFormats(), {}, DepthOff, {"OverlayJobLine.metal", "OverlayJobLineMesh"})}, BoneSolid{CreateMeshPipeline(libraries, FunctionRef{"SelectionFragment.metal", "SelectionFragment"}, SelectionFormats(), {}, DepthOff, {"BoneSolid.metal", "BoneSolidMesh"})}, BoneSphere{CreateMeshPipeline(libraries, FunctionRef{"SelectionFragment.metal", "SelectionFragment"}, SelectionFormats(), {}, DepthOff, {"BoneSphere.metal", "BoneSphereMesh"})} {}
 
 const RenderPipeline &SelectionFragmentPipeline::ElementRaster(Element element, bool bitset_box, bool xray) const {
     const auto &variants = element == Element::Face ? MeshletFaces : element == Element::Vertex ? VertexBlocks :

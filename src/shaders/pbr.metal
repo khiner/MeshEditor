@@ -21,7 +21,7 @@ inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view
 // Shades a transparent fragment, with ray-traced shadows under alpha blending and with raster lighting otherwise, and stores it in its pixel's transparency layers.
 template<typename Varyings>
 inline TransparencyStore ShadeTransparent(Varyings meshlet_in, TransparencyValues values, uint topology, uint pattern_word, device const BindlessSet &bindless, constant SceneViewUBO &view, constant ViewportThemeUbo &theme,
-    constant WorkspaceLights &workspace, instance_acceleration_structure acceleration, device const RayTracingInstance *instances, device const uint *triangles, device const float *environment, texture2d_array<float> light_lut) {
+    constant WorkspaceLights &workspace, instance_acceleration_structure acceleration, device const RayTracingInstance *instances, device const uint *triangles, RayIntersections intersections, device const float *environment, texture2d_array<float> light_lut) {
     const MeshVaryings in = FromMeshletVaryings(meshlet_in);
     const Scene scene{bindless, view, theme, workspace};
     PbrContext ctx{scene, in};
@@ -29,7 +29,7 @@ inline TransparencyStore ShadeTransparent(Varyings meshlet_in, TransparencyValue
     ctx.PatternWord = pattern_word;
     float4 shaded;
     if (EnableAlphaBlend) {
-        const RayScene rays{acceleration, instances, triangles, environment, light_lut};
+        const RayScene rays{acceleration, instances, triangles, intersections, environment, light_lut};
         const RayMediumState media = RayCameraState(rays);
         ctx.Media = &media;
         ctx.Opaque = ctx.RayTracing = true;
@@ -40,17 +40,17 @@ inline TransparencyStore ShadeTransparent(Varyings meshlet_in, TransparencyValue
     return StoreTransparency(values, shaded, in.Position.z);
 }
 // The arguments of a transparent fragment, whose ray tracing arguments a frame binds under alpha blending.
-#define TRANSPARENT_FRAGMENT_ARGS TransparencyValues values [[imageblock_data]], SCENE_ARGS, instance_acceleration_structure acceleration [[buffer(5), function_constant(EnableAlphaBlend)]], device const RayTracingInstance *instances [[buffer(6), function_constant(EnableAlphaBlend)]], device const uint *triangles [[buffer(7), function_constant(EnableAlphaBlend)]], device const float *environment [[buffer(8), function_constant(EnableAlphaBlend)]], texture2d_array<float> light_lut [[texture(15)]]
+#define TRANSPARENT_FRAGMENT_ARGS TransparencyValues values [[imageblock_data]], SCENE_ARGS, instance_acceleration_structure acceleration [[buffer(5), function_constant(EnableAlphaBlend)]], device const RayTracingInstance *instances [[buffer(6), function_constant(EnableAlphaBlend)]], device const uint *triangles [[buffer(7), function_constant(EnableAlphaBlend)]], RayIntersections intersections [[buffer(BufferIndex_Intersections), function_constant(EnableAlphaBlend)]], device const float *environment [[buffer(8), function_constant(EnableAlphaBlend)]], texture2d_array<float> light_lut [[texture(15)]]
 
 fragment TransparencyStore PbrTransparentFragment(MeshletVertexVaryings meshlet_in [[stage_in]], TRANSPARENT_FRAGMENT_ARGS) {
     const uint topology = NonTriangleTopology ? meshlet_in.Topology : uint(MeshPrimitiveTopology::Triangle);
-    return ShadeTransparent(meshlet_in, values, topology, 0u, bindless, view, theme, workspace, acceleration, instances, triangles, environment, light_lut);
+    return ShadeTransparent(meshlet_in, values, topology, 0u, bindless, view, theme, workspace, acceleration, instances, triangles, intersections, environment, light_lut);
 }
 
 // The transparent fragments of the materials that compute inputs, each reading the words the pattern list pass computed at it.
 fragment TransparencyStore PbrTransparentPatternFragment(MeshletPatternVaryings meshlet_in [[stage_in]], TRANSPARENT_FRAGMENT_ARGS) {
     const uint pattern_word = FragmentPatternWord(bindless, view, uint2(meshlet_in.Position.xy), meshlet_in.Key);
-    return ShadeTransparent(meshlet_in, values, uint(MeshPrimitiveTopology::Triangle), pattern_word, bindless, view, theme, workspace, acceleration, instances, triangles, environment, light_lut);
+    return ShadeTransparent(meshlet_in, values, uint(MeshPrimitiveTopology::Triangle), pattern_word, bindless, view, theme, workspace, acceleration, instances, triangles, intersections, environment, light_lut);
 }
 
 fragment float4 PbrVisibilityFragment(

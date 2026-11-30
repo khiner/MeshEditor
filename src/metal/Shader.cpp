@@ -1,4 +1,5 @@
 #include "metal/Shader.h"
+#include "gpu/BindlessBindings.h"
 #include "metal/AutoreleaseScope.h"
 
 #include "metal/MetalCpp.h"
@@ -25,6 +26,7 @@ void RenderPipeline::Bind(RenderEncoder encoder) const {
         encoder->setDepthStencilState(DepthStencilState.get());
         state.DepthStencil = DepthStencilState.get();
     }
+    if (Intersections) encoder.Cmd->FragmentArguments()->setResource(Intersections->Handle->gpuResourceID(), BufferIndex_Intersections);
 }
 
 void ComputePipeline::Bind(ComputeEncoder encoder) const {
@@ -32,6 +34,7 @@ void ComputePipeline::Bind(ComputeEncoder encoder) const {
     if (state.Pipeline == PipelineState.get()) return;
     encoder->setComputePipelineState(PipelineState.get());
     state.Pipeline = PipelineState.get();
+    if (Intersections) encoder.Cmd->Arguments()->setResource(Intersections->Handle->gpuResourceID(), BufferIndex_Intersections);
 }
 
 namespace {
@@ -95,6 +98,27 @@ NS::SharedPtr<MTL4::FunctionDescriptor> MakeFunctionDescriptor(LibraryCache &cac
     return specialized;
 }
 
+// The descriptor that links the intersection function of `ref` into its pipeline, or empty when it has none.
+NS::SharedPtr<MTL4::StaticLinkingDescriptor> MakeIntersectionLinking(LibraryCache &cache, const FunctionRef &ref) {
+    if (ref.Intersection.empty()) return {};
+    auto function = ref;
+    function.Name = ref.Intersection;
+    auto linking = NS::TransferPtr(MTL4::StaticLinkingDescriptor::alloc()->init());
+    linking->setFunctionDescriptors(NS::Array::array(MakeFunctionDescriptor(cache, function).get()));
+    return linking;
+}
+
+// The table of the intersection function of `ref` in its pipeline `state`, at the `stage` a render pipeline gives.
+// A table joins the residency set, which only the thread that binds pipelines changes.
+std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> MakeIntersectionTable(const LibraryCache &cache, const FunctionRef &ref, auto *state, auto... stage) {
+    if (ref.Intersection.empty() || !cache.BindsPipelines()) return {};
+    const auto descriptor = NS::TransferPtr(MTL::IntersectionFunctionTableDescriptor::alloc()->init());
+    descriptor->setFunctionCount(1);
+    auto table = NS::TransferPtr(state->newIntersectionFunctionTable(descriptor.get(), stage...));
+    table->setFunction(state->functionHandle(Str(ref.Intersection).get(), stage...), 0);
+    return std::make_shared<const Resident<MTL::IntersectionFunctionTable>>(cache.Ctx, std::move(table));
+}
+
 // Metal builds a serializer's capture in a directory under the user cache and never removes it.
 // The first captured pipeline creates the directory, and a private method of the capture's binary archive reports its path.
 // The result is empty unless the reported path has the shape of a capture directory.
@@ -146,7 +170,11 @@ LibraryCache::LibraryCache(const Context &ctx, std::filesystem::path shaders_dir
     }
 }
 
-std::unique_ptr<LibraryCache> LibraryCache::CompileCache() const { return std::make_unique<LibraryCache>(Ctx, ShadersDir, ArchivePath, ArchiveMode::Read); }
+std::unique_ptr<LibraryCache> LibraryCache::CompileCache() const {
+    auto cache = std::make_unique<LibraryCache>(Ctx, ShadersDir, ArchivePath, ArchiveMode::Read);
+    cache->CompileOnly = true;
+    return cache;
+}
 
 std::unique_ptr<LibraryCache> LibraryCache::PrewarmCache() const {
     if (!Archive) throw std::runtime_error("Offline pipeline archive is unavailable.");
@@ -246,6 +274,7 @@ RenderPipeline MakeRenderPipeline(
         fragment_function = MakeFunctionDescriptor(cache, *fragment);
         descriptor->setFragmentFunctionDescriptor(fragment_function.get());
         descriptor->setSupportFragmentBinaryLinking(fragment->BinaryLinking);
+        if (const auto linking = MakeIntersectionLinking(cache, *fragment)) descriptor->setFragmentStaticLinkingDescriptor(linking.get());
     }
     ConfigureColorAttachments(descriptor->colorAttachments(), formats, blends);
     NS::Error *error = nullptr;
@@ -258,7 +287,8 @@ RenderPipeline MakeRenderPipeline(
     } else if (!state) state = NS::TransferPtr(cache.PipelineCompiler()->newRenderPipelineState(descriptor.get(), cache.CompileOptions(), &error));
     if (!state) throw std::runtime_error(std::format("Failed to create the {} pipeline for '{}':\n{}", family, primary.Name, error ? error->localizedDescription()->utf8String() : "unknown"));
     if (!archive_hit) cache.NotePipelineCreated();
-    return {std::move(state), MakeDepthState(cache, depth)};
+    auto intersections = fragment ? MakeIntersectionTable(cache, *fragment, state.get(), MTL::RenderStageFragment) : nullptr;
+    return {std::move(state), MakeDepthState(cache, depth), std::move(intersections)};
 }
 } // namespace
 
@@ -291,6 +321,7 @@ ComputePipeline::ComputePipeline(LibraryCache &cache, FunctionRef fn) {
     const auto function = MakeFunctionDescriptor(cache, fn);
     descriptor->setComputeFunctionDescriptor(function.get());
     descriptor->setSupportBinaryLinking(fn.BinaryLinking);
+    if (const auto linking = MakeIntersectionLinking(cache, fn)) descriptor->setStaticLinkingDescriptor(linking.get());
     NS::Error *error = nullptr;
     PipelineState = cache.FindComputePipeline(descriptor.get());
     const auto archive_hit = bool(PipelineState);
@@ -300,5 +331,6 @@ ComputePipeline::ComputePipeline(LibraryCache &cache, FunctionRef fn) {
         throw std::runtime_error(std::format("Failed to create the compute pipeline for '{}':\n{}", fn.Name, error ? error->localizedDescription()->utf8String() : "unknown"));
     }
     if (!archive_hit) cache.NotePipelineCreated();
+    Intersections = MakeIntersectionTable(cache, fn, PipelineState.get());
 }
 } // namespace mtl

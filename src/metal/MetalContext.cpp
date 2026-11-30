@@ -17,7 +17,7 @@ namespace {
 // Upload storage grows in chunks, and a larger upload gets a chunk of its own.
 constexpr uint64_t UploadChunkBytes{1u << 20};
 constexpr uint64_t UploadAlignment{16u};
-constexpr uint32_t ArgumentBufferBindings{13u}, ArgumentTextureBindings{22u}, ArgumentSamplerBindings{1u};
+constexpr uint32_t ArgumentBufferBindings{16u}, ArgumentTextureBindings{22u}, ArgumentSamplerBindings{1u};
 constexpr uint64_t WaitTimeoutMs{30000u};
 
 NS::SharedPtr<MTL::Buffer> NewSharedBuffer(const Context &ctx, uint64_t bytes) {
@@ -51,6 +51,7 @@ template struct Resident<MTL::Buffer>;
 template struct Resident<MTL::Texture>;
 template struct Resident<MTL::AccelerationStructure>;
 template struct Resident<MTL::VisibleFunctionTable>;
+template struct Resident<MTL::IntersectionFunctionTable>;
 
 ResidentBuffer::ResidentBuffer(const Context &ctx, uint64_t bytes) : Resident(ctx, NewSharedBuffer(ctx, bytes)) {}
 uint64_t ResidentBuffer::Address() const { return Handle->gpuAddress(); }
