@@ -1777,7 +1777,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         // Canonical meshlet edge owners accumulate with atomics, so threadgroups need no ordering.
         const auto wire = chain.BeginCompute("WireRaster", MTL::StageBlit | MTL::StageFragment);
         encode::BindCompute(wire, pipelines.WireRaster, slots, buffers, viewport, ubo_offset);
-        wire.Cmd->SetTexture(*targets.Screen->VisibilityDepth, 0u);
         WireRasterPushConstants wire_pc{
             .Meshlet = MakeMeshletDrawPc(
                 buffers, buffers.SceneCull,
@@ -1785,8 +1784,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 false, InvalidSlot
             ),
             .CoverageSlot = buffers.WireCoverageBuffer.Slot,
-            .TestDepth = overlay_scene_depth,
-            .BehindOpacity = overlay_behind,
         };
         for (uint32_t chunk = 0; chunk < buffers.SceneCull.ChunkCount; ++chunk) {
             wire_pc.Meshlet.VisibleOffset = chunk * GpuBuffers::MeshletDispatchChunkSize;
@@ -1797,8 +1794,8 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         }
     }
     if (overlay_jobs) RecordOverlayJobCull(chain, slots, pipelines, buffers, viewport, false, ubo_offset);
-    // Hidden edit edges and vertex overlays cull only when their render pass tests against that same scene depth.
-    const uint32_t overlay_pyramid = show_fill && !overlays_through && !xray && !has_silhouette &&
+    // Edit edges and vertex overlays cull against the scene depth when it hides them.
+    const uint32_t overlay_pyramid = show_fill && !overlays_through && !xray &&
             phase == RenderPhase::Full && cull_scene_meshlets ?
         samplers.DepthPyramid :
         InvalidSlot;
@@ -1826,6 +1823,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const std::array overlay_colors{
             has_silhouette ? mtl::DiscardColor(*targets.Screen->OverlayColorImage) : mtl::ClearColor(*targets.Screen->OverlayColorImage),
         };
+        // The pass's depth is the scene and the selection outline, which reject hidden overlay fragments early, and each overlay tests the scene depth itself in its shader.
         const auto overlay_depth = has_silhouette ? mtl::DepthAttachment{*targets.Screen->ScratchDepth, MTL::LoadActionDontCare, MTL::StoreActionDontCare} :
             overlays_through                      ? ScratchDepth(*targets.Screen) :
                                                     mtl::LoadDepth(*targets.Screen->VisibilityDepth);
@@ -1940,17 +1938,15 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             const auto bone_pass = mtl::MakePassDescriptor(bone_colors, ScratchDepth(*targets.Screen));
             encoder = encode::BeginScenePass(chain, bone_pass.get(), "BoneXRay", {{MTL::StageDispatch, MTL::StageMesh | MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
 
-            const auto draw_bones = [&](const mtl::RenderPipeline &pipeline, MeshletInstanceFlag flag, uint32_t threads, float depth_bias = 0.f) {
+            const auto draw_bones = [&](const mtl::RenderPipeline &pipeline, MeshletInstanceFlag flag, uint32_t threads) {
                 if (buffers.FlagWork(uint32_t(flag)).Meshlets == 0u) return;
                 pipeline.Bind(encoder);
-                encoder->setDepthBias(depth_bias, 0.f, 0.f);
                 DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Overlay), uint32_t(flag), threads);
-                if (depth_bias != 0.f) encoder->setDepthBias(0.f, 0.f, 0.f);
             };
 
             const bool object_wireframe = is_wireframe_mode && interaction_mode == InteractionMode::Object;
             if (!object_wireframe) {
-                draw_bones(main.BoneFillMesh, MeshletInstanceFlag::Bone, 24u, 2.f);
+                draw_bones(main.BoneFillMesh, MeshletInstanceFlag::Bone, 24u);
                 draw_bones(main.BoneSphereFillMesh, MeshletInstanceFlag::BoneJoint, uint32_t(OverlayDispatch::BoneSphereVertices));
             }
             const bool hide_bone_outlines = !is_wireframe_mode && interaction_mode == InteractionMode::Object &&

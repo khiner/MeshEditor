@@ -63,7 +63,7 @@ fragment OverlayTargetsDepth BoneSphereFragment(
     SCENE_ARGS
 ) {
     const Scene scene{bindless, view, theme, workspace};
-    const float3 ray_dir = normalize(in.ViewPos);
+    const float3 ray_dir = view.ScreenPixelScale < 0.0f ? float3(0, 0, -1) : normalize(in.ViewPos);
     const float3 oc = in.ViewPos - in.SphereCenter;
 
     const float b = dot(oc, ray_dir);

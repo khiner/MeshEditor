@@ -74,9 +74,8 @@ inline void EmitNormalIndicator(
     for (uint endpoint = 0u; endpoint < 2u; ++endpoint) {
         const float3 world_pos = apply_object_pending_transform(scene, draw, trs_transform_point(world, endpoint == 0u ? start : end));
         clip[endpoint] = scene.ViewProj() * float4(world_pos, 1.0f);
-        clip[endpoint].z -= NdcOffsetFactor(scene);
     }
-    EmitStroke(output, compact.x, scene, clip[0], clip[1], color);
+    EmitStroke(output, compact.x, scene, clip[0], clip[1], color, true);
 }
 
 // Emits each face from the finest cluster containing its first triangle.
@@ -114,8 +113,6 @@ inline void EmitNormalIndicator(
 ) {
     threadgroup uint simd_counts[NormalIndicatorSimdGroups];
     const Scene scene{bindless, view, theme, workspace};
-    const VertexBlockLane work = ResolveVertexBlockLane(
-        scene, pc, threadgroup_position.x, thread_index, scene.Theme.EdgeWidth + 0.5f, NdcOffsetFactor(scene)
-    );
+    const VertexBlockLane work = ResolveVertexBlockLane(scene, pc, threadgroup_position.x, thread_index, scene.Theme.EdgeWidth + 0.5f);
     EmitNormalIndicator(output, thread_index, lane, simd_counts, scene, work.Draw, work.VertexId, false);
 }

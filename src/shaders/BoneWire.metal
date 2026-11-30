@@ -41,7 +41,7 @@ inline BoneLineVertex BoneWireMeshVertexAt(const thread Scene &scene, DrawData d
     const float3 vs2 = (MV * float4(p2, 1.0f)).xyz;
     const float3 vs3 = (MV * float4(p3, 1.0f)).xyz;
 
-    const float3 view_vec = normalize(vs1);
+    const float3 view_vec = scene.View.ScreenPixelScale < 0.0f ? float3(0, 0, -1) : normalize(vs1);
 
     const float3 v10 = vs0 - vs1;
     const float3 v12 = vs2 - vs1;
@@ -66,14 +66,8 @@ inline BoneLineVertex BoneWireMeshVertexAt(const thread Scene &scene, DrawData d
     const float3 n0_check = inverted ? -n0 : n0;
     if (dot(n0_check, v13) > 0.0001f) return DiscardedEdge();
 
-    // Match BoneSolid's projection sequence to preserve bit-identical depth.
     const float3 world_pos = (M * float4(vert_in_edge == 0u ? p1 : p2, 1.0f)).xyz;
-    float4 clip_pos = scene.ViewProj() * float4(world_pos, 1.0f);
-
-    // Blender's depth bias keeps the wire in front of the fill.
-    clip_pos.z -= 1e-4f;
-
-    return {.Position = clip_pos, .Color = float4(bone_wire_color(scene, scene.InstanceState(draw)), 1.0f)};
+    return {.Position = scene.ViewProj() * float4(world_pos, 1.0f), .Color = float4(bone_wire_color(scene, scene.InstanceState(draw)), 1.0f)};
 }
 
 using BoneWireMeshOutput = metal::mesh<EdgeQuadVaryings, void, 48u, 24u, metal::topology::triangle>;
@@ -98,5 +92,5 @@ using BoneWireMeshOutput = metal::mesh<EdgeQuadVaryings, void, 48u, 24u, metal::
     draw.IndexSlotOffset = work.AuxIndices;
     const auto a = BoneWireMeshVertexAt(scene, draw, thread_index * 2u);
     const auto b = BoneWireMeshVertexAt(scene, draw, thread_index * 2u + 1u);
-    EmitStroke(output, thread_index, scene, a.Position, b.Position, a.Color);
+    EmitStroke(output, thread_index, scene, a.Position, b.Position, a.Color, false);
 }

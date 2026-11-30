@@ -234,13 +234,13 @@ kernel void RayFilmReproject(
     source /= max(weight_sum, 1e-8f);
     float4 value = float4(from_ycocg(source.rgb), source.a);
     uint2 nearest = pixel;
-    float min_depth = RayFilmDepth(pixel, depth, materials, layer_depth);
+    float nearest_depth = RayFilmDepth(pixel, depth, materials, layer_depth);
     const int2 corners[4] = {int2(-2, -2), int2(2, -2), int2(-2, 2), int2(2, 2)};
     for (uint i = 0; i < 4; ++i) {
         const uint2 p = uint2(clamp(int2(pixel) + corners[i], int2(0), extent - 1));
         const float z = RayFilmDepth(p, depth, materials, layer_depth);
-        if (z < min_depth) {
-            min_depth = z;
+        if (z > nearest_depth) {
+            nearest_depth = z;
             nearest = p;
         }
     }
@@ -271,10 +271,11 @@ kernel void RayFilmReproject(
                 object_velocity = true;
             }
         }
-        const bool background = !object_velocity && min_depth == 1.0f;
+        const bool background = !object_velocity && nearest_depth == 0.0f;
         if (!object_velocity) {
-            current = RayWorldPoint(float2(nearest), min_depth, float2(extent), pc.CurrentGeometryClipToWorld.Unpack());
-            if (background) current -= RayWorldPoint(float2(nearest), 0.0f, float2(extent), pc.CurrentGeometryClipToWorld.Unpack());
+            // The background moves as its view direction, taken between the near plane and a depth far behind it.
+            current = RayWorldPoint(float2(nearest), background ? 0x1p-20f : nearest_depth, float2(extent), pc.CurrentGeometryClipToWorld.Unpack());
+            if (background) current -= RayWorldPoint(float2(nearest), 1.0f, float2(extent), pc.CurrentGeometryClipToWorld.Unpack());
             previous = current;
         }
         const float4 current_clip = pc.CurrentViewProj.Unpack() * float4(current, background ? 0.0f : 1.0f);

@@ -1,5 +1,5 @@
 #pragma once
-#include "Bindless.metal"
+#include "OverlayOcclusion.metal"
 #include "Varyings.metal"
 
 // Triangles {0, 1, 2} and {1, 3, 2} connect positive and negative perpendicular offsets at both endpoints.
@@ -10,11 +10,12 @@ inline uint line_quad_corner(uint vertex_index) {
 inline uint line_quad_endpoint(uint corner) { return corner >> 1u; }
 inline float line_quad_side(uint corner) { return (corner & 1u) == 0u ? 1.0f : -1.0f; }
 
-// Metal's near plane is z = 0 in homogeneous coordinates.
+// The near plane is z = w in homogeneous coordinates.
 inline bool ClipLineNear(thread float4 &a, thread float4 &b) {
-    if (a.z < 0.0f && b.z < 0.0f) return false;
-    if (a.z < 0.0f) a = mix(a, b, -a.z / (b.z - a.z));
-    else if (b.z < 0.0f) b = mix(b, a, -b.z / (a.z - b.z));
+    const float da = a.w - a.z, db = b.w - b.z;
+    if (da < 0.0f && db < 0.0f) return false;
+    if (da < 0.0f) a = mix(a, b, da / (da - db));
+    else if (db < 0.0f) b = mix(b, a, db / (db - da));
     return a.w > 0.0f && b.w > 0.0f;
 }
 
@@ -53,16 +54,21 @@ inline EdgeQuadVaryings StrokeQuadCorner(
     const float across = line_quad_side(corner) * half_width;
     float4 position = end ? b : a;
     position.xy += (tangent * along + normal * across) * 2.0f / extent * position.w;
+    // The caps continue the segment's depth, so depth along the center line stays that of the segment.
+    const float depth_a = a.z / a.w, depth_b = b.z / b.w;
+    if (len > 1e-6f) position.z = ((end ? depth_b : depth_a) + (depth_b - depth_a) / len * along) * position.w;
     return {.Position = position, .EdgeCoord = float2((end ? len : 0.0f) + along, across), .EdgeLength = len, .Color = color, .OuterColor = outer};
 }
 
+// A stroke the scene surface hides or fades draws at its early depth.
 template<typename Output>
 inline void EmitStroke(
     thread Output output, uint index, const thread Scene &scene,
-    float4 a, float4 b, float4 color, uint object_id = 0u
+    float4 a, float4 b, float4 color, bool scene_occluded, uint object_id = 0u
 ) {
     for (uint corner = 0u; corner < 4u; ++corner) {
         auto out = StrokeQuadCorner(scene, a, b, color, float4(0), scene.Theme.EdgeWidth + 0.5f, corner);
+        if (scene_occluded) out.Position = AtEarlyDepth(scene, out.Position);
         out.ObjectId = object_id;
         output.set_vertex(index * 4u + corner, out);
     }

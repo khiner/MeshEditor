@@ -26,7 +26,7 @@ inline Orthographic OrthographicFromPerspective(const Perspective &perspective, 
     const float mag_y = distance * std::tan(perspective.FieldOfViewRad * 0.5f);
     return {
         .Mag = {mag_y * aspect, mag_y},
-        .FarClip = perspective.HasFarClip() ? perspective.FarClip : std::max(perspective.NearClip + MinNearFarDelta, DefaultPerspectiveFarClip),
+        .FarClip = perspective.FarClip,
         .NearClip = perspective.NearClip,
     };
 }

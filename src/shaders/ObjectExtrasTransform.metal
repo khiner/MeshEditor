@@ -1,5 +1,5 @@
 #pragma once
-#include "Bindless.metal"
+#include "SceneUBO.metal"
 #include "brdf.metal"
 
 constant uint VCLASS_NONE = 0u;
@@ -13,7 +13,7 @@ inline float3 ObjectExtrasWorldPos(const thread SceneT<SetT> &scene, Transform w
     const float3 object_origin = float3(world.P);
     const float3 camera_position = float3(scene.View.CameraPosition);
     if (vertex_class == VCLASS_BILLBOARD || vertex_class == VCLASS_SCREENSPACE) {
-        const float3 to_camera_vec = camera_position - object_origin;
+        const float3 to_camera_vec = TowardViewer(scene.View, object_origin);
         const float dist = length(to_camera_vec);
         const float3 to_camera = dist > 0.0f ? to_camera_vec / dist : float3(0, 0, 1);
         const float3 up = abs(to_camera.y) > 0.999f ? float3(0, 0, 1) : float3(0, 1, 0);
@@ -40,7 +40,7 @@ inline float3 ObjectExtrasWorldPos(const thread SceneT<SetT> &scene, Transform w
         const float3 n0 = normalize(cross(edge, p0 - world_pos));
         const float3 n1 = normalize(cross(edge, world_pos - p1));
 
-        const float3 V = normalize(camera_position - world_pos);
+        const float3 V = normalize(TowardViewer(scene.View, world_pos));
 
         const bool facing0 = dot(n0, V) > 0.0f;
         const bool facing1 = dot(n1, V) > 0.0f;

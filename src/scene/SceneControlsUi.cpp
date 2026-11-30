@@ -50,24 +50,31 @@ namespace {
 
 using namespace he;
 
+// A clip distance slider over `[min, max]` on the field's scale.
+template<auto Member> bool ClipSlider(const char *label, float &v, float min, float max) {
+    return SliderFloat(label, &v, min, max, ui::NumberFormat<float>(field::SpecOf<Member>).data(), ImGuiSliderFlags_Logarithmic);
+}
+
 void RenderPerspectiveFields(auto &&fields, const Perspective &perspective) {
     const float far_max = std::max(perspective.NearClip + MinNearFarDelta, MaxFarClip);
-    const float near_max = perspective.HasFarClip() ? std::max(perspective.FarClip - MinNearFarDelta, MinNearClip) : far_max;
+    const float near_max = perspective.HasFarClip() ? std::clamp(perspective.FarClip - MinNearFarDelta, MinNearClip, MaxNearClip) : MaxNearClip;
     fields.template Draw<&Perspective::FieldOfViewRad>();
-    fields.template Draw<&Perspective::NearClip>([&](const char *label, float &v) { return SliderFloat(label, &v, MinNearClip, near_max, ui::NumberFormat<float>(field::SpecOf<&Perspective::NearClip>).data()); });
+    fields.template Draw<&Perspective::NearClip>([&](const char *label, float &v) { return ClipSlider<&Perspective::NearClip>(label, v, MinNearClip, near_max); });
     bool infinite_far = !perspective.HasFarClip();
     if (Checkbox("Infinite far clip", &infinite_far)) fields.template Set<&Perspective::FarClip>(infinite_far ? std::numeric_limits<float>::infinity() : far_max);
     if (perspective.HasFarClip()) {
-        fields.template Draw<&Perspective::FarClip>([&](const char *label, float &v) { return SliderFloat(label, &v, perspective.NearClip + MinNearFarDelta, far_max, ui::NumberFormat<float>(field::SpecOf<&Perspective::FarClip>).data()); });
+        fields.template Draw<&Perspective::FarClip>([&](const char *label, float &v) { return ClipSlider<&Perspective::FarClip>(label, v, perspective.NearClip + MinNearFarDelta, far_max); });
     }
 }
 void RenderOrthographicFields(auto &&fields, const Orthographic &orthographic) {
     fields.template Draw<&Orthographic::Mag, &vec2::x>("X Mag");
     fields.template Draw<&Orthographic::Mag, &vec2::y>("Y Mag");
-    const float near_max = std::max(orthographic.FarClip - MinNearFarDelta, MinNearClip);
+    // A lens without a far clip takes its depth range from the view.
+    if (!orthographic.HasFarClip()) return;
+    const float near_max = std::clamp(orthographic.FarClip - MinNearFarDelta, MinNearClip, MaxNearClip);
     const float far_min = orthographic.NearClip + MinNearFarDelta;
-    fields.template Draw<&Orthographic::NearClip>([&](const char *label, float &v) { return SliderFloat(label, &v, MinNearClip, near_max, ui::NumberFormat<float>(field::SpecOf<&Orthographic::NearClip>).data()); });
-    fields.template Draw<&Orthographic::FarClip>([&](const char *label, float &v) { return SliderFloat(label, &v, far_min, std::max(far_min, MaxFarClip), ui::NumberFormat<float>(field::SpecOf<&Orthographic::FarClip>).data()); });
+    fields.template Draw<&Orthographic::NearClip>([&](const char *label, float &v) { return ClipSlider<&Orthographic::NearClip>(label, v, MinNearClip, near_max); });
+    fields.template Draw<&Orthographic::FarClip>([&](const char *label, float &v) { return ClipSlider<&Orthographic::FarClip>(label, v, far_min, std::max(far_min, MaxFarClip)); });
 }
 
 bool RenderCameraLensEditor(CameraLens &camera, float distance, float viewport_aspect) {

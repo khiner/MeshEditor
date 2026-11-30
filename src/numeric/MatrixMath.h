@@ -166,15 +166,15 @@ inline mat4 LookAt(vec3 eye, vec3 center, vec3 up) {
     const vec3 f = Normalize(center - eye), s = Normalize(Cross(f, up)), u = Cross(s, f);
     return {vec4{s.x, u.x, -f.x, 0}, vec4{s.y, u.y, -f.y, 0}, vec4{s.z, u.z, -f.z, 0}, vec4{-Dot(s, eye), -Dot(u, eye), Dot(f, eye), 1}};
 }
-inline mat4 PerspectiveRhZo(float fovy, float aspect, float near, float far) {
-    const float tangent = __builtin_tanf(fovy / 2.f);
-    return {vec4{1.f / (aspect * tangent), 0, 0, 0}, vec4{0, 1.f / tangent, 0, 0}, vec4{0, 0, far / (near - far), -1}, vec4{0, 0, -(far * near) / (far - near), 0}};
+// Right-handed projections whose depth is 1 at the near plane and 0 at the far plane.
+// An infinite `far` places depth 0 at infinity.
+inline mat4 PerspectiveRh(float fovy, float aspect, float near, float far) {
+    const float focal = 1.f / __builtin_tanf(fovy * .5f);
+    const bool finite = __builtin_isfinite(far);
+    const float scale = finite ? near / (far - near) : 0.f, offset = finite ? far * scale : near;
+    return {vec4{focal / aspect, 0, 0, 0}, vec4{0, focal, 0, 0}, vec4{0, 0, scale, -1}, vec4{0, 0, offset, 0}};
 }
-inline mat4 InfinitePerspectiveRhZo(float fovy, float aspect, float near) {
-    const float tangent = 1.f / __builtin_tanf(fovy * .5f);
-    return {vec4{tangent / aspect, 0, 0, 0}, vec4{0, tangent, 0, 0}, vec4{0, 0, -1, -1}, vec4{0, 0, -near, 0}};
-}
-inline mat4 OrthoRhZo(float left, float right, float bottom, float top, float near, float far) {
-    return {vec4{2.f / (right - left), 0, 0, 0}, vec4{0, 2.f / (top - bottom), 0, 0}, vec4{0, 0, -1.f / (far - near), 0}, vec4{-(right + left) / (right - left), -(top + bottom) / (top - bottom), -near / (far - near), 1}};
+inline mat4 OrthoRh(float left, float right, float bottom, float top, float near, float far) {
+    return {vec4{2.f / (right - left), 0, 0, 0}, vec4{0, 2.f / (top - bottom), 0, 0}, vec4{0, 0, 1.f / (far - near), 0}, vec4{-(right + left) / (right - left), -(top + bottom) / (top - bottom), far / (far - near), 1}};
 }
 } // namespace numeric

@@ -407,8 +407,12 @@ void Apply(state::Registry &r, const Action &action) {
                 ForEachObjectTarget(r, a.Target, [&](state::Entity e) {
                     if (!HasLens(r, e)) return;
                     const float distance = std::max(Length(WorldTransformOf(r, e)->P), 1.f);
-                    if (const auto *perspective = r.try_get<const Perspective>(e); perspective && a.Orthographic) SetLens(r, e, OrthographicFromPerspective(*perspective, distance));
-                    else if (const auto *orthographic = r.try_get<const Orthographic>(e); orthographic && !a.Orthographic) SetLens(r, e, PerspectiveFromOrthographic(*orthographic, distance));
+                    if (const auto *perspective = r.try_get<const Perspective>(e); perspective && a.Orthographic) {
+                        // A camera object's orthographic far plane is finite.
+                        auto orthographic = OrthographicFromPerspective(*perspective, distance);
+                        orthographic.FarClip = perspective->HasFarClip() ? perspective->FarClip : std::max(perspective->NearClip + MinNearFarDelta, DefaultPerspectiveFarClip);
+                        SetLens(r, e, orthographic);
+                    } else if (const auto *orthographic = r.try_get<const Orthographic>(e); orthographic && !a.Orthographic) SetLens(r, e, PerspectiveFromOrthographic(*orthographic, distance));
                 });
             },
             [&](const SetLightType &a) {

@@ -17,9 +17,14 @@ inline int BackfaceCullFacing(constant SceneViewUBO &view, uint double_sided, fl
     return scale.x * scale.y * scale.z < 0.0f ? -1 : 1;
 }
 
+// The unnormalized direction from a world point toward the viewer, which is the view axis in an orthographic view.
+inline float3 TowardViewer(constant SceneViewUBO &view, float3 world_pos) {
+    return view.ScreenPixelScale < 0.0f ? transpose(view.ViewRotation.Unpack()) * float3(0, 0, 1) : float3(view.CameraPosition) - world_pos;
+}
+
 template<typename SetT>
 inline bool IsFrontFacing(const thread SceneT<SetT> &scene, float3 normal, float3 world_pos) {
-    return dot(normal, float3(scene.View.CameraPosition) - world_pos) >= 0.0f;
+    return dot(normal, TowardViewer(scene.View, world_pos)) >= 0.0f;
 }
 
 // Background rays have no camera translation.
@@ -32,10 +37,6 @@ inline float3 WorldBackgroundDirection(const thread Scene &scene, float2 ndc) {
         float3(ndc.x / projection[0][0], ndc.y / projection[1][1], -1.0f);
     return transpose(rotation) * direction;
 }
-
-// The precomputed polygon offset factor of Blender's GPU_polygon_offset_calc, which pushes overlays toward the camera without distance-dependent artifacts.
-template<typename SetT>
-inline float NdcOffsetFactor(const thread SceneT<SetT> &scene) { return scene.View.NdcOffsetFactor; }
 
 template<typename SetT>
 inline float4 WireBaseColor(const thread SceneT<SetT> &scene) {

@@ -119,7 +119,7 @@ inline constexpr BlendState PremultipliedBlend{.SourceRgb = MTL::BlendFactorOne}
 struct DepthState {
     bool Test{true};
     bool Write{true};
-    MTL::CompareFunction Compare{MTL::CompareFunctionLess};
+    MTL::CompareFunction Compare{MTL::CompareFunctionGreater};
     bool operator==(const DepthState &) const = default;
 };
 

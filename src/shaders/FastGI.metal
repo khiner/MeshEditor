@@ -22,10 +22,10 @@ inline float3 gi_base_reflection(texture2d<float, access::read> reflection, text
 }
 [[max_total_threads_per_threadgroup(64)]] kernel void FastGiDepthReduce(texture2d<float, access::read> input [[texture(0)]], texture2d<float, access::write> output [[texture(1)]], uint2 p [[thread_position_in_grid]]) {
     uint2 q = p * 2, size = uint2(input.get_width(), input.get_height());
-    float value = 1;
+    float value = 0;
     const uint2 end = select(q + 2, size, p + 1 == uint2(output.get_width(), output.get_height()));
     for (uint y = q.y; y < end.y; ++y)
-        for (uint x = q.x; x < end.x; ++x) value = min(value, input.read(uint2(x, y)).r);
+        for (uint x = q.x; x < end.x; ++x) value = max(value, input.read(uint2(x, y)).r);
     output.write(float4(value), p);
 }
 [[max_total_threads_per_threadgroup(64)]] kernel void FastGiSetup(texture2d<float, access::read> guide [[texture(0)]], texture2d<float, access::read> current [[texture(1)]], texture2d<float, access::read> geometry [[texture(2)]], texture2d<float, access::read> feedback [[texture(3)]], texture2d<float, access::read> previous_geometry [[texture(4)]], texture2d<float, access::read> previous_normal [[texture(5)]], texture2d<uint, access::read> previous_material [[texture(6)]], texture2d<float, access::read> diffuse [[texture(7)]], texture2d<float, access::read> reflection [[texture(8)]], texture2d<float, access::write> radiance [[texture(9)]], texture2d<float, access::write> normal [[texture(10)]], texture2d<float, access::read> closure_normal [[texture(11)]], texture2d<float, access::read> coat [[texture(12)]], device const RayMotionTransform *motion [[buffer(10)]], device const RayDeformedSurface *deformation [[buffer(11)]], constant FastGiPushConstants &pc [[buffer(1)]], device const BindlessSet &bindless [[buffer(0)]], constant SceneViewUBO &view [[buffer(2)]], constant ViewportThemeUbo &theme [[buffer(3)]], constant WorkspaceLights &workspace [[buffer(4)]], uint2 p [[thread_position_in_grid]]) {
@@ -68,7 +68,7 @@ inline float3 gi_base_reflection(texture2d<float, access::read> reflection, text
     const float2 uv = (float2(pixel) + .5f) / float2(size);
     const float4x4 inverse = pc.InverseProjection.Unpack(), projection = pc.Projection.Unpack();
     const float3 P = view_point(uv, depth.sample(nearest, uv, level(0)).r, inverse), N = normals.read(p).xyz;
-    const float3 V = projection[3][3] == 0 ? normalize(-P) : float3(0, 0, 1);
+    const float3 V = is_perspective(projection) ? normalize(-P) : float3(0, 0, 1);
     const float4 noise = fract(lut.read(p % 64u, 0u) + float4(pc.Frame) * float4(.754877666f, .569840296f, .438579f, .754877666f));
     const float phi = noise.x * M_PI_F * .5f;
     float2 direction(cos(phi), sin(phi));
@@ -92,10 +92,11 @@ inline float3 gi_base_reflection(texture2d<float, access::read> reflection, text
                 const float2 sample_uv = ray.Origin + ray.Direction * t;
                 if (any(sample_uv < 0) || any(sample_uv >= 1)) continue;
                 const float lod = log2(t * .15f), z = depth.sample(nearest, sample_uv, level(max(0.f, floor(noise.w + lod)))).r;
-                if (z >= 1.f) continue;
+                if (z <= 0.f) continue;
                 const float view_z = view_point(sample_uv, z, inverse).z;
-                const float thickness = estimator.thickness(z, t, pixel_thickness(view_z, projection, pc.PixelRadius, view.RayGiThickness));
-                const float3 front = view_point(sample_uv, min(z + 4.8e-7f, 1.f), inverse), back = view_point(sample_uv, min(z + thickness, 1.f - 1e-7f), inverse);
+                // The estimator takes a depth that grows going away from the viewer.
+                const float thickness = estimator.thickness(-z, t, pixel_thickness(view_z, projection, pc.PixelRadius, view.RayGiThickness));
+                const float3 front = view_point(sample_uv, z * (1.f - DepthRounding), inverse), back = view_point(sample_uv, max(z - thickness, z * 0x1p-12f), inverse);
                 float3 a = (front - P) / view.RayGiDistance, b = (back - P) / view.RayGiDistance;
                 const float limit = sqrt(saturate(1.f - dot(a.xy, a.xy)));
                 a.z = clamp(a.z, -limit, limit);
@@ -177,7 +178,7 @@ inline float gi_weight(float3 N, float3 P, float3 n, float3 p, float scale) {
             sum.add(load(input, uint2(q)), weight);
             weight_sum += weight;
         }
-    const float3 shading = N, V = pc.Projection.Unpack()[3][3] == 0 ? normalize(float3(view.CameraPosition) - P) : transpose(rotation) * float3(0, 0, 1);
+    const float3 shading = N, V = is_perspective(pc.Projection.Unpack()) ? normalize(float3(view.CameraPosition) - P) : transpose(rotation) * float3(0, 0, 1);
     const Scene scene{bindless, view, theme, workspace};
     float3 extra(0);
     for (uint lobe = 0; lobe < 2; ++lobe) {

@@ -115,8 +115,9 @@ inline bool MeshletConeVisible(
     const float3 axis = quat_rotate(float4(world.R), float3(cone.xyz) / 127.0f);
     const float cutoff = float(cone.w) / 127.0f;
     const float3 center = trs_transform_point(world, float3(meshlet.Center));
-    const float3 camera_to_center = center - float3(scene.View.CameraPosition);
-    return dot(camera_to_center, axis) < cutoff * length(camera_to_center) + meshlet.Radius * max_scale;
+    const float3 camera_to_center = -TowardViewer(scene.View, center);
+    // An orthographic view sees every point of the meshlet along one direction.
+    return dot(camera_to_center, axis) < cutoff * length(camera_to_center) + (scene.View.ScreenPixelScale < 0.0f ? 0.0f : meshlet.Radius * max_scale);
 }
 
 inline OrientedBounds InstanceBounds(const thread Scene &scene, MeshletCullPushConstants pc, uint instance_slot) {
@@ -189,11 +190,10 @@ inline float MeshletDiameterPixels(const thread Scene &scene, MeshletBounds boun
         length(bounds.Ax) + length(bounds.Ay) + length(bounds.Az));
 }
 
-// Edit edges are pulled toward the camera in clip space, so their meshlets test at the edges' nearest possible depth.
 inline bool MeshletOccluded(
     const thread Scene &scene, uint pyramid_slot, float3 center, float3 ax, float3 ay, float3 az, float edge_margin
 ) {
-    return BoxPastPyramid(scene, pyramid_slot, center, ax, ay, az, edge_margin, edge_margin > 0.0f ? scene.View.NdcOffsetFactor : 0.0f);
+    return BoxPastPyramid(scene, pyramid_slot, center, ax, ay, az, edge_margin);
 }
 
 // Reject occluded instances before expanding their span trees.
@@ -344,7 +344,7 @@ inline uint SilhouetteRoutes(
     const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, scene.B, pc.MeshletSlot)[entry.MeshletAddress];
     const MeshletBounds bounds = ResolveMeshletBounds(scene, pc, entry, instance_slot, instance, meshlet, scene.Models(pc.ModelSlot)[instance_slot]);
     const bool hidden = !bounds.Valid ||
-        !BoxPastPyramid(scene, pc.PyramidSamplerSlot, bounds.Center, bounds.Ax, bounds.Ay, bounds.Az, 0.0f, 0.0f, true);
+        !BoxPastPyramid(scene, pc.PyramidSamplerSlot, bounds.Center, bounds.Ax, bounds.Ay, bounds.Az, 0.0f, true);
     return hidden ? 1u << route : 0u;
 }
 

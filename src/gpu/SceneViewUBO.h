@@ -72,15 +72,19 @@ struct SceneViewUBO {
     uint32_t InstanceStateSlot DEFAULT(InvalidSlot);
     uint32_t BoneXRay DEFAULT();
     float XRayAlpha DEFAULT(1);
-    // Scales overlay coverage behind the scene surface while overlays draw through it.
-    // Zero leaves occlusion to the depth test.
+    // Scales overlay coverage behind the scene surface.
     float OverlayBehindOpacity DEFAULT();
     uint32_t SceneDepthSamplerSlot DEFAULT(InvalidSlot);
     uint32_t ShowOverlays DEFAULT();
     uint32_t ShowExtras DEFAULT();
     uint32_t ShowBoundingBoxes DEFAULT();
     uint32_t ShowTetWireframe DEFAULT();
-    float NdcOffsetFactor DEFAULT();
+    // The stored depth of the view target's plane in an orthographic view.
+    float TargetDepth DEFAULT();
+    // An overlay that tests the scene depth in its shader draws at stored depth `depth * EarlyDepthScale + EarlyDepthOffset`, a fixed number of pixel footprints nearer.
+    // The hardware depth test then rejects only its fragments that lie farther than that behind the scene, before their shader runs.
+    float EarlyDepthScale DEFAULT(1);
+    float EarlyDepthOffset DEFAULT();
     uint32_t TransmissionFramebufferSamplerSlot DEFAULT(InvalidSlot);
     uint32_t TransmissionFramebufferMipCount DEFAULT();
     uint32_t UseRealTransmission DEFAULT();

@@ -1,6 +1,7 @@
 #pragma once
 #include "BoneUtils.metal"
 #include "MeshletResolve.metal"
+#include "ScreenSpace.metal"
 #include "Varyings.metal"
 
 inline BoneSolidVaryings BoneSolidMeshVertexAt(const thread Scene &scene, DrawData draw, uint object_id, uint vertex_id) {
@@ -59,8 +60,11 @@ fragment OverlayTargetsDepth BoneSolidFragment(
     constant ViewportThemeUbo &theme [[buffer(BufferIndex_ViewportTheme)]],
     constant WorkspaceLights &workspace [[buffer(BufferIndex_WorkspaceLights)]]
 ) {
+    // The fill's depth sits behind its outline strokes, which reach this many pixels across it.
+    const float stroke_reach = theme.EdgeWidth + 1.0f;
+    const float depth = in.Position.z * (1.0f - DepthRounding) - stroke_reach * (abs(dfdx(in.Position.z)) + abs(dfdy(in.Position.z)));
     // Account for mirrored instances during manual backface culling.
     if ((in.Inverted == 1) == front_facing) discard_fragment();
 
-    return {.Color = in.Color, .Depth = in.Position.z};
+    return {.Color = in.Color, .Depth = depth};
 }

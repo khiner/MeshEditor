@@ -6,9 +6,10 @@
 fragment void SelectionFragment(
     ObjectIdFragmentVaryings in [[stage_in]],
     device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]],
+    constant SceneViewUBO &view [[buffer(BufferIndex_SceneView)]],
     constant ObjectSelectionPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    WriteObjectSelect(bindless, pc.Query, uint2(in.Position.xy), in.Position.z, in.ObjectId);
+    WriteObjectSelect(bindless, pc.Query, uint2(in.Position.xy), DepthRank(view, in.Position.z), in.ObjectId);
 }
 
 fragment void SelectionStrokeFragment(
@@ -16,6 +17,7 @@ fragment void SelectionStrokeFragment(
     SCENE_ARGS,
     constant ObjectSelectionPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    ShadeEdgeQuad(in, Scene{bindless, view, theme, workspace}, false);
-    WriteObjectSelect(bindless, pc.Query, uint2(in.Position.xy), in.Position.z, in.ObjectId);
+    const Scene scene{bindless, view, theme, workspace};
+    ShadeEdgeQuad(in, scene, false, false);
+    WriteObjectSelect(bindless, pc.Query, uint2(in.Position.xy), DepthRank(view, OverlayDepth(scene, in.Position.z)), in.ObjectId);
 }

@@ -164,7 +164,7 @@ inline ExtrasLineVertex ExtrasLineVertexAt(OverlayJob job, uint line, uint end, 
     return LightHaloVertex(local, end);
 }
 
-// Returns one extra-line endpoint in clip space and applies collision-shape depth bias.
+// Returns one extra-line endpoint in clip space.
 inline ExtrasLineVertex ExtrasLineClipVertex(
     const thread Scene &scene, constant OverlayJobDrawPushConstants &pc,
     OverlayJob job, uint line, uint end, thread float4 &clip
@@ -174,7 +174,6 @@ inline ExtrasLineVertex ExtrasLineClipVertex(
     const Transform world = scene.Models(pc.ModelSlot)[job.InstanceIndex];
     vertex_at.Position = ObjectExtrasWorldPos(scene, world, vertex_at.Position, vertex_at.Class);
     clip = scene.ViewProj() * float4(vertex_at.Position, 1.0f);
-    if (IsColliderKind(job.ExtrasKind)) clip.z -= NdcOffsetFactor(scene);
     return vertex_at;
 }
 
@@ -210,9 +209,7 @@ inline float4 OverlayJobClipVertex(
         const uint point = BindlessBuffer(uint, bindless, pc.TetEdgeIndexSlot)[job.IndexOffset + element * 2u + end];
         local = float3(BindlessBuffer(packed_float3, bindless, pc.TetPositionSlot)[job.SourceOffset + point]);
     }
-    float4 clip = scene.ViewProj() * float4(trs_transform_point(world, local), 1.0f);
-    if (job.Kind == OverlayJobKind::TetWire) clip.z -= NdcOffsetFactor(scene);
-    return clip;
+    return scene.ViewProj() * float4(trs_transform_point(world, local), 1.0f);
 }
 
 [[mesh]] void OverlayJobLineMesh(
@@ -248,5 +245,5 @@ inline float4 OverlayJobClipVertex(
     uint end_class;
     const float4 end = OverlayJobClipVertex(scene, bindless, pc, job, job.FirstElement + thread_index, 1u, end_class);
     const uint object_id = BindlessBuffer(InstanceRecord, bindless, pc.InstanceSlot)[job.InstanceIndex].ObjectId;
-    EmitStroke(output, thread_index, scene, clip, end, color, object_id);
+    EmitStroke(output, thread_index, scene, clip, end, color, true, object_id);
 }

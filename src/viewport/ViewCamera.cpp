@@ -6,12 +6,18 @@
 
 #include "viewport/ScreenSpace.h"
 
-using numeric::InfinitePerspectiveRhZo, numeric::Mix, numeric::OrthoRhZo, numeric::PerspectiveRhZo;
+using numeric::Mix, numeric::OrthoRh, numeric::PerspectiveRh;
 
 namespace {
 constexpr vec3 WorldUp{0, 1, 0};
 constexpr float MinDistance{0.001f};
 constexpr uint32_t DurationFrames{12}; // ~200ms at 60fps.
+// An orthographic view without a far clip places its far plane this many view heights behind the target.
+constexpr float OrthoFarViewHeights{2048.f};
+// That view's depth range reaches this many times farther in front of the far plane than the target.
+constexpr float OrthoDepthRange{0x1p30f};
+// Overlays draw this many pixel footprints nearer than they are for the hardware depth test.
+constexpr float EarlyDepthPixels{8.f};
 
 constexpr float Smoothstep(float t) { return t * t * (3.f - 2.f * t); }
 } // namespace
@@ -21,12 +27,14 @@ bool CameraView::IsInFront(vec3 p) const { return Dot(p - Position(), -Forward()
 
 float CameraView::NearClip() const {
     if (const auto *perspective = std::get_if<Perspective>(&Data)) return perspective->NearClip;
-    return std::get<Orthographic>(Data).NearClip;
+    const auto &orthographic = std::get<Orthographic>(Data);
+    return orthographic.HasFarClip() ? orthographic.NearClip : FarClip() - (FarClip() - Distance) * OrthoDepthRange;
 }
 
 float CameraView::FarClip() const {
     if (const auto *perspective = std::get_if<Perspective>(&Data)) return perspective->HasFarClip() ? perspective->FarClip : MaxFarClip;
-    return std::get<Orthographic>(Data).FarClip;
+    const auto &orthographic = std::get<Orthographic>(Data);
+    return orthographic.HasFarClip() ? orthographic.FarClip : Distance + OrthoFarViewHeights * 2.f * orthographic.Mag.y;
 }
 
 ray CameraView::PixelToWorldRay(vec2 mouse_px, rect viewport) const {
@@ -44,7 +52,7 @@ ray CameraView::PixelToWorldRay(vec2 mouse_px, rect viewport) const {
     const auto view_dir = -Forward();
     const auto aspect = viewport.size.x / viewport.size.y;
     const vec2 mag{orthographic.Mag.y * aspect, orthographic.Mag.y};
-    return {Position() + view_dir * NearClip() + basis[0] * (ndc.x * mag.x) + basis[1] * (ndc.y * mag.y), view_dir};
+    return {Position() + basis[0] * (ndc.x * mag.x) + basis[1] * (ndc.y * mag.y), view_dir};
 }
 
 quat ViewCamera::OrientationFromAway(vec3 away) {
@@ -60,13 +68,12 @@ mat4 CameraView::View() const { return LookAt(Position(), Target, Up()); }
 mat4 CameraView::Projection(float aspect_ratio) const {
     // Clamp far in front of near, since the fields edit independently.
     if (const auto *perspective = std::get_if<Perspective>(&Data)) {
-        if (perspective->HasFarClip()) return PerspectiveRhZo(perspective->FieldOfViewRad, aspect_ratio, perspective->NearClip, std::max(perspective->FarClip, perspective->NearClip + MinNearFarDelta));
-        return InfinitePerspectiveRhZo(perspective->FieldOfViewRad, aspect_ratio, perspective->NearClip);
+        return PerspectiveRh(perspective->FieldOfViewRad, aspect_ratio, perspective->NearClip, std::max(perspective->FarClip, perspective->NearClip + MinNearFarDelta));
     }
 
     const auto &orthographic = std::get<Orthographic>(Data);
     const vec2 mag{orthographic.Mag.y * aspect_ratio, orthographic.Mag.y};
-    return OrthoRhZo(-mag.x, mag.x, -mag.y, mag.y, orthographic.NearClip, std::max(orthographic.FarClip, orthographic.NearClip + MinNearFarDelta));
+    return OrthoRh(-mag.x, mag.x, -mag.y, mag.y, NearClip(), std::max(FarClip(), NearClip() + MinNearFarDelta));
 }
 mat3 CameraView::Basis() const {
     const auto m = ToMat3(Orientation); // {Right, Up, Away}
@@ -134,16 +141,25 @@ bool ViewCamera::Tick() {
 
 void RenderView::ApplyTo(SceneViewUBO &view) const {
     const float aspect = Extent.x == 0 || Extent.y == 0 ? 1.f : Extent.x / Extent.y;
-    const auto proj = Camera.Projection(aspect);
     const auto camera_view = Camera.View();
-    view.ViewProj = proj * camera_view;
+    const auto projection = Camera.Projection(aspect);
+    view.ViewProj = projection * camera_view;
     view.ViewRotation = ToMat3(camera_view);
     view.CameraPosition = Camera.Position();
     view.CameraNear = Camera.NearClip();
     view.CameraFar = Camera.FarClip();
+    view.TargetDepth = std::holds_alternative<Orthographic>(Camera.Data) ? (Camera.FarClip() - Camera.Distance) / (Camera.FarClip() - Camera.NearClip()) : 0.f;
     // Positive scales with perspective depth; negative is an absolute orthographic pixel size.
     view.ScreenPixelScale = ScreenPixelScale(Camera.Data, std::max(Extent.y, 1.f));
     view.ViewportSize = Extent;
-    // Polygon offset matching Blender's GPU_polygon_offset_calc.
-    view.NdcOffsetFactor = std::holds_alternative<Perspective>(Camera.Data) ? proj[3][2] * -0.00125f : 0.000005f * std::max(std::abs(1.f / proj[0][0]), std::abs(1.f / proj[1][1]));
+    // `projection[2][2]` is the stored depth per unit of view distance.
+    if (view.ScreenPixelScale < 0.f) {
+        view.EarlyDepthScale = 1.f;
+        view.EarlyDepthOffset = EarlyDepthPixels * -view.ScreenPixelScale * projection[2][2];
+    } else {
+        // A perspective pixel footprint is a fraction of the view distance.
+        const float nearer = std::min(EarlyDepthPixels * view.ScreenPixelScale, 0.5f);
+        view.EarlyDepthScale = 1.f / (1.f - nearer);
+        view.EarlyDepthOffset = projection[2][2] * nearer / (1.f - nearer);
+    }
 }

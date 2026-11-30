@@ -1,6 +1,7 @@
 #pragma once
 #include "LineQuad.metal"
 #include "EditSelection.metal"
+#include "OverlayOcclusion.metal"
 #include "SceneUBO.metal"
 
 inline float4 EditEdgeColor(const thread Scene &scene, uint state, bool direct_selection) {
@@ -33,9 +34,8 @@ inline EdgeQuadVaryings EditEdgeQuadCorner(
     // Sharp marks add one band and every edge adds a 0.5px AA fringe.
     const float half_width = edge_width + (sharp ? max(edge_width, 1.0f) : 0.0f) + 0.5f;
 
-    auto out = StrokeQuadCorner(scene, clip0, clip1, color,
-        sharp ? float4(float3(colors.EdgeSharp), 1.0f) : float4(0.0f), half_width, corner);
-    if (sharp) out.Position.z -= 5e-7f * abs(out.Position.w);
+    auto out = StrokeQuadCorner(scene, clip0, clip1, color, sharp ? float4(float3(colors.EdgeSharp), 1.0f) : float4(0.0f), half_width, corner);
+    out.Position = AtEarlyDepth(scene, out.Position);
     return out;
 }
 
@@ -46,9 +46,12 @@ inline EdgeQuadVaryings EditEdgeQuadCorner(
     return EditEdgeQuadCorner(scene, edge.Clip0, edge.Clip1, color, edge.Sharp, corner);
 }
 
+// A point behind the scene surface at its center hides or fades as a whole.
 inline PointVaryings EditPointSprite(const thread Scene &scene, float4 position, float4 color) {
-    position.z -= NdcOffsetFactor(scene) * 1.5f;
-    return {position, PointSize, color};
+    const float opacity = position.w > 0.0f ?
+        OverlayOpacity(scene, ndc_to_uv(position.xy / position.w) * float2(scene.View.ViewportSize), position.z / position.w) :
+        0.0f;
+    return {AtEarlyDepth(scene, position), opacity > 0.0f ? PointSize : 0.0f, float4(color.rgb, color.a * opacity)};
 }
 
 inline PointVaryings ElementPointSprite(

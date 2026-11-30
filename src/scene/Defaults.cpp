@@ -27,7 +27,7 @@ DerivedThemeColors DeriveThemeColors(const ViewportTheme &theme) {
 ViewCamera Defaults::ViewCamera{
     {14.729f, 8.018f, 6.504f}, // distance of ~18
     {0, 0, 0},
-    {Perspective{.FieldOfViewRad = 2.f * std::atan(0.72f * 9.f / 16.f), .FarClip = 1000.f, .NearClip = DefaultPerspectiveNearClip}},
+    {Perspective{.FieldOfViewRad = 2.f * std::atan(0.72f * 9.f / 16.f), .FarClip = std::numeric_limits<float>::infinity(), .NearClip = ViewNearClip}},
 };
 
 constexpr float DefaultPerspectiveFieldOfViewRad{Radians(60.f)};

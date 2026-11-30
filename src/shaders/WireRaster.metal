@@ -3,6 +3,7 @@
 // Integer maxima make crossing wires deterministic.
 #include "gpu/WireCoverage.h"
 #include "MeshletEditGeometry.metal"
+#include "OverlayOcclusion.metal"
 #include "gpu/WireRasterPushConstants.h"
 
 // Four 8-bit coverage maxima share one word.
@@ -53,7 +54,6 @@ inline bool WireClip(thread float4 &a, thread float4 &b, float2 guard) {
 }
 
 kernel void WireRasterKernel(
-    texture2d<float, access::read> visibility_depth [[texture(0)]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint3 threadgroup_position [[threadgroup_position_in_grid]],
     SCENE_ARGS,
@@ -70,8 +70,6 @@ kernel void WireRasterKernel(
 
     float4 clip0 = geometry.Clip0;
     float4 clip1 = geometry.Clip1;
-    clip0.z -= NdcOffsetFactor(scene);
-    clip1.z -= NdcOffsetFactor(scene);
     const float half_width = max(theme.EdgeWidth, 1.0f) * 0.5f;
     const float reach = half_width + WireDiscRadius;
     if (!WireClip(clip0, clip1, 1.0f + 2.0f * reach / float2(scene.View.ViewportSize))) return;
@@ -103,6 +101,8 @@ kernel void WireRasterKernel(
     for (int step = begin; step <= end; ++step) {
         const float t = major0 != major1 ? saturate((float(step) + 0.5f - major0) / (major1 - major0)) : 0.0f;
         const float2 at = mix(p0, p1, t);
+        const float opacity = OverlayOpacity(scene, at, mix(clip0.z / clip0.w, clip1.z / clip1.w, t));
+        if (opacity <= 0.0f) continue;
         const int2 center = x_major ? int2(step, int(floor(at.y))) : int2(int(floor(at.x)), step);
         for (int offset = -spread; offset <= spread; ++offset) {
             const int2 pixel = x_major ? int2(center.x, center.y + offset) : int2(center.x + offset, center.y);
@@ -110,15 +110,9 @@ kernel void WireRasterKernel(
             const float along = clamp(dot(sample_point - p0, direction), 0.0f, length_px);
             const float2 closest = p0 + direction * along;
             const float distance = length(sample_point - closest);
-            float coverage = smoothstep(half_width + WireDiscRadius, half_width - WireDiscRadius, distance);
+            const float coverage = opacity * smoothstep(half_width + WireDiscRadius, half_width - WireDiscRadius, distance);
             if (coverage <= 0.0f) continue;
             const float u = length_px > 0.0f ? along / length_px : 0.0f;
-            if (pc.TestDepth != 0u) {
-                if (any(pixel < 0) || any(uint2(pixel) >= extent)) continue;
-                const float depth = mix(clip0.z / clip0.w, clip1.z / clip1.w, u);
-                if (depth > visibility_depth.read(uint2(pixel)).r) coverage *= pc.BehindOpacity;
-                if (coverage <= 0.0f) continue;
-            }
             WireAccumulate(coverage_words, extent, pixel, u < 0.5f ? class0 : class1, coverage);
         }
     }

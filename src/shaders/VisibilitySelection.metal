@@ -26,10 +26,10 @@ kernel void OutlineOccluderSeedKernel(
 ) {
     const uint2 extent{visibility.get_width(), visibility.get_height()};
     if (any(block * 2u >= extent)) return;
-    float nearest = 1.0f;
+    float nearest = 0.0f;
     for (uint i = 0u; i < 4u; ++i) {
         const uint2 pixel = block * 2u + uint2(i & 1u, i >> 1u);
-        if (all(pixel < extent) && OutlinedObjectId(visibility.read(pixel).r, bindless, view, pc) == 0u) nearest = min(nearest, depth.read(pixel).r);
+        if (all(pixel < extent) && OutlinedObjectId(visibility.read(pixel).r, bindless, view, pc) == 0u) nearest = max(nearest, depth.read(pixel).r);
     }
     occluders.write(float4(nearest), block);
 }
@@ -79,7 +79,7 @@ kernel void VisibilityObjectSelectionKernel(
     const VisibilityMetadata decoded = DecodeVisibilityMetadata(
         sample, bindless, view, theme, workspace, pc.Visibility
     );
-    if (decoded.Valid) WriteObjectSelect(bindless, pc.Object, pixel, depth.read(pixel).r, decoded.ObjectId);
+    if (decoded.Valid) WriteObjectSelect(bindless, pc.Object, pixel, DepthRank(view, depth.read(pixel).r), decoded.ObjectId);
 }
 
 // Depth testing is disabled: each overlapping object contributes its nearest raster hit.
@@ -93,5 +93,5 @@ fragment void MeshletObjectPickFragment(
     const uint object_id = CoveredMeshletObject(
         Scene{bindless, view, theme, workspace}, pc.Visibility, primitive_id, position.xy, front_facing, false
     );
-    WriteObjectSelect(bindless, pc.Object, uint2(position.xy), position.z, object_id);
+    WriteObjectSelect(bindless, pc.Object, uint2(position.xy), DepthRank(view, position.z), object_id);
 }

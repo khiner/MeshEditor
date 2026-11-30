@@ -1,5 +1,5 @@
 #pragma once
-#include "OverlayFade.metal"
+#include "OverlayOcclusion.metal"
 #include "Varyings.metal"
 
 // Infinite vertices cover the y = 0 plane while preserving rasterized depth for early depth testing.
@@ -16,7 +16,7 @@ vertex GridVaryings GridLinesVertex(
 ) {
     const Scene scene{bindless, view, theme, workspace};
     const float4 plane_pos = GridVerts[vertex_id];
-    return {scene.ViewProj() * plane_pos};
+    return {AtEarlyDepth(scene, scene.ViewProj() * plane_pos)};
 }
 
 inline float GridLineIntensity(float3 pos, float scale, float2 camera_xz, float2 world_d) {
@@ -39,6 +39,9 @@ fragment OverlayTargets GridLinesFragment(
     SCENE_ARGS
 ) {
     const Scene scene{bindless, view, theme, workspace};
+    // The pixels the scene surface hides skip the grid pattern.
+    const float opacity = OverlayOpacity(scene, in.Position.xy, OverlayDepth(scene, in.Position.z));
+    if (opacity <= 0.0f) discard_fragment();
     constant DerivedThemeColors &derived = scene.Theme.Derived;
     // Interpolating infinite triangle coordinates perturbs derivatives at triangle boundaries and across redraws.
     const float2 ndc = in.Position.xy / float2(view.ViewportSize) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
@@ -83,6 +86,6 @@ fragment OverlayTargets GridLinesFragment(
     float4 color = BlendGrids(float4(axis_color, max(x_axis, z_axis)), grid);
     color.a *= 1.0f - pow(1.0f - abs(V.y), 3.0f);
     color.a *= 1.0f - smoothstep(0.0f, 0.5f * view.CameraFar, dist - 0.5f * view.CameraFar);
-    color.a *= OverlayBehindFade(scene, in.Position);
+    color.a *= opacity;
     return {color};
 }

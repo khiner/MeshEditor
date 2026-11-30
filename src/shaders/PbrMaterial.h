@@ -1,6 +1,7 @@
 #pragma once
 // Adapted from KhronosGroup/glTF-Sample-Renderer.
 #include "PbrLobes.h"
+#include "SceneUBO.metal"
 #include "gpu/MaterialPattern.h"
 #include "gpu/PbrFeature.h"
 
@@ -36,7 +37,6 @@ struct NormalInfo {
     float3 n;
     float3 ntex;
 };
-
 
 inline float clampedDot(float3 x, float3 y) { return clamp(dot(x, y), 0.0f, 1.0f); }
 
@@ -108,8 +108,7 @@ struct PbrContext {
         }
     }
 
-    float3 ViewDirection() const { return Secondary ? Outgoing : RayTracing && S.View.ScreenPixelScale < 0.0f ? transpose(S.View.ViewRotation.Unpack()) * float3(0, 0, 1) :
-                                                                                                                normalize(float3(S.View.CameraPosition) - In.WorldPosition); }
+    float3 ViewDirection() const { return Secondary ? Outgoing : normalize(TowardViewer(S.View, In.WorldPosition)); }
 
     float2 GetUv(TextureInfo tex) const {
         return ApplyUvTransform(RayUv(In, tex.TexCoord), float2(tex.UvOffset), float2(tex.UvScale), tex.UvRotation);

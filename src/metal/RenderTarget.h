@@ -17,7 +17,7 @@ struct DepthAttachment {
     MTL::Texture *Texture{nullptr};
     MTL::LoadAction Load{MTL::LoadActionLoad};
     MTL::StoreAction Store{MTL::StoreActionStore};
-    double Clear{1.0};
+    double Clear{0.0};
 };
 
 NS::SharedPtr<MTL4::RenderPassDescriptor> MakePassDescriptor(std::span<const ColorAttachment>, DepthAttachment = {});
@@ -31,7 +31,7 @@ inline ColorAttachment LoadColor(MTL::Texture *texture) {
 inline ColorAttachment DiscardColor(MTL::Texture *texture) {
     return {texture, MTL::LoadActionDontCare, MTL::StoreActionStore};
 }
-inline DepthAttachment ClearDepth(MTL::Texture *texture, double clear = 1.0) {
+inline DepthAttachment ClearDepth(MTL::Texture *texture, double clear = 0.0) {
     return {texture, MTL::LoadActionClear, MTL::StoreActionStore, clear};
 }
 inline DepthAttachment LoadDepth(MTL::Texture *texture, MTL::StoreAction store = MTL::StoreActionStore) {

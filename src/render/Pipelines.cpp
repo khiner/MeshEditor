@@ -13,8 +13,8 @@ using mtl::BlendState, mtl::DepthState, mtl::FunctionConstant, mtl::FunctionRef,
 namespace {
 constexpr DepthState DepthTestWrite{};
 constexpr DepthState DepthOff{.Test = false, .Write = false};
-constexpr DepthState DepthTestLessEqual{.Compare = MTL::CompareFunctionLessEqual};
-constexpr DepthState DepthTestNoWriteLessEqual{.Write = false, .Compare = MTL::CompareFunctionLessEqual};
+constexpr DepthState DepthTestGreaterEqual{.Compare = MTL::CompareFunctionGreaterEqual};
+constexpr DepthState DepthTestNoWriteGreaterEqual{.Write = false, .Compare = MTL::CompareFunctionGreaterEqual};
 
 constexpr mtl::FunctionConstant BoolConstant(auto index, bool value) {
     return {uint32_t(index), MTL::DataTypeBool, value ? 1u : 0u};
@@ -59,9 +59,9 @@ FunctionRef PbrFunction(const char *name, PbrFeatureMask mask, const char *libra
 PassFormats SceneFormats() { return {{Format::HdrColor}, Format::Depth}; }
 PassFormats OverlayFormats() { return {{Format::Color}, Format::Depth}; }
 
-RenderPipeline StrokePipeline(mtl::LibraryCache &libraries, FunctionRef mesh, bool include_outer = false) {
+RenderPipeline StrokePipeline(mtl::LibraryCache &libraries, FunctionRef mesh, bool include_outer = false, bool scene_occluded = true) {
     return CreateMeshPipeline(
-        libraries, FunctionRef{"EdgeQuad.metal", "EdgeQuadFragment", {BoolConstant(EditOverlayConstant::IncludeOuter, include_outer)}}, OverlayFormats(), {PremultipliedBlend}, DepthTestNoWriteLessEqual,
+        libraries, FunctionRef{"EdgeQuad.metal", "EdgeQuadFragment", {BoolConstant(EditOverlayConstant::IncludeOuter, include_outer), BoolConstant(EditOverlayConstant::SceneOccluded, scene_occluded)}}, OverlayFormats(), {PremultipliedBlend}, DepthTestNoWriteGreaterEqual,
         std::move(mesh)
     );
 }
@@ -84,7 +84,7 @@ RenderPipeline MeshletElementRaster(mtl::LibraryCache &libraries, FunctionRef me
     const FunctionRef fragment = bitset_box ?
         FunctionRef{"SelectionElementBitsetBox.metal", "SelectionElementBitsetBoxFragment"} :
         FunctionRef{"SelectionElementPick.metal", "SelectionElementPickFragment"};
-    return CreateMeshPipeline(libraries, fragment, SelectionFormats(), {}, xray ? DepthOff : DepthTestNoWriteLessEqual, std::move(mesh));
+    return CreateMeshPipeline(libraries, fragment, SelectionFormats(), {}, xray ? DepthOff : DepthTestNoWriteGreaterEqual, std::move(mesh));
 }
 } // namespace
 
@@ -101,17 +101,17 @@ const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask, mtl::ProgramRegistry
     const bool non_triangle = HasFeature(mask, PbrFeature::NonTriangleTopology), patterns = HasFeature(mask, PbrFeature::Patterns);
     PbrVariant variant{
         .Mask = mask,
-        .Transparent = mtl::MakeMeshPipeline(Libraries, patterns ? MeshletSplitVertex("MeshletForwardMesh", non_triangle) : MeshletVertex(non_triangle), PbrFunction("PbrTransparentFragment", raster), SceneFormats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteLessEqual),
+        .Transparent = mtl::MakeMeshPipeline(Libraries, patterns ? MeshletSplitVertex("MeshletForwardMesh", non_triangle) : MeshletVertex(non_triangle), PbrFunction("PbrTransparentFragment", raster), SceneFormats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual),
         .Visibility = visibility(raster),
         .Prepass = transmission ? std::optional{visibility(raster | PbrFeature::TransmissionPrepass)} : std::nullopt,
     };
     if (patterns) {
         const auto mesh = MeshletSplitVertex("MeshletPatternMesh", non_triangle);
-        variant.TransparentPatterns = mtl::MakeMeshPipeline(Libraries, mesh, PbrFunction("PbrTransparentPatternFragment", raster), SceneFormats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteLessEqual);
+        variant.TransparentPatterns = mtl::MakeMeshPipeline(Libraries, mesh, PbrFunction("PbrTransparentPatternFragment", raster), SceneFormats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual);
         // A background compile passes no programs, and leaves the pattern list pass, which links them, to the variant's first use.
         if (programs) {
             variant.PatternList = &mtl::AddDriver(*programs, [&libraries = Libraries, mesh, depth = SceneFormats.Depth](const NS::Array *functions) {
-                return mtl::MakeMeshPipeline(libraries, mesh, FunctionRef{.Path = "SurfacePattern.metal", .Name = "SurfacePatternListFragment", .BinaryLinking = true}, {{}, depth}, {}, DepthTestNoWriteLessEqual, functions);
+                return mtl::MakeMeshPipeline(libraries, mesh, FunctionRef{.Path = "SurfacePattern.metal", .Name = "SurfacePatternListFragment", .BinaryLinking = true}, {{}, depth}, {}, DepthTestNoWriteGreaterEqual, functions);
             });
         }
     }
@@ -205,22 +205,22 @@ MainPipeline::MainPipeline(mtl::LibraryCache &libraries)
       MeshletVisibilityMotion{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityLayerFragment", {BoolConstant(MeshletVisibilityConstant::MotionLayer, true)}}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
       MeshletEditEdges{StrokePipeline(libraries, {"MeshletEditOverlay.metal", "MeshletEditEdgeMesh"}, true)},
       MeshletEditSmoothEdges{StrokePipeline(libraries, {"MeshletEditOverlay.metal", "MeshletEditEdgeMesh"})},
-      VertexBlockPoints{CreateMeshPipeline(libraries, FunctionRef{"VertexPoint.metal", "VertexPointFragment"}, OverlayFormats(), {Blend}, DepthTestNoWriteLessEqual, {"VertexBlockOverlay.metal", "VertexBlockPointMesh"})},
+      VertexBlockPoints{CreateMeshPipeline(libraries, FunctionRef{"VertexPoint.metal", "VertexPointFragment"}, OverlayFormats(), {Blend}, DepthTestNoWriteGreaterEqual, {"VertexBlockOverlay.metal", "VertexBlockPointMesh"})},
       FaceNormalMesh{StrokePipeline(libraries, {"NormalIndicator.metal", "FaceNormalIndicatorMesh"})},
       VertexNormalMesh{StrokePipeline(libraries, {"NormalIndicator.metal", "VertexNormalIndicatorMesh"})},
       OverlayJobLines{StrokePipeline(libraries, {"OverlayJobLine.metal", "OverlayJobLineMesh"})},
       BoneFillMesh{CreateMeshPipeline(libraries, FunctionRef{"BoneSolid.metal", "BoneSolidFragment"}, OverlayFormats(), {Blend}, DepthTestWrite, {"BoneSolid.metal", "BoneSolidMesh"})},
-      BoneWireMesh{StrokePipeline(libraries, {"BoneWire.metal", "BoneWireMesh"})},
-      BoneSphereFillMesh{CreateMeshPipeline(libraries, FunctionRef{"BoneSphere.metal", "BoneSphereFragment"}, OverlayFormats(), {Blend}, DepthTestLessEqual, {"BoneSphere.metal", "BoneSphereMesh"})},
-      BoneSphereWireMesh{StrokePipeline(libraries, {"BoneSphereWire.metal", "BoneSphereWireMesh"})},
+      BoneWireMesh{StrokePipeline(libraries, {"BoneWire.metal", "BoneWireMesh"}, false, false)},
+      BoneSphereFillMesh{CreateMeshPipeline(libraries, FunctionRef{"BoneSphere.metal", "BoneSphereFragment"}, OverlayFormats(), {Blend}, DepthTestGreaterEqual, {"BoneSphere.metal", "BoneSphereMesh"})},
+      BoneSphereWireMesh{StrokePipeline(libraries, {"BoneSphereWire.metal", "BoneSphereWireMesh"}, false, false)},
       WireResolve{mtl::MakeRenderPipeline(libraries, {"TexQuad.metal", "TexQuadVertex"}, FunctionRef{"WireResolve.metal", "WireResolveFragment"}, OverlayFormats(), {PremultipliedBlend}, DepthOff)},
       ObjectOrigins{mtl::MakeRenderPipeline(libraries, {"ObjectOrigin.metal", "ObjectOriginVertex"}, FunctionRef{"ObjectOrigin.metal", "ObjectOriginFragment"}, OverlayFormats(), {PremultipliedBlend}, DepthOff)},
       Compiler{libraries, SceneFormats()} {}
 
 SelectionFragmentPipeline::SelectionFragmentPipeline(mtl::LibraryCache &libraries)
     : MeshletFaces{
-          CreateMeshPipeline(libraries, FunctionRef{"SelectionElementPick.metal", "SelectionFacePickFragment"}, SelectionFormats(), {}, DepthTestNoWriteLessEqual, {"MeshletEditOverlay.metal", "MeshletSelectFaceMesh"}),
-          CreateMeshPipeline(libraries, FunctionRef{"SelectionElementBitsetBox.metal", "SelectionFaceBitsetBoxFragment"}, SelectionFormats(), {}, DepthTestNoWriteLessEqual, {"MeshletEditOverlay.metal", "MeshletSelectFaceMesh"}),
+          CreateMeshPipeline(libraries, FunctionRef{"SelectionElementPick.metal", "SelectionFacePickFragment"}, SelectionFormats(), {}, DepthTestNoWriteGreaterEqual, {"MeshletEditOverlay.metal", "MeshletSelectFaceMesh"}),
+          CreateMeshPipeline(libraries, FunctionRef{"SelectionElementBitsetBox.metal", "SelectionFaceBitsetBoxFragment"}, SelectionFormats(), {}, DepthTestNoWriteGreaterEqual, {"MeshletEditOverlay.metal", "MeshletSelectFaceMesh"}),
           CreateMeshPipeline(libraries, FunctionRef{"SelectionElementPick.metal", "SelectionElementPickFragment"}, SelectionFormats(), {}, DepthOff),
           CreateMeshPipeline(libraries, FunctionRef{"SelectionElementBitsetBox.metal", "SelectionElementBitsetBoxFragment"}, SelectionFormats(), {}, DepthOff),
       },

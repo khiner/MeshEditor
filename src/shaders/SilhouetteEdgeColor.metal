@@ -1,5 +1,6 @@
 #pragma once
 #include "Bindless.metal"
+#include "ScreenSpace.metal"
 #include "Varyings.metal"
 #include "gpu/SilhouetteEdgeColorPushConstants.h"
 
@@ -15,7 +16,7 @@ struct SilhouetteEdgeHit {
 inline SilhouetteEdgeHit SilhouetteEdge(texture2d<float> silhouette, int2 texel, int width) {
     constexpr sampler pixels(coord::pixel, address::clamp_to_edge, filter::nearest);
     const float2 center = silhouette.read(uint2(texel)).xy;
-    SilhouetteEdgeHit nearest{1.0f, 0.0f, texel};
+    SilhouetteEdgeHit nearest{0.0f, 0.0f, texel};
     const int2 offsets[4] = {int2(0, 1), int2(1, 1), int2(1, 0), int2(0, 0)};
     for (int y = -width; y <= width && (center.y == 0.0f || nearest.ObjectId == 0.0f); y += 2) {
         for (int x = -width; x <= width && (center.y == 0.0f || nearest.ObjectId == 0.0f); x += 2) {
@@ -27,7 +28,7 @@ inline SilhouetteEdgeHit SilhouetteEdge(texture2d<float> silhouette, int2 texel,
                 if (x + offsets[i].x > width || y + offsets[i].y > width || ids[i] == center.y) continue;
                 const SilhouetteEdgeHit candidate = center.y != 0.0f ? SilhouetteEdgeHit{center.x, center.y, texel} :
                                                                        SilhouetteEdgeHit{depths[i], ids[i], texel + int2(x, y) + offsets[i]};
-                if (candidate.ObjectId != 0.0f && (nearest.ObjectId == 0.0f || candidate.Depth < nearest.Depth ||
+                if (candidate.ObjectId != 0.0f && (nearest.ObjectId == 0.0f || candidate.Depth > nearest.Depth ||
                     (candidate.Depth == nearest.Depth && candidate.ObjectId < nearest.ObjectId))) nearest = candidate;
             }
         }
@@ -44,9 +45,9 @@ fragment OverlayTargetsDepth SilhouetteEdgeColorFragment(
     const int2 texel = int2(in.Position.xy);
     const SilhouetteEdgeHit edge = SilhouetteEdge(bindless.Sampler[pc.SilhouetteSamplerIndex].Texture, texel, int(theme.SilhouetteEdgeWidth));
     const uint object_id = uint(edge.ObjectId);
-    // The output depth seeds the working depth for later overlays and leaves visibility depth unchanged.
-    const float scene_depth = pc.SceneDepthSamplerIndex == InvalidSlot ? 1.0f : scene.FetchTex(pc.SceneDepthSamplerIndex, texel, 0).r;
-    const float depth = min(scene_depth, edge.Depth);
+    // The output depth is the nearer of the scene and the outline, which hide later overlays behind them.
+    const float scene_depth = pc.SceneDepthSamplerIndex == InvalidSlot ? 0.0f : scene.FetchTex(pc.SceneDepthSamplerIndex, texel, 0).r;
+    const float depth = max(scene_depth, edge.Depth);
     if (object_id == 0u) return {float4(0.0f), depth};
 
     // UINT32_MAX marks every armature bone instance active because an armature has no single object ID.
@@ -54,8 +55,7 @@ fragment OverlayTargetsDepth SilhouetteEdgeColorFragment(
     constant ViewportThemeColors &colors = scene.Theme.Colors;
     const float3 color = pc.Manipulating != 0u ? float3(colors.Transform) : is_active ? float3(colors.ObjectActive) : float3(colors.ObjectSelected);
     // The outlined surface is occluded where the scene depth at its own pixel is nearer.
-    // Three depth ulps of tolerance absorb its own rasterization.
-    const float surface_depth = pc.SceneDepthSamplerIndex == InvalidSlot ? 1.0f : scene.FetchTex(pc.SceneDepthSamplerIndex, edge.Texel, 0).r;
-    const float alpha = edge.Depth > surface_depth + 3.0f / 8388608.0f ? OccludedOutlineAlpha : 1.0f;
+    const float surface_depth = pc.SceneDepthSamplerIndex == InvalidSlot ? 0.0f : scene.FetchTex(pc.SceneDepthSamplerIndex, edge.Texel, 0).r;
+    const float alpha = DepthBehind(edge.Depth, surface_depth) ? OccludedOutlineAlpha : 1.0f;
     return {float4(color * alpha, alpha), depth};
 }

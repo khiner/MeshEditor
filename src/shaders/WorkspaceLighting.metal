@@ -1,5 +1,6 @@
 #pragma once
 // Blender's solid viewport lighting, ported from workbench_world_light.bsl.hh.
+#include "SceneUBO.metal"
 #include "tonemapping.metal"
 #include "Transparency.metal"
 #include "VisibilityDecode.metal"
@@ -79,7 +80,7 @@ inline float4 ShadeWorkspace(MeshVaryings in, const thread Scene &scene, constan
     const float3x3 view_rotation = view.ViewRotation.Unpack();
     // View-space directions match Blender's camera-relative lighting default.
     float3 N = normalize(view_rotation * ShadingWorldNormal(in));
-    const float3 view_dir = float3(view.CameraPosition) - in.WorldPosition;
+    const float3 view_dir = TowardViewer(view, in.WorldPosition);
     N = faceforward(N, -(view_rotation * view_dir), N);
     const float3 I = normalize(view_rotation * view_dir);
 

@@ -1309,7 +1309,7 @@ void TestHistory() {
         Scenario(f, other, orthographic ? "orthographic selection replay" : "perspective selection replay", [orthographic](HistoryFixture &f) {
             auto &r = f.R;
             const auto viewport = FirstViewport(r);
-            if (orthographic) f.Do(action::view::SetViewCameraLens{viewport, Orthographic{{6.f, 6.f}, 1000.f, .1f}});
+            if (orthographic) f.Do(action::view::SetViewCameraLens{viewport, Orthographic{{6.f, 6.f}, std::numeric_limits<float>::infinity(), ViewNearClip}});
             const auto cube = f.AddCube();
             f.AddCube();
             f.Image();
@@ -1346,6 +1346,33 @@ void TestHistory() {
             f.Do(action::selection::ApplyEditElementClick{false, RunEditElementPick(r, viewport, Element::Vertex, {32, 32})});
             f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Wireframe});
             f.MoveCamera(viewport, {100, 50, 25});
+        });
+    }
+    // Scaling the scene and the view together by a power of two leaves the editor image unchanged.
+    for (const bool orthographic : {false, true}) {
+        Scenario(f, other, orthographic ? "orthographic scale invariance" : "perspective scale invariance", [orthographic](HistoryFixture &f) {
+            const auto viewport = FirstViewport(f.R);
+            // The grid's line spacing is a world length.
+            f.Do(action::UpdateOf<&ViewportDisplay::Overlays, &ViewportOverlays::Grid>(viewport, false));
+            if (orthographic) f.Do(action::view::SetViewCameraLens{viewport, Orthographic{{6.f, 6.f}, std::numeric_limits<float>::infinity(), ViewNearClip}});
+            const auto empty = *f.P->History.Present;
+            std::array<std::vector<std::byte>, 2> unscaled;
+            float zoom = 1.f;
+            for (const float scale : {1.f, 0x1p-10f, 0x1p10f}) {
+                f.Do(action::view::ZoomViewCamera{viewport, scale / zoom});
+                zoom = scale;
+                // The second cube overlaps the first and shares its face planes.
+                for (const float x : {0.f, 1.f}) {
+                    f.Add(action::object::AddMeshPrimitive{primitive::Cube{}, std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Transform = {.P = vec3{x, 0, x} * scale, .S = vec3{scale}}})});
+                }
+                for (const bool edit : {false, true}) {
+                    if (edit) f.EnterEdit(Element::Vertex);
+                    auto image = f.Image();
+                    if (scale == 1.f) unscaled[edit] = std::move(image);
+                    else expect(image == unscaled[edit]) << (edit ? "edit" : "object") << "image at scale" << scale;
+                }
+                f.Navigate(empty);
+            }
         });
     }
     // A node reached by another path draws as it did when made.

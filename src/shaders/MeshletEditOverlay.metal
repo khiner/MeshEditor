@@ -67,13 +67,11 @@ using MeshletSelectFaceOutput = metal::mesh<FaceIdFragmentVaryings, void, uint(M
     const auto color = [&](uint vertex_id) {
         return EditEdgeColor(scene, EditEdgeEndpointState(scene, work.Draw, geometry.Edge, vertex_id), edit_edge);
     };
-    EditEdgeOverlay edge{
+    const EditEdgeOverlay edge{
         geometry.Clip0, geometry.Clip1, color(geometry.Vertex0), color(geometry.Vertex1),
         pc.EdgeSharpnessSlot != InvalidSlot &&
             uint(scene.Bytes(pc.EdgeSharpnessSlot)[scene.EdgeAddress(work.Draw, geometry.Edge)]) != 0u,
     };
-    edge.Clip0.z -= NdcOffsetFactor(scene);
-    edge.Clip1.z -= NdcOffsetFactor(scene);
     for (uint corner = 0u; corner < 4u; ++corner) {
         output.set_vertex(vertex_base + corner, EditEdgeQuadCorner(scene, edge, corner));
     }

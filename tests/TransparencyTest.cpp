@@ -83,7 +83,8 @@ fragment TransparencyStore TestFragment(TestVaryings in [[stage_in]], Transparen
         return std::array<float, 4>{pixel[0], pixel[1], pixel[2], pixel[3]};
     };
     const auto reference = [](std::vector<Layer> layers) {
-        std::ranges::sort(layers, {}, &Layer::Depth);
+        // A greater depth is nearer.
+        std::ranges::sort(layers, std::greater{}, &Layer::Depth);
         std::array<float, 4> color{0.125f, 0.25f, 0.5f, 1};
         for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
             const float alpha = float(_Float16(it->Color[3]));

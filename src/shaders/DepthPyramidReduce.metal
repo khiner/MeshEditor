@@ -5,7 +5,7 @@
 constant int PyramidTileDim = 32;
 
 inline float Reduce4(constant DepthPyramidReducePushConstants &pc, float a, float b, float c, float d) {
-    return pc.Nearest != 0u ? min(min(a, b), min(c, d)) : max(max(a, b), max(c, d));
+    return pc.Nearest != 0u ? max(max(a, b), max(c, d)) : min(min(a, b), min(c, d));
 }
 
 kernel void DepthPyramidReduceKernel(

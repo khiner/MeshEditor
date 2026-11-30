@@ -88,12 +88,16 @@ inline ScreenRay screen_ray(float3 origin, float3 direction, float distance, flo
     float2 t = select((boundary - uv) / step, float2(INFINITY), abs(step) < 1e-20f);
     return {uv, step, max(0.f, min(extent, min(t.x, t.y)))};
 }
+// Whether a projection divides by view distance.
+// Its other elements carry rounding when it is a product of matrices.
+inline bool is_perspective(float4x4 projection) { return projection[2][3] < -.5f; }
+// The stored-depth extent of a surface at view-space `z` whose thickness is one pixel footprint plus `constant_thickness`.
 inline float pixel_thickness(float z, float4x4 projection, float pixel_radius, float constant_thickness) {
     const float footprint = pixel_radius * (4.f * sqrt(64.f / 8.f));
-    if (projection[3][3] == 0) {
+    if (is_perspective(projection)) {
         const float thick = z * footprint - constant_thickness;
-        return thick / (z * (z + thick)) * projection[3][2];
+        return abs(thick / (z * (z + thick)) * projection[3][2]);
     }
-    return -(footprint + constant_thickness) * projection[2][2];
+    return abs((footprint + constant_thickness) * projection[2][2]);
 }
 } // namespace eevee_fast_gi

@@ -5,6 +5,12 @@ using namespace metal;
 // Converts positive-Y-up clip coordinates to top-down framebuffer coordinates.
 inline float2 ndc_to_uv(float2 ndc) { return ndc * float2(0.5f, -0.5f) + 0.5f; }
 
+// Stored depth is 1 at the near plane and 0 at the far plane, so a greater depth is nearer.
+// Separate rasterizations of one surface agree within this fraction of its depth.
+constant float DepthRounding = 4.0f * 1.1920929e-7f;
+// Whether `depth` lies behind `occluder` by more than rasterization rounding.
+inline bool DepthBehind(float depth, float occluder) { return depth < occluder * (1.0f - DepthRounding); }
+
 // The parameter along the edge from `from` to `to` where its screen projection crosses the knife stroke.
 // Returns -1 when it misses or an end lies behind the camera.
 inline float KnifeEdgeParameter(float4x4 to_clip, float2 extent, float3 from, float3 to, float2 knife_start, float2 knife_end) {

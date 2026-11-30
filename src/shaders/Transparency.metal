@@ -1,7 +1,7 @@
 #pragma once
 #include "Varyings.metal"
 
-// The nearest four surfaces stay in raster-depth order.
+// The nearest four surfaces stay in raster-depth order, where a greater depth is nearer.
 // Deeper layers keep their coverage and mean radiance in a weighted tail.
 constant uint TransparencyLayers = 4u;
 struct TransparencyValues {
@@ -13,12 +13,12 @@ struct TransparencyStore { TransparencyValues Values [[imageblock_data]]; };
 
 fragment TransparencyStore TransparencyInitFragment() {
     TransparencyStore out{};
-    for (uint i = 0; i < TransparencyLayers; ++i) out.Values.Depths[i] = INFINITY;
+    for (uint i = 0; i < TransparencyLayers; ++i) out.Values.Depths[i] = -INFINITY;
     return out;
 }
 
 inline bool TransparencyBefore(float depth, half4 color, float other_depth, half4 other_color) {
-    if (depth != other_depth) return depth < other_depth;
+    if (depth != other_depth) return depth > other_depth;
     for (uint i = 0; i < 4u; ++i) if (color[i] != other_color[i]) return color[i] < other_color[i];
     return false;
 }

@@ -161,7 +161,6 @@ constexpr float XRayOpacity(const ViewportDisplay &d) { return d.ViewportShading
 // X-ray display: the flag is set, the opacity is below one, and the shading is workbench.
 constexpr bool XRayActive(const ViewportDisplay &d) { return WorkbenchShading(d.ViewportShading) && XRayFlag(d) && XRayOpacity(d) < 1.f; }
 // Strength of overlays behind the scene surface.
-// Zero leaves them to the depth test.
 // X-ray display fades them by its opacity, and Edit mode with the flag draws back wires at half strength, as in Blender.
 constexpr float OverlayBehindOpacity(const ViewportDisplay &d, InteractionMode mode) {
     if (XRayActive(d)) return 1.f - XRayOpacity(d);

@@ -1272,13 +1272,7 @@ bool FrameScene(state::Registry &r, state::Entity viewport, float aspect_ratio) 
     const float distance = std::max({top - cb / ty, bottom + cb / ty, rgt - ca / tx, lft + ca / tx}) - cf;
     if (distance <= 0.f) return true;
 
-    // Clip planes bracket the scene depth so nothing is z-clipped.
-    const float plane_reach = 6 * Length(scene.Max - scene.Min);
-    auto fit = *persp;
-    fit.FarClip = distance + plane_reach;
-    fit.NearClip = std::max(distance - plane_reach, fit.FarClip / 10000.f);
-
-    r.patch<ViewCameraState>(viewport, [&](ViewCameraState &camera) { camera.Active = ViewCamera{center + distance * away, center, CameraLens{fit}}; });
+    r.patch<ViewCameraState>(viewport, [&](ViewCameraState &camera) { camera.Active = ViewCamera{center + distance * away, center, CameraLens{*persp}}; });
     return true;
 }
 

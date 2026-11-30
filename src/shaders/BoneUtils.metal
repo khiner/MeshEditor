@@ -1,5 +1,5 @@
 #pragma once
-#include "Bindless.metal"
+#include "SceneUBO.metal"
 
 template<typename SetT>
 inline float3 bone_wire_color(const thread SceneT<SetT> &scene, uint instance_state) {
@@ -45,7 +45,7 @@ inline BoneBillboard bone_sphere_billboard(const thread SceneT<SetT> &scene, Tra
     const float3 center = float3(world.P);
     const float radius = world.S[0];
 
-    const float3 to_cam = float3(scene.View.CameraPosition) - center;
+    const float3 to_cam = TowardViewer(scene.View, center);
     const float dist = length(to_cam);
     const float3 forward = dist > 0.0f ? to_cam / dist : float3(0, 0, 1);
     const float3 right = normalize(cross(float3(0, 1, 0), forward));

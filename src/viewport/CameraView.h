@@ -17,8 +17,9 @@ struct CameraView {
     float Distance;
     quat Orientation;
 
+    // Distances from the eye to the clip planes.
+    // An infinite perspective far plane returns a finite fallback.
     float NearClip() const;
-    // Returns a finite fallback for an infinite perspective far plane.
     float FarClip() const;
 
     vec3 Forward() const { return Orientation * vec3{0, 0, 1}; }
