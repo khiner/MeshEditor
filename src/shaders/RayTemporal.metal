@@ -212,14 +212,13 @@ inline float RayFilmDepth(uint2 pixel, depth2d<float, access::read> depth,
     return FilmLayer && materials.read(pixel).r == 0u ? layer_depth.read(pixel) : depth.read(pixel);
 }
 
-// Film reads the previous image and writes a separate history image.
+// Film reads the previous image and writes a separate history image, which holds the frame's guide until each pixel writes it.
 kernel void RayFilmReproject(
     texture2d<float, access::read> color [[texture(0)]], texture2d<float> history [[texture(1)]],
-    texture2d<float, access::write> output [[texture(2)]], texture2d<float, access::write> next_history [[texture(3)]],
+    texture2d<float, access::write> output [[texture(2)]], texture2d<float, access::read_write> next_history [[texture(3)]],
     texture2d<float, access::read> geometry [[texture(4)]], texture2d<float, access::read> previous_geometry [[texture(5)]],
     texture2d<float, access::read> normals [[texture(6)]], texture2d<float, access::read> previous_normals [[texture(7)]],
     depth2d<float, access::read> depth [[texture(8)]], texture2d<uint, access::read> materials [[texture(9)]], texture2d<uint, access::read> previous_materials [[texture(10)]],
-    texture2d<float, access::read> surface_guide [[texture(13)]],
     texture2d<uint, access::read> layer_visibility [[texture(11)]], depth2d<float, access::read> layer_depth [[texture(12)]],
     device const BindlessSet &bindless [[buffer(0)]], constant SceneViewUBO &view [[buffer(2)]],
     constant ViewportThemeUbo &theme [[buffer(3)]], constant WorkspaceLights &workspace [[buffer(4)]],
@@ -311,7 +310,7 @@ kernel void RayFilmReproject(
     if (valid) {
         const float4 old = color_space(sample_catmull_rom(history, history_pixel));
         float4 low, high;
-        const float4 guide = pc.TransparentSurfaces ? surface_guide.read(pixel) : float4(0);
+        const float4 guide = pc.TransparentSurfaces ? next_history.read(pixel) : float4(0);
         if (RayGuideSmoothGlass(guide) || (FilmLayer && guide.w < 0.0f))
             variance_bounds(color, int2(pixel), low, high);
         else

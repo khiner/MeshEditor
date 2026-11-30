@@ -76,7 +76,11 @@ kernel void RayClassify(texture2d<float, access::read> guide [[texture(1)]], dep
     RayAppendPixel(work, pixel.y * extent.x + pixel.x, sample);
 }
 
-kernel void RayDispatch(device uint *work [[buffer(9)]]) {
+kernel void RayDispatch(device uint *work [[buffer(9)]], constant RayLightingPushConstants &pc [[buffer(1)]]) {
+    if (pc.RayCapacity != 0xffffffffu) {
+        work[RaySampledPixels] = max(work[RaySampledPixels], work[0]);
+        work[0] = min(work[0], pc.RayCapacity);
+    }
     work[1] = (work[0] + 63u) / 64u;
     work[2] = work[3] = 1u;
     work[5] = work[4];

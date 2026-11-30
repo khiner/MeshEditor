@@ -77,6 +77,9 @@ struct Completion {
     std::string Error; // Empty when the command ran without a GPU error
 };
 
+// The graphics memory the process uses, including what the driver allocates for it.
+uint64_t GraphicsFootprintBytes();
+
 // One queue runs every command and every sparse mapping update.
 // Each commit signals a serial on the queue after its command, and the queue signals serials in commit order.
 // A completed serial therefore implies every earlier commit completed.

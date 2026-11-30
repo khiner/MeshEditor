@@ -155,7 +155,7 @@ kernel void RayReconstruct(
                 sum += c * weight;
                 moment += c * c * weight;
                 weight_sum += weight;
-                const float d = hit.read(uint2(p)).z;
+                const float d = hit.read(uint2(p)).x;
                 if (weight > 0.0f && d >= 0.0f) closest = min(closest, d);
             }
     }
@@ -164,7 +164,7 @@ kernel void RayReconstruct(
         sum = to_log(own.rgb);
         moment = sum * sum;
         weight_sum = 1.0f;
-        const float d = hit.read(pixel).z;
+        const float d = hit.read(pixel).x;
         closest = d >= 0.0f ? d : 1e10f;
     }
     sum /= weight_sum;

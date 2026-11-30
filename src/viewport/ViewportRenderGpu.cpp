@@ -200,8 +200,7 @@ void RecordSceneCounters(const GpuBuffers &buffers, const Viewport &viewport) {
         const auto pixels = *reinterpret_cast<const uint32_t *>(rt.Work.Contents().data());
         profile::RecordCounter("RayActivePixels", pixels);
         profile::RecordCounter("RayQueueBytes", rt.RayQueue.Length());
-        const auto extent = rt.Radiance.Extent;
-        profile::RecordCounter("RayQueueUsedBytes", uint64_t(pixels) * (rt.RayQueue.Length() / (uint64_t(extent.Width) * extent.Height)));
+        profile::RecordCounter("RayQueueUsedBytes", uint64_t(pixels) * rt.Lobes * sizeof(RayLightingSample));
         profile::RecordCounter("RayWorkBytes", rt.Work.Length());
     }
     profile::RecordCounter("InstanceSlots", buffers.Instances.TransformBuffer.Count<Transform>());
@@ -232,6 +231,7 @@ void RecordSceneCounters(const GpuBuffers &buffers, const Viewport &viewport) {
         profile::RecordCounter("VisibleEditOverlayMeshlets", routes.Counts[uint32_t(MeshletRoute::EditOverlay)]);
     }
     profile::RecordCounter("DeviceAllocatedBytes", buffers.Ctx.Ctx.Device->currentAllocatedSize());
+    profile::RecordCounter("GraphicsFootprintBytes", mtl::GraphicsFootprintBytes());
 }
 
 struct MeshDeform {
@@ -1175,7 +1175,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     bool history_valid = false, object_motion = false, scene_changed = false;
     vec2 film_jitter{};
     if (trace_surface) {
-        auto &rt = targets.EnsureRayTracingResources(chain.Cmd.Ctx, step, ray_lobes, ray_glass, trace_coat, trace_diffuse_transmission, trace_sheen);
+        auto &rt = targets.EnsureRayTracingResources(chain.Cmd.Ctx, step, ray_lobes, ray_view.RayFastGI != 0u, ray_glass, trace_coat, trace_diffuse_transmission, trace_sheen);
         auto signature_view = ray_view;
         signature_view.ViewProj = mat4{1};
         signature_view.ViewRotation = mat3{1};
@@ -1523,6 +1523,10 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const uint32_t lobes = ray_lobes + uint32_t(ray_glass && glass_direct);
         const auto tiles = RayTileOffset(main_extent.Width, main_extent.Height);
         const auto diffuse_tiles = !ray_glass && ray_lobes == 2u ? RayTileEnd(main_extent.Width, main_extent.Height) : 0u;
+        // The queue also holds a deformed surface per pixel between a sample's shading and its accumulation.
+        const auto queue_bytes = std::max(uint64_t(rt.RayCapacity) * ray_lobes * sizeof(RayLightingSample), viewport.Rays->HasDeformationHistory() ? uint64_t(main_extent.Width) * main_extent.Height * sizeof(RayDeformedSurface) : 0u);
+        if (!rt.RayQueue || rt.RayQueue.Length() != queue_bytes) rt.RayQueue = mtl::ResidentBuffer{chain.Cmd.Ctx, queue_bytes};
+        rt.Sampled = true;
         for (uint32_t sample = 0; sample < samples; ++sample) {
             if (sample) {
                 copy_image(MTL::StageDispatch | MTL::StageBlit, rt.SampleBase, targets.Screen->SceneColorImage);
@@ -1578,6 +1582,9 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             classify.Cmd->SetTexture(*rt.Guide, 1);
             classify.Cmd->SetTexture(*targets.Screen->VisibilityDepth, 3);
             classify.Cmd->SetBuffer(*rt.Work, 0, 9);
+            auto queue_pc = ray_pc;
+            queue_pc.RayCapacity = rt.RayCapacity;
+            classify.Cmd->SetBytes(queue_pc, BufferIndex_PushConstants);
             BindTextures(chain.Cmd, 4, {*next.Radiance, *next.Moments, *next.Transmission, *next.TransmissionMoments});
             classify->dispatchThreads({main_extent.Width, main_extent.Height, 1}, ThreadgroupSize::Tile8);
             mtl::ComputeBarrier(classify);
@@ -1585,7 +1592,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             classify->dispatchThreads({1, 1, 1}, {1, 1, 1});
             const auto indirect = chain.BeginCompute(pbr->Special ? "RaySpecial" : "RayGenerate", MTL::StageDispatch);
             if (opaque_layer) bind_opaque_layer();
-            BindTextures(chain.Cmd, 4, {*rt.HitGuide, *rt.RayData, *rt.Incident, *rt.Transmission, *rt.TransmissionHit});
+            BindTextures(chain.Cmd, 4, {*rt.Hit, *rt.RayData, *rt.Incident, *rt.Transmission, *rt.TransmissionHit});
             BindTextures(chain.Cmd, 12, {*rt.TransmissionRayData, *rt.TransmissionIncident, *rt.GlassDirect});
             BindTextures(chain.Cmd, 16, {*rt.Feedback, *previous.Geometry, *previous.Normal, *previous.MaterialValidity});
             if (pbr->Special) {
@@ -1666,7 +1673,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 compute.Cmd->SetBuffer(*rt.Work, (diffuse_list ? diffuse_tiles + 3u : tiles) * sizeof(uint32_t), 9);
                 pbr->Reconstruct->Bind(compute);
                 BindTextures(chain.Cmd, 0, {*(lobe == 2u ? rt.GlassDirect : radiance), *rt.Guide, *targets.Screen->VisibilityDepth, *rt.Spatial});
-                BindTextures(chain.Cmd, 4, {*(lobe ? rt.TransmissionHit : rt.HitGuide), *(lobe ? rt.TransmissionRayData : rt.RayData), *(lobe ? rt.TransmissionIncident : rt.Incident)});
+                BindTextures(chain.Cmd, 4, {*(lobe ? rt.TransmissionHit : rt.Hit), *(lobe ? rt.TransmissionRayData : rt.RayData), *(lobe ? rt.TransmissionIncident : rt.Incident)});
                 BindTextures(chain.Cmd, 7, {*rt.Radiance, *rt.SpatialInfo, *targets.Screen->VisibilityImage, *(lobe ? rt.TransmissionWeight : rt.ReflectionWeight), *rt.ClosureNormal, *(rt.GlassShape ? rt.GlassShape : rt.ClosureNormal)});
                 bind_extra_lobes(13, 16, 17);
                 compute.Cmd->SetBytes(reconstruction, 1);
@@ -1715,7 +1722,8 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 const auto accumulate = chain.BeginCompute("RayAccumulate", MTL::StageDispatch | MTL::StageBlit | MTL::StageFragment);
                 const bool reproject_film = sample == 0 && history_valid && scene_changed;
                 (reproject_film ? (film_layer ? main.RayFilmReprojectLayer : main.RayFilmReproject) : main.RayAccumulate).Bind(accumulate);
-                BindTextures(chain.Cmd, 0, {*targets.Screen->SceneColorImage, *previous.Film, *rt.Spatial, *next.Film});
+                // The frame's guide is dead once reprojection reads its own pixel, so the next film takes its texture.
+                BindTextures(chain.Cmd, 0, {*targets.Screen->SceneColorImage, *rt.Film, *rt.Spatial, *rt.Guide});
                 const auto film = RayFilmFilter(film_jitter, rt.FilmWeight);
                 if (reproject_film) {
                     if (film_layer) {
@@ -1726,10 +1734,10 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                     }
                     accumulate.Cmd->SetBytes(RayFilmReprojectPushConstants{film, camera_view_proj, rt.PreviousCameraProj, rt.PreviousViewProj, clip_to_world, Inverse(rt.PreviousViewProj), uint32_t(object_motion), visibility_pc, uint32_t(viewport.Rays->HasDeformationHistory()), uint32_t(ray_glass || usage.Coverage || usage.BlendedTransmission)}, 1);
                     BindTextures(chain.Cmd, 4, {*next.Geometry, *previous.Geometry, *next.Normal, *previous.Normal, *targets.Screen->VisibilityDepth, *next.MaterialValidity, *previous.MaterialValidity});
-                    accumulate.Cmd->SetTexture(*rt.Guide, 13);
                 } else accumulate.Cmd->SetBytes(film, 1);
                 rt.FilmWeight += film.Weight;
                 accumulate->dispatchThreads({main_extent.Width, main_extent.Height, 1}, ThreadgroupSize::Tile8);
+                std::swap(rt.Guide, rt.Film);
                 copy_image(MTL::StageDispatch, rt.Spatial, targets.Screen->SceneColorImage);
             }
         }

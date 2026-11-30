@@ -45,9 +45,10 @@ static_assert(sizeof(RayDeformedSurface) <= sizeof(RayLightingSample));
 
 inline uint32_t RayLightingLobeCount(bool transmission, bool diffuse) { return transmission || diffuse ? 2u : 1u; }
 
-// Work contains ray dispatch arguments, compact pixels, then 8x8 denoising tiles.
+// Work contains ray dispatch arguments, the largest count of sampled pixels since the queue was last sized, compact pixels, then 8x8 denoising tiles.
 // Opaque traced diffuse appends its own indirect dispatch and tile list.
-GPU_CONSTANT uint32_t RayPixelOffset = 8u;
+GPU_CONSTANT uint32_t RaySampledPixels = 8u;
+GPU_CONSTANT uint32_t RayPixelOffset = 9u;
 inline uint32_t RayTileCount(uint32_t width, uint32_t height) { return ((width + 7u) / 8u) * ((height + 7u) / 8u); }
 inline uint32_t RayTileOffset(uint32_t width, uint32_t height) { return RayPixelOffset + width * height; }
 inline uint32_t RayTileEnd(uint32_t width, uint32_t height) { return RayTileOffset(width, height) + RayTileCount(width, height); }

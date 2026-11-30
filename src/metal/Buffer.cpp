@@ -116,8 +116,8 @@ std::string BufferContext::DebugHeapUsage() const {
         return std::format("{:.2f} {}", value, Suffixes[pow]);
     };
     return std::format(
-        "Device allocation:\n\tCurrent: {}\n\tRecommended maximum: {}\n",
-        format_bytes(Ctx.Device->currentAllocatedSize()), format_bytes(Ctx.Device->recommendedMaxWorkingSetSize())
+        "Graphics memory:\n\tAllocated by the app: {}\n\tTotal, including the driver's: {}\n\tRecommended maximum: {}\n",
+        format_bytes(Ctx.Device->currentAllocatedSize()), format_bytes(GraphicsFootprintBytes()), format_bytes(Ctx.Device->recommendedMaxWorkingSetSize())
     );
 }
 

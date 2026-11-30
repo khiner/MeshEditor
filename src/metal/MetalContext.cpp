@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <bit>
 #include <format>
+#include <mach/mach.h>
 #include <print>
 
 namespace mtl {
@@ -431,4 +432,11 @@ void Command::WaitEvent(MTL::Event *event, uint64_t value) { Slot().Waits.emplac
 void Command::SignalEvent(MTL::Event *event, uint64_t value) { Slot().Signals.emplace_back(NS::RetainPtr(event), value); }
 void Command::Present(MTL::Drawable *drawable) { Slot().Presented = NS::RetainPtr(drawable); }
 void Command::Keep(std::shared_ptr<const void> object) { Slot().Kept.push_back(std::move(object)); }
+
+uint64_t GraphicsFootprintBytes() {
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return 0u;
+    return info.ledger_tag_graphics_footprint;
+}
 } // namespace mtl

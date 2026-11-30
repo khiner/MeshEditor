@@ -24,7 +24,7 @@ METRICS = (
     ("cpuMs", "Frame/ProcessEvents", "CPU update", 1.0),
     ("cpuMs", "Frame/SubmitViewports/RecordRenderCommandBuffer", "CPU record", 1.0),
     ("gpuMs", "Submit", "GPU", 1.0),
-    ("counters", "DeviceAllocatedBytes", "memory MiB", 1 / (1024 * 1024)),
+    ("counters", "GraphicsFootprintBytes", "memory MiB", 1 / (1024 * 1024)),
 )
 # Ignore time changes below this absolute frame-budget threshold.
 MATERIAL_MS = 0.05
@@ -416,7 +416,7 @@ def compare(args: argparse.Namespace) -> None:
     for case_id in before_cases:
         cases = (before_cases[case_id], after_cases[case_id])
         for path in sorted(section_paths(cases, "counters")):
-            if path == "DeviceAllocatedBytes":
+            if ("counters", path) in headline:
                 continue
             old = repetition_median(before_cases[case_id], "counters", path)
             new = repetition_median(after_cases[case_id], "counters", path)

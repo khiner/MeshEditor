@@ -13,4 +13,6 @@ struct RayLightingPushConstants {
     uint32_t OpaqueLayerActive DEFAULT();
     uint32_t QuincunxGlass DEFAULT();
     uint32_t DiffuseTileOffset DEFAULT();
+    // The sampled pixels the ray queue holds, which the dispatch of the queued kernels stops at.
+    uint32_t RayCapacity DEFAULT(0xffffffffu);
 };

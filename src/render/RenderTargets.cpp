@@ -9,10 +9,6 @@
 namespace Format = mtl::Format;
 
 namespace {
-uint64_t RayQueueBytes(mtl::Extent2D extent, uint32_t lobes) {
-    return uint64_t(extent.Width) * extent.Height * lobes * sizeof(RayLightingSample);
-}
-
 RenderTargets::ScreenT::Pyramid MakePyramid(const mtl::Context &ctx, mtl::Extent2D extent, mtl::BindlessSet &slots) {
     const mtl::Extent2D padded{std::bit_ceil((extent.Width + 1) / 2), std::bit_ceil((extent.Height + 1) / 2)};
     auto image = mtl::CreateTexture2D(ctx, Format::Float, padded, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite, mtl::MipLevelCount(padded.Width, padded.Height));
@@ -114,6 +110,18 @@ bool RenderTargets::FitFragmentLists() {
     return Patterns->Overflowed;
 }
 
+bool RenderTargets::FitRayQueue() {
+    if (!RayTracing || !std::exchange(RayTracing->Sampled, false)) return false;
+    const auto sampled = std::exchange(reinterpret_cast<uint32_t *>(RayTracing->Work.Contents().data())[RaySampledPixels], 0u);
+    auto &capacity = RayTracing->RayCapacity;
+    const bool overflowed = sampled > capacity;
+    const auto extent = RayTracing->Radiance.Extent;
+    if (sampled > capacity || sampled < capacity / 4u) capacity = std::min(std::bit_ceil(std::max(sampled, 1u)), extent.Width * extent.Height);
+    // A frame that dropped samples leaves them out of its histories, so accumulation starts again.
+    if (overflowed) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
+    return overflowed;
+}
+
 bool RenderTargets::EnsureTransmissionResources(const mtl::Context &ctx, mtl::Extent2D extent, bool wanted) {
     if (!wanted) {
         if (!Transmission) return false;
@@ -134,11 +142,11 @@ bool RenderTargets::EnsureMotionBlurResources(const mtl::Context &ctx, bool fast
     return true;
 }
 
-RenderTargets::RayTracingResourcesT &RenderTargets::EnsureRayTracingResources(const mtl::Context &ctx, uint32_t step, uint32_t lobes, bool glass, bool coat, bool diffuse_transmission, bool sheen) {
+RenderTargets::RayTracingResourcesT &RenderTargets::EnsureRayTracingResources(const mtl::Context &ctx, uint32_t step, uint32_t lobes, bool fast_gi, bool glass, bool coat, bool diffuse_transmission, bool sheen) {
     const auto extent = Screen->SceneColorImage.Extent; // SetExtent releases RayTracing when this changes.
-    if (!RayTracing || RayTracing->RayData.Extent != extent.Blocks(step) || RayTracing->RayQueue.Length() != RayQueueBytes(extent, lobes) || bool(RayTracing->GlassShape) != glass ||
+    if (!RayTracing || RayTracing->RayData.Extent != extent.Blocks(step) || RayTracing->Lobes != lobes || (RayTracing->TransmissionWeight.Extent == extent) != (lobes > 1u || fast_gi) || bool(RayTracing->GlassShape) != glass ||
         bool(RayTracing->CoatWeight) != coat || bool(RayTracing->DiffuseTransmissionWeight) != diffuse_transmission || bool(RayTracing->SheenWeight) != sheen)
-        RayTracing = std::make_unique<RayTracingResourcesT>(ctx, extent, step, lobes, glass, coat, diffuse_transmission, sheen);
+        RayTracing = std::make_unique<RayTracingResourcesT>(ctx, extent, step, lobes, fast_gi, glass, coat, diffuse_transmission, sheen);
     return *RayTracing;
 }
 
@@ -158,9 +166,9 @@ SampledTexture RenderTargets::TransmissionSampler() const {
     return {*Transmission->Image, Transmission->Sampler.get()};
 }
 
-RenderTargets::RayTracingResourcesT::RayTracingResourcesT(const mtl::Context &ctx, mtl::Extent2D extent, uint32_t step, uint32_t lobes, bool glass, bool coat, bool diffuse_transmission, bool sheen)
+RenderTargets::RayTracingResourcesT::RayTracingResourcesT(const mtl::Context &ctx, mtl::Extent2D extent, uint32_t step, uint32_t lobes, bool fast_gi, bool glass, bool coat, bool diffuse_transmission, bool sheen)
     : Work{ctx, (RayTileEnd(extent.Width, extent.Height) + (lobes > 1u && !glass ? 3u + RayTileCount(extent.Width, extent.Height) : 0u)) * sizeof(uint32_t)},
-      RayQueue{ctx, RayQueueBytes(extent, lobes)} {
+      Lobes{lobes}, RayCapacity{std::min(std::bit_ceil(extent.Blocks(step).Width * extent.Blocks(step).Height), extent.Width * extent.Height)} {
     constexpr auto usage = MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite;
     // Inactive closures retain a single texel so their argument bindings stay valid.
     const auto texture = [&](MTL::PixelFormat format, bool active = true) {
@@ -172,7 +180,7 @@ RenderTargets::RayTracingResourcesT::RayTracingResourcesT(const mtl::Context &ct
     };
     Radiance = texture(MTL::PixelFormatRGBA16Float);
     Guide = texture(MTL::PixelFormatRGBA32Float);
-    HitGuide = texture(MTL::PixelFormatRGBA32Float);
+    Hit = texture(MTL::PixelFormatR32Float);
     ClosureNormal = texture(MTL::PixelFormatRG16Float);
     Spatial = texture(MTL::PixelFormatRGBA16Float);
     SpatialInfo = texture(MTL::PixelFormatRG32Float);
@@ -181,11 +189,11 @@ RenderTargets::RayTracingResourcesT::RayTracingResourcesT(const mtl::Context &ct
     if (glass) GlassShape = mtl::CreateTexture2D(ctx, MTL::PixelFormatRGBA32Float, extent, usage);
     GlassDirect = texture(MTL::PixelFormatRGBA16Float, glass);
     ReflectionWeight = texture(MTL::PixelFormatRGBA16Float);
-    TransmissionWeight = texture(MTL::PixelFormatRGBA16Float);
+    TransmissionWeight = texture(MTL::PixelFormatRGBA16Float, lobes > 1u || fast_gi);
     TransmissionRayData = ray_samples(lobes > 1u);
     TransmissionIncident = ray_samples(lobes > 1u);
     Transmission = texture(MTL::PixelFormatRGBA32Float, lobes > 1u);
-    TransmissionHit = texture(MTL::PixelFormatRGBA32Float, lobes > 1u);
+    TransmissionHit = texture(MTL::PixelFormatR32Float, lobes > 1u);
     Feedback = texture(MTL::PixelFormatRGBA16Float);
     if (coat) {
         CoatWeight = texture(MTL::PixelFormatRGBA16Float);
@@ -193,8 +201,8 @@ RenderTargets::RayTracingResourcesT::RayTracingResourcesT(const mtl::Context &ct
     }
     if (diffuse_transmission) DiffuseTransmissionWeight = texture(MTL::PixelFormatRGBA16Float);
     if (sheen) SheenWeight = texture(MTL::PixelFormatRGBA16Float);
+    Film = texture(MTL::PixelFormatRGBA32Float);
     for (auto &history : History) {
-        history.Film = texture(MTL::PixelFormatRGBA32Float);
         history.Geometry = texture(MTL::PixelFormatRG32Float);
         history.Normal = texture(MTL::PixelFormatRG16Float);
         history.Radiance = texture(MTL::PixelFormatRGBA16Float);

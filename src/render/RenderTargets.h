@@ -73,8 +73,9 @@ struct RenderTargets {
     };
 
     struct RayTracingResourcesT {
-        RayTracingResourcesT(const mtl::Context &, mtl::Extent2D, uint32_t step, uint32_t lobes, bool glass, bool coat, bool diffuse_transmission, bool sheen);
-        mtl::Texture Radiance, Guide, HitGuide, Spatial, SpatialInfo, RayData, Incident;
+        RayTracingResourcesT(const mtl::Context &, mtl::Extent2D, uint32_t step, uint32_t lobes, bool fast_gi, bool glass, bool coat, bool diffuse_transmission, bool sheen);
+        // Hit and TransmissionHit hold the distance to each lobe's first hit, negative for a miss.
+        mtl::Texture Radiance, Guide, Hit, Spatial, SpatialInfo, RayData, Incident;
         // Glass shape stores the octahedral normal, roughness and thickness in FP32.
         mtl::Texture ClosureNormal, GlassShape;
         struct FastGiT {
@@ -95,12 +96,15 @@ struct RenderTargets {
         std::unique_ptr<VisibilityLayer> FilmLayer;
         std::unique_ptr<mtl::Buffer> LightTiles, PreparedAreaLights;
         // The second closure stores transmission on glass and diffuse on opaque surfaces.
+        // Its weight is present with a second lobe or Fast GI, which read it.
         mtl::Texture Transmission, TransmissionHit, SampleBase, Feedback;
         mtl::Texture ReflectionWeight, TransmissionWeight, TransmissionRayData, TransmissionIncident, GlassDirect;
         struct HistoryT {
-            mtl::Texture Radiance, MaterialValidity, Moments, Transmission, TransmissionMoments, Geometry, Normal, Film;
+            mtl::Texture Radiance, MaterialValidity, Moments, Transmission, TransmissionMoments, Geometry, Normal;
         };
         std::array<HistoryT, 2> History;
+        // The accumulated film, which each frame's accumulation writes over that frame's guide, and the two then trade textures.
+        mtl::Texture Film;
         // The weights of the coat, diffuse transmission and sheen lobes the reflection and diffuse rays carry, and the coat's normal, present when the scene traces them.
         mtl::Texture CoatWeight, CoatNormal, DiffuseTransmissionWeight, SheenWeight;
         uint32_t Frames{}, SampleIndex{}, JitterIndex{}, HistoryIndex{};
@@ -108,7 +112,11 @@ struct RenderTargets {
         mat4 PreviousViewProj{1}, PreviousCameraProj{1};
         float FilmWeight{};
         store::Hash128 ShadingHash{}, LightHash{};
+        // The queue holds the samples of RayCapacity sampled pixels, which each completed frame's count sets.
+        // Sampled is set while a submitted frame counts its sampled pixels.
         mtl::ResidentBuffer Work, RayQueue;
+        uint32_t Lobes, RayCapacity;
+        bool Sampled{};
     };
     std::unique_ptr<RayTracingResourcesT> RayTracing;
 
@@ -142,7 +150,10 @@ struct RenderTargets {
     // Sizes the fragment lists to the completed frame's listed count, and returns whether the frame listed more fragments than they held.
     // The lists keep their size until the count exceeds it or falls below a quarter of it.
     bool FitFragmentLists();
-    RayTracingResourcesT &EnsureRayTracingResources(const mtl::Context &, uint32_t step, uint32_t lobes, bool glass, bool coat, bool diffuse_transmission, bool sheen);
+    // Sizes the ray queue to the completed frame's sampled pixel count, and returns whether the frame sampled more pixels than it held.
+    // The queue keeps its size until the count exceeds it or falls below a quarter of it.
+    bool FitRayQueue();
+    RayTracingResourcesT &EnsureRayTracingResources(const mtl::Context &, uint32_t step, uint32_t lobes, bool fast_gi, bool glass, bool coat, bool diffuse_transmission, bool sheen);
 
     // Null lazy targets fall back to scene color to keep bindings valid.
     SampledTexture Nearest(const mtl::Texture *) const;
