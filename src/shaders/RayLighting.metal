@@ -94,8 +94,8 @@ inline float4 ShadeGlassSurface(const thread Scene &scene, const thread PbrConte
     return PbrSurfaceColor<false>(scene, scene.View, ctx, cl, direct + (image.Diffuse + image.Glossy) * (1.0f - glass_fraction), image.Occlusion);
 }
 
-// Keep the material context local to one hit. Inlining the layer lighting into
-// the coverage walk produced intermittent HDR channel errors on blended surfaces.
+// The light one surface of a coverage walk sends back along the ray.
+// noinline, since the GPU compiler fails on `PbrRaySpecial` with transmission, alpha blending and no scene lights when this is inlined.
 __attribute__((noinline)) float3 ShadeCoverageLayer(const thread Scene &scene, const thread RayScene &rt, const thread DecodedSurface &surface, float3 direction, float footprint, float coverage, bool allow_feedback, uint pattern_word) {
     device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[surface.V.MaterialIndex];
     PbrContext ctx{scene, surface.V};

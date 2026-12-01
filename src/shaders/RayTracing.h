@@ -140,13 +140,14 @@ struct RayHitFilter {
     constant ViewportThemeUbo *Theme;
     constant WorkspaceLights *Workspace;
     RayGeometry Geometry;
-    // The ray passes through surfaces that transmit light.
-    bool SkipTransmission;
+    // Nonzero when the ray passes through surfaces that transmit light.
+    // It fills its word, since a payload byte that nothing wrote makes ray results differ between runs.
+    uint SkipTransmission;
     // The instance and primitive of a triangle the ray passes through, or invalid for none.
     uint2 Passed;
 };
 inline RayHitFilter MakeRayHitFilter(const thread Scene &scene, const thread RayGeometry &rt, bool skip_transmission = false) {
-    return {&scene.B, &scene.View, &scene.Theme, &scene.Workspace, rt, skip_transmission, uint2(InvalidOffset)};
+    return {&scene.B, &scene.View, &scene.Theme, &scene.Workspace, rt, uint(skip_transmission), uint2(InvalidOffset)};
 }
 // Whether a triangle a ray crosses is a surface the ray meets.
 // Metal calls it for every triangle the ray crosses, so a triangle it rejects hides no other triangle at the same distance.
