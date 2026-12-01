@@ -1,8 +1,7 @@
 #!/bin/bash
 
 # Synchronizes the committed render corpus with the published site during each push.
-# script/Render restores video changes within the GPU-noise tolerance before the hook inspects render/.
-# Remaining render changes are amended into HEAD and pushed recursively before the original push aborts.
+# Render changes are amended into HEAD and pushed recursively before the original push aborts.
 # Only image/video changes trigger a second render or publication through deploy_render_data.sh.
 # RENDER_PREPUSH_INNER is media or metadata for the recursive push.
 # Install after a fresh clone: cp script/git-hooks/pre-push-dispatch .git/hooks/pre-push
@@ -36,7 +35,7 @@ done
 [ "${outgoing}" -eq 1 ] || exit 0
 
 if [ "${RENDER_PREPUSH_INNER:-}" != metadata ]; then
-    COMPARE_VIDEOS=1 script/Render </dev/null || { echo "pre-push: script/Render failed, aborting push" >&2; exit 1; }
+    script/Render </dev/null || { echo "pre-push: script/Render failed, aborting push" >&2; exit 1; }
 fi
 
 if [ -n "$(git status --porcelain -- render/)" ]; then

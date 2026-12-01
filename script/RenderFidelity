@@ -2,7 +2,7 @@
 
 # Renders the corpus with additional application flags and compares it with the committed corpus.
 # Writes to a separate directory and leaves render/ unchanged.
-# Returns zero when every scene satisfies script/render_budgets.json.
+# Returns zero when every scene is pixel identical to the committed corpus.
 
 set -uo pipefail
 
@@ -12,7 +12,6 @@ cd "${ProjectRootDir}"
 
 Name="candidate"
 AppArgs=""
-Budgets="script/render_budgets.json"
 Render=1
 CompareArgs=()
 
@@ -20,15 +19,14 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help)
             cat <<'EOF'
-Usage: script/RenderFidelity [--name NAME] [--app-args "FLAGS"] [--budgets PATH] [--compare-only] [-- COMPARE ARGS]
+Usage: script/RenderFidelity [--name NAME] [--app-args "FLAGS"] [--compare-only] [-- COMPARE ARGS]
 
 Render the corpus into render_candidates/NAME with FLAGS handed to every render worker, then report
-per-scene pixel metrics against the committed corpus and gate them on the budgets file.
+per-scene pixel metrics against the committed corpus.
 
 Options:
   --name NAME         Candidate tree name under render_candidates/ (default: candidate)
   --app-args "FLAGS"  Extra MeshEditor flags for every render worker
-  --budgets PATH      Budgets file (default: script/render_budgets.json)
   --compare-only      Skip rendering and report on the existing candidate tree
   --                  Pass the remaining arguments to script/CompareRenders
 
@@ -45,11 +43,6 @@ EOF
         --app-args)
             [ $# -ge 2 ] || { echo "--app-args needs a flag string" >&2; exit 2; }
             AppArgs="$2"
-            shift 2
-            ;;
-        --budgets)
-            [ $# -ge 2 ] || { echo "--budgets needs a path" >&2; exit 2; }
-            Budgets="$2"
             shift 2
             ;;
         --compare-only)
@@ -83,4 +76,4 @@ fi
 [ -d "${OutDir}" ] || { echo "No candidate tree at ${OutDir}" >&2; exit 2; }
 
 echo
-"${ScriptDir}/CompareRenders" "${OutDir}" --budgets "${Budgets}" --json "${Report}" ${CompareArgs[@]+"${CompareArgs[@]}"}
+"${ScriptDir}/CompareRenders" "${OutDir}" --json "${Report}" ${CompareArgs[@]+"${CompareArgs[@]}"}

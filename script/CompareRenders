@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 
-"""Compare render trees against per-scene pixel budgets.
+"""Compare render trees pixel by pixel and report each scene's differences.
 
 Usage: script/CompareRenders <candidate-tree> [reference-tree]
 The default reference is the committed corpus at HEAD.
-Use script/render_budgets.json for limits; exit nonzero on exceeded budgets."""
+Exit nonzero when any scene's pixels differ or a file cannot be compared."""
 
 from __future__ import annotations
 
@@ -23,14 +23,13 @@ import numpy as np
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BUDGETS = ROOT / "script" / "render_budgets.json"
 CORPUS_DIR = "render"
 IMAGE_SUFFIXES = (".webp", ".png", ".jpg")
 VIDEO_SUFFIXES = (".mp4",)
 FFMPEG = "ffmpeg"
 
-# Budget keys are upper bounds listed in report-column order.
-BUDGET_KEYS = ("changedPixelPercent", "maxDelta", "p99Delta", "meanDelta")
+# The metrics a scene reports, in report-column order.
+METRIC_KEYS = ("changedPixelPercent", "maxDelta", "p99Delta", "meanDelta")
 
 
 def comparable(name: str) -> bool:
@@ -183,7 +182,7 @@ def frame_reader(path: Path, indices: list[int]) -> subprocess.Popen:
 
 
 def compare_videos(reference: Path, candidate: Path, name: str, sample: int) -> dict:
-    """Compare decoded frames under the one-LSB driver-noise budget."""
+    """Compare decoded frames."""
     a, b = video_info(reference), video_info(candidate)
     if a != b:
         raise RuntimeError(f"{name}: video geometry differs ({a[0]}x{a[1]}, {a[2]} frames vs {b[0]}x{b[1]}, {b[2]} frames)")
@@ -244,34 +243,17 @@ def compare_item(name: str, reference: Tree, candidate: Tree, sample: int, scrat
         return {"path": name, "kind": "failed", "error": str(error)}
 
 
-def load_budgets(path: Path) -> dict:
-    if not path.is_file():
-        raise SystemExit(f"No budgets file at {path}")
-    budgets = json.loads(path.read_text())
-    default = budgets.get("default")
-    if not isinstance(default, dict) or any(key not in default for key in BUDGET_KEYS):
-        raise SystemExit(f"{path}: 'default' must set every budget key: {', '.join(BUDGET_KEYS)}")
-    unknown = {key for entry in [default, *budgets.get("scenes", {}).values()] for key in entry} - set(BUDGET_KEYS) - {"note"}
-    if unknown:
-        raise SystemExit(f"{path}: unknown budget keys: {', '.join(sorted(unknown))}")
-    return budgets
-
-
-def scene_budget(budgets: dict, scene: str) -> dict:
-    return {**budgets["default"], **budgets.get("scenes", {}).get(scene, {})}
-
-
 def scene_of(name: str) -> str:
-    """Return the scene directory that shares one budget across material variants."""
+    """Return the scene directory, which holds every material variant of the scene."""
     parent = str(Path(name).parent)
     return "" if parent == "." else parent
 
 
 def worst_of(items: list[dict]) -> dict:
-    return {key: max((item[key] for item in items if key in item), default=0) for key in BUDGET_KEYS}
+    return {key: max((item[key] for item in items if key in item), default=0) for key in METRIC_KEYS}
 
 
-def build_report(args: argparse.Namespace, reference: Tree, candidate: Tree, budgets: dict, results: list[dict]) -> dict:
+def build_report(args: argparse.Namespace, reference: Tree, candidate: Tree, results: list[dict]) -> dict:
     missing = sorted(set(reference.names) - set(candidate.names))
     extra = sorted(set(candidate.names) - set(reference.names))
     by_scene: dict[str, list[dict]] = {}
@@ -285,30 +267,23 @@ def build_report(args: argparse.Namespace, reference: Tree, candidate: Tree, bud
     scenes = []
     for scene in sorted(by_scene):
         items = sorted(by_scene[scene], key=lambda item: item["path"])
-        budget = scene_budget(budgets, scene)
         worst = worst_of(items)
         errors = [item for item in items if "error" in item]
-        exceeded = sorted(key for key in BUDGET_KEYS if worst[key] > budget[key])
-        status = "failed" if errors else "violation" if exceeded else "ok"
-        scenes.append({
-            "scene": scene, "status": status, "budget": budget, "worst": worst,
-            "exceeded": exceeded, "items": items,
-        })
+        status = "failed" if errors else "changed" if worst["changedPixelPercent"] > 0 else "ok"
+        scenes.append({"scene": scene, "status": status, "worst": worst, "items": items})
 
     return {
         "schemaVersion": 1,
         "createdUtc": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
         "reference": reference.label,
         "candidate": candidate.label,
-        "budgetsPath": str(args.budgets),
         "videoFrameSample": args.video_frames,
         "summary": {
             "scenes": len(scenes),
             "items": len(results) + len(missing) + len(extra),
             "missing": len(missing),
             "extra": len(extra),
-            "changedScenes": sum(1 for scene in scenes if scene["worst"]["changedPixelPercent"] > 0),
-            "violatingScenes": sum(1 for scene in scenes if scene["status"] == "violation"),
+            "changedScenes": sum(1 for scene in scenes if scene["status"] == "changed"),
             "failedScenes": sum(1 for scene in scenes if scene["status"] == "failed"),
         },
         "scenes": scenes,
@@ -319,12 +294,12 @@ def print_report(report: dict, limit: int) -> None:
     summary = report["summary"]
     print(f"reference {report['reference']}")
     print(f"candidate {report['candidate']}")
-    order = {"failed": 0, "violation": 1, "ok": 2}
+    order = {"failed": 0, "changed": 1, "ok": 2}
     ranked = sorted(
         report["scenes"],
         key=lambda scene: (order[scene["status"]], -scene["worst"]["changedPixelPercent"], -scene["worst"]["maxDelta"]),
     )
-    interesting = [scene for scene in ranked if scene["status"] != "ok" or scene["worst"]["changedPixelPercent"] > 0]
+    interesting = [scene for scene in ranked if scene["status"] != "ok"]
     shown = interesting[:limit] if limit > 0 else interesting
     if shown:
         print(f"\n{'scene':70} {'changed%':>9} {'max':>5} {'p99':>5} {'mean':>7}  status")
@@ -340,18 +315,13 @@ def print_report(report: dict, limit: int) -> None:
         print("\nEvery scene is pixel identical.")
     print(
         f"\n{summary['scenes']} scenes, {summary['items']} files: {summary['changedScenes']} changed, "
-        f"{summary['violatingScenes']} over budget, {summary['failedScenes']} failed "
-        f"({summary['missing']} missing, {summary['extra']} extra)."
+        f"{summary['failedScenes']} failed ({summary['missing']} missing, {summary['extra']} extra)."
     )
     lines = []
     for scene in ranked:
         for item in scene["items"]:
             if "error" in item:
                 lines.append(f"  FAIL {item['path']}: {item['error']}")
-        if scene["status"] == "violation":
-            budget, worst = scene["budget"], scene["worst"]
-            over = ", ".join(f"{key} {worst[key]:g} > {budget[key]:g}" for key in scene["exceeded"])
-            lines.append(f"  OVER {scene['scene']}: {over}")
     shown_lines = lines[:limit] if limit > 0 else lines
     for line in shown_lines:
         print(line)
@@ -364,14 +334,12 @@ def main() -> int:
     parser.add_argument("candidate", type=Path, help="render tree to judge")
     parser.add_argument("reference", type=Path, nargs="?", help="render tree to judge against (default: the committed corpus)")
     parser.add_argument("--ref", default="HEAD", help="git ref holding the default reference corpus")
-    parser.add_argument("--budgets", type=Path, default=DEFAULT_BUDGETS)
     parser.add_argument("--json", type=Path, help="write the full report here")
     parser.add_argument("--video-frames", type=int, default=16, help="frames sampled per video, 0 for every frame")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4))
     parser.add_argument("--limit", type=int, default=40, help="table rows printed, 0 for all")
     args = parser.parse_args()
 
-    budgets = load_budgets(args.budgets)
     if not args.candidate.is_dir():
         raise SystemExit(f"No such candidate tree: {args.candidate}")
     candidate = DirTree(args.candidate.resolve())
@@ -393,14 +361,14 @@ def main() -> int:
             leftover.unlink()
         scratch.rmdir()
 
-    report = build_report(args, reference, candidate, budgets, results)
+    report = build_report(args, reference, candidate, results)
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(report, indent=2) + "\n")
     print_report(report, args.limit)
     if args.json:
         print(f"\n{args.json}")
-    return 1 if report["summary"]["violatingScenes"] or report["summary"]["failedScenes"] else 0
+    return 1 if report["summary"]["changedScenes"] or report["summary"]["failedScenes"] else 0
 
 
 if __name__ == "__main__":

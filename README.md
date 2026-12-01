@@ -258,8 +258,7 @@ Regenerate the corpus with `script/Render`.
 It requires the glTF submodules, and `ffmpeg` on `PATH` for videos.
 The output is deterministic, so after a regeneration `git status` shows only the scenes whose rendering changed.
 
-For a change that permits bounded pixel differences, `script/RenderFidelity --app-args "FLAGS"` renders a candidate corpus with `FLAGS` and exits nonzero when a scene exceeds its budget in [`script/render_budgets.json`](script/render_budgets.json).
-The default budget requires exact pixels, and each per-scene exception records its measurement and reason.
+`script/RenderFidelity --app-args "FLAGS"` renders a candidate corpus with `FLAGS` and reports each scene's pixel differences from the committed corpus.
 
 See [Render and audio comparisons](https://karlhiner.com/MeshEditor/manual/advanced/corpus/) in the manual for the corpus contents, overlay captures, and comparison tools.
 
