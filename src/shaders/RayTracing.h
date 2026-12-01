@@ -4,8 +4,14 @@
 #include "VisibilityDecode.metal"
 #include "gpu/RayTracingRecord.h"
 #include "gpu/Hash.h"
+#include "gpu/PbrFeature.h"
 #include <metal_raytracing>
 using namespace raytracing;
+
+constant bool TexturesConstant [[function_constant(uint(PbrFeature::Textures))]];
+constant bool UvSetsConstant [[function_constant(uint(PbrFeature::UvSets))]];
+// The texture coordinate sets a shaded surface reads: 0, 1 or 4 by the Textures and UvSets features, and 4 in a pipeline that sets no features.
+constant uint ShadedUvSets = !is_function_constant_defined(TexturesConstant) ? 4u : !TexturesConstant ? 0u : UvSetsConstant ? 4u : 1u;
 
 // Entry 0 of the intersection functions is `RayHitAccepted`.
 using RayIntersections = intersection_function_table<triangle_data, instancing>;
@@ -68,7 +74,7 @@ __attribute__((noinline)) DecodedSurface DecodeRaySurface(const thread Scene &sc
     const thread DrawData &draw = hit.Draw;
     const auto varyings = [&](uint i) {
         const uint corner = TriangleCornerHandle(scene.B, draw.TriangleSlot, draw.Connectivity, hit.Triangle, i);
-        return TransformVertex(scene, draw, corner, corner, scene.CornerVertex(draw, corner));
+        return TransformVertex(scene, draw, corner, corner, scene.CornerVertex(draw, corner), true, true, false, float3(0.0f), ShadedUvSets);
     };
     // Each corner is initialized by a constant index, since filling the array in a loop is slower and makes ray results differ between runs.
     const MeshVaryings corners[3] = {varyings(0u), varyings(1u), varyings(2u)};
@@ -88,16 +94,18 @@ __attribute__((noinline)) DecodedSurface DecodeRaySurface(const thread Scene &sc
     result.PositionDy = corners[2].WorldPosition - corners[0].WorldPosition;
     result.GeometricNormal = RayGeometricNormal(scene, draw, result.PositionDx, result.PositionDy);
     const PerspectiveWeights uv_weights{weights, float3(-1, 1, 0), float3(-1, 0, 1)};
-    DecodeUv(result.V.TexCoord0, result.UvDx[0], result.UvDy[0], uv_weights, corners[0].TexCoord0, corners[1].TexCoord0, corners[2].TexCoord0);
-    DecodeUv(result.V.TexCoord1, result.UvDx[1], result.UvDy[1], uv_weights, corners[0].TexCoord1, corners[1].TexCoord1, corners[2].TexCoord1);
-    DecodeUv(result.V.TexCoord2, result.UvDx[2], result.UvDy[2], uv_weights, corners[0].TexCoord2, corners[1].TexCoord2, corners[2].TexCoord2);
-    DecodeUv(result.V.TexCoord3, result.UvDx[3], result.UvDy[3], uv_weights, corners[0].TexCoord3, corners[1].TexCoord3, corners[2].TexCoord3);
+    if (ShadedUvSets > 0u) DecodeUv(result.V.TexCoord0, result.UvDx[0], result.UvDy[0], uv_weights, corners[0].TexCoord0, corners[1].TexCoord0, corners[2].TexCoord0);
+    if (ShadedUvSets > 1u) DecodeUv(result.V.TexCoord1, result.UvDx[1], result.UvDy[1], uv_weights, corners[0].TexCoord1, corners[1].TexCoord1, corners[2].TexCoord1);
+    if (ShadedUvSets > 2u) DecodeUv(result.V.TexCoord2, result.UvDx[2], result.UvDy[2], uv_weights, corners[0].TexCoord2, corners[1].TexCoord2, corners[2].TexCoord2);
+    if (ShadedUvSets > 3u) DecodeUv(result.V.TexCoord3, result.UvDx[3], result.UvDy[3], uv_weights, corners[0].TexCoord3, corners[1].TexCoord3, corners[2].TexCoord3);
     return result;
 }
 inline float2 RayUv(const thread MeshVaryings &v, uint set) {
-    if (set == 1u) return v.TexCoord1;
-    if (set == 2u) return v.TexCoord2;
-    if (set == 3u) return v.TexCoord3;
+    if (ShadedUvSets > 1u) {
+        if (set == 1u) return v.TexCoord1;
+        if (set == 2u) return v.TexCoord2;
+        if (set == 3u) return v.TexCoord3;
+    }
     return v.TexCoord0;
 }
 inline float4 RaySurfaceTexel(const thread Scene &scene, const thread DecodedSurface &surface, TextureInfo tex) {

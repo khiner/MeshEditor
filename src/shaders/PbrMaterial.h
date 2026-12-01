@@ -102,7 +102,7 @@ struct PbrContext {
         GeometricNormal = decoded.GeometricNormal;
         PositionDx = decoded.PositionDx;
         PositionDy = decoded.PositionDy;
-        for (uint set = 0; set < 4; ++set) {
+        for (uint set = 0; set < ShadedUvSets; ++set) {
             UvDx[set] = decoded.UvDx[set];
             UvDy[set] = decoded.UvDy[set];
         }
@@ -113,10 +113,12 @@ struct PbrContext {
     float2 GetUv(TextureInfo tex) const {
         return ApplyUvTransform(RayUv(In, tex.TexCoord), float2(tex.UvOffset), float2(tex.UvScale), tex.UvRotation);
     }
+    // The index of the texture's coordinate set among the sets the surface point holds.
+    uint UvSet(TextureInfo tex) const { return ShadedUvSets > 1u ? min(tex.TexCoord, 3u) : 0u; }
     float4 SampleTexture(TextureInfo tex) const {
         const float2 uv = GetUv(tex);
         if (!ExplicitGradients) return S.SampleTex(tex.Slot, uv);
-        const uint set = min(tex.TexCoord, 3u);
+        const uint set = UvSet(tex);
         const float2 scale = float2(tex.UvScale);
         const float footprint = Secondary ? Footprint : 1.0f;
         return S.SampleTexGrad(tex.Slot, uv, TransformUvGradient(UvDx[set] * footprint, scale, tex.UvRotation), TransformUvGradient(UvDy[set] * footprint, scale, tex.UvRotation));
@@ -184,8 +186,8 @@ struct PbrContext {
             b = normalize(cross(ng, t) * In.WorldTangent.w);
         } else {
             float3 pos_dx = PositionDx, pos_dy = PositionDy;
-            float2 uv_dx = UvDx[min(material.NormalTexture.TexCoord, 3u)];
-            float2 uv_dy = UvDy[min(material.NormalTexture.TexCoord, 3u)];
+            float2 uv_dx = UvDx[UvSet(material.NormalTexture)];
+            float2 uv_dy = UvDy[UvSet(material.NormalTexture)];
             if constexpr (Raster) {
                 pos_dx = dfdx(In.WorldPosition);
                 pos_dy = dfdy(In.WorldPosition);

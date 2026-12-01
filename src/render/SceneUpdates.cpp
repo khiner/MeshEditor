@@ -130,6 +130,21 @@ bool RefreshMaterialLodAttributes(state::Registry &r) {
     return true;
 }
 
+PbrFeatureMask TextureCoordinateFeatures(const state::Registry &r) {
+    constexpr uint32_t LaterSets = MeshAttributeBit_TexCoord1 | MeshAttributeBit_TexCoord2 | MeshAttributeBit_TexCoord3;
+    // A computed normal or anisotropy takes its tangent frame from the surface's tangent, or from the coordinates its normal texture would read.
+    constexpr uint32_t FrameInputs = (1u << uint32_t(PbrInput::Normal)) | (1u << uint32_t(PbrInput::ClearcoatNormal)) | (1u << uint32_t(PbrInput::AnisotropyStrength)) | (1u << uint32_t(PbrInput::AnisotropyRotation));
+    const auto debug = r.Resources.get<const GpuSceneState>().Displays.DebugChannels;
+    const auto patterns = PatternRecords(r.Resources.get<const MaterialPatterns>());
+    const auto materials = GetMaterials(r);
+    uint32_t attributes = 0u;
+    for (uint32_t i = 0; i < materials.size() && !(attributes & LaterSets); ++i) {
+        attributes |= MaterialAttributes(r, i, debug, true);
+        if (i < patterns.size() && (patterns[i].Inputs & FrameInputs)) attributes |= uint32_t(MeshAttributeBit_TexCoord0) << std::min(materials[i].NormalTexture.TexCoord, 3u);
+    }
+    return (attributes & (MeshAttributeBit_TexCoord0 | LaterSets) ? FeatureBit(PbrFeature::Textures) : 0u) | (attributes & LaterSets ? FeatureBit(PbrFeature::UvSets) : 0u);
+}
+
 void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, std::span<const state::Entity> mesh_entities) {
     auto &meshes = r.Resources.get<MeshStore>();
     auto &render = meshes.Render();

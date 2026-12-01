@@ -48,10 +48,11 @@ inline float3 CornerNormal(
 }
 
 // `vertex_id` and `vertex_index` hold a face draw's corner and another draw's vertex, and `idx` holds the vertex.
+// `uv_sets` is the number of texture coordinate sets it reads, and it reads the tangent with any.
 inline MeshVaryings TransformVertex(
     const thread Scene &scene, DrawData draw, uint vertex_id, uint vertex_index, uint idx,
     bool face_attributes = true, bool shading_normal = true,
-    bool coarse = false, float3 coarse_normal = float3(0.0f)
+    bool coarse = false, float3 coarse_normal = float3(0.0f), uint uv_sets = 4u
 ) {
     const uint model_slot = scene.View.ModelSlotOverride != InvalidSlot ? scene.View.ModelSlotOverride : draw.ModelSlot;
     const Transform world = scene.Models(model_slot)[draw.FirstInstance];
@@ -109,7 +110,7 @@ inline MeshVaryings TransformVertex(
     }
     float4 world_tangent = float4(0, 0, 0, 1);
     {
-        const float4 vertex_tangent = draw.CornerTangent.Slot != InvalidSlot ?
+        const float4 vertex_tangent = uv_sets != 0u && draw.CornerTangent.Slot != InvalidSlot ?
             scene.CornerTangent(draw.CornerTangent, attribute_handle) :
             float4(0, 0, 0, 1);
         float3 tangent = vertex_tangent.xyz;
@@ -129,10 +130,10 @@ inline MeshVaryings TransformVertex(
         .WorldPosition = world_pos,
         .Color = color,
         .FaceOverlayFlags = face_overlay_flags,
-        .TexCoord0 = draw.CornerUvs[0].Slot != InvalidSlot ? scene.CornerUv(draw.CornerUvs[0], attribute_handle) : float2(0),
-        .TexCoord1 = draw.CornerUvs[1].Slot != InvalidSlot ? scene.CornerUv(draw.CornerUvs[1], attribute_handle) : float2(0),
-        .TexCoord2 = draw.CornerUvs[2].Slot != InvalidSlot ? scene.CornerUv(draw.CornerUvs[2], attribute_handle) : float2(0),
-        .TexCoord3 = draw.CornerUvs[3].Slot != InvalidSlot ? scene.CornerUv(draw.CornerUvs[3], attribute_handle) : float2(0),
+        .TexCoord0 = uv_sets > 0u && draw.CornerUvs[0].Slot != InvalidSlot ? scene.CornerUv(draw.CornerUvs[0], attribute_handle) : float2(0),
+        .TexCoord1 = uv_sets > 1u && draw.CornerUvs[1].Slot != InvalidSlot ? scene.CornerUv(draw.CornerUvs[1], attribute_handle) : float2(0),
+        .TexCoord2 = uv_sets > 2u && draw.CornerUvs[2].Slot != InvalidSlot ? scene.CornerUv(draw.CornerUvs[2], attribute_handle) : float2(0),
+        .TexCoord3 = uv_sets > 3u && draw.CornerUvs[3].Slot != InvalidSlot ? scene.CornerUv(draw.CornerUvs[3], attribute_handle) : float2(0),
         .MaterialIndex = material_index,
         .VertexColor = draw.CornerColor.Slot != InvalidSlot ?
             scene.CornerColor(draw.CornerColor, attribute_handle) :

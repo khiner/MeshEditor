@@ -124,7 +124,7 @@ kernel void RayReconstruct(
                 if (reuse.Sample(i, direction)) reuse.Accumulate(reuse.Radiance, eevee_glass::pdf(cl, pc.Lobe, direction));
             }
         } else {
-            const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility);
+            const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
             PbrContext ctx{scene, decoded.V};
             ctx.SetSurface(decoded, PixelPatternWord(view, decoded.Topology, pixel));
             ctx.RayTracing = true;

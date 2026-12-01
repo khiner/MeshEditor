@@ -9,6 +9,9 @@ enum class PbrFeature : uint32_t {
     // A material in view computes inputs, which the points it shades read from the pattern words.
     // A hit kernel with PatternResume shades the samples whose first surface the hit driver evaluated.
     Patterns, PatternResume,
+    // A material samples a texture, and one samples a texture coordinate set other than the first.
+    // A surface decode reads only those sets.
+    Textures, UvSets,
     // These two select pipelines on the CPU.
     BoundedAreaShadows, RayTracing,
 };

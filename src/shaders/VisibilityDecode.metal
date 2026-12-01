@@ -240,9 +240,10 @@ inline VisibilityMetadata DecodeVisibilityMetadata(
 }
 
 // `attributes` adds the interpolated colors, UVs, and tangents that lit shading reads.
+// `uv_sets` is the number of texture coordinate sets among them, and the tangent comes with any.
 inline DecodedSurface DecodeVisibilityResolved(
     const thread Scene &scene, const thread ResolvedVisibility &resolved,
-    float2 pixel, bool attributes = true
+    float2 pixel, bool attributes = true, uint uv_sets = 4u
 ) {
     DecodedSurface result{};
     if (!resolved.Valid) return result;
@@ -305,7 +306,7 @@ inline DecodedSurface DecodeVisibilityResolved(
     const auto varyings = [&](uint corner) {
         return TransformVertex(
             scene, draw, triangle_corners.CornerIds[corner], triangle_corners.CornerIds[corner], triangle_corners.VertexIds[corner],
-            false, !flat_face, coarse, triangle_corners.CoarseNormal
+            false, !flat_face, coarse, triangle_corners.CoarseNormal, attributes ? uv_sets : 0u
         );
     };
     corners[0] = varyings(0u);
@@ -324,18 +325,18 @@ inline DecodedSurface DecodeVisibilityResolved(
     if (attributes) {
         result.V.VertexColor = draw.CornerColor.Slot != InvalidSlot ?
             PerspectiveValue(weights.Value, corners[0].VertexColor, corners[1].VertexColor, corners[2].VertexColor) : float4(1.0f);
-        result.V.WorldTangent = draw.CornerTangent.Slot != InvalidSlot ?
+        result.V.WorldTangent = uv_sets != 0u && draw.CornerTangent.Slot != InvalidSlot ?
             PerspectiveValue(weights.Value, corners[0].WorldTangent, corners[1].WorldTangent, corners[2].WorldTangent) : float4(0, 0, 0, 1);
-        if (draw.CornerUvs[0].Slot != InvalidSlot) {
+        if (uv_sets > 0u && draw.CornerUvs[0].Slot != InvalidSlot) {
             DecodeUv(result.V.TexCoord0, result.UvDx[0], result.UvDy[0], weights, corners[0].TexCoord0, corners[1].TexCoord0, corners[2].TexCoord0);
         }
-        if (draw.CornerUvs[1].Slot != InvalidSlot) {
+        if (uv_sets > 1u && draw.CornerUvs[1].Slot != InvalidSlot) {
             DecodeUv(result.V.TexCoord1, result.UvDx[1], result.UvDy[1], weights, corners[0].TexCoord1, corners[1].TexCoord1, corners[2].TexCoord1);
         }
-        if (draw.CornerUvs[2].Slot != InvalidSlot) {
+        if (uv_sets > 2u && draw.CornerUvs[2].Slot != InvalidSlot) {
             DecodeUv(result.V.TexCoord2, result.UvDx[2], result.UvDy[2], weights, corners[0].TexCoord2, corners[1].TexCoord2, corners[2].TexCoord2);
         }
-        if (draw.CornerUvs[3].Slot != InvalidSlot) {
+        if (uv_sets > 3u && draw.CornerUvs[3].Slot != InvalidSlot) {
             DecodeUv(result.V.TexCoord3, result.UvDx[3], result.UvDy[3], weights, corners[0].TexCoord3, corners[1].TexCoord3, corners[2].TexCoord3);
         }
     }
@@ -363,12 +364,12 @@ inline DecodedSurface DecodeVisibilityId(
     constant ViewportThemeUbo &theme,
     constant WorkspaceLights &workspace,
     VisibilityShadingPushConstants pc,
-    bool attributes = true
+    bool attributes = true, uint uv_sets = 4u
 ) {
     if (id == VisibilityBackground) return {};
     const Scene scene{bindless, view, theme, workspace};
     const ResolvedVisibility resolved = ResolveVisibilityId(id, bindless, view, theme, workspace, pc);
-    return DecodeVisibilityResolved(scene, resolved, pixel, attributes);
+    return DecodeVisibilityResolved(scene, resolved, pixel, attributes, uv_sets);
 }
 
 inline DecodedSurface DecodeVisibility(
@@ -377,9 +378,9 @@ inline DecodedSurface DecodeVisibility(
     constant SceneViewUBO &view,
     constant ViewportThemeUbo &theme,
     constant WorkspaceLights &workspace,
-    VisibilityShadingPushConstants pc
+    VisibilityShadingPushConstants pc, uint uv_sets = 4u
 ) {
     return DecodeVisibilityId(
-        visibility.read(uint2(pixel)).r, pixel, bindless, view, theme, workspace, pc
+        visibility.read(uint2(pixel)).r, pixel, bindless, view, theme, workspace, pc, true, uv_sets
     );
 }

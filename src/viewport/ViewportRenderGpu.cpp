@@ -2419,7 +2419,7 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     const bool many_shadow_samples = display.RayTracing.ShadowSamples > 1;
     const bool is_edit_mode = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
     const bool show_rendered = !WorkbenchShading(display.ViewportShading);
-    FrameShading shading{.Display = display, .Features = r.Resources.get<const GpuSceneState>().MeshPbrFeatures & MeshMaterialFeatures};
+    FrameShading shading{.Display = display, .Features = (r.Resources.get<const GpuSceneState>().MeshPbrFeatures & MeshMaterialFeatures) | TextureCoordinateFeatures(r)};
     auto &features = shading.Features;
     auto &usage = shading.Usage;
     if (lighting.UseSceneLights) features |= PbrFeature::SceneLights;

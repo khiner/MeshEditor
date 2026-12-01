@@ -60,7 +60,7 @@ fragment float4 PbrVisibilityFragment(
     constant VisibilityShadingPushConstants &pc [[buffer(BufferIndex_PushConstants)]],
     texture2d_array<float> light_lut [[texture(15)]]
 ) {
-    DecodedSurface decoded = DecodeVisibility(quad.Position.xy, visibility, bindless, view, theme, workspace, pc);
+    DecodedSurface decoded = DecodeVisibility(quad.Position.xy, visibility, bindless, view, theme, workspace, pc, ShadedUvSets);
     if (!decoded.Valid) discard_fragment();
     const Scene scene{bindless, view, theme, workspace};
     PbrContext ctx{scene, decoded.V};

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/PbrFeature.h"
 #include "selection/Selection.h"
 struct GpuBuffers;
 namespace mtl {
@@ -25,6 +26,8 @@ void BuildMeshlets(state::Registry &, mtl::ComputeChain &, std::span<const state
 uint32_t MaterialAttributes(const state::Registry &, uint32_t material, uint32_t debug_channels, bool authored_tangents);
 // Recomputes each material's required LOD attributes and returns whether any differ from the attributes the primitives contain.
 bool RefreshMaterialLodAttributes(state::Registry &);
+// Textures when a material reads a texture coordinate set, and UvSets when one reads a set other than the first.
+PbrFeatureMask TextureCoordinateFeatures(const state::Registry &);
 // Refreshes primitive dependencies and records the refit of coarse groups those changes invalidate.
 void RefreshClusterLodAttributes(state::Registry &, mtl::ComputeChain &, std::span<const state::Entity>);
 // Builds the cluster hierarchy for each face mesh that lacks one and that an unpinned instance draws, and returns whether any mesh took one.
