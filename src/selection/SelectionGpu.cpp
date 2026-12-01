@@ -142,8 +142,8 @@ ElementSelectQuery MakeElementQuery(
 constexpr uint32_t EmptyElementPick{~uint32_t{0}};
 
 void ResetElementPick(GpuBuffers &buffers) {
-    buffers.ElementPickKey.GetMutableSpan<uint32_t>()[0] = EmptyElementPick;
-    buffers.ElementPickId.GetMutableSpan<uint32_t>()[0] = EmptyElementPick;
+    buffers.ElementPickKey.SetCount<uint32_t>(1u)[0] = EmptyElementPick;
+    buffers.ElementPickId.SetCount<uint32_t>(1u)[0] = EmptyElementPick;
 }
 
 std::optional<uint32_t> ReadNearestPickedElement(const GpuBuffers &buffers, uint32_t max_element_id) {

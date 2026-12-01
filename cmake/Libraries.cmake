@@ -16,8 +16,9 @@ target_include_directories(mesheditor_serialization SYSTEM INTERFACE "${CMAKE_SO
 target_compile_definitions(mesheditor_serialization INTERFACE ZPP_BITS_AUTODETECT_MEMBERS_MODE=1)
 
 function(mesheditor_compile_policy target)
+    # metal-cpp releases an empty NS::SharedPtr through a null pointer, and without -fno-delete-null-pointer-checks the compiler drops code beside one.
     target_compile_options(${target} PRIVATE
-        -Wall -Wextra -Wno-missing-field-initializers -Wno-missing-designated-field-initializers -Wno-elaborated-enum-base -fno-rtti -O2)
+        -Wall -Wextra -Wno-missing-field-initializers -Wno-missing-designated-field-initializers -Wno-elaborated-enum-base -fno-rtti -fno-delete-null-pointer-checks -O2)
     set_target_properties(${target} PROPERTIES CXX_STANDARD 26 OBJCXX_STANDARD 26)
     target_link_libraries(${target} PUBLIC mesheditor_headers)
 endfunction()

@@ -89,8 +89,7 @@ NS::SharedPtr<MTL4::FunctionDescriptor> MakeFunctionDescriptor(LibraryCache &cac
     auto function = NS::TransferPtr(MTL4::LibraryFunctionDescriptor::alloc()->init());
     function->setName(Str(ref.Name).get());
     function->setLibrary(library);
-    if (ref.Constants.empty()) return function;
-
+    // A function whose library declares function constants builds a pipeline only once specialized, with or without values.
     const auto values = MakeConstantValues(ref);
     auto specialized = NS::TransferPtr(MTL4::SpecializedFunctionDescriptor::alloc()->init());
     specialized->setFunctionDescriptor(function.get());
