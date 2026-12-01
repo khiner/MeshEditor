@@ -111,6 +111,7 @@ inline float2 RayUv(const thread MeshVaryings &v, uint set) {
     return v.TexCoord0;
 }
 inline float4 RaySurfaceTexel(const thread Scene &scene, const thread DecodedSurface &surface, TextureInfo tex) {
+    if (ShadedUvSets == 0u) return float4(1.0f);
     const float2 uv = ApplyUvTransform(RayUv(surface.V, tex.TexCoord), float2(tex.UvOffset), float2(tex.UvScale), tex.UvRotation);
     return scene.SampleTexLod(tex.Slot, uv, 0.0f);
 }

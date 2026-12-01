@@ -116,6 +116,8 @@ struct PbrContext {
     // The index of the texture's coordinate set among the sets the surface point holds.
     uint UvSet(TextureInfo tex) const { return ShadedUvSets > 1u ? min(tex.TexCoord, 3u) : 0u; }
     float4 SampleTexture(TextureInfo tex) const {
+        // A variant without the Textures feature compiles no texture sampling.
+        if (ShadedUvSets == 0u) return float4(1.0f);
         const float2 uv = GetUv(tex);
         if (!ExplicitGradients) return S.SampleTex(tex.Slot, uv);
         const uint set = UvSet(tex);

@@ -47,7 +47,8 @@ inline bool RayFeedbackProjection(float4x4 projection, float3 position, int2 ext
     return true;
 }
 // EEVEE's previous combined-radiance feedback with validation of the Metal geometry hit.
-inline bool RayFeedback(texture2d<float, access::read> radiance, texture2d<float, access::read> geometry, texture2d<float, access::read> normals, texture2d<uint, access::read> materials, device const RayMotionTransform *motion, float4x4 projection, float4x4 inverse, bool apply_motion, float3 position, float3 normal, uint slot, uint material, thread float3 &light) {
+// noinline, since inlined into `ShadeCoverageLayer` the GPU compiler corrupts that function's ray direction and instance slot in a variant without scene lights or textures.
+__attribute__((noinline)) bool RayFeedback(texture2d<float, access::read> radiance, texture2d<float, access::read> geometry, texture2d<float, access::read> normals, texture2d<uint, access::read> materials, device const RayMotionTransform *motion, float4x4 projection, float4x4 inverse, bool apply_motion, float3 position, float3 normal, uint slot, uint material, thread float3 &light) {
     if (!RayPreviousSurface(motion, slot, apply_motion, position, normal)) return false;
     const int2 extent(radiance.get_width(), radiance.get_height());
     int2 base;
