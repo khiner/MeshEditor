@@ -18,4 +18,4 @@ struct Thickness {
         return {-N, L * (value() / cosine)};
     }
 };
-}
+} // namespace eevee_microfacet

@@ -2,7 +2,8 @@
 
 #include "gpu/TextureInfo.h"
 
-enum class ThicknessShape : uint32_t { Sphere, Slab };
+enum class ThicknessShape : uint32_t { Sphere,
+                                       Slab };
 
 struct Volume {
     float ThicknessFactor DEFAULT(0);

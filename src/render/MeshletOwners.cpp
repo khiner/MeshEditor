@@ -40,12 +40,13 @@ void RecordMeshletOwners(state::Registry &r, mtl::ComputeChain &chain, std::span
     const auto &render = r.Resources.get<const MeshStore>().Render();
     // Every job reads the same cluster buffers and marks the chain's error word, with a tile per cluster.
     const auto bound = jobs | std::views::transform([&](MeshletOwnersJob job) {
-        job.Meshlets = render.Meshlets.Slots();
-        job.MeshletSlot = render.Meshlets.Buffer.Slot;
-        job.TriangleIdsSlot = render.MeshletTriangleIds.Buffer.Slot;
-        job.ErrorSlot = chain.Scratch.Buffer.Slot;
-        return job;
-    }) | std::ranges::to<std::vector>();
+                           job.Meshlets = render.Meshlets.Slots();
+                           job.MeshletSlot = render.Meshlets.Buffer.Slot;
+                           job.TriangleIdsSlot = render.MeshletTriangleIds.Buffer.Slot;
+                           job.ErrorSlot = chain.Scratch.Buffer.Slot;
+                           return job;
+                       }) |
+        std::ranges::to<std::vector>();
     mtl::GatherPass(chain, GetMeshPipelines(r)[MeshPass::MeshletOwners], std::span{bound}, jobs | std::views::transform(&MeshletOwnersJob::Count) | std::ranges::to<std::vector>(), 64u);
 }
 

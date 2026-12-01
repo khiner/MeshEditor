@@ -244,7 +244,8 @@ std::vector<std::optional<uint32_t>> Combine(state::Registry &r, std::span<const
             }
             continue;
         }
-        const auto fill = operation == BooleanOperation::Union ? RegionFill::Union : operation == BooleanOperation::Difference ? RegionFill::Difference : RegionFill::Intersection;
+        const auto fill = operation == BooleanOperation::Union ? RegionFill::Union : operation == BooleanOperation::Difference ? RegionFill::Difference :
+                                                                                                                                 RegionFill::Intersection;
         regions.push_back({*plane, {RegionOperand{.Record = first}, RegionOperand{.Record = second, .Translation = offset}}, fill});
         regioned.push_back(i);
     }
@@ -488,13 +489,14 @@ std::vector<std::optional<uint32_t>> MinkowskiRecords(state::Registry &r, std::s
     }
     // An operand's words are those of its hull records, each at most a record of its set's points triangulated.
     const auto words = sums | std::views::transform([&](const HullSums &sum) {
-        uint64_t total = 0u;
-        for (size_t s = 1u; s < sum.FirstPoint.size(); ++s) {
-            const auto points = sum.FirstPoint[s] - sum.FirstPoint[s - 1u];
-            total += meshes.RecordWords({points, 6u * points, 2u * points});
-        }
-        return uint32_t(std::min<uint64_t>(total, UINT32_MAX));
-    }) | std::ranges::to<std::vector>();
+                           uint64_t total = 0u;
+                           for (size_t s = 1u; s < sum.FirstPoint.size(); ++s) {
+                               const auto points = sum.FirstPoint[s] - sum.FirstPoint[s - 1u];
+                               total += meshes.RecordWords({points, 6u * points, 2u * points});
+                           }
+                           return uint32_t(std::min<uint64_t>(total, UINT32_MAX));
+                       }) |
+        std::ranges::to<std::vector>();
     // The operands sweep and fold in chunks whose hull records stay within the budget, in order.
     for (uint32_t f = 0u; const auto chunk : ChunkByScratch(uint32_t(sums.size()), ScratchWordBudget, [&](uint32_t i) { return words[i]; }).Chunks) {
         const auto hulls = HullRecords(r, std::span{sums}.subspan(chunk.Offset, chunk.Count));

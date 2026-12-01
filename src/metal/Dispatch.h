@@ -99,12 +99,12 @@ struct ComputeChain {
     template<typename T> void Gather(const void *kind, std::vector<T> values, uint64_t words, std::type_identity_t<std::function<void(std::vector<T>)>> record) {
         if (!OpenLane) return record(std::move(values));
         LaneSteps[*OpenLane].push_back({.Kind = kind, .Values = std::make_shared<std::vector<T>>(std::move(values)), .Gathered = [record = std::move(record)](std::span<const std::shared_ptr<void>> lanes) {
-            std::vector<T> gathered;
-            for (const auto &values : lanes) {
-                for (auto &value : *std::static_pointer_cast<std::vector<T>>(values)) gathered.push_back(std::move(value));
-            }
-            record(std::move(gathered));
-        }});
+                                            std::vector<T> gathered;
+                                            for (const auto &values : lanes) {
+                                                for (auto &value : *std::static_pointer_cast<std::vector<T>>(values)) gathered.push_back(std::move(value));
+                                            }
+                                            record(std::move(gathered));
+                                        }});
         Gathered += words;
     }
     // The scratch words the pending lanes' gathered values allocate when they record.

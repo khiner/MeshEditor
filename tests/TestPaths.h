@@ -1,7 +1,7 @@
 #pragma once
 
-#include <filesystem>
 #include <atomic>
+#include <filesystem>
 #include <unistd.h>
 
 inline std::filesystem::path ShadersDir(const char *argv0) {

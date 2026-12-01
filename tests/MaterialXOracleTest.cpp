@@ -304,9 +304,11 @@ std::string Load(const ref::Syntax &syntax, ref::TypeDesc type, uint32_t offset)
 std::string Write(ref::TypeDesc type, const std::string &value, uint32_t first) {
     std::string code = std::format("{{ const auto oracle_value = {};\n", value);
     const auto size = uint32_t(type.getSize());
-    const auto columns = size == 9u ? 3u : size == 16u ? 4u : 1u;
+    const auto columns = size == 9u ? 3u : size == 16u ? 4u :
+                                                         1u;
     for (uint32_t w = 0; w < size; ++w) {
-        const auto component = size == 1u ? std::string{"oracle_value"} : columns > 1u ? std::format("oracle_value[{}][{}]", w / columns, w % columns) : std::format("oracle_value[{}]", w);
+        const auto component = size == 1u ? std::string{"oracle_value"} : columns > 1u ? std::format("oracle_value[{}][{}]", w / columns, w % columns) :
+                                                                                         std::format("oracle_value[{}]", w);
         code += type.getBaseType() == ref::TypeDesc::BASETYPE_BOOLEAN ? std::format("oracle_out[{}] = uint({});\n", first + w, component) : std::format("oracle_out[{}] = as_type<uint>({});\n", first + w, component);
     }
     return code + "}\n";
@@ -621,7 +623,8 @@ const boost::ut::suite MaterialXOracle = [] {
             }
             auto &sampler = image_samplers[modes];
             if (!sampler) {
-                const auto address = [](std::string_view mode) { return mode == "periodic" ? MTL::SamplerAddressModeRepeat : mode == "mirror" ? MTL::SamplerAddressModeMirrorRepeat : MTL::SamplerAddressModeClampToEdge; };
+                const auto address = [](std::string_view mode) { return mode == "periodic" ? MTL::SamplerAddressModeRepeat : mode == "mirror" ? MTL::SamplerAddressModeMirrorRepeat :
+                                                                                                                                                MTL::SamplerAddressModeClampToEdge; };
                 const auto filter = modes[2] == "closest" ? MTL::SamplerMinMagFilterNearest : MTL::SamplerMinMagFilterLinear;
                 sampler = mtl::CreateSampler(f.Context, {.MinFilter = filter, .MagFilter = filter, .MipFilter = modes[2] == "closest" ? MTL::SamplerMipFilterNearest : MTL::SamplerMipFilterLinear, .AddressS = address(modes[0]), .AddressT = address(modes[1])});
             }

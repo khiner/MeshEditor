@@ -12,8 +12,7 @@ inline bool LightSphereInTile(float3 center, float radius, float4x4 projection, 
     const float2 low = (float2(tile * LightTileSize) - margin) / extent * 2.0f - 1.0f;
     const float2 high = (float2((tile + 1u) * LightTileSize) + margin) / extent * 2.0f - 1.0f;
     const float4x4 rows = transpose(projection);
-    const float4 planes[4] = {rows[0] - low.x * rows[3], high.x * rows[3] - rows[0],
-        rows[1] + high.y * rows[3], -low.y * rows[3] - rows[1]};
+    const float4 planes[4] = {rows[0] - low.x * rows[3], high.x * rows[3] - rows[0], rows[1] + high.y * rows[3], -low.y * rows[3] - rows[1]};
     for (uint i = 0; i < 4; ++i) {
         const float4 p = planes[i];
         const float distance = dot(p, float4(center, 1));
@@ -22,7 +21,6 @@ inline bool LightSphereInTile(float3 center, float radius, float4x4 projection, 
     }
     return true;
 }
-
 
 struct TiledLightIterator {
     uint Count, NextIndex, Word, WordIndex, TileOffset;

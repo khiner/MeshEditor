@@ -139,8 +139,7 @@ std::vector<BooleanWork> RecordBooleanWork(state::Registry &r, mtl::ComputeChain
                     chain.Submit();
                     profile::RecordCounter("BooleanLabelRounds", rounds);
                     converged = std::ranges::all_of(jobs, [&](const BooleanJob &job) { return scratch.Get({job.LabelState, 1u})[0] != 0u; });
-                }
-            });
+                } });
         });
     }
     {

@@ -45,6 +45,5 @@ void RecordFaceFlips(const MeshStore &meshes, const MeshPipelines &pipelines, mt
                 if (flips[i]) result.push_back(faces[i]);
             }
             then(std::move(result));
-        });
-    });
+        }); });
 }

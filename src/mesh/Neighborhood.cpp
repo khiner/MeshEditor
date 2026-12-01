@@ -148,8 +148,7 @@ template<typename T> std::vector<std::vector<T>> Direct(const MeshStore &meshes,
         auto pc = Constants(meshes, chain, ids, listing);
         RecordDirect<T>(chain, pipelines, pc, pass, run);
         chain.Submit();
-        for (uint32_t k = 0u; k < count; ++k) values[first + k] = ReadScratch<T>(chain, pc.*run + Words * listing.First(k), listing.Of(k).size());
-    });
+        for (uint32_t k = 0u; k < count; ++k) values[first + k] = ReadScratch<T>(chain, pc.*run + Words * listing.First(k), listing.Of(k).size()); });
     return values;
 }
 } // namespace

@@ -1,6 +1,6 @@
 #pragma once
-#include <metal_stdlib>
 #include "gpu/RayReconstructPushConstants.h"
+#include <metal_stdlib>
 using namespace metal;
 // z: roughness + 2 for glass, + 4 for deferred opaque, + 6 for deferred opaque whose reflection ray also carries its coat or sheen. Negative means inactive.
 inline bool RayGuideGlass(float4 guide) { return guide.z >= 2.0f && guide.z < 4.0f; }
@@ -8,7 +8,8 @@ inline bool RayGuideDeferred(float4 guide) { return guide.z >= 2.0f; }
 inline bool RayGuideSharedReflection(float4 guide) { return guide.z >= 6.0f; }
 // The base reflection's roughness of a deferred opaque surface.
 inline float RayGuideBaseRoughness(float4 guide) { return guide.z - (RayGuideSharedReflection(guide) ? 6.0f : 4.0f); }
-inline float RayGuideRoughness(float4 guide) { return guide.z >= 4.0f ? guide.z - 4.0f : RayGuideGlass(guide) ? guide.z - 2.0f : guide.z; }
+inline float RayGuideRoughness(float4 guide) { return guide.z >= 4.0f ? guide.z - 4.0f : RayGuideGlass(guide) ? guide.z - 2.0f :
+                                                                                                                guide.z; }
 inline bool RayGuideSmoothGlass(float4 guide) { return RayGuideGlass(guide) && RayGuideRoughness(guide) <= 0.02f; }
 inline float RayReflectionWeight(float roughness, float maximum) {
     return maximum <= 0.0f ? 0.0f : maximum >= 1.0f ? 1.0f :
@@ -22,7 +23,7 @@ inline bool RayGuideActive(float4 guide, bool fast_gi, bool reflections, float m
 }
 inline bool RayLobeActive(float4 guide, constant RayReconstructPushConstants &pc) {
     return RayGuideActive(guide, pc.FastGI, pc.Reflections, pc.MaxRoughness) &&
-           (pc.Lobe == 0u || (RayGuideDeferred(guide) && guide.w >= 0.0f && (pc.Lobe < 2u || RayGuideGlass(guide))));
+        (pc.Lobe == 0u || (RayGuideDeferred(guide) && guide.w >= 0.0f && (pc.Lobe < 2u || RayGuideGlass(guide))));
 }
 inline bool RayLobeEmpty(float4 guide, uint lobe, texture2d<float, access::read> weights, uint2 pixel) {
     return RayGuideDeferred(guide) && lobe < 2u && all(weights.read(pixel).rgb == float3(0));

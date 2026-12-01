@@ -1,5 +1,5 @@
-#include "metal/Shader.h"
 #include "metal/MetalCpp.h"
+#include "metal/Shader.h"
 
 #include <print>
 #include <stdexcept>

@@ -1,17 +1,19 @@
 #pragma once
-#include "gpu/RayEnvironment.h"
 #include "RayHistory.h"
 #include "VisibilityDecode.metal"
-#include "gpu/RayTracingRecord.h"
 #include "gpu/Hash.h"
 #include "gpu/PbrFeature.h"
+#include "gpu/RayEnvironment.h"
+#include "gpu/RayTracingRecord.h"
 #include <metal_raytracing>
 using namespace raytracing;
 
 constant bool TexturesConstant [[function_constant(uint(PbrFeature::Textures))]];
 constant bool UvSetsConstant [[function_constant(uint(PbrFeature::UvSets))]];
 // The texture coordinate sets a shaded surface reads: 0, 1 or 4 by the Textures and UvSets features, and 4 in a pipeline that sets no features.
-constant uint ShadedUvSets = !is_function_constant_defined(TexturesConstant) ? 4u : !TexturesConstant ? 0u : UvSetsConstant ? 4u : 1u;
+constant uint ShadedUvSets = !is_function_constant_defined(TexturesConstant) ? 4u : !TexturesConstant ? 0u :
+    UvSetsConstant                                                                                    ? 4u :
+                                                                                                        1u;
 
 // Entry 0 of the intersection functions is `RayHitAccepted`.
 using RayIntersections = intersection_function_table<triangle_data, instancing>;
@@ -51,8 +53,7 @@ inline RayTriangle ResolveRayTriangle(const thread Scene &scene, const thread Ra
     const RayTracingInstance mapping = rt.Instances[instance_id];
     const InstanceRecord instance = scene.InstanceRecords(scene.View.InstanceRecordSlot)[mapping.InstanceSlot];
     const MeshRecord mesh = scene.MeshRecords(scene.View.MeshRecordSlot)[instance.Mesh];
-    return {ComposeDraw(mesh, instance, mapping.InstanceSlot, uint(MeshPrimitiveTopology::Triangle)),
-            rt.Triangles[mapping.TriangleOffset + primitive_id], instance.ObjectId};
+    return {ComposeDraw(mesh, instance, mapping.InstanceSlot, uint(MeshPrimitiveTopology::Triangle)), rt.Triangles[mapping.TriangleOffset + primitive_id], instance.ObjectId};
 }
 // Match raster visibility without rebuilding the acceleration structure for hide/reveal.
 inline bool RayElementHidden(const thread Scene &scene, const thread RayTriangle &hit) {
@@ -88,7 +89,8 @@ __attribute__((noinline)) DecodedSurface DecodeRaySurface(const thread Scene &sc
     result.V.WorldNormal = PerspectiveValue(weights, corners[0].WorldNormal, corners[1].WorldNormal, corners[2].WorldNormal);
     result.V.WorldTangent = PerspectiveValue(weights, corners[0].WorldTangent, corners[1].WorldTangent, corners[2].WorldTangent);
     result.V.VertexColor = draw.CornerColor.Slot != InvalidSlot ?
-        PerspectiveValue(weights, corners[0].VertexColor, corners[1].VertexColor, corners[2].VertexColor) : float4(1.0f);
+        PerspectiveValue(weights, corners[0].VertexColor, corners[1].VertexColor, corners[2].VertexColor) :
+        float4(1.0f);
     result.V.FaceOverlayFlags = 0u;
     result.PositionDx = corners[1].WorldPosition - corners[0].WorldPosition;
     result.PositionDy = corners[2].WorldPosition - corners[0].WorldPosition;
@@ -124,13 +126,10 @@ inline float3 RayOrigin(float3 p, float3 n, float3 direction) {
     const float3 moved = as_type<float3>(as_type<int3>(p) + select(offset, -offset, p < 0.0f));
     return select(moved, p + n * (1.0f / 65536.0f), abs(p) < (1.0f / 32.0f));
 }
-inline bool RayOpaqueFeedback(const thread Scene &scene, const thread RayScene &rt, float3 position, float3 direction,
-    uint instance, uint primitive, uint material, thread float3 &light, thread float3 &normal) {
+inline bool RayOpaqueFeedback(const thread Scene &scene, const thread RayScene &rt, float3 position, float3 direction, uint instance, uint primitive, uint material, thread float3 &light, thread float3 &normal) {
     const RayTracingInstance mapping = rt.Instances[instance];
     const float3 outgoing = scene.View.ScreenPixelScale < 0.0f ? transpose(scene.View.ViewRotation.Unpack()) * float3(0, 0, 1) : float3(scene.View.CameraPosition) - position;
-    return RayOpaqueFeedback(rt.OpaqueRadiance, rt.OpaqueGeometry, rt.OpaqueNormal, rt.OpaqueIdentity,
-        scene.View.ViewProj.Unpack(), rt.ClipToWorld, outgoing, position, direction,
-        mapping.InstanceSlot, rt.Triangles[mapping.TriangleOffset + primitive], material, light, normal);
+    return RayOpaqueFeedback(rt.OpaqueRadiance, rt.OpaqueGeometry, rt.OpaqueNormal, rt.OpaqueIdentity, scene.View.ViewProj.Unpack(), rt.ClipToWorld, outgoing, position, direction, mapping.InstanceSlot, rt.Triangles[mapping.TriangleOffset + primitive], material, light, normal);
 }
 // A traced surface, and the instance, primitive and barycentric coordinates DecodeRaySurface decodes it from, which a cached surface has none of.
 struct RayHit {

@@ -61,7 +61,8 @@ const std::string &ImagePrelude() {
     return prelude;
 }
 
-uint32_t Columns(mx::Type type) { return type == mx::Type::Matrix33 ? 3u : type == mx::Type::Matrix44 ? 4u : 1u; }
+uint32_t Columns(mx::Type type) { return type == mx::Type::Matrix33 ? 3u : type == mx::Type::Matrix44 ? 4u :
+                                                                                                        1u; }
 
 // A Metal value of the type built from the expressions of its words, where matrix words fill consecutive columns.
 std::string ValueCode(mx::Type type, auto &&word) {
@@ -201,15 +202,13 @@ std::vector<std::string> NeighborCodes(Emitter &e, uint32_t n, uint32_t axis) {
     const auto &d = e.Lib.Declarations[declaration];
     std::vector<Arg> in;
     for (const auto &input : e.Recipe.Nodes[n].Inputs) {
-        in.push_back(std::visit(
-            overloaded{
-                [&](const Literal &literal) { return LiteralArg(literal.Type, literal.Value); },
-                [](Word) -> Arg { std::unreachable(); }, // A word reaches the recipe through its dot node, which reads no point
-                [&](Link link) { return Arg{.Code = NeighborCodes(e, link.Node, axis)[link.Output], .Recipe = link}; },
-                [](ops::Image image) { return Arg{.Image = image.Slot, .Recipe = image}; },
-            },
-            input.Source
-        ));
+        in.push_back(std::visit(overloaded{
+                                    [&](const Literal &literal) { return LiteralArg(literal.Type, literal.Value); },
+                                    [](Word) -> Arg { std::unreachable(); }, // A word reaches the recipe through its dot node, which reads no point
+                                    [&](Link link) { return Arg{.Code = NeighborCodes(e, link.Node, axis)[link.Output], .Recipe = link}; },
+                                    [](ops::Image image) { return Arg{.Image = image.Slot, .Recipe = image}; },
+                                },
+                                input.Source));
     }
     auto results = DeclareResults(e, d);
     const auto point = std::exchange(e.Point, std::format("p.Neighbors[{}]", axis));
@@ -236,7 +235,8 @@ std::array<std::string, 2> NeighborArgs(Emitter &e, const Arg &arg) {
 std::string ImageSampler(Emitter &e, const Arg &file, std::string_view u, std::string_view v, std::string_view filter) {
     e.Needs |= OpNeedsImages;
     const auto t = e.Temporaries++;
-    const auto address = [](std::string_view mode) { return mode == "periodic" ? "repeat" : mode == "mirror" ? "mirrored_repeat" : "clamp_to_edge"; };
+    const auto address = [](std::string_view mode) { return mode == "periodic" ? "repeat" : mode == "mirror" ? "mirrored_repeat" :
+                                                                                                               "clamp_to_edge"; };
     const auto sampling = filter == "closest" ? "nearest" : "linear";
     e.Body += std::format("    constexpr sampler smp{}(s_address::{}, t_address::{}, filter::{}, mip_filter::{});\n", t, address(u), address(v), sampling, sampling);
     const auto image = file.Image ? std::format("&{}.Images[{}u]", e.Point, *file.Image) : std::string{"nullptr"};

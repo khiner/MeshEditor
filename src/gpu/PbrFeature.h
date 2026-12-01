@@ -3,17 +3,36 @@
 
 // Each shader function-constant index is its bit position in the pipeline key.
 enum class PbrFeature : uint32_t {
-    SceneLights, Transmission, DiffuseTrans, Clearcoat, Sheen, Anisotropy, Iridescence,
-    AlphaBlend, OpaqueReceiver, AreaLights, OpaqueShadows, CullShadowBackfaces, TiledLights, MultipleShadowSamples,
-    TransmissionPrepass, NonTriangleTopology, TraceDiffuse, TraceReflections, PreparePrimary,
+    SceneLights,
+    Transmission,
+    DiffuseTrans,
+    Clearcoat,
+    Sheen,
+    Anisotropy,
+    Iridescence,
+    AlphaBlend,
+    OpaqueReceiver,
+    AreaLights,
+    OpaqueShadows,
+    CullShadowBackfaces,
+    TiledLights,
+    MultipleShadowSamples,
+    TransmissionPrepass,
+    NonTriangleTopology,
+    TraceDiffuse,
+    TraceReflections,
+    PreparePrimary,
     // A material in view computes inputs, which the points it shades read from the pattern words.
     // A hit kernel with PatternResume shades the samples whose first surface the hit driver evaluated.
-    Patterns, PatternResume,
+    Patterns,
+    PatternResume,
     // A material samples a texture, and one samples a texture coordinate set other than the first.
     // A surface decode reads only those sets.
-    Textures, UvSets,
+    Textures,
+    UvSets,
     // These two select pipelines on the CPU.
-    BoundedAreaShadows, RayTracing,
+    BoundedAreaShadows,
+    RayTracing,
 };
 
 #ifndef __METAL_VERSION__

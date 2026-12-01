@@ -9,7 +9,8 @@ std::string MetalSource(const Library &lib, std::span<const uint32_t> definition
     std::vector<bool> used(lib.Definitions.size());
     for (const auto d : definitions) used[d] = true;
     for (auto d = uint32_t(used.size()); d-- > 0u;) {
-        if (used[d]) for (const auto use : lib.Definitions[d].Uses) used[use] = true;
+        if (used[d])
+            for (const auto use : lib.Definitions[d].Uses) used[use] = true;
     }
     std::string out{"#include <metal_stdlib>\nusing namespace metal;\n"};
     out += declarations;

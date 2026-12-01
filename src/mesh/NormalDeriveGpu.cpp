@@ -106,12 +106,12 @@ void EncodeDeriveBaseEntries(state::Registry &r, mtl::ComputeChain &chain, const
     chain.Gather(&Derives, std::move(derives), words, [&r, &chain](std::vector<BaseDerive> gathered) {
         const auto &meshes = r.Resources.get<const MeshStore>();
         EncodeDeriveNormals(r, chain, gathered | std::views::transform(&BaseDerive::StoreId) | std::ranges::to<std::vector>(), gathered | std::views::transform(&BaseDerive::Entry) | std::ranges::to<std::vector>(), {
-                                                                                                                                                                                                            .EdgeSharpnessSlot = meshes.Slots().EdgeSharpness,
-                                                                                                                                                                                                            .FaceSharpnessSlot = meshes.Slots().FaceSharpness,
-                                                                                                                                                                                                            .VertexNormalSlot = meshes.Slots().BaseVertexNormal,
-                                                                                                                                                                                                            .FaceNormalSlot = meshes.Slots().BaseFaceNormal,
-                                                                                                                                                                                                            .BaseFaceNormalSlot = meshes.Slots().BaseFaceNormal,
-                                                                                                                                                                                                        });
+                                                                                                                                                                                                                          .EdgeSharpnessSlot = meshes.Slots().EdgeSharpness,
+                                                                                                                                                                                                                          .FaceSharpnessSlot = meshes.Slots().FaceSharpness,
+                                                                                                                                                                                                                          .VertexNormalSlot = meshes.Slots().BaseVertexNormal,
+                                                                                                                                                                                                                          .FaceNormalSlot = meshes.Slots().BaseFaceNormal,
+                                                                                                                                                                                                                          .BaseFaceNormalSlot = meshes.Slots().BaseFaceNormal,
+                                                                                                                                                                                                                      });
     });
 }
 } // namespace

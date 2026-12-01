@@ -24,8 +24,12 @@ GPU_CONSTANT uint32_t BufferIndex_Jobs = 6u;
 // A job table kernel's arguments with layers of threadgroups, whose x position is the tile and z position the layer.
 #define JOB_TABLE_LAYERED_ARGS(Job) uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant JobTablePushConstants &table [[buffer(BufferIndex_PushConstants)]], constant Job *jobs [[buffer(BufferIndex_Jobs)]]
 // Declares the job `job` of the kernel's threadgroup and the group's tile `tile` within it.
-#define JOB_TILE(job) uint tile; constant auto &job = TileJobOf(jobs, b, table, group, tile)
+#define JOB_TILE(job) \
+    uint tile;        \
+    constant auto &job = TileJobOf(jobs, b, table, group, tile)
 // Also declares the thread's index `index` within the job, for tiles of `width` threads.
-#define JOB_TILE_THREAD(job, index, width) JOB_TILE(job); const uint index = tile * (width) + lane
+#define JOB_TILE_THREAD(job, index, width) \
+    JOB_TILE(job);                         \
+    const uint index = tile * (width) + lane
 #define JOB_THREAD(job, index) JOB_TILE_THREAD(job, index, JobTileThreads)
 #endif
