@@ -254,17 +254,22 @@ inline DecodedSurface DecodeVisibilityResolved(
     const uint triangle = resolved.Triangle;
     const uint topology = MeshletPrimitiveTopology(meshlet);
     // Both topologies fill one array, since the driver reserves memory by the size of a function's locals.
+    // Each corner is assigned by a constant index, since filling the array in a loop is much slower.
     MeshVaryings corners[3];
     if (topology != uint(MeshPrimitiveTopology::Triangle)) {
         const uint logical_element = resolved.LocalTriangle / 2u;
         float2 point_coords[3];
-        for (uint corner = 0u; corner < 3u; ++corner) {
+        const auto varyings = [&](uint corner) {
             const uint quad_corner = line_quad_corner((resolved.LocalTriangle & 1u) * 3u + corner);
             const uint vertex_id = NonTriangleVertexId(resolved.Payloads, meshlet, topology, logical_element, quad_corner);
-            corners[corner] = TransformVertex(scene, draw, vertex_id, vertex_id, vertex_id, false, true);
-            corners[corner].Position = NonTrianglePosition(scene, resolved.Payloads, draw, meshlet, topology, logical_element, quad_corner);
+            MeshVaryings v = TransformVertex(scene, draw, vertex_id, vertex_id, vertex_id, false, true);
+            v.Position = NonTrianglePosition(scene, resolved.Payloads, draw, meshlet, topology, logical_element, quad_corner);
             point_coords[corner] = PointQuadCorner(quad_corner) * 0.5f + 0.5f;
-        }
+            return v;
+        };
+        corners[0] = varyings(0u);
+        corners[1] = varyings(1u);
+        corners[2] = varyings(2u);
         const PerspectiveWeights weights = TriangleWeights(
             pixel, corners[0].Position, corners[1].Position, corners[2].Position, float2(view.ViewportSize)
         );
@@ -297,12 +302,15 @@ inline DecodedSurface DecodeVisibilityResolved(
     const bool flat_face = (packed_first & uint(MeshletGeometryEncoding::FlatTriangleBit)) != 0u;
 
     const MeshletTriangleCorners triangle_corners = ResolveMeshletCorners(scene, draw, resolved.Payloads, meshlet, triangle, resolved.LocalTriangle);
-    for (uint corner = 0u; corner < 3u; ++corner) {
-        corners[corner] = TransformVertex(
+    const auto varyings = [&](uint corner) {
+        return TransformVertex(
             scene, draw, triangle_corners.CornerIds[corner], triangle_corners.CornerIds[corner], triangle_corners.VertexIds[corner],
             false, !flat_face, coarse, triangle_corners.CoarseNormal
         );
-    }
+    };
+    corners[0] = varyings(0u);
+    corners[1] = varyings(1u);
+    corners[2] = varyings(2u);
     result.GeometricNormal = normalize(cross(corners[1].WorldPosition - corners[0].WorldPosition, corners[2].WorldPosition - corners[0].WorldPosition));
     const PerspectiveWeights weights = TriangleWeights(
         pixel, corners[0].Position, corners[1].Position, corners[2].Position, float2(view.ViewportSize)

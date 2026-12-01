@@ -66,11 +66,12 @@ inline float3 RayGeometricNormal(const thread Scene &scene, DrawData draw, float
 __attribute__((noinline)) DecodedSurface DecodeRaySurface(const thread Scene &scene, const thread RayGeometry &rt, uint instance_id, uint primitive_id, float2 bary) {
     const auto hit = ResolveRayTriangle(scene, rt, instance_id, primitive_id);
     const thread DrawData &draw = hit.Draw;
-    MeshVaryings corners[3];
-    for (uint i = 0; i < 3; ++i) {
+    const auto varyings = [&](uint i) {
         const uint corner = TriangleCornerHandle(scene.B, draw.TriangleSlot, draw.Connectivity, hit.Triangle, i);
-        corners[i] = TransformVertex(scene, draw, corner, corner, scene.CornerVertex(draw, corner));
-    }
+        return TransformVertex(scene, draw, corner, corner, scene.CornerVertex(draw, corner));
+    };
+    // Each corner is initialized by a constant index, since filling the array in a loop is slower and makes ray results differ between runs.
+    const MeshVaryings corners[3] = {varyings(0u), varyings(1u), varyings(2u)};
     const float3 weights = float3(1.0f - bary.x - bary.y, bary);
     DecodedSurface result{};
     result.Valid = true;
