@@ -15,17 +15,17 @@ class BinaryFunction;
 } // namespace MTL4
 
 namespace mtl {
-// A precompiled pipeline whose compute or fragment function calls programs through a visible function table, in which entry i is program i.
+// A pipeline whose compute or fragment function calls programs through a visible function table, in which entry i is program i.
 template<typename P> struct Driver {
     // The pipeline with every registered program linked, and its table, whose entries are handles from its pipeline state alone.
     struct Linked {
         P Pipeline;
         Resident<MTL::VisibleFunctionTable> Table;
     };
+    // Creates the pipeline with the given binary functions linked as it compiles, or with none for null.
+    std::function<P(const NS::Array *)> Make;
     // Replaced when programs link, and kept by each command that binds it until the command completes.
-    std::shared_ptr<const Linked> Current;
-    // Creates the pipeline with the programs linked, for a pipeline the driver recreates since it cannot grow, or empty for one that grows.
-    std::function<P(const NS::Array *)> Make{};
+    std::shared_ptr<const Linked> Current{};
 };
 using ComputeDriver = Driver<ComputePipeline>;
 using RenderDriver = Driver<RenderPipeline>;
@@ -53,11 +53,9 @@ struct ProgramRegistry {
 // Compiles the sources not yet registered, links them into every driver, and returns each source's program index.
 // Returns once every program is linked.
 std::vector<uint32_t> AddPrograms(ProgramRegistry &, std::span<const std::string> sources);
-// Registers a pipeline whose function reference sets BinaryLinking, and links every program into it.
-ComputeDriver &AddDriver(ProgramRegistry &, ComputePipeline);
-RenderDriver &AddDriver(ProgramRegistry &, RenderPipeline);
-// Registers the pipeline `make` creates with every registered program linked into its fragment stage, which `make` creates again with every program each time programs are added.
-// A mesh pipeline links its programs as it compiles, since the driver fails to grow one.
+// Registers the pipeline `make` creates with every registered program linked, which `make` creates again with every program each time programs are added.
+// The pipeline's function reference sets BinaryLinking.
+ComputeDriver &AddDriver(ProgramRegistry &, std::function<ComputePipeline(const NS::Array *)> make);
 RenderDriver &AddDriver(ProgramRegistry &, std::function<RenderPipeline(const NS::Array *)> make);
 // Binds the driver's pipeline state, and its function table at buffer `index` of the stage's argument table.
 void Bind(ComputeEncoder, const ComputeDriver &, uint32_t index);

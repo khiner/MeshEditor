@@ -294,11 +294,10 @@ RenderPipeline MakeRenderPipeline(
 
 RenderPipeline MakeRenderPipeline(
     LibraryCache &cache, FunctionRef vertex, std::optional<FunctionRef> fragment, const PassFormats &formats,
-    const std::vector<BlendState> &blends, std::optional<DepthState> depth
+    const std::vector<BlendState> &blends, std::optional<DepthState> depth, const NS::Array *fragment_functions
 ) {
-    return MakeRenderPipeline<MTL4::RenderPipelineDescriptor>(cache, vertex, fragment, formats, blends, depth, "render", [](auto *descriptor, auto *function) {
-        descriptor->setVertexFunctionDescriptor(function);
-    });
+    const auto set_vertex = [](auto *descriptor, auto *function) { descriptor->setVertexFunctionDescriptor(function); };
+    return MakeRenderPipeline<MTL4::RenderPipelineDescriptor>(cache, vertex, fragment, formats, blends, depth, "render", set_vertex, fragment_functions);
 }
 
 RenderPipeline MakeMeshPipeline(
@@ -314,7 +313,7 @@ RenderPipeline MakeMeshPipeline(
     return MakeRenderPipeline<MTL4::MeshRenderPipelineDescriptor>(cache, mesh, fragment, formats, blends, depth, "mesh render", set_mesh, fragment_functions);
 }
 
-ComputePipeline::ComputePipeline(LibraryCache &cache, FunctionRef fn) {
+ComputePipeline::ComputePipeline(LibraryCache &cache, FunctionRef fn, const NS::Array *functions) {
     const AutoreleaseScope pool;
     const auto descriptor = NS::TransferPtr(MTL4::ComputePipelineDescriptor::alloc()->init());
     descriptor->setLabel(Str(fn.Name).get());
@@ -323,10 +322,16 @@ ComputePipeline::ComputePipeline(LibraryCache &cache, FunctionRef fn) {
     descriptor->setSupportBinaryLinking(fn.BinaryLinking);
     if (const auto linking = MakeIntersectionLinking(cache, fn)) descriptor->setStaticLinkingDescriptor(linking.get());
     NS::Error *error = nullptr;
-    PipelineState = cache.FindComputePipeline(descriptor.get());
+    if (!functions) PipelineState = cache.FindComputePipeline(descriptor.get());
     const auto archive_hit = bool(PipelineState);
-    if (!PipelineState && cache.ArchiveOnly()) throw std::runtime_error(std::format("Offline compute pipeline is absent: '{}'", fn.Name));
-    if (!PipelineState) PipelineState = NS::TransferPtr(cache.PipelineCompiler()->newComputePipelineState(descriptor.get(), cache.CompileOptions(), &error));
+    if (functions) {
+        const auto linking = NS::TransferPtr(MTL4::PipelineStageDynamicLinkingDescriptor::alloc()->init());
+        linking->setBinaryLinkedFunctions(functions);
+        PipelineState = NS::TransferPtr(cache.PipelineCompiler()->newComputePipelineState(descriptor.get(), linking.get(), cache.CompileOptions(), &error));
+    } else if (!PipelineState) {
+        if (cache.ArchiveOnly()) throw std::runtime_error(std::format("Offline compute pipeline is absent: '{}'", fn.Name));
+        PipelineState = NS::TransferPtr(cache.PipelineCompiler()->newComputePipelineState(descriptor.get(), cache.CompileOptions(), &error));
+    }
     if (!PipelineState) {
         throw std::runtime_error(std::format("Failed to create the compute pipeline for '{}':\n{}", fn.Name, error ? error->localizedDescription()->utf8String() : "unknown"));
     }

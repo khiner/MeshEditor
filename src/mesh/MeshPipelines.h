@@ -317,6 +317,9 @@ enum class MeshPass : uint16_t {
     Count,
 };
 
+// The kernel a pass runs.
+mtl::FunctionRef PassFunction(MeshPass);
+
 struct MeshPipelines {
     explicit MeshPipelines(mtl::LibraryCache &);
     const mtl::ComputePipeline &operator[](MeshPass pass) const;

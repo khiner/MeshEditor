@@ -51,10 +51,10 @@ std::vector<NS::SharedPtr<MTL4::BinaryFunction>> CompilePrograms(const ProgramRe
             descriptor->setFunctionDescriptor(function.get());
             dispatch_group_enter(group);
             (void)NS::TransferPtr(registry.Compiler->newBinaryFunction(descriptor.get(), nullptr, ^(MTL4::BinaryFunction *binary, NS::Error *error) {
-                const AutoreleaseScope handler_pool;
-                if (binary) slots[i] = NS::RetainPtr(binary);
-                else errors[i] = ErrorText(error);
-                dispatch_group_leave(group);
+              const AutoreleaseScope handler_pool;
+              if (binary) slots[i] = NS::RetainPtr(binary);
+              else errors[i] = ErrorText(error);
+              dispatch_group_leave(group);
             }));
         }
     }
@@ -64,21 +64,6 @@ std::vector<NS::SharedPtr<MTL4::BinaryFunction>> CompilePrograms(const ProgramRe
         if (!functions[i]) throw std::runtime_error(std::format("Failed to compile a program to a binary function:\n{}", errors[i]));
     }
     return functions;
-}
-
-NS::SharedPtr<MTL::ComputePipelineState> Grow(MTL::ComputePipelineState *state, const NS::Array *functions) {
-    NS::Error *error = nullptr;
-    auto grown = NS::TransferPtr(state->newComputePipelineStateWithBinaryFunctions(functions, &error));
-    if (!grown) throw std::runtime_error(std::format("Failed to link programs into a compute driver:\n{}", ErrorText(error)));
-    return grown;
-}
-NS::SharedPtr<MTL::RenderPipelineState> Grow(MTL::RenderPipelineState *state, const NS::Array *functions) {
-    const auto descriptor = NS::TransferPtr(MTL4::RenderPipelineBinaryFunctionsDescriptor::alloc()->init());
-    descriptor->setFragmentAdditionalBinaryFunctions(functions);
-    NS::Error *error = nullptr;
-    auto grown = NS::TransferPtr(state->newRenderPipelineState(descriptor.get(), &error));
-    if (!grown) throw std::runtime_error(std::format("Failed to link programs into a render driver:\n{}", ErrorText(error)));
-    return grown;
 }
 
 MTL::FunctionHandle *Handle(MTL::ComputePipelineState *state, const MTL4::BinaryFunction *function) { return state->functionHandle(function); }
@@ -91,18 +76,13 @@ NS::SharedPtr<MTL::VisibleFunctionTable> NewTable(MTL::RenderPipelineState *stat
     return NS::TransferPtr(state->newVisibleFunctionTable(descriptor, MTL::RenderStageFragment));
 }
 
-// Links programs from `linked` on into the driver, and replaces its table with one of every program.
-template<typename P> void Link(const ProgramRegistry &registry, Driver<P> &driver, uint32_t linked) {
+// Creates the driver's pipeline with every program linked, and its table.
+template<typename P> void Link(const ProgramRegistry &registry, Driver<P> &driver) {
     const AutoreleaseScope pool;
     const auto count = uint32_t(registry.Functions.size());
-    auto pipeline = driver.Current->Pipeline;
-    if (linked < count) {
-        std::vector<const NS::Object *> functions;
-        for (auto i = driver.Make ? 0u : linked; i < count; ++i) functions.push_back(registry.Functions[i].get());
-        const auto *array = NS::Array::array(functions.data(), functions.size());
-        if (driver.Make) pipeline = driver.Make(array);
-        else pipeline.PipelineState = Grow(pipeline.PipelineState.get(), array);
-    }
+    std::vector<const NS::Object *> functions;
+    for (const auto &function : registry.Functions) functions.push_back(function.get());
+    auto pipeline = driver.Make(count ? NS::Array::array(functions.data(), functions.size()) : nullptr);
     const auto descriptor = NS::TransferPtr(MTL::VisibleFunctionTableDescriptor::alloc()->init());
     descriptor->setFunctionCount(std::max(count, 1u));
     auto table = NewTable(pipeline.PipelineState.get(), descriptor.get());
@@ -135,29 +115,20 @@ std::vector<uint32_t> AddPrograms(ProgramRegistry &registry, std::span<const std
     }
     if (added.empty()) return indices;
     for (auto &function : CompilePrograms(registry, added)) registry.Functions.push_back(std::move(function));
-    for (auto &driver : registry.ComputeDrivers) Link(registry, driver, linked);
-    for (auto &driver : registry.RenderDrivers) Link(registry, driver, linked);
+    for (auto &driver : registry.ComputeDrivers) Link(registry, driver);
+    for (auto &driver : registry.RenderDrivers) Link(registry, driver);
     return indices;
 }
 
-ComputeDriver &AddDriver(ProgramRegistry &registry, ComputePipeline pipeline) {
-    auto &driver = registry.ComputeDrivers.emplace_back(std::make_shared<const ComputeDriver::Linked>(std::move(pipeline)));
-    Link(registry, driver, 0u);
-    return driver;
-}
-
-RenderDriver &AddDriver(ProgramRegistry &registry, RenderPipeline pipeline) {
-    auto &driver = registry.RenderDrivers.emplace_back(std::make_shared<const RenderDriver::Linked>(std::move(pipeline)));
-    Link(registry, driver, 0u);
+ComputeDriver &AddDriver(ProgramRegistry &registry, std::function<ComputePipeline(const NS::Array *)> make) {
+    auto &driver = registry.ComputeDrivers.emplace_back(std::move(make));
+    Link(registry, driver);
     return driver;
 }
 
 RenderDriver &AddDriver(ProgramRegistry &registry, std::function<RenderPipeline(const NS::Array *)> make) {
-    const AutoreleaseScope pool;
-    std::vector<const NS::Object *> functions;
-    for (const auto &function : registry.Functions) functions.push_back(function.get());
-    auto &driver = registry.RenderDrivers.emplace_back(std::make_shared<const RenderDriver::Linked>(make(NS::Array::array(functions.data(), functions.size()))), std::move(make));
-    Link(registry, driver, uint32_t(functions.size()));
+    auto &driver = registry.RenderDrivers.emplace_back(std::move(make));
+    Link(registry, driver);
     return driver;
 }
 

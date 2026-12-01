@@ -52,9 +52,15 @@ OpCall CallOf(const MeshStore &meshes, uint32_t id, Domain domain, const Compile
     };
 }
 template<typename T> SlotOffset UploadTable(mtl::ComputeChain &chain, std::span<const T> table) { return table.empty() ? SlotOffset{} : chain.Upload(std::as_bytes(table), alignof(T)); }
+// Registers the pass's kernel as a driver, which is the mesh pipelines' own pipeline while no program is registered.
+mtl::ComputeDriver &AddDriver(mtl::ProgramRegistry &programs, const MeshPipelines &pipelines, MeshPass pass) {
+    return mtl::AddDriver(programs, [&pipelines, pass](const NS::Array *functions) {
+        return functions ? mtl::ComputePipeline{pipelines.Libraries, PassFunction(pass), functions} : pipelines[pass];
+    });
+}
 // The driver of the pass, registered on first use.
 mtl::ComputeDriver &Registered(Drivers &drivers, mtl::ComputeDriver *&driver, MeshPass pass) {
-    if (!driver) driver = &mtl::AddDriver(drivers.Registry, drivers.Pipelines[pass]);
+    if (!driver) driver = &AddDriver(drivers.Registry, drivers.Pipelines, pass);
     return *driver;
 }
 // Records the driver over `threads` threads of the job, whose call reads the attribute and image tables, with the jobs the other pending lanes gather for the driver at the same step.
@@ -155,7 +161,7 @@ Drivers &GetDrivers(state::Registry &r) {
     if (auto *drivers = r.Resources.get<mtl::Gpu>().find<Drivers>()) return *drivers;
     auto &programs = r.Resources.get<mtl::Gpu>().emplace<mtl::ProgramRegistry>(r.Resources.get<mtl::LibraryCache>().Ctx);
     const auto &pipelines = GetMeshPipelines(r);
-    const auto add = [&](MeshPass pass) -> mtl::ComputeDriver & { return mtl::AddDriver(programs, pipelines[pass]); };
+    const auto add = [&](MeshPass pass) -> mtl::ComputeDriver & { return AddDriver(programs, pipelines, pass); };
     return r.Resources.get<mtl::Gpu>().emplace<Drivers>(add(MeshPass::OpElements), add(MeshPass::OpMasks), add(MeshPass::OpPositions), add(MeshPass::OpPoint), programs, pipelines);
 }
 

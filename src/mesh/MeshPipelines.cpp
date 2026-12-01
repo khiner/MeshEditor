@@ -87,8 +87,12 @@ template<size_t I> constexpr auto KernelName = [] {
 constexpr auto PassFunctions = []<size_t... Is>(std::index_sequence<Is...>) {
     return std::array<std::pair<const char *, const char *>, sizeof...(Is)>{std::pair{FamilyOf(MeshPass(Is)).File, KernelName<Is>.c_str()}...};
 }(std::make_index_sequence<size_t(MeshPass::Count)>{});
-mtl::FunctionRef PassFunction(size_t i) { return {.Path = PassFunctions[i].first, .Name = PassFunctions[i].second, .BinaryLinking = FamilyOf(MeshPass(i)).BinaryLinking}; }
 } // namespace
+
+mtl::FunctionRef PassFunction(MeshPass pass) {
+    const auto &[file, name] = PassFunctions[size_t(pass)];
+    return {.Path = file, .Name = name, .BinaryLinking = FamilyOf(pass).BinaryLinking};
+}
 
 MeshPipelines::MeshPipelines(mtl::LibraryCache &libraries) : Libraries(libraries) {}
 
@@ -103,7 +107,7 @@ void MeshPipelines::PrewarmAsync() {
                     if (Pipelines[i]) continue;
                 }
                 try {
-                    mtl::ComputePipeline pipeline{*cache, PassFunction(i)};
+                    mtl::ComputePipeline pipeline{*cache, PassFunction(MeshPass(i))};
                     const std::scoped_lock lock{Mutex};
                     if (!Pipelines[i]) Pipelines[i].emplace(std::move(pipeline));
                 } catch (...) {
@@ -122,7 +126,7 @@ const mtl::ComputePipeline &MeshPipelines::operator[](MeshPass pass) const {
     auto &pipeline = Pipelines.at(index);
     if (!pipeline) {
         const profile::CpuScope scope{"MeshPipelineCreate"};
-        pipeline.emplace(Libraries, PassFunction(index));
+        pipeline.emplace(Libraries, PassFunction(pass));
     }
     return *pipeline;
 }

@@ -1150,12 +1150,16 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     auto &gpu = r.Resources.get<mtl::Gpu>();
     if (pattern_targets && !gpu.find<PatternPasses>()) {
         auto &libraries = gpu.get<mtl::LibraryCache>();
-        const auto driver = [&](const char *name) { return mtl::ComputePipeline{libraries, {.Path = "SurfacePattern.metal", .Name = name, .BinaryLinking = true}}; };
-        const auto kernel = [&](const char *name) { return mtl::ComputePipeline{libraries, {"SurfacePattern.metal", name}}; };
         auto &programs = gpu.get<mtl::ProgramRegistry>();
+        const auto driver = [&](const char *name) -> mtl::ComputeDriver & {
+            return mtl::AddDriver(programs, [&libraries, name](const NS::Array *functions) {
+                return mtl::ComputePipeline{libraries, {.Path = "SurfacePattern.metal", .Name = name, .BinaryLinking = true}, functions};
+            });
+        };
+        const auto kernel = [&](const char *name) { return mtl::ComputePipeline{libraries, {"SurfacePattern.metal", name}}; };
         gpu.emplace<PatternPasses>(
             kernel("SurfacePatternClassify"), kernel("SurfacePatternArguments"), kernel("SurfacePatternHitArguments"),
-            mtl::AddDriver(programs, driver("SurfacePatternDriver")), mtl::AddDriver(programs, driver("SurfacePatternHitDriver"))
+            driver("SurfacePatternDriver"), driver("SurfacePatternHitDriver")
         );
     }
     const auto *pbr = show_rendered ? &pipelines.Main.Compiler.Variant(pbr_features, r.Resources.get<mtl::Gpu>().find<mtl::ProgramRegistry>()) : nullptr;

@@ -1,8 +1,8 @@
+#include "metal/Program.h"
 #include "Near.h"
 #include "TestPaths.h"
 #include "metal/MetalCpp.h"
 #include "metal/PassChain.h"
-#include "metal/Program.h"
 #include "metal/RenderTarget.h"
 #include <boost/ut.hpp>
 
@@ -110,30 +110,33 @@ const boost::ut::suite Programs = [] {
         std::filesystem::create_directories(dir.Path);
         std::ofstream{dir.Path / "Drivers.metal"} << DriverSource;
         const auto archive = dir.Path / "Drivers.mtl4a";
-        const mtl::FunctionRef compute{.Path = "Drivers.metal", .Name = "ComputeDriver", .BinaryLinking = true};
-        const auto render = [](mtl::LibraryCache &cache) {
-            return mtl::MakeRenderPipeline(cache, {.Path = "Drivers.metal", .Name = "FullScreenVertex"}, mtl::FunctionRef{.Path = "Drivers.metal", .Name = "RenderDriver", .BinaryLinking = true}, {{MTL::PixelFormatRGBA32Float}});
+        const auto compute = [](mtl::LibraryCache &cache, const NS::Array *functions = nullptr) {
+            return mtl::ComputePipeline{cache, {.Path = "Drivers.metal", .Name = "ComputeDriver", .BinaryLinking = true}, functions};
+        };
+        const auto render = [](mtl::LibraryCache &cache, const NS::Array *functions = nullptr) {
+            return mtl::MakeRenderPipeline(cache, {.Path = "Drivers.metal", .Name = "FullScreenVertex"}, mtl::FunctionRef{.Path = "Drivers.metal", .Name = "RenderDriver", .BinaryLinking = true}, {{MTL::PixelFormatRGBA32Float}}, {}, {}, functions);
         };
 
         // The second cache serves both driver pipelines from the archive the first cache writes.
-        mtl::LibraryCache compiled{ctx, dir.Path, archive, mtl::ArchiveMode::Write};
-        mtl::ComputePipeline compiled_compute{compiled, compute};
-        auto compiled_render = render(compiled);
-        expect(compiled.WriteArchive());
+        {
+            mtl::LibraryCache compiled{ctx, dir.Path, archive, mtl::ArchiveMode::Write};
+            compute(compiled);
+            render(compiled);
+            expect(compiled.WriteArchive());
+        }
         mtl::LibraryCache archived{ctx, dir.Path, archive};
-        mtl::ComputePipeline archived_compute{archived, compute};
-        auto archived_render = render(archived);
-        expect(archived.ArchiveHitCount() == 2u);
 
         mtl::ProgramRegistry programs{ctx};
         std::vector<std::function<std::vector<uint32_t>(uint32_t)>> drivers;
-        const auto add_driver = [&](auto pipeline) {
-            const auto &driver = mtl::AddDriver(programs, std::move(pipeline));
-            drivers.emplace_back([&ctx, &driver](uint32_t count) { return Run(ctx, driver, count); });
+        const auto add_drivers = [&] {
+            const auto &compute_driver = mtl::AddDriver(programs, [&](const NS::Array *functions) { return compute(archived, functions); });
+            const auto &render_driver = mtl::AddDriver(programs, [&](const NS::Array *functions) { return render(archived, functions); });
+            drivers.emplace_back([&ctx, &compute_driver](uint32_t count) { return Run(ctx, compute_driver, count); });
+            drivers.emplace_back([&ctx, &render_driver](uint32_t count) { return Run(ctx, render_driver, count); });
         };
-        // The compiled drivers register before any program and the archived drivers after the first batch.
-        add_driver(std::move(compiled_compute));
-        add_driver(std::move(compiled_render));
+        // The first drivers register before any program, from the archive, and the second after the first batch.
+        add_drivers();
+        expect(archived.ArchiveHitCount() == 2u);
 
         const auto cases = Cases();
         std::vector<std::string> sources;
@@ -143,10 +146,7 @@ const boost::ut::suite Programs = [] {
             const auto added = mtl::AddPrograms(programs, std::span{sources}.first(count));
             expect(std::ranges::equal(std::span{added}.first(indices.size()), indices));
             indices = added;
-            if (drivers.size() == 2u) {
-                add_driver(std::move(archived_compute));
-                add_driver(std::move(archived_render));
-            }
+            if (drivers.size() == 2u) add_drivers();
 
             std::vector<std::vector<uint32_t>> outputs;
             for (const auto &run : drivers) outputs.push_back(run(uint32_t(programs.Functions.size())));

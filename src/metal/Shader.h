@@ -140,18 +140,19 @@ struct RenderPipeline {
     std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> Intersections;
 };
 
+// A pipeline with binary functions links them into its fragment stage as it compiles, outside the archive.
 RenderPipeline MakeRenderPipeline(
     LibraryCache &, FunctionRef vertex, std::optional<FunctionRef> fragment, const PassFormats &,
-    const std::vector<BlendState> &blends = {}, std::optional<DepthState> depth = {}
+    const std::vector<BlendState> &blends = {}, std::optional<DepthState> depth = {}, const NS::Array *fragment_functions = nullptr
 );
-// A mesh pipeline with binary functions links them into its fragment stage as it compiles.
 RenderPipeline MakeMeshPipeline(
     LibraryCache &, FunctionRef mesh, std::optional<FunctionRef> fragment, const PassFormats &,
     const std::vector<BlendState> &blends = {}, std::optional<DepthState> depth = {}, const NS::Array *fragment_functions = nullptr
 );
 
 struct ComputePipeline {
-    ComputePipeline(LibraryCache &, FunctionRef);
+    // A pipeline with binary functions links them as it compiles, outside the archive.
+    ComputePipeline(LibraryCache &, FunctionRef, const NS::Array *functions = nullptr);
 
     void Bind(ComputeEncoder) const;
 
