@@ -109,7 +109,7 @@ void MeshPipelines::PrewarmAsync() {
                 try {
                     mtl::ComputePipeline pipeline{*cache, PassFunction(MeshPass(i))};
                     const std::scoped_lock lock{Mutex};
-                    if (!Pipelines[i]) Pipelines[i].emplace(std::move(pipeline));
+                    if (pipeline.PipelineState && !Pipelines[i]) Pipelines[i].emplace(std::move(pipeline));
                 } catch (...) {
                     // A failed pass compiles again on foreground use, which reports its error.
                 }

@@ -4,6 +4,7 @@
 
 #include "metal/MetalCpp.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <format>
 #include <objc/message.h>
@@ -38,6 +39,9 @@ void ComputePipeline::Bind(ComputeEncoder encoder) const {
 }
 
 namespace {
+// The size the directory of set archives stays under.
+constexpr uintmax_t MaxSetBytes{512u << 20};
+
 bool DepsUnchanged(std::span<const std::pair<std::filesystem::path, std::filesystem::file_time_type>> deps, const std::filesystem::path &root) {
     std::error_code ec;
     for (const auto &[relative, mtime] : deps) {
@@ -118,6 +122,14 @@ std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> MakeIntersection
     return std::make_shared<const Resident<MTL::IntersectionFunctionTable>>(cache.Ctx, std::move(table));
 }
 
+// The archive at `path`, or empty for a path without a file or with one Metal does not accept.
+NS::SharedPtr<MTL4::Archive> OpenArchive(const Context &ctx, const std::filesystem::path &path) {
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::exists(path, ec)) return {};
+    NS::Error *error = nullptr;
+    return NS::TransferPtr(ctx.Device->newArchive(NS::URL::fileURLWithPath(Str(path.string()).get()), &error));
+}
+
 // Metal builds a serializer's capture in a directory under the user cache and never removes it.
 // The first captured pipeline creates the directory, and a private method of the capture's binary archive reports its path.
 // The result is empty unless the reported path has the shape of a capture directory.
@@ -137,16 +149,16 @@ std::filesystem::path CaptureDirectory(MTL4::PipelineDataSetSerializer *serializ
 }
 } // namespace
 
-LibraryCache::LibraryCache(const Context &ctx, std::filesystem::path shaders_dir, std::filesystem::path archive, ArchiveMode mode)
-    : Ctx(ctx), ShadersDir(std::move(shaders_dir)), ArchivePath(std::move(archive)), Mode(mode) {
+LibraryCache::LibraryCache(const Context &ctx, std::filesystem::path shaders_dir, std::filesystem::path archive, ArchiveMode mode, std::filesystem::path sets)
+    : Ctx(ctx), ShadersDir(std::move(shaders_dir)), ArchivePath(std::move(archive)), SetsDir(std::move(sets)), Mode(mode) {
     const AutoreleaseScope pool;
     // Shader validation requires live instrumentation and cannot use binary pipeline archives.
     if (const auto *validation = std::getenv("MTL_SHADER_VALIDATION"); validation && std::atoi(validation) != 0) {
         ArchivePath.clear();
+        SetsDir.clear();
         Mode = ArchiveMode::Read;
     }
-    NS::Error *error = nullptr;
-    auto opened = ArchivePath.empty() ? NS::SharedPtr<MTL4::Archive>{} : NS::TransferPtr(Ctx.Device->newArchive(NS::URL::fileURLWithPath(Str(ArchivePath.string()).get()), &error));
+    auto opened = OpenArchive(Ctx, ArchivePath);
     const auto compiler_descriptor = NS::TransferPtr(MTL4::CompilerDescriptor::alloc()->init());
     if (Mode == ArchiveMode::Write) {
         // A compiler with a serializer reads the system compile cache but never adds to it.
@@ -162,17 +174,57 @@ LibraryCache::LibraryCache(const Context &ctx, std::filesystem::path shaders_dir
     } else {
         Archive = std::move(opened);
     }
-    error = nullptr;
+    NS::Error *error = nullptr;
     Compiler = NS::TransferPtr(Ctx.Device->newCompiler(compiler_descriptor.get(), &error));
     if (!Compiler) {
         throw std::runtime_error(std::format("Failed to create the Metal pipeline compiler:\n{}", error ? error->localizedDescription()->utf8String() : "unknown"));
     }
 }
 
-std::unique_ptr<LibraryCache> LibraryCache::CompileCache() const {
-    auto cache = std::make_unique<LibraryCache>(Ctx, ShadersDir, ArchivePath, ArchiveMode::Read);
-    cache->CompileOnly = true;
-    return cache;
+bool LibraryCache::LoadSet(std::string_view name, const std::function<void()> &create) {
+    if (Mode != ArchiveMode::Read) return false;
+    const AutoreleaseScope pool;
+    const auto path = SetsDir.empty() ? std::filesystem::path{} : SetsDir / std::format("{}.mtl4a", name);
+    SetArchive = OpenArchive(Ctx, path);
+    LoadingSet = true;
+    Absent = false;
+    // A set whose creation fails counts as absent, and its compile reports the error.
+    try {
+        create();
+    } catch (...) {
+        Absent = true;
+    }
+    LoadingSet = false;
+    const bool complete = !Absent;
+    std::error_code ec;
+    if (SetArchive && complete) std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+    SetArchive.reset();
+    return complete;
+}
+
+bool LibraryCache::CompileSet(std::string_view name, const std::function<void(LibraryCache &)> &create) const {
+    if (SetsDir.empty()) return false;
+    {
+        LibraryCache cache{Ctx, ShadersDir, SetsDir / std::format("{}.mtl4a", name), ArchiveMode::Write};
+        cache.CompileOnly = true;
+        create(cache);
+        if (!cache.WriteArchive()) return false;
+    }
+    struct File {
+        std::filesystem::path Path;
+        std::filesystem::file_time_type Time;
+        uintmax_t Size;
+    };
+    std::vector<File> files;
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator{SetsDir, ec}) {
+        if (entry.path().extension() == ".mtl4a") files.emplace_back(entry.path(), entry.last_write_time(ec), entry.file_size(ec));
+    }
+    std::ranges::sort(files, std::greater{}, &File::Time);
+    for (uintmax_t total = 0; const auto &file : files) {
+        if ((total += file.Size) > MaxSetBytes) std::filesystem::remove(file.Path, ec);
+    }
+    return true;
 }
 
 std::unique_ptr<LibraryCache> LibraryCache::PrewarmCache() const {
@@ -187,7 +239,7 @@ LibraryCache::~LibraryCache() {
         std::error_code ec;
         std::filesystem::remove_all(CaptureDirectory(Serializer.get()), ec);
     }
-    AutoreleaseScope::Release(Entries, Archive, Lookup, Compiler, Serializer);
+    AutoreleaseScope::Release(Entries, Archive, SetArchive, Lookup, Compiler, Serializer);
 }
 
 bool LibraryCache::WriteArchive() {
@@ -209,21 +261,27 @@ bool LibraryCache::WriteArchive() {
 }
 
 NS::SharedPtr<MTL::ComputePipelineState> LibraryCache::FindComputePipeline(const MTL4::ComputePipelineDescriptor *descriptor) const {
-    if (!Archive) return {};
     const AutoreleaseScope pool;
-    NS::Error *error = nullptr;
-    auto state = NS::TransferPtr(Archive->newComputePipelineState(descriptor, &error));
-    if (state) ++ArchiveHits;
-    return state;
+    for (auto *archive : {SetArchive.get(), Archive.get()}) {
+        NS::Error *error = nullptr;
+        if (auto state = archive ? NS::TransferPtr(archive->newComputePipelineState(descriptor, &error)) : NS::SharedPtr<MTL::ComputePipelineState>{}) {
+            ++ArchiveHits;
+            return state;
+        }
+    }
+    return {};
 }
 
 NS::SharedPtr<MTL::RenderPipelineState> LibraryCache::FindRenderPipeline(const MTL4::PipelineDescriptor *descriptor) const {
-    if (!Archive) return {};
     const AutoreleaseScope pool;
-    NS::Error *error = nullptr;
-    auto state = NS::TransferPtr(Archive->newRenderPipelineState(descriptor, &error));
-    if (state) ++ArchiveHits;
-    return state;
+    for (auto *archive : {SetArchive.get(), Archive.get()}) {
+        NS::Error *error = nullptr;
+        if (auto state = archive ? NS::TransferPtr(archive->newRenderPipelineState(descriptor, &error)) : NS::SharedPtr<MTL::RenderPipelineState>{}) {
+            ++ArchiveHits;
+            return state;
+        }
+    }
+    return {};
 }
 
 MTL::Library *LibraryCache::Get(const std::filesystem::path &relative_path, const std::vector<std::string> &defines) {
@@ -283,7 +341,13 @@ RenderPipeline MakeRenderPipeline(
         const auto linking = NS::TransferPtr(MTL4::RenderPipelineDynamicLinkingDescriptor::alloc()->init());
         linking->fragmentLinkingDescriptor()->setBinaryLinkedFunctions(fragment_functions);
         state = NS::TransferPtr(cache.PipelineCompiler()->newRenderPipelineState(descriptor.get(), linking.get(), cache.CompileOptions(), &error));
-    } else if (!state) state = NS::TransferPtr(cache.PipelineCompiler()->newRenderPipelineState(descriptor.get(), cache.CompileOptions(), &error));
+    } else if (!state) {
+        if (cache.ArchiveOnly()) {
+            cache.NotePipelineAbsent();
+            return {};
+        }
+        state = NS::TransferPtr(cache.PipelineCompiler()->newRenderPipelineState(descriptor.get(), cache.CompileOptions(), &error));
+    }
     if (!state) throw std::runtime_error(std::format("Failed to create the {} pipeline for '{}':\n{}", family, primary.Name, error ? error->localizedDescription()->utf8String() : "unknown"));
     if (!archive_hit) cache.NotePipelineCreated();
     auto intersections = fragment ? MakeIntersectionTable(cache, *fragment, state.get(), MTL::RenderStageFragment) : nullptr;
@@ -328,7 +392,10 @@ ComputePipeline::ComputePipeline(LibraryCache &cache, FunctionRef fn, const NS::
         linking->setBinaryLinkedFunctions(functions);
         PipelineState = NS::TransferPtr(cache.PipelineCompiler()->newComputePipelineState(descriptor.get(), linking.get(), cache.CompileOptions(), &error));
     } else if (!PipelineState) {
-        if (cache.ArchiveOnly()) throw std::runtime_error(std::format("Offline compute pipeline is absent: '{}'", fn.Name));
+        if (cache.ArchiveOnly()) {
+            cache.NotePipelineAbsent();
+            return;
+        }
         PipelineState = NS::TransferPtr(cache.PipelineCompiler()->newComputePipelineState(descriptor.get(), cache.CompileOptions(), &error));
     }
     if (!PipelineState) {

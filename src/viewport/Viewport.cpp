@@ -431,7 +431,7 @@ void InitEngine(state::Registry &r, state::Registry *shading_owner) {
     // The registry borrows what the mtl::Gpu holds for the whole process, and reaches what the mtl::Gpu recompiles through it.
     auto &gpu = r.Resources.get<mtl::Gpu>();
     const auto &ctx = r.Resources.borrow(gpu.get<mtl::Context>());
-    r.Resources.borrow(gpu.emplace<mtl::LibraryCache>(ctx, Paths::Shaders(), Paths::Base() / "cache" / "Pipelines.mtl4a"));
+    r.Resources.borrow(gpu.emplace<mtl::LibraryCache>(ctx, Paths::Shaders(), Paths::Base() / "cache" / "Pipelines.mtl4a", mtl::ArchiveMode::Read, Paths::UserData() / "cache" / "pipelines"));
     r.Resources.borrow(gpu.emplace<ViewportConsumerFence>());
     InitRenderStoreContext(r, ctx, shading_owner);
     auto &slots = r.Resources.get<mtl::BindlessSet>();

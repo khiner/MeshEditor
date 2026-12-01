@@ -26,25 +26,17 @@ struct PbrVariant {
     mtl::RenderDriver *PatternList{};
 };
 
-// The material preview's lit pipeline for the features, writing radiance to one HDR color attachment.
-
-// The feature masks of the variants the pipeline archive holds.
-inline constexpr auto ArchivedVariants = [] {
-    using enum PbrFeature;
-    constexpr auto scene = FeatureBit(SceneLights), lines = FeatureBit(NonTriangleTopology), patterns = FeatureBit(Patterns);
-    constexpr auto lights = scene | AreaLights, lit = lights | OpaqueReceiver | OpaqueShadows | TraceDiffuse | TraceReflections | RayTracing;
-    return std::array{PbrFeatureMask{}, patterns, lines, lines | patterns, scene, scene | patterns, scene | lines, scene | lines | patterns, lit, lit | patterns, lights | patterns};
-}();
-
 // Specializes PBR pipelines to the features each viewport shades with and to the output attachments.
 // Variants stay compiled, so a frame in flight keeps the pipelines it bound.
+// A variant loads from its own archive file, or compiles and writes it.
+// The files trade disk space for knowing at once whether a variant is compiled, which Metal's compile cache cannot report.
 struct PbrCompiler {
     PbrCompiler(mtl::LibraryCache &, mtl::PassFormats scene);
 
     // The variant for the mask, compiled on first use.
     // A mask with the patterns feature links the programs of `programs` into its pattern list pass.
     const PbrVariant &Variant(PbrFeatureMask, mtl::ProgramRegistry *programs);
-    // Whether Variant returns the mask's variant without a long compile, which is always so without Background and for an archived variant.
+    // Whether Variant returns the mask's variant without a long compile, which is always so without Background.
     // A mask that would compile starts compiling in the background instead, one mask at a time, and is ready once that finishes.
     bool Ready(PbrFeatureMask);
     // Whether a background compile is running.
@@ -57,9 +49,12 @@ private:
     mtl::LibraryCache &Libraries;
     mtl::PassFormats SceneFormats;
     std::vector<PbrVariant> Variants;
-    // The compile of a mask's pipelines into the system compile cache on a background thread, which returns the mask.
-    std::future<PbrFeatureMask> Warm;
-    std::vector<PbrFeatureMask> Warmed; // The masks whose pipelines the cache holds.
+    // The compile of a mask's archive on a background thread, which returns the mask.
+    std::future<PbrFeatureMask> Compile;
+    std::vector<PbrFeatureMask> Compiled; // The masks whose compiles ended.
+
+    // The variant from its archive, or empty when the archive does not supply every pipeline.
+    std::optional<PbrVariant> Load(PbrFeatureMask);
 };
 
 struct MainPipeline {

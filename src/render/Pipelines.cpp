@@ -7,6 +7,8 @@
 #include "metal/Gpu.h"
 #include "state/Registry.h"
 
+#include <format>
+
 using mtl::AdditiveBlend, mtl::Blend, mtl::NoBlend, mtl::NoWrite, mtl::PremultipliedBlend;
 using mtl::BlendState, mtl::DepthState, mtl::FunctionConstant, mtl::FunctionRef, mtl::PassFormats, mtl::RenderPipeline;
 
@@ -87,16 +89,11 @@ RenderPipeline MeshletElementRaster(mtl::LibraryCache &libraries, FunctionRef me
         FunctionRef{"SelectionElementPick.metal", "SelectionElementPickFragment"};
     return CreateMeshPipeline(libraries, fragment, SelectionFormats(), {}, xray ? DepthOff : DepthTestNoWriteGreaterEqual, std::move(mesh));
 }
-} // namespace
-
-PbrCompiler::PbrCompiler(mtl::LibraryCache &libraries, PassFormats scene) : Libraries(libraries), SceneFormats(std::move(scene)) {}
-
-const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask, mtl::ProgramRegistry *programs) {
-    const auto it = std::ranges::find(Variants, mask, &PbrVariant::Mask);
-    if (it != Variants.end()) return *it;
+// The variant's pipelines other than its pattern list pass, which links programs outside any archive.
+PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats, PbrFeatureMask mask) {
     const auto raster = mask & ~(FeatureBit(PbrFeature::TraceDiffuse) | PbrFeature::TraceReflections);
     const auto visibility = [&](PbrFeatureMask features) {
-        return mtl::MakeRenderPipeline(Libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, PbrFunction("PbrVisibilityFragment", features), SceneFormats, std::vector<BlendState>{Blend}, DepthOff);
+        return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, PbrFunction("PbrVisibilityFragment", features), formats, std::vector<BlendState>{Blend}, DepthOff);
     };
     const bool transmission = HasFeature(mask, PbrFeature::Transmission);
     // A blended surface traces its shadows as it shades.
@@ -104,24 +101,17 @@ const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask, mtl::ProgramRegistry
     const bool non_triangle = HasFeature(mask, PbrFeature::NonTriangleTopology), patterns = HasFeature(mask, PbrFeature::Patterns);
     PbrVariant variant{
         .Mask = mask,
-        .Transparent = mtl::MakeMeshPipeline(Libraries, patterns ? MeshletSplitVertex("MeshletForwardMesh", non_triangle) : MeshletVertex(non_triangle), transparent("PbrTransparentFragment"), SceneFormats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual),
+        .Transparent = mtl::MakeMeshPipeline(libraries, patterns ? MeshletSplitVertex("MeshletForwardMesh", non_triangle) : MeshletVertex(non_triangle), transparent("PbrTransparentFragment"), formats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual),
         .Visibility = visibility(raster),
         .Prepass = transmission ? std::optional{visibility(raster | PbrFeature::TransmissionPrepass)} : std::nullopt,
     };
     if (patterns) {
-        const auto mesh = MeshletSplitVertex("MeshletPatternMesh", non_triangle);
-        variant.TransparentPatterns = mtl::MakeMeshPipeline(Libraries, mesh, transparent("PbrTransparentPatternFragment"), SceneFormats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual);
-        // A background compile passes no programs, and leaves the pattern list pass, which links them, to the variant's first use.
-        if (programs) {
-            variant.PatternList = &mtl::AddDriver(*programs, [&libraries = Libraries, mesh, depth = SceneFormats.Depth](const NS::Array *functions) {
-                return mtl::MakeMeshPipeline(libraries, mesh, FunctionRef{.Path = "SurfacePattern.metal", .Name = "SurfacePatternListFragment", .BinaryLinking = true}, {{}, depth}, {}, DepthTestNoWriteGreaterEqual, functions);
-            });
-        }
+        variant.TransparentPatterns = mtl::MakeMeshPipeline(libraries, MeshletSplitVertex("MeshletPatternMesh", non_triangle), transparent("PbrTransparentPatternFragment"), formats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual);
     }
     if (HasFeature(mask, PbrFeature::RayTracing)) {
         const auto triangles = mask & ~FeatureBit(PbrFeature::NonTriangleTopology);
         const auto kernel = [&](const char *name, PbrFeatureMask features, const char *library = "RayLighting.metal") {
-            return mtl::ComputePipeline{Libraries, PbrFunction(name, features, library, true)};
+            return mtl::ComputePipeline{libraries, PbrFunction(name, features, library, true)};
         };
         variant.RayDirect = kernel("PbrRayDirect", mask, HasFeature(mask, PbrFeature::BoundedAreaShadows) ? "RayDirectBounded.metal" : "RayLighting.metal");
         if (HasFeature(mask, PbrFeature::AreaLights) && !HasFeature(mask, PbrFeature::MultipleShadowSamples) && !transmission && !HasFeature(mask, PbrFeature::AlphaBlend)) {
@@ -142,27 +132,65 @@ const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask, mtl::ProgramRegistry
         if (HasFeature(mask, PbrFeature::Patterns)) variant.ShadeResume = kernel("PbrRayShade", (triangles & ~FeatureBit(PbrFeature::OpaqueReceiver)) | PbrFeature::PatternResume);
         variant.Reconstruct = kernel("RayReconstruct", triangles);
     }
-    return Variants.emplace_back(std::move(variant));
+    return variant;
+}
+
+std::string VariantSet(PbrFeatureMask mask) { return std::format("Pbr{:08x}", mask); }
+
+// Writes the variant's archive, and returns false for a failed compile, which the variant's first use reports.
+bool CompileVariant(const mtl::LibraryCache &libraries, const PassFormats &formats, PbrFeatureMask mask) {
+    try {
+        return libraries.CompileSet(VariantSet(mask), [&](mtl::LibraryCache &cache) { MakeVariant(cache, formats, mask); });
+    } catch (...) {
+        return false;
+    }
+}
+} // namespace
+
+PbrCompiler::PbrCompiler(mtl::LibraryCache &libraries, PassFormats scene) : Libraries(libraries), SceneFormats(std::move(scene)) {}
+
+std::optional<PbrVariant> PbrCompiler::Load(PbrFeatureMask mask) {
+    std::optional<PbrVariant> variant;
+    if (!Libraries.LoadSet(VariantSet(mask), [&] { variant = MakeVariant(Libraries, SceneFormats, mask); })) return {};
+    return variant;
+}
+
+const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask, mtl::ProgramRegistry *programs) {
+    auto it = std::ranges::find(Variants, mask, &PbrVariant::Mask);
+    if (it == Variants.end()) {
+        auto variant = Load(mask);
+        if (!variant && !std::ranges::contains(Compiled, mask) && CompileVariant(Libraries, SceneFormats, mask)) variant = Load(mask);
+        // A variant its archive does not supply compiles here, which reports the error.
+        it = Variants.insert(it, variant ? std::move(*variant) : MakeVariant(Libraries, SceneFormats, mask));
+    }
+    if (programs && HasFeature(mask, PbrFeature::Patterns) && !it->PatternList) {
+        it->PatternList = &mtl::AddDriver(*programs, [&libraries = Libraries, non_triangle = HasFeature(mask, PbrFeature::NonTriangleTopology), depth = SceneFormats.Depth](const NS::Array *functions) {
+            return mtl::MakeMeshPipeline(libraries, MeshletSplitVertex("MeshletPatternMesh", non_triangle), FunctionRef{.Path = "SurfacePattern.metal", .Name = "SurfacePatternListFragment", .BinaryLinking = true}, {{}, depth}, {}, DepthTestNoWriteGreaterEqual, functions);
+        });
+    }
+    return *it;
 }
 
 bool PbrCompiler::Ready(PbrFeatureMask mask) {
-    if (!Background || std::ranges::contains(Variants, mask, &PbrVariant::Mask) || std::ranges::contains(ArchivedVariants, mask)) return true;
-    if (Warm.valid()) {
+    if (!Background || std::ranges::contains(Variants, mask, &PbrVariant::Mask)) return true;
+    if (Compile.valid()) {
         if (Compiling()) return false;
-        Warmed.push_back(Warm.get());
+        Compiled.push_back(Compile.get());
     }
-    if (std::ranges::contains(Warmed, mask)) return true;
-    Warm = std::async(std::launch::async, [&libraries = Libraries, formats = SceneFormats, mask] {
-        // A failed compile leaves the variant to compile on its first use, which reports the error.
-        try {
-            PbrCompiler{*libraries.CompileCache(), formats}.Variant(mask, nullptr);
-        } catch (...) {}
+    if (auto variant = Load(mask)) {
+        Variants.push_back(std::move(*variant));
+        return true;
+    }
+    // A variant whose archive a compile did not supply compiles on its first use.
+    if (std::ranges::contains(Compiled, mask)) return true;
+    Compile = std::async(std::launch::async, [&libraries = Libraries, formats = SceneFormats, mask] {
+        CompileVariant(libraries, formats, mask);
         return mask;
     });
     return false;
 }
 
-bool PbrCompiler::Compiling() const { return Warm.valid() && Warm.wait_for(std::chrono::seconds{0}) != std::future_status::ready; }
+bool PbrCompiler::Compiling() const { return Compile.valid() && Compile.wait_for(std::chrono::seconds{0}) != std::future_status::ready; }
 
 MainPipeline::MainPipeline(mtl::LibraryCache &libraries)
     : Background{CreateBackgroundPipeline(libraries, SceneFormats(), {Blend}, false)},

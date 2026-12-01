@@ -1,7 +1,6 @@
 #include "mesh/MeshPipelines.h"
 #include "metal/ImGuiRenderer.h"
 #include "render/Pipelines.h"
-#include "render/RayTracingScene.h"
 
 #include <fstream>
 #include <print>
@@ -12,11 +11,8 @@ void CreateBuiltinPipelines(mtl::LibraryCache &cache) {
     for (uint32_t i = 0; i < uint32_t(MeshPass::Count); ++i)
         (void)mesh[MeshPass(i)];
     Pipelines render{cache};
-    mtl::ProgramRegistry programs{cache.Ctx};
-    // A device that traces no rays compiles no variant that does.
-    for (const auto mask : ArchivedVariants) {
-        if (!HasFeature(mask, PbrFeature::RayTracing) || TracesRays(cache.Ctx)) (void)render.Main.Compiler.Variant(mask, &programs);
-    }
+    // The variants that shade a scene without features, under the studio environment and under scene lights.
+    for (const auto mask : {PbrFeatureMask{}, FeatureBit(PbrFeature::SceneLights)}) (void)render.Main.Compiler.Variant(mask, nullptr);
     (void)mtl::ImGuiPipeline(cache, mtl::Format::Color);
 }
 } // namespace

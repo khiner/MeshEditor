@@ -29,13 +29,14 @@ struct FunctionConstant {
 
 enum class ArchiveMode : uint8_t {
     Read, // Creates pipelines from the archive and compiles the rest.
-    ReadOnly, // Creates pipelines from the archive only.
+    ReadOnly, // Creates pipelines from the archive only, and leaves one it lacks without a state.
     Write, // Compiles every pipeline, reusing the archive's binaries, for `WriteArchive` to replace the archive with.
 };
 
 // Caches shader libraries until their source or included files change, and creates Metal 4 pipelines through one pipeline archive.
 struct LibraryCache {
-    LibraryCache(const Context &ctx, std::filesystem::path shaders_dir, std::filesystem::path archive = {}, ArchiveMode mode = ArchiveMode::Read);
+    // `sets` is the directory of the per-set archives this cache writes, or empty to write none.
+    LibraryCache(const Context &ctx, std::filesystem::path shaders_dir, std::filesystem::path archive = {}, ArchiveMode mode = ArchiveMode::Read, std::filesystem::path sets = {});
     ~LibraryCache();
     LibraryCache(const LibraryCache &) = delete;
     LibraryCache &operator=(const LibraryCache &) = delete;
@@ -44,9 +45,11 @@ struct LibraryCache {
     MTL::Library *Get(const std::filesystem::path &relative_path, const std::vector<std::string> &defines = {});
     // Independent read-only cache of the same archive, for background pipeline creation.
     std::unique_ptr<LibraryCache> PrewarmCache() const;
-    // Independent cache of the same archive that compiles what the archive lacks, for background compilation.
-    // What it compiles enters the system compile cache, from which this cache then creates the same pipeline without compiling.
-    std::unique_ptr<LibraryCache> CompileCache() const;
+    // Runs `create` with pipelines created only from the set's archive or this cache's, and returns whether none was absent.
+    bool LoadSet(std::string_view name, const std::function<void()> &create);
+    // Writes the set's archive from the pipelines `create` makes through the cache it receives, on any thread, and returns whether it wrote one.
+    // Past the directory's size limit, the least recently loaded archives are deleted.
+    bool CompileSet(std::string_view name, const std::function<void(LibraryCache &)> &create) const;
     void Clear();
     // Replaces the archive with every pipeline this write-mode cache created.
     // Call it once, after the last pipeline.
@@ -54,12 +57,14 @@ struct LibraryCache {
 
     MTL4::Compiler *PipelineCompiler() const { return Compiler.get(); }
     MTL4::CompilerTaskOptions *CompileOptions() const { return Lookup.get(); }
-    bool ArchiveOnly() const { return Mode == ArchiveMode::ReadOnly; }
-    // False for a compile cache, whose pipelines no command binds.
+    bool ArchiveOnly() const { return Mode == ArchiveMode::ReadOnly || LoadingSet; }
+    // False for the cache that compiles a set, whose pipelines no command binds.
     bool BindsPipelines() const { return !CompileOnly; }
     NS::SharedPtr<MTL::ComputePipelineState> FindComputePipeline(const MTL4::ComputePipelineDescriptor *) const;
     NS::SharedPtr<MTL::RenderPipelineState> FindRenderPipeline(const MTL4::PipelineDescriptor *) const;
     void NotePipelineCreated() { ++CompileMisses; }
+    // An archive-only cache leaves a pipeline its archives lack without a state.
+    void NotePipelineAbsent() { Absent = true; }
     uint32_t ArchiveHitCount() const { return ArchiveHits; }
     uint32_t CompileMissCount() const { return CompileMisses; }
     uint32_t BinaryLibraryLoadCount() const { return BinaryLibraries; }
@@ -75,12 +80,15 @@ private:
     };
     std::filesystem::path ShadersDir;
     std::unordered_map<std::string, Entry> Entries;
-    std::filesystem::path ArchivePath;
+    std::filesystem::path ArchivePath, SetsDir;
     ArchiveMode Mode;
     bool CompileOnly{false};
+    bool LoadingSet{false};
+    bool Absent{false}; // Whether the set that is loading lacks a pipeline.
     NS::SharedPtr<MTL4::PipelineDataSetSerializer> Serializer;
     NS::SharedPtr<MTL4::Compiler> Compiler;
     NS::SharedPtr<MTL4::Archive> Archive; // Read modes look pipelines up here.
+    NS::SharedPtr<MTL4::Archive> SetArchive; // The archive of the set that is loading, which lookups try first.
     NS::SharedPtr<MTL4::CompilerTaskOptions> Lookup; // Write mode compiles with the archive as a lookup archive.
     mutable uint32_t ArchiveHits{};
     uint32_t CompileMisses{};

@@ -48,7 +48,7 @@ The notes below cover notable implementation details.
 * Each long-lived buffer is a sparse buffer whose CPU and GPU address ranges map the same 64 KB physical pages, so it grows in place and the CPU and GPU read and write the same memory
 * Undo history stores the pages changed by each CPU or GPU write, and a GPU pass reads an earlier version through a read-only clone that maps those pages at their original offsets
 * Every buffer, texture, and sampler is bound through one bindless argument buffer, and the material preview binds the document's set to draw its materials
-* Pipelines are precompiled into a pipeline archive at build time and specialized by function constants, and any other pipeline compiles in the background while the viewport keeps drawing
+* Pipelines are specialized by function constants. The fixed pipelines and the shading variant without features are precompiled into a pipeline archive at build time. Any other shading variant compiles in the background on first use while the viewport keeps drawing, and loads from its own archive file after that
 * GPU structs and function-constant indices are declared once in `src/gpu/` headers that both C++ and MSL include
 
 ### Overlays and selection
