@@ -1516,11 +1516,24 @@ ImportedObjects ImportObjects(state::Registry &r, const fastgltf::Asset &asset, 
         }
     }
 
-    for (uint32_t node_index = 0; node_index < asset.nodes.size(); ++node_index) {
-        if (!plan.IsObjectEmitted[node_index] || instanced[node_index]) continue;
-        const auto parent = plan.NearestObjectAncestor[node_index];
-        if (!parent) continue;
-        if (const auto parent_entity = objects.Of(*parent); parent_entity != state::Null) SetParent(r, objects.Of(node_index), parent_entity);
+    // Objects link in file order: each scene's nodes in scene order, skipping those an earlier scene holds, each followed by its children in order.
+    std::vector<bool> linked(asset.nodes.size(), false);
+    const auto link = [&](this const auto &self, uint32_t node_index) -> void {
+        if (linked[node_index]) return;
+        linked[node_index] = true;
+        if (plan.IsObjectEmitted[node_index]) {
+            const auto parent = instanced[node_index] ? std::nullopt : plan.NearestObjectAncestor[node_index];
+            const auto parent_entity = parent ? objects.Of(*parent) : state::Null;
+            for (const auto &[_, e] : objects.OfNode(node_index)) SetParent(r, e, parent_entity);
+        }
+        for (const auto child_raw : asset.nodes[node_index].children) {
+            if (const auto child = ToIndex(child_raw, asset.nodes.size()); child && plan.Parents[*child] == node_index) self(*child);
+        }
+    };
+    for (const auto &scene : asset.scenes) {
+        for (const auto root_raw : scene.nodeIndices) {
+            if (const auto root = ToIndex(root_raw, asset.nodes.size())) link(*root);
+        }
     }
 
     for (uint32_t node_index = 0; node_index < asset.nodes.size(); ++node_index) {
@@ -1946,10 +1959,9 @@ ImportedArmatures ImportArmatures(state::Registry &r, const fastgltf::Asset &ass
                 }
             }
         }
-        ClearParents(r, skinned);
-        for (const auto mesh_object_entity : skinned) SetParent(r, mesh_object_entity, armature_entity);
-
+        // The bones link first below the armature, ahead of its skinned meshes.
         ::CreateBoneEntities(r, meshes, armature_entity, armature_data_entity);
+        for (const auto mesh_object_entity : skinned) SetParent(r, mesh_object_entity, armature_entity);
         const auto &bone_entities = r.get<const ArmatureObject>(armature_entity).BoneEntities;
         for (uint32_t i = 0; i < armature.Bones.size(); ++i) {
             const auto joint_node_index = armature.Bones[i].JointNodeIndex;

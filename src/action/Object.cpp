@@ -315,10 +315,10 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const ClearParent &a) {
                 std::vector<state::Entity> targets;
                 ForEachObjectTarget(r, a.Target, [&](state::Entity e) {
-                    if (r.valid(e)) targets.push_back(e);
+                    if (r.valid(e) && ParentOrNull(r, e) != state::Null) targets.push_back(e);
                 });
                 SortUnique(targets);
-                ::ClearParents(r, targets);
+                for (const auto e : targets) ::SetParent(r, e, state::Null);
             },
             [&](const SetParent &a) {
                 if (!r.all_of<ObjectKind>(a.Entity) || !r.all_of<ObjectKind>(a.Parent) || r.any_of<SubElementOf, BoneIndex>(a.Entity) || r.any_of<SubElementOf, BoneIndex>(a.Parent)) return action::Fail(r, "Parenting requires two scene objects");

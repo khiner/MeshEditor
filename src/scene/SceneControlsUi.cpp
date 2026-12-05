@@ -725,6 +725,11 @@ void DrawViewportStyle(state::Registry &r) {
 }
 
 static void RenderObjectTree(state::Registry &r) {
+    ui::ChoiceCombo("Sort", r.get<const OutlinerRows>(state::Document).Sort, field::EnumValues<OutlinerRows::SortKind>, [](auto sort) { return field::EnumLabel(sort); }, [&](auto sort) {
+        auto &edited = r.edit<OutlinerRows>(state::Document);
+        edited.Sort = sort;
+        BuildOutlinerRows(r, edited); });
+    ui::Describe("Sort", "Order each level's rows by scene order or by name");
     PushStyleVar(ImGuiStyleVar_ItemSpacing, {GetStyle().ItemSpacing.x, 0.f});
 
     const auto ToSelectionUserData = [](state::Entity e) -> ImGuiSelectionUserData { return ImGuiSelectionUserData(uint32_t(e)); };

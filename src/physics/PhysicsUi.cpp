@@ -3,6 +3,7 @@
 #include "PhysicsSystem.h"
 #include "action/Physics.h"
 #include "scene/Entity.h"
+#include "scene/SceneGraph.h"
 #include "timeline/Timeline.h"
 #include "ui/ChoiceCombo.h"
 #include "ui/FieldEdit.h"
@@ -363,9 +364,13 @@ void physics_ui::RenderEntityProperties(state::Registry &r, state::Entity entity
             "Connected node", cn != state::Null && r.valid(cn) ? cn : state::Null,
             [&] {
                 std::vector<state::Entity> nodes{state::Null};
-                for (const auto ne : r.view<const SceneChildren>()) {
-                    if (ne != entity) nodes.push_back(ne);
-                }
+                const auto add = [&](this const auto &self, state::Entity parent) -> void {
+                    for (const auto ne : Children{&r, parent}) {
+                        if (ne != entity) nodes.push_back(ne);
+                        self(ne);
+                    }
+                };
+                add(state::Null);
                 return nodes;
             },
             [&](state::Entity e) { return e == state::Null ? std::string{"None"} : GetName(r, e); },

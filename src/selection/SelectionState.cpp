@@ -168,6 +168,39 @@ void ComputeSelectedAncestors(const state::Registry &r, std::span<const state::E
     for (const auto e : selected) mark(e);
     for (const auto e : r.view<const BoneSelection>()) mark(e);
 }
+
+// Orders names as Blender's outliner sorts them: ignoring case, with runs of digits compared by value and a period before any other character.
+int CompareNames(std::string_view a, std::string_view b) {
+    const auto at = [](std::string_view s, size_t i) { return i < s.size() ? s[i] : '\0'; };
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    const auto lower = [](char c) { return uint8_t(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); };
+    // The difference in leading zeros of the first runs of digits of equal value that have one.
+    int tiebreaker = 0;
+    for (size_t i = 0, j = 0;; ++i, ++j) {
+        if (digit(at(a, i)) && digit(at(b, j))) {
+            auto zi = i, zj = j;
+            while (at(a, zi) == '0') ++zi;
+            while (at(b, zj) == '0') ++zj;
+            size_t n = 0;
+            while (digit(at(a, zi + n)) && digit(at(b, zj + n))) ++n;
+            if (digit(at(a, zi + n))) return 1;
+            if (digit(at(b, zj + n))) return -1;
+            if (const auto c = a.substr(zi, n).compare(b.substr(zj, n)); c != 0) return c < 0 ? -1 : 1;
+            if (tiebreaker == 0 && zi - i != zj - j) tiebreaker = zi - i > zj - j ? 1 : -1;
+            i = zi + n;
+            j = zj + n;
+        }
+        if (at(a, i) == '\0' || at(b, j) == '\0') break;
+        if (const auto ca = lower(at(a, i)), cb = lower(at(b, j)); ca != cb) {
+            if (ca == '.') return -1;
+            if (cb == '.') return 1;
+            return ca < cb ? -1 : 1;
+        }
+    }
+    if (tiebreaker != 0) return tiebreaker;
+    const auto c = a.compare(b);
+    return int(c > 0) - int(c < 0);
+}
 } // namespace
 
 EditPrimaries ComputeEditPrimaries(const state::Registry &r) {
@@ -197,11 +230,17 @@ void BuildOutlinerRows(const state::Registry &r, OutlinerRows &out) {
     const auto scene = out.Scene = FrameScene(r);
     out.Rows.clear();
     out.RowOf.assign(r.EntityCapacity(), UINT32_MAX);
-    const auto roots = SortedEntities(r.view<const Name>() | std::views::filter([&](state::Entity e) { return ParentOrNull(r, e) == state::Null && InScene(r, e, scene); }));
-    // Depth-first, so each open row's subtree follows it with its children in sibling order.
+    // Depth-first, so each open row's subtree follows it with its children in the chosen order.
+    const bool alphabetical = out.Sort == OutlinerRows::SortKind::Alphabetical;
     std::vector<std::pair<state::Entity, uint32_t>> pending;
-    std::vector<state::Entity> children;
-    for (const auto root : roots | std::views::reverse) pending.emplace_back(root, 0u);
+    std::vector<std::pair<std::string, state::Entity>> level;
+    const auto push_level = [&](auto &&entities, uint32_t depth) {
+        level.clear();
+        for (const auto e : entities) level.emplace_back(alphabetical ? GetName(r, e) : std::string{}, e);
+        if (alphabetical) std::ranges::stable_sort(level, [](const auto &a, const auto &b) { return CompareNames(a.first, b.first) < 0; });
+        for (const auto &[_, e] : level | std::views::reverse) pending.emplace_back(e, depth);
+    };
+    push_level(Children{&r, state::Null} | std::views::filter([&](state::Entity e) { return InScene(r, e, scene); }), 0u);
     while (!pending.empty()) {
         const auto [e, depth] = pending.back();
         pending.pop_back();
@@ -209,9 +248,7 @@ void BuildOutlinerRows(const state::Registry &r, OutlinerRows &out) {
         const bool has_children = links && links->FirstChild != state::Null;
         out.RowOf[state::Index(e)] = uint32_t(out.Rows.size());
         out.Rows.push_back({e, depth, has_children});
-        if (!has_children || !out.Open.contains(e)) continue;
-        children.assign_range(Children{&r, e});
-        for (const auto child : children | std::views::reverse) pending.emplace_back(child, depth + 1u);
+        if (has_children && out.Open.contains(e)) push_level(Children{&r, e}, depth + 1u);
     }
 }
 

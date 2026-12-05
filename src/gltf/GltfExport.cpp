@@ -446,7 +446,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         state::Entity Entity{state::Null};
         std::vector<state::Entity> Instances;
         std::optional<uint32_t> Parent;
-        // Dense child indices in source sibling order, offset-collider children last.
+        // Dense child indices: the children of each parent entity in scene order, those runs merged by source sibling place, and offset-collider children last.
         std::vector<uint32_t> Children;
         std::optional<uint32_t> OffsetChild;
         state::Entity OffsetOwner{state::Null};
@@ -454,6 +454,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     };
     std::vector<ExportNode> nodes;
     std::unordered_map<state::Entity, uint32_t> node_index_of;
+    const auto scene_order = SceneOrder(r);
     {
         std::map<uint32_t, std::vector<state::Entity>> entities_by_source;
         for (const auto [e, node] : r.view<const GltfNode>().each()) {
@@ -488,18 +489,27 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             node_index_of[bone] = uint32_t(nodes.size());
             nodes.emplace_back().Entity = bone;
         }
-        std::vector<std::vector<std::pair<uint32_t, uint32_t>>> children(nodes.size());
+        // A node's child with its entity's parent and scene order, and its source sibling place.
+        struct Child {
+            state::Entity Parent;
+            uint32_t Order, Sibling, Node;
+        };
+        std::vector<std::vector<Child>> children(nodes.size());
+        const auto child_of = [&](uint32_t ni, std::optional<uint32_t> sibling) {
+            const auto e = nodes[ni].Entity;
+            return Child{ParentOrNull(r, e), scene_order[state::Index(e)], sibling.value_or(UINT32_MAX), ni};
+        };
         for (uint32_t ni = 0; ni < nodes.size(); ++ni) {
             const auto *node = r.try_get<const GltfNode>(nodes[ni].Entity);
             if (node && node->Parent) {
                 const auto pit = source_to_dense.find(*node->Parent);
                 if (pit == source_to_dense.end()) continue;
                 nodes[ni].Parent = pit->second;
-                children[pit->second].emplace_back(node->Sibling.value_or(ni), ni);
+                children[pit->second].push_back(child_of(ni, node->Sibling));
             } else if (!node) {
                 if (const auto parent = node_index_of.find(ParentOrNull(r, nodes[ni].Entity)); parent != node_index_of.end()) {
                     nodes[ni].Parent = parent->second;
-                    children[parent->second].emplace_back(ni, ni);
+                    children[parent->second].push_back(child_of(ni, {}));
                 }
             }
         }
@@ -511,12 +521,24 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             auto &node = nodes.emplace_back();
             node.Parent = ni;
             node.OffsetOwner = nodes[ni].Entity;
-            children.emplace_back();
-            children[ni].emplace_back(std::numeric_limits<uint32_t>::max(), child);
         }
-        for (uint32_t ni = 0; ni < nodes.size(); ++ni) {
-            std::ranges::sort(children[ni], {}, &std::pair<uint32_t, uint32_t>::first);
-            for (const auto &[_, child] : children[ni]) nodes[ni].Children.emplace_back(child);
+        for (uint32_t ni = 0; ni < children.size(); ++ni) {
+            auto &listed = children[ni];
+            std::ranges::sort(listed, {}, [](const Child &c) { return std::tuple{state::Integral(c.Parent), c.Order, c.Sibling}; });
+            // Each run's next child in turn, the one of least source sibling place first.
+            std::vector<std::pair<size_t, size_t>> runs;
+            for (size_t begin = 0; begin < listed.size();) {
+                auto end = begin + 1u;
+                while (end < listed.size() && listed[end].Parent == listed[begin].Parent) ++end;
+                runs.emplace_back(begin, end);
+                begin = end;
+            }
+            while (true) {
+                const auto next = std::ranges::min_element(runs, {}, [&](const auto &run) { return run.first < run.second ? std::pair{false, listed[run.first].Sibling} : std::pair{true, 0u}; });
+                if (next == runs.end() || next->first == next->second) break;
+                nodes[ni].Children.emplace_back(listed[next->first++].Node);
+            }
+            if (nodes[ni].OffsetChild) nodes[ni].Children.emplace_back(*nodes[ni].OffsetChild);
         }
     }
 
@@ -559,6 +581,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             if (entity == state::Null || nodes[ni].Parent || !InScene(r, entity, scene)) continue;
             roots.emplace_back(ni);
         }
+        std::ranges::sort(roots, {}, [&](size_t ni) { return scene_order[state::Index(nodes[ni].Entity)]; });
         return roots;
     };
 

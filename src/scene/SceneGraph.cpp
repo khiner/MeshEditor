@@ -9,27 +9,42 @@
 #include "scene/SceneChanges.h"
 
 namespace {
-void SetFirstChild(state::Registry &r, state::Entity parent, state::Entity first_child) {
-    if (r.all_of<SceneChildren>(parent)) r.patch<SceneChildren>(parent, [first_child](auto &c) { c.FirstChild = first_child; });
-    else r.emplace<SceneChildren>(parent, SceneChildren{.FirstChild = first_child});
-}
-
-// Links the parentless child ahead of `next_sibling` under the parent, leaving the parent's head to the caller.
-// The child joins its new root's scenes.
-void LinkAhead(state::Registry &r, state::Entity child, state::Entity parent, state::Entity next_sibling) {
-    if (r.all_of<SceneChildren>(child)) r.patch<SceneChildren>(child, [next_sibling](auto &c) { c.NextSibling = next_sibling; });
-    else r.emplace<SceneChildren>(child, SceneChildren{.NextSibling = next_sibling});
-    r.emplace<SceneParent>(child, parent);
-    r.remove<SceneMembership>(child);
-}
-
-// The world transform of a node with the local transform under the parent's world matrix, or the local transform itself at a root.
-Transform ComposeUnder(const mat4 *parent_world, const Transform &local) { return parent_world ? ToTransform(*parent_world * ToMatrix(local)) : local; }
+// The entity holding the head of the parent's children: the parent, or the document for the roots.
+state::Entity ListHolder(state::Entity parent) { return parent == state::Null ? state::Document : parent; }
 
 state::Entity FirstChildOf(const state::Registry &r, state::Entity parent) {
     const auto *children = r.try_get<const SceneChildren>(parent);
     return children ? children->FirstChild : state::Null;
 }
+
+void PatchLinks(state::Registry &r, state::Entity e, auto &&fn) {
+    if (r.all_of<SceneChildren>(e)) {
+        r.patch<SceneChildren>(e, fn);
+    } else {
+        SceneChildren links;
+        fn(links);
+        r.emplace<SceneChildren>(e, links);
+    }
+}
+
+// Links the node, which is in no sibling list, last among the parent's children, or last among the roots for a null parent.
+void LinkLast(state::Registry &r, state::Entity node, state::Entity parent) {
+    const auto holder = ListHolder(parent);
+    const auto first = FirstChildOf(r, holder);
+    if (first == state::Null) {
+        PatchLinks(r, holder, [node](auto &c) { c.FirstChild = node; });
+        PatchLinks(r, node, [node](auto &c) { c.PrevSibling = node; });
+    } else {
+        const auto last = r.get<const SceneChildren>(first).PrevSibling;
+        r.patch<SceneChildren>(last, [node](auto &c) { c.NextSibling = node; });
+        r.patch<SceneChildren>(first, [node](auto &c) { c.PrevSibling = node; });
+        PatchLinks(r, node, [last](auto &c) { c.PrevSibling = last; });
+    }
+    if (parent != state::Null) r.emplace<SceneParent>(node, parent);
+}
+
+// The world transform of a node with the local transform under the parent's world matrix, or the local transform itself at a root.
+Transform ComposeUnder(const mat4 *parent_world, const Transform &local) { return parent_world ? ToTransform(*parent_world * ToMatrix(local)) : local; }
 
 // Return the node's transform slot, or UINT32_MAX when WorldTransform stores it.
 // An armature part's slot contains its display transform.
@@ -71,9 +86,19 @@ ChildrenIterator &ChildrenIterator::operator++() {
     return *this;
 }
 
-ChildrenIterator Children::begin() const {
-    if (ParentEntity == state::Null) return {R, state::Null};
-    return {R, FirstChildOf(*R, ParentEntity)};
+ChildrenIterator Children::begin() const { return {R, FirstChildOf(*R, ListHolder(ParentEntity))}; }
+
+std::vector<uint32_t> SceneOrder(const state::Registry &r) {
+    std::vector<uint32_t> order(r.EntityCapacity(), UINT32_MAX);
+    uint32_t place = 0;
+    const auto walk = [&](this const auto &self, state::Entity parent) -> void {
+        for (const auto child : Children{&r, parent}) {
+            order[state::Index(child)] = place++;
+            self(child);
+        }
+    };
+    walk(state::Null);
+    return order;
 }
 
 state::Entity ParentOrNull(const state::Registry &r, state::Entity e) {
@@ -99,51 +124,6 @@ const SceneMembership *RootMembership(const state::Registry &r, state::Entity no
 bool InScene(const state::Registry &r, state::Entity node, state::Entity scene) {
     const auto *membership = RootMembership(r, node);
     return membership && std::ranges::contains(membership->Scenes, scene);
-}
-
-void ClearParents(state::Registry &r, std::span<const state::Entity> children) {
-    // Each detached child beside its parent, grouped by parent and ordered by child index within a group.
-    struct Link {
-        state::Entity Parent, Child;
-        bool operator==(const Link &) const = default;
-    };
-    std::vector<Link> detached;
-    for (const auto child : children) {
-        if (const auto *parent = r.try_get<const SceneParent>(child)) detached.emplace_back(parent->Parent, child);
-    }
-    if (detached.empty()) return;
-    std::ranges::sort(detached, {}, [](const auto &link) { return std::pair{state::Index(link.Parent), state::Index(link.Child)}; });
-    detached.erase(std::ranges::unique(detached).begin(), detached.end());
-    // Each new root keeps the scenes of the root it leaves.
-    std::vector<std::pair<state::Entity, SceneMembership>> memberships;
-    for (const auto &link : detached) {
-        if (const auto *membership = RootMembership(r, link.Parent)) memberships.emplace_back(link.Child, *membership);
-    }
-    for (auto group = detached.begin(); group != detached.end();) {
-        const auto parent = group->Parent;
-        const auto group_end = std::ranges::find_if(group, detached.end(), [parent](const auto &link) { return link.Parent != parent; });
-        const auto detaching = [&](state::Entity child) {
-            const auto it = std::ranges::lower_bound(group, group_end, state::Index(child), {}, [](const auto &link) { return state::Index(link.Child); });
-            return it != group_end && it->Child == child;
-        };
-        auto remaining = group_end - group;
-        auto previous = state::Null;
-        for (auto child = FirstChildOf(r, parent); child != state::Null && remaining > 0;) {
-            const auto next = r.get<const SceneChildren>(child).NextSibling;
-            if (detaching(child)) {
-                if (previous == state::Null) SetFirstChild(r, parent, next);
-                else r.patch<SceneChildren>(previous, [next](auto &c) { c.NextSibling = next; });
-                r.patch<SceneChildren>(child, [](auto &c) { c.NextSibling = state::Null; });
-                r.remove<SceneParent>(child);
-                --remaining;
-            } else {
-                previous = child;
-            }
-            child = next;
-        }
-        group = group_end;
-    }
-    for (auto &[child, membership] : memberships) r.emplace<SceneMembership>(child, std::move(membership));
 }
 
 const Transform *ComposedLocal(const state::Registry &r, state::Entity e) {
@@ -236,9 +216,31 @@ void RecomputeWorldTransforms(state::Registry &r, std::span<const state::Entity>
     }
 }
 
+void Unlink(state::Registry &r, state::Entity node) {
+    const auto *links = r.try_get<const SceneChildren>(node);
+    if (!links || links->PrevSibling == state::Null) return;
+    const auto prev = links->PrevSibling, next = links->NextSibling;
+    const auto holder = ListHolder(ParentOrNull(r, node));
+    const auto first = FirstChildOf(r, holder);
+    if (node == first) {
+        r.patch<SceneChildren>(holder, [next](auto &c) { c.FirstChild = next; });
+        if (next != state::Null) r.patch<SceneChildren>(next, [prev](auto &c) { c.PrevSibling = prev; });
+    } else {
+        r.patch<SceneChildren>(prev, [next](auto &c) { c.NextSibling = next; });
+        r.patch<SceneChildren>(next != state::Null ? next : first, [prev](auto &c) { c.PrevSibling = prev; });
+    }
+    r.patch<SceneChildren>(node, [](auto &c) { c.NextSibling = c.PrevSibling = state::Null; });
+    r.remove<SceneParent>(node);
+}
+
 void SetParent(state::Registry &r, state::Entity child, state::Entity parent) {
-    LinkAhead(r, child, parent, FirstChildOf(r, parent));
-    SetFirstChild(r, parent, child);
+    // A new root keeps the scenes of the root it leaves.
+    const auto *membership = parent == state::Null && r.all_of<SceneParent>(child) ? RootMembership(r, child) : nullptr;
+    auto scenes = membership ? std::optional{*membership} : std::nullopt;
+    Unlink(r, child);
+    LinkLast(r, child, parent);
+    if (scenes) r.emplace<SceneMembership>(child, std::move(*scenes));
+    else if (parent != state::Null) r.remove<SceneMembership>(child);
 }
 
 bool SetParentKeepWorld(state::Registry &r, std::span<const state::Entity> children, state::Entity parent, std::span<const state::Entity> owned) {
@@ -257,14 +259,9 @@ bool SetParentKeepWorld(state::Registry &r, std::span<const state::Entity> child
     std::vector<Transform> locals;
     locals.reserve(linked.size());
     for (const auto child : linked) locals.push_back(ToTransform(parent_world_inv * ToMatrix(ComposeTransform(r, child, state::Null, owned))));
-    ClearParents(r, linked);
-    // Each child links at the head, so the parent's head is written once after the last.
-    auto first_child = FirstChildOf(r, parent);
     for (size_t i = 0; i < linked.size(); ++i) {
-        LinkAhead(r, linked[i], parent, first_child);
+        SetParent(r, linked[i], parent);
         r.emplace_or_replace<Transform>(linked[i], locals[i]);
-        first_child = linked[i];
     }
-    SetFirstChild(r, parent, first_child);
     return looped;
 }

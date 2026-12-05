@@ -50,8 +50,12 @@ struct SelectedKeyframes {
     std::vector<float> Frames;
 };
 
-// The outliner's rows in draw order: the scene's sorted named roots, each followed by its open subtree.
+// The outliner's rows in draw order: the scene's roots, each followed by its open subtree, with each level in scene order or by name.
 struct OutlinerRows {
+    enum class SortKind : uint8_t {
+        SceneOrder,
+        Alphabetical,
+    };
     struct Row {
         state::Entity Entity;
         uint32_t Depth;
@@ -62,6 +66,7 @@ struct OutlinerRows {
     std::unordered_set<state::Entity> Open; // Entities whose children show.
     std::unordered_set<state::Entity> SelectedAncestors; // Ancestors of selected objects and bones.
     state::Entity Scene{state::Null}; // The scene the rows were built for.
+    SortKind Sort{SortKind::SceneOrder};
 
     // The entity's row, or nothing when it has none.
     std::optional<uint32_t> Find(state::Entity) const;

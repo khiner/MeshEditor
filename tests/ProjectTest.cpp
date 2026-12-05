@@ -313,6 +313,63 @@ void ObjectHierarchy(Fixture &f) {
     expect(std::abs(WorldTransformOf(r, a)->P.x - 1.f) < 1e-4f);
     expect(std::abs(WorldTransformOf(r, c)->P.x - 1.f) < 1e-4f);
 }
+// A load lists the file's objects in the outliner in the file's order, and an object added, duplicated, parented or unparented lists last among its new siblings.
+// Sorting by name orders each level of the rows by Blender's name rule and leaves the document as it is.
+void SceneOrderRows(Fixture &f, const std::filesystem::path &file) {
+    auto &r = f.R;
+    // The rows with every subtree open.
+    const auto rows = [&] {
+        auto &outliner = r.edit<OutlinerRows>(state::Document);
+        for (const auto e : r.view<const SceneChildren>()) outliner.Open.insert(e);
+        BuildOutlinerRows(r, outliner);
+        return outliner.Rows | std::views::transform(&OutlinerRows::Row::Entity) | std::ranges::to<std::vector>();
+    };
+    const auto before = rows();
+    f.Do(action::io::Load{file});
+    const auto named = [&](std::string_view name) {
+        for (const auto [e, n] : r.view<const Name>().each())
+            if (n.Value == name) return e;
+        return state::Null;
+    };
+    const auto zed = named("Zed"), group = named("Group"), item10 = named("item10"), item2 = named("Item2");
+    // The loaded objects below each parent in order, with the loaded roots below null.
+    std::map<state::Entity, std::vector<state::Entity>> below{{state::Null, {zed, group}}, {group, {item10, item2}}};
+    const auto expect_rows = [&] {
+        auto expected = before;
+        const auto walk = [&](this const auto &self, state::Entity parent) -> void {
+            for (const auto e : below[parent]) {
+                expected.push_back(e);
+                self(e);
+            }
+        };
+        walk(state::Null);
+        expect(rows() == expected) << file.string();
+    };
+    const auto move = [&](state::Entity e, state::Entity parent) {
+        for (auto &[_, children] : below) std::erase(children, e);
+        below[parent].push_back(e);
+    };
+    expect_rows();
+    move(f.AddEmpty("Added"), state::Null);
+    expect_rows();
+    f.Do(action::selection::Select{item10});
+    move(f.Add(action::object::Duplicate{}), group);
+    expect_rows();
+    f.Do(action::object::SetParent{zed, group});
+    move(zed, group);
+    expect_rows();
+    f.Do(action::object::ClearParent{item10});
+    move(item10, state::Null);
+    expect_rows();
+    const auto document = f.P->History.MaterializeLive();
+    r.edit<OutlinerRows>(state::Document).Sort = OutlinerRows::SortKind::Alphabetical;
+    const auto sorted = rows() | std::views::drop(before.size()) | std::views::transform([&](state::Entity e) { return GetName(r, e); }) | std::ranges::to<std::vector>();
+    expect(sorted == std::vector<std::string>{"Added", "Group", "Item2", "item10_1", "Zed", "item10"}) << file.string();
+    expect(f.P->History.MaterializeLive() == document);
+    r.edit<OutlinerRows>(state::Document).Sort = OutlinerRows::SortKind::SceneOrder;
+    expect_rows();
+}
+
 // A linked duplicate shares its source's mesh, and hiding one object or deleting the other, each undone, renders the scene as before.
 void InstanceLifecycleRendersBack(Fixture &f) {
     auto &r = f.R;
@@ -574,6 +631,15 @@ void TestProject() {
         TestRayTracing(f);
     }
     Scenario(f, other, "object hierarchy", ObjectHierarchy);
+    {
+        // A file of objects in an order that is neither their names' nor their nodes'.
+        const TestDir order{"/tmp/mesheditor-scratch/scene-order-source"};
+        WriteFile(order.Path / "Order.gltf", R"({
+  "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [2, 1]}],
+  "nodes": [{"name": "Item2"}, {"name": "Group", "children": [3, 0]}, {"name": "Zed"}, {"name": "item10"}]
+})");
+        for (const auto *name : {"Order.gltf"}) Scenario(f, other, std::format("scene order {}", name), [&](Fixture &f) { SceneOrderRows(f, order.Path / name); });
+    }
     Scenario(f, other, "action reports", ActionReports);
     Scenario(f, other, "instance lifecycle renders back", InstanceLifecycleRendersBack);
     Scenario(f, other, "duplicate draws as its source", DuplicateDrawsAsItsSource);

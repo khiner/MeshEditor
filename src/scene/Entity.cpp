@@ -3,6 +3,7 @@
 #include "mesh/Mesh.h"
 #include "render/ObjectGeometry.h"
 #include "scene/SceneGraph.h"
+#include "scene/SceneGraphOps.h"
 #include "viewport/FrameState.h"
 
 #include <charconv>
@@ -125,7 +126,9 @@ state::Entity FrameScene(const state::Registry &r) {
 
 void EmplaceObject(state::Registry &r, state::Entity e, ObjectType type, state::Entity scene) {
     r.emplace<ObjectKind>(e, type);
-    if (!r.all_of<SceneParent>(e)) r.emplace<SceneMembership>(e, std::vector{scene == state::Null ? FrameScene(r) : scene});
+    if (r.all_of<SceneParent>(e)) return;
+    r.emplace<SceneMembership>(e, std::vector{scene == state::Null ? FrameScene(r) : scene});
+    SetParent(r, e, state::Null);
 }
 
 state::Entity FindActiveNode(const state::Registry &registry) {

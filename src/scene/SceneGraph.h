@@ -10,10 +10,12 @@ struct SceneParent {
     state::Entity Parent;
 };
 
-// A node's links in the child lists: the head of its own children and the next child of its parent.
+// A node's links in the sibling lists: the head of its own children and its neighbors among its parent's children.
+// Each object is in one sibling list, its parent's or the roots', whose head the document holds.
+// The first child's PrevSibling is the last child, and a node in no list has a null PrevSibling.
 struct SceneChildren {
     state::Entity FirstChild{state::Null};
-    state::Entity NextSibling{state::Null};
+    state::Entity NextSibling{state::Null}, PrevSibling{state::Null};
 };
 
 // Iterates a node's children.
@@ -34,6 +36,7 @@ struct ChildrenIterator {
     bool operator==(const ChildrenIterator &) const = default;
 };
 
+// A node's children in scene order, or the roots for a null node.
 struct Children {
     const state::Registry *R;
     state::Entity ParentEntity;
@@ -41,6 +44,9 @@ struct Children {
     ChildrenIterator begin() const;
     ChildrenIterator end() const { return {R, state::Null}; }
 };
+
+// The place of each node in a depth-first walk of the roots and their children, by entity index, and UINT32_MAX for an entity in no sibling list.
+std::vector<uint32_t> SceneOrder(const state::Registry &);
 
 mat4 GetParentDelta(const state::Registry &, state::Entity);
 

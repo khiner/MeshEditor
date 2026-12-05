@@ -65,16 +65,14 @@ void RemoveBoneEntities(state::Registry &r, state::Entity object, const Armature
         const auto grandparent = bone.ParentIndex == InvalidBoneIndex ? object : arm_obj.BoneEntities[bone.ParentIndex];
         const auto &joints = r.get<const BoneJointEntities>(bone_entity);
         destroyed.insert(destroyed.end(), {joints.Head, joints.Tail});
-        std::vector<state::Entity> children;
-        for (const auto child : Children{&r, bone_entity}) children.push_back(child);
-        ClearParents(r, children);
+        const auto children = Children{&r, bone_entity} | std::ranges::to<std::vector>();
         for (const auto child : children) {
             const auto ct = *ComposedLocal(r, child);
             const auto t = ComposeLocalTransforms(bone.RestLocal, ct);
             PatchEditedLocal(r, child, [&](auto &local) { local = Transform{t.P, t.R, r.all_of<ScaleLocked>(child) ? ct.S : t.S}; });
             SetParent(r, child, grandparent);
         }
-        ClearParents(r, std::span{&bone_entity, 1u});
+        Unlink(r, bone_entity);
         destroyed.push_back(bone_entity);
     }
     r.destroy(destroyed);

@@ -23,19 +23,18 @@
 #include "viewport/ViewportEvents.h"
 
 namespace {
+// Unlinks each node and its armature's bones, and makes their children roots.
 void ClearRelationships(state::Registry &r, std::span<const state::Entity> entities) {
-    std::vector<state::Entity> detached;
-    const auto add = [&](state::Entity e) {
-        if (r.all_of<SceneParent>(e)) detached.push_back(e);
-        detached.append_range(Children{&r, e});
+    const auto unlink = [&](state::Entity e) {
+        for (const auto child : Children{&r, e} | std::ranges::to<std::vector>()) SetParent(r, child, state::Null);
+        Unlink(r, e);
     };
     for (const auto e : entities) {
-        add(e);
+        unlink(e);
         if (const auto *arm = r.try_get<ArmatureObject>(e)) {
-            for (const auto bone : arm->BoneEntities) add(bone);
+            for (const auto bone : arm->BoneEntities) unlink(bone);
         }
     }
-    ClearParents(r, detached);
 }
 } // namespace
 

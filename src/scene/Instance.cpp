@@ -105,8 +105,9 @@ std::vector<state::Entity> Publish(state::Registry &r, state::Entity holder, sta
                            });
     if (reshaped && r.all_of<Instance>(holder)) r.patch<Instance>(holder, [&](auto &held) { held.Copies = copies; });
     auto moved = removed;
+    std::vector<bool> fresh_copies;
     for (const auto &pair : copies) {
-        const bool fresh = !r.all_of<CopyOf>(pair.CopyEntity);
+        const bool fresh = fresh_copies.emplace_back(!r.all_of<CopyOf>(pair.CopyEntity));
         if (fresh) {
             r.emplace<CopyOf>(pair.CopyEntity, holder, pair.SourceEntity);
             moved.push_back(pair.CopyEntity);
@@ -134,15 +135,28 @@ std::vector<state::Entity> Publish(state::Registry &r, state::Entity holder, sta
         }
     }
     if (structure) {
-        std::vector<state::Entity> children;
-        for (const auto &pair : copies) children.push_back(pair.CopyEntity);
-        ClearParents(r, children);
-        for (const auto &pair : copies) {
-            const auto parent = ParentOrNull(r, pair.SourceEntity);
-            if (const auto mapped = CopyFor(copies, parent); mapped != parent) SetParent(r, pair.CopyEntity, mapped);
-            else if (top != state::Null && r.all_of<ObjectKind>(pair.SourceEntity)) SetParent(r, pair.CopyEntity, top);
-            r.remove<SceneMembership>(pair.CopyEntity);
+        // A copy links last below its new parent and keeps its place below an unchanged one.
+        // Copies link below a copied parent in their sources' sibling order, and below `top` in their sources' entity order.
+        struct Link {
+            uint32_t Place, Pair;
+            state::Entity Parent;
+        };
+        std::vector<Link> links;
+        std::unordered_map<state::Entity, uint32_t> sibling_place;
+        for (uint32_t i = 0; i < copies.size(); ++i) {
+            const auto &pair = copies[i];
+            const auto source_parent = ParentOrNull(r, pair.SourceEntity), mapped = CopyFor(copies, source_parent);
+            if (mapped == source_parent && !r.all_of<ObjectKind>(pair.SourceEntity)) continue;
+            const auto parent = mapped != source_parent ? mapped : top;
+            if (!fresh_copies[i] && parent == ParentOrNull(r, pair.CopyEntity)) continue;
+            if (mapped != source_parent && !sibling_place.contains(pair.SourceEntity)) {
+                for (uint32_t place = 0; const auto sibling : Children{&r, source_parent}) sibling_place.emplace(sibling, place++);
+            }
+            links.push_back({mapped != source_parent ? sibling_place.at(pair.SourceEntity) : i, i, parent});
         }
+        std::ranges::sort(links, {}, [](const Link &link) { return std::pair{link.Place, link.Pair}; });
+        for (const auto &link : links) SetParent(r, copies[link.Pair].CopyEntity, link.Parent);
+        for (const auto &pair : copies) r.remove<SceneMembership>(pair.CopyEntity);
     }
     if (const auto *instance = r.try_get<const Instance>(holder)) SetPortValues(r, *instance, copies);
     // A removed copy that the subgraph of another instance holds is no longer a copy of this one.
@@ -296,7 +310,7 @@ void UnplaceSubgraph(state::Registry &r, state::Entity subgraph) {
             if (!held(child) && (!generated || !std::ranges::contains(generated->Entities, child))) detached.push_back(child);
         }
     }
-    ClearParents(r, detached);
+    for (const auto e : detached) SetParent(r, e, state::Null);
     for (const auto e : closure) r.remove<SceneMembership, Selected, Active>(e);
     const auto parent = r.get<const graph::SubgraphItems>(subgraph).ParentEntity;
     if (r.all_of<graph::SubgraphItems>(parent)) r.patch<graph::SubgraphItems>(parent, [&](auto &outer) { std::erase(outer.Items, subgraph); });

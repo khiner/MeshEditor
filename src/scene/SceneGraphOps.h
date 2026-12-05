@@ -2,10 +2,11 @@
 
 // Registry-mutating scene-graph operations: reparenting.
 
-// Unlinks each child from its parent, walking each affected sibling list once.
-void ClearParents(state::Registry &, std::span<const state::Entity> children);
+// Unlinks the node from its sibling list, leaving it in none.
+void Unlink(state::Registry &, state::Entity node);
 
-// Links a parentless child at the head of the parent's children.
+// Links the child last among the parent's children, or last among the roots for a null parent, after unlinking it.
+// A child leaving a parent for the roots keeps its old root's scenes, and a root taking a parent leaves its own.
 // The child keeps its local Transform, so its world becomes the parent's world times its Transform.
 void SetParent(state::Registry &, state::Entity child, state::Entity parent);
 
