@@ -3,6 +3,7 @@
 #include "metal/MetalSchema.h"
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -80,7 +81,9 @@ struct Completion {
 // The graphics memory the process uses, including what the driver allocates for it.
 uint64_t GraphicsFootprintBytes();
 
-// One queue runs every command and every sparse mapping update.
+// One queue runs every command.
+// A second queue, which holds no residency set, runs every sparse mapping update.
+// A mapping update therefore wires no memory, and the system applies it when it has none to wire.
 // Each commit signals a serial on the queue after its command, and the queue signals serials in commit order.
 // A completed serial therefore implies every earlier commit completed.
 // A page mapping update or a residency set commit runs after every committed command completes.
@@ -105,7 +108,9 @@ struct Context {
     // Returns once the queue completes the serial, with Metal's feedback for the commit it identifies.
     Completion Wait(uint64_t serial) const;
     void WaitIdle() const;
-    // A command or mapping wait past its timeout throws.
+    // Returns the errors of the commands that completed with one since the last call, with a run of equal errors once.
+    std::vector<std::string> TakeFailures() const;
+    // A command or mapping wait throws once its queue has completed nothing for `WaitTimeoutMs`.
     // Within a teardown scope it reports the stall and keeps waiting, since teardown releases the resources the GPU work uses.
     struct TeardownScope {
         explicit TeardownScope(const Context &);
@@ -137,6 +142,7 @@ struct Context {
     NS::SharedPtr<MTL::Device> Device;
     NS::SharedPtr<MTL4::CommandQueue> Queue;
     NS::SharedPtr<MTL::ResidencySet> Residency;
+    uint64_t WaitTimeoutMs{30000u};
 
 private:
     friend struct Command;
@@ -163,6 +169,7 @@ private:
     mutable std::shared_ptr<PhysicalPagePool> PagePool;
     mutable bool ResidencyDirty{false};
     mutable std::unordered_map<MTL::Allocation *, NS::SharedPtr<MTL::Allocation>> PendingResidentRemovals;
+    NS::SharedPtr<MTL4::CommandQueue> MappingQueue;
     NS::SharedPtr<MTL::SharedEvent> MappingEvent, CompletionEvent;
     struct Mapping {
         NS::SharedPtr<MTL::Buffer> Destination;
@@ -183,7 +190,7 @@ private:
     mutable uint64_t MappingSerial{}, CommitSerial{};
     mutable std::vector<std::unique_ptr<CommandSlot>> Slots;
     mutable std::vector<uint32_t> FreeSlots, InFlightSlots;
-    // Metal reports each commit's completion on its own thread, into the ring entry of the commit's serial.
+    // Metal reports each commit's completion on its own thread, into the ring entry of the commit's serial and, with an error, into the failures.
     // The handlers share the ring's ownership, so a report arriving after the context's destruction stays valid.
     static constexpr uint32_t FeedbackRing{256u};
     struct Feedback {
@@ -194,6 +201,8 @@ private:
         std::mutex Mutex;
         std::condition_variable Ready;
         std::array<Feedback, FeedbackRing> Entries;
+        std::vector<std::string> Failures;
+        std::atomic<bool> Failed{false};
     };
     std::shared_ptr<FeedbackRingState> Feedbacks{std::make_shared<FeedbackRingState>()};
 };

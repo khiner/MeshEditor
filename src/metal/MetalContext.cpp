@@ -18,7 +18,6 @@ namespace {
 constexpr uint64_t UploadChunkBytes{1u << 20};
 constexpr uint64_t UploadAlignment{16u};
 constexpr uint32_t ArgumentBufferBindings{16u}, ArgumentTextureBindings{22u}, ArgumentSamplerBindings{1u};
-constexpr uint64_t WaitTimeoutMs{30000u};
 
 NS::SharedPtr<MTL::Buffer> NewSharedBuffer(const Context &ctx, uint64_t bytes) {
     const AutoreleaseScope pool;
@@ -81,9 +80,10 @@ Context::Context() {
     }
 
     auto queue = NS::TransferPtr(device->newMTL4CommandQueue());
+    auto mapping_queue = NS::TransferPtr(device->newMTL4CommandQueue());
     auto mapping_event = NS::TransferPtr(device->newSharedEvent());
     auto completion_event = NS::TransferPtr(device->newSharedEvent());
-    if (!queue || !mapping_event || !completion_event) throw std::runtime_error("Failed to create the Metal command queue.");
+    if (!queue || !mapping_queue || !mapping_event || !completion_event) throw std::runtime_error("Failed to create the Metal command queue.");
 
     const auto descriptor = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
     auto residency = NS::TransferPtr(device->newResidencySet(descriptor.get(), nullptr));
@@ -92,6 +92,7 @@ Context::Context() {
     queue->addResidencySet(residency.get());
     Device = std::move(device);
     Queue = std::move(queue);
+    MappingQueue = std::move(mapping_queue);
     MappingEvent = std::move(mapping_event);
     CompletionEvent = std::move(completion_event);
     Residency = std::move(residency);
@@ -112,7 +113,7 @@ Context::~Context() {
     PagePool.reset();
     if (Queue && Residency) Queue->removeResidencySet(Residency.get());
     AutoreleaseScope::Release(PendingMappings, PendingRetired, UnmappedAddresses, PendingResidentRemovals);
-    AutoreleaseScope::Release(CompletionEvent, MappingEvent, Residency, Queue, Device);
+    AutoreleaseScope::Release(CompletionEvent, MappingEvent, Residency, MappingQueue, Queue, Device);
 }
 
 Command Context::Begin() const {
@@ -163,9 +164,16 @@ uint64_t Context::Commit(Command &&command) const {
     options->addFeedbackHandler([ring = Feedbacks, serial](MTL4::CommitFeedback *feedback) {
         const AutoreleaseScope handler_pool;
         Feedback entry{serial, {feedback->GPUStartTime(), feedback->GPUEndTime(), {}}};
-        if (const auto *error = feedback->error()) entry.Result.Error = error->localizedDescription()->utf8String();
+        // A command queue error's own description holds only its code, and its underlying errors hold the cause.
+        for (const auto *error = feedback->error(); error; error = error->userInfo() ? error->userInfo()->object<NS::Error>(NS::UnderlyingErrorKey) : nullptr) {
+            entry.Result.Error += std::format("{}{}", entry.Result.Error.empty() ? "" : ": ", error->localizedDescription()->utf8String());
+        }
         {
             const std::scoped_lock lock{ring->Mutex};
+            if (const auto &error = entry.Result.Error; !error.empty() && (ring->Failures.empty() || ring->Failures.back() != error)) {
+                ring->Failures.push_back(error);
+                ring->Failed.store(true, std::memory_order_relaxed);
+            }
             ring->Entries[serial % FeedbackRing] = std::move(entry);
         }
         ring->Ready.notify_all();
@@ -202,14 +210,28 @@ Completion Context::Wait(uint64_t serial) const {
 
 void Context::WaitIdle() const { (void)Wait(CommitSerial); }
 
+std::vector<std::string> Context::TakeFailures() const {
+    if (!Feedbacks->Failed.load(std::memory_order_relaxed)) return {};
+    const std::scoped_lock lock{Feedbacks->Mutex};
+    Feedbacks->Failed.store(false, std::memory_order_relaxed);
+    return std::exchange(Feedbacks->Failures, {});
+}
+
 Context::TeardownScope::TeardownScope(const Context &ctx) : Ctx(ctx), Outer(std::exchange(ctx.TearingDown, true)) {}
 Context::TeardownScope::~TeardownScope() { Ctx.TearingDown = Outer; }
 
 void Context::Await(MTL::SharedEvent &event, uint64_t value, const char *failure) const {
-    if (event.waitUntilSignaledValue(value, WaitTimeoutMs)) return;
-    if (!TearingDown) throw std::runtime_error(failure);
-    std::println(stderr, "{} Teardown keeps waiting for it.", failure);
-    while (!event.waitUntilSignaledValue(value, WaitTimeoutMs)) {}
+    // The queue signals the event as each of its commands completes, so a timeout after the event advanced waits again.
+    for (uint64_t reached = event.signaledValue(); !event.waitUntilSignaledValue(value, WaitTimeoutMs);) {
+        if (const uint64_t now = event.signaledValue(); now != reached) {
+            reached = now;
+            continue;
+        }
+        if (!TearingDown) throw std::runtime_error(failure);
+        std::println(stderr, "{} Teardown keeps waiting for it.", failure);
+        while (!event.waitUntilSignaledValue(value, WaitTimeoutMs)) {}
+        return;
+    }
 }
 
 void Context::AddResident(MTL::Allocation *resource) const {
@@ -233,9 +255,9 @@ void Context::UpdateMappings(const std::vector<MappingCommand> &commands) const 
     WaitIdle();
     UnmappedAddresses.clear();
     for (const auto &command : commands) {
-        Queue->updateBufferMappings(command.Destination, command.Heap, command.Operations.data(), command.Operations.size());
+        MappingQueue->updateBufferMappings(command.Destination, command.Heap, command.Operations.data(), command.Operations.size());
     }
-    Queue->signalEvent(MappingEvent.get(), ++MappingSerial);
+    MappingQueue->signalEvent(MappingEvent.get(), ++MappingSerial);
     Await(*MappingEvent.get(), MappingSerial, "A Metal sparse mapping update did not complete.");
 }
 

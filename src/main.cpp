@@ -1243,7 +1243,7 @@ std::expected<fs::path, std::string> SaveScreenshot(state::Registry &r, state::E
 
 void ReportScreenshot(state::Registry &r, state::Entity viewport, const fs::path &path) {
     if (auto saved = SaveScreenshot(r, viewport, path); saved) std::println("Saved screenshot: {}", saved->string());
-    else std::println(stderr, "Screenshot: {}", saved.error());
+    else action::Fail(r, "Screenshot: " + saved.error());
 }
 
 // Fit the scene into the middle half of the view and return false while GPU bounds are pending.
@@ -1511,10 +1511,11 @@ enum class SceneStatus {
     Failed
 };
 
-// Prints the pending reports to stderr and appends them to the session's reports.
+// Prints the pending reports to stderr and appends them to the session's reports, with a failure for each GPU command error.
 // A real failure takes precedence over unsupported extensions.
 SceneStatus ReportActionErrors(state::Registry &r) {
     if (const auto error = Session(r).History.TakeIntegrityError(); !error.empty()) action::FailDocument(r, "The project history is damaged: " + error);
+    for (const auto &failure : r.Resources.get<const mtl::Context>().TakeFailures()) action::Fail(r, "A GPU command failed: " + failure);
     const auto &errors = r.Resources.get<const action::Errors>();
     for (const auto &warning : errors.Warnings) std::println(stderr, "Warning: {}", warning);
     for (const auto &message : errors.Messages) std::println(stderr, "{}", message);
@@ -2021,7 +2022,8 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
             if (!warmup_frames && bench_frames > capture.BenchSettle && settled) benchmark.Apply(r, viewport, RenderExtentPx(r, viewport));
             driver.EmitFrameActions(r, viewport, settled, extent);
             Session(r).Frame();
-            ReportActionErrors(r);
+            // A failure ends the scene, since the frames after it can hold its wrong results.
+            if (ReportActionErrors(r) == SceneStatus::Failed) return SceneStatus::Failed;
             // Continue event processing while audio-only capture suppresses GPU rendering after initial framing.
             if (!driver.AudioOnly() || !driver.RecordingStarted) SubmitViewports(r);
             WaitForRender(r);
@@ -2394,12 +2396,13 @@ std::optional<RenderJob> ClaimRenderJob(const fs::path &spool) {
     return std::nullopt;
 }
 
-// Render every queued job with one engine and write each scene's console output to its log.
+// Render queued jobs with one engine and write each scene's console output to its log.
+// A failed scene ends the queue, so no later scene renders on the state it left.
 bool RunHeadlessQueue(const fs::path &spool, const CaptureRequest &harness) {
     bool succeeded = true;
     RunHeadlessEngine([&](state::Registry &r) {
         const int launcher_out = ::dup(STDOUT_FILENO), launcher_err = ::dup(STDERR_FILENO);
-        while (const auto job = ClaimRenderJob(spool)) {
+        for (std::optional<RenderJob> job; succeeded && (job = ClaimRenderJob(spool));) {
             const auto begin = SteadyClock::now();
             const auto out = job->OutBasename.string();
             std::println(R"({{"job":{},"status":"started"}})", job->Index);
