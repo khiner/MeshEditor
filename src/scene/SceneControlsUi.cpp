@@ -398,21 +398,6 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
                 ui::GoToButton(icons ? icons->GoTo.get() : nullptr, "Material", material);
                 if (Button("New material")) action::Emit(action::object::AddMaterial{slot_primitive, target_for(active_mesh_entity)});
                 ui::Describe("New material", "Add a material and assign it to this slot.");
-
-                const auto pbr_features_mask = r.all_of<PbrMeshFeatures>(active_mesh_entity) ? r.get<const PbrMeshFeatures>(active_mesh_entity).Mask : 0u;
-                const auto feature_toggle = [&](const char *label, PbrFeature feature) {
-                    bool enabled = HasFeature(pbr_features_mask, feature);
-                    if (Checkbox(label, &enabled)) {
-                        const auto mask = enabled ? pbr_features_mask | FeatureBit(feature) : pbr_features_mask & ~FeatureBit(feature);
-                        action::Emit(action::object::SetPbrMeshFeaturesMask{mask, target_for(active_mesh_entity)});
-                    }
-                };
-                feature_toggle("Transmission", PbrFeature::Transmission);
-                feature_toggle("Diffuse transmission", PbrFeature::DiffuseTrans);
-                feature_toggle("Clearcoat", PbrFeature::Clearcoat);
-                feature_toggle("Anisotropy", PbrFeature::Anisotropy);
-                feature_toggle("Sheen", PbrFeature::Sheen);
-                feature_toggle("Iridescence", PbrFeature::Iridescence);
             }
         }
     }

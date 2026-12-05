@@ -201,7 +201,7 @@ void SubmitMaterialPreview(state::Registry &r) {
         const auto record = value ? 0u : r.get<const Material>(drawn.Subject.Material).Index;
         auto materials = b.Resources.get<MeshStore>().EditPrimitiveMaterials(*DrawnStoreId(b, shape.Mesh));
         for (const auto primitive : shape.Subject) materials[primitive] = record;
-        b.emplace_or_replace<PbrMeshFeatures>(shape.Mesh, PbrFeaturesOf(r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>(), std::array{record}));
+        DeriveMaterialFeatures(b);
         RequestFrame(b, preview->Viewport);
         preview->Shown = std::move(drawn);
     }

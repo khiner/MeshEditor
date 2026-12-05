@@ -44,6 +44,10 @@ struct SceneBuffers {
     mtl::Buffer States;
     // The scene's lights that draw.
     mtl::Buffer Lights;
+    // The PbrFeature bits of the lobes that the materials of the scene's shown instances make live, by their records and their computed inputs.
+    // Patterns is among them when a drawn material computes inputs, and TransparentPatterns says whether such a material blends or transmits.
+    uint32_t MaterialFeatures{};
+    bool TransparentPatterns{};
 };
 
 // Per-instance GPU data behind one RangeAllocator, so every buffer shares the same instance offsets.

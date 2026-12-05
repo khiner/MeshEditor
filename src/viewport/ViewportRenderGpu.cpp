@@ -2420,9 +2420,14 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     const bool many_shadow_samples = display.RayTracing.ShadowSamples > 1;
     const bool is_edit_mode = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
     const bool show_rendered = !WorkbenchShading(display.ViewportShading);
-    FrameShading shading{.Display = display, .Features = (r.Resources.get<const GpuSceneState>().MeshPbrFeatures & MeshMaterialFeatures) | TextureFeatures(r)};
+    FrameShading shading{.Display = display, .Features = r.Resources.get<const GpuSceneState>().TextureFeatures};
     auto &features = shading.Features;
     auto &usage = shading.Usage;
+    // The lobes of the materials in view are live, and the points a drawn material with computed inputs shades read them from the pattern words.
+    if (show_rendered) {
+        features |= scene_buffers.MaterialFeatures;
+        shading.TransparentPatterns = scene_buffers.TransparentPatterns;
+    }
     if (lighting.UseSceneLights) features |= PbrFeature::SceneLights;
     if (std::ranges::any_of(lights, [](const auto &light) { return IsAreaLight(light.Type); })) features |= PbrFeature::AreaLights;
     if (buffers.DrawsNonTriangles()) features |= PbrFeature::NonTriangleTopology;
@@ -2451,12 +2456,6 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
             features |= PbrFeature::MultipleShadowSamples;
             if ((blended || HasFeature(features, PbrFeature::Transmission)) && !usage.ComplexCasterSlots.empty()) features |= PbrFeature::BoundedAreaShadows;
         }
-    }
-    // A material in view that computes inputs makes its computed lobes live, and the points it shades read them from the pattern words.
-    if (show_rendered) {
-        const auto drawn = DrawnPatternFeatures(r.Resources.get<const MaterialPatterns>(), meshes, buffers, materials, instance_states);
-        features |= drawn.Features;
-        shading.TransparentPatterns = drawn.Transparent;
     }
     return shading;
 }

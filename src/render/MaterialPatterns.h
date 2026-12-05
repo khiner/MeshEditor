@@ -38,9 +38,10 @@ PbrFeatureMask PatternFeatures(uint32_t inputs);
 // The mesh attributes the pattern reads, which coarse clusters keep, where a mesh with `authored_tangents` keeps its tangents.
 uint32_t PatternLodAttributes(const MaterialPattern &, bool authored_tangents);
 
-// The features of the patterned materials the view's shown instances draw, with Patterns among them when any draws one, and whether any is blended or transmissive.
-struct DrawnPatterns {
+// The lobes that the materials a scene's shown instances draw make live, by their records and their computed inputs.
+// Patterns is among the features when any drawn material computes inputs, and TransparentPatterns says whether such a material is blended or transmissive.
+struct DrawnMaterials {
     PbrFeatureMask Features{};
-    bool Transparent{};
+    bool TransparentPatterns{};
 };
-DrawnPatterns DrawnPatternFeatures(const MaterialPatterns &, const MeshStore &, const GpuBuffers &, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states);
+DrawnMaterials DrawnMaterialFeatures(const MaterialPatterns &, const MeshStore &, const GpuBuffers &, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states);

@@ -43,6 +43,4 @@ constexpr PbrFeatureMask FeatureBit(PbrFeature f) { return 1u << uint32_t(f); }
 constexpr PbrFeatureMask operator|(PbrFeatureMask a, PbrFeature b) { return a | FeatureBit(b); }
 constexpr PbrFeatureMask &operator|=(PbrFeatureMask &a, PbrFeature b) { return a = a | b; }
 constexpr bool HasFeature(PbrFeatureMask mask, PbrFeature f) { return (mask & FeatureBit(f)) != 0; }
-// The features that come from a scene's materials.
-constexpr auto MeshMaterialFeatures = FeatureBit(PbrFeature::Transmission) | PbrFeature::DiffuseTrans | PbrFeature::Clearcoat | PbrFeature::Sheen | PbrFeature::Anisotropy | PbrFeature::Iridescence;
 #endif

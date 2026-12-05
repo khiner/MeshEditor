@@ -91,8 +91,9 @@ struct DisplayUnion {
 struct GpuSceneState {
     // Required LOD attributes per material, without and with authored tangents.
     std::vector<std::array<uint32_t, 2>> RequiredMaterialAttributes;
-    uint32_t MeshPbrFeatures{0};
     DisplayUnion Displays{};
+    // The PbrFeature bits Textures, UvSets and TextureChannels, as the document's materials read their textures.
+    uint32_t TextureFeatures{};
     bool EditPositionsPending{};
     bool EditSelectionDirty{};
     bool OverlayJobsDirty{true};

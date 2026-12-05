@@ -26,8 +26,8 @@ void BuildMeshlets(state::Registry &, mtl::ComputeChain &, std::span<const state
 uint32_t MaterialAttributes(const state::Registry &, uint32_t material, uint32_t debug_channels, bool authored_tangents);
 // Recomputes each material's required LOD attributes and returns whether any differ from the attributes the primitives contain.
 bool RefreshMaterialLodAttributes(state::Registry &);
-// Textures when a material reads a texture coordinate set, UvSets when one reads a set other than the first, and TextureChannels when one reads its textures in a layout other than glTF's.
-PbrFeatureMask TextureFeatures(const state::Registry &);
+// Derives the shading features that follow the materials: the texture features of the document's materials, and for each shown scene the lobes its shown instances' materials make live.
+void DeriveMaterialFeatures(state::Registry &);
 // Refreshes primitive dependencies and records the refit of coarse groups those changes invalidate.
 void RefreshClusterLodAttributes(state::Registry &, mtl::ComputeChain &, std::span<const state::Entity>);
 // Builds the cluster hierarchy for each face mesh that lacks one and that an unpinned instance draws, and returns whether any mesh took one.

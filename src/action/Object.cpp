@@ -341,12 +341,6 @@ void Apply(state::Registry &r, const Action &action) {
                 if (a.Info->BeginTranslate) begin_translate();
             },
             [&](const ImportMesh &a) { RequestImportMesh(r, a.Path, *a.Info); },
-            [&](const SetPbrMeshFeaturesMask &a) {
-                for_each_mesh_target(a.Target, [&](state::Entity e) {
-                    if (a.Mask != 0u) r.emplace_or_replace<PbrMeshFeatures>(e, a.Mask);
-                    else r.remove<PbrMeshFeatures>(e);
-                });
-            },
             [&]<typename T>(const UpdateMaterial<T> &a) {
                 const auto *material = r.valid(a.Material) ? r.try_get<const Material>(a.Material) : nullptr;
                 if (!material) return Fail(r, "The material does not exist");

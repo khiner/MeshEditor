@@ -1393,8 +1393,6 @@ MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshe
     std::vector<MeshSource> sources;
     std::vector<MeshSourceLayout> layouts;
     std::vector<MaterialVariantMappings> part_mappings;
-    // Each part's material record per primitive, which its mesh's primitive materials start as.
-    std::vector<std::vector<uint32_t>> part_materials;
     for (uint32_t mi = 0; mi < source_meshes.size(); ++mi) {
         auto &source_mesh = source_meshes[mi];
         auto &layout = source_mesh.Layout;
@@ -1415,7 +1413,6 @@ MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshe
         const auto add_part = [&](std::optional<MeshSource> &source, MeshKind kind) {
             if (!source) return;
             source->Primitives.MaterialIndices = records;
-            part_materials.push_back(records);
             auto part_layout = kind == last_kind ? std::move(layout) : layout;
             part_layout.Colors0ComponentCount = source->Attrs.Colors0ComponentCount;
             part_layout.Kind = kind;
@@ -1430,20 +1427,17 @@ MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshe
     }
 
     auto created = CreateMeshes(r, sources);
-    const auto materials = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
     MeshEntities entities(source_meshes.size(), {state::Null, state::Null, state::Null});
     for (uint32_t part = 0; part < parts.size(); ++part) {
         auto &layout = layouts[part];
         // Welding compacts the tangent deltas, so they come from the created mesh.
         layout.MorphTangentDeltas = std::move(created[part].MorphTangentDeltas);
-        const auto features = parts[part].Kind == MeshKind::Triangles ? PbrFeaturesOf(materials, part_materials[part]) : PbrFeatureMask{0};
         const auto e = AddMeshData(r, created[part].StoreId);
         if (!created[part].AuthoredCornerNormals.empty()) r.emplace<AuthoredCornerNormals>(e, std::move(created[part].AuthoredCornerNormals));
         r.emplace<MeshSourceLayout>(e, std::move(layout));
         auto &mappings = part_mappings[part];
         const bool mapped = std::ranges::any_of(mappings.Mappings, [](const auto &mapping) { return std::ranges::any_of(mapping, [](const auto &m) { return m.has_value(); }); });
         if (mapped) r.emplace<MaterialVariantMappings>(e, std::move(mappings));
-        if (features != 0) r.emplace<PbrMeshFeatures>(e, features);
         entities[parts[part].Mesh][size_t(parts[part].Kind)] = e;
     }
     return entities;

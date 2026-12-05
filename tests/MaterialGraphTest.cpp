@@ -38,16 +38,15 @@ void MaterialView(Fixture &f) {
     f.Do(action::UpdateOf<&AnisotropicFilter::Value>(state::Document, AnisotropicFilterLevel::Off));
 }
 // Shades the view's materials, and adds a material that the active mesh's first primitive draws.
-state::Entity ActiveMaterial(Fixture &f, uint32_t features) {
+state::Entity ActiveMaterial(Fixture &f) {
     MaterialView(f);
-    if (features) f.Do(action::object::SetPbrMeshFeaturesMask{features});
     f.Do(action::object::AddMaterial{0u});
     return NewestMaterial(f);
 }
 // A shaded cube, or another shape at the position, whose first primitive draws a new material.
-state::Entity MaterialCube(Fixture &f, uint32_t features, PrimitiveParameters shape = primitive::Cube{}, vec3 position = {}) {
+state::Entity MaterialCube(Fixture &f, PrimitiveParameters shape = primitive::Cube{}, vec3 position = {}) {
     f.Add(action::object::AddMeshPrimitive{std::move(shape), std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Transform = {.P = position}})});
-    return ActiveMaterial(f, features);
+    return ActiveMaterial(f);
 }
 template<typename T> void SetField(Fixture &f, state::Entity material, uint16_t offset, T value) { f.Do(action::object::UpdateMaterial<T>{material, offset, value}); }
 // Sets the material field to the value, a float or a color.
@@ -96,7 +95,6 @@ struct ConstantCase {
     PbrInput Input;
     uint16_t Field;
     std::vector<float> Value, Other;
-    uint32_t Features{};
     std::function<void(Fixture &, state::Entity)> Setup{};
 };
 
@@ -108,30 +106,30 @@ std::vector<ConstantCase> ConstantCases() {
         {"specular", PbrInput::Specular, Nested<Specular>(&PBRMaterial::Specular, &Specular::Factor), {.4f}, {1.f}},
         {"specular_color", PbrInput::SpecularColor, Nested<Specular>(&PBRMaterial::Specular, &Specular::ColorFactor), {.9f, .6f, .3f}, {1.f, 1.f, 1.f}},
         {"emissive", PbrInput::Emissive, Offset(&PBRMaterial::EmissiveFactor), {.3f, .1f, .05f}, {0.f, 0.f, 0.f}},
-        {"blended base_color", PbrInput::BaseColor, Offset(&PBRMaterial::BaseColorFactor), {.2f, .5f, .8f}, {.9f, .1f, .1f}, 0u, Blend},
-        {"blended roughness", PbrInput::Roughness, Offset(&PBRMaterial::RoughnessFactor), {.35f}, {.9f}, 0u, Blend},
-        {"clearcoat", PbrInput::Clearcoat, Nested<Clearcoat>(&PBRMaterial::Clearcoat, &Clearcoat::Factor), {.6f}, {.1f}, FeatureBit(PbrFeature::Clearcoat)},
-        {"clearcoat_roughness", PbrInput::ClearcoatRoughness, Nested<Clearcoat>(&PBRMaterial::Clearcoat, &Clearcoat::RoughnessFactor), {.3f}, {.8f}, FeatureBit(PbrFeature::Clearcoat), [](Fixture &f, state::Entity m) {
+        {"blended base_color", PbrInput::BaseColor, Offset(&PBRMaterial::BaseColorFactor), {.2f, .5f, .8f}, {.9f, .1f, .1f}, Blend},
+        {"blended roughness", PbrInput::Roughness, Offset(&PBRMaterial::RoughnessFactor), {.35f}, {.9f}, Blend},
+        {"clearcoat", PbrInput::Clearcoat, Nested<Clearcoat>(&PBRMaterial::Clearcoat, &Clearcoat::Factor), {.6f}, {.1f}},
+        {"clearcoat_roughness", PbrInput::ClearcoatRoughness, Nested<Clearcoat>(&PBRMaterial::Clearcoat, &Clearcoat::RoughnessFactor), {.3f}, {.8f}, [](Fixture &f, state::Entity m) {
              SetField(f, m, Nested<Clearcoat>(&PBRMaterial::Clearcoat, &Clearcoat::Factor), 1.f);
          }},
-        {"sheen_color", PbrInput::SheenColor, Nested<Sheen>(&PBRMaterial::Sheen, &Sheen::ColorFactor), {.5f, .2f, .7f}, {.1f, .1f, .1f}, FeatureBit(PbrFeature::Sheen), [](Fixture &f, state::Entity m) {
+        {"sheen_color", PbrInput::SheenColor, Nested<Sheen>(&PBRMaterial::Sheen, &Sheen::ColorFactor), {.5f, .2f, .7f}, {.1f, .1f, .1f}, [](Fixture &f, state::Entity m) {
              SetField(f, m, Nested<Sheen>(&PBRMaterial::Sheen, &Sheen::RoughnessFactor), .5f);
          }},
-        {"sheen_roughness", PbrInput::SheenRoughness, Nested<Sheen>(&PBRMaterial::Sheen, &Sheen::RoughnessFactor), {.4f}, {.9f}, FeatureBit(PbrFeature::Sheen), [](Fixture &f, state::Entity m) {
+        {"sheen_roughness", PbrInput::SheenRoughness, Nested<Sheen>(&PBRMaterial::Sheen, &Sheen::RoughnessFactor), {.4f}, {.9f}, [](Fixture &f, state::Entity m) {
              SetField(f, m, Nested<Sheen>(&PBRMaterial::Sheen, &Sheen::ColorFactor), vec3{.5f, .4f, .3f});
          }},
-        {"iridescence", PbrInput::Iridescence, Nested<Iridescence>(&PBRMaterial::Iridescence, &Iridescence::Factor), {.8f}, {.2f}, FeatureBit(PbrFeature::Iridescence)},
-        {"iridescence_thickness", PbrInput::IridescenceThickness, Nested<Iridescence>(&PBRMaterial::Iridescence, &Iridescence::ThicknessMaximum), {250.f}, {600.f}, FeatureBit(PbrFeature::Iridescence), [](Fixture &f, state::Entity m) {
+        {"iridescence", PbrInput::Iridescence, Nested<Iridescence>(&PBRMaterial::Iridescence, &Iridescence::Factor), {.8f}, {.2f}},
+        {"iridescence_thickness", PbrInput::IridescenceThickness, Nested<Iridescence>(&PBRMaterial::Iridescence, &Iridescence::ThicknessMaximum), {250.f}, {600.f}, [](Fixture &f, state::Entity m) {
              SetField(f, m, Nested<Iridescence>(&PBRMaterial::Iridescence, &Iridescence::Factor), 1.f);
          }},
-        {"anisotropy_strength", PbrInput::AnisotropyStrength, Nested<Anisotropy>(&PBRMaterial::Anisotropy, &Anisotropy::Strength), {.6f}, {.1f}, FeatureBit(PbrFeature::Anisotropy), [](Fixture &f, state::Entity m) {
+        {"anisotropy_strength", PbrInput::AnisotropyStrength, Nested<Anisotropy>(&PBRMaterial::Anisotropy, &Anisotropy::Strength), {.6f}, {.1f}, [](Fixture &f, state::Entity m) {
              SetField(f, m, Offset(&PBRMaterial::RoughnessFactor), .4f);
          }},
-        {"anisotropy_rotation", PbrInput::AnisotropyRotation, Nested<Anisotropy>(&PBRMaterial::Anisotropy, &Anisotropy::Rotation), {.8f}, {2.f}, FeatureBit(PbrFeature::Anisotropy), [](Fixture &f, state::Entity m) {
+        {"anisotropy_rotation", PbrInput::AnisotropyRotation, Nested<Anisotropy>(&PBRMaterial::Anisotropy, &Anisotropy::Rotation), {.8f}, {2.f}, [](Fixture &f, state::Entity m) {
              SetField(f, m, Offset(&PBRMaterial::RoughnessFactor), .4f);
              SetField(f, m, Nested<Anisotropy>(&PBRMaterial::Anisotropy, &Anisotropy::Strength), .7f);
          }},
-        {"thickness", PbrInput::Thickness, Nested<Volume>(&PBRMaterial::Volume, &Volume::ThicknessFactor), {.5f}, {2.f}, FeatureBit(PbrFeature::DiffuseTrans), [](Fixture &f, state::Entity m) {
+        {"thickness", PbrInput::Thickness, Nested<Volume>(&PBRMaterial::Volume, &Volume::ThicknessFactor), {.5f}, {2.f}, [](Fixture &f, state::Entity m) {
              SetField(f, m, Nested<DiffuseTransmission>(&PBRMaterial::DiffuseTransmission, &DiffuseTransmission::Factor), .6f);
              SetField(f, m, Nested<Volume>(&PBRMaterial::Volume, &Volume::AttenuationDistance), .3f);
              SetField(f, m, Nested<Volume>(&PBRMaterial::Volume, &Volume::AttenuationColor), vec3{.3f, .6f, .9f});
@@ -140,7 +138,7 @@ std::vector<ConstantCase> ConstantCases() {
 }
 // Adds a mirror floor under the unit cube at the origin and traces the view's rays, whose reflections hit the cube.
 void MirrorFloor(Fixture &f) {
-    const auto floor = MaterialCube(f, 0u, primitive::Plane{.HalfExtents = {4, 4}}, {0, 0, -1.01f});
+    const auto floor = MaterialCube(f, primitive::Plane{.HalfExtents = {4, 4}}, {0, 0, -1.01f});
     SetField(f, floor, Offset(&PBRMaterial::MetallicFactor), 1.f);
     SetField(f, floor, Offset(&PBRMaterial::RoughnessFactor), .05f);
     f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(FirstViewport(f.R), true));
@@ -172,7 +170,6 @@ struct TextureCase {
     PbrInput Input;
     const char *File;
     bool Color;
-    uint32_t Features{};
     std::function<void(Fixture &, state::Entity material, uint32_t slot)> Express;
     std::function<state::Entity(GraphFixture &, state::Entity material, ImageRead read)> Graph;
     std::function<void(Fixture &, state::Entity)> Setup{};
@@ -183,12 +180,12 @@ std::vector<TextureCase> TextureCases() {
     const auto express_base_color = slot_at(Nested<TextureInfo>(&PBRMaterial::BaseColorTexture, &TextureInfo::Slot));
     const auto graph_base_color = [](GraphFixture &f, state::Entity m, ImageRead read) { return Image(f, m, read, mx::Type::Color3); };
     return {
-        {"base_color", PbrInput::BaseColor, "NormalTangentTest_BaseColor.png", true, 0u, express_base_color, graph_base_color},
-        {"normal", PbrInput::Normal, "NormalTangentTest_Normal.png", false, 0u,
+        {"base_color", PbrInput::BaseColor, "NormalTangentTest_BaseColor.png", true, express_base_color, graph_base_color},
+        {"normal", PbrInput::Normal, "NormalTangentTest_Normal.png", false,
          slot_at(Nested<TextureInfo>(&PBRMaterial::NormalTexture, &TextureInfo::Slot)), DecodedNormal},
-        {"clearcoat_normal", PbrInput::ClearcoatNormal, "NormalTangentTest_Normal.png", false, FeatureBit(PbrFeature::Clearcoat),
+        {"clearcoat_normal", PbrInput::ClearcoatNormal, "NormalTangentTest_Normal.png", false,
          slot_at(uint16_t(Nested<Clearcoat>(&PBRMaterial::Clearcoat, &Clearcoat::NormalTexture) + offsetof(TextureInfo, Slot))), DecodedNormal, [](Fixture &f, state::Entity m) { SetField(f, m, Nested<Clearcoat>(&PBRMaterial::Clearcoat, &Clearcoat::Factor), 1.f); }},
-        {"occlusion", PbrInput::Occlusion, "NormalTangentTest_OcclusionRoughnessMetallic.png", false, 0u,
+        {"occlusion", PbrInput::Occlusion, "NormalTangentTest_OcclusionRoughnessMetallic.png", false,
          [](Fixture &f, state::Entity m, uint32_t slot) {
              SetField(f, m, Offset(&PBRMaterial::OcclusionStrength), .5f);
              SetField(f, m, uint16_t(Offset(&PBRMaterial::OcclusionTexture) + offsetof(TextureInfo, Slot)), slot);
@@ -198,7 +195,7 @@ std::vector<TextureCase> TextureCases() {
              const auto subtract = f.Append(m, "subtract", {From("in1", Image(f, m, read, mx::Type::Float)), Literal("in2", 1.f)});
              return f.Append(m, "add", {From("in1", f.Append(m, "multiply", {From("in1", subtract), Literal("in2", .5f)})), Literal("in2", 1.f)});
          }},
-        {"blended base_color", PbrInput::BaseColor, "NormalTangentTest_BaseColor.png", true, 0u, express_base_color, graph_base_color, Blend},
+        {"blended base_color", PbrInput::BaseColor, "NormalTangentTest_BaseColor.png", true, express_base_color, graph_base_color, Blend},
     };
 }
 
@@ -244,10 +241,10 @@ GraphEquivalence ConstantRow(std::string name, const ConstantCase &c, std::funct
         .Ray = ray,
     };
 }
-// The cube of the case's features and setup.
-std::function<state::Entity(GraphFixture &)> CaseCube(uint32_t features, std::function<void(Fixture &, state::Entity)> setup) {
-    return [features, setup](GraphFixture &f) {
-        const auto material = MaterialCube(f, features);
+// The cube of the case's setup.
+std::function<state::Entity(GraphFixture &)> CaseCube(std::function<void(Fixture &, state::Entity)> setup) {
+    return [setup](GraphFixture &f) {
+        const auto material = MaterialCube(f);
         if (setup) setup(f, material);
         return material;
     };
@@ -255,7 +252,7 @@ std::function<state::Entity(GraphFixture &)> CaseCube(uint32_t features, std::fu
 // The cube holding the case's texture, and the cube's graph computing the input from the texture.
 // Without ray tracing, the reference also expects the texture to change the cube's image.
 GraphEquivalence TextureRow(std::string name, const TextureCase &c, bool ray) {
-    const auto cube = CaseCube(c.Features, c.Setup);
+    const auto cube = CaseCube(c.Setup);
     return {
         .Name = std::move(name),
         .Reference = [c, cube, ray](GraphFixture &f) {
@@ -277,17 +274,17 @@ GraphEquivalence TextureRow(std::string name, const TextureCase &c, bool ray) {
 std::vector<GraphEquivalence> GraphEquivalences() {
     std::vector<GraphEquivalence> rows;
     // A graph computing a constant renders as the material holding that constant does, also after a value edit of each.
-    for (const auto &c : ConstantCases()) rows.push_back(ConstantRow(std::format("constant {}", c.Name), c, CaseCube(c.Features, c.Setup), false));
+    for (const auto &c : ConstantCases()) rows.push_back(ConstantRow(std::format("constant {}", c.Name), c, CaseCube(c.Setup), false));
     // A blended cube filling the view, whose front and back faces put two transparent fragments at each pixel, computes the inputs of every fragment.
     rows.push_back(ConstantRow("constant double-sided blended base_color", ConstantCases().front(), [](GraphFixture &f) {
-        const auto material = MaterialCube(f, 0u);
+        const auto material = MaterialCube(f);
         Blend(f, material);
         SetField(f, material, Offset(&PBRMaterial::DoubleSided), 1u);
         f.Do(action::UpdateOf<&Transform::S>(action::OnActive{}, vec3{6.f}));
         return material; }, false));
     // A smooth sphere filling the view renders as its material's preview does.
     rows.push_back(ConstantRow("constant sphere base_color", ConstantCases().front(), [](GraphFixture &f) {
-        const auto material = MaterialCube(f, 0u, primitive::UVSphere{});
+        const auto material = MaterialCube(f, primitive::UVSphere{});
         f.Do(action::view::ZoomViewCamera{FirstViewport(f.R), .2f});
         f.Do(action::object::ShadeSelected{ShadeMode::Smooth});
         SetField(f, material, Offset(&PBRMaterial::RoughnessFactor), .4f);
@@ -299,7 +296,7 @@ std::vector<GraphEquivalence> GraphEquivalences() {
     // The edit changes the image only where the coordinates vary over the cube.
     const auto checkerboard = [](vec3 color1, vec3 color2, vec2 offset) -> Side {
         return [=](GraphFixture &f) {
-            const auto material = MaterialCube(f, 0u);
+            const auto material = MaterialCube(f);
             f.Do(AddMaterialGraph{material});
             const auto node = f.Append(material, "checkerboard", {Literal("uvoffset", offset)});
             for (const auto &[input, color] : {std::pair{"color1", color1}, std::pair{"color2", color2}}) SetConstant(f, node, input, {color.x, color.y, color.z});
@@ -313,27 +310,27 @@ std::vector<GraphEquivalence> GraphEquivalences() {
     // A reflection ray computes the inputs of its first surface only, so a blended cube's far side reads its data inputs.
     auto ray_cases = ConstantCases();
     // Glass traces through its volume, whose thickness the graph computes.
-    ray_cases.push_back({"glass thickness", PbrInput::Thickness, Nested<Volume>(&PBRMaterial::Volume, &Volume::ThicknessFactor), {.5f}, {2.f}, FeatureBit(PbrFeature::Transmission), [](Fixture &f, state::Entity m) {
+    ray_cases.push_back({"glass thickness", PbrInput::Thickness, Nested<Volume>(&PBRMaterial::Volume, &Volume::ThicknessFactor), {.5f}, {2.f}, [](Fixture &f, state::Entity m) {
                              SetField(f, m, Nested<Transmission>(&PBRMaterial::Transmission, &Transmission::Factor), 1.f);
                              SetField(f, m, Nested<Volume>(&PBRMaterial::Volume, &Volume::AttenuationDistance), .3f);
                              SetField(f, m, Nested<Volume>(&PBRMaterial::Volume, &Volume::AttenuationColor), vec3{.3f, .6f, .9f});
                          }});
     for (const auto &c : ray_cases) {
-        if (!std::string_view{c.Name}.starts_with("blended")) rows.push_back(ConstantRow(std::format("ray constant {}", c.Name), c, CaseCube(c.Features, c.Setup), true));
+        if (!std::string_view{c.Name}.starts_with("blended")) rows.push_back(ConstantRow(std::format("ray constant {}", c.Name), c, CaseCube(c.Setup), true));
     }
     rows.push_back(TextureRow("ray texture base_color", textures.front(), true));
     // With ray tracing, a patterned cube renders as the material holding its computed constant in the ray paths beside the deferred hits.
     // A blended transmissive plane puts one blended surface on each camera ray, whose pixels trace through their own surface.
     // A shadow ray through a transmissive surface tints by its data inputs, so the plane computes its roughness, which no shadow reads.
     rows.push_back(ConstantRow("ray blended transmission", {"roughness", PbrInput::Roughness, Offset(&PBRMaterial::RoughnessFactor), {.35f}, {.9f}}, [](GraphFixture &f) {
-        const auto material = MaterialCube(f, FeatureBit(PbrFeature::Transmission), primitive::Plane{.HalfExtents = {1.5f, 1.5f}}, {0, 0, .5f});
+        const auto material = MaterialCube(f, primitive::Plane{.HalfExtents = {1.5f, 1.5f}}, {0, 0, .5f});
         Blend(f, material);
         SetField(f, material, Nested<Transmission>(&PBRMaterial::Transmission, &Transmission::Factor), .7f);
         return material; }, true));
     // An opaque cube seen from inside a glass volume around the scene and the camera, which puts the camera inside a medium, leaves its surfaces to the rays.
     rows.push_back(ConstantRow("ray opaque layer", ConstantCases().front(), [](GraphFixture &f) {
-        const auto material = MaterialCube(f, FeatureBit(PbrFeature::Transmission));
-        const auto glass = MaterialCube(f, FeatureBit(PbrFeature::Transmission), primitive::Cube{.HalfExtents = {40, 40, 40}});
+        const auto material = MaterialCube(f);
+        const auto glass = MaterialCube(f, primitive::Cube{.HalfExtents = {40, 40, 40}});
         SetField(f, glass, Nested<Transmission>(&PBRMaterial::Transmission, &Transmission::Factor), 1.f);
         SetField(f, glass, Nested<Volume>(&PBRMaterial::Volume, &Volume::ThicknessFactor), 1.f);
         SetField(f, glass, Offset(&PBRMaterial::RoughnessFactor), 0.f);
@@ -476,13 +473,12 @@ void AddDocumentGraph(GraphFixture &f, state::Entity material, const mx::Materia
 
 // The water bottle sample, scaled to the view, whose first primitive draws a new material, and a hidden copy of the bottle, whose mesh draws the material too.
 // Each mesh's texture coordinates are unique to each point, which the export bakes over.
-state::Entity MaterialBottles(Fixture &f, uint32_t features) {
+state::Entity MaterialBottles(Fixture &f) {
     MaterialView(f);
     f.Do(action::io::LoadGltf{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/WaterBottle/glTF/WaterBottle.gltf"});
     const auto mesh = *f.R.view<const EvaluatedMesh>().begin();
     const auto object = *std::ranges::find_if(f.R.view<const ObjectGeometry>(), [&](state::Entity e) { return f.R.get<const ObjectGeometry>(e).Entity == mesh; });
     f.Do(action::UpdateOf<&Transform::S>(object, vec3{8.f}));
-    if (features) f.Do(action::object::SetPbrMeshFeaturesMask{features, mesh});
     f.Do(action::object::AddMaterial{0u, mesh});
     const auto material = NewestMaterial(f);
     f.Do(action::selection::Select{object});
@@ -493,20 +489,19 @@ state::Entity MaterialBottles(Fixture &f, uint32_t features) {
 // A material whose graph computes one input of each case, a layered graph of several nodes reading the position, a noise and a texture, or a read of a named attribute, on a scene whose meshes draw it.
 struct ExportCase {
     std::string Name;
-    uint32_t Features{};
     // Sets the material's values and adds the textures its graph reads, in both scenes that build the graph.
     std::function<void(Fixture &, state::Entity)> Values;
     // Builds the graph the harness gives the material, before the image both renders compare.
     std::function<void(GraphFixture &, state::Entity)> Graph;
     // The baked copies of the material the export writes: one that every mesh drawing the material shares where its inputs read nothing of a mesh, and else one for each mesh.
     uint32_t Copies{1u};
-    // Builds the scene of the features and returns its material.
-    std::function<state::Entity(GraphFixture &, uint32_t features)> Scene{MaterialBottles};
+    // Builds the scene and returns its material.
+    std::function<state::Entity(GraphFixture &)> Scene{MaterialBottles};
 };
 std::vector<ExportCase> ExportCases() {
     std::vector<ExportCase> cases;
     for (const auto &c : ConstantCases()) {
-        cases.push_back({c.Name, c.Features, [c](Fixture &f, state::Entity m) {
+        cases.push_back({c.Name, [c](Fixture &f, state::Entity m) {
                              if (c.Setup) c.Setup(f, m);
                              SetValue(f, m, c.Field, c.Other); }, [c](GraphFixture &f, state::Entity m) { LinkInput(f, m, Constant(f, m, c.Value), c.Input); }});
     }
@@ -514,14 +509,14 @@ std::vector<ExportCase> ExportCases() {
         AddImage(f, "NormalTangentTest_BaseColor.png");
         AddImage(f, "NormalTangentTest_Normal.png");
     };
-    cases.push_back({"position base_color", 0u, {}, [](GraphFixture &f, state::Entity m) { LinkInput(f, m, PositionColor(f, m), PbrInput::BaseColor); }, 2u});
-    cases.push_back({"image emissive", 0u, textures, [](GraphFixture &f, state::Entity m) {
+    cases.push_back({"position base_color", {}, [](GraphFixture &f, state::Entity m) { LinkInput(f, m, PositionColor(f, m), PbrInput::BaseColor); }, 2u});
+    cases.push_back({"image emissive", textures, [](GraphFixture &f, state::Entity m) {
                          LinkInput(f, m, Image(f, m, {ImageNamed(f, "NormalTangentTest_BaseColor.png"), true}, mx::Type::Color3), PbrInput::Emissive);
                      }});
-    cases.push_back({"image normal", 0u, textures, [](GraphFixture &f, state::Entity m) {
+    cases.push_back({"image normal", textures, [](GraphFixture &f, state::Entity m) {
                          LinkInput(f, m, DecodedNormal(f, m, {ImageNamed(f, "NormalTangentTest_Normal.png")}), PbrInput::Normal);
                      }});
-    cases.push_back({"layered", 0u, textures, [](GraphFixture &f, state::Entity m) {
+    cases.push_back({"layered", textures, [](GraphFixture &f, state::Entity m) {
                          LinkInput(f, m, PositionColor(f, m), PbrInput::BaseColor);
                          LinkInput(f, m, f.Append(m, "noise3d", {Literal("amplitude", .5f)}), PbrInput::Roughness);
                          LinkInput(f, m, Image(f, m, {ImageNamed(f, "NormalTangentTest_BaseColor.png"), true}, mx::Type::Color3), PbrInput::Emissive);
@@ -534,8 +529,8 @@ std::vector<ExportCase> ExportCases() {
             .Name = std::format("attribute {}", domain == AttributeDomain::Vertex ? "vertex" : "corner"),
             .Graph = [](GraphFixture &f, state::Entity m) { LinkInput(f, m, f.Append(m, "geompropvalue", {Literal("default", vec3{}), Text("geomprop", "tint")}), PbrInput::BaseColor); },
             .Copies = 2u,
-            .Scene = [domain](GraphFixture &f, uint32_t features) {
-                const auto material = MaterialBottles(f, features);
+            .Scene = [domain](GraphFixture &f) {
+                const auto material = MaterialBottles(f);
                 // Each bottle's graph stores its position as PositionColor maps it as the named attribute "tint" on the domain.
                 for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) {
                     const auto source = f.Node(mesh, 0u);
@@ -554,9 +549,9 @@ std::vector<ExportCase> ExportCases() {
         .Values = [](Fixture &f, state::Entity m) { SetValue(f, m, Offset(&PBRMaterial::BaseColorFactor), {.2f, .5f, .8f}); },
         .Graph = [](GraphFixture &f, state::Entity m) { LinkInput(f, m, Constant(f, m, {.2f, .5f, .8f}), PbrInput::BaseColor); },
         .Copies = 0u,
-        .Scene = [](GraphFixture &f, uint32_t features) {
+        .Scene = [](GraphFixture &f) {
             f.AddSourced({.Data = primitive::CreateMesh(primitive::Cube{}).Data, .FlatShaded = true});
-            return ActiveMaterial(f, features); },
+            return ActiveMaterial(f); },
     });
     return cases;
 }
@@ -582,7 +577,7 @@ void ExportRoundTrips(GraphFixture &f, GraphFixture &g, GraphFixture &h) {
     for (const auto &c : ExportCases()) {
         boost::ut::test(std::format("material graph export {}", c.Name)) = [&c, &f, &g, &h] {
             const Scratch scratch{f, std::format("export-{}", c.Name)};
-            const auto material = c.Scene(f, c.Features);
+            const auto material = c.Scene(f);
             const auto plain = f.Image();
             if (c.Values) c.Values(f, material);
             f.Do(AddMaterialGraph{material});
@@ -596,9 +591,6 @@ void ExportRoundTrips(GraphFixture &f, GraphFixture &g, GraphFixture &h) {
             const Scratch read_scratch{g, std::format("export-{}-gltf", c.Name)};
             MaterialView(g);
             g.Do(action::io::LoadGltf{path});
-            if (c.Features) {
-                for (const auto e : g.R.view<const EvaluatedMesh>()) g.Do(action::object::SetPbrMeshFeaturesMask{c.Features, e});
-            }
             expect(Difference(image, g.Image()) <= 4);
             const auto copy = f.R.get<const Material>(material).Name + "_";
             uint32_t copies = 0;
@@ -613,7 +605,7 @@ void ExportRoundTrips(GraphFixture &f, GraphFixture &g, GraphFixture &h) {
             expect(read.has_value() && *read == *document);
             if (!read) return;
             const Scratch document_scratch{h, std::format("export-{}-mtlx", c.Name)};
-            const auto read_material = c.Scene(h, c.Features);
+            const auto read_material = c.Scene(h);
             if (c.Values) c.Values(h, read_material);
             AddDocumentGraph(h, read_material, *read);
             expect(h.Image() == image);
@@ -655,7 +647,7 @@ std::vector<std::byte> PreviewImage(Fixture &f, state::Entity material, std::spa
 void MaterialPreviews(GraphFixture &f) {
     boost::ut::test("material preview") = [&f] {
         const Scratch scratch{f, "preview"};
-        const auto material = MaterialCube(f, 0u);
+        const auto material = MaterialCube(f);
         SetField(f, material, Offset(&PBRMaterial::BaseColorFactor), vec4{.9f, .1f, .1f, 1.f});
         std::vector<std::vector<std::byte>> shapes;
         for (const auto shape : field::EnumValues<PreviewShape>) {
@@ -710,7 +702,7 @@ void ValuePreviews(GraphFixture &f) {
     };
     boost::ut::test("node value preview") = [&f, values] {
         const Scratch scratch{f, "value-preview"};
-        const auto material = MaterialCube(f, 0u);
+        const auto material = MaterialCube(f);
         f.Do(AddMaterialGraph{material});
         const auto lit = PreviewImage(f, material);
         for (const auto &value : values) {

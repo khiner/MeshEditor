@@ -82,12 +82,6 @@ struct ImportMesh {
     std::filesystem::path Path;
     std::unique_ptr<MeshObjectCreateInfo> Info;
 };
-// A zero Mask removes the component.
-// Targets the mesh entity.
-struct SetPbrMeshFeaturesMask {
-    uint32_t Mask;
-    Target Target{OnActive{}};
-};
 // Writes `Value` to the field at byte `Offset` of the material's record in the material buffer.
 template<typename T>
 struct UpdateMaterial {
@@ -125,7 +119,7 @@ using Action = std::variant<
     SetSelectedSharp,
     ParentToActive, ClearParent, SetParent,
     AddEmpty, AddArmature, AddCamera, AddLight, AddMeshPrimitive, ImportMesh,
-    SetPbrMeshFeaturesMask, SetMaterialSlotSelection, SetMaterialAssignment,
+    SetMaterialSlotSelection, SetMaterialAssignment,
     AddMaterial, AddImage,
     UpdateMaterial<float>, UpdateMaterial<vec2>, UpdateMaterial<vec3>, UpdateMaterial<vec4>, UpdateMaterial<uint16_t>, UpdateMaterial<uint32_t>, UpdateMaterial<MaterialAlphaMode>, UpdateMaterial<ThicknessShape>, UpdateMaterial<ColorChannel>,
     SetLightType, SetSpotCone, SetProjection>;

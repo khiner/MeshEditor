@@ -3,6 +3,7 @@
 #include "gpu/MeshAttributeBit.h"
 #include "mesh/MeshStore.h"
 #include "render/GpuBuffers.h"
+#include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 
 void Reset(MaterialPatterns &patterns, state::Registry &) {
@@ -32,8 +33,8 @@ uint32_t PatternLodAttributes(const MaterialPattern &pattern, bool authored_tang
     return (needs & OpNeedsTexcoords ? Texcoords : 0u) | (authored_tangents && (needs & OpNeedsTangent) ? uint32_t(MeshAttributeBit_Tangent) : 0u);
 }
 
-DrawnPatterns DrawnPatternFeatures(const MaterialPatterns &patterns, const MeshStore &meshes, const GpuBuffers &buffers, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states) {
-    if (!patterns.Records || instance_states.empty()) return {};
+DrawnMaterials DrawnMaterialFeatures(const MaterialPatterns &patterns, const MeshStore &meshes, const GpuBuffers &buffers, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states) {
+    if (instance_states.empty()) return {};
     const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
     std::vector<uint32_t> drawn;
     for (const auto slot : buffers.GpuInstanceSlots.GetSpan<uint32_t>()) {
@@ -41,7 +42,8 @@ DrawnPatterns DrawnPatternFeatures(const MaterialPatterns &patterns, const MeshS
     }
     SortUnique(drawn);
     const auto records = PatternRecords(patterns);
-    DrawnPatterns drawn_patterns;
+    DrawnMaterials drawn_materials;
+    std::vector<bool> shaded(materials.size());
     uint32_t inputs = 0u;
     bool patterned = false;
     for (const auto mesh : drawn) {
@@ -51,12 +53,16 @@ DrawnPatterns DrawnPatternFeatures(const MaterialPatterns &patterns, const MeshS
         meshes.ForEachPrimitive(*record, [&](ElementHandle, const PrimitiveRecord &primitive) {
             if (primitive.Topology != 0u || !primitive.TriangleCount) return;
             const uint32_t index = primitive.PrimitiveIndex < assignments.size() ? assignments[primitive.PrimitiveIndex] : 0u;
+            if (index < materials.size()) shaded[index] = true;
             if (index >= records.size() || records[index].Program.Index == InvalidOffset) return;
             inputs |= records[index].Inputs;
             patterned = true;
-            if (index < materials.size()) drawn_patterns.Transparent |= materials[index].AlphaMode == MaterialAlphaMode::Blend || materials[index].Transmission.Factor > 0.f;
+            if (index < materials.size()) drawn_materials.TransparentPatterns |= materials[index].AlphaMode == MaterialAlphaMode::Blend || materials[index].Transmission.Factor > 0.f;
         });
     }
-    if (patterned) drawn_patterns.Features = PatternFeatures(inputs);
-    return drawn_patterns;
+    for (uint32_t index = 0; index < shaded.size(); ++index) {
+        if (shaded[index]) drawn_materials.Features |= PbrFeaturesOf(materials[index]);
+    }
+    if (patterned) drawn_materials.Features |= PatternFeatures(inputs);
+    return drawn_materials;
 }

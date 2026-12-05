@@ -70,10 +70,5 @@ struct MaterialVariantMappings {
     std::vector<std::vector<std::optional<state::Entity>>> Mappings;
 };
 
-// Per-mesh-entity: bitmask of PbrFeature bits that are explicitly enabled for that mesh.
-// Scene-wide mask = OR of all PbrMeshFeatures + SceneLights bit from "Use Scene Lights".
-struct PbrMeshFeatures {
-    uint32_t Mask{0};
-};
-// The PbrFeature bits of the lobes the values and textures of the material records at the indices make live.
-uint32_t PbrFeaturesOf(std::span<const PBRMaterial> materials, std::span<const uint32_t> material_indices);
+// The PbrFeature bits of the lobes the record's values and textures make live.
+uint32_t PbrFeaturesOf(const PBRMaterial &);

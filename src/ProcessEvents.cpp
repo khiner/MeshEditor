@@ -153,7 +153,14 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     // End: every value the frame reads.
     const auto end = [&] { chain.Submit(); };
 
-    const auto request = [&r](bool disoccludes = true) { RequestRender(r, disoccludes); };
+    // A change can change which materials a scene draws and the lobes they make live.
+    bool shading_changed = pass == EventPass::Restore;
+    const auto request = [&](bool disoccludes = true) {
+        RequestRender(r, disoccludes);
+        shading_changed = true;
+    };
+    // Motion, poses, weights and selection draw the materials already drawn.
+    const auto redraw = [&r](bool disoccludes = true) { RequestRender(r, disoccludes); };
 
     std::unordered_set<state::Entity> bone_state_dirty;
 
@@ -372,7 +379,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
 
         if (anim_advanced) r.clear<UnkeyedPose>();
         if (anim_advanced || rendering || restore_poses) animation::Evaluate(r, eval_seconds, pass != EventPass::Restore);
-        if (anim_advanced) request();
+        if (anim_advanced) redraw();
     }
 
     // Render instances derive after animation updates visibility.
@@ -593,7 +600,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             if (!converting.empty()) select();
             ConvertElementSelections(r, converting, element);
         }
-        if (!selected_tracker.empty() || (!active_tracker.empty() && mode != InteractionMode::Object)) request(mode == InteractionMode::Edit);
+        if (!selected_tracker.empty() || (!active_tracker.empty() && mode != InteractionMode::Object)) redraw(mode == InteractionMode::Edit);
 
         bool states_written = false;
         const auto write_instance_state = [&](state::Entity object_entity) {
@@ -608,12 +615,12 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
                 if (const auto arm = FindArmatureObject(r, object_entity); arm != state::Null) bone_state_dirty.insert(arm);
             }
         }
-        if (states_written) request();
+        if (states_written) redraw();
     }
     {
         const auto &bone_sel_tracker = selection_changes.BoneSelection;
         if (!bone_sel_tracker.empty()) {
-            request(false);
+            redraw(false);
             for (const auto bone_entity : bone_sel_tracker) {
                 if (const auto arm = FindArmatureObject(r, bone_entity); arm != state::Null) bone_state_dirty.insert(arm);
             }
@@ -790,7 +797,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         const auto &range = r.get<const TimelineRange>(state::Document);
         if (!rendering) {
             const auto frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
-            if (physics::AdvancePlayback(r, evaluated_from, frame, range.StartFrame, range.EndFrame, range.Fps)) request();
+            if (physics::AdvancePlayback(r, evaluated_from, frame, range.StartFrame, range.EndFrame, range.Fps)) redraw();
             else if (std::ranges::any_of(sync.NewlyInserted, [&](auto e) { return r.all_of<BodyPoseCache>(e); })) physics::SamplePosesAtFrame(r, float(frame));
         }
     }
@@ -800,7 +807,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         for (const auto [mesh_entity, pose] : r.view<const PosedLayout>().each()) {
             if (pose.MorphDeformOffset != InvalidOffset) r.emplace_or_replace<MeshBoundsDirty>(mesh_entity);
         }
-        request();
+        redraw();
     }
     {
         const bool is_object_mode = interaction_mode == InteractionMode::Object;
@@ -1002,7 +1009,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
                     }
                     synced_armatures.push_back(arm_obj_entity);
                 }
-                request();
+                redraw();
             }
         }
         for (const auto [data, edited_object] : edited_rests) {
@@ -1056,7 +1063,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             for (const auto e : sync.NewlyInserted) {
                 if (!moved.contains(e)) write(e);
             }
-            if (!moved.empty()) request();
+            if (!moved.empty()) redraw();
         }
     }
     // The selection aggregates read this pass's world transforms.
@@ -1075,11 +1082,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     // Demanded LODs build after meshlet publication and keep edit-mode pins.
     // The settle that ends a gesture or playback builds the ones it demanded.
     if (!deferred && BuildDemandedClusterLods(r, chain)) request();
-    if (!render_changes.PbrMeshFeatures.empty()) {
-        scene_state.MeshPbrFeatures = 0u;
-        for (const auto [_, feat] : r.view<const PbrMeshFeatures>().each()) scene_state.MeshPbrFeatures |= feat.Mask;
-        request();
-    }
 
     end();
     if (is_edit_mode && AnyChanged(viewport_changes.TransformPending, viewport_changes.TransformEnd)) scene_state.EditPositionsPending = true;
@@ -1146,6 +1148,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         UpdateModalPlacement(r);
         UpdateAudioContacts(r);
     }
+    if (shading_changed) DeriveMaterialFeatures(r);
     for (const auto viewport : viewport_changes.View) RequestFrame(r, viewport);
     RecordWorldTransformChanges(r);
     graph::SettleItemGraphs(r, pass == EventPass::Restore);
@@ -1181,7 +1184,6 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     render.InstanceCreated.bind(r).on<RenderInstance>(On::Create);
     render.InstanceDestroyed.bind(r).on<RenderInstance>(On::Destroy);
     render.Materials.bind(r);
-    render.PbrMeshFeatures.bind(r).on<PbrMeshFeatures>(On::Create | On::Update | On::Destroy);
     render.ActiveMaterialVariant.bind(r).on<MaterialVariants>(On::Create | On::Update);
     render.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy).on<Material>(On::Destroy).on<graph::Op>(On::Create | On::Update | On::Destroy);
     render.SceneLight.bind(r).on<SceneLight>(On::Create | On::Update).on<RenderInstance>(On::Create).on<Hidden>(On::Destroy);

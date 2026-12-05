@@ -6,6 +6,6 @@
 namespace snapshot::detail {
 
 void RegisterAssets(Tables &tables) {
-    Classify(tables, TypeList<Material, MaterialPreview, MaterialVariants, MaterialVariantMappings, Image, PbrMeshFeatures, GltfNode, SourceIndex, MeshSourceLayout, gltf::SourceAssets, gltf::MaterialSourceMeta, gltf::ImageSourceMeta>{}, TypeList<>{}, TypeList<>{});
+    Classify(tables, TypeList<Material, MaterialPreview, MaterialVariants, MaterialVariantMappings, Image, GltfNode, SourceIndex, MeshSourceLayout, gltf::SourceAssets, gltf::MaterialSourceMeta, gltf::ImageSourceMeta>{}, TypeList<>{}, TypeList<>{});
 }
 } // namespace snapshot::detail

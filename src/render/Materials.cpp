@@ -4,18 +4,14 @@
 #include "render/MaterialComponents.h"
 #include "state/Registry.h"
 
-uint32_t PbrFeaturesOf(std::span<const PBRMaterial> materials, std::span<const uint32_t> material_indices) {
+uint32_t PbrFeaturesOf(const PBRMaterial &mat) {
     PbrFeatureMask mask{0};
-    for (const auto index : material_indices) {
-        if (index >= materials.size()) continue;
-        const auto &mat = materials[index];
-        if (mat.Transmission.Factor > 0.f || mat.Transmission.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::Transmission;
-        if (mat.DiffuseTransmission.Factor > 0.f || mat.DiffuseTransmission.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::DiffuseTrans;
-        if (mat.Clearcoat.Factor > 0.f || mat.Clearcoat.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::Clearcoat;
-        if (mat.Sheen.RoughnessFactor > 0.f || mat.Sheen.ColorTexture.Slot != InvalidSlot) mask |= PbrFeature::Sheen;
-        if (mat.Anisotropy.Strength != 0.f || mat.Anisotropy.Texture.Slot != InvalidSlot) mask |= PbrFeature::Anisotropy;
-        if (mat.Iridescence.Factor > 0.f || mat.Iridescence.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::Iridescence;
-    }
+    if (mat.Transmission.Factor > 0.f || mat.Transmission.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::Transmission;
+    if (mat.DiffuseTransmission.Factor > 0.f || mat.DiffuseTransmission.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::DiffuseTrans;
+    if (mat.Clearcoat.Factor > 0.f || mat.Clearcoat.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::Clearcoat;
+    if (mat.Sheen.RoughnessFactor > 0.f || mat.Sheen.ColorTexture.Slot != InvalidSlot) mask |= PbrFeature::Sheen;
+    if (mat.Anisotropy.Strength != 0.f || mat.Anisotropy.Texture.Slot != InvalidSlot) mask |= PbrFeature::Anisotropy;
+    if (mat.Iridescence.Factor > 0.f || mat.Iridescence.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::Iridescence;
     return mask;
 }
 

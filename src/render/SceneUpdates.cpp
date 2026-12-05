@@ -131,6 +131,8 @@ bool RefreshMaterialLodAttributes(state::Registry &r) {
     return true;
 }
 
+namespace {
+// Textures when a material reads a texture coordinate set, UvSets when one reads a set other than the first, and TextureChannels when one reads its textures in a layout other than glTF's.
 PbrFeatureMask TextureFeatures(const state::Registry &r) {
     constexpr uint32_t LaterSets = MeshAttributeBit_TexCoord1 | MeshAttributeBit_TexCoord2 | MeshAttributeBit_TexCoord3;
     // A computed normal or anisotropy takes its tangent frame from the surface's tangent, or from the coordinates its normal texture would read.
@@ -146,6 +148,21 @@ PbrFeatureMask TextureFeatures(const state::Registry &r) {
     const bool channels = !std::ranges::all_of(materials, PacksLikeGltf);
     return (attributes & (MeshAttributeBit_TexCoord0 | LaterSets) ? FeatureBit(PbrFeature::Textures) : 0u) | (attributes & LaterSets ? FeatureBit(PbrFeature::UvSets) : 0u) |
         (channels ? FeatureBit(PbrFeature::TextureChannels) : 0u);
+}
+} // namespace
+
+void DeriveMaterialFeatures(state::Registry &r) {
+    r.Resources.get<GpuSceneState>().TextureFeatures = TextureFeatures(r);
+    const auto &patterns = r.Resources.get<const MaterialPatterns>();
+    const auto &meshes = r.Resources.get<const MeshStore>();
+    const auto &buffers = r.Resources.get<const GpuBuffers>();
+    const auto materials = GetMaterials(r);
+    for (const auto scene : r.view<const SceneBuffers>()) {
+        auto &shown = r.edit<SceneBuffers>(scene);
+        const auto drawn = DrawnMaterialFeatures(patterns, meshes, buffers, materials, shown.States.GetSpan<uint8_t>());
+        shown.MaterialFeatures = drawn.Features;
+        shown.TransparentPatterns = drawn.TransparentPatterns;
+    }
 }
 
 void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, std::span<const state::Entity> mesh_entities) {
