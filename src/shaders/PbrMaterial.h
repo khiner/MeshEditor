@@ -329,9 +329,11 @@ inline void LayerLobes(thread PbrClosure &cl, float2 terms, float2 coat_terms, f
 
 // Shades a surface that takes no lighting: a colored point or line, a point or line without a normal, or an unlit material.
 // Returns false for a lit surface, with its base color in `base_color`.
+// It writes both outputs on every path, since a ray kernel's results differ between runs when a stack value holds bytes nothing wrote.
 // Fragment shading discards culled back faces, fragments outside a point's disk and alpha-masked fragments.
 template<bool Fragment>
 __attribute__((always_inline)) inline bool ShadeUnlit(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, uint topology, float2 point_coord, thread float4 &base_color, thread float4 &unlit) {
+    base_color = unlit = float4(0.0f);
     const thread MeshVaryings &in = ctx.In;
     // Discarded lanes continue so neighboring texture-gradient calculations remain valid at masked edges.
     if constexpr (Fragment)

@@ -21,6 +21,9 @@ constant bool ReadsChannels = !is_function_constant_defined(TextureChannelsConst
 
 // Entry 0 of the intersection functions is `RayHitAccepted`.
 using RayIntersections = intersection_function_table<triangle_data, instancing>;
+// A struct that holds a ray handle has no padding, since the GPU code reads the unwritten bytes of such a struct.
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wpadded"
 struct RayGeometry {
     instance_acceleration_structure Acceleration;
     device const RayTracingInstance *Instances;
@@ -37,15 +40,29 @@ struct RayScene {
     texture2d<float, access::read> Feedback, HistoryGeometry, HistoryNormal;
     texture2d<uint, access::read> HistoryMaterial;
     device const RayMotionTransform *Motion;
+    // Nonzero when the history holds earlier frames, and when its surfaces move by the motion records.
+    uint HistoryValid = 0u, ApplyMotion = 0u;
     float4x4 PreviousViewProj;
-    bool HistoryValid = false, ApplyMotion = false;
     float4x4 PreviousClipToWorld;
     texture2d<float, access::read> OpaqueRadiance, OpaqueGeometry, OpaqueNormal;
     texture2d<uint, access::read> OpaqueIdentity;
     float4x4 ClipToWorld;
-    bool OpaqueValid = false;
     RayGeometry Geometry() const { return {Acceleration, Instances, Triangles, Intersections}; }
 };
+// What `RayHitAccepted` tests the triangles a ray crosses against.
+struct RayHitFilter {
+    // The members of the scene, which a payload holds by address.
+    device const BindlessSet *B;
+    constant SceneViewUBO *View;
+    constant ViewportThemeUbo *Theme;
+    constant WorkspaceLights *Workspace;
+    RayGeometry Geometry;
+    // Nonzero when the ray passes through surfaces that transmit light.
+    ulong SkipTransmission;
+    // The instance and primitive of a triangle the ray passes through, or invalid for none.
+    uint2 Passed;
+};
+#pragma clang diagnostic pop
 
 struct RayTriangle {
     DrawData Draw;
@@ -149,22 +166,8 @@ __attribute__((noinline)) float RayOcclusionAlpha(const thread Scene &scene, con
     const DecodedSurface surface = DecodeRaySurface(scene, rt, instance, primitive, barycentric);
     return RaySurfaceAlpha(scene, surface, material);
 }
-// What `RayHitAccepted` tests the triangles a ray crosses against.
-struct RayHitFilter {
-    // The members of the scene, which a payload holds by address.
-    device const BindlessSet *B;
-    constant SceneViewUBO *View;
-    constant ViewportThemeUbo *Theme;
-    constant WorkspaceLights *Workspace;
-    RayGeometry Geometry;
-    // Nonzero when the ray passes through surfaces that transmit light.
-    // It fills its word, since a payload byte that nothing wrote makes ray results differ between runs.
-    uint SkipTransmission;
-    // The instance and primitive of a triangle the ray passes through, or invalid for none.
-    uint2 Passed;
-};
 inline RayHitFilter MakeRayHitFilter(const thread Scene &scene, const thread RayGeometry &rt, bool skip_transmission = false) {
-    return {&scene.B, &scene.View, &scene.Theme, &scene.Workspace, rt, uint(skip_transmission), uint2(InvalidOffset)};
+    return {&scene.B, &scene.View, &scene.Theme, &scene.Workspace, rt, ulong(skip_transmission), uint2(InvalidOffset)};
 }
 // Whether a triangle a ray crosses is a surface the ray meets.
 // Metal calls it for every triangle the ray crosses, so a triangle it rejects hides no other triangle at the same distance.
@@ -196,7 +199,7 @@ inline RayHit TraceRayHit(const thread Scene &scene, const thread RayScene &rt, 
     RayHitFilter filter = MakeRayHitFilter(scene, geometry, skip_transmission);
     const auto hit = RayAcceptedHit(ray{origin, direction, 0.0f, INFINITY}, filter);
     if (hit.type == intersection_type::none) return {};
-    if (cached_light && rt.OpaqueValid) {
+    if (cached_light) {
         const uint material_index = ResolveRayTriangle(scene, geometry, hit.instance_id, hit.primitive_id).Material(scene);
         device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[material_index];
         if (m.AlphaMode == MaterialAlphaMode::Opaque && (m.DoubleSided || hit.triangle_front_facing)) {

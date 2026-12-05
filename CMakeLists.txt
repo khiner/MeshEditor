@@ -67,7 +67,7 @@ foreach(src IN LISTS SHADER_SOURCE_FILES)
         set(air "${CMAKE_BINARY_DIR}/shader-libraries/${stem}.air")
         set(library "${CMAKE_BINARY_DIR}/shaders/${stem}.metallib")
         add_custom_command(OUTPUT "${air}"
-            COMMAND xcrun metal -w -c -std=metal3.2
+            COMMAND xcrun metal -Wno-everything -c -std=metal3.2
                 -I "${CMAKE_SOURCE_DIR}/src/shaders" -I "${CMAKE_SOURCE_DIR}/src"
                 -MMD -MF "${air}.d" "${src}" -o "${air}"
             DEPENDS "${src}"

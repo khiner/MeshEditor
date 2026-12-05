@@ -474,6 +474,7 @@ inline float4 ShadeDirect(const thread Scene &scene, const thread PbrContext &ct
 // Writes the guide of a glass surface, which leaves the opaque ray path, and returns true for one.
 // A blended glass surface sets `blended`.
 __attribute__((always_inline)) inline bool RayTransparentGuide(const thread PbrContext &ctx, const thread DecodedSurface &decoded, device const PBRMaterial &material, thread bool &blended, thread float4 &guide) {
+    guide = float4(0);
     const bool glass = EnableTransmission && !material.Unlit && material.Transmission.Factor > 0.0f;
     blended = glass && EnableAlphaBlend && material.AlphaMode == MaterialAlphaMode::Blend;
     if (glass) {
@@ -793,7 +794,7 @@ kernel void PbrRaySpecial(
     if (RayGuideDeferred(guide_image.read(pixel))) return;
     const Scene scene{bindless, view, theme, workspace};
     const RayScene rays{acceleration, instances, triangles, intersections, environment, lut, feedback, history_geometry, history_normal, history_material,
-        motion, pc.PreviousViewProj.Unpack(), pc.HistoryValid != 0u, pc.ApplyMotion != 0u, pc.PreviousClipToWorld.Unpack()};
+        motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
     float4 guide{};
     float hit_distance = -2.0f;
@@ -937,20 +938,20 @@ kernel void PbrRayShade(
     if (valid) {
         const Scene scene{bindless, view, theme, workspace};
         RayScene rays{acceleration, instances, triangles, intersections, environment, lut, feedback, history_geometry, history_normal, history_material,
-            motion, pc.PreviousViewProj.Unpack(), pc.HistoryValid != 0u, pc.ApplyMotion != 0u, pc.PreviousClipToWorld.Unpack()};
+            motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
         if (EnableOpaqueReceiver) {
             rays.OpaqueRadiance = opaque_radiance;
             rays.OpaqueGeometry = opaque_geometry;
             rays.OpaqueNormal = opaque_normal;
             rays.OpaqueIdentity = opaque_identity;
             rays.ClipToWorld = pc.ClipToWorld.Unpack();
-            rays.OpaqueValid = EnableTransmission && pc.OpaqueLayerActive != 0u && glass && lobe != 0u;
         }
         const RayMediumState camera_media = RayCameraState(rays);
-        rays.OpaqueValid = rays.OpaqueValid && camera_media.Count != 0u;
+        // A glass sample's transmitted ray from inside a medium reads the opaque layer's light where it hits an opaque surface.
+        const bool opaque_cache = EnableOpaqueReceiver && EnableTransmission && pc.OpaqueLayerActive != 0u && glass && lobe != 0u && camera_media.Count != 0u;
         bool cached = false;
         const RayHit traced = PatternResume ? RayHit{PatternHitSurface(scene, rays.Geometry(), sample, entry.y), uint4(0u)} : EnableOpaqueReceiver ?
-            TraceRayHit(scene, rays, origin.xyz, ray.xyz, glass && lobe != 0u, &incoming, &cached) :
+            TraceRayHit(scene, rays, origin.xyz, ray.xyz, glass && lobe != 0u, opaque_cache ? &incoming : nullptr, &cached) :
             TraceRayHit(scene, rays, origin.xyz, ray.xyz, glass && lobe != 0u);
         const DecodedSurface hit = traced.Surface;
         const uint4 hit_identity = traced.Identity;

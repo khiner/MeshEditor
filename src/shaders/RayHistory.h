@@ -37,6 +37,8 @@ inline bool RayHistorySurface(float4 stored, float2 encoded_normal, uint slot, f
     return virtual_hit || dot(delta, delta) < 16.0f * footprint * footprint;
 }
 inline bool RayFeedbackProjection(float4x4 projection, float3 position, int2 extent, thread int2 &base, thread float2 &fraction) {
+    base = int2(0);
+    fraction = float2(0);
     const float4 clip = projection * float4(position, 1);
     if (clip.w <= 0.0f || clip.z < 0.0f || clip.z > clip.w) return false;
     const float2 uv = ndc_to_uv(clip.xy / clip.w);
@@ -49,6 +51,7 @@ inline bool RayFeedbackProjection(float4x4 projection, float3 position, int2 ext
 // EEVEE's previous combined-radiance feedback with validation of the Metal geometry hit.
 // noinline, since inlined into `ShadeCoverageLayer` the GPU compiler corrupts that function's ray direction and instance slot in a variant without scene lights or textures.
 __attribute__((noinline)) bool RayFeedback(texture2d<float, access::read> radiance, texture2d<float, access::read> geometry, texture2d<float, access::read> normals, texture2d<uint, access::read> materials, device const RayMotionTransform *motion, float4x4 projection, float4x4 inverse, bool apply_motion, float3 position, float3 normal, uint slot, uint material, thread float3 &light) {
+    light = float3(0);
     if (!RayPreviousSurface(motion, slot, apply_motion, position, normal)) return false;
     const int2 extent(radiance.get_width(), radiance.get_height());
     int2 base;
@@ -74,6 +77,7 @@ __attribute__((noinline)) bool RayFeedback(texture2d<float, access::read> radian
 
 // Current-frame opaque lighting can be validated before loading vertex attributes.
 inline bool RayOpaqueFeedback(texture2d<float, access::read> radiance, texture2d<float, access::read> geometry, texture2d<float, access::read> normals, texture2d<uint, access::read> identity, float4x4 projection, float4x4 inverse, float3 outgoing, float3 position, float3 direction, uint slot, uint triangle, uint material, thread float3 &light, thread float3 &normal) {
+    light = normal = float3(0);
     const int2 extent(radiance.get_width(), radiance.get_height());
     int2 base;
     float2 f;

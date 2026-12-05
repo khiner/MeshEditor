@@ -21,6 +21,7 @@ struct RaySpatialReuse {
     float Weight, Closest, SourceInversePdf, Distance;
 
     bool Sample(uint index, thread float3 &direction) {
+        direction = float3(0);
         using namespace eevee_denoise;
         float2 xi = hammersley(index, Count);
         xi.y *= 1.0f - Random / float(Count);
