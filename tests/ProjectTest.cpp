@@ -246,12 +246,17 @@ void ImageFormats(Fixture &f) {
         return std::pair{extent, std::move(values)};
     };
     std::optional<std::pair<mtl::Extent2D, std::vector<float>>> png;
-    for (const auto *file : {"Picture.png", "Picture.exr", "Picture.avif"}) {
+    for (const auto *file : {"Picture.png", "Picture.exr", "Picture.avif", "Picture.hdr"}) {
         f.Do(action::object::AddImage{dir / file});
         const auto [extent, texels] = uploaded(FindActiveNode(r));
         if (!png) png.emplace(extent, texels);
         expect(extent == png->first) << file;
-        expect(texels.size() == png->second.size() && std::ranges::equal(texels, png->second, [](float a, float b) { return std::abs(a - b) <= .5f / 255; })) << file;
+        // A Radiance picture holds no alpha, which reads as one, and eight truncated bits of each color under a shared exponent.
+        const bool radiance = std::string_view{file} == "Picture.hdr";
+        expect(texels.size() == png->second.size()) << file;
+        for (size_t i = 0; i < texels.size() && i < png->second.size(); ++i) {
+            expect(std::abs(texels[i] - (radiance && i % 4 == 3 ? 1.f : png->second[i])) <= (radiance ? 2.f : .5f) / 255) << file << i;
+        }
     }
 
     f.Add(action::object::AddMeshPrimitive{primitive::UVSphere{}, std::make_unique<MeshObjectCreateInfo>()});
@@ -260,11 +265,8 @@ void ImageFormats(Fixture &f) {
     f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
     const auto scene = FrameScene(r);
     const auto unlit = f.Image();
-    const auto bytes = File::Read(dir / "Equirectangular.exr");
-    expect(bytes.has_value());
-    r.emplace<ImageLight>(scene, ImageLight{.Source = EquirectangularImageLight{AddImage(r, *bytes, MimeType::EXR, "Equirectangular")}});
-    f.Commit("Light with an equirectangular image");
-    expect(SceneWorld(r.Resources.get<const EnvironmentStore>(), r.try_get<const ImageLight>(scene)).Name == "Equirectangular");
+    f.Do(action::scene::SetEnvironmentImage{scene, dir / "Equirectangular.exr"});
+    expect(SceneWorld(r.Resources.get<const EnvironmentStore>(), r.try_get<const ImageLight>(scene)).Name == "Equirectangular.exr");
     expect(f.Image() != unlit);
 }
 

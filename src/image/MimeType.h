@@ -15,6 +15,7 @@ enum class MimeType : uint8_t {
     WEBP,
     EXR,
     AVIF,
+    HDR,
 };
 
 // The media type string, empty for None.
@@ -28,6 +29,7 @@ constexpr std::string_view MimeTypeString(MimeType m) {
         case MimeType::WEBP: return "image/webp";
         case MimeType::EXR: return "image/x-exr";
         case MimeType::AVIF: return "image/avif";
+        case MimeType::HDR: return "image/vnd.radiance";
     }
     return "";
 }
@@ -42,6 +44,7 @@ inline MimeType SniffMimeType(std::span<const std::byte> bytes) {
     if (at(0, "\xABKTX 20\xBB\r\n\x1A\n")) return MimeType::KTX2;
     if (at(0, "DDS ")) return MimeType::DDS;
     if (at(0, "v/1\x01")) return MimeType::EXR;
+    if (at(0, "#?RADIANCE") || at(0, "#?RGBE")) return MimeType::HDR;
     // An ISO base media file whose major or compatible brands hold an AVIF image or image sequence.
     if (at(4, "ftyp")) {
         const size_t box_end = std::min(bytes.size(), size_t(u8[0]) << 24 | size_t(u8[1]) << 16 | size_t(u8[2]) << 8 | size_t(u8[3]));

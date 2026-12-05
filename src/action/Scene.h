@@ -3,6 +3,7 @@
 #include "action/Core.h"
 #include "action/Emit.h"
 
+#include <filesystem>
 #include <string>
 #include <variant>
 
@@ -26,7 +27,13 @@ struct UnlinkSelected {
     Target Target{OnSelected{}};
 };
 
-using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected>;
+// Lights the scene with a new image node of the equirectangular image file.
+struct SetEnvironmentImage {
+    state::Entity Scene;
+    std::filesystem::path Path;
+};
+
+using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, SetEnvironmentImage>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::scene

@@ -8,10 +8,19 @@
 
 #include "state/Registry.h"
 
+#include <format>
 state::Entity AddImage(state::Registry &r, std::variant<std::string, std::vector<std::byte>> source, MimeType mime_type, std::string name) {
     const auto e = r.create();
     r.emplace<Image>(e, std::move(source), mime_type, std::move(name), r.Resources.get<mtl::BindlessSet>().Allocate(SlotType::Texture));
     return e;
+}
+
+std::expected<state::Entity, std::string> AddImageFile(state::Registry &r, const std::filesystem::path &path) {
+    const auto bytes = File::Read(project::ResolveAsset(r, path));
+    if (!bytes) return std::unexpected{std::format("Cannot read image '{}': {}", path.string(), bytes.error())};
+    const auto mime = SniffMimeType(*bytes);
+    if (mime == MimeType::None) return std::unexpected{std::format("Image '{}' is not in a supported format", path.string())};
+    return AddImage(r, project::AssetReference(r, path).string(), mime, path.filename().string());
 }
 
 state::Entity ImageAt(const state::Registry &r, uint32_t slot) {

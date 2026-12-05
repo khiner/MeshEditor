@@ -6,6 +6,8 @@
 using namespace metal;
 
 constant float PI = 3.14159265358979323846f;
+// The face size of the mip the diffuse irradiance sums.
+constant uint IrradianceSourceSize = 32u;
 
 kernel void EquirectToCubemapKernel(
     uint3 gid [[thread_position_in_grid]],
@@ -33,7 +35,6 @@ kernel void EquirectToCubemapKernel(
 kernel void DiffuseIrradianceKernel(
     uint3 gid [[thread_position_in_grid]],
     texturecube<float> env_map [[texture(0)]],
-    sampler env_sampler [[sampler(0)]],
     texture2d_array<float, access::write> irradiance_face [[texture(1)]],
     constant CubeFacePushConstants &pc [[buffer(0)]]
 ) {
@@ -44,22 +45,24 @@ kernel void DiffuseIrradianceKernel(
     const float2 uv = (float2(px) + 0.5f) / float(pc.FaceSize) * 2.0f - 1.0f;
     const float3 normal = FaceDirection(face, uv);
 
-    const float3 up = abs(normal.y) < 0.999f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
-    const float3 right = normalize(cross(up, normal));
-    const float3 fwd = cross(normal, right);
-
+    // The irradiance sums every texel of a source mip by its solid angle, so each part of the environment adds its energy once.
+    const uint source_size = env_map.get_width();
+    const uint mip = source_size > IrradianceSourceSize ? uint(log2(float(source_size / IrradianceSourceSize))) : 0u;
+    const uint size = max(source_size >> mip, 1u);
     float3 irradiance = float3(0.0f);
-    float sample_count = 0.0f;
-    const float delta = 0.025f;
-    for (float phi = 0.0f; phi < 2.0f * PI; phi += delta) {
-        for (float theta = 0.0f; theta < 0.5f * PI; theta += delta) {
-            const float3 tangent_dir = float3(sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta));
-            const float3 sample_dir = tangent_dir.x * right + tangent_dir.y * fwd + tangent_dir.z * normal;
-            irradiance += env_map.sample(env_sampler, sample_dir, level(0.0f)).rgb * cos(theta) * sin(theta);
-            sample_count += 1.0f;
+    for (uint f = 0; f < 6u; ++f) {
+        for (uint y = 0; y < size; ++y) {
+            for (uint x = 0; x < size; ++x) {
+                const float2 t = (float2(x, y) + 0.5f) / float(size) * 2.0f - 1.0f;
+                const float cosine = dot(normal, FaceDirection(f, t));
+                if (cosine <= 0.0f) continue;
+                const float solid_angle = 4.0f / (float(size * size) * pow(1.0f + dot(t, t), 1.5f));
+                irradiance += env_map.read(uint2(x, y), f, mip).rgb * cosine * solid_angle;
+            }
         }
     }
-    irradiance = PI * irradiance / sample_count;
+    // The result is the radiance of a white Lambertian surface, the irradiance over pi.
+    irradiance /= PI;
     irradiance_face.write(float4(irradiance, 1.0f), uint2(px), face);
 }
 
@@ -124,10 +127,7 @@ kernel void SpecularPrefilterKernel(
             const float HdotV = max(dot(H, V), 0.0f);
             const float D = DistributionGGX(NdotH, pc.Roughness);
             const float pdf = max(D * NdotH / max(4.0f * HdotV, 1e-4f), 1e-4f);
-            const float mip_level = pc.Roughness == 0.0f ? 0.0f : clamp(
-                0.5f * log2(6.0f * src_size * src_size / (float(SAMPLE_COUNT) * max(pdf, 1e-4f))),
-                0.0f, max_src_lod
-            );
+            const float mip_level = pc.Roughness == 0.0f ? 0.0f : clamp(0.5f * log2(6.0f * src_size * src_size / (float(SAMPLE_COUNT) * max(pdf, 1e-4f))), 0.0f, max_src_lod);
             prefiltered += env_map.sample(env_sampler, L, level(mip_level)).rgb * NdotL;
             total_weight += NdotL;
         }

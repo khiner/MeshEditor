@@ -174,7 +174,7 @@ void ApplyPresentation(ViewportDisplay &display, MaterialPreviewLighting &previe
             preview.Value.WorldOpacity = 1.f;
             break;
         case PresentationLighting::SceneImageLight:
-            rendered.Value.BackgroundBlur = 0.f;
+            rendered.Value.UseSceneWorld = true;
             break;
         case PresentationLighting::SceneLights:
             rendered.Value.UseSceneWorld = false;

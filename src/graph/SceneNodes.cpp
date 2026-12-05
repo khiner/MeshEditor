@@ -340,7 +340,14 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
     } else if (physics_ui::RenderResourceProperties(r, entity)) {
         DrawUsers(r, panel, entity);
     } else if (r.all_of<Scene>(entity)) {
-        if (r.all_of<ImageLight>(entity)) ui::Edit{r, entity}.Draw<&ImageLight::Intensity>();
+        if (Button("Choose environment image")) {
+            FileDialog::ShowOpen(ImageFileExtensions, [entity](const std::filesystem::path &path) { action::Emit(action::scene::SetEnvironmentImage{entity, path}); });
+        }
+        ui::Describe("Choose environment image", "Light the scene with an equirectangular image.");
+        if (const auto *light = r.try_get<const ImageLight>(entity)) {
+            if (const auto *image = std::get_if<EquirectangularImageLight>(&light->Source)) TextWrapped("Environment image: %s", ItemName(r, image->ImageEntity).c_str());
+            ui::Edit{r, entity}.Draw<&ImageLight::Intensity>();
+        }
     } else {
         // An object draws its sections after the buttons that open its source and generated instances in the node editor.
         if (const auto *copy = r.try_get<const CopyOf>(entity)) {
@@ -475,7 +482,7 @@ void DrawSceneAddMenu(const state::Registry &r, state::Entity graph) {
     if (root == state::Document) {
         if (MenuItem("Scene")) action::Emit(action::scene::Add{"Scene"});
         if (MenuItem("Material")) action::Emit(action::object::AddMaterial{});
-        if (MenuItem("Image")) FileDialog::ShowOpen("png;jpg;jpeg;webp;ktx2;exr;avif", [](const std::filesystem::path &path) { action::Emit(action::object::AddImage{path}); });
+        if (MenuItem("Image")) FileDialog::ShowOpen(ImageFileExtensions, [](const std::filesystem::path &path) { action::Emit(action::object::AddImage{path}); });
         if (MenuItem("Physics material")) action::Emit(action::physics::AddPhysicsMaterial{});
         if (MenuItem("Collision system")) action::Emit(action::physics::AddCollisionSystem{});
         if (MenuItem("Collision filter")) action::Emit(action::physics::AddCollisionFilter{});

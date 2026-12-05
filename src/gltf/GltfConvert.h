@@ -31,7 +31,8 @@ inline fastgltf::MimeType FromMimeType(MimeType m) {
         case MimeType::WEBP: return fastgltf::MimeType::WEBP;
         case MimeType::None:
         case MimeType::EXR:
-        case MimeType::AVIF: return fastgltf::MimeType::None;
+        case MimeType::AVIF:
+        case MimeType::HDR: return fastgltf::MimeType::None;
     }
 }
 

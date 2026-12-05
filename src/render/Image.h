@@ -5,6 +5,7 @@
 #include "state/Entity.h"
 
 #include <expected>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <variant>
@@ -28,6 +29,8 @@ struct ImageRead {
 
 // Creates an image node at a new texture slot.
 state::Entity AddImage(state::Registry &, std::variant<std::string, std::vector<std::byte>> source, MimeType, std::string name);
+// Creates an image node of the image file, or returns why it cannot.
+std::expected<state::Entity, std::string> AddImageFile(state::Registry &, const std::filesystem::path &);
 // The image node at the texture slot, or null.
 state::Entity ImageAt(const state::Registry &, uint32_t slot);
 // The image's encoded bytes, which `storage` holds when they are read from the image's source file.

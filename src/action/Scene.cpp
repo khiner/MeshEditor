@@ -4,7 +4,10 @@
 #include "action/ScopeResolve.h"
 #include "graph/ItemGraph.h"
 #include "object/ObjectOps.h"
+#include "render/Image.h"
+#include "render/LightComponents.h"
 #include "scene/SceneGraph.h"
+#include "viewport/ViewportEvents.h"
 #include "viewport/ViewportScene.h"
 
 #include <format>
@@ -25,6 +28,16 @@ std::vector<state::Entity> TargetRoots(const state::Registry &r, const Target &t
 void Apply(state::Registry &r, const Action &action) {
     std::visit(
         overloaded{
+            [&](const SetEnvironmentImage &a) {
+                if (!r.all_of<Scene>(a.Scene)) return;
+                const auto image = AddImageFile(r, a.Path);
+                if (!image) return Fail(r, image.error());
+                auto light = r.all_of<ImageLight>(a.Scene) ? r.get<const ImageLight>(a.Scene) : ImageLight{};
+                light.Source = EquirectangularImageLight{*image};
+                r.emplace_or_replace<ImageLight>(a.Scene, std::move(light));
+                // The active viewport shows the environment behind the scene under rendered lighting.
+                r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = 1.f;
+            },
             [&](const Add &a) {
                 if (r.view<const Scene>().size() >= MaxScenes) return Fail(r, std::format("Cannot add more than {} scenes", MaxScenes));
                 const auto e = r.create();

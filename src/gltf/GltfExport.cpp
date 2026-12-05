@@ -789,8 +789,9 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         std::vector<std::byte> owned;
         std::span<const std::byte> bytes;
         if (const auto *embedded = std::get_if<std::vector<std::byte>>(&image.Source)) bytes = *embedded;
-        if (image.MimeType == MimeType::EXR || image.MimeType == MimeType::AVIF) {
-            std::println(stderr, "Warning: image '{}' is {}, which glTF cannot store. It exports as PNG.", image.Name, image.MimeType == MimeType::EXR ? "OpenEXR" : "AVIF");
+        if (image.MimeType == MimeType::EXR || image.MimeType == MimeType::AVIF || image.MimeType == MimeType::HDR) {
+            std::println(stderr, "Warning: image '{}' is {}, which glTF cannot store. It exports as PNG.", image.Name, image.MimeType == MimeType::EXR ? "OpenEXR" : image.MimeType == MimeType::AVIF ? "AVIF" :
+                                                                                                                                                                                                        "Radiance HDR");
             auto png = png_from_source(image);
             if (!png) return std::unexpected{std::move(png.error())};
             owned = std::move(*png);

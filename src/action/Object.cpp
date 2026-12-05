@@ -1,6 +1,5 @@
 #include "action/Object.h"
 #include "Camera.h"
-#include "File.h"
 #include "Profile.h"
 #include "SortUnique.h"
 #include "action/Dispatch.h"
@@ -14,7 +13,6 @@
 #include "mesh/MeshStores.h"
 #include "object/ObjectOps.h"
 #include "physics/PhysicsTypes.h"
-#include "project/Assets.h"
 #include "render/GpuBufferOps.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
@@ -357,11 +355,9 @@ void Apply(state::Registry &r, const Action &action) {
                 for_each_mesh_target(a.Target, [&](state::Entity e) { r.emplace_or_replace<MeshMaterialAssignment>(e, *a.PrimitiveIndex, entity); });
             },
             [&](const AddImage &a) {
-                const auto bytes = File::Read(project::ResolveAsset(r, a.Path));
-                if (!bytes) return Fail(r, std::format("Cannot read image '{}': {}", a.Path.string(), bytes.error()));
-                const auto mime = SniffMimeType(*bytes);
-                if (mime == MimeType::None) return Fail(r, std::format("Image '{}' is not in a supported format", a.Path.string()));
-                ::Select(r, ::AddImage(r, project::AssetReference(r, a.Path).string(), mime, a.Path.filename().string()));
+                const auto image = AddImageFile(r, a.Path);
+                if (!image) return Fail(r, image.error());
+                ::Select(r, *image);
             },
             [&](const SetMaterialSlotSelection &a) {
                 for_each_mesh_target(a.Target, [&](state::Entity e) { r.emplace_or_replace<MeshMaterialSlotSelection>(e, a.PrimitiveIndex); });

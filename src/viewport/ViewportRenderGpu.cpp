@@ -2351,7 +2351,8 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .EnvIntensity = env_intensity,
         .Exposure = std::exp2(active_lighting.ExposureEV),
         .EnvRotation = env_rotation,
-        .BackgroundBlur = active_lighting.BackgroundBlur,
+        // The background blurs only a studio environment, so the scene's world shows as its rays see it.
+        .BackgroundBlur = use_scene_world ? 0.f : active_lighting.BackgroundBlur,
         .WorldOpacity = is_pbr_mode ? active_lighting.WorldOpacity : 0.f,
         .Ibl = ibl,
         .InteractionMode = interaction_mode,

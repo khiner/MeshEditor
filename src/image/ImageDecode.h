@@ -4,6 +4,9 @@
 #include <span>
 #include <vector>
 
+// The file extensions of the image formats that decode, separated by semicolons.
+inline constexpr const char *ImageFileExtensions{"png;jpg;jpeg;webp;ktx2;exr;avif;hdr"};
+
 // Decoded images hold rows of RGBA pixels from the top.
 struct DecodedImage {
     std::vector<std::byte> Pixels;

@@ -324,7 +324,8 @@ std::expected<DecodedTexture, std::string> DecodeTextureSource(const state::Regi
     const auto half = [](DecodedImageF16 &&image) { return DecodedTexture{.Data = std::move(image.Pixels), .Format = MTL::PixelFormatRGBA16Float, .Width = image.Width, .Height = image.Height, .BytesPerPixel = 4u * sizeof(_Float16)}; };
     switch (SniffMimeType(*bytes)) {
         case MimeType::KTX2: return TranscodeKtx2(r.Resources.get<const mtl::Context>(), *bytes, use.Srgb, source.Name);
-        case MimeType::EXR: {
+        case MimeType::EXR:
+        case MimeType::HDR: {
             auto decoded = DecodeImageRgba16f(*bytes, source.Name);
             if (!decoded) return std::unexpected{std::move(decoded.error())};
             return DecodedTexture{.Data = std::move(decoded->Pixels), .Format = MTL::PixelFormatRGBA16Float, .Width = decoded->Width, .Height = decoded->Height, .BytesPerPixel = 4u * sizeof(_Float16)};
