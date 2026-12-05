@@ -129,6 +129,9 @@ if(MESHEDITOR_APP)
         GLTF_PHYSICAL_AUDIO_DIR="${CMAKE_SOURCE_DIR}/glTF_PhysicalAudio/samples"
         $<$<BOOL:${MESHEDITOR_VALIDATE_ACTIONS}>:VALIDATE_ACTIONS>)
     set_target_properties(MeshEditor PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    # The embedded Info.plist gives the bare executable a bundle identifier, under which macOS keeps the app's own file dialog state.
+    target_link_options(MeshEditor PRIVATE "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_SOURCE_DIR}/src/Info.plist")
+    set_property(TARGET MeshEditor APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/src/Info.plist")
 endif()
 
 add_subdirectory(tests EXCLUDE_FROM_ALL)
