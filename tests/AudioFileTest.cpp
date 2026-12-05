@@ -1,3 +1,4 @@
+#include "TestPaths.h"
 #include "audio/AudioSystem.h"
 #include "audio/WavWriter.h"
 #include <boost/ut.hpp>
@@ -8,8 +9,9 @@ namespace fs = std::filesystem;
 const boost::ut::suite AudioFile = [] {
     "CoreAudio float wav round trip"_test = [] {
         constexpr uint32_t SampleRate = 48'000;
-        const auto path = fs::temp_directory_path() / "MeshEditor-audio-file-test.wav";
-        fs::remove(path);
+        const TestDir dir{"MeshEditor-audio-file-test"};
+        fs::create_directories(dir.Path);
+        const auto path = dir.Path / "test.wav";
 
         std::vector<float> source(8'192);
         for (size_t i = 0; i < source.size(); ++i) source[i] = float(int(i % 257) - 128) / 128.f;
@@ -33,7 +35,5 @@ const boost::ut::suite AudioFile = [] {
         const auto expected_half_frames = source.size() / 2;
         expect(half_rate.size() >= expected_half_frames - 2);
         expect(half_rate.size() <= expected_half_frames + 2);
-
-        fs::remove(path);
     };
 };

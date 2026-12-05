@@ -2,6 +2,7 @@
 #include "Paths.h"
 #include "RunSuites.h"
 #include "TestGpu.h"
+#include "TestPaths.h"
 #include "action/Errors.h"
 #include "audio/ModalModelFile.h"
 #include "editor/Engine.h"
@@ -69,13 +70,6 @@ fs::path StageSample(const fs::path &sample_gltf, const fs::path &dir) {
         fs::copy_file(entry.path(), dir / entry.path().filename(), fs::copy_options::overwrite_existing);
     }
     return dir / sample_gltf.filename();
-}
-
-fs::path MakeRoundtripDir() {
-    auto dir = fs::temp_directory_path() / "MeshEditor-roundtrip";
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-    return dir;
 }
 
 constexpr std::string_view SampleRoots[]{
@@ -1002,7 +996,9 @@ int main(int argc, const char **argv) {
     mtl::Gpu gpu;
     TestGpu = &gpu;
 
-    const auto tmp_root = MakeRoundtripDir();
+    const TestDir roundtrip_dir{"MeshEditor-roundtrip"};
+    const auto &tmp_root = roundtrip_dir.Path;
+    fs::create_directories(tmp_root);
     Paths::SetProject(tmp_root);
     const auto samples = SampleRoots | transform([](auto root) { return CollectGltfSamples(SamplePath(root)); }) | join | to<std::vector>();
 

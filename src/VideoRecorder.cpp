@@ -12,6 +12,12 @@ namespace {
 // Preserve recording failures until the process reports its exit status.
 bool RecordingFailed{false};
 
+// Records a recording failure and prints it after the prefix that marks every recording failure in a log.
+template<typename... Args> void Fail(std::format_string<Args...> format, Args &&...args) {
+    RecordingFailed = true;
+    std::println(stderr, "VideoRecorder failed: {}", std::format(format, std::forward<Args>(args)...));
+}
+
 // Decode the subprocess exit status and return -1 for termination by a signal.
 int ExitCode(int wait_status) { return WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : -1; }
 
@@ -35,24 +41,24 @@ VideoRecorder::VideoRecorder(
     FrameBytes{size_t(extent.Width) * extent.Height * 4}, FinalPath{output_path} {
     if (output_path.extension() == ".wav") {
         if (audio_sample_rate == 0) {
-            std::println(stderr, "VideoRecorder: {} needs audio; not recording.", output_path.string());
+            Fail("{} needs audio, so nothing records.", output_path.string());
             return;
         }
         Wav = std::make_unique<WavWriter>(output_path, audio_sample_rate);
         if (!Wav->IsOpen()) {
             Wav.reset();
-            std::println(stderr, "VideoRecorder: could not open {}; not recording.", output_path.string());
+            Fail("could not open {}, so nothing records.", output_path.string());
             return;
         }
         std::println("VideoRecorder: audio only @ {} Hz -> {}", audio_sample_rate, output_path.string());
         return;
     }
     if (extent.Width == 0 || extent.Height == 0) {
-        std::println(stderr, "VideoRecorder: viewport extent is zero; not recording.");
+        Fail("the viewport extent is zero, so nothing records.");
         return;
     }
     if (std::system("command -v ffmpeg >/dev/null 2>&1") != 0) {
-        std::println(stderr, "VideoRecorder: 'ffmpeg' not found on PATH; not recording.");
+        Fail("'ffmpeg' is not on PATH, so nothing records.");
         return;
     }
 
@@ -67,14 +73,14 @@ VideoRecorder::VideoRecorder(
         Wav = std::make_unique<WavWriter>(AudioPath, audio_sample_rate);
         if (!Wav->IsOpen()) {
             Wav.reset();
-            std::println(stderr, "VideoRecorder: could not open {}; recording without audio", AudioPath.string());
+            Fail("could not open {}, so the video records without audio.", AudioPath.string());
         }
     }
 
     const auto cmd = BuildFfmpegCommand(video_path, extent, fps);
     std::println("VideoRecorder: {}x{} @ {}fps{} -> {}", extent.Width, extent.Height, fps, Wav ? " with audio" : "", output_path.string());
     Pipe.reset(::popen(cmd.c_str(), "w"));
-    if (!Pipe) std::println(stderr, "VideoRecorder: popen failed");
+    if (!Pipe) Fail("could not start ffmpeg.");
 }
 
 VideoRecorder::~VideoRecorder() { Stop(); }
@@ -90,10 +96,7 @@ void VideoRecorder::Stop() {
 
     std::fflush(Pipe.get());
     const int encode = ExitCode(::pclose(Pipe.release()));
-    if (encode != 0) {
-        RecordingFailed = true;
-        std::println(stderr, "VideoRecorder: ffmpeg exited {} encoding {}", encode, VideoPath.empty() ? FinalPath.string() : VideoPath.string());
-    }
+    if (encode != 0) Fail("ffmpeg exited {} encoding {}.", encode, VideoPath.empty() ? FinalPath.string() : VideoPath.string());
     std::println("VideoRecorder: wrote {} frames", FrameCount);
     if (!Wav) return;
 
@@ -106,8 +109,7 @@ void VideoRecorder::Stop() {
     );
     // Preserve both sidecars after a failed mux for recovery and diagnosis.
     if (const int mux_status = ExitCode(std::system(mux.c_str())); mux_status != 0) {
-        RecordingFailed = true;
-        std::println(stderr, "VideoRecorder: ffmpeg exited {} muxing audio into {}; keeping {} and {}", mux_status, FinalPath.string(), VideoPath.string(), AudioPath.string());
+        Fail("ffmpeg exited {} muxing audio into {}, which keeps {} and {}.", mux_status, FinalPath.string(), VideoPath.string(), AudioPath.string());
         return;
     }
     std::println("VideoRecorder: muxed audio into {}", FinalPath.string());
@@ -118,8 +120,7 @@ void VideoRecorder::Stop() {
 
 void VideoRecorder::CaptureAudio(std::span<const float> frames) {
     if (!Wav || Wav->Write(frames)) return;
-    RecordingFailed = true;
-    std::println(stderr, "VideoRecorder: wav write failed for {}; stopping.", (Pipe ? AudioPath : FinalPath).string());
+    Fail("the wav write to {} failed, which stops the recording.", (Pipe ? AudioPath : FinalPath).string());
     Wav.reset();
 }
 
@@ -131,13 +132,13 @@ void VideoRecorder::CaptureFrame(const mtl::Texture &texture) {
     }
 
     if (!mtl::CopyTextureRegion(*Ctx, texture, OffsetX, OffsetY, Ex, *Staging, Ex.Width * 4)) {
-        std::println(stderr, "VideoRecorder: frame copy failed; stopping.");
+        Fail("the frame copy failed, which stops the recording.");
         Stop();
         return;
     }
 
     if (const auto written = std::fwrite(Staging.Contents().data(), 1, FrameBytes, Pipe.get()); written != FrameBytes) {
-        std::println(stderr, "VideoRecorder: pipe write short ({}/{}); stopping.", written, FrameBytes);
+        Fail("the pipe took {} of {} frame bytes, which stops the recording.", written, FrameBytes);
         Stop();
         return;
     }

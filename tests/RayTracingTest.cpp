@@ -28,7 +28,7 @@ enum class FixtureScene { Studio,
 constexpr auto GlassPath = "res/examples/RayTracingGlass/RayTracingGlass.gltf", AreaPath = "tests/fixtures/RayTracingArea.gltf";
 constexpr std::pair<FixtureScene, const char *> Scenes[]{
     {FixtureScene::Studio, "res/examples/RayTracing/RayTracing.gltf"},
-    {FixtureScene::Vase, "res/examples/RayTracingVase/RayTracingVase.gltf"},
+    {FixtureScene::Vase, "tests/fixtures/ray-tracing/vase.gltf"},
     {FixtureScene::MixedGlass, GlassPath},
     {FixtureScene::Skin, "tests/fixtures/ray-tracing/MovingReflection.gltf"},
 };

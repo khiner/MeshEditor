@@ -1272,7 +1272,12 @@ bool FrameScene(state::Registry &r, state::Entity viewport, float aspect_ratio) 
     const float distance = std::max({top - cb / ty, bottom + cb / ty, rgt - ca / tx, lft + ca / tx}) - cf;
     if (distance <= 0.f) return true;
 
-    r.patch<ViewCameraState>(viewport, [&](ViewCameraState &camera) { camera.Active = ViewCamera{center + distance * away, center, CameraLens{*persp}}; });
+    // The view keeps its orientation, so framing a framed view changes nothing.
+    r.patch<ViewCameraState>(viewport, [&](ViewCameraState &camera) {
+        camera.Active.StopMoving();
+        camera.Active.Target = center;
+        camera.Active.Distance = distance;
+    });
     return true;
 }
 
@@ -1474,8 +1479,9 @@ struct BenchmarkDriver {
 
 bool SelectSceneCamera(state::Registry &r, std::string_view name) {
     if (name.empty()) return true;
-    for (const auto [entity, node] : r.view<const GltfNode>().each()) {
-        if (node.CameraName != name || !HasLens(r, entity)) continue;
+    for (const auto [entity, object_name] : r.view<const Name>().each()) {
+        const auto *node = r.try_get<const GltfNode>(entity);
+        if ((object_name.Value != name && !(node && node->CameraName == name)) || !HasLens(r, entity)) continue;
         Perform(r, action::view::SetLookThroughCamera{FirstViewport(r), entity});
         return true;
     }
@@ -1593,7 +1599,11 @@ struct CaptureDriver {
                 StartRecording(r, viewport, RecordPath, RecordFps, RecordAudio);
                 if (IsRecording(live)) NextCapture = SteadyClock::now();
             }
-            if (!IsRecording(live)) done = true;
+            if (!IsRecording(live)) {
+                // A recording that stops before the capture ends holds fewer frames than its timeline.
+                action::Fail(r, std::format("The recording to '{}' stopped after {} frames, before the capture ended.", RecordPath.string(), CapturedFrameCount(live)));
+                done = true;
+            }
         }
         const bool loop_end = r.get<const TimelinePlayback>(state::Document).CurrentFrame == r.get<const TimelineRange>(state::Document).EndFrame;
         if (IsRecording(live)) {
@@ -1672,6 +1682,8 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
         Perform(r, action::timeline::SetEndFrame{int(std::ceil(capture.TimelineEnd * fps))});
     }
     CaptureDriver driver{r, capture, capture.Play, fixed_step};
+    // A capture starts playback itself once it records, so a document opened playing returns to the frame it played from.
+    if (driver.Presenting() && r.get<const TimelinePlayback>(state::Document).Playing) Perform(r, action::timeline::CancelPlay{});
     // Preserve the editor view for benchmark frames and screenshots.
     if (driver.Presenting() && capture.BenchFrames == 0) Perform(r, action::timeline::EnterPresentation{});
     // Apply the explicit overlay override after enabling presentation mode.
@@ -2068,8 +2080,7 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
         }
         driver.ElapsedPlayTime += frame_state.DeltaTime;
     }
-    const bool saved = !capture.RenderBasename.empty() ? SaveProjectFile(r, fs::path{capture.RenderBasename.string() + ".actions"}) : Session(r).Save();
-    return saved ? SceneStatus::Ok : SceneStatus::Failed;
+    return !capture.RenderBasename.empty() || Session(r).Save() ? SceneStatus::Ok : SceneStatus::Failed;
 }
 
 // Run scenes offscreen on a fixed-step, GPU-paced clock.
@@ -2335,6 +2346,7 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
 }
 
 // Numbered .job files contain an output basename, then one command-line argument per line.
+// The queue prints a job's index with its status when it starts the job and when it ends it.
 struct RenderJob {
     size_t Index;
     fs::path OutBasename;
@@ -2373,6 +2385,7 @@ bool RunHeadlessQueue(const fs::path &spool, const CaptureRequest &harness) {
         while (const auto job = ClaimRenderJob(spool)) {
             const auto begin = SteadyClock::now();
             const auto out = job->OutBasename.string();
+            std::println(R"({{"job":{},"status":"started"}})", job->Index);
             std::fflush(stdout);
             std::fflush(stderr);
             if (const int log_fd = ::open((out + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); log_fd >= 0) {

@@ -1,5 +1,6 @@
 #include "Compress.h"
 #include "File.h"
+#include "TestPaths.h"
 
 #include <boost/ut.hpp>
 
@@ -26,8 +27,8 @@ std::map<std::string, std::vector<std::byte>> Snapshot(const fs::path &dir) {
 } // namespace
 const boost::ut::suite Archives = [] {
     "compress/decompress round trip"_test = [] {
-        const auto root = fs::temp_directory_path() / "MeshEditor-compress-test";
-        fs::remove_all(root);
+        const TestDir dir{"MeshEditor-compress-test"};
+        const auto &root = dir.Path;
         const auto src = root / "src", archive = root / "out.project", dst = root / "dst";
 
         Write(src / "a.txt", "hello");
@@ -50,7 +51,5 @@ const boost::ut::suite Archives = [] {
             File::WriteAtomic(root / "interrupted.project", [](auto &) -> bool { throw 1; });
         } catch (...) {}
         for (const auto &entry : fs::directory_iterator{root}) expect(!entry.path().filename().string().contains(".tmp."));
-
-        fs::remove_all(root);
     };
 };

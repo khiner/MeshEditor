@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Regenerates the committed render corpus from Empty, Default, examples, audio samples, and external glTF samples.
 # Persistent headless workers consume a shared --render-queue and clear the scene between jobs.
+# A scene fails when the app reports a failure, its worker exits nonzero or times out on it, its log holds a recorder failure, or its video holds other than the frames the app wrote.
 # Use --out for a separate result tree, --app-args for additional application flags, and JOBS for worker count.
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import runpy
 import shlex
 import shutil
@@ -29,9 +31,30 @@ ExcludedDirs = ("/glTF_Physics/tests/", "/glTF-Binary/", "/glTF-Embedded/")
 Scene = tuple[Path, str, list[str]]
 
 
-def has_output(out: Path, require_actions: bool = False) -> bool:
-    return ((Path(f"{out}.webp").is_file() or Path(f"{out}.mp4").is_file())
-            and (not require_actions or Path(f"{out}.actions").is_file()))
+def has_output(out: Path) -> bool:
+    return Path(f"{out}.webp").is_file() or Path(f"{out}.mp4").is_file()
+
+
+def video_frames(video: Path) -> int:
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(video)],
+                           capture_output=True, text=True)
+    return int(probe.stdout.strip()) if probe.stdout.strip().isdigit() else 0
+
+
+def failure_reason(out: Path, status: str | None) -> str | None:
+    """Return why a scene failed, or None when the app rendered it whole."""
+    if status is None: return "no worker rendered it"
+    if status == "started": return "its worker stopped while rendering it"
+    if status == "failed": return "the app reported a failure"
+    log_path = Path(f"{out}.log")
+    log = log_path.read_text(errors="replace") if log_path.is_file() else ""
+    if "VideoRecorder failed:" in log: return "its log holds a recorder failure"
+    if not has_output(out): return "it wrote no image or video"
+    if (video := Path(f"{out}.mp4")).is_file():
+        written = re.findall(r"^VideoRecorder: wrote (\d+) frames$", log, re.MULTILINE)
+        if not written: return "its log holds no frame count for its video"
+        if (frames := video_frames(video)) != int(written[-1]): return f"its video holds {frames} of the {written[-1]} frames the app wrote"
+    return None
 
 
 def scene_files(root: Path) -> list[Path]:
@@ -81,16 +104,19 @@ def count_jobs(spool: Path) -> int:
     return sum(1 for _ in spool.glob("*.job"))
 
 
-def run_worker(spool: Path, extra_args: list[str], scenes: list[Scene], reported_results: dict[Path, str]) -> None:
-    """Process the spool, restarting after timeouts and recording structured job results."""
+def run_worker(spool: Path, extra_args: list[str], scenes: list[Scene], results: dict[Path, str], reasons: dict[Path, str]) -> None:
+    """Process the spool, restarting the worker after a failed scene, a crash or a timeout, and record each scene's result."""
     while (remaining := count_jobs(spool)) > 0:
         proc = subprocess.Popen([Exe, "--render-queue", str(spool), *extra_args], stdout=subprocess.PIPE, text=True)
         lines: queue.Queue[str | None] = queue.Queue()
         threading.Thread(target=lambda: ([lines.put(l.rstrip("\n")) for l in proc.stdout], lines.put(None)), daemon=True).start()
+        running: Path | None = None
+        last: Path | None = None
         while True:
             try: line = lines.get(timeout=SceneTimeoutSecs)
             except queue.Empty:
                 proc.kill()
+                if running: reasons[running] = f"it ran past {SceneTimeoutSecs} s"
                 break
             if line is None: break
             if not line.startswith('{"job":'):
@@ -98,10 +124,16 @@ def run_worker(spool: Path, extra_args: list[str], scenes: list[Scene], reported
                 continue
             result = json.loads(line)
             out = scenes[result["job"]][0]
-            status = reported_results[out] = result["status"]
+            status = results[out] = result["status"]
+            if status == "started":
+                running = out
+                continue
+            running, last = None, out
             label = "FAIL" if status == "failed" else status
             print(f"  {label:4s} {out} ({result['seconds']:.2f} s)")
         proc.wait()
+        if proc.returncode and (failed := running or last) and results[failed] != "failed":
+            reasons.setdefault(failed, f"its worker exited {proc.returncode} {'while rendering' if running else 'after'} it")
         # Stop respawning when a worker exits before claiming a job.
         if count_jobs(spool) == remaining: break
 
@@ -151,27 +183,20 @@ def main() -> None:
     spool = Path(tempfile.mkdtemp(prefix="MeshEditorRenderSpool."))
     try:
         spool_jobs(spool, scenes, extra_args)
-        reported_results: dict[Path, str] = {}
-        workers = [threading.Thread(target=run_worker, args=(spool, extra_args, scenes, reported_results)) for _ in range(jobs)]
+        results: dict[Path, str] = {}
+        reasons: dict[Path, str] = {}
+        workers = [threading.Thread(target=run_worker, args=(spool, extra_args, scenes, results, reasons)) for _ in range(jobs)]
         for w in workers: w.start()
         for w in workers: w.join()
-
-        # Retry once when no worker reports a scene after a crash or timeout.
-        if retries := [(out, arg, flags) for out, arg, flags in scenes
-                       if reported_results.get(out) not in ("unsupported", "failed") and not has_output(out, require_actions=not flags)]:
-            for f in spool.iterdir(): f.unlink()
-            for out, _, _ in retries: print(f"  retrying {out}")
-            spool_jobs(spool, retries, extra_args)
-            run_worker(spool, extra_args, retries, reported_results)
     finally:
         shutil.rmtree(spool, ignore_errors=True)
 
     failures, unsupported = [], []
-    for out, _, flags in scenes:
-        if reported_results.get(out) == "unsupported":
+    for out, _, _ in scenes:
+        if out not in reasons and results.get(out) == "unsupported":
             unsupported.append(out)
-        elif reported_results.get(out) == "failed" or not has_output(out, require_actions=not flags):
-            failures.append(out)
+        elif reason := reasons.get(out) or failure_reason(out, results.get(out)):
+            failures.append(f"{out}: {reason}")
     print(f"\nDone: {len(scenes) - len(unsupported) - len(failures)} rendered, {len(unsupported)} unsupported, "
           f"{len(failures)} failed in {time.monotonic() - started:.1f} s.")
     if unsupported: print("Unsupported:\n" + "\n".join(f"  {out}" for out in unsupported))

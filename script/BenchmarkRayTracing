@@ -26,7 +26,7 @@ CASES = [
     ("opaque", example(""), False, "orbit", "preview", "half", 1),
     ("fast-gi", example(""), False, "orbit", "preview", "half", 1),
     ("diffuse-gi", example(""), False, "orbit", "preview", "half", 1),
-    ("vase", example("Vase"), False, "orbit", "preview", "half", 1),
+    ("vase", FIX / "vase.gltf", False, "orbit", "preview", "half", 1),
     ("inside", example("Inside"), False, "orbit", "preview", "quarter", 1),
     ("alpha", example("Transparency"), False, "orbit", "preview", "half", 1),
     ("glass", example("Glass"), True, "orbit", "rendered", "half", 4),
