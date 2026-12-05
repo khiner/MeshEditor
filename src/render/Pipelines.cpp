@@ -91,7 +91,7 @@ RenderPipeline MeshletElementRaster(mtl::LibraryCache &libraries, FunctionRef me
 }
 // The variant's pipelines other than its pattern list pass, which links programs outside any archive.
 PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats, PbrFeatureMask mask) {
-    const auto raster = mask & ~(FeatureBit(PbrFeature::TraceDiffuse) | PbrFeature::TraceReflections);
+    const auto raster = mask & ~(FeatureBit(PbrFeature::TraceDiffuse) | PbrFeature::TraceReflections | PbrFeature::TiledAlpha);
     const auto visibility = [&](PbrFeatureMask features) {
         return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, PbrFunction("PbrVisibilityFragment", features), formats, std::vector<BlendState>{Blend}, DepthOff);
     };

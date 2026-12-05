@@ -16,12 +16,10 @@ constant bool EnableDiffuseTrans [[function_constant(uint(PbrFeature::DiffuseTra
 constant bool EnableClearcoat [[function_constant(uint(PbrFeature::Clearcoat))]];
 constant bool EnableSheen [[function_constant(uint(PbrFeature::Sheen))]];
 constant bool EnableAnisotropy [[function_constant(uint(PbrFeature::Anisotropy))]];
-constant bool EnableIridescence [[function_constant(uint(PbrFeature::Iridescence))]];
 constant bool TransmissionPrepass [[function_constant(uint(PbrFeature::TransmissionPrepass))]];
 constant bool NonTriangleTopology [[function_constant(uint(PbrFeature::NonTriangleTopology))]];
 
 constant bool EnableOpaqueReceiver [[function_constant(uint(PbrFeature::OpaqueReceiver))]];
-constant bool EnableAlphaBlend [[function_constant(uint(PbrFeature::AlphaBlend))]];
 constant bool TraceDiffuse [[function_constant(uint(PbrFeature::TraceDiffuse))]];
 constant bool PreparePrimary [[function_constant(uint(PbrFeature::PreparePrimary))]];
 constant bool TraceReflections [[function_constant(uint(PbrFeature::TraceReflections))]];
@@ -170,6 +168,20 @@ struct PbrContext {
         if (Computes(PbrInput::SpecularColor)) specular.rgb = Computed3(PbrInput::SpecularColor);
         if (Computes(PbrInput::Specular)) specular.a = Computed(PbrInput::Specular);
         return specular;
+    }
+
+    // The thin film's weight and its thickness in nanometers, with no weight where the film has no thickness.
+    float2 ThinFilm(device const PBRMaterial &m) const {
+        float weight = m.Iridescence.Factor;
+        if (Samples(m.Iridescence.Texture, PbrInput::Iridescence)) weight *= SampleChannel(m.Iridescence.Texture, ColorChannel::Red);
+        if (Computes(PbrInput::Iridescence)) weight = Computed(PbrInput::Iridescence);
+        float thickness = m.Iridescence.ThicknessMaximum;
+        if (Computes(PbrInput::IridescenceThickness)) {
+            thickness = Computed(PbrInput::IridescenceThickness);
+        } else if (m.Iridescence.ThicknessTexture.Texture.Slot != InvalidSlot) {
+            thickness = mix(m.Iridescence.ThicknessMinimum, m.Iridescence.ThicknessMaximum, SampleChannel(m.Iridescence.ThicknessTexture, ColorChannel::Green));
+        }
+        return ThinFilmOf(m, weight, thickness);
     }
 
     float Transmission(device const PBRMaterial &m) const {
@@ -493,21 +505,12 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
     float3 iridescence_fresnel_dielectric = float3(0.0f);
     float3 iridescence_fresnel_metallic = float3(0.0f);
     if (EnableIridescence) {
-        cl.Iridescence = material.Iridescence.Factor;
-        if (ctx.Samples(material.Iridescence.Texture, PbrInput::Iridescence)) cl.Iridescence *= ctx.SampleChannel(material.Iridescence.Texture, ColorChannel::Red);
-        if (ctx.Computes(PbrInput::Iridescence)) cl.Iridescence = ctx.Computed(PbrInput::Iridescence);
-        cl.Iridescence = clamp(cl.Iridescence, 0.0f, 1.0f);
-        cl.IridescenceThickness = material.Iridescence.ThicknessMaximum;
-        if (ctx.Computes(PbrInput::IridescenceThickness)) {
-            cl.IridescenceThickness = ctx.Computed(PbrInput::IridescenceThickness);
-        } else if (material.Iridescence.ThicknessTexture.Texture.Slot != InvalidSlot) {
-            const float t = ctx.SampleChannel(material.Iridescence.ThicknessTexture, ColorChannel::Green);
-            cl.IridescenceThickness = mix(material.Iridescence.ThicknessMinimum, material.Iridescence.ThicknessMaximum, t);
-        }
+        const float2 film = ctx.ThinFilm(material);
+        cl.Iridescence = film.x;
+        cl.IridescenceThickness = film.y;
         // Iridescence Fresnel evaluates once at NdotV to match the reference implementation.
         iridescence_fresnel_dielectric = evalIridescence(1.0f, material.Iridescence.Ior, cl.NdotV, cl.IridescenceThickness, f0_dielectric);
         iridescence_fresnel_metallic = evalIridescence(1.0f, material.Iridescence.Ior, cl.NdotV, cl.IridescenceThickness, base_color.rgb);
-        if (cl.IridescenceThickness == 0.0f) cl.Iridescence = 0.0f;
     }
     const float2 coat_terms = cl.HasClearcoat ? GgxAlbedoTerms(lut, cl.ClearcoatRoughness, cl.ClearcoatNdotV) : float2(0);
     const float3 attenuation = cl.Transmission > 0.0f || cl.DiffuseTransmission > 0.0f ? applyVolumeAttenuation(float3(1), cl.Thickness, float3(material.Volume.AttenuationColor), material.Volume.AttenuationDistance) : float3(1);

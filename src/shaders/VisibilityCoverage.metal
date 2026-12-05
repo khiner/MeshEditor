@@ -1,4 +1,5 @@
 #pragma once
+#include "TiledAlpha.h"
 #include "VisibilityDecode.metal"
 
 inline float4 VisibilitySampleTexture(
@@ -55,8 +56,14 @@ inline uint CoveredMeshletObject(
     if (topology == uint(MeshPrimitiveTopology::Point) &&
         length(coverage.PointCoord - float2(0.5f)) > 0.5f) discard_fragment();
     if (alpha_mask) {
+        // A masked material whose pattern computes its alpha as a read of UDIM tiles covers by that read.
+        const uint tiled = material.AlphaMode == MaterialAlphaMode::Mask ? TiledAlphaWord(scene, material_index) : 0u;
         float alpha = material.BaseColorFactor.a * coverage.VertexColor.a;
-        if (material.OpacityTexture.Texture.Slot != InvalidSlot) {
+        if (tiled) {
+            const TiledAlphaRead read = TiledAlphaOf(scene, material_index, tiled);
+            const VisibilityTextureCoordinates coordinates = DecodeVisibilityTextureCoordinates(scene, resolved, coverage, TiledAlphaSet(read));
+            alpha = coverage.VertexColor.a * TiledAlpha(read, coordinates.Value, [&](TextureInfo texture, float2 uv) { return scene.SampleImageGrad(texture, uv, coordinates.Dx, coordinates.Dy); });
+        } else if (material.OpacityTexture.Texture.Slot != InvalidSlot) {
             alpha *= VisibilitySampleTexture(scene, resolved, coverage, material.OpacityTexture.Texture)[uint(material.OpacityTexture.Channel)];
         }
         if (material.AlphaMode == MaterialAlphaMode::Mask ? alpha < material.AlphaCutoff : alpha <= 0.0f) discard_fragment();

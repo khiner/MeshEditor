@@ -1,5 +1,7 @@
 #pragma once
+#include "IridescenceBRDF.metal"
 #include "RayHistory.h"
+#include "TiledAlpha.h"
 #include "VisibilityDecode.metal"
 #include "gpu/Hash.h"
 #include "gpu/PbrFeature.h"
@@ -18,9 +20,27 @@ constant bool TextureChannelsConstant [[function_constant(uint(PbrFeature::Textu
 // Whether a shaded surface reads each scalar texture's own channel and the metallic and opacity textures, by the TextureChannels feature, and true in a pipeline that sets no features.
 // Otherwise it reads glTF's packing: metallic beside roughness, opacity in the base color texture, and each scalar in glTF's channel.
 constant bool ReadsChannels = !is_function_constant_defined(TextureChannelsConstant) || TextureChannelsConstant;
+constant bool EnableIridescence [[function_constant(uint(PbrFeature::Iridescence))]];
+constant bool EnableTiledAlpha [[function_constant(uint(PbrFeature::TiledAlpha))]];
+constant bool EnableAlphaBlend [[function_constant(uint(PbrFeature::AlphaBlend))]];
+
+// A material's thin film weight and its thickness in nanometers, from its weight and thickness in the material's units.
+// A film without thickness has no weight.
+inline float2 ThinFilmOf(device const PBRMaterial &m, float weight, float thickness) {
+    return float2(thickness == 0.0f ? 0.0f : saturate(weight), thickness);
+}
 
 // Entry 0 of the intersection functions is `RayHitAccepted`.
 using RayIntersections = intersection_function_table<triangle_data, instancing>;
+// What a ray meets: the nearest accepted triangle, optionally passing surfaces that transmit light, or in one traversal the layers a shadow ray gathers.
+// A ray gathering past glass leaves the glass layers that transmit light to a later walk, which meets those layers alone.
+enum class RayHitMode : uint {
+    Nearest,
+    SkipTransmission,
+    Gather,
+    GatherPastGlass,
+    Glass,
+};
 // A struct that holds a ray handle has no padding, since the GPU code reads the unwritten bytes of such a struct.
 #pragma clang diagnostic push
 #pragma clang diagnostic error "-Wpadded"
@@ -57,8 +77,10 @@ struct RayHitFilter {
     constant ViewportThemeUbo *Theme;
     constant WorkspaceLights *Workspace;
     RayGeometry Geometry;
-    // Nonzero when the ray passes through surfaces that transmit light.
-    ulong SkipTransmission;
+    // What the ray meets.
+    RayHitMode Mode;
+    // The product of the uncovered parts of the blended layers a gathering ray passed.
+    float Transmittance;
     // The instance and primitive of a triangle the ray passes through, or invalid for none.
     uint2 Passed;
 };
@@ -75,6 +97,23 @@ inline RayTriangle ResolveRayTriangle(const thread Scene &scene, const thread Ra
     const InstanceRecord instance = scene.InstanceRecords(scene.View.InstanceRecordSlot)[mapping.InstanceSlot];
     const MeshRecord mesh = scene.MeshRecords(scene.View.MeshRecordSlot)[instance.Mesh];
     return {ComposeDraw(mesh, instance, mapping.InstanceSlot, uint(MeshPrimitiveTopology::Triangle)), rt.Triangles[mapping.TriangleOffset + primitive_id], instance.ObjectId};
+}
+// The word of the pattern records that holds the material's computed alpha a ray reads as data, and zero for none.
+inline uint RayTiledAlphaWord(const thread Scene &scene, uint material) { return EnableTiledAlpha ? TiledAlphaWord(scene, material) : 0u; }
+// The alpha at a point of a ray's triangle whose material's pattern computes it as a read of UDIM tiles, times the vertex color's alpha.
+inline float RayTiledAlpha(const thread Scene &scene, const thread RayTriangle &hit, float2 barycentric, uint material, uint word) {
+    const TiledAlphaRead tiled = TiledAlphaOf(scene, material, word);
+    const thread DrawData &draw = hit.Draw;
+    const float3 weights = float3(1.0f - barycentric.x - barycentric.y, barycentric);
+    const SlotOffset set = draw.CornerUvs[TiledAlphaSet(tiled)];
+    float2 stored = float2(0.0f);
+    float vertex_alpha = draw.CornerColor.Slot != InvalidSlot ? 0.0f : 1.0f;
+    for (uint i = 0u; i < 3u; ++i) {
+        const uint corner = TriangleCornerHandle(scene.B, draw.TriangleSlot, draw.Connectivity, hit.Triangle, i);
+        if (set.Slot != InvalidSlot) stored += weights[i] * scene.CornerUv(set, corner);
+        if (draw.CornerColor.Slot != InvalidSlot) vertex_alpha += weights[i] * scene.CornerColor(draw.CornerColor, corner).a;
+    }
+    return TiledAlpha(tiled, stored, [&](TextureInfo texture, float2 uv) { return scene.SampleImageLod(texture, uv, 0.0f); }) * vertex_alpha;
 }
 // Match raster visibility without rebuilding the acceleration structure for hide/reveal.
 inline bool RayElementHidden(const thread Scene &scene, const thread RayTriangle &hit) {
@@ -166,8 +205,27 @@ __attribute__((noinline)) float RayOcclusionAlpha(const thread Scene &scene, con
     const DecodedSurface surface = DecodeRaySurface(scene, rt, instance, primitive, barycentric);
     return RaySurfaceAlpha(scene, surface, material);
 }
-inline RayHitFilter MakeRayHitFilter(const thread Scene &scene, const thread RayGeometry &rt, bool skip_transmission = false) {
-    return {&scene.B, &scene.View, &scene.Theme, &scene.Workspace, rt, ulong(skip_transmission), uint2(InvalidOffset)};
+inline RayHitFilter MakeRayHitFilter(const thread Scene &scene, const thread RayGeometry &rt, RayHitMode mode = RayHitMode::Nearest) {
+    return {&scene.B, &scene.View, &scene.Theme, &scene.Workspace, rt, mode, 1.0f, uint2(InvalidOffset)};
+}
+// The alpha of a layer a ray crosses, from the material's pattern data, its factor alone, or else the decoded surface.
+inline float RayLayerAlpha(const thread Scene &scene, const thread RayGeometry &rt, const thread RayTriangle &triangle, uint instance, uint primitive, float2 barycentric, uint material_index, device const PBRMaterial &material) {
+    const uint tiled = RayTiledAlphaWord(scene, material_index);
+    if (tiled) return RayTiledAlpha(scene, triangle, barycentric, material_index, tiled);
+    if (triangle.Draw.CornerColor.Slot == InvalidSlot && material.OpacityTexture.Texture.Slot == InvalidSlot) return material.BaseColorFactor.a;
+    return RayOcclusionAlpha(scene, rt, instance, primitive, barycentric, material);
+}
+// Whether a layer a gathering ray crosses ends the ray, which an opaque layer, a masked layer at its cutoff and a blended layer that leaves nothing uncovered do.
+// A blended layer multiplies the ray's transmittance by its uncovered part.
+// Past glass, a glass layer that transmits light is left to the walk through glass, which accepts those layers alone.
+inline bool RayGatherLayer(const thread Scene &scene, const thread RayGeometry &rt, const thread RayTriangle &triangle, uint instance, uint primitive, float2 barycentric, uint material_index, device const PBRMaterial &material, bool transmissive, RayHitMode mode, thread float &transmittance) {
+    const bool glass = transmissive && mode != RayHitMode::Gather;
+    if (glass != (mode == RayHitMode::Glass)) return false;
+    if (material.AlphaMode == MaterialAlphaMode::Opaque) return true;
+    const float alpha = RayLayerAlpha(scene, rt, triangle, instance, primitive, barycentric, material_index, material);
+    if (material.AlphaMode == MaterialAlphaMode::Mask || glass) return material.AlphaMode != MaterialAlphaMode::Mask || alpha >= material.AlphaCutoff;
+    transmittance *= 1.0f - saturate(alpha);
+    return transmittance <= 0.0f;
 }
 // Whether a triangle a ray crosses is a surface the ray meets.
 // Metal calls it for every triangle the ray crosses, so a triangle it rejects hides no other triangle at the same distance.
@@ -178,11 +236,18 @@ bool RayHitAccepted(uint instance [[instance_id]], uint primitive [[primitive_id
     const RayGeometry geometry = filter.Geometry;
     const RayTriangle triangle = ResolveRayTriangle(scene, geometry, instance, primitive);
     if (RayElementHidden(scene, triangle)) return false;
-    device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[triangle.Material(scene)];
+    const uint material_index = triangle.Material(scene);
+    device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[material_index];
     const bool transmissive = !material.Unlit && material.Transmission.Factor > 0.0f;
-    if (filter.SkipTransmission && transmissive) return false;
+    if (filter.Mode == RayHitMode::SkipTransmission && transmissive) return false;
     if (!front && !material.DoubleSided && !(transmissive && material.Volume.ThicknessFactor > 0.0f)) return false;
-    return material.AlphaMode != MaterialAlphaMode::Mask || RayOcclusionAlpha(scene, geometry, instance, primitive, barycentric, material) >= material.AlphaCutoff;
+    if (filter.Mode >= RayHitMode::Gather) {
+        float transmittance = filter.Transmittance;
+        const bool accepted = RayGatherLayer(scene, geometry, triangle, instance, primitive, barycentric, material_index, material, transmissive, filter.Mode, transmittance);
+        filter.Transmittance = transmittance;
+        return accepted;
+    }
+    return material.AlphaMode != MaterialAlphaMode::Mask || RayLayerAlpha(scene, geometry, triangle, instance, primitive, barycentric, material_index, material) >= material.AlphaCutoff;
 }
 // The nearest triangle along a ray that `RayHitAccepted` accepts, or the first one found when `any`.
 // A triangle's front is the side the meshes wind it from.
@@ -196,7 +261,7 @@ inline auto RayAcceptedHit(ray r, thread RayHitFilter &filter, bool any = false)
 }
 inline RayHit TraceRayHit(const thread Scene &scene, const thread RayScene &rt, float3 origin, float3 direction, bool skip_transmission = false, thread float3 *cached_light = nullptr, thread bool *cache_hit = nullptr) {
     const RayGeometry geometry = rt.Geometry();
-    RayHitFilter filter = MakeRayHitFilter(scene, geometry, skip_transmission);
+    RayHitFilter filter = MakeRayHitFilter(scene, geometry, skip_transmission ? RayHitMode::SkipTransmission : RayHitMode::Nearest);
     const auto hit = RayAcceptedHit(ray{origin, direction, 0.0f, INFINITY}, filter);
     if (hit.type == intersection_type::none) return {};
     if (cached_light) {
@@ -280,13 +345,23 @@ inline void RayMediumRemove(thread RayMediumState &media, uint index) {
 }
 
 // Straight connections approximate glass shadows; coverage alpha remains untinted visibility.
+// Off glass, or with blended surfaces in the frame, one traversal first gathers every layer whose transmittance is the same in any order, and the walk then meets only the glass layers that transmit light.
 template<bool Glass = true>
 inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeometry &rt, float3 origin, float3 direction, float maximum, bool transmit_glass, RayMediumState media = {}) {
     if (maximum <= 0.0f) return float3(1);
-    float3 weight(1);
+    const bool walk_glass = Glass && transmit_glass;
+    RayHitFilter filter = MakeRayHitFilter(scene, rt, walk_glass ? RayHitMode::GatherPastGlass : RayHitMode::Gather);
+    if (EnableAlphaBlend || !walk_glass) {
+        if (RayAcceptedHit(ray{origin, direction, 0.0f, maximum}, filter, true).type != intersection_type::none) return float3(0);
+        if (!walk_glass) {
+            if constexpr (Glass) return filter.Transmittance * RayMediumAttenuation(scene, media, maximum);
+            else return float3(filter.Transmittance);
+        }
+        filter.Mode = RayHitMode::Glass;
+    } else filter.Mode = RayHitMode::Nearest;
+    float3 weight(filter.Transmittance);
     float previous = 0.0f;
     ray r{origin, direction, 0.0f, maximum};
-    RayHitFilter filter = MakeRayHitFilter(scene, rt);
     float taken = 0.0f;
     for (uint layer = 0u; layer < 64u; ++layer) {
         const auto hit = RayAcceptedHit(r, filter);
@@ -308,11 +383,14 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
         const bool solid = glass && material.Volume.ThicknessFactor > 0.0f;
         const bool blend = material.AlphaMode == MaterialAlphaMode::Blend;
         if ((!glass || !transmit_glass) && !blend && material.AlphaMode != MaterialAlphaMode::Mask) return float3(0);
-        // An untextured shadow boundary needs coverage, tint and the geometric normal.
+        // An untextured shadow boundary needs coverage, tint and the geometric normal, and a computed alpha read as data needs no decode off glass.
         // Skip shading normals, tangents and UV derivatives on this path.
+        const uint tiled = material.AlphaMode == MaterialAlphaMode::Opaque ? 0u : RayTiledAlphaWord(scene, material_index);
         DecodedSurface surface{};
-        if (draw.CornerColor.Slot == InvalidSlot && material.BaseColorTexture.Slot == InvalidSlot && (!ReadsChannels || material.OpacityTexture.Texture.Slot == InvalidSlot) &&
-            (!glass || (material.MetallicTexture.Texture.Slot == InvalidSlot && material.Transmission.Texture.Texture.Slot == InvalidSlot))) {
+        if ((tiled && !(glass && transmit_glass)) ||
+            (draw.CornerColor.Slot == InvalidSlot && material.BaseColorTexture.Slot == InvalidSlot && (!ReadsChannels || material.OpacityTexture.Texture.Slot == InvalidSlot) &&
+             (!glass || (material.MetallicTexture.Texture.Slot == InvalidSlot && material.Transmission.Texture.Texture.Slot == InvalidSlot &&
+                            (!EnableIridescence || (material.Iridescence.Texture.Texture.Slot == InvalidSlot && material.Iridescence.ThicknessTexture.Texture.Slot == InvalidSlot)))))) {
             surface.V.MaterialIndex = material_index;
             surface.V.VertexColor = float4(1.0f);
             surface.ObjectId = triangle.ObjectId;
@@ -327,7 +405,8 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
                 surface.GeometricNormal = RayGeometricNormal(scene, draw, positions[1] - positions[0], positions[2] - positions[0]);
             }
         } else surface = DecodeRaySurface(scene, rt, hit.instance_id, hit.primitive_id, hit.triangle_barycentric_coord);
-        const float alpha = material.AlphaMode == MaterialAlphaMode::Opaque ? 1.0f : clamp(RaySurfaceAlpha(scene, surface, material), 0.0f, 1.0f);
+        const float alpha = material.AlphaMode == MaterialAlphaMode::Opaque ? 1.0f :
+            clamp(tiled ? RayTiledAlpha(scene, triangle, hit.triangle_barycentric_coord, material_index, tiled) : RaySurfaceAlpha(scene, surface, material), 0.0f, 1.0f);
         if (blend && alpha == 0.0f) continue;
         const float segment = hit.distance - previous;
         if constexpr (Glass) weight *= RayMediumAttenuation(scene, media, segment);
@@ -343,8 +422,18 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
             if (material.Transmission.Texture.Texture.Slot != InvalidSlot) transmission *= RaySurfaceChannel(scene, surface, material.Transmission.Texture, ColorChannel::Red);
             if (material.BaseColorTexture.Slot != InvalidSlot) tint *= RaySurfaceTexel(scene, surface, material.BaseColorTexture).rgb;
             // Both sides use the exterior incidence angle: the straight-ray approximation does not model internal focusing or TIR.
-            const float f = RayDielectricFresnel(abs(dot(surface.GeometricNormal, direction)), 1.0f / material.Ior);
-            const float reflection = solid ? f : 2.0f * f / (1.0f + f);
+            const float cosine = abs(dot(surface.GeometricNormal, direction));
+            float3 f = RayDielectricFresnel(cosine, 1.0f / material.Ior);
+            // A thin film mixes in its reflectance by its weight, as on the shaded surface.
+            if (EnableIridescence && material.Iridescence.Factor > 0.0f) {
+                float weight = material.Iridescence.Factor, thickness = material.Iridescence.ThicknessMaximum;
+                if (material.Iridescence.Texture.Texture.Slot != InvalidSlot) weight *= RaySurfaceChannel(scene, surface, material.Iridescence.Texture, ColorChannel::Red);
+                if (material.Iridescence.ThicknessTexture.Texture.Slot != InvalidSlot) thickness = mix(material.Iridescence.ThicknessMinimum, material.Iridescence.ThicknessMaximum, RaySurfaceChannel(scene, surface, material.Iridescence.ThicknessTexture, ColorChannel::Green));
+                const float2 film = ThinFilmOf(material, weight, thickness);
+                const float r0 = (material.Ior - 1.0f) / (material.Ior + 1.0f);
+                if (film.x > 0.0f) f = mix(f, evalIridescence(1.0f, material.Iridescence.Ior, cosine, film.y, float3(r0 * r0)), film.x);
+            }
+            const float3 reflection = solid ? f : 2.0f * f / (1.0f + f);
             const float3 passed = saturate(transmission) * tint * (1.0f - reflection);
             weight *= blend ? mix(float3(1), passed, alpha) : passed;
             if (solid) {

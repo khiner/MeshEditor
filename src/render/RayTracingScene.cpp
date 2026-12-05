@@ -295,6 +295,8 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
                 geometry->setIndexType(cached.IndexType);
                 geometry->setTriangleCount(record->TriangleCount);
                 geometry->setOpaque(true);
+                // A shadow ray multiplies in each blended triangle it crosses once, so the intersection function sees each triangle once per ray.
+                geometry->setAllowDuplicateIntersectionFunctionInvocation(false);
                 const auto desc = NS::TransferPtr(MTL4::PrimitiveAccelerationStructureDescriptor::alloc()->init());
                 const NS::Object *objects[]{geometry.get()};
                 const auto array = NS::TransferPtr(NS::Array::alloc()->init(objects, 1));

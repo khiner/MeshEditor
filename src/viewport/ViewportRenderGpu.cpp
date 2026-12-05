@@ -2486,6 +2486,9 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
             features |= PbrFeature::MultipleShadowSamples;
             if ((blended || HasFeature(features, PbrFeature::Transmission)) && !usage.ComplexCasterSlots.empty()) features |= PbrFeature::BoundedAreaShadows;
         }
+    } else {
+        // Only rays read a computed alpha as data.
+        features &= ~FeatureBit(PbrFeature::TiledAlpha);
     }
     return shading;
 }

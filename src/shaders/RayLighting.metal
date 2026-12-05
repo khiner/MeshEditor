@@ -41,7 +41,17 @@ inline eevee_glass::Closure PrepareGlass(const thread PbrContext &ctx, const thr
     const float4 specular = ctx.SpecularColorStrength(m);
     const float nv = saturate(dot(cl.N, cl.V));
     const float f0 = eevee_glass::square((cl.Ior - 1.0f) / (cl.Ior + 1.0f));
-    eevee_glass::weights(rt.Lut, nv, cl.Roughness, cl.Ior, cl.Thickness == 0.0f ? float3(1) : sqrt(tint), saturate(specular.rgb * specular.a * f0), float3(1), cl.Reflection, cl.Transmission);
+    float3 f0_color = saturate(specular.rgb * specular.a * f0), f90 = float3(eevee_glass::reflection_f90(cl.Ior));
+    // A thin film mixes in its reflectance at the view direction by its weight, as the rasterized surface does.
+    if (EnableIridescence) {
+        const float2 film = ctx.ThinFilm(m);
+        if (film.x > 0.0f) {
+            const float3 fresnel = evalIridescence(1.0f, m.Iridescence.Ior, nv, film.y, f0_color);
+            f0_color = mix(f0_color, fresnel, film.x);
+            f90 = mix(f90, fresnel, film.x);
+        }
+    }
+    eevee_glass::weights(rt.Lut, nv, cl.Roughness, cl.Ior, cl.Thickness == 0.0f ? float3(1) : sqrt(tint), f0_color, f90, cl.Reflection, cl.Transmission);
     if (cl.Thickness == 0.0f) {
         const float3 c = pow(tint, float3(cl.Ior / sqrt(cl.Ior * cl.Ior - (1.0f - nv * nv))));
         cl.Transmission = c * cl.Transmission * cl.Transmission / max(1.0f - cl.Reflection * cl.Reflection * c * c, 1e-8f);

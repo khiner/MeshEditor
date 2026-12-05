@@ -32,6 +32,8 @@ enum class PbrFeature : uint32_t {
     UvSets,
     // A material reads its textures in a layout other than glTF's: metallic and roughness from different textures, coverage from other than the base color texture's alpha, or another channel than glTF reads.
     TextureChannels,
+    // A material's pattern computes its alpha as a read of UDIM tiles, which a ray reads as data.
+    TiledAlpha,
     // These two select pipelines on the CPU.
     BoundedAreaShadows,
     RayTracing,

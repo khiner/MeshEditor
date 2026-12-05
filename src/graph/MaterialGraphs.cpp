@@ -176,6 +176,111 @@ std::vector<bool> ReadsImageAlpha(const ops::Graph &graph, size_t slots) {
     return alpha;
 }
 
+// The alpha the graph's output computes as one channel of a read of UDIM tiles, times a scale plus a bias, in the form a UDIM file's import gives it, or none for any other form.
+// Each tile's slot is its image's slot of the graph's image table.
+std::optional<std::pair<PatternAlpha, std::vector<PatternAlphaTile>>> TiledAlphaOf(const ops::Graph &graph, std::span<const OpImage> images, ops::Link output) {
+    const auto &lib = mx::Libraries();
+    // The node of a link, where its declaration is `name` and it reads output zero.
+    const auto node = [&](const ops::Link &link, std::string_view name) -> const ops::Node * {
+        const auto &n = graph.Nodes[link.Node];
+        const auto *declaration = std::get_if<uint32_t>(&n.Op);
+        return declaration && lib.Declarations[*declaration].Name == name && link.Output == 0u ? &n : nullptr;
+    };
+    const auto input = [](const ops::Node &n, std::string_view name) -> const ops::Source * {
+        const auto found = std::ranges::find(n.Inputs, name, &ops::Input::Name);
+        return found == n.Inputs.end() ? nullptr : &found->Source;
+    };
+    const auto link = [&](const ops::Node &n, std::string_view name) {
+        const auto *source = input(n, name);
+        return source ? std::get_if<ops::Link>(source) : nullptr;
+    };
+    const auto word = [&](const ops::Node &n, std::string_view name) -> std::optional<uint32_t> {
+        const auto *source = input(n, name);
+        const auto *w = source ? std::get_if<ops::Word>(source) : nullptr;
+        return w ? std::optional{w->Offset} : std::nullopt;
+    };
+    const auto text = [&](const ops::Node &n, std::string_view name) {
+        const auto *source = input(n, name);
+        const auto *literal = source ? std::get_if<ops::Literal>(source) : nullptr;
+        const auto *value = literal ? std::get_if<std::string>(&literal->Value) : nullptr;
+        return value ? std::string_view{*value} : std::string_view{};
+    };
+    const auto &separate = graph.Nodes[output.Node];
+    const auto *separate_declaration = std::get_if<uint32_t>(&separate.Op);
+    if (!separate_declaration || lib.Declarations[*separate_declaration].Name != "ND_separate4_color4") return {};
+    const auto channel = output.Output;
+    const auto *at = link(separate, "in");
+    PatternAlpha alpha{.Scale = InvalidOffset, .Bias = InvalidOffset, .Channel = channel};
+    if (const auto *add = at ? node(*at, "ND_add_color4") : nullptr; add && word(*add, "in2")) {
+        alpha.Bias = *word(*add, "in2") + channel;
+        at = link(*add, "in1");
+    }
+    if (const auto *multiply = at ? node(*at, "ND_multiply_color4") : nullptr; multiply && word(*multiply, "in2")) {
+        alpha.Scale = *word(*multiply, "in2") + channel;
+        at = link(*multiply, "in1");
+    }
+    // The chain of tile tests, each of the same tile number and coordinates, which ends at the fallback.
+    std::vector<PatternAlphaTile> tiles;
+    const ops::Link *number = nullptr, *local = nullptr;
+    while (at) {
+        const auto *test = node(*at, "ND_ifequal_color4");
+        if (!test) return {};
+        const auto *value = link(*test, "value1"), *read = link(*test, "in1");
+        const auto *image = read ? node(*read, "ND_image_color4") : nullptr;
+        const auto *file = image ? input(*image, "file") : nullptr;
+        const auto *slot = file ? std::get_if<ops::Image>(file) : nullptr;
+        const auto *texcoord = image ? link(*image, "texcoord") : nullptr;
+        if (!value || !slot || !texcoord || !word(*test, "value2") || !word(*image, "default") || (number && *number != *value) || (local && *local != *texcoord)) return {};
+        number = value;
+        local = texcoord;
+        const auto wrap = [](std::string_view mode) { return mode == "periodic" ? TextureWrap::Repeat : mode == "mirror" ? TextureWrap::MirroredRepeat :
+                                                                                                                           TextureWrap::ClampToEdge; };
+        const auto filter = text(*image, "filtertype") == "closest" ? TextureFilter::Nearest : TextureFilter::Linear;
+        const TextureSampling sampling{wrap(text(*image, "uaddressmode")), wrap(text(*image, "vaddressmode")), filter, filter, MipFilter::None, images[slot->Slot].Read.Srgb};
+        tiles.push_back({*word(*test, "value2"), slot->Slot, PackSampling(sampling), *word(*image, "default") + channel});
+        if (const auto fallback = word(*test, "in2")) {
+            alpha.Fallback = *fallback + channel;
+            at = nullptr;
+        } else {
+            at = link(*test, "in2");
+            if (!at) return {};
+        }
+    }
+    if (tiles.empty()) return {};
+    // The tile number: the integer parts of two components of the coordinates, the second times the columns, plus the first tile's number.
+    const auto *first = node(*number, "ND_add_float");
+    const auto *sum = first ? link(*first, "in1") : nullptr;
+    const auto *row = sum ? node(*sum, "ND_add_float") : nullptr;
+    const auto *u_part = row ? link(*row, "in1") : nullptr, *v_scaled = row ? link(*row, "in2") : nullptr;
+    const auto *columns = v_scaled ? node(*v_scaled, "ND_multiply_float") : nullptr;
+    const auto *v_part = columns ? link(*columns, "in1") : nullptr;
+    if (!first || !word(*first, "in2") || !u_part || !columns || !word(*columns, "in2") || !v_part) return {};
+    // The fractional parts: the coordinates less the integer parts.
+    const auto *difference = node(*local, "ND_subtract_vector2");
+    const auto *whole = difference ? link(*difference, "in2") : nullptr;
+    const auto *combine = whole ? node(*whole, "ND_combine2_vector2") : nullptr;
+    const auto *coordinates = difference ? link(*difference, "in1") : nullptr;
+    if (!combine || !coordinates || !link(*combine, "in1") || *link(*combine, "in1") != *u_part || !link(*combine, "in2") || *link(*combine, "in2") != *v_part) return {};
+    // Each integer part is the floor of a component of the same coordinates, a texture coordinate set.
+    const auto component = [&](const ops::Link &part) -> std::optional<uint32_t> {
+        const auto *floor = node(part, "ND_floor_float");
+        const auto *in = floor ? link(*floor, "in") : nullptr;
+        const auto *extract = in ? node(*in, "ND_extract_vector2") : nullptr;
+        const auto *from = extract ? link(*extract, "in") : nullptr;
+        return from && *from == *coordinates ? word(*extract, "index") : std::nullopt;
+    };
+    const auto *set = node(*coordinates, "ND_texcoord_vector2");
+    const auto u = component(*u_part), v = component(*v_part);
+    if (!set || !word(*set, "index") || !u || !v) return {};
+    alpha.Set = *word(*set, "index");
+    alpha.U = *u;
+    alpha.V = *v;
+    alpha.Columns = *word(*columns, "in2");
+    alpha.First = *word(*first, "in2");
+    alpha.Tiles = uint32_t(tiles.size());
+    return std::pair{alpha, std::move(tiles)};
+}
+
 // A material's linked Surface inputs compiled into one program, which links with the other materials' before the material keeps it.
 struct CompiledMaterial {
     state::Entity Material;
@@ -217,6 +322,9 @@ void KeepProgram(state::Registry &r, const CompiledMaterial &m) {
             if (alpha[i] && m.Graph.Images[i].Read.ImageEntity != state::Null) kept.AlphaImages.push_back(m.Graph.Images[i].Read.ImageEntity);
         }
         kept.Attributes = program->Attributes;
+        if (const auto alpha = std::ranges::find(m.Sockets, uint16_t(PbrInput::Alpha)); alpha != m.Sockets.end()) {
+            kept.Alpha = TiledAlphaOf(m.Graph.Graph, m.Graph.Images, m.Graph.Graph.Outputs[alpha - m.Sockets.begin()]);
+        }
     }
     for (uint32_t n = 0; n < m.Plan.Nodes.size(); ++n) {
         if (!faulted[n]) Drop<NodeError>(r, PathOf(m.Plan, n));
@@ -289,6 +397,17 @@ bool WritePatterns(state::Registry &r) {
             .Words = program.Words,
         };
         AppendTables(m, r.Resources.get<const MeshStore>(), words, pattern, program.Images, program.Attributes, drawn);
+        // A computed alpha a ray reads as data follows, with each tile at its image's texture slot, or at none without a texture.
+        if (program.Alpha) {
+            const auto &[alpha, tiles] = *program.Alpha;
+            pattern.Alpha = uint32_t(words.size());
+            words.append_range(std::bit_cast<std::array<uint32_t, sizeof(PatternAlpha) / sizeof(uint32_t)>>(alpha));
+            for (auto tile : tiles) {
+                const auto &read = program.Images[tile.Slot];
+                tile.Slot = DocumentImage(m, read).Texture.Texture ? m.get<const Image>(read.ImageEntity).Slot : InvalidSlot;
+                words.append_range(std::bit_cast<std::array<uint32_t, sizeof(PatternAlphaTile) / sizeof(uint32_t)>>(tile));
+            }
+        }
         if (block) patterns.Values.push_back(block->Block);
         patterns.Words = std::max(patterns.Words, program.Words);
     };

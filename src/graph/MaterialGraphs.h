@@ -26,6 +26,8 @@ struct MaterialProgram {
     std::vector<ImageRead> Images;
     std::vector<state::Entity> AlphaImages;
     std::vector<ops::Attribute> Attributes;
+    // Where the program computes its alpha as a read of UDIM tiles, the read, whose tiles' slots index Images.
+    std::optional<std::pair<PatternAlpha, std::vector<PatternAlphaTile>>> Alpha;
 };
 
 void RegisterMaterialGraphHandlers(state::Registry &);

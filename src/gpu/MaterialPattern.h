@@ -39,10 +39,25 @@ GPU_CONSTANT uint32_t PbrInputTriples = (1u << uint32_t(PbrInput::BaseColor)) | 
 // A material's computed inputs: the call of the program that computes them at a surface point, and the inputs it writes.
 // The program's index is InvalidOffset for a material without one.
 // Its attribute table is the directory of the attribute tables of a program that reads named attributes, which holds the count of mesh records, then each record's table word, and has no slot for a program that reads none.
+// Alpha is the word of the records buffer that holds its PatternAlpha, and zero for a pattern whose alpha a ray cannot read as data.
 struct MaterialPattern {
     OpProgramRef Program DEFAULT();
     uint32_t Inputs DEFAULT(); // A bit per PbrInput
     uint32_t Words DEFAULT();
+    uint32_t Alpha DEFAULT();
+};
+
+// An alpha a pattern computes as one channel of a read of UDIM tiles, times a scale plus a bias, which a ray reads as data without calling the program.
+// The tile number is the integer part of coordinate component U, plus Columns times the integer part of component V, plus First.
+// The tile whose number matches reads its image at the fractional parts of the coordinates, and Fallback is the value where none matches.
+// Each member other than Channel and Tiles is a word of the pattern's values, and a scale or bias at InvalidOffset is one or zero.
+// The tiles follow it.
+struct PatternAlpha {
+    uint32_t Set, U, V, Columns, First, Fallback, Scale, Bias, Channel, Tiles;
+};
+// A tile of a computed alpha: the value word of its number, the texture slot and sampling of its image, and the value word of the image's default, which it reads without a texture.
+struct PatternAlphaTile {
+    uint32_t Number, Slot, Sampling, Default;
 };
 
 // The pattern word buffer holds the words of the computed inputs at each surface point a pattern covers.

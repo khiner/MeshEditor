@@ -57,6 +57,7 @@ DrawnMaterials DrawnMaterialFeatures(const MaterialPatterns &patterns, const Mes
             if (index >= records.size() || records[index].Program.Index == InvalidOffset) return;
             inputs |= records[index].Inputs;
             patterned = true;
+            if (records[index].Alpha) drawn_materials.Features |= PbrFeature::TiledAlpha;
             if (index < materials.size()) drawn_materials.TransparentPatterns |= materials[index].AlphaMode == MaterialAlphaMode::Blend || materials[index].Transmission.Factor > 0.f;
         });
     }
