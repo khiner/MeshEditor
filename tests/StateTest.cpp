@@ -81,7 +81,7 @@ const boost::ut::suite State = [] {
         std::set<state::Entity> allocated{current};
         for (unsigned i = 0; i < 70; ++i) expect(allocated.insert(r.create()).second);
     };
-    "batch destruction captures page runs and preserves sparse survivors"_test = [] {
+    "batch destruction notifies every value before erasing any, captures page runs and preserves sparse survivors"_test = [] {
         state::Registry r;
         std::vector<state::Entity> entities, targets;
         for (uint32_t i = 0; i < 160u; ++i) {
@@ -89,6 +89,7 @@ const boost::ut::suite State = [] {
             entities.push_back(e);
             r.emplace<Name>(e, std::to_string(i));
             r.emplace<Selected>(e);
+            r.emplace<Active>(e);
         }
         // Reused slots exercise generation matching as well as page masks.
         const auto stale = entities[64];
@@ -96,6 +97,7 @@ const boost::ut::suite State = [] {
         entities[64] = r.create();
         r.emplace<Name>(entities[64], "64");
         r.emplace<Selected>(entities[64]);
+        r.emplace<Active>(entities[64]);
         r.ClearChanges();
         struct Capture {
             std::vector<std::string> Values;
@@ -120,6 +122,8 @@ const boost::ut::suite State = [] {
             expect(!r.get<Name>(e).Value.empty());
             r.remove<Selected>(e);
         }>();
+        // A value whose table was first used later observes the values of earlier tables.
+        r.on_destroy<Active, [](state::Registry &r, state::Entity e) { expect(r.all_of<Name, Selected>(e)); }>();
         for (uint32_t i = 0; i < entities.size(); ++i) {
             if (i < 96u || i % 3u == 0u) {
                 targets.push_back(entities[i]);
@@ -136,7 +140,7 @@ const boost::ut::suite State = [] {
         for (uint32_t i = 0; i < entities.size(); ++i) {
             const bool removed = i < 96u || i % 3u == 0u;
             expect(r.valid(entities[i]) == !removed);
-            expect(r.all_of<Name, Selected>(entities[i]) == !removed);
+            expect(r.all_of<Name, Selected, Active>(entities[i]) == !removed);
             if (!removed) expect(r.get<Name>(entities[i]).Value == std::to_string(i));
         }
         r.Capture = nullptr;

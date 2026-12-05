@@ -24,4 +24,3 @@ void RegisterRenderStoreHandlers(state::Registry &);
 mtl::BufferContext &InitRenderStores(state::Registry &);
 void DeinitTextureStores(state::Registry &);
 void DeinitRenderStores(state::Registry &);
-void DeinitRenderStoreContext(state::Registry &);

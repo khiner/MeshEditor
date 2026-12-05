@@ -34,9 +34,11 @@ std::vector<PageMask> OccupiedPages(const Table &table) {
 }
 
 void RemoveComponentPages(Registry &r, std::span<const PageMask> pages) {
+    // Every removed value is notified before any is erased, so destroy handlers observe all of an entity's values.
     // Capture each type's affected pages once before callbacks mutate its values.
-    // Callbacks retain access to the component being destroyed until its page is unlinked.
     // Destroy handlers may bind a new table, so the index walks a list that can grow.
+    r.Dying.push_back(pages);
+    std::vector<std::pair<TypeId, std::vector<PageMask>>> notified;
     for (size_t i = 0; i < r.Active.size(); ++i) {
         const auto type = r.Active[i];
         auto &table = r.Tables[type];
@@ -50,14 +52,18 @@ void RemoveComponentPages(Registry &r, std::span<const PageMask> pages) {
             }
             if (removed) affected.push_back({page, removed});
         }
-        if (r.Capture && !affected.empty()) r.Capture(r, type, affected);
+        if (affected.empty()) continue;
+        if (r.Capture) r.Capture(r, type, affected);
         for (const auto [page, mask] : affected) {
-            const auto removed = table.mask(page) & mask;
-            if (!removed) continue;
-            for (auto bits = removed; bits; bits &= bits - 1u) {
-                Notify(r, type, Event::Destroy, table.entity(page, std::countr_zero(bits)));
-            }
-            table.erase(page, removed);
+            for (auto bits = mask; bits; bits &= bits - 1u) Notify(r, type, Event::Destroy, table.entity(page, std::countr_zero(bits)));
+        }
+        notified.emplace_back(type, std::move(affected));
+    }
+    r.Dying.pop_back();
+    for (const auto &[type, affected] : notified) {
+        auto &table = r.Tables[type];
+        for (const auto [page, mask] : affected) {
+            if (const auto removed = table.mask(page) & mask) table.erase(page, removed);
         }
     }
     // Managed sets are small or empty after actions, so the sweep inspects their members once.

@@ -83,7 +83,3 @@ void DeinitRenderStores(state::Registry &r) {
     r.Resources.erase<MaterialRecords>();
     r.Resources.erase<GpuBuffers>();
 }
-void DeinitRenderStoreContext(state::Registry &r) {
-    r.Resources.erase<mtl::BufferContext>();
-    r.Resources.erase<mtl::BindlessSet>();
-}

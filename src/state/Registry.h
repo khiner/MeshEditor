@@ -30,6 +30,8 @@ struct Registry {
     void (*Capture)(Registry &, TypeId, std::span<const PageMask>){};
     void *HistoryOwner{};
     bool Restoring{}, DocumentReadOnly{}, RestoringEvents{};
+    // The pages of the entities whose components each running destroy removes, outermost first.
+    std::vector<std::span<const PageMask>> Dying{};
     // An action's Apply is running.
     bool Applying{};
     uint64_t Epoch{1};
@@ -108,9 +110,18 @@ struct Registry {
         Notify(*this, Type<C>(), Event::Update, e);
         return value;
     }
+    // Whether a running destroy removes the entity's components.
+    bool Dies(Entity e) const {
+        const auto page = Index(e) / Table::PageCount;
+        return std::ranges::any_of(Dying, [&](std::span<const PageMask> pages) {
+            const auto found = std::ranges::lower_bound(pages, page, {}, &PageMask::Page);
+            return found != pages.end() && found->Page == page && (found->Mask >> (Index(e) % Table::PageCount) & 1u);
+        });
+    }
+    // A value a running destroy removes stays until the destroy erases it.
     bool remove(TypeId type, Entity e) {
         auto &t = Tables[type];
-        if (!t.contains(e)) return false;
+        if (!t.contains(e) || Dies(e)) return false;
         BeforeWrite(*this, type, e);
         Notify(*this, type, Event::Destroy, e);
         t.erase(e);

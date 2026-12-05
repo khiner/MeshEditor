@@ -538,7 +538,6 @@ void DeinitViewport(state::Registry &r) {
     r.Resources.erase<MeshStore>();
     DeinitRenderStores(r);
     DeinitEntityNames(r);
-    DeinitRenderStoreContext(r);
 }
 
 void PresentViewport(state::Registry &r, state::Entity viewport) {
