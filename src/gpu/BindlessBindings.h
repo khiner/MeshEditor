@@ -1,10 +1,11 @@
 #pragma once
 
-#include "gpu/Types.h"
+#include "gpu/TextureInfo.h"
 
 // The arrays of the bindless set.
 enum class SlotType : uint8_t {
     Image,
+    Texture, // A document image's linear and sRGB views.
     Sampler,
     CubeSampler,
     Buffer,
@@ -35,6 +36,11 @@ struct BindlessSamplerCube {
     texturecube<float> Texture;
     sampler Sampler;
 };
+// An image's texture read without decoding, then read with sRGB decoding.
+struct BindlessTexture {
+    array<texture2d<float>, 2> Views;
+};
+using BindlessSamplerRef = sampler;
 using BindlessBufferRef = device const uchar *;
 #else
 // The CPU writes 8-byte GPU resource ids and addresses into each entry.
@@ -44,18 +50,24 @@ struct BindlessSampler2D {
 struct BindlessSamplerCube {
     uint64_t Texture, Sampler;
 };
+struct BindlessTexture {
+    std::array<uint64_t, 2> Views;
+};
+using BindlessSamplerRef = uint64_t;
 using BindlessBufferRef = uint64_t;
 #endif
 
 // Tier-2 argument buffer.
-// Members follow SlotType order.
+// Members follow SlotType order, then the sampler of each read sampling state.
 // The table uses device address space because it exceeds constant-space limits and contains device addresses.
 // Image-writing shaders instantiate the same layout with a writable image type.
 template<typename ImageT> struct BindlessSetT {
     GpuArray<ImageT, SlotCapacity(SlotType::Image)> Image;
+    GpuArray<BindlessTexture, SlotCapacity(SlotType::Texture)> Texture;
     GpuArray<BindlessSampler2D, SlotCapacity(SlotType::Sampler)> Sampler;
     GpuArray<BindlessSamplerCube, SlotCapacity(SlotType::CubeSampler)> CubeSampler;
     GpuArray<BindlessBufferRef, SlotCapacity(SlotType::Buffer)> Buffer;
+    GpuArray<BindlessSamplerRef, SamplerStates> Samplers;
 };
 
 #ifdef __METAL_VERSION__
@@ -70,4 +82,4 @@ using BindlessSetImageWrite = BindlessSetT<texture2d<float, access::write>>;
 using BindlessSet = BindlessSetT<uint64_t>;
 #endif
 // Each language sizes the table from its own entry types, so the two layouts agree.
-static_assert(sizeof(BindlessSet) == 8u * (SlotCapacity(SlotType::Image) + SlotCapacity(SlotType::Buffer)) + 16u * (SlotCapacity(SlotType::Sampler) + SlotCapacity(SlotType::CubeSampler)), "BindlessSet size");
+static_assert(sizeof(BindlessSet) == 8u * (SlotCapacity(SlotType::Image) + SlotCapacity(SlotType::Buffer) + SamplerStates) + 16u * (SlotCapacity(SlotType::Texture) + SlotCapacity(SlotType::Sampler) + SlotCapacity(SlotType::CubeSampler)), "BindlessSet size");

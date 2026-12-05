@@ -1,11 +1,14 @@
 #pragma once
 
-#include "Image.h"
-#include "ImageBasedLight.h"
 #include "gltf/GltfSchema.h"
-#include "metal/Slots.h"
+#include "gpu/TextureInfo.h"
+#include "state/Entity.h"
 
+#include <array>
 #include <map>
+#include <optional>
+#include <string>
+#include <vector>
 
 // Source-form glTF data retained for round-trip serialization.
 
@@ -34,20 +37,6 @@ enum MaterialTextureSlot : uint8_t {
 };
 
 namespace gltf {
-enum class Filter : uint16_t {
-    Nearest,
-    Linear,
-    NearestMipMapNearest,
-    LinearMipMapNearest,
-    NearestMipMapLinear,
-    LinearMipMapLinear,
-};
-enum class Wrap : uint16_t {
-    ClampToEdge,
-    MirroredRepeat,
-    Repeat,
-};
-
 // TexCoord contains the extension override or base value.
 struct TextureTransformMeta {
     bool SourceHadExtension{};
@@ -58,6 +47,7 @@ struct TextureTransformMeta {
 // Source data of an imported material that its record in the material buffer does not hold, on the material entity.
 struct MaterialSourceMeta {
     std::array<TextureTransformMeta, 5> BaseSlotMeta{}; // BaseColor..Emissive
+    // The index into SourceAssets::Textures of the texture each slot read when its document was loaded.
     std::array<uint32_t, MTS_Count> TextureSlots = [] { std::array<uint32_t, MTS_Count> a; a.fill(InvalidSlot); return a; }();
     bool NameWasEmpty{};
     bool ImplicitDefault{}; // glTF's material for primitives without a material reference.
@@ -78,37 +68,59 @@ struct MaterialSourceMeta {
     uint16_t ExtensionPresence{};
 };
 
-struct Texture {
-    std::optional<uint32_t> SamplerIndex; // Index into `SourceAssets::Samplers`
-    std::optional<uint32_t> ImageIndex, WebpImageIndex, BasisuImageIndex, DdsImageIndex; // Indexes into `SourceAssets::Images` in resolution order.
+// How a glTF document stored an image node: its bytes in a data URI rather than a buffer view, for a file a declared MIME type, and its extras.
+// An image node without one stores its bytes in a buffer view or a file without a declared MIME type, and has no extras.
+struct ImageSourceMeta {
+    bool DataUri{};
+    bool DeclaredMimeType{};
+    std::string Extras{}; // Minified JSON.
+};
+enum class SamplerFilter : uint8_t {
+    Nearest,
+    Linear,
+    NearestMipMapNearest,
+    LinearMipMapNearest,
+    NearestMipMapLinear,
+    LinearMipMapLinear,
+};
+// A glTF sampler as its document wrote it.
+struct SourceSampler {
+    std::optional<SamplerFilter> MagFilter, MinFilter;
+    TextureWrap WrapS, WrapT;
     std::string Name;
 };
-
-// Returns the first available image for a texture.
-inline std::optional<uint32_t> ResolveImageIndex(const Texture &t) {
-    if (t.ImageIndex) return t.ImageIndex;
-    if (t.WebpImageIndex) return t.WebpImageIndex;
-    if (t.BasisuImageIndex) return t.BasisuImageIndex;
-    return t.DdsImageIndex;
+// A glTF texture: its sampler, by index into SourceAssets::Samplers, and its image nodes, one per encoding its document holds, in order of preference.
+struct SourceTexture {
+    std::optional<uint32_t> Sampler;
+    std::vector<state::Entity> Images;
+    std::string Name;
+};
+// The sampling of a read of a texture with the sampler, or of a texture without one, which glTF filters linearly across mip levels and repeats.
+constexpr TextureSampling SamplingOf(const SourceSampler *sampler, bool srgb) {
+    if (!sampler) return {.Srgb = srgb};
+    const auto min = sampler->MinFilter.value_or(SamplerFilter::LinearMipMapLinear);
+    const bool linear_min = min == SamplerFilter::Linear || min == SamplerFilter::LinearMipMapNearest || min == SamplerFilter::LinearMipMapLinear;
+    const auto mip = min == SamplerFilter::Nearest || min == SamplerFilter::Linear              ? MipFilter::None :
+        min == SamplerFilter::NearestMipMapNearest || min == SamplerFilter::LinearMipMapNearest ? MipFilter::Nearest :
+                                                                                                  MipFilter::Linear;
+    return {
+        .WrapS = sampler->WrapS,
+        .WrapT = sampler->WrapT,
+        .MagFilter = sampler->MagFilter == SamplerFilter::Nearest ? TextureFilter::Nearest : TextureFilter::Linear,
+        .MinFilter = linear_min ? TextureFilter::Linear : TextureFilter::Nearest,
+        .Mip = mip,
+        .Srgb = srgb,
+    };
 }
 
-struct Sampler {
-    std::optional<Filter> MagFilter, MinFilter;
-    Wrap WrapS, WrapT;
-    std::string Name;
-};
-
 // Source-form scene data retained on the document entity.
+// Samplers and Textures hold the glTF samplers and textures of the last loaded document, which an export writes again where a read still equals its texture.
 struct SourceAssets {
     std::string Copyright, Generator, MinVersion;
     std::string AssetExtras, AssetExtensions; // Minified JSON.
     std::vector<std::string> ExtensionsRequired;
     std::map<uint64_t, std::string> ExtrasByEntity; // Ordered for deterministic snapshots.
-    std::vector<Texture> Textures;
-    std::vector<Image> Images;
-    std::vector<Sampler> Samplers;
-    std::vector<ImageBasedLight> ImageBasedLights; // The source EXT_lights_image_based lights, which a scene's ImageLight refers to by index.
+    std::vector<SourceSampler> Samplers;
+    std::vector<SourceTexture> Textures;
 };
 } // namespace gltf
-
-// Canonical source assets required for re-export and texture or IBL restoration.

@@ -124,6 +124,15 @@ __attribute__((noinline)) float3 ShadeCoverageLayer(const thread Scene &scene, c
     }
     return color;
 }
+// A blended surface's alpha: the alpha its pattern computed at `pattern_word`, or else the material's.
+inline float RayBlendAlpha(const thread Scene &scene, const thread DecodedSurface &surface, device const PBRMaterial &m, uint pattern_word) {
+    if (EnablePatterns && pattern_word != 0u) {
+        PbrContext ctx{scene, surface.V};
+        ctx.PatternWord = pattern_word;
+        if (ctx.Computes(PbrInput::Alpha)) return ctx.Computed(PbrInput::Alpha) * surface.V.VertexColor.a;
+    }
+    return RaySurfaceAlpha(scene, surface, m);
+}
 // Secondary lighting uses native shading at the Metal geometry hit.
 // The first surface reads the inputs its pattern computed from `pattern_word`, and the surfaces behind it read their data inputs.
 inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene &rt, DecodedSurface surface, float3 direction, float footprint, const thread RayMediumState *initial_media, float initial_distance, thread float *camera_hole = nullptr, uint pattern_word = 0u) {
@@ -137,7 +146,7 @@ inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene 
             break;
         }
         device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[surface.V.MaterialIndex];
-        const float coverage = EnableAlphaBlend && m.AlphaMode == MaterialAlphaMode::Blend ? clamp(RaySurfaceAlpha(scene, surface, m), 0.0f, 1.0f) : 1.0f;
+        const float coverage = EnableAlphaBlend && m.AlphaMode == MaterialAlphaMode::Blend ? clamp(RayBlendAlpha(scene, surface, m, depth == 0u ? pattern_word : 0u), 0.0f, 1.0f) : 1.0f;
         const float3 color = ShadeCoverageLayer(scene, rt, surface, direction, footprint, coverage, camera_hole == nullptr, depth == 0u ? pattern_word : 0u);
         result += throughput * coverage * color;
         if (coverage >= 1.0f) break;

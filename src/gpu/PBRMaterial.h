@@ -12,17 +12,19 @@
 
 struct PBRMaterial {
     vec4 BaseColorFactor DEFAULT(1);
-    TextureInfo BaseColorTexture DEFAULT();
+    TextureInfo BaseColorTexture DEFAULT(.Sampling = DefaultColorSampling);
+    TextureChannel OpacityTexture DEFAULT(.Channel = ColorChannel::Alpha);
     float MetallicFactor DEFAULT(1);
     float RoughnessFactor DEFAULT(1);
-    TextureInfo MetallicRoughnessTexture DEFAULT();
+    TextureChannel MetallicTexture DEFAULT(.Channel = ColorChannel::Blue);
+    TextureChannel RoughnessTexture DEFAULT(.Channel = ColorChannel::Green);
     float NormalScale DEFAULT(1);
     TextureInfo NormalTexture DEFAULT();
     float OcclusionStrength DEFAULT(1);
-    TextureInfo OcclusionTexture DEFAULT();
+    TextureChannel OcclusionTexture DEFAULT();
     vec3 EmissiveFactor DEFAULT(0);
     float EmissiveStrength DEFAULT(1);
-    TextureInfo EmissiveTexture DEFAULT();
+    TextureInfo EmissiveTexture DEFAULT(.Sampling = DefaultColorSampling);
     MaterialAlphaMode AlphaMode DEFAULT(MaterialAlphaMode::Opaque);
     float AlphaCutoff DEFAULT(0.5);
     uint32_t DoubleSided DEFAULT();
@@ -40,15 +42,17 @@ struct PBRMaterial {
 };
 #ifndef __METAL_VERSION__
 template<> inline constexpr field::SpecTable<PBRMaterial> Specs<PBRMaterial>{
-    {&PBRMaterial::BaseColorFactor, {.Widget = FieldWidget::Color, .Label = "Base color", .Help = "Multiplier on the base color texture. Alpha is coverage."}},
+    {&PBRMaterial::BaseColorFactor, {.Widget = FieldWidget::Color, .Label = "Base color", .Help = "Multiplier on the base color texture. Alpha is coverage, multiplied by the opacity texture."}},
     {&PBRMaterial::BaseColorTexture, {.Help = "sRGB base color, multiplied by the base color factor"}},
-    {&PBRMaterial::MetallicFactor, {.Min = 0, .Max = 1, .Label = "Metallic", .Help = "Metalness, multiplied by the texture's blue channel"}},
-    {&PBRMaterial::RoughnessFactor, {.Min = 0, .Max = 1, .Label = "Roughness", .Help = "Roughness, multiplied by the texture's green channel"}},
-    {&PBRMaterial::MetallicRoughnessTexture, {.Help = "Roughness in the green channel and metalness in the blue channel"}},
+    {&PBRMaterial::OpacityTexture, {.Help = "Coverage, multiplied by the base color factor's alpha"}},
+    {&PBRMaterial::MetallicFactor, {.Min = 0, .Max = 1, .Label = "Metallic", .Help = "Metalness, multiplied by the metallic texture"}},
+    {&PBRMaterial::RoughnessFactor, {.Min = 0, .Max = 1, .Label = "Roughness", .Help = "Roughness, multiplied by the roughness texture"}},
+    {&PBRMaterial::MetallicTexture, {.Help = "Metalness"}},
+    {&PBRMaterial::RoughnessTexture, {.Help = "Roughness"}},
     {&PBRMaterial::NormalScale, {.Min = -2, .Max = 2, .Help = "Multiplier on the sampled normal's X and Y"}},
     {&PBRMaterial::NormalTexture, {.Help = "Tangent-space normal map"}},
     {&PBRMaterial::OcclusionStrength, {.Min = 0, .Max = 1, .Help = "Ambient occlusion amount"}},
-    {&PBRMaterial::OcclusionTexture, {.Help = "Ambient occlusion in the red channel"}},
+    {&PBRMaterial::OcclusionTexture, {.Help = "Ambient occlusion"}},
     {&PBRMaterial::EmissiveFactor, {.Widget = FieldWidget::Color, .Label = "Emissive", .Help = "Multiplier on the emissive texture"}},
     {&PBRMaterial::EmissiveStrength, {.Min = 0, .Speed = 0.01f, .Widget = FieldWidget::Drag, .Help = "Multiplier on the emitted light"}},
     {&PBRMaterial::EmissiveTexture, {.Help = "sRGB emitted color, multiplied by the emissive factor"}},

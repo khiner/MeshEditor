@@ -14,6 +14,10 @@ constant bool UvSetsConstant [[function_constant(uint(PbrFeature::UvSets))]];
 constant uint ShadedUvSets = !is_function_constant_defined(TexturesConstant) ? 4u : !TexturesConstant ? 0u :
     UvSetsConstant                                                                                    ? 4u :
                                                                                                         1u;
+constant bool TextureChannelsConstant [[function_constant(uint(PbrFeature::TextureChannels))]];
+// Whether a shaded surface reads each scalar texture's own channel and the metallic and opacity textures, by the TextureChannels feature, and true in a pipeline that sets no features.
+// Otherwise it reads glTF's packing: metallic beside roughness, opacity in the base color texture, and each scalar in glTF's channel.
+constant bool ReadsChannels = !is_function_constant_defined(TextureChannelsConstant) || TextureChannelsConstant;
 
 // Entry 0 of the intersection functions is `RayHitAccepted`.
 using RayIntersections = intersection_function_table<triangle_data, instancing>;
@@ -113,11 +117,15 @@ inline float2 RayUv(const thread MeshVaryings &v, uint set) {
 inline float4 RaySurfaceTexel(const thread Scene &scene, const thread DecodedSurface &surface, TextureInfo tex) {
     if (ShadedUvSets == 0u) return float4(1.0f);
     const float2 uv = ApplyUvTransform(RayUv(surface.V, tex.TexCoord), float2(tex.UvOffset), float2(tex.UvScale), tex.UvRotation);
-    return scene.SampleTexLod(tex.Slot, uv, 0.0f);
+    return scene.SampleImageLod(tex, uv, 0.0f);
+}
+// The value in the texture's channel, or in glTF's channel `packed` without the TextureChannels feature.
+inline float RaySurfaceChannel(const thread Scene &scene, const thread DecodedSurface &surface, TextureChannel tex, ColorChannel packed) {
+    return RaySurfaceTexel(scene, surface, tex.Texture)[uint(ReadsChannels ? tex.Channel : packed)];
 }
 inline float RaySurfaceAlpha(const thread Scene &scene, const thread DecodedSurface &surface, device const PBRMaterial &material) {
     float alpha = material.BaseColorFactor.a * surface.V.VertexColor.a;
-    if (material.BaseColorTexture.Slot != InvalidSlot) alpha *= RaySurfaceTexel(scene, surface, material.BaseColorTexture).a;
+    if (material.OpacityTexture.Texture.Slot != InvalidSlot) alpha *= RaySurfaceChannel(scene, surface, material.OpacityTexture, ColorChannel::Alpha);
     return alpha;
 }
 // Offset by representable coordinates rather than a fixed scene-unit bias (Ray Tracing Gems, chapter 6).
@@ -300,8 +308,8 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
         // An untextured shadow boundary needs coverage, tint and the geometric normal.
         // Skip shading normals, tangents and UV derivatives on this path.
         DecodedSurface surface{};
-        if (draw.CornerColor.Slot == InvalidSlot && material.BaseColorTexture.Slot == InvalidSlot &&
-            (!glass || (material.MetallicRoughnessTexture.Slot == InvalidSlot && material.Transmission.Texture.Slot == InvalidSlot))) {
+        if (draw.CornerColor.Slot == InvalidSlot && material.BaseColorTexture.Slot == InvalidSlot && (!ReadsChannels || material.OpacityTexture.Texture.Slot == InvalidSlot) &&
+            (!glass || (material.MetallicTexture.Texture.Slot == InvalidSlot && material.Transmission.Texture.Texture.Slot == InvalidSlot))) {
             surface.V.MaterialIndex = material_index;
             surface.V.VertexColor = float4(1.0f);
             surface.ObjectId = triangle.ObjectId;
@@ -327,9 +335,9 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
             float metallic = material.MetallicFactor;
             float transmission = material.Transmission.Factor;
             float3 tint = material.BaseColorFactor.rgb * surface.V.VertexColor.rgb;
-            if (material.MetallicRoughnessTexture.Slot != InvalidSlot) metallic *= RaySurfaceTexel(scene, surface, material.MetallicRoughnessTexture).b;
+            if (material.MetallicTexture.Texture.Slot != InvalidSlot) metallic *= RaySurfaceChannel(scene, surface, material.MetallicTexture, ColorChannel::Blue);
             transmission *= 1.0f - saturate(metallic);
-            if (material.Transmission.Texture.Slot != InvalidSlot) transmission *= RaySurfaceTexel(scene, surface, material.Transmission.Texture).r;
+            if (material.Transmission.Texture.Texture.Slot != InvalidSlot) transmission *= RaySurfaceChannel(scene, surface, material.Transmission.Texture, ColorChannel::Red);
             if (material.BaseColorTexture.Slot != InvalidSlot) tint *= RaySurfaceTexel(scene, surface, material.BaseColorTexture).rgb;
             // Both sides use the exterior incidence angle: the straight-ray approximation does not model internal focusing or TIR.
             const float f = RayDielectricFresnel(abs(dot(surface.GeometricNormal, direction)), 1.0f / material.Ior);

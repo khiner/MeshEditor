@@ -7,6 +7,7 @@
 #include "graph/Graph.h"
 #include "materialx/Library.h"
 #include "project/Assets.h"
+#include "render/Image.h"
 #include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
 #include "render/Textures.h"
@@ -217,6 +218,54 @@ void SceneImageLights(Fixture &f, std::string_view fixture, std::array<std::stri
         expect(SceneWorld(r.Resources.get<const EnvironmentStore>(), r.try_get<const ImageLight>(scene)).Name == worlds[index]) << fixture << "scene" << index;
     }
     expect(images[0] != images[1]) << fixture;
+}
+
+// Each format of one picture uploads its size and texels, and an equirectangular OpenEXR image lights its scene as the scene's image light.
+void ImageFormats(Fixture &f) {
+    auto &r = f.R;
+    const auto dir = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/ImageFormats";
+    // A material's normal map reads each image, which uploads it.
+    f.Do(action::object::AddMaterial{});
+    const auto material = FindActiveNode(r);
+    // The uploaded texture's size and each texel component as a fraction of its range.
+    const auto uploaded = [&](state::Entity image) {
+        f.Do(action::object::UpdateMaterial<uint32_t>{material, uint16_t(offsetof(PBRMaterial, NormalTexture) + offsetof(TextureInfo, Slot)), r.get<const Image>(image).Slot});
+        auto *texture = TextureOf(r.Resources.get<const TextureStore>(), {image});
+        const mtl::Extent2D extent{uint32_t(texture->width()), uint32_t(texture->height())};
+        const auto region = MTL::Region::Make2D(0, 0, extent.Width, extent.Height);
+        std::vector<float> values(size_t(extent.Width) * extent.Height * 4);
+        if (texture->pixelFormat() == MTL::PixelFormatRGBA16Float) {
+            std::vector<_Float16> halves(values.size());
+            texture->getBytes(halves.data(), extent.Width * 4 * sizeof(_Float16), region, 0);
+            std::ranges::copy(halves, values.begin());
+        } else {
+            std::vector<uint8_t> bytes(values.size());
+            texture->getBytes(bytes.data(), extent.Width * 4, region, 0);
+            std::ranges::transform(bytes, values.begin(), [](uint8_t b) { return b / 255.f; });
+        }
+        return std::pair{extent, std::move(values)};
+    };
+    std::optional<std::pair<mtl::Extent2D, std::vector<float>>> png;
+    for (const auto *file : {"Picture.png", "Picture.exr", "Picture.avif"}) {
+        f.Do(action::object::AddImage{dir / file});
+        const auto [extent, texels] = uploaded(FindActiveNode(r));
+        if (!png) png.emplace(extent, texels);
+        expect(extent == png->first) << file;
+        expect(texels.size() == png->second.size() && std::ranges::equal(texels, png->second, [](float a, float b) { return std::abs(a - b) <= .5f / 255; })) << file;
+    }
+
+    f.Add(action::object::AddMeshPrimitive{primitive::UVSphere{}, std::make_unique<MeshObjectCreateInfo>()});
+    const auto viewport = FirstViewport(r);
+    f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Rendered});
+    f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
+    const auto scene = FrameScene(r);
+    const auto unlit = f.Image();
+    const auto bytes = File::Read(dir / "Equirectangular.exr");
+    expect(bytes.has_value());
+    r.emplace<ImageLight>(scene, ImageLight{.Source = EquirectangularImageLight{AddImage(r, *bytes, MimeType::EXR, "Equirectangular")}});
+    f.Commit("Light with an equirectangular image");
+    expect(SceneWorld(r.Resources.get<const EnvironmentStore>(), r.try_get<const ImageLight>(scene)).Name == "Equirectangular");
+    expect(f.Image() != unlit);
 }
 
 // Drawing and object/face picking agree on visibility across viewport and material culling policies.
@@ -484,6 +533,7 @@ void TestProject() {
         Scenario(f, other, "image light on another scene", [](Fixture &f) { SceneImageLights(f, "ImageLightOtherScene", {"EmptySceneWorld", "Warm"}); });
         Scenario(f, other, "image light on the default scene", [](Fixture &f) { SceneImageLights(f, "ImageLightDefaultScene", {"Warm", "EmptySceneWorld"}); });
         Scenario(f, other, "image light per scene", [](Fixture &f) { SceneImageLights(f, "ImageLightPerScene", {"Warm", "Cool"}); });
+        Scenario(f, other, "image formats", ImageFormats);
         TestRayTracing(f);
     }
     Scenario(f, other, "object hierarchy", ObjectHierarchy);

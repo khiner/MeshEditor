@@ -90,9 +90,12 @@ struct InterfaceInput {
 };
 using Source = std::variant<Value, NodeOutput, InterfaceInput>;
 
+// The color space of an image encoded with the sRGB transfer function and Rec. 709 primaries.
+inline constexpr std::string_view SrgbTexture = "srgb_texture";
 struct GraphInput {
     uint32_t Input; // Input index in the node's declaration
     mx::Source Source;
+    std::string ColorSpace{}; // The color space a filename input's image decodes from, or empty for the working space
     bool operator==(const GraphInput &) const = default;
 };
 struct GraphNode {

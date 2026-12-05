@@ -3,6 +3,12 @@
 #include "Field.h"
 #include "gpu/LightType.h"
 #include "render/RenderSchema.h"
+#include "state/Entity.h"
+
+#include <array>
+#include <optional>
+#include <variant>
+#include <vector>
 
 // Punctual intensities use glTF units; area lights use luminous flux in lumens.
 // Range 0 is infinite, and cone angles are radians.
@@ -26,12 +32,30 @@ template<> inline constexpr field::SpecTable<SceneLight> Specs<SceneLight>{
     {&SceneLight::Type, {.Help = "Directional lights shine from infinitely far away, point lights in all directions, and spot lights in a cone; rectangles and ellipses emit from a finite surface"}},
 };
 
-// A scene's EXT_lights_image_based light, on the scene entity.
+// Prefiltered cubemaps: the specular faces of each mip level, and the irradiance as spherical harmonics or else the last specular level.
+struct PrefilteredImageLight {
+    std::vector<std::array<state::Entity, 6>> SpecularImagesByMip; // Image nodes, mip-major, with faces +X, -X, +Y, -Y, +Z, -Z.
+    std::optional<std::array<vec3, 9>> IrradianceCoefficients; // L00, L1-1, L10, L11, L2-2, L2-1, L20, L21, L22.
+    uint32_t SpecularImageSize{0}; // Pixel dimension of the highest-resolution specular mip (0 = unspecified).
+    std::string Name;
+
+    bool operator==(const PrefilteredImageLight &) const = default;
+};
+// An equirectangular image node.
+struct EquirectangularImageLight {
+    state::Entity ImageEntity;
+
+    bool operator==(const EquirectangularImageLight &) const = default;
+};
+// The environment of an image light: prefiltered cubemaps, an equirectangular image, or one linear color in every direction.
+using ImageLightSource = std::variant<PrefilteredImageLight, EquirectangularImageLight, vec3>;
+
+// A scene's image-based light, on the scene entity.
 // Rotation turns the environment and Intensity scales it.
 struct ImageLight {
     quat Rotation{1, 0, 0, 0};
     float Intensity{1.f};
-    uint32_t Source{}; // The light's images, by index among the source assets' image-based lights.
+    ImageLightSource Source;
 
     bool operator==(const ImageLight &) const = default;
 };

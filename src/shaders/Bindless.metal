@@ -4,19 +4,19 @@
 #include "gpu/BindlessBindings.h"
 #include "gpu/BoneDeformVertex.h"
 #include "gpu/BoundsEntry.h"
-#include "gpu/NormalSector.h"
-#include "gpu/PoseAttributeNode.h"
 #include "gpu/DrawData.h"
 #include "gpu/Hash.h"
 #include "gpu/InstanceRecord.h"
-#include "gpu/MeshRecord.h"
+#include "gpu/LightRecord.h"
 #include "gpu/MeshElementBlock.h"
 #include "gpu/MeshElementSet.h"
+#include "gpu/MeshRecord.h"
 #include "gpu/MeshletInstanceFlag.h"
-#include "gpu/LightRecord.h"
 #include "gpu/MorphTargetVertex.h"
 #include "gpu/NamedAttributeRef.h"
+#include "gpu/NormalSector.h"
 #include "gpu/PBRMaterial.h"
+#include "gpu/PoseAttributeNode.h"
 #include "gpu/SceneViewUBO.h"
 #include "gpu/Vertex.h"
 #include "gpu/ViewportTheme.h"
@@ -122,7 +122,6 @@ template<typename T> inline ElementValues<T> WriteElements(device const Bindless
     return {BindlessBufferMutable(T, b, values_slot), BindlessBuffer(uint, b, table.Slot) + table.Offset};
 }
 
-
 // The value index of a morph target's delta at a vertex handle, where each vertex block's targets are consecutive blocks of the record's range.
 inline uint MorphTargetIndex(SlotOffset morph, uint handle, uint target, uint targets) {
     return morph.Offset + (handle / MeshElementBlockSize * targets + target) * MeshElementBlockSize + handle % MeshElementBlockSize;
@@ -150,11 +149,11 @@ inline void WriteNamedAttribute(device const BindlessSet &b, NamedAttributeRef a
 // The index of the posed value at arena address `record` in the pose's two-level radix tree at `root`, or InvalidOffset when the pose has none.
 inline uint PoseAttributeIndex(device const BindlessSet &b, uint nodes_slot, uint root, uint record) {
     if (root == InvalidOffset) return InvalidOffset;
-    device const PoseAttributeNode *nodes = BindlessBuffer(PoseAttributeNode,b,nodes_slot);
+    device const PoseAttributeNode *nodes = BindlessBuffer(PoseAttributeNode, b, nodes_slot);
     const uint child = nodes[root].Children[record >> (8u + PoseAttributeRadixBits)];
     if (!child) return InvalidOffset;
-    const uint value = nodes[child-1u].Children[(record >> 8u)&PoseAttributeRadixMask];
-    return value ? (value-1u)*256u+(record&255u) : InvalidOffset;
+    const uint value = nodes[child - 1u].Children[(record >> 8u) & PoseAttributeRadixMask];
+    return value ? (value - 1u) * 256u + (record & 255u) : InvalidOffset;
 }
 
 // The sector root handle of a corner handle, or InvalidOffset for a corner without one or a record without sector roots.
@@ -281,10 +280,13 @@ struct SceneT {
     device const packed_float3 *PosedMorphNormalDeltas(uint slot) const { return BindlessBuffer(packed_float3, B, slot); }
 
     float4 SampleTex(uint slot, float2 uv) const { return B.Sampler[slot].Texture.sample(B.Sampler[slot].Sampler, uv); }
-    float4 SampleTexGrad(uint slot, float2 uv, float2 dx, float2 dy) const {
-        return B.Sampler[slot].Texture.sample(B.Sampler[slot].Sampler, uv, gradient2d(dx, dy));
-    }
     float4 SampleTexLod(uint slot, float2 uv, float lod) const { return B.Sampler[slot].Texture.sample(B.Sampler[slot].Sampler, uv, level(lod)); }
+    // A material's read of an image: the image's view in the read's decoding, sampled with the sampler of the read's sampling state.
+    texture2d<float> ImageView(TextureInfo tex) const { return B.Texture[tex.Slot].Views[(uint(tex.Sampling) & SamplingSrgb) != 0u ? 1 : 0]; }
+    sampler ImageSampler(TextureInfo tex) const { return B.Samplers[uint(tex.Sampling) & 0xffu]; }
+    float4 SampleImage(TextureInfo tex, float2 uv) const { return ImageView(tex).sample(ImageSampler(tex), uv); }
+    float4 SampleImageGrad(TextureInfo tex, float2 uv, float2 dx, float2 dy) const { return ImageView(tex).sample(ImageSampler(tex), uv, gradient2d(dx, dy)); }
+    float4 SampleImageLod(TextureInfo tex, float2 uv, float lod) const { return ImageView(tex).sample(ImageSampler(tex), uv, level(lod)); }
     float4 FetchTex(uint slot, int2 px, uint lod) const { return B.Sampler[slot].Texture.read(uint2(px), lod); }
     uint2 TexSize(uint slot, uint lod) const { return uint2(B.Sampler[slot].Texture.get_width(lod), B.Sampler[slot].Texture.get_height(lod)); }
     float4 SampleCube(uint slot, float3 dir) const { return B.CubeSampler[slot].Texture.sample(B.CubeSampler[slot].Sampler, dir); }
@@ -304,7 +306,7 @@ struct SceneT {
     float3 LocalPositionAt(DrawData draw, uint address) const {
         const uint posed = PoseAttributeIndex(B, View.PosedPositionNodesSlot, draw.PositionNamespace, address);
         return posed != InvalidOffset ? float3(BindlessBuffer(packed_float3, B, View.PosedPositionSlot)[posed]) :
-            float3(Vertices(draw.VertexSlot)[address].Position);
+                                        float3(Vertices(draw.VertexSlot)[address].Position);
     }
     float3 GetLocalPosition(DrawData draw, uint v) const { return LocalPositionAt(draw, VertexAddress(draw, v)); }
 
@@ -312,14 +314,14 @@ struct SceneT {
         const uint address = VertexAddress(draw, v);
         const uint posed = PoseAttributeIndex(B, View.PosedVertexNormalNodesSlot, draw.VertexNormalNamespace, address);
         return posed != InvalidOffset ? float3(BindlessBuffer(packed_float3, B, View.PosedVertexNormalSlot)[posed]) :
-            float3(BindlessBuffer(packed_float3, B, View.BaseVertexNormalSlot)[address]);
+                                        float3(BindlessBuffer(packed_float3, B, View.BaseVertexNormalSlot)[address]);
     }
 
     float3 GetFaceNormal(DrawData draw, uint face) const {
         const uint address = FaceAddress(draw, face);
         const uint posed = PoseAttributeIndex(B, View.PosedFaceNormalNodesSlot, draw.FaceNormalNamespace, address);
         return posed != InvalidOffset ? float3(BindlessBuffer(packed_float3, B, View.PosedFaceNormalSlot)[posed]) :
-            float3(BindlessBuffer(packed_float3, B, View.BaseFaceNormalSlot)[address]);
+                                        float3(BindlessBuffer(packed_float3, B, View.BaseFaceNormalSlot)[address]);
     }
 
     // A pick id is an element's arena address plus one, unique across records, and zero means no hit.

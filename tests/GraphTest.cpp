@@ -2805,7 +2805,7 @@ const std::array<ImageRow, 13> ImageRows{{
     {"TextureBox", ImageProperty::Blur, [](GraphFixture &f) {
          f.Do(action::io::LoadGltf{BoxTextured});
          const auto blur = f.Append(SortedEntities(f.R.view<const GeometryGraph>()).front(), "blur", {Literal("size", .02f)});
-         f.Do(OpInputOf(blur, "in", SortedEntities(f.R.view<const MaterializedTexture>()).front()));
+         f.Do(OpInputOf(blur, "in", ImageRead{SortedEntities(f.R.view<const Image>()).front(), true}));
          return blur; }, .02f},
     {"LinearNormal", ImageProperty::Derivative, [](GraphFixture &f) { const auto uv = UvComponents(f).first; return HeightNormal(f, f.Append(GraphOf(f.R, uv), "dotproduct", {From("in1", uv), Literal("in2", vec2{.8f, -.5f})}), 4.f); }, 4.f},
     {"SquareNormal", ImageProperty::Derivative, [](GraphFixture &f) {
@@ -2825,14 +2825,23 @@ const std::array<ImageRow, 13> ImageRows{{
          const auto mesh = GraphOf(f.R, step);
          return HeightNormal(f, f.Append(mesh, "image", {From("file", BakeOf(f, Blur(f, step, .25f, "box"))), Literal("default", 0.f), Text("uaddressmode", "clamp"), Text("vaddressmode", "clamp")}), 4.f); }, 4.f},
 }};
-// The sRGB-encoded bytes of the document texture, decoded to linear floats.
-std::vector<float> DecodedTexture(GraphFixture &f, state::Entity texture) {
-    const auto &picture = *std::ranges::find(f.R.Resources.get<const TextureStore>().Textures, f.R.get<const MaterializedTexture>(texture).SamplerSlot, &TextureEntry::SamplerSlot);
-    return ReadbackTextureRgba8(f.R.Resources.get<const mtl::Context>(), picture).value() | std::views::transform([](std::byte b) {
+// The sRGB-encoded bytes of the image a read decodes from sRGB, decoded to linear floats.
+std::vector<float> DecodedTexture(GraphFixture &f, const ImageRead &read) {
+    const auto &picture = std::ranges::find(f.R.Resources.get<const TextureStore>().Textures, read.ImageEntity, &TextureEntry::ImageEntity)->Texture;
+    return ReadbackImageRgba8(f.R.Resources.get<const mtl::Context>(), picture, 0u, 0u, picture.Extent) | std::views::transform([](std::byte b) {
                const auto c = float(b) / 255.f;
                return c <= .04045f ? c / 12.92f : std::pow((c + .055f) / 1.055f, 2.4f);
            }) |
         std::ranges::to<std::vector>();
+}
+void DeleteImages(GraphFixture &f) {
+    const auto fixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures";
+    f.Do(action::io::LoadGltf{fixtures / "AudioSurface/AudioSurface.gltf"});
+    f.Do(action::io::LoadGltf{fixtures / "ImageLightShared/ImageLightShared.gltf"});
+    f.Do(action::io::LoadGltf{BoxTextured});
+    f.Do(action::object::AddImage{fixtures / "ImageFormats/Picture.png"});
+    const auto blur = f.Append(SortedEntities(f.R.view<const GeometryGraph>()).front(), "blur", {Literal("size", .02f)});
+    f.Do(OpInputOf(blur, "in", ImageRead{FindActiveNode(f.R), true}));
 }
 bool Near(std::span<const float> a, std::span<const float> b, float tolerance) {
     return a.size() == b.size() && std::ranges::equal(a, b, [&](float x, float y) { return std::abs(x - y) <= tolerance; });
@@ -2914,6 +2923,7 @@ void TestGraphs() {
     };
     for (const auto &row : ConvertedLinks) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { AutomaticEqualsExplicit(f, row); });
     Scenario(f, other, "StoredFields", StoredFields);
+    Scenario(f, other, "DeleteImages", DeleteImages);
     for (const auto &row : ImageRows) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { CheckImage(f, row); });
     for (const auto &row : TimedGraphs) Scenario(f, other, std::string{row.Name}, [&row](GraphFixture &f) { Timed(f, row); });
     Scenario(f, other, "TimeCollider", [](GraphFixture &f) { TimeCollider(f, TimeMoves); });

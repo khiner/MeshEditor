@@ -10,9 +10,9 @@
 #include "object/PendingSync.h"
 #include "physics/PhysicsTypes.h"
 #include "render/GpuBufferOps.h"
+#include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
-#include "render/Textures.h"
 
 namespace graph {
 namespace {
@@ -49,7 +49,7 @@ void ForEachReference(const state::Registry &r, state::Entity e, auto &&visit) {
         const auto &material = GetMaterials(r)[record->Index];
         const auto fields = [&](this const auto &self, const auto &value) -> void {
             using T = std::remove_cvref_t<decltype(value)>;
-            if constexpr (std::same_as<T, TextureInfo>) add(ReferenceKind::Texture, uint32_t(reinterpret_cast<const std::byte *>(&value.Slot) - reinterpret_cast<const std::byte *>(&material)));
+            if constexpr (std::same_as<T, TextureInfo>) add(ReferenceKind::Image, uint32_t(reinterpret_cast<const std::byte *>(&value.Slot) - reinterpret_cast<const std::byte *>(&material)));
             else if constexpr (field::Walkable<T>) field::ForEach(value, [&](const auto &member, auto) { self(member); });
         };
         fields(material);
@@ -103,7 +103,7 @@ decltype(auto) ReferenceTarget(ReferenceKind kind, auto &&visit) {
         case JointBody:
         case TriggerMember: return visit.template operator()<Transform>();
         case Material: return visit.template operator()<::Material>();
-        case Texture: return visit.template operator()<MaterializedTexture>();
+        case Image: return visit.template operator()<::Image>();
     }
     std::unreachable();
 }
@@ -149,10 +149,10 @@ state::Entity StoredValue(const state::Registry &r, SceneReference reference) {
         case JointDescription: return r.get<const PhysicsJoint>(e).JointDescriptionEntity;
         case TriggerFilter: return r.get<const TriggerNodes>(e).CollisionFilterEntity;
         case Material: return MaterialAt(r, MaterialSlots(r, DrawnGeometry(r, e))[index]);
-        case Texture: {
+        case Image: {
             uint32_t slot;
             std::memcpy(&slot, reinterpret_cast<const std::byte *>(&GetMaterials(r)[r.get<const ::Material>(e).Index]) + index, sizeof(slot));
-            return TextureAt(r, slot);
+            return ImageAt(r, slot);
         }
         case TriggerMember:
         case FilterSystem:
@@ -228,7 +228,7 @@ state::Entity ReferenceValue(const state::Registry &r, SceneReference reference)
 std::string ItemName(const state::Registry &r, state::Entity entity) {
     if (entity == state::Document) return "Document";
     if (const auto *material = r.try_get<const ::Material>(entity)) return material->Name.empty() ? "Material" : material->Name;
-    if (const auto *texture = r.try_get<const MaterializedTexture>(entity)) return texture->Params.Name.empty() ? "Texture" : texture->Params.Name;
+    if (const auto *image = r.try_get<const Image>(entity)) return image->Name.empty() ? "Image" : image->Name;
     // A geometry is named only as a collider's value, when no object draws it.
     if (r.all_of<GeometryGraph>(entity)) return "Separate mesh";
     if (const auto *m = r.try_get<const ::PhysicsMaterial>(entity)) return m->Name;
@@ -275,8 +275,8 @@ bool NodesSettled(const state::Registry &r) {
 
 std::string ReferenceLabel(const state::Registry &r, SceneReference reference) {
     using enum ReferenceKind;
-    if (reference.Kind == Texture) return TextureLabel(reference.Index);
-    constexpr std::array labels{"Parent", "Geometry", "Skin armature", "Constraint target", "Collider geometry", "Physics material", "Collision filter", "Joint body", "Joint description", "Trigger filter", "Trigger member", "Material slot", "Texture", "Subgraph", "Member system", "Collide system"};
+    if (reference.Kind == Image) return TextureLabel(reference.Index);
+    constexpr std::array labels{"Parent", "Geometry", "Skin armature", "Constraint target", "Collider geometry", "Physics material", "Collision filter", "Joint body", "Joint description", "Trigger filter", "Trigger member", "Material slot", "Image", "Subgraph", "Member system", "Collide system"};
     std::string label{labels[uint8_t(reference.Kind)]};
     if (reference.Kind == FilterCollideSystem && r.get<const ::CollisionFilter>(reference.Owner).Mode == CollideMode::Blocklist) label = "Blocked system";
     if (const auto *list = ReferenceList(r, reference)) {
@@ -385,8 +385,8 @@ void Apply(state::Registry &r, const AssignReference &a) {
             break;
         }
         case Material: object::Apply(r, object::SetMaterialAssignment{index, source, DrawnGeometry(r, e)}); break;
-        case Texture: {
-            const auto slot = source == state::Null ? InvalidSlot : r.get<const MaterializedTexture>(source).SamplerSlot;
+        case Image: {
+            const auto slot = source == state::Null ? InvalidSlot : r.get<const ::Image>(source).Slot;
             object::Apply(r, object::UpdateMaterial<uint32_t>{e, uint16_t(index), slot});
             break;
         }

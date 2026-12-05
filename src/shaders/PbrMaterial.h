@@ -114,16 +114,16 @@ struct PbrContext {
         return ApplyUvTransform(RayUv(In, tex.TexCoord), float2(tex.UvOffset), float2(tex.UvScale), tex.UvRotation);
     }
     // The index of the texture's coordinate set among the sets the surface point holds.
-    uint UvSet(TextureInfo tex) const { return ShadedUvSets > 1u ? min(tex.TexCoord, 3u) : 0u; }
+    uint UvSet(TextureInfo tex) const { return ShadedUvSets > 1u ? min(uint(tex.TexCoord), 3u) : 0u; }
     float4 SampleTexture(TextureInfo tex) const {
         // A variant without the Textures feature compiles no texture sampling.
         if (ShadedUvSets == 0u) return float4(1.0f);
         const float2 uv = GetUv(tex);
-        if (!ExplicitGradients) return S.SampleTex(tex.Slot, uv);
+        if (!ExplicitGradients) return S.SampleImage(tex, uv);
         const uint set = UvSet(tex);
         const float2 scale = float2(tex.UvScale);
         const float footprint = Secondary ? Footprint : 1.0f;
-        return S.SampleTexGrad(tex.Slot, uv, TransformUvGradient(UvDx[set] * footprint, scale, tex.UvRotation), TransformUvGradient(UvDy[set] * footprint, scale, tex.UvRotation));
+        return S.SampleImageGrad(tex, uv, TransformUvGradient(UvDx[set] * footprint, scale, tex.UvRotation), TransformUvGradient(UvDy[set] * footprint, scale, tex.UvRotation));
     }
 
     // Whether the surface point's pattern computes the input, and its computed value.
@@ -136,12 +136,28 @@ struct PbrContext {
         return float3(value[0], value[1], value[2]);
     }
 
+    // The value in the texture's channel, or in glTF's channel `packed` without the TextureChannels feature.
+    float SampleChannel(TextureChannel tex, ColorChannel packed) const { return SampleTexture(tex.Texture)[uint(ReadsChannels ? tex.Channel : packed)]; }
+    // The value in the texture's channel, read from `texel` when the texture takes the sample of `sampled` that `texel` holds.
+    float ChannelBeside(TextureChannel tex, TextureInfo sampled, bool holds, float4 texel) const {
+        const TextureInfo t = tex.Texture;
+        const bool same = holds && t.Slot == sampled.Slot && t.TexCoord == sampled.TexCoord && t.Sampling == sampled.Sampling && all(float2(t.UvOffset) == float2(sampled.UvOffset)) && all(float2(t.UvScale) == float2(sampled.UvScale)) && t.UvRotation == sampled.UvRotation;
+        return (same ? texel : SampleTexture(t))[uint(tex.Channel)];
+    }
+
     // Whether the surface point samples a texture that scales the input: the material holds one, and no pattern computes the input.
     bool Samples(TextureInfo tex, PbrInput input) const { return tex.Slot != InvalidSlot && !Computes(input); }
+    bool Samples(TextureChannel tex, PbrInput input) const { return Samples(tex.Texture, input); }
 
+    // Without the TextureChannels feature, metallic and roughness read the blue and green channels of one sample of the roughness texture.
     float2 MetallicRoughness(device const PBRMaterial &m) const {
         float2 values(m.MetallicFactor, m.RoughnessFactor);
-        if (Samples(m.MetallicRoughnessTexture, PbrInput::Metallic) || Samples(m.MetallicRoughnessTexture, PbrInput::Roughness)) values *= SampleTexture(m.MetallicRoughnessTexture).bg;
+        if (ReadsChannels) {
+            const bool roughness = Samples(m.RoughnessTexture, PbrInput::Roughness);
+            const float4 texel = roughness ? SampleTexture(m.RoughnessTexture.Texture) : float4(1.0f);
+            values.y *= texel[uint(m.RoughnessTexture.Channel)];
+            if (Samples(m.MetallicTexture, PbrInput::Metallic)) values.x *= ChannelBeside(m.MetallicTexture, m.RoughnessTexture.Texture, roughness, texel);
+        } else if (Samples(m.RoughnessTexture, PbrInput::Metallic) || Samples(m.RoughnessTexture, PbrInput::Roughness)) values *= SampleTexture(m.RoughnessTexture.Texture).bg;
         if (Computes(PbrInput::Metallic)) values.x = Computed(PbrInput::Metallic);
         if (Computes(PbrInput::Roughness)) values.y = Computed(PbrInput::Roughness);
         return values;
@@ -150,7 +166,7 @@ struct PbrContext {
     float4 SpecularColorStrength(device const PBRMaterial &m) const {
         float4 specular(float3(m.Specular.ColorFactor), m.Specular.Factor);
         if (Samples(m.Specular.ColorTexture, PbrInput::SpecularColor)) specular.rgb *= SampleTexture(m.Specular.ColorTexture).rgb;
-        if (Samples(m.Specular.Texture, PbrInput::Specular)) specular.a *= SampleTexture(m.Specular.Texture).a;
+        if (Samples(m.Specular.Texture, PbrInput::Specular)) specular.a *= SampleChannel(m.Specular.Texture, ColorChannel::Alpha);
         if (Computes(PbrInput::SpecularColor)) specular.rgb = Computed3(PbrInput::SpecularColor);
         if (Computes(PbrInput::Specular)) specular.a = Computed(PbrInput::Specular);
         return specular;
@@ -158,13 +174,13 @@ struct PbrContext {
 
     float Transmission(device const PBRMaterial &m) const {
         float transmission = m.Transmission.Factor;
-        if (m.Transmission.Texture.Slot != InvalidSlot) transmission *= SampleTexture(m.Transmission.Texture).r;
+        if (m.Transmission.Texture.Texture.Slot != InvalidSlot) transmission *= SampleChannel(m.Transmission.Texture, ColorChannel::Red);
         return transmission;
     }
     // The volume's thickness in world space.
     float Thickness(device const PBRMaterial &m) const {
         float thickness = m.Volume.ThicknessFactor * In.WorldScale;
-        if (Samples(m.Volume.ThicknessTexture, PbrInput::Thickness)) thickness *= SampleTexture(m.Volume.ThicknessTexture).g;
+        if (Samples(m.Volume.ThicknessTexture, PbrInput::Thickness)) thickness *= SampleChannel(m.Volume.ThicknessTexture, ColorChannel::Green);
         if (Computes(PbrInput::Thickness)) thickness = Computed(PbrInput::Thickness) * In.WorldScale;
         return thickness;
     }
@@ -173,8 +189,8 @@ struct PbrContext {
             const float occlusion = Computed(PbrInput::Occlusion);
             return {occlusion, occlusion};
         }
-        if (m.OcclusionTexture.Slot == InvalidSlot) return {1.0f, 1.0f};
-        const float occlusion = SampleTexture(m.OcclusionTexture).r;
+        if (m.OcclusionTexture.Texture.Slot == InvalidSlot) return {1.0f, 1.0f};
+        const float occlusion = SampleChannel(m.OcclusionTexture, ColorChannel::Red);
         return {occlusion, 1.0f + m.OcclusionStrength * (occlusion - 1.0f)};
     }
 
@@ -330,8 +346,16 @@ __attribute__((always_inline)) inline bool ShadeUnlit(const thread Scene &scene,
         if (!ctx.Secondary && CullBackfaces(view, material.DoubleSided) && !IsFrontFacing(scene, world_normal, in.WorldPosition)) discard_fragment();
 
     base_color = float4(material.BaseColorFactor);
-    if (material.BaseColorTexture.Slot != InvalidSlot) base_color *= ctx.SampleTexture(material.BaseColorTexture);
+    if (!ReadsChannels) {
+        if (material.BaseColorTexture.Slot != InvalidSlot) base_color *= ctx.SampleTexture(material.BaseColorTexture);
+    } else {
+        const bool colored = material.BaseColorTexture.Slot != InvalidSlot;
+        const float4 texel = colored ? ctx.SampleTexture(material.BaseColorTexture) : float4(1.0f);
+        base_color.rgb *= texel.rgb;
+        if (material.AlphaMode != MaterialAlphaMode::Opaque && material.OpacityTexture.Texture.Slot != InvalidSlot) base_color.a *= ctx.ChannelBeside(material.OpacityTexture, material.BaseColorTexture, colored, texel);
+    }
     if (ctx.Computes(PbrInput::BaseColor)) base_color.rgb = ctx.Computed3(PbrInput::BaseColor);
+    if (ctx.Computes(PbrInput::Alpha)) base_color.a = ctx.Computed(PbrInput::Alpha);
     base_color *= in.VertexColor;
     if (material.AlphaMode == MaterialAlphaMode::Opaque) base_color.a = 1.0f;
 
@@ -382,7 +406,7 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
         cl.SheenColor = float3(material.Sheen.ColorFactor);
         if (ctx.Samples(material.Sheen.ColorTexture, PbrInput::SheenColor)) cl.SheenColor *= ctx.SampleTexture(material.Sheen.ColorTexture).rgb;
         cl.SheenRoughness = clamp(material.Sheen.RoughnessFactor, 0.0f, 1.0f);
-        if (ctx.Samples(material.Sheen.RoughnessTexture, PbrInput::SheenRoughness)) cl.SheenRoughness *= ctx.SampleTexture(material.Sheen.RoughnessTexture).a;
+        if (ctx.Samples(material.Sheen.RoughnessTexture, PbrInput::SheenRoughness)) cl.SheenRoughness *= ctx.SampleChannel(material.Sheen.RoughnessTexture, ColorChannel::Alpha);
         if (ctx.Computes(PbrInput::SheenColor)) cl.SheenColor = ctx.Computed3(PbrInput::SheenColor);
         if (ctx.Computes(PbrInput::SheenRoughness)) cl.SheenRoughness = clamp(ctx.Computed(PbrInput::SheenRoughness), 0.0f, 1.0f);
     }
@@ -403,7 +427,7 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
     cl.DiffuseTransmissionColor = float3(0.0f);
     if (EnableDiffuseTrans) {
         cl.DiffuseTransmission = material.DiffuseTransmission.Factor;
-        if (material.DiffuseTransmission.Texture.Slot != InvalidSlot) cl.DiffuseTransmission *= ctx.SampleTexture(material.DiffuseTransmission.Texture).a;
+        if (material.DiffuseTransmission.Texture.Texture.Slot != InvalidSlot) cl.DiffuseTransmission *= ctx.SampleChannel(material.DiffuseTransmission.Texture, ColorChannel::Alpha);
         cl.DiffuseTransmissionColor = float3(material.DiffuseTransmission.ColorFactor);
         if (material.DiffuseTransmission.ColorTexture.Slot != InvalidSlot) cl.DiffuseTransmissionColor *= ctx.SampleTexture(material.DiffuseTransmission.ColorTexture).rgb;
     }
@@ -417,9 +441,9 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
     cl.ClearcoatNdotV = 0.0f;
     if (EnableClearcoat) {
         cl.Clearcoat = material.Clearcoat.Factor;
-        if (ctx.Samples(material.Clearcoat.Texture, PbrInput::Clearcoat)) cl.Clearcoat *= ctx.SampleTexture(material.Clearcoat.Texture).r;
+        if (ctx.Samples(material.Clearcoat.Texture, PbrInput::Clearcoat)) cl.Clearcoat *= ctx.SampleChannel(material.Clearcoat.Texture, ColorChannel::Red);
         cl.ClearcoatRoughness = clamp(material.Clearcoat.RoughnessFactor, 0.0f, 1.0f);
-        if (ctx.Samples(material.Clearcoat.RoughnessTexture, PbrInput::ClearcoatRoughness)) cl.ClearcoatRoughness *= ctx.SampleTexture(material.Clearcoat.RoughnessTexture).g;
+        if (ctx.Samples(material.Clearcoat.RoughnessTexture, PbrInput::ClearcoatRoughness)) cl.ClearcoatRoughness *= ctx.SampleChannel(material.Clearcoat.RoughnessTexture, ColorChannel::Green);
         if (ctx.Computes(PbrInput::Clearcoat)) cl.Clearcoat = ctx.Computed(PbrInput::Clearcoat);
         if (ctx.Computes(PbrInput::ClearcoatRoughness)) cl.ClearcoatRoughness = ctx.Computed(PbrInput::ClearcoatRoughness);
         cl.ClearcoatRoughness = clamp(cl.ClearcoatRoughness, 0.0f, 1.0f);
@@ -466,14 +490,14 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
     float3 iridescence_fresnel_metallic = float3(0.0f);
     if (EnableIridescence) {
         cl.Iridescence = material.Iridescence.Factor;
-        if (ctx.Samples(material.Iridescence.Texture, PbrInput::Iridescence)) cl.Iridescence *= ctx.SampleTexture(material.Iridescence.Texture).r;
+        if (ctx.Samples(material.Iridescence.Texture, PbrInput::Iridescence)) cl.Iridescence *= ctx.SampleChannel(material.Iridescence.Texture, ColorChannel::Red);
         if (ctx.Computes(PbrInput::Iridescence)) cl.Iridescence = ctx.Computed(PbrInput::Iridescence);
         cl.Iridescence = clamp(cl.Iridescence, 0.0f, 1.0f);
         cl.IridescenceThickness = material.Iridescence.ThicknessMaximum;
         if (ctx.Computes(PbrInput::IridescenceThickness)) {
             cl.IridescenceThickness = ctx.Computed(PbrInput::IridescenceThickness);
-        } else if (material.Iridescence.ThicknessTexture.Slot != InvalidSlot) {
-            const float t = ctx.SampleTexture(material.Iridescence.ThicknessTexture).g;
+        } else if (material.Iridescence.ThicknessTexture.Texture.Slot != InvalidSlot) {
+            const float t = ctx.SampleChannel(material.Iridescence.ThicknessTexture, ColorChannel::Green);
             cl.IridescenceThickness = mix(material.Iridescence.ThicknessMinimum, material.Iridescence.ThicknessMaximum, t);
         }
         // Iridescence Fresnel evaluates once at NdotV to match the reference implementation.

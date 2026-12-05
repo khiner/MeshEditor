@@ -10,8 +10,7 @@ struct ObjPlyMaterial {
     std::string Name;
 
     // OBJ fields
-    std::optional<std::filesystem::path> BaseColorTexturePath{}, NormalTexturePath{};
-    bool HasAlphaTexture{false};
+    std::optional<std::filesystem::path> BaseColorTexturePath{}, NormalTexturePath{}, AlphaTexturePath{};
 };
 
 // An OBJ or PLY file read into the arrays a mesh is created from.

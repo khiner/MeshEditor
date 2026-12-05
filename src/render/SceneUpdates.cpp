@@ -15,6 +15,7 @@
 #include "render/LodNodeEdit.h"
 #include "render/MaterialLodAttributes.h"
 #include "render/MaterialPatterns.h"
+#include "render/MaterialTextureSchema.h"
 #include "render/MeshletBuild.h"
 #include "render/MeshletBuildGpu.h"
 #include "render/ObjectGeometry.h"
@@ -130,7 +131,7 @@ bool RefreshMaterialLodAttributes(state::Registry &r) {
     return true;
 }
 
-PbrFeatureMask TextureCoordinateFeatures(const state::Registry &r) {
+PbrFeatureMask TextureFeatures(const state::Registry &r) {
     constexpr uint32_t LaterSets = MeshAttributeBit_TexCoord1 | MeshAttributeBit_TexCoord2 | MeshAttributeBit_TexCoord3;
     // A computed normal or anisotropy takes its tangent frame from the surface's tangent, or from the coordinates its normal texture would read.
     constexpr uint32_t FrameInputs = (1u << uint32_t(PbrInput::Normal)) | (1u << uint32_t(PbrInput::ClearcoatNormal)) | (1u << uint32_t(PbrInput::AnisotropyStrength)) | (1u << uint32_t(PbrInput::AnisotropyRotation));
@@ -140,9 +141,11 @@ PbrFeatureMask TextureCoordinateFeatures(const state::Registry &r) {
     uint32_t attributes = 0u;
     for (uint32_t i = 0; i < materials.size() && !(attributes & LaterSets); ++i) {
         attributes |= MaterialAttributes(r, i, debug, true);
-        if (i < patterns.size() && (patterns[i].Inputs & FrameInputs)) attributes |= uint32_t(MeshAttributeBit_TexCoord0) << std::min(materials[i].NormalTexture.TexCoord, 3u);
+        if (i < patterns.size() && (patterns[i].Inputs & FrameInputs)) attributes |= uint32_t(MeshAttributeBit_TexCoord0) << std::min(uint32_t(materials[i].NormalTexture.TexCoord), 3u);
     }
-    return (attributes & (MeshAttributeBit_TexCoord0 | LaterSets) ? FeatureBit(PbrFeature::Textures) : 0u) | (attributes & LaterSets ? FeatureBit(PbrFeature::UvSets) : 0u);
+    const bool channels = !std::ranges::all_of(materials, PacksLikeGltf);
+    return (attributes & (MeshAttributeBit_TexCoord0 | LaterSets) ? FeatureBit(PbrFeature::Textures) : 0u) | (attributes & LaterSets ? FeatureBit(PbrFeature::UvSets) : 0u) |
+        (channels ? FeatureBit(PbrFeature::TextureChannels) : 0u);
 }
 
 void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, std::span<const state::Entity> mesh_entities) {

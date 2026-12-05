@@ -18,6 +18,7 @@ enum class PbrInput : uint32_t {
     Occlusion, // The factor on the light beneath the coat
     Specular,
     SpecularColor,
+    Alpha, // Coverage, which alpha blending reads
     Iridescence,
     IridescenceThickness, // In nanometers
     SheenColor,

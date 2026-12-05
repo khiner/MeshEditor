@@ -54,7 +54,7 @@ target_link_libraries(MeshEditorMaterialX PRIVATE mesheditor_support)
 
 mesheditor_library(mesheditor_image_codecs src/image/ImageDecode.cpp src/image/ImageEncode.cpp)
 target_include_directories(mesheditor_image_codecs SYSTEM PRIVATE lib/lunasvg/plutovg/source)
-target_link_libraries(mesheditor_image_codecs PRIVATE mesheditor_support webp)
+target_link_libraries(mesheditor_image_codecs PRIVATE mesheditor_support webp "-framework Accelerate" "-framework CoreGraphics" "-framework ImageIO")
 
 add_library(mesheditor_imgui STATIC
     lib/imgui/imgui.cpp lib/imgui/imgui_draw.cpp lib/imgui/imgui_tables.cpp
@@ -142,7 +142,7 @@ mesheditor_library(MeshEditorMesh
     src/mesh/VertexWeldGpu.cpp
 )
 
-mesheditor_library(MeshEditorOps src/ops/Compile.cpp src/ops/Evaluate.cpp)
+mesheditor_library(MeshEditorOps src/ops/Compile.cpp src/ops/Evaluate.cpp src/ops/TextureGraph.cpp)
 
 mesheditor_library(MeshEditorScene
     src/TransformMath.cpp
@@ -182,6 +182,7 @@ mesheditor_library(MeshEditorRender
     src/render/RenderStores.cpp
     src/render/RenderTargets.cpp
     src/render/SceneUpdates.cpp
+    src/render/Image.cpp
     src/render/Textures.cpp
     src/render/ViewportSubmission.cpp
     src/selection/SelectionGpu.cpp
@@ -222,7 +223,6 @@ mesheditor_library(MeshEditorAssets
     src/gltf/GltfScene.cpp
     src/gltf/AnimationPointers.cpp
     src/gltf/GltfExport.cpp
-    src/gltf/SourceTexture.cpp
 )
 
 mesheditor_library(MeshEditorEditor

@@ -26,7 +26,6 @@
 #include "audio/SoundVertexChanges.h"
 #include "audio/SoundVertices.h"
 #include "editor/AudioIntegration.h"
-#include "gltf/GltfScene.h"
 #include "gpu/LightRecord.h"
 #include "graph/Cook.h"
 #include "graph/Graph.h"
@@ -40,6 +39,7 @@
 #include "render/ClusterLodRepair.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
+#include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/MeshletBoundsRefit.h"
 #include "render/ObjectGeometry.h"
@@ -175,34 +175,17 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     }
     // A registry that borrows its shading leaves the textures, environments and sampler anisotropy to their owner.
     const bool owns_shading = OwnsShading(r);
-    // Textures materialize before the graphs cook, which sample them.
-    if (owns_shading && !render_changes.MaterializedTextures.empty()) {
-        for (const auto [_, t] : r.view<const MaterializedTexture>().each()) {
-            // A renamed texture node renames its GPU texture.
-            if (const auto entry = std::ranges::find(textures.Textures, t.SamplerSlot, &TextureEntry::SamplerSlot); entry != textures.Textures.end()) entry->Params.Name = t.Params.Name;
-            if (!slots.ReserveRecordedSampler(t.SamplerSlot)) continue;
-            textures.PendingUploads.emplace_back(PendingTextureUpload{.SamplerSlot = t.SamplerSlot, .ImageIndex = t.SourceImageIndex, .Params = t.Params});
+    // The textures of the images that materials and ops read upload before the graphs cook, which sample them.
+    if (owns_shading && (pass == EventPass::Restore || !render_changes.Textures.empty() || AnyChanged(render_changes.Materials))) {
+        std::vector<ImageRead> op_reads;
+        for (const auto [_, op] : r.view<const graph::Op>().each()) op_reads.append_range(op.Images | std::views::values);
+        auto sync = SyncTextures(r, op_reads);
+        for (auto &failure : sync.Failures) action::Fail(r, std::move(failure));
+        if (!sync.Changed.empty()) {
+            NoteImageTextures(r, sync.Changed);
+            graph::NotePatternImages(r, sync.Changed);
+            request();
         }
-    }
-    if (owns_shading && !textures.PendingUploads.empty()) {
-        const auto *src = r.try_get<const gltf::SourceAssets>(state::Document);
-        static const std::vector<gltf::Image> empty_images;
-        const auto &gltf_images = src ? src->Images : empty_images;
-        std::vector<std::expected<DecodedTexture, std::string>> decoded(textures.PendingUploads.size());
-        ParallelFor(uint32_t(decoded.size()), [&](uint32_t i) { decoded[i] = DecodeTextureSource(r, textures.PendingUploads[i], gltf_images); });
-        TextureUploadBatch batch{ctx, GetPipelines(r).MipDownsample};
-        const auto anisotropy = r.Resources.get<const ActiveSamplerAnisotropy>().Value;
-        for (uint32_t i = 0; i < decoded.size(); ++i) {
-            const auto &item = textures.PendingUploads[i];
-            if (!decoded[i]) {
-                action::Fail(r, std::format("Cannot load texture '{}': {}", item.Params.Name, decoded[i].error()));
-                slots.Release({SlotType::Sampler, item.SamplerSlot});
-                continue;
-            }
-            textures.Textures.emplace_back(MaterializeTextureEntry(ctx, batch, slots, item, *decoded[i], anisotropy));
-        }
-        SubmitTextureUploadBatch(batch);
-        textures.PendingUploads.clear();
     }
     // Pending assignments and the active variant's materials write to the drawn records before the graphs cook, which read the materials each mesh draws.
     for (const auto mesh_entity : mesh_changes.Material) {
@@ -215,11 +198,11 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (!render_changes.ActiveMaterialVariant.empty()) {
         const auto *mv = r.try_get<const MaterialVariants>(state::Document);
         const auto active = mv ? mv->Active : std::nullopt;
-        for (const auto [e, layout] : r.view<const HasVariantMappings, const MeshSourceLayout>().each()) {
+        for (const auto [e, mappings] : r.view<const MaterialVariantMappings>().each()) {
             const auto primitive_materials = meshes.EditPrimitiveMaterials(*DrawnStoreId(r, e));
-            for (size_t i = 0; i < std::min(layout.DefaultMaterials.size(), primitive_materials.size()); ++i) {
-                const auto &mapping = layout.VariantMappings[i];
-                primitive_materials[i] = MaterialIndexOf(r, active && *active < mapping.size() && mapping[*active] ? *mapping[*active] : layout.DefaultMaterials[i]);
+            for (size_t i = 0; i < std::min(mappings.DefaultMaterials.size(), primitive_materials.size()); ++i) {
+                const auto &mapping = mappings.Mappings[i];
+                primitive_materials[i] = MaterialIndexOf(r, active && *active < mapping.size() && mapping[*active] ? *mapping[*active] : mappings.DefaultMaterials[i]);
             }
         }
     }
@@ -258,24 +241,16 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         request();
     }
 
+    if (owns_shading && !render_changes.SceneLighting.empty()) ReleaseOrphanEnvironments(r);
     // The source of each shown scene's image light loads once, and a source that fails leaves its scene the empty world.
     for (const auto scene : r.view<const SceneBuffers, const ImageLight>()) {
         if (!owns_shading) break;
-        const auto index = r.get<const ImageLight>(scene).Source;
-        if (environments.Imported.contains(index)) continue;
-        auto &imported = environments.Imported[index];
+        const auto &source = r.get<const ImageLight>(scene).Source;
+        if (std::ranges::contains(environments.Imported, source, [](const auto &entry) -> const ImageLightSource & { return entry.first; })) continue;
         request();
-        const auto *src = r.try_get<const gltf::SourceAssets>(state::Document);
-        if (!src || index >= src->ImageBasedLights.size()) continue;
-        const auto &source = src->ImageBasedLights[index];
-        const auto [diffuse_slot, specular_slot] = AllocateIblCubeSlots(slots);
-        if (auto environment = MaterializeEnvironmentImport(r, slots, source, diffuse_slot, specular_slot, src->Images)) {
-            imported = std::move(*environment);
-        } else {
-            action::Fail(r, std::format("Cannot load EXT_lights_image_based '{}': {}", source.Name, environment.error()));
-            ReleaseCubeSamplerSlot(slots, diffuse_slot);
-            ReleaseCubeSamplerSlot(slots, specular_slot);
-        }
+        auto environment = MaterializeImageLight(r, source);
+        if (!environment) action::Fail(r, std::format("Cannot load the image light: {}", environment.error()));
+        environments.Imported.emplace_back(source, environment ? std::optional{std::move(*environment)} : std::nullopt);
     }
     // A selection edit captures the elements an edit mode change or a box select leaves selected into its node.
     const bool captures = r.all_of<graph::SelectionEditing>(state::Document) && r.any_of<PendingSetEditMode, PendingBoxSelect>(state::Document);
@@ -691,7 +666,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         if (r.valid(mesh_entity) && r.all_of<EvaluatedMesh>(mesh_entity)) material_meshes.push_back(mesh_entity);
     }
     if (!render_changes.ActiveMaterialVariant.empty()) {
-        for (const auto e : r.view<const HasVariantMappings, const MeshSourceLayout>()) material_meshes.push_back(e);
+        for (const auto e : r.view<const MaterialVariantMappings>()) material_meshes.push_back(e);
     }
     // A geometry whose material slots changed shows them on its node.
     for (const auto mesh_entity : material_meshes) r.Resources.get<graph::GraphChanges>().Nodes.emplace(mesh_entity);
@@ -796,7 +771,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (const float requested = ClampMaxAnisotropy(ToMaxAnisotropy(r.get<const AnisotropicFilter>(state::Document).Value));
         owns_shading && requested != r.Resources.get<const ActiveSamplerAnisotropy>().Value) {
         r.Resources.get<ActiveSamplerAnisotropy>().Value = requested;
-        RebuildTextureSamplers(ctx, slots, textures, requested);
+        BuildSamplers(ctx, slots, textures, requested);
         request();
     }
     const bool mode_changed = !viewport_changes.InteractionMode.empty();
@@ -1208,7 +1183,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     render.Materials.bind(r);
     render.PbrMeshFeatures.bind(r).on<PbrMeshFeatures>(On::Create | On::Update | On::Destroy);
     render.ActiveMaterialVariant.bind(r).on<MaterialVariants>(On::Create | On::Update);
-    render.MaterializedTextures.bind(r).on<MaterializedTexture>(On::Create | On::Update);
+    render.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy).on<Material>(On::Destroy).on<graph::Op>(On::Create | On::Update | On::Destroy);
     render.SceneLight.bind(r).on<SceneLight>(On::Create | On::Update).on<RenderInstance>(On::Create).on<Hidden>(On::Destroy);
     render.MorphWeights.bind(r);
     render.SceneLighting.bind(r).on<ImageLight>(On::Create | On::Update);
@@ -1262,7 +1237,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     graph::ForEachKind([&]<typename K> {
         if constexpr (requires { &K::Operation; }) graph.Nodes.on<K>(On::Update);
     });
-    bind(graph.Pages, TypeList<SceneMembership, CopyOf, ArmatureObject, Material, MaterializedTexture, graph::SubgraphItems, graph::GraphInstances, graph::GraphNode, graph::Subgraph>{});
+    bind(graph.Pages, TypeList<SceneMembership, CopyOf, ArmatureObject, Material, Image, graph::SubgraphItems, graph::GraphInstances, graph::GraphNode, graph::Subgraph>{});
     bind(graph.Cells, TypeList<graph::GraphLayout>{});
     action::TrackFieldRemovals(graph.Fields.bind(r, state::Clearing::Explicit));
 }

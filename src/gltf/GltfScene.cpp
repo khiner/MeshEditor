@@ -26,8 +26,10 @@
 #include "mesh/Neighborhood.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBuffers.h"
+#include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
+#include "render/Textures.h"
 #include "scene/CameraLens.h"
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
@@ -55,7 +57,7 @@ std::optional<uint32_t> ToIndex(const fastgltf::optional<size_t> &index, size_t 
     if (!index) return {};
     return ToIndex(*index, upper_bound);
 }
-std::optional<Filter> ToFilter(const fastgltf::optional<fastgltf::Filter> &filter) {
+std::optional<SamplerFilter> ToFilter(const fastgltf::optional<fastgltf::Filter> &filter) {
     if (!filter) return {};
     return detail::ToFilter(*filter);
 }
@@ -66,12 +68,13 @@ vec4 ToVec4(const fastgltf::math::nvec4 &v) { return std::bit_cast<vec4>(v); }
 quat ToQuat(const fastgltf::math::fquat &q) { return std::bit_cast<quat>(q); }
 Transform TrsToTransform(const fastgltf::TRS &trs) { return {.P = ToVec3(trs.translation), .R = Normalize(ToQuat(trs.rotation)), .S = ToVec3(trs.scale)}; }
 
-// Slot holds a glTF texture index until import maps it to a bindless slot.
+// Slot holds a glTF texture index until import maps it to the slot of the texture's image.
+// A coordinate set past the record's range saturates, which import clamps to the last set it reads.
 ::TextureInfo ToTextureIndex(const auto &opt, const fastgltf::Asset &asset, TextureTransformMeta *meta = nullptr) {
     if (!opt) return {};
     const auto texture_index = ToIndex(opt->textureIndex, asset.textures.size());
     if (!texture_index) return {};
-    ::TextureInfo out{.Slot = *texture_index, .TexCoord = uint32_t(opt->texCoordIndex)};
+    ::TextureInfo out{.Slot = *texture_index, .TexCoord = uint16_t(std::min<size_t>(opt->texCoordIndex, UINT16_MAX))};
     if (meta) meta->SourceBaseTexCoord = uint32_t(opt->texCoordIndex);
     if (opt->transform) {
         if (meta) meta->SourceHadExtension = true;
@@ -80,7 +83,7 @@ Transform TrsToTransform(const fastgltf::TRS &trs) { return {.P = ToVec3(trs.tra
         out.UvScale = ToVec2(opt->transform->uvScale);
         if (const auto tc_override = ToIndex(opt->transform->texCoordIndex, std::numeric_limits<uint32_t>::max())) {
             if (meta) meta->SourceTexCoordOverride = tc_override;
-            out.TexCoord = *tc_override;
+            out.TexCoord = uint16_t(std::min(*tc_override, uint32_t(UINT16_MAX)));
         }
     }
     return out;
@@ -89,6 +92,7 @@ Transform TrsToTransform(const fastgltf::TRS &trs) { return {.P = ToVec3(trs.tra
 template<typename O, typename T, typename OF, typename TF>
 void ReadField(O &ours, const T &theirs, const MaterialField<O, T, OF, TF> &field, const fastgltf::Asset &asset) {
     if constexpr (std::same_as<OF, ::TextureInfo>) ours.*field.Ours = ToTextureIndex(theirs.*field.Theirs, asset);
+    else if constexpr (std::same_as<OF, TextureChannel>) (ours.*field.Ours).Texture = ToTextureIndex(theirs.*field.Theirs, asset);
     else ours.*field.Ours = std::bit_cast<OF>(theirs.*field.Theirs);
 }
 template<typename O, typename T>
@@ -103,30 +107,39 @@ void ReadField(O &ours, const T &theirs, const MaterialDistanceField<O, T> &fiel
     ours.*field.Ours = std::isinf(distance) || distance <= 0.f ? 0.f : distance;
 }
 
-std::expected<Image, std::string> ReadImage(const fastgltf::Asset &asset, uint32_t image_index, const std::filesystem::path &base_dir) {
-    if (image_index >= asset.images.size()) return std::unexpected{std::format("glTF image index {} is out of range.", image_index)};
+// A glTF image read before any entity write: its source, MIME type and name, and how the document stored its bytes.
+struct SourceImage {
+    std::variant<std::string, std::vector<std::byte>> Source;
+    MimeType MimeType;
+    std::string Name;
+    ImageSourceMeta Meta;
+};
+// A file image holds its asset reference, and its MIME type sniffed from the file when the document declares none.
+std::expected<SourceImage, std::string> ReadImage(const state::Registry &r, const fastgltf::Asset &asset, uint32_t image_index, const std::filesystem::path &base_dir) {
     const auto &image = asset.images[image_index];
-
-    Image out{.MimeType = MimeType::None, .Name = std::string{image.name}};
+    SourceImage out{.MimeType = MimeType::None, .Name = std::string{image.name}};
     const auto copy_bytes = [&out](const auto &data, fastgltf::MimeType mime_type) {
-        out.Bytes.resize(data.size());
-        std::memcpy(out.Bytes.data(), data.data(), data.size());
+        std::vector<std::byte> bytes(data.size());
+        std::memcpy(bytes.data(), data.data(), data.size());
         out.MimeType = ToMimeType(mime_type);
-        out.SourceHadMimeType = mime_type != fastgltf::MimeType::None;
+        if (out.MimeType == MimeType::None) out.MimeType = SniffMimeType(bytes);
+        out.Source = std::move(bytes);
     };
     if (const auto *uri = std::get_if<fastgltf::sources::URI>(&image.data)) {
         if (!uri->uri->isLocalPath()) return std::unexpected{std::format("glTF image {} URI '{}' is not a local path.", image_index, uri->uri->string())};
         auto image_path = uri->uri->fspath();
         if (image_path.is_relative()) image_path = base_dir / image_path;
         image_path = image_path.lexically_normal();
-        auto bytes = File::Read(image_path);
-        if (!bytes) return std::unexpected{std::move(bytes.error())};
-        out.Bytes = std::move(*bytes);
         out.MimeType = ToMimeType(uri->mimeType);
-        out.Source = Image::SourceKind::External;
-        out.SourceHadMimeType = uri->mimeType != fastgltf::MimeType::None;
-        out.Uri = uri->uri->string();
-        out.SourcePath = image_path.string();
+        out.Meta.DeclaredMimeType = uri->mimeType != fastgltf::MimeType::None;
+        if (out.MimeType == MimeType::None) {
+            const auto bytes = File::Read(image_path);
+            if (!bytes) return std::unexpected{bytes.error()};
+            out.MimeType = SniffMimeType(*bytes);
+        } else if (std::error_code ec; !std::filesystem::is_regular_file(image_path, ec)) {
+            return std::unexpected{std::format("Failed to open '{}'.", image_path.string())};
+        }
+        out.Source = project::AssetReference(r, image_path).string();
     } else if (const auto *buffer_view = std::get_if<fastgltf::sources::BufferView>(&image.data)) {
         if (buffer_view->bufferViewIndex >= asset.bufferViews.size()) {
             return std::unexpected{std::format("glTF image {} references invalid bufferView index {}.", image_index, buffer_view->bufferViewIndex)};
@@ -134,11 +147,10 @@ std::expected<Image, std::string> ReadImage(const fastgltf::Asset &asset, uint32
         copy_bytes(fastgltf::DefaultBufferDataAdapter{}(asset, buffer_view->bufferViewIndex), buffer_view->mimeType);
     } else if (const auto *array = std::get_if<fastgltf::sources::Array>(&image.data)) {
         copy_bytes(array->bytes, array->mimeType);
-        out.Source = Image::SourceKind::DataUri;
+        out.Meta.DataUri = true;
     } else {
         return std::unexpected{std::format("glTF image {} has no supported data source.", image_index)};
     }
-    if (out.MimeType == MimeType::None) out.MimeType = SniffMimeType(out.Bytes);
     return out;
 }
 
@@ -915,16 +927,16 @@ SceneLight ConvertLight(const fastgltf::Light &light) {
     return pl;
 }
 
-ImageBasedLight ConvertIBL(const fastgltf::ImageBasedLight &src_ibl, size_t index) {
-    ImageBasedLight ibl{
+PrefilteredImageLight ConvertIBL(const fastgltf::ImageBasedLight &src_ibl, size_t index, std::span<const state::Entity> images) {
+    PrefilteredImageLight ibl{
         .SpecularImageSize = src_ibl.specularImageSize,
         .Name = src_ibl.name.empty() ? std::format("ImageBasedLight{}", index) : std::string{src_ibl.name},
     };
-    ibl.SpecularImageIndicesByMip.reserve(src_ibl.specularImages.size());
+    ibl.SpecularImagesByMip.reserve(src_ibl.specularImages.size());
     for (const auto &mip : src_ibl.specularImages) {
-        std::array<uint32_t, 6> faces{};
-        for (size_t face = 0; face < 6; ++face) faces[face] = mip[face];
-        ibl.SpecularImageIndicesByMip.emplace_back(faces);
+        std::array<state::Entity, 6> faces;
+        for (size_t face = 0; face < 6; ++face) faces[face] = mip[face] < images.size() ? images[mip[face]] : state::Null;
+        ibl.SpecularImagesByMip.emplace_back(faces);
     }
     if (src_ibl.irradianceCoefficients) {
         std::array<vec3, 9> coefficients{};
@@ -963,7 +975,7 @@ void SelectObjects(state::Registry &r, std::vector<NodeEntity> ordered) {
     if (active != state::Null) r.emplace<Active>(active);
     for (const auto &[_, e] : ordered) r.emplace<Selected>(e);
 }
-std::expected<SourceAssets, std::string> ReadSourceAssets(state::Registry &r, const fastgltf::Asset &asset, const std::filesystem::path &stored_path, ExtrasMap &&extras) {
+SourceAssets ReadSourceAssets(const fastgltf::Asset &asset, ExtrasMap &&extras) {
     SourceAssets sa{
         .Copyright = asset.assetInfo ? std::string{asset.assetInfo->copyright} : std::string{},
         .Generator = asset.assetInfo ? std::string{asset.assetInfo->generator} : std::string{},
@@ -972,13 +984,27 @@ std::expected<SourceAssets, std::string> ReadSourceAssets(state::Registry &r, co
         .AssetExtensions = asset.assetInfo ? std::string{asset.assetInfo->extensions} : std::string{},
         .ExtrasByEntity = std::move(extras),
     };
-    sa.ImageBasedLights.reserve(asset.imageBasedLights.size());
-    for (size_t i = 0; i < asset.imageBasedLights.size(); ++i) sa.ImageBasedLights.emplace_back(ConvertIBL(asset.imageBasedLights[i], i));
     sa.ExtensionsRequired.reserve(asset.extensionsRequired.size());
     for (const auto &e : asset.extensionsRequired) sa.ExtensionsRequired.emplace_back(e);
+    return sa;
+}
+
+std::expected<std::vector<SourceImage>, std::string> ReadImages(const state::Registry &r, const fastgltf::Asset &asset, const std::filesystem::path &stored_path) {
+    std::vector<SourceImage> images;
+    images.reserve(asset.images.size());
+    const auto source_dir = AbsoluteScenePath(stored_path).parent_path();
+    for (uint32_t image_index = 0; image_index < asset.images.size(); ++image_index) {
+        auto image = ReadImage(r, asset, image_index, source_dir);
+        if (!image) return std::unexpected{std::move(image.error())};
+        images.emplace_back(std::move(*image));
+    }
+    return images;
+}
+// The document's samplers and textures, with each texture's images as the image nodes of the document's images.
+void ReadTextures(const fastgltf::Asset &asset, std::span<const state::Entity> images, SourceAssets &sa) {
     sa.Samplers.reserve(asset.samplers.size());
     for (const auto &sampler : asset.samplers) {
-        sa.Samplers.emplace_back(Sampler{
+        sa.Samplers.emplace_back(SourceSampler{
             .MagFilter = ToFilter(sampler.magFilter),
             .MinFilter = ToFilter(sampler.minFilter),
             .WrapS = ToWrap(sampler.wrapS),
@@ -986,29 +1012,19 @@ std::expected<SourceAssets, std::string> ReadSourceAssets(state::Registry &r, co
             .Name = std::string{sampler.name},
         });
     }
-    sa.Images.reserve(asset.images.size());
-    const auto source_dir = AbsoluteScenePath(stored_path).parent_path();
-    for (uint32_t image_index = 0; image_index < asset.images.size(); ++image_index) {
-        auto image = ReadImage(asset, image_index, source_dir);
-        if (!image) return std::unexpected{std::move(image.error())};
-        if (image->Source == Image::SourceKind::External) {
-            image->SourcePath = project::AssetReference(r, image->SourcePath).string();
-            image->Bytes = {};
-        }
-        sa.Images.emplace_back(std::move(*image));
-    }
     sa.Textures.reserve(asset.textures.size());
     for (const auto &texture : asset.textures) {
-        sa.Textures.emplace_back(Texture{
-            .SamplerIndex = ToIndex(texture.samplerIndex, asset.samplers.size()),
-            .ImageIndex = ToIndex(texture.imageIndex, asset.images.size()),
-            .WebpImageIndex = ToIndex(texture.webpImageIndex, asset.images.size()),
-            .BasisuImageIndex = ToIndex(texture.basisuImageIndex, asset.images.size()),
-            .DdsImageIndex = ToIndex(texture.ddsImageIndex, asset.images.size()),
+        // The core source comes first, then the extension sources.
+        std::vector<state::Entity> texture_images;
+        for (const auto &index : {texture.imageIndex, texture.webpImageIndex, texture.basisuImageIndex, texture.ddsImageIndex}) {
+            if (const auto image = ToIndex(index, images.size())) texture_images.push_back(images[*image]);
+        }
+        sa.Textures.emplace_back(SourceTexture{
+            .Sampler = ToIndex(texture.samplerIndex, asset.samplers.size()),
+            .Images = std::move(texture_images),
             .Name = std::string{texture.name},
         });
     }
-    return sa;
 }
 
 // Texture slots contain glTF texture indices until ImportMaterials maps them to bindless slots.
@@ -1028,11 +1044,9 @@ SourceMaterials ReadMaterials(const fastgltf::Asset &asset) {
             .BaseColorTexture = ToTextureIndex(material.pbrData.baseColorTexture, asset, &meta.BaseSlotMeta[0]),
             .MetallicFactor = material.pbrData.metallicFactor,
             .RoughnessFactor = material.pbrData.roughnessFactor,
-            .MetallicRoughnessTexture = ToTextureIndex(material.pbrData.metallicRoughnessTexture, asset, &meta.BaseSlotMeta[1]),
             .NormalScale = material.normalTexture ? material.normalTexture->scale : 1.f,
             .NormalTexture = ToTextureIndex(material.normalTexture, asset, &meta.BaseSlotMeta[2]),
             .OcclusionStrength = material.occlusionTexture ? material.occlusionTexture->strength : 1.f,
-            .OcclusionTexture = ToTextureIndex(material.occlusionTexture, asset, &meta.BaseSlotMeta[3]),
             .EmissiveFactor = ToVec3(material.emissiveFactor),
             .EmissiveTexture = ToTextureIndex(material.emissiveTexture, asset, &meta.BaseSlotMeta[4]),
             .AlphaMode = ToAlphaMode(material.alphaMode),
@@ -1040,6 +1054,9 @@ SourceMaterials ReadMaterials(const fastgltf::Asset &asset) {
             .DoubleSided = material.doubleSided ? 1u : 0u,
             .Unlit = material.unlit ? 1u : 0u,
         };
+        // A scalar texture keeps the channel glTF reads it from, which the record's default holds.
+        pbr.RoughnessTexture.Texture = ToTextureIndex(material.pbrData.metallicRoughnessTexture, asset, &meta.BaseSlotMeta[1]);
+        pbr.OcclusionTexture.Texture = ToTextureIndex(material.occlusionTexture, asset, &meta.BaseSlotMeta[3]);
         for (const auto &scalar : MaterialScalarExtensions) {
             if (const auto &value = material.*scalar.Theirs) {
                 pbr.*scalar.Ours = *value;
@@ -1326,61 +1343,14 @@ struct ImportedMaterials {
 
 ImportedMaterials ImportMaterials(state::Registry &r, const fastgltf::Asset &asset, const SourceAssets &sa, std::span<const PBRMaterial> source_materials, std::span<const MaterialSourceMeta> metas) {
     ImportedMaterials out;
-
-    std::unordered_map<uint64_t, uint32_t> texture_slot_cache;
-    const auto resolve_texture_slot = [&](uint32_t texture_index, TextureColorSpace color_space) -> uint32_t {
-        if (texture_index >= sa.Textures.size()) return InvalidSlot;
-        const auto &src_texture = sa.Textures[texture_index];
-        const auto image_index = ResolveImageIndex(src_texture);
-        if (!image_index || *image_index >= sa.Images.size()) return InvalidSlot;
-
-        const auto sampler_index = src_texture.SamplerIndex.value_or(InvalidSlot);
-        const auto cache_key = (uint64_t(*image_index) << 33u) | (uint64_t(sampler_index) << 1u) | (color_space == TextureColorSpace::Srgb ? 1u : 0u);
-        if (const auto it = texture_slot_cache.find(cache_key); it != texture_slot_cache.end()) return it->second;
-
-        const auto *src_sampler = src_texture.SamplerIndex && *src_texture.SamplerIndex < sa.Samplers.size() ? &sa.Samplers[*src_texture.SamplerIndex] : nullptr;
-        static constexpr auto ToSamplerAddressMode = [](Wrap wrap) {
-            switch (wrap) {
-                case Wrap::ClampToEdge: return MTL::SamplerAddressModeClampToEdge;
-                case Wrap::MirroredRepeat: return MTL::SamplerAddressModeMirrorRepeat;
-                case Wrap::Repeat: return MTL::SamplerAddressModeRepeat;
-            }
-            return MTL::SamplerAddressModeRepeat;
-        };
-        static constexpr auto ToSamplerConfig = [](const Sampler *sampler) -> SamplerConfig {
-            if (!sampler) return {.MinFilter = MTL::SamplerMinMagFilterLinear, .MagFilter = MTL::SamplerMinMagFilterLinear, .MipmapMode = MTL::SamplerMipFilterLinear, .UsesMipmaps = true};
-
-            const auto mag_filter = sampler->MagFilter && *sampler->MagFilter == Filter::Nearest ? MTL::SamplerMinMagFilterNearest : MTL::SamplerMinMagFilterLinear;
-            switch (sampler->MinFilter.value_or(Filter::LinearMipMapLinear)) {
-                case Filter::Nearest:
-                    return {.MinFilter = MTL::SamplerMinMagFilterNearest, .MagFilter = mag_filter, .MipmapMode = MTL::SamplerMipFilterNearest, .UsesMipmaps = false};
-                case Filter::Linear:
-                    return {.MinFilter = MTL::SamplerMinMagFilterLinear, .MagFilter = mag_filter, .MipmapMode = MTL::SamplerMipFilterNearest, .UsesMipmaps = false};
-                case Filter::NearestMipMapNearest:
-                    return {.MinFilter = MTL::SamplerMinMagFilterNearest, .MagFilter = mag_filter, .MipmapMode = MTL::SamplerMipFilterNearest, .UsesMipmaps = true};
-                case Filter::LinearMipMapNearest:
-                    return {.MinFilter = MTL::SamplerMinMagFilterLinear, .MagFilter = mag_filter, .MipmapMode = MTL::SamplerMipFilterNearest, .UsesMipmaps = true};
-                case Filter::NearestMipMapLinear:
-                    return {.MinFilter = MTL::SamplerMinMagFilterNearest, .MagFilter = mag_filter, .MipmapMode = MTL::SamplerMipFilterLinear, .UsesMipmaps = true};
-                case Filter::LinearMipMapLinear:
-                    return {.MinFilter = MTL::SamplerMinMagFilterLinear, .MagFilter = mag_filter, .MipmapMode = MTL::SamplerMipFilterLinear, .UsesMipmaps = true};
-            }
-            return {.MinFilter = MTL::SamplerMinMagFilterLinear, .MagFilter = mag_filter, .MipmapMode = MTL::SamplerMipFilterLinear, .UsesMipmaps = true};
-        };
-
-        const auto texture = AddTexture(
-            r, *image_index, texture_index,
-            {
-                .ColorSpace = color_space,
-                .WrapS = src_sampler ? ToSamplerAddressMode(src_sampler->WrapS) : MTL::SamplerAddressModeRepeat,
-                .WrapT = src_sampler ? ToSamplerAddressMode(src_sampler->WrapT) : MTL::SamplerAddressModeRepeat,
-                .Sampler = ToSamplerConfig(src_sampler),
-                .Name = std::format("{} ({})", src_texture.Name.empty() ? std::format("Texture{}", texture_index) : src_texture.Name, color_space == TextureColorSpace::Srgb ? "sRGB" : "Linear"),
-            }
-        );
-        const auto sampler_slot = r.get<const MaterializedTexture>(texture).SamplerSlot;
-        texture_slot_cache.emplace(cache_key, sampler_slot);
-        return sampler_slot;
+    // A slot reads the first image of its texture with the texture's sampler, decoding sRGB where the slot holds color.
+    const auto read_texture = [&](::TextureInfo &read, bool srgb) {
+        const auto texture = read.Slot;
+        read.Slot = InvalidSlot;
+        if (texture >= sa.Textures.size() || sa.Textures[texture].Images.empty()) return;
+        const auto &source = sa.Textures[texture];
+        read.Slot = r.get<const Image>(source.Images.front()).Slot;
+        read.Sampling = PackSampling(SamplingOf(source.Sampler ? &sa.Samplers[*source.Sampler] : nullptr, srgb));
     };
 
     out.IndexByGltfMaterial.reserve(source_materials.size());
@@ -1398,8 +1368,9 @@ ImportedMaterials ImportMaterials(state::Registry &r, const fastgltf::Asset &ass
                 std::println(stderr, "Warning: glTF material '{}' texture '{}' uses TEXCOORD_{}. MeshEditor currently supports TEXCOORD_0..3. Clamping to TEXCOORD_3.", material_name, slot.Label, tex.TexCoord);
                 tex.TexCoord = 3u;
             }
-            tex.Slot = resolve_texture_slot(tex.Slot, slot.ColorSpace);
+            read_texture(tex, slot.Srgb);
         }
+        UnpackGltfSlots(gpu_material);
         const auto entity = AddMaterial(r, gpu_material, material_name);
         r.emplace<MaterialSourceMeta>(entity, metas[material_index]);
         out.EntityByGltfMaterial.emplace_back(entity);
@@ -1421,20 +1392,22 @@ MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshe
     std::vector<Part> parts;
     std::vector<MeshSource> sources;
     std::vector<MeshSourceLayout> layouts;
+    std::vector<MaterialVariantMappings> part_mappings;
     // Each part's material record per primitive, which its mesh's primitive materials start as.
     std::vector<std::vector<uint32_t>> part_materials;
     for (uint32_t mi = 0; mi < source_meshes.size(); ++mi) {
         auto &source_mesh = source_meshes[mi];
         auto &layout = source_mesh.Layout;
         std::vector<uint32_t> records;
+        MaterialVariantMappings mappings;
         for (const auto material : source_mesh.Materials) {
             records.push_back(imported.IndexByGltfMaterial[source(material)]);
-            layout.DefaultMaterials.push_back(imported.EntityByGltfMaterial[source(material)]);
+            mappings.DefaultMaterials.push_back(imported.EntityByGltfMaterial[source(material)]);
         }
         // Applying a KHR_materials_variants variant writes each mapped material's record into the mesh's primitive materials.
-        for (const auto &mappings : source_mesh.Variants) {
-            auto &mapped = layout.VariantMappings.emplace_back();
-            for (const auto &m : mappings) mapped.emplace_back(m ? std::optional{imported.EntityByGltfMaterial[source(*m)]} : std::nullopt);
+        for (const auto &variants : source_mesh.Variants) {
+            auto &mapped = mappings.Mappings.emplace_back();
+            for (const auto &m : variants) mapped.emplace_back(m ? std::optional{imported.EntityByGltfMaterial[source(*m)]} : std::nullopt);
         }
         // The last part takes the shared layout by move after earlier parts copy it.
         const auto last_kind = source_mesh.Points ? MeshKind::Points : source_mesh.Lines ? MeshKind::Lines :
@@ -1447,6 +1420,7 @@ MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshe
             part_layout.Colors0ComponentCount = source->Attrs.Colors0ComponentCount;
             part_layout.Kind = kind;
             layouts.emplace_back(std::move(part_layout));
+            part_mappings.emplace_back(mappings);
             parts.emplace_back(mi, kind);
             sources.emplace_back(std::move(*source));
         };
@@ -1465,9 +1439,10 @@ MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshe
         const auto features = parts[part].Kind == MeshKind::Triangles ? PbrFeaturesOf(materials, part_materials[part]) : PbrFeatureMask{0};
         const auto e = AddMeshData(r, created[part].StoreId);
         if (!created[part].AuthoredCornerNormals.empty()) r.emplace<AuthoredCornerNormals>(e, std::move(created[part].AuthoredCornerNormals));
-        const bool mapped = std::ranges::any_of(layout.VariantMappings, [](const auto &mapping) { return std::ranges::any_of(mapping, [](const auto &m) { return m.has_value(); }); });
         r.emplace<MeshSourceLayout>(e, std::move(layout));
-        if (mapped) r.emplace<HasVariantMappings>(e);
+        auto &mappings = part_mappings[part];
+        const bool mapped = std::ranges::any_of(mappings.Mappings, [](const auto &mapping) { return std::ranges::any_of(mapping, [](const auto &m) { return m.has_value(); }); });
+        if (mapped) r.emplace<MaterialVariantMappings>(e, std::move(mappings));
         if (features != 0) r.emplace<PbrMeshFeatures>(e, features);
         entities[parts[part].Mesh][size_t(parts[part].Kind)] = e;
     }
@@ -1696,7 +1671,7 @@ void ImportNodePhysics(state::Registry &r, const fastgltf::Asset &asset, const I
     }
 }
 
-void ImportAudio(state::Registry &r, const fastgltf::Asset &asset, const ImportedObjects &objects) {
+void ImportAudio(state::Registry &r, const fastgltf::Asset &asset, const ImportedObjects &objects, const SourceAssets &sa) {
     if (asset.modalModels.empty() && asset.acousticSurfaces.empty()) return;
 
     std::vector<AcousticMaterial> acoustic_materials;
@@ -1794,9 +1769,9 @@ void ImportAudio(state::Registry &r, const fastgltf::Asset &asset, const Importe
             .SampleSpacing = float(s.sampleSpacing.value_or(0.0)),
         };
         if (const auto profile = ToIndex(s.profile, asset.accessors.size())) surface.Profile = read_scalars(*profile);
-        if (const auto texture = s.normalTexture.has_value() ? ToIndex(s.normalTexture->textureIndex, asset.textures.size()) : std::nullopt) {
+        if (const auto texture = s.normalTexture.has_value() ? ToIndex(s.normalTexture->textureIndex, sa.Textures.size()) : std::nullopt; texture && !sa.Textures[*texture].Images.empty()) {
             surface.NormalTexture = SurfaceNormalTexture{
-                .Texture = *texture,
+                .ImageEntity = sa.Textures[*texture].Images.front(),
                 .TexCoord = uint32_t(s.normalTexture->texCoordIndex),
                 .Scale = float(s.normalTexture->scale),
             };
@@ -2113,9 +2088,20 @@ bool ImportAnimations(state::Registry &r, const fastgltf::Asset &asset, const Im
                 if (const auto object = objects.Of(index); object != state::Null) targets.emplace_back(object, row->Target);
                 break;
             }
-            case gltf::PointerSpace::Material:
-                if (index < material_by_source.size()) targets.emplace_back(material_by_source[index], row->Target);
+            case gltf::PointerSpace::Material: {
+                if (index >= material_by_source.size()) break;
+                targets.emplace_back(material_by_source[index], row->Target);
+                // The slots glTF packs into another slot's texture take that texture's transform.
+                const auto mirror = [&](size_t from, size_t to) {
+                    if (row->Target.Offset < from || row->Target.Offset >= from + sizeof(::TextureInfo)) return;
+                    auto target = row->Target;
+                    target.Offset = uint16_t(target.Offset - from + to);
+                    targets.emplace_back(material_by_source[index], target);
+                };
+                mirror(offsetof(PBRMaterial, RoughnessTexture), offsetof(PBRMaterial, MetallicTexture));
+                mirror(offsetof(PBRMaterial, BaseColorTexture), offsetof(PBRMaterial, OpacityTexture));
                 break;
+            }
             case gltf::PointerSpace::ImageLight:
                 for (uint32_t si = 0; si < asset.scenes.size(); ++si) {
                     if (ToIndex(asset.scenes[si].imageBasedLightIndex, asset.imageBasedLights.size()) == index) targets.emplace_back(scene_entities[si], row->Target);
@@ -2223,8 +2209,8 @@ std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &sourc
     const auto scene_index = uint32_t(asset.defaultScene.value_or(0));
     if (scene_index >= asset.scenes.size()) return std::unexpected{LoadError{.Message = std::format("glTF '{}' has invalid default scene index.", source_path.string())}};
 
-    auto source_assets = ReadSourceAssets(r, asset, stored_path, std::move(extras));
-    if (!source_assets) return std::unexpected{LoadError{.Message = std::move(source_assets.error())}};
+    auto source_images = ReadImages(r, asset, stored_path);
+    if (!source_images) return std::unexpected{LoadError{.Message = std::move(source_images.error())}};
     auto source_materials = ReadMaterials(asset);
 
     std::vector<std::expected<SourceMesh, std::string>> read_meshes(asset.meshes.size());
@@ -2263,11 +2249,21 @@ std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &sourc
     } else {
         r.remove<::MaterialVariants>(state::Document);
     }
-    auto materials = ImportMaterials(r, asset, *source_assets, source_materials.Materials, source_materials.Metas);
+    std::vector<state::Entity> images;
+    images.reserve(source_images->size());
+    for (uint32_t i = 0; i < source_images->size(); ++i) {
+        auto &image = (*source_images)[i];
+        images.push_back(AddImage(r, std::move(image.Source), image.MimeType, std::move(image.Name)));
+        if (const auto image_extras = extras.extract(ExtrasKey(uint32_t(fastgltf::Category::Images), i))) image.Meta.Extras = std::move(image_extras.mapped());
+        if (image.Meta.DataUri || image.Meta.DeclaredMimeType || !image.Meta.Extras.empty()) r.emplace<ImageSourceMeta>(images.back(), std::move(image.Meta));
+    }
+    auto source_assets = ReadSourceAssets(asset, std::move(extras));
+    ReadTextures(asset, images, source_assets);
+    auto materials = ImportMaterials(r, asset, source_assets, source_materials.Materials, source_materials.Metas);
     const auto mesh_entities = ImportMeshes(r, source_meshes, materials);
     const auto objects = ImportObjects(r, asset, plan, mesh_entities, scene_index);
     ImportNodePhysics(r, asset, objects, mesh_entities, physics);
-    ImportAudio(r, asset, objects);
+    ImportAudio(r, asset, objects, source_assets);
     const auto armatures = ImportArmatures(r, asset, plan, *armature_plans, objects, source_path.stem().string());
     std::vector<state::Entity> scene_entities(asset.scenes.size(), acting);
     for (uint32_t i = 0; i < asset.scenes.size(); ++i) {
@@ -2282,7 +2278,7 @@ std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &sourc
     for (uint32_t i = 0; i < asset.scenes.size(); ++i) {
         if (const auto light = ToIndex(asset.scenes[i].imageBasedLightIndex, asset.imageBasedLights.size())) {
             const auto &src_ibl = asset.imageBasedLights[*light];
-            r.emplace_or_replace<ImageLight>(scene_entities[i], ImageLight{Normalize(std::bit_cast<quat>(src_ibl.rotation)), std::max(0.f, src_ibl.intensity), *light});
+            r.emplace_or_replace<ImageLight>(scene_entities[i], ImageLight{Normalize(std::bit_cast<quat>(src_ibl.rotation)), std::max(0.f, src_ibl.intensity), ConvertIBL(src_ibl, *light, images)});
         } else {
             r.remove<ImageLight>(scene_entities[i]);
         }
@@ -2304,7 +2300,7 @@ std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &sourc
         }
         SelectObjects(r, std::move(selected));
     }
-    r.emplace_or_replace<SourceAssets>(state::Document, std::move(*source_assets));
+    r.emplace_or_replace<SourceAssets>(state::Document, std::move(source_assets));
 
     return LoadResult{.FirstCameraObject = objects.FirstCamera, .ImportedAnimation = imported_animation};
 }

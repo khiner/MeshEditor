@@ -5,6 +5,7 @@
 
 #include "File.h"
 #include "Profile.h"
+#include "SortUnique.h"
 #include "Variant.h"
 #include "action/Errors.h"
 #include "audio/AcousticMaterial.h"
@@ -20,6 +21,9 @@
 #include "mesh/Primitives.h"
 #include "numeric/Angles.h"
 #include "object/ObjectOps.h"
+#include "render/Image.h"
+#include "render/LightComponents.h"
+#include "render/MaterialComponents.h"
 #include "scene/Defaults.h"
 #include "timeline/Timeline.h"
 #include "viewport/Viewport.h"
@@ -39,6 +43,16 @@ void LoadGltfFile(state::Registry &r, const std::filesystem::path &path) {
         return;
     }
 
+    // The face images of each prefiltered image light that no subgraph holds go in a document subgraph of the light's name.
+    for (const auto scene : SortedEntities(r.view<const ImageLight>())) {
+        const auto *light = std::get_if<PrefilteredImageLight>(&r.get<const ImageLight>(scene).Source);
+        if (!light) continue;
+        auto faces = std::ranges::to<std::vector>(std::views::join(light->SpecularImagesByMip));
+        std::erase(faces, state::Null);
+        SortUnique(faces);
+        const auto held = [&](state::Entity face) { return std::ranges::any_of(r.view<const graph::SubgraphItems>().each(), [&](const auto &entry) { return std::ranges::binary_search(std::get<1>(entry).Items, face); }); };
+        if (!faces.empty() && std::ranges::none_of(faces, held)) graph::CreateSubgraphOfItems(r, state::Document, std::move(faces), {}, light->Name);
+    }
     // A live load looks through the first camera, which the active viewport takes in its next frame step.
     if (result->FirstCameraObject != state::Null) r.get_or_emplace<PendingViewSetup>(state::Document).LookThroughEntity = result->FirstCameraObject;
     if (result->ImportedAnimation) {
@@ -77,7 +91,7 @@ void Apply(state::Registry &r, const Action &action) {
                 for (const auto &unbaked : bake.Unbaked) Fail(r, std::format("Saved glTF file '{}': {}", a.Path.string(), unbaked));
             },
             [&](const SaveMaterialX &a) {
-                if (!r.valid(a.Material) || !r.all_of<graph::MaterialGraph>(a.Material)) return Fail(r, "The material has no node graph");
+                if (!r.valid(a.Material) || !r.all_of<Material>(a.Material)) return Fail(r, "The entity is not a material");
                 const auto text = graph::WriteMaterialX(r, a.Material);
                 if (!text) return Fail(r, std::format("Error saving MaterialX file '{}': {}", a.Path.string(), text.error()));
                 if (auto written = File::WriteAtomic(a.Path, std::as_bytes(std::span{*text})); !written) Fail(r, std::format("Error saving MaterialX file '{}': {}", a.Path.string(), written.error()));
@@ -93,7 +107,7 @@ void Apply(state::Registry &r, const Action &action) {
                 ClearMeshes(r);
                 // The dataset replaces the document's materials and textures along with its objects.
                 r.destroy(SortedEntities(r.view<const Material>()));
-                r.destroy(SortedEntities(r.view<const MaterializedTexture>()));
+                r.destroy(SortedEntities(r.view<const Image>()));
                 const auto imported = ImportMesh(
                     r,
                     source->Mesh,

@@ -1,0 +1,64 @@
+#include "render/Image.h"
+#include "File.h"
+#include "Variant.h"
+#include "mesh/MeshStore.h"
+#include "metal/Bindless.h"
+#include "project/Assets.h"
+#include "render/GpuBuffers.h"
+
+#include "state/Registry.h"
+
+state::Entity AddImage(state::Registry &r, std::variant<std::string, std::vector<std::byte>> source, MimeType mime_type, std::string name) {
+    const auto e = r.create();
+    r.emplace<Image>(e, std::move(source), mime_type, std::move(name), r.Resources.get<mtl::BindlessSet>().Allocate(SlotType::Texture));
+    return e;
+}
+
+state::Entity ImageAt(const state::Registry &r, uint32_t slot) {
+    if (slot == InvalidSlot) return state::Null;
+    for (const auto [e, image] : r.view<const Image>().each()) {
+        if (image.Slot == slot) return e;
+    }
+    return state::Null;
+}
+
+std::expected<std::span<const std::byte>, std::string> EncodedImageBytes(const state::Registry &r, const Image &image, std::vector<std::byte> &storage) {
+    return std::visit(
+        overloaded{
+            [&](const std::string &path) -> std::expected<std::span<const std::byte>, std::string> {
+                auto file = File::Read(project::ResolveAsset(r, path));
+                if (!file) return std::unexpected{std::move(file.error())};
+                storage = std::move(*file);
+                return std::span<const std::byte>{storage};
+            },
+            [](const std::vector<std::byte> &bytes) -> std::expected<std::span<const std::byte>, std::string> { return std::span{bytes}; },
+        },
+        image.Source
+    );
+}
+
+std::optional<DecodedImage> DecodeImageRgba8(const state::Registry &r, state::Entity entity) {
+    const auto *image = r.valid(entity) ? r.try_get<const Image>(entity) : nullptr;
+    if (!image) return {};
+    std::vector<std::byte> storage;
+    const auto bytes = EncodedImageBytes(r, *image, storage);
+    if (!bytes) return {};
+    auto decoded = DecodeImageRgba8(*bytes, image->Name);
+    return decoded ? std::optional{std::move(*decoded)} : std::nullopt;
+}
+
+std::optional<NormalMapRef> MeshMaterialNormalMap(const state::Registry &r, state::Entity mesh_entity) {
+    const auto mesh = TryGetMesh(r, mesh_entity);
+    if (!mesh) return {};
+    const auto &meshes = r.Resources.get<const MeshStore>();
+    const auto materials = meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(mesh->GetStoreId()).PrimitiveMaterials);
+    if (materials.empty()) return {};
+
+    // Material bindings contain the remapped GPU indices.
+    const uint32_t material = materials.front();
+    if (material >= r.Resources.get<const MaterialRecords>().Count<PBRMaterial>()) return {};
+    const auto &pbr = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[material];
+    const auto image = ImageAt(r, pbr.NormalTexture.Slot);
+    if (image == state::Null) return {};
+    return NormalMapRef{.ImageEntity = image, .TexCoord = pbr.NormalTexture.TexCoord, .Scale = pbr.NormalScale};
+}

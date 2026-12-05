@@ -19,6 +19,7 @@
 #include "graph/Graph.h"
 #include "physics/PhysicsUi.h"
 #include "render/GpuBufferOps.h"
+#include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "scene/CameraLens.h"
@@ -677,80 +678,59 @@ void RenderDocumentControls(state::Registry &r) {
         if (!sa->ExtensionsRequired.empty() && CollapsingHeader("Extensions required", ImGuiTreeNodeFlags_DefaultOpen)) {
             for (const auto &e : sa->ExtensionsRequired) BulletText("%s", e.c_str());
         }
-        if (!sa->Images.empty() && CollapsingHeader("Image registry")) {
-            MetaTable("Images", {"#", "Name", "Mime", "Source", "Bytes"}, sa->Images.size(), [&](size_t i) {
-                const auto &img = sa->Images[i];
-                TableNextColumn();
-                Text("%zu", i);
-                TableNextColumn();
-                TextUnformatted(img.Name.c_str());
-                TableNextColumn();
-                TextUnformatted(img.MimeType == gltf::MimeType::None ? "—" : gltf::MimeTypeString(img.MimeType).data());
-                TableNextColumn();
-                if (img.Source == gltf::Image::SourceKind::DataUri) TextUnformatted("data URI");
-                else if (!img.SourcePath.empty()) TextUnformatted(img.SourcePath.c_str());
-                else TextUnformatted("embedded");
-                TableNextColumn();
-                if (img.Bytes.empty()) TextUnformatted(img.SourcePath.empty() ? "—" : "external");
-                else Text("%zu", img.Bytes.size());
-                if (img.IsDirty) {
-                    SameLine();
-                    TextUnformatted("(dirty)");
-                }
-            });
-        }
-        if (!sa->Textures.empty() && CollapsingHeader("Texture registry")) {
-            const auto idx_or_dash = [](const std::optional<uint32_t> &i) {
-                return i ? std::format("{}", *i) : std::string{"—"};
-            };
-            MetaTable("Textures", {"#", "Name", "Sampler", "Image (default/WebP/Basisu/DDS)"}, sa->Textures.size(), [&](size_t i) {
-                const auto &t = sa->Textures[i];
-                TableNextColumn();
-                Text("%zu", i);
-                TableNextColumn();
-                TextUnformatted(t.Name.c_str());
-                TableNextColumn();
-                TextUnformatted(idx_or_dash(t.SamplerIndex).c_str());
-                TableNextColumn();
-                Text("%s / %s / %s / %s", idx_or_dash(t.ImageIndex).c_str(), idx_or_dash(t.WebpImageIndex).c_str(), idx_or_dash(t.BasisuImageIndex).c_str(), idx_or_dash(t.DdsImageIndex).c_str());
-            });
-        }
-        if (!sa->Samplers.empty() && CollapsingHeader("Sampler registry")) {
-            const auto filter_name = [](gltf::Filter f) -> std::string_view {
-                using F = gltf::Filter;
-                switch (f) {
-                    case F::Nearest: return "Nearest";
-                    case F::Linear: return "Linear";
-                    case F::NearestMipMapNearest: return "Nearest/Nearest";
-                    case F::LinearMipMapNearest: return "Linear/Nearest";
-                    case F::NearestMipMapLinear: return "Nearest/Linear";
-                    case F::LinearMipMapLinear: return "Linear/Linear";
-                }
-                return "?";
-            };
-            const auto wrap_name = [](gltf::Wrap w) -> std::string_view {
-                using W = gltf::Wrap;
-                switch (w) {
-                    case W::ClampToEdge: return "Clamp";
-                    case W::MirroredRepeat: return "Mirror";
-                    case W::Repeat: return "Repeat";
-                }
-                return "?";
-            };
-            MetaTable("Samplers", {"#", "Name", "Mag", "Min", "Wrap S/T"}, sa->Samplers.size(), [&](size_t i) {
-                const auto &s = sa->Samplers[i];
-                TableNextColumn();
-                Text("%zu", i);
-                TableNextColumn();
-                TextUnformatted(s.Name.c_str());
-                TableNextColumn();
-                TextUnformatted(s.MagFilter ? filter_name(*s.MagFilter).data() : "—");
-                TableNextColumn();
-                TextUnformatted(s.MinFilter ? filter_name(*s.MinFilter).data() : "—");
-                TableNextColumn();
-                Text("%s / %s", wrap_name(s.WrapS).data(), wrap_name(s.WrapT).data());
-            });
-        }
+    }
+    std::vector<state::Entity> images{std::from_range, r.view<const ::Image>()};
+    std::ranges::sort(images, {}, [&](state::Entity e) { return r.get<const ::Image>(e).Slot; });
+    const auto image_name = [&](state::Entity e) {
+        const auto *image = r.valid(e) ? r.try_get<const ::Image>(e) : nullptr;
+        return !image ? std::string{"Deleted"} : image->Name.empty() ? std::format("Image {}", image->Slot) :
+                                                                       image->Name;
+    };
+    if (!images.empty() && CollapsingHeader("Images")) {
+        MetaTable("Images", {"Slot", "Name", "Mime", "Source", "Bytes"}, images.size(), [&](size_t i) {
+            const auto &image = r.get<const ::Image>(images[i]);
+            const auto *file = std::get_if<std::string>(&image.Source);
+            TableNextColumn();
+            Text("%u", image.Slot);
+            TableNextColumn();
+            TextUnformatted(image.Name.c_str());
+            TableNextColumn();
+            TextUnformatted(image.MimeType == MimeType::None ? "None" : MimeTypeString(image.MimeType).data());
+            TableNextColumn();
+            TextUnformatted(file ? file->c_str() : "embedded");
+            TableNextColumn();
+            if (file) TextUnformatted("external");
+            else Text("%zu", std::get<std::vector<std::byte>>(image.Source).size());
+        });
+    }
+    const auto *sa = r.try_get<const gltf::SourceAssets>(state::Document);
+    if (sa && !sa->Textures.empty() && CollapsingHeader("glTF textures")) {
+        MetaTable("Textures", {"#", "Name", "Sampler", "Images"}, sa->Textures.size(), [&](size_t i) {
+            const auto &t = sa->Textures[i];
+            TableNextColumn();
+            Text("%zu", i);
+            TableNextColumn();
+            TextUnformatted(t.Name.c_str());
+            TableNextColumn();
+            TextUnformatted(t.Sampler ? std::format("{}", *t.Sampler).c_str() : "None");
+            TableNextColumn();
+            TextUnformatted(t.Images.empty() ? "None" : std::format("{}", t.Images | std::views::transform(image_name)).c_str());
+        });
+    }
+    if (sa && !sa->Samplers.empty() && CollapsingHeader("glTF samplers")) {
+        MetaTable("Samplers", {"#", "Name", "Mag", "Min", "Wrap S/T"}, sa->Samplers.size(), [&](size_t i) {
+            const auto &s = sa->Samplers[i];
+            TableNextColumn();
+            Text("%zu", i);
+            TableNextColumn();
+            TextUnformatted(s.Name.c_str());
+            TableNextColumn();
+            TextUnformatted(s.MagFilter ? field::EnumLabel(*s.MagFilter) : "None");
+            TableNextColumn();
+            TextUnformatted(s.MinFilter ? field::EnumLabel(*s.MinFilter) : "None");
+            TableNextColumn();
+            Text("%s / %s", field::EnumLabel(s.WrapS), field::EnumLabel(s.WrapT));
+        });
     }
 }
 

@@ -30,6 +30,8 @@ enum class PbrFeature : uint32_t {
     // A surface decode reads only those sets.
     Textures,
     UvSets,
+    // A material reads its textures in a layout other than glTF's: metallic and roughness from different textures, coverage from other than the base color texture's alpha, or another channel than glTF reads.
+    TextureChannels,
     // These two select pipelines on the CPU.
     BoundedAreaShadows,
     RayTracing,

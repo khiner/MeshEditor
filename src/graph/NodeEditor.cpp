@@ -2595,7 +2595,7 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
         const auto &port = *DeclaredPort(op.Node, declaration, name, true);
         const auto literal = op.Literals.find(name);
         const auto type = literal != op.Literals.end() ? literal->second : port.Type;
-        // An input that takes an image or values reads an image while it holds a texture.
+        // An input that takes an image or values reads an image while it holds one.
         const bool image = socket.Types == TypeBit(DataType::Image) || op.Images.contains(name);
         const auto hovered = [&](const char *status) {
             if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = image ? "Image" : TypeTitle(type), .Help = port.Doc.empty() ? nullptr : port.Doc.c_str(), .Status = status};
@@ -2606,14 +2606,20 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
             hovered("Linked");
         } else if (image) {
             const auto held = op.Images.find(name);
-            const auto textures = [&] {
+            const auto read = held == op.Images.end() ? ImageRead{} : held->second;
+            const auto images = [&] {
                 std::vector<state::Entity> choices{state::Null};
-                choices.append_range(SortedEntities(r.view<const MaterializedTexture>()));
+                choices.append_range(SortedEntities(r.view<const ::Image>()));
                 return choices;
             };
-            ui::ChoiceCombo(label, held == op.Images.end() ? state::Null : held->second, textures, [&](state::Entity e) { return e == state::Null ? std::string{"None"} : ItemName(r, e); }, [&](state::Entity e) {
-                if (interactive) action::Emit(set_input(name, e)); });
-            if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = "Image", .Help = "Document texture the input reads while unlinked. Without one, the node gives its default."};
+            ui::ChoiceCombo(label, read.ImageEntity, images, [&](state::Entity e) { return e == state::Null ? std::string{"None"} : ItemName(r, e); }, [&](state::Entity e) {
+                if (interactive) action::Emit(set_input(name, ImageRead{e, read.Srgb})); });
+            if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = "Image", .Help = "Document image the input reads while unlinked. Without one, the node gives its default."};
+            if (read.ImageEntity != state::Null) {
+                bool srgb = read.Srgb;
+                if (Checkbox("sRGB", &srgb) && interactive) action::Emit(set_input(name, ImageRead{read.ImageEntity, srgb}));
+                if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = "sRGB", .Path = label, .Help = "Decode the image's values from sRGB to linear."};
+            }
         } else if (literal == op.Literals.end() && port.DefaultGeomProp) {
             TextDisabled("%s: %s", label, lib.GeomProps[*port.DefaultGeomProp].Name.c_str());
             hovered("Reads this geometric property while unlinked");
@@ -2637,12 +2643,12 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
                         if (Selectable(TypeTitle(choice), choice == type) && choice != type && interactive) action::Emit(set_input(name, OpLiteral{choice, ConvertLiteral(type, words, choice)}));
                     }
                     if (images) {
-                        const auto textures = SortedEntities(r.view<const MaterializedTexture>());
-                        if (Selectable("Image", false, textures.empty() ? ImGuiSelectableFlags_Disabled : ImGuiSelectableFlags_None) && interactive) action::Emit(set_input(name, textures.front()));
+                        const auto document_images = SortedEntities(r.view<const ::Image>());
+                        if (Selectable("Image", false, document_images.empty() ? ImGuiSelectableFlags_Disabled : ImGuiSelectableFlags_None) && interactive) action::Emit(set_input(name, ImageRead{document_images.front()}));
                     }
                     EndCombo();
                 }
-                if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = "Type", .Path = label, .Help = images ? "Value type of the input's literal, or Image to read a texture of the document. Choosing another value type converts the value." : "Value type of the input's literal. Choosing another type converts the value."};
+                if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = "Type", .Path = label, .Help = images ? "Value type of the input's literal, or Image to read an image of the document. Choosing another value type converts the value." : "Value type of the input's literal. Choosing another type converts the value."};
                 SameLine();
                 PushItemWidth(std::max(1.f, CalcItemWidth() - width - GetStyle().ItemSpacing.x));
             }
@@ -2789,7 +2795,7 @@ void DrawNodeImage(state::Registry &r, NodesPanel &panel, const NodePage &page, 
     }
     HoldShownImage(r, panel.NodeImage, image->Hold);
     const float width = ScrolledContentWidth();
-    Image(ImTextureRef{mtl::ImGuiTextureId(image->Shown)}, {width, width * float(image->Height) / float(image->Width)});
+    ImGui::Image(ImTextureRef{mtl::ImGuiTextureId(image->Shown)}, {width, width * float(image->Height) / float(image->Width)});
 }
 // Draws the node's parameters, op inputs and inline selection, and a built-in subgraph's node shows them read-only.
 void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page, uint32_t node, bool interactive) {
@@ -2883,7 +2889,7 @@ void DrawMaterialPreview(state::Registry &r, state::Entity material, std::span<c
     const float width = std::floor(std::min(ScrolledContentWidth(), GetFontSize() * 16.f));
     if (width < 1.f) return;
     if (const auto *image = ShowMaterialPreview(r, material, path, uvec2{uint32_t(width)})) {
-        Image(ImTextureRef{mtl::ImGuiTextureId(**image)}, {width, width});
+        ImGui::Image(ImTextureRef{mtl::ImGuiTextureId(**image)}, {width, width});
     } else {
         // The pipelines the preview shades with are compiling.
         const auto corner = GetCursorScreenPos();

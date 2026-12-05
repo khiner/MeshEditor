@@ -333,7 +333,7 @@ std::expected<Graph, std::string> ParseGraph(const Library &lib, const xml::Elem
             if (!index) return Fail(std::format("node '{}' sets unknown input '{}'", node.Name, xml::Find(input, "name")));
             auto source = parse_source(input, inputs[*index].Type);
             if (!source) return Fail(std::format("node '{}' input {}", node.Name, source.error()));
-            node.Inputs.push_back({*index, std::move(*source)});
+            node.Inputs.push_back({*index, std::move(*source), std::string{xml::Find(input, "colorspace")}});
         }
     }
     std::vector<std::optional<Source>> outputs(d.Outputs.size());
@@ -947,10 +947,11 @@ std::string WriteMaterial(const Library &lib, const MaterialDocument &material, 
     for (const auto &node : graph.Nodes) {
         const auto &d = lib.Declarations[node.Declaration];
         auto element = NodeElement(d, node.Name);
-        for (const auto &[index, source] : node.Inputs) {
+        for (const auto &[index, source, color_space] : node.Inputs) {
             auto input = InputElement(d.Inputs[index].Name, d.Inputs[index].Type, {});
             if (const auto *from = std::get_if<NodeOutput>(&source)) link(input, *from);
             else input.Attributes.push_back({"value", FormatValue(d.Inputs[index].Type, std::get<Value>(source))});
+            if (!color_space.empty()) input.Attributes.push_back({"colorspace", color_space});
             element.Children.push_back(std::move(input));
         }
         nodegraph.Children.push_back(std::move(element));

@@ -20,19 +20,22 @@ struct BindlessSet {
     BindlessSet(const BindlessSet &);
     BindlessSet(BindlessSet &&) noexcept;
 
-    // A sampler slot comes from the far end of its array, which leaves the low end to the recorded sampler slots.
+    // The lowest free slot of the type.
     uint32_t Allocate(SlotType);
     uint32_t TryAllocate(SlotType); // InvalidSlot on capacity exhaustion, and no reservation remains.
-    // A sampler slot whose number the caller records in restorable state, the lowest free one among the recorded slots.
-    // Recorded numbers therefore depend on the recorded slots alone.
-    uint32_t AllocateRecordedSampler();
-    // Re-acquires a recorded sampler slot that restored state holds, or returns false for one already held.
-    bool ReserveRecordedSampler(uint32_t slot);
+    // Re-acquires a slot that restored state holds, or returns false for one already held.
+    bool Reserve(TypedSlot);
     void Release(TypedSlot);
+    // Releases every slot of the type.
+    void Clear(SlotType);
 
     void SetBuffer(uint32_t slot, MTL::Buffer *, uint64_t offset = 0);
     void SetTexture(uint32_t slot, MTL::Texture *);
+    // Sets the texture slot's views without and with sRGB decoding, where a null view reads no texture.
+    void SetTextureViews(uint32_t slot, MTL::Texture *linear, MTL::Texture *srgb);
     void SetSampler(TypedSlot, MTL::Texture *, MTL::SamplerState *);
+    // Sets the sampler of the packed sampling state.
+    void SetSamplerState(uint32_t sampling, MTL::SamplerState *);
 
     MTL::Buffer *Table() const { return ArgumentBuffer.get(); }
 
@@ -42,8 +45,6 @@ private:
     const Context &Ctx;
     NS::SharedPtr<MTL::Buffer> ArgumentBuffer;
     std::array<RangeAllocator, SlotTypeCount> Allocators;
-    // Index k is sampler slot capacity - 1 - k, and the two ends never meet.
-    RangeAllocator FarSamplers;
 };
 
 // Slots allocated from one set and released together when the owner goes away.

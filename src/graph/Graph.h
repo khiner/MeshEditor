@@ -16,6 +16,7 @@
 #include "mesh/NamedAttribute.h"
 #include "mesh/PrimitiveType.h"
 #include "project/store/Hash.h"
+#include "render/Image.h"
 
 #include <map>
 
@@ -297,13 +298,13 @@ inline state::Entity UserSubgraph(const SubgraphId &id) {
 // Output is the stored output type of a node whose input types do not determine it.
 // Literals holds the type of each value input set to a literal, whose value is in its graph's op value block.
 // Texts holds each string input that is set.
-// Images holds the document texture each unlinked image input reads, by input name.
+// Images holds the read of a document image of each unlinked image input, by input name.
 struct Op {
     std::string Node;
     std::optional<mx::Type> Output;
     std::map<std::string, mx::Type, std::less<>> Literals;
     std::map<std::string, std::string, std::less<>> Texts;
-    std::map<std::string, state::Entity, std::less<>> Images;
+    std::map<std::string, ImageRead, std::less<>> Images;
 };
 
 // A node's kind is its parameter component's index in this list.
@@ -398,6 +399,7 @@ inline constexpr Socket SurfaceSockets[]{
     {Float, In, Varying, false, "occlusion"},
     {Float, In, Varying, false, "specular"},
     {Color3, In, Varying, false, "specular_color"},
+    {Float, In, Varying, false, "alpha"},
     {Float, In, Varying, false, "iridescence"},
     {Float, In, Varying, false, "iridescence_thickness"},
     {Color3, In, Varying, false, "sheen_color"},
@@ -508,7 +510,7 @@ template<> inline constexpr KindSpec Kind<ObjectInfo>{.Sockets = detail::SourceS
 // A subgraph node's and an op node's sockets come from their subgraphs.
 template<> inline constexpr KindSpec Kind<SubgraphNode>{.Sockets = {}, .Help = "Uses a subgraph, whose ports are its inputs and outputs"};
 template<> inline constexpr KindSpec Kind<Op>{.Sockets = {}, .Group = KindGroup::Math, .Added = false, .Help = "Evaluates a MaterialX node on its inputs"};
-template<> inline constexpr KindSpec Kind<Surface>{.Sockets = detail::SurfaceSockets, .Added = false, .Help = "Computes the material's linked inputs at each surface point, and the material's own values set the rest, alpha and transmission always, since they decide visibility before the graph runs"};
+template<> inline constexpr KindSpec Kind<Surface>{.Sockets = detail::SurfaceSockets, .Added = false, .Help = "Computes the material's linked inputs at each surface point, and the material's own values set the rest. Transmission, and alpha in alpha masks and shadows, always take the material's values, since they decide visibility before the graph runs."};
 
 namespace detail {
 template<typename F> constexpr DataTypes TypesOf() {

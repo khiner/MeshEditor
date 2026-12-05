@@ -58,6 +58,8 @@ void RecordMeshStates(state::Registry &, std::span<const store::Hash128> states 
 void ReopenSourceState(state::Registry &, state::Entity mesh_entity);
 // Cooks the node's graph again from the node, after a write to its literals in the op value store.
 void InvalidateNode(state::Registry &, state::Entity node);
+// Cooks again each op occurrence that reads one of the images, whose textures changed.
+void NoteImageTextures(state::Registry &, std::span<const state::Entity> images);
 // Whether a cook since the last ClearCookDependence took a path whose result depends on the cooks before it.
 bool CooksDependOnEarlierCooks(const state::Registry &);
 void ClearCookDependence(state::Registry &);

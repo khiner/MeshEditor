@@ -68,7 +68,7 @@ enum class ReferenceKind : uint8_t {
     TriggerFilter,
     TriggerMember,
     Material,
-    Texture,
+    Image,
     InstanceSubgraph,
     FilterSystem,
     FilterCollideSystem

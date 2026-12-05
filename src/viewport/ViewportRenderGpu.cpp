@@ -1202,8 +1202,9 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         append(viewport.WorkspaceLightsUBO.GetSpan<std::byte>());
         for (const auto [_, shown] : r.view<const SceneBuffers>().each()) append(shown.States.GetSpan<std::byte>());
         for (const auto &texture : r.Resources.get<const TextureStore>().Textures) {
-            append(std::array{(*texture.Image)->gpuResourceID()._impl, texture.Sampler->gpuResourceID()._impl});
+            append(std::array{uint64_t(texture.Slot), texture.Texture ? (*texture.Texture)->gpuResourceID()._impl : 0u, texture.View ? (*texture.View)->gpuResourceID()._impl : 0u});
         }
+        append(r.Resources.get<const ActiveSamplerAnisotropy>().Value);
         append(meshes.Arenas().PrimitiveMaterials.Buffer.GetSpan<std::byte>());
         // A pattern's values are its inputs, as a material's record is its own.
         for (const auto values : patterns.Values) append(ShadingRegistry(r).Resources.get<const GpuBuffers>().OpValues.Get(values));
@@ -1526,7 +1527,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         }
         const bool glass_direct = (HasFeature(pbr_features, PbrFeature::SceneLights) && ray_view.UseSceneLightsRender && ray_view.LightCount) ||
             std::ranges::any_of(materials, [](const auto &m) {
-                                      return !m.Unlit && m.Transmission.Factor > 0.f && (m.Transmission.Factor < 1.f || m.Transmission.Texture.Slot != InvalidSlot || m.MetallicFactor > 0.f || (m.EmissiveStrength > 0.f && (m.EmissiveFactor.x > 0.f || m.EmissiveFactor.y > 0.f || m.EmissiveFactor.z > 0.f)));
+                                      return !m.Unlit && m.Transmission.Factor > 0.f && (m.Transmission.Factor < 1.f || m.Transmission.Texture.Texture.Slot != InvalidSlot || m.MetallicFactor > 0.f || (m.EmissiveStrength > 0.f && (m.EmissiveFactor.x > 0.f || m.EmissiveFactor.y > 0.f || m.EmissiveFactor.z > 0.f)));
                                   });
         const uint32_t lobes = ray_lobes + uint32_t(ray_glass && glass_direct);
         const auto tiles = RayTileOffset(main_extent.Width, main_extent.Height);
@@ -2419,7 +2420,7 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     const bool many_shadow_samples = display.RayTracing.ShadowSamples > 1;
     const bool is_edit_mode = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
     const bool show_rendered = !WorkbenchShading(display.ViewportShading);
-    FrameShading shading{.Display = display, .Features = (r.Resources.get<const GpuSceneState>().MeshPbrFeatures & MeshMaterialFeatures) | TextureCoordinateFeatures(r)};
+    FrameShading shading{.Display = display, .Features = (r.Resources.get<const GpuSceneState>().MeshPbrFeatures & MeshMaterialFeatures) | TextureFeatures(r)};
     auto &features = shading.Features;
     auto &usage = shading.Usage;
     if (lighting.UseSceneLights) features |= PbrFeature::SceneLights;

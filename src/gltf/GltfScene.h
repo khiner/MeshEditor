@@ -20,10 +20,14 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace fastgltf {
 class Asset;
 } // namespace fastgltf
+namespace graph {
+struct BakedMaterial;
+} // namespace graph
 // Distinguishes topology entities that share a source mesh.
 enum class MeshKind : uint8_t {
     Triangles,
@@ -54,10 +58,6 @@ struct SourceIndex {
 struct MeshSourceLayout {
     std::vector<uint32_t> AttributeFlags;
     std::vector<uint8_t> HasSourceIndices;
-    // Materials used without a matching active variant override.
-    std::vector<state::Entity> DefaultMaterials;
-    // Primitive-major optional material overrides indexed by variant.
-    std::vector<std::vector<std::optional<state::Entity>>> VariantMappings;
     uint8_t Colors0ComponentCount{};
     // Target-major tangent deltas omitted from MorphTargetVertex.
     std::vector<vec3> MorphTangentDeltas;
@@ -65,9 +65,6 @@ struct MeshSourceLayout {
     MeshKind Kind{MeshKind::Triangles};
     std::string Name;
 };
-
-// A mesh whose source layout maps some primitive's material for some variant.
-struct HasVariantMappings {};
 
 namespace gltf {
 struct LoadError {
@@ -80,34 +77,18 @@ struct LoadResult {
     bool ImportedAnimation{false};
 };
 
-// An input a material's node graph computes, evaluated at each texel of a Width by Height grid: over the first texture coordinates of Mesh, or with a null Mesh over the unit square of texture coordinates, where the input's values depend on no mesh.
-// Texels holds Components floats per texel, row by row from the top, in the material's units.
-struct BakedInput {
-    PbrInput Input;
-    state::Entity Mesh;
-    uint32_t Width, Height, Components;
-    std::vector<float> Texels;
-};
-// The inputs a material's graph computes for a mesh that draws it and has texture coordinates.
-// The meshes that draw a material share its inputs that depend on no mesh, and no input shares its texture with an input that holds a texture of its own, as BakeConflict tells.
-struct BakedMaterial {
-    state::Entity Material, Mesh;
-    std::vector<std::shared_ptr<const BakedInput>> Inputs;
-};
 // Why the inputs a material's graph computes cannot pack into its glTF textures, or none: an input that shares a texture with a computed input holds a texture of its own.
 std::optional<std::string> BakeConflict(const state::Registry &, state::Entity material, std::span<const PbrInput> computed);
 
 struct SaveOptions {
-    uint8_t LossyImageQuality{75}; // Range 1-100; ignored for PNG.
     // Each mesh's primitives drawing a material listed here for it export a material whose textures hold the baked inputs.
     // Meshes whose baked inputs are the same share one such material, and materials share the texture of the same inputs.
-    std::span<const BakedMaterial> Baked{};
+    std::span<const graph::BakedMaterial> Baked{};
 };
 
 // Parses and validates the whole document before creating any entity or touching any store, so a failed load leaves the scene unchanged.
 // The default scene's roots join the frame's scene, and every other source scene becomes a scene of its own.
 std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &, state::Registry &);
-// Re-encodes dirty images through the Metal context when one is registered.
 std::expected<void, std::string> SaveGltf(const std::filesystem::path &, const state::Registry &, SaveOptions = {});
 
 // Parses with import extensions, loads external buffers, and decodes meshopt buffer views.

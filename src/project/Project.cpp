@@ -7,7 +7,6 @@
 #include "armature/ArmatureComponents.h"
 #include "editor/AudioIntegration.h"
 #include "gizmo/GizmoInteraction.h"
-#include "gltf/SourceAssets.h"
 #include "graph/Cook.h"
 #include "graph/Graph.h"
 #include "mesh/MeshComponents.h"
@@ -16,6 +15,7 @@
 #include "render/GpuBufferOps.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
+#include "render/Image.h"
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"
 #include "render/Textures.h"
@@ -374,7 +374,7 @@ void Project::AfterRestore() {
         explicit ReadOnly(state::Registry &r) : R(r) { R.DocumentReadOnly = true; }
         ~ReadOnly() { R.DocumentReadOnly = false; }
     } read_only{R};
-    bool sources_changed = false, manifest_changed = false;
+    bool images_changed = false;
     std::vector<state::Entity> restored_meshes, deformed;
     for (const auto &[type, entity, event] : Entities.TakeChanges()) {
         if (type == state::Type<MorphWeightRange>() || type == state::Type<ObjectGeometry>()) deformed.push_back(entity);
@@ -385,19 +385,13 @@ void Project::AfterRestore() {
         const bool drawn_record = type == state::Type<MeshHandle>() || type == state::Type<EvaluatedMesh>() || type == state::Type<VertexStoreId>();
         // A mesh that still draws reconciles a changed vertex store through its storage changes.
         if (drawn_record && R.valid(entity) && !R.all_of<graph::GraphNode>(entity) && (type != state::Type<VertexStoreId>() || !DrawsMesh(R, entity))) restored_meshes.push_back(entity);
-        sources_changed |= type == state::Type<gltf::SourceAssets>();
-        manifest_changed |= type == state::Type<MaterializedTexture>();
+        images_changed |= type == state::Type<Image>();
     }
-    // Restored sources can contain other pixels at a manifest's slots, so every texture and the IBL decode again.
-    if (sources_changed) {
-        ReleaseImportedTextures(R);
+    // Restored image nodes hold their texture slots, and the image lights that read them decode again.
+    if (images_changed) {
+        ReserveImageSlots(R);
         ResetImportedEnvironments(R);
-    } else if (manifest_changed) {
-        std::vector<MaterializedTexture> listed;
-        for (const auto [_, texture] : R.view<const MaterializedTexture>().each()) listed.push_back(texture);
-        ReleaseUnlistedTextures(R, listed);
     }
-    if (sources_changed || manifest_changed) R.Resources.get<RenderChanges>().MaterializedTextures.emplace(state::Document);
     auto &buffers = R.Resources.get<GpuBuffers>();
     const bool materials_changed = !R.Resources.get<MaterialRecords>().History()->Trie.TakeChanged().empty();
     if (materials_changed) {

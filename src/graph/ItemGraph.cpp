@@ -5,15 +5,16 @@
 #include "action/Scene.h"
 #include "action/Selection.h"
 #include "armature/ArmatureComponents.h"
-#include "gltf/SourceAssets.h"
+#include "audio/ContactSurface.h"
 #include "graph/Graph.h"
 #include "mesh/MeshChanges.h"
 #include "object/ObjectOps.h"
 #include "physics/PhysicsTypes.h"
 #include "render/GpuBufferOps.h"
+#include "render/Image.h"
+#include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
-#include "render/Textures.h"
 #include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
@@ -27,7 +28,7 @@ state::Entity GraphRoot(const state::Registry &r, state::Entity graph) {
 namespace {
 // The kinds of entity the document page shows beside the document itself: the scenes, the items their objects share, and the subgraphs that subgraph nodes use.
 // A scene subgraph the document keeps for its instances shows there too, with the objects it holds.
-using DocumentKinds = TypeList<Scene, Material, MaterializedTexture, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription>;
+using DocumentKinds = TypeList<Scene, Material, Image, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription>;
 // Whether the document or the scene holds the item.
 bool IsLeaf(const state::Registry &r, state::Entity root, state::Entity e) {
     if (root == state::Document && (e == state::Document || (r.valid(e) && ([]<typename... Ks>(const state::Registry &r, state::Entity e, TypeList<Ks...>) { return r.any_of<Ks...>(e); }(r, e, DocumentKinds{}) || r.all_of<Subgraph, GraphNodes>(e))))) return true;
@@ -191,44 +192,6 @@ void ReleaseMaterial(state::Registry &r, uint32_t index) {
         r.Resources.get<MeshChanges>().Material.emplace(mesh);
     }
 }
-// Drops the source texture a deleted texture node materialized, and its image when no other source texture reads it, so an export leaves them out.
-// Every later index moves down by one wherever the document holds it.
-void RemoveSourceTexture(state::Registry &r, uint32_t texture) {
-    const auto *sources = r.try_get<const gltf::SourceAssets>(state::Document);
-    if (!sources || texture >= sources->Textures.size()) return;
-    static constexpr std::array Images{&gltf::Texture::ImageIndex, &gltf::Texture::WebpImageIndex, &gltf::Texture::BasisuImageIndex, &gltf::Texture::DdsImageIndex};
-    auto image = gltf::ResolveImageIndex(sources->Textures[texture]);
-    for (uint32_t other = 0; image && other < sources->Textures.size(); ++other) {
-        if (other != texture && std::ranges::any_of(Images, [&](auto member) { return sources->Textures[other].*member == image; })) image.reset();
-    }
-    const auto lower = [](uint32_t removed, uint32_t &index) {
-        if (index != InvalidSlot && index > removed) --index;
-    };
-    r.patch<gltf::SourceAssets>(state::Document, [&](auto &edited) {
-        edited.Textures.erase(edited.Textures.begin() + texture);
-        if (!image) return;
-        edited.Images.erase(edited.Images.begin() + *image);
-        for (auto &t : edited.Textures) {
-            for (const auto member : Images) {
-                if (t.*member) lower(*image, *(t.*member));
-            }
-        }
-    });
-    for (const auto e : SortedEntities(r.view<const MaterializedTexture>())) {
-        r.patch<MaterializedTexture>(e, [&](auto &t) {
-            lower(texture, t.SourceTextureIndex);
-            if (image) lower(*image, t.SourceImageIndex);
-        });
-    }
-    for (const auto e : SortedEntities(r.view<const gltf::MaterialSourceMeta>())) {
-        r.patch<gltf::MaterialSourceMeta>(e, [&](auto &meta) { for (auto &slot : meta.TextureSlots) lower(texture, slot); });
-    }
-    if (!image) return;
-    // The GPU textures and queued uploads identify their image by the same index.
-    auto &store = r.Resources.get<TextureStore>();
-    for (auto &entry : store.Textures) lower(*image, entry.SourceImageIndex);
-    for (auto &upload : store.PendingUploads) lower(*image, upload.ImageIndex);
-}
 } // namespace
 void Apply(state::Registry &r, const DeleteItems &a) {
     auto items = a.Items;
@@ -255,18 +218,27 @@ void Apply(state::Registry &r, const DeleteItems &a) {
         } else {
             if (const auto *material = r.try_get<const Material>(e)) ReleaseMaterial(r, material->Index);
             if (r.all_of<MaterialGraph>(e)) destroyed.append_range(NodesOf(r, e));
-            if (const auto *texture = r.try_get<const MaterializedTexture>(e)) {
+            if (r.all_of<Image>(e)) {
                 for (const auto &user : ReferencesTo(r, e)) Apply(r, AssignReference{user, state::Null});
-                // An op's image input that read the texture reads none.
+                // An op's image input that read the image reads none.
                 for (const auto op : SortedEntities(r.view<const Op>())) {
-                    if (std::ranges::contains(r.get<const Op>(op).Images | std::views::values, e)) r.patch<Op>(op, [&](Op &edited) { std::erase_if(edited.Images, [&](const auto &image) { return image.second == e; }); });
+                    const auto reads = [&](const auto &image) { return image.second.ImageEntity == e; };
+                    if (std::ranges::any_of(r.get<const Op>(op).Images, reads)) r.patch<Op>(op, [&](Op &edited) { std::erase_if(edited.Images, reads); });
                 }
-                // The GPU texture goes now, so the sampler slots in use always match the document's textures.
-                ReleaseTexture(r, texture->SamplerSlot);
-                // A texture node per color space can share one source texture, which goes with the last of them.
-                const auto source = texture->SourceTextureIndex;
-                const auto shares = [&](state::Entity other) { return other != e && r.get<const MaterializedTexture>(other).SourceTextureIndex == source; };
-                if (std::ranges::none_of(r.view<const MaterializedTexture>(), shares)) RemoveSourceTexture(r, source);
+                // An image light or a contact surface normal map that read the image reads none.
+                for (const auto scene : SortedEntities(r.view<const ImageLight>())) {
+                    auto light = r.get<const ImageLight>(scene);
+                    if (auto *prefiltered = std::get_if<PrefilteredImageLight>(&light.Source)) {
+                        for (auto &faces : prefiltered->SpecularImagesByMip) std::ranges::replace(faces, e, state::Null);
+                    } else if (auto *equirectangular = std::get_if<EquirectangularImageLight>(&light.Source); equirectangular && equirectangular->ImageEntity == e) {
+                        equirectangular->ImageEntity = state::Null;
+                    }
+                    if (light != r.get<const ImageLight>(scene)) r.replace<ImageLight>(scene, std::move(light));
+                }
+                for (const auto node : SortedEntities(r.view<const ContactSurface>())) {
+                    const auto &normal = r.get<const ContactSurface>(node).NormalTexture;
+                    if (normal && normal->ImageEntity == e) r.patch<ContactSurface>(node, [](ContactSurface &edited) { edited.NormalTexture->ImageEntity = state::Null; });
+                }
             }
             destroyed.push_back(e);
         }
@@ -343,16 +315,12 @@ void Apply(state::Registry &r, const MoveItems &a) {
 void Apply(state::Registry &r, const RenameItem &a) {
     auto e = a.Item;
     if (!r.valid(e)) return Fail(r, "The item does not exist");
-    if (r.all_of<MaterializedTexture>(e)) {
-        r.patch<MaterializedTexture>(e, [&](auto &texture) { texture.Params.Name = a.Name; });
-        return;
-    }
     const auto renamed = [&]<typename T> {
         if (!r.all_of<T>(e)) return false;
         r.patch<T>(e, [&](auto &value) { value.Name = a.Name; });
         return true;
     };
-    if ([&]<typename... Ts>(TypeList<Ts...>) { return (renamed.template operator()<Ts>() || ...); }(TypeList<Material, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription>{})) return;
+    if ([&]<typename... Ts>(TypeList<Ts...>) { return (renamed.template operator()<Ts>() || ...); }(TypeList<Material, Image, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription>{})) return;
     // Every other item has a unique name, and an instance's copy takes its from the object it copies.
     // A subgraph node takes its name from its user subgraph.
     if (const auto *subgraph = r.all_of<GraphNode>(e) ? r.try_get<const SubgraphNode>(e) : nullptr) {

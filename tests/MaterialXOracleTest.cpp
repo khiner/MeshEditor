@@ -5,6 +5,7 @@
 #include "metal/MetalCpp.h"
 #include "metal/MslSource.h"
 #include "metal/PassChain.h"
+#include "ops/TextureGraph.h"
 
 #include <MaterialXFormat/Util.h>
 #include <MaterialXGenMsl/MslShaderGenerator.h>
@@ -261,9 +262,32 @@ TestGraph DeclarationGraph(const mx::Library &lib, uint32_t declaration, Inputs 
     return t;
 }
 
+// The graph of the sample a material record takes of the image, whose varying value literals the program reads from its value block.
+// A uniform input keeps its literal, whose value the reference generator reads.
+TestGraph TextureTestGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type type, std::optional<uint32_t> channel) {
+    TestGraph t{.Graph = ops::TextureGraph(lib, texture, type, channel), .Images = 1u};
+    for (uint32_t n = 0; n < t.Graph.Nodes.size(); ++n) {
+        const auto &d = lib.Declarations[std::get<uint32_t>(t.Graph.Nodes[n].Op)];
+        for (auto &[name, source] : t.Graph.Nodes[n].Inputs) {
+            const auto *literal = std::get_if<ops::Literal>(&source);
+            const auto *words = literal ? std::get_if<std::vector<uint32_t>>(&literal->Value) : nullptr;
+            const auto port = std::ranges::find(d.Inputs, name, &mx::Port::Name);
+            if (!words || port->Uniform) continue;
+            const auto type = literal->Type;
+            t.Literals.push_back({n, uint32_t(port - d.Inputs.begin()), type, *words, t.Words});
+            source = ops::Word{type, t.Words};
+            t.Words += mx::Words(type);
+        }
+    }
+    return t;
+}
+
 // One evaluation of a test graph: its program on a domain, the literal words of each value set, and the per-point attribute and geometry words.
+// The reference samples its image with the address modes and filter `Sampler`.
 struct Case {
-    uint32_t Declaration;
+    std::optional<uint32_t> Declaration; // None for a texture graph
+    std::string Name;
+    std::array<std::string, 3> Sampler;
     Inputs Source;
     TestGraph Test;
     ops::Domain Domain;
@@ -387,7 +411,9 @@ ReferenceShader GenerateReference(const mx::Library &lib, const TestGraph &t) {
                 }
                 input->setInterfaceName(image_name);
             } else if (const auto *literal = std::get_if<ops::Literal>(&source)) {
-                input->setValueString(std::get<std::string>(literal->Value));
+                // A literal of words is a uniform integer.
+                const auto *words = std::get_if<std::vector<uint32_t>>(&literal->Value);
+                input->setValueString(words ? std::to_string(std::bit_cast<int32_t>(words->front())) : std::get<std::string>(literal->Value));
             } else {
                 const auto &l = *std::ranges::find_if(t.Literals, [&](const LiteralInput &l) { return l.Node == n && d.Inputs[l.Input].Name == name; });
                 input->setInterfaceName(interface_name(l));
@@ -484,8 +510,8 @@ ReferenceShader GenerateReference(const mx::Library &lib, const TestGraph &t) {
     }
     for (const auto &name : {ref::HW::PRIVATE_UNIFORMS, ref::HW::PUBLIC_UNIFORMS}) {
         const auto &block = stage.getUniformBlock(name);
-        if (block.empty()) continue;
-        loads += std::format("    {} {};\n", block.getName(), block.getInstance());
+        // The generator declares a block's structure for its values, which leaves out its images.
+        if (std::ranges::any_of(std::views::iota(0uz, block.size()), [&](size_t i) { return block[i]->getType().getName() != "filename"; })) loads += std::format("    {} {};\n", block.getName(), block.getInstance());
         for (size_t i = 0; i < block.size(); ++i) {
             const auto *port = block[i];
             const auto target = std::format("{}.{}", block.getInstance(), port->getVariable());
@@ -607,9 +633,19 @@ const boost::ut::suite MaterialXOracle = [] {
             mtl::Upload(image, 0u, std::as_bytes(std::span{texels}), ImageSize * 4u * sizeof(float));
         }
         const OpImageTexture image_texture{(*image)->gpuResourceID()._impl};
-        // A reference shader samples with the sampler of the address modes and filter of the first image node its declaration's definition holds, as MaterialX's renderer does.
         std::map<std::array<std::string, 3>, NS::SharedPtr<MTL::SamplerState>> image_samplers;
-        const auto image_sampler = [&](uint32_t declaration) {
+        const auto image_sampler = [&](const std::array<std::string, 3> &modes) {
+            auto &sampler = image_samplers[modes];
+            if (!sampler) {
+                const auto address = [](std::string_view mode) { return mode == "periodic" ? MTL::SamplerAddressModeRepeat : mode == "mirror" ? MTL::SamplerAddressModeMirrorRepeat :
+                                                                                                                                                MTL::SamplerAddressModeClampToEdge; };
+                const auto filter = modes[2] == "closest" ? MTL::SamplerMinMagFilterNearest : MTL::SamplerMinMagFilterLinear;
+                sampler = mtl::CreateSampler(f.Context, {.MinFilter = filter, .MagFilter = filter, .MipFilter = modes[2] == "closest" ? MTL::SamplerMipFilterNearest : MTL::SamplerMipFilterLinear, .AddressS = address(modes[0]), .AddressT = address(modes[1])});
+            }
+            return sampler.get();
+        };
+        // A declaration's reference samples with the address modes and filter of the first image node its definition holds, as MaterialX's renderer does.
+        const auto declaration_sampler = [&](uint32_t declaration) {
             std::array<std::string, 3> modes{"periodic", "periodic", "linear"};
             const std::array<std::string_view, 3> slot{"uaddressmode", "vaddressmode", "filtertype"};
             for (const auto &node : mx::Flatten(lib, declaration).Nodes) {
@@ -621,14 +657,7 @@ const boost::ut::suite MaterialXOracle = [] {
                 }
                 break;
             }
-            auto &sampler = image_samplers[modes];
-            if (!sampler) {
-                const auto address = [](std::string_view mode) { return mode == "periodic" ? MTL::SamplerAddressModeRepeat : mode == "mirror" ? MTL::SamplerAddressModeMirrorRepeat :
-                                                                                                                                                MTL::SamplerAddressModeClampToEdge; };
-                const auto filter = modes[2] == "closest" ? MTL::SamplerMinMagFilterNearest : MTL::SamplerMinMagFilterLinear;
-                sampler = mtl::CreateSampler(f.Context, {.MinFilter = filter, .MagFilter = filter, .MipFilter = modes[2] == "closest" ? MTL::SamplerMipFilterNearest : MTL::SamplerMipFilterLinear, .AddressS = address(modes[0]), .AddressT = address(modes[1])});
-            }
-            return sampler.get();
+            return modes;
         };
 
         // Named attributes of random words, by name, created on first use.
@@ -670,8 +699,28 @@ const boost::ut::suite MaterialXOracle = [] {
                     for (auto &set : values) {
                         for (const auto &l : test.Literals) set.push_back(l.Fixed.value_or(RandomWords(l.Type, rng)));
                     }
-                    cases.push_back({d, source, std::move(test), domain, std::move(*program), std::move(values), domain == ops::Domain::Point ? 1u : f.Count(domain)});
+                    cases.push_back({d, lib.Declarations[d].Name, declaration_sampler(d), source, std::move(test), domain, std::move(*program), std::move(values), domain == ops::Domain::Point ? 1u : f.Count(domain)});
                     break;
+                }
+            }
+        }
+        // The samples a material record takes of a texture, at each coordinate set, with and without a texture transform, as each type and each channel, under several wraps.
+        const std::array textures{TextureInfo{}, TextureInfo{.TexCoord = 1u}, TextureInfo{.TexCoord = 2u, .UvOffset = {.3f, -.2f}, .UvScale = {1.5f, .7f}, .UvRotation = .6f}, TextureInfo{.TexCoord = 3u, .UvRotation = -2.1f}};
+        const std::array<std::pair<mx::Type, std::optional<uint32_t>>, 8> samples{{{mx::Type::Color3, {}}, {mx::Type::Color4, {}}, {mx::Type::Float, {}}, {mx::Type::Vector3, {}}, {mx::Type::Float, 0u}, {mx::Type::Float, 1u}, {mx::Type::Float, 2u}, {mx::Type::Float, 3u}}};
+        const std::array<std::array<TextureWrap, 2>, 3> wraps{{{TextureWrap::Repeat, TextureWrap::Repeat}, {TextureWrap::ClampToEdge, TextureWrap::MirroredRepeat}, {TextureWrap::MirroredRepeat, TextureWrap::ClampToEdge}}};
+        for (auto texture : textures) {
+            for (const auto &[type, channel] : samples) {
+                for (const auto &[wrap_s, wrap_t] : wraps) {
+                    texture.Sampling = PackSampling({.WrapS = wrap_s, .WrapT = wrap_t});
+                    const std::array address{ops::AddressMode(wrap_s), ops::AddressMode(wrap_t)};
+                    auto test = TextureTestGraph(lib, texture, type, channel);
+                    auto program = ops::Compile(lib, test.Graph, ops::Domain::Corner);
+                    const auto name = std::format("texture set {} offset {} {} scale {} {} rotation {} {} channel {} {} {}", texture.TexCoord, texture.UvOffset.x, texture.UvOffset.y, texture.UvScale.x, texture.UvScale.y, texture.UvRotation, mx::Name(type), channel.value_or(4u), address[0], address[1]);
+                    expect(program.has_value()) << name;
+                    if (!program) continue;
+                    std::vector<std::vector<uint32_t>> values;
+                    for (const auto &l : test.Literals) values.push_back(*l.Fixed);
+                    cases.push_back({{}, name, {std::string{address[0]}, std::string{address[1]}, "linear"}, Inputs::Literals, std::move(test), ops::Domain::Corner, std::move(*program), {std::move(values)}, f.Count(ops::Domain::Corner)});
                 }
             }
         }
@@ -813,7 +862,7 @@ const boost::ut::suite MaterialXOracle = [] {
                 command.SetAddress(reference_inputs.Address() + input_offsets[i] * 4u, 0u);
                 command.SetAddress(reference_outputs.Address() + output_offsets[i] * 4u, 1u);
                 command.SetBytes(uint32_t(i), 2u);
-                command.SetSampler(image_sampler(c.Declaration), 0u);
+                command.SetSampler(image_sampler(c.Sampler), 0u);
                 const auto threads = uint32_t(c.Values.size()) * c.Points;
                 encoder->dispatchThreads(MTL::Size{threads, 1u, 1u}, MTL::Size{std::min(threads, 64u), 1u, 1u});
             }
@@ -828,12 +877,11 @@ const boost::ut::suite MaterialXOracle = [] {
         }
         for (size_t i = 0; i < cases.size(); ++i) {
             const auto &c = cases[i];
-            const auto &d = lib.Declarations[c.Declaration];
             const auto variant = InputsNames[uint32_t(c.Source)];
-            if (IsSkipped(d.Node)) continue;
-            expect(eq(shaders[i].Error, std::string{})) << d.Name << variant;
+            if (c.Declaration && IsSkipped(lib.Declarations[*c.Declaration].Node)) continue;
+            expect(eq(shaders[i].Error, std::string{})) << c.Name << variant;
             const auto theirs = std::span{out + output_offsets[i], c.Values.size() * c.Points * shaders[i].OutputWords};
-            expect(std::ranges::equal(mine[i], theirs)) << d.Name << variant;
+            expect(std::ranges::equal(mine[i], theirs)) << c.Name << variant;
         }
     };
 };

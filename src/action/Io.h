@@ -20,7 +20,7 @@ struct SaveGltf {
     std::filesystem::path Path;
     uint32_t BakeSize{1024};
 };
-// Writes the material and its node graph as a MaterialX document.
+// Writes the material, its textures and its node graph as a MaterialX document.
 struct SaveMaterialX {
     state::Entity Material;
     std::filesystem::path Path;

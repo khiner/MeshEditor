@@ -5,6 +5,7 @@
 #include "graph/BuiltinSubgraphs.h"
 #include "graph/InlineSelection.h"
 #include "graph/ItemGraph.h"
+#include "render/Image.h"
 #include "state/Entity.h"
 
 namespace mx {
@@ -175,7 +176,7 @@ struct RenameItem {
     std::string Name;
 };
 // Deletes the items of a scene or document page, and the items inside each subgraph among them.
-// A deleted material leaves its slots with the default material, and a deleted texture leaves the material fields that held it empty.
+// A deleted material leaves its slots with the default material, and a deleted image leaves each material field, op input, image light and contact surface that read it without an image.
 // The document, a bone, and a subgraph that a subgraph node uses stay.
 // A scene subgraph that an instance or a prototype uses moves to the document with its items.
 struct DeleteItems {
@@ -279,8 +280,8 @@ struct OpLiteral {
     mx::Type Type;
     std::vector<uint32_t> Words;
 };
-// What an unlinked op input reads: a literal, a string input's text, or the document texture an image input reads, which a null texture clears.
-using OpInputValue = std::variant<OpLiteral, std::string, state::Entity>;
+// What an unlinked op input reads: a literal, a string input's text, or an image input's read of a document image, which a null image clears.
+using OpInputValue = std::variant<OpLiteral, std::string, ImageRead>;
 // Sets the op's input of the name.
 struct SetOpInput {
     state::Entity Node;

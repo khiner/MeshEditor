@@ -262,7 +262,7 @@ inline RoutedMeshlet ClassifyMeshlet(
             if (!transmissive) {
                 result.Routes = RouteBit(alpha_mask ? MeshletRoute::Coverage : opaque_route);
             } else {
-                if (material.Transmission.Texture.Slot != InvalidSlot) result.Routes |= RouteBit(MeshletRoute::Coverage);
+                if (material.Transmission.Texture.Texture.Slot != InvalidSlot) result.Routes |= RouteBit(MeshletRoute::Coverage);
                 result.Routes |= RouteBit(MeshletRoute::Transmission);
             }
         }

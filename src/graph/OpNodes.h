@@ -134,11 +134,11 @@ struct OpRead {
     uint32_t From; // The plan node of the field
     uint16_t Socket;
 };
-// The image an image input of a graph node reads: an output of a node other than an op, or the document texture the input holds, or none.
+// The image an image input of a graph node reads: an output of a node other than an op, or the read of a document image the input holds, or none.
 struct OpImage {
     uint32_t From{NoNode}; // The plan node of an image output
     uint16_t Socket{};
-    state::Entity Texture{state::Null};
+    ImageRead Read{};
 };
 // An image a node's output holds: its texture, or none, its texels along each axis, and the components of its values.
 struct ImageValue {
@@ -147,10 +147,10 @@ struct ImageValue {
 };
 inline constexpr ImageValue NoImage{{}, 0u, 0u, 0u};
 OpImageTexture ImageTextureOf(MTL::Texture *);
-// The image of a document texture, whose values have four components, or none.
-ImageValue DocumentImage(const state::Registry &, state::Entity texture);
+// The image a read of a document image samples, whose values have four components, or none.
+ImageValue DocumentImage(const state::Registry &, const ImageRead &);
 // A node reading slot `image` of the program's image table as values of the type at its texture coordinates, clamped at the image's edges, and zero without an image.
-ops::Node ImageRead(mx::Type, uint32_t image);
+ops::Node ImageLookup(mx::Type, uint32_t image);
 
 // Each graph node reads its values at its layout offset less Base, so programs of graphs whose values lay out alike from their first are the same.
 // Images lists the image of each slot of the program's image table.

@@ -7,8 +7,8 @@ inline float4 VisibilitySampleTexture(
 ) {
     const VisibilityTextureCoordinates coordinates = DecodeVisibilityTextureCoordinates(scene, resolved, coverage, texture.TexCoord);
     const float2 scale = float2(texture.UvScale);
-    return scene.SampleTexGrad(
-        texture.Slot, ApplyUvTransform(coordinates.Value, float2(texture.UvOffset), scale, texture.UvRotation),
+    return scene.SampleImageGrad(
+        texture, ApplyUvTransform(coordinates.Value, float2(texture.UvOffset), scale, texture.UvRotation),
         TransformUvGradient(coordinates.Dx, scale, texture.UvRotation), TransformUvGradient(coordinates.Dy, scale, texture.UvRotation)
     );
 }
@@ -38,7 +38,8 @@ inline uint CoveredMeshletObject(
 
     if (!MeshletCoarse(resolved.Meshlet)) {
         const uint logical_element = topology == uint(MeshPrimitiveTopology::Triangle) ?
-            resolved.LocalTriangle : resolved.LocalTriangle / 2u;
+            resolved.LocalTriangle :
+            resolved.LocalTriangle / 2u;
         resolved.Triangle = resolved.Payloads.TriangleIds[resolved.Meshlet.TriangleOffset + logical_element];
     }
     const VisibilityCoverageValues coverage = DecodeVisibilityCoverage(scene, resolved, pixel, view);
@@ -47,16 +48,16 @@ inline uint CoveredMeshletObject(
     if (topology == uint(MeshPrimitiveTopology::Point) &&
         length(coverage.PointCoord - float2(0.5f)) > 0.5f) discard_fragment();
     if (alpha_mask) {
-        float4 base_color = float4(material.BaseColorFactor) * coverage.VertexColor;
-        if (material.BaseColorTexture.Slot != InvalidSlot) {
-            base_color *= VisibilitySampleTexture(scene, resolved, coverage, material.BaseColorTexture);
+        float alpha = material.BaseColorFactor.a * coverage.VertexColor.a;
+        if (material.OpacityTexture.Texture.Slot != InvalidSlot) {
+            alpha *= VisibilitySampleTexture(scene, resolved, coverage, material.OpacityTexture.Texture)[uint(material.OpacityTexture.Channel)];
         }
-        if (base_color.a < material.AlphaCutoff) discard_fragment();
+        if (alpha < material.AlphaCutoff) discard_fragment();
     }
     if (transmission_mask) {
         float transmission = material.Transmission.Factor;
-        if (material.Transmission.Texture.Slot != InvalidSlot) {
-            transmission *= VisibilitySampleTexture(scene, resolved, coverage, material.Transmission.Texture).r;
+        if (material.Transmission.Texture.Texture.Slot != InvalidSlot) {
+            transmission *= VisibilitySampleTexture(scene, resolved, coverage, material.Transmission.Texture.Texture)[uint(material.Transmission.Texture.Channel)];
         }
         if (transmission > 0.0f) discard_fragment();
     }

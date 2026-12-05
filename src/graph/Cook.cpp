@@ -2126,7 +2126,7 @@ void ApplyFaults(state::Registry &r, OpCook &cook, const CookPlan &plan, const O
 }
 // The image an image input reads: the image a node's output holds, or the document texture the input holds, or none.
 ImageValue ImageOf(const state::Registry &r, const CookPlan &plan, std::span<const SocketValue> values, const OpImage &image) {
-    if (image.From == NoNode) return DocumentImage(r, image.Texture);
+    if (image.From == NoNode) return DocumentImage(r, image.Read);
     const auto &value = values[plan.SocketFirst[image.From] + image.Socket];
     return value.Type == DataType::Image ? value.Image : NoImage;
 }
@@ -2895,8 +2895,8 @@ std::expected<ImageValue, NodeFault> FilterNode(state::Registry &r, const CookPl
     };
     const auto &link = plan.Inputs[plan.InputFirst[node]];
     if (resolved.Outputs.front() == mx::Type::Filename) {
-        const auto texture = op.Images.find(definition.Sockets.front().Name);
-        const auto input = ImageOf(r, plan, values, {link.FromNode, link.FromSocket, link.FromNode == NoNode && texture != op.Images.end() ? texture->second : state::Null});
+        const auto read = op.Images.find(definition.Sockets.front().Name);
+        const auto input = ImageOf(r, plan, values, {link.FromNode, link.FromSocket, link.FromNode == NoNode && read != op.Images.end() ? read->second : ImageRead{}});
         if (!input.Texture.Texture || !(size > 0.f)) {
             HoldNone(r, holder);
             return input;
@@ -2906,7 +2906,7 @@ std::expected<ImageValue, NodeFault> FilterNode(state::Registry &r, const CookPl
         const auto type = input.Components == 1u ? mx::Type::Float : input.Components == 2u ? mx::Type::Vector2 :
             input.Components == 3u                                                          ? mx::Type::Color3 :
                                                                                               mx::Type::Color4;
-        const auto &compiled = ops::CompileShared(drivers, {.Nodes = {ImageRead(type, 0u)}, .Outputs = {{0u, 0u}}}, ops::Domain::Uv);
+        const auto &compiled = ops::CompileShared(drivers, {.Nodes = {ImageLookup(type, 0u)}, .Outputs = {{0u, 0u}}}, ops::Domain::Uv);
         ops::LinkCompiled(r, drivers);
         return blur(compiled, {}, {input.Texture}, texels(input.Width), texels(input.Height));
     }
@@ -4734,7 +4734,7 @@ struct CookChanges {
     state::DirtySet Inputs; // A node's parameters or inline selection, a mesh's geometry or objects, or a published instance's parent changed.
     state::DirtySet Created; // A node was created, whose own components the inputs list with it.
     state::DirtySet Moved; // An entity's local transform, pose, parent or published world transform changed since the last cook pass.
-    state::DirtySet Textures; // A document texture changed, which op nodes holding it read.
+    state::DirtySet Textures; // A document image or its texture changed, which op nodes holding it read.
     state::DirtySet States; // A component that refers to kept mesh storage states changed since the history last recorded the states.
 };
 // The components that refer to kept mesh storage states.
@@ -4782,7 +4782,7 @@ void RegisterGraphHandlers(state::Registry &r) {
     }>();
     r.Resources.emplace<CookPass>();
     r.Resources.emplace<CookTime>();
-    changes.Textures.bind(r).on<MaterializedTexture>(On::Create | On::Update | On::Destroy);
+    changes.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy);
     r.Resources.emplace<OccurrenceImages>();
     r.Resources.emplace<TimeCooks>();
     r.Resources.emplace<PendingSources>().Changed.bind(r, state::Clearing::Explicit).on<SourceState>(On::Create | On::Update);
@@ -5072,13 +5072,13 @@ void SettleChanges(state::Registry &r, EventPass pass) {
         changes.Objects.clear();
         changes.ReferencesEpoch = r.Epoch;
     }
-    // An op occurrence reading a changed texture changed.
+    // An op occurrence reading a changed image changed.
     if (cook && !changes.Textures.empty()) {
         for (const auto [mesh, plan] : std::as_const(r).view<const CookPlan>().each()) {
             for (uint32_t n = 0; n < plan.Nodes.size(); ++n) {
                 if (plan.Nodes[n].Kind != KindOf<Op> || !plan.Demanded[n]) continue;
                 const auto &images = Authored(r, plan.Nodes[n]).get<const Op>(plan.Nodes[n].Entity).Images;
-                if (std::ranges::any_of(images, [&](const auto &image) { return changes.Textures.contains(image.second); })) rewired_of(mesh)[n] = true;
+                if (std::ranges::any_of(images, [&](const auto &image) { return changes.Textures.contains(image.second.ImageEntity); })) rewired_of(mesh)[n] = true;
             }
         }
     }
@@ -5376,6 +5376,10 @@ void ReopenSourceState(state::Registry &r, state::Entity mesh_entity) {
     if (source && source->StoreId == evaluated->StoreId && source->State != store::Hash128{}) r.replace<SourceState>(tip, store::Hash128{}, source->StoreId);
 }
 
+void NoteImageTextures(state::Registry &r, std::span<const state::Entity> images) {
+    auto &textures = r.Resources.get<graph::CookChanges>().Textures;
+    for (const auto image : images) textures.emplace(image);
+}
 void InvalidateNode(state::Registry &r, state::Entity node) { r.Resources.get<graph::CookChanges>().Inputs.emplace(node); }
 
 bool CooksDependOnEarlierCooks(const state::Registry &r) { return r.Resources.get<const graph::CookPass>().DependsOnEarlierCooks; }

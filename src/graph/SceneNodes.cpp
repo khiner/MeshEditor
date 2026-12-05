@@ -5,13 +5,12 @@
 #include "action/Physics.h"
 #include "action/Scene.h"
 #include "action/Selection.h"
-#include "gltf/SourceAssets.h"
 #include "graph/NodeEditor.h"
 #include "graph/NodeView.h"
 #include "physics/PhysicsUi.h"
+#include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
-#include "render/Textures.h"
 #include "scene/SceneControlsUi.h"
 #include "ui/MaterialEdit.h"
 
@@ -85,7 +84,7 @@ void DrawGraphNavigation(const state::Registry &r, NodesPanel &panel) {
 const char *ItemLabel(const state::Registry &r, state::Entity entity) {
     if (entity == state::Document) return "Document";
     if (r.all_of<Material>(entity)) return "Material";
-    if (r.all_of<MaterializedTexture>(entity)) return "Texture";
+    if (r.all_of<::Image>(entity)) return "Image";
     if (r.all_of<Subgraph>(entity)) return "Subgraph";
     if (r.all_of<Scene>(entity)) return "Scene";
     if (r.all_of<Instance>(entity)) return "Instance";
@@ -305,29 +304,25 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
         if (r.all_of<MaterialGraph>(entity)) {
             if (Button("Open graph")) EnterGraph(panel, entity);
             ui::Describe("Open graph", "Show the material's node graph in the node editor.");
-            SameLine();
-            if (Button("Export MaterialX")) {
-                FileDialog::ShowSave("mtlx", r.get<const Material>(entity).Name + ".mtlx", [entity](const std::filesystem::path &path) { action::Emit(action::io::SaveMaterialX{entity, path}); });
-            }
-            ui::Describe("Export MaterialX", "Write the material and its node graph as a MaterialX document.");
         } else {
             if (Button("Add node graph")) {
                 action::Emit(action::nodes::AddMaterialGraph{entity});
                 EnterGraph(panel, entity);
             }
-            ui::Describe("Add node graph", "Compute the material's inputs with a node graph. Unlinked inputs, alpha and transmission keep the values below.");
+            ui::Describe("Add node graph", "Compute the material's inputs with a node graph. Unlinked inputs, transmission, and alpha in masks and shadows keep the values below.");
         }
+        SameLine();
+        if (Button("Export MaterialX")) {
+            FileDialog::ShowSave("mtlx", r.get<const Material>(entity).Name + ".mtlx", [entity](const std::filesystem::path &path) { action::Emit(action::io::SaveMaterialX{entity, path}); });
+        }
+        ui::Describe("Export MaterialX", "Write the material, its textures and its node graph as a MaterialX document.");
         DrawMaterialPreview(r, entity, {});
         ui::DrawFields<PBRMaterial>(ui::MaterialEdit{r, entity});
         DrawUsers(r, panel, entity);
-    } else if (const auto *texture = r.try_get<const MaterializedTexture>(entity)) {
-        if (const auto *source = r.try_get<const gltf::SourceAssets>(state::Document); source && texture->SourceImageIndex < source->Images.size()) {
-            const auto &image = source->Images[texture->SourceImageIndex];
-            const auto &path = image.SourcePath.empty() ? image.Uri : image.SourcePath;
-            if (!path.empty()) TextWrapped("Source: %s", path.c_str());
-            else TextUnformatted("Embedded image");
-        }
-        Text("Color space: %s", texture->Params.ColorSpace == TextureColorSpace::Srgb ? "sRGB" : "Linear");
+    } else if (const auto *image = r.try_get<const ::Image>(entity)) {
+        if (const auto *path = std::get_if<std::string>(&image->Source)) TextWrapped("Source: %s", path->c_str());
+        else TextUnformatted("Embedded image");
+        if (image->MimeType != MimeType::None) Text("Format: %s", std::string{MimeTypeString(image->MimeType)}.c_str());
         DrawUsers(r, panel, entity);
     } else if (r.all_of<SubgraphItems>(entity)) {
         DrawSubgraphOfItems(r, entity, true);
@@ -480,10 +475,7 @@ void DrawSceneAddMenu(const state::Registry &r, state::Entity graph) {
     if (root == state::Document) {
         if (MenuItem("Scene")) action::Emit(action::scene::Add{"Scene"});
         if (MenuItem("Material")) action::Emit(action::object::AddMaterial{});
-        // A color texture is decoded from sRGB, and a data texture, such as a normal or roughness map, is read as stored.
-        for (const bool color : {true, false}) {
-            if (MenuItem(color ? "Color texture" : "Data texture")) FileDialog::ShowOpen("png;jpg;jpeg;webp;ktx2", [color](const std::filesystem::path &path) { action::Emit(action::object::AddTexture{path, color}); });
-        }
+        if (MenuItem("Image")) FileDialog::ShowOpen("png;jpg;jpeg;webp;ktx2;exr;avif", [](const std::filesystem::path &path) { action::Emit(action::object::AddImage{path}); });
         if (MenuItem("Physics material")) action::Emit(action::physics::AddPhysicsMaterial{});
         if (MenuItem("Collision system")) action::Emit(action::physics::AddCollisionSystem{});
         if (MenuItem("Collision filter")) action::Emit(action::physics::AddCollisionFilter{});

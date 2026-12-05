@@ -18,12 +18,15 @@
 #include "audio/ModalModes.h"
 #include "gltf/AnimationPointers.h"
 #include "graph/Graph.h"
+#include "graph/MaterialGraphs.h"
+#include "image/ImageDecode.h"
 #include "image/ImageEncode.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
 #include "mesh/Neighborhood.h"
 #include "render/GpuBuffers.h"
+#include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "scene/CameraLens.h"
@@ -37,36 +40,27 @@
 namespace gltf {
 using namespace detail;
 namespace {
+// The extras of the source document's items, and the source index of each written scene and texture, and the extras of each written image.
 struct ExportExtras {
     const ExtrasMap &Source;
-    std::span<const std::optional<uint32_t>> SceneSources;
+    std::span<const std::optional<uint32_t>> SceneSources, TextureSources;
+    std::span<const std::string *const> ImageExtras;
 };
 
 std::optional<std::string> EmitExtras(size_t idx, fastgltf::Category cat, void *userPtr) {
     if (!userPtr) return std::nullopt;
     const auto &extras = *static_cast<const ExportExtras *>(userPtr);
-    if (cat == fastgltf::Category::Scenes) {
-        if (idx >= extras.SceneSources.size() || !extras.SceneSources[idx]) return std::nullopt;
-        idx = *extras.SceneSources[idx];
+    if (cat == fastgltf::Category::Images) {
+        if (idx >= extras.ImageExtras.size() || !extras.ImageExtras[idx] || extras.ImageExtras[idx]->empty()) return std::nullopt;
+        return *extras.ImageExtras[idx];
+    }
+    if (cat == fastgltf::Category::Scenes || cat == fastgltf::Category::Textures) {
+        const auto sources = cat == fastgltf::Category::Scenes ? extras.SceneSources : extras.TextureSources;
+        if (idx >= sources.size() || !sources[idx]) return std::nullopt;
+        idx = *sources[idx];
     }
     if (const auto it = extras.Source.find(ExtrasKey(uint32_t(cat), idx)); it != extras.Source.end()) return it->second;
     return std::nullopt;
-}
-
-std::expected<std::vector<std::byte>, std::string>
-EncodeImageRgba8ForMime(MimeType mime, std::span<const std::byte> rgba8, uint32_t width, uint32_t height, int jpeg_quality, std::string_view name) {
-    using enum MimeType;
-    switch (mime) {
-        case PNG: return EncodeImagePngRgba8(rgba8, width, height, name);
-        case JPEG: return EncodeImageJpegRgba8(rgba8, width, height, jpeg_quality, name);
-        case WEBP: return EncodeImageWebpRgba8(rgba8, width, height, name);
-        case KTX2: return std::unexpected{std::format("KTX2 encoding not supported for image '{}' (no basisu encoder vendored).", name)};
-        case DDS: return std::unexpected{std::format("DDS encoding not supported for image '{}'.", name)};
-        case GltfBuffer:
-        case OctetStream:
-        case None: return std::unexpected{std::format("Unrecognized mime type for image '{}'.", name)};
-    }
-    return std::unexpected{std::format("Unhandled mime type for image '{}'.", name)};
 }
 
 template<typename T, typename U>
@@ -123,6 +117,7 @@ template<typename Info> fastgltf::optional<Info> ToFgScaledTexInfo(const ::Textu
 template<typename O, typename T, typename OF, typename TF>
 void WriteField(T &theirs, const O &ours, const MaterialField<O, T, OF, TF> &field, bool &transform_used) {
     if constexpr (std::same_as<OF, ::TextureInfo>) theirs.*field.Theirs = ToFgTexInfo(ours.*field.Ours, nullptr, transform_used);
+    else if constexpr (std::same_as<OF, TextureChannel>) theirs.*field.Theirs = ToFgTexInfo((ours.*field.Ours).Texture, nullptr, transform_used);
     else theirs.*field.Theirs = std::bit_cast<TF>(ours.*field.Ours);
 }
 template<typename O, typename T>
@@ -241,6 +236,8 @@ BakedTarget BakedTargetOf(PbrInput input) {
             return {MTS_Specular, 3u, BakedMap::Unit, Meta::ExtSpecular, [](PBRMaterial &m, float, float) { m.Specular.Factor = 1; }};
         case PbrInput::SpecularColor:
             return {MTS_SpecularColor, 0u, BakedMap::Bounded, Meta::ExtSpecular, [](PBRMaterial &m, float, float divisor) { m.Specular.ColorFactor = vec3{divisor}; }};
+        case PbrInput::Alpha:
+            return {MTS_BaseColor, 3u, BakedMap::Unit, 0u, [](PBRMaterial &m, float, float) { m.BaseColorFactor.w = 1; }};
         case PbrInput::Iridescence:
             return {MTS_Iridescence, 0u, BakedMap::Unit, Meta::ExtIridescence, [](PBRMaterial &m, float, float) { m.Iridescence.Factor = 1; }};
         case PbrInput::IridescenceThickness:
@@ -278,12 +275,12 @@ BakedTarget BakedTargetOf(PbrInput input) {
 struct PackedImage {
     std::vector<uint8_t> Rgba;
     uint32_t Width, Height;
-    std::vector<const BakedInput *> Inputs;
+    std::vector<const graph::BakedInput *> Inputs;
 };
 // Packs the baked inputs into the material's glTF textures by MaterialTextureSlot, setting the factors and extensions the textures scale.
 // A computed input replaces its factor and texture, and an input sharing its texture keeps its factor with the texture's channel at one.
 // A value the glTF factor bounds to [0, 1] scales by its largest value when that exceeds one, and a thickness maps from zero to its largest value.
-std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const BakedMaterial &baked, PBRMaterial &pbr, MaterialSourceMeta &meta) {
+std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const graph::BakedMaterial &baked, PBRMaterial &pbr, MaterialSourceMeta &meta) {
     std::vector<std::pair<uint32_t, PackedImage>> images;
     const auto computes = [&](PbrInput input) { return std::ranges::contains(baked.Inputs, input, [](const auto &baked_input) { return baked_input->Input; }); };
     for (const auto &held : baked.Inputs) {
@@ -293,7 +290,8 @@ std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const BakedMaterial &bak
         if (it == images.end()) it = images.insert(images.end(), {target.Slot, PackedImage{std::vector<uint8_t>(size_t(input.Width) * input.Height * 4u, 255u), input.Width, input.Height, {}}});
         it->second.Inputs.push_back(&input);
         auto &rgba = it->second.Rgba;
-        const bool srgb = MaterialTextureSlots[target.Slot].ColorSpace == TextureColorSpace::Srgb;
+        // A color texture's alpha channel holds linear values.
+        const bool srgb = MaterialTextureSlots[target.Slot].Srgb;
         const float largest = std::ranges::max(input.Texels);
         const float divisor = target.Map == BakedMap::Bounded ? std::max(largest, 1.f) : target.Map == BakedMap::Range && largest > 0.f ? largest :
                                                                                                                                           1.f;
@@ -307,7 +305,7 @@ std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const BakedMaterial &bak
                 texel[0] = ChannelByte(std::cos(value[0]) * .5f + .5f, srgb);
                 texel[1] = ChannelByte(std::sin(value[0]) * .5f + .5f, srgb);
             } else {
-                for (uint32_t c = 0; c < input.Components; ++c) texel[c] = ChannelByte(value[c] / divisor, srgb);
+                for (uint32_t c = 0; c < input.Components; ++c) texel[c] = ChannelByte(value[c] / divisor, srgb && target.Channel + c < 3u);
             }
         }
         target.Factors(pbr, largest, divisor);
@@ -318,26 +316,54 @@ std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const BakedMaterial &bak
         auto &rgba = std::ranges::find(images, uint32_t(MTS_Anisotropy), &std::pair<uint32_t, PackedImage>::first)->second.Rgba;
         for (size_t t = 0; t < rgba.size(); t += 4u) rgba[t + 1u] = ChannelByte(.5f, false);
     }
-    // Each extension whose values differ from its defaults is written.
-    ForEachMaterialExtension([&](const auto &extension) {
-        const std::remove_cvref_t<decltype(pbr.*extension.Ours)> defaults{};
-        if (std::memcmp(&(pbr.*extension.Ours), &defaults, sizeof(defaults)) != 0) meta.ExtensionPresence |= extension.Bit;
-    });
     return images;
+}
+
+// A channel of a texture the material reads.
+struct TexelChannel {
+    ::TextureInfo Texture;
+    uint32_t Channel;
+};
+// A glTF texture slot whose texture none of the material's textures holds as glTF reads it, with the texture channel each of its channels reads, or none for a channel at one.
+struct RepackedSlot {
+    uint32_t Slot;
+    std::array<std::optional<TexelChannel>, 4> Channels{};
+};
+// The material's glTF texture slots that need a texture composed from its own textures.
+std::vector<RepackedSlot> RepackedSlots(PBRMaterial &m) {
+    std::vector<RepackedSlot> slots;
+    const auto read = [](const TextureChannel &t) { return t.Texture.Slot == InvalidSlot ? std::nullopt : std::optional{TexelChannel{t.Texture, uint32_t(t.Channel)}}; };
+    const auto packed = [](const TextureChannel &t, ColorChannel channel) { return t.Texture.Slot == InvalidSlot || t.Channel == channel; };
+    const auto shares = [](const ::TextureInfo &a, const ::TextureInfo &b) { return a.Slot == InvalidSlot ? b.Slot == InvalidSlot : a == b; };
+    if (m.AlphaMode != MaterialAlphaMode::Opaque && !(shares(m.OpacityTexture.Texture, m.BaseColorTexture) && packed(m.OpacityTexture, ColorChannel::Alpha))) {
+        auto &slot = slots.emplace_back(RepackedSlot{MTS_BaseColor});
+        for (uint32_t c = 0; c < 3u && m.BaseColorTexture.Slot != InvalidSlot; ++c) slot.Channels[c] = TexelChannel{m.BaseColorTexture, c};
+        slot.Channels[3] = read(m.OpacityTexture);
+    }
+    if (!(shares(m.MetallicTexture.Texture, m.RoughnessTexture.Texture) && packed(m.MetallicTexture, ColorChannel::Blue) && packed(m.RoughnessTexture, ColorChannel::Green))) {
+        auto &slot = slots.emplace_back(RepackedSlot{MTS_MetallicRoughness});
+        slot.Channels[1] = read(m.RoughnessTexture);
+        slot.Channels[2] = read(m.MetallicTexture);
+    }
+    ForEachTextureChannel(m, [&](const TextureChannel &t, ColorChannel channel) {
+        if (packed(t, channel) || &t == &m.OpacityTexture || &t == &m.MetallicTexture || &t == &m.RoughnessTexture) return;
+        const auto slot = uint32_t(std::ranges::find_if(MaterialTextureSlots, [&](const auto &info) { return &info.Get(m) == &t.Texture; }) - MaterialTextureSlots.begin());
+        slots.emplace_back(RepackedSlot{slot}).Channels[uint32_t(channel)] = read(t);
+    });
+    return slots;
 }
 } // namespace
 
 std::optional<std::string> BakeConflict(const state::Registry &r, state::Entity material, std::span<const PbrInput> computed) {
     const auto &record = r.get<const Material>(material);
-    const auto *meta = r.try_get<const MaterialSourceMeta>(material);
+    auto pbr = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[record.Index];
     const auto computes = [&](PbrInput input) { return std::ranges::contains(computed, input); };
-    const auto textured = [&](uint32_t slot) { return meta && meta->TextureSlots[slot] != InvalidSlot; };
+    const auto textured = [&](uint32_t slot) { return MaterialTextureSlots[slot].Get(pbr).Slot != InvalidSlot; };
     // A shared texture's other input keeps its value only without a texture of its own.
     const auto shares = [&](uint32_t slot, PbrInput a, PbrInput b) { return computes(a) != computes(b) && textured(slot); };
     if (shares(MTS_MetallicRoughness, PbrInput::Metallic, PbrInput::Roughness)) return std::format("Material '{}' computes one of metallic and roughness and holds a texture for the other", record.Name);
     if (shares(MTS_Anisotropy, PbrInput::AnisotropyStrength, PbrInput::AnisotropyRotation)) return std::format("Material '{}' computes one of anisotropy strength and rotation and holds a texture for the other", record.Name);
-    const auto alpha_mode = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[record.Index].AlphaMode;
-    if (computes(PbrInput::BaseColor) && alpha_mode != MaterialAlphaMode::Opaque && textured(MTS_BaseColor)) return std::format("Material '{}' computes its base color and holds a base color texture for its alpha", record.Name);
+    if (shares(MTS_BaseColor, PbrInput::BaseColor, PbrInput::Alpha) && (pbr.AlphaMode != MaterialAlphaMode::Opaque || computes(PbrInput::Alpha))) return std::format("Material '{}' computes one of base color and alpha and holds a base color texture for the other", record.Name);
     return {};
 }
 
@@ -505,7 +531,17 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     std::vector<state::Entity> image_light_scenes;
     std::unordered_map<state::Entity, size_t> image_light_of;
     for (const auto scene : scenes_ordered) {
-        if (const auto *light = r.try_get<const ImageLight>(scene); !light || light->Source >= sa.ImageBasedLights.size()) continue;
+        const auto *light = r.try_get<const ImageLight>(scene);
+        if (!light) continue;
+        const auto *prefiltered = std::get_if<PrefilteredImageLight>(&light->Source);
+        if (!prefiltered) {
+            std::println(stderr, "Warning: the image light of scene '{}' is not a set of prefiltered cubemaps, which glTF cannot store. The scene exports without an image light.", GetName(r, scene));
+            continue;
+        }
+        if (!std::ranges::all_of(std::views::join(prefiltered->SpecularImagesByMip), [&](state::Entity face) { return r.valid(face) && r.all_of<Image>(face); })) {
+            std::println(stderr, "Warning: the image light of scene '{}' lacks a face image. The scene exports without an image light.", GetName(r, scene));
+            continue;
+        }
         const auto rest = rest_image_light(scene);
         const auto *clips = animation::ClipsOf(r, scene);
         const auto first = std::ranges::find_if(image_light_scenes, [&](state::Entity other) {
@@ -692,111 +728,187 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         }
     };
 
-    asset.samplers.reserve(sa.Samplers.size());
-    for (const auto &s : sa.Samplers) {
+    const auto write_sampler = [&](const SourceSampler &sampler) {
+        if (sampler.WrapS == TextureWrap::ClampToBlack || sampler.WrapT == TextureWrap::ClampToBlack) {
+            std::println(stderr, "Warning: sampler '{}' clamps to black, which glTF cannot store. It exports clamping to the edge.", sampler.Name);
+        }
         asset.samplers.emplace_back(fastgltf::Sampler{
-            .magFilter = ToFgOpt<fastgltf::Filter>(s.MagFilter, FromFilter),
-            .minFilter = ToFgOpt<fastgltf::Filter>(s.MinFilter, FromFilter),
-            .wrapS = FromWrap(s.WrapS),
-            .wrapT = FromWrap(s.WrapT),
-            .name = s.Name,
+            .magFilter = ToFgOpt<fastgltf::Filter>(sampler.MagFilter, FromFilter),
+            .minFilter = ToFgOpt<fastgltf::Filter>(sampler.MinFilter, FromFilter),
+            .wrapS = FromWrap(sampler.WrapS),
+            .wrapT = FromWrap(sampler.WrapT),
+            .name = sampler.Name,
         });
-    }
-
-    asset.images.reserve(sa.Images.size());
-    std::unordered_map<uint32_t, const TextureEntry *> texture_for_image;
-    for (const auto &tex : r.Resources.get<const TextureStore>().Textures) texture_for_image.emplace(tex.SourceImageIndex, &tex);
-    const auto reencode_from_gpu = [&](uint32_t img_idx, gltf::MimeType target, std::string_view name)
-        -> std::expected<std::pair<std::vector<std::byte>, gltf::MimeType>, std::string> {
-        const auto it = texture_for_image.find(img_idx);
-        if (it == texture_for_image.end()) return std::unexpected{std::format("Image '{}' has no GPU texture; cannot re-encode.", name)};
-        const auto *ctx = r.Resources.find<const mtl::Context>();
-        if (!ctx) return std::unexpected{std::format("Image '{}' needs GPU readback but no Metal context is registered.", name)};
-        auto rgba8 = ReadbackTextureRgba8(*ctx, *it->second);
-        if (!rgba8) return std::unexpected{std::move(rgba8.error())};
-        const auto w = it->second->Image.Extent.Width, h = it->second->Image.Extent.Height;
-        if (auto enc = EncodeImageRgba8ForMime(target, *rgba8, w, h, options.LossyImageQuality, name)) {
-            return std::pair{std::move(*enc), target};
-        } else if (target == gltf::MimeType::PNG) {
-            return std::unexpected{std::move(enc.error())};
-        } else {
-            std::println(stderr, "Warning: image '{}': {}. Falling back to PNG.", name, enc.error());
-            auto png = EncodeImagePngRgba8(*rgba8, w, h, name);
-            if (!png) return std::unexpected{std::move(png.error())};
-            return std::pair{std::move(*png), gltf::MimeType::PNG};
-        }
     };
-    for (uint32_t i = 0; i < sa.Images.size(); ++i) {
-        const auto &img = sa.Images[i];
-        using Source = gltf::Image::SourceKind;
-        const bool encodable = img.MimeType != gltf::MimeType::KTX2 && img.MimeType != gltf::MimeType::DDS;
-        auto form = img.Source;
-        auto mime = img.MimeType;
-        std::vector<std::byte> owned;
-        std::span<const std::byte> bytes = img.Bytes;
-        if (img.IsDirty && encodable) {
-            auto re = reencode_from_gpu(i, img.MimeType, img.Name);
-            if (!re) return std::unexpected{std::move(re.error())};
-            owned = std::move(re->first);
-            mime = re->second;
-            bytes = owned;
-            if (form == Source::External) form = Source::Embedded;
-        } else if (img.IsDirty) {
-            std::println(stderr, "Warning: image '{}' is dirty but {} re-encoding isn't supported; emitting original bytes.", img.Name, img.MimeType == gltf::MimeType::KTX2 ? "KTX2" : "DDS");
+    asset.samplers.reserve(sa.Samplers.size());
+    for (const auto &sampler : sa.Samplers) write_sampler(sampler);
+
+    // The document's image nodes, in slot order.
+    auto image_entities = std::ranges::to<std::vector<state::Entity>>(r.view<const Image>());
+    std::ranges::sort(image_entities, {}, [&](state::Entity e) { return r.get<const Image>(e).Slot; });
+    std::unordered_map<state::Entity, uint32_t> image_index_of;
+    std::unordered_map<uint32_t, state::Entity> image_at_slot;
+    for (uint32_t i = 0; i < image_entities.size(); ++i) {
+        image_index_of.emplace(image_entities[i], i);
+        image_at_slot.emplace(r.get<const Image>(image_entities[i]).Slot, image_entities[i]);
+    }
+    // A floating-point image quantizes to 8 bits, sRGB-encoded when a material reads it as color.
+    const auto png_from_source = [&](const Image &image) -> std::expected<std::vector<std::byte>, std::string> {
+        std::vector<std::byte> storage;
+        const auto bytes = EncodedImageBytes(r, image, storage);
+        if (!bytes) return std::unexpected{bytes.error()};
+        if (image.MimeType == MimeType::AVIF) {
+            const auto decoded = DecodeImageRgba8(*bytes, image.Name);
+            if (!decoded) return std::unexpected{decoded.error()};
+            return EncodeImagePngRgba8(decoded->Pixels, decoded->Width, decoded->Height, image.Name);
         }
-        if (form == Source::External) {
-            const auto source_path = project::ResolveAsset(r, img.SourcePath);
+        const auto decoded = DecodeImageRgba32f(*bytes, image.Name);
+        if (!decoded) return std::unexpected{decoded.error()};
+        bool srgb = false;
+        for (const auto &record : r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()) {
+            ForEachTexture(record, [&](const ::TextureInfo &read) { srgb |= read.Slot == image.Slot && (read.Sampling & SamplingSrgb) != 0u; });
+        }
+        std::vector<std::byte> rgba8(decoded->Pixels.size());
+        for (size_t i = 0; i < rgba8.size(); ++i) {
+            const float value = std::clamp(decoded->Pixels[i], 0.f, 1.f);
+            const float encoded = srgb && i % 4u != 3u ? (value <= 0.0031308f ? 12.92f * value : 1.055f * std::pow(value, 1.f / 2.4f) - 0.055f) : value;
+            rgba8[i] = std::byte(std::lround(encoded * 255.f));
+        }
+        return EncodeImagePngRgba8(rgba8, decoded->Width, decoded->Height, image.Name);
+    };
+    static const ImageSourceMeta DefaultImageMeta{};
+    std::vector<const std::string *> image_extras;
+    asset.images.reserve(image_entities.size());
+    for (const auto entity : image_entities) {
+        const auto &image = r.get<const Image>(entity);
+        const auto *found_meta = r.try_get<const ImageSourceMeta>(entity);
+        const auto &meta = found_meta ? *found_meta : DefaultImageMeta;
+        image_extras.push_back(&meta.Extras);
+        const auto *file = std::get_if<std::string>(&image.Source);
+        auto mime = image.MimeType;
+        std::vector<std::byte> owned;
+        std::span<const std::byte> bytes;
+        if (const auto *embedded = std::get_if<std::vector<std::byte>>(&image.Source)) bytes = *embedded;
+        if (image.MimeType == MimeType::EXR || image.MimeType == MimeType::AVIF) {
+            std::println(stderr, "Warning: image '{}' is {}, which glTF cannot store. It exports as PNG.", image.Name, image.MimeType == MimeType::EXR ? "OpenEXR" : "AVIF");
+            auto png = png_from_source(image);
+            if (!png) return std::unexpected{std::move(png.error())};
+            owned = std::move(*png);
+            mime = MimeType::PNG;
+            bytes = owned;
+            file = nullptr;
+        }
+        if (file) {
+            const auto source_path = project::ResolveAsset(r, *file);
             std::error_code ec;
-            if (!std::filesystem::is_regular_file(source_path, ec)) return std::unexpected{std::format("Image '{}' source '{}' is missing or unavailable.", img.Name, source_path.string())};
+            if (!std::filesystem::is_regular_file(source_path, ec)) return std::unexpected{std::format("Image '{}' source '{}' is missing or unavailable.", image.Name, source_path.string())};
             const auto uri_path = source_path.lexically_relative(std::filesystem::absolute(path).parent_path());
             asset.images.emplace_back(fastgltf::Image{
-                .data = fastgltf::sources::URI{.fileByteOffset = 0, .uri = fastgltf::box<fastgltf::URI>{fastgltf::encodePercents(uri_path.generic_string())}, .mimeType = img.SourceHadMimeType ? FromMimeType(img.MimeType) : fastgltf::MimeType::None},
-                .name = img.Name,
+                .data = fastgltf::sources::URI{.fileByteOffset = 0, .uri = fastgltf::box<fastgltf::URI>{fastgltf::encodePercents(uri_path.generic_string())}, .mimeType = meta.DeclaredMimeType ? FromMimeType(image.MimeType) : fastgltf::MimeType::None},
+                .name = image.Name,
             });
-        } else if (form == Source::DataUri && !bytes.empty()) {
-            const auto data_uri = "data:" + std::string{gltf::MimeTypeString(mime)} + ";base64," + fastgltf::base64::encode(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+        } else if (meta.DataUri && !bytes.empty()) {
+            const auto data_uri = "data:" + std::string{MimeTypeString(mime)} + ";base64," + fastgltf::base64::encode(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
             asset.images.emplace_back(fastgltf::Image{
                 .data = fastgltf::sources::URI{.fileByteOffset = 0, .uri = fastgltf::box<fastgltf::URI>{data_uri}, .mimeType = fastgltf::MimeType::None},
-                .name = img.Name,
+                .name = image.Name,
             });
         } else {
             const uint32_t bv = bytes.empty() ? AddBufferView(AppendAligned(bin, reinterpret_cast<const std::byte *>("\0"), 1), 1) : AddBufferView(AppendAligned(bin, bytes.data(), bytes.size()), bytes.size());
             asset.images.emplace_back(fastgltf::Image{
                 .data = fastgltf::sources::BufferView{.bufferViewIndex = bv, .mimeType = FromMimeType(mime)},
-                .name = img.Name,
+                .name = image.Name,
             });
         }
     }
 
-    asset.textures.reserve(sa.Textures.size());
-    for (const auto &t : sa.Textures) {
-        asset.textures.emplace_back(fastgltf::Texture{
-            .samplerIndex = ToFgOpt<size_t>(t.SamplerIndex),
-            .imageIndex = ToFgOpt<size_t>(t.ImageIndex),
-            .basisuImageIndex = ToFgOpt<size_t>(t.BasisuImageIndex),
-            .ddsImageIndex = ToFgOpt<size_t>(t.DdsImageIndex),
-            .webpImageIndex = ToFgOpt<size_t>(t.WebpImageIndex),
-            .name = t.Name,
-        });
+    // Each image takes the texture's source of its format: an extension source for KTX2, DDS and WebP, and the core source otherwise.
+    const auto set_source = [&](fastgltf::Texture &texture, state::Entity image) {
+        const auto mime = r.get<const Image>(image).MimeType;
+        auto &index = mime == MimeType::KTX2 ? texture.basisuImageIndex : mime == MimeType::DDS ? texture.ddsImageIndex :
+            mime == MimeType::WEBP                                                              ? texture.webpImageIndex :
+                                                                                                  texture.imageIndex;
+        if (!index) index = image_index_of.at(image);
+    };
+    // The source textures whose images all remain, at their written index, and each written texture's source texture.
+    const auto present = [&](state::Entity image) { return image_index_of.contains(image); };
+    std::vector<uint32_t> written_texture(sa.Textures.size(), InvalidSlot);
+    std::vector<std::optional<uint32_t>> texture_sources;
+    for (uint32_t t = 0; t < sa.Textures.size(); ++t) {
+        const auto &source = sa.Textures[t];
+        if (source.Images.empty() || !std::ranges::all_of(source.Images, present)) continue;
+        written_texture[t] = uint32_t(asset.textures.size());
+        texture_sources.emplace_back(t);
+        auto &texture = asset.textures.emplace_back(fastgltf::Texture{.samplerIndex = ToFgOpt<size_t>(source.Sampler), .name = source.Name});
+        for (const auto image : source.Images) set_source(texture, image);
     }
+    // The glTF sampler of a sampling: none for glTF's default, the first source sampler with the sampling, and else a sampler the export adds.
+    std::map<uint16_t, size_t> added_samplers; // By packed sampling without sRGB decoding
+    const auto sampler_of = [&](const TextureSampling &sampling) -> fastgltf::optional<size_t> {
+        if (sampling == SamplingOf(nullptr, sampling.Srgb)) return {};
+        if (const auto sampler = std::ranges::find_if(sa.Samplers, [&](const SourceSampler &s) { return SamplingOf(&s, sampling.Srgb) == sampling; }); sampler != sa.Samplers.end()) {
+            return size_t(sampler - sa.Samplers.begin());
+        }
+        const auto [sampler, writing] = added_samplers.try_emplace(uint16_t(PackSampling(sampling) & ~SamplingSrgb), asset.samplers.size());
+        if (writing) {
+            const bool linear_min = sampling.MinFilter == TextureFilter::Linear;
+            const auto min = sampling.Mip == MipFilter::None ? (linear_min ? SamplerFilter::Linear : SamplerFilter::Nearest) :
+                sampling.Mip == MipFilter::Nearest           ? (linear_min ? SamplerFilter::LinearMipMapNearest : SamplerFilter::NearestMipMapNearest) :
+                                                               (linear_min ? SamplerFilter::LinearMipMapLinear : SamplerFilter::NearestMipMapLinear);
+            write_sampler({.MagFilter = sampling.MagFilter == TextureFilter::Linear ? SamplerFilter::Linear : SamplerFilter::Nearest, .MinFilter = min, .WrapS = sampling.WrapS, .WrapT = sampling.WrapT});
+        }
+        return sampler->second;
+    };
+    // The glTF texture of a read: its slot's source texture while that holds the read's image and sampling, then the first texture that does, and else a texture the export adds.
+    // glTF decodes a slot's image from sRGB by the slot alone, so the read's own decoding exports as the slot's.
+    std::map<std::pair<state::Entity, uint16_t>, uint32_t> added_textures; // By image and packed sampling
+    const auto texture_of = [&](const ::TextureInfo &read, uint32_t source, bool srgb) -> uint32_t {
+        const auto image = image_at_slot.find(read.Slot);
+        if (image == image_at_slot.end()) return InvalidSlot;
+        auto sampling = UnpackSampling(read.Sampling);
+        sampling.Srgb = srgb;
+        const auto holds = [&](uint32_t t) { return written_texture[t] != InvalidSlot && sa.Textures[t].Images.front() == image->second && SamplingOf(sa.Textures[t].Sampler ? &sa.Samplers[*sa.Textures[t].Sampler] : nullptr, srgb) == sampling; };
+        if (source < sa.Textures.size() && holds(source)) return written_texture[source];
+        for (uint32_t t = 0; t < sa.Textures.size(); ++t) {
+            if (holds(t)) return written_texture[t];
+        }
+        const auto [added, adding] = added_textures.try_emplace({image->second, PackSampling(sampling)}, uint32_t(asset.textures.size()));
+        if (!adding) return added->second;
+        auto &texture = asset.textures.emplace_back();
+        texture_sources.emplace_back();
+        set_source(texture, image->second);
+        texture.samplerIndex = sampler_of(sampling);
+        return added->second;
+    };
 
     std::vector<fastgltf::optional<size_t>> material_indices(material_count);
     asset.materials.reserve(material_count);
     bool uses_texture_transform = false;
     static const MaterialSourceMeta DefaultMeta{};
-    const auto material_of = [&](PBRMaterial pbr, const MaterialSourceMeta &meta, std::string name) {
-        const auto bits = meta.ExtensionPresence;
-        for (uint32_t s = 0; s < MTS_Count; ++s) MaterialTextureSlots[s].Get(pbr).Slot = meta.TextureSlots[s];
+    // Composed and baked textures hold a slot's written texture, by MaterialTextureSlot.
+    using WrittenSlots = std::array<uint32_t, MTS_Count>;
+    static constexpr auto NoWrittenSlots = [] { WrittenSlots slots; slots.fill(InvalidSlot); return slots; }();
+    const auto material_of = [&](PBRMaterial pbr, const MaterialSourceMeta &meta, const WrittenSlots &written, std::string name) {
+        // Each extension the source held, and each whose values differ from its defaults, is written.
+        auto bits = meta.ExtensionPresence;
+        ForEachMaterialExtension([&](const auto &extension) {
+            const std::remove_cvref_t<decltype(pbr.*extension.Ours)> defaults{};
+            if (std::memcmp(&(pbr.*extension.Ours), &defaults, sizeof(defaults)) != 0) bits |= extension.Bit;
+        });
+        for (uint32_t s = 0; s < MTS_Count; ++s) {
+            auto &read = MaterialTextureSlots[s].Get(pbr);
+            read.Slot = written[s] != InvalidSlot ? written[s] : texture_of(read, meta.TextureSlots[s], MaterialTextureSlots[s].Srgb);
+        }
         fastgltf::Material out{
             .pbrData = {
                 .baseColorFactor = std::bit_cast<fastgltf::math::nvec4>(pbr.BaseColorFactor),
                 .metallicFactor = pbr.MetallicFactor,
                 .roughnessFactor = pbr.RoughnessFactor,
                 .baseColorTexture = ToFgTexInfo(pbr.BaseColorTexture, &meta.BaseSlotMeta[0], uses_texture_transform),
-                .metallicRoughnessTexture = ToFgTexInfo(pbr.MetallicRoughnessTexture, &meta.BaseSlotMeta[1], uses_texture_transform),
+                .metallicRoughnessTexture = ToFgTexInfo(pbr.RoughnessTexture.Texture, &meta.BaseSlotMeta[1], uses_texture_transform),
             },
             .normalTexture = ToFgScaledTexInfo<fastgltf::NormalTextureInfo>(pbr.NormalTexture, pbr.NormalScale, &meta.BaseSlotMeta[2], uses_texture_transform),
-            .occlusionTexture = ToFgScaledTexInfo<fastgltf::OcclusionTextureInfo>(pbr.OcclusionTexture, pbr.OcclusionStrength, &meta.BaseSlotMeta[3], uses_texture_transform),
+            .occlusionTexture = ToFgScaledTexInfo<fastgltf::OcclusionTextureInfo>(pbr.OcclusionTexture.Texture, pbr.OcclusionStrength, &meta.BaseSlotMeta[3], uses_texture_transform),
             .emissiveTexture = ToFgTexInfo(pbr.EmissiveTexture, &meta.BaseSlotMeta[4], uses_texture_transform),
             .emissiveFactor = std::bit_cast<fastgltf::math::nvec3>(pbr.EmissiveFactor),
             .alphaMode = FromAlphaMode(pbr.AlphaMode),
@@ -815,6 +927,72 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         });
         return out;
     };
+    // A material that reads its textures in a layout other than glTF's exports textures composed in glTF's layout from its own, at the size of the largest.
+    // Each composed texture takes the coordinates and sampler of the first texture it reads, and materials share the texture of the same channels.
+    std::map<std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>, uint32_t> composed_textures; // By (channel, texture slot, texture channel), then the first read's sampling
+    const auto repack = [&](PBRMaterial &pbr, MaterialSourceMeta &meta, WrittenSlots &written, std::string_view name) -> std::expected<void, std::string> {
+        for (const auto &[slot, channels] : RepackedSlots(pbr)) {
+            const auto &label = MaterialTextureSlots[slot].Label;
+            const auto first = *std::ranges::find_if(channels, [](const auto &channel) { return channel.has_value(); });
+            const auto coordinates = [](::TextureInfo t) {
+                t.Slot = InvalidSlot;
+                return t;
+            };
+            std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> key;
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!channels[c]) continue;
+                key.emplace_back(c, channels[c]->Texture.Slot, channels[c]->Channel);
+                if (coordinates(channels[c]->Texture) != coordinates(first->Texture)) std::println(stderr, "Warning: material '{}' composes its glTF {} texture from textures with different texture coordinates, and the texture takes the first's.", name, label);
+            }
+            key.emplace_back(4u, first->Texture.Sampling & ~SamplingSrgb, 0u);
+            const auto [texture, added] = composed_textures.try_emplace(std::move(key), uint32_t(asset.textures.size()));
+            if (added) {
+                std::map<uint32_t, DecodedImage> images;
+                uint32_t width = 0, height = 0;
+                for (const auto &channel : channels) {
+                    if (!channel || images.contains(channel->Texture.Slot)) continue;
+                    const auto entity = image_at_slot.find(channel->Texture.Slot);
+                    auto decoded = entity != image_at_slot.end() ? DecodeImageRgba8(r, entity->second) : std::nullopt;
+                    if (!decoded) return std::unexpected{std::format("Material '{}' reads an image that does not decode, so its glTF {} texture cannot be composed", name, label)};
+                    width = std::max(width, decoded->Width);
+                    height = std::max(height, decoded->Height);
+                    images.emplace(channel->Texture.Slot, std::move(*decoded));
+                }
+                // A channel converts between the source's and the slot's encoding: sRGB in a color texture's color channels, and linear otherwise.
+                std::vector<uint8_t> rgba(size_t(width) * height * 4u, 255u);
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    if (!channels[c]) continue;
+                    const auto &image = images.at(channels[c]->Texture.Slot);
+                    const bool from_srgb = (channels[c]->Texture.Sampling & SamplingSrgb) != 0u && channels[c]->Channel < 3u;
+                    const bool to_srgb = MaterialTextureSlots[slot].Srgb && c < 3u;
+                    for (uint32_t y = 0; y < height; ++y) {
+                        for (uint32_t x = 0; x < width; ++x) {
+                            const auto texel = (size_t(y) * image.Height / height * image.Width + size_t(x) * image.Width / width) * 4u + channels[c]->Channel;
+                            const auto byte = std::to_integer<uint8_t>(image.Pixels[texel]);
+                            const float value = byte / 255.f;
+                            rgba[(size_t(y) * width + x) * 4u + c] = from_srgb == to_srgb ? byte : ChannelByte(from_srgb ? (value <= .04045f ? value / 12.92f : std::pow((value + .055f) / 1.055f, 2.4f)) : value, to_srgb);
+                        }
+                    }
+                }
+                const auto image_name = std::format("{}_{}", name, label);
+                auto png = EncodeImagePngRgba8(std::as_bytes(std::span{rgba}), width, height, image_name);
+                if (!png) return std::unexpected{std::move(png.error())};
+                const uint32_t bv = AddBufferView(AppendAligned(bin, png->data(), png->size()), png->size());
+                asset.images.emplace_back(fastgltf::Image{.data = fastgltf::sources::BufferView{.bufferViewIndex = bv, .mimeType = fastgltf::MimeType::PNG}, .name = image_name});
+                image_extras.push_back(nullptr);
+                asset.textures.emplace_back(fastgltf::Texture{
+                    .samplerIndex = sampler_of(UnpackSampling(first->Texture.Sampling)),
+                    .imageIndex = asset.images.size() - 1u,
+                    .name = image_name,
+                });
+                texture_sources.emplace_back();
+            }
+            written[slot] = texture->second;
+            MaterialTextureSlots[slot].Get(pbr) = first->Texture;
+            if (slot < meta.BaseSlotMeta.size()) meta.BaseSlotMeta[slot] = {.SourceBaseTexCoord = first->Texture.TexCoord};
+        }
+        return {};
+    };
     // The material record at the index as its source holds it, with its animated values at rest.
     const auto rest_record = [&](uint32_t i) {
         auto pbr = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[i];
@@ -831,12 +1009,12 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     for (const auto &baked : options.Baked) exported[r.get<const Material>(baked.Material).Index] = false;
     for (const auto &group : mesh_groups) {
         for (const auto entity : group.Triangles) {
-            const auto baked = [&](uint32_t index) { return std::ranges::any_of(options.Baked, [&](const BakedMaterial &b) { return b.Mesh == entity && r.get<const Material>(b.Material).Index == index; }); };
+            const auto baked = [&](uint32_t index) { return std::ranges::any_of(options.Baked, [&](const graph::BakedMaterial &b) { return b.Mesh == entity && r.get<const Material>(b.Material).Index == index; }); };
             for (const auto index : arenas.PrimitiveMaterials.Get(meshes.Get(GetMesh(r, entity).GetStoreId()).PrimitiveMaterials)) {
                 if (index < material_count && !baked(index)) exported[index] = true;
             }
-            if (const auto *layout = r.try_get<const MeshSourceLayout>(entity)) {
-                for (const auto &mappings : layout->VariantMappings) {
+            if (const auto *variant_mappings = r.try_get<const MaterialVariantMappings>(entity)) {
+                for (const auto &mappings : variant_mappings->Mappings) {
                     for (const auto &m : mappings) {
                         if (m) exported[MaterialIndexOf(r, *m)] = true;
                     }
@@ -849,14 +1027,18 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         if (entity == state::Null) continue;
         const auto &meta = meta_of(entity);
         if (meta.ImplicitDefault || !exported[i]) continue;
+        auto pbr = rest_record(i);
+        auto packed_meta = meta;
+        auto written = NoWrittenSlots;
+        if (auto repacked = repack(pbr, packed_meta, written, r.get<const Material>(entity).Name); !repacked) return std::unexpected{std::move(repacked.error())};
         material_indices[i] = asset.materials.size();
-        asset.materials.emplace_back(material_of(rest_record(i), meta, meta.NameWasEmpty ? std::string{} : r.get<const Material>(entity).Name));
+        asset.materials.emplace_back(material_of(pbr, packed_meta, written, meta.NameWasEmpty ? std::string{} : r.get<const Material>(entity).Name));
     }
     // A mesh's primitives drawing a baked material export a copy of it whose textures hold the baked inputs, by mesh entity and material index.
     // The copies of the same inputs are one material, and the textures of the same inputs one texture.
     std::map<std::pair<state::Entity, uint32_t>, size_t> baked_indices;
-    std::map<std::vector<const BakedInput *>, size_t> baked_materials;
-    std::map<std::vector<const BakedInput *>, uint32_t> baked_textures;
+    std::map<std::vector<const graph::BakedInput *>, size_t> baked_materials;
+    std::map<std::vector<const graph::BakedInput *>, uint32_t> baked_textures;
     for (const auto &baked : options.Baked) {
         const auto index = r.get<const Material>(baked.Material).Index;
         const auto inputs = baked.Inputs | std::views::transform([](const auto &input) { return input.get(); }) | std::ranges::to<std::vector>();
@@ -865,10 +1047,12 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         if (!added) continue;
         auto pbr = rest_record(index);
         auto meta = meta_of(baked.Material);
+        auto written = NoWrittenSlots;
         const auto &name = r.get<const Material>(baked.Material).Name;
+        if (auto repacked = repack(pbr, meta, written, name); !repacked) return std::unexpected{std::move(repacked.error())};
         // A material or texture whose inputs depend on no mesh is named for the bake, and another for its mesh.
-        const auto suffix_of = [&](std::span<const BakedInput *const> of) {
-            return std::ranges::all_of(of, [](const BakedInput *input) { return input->Mesh == state::Null; }) ? std::string{"baked"} : GetName(r, baked.Mesh);
+        const auto suffix_of = [&](std::span<const graph::BakedInput *const> of) {
+            return std::ranges::all_of(of, [](const graph::BakedInput *input) { return input->Mesh == state::Null; }) ? std::string{"baked"} : GetName(r, baked.Mesh);
         };
         for (const auto &[slot, image] : PackBaked(baked, pbr, meta)) {
             const auto [texture, packed] = baked_textures.try_emplace(image.Inputs, uint32_t(asset.textures.size()));
@@ -878,13 +1062,15 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 if (!png) return std::unexpected{std::move(png.error())};
                 const uint32_t bv = AddBufferView(AppendAligned(bin, png->data(), png->size()), png->size());
                 asset.images.emplace_back(fastgltf::Image{.data = fastgltf::sources::BufferView{.bufferViewIndex = bv, .mimeType = fastgltf::MimeType::PNG}, .name = image_name});
+                image_extras.push_back(nullptr);
                 asset.textures.emplace_back(fastgltf::Texture{.imageIndex = asset.images.size() - 1u, .name = image_name});
+                texture_sources.emplace_back();
             }
-            meta.TextureSlots[slot] = texture->second;
+            written[slot] = texture->second;
             MaterialTextureSlots[slot].Get(pbr) = {};
             if (slot < meta.BaseSlotMeta.size()) meta.BaseSlotMeta[slot] = {};
         }
-        asset.materials.emplace_back(material_of(pbr, meta, std::format("{}_{}", name, suffix_of(inputs))));
+        asset.materials.emplace_back(material_of(pbr, meta, written, std::format("{}_{}", name, suffix_of(inputs))));
     }
 
     bool uses_animation_pointer = false;
@@ -1066,6 +1252,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 return MeshSourceLayout{.AttributeFlags = {flags}, .HasSourceIndices = {1}, .Colors0ComponentCount = 4};
             }();
             const auto &layout = layout_ptr ? *layout_ptr : synthesized_layout;
+            const auto *variant_mappings = r.try_get<const MaterialVariantMappings>(entity);
             const auto prim_count = layout.AttributeFlags.size();
 
             struct CornerRef {
@@ -1262,8 +1449,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 }
 
                 std::vector<fastgltf::optional<size_t>> mappings;
-                if (prim_idx < layout.VariantMappings.size()) {
-                    for (const auto &m : layout.VariantMappings[prim_idx]) {
+                if (variant_mappings && prim_idx < variant_mappings->Mappings.size()) {
+                    for (const auto &m : variant_mappings->Mappings[prim_idx]) {
                         mappings.emplace_back(m ? material_indices[MaterialIndexOf(r, *m)] : fastgltf::optional<size_t>{});
                     }
                 }
@@ -1686,8 +1873,15 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 out.profile = AddDataAccessor(std::span<const float>(contact_surface->Profile), fastgltf::AccessorType::Scalar, fastgltf::ComponentType::Float);
                 out.sampleSpacing = contact_surface->SampleSpacing;
             }
-            if (const auto &nt = contact_surface->NormalTexture; nt && nt->Texture < asset.textures.size()) {
-                out.normalTexture = ToFgScaledTexInfo<fastgltf::NormalTextureInfo>({.Slot = nt->Texture, .TexCoord = nt->TexCoord}, nt->Scale, nullptr, uses_texture_transform);
+            // The normal map reads its image without a sampler, so its texture is the first that holds the image.
+            const auto *normal_image = contact_surface->NormalTexture && r.valid(contact_surface->NormalTexture->ImageEntity) ? r.try_get<const Image>(contact_surface->NormalTexture->ImageEntity) : nullptr;
+            if (const auto &nt = contact_surface->NormalTexture; normal_image) {
+                uint32_t texture = InvalidSlot;
+                for (uint32_t t = 0; t < sa.Textures.size() && texture == InvalidSlot; ++t) {
+                    if (written_texture[t] != InvalidSlot && sa.Textures[t].Images.front() == nt->ImageEntity) texture = written_texture[t];
+                }
+                if (texture == InvalidSlot) texture = texture_of({.Slot = normal_image->Slot}, InvalidSlot, false);
+                out.normalTexture = ToFgScaledTexInfo<fastgltf::NormalTextureInfo>({.Slot = texture, .TexCoord = uint16_t(nt->TexCoord)}, nt->Scale, nullptr, uses_texture_transform);
             }
             asset.acousticSurfaces.emplace_back(std::move(out));
             return asset.acousticSurfaces.size() - 1;
@@ -1763,14 +1957,14 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
 
     for (const auto se : image_light_scenes) {
         const auto light = rest_image_light(se);
-        const auto &src_ibl = sa.ImageBasedLights[light.Source];
+        const auto &src_ibl = std::get<PrefilteredImageLight>(light.Source);
         auto &ibl = asset.imageBasedLights.emplace_back(fastgltf::ImageBasedLight{.specularImageSize = src_ibl.SpecularImageSize, .name = src_ibl.Name});
         ibl.intensity = light.Intensity;
         ibl.rotation = fastgltf::math::fquat(light.Rotation.x, light.Rotation.y, light.Rotation.z, light.Rotation.w);
-        ibl.specularImages.reserve(src_ibl.SpecularImageIndicesByMip.size());
-        for (const auto &mip : src_ibl.SpecularImageIndicesByMip) {
+        ibl.specularImages.reserve(src_ibl.SpecularImagesByMip.size());
+        for (const auto &mip : src_ibl.SpecularImagesByMip) {
             std::array<size_t, 6> faces{};
-            for (size_t face = 0; face < 6; ++face) faces[face] = mip[face];
+            for (size_t face = 0; face < 6; ++face) faces[face] = image_index_of.at(mip[face]);
             ibl.specularImages.emplace_back(faces);
         }
         if (src_ibl.IrradianceCoefficients) {
@@ -1830,7 +2024,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
 
     fastgltf::FileExporter exporter;
     const auto scene_sources = scenes_ordered | std::views::transform(source_index) | std::ranges::to<std::vector>();
-    ExportExtras extras{sa.ExtrasByEntity, scene_sources};
+    ExportExtras extras{sa.ExtrasByEntity, scene_sources, texture_sources, image_extras};
     if (!sa.ExtrasByEntity.empty()) {
         exporter.setUserPointer(&extras);
         exporter.setExtrasWriteCallback(EmitExtras);

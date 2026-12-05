@@ -56,11 +56,18 @@ struct MeshMaterialSlotSelection {
 // The material the mesh entity's selected slot shows: its pending assignment, else the mesh's primitive material, where null is no material.
 std::optional<state::Entity> DisplayedMaterial(const state::Registry &, state::Entity mesh_entity);
 
-// Presence indicates declared glTF variants.
+// Presence indicates declared material variants.
 // An empty Active value selects each primitive's default material.
 struct MaterialVariants {
     std::vector<std::string> Names;
     std::optional<uint32_t> Active;
+};
+// A mesh's material per primitive for each variant, on a mesh that maps some primitive's material for some variant.
+struct MaterialVariantMappings {
+    // Materials used without a matching active variant override.
+    std::vector<state::Entity> DefaultMaterials;
+    // Primitive-major optional material overrides indexed by variant.
+    std::vector<std::vector<std::optional<state::Entity>>> Mappings;
 };
 
 // Per-mesh-entity: bitmask of PbrFeature bits that are explicitly enabled for that mesh.

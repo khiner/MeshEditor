@@ -15,11 +15,13 @@
 #endif
 #include "armature/ArmatureComponents.h"
 #include "gltf/GltfScene.h"
-#include "gltf/SourceTexture.h"
+#include "graph/Graph.h"
 #include "mesh/MeshComponents.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBuffers.h"
+#include "render/Image.h"
 #include "render/MaterialComponents.h"
+#include "render/MaterialTextureSchema.h"
 #include "render/ObjectGeometry.h"
 #include "render/Textures.h"
 #include "scene/Entity.h"
@@ -881,7 +883,7 @@ void CheckCustomAttributes(state::Registry &r, bool integer_ids) {
 
 // Every count a load changes, so a failed load can prove it changed none of them.
 struct SceneCounts {
-    size_t Entities, MeshHandles, Textures, PendingUploads, Materials, MaterialNames, MaterializedTextures, Environments;
+    size_t Entities, MeshHandles, Textures, Materials, MaterialNames, Images, Environments;
     uint64_t VertexBytes;
     bool SourceAssets;
     bool operator==(const SceneCounts &) const = default;
@@ -892,10 +894,9 @@ SceneCounts CountScene(SceneFixture &f) {
         .Entities = f.R.storage<state::Entity>().size(),
         .MeshHandles = f.R.storage<MeshHandle>().size(),
         .Textures = c.get<TextureStore>().Textures.size(),
-        .PendingUploads = c.get<TextureStore>().PendingUploads.size(),
         .Materials = c.get<MaterialRecords>().Count<PBRMaterial>(),
         .MaterialNames = f.R.storage<Material>().size(),
-        .MaterializedTextures = f.R.storage<MaterializedTexture>().size(),
+        .Images = f.R.storage<Image>().size(),
         .Environments = c.get<EnvironmentStore>().Imported.size(),
         .VertexBytes = c.get<MeshStore>().Arenas().Vertices.Buffer.UsedSize,
         .SourceAssets = f.R.all_of<gltf::SourceAssets>(state::Document),
@@ -973,8 +974,8 @@ const FixtureCheck FixtureChecks[]{
          const auto node = NodeWith<ContactSurface>(r);
          expect(fatal(node != state::Null));
          const auto mesh_entity = r.get<const ObjectGeometry>(node).Entity;
-         const auto inherited = gltf::MeshMaterialNormalMap(r, mesh_entity);
-         const auto expected_image = gltf::TextureImageIndex(r, 2);
+         const auto inherited = MeshMaterialNormalMap(r, mesh_entity);
+         const auto expected_image = TextureImageIndex(r, 2);
          expect(fatal(inherited.has_value() && expected_image.has_value())) << "material normal map not resolved";
          expect(inherited->Image == *expected_image) << "wrong material normal map";
          UpdateSurfaceRelief(r, node, mesh_entity, true);
@@ -1079,6 +1080,19 @@ int main(int argc, const char **argv) {
                 return;
             }
             ProcessComponentEvents(fx.R); // A frame poses skinned models before save, as in the app.
+            // Each image a material or an op reads has one texture, and no other image has one.
+            std::set<state::Entity> read;
+            const auto records = fx.R.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
+            for (const auto [_, material] : fx.R.view<const Material>().each()) {
+                ForEachTexture(records[material.Index], [&](const TextureInfo &texture) {
+                    if (const auto image = ImageAt(fx.R, texture.Slot); image != state::Null) read.insert(image);
+                });
+            }
+            for (const auto [_, op] : fx.R.view<const graph::Op>().each()) {
+                for (const auto &image : op.Images | std::views::values) read.insert(image.ImageEntity);
+            }
+            const auto &textures = fx.R.Resources.get<const TextureStore>().Textures;
+            expect(textures.size() == read.size() && std::ranges::all_of(textures, [&](const TextureEntry &t) { return read.contains(t.ImageEntity); })) << sample_name << "uploads" << textures.size() << "textures for" << read.size() << "images read";
 
             const auto out_path = tmp_root / (sample_name + ".gltf");
             const auto save = gltf::SaveGltf(out_path, fx.R);
@@ -1125,41 +1139,6 @@ int main(int argc, const char **argv) {
     const auto edit_root = tmp_root / "edits";
     fs::create_directories(edit_root);
 
-    // A dirty embedded image saves bytes that pixel-equal the GPU readback.
-    if (const fs::path box_embedded = SamplePath("external/glTF-Sample-Assets/Models/BoxTextured/glTF-Embedded/BoxTextured.gltf"); fs::exists(box_embedded)) {
-        boost::ut::test("dirty_image_re_encodes_pixel_equal") = [&] {
-            std::vector<std::byte> original_pixels;
-            uint32_t width = 0, height = 0;
-            const auto reloaded = RoundtripEdited(box_embedded, edit_root / "BoxTextured-dirty.gltf", [&](SceneFixture &fx) {
-                const auto &image = fx.R.get<const gltf::SourceAssets>(state::Document).Images.front();
-                expect(!image.Bytes.empty()) << "embedded image lost its bytes";
-                expect(image.SourcePath.empty()) << "embedded image was copied to a file";
-                // A frame materializes the pending upload so the readback sees the texture.
-                ProcessComponentEvents(fx.R);
-                const auto &textures = fx.R.Resources.get<TextureStore>().Textures;
-                const auto tex = std::ranges::find(textures, 0u, &TextureEntry::SourceImageIndex);
-                expect(tex != textures.end()) << "BoxTextured image was not materialized";
-                if (tex == textures.end()) return;
-                auto pixels = ReadbackTextureRgba8(fx.R.Resources.get<const mtl::Context>(), *tex);
-                expect(pixels.has_value()) << "readback failed";
-                if (!pixels) return;
-                original_pixels = std::move(*pixels);
-                width = tex->Image.Extent.Width;
-                height = tex->Image.Extent.Height;
-                fx.R.edit<gltf::SourceAssets>(state::Document).Images.front().IsDirty = true;
-            });
-            if (!reloaded || original_pixels.empty()) return;
-            const auto &images = reloaded->R.get<const gltf::SourceAssets>(state::Document).Images;
-            expect(images.size() == 1u);
-            // PNG re-encode is lossless, so decoded pixels match the pre-edit GPU readback.
-            const auto decoded = DecodeImageRgba8(images.front().Bytes, images.front().Name);
-            expect(decoded.has_value()) << "reloaded image failed to decode";
-            if (!decoded) return;
-            expect(decoded->Width == width && decoded->Height == height);
-            expect(decoded->Pixels == original_pixels) << "re-encoded pixels diverge from GPU readback";
-        };
-    }
-
     // An area light's node exports without a light, and every other light stays on its node.
     if (const fs::path lamp = SamplePath("external/glTF-Sample-Assets/Models/LightsPunctualLamp/glTF/LightsPunctualLamp.gltf"); fs::exists(lamp)) {
         boost::ut::test("area_light_exports_as_node") = [&] {
@@ -1197,14 +1176,14 @@ int main(int argc, const char **argv) {
             expect(fs::exists(staged_png)) << "fixture missing PNG";
             SceneFixture fx;
             if (!Load(staged_gltf, fx)) return;
-            const auto &images = fx.R.get<const gltf::SourceAssets>(state::Document).Images;
-            expect(images.size() == 1u);
-            if (images.empty()) return;
-            expect(images.front().Source == gltf::Image::SourceKind::External);
-            expect(images.front().Bytes.empty()) << "external image bytes were copied";
-            expect(project::ResolveAsset(fx.R, images.front().SourcePath) == staged_png);
-            // OBJ imports supply a source path without an authored glTF URI.
-            fx.R.edit<gltf::SourceAssets>(state::Document).Images.front().Uri.clear();
+            // The image's source file, which an embedded image has none of.
+            const auto source_file = [](const state::Registry &r) -> std::optional<fs::path> {
+                const auto images = r.view<const Image>();
+                if (images.size() != 1u) return {};
+                const auto *file = std::get_if<std::string>(&r.get<const Image>(*images.begin()).Source);
+                return file ? std::optional{project::ResolveAsset(r, *file)} : std::nullopt;
+            };
+            expect(source_file(fx.R) == staged_png) << "external image lost its file";
             ProcessComponentEvents(fx.R); // A frame settles world transforms before save, as in the app.
             const auto relocated_path = edit_root / "relocated" / "BoxTextured.gltf";
             fs::create_directories(relocated_path.parent_path());
@@ -1213,12 +1192,10 @@ int main(int argc, const char **argv) {
             if (!relocated_save) return;
             SceneFixture relocated;
             if (!Load(relocated_path, relocated)) return;
-            const auto &relocated_images = relocated.R.get<const gltf::SourceAssets>(state::Document).Images;
-            expect(relocated_images.size() == 1u);
-            if (!relocated_images.empty()) expect(project::ResolveAsset(relocated.R, relocated_images.front().SourcePath) == staged_png) << "relocated URI references another file";
+            expect(source_file(relocated.R) == staged_png) << "relocated URI references another file";
             ProcessComponentEvents(fx.R);
             const auto &textures = fx.R.Resources.get<TextureStore>().Textures;
-            expect(std::ranges::contains(textures, 0u, &TextureEntry::SourceImageIndex)) << "image was not uploaded";
+            expect(textures.size() == 1u && textures.front().Texture) << "image was not uploaded";
             fs::rename(staged_png, stage_dir / "CesiumLogoFlat.png.moved");
             const auto saved = gltf::SaveGltf(stage_dir / "BoxTextured-missing.gltf", fx.R);
             expect(!saved.has_value()) << "missing external image exported";

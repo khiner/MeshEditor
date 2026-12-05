@@ -32,7 +32,7 @@ ObjPlyMaterial ToObjPlyMaterial(const tinyobj::material_t &material, uint32_t in
         .Name = std::move(name),
         .BaseColorTexturePath = ResolveTexturePath(base_dir, material.diffuse_texname),
         .NormalTexturePath = ResolveTexturePath(base_dir, material.normal_texname.empty() ? material.bump_texname : material.normal_texname),
-        .HasAlphaTexture = !material.alpha_texname.empty(),
+        .AlphaTexturePath = ResolveTexturePath(base_dir, material.alpha_texname),
     };
 }
 

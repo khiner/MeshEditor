@@ -1,7 +1,11 @@
+#include "File.h"
 #include "GraphFixture.h"
 #include "action/Io.h"
+#include "gltf/SourceAssets.h"
 #include "gpu/PbrFeature.h"
 #include "graph/MaterialGraphs.h"
+#include "image/ImageDecode.h"
+#include "image/ImageEncode.h"
 #include "materialx/Library.h"
 #include "render/MaterialComponents.h"
 #include "viewport/FrameState.h"
@@ -61,20 +65,20 @@ state::Entity Constant(GraphFixture &f, state::Entity material, const std::vecto
     return constant;
 }
 void LinkInput(GraphFixture &f, state::Entity material, state::Entity from, PbrInput input) { f.Do(Link{material, from, f.Out(from), SurfaceNodeOf(f.R, material), uint16_t(input)}); }
-state::Entity AddTexture(Fixture &f, std::string_view file, bool color) {
-    f.Do(action::object::AddTexture{Textures / file, color});
+state::Entity AddImage(Fixture &f, std::string_view file) {
+    f.Do(action::object::AddImage{Textures / file});
     return FindActiveNode(f.R);
 }
-// An image op reading the texture's components of the type at the surface's first texture coordinates.
-state::Entity Image(GraphFixture &f, state::Entity material, state::Entity texture, mx::Type type) {
+// An image op reading the image's components of the type at the surface's first texture coordinates.
+state::Entity Image(GraphFixture &f, state::Entity material, ImageRead read, mx::Type type) {
     const auto node = f.Append(material, "image");
     f.Do(OpInputOf(node, "default", action::nodes::OpLiteral{type, std::vector<uint32_t>(mx::Words(type))}));
-    f.Do(OpInputOf(node, "file", texture));
+    f.Do(OpInputOf(node, "file", read));
     return node;
 }
-// The normal a normal texture holds at the surface point, mapped to [-1, 1].
-state::Entity DecodedNormal(GraphFixture &f, state::Entity material, state::Entity texture) {
-    const auto multiply = f.Append(material, "multiply", {From("in1", Image(f, material, texture, mx::Type::Vector3)), Literal("in2", 2.f)});
+// The normal a normal map holds at the surface point, mapped to [-1, 1].
+state::Entity DecodedNormal(GraphFixture &f, state::Entity material, ImageRead read) {
+    const auto multiply = f.Append(material, "multiply", {From("in1", Image(f, material, read, mx::Type::Vector3)), Literal("in2", 2.f)});
     return f.Append(material, "subtract", {From("in1", multiply), Literal("in2", 1.f)});
 }
 
@@ -170,14 +174,14 @@ struct TextureCase {
     bool Color;
     uint32_t Features{};
     std::function<void(Fixture &, state::Entity material, uint32_t slot)> Express;
-    std::function<state::Entity(GraphFixture &, state::Entity material, state::Entity texture)> Graph;
+    std::function<state::Entity(GraphFixture &, state::Entity material, ImageRead read)> Graph;
     std::function<void(Fixture &, state::Entity)> Setup{};
 };
 std::vector<TextureCase> TextureCases() {
     // Sets the material's texture slot at the field.
     const auto slot_at = [](uint16_t field) { return [field](Fixture &f, state::Entity m, uint32_t slot) { SetField(f, m, field, slot); }; };
     const auto express_base_color = slot_at(Nested<TextureInfo>(&PBRMaterial::BaseColorTexture, &TextureInfo::Slot));
-    const auto graph_base_color = [](GraphFixture &f, state::Entity m, state::Entity texture) { return Image(f, m, texture, mx::Type::Color3); };
+    const auto graph_base_color = [](GraphFixture &f, state::Entity m, ImageRead read) { return Image(f, m, read, mx::Type::Color3); };
     return {
         {"base_color", PbrInput::BaseColor, "NormalTangentTest_BaseColor.png", true, 0u, express_base_color, graph_base_color},
         {"normal", PbrInput::Normal, "NormalTangentTest_Normal.png", false, 0u,
@@ -187,11 +191,11 @@ std::vector<TextureCase> TextureCases() {
         {"occlusion", PbrInput::Occlusion, "NormalTangentTest_OcclusionRoughnessMetallic.png", false, 0u,
          [](Fixture &f, state::Entity m, uint32_t slot) {
              SetField(f, m, Offset(&PBRMaterial::OcclusionStrength), .5f);
-             SetField(f, m, Nested<TextureInfo>(&PBRMaterial::OcclusionTexture, &TextureInfo::Slot), slot);
+             SetField(f, m, uint16_t(Offset(&PBRMaterial::OcclusionTexture) + offsetof(TextureInfo, Slot)), slot);
          },
-         [](GraphFixture &f, state::Entity m, state::Entity texture) {
+         [](GraphFixture &f, state::Entity m, ImageRead read) {
              // The occlusion is one plus its strength times the texture's red channel less one.
-             const auto subtract = f.Append(m, "subtract", {From("in1", Image(f, m, texture, mx::Type::Float)), Literal("in2", 1.f)});
+             const auto subtract = f.Append(m, "subtract", {From("in1", Image(f, m, read, mx::Type::Float)), Literal("in2", 1.f)});
              return f.Append(m, "add", {From("in1", f.Append(m, "multiply", {From("in1", subtract), Literal("in2", .5f)})), Literal("in2", 1.f)});
          }},
         {"blended base_color", PbrInput::BaseColor, "NormalTangentTest_BaseColor.png", true, 0u, express_base_color, graph_base_color, Blend},
@@ -257,14 +261,14 @@ GraphEquivalence TextureRow(std::string name, const TextureCase &c, bool ray) {
         .Reference = [c, cube, ray](GraphFixture &f) {
             const auto material = cube(f);
             const auto plain = ray ? std::vector<std::byte>{} : f.Image();
-            c.Express(f, material, f.R.get<const MaterializedTexture>(AddTexture(f, c.File, c.Color)).SamplerSlot);
+            c.Express(f, material, f.R.get<const ::Image>(AddImage(f, c.File)).Slot);
             if (!ray) expect(f.Image() != plain);
             return Built{material, {}}; },
         .Graphed = [c, cube](GraphFixture &f) {
             const auto material = cube(f);
-            const auto texture = AddTexture(f, c.File, c.Color);
+            const ImageRead read{AddImage(f, c.File), c.Color};
             f.Do(AddMaterialGraph{material});
-            LinkInput(f, material, c.Graph(f, material, texture), c.Input);
+            LinkInput(f, material, c.Graph(f, material, read), c.Input);
             return Built{material, {}}; },
         .Ray = ray,
         .Blended = std::string_view{c.Name}.starts_with("blended"),
@@ -411,14 +415,14 @@ void Equivalences(GraphFixture &f) {
     }
 }
 
-// The texture of the file's name.
-state::Entity TextureNamed(const Fixture &f, std::string_view file) {
-    for (const auto [e, texture] : f.R.view<const MaterializedTexture>().each())
-        if (texture.Params.Name == file) return e;
+// The image node of the file's name.
+state::Entity ImageNamed(const Fixture &f, std::string_view file) {
+    for (const auto [e, image] : f.R.view<const ::Image>().each())
+        if (image.Name == file) return e;
     return state::Null;
 }
 // Adds the graph of a MaterialX document to the material through node actions: an op for each node with its values, texts, images and links, then a link from each graph output to the Surface input it feeds.
-// A filename reads the document texture of the file's name.
+// A filename reads the document image of the file's name, decoding it from sRGB where the document's color space says so.
 void AddDocumentGraph(GraphFixture &f, state::Entity material, const mx::MaterialDocument &document) {
     const auto &lib = mx::Libraries();
     f.Do(AddMaterialGraph{material});
@@ -429,13 +433,15 @@ void AddDocumentGraph(GraphFixture &f, state::Entity material, const mx::Materia
         const auto &d = lib.Declarations[node.Declaration];
         const auto op = f.Append(material, d.Node);
         if (DefinitionOf(d.Node)->StoresOutput) f.Do(action::nodes::SetOpOutputType{op, d.Outputs.front().Type});
-        for (const auto &[port, source] : node.Inputs) {
+        // An image takes its type from its default, which the document leaves at zero.
+        if (d.Node == "image") f.Do(OpInputOf(op, "default", action::nodes::OpLiteral{d.Outputs.front().Type, std::vector<uint32_t>(mx::Words(d.Outputs.front().Type))}));
+        for (const auto &[port, source, color_space] : node.Inputs) {
             const auto &input = d.Inputs[port];
             const auto socket = f.OpSocket(op, input.Name);
             if (const auto *from = std::get_if<mx::NodeOutput>(&source)) {
                 f.Do(Link{material, ops[from->Node], output(*from), op, socket});
             } else if (input.Type == mx::Type::Filename) {
-                f.Do(OpInputOf(op, input.Name, TextureNamed(f, std::filesystem::path{std::get<std::string>(std::get<mx::Value>(source))}.filename().string())));
+                f.Do(OpInputOf(op, input.Name, ImageRead{ImageNamed(f, std::filesystem::path{std::get<std::string>(std::get<mx::Value>(source))}.filename().string()), color_space == mx::SrgbTexture}));
             } else if (input.Type == mx::Type::String) {
                 Text(input.Name, std::get<std::string>(std::get<mx::Value>(source)))(f, op);
             } else {
@@ -490,21 +496,21 @@ std::vector<ExportCase> ExportCases() {
                              SetValue(f, m, c.Field, c.Other); }, [c](GraphFixture &f, state::Entity m) { LinkInput(f, m, Constant(f, m, c.Value), c.Input); }});
     }
     const auto textures = [](Fixture &f, state::Entity) {
-        AddTexture(f, "NormalTangentTest_BaseColor.png", true);
-        AddTexture(f, "NormalTangentTest_Normal.png", false);
+        AddImage(f, "NormalTangentTest_BaseColor.png");
+        AddImage(f, "NormalTangentTest_Normal.png");
     };
     cases.push_back({"position base_color", 0u, {}, [](GraphFixture &f, state::Entity m) { LinkInput(f, m, PositionColor(f, m), PbrInput::BaseColor); }, 2u});
     cases.push_back({"image emissive", 0u, textures, [](GraphFixture &f, state::Entity m) {
-                         LinkInput(f, m, Image(f, m, TextureNamed(f, "NormalTangentTest_BaseColor.png"), mx::Type::Color3), PbrInput::Emissive);
+                         LinkInput(f, m, Image(f, m, {ImageNamed(f, "NormalTangentTest_BaseColor.png"), true}, mx::Type::Color3), PbrInput::Emissive);
                      }});
     cases.push_back({"image normal", 0u, textures, [](GraphFixture &f, state::Entity m) {
-                         LinkInput(f, m, DecodedNormal(f, m, TextureNamed(f, "NormalTangentTest_Normal.png")), PbrInput::Normal);
+                         LinkInput(f, m, DecodedNormal(f, m, {ImageNamed(f, "NormalTangentTest_Normal.png")}), PbrInput::Normal);
                      }});
     cases.push_back({"layered", 0u, textures, [](GraphFixture &f, state::Entity m) {
                          LinkInput(f, m, PositionColor(f, m), PbrInput::BaseColor);
                          LinkInput(f, m, f.Append(m, "noise3d", {Literal("amplitude", .5f)}), PbrInput::Roughness);
-                         LinkInput(f, m, Image(f, m, TextureNamed(f, "NormalTangentTest_BaseColor.png"), mx::Type::Color3), PbrInput::Emissive);
-                         LinkInput(f, m, DecodedNormal(f, m, TextureNamed(f, "NormalTangentTest_Normal.png")), PbrInput::Normal);
+                         LinkInput(f, m, Image(f, m, {ImageNamed(f, "NormalTangentTest_BaseColor.png"), true}, mx::Type::Color3), PbrInput::Emissive);
+                         LinkInput(f, m, DecodedNormal(f, m, {ImageNamed(f, "NormalTangentTest_Normal.png")}), PbrInput::Normal);
                      },
                      2u});
     // A material's bake reads a named attribute a geometry graph stores on vertices or corners at each texel's corners, for each mesh.

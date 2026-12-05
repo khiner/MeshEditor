@@ -7,6 +7,7 @@
 #include "object/PendingSync.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
+#include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/Textures.h"
 #include "state/Registry.h"
@@ -30,9 +31,10 @@ void InitRenderStoreContext(state::Registry &r, const mtl::Context &ctx, state::
         r.Resources.borrow(owner.get<MaterialRecords>());
         return;
     }
-    r.Resources.emplace<mtl::BufferContext>(ctx, r.Resources.emplace<mtl::BindlessSet>(ctx));
-    r.Resources.emplace<ActiveSamplerAnisotropy>(ClampMaxAnisotropy(ToMaxAnisotropy(AnisotropicFilter{}.Value)));
-    r.Resources.emplace<TextureStore>();
+    auto &slots = r.Resources.emplace<mtl::BindlessSet>(ctx);
+    r.Resources.emplace<mtl::BufferContext>(ctx, slots);
+    const auto anisotropy = r.Resources.emplace<ActiveSamplerAnisotropy>(ClampMaxAnisotropy(ToMaxAnisotropy(AnisotropicFilter{}.Value))).Value;
+    BuildSamplers(ctx, slots, r.Resources.emplace<TextureStore>(), anisotropy);
     r.Resources.emplace<EnvironmentStore>();
 }
 
@@ -53,6 +55,10 @@ void RegisterRenderStoreHandlers(state::Registry &r) {
         const auto store_id = r.get<const TalliedRecord>(e).StoreId;
         if (const auto owner = MeshEntityOf(r, store_id); owner == state::Null || owner == e) r.Resources.get<GpuBuffers>().Retally(store_id, {});
     }>();
+    // An image's texture slot goes with it, and a restore reserves the slots of the images it keeps.
+    r.on_destroy<Image, [](state::Registry &r, state::Entity e) {
+        if (!r.Restoring) r.Resources.get<mtl::BindlessSet>().Release({SlotType::Texture, r.get<const Image>(e).Slot});
+    }>();
     r.on_destroy<RenderInstance, [](state::Registry &r, state::Entity e) {
         const auto &ri = r.get<const RenderInstance>(e);
         if (ri.BufferIndex == UINT32_MAX) return;
@@ -68,9 +74,7 @@ mtl::BufferContext &InitRenderStores(state::Registry &r) {
 }
 void DeinitTextureStores(state::Registry &r) {
     if (OwnsShading(r)) {
-        auto &slots = r.Resources.get<mtl::BindlessSet>();
-        ReleaseEnvironmentSamplerSlots(slots, r.Resources.get<const EnvironmentStore>());
-        ReleaseTextureSlots(slots, r.Resources.get<TextureStore>().Textures);
+        ReleaseEnvironmentSamplerSlots(r.Resources.get<mtl::BindlessSet>(), r.Resources.get<const EnvironmentStore>());
     }
     r.Resources.erase<EnvironmentStore>();
     r.Resources.erase<TextureStore>();

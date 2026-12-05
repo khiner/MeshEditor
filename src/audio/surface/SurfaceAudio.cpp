@@ -4,11 +4,11 @@
 
 #include "audio/ContactScene.h"
 #include "audio/Fft.h"
-#include "gltf/SourceTexture.h"
 #include "mesh/MeshPipelines.h"
 #include "mesh/Neighborhood.h"
 #include "physics/PhysicsContact.h"
 #include "physics/PhysicsTypes.h"
+#include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "viewport/ViewportEvents.h"
 
@@ -69,27 +69,26 @@ float UvLengthScale(const MeshStore &meshes, const MeshPipelines &pipelines, con
 
 void UpdateSurfaceRelief(state::Registry &r, state::Entity node_entity, state::Entity mesh_entity, bool geometry_changed) {
     const auto *surface = r.try_get<const ContactSurface>(node_entity);
-    const auto normal_map = [&]() -> std::optional<gltf::NormalMapRef> {
-        if (!surface || !surface->NormalTexture) return gltf::MeshMaterialNormalMap(r, mesh_entity);
+    const auto normal_map = [&]() -> std::optional<NormalMapRef> {
+        if (!surface || !surface->NormalTexture) return MeshMaterialNormalMap(r, mesh_entity);
         const auto &nt = *surface->NormalTexture;
-        const auto image = gltf::TextureImageIndex(r, nt.Texture);
-        if (!image) return {};
-        return gltf::NormalMapRef{.Image = *image, .TexCoord = nt.TexCoord, .Scale = nt.Scale};
+        if (nt.ImageEntity == state::Null) return {};
+        return NormalMapRef{.ImageEntity = nt.ImageEntity, .TexCoord = nt.TexCoord, .Scale = nt.Scale};
     }();
     if (!normal_map) {
         r.remove<SurfaceRelief>(node_entity);
         return;
     }
-    const auto source_key = HashParams(0xff51afd7ed558ccdull, normal_map->Image, normal_map->TexCoord, normal_map->Scale);
+    const auto source_key = HashParams(0xff51afd7ed558ccdull, state::Integral(normal_map->ImageEntity), normal_map->TexCoord, normal_map->Scale);
     const auto *existing = r.try_get<const SurfaceRelief>(node_entity);
     if (!geometry_changed && existing && existing->SourceKey == source_key) return;
 
     // Lengths stay mesh-local, so one track serves every node instancing it, each sizing it by its own world scale.
     const auto mesh = TryGetMesh(r, mesh_entity);
     const float length_per_uv = mesh ? UvLengthScale(r.Resources.get<const MeshStore>(), GetMeshPipelines(r), *mesh, normal_map->TexCoord) : 0.f;
-    const auto key = HashParams(0x2545f4914f6cdd1dull, normal_map->Image, length_per_uv, normal_map->Scale);
+    const auto key = HashParams(0x2545f4914f6cdd1dull, state::Integral(normal_map->ImageEntity), length_per_uv, normal_map->Scale);
     if (existing && existing->Key == key) return;
-    const auto image = length_per_uv > 0 ? gltf::DecodeImageRgba8(r, normal_map->Image) : std::nullopt;
+    const auto image = length_per_uv > 0 ? DecodeImageRgba8(r, normal_map->ImageEntity) : std::nullopt;
     if (!image || image->Width == 0 || image->Height == 0) {
         r.remove<SurfaceRelief>(node_entity);
         return;

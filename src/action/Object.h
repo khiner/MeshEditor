@@ -115,10 +115,9 @@ struct AddMaterial {
     std::optional<uint32_t> PrimitiveIndex{};
     Target Target{OnActive{}};
 };
-// Adds a texture that loads the image file as color or as linear data, and makes it the active node.
-struct AddTexture {
+// Adds an image node of the image file, and makes it the active node.
+struct AddImage {
     std::filesystem::path Path;
-    bool Color{true};
 };
 
 using Action = std::variant<
@@ -127,8 +126,8 @@ using Action = std::variant<
     ParentToActive, ClearParent, SetParent,
     AddEmpty, AddArmature, AddCamera, AddLight, AddMeshPrimitive, ImportMesh,
     SetPbrMeshFeaturesMask, SetMaterialSlotSelection, SetMaterialAssignment,
-    AddMaterial, AddTexture,
-    UpdateMaterial<float>, UpdateMaterial<vec2>, UpdateMaterial<vec3>, UpdateMaterial<vec4>, UpdateMaterial<uint32_t>, UpdateMaterial<MaterialAlphaMode>, UpdateMaterial<ThicknessShape>,
+    AddMaterial, AddImage,
+    UpdateMaterial<float>, UpdateMaterial<vec2>, UpdateMaterial<vec3>, UpdateMaterial<vec4>, UpdateMaterial<uint16_t>, UpdateMaterial<uint32_t>, UpdateMaterial<MaterialAlphaMode>, UpdateMaterial<ThicknessShape>, UpdateMaterial<ColorChannel>,
     SetLightType, SetSpotCone, SetProjection>;
 
 void Apply(state::Registry &, const Action &);

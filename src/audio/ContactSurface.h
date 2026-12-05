@@ -1,5 +1,6 @@
 #pragma once
 #include "audio/AudioSchema.h"
+#include "state/Entity.h"
 
 #include <array>
 #include <optional>
@@ -7,7 +8,7 @@
 
 // Tangent-space normal map giving a surface's mesoscale structure, mirroring glTF's normalTextureInfo.
 struct SurfaceNormalTexture {
-    uint32_t Texture{0}; // Index into gltf::SourceAssets::Textures.
+    state::Entity ImageEntity{state::Null};
     uint32_t TexCoord{0};
     float Scale{1};
 
