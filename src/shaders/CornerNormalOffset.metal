@@ -31,7 +31,8 @@ inline float2 EncodeNormalOffset(float3 normal, CornerNormalFrame frame) {
     const float x = dot(normal, frame.Ref), y = dot(normal, frame.Ortho);
     // Metal fast atan2(0, 0) may be non-finite.
     const float azimuth = x == 0.f && y == 0.f ? 0.f : atan2(y, x);
-    return float2(acos(clamp(dot(normal, frame.Normal), -1.f, 1.f)), azimuth);
+    // The polar angle matches the host's atan2 of the tangent-plane part's length and the normal part.
+    return float2(atan2(sqrt(x * x + y * y), dot(normal, frame.Normal)), azimuth);
 }
 
 inline float3 DecodeNormalOffset(float2 offset, CornerNormalFrame frame) {

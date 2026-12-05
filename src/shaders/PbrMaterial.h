@@ -223,10 +223,12 @@ struct PbrContext {
             const float3 projected_t = derivative_t - ng * dot(ng, derivative_t);
             if (det != 0.0f && dot(projected_t, projected_t) > 0.0f) {
                 t = normalize(projected_t);
-                const float handedness = dot(cross(ng, t), derivative_b) < 0.0f ? -1.0f : 1.0f;
+                // The bitangent runs toward decreasing V, which is up in the image, as a normal map's green channel does.
+                const float handedness = dot(cross(ng, t), derivative_b) < 0.0f ? 1.0f : -1.0f;
                 b = cross(ng, t) * handedness;
             } else {
-                const float3 axis = abs(ng.x) < abs(ng.y) ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);
+                // A surface without a tangent or texture coordinates takes the direction around the world's up axis, which is continuous away from the poles.
+                const float3 axis = abs(ng.y) < 0.999f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
                 t = normalize(cross(axis, ng));
                 b = cross(ng, t);
             }

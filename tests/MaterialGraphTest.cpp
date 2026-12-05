@@ -421,6 +421,21 @@ state::Entity ImageNamed(const Fixture &f, std::string_view file) {
         if (image.Name == file) return e;
     return state::Null;
 }
+// Loads the file, and gives the inputs and textures the load reports, which its replay reports again.
+std::vector<std::string> LoadReporting(Fixture &f, const std::filesystem::path &path) {
+    expect(project::Do(*f.P, action::MakeAction(action::io::Load{path})).has_value());
+    auto &messages = f.R.Resources.get<action::Errors>().Messages;
+    const auto reported = std::exchange(messages, {});
+    std::string why;
+    expect(f.P->Audit(why));
+    messages.clear();
+    return reported;
+}
+// Writes the text to the file and loads it, which reports nothing.
+void LoadText(Fixture &f, const std::filesystem::path &path, std::string_view text) {
+    expect(File::WriteAtomic(path, std::as_bytes(std::span{text})).has_value());
+    expect(LoadReporting(f, path).empty());
+}
 // Adds the graph of a MaterialX document to the material through node actions: an op for each node with its values, texts, images and links, then a link from each graph output to the Surface input it feeds.
 // A filename reads the document image of the file's name, decoding it from sRGB where the document's color space says so.
 void AddDocumentGraph(GraphFixture &f, state::Entity material, const mx::MaterialDocument &document) {
