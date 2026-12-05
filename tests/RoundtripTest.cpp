@@ -362,16 +362,26 @@ bool DirectionEq(vec3 a, vec3 b) {
     return numeric::Dot(a / la, b / lb) >= CosTol;
 }
 
-bool InfluencesEq(uvec4 ja, vec4 wa, uvec4 jb, vec4 wb) {
-    const auto collect = [](uvec4 j, vec4 w) {
-        std::vector<std::pair<uint32_t, float>> out;
-        for (size_t i = 0; i < 4; ++i) {
-            if (w[i] > 1e-6f) out.emplace_back(j[i], w[i]);
+// Each vertex's influences of nonzero weight over every JOINTS and WEIGHTS set, sorted by joint.
+std::vector<std::vector<std::pair<uint32_t, float>>> Influences(const fastgltf::Asset &asset, const fastgltf::Primitive &primitive) {
+    std::vector<std::vector<std::pair<uint32_t, float>>> out;
+    for (uint32_t set = 0;; ++set) {
+        const auto j = primitive.findAttribute(std::format("JOINTS_{}", set)), w = primitive.findAttribute(std::format("WEIGHTS_{}", set));
+        if (j == primitive.attributes.end() || w == primitive.attributes.end()) break;
+        const auto joints = DecodeAccessor<uvec4>(asset, j->accessorIndex);
+        const auto weights = DecodeAccessor<vec4>(asset, w->accessorIndex);
+        out.resize(std::max(out.size(), std::min(joints.size(), weights.size())));
+        for (size_t v = 0; v < out.size() && v < joints.size() && v < weights.size(); ++v) {
+            for (uint32_t k = 0; k < 4; ++k) {
+                if (weights[v][k] > 1e-6f) out[v].emplace_back(joints[v][k], weights[v][k]);
+            }
         }
-        std::ranges::sort(out);
-        return out;
-    };
-    const auto a = collect(ja, wa), b = collect(jb, wb);
+    }
+    for (auto &influences : out) std::ranges::sort(influences);
+    return out;
+}
+
+bool InfluencesEq(const std::vector<std::pair<uint32_t, float>> &a, const std::vector<std::pair<uint32_t, float>> &b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
         if (a[i].first != b[i].first || !NumberEq(a[i].second, b[i].second)) return false;
@@ -478,23 +488,8 @@ void ComparePrimitiveGeometry(
         CompareGeometryAttr(a, b, attr.accessorIndex, battr->accessorIndex, name, false, corners_a, corners_b, std::format("{}.attributes.{}", path, name), out);
     }
 
-    const auto ja = pa.findAttribute("JOINTS_0");
-    const auto wa = pa.findAttribute("WEIGHTS_0");
-    const auto jb = pb.findAttribute("JOINTS_0");
-    const auto wb = pb.findAttribute("WEIGHTS_0");
-    if (ja != pa.attributes.end() && wa != pa.attributes.end() && jb != pb.attributes.end() && wb != pb.attributes.end()) {
-        const auto influences = [](const fastgltf::Asset &asset, size_t joints_acc, size_t weights_acc) {
-            const auto joints = DecodeAccessor<uvec4>(asset, joints_acc);
-            const auto weights = DecodeAccessor<vec4>(asset, weights_acc);
-            std::vector<std::pair<uvec4, vec4>> out(std::min(joints.size(), weights.size()));
-            for (size_t i = 0; i < out.size(); ++i) out[i] = {joints[i], weights[i]};
-            return out;
-        };
-        CompareCornerValues(
-            influences(a, ja->accessorIndex, wa->accessorIndex), influences(b, jb->accessorIndex, wb->accessorIndex),
-            corners_a, corners_b, std::format("{}.attributes.JOINTS_0", path),
-            [](const auto &x, const auto &y) { return InfluencesEq(x.first, x.second, y.first, y.second); }, out
-        );
+    if (pa.findAttribute("JOINTS_0") != pa.attributes.end() && pb.findAttribute("JOINTS_0") != pb.attributes.end()) {
+        CompareCornerValues(Influences(a, pa), Influences(b, pb), corners_a, corners_b, std::format("{}.attributes.JOINTS", path), InfluencesEq, out);
     }
 
     const auto target_count = std::min(pa.targets.size(), pb.targets.size());

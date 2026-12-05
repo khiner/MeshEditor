@@ -30,7 +30,7 @@ void CaptureTopologyEmitWrites(state::Registry &r, uint32_t id, const MeshTopolo
     if (selection_output) AddMaskBlocks(pages, selection_output->Vertices, vertex_blocks);
     pages.Add(a.VertexHidden.Buffer, vertex_blocks, sizeof(SelectionBlock));
     pages.Layer(a.VertexColors.Values, record.VertexColors, vertex_members, vertex_blocks);
-    pages.Layer(a.Skin.Values, record.Skin, vertex_members, vertex_blocks);
+    pages.Layer(a.Skin.Values, record.Skin, vertex_members, vertex_blocks, record.SkinGroups);
     pages.Layer(a.Morph.Values, record.Morph, vertex_members, vertex_blocks, record.MorphTargetCount);
     pages.Add(a.FaceCorners.Buffer, corner_blocks, BlockBytes<uint32_t>);
     pages.Add(a.HalfedgeFaces.Buffer, corner_blocks, BlockBytes<uint32_t>);

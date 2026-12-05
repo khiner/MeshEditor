@@ -43,8 +43,7 @@ uint32_t TableSize(uint32_t count) { return std::bit_ceil(count + count / 2u + 1
 
 struct WeldChannels {
     SlotOffset Skin{}, Morph{};
-    bool HasSkin{};
-    uint32_t TargetCount{};
+    uint32_t SkinGroups{}, TargetCount{};
     uint32_t TangentWordsPerVertex{};
     uint32_t RecordWords{};
 };
@@ -55,11 +54,11 @@ WeldChannels Channels(const MeshStore &meshes, const WeldTarget &target) {
     WeldChannels c{
         .Skin = meshes.Arenas().Skin.Ref(record.Skin),
         .Morph = meshes.Arenas().Morph.Ref(record.Morph),
-        .HasSkin = record.SkinBlocksReady,
+        .SkinGroups = record.SkinGroups,
         .TargetCount = target_count,
         .TangentWordsPerVertex = target.MorphTangentDeltas->empty() ? 0u : target_count * TangentWords,
     };
-    c.RecordWords = PositionWords + (c.HasSkin ? DeformWords : 0u) + target_count * MorphWords + c.TangentWordsPerVertex;
+    c.RecordWords = PositionWords + c.SkinGroups * DeformWords + target_count * MorphWords + c.TangentWordsPerVertex;
     return c;
 }
 
@@ -95,6 +94,7 @@ void SubmitChunk(state::Registry &r, std::span<const WeldTarget> chunk, mtl::Com
                 .Positions = {vertices.Slot, vertices.Offset},
                 .Corners = {corners.Slot, corners.Offset},
                 .Skin = channels.Skin,
+                .SkinGroups = channels.SkinGroups,
                 .Morph = channels.Morph,
                 .TargetCount = channels.TargetCount,
                 .TangentOffset = channels.TangentWordsPerVertex > 0 ? compact_offset + channels.RecordWords * count : InvalidOffset,

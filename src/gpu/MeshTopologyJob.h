@@ -55,7 +55,7 @@ struct MeshTopologyJob {
     ElementWork VertexSelection DEFAULT(), EdgeSelection DEFAULT(), FaceSelection DEFAULT();
     uint32_t SelectionOffset DEFAULT();
     ElementWork PrimitiveWork DEFAULT();
-    uint32_t HasSkin DEFAULT();
+    uint32_t SkinGroups DEFAULT();
     uint32_t HasVertexPrimitives DEFAULT(); // Bit 0: source, bit 1: destination
     uint32_t CornerAttributes DEFAULT();
     uint32_t VertexAttributes DEFAULT();

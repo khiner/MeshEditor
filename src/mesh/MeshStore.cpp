@@ -93,7 +93,7 @@ void ForEachLayer(auto &b, auto &&f) {
     using enum MeshStore::ChangeBits;
     f(b.FacePrimitives, LayerInfo{Domain::Face, AttributesChanged, "FacePrimitive"}, [](const R &r) { return uint32_t(r.FacePrimitivesReady); }, [](auto &r) { return &r.FacePrimitives; });
     f(b.VertexPrimitives, LayerInfo{Domain::Vertex, AttributesChanged, "VertexPrimitive"}, [](const R &r) { return uint32_t(r.VertexPrimitivesReady); }, [](auto &r) { return &r.VertexPrimitives; });
-    f(b.Skin, LayerInfo{Domain::Vertex, AttributesChanged, "Skin"}, [](const R &r) { return uint32_t(r.SkinBlocksReady); }, [](auto &r) { return &r.Skin; });
+    f(b.Skin, LayerInfo{Domain::Vertex, AttributesChanged, "Skin"}, [](const R &r) { return r.SkinGroups; }, [](auto &r) { return &r.Skin; });
     f(b.CustomNormals, LayerInfo{Domain::Halfedge, AttributesChanged, "CustomNormal"}, [](const R &r) { return uint32_t((r.CornerAttributes & MeshAttributeBit_Normal) != 0u); }, [](auto &r) { return &r.CustomNormals; });
     f(b.CornerTangents, LayerInfo{Domain::Halfedge, AttributesChanged, "CornerTangent"}, [](const R &r) { return uint32_t((r.CornerAttributes & MeshAttributeBit_Tangent) != 0u); }, [](auto &r) { return &r.CornerTangents; });
     f(b.CornerColors, LayerInfo{Domain::Halfedge, AttributesChanged, "CornerColor"}, [](const R &r) { return uint32_t((r.CornerAttributes & MeshAttributeBit_Color0) != 0u); }, [](auto &r) { return &r.CornerColors; });
@@ -1474,7 +1474,7 @@ void MeshStore::CaptureWeldWrite(uint32_t id) {
     CaptureRange(Buffers.Vertices, record.Vertices);
     CaptureRange(Buffers.FaceCorners, record.FaceCorners);
     const Range vertices{0u, Buffers.Vertices.Count(record.Vertices)};
-    Buffers.Skin.Capture(record.Skin, vertices);
+    Buffers.Skin.Capture(record.Skin, vertices, record.SkinGroups);
     Buffers.Morph.Capture(record.Morph, vertices, record.MorphTargetCount);
 }
 
@@ -2310,10 +2310,15 @@ void MeshStore::CreateDeformSource(uint32_t id, const std::optional<ArmatureDefo
     const auto vertex_count = Buffers.Vertices.Count(record.Vertices);
     if (vertex_count == 0) return;
     if (deform) {
-        std::vector<BoneDeformVertex> skin(vertex_count);
-        for (uint32_t i = 0; i < vertex_count; ++i) skin[i] = {.Joints = deform->Joints[i], .Weights = deform->Weights[i]};
-        Buffers.Skin.Initialize(record.Skin, vertex_count, skin);
-        record.SkinBlocksReady = true;
+        record.SkinGroups = HeldGroups(*deform);
+        Buffers.Skin.Initialize(record.Skin, vertex_count, {}, record.SkinGroups);
+        const auto skin = Buffers.Skin.Values.Buffer.GetMutableSpan<BoneDeformVertex>({record.Skin.Offset * MeshElementBlockSize, record.Skin.Count * MeshElementBlockSize});
+        for (uint32_t v = 0; v < vertex_count; ++v) {
+            for (uint32_t g = 0; g < record.SkinGroups; ++g) {
+                const auto i = size_t(v) * deform->Groups + g;
+                skin[ElementAttribute<BoneDeformVertex>::Index({0u, 0u}, v, g, record.SkinGroups)] = {.Joints = deform->Joints[i], .Weights = deform->Weights[i]};
+            }
+        }
     }
     if (morph && morph->TargetCount > 0) {
         record.MorphTargetCount = morph->TargetCount;
@@ -2333,7 +2338,7 @@ void MeshStore::ShrinkMeshSource(uint32_t id, uint32_t welded_vertices) {
     auto &record = WriteRecord(id);
     const auto vertices = Buffers.Vertices.Dense(record.Vertices);
     const auto kept_blocks = std::max(1u, ElementArena<Vertex>::BlockCount(welded_vertices));
-    Buffers.Skin.Values.Shrink(record.Skin, kept_blocks);
+    Buffers.Skin.Values.Shrink(record.Skin, kept_blocks * record.SkinGroups);
     Buffers.Morph.Values.Shrink(record.Morph, kept_blocks * record.MorphTargetCount);
     ElementHandleRange allocated{.First = 0u, .Count = vertices.Count};
     const auto blocks = Buffers.Vertices.Shrink(record.Vertices, allocated, {}, welded_vertices);
@@ -2351,7 +2356,7 @@ uint32_t MeshStore::AllocateVertexBuffer(std::span<const vec3> positions, std::s
     return id;
 }
 
-void MeshStore::PlanCreate(const MeshData &data, const MeshPrimitives &primitives, bool has_deform, uint32_t morph_target_count, const MeshAttributes &attrs) {
+void MeshStore::PlanCreate(const MeshData &data, const MeshPrimitives &primitives, uint32_t skin_groups, uint32_t morph_target_count, const MeshAttributes &attrs) {
     const uint32_t vertices = data.Positions.size();
     const uint32_t faces = data.FaceCount();
     const uint32_t halfedges = data.HalfedgeCount();
@@ -2377,7 +2382,7 @@ void MeshStore::PlanCreate(const MeshData &data, const MeshPrimitives &primitive
     } else if (attrs.Colors0) {
         Buffers.VertexColors.Values.PlanAdditional(vertex_blocks);
     }
-    if (has_deform) Buffers.Skin.Values.PlanAdditional(vertex_blocks);
+    if (skin_groups > 0) Buffers.Skin.Values.PlanAdditional(vertex_blocks * skin_groups);
     if (morph_target_count > 0) Buffers.Morph.Values.PlanAdditional(vertex_blocks * morph_target_count);
 }
 
@@ -2480,7 +2485,7 @@ uint32_t MeshStore::BeginTopologyOutput(uint32_t source, std::span<const uint32_
         .FacePrimitivesReady = true,
         .SelectionSummary = Buffers.SelectionSummary.Allocate(1),
         .ConnectivityFaceStarts = true,
-        .SkinBlocksReady = src.SkinBlocksReady,
+        .SkinGroups = src.SkinGroups,
         .MorphBlocksReady = src.MorphBlocksReady,
         .MorphTargetCount = src.MorphTargetCount,
         .HasAuthoredNormals = src.HasAuthoredNormals,
@@ -3317,7 +3322,7 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
         bytes.insert(bytes.end(), view.begin(), view.end());
     };
     put(r.CornerAttributes), put(r.VertexAttributes), put(r.FacePrimitivesReady), put(r.VertexPrimitivesReady), put(r.ConnectivityFaceStarts);
-    put(r.SkinBlocksReady), put(r.MorphBlocksReady), put(r.MorphTargetCount), put(r.TriangleCount), put(r.UnpairedCorners), put(r.HasAuthoredNormals), put(r.MorphShadingAuthored);
+    put(r.SkinGroups), put(r.MorphBlocksReady), put(r.MorphTargetCount), put(r.TriangleCount), put(r.UnpairedCorners), put(r.HasAuthoredNormals), put(r.MorphShadingAuthored);
     put_all(r.DefaultMorphWeights);
     const RecordTables tables{Buffers, r};
     const auto put_shape = [&](const auto &table) {

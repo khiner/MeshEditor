@@ -235,7 +235,7 @@ void RecordSceneCounters(const GpuBuffers &buffers, const Viewport &viewport) {
 }
 
 struct MeshDeform {
-    uint32_t BoneDeformOffset{InvalidOffset}, ArmatureDeformOffset{InvalidOffset}, MorphDeformOffset{InvalidOffset};
+    uint32_t SkinGroups{0}, ArmatureDeformOffset{InvalidOffset}, MorphDeformOffset{InvalidOffset};
     uint32_t MorphTargetCount{0};
     std::vector<state::Entity> Armatures;
     // By instance in slot order, InvalidOffset for an instance without that deformation, and empty when no instance has it.
@@ -248,12 +248,12 @@ MeshDeform DeformOf(const state::Registry &r, const GpuBuffers &buffers, const M
     const auto object_ids = buffers.Instances.ObjectIdBuffer.GetSpan<uint32_t>({models.InstanceRange.Offset, models.InstanceCount});
     for (uint32_t i = 0u; i < object_ids.size(); ++i) {
         const auto instance = r.EntityAt(ObjectIndex(object_ids[i]));
-        if (const auto *modifier = record.SkinBlocksReady ? r.try_get<const ArmatureModifier>(instance) : nullptr) {
+        if (const auto *modifier = record.SkinGroups ? r.try_get<const ArmatureModifier>(instance) : nullptr) {
             const auto *pose_state = r.try_get<const ArmaturePoseState>(modifier->ArmatureObjectEntity);
             if (pose_state && modifier->SkinSlot < pose_state->GpuDeformRanges.size()) {
                 const auto offset = pose_state->GpuDeformRanges[modifier->SkinSlot].Offset;
-                if (deform.BoneDeformOffset == InvalidOffset) {
-                    deform.BoneDeformOffset = 0u;
+                if (deform.SkinGroups == 0u) {
+                    deform.SkinGroups = record.SkinGroups;
                     deform.ArmatureDeformOffset = offset;
                 }
                 if (!std::ranges::contains(deform.Armatures, modifier->ArmatureObjectEntity)) deform.Armatures.push_back(modifier->ArmatureObjectEntity);
@@ -734,7 +734,7 @@ MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_
         .MemberSet = mb.MemberData.Index,
         .PrimitiveCount = c.Meshes.PrimitiveCount(mb),
         .MorphDeformOffset = pose ? pose->MorphDeformOffset : InvalidOffset,
-        .BoneDeformOffset = pose ? pose->BoneDeformOffset : InvalidOffset,
+        .SkinGroups = pose ? pose->SkinGroups : 0u,
         .MorphTargetCount = pose ? pose->MorphTargetCount : 0u,
         .Payloads = PayloadBasesOf(mb),
     };
@@ -856,7 +856,7 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
     const auto deform = edit_mode ? MeshDeform{} : DeformOf(r, buffers, *record, *models);
     const bool per_instance = deform.PerInstance();
     const uint32_t count = per_instance ? models->InstanceCount : 1u;
-    const bool posed = models->InstanceCount > 0u && (deform.BoneDeformOffset != InvalidOffset || deform.MorphDeformOffset != InvalidOffset);
+    const bool posed = models->InstanceCount > 0u && (deform.SkinGroups != 0u || deform.MorphDeformOffset != InvalidOffset);
 
     const bool new_run = !r.all_of<BoundsRun>(mesh_entity);
     auto run = new_run ? BoundsRun{} : r.get<const BoundsRun>(mesh_entity);
@@ -866,7 +866,7 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
     std::optional<NormalDeriveEntry> derive_entry;
     PosedLayout pose{
         .Namespaces = {.FirstInstance = models->InstanceRange.Offset, .PerInstance = per_instance},
-        .BoneDeformOffset = deform.BoneDeformOffset,
+        .SkinGroups = deform.SkinGroups,
         .MorphDeformOffset = deform.MorphDeformOffset,
         .MorphTargetCount = deform.MorphTargetCount,
         .Armatures = deform.Armatures,

@@ -36,32 +36,31 @@ struct WeldKeys {
     device uint *Morph;
     SlotOffset SkinLayer, MorphLayer;
     device uint *Tangents;
-    uint Count, TargetCount;
-    bool HasDeform, HasMorph, HasTangents;
+    uint Count, SkinGroups, TargetCount;
+    bool HasMorph, HasTangents;
 };
 
 inline WeldKeys MakeWeldKeys(WeldContext ctx, VertexWeldJob job) {
     device uint *positions = ctx.PositionWords(job);
-    const bool has_deform = job.Skin.Slot != InvalidSlot;
     const bool has_morph = job.Morph.Slot != InvalidSlot;
     const bool has_tangents = job.TangentOffset != InvalidOffset;
     return {
         .Positions = positions,
-        .Deform = has_deform ? ctx.DeformWords(job) : positions,
+        .Deform = job.SkinGroups != 0u ? ctx.DeformWords(job) : positions,
         .Morph = has_morph ? ctx.MorphWords(job) : positions,
         .SkinLayer = job.Skin,
         .MorphLayer = job.Morph,
         .Tangents = has_tangents ? ctx.Scratch() + job.TangentOffset : positions,
         .Count = job.Count,
+        .SkinGroups = job.SkinGroups,
         .TargetCount = job.TargetCount,
-        .HasDeform = has_deform,
         .HasMorph = has_morph,
         .HasTangents = has_tangents,
     };
 }
 
-inline uint WeldSkinWord(thread const WeldKeys &k, uint i) { return (k.SkinLayer.Offset + i) * WeldDeformWords; }
-inline uint WeldMorphWord(thread const WeldKeys &k, uint i, uint target) { return MorphTargetIndex(k.MorphLayer, i, target, k.TargetCount) * WeldMorphWords; }
+inline uint WeldSkinWord(thread const WeldKeys &k, uint i, uint group) { return LayerEntryIndex(k.SkinLayer, i, group, k.SkinGroups) * WeldDeformWords; }
+inline uint WeldMorphWord(thread const WeldKeys &k, uint i, uint target) { return LayerEntryIndex(k.MorphLayer, i, target, k.TargetCount) * WeldMorphWords; }
 
 inline uint WeldHashWords(uint hash, device const uint *words, uint first, uint count) {
     for (uint w = 0u; w < count; ++w) {
@@ -73,7 +72,7 @@ inline uint WeldHashWords(uint hash, device const uint *words, uint first, uint 
 
 inline uint WeldKeyHash(thread const WeldKeys &k, uint i) {
     uint hash = WeldHashWords(2166136261u, k.Positions, i * WeldPositionWords, WeldPositionWords);
-    if (k.HasDeform) hash = WeldHashWords(hash, k.Deform, WeldSkinWord(k,i), WeldDeformWords);
+    for (uint g = 0u; g < k.SkinGroups; ++g) hash = WeldHashWords(hash, k.Deform, WeldSkinWord(k,i,g), WeldDeformWords);
     for (uint t = 0u; k.HasMorph && t < k.TargetCount; ++t) {
         hash = WeldHashWords(hash, k.Morph, WeldMorphWord(k,i,t), WeldMorphWords);
     }
@@ -92,7 +91,9 @@ inline bool WeldWordsEqual(device const uint *words, uint first_a, uint first_b,
 
 inline bool WeldKeysEqual(thread const WeldKeys &k, uint a, uint b) {
     if (!WeldWordsEqual(k.Positions, a * WeldPositionWords, b * WeldPositionWords, WeldPositionWords)) return false;
-    if (k.HasDeform && !WeldWordsEqual(k.Deform, WeldSkinWord(k,a), WeldSkinWord(k,b), WeldDeformWords)) return false;
+    for (uint g = 0u; g < k.SkinGroups; ++g) {
+        if (!WeldWordsEqual(k.Deform, WeldSkinWord(k,a,g), WeldSkinWord(k,b,g), WeldDeformWords)) return false;
+    }
     for (uint t = 0u; k.HasMorph && t < k.TargetCount; ++t) {
         if (!WeldWordsEqual(k.Morph, WeldMorphWord(k,a,t), WeldMorphWord(k,b,t), WeldMorphWords)) return false;
     }
@@ -114,7 +115,7 @@ inline void WeldMoveWords(device uint *record, thread uint &w, device uint *chan
 inline void WeldMoveRecord(thread const WeldKeys &k, device uint *record, uint vertex_index, uint stride, bool to_channels) {
     uint w = 0u;
     WeldMoveWords(record, w, k.Positions, vertex_index * WeldPositionWords, WeldPositionWords, to_channels);
-    if (k.HasDeform) WeldMoveWords(record, w, k.Deform, WeldSkinWord(k,vertex_index), WeldDeformWords, to_channels);
+    for (uint g = 0u; g < k.SkinGroups; ++g) WeldMoveWords(record, w, k.Deform, WeldSkinWord(k,vertex_index,g), WeldDeformWords, to_channels);
     for (uint t = 0u; k.HasMorph && t < k.TargetCount; ++t) {
         WeldMoveWords(record, w, k.Morph, WeldMorphWord(k,vertex_index,t), WeldMorphWords, to_channels);
     }

@@ -222,7 +222,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         if (root != InvalidOffset) {
             const auto &display = meshRecords[instance.Mesh].Display;
             const auto matrix_count = armature_counts.find(instance.ArmatureDeformOffset);
-            const bool skinned = display.BoneDeformOffset != InvalidOffset;
+            const bool skinned = display.SkinGroups != 0u;
             const bool morphed = display.MorphDeformOffset != InvalidOffset;
             if ((!skinned || matrix_count != armature_counts.end()) && (!morphed || instance.MorphWeightsOffset != InvalidOffset)) {
                 std::vector<std::byte> inputs;

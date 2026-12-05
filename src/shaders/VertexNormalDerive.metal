@@ -18,7 +18,7 @@ struct DeriveContext {
         const uint posed = PoseAttributeIndex(B, Pc.PositionNodesSlot, entry.PositionNamespace, address);
         if (posed != InvalidOffset) return float3(BindlessBuffer(packed_float3, B, Pc.PositionSlot)[posed]);
         float3 position = float3(BindlessBuffer(Vertex, B, entry.VerticesSlot)[address].Position);
-        if (entry.Morph.Slot != InvalidSlot) position += float3(BindlessBuffer(MorphTargetVertex, B, entry.Morph.Slot)[MorphTargetIndex(entry.Morph, v, entry.MorphTargetIndex, entry.MorphTargetCount)].PositionDelta);
+        if (entry.Morph.Slot != InvalidSlot) position += float3(BindlessBuffer(MorphTargetVertex, B, entry.Morph.Slot)[LayerEntryIndex(entry.Morph, v, entry.MorphTargetIndex, entry.MorphTargetCount)].PositionDelta);
         return position;
     }
 

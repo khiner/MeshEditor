@@ -222,7 +222,7 @@ inline void CheckLayout(Fixture &f) {
         if (!edit) {
             for (const auto id : buffers.Instances.ObjectIdBuffer.GetSpan<uint32_t>({models.InstanceRange.Offset, models.InstanceCount})) {
                 const auto object = r.EntityAt(ObjectIndex(id));
-                const auto *modifier = record->SkinBlocksReady ? r.try_get<const ArmatureModifier>(object) : nullptr;
+                const auto *modifier = record->SkinGroups ? r.try_get<const ArmatureModifier>(object) : nullptr;
                 const auto *pose_state = modifier ? r.try_get<const ArmaturePoseState>(modifier->ArmatureObjectEntity) : nullptr;
                 deformed |= pose_state && modifier->SkinSlot < pose_state->GpuDeformRanges.size();
                 deformed |= record->MorphBlocksReady && r.all_of<MorphWeightRange>(object);

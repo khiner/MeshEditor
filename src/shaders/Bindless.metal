@@ -122,9 +122,9 @@ template<typename T> inline ElementValues<T> WriteElements(device const Bindless
     return {BindlessBufferMutable(T, b, values_slot), BindlessBuffer(uint, b, table.Slot) + table.Offset};
 }
 
-// The value index of a morph target's delta at a vertex handle, where each vertex block's targets are consecutive blocks of the record's range.
-inline uint MorphTargetIndex(SlotOffset morph, uint handle, uint target, uint targets) {
-    return morph.Offset + (handle / MeshElementBlockSize * targets + target) * MeshElementBlockSize + handle % MeshElementBlockSize;
+// The value index of a layer's entry at a handle, where each handle block's entries are consecutive blocks of the record's range.
+inline uint LayerEntryIndex(SlotOffset layer, uint handle, uint entry, uint entries) {
+    return layer.Offset + (handle / MeshElementBlockSize * entries + entry) * MeshElementBlockSize + handle % MeshElementBlockSize;
 }
 inline uint4 ReadNamedAttribute(device const BindlessSet &b, NamedAttributeRef attribute, AttributeType type, uint handle) {
     const uint index = attribute.Offset + handle;
@@ -207,7 +207,7 @@ inline DrawData ComposeDraw(MeshRecord mesh, InstanceRecord instance, uint insta
         .Connectivity = mesh.Connectivity,
         .FaceCount = mesh.FaceCount,
         .Selection = selection ? display.Selection : NoEditSelection,
-        .BoneDeformOffset = display.BoneDeformOffset,
+        .SkinGroups = display.SkinGroups,
         .ArmatureDeformOffset = instance.ArmatureDeformOffset,
         .MorphDeformOffset = display.MorphDeformOffset,
         .MorphWeightsOffset = instance.MorphWeightsOffset,

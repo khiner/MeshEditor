@@ -25,8 +25,8 @@ struct PosedNamespaces {
 
 struct PosedLayout {
     PosedNamespaces Namespaces;
-    // The deform offsets the record display fields hold, or InvalidOffset without that deformation.
-    uint32_t BoneDeformOffset{InvalidOffset}, MorphDeformOffset{InvalidOffset}, MorphTargetCount{0};
+    // The skin groups and morph deform offset the record display fields hold, zero or InvalidOffset without that deformation.
+    uint32_t SkinGroups{0}, MorphDeformOffset{InvalidOffset}, MorphTargetCount{0};
     std::vector<state::Entity> Armatures;
 };
 

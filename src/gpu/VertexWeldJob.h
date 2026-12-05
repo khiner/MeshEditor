@@ -9,9 +9,10 @@ struct VertexWeldJob {
     SlotOffset Positions DEFAULT();
     // Corner array remapped to welded indices.
     SlotOffset Corners DEFAULT();
-    // Handle-addressed skin joints and weights.
+    // Handle-addressed skin joints and weights, SkinGroups entries per vertex.
     // InvalidSlot denotes no skin.
     SlotOffset Skin DEFAULT();
+    uint32_t SkinGroups DEFAULT();
     // Handle-addressed morph position and normal deltas.
     // InvalidSlot denotes no morph targets.
     SlotOffset Morph DEFAULT();

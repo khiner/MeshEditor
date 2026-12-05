@@ -1297,7 +1297,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 }
             }
 
-            const bool has_skin = record.SkinBlocksReady && total_vcount > 0;
+            const uint32_t skin_groups = total_vcount > 0 ? record.SkinGroups : 0u;
             const uint32_t target_count = record.MorphBlocksReady && total_vcount > 0 ? record.MorphTargetCount : 0u;
             // CreateMesh writes 0 when source lacked normal deltas, so any non-zero means source had them.
             bool has_normal_deltas = false;
@@ -1397,12 +1397,14 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 }
                 for (const auto attribute : custom) EmitCustom(prim_attrs, attribute, export_refs, [&](const CornerRef &ref) { return custom_value(attribute, ref); });
 
-                if (has_skin) {
+                // Each group of four influences is one JOINTS and WEIGHTS set.
+                for (uint32_t g = 0; g < skin_groups; ++g) {
+                    const auto skin = [&](uint32_t i) { return arenas.Skin.Get(record.Skin, vertex_handles[export_refs[i].Vertex], g, skin_groups); };
                     const uint32_t j_off = bin.size();
                     bin.resize(j_off + export_count * 4 * sizeof(uint16_t));
                     auto *jp = reinterpret_cast<uint16_t *>(bin.data() + j_off);
                     for (uint32_t i = 0; i < export_count; ++i) {
-                        const auto &j = arenas.Skin.Get(record.Skin, vertex_handles[export_refs[i].Vertex]).Joints;
+                        const auto j = skin(i).Joints;
                         jp[i * 4 + 0] = uint16_t(j.x);
                         jp[i * 4 + 1] = uint16_t(j.y);
                         jp[i * 4 + 2] = uint16_t(j.z);
@@ -1410,10 +1412,10 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     }
                     while (bin.size() % 4 != 0) bin.emplace_back(std::byte{0});
                     const uint32_t j_bv = AddBufferView(j_off, export_count * 4 * sizeof(uint16_t), {}, fastgltf::BufferTarget::ArrayBuffer);
-                    prim_attrs.emplace_back(fastgltf::Attribute{"JOINTS_0", AddAccessor(j_bv, export_count, fastgltf::AccessorType::Vec4, fastgltf::ComponentType::UnsignedShort)});
+                    prim_attrs.emplace_back(fastgltf::Attribute{std::format("JOINTS_{}", g), AddAccessor(j_bv, export_count, fastgltf::AccessorType::Vec4, fastgltf::ComponentType::UnsignedShort)});
                     std::vector<vec4> weights(export_count);
-                    for (uint32_t i = 0; i < export_count; ++i) weights[i] = arenas.Skin.Get(record.Skin, vertex_handles[export_refs[i].Vertex]).Weights;
-                    prim_attrs.emplace_back(fastgltf::Attribute{"WEIGHTS_0", AddDataAccessor(std::span<const vec4>(weights), fastgltf::AccessorType::Vec4, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
+                    for (uint32_t i = 0; i < export_count; ++i) weights[i] = skin(i).Weights;
+                    prim_attrs.emplace_back(fastgltf::Attribute{std::format("WEIGHTS_{}", g), AddDataAccessor(std::span<const vec4>(weights), fastgltf::AccessorType::Vec4, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
                 }
 
                 std::vector<std::vector<fastgltf::Attribute>> prim_targets;

@@ -348,82 +348,59 @@ std::expected<void, std::string> AppendPrimitive(
     }
     if (auto result = AppendCustomAttributes(asset, primitive, attrs, base_vertex, vertex_count); !result) return result;
 
-    if (has_joints && !deform) deform.emplace();
+    std::vector<std::pair<const fastgltf::Accessor *, const fastgltf::Accessor *>> influence_accessors;
+    for (uint32_t set_index = 0; has_joints; ++set_index) {
+        const auto j_name = std::format("JOINTS_{}", set_index);
+        const auto w_name = std::format("WEIGHTS_{}", set_index);
+        const auto j_it = primitive.findAttribute(j_name);
+        const auto w_it = primitive.findAttribute(w_name);
+        if (j_it == primitive.attributes.end() && w_it == primitive.attributes.end()) break;
+        if ((j_it == primitive.attributes.end()) != (w_it == primitive.attributes.end())) {
+            return std::unexpected{std::format("glTF primitive has {} without {} (or vice versa).", j_name, w_name)};
+        }
+
+        const auto &j_acc = asset.accessors[j_it->accessorIndex];
+        const auto &w_acc = asset.accessors[w_it->accessorIndex];
+        if (j_acc.count != position_accessor.count || w_acc.count != position_accessor.count) {
+            return std::unexpected{std::format(
+                "glTF primitive skin attribute counts must match POSITION count (POSITION={}, {}={}, {}={}).",
+                position_accessor.count, j_name, j_acc.count, w_name, w_acc.count
+            )};
+        }
+        influence_accessors.emplace_back(&j_acc, &w_acc);
+    }
+
+    if (has_joints && !deform) deform.emplace(ArmatureDeformData{.Groups = uint32_t(influence_accessors.size())});
     const bool mesh_has_skin = deform && (!deform->Joints.empty() || !deform->Weights.empty());
     if (mesh_has_skin &&
-        (deform->Joints.size() != base_vertex ||
-         deform->Weights.size() != base_vertex)) {
+        (deform->Joints.size() != size_t(base_vertex) * deform->Groups ||
+         deform->Weights.size() != size_t(base_vertex) * deform->Groups)) {
         return std::unexpected{"glTF primitive append encountered inconsistent skin channel sizes."};
     }
 
     if (has_joints || mesh_has_skin) {
-        deform->Joints.resize(mesh.Positions.size(), uvec4{0});
-        deform->Weights.resize(mesh.Positions.size(), vec4{0});
+        // A primitive with more influence sets than the mesh's earlier primitives widens every vertex to its sets.
+        if (const auto groups = uint32_t(influence_accessors.size()); groups > deform->Groups) {
+            ArmatureDeformData wide{.Groups = groups, .Joints = std::vector(size_t(base_vertex) * groups, uvec4{0}), .Weights = std::vector(size_t(base_vertex) * groups, vec4{0})};
+            for (size_t v = 0; v < base_vertex; ++v) {
+                std::copy_n(deform->Joints.begin() + v * deform->Groups, deform->Groups, wide.Joints.begin() + v * groups);
+                std::copy_n(deform->Weights.begin() + v * deform->Groups, deform->Groups, wide.Weights.begin() + v * groups);
+            }
+            *deform = std::move(wide);
+        }
+        deform->Joints.resize(mesh.Positions.size() * deform->Groups, uvec4{0});
+        deform->Weights.resize(mesh.Positions.size() * deform->Groups, vec4{0});
     }
 
-    if (has_joints) {
-        std::vector<std::pair<const fastgltf::Accessor *, const fastgltf::Accessor *>> influence_accessors;
-        for (uint32_t set_index = 0;; ++set_index) {
-            const auto j_name = std::format("JOINTS_{}", set_index);
-            const auto w_name = std::format("WEIGHTS_{}", set_index);
-            const auto j_it = primitive.findAttribute(j_name);
-            const auto w_it = primitive.findAttribute(w_name);
-            if (j_it == primitive.attributes.end() && w_it == primitive.attributes.end()) break;
-            if ((j_it == primitive.attributes.end()) != (w_it == primitive.attributes.end())) {
-                return std::unexpected{std::format("glTF primitive has {} without {} (or vice versa).", j_name, w_name)};
-            }
-
-            const auto &j_acc = asset.accessors[j_it->accessorIndex];
-            const auto &w_acc = asset.accessors[w_it->accessorIndex];
-            if (j_acc.count != position_accessor.count || w_acc.count != position_accessor.count) {
-                return std::unexpected{std::format(
-                    "glTF primitive skin attribute counts must match POSITION count (POSITION={}, {}={}, {}={}).",
-                    position_accessor.count, j_name, j_acc.count, w_name, w_acc.count
-                )};
-            }
-            influence_accessors.emplace_back(&j_acc, &w_acc);
-        }
-
-        if (influence_accessors.size() == 1) {
-            fastgltf::copyFromAccessor<uvec4>(asset, *influence_accessors.front().first, &deform->Joints[base_vertex]);
-            fastgltf::copyFromAccessor<vec4>(asset, *influence_accessors.front().second, &deform->Weights[base_vertex]);
-        } else {
-            struct InfluenceSet {
-                std::vector<uvec4> Joints;
-                std::vector<vec4> Weights;
-            };
-            std::vector<InfluenceSet> sets(influence_accessors.size());
-            for (size_t set_index = 0; set_index < sets.size(); ++set_index) {
-                auto &s = sets[set_index];
-                const auto [j_acc, w_acc] = influence_accessors[set_index];
-                s.Joints.resize(position_accessor.count);
-                fastgltf::copyFromAccessor<uvec4>(asset, *j_acc, s.Joints.data());
-                s.Weights.resize(position_accessor.count);
-                fastgltf::copyFromAccessor<vec4>(asset, *w_acc, s.Weights.data());
-            }
-
-            // glTF 2.0 section 3.7.3.1 permits implementations to support four influences.
-            const auto total_influences = sets.size() * 4u;
-            std::vector<std::pair<uint32_t, float>> all(total_influences);
-            const auto top4_end = all.begin() + 4;
-            const auto by_weight = [](const auto &a, const auto &b) { return a.second > b.second; };
-            for (size_t i = 0; i < position_accessor.count; ++i) {
-                uint32_t n = 0;
-                for (const auto &s : sets) {
-                    const auto &j = s.Joints[i];
-                    const auto &w = s.Weights[i];
-                    all[n++] = {j.x, w.x};
-                    all[n++] = {j.y, w.y};
-                    all[n++] = {j.z, w.z};
-                    all[n++] = {j.w, w.w};
-                }
-                std::partial_sort(all.begin(), top4_end, all.begin() + n, by_weight);
-
-                const float sum = all[0].second + all[1].second + all[2].second + all[3].second;
-                const float inv = sum > 0.f ? 1.f / sum : 0.f;
-                deform->Joints[base_vertex + i] = {all[0].first, all[1].first, all[2].first, all[3].first};
-                deform->Weights[base_vertex + i] = {all[0].second * inv, all[1].second * inv, all[2].second * inv, all[3].second * inv};
-            }
+    if (has_joints && deform->Groups == 1u) {
+        fastgltf::copyFromAccessor<uvec4>(asset, *influence_accessors.front().first, &deform->Joints[base_vertex]);
+        fastgltf::copyFromAccessor<vec4>(asset, *influence_accessors.front().second, &deform->Weights[base_vertex]);
+    } else if (has_joints) {
+        const auto groups = size_t(deform->Groups);
+        for (size_t set_index = 0; set_index < influence_accessors.size(); ++set_index) {
+            const auto at = size_t(base_vertex) * groups + set_index;
+            fastgltf::iterateAccessorWithIndex<uvec4>(asset, *influence_accessors[set_index].first, [&](const uvec4 &j, size_t i) { deform->Joints[at + i * groups] = j; });
+            fastgltf::iterateAccessorWithIndex<vec4>(asset, *influence_accessors[set_index].second, [&](const vec4 &w, size_t i) { deform->Weights[at + i * groups] = w; });
         }
     }
 

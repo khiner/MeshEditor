@@ -73,7 +73,7 @@ void TopologyReadView::Add(state::Registry &r, uint32_t id, const MeshClosure &n
     Pages.Add(a.VertexHidden.Buffer, vertices, sizeof(SelectionBlock));
     const auto vertex_members = a.Vertices.Blocks.Buffer.GetSpan<MeshElementBlock>(), corner_members = a.FaceCorners.Blocks.Buffer.GetSpan<MeshElementBlock>();
     Pages.Layer(a.VertexColors.Values, record.VertexColors, vertex_members, vertices);
-    Pages.Layer(a.Skin.Values, record.Skin, vertex_members, vertices);
+    Pages.Layer(a.Skin.Values, record.Skin, vertex_members, vertices, record.SkinGroups);
     Pages.Layer(a.Morph.Values, record.Morph, vertex_members, vertices, record.MorphTargetCount);
     Pages.Add(a.FaceCorners.Buffer, corners, BlockBytes<uint32_t>);
     for (const auto *buffer : {&a.OppositeHalfedges.Buffer, &a.HalfedgeEdges.Buffer, &a.HalfedgeFaces.Buffer}) {

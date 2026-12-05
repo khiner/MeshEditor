@@ -19,7 +19,7 @@ struct DrawData {
     ConnectivityRef Connectivity DEFAULT();
     uint32_t FaceCount DEFAULT();
     EditSelectionStorage Selection DEFAULT();
-    uint32_t BoneDeformOffset DEFAULT(InvalidOffset);
+    uint32_t SkinGroups DEFAULT(); // Groups of four joint influences per vertex that deform the draw, zero when no armature deforms it
     uint32_t ArmatureDeformOffset DEFAULT(InvalidOffset);
     uint32_t MorphDeformOffset DEFAULT(InvalidOffset);
     uint32_t MorphWeightsOffset DEFAULT(InvalidOffset);

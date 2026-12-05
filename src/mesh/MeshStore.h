@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ArmatureDeformData.h"
 #include "MeshAttributes.h"
 #include "MeshData.h"
 #include "MorphTargetData.h"
@@ -37,11 +38,6 @@ struct Registry;
 } // namespace state
 struct CloneCopies;
 struct CornerClassBatch;
-
-struct ArmatureDeformData {
-    std::vector<uvec4> Joints;
-    std::vector<vec4> Weights;
-};
 
 // A run of copies of one record in a concatenation, with the transforms that place them, one per copy, or none.
 struct ConcatPart {
@@ -200,7 +196,7 @@ struct MeshArenas {
     std::array<ElementAttribute<vec2>, 4> CornerUvs;
     ElementAttribute<uint32_t> FacePrimitives, VertexPrimitives;
     BufferArena<uint32_t> PrimitiveMaterials; // Material index by primitive index
-    ElementAttribute<BoneDeformVertex> Skin;
+    ElementAttribute<BoneDeformVertex> Skin; // One entry per group of four influences
     ElementAttribute<MorphTargetVertex> Morph; // One entry per target, so targets are target-major within each vertex block
     // Canonical tetrahedral wireframe geometry, one range per mesh that carries a modal solve.
     BufferArena<vec3> TetPositions;
@@ -274,7 +270,7 @@ struct MeshStore {
         Range SelectionSummary{};
         bool ConnectivityFaceStarts{false}; // The connectivity build input holds explicit polygon ranges instead of implicit triangles.
         Range PointNormals{};
-        bool SkinBlocksReady{false};
+        uint32_t SkinGroups{0}; // Groups of four joint influences per vertex, zero without skin
         bool MorphBlocksReady{false};
         uint32_t MorphTargetCount{0};
         uint32_t TriangleCount{0};
@@ -393,7 +389,7 @@ struct MeshStore {
     void CaptureWeldWrite(uint32_t id);
 
     // CommitReserves follows every PlanCreate and PlanClone call and precedes creating or cloning.
-    void PlanCreate(const MeshData &, const MeshPrimitives & = {}, bool has_deform = false, uint32_t morph_target_count = 0, const MeshAttributes & = {});
+    void PlanCreate(const MeshData &, const MeshPrimitives & = {}, uint32_t skin_groups = 0, uint32_t morph_target_count = 0, const MeshAttributes & = {});
     void PlanClone(const Mesh &);
     void CommitReserves();
 

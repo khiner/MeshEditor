@@ -22,7 +22,7 @@ struct MeshDisplay {
     uint32_t VertexNormalNamespace DEFAULT(InvalidOffset);
     uint32_t SectorNamespace DEFAULT(InvalidOffset);
     uint32_t FaceNormalNamespace DEFAULT(InvalidOffset);
-    uint32_t BoneDeformOffset DEFAULT(InvalidOffset);
+    uint32_t SkinGroups DEFAULT(); // Groups of four joint influences per vertex that deform the mesh, zero when no armature deforms it
     uint32_t MorphTargetCount DEFAULT();
     EditSelectionStorage Selection DEFAULT();
     uint32_t ActiveVertex DEFAULT(InvalidOffset); // The excited mesh's active vertex, in Excite mode.

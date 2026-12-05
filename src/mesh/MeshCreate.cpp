@@ -254,7 +254,7 @@ void SharpenAuthored(MeshStore &meshes, const Mesh &mesh, const MeshData &data, 
 std::vector<CreatedMesh> CreateMeshes(state::Registry &r, std::span<MeshSource> sources) {
     auto &meshes = r.Resources.get<MeshStore>();
     for (const auto &source : sources) {
-        meshes.PlanCreate(source.Data, source.Primitives, source.Deform.has_value(), source.Morph ? source.Morph->TargetCount : 0u, source.Attrs);
+        meshes.PlanCreate(source.Data, source.Primitives, source.Deform ? HeldGroups(*source.Deform) : 0u, source.Morph ? source.Morph->TargetCount : 0u, source.Attrs);
     }
     meshes.CommitReserves();
 

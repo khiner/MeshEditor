@@ -1536,9 +1536,8 @@ kernel void TopologyGatherVertices(TOPOLOGY_ARGS) {
         BindlessBufferMutable(uint,bindless,to.Slot)[to.Offset+ctx.DstVertexDomain(job).Handle(d)]=
             job.PrimitiveWork.Storage.Slot!=InvalidSlot ? WorkRank(bindless,job.PrimitiveWork,primitive) : primitive;
     }
-    if (job.HasSkin) {
-        const auto skin=second ? BoneDeformVertex{} : ctx.SrcBoneDeform(job,nearest);
-        ctx.SetDstSkin(job,d,skin);
+    for (uint g = 0u; g < job.SkinGroups; ++g) {
+        ctx.SetDstSkin(job,d,g,second ? BoneDeformVertex{} : ctx.SrcBoneDeform(job,nearest,g));
     }
     if (job.MorphTargetCount) {
         for (uint k = 0u; k < job.MorphTargetCount; ++k) {

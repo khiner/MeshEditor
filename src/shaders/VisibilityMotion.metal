@@ -35,7 +35,7 @@ inline float4 VisibilityMotion(
         const DrawData draw = resolved.Draw;
         const Transform current = MeshletWorld(scene, draw);
         const Transform prev = MeshletWorld(previous, draw), after = MeshletWorld(next, draw);
-        const bool deformed = draw.BoneDeformOffset != InvalidOffset || draw.MorphDeformOffset != InvalidOffset;
+        const bool deformed = draw.SkinGroups != 0u || draw.MorphDeformOffset != InvalidOffset;
         if (!deformed && SameTransform(current, prev) && SameTransform(current, after)) {
             if (pc.CameraMotion == 0u) return float4(0.0f);
         } else if (!deformed && scene.View.IsTransforming == 0u && all(abs(float3(current.S)) > 1e-20f)) {

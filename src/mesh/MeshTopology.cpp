@@ -268,7 +268,7 @@ MeshTopologyJob TopologyJob(const MeshStore &meshes, const MeshTopologyTask &tas
         .SourceLayers = src.CornerAttributes | src.VertexAttributes << 16u,
         .Simplify = task.Simplify,
         .SelectionElement = task.SelectionElement,
-        .HasSkin = uint32_t(src.SkinBlocksReady),
+        .SkinGroups = src.SkinGroups,
         .HasVertexPrimitives = uint32_t(src.VertexPrimitivesReady),
         .CornerAttributes = src.CornerAttributes,
         .VertexAttributes = src.VertexAttributes,
