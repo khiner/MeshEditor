@@ -86,6 +86,7 @@ struct Project {
 
     void ResizeRecorded(size_t);
     // Records the actions as a new node, replacing `replace` when it has no children and adding a sibling otherwise.
+    // Marks every report the session holds read.
     uint32_t Commit(std::string label, std::optional<uint32_t> replace = {});
     void FinishGesture(EventPass, bool keep_selection = false);
     // Removes the drag-start records a gesture's updates made.

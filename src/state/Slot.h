@@ -33,7 +33,7 @@ template<typename T> inline constexpr auto CanonicalChars = [] {
 template<typename T> consteval std::string_view CanonicalName() { return {CanonicalChars<T>.first.data(), CanonicalChars<T>.second}; }
 
 // Each domain owns a dense slot range and lists its types in its <Domain>Schema.h header.
-inline constexpr TypeId ActionCount = 40;
+inline constexpr TypeId ActionCount = 41;
 inline constexpr TypeId AnimationCount = 4;
 inline constexpr TypeId ArmatureCount = 15;
 inline constexpr TypeId AudioCount = 32;

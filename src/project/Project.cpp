@@ -181,9 +181,7 @@ bool Project::SaveArchive(const std::filesystem::path &path, ArchiveForm form, s
         if (!written) action::Fail(R, "Cannot save actions '" + path.string() + "': " + written.error() + ".");
         return bool(written);
     }
-    if (Compress(History.Dir, path, SaveMetadata(History, workspace))) return true;
-    action::Fail(R, "Failed to save project '" + path.string() + "'.");
-    return false;
+    return Compress(History.Dir, path, SaveMetadata(History, workspace));
 }
 bool Project::SaveAs(const std::filesystem::path &directory, std::span<const std::byte> workspace) {
     namespace fs = std::filesystem;
@@ -336,7 +334,7 @@ bool Project::Replay() {
     FinishGesture(EventPass::Settle);
     ResizeRecorded(0);
     if (const auto diff = History.Replay(); !diff.empty()) {
-        action::Fail(R, "Action replay differs in " + diff);
+        action::FailDocument(R, "Action replay differs in " + diff + ". The document is unchanged.");
         return false;
     }
     History.Evict(MemoryCap);

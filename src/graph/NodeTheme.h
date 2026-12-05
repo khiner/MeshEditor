@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Field.h"
-#include "ui/Rgba8.h"
+#include "ui/StatusColors.h"
 
 namespace graph {
 using numeric::vec4;
@@ -18,8 +18,8 @@ struct NodeThemeColors {
     vec4 Border{Rgba8(15, 15, 15)};
     vec4 Selected{Rgba8(240, 150, 40)};
     vec4 Active{Rgba8(255, 255, 255)};
-    vec4 Error{Rgba8(230, 60, 50)};
-    vec4 Warning{Rgba8(230, 170, 40)}; // A node whose fault leaves its cook unchanged
+    vec4 Error{ErrorColor};
+    vec4 Warning{WarningColor}; // A node whose fault leaves its cook unchanged
     vec4 Outline{Rgba8(0, 0, 0)};
     vec4 Hovered{Rgba8(255, 255, 255)};
     vec4 WireHighlight{Rgba8(255, 255, 255)};

@@ -188,7 +188,7 @@ struct History {
     bool Check(std::string &why) const;
     // Update hashes and verify trie structure and hashes against live data.
     bool Audit(std::string &why);
-    // Return and clear IntegrityError, or return the stream error when IntegrityError is empty.
+    // Return and clear IntegrityError.
     std::string TakeIntegrityError();
 
     enum class Kind : uint8_t { Pages,

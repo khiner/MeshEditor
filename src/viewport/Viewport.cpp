@@ -454,6 +454,7 @@ void InitEngine(state::Registry &r, state::Registry *shading_owner) {
     auto &buffers = r.Resources.get<GpuBuffers>();
     buffers.Render = &meshes.Render();
     r.Resources.emplace<action::Errors>();
+    r.Resources.emplace<action::Reports>();
     // These engine resources outlive documents.
     const auto &sel_slots = r.Resources.emplace<SelectionSlots>(slots);
     slots.SetBuffer(sel_slots.ObjectPickKey, *buffers.ObjectPickKeys);

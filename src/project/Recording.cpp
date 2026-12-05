@@ -446,6 +446,8 @@ uint32_t Project::Commit(std::string label, std::optional<uint32_t> replace) {
     Editing.reset();
     ResizeRecorded(0);
     History.Evict(MemoryCap);
+    auto &reports = R.Resources.get<action::Reports>();
+    reports.Read = reports.Log.size();
     return node;
 }
 void Project::FinishGesture(EventPass pass, bool keep_selection) {

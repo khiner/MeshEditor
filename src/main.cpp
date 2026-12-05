@@ -57,6 +57,7 @@
 #include "ui/InterfaceTheme.h"
 #include "ui/InterfaceUi.h"
 #include "ui/MacBackend.h"
+#include "ui/ReportsUi.h"
 #include "viewport/FrameState.h"
 #include "viewport/MaterialPreview.h"
 #include "viewport/RenderExtent.h"
@@ -351,6 +352,10 @@ bool OpenProjectDir(state::Registry &r, const fs::path &working_dir, const fs::p
     return true;
 }
 
+void FailOpen(state::Registry &r, const fs::path &path) {
+    action::FailDocument(r, std::format("Failed to open project '{}'. The current document stays open.", path.string()));
+}
+
 bool OpenProjectFile(state::Registry &r, const fs::path &path) {
     std::error_code ec;
     const bool directory = fs::is_directory(path, ec);
@@ -372,7 +377,7 @@ bool OpenProjectFile(state::Registry &r, const fs::path &path) {
     }
     if (!copied || !OpenProjectDir(r, working, directory ? path / "Saved.project" : fs::path{})) {
         if (Paths::Project() != working) fs::remove_all(working, ec);
-        action::Fail(r, std::format("Failed to open project '{}'.", path.string()));
+        FailOpen(r, path);
         return false;
     }
     if (directory) Session(r).SavedPath.clear();
@@ -385,15 +390,17 @@ void OpenFile(state::Registry &r, const fs::path &path) {
     else action::Emit(action::io::Load{.Path = path});
 }
 
-bool SaveProjectFile(state::Registry &r, const fs::path &archive_path) {
+void SaveProjectFile(state::Registry &r, const fs::path &archive_path) {
     const auto form = archive_path.extension() == ActionsExt ? project::ArchiveForm::Actions : project::ArchiveForm::Project;
-    return SaveWorkspace(r) && Session(r).SaveArchive(archive_path, form, CachedWorkspaceBytes);
+    if (SaveWorkspace(r) && Session(r).SaveArchive(archive_path, form, CachedWorkspaceBytes)) return;
+    action::FailDocument(r, std::format("Failed to save project '{}'. The file is unchanged.", archive_path.string()));
 }
 
 void SaveProjectAs(state::Registry &r) {
     const auto &saved = Session(r).SavedPath;
     FileDialog::ShowSave(nullptr, saved.empty() ? fs::path{"Untitled"} : saved.parent_path(), [&r](const fs::path &directory) {
         if (SaveWorkspace(r) && Session(r).SaveAs(directory, CachedWorkspaceBytes)) Paths::SetProject(Session(r).History.Dir);
+        else action::FailDocument(r, std::format("Failed to save project '{}'. The open project is unchanged.", directory.string()));
     });
 }
 
@@ -784,7 +791,7 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
                     char date[32];
                     std::strftime(date, sizeof date, "%Y-%m-%d %H:%M:%S", std::localtime(&t));
                     const auto label = std::format("{} ({})", date, session.Path.filename().string());
-                    if (MenuItem(label.c_str())) OpenProjectDir(r, session.Path);
+                    if (MenuItem(label.c_str()) && !OpenProjectDir(r, session.Path)) FailOpen(r, session.Path);
                 }
                 EndMenu();
             }
@@ -954,6 +961,7 @@ struct ValidationInputs {
     fs::path WorkingDir;
 
     workspace::State Workspace;
+    action::Reports Reports;
     AudioOutputConfig AudioOutput;
     AudioDeviceInfo Device;
     CA::MetalLayer *Layer{};
@@ -1031,6 +1039,7 @@ ValidationResult RestoreForValidation(
     auto begin = SteadyClock::now();
     engine.Ui.emplace();
     restored.Resources.get<PanelsState>() = {};
+    restored.Resources.get<action::Errors>() = {};
     auto &frame = restored.Resources.get<FrameState>();
     frame = {.DisplayFramebufferScale = std::bit_cast<vec2>(inputs.FramebufferScale), .Scrubbing = inputs.Scrubbing, .Capturing = inputs.Capturing};
     engine.Core->P->Close();
@@ -1050,6 +1059,7 @@ ValidationResult RestoreForValidation(
     }
     timings.RestoreMs = ElapsedMs(begin);
     workspace::Apply(restored, restored.Resources.get<PanelsState>(), inputs.Workspace);
+    restored.Resources.get<action::Reports>() = inputs.Reports;
     restored.Resources.get<AudioOutputConfig>() = inputs.AudioOutput;
     restored.Resources.get<AudioDeviceInfo>() = inputs.Device;
     frame.Scene = ActingScene(restored);
@@ -1162,6 +1172,7 @@ void ValidateRoundTrip(
     const ValidationInputs inputs{
         .WorkingDir = Paths::Project(),
         .Workspace = CaptureWorkspace(r),
+        .Reports = r.Resources.get<const action::Reports>(),
         .AudioOutput = r.Resources.get<const AudioOutputConfig>(),
         .Device = r.Resources.get<const AudioDeviceInfo>(),
         .Layer = layer,
@@ -1496,15 +1507,16 @@ enum class SceneStatus {
     Failed
 };
 
-// Report and clear action errors.
+// Prints the pending reports to stderr and appends them to the session's reports.
 // A real failure takes precedence over unsupported extensions.
 SceneStatus ReportActionErrors(state::Registry &r) {
-    auto &errors = r.Resources.get<action::Errors>();
-    if (auto error = Session(r).History.TakeIntegrityError(); !error.empty()) action::Fail(r, std::move(error));
-    if (errors.Messages.empty()) return SceneStatus::Ok;
-    const auto status = errors.OnlyUnsupportedExtensions ? SceneStatus::Unsupported : SceneStatus::Failed;
+    if (const auto error = Session(r).History.TakeIntegrityError(); !error.empty()) action::FailDocument(r, "The project history is damaged: " + error);
+    const auto &errors = r.Resources.get<const action::Errors>();
+    for (const auto &warning : errors.Warnings) std::println(stderr, "Warning: {}", warning);
     for (const auto &message : errors.Messages) std::println(stderr, "{}", message);
-    errors.Messages.clear();
+    const auto status = errors.Messages.empty() ? SceneStatus::Ok : errors.OnlyUnsupportedExtensions ? SceneStatus::Unsupported :
+                                                                                                       SceneStatus::Failed;
+    action::AppendReports(r);
     return status;
 }
 
@@ -1859,6 +1871,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
         // A viewport resized in its frame step waits for the previous UI frame to stop sampling its image.
         SubmitViewports(r);
         r.Resources.get<ViewportConsumerFence>().Value = 0u;
+        ui::DrawDocumentErrors(r);
         EndEditorFrame(r, panels, editor_frame);
         mac_backend.HonorMouseWarp();
         auto *draw_data = GetDrawData();

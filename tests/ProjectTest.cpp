@@ -485,6 +485,40 @@ void ArmatureAuthoring(Fixture &f) {
     expect(keys() == std::vector{4.f, 9.f, 15.f});
 }
 
+// Each failing action reports its failures as errors and each warning action its warnings, which stay unread until the next committed action.
+// A failing action leaves the document and the history as they were.
+void ActionReports(Fixture &f) {
+    const auto &reports = f.R.Resources.get<const action::Reports>();
+    const auto &errors = f.R.Resources.get<const action::Errors>();
+    action::AppendReports(f.R);
+    const auto cube = f.AddCube();
+    std::vector<action::Action> actions;
+    actions.push_back(action::MakeAction(action::io::Load{"/nonexistent/Missing.gltf"}));
+    actions.push_back(action::MakeAction(action::scene::Remove{FrameScene(f.R)}));
+    actions.push_back(action::MakeAction(action::mesh::Boolean{}));
+    for (uint32_t i = 0; i < actions.size(); ++i) {
+        const auto document = f.P->History.MaterializeLive();
+        const auto nodes = f.P->History.Nodes.size();
+        (void)project::Do(*f.P, std::move(actions[i]));
+        const bool failed = !errors.Messages.empty();
+        std::vector<action::Report> pending;
+        for (const auto &warning : errors.Warnings) pending.emplace_back(action::Severity::Warning, warning);
+        for (const auto &message : errors.Messages) pending.emplace_back(action::Severity::Error, message);
+        expect(!pending.empty());
+        action::AppendReports(f.R);
+        expect(std::ranges::equal(std::span{reports.Log}.last(pending.size()), pending));
+        expect(reports.Read == reports.Log.size() - pending.size());
+        if (failed) {
+            expect(f.P->History.MaterializeLive() == document && f.P->History.Nodes.size() == nodes);
+        } else {
+            f.Audit();
+            if (f.Step) f.Step(true);
+        }
+        f.Do(action::UpdateOf<&Transform::P>(cube, vec3{float(i + 1), 0, 0}));
+        expect(reports.Read == reports.Log.size());
+    }
+}
+
 void TestProject() {
     Fixture f, other;
     const TestDir source{"/tmp/mesheditor-scratch/project-external-source"};
@@ -519,7 +553,8 @@ void TestProject() {
             expect(!f.P->Replay());
             expect(f.P->History.MaterializeLive() == document);
             expect(!errors.empty());
-            errors.clear();
+            action::AppendReports(f.R);
+            expect(f.R.Resources.get<const action::Reports>().Log.back().Severity == action::Severity::DocumentError);
         }
         WriteTriangle(buffer, 1.f);
     });
@@ -537,6 +572,7 @@ void TestProject() {
         TestRayTracing(f);
     }
     Scenario(f, other, "object hierarchy", ObjectHierarchy);
+    Scenario(f, other, "action reports", ActionReports);
     Scenario(f, other, "instance lifecycle renders back", InstanceLifecycleRendersBack);
     Scenario(f, other, "duplicate draws as its source", DuplicateDrawsAsItsSource);
     Scenario(f, other, "incremental layout", IncrementalLayout);

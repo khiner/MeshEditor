@@ -7,6 +7,8 @@
 #include "render/Pipelines.h"
 #include "render/Textures.h"
 #include "scene/CameraLens.h"
+#include "ui/ReportsUi.h"
+#include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
 #include "viewport/ViewportComponents.h"
 #include "viewport/ViewportIcons.h"
@@ -38,21 +40,25 @@ void InitViewportMedia(state::Registry &r) {
 void DisplayViewport(state::Registry &r, state::Entity viewport, bool active) {
     auto &dl = *ImGui::GetWindowDrawList();
     dl.ChannelsSetCurrent(0);
+    const auto p = ImGui::GetCursorScreenPos();
+    const auto extent = r.get<const ViewportPanel>(viewport).Extent;
     if (const auto &targets = r.get<const Viewport>(viewport).Targets; targets.Screen) {
-        const auto p = ImGui::GetCursorScreenPos();
-        const auto extent = r.get<const ViewportPanel>(viewport).Extent;
         dl.AddImage(mtl::ImGuiTextureId(*targets.Screen->FinalColorImage), p, p + ImVec2{float(extent.x), float(extent.y)});
     }
 
     dl.ChannelsSetCurrent(1);
-    DrawOverlay(r, r.Resources.get<FrameState>(), viewport, active);
+    auto &frame = r.Resources.get<FrameState>();
+    DrawOverlay(r, frame, viewport, active);
     const auto &live = r.get<const Viewport>(viewport);
+    // Status and report lines stack upward from the lower left corner.
+    constexpr float Margin{8};
+    ImVec2 lower_left{p.x + Margin, p.y + float(extent.y) - Margin};
     // A compile that has ended by the frame after it began shows nothing.
     if (const char *status = live.Compiling && GetPipelines(r).Main.Compiler.Compiling() ? "Compiling shaders" : live.RayTracingStatus.c_str(); *status) {
-        const auto p = ImGui::GetCursorScreenPos();
-        const auto extent = r.get<const ViewportPanel>(viewport).Extent;
-        dl.AddText(p + ImVec2{8, float(extent.y) - ImGui::GetTextLineHeight() - 8}, IM_COL32(255, 190, 90, 255), status);
+        dl.AddText(lower_left - ImVec2{0, ImGui::GetTextLineHeight()}, IM_COL32(255, 190, 90, 255), status);
+        lower_left.y -= ImGui::GetTextLineHeightWithSpacing();
     }
+    if (active && ui::DrawReportLine(r, lower_left, {std::max(float(extent.x) - 2 * Margin, 0.f), std::max(lower_left.y - p.y - Margin, 0.f)})) frame.OverlayControlsHovered = true;
 }
 
 // Intentionally mutates the viewport's recording outside Apply (not replayed).

@@ -12,6 +12,7 @@
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceTheme.h"
 #include "ui/InterfaceUi.h"
+#include "ui/StatusColors.h"
 
 #include <format>
 
@@ -68,7 +69,7 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
         ui::BeginIconButtonGroup(ImGuiAxis_X, {h, h}, 1, rounding);
         if (ui::IconButton("##record", nullptr)) emit(action::UpdateOf<&Animations::Record>(state::Document, !animations.Record));
         ui::Describe("Auto keying", "Insert keyframes for animated properties on edit");
-        GetWindowDrawList()->AddCircleFilled((GetItemRectMin() + GetItemRectMax()) * 0.5f, h * 0.22f, animations.Record ? IM_COL32(230, 60, 50, 255) : IM_COL32(120, 120, 120, 255));
+        GetWindowDrawList()->AddCircleFilled((GetItemRectMin() + GetItemRectMax()) * 0.5f, h * 0.22f, animations.Record ? ui::U32(ErrorColor) : IM_COL32(120, 120, 120, 255));
         ui::EndIconButtonGroup();
 
         const auto transport_p = ImVec2{record_p.x + h * RecordSlots + spacing.x, record_p.y};

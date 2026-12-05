@@ -386,8 +386,12 @@ std::string CloseStreams(History &history) {
     return error;
 }
 
+// Reports the write that fails a stream, which stays failed until it closes.
 void Append(History &history, size_t file, std::span<const std::byte> bytes) {
-    history.Streams[file].write(reinterpret_cast<const char *>(bytes.data()), std::streamsize(bytes.size()));
+    auto &stream = history.Streams[file];
+    const bool good = bool(stream);
+    stream.write(reinterpret_cast<const char *>(bytes.data()), std::streamsize(bytes.size()));
+    if (good && !stream) CheckIO(history, StreamError(history));
 }
 
 bool ReadExtent(std::ifstream &in, History::Extent e, Hash128 hash, std::vector<std::byte> &out) {
@@ -905,10 +909,7 @@ void History::SettleHashes() {
     for (const auto &t : Tracks) With(*this, t, [](auto &owner) { owner.Settle(); });
 }
 
-std::string History::TakeIntegrityError() {
-    const auto error = std::exchange(IntegrityError, {});
-    return error.empty() ? StreamError(*this) : error;
-}
+std::string History::TakeIntegrityError() { return std::exchange(IntegrityError, {}); }
 
 std::expected<void, std::string> History::Restore(const Snapshot &s) {
     const auto restored = RunPipeline(*this, [&](size_t i) {

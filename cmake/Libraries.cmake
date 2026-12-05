@@ -288,6 +288,7 @@ mesheditor_library(MeshEditorUi
     src/scene/SceneControlsUi.cpp
     src/ui/FieldEdit.cpp
     src/ui/InterfaceUi.cpp
+    src/ui/ReportsUi.cpp
     src/ui/MacBackend.mm
     src/viewport/ViewportIcons.cpp
     src/viewport/ViewportPresent.cpp

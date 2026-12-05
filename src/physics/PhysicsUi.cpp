@@ -8,6 +8,7 @@
 #include "ui/FieldEdit.h"
 #include "ui/GoTo.h"
 #include "ui/ItemList.h"
+#include "ui/StatusColors.h"
 #include "viewport/ViewportIcons.h"
 
 #include <format>
@@ -118,7 +119,7 @@ void RenderCollisionFilterBody(state::Registry &r, state::Entity filter_e) {
             return action::physics::ToggleFilterEntity{filter_e, action::physics::ToggleFilterEntity::List::CollideSystems, se, add};
         });
         if (filter.CollideSystems.empty() && mode == int(CollideMode::Allowlist)) {
-            TextColored(ImVec4{0.9f, 0.7f, 0.3f, 1}, "No systems selected — this filter collides with nothing.");
+            TextColored({WarningColor.x, WarningColor.y, WarningColor.z, WarningColor.w}, "No systems selected. This filter collides with nothing.");
         }
         Unindent();
     }
