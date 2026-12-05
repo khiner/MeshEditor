@@ -59,6 +59,14 @@ set(MANIFOLD_DOWNLOADS OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 add_subdirectory(manifold EXCLUDE_FROM_ALL)
 
+# The test oracle for subdivision surfaces: OpenSubdiv's topology refiner and primvar refiner alone. Only the geometry test links it.
+foreach(option EXAMPLES TUTORIALS REGRESSION PTEX DOC OMP TBB CUDA OPENCL CLEW OPENGL METAL DX TESTS GLTESTS GLFW MACOS_FRAMEWORK)
+    set(NO_${option} ON CACHE BOOL "" FORCE)
+endforeach()
+add_subdirectory(opensubdiv EXCLUDE_FROM_ALL)
+add_library(opensubdiv_far STATIC EXCLUDE_FROM_ALL $<TARGET_OBJECTS:sdc_obj> $<TARGET_OBJECTS:vtr_obj> $<TARGET_OBJECTS:far_obj>)
+target_include_directories(opensubdiv_far SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/opensubdiv)
+
 # The test oracle for op nodes, MaterialX's own Metal shader generator.
 # Only the MaterialX oracle test links it.
 foreach(option PYTHON VIEWER GRAPH_EDITOR GEN_OSL GEN_MDL RENDER TESTS USE_CCACHE)

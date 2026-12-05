@@ -2342,18 +2342,18 @@ void MeshStore::ShrinkMeshSource(uint32_t id, uint32_t welded_vertices) {
     if (CreatedInStep(id)) ZeroFreeBlocks(Buffers, Domain::Vertex, blocks);
 }
 
-uint32_t MeshStore::AllocateVertexBuffer(std::span<const vec3> positions, const MeshVertexAttributes &attrs) {
+uint32_t MeshStore::AllocateVertexBuffer(std::span<const vec3> positions, std::span<const vec3> normals) {
     const auto vertices = Buffers.Vertices.Allocate(positions.size());
     WriteVertices(Buffers.Vertices.GetMutable(vertices), positions);
-    const auto point_normals = attrs.Normals ? Buffers.PointNormals.Allocate(std::span<const vec3>{*attrs.Normals}) : Range{};
-    const auto id = AcquireId({.Vertices = vertices, .PointNormals = point_normals, .HasAuthoredNormals = attrs.Normals.has_value(), .Alive = true});
+    const auto point_normals = normals.empty() ? Range{} : Buffers.PointNormals.Allocate(normals);
+    const auto id = AcquireId({.Vertices = vertices, .PointNormals = point_normals, .HasAuthoredNormals = !normals.empty(), .Alive = true});
     SyncMirrors();
     ClearVertexRoots(Buffers, vertices);
     FillBaseVertexNormalMirror(vertices, point_normals);
     return id;
 }
 
-void MeshStore::PlanCreate(const MeshData &data, const MeshPrimitives &primitives, bool has_deform, uint32_t morph_target_count, const MeshVertexAttributes &attrs, bool corner_uvs0) {
+void MeshStore::PlanCreate(const MeshData &data, const MeshPrimitives &primitives, bool has_deform, uint32_t morph_target_count, const MeshAttributes &attrs) {
     const uint32_t vertices = data.Positions.size();
     const uint32_t faces = data.FaceCount();
     const uint32_t halfedges = data.HalfedgeCount();
@@ -2373,7 +2373,7 @@ void MeshStore::PlanCreate(const MeshData &data, const MeshPrimitives &primitive
         if (attrs.Colors0) Buffers.CornerColors.Values.PlanAdditional(corner_blocks);
         const std::array uvs{&attrs.TexCoords0, &attrs.TexCoords1, &attrs.TexCoords2, &attrs.TexCoords3};
         for (uint32_t set = 0; set < uvs.size(); ++set) {
-            if (*uvs[set] || (set == 0u && corner_uvs0)) Buffers.CornerUvs[set].Values.PlanAdditional(corner_blocks);
+            if (*uvs[set]) Buffers.CornerUvs[set].Values.PlanAdditional(corner_blocks);
         }
         Buffers.FacePrimitives.Values.PlanAdditional(ElementArena<uint32_t>::BlockCount(faces));
     } else if (attrs.Colors0) {
@@ -2414,7 +2414,7 @@ void MeshStore::CommitReserves() {
     ForEachArena(Buffers, [](auto &arena, const ArenaInfo &, auto &&) { arena.CommitPlanned(); });
 }
 
-void MeshStore::CreateMesh(uint32_t id, const MeshData &data, const MeshVertexAttributes &attrs, const MeshPrimitives &primitives, const CornerLayers &layers, bool has_authored_normals) {
+void MeshStore::CreateMesh(uint32_t id, const MeshData &data, const MeshAttributes &attrs, const MeshPrimitives &primitives, const CornerLayers &layers, bool has_authored_normals) {
     const profile::CpuScope scope{"CreateMesh"};
     Unshaded.push_back(id);
     const uint32_t face_count = data.FaceCount();
@@ -2422,7 +2422,7 @@ void MeshStore::CreateMesh(uint32_t id, const MeshData &data, const MeshVertexAt
     // Source creation and welding completed the vertex-domain arena ranges.
     auto &record = WriteRecord(id);
     record.HasAuthoredNormals = has_authored_normals || attrs.Normals.has_value();
-    record.PointNormals = attrs.Normals ? Buffers.PointNormals.Allocate(std::span<const vec3>{*attrs.Normals}) : Range{};
+    record.PointNormals = attrs.Normals ? Buffers.PointNormals.Allocate(std::span<const vec3>{attrs.Normals->Values}) : Range{};
     FillBaseVertexNormalMirror(record.Vertices, record.PointNormals);
 
     const auto write_primitive_tables = [&](uint32_t primitive_count) {
@@ -2466,7 +2466,7 @@ void MeshStore::CreateMesh(uint32_t id, const MeshData &data, const MeshVertexAt
 
     if (face_count == 0 && attrs.Colors0) {
         record.VertexAttributes |= MeshAttributeBit_Color0;
-        Buffers.VertexColors.Initialize(record.VertexColors, Buffers.Vertices.Count(record.Vertices), *attrs.Colors0);
+        Buffers.VertexColors.Initialize(record.VertexColors, Buffers.Vertices.Count(record.Vertices), attrs.Colors0->Values);
     }
 
     std::ranges::fill(Buffers.FaceSharpness.GetMutable(Buffers.FaceTriangles.Dense(record.FaceData)), uint8_t{0});

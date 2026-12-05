@@ -1,6 +1,7 @@
 #include "mesh/MeshTopology.h"
 #include "SortUnique.h"
 #include "mesh/MeshTopologyLayout.h"
+#include "mesh/Subdivision.h"
 
 #include "Profile.h"
 #include "gpu/ConnectivityEditJob.h"
@@ -465,9 +466,16 @@ void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t
         return std::ranges::find(sources, attribute, &std::pair<uint32_t, NamedAttributeRef>::first)->second;
     };
     std::vector<TopologyAttribute> attributes;
+    const bool subdivides = job.Op == MeshTopologyOp::Subdivide && (job.Flags & TopologyFlagFacePoints);
+    const bool creased = subdivides && (job.Flags & TopologyFlagCreased), holes = subdivides && (job.Flags & TopologyFlagBoundaryHoles);
     for (uint32_t d = 0u; d < job.AttributeEnds.size(); ++d) {
         meshes.ForEachNamedAttribute(output, [&](uint32_t attribute, const NamedAttribute &entry) {
             if (uint32_t(entry.Domain) != d) return;
+            const auto index = uint32_t(attributes.size());
+            const auto name = entry.NameView();
+            if (creased && entry.Type == AttributeType::Float && entry.Domain == AttributeDomain::Edge && name == EdgeCreaseName) job.CreaseEdgeAttribute = index;
+            if (creased && entry.Type == AttributeType::Float && entry.Domain == AttributeDomain::Vertex && name == VertexCreaseName) job.CreaseVertexAttribute = index;
+            if (holes && entry.Type == AttributeType::Bool && entry.Domain == AttributeDomain::Face && name == HoleName) job.HoleAttribute = index;
             attributes.push_back({.Type = entry.Type, .Source = read(entry), .Destination = meshes.AttributeRef(attribute), .Default = entry.Default});
         });
         job.AttributeEnds[d] = uint32_t(attributes.size());

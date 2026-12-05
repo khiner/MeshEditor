@@ -64,59 +64,31 @@ std::expected<MeshDataWithMaterials, std::string> ReadObj(const std::filesystem:
     MeshDataWithMaterials result{};
     auto &data = result.Mesh;
     auto &attrs = result.Attrs;
-    const bool has_normals = !attrib.normals.empty();
-    const bool has_texcoords = !attrib.texcoords.empty();
-    if (has_normals) attrs.Normals = std::vector<vec3>{};
-    if (has_texcoords) attrs.TexCoords0 = std::vector<vec2>{};
+    // The file's positions are the mesh's vertices, and its normals and texture coordinates attach to face corners.
+    data.Positions.reserve(attrib.vertices.size() / 3u);
+    for (size_t i = 0; i + 2u < attrib.vertices.size(); i += 3u) data.Positions.emplace_back(attrib.vertices[i], attrib.vertices[i + 1u], attrib.vertices[i + 2u]);
+    if (!attrib.normals.empty()) attrs.Normals = SourceValues<vec3>{.Domain = SourceDomain::Corner};
+    if (!attrib.texcoords.empty()) attrs.TexCoords0 = SourceValues<vec2>{.Domain = SourceDomain::Corner};
 
-    struct ObjVertexKey {
-        int PositionIndex;
-        int NormalIndex;
-        int TexCoordIndex;
-        bool operator==(const ObjVertexKey &other) const = default;
-    };
-    struct ObjVertexKeyHash {
-        size_t operator()(const ObjVertexKey &key) const noexcept {
-            size_t hash = std::hash<int>{}(key.PositionIndex);
-            hash ^= (std::hash<int>{}(key.NormalIndex) << 1u);
-            hash ^= (std::hash<int>{}(key.TexCoordIndex) << 2u);
-            return hash;
-        }
-    };
-
-    std::unordered_map<ObjVertexKey, uint32_t, ObjVertexKeyHash> vertex_cache;
-    // Append the strided source element at `index` (when valid), else `fallback`.
+    // Appends the strided source element at `index` (when valid), else `fallback`.
     const auto append_attr = [](auto &dst, const auto &src, int index, auto fallback) {
         constexpr auto N = decltype(fallback)::ComponentCount;
         if (index >= 0 && size_t(index) * N + (N - 1) < src.size()) {
             for (size_t c = 0; c < N; ++c) fallback[c] = src[size_t(index) * N + c];
         }
-        dst->emplace_back(fallback);
+        dst.emplace_back(fallback);
     };
-    const auto FindOrAddVertex = [&](const tinyobj::index_t &index) -> uint32_t {
-        const ObjVertexKey key{.PositionIndex = index.vertex_index, .NormalIndex = index.normal_index, .TexCoordIndex = index.texcoord_index};
-        if (const auto it = vertex_cache.find(key); it != vertex_cache.end()) return it->second;
-
-        if (index.vertex_index < 0 || size_t(index.vertex_index) * 3u + 2u >= attrib.vertices.size()) {
+    const auto add_corner = [&](const tinyobj::index_t &index) -> uint32_t {
+        if (index.vertex_index < 0 || size_t(index.vertex_index) >= data.Positions.size()) {
             throw std::runtime_error{std::format("OBJ '{}' references invalid vertex index {}.", path.string(), index.vertex_index)};
         }
-
-        const uint32_t vertex_index = data.Positions.size();
-        data.Positions.emplace_back(
-            attrib.vertices[size_t(index.vertex_index) * 3u],
-            attrib.vertices[size_t(index.vertex_index) * 3u + 1u],
-            attrib.vertices[size_t(index.vertex_index) * 3u + 2u]
-        );
-
-        if (attrs.Normals) append_attr(attrs.Normals, attrib.normals, index.normal_index, vec3{0.f});
+        if (attrs.Normals) append_attr(attrs.Normals->Values, attrib.normals, index.normal_index, vec3{0.f});
         if (attrs.TexCoords0) {
-            append_attr(attrs.TexCoords0, attrib.texcoords, index.texcoord_index, vec2{0.f});
+            append_attr(attrs.TexCoords0->Values, attrib.texcoords, index.texcoord_index, vec2{0.f});
             // OBJ texture coordinates run up from the image's bottom row, and a mesh's run down from its top row.
-            attrs.TexCoords0->back().y = 1.f - attrs.TexCoords0->back().y;
+            attrs.TexCoords0->Values.back().y = 1.f - attrs.TexCoords0->Values.back().y;
         }
-
-        vertex_cache.emplace(key, vertex_index);
-        return vertex_index;
+        return uint32_t(index.vertex_index);
     };
 
     std::unordered_map<int, uint32_t> material_to_local_index;
@@ -149,7 +121,7 @@ std::expected<MeshDataWithMaterials, std::string> ReadObj(const std::filesystem:
             const auto fv = shape.mesh.num_face_vertices[f];
             face_verts.clear();
             for (size_t vi_f = 0; vi_f < fv; ++vi_f) {
-                face_verts.emplace_back(FindOrAddVertex(shape.mesh.indices[vi + vi_f]));
+                face_verts.emplace_back(add_corner(shape.mesh.indices[vi + vi_f]));
             }
             data.AddFace(face_verts);
             const int material_id = f < shape.mesh.material_ids.size() ? shape.mesh.material_ids[f] : -1;

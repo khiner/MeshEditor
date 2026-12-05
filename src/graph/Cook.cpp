@@ -1287,12 +1287,18 @@ Outcome RunExtrudeSteps(state::Registry &r, const Extrude &p, uint32_t id, const
         return Stage(r, std::move(task), m);
     });
 }
+// The faces the hole attribute marks drop once every level completed.
 Outcome Run(state::Registry &r, const SubdivisionSurface &p, uint32_t id, const Masks &m) {
     return PlanAfterRound(m, id, [&r, p, id, m] -> Outcome {
-        if (!Mesh{r.Resources.get<const MeshStore>(), id}.FaceCount() || !p.Levels) return id;
-        std::vector<MeshTopologyTask> levels;
-        for (uint32_t level = 0u; level < p.Levels; ++level) levels.push_back(Task(id, MeshTopologyOp::Subdivide, {}, 1.f, 0.f, TopologyFlagFacePoints));
-        return ExecuteStages(r, levels, m);
+        auto &meshes = r.Resources.get<MeshStore>();
+        if (!Mesh{meshes, id}.FaceCount() || !p.Levels) return id;
+        auto plan = PlanSubdivision(meshes, id, p.Levels, {p.Scheme, p.Boundary, p.FaceVarying, p.Triangles});
+        const auto edited = ExecuteStages(r, plan.Levels, m);
+        m.Topology.Later.push_back([&r, id, plan = std::move(plan), m](StageRound &later) {
+            const auto staged = Later(m, later);
+            if (auto task = HoleTask(r.Resources.get<MeshStore>(), id, plan)) (void)Stage(r, std::move(task), staged);
+        });
+        return edited;
     });
 }
 Outcome Run(state::Registry &r, const SmoothSurface &p, uint32_t id, const Masks &m) {

@@ -672,7 +672,7 @@ kernel void TopologyCountVertices(TOPOLOGY_ARGS) {
     const uint copies = TopoVertexCopies(ctx, job, v);
     const uint wires=job.Op==MeshTopologyOp::ExtrudeRegion ? (TopoRegionConnectsVertex(ctx,job,v) ? 2u*job.Steps : 0u) :
         (TopoLineCore(job) && !TopologyCopiesSelection(job.Op) && !TopologyExtrudesSides(job.Op) ? 2u*copies : 0u);
-    const uint provenance = job.Op == MeshTopologyOp::Subdivide && TopoFacePoints(job) && own ? TopoCatmullClarkVertex(ctx, job, v, [](uint, uint, float) {}) : 0u;
+    const uint provenance = job.Op == MeshTopologyOp::Subdivide && TopoFacePoints(job) && own ? TopoSubdivideVertexMask(ctx, job, v, [](uint, uint, float) {}) : 0u;
     ctx.WriteCounts(job, entry, uint3(own + copies, faces, corners), wires, provenance);
 }
 
@@ -716,7 +716,7 @@ kernel void TopologyCountHalfedges(TOPOLOGY_ARGS) {
         ctx.WriteCounts(job, entry, uint3(o.Count(), segments, 4u * segments));
         return;
     }
-    const uint provenance = !added ? 0u : TopoFacePoints(job) ? TopoCatmullClarkEdge(ctx, job, h, [](uint, uint, float) {}) : (job.Flags & TopologyFlagBezier) ? 2u * TopoEdgeCuts(ctx, job, h) : 0u;
+    const uint provenance = !added ? 0u : TopoFacePoints(job) ? TopoSubdivideEdgeMask(ctx, job, h, [](uint, uint, float) {}) : (job.Flags & TopologyFlagBezier) ? 2u * TopoEdgeCuts(ctx, job, h) : 0u;
     ctx.WriteCounts(job, entry, uint3(added, side ? job.Steps : 0u, side ? 4u * job.Steps : 0u), 0u, provenance);
 }
 
@@ -904,7 +904,7 @@ kernel void TopologyScatterVertices(TOPOLOGY_ARGS) {
     if (kept) {
         device const uint *pair_offsets = ctx.Counts(job, TopoCountProvenance);
         if (job.Op == MeshTopologyOp::Subdivide && TopoFacePoints(job) && pair_offsets[entry + 1u] > pair_offsets[entry]) {
-            const uint pairs = TopoWritePairs(ctx, job, pair_offsets[entry], [&](auto write) { return TopoCatmullClarkVertex(ctx, job, v, write); });
+            const uint pairs = TopoWritePairs(ctx, job, pair_offsets[entry], [&](auto write) { return TopoSubdivideVertexMask(ctx, job, v, write); });
             ctx.WriteVertexProvenance(job, d, pair_offsets[entry], pairs, InvalidOffset);
         } else ctx.WriteVertexMap(job, d, v, v, 0.f);
         ctx.SelectDstVertex(job, d, TopoOriginalVertexSelected(ctx, job, v) && !(rip && count > 1u));
@@ -1078,7 +1078,7 @@ kernel void TopologyScatterHalfedges(TOPOLOGY_ARGS) {
         const uint from = ctx.SrcFrom(job, h), to = corners[h];
         device const uint *pair_offsets = ctx.Counts(job, TopoCountProvenance);
         if (TopoFacePoints(job) && pair_offsets[entry + 1u] > pair_offsets[entry]) {
-            const uint pairs = TopoWritePairs(ctx, job, pair_offsets[entry], [&](auto write) { return TopoCatmullClarkEdge(ctx, job, h, write); });
+            const uint pairs = TopoWritePairs(ctx, job, pair_offsets[entry], [&](auto write) { return TopoSubdivideEdgeMask(ctx, job, h, write); });
             ctx.WriteVertexProvenance(job, first, pair_offsets[entry], pairs, InvalidOffset);
             ctx.SelectDstVertex(job, first);
             return;
@@ -1443,6 +1443,9 @@ kernel void TopologyFaceTables(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in_s
     ctx.DstFaceSharpness(job)[fd] = !listed && source != InvalidOffset ? ctx.SrcFaceSharpness(job)[source] : uchar(0);
     const uint source_face = !listed && source != InvalidOffset ? ctx.SrcFaceDomain(job).Handle(source) : InvalidOffset;
     TopoCopyAttributes(ctx, job, AttributeDomain::Face, ctx.DstFaceDomain(job).Handle(fd), source_face);
+    if (job.HoleAttribute != InvalidOffset && source != InvalidOffset && TopoBoundaryHole(ctx, job, source)) {
+        TopoWriteAttribute(ctx, TopoAttribute(ctx, job, job.HoleAttribute), ctx.DstFaceDomain(job).Handle(fd), uint4(1u, 0u, 0u, 0u));
+    }
     if (job.FaceMarkOffset != InvalidOffset) TopoWriteOutputs(ctx, job, AttributeDomain::Face, ctx.DstFaceDomain(job).Handle(fd), ctx.Scratch()[job.FaceMarkOffset + fd]);
 }
 
@@ -1556,6 +1559,11 @@ kernel void TopologyGatherVertices(TOPOLOGY_ARGS) {
         const uint4 value = TopoBlendAttribute(attribute, sources, [&](uint v) { return TopoReadAttribute(ctx, attribute, v < source_count ? ctx.SrcVertexDomain(job).Handle(v) : InvalidOffset); });
         TopoWriteAttribute(ctx, attribute, ctx.DstVertexDomain(job).Handle(d), value);
     }
+    // A subdivision's vertex points come first, and each lowers its source's sharpness while new vertices are smooth.
+    if (job.CreaseVertexAttribute != InvalidOffset) {
+        const float sharpness = d < job.SrcVertexCount ? TopoChildSharpness(TopoCreaseAt(ctx, job, job.CreaseVertexAttribute, ctx.SrcVertexDomain(job).Handle(d))) : 0.f;
+        TopoWriteAttribute(ctx, TopoAttribute(ctx, job, job.CreaseVertexAttribute), ctx.DstVertexDomain(job).Handle(d), uint4(as_type<uint>(sharpness), 0u, 0u, 0u));
+    }
     if (job.VertexMarkOffset != InvalidOffset) TopoWriteOutputs(ctx, job, AttributeDomain::Vertex, ctx.DstVertexDomain(job).Handle(d), ctx.Scratch()[job.VertexMarkOffset + d]);
     if (job.PlacedOffset != InvalidOffset) ctx.Scratch()[job.PlacedOffset + d] = uint(moved);
     // The placement attributes take their values after the carried attributes, which include them.
@@ -1617,16 +1625,23 @@ kernel void TopologyGatherCorners(TOPOLOGY_ARGS) {
         const bool keeps = (layers & MeshAttributeBit_Tangent) && TopoFaceKeepsTangents(ctx, job, BindlessBuffer(Vertex, bindless, pc.Destination.VertexSlot), h);
         ctx.SetDstCornerTangent(job, h, keeps ? sources.Blend([&](uint a) { return ctx.SrcCornerTangent(job, a); }) : float4(0.f));
     }
+    // A subdivision short of linear corner values smooths each blended layer across the faces where its values are continuous.
+    device const uint *map = ctx.CornerMap(job) + TopoCornerMapWords * h;
+    const bool smooths = job.Op == MeshTopologyOp::Subdivide && (job.Flags & TopologyFlagFacePoints) && TopoFaceVarying(job) != uint(FaceVaryingInterpolation::All);
     if (job.CornerAttributes & MeshAttributeBit_Color0) {
-        ctx.SetDstCornerColor(job, h, layers & MeshAttributeBit_Color0 ? sources.Blend([&](uint a) { return ctx.SrcCornerColor(job, a); }) : float4(1.f));
+        const auto color = [&](uint a) { return ctx.SrcCornerColor(job, a); };
+        ctx.SetDstCornerColor(job, h, !(layers & MeshAttributeBit_Color0) ? float4(1.f) : smooths ? TopoFaceVaryingValue(ctx, job, map, color) : sources.Blend(color));
     }
     for (uint set = 0u; set < 4u; ++set)
         if (job.CornerAttributes & (MeshAttributeBit_TexCoord0 << set)) {
-            ctx.SetDstCornerUv(job, set, h, layers & (MeshAttributeBit_TexCoord0 << set) ? sources.Blend([&](uint a) { return ctx.SrcCornerUv(job, set, a); }) : float2(0.f));
+            const auto uv = [&](uint a) { return ctx.SrcCornerUv(job, set, a); };
+            ctx.SetDstCornerUv(job, set, h, !(layers & (MeshAttributeBit_TexCoord0 << set)) ? float2(0.f) : smooths ? TopoFaceVaryingValue(ctx, job, map, uv) : sources.Blend(uv));
         }
     for (uint i = corners.x; i < corners.y; ++i) {
         const TopologyAttribute attribute = TopoAttribute(ctx, job, i);
-        const uint4 value = TopoBlendAttribute(attribute, sources, [&](uint corner) { return TopoReadAttribute(ctx, attribute, corner); });
+        const auto read = [&](uint corner) { return TopoReadAttribute(ctx, attribute, corner); };
+        const bool blends = attribute.Type != AttributeType::Int && attribute.Type != AttributeType::Bool;
+        const uint4 value = smooths && blends ? as_type<uint4>(TopoFaceVaryingValue(ctx, job, map, [&](uint corner) { return as_type<float4>(read(corner)); })) : TopoBlendAttribute(attribute, sources, read);
         TopoWriteAttribute(ctx, attribute, job.DstCornerOffset + h, value);
     }
 }
@@ -1720,6 +1735,11 @@ kernel void TopologyEdgeAttributes(TOPOLOGY_ARGS) {
     const uint source_edge = source != InvalidOffset ? ctx.SrcEdgeDomain(job).Handle(source_index) : InvalidOffset;
     ctx.DstEdgeSharpness(job)[e] = source != InvalidOffset ? ctx.SrcEdgeSharpness(job)[source_index] : uchar(0);
     TopoCopyAttributes(ctx, job, AttributeDomain::Edge, e, source_edge);
+    // A subdivision's halves of a source edge lower its sharpness, and its new edges are smooth.
+    if (job.CreaseEdgeAttribute != InvalidOffset) {
+        const float sharpness = TopoChildSharpness(TopoCreaseAt(ctx, job, job.CreaseEdgeAttribute, source_edge));
+        TopoWriteAttribute(ctx, TopoAttribute(ctx, job, job.CreaseEdgeAttribute), e, uint4(as_type<uint>(sharpness), 0u, 0u, 0u));
+    }
     // An edge is in an output's set when either of its corners is.
     // A boolean's corners mark the second operand's faces, and its edges between the two operands' faces are its intersection.
     if (job.OutputDomains != NoTopologyOutputs) {

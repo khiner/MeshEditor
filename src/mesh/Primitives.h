@@ -15,7 +15,7 @@ std::array<CylinderPart, 3> CylinderParts(const Cylinder &);
 
 struct BoneOctahedronData {
     MeshData Mesh;
-    MeshVertexAttributes Attrs;
+    std::vector<vec3> Normals; // Per vertex
     std::vector<uint32_t> AdjacencyIndices;
 };
 BoneOctahedronData BoneOctahedron(float length = 1.0f);

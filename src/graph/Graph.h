@@ -127,6 +127,10 @@ struct Bisect {
 };
 struct SubdivisionSurface {
     uint32_t Levels{1};
+    SubdivisionScheme Scheme{SubdivisionScheme::CatmullClark};
+    BoundaryInterpolation Boundary{BoundaryInterpolation::EdgeOnly};
+    FaceVaryingInterpolation FaceVarying{FaceVaryingInterpolation::Boundaries};
+    TriangleSubdivision Triangles{TriangleSubdivision::CatmullClark};
 };
 // Refine the closed mesh with Cuts new vertices per edge onto smooth patches through its shading normals, creased where faces shade flat or edges are sharp.
 struct SmoothSurface {
@@ -453,7 +457,7 @@ template<> inline constexpr KindSpec Kind<action::mesh::Duplicate>{.Sockets = de
 template<> inline constexpr KindSpec Kind<action::mesh::Split>{.Help = "Disconnects the selected faces from the unselected geometry around them"};
 template<> inline constexpr KindSpec Kind<action::mesh::Dissolve>{.Help = "Removes the selected elements and joins the faces around them"};
 template<> inline constexpr KindSpec Kind<action::mesh::Subdivide>{.Sockets = detail::CutSockets, .Natural = Element::Edge, .Help = "Cuts the selected edges and splits their faces into smaller faces"};
-template<> inline constexpr KindSpec Kind<SubdivisionSurface>{.Sockets = detail::WholeSockets, .Help = "Smooths the whole mesh by Catmull-Clark subdivision"};
+template<> inline constexpr KindSpec Kind<SubdivisionSurface>{.Sockets = detail::WholeSockets, .Help = "Refines the whole mesh by uniform subdivision, creased by the crease_edge and crease_vert attributes, without the faces the hole attribute marks"};
 template<> inline constexpr KindSpec Kind<SmoothSurface>{.Sockets = detail::WholeSockets, .Help = "Refines a closed mesh onto smooth patches through its shading normals, so flat-shaded faces and sharp edges stay creased"};
 template<> inline constexpr KindSpec Kind<action::mesh::SplitFaces>{.Natural = Element::Face, .Help = "Splits the selected faces until each part is a triangle, is convex, or is planar within Angle"};
 template<> inline constexpr KindSpec Kind<action::mesh::TrisToQuads>{.Natural = Element::Face, .Help = "Joins pairs of selected triangles into quads"};
@@ -1383,7 +1387,13 @@ template<> inline constexpr field::SpecTable<graph::Extrude> Specs<graph::Extrud
     {&graph::Extrude::Axis, field::SpecOf<&action::mesh::Revolve::Axis>},
     {&graph::Extrude::Center, field::SpecOf<&action::mesh::Revolve::Center>},
 };
-template<> inline constexpr field::SpecTable<graph::SubdivisionSurface> Specs<graph::SubdivisionSurface>{{&graph::SubdivisionSurface::Levels, {.Min = 1, .Max = 6, .Help = "Number of subdivisions, each quadrupling the face count"}}};
+template<> inline constexpr field::SpecTable<graph::SubdivisionSurface> Specs<graph::SubdivisionSurface>{
+    {&graph::SubdivisionSurface::Levels, {.Min = 1, .Max = 6, .Help = "Number of subdivisions, each quadrupling the face count"}},
+    {&graph::SubdivisionSurface::Scheme, {.Help = "Smooth the surface by Catmull-Clark's masks, or split the faces without moving the surface by bilinear ones"}},
+    {&graph::SubdivisionSurface::Boundary, {.Help = "Drop the faces at boundary vertices, crease the boundary edges, or crease the edges and keep each corner of one face in place"}},
+    {&graph::SubdivisionSurface::FaceVarying, {.Help = "Choose where texture coordinates and other corner values stay linear instead of smoothing across faces"}},
+    {&graph::SubdivisionSurface::Triangles, {.Help = "Weigh the edges of triangles like those of quads, or smooth the shape of triangles"}},
+};
 template<> inline constexpr field::SpecTable<graph::SmoothSurface> Specs<graph::SmoothSurface>{{&graph::SmoothSurface::Cuts, {.Min = 1, .Max = 16, .Help = "Number of new vertices along each edge"}}};
 template<> inline constexpr field::SpecTable<graph::Project> Specs<graph::Project>{
     {&graph::Project::Point, {.Speed = 0.01f, .Help = "Point on the plane the outline lies on, in local space"}},

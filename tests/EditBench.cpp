@@ -381,7 +381,7 @@ Result PlaceScene(Session &s) {
             source.Data.Positions.append_range(strip->Points);
             for (uint32_t i = 0u; i + (strip->Closed ? 0u : 1u) < n; ++i) source.Data.Edges.push_back({first + i, first + (i + 1u) % n});
         }
-        auto &uvs = source.Attrs.TexCoords0.emplace();
+        auto &uvs = source.Attrs.TexCoords0.emplace().Values;
         for (const auto position : source.Data.Positions) uvs.push_back({position.x, position.y});
         place(std::move(source));
     } else if (scene.empty()) project::Do(p, action::MakeAction(action::object::AddMeshPrimitive{primitive::UVSphere{.Slices = slices, .Stacks = slices / 2}, std::make_unique<MeshObjectCreateInfo>()}));

@@ -9,6 +9,11 @@ namespace primitive {
 namespace {
 // The layouts give texture coordinates with V up, and the store holds them with V down.
 vec2 StoredUv(float u, float v) { return {u, 1.f - v}; }
+// Texture coordinate set 0 per face corner, or none without values.
+std::optional<SourceValues<vec2>> CornerUvs(std::vector<vec2> uvs) {
+    if (uvs.empty()) return {};
+    return SourceValues<vec2>{std::move(uvs), SourceDomain::Corner};
+}
 
 // The grid offsets of a grid cell's corners in loop order.
 constexpr std::array<std::array<uint32_t, 2>, 4> CellCorners{{{0u, 0u}, {1u, 0u}, {1u, 1u}, {0u, 1u}}};
@@ -33,15 +38,14 @@ MeshSource Generate(const Plane &p, bool texcoords) {
             for (const auto [a, b] : CellCorners) uvs.push_back(StoredUv(float(i + a) / float(n.x), float(j + b) / float(n.y)));
         }
     }
-    return {.Data = {std::move(vertices), faces}, .CornerTexCoords0 = std::move(uvs)};
+    return {.Data = {std::move(vertices), faces}, .Attrs{.TexCoords0 = CornerUvs(std::move(uvs))}};
 }
 
-// Fills the ring with a face or a fan around a new center vertex, whose corners take the ring's texture coordinates and the center's where `ring_uvs` holds them.
-void Close(MeshSource &source, FillType fill, std::span<const uint32_t> ring, std::span<const vec2> ring_uvs, vec3 center, vec2 center_uv) {
-    auto &data = source.Data;
+// Fills the ring with a face or a fan around a new center vertex, whose corners append the ring's texture coordinates and the center's to `uvs` where `ring_uvs` holds them.
+void Close(MeshData &data, std::vector<vec2> &uvs, FillType fill, std::span<const uint32_t> ring, std::span<const vec2> ring_uvs, vec3 center, vec2 center_uv) {
     if (fill == FillType::Face) {
         data.AddFace(ring);
-        source.CornerTexCoords0.append_range(ring_uvs);
+        uvs.append_range(ring_uvs);
     }
     if (fill == FillType::Fan) {
         const auto c = uint32_t(data.Positions.size());
@@ -49,7 +53,7 @@ void Close(MeshSource &source, FillType fill, std::span<const uint32_t> ring, st
         for (uint32_t i = 0; i < ring.size(); ++i) {
             const auto next = (i + 1) % ring.size();
             data.AddFace(std::array{ring[i], ring[next], c});
-            if (!ring_uvs.empty()) source.CornerTexCoords0.append_range(std::array{ring_uvs[i], ring_uvs[next], center_uv});
+            if (!ring_uvs.empty()) uvs.append_range(std::array{ring_uvs[i], ring_uvs[next], center_uv});
         }
     }
 }
@@ -58,8 +62,10 @@ MeshSource Generate(const Circle &p, bool texcoords) {
     const auto [radius, n, fill] = p;
     MeshSource source{.Data = MeshData{iota_view{0u, n} | transform([radius, n](uint32_t i) { return vec3{radius * __cospi(2.f * i / n), 0, -radius * __sinpi(2.f * i / n)}; }) | to<std::vector>()}};
     // The disc projects from above onto the unit square.
-    const auto uvs = iota_view{0u, texcoords ? n : 0u} | transform([n](uint32_t i) { return StoredUv(.5f + .5f * __cospi(2.f * i / n), .5f + .5f * __sinpi(2.f * i / n)); }) | to<std::vector>();
-    Close(source, fill, iota_view{0u, n} | to<std::vector>(), uvs, {0, 0, 0}, StoredUv(.5f, .5f));
+    const auto ring_uvs = iota_view{0u, texcoords ? n : 0u} | transform([n](uint32_t i) { return StoredUv(.5f + .5f * __cospi(2.f * i / n), .5f + .5f * __sinpi(2.f * i / n)); }) | to<std::vector>();
+    std::vector<vec2> uvs;
+    Close(source.Data, uvs, fill, iota_view{0u, n} | to<std::vector>(), ring_uvs, {0, 0, 0}, StoredUv(.5f, .5f));
+    source.Attrs.TexCoords0 = CornerUvs(std::move(uvs));
     if (fill == FillType::None) source.Data.Edges = iota_view{0u, n} | transform([n](uint32_t i) { return std::array{i, (i + 1) % n}; }) | to<std::vector>();
     return source;
 }
@@ -107,12 +113,14 @@ MeshSource Generate(const Cube &p, bool texcoords) {
         {{1, 2, 6, 5}, 0, true},
     }};
     MeshSource source;
+    std::vector<vec2> uvs;
     for (const auto g : Corners) source.Data.Positions.push_back({g[0] ? x : -x, g[1] ? y : -y, g[2] ? z : -z});
     for (const auto &face : Faces) {
         source.Data.AddFace(face.Vertices);
         if (!texcoords) continue;
-        for (const auto v : face.Vertices) source.CornerTexCoords0.push_back(CubeFaceUv(face.Axis, face.Positive, Corners[v], 1u));
+        for (const auto v : face.Vertices) uvs.push_back(CubeFaceUv(face.Axis, face.Positive, Corners[v], 1u));
     }
+    source.Attrs.TexCoords0 = CornerUvs(std::move(uvs));
     return source;
 }
 
@@ -204,7 +212,7 @@ MeshSource Generate(const IcoSphere &p, bool texcoords) {
     for (const auto &face : uvs) {
         for (const auto uv : face) corner_uvs.push_back(StoredUv(uv.x, uv.y));
     }
-    return {.Data = {std::move(vertices), std::move(indices)}, .CornerTexCoords0 = std::move(corner_uvs)};
+    return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.TexCoords0 = CornerUvs(std::move(corner_uvs))}};
 }
 
 MeshSource Generate(const UVSphere &p, bool texcoords) {
@@ -256,7 +264,7 @@ MeshSource Generate(const UVSphere &p, bool texcoords) {
         if (texcoords) uvs.append_range(std::array{uv(column(i) + .5f, n_stacks), uv(column(i) + 1.f, n_stacks - 1u), uv(column(i), n_stacks - 1u)});
     }
 
-    return {.Data = {std::move(vertices), std::move(indices)}, .CornerTexCoords0 = std::move(uvs)};
+    return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.TexCoords0 = CornerUvs(std::move(uvs))}};
 }
 
 MeshSource Generate(const QuadSphere &p, bool texcoords) {
@@ -301,7 +309,7 @@ MeshSource Generate(const QuadSphere &p, bool texcoords) {
             }
         }
     }
-    return {.Data = {std::move(vertices), faces}, .CornerTexCoords0 = std::move(uvs)};
+    return {.Data = {std::move(vertices), faces}, .Attrs{.TexCoords0 = CornerUvs(std::move(uvs))}};
 }
 
 MeshSource Generate(const Torus &p, bool texcoords) {
@@ -338,7 +346,7 @@ MeshSource Generate(const Torus &p, bool texcoords) {
         }
     }
 
-    return {.Data = {std::move(vertices), std::move(indices)}, .CornerTexCoords0 = std::move(uvs)};
+    return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.TexCoords0 = CornerUvs(std::move(uvs))}};
 }
 
 MeshSource Generate(const Cylinder &p, bool texcoords) {
@@ -347,6 +355,7 @@ MeshSource Generate(const Cylinder &p, bool texcoords) {
     const bool tip = top_radius <= 0.f;
     MeshSource source;
     auto &data = source.Data;
+    std::vector<vec2> uvs;
     const auto ring = [&](float r, float y) {
         for (uint32_t i = 0; i < slices; ++i) data.Positions.emplace_back(r * __cospi(2.f * i / slices), y, r * __sinpi(2.f * i / slices));
     };
@@ -363,20 +372,21 @@ MeshSource Generate(const Cylinder &p, bool texcoords) {
     const auto discs = [&](vec2 center, auto &&indices) { return texcoords ? indices | transform([&](uint32_t i) { return disc(center, i); }) | to<std::vector>() : std::vector<vec2>{}; };
 
     const uint32_t ring_top = slices;
-    Close(source, cap, iota_view{0u, slices} | to<std::vector>(), discs(bottom_center, iota_view{0u, slices}), {0, -height / 2, 0}, StoredUv(bottom_center.x, bottom_center.y));
+    Close(data, uvs, cap, iota_view{0u, slices} | to<std::vector>(), discs(bottom_center, iota_view{0u, slices}), {0, -height / 2, 0}, StoredUv(bottom_center.x, bottom_center.y));
     for (uint32_t i = 0; i < slices; ++i) {
         const uint32_t j = (i + 1) % slices;
         if (tip) {
             data.AddFace(std::array{i, ring_top, j});
-            if (texcoords) source.CornerTexCoords0.append_range(std::array{disc(top_center, i), StoredUv(top_center.x, top_center.y), disc(top_center, j)});
+            if (texcoords) uvs.append_range(std::array{disc(top_center, i), StoredUv(top_center.x, top_center.y), disc(top_center, j)});
         } else {
             data.AddFace(std::array{i, ring_top + i, ring_top + j, j});
             const float u0 = 1.f - float(i) / float(slices), u1 = 1.f - float(i + 1u) / float(slices);
-            if (texcoords) source.CornerTexCoords0.append_range(std::array{StoredUv(u0, side_bottom), StoredUv(u0, 1.f), StoredUv(u1, 1.f), StoredUv(u1, side_bottom)});
+            if (texcoords) uvs.append_range(std::array{StoredUv(u0, side_bottom), StoredUv(u0, 1.f), StoredUv(u1, 1.f), StoredUv(u1, side_bottom)});
         }
     }
     // The top loop runs in reverse to face outward.
-    if (!tip) Close(source, cap, iota_view{0u, slices} | transform([ring_top](uint32_t i) { return ring_top + i; }) | std::views::reverse | to<std::vector>(), discs(top_center, iota_view{0u, slices} | std::views::reverse), {0, height / 2, 0}, StoredUv(top_center.x, top_center.y));
+    if (!tip) Close(data, uvs, cap, iota_view{0u, slices} | transform([ring_top](uint32_t i) { return ring_top + i; }) | std::views::reverse | to<std::vector>(), discs(top_center, iota_view{0u, slices} | std::views::reverse), {0, height / 2, 0}, StoredUv(top_center.x, top_center.y));
+    source.Attrs.TexCoords0 = CornerUvs(std::move(uvs));
     return source;
 }
 } // namespace
@@ -448,7 +458,7 @@ BoneOctahedronData BoneOctahedron(float length) {
 
     return {
         .Mesh{std::move(positions), std::move(faces)},
-        .Attrs{.Normals = std::move(normals)},
+        .Normals = std::move(normals),
         // Four adjacency indices per edge preserve outward-facing silhouette normals.
         // clang-format off
         .AdjacencyIndices{

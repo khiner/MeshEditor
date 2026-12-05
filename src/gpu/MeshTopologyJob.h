@@ -132,6 +132,10 @@ struct MeshTopologyJob {
     // AttributeEnds contains the end of each AttributeDomain's run, which starts at the previous domain's end.
     SlotOffset Attributes DEFAULT();
     GpuArray<uint32_t, 4> AttributeEnds DEFAULT();
+    // A subdivision's carried crease sharpness attributes, and the hole attribute it marks boundary faces in, as indices of its carried attributes, or InvalidOffset.
+    uint32_t CreaseEdgeAttribute DEFAULT(InvalidOffset);
+    uint32_t CreaseVertexAttribute DEFAULT(InvalidOffset);
+    uint32_t HoleAttribute DEFAULT(InvalidOffset);
     // The output's Bool attributes of the node outputs the job writes, by output index, true at each output element of the output's set.
     // OutputDomains holds each output's AttributeDomain in four bits, or NoTopologyOutput for none.
     GpuArray<NamedAttributeRef, MaxTopologyOutputs> Outputs DEFAULT();

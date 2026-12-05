@@ -46,7 +46,7 @@ MeshSource Floor() {
     constexpr float Check = 2.f / Checks;
     constexpr std::array Colors{vec4{.1329f, .1329f, .1329f, 1.f}, vec4{.0331f, .0331f, .0331f, 1.f}};
     MeshSource floor{.FlatShaded = true};
-    auto &colors = floor.Attrs.Colors0.emplace();
+    auto &colors = floor.Attrs.Colors0.emplace().Values;
     floor.Attrs.Colors0ComponentCount = 3;
     for (uint32_t y = 0; y < Checks; ++y) {
         for (uint32_t x = 0; x < Checks; ++x) {
@@ -71,12 +71,11 @@ MaterialPreviewScene::ShapeObject LoadShape(state::Registry &b, PreviewShape sha
     MaterialPreviewScene::ShapeObject object{.Shape = shape};
     auto &primitives = file->Primitives;
     const auto subject = [&](uint32_t primitive) { return file->Materials[primitives.MaterialIndices[primitive]].Name == SubjectMaterial; };
-    auto &colors = file->Attrs.Colors0.emplace(file->Mesh.Positions.size(), vec4{1.f});
+    auto &colors = file->Attrs.Colors0.emplace(std::vector<vec4>(file->Mesh.FaceCount(), vec4{1.f}), SourceDomain::Face).Values;
     file->Attrs.Colors0ComponentCount = 3;
     for (uint32_t face = 0; face < file->Mesh.FaceCount(); ++face) {
         const auto primitive = primitives.ElementPrimitiveIndices[face];
-        if (subject(primitive)) continue;
-        for (const auto vertex : file->Mesh.Face(face)) colors[vertex] = file->Materials[primitives.MaterialIndices[primitive]].BaseColorFactor;
+        if (!subject(primitive)) colors[face] = file->Materials[primitives.MaterialIndices[primitive]].BaseColorFactor;
     }
     for (uint32_t primitive = 0; primitive < primitives.MaterialIndices.size(); ++primitive) {
         if (subject(primitive)) object.Subject.push_back(primitive);

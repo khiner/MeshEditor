@@ -61,6 +61,33 @@ enum class MeshTopologyOp : uint32_t {
     // March the surface where the source's lattice points, holding a field in Param0Attribute, cross the level in Param1 into a new mesh.
     LevelSet = 42,
 };
+// The rules of uniform subdivision surfaces, as OpenSubdiv defines them.
+enum class SubdivisionScheme : uint32_t {
+    CatmullClark,
+    Bilinear,
+};
+// How subdivision treats the vertices on a boundary.
+// None drops the faces at boundary vertices, EdgeOnly creases the boundary edges, and EdgeAndCorner also keeps each corner of one face in place.
+enum class BoundaryInterpolation : uint32_t {
+    None,
+    EdgeOnly,
+    EdgeAndCorner,
+};
+// Where corner values interpolate linearly, between the smoothing of None everywhere and the linear interpolation of All everywhere.
+// CornersOnly keeps the junctions of three or more value regions in place, CornersPlus1 also those of two regions and value boundaries, CornersPlus2 also darts, and Boundaries every value boundary.
+enum class FaceVaryingInterpolation : uint32_t {
+    None,
+    CornersOnly,
+    CornersPlus1,
+    CornersPlus2,
+    Boundaries,
+    All,
+};
+// The Catmull-Clark edge mask beside triangles: the general mask, or a mask that smooths triangles' shape.
+enum class TriangleSubdivision : uint32_t {
+    CatmullClark,
+    Smooth,
+};
 enum class BooleanOperation : uint32_t {
     Union,
     Difference,
@@ -88,8 +115,16 @@ GPU_CONSTANT uint32_t TopologyFlagDelimitMaterial = 65536u;
 GPU_CONSTANT uint32_t TopologyFlagDelimitSharp = 131072u;
 GPU_CONSTANT uint32_t TopologyFlagDelimitUV = 262144u;
 GPU_CONSTANT uint32_t TopologyFlagListCounts = 524288u; // Subdivide: the job's list holds each cut edge's cut count, then manifold's partition tables for the faces whose counts differ
-GPU_CONSTANT uint32_t TopologyFlagFacePoints = 1048576u; // Subdivide: every face splits into a quad per corner around a new face point, and the output follows Catmull-Clark's masks
+GPU_CONSTANT uint32_t TopologyFlagFacePoints = 1048576u; // Subdivide: every face splits into a quad per corner around a new face point, and the output follows Catmull-Clark's masks or the rules the flags below set
 GPU_CONSTANT uint32_t TopologyFlagBezier = 2097152u; // Subdivide: new vertices move onto manifold's cubic Bezier patches through the derived corner normals
+// Subdivide with face points: the rules of OpenSubdiv's uniform refinement beyond Catmull-Clark's with creased boundary edges and linear corner values.
+GPU_CONSTANT uint32_t TopologyFlagCreased = 4194304u; // The source holds crease sharpness attributes
+GPU_CONSTANT uint32_t TopologyFlagBilinear = 33554432u; // Every new vertex is its face's or edge's mean, and the source vertices stay in place
+GPU_CONSTANT uint32_t TopologyFlagSharpCorners = 67108864u; // A boundary vertex of one face is infinitely sharp
+GPU_CONSTANT uint32_t TopologyFlagBoundaryHoles = 134217728u; // The faces at a vertex with a boundary edge short of infinitely sharp become holes
+GPU_CONSTANT uint32_t TopologyFlagSmoothTriangles = 268435456u; // An edge beside a triangle takes the triangle-smoothing edge mask
+// The FaceVaryingInterpolation of the corner values, in the three bits from this shift.
+GPU_CONSTANT uint32_t TopologyFaceVaryingShift = 29u;
 GPU_CONSTANT uint32_t TopologyFlagListJunctions = 8388608u; // Subdivide: the job's list pairs each edge with the vertex on its interior, which enters the faces on the edge in place of a new vertex
 GPU_CONSTANT uint32_t TopologyFlagDropFlaps = 16777216u; // Merge: coincident faces winding opposite ways drop in pairs
 GPU_CONSTANT uint32_t TopologyFlagFaceSelection = 16384u; // Limited dissolve: protects vertices and edges incident to unselected faces

@@ -144,7 +144,7 @@ void CreateBoneEntities(state::Registry &r, MeshStore &meshes, state::Entity arm
     const uint32_t n = armature.Bones.size();
 
     const auto bone_data = primitive::BoneOctahedron(1.f);
-    const auto bone_store_id = meshes.AllocateVertexBuffer(bone_data.Mesh.Positions, bone_data.Attrs);
+    const auto bone_store_id = meshes.AllocateVertexBuffer(bone_data.Mesh.Positions, bone_data.Normals);
     r.emplace<VertexStoreId>(arm_obj_entity, bone_store_id);
 
     std::vector<state::Entity> bone_entities(n);

@@ -73,7 +73,7 @@ void CopyHelperGeometry(state::Registry &r, const SourceCopy &pair) {
     if (r.all_of<VertexStoreId>(pair.CopyEntity)) return;
     if (r.all_of<ArmatureObject>(pair.SourceEntity)) {
         const auto data = primitive::BoneOctahedron(1.f);
-        r.emplace<VertexStoreId>(pair.CopyEntity, meshes.AllocateVertexBuffer(data.Mesh.Positions, data.Attrs));
+        r.emplace<VertexStoreId>(pair.CopyEntity, meshes.AllocateVertexBuffer(data.Mesh.Positions, data.Normals));
     } else if (r.all_of<BoneJoint>(pair.SourceEntity)) {
         const auto data = primitive::BoneSphereDisc();
         r.emplace<VertexStoreId>(pair.CopyEntity, meshes.AllocateVertexBuffer(data.Mesh.Positions, {}));

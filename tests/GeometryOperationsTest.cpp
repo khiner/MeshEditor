@@ -250,8 +250,8 @@ std::pair<uint32_t, std::set<int32_t>> CreateAttributed(GeometryFixture &f, Mesh
         morph.PositionDeltas.push_back({.25f * float(i), .5f * float(i) + .25f, -.25f * float(i)});
         morph.NormalDeltas.push_back({3.f * float(i) - 7.f, 0.f, 0.f});
     }
-    source.Attrs.TexCoords0 = std::move(uvs);
-    source.Attrs.Colors0 = std::move(colors);
+    source.Attrs.TexCoords0 = SourceValues<vec2>{std::move(uvs)};
+    source.Attrs.Colors0 = SourceValues<vec4>{std::move(colors)};
     source.Attrs.Colors0ComponentCount = 4u;
     std::vector<uint32_t> primitives(face_count);
     std::iota(primitives.begin(), primitives.end(), 0u);
@@ -364,6 +364,7 @@ void CheckAttributed(const MeshStore &meshes, uint32_t id, const std::set<int32_
 } // namespace
 
 void RegisterManifoldOracleTests();
+void RegisterSubdivisionOracleTests();
 void RegisterGeometryOperationsTests() {
     "simplify toward a ratio keeps that fraction of the triangles"_test = [] {
         GeometryFixture f;
@@ -600,7 +601,7 @@ void RegisterGeometryOperationsTests() {
         // A shape with tangents takes one at every corner, which both forms leave at zero on the faces at the vertices they move.
         const auto with_tangents = [](MeshSource source) {
             source.Attrs.Tangents.emplace();
-            for (uint32_t v = 0u; v < source.Data.Positions.size(); ++v) source.Attrs.Tangents->push_back({float(v % 7u) - 3.f, float(v % 5u) - 2.f, 1.f, 1.f});
+            for (uint32_t v = 0u; v < source.Data.Positions.size(); ++v) source.Attrs.Tangents->Values.push_back({float(v % 7u) - 3.f, float(v % 5u) - 2.f, 1.f, 1.f});
             return source;
         };
         const std::array<std::pair<std::string_view, MeshSource>, 4> shapes{{
@@ -816,14 +817,14 @@ void RegisterGeometryOperationsTests() {
             source.Attrs.TexCoords0.emplace();
             for (auto &position : source.Data.Positions) {
                 position.z = 0.f;
-                source.Attrs.TexCoords0->push_back({.25f * position.x, .25f * position.y});
+                source.Attrs.TexCoords0->Values.push_back({.25f * position.x, .25f * position.y});
             }
-            source.Attrs.Tangents = std::vector<vec4>(source.Data.Positions.size(), vec4{1.f, 0.f, 0.f, 1.f});
+            source.Attrs.Tangents = SourceValues<vec4>{std::vector<vec4>(source.Data.Positions.size(), vec4{1.f, 0.f, 0.f, 1.f})};
             return source;
         };
         // The operator table, then a Catmull-Clark level and a curved subdivision of every face.
         std::vector<TopologyCase> cases{TopologyCases.begin(), TopologyCases.end()};
-        cases.push_back({"CatmullClark", {}, {.Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = TopologyFlagSelectAll | TopologyFlagFacePoints}});
+        cases.push_back({"CatmullClark", {}, {.Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = TopologyFlagSelectAll | TopologyFlagFacePoints | uint32_t(FaceVaryingInterpolation::All) << TopologyFaceVaryingShift}});
         cases.push_back({"CurvedSubdivide", {}, {.Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = TopologyFlagSelectAll | TopologyFlagBezier}});
         // Expects each tangent of the record to follow its face's texture direction.
         const auto expect_followed = [&](uint32_t result) {
@@ -916,10 +917,10 @@ void RegisterGeometryOperationsTests() {
         }
         "face attributes"_test = [&] {
             const auto uvs = [] {
-                MeshVertexAttributes attributes;
+                MeshAttributes attributes;
                 std::vector<vec2> texcoords;
                 for (uint32_t i = 0u; i < 28u; ++i) texcoords.push_back({float(i) / 28.f, 1.f - float(i) / 28.f});
-                attributes.TexCoords0 = std::move(texcoords);
+                attributes.TexCoords0 = SourceValues<vec2>{std::move(texcoords)};
                 return attributes;
             };
             const auto listed_id = f.Create({.Data = Patchwork(), .Attrs = uvs()}), masked_id = f.Create({.Data = Patchwork(), .Attrs = uvs()});
@@ -1060,7 +1061,7 @@ void RegisterGeometryOperationsTests() {
             source.Data.Positions = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {2, 0, 0}, {3, 0, 0}, {0, 0, 0}};
             source.Data.AddFace(std::array{0u, 1u, 2u});
             source.Data.Edges = {{5, 3}, {3, 4}};
-            auto &uvs = source.Attrs.TexCoords0.emplace();
+            auto &uvs = source.Attrs.TexCoords0.emplace().Values;
             for (uint32_t i = 0u; i < source.Data.Positions.size(); ++i) uvs.push_back({float(i), .25f});
             const auto id = f.Create(std::move(source));
             const auto mesh = f.Get(id);
@@ -1086,5 +1087,6 @@ int main(int argc, char **argv) {
     Paths::Init(MESHEDITOR_BUILD_DIR, MESHEDITOR_BUILD_DIR);
     RegisterGeometryOperationsTests();
     RegisterManifoldOracleTests();
+    RegisterSubdivisionOracleTests();
     return RunSuites();
 }

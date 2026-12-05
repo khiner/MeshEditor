@@ -144,13 +144,13 @@ MeshSource OracleMesh() {
     std::uniform_real_distribution unit{-1.f, 1.f};
     constexpr auto n = GridSize + 1u;
     MeshData data;
-    MeshVertexAttributes attributes{.Tangents = std::vector<vec4>{}, .Colors0 = std::vector<vec4>{}, .TexCoords0 = std::vector<vec2>{}, .TexCoords1 = std::vector<vec2>{}, .TexCoords2 = std::vector<vec2>{}, .TexCoords3 = std::vector<vec2>{}, .Colors0ComponentCount = 4u};
+    MeshAttributes attributes{.Tangents = SourceValues<vec4>{}, .Colors0 = SourceValues<vec4>{}, .TexCoords0 = SourceValues<vec2>{}, .TexCoords1 = SourceValues<vec2>{}, .TexCoords2 = SourceValues<vec2>{}, .TexCoords3 = SourceValues<vec2>{}, .Colors0ComponentCount = 4u};
     for (uint32_t y = 0; y < n; ++y) {
         for (uint32_t x = 0; x < n; ++x) {
             data.Positions.push_back({float(x) - float(GridSize) / 2.f + 0.3f * unit(rng), float(y) - float(GridSize) / 2.f + 0.3f * unit(rng), 2.f * unit(rng)});
-            attributes.Tangents->push_back({unit(rng), unit(rng), unit(rng), 1.f});
-            attributes.Colors0->push_back({unit(rng) + 0.5f, unit(rng) + 0.5f, unit(rng) + 0.5f, unit(rng) + 0.5f});
-            for (auto *uvs : {&attributes.TexCoords0, &attributes.TexCoords1, &attributes.TexCoords2, &attributes.TexCoords3}) (*uvs)->push_back({1.5f * unit(rng) + 0.5f, 1.5f * unit(rng) + 0.5f});
+            attributes.Tangents->Values.push_back({unit(rng), unit(rng), unit(rng), 1.f});
+            attributes.Colors0->Values.push_back({unit(rng) + 0.5f, unit(rng) + 0.5f, unit(rng) + 0.5f, unit(rng) + 0.5f});
+            for (auto *uvs : {&attributes.TexCoords0, &attributes.TexCoords1, &attributes.TexCoords2, &attributes.TexCoords3}) (*uvs)->Values.push_back({1.5f * unit(rng) + 0.5f, 1.5f * unit(rng) + 0.5f});
         }
     }
     for (uint32_t y = 0; y < GridSize; ++y) {

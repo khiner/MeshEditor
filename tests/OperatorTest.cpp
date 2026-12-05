@@ -162,8 +162,8 @@ struct OperatorRow {
 };
 MeshSource AttributedGrid() {
     MeshSource source;
-    auto &uvs = source.Attrs.TexCoords0.emplace();
-    auto &colors = source.Attrs.Colors0.emplace();
+    auto &uvs = source.Attrs.TexCoords0.emplace().Values;
+    auto &colors = source.Attrs.Colors0.emplace().Values;
     source.Attrs.Colors0ComponentCount = 4u;
     for (uint32_t z = 0u; z < 3u; ++z) {
         for (uint32_t x = 0u; x < 3u; ++x) {
@@ -293,8 +293,8 @@ MeshSource Sourced(std::vector<vec3> positions, std::vector<std::vector<uint32_t
     return source;
 }
 MeshSource Attributed(MeshSource source) {
-    auto &uvs = source.Attrs.TexCoords0.emplace();
-    auto &colors = source.Attrs.Colors0.emplace();
+    auto &uvs = source.Attrs.TexCoords0.emplace().Values;
+    auto &colors = source.Attrs.Colors0.emplace().Values;
     source.Attrs.Colors0ComponentCount = 4u;
     for (const auto p : source.Data.Positions) {
         uvs.push_back({p.x / 3.f, p.y / 3.f});
@@ -1203,8 +1203,8 @@ void Separations(GraphFixture &f, Fixture &other) {
             MeshSource source{.Weld = false};
             source.Data.Edges = c.Edges;
             for (const auto &face : c.Faces) source.Data.AddFace(face);
-            auto &uvs = source.Attrs.TexCoords0.emplace();
-            auto &colors = source.Attrs.Colors0.emplace();
+            auto &uvs = source.Attrs.TexCoords0.emplace().Values;
+            auto &colors = source.Attrs.Colors0.emplace().Values;
             source.Attrs.Colors0ComponentCount = 4u;
             for (uint32_t i = 0u; i < c.Vertices; ++i) {
                 const vec3 p{float(i), float(i % 3u == 1u), 0.f};

@@ -442,6 +442,347 @@ inline uint TopoCatmullClarkEdge(TopoContext ctx, device const MeshTopologyJob &
     }
     return pairs;
 }
+inline uint TopoFaceVarying(device const MeshTopologyJob &job) { return (job.Flags >> TopologyFaceVaryingShift) & 7u; }
+// Whether a face-point subdivision places its points by its rule set in place of Catmull-Clark's masks with creased boundary edges.
+inline bool TopoSubdivisionRules(device const MeshTopologyJob &job) {
+    return (job.Flags & (TopologyFlagCreased | TopologyFlagBilinear | TopologyFlagSharpCorners | TopologyFlagBoundaryHoles | TopologyFlagSmoothTriangles)) != 0u;
+}
+// A level lowers a finite sharpness by one, and 10 or more stays infinitely sharp.
+inline float TopoChildSharpness(float sharpness) { return sharpness >= 10.f ? 10.f : sharpness > 1.f ? sharpness - 1.f : 0.f; }
+// A crease attribute's sharpness at a source element's handle, or zero without the attribute.
+inline float TopoCreaseAt(TopoContext ctx, device const MeshTopologyJob &job, uint attribute, uint handle) {
+    return attribute == InvalidOffset ? 0.f : as_type<float>(TopoReadAttribute(ctx, TopoAttribute(ctx, job, attribute), handle).x);
+}
+// Whether halfedge h's edge borders fewer than two faces.
+inline bool TopoBoundaryEdge(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
+    const uint opposite = ctx.Src(job).Opposite(h);
+    return opposite == InvalidOffset || ctx.Src(job).HalfedgeFace(h) == InvalidOffset || ctx.Src(job).HalfedgeFace(opposite) == InvalidOffset;
+}
+// The sharpness of halfedge h's edge, infinite on a boundary.
+inline float TopoEdgeSharpness(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
+    return TopoBoundaryEdge(ctx, job, h) ? 10.f : TopoCreaseAt(ctx, job, job.CreaseEdgeAttribute, ctx.SrcEdgeDomain(job).Handle(ctx.SrcEdge(job, h)));
+}
+// The vertex's own sharpness, infinite at a boundary vertex of one face where the job sharpens corners.
+inline float TopoVertexSharpness(TopoContext ctx, device const MeshTopologyJob &job, uint v, uint faces, uint edges) {
+    if ((job.Flags & TopologyFlagSharpCorners) && faces == 1u && edges == 2u) return 10.f;
+    return TopoCreaseAt(ctx, job, job.CreaseVertexAttribute, ctx.SrcVertexDomain(job).Handle(v));
+}
+// Visits each edge at a vertex once, as a halfedge of a fan face: each fan corner's arriving halfedge, then each boundary halfedge leaving the vertex.
+template<typename Visit>
+inline void TopoVertexEdges(TopoContext ctx, device const MeshTopologyJob &job, uint2 fan, Visit visit) {
+    for (uint i = 0u; i < fan.y; ++i) {
+        const uint h = ctx.SrcFanCorner(job, fan.x + i), next = ctx.SrcNext(job, h);
+        visit(h);
+        if (TopoBoundaryEdge(ctx, job, next)) visit(next);
+    }
+}
+
+enum class TopoVertexRule : uint {
+    Smooth,
+    Dart,
+    Crease,
+    Corner,
+};
+inline TopoVertexRule TopoRuleOf(float sharpness, uint sharp_edges) {
+    if (sharpness > 0.f || sharp_edges > 2u) return TopoVertexRule::Corner;
+    return sharp_edges == 2u ? TopoVertexRule::Crease : sharp_edges == 1u ? TopoVertexRule::Dart :
+                                                                            TopoVertexRule::Smooth;
+}
+// A vertex point's blend of Catmull-Clark's smooth, crease and corner masks: the vertex's weight, the smooth mask's share of each edge's and face's weight, and each crease's two edges with the weight of each.
+// A vertex whose rule changes in the level blends its parent rule's mask with its child rule's by the fractional weight of the sharpness that decays to zero.
+struct TopoVertexMask {
+    float Vertex, Smooth, Faces;
+    uint Ends[4];
+    float EndWeight[2];
+    float FaceWeight() const { return Smooth / (Faces * Faces); }
+    float EdgeWeight(uint h) const { return FaceWeight() + (h == Ends[0] || h == Ends[1] ? EndWeight[0] : 0.f) + (h == Ends[2] || h == Ends[3] ? EndWeight[1] : 0.f); }
+};
+inline TopoVertexMask TopoVertexMaskOf(TopoContext ctx, device const MeshTopologyJob &job, uint v) {
+    const uint2 fan = ctx.SrcFan(job, v);
+    uint edges = 0u, sharp = 0u, child_sharp = 0u, transitions = 0u;
+    float transition_sum = 0.f;
+    TopoVertexMask mask{0.f, 0.f, float(fan.y), {InvalidOffset, InvalidOffset, InvalidOffset, InvalidOffset}, {0.f, 0.f}};
+    TopoVertexEdges(ctx, job, fan, [&](uint h) {
+        ++edges;
+        const float sharpness = TopoEdgeSharpness(ctx, job, h);
+        if (sharpness > 0.f && sharp < 2u) mask.Ends[sharp] = h;
+        if (TopoChildSharpness(sharpness) > 0.f && child_sharp < 2u) mask.Ends[2u + child_sharp] = h;
+        sharp += sharpness > 0.f ? 1u : 0u;
+        child_sharp += TopoChildSharpness(sharpness) > 0.f ? 1u : 0u;
+        if (sharpness > 0.f && sharpness <= 1.f) {
+            transition_sum += sharpness;
+            ++transitions;
+        }
+    });
+    const float sharpness = TopoVertexSharpness(ctx, job, v, fan.y, edges), child_sharpness = TopoChildSharpness(sharpness);
+    if (sharpness > 0.f && child_sharpness <= 0.f) {
+        transition_sum += sharpness;
+        ++transitions;
+    }
+    const TopoVertexRule parent = TopoRuleOf(sharpness, sharp), child = TopoRuleOf(child_sharpness, child_sharp);
+    const bool transition = parent != child && parent != TopoVertexRule::Smooth && parent != TopoVertexRule::Dart;
+    const float weight = !transition ? 1.f : transitions ? min(transition_sum / float(transitions), 1.f) :
+                                                           0.f;
+    const auto add = [&](TopoVertexRule rule, float w, uint crease) {
+        if (rule == TopoVertexRule::Smooth || rule == TopoVertexRule::Dart) {
+            mask.Vertex += w * (mask.Faces - 2.f) / mask.Faces;
+            mask.Smooth += w;
+        } else if (rule == TopoVertexRule::Crease) {
+            mask.Vertex += w * .75f;
+            mask.EndWeight[crease] += w * .125f;
+        } else {
+            mask.Vertex += w;
+        }
+    };
+    add(parent, weight, 0u);
+    if (weight < 1.f) add(child, 1.f - weight, 1u);
+    return mask;
+}
+// Emits the rule set's vertex mask as provenance pairs and returns their count.
+// The pairs run over each fan face's corners, its arriving edge's far vertex and the far vertex of a boundary edge leaving the vertex after it, then the vertex itself, whatever their weights.
+template<typename Emit>
+inline uint TopoSubdivisionVertex(TopoContext ctx, device const MeshTopologyJob &job, uint v, Emit emit) {
+    const uint2 fan = ctx.SrcFan(job, v);
+    if ((job.Flags & TopologyFlagBilinear) || fan.y == 0u) return 0u;
+    const TopoVertexMask mask = TopoVertexMaskOf(ctx, job, v);
+    const auto corners = ctx.SrcCorners(job);
+    uint pairs = 0u;
+    for (uint i = 0u; i < fan.y; ++i) {
+        const uint h = ctx.SrcFanCorner(job, fan.x + i), next = ctx.SrcNext(job, h);
+        const uint2 range = ctx.SrcFaceRange(job, ctx.SrcFaceOf(job, h));
+        for (uint c = range.x; c < range.y; ++c) emit(pairs++, corners[c], mask.FaceWeight() / float(range.y - range.x));
+        emit(pairs++, ctx.SrcFrom(job, h), mask.EdgeWeight(h));
+        if (TopoBoundaryEdge(ctx, job, next)) emit(pairs++, corners[next], mask.EdgeWeight(next));
+    }
+    emit(pairs++, v, mask.Vertex);
+    return pairs;
+}
+// An interior edge point's weights of each end and of each face's center: Catmull-Clark's smooth mask, or its triangle-smoothing form beside a triangle, blended toward the midpoint by the edge's sharpness up to one.
+inline float2 TopoEdgeMask(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
+    const uint2 a = ctx.SrcFaceRange(job, ctx.SrcFaceOf(job, h)), b = ctx.SrcFaceRange(job, ctx.SrcFaceOf(job, ctx.Src(job).Opposite(h)));
+    const bool triangles = (job.Flags & TopologyFlagSmoothTriangles) && (a.y - a.x == 3u || b.y - b.x == 3u);
+    const float face = triangles ? .5f * ((a.y - a.x == 3u ? .47f : .25f) + (b.y - b.x == 3u ? .47f : .25f)) : .25f;
+    const float ends = triangles ? .5f * (1.f - 2.f * face) : .25f;
+    const float crease = clamp(TopoEdgeSharpness(ctx, job, h), 0.f, 1.f);
+    return float2(crease * .5f + (1.f - crease) * ends, (1.f - crease) * face);
+}
+// Emits the rule set's mask for an interior edge's point over its ends and both faces' corners, and returns the pair count.
+template<typename Emit>
+inline uint TopoSubdivisionEdge(TopoContext ctx, device const MeshTopologyJob &job, uint h, Emit emit) {
+    if ((job.Flags & TopologyFlagBilinear) || TopoBoundaryEdge(ctx, job, h)) return 0u;
+    const float2 mask = TopoEdgeMask(ctx, job, h);
+    const auto corners = ctx.SrcCorners(job);
+    uint pairs = 0u;
+    emit(pairs++, ctx.SrcFrom(job, h), mask.x);
+    emit(pairs++, corners[h], mask.x);
+    for (uint side = 0u; side < 2u; ++side) {
+        const uint2 range = ctx.SrcFaceRange(job, ctx.SrcFaceOf(job, side ? ctx.Src(job).Opposite(h) : h));
+        for (uint c = range.x; c < range.y; ++c) emit(pairs++, corners[c], mask.y / float(range.y - range.x));
+    }
+    return pairs;
+}
+template<typename Emit>
+inline uint TopoSubdivideVertexMask(TopoContext ctx, device const MeshTopologyJob &job, uint v, Emit emit) {
+    return TopoSubdivisionRules(job) ? TopoSubdivisionVertex(ctx, job, v, emit) : TopoCatmullClarkVertex(ctx, job, v, emit);
+}
+template<typename Emit>
+inline uint TopoSubdivideEdgeMask(TopoContext ctx, device const MeshTopologyJob &job, uint h, Emit emit) {
+    return TopoSubdivisionRules(job) ? TopoSubdivisionEdge(ctx, job, h, emit) : TopoCatmullClarkEdge(ctx, job, h, emit);
+}
+// Whether a source face touches a vertex with a boundary edge short of infinitely sharp, which the base level of a subdivision without boundary interpolation makes a hole.
+inline bool TopoBoundaryHole(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
+    const uint2 range = ctx.SrcFaceRange(job, f);
+    const auto corners = ctx.SrcCorners(job);
+    for (uint c = range.x; c < range.y; ++c) {
+        bool hole = false;
+        TopoVertexEdges(ctx, job, ctx.SrcFan(job, corners[c]), [&](uint h) {
+            hole = hole || (TopoBoundaryEdge(ctx, job, h) && TopoCreaseAt(ctx, job, job.CreaseEdgeAttribute, ctx.SrcEdgeDomain(job).Handle(ctx.SrcEdge(job, h))) < 10.f);
+        });
+        if (hole) return true;
+    }
+    return false;
+}
+
+// Corner values compare equal where a source authored one value for them.
+template<typename T>
+inline bool TopoSameValue(T a, T b) { return all(a == b); }
+template<typename Read>
+inline auto TopoFaceMean(TopoContext ctx, device const MeshTopologyJob &job, uint f, Read read) {
+    const uint2 range = ctx.SrcFaceRange(job, f);
+    auto sum = read(range.x);
+    for (uint c = range.x + 1u; c < range.y; ++c) sum += read(c);
+    return sum / float(range.y - range.x);
+}
+// The value at the point of source halfedge h's edge in its face, whose previous corner is `a`.
+// An edge with the same values in both faces takes the edge mask over them, and any other edge its face's midpoint.
+template<typename Read>
+inline auto TopoFaceVaryingEdge(TopoContext ctx, device const MeshTopologyJob &job, uint a, uint h, Read read) {
+    const auto from = read(a), to = read(h);
+    if (TopoBoundaryEdge(ctx, job, h)) return .5f * (from + to);
+    // The opposite face's corner at a's vertex is the opposite halfedge, and its corner at h's vertex the one before it.
+    const uint opposite = ctx.Src(job).Opposite(h);
+    if (!TopoSameValue(read(opposite), from) || !TopoSameValue(read(ctx.SrcPrev(job, opposite)), to)) return .5f * (from + to);
+    // Both faces evaluate the mask from the edge's lesser halfedge, so their corners hold one value.
+    const uint g = min(h, opposite), other = max(h, opposite);
+    const float2 mask = TopoEdgeMask(ctx, job, g);
+    return mask.x * (read(ctx.SrcPrev(job, g)) + read(g)) + mask.y * (TopoFaceMean(ctx, job, ctx.SrcFaceOf(job, g), read) + TopoFaceMean(ctx, job, ctx.SrcFaceOf(job, other), read));
+}
+// The fan corners at a vertex that hold one value, in rotational order: their count, how many separate runs they make, their start and end, and the edges within a run.
+// An edge within a run is discontinuous where its far end's values differ, and otherwise counts as infinitely sharp, semi-sharp, or by its sharpness's decay to zero.
+struct TopoValueSpan {
+    uint Size, Runs, Start, End, Discontinuous, Infinite, SemiSharp, ChildSemiSharp, FirstDiscontinuous, Transitions;
+    float TransitionSum;
+};
+// The value of source corner c at the vertex point of its vertex under the job's face-varying rule.
+// Where every face at the vertex holds one value and every edge there is continuous, the value takes the vertex's mask.
+// Otherwise each value region keeps its value at a sharp corner, or creases along the edges bounding its region.
+template<typename Read>
+inline auto TopoFaceVaryingVertex(TopoContext ctx, device const MeshTopologyJob &job, uint c, Read read) {
+    const auto src = ctx.Src(job);
+    const auto corners = ctx.SrcCorners(job);
+    const uint v = corners[c];
+    const uint2 fan = ctx.SrcFan(job, v);
+    const uint n = fan.y, mode = TopoFaceVarying(job);
+    const auto value = read(c);
+    // The corner before another in rotational order, across the edge it arrives on, and the corner after it, across the edge it leaves on.
+    const auto previous = [&](uint corner) { return ctx.SrcPrev(job, src.Opposite(corner)); };
+    const auto following = [&](uint corner) { return src.Opposite(ctx.SrcNext(job, corner)); };
+    // The walk around the vertex starts at its boundary, or else at its first fan corner, the same for each of its corners.
+    uint first = c;
+    bool boundary = false;
+    for (uint i = 0u; i < n; ++i) {
+        if (TopoBoundaryEdge(ctx, job, first)) {
+            boundary = true;
+            break;
+        }
+        first = previous(first);
+        if (first == c) break;
+    }
+    if (!boundary) first = ctx.SrcFanCorner(job, fan.x);
+    const auto corner_at = [&](uint position) {
+        uint corner = first;
+        for (uint i = 0u; i < position; ++i) corner = following(corner);
+        return corner;
+    };
+    // An edge between consecutive fan corners is discontinuous where either end's values differ between its faces.
+    const auto discontinuous = [&](uint before, uint after) {
+        return !TopoSameValue(read(before), read(after)) || !TopoSameValue(read(ctx.SrcNext(job, before)), read(ctx.SrcPrev(job, after)));
+    };
+    const bool linear_boundaries = mode == uint(FaceVaryingInterpolation::Boundaries) || mode == uint(FaceVaryingInterpolation::All);
+    const bool corners_sharp = mode != uint(FaceVaryingInterpolation::None);
+    bool mismatch = boundary && (linear_boundaries || (n == 1u && corners_sharp && !(job.Flags & TopologyFlagSharpCorners)));
+    // The vertex's distinct values counted up to three: the corner's own, the first other one, and any third.
+    auto other = value;
+    bool has_other = false, has_third = false;
+    {
+        uint corner = first, before = boundary ? InvalidOffset : previous(first);
+        for (uint i = 0u; i < n; ++i) {
+            mismatch = mismatch || (before != InvalidOffset && discontinuous(before, corner));
+            const auto x = read(corner);
+            if (!has_other && !TopoSameValue(x, value)) {
+                other = x;
+                has_other = true;
+            }
+            has_third = has_third || (!TopoSameValue(x, value) && !TopoSameValue(x, other));
+            before = corner;
+            if (i + 1u < n) corner = following(corner);
+        }
+    }
+    const uint values = 1u + uint(has_other) + uint(has_third);
+    if (!mismatch) {
+        const TopoVertexMask mask = TopoVertexMaskOf(ctx, job, v);
+        auto result = mask.Vertex * value;
+        for (uint i = 0u; i < n; ++i) {
+            const uint h = ctx.SrcFanCorner(job, fan.x + i), next = ctx.SrcNext(job, h);
+            result += mask.FaceWeight() * TopoFaceMean(ctx, job, ctx.SrcFaceOf(job, h), read) + mask.EdgeWeight(h) * read(ctx.SrcPrev(job, h));
+            if (TopoBoundaryEdge(ctx, job, next)) result += mask.EdgeWeight(next) * read(next);
+        }
+        return result;
+    }
+    const auto span_of = [&](decltype(value) x) {
+        TopoValueSpan span{0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, InvalidOffset, 0u, 0.f};
+        uint corner = first, before = boundary ? InvalidOffset : previous(first);
+        for (uint i = 0u; i < n; ++i) {
+            const bool in = TopoSameValue(read(corner), x), before_in = before != InvalidOffset && TopoSameValue(read(before), x);
+            if (in) {
+                ++span.Size;
+                if (!before_in) {
+                    ++span.Runs;
+                    span.Start = i;
+                } else if (discontinuous(before, corner)) {
+                    ++span.Discontinuous;
+                    if (span.FirstDiscontinuous == InvalidOffset) span.FirstDiscontinuous = i;
+                } else {
+                    const float sharpness = TopoEdgeSharpness(ctx, job, corner);
+                    span.Infinite += sharpness >= 10.f ? 1u : 0u;
+                    span.SemiSharp += sharpness > 0.f && sharpness < 10.f ? 1u : 0u;
+                    span.ChildSemiSharp += TopoChildSharpness(sharpness) > 0.f && sharpness < 10.f ? 1u : 0u;
+                    if (sharpness > 0.f && sharpness <= 1.f) {
+                        span.TransitionSum += sharpness;
+                        ++span.Transitions;
+                    }
+                }
+            }
+            before = corner;
+            if (i + 1u < n) corner = following(corner);
+        }
+        if (span.Runs == 0u) {
+            // Every corner of an interior vertex holds the value, and its first discontinuous edge bounds the region.
+            span.Runs = 1u;
+            span.Start = span.FirstDiscontinuous == InvalidOffset ? 0u : span.FirstDiscontinuous;
+            span.Discontinuous -= min(span.Discontinuous, 1u);
+        }
+        span.Discontinuous += span.Runs - 1u;
+        span.End = (span.Start + span.Size - 1u) % n;
+        return span;
+    };
+    const float sharpness = TopoVertexSharpness(ctx, job, v, n, boundary ? n + 1u : n);
+    const bool dependent = mode == uint(FaceVaryingInterpolation::CornersPlus1) || mode == uint(FaceVaryingInterpolation::CornersPlus2);
+    const bool plus2 = mode == uint(FaceVaryingInterpolation::CornersPlus2);
+    bool all_sharp = linear_boundaries || sharpness >= 10.f || (dependent && values > 2u) || ((plus2 || linear_boundaries) && values == 1u && !boundary);
+    const TopoValueSpan span = span_of(value);
+    TopoValueSpan other_span = span;
+    bool dependent_sharpen = false;
+    if (!all_sharp && dependent && values == 2u && has_other) {
+        other_span = span_of(other);
+        all_sharp = span.Infinite || other_span.Infinite || span.Discontinuous || other_span.Discontinuous || (plus2 && (span.Size == 1u || other_span.Size == 1u));
+        dependent_sharpen = (span.SemiSharp > 0u) != (other_span.SemiSharp > 0u);
+    }
+    if (span.Discontinuous || all_sharp || span.Infinite || (span.Size == 1u && corners_sharp)) return value;
+    const bool semi_sharp = span.SemiSharp > 0u || (sharpness > 0.f && sharpness < 10.f);
+    // A semi-sharp value stays a corner while its vertex, or an edge within its region, stays semi-sharp in the child level.
+    // A value semi-sharp through the other value's region stays a corner while any edge at the vertex does.
+    if (semi_sharp || dependent_sharpen) {
+        bool child_edges = false;
+        TopoVertexEdges(ctx, job, fan, [&](uint h) {
+            const float s = TopoEdgeSharpness(ctx, job, h);
+            child_edges = child_edges || (TopoChildSharpness(s) > 0.f && s < 10.f);
+        });
+        if (TopoChildSharpness(sharpness) > 0.f || (child_edges && (!semi_sharp || span.ChildSemiSharp > 0u))) return value;
+    }
+    const auto fractional = [&](TopoValueSpan s) {
+        uint transitions = s.Transitions;
+        float sum = s.TransitionSum;
+        if (sharpness > 0.f && TopoChildSharpness(sharpness) <= 0.f) {
+            sum += sharpness;
+            ++transitions;
+        }
+        return transitions ? min(sum / float(transitions), 1.f) : 0.f;
+    };
+    const float corner_weight = semi_sharp ? fractional(span) : dependent_sharpen ? fractional(other_span) :
+                                                                                     0.f;
+    const auto ends = read(ctx.SrcPrev(job, corner_at(span.Start))) + read(ctx.SrcNext(job, corner_at(span.End)));
+    return ((1.f - corner_weight) * .75f + corner_weight) * value + (1.f - corner_weight) * .125f * ends;
+}
+// The value of an output corner of a face-point subdivision under the job's face-varying rule: its source face's mean at the face point, or its edge's or vertex's rule value.
+// Every corner reads its face's mean in one order, so the corners at a face point hold one value.
+template<typename Read>
+inline auto TopoFaceVaryingValue(TopoContext ctx, device const MeshTopologyJob &job, device const uint *map, Read read) {
+    if (map[0] == TopoProvenanceMap) return TopoFaceMean(ctx, job, ctx.SrcFaceOf(job, ctx.Provenance(job)[map[1]].x), read);
+    if (as_type<float>(map[4]) != 0.f) return TopoFaceVaryingEdge(ctx, job, map[0], map[1], read);
+    return TopoFaceVaryingVertex(ctx, job, map[0], read);
+}
+
 template<typename Count>
 inline uint TopoWritePairs(TopoContext ctx, device const MeshTopologyJob &job, uint first, Count count) {
     device packed_uint2 *pairs = ctx.Provenance(job);

@@ -1593,7 +1593,7 @@ void ExpectCornerNormals(GraphFixture &f, const BuiltGraph &g) {
 // Four points on a line, each with a color of its own, which a record without faces holds on its vertices.
 MeshSource ColoredPoints() {
     MeshSource points;
-    auto &colors = points.Attrs.Colors0.emplace();
+    auto &colors = points.Attrs.Colors0.emplace().Values;
     points.Attrs.Colors0ComponentCount = 4u;
     for (uint32_t i = 0u; i < 4u; ++i) {
         points.Data.Positions.emplace_back(float(i), 0.f, 0.f);
@@ -1735,7 +1735,7 @@ void ExpectHull(GraphFixture &f, const BuiltGraph &g) {
     expect(faces > 0u);
     ExpectMarked(f, g.Mesh, {faces});
 }
-const std::array<GraphData, 80> DataGraphs{{
+const std::array<GraphData, 81> DataGraphs{{
     {"ExtrudeSubdivide", {primitive::Plane{}, {{KindOf<graph::Extrude>}, {KindOf<action::mesh::Subdivide>, {Set<&action::mesh::Subdivide::Cuts>(2u)}}}, {{0, 1, 0}, {1, 2, 0}}, 2}, nullptr, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&action::mesh::Subdivide::Cuts>(f.Node(mesh, 2u), 3u)); }},
     {"ScalePositions", DoubledPositions, [](GraphFixture &f, const BuiltGraph &g) { expect(Near(f.Shaped(g.Mesh).Vertices, SourcePoints(f, g.Mesh, [](uint32_t, vec3 p) { return 2.f * p; }))); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 2u), "in2", 3.f); }, CalledInput{1u, vec3{}}},
     // The selection evaluates on vertices in place of Extrude's faces, so its program reads the positions where they are stored.
@@ -1812,6 +1812,8 @@ const std::array<GraphData, 80> DataGraphs{{
          f.Do(UpdateOf<&SubdivisionSurface::Levels>(f.Node(mesh, 1u), 2u));
          expect(Mesh{f.Store(), f.Output(mesh)}.VertexCount() == 98u);
      }},
+    // Without boundary interpolation the faces at the grid's boundary vertices drop, which leaves the four inner faces' children, and creased boundaries keep every face.
+    {"SubdivisionSurfaceHoles", {primitive::Plane{.Subdivisions = {4u, 4u}}, {{KindOf<SubdivisionSurface>, {Set<&SubdivisionSurface::Boundary>(BoundaryInterpolation::None)}}}, {{0, 1, 0}}, 1}, nullptr, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&SubdivisionSurface::Boundary>(f.Node(mesh, 1u), BoundaryInterpolation::EdgeOnly)); }, {}, 16u, 64u},
     // A cylinder seen along its axis projects to its cap polygon, and seen across it to a rectangle.
     {"ProjectCylinder", {primitive::Cylinder{.Slices = 32}, {{KindOf<Project>, {Set<&Project::Normal>(vec3{0.f, 1.f, 0.f})}}}, {{0, 1, 0}}, 1}, [](GraphFixture &f, const BuiltGraph &g) { ExpectOneFaceOfArea(f, g.Mesh, 16.0 * std::sin(std::numbers::pi / 16.0)); }, [](GraphFixture &f, state::Entity mesh) {
          f.Do(UpdateOf<&Project::Normal>(f.Node(mesh, 1u), vec3{0.f, 0.f, 1.f}));
@@ -2591,7 +2593,7 @@ std::map<uint32_t, uint32_t> Ordinals(const Mesh &mesh, AttributeDomain domain) 
 // A grid of `count` quads along each side whose vertex (x, z) holds the texture coordinates `uv(x, z)` and the position `position(x, z)`.
 MeshSource UvGrid(uint32_t count, auto &&uv, auto &&position) {
     MeshSource source;
-    auto &uvs = source.Attrs.TexCoords0.emplace();
+    auto &uvs = source.Attrs.TexCoords0.emplace().Values;
     for (uint32_t z = 0u; z <= count; ++z) {
         for (uint32_t x = 0u; x <= count; ++x) {
             uvs.push_back(uv(x, z));
@@ -2614,8 +2616,8 @@ MeshSource UvSquare(uint32_t quads) {
 // A grid whose vertices hold two texture coordinate sets and a color, which its corners store, with values whose means are exact.
 MeshSource UvColorGrid() {
     auto source = UvGrid(2u, [](uint32_t x, uint32_t z) { return vec2{float(x) / 2.f, float(z) / 2.f}; }, [](uint32_t x, uint32_t z) { return vec3{float(x) - 1.f, 0.f, float(z) - 1.f}; });
-    auto &second = source.Attrs.TexCoords1.emplace();
-    auto &colors = source.Attrs.Colors0.emplace();
+    auto &second = source.Attrs.TexCoords1.emplace().Values;
+    auto &colors = source.Attrs.Colors0.emplace().Values;
     source.Attrs.Colors0ComponentCount = 4u;
     for (uint32_t z = 0u; z < 3u; ++z) {
         for (uint32_t x = 0u; x < 3u; ++x) {

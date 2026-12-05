@@ -16,7 +16,7 @@ struct ObjPlyMaterial {
 // An OBJ or PLY file read into the arrays a mesh is created from.
 struct MeshDataWithMaterials {
     MeshData Mesh;
-    MeshVertexAttributes Attrs;
+    MeshAttributes Attrs;
     MeshPrimitives Primitives;
     std::vector<ObjPlyMaterial> Materials;
 };

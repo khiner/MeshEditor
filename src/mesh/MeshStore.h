@@ -393,8 +393,7 @@ struct MeshStore {
     void CaptureWeldWrite(uint32_t id);
 
     // CommitReserves follows every PlanCreate and PlanClone call and precedes creating or cloning.
-    // `corner_uvs0` plans texture coordinate set 0 given per corner.
-    void PlanCreate(const MeshData &, const MeshPrimitives & = {}, bool has_deform = false, uint32_t morph_target_count = 0, const MeshVertexAttributes & = {}, bool corner_uvs0 = false);
+    void PlanCreate(const MeshData &, const MeshPrimitives & = {}, bool has_deform = false, uint32_t morph_target_count = 0, const MeshAttributes & = {});
     void PlanClone(const Mesh &);
     void CommitReserves();
 
@@ -431,7 +430,7 @@ struct MeshStore {
     // The mesh's live derived triangles in ordinal order.
     ElementView<uvec3> TriangleView(uint32_t id) const;
     // Completes source metadata and attribute storage, and TakeUnshaded lists the record until its shading derives.
-    void CreateMesh(uint32_t id, const MeshData &, const MeshVertexAttributes &, const MeshPrimitives &, const CornerLayers &, bool has_authored_normals);
+    void CreateMesh(uint32_t id, const MeshData &, const MeshAttributes &, const MeshPrimitives &, const CornerLayers &, bool has_authored_normals);
     // Returns clone ids in source order, keeping source handles in fresh blocks, with render sets when `render` is true.
     // Callers submit the queued copies before reading cloned ranges.
     std::vector<uint32_t> CloneMeshes(CloneCopies &, std::span<const uint32_t> source_ids, bool render);
@@ -439,8 +438,8 @@ struct MeshStore {
     // Each copy's handles follow those of the copies before it, shifted by their live handle bounds, and its references and primitives shift with them.
     // The first part supplies the deformation channels, missing layers and attributes take defaults, and every part's GPU data is current.
     std::vector<uint32_t> Concatenate(state::Registry &, mtl::ComputeChain &, std::span<const std::vector<ConcatPart>>);
-    // Returns a vertex-only store id, which Release frees.
-    uint32_t AllocateVertexBuffer(std::span<const vec3> positions, const MeshVertexAttributes &);
+    // Returns a vertex-only store id, which Release frees, with authored normals when `normals` holds one per position.
+    uint32_t AllocateVertexBuffer(std::span<const vec3> positions, std::span<const vec3> normals);
     void SetExtrasIndices(uint32_t id, std::span<const uint32_t> faces, std::span<const uint32_t> edges);
     // A record released in the step that created it belongs to no state, so its storage returns to zero.
     void Release(uint32_t id);

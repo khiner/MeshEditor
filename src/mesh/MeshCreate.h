@@ -4,11 +4,10 @@
 #include "mesh/MeshStore.h"
 
 // `Weld` merges vertices identical in every vertex-domain channel, which a source authored per corner needs.
-// A source holds texture coordinate set 0 in `CornerTexCoords0` or in `Attrs.TexCoords0`, and wire corners take the absent value.
+// Corner and Face channels follow Data's face loop order, and their wire corners take the absent value.
 struct MeshSource {
     MeshData Data;
-    MeshVertexAttributes Attrs{};
-    std::vector<vec2> CornerTexCoords0{}; // Per face corner in Data's loop order
+    MeshAttributes Attrs{};
     MeshPrimitives Primitives{};
     std::optional<ArmatureDeformData> Deform{};
     std::optional<MorphTargetData> Morph{};

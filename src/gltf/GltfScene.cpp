@@ -157,62 +157,62 @@ std::expected<SourceImage, std::string> ReadImage(const state::Registry &r, cons
 template<typename T>
 std::expected<void, std::string> AppendVertexAttr(
     const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, std::string_view name,
-    std::optional<std::vector<T>> &attr, uint32_t base_vertex, size_t count, T fill,
+    std::optional<SourceValues<T>> &attr, uint32_t base_vertex, size_t count, T fill,
     uint32_t *flags = nullptr, uint32_t bit = 0, bool check_count = false
 ) {
     const auto it = primitive.findAttribute(name);
     if (it == primitive.attributes.end()) {
-        if (attr) attr->resize(base_vertex + count, fill);
+        if (attr) attr->Values.resize(base_vertex + count, fill);
         return {};
     }
     if (flags) *flags |= bit;
     if (!attr) {
         attr.emplace();
-        attr->resize(base_vertex, fill);
+        attr->Values.resize(base_vertex, fill);
     }
     const auto &accessor = asset.accessors[it->accessorIndex];
     if (check_count && accessor.count != count) {
         return std::unexpected{std::format("glTF primitive {} count ({}) must match POSITION count ({}).", name, accessor.count, count)};
     }
-    attr->resize(base_vertex + count, fill);
-    fastgltf::copyFromAccessor<T>(asset, accessor, &(*attr)[base_vertex]);
+    attr->Values.resize(base_vertex + count, fill);
+    fastgltf::copyFromAccessor<T>(asset, accessor, &attr->Values[base_vertex]);
     return {};
 }
 
 std::expected<void, std::string> AppendColor0(
-    const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, ::MeshVertexAttributes &attrs,
+    const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, ::MeshAttributes &attrs,
     uint32_t base_vertex, size_t count, uint32_t *flags = nullptr
 ) {
     const auto color_it = primitive.findAttribute("COLOR_0");
     if (color_it == primitive.attributes.end()) {
-        if (attrs.Colors0) attrs.Colors0->resize(base_vertex + count, vec4{1.f});
+        if (attrs.Colors0) attrs.Colors0->Values.resize(base_vertex + count, vec4{1.f});
         return {};
     }
     if (flags) *flags |= MeshAttributeBit_Color0;
     if (!attrs.Colors0) {
         attrs.Colors0.emplace();
-        attrs.Colors0->resize(base_vertex, vec4{1.f});
+        attrs.Colors0->Values.resize(base_vertex, vec4{1.f});
     }
     const auto &color_accessor = asset.accessors[color_it->accessorIndex];
     if (flags && color_accessor.count != count) {
         return std::unexpected{std::format("glTF primitive COLOR_0 count ({}) must match POSITION count ({}).", color_accessor.count, count)};
     }
-    attrs.Colors0->resize(base_vertex + count, vec4{1.f});
+    attrs.Colors0->Values.resize(base_vertex + count, vec4{1.f});
     if (color_accessor.type == fastgltf::AccessorType::Vec3) {
         if (attrs.Colors0ComponentCount == 0) attrs.Colors0ComponentCount = 3;
         std::vector<vec3> colors(count);
         fastgltf::copyFromAccessor<vec3>(asset, color_accessor, colors.data());
-        for (uint32_t i = 0; i < count; ++i) (*attrs.Colors0)[base_vertex + i] = vec4{colors[i], 1.f};
+        for (uint32_t i = 0; i < count; ++i) attrs.Colors0->Values[base_vertex + i] = vec4{colors[i], 1.f};
     } else if (color_accessor.type == fastgltf::AccessorType::Vec4) {
         attrs.Colors0ComponentCount = 4;
-        fastgltf::copyFromAccessor<vec4>(asset, color_accessor, &(*attrs.Colors0)[base_vertex]);
+        fastgltf::copyFromAccessor<vec4>(asset, color_accessor, &attrs.Colors0->Values[base_vertex]);
     } else if (flags) {
         return std::unexpected{std::format("glTF primitive COLOR_0 accessor type must be VEC3 or VEC4, got type {}.", int(color_accessor.type))};
     }
     return {};
 }
 
-std::expected<void, std::string> AppendCustomAttributes(const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, ::MeshVertexAttributes &attrs, uint32_t base_vertex, size_t count) {
+std::expected<void, std::string> AppendCustomAttributes(const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, ::MeshAttributes &attrs, uint32_t base_vertex, size_t count) {
     for (const auto &attribute : primitive.attributes) {
         const std::string_view name{attribute.name};
         if (!name.starts_with('_')) continue;
@@ -268,7 +268,7 @@ std::vector<uint32_t> ReadIndices(const fastgltf::Asset &asset, const fastgltf::
     return indices;
 }
 
-std::expected<void, std::string> AppendNonTrianglePrimitive(const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, ::MeshData &target, ::MeshVertexAttributes &attrs) {
+std::expected<void, std::string> AppendNonTrianglePrimitive(const fastgltf::Asset &asset, const fastgltf::Primitive &primitive, ::MeshData &target, ::MeshAttributes &attrs) {
     const auto position_it = primitive.findAttribute("POSITION");
     if (position_it == primitive.attributes.end()) return {};
 
@@ -315,7 +315,7 @@ std::expected<void, std::string> AppendPrimitive(
     const fastgltf::Asset &asset,
     const fastgltf::Primitive &primitive,
     ::MeshData &mesh,
-    ::MeshVertexAttributes &attrs,
+    ::MeshAttributes &attrs,
     std::optional<ArmatureDeformData> &deform,
     std::optional<MorphTargetData> &morph,
     uint32_t total_vertex_count,
@@ -640,7 +640,7 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
     }
 
     ::MeshData triangles, lines, points;
-    ::MeshVertexAttributes triangle_attrs, line_attrs, point_attrs;
+    ::MeshAttributes triangle_attrs, line_attrs, point_attrs;
     std::optional<ArmatureDeformData> deform;
     std::optional<MorphTargetData> morph;
     std::vector<uint32_t> face_primitives, line_primitives, point_primitives;
@@ -673,7 +673,7 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
         std::copy_n(source_mesh.weights.begin(), std::min(source_mesh.weights.size(), size_t(morph->TargetCount)), morph->DefaultWeights.begin());
     }
 
-    const auto make_source = [&](::MeshData &data, ::MeshVertexAttributes &attrs, std::vector<uint32_t> &element_primitives) {
+    const auto make_source = [&](::MeshData &data, ::MeshAttributes &attrs, std::vector<uint32_t> &element_primitives) {
         return MeshSource{.Data = std::move(data), .Attrs = std::move(attrs), .Primitives = {std::move(element_primitives), materials, layout.AttributeFlags}};
     };
     SourceMesh out;

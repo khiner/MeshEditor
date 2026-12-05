@@ -1,5 +1,6 @@
 #pragma once
 #include "mesh/MeshTopology.h"
+#include "mesh/Subdivision.h"
 
 #include <functional>
 
@@ -27,6 +28,16 @@ void RecordGridFillTask(state::Registry &, mtl::ComputeChain &, const Mesh &, co
 std::optional<MeshTopologyTask> SubdivideLengthTask(state::Registry &, const Mesh &, const GeometrySelection &, float length);
 // Refine the closed mesh onto manifold's smooth patches through its derived corner normals, with `cuts` new vertices per edge.
 std::vector<MeshTopologyTask> SmoothSurfaceTasks(const Mesh &, uint32_t cuts);
+// The levels of a uniform subdivision under the rules, each a stage reading the level before it.
+// AddsHoles holds whether the plan added the record's hole attribute, for boundary faces the rules drop.
+struct SubdivisionPlan {
+    std::vector<MeshTopologyTask> Levels;
+    bool AddsHoles;
+};
+SubdivisionPlan PlanSubdivision(MeshStore &, uint32_t id, uint32_t levels, const SubdivisionRules &);
+// The deletion of the faces the record's hole attribute marks once the plan's levels completed, or none without such faces.
+// Releases the attribute the plan added.
+std::optional<MeshTopologyTask> HoleTask(MeshStore &, uint32_t id, const SubdivisionPlan &);
 // The hull of the selected vertices in place of the selection, or none when fewer than four are selected or they are degenerate.
 std::vector<MeshTopologyTask> ConvexHullTasks(state::Registry &, const Mesh &, const GeometrySelection &);
 // Records the hull request in the record's lane of the chain, which joins the other pending lanes' requests in one quickhull once the chain submits, and calls `then` with the tasks.
