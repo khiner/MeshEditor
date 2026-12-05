@@ -38,6 +38,9 @@ std::span<const std::byte> ComponentPool::Encode(const store::Blob &value) {
         return Serialize(Encoding, Encoding.PageValue(value, slot), Scratch);
     });
 }
+bool ComponentPool::Decodes(uint64_t, std::span<const std::byte> bytes) const {
+    return store::ForEachRecord(bytes, [&](uint32_t, std::span<const std::byte> value) { return Encoding.Decodes(value); });
+}
 
 void ComponentPool::Capture(std::span<const state::PageMask> pages) {
     assert(!Trie.ExternalWritesForbidden && "component write during track restoration");

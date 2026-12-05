@@ -2,7 +2,7 @@
 
 // The variant over every domain's actions.
 // A file that emits or posts actions includes the domain headers of those actions and action/Emit.h.
-// CMake defines MESHEDITOR_FULL_ACTION for project/Recording.cpp, which receives, applies, records and encodes any action, for project/HistoryUi.cpp, which edits any recorded action, and for the tests.
+// CMake defines MESHEDITOR_FULL_ACTION for project/ProjectActions.cpp, which receives, applies, records and encodes any action, for project/HistoryUi.cpp, which edits any recorded action, and for the tests.
 #ifndef MESHEDITOR_FULL_ACTION
 #error "Include the action's domain header, not action/Action.h. See the comment above this check."
 #endif

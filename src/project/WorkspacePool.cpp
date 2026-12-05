@@ -20,6 +20,9 @@ std::span<const std::byte> WorkspacePool::Encode(const store::Blob &blob) {
     Entries[reinterpret_cast<const snapshot::WorkspacePageHeader *>(blob.Data)->Type].EncodeWorkspacePage(blob, Scratch);
     return Scratch;
 }
+bool WorkspacePool::Decodes(uint64_t slot, std::span<const std::byte> bytes) const {
+    return Entries[Types[slot % Types.size()]].DecodesWorkspacePage(bytes);
+}
 store::Blob WorkspacePool::Copy(uint64_t slot) {
     return Entries[Types[slot % Types.size()]].CopyWorkspacePage(R, uint32_t(slot / Types.size()));
 }

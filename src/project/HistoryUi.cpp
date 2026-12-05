@@ -4,7 +4,7 @@
 #include "graph/Graph.h"
 #include "graph/NodeEditor.h"
 #include "materialx/Library.h"
-#include "project/Recording.h"
+#include "project/ProjectActions.h"
 #include "render/MaterialComponents.h"
 #include "ui/CtrlShortcut.h"
 #include "ui/FieldEdit.h"

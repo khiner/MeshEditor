@@ -1,11 +1,11 @@
 #include "WorkspaceState.h"
 
 #include "File.h"
+#include "StoredInput.h"
 #include "snapshot/Workspace.h"
 
 #include <imgui_internal.h>
 #include <ranges>
-#include <zpp_bits.h>
 
 namespace workspace {
 namespace {
@@ -133,7 +133,7 @@ std::vector<std::byte> Serialize(const State &state) {
 }
 
 std::optional<State> Deserialize(std::span<const std::byte> bytes) {
-    zpp::bits::in archive{bytes};
+    auto archive = StoredInput(bytes);
     State state;
     if (zpp::bits::failure(archive(state.Components, state.Panels, state.NodesCanvas, state.ImGuiIni, state.Tabs, state.PanelStates))) return std::nullopt;
     return state;

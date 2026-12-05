@@ -6,7 +6,7 @@
 #include "graph/Graph.h"
 #include "materialx/Library.h"
 #include "mesh/MeshStore.h"
-#include "project/Recording.h"
+#include "project/ProjectActions.h"
 #include "scene/Entity.h"
 
 using boost::ut::expect;

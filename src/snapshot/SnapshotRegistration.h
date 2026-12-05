@@ -1,5 +1,6 @@
 #pragma once
 #include "PathSerialize.h"
+#include "StoredInput.h"
 #include "TypeList.h"
 #include "numeric/Serialize.h"
 #include "snapshot/NativeSize.h"
@@ -90,7 +91,7 @@ template<typename C> bool Decode(std::span<const std::byte> bytes, C &value) {
         std::memcpy(&value, bytes.data(), sizeof(C));
         return true;
     } else {
-        zpp::bits::in in{bytes};
+        auto in = StoredInput(bytes);
         return zpp::bits::success(in(value)) && in.position() == bytes.size();
     }
 }
@@ -199,6 +200,10 @@ void Add(Tables &tables) {
         entry.Name = state::TypeName<C>();
         entry.Key = state::Key<C>();
         entry.Equal = MakeComparator<C, Recorded>();
+        entry.Decodes = [](std::span<const std::byte> bytes) {
+            C value{};
+            return Decode(bytes, value);
+        };
         if constexpr (ComponentRole == Role::Persistent) {
             entry.Rebind = [](state::Registry &r, state::Entity previous, state::Entity current) {
                 auto value = CopyNative(r.get<C>(previous));
@@ -273,6 +278,11 @@ void Add(Tables &tables) {
                     if (r.all_of<C>(e)) r.replace_if_changed(e, value);
                     else retained.insert_or_assign(e, std::move(value));
                 }
+            };
+            entry.DecodesWorkspacePage = [](std::span<const std::byte> bytes) {
+                std::vector<std::pair<state::Entity, C>> values;
+                auto in = StoredInput(bytes);
+                return zpp::bits::success(in(values)) && in.position() == bytes.size();
             };
             entry.ClearRetained = [](state::Registry &r) {
                 auto &values = Retained<C>(r);

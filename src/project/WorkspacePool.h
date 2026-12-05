@@ -16,6 +16,7 @@ struct WorkspacePool {
     uint64_t Length() const { return Extent; }
     std::span<const std::byte> Read(uint64_t);
     std::span<const std::byte> Encode(const store::Blob &);
+    bool Decodes(uint64_t slot, std::span<const std::byte>) const;
     bool Present(uint64_t slot) { return !Read(slot).empty(); }
     bool Restore(const store::Version &);
     void Load(uint64_t, std::span<const std::pair<uint64_t, store::Hash128>>, const std::unordered_map<store::Hash128, std::vector<std::byte>, store::Hash128Hasher> &);

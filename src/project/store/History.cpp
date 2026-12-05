@@ -655,7 +655,8 @@ bool DiffManifest(History &history, std::ifstream &nodes, size_t track, Hash128 
 // Validate hashes and content before mutating a document or workspace track.
 bool PrepareTrackLoad(StateReader &reader, size_t track, Stamp target, Hash128 root, std::vector<std::pair<uint64_t, Hash128>> &changes, std::unordered_map<Hash128, std::vector<std::byte>, Hash128Hasher> &leaves) {
     auto &history = reader.Hist;
-    auto &trie = TrieOf(history, TrackAt(history, track));
+    const auto &tracked = TrackAt(history, track);
+    auto &trie = TrieOf(history, tracked);
     auto state = CurrentStamp(history, track).H;
     const bool valid = reader.Open() && DiffManifest(history, reader.Nodes, track, root, trie.SlotsFor(target.Length), [&](uint64_t slot, Hash128 before, Hash128 after) {
                            if (before != Hash128{}) {
@@ -668,9 +669,10 @@ bool PrepareTrackLoad(StateReader &reader, size_t track, Stamp target, Hash128 r
                                state.A += term.L0;
                                state.B += term.L1;
                                const auto it = history.LeafLog.Idx.find(after);
-                               if (it == history.LeafLog.Idx.end() || (trie.PageBytes && it->second.Size != trie.PageBytes)) return false;
+                               if (it == history.LeafLog.Idx.end()) return false;
                                const auto [leaf, inserted] = leaves.try_emplace(after);
                                if (inserted && !ReadExtent(reader.Leaves, it->second, after, leaf->second)) return false;
+                               if (!With(history, tracked, [&](const auto &owner) { return owner.Decodes(slot, leaf->second); })) return false;
                            }
                            changes.emplace_back(slot, after);
                            return true;
@@ -691,11 +693,9 @@ std::expected<void, std::string> ApplyLoad(History &history, uint32_t node, cons
     const auto &n = history.Nodes[node];
     const auto restored = RunPipeline(history, [&](size_t i) { LoadTrack(history, i, n.Stamps[i].Length, plan); });
     if (!restored) return restored;
+    // Values that decode to other encodings load a state other than the recorded one.
     for (size_t i = 0; i < history.Tracks.size(); ++i) {
-        if (CurrentStamp(history, i) == n.Stamps[i]) continue;
-        AddIntegrityError(history, history.Tracks[i].Name + ": cold load verification failed");
-        std::println(stderr, "[history] {}: cold load verification failed", history.Tracks[i].Name);
-        assert(false && "cold load verification failed: loaded state does not hash to the recorded stamp");
+        if (CurrentStamp(history, i) != n.Stamps[i]) return std::unexpected{history.Tracks[i].Name + ": cold load verification failed"};
     }
     return {};
 }
@@ -1387,6 +1387,13 @@ bool History::Open(const std::filesystem::path &dir, const HistoryPosition *posi
     uint64_t tree_size{};
     if (pages ? !ReadProject(candidate, dir, tree_size) : !ReadActions(candidate, dir)) {
         return CheckIO(*this, "cannot open project: invalid format or missing or corrupt records");
+    }
+    if (Callbacks.Editable) {
+        for (auto &node : candidate.Nodes) {
+            const auto editable = Callbacks.Editable(candidate.ActionsOf(node));
+            if (!editable) return CheckIO(*this, "cannot open project: " + editable.error());
+            node.Editable = *editable;
+        }
     }
     if (!pages && candidate.Workspace) {
         if (!ScanContentLog(candidate, candidate.LeafLog) || !ScanContentLog(candidate, candidate.NodeLog)) return false;

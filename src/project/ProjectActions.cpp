@@ -1,7 +1,8 @@
-#include "project/Recording.h"
+#include "project/ProjectActions.h"
 
 #include "Compress.h"
 #include "PathSerialize.h"
+#include "StoredInput.h"
 #include "action/Dispatch.h"
 #include "action/Errors.h"
 #include "animation/Keying.h"
@@ -51,7 +52,7 @@ void Cancel() { CancelRequested = true; }
 } // namespace action
 
 namespace project {
-struct Recording {
+struct OpenStep {
     std::vector<action::Action> Actions; // The actions the open gesture has recorded
     std::optional<EditDraft> Draft;
 };
@@ -98,9 +99,9 @@ std::vector<std::byte> Encode(std::vector<action::Action> &recorded_actions) {
     if (!recorded_actions.empty()) zpp::bits::out{bytes}(recorded_actions).or_throw();
     return bytes;
 }
-std::vector<action::Action> Decode(std::span<const std::byte> bytes) {
+std::expected<std::vector<action::Action>, std::string> Decode(std::span<const std::byte> bytes) {
     std::vector<action::Action> recorded_actions;
-    if (!bytes.empty()) zpp::bits::in{bytes}(recorded_actions).or_throw();
+    if (!bytes.empty() && zpp::bits::failure(StoredInput(bytes)(recorded_actions))) return std::unexpected{"recorded actions do not decode"};
     return recorded_actions;
 }
 bool Editable(std::span<const action::Action> recorded_actions) {
@@ -119,7 +120,7 @@ std::expected<std::vector<std::string>, std::string> ReferencedAssets(const stor
     const Assets assets{.Directory = history.Dir};
     std::set<std::string> found;
     for (const auto node : nodes) {
-        for (auto &recorded : Decode(history.ActionsOf(history.Nodes[node]))) {
+        for (auto &recorded : Decode(history.ActionsOf(history.Nodes[node])).value()) {
             const auto *path = SourcePath(recorded);
             if (!path || !path->native().starts_with("asset:/")) continue;
             const auto relative = fs::path{path->native().substr(7)}.lexically_normal();
@@ -397,13 +398,17 @@ bool Project::Save() {
     Commit("Playback position");
     return History.Save();
 }
-std::unique_ptr<Recording, void (*)(Recording *)> NewRecording() {
-    return {new Recording, [](Recording *recording) { delete recording; }};
+std::unique_ptr<OpenStep, void (*)(OpenStep *)> NewOpenStep() {
+    return {new OpenStep, [](OpenStep *step) { delete step; }};
 }
 std::expected<void, std::string> RunEncoded(Project &session, store::History &source, std::span<const std::byte> actions, std::span<const uint32_t> workspaces) {
-    return RunRecorded(session, source, Decode(actions), workspaces);
+    const auto decoded = Decode(actions);
+    if (!decoded) return std::unexpected{decoded.error()};
+    return RunRecorded(session, source, *decoded, workspaces);
 }
-bool EditableEncoded(std::span<const std::byte> actions) { return Editable(Decode(actions)); }
+std::expected<bool, std::string> EditableEncoded(std::span<const std::byte> actions) {
+    return Decode(actions).transform([](const auto &decoded) { return Editable(decoded); });
+}
 void DiscardPostedSteps() { Steps.clear(); }
 
 std::optional<uint32_t> Do(Project &session, action::Action a, std::string label) {
@@ -411,7 +416,7 @@ std::optional<uint32_t> Do(Project &session, action::Action a, std::string label
     return Step(session, std::span{&a, 1}, EventPass::Frame, std::move(label), true);
 }
 EditDraft &DraftOf(Project &session, uint32_t node) {
-    if (!session.Recorded->Draft || session.Recorded->Draft->Node != node || session.Recorded->Draft->Revision != session.History.Revision) session.Recorded->Draft = EditDraft{node, session.History.Revision, Decode(session.History.ActionsOf(session.History.Nodes[node]))};
+    if (!session.Recorded->Draft || session.Recorded->Draft->Node != node || session.Recorded->Draft->Revision != session.History.Revision) session.Recorded->Draft = EditDraft{node, session.History.Revision, Decode(session.History.ActionsOf(session.History.Nodes[node])).value()};
     return *session.Recorded->Draft;
 }
 void Project::ApplySteps() {
@@ -474,7 +479,7 @@ void Project::FinishGesture(EventPass pass, bool keep_selection) {
         StageFirst.reset();
         // A gesture whose steps replaced earlier steps, and whose cooks since then depended on the cooks before them, commits what its recorded actions reach from its base, as a replay does.
         if (Replaced && CooksDependOnEarlierCooks(R) && History.Restore(*GestureBase)) {
-            const auto actions = Decode(Encode(Recorded->Actions));
+            const auto actions = Decode(Encode(Recorded->Actions)).value();
             (void)RunRecorded(*this, History, std::span{actions}.subspan(GestureStart), std::span{RecordedWorkspaces}.subspan(GestureStart));
         }
         EndGesture(pass);
@@ -500,7 +505,7 @@ void Project::RestageDraft() {
     }
     ResizeRecorded(GestureStart);
     // The run takes a copy so the draft keeps its values for the next change.
-    auto recorded_actions = Decode(Encode(Recorded->Draft->RecordedActions));
+    auto recorded_actions = Decode(Encode(Recorded->Draft->RecordedActions)).value();
     const auto workspaces = History.WorkspacesOf(History.Nodes[Recorded->Draft->Node]);
     if (!RunRecorded(*this, History, recorded_actions, workspaces)) {
         CancelGesture();

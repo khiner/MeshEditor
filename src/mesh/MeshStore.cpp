@@ -578,17 +578,15 @@ std::vector<std::byte> PinnedSlot(auto &owner, const store::Version &v, uint64_t
     const auto bytes = owner.Read(slot);
     return {bytes.begin(), bytes.end()};
 }
+// The record at the index of a stored page, or none when the page does not hold it or does not decode.
 template<typename T> std::optional<T> PageRecord(std::span<const std::byte> page, uint32_t index) {
-    if (page.empty()) return std::nullopt;
-    const auto mask = store::RecordMask(page);
-    if (!(mask >> index & 1u)) return std::nullopt;
-    for (auto bits = mask;; bits &= bits - 1u) {
-        const auto value = store::TakeRecord(page);
-        if (uint32_t(std::countr_zero(bits)) != index) continue;
-        T record{};
-        zpp::bits::in{value}(record).or_throw();
-        return record;
-    }
+    std::optional<T> record;
+    const bool decodes = store::ForEachRecord(page, [&](uint32_t slot, std::span<const std::byte> value) {
+        if (slot != index) return true;
+        auto in = StoredInput(value);
+        return zpp::bits::success(in(record.emplace())) && in.position() == value.size();
+    });
+    return decodes ? record : std::nullopt;
 }
 } // namespace
 

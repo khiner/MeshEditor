@@ -227,7 +227,7 @@ mesheditor_library(MeshEditorAssets
 
 mesheditor_library(MeshEditorEditor
     src/project/Project.cpp
-    src/project/Recording.cpp
+    src/project/ProjectActions.cpp
     src/ProcessEvents.cpp
     src/action/Animation.cpp
     src/action/Audio.cpp
@@ -331,7 +331,7 @@ target_link_libraries(MeshEditorPlatform PUBLIC MeshEditorMetal PRIVATE "-framew
 target_link_libraries(MeshEditorUi PUBLIC MeshEditorEditor MeshEditorPlatform mesheditor_implot PRIVATE lunasvg)
 target_include_directories(MeshEditorUi SYSTEM PUBLIC lib/imspinner)
 # Only these sources include action/Action.h, the variant over every domain's actions.
-set_source_files_properties(src/project/Recording.cpp src/project/HistoryUi.cpp PROPERTIES COMPILE_DEFINITIONS MESHEDITOR_FULL_ACTION)
+set_source_files_properties(src/project/ProjectActions.cpp src/project/HistoryUi.cpp PROPERTIES COMPILE_DEFINITIONS MESHEDITOR_FULL_ACTION)
 set_source_files_properties(src/FileDialog.mm src/MacPlatform.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 set_property(SOURCE src/project/Sessions.cpp APPEND PROPERTY COMPILE_DEFINITIONS RESTORE_SESSION_RETAIN=${RESTORE_SESSION_RETAIN})
 

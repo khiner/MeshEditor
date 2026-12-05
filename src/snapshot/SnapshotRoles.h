@@ -36,6 +36,7 @@ struct SnapshotEntry {
     void (*Serialize)(const void *component, std::vector<std::byte> &out);
     void (*Emplace)(state::Registry &, state::Entity, std::span<const std::byte>);
     uint32_t Size{}; // Bytes only.
+    bool (*Decodes)(std::span<const std::byte>){}; // Whether the bytes decode as a value.
     std::string_view Name{};
     Role Kind{Role::Derived}; // Unclassified entries read as Derived.
     state::TypeKey Key{};
@@ -49,6 +50,7 @@ struct SnapshotEntry {
     void (*EncodeWorkspacePage)(const store::Blob &, std::vector<std::byte> &){};
     void (*ReadWorkspacePage)(const state::Registry &, uint32_t, std::vector<std::byte> &){};
     void (*ApplyWorkspacePage)(state::Registry &, uint32_t, store::Blob &){};
+    bool (*DecodesWorkspacePage)(std::span<const std::byte>){};
     // Workspace only.
     void (*ClearRetained)(state::Registry &){};
     void (*Connect)(state::Registry &){}; // Retains each dying value under its identity.

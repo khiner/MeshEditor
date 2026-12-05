@@ -26,6 +26,7 @@ struct Pages {
     bool Present(uint64_t page) const { return (page + 1) * PageBytes <= Storage.size(); }
     std::span<const std::byte> Read(uint64_t page) const { return Storage.subspan(page * PageBytes, PageBytes); }
     std::span<const std::byte> Encode(const Blob &value) const { return value.View(); }
+    bool Decodes(uint64_t, std::span<const std::byte> bytes) const { return bytes.size() == PageBytes; }
 
     // Grow storage to cover at least bytes.
     void Grow(uint64_t bytes) {

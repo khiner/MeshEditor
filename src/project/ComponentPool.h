@@ -21,6 +21,7 @@ struct ComponentPool {
     // The returned span remains valid until the next Read.
     std::span<const std::byte> Read(uint64_t page);
     std::span<const std::byte> Encode(const store::Blob &);
+    bool Decodes(uint64_t page, std::span<const std::byte>) const;
 
     // Capture affected native pages before external writes.
     void Capture(std::span<const state::PageMask>);

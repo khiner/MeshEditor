@@ -96,6 +96,7 @@ private:
     void ResizeRecords(uint64_t count) { Nodes.resize(count ? count - 1 : 0); }
     void EncodeRecord(uint64_t index, std::vector<std::byte> &out) const;
     void DecodeRecord(uint64_t index, std::span<const std::byte> bytes);
+    static bool DecodesRecord(uint64_t index, std::span<const std::byte> bytes);
     void ResetRecord(uint64_t index) {
         if (index == 0) S = {};
         else Nodes[index - 1] = {};

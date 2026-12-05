@@ -1,8 +1,7 @@
 #include "snapshot/Workspace.h"
+#include "StoredInput.h"
 #include "snapshot/SnapshotRoles.h"
 #include "state/Registry.h"
-
-#include <zpp_bits.h>
 
 namespace snapshot {
 namespace {
@@ -45,7 +44,7 @@ std::vector<std::byte> SerializeWorkspace(const state::Registry &r) {
 
 void ApplyWorkspace(state::Registry &r, std::span<const std::byte> bytes) {
     std::vector<Section> sections;
-    zpp::bits::in in{bytes};
+    auto in = StoredInput(bytes);
     if (zpp::bits::failure(in(sections)) || in.position() != bytes.size()) return;
     const auto &entries = SnapshotTable();
     const auto &types = TypesOf(Role::Workspace);

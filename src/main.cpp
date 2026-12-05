@@ -359,7 +359,11 @@ void FailOpen(state::Registry &r, const fs::path &path) {
 bool OpenProjectFile(state::Registry &r, const fs::path &path) {
     std::error_code ec;
     const bool directory = fs::is_directory(path, ec);
-    if (directory && HeadlessDirectory.empty()) return OpenProjectDir(r, path / "working", path / "Saved.project");
+    if (directory && HeadlessDirectory.empty()) {
+        if (OpenProjectDir(r, path / "working", path / "Saved.project")) return true;
+        FailOpen(r, path);
+        return false;
+    }
     const auto working = NewWorkingDirectory();
     if (working.empty()) return false;
     bool copied;

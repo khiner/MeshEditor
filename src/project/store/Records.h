@@ -1,5 +1,6 @@
 #pragma once
 
+#include "StoredInput.h"
 #include "project/store/LiveTrie.h"
 #include "project/store/RecordPage.h"
 
@@ -16,6 +17,8 @@ struct Records {
         // Replace out's contents; the scratch storage is reused between records.
         void (*Encode)(const void *, uint64_t index, std::vector<std::byte> &out);
         void (*Decode)(void *, uint64_t index, std::span<const std::byte>);
+        // Whether the bytes decode as the record at the index.
+        bool (*Decodes)(uint64_t index, std::span<const std::byte>);
         void (*Reset)(void *, uint64_t index);
     };
     template<typename T> static constexpr Codec VectorCodec{
@@ -27,6 +30,11 @@ struct Records {
             out.resize(archive.position());
         },
         [](void *v, uint64_t i, std::span<const std::byte> bytes) { zpp::bits::in{bytes}((*static_cast<std::vector<T> *>(v))[i]).or_throw(); },
+        [](uint64_t, std::span<const std::byte> bytes) {
+            T value{};
+            auto in = StoredInput(bytes);
+            return zpp::bits::success(in(value)) && in.position() == bytes.size();
+        },
         [](void *v, uint64_t i) { (*static_cast<std::vector<T> *>(v))[i] = {}; },
     };
 
@@ -42,6 +50,8 @@ struct Records {
     // The span remains valid until the next Read.
     std::span<const std::byte> Read(uint64_t page);
     std::span<const std::byte> Encode(const Blob &value) const { return value.View(); }
+    // Whether the bytes decode as the page, whose values are contiguous from its first slot.
+    bool Decodes(uint64_t page, std::span<const std::byte>) const;
 
     // Capture [first, first + count) before mutation.
     void Write(uint64_t first, uint64_t count);

@@ -118,6 +118,7 @@ RangeAllocator::TrackedRecords TrackRecords(RangeAllocator &allocator, store::Hi
         [](void *v, uint64_t n) { static_cast<RangeAllocator *>(v)->ResizeRecords(n); },
         [](const void *v, uint64_t i, std::vector<std::byte> &out) { static_cast<const RangeAllocator *>(v)->EncodeRecord(i, out); },
         [](void *v, uint64_t i, std::span<const std::byte> bytes) { static_cast<RangeAllocator *>(v)->DecodeRecord(i, bytes); },
+        &RangeAllocator::DecodesRecord,
         [](void *v, uint64_t i) { static_cast<RangeAllocator *>(v)->ResetRecord(i); },
     };
     constexpr uint32_t history_levels{7};
@@ -209,4 +210,10 @@ void RangeAllocator::EncodeRecord(uint64_t index, std::vector<std::byte> &out) c
 void RangeAllocator::DecodeRecord(uint64_t index, std::span<const std::byte> bytes) {
     if (index == 0) zpp::bits::in{bytes}(S).or_throw();
     else zpp::bits::in{bytes}(Nodes[index - 1]).or_throw();
+}
+bool RangeAllocator::DecodesRecord(uint64_t index, std::span<const std::byte> bytes) {
+    auto in = StoredInput(bytes);
+    State state;
+    Node node;
+    return zpp::bits::success(index == 0 ? in(state) : in(node)) && in.position() == bytes.size();
 }

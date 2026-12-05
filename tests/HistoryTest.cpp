@@ -1204,6 +1204,47 @@ void TestDocumentSwitch(HistoryFixture &f, HistoryFixture &other) {
     expect(!f.R.all_of<ViewCameraState>(viewport));
     expect(snapshot::SerializeWorkspace(f.R) == other_workspace);
     f.Audit();
+
+    // A project with four bytes overwritten at any of several offsets of any stored file fails to open with a message and leaves the open document in place, or opens a history that passes the audit.
+    // The forms are a saved project, an exported actions log and a log whose actions do not decode.
+    const TestDir saved{"/tmp/mesheditor-scratch/history-switch-saved"}, exported{"/tmp/mesheditor-scratch/history-switch-exported"}, undecodable_source{"/tmp/mesheditor-scratch/history-switch-undecodable-source"}, undecodable{"/tmp/mesheditor-scratch/history-switch-undecodable"}, damaged{"/tmp/mesheditor-scratch/history-switch-damaged"};
+    other.AddCube();
+    expect(other.P->SaveArchive(archives.Path / "Cube.actions", project::ArchiveForm::Actions, other_workspace));
+    expect(Decompress(archives.Path / "Cube.actions", exported.Path));
+    expect(other.P->SaveAs(saved.Path, other_workspace));
+    expect(other.P->History.Begin(undecodable_source.Path, std::vector<std::byte>(8, std::byte{0xff})));
+    std::filesystem::create_directories(undecodable.Path);
+    std::filesystem::create_directories(damaged.Path);
+    expect(other.P->History.WriteActions(undecodable.Path / store::History::ActionsLogName).has_value());
+    auto &messages = f.R.Resources.get<action::Errors>().Messages;
+    constexpr uint64_t Offsets{8};
+    uint32_t copies{};
+    // Each form's root, and its project directory and saved file relative to it.
+    using Form = std::tuple<std::filesystem::path, std::filesystem::path, std::filesystem::path>;
+    for (const auto &[root, working, saved_file] : std::array<Form, 3>{{{saved.Path, "working", "Saved.project"}, {exported.Path, {}, {}}, {undecodable.Path, {}, {}}}}) {
+        for (const auto &file : std::filesystem::recursive_directory_iterator{root}) {
+            if (!file.is_regular_file()) continue;
+            // The first words hold headers and the first record's lengths.
+            for (uint64_t i = 0; i < 2 * Offsets; ++i) {
+                const auto offset = i < Offsets ? 4 * i : file.file_size() * (i - Offsets) / Offsets;
+                if (offset >= file.file_size() && offset) continue;
+                const auto copy = damaged.Path / std::to_string(copies++);
+                std::filesystem::copy(root, copy, std::filesystem::copy_options::recursive);
+                std::fstream{copy / file.path().lexically_relative(root), std::ios::binary | std::ios::in | std::ios::out}.seekp(std::streamoff(offset)).write("\xff\xff\xff\xff", std::streamsize(std::min<uint64_t>(4, file.file_size() - offset)));
+                const auto dir = f.P->History.Dir;
+                const auto document = f.P->History.MaterializeLive();
+                const auto workspace = snapshot::SerializeWorkspace(f.R);
+                if (f.P->Open(working.empty() ? copy : copy / working, saved_file.empty() ? saved_file : copy / saved_file)) {
+                    f.Audit();
+                    continue;
+                }
+                expect(f.P->History.Dir == dir && f.P->History.MaterializeLive() == document && snapshot::SerializeWorkspace(f.R) == workspace) << file.path().filename().string() << "offset" << offset;
+                expect(!messages.empty());
+                messages.clear();
+                f.Audit();
+            }
+        }
+    }
 }
 
 // The exported action log, then each node's stamps and manifest roots, of the history `script` records in a new project.

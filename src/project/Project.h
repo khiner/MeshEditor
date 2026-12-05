@@ -8,15 +8,15 @@
 
 namespace project {
 struct Project;
-// The recorded actions and the edit draft, which only Recording.cpp can complete because they hold the full action type.
-struct Recording;
-std::unique_ptr<Recording, void (*)(Recording *)> NewRecording();
+// The recorded actions and the edit draft, which only ProjectActions.cpp can complete because they hold the full action type.
+struct OpenStep;
+std::unique_ptr<OpenStep, void (*)(OpenStep *)> NewOpenStep();
 
 // These take actions in the encoded form that history nodes store.
 // Applies the encoded actions with their recorded workspaces restored from `source`.
 std::expected<void, std::string> RunEncoded(Project &, store::History &source, std::span<const std::byte> actions, std::span<const uint32_t> workspaces);
-// Whether any of the encoded actions has a value to edit.
-bool EditableEncoded(std::span<const std::byte> actions);
+// Whether any of the encoded actions has a value to edit, or why they do not decode.
+std::expected<bool, std::string> EditableEncoded(std::span<const std::byte> actions);
 // Empties the queue of posted steps.
 void DiscardPostedSteps();
 
@@ -67,7 +67,7 @@ struct Project {
     uint64_t MemoryCap{64ull << 20};
     uint64_t Revision{};
 
-    std::unique_ptr<Recording, void (*)(Recording *)> Recorded;
+    std::unique_ptr<OpenStep, void (*)(OpenStep *)> Recorded;
     std::vector<uint32_t> RecordedWorkspaces;
     std::optional<size_t> StageFirst;
     std::optional<store::Snapshot> GestureBase;

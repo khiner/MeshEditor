@@ -2,6 +2,7 @@
 
 #include "Compress.h"
 #include "Profile.h"
+#include "StoredInput.h"
 #include "action/Errors.h"
 #include "animation/MorphWeights.h"
 #include "armature/ArmatureComponents.h"
@@ -24,8 +25,6 @@
 #include "viewport/FrameState.h"
 #include "viewport/Viewport.h"
 
-#include <zpp_bits.h>
-
 namespace project {
 namespace {
 struct SavedState {
@@ -42,7 +41,7 @@ std::vector<std::byte> SaveMetadata(const store::History &history, std::span<con
 
 std::optional<SavedState> ReadSavedState(Project &project, const std::filesystem::path &path) {
     if (const auto bytes = ReadArchiveMetadata(path)) {
-        zpp::bits::in in{*bytes};
+        auto in = StoredInput(*bytes);
         SavedState state;
         if (zpp::bits::success(in(state)) && in.position() == bytes->size() &&
             state.Position.Stamps.size() == project.History.Tracks.size() && state.Position.Roots.size() == project.History.Tracks.size()) return state;
@@ -60,7 +59,7 @@ void ReleasePlaybackBase(Project &project) {
 
 Project &Session(state::Registry &r) { return *r.Resources.get<Project *>(); }
 
-Project::Project(state::Registry &r) : Entities(r, History, snapshot::SnapshotTable()), Recorded(NewRecording()), R(r) {
+Project::Project(state::Registry &r) : Entities(r, History, snapshot::SnapshotTable()), Recorded(NewOpenStep()), R(r) {
     R.Resources.emplace<Project *>(this);
     R.Resources.emplace<Assets>();
 }
@@ -78,6 +77,7 @@ void Project::TrackStores() {
     R.Resources.get<GpuBuffers>().MorphWeightBuffer.Track(History, "morph.weights", mtl::HostValuePageBytes);
     R.Resources.get<GpuBuffers>().OpValues.Track(History, "op.values", mtl::HostValuePageBytes);
     History.Callbacks = {
+        .Editable = EditableEncoded,
         .Replay = [this](store::History &source, std::span<const std::byte> bytes, std::span<const uint32_t> workspaces) {
             const MeshStore::HistoryScope source_history{R.Resources.get<MeshStore>(), source};
             auto replayed = RunEncoded(*this, source, bytes, workspaces);
@@ -164,7 +164,6 @@ bool Project::Open(const std::filesystem::path &dir, const std::filesystem::path
         Entities.Workspace.Trie.Release(left->Workspace);
     }
     ReleaseGesture();
-    for (auto &node : History.Nodes) node.Editable = EditableEncoded(History.ActionsOf(node));
     History.Evict(MemoryCap);
     if (lock) DirectoryLock = std::move(lock);
     SavedPath = saved_path;

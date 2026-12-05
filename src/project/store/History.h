@@ -82,6 +82,8 @@ struct HistoryStats {
 
 struct History {
     struct Hooks {
+        // Whether a node's encoded actions hold a value to edit, or why they do not decode.
+        std::function<std::expected<bool, std::string>(std::span<const std::byte>)> Editable{};
         // Complete all writes caused by replay before returning.
         std::function<std::expected<void, std::string>(History &, std::span<const std::byte>, std::span<const uint32_t>)> Replay{};
         // Replace live state with the empty state that baseline actions run from, resolving project files in dir.

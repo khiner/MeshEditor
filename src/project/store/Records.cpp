@@ -13,6 +13,11 @@ std::span<const std::byte> Records::Read(uint64_t page) {
     });
 }
 
+bool Records::Decodes(uint64_t page, std::span<const std::byte> bytes) const {
+    uint32_t next{};
+    return ForEachRecord(bytes, [&](uint32_t slot, std::span<const std::byte> value) { return slot == next++ && C->Decodes(page * RecordsPerPage + slot, value); });
+}
+
 void Records::Write(uint64_t first, uint64_t count) {
     if (!count) return;
     assert(!Trie.ExternalWritesForbidden && "record write during track restoration");

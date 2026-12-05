@@ -8,7 +8,7 @@
 #include "editor/Engine.h"
 #include "metal/Gpu.h"
 #include "project/Assets.h"
-#include "project/Recording.h"
+#include "project/ProjectActions.h"
 #include <barrier>
 #include <future>
 #ifdef SURFACE_AUDIO

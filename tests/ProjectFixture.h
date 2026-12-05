@@ -16,7 +16,7 @@
 #include "mesh/MeshCreate.h"
 #include "mesh/NormalDeriveGpu.h"
 #include "object/ObjectOps.h"
-#include "project/Recording.h"
+#include "project/ProjectActions.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
 #include "render/ObjectGeometry.h"
