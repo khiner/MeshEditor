@@ -66,7 +66,7 @@ vec2 ToVec2(const fastgltf::math::nvec2 &v) { return std::bit_cast<vec2>(v); }
 vec3 ToVec3(const fastgltf::math::nvec3 &v) { return std::bit_cast<vec3>(v); }
 vec4 ToVec4(const fastgltf::math::nvec4 &v) { return std::bit_cast<vec4>(v); }
 quat ToQuat(const fastgltf::math::fquat &q) { return std::bit_cast<quat>(q); }
-Transform TrsToTransform(const fastgltf::TRS &trs) { return {.P = ToVec3(trs.translation), .R = Normalize(ToQuat(trs.rotation)), .S = ToVec3(trs.scale)}; }
+Transform TrsToTransform(const fastgltf::TRS &trs) { return {.P = ToVec3(trs.translation), .R = UnitRotation(ToQuat(trs.rotation)), .S = ToVec3(trs.scale)}; }
 
 // Slot holds a glTF texture index until import maps it to the slot of the texture's image.
 // A coordinate set past the record's range saturates, which import clamps to the last set it reads.
@@ -133,9 +133,9 @@ std::expected<SourceImage, std::string> ReadImage(const state::Registry &r, cons
         out.MimeType = ToMimeType(uri->mimeType);
         out.Meta.DeclaredMimeType = uri->mimeType != fastgltf::MimeType::None;
         if (out.MimeType == MimeType::None) {
-            const auto bytes = File::Read(image_path);
-            if (!bytes) return std::unexpected{bytes.error()};
-            out.MimeType = SniffMimeType(*bytes);
+            const auto head = File::ReadHead(image_path, 256);
+            if (!head) return std::unexpected{head.error()};
+            out.MimeType = SniffMimeType(*head);
         } else if (std::error_code ec; !std::filesystem::is_regular_file(image_path, ec)) {
             return std::unexpected{std::format("Failed to open '{}'.", image_path.string())};
         }
@@ -655,6 +655,28 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
     };
     SourceMesh out;
     if (!triangles.Positions.empty() && triangles.FaceCount() > 0) {
+        // MeshEditor's attributes hold the mesh's shading, which the mesh takes in place of deriving it from the normals.
+        const auto take = [&](std::string_view name) -> std::optional<std::vector<uint32_t>> {
+            const auto found = std::ranges::find_if(triangle_attrs.Custom, [&](const CustomAttribute &a) { return a.Type == AttributeType::Vec2 && std::string_view{a.Name.data()} == name; });
+            if (found == triangle_attrs.Custom.end()) return {};
+            auto words = std::move(found->Words);
+            triangle_attrs.Custom.erase(found);
+            return words;
+        };
+        const auto sharpness = take(HeldSharpnessAttribute);
+        const auto offsets = take(HeldNormalOffsetAttribute);
+        if (sharpness) {
+            const auto corners = std::span{triangles.FaceCorners};
+            const auto value = [](const std::vector<uint32_t> &words, uint32_t vertex, uint32_t component) { return std::bit_cast<float>(words[size_t(vertex) * 2u + component]); };
+            HeldShading shading{.FlatFaces = std::vector<uint8_t>(triangles.FaceCount()), .SharpEdges = std::vector<uint8_t>(corners.size())};
+            for (uint32_t c = 0; c < corners.size(); ++c) {
+                shading.FlatFaces[c / 3u] = value(*sharpness, corners[c], 0u) != 0.f;
+                shading.SharpEdges[c] = value(*sharpness, corners[c], 1u) != 0.f;
+            }
+            if (offsets) shading.CornerNormals = corners | std::views::transform([&](uint32_t v) { return CustomNormal{.Offset = {value(*offsets, v, 0u), value(*offsets, v, 1u)}}; }) | std::ranges::to<std::vector>();
+            triangle_attrs.Shading = std::move(shading);
+            triangle_attrs.Normals.reset();
+        }
         const bool any_normals = std::ranges::any_of(layout.AttributeFlags, [](uint32_t f) { return (f & MeshAttributeBit_Normal) != 0; });
         out.Triangles = make_source(triangles, triangle_attrs, face_primitives);
         out.Triangles->Deform = std::move(deform);
@@ -754,10 +776,12 @@ std::expected<Transform, std::string> ComputeJointRestLocal(
     std::optional<uint32_t> parent_joint_node_index,
     std::optional<uint32_t> anchor_node_index,
     const std::vector<std::optional<uint32_t>> &parents,
-    const std::vector<Transform> &local_transforms
+    const std::vector<Transform> &local_transforms,
+    const std::vector<std::optional<mat4>> &source_matrices
 ) {
     const auto rebased_parent_node_index = parent_joint_node_index ? parent_joint_node_index : anchor_node_index;
-    if (!rebased_parent_node_index) return local_transforms[joint_node_index];
+    // A joint directly below its rebased parent whose node holds translation, rotation and scale rests at those values.
+    if (!rebased_parent_node_index || (parents[joint_node_index] == rebased_parent_node_index && !source_matrices[joint_node_index])) return local_transforms[joint_node_index];
 
     mat4 rebased_local{I4};
     auto current = joint_node_index;
@@ -850,7 +874,7 @@ std::vector<Transform> ReadInstanceTransforms(const fastgltf::Asset &asset, cons
     if (r_attr != node.instancingAttributes.end()) {
         const auto &accessor = asset.accessors[r_attr->accessorIndex];
         fastgltf::iterateAccessorWithIndex<vec4>(asset, accessor, [&](const vec4 &v, auto i) {
-            transforms[i].R = Normalize(std::bit_cast<quat>(v));
+            transforms[i].R = UnitRotation(std::bit_cast<quat>(v));
         });
     }
     if (s_attr != node.instancingAttributes.end()) {
@@ -1252,7 +1276,7 @@ std::expected<std::vector<ArmaturePlan>, std::string> PlanArmatures(const fastgl
         group.RestLocals.reserve(group.BoneNodes.size());
         for (const auto node : group.BoneNodes) {
             const auto parent_node = bone_parent_map.at(node);
-            auto rest_local = ComputeJointRestLocal(group_index, node, parent_node, arma_node, plan.Parents, plan.LocalTransforms);
+            auto rest_local = ComputeJointRestLocal(group_index, node, parent_node, arma_node, plan.Parents, plan.LocalTransforms, plan.SourceMatrices);
             if (!rest_local) return std::unexpected{std::move(rest_local.error())};
             group.BoneParents.emplace_back(parent_node);
             group.RestLocals.emplace_back(*rest_local);
@@ -1410,7 +1434,7 @@ MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshe
         // Welding compacts the tangent deltas, so they come from the created mesh.
         layout.MorphTangentDeltas = std::move(created[part].MorphTangentDeltas);
         const auto e = AddMeshData(r, created[part].StoreId);
-        if (!created[part].AuthoredCornerNormals.empty()) r.emplace<AuthoredCornerNormals>(e, std::move(created[part].AuthoredCornerNormals));
+        if (!created[part].AuthoredCornerNormals.empty() || sources[part].Attrs.Shading) r.emplace<AuthoredCornerNormals>(e, std::move(created[part].AuthoredCornerNormals), std::move(created[part].HeldCornerNormals));
         r.emplace<MeshSourceLayout>(e, std::move(layout));
         auto &mappings = part_mappings[part];
         const bool mapped = std::ranges::any_of(mappings.Mappings, [](const auto &mapping) { return std::ranges::any_of(mapping, [](const auto &m) { return m.has_value(); }); });
@@ -1902,8 +1926,13 @@ ImportedArmatures ImportArmatures(state::Registry &r, const fastgltf::Asset &ass
         r.emplace<GltfNode>(armature_entity, std::move(armature_node));
 
         if (arma_node) {
-            const auto parent_node = objects.Of(*arma_node) != state::Null ? arma_node : plan.NearestObjectAncestor[*arma_node];
-            if (const auto parent_entity = parent_node ? objects.Of(*parent_node) : state::Null; parent_entity != state::Null) SetParentKeepWorld(r, std::span{&armature_entity, 1u}, parent_entity, {});
+            // An armature whose anchor node is an object stands at its origin, and one below another ancestor keeps the anchor's world transform.
+            if (const auto anchor = objects.Of(*arma_node); anchor != state::Null) {
+                r.replace<Transform>(armature_entity, Transform{});
+                SetParent(r, armature_entity, anchor);
+            } else if (const auto ancestor = plan.NearestObjectAncestor[*arma_node]; ancestor && objects.Of(*ancestor) != state::Null) {
+                SetParentKeepWorld(r, std::span{&armature_entity, 1u}, objects.Of(*ancestor), {});
+            }
         }
 
         std::vector<state::Entity> skinned;
@@ -2122,6 +2151,14 @@ bool ImportAnimations(state::Registry &r, const fastgltf::Asset &asset, const Im
             else if (n == 2) fastgltf::copyFromAccessor<vec2>(asset, output_accessor, reinterpret_cast<vec2 *>(values.data()));
             else if (n == 3) fastgltf::copyFromAccessor<vec3>(asset, output_accessor, reinterpret_cast<vec3 *>(values.data()));
             else fastgltf::copyFromAccessor<vec4>(asset, output_accessor, reinterpret_cast<vec4 *>(values.data()));
+            // Rotation keys between which the channel interpolates are unit quaternions, as a node's rotation is.
+            if (interp != AnimationInterpolation::CubicSpline && targets.front().Target.Kind == ValueKind::Quaternion && n == 4) {
+                for (size_t i = 0; i < values.size(); i += 4) {
+                    const auto key = std::span{values}.subspan(i, 4);
+                    const float length = std::sqrt(key[0] * key[0] + key[1] * key[1] + key[2] * key[2] + key[3] * key[3]);
+                    if (length > 0) std::ranges::for_each(key, [length](float &v) { v /= length; });
+                }
+            }
             for (const auto &target : targets) {
                 if (target.Target.Count != n) continue;
                 AnimationChannel out{.Target = target.Target, .Interp = interp, .Times = times, .Values = values, .Rest = target.Rest};

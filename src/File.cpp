@@ -46,6 +46,14 @@ TemporaryDirectory::~TemporaryDirectory() {
 
 std::expected<std::vector<std::byte>, std::string> Read(const std::filesystem::path &path) { return ReadInto<std::vector<std::byte>>(path); }
 std::expected<std::string, std::string> ReadAsString(const std::filesystem::path &path) { return ReadInto<std::string>(path); }
+std::expected<std::vector<std::byte>, std::string> ReadHead(const std::filesystem::path &path, size_t size) {
+    std::ifstream f{path, std::ios::binary};
+    if (!f) return std::unexpected{std::format("Failed to open '{}'.", path.string())};
+    std::vector<std::byte> head(size);
+    f.read(reinterpret_cast<char *>(head.data()), std::streamsize(size));
+    head.resize(size_t(f.gcount()));
+    return head;
+}
 
 std::expected<void, std::string> WriteAtomic(const std::filesystem::path &path, const std::function<bool(std::ostream &)> &write) {
     auto temporary = path.string() + ".tmp.XXXXXX";

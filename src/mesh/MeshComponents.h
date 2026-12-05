@@ -2,6 +2,7 @@
 
 #include "Range.h"
 
+#include "gpu/CustomNormal.h"
 #include "mesh/MeshSchema.h"
 #include "state/Entity.h"
 
@@ -37,8 +38,10 @@ struct EvaluatedMesh {
     std::vector<state::Entity> Tip{};
 };
 // A new mesh's authored normals in polygon-corner order, held until its base normals derive and the custom corner-normal layer encodes them.
+// A mesh whose source held its shading holds the custom corner normals the layer takes as they are, by halfedge, in their place.
 struct AuthoredCornerNormals {
     std::vector<vec3> Corners;
+    std::vector<CustomNormal> Offsets{};
 };
 
 struct ObjectExtrasTag {};

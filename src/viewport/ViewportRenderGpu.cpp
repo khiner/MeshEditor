@@ -2660,7 +2660,10 @@ void FinalizeAuthoredShading(state::Registry &r, mtl::ComputeChain &chain) {
     auto &meshes = r.Resources.get<MeshStore>();
     const auto authored = r.view<const AuthoredCornerNormals>() | std::ranges::to<std::vector>();
     for (const auto entity : authored) {
-        EncodeAuthoredCornerNormals(meshes, GetMesh(r, entity), r.get<const AuthoredCornerNormals>(entity).Corners);
+        const auto &pending = r.get<const AuthoredCornerNormals>(entity);
+        const auto mesh = GetMesh(r, entity);
+        if (!pending.Offsets.empty()) meshes.SetCustomCornerNormals(mesh.GetStoreId(), pending.Offsets);
+        else EncodeAuthoredCornerNormals(meshes, mesh, pending.Corners);
     }
     UpdateAuthoredMorphShading(r, chain, authored);
     for (const auto entity : authored) r.remove<AuthoredCornerNormals>(entity);

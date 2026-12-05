@@ -27,6 +27,8 @@ struct TemporaryDirectory {
 
 std::expected<std::vector<std::byte>, std::string> Read(const std::filesystem::path &);
 std::expected<std::string, std::string> ReadAsString(const std::filesystem::path &);
+// The file's first bytes, at most `size` of them.
+std::expected<std::vector<std::byte>, std::string> ReadHead(const std::filesystem::path &, size_t size);
 // Write beside the destination, then replace it only after writing and closing succeed.
 std::expected<void, std::string> WriteAtomic(const std::filesystem::path &, const std::function<bool(std::ostream &)> &write);
 std::expected<void, std::string> WriteAtomic(const std::filesystem::path &, std::span<const std::byte>);

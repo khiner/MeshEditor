@@ -715,14 +715,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
 
     const auto EmitColor0Values = [&](std::vector<fastgltf::Attribute> &out, std::span<const vec4> colors, uint8_t component_count) {
         if (component_count == 3) {
-            const uint32_t vcount = colors.size();
-            const uint32_t off = bin.size();
-            bin.resize(off + vcount * sizeof(vec3));
-            auto *outp = reinterpret_cast<vec3 *>(bin.data() + off);
-            for (uint32_t i = 0; i < vcount; ++i) outp[i] = {colors[i].x, colors[i].y, colors[i].z};
-            while (bin.size() % 4 != 0) bin.emplace_back(std::byte{0});
-            const uint32_t bv = AddBufferView(off, vcount * sizeof(vec3), {}, fastgltf::BufferTarget::ArrayBuffer);
-            out.emplace_back(fastgltf::Attribute{"COLOR_0", AddAccessor(bv, vcount, fastgltf::AccessorType::Vec3, fastgltf::ComponentType::Float)});
+            const auto rgb = colors | std::views::transform([](const vec4 &c) { return vec3{c.x, c.y, c.z}; }) | std::ranges::to<std::vector>();
+            out.emplace_back(fastgltf::Attribute{"COLOR_0", AddDataAccessor(std::span<const vec3>(rgb), fastgltf::AccessorType::Vec3, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
         } else {
             out.emplace_back(fastgltf::Attribute{"COLOR_0", AddDataAccessor(colors, fastgltf::AccessorType::Vec4, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
         }
@@ -769,11 +763,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             ForEachTexture(record, [&](const ::TextureInfo &read) { srgb |= read.Slot == image.Slot && (read.Sampling & SamplingSrgb) != 0u; });
         }
         std::vector<std::byte> rgba8(decoded->Pixels.size());
-        for (size_t i = 0; i < rgba8.size(); ++i) {
-            const float value = std::clamp(decoded->Pixels[i], 0.f, 1.f);
-            const float encoded = srgb && i % 4u != 3u ? (value <= 0.0031308f ? 12.92f * value : 1.055f * std::pow(value, 1.f / 2.4f) - 0.055f) : value;
-            rgba8[i] = std::byte(std::lround(encoded * 255.f));
-        }
+        for (size_t i = 0; i < rgba8.size(); ++i) rgba8[i] = std::byte(ChannelByte(decoded->Pixels[i], srgb && i % 4u != 3u));
         return EncodeImagePngRgba8(rgba8, decoded->Width, decoded->Height, image.Name);
     };
     static const ImageSourceMeta DefaultImageMeta{};
@@ -937,6 +927,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             const auto first = *std::ranges::find_if(channels, [](const auto &channel) { return channel.has_value(); });
             const auto coordinates = [](::TextureInfo t) {
                 t.Slot = InvalidSlot;
+                t.Sampling &= ~SamplingSrgb;
                 return t;
             };
             std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> key;
@@ -1263,6 +1254,25 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             const auto custom_value = [&](uint32_t attribute, const CornerRef &ref) {
                 return AttributeFloats(meshes, attribute, meshes.GetAttribute(attribute).Domain == AttributeDomain::Vertex ? vertex_handles[ref.Vertex] : triangle_corners[ref.Corner]);
             };
+            const auto read = read_of.at(entity);
+            // A mesh of triangles holds its record's shading, and authored normals the record has not encoded yet derive the same shading again.
+            const auto &connectivity = mesh.GetConnectivity();
+            const auto *authored = r.try_get<const AuthoredCornerNormals>(entity);
+            const bool pending = authored && authored->Corners.size() == mesh.HalfEdgeCount() && graph::NodesOf(r, entity).size() == 1u;
+            const bool held = !pending && std::ranges::all_of(face_valences[read], [](uint32_t valence) { return valence == 3u; });
+            // Custom corner normals a load holds until the base normals derive write as it holds them.
+            const auto held_offsets = authored ? std::span<const CustomNormal>{authored->Offsets} : std::span<const CustomNormal>{};
+            const auto offsets = arenas.CustomNormals.View(record.CustomNormals);
+            const bool with_offsets = held && (!held_offsets.empty() || record.CustomNormals.Count);
+            const auto face_sharpness = arenas.FaceSharpness.Buffer.GetSpan<uint8_t>(), edge_sharpness = arenas.EdgeSharpness.Buffer.GetSpan<uint8_t>();
+            const auto sharpness_of = [&](const CornerRef &ref) {
+                const he::HH h{triangle_corners[ref.Corner]};
+                return vec2{float(face_sharpness[connectivity.FaceAddress(*connectivity.FaceOf(h)).Value()]), float(edge_sharpness[connectivity.EdgeAddress(*connectivity.Edge(h)).Value()])};
+            };
+            const auto offset_of = [&](const CornerRef &ref) {
+                const auto h = triangle_corners[ref.Corner];
+                return held_offsets.empty() ? offsets[h].Offset : held_offsets[h].Offset;
+            };
             const bool dense_triangles = (arenas.Triangles.Set(record.TriangleData).Flags & 1u) != 0u;
             const auto triangle_table = arenas.Triangles.Entries(record.TriangleData);
             std::vector<uint32_t> triangle_block_first;
@@ -1284,7 +1294,6 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 return ordinal + std::popcount(bits[offset / 32u] & ((1u << (offset % 32u)) - 1u));
             };
             std::vector<std::vector<CornerRef>> corners_per_prim(prim_count);
-            const auto read = read_of.at(entity);
             const auto &faces = triangle_faces[read];
             const auto &corner_vertices = triangle_vertices[read];
             for (uint32_t f = 0u; f < faces.size(); ++f) {
@@ -1331,7 +1340,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 if (emit_indices) {
                     uint32_t stride = sizeof(uint32_t) + (emit_normal ? sizeof(vec3) : 0u) + (emit_tangent ? sizeof(vec4) : 0u) + (emit_color ? sizeof(vec4) : 0u);
                     for (const auto uv : emit_uv) stride += uv ? sizeof(vec2) : 0u;
-                    stride += uint32_t(custom.size() * sizeof(std::array<float, 4>));
+                    stride += uint32_t(custom.size() * sizeof(std::array<float, 4>)) + (held ? sizeof(vec2) : 0u) + (with_offsets ? sizeof(vec2) : 0u);
                     std::vector<std::byte> keys(prim_corners.size() * size_t(stride));
                     for (size_t i = 0; i < prim_corners.size(); ++i) {
                         auto *dst = keys.data() + i * stride;
@@ -1348,17 +1357,21 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                             if (emit_uv[set]) append(corner_uv_sets[set][c.Corner]);
                         }
                         for (const auto attribute : custom) append(custom_value(attribute, c));
+                        if (held) append(sharpness_of(c));
+                        if (with_offsets) append(offset_of(c));
                     }
                     export_refs.reserve(prim_corners.size());
                     indices.reserve(prim_corners.size());
                     std::unordered_map<std::string_view, uint32_t> dot_index;
                     dot_index.reserve(prim_corners.size());
-                    for (size_t i = 0; i < prim_corners.size(); ++i) {
-                        const std::string_view key{reinterpret_cast<const char *>(keys.data() + i * stride), stride};
-                        const auto [it, inserted] = dot_index.try_emplace(key, uint32_t(export_refs.size()));
-                        if (inserted) export_refs.emplace_back(prim_corners[i]);
-                        indices.emplace_back(it->second);
+                    const auto key_of = [&](size_t i) { return std::string_view{reinterpret_cast<const char *>(keys.data() + i * stride), stride}; };
+                    // Exported vertices take their mesh vertices' order, so a load welds them back in that order.
+                    auto by_vertex = std::views::iota(size_t{0}, prim_corners.size()) | std::ranges::to<std::vector>();
+                    std::ranges::stable_sort(by_vertex, {}, [&](size_t i) { return prim_corners[i].Vertex; });
+                    for (const auto i : by_vertex) {
+                        if (dot_index.try_emplace(key_of(i), uint32_t(export_refs.size())).second) export_refs.emplace_back(prim_corners[i]);
                     }
+                    for (size_t i = 0; i < prim_corners.size(); ++i) indices.emplace_back(dot_index.at(key_of(i)));
                 } else {
                     export_refs = std::move(prim_corners);
                 }
@@ -1396,23 +1409,22 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     prim_attrs.emplace_back(fastgltf::Attribute{UvNames[set], AddDataAccessor(std::span<const vec2>(uvs), fastgltf::AccessorType::Vec2, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
                 }
                 for (const auto attribute : custom) EmitCustom(prim_attrs, attribute, export_refs, [&](const CornerRef &ref) { return custom_value(attribute, ref); });
+                const auto emit_held = [&](std::string_view name, auto &&value_of) {
+                    const auto values = export_refs | std::views::transform(value_of) | std::ranges::to<std::vector<vec2>>();
+                    prim_attrs.emplace_back(fastgltf::Attribute{std::string{name}, AddDataAccessor(std::span<const vec2>(values), fastgltf::AccessorType::Vec2, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
+                };
+                if (held) emit_held(HeldSharpnessAttribute, sharpness_of);
+                if (with_offsets) emit_held(HeldNormalOffsetAttribute, offset_of);
 
                 // Each group of four influences is one JOINTS and WEIGHTS set.
                 for (uint32_t g = 0; g < skin_groups; ++g) {
                     const auto skin = [&](uint32_t i) { return arenas.Skin.Get(record.Skin, vertex_handles[export_refs[i].Vertex], g, skin_groups); };
-                    const uint32_t j_off = bin.size();
-                    bin.resize(j_off + export_count * 4 * sizeof(uint16_t));
-                    auto *jp = reinterpret_cast<uint16_t *>(bin.data() + j_off);
+                    std::vector<std::array<uint16_t, 4>> joints(export_count);
                     for (uint32_t i = 0; i < export_count; ++i) {
                         const auto j = skin(i).Joints;
-                        jp[i * 4 + 0] = uint16_t(j.x);
-                        jp[i * 4 + 1] = uint16_t(j.y);
-                        jp[i * 4 + 2] = uint16_t(j.z);
-                        jp[i * 4 + 3] = uint16_t(j.w);
+                        joints[i] = {uint16_t(j.x), uint16_t(j.y), uint16_t(j.z), uint16_t(j.w)};
                     }
-                    while (bin.size() % 4 != 0) bin.emplace_back(std::byte{0});
-                    const uint32_t j_bv = AddBufferView(j_off, export_count * 4 * sizeof(uint16_t), {}, fastgltf::BufferTarget::ArrayBuffer);
-                    prim_attrs.emplace_back(fastgltf::Attribute{std::format("JOINTS_{}", g), AddAccessor(j_bv, export_count, fastgltf::AccessorType::Vec4, fastgltf::ComponentType::UnsignedShort)});
+                    prim_attrs.emplace_back(fastgltf::Attribute{std::format("JOINTS_{}", g), AddDataAccessor(std::span<const std::array<uint16_t, 4>>(joints), fastgltf::AccessorType::Vec4, fastgltf::ComponentType::UnsignedShort, fastgltf::BufferTarget::ArrayBuffer)});
                     std::vector<vec4> weights(export_count);
                     for (uint32_t i = 0; i < export_count; ++i) weights[i] = skin(i).Weights;
                     prim_attrs.emplace_back(fastgltf::Attribute{std::format("WEIGHTS_{}", g), AddDataAccessor(std::span<const vec4>(weights), fastgltf::AccessorType::Vec4, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
@@ -1475,11 +1487,13 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             }
         }
 
-        for (const auto entity : group.Lines) {
-            const auto &mesh = GetMesh(r, entity);
-            const auto read = read_of.at(entity);
-            const auto &positions = loose_positions[read];
-            if (!positions.empty() && mesh.EdgeCount() > 0) {
+        for (const auto *entities : {&group.Lines, &group.Points}) {
+            const bool lines = entities == &group.Lines;
+            for (const auto entity : *entities) {
+                const auto &mesh = GetMesh(r, entity);
+                const auto read = read_of.at(entity);
+                const auto &positions = loose_positions[read];
+                if (positions.empty() || (lines && mesh.EdgeCount() == 0)) continue;
                 std::vector<uint32_t> idx;
                 idx.reserve(loose_ends[read].size() * 2);
                 for (const auto &edge : loose_ends[read]) {
@@ -1529,6 +1543,12 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             for (uint32_t slot = 0; slot < arm.Skins.size(); ++slot) bindings.push_back({arm.Skins[slot].SkinIndex, object, slot});
         }
         std::ranges::sort(bindings, {}, [](const auto &b) { return std::tuple{b.SourceIndex, b.Object, b.Slot}; });
+        // A load names an armature by its first named skin, or by the file's name and the armature's index.
+        // So the first skin of an armature object whose skins are unnamed holds the object's name where it differs from that form.
+        std::set<state::Entity> named;
+        const auto named_by_load = [prefix = std::format("{}_Armature", path.stem().string())](std::string_view name) {
+            return name.starts_with(prefix) && name.size() > prefix.size() && std::ranges::all_of(name.substr(prefix.size()), [](char c) { return std::isdigit(uint8_t(c)) != 0; });
+        };
         for (const auto &binding : bindings) {
             const auto &ao = r.get<const ArmatureObject>(binding.Object);
             const auto &arm = r.get<const Armature>(ao.Entity);
@@ -1556,7 +1576,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 return AddDataAccessor(std::span<const mat4>(skin.InverseBindMatrices), fastgltf::AccessorType::Mat4, fastgltf::ComponentType::Float);
             }();
             skin_remap[{binding.Object, binding.Slot}] = asset.skins.size();
-            asset.skins.emplace_back(fastgltf::Skin{.inverseBindMatrices = ibm, .skeleton = skeleton, .joints = std::move(joints), .name = skin.Name});
+            asset.skins.emplace_back(fastgltf::Skin{.inverseBindMatrices = ibm, .skeleton = skeleton, .joints = std::move(joints), .name = named.insert(binding.Object).second && std::ranges::all_of(arm.Skins, [](const auto &s) { return s.Name.empty(); }) && !named_by_load(GetName(r, binding.Object)) ? GetName(r, binding.Object) : skin.Name});
         }
     }
 
@@ -1733,13 +1753,15 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
 
         const Transform local_transform = [&] {
             if (r.all_of<ArmatureModifier>(entity)) return Transform{};
+            const auto rest = bone_rest.find(entity);
             if (export_node.Parent) {
                 const auto src_parent = nodes[*export_node.Parent].Entity;
-                if (src_parent != state::Null && ParentOrNull(r, entity) != src_parent) {
-                    return ToTransform(Inverse(rest_world_of(src_parent)) * rest_world_of(entity));
-                }
+                const auto parent = ParentOrNull(r, entity);
+                // A root joint below the object its armature stands at the origin of rests at its own rest transform, as a load reads it.
+                const bool at_armature_origin = rest != bone_rest.end() && r.all_of<ArmatureObject>(parent) && ParentOrNull(r, parent) == src_parent && r.get<const Transform>(parent) == Transform{};
+                if (src_parent != state::Null && parent != src_parent && !at_armature_origin) return ToTransform(Inverse(rest_world_of(src_parent)) * rest_world_of(entity));
             }
-            if (const auto it = bone_rest.find(entity); it != bone_rest.end()) return it->second;
+            if (rest != bone_rest.end()) return rest->second;
             return r.get<const Transform>(entity);
         }();
 

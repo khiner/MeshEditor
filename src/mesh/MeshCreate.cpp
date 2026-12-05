@@ -96,6 +96,11 @@ PreparedMesh PrepareMeshSources(MeshData &data, MeshAttributes &attrs, MeshPrimi
         std::ranges::stable_sort(perm, [&](uint32_t a, uint32_t b) { return indices[a] < indices[b]; });
         for_each_channel([&](auto &channel) { PermuteFaces(data, perm, channel.Domain, channel.Values, 1u); });
         for (auto &custom : attrs.Custom) PermuteFaces(data, perm, custom.Domain, custom.Words, AttributeComponents(custom.Type));
+        if (auto &shading = attrs.Shading) {
+            PermuteFaces(data, perm, SourceDomain::Face, shading->FlatFaces, 1u);
+            PermuteFaces(data, perm, SourceDomain::Corner, shading->SharpEdges, 1u);
+            if (!shading->CornerNormals.empty()) PermuteFaces(data, perm, SourceDomain::Corner, shading->CornerNormals, 1u);
+        }
         const bool spelled_offsets = !data.FaceOffsets.empty();
         std::vector<uint32_t> sorted_offsets, sorted_corners, sorted_indices;
         if (spelled_offsets) {
@@ -130,9 +135,9 @@ PreparedMesh PrepareMeshSources(MeshData &data, MeshAttributes &attrs, MeshPrimi
         gather_corners(attrs.TexCoords2, prepared.Layers.Uvs[2]);
         gather_corners(attrs.TexCoords3, prepared.Layers.Uvs[3]);
         gather_corners(attrs.Normals, prepared.AuthoredCornerNormals, false);
-        // Face attributes stay per face, and the others attach to corners.
+        // Face and edge attributes keep their domains, and the others attach to corners.
         for (auto &custom : attrs.Custom) {
-            if (custom.Domain == SourceDomain::Face) continue;
+            if (custom.Domain == SourceDomain::Face || custom.Domain == SourceDomain::Edge) continue;
             custom.Words = GatherCorners(data, custom.Domain, std::move(custom.Words), AttributeComponents(custom.Type), true);
             custom.Domain = SourceDomain::Corner;
         }
@@ -147,26 +152,35 @@ void CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const Cust
     const auto vertices = a.Vertices.Dense(record.Vertices), corners = a.FaceCorners.Dense(record.FaceCorners), faces = a.FaceTriangles.Dense(record.FaceData);
     for (const auto &custom : attributes) {
         const auto n = AttributeComponents(custom.Type);
-        std::vector<uint32_t> vertex_words;
+        std::vector<uint32_t> element_words;
         bool uniform = custom.Domain == SourceDomain::Corner;
         if (uniform) {
-            vertex_words.assign(size_t(vertices.Count) * n, 0u);
+            element_words.assign(size_t(vertices.Count) * n, 0u);
             std::vector<uint8_t> seen(vertices.Count, 0u);
             const auto corner_vertices = a.FaceCorners.Get(corners);
             for (uint32_t c = 0u; c < corners.Count && uniform; ++c) {
                 const auto v = corner_vertices[c];
                 const auto value = std::span{custom.Words}.subspan(size_t(c) * n, n);
-                const auto stored = std::span{vertex_words}.subspan(size_t(v) * n, n);
+                const auto stored = std::span{element_words}.subspan(size_t(v) * n, n);
                 if (!seen[v]) std::ranges::copy(value, stored.begin());
                 else uniform = std::ranges::equal(value, stored);
                 seen[v] = 1u;
             }
         }
+        // An edge takes the value of the last face corner it runs to.
+        if (custom.Domain == SourceDomain::Edge) {
+            const Mesh mesh{meshes, id};
+            const auto &c = mesh.GetConnectivity();
+            element_words.assign(size_t(mesh.EdgeCount()) * n, 0u);
+            for (uint32_t h = 0u; h < corners.Count; ++h) std::ranges::copy(std::span{custom.Words}.subspan(size_t(h) * n, n), element_words.begin() + size_t(*c.Edge(he::HH{h})) * n);
+        }
         const auto domain = uniform || custom.Domain == SourceDomain::Vertex ? AttributeDomain::Vertex :
             custom.Domain == SourceDomain::Face                              ? AttributeDomain::Face :
+            custom.Domain == SourceDomain::Edge                              ? AttributeDomain::Edge :
                                                                                AttributeDomain::Corner;
-        const auto &words = uniform ? vertex_words : custom.Words;
+        const auto &words = uniform || domain == AttributeDomain::Edge ? element_words : custom.Words;
         const auto count = domain == AttributeDomain::Vertex ? vertices.Count : domain == AttributeDomain::Face ? faces.Count :
+            domain == AttributeDomain::Edge                                                                     ? uint32_t(element_words.size() / n) :
                                                                                                                   corners.Count;
         const auto attribute = meshes.AddAttribute(id, domain, custom.Type, {custom.Name.data(), strnlen(custom.Name.data(), custom.Name.size())}).value();
         WithAttributeScalar(custom.Type, [&]<AttributeScalar T>() {
@@ -249,6 +263,16 @@ void SharpenAuthored(MeshStore &meshes, const Mesh &mesh, const MeshData &data, 
         }
     }
 }
+// Writes the source's held flat faces and sharp edges to the record.
+void ApplyHeldSharpness(MeshStore &meshes, const Mesh &mesh, const HeldShading &held) {
+    const auto id = mesh.GetStoreId();
+    std::ranges::copy(held.FlatFaces, meshes.EditFaceSharpness(id).begin());
+    const auto &c = mesh.GetConnectivity();
+    const auto sharp_edges = meshes.EditEdgeSharpness(id);
+    for (uint32_t h = 0; h < held.SharpEdges.size(); ++h) {
+        if (held.SharpEdges[h]) sharp_edges[*c.Edge(he::HH{h})] = 1;
+    }
+}
 } // namespace
 
 std::vector<CreatedMesh> CreateMeshes(state::Registry &r, std::span<MeshSource> sources) {
@@ -296,10 +320,11 @@ std::vector<CreatedMesh> CreateMeshes(state::Registry &r, std::span<MeshSource> 
     for (uint32_t i = 0; i < sources.size(); ++i) {
         auto &source = sources[i];
         const bool authored = !prepared[i].AuthoredCornerNormals.empty();
-        meshes.CreateMesh(ids[i], source.Data, source.Attrs, source.Primitives, prepared[i].Layers, authored);
+        meshes.CreateMesh(ids[i], source.Data, source.Attrs, source.Primitives, prepared[i].Layers, authored || source.Attrs.Shading.has_value());
         CreateCustomAttributes(meshes, ids[i], source.Attrs.Custom);
         const Mesh mesh{meshes, ids[i]};
-        InitializeSharpness(meshes, mesh, source.Primitives, source.FlatShaded);
+        if (source.Attrs.Shading) ApplyHeldSharpness(meshes, mesh, *source.Attrs.Shading);
+        else InitializeSharpness(meshes, mesh, source.Primitives, source.FlatShaded);
         if (authored && mesh.FaceCount() > 0) {
             authored_ids.push_back(ids[i]);
             authored_sources.push_back(i);
@@ -313,7 +338,14 @@ std::vector<CreatedMesh> CreateMeshes(state::Registry &r, std::span<MeshSource> 
 
     std::vector<CreatedMesh> created;
     created.reserve(sources.size());
-    for (uint32_t i = 0; i < sources.size(); ++i) created.emplace_back(ids[i], std::move(prepared[i].MorphTangentDeltas), std::move(prepared[i].AuthoredCornerNormals));
+    for (uint32_t i = 0; i < sources.size(); ++i) {
+        auto &made = created.emplace_back(ids[i], std::move(prepared[i].MorphTangentDeltas), std::move(prepared[i].AuthoredCornerNormals));
+        // The custom corner normals a source held wait for the base normals, as authored normals do.
+        if (const auto &held = sources[i].Attrs.Shading; held && !held->CornerNormals.empty()) {
+            made.HeldCornerNormals.resize(Mesh{meshes, ids[i]}.HalfEdgeCount());
+            std::ranges::copy(held->CornerNormals, made.HeldCornerNormals.begin());
+        }
+    }
     return created;
 }
 

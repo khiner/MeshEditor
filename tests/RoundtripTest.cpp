@@ -105,6 +105,8 @@ constexpr Exception SubtreeExceptions[]{
 
 constexpr Exception ExactExceptions[]{
     {"scene", "default scene index 0 omitted"},
+    {"meshes[*].primitives[*].attributes._MESHEDITOR_SHARPNESS", "MeshEditor's shading of a mesh of triangles"},
+    {"meshes[*].primitives[*].attributes._MESHEDITOR_NORMAL_OFFSET", "MeshEditor's custom normals of a mesh of triangles"},
     {"animations", "empty animations array omitted"},
     {"samplers[*].wrapS", "default 10497 (REPEAT) omitted"},
     {"samplers[*].wrapT", "default 10497 (REPEAT) omitted"},
@@ -288,10 +290,13 @@ bool IsMeshGeometryRefPath(std::string_view norm) {
 }
 
 bool IsShapeAccessorRefPath(std::string_view norm) {
+    constexpr std::string_view ModalModel{"extensions.KHR_audio_rigid_bodies.modalModels[*]."};
     return norm == "skins[*].inverseBindMatrices" ||
         norm == "animations[*].samplers[*].input" ||
         norm == "animations[*].samplers[*].output" ||
-        MatchesAnyChildOf(norm, "nodes[*].extensions.EXT_mesh_gpu_instancing.attributes.");
+        MatchesAnyChildOf(norm, "nodes[*].extensions.EXT_mesh_gpu_instancing.attributes.") ||
+        (norm.starts_with(ModalModel) && std::ranges::contains(std::array<std::string_view, 5>{"frequencies", "decayRates", "positions", "shapes", "indices"}, norm.substr(ModalModel.size()))) ||
+        norm == "extensions.KHR_audio_rigid_bodies.acousticSurfaces[*].profile";
 }
 
 std::optional<simdjson::dom::element> ResolveAccessor(simdjson::dom::element root, size_t index) {

@@ -11,6 +11,10 @@ using ExtrasMap = std::map<uint64_t, std::string>;
 
 inline uint64_t ExtrasKey(uint32_t category, size_t idx) { return (uint64_t(category) << 32) | uint64_t(idx); }
 
+// MeshEditor's vertex attributes of a triangle mesh's shading, which a load takes in place of deriving it from the normals.
+// Sharpness holds at each corner whether its face is flat and whether the edge to it from the previous corner is sharp, and the offset holds its custom normal.
+inline constexpr std::string_view HeldSharpnessAttribute{"_MESHEDITOR_SHARPNESS"}, HeldNormalOffsetAttribute{"_MESHEDITOR_NORMAL_OFFSET"};
+
 inline MimeType ToMimeType(fastgltf::MimeType m) {
     switch (m) {
         case fastgltf::MimeType::JPEG: return MimeType::JPEG;

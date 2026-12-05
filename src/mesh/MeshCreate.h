@@ -18,13 +18,15 @@ struct MeshSource {
 
 // MorphTangentDeltas holds the target-major tangent deltas the arena does not store, compacted to the welded vertices.
 // AuthoredCornerNormals holds authored normals in polygon corner order.
+// HeldCornerNormals holds the custom corner normals a source held, by halfedge, or none.
 struct CreatedMesh {
     uint32_t StoreId;
     std::vector<vec3> MorphTangentDeltas{};
     std::vector<vec3> AuthoredCornerNormals{};
+    std::vector<CustomNormal> HeldCornerNormals{};
 };
 
-// Creates the records in source order and recovers authored normals as face sharpness, edge sharpness or custom corner normals.
+// Creates the records in source order and recovers authored normals as face sharpness, edge sharpness or custom corner normals, or takes the face and edge sharpness a source holds.
 std::vector<CreatedMesh> CreateMeshes(state::Registry &, std::span<MeshSource>);
 CreatedMesh CreateMesh(state::Registry &, MeshSource);
 
