@@ -245,8 +245,6 @@ void ClearVertexRoots(MeshArenas &a, ElementSetRef vertices) {
         const Range range{block * MeshElementBlockSize, MeshElementBlockSize};
         a.VertexCorners.CaptureWrite(range);
         std::ranges::fill(a.VertexCorners.GetMutable(range), uvec2{InvalidOffset, 0u});
-        a.OutgoingHalfedges.CaptureWrite(range);
-        std::ranges::fill(a.OutgoingHalfedges.GetMutable(range), InvalidOffset);
     });
 }
 
@@ -2293,6 +2291,7 @@ uint32_t MeshStore::CreateMeshSource(const MeshData &data) {
     WriteVertices(Buffers.Vertices.GetMutable(vertices), data.Positions);
     const auto id = AcquireId({.Vertices = vertices, .Alive = true});
     SyncMirrors();
+    // The connectivity build writes each vertex's outgoing halfedge.
     ClearVertexRoots(Buffers, vertices);
     // Both face corners and loose-edge endpoints must exist before GPU welding remaps them.
     AllocateConnectivity(id, data.HalfedgeCount(), data.FaceCount(), !data.FaceOffsets.empty(), data.FaceOffsets, data.Edges);
@@ -2352,6 +2351,12 @@ uint32_t MeshStore::AllocateVertexBuffer(std::span<const vec3> positions, std::s
     const auto id = AcquireId({.Vertices = vertices, .PointNormals = point_normals, .HasAuthoredNormals = !normals.empty(), .Alive = true});
     SyncMirrors();
     ClearVertexRoots(Buffers, vertices);
+    // No connectivity build runs for a vertex buffer, so its vertices take no outgoing halfedge here.
+    Buffers.Vertices.ForEachBlock(vertices, [&](uint32_t block, const auto &) {
+        const Range range{block * MeshElementBlockSize, MeshElementBlockSize};
+        Buffers.OutgoingHalfedges.CaptureWrite(range);
+        std::ranges::fill(Buffers.OutgoingHalfedges.GetMutable(range), InvalidOffset);
+    });
     FillBaseVertexNormalMirror(vertices, point_normals);
     return id;
 }
@@ -2415,6 +2420,14 @@ uint64_t MeshStore::RecordWords(TopologyCounts counts) const {
 
 void MeshStore::CommitReserves() {
     ForEachArena(Buffers, [](auto &arena, const ArenaInfo &, auto &&) { arena.CommitPlanned(); });
+    // Each mirror grows once to its owner's reserved elements, so the allocations after it map no pages.
+    ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&) {
+        if (!info.Mirror || info.Elements == Domain::None) return;
+        WithDomain(Buffers, info.Elements, [&](const auto &owner) {
+            const uint64_t elements = owner.Buffer.Contents().size() / sizeof(ArenaValue<std::remove_cvref_t<decltype(owner)>>);
+            arena.Buffer.Reserve((info.BlockIndexed ? elements / MeshElementBlockSize : elements) * sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>));
+        });
+    });
 }
 
 void MeshStore::CreateMesh(uint32_t id, const MeshData &data, const MeshAttributes &attrs, const MeshPrimitives &primitives, const CornerLayers &layers, bool has_authored_normals) {

@@ -54,7 +54,7 @@ target_link_libraries(MeshEditorMaterialX PRIVATE mesheditor_support)
 
 mesheditor_library(mesheditor_image_codecs src/image/ImageDecode.cpp src/image/ImageEncode.cpp)
 target_include_directories(mesheditor_image_codecs SYSTEM PRIVATE lib/lunasvg/plutovg/source)
-target_link_libraries(mesheditor_image_codecs PRIVATE mesheditor_support webp "-framework Accelerate" "-framework CoreGraphics" "-framework ImageIO")
+target_link_libraries(mesheditor_image_codecs PRIVATE mesheditor_support webp AppleEXR "-framework Accelerate" "-framework CoreGraphics" "-framework ImageIO")
 
 add_library(mesheditor_imgui STATIC
     lib/imgui/imgui.cpp lib/imgui/imgui_draw.cpp lib/imgui/imgui_tables.cpp

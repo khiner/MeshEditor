@@ -18,11 +18,13 @@ namespace graph {
 // Derived on a material entity whose graph links a Surface input: the program the linked inputs compile to on the surface domain, which graphs of the same shape share.
 // Program is its index in the program registry, or none where a node of the graph faults.
 // Base is the word of the material's op value block the program reads its values from, and Images the read of a document image each slot of its image table holds.
+// AlphaImages holds the document images whose alpha the program reads.
 // Attributes holds the named attributes the program reads, by attribute table slot.
 struct MaterialProgram {
     std::optional<uint32_t> Program;
     uint32_t Needs{}, Inputs{}, Words{}, Base{};
     std::vector<ImageRead> Images;
+    std::vector<state::Entity> AlphaImages;
     std::vector<ops::Attribute> Attributes;
 };
 

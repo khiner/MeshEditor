@@ -119,6 +119,63 @@ OpGraph SurfaceGraph(const state::Registry &r, const CookPlan &plan, const OpLay
     return graph;
 }
 
+// The nodes that compute each component of an output from the same component of each input of the output's type.
+constexpr std::array<std::string_view, 23> ComponentwiseNodes{"add", "subtract", "multiply", "divide", "modulo", "fract", "absval", "sign", "floor", "ceil", "round", "power", "safepower", "sqrt", "exp", "ln", "min", "max", "clamp", "mix", "invert", "smoothstep", "remap"};
+// Whether the graph reads the alpha of each slot of its image table.
+// An image node reads the alpha where its consumers take its fourth component, and every other node reading an image reads all of it.
+// A node takes of each linked input the components its kind relates to those its consumers take of its outputs, and else every component.
+std::vector<bool> ReadsImageAlpha(const ops::Graph &graph, size_t slots) {
+    const auto &lib = mx::Libraries();
+    constexpr uint32_t All = ~0u, Alpha = 1u << 3u;
+    // A bit per component of each node output that a consumer takes.
+    std::vector<std::vector<uint32_t>> taken(graph.Nodes.size());
+    const auto take = [&](const ops::Link &link, uint32_t components) {
+        auto &outputs = taken[link.Node];
+        if (outputs.size() <= link.Output) outputs.resize(link.Output + 1u);
+        outputs[link.Output] |= components;
+    };
+    for (const auto &output : graph.Outputs) take(output, All);
+    std::vector<bool> alpha(slots);
+    for (auto n = graph.Nodes.size(); n-- > 0;) {
+        const auto &outputs = taken[n];
+        uint32_t any = 0;
+        for (const auto components : outputs) any |= components;
+        if (!any) continue;
+        const auto &node = graph.Nodes[n];
+        const auto *declaration = std::get_if<uint32_t>(&node.Op);
+        const auto *d = declaration ? &lib.Declarations[*declaration] : nullptr;
+        const std::string_view kind = d ? std::string_view{d->Node} : std::string_view{std::get<std::string>(node.Op)};
+        for (const auto &input : node.Inputs) {
+            if (const auto *image = std::get_if<ops::Image>(&input.Source)) {
+                const bool image_alpha = d && kind == "image" ? mx::Words(d->Outputs.front().Type) == 4u && (any & Alpha) : true;
+                alpha[image->Slot] = alpha[image->Slot] || image_alpha;
+                continue;
+            }
+            const auto *link = std::get_if<ops::Link>(&input.Source);
+            if (!link) continue;
+            const bool same_type = d && std::ranges::any_of(d->Inputs, [&](const mx::Port &port) { return port.Name == input.Name && port.Type == d->Outputs.front().Type; });
+            const bool selects = kind == "ifequal" || kind == "ifgreater" || kind == "ifgreatereq";
+            uint32_t components = All;
+            // A passthrough passes its input, and a conversion keeps each component of its own it takes and spreads a single one.
+            if (kind == "dot") components = any;
+            else if (const auto type = d ? std::optional{d->Outputs.front().Type} : node.Output; kind == "convert" && type) components = (any & ((1u << mx::Words(*type)) - 1u)) | 1u;
+            else if (kind.starts_with("separate")) {
+                components = 0u;
+                for (uint32_t o = 0; o < outputs.size(); ++o) components |= outputs[o] ? 1u << o : 0u;
+            } else if (kind == "extract" && input.Name == "in") {
+                const auto index = std::ranges::find(node.Inputs, std::string_view{"index"}, &ops::Input::Name);
+                const auto *literal = index != node.Inputs.end() ? std::get_if<ops::Literal>(&index->Source) : nullptr;
+                const auto *words = literal ? std::get_if<std::vector<uint32_t>>(&literal->Value) : nullptr;
+                if (words && !words->empty()) components = 1u << std::min((*words)[0], 31u);
+            } else if (same_type && (selects ? input.Name == "in1" || input.Name == "in2" : std::ranges::contains(ComponentwiseNodes, kind))) {
+                components = any;
+            }
+            take(*link, components);
+        }
+    }
+    return alpha;
+}
+
 // A material's linked Surface inputs compiled into one program, which links with the other materials' before the material keeps it.
 struct CompiledMaterial {
     state::Entity Material;
@@ -154,7 +211,11 @@ void KeepProgram(state::Registry &r, const CompiledMaterial &m) {
         kept.Needs = program->Needs;
         for (const auto s : m.Sockets) kept.Inputs |= 1u << s;
         for (const auto type : program->Outputs) kept.Words += mx::Words(type);
-        for (const auto &image : m.Graph.Images) kept.Images.push_back(image.Read);
+        const auto alpha = ReadsImageAlpha(m.Graph.Graph, m.Graph.Images.size());
+        for (uint32_t i = 0; i < m.Graph.Images.size(); ++i) {
+            kept.Images.push_back(m.Graph.Images[i].Read);
+            if (alpha[i] && m.Graph.Images[i].Read.ImageEntity != state::Null) kept.AlphaImages.push_back(m.Graph.Images[i].Read.ImageEntity);
+        }
         kept.Attributes = program->Attributes;
     }
     for (uint32_t n = 0; n < m.Plan.Nodes.size(); ++n) {

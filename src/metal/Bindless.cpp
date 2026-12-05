@@ -1,8 +1,10 @@
 #include "metal/Bindless.h"
 #include "metal/AutoreleaseScope.h"
+#include "metal/SparseBuffer.h"
 
 #include "metal/MetalCpp.h"
 
+#include <bit>
 #include <format>
 
 namespace mtl {
@@ -16,6 +18,9 @@ BindlessSet::BindlessSet(const Context &ctx) : Ctx(ctx) {
     if (!ArgumentBuffer) throw std::runtime_error("Failed to allocate the bindless argument buffer.");
     std::memset(ArgumentBuffer->contents(), 0, sizeof(::BindlessSet));
     ctx.AddResident(ArgumentBuffer.get());
+    TextureTable = std::make_shared<SparseBuffer>(ctx, uint64_t(SlotCapacity(SlotType::Texture)) * sizeof(BindlessTexture));
+    TextureTable->Reserve(PhysicalPageBytes);
+    Entries().Texture = TextureTable->Gpu->gpuAddress();
 }
 
 namespace {
@@ -34,10 +39,17 @@ uint32_t BindlessSet::TryAllocate(SlotType type) {
     const auto index = allocator.Allocate(1).Offset;
     if (index >= SlotCapacity(type)) return InvalidSlot;
     transaction.Commit();
+    Cover({type, index});
     return index;
 }
 bool BindlessSet::Reserve(TypedSlot slot) {
-    return slot.Slot < SlotCapacity(slot.Type) && Allocators[size_t(slot.Type)].Reserve({slot.Slot, 1});
+    if (slot.Slot >= SlotCapacity(slot.Type) || !Allocators[size_t(slot.Type)].Reserve({slot.Slot, 1})) return false;
+    Cover(slot);
+    return true;
+}
+void BindlessSet::Cover(TypedSlot slot) {
+    const auto end = (uint64_t(slot.Slot) + 1u) * sizeof(BindlessTexture);
+    if (slot.Type == SlotType::Texture && end > TextureTable->ResidentBytes) TextureTable->Reserve(std::bit_ceil(end));
 }
 void BindlessSet::Release(TypedSlot slot) { Allocators[size_t(slot.Type)].Free({slot.Slot, 1}); }
 void BindlessSet::Clear(SlotType type) { Allocators[size_t(type)].Reset(); }
@@ -55,7 +67,7 @@ void BindlessSet::SetTexture(uint32_t slot, MTL::Texture *texture) {
 }
 
 void BindlessSet::SetTextureViews(uint32_t slot, MTL::Texture *linear, MTL::Texture *srgb) {
-    Entries().Texture[slot] = {linear ? linear->gpuResourceID()._impl : 0, srgb ? srgb->gpuResourceID()._impl : 0};
+    reinterpret_cast<BindlessTexture *>(TextureTable->Contents().data())[slot] = {linear ? linear->gpuResourceID()._impl : 0, srgb ? srgb->gpuResourceID()._impl : 0};
     if (linear) Ctx.AddResident(linear);
     if (srgb) Ctx.AddResident(srgb);
 }

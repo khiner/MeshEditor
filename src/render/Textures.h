@@ -20,9 +20,9 @@ struct ActiveSamplerAnisotropy {
     float Value{1.f};
 };
 
-// How the reads of an image sample it: across mip levels, decoding from sRGB, and without decoding.
+// How the reads of an image sample it: across mip levels, decoding from sRGB, without decoding, and whether any takes its alpha.
 struct ImageUse {
-    bool Mips, Srgb, Linear;
+    bool Mips, Srgb, Linear, Alpha;
     bool operator==(const ImageUse &) const = default;
 };
 // The GPU texture of an image node that some read samples, at the image's slot, or none for an image that failed to load.
@@ -32,6 +32,13 @@ struct TextureEntry {
     uint32_t Slot;
     ImageUse Use;
     mtl::Texture Texture, View;
+    // The image's own extent, whether it holds alpha, and the bits of each texel its uncompressed texture stores.
+    mtl::Extent2D Extent{};
+    bool Alpha{false};
+    uint32_t TexelBits{0};
+    // The mip levels the texture budget drops from the image, and whether its texture holds BC6H blocks.
+    uint32_t Drop{0};
+    bool Compressed{false};
 };
 
 struct TextureStore {
@@ -88,14 +95,17 @@ std::vector<std::byte> ReadbackImageRgba8(const mtl::Context &, const mtl::Textu
 
 // The texture of the image node in the encoding the read decodes, or null for an image no material or op read samples.
 MTL::Texture *TextureOf(const TextureStore &, const ImageRead &);
-// The images whose textures a sync uploaded or released, and the reason of each upload that failed.
+// The images whose textures a sync uploaded or released, the reason of each upload that failed, and how the texture budget reduced the uploads.
 struct TextureSync {
     std::vector<state::Entity> Changed;
     std::vector<std::string> Failures;
+    std::optional<std::string> Reduction;
 };
 // Uploads each image that a read of a material record or of `op_reads` samples, once, in the encodings and with the mip levels its reads take.
+// A record's read takes the image's alpha, and an op's read takes it where `alpha_images` holds the image.
 // Releases the texture of each image no read samples.
-TextureSync SyncTextures(state::Registry &, std::span<const ImageRead> op_reads);
+// The read images' textures fit half of the GPU's working set: whole and uncompressed if they fit, else BC6H compressed where the image is half-float and no read takes an alpha it holds, whole if that fits and else no wider than one power-of-two size.
+TextureSync SyncTextures(state::Registry &, std::span<const ImageRead> op_reads, std::span<const state::Entity> alpha_images);
 // Holds the texture slot of each image node and releases every other one, and releases each texture whose image no longer holds its slot.
 void ReserveImageSlots(state::Registry &);
 // Decodes and prefilters the image light's source into cubemaps at two new cube sampler slots.

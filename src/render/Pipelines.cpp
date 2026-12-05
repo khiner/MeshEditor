@@ -302,6 +302,7 @@ Pipelines::Pipelines(mtl::LibraryCache &libraries)
       EquirectToCubemap{libraries, {"IblPrefilter.metal", "EquirectToCubemapKernel"}},
       DiffuseIrradiance{libraries, {"IblPrefilter.metal", "DiffuseIrradianceKernel"}},
       SpecularPrefilter{libraries, {"IblPrefilter.metal", "SpecularPrefilterKernel"}},
-      MipDownsample{libraries, {"MipDownsample.metal", "MipDownsampleKernel"}} {}
+      MipDownsample{libraries, {"MipDownsample.metal", "MipDownsampleKernel"}},
+      Bc6hEncode{libraries, {"Bc6hEncode.metal", "Bc6hEncodeKernel"}} {}
 
 Pipelines &GetPipelines(state::Registry &r) { return r.Resources.get<mtl::Gpu>().emplace<Pipelines>(r.Resources.get<mtl::LibraryCache>()); }

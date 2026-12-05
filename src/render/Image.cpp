@@ -1,6 +1,7 @@
 #include "render/Image.h"
 #include "File.h"
 #include "Variant.h"
+#include "action/Errors.h"
 #include "mesh/MeshStore.h"
 #include "metal/Bindless.h"
 #include "project/Assets.h"
@@ -10,8 +11,13 @@
 
 #include <format>
 state::Entity AddImage(state::Registry &r, std::variant<std::string, std::vector<std::byte>> source, MimeType mime_type, std::string name) {
+    const auto slot = r.Resources.get<mtl::BindlessSet>().TryAllocate(SlotType::Texture);
+    if (slot == InvalidSlot) {
+        auto message = std::format("The document holds more than {} images, which is as many as Metal binds at once.", SlotCapacity(SlotType::Texture));
+        if (const auto &messages = r.Resources.get<const action::Errors>().Messages; messages.empty() || messages.back() != message) action::FailDocument(r, std::move(message));
+    }
     const auto e = r.create();
-    r.emplace<Image>(e, std::move(source), mime_type, std::move(name), r.Resources.get<mtl::BindlessSet>().Allocate(SlotType::Texture));
+    r.emplace<Image>(e, std::move(source), mime_type, std::move(name), slot);
     return e;
 }
 

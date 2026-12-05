@@ -182,18 +182,27 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     }
     // A registry that borrows its shading leaves the textures, environments and sampler anisotropy to their owner.
     const bool owns_shading = OwnsShading(r);
-    // The textures of the images that materials and ops read upload before the graphs cook, which sample them.
-    if (owns_shading && (pass == EventPass::Restore || !render_changes.Textures.empty() || AnyChanged(render_changes.Materials))) {
+    // The textures of the images that materials and ops read upload after the material programs compile, which tell the channels they read, and before the graphs cook, which sample them.
+    const auto sync_textures = [&] {
+        if (!owns_shading || (pass != EventPass::Restore && render_changes.Textures.empty() && !AnyChanged(render_changes.Materials))) return;
         std::vector<ImageRead> op_reads;
-        for (const auto [_, op] : r.view<const graph::Op>().each()) op_reads.append_range(op.Images | std::views::values);
-        auto sync = SyncTextures(r, op_reads);
+        // The program of a material graph tells which of its ops' reads take alpha, and every other op's read takes it.
+        std::vector<state::Entity> alpha_images;
+        for (const auto [e, op] : r.view<const graph::Op>().each()) {
+            op_reads.append_range(op.Images | std::views::values);
+            const auto *node = r.try_get<const graph::GraphNode>(e);
+            if (!node || !r.all_of<graph::MaterialGraph>(node->Graph)) alpha_images.append_range(op.Images | std::views::values | std::views::transform(&ImageRead::ImageEntity));
+        }
+        for (const auto [_, program] : r.view<const graph::MaterialProgram>().each()) alpha_images.append_range(program.AlphaImages);
+        auto sync = SyncTextures(r, op_reads, alpha_images);
         for (auto &failure : sync.Failures) action::Fail(r, std::move(failure));
+        if (sync.Reduction) action::Warn(r, std::move(*sync.Reduction));
         if (!sync.Changed.empty()) {
             NoteImageTextures(r, sync.Changed);
             graph::NotePatternImages(r, sync.Changed);
             request();
         }
-    }
+    };
     // Pending assignments and the active variant's materials write to the drawn records before the graphs cook, which read the materials each mesh draws.
     for (const auto mesh_entity : mesh_changes.Material) {
         const auto *assignment = r.valid(mesh_entity) && r.all_of<EvaluatedMesh>(mesh_entity) ? r.try_get<const MeshMaterialAssignment>(mesh_entity) : nullptr;
@@ -216,6 +225,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     // The material graphs settle before the graphs cook, which read the attributes each material samples, and again after, for the attribute tables of the cooked records.
     const auto settle_geometry_graphs = [&] {
         graph::SettleMaterialGraphs(r);
+        sync_textures();
         SettleGeometryGraphs(r, pass);
         graph::SettleMaterialGraphs(r);
         if (pass != EventPass::Restore) CollectUnplacedSubgraphs(r);

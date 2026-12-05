@@ -14,6 +14,7 @@ class SamplerState;
 namespace mtl {
 // Tier-2 argument buffer mirroring the shader BindlessSet.
 // Every resource it references is resident on the queue.
+// The texture table maps pages as slots past its end are allocated, at an address that stays fixed.
 struct BindlessSet {
     explicit BindlessSet(const Context &);
     ~BindlessSet();
@@ -41,9 +42,12 @@ struct BindlessSet {
 
 private:
     ::BindlessSet &Entries() const;
+    // Maps the texture table's pages through the slot.
+    void Cover(TypedSlot);
 
     const Context &Ctx;
     NS::SharedPtr<MTL::Buffer> ArgumentBuffer;
+    std::shared_ptr<SparseBuffer> TextureTable;
     std::array<RangeAllocator, SlotTypeCount> Allocators;
 };
 

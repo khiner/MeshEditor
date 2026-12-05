@@ -28,6 +28,7 @@ struct ImageRead {
 };
 
 // Creates an image node at a new texture slot.
+// Past the slots Metal binds at once, the node holds no slot and the document fails.
 state::Entity AddImage(state::Registry &, std::variant<std::string, std::vector<std::byte>> source, MimeType, std::string name);
 // Creates an image node of the image file, or returns why it cannot.
 std::expected<state::Entity, std::string> AddImageFile(state::Registry &, const std::filesystem::path &);

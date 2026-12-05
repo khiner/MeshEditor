@@ -57,7 +57,7 @@ void RegisterRenderStoreHandlers(state::Registry &r) {
     }>();
     // An image's texture slot goes with it, and a restore reserves the slots of the images it keeps.
     r.on_destroy<Image, [](state::Registry &r, state::Entity e) {
-        if (!r.Restoring) r.Resources.get<mtl::BindlessSet>().Release({SlotType::Texture, r.get<const Image>(e).Slot});
+        if (!r.Restoring && r.get<const Image>(e).Slot != InvalidSlot) r.Resources.get<mtl::BindlessSet>().Release({SlotType::Texture, r.get<const Image>(e).Slot});
     }>();
     r.on_destroy<RenderInstance, [](state::Registry &r, state::Entity e) {
         const auto &ri = r.get<const RenderInstance>(e);

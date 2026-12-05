@@ -127,6 +127,8 @@ struct Pipelines {
     mtl::ComputePipeline EquirectToCubemap, DiffuseIrradiance, SpecularPrefilter;
     // Fills a texture's mip chain from its first level.
     mtl::ComputePipeline MipDownsample;
+    // Encodes the BC6H blocks of a half-float texture level.
+    mtl::ComputePipeline Bc6hEncode;
 };
 
 // Returns the pipeline set, compiling every pipeline on first use.
