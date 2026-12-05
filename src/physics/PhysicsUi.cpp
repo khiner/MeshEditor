@@ -270,13 +270,10 @@ void physics_ui::RenderSimulation(state::Registry &r) {
                     Dummy({cell_sz, cell_sz});
                     if (IsItemHovered()) {
                         const auto rn = filter_label(row), cn = filter_label(col);
-                        BeginTooltip();
-                        Text("%s \xe2\x86\x92 %s: %s", rn.c_str(), cn.c_str(), ab ? "allows" : "vetoes");
-                        Text("%s \xe2\x86\x92 %s: %s", cn.c_str(), rn.c_str(), ba ? "allows" : "vetoes");
-                        Separator();
-                        const bool both = ab && ba;
-                        TextColored(both ? ImVec4{0.4f, 0.9f, 0.4f, 1} : ImVec4{0.9f, 0.4f, 0.4f, 1}, "Effective: %s", both ? "collides" : (ab != ba ? "blocked (one side vetoes)" : "blocked"));
-                        EndTooltip();
+                        static std::string label, help;
+                        label = std::format("{} and {}", rn, cn);
+                        help = std::format("{} {} {}. {} {} {}. The pair {}.", rn, ab ? "allows" : "vetoes", cn, cn, ba ? "allows" : "vetoes", rn, ab && ba ? "collides" : "is blocked");
+                        ui::Hovered = {.Label = label.c_str(), .Help = help.c_str()};
                     }
                     PopID();
                 }

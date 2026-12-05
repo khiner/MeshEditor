@@ -1995,13 +1995,13 @@ void RecordHover(const state::Registry &r, const NodesPanel &panel, const NodePa
         ui::Hovered = {.Label = "Parameters", .Path = type, .Help = "Hover to show the sockets of the node's value parameters. Drop a wire here to link it to one of them."};
     } else {
         const auto socket = NodeSockets(view, hit.Node)[hit.Socket];
-        if (const auto *label = LabelOf(view, hit.Node, hit.Socket); !view.Authored && *label) SetTooltip("%s", label);
+        const auto *label = LabelOf(view, hit.Node, hit.Socket);
         const bool held = panel.DragNode == hit.Node && panel.DragSocket == hit.Socket;
         const bool dimmed = panel.Drag == NodeDrag::Wire && !held && !Accepts(r, view, panel.DragNode, panel.DragSocket, hit.Node, hit.Socket);
         const bool linked = socket.Direction == SocketDirection::In && IsLinked(view, hit.Node, hit.Socket);
         const auto *port = op ? DeclaredPort(op->Node, declaration, socket.Name, socket.Direction == SocketDirection::In) : nullptr;
         ui::Hovered = {
-            .Label = view.Authored ? LabelOf(view, hit.Node, hit.Socket) : "Reference",
+            .Label = view.Authored || *label ? label : "Reference",
             .Path = type,
             .Type = SocketTypeText(socket),
             // A linked input's parameter value is unused, so its help says how to move the link.
