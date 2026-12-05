@@ -2,6 +2,7 @@
 #include "metal/AutoreleaseScope.h"
 
 #include "Profile.h"
+#include "action/Errors.h"
 #include "mesh/MeshStore.h"
 #include "render/GpuBuffers.h"
 #include "state/Registry.h"
@@ -41,6 +42,20 @@ bool ViewportImageReady(const Viewport &viewport) {
     return extent.Width != 0 && extent.Height != 0;
 }
 
+void CompleteViewportImages(state::Registry &r) {
+    const auto incomplete = [&] {
+        return std::ranges::any_of(r.view<const Viewport>(), [&](state::Entity viewport) {
+            const auto &live = r.get<const Viewport>(viewport);
+            const auto &targets = live.Targets;
+            return ViewportImageReady(live) && ((targets.Patterns && targets.Patterns->Overflowed) || (targets.RayTracing && targets.RayTracing->Overflowed));
+        });
+    };
+    while (incomplete()) {
+        SubmitViewports(r);
+        WaitForRender(r);
+    }
+}
+
 void WaitForRender(state::Registry &r) {
     const mtl::AutoreleaseScope native_scope;
     if (const auto *preview = r.Resources.find<MaterialPreviewScene>(); preview && preview->R) WaitForRender(*preview->R);
@@ -54,7 +69,11 @@ void WaitForRender(state::Registry &r) {
     resources.InFlight = 0u;
     // A frame whose transparent fragments exceeded its fragment lists, or whose sampled pixels exceeded its ray queue, draws again with storage that holds them.
     for (const auto viewport : r.view<Viewport>()) {
-        if (r.get<const Viewport>(viewport).Targets.Patterns && r.edit<Viewport>(viewport).Targets.FitFragmentLists()) r.edit<Viewport>(viewport).RenderRequested = true;
+        if (r.get<const Viewport>(viewport).Targets.Patterns) {
+            const auto fit = r.edit<Viewport>(viewport).Targets.FitFragmentLists();
+            if (fit == RenderTargets::FragmentFit::Overflowed) r.edit<Viewport>(viewport).RenderRequested = true;
+            else if (fit == RenderTargets::FragmentFit::Exhausted) action::Fail(r, "The blended surfaces in view have more fragments than the fragment lists can hold, so some draw without the inputs their materials compute.");
+        }
         if (r.get<const Viewport>(viewport).Targets.RayTracing && r.edit<Viewport>(viewport).Targets.FitRayQueue()) r.edit<Viewport>(viewport).RenderRequested = true;
     }
     r.Resources.get<GpuBuffers>().Ctx.ReclaimRetiredBuffers();

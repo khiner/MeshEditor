@@ -592,17 +592,6 @@ constexpr std::pair<MeshletRoute, MTL::CullMode> VisibilityRoutes[]{
     {MeshletRoute::Coverage, MTL::CullModeNone},
 };
 
-void DrawVisibilityMeshlets(
-    mtl::RenderEncoder encoder, const GpuBuffers &buffers, const MainPipeline &main,
-    bool transmission
-) {
-    for (const auto [route, cull] : VisibilityRoutes) {
-        (route == MeshletRoute::Coverage ? main.MeshletVisibilityCoverage : main.MeshletVisibilityOpaque).Bind(encoder);
-        SetCullMode(encoder, cull);
-        DrawMeshletList(encoder, buffers, uint32_t(route), 0u, transmission, true);
-    }
-}
-
 void RecordDepthPyramid(
     mtl::ComputeEncoder encoder, const mtl::BindlessSet &slots, const GpuBuffers &buffers, const Viewport &viewport, const Pipelines &pipelines,
     const RenderTargets::ScreenT::Pyramid &pyramid, uint32_t pyramid_sampler, uint32_t first_level,
@@ -1132,7 +1121,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     auto &patterns = r.Resources.get<MaterialPatterns>();
     const auto main_extent = targets.Screen->SceneColorImage.Extent;
     // The ray kernels list at most one sample for each entry of the ray queue.
-    auto *const pattern_targets = targets.EnsurePatternResources(r.Resources.get<const mtl::Context>(), buffers.Ctx, HasFeature(pbr_features, PbrFeature::Patterns) ? patterns.Words : 0u, ray_targets ? ray_targets->RayCapacity * ray_lobes : 0u, viewport.Shading.TransparentPatterns);
+    auto *const pattern_targets = targets.EnsurePatternResources(r.Resources.get<const mtl::Context>(), buffers.Ctx, HasFeature(pbr_features, PbrFeature::Patterns) ? patterns.Words : 0u, ray_targets ? ray_targets->RayCapacity * ray_lobes : 0u, viewport.Shading.TransparentPatterns || (ray_tracing && usage.Coverage));
     const auto timeline_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
     for (auto *view : {&canonical, &ray_view}) {
         view->PatternWordSlot = pattern_targets ? pattern_targets->Words->Slot : InvalidSlot;
@@ -1159,7 +1148,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const auto kernel = [&](const char *name) { return mtl::ComputePipeline{libraries, {"SurfacePattern.metal", name}}; };
         gpu.emplace<PatternPasses>(
             kernel("SurfacePatternClassify"), kernel("SurfacePatternArguments"), kernel("SurfacePatternHitArguments"),
-            driver("SurfacePatternDriver"), driver("SurfacePatternHitDriver")
+            driver("SurfacePatternDriver"), driver("SurfacePatternHitDriver"), driver("SurfacePatternUnderDriver")
         );
     }
     const auto *pbr = show_rendered ? &pipelines.Main.Compiler.Variant(pbr_features, r.Resources.get<mtl::Gpu>().find<mtl::ProgramRegistry>()) : nullptr;
@@ -1167,6 +1156,22 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool opaque_layer = pbr && pbr->OpaqueLayer && viewport.Rays->PreviousCameraInsideMedium();
     mtl::RenderEncoder encoder;
     const auto draw_quad = [&] { encoder->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, NS::UInteger(0), NS::UInteger(4)); };
+    // The programs of the patterned blended materials compute the inputs of their fragments in front of `depth`, which each pixel lists.
+    const auto list_pattern_fragments = [&](mtl::DepthAttachment depth) {
+        pattern_targets->Listed = true;
+        auto *words = **pattern_targets->Words;
+        const auto &lists = pattern_targets->Fragments;
+        const auto blit = chain.BeginBlit(MTL::StageFragment);
+        blit->fillBuffer(words, NS::Range::Make(0, sizeof(uint32_t)), 0);
+        blit->fillBuffer(words, NS::Range::Make(uint64_t(lists.Heads) * sizeof(uint32_t), uint64_t(lists.Entries - lists.Heads) * sizeof(uint32_t)), 0xFF);
+        const auto pass = mtl::MakePassDescriptor({}, depth);
+        encoder = encode::BeginScenePass(chain, pass.get(), "SurfacePatternList", {{MTL::StageBlit | MTL::StageDispatch, MTL::StageMesh | MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
+        mtl::Bind(encoder, *pbr->PatternList, BufferIndex_PatternPrograms);
+        // A fragment resolves its triangle from its key to read named attributes.
+        encode::SetFragmentPushConstants(encoder, encode::VisibilityDecodePc(buffers));
+        if (real_transmission) DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Transmission));
+        DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Blend));
+    };
     const auto decode_visibility = [&] {
         encoder.Cmd->SetTexture(*targets.Screen->VisibilityImage, 0u);
         encode::SetPushConstants(encoder, encode::VisibilityDecodePc(buffers));
@@ -1192,8 +1197,8 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         signature_view.PendingTranslation = {};
         signature_view.PendingRotation = quat{1, 0, 0, 0};
         signature_view.PendingScale = vec3{1};
-        // The pattern words' buffer and where its fragment lists start follow the ray queue's capacity, which changes nothing a frame shades.
-        signature_view.PatternWordSlot = signature_view.PatternFragmentHeads = signature_view.PatternFragmentEntries = signature_view.PatternFragmentWords = 0u;
+        // The pattern words' buffer, where its fragment lists start and how many fragments they hold follow the ray queue's capacity and the listed count, which change nothing a frame shades.
+        signature_view.PatternWordSlot = signature_view.PatternFragmentHeads = signature_view.PatternFragmentEntries = signature_view.PatternFragmentWords = signature_view.PatternFragmentCapacity = 0u;
         std::vector<std::byte> shading;
         const auto append = [&](const auto &value) { shading.append_range(BytesOf(value)); };
         append(signature_view);
@@ -1331,9 +1336,37 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const uint32_t pyramid = !opaque_layer && !film_layer && show_fill && !xray && phase == RenderPhase::Full && targets.Screen->DepthPyramidValid && !disocclusion_possible ? samplers.DepthPyramid : InvalidSlot;
         record_cull(pyramid);
     }
+    // Under rays the nearest blended surface draws into visibility after the opaque surfaces.
+    const bool ray_blends = ray_tracing && usage.Coverage;
+    // Between the two, the walks behind blended camera surfaces get the inputs that the patterns of the surfaces they pass compute.
+    // The blended fragments in front of the other surfaces list them, and so does the surface a blended surface covers.
+    const bool ray_lists = ray_blends && need_visibility && show_rendered && pattern_targets && pattern_targets->Fragments.Capacity;
     // Overlay depth needs a cleared visibility depth even without meshlets.
     if (need_visibility || overlay_scene_depth || phase == RenderPhase::BlurFast) {
-        RecordMeshletVisibilityPass(chain, slots, pipelines, viewport, buffers, real_transmission, ubo_offset, {});
+        RecordMeshletVisibilityPass(chain, slots, pipelines, viewport, buffers, real_transmission, ray_blends && !ray_lists, ubo_offset, {});
+    }
+    if (ray_lists) {
+        auto &behind = pattern_targets->OpaqueVisibility;
+        if (!behind) behind = mtl::CreateTexture2D(chain.Cmd.Ctx, mtl::Format::Uint, main_extent, MTL::TextureUsageShaderRead);
+        chain.BeginBlit(MTL::StageFragment)->copyFromTexture(*targets.Screen->VisibilityImage, 0, 0, MTL::Origin(0, 0, 0), MTL::Size(main_extent.Width, main_extent.Height, 1), *behind, 0, 0, MTL::Origin(0, 0, 0));
+        list_pattern_fragments(mtl::LoadDepth(*targets.Screen->VisibilityDepth));
+        {
+            // The blended surfaces draw over the visibility of the others, covering where their alpha is positive.
+            // The pass writes the visibility depth, so it waits for the passes before it that test against that depth.
+            const auto &screen = *targets.Screen;
+            const std::array colors{mtl::LoadColor(*screen.VisibilityImage)};
+            const auto pass = mtl::MakePassDescriptor(colors, mtl::LoadDepth(*screen.VisibilityDepth));
+            const auto blend = encode::BeginScenePass(chain, pass.get(), "MeshletVisibilityBlend", {{MTL::StageDispatch, MTL::StageMesh | MTL::StageFragment}, {MTL::StageFragment, MTL::StageFragment}}, screen.VisibilityImage.Extent, slots, buffers, viewport, ubo_offset);
+            main.MeshletVisibilityCoverage.Bind(blend);
+            SetCullMode(blend, MTL::CullModeNone);
+            DrawMeshletList(blend, buffers, uint32_t(MeshletRoute::Blend), 0u, false, true);
+        }
+        const auto compute = chain.BeginCompute("SurfacePatternUnder", MTL::StageFragment);
+        encode::BindScene(compute, slots, buffers, viewport, ubo_offset);
+        encode::SetPushConstants(compute, encode::VisibilityDecodePc(buffers));
+        BindTextures(chain.Cmd, 0, {*targets.Screen->VisibilityImage, *behind});
+        mtl::Bind(compute, gpu.get<const PatternPasses>().UnderDriver, BufferIndex_Programs);
+        compute->dispatchThreads({main_extent.Width, main_extent.Height, 1}, ThreadgroupSize::Tile8);
     }
     // The programs of the patterned materials write their pixels' pattern words before the passes that shade the visibility image read them.
     if (pattern_targets && need_visibility) {
@@ -1354,13 +1387,18 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         mtl::Bind(compute, passes.Driver, BufferIndex_Programs);
         compute->dispatchThreadgroups(work.Address() + sizeof(uint32_t), {64, 1, 1});
     }
-    if (show_fill && phase == RenderPhase::Full && cull_scene_meshlets) {
-        targets.Screen->DepthPyramidViewProj = current_view_proj;
+    const bool build_pyramid = show_fill && phase == RenderPhase::Full && cull_scene_meshlets;
+    const auto record_pyramid = [&] {
         const auto compute = chain.BeginCompute("DepthPyramidFinal", MTL::StageFragment);
         RecordDepthPyramid(
             compute, slots, buffers, viewport, pipelines, targets.Screen->DepthPyramid, samplers.DepthPyramid, 0u,
             samplers.SceneDepth, targets.Screen->VisibilityDepth.Extent, false, ubo_offset
         );
+    };
+    // A jittered depth makes no pyramid, since the next frame's jitter differs and the overlays read the unjittered depth.
+    if (build_pyramid && film_jitter == vec2{}) {
+        targets.Screen->DepthPyramidViewProj = current_view_proj;
+        record_pyramid();
         targets.Screen->DepthPyramidValid = true;
     }
     if (has_silhouette) RecordSilhouetteDepthPass(chain, slots, pipelines, viewport, buffers, ubo_offset);
@@ -1380,50 +1418,20 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
 
     // The programs of the patterned transparent materials compute their fragments' inputs before the transparent passes shade the fragments.
-    const bool pattern_fragments = pattern_targets && pattern_targets->Fragments.Capacity && show_fill && meshlet_fill && draw_scene && show_rendered && (transparent || usage.Coverage);
-    if (pattern_fragments) {
-        pattern_targets->Listed = true;
-        auto *words = **pattern_targets->Words;
-        const auto &lists = pattern_targets->Fragments;
-        const auto blit = chain.BeginBlit(MTL::StageFragment);
-        blit->fillBuffer(words, NS::Range::Make(0, sizeof(uint32_t)), 0);
-        blit->fillBuffer(words, NS::Range::Make(uint64_t(lists.Heads) * sizeof(uint32_t), uint64_t(lists.Entries - lists.Heads) * sizeof(uint32_t)), 0xFF);
-        const auto pass = mtl::MakePassDescriptor({}, !xray ? mtl::LoadDepth(*targets.Screen->VisibilityDepth) : ScratchDepth(*targets.Screen));
-        encoder = encode::BeginScenePass(chain, pass.get(), "SurfacePatternList", {{MTL::StageBlit | MTL::StageDispatch, MTL::StageMesh | MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
-        mtl::Bind(encoder, *pbr->PatternList, BufferIndex_PatternPrograms);
-        // A fragment resolves its triangle from its key to read named attributes.
-        encode::SetFragmentPushConstants(encoder, encode::VisibilityDecodePc(buffers));
-        if (real_transmission) DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Transmission));
-        DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Blend));
-    }
+    const bool pattern_fragments = pattern_targets && pattern_targets->Fragments.Capacity && show_fill && meshlet_fill && draw_scene && show_rendered && transparent;
+    if (pattern_fragments) list_pattern_fragments(!xray ? mtl::LoadDepth(*targets.Screen->VisibilityDepth) : ScratchDepth(*targets.Screen));
 
-    const auto configure_transparency = [&](auto &pass) {
-        pass->setImageblockSampleLength(std::max(main.TransparencyInit.ImageblockSampleLength(), main.TransparencyResolve.ImageblockSampleLength()));
-        pass->setTileWidth(16);
-        pass->setTileHeight(16);
-    };
-    const auto draw_transparency = [&] {
-        main.TransparencyInit.Bind(encoder);
-        draw_quad();
-        pbr->Transparent.Bind(encoder);
-        if (real_transmission) DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Transmission));
-        DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Blend));
-        // In a frame with patterned materials the forward pipeline draws the other materials' triangles, and the pattern pipeline draws theirs.
-        if (pattern_fragments) {
-            pbr->TransparentPatterns->Bind(encoder);
-            if (real_transmission) DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Transmission));
-            DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Blend));
-        }
-        main.TransparencyResolve.Bind(encoder);
-        draw_quad();
-    };
     {
         const std::array colors{
             mtl::ClearColor(*targets.Screen->SceneColorImage),
         };
         const auto depth = show_fill && meshlet_fill && !xray ? mtl::LoadDepth(*targets.Screen->VisibilityDepth) : ScratchDepth(*targets.Screen);
         const auto pass = mtl::MakePassDescriptor(colors, depth);
-        if (transparent) configure_transparency(pass);
+        if (transparent) {
+            pass->setImageblockSampleLength(std::max(main.TransparencyInit.ImageblockSampleLength(), main.TransparencyResolve.ImageblockSampleLength()));
+            pass->setTileWidth(16);
+            pass->setTileHeight(16);
+        }
         encoder = encode::BeginScenePass(
             chain, pass.get(), draw_scene ? "ScenePass" : "SceneDepthPass",
             {{MTL::StageAccelerationStructure, MTL::StageFragment}, {MTL::StageDispatch, MTL::StageVertex | MTL::StageMesh | MTL::StageFragment}, {MTL::StageFragment | MTL::StageBlit, MTL::StageFragment}},
@@ -1450,7 +1458,21 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                     pbr->Visibility.Bind(encoder);
                     decode_visibility();
                 }
-                if (transparent) draw_transparency();
+                if (transparent) {
+                    main.TransparencyInit.Bind(encoder);
+                    draw_quad();
+                    pbr->Transparent.Bind(encoder);
+                    if (real_transmission) DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Transmission));
+                    DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Blend));
+                    // In a frame with patterned materials the forward pipeline draws the other materials' triangles, and the pattern pipeline draws theirs.
+                    if (pattern_fragments) {
+                        pbr->TransparentPatterns->Bind(encoder);
+                        if (real_transmission) DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Transmission));
+                        DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Blend));
+                    }
+                    main.TransparencyResolve.Bind(encoder);
+                    draw_quad();
+                }
             } else if (xray_fill && draw_scene) {
                 main.TransparencyInit.Bind(encoder);
                 draw_quad();
@@ -1722,16 +1744,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 RecordFastGi(chain, main, rt, *targets.Screen, previous, next, gi_pc);
             } else rt.FastGI.reset();
             if (denoise) copy_image(MTL::StageDispatch, targets.Screen->SceneColorImage, rt.Feedback);
-            // Secondary hits reuse the unobscured background above. Composite the camera layers
-            // at the same jittered pose and depth as the background before filtering the film.
-            if (usage.Coverage) {
-                const std::array colors{mtl::LoadColor(*targets.Screen->SceneColorImage)};
-                const auto pass = mtl::MakePassDescriptor(colors, mtl::LoadDepth(*targets.Screen->VisibilityDepth));
-                configure_transparency(pass);
-                encoder = encode::BeginScenePass(chain, pass.get(), "RayTransparency", {{MTL::StageDispatch | MTL::StageBlit | MTL::StageFragment | MTL::StageAccelerationStructure, MTL::StageMesh | MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
-                viewport.Rays->Bind(chain.Cmd, hit_instances);
-                draw_transparency();
-            }
             if (denoise) {
                 const auto accumulate = chain.BeginCompute("RayAccumulate", MTL::StageDispatch | MTL::StageBlit | MTL::StageFragment);
                 const bool reproject_film = sample == 0 && history_valid && scene_changed;
@@ -1746,7 +1758,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                         if (viewport.Rays->HasDeformationHistory()) viewport.Rays->BindPreviousPositions(chain.Cmd);
                         else accumulate.Cmd->SetBuffer(*rt.RayQueue, 0, 12);
                     }
-                    accumulate.Cmd->SetBytes(RayFilmReprojectPushConstants{film, camera_view_proj, rt.PreviousCameraProj, rt.PreviousViewProj, clip_to_world, Inverse(rt.PreviousViewProj), uint32_t(object_motion), visibility_pc, uint32_t(viewport.Rays->HasDeformationHistory()), uint32_t(ray_glass || usage.Coverage || usage.BlendedTransmission)}, 1);
+                    accumulate.Cmd->SetBytes(RayFilmReprojectPushConstants{film, camera_view_proj, rt.PreviousCameraProj, rt.PreviousViewProj, clip_to_world, Inverse(rt.PreviousViewProj), uint32_t(object_motion), visibility_pc, uint32_t(viewport.Rays->HasDeformationHistory()), uint32_t(ray_glass || usage.BlendedTransmission)}, 1);
                     BindTextures(chain.Cmd, 4, {*next.Geometry, *previous.Geometry, *next.Normal, *previous.Normal, *targets.Screen->VisibilityDepth, *next.MaterialValidity, *previous.MaterialValidity});
                 } else accumulate.Cmd->SetBytes(film, 1);
                 rt.FilmWeight += film.Weight;
@@ -1762,12 +1774,27 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
 
     if (ray_tracing && draw_scene) viewport.Rays->CapturePositions(chain, buffers);
 
+    const bool meshlet_edit_overlay_drawn = show_overlays &&
+        buffers.FlagWork(uint32_t(MeshletInstanceFlag::EditOverlay)).Meshlets > 0;
+    const bool overlay_jobs = show_overlays && buffers.OverlayJobs.UsedSize > 0u &&
+        (settings.Overlays.Extras || settings.Selection.BoundingBoxes || settings.Selection.TetWireframe);
+    const bool draw_origins = show_overlays && settings.Overlays.Origins && (!r.view<const Selected>().empty() || !r.view<const Active>().empty());
+    const bool overlay_pass_needed = has_silhouette ||
+        (show_overlays && settings.Overlays.Grid) ||
+        meshlet_edit_overlay_drawn || element_overlay_meshlets > 0u || vertex_overlays || wire_meshlets ||
+        overlay_jobs ||
+        normal_meshlets > 0u || bone_meshlets > 0u || draw_origins;
     if (ubo_offset != canonical_ubo_offset) {
         ubo_offset = canonical_ubo_offset;
         if (film_jitter != vec2{}) {
-            if (cull_scene_meshlets) record_cull(InvalidSlot);
-            if (need_visibility || overlay_scene_depth) RecordMeshletVisibilityPass(chain, slots, pipelines, viewport, buffers, real_transmission, ubo_offset, {});
-            if (has_silhouette) RecordSilhouetteDepthPass(chain, slots, pipelines, viewport, buffers, ubo_offset);
+            // The overlays and the fast motion blur read the scene's visibility and depth at the unjittered view, which the rays' jittered view replaced.
+            if ((draw_overlays && overlay_pass_needed) || phase == RenderPhase::BlurFast) {
+                if (cull_scene_meshlets) record_cull(InvalidSlot);
+                if (need_visibility || overlay_scene_depth) RecordMeshletVisibilityPass(chain, slots, pipelines, viewport, buffers, real_transmission, ray_blends, ubo_offset, {});
+                if (has_silhouette) RecordSilhouetteDepthPass(chain, slots, pipelines, viewport, buffers, ubo_offset);
+                // The edit overlay cull and the vertex overlays test against the pyramid of the unjittered depth.
+                if (build_pyramid && !overlays_through && !xray && (meshlet_edit_overlay_drawn || vertex_overlays)) record_pyramid();
+            }
             targets.Screen->DepthPyramidValid = false;
         }
     }
@@ -1786,10 +1813,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         return;
     }
 
-    const bool meshlet_edit_overlay_drawn = show_overlays &&
-        buffers.FlagWork(uint32_t(MeshletInstanceFlag::EditOverlay)).Meshlets > 0;
-    const bool overlay_jobs = show_overlays && buffers.OverlayJobs.UsedSize > 0u &&
-        (settings.Overlays.Extras || settings.Selection.BoundingBoxes || settings.Selection.TetWireframe);
     if (wire_meshlets) {
         buffers.WireCoverageBuffer.SetCount<uint32_t>(main_extent.Width * main_extent.Height);
         { // Four independent 8-bit coverage maxima share one word.
@@ -1835,12 +1858,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                                                                       });
     }
 
-    const bool draw_origins = show_overlays && settings.Overlays.Origins && (!r.view<const Selected>().empty() || !r.view<const Active>().empty());
-    const bool overlay_pass_needed = has_silhouette ||
-        (show_overlays && settings.Overlays.Grid) ||
-        meshlet_edit_overlay_drawn || element_overlay_meshlets > 0u || vertex_overlays || wire_meshlets ||
-        overlay_jobs ||
-        normal_meshlets > 0u || bone_meshlets > 0u || draw_origins;
     if (overlay_pass_needed) {
         const std::array overlay_colors{
             has_silhouette ? mtl::DiscardColor(*targets.Screen->OverlayColorImage) : mtl::ClearColor(*targets.Screen->OverlayColorImage),
@@ -1993,13 +2010,13 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
 
     if (phase == RenderPhase::BlurFast) {
         // Refraction and overlays have finished reading opaque visibility.
-        if ((real_transmission || (ray_tracing && usage.Coverage)) && meshlet_fill) {
+        if (real_transmission && meshlet_fill) {
             const std::array colors{mtl::LoadColor(*targets.Screen->VisibilityImage)};
             const auto pass = mtl::MakePassDescriptor(colors, mtl::LoadDepth(*targets.Screen->VisibilityDepth));
             const auto visibility = encode::BeginScenePass(chain, pass.get(), "BlurTransmissionVisibility", {{MTL::StageFragment, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
             main.MeshletVisibilityCoverage.Bind(visibility);
             SetCullMode(visibility, MTL::CullModeNone);
-            DrawMeshletList(visibility, buffers, uint32_t(real_transmission ? MeshletRoute::Transmission : MeshletRoute::Blend), 0u, false, true);
+            DrawMeshletList(visibility, buffers, uint32_t(MeshletRoute::Transmission), 0u, false, true);
         }
         RecordMotionBlurPostFx(r, viewport, chain, ubo_offset);
     }
@@ -2080,9 +2097,10 @@ void DrawOverlayJobs(
     encoder->drawMeshThreadgroups((*buffers.OverlayJobDispatchArgs)->gpuAddress(), MTL::Size(1, 1, 1), MTL::Size(uint32_t(OverlayDispatch::LineGroupLines) * 2u, 1, 1));
 }
 
+// Clears the visibility and its depth, so it waits for the fragment work before it that reads them.
 void RecordMeshletVisibilityPass(
     mtl::PassChain &chain, const mtl::BindlessSet &slots, const Pipelines &pipelines, const Viewport &viewport,
-    GpuBuffers &buffers, bool transmission, uint32_t ubo_offset, std::optional<PixelRect> scissor
+    GpuBuffers &buffers, bool transmission, bool blended, uint32_t ubo_offset, std::optional<PixelRect> scissor
 ) {
     const auto &main = pipelines.Main;
     const auto &targets = viewport.Targets;
@@ -2091,11 +2109,22 @@ void RecordMeshletVisibilityPass(
     };
     const auto pass = mtl::MakePassDescriptor(colors, mtl::ClearDepth(*targets.Screen->VisibilityDepth));
     const auto encoder = encode::BeginScenePass(
-        chain, pass.get(), "MeshletVisibility", {{MTL::StageDispatch, MTL::StageMesh}},
+        chain, pass.get(), "MeshletVisibility", {{MTL::StageDispatch, MTL::StageMesh}, {MTL::StageFragment, MTL::StageFragment}},
         targets.Screen->VisibilityImage.Extent, slots, buffers, viewport, ubo_offset
     );
     if (scissor) encoder->setScissorRect({scissor->Origin.x, scissor->Origin.y, scissor->Extent.x, scissor->Extent.y});
-    if (buffers.MeshletInstanceCount > 0) DrawVisibilityMeshlets(encoder, buffers, main, transmission);
+    if (buffers.MeshletInstanceCount > 0) {
+        for (const auto [route, cull] : VisibilityRoutes) {
+            (route == MeshletRoute::Coverage ? main.MeshletVisibilityCoverage : main.MeshletVisibilityOpaque).Bind(encoder);
+            SetCullMode(encoder, cull);
+            DrawMeshletList(encoder, buffers, uint32_t(route), 0u, transmission, true);
+        }
+        if (blended) {
+            main.MeshletVisibilityCoverage.Bind(encoder);
+            SetCullMode(encoder, MTL::CullModeNone);
+            DrawMeshletList(encoder, buffers, uint32_t(MeshletRoute::Blend), 0u, transmission, true);
+        }
+    }
     buffers.VisibilityGeneration = buffers.MeshletVisibleGeneration;
 }
 

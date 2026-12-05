@@ -61,9 +61,10 @@ void RecordOverlayJobCull(
 );
 void DrawOverlayJobs(mtl::RenderEncoder, const GpuBuffers &, const MeshStore &);
 // Rasterize the current meshlet routes into the visibility/depth pair shared by shading and selection.
+// With `blended`, the blended surfaces follow the others, covering where their alpha is positive.
 void RecordMeshletVisibilityPass(
     mtl::PassChain &, const mtl::BindlessSet &, const Pipelines &, const Viewport &, GpuBuffers &,
-    bool transmission, uint32_t ubo_offset, std::optional<PixelRect> scissor
+    bool transmission, bool blended, uint32_t ubo_offset, std::optional<PixelRect> scissor
 );
 void RecordSilhouetteDepthPass(mtl::PassChain &, const mtl::BindlessSet &, const Pipelines &, const Viewport &, GpuBuffers &, uint32_t ubo_offset = 0);
 void DrawMeshlets(

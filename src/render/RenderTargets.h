@@ -115,9 +115,10 @@ struct RenderTargets {
         store::Hash128 ShadingHash{}, LightHash{};
         // The queue holds the samples of RayCapacity sampled pixels, which each completed frame's count sets.
         // Sampled is set while a submitted frame counts its sampled pixels.
+        // Overflowed holds whether the last completed frame sampled more pixels than the queue held.
         mtl::ResidentBuffer Work, RayQueue;
         uint32_t Lobes, RayCapacity;
-        bool Sampled{};
+        bool Sampled{}, Overflowed{};
     };
     std::unique_ptr<RayTracingResourcesT> RayTracing;
 
@@ -131,12 +132,15 @@ struct RenderTargets {
         std::unique_ptr<mtl::Buffer> Words;
         mtl::ResidentBuffer Work;
         std::optional<mtl::ResidentBuffer> Hits; // Laid out as `BufferIndex_PatternHits` describes
+        mtl::Texture OpaqueVisibility; // The visibility of the surfaces behind the blended ones that rays draw into visibility
         uint32_t RaySamples;
         uint32_t Ring; // The first word of the listed ray samples' words
         FragmentLists Fragments;
-        // The fragments the lists hold, which a frame starts at one per pixel and each completed frame's listed count sets.
-        // Listed is set while a submitted frame lists fragments, and Overflowed after a completed frame listed more than the lists held.
-        uint32_t FragmentCapacity{};
+        // The fragments the lists hold, which a frame starts at one per pixel and each completed frame's listed count sets, up to FragmentLimit.
+        // FragmentLimit is the most fragments whose entries and words the largest pattern words' buffer holds.
+        // Listed is set while a submitted frame lists fragments.
+        // Overflowed holds whether the last completed frame listed more fragments than the lists held.
+        uint32_t FragmentCapacity{}, FragmentLimit{};
         bool Listed{}, Overflowed{};
     };
     std::unique_ptr<PatternResourcesT> Patterns;
@@ -148,9 +152,15 @@ struct RenderTargets {
     bool EnsureMotionBlurResources(const mtl::Context &, bool fast);
     // The pattern resources with `stride` words per pixel and per listed ray sample of `ray_samples`, and with fragment lists of a fragment per pixel for `fragments`, or none for a zero stride.
     PatternResourcesT *EnsurePatternResources(const mtl::Context &, mtl::BufferContext &, uint32_t stride, uint32_t ray_samples, bool fragments);
-    // Sizes the fragment lists to the completed frame's listed count, and returns whether the frame listed more fragments than they held.
+    enum class FragmentFit : uint8_t {
+        Held, // The lists held every fragment the frame listed.
+        Overflowed, // The lists dropped fragments, and now hold the frame's count.
+        Exhausted, // The lists dropped fragments at their limit.
+    };
+    // Sizes the fragment lists to the completed frame's listed count, up to their limit.
     // The lists keep their size until the count exceeds it or falls below a quarter of it.
-    bool FitFragmentLists();
+    // An overflow starts the ray accumulation again.
+    FragmentFit FitFragmentLists();
     // Sizes the ray queue to the completed frame's sampled pixel count, and returns whether the frame sampled more pixels than it held.
     // The queue keeps its size until the count exceeds it or falls below a quarter of it.
     bool FitRayQueue();

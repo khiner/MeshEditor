@@ -115,6 +115,8 @@ void WaitForRender(state::Registry &);
 void PresentViewport(state::Registry &, state::Entity viewport);
 
 bool ViewportImageReady(const Viewport &);
+// Draws the viewports again while a ready image's last completed frame dropped transparent fragments or ray samples, so every ready image is complete.
+void CompleteViewportImages(state::Registry &);
 bool RayTracingActive(const Viewport &);
 
 // Starts H.264 recording through an `ffmpeg` subprocess.

@@ -13,9 +13,10 @@ inline float4 VisibilitySampleTexture(
     );
 }
 
+// With `blend_coverage`, a blended surface covers only where its alpha is positive.
 inline uint CoveredMeshletObject(
     const thread Scene &scene, VisibilityShadingPushConstants pc, uint primitive_id,
-    float2 pixel, bool front_facing, bool transmission, bool opaque_layer = false, bool motion_layer = false
+    float2 pixel, bool front_facing, bool transmission, bool opaque_layer = false, bool motion_layer = false, bool blend_coverage = false
 ) {
     device const BindlessSet &bindless = scene.B;
     constant SceneViewUBO &view = scene.View;
@@ -30,11 +31,17 @@ inline uint CoveredMeshletObject(
         const bool authored_front_facing = scale.x * scale.y * scale.z < 0.0f ? !front_facing : front_facing;
         if (cull_backfaces && !authored_front_facing) discard_fragment();
     }
-    const bool alpha_mask = material.AlphaMode == MaterialAlphaMode::Mask;
+    const bool alpha_mask = material.AlphaMode == MaterialAlphaMode::Mask || (blend_coverage && material.AlphaMode == MaterialAlphaMode::Blend);
     const bool transmission_mask = transmission && material.Unlit == 0u &&
         material.Transmission.Factor > 0.0f;
     const bool point_coverage = topology == uint(MeshPrimitiveTopology::Point);
     if (!alpha_mask && !transmission_mask && !point_coverage) return resolved.Instance.ObjectId;
+    // A blended triangle without an opacity texture or corner colors has its material's alpha everywhere.
+    if (material.AlphaMode == MaterialAlphaMode::Blend && alpha_mask && !transmission_mask && topology == uint(MeshPrimitiveTopology::Triangle) &&
+        material.OpacityTexture.Texture.Slot == InvalidSlot && resolved.Draw.CornerColor.Slot == InvalidSlot) {
+        if (material.BaseColorFactor.a <= 0.0f) discard_fragment();
+        return resolved.Instance.ObjectId;
+    }
 
     if (!MeshletCoarse(resolved.Meshlet)) {
         const uint logical_element = topology == uint(MeshPrimitiveTopology::Triangle) ?
@@ -52,7 +59,7 @@ inline uint CoveredMeshletObject(
         if (material.OpacityTexture.Texture.Slot != InvalidSlot) {
             alpha *= VisibilitySampleTexture(scene, resolved, coverage, material.OpacityTexture.Texture)[uint(material.OpacityTexture.Channel)];
         }
-        if (alpha < material.AlphaCutoff) discard_fragment();
+        if (material.AlphaMode == MaterialAlphaMode::Mask ? alpha < material.AlphaCutoff : alpha <= 0.0f) discard_fragment();
     }
     if (transmission_mask) {
         float transmission = material.Transmission.Factor;

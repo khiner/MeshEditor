@@ -17,10 +17,10 @@ namespace state {
 struct Registry;
 } // namespace state
 
-// An mtl::Gpu resource: the pattern pass's pipelines and the ray hit driver's, created by the first frame that draws a patterned material.
+// An mtl::Gpu resource: the pattern pass's pipelines, the ray hit driver's and the driver of the surfaces that blended surfaces cover, created by the first frame that draws a patterned material.
 struct PatternPasses {
     mtl::ComputePipeline Classify, Arguments, HitArguments;
-    mtl::ComputeDriver &Driver, &HitDriver;
+    mtl::ComputeDriver &Driver, &HitDriver, &UnderDriver;
 };
 
 // Derived: the pattern of each of the Count materials by record index, then the tables they read, while some material's graph computes inputs.

@@ -2,9 +2,11 @@
 #include "gpu/MaterialPattern.h"
 #include "gpu/RayTracingRecord.h"
 #include "gpu/SurfacePattern.h"
+#include "metal/MetalCpp.h"
 
 #include <algorithm>
 #include <bit>
+#include <limits>
 
 namespace Format = mtl::Format;
 
@@ -89,10 +91,15 @@ RenderTargets::PatternResourcesT *RenderTargets::EnsurePatternResources(const mt
         Patterns->FragmentCapacity = held;
     }
     const auto pixels = extent.Width * extent.Height;
-    if (fragments && !Patterns->FragmentCapacity) Patterns->FragmentCapacity = pixels;
-    const auto capacity = fragments ? Patterns->FragmentCapacity : 0u;
     Patterns->Ring = PatternWordsHeader + pixels * stride;
     const auto heads = Patterns->Ring + ray_samples * stride;
+    // Each listed fragment takes its key, its next entry and its words, within the largest workspace buffer and the words a word index reaches.
+    const auto words = std::min<uint64_t>(std::bit_floor(uint64_t(ctx.Device->maxBufferLength())) / sizeof(uint32_t), std::numeric_limits<uint32_t>::max());
+    const auto lists = uint64_t(heads) + pixels;
+    Patterns->FragmentLimit = uint32_t(words > lists ? std::min<uint64_t>((words - lists) / (2u + stride), std::numeric_limits<uint32_t>::max()) : 0u);
+    if (fragments && !Patterns->FragmentCapacity) Patterns->FragmentCapacity = pixels;
+    Patterns->FragmentCapacity = std::min(Patterns->FragmentCapacity, Patterns->FragmentLimit);
+    const auto capacity = fragments ? Patterns->FragmentCapacity : 0u;
     Patterns->Fragments = {.Heads = heads, .Entries = heads + (fragments ? pixels : 0u), .Words = heads + (fragments ? pixels + 2u * capacity : 0u), .Capacity = capacity};
     const auto bytes = (uint64_t(Patterns->Fragments.Words) + uint64_t(capacity) * stride) * sizeof(uint32_t);
     // A buffer only grows, so a layout under half its size takes a new one.
@@ -102,21 +109,32 @@ RenderTargets::PatternResourcesT *RenderTargets::EnsurePatternResources(const mt
     return Patterns.get();
 }
 
-bool RenderTargets::FitFragmentLists() {
-    if (!Patterns || !std::exchange(Patterns->Listed, false)) return false;
+RenderTargets::FragmentFit RenderTargets::FitFragmentLists() {
+    if (!Patterns) return FragmentFit::Held;
+    Patterns->Overflowed = false;
+    if (!std::exchange(Patterns->Listed, false)) return FragmentFit::Held;
     // The list pass counts every fragment it lists in the header's first word, including those past the lists' end.
     const auto listed = Patterns->Words->GetSpan<uint32_t>({0u, 1u})[0];
     auto &capacity = Patterns->FragmentCapacity;
-    Patterns->Overflowed = listed > capacity;
-    if (listed > capacity || listed < capacity / 4u) capacity = std::bit_ceil(std::max(listed, 1u));
-    return Patterns->Overflowed;
+    if (listed <= capacity) {
+        if (listed < capacity / 4u) capacity = std::bit_ceil(std::max(listed, 1u));
+        return FragmentFit::Held;
+    }
+    if (capacity == Patterns->FragmentLimit) return FragmentFit::Exhausted;
+    capacity = uint32_t(std::min(std::bit_ceil(uint64_t(listed)), uint64_t(Patterns->FragmentLimit)));
+    // A frame that dropped fragments leaves their surfaces' inputs out of its samples, so accumulation starts again.
+    if (RayTracing) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
+    Patterns->Overflowed = true;
+    return FragmentFit::Overflowed;
 }
 
 bool RenderTargets::FitRayQueue() {
-    if (!RayTracing || !std::exchange(RayTracing->Sampled, false)) return false;
+    if (!RayTracing) return false;
+    RayTracing->Overflowed = false;
+    if (!std::exchange(RayTracing->Sampled, false)) return false;
     const auto sampled = std::exchange(reinterpret_cast<uint32_t *>(RayTracing->Work.Contents().data())[RaySampledPixels], 0u);
     auto &capacity = RayTracing->RayCapacity;
-    const bool overflowed = sampled > capacity;
+    const bool overflowed = RayTracing->Overflowed = sampled > capacity;
     const auto extent = RayTracing->Radiance.Extent;
     if (sampled > capacity || sampled < capacity / 4u) capacity = std::min(std::bit_ceil(std::max(sampled, 1u)), extent.Width * extent.Height);
     // A frame that dropped samples leaves them out of its histories, so accumulation starts again.

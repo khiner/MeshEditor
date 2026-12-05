@@ -57,6 +57,37 @@ kernel void SurfacePatternDriver(
     CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless, view.PatternWordSlot) + PatternPixelWord(view, pixel));
 }
 
+// At each pixel where a blended surface covers the visibility of the surfaces behind it, lists the inputs that the program of the material of the surface behind computes there.
+kernel void SurfacePatternUnderDriver(
+    uint2 pixel [[thread_position_in_grid]],
+    texture2d<uint, access::read> visibility [[texture(0)]],
+    texture2d<uint, access::read> behind [[texture(1)]],
+    SCENE_ARGS,
+    constant VisibilityShadingPushConstants &pc [[buffer(BufferIndex_PushConstants)]],
+    OpPrograms programs [[buffer(BufferIndex_Programs)]]
+) {
+    if (any(pixel >= uint2(visibility.get_width(), visibility.get_height()))) return;
+    const uint id = behind.read(pixel).r;
+    if (id == visibility.read(pixel).r) return;
+    const ResolvedVisibility resolved = ResolveVisibilityId(id, bindless, view, theme, workspace, pc);
+    if (!resolved.Valid || MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle)) return;
+    const Scene scene{bindless, view, theme, workspace};
+    const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[SurfaceMaterialIndex(scene, resolved)];
+    if (pattern.Program.Index == InvalidOffset) return;
+    device uint *words = BindlessBufferMutable(uint, bindless, view.PatternWordSlot);
+    const uint entry = atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(words), 1u, memory_order_relaxed);
+    if (entry >= view.PatternFragmentCapacity) return;
+    OpPoint p, neighbors[2];
+    float2 texcoords[12];
+    PatternPoint(p, bindless, view, pattern, neighbors, texcoords);
+    PixelSurfacePoint(scene, resolved, float2(pixel) + 0.5f, pattern.Program.Needs, PatternAttributes(bindless, pattern, resolved.Instance.Mesh), p, neighbors, texcoords);
+    CallPattern(programs, bindless, pattern, p, words + view.PatternFragmentWords + entry * view.PatternStride);
+    device uint &head = words[view.PatternFragmentHeads + pixel.y * view.PatternWidth + pixel.x];
+    words[view.PatternFragmentEntries + 2u * entry] = id;
+    words[view.PatternFragmentEntries + 2u * entry + 1u] = head;
+    head = entry;
+}
+
 // Writes the dispatch arguments of the ray samples a hit kernel listed, and clears the list for the next hit kernel.
 kernel void SurfacePatternHitArguments(device uint *hits [[buffer(BufferIndex_PatternHits)]]) {
     const uint count = hits[0];

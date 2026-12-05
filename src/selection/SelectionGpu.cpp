@@ -162,7 +162,7 @@ void RecordSelectionVisibility(
     const auto &pipelines = GetPipelines(r);
     const uint32_t flags = exact_edit_geometry && r.all_of<graph::SelectionEditing>(state::Document) ? uint32_t(MeshletInstanceFlag::ElementSelection) : 0u;
     RecordMeshletCull(chain, slots, pipelines, buffers, viewport, {.Mode = mode, .RequiredInstanceFlags = flags, .ExactEditGeometry = exact_edit_geometry});
-    RecordMeshletVisibilityPass(chain, slots, pipelines, viewport, buffers, false, 0u, rect);
+    RecordMeshletVisibilityPass(chain, slots, pipelines, viewport, buffers, false, false, 0u, rect);
 }
 
 void RunSelectionPass(

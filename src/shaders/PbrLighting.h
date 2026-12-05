@@ -294,11 +294,10 @@ __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene 
 }
 
 // Scene lights with ray-traced shadows and image-based lighting, for secondary hits and for surfaces off the deferred path.
-template<bool Fragment = false>
 inline float4 ShadeSecondary(const thread Scene &scene, const thread PbrContext &ctx, uint topology, float2 point_coord, const thread RayScene &rt) {
     float4 base_color, unlit;
-    if (ShadeUnlit<Fragment>(scene, scene.View, ctx, topology, point_coord, base_color, unlit)) return unlit;
-    const PbrClosure cl = EvaluatePbrMaterial<Fragment>(scene, scene.View, ctx, base_color, rt.Lut);
+    if (ShadeUnlit<false>(scene, scene.View, ctx, topology, point_coord, base_color, unlit)) return unlit;
+    const PbrClosure cl = EvaluatePbrMaterial<false>(scene, scene.View, ctx, base_color, rt.Lut);
     const PbrAreaTerms area = AreaTerms(scene.View, cl, rt.Lut);
     uint rng = RaySeed(scene, ctx);
     float3 direct(0);
@@ -308,5 +307,5 @@ inline float4 ShadeSecondary(const thread Scene &scene, const thread PbrContext 
         direct += l.Diffuse + l.Glossy;
     });
     const PbrImageLight image = ImageLight(scene, scene.View, ctx, cl);
-    return PbrSurfaceColor<Fragment>(scene, scene.View, ctx, cl, direct + image.Diffuse + image.Glossy, image.Occlusion);
+    return PbrSurfaceColor<false>(scene, scene.View, ctx, cl, direct + image.Diffuse + image.Glossy, image.Occlusion);
 }

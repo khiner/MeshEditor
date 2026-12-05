@@ -136,6 +136,7 @@ void SaveImage(const fs::path &path, const ViewportImageRgba8 &image) {
 
 void CheckImage(Fixture &f, std::string_view name, unsigned frames = 64) {
     Draw(f, frames);
+    CompleteViewportImages(f.R);
     auto capture = ReadbackViewportImage(f.R, FirstViewport(f.R));
     if (!capture) throw std::runtime_error(capture.error());
     auto &image = *capture;

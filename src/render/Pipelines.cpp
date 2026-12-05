@@ -96,17 +96,15 @@ PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats,
         return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, PbrFunction("PbrVisibilityFragment", features), formats, std::vector<BlendState>{Blend}, DepthOff);
     };
     const bool transmission = HasFeature(mask, PbrFeature::Transmission);
-    // A blended surface traces its shadows as it shades.
-    const auto transparent = [&](const char *name) { return PbrFunction(name, raster, "pbr.metal", HasFeature(mask, PbrFeature::AlphaBlend)); };
     const bool non_triangle = HasFeature(mask, PbrFeature::NonTriangleTopology), patterns = HasFeature(mask, PbrFeature::Patterns);
     PbrVariant variant{
         .Mask = mask,
-        .Transparent = mtl::MakeMeshPipeline(libraries, patterns ? MeshletSplitVertex("MeshletForwardMesh", non_triangle) : MeshletVertex(non_triangle), transparent("PbrTransparentFragment"), formats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual),
+        .Transparent = mtl::MakeMeshPipeline(libraries, patterns ? MeshletSplitVertex("MeshletForwardMesh", non_triangle) : MeshletVertex(non_triangle), PbrFunction("PbrTransparentFragment", raster), formats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual),
         .Visibility = visibility(raster),
         .Prepass = transmission ? std::optional{visibility(raster | PbrFeature::TransmissionPrepass)} : std::nullopt,
     };
     if (patterns) {
-        variant.TransparentPatterns = mtl::MakeMeshPipeline(libraries, MeshletSplitVertex("MeshletPatternMesh", non_triangle), transparent("PbrTransparentPatternFragment"), formats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual);
+        variant.TransparentPatterns = mtl::MakeMeshPipeline(libraries, MeshletSplitVertex("MeshletPatternMesh", non_triangle), PbrFunction("PbrTransparentPatternFragment", raster), formats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual);
     }
     if (HasFeature(mask, PbrFeature::RayTracing)) {
         const auto triangles = mask & ~FeatureBit(PbrFeature::NonTriangleTopology);

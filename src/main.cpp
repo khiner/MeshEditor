@@ -1883,6 +1883,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
         const bool ui_gesture_settled = UiGestureSettled(ui_focus);
         if (const bool is_minimized = (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f); !is_minimized) {
             WaitForRender(r); // Synchronize before ImGui samples the final image.
+            CompleteViewportImages(r);
             if (driver.CaptureFrame(r, FirstViewport(r), driver.Framed(viewport_settled))) done = true;
 
 #ifdef DEBUG_BUILD
@@ -2027,6 +2028,7 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
             // Continue event processing while audio-only capture suppresses GPU rendering after initial framing.
             if (!driver.AudioOnly() || !driver.RecordingStarted) SubmitViewports(r);
             WaitForRender(r);
+            CompleteViewportImages(r);
             if (!submitted) first_frame_at = std::chrono::steady_clock::now();
             submitted = true;
         }

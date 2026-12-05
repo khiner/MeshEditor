@@ -175,6 +175,7 @@ struct Fixture : Engine {
             SubmitViewports(R);
             WaitForRender(R);
         }
+        CompleteViewportImages(R);
         const auto &image = R.get<const Viewport>(FirstViewport(R)).Targets.Screen->FinalColorImage;
         return ReadbackImageRgba8(R.Resources.get<const mtl::Context>(), image, 0, 0, image.Extent);
     }

@@ -23,7 +23,7 @@ fragment uint MeshletVisibilityPrimitiveFragment(
         .VisibleMeshletSlot = draw_pc.VisibleMeshletSlot,
     };
     const Scene scene{bindless, view, theme, workspace};
-    CoveredMeshletObject(scene, pc, primitive_id, position.xy, front_facing, draw_pc.VisibilityTransmission != 0u);
+    CoveredMeshletObject(scene, pc, primitive_id, position.xy, front_facing, draw_pc.VisibilityTransmission != 0u, false, false, true);
     return primitive_id;
 }
 
