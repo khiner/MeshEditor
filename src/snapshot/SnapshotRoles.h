@@ -4,6 +4,7 @@
 #include "state/Entity.h"
 #include "state/Slot.h"
 
+#include <functional>
 #include <vector>
 
 namespace state {
@@ -45,6 +46,10 @@ struct SnapshotEntry {
     const void *(*PageValue)(const store::Blob &, uint32_t slot){};
     void (*MovePageValue)(state::Registry &, state::Entity, store::Blob &, uint32_t slot){};
     bool (*Equal)(const void *, const void *){};
+    // Persistent only.
+    // Whether the values are equal with each entity reference of the first replaced by the reference at its place in the second, or else by the first reference of the second that `match` accepts it with, and `match` accepting each pair.
+    // Floats equal within a relative 1e-5, and quaternions within it up to sign.
+    bool (*EqualThrough)(const void *, const void *, const std::function<bool(state::Entity, state::Entity)> &match){};
     // Workspace pages include retained values and full owner identities.
     store::Blob (*CopyWorkspacePage)(const state::Registry &, uint32_t){};
     void (*EncodeWorkspacePage)(const store::Blob &, std::vector<std::byte> &){};

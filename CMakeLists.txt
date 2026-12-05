@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 4.4)
 
 include(lib/FastFEM/cmake/Compiler.cmake)
-project(MeshEditor LANGUAGES C CXX OBJCXX)
+# Each Swift compile runs on one thread.
+set(CMAKE_Swift_NUM_THREADS 1)
+project(MeshEditor LANGUAGES C CXX OBJCXX Swift)
 
 if(NOT APPLE)
     message(FATAL_ERROR "MeshEditor targets macOS on Apple Silicon.")
@@ -119,7 +121,7 @@ add_dependencies(MeshEditorPrecompilePipelines MeshEditorShaderLibraries)
 
 if(MESHEDITOR_APP)
     add_executable(MeshEditor src/main.cpp)
-    target_link_libraries(MeshEditor PRIVATE MeshEditorUi)
+    target_link_libraries(MeshEditor PRIVATE MeshEditorUi MeshEditorUsd)
     add_dependencies(MeshEditor MeshEditorPrecompilePipelines)
     rbp_copy_shaders(MeshEditor)
     mesheditor_compile_policy(MeshEditor)
@@ -127,6 +129,8 @@ if(MESHEDITOR_APP)
         GLTF_SAMPLE_ASSETS_DIR="${CMAKE_SOURCE_DIR}/external/glTF-Sample-Assets"
         GLTF_PHYSICS_DIR="${CMAKE_SOURCE_DIR}/external/glTF_Physics"
         GLTF_PHYSICAL_AUDIO_DIR="${CMAKE_SOURCE_DIR}/glTF_PhysicalAudio/samples"
+        USD_ASSETS_DIR="${CMAKE_SOURCE_DIR}/external/usd-assets"
+        USD_MUSEUM_DIR="${CMAKE_SOURCE_DIR}/external/usd-museum"
         $<$<BOOL:${MESHEDITOR_VALIDATE_ACTIONS}>:VALIDATE_ACTIONS>)
     set_target_properties(MeshEditor PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
     # The embedded Info.plist gives the bare executable a bundle identifier, under which macOS keeps the app's own file dialog state.

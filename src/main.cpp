@@ -58,6 +58,7 @@
 #include "ui/InterfaceUi.h"
 #include "ui/MacBackend.h"
 #include "ui/ReportsUi.h"
+#include "usd/SceneImport.h"
 #include "viewport/FrameState.h"
 #include "viewport/MaterialPreview.h"
 #include "viewport/RenderExtent.h"
@@ -134,15 +135,15 @@ void InitFonts(float scale = 1.f) {
 } // namespace
 
 namespace {
-struct GltfSample {
+struct Sample {
     std::string Label;
     fs::path Path;
     std::set<std::string> Extensions;
 };
 
-struct GltfSampleTree {
-    std::map<std::string, GltfSampleTree> Children;
-    std::vector<GltfSample> Files;
+struct SampleTree {
+    std::map<std::string, SampleTree> Children;
+    std::vector<Sample> Files;
 };
 
 std::set<std::string> ReadExtensionsUsed(const fs::path &path) {
@@ -179,14 +180,16 @@ std::set<std::string> ReadExtensionsUsed(const fs::path &path) {
     return result;
 }
 
-// Collect every .glb and .gltf under root, preserving files with duplicate stems in variant directories.
-std::vector<GltfSample> CollectGltfSamples(const fs::path &root) {
+// Collect every glTF and USD file under root, preserving files with duplicate stems in variant directories.
+std::vector<Sample> CollectSamples(const fs::path &root) {
     if (!fs::is_directory(root)) return {};
-    std::vector<GltfSample> samples;
+    std::vector<Sample> samples;
     for (const auto &entry : fs::recursive_directory_iterator(root)) {
         const auto ext = entry.path().extension();
-        if (entry.is_regular_file() && (ext == ".glb" || ext == ".gltf")) {
-            samples.emplace_back(entry.path().filename().string(), entry.path(), ReadExtensionsUsed(entry.path()));
+        const bool gltf = ext == ".glb" || ext == ".gltf";
+        const bool usd = std::ranges::contains(usd::StageExtensions, ext.string());
+        if (entry.is_regular_file() && (gltf || usd)) {
+            samples.emplace_back(entry.path().filename().string(), entry.path(), gltf ? ReadExtensionsUsed(entry.path()) : std::set<std::string>{});
         }
     }
     std::ranges::sort(samples, [](const auto &a, const auto &b) { return a.Path < b.Path; });
@@ -197,16 +200,16 @@ std::vector<GltfSample> CollectGltfSamples(const fs::path &root) {
 // Merge an empty directory with its single child (AnimatedCube/glTF/ -> AnimatedCube/).
 // Flatten a directory with one file whose stem repeats the directory name (AnimatedCube/AnimatedCube.gltf -> AnimatedCube.gltf).
 // Preserve directories that contain multiple format variants.
-GltfSampleTree BuildGltfSampleTree(const fs::path &root) {
-    GltfSampleTree tree;
-    for (auto &s : CollectGltfSamples(root)) {
+SampleTree BuildSampleTree(const fs::path &root) {
+    SampleTree tree;
+    for (auto &s : CollectSamples(root)) {
         auto *node = &tree;
         for (const auto &c : s.Path.lexically_relative(root).parent_path()) {
             node = &node->Children[c.string()];
         }
         node->Files.emplace_back(std::move(s));
     }
-    const auto flatten_named = [](this auto &&self, GltfSampleTree &n) -> void {
+    const auto flatten_named = [](this auto &&self, SampleTree &n) -> void {
         for (auto it = n.Children.begin(); it != n.Children.end();) {
             self(it->second);
             auto &child = it->second;
@@ -218,7 +221,7 @@ GltfSampleTree BuildGltfSampleTree(const fs::path &root) {
             }
         }
     };
-    const auto merge_sole_child = [](this auto &&self, GltfSampleTree &n) -> void {
+    const auto merge_sole_child = [](this auto &&self, SampleTree &n) -> void {
         for (auto &[_, child] : n.Children) self(child);
         while (n.Files.empty() && n.Children.size() == 1) {
             auto child = std::move(n.Children.begin()->second);
@@ -232,27 +235,34 @@ GltfSampleTree BuildGltfSampleTree(const fs::path &root) {
 }
 
 // The File menu's sample-asset trees, scanned once off-thread at startup.
-struct GltfSampleTrees {
-    GltfSampleTree Examples, Benchmarks, SampleAssets, Physics, PhysicalAudio;
+struct SampleTrees {
+    SampleTree Examples, Benchmarks, SampleAssets, Physics, PhysicalAudio, UsdAssets, UsdMuseum, MaterialX;
     std::set<std::string> SampleAssetsExtensions;
 };
 
-GltfSampleTrees BuildSampleTrees() {
-    GltfSampleTrees t{
-        .Examples = BuildGltfSampleTree(Paths::Res() / "examples"),
-        .Benchmarks = BuildGltfSampleTree(Paths::Res() / "benchmarks"),
+SampleTrees BuildSampleTrees() {
+    SampleTrees t{
+        .Examples = BuildSampleTree(Paths::Res() / "examples"),
+        .Benchmarks = BuildSampleTree(Paths::Res() / "benchmarks"),
 #ifdef GLTF_SAMPLE_ASSETS_DIR
-        .SampleAssets = BuildGltfSampleTree(fs::path{GLTF_SAMPLE_ASSETS_DIR} / "Models"),
+        .SampleAssets = BuildSampleTree(fs::path{GLTF_SAMPLE_ASSETS_DIR} / "Models"),
 #endif
 #ifdef GLTF_PHYSICS_DIR
-        .Physics = BuildGltfSampleTree(GLTF_PHYSICS_DIR),
+        .Physics = BuildSampleTree(GLTF_PHYSICS_DIR),
 #endif
 #ifdef GLTF_PHYSICAL_AUDIO_DIR
-        .PhysicalAudio = BuildGltfSampleTree(GLTF_PHYSICAL_AUDIO_DIR),
+        .PhysicalAudio = BuildSampleTree(GLTF_PHYSICAL_AUDIO_DIR),
 #endif
+#ifdef USD_ASSETS_DIR
+        .UsdAssets = BuildSampleTree(USD_ASSETS_DIR),
+#endif
+#ifdef USD_MUSEUM_DIR
+        .UsdMuseum = BuildSampleTree(USD_MUSEUM_DIR),
+#endif
+        .MaterialX = BuildSampleTree(Paths::Res() / "materialx"),
     };
 #ifdef GLTF_SAMPLE_ASSETS_DIR
-    [&](this auto &&self, const GltfSampleTree &n) -> void {
+    [&](this auto &&self, const SampleTree &n) -> void {
         for (const auto &f : n.Files) t.SampleAssetsExtensions.insert_range(f.Extensions);
         for (const auto &[_, c] : n.Children) self(c);
     }(t.SampleAssets);
@@ -260,7 +270,7 @@ GltfSampleTrees BuildSampleTrees() {
     return t;
 }
 
-std::future<GltfSampleTrees> SampleTreesFuture;
+std::future<SampleTrees> SampleTreesFuture;
 
 using project::Session;
 
@@ -804,21 +814,23 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
             };
             if (BeginMenu("Import")) {
                 if (MenuItem("glTF 2.0 (.glb/.gltf)")) import_dialog("gltf;glb");
+                if (MenuItem("USD (.usd/.usda/.usdc/.usdz)")) import_dialog("usd;usda;usdc;usdz");
                 if (MenuItem("Wavefront (.obj)")) import_dialog("obj");
                 if (MenuItem("Stanford PLY (.ply)")) import_dialog("ply");
+                if (MenuItem("MaterialX (.mtlx)")) import_dialog("mtlx");
                 if (MenuItem("RealImpact")) {
                     FileDialog::ShowPickFolder([](const fs::path &path) { action::Emit(action::io::LoadRealImpact{.Path = path}); });
                 }
                 EndMenu();
             }
-            const auto render_tree = [&](this auto &&self, const GltfSampleTree &n, const auto &passes) -> void {
-                const auto has_visible = [&](this auto &&rec, const GltfSampleTree &m) -> bool {
+            const auto render_tree = [&](this auto &&self, const SampleTree &n, const auto &passes) -> void {
+                const auto has_visible = [&](this auto &&rec, const SampleTree &m) -> bool {
                     return any_of(m.Files, passes) || any_of(m.Children, [&](const auto &c) { return rec(c.second); });
                 };
                 struct Item {
                     const std::string *Name;
-                    const GltfSampleTree *Child;
-                    const GltfSample *File;
+                    const SampleTree *Child;
+                    const Sample *File;
                 };
                 std::vector<Item> items;
                 items.reserve(n.Children.size() + n.Files.size());
@@ -838,14 +850,14 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
                     }
                 }
             };
-            const auto render_submenu = [&](const char *label, const GltfSampleTree &tree) {
+            const auto render_submenu = [&](const char *label, const SampleTree &tree) {
                 if (tree.Children.empty() && tree.Files.empty()) return;
                 if (BeginMenu(label)) {
-                    render_tree(tree, [](const GltfSample &) { return true; });
+                    render_tree(tree, [](const Sample &) { return true; });
                     EndMenu();
                 }
             };
-            static std::optional<GltfSampleTrees> trees;
+            static std::optional<SampleTrees> trees;
             if (!trees && SampleTreesFuture.valid() && SampleTreesFuture.wait_for(std::chrono::seconds{0}) == std::future_status::ready) trees = SampleTreesFuture.get();
             if (trees) {
                 render_submenu("Examples", trees->Examples);
@@ -865,15 +877,21 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
                             PopItemFlag();
                             EndMenu();
                         }
-                        render_tree(trees->SampleAssets, [](const GltfSample &f) { return all_of(sample_assets_filter, [&](const auto &e) { return f.Extensions.contains(e); }); });
+                        render_tree(trees->SampleAssets, [](const Sample &f) { return all_of(sample_assets_filter, [&](const auto &e) { return f.Extensions.contains(e); }); });
                         EndMenu();
                     }
                 }
                 render_submenu("glTF_Physics Samples", trees->Physics);
                 render_submenu("glTF_PhysicalAudio Samples", trees->PhysicalAudio);
+                render_submenu("USD Samples", trees->UsdAssets);
+                render_submenu("USD Museum Samples", trees->UsdMuseum);
+                render_submenu("MaterialX Samples", trees->MaterialX);
             }
             if (MenuItem("Save glTF", nullptr)) {
                 FileDialog::ShowSave("gltf;glb", "scene.gltf", [](const fs::path &path) { action::Emit(action::io::SaveGltf{.Path = path}); });
+            }
+            if (MenuItem("Save USD", nullptr)) {
+                FileDialog::ShowSave("usda;usdc;usdz", "scene.usdc", [](const fs::path &path) { action::Emit(action::io::SaveUsd{.Path = path}); });
             }
             EndMenu();
         }
@@ -1260,11 +1278,11 @@ bool FrameScene(state::Registry &r, state::Entity viewport, float aspect_ratio) 
     const auto &buffers = r.Resources.get<const GpuBuffers>();
     AABB scene;
     bool any_bounded_instance = false;
-    for (const auto [e, ri] : r.view<const RenderInstance>(state::Exclude<Hidden>).each()) {
+    // Mesh objects frame the view, which waits for their GPU bounds.
+    for (const auto [e, ri, kind] : r.view<const RenderInstance, const ObjectKind>(state::Exclude<Hidden>).each()) {
         const auto *world = WorldTransformOf(r, e);
-        if (ri.BufferIndex == UINT32_MAX || !world) continue;
+        if (kind.Value != ObjectType::Mesh || ri.BufferIndex == UINT32_MAX || !world) continue;
         any_bounded_instance = true;
-        // Exclude empty bounds from gizmo and wireframe instances.
         const auto &local = buffers.Instances.GetBounds(ri.BufferIndex);
         if (local.Min.x > local.Max.x || local.Min.y > local.Max.y || local.Min.z > local.Max.z) continue;
 

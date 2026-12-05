@@ -14,6 +14,7 @@
 #include "gltf/GltfScene.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
+#include "graph/MaterialImport.h"
 #include "mesh/MeshCreate.h"
 #include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
@@ -21,11 +22,14 @@
 #include "mesh/Primitives.h"
 #include "numeric/Angles.h"
 #include "object/ObjectOps.h"
+#include "render/GpuBuffers.h"
 #include "render/Image.h"
 #include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
 #include "scene/Defaults.h"
 #include "timeline/Timeline.h"
+#include "usd/SceneExport.h"
+#include "usd/SceneImport.h"
 #include "viewport/Viewport.h"
 #include "viewport/ViewportEvents.h"
 
@@ -60,6 +64,13 @@ void LoadGltfFile(state::Registry &r, const std::filesystem::path &path) {
         r.edit<LastEvaluatedFrame>(state::Document).Value = -1;
     }
 }
+void LoadUsdFile(state::Registry &r, const std::filesystem::path &path) {
+    const profile::CpuScope scope{"LoadUsdFile"};
+    const auto camera = usd::LoadStage(r, path);
+    if (!camera) return Fail(r, std::format("Error loading USD file '{}': {}", path.string(), camera.error()));
+    // A live load looks through the first camera, which the active viewport takes in its next frame step.
+    if (*camera != state::Null) r.get_or_emplace<PendingViewSetup>(state::Document).LookThroughEntity = *camera;
+}
 } // namespace
 
 void Apply(state::Registry &r, const Action &action) {
@@ -79,16 +90,31 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto &path = a.Path;
                 const auto ext = path.extension().string();
                 if (ext == ".gltf" || ext == ".glb") LoadGltfFile(r, a.Path);
+                else if (std::ranges::contains(usd::StageExtensions, ext)) LoadUsdFile(r, a.Path);
                 else if (ext == ".obj" || ext == ".ply") RequestImportMesh(r, path, MeshObjectCreateInfo{.Name = path.stem().string()});
-                else Fail(r, std::format("Unsupported file format: '{}'", ext));
+                else if (ext == ".mtlx") {
+                    if (const auto imported = graph::ImportMaterialX(r, path); !imported) Fail(r, std::format("Error loading MaterialX file '{}': {}", path.string(), imported.error()));
+                } else Fail(r, std::format("Unsupported file format: '{}'", ext));
             },
             [&](const SaveGltf &a) {
-                const auto bake = graph::BakeMaterialInputs(r, a.BakeSize);
+                const auto bake = graph::BakeMaterialInputs(r, a.BakeSize, "glTF", "it exports");
                 if (auto save = gltf::SaveGltf(a.Path, r, {.Baked = bake.Materials}); !save) {
                     return Fail(r, std::format("Error saving glTF file '{}': {}", a.Path.string(), save.error()));
                 }
                 // The save reports each graph material it exported with the material's values.
                 for (const auto &unbaked : bake.Unbaked) Fail(r, std::format("Saved glTF file '{}': {}", a.Path.string(), unbaked));
+                // The save reports each input of an OpenPbr material that glTF holds only approximately or not at all.
+                const auto records = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
+                for (const auto [_, material] : r.view<const Material>().each()) {
+                    for (const auto &input : GltfModelOf(records[material.Index]).Lost) Fail(r, std::format("Saved glTF file '{}': material '{}' has input '{}', which glTF holds only approximately", a.Path.string(), material.Name, input));
+                }
+            },
+            [&](const SaveUsd &a) {
+                const auto bake = graph::BakeMaterialInputs(r, a.BakeSize, "UsdPreviewSurface", "its preview surface exports");
+                const auto save = usd::SaveStage(a.Path, r, bake.Materials);
+                if (!save) return Fail(r, std::format("Error saving USD file '{}': {}", a.Path.string(), save.error()));
+                for (const auto &unbaked : bake.Unbaked) Fail(r, std::format("Saved USD file '{}': {}", a.Path.string(), unbaked));
+                for (const auto &problem : *save) Fail(r, std::format("Saved USD file '{}': {}", a.Path.string(), problem));
             },
             [&](const SaveMaterialX &a) {
                 if (!r.valid(a.Material) || !r.all_of<Material>(a.Material)) return Fail(r, "The entity is not a material");

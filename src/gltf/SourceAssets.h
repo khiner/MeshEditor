@@ -73,6 +73,7 @@ struct MaterialSourceMeta {
 struct ImageSourceMeta {
     bool DataUri{};
     bool DeclaredMimeType{};
+    bool Unnamed{}; // The document names no image holding its bytes, which the load names
     std::string Extras{}; // Minified JSON.
 };
 enum class SamplerFilter : uint8_t {

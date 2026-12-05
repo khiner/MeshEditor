@@ -4678,6 +4678,7 @@ uint32_t EvaluateTarget(state::Registry &r, state::Entity mesh, NodePath path, s
     return Evaluate(r, mesh, plan, pass, {}, mode);
 }
 
+// A destroyed mesh's geometry graph nodes are destroyed after it.
 void QueueNodeRemovals(state::Registry &r, state::Entity mesh_entity) {
     if (r.Restoring) return;
     auto &dependents = r.Resources.emplace<PendingObjectRemovals>().Dependents;
@@ -5339,6 +5340,33 @@ void ReadAtFrame(state::Registry &r, std::span<const state::Entity> meshes, int 
     SortUnique(evaluated);
     const auto plans = ReadOrder(evaluated, readers) | std::views::transform([&](state::Entity e) { return std::pair{e, &r.get<const CookPlan>(e)}; }) | std::ranges::to<std::vector>();
     EvaluateAndRestore(r, plans, frame, RunMode::Transient, [&](const auto &records) { read(meshes | std::views::transform([&](state::Entity e) { return records.at(e); }) | std::ranges::to<std::vector>()); });
+}
+
+void ReadNodeInputs(state::Registry &r, std::span<const state::Entity> nodes, const std::function<void(std::span<const uint32_t>)> &read) {
+    using namespace graph;
+    // Each input's kept state and its record, which holds the result as it stands where the state is pending.
+    std::vector<std::pair<store::Hash128, uint32_t>> results;
+    for (const auto node : nodes) {
+        const auto input = InputOf(r, node, 0).FromNode;
+        if (const auto *source = input != state::Null ? r.try_get<const SourceState>(input) : nullptr) results.emplace_back(source->State, source->StoreId);
+        else if (const auto *result = input != state::Null ? r.try_get<const NodeResult>(input) : nullptr) results.emplace_back(result->State, result->StoreId);
+        else results.emplace_back(store::Hash128{}, InvalidOffset);
+    }
+    auto records = results | std::views::values | std::ranges::to<std::vector>();
+    if (std::ranges::all_of(results, [](const auto &result) { return result.first == store::Hash128{}; })) return read(records);
+    auto &store = r.Resources.get<MeshStore>();
+    WaitForRender(r);
+    auto pin = store.Pin();
+    {
+        MeshStore::StateReaders readers;
+        for (size_t i = 0; i < results.size(); ++i) {
+            if (const auto [state, id] = results[i]; state != store::Hash128{}) records[i] = store.CloneStored(state, id, readers).value_or(InvalidOffset);
+        }
+        read(records);
+    }
+    store.Restore(pin);
+    store.Release(pin);
+    ReconcileRestoredStore(r, state::Null);
 }
 
 void RecordWorldTransformChanges(state::Registry &r) {

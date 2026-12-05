@@ -253,8 +253,9 @@ template<typename E> constexpr const char *EnumLabel(E value) { return EnumLabel
 
 template<typename T> inline constexpr bool IsArray = false;
 template<typename T, size_t N> inline constexpr bool IsArray<std::array<T, N>> = true;
+// An aggregate whose members bind to a structured binding, which a type with members in a base class is not.
 template<typename T>
-concept Walkable = std::is_class_v<T> && std::is_aggregate_v<T> && !IsArray<T>;
+concept Walkable = std::is_class_v<T> && std::is_aggregate_v<T> && !IsArray<T> && requires { __builtin_structured_binding_size(T); };
 
 // Visits each member with its declaration index, as `f(member, std::integral_constant<size_t, I>{})`.
 constexpr void ForEach(auto &value, auto &&f) {

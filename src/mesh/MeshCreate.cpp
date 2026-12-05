@@ -147,9 +147,15 @@ PreparedMesh PrepareMeshSources(MeshData &data, MeshAttributes &attrs, MeshPrimi
 
 // Stores each attribute in its domain, where a Corner attribute uniform around every vertex becomes a Vertex attribute.
 void CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const CustomAttribute> attributes) {
+    if (attributes.empty()) return;
     const auto &a = meshes.Arenas();
     const auto &record = meshes.Get(id);
     const auto vertices = a.Vertices.Dense(record.Vertices), corners = a.FaceCorners.Dense(record.FaceCorners), faces = a.FaceTriangles.Dense(record.FaceData);
+    const Mesh mesh{meshes, id};
+    const auto &c = mesh.GetConnectivity();
+    // The face corners come first, then the two corners of each wire edge.
+    uint32_t face_corners = 0u;
+    for (const auto f : mesh.faces()) face_corners += c.FaceRange(*f).y - c.FaceRange(*f).x;
     for (const auto &custom : attributes) {
         const auto n = AttributeComponents(custom.Type);
         std::vector<uint32_t> element_words;
@@ -158,21 +164,21 @@ void CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const Cust
             element_words.assign(size_t(vertices.Count) * n, 0u);
             std::vector<uint8_t> seen(vertices.Count, 0u);
             const auto corner_vertices = a.FaceCorners.Get(corners);
-            for (uint32_t c = 0u; c < corners.Count && uniform; ++c) {
-                const auto v = corner_vertices[c];
-                const auto value = std::span{custom.Words}.subspan(size_t(c) * n, n);
+            for (uint32_t k = 0u; k < face_corners && uniform; ++k) {
+                const auto v = corner_vertices[k];
+                const auto value = std::span{custom.Words}.subspan(size_t(k) * n, n);
                 const auto stored = std::span{element_words}.subspan(size_t(v) * n, n);
                 if (!seen[v]) std::ranges::copy(value, stored.begin());
                 else uniform = std::ranges::equal(value, stored);
                 seen[v] = 1u;
             }
         }
-        // An edge takes the value of the last face corner it runs to.
+        // An edge takes the value of the last face corner it runs to, and a wire edge the value past the face corners' at its order.
         if (custom.Domain == SourceDomain::Edge) {
-            const Mesh mesh{meshes, id};
-            const auto &c = mesh.GetConnectivity();
             element_words.assign(size_t(mesh.EdgeCount()) * n, 0u);
-            for (uint32_t h = 0u; h < corners.Count; ++h) std::ranges::copy(std::span{custom.Words}.subspan(size_t(h) * n, n), element_words.begin() + size_t(*c.Edge(he::HH{h})) * n);
+            const auto copy = [&](uint32_t value, uint32_t h) { std::ranges::copy(std::span{custom.Words}.subspan(size_t(value) * n, n), element_words.begin() + size_t(*c.Edge(he::HH{h})) * n); };
+            for (uint32_t h = 0u; h < face_corners; ++h) copy(h, h);
+            for (uint32_t k = 0u; size_t(face_corners + k + 1u) * n <= custom.Words.size() && face_corners + 2u * k < corners.Count; ++k) copy(face_corners + k, face_corners + 2u * k);
         }
         const auto domain = uniform || custom.Domain == SourceDomain::Vertex ? AttributeDomain::Vertex :
             custom.Domain == SourceDomain::Face                              ? AttributeDomain::Face :
@@ -184,8 +190,9 @@ void CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const Cust
                                                                                                                   corners.Count;
         const auto attribute = meshes.AddAttribute(id, domain, custom.Type, {custom.Name.data(), strnlen(custom.Name.data(), custom.Name.size())}).value();
         WithAttributeScalar(custom.Type, [&]<AttributeScalar T>() {
+            // A wire corner of a Corner attribute takes zero.
             const auto values = std::make_unique<T[]>(count);
-            for (uint32_t i = 0u; i < count; ++i) {
+            for (uint32_t i = 0u; i < std::min(count, uint32_t(words.size() / n)); ++i) {
                 if constexpr (std::same_as<T, bool>) values[i] = words[i] != 0u;
                 else std::memcpy(&values[i], &words[size_t(i) * n], sizeof(T));
             }
@@ -320,7 +327,7 @@ std::vector<CreatedMesh> CreateMeshes(state::Registry &r, std::span<MeshSource> 
     for (uint32_t i = 0; i < sources.size(); ++i) {
         auto &source = sources[i];
         const bool authored = !prepared[i].AuthoredCornerNormals.empty();
-        meshes.CreateMesh(ids[i], source.Data, source.Attrs, source.Primitives, prepared[i].Layers, authored || source.Attrs.Shading.has_value());
+        meshes.CreateMesh(ids[i], source.Data, source.Attrs, source.Primitives, prepared[i].Layers, authored || (source.Attrs.Shading && source.Attrs.Shading->AuthoredNormals));
         CreateCustomAttributes(meshes, ids[i], source.Attrs.Custom);
         const Mesh mesh{meshes, ids[i]};
         if (source.Attrs.Shading) ApplyHeldSharpness(meshes, mesh, *source.Attrs.Shading);

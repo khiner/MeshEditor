@@ -1,0 +1,286 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    kilogramsPerUnit = 0.001
+    metersPerUnit = 0.01
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Camera "Camera"
+    {
+        float2 clippingRange = (10, 100000000)
+        float focalLength = 50
+        float horizontalAperture = 36
+        float mesheditor:aspectRatio = 0
+        float mesheditor:farClip = inf
+        float verticalAperture = 24
+        double3 xformOp:translate = (0, 100, 1000)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def DiskLight "Ellipse"
+    {
+        float inputs:intensity = 10
+        float inputs:radius = 50
+        float mesheditor:height = 200
+        double3 xformOp:translate = (0, 400, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def SphereLight "Bulb"
+    {
+        float inputs:intensity = 5
+        float inputs:radius = 10
+        float mesheditor:range = 500
+        double3 xformOp:translate = (200, 300, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Mesh "Smooth"
+    {
+        int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [0, 1, 3, 2, 2, 3, 5, 4, 4, 5, 7, 6, 6, 7, 1, 0, 1, 7, 5, 3, 6, 0, 2, 4]
+        int mesheditor:subdivisionLevels = 2
+        point3f[] points = [(-50, -50, 50), (50, -50, 50), (-50, 50, 50), (50, 50, 50), (-50, 50, -50), (50, 50, -50), (-50, -50, -50), (50, -50, -50)]
+        uniform token subdivisionScheme = "catmullClark"
+        double3 xformOp:translate = (-300, 100, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Mesh "Panel" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 4, 3, 1, 2, 5, 4]
+        rel material:binding = </World/Materials/Cutout>
+        token[] mesheditor:edgePrimvars = ["wear"]
+        int[] mesheditor:looseEdges = [2, 6, 6, 7]
+        float[] mesheditor:looseEdges:wear = [5, 6]
+        normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0.6, 0.8), (0, 0, 1), (0, 0, 1), (0, 0, 1)] (
+            interpolation = "faceVarying"
+        )
+        point3f[] points = [(-100, 0, 0), (0, 0, 0), (100, 0, 0), (-100, 100, 0), (0, 100, 0), (100, 100, 0), (200, 0, 0), (200, 100, 0)]
+        float[] primvars:wear = [0.25, 0.5, 0.75, 1, 0.75, 2, 3, 4] (
+            interpolation = "faceVarying"
+        )
+        uniform token subdivisionScheme = "none"
+        uniform token subsetFamily:materialBind:familyType = "nonOverlapping"
+        double3 xformOp:translate = (300, 100, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def GeomSubset "Back" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            uniform token elementType = "face"
+            uniform token familyName = "materialBind"
+            int[] indices = [1]
+            rel material:binding = </World/Materials/Cutout>
+            bool mesheditor:doubleSided = 1
+        }
+    }
+
+    def Mesh "Bell"
+    {
+        int[] faceVertexCounts = [3, 3, 3, 3]
+        int[] faceVertexIndices = [0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3]
+        double mesheditor:acousticMaterial:alpha = 5
+        double mesheditor:acousticMaterial:beta = 3e-8
+        double mesheditor:acousticMaterial:density = 7.8
+        string mesheditor:acousticMaterial:name = "Steel"
+        double mesheditor:acousticMaterial:poissonRatio = 0.28
+        double mesheditor:acousticMaterial:youngModulus = 2e12
+        float mesheditor:contactSurface:correlationLength = 0.005
+        string mesheditor:contactSurface:name = "Brushed"
+        float[] mesheditor:contactSurface:profile = [0, 0.0001, -0.0001, 0.00005]
+        float mesheditor:contactSurface:roughness = 0.0002
+        float mesheditor:contactSurface:sampleSpacing = 0.001
+        float mesheditor:contactSurface:spectralSlope = 2.5
+        float[] mesheditor:modalModes:frequencies = [440, 1210]
+        uint[] mesheditor:modalModes:indices = [0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3]
+        float mesheditor:modalModes:originalFundamentalFrequency = 440
+        point3f[] mesheditor:modalModes:positions = [(0, 0, 0), (100, 0, 0), (0, 0, 100), (0, 100, 0)]
+        vector3f[] mesheditor:modalModes:shapes = [(0, 1, 0), (0, 0, 1), (0, -1, 0), (0, 0, -1), (1, 0, 0), (0, 1, 0), (-1, 0, 0), (0, -1, 0)]
+        float[] mesheditor:modalModes:t60s = [1.5, 0.6]
+        uint[] mesheditor:modalModes:vertices = [0, 1, 2, 3]
+        asset[] mesheditor:vertexSamples:files = [@../../../audio_samples/CupImpact.wav@, @../AudioSamples/Tap.flac@, @../../../audio_samples/CupImpact.wav@]
+        uint[] mesheditor:vertexSamples:vertices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (100, 0, 0), (0, 0, 100), (0, 100, 0)]
+        double3 xformOp:translate = (0, 100, 300)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Scope "Materials"
+    {
+        def Material "Cutout"
+        {
+            token outputs:mtlx:surface.connect = </World/Materials/Cutout/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "ND_surface_unlit"
+                color3f inputs:emission_color = (0.2, 0.6, 0.1)
+                float inputs:opacity = 0.8
+                float mesheditor:alpha_cutoff = 0.4
+                token outputs:surface
+            }
+        }
+
+        def Material "Ice" (
+            prepend apiSchemas = ["PhysicsMaterialAPI"]
+        )
+        {
+            float physics:dynamicFriction = 0.05
+            float physics:restitution = 0.2
+            float physics:staticFriction = 0.1
+            token mesheditor:frictionCombine = "multiply"
+            token mesheditor:restitutionCombine = "minimum"
+        }
+    }
+
+    def Xform "Ground"
+    {
+        def Plane "Ground"
+        {
+            uniform token axis = "Y"
+            uniform bool doubleSided = 1
+            custom bool mesheditor:partOfParent = 1
+            double length = 2000
+            double width = 2000
+        }
+
+        def Plane "Collider" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "MaterialBindingAPI"]
+        )
+        {
+            uniform token axis = "Y"
+            uniform bool doubleSided = 1
+            double length = 100000000
+            rel material:binding:physics = </World/Materials/Ice>
+            double mesheditor:length = inf
+            custom bool mesheditor:partOfParent = 1
+            double mesheditor:width = inf
+            uniform token purpose = "guide"
+            double width = 100000000
+        }
+    }
+
+    def Cube "Wheel" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI", "PhysicsMassAPI"]
+    )
+    {
+        float mesheditor:angularDamping = 0.5
+        float3 mesheditor:diagonalInertia = (0, 1, 0)
+        float mesheditor:gravityFactor = 0.25
+        float mesheditor:linearDamping = 0.1
+        float mesheditor:mass = 0
+        quatf mesheditor:principalAxes = (1, 0, 0, 0)
+        double size = 100
+        double3 xformOp:translate = (0, 200, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "Sensor" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+        displayName = "Sensor.001"
+    )
+    {
+        bool mesheditor:trigger = 1
+        double size = 200
+        double3 xformOp:translate = (0, 100, -300)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def SkelRoot "Rig"
+    {
+        def Skeleton "Skeleton" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        )
+        {
+            uniform matrix4d[] bindTransforms = [((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))]
+            uniform token[] joints = ["Root"]
+            uniform matrix4d[] restTransforms = [((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))]
+            rel skel:animationSource = </World/Rig/Skeleton/Anim>
+
+            def SkelAnimation "Anim"
+            {
+                uniform token[] joints = ["Root"]
+                float3[] mesheditor:scales.timeSamples = {
+                    1: [(1, 1, 1)],
+                    10: [(1.0001, 1, 1)],
+                }
+                quatf[] rotations = [(1, 0, 0, 0)]
+                half3[] scales.timeSamples = {
+                    1: [(1, 1, 1)],
+                    10: [(1, 1, 1)],
+                }
+                float3[] translations = [(0, 0, 0)]
+            }
+        }
+    }
+
+    def Xform "Compound"
+    {
+        rel mesheditor:triggerFilter = </World/Physics/Spare>
+        rel mesheditor:triggerNodes = [</World/Sensor>, </World/Wheel>]
+    }
+
+    def Scope "Physics"
+    {
+        def PhysicsScene "PhysicsScene"
+        {
+            string[] mesheditor:collisionSystems = ["Wheels", "Static", "Unused"]
+        }
+
+        def PhysicsCollisionGroup "Rolling" (
+            prepend apiSchemas = ["CollectionAPI:colliders"]
+        )
+        {
+            prepend rel collection:colliders:includes = </World/Wheel>
+            int[] mesheditor:collideSystems = [1]
+            token mesheditor:collideMode = "allowlist"
+            int[] mesheditor:systems = [0]
+            rel physics:filteredGroups = </World/Physics/Fixed>
+            bool physics:invertFilteredGroups = 1
+        }
+
+        def PhysicsCollisionGroup "Fixed" (
+            prepend apiSchemas = ["CollectionAPI:colliders"]
+        )
+        {
+            prepend rel collection:colliders:includes = </World/Ground/Collider>
+            int[] mesheditor:collideSystems = [0]
+            token mesheditor:collideMode = "all"
+            int[] mesheditor:systems = [1]
+        }
+
+        def PhysicsCollisionGroup "Spare" (
+            displayName = "Spare filter"
+        )
+        {
+            int[] mesheditor:collideSystems = [0]
+            token mesheditor:collideMode = "blocklist"
+            int[] mesheditor:systems = [1, 2]
+            rel physics:filteredGroups = </World/Physics/Rolling>
+        }
+    }
+
+    def PhysicsJoint "Swing" (
+        prepend apiSchemas = ["PhysicsLimitAPI:rotX", "PhysicsLimitAPI:rotY"]
+    )
+    {
+        float limit:rotX:physics:high = 10
+        float limit:rotX:physics:low = -10
+        float limit:rotY:physics:high = 10
+        float limit:rotY:physics:low = -10
+        string mesheditor:connectedName = "Anchor"
+        token[] mesheditor:limit:rotX:axes = ["rotX", "rotY"]
+        float mesheditor:limit:rotX:damping = 0.5
+        float mesheditor:limit:rotX:stiffness = 20
+        rel physics:body0 = </World/Wheel>
+        point3f physics:localPos1 = (0, 200, 0)
+    }
+}

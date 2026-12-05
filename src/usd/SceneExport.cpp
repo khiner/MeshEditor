@@ -1,0 +1,3270 @@
+#include "usd/SceneExport.h"
+#include "usd/Animation.h"
+#include "usd/Conversion.h"
+#include "usd/Geom.h"
+#include "usd/Kept.h"
+#include "usd/Layer.h"
+#include "usd/Package.h"
+#include "usd/Physics.h"
+#include "usd/SceneImport.h"
+
+#include "File.h"
+#include "Profile.h"
+#include "TransformMath.h"
+#include "animation/Clips.h"
+#include "animation/Fields.h"
+#include "armature/Armature.h"
+#include "armature/ArmatureComponents.h"
+#include "audio/AcousticMaterial.h"
+#include "audio/AudioSamples.h"
+#include "audio/AudioSystem.h"
+#include "audio/AudioTypes.h"
+#include "audio/ContactSurface.h"
+#include "audio/ModalModes.h"
+#include "audio/RealImpact.h"
+#include "audio/WavWriter.h"
+#include "graph/Cook.h"
+#include "graph/Graph.h"
+#include "graph/ItemGraph.h"
+#include "graph/MaterialGraphs.h"
+#include "image/ImageDecode.h"
+#include "image/ImageEncode.h"
+#include "materialx/Library.h"
+#include "mesh/Mesh.h"
+#include "mesh/MeshComponents.h"
+#include "mesh/MeshStore.h"
+#include "mesh/Subdivision.h"
+#include "numeric/MatrixMath.h"
+#include "numeric/QuaternionMath.h"
+#include "physics/PhysicsTypes.h"
+#include "project/Assets.h"
+#include "render/GpuBufferOps.h"
+#include "render/Image.h"
+#include "render/LightComponents.h"
+#include "render/MaterialComponents.h"
+#include "render/MaterialTextureSchema.h"
+#include "render/ObjectGeometry.h"
+#include "scene/CameraLens.h"
+#include "scene/Entity.h"
+#include "scene/Instance.h"
+#include "scene/SceneGraph.h"
+#include "timeline/Timeline.h"
+
+#include <cmath>
+#include <format>
+#include <map>
+#include <numbers>
+#include <set>
+
+namespace usd {
+namespace {
+Float3 ToFloat3(vec3 v) { return {v.x, v.y, v.z}; }
+Quatf ToQuatf(quat q) { return {{q.x, q.y, q.z}, q.w}; }
+
+// The UsdShade storage of each MaterialX type from Boolean to Filename, in mx::Type order.
+constexpr std::array ShadeStorages{UsdStorageBool, UsdStorageInt, UsdStorageFloat, UsdStorageFloat2, UsdStorageFloat3, UsdStorageFloat4, UsdStorageFloat3, UsdStorageFloat4, UsdStorageMatrix3d, UsdStorageMatrix4d, UsdStorageString, UsdStorageAsset};
+
+// The UsdShade type name of a MaterialX type.
+std::string_view ShadeTypeName(mx::Type type) {
+    if (type == mx::Type::Color3 || type == mx::Type::Color4) return type == mx::Type::Color3 ? "color3f" : "color4f";
+    return size_t(type) < ShadeStorages.size() ? StorageNames[ShadeStorages[size_t(type)]] : "token";
+}
+
+// A MaterialX literal as a UsdShade value of the type.
+std::optional<Value> ShadeValue(mx::Type type, const mx::Value &literal) {
+    if (const auto *text = std::get_if<std::string>(&literal)) {
+        if (type == mx::Type::Filename) return Value{.Type = UsdStorageAsset, .Texts = {*text}, .Resolved = {""}};
+        return Value{.Type = type == mx::Type::String ? UsdStorageString : UsdStorageToken, .Texts = {*text}};
+    }
+    const auto &words = std::get<std::vector<uint32_t>>(literal);
+    const auto n = mx::Words(type);
+    if (n == 0 || words.size() < n) return {};
+    if (type == mx::Type::Boolean) return ScalarValue(words[0] != 0u);
+    Value value{.Type = ShadeStorages[size_t(type)]};
+    if (type != mx::Type::Matrix33 && type != mx::Type::Matrix44) {
+        value.Bytes.resize(n * sizeof(float));
+        std::memcpy(value.Bytes.data(), words.data(), value.Bytes.size());
+        return value;
+    }
+    value.Bytes.resize(n * sizeof(double));
+    for (uint32_t i = 0; i < n; ++i) {
+        const double d = std::bit_cast<float>(words[i]);
+        std::memcpy(value.Bytes.data() + i * sizeof(double), &d, sizeof(double));
+    }
+    return value;
+}
+
+// Multiplies the document's color, and its opacity where `opacity` holds, by the displayColor and displayOpacity primvars of default one, which hold a mesh's color set as MeshEditor multiplies it into every material.
+void MultiplyDisplayColor(mx::MaterialDocument &document, bool opacity) {
+    const auto &lib = mx::Libraries();
+    const auto &shader = lib.Declarations[lib.DeclarationsByName.at(document.Shader)];
+    const bool unlit = document.Shader == "ND_surface_unlit";
+    const std::string_view opacity_input = unlit ? "opacity" : document.Shader == "ND_open_pbr_surface_surfaceshader" ? "geometry_opacity" :
+                                                                                                                        "alpha";
+    for (const auto &[input, primvar, type] : {std::tuple{std::string_view{unlit ? "emission_color" : "base_color"}, "displayColor", mx::Type::Color3}, {opacity_input, "displayOpacity", mx::Type::Float}}) {
+        if (type == mx::Type::Float && !opacity) continue;
+        auto surface = std::ranges::find(document.Surface, input, &mx::SurfaceInput::Name);
+        if (surface == document.Surface.end()) surface = document.Surface.insert(surface, {std::string{input}, type, shader.Inputs[mx::PortOf(shader, input)].Default});
+        const auto suffix = type == mx::Type::Color3 ? "color3" : "float";
+        const auto reader = lib.DeclarationsByName.at(std::format("ND_geompropvalue_{}", suffix)), multiply = lib.DeclarationsByName.at(std::format("ND_multiply_{}", suffix));
+        auto &nodes = document.Graph.Nodes;
+        nodes.push_back({std::string{primvar}, reader, {{mx::PortOf(lib.Declarations[reader], "geomprop"), mx::Value{std::string{primvar}}}, {mx::PortOf(lib.Declarations[reader], "default"), mx::Value{std::vector<uint32_t>(mx::Words(type), std::bit_cast<uint32_t>(1.f))}}}});
+        // An input a graph output computes takes the product at that output, and a value takes a new output.
+        auto *output = std::get_if<uint32_t>(&surface->Source);
+        const auto factor = output ? document.Graph.Outputs[*output] : mx::Source{std::get<mx::Value>(surface->Source)};
+        nodes.push_back({std::format("{}_times_{}", input, primvar), multiply, {{mx::PortOf(lib.Declarations[multiply], "in1"), factor}, {mx::PortOf(lib.Declarations[multiply], "in2"), mx::NodeOutput{uint32_t(nodes.size() - 1u), 0u}}}});
+        const mx::Source product = mx::NodeOutput{uint32_t(nodes.size() - 1u), 0u};
+        if (output) {
+            document.Graph.Outputs[*output] = product;
+        } else {
+            document.Graph.Outputs.push_back(product);
+            document.Outputs.emplace_back(std::format("{}_out", input), type);
+            surface->Source = uint32_t(document.Outputs.size() - 1u);
+        }
+    }
+}
+
+// The node kinds the export writes as a gprim when they end a graph, with their parameters at the tessellation a load gives USD's shapes.
+std::optional<std::string_view> GprimTypeOf(const state::Registry &r, state::Entity node) {
+    const auto kind = r.get<const graph::GraphNode>(node).Kind;
+    if (kind == graph::KindOf<primitive::Cube>) {
+        // A cube whose sides differ by float round-off is a cube.
+        const auto &h = r.get<const primitive::Cube>(node).HalfExtents;
+        const auto near = [&](float a) { return std::abs(a - h.x) <= 1e-6f * std::abs(h.x); };
+        return near(h.y) && near(h.z) ? std::optional{"Cube"} : std::nullopt;
+    }
+    if (kind == graph::KindOf<primitive::UVSphere>) {
+        const auto &s = r.get<const primitive::UVSphere>(node);
+        return s.Slices == ShapeSegments && s.Stacks == ShapeSegments / 2u ? std::optional{"Sphere"} : std::nullopt;
+    }
+    if (kind == graph::KindOf<primitive::Cylinder>) {
+        const auto &c = r.get<const primitive::Cylinder>(node);
+        if (c.Slices != ShapeSegments || c.Cap != primitive::Cylinder{}.Cap) return {};
+        if (!c.TopRadius) return "Cylinder";
+        return *c.TopRadius == 0.f ? "Cone" : "Cylinder_1";
+    }
+    if (kind == graph::KindOf<primitive::Capsule>) {
+        const auto &c = r.get<const primitive::Capsule>(node);
+        return c.Slices == ShapeSegments && c.Rings == ShapeSegments / 4u ? std::optional{"Capsule"} : std::nullopt;
+    }
+    if (kind == graph::KindOf<primitive::Plane>) return r.get<const primitive::Plane>(node).Subdivisions == uvec2{1, 1} ? std::optional{"Plane"} : std::nullopt;
+    return {};
+}
+
+// The axis token of a shape whose generator's Y axis the rotation turns onto an axis, as the load reads the axis.
+std::optional<std::string_view> AxisOf(quat rotation) {
+    const mat3 m = ToMat3(rotation);
+    const auto near = [](vec3 a, vec3 b) { return std::abs(a.x - b.x) < 1e-5f && std::abs(a.y - b.y) < 1e-5f && std::abs(a.z - b.z) < 1e-5f; };
+    if (near(m[0], {1, 0, 0}) && near(m[1], {0, 1, 0}) && near(m[2], {0, 0, 1})) return "Y";
+    if (near(m[0], {1, 0, 0}) && near(m[1], {0, 0, 1}) && near(m[2], {0, -1, 0})) return "Z";
+    if (near(m[0], {0, 0, 1}) && near(m[1], {1, 0, 0}) && near(m[2], {0, 1, 0})) return "X";
+    return {};
+}
+
+// A gprim the graph's chain draws: the generator alone, or with a rotation onto an axis and the smooth shading the load adds.
+struct GprimShape {
+    std::string_view Type;
+    state::Entity Generator;
+    std::string_view Axis{"Y"};
+};
+std::optional<GprimShape> ShapeOf(const state::Registry &r, state::Entity mesh_entity) {
+    const auto nodes = graph::NodesOf(r, mesh_entity);
+    if (nodes.empty()) return {};
+    const auto *graph_info = r.try_get<const graph::GeometryGraph>(mesh_entity);
+    if (!graph_info || !graph_info->DisplayPath.empty() || graph_info->DisplayNode != nodes.back()) return {};
+    const auto type = GprimTypeOf(r, nodes.front());
+    if (!type) return {};
+    GprimShape shape{.Type = *type, .Generator = nodes.front()};
+    for (size_t i = 1; i < nodes.size(); ++i) {
+        const auto node = nodes[i];
+        if (r.all_of<graph::NodeBypassed>(node)) continue;
+        const auto kind = r.get<const graph::GraphNode>(node).Kind;
+        if (kind == graph::KindOf<graph::Shade>) {
+            const auto &shade = r.get<const graph::Shade>(node);
+            if (shade.Mode != graph::ShadeMode::ByAngle || shade.Angle != graph::Shade{}.Angle || shape.Type == "Cube" || shape.Type == "Plane") return {};
+        } else if (kind == graph::KindOf<graph::TransformElements>) {
+            const auto &t = r.get<const graph::TransformElements>(node);
+            if (t.Delta.P != vec3{0} || t.Delta.S != vec3{1} || t.Pivot != vec3{0} || t.Frame != Transform{} || t.Mirror != vec3{0} || shape.Type == "Cube" || shape.Type == "Sphere") return {};
+            const auto axis = AxisOf(t.Delta.R);
+            if (!axis || shape.Axis != "Y") return {};
+            shape.Axis = *axis;
+        } else {
+            return {};
+        }
+        if (graph::InputOf(r, node, 0).FromNode != nodes[i - 1u]) return {};
+    }
+    return shape;
+}
+
+// The display Subdivision Surface node of the mesh's graph, or none when the graph ends otherwise.
+state::Entity SubdivisionOf(const state::Registry &r, state::Entity mesh_entity) {
+    const auto *graph_info = r.try_get<const graph::GeometryGraph>(mesh_entity);
+    if (!graph_info || !graph_info->DisplayPath.empty() || graph_info->DisplayNode == state::Null) return state::Null;
+    return r.get<const graph::GraphNode>(graph_info->DisplayNode).Kind == graph::KindOf<graph::SubdivisionSurface> ? graph_info->DisplayNode : state::Null;
+}
+// The record a Subdivision Surface ending the graph refines, with its rules.
+struct Cage {
+    uint32_t StoreId;
+    const graph::SubdivisionSurface *Rules;
+};
+// The mesh's cage, which is its record for a Subdivision Surface of no levels and else the record `cages` holds of its input, or none where the graph ends otherwise or no record holds the input.
+std::optional<Cage> CageOf(const state::Registry &r, state::Entity mesh_entity, const std::map<state::Entity, uint32_t> &cages) {
+    const auto node = SubdivisionOf(r, mesh_entity);
+    if (node == state::Null) return {};
+    const auto &rules = r.get<const graph::SubdivisionSurface>(node);
+    const auto found = cages.find(mesh_entity);
+    const auto store_id = rules.Levels == 0 ? r.get<const EvaluatedMesh>(mesh_entity).StoreId : found == cages.end() ? InvalidOffset :
+                                                                                                                       found->second;
+    if (store_id == InvalidOffset || !r.Resources.get<const MeshStore>().Get(store_id).Alive) return {};
+    return Cage{store_id, &rules};
+}
+
+// The image file name extension of the mime type.
+std::string_view ExtensionOf(MimeType type) {
+    switch (type) {
+        case MimeType::JPEG: return ".jpg";
+        case MimeType::KTX2: return ".ktx2";
+        case MimeType::DDS: return ".dds";
+        case MimeType::WEBP: return ".webp";
+        default: return ".png";
+    }
+}
+
+struct Writer {
+    const state::Registry &R;
+    Layer &S;
+    std::filesystem::path Dir; // Where the stage's written image files go
+    bool Package;
+    std::span<const graph::BakedMaterial> Baked;
+    std::vector<state::Entity> IndexedMaterials; // The material entity of each record index
+    std::vector<uint32_t> Order; // The scene order of each node, by entity index
+    std::map<state::Entity, uint32_t> Cages{}; // The record of the input of each mesh's refining Subdivision Surface
+    std::vector<std::string> Problems{};
+    std::map<state::Entity, std::string> Paths{};
+    std::set<std::string, std::less<>> Used{};
+    std::map<state::Entity, std::string> MaterialPaths{};
+    std::vector<state::Entity> MaterialOrder{}; // The material entities in order, once a material is written
+    std::set<state::Entity> DisplayColored{}; // Materials a load generates from the display colors of the gprims that bind them
+    std::set<std::string, std::less<>> MaterialScopes{};
+    std::map<std::string, uint32_t, std::less<>> NextScopes{}; // The first material scope that may not hold each prim name yet
+    std::string UnreadMaterial{}; // The Material prim without a surface, once a gprim binds it
+    std::set<state::Entity> ColoredMaterials{}; // The materials a mesh with a color set binds
+    std::map<std::string, std::string> Files{}; // The asset path written for each image file or embedded image
+    std::set<std::filesystem::path> Packaged{}; // The files a package holds beside the stage
+    std::map<std::string, bool> IdentifierOnly{}; // Whether only assetInfo identifiers hold each written asset, which name a source and which a package leaves out as OpenUSD's packager does
+    std::map<state::Entity, std::string> PrototypePaths{}; // Native prototype class prims by subgraph
+    std::map<std::string, std::string> ConvertedSounds{}; // The WAV file a package holds for each sound file of another format
+    double StartCode{0}, CodesPerSecond{24}; // The time code of zero seconds, and the time codes per second
+    std::optional<uint32_t> ActiveAnimation{};
+
+    void Problem(std::string text) {
+        if (!std::ranges::contains(Problems, text)) Problems.push_back(std::move(text));
+    }
+
+    // A path below the parent that no prim of the export takes yet.
+    std::string UniquePath(std::string_view parent, std::string_view name) {
+        const auto base = std::format("{}/{}", parent, PrimName(name));
+        auto path = base;
+        for (uint32_t n = 1; Used.contains(path); ++n) path = std::format("{}_{}", base, n);
+        Used.insert(path);
+        return path;
+    }
+
+    AttributeSpec Attr(PrimSpec prim, std::string_view name, std::string_view type, bool uniform = false) const { return MakeAttribute(prim, name, type, false, uniform); }
+    template<Element T> void Put(PrimSpec prim, std::string_view name, std::string_view type, const T &value, bool uniform = false) const { Set(Attr(prim, name, type, uniform), value); }
+    template<Element T> void PutArray(PrimSpec prim, std::string_view name, std::string_view type, std::span<const T> values, bool uniform = false) const { SetArray(Attr(prim, name, type, uniform), values); }
+    template<Element T> void PutArray(PrimSpec prim, std::string_view name, std::string_view type, std::initializer_list<T> values, bool uniform = false) const { SetArray(Attr(prim, name, type, uniform), std::span<const T>{values.begin(), values.size()}); }
+    void PutToken(PrimSpec prim, std::string_view name, std::string_view token, bool uniform = true) const { Put(prim, name, "token", Token{std::string{token}}, uniform); }
+    // A custom attribute in MeshEditor's namespace, which holds a value no schema has an attribute for.
+    AttributeSpec Custom(PrimSpec prim, std::string_view name, std::string_view type) const { return MakeAttribute(prim, std::format("{}{}", MeshEditorNamespace, name), type, true, false); }
+    template<Element T> void PutCustom(PrimSpec prim, std::string_view name, std::string_view type, const T &value) const { Set(Custom(prim, name, type), value); }
+    void Bind(PrimSpec prim, std::string_view relationship, std::span<const std::string> targets) const { SetTargets(MakeRelationship(prim, relationship, false), targets); }
+    // Adds the API schemas to the prim's applied schemas.
+    void Apply(PrimSpec prim, std::span<const std::string> apis) const {
+        auto applied = ApiSchemas(prim);
+        for (const auto &api : apis) {
+            if (!std::ranges::contains(applied, api)) applied.push_back(api);
+        }
+        SetApiSchemas(prim, applied);
+    }
+    void Apply(PrimSpec prim, std::string api) const { Apply(prim, std::array{std::move(api)}); }
+
+    // The time code of the time, a whole frame where that frame reads back as the same float seconds.
+    double CodeOf(float seconds) const {
+        const auto code = StartCode + double(seconds) * CodesPerSecond, frame = std::round(code);
+        return float((frame - StartCode) / CodesPerSecond) == seconds ? frame : code;
+    }
+
+    // The active animation's channels of the entity.
+    std::vector<const AnimationChannel *> ChannelsOf(state::Entity e) const {
+        std::vector<const AnimationChannel *> channels;
+        if (!ActiveAnimation) return channels;
+        const auto *clips = animation::ClipsOf(R, e);
+        const auto *clip = clips ? clips->Find(*ActiveAnimation) : nullptr;
+        if (!clip) return channels;
+        for (const auto &channel : clip->Channels) channels.push_back(&channel);
+        return channels;
+    }
+    const AnimationChannel *ChannelOf(state::Entity e, const ChannelTarget &target) const {
+        for (const auto *channel : ChannelsOf(e)) {
+            if (channel->Target == target) return channel;
+        }
+        return nullptr;
+    }
+    // The component's value at a time of the active animation, or its document value with no time: each animated field at its channel's value then, or at its rest value.
+    template<typename C> C At(state::Entity e, C value, std::optional<float> seconds = {}) const {
+        for (const auto *channel : ChannelsOf(e)) {
+            if (channel->Target.Component != animation::StoreOf<C>() || channel->Rest.size() != channel->Target.Count) continue;
+            const auto values = seconds ? Evaluate(*channel, *seconds) : channel->Rest;
+            auto *field = reinterpret_cast<std::byte *>(&value) + channel->Target.Offset;
+            if (channel->Target.Kind == ValueKind::Bool) {
+                const uint32_t flag = values[0] != 0.f;
+                std::memcpy(field, &flag, sizeof flag);
+            } else {
+                std::memcpy(field, values.data(), values.size() * sizeof(float));
+            }
+        }
+        return value;
+    }
+    // The times whose samples the stage interpolates linearly into each channel's value at every frame: the union of the channels' key times and the times each channel's interpolation adds.
+    // A step channel adds the float time just before each of its later keys, which holds the previous key's value.
+    // A cubic spline channel adds every frame between its first and last keys.
+    // A time sample holds one value, so of two keys at one time the later one is written.
+    std::vector<float> TimesOf(std::span<const AnimationChannel *const> channels) {
+        std::vector<float> times;
+        for (const auto *channel : channels) {
+            if (!channel || channel->Times.empty()) continue;
+            if (std::ranges::adjacent_find(channel->Times) != channel->Times.end()) Problem("Channel keys at the time of their next key are left out");
+            times.append_range(channel->Times);
+            if (channel->Interp == AnimationInterpolation::Step) {
+                for (const auto t : channel->Times | std::views::drop(1)) times.push_back(std::nextafter(t, -std::numeric_limits<float>::infinity()));
+            } else if (channel->Interp == AnimationInterpolation::CubicSpline) {
+                AddFrames(*channel, times);
+            }
+        }
+        std::ranges::sort(times);
+        times.erase(std::ranges::unique(times).begin(), times.end());
+        return times;
+    }
+    // Adds the time of each frame between the channel's first and last keys.
+    void AddFrames(const AnimationChannel &channel, std::vector<float> &times) const {
+        const double last = StartCode + double(channel.Times.back()) * CodesPerSecond;
+        for (double code = std::floor(StartCode + double(channel.Times.front()) * CodesPerSecond) + 1; code < last; ++code) times.push_back(float((code - StartCode) / CodesPerSecond));
+    }
+    // The channel's value at a time: the last key's own value at its time, which an interpolation of it can round, and the evaluation between keys.
+    static std::vector<float> Evaluate(const AnimationChannel &channel, float seconds) {
+        const auto n = channel.Target.Count;
+        if (const auto after = std::ranges::upper_bound(channel.Times, seconds); after != channel.Times.begin() && *std::prev(after) == seconds) {
+            const auto key = std::prev(after);
+            const bool cubic = channel.Interp == AnimationInterpolation::CubicSpline;
+            const auto first = channel.Values.begin() + (key - channel.Times.begin()) * (cubic ? 3 * n : n) + (cubic ? n : 0);
+            return {first, first + n};
+        }
+        std::vector<float> out(n);
+        animation::EvaluateChannel(channel, seconds, out);
+        return out;
+    }
+    // Whether the channel's value at each of the times is its rest value.
+    static bool AtRest(const AnimationChannel &channel, std::span<const float> times) {
+        return std::ranges::all_of(times, [&](float t) { return std::ranges::equal(Evaluate(channel, t), channel.Rest); });
+    }
+    static constexpr std::array<std::string_view, 3> TransformFields{"translations", "rotations", "scales"};
+
+    // The asset path of a file the stage reads, writing the file beside the stage where it has no file of its own or the package holds it.
+    std::string AssetOf(const std::string &file, bool identifier = false) {
+        if (file.empty()) return file;
+        const auto held = [&](const std::string &asset) {
+            auto &only = IdentifierOnly.try_emplace(asset, true).first->second;
+            only = only && identifier;
+            return asset;
+        };
+        if (const auto found = Files.find(file); found != Files.end()) return held(found->second);
+        std::string asset = file;
+        const auto write = [&](std::string_view name, std::span<const std::byte> bytes) {
+            auto target = Dir / std::filesystem::path{std::string{name}}.filename();
+            // A package holds layers, PNG, JPEG, OpenEXR and AVIF images and WAV, MP3 and M4A audio, so an image of another format is written as PNG.
+            static constexpr std::array PackageExtensions{".usda", ".usdc", ".usd", ".usdz", ".png", ".jpg", ".jpeg", ".exr", ".avif", ".wav", ".mp3", ".m4a"};
+            std::vector<std::byte> png;
+            if (Package && !std::ranges::contains(PackageExtensions, target.extension().string())) {
+                auto encoded = DecodeImageRgba8(bytes, name).and_then([&](const DecodedImage &image) { return EncodeImagePngRgba8(image.Pixels, image.Width, image.Height, name); });
+                if (!encoded) {
+                    Problem(std::format("The image {} is not written: {}", name, encoded.error()));
+                    return std::string{};
+                }
+                png = std::move(*encoded);
+                bytes = png;
+                target.replace_extension(".png");
+            }
+            // An image takes a numbered name where a file beside the stage holds other bytes, and a file holding its bytes is its file.
+            const auto same = [&](const std::filesystem::path &path) {
+                const auto existing = File::Read(path);
+                return existing && std::ranges::equal(*existing, bytes);
+            };
+            const auto stem = target.stem().string(), extension = target.extension().string();
+            for (uint32_t n = 1; Packaged.contains(target) || (!Package && std::filesystem::exists(target) && !same(target)); ++n) target = Dir / std::format("{}_{}{}", stem, n, extension);
+            if (!Package && std::filesystem::exists(target)) {
+                Packaged.insert(target);
+                return std::format("./{}", target.filename().string());
+            }
+            if (const auto written = File::WriteAtomic(target, bytes); !written) {
+                Problem(std::format("The image {} is not written: {}", name, written.error()));
+                return std::string{};
+            }
+            Packaged.insert(target);
+            return std::format("./{}", target.filename().string());
+        };
+        // An embedded image's file is its name.
+        const Image *embedded = nullptr;
+        for (const auto [_, image] : R.view<const Image>().each()) {
+            if (std::holds_alternative<std::vector<std::byte>>(image.Source) && image.Name == file) embedded = &image;
+        }
+        if (embedded) {
+            auto name = std::filesystem::path{std::string{InnermostPath(embedded->Name)}}.filename().string();
+            if (std::filesystem::path{name}.extension().empty()) name += ExtensionOf(embedded->MimeType);
+            asset = write(name, std::get<std::vector<std::byte>>(embedded->Source));
+        } else if (const auto member = file.contains('[') ? MapPackageMember(file) : std::nullopt) {
+            asset = write(InnermostPath(file), member->Bytes);
+        } else if (Package && std::filesystem::exists(file)) {
+            if (const auto bytes = File::Read(file)) asset = write(std::filesystem::path{file}.filename().string(), std::as_bytes(std::span{*bytes}));
+        } else if (const std::filesystem::path path{file}; !Package && path.is_absolute() && std::filesystem::exists(path)) {
+            // A file the stage reads in place is written relative to the stage where they share a directory below the root, and absolute otherwise.
+            const auto from = path.lexically_normal(), dir = std::filesystem::absolute(Dir).lexically_normal();
+            const auto top = [](const std::filesystem::path &p) { return std::next(p.begin()) == p.end() ? std::filesystem::path{} : *std::next(p.begin()); };
+            if (const auto relative = from.lexically_relative(dir); !relative.empty() && top(from) == top(dir)) {
+                asset = relative.string().starts_with("..") ? relative.string() : std::format("./{}", relative.string());
+            }
+        }
+        Files.emplace(file, asset);
+        return held(asset);
+    }
+
+    // The float quaternion as a double orientation that composes as its components.
+    // A float real part holds a small turn's angle too coarsely, so such a turn takes the real part of the unit quaternion of its imaginary part.
+    static Quatd ComposableRotation(quat q) {
+        const Quatd components{{q.x, q.y, q.z}, q.w};
+        if (ComposesAsComponents(components)) return components;
+        const double imaginary = double(q.x) * q.x + double(q.y) * q.y + double(q.z) * q.z;
+        return {{q.x, q.y, q.z}, double(q.w) * q.w >= imaginary ? std::copysign(std::sqrt(std::max(0.0, 1 - imaginary)), q.w) : double(q.w)};
+    }
+    // Writes the transform as translate, orient and scale operations, sampled at the union of its channels' key times.
+    void WriteTransform(PrimSpec prim, state::Entity e, const Transform &rest) {
+        const auto targets = animation::TransformTargets(R, e);
+        const std::array channels{ChannelOf(e, targets[0]), ChannelOf(e, targets[1]), ChannelOf(e, targets[2])};
+        const auto times = TimesOf(channels);
+        std::vector<Token> order, at_rest;
+        // An operation holds the rest value, and a sample at each time where a channel keys it.
+        const auto op = [&](uint32_t k, bool identity, std::string_view name, std::string_view type, const auto &value, auto &&value_of) {
+            if (identity && !channels[k]) return;
+            const auto attribute = Attr(prim, name, type);
+            Set(attribute, value);
+            if (channels[k]) {
+                for (const auto t : times) Set(attribute, value_of(Evaluate(*channels[k], t)), CodeOf(t));
+                if (AtRest(*channels[k], times)) at_rest.push_back({std::string{TransformFields[k]}});
+            }
+            order.push_back({std::string{name}});
+        };
+        op(0, rest.P == vec3{0}, "xformOp:translate", "double3", Double3{rest.P.x, rest.P.y, rest.P.z}, [](const auto &v) { return Double3{v[0], v[1], v[2]}; });
+        op(1, rest.R == quat{1, 0, 0, 0}, "xformOp:orient", "quatd", ComposableRotation(rest.R), [](const auto &v) { return ComposableRotation(quat{v[3], v[0], v[1], v[2]}); });
+        op(2, rest.S == vec3{1}, "xformOp:scale", "float3", ToFloat3(rest.S), [](const auto &v) { return Float3{v[0], v[1], v[2]}; });
+        if (!order.empty()) PutArray(prim, "xformOpOrder", "token[]", std::span<const Token>{order}, true);
+        // MeshEditor's attribute lists the fields keyed at their rest values, which a load reads as keyed.
+        if (!at_rest.empty()) SetArray(Custom(prim, "keyedAtRest", "token[]"), std::span<const Token>{at_rest});
+    }
+
+    void WriteVisibility(PrimSpec prim, state::Entity e) {
+        const auto *visibility = R.try_get<const Visibility>(e);
+        const auto *channel = ChannelOf(e, {state::Key<Visibility>(), offsetof(Visibility, Visible), 1, ValueKind::Bool});
+        const bool visible = !visibility || At(e, *visibility).Visible;
+        if (visible && !channel) return;
+        const auto attribute = Attr(prim, "visibility", "token", false);
+        Set(attribute, Token{visible ? "inherited" : "invisible"});
+        if (!channel) return;
+        for (size_t k = 0; k < channel->Times.size(); ++k) Set(attribute, Token{channel->Values[k] == 0.f ? "invisible" : "inherited"}, CodeOf(channel->Times[k]));
+    }
+
+    void WriteCamera(PrimSpec prim, state::Entity e) {
+        auto lens = *LensOf(R, e);
+        std::visit([&](auto &l) { l = At(e, l); }, lens);
+        PutToken(prim, "projection", std::holds_alternative<Orthographic>(lens) ? "orthographic" : "perspective", false);
+        // A far plane at infinity clips at a million meters, and MeshEditor's attribute holds the infinite far clipping distance.
+        const auto clipping = [](float near, float far) { return Float2{near, std::isfinite(far) ? far : float(CameraFarClip)}; };
+        const auto infinite_far = [&](float far) {
+            if (!std::isfinite(far)) PutCustom(prim, "farClip", "float", far);
+        };
+        const auto aperture = [](float mag) { return Solve(double(mag) * OrthographicAperturePerUnit, [&](float a) { return float(double(a) / OrthographicAperturePerUnit) == mag; }); };
+        if (const auto *ortho = std::get_if<Orthographic>(&lens)) {
+            const auto h = Attr(prim, "horizontalAperture", "float"), v = Attr(prim, "verticalAperture", "float"), clip = Attr(prim, "clippingRange", "float2");
+            Set(h, aperture(ortho->Mag.x));
+            Set(v, aperture(ortho->Mag.y));
+            Set(clip, clipping(ortho->NearClip, ortho->FarClip));
+            infinite_far(ortho->FarClip);
+            const auto mag = ChannelOf(e, animation::Target<&Orthographic::Mag>()), near = ChannelOf(e, animation::Target<&Orthographic::NearClip>()), far = ChannelOf(e, animation::Target<&Orthographic::FarClip>());
+            for (const auto t : TimesOf(std::array{mag, near, far})) {
+                const auto at = At(e, *ortho, t);
+                Set(h, aperture(at.Mag.x), CodeOf(t));
+                Set(v, aperture(at.Mag.y), CodeOf(t));
+                Set(clip, clipping(at.NearClip, at.FarClip), CodeOf(t));
+            }
+            return;
+        }
+        const auto &perspective = std::get<Perspective>(lens);
+        // The apertures and focal length the load reads back as the field of view and aspect ratio, with a width near the default's.
+        // Neighboring focal lengths can step over a field of view, so the width and height move by a few floats until one reads back exactly.
+        const auto apertures = [&](float fov, float aspect) {
+            const auto fov_of = [](float vertical, float f) { return float(2 * std::atan(double(vertical) / (2 * double(f)))); };
+            std::array found{float(CameraHorizontalAperture), float(CameraVerticalAperture), float(CameraFocalLength)};
+            for (float below = float(CameraHorizontalAperture), above = below; const auto i : std::views::iota(0, 8)) {
+                for (const float horizontal : {below, above}) {
+                    const float vertical = aspect > 0 ? Solve(double(horizontal) / aspect, [&](float v) { return float(double(horizontal) / v) == aspect; }) : float(CameraVerticalAperture);
+                    const float focal = Solve(vertical / (2 * std::tan(double(fov) / 2)), [&](float f) { return fov_of(vertical, f) == fov; });
+                    if (i == 0) found = {horizontal, vertical, focal};
+                    if (fov_of(vertical, focal) == fov && (aspect <= 0 || float(double(horizontal) / vertical) == aspect)) return std::array{horizontal, vertical, focal};
+                }
+                below = std::nextafter(below, 0.f), above = std::nextafter(above, INFINITY);
+            }
+            return found;
+        };
+        // A camera that takes the viewport's aspect ratio has the default aperture's, and MeshEditor's attribute holds its zero aspect ratio.
+        if (!perspective.HasAspectRatio()) PutCustom(prim, "aspectRatio", "float", 0.f);
+        infinite_far(perspective.FarClip);
+        const auto focal = Attr(prim, "focalLength", "float"), h = Attr(prim, "horizontalAperture", "float"), v = Attr(prim, "verticalAperture", "float"), clip = Attr(prim, "clippingRange", "float2");
+        const auto [horizontal, vertical, focal_length] = apertures(perspective.FieldOfViewRad, perspective.AspectRatio);
+        Set(focal, focal_length);
+        Set(h, horizontal);
+        Set(v, vertical);
+        Set(clip, clipping(perspective.NearClip, perspective.FarClip));
+        const auto fov = ChannelOf(e, animation::Target<&Perspective::FieldOfViewRad>()), aspect = ChannelOf(e, animation::Target<&Perspective::AspectRatio>());
+        const auto near = ChannelOf(e, animation::Target<&Perspective::NearClip>()), far = ChannelOf(e, animation::Target<&Perspective::FarClip>());
+        for (const auto t : TimesOf(std::array{fov, aspect, near, far})) {
+            const auto at = At(e, perspective, t);
+            const auto [ht, vt, ft] = apertures(at.FieldOfViewRad, at.AspectRatio);
+            Set(focal, ft, CodeOf(t));
+            Set(h, ht, CodeOf(t));
+            Set(v, vt, CodeOf(t));
+            Set(clip, clipping(at.NearClip, at.FarClip), CodeOf(t));
+        }
+    }
+
+    // UsdLux's type of the light, whose normalized intensity is its radiance.
+    static std::string_view LightTypeOf(const SceneLight &light) {
+        switch (light.Type) {
+            case LightType::Directional: return "DistantLight";
+            case LightType::Rectangle: return "RectLight";
+            case LightType::Ellipse: return "DiskLight";
+            default: return "SphereLight";
+        }
+    }
+    // The light's radiance, which the load reads back as its intensity: a directional light's illuminance, a point light's intensity over a point, and an area light's flux over pi.
+    static float RadianceOf(const SceneLight &light, float intensity) {
+        if (!IsAreaLight(light.Type)) return intensity;
+        return Solve(double(intensity) / std::numbers::pi, [&](float radiance) { return float(std::numbers::pi * radiance) == intensity; });
+    }
+    // A light's link collection, whose rules on the objects the stage holds are its includes and excludes.
+    void WriteLink(PrimSpec prim, std::string_view name, const LinkCollection &link) {
+        if (link == LinkCollection{}) return;
+        std::vector<std::string> includes, excludes;
+        for (const auto &[object, included] : link.Rules) {
+            if (const auto found = Paths.find(object); found != Paths.end()) (included ? includes : excludes).push_back(found->second);
+        }
+        Put(prim, std::format("collection:{}:includeRoot", name), "bool", link.IncludeRoot, true);
+        if (!includes.empty()) Bind(prim, std::format("collection:{}:includes", name), includes);
+        if (!excludes.empty()) Bind(prim, std::format("collection:{}:excludes", name), excludes);
+    }
+    void WriteLinks(PrimSpec prim, state::Entity e) {
+        const auto *links = R.try_get<const LightLinks>(e);
+        if (!links) return;
+        WriteLink(prim, "lightLink", links->Light);
+        WriteLink(prim, "shadowLink", links->Shadow);
+    }
+    void WriteLight(PrimSpec prim, state::Entity e) {
+        const auto light = At(e, R.get<const SceneLight>(e));
+        Apply(prim, "ShapingAPI");
+        WriteLinks(prim, e);
+        const auto color = Attr(prim, "inputs:color", "color3f"), intensity = Attr(prim, "inputs:intensity", "float");
+        Set(color, ToFloat3(light.Color));
+        Set(intensity, RadianceOf(light, light.Intensity));
+        // UsdLux lights have no range, so MeshEditor's attribute holds it.
+        if (light.Range > 0) PutCustom(prim, "range", "float", light.Range);
+        if (light.Type == LightType::Directional) {
+            Put(prim, "inputs:normalize", "bool", true);
+        } else if (light.Type == LightType::Rectangle) {
+            Put(prim, "inputs:normalize", "bool", true);
+            Put(prim, "inputs:width", "float", light.Size.x);
+            Put(prim, "inputs:height", "float", light.Size.y);
+        } else if (light.Type == LightType::Ellipse) {
+            Put(prim, "inputs:normalize", "bool", true);
+            Put(prim, "inputs:radius", "float", light.Size.x / 2.f);
+            // A disk light is round, and MeshEditor's attribute holds an ellipse's height.
+            if (light.Size.x != light.Size.y) PutCustom(prim, "height", "float", light.Size.y);
+        } else {
+            Put(prim, "inputs:radius", "float", 0.f);
+            Put(prim, "treatAsPoint", "bool", true);
+        }
+        // The cone angle in degrees and the softness that the load turns back into the outer and inner angles.
+        const auto cone = [](float inner, float outer) {
+            const float degrees = Solve(double(outer) * 180 / std::numbers::pi, [&](float a) { return float(a * std::numbers::pi / 180) == outer; });
+            const double radians = degrees * std::numbers::pi / 180;
+            const float softness = radians > 0 ? Solve(1 - inner / radians, [&](float s) { return float(radians * (1 - double(s))) == inner; }) : 0.f;
+            return std::array{degrees, softness};
+        };
+        std::optional<AttributeSpec> angle, softness;
+        if (light.Type == LightType::Spot) {
+            angle = Attr(prim, "inputs:shaping:cone:angle", "float");
+            softness = Attr(prim, "inputs:shaping:cone:softness", "float");
+            const auto [a, s] = cone(light.InnerConeAngle, light.OuterConeAngle);
+            Set(*angle, a);
+            Set(*softness, s);
+        }
+        const auto color_channel = ChannelOf(e, animation::Target<&SceneLight::Color>()), intensity_channel = ChannelOf(e, animation::Target<&SceneLight::Intensity>());
+        const auto inner = ChannelOf(e, animation::Target<&SceneLight::InnerConeAngle>()), outer = ChannelOf(e, animation::Target<&SceneLight::OuterConeAngle>());
+        for (const auto t : TimesOf(std::array{color_channel, intensity_channel, inner, outer})) {
+            const auto at = At(e, light, t);
+            Set(color, ToFloat3(at.Color), CodeOf(t));
+            Set(intensity, RadianceOf(light, at.Intensity), CodeOf(t));
+            if (angle) {
+                const auto [a, s] = cone(at.InnerConeAngle, at.OuterConeAngle);
+                Set(*angle, a, CodeOf(t));
+                Set(*softness, s, CodeOf(t));
+            }
+        }
+    }
+
+    // The scene's image light as a dome, whose texture rotation inverts the load's.
+    void WriteDome(state::Entity scene) {
+        const auto *light = R.try_get<const ImageLight>(scene);
+        if (!light) return;
+        if (std::holds_alternative<PrefilteredImageLight>(light->Source)) return Problem("Image lights of prefiltered cubemaps are left out");
+        std::string path = "/Environment";
+        if (const auto *kept = R.try_get<const KeptPrims>(scene)) {
+            for (const auto &[kept_path, prim] : kept->Prims) {
+                if (prim.Type == "DomeLight" || prim.Type == "DomeLight_1") path = kept_path;
+            }
+        }
+        Used.insert(path);
+        const auto prim = DefinePrim(S, path, "DomeLight");
+        WriteLinks(prim, scene);
+        // The load reads the texture at Ry(90°) R⁻¹ for a dome of world rotation R, so R is the light's rotation inverted, then turned by Ry(90°).
+        const mat3 environment = ToMat3(light->Rotation);
+        const mat3 ry{{0, 0, -1}, {0, 1, 0}, {1, 0, 0}};
+        const auto rotation = Normalize(ToQuat(Transpose(environment) * ry));
+        WriteTransform(prim, state::Null, Transform{.R = rotation});
+        if (const auto *image = std::get_if<EquirectangularImageLight>(&light->Source)) {
+            Put(prim, "inputs:texture:file", "asset", AssetPath{AssetOf(ImageFileOf(image->ImageEntity)), ""});
+            PutHeldImage(prim, ImageFileOf(image->ImageEntity));
+            Put(prim, "inputs:intensity", "float", light->Intensity);
+            Put(prim, "inputs:color", "color3f", ToFloat3(light->Tint));
+        } else {
+            Put(prim, "inputs:color", "color3f", ToFloat3(std::get<vec3>(light->Source)));
+            Put(prim, "inputs:intensity", "float", 1.f);
+        }
+    }
+
+    std::string ImageFileOf(state::Entity entity) const {
+        const auto *image = R.valid(entity) ? R.try_get<const Image>(entity) : nullptr;
+        if (!image) return {};
+        const auto *path = std::get_if<std::string>(&image->Source);
+        return path ? project::ResolveAsset(R, *path).string() : image->Name;
+    }
+    // Writes MeshEditor's attributes of the image of a file the prim reads: its name where the load's name of the file's asset differs, and its embedding where the document holds its bytes outside a package.
+    void PutHeldImage(PrimSpec prim, const std::string &file, std::string_view prefix = {}) {
+        const auto asset = AssetOf(file);
+        if (ImagesByFile.empty()) {
+            for (const auto [e, image] : R.view<const Image>().each()) ImagesByFile.try_emplace(ImageFileOf(e), e);
+        }
+        const auto found = ImagesByFile.find(file);
+        if (found == ImagesByFile.end()) return;
+        const auto &image = R.get<const Image>(found->second);
+        if (image.Name != std::filesystem::path{std::string{InnermostPath(asset)}}.filename().string()) PutCustom(prim, std::format("{}imageName", prefix), "string", image.Name);
+        if (!Package && std::holds_alternative<std::vector<std::byte>>(image.Source)) PutCustom(prim, std::format("{}imageEmbedded", prefix), "bool", true);
+    }
+    std::map<std::string, state::Entity> ImagesByFile{}; // The image reading each file
+
+    // The display color of a material the load generates for a gprim with no binding, or none for another material.
+    std::optional<vec4> DisplayColorOf(state::Entity material) const {
+        if (NameStem(R.get<const Material>(material).Name) != "displayColor") return {};
+        const auto &record = GetMaterials(R)[R.get<const Material>(material).Index];
+        const auto generated = DisplayColorRecord(GetMaterials(R)[0], record.BaseColorFactor, record.AlphaMode, record.DoubleSided);
+        if (std::memcmp(&generated, &record, sizeof record) != 0) return {};
+        return record.BaseColorFactor;
+    }
+
+    // Writes the material as a UsdShade network of its MaterialX document, with a UsdPreviewSurface of its values and the texture that holds each baked input.
+    std::string MaterialPath(state::Entity material, state::Entity mesh) {
+        const auto key = material;
+        if (const auto found = MaterialPaths.find(key); found != MaterialPaths.end()) return found->second;
+        // A material that differs from its other side only in its sides is the same Material prim, which the gprims' doubleSided splits on load.
+        // The load makes a prim's single side and then its double side, so a material's other side is the material made next to it.
+        const auto &m = R.get<const Material>(material);
+        const auto &records = GetMaterials(R);
+        const bool double_sided = records[m.Index].DoubleSided != 0u;
+        if (MaterialOrder.empty()) {
+            MaterialOrder = R.view<const Material>() | std::ranges::to<std::vector>();
+            std::ranges::sort(MaterialOrder);
+        }
+        const auto at = std::ranges::lower_bound(MaterialOrder, material);
+        const auto other = double_sided ? (at == MaterialOrder.begin() ? state::Null : *std::prev(at)) : (std::next(at) == MaterialOrder.end() ? state::Null : *std::next(at));
+        if (const auto found = other == state::Null ? MaterialPaths.end() : MaterialPaths.find(other); found != MaterialPaths.end()) {
+            const auto &o = R.get<const Material>(other);
+            const auto *source = R.try_get<const MaterialSource>(material), *other_source = R.try_get<const MaterialSource>(other);
+            auto sided = records[m.Index];
+            sided.DoubleSided = records[o.Index].DoubleSided;
+            if (o.Name == m.Name && bool(records[o.Index].DoubleSided) != double_sided && std::memcmp(&sided, &records[o.Index], sizeof sided) == 0 && graph::WriteMaterialX(R, material) == graph::WriteMaterialX(R, other) && (source && other_source ? *source == *other_source : source == other_source)) {
+                MaterialPaths.emplace(key, found->second);
+                return found->second;
+            }
+        }
+        // A material keeps its name as its prim name, in the first scope that does not hold that name yet.
+        std::string path;
+        auto &n = NextScopes[PrimName(m.Name)];
+        for (; path.empty() || Used.contains(path); ++n) {
+            const auto scope = n == 0 ? std::string{"/Materials"} : std::format("/Materials_{}", n);
+            if (Used.contains(scope) && !MaterialScopes.contains(scope)) continue;
+            if (MaterialScopes.insert(scope).second) {
+                DefinePrim(S, scope, "Scope");
+                Used.insert(scope);
+            }
+            path = std::format("{}/{}", scope, PrimName(m.Name));
+        }
+        Used.insert(path);
+        MaterialPaths.emplace(key, path);
+        const auto prim = DefinePrim(S, path, "Material");
+        PutDisplayName(prim, path, m.Name);
+        // The network holds the record's values where no channel drives it, and each value its channels key as time samples, from the network of the record at each key time.
+        const auto channels = ChannelsOf(material) | std::views::filter([](const AnimationChannel *c) { return c->Target.Component == animation::StoreOf<PBRMaterial>() && c->Rest.size() == c->Target.Count; }) | std::ranges::to<std::vector>();
+        const auto rest = At(material, records[m.Index]);
+        // A channel of a texture's rotation adds every frame between its first and last keys, since the network's texture transform and the preview's translation hold the rotation's sine and cosine.
+        auto times = TimesOf(channels);
+        ForEachTexture(rest, [&](const TextureInfo &texture) {
+            const auto rotation = size_t(reinterpret_cast<const std::byte *>(&texture.UvRotation) - reinterpret_cast<const std::byte *>(&rest));
+            for (const auto *channel : channels) {
+                if (channel->Target.Offset == rotation && !channel->Times.empty()) AddFrames(*channel, times);
+            }
+        });
+        std::ranges::sort(times);
+        times.erase(std::ranges::unique(times).begin(), times.end());
+        std::vector<std::pair<double, PBRMaterial>> keyed_records;
+        for (const auto seconds : times) keyed_records.emplace_back(CodeOf(seconds), At(material, rest, seconds));
+        // The preview network alone is the material where it reads back as the record: a glTF record of no graph, source shader, color set or keys, which the preview's inputs and textures hold.
+        const bool preview_only = [&] {
+            const auto &r = rest;
+            const bool opaque = r.AlphaMode == MaterialAlphaMode::Opaque;
+            if (r.Model != SurfaceModel::Gltf || r.Unlit || r.AlphaMode == MaterialAlphaMode::Blend || (!opaque && r.AlphaCutoff <= 0) || !channels.empty() || R.any_of<graph::MaterialGraph, MaterialSource>(material) || ColoredMaterials.contains(material)) return false;
+            bool black = false;
+            const auto file = [&](const TextureInfo &t) { return t.Slot != InvalidSlot && !ImageFileOf(ImageAt(R, t.Slot)).empty(); };
+            // A UsdUVTexture reads with linear filtering, and its black border has an opaque alpha.
+            const auto read = [&](const TextureInfo &t, bool srgb) {
+                const auto s = UnpackSampling(t.Sampling);
+                black |= s.WrapS == TextureWrap::ClampToBlack || s.WrapT == TextureWrap::ClampToBlack;
+                return TextureInfo{.Slot = t.Slot, .TexCoord = t.TexCoord, .Sampling = PackSampling({s.WrapS, s.WrapT, TextureFilter::Linear, TextureFilter::Linear, MipFilter::Linear, srgb})};
+            };
+            PBRMaterial p{.BaseColorFactor = {r.BaseColorFactor.x, r.BaseColorFactor.y, r.BaseColorFactor.z, opaque ? 1.f : r.BaseColorFactor.w}, .DoubleSided = r.DoubleSided};
+            if (file(r.BaseColorTexture)) {
+                p.BaseColorTexture = read(r.BaseColorTexture, true);
+                if (!opaque) p.OpacityTexture = {p.BaseColorTexture, ColorChannel::Alpha};
+            }
+            p.MetallicFactor = r.MetallicFactor;
+            p.RoughnessFactor = r.RoughnessFactor;
+            if (const auto &t = r.MetallicTexture.Texture; file(t)) {
+                const std::array scale{r.MetallicFactor, r.RoughnessFactor, r.MetallicFactor, 1.f};
+                p.MetallicTexture = {read(t, false), r.MetallicTexture.Channel};
+                p.MetallicFactor = scale[uint32_t(r.MetallicTexture.Channel)];
+                if (r.RoughnessTexture.Texture.Slot == t.Slot) {
+                    p.RoughnessTexture = {read(t, false), r.RoughnessTexture.Channel};
+                    p.RoughnessFactor = scale[uint32_t(r.RoughnessTexture.Channel)];
+                }
+            }
+            if (file(r.NormalTexture)) {
+                p.NormalTexture = read(r.NormalTexture, false);
+                p.NormalScale = r.NormalScale;
+            }
+            if (file(r.OcclusionTexture.Texture)) {
+                p.OcclusionTexture = {read(r.OcclusionTexture.Texture, false), r.OcclusionTexture.Channel};
+                p.OcclusionStrength = r.OcclusionStrength;
+            }
+            p.EmissiveFactor = r.EmissiveFactor * r.EmissiveStrength;
+            if (file(r.EmissiveTexture)) p.EmissiveTexture = read(r.EmissiveTexture, true);
+            if (!opaque) {
+                p.AlphaMode = r.AlphaMode;
+                p.AlphaCutoff = r.AlphaCutoff;
+            }
+            p.Ior = r.Ior;
+            p.Clearcoat.Factor = r.Clearcoat.Factor;
+            p.Clearcoat.RoughnessFactor = r.Clearcoat.RoughnessFactor;
+            // Neither network reads the other fields of a texture without an image, so they compare as the record holds them.
+            ForEachTexture(r, [&](const TextureInfo &t) {
+                auto &read_t = *reinterpret_cast<TextureInfo *>(reinterpret_cast<std::byte *>(&p) + (reinterpret_cast<const std::byte *>(&t) - reinterpret_cast<const std::byte *>(&r)));
+                if (t.Slot == InvalidSlot && read_t.Slot == InvalidSlot) read_t = t;
+            });
+            return !black && std::memcmp(&p, &r, sizeof p) == 0;
+        }();
+        if (!preview_only) {
+            if (auto document = graph::MaterialXOf(R, material, rest)) {
+                std::vector<std::pair<double, mx::MaterialDocument>> keyed;
+                for (const auto &[code, at] : keyed_records) {
+                    if (auto keyed_document = graph::MaterialXOf(R, material, at)) keyed.emplace_back(code, std::move(*keyed_document));
+                }
+                if (ColoredMaterials.contains(material)) {
+                    MultiplyDisplayColor(*document, rest.AlphaMode != MaterialAlphaMode::Opaque);
+                    for (auto &[code, keyed_document] : keyed) MultiplyDisplayColor(keyed_document, rest.AlphaMode != MaterialAlphaMode::Opaque);
+                }
+                WriteNetwork(prim, path, *document, R.try_get<const MaterialSource>(material), R.all_of<graph::MaterialGraph>(material), keyed);
+            } else {
+                Problem(std::format("The material {} exports without its MaterialX network: {}", m.Name, document.error()));
+            }
+        }
+        WritePreview(prim, path, material, mesh, rest, keyed_records);
+        return path;
+    }
+
+    // A Shader prim of the shader identifier.
+    PrimSpec Shader(std::string_view path, std::string_view id) const {
+        const auto prim = DefinePrim(S, path, "Shader");
+        Put(prim, "info:id", "token", Token{std::string{id}}, true);
+        return prim;
+    }
+
+    // Writes the document's network, with each literal input that a keyed document holds at another value time sampled at each key.
+    // The nodes of a material without a graph read its record's textures, which a load reads back into the record, so their inputs at their defaults are left unset.
+    // A graph's op nodes write every input, since a load keeps each input an op sets.
+    void WriteNetwork(PrimSpec material, const std::string &path, const mx::MaterialDocument &document, const MaterialSource *source, bool ops, std::span<const std::pair<double, mx::MaterialDocument>> keyed) {
+        const auto &lib = mx::Libraries();
+        const auto &graph = document.Graph;
+        const auto graph_path = std::format("{}/{}", path, PrimName(graph.Name.empty() ? "NG" : graph.Name));
+        if (!graph.Nodes.empty()) DefinePrim(S, graph_path, "NodeGraph");
+        const auto node_path = [&](uint32_t n) { return std::format("{}/{}", graph_path, PrimName(graph.Nodes[n].Name)); };
+        const auto output_of = [&](const mx::NodeOutput &from) {
+            const auto &outputs = lib.Declarations[graph.Nodes[from.Node].Declaration].Outputs;
+            return std::format("{}.outputs:{}", node_path(from.Node), outputs[from.Output].Name);
+        };
+        const auto input = [&](PrimSpec prim, std::string_view name, mx::Type type, const mx::Source &source, std::string_view color_space) {
+            const auto attribute = Attr(prim, std::format("inputs:{}", name), ShadeTypeName(type));
+            if (const auto *from = std::get_if<mx::NodeOutput>(&source)) {
+                SetConnections(attribute, std::array{output_of(*from)});
+            } else if (const auto *literal = std::get_if<mx::Value>(&source)) {
+                auto value = ShadeValue(type, *literal);
+                if (value && type == mx::Type::Filename) {
+                    PutHeldImage(prim, value->Texts.front());
+                    value->Texts.front() = AssetOf(value->Texts.front());
+                }
+                if (value) SetValue(attribute, *value);
+            }
+            if (!color_space.empty()) SetMetadata(attribute, "colorSpace", ScalarValue(Token{std::string{color_space}}));
+            return attribute;
+        };
+        // A keyed document of another shape keys none of the network's inputs.
+        const auto same_shape = [&](const mx::MaterialDocument &other) {
+            const auto inputs_match = [](const mx::GraphNode &a, const mx::GraphNode &b) {
+                return a.Declaration == b.Declaration && std::ranges::equal(a.Inputs, b.Inputs, [](const mx::GraphInput &x, const mx::GraphInput &y) { return x.Input == y.Input && x.Source.index() == y.Source.index(); });
+            };
+            const auto surface_match = [](const mx::SurfaceInput &a, const mx::SurfaceInput &b) { return a.Name == b.Name && a.Type == b.Type && a.Source.index() == b.Source.index(); };
+            return other.Shader == document.Shader && other.Outputs == document.Outputs && std::ranges::equal(other.Graph.Nodes, graph.Nodes, inputs_match) && std::ranges::equal(other.Surface, document.Surface, surface_match) &&
+                std::ranges::equal(other.Extensions, document.Extensions, surface_match);
+        };
+        if (!std::ranges::all_of(keyed, [&](const auto &k) { return same_shape(k.second); })) {
+            Problem(std::format("The material {} exports without its animation, which changes the shape of its network", document.Name));
+            keyed = {};
+        }
+        // A literal at its port's default that every key holds too is left unset, which reads as the default.
+        const auto unset = [&](const mx::Port &port, const mx::Value &value, std::string_view color_space, auto &&value_in) {
+            return color_space.empty() && value == port.Default && std::ranges::all_of(keyed, [&](const auto &k) { return value_in(k.second) == value; });
+        };
+        // Time samples of the literal at each key, where a key holds another value than the document's.
+        const auto key = [&](AttributeSpec attribute, mx::Type type, const mx::Value &value, auto &&value_in) {
+            if (type == mx::Type::Filename || type == mx::Type::String || std::ranges::all_of(keyed, [&](const auto &k) { return value_in(k.second) == value; })) return;
+            for (const auto &[code, keyed_document] : keyed) {
+                if (const auto at = ShadeValue(type, value_in(keyed_document))) SetValue(attribute, *at, code);
+            }
+        };
+        for (uint32_t n = 0; n < graph.Nodes.size(); ++n) {
+            const auto &node = graph.Nodes[n];
+            const auto &d = lib.Declarations[node.Declaration];
+            const auto prim = Shader(node_path(n), d.Name);
+            for (const auto &output : d.Outputs) Attr(prim, std::format("outputs:{}", output.Name), ShadeTypeName(output.Type));
+            for (uint32_t i = 0; i < node.Inputs.size(); ++i) {
+                const auto &[index, source, color_space] = node.Inputs[i];
+                const auto type = d.Inputs[index].Type;
+                const auto value_in = [&](const mx::MaterialDocument &k) -> const mx::Value & { return std::get<mx::Value>(k.Graph.Nodes[n].Inputs[i].Source); };
+                const auto *value = std::get_if<mx::Value>(&source);
+                if (value && !ops && unset(d.Inputs[index], *value, color_space, value_in)) continue;
+                const auto attribute = input(prim, d.Inputs[index].Name, type, source, color_space);
+                if (value) key(attribute, type, *value, value_in);
+            }
+            // An extension input is a custom attribute of the node in MeshEditor's namespace.
+            for (const auto &[index, source, _] : node.Extensions) {
+                const auto &[name, type] = mx::ExtensionInputs(d.Node)[index];
+                if (const auto shade_value = ShadeValue(type, std::get<mx::Value>(source))) SetValue(Custom(prim, name, ShadeTypeName(type)), *shade_value);
+            }
+        }
+        // A graph output holding a tangent normal maps to [0, 1] through a normalmap, as MaterialX documents write it.
+        std::vector<std::string> outputs(document.Outputs.size());
+        for (uint32_t o = 0; o < document.Outputs.size(); ++o) {
+            const auto &[name, type] = document.Outputs[o];
+            const auto attribute = Attr(*PrimAt(S, graph_path), std::format("outputs:{}", name), ShadeTypeName(type));
+            outputs[o] = std::format("{}.outputs:{}", graph_path, name);
+            const bool tangent_normal = std::ranges::any_of(document.Surface, [&](const mx::SurfaceInput &s) {
+                const auto *index = std::get_if<uint32_t>(&s.Source);
+                return s.TangentNormal && index && *index == o;
+            });
+            auto source = output_of(std::get<mx::NodeOutput>(graph.Outputs[o]));
+            if (tangent_normal) {
+                const auto half = mx::Value{std::vector<uint32_t>{std::bit_cast<uint32_t>(0.5f)}};
+                const auto chain = [&](std::string_view op, std::string_view suffix, std::vector<std::tuple<std::string_view, mx::Type, std::variant<std::string, mx::Value>>> inputs) {
+                    const auto declaration = std::ranges::find_if(lib.Declarations, [&](const mx::Declaration &d) {
+                        if (d.Node != op || d.Outputs.size() != 1u || d.Outputs[0].Type != mx::Type::Vector3) return false;
+                        return std::ranges::all_of(inputs, [&](const auto &i) { return std::ranges::any_of(d.Inputs, [&](const mx::Port &p) { return p.Name == std::get<0>(i) && p.Type == std::get<1>(i); }); });
+                    });
+                    const auto chain_path = std::format("{}/{}_{}", graph_path, PrimName(name), suffix);
+                    const auto prim = Shader(chain_path, declaration->Name);
+                    Attr(prim, "outputs:out", "float3");
+                    for (const auto &[input_name, input_type, value] : inputs) {
+                        const auto attribute = Attr(prim, std::format("inputs:{}", input_name), ShadeTypeName(input_type));
+                        if (const auto *from = std::get_if<std::string>(&value)) SetConnections(attribute, std::array{*from});
+                        else SetValue(attribute, *ShadeValue(input_type, std::get<mx::Value>(value)));
+                    }
+                    return std::format("{}.outputs:out", chain_path);
+                };
+                const auto scaled = chain("multiply", "scaled", {{"in1", mx::Type::Vector3, source}, {"in2", mx::Type::Float, half}});
+                const auto encoded = chain("add", "encoded", {{"in1", mx::Type::Vector3, scaled}, {"in2", mx::Type::Float, half}});
+                source = chain("normalmap", "map", {{"in", mx::Type::Vector3, encoded}});
+            }
+            SetConnections(attribute, std::array{source});
+        }
+        const auto surface_path = std::format("{}/SR_{}", path, PrimName(document.Name));
+        const auto surface = Shader(surface_path, document.Shader);
+        Attr(surface, "outputs:out", "token");
+        const auto &surface_ports = std::ranges::find(lib.Declarations, document.Shader, &mx::Declaration::Name)->Inputs;
+        for (uint32_t i = 0; i < document.Surface.size(); ++i) {
+            const auto &s = document.Surface[i];
+            const auto value_in = [&](const mx::MaterialDocument &k) -> const mx::Value & { return std::get<mx::Value>(k.Surface[i].Source); };
+            const auto *value = std::get_if<mx::Value>(&s.Source);
+            // gltf_pbr's iridescence_thickness defaults to 100, where an unset input leaves the record's maximum thickness at its own default of 400.
+            const auto port = std::ranges::find(surface_ports, s.Name, &mx::Port::Name);
+            if (value && port != surface_ports.end() && s.Name != "iridescence_thickness" && unset(*port, *value, "", value_in)) continue;
+            const auto attribute = Attr(surface, std::format("inputs:{}", s.Name), ShadeTypeName(s.Type));
+            if (value) {
+                auto shade_value = ShadeValue(s.Type, *value);
+                if (shade_value && s.Type == mx::Type::Filename) shade_value->Texts.front() = AssetOf(shade_value->Texts.front());
+                if (shade_value) SetValue(attribute, *shade_value);
+                key(attribute, s.Type, *value, value_in);
+            } else {
+                SetConnections(attribute, std::array{outputs[std::get<uint32_t>(s.Source)]});
+            }
+        }
+        // An extension is a custom attribute of the surface shader in MeshEditor's namespace, which holds its value or connects to its graph output.
+        for (uint32_t i = 0; i < document.Extensions.size(); ++i) {
+            const auto &e = document.Extensions[i];
+            const auto attribute = Custom(surface, e.Name, ShadeTypeName(e.Type));
+            if (const auto *value = std::get_if<mx::Value>(&e.Source)) {
+                if (const auto shade_value = ShadeValue(e.Type, *value)) SetValue(attribute, *shade_value);
+                key(attribute, e.Type, *value, [&](const mx::MaterialDocument &k) -> const mx::Value & { return std::get<mx::Value>(k.Extensions[i].Source); });
+            } else {
+                SetConnections(attribute, std::array{outputs[std::get<uint32_t>(e.Source)]});
+            }
+        }
+        // A kept displacement reads a UsdPreviewSurface of default inputs at its shader's path, which displaces nothing as the material does.
+        if (const auto displacement = source ? std::ranges::find(source->Inputs, "displacement", &SourceInput::Name) : std::vector<SourceInput>::const_iterator{}; source && displacement != source->Inputs.end()) {
+            const auto dot = displacement->Text.rfind('.');
+            const auto shader_path = displacement->Text.starts_with('/') ? displacement->Text.substr(0, dot) : std::format("{}/{}", path, displacement->Text.substr(0, dot));
+            if (dot != std::string::npos && displacement->Text.substr(dot + 1u) == "outputs:displacement") {
+                const auto prim = PrimAt(S, shader_path) ? *PrimAt(S, shader_path) : Shader(shader_path, "UsdPreviewSurface");
+                Attr(prim, "outputs:displacement", "token");
+                SetConnections(Attr(material, "outputs:displacement", "token"), std::array{std::format("{}.outputs:displacement", shader_path)});
+            } else {
+                Problem(std::format("The material {} exports without its displacement {}", document.Name, displacement->Text));
+            }
+        }
+        // The source shader's inputs the material does not compute keep their values, and lose their connections.
+        if (source && source->Shader == document.Shader) {
+            for (const auto &kept : source->Inputs) {
+                if (kept.Name == "displacement") continue;
+                if (kept.Connected) {
+                    Problem(std::format("The material {} exports without the connection of its input {}, which it does not compute", document.Name, kept.Name));
+                    continue;
+                }
+                auto type = mx::Type::Boolean;
+                while (type != mx::Type::MultiOutput && mx::Name(type) != kept.Type) type = mx::Type(uint32_t(type) + 1u);
+                const auto value = type == mx::Type::MultiOutput ? std::nullopt : ShadeValue(type, kept.Words.empty() ? mx::Value{kept.Text} : mx::Value{kept.Words});
+                if (value) SetValue(Attr(surface, std::format("inputs:{}", kept.Name), ShadeTypeName(type)), *value);
+            }
+        }
+        SetConnections(Attr(material, "outputs:mtlx:surface", "token"), std::array{std::format("{}.outputs:out", surface_path)});
+    }
+
+    // A UsdPreviewSurface of the glTF values of the material's record, reading each texture through a UsdUVTexture, and each baked input's texture.
+    // The values the record takes at each keyed time are time samples of the texture transforms.
+    void WritePreview(PrimSpec material, const std::string &path, state::Entity material_entity, state::Entity mesh, const PBRMaterial &rest, std::span<const std::pair<double, PBRMaterial>> keyed) {
+        const auto model = GltfModelOf(rest);
+        const auto &m = model.Record;
+        const auto keyed_models = keyed | std::views::transform([](const auto &k) { return std::pair{k.first, GltfModelOf(k.second).Record}; }) | std::ranges::to<std::vector>();
+        const auto surface_path = std::format("{}/PreviewSurface", path);
+        const auto surface = Shader(surface_path, "UsdPreviewSurface");
+        Attr(surface, "outputs:surface", "token");
+        const auto &ports = std::ranges::find(mx::Libraries().Declarations, "ND_UsdPreviewSurface_surfaceshader", &mx::Declaration::Name)->Inputs;
+        // Writes a surface input that differs from its default, which a reader takes for an unset input.
+        const auto put = [&](std::string_view name, std::string_view type, const auto &value) {
+            std::vector<uint32_t> words(sizeof value / sizeof(uint32_t));
+            std::memcpy(words.data(), &value, sizeof value);
+            if (mx::Value{std::move(words)} != std::ranges::find(ports, name, &mx::Port::Name)->Default) Put(surface, std::format("inputs:{}", name), type, value);
+        };
+        const auto *uv_sets = R.try_get<const MaterialUvSets>(material_entity);
+        const auto set_name = [&](uint32_t set) { return uv_sets && set < uv_sets->Names.size() && !uv_sets->Names[set].empty() ? uv_sets->Names[set] : set == 0 ? std::string{"st"} :
+                                                                                                                                                                   std::format("st{}", set); };
+        std::map<uint32_t, std::string> readers;
+        const auto reader = [&](uint32_t set) {
+            if (const auto found = readers.find(set); found != readers.end()) return found->second;
+            const auto reader_path = std::format("{}/PrimvarReader{}", path, set);
+            const auto prim = Shader(reader_path, "UsdPrimvarReader_float2");
+            Put(prim, "inputs:varname", "string", set_name(set));
+            Attr(prim, "outputs:result", "float2");
+            return readers.emplace(set, std::format("{}.outputs:result", reader_path)).first->second;
+        };
+        uint32_t textures = 0;
+        const auto wrap_token = [](TextureWrap wrap) { return wrap == TextureWrap::ClampToEdge ? "clamp" : wrap == TextureWrap::ClampToBlack ? "black" :
+                                                           wrap == TextureWrap::MirroredRepeat                                               ? "mirror" :
+                                                                                                                                               "repeat"; };
+        const auto identity = [](const TextureInfo &t) { return t.UvOffset == vec2{0} && t.UvScale == vec2{1} && t.UvRotation == 0; };
+        // The coordinates a texture reads: its coordinate set, through a UsdTransform2d of its texture transform where the transform is not the identity at some time.
+        // The transform takes the set's values, with V up, to the image's, as the MaterialX network's texture transform does.
+        uint32_t transforms = 0;
+        const auto coordinates = [&](const TextureInfo &t) {
+            const auto offset = size_t(reinterpret_cast<const std::byte *>(&t) - reinterpret_cast<const std::byte *>(&m));
+            const auto at = [&](const PBRMaterial &record) {
+                TextureInfo out;
+                std::memcpy(&out, reinterpret_cast<const std::byte *>(&record) + offset, sizeof out);
+                return out;
+            };
+            if (identity(t) && std::ranges::all_of(keyed_models, [&](const auto &k) { return identity(at(k.second)); })) return reader(t.TexCoord);
+            const auto transform_path = std::format("{}/Transform{}", path, transforms++);
+            const auto prim = Shader(transform_path, "UsdTransform2d");
+            SetConnections(Attr(prim, "inputs:in", "float2"), std::array{reader(t.TexCoord)});
+            Attr(prim, "outputs:result", "float2");
+            const auto rotation = [](const TextureInfo &x) { return float(x.UvRotation * 180 / std::numbers::pi); };
+            const auto scale = [](const TextureInfo &x) { return Float2{x.UvScale.x, x.UvScale.y}; };
+            const auto translation = [](const TextureInfo &x) { return Float2{std::sin(x.UvRotation) * x.UvScale.y + x.UvOffset.x, 1.f - std::cos(x.UvRotation) * x.UvScale.y - x.UvOffset.y}; };
+            // Each input holds the rest value, and a time sample at each keyed time where some key holds another value.
+            const auto write = [&](std::string_view name, std::string_view type, auto &&value_of) {
+                const auto attribute = Attr(prim, std::format("inputs:{}", name), type);
+                const auto value = value_of(t);
+                Set(attribute, value);
+                if (std::ranges::all_of(keyed_models, [&](const auto &k) { return value_of(at(k.second)) == value; })) return;
+                for (const auto &[code, record] : keyed_models) Set(attribute, value_of(at(record)), code);
+            };
+            write("rotation", "float", rotation);
+            write("scale", "float2", scale);
+            write("translation", "float2", translation);
+            return std::format("{}.outputs:result", transform_path);
+        };
+        // A texture of the file, read at the coordinates with the sampling's wraps and scaled and biased per channel.
+        const auto texture = [&](const std::string &file, const std::string &st, TextureSampling sampling, bool srgb, Float4 scale, Float4 bias) {
+            const auto texture_path = std::format("{}/Texture{}", path, textures++);
+            const auto prim = Shader(texture_path, "UsdUVTexture");
+            Put(prim, "inputs:file", "asset", AssetPath{AssetOf(file), ""});
+            PutHeldImage(prim, file);
+            PutToken(prim, "inputs:sourceColorSpace", srgb ? "sRGB" : "raw", false);
+            PutToken(prim, "inputs:wrapS", wrap_token(sampling.WrapS), false);
+            PutToken(prim, "inputs:wrapT", wrap_token(sampling.WrapT), false);
+            if (scale != Float4{1, 1, 1, 1}) Put(prim, "inputs:scale", "float4", scale);
+            if (bias != Float4{0, 0, 0, 0}) Put(prim, "inputs:bias", "float4", bias);
+            SetConnections(Attr(prim, "inputs:st", "float2"), std::array{st});
+            return texture_path;
+        };
+        const auto image_of = [&](const TextureInfo &t) { return t.Slot == InvalidSlot ? std::string{} : ImageFileOf(ImageAt(R, t.Slot)); };
+        const auto connect = [&](std::string_view input, std::string_view type, const std::string &texture_path, std::string_view output) {
+            Attr(*PrimAt(S, texture_path), std::format("outputs:{}", output), output == "rgb" ? "float3" : "float");
+            SetConnections(Attr(surface, std::format("inputs:{}", input), type), std::array{std::format("{}.outputs:{}", texture_path, output)});
+        };
+        const auto channel_name = [](ColorChannel c) { return c == ColorChannel::Red ? "r" : c == ColorChannel::Green ? "g" :
+                                                           c == ColorChannel::Blue                                    ? "b" :
+                                                                                                                        "a"; };
+        // The texture image of each baked input of the material for this mesh.
+        const graph::BakedMaterial *baked = nullptr;
+        for (const auto &b : Baked) {
+            if (b.Material == material_entity && (b.Mesh == mesh || b.Mesh == state::Null)) baked = &b;
+        }
+        const auto baked_file = [&](PbrInput input) -> std::optional<std::pair<std::string, uint32_t>> {
+            if (!baked) return {};
+            for (const auto &held : baked->Inputs) {
+                if (held->Input != input) continue;
+                std::vector<std::byte> rgba(size_t(held->Width) * held->Height * 4u);
+                for (size_t i = 0; i < size_t(held->Width) * held->Height; ++i) {
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        const float v = c < held->Components ? held->Texels[i * held->Components + c] : c == 3 ? 1.f :
+                                                                                                                 held->Texels[i * held->Components];
+                        rgba[i * 4 + c] = std::byte(uint8_t(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f));
+                    }
+                }
+                const auto png = EncodeImagePngRgba8(rgba, held->Width, held->Height, "baked input");
+                if (!png) return {};
+                const auto name = std::format("{}_{}.png", PrimName(R.get<const Material>(material_entity).Name), uint32_t(input));
+                const auto file = (Dir / name).string();
+                if (!File::WriteAtomic(file, *png)) return {};
+                Packaged.insert(file);
+                Files.emplace(file, std::format("./{}", name));
+                return std::pair{file, held->Components};
+            }
+            return {};
+        };
+        const auto color = m.BaseColorFactor;
+        // An unlit material's color is the surface's emission, over no diffuse or specular response.
+        const auto *color_input = m.Unlit ? "emissiveColor" : "diffuseColor";
+        if (const auto bake = baked_file(PbrInput::BaseColor)) {
+            connect(color_input, "color3f", texture(bake->first, reader(0), {}, false, {1, 1, 1, 1}, {0, 0, 0, 0}), "rgb");
+        } else if (const auto file = image_of(m.BaseColorTexture); !file.empty()) {
+            const auto t = texture(file, coordinates(m.BaseColorTexture), UnpackSampling(m.BaseColorTexture.Sampling), true, {color.x, color.y, color.z, color.w}, {0, 0, 0, 0});
+            connect(color_input, "color3f", t, "rgb");
+            if (m.AlphaMode != MaterialAlphaMode::Opaque) connect("opacity", "float", t, "a");
+        } else {
+            put(color_input, "color3f", Float3{color.x, color.y, color.z});
+        }
+        if (m.AlphaMode == MaterialAlphaMode::Mask) put("opacityThreshold", "float", m.AlphaCutoff);
+        if (m.AlphaMode != MaterialAlphaMode::Opaque && !AttributeOf(surface, "inputs:opacity")) put("opacity", "float", color.w);
+        if (m.Unlit) {
+            put("diffuseColor", "color3f", Float3{0, 0, 0});
+            put("useSpecularWorkflow", "int", 1);
+            put("specularColor", "color3f", Float3{0, 0, 0});
+            SetConnections(Attr(material, "outputs:surface", "token"), std::array{std::format("{}.outputs:surface", surface_path)});
+            return;
+        }
+        const auto mr = m.MetallicTexture.Texture;
+        if (const auto file = image_of(mr); !file.empty()) {
+            const auto t = texture(file, coordinates(m.MetallicTexture.Texture), UnpackSampling(mr.Sampling), false, {m.MetallicFactor, m.RoughnessFactor, m.MetallicFactor, 1}, {0, 0, 0, 0});
+            connect("metallic", "float", t, channel_name(m.MetallicTexture.Channel));
+            if (m.RoughnessTexture.Texture.Slot == mr.Slot) connect("roughness", "float", t, channel_name(m.RoughnessTexture.Channel));
+        } else {
+            put("metallic", "float", m.MetallicFactor);
+        }
+        if (!AttributeOf(surface, "inputs:roughness")) put("roughness", "float", m.RoughnessFactor);
+        if (const auto file = image_of(m.NormalTexture); !file.empty()) {
+            connect("normal", "normal3f", texture(file, coordinates(m.NormalTexture), UnpackSampling(m.NormalTexture.Sampling), false, {2 * m.NormalScale.x, 2 * m.NormalScale.y, 2, 1}, {-m.NormalScale.x, -m.NormalScale.y, -1, 0}), "rgb");
+        }
+        if (const auto file = image_of(m.OcclusionTexture.Texture); !file.empty()) {
+            const float s = m.OcclusionStrength;
+            connect("occlusion", "float", texture(file, coordinates(m.OcclusionTexture.Texture), UnpackSampling(m.OcclusionTexture.Texture.Sampling), false, {s, s, s, s}, {1 - s, 1 - s, 1 - s, 1 - s}), channel_name(m.OcclusionTexture.Channel));
+        }
+        const auto emissive = m.EmissiveFactor * m.EmissiveStrength;
+        if (const auto file = image_of(m.EmissiveTexture); !file.empty()) {
+            connect("emissiveColor", "color3f", texture(file, coordinates(m.EmissiveTexture), UnpackSampling(m.EmissiveTexture.Sampling), true, {emissive.x, emissive.y, emissive.z, 1}, {0, 0, 0, 0}), "rgb");
+        } else {
+            put("emissiveColor", "color3f", ToFloat3(emissive));
+        }
+        put("ior", "float", m.Ior);
+        put("clearcoat", "float", m.Clearcoat.Factor);
+        put("clearcoatRoughness", "float", m.Clearcoat.RoughnessFactor);
+        SetConnections(Attr(material, "outputs:surface", "token"), std::array{std::format("{}.outputs:surface", surface_path)});
+    }
+
+    // Writes each material no gprim binds, and MeshEditor's relationship of the Material prims in the order of their records.
+    // MeshEditor's attribute of a Material prim holds the sides of its materials that no gprim binds.
+    void WriteMaterials() {
+        const auto materials = IndexedMaterials | std::views::filter([&](state::Entity e) { return e != state::Null && !DisplayColored.contains(e); }) | std::ranges::to<std::vector>();
+        std::map<std::string, std::pair<bool, bool>> unbound; // Whether a single-sided and a double-sided material
+        for (const auto material : materials) {
+            if (MaterialPaths.contains(material)) continue;
+            auto &[single, double_sided] = unbound[MaterialPath(material, state::Null)];
+            (DoubleSided(material) ? double_sided : single) = true;
+        }
+        for (const auto &[path, sides] : unbound) PutCustom(*PrimAt(S, path), "unboundSides", "token", Token{sides.first && sides.second ? "both" : sides.second ? "double" :
+                                                                                                                                                                   "single"});
+        std::vector<std::string> order;
+        for (const auto material : materials) {
+            if (const auto &path = MaterialPaths.at(material); order.empty() || order.back() != path) order.push_back(path);
+        }
+        if (!order.empty()) Bind(*PrimAt(S, "/Materials"), "mesheditor:materials", order);
+    }
+
+    // Binds the material, or writes the display color of a material the load generates for an unbound gprim.
+    void BindMaterial(PrimSpec prim, state::Entity material, state::Entity mesh) {
+        if (material == state::Null || !R.valid(material)) return;
+        if (const auto color = DisplayColorOf(material)) {
+            DisplayColored.insert(material);
+            if (AttributeOf(prim, "primvars:displayColor")) {
+                // A mesh's color set is its display color.
+                // A display color held as a named attribute belongs to a gprim whose bound material did not load, which binds a Material without a surface.
+                const auto *evaluated = R.try_get<const EvaluatedMesh>(mesh);
+                const auto &meshes = R.Resources.get<const MeshStore>();
+                if (evaluated && !meshes.Get(evaluated->StoreId).CornerColors.Count && !meshes.Get(evaluated->StoreId).VertexColors.Count) {
+                    if (UnreadMaterial.empty()) {
+                        UnreadMaterial = UniquePath("", "UnreadMaterial");
+                        DefinePrim(S, UnreadMaterial, "Material");
+                    }
+                    Apply(prim, "MaterialBindingAPI");
+                    Bind(prim, "material:binding", std::array{UnreadMaterial});
+                }
+                return;
+            }
+            // The display color a gprim without the primvar takes, as Hydra's fallback, needs no primvar.
+            const bool blends = GetMaterials(R)[R.get<const Material>(material).Index].AlphaMode == MaterialAlphaMode::Blend;
+            if (*color == DisplayColorFallback && !blends) return;
+            PutArray<Float3>(prim, "primvars:displayColor", "color3f[]", {Float3{color->x, color->y, color->z}});
+            if (color->w < 1.f || blends) {
+                PutArray<float>(prim, "primvars:displayOpacity", "float[]", {color->w});
+            }
+            return;
+        }
+        Apply(prim, "MaterialBindingAPI");
+        Bind(prim, "material:binding", std::array{MaterialPath(material, mesh)});
+    }
+    bool DoubleSided(state::Entity material) const { return material != state::Null && R.valid(material) && GetMaterials(R)[R.get<const Material>(material).Index].DoubleSided != 0u; }
+    void WriteSidedness(PrimSpec prim, state::Entity material) {
+        if (DoubleSided(material)) Put(prim, "doubleSided", "bool", true, true);
+    }
+
+    void WriteShape(PrimSpec prim, state::Entity mesh_entity, const GprimShape &shape) {
+        const auto generator = shape.Generator;
+        if (shape.Type == "Cube") Put(prim, "size", "double", double(r_get<primitive::Cube>(generator).HalfExtents.x * 2.f));
+        else if (shape.Type == "Sphere") Put(prim, "radius", "double", double(r_get<primitive::UVSphere>(generator).Radius));
+        else if (shape.Type == "Plane") {
+            const auto &p = r_get<primitive::Plane>(generator);
+            Put(prim, "width", "double", double(p.HalfExtents.x * 2.f));
+            Put(prim, "length", "double", double(p.HalfExtents.y * 2.f));
+            PutToken(prim, "axis", shape.Axis);
+        } else if (shape.Type == "Capsule") {
+            const auto &c = r_get<primitive::Capsule>(generator);
+            PutRound(prim, c.Radius, {}, c.Height, shape.Axis);
+        } else {
+            const auto &c = r_get<primitive::Cylinder>(generator);
+            PutRound(prim, c.Radius, shape.Type == "Cylinder_1" ? c.TopRadius : std::nullopt, c.Height, shape.Axis);
+        }
+        const auto materials = MaterialsOf(mesh_entity, R.get<const EvaluatedMesh>(mesh_entity).StoreId);
+        const auto material = materials.empty() ? state::Null : materials.front();
+        if (shape.Type == "Plane") Put(prim, "doubleSided", "bool", DoubleSided(material), true);
+        else WriteSidedness(prim, material);
+        if (!VariantBound(mesh_entity, 0)) BindMaterial(prim, material, mesh_entity);
+    }
+    template<typename T> const T &r_get(state::Entity e) const { return R.get<const T>(e); }
+    // A round gprim's radius, or its bottom and top radii, its height and its axis.
+    void PutRound(PrimSpec prim, float bottom, std::optional<float> top, float height, std::string_view axis) const {
+        if (top) {
+            Put(prim, "radiusBottom", "double", double(bottom));
+            Put(prim, "radiusTop", "double", double(*top));
+        } else {
+            Put(prim, "radius", "double", double(bottom));
+        }
+        Put(prim, "height", "double", double(height));
+        PutToken(prim, "axis", axis);
+    }
+
+    // An object's prim, which the second pass defines in entity order so that the stage lists siblings as the document created them.
+    enum class Kind : uint8_t { Xform,
+                                Mesh,
+                                Shape,
+                                Camera,
+                                Light,
+                                Instance,
+                                Instancer,
+                                Skeleton };
+    struct Job {
+        state::Entity Entity;
+        std::string Path;
+        Kind Kind;
+        std::vector<state::Entity> Parts{}; // The point objects a point instancer combines
+        std::string Prototype{}; // An instance's prototype prim
+        std::vector<std::string> Prototypes{}; // A point instancer's prototype prims, one per part
+        std::string Type{}; // The prim type of an Xform job, or of a split gprim job's object prim
+        std::string Geometry{}; // The gprim's path, below an Xform at the object's path when the object holds child prims
+    };
+    std::vector<Job> Jobs{};
+    std::map<state::Entity, std::string> SkeletonPaths{}; // By armature object
+
+    // Whether the object's graph places instances on its points.
+    bool PlacesInstances(state::Entity object) const {
+        const auto *geometry = R.try_get<const ObjectGeometry>(object);
+        if (!geometry || !R.valid(geometry->Entity)) return false;
+        const auto *graph_info = R.try_get<const graph::GeometryGraph>(geometry->Entity);
+        return graph_info && graph_info->DisplayNode != state::Null && R.get<const graph::GraphNode>(graph_info->DisplayNode).Kind == graph::KindOf<graph::InstanceOnPoints>;
+    }
+    // The name as the prim's display name where it differs from the prim's name, which a prim name cannot hold or a sibling's takes.
+    void PutDisplayName(PrimSpec prim, std::string_view path, std::string_view name) const {
+        if (path.substr(path.rfind('/') + 1u) != name) SetMetadata(prim, "displayName", ScalarValue(std::string{name}));
+    }
+    // The kind of the prim of a mesh object's geometry.
+    Kind GeometryKind(state::Entity object) const {
+        if (PlacesInstances(object)) return Kind::Instancer;
+        return ShapeOf(R, R.get<const ObjectGeometry>(object).Entity) ? Kind::Shape : Kind::Mesh;
+    }
+    bool Skipped(state::Entity e) const {
+        return R.any_of<CopyOf, BoneIndex, BoneJoint>(e) || !R.all_of<ObjectKind>(e) || PhysicsFrames.contains(e);
+    }
+    // The object's children, apart from the instances its graph generates, which the point instancer it writes places.
+    std::vector<state::Entity> ChildrenOf(state::Entity e) const {
+        const auto *geometry = R.try_get<const ObjectGeometry>(e);
+        const auto *generated = geometry && R.valid(geometry->Entity) ? R.try_get<const graph::GraphInstances>(geometry->Entity) : nullptr;
+        std::vector<state::Entity> children;
+        for (const auto child : ::Children{&R, e}) {
+            if (!Skipped(child) && !(generated && std::ranges::contains(generated->Entities, child))) children.push_back(child);
+        }
+        return children;
+    }
+    std::string PathFor(state::Entity e, std::string_view parent) {
+        const auto *path = R.try_get<const PrimPath>(e);
+        if (path && path->Value.starts_with('/') && !Used.contains(path->Value)) {
+            Used.insert(path->Value);
+            return path->Value;
+        }
+        return UniquePath(parent, path && !path->Value.starts_with('/') ? std::string_view{path->Value}.substr(path->Value.rfind('/') + 1u) : std::string_view{GetName(R, e)});
+    }
+    // The kept entry of the object's own prim, which a native prototype's object holds by its path below the prototype.
+    const KeptPrim *OwnKept(state::Entity e, const std::string &path) const {
+        const auto *kept = R.try_get<const KeptPrims>(e);
+        if (!kept) return nullptr;
+        if (const auto found = kept->Prims.find(path); found != kept->Prims.end()) return &found->second;
+        for (const auto &[below, prim] : kept->Prims) {
+            if (!below.starts_with('/') && path.ends_with(below) && path.size() > below.size() && path[path.size() - below.size() - 1u] == '/') return &prim;
+        }
+        return nullptr;
+    }
+
+    // The prim type of an object that loaded from a prim of the type, else Xform.
+    // A typeless prim stays typeless while it holds no transform.
+    std::string KeptTypeOf(state::Entity e, const std::string &path) const {
+        const auto *own = OwnKept(e, path);
+        if (!own) return "Xform";
+        if (own->Type.empty() && R.get<const Transform>(e) != Transform{}) return "Xform";
+        return own->Type;
+    }
+
+    void Plan(state::Entity e, std::string_view parent, std::optional<std::string> forced = {}) {
+        const auto path = forced ? *forced : PathFor(e, parent);
+        Paths[e] = path;
+        Job job{.Entity = e, .Path = path, .Kind = Kind::Xform};
+        const auto kind = R.get<const ObjectKind>(e).Value;
+        auto children = ChildrenOf(e);
+        if (kind == ObjectType::Armature) {
+            job.Kind = Kind::Skeleton;
+            // A skeleton's skinning applies below a SkelRoot: the nearest Empty above it, or a SkelRoot at its own path that holds it.
+            Job *root = nullptr;
+            for (auto parent = ParentOrNull(R, e); parent != state::Null && !root; parent = ParentOrNull(R, parent)) {
+                const auto found = std::ranges::find(Jobs, parent, &Job::Entity);
+                if (found == Jobs.end()) break;
+                if (found->Kind == Kind::Xform && (found->Type == "Xform" || found->Type == "SkelRoot")) root = &*found;
+                else if (found->Kind != Kind::Xform) break;
+            }
+            if (root) root->Type = "SkelRoot";
+            // A Skeleton below a SkelRoot holds the armature's children, as the load reads the prims below a Skeleton.
+            job.Type = root ? "Xform" : "SkelRoot";
+            SkeletonPaths[e] = root ? path : UniquePath(path, "Skeleton");
+        } else if (kind == ObjectType::Mesh) {
+            job.Kind = GeometryKind(e);
+            if (job.Kind == Kind::Instancer) job.Parts = {e};
+        } else if (kind == ObjectType::Camera) {
+            job.Kind = Kind::Camera;
+        } else if (kind == ObjectType::Light) {
+            job.Kind = Kind::Light;
+        } else if (const auto *instance = R.try_get<const Instance>(e)) {
+            job.Kind = Kind::Instance;
+            job.Type = KeptTypeOf(e, path);
+            job.Prototype = PrototypePath(instance->SubgraphEntity);
+        } else if (!children.empty() && std::ranges::all_of(children, [&](state::Entity child) { return PlacesInstances(child) && R.get<const Transform>(child) == Transform{} && ChildrenOf(child).empty(); })) {
+            // An Empty over point objects at its origin is one point instancer of their prototypes.
+            job.Kind = Kind::Instancer;
+            job.Parts = std::exchange(children, {});
+        } else {
+            job.Type = KeptTypeOf(e, path);
+        }
+        // A gprim holds no prims, so a gprim object with children or guide colliders is an Xform over its gprim.
+        // A mesh's morph targets apply through a skeleton below a SkelRoot, so a mesh object with morph targets and no armature is a SkelRoot over its gprim.
+        // The gprim takes its mesh's name, or the object's for an unnamed mesh.
+        const bool gprim = job.Kind == Kind::Mesh || job.Kind == Kind::Shape;
+        const bool morph_root = job.Kind == Kind::Mesh && !R.all_of<ArmatureModifier>(e) && MorphTargetCount(R.get<const EvaluatedMesh>(R.get<const ObjectGeometry>(e).Entity).StoreId) > 0u;
+        if (morph_root) job.Type = "SkelRoot";
+        if (gprim && (!children.empty() || HoldsGuide(e, job.Kind) || morph_root)) {
+            if (std::ranges::any_of(children, [&](state::Entity child) { return R.get<const ObjectKind>(child).Value == ObjectType::Mesh; })) Problem("Meshes with child meshes export as an Xform over their gprim, which loads as one more object");
+            const auto *mesh_name = R.try_get<const Name>(R.get<const ObjectGeometry>(e).Entity);
+            job.Geometry = UniquePath(path, mesh_name && !mesh_name->Value.empty() ? mesh_name->Value : GetName(R, e));
+        } else {
+            job.Geometry = path;
+        }
+        std::vector<std::pair<state::Entity, std::string>> prototype_roots;
+        for (const auto part : job.Parts) {
+            const auto mesh_entity = R.get<const ObjectGeometry>(part).Entity;
+            const auto subgraph = R.get<const graph::InstanceOnPoints>(R.get<const graph::GeometryGraph>(mesh_entity).DisplayNode).Prototype;
+            job.Prototypes.push_back(InstancerPrototype(path, subgraph, prototype_roots));
+        }
+        Jobs.push_back(std::move(job));
+        for (const auto child : children) Plan(child, path);
+        for (const auto &[root, root_path] : prototype_roots) Plan(root, "", root_path);
+    }
+    // Plans the objects of each native prototype below its class prim, including the prototypes they instance.
+    void PlanPrototypes() {
+        for (size_t i = 0; i < Prototypes.size(); ++i) {
+            const auto subgraph = Prototypes[i];
+            for (const auto root : RootsOf(subgraph)) Plan(root, PrototypePaths.at(subgraph));
+        }
+    }
+
+    // The class prim of a scene subgraph that native instances reference, whose children are the subgraph's root objects.
+    std::string PrototypePath(state::Entity subgraph) {
+        if (const auto found = PrototypePaths.find(subgraph); found != PrototypePaths.end()) return found->second;
+        const auto path = UniquePath("/Prototypes", GetName(R, subgraph));
+        DefinePrim(S, path, "Xform");
+        PrototypePaths.emplace(subgraph, path);
+        Prototypes.push_back(subgraph);
+        return path;
+    }
+    std::vector<state::Entity> Prototypes{};
+    // The subgraph's objects whose parents it does not hold, in scene order.
+    std::vector<state::Entity> RootsOf(state::Entity subgraph) const {
+        const auto objects = SubgraphObjects(R, subgraph);
+        std::vector<state::Entity> roots;
+        for (const auto o : objects) {
+            if (!std::ranges::binary_search(objects, ParentOrNull(R, o)) && !Skipped(o)) roots.push_back(o);
+        }
+        std::ranges::sort(roots, {}, [&](state::Entity e) { return Order[state::Index(e)]; });
+        return roots;
+    }
+
+    void Write(const Job &job) {
+        const auto e = job.Entity;
+        const auto type = [&]() -> std::string {
+            switch (job.Kind) {
+                case Kind::Xform: return job.Type;
+                case Kind::Mesh: {
+                    const auto mesh_entity = R.get<const ObjectGeometry>(e).Entity;
+                    const auto cage = CageOf(R, mesh_entity, Cages);
+                    const Mesh mesh{R.Resources.get<const MeshStore>(), cage ? cage->StoreId : R.get<const EvaluatedMesh>(mesh_entity).StoreId};
+                    return mesh.FaceCount() ? "Mesh" : mesh.EdgeCount() ? "BasisCurves" :
+                                                                          "Points";
+                }
+                case Kind::Shape: return std::string{ShapeOf(R, R.get<const ObjectGeometry>(e).Entity)->Type};
+                case Kind::Camera: return "Camera";
+                case Kind::Light: return std::string{LightTypeOf(R.get<const SceneLight>(e))};
+                case Kind::Instance: return job.Type;
+                case Kind::Instancer: return "PointInstancer";
+                case Kind::Skeleton: return SkeletonPaths.at(e) == job.Path ? "Skeleton" : job.Type;
+            }
+            return "Xform";
+        }();
+        const bool split = job.Geometry != job.Path;
+        const auto object_prim = DefinePrim(S, job.Path, !split ? type : job.Type.empty() ? "Xform" :
+                                                                                            job.Type);
+        if (const auto *name = R.try_get<const Name>(e)) PutDisplayName(object_prim, job.Path, name->Value);
+        // A skinned mesh takes its skeleton's transform.
+        if (!R.all_of<ArmatureModifier>(e)) WriteTransform(object_prim, e, R.get<const Transform>(e));
+        WriteVisibility(object_prim, e);
+        const auto prim = split ? DefinePrim(S, job.Geometry, type) : object_prim;
+        if (split) PutCustom(prim, "partOfParent", "bool", true);
+        switch (job.Kind) {
+            case Kind::Xform: break;
+            case Kind::Mesh: WriteMesh(prim, job.Geometry, e); break;
+            case Kind::Shape: {
+                const auto mesh_entity = R.get<const ObjectGeometry>(e).Entity;
+                WriteShape(prim, mesh_entity, *ShapeOf(R, mesh_entity));
+                break;
+            }
+            case Kind::Camera: WriteCamera(prim, e); break;
+            case Kind::Light: WriteLight(prim, e); break;
+            case Kind::Instance:
+                SetMetadata(prim, "instanceable", ScalarValue(true));
+                AddReference(prim, "", job.Prototype);
+                break;
+            case Kind::Instancer: WriteInstancer(prim, job); break;
+            case Kind::Skeleton: {
+                const auto &skeleton_path = SkeletonPaths.at(e);
+                if (skeleton_path == job.Path) {
+                    WriteSkeleton(prim, skeleton_path, e);
+                } else {
+                    // A Skeleton below the SkelRoot of its own armature object is part of that object.
+                    const auto skeleton = DefinePrim(S, skeleton_path, "Skeleton");
+                    PutCustom(skeleton, "partOfParent", "bool", true);
+                    WriteSkeleton(skeleton, skeleton_path, e);
+                }
+                break;
+            }
+        }
+    }
+
+    void WriteMesh(PrimSpec prim, const std::string &path, state::Entity object) {
+        const auto mesh_entity = R.get<const ObjectGeometry>(object).Entity;
+        const auto cage = CageOf(R, mesh_entity, Cages);
+        const auto store_id = cage ? cage->StoreId : R.get<const EvaluatedMesh>(mesh_entity).StoreId;
+        WriteMeshData(prim, mesh_entity, store_id, cage.has_value());
+        if (!Mesh{R.Resources.get<const MeshStore>(), store_id}.FaceCount()) {
+            const auto materials = MaterialsOf(mesh_entity, store_id);
+            BindMaterial(prim, materials.empty() ? state::Null : materials.front(), mesh_entity);
+            return;
+        }
+        if (cage) {
+            const auto &rules = *cage->Rules;
+            PutToken(prim, "subdivisionScheme", SubdivisionSchemeTokens[uint32_t(rules.Scheme)]);
+            PutToken(prim, "interpolateBoundary", BoundaryTokens[uint32_t(rules.Boundary)], false);
+            PutToken(prim, "faceVaryingLinearInterpolation", FaceVaryingTokens[uint32_t(rules.FaceVarying)], false);
+            PutToken(prim, "triangleSubdivisionRule", TriangleSubdivisionTokens[uint32_t(rules.Triangles)], false);
+            // The stage's own refinement draws the cage, and MeshEditor's attribute holds the levels its Subdivision Surface refines by.
+            if (rules.Levels > 0) PutCustom(prim, "subdivisionLevels", "int", int32_t(rules.Levels));
+            WriteSubdivisionAttributes(prim, cage->StoreId);
+        } else {
+            PutToken(prim, "subdivisionScheme", "none");
+            if (SubdivisionOf(R, mesh_entity) != state::Null) Problem("Subdivision Surfaces whose cage mesh storage no longer holds export as their refined mesh");
+        }
+        WriteSubsets(prim, path, mesh_entity, store_id);
+        WriteSkin(prim, path, object, store_id);
+    }
+
+    // The cage's edge creases, vertex corners and holes as the mesh's subdivision attributes.
+    void WriteSubdivisionAttributes(PrimSpec prim, uint32_t store_id) {
+        const auto &meshes = R.Resources.get<const MeshStore>();
+        const Mesh mesh{meshes, store_id};
+        const auto corners = meshes.Arenas().FaceCorners.Buffer.GetSpan<uint32_t>();
+        if (const auto attribute = FindSubdivisionAttribute(meshes, store_id, EdgeCreaseName); attribute != InvalidOffset) {
+            const auto values = meshes.AttributeView<float>(attribute);
+            std::vector<int32_t> indices, lengths;
+            std::vector<float> sharpness;
+            for (const auto e : mesh.edges()) {
+                const auto s = values[*e];
+                if (s == 0.f) continue;
+                const auto [a, b] = EdgeEnds(mesh, corners, *e);
+                indices.append_range(std::array{int32_t(a), int32_t(b)});
+                lengths.push_back(2);
+                sharpness.push_back(s);
+            }
+            if (!lengths.empty()) {
+                PutArray(prim, "creaseIndices", "int[]", std::span<const int32_t>{indices});
+                PutArray(prim, "creaseLengths", "int[]", std::span<const int32_t>{lengths});
+                PutArray(prim, "creaseSharpnesses", "float[]", std::span<const float>{sharpness});
+            }
+        }
+        if (const auto attribute = FindSubdivisionAttribute(meshes, store_id, VertexCreaseName); attribute != InvalidOffset) {
+            const auto values = meshes.AttributeView<float>(attribute);
+            std::vector<int32_t> indices;
+            std::vector<float> sharpness;
+            uint32_t i = 0;
+            for (const auto v : mesh.vertices()) {
+                if (const auto s = values[*v]; s != 0.f) indices.push_back(int32_t(i)), sharpness.push_back(s);
+                ++i;
+            }
+            if (!indices.empty()) {
+                PutArray(prim, "cornerIndices", "int[]", std::span<const int32_t>{indices});
+                PutArray(prim, "cornerSharpnesses", "float[]", std::span<const float>{sharpness});
+            }
+        }
+        if (const auto attribute = FindSubdivisionAttribute(meshes, store_id, HoleName); attribute != InvalidOffset) {
+            const auto values = meshes.AttributeView<bool>(attribute);
+            std::vector<int32_t> holes;
+            int32_t i = 0;
+            for (const auto f : mesh.faces()) {
+                if (values[*f]) holes.push_back(i);
+                ++i;
+            }
+            if (!holes.empty()) PutArray(prim, "holeIndices", "int[]", std::span<const int32_t>{holes});
+        }
+    }
+
+    // A point instancer of each point object's prototype, placed where the instances its graph generates stand, in point order.
+    void WriteInstancer(PrimSpec prim, const Job &job) {
+        const auto &prototypes = job.Prototypes;
+        std::vector<int32_t> indices;
+        std::vector<Float3> positions, scales;
+        std::vector<quat> rotations;
+        for (int32_t index = 0; index < int32_t(job.Parts.size()); ++index) {
+            const auto part = job.Parts[index];
+            const auto *generated = R.try_get<const graph::GraphInstances>(R.get<const ObjectGeometry>(part).Entity);
+            if (!generated) continue;
+            for (const auto e : generated->Entities) {
+                if (ParentOrNull(R, e) != part) continue;
+                const auto &placement = R.get<const Transform>(e);
+                indices.push_back(index);
+                positions.push_back(ToFloat3(placement.P));
+                rotations.push_back(placement.R);
+                scales.push_back(ToFloat3(placement.S));
+            }
+        }
+        Bind(prim, "prototypes", prototypes);
+        PutArray(prim, "protoIndices", "int[]", std::span<const int32_t>{indices});
+        PutArray(prim, "positions", "point3f[]", std::span<const Float3>{positions});
+        // Half orientations where each rotation is the load's normalization of some halves, as a stage of half orientations loads, and float orientations otherwise.
+        std::vector<Quath> halves;
+        for (const auto &q : rotations) {
+            if (const auto h = HalfRotation(q)) halves.push_back(*h);
+            else break;
+        }
+        if (halves.size() == rotations.size()) {
+            PutArray(prim, "orientations", "quath[]", std::span<const Quath>{halves});
+        } else {
+            PutArray(prim, "orientationsf", "quatf[]", std::span<const Quatf>{rotations | std::views::transform(LoadableRotation) | std::ranges::to<std::vector>()});
+        }
+        PutArray(prim, "scales", "float3[]", std::span<const Float3>{scales});
+    }
+    // A point instancer's prototype: the subgraph's one root object at its path below the instancer, or a prim holding its roots.
+    std::string InstancerPrototype(const std::string &instancer, state::Entity subgraph, std::vector<std::pair<state::Entity, std::string>> &roots_out) {
+        const auto roots = RootsOf(subgraph);
+        if (roots.size() == 1u) {
+            const auto *path = R.try_get<const PrimPath>(roots.front());
+            auto prototype = path && path->Value.starts_with(instancer + "/") && !Used.contains(path->Value) ? path->Value : UniquePath(instancer, GetName(R, roots.front()));
+            Used.insert(prototype);
+            roots_out.emplace_back(roots.front(), prototype);
+            return prototype;
+        }
+        const auto prototype = UniquePath(instancer, GetName(R, subgraph));
+        for (const auto root : roots) roots_out.emplace_back(root, UniquePath(prototype, GetName(R, root)));
+        return prototype;
+    }
+
+    // The vertex ordinals at the ends of the edge, from the start of its halfedge to its end.
+    static std::array<uint32_t, 2> EdgeEnds(const Mesh &mesh, std::span<const uint32_t> corners, uint32_t edge) {
+        const auto &c = mesh.GetConnectivity();
+        const auto h = c.EdgeHalfedge(edge);
+        const auto vertex = [&](Mesh::HH hh) { return mesh.VertexOrdinal(Mesh::VH{corners[c.HalfedgeAddress(*hh).Value()]}); };
+        return {vertex(c.Previous(h)), vertex(h)};
+    }
+
+    // The skeleton of the armature's bones in their order, with each skin's first bind transforms and the bones' channels as a SkelAnimation.
+    void WriteSkeleton(PrimSpec prim, const std::string &path, state::Entity e) {
+        const auto &object = R.get<const ArmatureObject>(e);
+        const auto &armature = R.get<const Armature>(object.Entity);
+        const auto n = uint32_t(armature.Bones.size());
+        std::vector<Token> joints(n);
+        std::vector<std::string> joint_paths(n);
+        std::set<std::string, std::less<>> taken;
+        const auto joint_path = [&](this auto &self, uint32_t i) -> const std::string & {
+            if (!joint_paths[i].empty()) return joint_paths[i];
+            const auto parent = armature.Bones[i].ParentIndex;
+            const auto prefix = parent == InvalidBoneIndex ? std::string{} : self(parent) + "/";
+            auto candidate = prefix + PrimName(armature.Bones[i].Name);
+            for (uint32_t k = 1; taken.contains(candidate); ++k) candidate = std::format("{}{}_{}", prefix, PrimName(armature.Bones[i].Name), k);
+            taken.insert(candidate);
+            return joint_paths[i] = std::move(candidate);
+        };
+        for (uint32_t i = 0; i < n; ++i) joints[i] = {joint_path(i)};
+        // Rest and bind transforms are double matrices whose decomposition and inverse on a load round back to the armature's floats.
+        // Bind transforms invert the first skin's inverse bind matrices, which are the identity where the skin holds none, and a bone in no skin binds at its rest pose.
+        std::vector<Matrix4> rest(n), bind(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto parent = armature.Bones[i].ParentIndex;
+            rest[i] = Compose(armature.Bones[i].RestLocal);
+            bind[i] = parent == InvalidBoneIndex ? rest[i] : Multiply(bind[parent], rest[i]);
+        }
+        if (!armature.JointOrderToBoneIndex.empty()) {
+            const auto &skin = armature.Skins.front();
+            for (uint32_t k = 0; k < skin.OrderedJointNodeIndices.size(); ++k) {
+                if (const auto bone = armature.JointOrderToBoneIndex[0][k]; bone != InvalidBoneIndex) bind[bone] = k < skin.InverseBindMatrices.size() ? InverseAffine(ToMatrix4(skin.InverseBindMatrices[k])) : Matrix4{Identity4};
+            }
+        }
+        Binds[e] = bind;
+        // Joints without a channel hold their bones' rest transforms, which the load reads from the matrices or MeshEditor's attributes.
+        const auto rest_of = [&](uint32_t i) { return armature.Bones[i].RestLocal; };
+        const auto rest_matrices = rest | std::views::transform([](const Matrix4 &m) { return std::bit_cast<Matrix4d>(m); }) | std::ranges::to<std::vector>();
+        const auto bind_matrices = bind | std::views::transform([](const Matrix4 &m) { return std::bit_cast<Matrix4d>(m); }) | std::ranges::to<std::vector>();
+        PutArray(prim, "joints", "token[]", std::span<const Token>{joints}, true);
+        // The bones' names where a joint's prim name differs from its bone's.
+        if (std::ranges::any_of(std::views::iota(0u, n), [&](uint32_t i) { return joint_paths[i].substr(joint_paths[i].rfind('/') + 1u) != armature.Bones[i].Name; })) {
+            PutArray(prim, "jointNames", "token[]", std::span<const Token>{armature.Bones | std::views::transform([](const ArmatureBone &bone) { return Token{bone.Name}; }) | std::ranges::to<std::vector>()}, true);
+        }
+        PutArray(prim, "restTransforms", "matrix4d[]", std::span<const Matrix4d>{rest_matrices}, true);
+        // MeshEditor's attributes hold the bones' rest transforms where one differs from its matrix's decomposition.
+        if (std::ranges::any_of(std::views::iota(0u, n), [&](uint32_t i) { return Decompose(rest[i]) != armature.Bones[i].RestLocal; })) {
+            SetArray(Custom(prim, "restTranslations", "float3[]"), std::span<const Float3>{armature.Bones | std::views::transform([](const ArmatureBone &bone) { return ToFloat3(bone.RestLocal.P); }) | std::ranges::to<std::vector>()});
+            SetArray(Custom(prim, "restRotations", "quatf[]"), std::span<const Quatf>{armature.Bones | std::views::transform([](const ArmatureBone &bone) { return ToQuatf(bone.RestLocal.R); }) | std::ranges::to<std::vector>()});
+            SetArray(Custom(prim, "restScales", "float3[]"), std::span<const Float3>{armature.Bones | std::views::transform([](const ArmatureBone &bone) { return ToFloat3(bone.RestLocal.S); }) | std::ranges::to<std::vector>()});
+        }
+        PutArray(prim, "bindTransforms", "matrix4d[]", std::span<const Matrix4d>{bind_matrices}, true);
+        // MeshEditor's attributes hold each bone's constraints in stack order, each with its joint, influence, target and a Child Of constraint's inverse matrix.
+        uint32_t constraint_count = 0;
+        for (uint32_t i = 0; i < n && i < object.BoneEntities.size(); ++i) {
+            const auto *constraints = R.try_get<const BoneConstraints>(object.BoneEntities[i]);
+            for (const auto &constraint : constraints ? constraints->Stack : std::vector<BoneConstraint>{}) {
+                const auto name = std::format("constraint{}:", constraint_count++);
+                PutCustom(prim, name + "joint", "token", joints[i]);
+                PutCustom(prim, name + "influence", "float", constraint.Influence);
+                if (const auto target = Paths.find(constraint.TargetEntity); target != Paths.end()) Bind(prim, std::format("{}{}target", MeshEditorNamespace, name), std::array{target->second});
+                if (const auto *child_of = std::get_if<ChildOfData>(&constraint.Data)) PutCustom(prim, name + "inverseMatrix", "matrix4d", std::bit_cast<Matrix4d>(ToMatrix4(child_of->InverseMatrix)));
+            }
+        }
+        SkeletonJoints[e] = std::move(joints);
+        // Each of the translations, rotations and scales samples its bones' channels at the union of their key times, or holds the rest values without channels.
+        std::vector<std::array<std::optional<AnimationChannel>, 3>> channels(n);
+        std::vector<std::array<const AnimationChannel *, 3>> relative(n);
+        std::array<std::vector<const AnimationChannel *>, 3> keyed;
+        for (uint32_t i = 0; i < n && i < object.BoneEntities.size(); ++i) {
+            const auto bone = object.BoneEntities[i];
+            const auto targets = animation::TransformTargets(R, bone);
+            for (uint32_t k = 0; k < 3; ++k) {
+                if (const auto *channel = ChannelOf(bone, targets[k])) {
+                    channels[i][k] = *channel;
+                    relative[i][k] = channel;
+                    ConvertBoneChannel(*channels[i][k], armature.Bones[i].RestLocal, false);
+                    keyed[k].push_back(channel);
+                }
+            }
+        }
+        if (std::ranges::all_of(keyed, &std::vector<const AnimationChannel *>::empty)) return;
+        const auto animation_path = UniquePath(path, "Animation");
+        const auto animation = DefinePrim(S, animation_path, "SkelAnimation");
+        PutArray(animation, "joints", "token[]", std::span<const Token>{SkeletonJoints[e]}, true);
+        const auto translations = Attr(animation, "translations", "float3[]"), rotations = Attr(animation, "rotations", "quatf[]"), scales = Attr(animation, "scales", "half3[]");
+        const auto at = [&](uint32_t i, uint32_t k, std::optional<float> time, bool rest_relative) -> std::optional<std::vector<float>> {
+            if (!time) return {};
+            if (rest_relative) return relative[i][k] ? std::optional{Evaluate(*relative[i][k], *time)} : std::nullopt;
+            return channels[i][k] ? std::optional{Evaluate(*channels[i][k], *time)} : std::nullopt;
+        };
+        const auto write = [&](uint32_t k, auto &&values, auto &&value_at, const AttributeSpec &attribute, bool rest_relative = false) {
+            const auto times = TimesOf(keyed[k]);
+            const auto fill = [&](std::optional<float> time) {
+                for (uint32_t i = 0; i < n; ++i) values[i] = value_at(i, at(i, k, time, rest_relative));
+            };
+            if (times.empty()) {
+                fill({});
+                SetArray(attribute, std::span{std::as_const(values)});
+                return;
+            }
+            for (const auto time : times) {
+                fill(time);
+                SetArray(attribute, std::span{std::as_const(values)}, CodeOf(time));
+            }
+        };
+        std::vector<Float3> t(n);
+        std::vector<Quatf> q(n);
+        std::vector<Half3> sc(n);
+        write(0, t, [&](uint32_t i, const auto &p) { return p ? Float3{(*p)[0], (*p)[1], (*p)[2]} : ToFloat3(rest_of(i).P); }, translations);
+        write(1, q, [&](uint32_t i, const auto &r) { return r ? Quatf{{(*r)[0], (*r)[1], (*r)[2]}, (*r)[3]} : ToQuatf(rest_of(i).R); }, rotations);
+        write(2, sc, [&](uint32_t i, const auto &s) {
+            const auto scale = s ? vec3{(*s)[0], (*s)[1], (*s)[2]} : rest_of(i).S;
+            return Half3{Half(scale.x), Half(scale.y), Half(scale.z)}; }, scales);
+        // UsdSkel's values convert from the bones' rest-relative keys with rounding and hold scales at half precision.
+        // MeshEditor's attributes hold each keyed field's rest-relative values at full precision.
+        if (!keyed[0].empty()) write(0, t, [](uint32_t, const auto &p) { return p ? Float3{(*p)[0], (*p)[1], (*p)[2]} : Float3{0, 0, 0}; }, Custom(animation, "translations", "float3[]"), true);
+        if (!keyed[1].empty()) write(1, q, [](uint32_t, const auto &r) { return r ? Quatf{{(*r)[0], (*r)[1], (*r)[2]}, (*r)[3]} : Quatf{{0, 0, 0}, 1}; }, Custom(animation, "rotations", "quatf[]"), true);
+        if (!keyed[2].empty()) {
+            std::vector<Float3> full(n);
+            write(2, full, [](uint32_t, const auto &s) { return s ? Float3{(*s)[0], (*s)[1], (*s)[2]} : Float3{1, 1, 1}; }, Custom(animation, "scales", "float3[]"), true);
+        }
+        // MeshEditor's attributes list the joints of each field keyed at their rest values, which a load reads as keyed.
+        for (uint32_t k = 0; k < 3; ++k) {
+            const auto times = TimesOf(keyed[k]);
+            const auto at_rest = std::views::iota(0u, n) | std::views::filter([&](uint32_t i) { return relative[i][k] && AtRest(*relative[i][k], times); }) | std::views::transform([&](uint32_t i) { return SkeletonJoints[e][i]; }) | std::ranges::to<std::vector>();
+            if (!at_rest.empty()) SetArray(Custom(animation, std::format("keyedAtRest:{}", TransformFields[k]), "token[]"), std::span<const Token>{at_rest});
+        }
+        Apply(prim, "SkelBindingAPI");
+        Bind(prim, "skel:animationSource", std::array{animation_path});
+    }
+    std::map<state::Entity, std::vector<Token>> SkeletonJoints{};
+    std::map<state::Entity, std::vector<Matrix4>> Binds{};
+
+    // A skinned mesh's joint influences on its skeleton's joints, with the bind transform of its skin.
+    void WriteSkin(PrimSpec prim, const std::string &path, state::Entity object, uint32_t store_id) {
+        const auto *modifier = R.try_get<const ArmatureModifier>(object);
+        if (!modifier) {
+            if (MorphTargetCount(store_id) == 0u) return;
+            // Blend shapes apply through a skeleton, so a mesh without an armature binds one beside it, of one joint at the origin, that carries the weights.
+            const auto skeleton_path = UniquePath(std::string_view{path}.substr(0, path.rfind('/')), "Skel");
+            const auto skeleton = DefinePrim(S, skeleton_path, "Skeleton");
+            const std::array joints{Token{"joint1"}};
+            const std::array identity{std::bit_cast<Matrix4d>(Identity4)};
+            PutArray(skeleton, "joints", "token[]", std::span<const Token>{joints}, true);
+            PutArray(skeleton, "restTransforms", "matrix4d[]", std::span<const Matrix4d>{identity}, true);
+            PutArray(skeleton, "bindTransforms", "matrix4d[]", std::span<const Matrix4d>{identity}, true);
+            SkeletonPaths[object] = skeleton_path;
+            Apply(prim, "SkelBindingAPI");
+            Bind(prim, "skel:skeleton", std::array{skeleton_path});
+            WriteBlendShapes(prim, path, object, store_id, object);
+            return;
+        }
+        const auto skeleton = SkeletonPaths.find(modifier->ArmatureObjectEntity);
+        if (skeleton == SkeletonPaths.end()) return;
+        const auto &meshes = R.Resources.get<const MeshStore>();
+        const auto &record = meshes.Get(store_id);
+        const auto &armature = R.get<const Armature>(modifier->ArmatureEntity);
+        Apply(prim, "SkelBindingAPI");
+        Bind(prim, "skel:skeleton", std::array{skeleton->second});
+        if (!record.SkinGroups || modifier->SkinSlot >= armature.Skins.size()) return;
+        const auto &skin = armature.Skins[modifier->SkinSlot];
+        const auto bone_of = modifier->SkinSlot < armature.JointOrderToBoneIndex.size() ? armature.JointOrderToBoneIndex[modifier->SkinSlot] : std::vector<uint32_t>(skin.OrderedJointNodeIndices.size(), InvalidBoneIndex);
+        // The skin's geometry binds where the skeleton's bind transform meets its inverse bind matrix.
+        // The first skin's inverse bind matrices are the bind transforms, so its geometry binds at identity.
+        const auto &bind = Binds.at(modifier->ArmatureObjectEntity);
+        Matrix4 geom_bind{Identity4};
+        const auto inverse_bind = [&](uint32_t k) { return k < skin.InverseBindMatrices.size() ? skin.InverseBindMatrices[k] : I4; };
+        for (uint32_t k = 0; modifier->SkinSlot != 0 && k < bone_of.size(); ++k) {
+            if (bone_of[k] != InvalidBoneIndex) {
+                geom_bind = Multiply(bind[bone_of[k]], ToMatrix4(inverse_bind(k)));
+                break;
+            }
+        }
+        // A skin whose joints are other than the skeleton's in order lists them, and its points index that list.
+        const bool listed = !std::ranges::equal(bone_of, std::views::iota(0u, uint32_t(bind.size())));
+        if (listed) {
+            const auto &tokens = SkeletonJoints.at(modifier->ArmatureObjectEntity);
+            PutArray(prim, "skel:joints", "token[]", std::span<const Token>{bone_of | std::views::transform([&](uint32_t bone) { return bone < tokens.size() ? tokens[bone] : Token{}; }) | std::ranges::to<std::vector>()}, true);
+        }
+        // MeshEditor's attribute holds the inverse bind matrix of each of the skin's joints where one differs from the inverse of its bind transform at the geometry's bind.
+        std::vector<mat4> inverse_binds(bone_of.size());
+        bool held_inverse_binds = false;
+        for (uint32_t k = 0; k < bone_of.size(); ++k) {
+            inverse_binds[k] = bone_of[k] == InvalidBoneIndex ? I4 : ToMat4(Multiply(InverseAffine(bind[bone_of[k]]), geom_bind));
+            const auto held = inverse_bind(k);
+            if (std::memcmp(&inverse_binds[k], &held, sizeof(mat4)) == 0) continue;
+            inverse_binds[k] = held;
+            held_inverse_binds = true;
+        }
+        if (held_inverse_binds) SetArray(Custom(prim, "inverseBindMatrices", "matrix4d[]"), std::span<const Matrix4d>{inverse_binds | std::views::transform([](const mat4 &m) { return std::bit_cast<Matrix4d>(ToMatrix4(m)); }) | std::ranges::to<std::vector>()});
+        const Mesh mesh{meshes, store_id};
+        const auto &arenas = meshes.Arenas();
+        const auto vertex_count = mesh.VertexCount();
+        const auto joint_of = [&](uint32_t joint) { return joint < bone_of.size() ? int32_t(listed ? joint : bone_of[joint]) : 0; };
+        const auto groups = record.SkinGroups;
+        // Each point writes the influences up to the last one of any point that is not an empty slot.
+        uint32_t influences = 1;
+        for (const auto v : mesh.vertices()) {
+            for (uint32_t g = 0; g < groups; ++g) {
+                const auto &deform = arenas.Skin.Get(record.Skin, *v, g, groups);
+                for (uint32_t k = 4; k-- > 0 && 4 * g + k >= influences;) {
+                    if (joint_of(deform.Joints[k]) != 0 || deform.Weights[k] != 0) influences = 4 * g + k + 1;
+                }
+            }
+        }
+        const auto element = [&](AttributeSpec attribute) {
+            SetMetadata(attribute, "interpolation", ScalarValue(Token{"vertex"}));
+            SetMetadata(attribute, "elementSize", ScalarValue(int32_t(influences)));
+            return attribute;
+        };
+        FillArray<int32_t>(element(Attr(prim, "primvars:skel:jointIndices", "int[]")), size_t(vertex_count) * influences, [&](std::span<int32_t> out) {
+            uint32_t i = 0;
+            for (const auto v : mesh.vertices()) {
+                for (uint32_t k = 0; k < influences; ++k) out[i * influences + k] = joint_of(arenas.Skin.Get(record.Skin, *v, k / 4u, groups).Joints[k % 4u]);
+                ++i;
+            }
+        });
+        FillArray<float>(element(Attr(prim, "primvars:skel:jointWeights", "float[]")), size_t(vertex_count) * influences, [&](std::span<float> out) {
+            uint32_t i = 0;
+            std::vector<vec4> weights(groups);
+            for (const auto v : mesh.vertices()) {
+                for (uint32_t g = 0; g < groups; ++g) weights[g] = arenas.Skin.Get(record.Skin, *v, g, groups).Weights;
+                LoadableWeights(weights);
+                for (uint32_t k = 0; k < influences; ++k) out[i * influences + k] = weights[k / 4u][k % 4u];
+                ++i;
+            }
+        });
+        if (geom_bind != Identity4) Put(prim, "primvars:skel:geomBindTransform", "matrix4d", std::bit_cast<Matrix4d>(geom_bind));
+        WriteBlendShapes(prim, path, object, store_id, modifier->ArmatureObjectEntity);
+    }
+
+    // Weights that the load's renormalization turns back into the point's weights.
+    // Weights summing to a float other than one take the nearest scale whose renormalization is exact.
+    static void LoadableWeights(std::span<vec4> w) {
+        std::vector<vec4> x(w.size());
+        // The floats whose products with `inv` are the point's weights.
+        const auto scaled = [&](float inv) {
+            for (size_t g = 0; g < w.size(); ++g) {
+                for (uint32_t k = 0; k < 4; ++k) x[g][k] = Solve(double(w[g][k]) / inv, [&](float c) { return c * inv == w[g][k]; });
+            }
+            return std::span<const vec4>{x};
+        };
+        const auto renormalizes = [&](float inv) {
+            const auto y = scaled(inv);
+            const float scale = WeightScale(y);
+            for (size_t g = 0; g < y.size(); ++g) {
+                for (uint32_t k = 0; k < 4; ++k) {
+                    if (y[g][k] * scale != w[g][k]) return false;
+                }
+            }
+            return true;
+        };
+        scaled(Solve(1.0, renormalizes, 8));
+        std::ranges::copy(x, w.begin());
+    }
+
+    // The orientation as the load normalizes it.
+    static std::array<float, 4> Normalized(std::array<float, 4> x) {
+        const float length = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
+        return length > 0 ? std::array{x[0] / length, x[1] / length, x[2] / length, x[3] / length} : std::array{0.f, 0.f, 0.f, 1.f};
+    }
+    // The half orientation, among each component's nearest halves, that the load's normalization turns into the rotation.
+    static std::optional<Quath> HalfRotation(quat q) {
+        const std::array target{q.x, q.y, q.z, q.w};
+        std::array<std::array<Half, 3>, 4> near;
+        for (int k = 0; k < 4; ++k) {
+            const auto bits = std::bit_cast<uint16_t>(Half(target[k]));
+            near[k] = {Half(target[k]), std::bit_cast<Half>(uint16_t(bits + 1u)), std::bit_cast<Half>(uint16_t(bits - 1u))};
+        }
+        for (uint32_t c = 0; c < 81u; ++c) {
+            const std::array h{near[0][c % 3u], near[1][c / 3u % 3u], near[2][c / 9u % 3u], near[3][c / 27u]};
+            if (Normalized({float(h[0]), float(h[1]), float(h[2]), float(h[3])}) == target) return Quath{{h[0], h[1], h[2]}, h[3]};
+        }
+        return {};
+    }
+    // An orientation that the load's normalization turns back into the unit rotation.
+    static Quatf LoadableRotation(quat q) {
+        const std::array target{q.x, q.y, q.z, q.w};
+        const auto scaled = [&](float length) {
+            std::array<float, 4> x;
+            for (int k = 0; k < 4; ++k) x[k] = Solve(double(target[k]) * length, [&](float c) { return c / length == target[k]; });
+            return x;
+        };
+        const auto x = scaled(Solve(1.0, [&](float length) { return Normalized(scaled(length)) == target; }, 8));
+        return {{x[0], x[1], x[2]}, x[3]};
+    }
+
+    uint32_t MorphTargetCount(uint32_t store_id) const {
+        const auto &record = R.Resources.get<const MeshStore>().Get(store_id);
+        return record.MorphBlocksReady ? record.MorphTargetCount : 0u;
+    }
+    // The mesh's morph targets as BlendShape prims, with their weights on the skeleton's animation.
+    void WriteBlendShapes(PrimSpec prim, const std::string &path, state::Entity object, uint32_t store_id, state::Entity armature_object) {
+        const auto &meshes = R.Resources.get<const MeshStore>();
+        const auto &record = meshes.Get(store_id);
+        const auto count = MorphTargetCount(store_id);
+        if (count == 0) return;
+        const Mesh mesh{meshes, store_id};
+        const auto &arenas = meshes.Arenas();
+        std::vector<Token> names;
+        std::vector<std::string> targets;
+        for (uint32_t t = 0; t < count; ++t) {
+            const auto shape_path = UniquePath(path, std::format("Shape{}", t));
+            const auto shape = DefinePrim(S, shape_path, "BlendShape");
+            const auto vertex_count = mesh.VertexCount();
+            FillArray<Float3>(Attr(shape, "offsets", "vector3f[]", true), vertex_count, [&](std::span<Float3> out) {
+                uint32_t i = 0;
+                for (const auto v : mesh.vertices()) out[i++] = ToFloat3(arenas.Morph.Get(record.Morph, *v, t, count).PositionDelta);
+            });
+            FillArray<Float3>(Attr(shape, "normalOffsets", "vector3f[]", true), vertex_count, [&](std::span<Float3> out) {
+                uint32_t i = 0;
+                for (const auto v : mesh.vertices()) out[i++] = ToFloat3(arenas.Morph.Get(record.Morph, *v, t, count).NormalDelta);
+            });
+            names.push_back({std::format("{}_{}", PrimName(GetName(R, object)), t)});
+            targets.push_back(shape_path);
+        }
+        PutArray(prim, "skel:blendShapes", "token[]", std::span<const Token>{names}, true);
+        Bind(prim, "skel:blendShapeTargets", targets);
+        BlendShapes[armature_object].push_back({object, std::move(names), record.DefaultMorphWeights});
+    }
+    struct ShapeWeights {
+        state::Entity Object;
+        std::vector<Token> Names;
+        std::vector<float> Defaults;
+    };
+    std::map<state::Entity, std::vector<ShapeWeights>> BlendShapes{};
+
+    // The blend shape weights of each skeleton's meshes on its animation, with their defaults and keys.
+    void WriteShapeWeights() {
+        for (const auto &[armature_object, shapes] : BlendShapes) {
+            const auto &skeleton_path = SkeletonPaths.at(armature_object);
+            const auto skeleton = *PrimAt(S, skeleton_path);
+            std::string animation_path;
+            if (const auto source = RelationshipOf(skeleton, "skel:animationSource")) {
+                if (const auto targets = Targets(*source); !targets.empty()) animation_path = targets.front();
+            }
+            if (animation_path.empty()) {
+                animation_path = UniquePath(skeleton_path, "Animation");
+                const auto animation = DefinePrim(S, animation_path, "SkelAnimation");
+                PutArray(animation, "joints", "token[]", std::span<const Token>{SkeletonJoints[armature_object]}, true);
+                Apply(skeleton, "SkelBindingAPI");
+                Bind(skeleton, "skel:animationSource", std::array{animation_path});
+            }
+            const auto animation = *PrimAt(S, animation_path);
+            std::vector<Token> names;
+            std::vector<float> defaults;
+            std::vector<const AnimationChannel *> channels;
+            for (const auto &shape : shapes) {
+                names.append_range(shape.Names);
+                defaults.append_range(shape.Defaults);
+                defaults.resize(names.size());
+                channels.push_back(ChannelOf(shape.Object, animation::WeightsTarget(R, shape.Object)));
+            }
+            PutArray(animation, "blendShapes", "token[]", std::span<const Token>{names}, true);
+            const auto weights = Attr(animation, "blendShapeWeights", "float[]");
+            SetArray(weights, std::span<const float>{defaults});
+            for (const auto time : TimesOf(channels)) {
+                std::vector<float> values;
+                for (size_t k = 0; k < shapes.size(); ++k) {
+                    const auto first = values.size();
+                    if (channels[k]) values.append_range(Evaluate(*channels[k], time));
+                    values.resize(first + shapes[k].Names.size(), 0.f);
+                }
+                SetArray(weights, std::span<const float>{values}, CodeOf(time));
+            }
+        }
+    }
+
+    // The float nearest the estimate that the load's computation reads back as the value it came from, where one lies within a few float steps.
+    static float Solve(double estimate, auto &&reads_back, uint32_t steps = 16) {
+        const float nearest = float(estimate);
+        if (reads_back(nearest)) return nearest;
+        for (float below = nearest, above = nearest; const auto _ : std::views::iota(0u, steps)) {
+            below = std::nextafter(below, -INFINITY), above = std::nextafter(above, INFINITY);
+            if (reads_back(below)) return below;
+            if (reads_back(above)) return above;
+        }
+        return nearest;
+    }
+    // The float that the load's multiplication by the unit turns back into the value.
+    static float Unscaled(float value, float unit) {
+        return Solve(double(value) / unit, [&](float x) { return x * unit == value; });
+    }
+    static constexpr float Radians = std::numbers::pi_v<float> / 180.f;
+    // Whether a value differs from the zero a load falls back to, as negative zero does.
+    static bool Authored(float value) { return value != 0.f || std::signbit(value); }
+
+    // The joint frames and rotated collider frames the load makes: Empties without children that the physics prims hold.
+    std::set<state::Entity> PhysicsFrames{};
+    std::map<state::Entity, int32_t> FramePlaces{}; // Each frame's place among its parent's children or the scene's roots, apart from the instances a graph generates
+    bool IsFrame(state::Entity e) const {
+        if (e == state::Null || !R.valid(e) || !R.all_of<ObjectKind>(e) || R.get<const ObjectKind>(e).Value != ObjectType::Empty) return false;
+        if (R.any_of<PhysicsMotion, Instance>(e)) return false;
+        const ::Children children{&R, e};
+        return children.begin() == children.end();
+    }
+    // A collider frame is a frame where its object's gprim holds its collider, and else an Empty whose guide gprim holds it.
+    void FindPhysicsFrames() {
+        for (const auto [e, joint] : R.view<const PhysicsJoint>().each()) {
+            if (IsFrame(e)) PhysicsFrames.insert(e);
+            if (IsFrame(joint.ConnectedNode)) PhysicsFrames.insert(joint.ConnectedNode);
+        }
+        for (const auto [e, collider] : R.view<const ColliderShape>().each()) {
+            const auto parent = ParentOrNull(R, e);
+            if (IsMeshBackedShape(collider.Shape) || parent == state::Null || !R.all_of<ObjectGeometry>(parent) || !IsFrame(e) || PhysicsFrames.contains(e)) continue;
+            PhysicsFrames.insert(e);
+            if (!OwnedCollider(e, GeometryKind(parent), collider)) PhysicsFrames.erase(e);
+        }
+        const auto scene = FrameScene(R);
+        std::set<state::Entity> parents;
+        for (const auto frame : PhysicsFrames) parents.insert(ParentOrNull(R, frame));
+        for (const auto parent : parents) {
+            const auto *geometry = parent == state::Null ? nullptr : R.try_get<const ObjectGeometry>(parent);
+            const auto *generated = geometry && R.valid(geometry->Entity) ? R.try_get<const graph::GraphInstances>(geometry->Entity) : nullptr;
+            int32_t place = 0;
+            for (const auto child : ::Children{&R, parent}) {
+                if (parent == state::Null ? !InScene(R, child, scene) : generated && std::ranges::contains(generated->Entities, child)) continue;
+                if (PhysicsFrames.contains(child)) FramePlaces.emplace(child, place);
+                ++place;
+            }
+        }
+    }
+
+    // The collider shape the load reads from the gprim.
+    std::optional<PhysicsShape> GprimCollider(const GprimShape &shape, bool double_sided) const {
+        const auto height = [](float h) { return std::max(h, physics::MinShapeHeight); };
+        if (shape.Type == "Cube") return physics::Box{vec3{r_get<primitive::Cube>(shape.Generator).HalfExtents.x * 2.f}};
+        if (shape.Type == "Sphere") return physics::Sphere{r_get<primitive::UVSphere>(shape.Generator).Radius};
+        if (shape.Type == "Capsule") {
+            const auto &c = r_get<primitive::Capsule>(shape.Generator);
+            return physics::Capsule{height(c.Height), c.Radius, c.Radius};
+        }
+        if (shape.Type == "Cylinder" || shape.Type == "Cone" || shape.Type == "Cylinder_1") {
+            const auto &c = r_get<primitive::Cylinder>(shape.Generator);
+            return physics::Cylinder{height(c.Height), c.TopRadius.value_or(c.Radius), c.Radius};
+        }
+        if (shape.Type == "Plane") {
+            const auto &p = r_get<primitive::Plane>(shape.Generator);
+            return physics::Plane{p.HalfExtents.x * 2.f, p.HalfExtents.y * 2.f, double_sided};
+        }
+        return {};
+    }
+    // The bounding box or sphere approximation the load computes from the mesh's points, with its center.
+    std::optional<std::string_view> BoundingApproximation(uint32_t store_id, const ColliderShape &collider) const {
+        const auto &meshes = R.Resources.get<const MeshStore>();
+        const auto &arenas = meshes.Arenas();
+        vec3 low{INFINITY}, high{-INFINITY};
+        std::vector<vec3> points;
+        arenas.Vertices.ForEach(meshes.Get(store_id).Vertices, [&](ElementHandle, ElementAddress address) { points.push_back(arenas.Vertices.Get({address.Value(), 1u})[0].Position); });
+        for (const auto &p : points) low = Min(low, p), high = Max(high, p);
+        const auto center = (low + high) / 2.f;
+        if (collider.LocalOffset != center) return {};
+        if (const auto *box = std::get_if<physics::Box>(&collider.Shape); box && box->Size == high - low) return "boundingCube";
+        if (const auto *sphere = std::get_if<physics::Sphere>(&collider.Shape)) {
+            float radius = 0;
+            for (const auto &p : points) radius = std::max(radius, Length(p - center));
+            if (sphere->Radius == radius) return "boundingSphere";
+        }
+        return {};
+    }
+
+    std::map<state::Entity, std::string> PhysicsMaterialPaths{};
+    std::vector<std::pair<state::Entity, std::string>> FilteredColliders{}; // The collision filter and prim of each collider with a filter
+    std::map<state::Entity, std::string> GroupPaths{}; // The collision group prim of each collision system or filter
+    std::string PhysicsPath(std::string_view name) {
+        if (!Used.contains("/Physics")) {
+            DefinePrim(S, "/Physics", "Scope");
+            Used.insert("/Physics");
+        }
+        return UniquePath("/Physics", name);
+    }
+    std::string PhysicsMaterialPath(state::Entity material) {
+        if (const auto found = PhysicsMaterialPaths.find(material); found != PhysicsMaterialPaths.end()) return found->second;
+        const auto &m = R.get<const PhysicsMaterial>(material);
+        const auto path = PhysicsPath(m.Name.empty() ? "PhysicsMaterial" : m.Name);
+        const auto prim = DefinePrim(S, path, "Material");
+        PutDisplayName(prim, path, m.Name);
+        Apply(prim, "PhysicsMaterialAPI");
+        Put(prim, "physics:staticFriction", "float", m.StaticFriction);
+        Put(prim, "physics:dynamicFriction", "float", m.DynamicFriction);
+        Put(prim, "physics:restitution", "float", m.Restitution);
+        // UsdPhysics combines by the average, and MeshEditor's attributes hold the other modes.
+        if (m.FrictionCombine != PhysicsCombineMode::Average) PutCustom(prim, "frictionCombine", "token", Token{std::string{CombineModeTokens[uint8_t(m.FrictionCombine)]}});
+        if (m.RestitutionCombine != PhysicsCombineMode::Average) PutCustom(prim, "restitutionCombine", "token", Token{std::string{CombineModeTokens[uint8_t(m.RestitutionCombine)]}});
+        PhysicsMaterialPaths.emplace(material, path);
+        return path;
+    }
+
+    // The mesh approximation of a collider that is the object's own gprim, empty for none, or nothing for a collider that takes a guide gprim of its own.
+    // A mesh collider in a frame below the object, a collider in a frame that moves or scales it, or a collider of a shape the gprim does not have takes a guide gprim.
+    std::optional<std::string_view> OwnedCollider(state::Entity e, Kind kind, const ColliderShape &collider) const {
+        const bool frame = PhysicsFrames.contains(e);
+        const auto *geometry = R.try_get<const ObjectGeometry>(frame ? ParentOrNull(R, e) : e);
+        if (!geometry) return {};
+        if (frame && (R.get<const Transform>(e).P != vec3{0} || R.get<const Transform>(e).S != vec3{1})) return {};
+        if (kind == Kind::Shape) {
+            const auto shape = *ShapeOf(R, geometry->Entity);
+            const auto materials = MaterialsOf(geometry->Entity, R.get<const EvaluatedMesh>(geometry->Entity).StoreId);
+            const bool double_sided = !materials.empty() && DoubleSided(materials.front());
+            if (collider.LocalOffset == vec3{0} && GprimCollider(shape, double_sided) == collider.Shape) return "";
+        } else if (kind == Kind::Mesh && !frame) {
+            if (std::holds_alternative<physics::ConvexHull>(collider.Shape)) return "convexHull";
+            if (std::holds_alternative<physics::TriangleMesh>(collider.Shape)) return "";
+            return BoundingApproximation(R.get<const EvaluatedMesh>(geometry->Entity).StoreId, collider);
+        }
+        return {};
+    }
+    // Whether a collider of the object or of a frame below it takes a guide gprim below the object.
+    bool HoldsGuide(state::Entity object, Kind kind) const {
+        const auto guide = [&](state::Entity e) {
+            const auto *collider = R.try_get<const ColliderShape>(e);
+            return collider && !OwnedCollider(e, kind, *collider);
+        };
+        if (guide(object)) return true;
+        return std::ranges::any_of(::Children{&R, object}, [&](state::Entity child) { return PhysicsFrames.contains(child) && guide(child); });
+    }
+
+    // A collider on the gprim it was read from, or on a guide gprim of its shape below its object.
+    void WriteCollider(state::Entity e, const ColliderShape &collider) {
+        const bool frame = PhysicsFrames.contains(e);
+        const auto object = frame ? ParentOrNull(R, e) : e;
+        const auto found = Paths.find(object);
+        if (found == Paths.end()) return;
+        const auto job = std::ranges::find(Jobs, object, &Job::Entity);
+        const auto owned = job == Jobs.end() ? std::nullopt : OwnedCollider(e, job->Kind, collider);
+        auto path = owned ? job->Geometry : found->second;
+        if (!owned) {
+            const auto *mesh = collider.MeshEntity != state::Null ? R.try_get<const EvaluatedMesh>(collider.MeshEntity) : nullptr;
+            if (IsMeshBackedShape(collider.Shape) && !mesh) return Problem("Mesh colliders without a mesh are left out");
+            path = UniquePath(found->second, "Collider");
+            const auto type = std::visit(
+                [](const auto &s) -> std::string_view {
+                    using T = std::decay_t<decltype(s)>;
+                    if constexpr (std::is_same_v<T, physics::Box>) return "Cube";
+                    else if constexpr (std::is_same_v<T, physics::Sphere>) return "Sphere";
+                    else if constexpr (std::is_same_v<T, physics::Capsule>) return s.RadiusTop == s.RadiusBottom ? "Capsule" : "Capsule_1";
+                    else if constexpr (std::is_same_v<T, physics::Cylinder>) return s.RadiusTop == 0.f ? "Cone" : s.RadiusTop == s.RadiusBottom ? "Cylinder" :
+                                                                                                                                                  "Cylinder_1";
+                    else if constexpr (std::is_same_v<T, physics::Plane>) return "Plane";
+                    else return "Mesh";
+                },
+                collider.Shape
+            );
+            const auto prim = DefinePrim(S, path, type);
+            PutToken(prim, "purpose", "guide");
+            if (!frame) PutCustom(prim, "partOfParent", "bool", true);
+            // A mesh collider's guide is its mesh, with the hull or the triangles as its approximation.
+            if (IsMeshBackedShape(collider.Shape)) {
+                WriteMeshData(prim, collider.MeshEntity, mesh->StoreId, false);
+                WriteSubsets(prim, path, collider.MeshEntity, mesh->StoreId);
+                PutToken(prim, "subdivisionScheme", "none");
+                Apply(prim, "PhysicsMeshCollisionAPI");
+                PutToken(prim, "physics:approximation", std::holds_alternative<physics::ConvexHull>(collider.Shape) ? "convexHull" : "none");
+            }
+            // A collider in a frame takes the frame's transform, with its offset in the frame.
+            const auto in_frame = frame ? R.get<const Transform>(e) : Transform{};
+            Transform transform{.P = in_frame.P + Rotate(in_frame.R, in_frame.S * collider.LocalOffset), .R = in_frame.R, .S = in_frame.S};
+            if (const auto *box = std::get_if<physics::Box>(&collider.Shape)) {
+                Put(prim, "size", "double", 1.0);
+                transform.S *= box->Size;
+            } else if (const auto *sphere = std::get_if<physics::Sphere>(&collider.Shape)) {
+                Put(prim, "radius", "double", double(sphere->Radius));
+            } else if (const auto *capsule = std::get_if<physics::Capsule>(&collider.Shape)) {
+                PutRound(prim, capsule->RadiusBottom, capsule->RadiusTop == capsule->RadiusBottom ? std::nullopt : std::optional{capsule->RadiusTop}, capsule->Height, "Y");
+            } else if (const auto *cylinder = std::get_if<physics::Cylinder>(&collider.Shape)) {
+                PutRound(prim, cylinder->RadiusBottom, cylinder->RadiusTop == 0.f || cylinder->RadiusTop == cylinder->RadiusBottom ? std::nullopt : std::optional{cylinder->RadiusTop}, cylinder->Height, "Y");
+            } else if (const auto *plane = std::get_if<physics::Plane>(&collider.Shape)) {
+                // An infinite side is a million meters long, and MeshEditor's attribute of the side holds its infinite length.
+                Put(prim, "width", "double", double(plane->SizeX.value_or(1e6f)));
+                Put(prim, "length", "double", double(plane->SizeZ.value_or(1e6f)));
+                if (!plane->SizeX) PutCustom(prim, "width", "double", double(INFINITY));
+                if (!plane->SizeZ) PutCustom(prim, "length", "double", double(INFINITY));
+                PutToken(prim, "axis", "Y");
+                Put(prim, "doubleSided", "bool", plane->DoubleSided, true);
+            }
+            WriteTransform(prim, state::Null, transform);
+        }
+        const auto prim = *PrimAt(S, path);
+        Apply(prim, "PhysicsCollisionAPI");
+        if (owned && !owned->empty()) {
+            Apply(prim, "PhysicsMeshCollisionAPI");
+            PutToken(prim, "physics:approximation", *owned);
+        }
+        if (R.all_of<TriggerTag>(e)) PutCustom(prim, "trigger", "bool", true);
+        if (const auto *binding = R.try_get<const ColliderMaterial>(e)) {
+            if (binding->PhysicsMaterialEntity != state::Null && R.valid(binding->PhysicsMaterialEntity)) {
+                Apply(prim, "MaterialBindingAPI");
+                Bind(prim, "material:binding:physics", std::array{PhysicsMaterialPath(binding->PhysicsMaterialEntity)});
+            }
+            if (binding->CollisionFilterEntity != state::Null && R.valid(binding->CollisionFilterEntity)) {
+                FilteredColliders.emplace_back(binding->CollisionFilterEntity, path);
+            }
+        }
+    }
+
+    void WriteBody(state::Entity e, const PhysicsMotion &motion) {
+        const auto found = Paths.find(e);
+        if (found == Paths.end()) return;
+        const auto prim = *PrimAt(S, found->second);
+        Apply(prim, "PhysicsRigidBodyAPI");
+        if (motion.IsKinematic) Put(prim, "physics:kinematicEnabled", "bool", true);
+        if (motion.Mass || motion.CenterOfMass || motion.InertiaDiagonal) {
+            Apply(prim, "PhysicsMassAPI");
+            // A zero mass or inertia element is infinite, where UsdPhysics computes a zero one, so MeshEditor's attributes hold it with the inertia's axes.
+            if (motion.Mass) {
+                if (*motion.Mass > 0) Put(prim, "physics:mass", "float", *motion.Mass);
+                else PutCustom(prim, "mass", "float", *motion.Mass);
+            }
+            if (motion.CenterOfMass) Put(prim, "physics:centerOfMass", "point3f", ToFloat3(*motion.CenterOfMass));
+            if (motion.InertiaDiagonal) {
+                const auto inertia = *motion.InertiaDiagonal;
+                if (inertia.x > 0 && inertia.y > 0 && inertia.z > 0) {
+                    Put(prim, "physics:diagonalInertia", "float3", ToFloat3(inertia));
+                    Put(prim, "physics:principalAxes", "quatf", ToQuatf(motion.InertiaOrientation));
+                } else {
+                    PutCustom(prim, "diagonalInertia", "float3", ToFloat3(inertia));
+                    PutCustom(prim, "principalAxes", "quatf", ToQuatf(motion.InertiaOrientation));
+                }
+            }
+        }
+        constexpr PhysicsMotion Default{};
+        if (motion.GravityFactor != Default.GravityFactor) PutCustom(prim, "gravityFactor", "float", motion.GravityFactor);
+        if (motion.LinearDamping != Default.LinearDamping) PutCustom(prim, "linearDamping", "float", motion.LinearDamping);
+        if (motion.AngularDamping != Default.AngularDamping) PutCustom(prim, "angularDamping", "float", motion.AngularDamping);
+        // Velocities are in the space of the body's parent, and angular velocities in degrees.
+        if (const auto *velocity = R.try_get<const PhysicsVelocity>(e); velocity && *velocity != PhysicsVelocity{}) {
+            const auto rotation = R.get<const Transform>(e).R;
+            const bool turned = rotation != quat{1, 0, 0, 0};
+            const auto linear = turned ? Rotate(rotation, velocity->Linear) : velocity->Linear;
+            const auto angular = turned ? Rotate(rotation, velocity->Angular) / Radians : vec3{Unscaled(velocity->Angular.x, Radians), Unscaled(velocity->Angular.y, Radians), Unscaled(velocity->Angular.z, Radians)};
+            Put(prim, "physics:velocity", "vector3f", ToFloat3(linear));
+            Put(prim, "physics:angularVelocity", "vector3f", ToFloat3(angular));
+        }
+    }
+
+    // The prim of the body a joint frame is in, or none for the world, and the frame's place in it.
+    struct JointSide {
+        std::optional<std::string> Body;
+        vec3 Position{0};
+        quat Rotation{1, 0, 0, 0};
+    };
+    JointSide SideOf(state::Entity frame) const {
+        if (!PhysicsFrames.contains(frame)) return {.Body = Paths.contains(frame) ? std::optional{Paths.at(frame)} : std::nullopt};
+        const auto &transform = R.get<const Transform>(frame);
+        const auto parent = ParentOrNull(R, frame);
+        return {.Body = parent != state::Null && Paths.contains(parent) ? std::optional{Paths.at(parent)} : std::nullopt, .Position = transform.P, .Rotation = transform.R};
+    }
+
+    std::map<state::Entity, uint32_t> DescriptionJoints{}, SharedDescriptions{}; // The joints of each description, and the index of each description several joints share
+    void WriteJoint(state::Entity owner, const PhysicsJoint &joint) {
+        const auto &description = R.get<const JointDescription>(joint.JointDescriptionEntity);
+        const auto *kept = R.try_get<const KeptPrims>(owner);
+        std::string path, type = "PhysicsJoint";
+        if (kept) {
+            for (const auto &[kept_path, prim] : kept->Prims) {
+                if (prim.Type.starts_with("Physics") && prim.Type.ends_with("Joint")) path = kept_path, type = prim.Type;
+            }
+        }
+        const auto owner_side = SideOf(owner), connected_side = SideOf(joint.ConnectedNode);
+        const auto name = GetName(R, owner);
+        if (path.empty() || Used.contains(path)) {
+            const auto parent = owner_side.Body ? std::string_view{*owner_side.Body}.substr(0, owner_side.Body->rfind('/')) : std::string_view{};
+            path = UniquePath(parent, name);
+        } else {
+            Used.insert(path);
+        }
+        // The joint's limits fit its type's attributes in the order the load reads them, and the rest are limit API schemas.
+        std::span<const PhysicsJointLimit> limits{description.Limits};
+        const auto locks = [](const PhysicsJointLimit &l, bool linear, std::span<const uint8_t> axes) {
+            return (linear ? l.AngularAxes.empty() && std::ranges::equal(l.LinearAxes, axes) : l.LinearAxes.empty() && std::ranges::equal(l.AngularAxes, axes)) && l.Min == 0.f && l.Max == 0.f && !l.Stiffness && l.Damping == 0.f;
+        };
+        const auto plain = [](const PhysicsJointLimit &l) { return !l.Stiffness && l.Damping == 0.f; };
+        const auto others = [](uint8_t axis) { return std::array{uint8_t((axis + 1u) % 3u), uint8_t((axis + 2u) % 3u)}; };
+        constexpr std::array<uint8_t, 3> All{0, 1, 2};
+        std::optional<uint8_t> axis;
+        std::vector<std::pair<std::string_view, float>> attributes;
+        const auto take = [&](size_t n) { limits = limits.subspan(n); };
+        if (type == "PhysicsFixedJoint" && limits.size() >= 2u && locks(limits[0], true, All) && locks(limits[1], false, All)) {
+            take(2);
+        } else if ((type == "PhysicsRevoluteJoint" || type == "PhysicsPrismaticJoint") && limits.size() >= 2u) {
+            const bool revolute = type == "PhysicsRevoluteJoint";
+            for (uint8_t a = 0; a < 3 && !axis; ++a) {
+                if (locks(limits[0], !revolute, others(a)) && locks(limits[1], revolute, All)) axis = a;
+            }
+            if (axis) {
+                take(2);
+                const auto &l = limits.empty() ? PhysicsJointLimit{} : limits[0];
+                if (!limits.empty() && plain(l) && (revolute ? l.LinearAxes.empty() && l.AngularAxes == std::vector{*axis} : l.AngularAxes.empty() && l.LinearAxes == std::vector{*axis})) {
+                    const float unit = revolute ? Radians : 1.f;
+                    if (l.Min) attributes.emplace_back("physics:lowerLimit", Unscaled(*l.Min, unit));
+                    if (l.Max) attributes.emplace_back("physics:upperLimit", Unscaled(*l.Max, unit));
+                    take(1);
+                }
+            } else {
+                // Limits outside the type's form make a plain joint.
+                type = "PhysicsJoint";
+            }
+        } else if (type == "PhysicsSphericalJoint" && !limits.empty() && locks(limits[0], true, All)) {
+            take(1);
+            axis = 0;
+            if (!limits.empty() && plain(limits[0]) && limits[0].LinearAxes.empty() && !limits[0].Min && limits[0].Max) {
+                for (uint8_t a = 0; a < 3; ++a) {
+                    if (std::ranges::equal(limits[0].AngularAxes, others(a))) axis = a;
+                }
+                if (std::ranges::equal(limits[0].AngularAxes, others(*axis))) {
+                    const auto cone = Unscaled(*limits[0].Max, Radians);
+                    attributes.emplace_back("physics:coneAngle0Limit", cone);
+                    attributes.emplace_back("physics:coneAngle1Limit", cone);
+                    take(1);
+                }
+            }
+        } else if (type == "PhysicsDistanceJoint") {
+            if (!limits.empty() && plain(limits[0]) && limits[0].AngularAxes.empty() && std::ranges::equal(limits[0].LinearAxes, All) && limits[0].Min.value_or(0.f) >= 0.f && limits[0].Max.value_or(0.f) >= 0.f) {
+                if (limits[0].Min) attributes.emplace_back("physics:minDistance", *limits[0].Min);
+                if (limits[0].Max) attributes.emplace_back("physics:maxDistance", *limits[0].Max);
+                take(1);
+            }
+        } else {
+            type = "PhysicsJoint";
+        }
+        const auto prim = DefinePrim(S, path, type);
+        if (axis && (type != "PhysicsSphericalJoint" || *axis != 0)) PutToken(prim, "physics:axis", std::array{"X", "Y", "Z"}[*axis]);
+        for (const auto &[attribute, value] : attributes) Put(prim, attribute, "float", value);
+        PutDisplayName(prim, path, name);
+        // MeshEditor's attributes hold the description's name where it differs from the joint's, and the index of a description that several joints share.
+        if (description.Name != name) PutCustom(prim, "descriptionName", "string", description.Name);
+        if (DescriptionJoints.empty()) {
+            for (const auto [_, j] : R.view<const PhysicsJoint>().each()) ++DescriptionJoints[j.JointDescriptionEntity];
+        }
+        if (DescriptionJoints.at(joint.JointDescriptionEntity) > 1u) PutCustom(prim, "description", "int", int32_t(SharedDescriptions.try_emplace(joint.JointDescriptionEntity, uint32_t(SharedDescriptions.size())).first->second));
+        // The load makes a frame of each side, and MeshEditor's attribute holds the name of the connected one.
+        if (PhysicsFrames.contains(joint.ConnectedNode)) {
+            if (const auto connected_name = GetName(R, joint.ConnectedNode); connected_name != std::format("{} connected", name)) PutCustom(prim, "connectedName", "string", connected_name);
+        }
+        // MeshEditor's attribute holds the place of each frame among its siblings, which the load links the frame it makes at.
+        const auto place = [&](state::Entity frame) {
+            const auto found = FramePlaces.find(frame);
+            return found != FramePlaces.end() ? found->second : -1;
+        };
+        if (const std::array places{place(owner), place(joint.ConnectedNode)}; places != std::array{-1, -1}) SetArray(Custom(prim, "framePlaces", "int[]"), std::span<const int32_t>{places});
+        if (owner_side.Body) Bind(prim, "physics:body0", std::array{*owner_side.Body});
+        if (connected_side.Body) Bind(prim, "physics:body1", std::array{*connected_side.Body});
+        Put(prim, "physics:localPos0", "point3f", ToFloat3(owner_side.Position));
+        Put(prim, "physics:localRot0", "quatf", ToQuatf(owner_side.Rotation));
+        Put(prim, "physics:localPos1", "point3f", ToFloat3(connected_side.Position));
+        Put(prim, "physics:localRot1", "quatf", ToQuatf(connected_side.Rotation));
+        if (joint.EnableCollision) Put(prim, "physics:collisionEnabled", "bool", true);
+        std::vector<std::string> apis;
+        for (const auto &l : limits) {
+            // A soft limit's spring is MeshEditor's attribute of its degree of freedom, with angular gains per degree as a drive's.
+            const auto write = [&](std::string_view dof, float unit) {
+                apis.push_back(std::format("PhysicsLimitAPI:{}", dof));
+                if (l.Min) Put(prim, std::format("limit:{}:physics:low", dof), "float", Unscaled(*l.Min, unit));
+                if (l.Max) Put(prim, std::format("limit:{}:physics:high", dof), "float", Unscaled(*l.Max, unit));
+                const float gain_unit = unit == 1.f ? 1.f : 1.f / Radians;
+                if (l.Stiffness) PutCustom(prim, std::format("limit:{}:stiffness", dof), "float", Unscaled(*l.Stiffness, gain_unit));
+                if (l.Damping != 0.f) PutCustom(prim, std::format("limit:{}:damping", dof), "float", Unscaled(l.Damping, gain_unit));
+            };
+            if (l.AngularAxes.empty() && std::ranges::equal(l.LinearAxes, All) && l.Min.value_or(0.f) >= 0.f && l.Min != 0.f) {
+                write("distance", 1.f);
+                continue;
+            }
+            for (const auto a : l.LinearAxes) write(DofTokens[a], 1.f);
+            for (const auto a : l.AngularAxes) write(DofTokens[3u + a], Radians);
+            // Each degree of freedom of a limit of several axes takes its range, and MeshEditor's attribute of the first lists them in order.
+            std::vector<Token> dofs;
+            for (const auto a : l.LinearAxes) dofs.push_back({std::string{DofTokens[a]}});
+            for (const auto a : l.AngularAxes) dofs.push_back({std::string{DofTokens[3u + a]}});
+            if (dofs.size() > 1u) SetArray(Custom(prim, std::format("limit:{}:axes", dofs.front().Text), "token[]"), std::span<const Token>{dofs});
+        }
+        for (const auto &drive : description.Drives) {
+            const bool linear = drive.Type == PhysicsDriveType::Linear;
+            // A revolute or prismatic joint's drive along its axis is its angular or linear drive.
+            const bool own_axis = axis && drive.Axis == *axis && ((type == "PhysicsRevoluteJoint" && !linear) || (type == "PhysicsPrismaticJoint" && linear));
+            const auto dof = own_axis ? std::string{linear ? "linear" : "angular"} : std::string{DofTokens[(linear ? 0u : 3u) + drive.Axis]};
+            apis.push_back(std::format("PhysicsDriveAPI:{}", dof));
+            const auto prefix = std::format("drive:{}:physics:", dof);
+            const bool acceleration = drive.Mode == PhysicsDriveMode::Acceleration;
+            if (acceleration) PutToken(prim, prefix + "type", "acceleration");
+            if (drive.MaxForce != std::numeric_limits<float>::max()) Put(prim, prefix + "maxForce", "float", drive.MaxForce);
+            const float target_unit = linear ? 1.f : Radians, gain_unit = linear || acceleration ? 1.f : 1.f / Radians;
+            if (Authored(drive.PositionTarget)) Put(prim, prefix + "targetPosition", "float", Unscaled(drive.PositionTarget, target_unit));
+            if (Authored(drive.VelocityTarget)) Put(prim, prefix + "targetVelocity", "float", Unscaled(drive.VelocityTarget, target_unit));
+            if (Authored(drive.Stiffness)) Put(prim, prefix + "stiffness", "float", Unscaled(drive.Stiffness, gain_unit));
+            if (Authored(drive.Damping)) Put(prim, prefix + "damping", "float", Unscaled(drive.Damping, gain_unit));
+        }
+        if (!apis.empty()) Apply(prim, apis);
+    }
+
+    // The scene's gravity on its physics scene, its colliders, bodies, joints and collision groups.
+    void WritePhysics(state::Entity scene) {
+        const auto colliders = R.view<const ColliderShape>();
+        const auto bodies = R.view<const PhysicsMotion>();
+        const auto joints = R.view<const PhysicsJoint>();
+        const auto *kept = R.try_get<const KeptPrims>(scene);
+        std::string scene_path;
+        if (kept) {
+            for (const auto &[path, prim] : kept->Prims) {
+                if (prim.Type == "PhysicsScene" && scene_path.empty()) scene_path = path;
+            }
+        }
+        const auto gravity = R.get<const PhysicsSimulationSettings>(state::Document).Gravity;
+        if (scene_path.empty() && (!colliders.empty() || !bodies.empty() || !joints.empty() || !R.view<const CollisionSystem>().empty() || gravity != PhysicsSimulationSettings{}.Gravity)) scene_path = PhysicsPath("PhysicsScene");
+        if (!scene_path.empty()) {
+            Used.insert(scene_path);
+            const auto prim = DefinePrim(S, scene_path, "PhysicsScene");
+            const float magnitude = Length(gravity);
+            Put(prim, "physics:gravityDirection", "vector3f", ToFloat3(magnitude > 0.f ? gravity / magnitude : vec3{0, -1, 0}));
+            Put(prim, "physics:gravityMagnitude", "float", magnitude);
+        }
+        for (const auto [e, motion] : bodies.each()) WriteBody(e, motion);
+        for (const auto [e, collider] : colliders.each()) WriteCollider(e, collider);
+        for (const auto [e, joint] : joints.each()) WriteJoint(e, joint);
+        WriteCollisionGroups(kept, scene_path);
+        for (const auto [e, trigger] : R.view<const TriggerNodes>().each()) WriteTriggerNodes(e, trigger);
+    }
+
+    // A compound trigger's nodes and filter, which MeshEditor's relationships hold on its object's prim.
+    void WriteTriggerNodes(state::Entity e, const TriggerNodes &trigger) {
+        const auto found = Paths.find(e);
+        if (found == Paths.end()) return Problem("Compound triggers of objects without prims are left out");
+        std::vector<std::string> nodes;
+        for (const auto node : trigger.Nodes) {
+            if (const auto path = Paths.find(node); path != Paths.end()) nodes.push_back(path->second);
+            else Problem("Compound trigger nodes without prims are left out");
+        }
+        const auto prim = *PrimAt(S, found->second);
+        Bind(prim, "mesheditor:triggerNodes", nodes);
+        if (const auto group = GroupPaths.find(trigger.CollisionFilterEntity); group != GroupPaths.end()) Bind(prim, "mesheditor:triggerFilter", std::array{group->second});
+    }
+
+    // The asset path of a sound file, which a package holds as a WAV of the frames playback decodes where the package does not hold its format.
+    std::string SoundAssetOf(const std::string &file) {
+        static constexpr std::array PackageAudio{".wav", ".mp3", ".m4a"};
+        if (!Package || file.contains('[') || std::ranges::contains(PackageAudio, std::filesystem::path{file}.extension().string())) return AssetOf(file);
+        auto [converted, inserted] = ConvertedSounds.try_emplace(file);
+        if (inserted) {
+            const auto rate = DeviceSampleRate(R);
+            const auto frames = LoadAudioFrames(file, rate);
+            const auto wav = Dir / "Converted" / std::to_string(ConvertedSounds.size()) / std::filesystem::path{file}.filename().replace_extension(".wav");
+            std::error_code error;
+            std::filesystem::create_directories(wav.parent_path(), error);
+            if (WavWriter writer{wav, rate}; !frames.empty() && writer.Write(frames)) converted->second = wav.string();
+            else Problem(std::format("The sound file {} is not written", file));
+        }
+        return AssetOf(converted->second);
+    }
+
+    // Each object's audio components as custom attributes in MeshEditor's namespace, with vertex references as vertex ordinals of the mesh the object draws.
+    void WriteAudio() {
+        for (const auto &[e, path] : Paths) {
+            const auto *material = R.try_get<const AcousticMaterial>(e);
+            const auto *surface = R.try_get<const ContactSurface>(e);
+            const auto *modes = R.try_get<const ModalModes>(e);
+            const auto *mass = R.try_get<const fastfem::MassProperties>(e);
+            const auto *gain = R.try_get<const ModalGain>(e);
+            const auto *tuning = R.try_get<const ModalTuning>(e);
+            const auto *model = R.try_get<const SoundVerticesModel>(e);
+            const auto *samples = R.try_get<const VertexSamples>(e);
+            if (!material && !surface && !modes && !mass && !gain && !tuning && !model && !samples) continue;
+            const auto prim = *PrimAt(S, path);
+            const auto put = [&]<typename T>(std::string_view name, std::string_view type, const T &value) { PutCustom(prim, name, type, value); };
+            const auto put_array = [&]<typename T>(std::string_view name, std::string_view type, std::span<const T> values) { SetArray(Custom(prim, name, type), values); };
+            const auto *geometry = R.try_get<const ObjectGeometry>(e);
+            const auto mesh = geometry ? TryGetMesh(R, geometry->Entity) : std::nullopt;
+            const auto ordinal = [&](uint32_t vertex) { return mesh ? mesh->VertexOrdinal(Mesh::VH{vertex}) : vertex; };
+            if (material) {
+                put("acousticMaterial:name", "string", material->Name);
+                using P = AcousticMaterialProperties;
+                for (const auto &[name, field] : std::initializer_list<std::pair<std::string_view, double P::*>>{{"density", &P::Density}, {"youngModulus", &P::YoungModulus}, {"poissonRatio", &P::PoissonRatio}, {"alpha", &P::Alpha}, {"beta", &P::Beta}}) {
+                    put(std::format("acousticMaterial:{}", name), "double", material->Properties.*field);
+                }
+            }
+            if (surface) {
+                put("contactSurface:name", "string", surface->Name);
+                using C = ContactSurface;
+                for (const auto &[name, field] : std::initializer_list<std::pair<std::string_view, float C::*>>{{"roughness", &C::Roughness}, {"correlationLength", &C::CorrelationLength}, {"spectralSlope", &C::SpectralSlope}, {"shortWavelength", &C::ShortWavelength}, {"waviness", &C::Waviness}, {"wavinessLength", &C::WavinessLength}, {"sampleSpacing", &C::SampleSpacing}}) {
+                    put(std::format("contactSurface:{}", name), "float", surface->*field);
+                }
+                if (!surface->Profile.empty()) put_array("contactSurface:profile", "float[]", std::span<const float>{surface->Profile});
+                if (const auto &texture = surface->NormalTexture; texture && R.valid(texture->ImageEntity)) {
+                    put("contactSurface:normalTexture", "asset", AssetPath{AssetOf(ImageFileOf(texture->ImageEntity)), ""});
+                    PutHeldImage(prim, ImageFileOf(texture->ImageEntity), "contactSurface:normalTexture:");
+                    put("contactSurface:normalTexture:texCoord", "int", int32_t(texture->TexCoord));
+                    put("contactSurface:normalTexture:scale", "float", texture->Scale);
+                }
+            }
+            if (modes) {
+                put_array("modalModes:frequencies", "float[]", std::span<const float>{modes->Freqs});
+                put_array("modalModes:t60s", "float[]", std::span<const float>{modes->T60s});
+                const auto positions = modes->Positions | std::views::transform(ToFloat3) | std::ranges::to<std::vector>();
+                put_array("modalModes:positions", "point3f[]", std::span<const Float3>{positions});
+                // Shapes are point-major, element i M + m the shape of mode m at sample point i.
+                const auto shapes = modes->Shapes | std::views::join | std::views::transform(ToFloat3) | std::ranges::to<std::vector>();
+                put_array("modalModes:shapes", "vector3f[]", std::span<const Float3>{shapes});
+                const auto vertices = modes->Vertices | std::views::transform(ordinal) | std::ranges::to<std::vector>();
+                put_array("modalModes:vertices", "uint[]", std::span<const uint32_t>{vertices});
+                if (!modes->Indices.empty()) put_array("modalModes:indices", "uint[]", std::span<const uint32_t>{modes->Indices});
+                put("modalModes:originalFundamentalFrequency", "float", modes->OriginalFundamentalFreq);
+                put("modalModes:bakedScale", "float3", ToFloat3(modes->BakedScale));
+            }
+            // The mass is the one contact dynamics read, which scales the solved mass to the material's density.
+            if (mass) {
+                const double ratio = ModalDensityRatio(R, e);
+                put("massProperties:mass", "double", mass->Mass * ratio);
+                put("massProperties:centerOfMass", "point3f", ToFloat3(mass->CenterOfMass));
+                put("massProperties:inertiaDiagonal", "float3", ToFloat3(mass->InertiaDiagonal * float(ratio)));
+                put("massProperties:inertiaOrientation", "quatf", ToQuatf(mass->InertiaOrientation));
+            }
+            if (gain) put("modalGain", "float", gain->Value);
+            if (tuning) {
+                if (tuning->FundamentalFreq) put("modalTuning:fundamentalFrequency", "float", *tuning->FundamentalFreq);
+                put("modalTuning:t60Scale", "float", tuning->T60Scale);
+            }
+            if (model) put("soundVerticesModel", "token", Token{*model == SoundVerticesModel::Samples ? "samples" : "modal"});
+            if (samples) {
+                std::vector<uint32_t> vertices;
+                std::vector<AssetPath> files;
+                for (const auto &[vertex, sample] : samples->PathByVertex) {
+                    if (RealImpact::SampleGroupFromKey(sample)) {
+                        Problem("RealImpact samples are left out");
+                        continue;
+                    }
+                    auto file = SoundAssetOf(project::ResolveAsset(R, sample).string());
+                    if (file.empty()) continue;
+                    vertices.push_back(ordinal(vertex));
+                    files.push_back({std::move(file), ""});
+                }
+                put_array("vertexSamples:vertices", "uint[]", std::span<const uint32_t>{vertices});
+                put_array("vertexSamples:files", "asset[]", std::span<const AssetPath>{files});
+            }
+        }
+    }
+
+    // Each collision system is a collision group of its colliders, which filters the groups of the systems its colliders' filters name.
+    // The load gives a collider the systems of its groups, colliding with the union of the groups they filter.
+    // Where that union differs from a collider's filter, each filter is a group of its colliders instead, which filters the groups of the filters it collides with.
+    // A filter group's MeshEditor attributes hold its filter, with systems by index into the physics scene's list of them.
+    void WriteCollisionGroups(const KeptPrims *kept, const std::string &scene_path) {
+        const auto filters = R.view<const CollisionFilter>();
+        std::set<state::Entity> used_filters;
+        for (const auto &[filter, _] : FilteredColliders) used_filters.insert(filter);
+        std::map<state::Entity, std::pair<CollideMode, std::set<state::Entity>>> filtered;
+        for (const auto [_, filter] : filters.each()) {
+            if (filter.Mode == CollideMode::All) continue;
+            for (const auto system : filter.Systems) {
+                auto &[mode, systems] = filtered[system];
+                mode = filter.Mode;
+                systems.insert_range(filter.CollideSystems);
+            }
+        }
+        const bool by_system = [&] {
+            for (const auto [_, filter] : filters.each()) {
+                std::optional<CollideMode> mode;
+                std::set<state::Entity> collide;
+                for (const auto system : filter.Systems) {
+                    if (const auto found = filtered.find(system); found != filtered.end()) {
+                        mode = found->second.first;
+                        collide.insert_range(found->second.second);
+                    }
+                }
+                if (mode.value_or(CollideMode::All) != filter.Mode || collide != std::set<state::Entity>(filter.CollideSystems.begin(), filter.CollideSystems.end())) return false;
+            }
+            // The load makes a filter of each set of groups its colliders are in, which holds no filter name, filter without colliders, second filter of the same systems, or compound trigger's filter.
+            std::set<std::set<state::Entity>> memberships;
+            for (const auto [e, filter] : filters.each()) {
+                if (!filter.Name.empty() || !used_filters.contains(e) || !memberships.emplace(filter.Systems.begin(), filter.Systems.end()).second) return false;
+            }
+            return !std::ranges::any_of(R.view<const TriggerNodes>().each(), [](const auto &entry) { return std::get<1>(entry).CollisionFilterEntity != state::Null; });
+        }();
+        // A group's entity is its collision system, or its filter where groups are filters.
+        auto &group_paths = GroupPaths;
+        std::map<state::Entity, std::vector<std::string>> group_colliders;
+        for (const auto &[filter, path] : FilteredColliders) {
+            if (!by_system) group_colliders[filter].push_back(path);
+            else
+                for (const auto system : R.get<const CollisionFilter>(filter).Systems) group_colliders[system].push_back(path);
+        }
+        const auto define = [&](state::Entity group, std::string_view name, std::string_view fallback) {
+            std::string path;
+            if (kept) {
+                for (const auto &[kept_path, prim] : kept->Prims) {
+                    if (prim.Type == "PhysicsCollisionGroup" && kept_path.substr(kept_path.rfind('/') + 1u) == PrimName(name) && !Used.contains(kept_path)) path = kept_path;
+                }
+            }
+            if (path.empty()) path = PhysicsPath(name.empty() ? fallback : name);
+            Used.insert(path);
+            group_paths.emplace(group, path);
+            const auto prim = DefinePrim(S, path, "PhysicsCollisionGroup");
+            PutDisplayName(prim, path, name);
+            if (const auto found = group_colliders.find(group); found != group_colliders.end()) Bind(prim, "collection:colliders:includes", found->second);
+        };
+        const auto write_filter = [&](state::Entity group, CollideMode mode, std::set<std::string> paths) {
+            const auto prim = *PrimAt(S, group_paths.at(group));
+            if (mode == CollideMode::Allowlist) Put(prim, "physics:invertFilteredGroups", "bool", true);
+            Bind(prim, "physics:filteredGroups", paths | std::ranges::to<std::vector>());
+        };
+        if (by_system) {
+            for (const auto [system, collision] : R.view<const CollisionSystem>().each()) define(system, collision.Name, "CollisionGroup");
+            for (const auto &[system, entry] : filtered) {
+                std::set<std::string> paths;
+                for (const auto other : entry.second) {
+                    if (const auto path = group_paths.find(other); path != group_paths.end()) paths.insert(path->second);
+                }
+                write_filter(system, entry.first, std::move(paths));
+            }
+        } else {
+            for (const auto [e, filter] : filters.each()) define(e, filter.Name, "CollisionFilter");
+            std::vector<state::Entity> systems;
+            std::vector<std::string> names;
+            for (const auto [system, collision] : R.view<const CollisionSystem>().each()) systems.push_back(system), names.push_back(collision.Name);
+            if (const auto scene = PrimAt(S, scene_path)) SetArray(Custom(*scene, "collisionSystems", "string[]"), std::span<const std::string>{names});
+            const auto indices = [&](std::span<const state::Entity> of) {
+                std::vector<int32_t> out;
+                for (const auto system : of) {
+                    if (const auto found = std::ranges::find(systems, system); found != systems.end()) out.push_back(int32_t(found - systems.begin()));
+                }
+                return out;
+            };
+            for (const auto [e, filter] : filters.each()) {
+                const auto prim = *PrimAt(S, group_paths.at(e));
+                SetArray(Custom(prim, "systems", "int[]"), std::span<const int32_t>{indices(filter.Systems)});
+                SetArray(Custom(prim, "collideSystems", "int[]"), std::span<const int32_t>{indices(filter.CollideSystems)});
+                PutCustom(prim, "collideMode", "token", Token{std::string{CollideModeTokens[uint8_t(filter.Mode)]}});
+            }
+            // A filter collides with each filter one of whose systems it collides with.
+            for (const auto [e, filter] : filters.each()) {
+                if (filter.Mode == CollideMode::All) continue;
+                std::set<std::string> paths;
+                for (const auto [other, other_filter] : filters.each()) {
+                    if (std::ranges::any_of(other_filter.Systems, [&](state::Entity system) { return std::ranges::contains(filter.CollideSystems, system); })) paths.insert(group_paths.at(other));
+                }
+                write_filter(e, filter.Mode, std::move(paths));
+            }
+        }
+    }
+
+    // Writes back what the load kept of each prim, at the prim the export wrote for it or at a new prim of its type.
+    // The kept value with its asset paths written as image files are: relative to the stage, or in a package the files it holds, with each other emptied since a package holds only the files it resolves.
+    // `key` is the metadata key, and the dictionary path of an entry below it.
+    Value WrittenValue(Value value, std::string_view key = {}) {
+        if (value.Type == UsdStorageAsset) {
+            for (auto &text : value.Texts) {
+                if (text.empty()) continue;
+                auto asset = AssetOf(text, key == "assetInfo:identifier");
+                if (Package && !asset.starts_with("./")) {
+                    Problem(std::format("The kept asset path {} has no file to package and exports empty", text));
+                    asset.clear();
+                }
+                text = std::move(asset);
+            }
+        }
+        for (auto &[entry_key, entry] : value.Entries) entry = WrittenValue(std::move(entry), std::format("{}:{}", key, entry_key));
+        return value;
+    }
+
+    void WriteKept() {
+        std::map<state::Entity, std::string_view> prototype_of; // The class prim of each native prototype's object
+        for (const auto &[subgraph, prototype] : PrototypePaths) {
+            for (const auto object : SubgraphObjects(R, subgraph)) prototype_of.emplace(object, prototype);
+        }
+        struct Entry {
+            std::string Path;
+            std::string_view Prototype;
+            const KeptPrim *Kept;
+        };
+        std::vector<Entry> entries;
+        for (const auto [entity, kept] : R.view<const KeptPrims>().each()) {
+            const auto found = prototype_of.find(entity);
+            const auto prototype = found == prototype_of.end() ? std::string_view{} : found->second;
+            for (const auto &[path, prim] : kept.Prims) entries.push_back({Rebased(path, prototype), prototype, &prim});
+        }
+        std::ranges::sort(entries, {}, [](const Entry &entry) { return std::string_view{entry.Path}; });
+        for (const auto &[path, prototype, kept] : entries) {
+            const auto rebased = [prototype](const std::string &t) { return Rebased(t, prototype); };
+            if (path.empty()) continue;
+            // An entry below a prim the stage does not hold belongs to an object written elsewhere or not at all.
+            if (const auto parent = path.substr(0, path.rfind('/')); !parent.empty() && !PrimAt(S, parent)) {
+                Problem(std::format("The kept prim {} has no parent prim and is left out", path));
+                continue;
+            }
+            const auto found = PrimAt(S, path);
+            const auto prim = found && !TypeName(*found).empty() ? *found : DefinePrim(S, path, kept->Type);
+            if (!kept->ApiSchemas.empty()) Apply(prim, kept->ApiSchemas);
+            for (const auto &[key, value] : kept->Metadata) SetMetadata(prim, key, WrittenValue(value, key));
+            for (const auto &[name, property] : kept->Properties) {
+                if (property.TypeName.empty()) {
+                    const auto relationship = MakeRelationship(prim, name, property.Custom);
+                    SetTargets(relationship, property.Targets | std::views::transform(rebased) | std::ranges::to<std::vector>());
+                    for (const auto &[key, value] : property.Metadata) SetMetadata(relationship, key, WrittenValue(value, key));
+                    continue;
+                }
+                const auto attribute = MakeAttribute(prim, name, property.TypeName, property.Custom, property.Uniform);
+                // An attribute that read no value and connects to nothing held a block.
+                if (property.Default) SetValue(attribute, WrittenValue(*property.Default));
+                else if (property.Samples.empty() && property.Targets.empty()) Block(attribute);
+                for (const auto &[time, value] : property.Samples) SetValue(attribute, WrittenValue(value), time);
+                if (!property.Targets.empty()) SetConnections(attribute, property.Targets | std::views::transform(rebased) | std::ranges::to<std::vector>());
+                for (const auto &[key, value] : property.Metadata) SetMetadata(attribute, key, WrittenValue(value, key));
+            }
+            for (const auto &[set, variants] : kept->VariantSets) {
+                for (const auto &variant : variants.Variants) AddVariant(prim, set, variant);
+                if (!variants.Selection.empty()) SetVariantSelection(prim, set, variants.Selection);
+            }
+        }
+    }
+    // A kept path, with a path below a native prototype placed below the prototype's class prim.
+    static std::string Rebased(const std::string &path, std::string_view prototype) {
+        if (path.starts_with('/')) return path;
+        return prototype.empty() ? std::string{} : std::format("{}/{}", prototype, path);
+    }
+
+    // The variant a mesh selects: the active one, or else the one that binds the mesh's own materials.
+    std::optional<uint32_t> SelectionOf(state::Entity mesh_entity) const {
+        const auto *variants = R.try_get<const ::MaterialVariants>(state::Document);
+        const auto *mappings = R.try_get<const MaterialVariantMappings>(mesh_entity);
+        if (!variants || !mappings) return {};
+        if (variants->Active) return variants->Active;
+        for (uint32_t v = 0; v < variants->Names.size(); ++v) {
+            bool binds = false, same = true;
+            for (size_t p = 0; p < mappings->Mappings.size() && p < mappings->DefaultMaterials.size(); ++p) {
+                if (v >= mappings->Mappings[p].size() || !mappings->Mappings[p][v]) continue;
+                binds = true;
+                same = same && *mappings->Mappings[p][v] == mappings->DefaultMaterials[p];
+            }
+            if (binds && same) return v;
+        }
+        return {};
+    }
+    // Whether the selected variant binds the primitive's material, which a binding outside the variant set would override.
+    bool VariantBound(state::Entity mesh_entity, size_t primitive) const {
+        const auto selection = SelectionOf(mesh_entity);
+        if (!selection) return false;
+        const auto &mappings = R.get<const MaterialVariantMappings>(mesh_entity).Mappings;
+        return primitive < mappings.size() && *selection < mappings[primitive].size() && mappings[primitive][*selection].has_value();
+    }
+
+    // Each material variant set as a variant set of binding opinions on each mesh that maps a material in it.
+    // The variant set and variant of a material variant's "set/variant" name, a name without a set in the set materialVariant.
+    // Each character a variant name does not take becomes an underscore.
+    static std::pair<std::string, std::string> VariantOf(std::string_view name) {
+        const auto slash = name.find('/');
+        auto variant = std::string{slash == std::string_view::npos ? name : name.substr(slash + 1u)};
+        for (auto &c : variant) {
+            if (!std::isalnum(uint8_t(c)) && c != '_' && c != '|' && c != '-') c = '_';
+        }
+        return {slash == std::string_view::npos ? std::string{"materialVariant"} : PrimName(name.substr(0, slash)), std::move(variant)};
+    }
+
+    void WriteVariants() {
+        const auto *variants = R.try_get<const ::MaterialVariants>(state::Document);
+        if (!variants || variants->Names.empty()) return;
+        // A load names each variant "set/variant", in name order.
+        if (!std::ranges::is_sorted(variants->Names) || std::ranges::any_of(variants->Names, [](const std::string &name) {
+                const auto [set, variant] = VariantOf(name);
+                return name != std::format("{}/{}", set, variant);
+            })) {
+            Problem("Material variants load as set and variant names in name order");
+        }
+        for (const auto &job : Jobs) {
+            if (job.Kind != Kind::Mesh && job.Kind != Kind::Shape) continue;
+            const auto mesh_entity = R.get<const ObjectGeometry>(job.Entity).Entity;
+            const auto *mappings = R.try_get<const MaterialVariantMappings>(mesh_entity);
+            if (!mappings) continue;
+            const auto prim = *PrimAt(S, job.Geometry);
+            // The prim each primitive's material binds on: the gprim for the first, and its subset for each other.
+            std::vector<std::string> subsets(mappings->DefaultMaterials.size());
+            for (size_t p = 0; p < subsets.size(); ++p) {
+                if (auto subset = p == 0 ? job.Geometry : std::format("{}/subset_{}", job.Geometry, p); PrimAt(S, subset)) subsets[p] = std::move(subset);
+            }
+            for (uint32_t p = 0; p < mappings->Mappings.size() && p < subsets.size(); ++p) {
+                if (!subsets[p].empty() && std::ranges::any_of(mappings->Mappings[p], [](const auto &m) { return m.has_value(); })) Apply(*PrimAt(S, subsets[p]), "MaterialBindingAPI");
+            }
+            for (uint32_t v = 0; v < variants->Names.size(); ++v) {
+                const auto [set, variant] = VariantOf(variants->Names[v]);
+                const auto in_variant = AddVariant(prim, set, variant);
+                SetVariantSelection(prim, set, variant);
+                for (uint32_t p = 0; p < mappings->Mappings.size() && p < subsets.size(); ++p) {
+                    if (v >= mappings->Mappings[p].size() || !mappings->Mappings[p][v] || subsets[p].empty()) continue;
+                    const auto target = p == 0 ? in_variant : OverChild(in_variant, std::format("subset_{}", p));
+                    // A variant's display material is the gprim's own color, which a binding without targets selects.
+                    const auto material = *mappings->Mappings[p][v];
+                    if (DisplayColorOf(material)) Bind(target, "material:binding", {});
+                    else Bind(target, "material:binding", std::array{MaterialPath(material, mesh_entity)});
+                }
+            }
+            if (const auto selection = SelectionOf(mesh_entity)) {
+                const auto [set, variant] = VariantOf(variants->Names[*selection]);
+                SetVariantSelection(prim, set, variant);
+            }
+        }
+    }
+
+    // The record's vertex ordinal of each vertex handle, empty when the handles are the ordinals.
+    static std::vector<uint32_t> OrdinalsOf(const Mesh &mesh, uint32_t bound) {
+        if (bound == mesh.VertexCount()) return {};
+        std::vector<uint32_t> ordinals(bound, InvalidOffset);
+        uint32_t o = 0;
+        for (const auto v : mesh.vertices()) ordinals[*v] = o++;
+        return ordinals;
+    }
+
+    // Writes the record's points, faces, normals, coordinates, colors and attributes, each array filled in place in the stage.
+    void WriteMeshData(PrimSpec prim, state::Entity mesh_entity, uint32_t store_id, bool cage) {
+        const auto &meshes = R.Resources.get<const MeshStore>();
+        const auto &arenas = meshes.Arenas();
+        const auto &record = meshes.Get(store_id);
+        const Mesh mesh{meshes, store_id};
+        const auto &c = mesh.GetConnectivity();
+        const auto vertex_count = mesh.VertexCount(), face_count = mesh.FaceCount();
+        // Points, with the record's bounds as the extent.
+        vec3 lo{std::numeric_limits<float>::max()}, hi{-std::numeric_limits<float>::max()};
+        const auto points = Attr(prim, "points", "point3f[]");
+        FillArray<Float3>(points, vertex_count, [&](std::span<Float3> out) {
+            uint32_t i = 0;
+            arenas.Vertices.ForEach(record.Vertices, [&](ElementHandle, ElementAddress address) {
+                const auto p = arenas.Vertices.Get({address.Value(), 1u})[0].Position;
+                lo = Min(lo, p);
+                hi = Max(hi, p);
+                out[i++] = ToFloat3(p);
+            });
+        });
+        if (vertex_count) PutArray<Float3>(prim, "extent", "float3[]", {ToFloat3(lo), ToFloat3(hi)});
+        const auto handle_bound = arenas.Vertices.HandleBound(record.Vertices);
+        const auto ordinals = OrdinalsOf(mesh, handle_bound);
+        const auto ordinal = [&](uint32_t handle) { return ordinals.empty() ? handle : ordinals[handle]; };
+        // The vertex handle of each point the prim holds, in the order of its points.
+        std::vector<uint32_t> point_vertices;
+        point_vertices.reserve(vertex_count);
+        for (const auto v : mesh.vertices()) point_vertices.push_back(*v);
+        const auto corners = arenas.FaceCorners.Buffer.GetSpan<uint32_t>();
+        // The output corner of each face corner handle.
+        const auto corner_bound = arenas.FaceCorners.HandleBound(record.FaceCorners);
+        std::vector<uint32_t> corner_index(corner_bound, InvalidOffset);
+        uint32_t corner_count = 0;
+        for (const auto f : mesh.faces()) {
+            const auto range = c.FaceRange(*f);
+            for (auto h = range.x; h < range.y; ++h) corner_index[h] = corner_count++;
+        }
+        // Visits each face corner's output corner and handle, in face order.
+        const auto each_corner = [&](auto &&visit) {
+            for (const auto f : mesh.faces()) {
+                const auto range = c.FaceRange(*f);
+                for (auto h = range.x; h < range.y; ++h) visit(corner_index[h], h);
+            }
+        };
+        if (face_count) {
+            FillArray<int32_t>(Attr(prim, "faceVertexCounts", "int[]"), face_count, [&](std::span<int32_t> out) {
+                uint32_t i = 0;
+                for (const auto f : mesh.faces()) {
+                    const auto range = c.FaceRange(*f);
+                    out[i++] = int32_t(range.y - range.x);
+                }
+            });
+            FillArray<int32_t>(Attr(prim, "faceVertexIndices", "int[]"), corner_count, [&](std::span<int32_t> out) {
+                each_corner([&](uint32_t i, uint32_t h) { out[i] = int32_t(ordinal(corners[c.HalfedgeAddress(h).Value()])); });
+            });
+        } else if (mesh.EdgeCount()) {
+            // Loose edges export as linear curves, each a run of edges that continue from the last one's end.
+            PutToken(prim, "type", "linear");
+            std::vector<int32_t> counts;
+            std::vector<uint32_t> curve_points;
+            std::vector<std::array<uint32_t, 2>> ends;
+            for (const auto e : mesh.edges()) ends.push_back(EdgeEnds(mesh, corners, *e));
+            // Edges run along their curves one way, which the most links between consecutive edges give.
+            uint32_t forward = 0, backward = 0;
+            for (size_t k = 1; k < ends.size(); ++k) {
+                forward += ends[k - 1][1] == ends[k][0];
+                backward += ends[k - 1][0] == ends[k][1];
+            }
+            if (backward > forward) {
+                for (auto &end : ends) std::swap(end[0], end[1]);
+            }
+            for (const auto [a, b] : ends) {
+                if (counts.empty() || curve_points.back() != a) {
+                    counts.push_back(1);
+                    curve_points.push_back(a);
+                }
+                ++counts.back();
+                curve_points.push_back(b);
+            }
+            // Runs that each end where they start, past two other points, are closed curves, which periodic curves hold without the repeated point.
+            const auto run_starts = [&] {
+                std::vector<uint32_t> starts{0u};
+                for (const auto count : counts) starts.push_back(starts.back() + uint32_t(count));
+                return starts;
+            }();
+            const bool periodic = !counts.empty() && std::ranges::all_of(std::views::iota(size_t{0}, counts.size()), [&](size_t r) { return counts[r] > 3 && curve_points[run_starts[r]] == curve_points[run_starts[r + 1] - 1u]; });
+            if (periodic) {
+                for (size_t r = counts.size(); r-- > 0;) {
+                    curve_points.erase(curve_points.begin() + run_starts[r + 1] - 1u);
+                    --counts[r];
+                }
+                PutToken(prim, "wrap", "periodic");
+            }
+            PutArray(prim, "curveVertexCounts", "int[]", std::span<const int32_t>{counts});
+            if (curve_points.size() != vertex_count || !std::ranges::equal(curve_points, std::views::iota(0u, vertex_count))) {
+                Problem("Loose edges that do not run through their vertices once in order export as curves of their own points, which load as other vertices");
+                std::vector<Float3> positions(vertex_count);
+                uint32_t i = 0;
+                arenas.Vertices.ForEach(record.Vertices, [&](ElementHandle, ElementAddress address) { positions[i++] = ToFloat3(arenas.Vertices.Get({address.Value(), 1u})[0].Position); });
+                FillArray<Float3>(points, curve_points.size(), [&](std::span<Float3> out) {
+                    for (size_t k = 0; k < curve_points.size(); ++k) out[k] = positions[curve_points[k]];
+                });
+                const auto handles = std::exchange(point_vertices, {});
+                for (const auto k : curve_points) point_vertices.push_back(handles[k]);
+            }
+        }
+        const bool polygons = face_count > 0 && !cage;
+        // The authored normals of points and curves, at their points.
+        if (const auto normals = arenas.PointNormals.Get(record.PointNormals); face_count == 0 && record.HasAuthoredNormals && normals.size() == vertex_count) {
+            const auto attribute = Attr(prim, "normals", "normal3f[]");
+            SetMetadata(attribute, "interpolation", ScalarValue(Token{"vertex"}));
+            FillArray<Float3>(attribute, point_vertices.size(), [&](std::span<Float3> out) {
+                for (size_t i = 0; i < point_vertices.size(); ++i) out[i] = ToFloat3(normals[ordinal(point_vertices[i])]);
+            });
+        }
+        // Normals at the face corners, unless every face shades flat.
+        const auto sharpness = arenas.FaceSharpness.Buffer.GetSpan<uint8_t>();
+        bool all_flat = polygons;
+        for (const auto f : mesh.faces()) {
+            if (!all_flat) break;
+            all_flat = sharpness[c.FaceAddress(*f).Value()] != 0u;
+        }
+        const bool with_normals = polygons && (record.HasAuthoredNormals || !all_flat || record.CustomNormals.Count);
+        const auto *authored = R.try_get<const AuthoredCornerNormals>(mesh_entity);
+        const bool pending = authored && authored->Corners.size() == corner_count && graph::NodesOf(R, mesh_entity).size() == 1u;
+        if (with_normals) {
+            const auto normals = meshes.GetCornerNormals(mesh);
+            const auto triangle_corners = meshes.GetTriangleCorners(store_id);
+            const auto normals_attribute = Attr(prim, "normals", "normal3f[]");
+            SetMetadata(normals_attribute, "interpolation", ScalarValue(Token{"faceVarying"}));
+            // A source's authored normals write back as they were authored.
+            if (pending) {
+                FillArray<Float3>(normals_attribute, corner_count, [&](std::span<Float3> out) { std::ranges::transform(authored->Corners, out.begin(), ToFloat3); });
+            } else {
+                FillArray<Float3>(normals_attribute, corner_count, [&](std::span<Float3> out) {
+                    for (uint32_t t = 0; t < normals.size(); ++t) out[corner_index[triangle_corners[t]]] = ToFloat3(normals[t]);
+                });
+            }
+        }
+        // MeshEditor's attributes hold the record's shading, which the load takes in place of deriving it from the normals: its flat faces, the corners whose edges from their previous corners are sharp, its custom corner normals and whether its normals are authored.
+        // Authored normals the record has not encoded yet derive the same shading again.
+        if (polygons && !pending) {
+            const auto edge_sharpness = arenas.EdgeSharpness.Buffer.GetSpan<uint8_t>();
+            std::vector<int32_t> flat_faces, sharp_corners;
+            int32_t face = 0;
+            for (const auto f : mesh.faces()) {
+                if (sharpness[c.FaceAddress(*f).Value()]) flat_faces.push_back(face);
+                ++face;
+                const auto range = c.FaceRange(*f);
+                for (auto h = range.x; h < range.y; ++h) {
+                    if (edge_sharpness[c.EdgeAddress(*c.Edge(he::HH{h})).Value()]) sharp_corners.push_back(int32_t(corner_index[h]));
+                }
+            }
+            if (with_normals || !sharp_corners.empty()) {
+                SetArray(Custom(prim, "flatFaces", "int[]"), std::span<const int32_t>{flat_faces});
+                if (!sharp_corners.empty()) SetArray(Custom(prim, "sharpEdges", "int[]"), std::span<const int32_t>{sharp_corners});
+                if (!record.HasAuthoredNormals) PutCustom(prim, "authoredNormals", "bool", false);
+                // Custom corner normals a load holds until the base normals derive write as it holds them.
+                const auto held = authored ? std::span<const CustomNormal>{authored->Offsets} : std::span<const CustomNormal>{};
+                if (!held.empty() || record.CustomNormals.Count) {
+                    const auto offsets = arenas.CustomNormals.View(record.CustomNormals);
+                    FillArray<Float2>(Custom(prim, "normalOffsets", "float2[]"), corner_count, [&](std::span<Float2> out) {
+                        each_corner([&](uint32_t i, uint32_t h) {
+                            const auto offset = held.empty() ? offsets[h].Offset : held[h].Offset;
+                            out[i] = {offset.x, offset.y};
+                        });
+                    });
+                }
+            }
+        }
+        const auto primvar = [&](std::string_view name, std::string_view type, std::string_view interpolation) {
+            const auto attribute = Attr(prim, std::format("primvars:{}", name), type);
+            SetMetadata(attribute, "interpolation", ScalarValue(Token{std::string{interpolation}}));
+            return attribute;
+        };
+        // Tangents at the face corners, with the bitangent's handedness as the fourth component.
+        if (polygons && record.CornerTangents.Count) {
+            const auto view = arenas.CornerTangents.View(record.CornerTangents);
+            FillArray<Float4>(primvar("tangents", "float4[]", "faceVarying"), corner_count, [&](std::span<Float4> out) {
+                each_corner([&](uint32_t i, uint32_t h) { out[i] = {view[h].x, view[h].y, view[h].z, view[h].w}; });
+            });
+        }
+        // Texture coordinate sets with V down, as primvars of the names the materials read.
+        const auto materials = MaterialsOf(mesh_entity, store_id);
+        for (uint32_t set = 0; set < MeshStore::MaxUvSets; ++set) {
+            if (!record.CornerUvs[set].Count) continue;
+            const auto view = arenas.CornerUvs[set].View(record.CornerUvs[set]);
+            std::string name = set == 0 ? "st" : std::format("st{}", set);
+            for (const auto material : materials) {
+                const auto *uv_sets = material != state::Null ? R.try_get<const MaterialUvSets>(material) : nullptr;
+                if (uv_sets && set < uv_sets->Names.size() && !uv_sets->Names[set].empty()) {
+                    name = uv_sets->Names[set];
+                    break;
+                }
+            }
+            // Doubles hold 1 - v exactly, so the load's flip reads back each float.
+            FillArray<Double2>(primvar(name, "texCoord2d[]", "faceVarying"), corner_count, [&](std::span<Double2> out) {
+                each_corner([&](uint32_t i, uint32_t h) { out[i] = {view[h].x, 1.0 - view[h].y}; });
+            });
+        }
+        // The first color set as the display color and opacity.
+        if (record.CornerColors.Count || record.VertexColors.Count) {
+            const bool corner = record.CornerColors.Count != 0;
+            const auto view = corner ? arenas.CornerColors.View(record.CornerColors) : arenas.VertexColors.View(record.VertexColors);
+            const auto count = corner ? corner_count : uint32_t(point_vertices.size());
+            const auto fill = [&](auto &&write) {
+                if (corner) {
+                    each_corner([&](uint32_t i, uint32_t h) { write(i, view[h]); });
+                } else {
+                    for (uint32_t i = 0; i < point_vertices.size(); ++i) write(i, view[point_vertices[i]]);
+                }
+            };
+            FillArray<Float3>(primvar("displayColor", "color3f[]", corner ? "faceVarying" : "vertex"), count, [&](std::span<Float3> out) { fill([&](uint32_t i, vec4 color) { out[i] = {color.x, color.y, color.z}; }); });
+            FillArray<float>(primvar("displayOpacity", "float[]", corner ? "faceVarying" : "vertex"), count, [&](std::span<float> out) { fill([&](uint32_t i, vec4 color) { out[i] = color.w; }); });
+        }
+        // MeshEditor's attribute holds the point pairs of the edges of a mesh with faces that bound no face.
+        std::vector<uint32_t> loose_edges;
+        if (face_count) {
+            for (const auto e : mesh.edges()) {
+                if (!c.FaceOf(c.EdgeHalfedge(*e))) loose_edges.push_back(*e);
+            }
+        }
+        if (!loose_edges.empty()) {
+            FillArray<int32_t>(Custom(prim, "looseEdges", "int[]"), 2u * loose_edges.size(), [&](std::span<int32_t> out) {
+                for (size_t k = 0; k < loose_edges.size(); ++k) {
+                    const auto [a, b] = EdgeEnds(mesh, corners, loose_edges[k]);
+                    out[2u * k] = int32_t(a);
+                    out[2u * k + 1u] = int32_t(b);
+                }
+            });
+        }
+        // Named attributes as primvars of their domain's interpolation, except a cage's crease and hole attributes, which its subdivision attributes hold.
+        // USD has no edge interpolation, so an edge attribute is a face-varying primvar holding at each corner the value of the edge to it from the previous corner, which MeshEditor's attribute lists.
+        // MeshEditor's attribute beside the loose edges holds an edge attribute's value at each loose edge.
+        std::vector<Token> edge_primvars;
+        meshes.ForEachNamedAttribute(store_id, [&](uint32_t attribute, const NamedAttribute &entry) {
+            const auto name = entry.NameView();
+            if (name.starts_with('.') || (cage && IsSubdivisionAttribute(entry))) return;
+            if (entry.Domain == AttributeDomain::Edge && face_count == 0) return Problem("Edge attributes of meshes without faces are left out");
+            if (entry.Domain == AttributeDomain::Edge) edge_primvars.push_back({std::string{name}});
+            const auto interpolation = entry.Domain == AttributeDomain::Vertex ? "vertex" : entry.Domain == AttributeDomain::Face ? "uniform" :
+                                                                                                                                    "faceVarying";
+            const auto count = entry.Domain == AttributeDomain::Vertex ? uint32_t(point_vertices.size()) : entry.Domain == AttributeDomain::Face ? face_count :
+                                                                                                                                                   corner_count;
+            WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
+                const auto values = meshes.AttributeView<T>(attribute);
+                const auto fill = [&](auto &&write) {
+                    if (entry.Domain == AttributeDomain::Vertex) {
+                        for (uint32_t i = 0; i < point_vertices.size(); ++i) write(i, values[point_vertices[i]]);
+                    } else if (entry.Domain == AttributeDomain::Face) {
+                        uint32_t i = 0;
+                        for (const auto f : mesh.faces()) write(i++, values[*f]);
+                    } else if (entry.Domain == AttributeDomain::Edge) {
+                        each_corner([&](uint32_t i, uint32_t h) { write(i, values[*c.Edge(he::HH{h})]); });
+                    } else {
+                        each_corner([&](uint32_t i, uint32_t h) { write(i, values[h]); });
+                    }
+                };
+                // Writes the `n` values `each` visits to the attribute `at` makes of the values' type.
+                const auto put = [&](auto &&at, size_t n, auto &&each) {
+                    if constexpr (std::same_as<T, float>) FillArray<float>(at("float[]"), n, [&](std::span<float> out) { each([&](uint32_t i, float v) { out[i] = v; }); });
+                    else if constexpr (std::same_as<T, vec2>) FillArray<Float2>(at("float2[]"), n, [&](std::span<Float2> out) { each([&](uint32_t i, vec2 v) { out[i] = {v.x, v.y}; }); });
+                    // The display color primvar takes its schema's color type.
+                    else if constexpr (std::same_as<T, vec3>) FillArray<Float3>(at(name == "displayColor" ? "color3f[]" : "float3[]"), n, [&](std::span<Float3> out) { each([&](uint32_t i, vec3 v) { out[i] = ToFloat3(v); }); });
+                    else if constexpr (std::same_as<T, vec4>) FillArray<Float4>(at("float4[]"), n, [&](std::span<Float4> out) { each([&](uint32_t i, vec4 v) { out[i] = {v.x, v.y, v.z, v.w}; }); });
+                    else if constexpr (std::same_as<T, int32_t>) FillArray<int32_t>(at("int[]"), n, [&](std::span<int32_t> out) { each([&](uint32_t i, int32_t v) { out[i] = v; }); });
+                    else FillArray<bool>(at("bool[]"), n, [&](std::span<bool> out) { each([&](uint32_t i, bool v) { out[i] = v; }); });
+                };
+                put([&](std::string_view type) { return primvar(name, type, interpolation); }, count, fill);
+                if (entry.Domain == AttributeDomain::Edge && !loose_edges.empty()) {
+                    put([&](std::string_view type) { return Custom(prim, std::format("looseEdges:{}", name), type); }, loose_edges.size(), [&](auto &&write) {
+                        for (uint32_t k = 0; k < loose_edges.size(); ++k) write(k, values[loose_edges[k]]); });
+                }
+            });
+        });
+        if (!edge_primvars.empty()) SetArray(Custom(prim, "edgePrimvars", "token[]"), std::span<const Token>{edge_primvars});
+    }
+    // The material of each primitive of the record.
+    std::vector<state::Entity> MaterialsOf(state::Entity mesh_entity, uint32_t store_id) const {
+        const auto &meshes = R.Resources.get<const MeshStore>();
+        auto indices = meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(store_id).PrimitiveMaterials);
+        // A cook that keeps no primitive table draws with its source's.
+        if (const auto nodes = graph::NodesOf(R, mesh_entity); indices.empty() && !nodes.empty()) {
+            if (const auto *source = R.try_get<const graph::SourceState>(nodes.front())) indices = meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(source->StoreId).PrimitiveMaterials);
+        }
+        std::vector<state::Entity> materials;
+        for (const auto index : indices) materials.push_back(index < IndexedMaterials.size() ? IndexedMaterials[index] : state::Null);
+        if (materials.empty()) {
+            if (const auto *assignment = R.try_get<const MeshMaterialAssignment>(mesh_entity)) materials.push_back(assignment->Material);
+        }
+        return materials;
+    }
+
+    // Binds each primitive's material: the first on the mesh, and each other on a subset of its faces.
+    void WriteSubsets(PrimSpec prim, const std::string &path, state::Entity mesh_entity, uint32_t store_id) {
+        const auto materials = MaterialsOf(mesh_entity, store_id);
+        if (materials.empty()) return;
+        WriteSidedness(prim, materials.front());
+        if (!VariantBound(mesh_entity, 0)) BindMaterial(prim, materials.front(), mesh_entity);
+        if (materials.size() == 1u) return;
+        const auto &meshes = R.Resources.get<const MeshStore>();
+        const auto &record = meshes.Get(store_id);
+        const Mesh mesh{meshes, store_id};
+        const auto primitives = meshes.Arenas().FacePrimitives.View(record.FacePrimitives);
+        std::vector<std::vector<int32_t>> faces(materials.size());
+        int32_t f = 0;
+        for (const auto face : mesh.faces()) {
+            const auto p = primitives.GetOr(*face, 0u);
+            if (p > 0 && p < faces.size()) faces[p].push_back(f);
+            ++f;
+        }
+        PutToken(prim, "subsetFamily:materialBind:familyType", "nonOverlapping");
+        for (uint32_t p = 1; p < materials.size(); ++p) {
+            if (faces[p].empty()) continue;
+            const auto subset_path = UniquePath(path, std::format("subset_{}", p));
+            const auto subset = DefinePrim(S, subset_path, "GeomSubset");
+            PutToken(subset, "elementType", "face");
+            PutToken(subset, "familyName", "materialBind");
+            PutArray(subset, "indices", "int[]", std::span<const int32_t>{faces[p]});
+            if (!VariantBound(mesh_entity, p)) BindMaterial(subset, materials[p], mesh_entity);
+            // A gprim holds one sidedness, so MeshEditor's attribute holds the sidedness of a subset whose material's differs from it.
+            if (DoubleSided(materials[p]) != DoubleSided(materials.front())) PutCustom(subset, "doubleSided", "bool", DoubleSided(materials[p]));
+        }
+    }
+};
+
+std::expected<std::vector<std::string>, std::string> Save(const std::filesystem::path &path, const state::Registry &r, std::span<const graph::BakedMaterial> baked, std::map<state::Entity, uint32_t> cages) {
+    const bool package = path.extension() == ".usdz";
+    // A package's stage and files go to a directory of their own, which the package then holds.
+    std::error_code error;
+    const auto dir = package ? std::filesystem::temp_directory_path() / std::format("MeshEditorUsdz{}", std::hash<std::string>{}(path.string())) : path.parent_path();
+    if (package) {
+        std::filesystem::remove_all(dir, error);
+        std::filesystem::create_directories(dir, error);
+    }
+    Layer stage;
+    Writer w{.R = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Package = package, .Baked = baked, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = std::move(cages)};
+    const auto root = Root(stage);
+    const auto range = r.get<const TimelineRange>(state::Document);
+    w.StartCode = ZeroSecondsCode(range.StartFrame, range.EndFrame);
+    w.CodesPerSecond = range.Fps;
+    if (const auto *animations = r.try_get<const Animations>(state::Document); animations && !animations->Names.empty()) w.ActiveAnimation = animations->Active;
+    if (const auto *animations = r.try_get<const Animations>(state::Document); animations && animations->Names.size() > 1u) w.Problem("Animations other than the active one are left out");
+    if (r.view<const ::Scene>().size() > 1u) w.Problem("Scenes other than the active one are left out");
+    SetMetadata(root, "upAxis", ScalarValue(Token{"Y"}));
+    // A time code is a frame number, so the stage's range is the timeline's.
+    for (const auto &[key, value] : std::initializer_list<std::pair<std::string_view, double>>{{"metersPerUnit", 1}, {"kilogramsPerUnit", 1}, {"timeCodesPerSecond", range.Fps}, {"framesPerSecond", range.Fps}, {"startTimeCode", double(range.StartFrame)}, {"endTimeCode", double(range.EndFrame)}}) SetMetadata(root, key, ScalarValue(value));
+    // Objects plan parents first, in scene order, then the prototypes their instances reference.
+    const auto scene = FrameScene(r);
+    std::vector<state::Entity> roots;
+    for (const auto e : ::Children{&r, state::Null}) {
+        if (InScene(r, e, scene) && !w.Skipped(e)) roots.push_back(e);
+    }
+    w.FindPhysicsFrames();
+    // A mesh's color set multiplies into each material it binds, in every variant.
+    for (const auto [e, evaluated] : r.view<const EvaluatedMesh>().each()) {
+        const auto &record = r.Resources.get<const MeshStore>().Get(evaluated.StoreId);
+        if (!record.CornerColors.Count && !record.VertexColors.Count) continue;
+        w.ColoredMaterials.insert_range(w.MaterialsOf(e, evaluated.StoreId));
+        if (const auto *mappings = r.try_get<const MaterialVariantMappings>(e)) {
+            for (const auto &primitive : mappings->Mappings) w.ColoredMaterials.insert_range(primitive | std::views::filter([](const auto &m) { return m.has_value(); }) | std::views::transform([](const auto &m) { return *m; }));
+        }
+    }
+    std::erase_if(roots, [&](state::Entity e) { return w.PhysicsFrames.contains(e); });
+    for (const auto e : roots) w.Plan(e, "");
+    w.PlanPrototypes();
+    // Sibling prims take their objects' scene order, which is the order a load links them in, though a skeleton writes before the meshes it skins.
+    // A load makes the prototypes' objects before the others, and meets them where their instances stand, so they define after the scene's objects.
+    std::vector<const Writer::Job *> ordered;
+    for (const auto &job : w.Jobs) ordered.push_back(&job);
+    std::ranges::stable_sort(ordered, {}, [&](const Writer::Job *job) { return !InScene(r, job->Entity, scene); });
+    // The place each prim path came to be defined at, which orders it among its siblings in a load's walk.
+    std::map<std::string, uint32_t, std::less<>> defined;
+    const auto define = [&](std::string_view path) {
+        for (auto slash = path.find('/', 1u);; slash = path.find('/', slash + 1u)) {
+            defined.try_emplace(std::string{path.substr(0, slash)}, uint32_t(defined.size()));
+            if (slash == std::string_view::npos) break;
+        }
+    };
+    // A skinned mesh writes after the skeletons it binds to.
+    std::vector<const Writer::Job *> skinned;
+    for (const auto *job : ordered) {
+        DefinePrim(stage, job->Path, "");
+        define(job->Path);
+        if (job->Geometry != job->Path) {
+            DefinePrim(stage, job->Geometry, "");
+            define(job->Geometry);
+        }
+        if (r.all_of<ArmatureModifier>(job->Entity)) skinned.push_back(job);
+        else w.Write(*job);
+    }
+    for (const auto *job : skinned) w.Write(*job);
+    // MeshEditor's relationship binds each other gprim of a mesh that several scene objects draw to the gprim a load walks to first, whose mesh it draws.
+    const auto walk_order = [&](std::string_view path) {
+        std::vector<uint32_t> places;
+        for (auto slash = path.find('/', 1u);; slash = path.find('/', slash + 1u)) {
+            places.push_back(defined.find(path.substr(0, slash))->second);
+            if (slash == std::string_view::npos) break;
+        }
+        return places;
+    };
+    std::map<state::Entity, std::vector<std::pair<std::vector<uint32_t>, const Writer::Job *>>> gprims_of; // By mesh
+    for (const auto *job : ordered) {
+        if (job->Kind == Writer::Kind::Mesh && InScene(r, job->Entity, scene)) gprims_of[r.get<const ObjectGeometry>(job->Entity).Entity].emplace_back(walk_order(job->Geometry), job);
+    }
+    for (auto &[_, gprims] : gprims_of) {
+        std::ranges::sort(gprims, {}, &std::pair<std::vector<uint32_t>, const Writer::Job *>::first);
+        for (const auto &[_, job] : gprims | std::views::drop(1)) SetTargets(MakeRelationship(*PrimAt(stage, job->Geometry), "mesheditor:mesh", true), std::array{gprims.front().second->Geometry});
+    }
+    // Native prototypes are classes, which a load visits only through the instances that reference them.
+    if (!w.PrototypePaths.empty()) SetSpecifier(*PrimAt(stage, "/Prototypes"), UsdSpecifierClass);
+    for (const auto &[subgraph, prototype] : w.PrototypePaths) SetSpecifier(*PrimAt(stage, prototype), UsdSpecifierClass);
+    w.WriteDome(scene);
+    w.WritePhysics(scene);
+    w.WriteAudio();
+    w.WriteShapeWeights();
+    w.WriteVariants();
+    w.WriteMaterials();
+    w.WriteKept();
+    if (!roots.empty()) {
+        SetMetadata(root, "defaultPrim", ScalarValue(Token{w.Paths.at(roots.front()).substr(1u)}));
+        // MeshEditor's attributes of the default prim hold the names of the scene and its active animation.
+        const auto default_prim = *PrimAt(stage, w.Paths.at(roots.front()));
+        if (const auto *name = r.try_get<const Name>(scene)) w.PutCustom(default_prim, "scene", "string", name->Value);
+        if (const auto *animations = r.try_get<const Animations>(state::Document); animations && animations->Active < animations->Names.size()) w.PutCustom(default_prim, "animation", "string", animations->Names[animations->Active]);
+    }
+    if (!package) {
+        if (!Export(stage, path)) return std::unexpected{std::format("The stage is not written to {}", path.string())};
+        return std::move(w.Problems);
+    }
+    const auto files = w.Packaged | std::views::filter([&](const auto &file) {
+                           const auto found = w.IdentifierOnly.find(std::format("./{}", file.filename().string()));
+                           return found == w.IdentifierOnly.end() || !found->second;
+                       }) |
+        std::ranges::to<std::vector>();
+    const bool written = Export(stage, path, files);
+    std::filesystem::remove_all(dir, error);
+    if (!written) return std::unexpected{std::format("The package is not written to {}", path.string())};
+    return std::move(w.Problems);
+}
+} // namespace
+
+std::expected<std::vector<std::string>, std::string> SaveStage(const std::filesystem::path &path, state::Registry &r, std::span<const graph::BakedMaterial> baked) {
+    const profile::CpuScope scope{"SaveStage"};
+    // A refining Subdivision Surface refines its input's record in place, so the stage reads its cage from the input's kept state.
+    std::vector<state::Entity> meshes, nodes;
+    for (const auto [mesh_entity, _] : r.view<const graph::GeometryGraph>().each()) {
+        if (const auto node = SubdivisionOf(r, mesh_entity); node != state::Null && r.get<const graph::SubdivisionSurface>(node).Levels > 0) meshes.push_back(mesh_entity);
+    }
+    std::ranges::sort(meshes);
+    for (const auto mesh_entity : meshes) nodes.push_back(SubdivisionOf(r, mesh_entity));
+    std::expected<std::vector<std::string>, std::string> saved;
+    ReadNodeInputs(r, nodes, [&](std::span<const uint32_t> records) {
+        std::map<state::Entity, uint32_t> cages;
+        for (size_t i = 0; i < meshes.size(); ++i) cages.emplace(meshes[i], records[i]);
+        saved = Save(path, r, baked, std::move(cages));
+    });
+    return saved;
+}
+} // namespace usd

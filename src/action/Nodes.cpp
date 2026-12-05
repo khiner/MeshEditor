@@ -229,10 +229,7 @@ std::optional<std::pair<NodePath, SocketLink>> ExtendedDisplay(const state::Regi
 
 template<typename K> bool Rename(state::Registry &r, state::Entity node, std::string_view name) {
     if (!r.valid(node) || !r.all_of<K>(node)) return false;
-    r.patch<K>(node, [&](K &p) {
-        p.Name = {};
-        std::ranges::copy(name, p.Name.begin());
-    });
+    r.patch<K>(node, [&](K &p) { p.Name = AttributeNameOf(name); });
     return true;
 }
 SetDisplay DisplayOf(state::Entity mesh_entity, const NodePath &path, SocketLink link, const state::Registry &at) {

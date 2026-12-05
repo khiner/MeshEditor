@@ -30,22 +30,6 @@
 #include <format>
 
 namespace {
-// Create an armature object over `data_entity`, creating fresh armature data when null.
-state::Entity CreateArmatureObject(state::Registry &r, MeshStore &meshes, state::Entity data_entity, std::string_view name, const Transform &transform, MeshObjectCreateInfo::SelectBehavior select, state::Entity scene = state::Null) {
-    if (data_entity == state::Null) {
-        data_entity = r.create();
-        r.emplace<Armature>(data_entity);
-    }
-    const auto entity = r.create();
-    EmplaceObject(r, entity, ObjectType::Armature, scene);
-    r.emplace<ArmatureObject>(entity, data_entity);
-    r.emplace<Transform>(entity, transform);
-    EmplaceUniqueName(r, entity, name.empty() ? "Armature" : name);
-    ::ApplySelectBehavior(r, entity, select);
-    ::CreateBoneEntities(r, meshes, entity, data_entity);
-    return entity;
-}
-
 // A duplicated mesh entity, the index of its drawn record's clone, and its copy once the first duplicate creates it.
 struct MeshCopy {
     state::Entity Mesh;
@@ -55,7 +39,6 @@ struct MeshCopy {
 
 // A graph mesh's copy holds a copy of its graph and draws the clone, and an owned mesh's copy is a mesh whose Source node holds the clone.
 state::Entity DuplicateOne(state::Registry &r, state::Entity e, MeshCopy *copy, std::span<const uint32_t> clones) {
-    auto &meshes = r.Resources.get<MeshStore>();
     const ObjectCreateInfo create_info{
         .Name = std::string{NameStem(GetName(r, e))},
         .Transform = *WorldTransformOf(r, e),
@@ -64,7 +47,7 @@ state::Entity DuplicateOne(state::Registry &r, state::Entity e, MeshCopy *copy, 
 
     if (!r.all_of<ObjectGeometry>(e)) {
         if (const auto object_type = r.all_of<ObjectKind>(e) ? r.get<const ObjectKind>(e).Value : ObjectType::Empty; object_type == ObjectType::Armature) {
-            const auto copy_entity = CreateArmatureObject(r, meshes, state::Null, create_info.Name, create_info.Transform, create_info.Select);
+            const auto copy_entity = ::AddArmature(r, state::Null, create_info);
             if (const auto *src_armature = r.try_get<ArmatureObject>(e)) {
                 r.edit<Armature>(r.get<const ArmatureObject>(copy_entity).Entity) = r.get<const Armature>(src_armature->Entity);
             }
@@ -114,12 +97,11 @@ void FinishClones(state::Registry &r, CloneCopies &copies, std::span<const uint3
 }
 
 state::Entity DuplicateLinkedOne(state::Registry &r, state::Entity e) {
-    auto &meshes = r.Resources.get<MeshStore>();
     if (!r.all_of<ObjectGeometry>(e)) {
         const auto select_behavior = r.all_of<Selected>(e) ? MeshObjectCreateInfo::SelectBehavior::Additive : MeshObjectCreateInfo::SelectBehavior::None;
 
         if (const auto *armature = r.try_get<ArmatureObject>(e)) {
-            return CreateArmatureObject(r, meshes, armature->Entity, NameStem(GetName(r, e)), *WorldTransformOf(r, e), select_behavior);
+            return ::AddArmature(r, armature->Entity, {.Name = std::string{NameStem(GetName(r, e))}, .Transform = *WorldTransformOf(r, e), .Select = select_behavior});
         }
         return ::AddEmpty(r, {.Name = std::string{NameStem(GetName(r, e))}, .Transform = *WorldTransformOf(r, e), .Select = select_behavior});
     }
@@ -328,7 +310,7 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const AddEmpty &a) { ::AddEmpty(r, *a.Info); if (a.Info->BeginTranslate) begin_translate(); },
             [&](const AddArmature &a) {
-                const auto entity = CreateArmatureObject(r, meshes, state::Null, a.Info->Name, a.Info->Transform, a.Info->Select, a.Info->Scene);
+                const auto entity = ::AddArmature(r, state::Null, *a.Info);
                 graph::PlaceInGraph(r, a.Info->Graph, entity);
                 if (a.Info->BeginTranslate) begin_translate();
             },

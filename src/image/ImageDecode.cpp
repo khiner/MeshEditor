@@ -14,13 +14,10 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include <plutovg-stb-image.h>
 
+#include <basisu_transcoder.h>
 #include <webp/decode.h>
 
 namespace {
-bool IsWebp(std::span<const std::byte> bytes) {
-    return bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 && std::memcmp(bytes.data() + 8, "WEBP", 4) == 0;
-}
-
 std::expected<DecodedImage, std::string> DecodeWebpRgba8(std::span<const std::byte> encoded, std::string_view image_name) {
     int width{0}, height{0};
     uint8_t *pixels = WebPDecodeRGBA(reinterpret_cast<const uint8_t *>(encoded.data()), encoded.size(), &width, &height);
@@ -29,6 +26,19 @@ std::expected<DecodedImage, std::string> DecodeWebpRgba8(std::span<const std::by
     DecodedImage decoded{.Pixels = std::vector<std::byte>(size_t(width) * size_t(height) * 4u), .Width = uint32_t(width), .Height = uint32_t(height)};
     std::memcpy(decoded.Pixels.data(), pixels, decoded.Pixels.size());
     WebPFree(pixels);
+    return decoded;
+}
+
+// The first level of a KTX2 image, transcoded to RGBA.
+std::expected<DecodedImage, std::string> DecodeKtx2Rgba8(std::span<const std::byte> encoded, std::string_view image_name) {
+    // The transcoder's global tables initialize once, before any thread transcodes.
+    [[maybe_unused]] static const bool transcoder_ready = (basist::basisu_transcoder_init(), true);
+    basist::ktx2_transcoder transcoder;
+    if (!transcoder.init(encoded.data(), uint32_t(encoded.size())) || !transcoder.start_transcoding()) return std::unexpected{std::format("Failed to parse KTX2 image '{}'.", image_name)};
+    DecodedImage decoded{.Pixels = std::vector<std::byte>(size_t(transcoder.get_width()) * transcoder.get_height() * 4u), .Width = transcoder.get_width(), .Height = transcoder.get_height()};
+    if (!transcoder.transcode_image_level(0, 0, 0, decoded.Pixels.data(), decoded.Width * decoded.Height, basist::transcoder_texture_format::cTFRGBA32)) {
+        return std::unexpected{std::format("Failed to transcode KTX2 image '{}'.", image_name)};
+    }
     return decoded;
 }
 
@@ -42,12 +52,6 @@ std::expected<void, std::string> ValidateDimensions(int width, int height, std::
         return std::unexpected{std::format("Image '{}' decoded to invalid dimensions {}x{}.", image_name, width, height)};
     }
     return {};
-}
-
-// OpenEXR and AVIF decode through ImageIO.
-bool DecodesThroughImageIO(std::span<const std::byte> encoded) {
-    const auto mime = SniffMimeType(encoded);
-    return mime == MimeType::EXR || mime == MimeType::AVIF;
 }
 
 struct CFReleaser {
@@ -200,8 +204,11 @@ std::expected<ImageHeader, std::string> ReadImageFileHeader(const std::filesyste
 
 std::expected<DecodedImage, std::string> DecodeImageRgba8(std::span<const std::byte> encoded, std::string_view image_name) {
     if (encoded.empty()) return std::unexpected{std::format("Image '{}' has no encoded bytes.", image_name)};
-    if (IsWebp(encoded)) return DecodeWebpRgba8(encoded, image_name);
-    if (DecodesThroughImageIO(encoded)) return DecodeImageIO<DecodedImage, std::byte>(encoded, image_name);
+    const auto mime = SniffMimeType(encoded);
+    if (mime == MimeType::WEBP) return DecodeWebpRgba8(encoded, image_name);
+    if (mime == MimeType::KTX2) return DecodeKtx2Rgba8(encoded, image_name);
+    // OpenEXR and AVIF decode through ImageIO.
+    if (mime == MimeType::EXR || mime == MimeType::AVIF) return DecodeImageIO<DecodedImage, std::byte>(encoded, image_name);
     return DecodeImage<DecodedImage, std::byte>(image_name, [&](int *w, int *h, int *c) -> void * {
         return stbi_load_from_memory(reinterpret_cast<const stbi_uc *>(encoded.data()), encoded.size(), w, h, c, 4);
     });
@@ -245,7 +252,7 @@ std::optional<DecodedImageF16> DecodeExrLevelRgba16f(std::span<const std::byte> 
 
 std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(std::span<const std::byte> encoded, std::string_view image_name) {
     if (encoded.empty()) return std::unexpected{std::format("Image '{}' has no encoded bytes.", image_name)};
-    if (DecodesThroughImageIO(encoded)) return DecodeImageIO<DecodedImageF32, float>(encoded, image_name);
+    if (const auto mime = SniffMimeType(encoded); mime == MimeType::EXR || mime == MimeType::AVIF) return DecodeImageIO<DecodedImageF32, float>(encoded, image_name);
     return DecodeImage<DecodedImageF32, float>(image_name, [&](int *w, int *h, int *c) -> void * {
         return stbi_loadf_from_memory(reinterpret_cast<const stbi_uc *>(encoded.data()), encoded.size(), w, h, c, 4);
     });

@@ -1,0 +1,1390 @@
+#include "usd/Scene.h"
+#include "usd/Conversion.h"
+#include "usd/Geom.h"
+
+#include "Parallel.h"
+#include "TransformMath.h"
+#include "materialx/Library.h"
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <map>
+#include <numbers>
+#include <ranges>
+#include <unordered_map>
+
+namespace usd {
+namespace {
+template<typename T> T Read(Prim prim, std::string_view name, T fallback, Time time = {}) { return Get<T>(prim, name, time).value_or(fallback); }
+// A double attribute, or a float one of the same name.
+double ReadNumber(Prim prim, std::string_view name, double fallback, Time time = {}) {
+    const auto attribute = AttributeOf(prim, name);
+    if (!attribute) return fallback;
+    if (const auto value = Get<double>(*attribute, time)) return *value;
+    if (const auto value = Get<float>(*attribute, time)) return *value;
+    return fallback;
+}
+
+// The values of a primvar: an array of one numeric storage, or the components of a single value.
+using ArrayValues = std::variant<Array<float>, Array<Float2>, Array<Float3>, Array<Float4>, Array<double>, Array<Double2>, Array<Double3>, Array<Double4>, Array<Half>, Array<Half2>, Array<Half3>, Array<Half4>, Array<int32_t>, Array<bool>, Array<uint8_t>, Array<uint32_t>>;
+struct FetchedValues {
+    std::optional<ArrayValues> Elements;
+    std::vector<float> Single; // The components of a value that is no array
+    uint32_t Components{1};
+    AttributeType Type{AttributeType::Float}; // Float, Int or Bool
+
+    size_t Count() const {
+        return Elements ? std::visit([](const auto &a) { return a.Elements.size(); }, *Elements) : 1u;
+    }
+    // Component c of element i, as stored.
+    double At(size_t i, uint32_t c) const {
+        if (!Elements) return Single[c];
+        return std::visit(
+            [&](const auto &a) -> double {
+                using E = std::remove_cvref_t<decltype(a.Elements[0])>;
+                if constexpr (std::is_arithmetic_v<E> || std::is_same_v<E, Half>) return double(a.Elements[i]);
+                else return double(a.Elements[i][c]);
+            },
+            *Elements
+        );
+    }
+};
+template<typename T> constexpr uint32_t ComponentsOf = 1;
+template<typename T, size_t N> constexpr uint32_t ComponentsOf<std::array<T, N>> = N;
+
+std::optional<FetchedValues> Fetch(Attribute attribute, Time time = {}) {
+    const auto type = TypeOf(attribute);
+    std::optional<FetchedValues> fetched;
+    const auto take = [&]<typename T>() {
+        FetchedValues values{.Components = ComponentsOf<T>, .Type = std::is_same_v<T, bool> ? AttributeType::Bool : std::is_integral_v<T> ? AttributeType::Int :
+                                                                                                                                            AttributeType::Float};
+        if (type.IsArray) {
+            auto array = GetArray<T>(attribute, time);
+            if (!array) return;
+            values.Elements.emplace(std::move(*array));
+        } else {
+            const auto value = Get<T>(attribute, time);
+            if (!value) return;
+            if constexpr (ComponentsOf<T> == 1) values.Single = {float(*value)};
+            else
+                for (const auto component : *value) values.Single.push_back(float(component));
+        }
+        fetched = std::move(values);
+    };
+    [&]<typename... T>(std::type_identity<std::variant<Array<T>...>>) { ((type.Type == StorageOf<T> ? take.template operator()<T>() : void()), ...); }(std::type_identity<ArrayValues>{});
+    return fetched;
+}
+
+enum class Interpolation : uint8_t {
+    Constant,
+    Uniform,
+    Vertex,
+    FaceVarying,
+};
+Interpolation InterpolationOf(std::string_view token) {
+    if (token == "uniform") return Interpolation::Uniform;
+    if (token == "vertex" || token == "varying") return Interpolation::Vertex;
+    if (token == "faceVarying") return Interpolation::FaceVarying;
+    return Interpolation::Constant;
+}
+
+struct FetchedPrimvar {
+    std::string Name;
+    bool TexcoordRole{false}; // Typed as texture coordinates
+    Interpolation Interpolation;
+    uint32_t ElementSize;
+    FetchedValues Values;
+    std::optional<Array<int32_t>> Indices;
+};
+
+// A gprim's arrays, fetched on the stage's thread for conversion on a worker.
+struct MeshJob {
+    uint32_t Mesh;
+    Array<Float3> Points;
+    std::optional<Array<int32_t>> Counts, Indices;
+    bool LeftHanded{false}, Periodic{false};
+    std::optional<FetchedPrimvar> Normals;
+    std::vector<FetchedPrimvar> Primvars;
+    std::optional<Array<int32_t>> CreaseIndices, CreaseLengths, CornerIndices, Holes;
+    std::optional<Array<float>> CreaseSharpness, CornerSharpness;
+    std::optional<Array<int32_t>> FlatFaces, SharpEdges; // MeshEditor's held shading: flat face indices and the corners whose edges from their previous corners are sharp
+    std::optional<Array<Float2>> NormalOffsets; // MeshEditor's held custom normal of each corner
+    bool AuthoredNormals{true}; // MeshEditor's held flag of whether the record's normals are authored
+    std::vector<Token> EdgePrimvars; // MeshEditor's face-varying primvars that hold at each corner the value of the edge to it from the previous corner
+    std::optional<Array<int32_t>> LooseEdges; // MeshEditor's point pairs of the edges that bound no face
+    std::vector<std::pair<std::string, FetchedValues>> LooseEdgeValues; // MeshEditor's values of each edge primvar at the loose edges
+    std::vector<std::pair<uint32_t, Array<int32_t>>> SubsetFaces; // Slot of each subset's faces
+    bool DisplayVertexColors{false}; // Non-constant displayColor or displayOpacity of an unbound gprim, or of one whose materials multiply by it, become Colors0
+};
+
+// The shape types, with Cylinder_1 and Capsule_1 after the types of the ShapeType order.
+constexpr std::array ShapeTypes{"Cube", "Sphere", "Cylinder", "Cone", "Capsule", "Plane", "Cylinder_1", "Capsule_1"};
+constexpr std::array LightTypes{"DistantLight", "SphereLight", "RectLight", "DiskLight", "CylinderLight"};
+
+struct Reader {
+    const Stage &S;
+    Conversion C;
+    Scene Out;
+    std::vector<MeshJob> Jobs;
+    std::map<std::string, uint32_t, std::less<>> MeshByPrim; // The mesh each gprim read draws, by its stage path
+    std::map<std::string, std::pair<uint32_t, uint32_t>, std::less<>> Gprims; // The mesh and node of each gprim read, by its read path
+    std::map<std::string, uint32_t, std::less<>> PrototypeByPath;
+    std::map<std::string, uint32_t, std::less<>> ProblemCounts;
+    std::vector<Prim> Chain;
+    std::unordered_map<int32_t, std::vector<std::string>> Names; // By prim index
+    StageTime Timing;
+    bool Sampling{false}; // Reads at sample times repeat the problems of the default-time read
+    // Skinning happens below a SkelRoot, so an instance at or below one, or whose prototype holds one, reads as its prototype's prims at the instance's paths.
+    std::vector<SkeletonBinding> Bindings;
+    uint32_t SkelRootDepth{0};
+    std::vector<std::pair<std::string, std::string>> Proxies; // Prototype path and the instance path it reads at, innermost last
+    std::map<std::string, bool, std::less<>> HoldsSkelRoot; // By prototype path
+    std::vector<PhysicsPrim> PhysicsPrims;
+    std::vector<SoundPrim> SoundPrims;
+    std::vector<VariantPrim> VariantPrims;
+    std::vector<std::array<std::string, 3>> SkeletalPrims; // The type, path and read path of each SkelAnimation and BlendShape prim
+    std::map<std::string, bool, std::less<>> ColorMultiplied; // By material path, whether its surface's color multiplies by the displayColor primvar
+    std::vector<std::pair<std::string, uint32_t>> LightPrims; // The path of each light prim and its node
+    std::string DomePath;
+
+    void Problem(std::string text) {
+        if (!Sampling) ++ProblemCounts[std::move(text)];
+    }
+
+    // The draw mode a model prim draws in place of its prims, which is the nearest authored model:drawMode at or above it.
+    // A model below groups applies a draw mode other than default where it authors model:applyDrawMode as true, or where it leaves it unauthored and is a component.
+    std::optional<std::string> AppliedDrawMode(Prim prim) const {
+        const auto groups = [](Prim p) {
+            const auto kind = MetadataToken(p, "kind");
+            return kind == "group" || kind == "assembly";
+        };
+        const auto kind = MetadataToken(prim, "kind").value_or("");
+        if (!(kind == "component" || kind == "model" || groups(prim)) || !std::ranges::all_of(Chain, groups)) return {};
+        auto mode = AuthoredToken(prim, "model:drawMode");
+        for (auto it = Chain.rbegin(); it != Chain.rend() && (!mode || *mode == "inherited"); ++it) mode = AuthoredToken(*it, "model:drawMode");
+        if (!mode || *mode == "inherited" || *mode == "default") return {};
+        const auto apply = AttributeOf(prim, "model:applyDrawMode");
+        const bool applies = apply && IsAuthored(*apply) ? Get<bool>(*apply).value_or(false) : kind == "component";
+        return applies ? mode : std::nullopt;
+    }
+
+    // The path of a prim, or of its proxy below an instance read as its prototype's prims.
+    std::string ProxyPath(std::string path) const {
+        for (const auto &[prototype, instance] : std::views::reverse(Proxies)) {
+            if (path == prototype || path.starts_with(prototype + "/")) path = instance + path.substr(prototype.size());
+        }
+        return path;
+    }
+    bool ReadsAsPrims(Prim prototype) {
+        if (SkelRootDepth > 0) return true;
+        auto [it, inserted] = HoldsSkelRoot.try_emplace(Path(prototype));
+        if (inserted) it->second = std::ranges::any_of(Descendants(prototype), [](Prim p) { return IsSchema(p, "SkelRoot"); });
+        return it->second;
+    }
+
+    // The transform of operations that are a translate, an orient and a scale, each at most once and in that order, from their values.
+    // An orient composes as the turn by its real part's angle about its imaginary part's axis, as OpenUSD composes it.
+    // A unit orient whose components give that turn reads as its components.
+    std::optional<Transform> OpTransform(Prim prim, Time time) const {
+        constexpr std::array<std::string_view, 3> Form{"xformOp:translate", "xformOp:orient", "xformOp:scale"};
+        const auto order = GetArray<Token>(prim, "xformOpOrder");
+        if (!order) return {};
+        const auto vector = [&](Attribute attribute) -> std::optional<Double3> {
+            if (const auto d = Get<Double3>(attribute, time)) return d;
+            if (const auto f = Get<Float3>(attribute, time)) return Double3{(*f)[0], (*f)[1], (*f)[2]};
+            return {};
+        };
+        const auto rotation = [&](Attribute attribute) -> std::optional<Quatd> {
+            if (const auto d = Get<Quatd>(attribute, time)) return d;
+            if (const auto f = Get<Quatf>(attribute, time)) return Quatd{{f->Imaginary[0], f->Imaginary[1], f->Imaginary[2]}, f->Real};
+            return {};
+        };
+        Transform t{};
+        size_t next = 0;
+        for (const auto &op : *order) {
+            while (next < Form.size() && Form[next] != op.Text) ++next;
+            const auto attribute = next < Form.size() ? AttributeOf(prim, op.Text) : std::nullopt;
+            if (!attribute) return {};
+            if (next == 0) {
+                const auto p = vector(*attribute);
+                if (!p) return {};
+                const auto r = C.Rotate(*p);
+                t.P = vec3{float(r[0] * C.Scale), float(r[1] * C.Scale), float(r[2] * C.Scale)};
+            } else if (next == 1) {
+                auto q = rotation(*attribute);
+                if (!q) return {};
+                const auto &[x, y, z] = q->Imaginary;
+                const double imaginary = x * x + y * y + z * z, w = std::clamp(q->Real, -1.0, 1.0);
+                if (!ComposesAsComponents(*q)) {
+                    const double s = imaginary > 0 ? std::sqrt((1 - w * w) / imaginary) : 0.0;
+                    q = Quatd{{x * s, y * s, z * s}, imaginary > 0 ? w : std::copysign(1.0, w)};
+                }
+                const auto axis = C.Rotate(q->Imaginary);
+                t.R = quat{float(q->Real), float(axis[0]), float(axis[1]), float(axis[2])};
+            } else {
+                const auto s = vector(*attribute);
+                if (!s) return {};
+                t.S = C.ScaleFactors(Float3{float((*s)[0]), float((*s)[1]), float((*s)[2])});
+            }
+            ++next;
+        }
+        return t;
+    }
+
+    // A pending prim of the walk, whose node is created when a descendant needs it.
+    struct Pending {
+        Prim P;
+        Matrix4 Local, World; // World is in the space of the prototype or the stage
+        std::optional<Transform> Ops; // The local transform read from its operations' values
+        uint32_t Node{NoIndex};
+        bool Invisible;
+        bool Excluded{false}; // Of a purpose the load leaves out, loaded hidden as a collider
+    };
+    std::vector<Pending> Stack;
+    uint32_t CurrentPrototype{NoIndex};
+
+    void AddNode(Pending &pending, uint32_t parent) {
+        pending.Node = uint32_t(Out.Nodes.size());
+        Out.Nodes.push_back({.Path = ProxyPath(Path(pending.P)), .Name = DisplayName(pending.P), .Parent = parent, .Prototype = CurrentPrototype, .Transform = ToMat4(C.Transform(pending.Local)), .Ops = pending.Ops, .Invisible = pending.Invisible});
+    }
+    // The node of the stack's top, creating the nodes of its pending ancestors.
+    uint32_t Ensure(size_t depth) {
+        uint32_t parent = NoIndex;
+        for (size_t i = 0; i < depth; ++i) {
+            if (Stack[i].Node == NoIndex) AddNode(Stack[i], parent);
+            parent = Stack[i].Node;
+        }
+        return parent;
+    }
+
+    // The property names of each prim of the chain, each prim's read once per load.
+    std::vector<const std::vector<std::string> *> NamesOf(std::span<const Prim> chain) {
+        std::vector<const std::vector<std::string> *> names;
+        for (const auto prim : chain) {
+            auto [it, inserted] = Names.try_emplace(prim.Index);
+            if (inserted) it->second = PropertyNames(prim);
+            names.push_back(&it->second);
+        }
+        return names;
+    }
+
+    MaterialSlot SlotOf(std::span<const Prim> chain, bool double_sided) {
+        const auto bound = BoundMaterial(chain, MaterialPurpose::Full, NamesOf(chain));
+        return {.Material = bound ? Path(*bound) : std::string{}, .DoubleSided = double_sided};
+    }
+
+    std::optional<FetchedPrimvar> FetchPrimvar(const Primvar &primvar, Time time = {}) {
+        auto values = Fetch(primvar.Value, time);
+        if (!values) return {};
+        FetchedPrimvar fetched{.Name = primvar.Name, .TexcoordRole = TypeName(primvar.Value).starts_with("texCoord"), .Interpolation = InterpolationOf(primvar.Interpolation), .ElementSize = std::max(primvar.ElementSize, 1u), .Values = std::move(*values)};
+        if (primvar.Indices && IsAuthored(*primvar.Indices)) fetched.Indices = GetArray<int32_t>(*primvar.Indices, time);
+        return fetched;
+    }
+
+    // Whether the material's surface color is a product of another color and the displayColor primvar of default one.
+    bool MultipliesDisplayColor(const std::string &material) {
+        if (const auto found = ColorMultiplied.find(material); found != ColorMultiplied.end()) return found->second;
+        const auto prim = PrimAt(S, material);
+        const auto surface = prim ? SurfaceOf(*prim) : std::nullopt;
+        bool multiplies = false;
+        if (surface) {
+            const auto source = SourceOf(surface->Owner, TokenOf(surface->Owner, "info:id") == "ND_surface_unlit" ? "inputs:emission_color" : "inputs:base_color");
+            const auto *product = std::get_if<ShaderOutput>(&source);
+            const auto factor = product ? SourceOf(product->Owner, "inputs:in2") : InputSource{};
+            const auto *reader = std::get_if<ShaderOutput>(&factor);
+            const auto geomprop = reader ? AttributeOf(reader->Owner, "inputs:geomprop") : std::nullopt;
+            const auto fallback = reader ? AttributeOf(reader->Owner, "inputs:default") : std::nullopt;
+            const auto unit = fallback ? Get<Float3>(*fallback) : std::nullopt;
+            multiplies = product && TokenOf(product->Owner, "info:id") == "ND_multiply_color3" && reader && TokenOf(reader->Owner, "info:id") == "ND_geompropvalue_color3" && geomprop && Get<std::string>(*geomprop) == "displayColor" && unit && *unit == Float3{1, 1, 1};
+        }
+        return ColorMultiplied.emplace(material, multiplies).first->second;
+    }
+
+    void ReadGprimColors(MeshJob &job, std::span<const Primvar> primvars, std::vector<MaterialSlot> &slots, Time time = {}) {
+        const auto find = [&](std::string_view name) { return std::ranges::find(primvars, name, &Primvar::Name); };
+        const auto color = find("displayColor"), opacity = find("displayOpacity");
+        const bool unbound = std::ranges::all_of(slots, [](const MaterialSlot &slot) { return slot.Material.empty(); });
+        std::optional<FetchedPrimvar> fetched_color = color != primvars.end() ? FetchPrimvar(*color, time) : std::nullopt, fetched_opacity = opacity != primvars.end() ? FetchPrimvar(*opacity, time) : std::nullopt;
+        const auto single = [](const std::optional<FetchedPrimvar> &p) { return p && p->Interpolation == Interpolation::Constant && p->Values.Count() >= 1u; };
+        // A mesh's color set multiplies into every material, so the display color of a gprim whose bound materials multiply by it is its color set.
+        const bool multiplied = !unbound && (fetched_color || fetched_opacity) && std::ranges::all_of(slots, [&](const MaterialSlot &slot) { return MultipliesDisplayColor(slot.Material); });
+        if (multiplied || (unbound && ((fetched_color && !single(fetched_color)) || (fetched_opacity && !single(fetched_opacity))))) {
+            job.DisplayVertexColors = true;
+            for (auto &slot : slots) slot.DisplayColor = {1, 1, 1, 1};
+        } else if (unbound) {
+            for (auto &slot : slots) {
+                if (single(fetched_color) && fetched_color->Values.Components >= 3u) slot.DisplayColor = {float(fetched_color->Values.At(0, 0)), float(fetched_color->Values.At(0, 1)), float(fetched_color->Values.At(0, 2)), slot.DisplayColor.w};
+                if (single(fetched_opacity)) slot.DisplayColor.w = float(fetched_opacity->Values.At(0, 0));
+            }
+            return;
+        }
+        if (fetched_color) job.Primvars.push_back(std::move(*fetched_color));
+        if (fetched_opacity) job.Primvars.push_back(std::move(*fetched_opacity));
+    }
+
+    // Whether the gprim draws a mesh.
+    bool ReadMesh(Prim prim, SceneNode &node, MeshKind kind) {
+        const auto path = ProxyPath(Path(prim));
+        const auto node_index = uint32_t(&node - Out.Nodes.data());
+        // A gprim that MeshEditor's relationship binds to a gprim read before it draws that gprim's mesh.
+        if (const auto shared = RelationshipOf(prim, "mesheditor:mesh")) {
+            if (const auto targets = Targets(*shared); targets.size() == 1u) {
+                if (const auto found = MeshByPrim.find(targets.front()); found != MeshByPrim.end()) {
+                    node.Content = found->second;
+                    Gprims.insert_or_assign(path, std::pair{found->second, node_index});
+                    return true;
+                }
+            }
+        }
+        // A mesh whose points are time-sampled reads its points, topology and primvars at the first sample, so that their counts agree.
+        const auto points_attribute = AttributeOf(prim, "points");
+        const auto point_times = points_attribute ? TimeSamples(*points_attribute) : std::vector<double>{};
+        const Time time = point_times.empty() ? Time{} : Time{point_times.front()};
+        auto points = GetArray<Float3>(prim, "points", time);
+        if (!points || points->Elements.empty()) {
+            Problem(std::format("{} prims without points are left out", TypeName(prim)));
+            return false;
+        }
+        const auto mesh_index = uint32_t(Out.Meshes.size());
+        auto &mesh = Out.Meshes.emplace_back();
+        mesh.Path = path;
+        mesh.Kind = kind;
+        MeshJob job{.Mesh = mesh_index, .Points = std::move(*points)};
+        job.LeftHanded = AuthoredToken(prim, "orientation") == "leftHanded";
+        const bool double_sided = Read<bool>(prim, "doubleSided", false);
+        mesh.Slots.push_back(SlotOf(Chain, double_sided));
+        mesh.SlotPrims.push_back(path);
+        const auto primvars = PrimvarsOf(Chain, NamesOf(Chain));
+        // The primvar normals take precedence over the attribute.
+        const auto read_normals = [&] {
+            if (const auto found = std::ranges::find(primvars, std::string_view{"normals"}, &Primvar::Name); found != primvars.end()) {
+                job.Normals = FetchPrimvar(*found, time);
+            } else if (const auto normals = AttributeOf(prim, "normals"); normals && IsAuthored(*normals)) {
+                if (auto values = Fetch(*normals, time)) {
+                    job.Normals = FetchedPrimvar{.Name = "normals", .Interpolation = InterpolationOf(MetadataToken(*normals, "interpolation").value_or("vertex")), .ElementSize = 1u, .Values = std::move(*values)};
+                }
+            }
+        };
+        if (kind == MeshKind::Polygons) {
+            job.Counts = GetArray<int32_t>(prim, "faceVertexCounts", time);
+            job.Indices = GetArray<int32_t>(prim, "faceVertexIndices", time);
+            // A left-handed mesh's faces run the other way, which changes the edge before each corner, so its edge primvars read as face-varying ones.
+            if (const auto edge_primvars = AttributeOf(prim, "mesheditor:edgePrimvars"); edge_primvars && !job.LeftHanded) job.EdgePrimvars = GetArray<Token>(*edge_primvars).value_or(std::vector<Token>{});
+            job.LooseEdges = GetArray<int32_t>(prim, "mesheditor:looseEdges", time);
+            for (const auto &primvar : job.EdgePrimvars) {
+                const auto values = AttributeOf(prim, std::format("mesheditor:looseEdges:{}", primvar.Text));
+                if (auto fetched = values ? Fetch(*values, time) : std::nullopt) job.LooseEdgeValues.emplace_back(primvar.Text, std::move(*fetched));
+            }
+            // The index of the attribute's token in the tokens, or of the fallback for an unauthored or unknown token.
+            const auto token_index = [&](std::span<const std::string_view> tokens, std::string_view name, uint32_t fallback) {
+                const auto found = std::ranges::find(tokens, TokenOf(prim, name, tokens[fallback]));
+                return found == tokens.end() ? fallback : uint32_t(found - tokens.begin());
+            };
+            const auto scheme = TokenOf(prim, "subdivisionScheme", SubdivisionSchemeTokens[0]);
+            if (const auto found = std::ranges::find(SubdivisionSchemeTokens, scheme); found != SubdivisionSchemeTokens.end()) {
+                mesh.Subdivision = Subdivision{.Rules = {
+                                                   .Scheme = SubdivisionScheme(found - SubdivisionSchemeTokens.begin()),
+                                                   .Boundary = BoundaryInterpolation(token_index(BoundaryTokens, "interpolateBoundary", 2)),
+                                                   .FaceVarying = FaceVaryingInterpolation(token_index(FaceVaryingTokens, "faceVaryingLinearInterpolation", 2)),
+                                                   .Triangles = TriangleSubdivision(token_index(TriangleSubdivisionTokens, "triangleSubdivisionRule", 0)),
+                                               },
+                                               // MeshEditor's attribute holds the levels of the mesh's Subdivision Surface.
+                                               .Levels = uint32_t(std::max(Read<int32_t>(prim, "mesheditor:subdivisionLevels", 0, time), 0))};
+                job.CreaseIndices = GetArray<int32_t>(prim, "creaseIndices", time);
+                job.CreaseLengths = GetArray<int32_t>(prim, "creaseLengths", time);
+                job.CreaseSharpness = GetArray<float>(prim, "creaseSharpnesses", time);
+                job.CornerIndices = GetArray<int32_t>(prim, "cornerIndices", time);
+                job.CornerSharpness = GetArray<float>(prim, "cornerSharpnesses", time);
+                job.Holes = GetArray<int32_t>(prim, "holeIndices", time);
+            } else {
+                if (scheme == "loop") Problem("Meshes of the loop subdivision scheme import as their polygons");
+                // MeshEditor's attributes hold the shading of a right-handed mesh as its record holds it, in place of the normals it derives from.
+                // UsdGeomMesh ignores the normals of a subdivision surface.
+                if (!job.LeftHanded) job.FlatFaces = GetArray<int32_t>(prim, "mesheditor:flatFaces", time);
+                if (job.FlatFaces) {
+                    job.SharpEdges = GetArray<int32_t>(prim, "mesheditor:sharpEdges", time);
+                    job.NormalOffsets = GetArray<Float2>(prim, "mesheditor:normalOffsets", time);
+                    job.AuthoredNormals = Read<bool>(prim, "mesheditor:authoredNormals", true);
+                } else {
+                    read_normals();
+                    mesh.Faceted = !job.Normals;
+                }
+            }
+            // Each materialBind subset's faces take a slot of their own, so the faces keep the stage's order and each subset its own binding.
+            for (const auto child : Children(prim)) {
+                if (!IsSchema(child, "GeomSubset") || !IsActive(child)) continue;
+                // A subset's node is its gprim's.
+                if (auto kept = Keep(child, *NamesOf(std::span{&child, 1u}).front()); HoldsData(kept)) node.Kept.Prims.emplace(Path(child), std::move(kept));
+                if (TokenOf(child, "elementType", "face") != "face" || TokenOf(child, "familyName") != "materialBind") continue;
+                auto faces = GetArray<int32_t>(child, "indices", time);
+                if (!faces) continue;
+                Chain.push_back(child);
+                // MeshEditor's attribute holds the sidedness of a subset whose material's differs from its gprim's.
+                mesh.Slots.push_back(SlotOf(Chain, Read<bool>(child, "mesheditor:doubleSided", double_sided)));
+                Chain.pop_back();
+                mesh.SlotPrims.push_back(Path(child));
+                job.SubsetFaces.emplace_back(uint32_t(mesh.Slots.size() - 1u), std::move(*faces));
+            }
+        } else {
+            read_normals();
+            job.Counts = GetArray<int32_t>(prim, "curveVertexCounts", time);
+            if (kind == MeshKind::Lines) {
+                job.Periodic = TokenOf(prim, "wrap", "nonperiodic") == "periodic";
+                if (!job.Counts) {
+                    Out.Meshes.pop_back();
+                    Problem("BasisCurves without curveVertexCounts are left out");
+                    return false;
+                }
+            }
+        }
+        ReadGprimColors(job, primvars, mesh.Slots, time);
+        for (const auto &primvar : primvars) {
+            if (primvar.Name == "normals" || primvar.Name == "displayColor" || primvar.Name == "displayOpacity") continue;
+            // Skinning primvars are read with the skeleton bindings.
+            if (primvar.Name.starts_with("skel:")) continue;
+            if (auto fetched = FetchPrimvar(primvar, time)) job.Primvars.push_back(std::move(*fetched));
+            else if (const auto storage = TypeOf(primvar.Value).Type; storage != UsdStorageString && storage != UsdStorageToken) Problem(std::format("Primvars of type {} are left out", TypeName(primvar.Value)));
+        }
+        node.Content = mesh_index;
+        Jobs.push_back(std::move(job));
+        MeshByPrim.insert_or_assign(Path(prim), mesh_index);
+        Gprims.insert_or_assign(path, std::pair{mesh_index, node_index});
+        return true;
+    }
+
+    Shape ReadShape(Prim prim, std::string_view type) {
+        const double s = C.Scale;
+        const bool two_radii = type == "Cylinder_1" || type == "Capsule_1";
+        Shape shape{.Type = type == "Cylinder_1" ? ShapeType::Cylinder : type == "Capsule_1" ? ShapeType::Capsule :
+                                                                                               ShapeType(std::ranges::find(ShapeTypes, type) - ShapeTypes.begin())};
+        const auto axis = TokenOf(prim, "axis", "Z");
+        // The rotation of the generator's Y axis onto the prim's axis, with a plane's width and length along the axes its schema gives.
+        std::array<Float3, 3> columns{Float3{1, 0, 0}, Float3{0, 1, 0}, Float3{0, 0, 1}};
+        if (axis == "Z") columns = {Float3{1, 0, 0}, Float3{0, 0, 1}, Float3{0, -1, 0}};
+        else if (axis == "X") columns = {Float3{0, 0, 1}, Float3{1, 0, 0}, Float3{0, 1, 0}};
+        if (shape.Type == ShapeType::Cube || shape.Type == ShapeType::Sphere) columns = {Float3{1, 0, 0}, Float3{0, 1, 0}, Float3{0, 0, 1}};
+        for (uint32_t c = 0; c < 3; ++c) {
+            const auto d = C.Direction(columns[c]);
+            shape.Orientation[c] = vec3{d.x, d.y, d.z};
+        }
+        switch (shape.Type) {
+            case ShapeType::Cube: shape.Size = float(ReadNumber(prim, "size", 2) * s); break;
+            case ShapeType::Sphere: shape.Radius = float(ReadNumber(prim, "radius", 1) * s); break;
+            case ShapeType::Cylinder:
+            case ShapeType::Cone:
+                shape.Radius = float(ReadNumber(prim, two_radii ? "radiusBottom" : "radius", 1) * s);
+                shape.Height = float(ReadNumber(prim, "height", 2) * s);
+                if (two_radii) shape.TopRadius = float(ReadNumber(prim, "radiusTop", 1) * s);
+                break;
+            case ShapeType::Capsule:
+                shape.Radius = float(ReadNumber(prim, two_radii ? "radiusBottom" : "radius", 0.5) * s);
+                shape.Height = float(ReadNumber(prim, "height", 1) * s);
+                if (two_radii) shape.TopRadius = float(ReadNumber(prim, "radiusTop", 0.5) * s);
+                if (shape.TopRadius && *shape.TopRadius != shape.Radius) Problem("Capsules of two radii draw with their bottom radius");
+                break;
+            case ShapeType::Plane:
+                shape.Width = float(ReadNumber(prim, "width", 2) * s);
+                shape.Length = float(ReadNumber(prim, "length", 2) * s);
+                break;
+        }
+        shape.Slot = SlotOf(Chain, Read<bool>(prim, "doubleSided", shape.Type == ShapeType::Plane));
+        std::vector<MaterialSlot> slots{shape.Slot};
+        MeshJob ignored{.Points = Array<Float3>{UsdArrayView{}}};
+        ReadGprimColors(ignored, PrimvarsOf(Chain, NamesOf(Chain)), slots);
+        if (ignored.DisplayVertexColors) Problem("Shapes take the first value of a displayColor that varies");
+        shape.Slot = slots.front();
+        return shape;
+    }
+
+    CameraLens ReadCamera(Prim prim, Time time = {}) {
+        const auto focal = ReadNumber(prim, "focalLength", CameraFocalLength, time), horizontal = ReadNumber(prim, "horizontalAperture", CameraHorizontalAperture, time), vertical = ReadNumber(prim, "verticalAperture", CameraVerticalAperture, time);
+        const auto clipping = Read<Float2>(prim, "clippingRange", Float2{1, float(CameraFarClip)}, time);
+        // MeshEditor's attributes hold an infinite far clipping distance and the zero aspect ratio of a camera that takes the viewport's.
+        const float near = float(clipping[0] * C.Scale), far = float(Read<float>(prim, "mesheditor:farClip", clipping[1], time) * C.Scale);
+        if (TokenOf(prim, "projection", "perspective") == "orthographic") return Orthographic{.Mag = {float(horizontal / OrthographicAperturePerUnit * C.Scale), float(vertical / OrthographicAperturePerUnit * C.Scale)}, .FarClip = far, .NearClip = near};
+        return Perspective{.FieldOfViewRad = float(2 * std::atan(vertical / (2 * focal))), .FarClip = far, .NearClip = near, .AspectRatio = Read<float>(prim, "mesheditor:aspectRatio", float(horizontal / vertical), time)};
+    }
+
+    // The color of the light in linear Rec. 709, converted from the color space the stage gives it, and tinted by its color temperature when that is enabled.
+    vec3 LightColor(Prim prim, Time time = {}) {
+        auto color = Read<Float3>(prim, "inputs:color", Float3{1, 1, 1}, time);
+        if (const auto attribute = AttributeOf(prim, "inputs:color")) {
+            const auto space = ColorSpaceOf(prim, *attribute);
+            if (const auto converted = mx::ToLinearRec709(mx::SpaceName(space), {color[0], color[1], color[2]})) color = {(*converted)[0], (*converted)[1], (*converted)[2]};
+            else Problem(std::format("Light colors in color space '{}' read as linear Rec. 709", space));
+        }
+        vec3 result{color[0], color[1], color[2]};
+        if (Read<bool>(prim, "inputs:enableColorTemperature", false, time)) result = result * BlackbodyColor(Read<float>(prim, "inputs:colorTemperature", 6500, time));
+        return result;
+    }
+    // Linear Rec.709 color of a black body at the temperature, with a luminance of one.
+    static vec3 BlackbodyColor(float kelvin) {
+        // The CIE 1931 color matching functions by the multi-lobe fit of Wyman, Sloan and Shirley, over Planck's law.
+        const auto g = [](double x, double mu, double s1, double s2) { const double t = (x - mu) / (x < mu ? s1 : s2); return std::exp(-0.5 * t * t); };
+        double X = 0, Y = 0, Z = 0;
+        for (double nm = 380; nm <= 780; nm += 5) {
+            const double l = nm * 1e-9, planck = 1.0 / (std::pow(l, 5) * (std::exp(0.0143877735 / (l * double(std::max(kelvin, 100.f)))) - 1));
+            X += planck * (1.056 * g(nm, 599.8, 37.9, 31.0) + 0.362 * g(nm, 442.0, 16.0, 26.7) - 0.065 * g(nm, 501.1, 20.4, 26.2));
+            Y += planck * (0.821 * g(nm, 568.8, 46.9, 40.5) + 0.286 * g(nm, 530.9, 16.3, 31.1));
+            Z += planck * (1.217 * g(nm, 437.0, 11.8, 36.0) + 0.681 * g(nm, 459.0, 26.0, 13.8));
+        }
+        const double r = 3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z, gr = -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z, b = 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z;
+        return vec3{float(std::max(r, 0.0) / Y), float(std::max(gr, 0.0) / Y), float(std::max(b, 0.0) / Y)};
+    }
+
+    std::optional<SceneLight> ReadLight(Prim prim, std::string_view type, Time time = {}) {
+        const double s = C.Scale;
+        const bool normalize = Read<bool>(prim, "inputs:normalize", false, time);
+        // A DistantLight's intensity falls back to the sun's 50000.
+        const double radiance = Read<float>(prim, "inputs:intensity", type == "DistantLight" ? 50000.f : 1.f, time) * std::exp2(Read<float>(prim, "inputs:exposure", 0, time));
+        SceneLight light{.Range = float(Read<float>(prim, "mesheditor:range", 0, time) * s), .Color = LightColor(prim, time), .Intensity = 0};
+        if (type == "DistantLight") {
+            const double angle = Read<float>(prim, "inputs:angle", 0.53f, time) * std::numbers::pi / 180;
+            // The solid angle factor of the sun's disc, whose half angle UsdLux clamps to a hemisphere.
+            const double half = std::min(angle / 2, std::numbers::pi / 2), factor = angle > 0 ? std::numbers::pi * std::sin(half) * std::sin(half) : 1;
+            if (angle > std::numbers::pi) Problem("Distant lights wider than a hemisphere import at a hemisphere's illuminance");
+            light.Type = LightType::Directional;
+            light.Intensity = float(normalize ? radiance : radiance * factor);
+        } else if (type == "SphereLight") {
+            // A light treated as a point is a sphere of no radius.
+            const double r = Read<bool>(prim, "treatAsPoint", false, time) ? 0.0 : Read<float>(prim, "inputs:radius", 0.5f, time) * s, area = 4 * std::numbers::pi * r * r;
+            // A sphere's intensity is its radiance over its projected disc.
+            const double candela = r > 0 ? radiance * std::numbers::pi * r * r : radiance;
+            light.Intensity = float(normalize && area > 0 ? candela / area : candela);
+            const auto cone = AttributeOf(prim, "inputs:shaping:cone:angle");
+            if (cone && IsAuthored(*cone)) {
+                const double outer = Read<float>(prim, "inputs:shaping:cone:angle", 90, time) * std::numbers::pi / 180;
+                if (outer < std::numbers::pi / 2) {
+                    light.Type = LightType::Spot;
+                    light.OuterConeAngle = float(outer);
+                    light.InnerConeAngle = float(outer * (1 - std::clamp(double(Read<float>(prim, "inputs:shaping:cone:softness", 0, time)), 0.0, 1.0)));
+                }
+            }
+        } else if (type == "RectLight" || type == "DiskLight") {
+            const bool rect = type == "RectLight";
+            const double width = rect ? Read<float>(prim, "inputs:width", 1, time) * s : Read<float>(prim, "inputs:radius", 0.5f, time) * 2 * s;
+            // MeshEditor's attribute holds the height of an elliptical disk.
+            const double height = Read<float>(prim, rect ? "inputs:height" : "mesheditor:height", rect ? 1.f : float(width / s), time) * s;
+            const double area = rect ? width * height : std::numbers::pi * width * height / 4;
+            light.Type = rect ? LightType::Rectangle : LightType::Ellipse;
+            light.Size = {float(width), float(height)};
+            light.Intensity = float(std::numbers::pi * radiance * (normalize ? 1 : area));
+            if (const auto texture = AttributeOf(prim, "inputs:texture:file"); texture && IsAuthored(*texture)) Problem("Rect light textures are left out");
+        } else if (type == "CylinderLight") {
+            // A rectangle of the cylinder's length and diameter facing -Z, which emits the cylinder's flux from one side.
+            const double length = Read<float>(prim, "inputs:length", 1, time) * s, radius = Read<float>(prim, "inputs:radius", 0.5f, time) * s;
+            light.Type = LightType::Rectangle;
+            light.Size = {float(length), float(2 * radius)};
+            light.Intensity = float(std::numbers::pi * radiance * (normalize ? 1 : 2 * std::numbers::pi * radius * length));
+            Problem("Cylinder lights import as rectangle lights of the same flux");
+        } else {
+            return {};
+        }
+        return light;
+    }
+
+    void ReadDome(Prim prim, const std::string &type) {
+        if (std::ranges::any_of(Stack, &Pending::Invisible)) return Problem(std::format("Invisible {} prims are left out", type));
+        if (Out.DomeLight) return Problem(std::format("{} prims after the first visible dome are left out", type));
+        // The texture's pole is Y in the dome's frame, or Z for a DomeLight_1 whose pole axis is Z or the stage's up axis Z.
+        const auto pole = type == "DomeLight_1" ? TokenOf(prim, "poleAxis", "scene") : std::string{"Y"};
+        const bool pole_z = pole == "Z" || (pole == "scene" && C.ZUp);
+        const auto texture = AttributeOf(prim, "inputs:texture:file");
+        const auto file = texture ? Get<AssetPath>(*texture) : std::nullopt;
+        if (const auto space = file ? ColorSpaceOf(prim, *texture) : std::string{}; !space.empty() && mx::SpaceName(space) != "lin_rec709" && mx::SpaceName(space) != "raw") Problem(std::format("Dome light textures in color space '{}' read as linear Rec. 709", space));
+        const auto format = TokenOf(prim, "inputs:texture:format", "automatic");
+        if (format != "automatic" && format != "latlong") Problem(std::format("Dome light textures of format {} read as latlong", format));
+        // A world direction d reads the dome's latlong texture at Ry(90°) R⁻¹ A⁻¹ d, with R the dome's world rotation.
+        // Latlong puts longitude 0 at +Z and π/2 at +X, and MeshEditor's lookup puts them at +X and -Z.
+        const auto &world = Stack.back().World;
+        std::array<vec3, 3> axes;
+        for (int c = 0; c < 3; ++c) axes[c] = Normalize(vec3{float(world[c * 4]), float(world[c * 4 + 1]), float(world[c * 4 + 2])});
+        const auto environment = [&](vec3 d) {
+            const vec3 usd = C.ZUp ? vec3{d.x, -d.z, d.y} : d;
+            const vec3 local{Dot(axes[0], usd), Dot(axes[1], usd), Dot(axes[2], usd)};
+            // A Z pole reads the texture with Z where a Y pole has Y, and -Y where it has Z.
+            const vec3 pole_y = pole_z ? vec3{local.x, local.z, -local.y} : local;
+            return vec3{pole_y.z, pole_y.y, -pole_y.x};
+        };
+        DomePath = Path(prim);
+        Out.DomeLight = Dome{
+            .File = file ? file->Resolved : std::string{},
+            .Image = HeldImageOf(prim),
+            .Color = LightColor(prim),
+            .Intensity = float(Read<float>(prim, "inputs:intensity", 1) * std::exp2(Read<float>(prim, "inputs:exposure", 0))),
+            .Environment = mat3{environment({1, 0, 0}), environment({0, 1, 0}), environment({0, 0, 1})},
+            .Kept = {{{Path(prim), Keep(prim, *NamesOf(std::span{&prim, 1u}).front())}}},
+        };
+        if (file && !file->Authored.empty() && file->Resolved.empty()) Problem(std::format("The dome light texture '{}' does not resolve", file->Authored));
+    }
+
+    // A light's link collection as rules on the nodes, which give each node outside the prototypes the membership the stage gives its prim.
+    Link ReadLink(std::string_view light_path, std::string_view name) {
+        const auto membership = LightLinkMembership(S, light_path, name);
+        const auto &rules = membership.Rules;
+        if (membership.Expressions.empty() && rules.size() == 1u && rules.begin()->first == "/" && rules.begin()->second == Expansion::ExpandPrims) return {};
+        Link link{.IncludeRoot = Includes(membership, "/")};
+        std::vector<bool> included(Out.Nodes.size());
+        for (uint32_t n = 0; n < Out.Nodes.size(); ++n) {
+            const auto &node = Out.Nodes[n];
+            if (node.Prototype != NoIndex) continue;
+            included[n] = Includes(membership, node.Path);
+            if (included[n] != (node.Parent == NoIndex ? link.IncludeRoot : bool(included[node.Parent]))) link.Rules.emplace_back(n, included[n]);
+        }
+        for (const auto &[path, _] : rules) {
+            const auto holds = [&](const SceneNode &node) { return (std::holds_alternative<Instance>(node.Content) || std::holds_alternative<PointInstancer>(node.Content)) && path.starts_with(node.Path + "/"); };
+            if (std::ranges::any_of(Out.Nodes, holds)) Problem("Light links to prims inside instances are left out");
+        }
+        return link;
+    }
+    void ReadLinks() {
+        for (const auto &[path, node] : LightPrims) {
+            auto &light = std::get<Light>(Out.Nodes[node].Content);
+            light.LightLink = ReadLink(path, "lightLink");
+            light.ShadowLink = ReadLink(path, "shadowLink");
+            if (Out.Nodes[node].Prototype == NoIndex || (light.LightLink == Link{} && light.ShadowLink == Link{})) continue;
+            Problem("Links of lights in instance prototypes are left out");
+            light.LightLink = light.ShadowLink = {};
+        }
+        if (!Out.DomeLight) return;
+        Out.DomeLight->ShadowLink = ReadLink(DomePath, "shadowLink");
+        if (ReadLink(DomePath, "lightLink") != Link{}) Problem("Dome light light links are left out, so the dome lights every surface");
+    }
+
+    void ReadPointInstancer(Prim prim, uint32_t node) {
+        std::vector<Prim> prototypes;
+        if (const auto relationship = RelationshipOf(prim, "prototypes")) {
+            for (const auto &target : Targets(*relationship)) {
+                if (const auto prototype = PrimAt(*prim.Owner, target)) prototypes.push_back(*prototype);
+            }
+        }
+        auto indices = GetArray<int32_t>(prim, "protoIndices");
+        auto positions = GetArray<Float3>(prim, "positions");
+        // An instancer without protoIndices and positions places no instances.
+        const auto count = indices ? indices->Elements.size() : 0u;
+        if (count != (positions ? positions->Elements.size() : 0u)) return Problem("Point instancers without matching protoIndices and positions are left out");
+        if (count == 0) {
+            Out.Nodes[node].Content = PointInstancer{};
+            return;
+        }
+        auto scales = GetArray<Float3>(prim, "scales");
+        auto orientations = GetArray<Quath>(prim, "orientations");
+        auto orientations_f = GetArray<Quatf>(prim, "orientationsf");
+        auto ids = GetArray<int64_t>(prim, "ids");
+        // An instance draws nothing when its id is in `invisibleIds` or in the ids the `inactiveIds` list op applies.
+        std::vector<int64_t> left_out;
+        if (const auto invisible = GetArray<int64_t>(prim, "invisibleIds")) left_out.assign(invisible->Elements.begin(), invisible->Elements.end());
+        if (const auto inactive = Metadata(prim, "inactiveIds"); inactive && inactive->Type == UsdStorageInt64) {
+            const auto *first = reinterpret_cast<const int64_t *>(inactive->Bytes.data());
+            left_out.insert(left_out.end(), first, first + inactive->Bytes.size() / sizeof(int64_t));
+        }
+        std::ranges::sort(left_out);
+        if (scales && scales->Elements.size() != count) scales.reset();
+        if (orientations && orientations->Elements.size() != count) orientations.reset();
+        if (orientations_f && orientations_f->Elements.size() != count) orientations_f.reset();
+        if (ids && ids->Elements.size() != count) ids.reset();
+        // An instance whose prototype index is past the prototypes draws none of them, as in Hydra.
+        const auto past = [&](int32_t p) { return p < 0 || size_t(p) >= prototypes.size(); };
+        if (std::ranges::any_of(indices->Elements, past)) Problem("Point instances with a prototype index past their instancer's prototypes are left out");
+        PointInstancer instancer;
+        std::vector<uint32_t> prototype_index(prototypes.size(), NoIndex);
+        for (size_t i = 0; i < count; ++i) {
+            const auto p = indices->Elements[i];
+            if (past(p)) continue;
+            const auto id = ids ? ids->Elements[i] : int64_t(i);
+            if (std::ranges::binary_search(left_out, id)) continue;
+            if (prototype_index[p] == NoIndex) {
+                prototype_index[p] = uint32_t(instancer.Points.size());
+                instancer.Points.push_back({.Prototype = PrototypeOf(prototypes[p], true, Path(prototypes[p]))});
+            }
+            auto &points = instancer.Points[prototype_index[p]];
+            points.Positions.push_back(C.Point(positions->Elements[i]));
+            // A rotation and a scale conjugated by the up-axis rotation, whose scale along an axis moves with it.
+            const auto scale = scales ? C.Rotate(scales->Elements[i]) : Float3{1, 1, 1};
+            points.Scales.push_back(vec3{std::abs(scale[0]), std::abs(scale[1]), std::abs(scale[2])});
+            std::array<float, 4> q{0, 0, 0, 1};
+            // The float orientations take precedence over the half ones, as in OpenUSD.
+            if (orientations_f) {
+                const auto &o = orientations_f->Elements[i];
+                q = {o.Imaginary[0], o.Imaginary[1], o.Imaginary[2], o.Real};
+            } else if (orientations) {
+                const auto &o = orientations->Elements[i];
+                q = {float(o.Imaginary[0]), float(o.Imaginary[1]), float(o.Imaginary[2]), float(o.Real)};
+            }
+            const auto axis = C.Rotate(Float3{q[0], q[1], q[2]});
+            const float length = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2] + q[3] * q[3]);
+            points.Rotations.push_back(length > 0 ? vec4{axis[0] / length, axis[1] / length, axis[2] / length, q[3] / length} : vec4{0, 0, 0, 1});
+        }
+        Out.Nodes[node].Content = std::move(instancer);
+    }
+
+    // The channels of the node's time-varying transform, visibility, camera and light, keyed at their attributes' sample times.
+    // A transform that resets the transform stack keeps its parent's default-time world transform.
+    void ReadChannels(Prim prim, std::string_view type, uint32_t node, std::optional<Matrix4> reset_parent) {
+        auto &channels = Out.Animation.Channels;
+        bool resampled = false;
+        const auto add = [&](ChannelField field, std::span<const double> times, std::vector<float> values, std::span<const float> rest, bool keep = false) {
+            if (auto channel = MakeChannel(node, field, times, Timing, std::move(values), rest, keep)) channels.push_back(std::move(*channel));
+        };
+        // MeshEditor's attribute lists the transform fields keyed at their rest values.
+        const auto at_rest = GetArray<Token>(prim, "mesheditor:keyedAtRest").value_or(std::vector<Token>{});
+        const auto kept = [&](std::string_view field) { return std::ranges::contains(at_rest, field, &Token::Text); };
+        if (const auto times = SampleTimes(TransformAttributes(prim), Timing, resampled); !times.empty()) {
+            std::vector<float> translations, rotations, scales;
+            for (const auto t : times) {
+                const auto x = [&] {
+                    if (const auto ops = reset_parent ? std::nullopt : OpTransform(prim, t)) return *ops;
+                    const auto local = LocalTransform(prim, t);
+                    auto m = local ? std::bit_cast<Matrix4>(local->Rows) : Identity4;
+                    if (reset_parent) m = Multiply(InverseAffine(*reset_parent), m);
+                    return ToTransform(ToMat4(C.Transform(m)));
+                }();
+                translations.append_range(std::array{x.P.x, x.P.y, x.P.z});
+                rotations.append_range(std::array{x.R.x, x.R.y, x.R.z, x.R.w});
+                scales.append_range(std::array{x.S.x, x.S.y, x.S.z});
+            }
+            const auto rest = Out.Nodes[node].Ops.value_or(ToTransform(Out.Nodes[node].Transform));
+            add(ChannelField::Translation, times, std::move(translations), std::array{rest.P.x, rest.P.y, rest.P.z}, kept("translations"));
+            add(ChannelField::Rotation, times, std::move(rotations), std::array{rest.R.x, rest.R.y, rest.R.z, rest.R.w}, kept("rotations"));
+            add(ChannelField::Scale, times, std::move(scales), std::array{rest.S.x, rest.S.y, rest.S.z}, kept("scales"));
+        }
+        if (const auto visibility = IsSchema(prim, "Imageable") ? AttributeOf(prim, "visibility") : std::nullopt) {
+            const auto times = TimeSamples(*visibility);
+            std::vector<float> visible;
+            for (const auto t : times) visible.push_back(Get<Token>(*visibility, t).value_or(Token{}).Text == "invisible" ? 0.f : 1.f);
+            add(ChannelField::Visible, times, std::move(visible), std::array{Out.Nodes[node].Invisible ? 0.f : 1.f});
+        }
+        const auto sample = [&](std::initializer_list<std::string_view> names, auto &&read) {
+            std::vector<std::optional<Attribute>> attributes;
+            for (const auto name : names) attributes.push_back(AttributeOf(prim, name));
+            const auto times = SampleTimes(attributes, Timing, resampled);
+            Sampling = true;
+            for (const auto t : times) read(t);
+            Sampling = false;
+            return times;
+        };
+        const auto &content = Out.Nodes[node].Content;
+        if (const auto *camera = std::get_if<CameraLens>(&content)) {
+            std::vector<float> lens, aspect, near, far;
+            // The projection reads at the default time, so each sample's lens is the rest lens's alternative.
+            const auto times = sample({"focalLength", "horizontalAperture", "verticalAperture", "clippingRange"}, [&](double t) {
+                std::visit(
+                    [&](const auto &c) {
+                        if constexpr (std::same_as<std::decay_t<decltype(c)>, Orthographic>) lens.append_range(std::array{c.Mag.x, c.Mag.y});
+                        else lens.push_back(c.FieldOfViewRad), aspect.push_back(c.AspectRatio);
+                        near.push_back(c.NearClip);
+                        far.push_back(c.FarClip);
+                    },
+                    ReadCamera(prim, t)
+                );
+            });
+            std::visit(
+                [&](const auto &rest) {
+                    if constexpr (std::same_as<std::decay_t<decltype(rest)>, Orthographic>) {
+                        add(ChannelField::Magnification, times, std::move(lens), std::array{rest.Mag.x, rest.Mag.y});
+                    } else {
+                        add(ChannelField::FieldOfView, times, std::move(lens), std::array{rest.FieldOfViewRad});
+                        add(ChannelField::AspectRatio, times, std::move(aspect), std::array{rest.AspectRatio});
+                    }
+                    add(ChannelField::NearClip, times, std::move(near), std::array{rest.NearClip});
+                    add(ChannelField::FarClip, times, std::move(far), std::array{rest.FarClip});
+                },
+                *camera
+            );
+        } else if (const auto *light = std::get_if<Light>(&content)) {
+            const auto rest = light->Value;
+            std::vector<float> color, intensity, inner, outer;
+            const auto times = sample({"inputs:intensity", "inputs:exposure", "inputs:color", "inputs:enableColorTemperature", "inputs:colorTemperature", "inputs:normalize", "inputs:angle", "inputs:radius", "inputs:width", "inputs:height", "inputs:length", "inputs:shaping:cone:angle", "inputs:shaping:cone:softness"}, [&](double t) {
+                const auto l = ReadLight(prim, type, t).value_or(rest);
+                color.append_range(std::array{l.Color.x, l.Color.y, l.Color.z});
+                intensity.push_back(l.Intensity);
+                inner.push_back(l.InnerConeAngle);
+                outer.push_back(l.OuterConeAngle);
+            });
+            add(ChannelField::Color, times, std::move(color), std::array{rest.Color.x, rest.Color.y, rest.Color.z});
+            add(ChannelField::Intensity, times, std::move(intensity), std::array{rest.Intensity});
+            if (rest.Type == LightType::Spot) {
+                add(ChannelField::InnerConeAngle, times, std::move(inner), std::array{rest.InnerConeAngle});
+                add(ChannelField::OuterConeAngle, times, std::move(outer), std::array{rest.OuterConeAngle});
+            }
+        } else if (std::holds_alternative<Shape>(content)) {
+            bool shape_resampled = false;
+            std::vector<std::optional<Attribute>> attributes;
+            for (const auto name : {"size", "radius", "radiusTop", "radiusBottom", "height", "width", "length", "axis"}) attributes.push_back(AttributeOf(prim, name));
+            if (!SampleTimes(attributes, Timing, shape_resampled).empty()) Problem("Time-varying shape parameters import at their default values");
+        } else if (std::holds_alternative<uint32_t>(content)) {
+            const auto cached = [&](std::string_view name) {
+                const auto attribute = AttributeOf(prim, name);
+                return attribute && TimeSamples(*attribute).size() > 1u;
+            };
+            if (cached("points") || cached("normals") || cached("primvars:normals")) Problem("Time-sampled points and normals import at the first time the points are sampled, or else at the default time");
+        }
+        if (resampled) Problem("Spline-valued attributes are resampled at each frame of the stage's range");
+    }
+
+    // The prototype of the prim, read once: a native instance's prototype, whose children are its roots, or a point instancer's prototype prim itself.
+    // It takes the name of the prim at `named`, the first instance that reads a native prototype, since the stage names its prototypes in no fixed order.
+    uint32_t PrototypeOf(Prim prototype, bool is_root, const std::string &named) {
+        const auto path = Path(prototype);
+        if (const auto found = PrototypeByPath.find(path); found != PrototypeByPath.end()) return found->second;
+        const auto index = uint32_t(Out.Prototypes.size());
+        PrototypeByPath.emplace(path, index);
+        Out.Prototypes.push_back({.Path = path, .Name = named.substr(named.rfind('/') + 1u)});
+        // The prototype's walk has its own stack and chain.
+        auto stack = std::exchange(Stack, {});
+        auto chain = std::exchange(Chain, {});
+        const auto prototype_before = std::exchange(CurrentPrototype, index);
+        const auto first = uint32_t(Out.Nodes.size());
+        if (is_root) {
+            // A point instancer's prototype sits below the instancer, whose ancestors' primvars and bindings it inherits.
+            Chain = chain;
+            Visit(prototype, true);
+        } else {
+            Chain.push_back(prototype);
+            for (const auto child : Children(prototype)) Visit(child, false);
+        }
+        for (uint32_t n = first; n < Out.Nodes.size(); ++n) {
+            if (Out.Nodes[n].Parent == NoIndex && Out.Nodes[n].Prototype == index) Out.Prototypes[index].Roots.push_back(n);
+        }
+        CurrentPrototype = prototype_before;
+        Chain = std::move(chain);
+        Stack = std::move(stack);
+        return index;
+    }
+
+    // Keeps what the load leaves out of the walk's current prim on its node, which it creates for a prim with data.
+    // A node whose prim is not an Xform also keeps its prim's type.
+    void HoldKept(Prim prim, const std::string &type, auto &&node_here, bool unread) {
+        const auto &names = *NamesOf(std::span{&prim, 1u}).front();
+        auto kept = Keep(prim, names, unread);
+        // MeshEditor's list of the document's materials belongs to the materials' scope, which is no object.
+        if (std::ranges::any_of(names, [](std::string_view name) { return name.starts_with(MeshEditorNamespace) && name != "mesheditor:materials"; })) SoundPrims.push_back({prim, (node_here(), Stack.back().Node)});
+        const bool typed_content = type == "Xform" || type == "Skeleton" || type == "Mesh" || type == "BasisCurves" || type == "Points" || type == "Camera" || type == "PointInstancer" || std::ranges::contains(ShapeTypes, type) || std::ranges::contains(LightTypes, type);
+        // A native instance's prototype has no path of the stage to select variants at, and a point instancer's prototype is a prim of the stage.
+        const bool stage_prim = CurrentPrototype == NoIndex || !Out.Prototypes[CurrentPrototype].Path.starts_with("/__Prototype");
+        if (stage_prim && !VariantSets(prim).empty()) {
+            node_here();
+            VariantPrims.push_back({prim, Stack.back().Node});
+        }
+        if (HoldsData(kept) || (Stack.back().Node != NoIndex && !typed_content)) node_here().Kept.Prims.emplace(Path(prim), std::move(kept));
+        if (IsPhysicsPrim(type, ApiSchemas(prim)) || std::ranges::contains(names, "mesheditor:triggerNodes")) {
+            if (CurrentPrototype == NoIndex) PhysicsPrims.push_back({prim, Stack.back().Node, ProxyPath(Path(prim))});
+            else Problem("UsdPhysics APIs in instance prototypes are left out");
+        }
+    }
+
+    void Visit(Prim prim, bool prototype_root) {
+        if (!IsActive(prim) || SpecifierOf(prim) != UsdSpecifierDef) return;
+        const auto type = TypeName(prim);
+        if (type == "Material" || type == "Shader" || type == "NodeGraph" || type == "GeomSubset") return;
+        // A skeleton poses the meshes it skins whatever its purpose.
+        // A prim of purpose proxy or guide, or below one, loads only as a hidden collider, since the physics reads a collider's shape whatever its purpose.
+        const auto purpose = AuthoredToken(prim, "purpose");
+        const bool excluded = type != "Skeleton" && (purpose == "proxy" || purpose == "guide" || (!Stack.empty() && Stack.back().Excluded && !purpose));
+        if (excluded && !HasApiSchema(prim, "PhysicsCollisionAPI")) return Problem(std::format("{} prims of purpose {} are left out", type.empty() ? "Typeless" : type, purpose ? *purpose : ComputedPurpose(Chain)));
+        if (const auto mode = AppliedDrawMode(prim)) Problem(std::format("Model draw mode {} is left out, so its models draw their geometry", *mode));
+        Chain.push_back(prim);
+        const bool skel_root = type == "SkelRoot";
+        if (skel_root) {
+            ++SkelRootDepth;
+            for (auto &binding : SkeletonBindings(Chain)) {
+                binding.Path = ProxyPath(std::move(binding.Path));
+                for (auto &target : binding.Targets) target.Path = ProxyPath(std::move(target.Path));
+                Bindings.push_back(std::move(binding));
+            }
+        }
+        // A prim of a type the stage has no schema for is still transformed by its transform operations.
+        const auto transform = LocalTransform(prim);
+        const bool xformable = transform || IsSchema(prim, "Xformable");
+        // A point instancer's prototype root keeps its own transform, which each instance places.
+        Matrix4 local = transform ? std::bit_cast<Matrix4>(transform->Rows) : Identity4;
+        const Matrix4 parent_world = Stack.empty() || prototype_root ? Identity4 : Stack.back().World;
+        Matrix4 world = Multiply(parent_world, local);
+        const bool resets = xformable && ResetsTransformStack(prim) && !prototype_root;
+        if (resets) {
+            world = local;
+            local = Multiply(InverseAffine(parent_world), local);
+        }
+        Stack.push_back({.P = prim, .Local = local, .World = world, .Ops = resets ? std::nullopt : OpTransform(prim, {}), .Invisible = excluded || (IsSchema(prim, "Imageable") && AuthoredToken(prim, "visibility") == "invisible"), .Excluded = excluded});
+        const auto depth = Stack.size();
+        // A prim that MeshEditor's attribute marks as part of its parent's object, without a transform of its own, adds its content to its parent's node.
+        const bool part_of_parent = !excluded && !resets && local == Identity4 && !prototype_root && depth > 1u && Read<bool>(prim, PartOfParentName, false);
+        if (part_of_parent) Stack.back().Node = Ensure(depth - 1u);
+        const auto node_here = [&]() -> SceneNode & {
+            const auto parent = Ensure(depth - 1u);
+            if (Stack.back().Node == NoIndex) AddNode(Stack.back(), prototype_root ? NoIndex : parent);
+            return Out.Nodes[Stack.back().Node];
+        };
+        bool visit_children = true, hold_kept = true;
+        // A gprim whose geometry the load leaves out keeps the properties its geometry would map.
+        bool unread = false;
+        const auto prototype = Prototype(prim);
+        if (prototype && ReadsAsPrims(*prototype)) {
+            node_here();
+            Proxies.emplace_back(Path(*prototype), ProxyPath(Path(prim)));
+            for (const auto child : Children(*prototype)) Visit(child, false);
+            Proxies.pop_back();
+            visit_children = false;
+        } else if (prototype) {
+            node_here();
+            const auto node_index = Stack.back().Node;
+            const auto index = PrototypeOf(*prototype, false, Path(prim));
+            Out.Nodes[node_index].Content = Instance{index};
+            visit_children = false;
+        } else if (type == "Mesh") {
+            unread = !ReadMesh(prim, node_here(), MeshKind::Polygons);
+        } else if (type == "BasisCurves") {
+            if (TokenOf(prim, "type", "cubic") == "linear") unread = !ReadMesh(prim, node_here(), MeshKind::Lines);
+            else Problem("Cubic BasisCurves are left out"), hold_kept = false;
+        } else if (type == "Points") {
+            unread = !ReadMesh(prim, node_here(), MeshKind::Points);
+        } else if (std::ranges::contains(ShapeTypes, type)) {
+            node_here().Content = ReadShape(prim, type);
+        } else if (type == "Camera") {
+            node_here().Content = ReadCamera(prim);
+        } else if (std::ranges::contains(LightTypes, type)) {
+            if (auto light = ReadLight(prim, type)) {
+                node_here().Content = Light{.Value = *light};
+                LightPrims.emplace_back(Path(prim), Stack.back().Node);
+            }
+        } else if (type == "DomeLight" || type == "DomeLight_1") {
+            ReadDome(prim, type);
+            hold_kept = false;
+        } else if (type == "PointInstancer") {
+            node_here();
+            ReadPointInstancer(prim, Stack.back().Node);
+            // The prototypes draw only through the instancer, which keeps what it maps where the load leaves it out.
+            visit_children = false;
+            const auto relationship = RelationshipOf(prim, "prototypes");
+            const auto prototype_paths = relationship ? Targets(*relationship) : std::vector<std::string>{};
+            std::vector<std::string> used;
+            if (const auto *instancer = std::get_if<PointInstancer>(&Out.Nodes[Stack.back().Node].Content)) {
+                for (const auto &points : instancer->Points) used.push_back(Out.Prototypes[points.Prototype].Path);
+            } else {
+                unread = true;
+            }
+            // The prims that hold prototypes fold into the instancer, and the others below them are left out with the prototypes no instance uses.
+            const auto holder = [&](this const auto &self, Prim p) -> void {
+                if (!IsActive(p) || SpecifierOf(p) != UsdSpecifierDef) return;
+                const auto path = Path(p);
+                const auto type = TypeName(p);
+                if (std::ranges::contains(prototype_paths, path)) {
+                    if (!std::ranges::contains(used, path)) Problem(std::format("{} prims of point instancer prototypes no instance uses are left out", type.empty() ? "Typeless" : type));
+                } else if (std::ranges::any_of(prototype_paths, [&](std::string_view prototype) { return prototype.starts_with(path + "/"); })) {
+                    // A holder of no prototype an instance uses is left out with them.
+                    if (std::ranges::any_of(used, [&](std::string_view prototype) { return prototype.starts_with(path + "/"); })) Out.Nodes[Stack.back().Node].Kept.Prims.emplace(path, Keep(p, *NamesOf(std::span{&p, 1u}).front()));
+                    for (const auto child : Children(p)) self(child);
+                } else {
+                    Problem(std::format("{} prims below point instancers outside their prototypes are left out", type.empty() ? "Typeless" : type));
+                }
+            };
+            for (const auto child : Children(prim)) {
+                const auto child_path = Path(child);
+                const bool holds_prototype = std::ranges::any_of(prototype_paths, [&](std::string_view path) { return path == child_path || path.starts_with(child_path + "/"); });
+                if (holds_prototype) holder(child);
+                else Visit(child, false);
+            }
+        } else if (type == "Skeleton") {
+            const auto node = (node_here(), Stack.back().Node);
+            if (auto skeleton = ReadSkeleton(Chain, ProxyPath(Path(prim)), node, C, Timing, [&](std::string text) { Problem(std::move(text)); })) {
+                Out.Nodes[node].Content = Skeleton{uint32_t(Out.Animation.Skeletons.size())};
+                Out.Animation.Skeletons.push_back(std::move(*skeleton));
+            }
+        } else if (type == "SkelAnimation" || type == "BlendShape") {
+            // The skeleton and mesh bindings read them.
+            SkeletalPrims.push_back({type, Path(prim), ProxyPath(Path(prim))});
+            if (type == "BlendShape" && std::ranges::any_of(PropertyNames(prim), [](const std::string &name) { return name.starts_with("inbetweens:"); })) Problem("Blend shape inbetweens are left out");
+            visit_children = hold_kept = false;
+        } else if (type == "GeometryLight" || type == "PortalLight") {
+            Problem(std::format("{} prims are left out", type));
+            hold_kept = false;
+        } else if (type.starts_with("Physics")) {
+            // Joints become frames of their bodies, and physics scenes and collision groups settings of the scene.
+            if (CurrentPrototype == NoIndex) PhysicsPrims.push_back({prim, NoIndex, ProxyPath(Path(prim))});
+            else Problem(std::format("{} prims in instance prototypes are left out", type));
+            hold_kept = false;
+        } else if (type == "Xform" || (type != "Scope" && !type.empty())) {
+            // An Xform without geometry is an Empty, and so is a prim of a type the load does not read, which keeps its data.
+            node_here();
+            if (type != "Xform" && type != "SkelRoot") Problem(std::format("{} prims import as Empties", type));
+        }
+        if (hold_kept) HoldKept(prim, type, node_here, unread);
+        if (visit_children) {
+            for (const auto child : Children(prim)) Visit(child, false);
+        }
+        if (skel_root) --SkelRootDepth;
+        if (const auto node = Stack.back().Node; node != NoIndex && !part_of_parent) ReadChannels(prim, type, node, resets ? std::optional{parent_world} : std::nullopt);
+        Stack.pop_back();
+        Chain.pop_back();
+    }
+};
+
+// Flat component f of the primvar element whose first array element is v.
+double Exact(const FetchedPrimvar &p, size_t v, uint32_t f) { return p.Values.At(v + f / p.Values.Components, f % p.Values.Components); }
+float Component(const FetchedPrimvar &p, size_t v, uint32_t f) { return float(Exact(p, v, f)); }
+
+std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Conversion &C) {
+    const auto point_count = uint32_t(job.Points.Elements.size());
+    auto &data = mesh.Data;
+    data.Positions.resize(point_count);
+    for (uint32_t i = 0; i < point_count; ++i) data.Positions[i] = C.Point(job.Points.Elements[i]);
+
+    // The source corner of each corner, in face loop order.
+    std::vector<uint32_t> face_starts;
+    uint32_t face_count = 0, corner_count = 0;
+    if (mesh.Kind == MeshKind::Polygons) {
+        if (!job.Counts || !job.Indices) return std::unexpected{"has no faces"};
+        const auto counts = job.Counts->Elements;
+        const auto indices = job.Indices->Elements;
+        face_count = uint32_t(counts.size());
+        face_starts.reserve(face_count + 1u);
+        for (const auto count : counts) {
+            if (count < 3) return std::unexpected{"has a face of fewer than three vertices"};
+            face_starts.push_back(corner_count);
+            corner_count += uint32_t(count);
+        }
+        face_starts.push_back(corner_count);
+        if (corner_count != indices.size()) return std::unexpected{"has faceVertexCounts that do not sum to its faceVertexIndices"};
+        if (std::ranges::any_of(indices, [&](int32_t v) { return v < 0 || uint32_t(v) >= point_count; })) return std::unexpected{"has a face vertex index past its points"};
+        const bool triangles = std::ranges::all_of(counts, [](int32_t c) { return c == 3; });
+        if (triangles) {
+            auto corners = data.AddTriangleCorners(corner_count);
+            for (uint32_t f = 0; f < face_count; ++f) {
+                for (uint32_t k = 0; k < 3u; ++k) corners[f * 3u + k] = uint32_t(indices[f * 3u + (job.LeftHanded ? 2u - k : k)]);
+            }
+        } else {
+            data.ReserveFaces(face_count, 4u);
+            std::vector<uint32_t> loop;
+            for (uint32_t f = 0; f < face_count; ++f) {
+                const auto n = face_starts[f + 1] - face_starts[f];
+                loop.resize(n);
+                for (uint32_t k = 0; k < n; ++k) loop[k] = uint32_t(indices[face_starts[f] + (job.LeftHanded ? n - 1u - k : k)]);
+                data.AddFace(loop);
+            }
+        }
+        if (job.LooseEdges) {
+            const auto ends = job.LooseEdges->Elements;
+            if (ends.size() % 2u || std::ranges::any_of(ends, [&](int32_t v) { return v < 0 || uint32_t(v) >= point_count; })) return std::unexpected{"has a loose edge past its points"};
+            for (size_t k = 0; k < ends.size(); k += 2u) data.Edges.push_back({uint32_t(ends[k]), uint32_t(ends[k + 1u])});
+        }
+    } else if (mesh.Kind == MeshKind::Lines) {
+        uint32_t first = 0;
+        for (const auto count : job.Counts->Elements) {
+            if (count < 0 || first + uint32_t(count) > point_count) return std::unexpected{"has curveVertexCounts past its points"};
+            for (uint32_t k = 1; k < uint32_t(count); ++k) data.Edges.push_back({first + k - 1u, first + k});
+            if (job.Periodic && count > 2) data.Edges.push_back({first + uint32_t(count) - 1u, first});
+            first += uint32_t(count);
+        }
+    }
+    // The source corner of output corner k of face f.
+    const auto source_corner = [&](uint32_t f, uint32_t k) {
+        const auto n = face_starts[f + 1] - face_starts[f];
+        return face_starts[f] + (job.LeftHanded ? n - 1u - k : k);
+    };
+    const bool polygons = mesh.Kind == MeshKind::Polygons;
+
+    // A primvar's element count by interpolation, and its domain, or none where the mesh kind has no such domain.
+    struct Layout {
+        uint32_t Count;
+        SourceDomain Domain;
+    };
+    const auto layout_of = [&](Interpolation interpolation) -> std::optional<Layout> {
+        switch (interpolation) {
+            case Interpolation::Constant: return Layout{1u, polygons ? SourceDomain::Face : SourceDomain::Vertex};
+            case Interpolation::Uniform: return polygons ? std::optional{Layout{face_count, SourceDomain::Face}} : std::nullopt;
+            case Interpolation::Vertex: return Layout{point_count, SourceDomain::Vertex};
+            case Interpolation::FaceVarying: return polygons ? std::optional{Layout{corner_count, SourceDomain::Corner}} : std::nullopt;
+        }
+        return {};
+    };
+    // Writes the primvar's components per output element through `write(element, source element)`, expanding indices and constants.
+    const auto expand = [&](const FetchedPrimvar &p, auto &&write) -> std::optional<SourceDomain> {
+        const auto layout = layout_of(p.Interpolation);
+        if (!layout) return {};
+        const auto value_count = p.Values.Count();
+        const auto element_size = p.ElementSize;
+        const auto source_count = p.Indices ? p.Indices->Elements.size() : value_count / element_size;
+        if (source_count < layout->Count || (!p.Indices && value_count % element_size)) return {};
+        const auto value_of = [&](size_t source) -> std::optional<size_t> {
+            if (!p.Indices) return source;
+            const auto index = p.Indices->Elements[source];
+            if (index < 0 || size_t(index) * element_size >= value_count) return {};
+            return size_t(index);
+        };
+        const uint32_t out_count = p.Interpolation == Interpolation::Constant ? (polygons ? face_count : point_count) : layout->Count;
+        for (uint32_t e = 0; e < out_count; ++e) {
+            uint32_t source = p.Interpolation == Interpolation::Constant ? 0u : e;
+            if (p.Interpolation == Interpolation::FaceVarying) {
+                const auto f = uint32_t(std::upper_bound(face_starts.begin(), face_starts.end(), e) - face_starts.begin()) - 1u;
+                source = source_corner(f, e - face_starts[f]);
+            }
+            const auto value = value_of(source);
+            if (!value) return {};
+            write(e, *value * element_size);
+        }
+        return layout->Domain;
+    };
+    const auto components = [](const FetchedPrimvar &p) { return p.Values.Components * p.ElementSize; };
+
+    if (job.FlatFaces && polygons) {
+        HeldShading shading{.FlatFaces = std::vector<uint8_t>(face_count), .SharpEdges = std::vector<uint8_t>(corner_count), .AuthoredNormals = job.AuthoredNormals};
+        const auto mark = [](std::span<uint8_t> flags, const std::optional<Array<int32_t>> &indices) {
+            for (const auto i : indices ? indices->Elements : std::span<const int32_t>{}) {
+                if (i >= 0 && size_t(i) < flags.size()) flags[i] = 1;
+            }
+        };
+        mark(shading.FlatFaces, job.FlatFaces);
+        mark(shading.SharpEdges, job.SharpEdges);
+        if (job.NormalOffsets && job.NormalOffsets->Elements.size() == corner_count) {
+            shading.CornerNormals = job.NormalOffsets->Elements | std::views::transform([](const Float2 &o) { return CustomNormal{.Offset = {o[0], o[1]}}; }) | std::ranges::to<std::vector>();
+        }
+        mesh.Attrs.Shading = std::move(shading);
+    }
+    if (job.Normals && components(*job.Normals) == 3u) {
+        SourceValues<vec3> normals;
+        if (const auto domain = expand(*job.Normals, [&](uint32_t e, size_t v) {
+                if (normals.Values.size() <= e) normals.Values.resize(e + 1u);
+                const auto n = C.Direction(Float3{Component(*job.Normals, v, 0), Component(*job.Normals, v, 1), Component(*job.Normals, v, 2)});
+                const float length = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+                normals.Values[e] = length > 0 ? n / length : vec3{0, 0, 1};
+            })) {
+            normals.Domain = *domain;
+            mesh.Attrs.Normals = std::move(normals);
+        } else {
+            mesh.Faceted = true;
+        }
+    }
+    // Tangents, with the bitangent's handedness as the fourth component.
+    if (const auto tangents = std::ranges::find(job.Primvars, std::string_view{"tangents"}, &FetchedPrimvar::Name); polygons && tangents != job.Primvars.end() && components(*tangents) == 4u) {
+        SourceValues<vec4> values;
+        if (const auto domain = expand(*tangents, [&](uint32_t e, size_t v) {
+                if (values.Values.size() <= e) values.Values.resize(e + 1u);
+                values.Values[e] = vec4{C.Direction(Float3{Component(*tangents, v, 0), Component(*tangents, v, 1), Component(*tangents, v, 2)}), Component(*tangents, v, 3)};
+            })) {
+            values.Domain = *domain;
+            mesh.Attrs.Tangents = std::move(values);
+            job.Primvars.erase(tangents);
+        }
+    }
+
+    // The displayColor and displayOpacity of the gprim's color set, in the finer domain of the two.
+    if (job.DisplayVertexColors) {
+        const auto color = std::ranges::find(job.Primvars, std::string_view{"displayColor"}, &FetchedPrimvar::Name);
+        const auto opacity = std::ranges::find(job.Primvars, std::string_view{"displayOpacity"}, &FetchedPrimvar::Name);
+        const auto rank = [](Interpolation i) { return i == Interpolation::FaceVarying ? 3 : i == Interpolation::Vertex ? 2 :
+                                                    i == Interpolation::Uniform                                         ? 1 :
+                                                                                                                          0; };
+        auto target = Interpolation::Constant;
+        if (color != job.Primvars.end()) target = color->Interpolation;
+        if (opacity != job.Primvars.end() && rank(opacity->Interpolation) > rank(target)) target = opacity->Interpolation;
+        // Uniform and vertex channels of different domains meet at the corners.
+        if (color != job.Primvars.end() && opacity != job.Primvars.end() && color->Interpolation != opacity->Interpolation && rank(color->Interpolation) > 0 && rank(opacity->Interpolation) > 0 && polygons) target = Interpolation::FaceVarying;
+        if (const auto layout = layout_of(target)) {
+            const auto count = target == Interpolation::Constant ? (polygons ? face_count : point_count) : layout->Count;
+            SourceValues<vec4> colors{.Values = std::vector<vec4>(count, vec4{1, 1, 1, 1}), .Domain = layout->Domain};
+            // A channel's values in its own domain, read at each element of the target domain.
+            const auto fill = [&](const FetchedPrimvar &p, uint32_t first, uint32_t n) {
+                const auto own = layout_of(p.Interpolation);
+                const auto own_count = p.Interpolation == Interpolation::Constant ? (polygons ? face_count : point_count) : own ? own->Count :
+                                                                                                                                  0u;
+                std::vector<float> values(size_t(own_count) * n);
+                if (!expand(p, [&](uint32_t e, size_t v) { for (uint32_t c = 0; c < n; ++c) values[size_t(e) * n + c] = Component(p, v, c); })) return;
+                for (uint32_t e = 0; e < count; ++e) {
+                    uint32_t at = p.Interpolation == target ? e : 0u;
+                    if (target == Interpolation::FaceVarying && p.Interpolation != Interpolation::FaceVarying) {
+                        at = p.Interpolation == Interpolation::Vertex ? data.FaceCorners[e] : uint32_t(std::upper_bound(face_starts.begin(), face_starts.end(), e) - face_starts.begin()) - 1u;
+                    }
+                    for (uint32_t c = 0; c < n; ++c) colors.Values[e][first + c] = values[size_t(at) * n + c];
+                }
+            };
+            if (color != job.Primvars.end() && color->Values.Components >= 3u) fill(*color, 0u, 3u);
+            if (opacity != job.Primvars.end()) fill(*opacity, 3u, 1u);
+            mesh.Attrs.Colors0 = std::move(colors);
+            mesh.Attrs.Colors0ComponentCount = opacity != job.Primvars.end() ? 4u : 3u;
+            if (opacity != job.Primvars.end() && std::ranges::any_of(mesh.Attrs.Colors0->Values, [](const vec4 &c) { return c.w < 1.f; })) {
+                for (auto &slot : mesh.Slots) slot.Translucent = true;
+            }
+        }
+        std::erase_if(job.Primvars, [](const FetchedPrimvar &p) { return p.Name == "displayColor" || p.Name == "displayOpacity"; });
+    }
+
+    if (mesh.Subdivision && job.CreaseIndices && job.CreaseLengths && job.CreaseSharpness) {
+        auto &subdivision = *mesh.Subdivision;
+        const auto indices = job.CreaseIndices->Elements;
+        const auto lengths = job.CreaseLengths->Elements;
+        const auto sharpness = job.CreaseSharpness->Elements;
+        size_t edges = 0;
+        for (const auto length : lengths) edges += size_t(std::max(length - 1, 0));
+        const bool per_edge = sharpness.size() == edges && sharpness.size() != lengths.size();
+        size_t at = 0, edge = 0;
+        for (size_t crease = 0; crease < lengths.size(); ++crease) {
+            const auto length = size_t(std::max(lengths[crease], 0));
+            if (at + length > indices.size()) break;
+            for (size_t k = 1; k < length; ++k, ++edge) {
+                const auto a = indices[at + k - 1], b = indices[at + k];
+                if (a < 0 || b < 0 || uint32_t(a) >= point_count || uint32_t(b) >= point_count) continue;
+                const auto s = per_edge ? sharpness[edge] : crease < sharpness.size() ? sharpness[crease] :
+                                                                                        0.f;
+                subdivision.CreaseEdges.push_back({uint32_t(a), uint32_t(b)});
+                subdivision.CreaseSharpness.push_back(s);
+            }
+            at += length;
+        }
+    }
+    // The stage's corner and hole attributes give MeshEditor's attributes of their names when they list elements.
+    const bool corners = job.CornerIndices && job.CornerSharpness && !job.CornerIndices->Elements.empty();
+    const bool holes = job.Holes && !job.Holes->Elements.empty();
+
+    std::vector<std::string> left_out;
+    for (const auto &p : job.Primvars) {
+        const auto n = components(p);
+        const bool integral = p.Values.Type == AttributeType::Int || p.Values.Type == AttributeType::Bool;
+        if (p.Name.size() >= sizeof(AttributeName)) {
+            left_out.push_back(std::format("the primvar {}, whose name is longer than {} characters", p.Name, sizeof(AttributeName) - 1u));
+            continue;
+        }
+        // A primvar of a name the stage's subdivision attributes give an attribute is left out, and any other primvar is a named attribute.
+        if ((p.Name == EdgeCreaseName && mesh.Subdivision && !mesh.Subdivision->CreaseEdges.empty()) || (p.Name == VertexCreaseName && corners) || (p.Name == HoleName && holes)) {
+            left_out.push_back(std::format("the primvar {}, whose name the mesh's subdivision attributes give an attribute", p.Name));
+            continue;
+        }
+        // A two-component float primvar is a texture coordinate set candidate.
+        if (n == 2u && !integral) {
+            Texcoords texcoords{.Name = p.Name, .Role = p.TexcoordRole};
+            if (const auto domain = expand(p, [&](uint32_t e, size_t v) {
+                    if (texcoords.Values.Values.size() <= e) {
+                        texcoords.Values.Values.resize(e + 1u);
+                        texcoords.FlippedV.resize(e + 1u);
+                    }
+                    texcoords.Values.Values[e] = vec2{Component(p, v, 0), Component(p, v, 1)};
+                    texcoords.FlippedV[e] = float(1 - Exact(p, v, 1));
+                })) {
+                texcoords.Values.Domain = *domain;
+                mesh.Texcoords.push_back(std::move(texcoords));
+            } else {
+                left_out.push_back(std::format("the primvar {}, whose element count does not match its interpolation", p.Name));
+            }
+            continue;
+        }
+        if (n > 4u || (integral && n != 1u)) {
+            left_out.push_back(std::format("the primvar {} of {} components", p.Name, n));
+            continue;
+        }
+        const auto type = integral ? p.Values.Type : std::array{AttributeType::Float, AttributeType::Vec2, AttributeType::Vec3, AttributeType::Vec4}[n - 1u];
+        const auto word = [type](double value) { return type == AttributeType::Int ? uint32_t(int32_t(value)) : type == AttributeType::Bool ? uint32_t(value != 0) :
+                                                                                                                                              std::bit_cast<uint32_t>(float(value)); };
+        CustomAttribute attribute{.Name = AttributeNameOf(p.Name), .Type = type};
+        const auto domain = expand(p, [&](uint32_t e, size_t v) {
+            if (attribute.Words.size() < size_t(e + 1u) * n) attribute.Words.resize(size_t(e + 1u) * n);
+            for (uint32_t c = 0; c < n; ++c) attribute.Words[size_t(e) * n + c] = word(Component(p, v, c));
+        });
+        if (!domain) {
+            left_out.push_back(std::format("the primvar {}, whose element count does not match its interpolation", p.Name));
+            continue;
+        }
+        attribute.Domain = *domain == SourceDomain::Corner && std::ranges::contains(job.EdgePrimvars, p.Name, &Token::Text) ? SourceDomain::Edge : *domain;
+        // An edge attribute's values continue past the face corners with one at each loose edge, zero where the stage holds none.
+        if (attribute.Domain == SourceDomain::Edge && polygons && !data.Edges.empty()) {
+            const auto loose = std::ranges::find(job.LooseEdgeValues, p.Name, &std::pair<std::string, FetchedValues>::first);
+            const bool held = loose != job.LooseEdgeValues.end() && loose->second.Count() == data.Edges.size() && loose->second.Components == n;
+            for (size_t k = 0; k < data.Edges.size(); ++k) {
+                for (uint32_t c = 0; c < n; ++c) attribute.Words.push_back(word(held ? loose->second.At(k, c) : 0.0));
+            }
+        }
+        mesh.Attrs.Custom.push_back(std::move(attribute));
+    }
+
+    if (mesh.Subdivision) {
+        // A named attribute holding the word of each listed element, zero at the domain's others.
+        const auto listed = [&](std::string_view name, AttributeType type, SourceDomain domain, uint32_t count, std::span<const int32_t> indices, auto &&word) {
+            CustomAttribute attribute{.Name = AttributeNameOf(name), .Type = type, .Words = std::vector<uint32_t>(count, 0u), .Domain = domain};
+            for (size_t i = 0; i < indices.size(); ++i) {
+                if (indices[i] >= 0 && uint32_t(indices[i]) < count) attribute.Words[indices[i]] = word(i);
+            }
+            mesh.Attrs.Custom.push_back(std::move(attribute));
+        };
+        if (corners) listed(VertexCreaseName, AttributeType::Float, SourceDomain::Vertex, point_count, job.CornerIndices->Elements.first(std::min(job.CornerIndices->Elements.size(), job.CornerSharpness->Elements.size())), [&](size_t i) { return std::bit_cast<uint32_t>(job.CornerSharpness->Elements[i]); });
+        if (holes) listed(HoleName, AttributeType::Bool, SourceDomain::Face, face_count, job.Holes->Elements, [](size_t) { return 1u; });
+    }
+
+    if (!job.SubsetFaces.empty()) {
+        mesh.FaceSlots.assign(face_count, 0u);
+        for (const auto &[slot, faces] : job.SubsetFaces) {
+            for (const auto face : faces.Elements) {
+                if (face >= 0 && uint32_t(face) < face_count) mesh.FaceSlots[face] = slot;
+            }
+        }
+    }
+    if (!left_out.empty()) {
+        std::string text;
+        for (const auto &line : left_out) text += (text.empty() ? "" : ", ") + line;
+        return std::unexpected{std::format("leaves out {}", text)};
+    }
+    return {};
+}
+} // namespace
+
+std::expected<Scene, std::string> ReadScene(const Stage &stage) {
+    Reader reader{.S = stage, .C = {.Scale = MetersPerUnit(stage), .ZUp = UpAxis(stage) == "Z"}, .Timing = TimeOf(stage)};
+    reader.Out.Animation.Time = reader.Timing;
+    for (const auto child : Children(Root(stage))) reader.Visit(child, false);
+    if (reader.Out.Nodes.empty() && !reader.Out.DomeLight) return std::unexpected{std::string{"the stage holds nothing to import"}};
+    reader.ReadLinks();
+
+    // Arrays convert on workers, and their holders release on this thread.
+    std::vector<std::expected<void, std::string>> converted(reader.Jobs.size());
+    ParallelFor(uint32_t(reader.Jobs.size()), [&](uint32_t i) { converted[i] = Convert(reader.Jobs[i], reader.Out.Meshes[reader.Jobs[i].Mesh], reader.C); });
+    auto &scene = reader.Out;
+    for (uint32_t i = 0; i < converted.size(); ++i) {
+        if (converted[i]) continue;
+        const auto &job = reader.Jobs[i];
+        // A mesh that leaves out primvars keeps the rest, and an invalid one is left out.
+        if (converted[i].error().starts_with("leaves out")) {
+            scene.Problems.push_back(std::format("The mesh {} {}", scene.Meshes[job.Mesh].Path, converted[i].error()));
+            continue;
+        }
+        scene.Problems.push_back(std::format("The mesh {} {}, so it is left out", scene.Meshes[job.Mesh].Path, converted[i].error()));
+        scene.Meshes[job.Mesh] = SceneMesh{};
+        for (auto &node : scene.Nodes) {
+            if (const auto *mesh = std::get_if<uint32_t>(&node.Content); mesh && *mesh == job.Mesh) node.Content = std::monostate{};
+        }
+    }
+    reader.Jobs.clear();
+    const auto mesh_of = [&](std::string_view path) -> std::optional<MeshRef> {
+        const auto found = reader.Gprims.find(path);
+        if (found == reader.Gprims.end()) return {};
+        const auto [mesh, node] = found->second;
+        if (scene.Meshes[mesh].Data.Positions.empty()) return {};
+        return MeshRef{mesh, node, uint32_t(scene.Meshes[mesh].Data.Positions.size())};
+    };
+    ReadSkins(stage, reader.Bindings, mesh_of, reader.C, scene.Animation, [&](std::string text) { reader.Problem(std::move(text)); });
+    const auto read = BindingReads(scene.Animation);
+    for (const auto &[type, path, read_path] : reader.SkeletalPrims) {
+        if (!read.contains(path) && !read.contains(read_path)) reader.Problem(std::format("The {} {} is read by no skeleton or mesh binding, so it is left out", type, path));
+    }
+    // A skeleton that skins no mesh, holds no child prims and poses one joint at the origin without channels only carries blend shape weights.
+    for (uint32_t s = 0; s < scene.Animation.Skeletons.size(); ++s) {
+        const auto &skeleton = scene.Animation.Skeletons[s];
+        const auto of_skeleton = [s](const auto &x) { return x.Skeleton == s; };
+        if (!std::ranges::any_of(scene.Animation.BlendShapes, of_skeleton) || std::ranges::any_of(scene.Animation.Skins, of_skeleton)) continue;
+        if (skeleton.Joints.size() > 1u || !skeleton.Channels.empty() || std::ranges::any_of(skeleton.Rest, [](const Transform &t) { return t != Transform{}; })) continue;
+        if (std::ranges::contains(scene.Nodes, skeleton.Node, &SceneNode::Parent)) continue;
+        scene.Nodes[skeleton.Node].Content = std::monostate{};
+        scene.Nodes[skeleton.Node].Dropped = true;
+    }
+    // A mesh deforms by the first skin of the gprims that draw it.
+    for (uint32_t k = scene.Animation.Skins.size(); k-- > 0;) scene.Meshes[scene.Animation.Skins[k].Mesh].Skin = k;
+    for (uint32_t k = 0; k < scene.Animation.BlendShapes.size(); ++k) scene.Meshes[scene.Animation.BlendShapes[k].Mesh].BlendShapes = k;
+    // A skinned mesh takes its skeleton's transform, so its own transform channels are left out.
+    std::erase_if(scene.Animation.Channels, [&](const Channel &channel) {
+        const auto *mesh = std::get_if<uint32_t>(&scene.Nodes[channel.Owner].Content);
+        return mesh && scene.Meshes[*mesh].Skin != NoIndex && channel.Field <= ChannelField::Scale;
+    });
+    ReadPhysics(stage, reader.C, reader.PhysicsPrims, scene);
+    ReadAudio(stage, reader.C, reader.SoundPrims, scene);
+    ReadVariants(stage, reader.VariantPrims, scene);
+    for (const auto &[text, count] : reader.ProblemCounts) scene.Problems.push_back(count > 1u ? std::format("{} ({} prims)", text, count) : text);
+    return std::move(reader.Out);
+}
+} // namespace usd

@@ -49,7 +49,7 @@ struct LevelSet {
     float Level{};
 };
 
-using Generators = TypeList<primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder>;
+using Generators = TypeList<primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule>;
 template<typename K>
 concept Generator = InTypeList<K, Generators>;
 
@@ -314,7 +314,7 @@ struct Op {
 // A node's kind is its parameter component's index in this list.
 using NodeKinds = TypeList<
     Source, Join, Boolean, Minkowski,
-    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, LevelSet,
+    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, LevelSet,
     action::mesh::Delete, action::mesh::Merge, Extrude, action::mesh::Duplicate, action::mesh::Split, action::mesh::Dissolve,
     action::mesh::Subdivide, SubdivisionSurface, SmoothSurface, action::mesh::SplitFaces, action::mesh::TrisToQuads, action::mesh::Poke, action::mesh::FlipNormals, action::mesh::EdgeSplit,
     action::mesh::Inset, action::mesh::Solidify, action::mesh::Wireframe, action::mesh::Bevel, action::mesh::SmoothVertices, action::mesh::ShrinkFatten,
@@ -415,6 +415,10 @@ inline constexpr Socket SurfaceSockets[]{
     {Float, In, Varying, false, "thickness"},
     {Float, In, Varying, false, "anisotropy_strength"},
     {Float, In, Varying, false, "anisotropy_rotation"},
+    {Float, In, Varying, false, "subsurface_weight"},
+    {Color3, In, Varying, false, "subsurface_color"},
+    {Color3, In, Varying, false, "coat_color"},
+    {Float, In, Varying, false, "ior"},
 };
 
 } // namespace detail
@@ -449,6 +453,7 @@ template<> inline constexpr KindSpec Kind<primitive::UVSphere>{.Sockets = detail
 template<> inline constexpr KindSpec Kind<primitive::QuadSphere>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates a sphere of quads by mapping a subdivided cube onto it"};
 template<> inline constexpr KindSpec Kind<primitive::Torus>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates a torus around the Y axis"};
 template<> inline constexpr KindSpec Kind<primitive::Cylinder>{.Sockets = detail::CylinderSockets, .Group = KindGroup::Generators, .Help = "Generates a cylinder, frustum or cone along the Y axis, centered on the origin"};
+template<> inline constexpr KindSpec Kind<primitive::Capsule>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates a cylinder capped by hemispheres along the Y axis, centered on the origin"};
 template<> inline constexpr KindSpec Kind<LevelSet>{.Sockets = detail::LevelSetSockets, .Group = KindGroup::Generators, .Help = "Marches the surface where a field crosses a level over a box"};
 template<> inline constexpr KindSpec Kind<action::mesh::Delete>{.Help = "Deletes the selected vertices, edges, or faces"};
 template<> inline constexpr KindSpec Kind<action::mesh::Merge>{.Help = "Merges the selected vertices into one, or merges nearby pairs"};
@@ -1388,7 +1393,7 @@ template<> inline constexpr field::SpecTable<graph::Extrude> Specs<graph::Extrud
     {&graph::Extrude::Center, field::SpecOf<&action::mesh::Revolve::Center>},
 };
 template<> inline constexpr field::SpecTable<graph::SubdivisionSurface> Specs<graph::SubdivisionSurface>{
-    {&graph::SubdivisionSurface::Levels, {.Min = 1, .Max = 6, .Help = "Number of subdivisions, each quadrupling the face count"}},
+    {&graph::SubdivisionSurface::Levels, {.Min = 0, .Max = 6, .Help = "Number of subdivisions, each quadrupling the face count, with zero showing the cage"}},
     {&graph::SubdivisionSurface::Scheme, {.Help = "Smooth the surface by Catmull-Clark's masks, or split the faces without moving the surface by bilinear ones"}},
     {&graph::SubdivisionSurface::Boundary, {.Help = "Drop the faces at boundary vertices, crease the boundary edges, or crease the edges and keep each corner of one face in place"}},
     {&graph::SubdivisionSurface::FaceVarying, {.Help = "Choose where texture coordinates and other corner values stay linear instead of smoothing across faces"}},

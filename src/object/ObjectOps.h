@@ -20,6 +20,8 @@ void Hide(state::Registry &, state::Entity);
 void ApplyVisibility(state::Registry &, state::Entity);
 
 void ApplySelectBehavior(state::Registry &, state::Entity, MeshObjectCreateInfo::SelectBehavior);
+// Selects the loaded objects alone, and makes active the first camera of them in scene order, else the first mesh, armature, root empty or other object.
+void SelectLoadedObjects(state::Registry &, std::span<const state::Entity> objects);
 
 // Creates a mesh entity drawing the store record, whose graph's Source node takes the record's state as its history step ends.
 state::Entity AddMeshData(state::Registry &, uint32_t store_id);
@@ -35,6 +37,8 @@ state::Entity CreateExtrasObject(state::Registry &, ObjectType, const ObjectCrea
 state::Entity AddEmpty(state::Registry &, const ObjectCreateInfo &);
 state::Entity AddCamera(state::Registry &, const ObjectCreateInfo &, std::optional<CameraLens> = {});
 state::Entity AddLight(state::Registry &, const ObjectCreateInfo &, std::optional<SceneLight> = {});
+// An armature object drawing the armature data entity, or fresh armature data when it is null.
+state::Entity AddArmature(state::Registry &, state::Entity data_entity, const ObjectCreateInfo &);
 
 std::expected<std::pair<state::Entity, state::Entity>, std::string> ImportMesh(state::Registry &, const std::filesystem::path &, const MeshObjectCreateInfo &, bool deduplicate = false);
 

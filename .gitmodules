@@ -73,3 +73,9 @@
 [submodule "lib/opensubdiv"]
 	path = lib/opensubdiv
 	url = https://github.com/PixarAnimationStudios/OpenSubdiv.git
+[submodule "external/usd-assets"]
+	path = external/usd-assets
+	url = https://github.com/usd-wg/assets
+[submodule "external/usd-museum"]
+	path = external/usd-museum
+	url = https://github.com/beersandrew/usd-museum

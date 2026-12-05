@@ -1,4 +1,5 @@
 #pragma once
+#include "Field.h"
 #include "PathSerialize.h"
 #include "StoredInput.h"
 #include "TypeList.h"
@@ -6,6 +7,7 @@
 #include "snapshot/NativeSize.h"
 #include "snapshot/SnapshotRoles.h"
 #include "snapshot/Workspace.h"
+#include "state/EntityReferences.h"
 #include "state/Registry.h"
 
 namespace snapshot::detail {
@@ -128,6 +130,48 @@ bool ValuesEqual(const void *a, const void *b) {
     }
 }
 
+// Visits each float of a value and its nested values, with a quaternion as one value.
+void ForEachFloat(auto &value, auto &&visit) {
+    using T = std::remove_cvref_t<decltype(value)>;
+    if constexpr (std::same_as<T, float> || std::same_as<T, numeric::quat>) visit(value);
+    else if constexpr (requires { T::ComponentCount; }) {
+        for (unsigned i = 0; i < T::ComponentCount; ++i) ForEachFloat(value[i], visit);
+    } else if constexpr (std::same_as<T, numeric::mat3> || std::same_as<T, numeric::mat4>) {
+        for (auto &column : value.Columns) ForEachFloat(column, visit);
+    } else if constexpr (requires { std::variant_size<T>::value; }) std::visit([&](auto &v) { ForEachFloat(v, visit); }, value);
+    else if constexpr (requires { value.has_value(); }) {
+        if (value) ForEachFloat(*value, visit);
+    } else if constexpr (requires { value.data(); value.size(); }) {
+        for (auto &v : value) ForEachFloat(v, visit);
+    } else if constexpr (requires { std::tuple_size<T>::value; }) std::apply([&](auto &...v) { (ForEachFloat(v, visit), ...); }, value);
+    else if constexpr (field::Walkable<T>) field::ForEach(value, [&](auto &v, auto) { ForEachFloat(v, visit); });
+}
+
+// Gives each float of `ours` within a relative 1e-5 of its counterpart in `theirs` the counterpart's value, and each quaternion within it of its counterpart or its negation.
+void SnapNear(auto &ours, const auto &theirs) {
+    std::vector<float> floats;
+    std::vector<numeric::quat> quats;
+    ForEachFloat(theirs, [&](const auto &v) {
+        if constexpr (std::same_as<std::remove_cvref_t<decltype(v)>, numeric::quat>) quats.push_back(v);
+        else floats.push_back(v);
+    });
+    const auto near = [](float x, float y) { return std::abs(x - y) <= 1e-5f * std::max({1.f, std::abs(x), std::abs(y)}); };
+    size_t f = 0, q = 0;
+    ForEachFloat(ours, [&](auto &v) {
+        if constexpr (std::same_as<std::remove_cvref_t<decltype(v)>, numeric::quat>) {
+            if (q < quats.size()) {
+                const auto &other = quats[q];
+                const auto within = [&](float sign) { return near(v.x, sign * other.x) && near(v.y, sign * other.y) && near(v.z, sign * other.z) && near(v.w, sign * other.w); };
+                if (within(1.f) || within(-1.f)) v = other;
+            }
+            ++q;
+        } else {
+            if (f < floats.size() && near(v, floats[f])) v = floats[f];
+            ++f;
+        }
+    });
+}
+
 // Returns nullptr for derived types without a valid comparator.
 template<typename C, bool Recorded>
 constexpr Comparator MakeComparator() {
@@ -212,6 +256,25 @@ void Add(Tables &tables) {
                     PrepareNative(value);
                     r.emplace_or_replace<C>(current, std::move(value));
                 }
+            };
+            entry.EqualThrough = [](const void *a, const void *b, const std::function<bool(state::Entity, state::Entity)> &match) {
+                auto theirs = CopyNative(*static_cast<const C *>(b));
+                std::vector<state::Entity> references;
+                state::ForEachEntity(theirs, [&](state::Entity &e) { references.push_back(e); });
+                auto ours = CopyNative(*static_cast<const C *>(a));
+                size_t i = 0;
+                bool matched = true;
+                // A reference pairs with the reference at its position, or else with the one it matches, since a map orders its keys by entity.
+                state::ForEachEntity(ours, [&](state::Entity &e) {
+                    if (i < references.size()) {
+                        if (match(e, references[i])) e = references[i];
+                        else if (const auto paired = std::ranges::find_if(references, [&](state::Entity r) { return match(e, r); }); paired != references.end()) e = *paired;
+                        else matched = false;
+                    }
+                    ++i;
+                });
+                SnapNear(ours, theirs);
+                return matched && i == references.size() && ValuesEqual<C, Recorded>(&ours, &theirs);
             };
             entry.CopyPage = [](const state::Table &table, uint32_t page) {
                 auto value = std::make_unique<ComponentPage<C>>();

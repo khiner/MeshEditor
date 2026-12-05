@@ -41,6 +41,9 @@ std::vector<state::Entity> TimeDependentMeshes(const state::Registry &);
 // Evaluates the graphs of the time-dependent meshes, and of the time-dependent meshes they read, at the frame without publishing.
 // Passes each mesh's record, in the order given, to `read`, then restores mesh storage exactly.
 void ReadAtFrame(state::Registry &, std::span<const state::Entity> meshes, int frame, const std::function<void(std::span<const uint32_t>)> &read);
+// Passes `read` the record holding the result of each node's first input, in the order given, or InvalidOffset where mesh storage no longer holds it, then restores mesh storage exactly.
+// A kept result reads from a copy of its state, since a later node of its path may have edited its record in place.
+void ReadNodeInputs(state::Registry &, std::span<const state::Entity> nodes, const std::function<void(std::span<const uint32_t>)> &read);
 // Adds the entities whose world transforms the pass published to the moved entities the next cook pass reads.
 // Call before the registry clears its changes.
 void RecordWorldTransformChanges(state::Registry &);

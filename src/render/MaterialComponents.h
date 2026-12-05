@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-struct PBRMaterial;
+#include "gpu/PBRMaterial.h"
 
 // A material node: the index of its record in the material buffer, and its name.
 // Index 0 is the default record, which draws a primitive without a material and has no node.
@@ -36,6 +36,28 @@ template<> inline constexpr field::SpecTable<MaterialPreview> Specs<MaterialPrev
     {&MaterialPreview::Shape, {.Help = "Object the preview draws the material on"}},
     {&MaterialPreview::World, {.Help = "Light the preview with the image light of the active viewport's scene"}},
 };
+// The primvar name of each texture coordinate set the material reads, by set index.
+struct MaterialUvSets {
+    std::vector<std::string> Names;
+};
+// The primvar name of a coordinate set index where a material holds none: "st" for the first set, and "st<index>" for the others.
+std::string UvSetName(uint32_t index);
+// A surface input of a material's source shader that neither its record nor its graph computes, with its source: a value's words in file order or its text, or the path of the output it connects to.
+struct SourceInput {
+    std::string Name, Type; // The MaterialX input name and type
+    std::vector<uint32_t> Words;
+    std::string Text;
+    bool Connected;
+    bool operator==(const SourceInput &) const = default;
+};
+// The source shader of a material built from a shading network, by its MaterialX declaration, and its inputs the material does not compute, by name.
+// The material's displacement, kept as an input named displacement, is no input of the shader, which is empty where it is the only input.
+struct MaterialSource {
+    std::string Shader;
+    std::vector<SourceInput> Inputs;
+    bool operator==(const MaterialSource &) const = default;
+};
+
 // Each material's entity by record index, with Null at the default record and at free indices.
 std::vector<state::Entity> MaterialsByIndex(const state::Registry &);
 state::Entity MaterialAt(const state::Registry &, uint32_t index);
@@ -69,6 +91,14 @@ struct MaterialVariantMappings {
     // Primitive-major optional material overrides indexed by variant.
     std::vector<std::vector<std::optional<state::Entity>>> Mappings;
 };
+
+// A record in glTF's model, and the inputs of the OpenPbr record it came from that glTF holds only approximately or not at all, by their open_pbr_surface names.
+struct GltfModel {
+    PBRMaterial Record;
+    std::vector<std::string> Lost;
+};
+// The record a glTF material holds of a record: a glTF record as it is, and an OpenPbr record through the reverse of MaterialX's translation to OpenPBR.
+GltfModel GltfModelOf(const PBRMaterial &);
 
 // The PbrFeature bits of the lobes the record's values and textures make live.
 uint32_t PbrFeaturesOf(const PBRMaterial &);

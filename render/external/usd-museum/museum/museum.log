@@ -1,0 +1,79 @@
+Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
+Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
+Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
+Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
+Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
+Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
+Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
+Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
+Warning: Articulation roots import as joints of their bodies
+Warning: Elliptic cone limits import as a limit about each swing axis
+Warning: Physics scenes after the first are left out
+Warning: The variant set glaze loads its selected variant and keeps the names of the others (6 prims)
+Warning: The variant set prop loads its selected variant and keeps the names of the others
+Warning: The variant set stock loads its selected variant and keeps the names of the others (2 prims)
+Warning: The variant set trim loads its selected variant and keeps the names of the others (2 prims)
+Warning: The variant set wrap loads its selected variant and keeps the names of the others (2 prims)
+Warning: AlienPlant prims import as Empties
+Warning: BasisCurves prims without points are left out (2 prims)
+Warning: Blend shape inbetweens are left out
+Warning: Capsules of two radii draw with their bottom radius
+Warning: Cubic BasisCurves are left out (2 prims)
+Warning: Cylinder prims of purpose guide are left out
+Warning: DeptBall prims import as Empties
+Warning: DomeLight_1 prims after the first visible dome are left out
+Warning: Dual quaternion skinning imports as linear skinning (3 prims)
+Warning: FancyLamp prims import as Empties
+Warning: HermiteCurves prims import as Empties
+Warning: Meshes of the loop subdivision scheme import as their polygons
+Warning: Model draw mode bounds is left out, so its models draw their geometry
+Warning: Model draw mode cards is left out, so its models draw their geometry (19 prims)
+Warning: Model draw mode origin is left out, so its models draw their geometry
+Warning: NurbsPatch prims import as Empties
+Warning: OldLamp prims import as Empties
+Warning: OpenVDBAsset prims import as Empties (4 prims)
+Warning: Point instancers without matching protoIndices and positions are left out
+Warning: Point instances with a prototype index past their instancer's prototypes are left out (33 prims)
+Warning: Preliminary_Action prims import as Empties
+Warning: Preliminary_Behavior prims import as Empties
+Warning: Preliminary_Text prims import as Empties
+Warning: Preliminary_Trigger prims import as Empties
+Warning: RenderPass prims import as Empties
+Warning: RenderSettings prims import as Empties
+Warning: SpatialAudio prims import as Empties
+Warning: Sphere prims of point instancer prototypes no instance uses are left out (2 prims)
+Warning: TetMesh prims import as Empties (2 prims)
+Warning: The SkelAnimation /museum/wings/animation/characters/skinning/Hero/Performer/Anim_HoldPose is read by no skeleton or mesh binding, so it is left out
+Warning: The SkelAnimation /museum/wings/animation/characters/skinning/Hero/Performer/Anim_SoliloquyInPlace is read by no skeleton or mesh binding, so it is left out
+Warning: The SkelAnimation /museum/wings/instancing/crowds/crowds/Audience/Anims/ArmsUp is read by no skeleton or mesh binding, so it is left out
+Warning: Time-sampled points and normals import at the first time the points are sampled, or else at the default time (4 prims)
+Warning: Time-varying shape parameters import at their default values
+Warning: Volume prims import as Empties (2 prims)
+Warning: Xform prims below point instancers outside their prototypes are left out (31 prims)
+Warning: Xform prims of point instancer prototypes no instance uses are left out (4 prims)
+Warning: Xform prims of purpose proxy are left out
+Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'AssetInfo_Ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'Ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'Ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Shader '/museum/wings/materials/surfaces/networks/Pieces/asset/Looks/Flat/Flat' has no info:id, so the gprims that bind it take their display color
+Warning: Shader '/museum/wings/materials/surfaces/networks/Pieces/code/Looks/Flat/Flat' has no info:id, so the gprims that bind it take their display color
+Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
+VideoRecorder: 2304x1294 @ 24fps -> render/external/usd-museum/museum/museum.mp4
+VideoRecorder: wrote 72 frames

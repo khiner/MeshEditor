@@ -136,6 +136,8 @@ struct MeshTopologyJob {
     uint32_t CreaseEdgeAttribute DEFAULT(InvalidOffset);
     uint32_t CreaseVertexAttribute DEFAULT(InvalidOffset);
     uint32_t HoleAttribute DEFAULT(InvalidOffset);
+    // A non-manifold subdivision's base vertex count, below which each level's vertices are the base vertices' descendants, whose non-manifold topology sharpens them, and zero for any other job.
+    uint32_t BaseVertexCount DEFAULT();
     // The output's Bool attributes of the node outputs the job writes, by output index, true at each output element of the output's set.
     // OutputDomains holds each output's AttributeDomain in four bits, or NoTopologyOutput for none.
     GpuArray<NamedAttributeRef, MaxTopologyOutputs> Outputs DEFAULT();

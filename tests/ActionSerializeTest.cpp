@@ -23,6 +23,8 @@
 #include "snapshot/SnapshotRoles.h"
 #include "timeline/TimelineTheme.h"
 #include "ui/InterfaceTheme.h"
+#include "usd/Kept.h"
+#include "usd/UsdSchema.h"
 #include "viewport/FrameState.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/ViewCameraSerialize.h"
@@ -78,8 +80,10 @@ concept Set = requires { typename T::key_type; } && !Map<T>;
 
 // Writes a distinct value into every member of a payload, so a round trip that drops or defaults a member shows.
 // A variant takes its last alternative and a null owning pointer takes a filled value, since zpp::bits serializes neither a null pointer nor an empty choice.
+// A map nested in MaxMapDepth filled maps stays empty, so a type that holds a map of itself ends.
 struct Filler {
-    uint32_t Next{1};
+    static constexpr uint32_t MaxMapDepth{6};
+    uint32_t Next{1}, MapDepth{0};
     static constexpr auto kind() { return zpp::bits::kind::in; }
     zpp::bits::errc operator()(auto &...values) {
         (Fill(values), ...);
@@ -95,6 +99,8 @@ struct Filler {
             value.resize(2);
             for (auto &element : value) Fill(element);
         } else if constexpr (Map<T>) {
+            if (MapDepth == MaxMapDepth) return;
+            ++MapDepth;
             for (int i = 0; i < 2; ++i) {
                 typename T::key_type key{};
                 typename T::mapped_type mapped{};
@@ -102,6 +108,7 @@ struct Filler {
                 Fill(mapped);
                 value.emplace(std::move(key), std::move(mapped));
             }
+            --MapDepth;
         } else if constexpr (Set<T>) {
             for (int i = 0; i < 2; ++i) {
                 typename T::key_type key{};
@@ -135,18 +142,21 @@ struct Filler {
     }
 };
 
-template<class T> constexpr bool Fillable = [] {
-    if constexpr (!requires { sizeof(T); }) return false;
+// A type inside its own members is fillable when the enclosing evaluation finds it so.
+template<class T, class... Outer> constexpr bool FillableIn = [] {
+    if constexpr ((std::same_as<T, Outer> || ...)) return true;
+    else if constexpr (!requires { sizeof(T); }) return false;
     else if constexpr (!std::is_default_constructible_v<T>) return false;
     else if constexpr (std::is_arithmetic_v<T> || std::is_enum_v<T> || std::same_as<T, std::string> || std::same_as<T, std::filesystem::path>) return true;
-    else if constexpr (IsVector<T> || IsArray<T> || IsOptional<T> || Set<T>) return Fillable<typename T::value_type>;
-    else if constexpr (Map<T>) return Fillable<typename T::key_type> && Fillable<typename T::mapped_type>;
-    else if constexpr (IsUniquePtr<T>) return Fillable<typename T::element_type>;
-    else if constexpr (IsVariant<T>) return Fillable<std::variant_alternative_t<std::variant_size_v<T> - 1, T>>;
+    else if constexpr (IsVector<T> || IsArray<T> || IsOptional<T> || Set<T>) return FillableIn<typename T::value_type, T, Outer...>;
+    else if constexpr (Map<T>) return FillableIn<typename T::key_type, T, Outer...> && FillableIn<typename T::mapped_type, T, Outer...>;
+    else if constexpr (IsUniquePtr<T>) return FillableIn<typename T::element_type, T, Outer...>;
+    else if constexpr (IsVariant<T>) return FillableIn<std::variant_alternative_t<std::variant_size_v<T> - 1, T>, T, Outer...>;
     else if constexpr (Components<T> || Matrix<T> || std::is_empty_v<T> || requires(Filler &f, T &v) { serialize(f, v); }) return true;
-    else if constexpr (std::is_aggregate_v<T>) return zpp::bits::access::visit_members_types<T>([]<class... M>() { return std::bool_constant<(Fillable<std::remove_cvref_t<M>> && ...)>{}; })();
+    else if constexpr (std::is_aggregate_v<T>) return zpp::bits::access::visit_members_types<T>([]<class... M>() { return std::bool_constant<(FillableIn<std::remove_cvref_t<M>, T, Outer...> && ...)>{}; })();
     else return false;
 }();
+template<class T> constexpr bool Fillable = FillableIn<T>;
 
 // Restores the references a decode follows, which a generic fill leaves dangling.
 void Repair(Armature &armature) {
@@ -215,7 +225,7 @@ const boost::ut::suite ActionSerialize = [] {
         };
         std::apply(
             [&](auto... schemas) { (ForEachType(schemas, check), ...); },
-            std::tuple<action::ActionSchema, AnimationSchema, ArmatureSchema, AudioSchema, GltfSchema, GpuSchema, MeshSchema, PhysicsSchema, GraphSchema, RenderSchema, SceneSchema, SelectionSchema, TimelineSchema, UiSchema, ViewportSchema>{}
+            std::tuple<action::ActionSchema, AnimationSchema, ArmatureSchema, AudioSchema, GltfSchema, GpuSchema, MeshSchema, PhysicsSchema, GraphSchema, RenderSchema, SceneSchema, SelectionSchema, TimelineSchema, UiSchema, UsdSchema, ViewportSchema>{}
         );
         expect(checked == snapshot::TypesOf(snapshot::Role::Persistent).size() + snapshot::TypesOf(snapshot::Role::Workspace).size()) << "a domain schema with recorded types is missing from the list";
     };

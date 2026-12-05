@@ -9,7 +9,7 @@
 using numeric::vec2, numeric::vec3, numeric::vec4;
 
 // The elements a source channel holds one value for: vertices, face corners in face loop order, or faces.
-// An Edge channel holds at each face corner the value of the edge to it from the previous corner of its face.
+// An Edge channel holds at each face corner the value of the edge to it from the previous corner of its face, then a custom attribute's one value at each wire edge.
 enum class SourceDomain : uint8_t {
     Vertex,
     Corner,
@@ -36,6 +36,7 @@ struct HeldShading {
     std::vector<uint8_t> FlatFaces; // By face, where 1 marks a flat-shaded face
     std::vector<uint8_t> SharpEdges; // By face corner, where 1 marks the edge to it from the previous corner sharp
     std::vector<CustomNormal> CornerNormals; // By face corner, or empty without custom normals
+    bool AuthoredNormals{true}; // Whether the record's normals are authored
 };
 
 // A mesh source's channels, each in its own domain.

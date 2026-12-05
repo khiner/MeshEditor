@@ -1105,7 +1105,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     uint64_t hit_instances{};
     if (viewport.Shading.Traces && draw_scene) {
         if (!viewport.Rays) viewport.Rays = std::make_unique<RayTracingScene>(chain.Cmd.Ctx);
-        hit_instances = viewport.Rays->Build(chain, meshes, buffers, ray_view, materials, instance_states, r, pipelines.Main);
+        hit_instances = viewport.Rays->Build(chain, meshes, buffers, ray_view, materials, instance_states, scene_buffers.Links.GetSpan<uint32_t>(), r, pipelines.Main);
         ray_view.RayInstanceCount = viewport.Rays->InstanceCount();
     }
     ray_view.RayActive = ray_tracing;
@@ -1205,7 +1205,10 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         append(materials);
         append(buffers.ViewportThemeUBO.GetSpan<std::byte>());
         append(viewport.WorkspaceLightsUBO.GetSpan<std::byte>());
-        for (const auto [_, shown] : r.view<const SceneBuffers>().each()) append(shown.States.GetSpan<std::byte>());
+        for (const auto [_, shown] : r.view<const SceneBuffers>().each()) {
+            append(shown.States.GetSpan<std::byte>());
+            append(shown.Links.GetSpan<std::byte>());
+        }
         for (const auto &texture : r.Resources.get<const TextureStore>().Textures) {
             append(std::array{uint64_t(texture.Slot), texture.Texture ? (*texture.Texture)->gpuResourceID()._impl : 0u, texture.View ? (*texture.View)->gpuResourceID()._impl : 0u});
         }
@@ -2351,7 +2354,7 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
     const auto scene = SceneOf(r, viewport_entity);
     const auto *image_light = r.try_get<const ImageLight>(scene);
     const auto ibl = use_scene_world ? MakeIblSamplers(SceneWorld(environments, image_light)) : StudioIbl(r, r.get<const StudioEnvironment>(viewport_entity).Name);
-    const float env_intensity = use_scene_world && image_light ? image_light->Intensity : active_lighting.EnvIntensity;
+    const vec3 env_intensity = use_scene_world && image_light ? image_light->Intensity * image_light->Tint : vec3{active_lighting.EnvIntensity};
     const mat3 env_rotation = [&]() -> mat3 {
         if (use_scene_world) return image_light ? ToMat3(image_light->Rotation) : mat3{1.f};
         const float radians = active_lighting.EnvRotationDegrees * (Pi / 180.f);
@@ -2373,6 +2376,8 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .RayTransmissionShadows = settings.RayTracing.TransmissionShadows,
         .LightCount = scene_buffers.Lights.Count<LightRecord>(),
         .LightSlot = scene_buffers.Lights.Slot,
+        .InstanceLinkSlot = scene_buffers.Links.Slot,
+        .EnvironmentShadowCells = use_scene_world ? scene_buffers.EnvironmentShadowCells : 0u,
         .UseSceneLightsRender = use_scene_lights ? 1u : 0u,
         .BackfaceCulling = is_pbr_mode                                                         ? BackfaceCullingMode::Material :
             settings.ViewportShading == ViewportShadingMode::Solid && settings.BackfaceCulling ? BackfaceCullingMode::Always :
@@ -2460,6 +2465,7 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     }
     if (lighting.UseSceneLights) features |= PbrFeature::SceneLights;
     if (std::ranges::any_of(lights, [](const auto &light) { return IsAreaLight(light.Type); })) features |= PbrFeature::AreaLights;
+    if (std::ranges::any_of(lights, [](const auto &light) { return light.LightCells != 0u || light.ShadowCells != 0u; })) features |= PbrFeature::LightLinks;
     if (buffers.DrawsNonTriangles()) features |= PbrFeature::NonTriangleTopology;
     shading.Traces = AsksRays(display) && TracesRays(r.Resources.get<const mtl::Context>());
     if (shading.Traces) {

@@ -157,7 +157,7 @@ void RayTracingScene::Bind(mtl::Command &cmd, uint64_t hit_instances) const {
     cmd.SetBuffer(*Data->Environment, 0, 8);
     cmd.SetBuffer(*Data->Motion, 0, 10);
 }
-uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, const GpuBuffers &buffers, const SceneViewUBO &view, std::span<const PBRMaterial> materials, std::span<const uint8_t> states, const state::Registry &registry, const MainPipeline &pipelines) {
+uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, const GpuBuffers &buffers, const SceneViewUBO &view, std::span<const PBRMaterial> materials, std::span<const uint8_t> states, std::span<const uint32_t> link_cells, const state::Registry &registry, const MainPipeline &pipelines) {
     const profile::CpuScope scope{"BuildRayTracingScene"};
     // Frame submissions complete before the next frame mutates the shared scene arenas.
     auto &out = *Data;
@@ -332,7 +332,8 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
                 break;
             }
         }
-        descriptor.mask = volume_material != InvalidOffset ? 3u : 1u;
+        const uint32_t cell = slot < link_cells.size() ? link_cells[slot] : 0u;
+        descriptor.mask = (cell != 0u ? cell : 1u) | (volume_material != InvalidOffset ? 2u : 0u);
         descriptor.accelerationStructureID = cached.Acceleration->Handle->gpuResourceID();
         native.push_back(descriptor);
         mappings.push_back({slot, cached.TriangleOffset, volume_material});

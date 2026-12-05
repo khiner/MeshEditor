@@ -1,0 +1,117 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+)
+
+class Xform "_Prop"
+{
+    def Mesh "Geom" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        rel material:binding = </_Prop/Look>
+    }
+
+    def Material "Look"
+    {
+    }
+}
+
+class Xform "_Leaf"
+{
+    def Mesh "Geom"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    }
+}
+
+class Xform "_Branch"
+{
+    def "Leaf" (
+        instanceable = true
+        prepend references = </_Leaf>
+    )
+    {
+        double3 xformOp:translate = (0, 1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+
+def Xform "World"
+{
+    def "A" (
+        instanceable = true
+        prepend references = </_Prop>
+    )
+    {
+        double3 xformOp:translate = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def "B" (
+        instanceable = true
+        prepend references = </_Prop>
+    )
+    {
+        double3 xformOp:translate = (2, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def "C" (
+        instanceable = true
+        prepend references = @./composition_asset.usda@
+    )
+    {
+    }
+
+    def "D" (
+        instanceable = true
+        prepend references = @./composition_asset.usda@
+    )
+    {
+    }
+
+    # The stage instances the leaf before the branch that holds an instance of it.
+    def "Leaf" (
+        instanceable = true
+        prepend references = </_Leaf>
+    )
+    {
+    }
+
+    def "Branch" (
+        instanceable = true
+        prepend references = </_Branch>
+    )
+    {
+        double3 xformOp:translate = (2, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def PointInstancer "Scatter"
+    {
+        point3f[] positions = [(0, 0, 0), (2, 0, 0), (4, 0, 0), (6, 0, 0)]
+        quath[] orientations = [(1, 0, 0, 0), (0.7071, 0, 0.7071, 0), (1, 0, 0, 0), (0, 0, 1, 0)]
+        quatf[] orientationsf = [(1, 0, 0, 0), (0.7071, 0.7071, 0, 0), (1, 0, 0, 0), (0, 0, 1, 0)]
+        float3[] scales = [(1, 1, 1), (2, 2, 2), (1, 0.5, 1), (1, 1, 1)]
+        int[] protoIndices = [0, 1, 0, 1]
+        int64[] invisibleIds = [3]
+        rel prototypes = [</World/Scatter/Protos/Box>, </World/Scatter/Protos/Ball>]
+
+        def Scope "Protos"
+        {
+            def Cube "Box"
+            {
+            }
+
+            def Sphere "Ball"
+            {
+            }
+        }
+    }
+}

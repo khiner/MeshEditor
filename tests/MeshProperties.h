@@ -136,4 +136,13 @@ inline std::optional<double> EnclosedVolume(const Mesh &mesh) {
     }
     return std::abs(volume);
 }
+// The diagonal length of the points' bounding box, or zero without points.
+inline double Extent(std::span<const numeric::dvec3> points) {
+    numeric::dvec3 lo{1e300, 1e300, 1e300}, hi = -lo;
+    for (const auto p : points) {
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+    }
+    return points.empty() ? 0.0 : Length(hi - lo);
+}
 } // namespace test

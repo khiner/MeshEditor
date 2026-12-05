@@ -28,7 +28,7 @@ inline eevee_glass::Closure PrepareGlass(const thread PbrContext &ctx, const thr
     cl.N = ctx.GetNormalInfo<false>(m).n;
     cl.V = ctx.ViewDirection();
     cl.Position = ctx.In.WorldPosition;
-    cl.Ior = max(m.Ior, 1.0f);
+    cl.Ior = max(ctx.Ior(m), 1.0f);
     const float2 mr = saturate(ctx.MetallicRoughness(m));
     cl.Roughness = mr.y;
     cl.Fraction = saturate(ctx.Transmission(m)) * (1.0f - mr.x);
@@ -37,6 +37,8 @@ inline eevee_glass::Closure PrepareGlass(const thread PbrContext &ctx, const thr
     float3 tint = float3(m.BaseColorFactor.rgb) * ctx.In.VertexColor.rgb;
     if (ctx.Samples(m.BaseColorTexture, PbrInput::BaseColor)) tint *= ctx.SampleTexture(m.BaseColorTexture).rgb;
     if (ctx.Computes(PbrInput::BaseColor)) tint = ctx.Computed3(PbrInput::BaseColor) * ctx.In.VertexColor.rgb;
+    // OpenPBR's transmission color tints the surface without a depth, and else the volume absorbs it.
+    if (EnableOpenPbr && m.Model == SurfaceModel::OpenPbr) tint = m.Volume.AttenuationDistance > 0.0f ? float3(1) : float3(m.Volume.AttenuationColor);
     tint = max(tint, 0.0f);
     const float4 specular = ctx.SpecularColorStrength(m);
     const float nv = saturate(dot(cl.N, cl.V));
@@ -145,6 +147,14 @@ inline float RayBlendAlpha(const thread Scene &scene, const thread DecodedSurfac
     }
     return RaySurfaceAlpha(scene, surface, m);
 }
+// The environment light along a ray past its first surface, when the environment's shadow link excludes that surface's link cell.
+// The ray carries this light besides the surface's own.
+inline float3 LinkedEnvironment(const thread Scene &scene, const thread RayScene &rt, const thread DecodedSurface &surface, float3 direction) {
+    const uint cells = scene.View.EnvironmentShadowCells;
+    if (cells == 0u || (cells & BindlessBuffer(uint, scene.B, scene.View.InstanceLinkSlot)[surface.InstanceSlot]) == 0u) return float3(0);
+    const float3 origin = RayOrigin(surface.V.WorldPosition, surface.GeometricNormal, direction);
+    return RayOccluded(scene, rt.Geometry(~cells), origin, direction, INFINITY, false, false) ? float3(0) : getSpecularSample(scene, direction, 0.0f).rgb;
+}
 // A camera pixel, whose list of blended fragments holds the inputs their patterns computed.
 struct RayCameraPixel {
     uint2 Pixel;
@@ -179,6 +189,7 @@ inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene 
             else result += throughput * getSpecularSample(scene, direction, 0.0f).rgb;
             break;
         }
+        if (!camera_hole && depth == 0u) result += throughput * LinkedEnvironment(scene, rt, surface, direction);
         device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[surface.V.MaterialIndex];
         const uint word = depth == 0u && pattern_word != 0u ? pattern_word : camera && identity.x != InvalidOffset ? LayerPatternWord(scene, rt, *camera, identity, surface.V.MaterialIndex) : 0u;
         const float coverage = EnableAlphaBlend && m.AlphaMode == MaterialAlphaMode::Blend ? clamp(RayBlendAlpha(scene, surface, m, word), 0.0f, 1.0f) : 1.0f;
@@ -210,7 +221,7 @@ inline void DeferPatternHit(device uint *hits, device RayLightingSample &sample,
 // Selection probabilities of the lobes a traced ray samples, in proportion to their weighted albedos.
 // The diffuse lobe transmits the `Transmitted` fraction of its samples.
 struct RayLobeWeights {
-    float Diffuse, Specular, Sheen, Coat, Transmitted;
+    float Diffuse, Specular, Sheen, Coat, Transmitted, Fuzz;
 };
 __attribute__((always_inline)) inline RayLobeWeights SampleWeights(const thread PbrClosure &cl, float reflection_weight) {
     constexpr float3 Average(1.0f / 3.0f);
@@ -220,21 +231,24 @@ __attribute__((always_inline)) inline RayLobeWeights SampleWeights(const thread 
     const float specular = glossy ? dot(cl.SpecularAlbedo, Average) : 0.0f;
     const float sheen = glossy && cl.HasSheen ? dot(cl.SheenWeight, Average) * cl.SheenAlbedo : 0.0f;
     const float coat = glossy && cl.HasClearcoat ? cl.CoatAlbedo : 0.0f;
-    const float diffuse = reflected + transmitted, total = diffuse + specular + sheen + coat;
+    const float fuzz = EnableFuzz && glossy && cl.HasFuzz ? dot(cl.FuzzWeight, Average) * cl.FuzzAlbedo : 0.0f;
+    const float diffuse = reflected + transmitted, total = diffuse + specular + sheen + coat + fuzz;
     const float scale = total > 0.0f ? 1.0f / total : 0.0f;
-    return {diffuse * scale, specular * scale, sheen * scale, coat * scale, diffuse > 0.0f ? transmitted / diffuse : 0.0f};
+    return {diffuse * scale, specular * scale, sheen * scale, coat * scale, diffuse > 0.0f ? transmitted / diffuse : 0.0f, fuzz * scale};
 }
 __attribute__((always_inline)) inline float SamplePdf(const thread PbrClosure &cl, RayLobeWeights weights, float3 L) {
     return (weights.Diffuse > 0.0f ? weights.Diffuse * DiffusePdf(cl.N, L, weights.Transmitted) : 0.0f) +
         (weights.Specular > 0.0f ? weights.Specular * GgxPdf(cl.N, cl.V, L, GgxAlpha(cl.Roughness)) : 0.0f) +
         (weights.Sheen > 0.0f ? weights.Sheen * SheenPdf(cl.N, L) : 0.0f) +
-        (weights.Coat > 0.0f ? weights.Coat * GgxPdf(cl.ClearcoatN, cl.V, L, GgxAlpha(cl.ClearcoatRoughness)) : 0.0f);
+        (weights.Coat > 0.0f ? weights.Coat * GgxPdf(cl.ClearcoatN, cl.V, L, GgxAlpha(cl.ClearcoatRoughness)) : 0.0f) +
+        (EnableFuzz && weights.Fuzz > 0.0f ? weights.Fuzz * FuzzDistribution(cl.N, cl.V, L, cl.FuzzRoughness) : 0.0f);
 }
 // Samples a direction from the lobe that `component` selects, or returns zero for a sample the lobe rejects.
 __attribute__((always_inline)) inline float3 SampleLobe(const thread PbrClosure &cl, RayLobeWeights weights, float2 u, float component) {
     if (component < weights.Diffuse) return DiffuseSample(cl.N, u, component < weights.Diffuse * weights.Transmitted);
     if (component < weights.Diffuse + weights.Sheen) return SheenSample(cl.N, u);
-    const bool coat = component >= weights.Diffuse + weights.Sheen + weights.Specular;
+    if (EnableFuzz && component < weights.Diffuse + weights.Sheen + weights.Fuzz) return FuzzSample(cl.N, cl.V, cl.FuzzRoughness, u);
+    const bool coat = component >= weights.Diffuse + weights.Sheen + weights.Fuzz + weights.Specular;
     const float3 n = coat ? cl.ClearcoatN : cl.N;
     const auto sample = GgxSample(n, cl.V, GgxAlpha(coat ? cl.ClearcoatRoughness : cl.Roughness), u);
     return sample.pdf > 0.0f ? sample.direction : float3(0);
@@ -273,7 +287,7 @@ inline float3 ShadeIndirect(const thread Scene &scene, const thread PbrContext &
         const float2 u = float2(RayRandom(rng), RayRandom(rng));
         const float component = RayRandom(rng);
         float3 L = SampleLobe(cl, weights, u, component);
-        const float environment_weight = view.EnvIntensity > 0.0f && (weights.Diffuse > 0.0f || weights.Sheen > 0.0f || cl.Roughness > 0.15f) ? 0.5f : 0.0f;
+        const float environment_weight = any(float3(view.EnvIntensity) > 0.0f) && (weights.Diffuse > 0.0f || weights.Sheen > 0.0f || weights.Fuzz > 0.0f || cl.Roughness > 0.15f) ? 0.5f : 0.0f;
         if (RayRandom(rng) < environment_weight) L = transpose(view.EnvRotation.Unpack()) * SampleRayEnvironment(rt.Environment, float2(RayRandom(rng), RayRandom(rng)));
         const float pdf = (1.0f - environment_weight) * SamplePdf(cl, weights, L) + environment_weight * RayEnvironmentPdf(rt.Environment, view.EnvRotation.Unpack() * L);
         if (pdf <= 0.0f || !SampleFacing(ctx, cl, L)) continue;
@@ -311,9 +325,11 @@ inline void ShadeReuse(const thread Scene &scene, const thread PbrContext &ctx, 
     }
 }
 
-// Anisotropic reflection takes the per-sample path, since its lobe has no sample of its own.
+// Anisotropic reflection takes the per-sample path, since its lobe has no sample of its own, and so do OpenPBR's fuzz and rough diffuse lobes, which the deferred lobes lack.
 inline bool DeferredOpaque(device const PBRMaterial &m) {
-    return !m.Unlit && m.Transmission.Factor == 0.0f && !(EnableAnisotropy && m.Anisotropy.Strength != 0.0f);
+    const bool open_pbr = EnableOpenPbr && m.Model == SurfaceModel::OpenPbr;
+    return !m.Unlit && m.Transmission.Factor == 0.0f && !(EnableAnisotropy && m.Anisotropy.Strength != 0.0f) &&
+        !(open_pbr && ((EnableFuzz && m.OpenPbr.FuzzWeight > 0.0f) || (EnableDiffuseRoughness && m.OpenPbr.DiffuseRoughness > 0.0f)));
 }
 // The closure of a surface on the deferred ray path: the weights of its GGX reflection and its diffuse reflection, which the traced light of each lobe multiplies.
 struct DeferredClosure {

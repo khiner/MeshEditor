@@ -55,9 +55,18 @@ void RegisterRenderStoreHandlers(state::Registry &r) {
         const auto store_id = r.get<const TalliedRecord>(e).StoreId;
         if (const auto owner = MeshEntityOf(r, store_id); owner == state::Null || owner == e) r.Resources.get<GpuBuffers>().Retally(store_id, {});
     }>();
+    // The names of the images holding their bytes follow the images.
+    r.Resources.emplace<EmbeddedImageNames>();
+    r.on_construct<Image, [](state::Registry &r, state::Entity e) {
+        if (const auto &image = r.get<const Image>(e); std::holds_alternative<std::vector<std::byte>>(image.Source)) ++r.Resources.get<EmbeddedImageNames>().Counts[image.Name];
+    }>();
+    r.on_update<Image, [](state::Registry &r, state::Entity) { r.Resources.get<EmbeddedImageNames>().Stale = true; }>();
     // An image's texture slot goes with it, and a restore reserves the slots of the images it keeps.
     r.on_destroy<Image, [](state::Registry &r, state::Entity e) {
-        if (!r.Restoring && r.get<const Image>(e).Slot != InvalidSlot) r.Resources.get<mtl::BindlessSet>().Release({SlotType::Texture, r.get<const Image>(e).Slot});
+        const auto &image = r.get<const Image>(e);
+        if (!r.Restoring && image.Slot != InvalidSlot) r.Resources.get<mtl::BindlessSet>().Release({SlotType::Texture, image.Slot});
+        auto &names = r.Resources.get<EmbeddedImageNames>();
+        if (const auto found = names.Counts.find(image.Name); std::holds_alternative<std::vector<std::byte>>(image.Source) && found != names.Counts.end() && --found->second == 0u) names.Counts.erase(found);
     }>();
     r.on_destroy<RenderInstance, [](state::Registry &r, state::Entity e) {
         const auto &ri = r.get<const RenderInstance>(e);

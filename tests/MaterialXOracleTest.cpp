@@ -22,12 +22,16 @@ constexpr uint32_t ValueSets{32};
 constexpr uint32_t GridSize{16};
 
 // Nodes with value outputs that one side cannot evaluate yet, and why.
-const std::array<std::pair<std::vector<std::string_view>, std::string_view>, 5> Skipped{{
+const std::array<std::pair<std::vector<std::string_view>, std::string_view>, 9> Skipped{{
     {{"blur"}, "MaterialX passes the input through, which the specification's blur gives only at size zero."},
     {{"bitangent"}, "Reads a bitangent, which no domain stores."},
     {{"viewdirection", "gooch_shade"}, "Reads the view direction, which no domain has."},
     {{"elementindex"}, "MaterialX has no implementation of MeshEditor's own source."},
     {{"convertdomain", "curvature", "boundary", "linked", "adjacent", "edgeloop", "edgering", "selection"}, "MaterialX has no implementation of MeshEditor's own stored-field ops."},
+    {{"gltf_normalmap"}, "Its normalmap reads the bitangent, which no domain stores."},
+    {{"UsdPrimvarReader"}, "Reads the primvar its varname input holds, which the test graph sets none of."},
+    {{"open_pbr_surface_to_standard_surface", "standard_surface_to_gltf_pbr", "standard_surface_to_open_pbr_surface", "standard_surface_to_UsdPreviewSurface"}, "Its outputs exceed the words a program outputs."},
+    {{"chiang_hair_absorption_from_color", "chiang_hair_roughness", "deon_hair_absorption_from_melanin"}, "MaterialX's implementation calls an environment lookup that its generated stage of a value leaves undefined."},
 }};
 
 bool IsSkipped(std::string_view node) {
@@ -38,11 +42,11 @@ bool IsMatrix(mx::Type type) { return type == mx::Type::Matrix33 || type == mx::
 // Every image input reads the test image, a grid of this many texels along each side.
 constexpr uint32_t ImageSize{8};
 
-// The reference library: MaterialX's standard libraries MeshEditor loads and MeshEditor's own nodes, read by MaterialX.
+// The reference library: MaterialX's libraries MeshEditor loads and MeshEditor's own nodes, read by MaterialX.
 const ref::DocumentPtr &ReferenceLibrary() {
     static const auto library = [] {
         auto doc = ref::createDocument();
-        ref::loadLibraries({"libraries/targets", "libraries/stdlib", "libraries/cmlib", "libraries/nprlib"}, ref::FileSearchPath{MESHEDITOR_SOURCE_DIR "/lib/materialx"}, doc);
+        ref::loadLibraries({"libraries/targets", "libraries/stdlib", "libraries/cmlib", "libraries/nprlib", "libraries/pbrlib", "libraries/bxdf"}, ref::FileSearchPath{MESHEDITOR_SOURCE_DIR "/lib/materialx"}, doc);
         ref::loadLibraries({"res/nodes"}, ref::FileSearchPath{MESHEDITOR_SOURCE_DIR}, doc);
         return doc;
     }();
@@ -265,7 +269,7 @@ TestGraph DeclarationGraph(const mx::Library &lib, uint32_t declaration, Inputs 
 // The graph of the sample a material record takes of the image, whose varying value literals the program reads from its value block.
 // A uniform input keeps its literal, whose value the reference generator reads.
 TestGraph TextureTestGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type type, std::optional<uint32_t> channel) {
-    TestGraph t{.Graph = ops::TextureGraph(lib, texture, type, channel), .Images = 1u};
+    TestGraph t{.Graph = ops::TextureGraph(lib, texture, type, channel, false), .Images = 1u};
     for (uint32_t n = 0; n < t.Graph.Nodes.size(); ++n) {
         const auto &d = lib.Declarations[std::get<uint32_t>(t.Graph.Nodes[n].Op)];
         for (auto &[name, source] : t.Graph.Nodes[n].Inputs) {
@@ -448,6 +452,8 @@ ReferenceShader GenerateReference(const mx::Library &lib, const TestGraph &t) {
     ref::GenContext context{generator};
     // MeshEditor's images have their first row at the top, so texture coordinates flip.
     context.getOptions().fileTextureVerticalFlip = true;
+    // The test graphs have no lighting, and the library's shading nodes would otherwise bring in environment lookups the generated stage leaves undefined.
+    context.getOptions().hwSpecularEnvironmentMethod = ref::SPECULAR_ENVIRONMENT_NONE;
     context.registerSourceCodeSearchPath(ref::FilePath{MESHEDITOR_SOURCE_DIR "/lib/materialx"});
     context.registerSourceCodeSearchPath(ref::FilePath{MESHEDITOR_SOURCE_DIR});
     ref::ShaderPtr shader;
@@ -563,7 +569,12 @@ const boost::ut::suite MaterialXOracle = [] {
         const auto &lib = mx::Libraries();
         const auto &library = ReferenceLibrary();
         auto names = lib.Declarations | std::views::transform(&mx::Declaration::Name) | std::ranges::to<std::vector>();
-        auto reference_names = library->getNodeDefs() | std::views::transform([](const auto &d) { return d->getName(); }) | std::ranges::to<std::vector>();
+        // MeshEditor leaves out the declarations that pass closures.
+        const auto closure = [](const ref::NodeDefPtr &d) {
+            return std::ranges::any_of(d->getActiveInputs(), [](const auto &p) { return p->getType() == "BSDF" || p->getType() == "EDF" || p->getType() == "VDF"; }) ||
+                std::ranges::any_of(d->getActiveOutputs(), [](const auto &p) { return p->getType() == "BSDF" || p->getType() == "EDF" || p->getType() == "VDF"; });
+        };
+        auto reference_names = library->getNodeDefs() | std::views::filter([&](const auto &d) { return !closure(d); }) | std::views::transform([](const auto &d) { return d->getName(); }) | std::ranges::to<std::vector>();
         std::ranges::sort(names);
         std::ranges::sort(reference_names);
         expect(names == reference_names);
@@ -607,6 +618,9 @@ const boost::ut::suite MaterialXOracle = [] {
                 if (!resolved || reference(d, inputs, *resolved) != lib.Declarations[resolved->Declaration].Name) return {};
                 return lib.Declarations[resolved->Declaration].Name;
             };
+            // A declaration of a node's other version than its default resolves to the default, as the reference's does.
+            const auto reference = ReferenceLibrary()->getNodeDef(d.Name);
+            if (!reference->getVersionString().empty() && !reference->getDefaultVersion()) continue;
             expect(resolve(own) == d.Name && std::ranges::none_of(ops::Resolve(lib, d.Node, own, output)->Conversions, [](const auto &c) { return c.has_value(); })) << d.Name;
             for (size_t i = 0; i < own.size(); ++i) {
                 for (const auto &[from, to] : signatures) {
@@ -773,7 +787,7 @@ const boost::ut::suite MaterialXOracle = [] {
         }
 
         std::vector<ReferenceShader> shaders;
-        for (const auto &c : cases) shaders.push_back(GenerateReference(lib, c.Test));
+        for (const auto &c : cases) shaders.push_back(c.Declaration && IsSkipped(lib.Declarations[*c.Declaration].Node) ? ReferenceShader{.Error = "skipped"} : GenerateReference(lib, c.Test));
         const auto &ctx = f.Context;
         // Consecutive shaders share a library, one per core, each shader in its own namespace, and the library's kernel evaluates the shader it is given.
         const auto library_count = std::min(uint32_t(cases.size()), std::max(std::thread::hardware_concurrency(), 1u));
@@ -783,9 +797,6 @@ const boost::ut::suite MaterialXOracle = [] {
         for (uint32_t l = 0; l < library_count; ++l) std::fill(library_of.begin() + first(l), library_of.begin() + first(l + 1), l);
         {
             const mtl::AutoreleaseScope pool;
-            const auto compiler_descriptor = NS::TransferPtr(MTL4::CompilerDescriptor::alloc()->init());
-            NS::Error *compiler_error = nullptr;
-            const auto compiler = NS::TransferPtr(ctx.Device->newCompiler(compiler_descriptor.get(), &compiler_error));
             const auto options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
             options->setMathMode(MTL::MathModeSafe);
             ParallelFor(library_count, [&](uint32_t l) {
@@ -813,7 +824,7 @@ const boost::ut::suite MaterialXOracle = [] {
                 function->setLibrary(library.get());
                 const auto descriptor = NS::TransferPtr(MTL4::ComputePipelineDescriptor::alloc()->init());
                 descriptor->setComputeFunctionDescriptor(function.get());
-                pipelines[l] = NS::TransferPtr(compiler->newComputePipelineState(descriptor.get(), nullptr, &error));
+                pipelines[l] = NS::TransferPtr(f.Programs.Compiler->newComputePipelineState(descriptor.get(), nullptr, &error));
                 if (!pipelines[l]) fail(error);
             });
         }

@@ -1,0 +1,189 @@
+#usda 1.0
+(
+    customLayerData = {
+        string creator = "MeshEditor fixtures"
+        dictionary nested = {
+            int count = 3
+            double scale = 0.25
+        }
+    }
+    defaultPrim = "World"
+    doc = "One attribute of every value type."
+    endTimeCode = 24
+    framesPerSecond = 24
+    startTimeCode = 1
+    timeCodesPerSecond = 24
+)
+
+def Xform "World" (
+    assetInfo = {
+        asset identifier = @./all_values.usda@
+        string name = "AllValues"
+    }
+    customData = {
+        int answer = 42
+        dictionary inner = {
+            float3 direction = (0, 1, 0)
+            string[] tags = ["a", "b"]
+            token tag = "leaf"
+        }
+    }
+    documentation = "Prim documentation."
+    hidden = true
+    kind = "assembly"
+)
+{
+    def "Values" (
+        prepend apiSchemas = ["CollectionAPI:members"]
+    )
+    {
+        custom bool boolValue = 1
+        custom uchar ucharValue = 200
+        custom int intValue = -7
+        custom uint uintValue = 4000000000
+        custom int64 int64Value = -9000000000
+        custom uint64 uint64Value = 18000000000000000000
+        custom half halfValue = 1.5
+        custom float floatValue = 0.1
+        custom double doubleValue = 0.1
+        custom timecode timecodeValue = 12.5
+        custom string stringValue = "line\nwith \"quotes\" and unicode é"
+        custom token tokenValue = "aToken"
+        custom asset assetValue = @./composition_asset.usda@
+        custom asset delimitedAssetValue = @@@./odd@name\@@@.png@@@
+        custom opaque opaqueValue
+        custom int2 int2Value = (1, 2)
+        custom int3 int3Value = (1, 2, 3)
+        custom int4 int4Value = (1, 2, 3, 4)
+        custom half2 half2Value = (0.5, 1)
+        custom half3 half3Value = (0.5, 1, 2)
+        custom half4 half4Value = (0.5, 1, 2, 4)
+        custom float2 float2Value = (0.5, 1)
+        custom float3 float3Value = (0.5, 1, 2)
+        custom float4 float4Value = (0.5, 1, 2, 4)
+        custom double2 double2Value = (0.5, 1)
+        custom double3 double3Value = (0.5, 1, 2)
+        custom double4 double4Value = (0.5, 1, 2, 4)
+        custom point3f point3fValue = (1, 2, 3)
+        custom vector3d vector3dValue = (1, 2, 3)
+        custom normal3h normal3hValue = (0, 0, 1)
+        custom color3f color3fValue = (0.25, 0.5, 0.75) (
+            colorSpace = "lin_rec709_scene"
+        )
+        custom color4d color4dValue = (0.25, 0.5, 0.75, 1)
+        custom texCoord3f texCoord3fValue = (0.25, 0.5, 0.75)
+        custom quath quathValue = (1, 0, 0, 0)
+        custom quatf quatfValue = (0.5, 0.5, 0.5, 0.5)
+        custom quatd quatdValue = (0, 0, 0, 1)
+        custom matrix2d matrix2dValue = ((1, 2), (3, 4))
+        custom matrix3d matrix3dValue = ((1, 2, 3), (4, 5, 6), (7, 8, 9))
+        custom matrix4d matrix4dValue = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (1, 2, 3, 1))
+        custom frame4d frame4dValue = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
+        custom bool[] boolArray = [1, 0, 1]
+        custom uchar[] ucharArray = [0, 128, 255]
+        custom int[] intArray = [1, -2, 3]
+        custom uint[] uintArray = [1, 2, 3]
+        custom int64[] int64Array = [-1, 2, -3]
+        custom uint64[] uint64Array = [1, 2, 3]
+        custom half[] halfArray = [0.5, 1, 2]
+        custom float[] floatArray = [0.1, 0.2, 0.3]
+        custom double[] doubleArray = [0.1, 0.2, 0.3]
+        custom timecode[] timecodeArray = [1, 2.5]
+        custom string[] stringArray = ["a", "b c", ""]
+        custom token[] tokenArray = ["x", "y"]
+        custom asset[] assetArray = [@./composition_asset.usda@, @./missing.png@]
+        custom int2[] int2Array = [(1, 2), (3, 4)]
+        custom int3[] int3Array = [(1, 2, 3)]
+        custom int4[] int4Array = [(1, 2, 3, 4)]
+        custom half2[] half2Array = [(0.5, 1)]
+        custom half3[] half3Array = [(0.5, 1, 2)]
+        custom half4[] half4Array = [(0.5, 1, 2, 4)]
+        custom float2[] float2Array = [(0.5, 1), (2, 4)]
+        custom float3[] float3Array = [(0.5, 1, 2)]
+        custom float4[] float4Array = [(0.5, 1, 2, 4)]
+        custom double2[] double2Array = [(0.5, 1)]
+        custom double3[] double3Array = [(0.5, 1, 2)]
+        custom double4[] double4Array = [(0.5, 1, 2, 4)]
+        custom quath[] quathArray = [(1, 0, 0, 0)]
+        custom quatf[] quatfArray = [(0.5, 0.5, 0.5, 0.5), (1, 0, 0, 0)]
+        custom quatd[] quatdArray = [(0, 0, 0, 1)]
+        custom matrix2d[] matrix2dArray = [((1, 2), (3, 4))]
+        custom matrix3d[] matrix3dArray = [((1, 2, 3), (4, 5, 6), (7, 8, 9))]
+        custom matrix4d[] matrix4dArray = [((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (1, 2, 3, 1))]
+        custom int[] emptyArray = []
+        uniform token uniformToken = "fixed" (
+            allowedTokens = ["fixed", "free"]
+            displayName = "Uniform Token"
+            doc = "A uniform attribute with metadata."
+        )
+        custom float declaredOnly
+        custom float blocked = None
+        custom double splineValue.spline = {
+            1: 0,
+            10: 5,
+        }
+        float inputs:source = 1
+        float outputs:result.connect = </World/Values.inputs:source>
+        custom rel targets = [</World>, </World/Values.intValue>]
+        custom rel noTargets
+        uniform pathExpression collection:members:membershipExpression = "/World/Values//"
+    }
+
+    def "Blocks"
+    {
+        custom float blockedFloat = None
+        custom float[] blockedFloats = None
+        custom token blockedToken = None
+        custom string blockedString = None
+        custom asset blockedAsset = None
+        custom asset[] blockedAssets = None
+        custom asset emptyAsset = @@
+        custom pathExpression blockedExpression = None
+        custom pathExpression emptyExpression = ""
+        custom float blockedFloatSample.timeSamples = {
+            1: 2,
+            2: None,
+        }
+        custom asset blockedAssetSample.timeSamples = {
+            1: @texture.png@,
+            2: None,
+        }
+    }
+
+    def Xform "Mover"
+    {
+        double3 xformOp:translate.timeSamples = {
+            1: (0, 0, 0),
+            12: (0, 5, 0),
+            24: (10, 5, 0),
+        }
+        float xformOp:rotateZ.timeSamples = {
+            1: 0,
+            24: 90,
+        }
+        float3 xformOp:scale = (1, 1, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+
+        def Mesh "Wave"
+        {
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+            point3f[] points.timeSamples = {
+                1: [(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+                24: [(0, 0, 1), (1, 0, 1), (0, 1, 1)],
+            }
+            float[] primvars:weight = [1, 1, 1] (
+                interpolation = "vertex"
+            )
+            float[] primvars:weight.timeSamples = {
+                6: [0, 0.5, 1],
+            }
+        }
+    }
+
+    def Xform "Reset"
+    {
+        double3 xformOp:translate = (1, 1, 1)
+        uniform token[] xformOpOrder = ["!resetXformStack!", "xformOp:translate"]
+    }
+}

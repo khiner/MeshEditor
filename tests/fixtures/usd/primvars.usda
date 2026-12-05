@@ -1,0 +1,157 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    endTimeCode = 2
+    metersPerUnit = 1
+    startTimeCode = 1
+    upAxis = "Y"
+)
+
+def Xform "World" (
+    prepend apiSchemas = ["PrimvarsAPI"]
+)
+{
+    color3f[] primvars:inheritedColor = [(0, 0, 1)] (
+        interpolation = "constant"
+    )
+
+    def Mesh "Grid"
+    {
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 4, 3, 1, 2, 5, 4]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (2, 0, 0), (0, 1, 0), (1, 1, 0), (2, 1, 0)]
+        float[] primvars:constant = [7] (
+            interpolation = "constant"
+        )
+        float[] primvars:uniform = [1, 2] (
+            interpolation = "uniform"
+        )
+        float[] primvars:uniformIndexed = [10, 20] (
+            interpolation = "uniform"
+        )
+        int[] primvars:uniformIndexed:indices = [1, 1]
+        float[] primvars:varying = [0, 1, 2, 3, 4, 5] (
+            interpolation = "varying"
+        )
+        float[] primvars:varyingIndexed = [0, 9] (
+            interpolation = "varying"
+        )
+        int[] primvars:varyingIndexed:indices = [0, 1, 0, 1, 0, 1]
+        float3[] primvars:vertex = [(0, 0, 0), (1, 0, 0), (2, 0, 0), (0, 1, 0), (1, 1, 0), (2, 1, 0)] (
+            interpolation = "vertex"
+        )
+        float3[] primvars:vertexIndexed = [(0, 0, 0), (1, 1, 1)] (
+            interpolation = "vertex"
+        )
+        int[] primvars:vertexIndexed:indices = [0, 1, 0, 1, 0, 1]
+        texCoord2f[] primvars:st = [(0, 0), (0.5, 0), (0.5, 1), (0, 1), (0.5, 0), (1, 0), (1, 1), (0.5, 1)] (
+            interpolation = "faceVarying"
+        )
+        texCoord2f[] primvars:st1 = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "faceVarying"
+        )
+        int[] primvars:st1:indices = [0, 1, 2, 3, 0, 1, 2, 3]
+        float[] primvars:pair = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] (
+            elementSize = 2
+            interpolation = "vertex"
+        )
+    }
+
+    def Mesh "Flipped"
+    {
+        uniform token orientation = "leftHanded"
+        uniform bool doubleSided = 0
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        normal3f[] normals = [(0, 0, -1), (0, 0, -1), (0, 0, -1)] (
+            interpolation = "vertex"
+        )
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    }
+
+    def Mesh "Cloth"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexCounts.timeSamples = {
+            1: [4, 3],
+        }
+        int[] faceVertexIndices = [0, 1, 2]
+        int[] faceVertexIndices.timeSamples = {
+            1: [0, 1, 2, 3, 1, 4, 2],
+        }
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        point3f[] points.timeSamples = {
+            1: [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0)],
+            2: [(0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1), (2, 0, 1)],
+        }
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (0, 1)] (
+            interpolation = "vertex"
+        )
+        texCoord2f[] primvars:st.timeSamples = {
+            1: [(0, 0), (1, 0), (1, 1), (0, 1), (2, 0)],
+        }
+        uniform token subdivisionScheme = "none"
+    }
+
+    def Mesh "Cage"
+    {
+        uniform token subdivisionScheme = "catmullClark"
+        token interpolateBoundary = "edgeAndCorner"
+        token faceVaryingLinearInterpolation = "cornersPlus1"
+        token triangleSubdivisionRule = "smooth"
+        int[] faceVertexCounts = [4, 4, 4, 4]
+        int[] faceVertexIndices = [0, 1, 4, 3, 1, 2, 5, 4, 3, 4, 7, 6, 4, 5, 8, 7]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (2, 0, 0), (0, 1, 0), (1, 1, 0.5), (2, 1, 0), (0, 2, 0), (1, 2, 0), (2, 2, 0)]
+        int[] creaseIndices = [1, 4, 7, 3, 4, 5]
+        int[] creaseLengths = [3, 3]
+        float[] creaseSharpnesses = [2, 10]
+        int[] cornerIndices = [0, 8]
+        float[] cornerSharpnesses = [3, 3]
+        int[] holeIndices = [3]
+        float[] primvars:crease_edge = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] (
+            interpolation = "faceVarying"
+        )
+        float[] primvars:crease_vert = [1, 1, 1, 1, 1, 1, 1, 1, 1] (
+            interpolation = "vertex"
+        )
+        int[] primvars:hole = [1, 0, 0, 0] (
+            interpolation = "uniform"
+        )
+    }
+
+    def Mesh "Bilinear"
+    {
+        uniform token subdivisionScheme = "bilinear"
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        int[] primvars:hole = [1, 2, 3] (
+            interpolation = "vertex"
+        )
+    }
+
+    def Mesh "Loop"
+    {
+        uniform token subdivisionScheme = "loop"
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    }
+
+    def Mesh "Polygons"
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        float[] primvars:crease_edge = [1, 2, 3] (
+            interpolation = "faceVarying"
+        )
+        float[] primvars:crease_vert = [4, 5, 6] (
+            interpolation = "vertex"
+        )
+        int[] primvars:hole = [1] (
+            interpolation = "uniform"
+        )
+    }
+}

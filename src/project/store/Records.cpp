@@ -36,24 +36,36 @@ void Records::Settle() {
 }
 
 std::vector<uint32_t> Records::Changed() const {
-    std::vector<uint32_t> changed;
-    const auto length = std::max(Length(), ChangedLength);
-    for (const auto page : Trie.ChangedSlots) {
-        for (uint64_t i = page * RecordsPerPage, end = std::min(length, (page + 1) * RecordsPerPage); i < end; ++i) changed.push_back(uint32_t(i));
-    }
+    auto changed = ChangedRecords;
+    std::ranges::sort(changed);
+    changed.erase(std::ranges::unique(changed).begin(), changed.end());
     return changed;
 }
 
 std::vector<uint32_t> Records::TakeChanged() {
     auto changed = Changed();
-    Trie.ChangedSlots.clear();
-    ChangedLength = 0;
+    ChangedRecords.clear();
     return changed;
+}
+
+void Records::NoteChanged(uint64_t first, std::span<const std::byte> old, std::span<const std::byte> incoming) {
+    std::array<std::span<const std::byte>, RecordsPerPage> before{};
+    uint32_t held = 0;
+    ForEachRecord(old, [&](uint32_t slot, std::span<const std::byte> value) {
+        before[slot] = value;
+        held |= 1u << slot;
+        return true;
+    });
+    ForEachRecord(incoming, [&](uint32_t slot, std::span<const std::byte> value) {
+        if (!(held >> slot & 1u) || !std::ranges::equal(before[slot], value)) ChangedRecords.push_back(uint32_t(first + slot));
+        held &= ~(1u << slot);
+        return true;
+    });
+    for (; held; held &= held - 1u) ChangedRecords.push_back(uint32_t(first + std::countr_zero(held)));
 }
 
 void Records::Apply(RestorePlan &plan) {
     const auto original = Length();
-    if (Trie.CollectChanged) ChangedLength = std::max({ChangedLength, original, plan.Length});
     for (auto &c : plan.Changes) {
         const auto first = c.Slot * RecordsPerPage;
         const bool present = first < original;
@@ -65,6 +77,7 @@ void Records::Apply(RestorePlan &plan) {
             c.Old = CopyBlob(Read(c.Slot));
             c.WasPresent = true;
         }
+        if (CollectChanged) NoteChanged(first, present ? c.Old.View() : std::span<const std::byte>{}, c.Erase ? std::span<const std::byte>{} : c.Incoming.View());
         if (c.Erase) {
             for (uint64_t i = first, end = std::min(original, first + RecordsPerPage); i < end; ++i) C->Reset(Values, i);
             continue;

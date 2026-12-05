@@ -4,9 +4,14 @@
 #include "BlockScan.metal"
 #include "ConnectivityRead.metal"
 #include "gpu/MeshAttributeBit.h"
+#include "gpu/MeshTopologyConstant.h"
 #include "gpu/MeshTopologyJob.h"
 #include "gpu/MeshTopologyPushConstants.h"
 #include "gpu/PlaneSide.h"
+
+// A pipeline specialized for manifold sources leaves out OpenSubdiv's non-manifold rules.
+constant bool ManifoldConstant [[function_constant(uint(MeshTopologyConstant::Manifold))]];
+constant bool Manifold = is_function_constant_defined(ManifoldConstant) && ManifoldConstant;
 
 constant uint TopoTagged = 1u;
 constant uint TopoKept = 2u;

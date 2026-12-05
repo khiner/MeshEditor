@@ -134,6 +134,12 @@ constexpr std::array OutputPasses{
     TiledPass{MeshPass::TopologyFaceTables, DstFaces},
     TiledPass{MeshPass::TopologyGatherCorners, DstHalfedges},
 };
+// A non-manifold subdivide gathers its corners with the non-manifold rules.
+constexpr auto NonmanifoldOutputPasses = [] {
+    auto passes = OutputPasses;
+    passes.back() = {MeshPass::TopologyGatherCornersNonmanifold, DstHalfedges};
+    return passes;
+}();
 // A Bezier subdivide builds its tangents before emission and moves the gathered new vertices onto the patches.
 constexpr std::array BezierOutputPasses{
     TiledPass{MeshPass::TopologyZeroVertices, DstVertices},
@@ -186,6 +192,7 @@ constexpr auto CollapseOutputPasses = [] {
 std::span<const TiledPass> TopologyEmissionPasses(const MeshTopologyJob &job) {
     if (job.Op == MeshTopologyOp::Boolean) return BooleanOutputPasses;
     if (job.Op == MeshTopologyOp::Subdivide && (job.Flags & TopologyFlagBezier)) return BezierOutputPasses;
+    if (job.Op == MeshTopologyOp::Subdivide && job.BaseVertexCount != 0u) return NonmanifoldOutputPasses;
     return job.CollapseCount ? std::span<const TiledPass>{CollapseOutputPasses} : std::span<const TiledPass>{OutputPasses};
 }
 
@@ -276,6 +283,7 @@ MeshTopologyJob TopologyJob(const MeshStore &meshes, const MeshTopologyTask &tas
         .MorphTargetCount = src.MorphBlocksReady ? src.MorphTargetCount : 0u,
         .CollapseCount = collapse_count,
         .CollapseVertices = collapse_vertices,
+        .BaseVertexCount = task.BaseVertexCount,
         .OutputDomains = OutputDomainsOf(task),
     };
 }
@@ -473,9 +481,11 @@ void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t
             if (uint32_t(entry.Domain) != d) return;
             const auto index = uint32_t(attributes.size());
             const auto name = entry.NameView();
-            if (creased && entry.Type == AttributeType::Float && entry.Domain == AttributeDomain::Edge && name == EdgeCreaseName) job.CreaseEdgeAttribute = index;
-            if (creased && entry.Type == AttributeType::Float && entry.Domain == AttributeDomain::Vertex && name == VertexCreaseName) job.CreaseVertexAttribute = index;
-            if (holes && entry.Type == AttributeType::Bool && entry.Domain == AttributeDomain::Face && name == HoleName) job.HoleAttribute = index;
+            if (IsSubdivisionAttribute(entry)) {
+                if (creased && name == EdgeCreaseName) job.CreaseEdgeAttribute = index;
+                if (creased && name == VertexCreaseName) job.CreaseVertexAttribute = index;
+                if (holes && name == HoleName) job.HoleAttribute = index;
+            }
             attributes.push_back({.Type = entry.Type, .Source = read(entry), .Destination = meshes.AttributeRef(attribute), .Default = entry.Default});
         });
         job.AttributeEnds[d] = uint32_t(attributes.size());

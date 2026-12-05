@@ -542,7 +542,7 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
         }
         // The given input at each declaration input, so the program reads its words in declaration input order.
         std::vector<std::optional<size_t>> given(d.Inputs.size());
-        for (size_t k = 0; k < node.Inputs.size(); ++k) given[std::ranges::find(d.Inputs, node.Inputs[k].Name, &mx::Port::Name) - d.Inputs.begin()] = k;
+        for (size_t k = 0; k < node.Inputs.size(); ++k) given[mx::PortOf(d, node.Inputs[k].Name)] = k;
         std::vector<Arg> args;
         for (uint32_t i = 0; i < d.Inputs.size(); ++i) {
             const auto &port = d.Inputs[i];

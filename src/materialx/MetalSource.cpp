@@ -1,6 +1,5 @@
 #include "materialx/MetalSource.h"
 
-#include <algorithm>
 #include <format>
 
 namespace mx {
@@ -26,7 +25,7 @@ std::string Call(const Declaration &d, const InlineExpression &implementation, s
     size_t pos = 0;
     for (auto open = source.find("{{"); open != std::string_view::npos; open = source.find("{{", pos)) {
         const auto close = source.find("}}", open);
-        const auto input = std::ranges::find(d.Inputs, source.substr(open + 2, close - open - 2), &Port::Name) - d.Inputs.begin();
+        const auto input = PortOf(d, source.substr(open + 2, close - open - 2));
         expression += std::format("{}({})", source.substr(pos, open - pos), arguments[input]);
         pos = close + 2;
     }

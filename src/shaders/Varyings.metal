@@ -36,7 +36,8 @@ struct MeshVaryings {
     float3 FlatWorldNormal [[user(FlatWorldNormal)]] [[flat]]; \
     uint FaceOverlayFlags [[user(FaceOverlayFlags)]] [[flat]]; \
     uint MaterialIndex [[user(MaterialIndex)]] [[flat]]; \
-    float WorldScale [[user(WorldScale)]] [[flat]];
+    float WorldScale [[user(WorldScale)]] [[flat]]; \
+    uint InstanceSlot [[user(InstanceSlot)]] [[flat]];
 
 struct MeshletVertexVaryings {
     MESHLET_SHADING_VARYINGS

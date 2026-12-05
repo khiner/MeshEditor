@@ -24,6 +24,8 @@ PbrFeatureMask PatternFeatures(uint32_t inputs) {
     if (any({PbrInput::SheenColor, PbrInput::SheenRoughness})) features |= PbrFeature::Sheen;
     if (any({PbrInput::Iridescence, PbrInput::IridescenceThickness})) features |= PbrFeature::Iridescence;
     if (any({PbrInput::AnisotropyStrength, PbrInput::AnisotropyRotation})) features |= PbrFeature::Anisotropy;
+    // A thin wall transmits the diffuse light of its subsurface.
+    if (any({PbrInput::SubsurfaceWeight})) features |= PbrFeature::DiffuseTrans;
     return features;
 }
 

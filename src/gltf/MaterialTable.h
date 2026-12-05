@@ -16,7 +16,7 @@ struct MaterialField {
 template<typename O, typename T>
 struct MaterialNormalField {
     TextureInfo O::*Texture;
-    float O::*Scale;
+    vec2 O::*Scale;
     fastgltf::optional<fastgltf::NormalTextureInfo> T::*Theirs;
     std::string_view Key;
 };

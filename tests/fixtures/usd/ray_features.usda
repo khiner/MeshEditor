@@ -1,0 +1,203 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Plane "Ground"
+    {
+        uniform token axis = "Y"
+        double length = 10
+        double width = 10
+    }
+
+    def Cube "Unshadowed"
+    {
+        double size = 1
+        double3 xformOp:translate = (-2.5, 0.5, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "Plain"
+    {
+        double size = 1
+        double3 xformOp:translate = (0, 0.5, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "Unlit"
+    {
+        double size = 1
+        double3 xformOp:translate = (2.5, 0.5, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Mesh "Blended"
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-3.5, 0.5, -2.5), (-1.5, 0.5, -2.5), (-1.5, 2.5, -2.5), (-3.5, 2.5, -2.5)]
+        texCoord2f[] primvars:st = [(0, 0), (2, 0), (2, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Materials/Blended>
+    }
+
+    def Mesh "Masked"
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1, 0.5, -2.5), (1, 0.5, -2.5), (1, 2.5, -2.5), (-1, 2.5, -2.5)]
+        texCoord2f[] primvars:st = [(0, 0), (2, 0), (2, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Materials/Masked>
+    }
+
+    def Mesh "Clamped"
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(1.5, 0.5, -2.5), (3.5, 0.5, -2.5), (3.5, 2.5, -2.5), (1.5, 2.5, -2.5)]
+        texCoord2f[] primvars:st = [(-0.5, -0.5), (1.5, -0.5), (1.5, 1.5), (-0.5, 1.5)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </World/Materials/Clamped>
+    }
+
+    def Scope "Materials"
+    {
+        def Material "Blended"
+        {
+            token outputs:surface.connect = </World/Materials/Blended/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.8, 0.3, 0.1)
+                float inputs:opacity.connect = </World/Materials/Blended/Opacity.outputs:r>
+                token outputs:surface
+            }
+
+            def Shader "Opacity"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @./computed_opacity/opacity.<UDIM>.png@
+                token inputs:sourceColorSpace = "raw"
+                float2 inputs:st.connect = </World/Materials/Blended/Coordinates.outputs:result>
+                float outputs:r
+            }
+
+            def Shader "Coordinates"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+                float2 outputs:result
+            }
+        }
+
+        def Material "Masked"
+        {
+            token outputs:surface.connect = </World/Materials/Masked/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.1, 0.4, 0.8)
+                float inputs:opacity.connect = </World/Materials/Masked/Opacity.outputs:r>
+                float inputs:opacityThreshold = 0.5
+                token outputs:surface
+            }
+
+            def Shader "Opacity"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @./computed_opacity/opacity.<UDIM>.png@
+                token inputs:sourceColorSpace = "raw"
+                float2 inputs:st.connect = </World/Materials/Masked/Coordinates.outputs:result>
+                float outputs:r
+            }
+
+            def Shader "Coordinates"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+                float2 outputs:result
+            }
+        }
+
+        def Material "Clamped"
+        {
+            token outputs:surface.connect = </World/Materials/Clamped/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0, 0, 0)
+                color3f inputs:emissiveColor.connect = </World/Materials/Clamped/Emission.outputs:rgb>
+                token outputs:surface
+            }
+
+            def Shader "Emission"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @./package_texture.png@
+                float2 inputs:st.connect = </World/Materials/Clamped/Coordinates.outputs:result>
+                token inputs:wrapS = "black"
+                token inputs:wrapT = "black"
+                float3 outputs:rgb
+            }
+
+            def Shader "Coordinates"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+                float2 outputs:result
+            }
+        }
+    }
+
+    def DistantLight "Sun"
+    {
+        rel collection:shadowLink:excludes = </World/Unshadowed>
+        float inputs:intensity = 3
+        bool inputs:normalize = 1
+        float3 xformOp:rotateXYZ = (-130, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+
+    def DomeLight "Sky"
+    {
+        rel collection:shadowLink:excludes = </World/Unshadowed>
+        color3f inputs:color = (0.5, 0.6, 0.8)
+        float inputs:intensity = 0.4
+    }
+
+    def SphereLight "Lamp"
+    {
+        rel collection:lightLink:excludes = </World/Unlit>
+        rel collection:shadowLink:excludes = </World/Unshadowed>
+        color3f inputs:color = (1, 0.8, 0.6)
+        float inputs:intensity = 30
+        bool treatAsPoint = 1
+        double3 xformOp:translate = (0, 2.5, 2.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Camera "Camera"
+    {
+        float2 clippingRange = (0.1, 100)
+        float focalLength = 30
+        float horizontalAperture = 36
+        float verticalAperture = 22.5
+        float3 xformOp:rotateXYZ = (-40, 0, 0)
+        double3 xformOp:translate = (0, 6, 6.5)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+}

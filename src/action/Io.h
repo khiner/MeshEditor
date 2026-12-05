@@ -20,6 +20,12 @@ struct SaveGltf {
     std::filesystem::path Path;
     uint32_t BakeSize{1024};
 };
+// Writes the scene as a USD stage in the format of the path's extension, with graph materials' computed inputs baked like `SaveGltf` bakes them.
+// The save reports what the stage holds only approximately or not at all.
+struct SaveUsd {
+    std::filesystem::path Path;
+    uint32_t BakeSize{1024};
+};
 // Writes the material, its textures and its node graph as a MaterialX document.
 struct SaveMaterialX {
     state::Entity Material;
@@ -31,7 +37,7 @@ struct LoadRealImpact {
 // Record the initial document state from an empty scene so projects created without an imported scene can replay.
 struct LoadEmptyScene {};
 
-using Action = std::variant<LoadDefaultScene, Load, LoadGltf, SaveGltf, LoadRealImpact, LoadEmptyScene, SaveMaterialX>;
+using Action = std::variant<LoadDefaultScene, Load, LoadGltf, SaveGltf, SaveUsd, LoadRealImpact, LoadEmptyScene, SaveMaterialX>;
 
 // Handlers run GPU work synchronously; failures are reported through the registry's action::Errors sink.
 void Apply(state::Registry &, const Action &);

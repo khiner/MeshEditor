@@ -317,7 +317,11 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
         }
         ui::Describe("Export MaterialX", "Write the material, its textures and its node graph as a MaterialX document.");
         DrawMaterialPreview(r, entity, {});
-        ui::DrawFields<PBRMaterial>(ui::MaterialEdit{r, entity});
+        auto edit = ui::MaterialEdit{r, entity};
+        // A material keeps the model its source gave it, since the shared fields hold each model's own values and units.
+        // Only the OpenPbr model reads the OpenPbr fields.
+        if (edit.Read<&PBRMaterial::Model>() == SurfaceModel::OpenPbr) ui::DrawFields<PBRMaterial, &PBRMaterial::Model>(edit);
+        else ui::DrawFields<PBRMaterial, &PBRMaterial::Model, &PBRMaterial::OpenPbr>(edit);
         DrawUsers(r, panel, entity);
     } else if (const auto *image = r.try_get<const ::Image>(entity)) {
         if (const auto *path = std::get_if<std::string>(&image->Source)) TextWrapped("Source: %s", path->c_str());
@@ -347,6 +351,7 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
         if (const auto *light = r.try_get<const ImageLight>(entity)) {
             if (const auto *image = std::get_if<EquirectangularImageLight>(&light->Source)) TextWrapped("Environment image: %s", ItemName(r, image->ImageEntity).c_str());
             ui::Edit{r, entity}.Draw<&ImageLight::Intensity>();
+            ui::Edit{r, entity}.Draw<&ImageLight::Tint>();
         }
     } else {
         // An object draws its sections after the buttons that open its source and generated instances in the node editor.

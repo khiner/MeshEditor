@@ -1,0 +1,49 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Material "RoughDiffuse"
+    {
+        token outputs:mtlx:surface.connect = </World/RoughDiffuse/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+            color3f inputs:base_color = (0.8, 0.45, 0.3)
+            float inputs:base_diffuse_roughness = 1
+            float inputs:specular_weight = 0
+            token outputs:surface
+        }
+    }
+
+    def Sphere "Sphere" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 1
+        rel material:binding = </World/RoughDiffuse>
+    }
+
+    def SphereLight "Key"
+    {
+        float inputs:intensity = 150
+        float inputs:radius = 0.25
+        double3 xformOp:translate = (2.5, 3, 3)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Camera "Camera"
+    {
+        float2 clippingRange = (0.1, 100)
+        float focalLength = 50
+        float horizontalAperture = 36
+        float verticalAperture = 22.5
+        double3 xformOp:translate = (0, 0, 6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}

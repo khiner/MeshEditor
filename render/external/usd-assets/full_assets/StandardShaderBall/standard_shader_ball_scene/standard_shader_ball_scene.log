@@ -1,0 +1,6 @@
+Warning: The variant set example_material loads its selected variant and keeps the names of the others
+Warning: The variant set internal_emitter loads its selected variant and keeps the names of the others
+Warning: The variant set material_model loads its selected variant and keeps the names of the others (2 prims)
+Warning: The variant set scene_lights loads its selected variant and keeps the names of the others
+Warning: The variant set surface_geometry loads its selected variant and keeps the names of the others
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.webp

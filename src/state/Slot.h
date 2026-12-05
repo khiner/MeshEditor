@@ -42,19 +42,20 @@ inline constexpr TypeId EditorCount = 2;
 inline constexpr TypeId GizmoCount = 1;
 inline constexpr TypeId GltfCount = 6;
 inline constexpr TypeId GpuCount = 3;
-inline constexpr TypeId MeshCount = 20;
+inline constexpr TypeId MeshCount = 21;
 inline constexpr TypeId MetalCount = 6;
 inline constexpr TypeId ObjectCount = 2;
 inline constexpr TypeId OpsCount = 1;
 inline constexpr TypeId PhysicsCount = 23;
 inline constexpr TypeId GraphCount = 80;
 inline constexpr TypeId ProjectCount = 2;
-inline constexpr TypeId RenderCount = 37;
+inline constexpr TypeId RenderCount = 41;
 inline constexpr TypeId SceneCount = 22; // Scene domain and the root camera and path types
 inline constexpr TypeId SelectionCount = 13;
 inline constexpr TypeId SnapshotCount = 1;
 inline constexpr TypeId TimelineCount = 7;
 inline constexpr TypeId UiCount = 1;
+inline constexpr TypeId UsdCount = 2;
 inline constexpr TypeId ViewportCount = 33; // Viewport domain and the root event, panel and main types
 
 inline constexpr TypeId ActionBase = 0;
@@ -79,7 +80,8 @@ inline constexpr TypeId SelectionBase = SceneBase + SceneCount;
 inline constexpr TypeId SnapshotBase = SelectionBase + SelectionCount;
 inline constexpr TypeId TimelineBase = SnapshotBase + SnapshotCount;
 inline constexpr TypeId UiBase = TimelineBase + TimelineCount;
-inline constexpr TypeId ViewportBase = UiBase + UiCount;
+inline constexpr TypeId UsdBase = UiBase + UiCount;
+inline constexpr TypeId ViewportBase = UsdBase + UsdCount;
 inline constexpr TypeId SchemaSize = ViewportBase + ViewportCount;
 
 template<TypeId Base, TypeId Count, typename... Ts> struct Schema {

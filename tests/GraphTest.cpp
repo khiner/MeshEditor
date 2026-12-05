@@ -2836,6 +2836,7 @@ std::vector<float> DecodedTexture(GraphFixture &f, const ImageRead &read) {
            }) |
         std::ranges::to<std::vector>();
 }
+// Deletes each image node in turn, with readers of each kind: a material and a contact surface read one image, an image light reads six and a blur op reads one.
 void DeleteImages(GraphFixture &f) {
     const auto fixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures";
     f.Do(action::io::LoadGltf{fixtures / "AudioSurface/AudioSurface.gltf"});
@@ -2844,6 +2845,7 @@ void DeleteImages(GraphFixture &f) {
     f.Do(action::object::AddImage{fixtures / "ImageFormats/Picture.png"});
     const auto blur = f.Append(SortedEntities(f.R.view<const GeometryGraph>()).front(), "blur", {Literal("size", .02f)});
     f.Do(OpInputOf(blur, "in", ImageRead{FindActiveNode(f.R), true}));
+    for (const auto image : SortedEntities(f.R.view<const Image>())) f.Do(action::nodes::DeleteItems{{image}});
 }
 bool Near(std::span<const float> a, std::span<const float> b, float tolerance) {
     return a.size() == b.size() && std::ranges::equal(a, b, [&](float x, float y) { return std::abs(x - y) <= tolerance; });

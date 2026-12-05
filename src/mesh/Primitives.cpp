@@ -215,56 +215,53 @@ MeshSource Generate(const IcoSphere &p, bool texcoords) {
     return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.TexCoords0 = CornerUvs(std::move(corner_uvs))}};
 }
 
-MeshSource Generate(const UVSphere &p, bool texcoords) {
-    const auto [radius, n_slices, n_stacks] = p;
+// A top pole at height `pole`, `rows` rings of `n_slices` vertices and a bottom pole at `-pole`, in that vertex order, with their faces and texture coordinates.
+// `ring(k)` gives ring k's polar angle over pi and its height, and the ring's radius is the angle's sine times `radius`.
+// U runs east around the axis from the slice nearest -X, and V runs from the bottom pole to the top.
+// The slices between i and i + 1 span column (seam - 1 - i) mod n, and a pole's corner takes its column's middle.
+MeshSource PolarRings(float radius, float pole, uint32_t n_slices, uint32_t rows, auto &&ring, bool texcoords) {
     std::vector<vec3> vertices;
-    vertices.reserve(2 + n_slices * (n_stacks - 2));
-    vertices.emplace_back(0, radius, 0);
-    for (uint32_t i = 1; i < n_stacks; ++i) {
-        const float pp = float(i) / float(n_stacks);
+    vertices.reserve(2u + n_slices * rows);
+    vertices.emplace_back(0, pole, 0);
+    for (uint32_t k = 0; k < rows; ++k) {
+        const auto [pp, y] = ring(k);
         for (uint32_t j = 0; j < n_slices; ++j) {
             const float tt = 2.f * j / n_slices;
-            vertices.emplace_back(vec3{__sinpi(pp) * __cospi(tt), __cospi(pp), __sinpi(pp) * __sinpi(tt)} * radius);
+            vertices.emplace_back(__sinpi(pp) * __cospi(tt) * radius, y, __sinpi(pp) * __sinpi(tt) * radius);
         }
     }
-    vertices.emplace_back(0, -radius, 0);
-
-    // U runs east around the axis from the slice nearest -X, and V runs from the bottom pole to the top.
-    // The slices between i and i + 1 span column (seam - 1 - i) mod n, and a pole's corner takes its column's middle.
-    const uint32_t seam = n_slices / 2u;
+    vertices.emplace_back(0, -pole, 0);
+    const uint32_t n_stacks = rows + 1u, seam = n_slices / 2u;
     const auto column = [&](uint32_t i) { return float((seam + n_slices - 1u - i) % n_slices); };
     const auto uv = [&](float u_steps, uint32_t stack) { return StoredUv(u_steps / float(n_slices), 1.f - float(stack) / float(n_stacks)); };
     std::vector<std::vector<uint32_t>> indices;
-    indices.reserve(2 * n_slices + n_slices * (n_stacks - 2));
+    indices.reserve(2 * n_slices + n_slices * (rows - 1u));
     std::vector<vec2> uvs;
-    uvs.reserve(texcoords ? 6u * n_slices + 4u * n_slices * (n_stacks - 2) : 0u);
+    uvs.reserve(texcoords ? 6u * n_slices + 4u * n_slices * (rows - 1u) : 0u);
     for (uint32_t i = 0; i < n_slices; ++i) {
         indices.push_back({0, 1 + (i + 1) % n_slices, 1 + i});
         if (texcoords) uvs.append_range(std::array{uv(column(i) + .5f, 0u), uv(column(i), 1u), uv(column(i) + 1.f, 1u)});
     }
-    for (uint32_t j = 0; j < n_stacks - 2; ++j) {
+    for (uint32_t j = 0; j + 1u < rows; ++j) {
         const uint32_t j0 = 1 + j * n_slices, j1 = 1 + (j + 1) * n_slices;
         for (uint32_t i = 0; i < n_slices; ++i) {
-            indices.push_back({
-                j0 + i,
-                j0 + (i + 1) % n_slices,
-                j1 + (i + 1) % n_slices,
-                j1 + i,
-            });
+            indices.push_back({j0 + i, j0 + (i + 1) % n_slices, j1 + (i + 1) % n_slices, j1 + i});
             if (texcoords) uvs.append_range(std::array{uv(column(i) + 1.f, j + 1u), uv(column(i), j + 1u), uv(column(i), j + 2u), uv(column(i) + 1.f, j + 2u)});
         }
     }
     const uint32_t bottom_i = vertices.size() - 1;
     for (uint32_t i = 0; i < n_slices; ++i) {
-        indices.push_back({
-            bottom_i,
-            1 + (n_stacks - 2) * n_slices + i,
-            1 + (n_stacks - 2) * n_slices + (i + 1) % n_slices,
-        });
+        indices.push_back({bottom_i, 1 + (rows - 1u) * n_slices + i, 1 + (rows - 1u) * n_slices + (i + 1) % n_slices});
         if (texcoords) uvs.append_range(std::array{uv(column(i) + .5f, n_stacks), uv(column(i) + 1.f, n_stacks - 1u), uv(column(i), n_stacks - 1u)});
     }
-
     return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.TexCoords0 = CornerUvs(std::move(uvs))}};
+}
+
+MeshSource Generate(const UVSphere &p, bool texcoords) {
+    const auto [radius, n_slices, n_stacks] = p;
+    return PolarRings(radius, radius, n_slices, n_stacks - 1u, [&](uint32_t k) {
+        const float pp = float(k + 1u) / float(n_stacks);
+        return std::pair{pp, __cospi(pp) * radius}; }, texcoords);
 }
 
 MeshSource Generate(const QuadSphere &p, bool texcoords) {
@@ -347,6 +344,16 @@ MeshSource Generate(const Torus &p, bool texcoords) {
     }
 
     return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.TexCoords0 = CornerUvs(std::move(uvs))}};
+}
+
+MeshSource Generate(const Capsule &p, bool texcoords) {
+    const auto [radius, height, n_slices, n_rings] = p;
+    // Rings run from the top pole over the top hemisphere to its equator, then from the bottom hemisphere's equator to the bottom pole.
+    const uint32_t n_ring_rows = 2u * n_rings;
+    return PolarRings(radius, radius + height / 2, n_slices, n_ring_rows, [&](uint32_t k) {
+        const bool top = k < n_rings;
+        const float pp = float(top ? k + 1u : k) / float(n_ring_rows);
+        return std::pair{pp, __cospi(pp) * radius + (top ? height / 2 : -height / 2)}; }, texcoords);
 }
 
 MeshSource Generate(const Cylinder &p, bool texcoords) {

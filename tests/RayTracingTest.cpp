@@ -5,7 +5,7 @@
 #include "image/ImageDecode.h"
 #include "image/ImageEncode.h"
 #include "render/MaterialComponents.h"
-#include "render/ViewportSubmission.h"
+#include "scene/CameraLens.h"
 
 #include <cmath>
 
@@ -24,13 +24,36 @@ enum class FixtureScene { Studio,
                           Blocker,
                           Emitter,
                           Skin,
-                          Patterns };
-constexpr auto GlassPath = "res/examples/RayTracingGlass/RayTracingGlass.gltf", AreaPath = "tests/fixtures/RayTracingArea.gltf";
-constexpr std::pair<FixtureScene, const char *> Scenes[]{
-    {FixtureScene::Studio, "res/examples/RayTracing/RayTracing.gltf"},
-    {FixtureScene::Vase, "tests/fixtures/ray-tracing/vase.gltf"},
-    {FixtureScene::MixedGlass, GlassPath},
-    {FixtureScene::Skin, "tests/fixtures/ray-tracing/MovingReflection.gltf"},
+                          Patterns,
+                          Features,
+                          NormalTangent };
+constexpr auto StudioPath = "res/examples/RayTracing/RayTracing.gltf", GlassPath = "res/examples/RayTracingGlass/RayTracingGlass.gltf", AreaPath = "tests/fixtures/RayTracingArea.gltf";
+// The views a scene row checks after its first image, in this order.
+struct Then {
+    // The first image again, from its first sample, with fragment lists that start holding one fragment.
+    bool OneFragment{};
+    bool Diffuse{}, Raster{}, MoveGlass{}, Pose{};
+};
+struct SceneRow {
+    FixtureScene Scene;
+    const char *Path, *Image;
+    Then Next{};
+    // The material that computes its base color, if any.
+    const char *Computed{};
+};
+constexpr SceneRow Scenes[]{
+    // The copper surface is blended at full coverage, which lights it as the same material marked opaque.
+    {FixtureScene::Studio, StudioPath, "studio", {.Diffuse = true}},
+    {FixtureScene::Vase, "tests/fixtures/ray-tracing/vase.gltf", "vase"},
+    // The blended glass shows the orange squares of the checker, whose base color a pattern computes, while it reads its data inputs.
+    {FixtureScene::MixedGlass, GlassPath, "glass", {.OneFragment = true, .MoveGlass = true}, "Material3"},
+    {FixtureScene::Skin, "tests/fixtures/ray-tracing/MovingReflection.gltf", "skin", {.Pose = true}},
+    // Every light's shadow links exclude the left cube, so it shadows no surface, and the lamp's light link excludes the right cube, which only the sun and the sky light.
+    // Two planes whose opacity a UDIM texture computes cast the sun's shadow through it: the blended one by its opacity, the masked one where it passes the cutoff.
+    // A quad emits its texture at texture coordinates from -0.5 to 1.5, which read transparent black outside the unit square, since the texture clamps to black.
+    {FixtureScene::Features, "tests/fixtures/usd/ray_features.usda", "ray-features", {.Diffuse = true, .Raster = true}},
+    // The model's normal maps shade in the frames its texture coordinates give, since its meshes hold no tangents, rasterized.
+    {FixtureScene::NormalTangent, "external/glTF-Sample-Assets/Models/NormalTangentTest/glTF/NormalTangentTest.gltf", "normal-tangent"},
 };
 // The native documents of script/BenchmarkRayTracing, by case name.
 constexpr std::tuple<FixtureScene, const char *, const char *> BenchmarkScenes[]{
@@ -39,8 +62,18 @@ constexpr std::tuple<FixtureScene, const char *, const char *> BenchmarkScenes[]
     {FixtureScene::Lights64, AreaPath, "lights-64"},
     {FixtureScene::Blocker, AreaPath, "blocker"},
     {FixtureScene::Emitter, AreaPath, "emitter"},
-    {FixtureScene::Patterns, "res/examples/RayTracing/RayTracing.gltf", "patterns"},
+    {FixtureScene::Patterns, StudioPath, "patterns"},
 };
+
+state::Entity NamedMaterial(const Fixture &f, std::string_view name) {
+    for (const auto [entity, material] : f.R.view<const Material>().each())
+        if (material.Name == name) return entity;
+    throw std::runtime_error(std::format("Missing material {}", name));
+}
+void SetBlend(Fixture &f, state::Entity material, MaterialAlphaMode mode, vec4 base_color) {
+    f.Do(action::object::UpdateMaterial<MaterialAlphaMode>{material, offsetof(PBRMaterial, AlphaMode), mode});
+    f.Do(action::object::UpdateMaterial<vec4>{material, offsetof(PBRMaterial, BaseColorFactor), base_color});
+}
 
 state::Entity Node(const Fixture &f, uint32_t index) {
     for (const auto [entity, node] : f.R.view<const GltfNode>().each())
@@ -49,17 +82,21 @@ state::Entity Node(const Fixture &f, uint32_t index) {
 }
 
 void Load(Fixture &f, FixtureScene scene, const char *path, mtl::Extent2D extent) {
-    f.Do(action::io::LoadGltf{Source / path});
+    if (fs::path{path}.extension() == ".usda") f.Do(action::io::Load{Source / path});
+    else f.Do(action::io::LoadGltf{Source / path});
     const auto viewport = FirstViewport(f.R);
     f.R.replace<ViewportPanel>(viewport, ViewportPanel{.Extent = {extent.Width, extent.Height}});
     for (const auto [entity, node] : f.R.view<const GltfNode>().each())
         if (node.CameraName == "Camera") f.Do(action::view::SetLookThroughCamera{viewport, entity});
-    f.Do(action::view::SetViewportShading{viewport, scene == FixtureScene::Vase || scene == FixtureScene::Studio ? ViewportShadingMode::MaterialPreview : ViewportShadingMode::Rendered});
+    for (const auto [entity, name] : f.R.view<const Name>().each())
+        if (name.Value == "Camera" && HasLens(f.R, entity) && !f.R.all_of<GltfNode>(entity)) f.Do(action::view::SetLookThroughCamera{viewport, entity});
+    f.Do(action::view::SetViewportShading{viewport, scene == FixtureScene::Vase || scene == FixtureScene::Studio || scene == FixtureScene::NormalTangent ? ViewportShadingMode::MaterialPreview : ViewportShadingMode::Rendered});
     f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
     f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, true));
     if (scene == FixtureScene::Studio) {
         // Behind the camera, the blue object is visible only in the studio mirror.
         f.Do(action::UpdateOf<&Transform::P>(Node(f, 2), vec3{2, 2, 11}));
+        SetBlend(f, NamedMaterial(f, "Copper"), MaterialAlphaMode::Blend, {.9f, .32f, .12f, 1.f});
     } else if (scene == FixtureScene::Glass || scene == FixtureScene::MixedGlass) {
         const auto light = *f.R.view<const SceneLight>().begin();
         f.Do(action::object::SetLightType{LightType::Rectangle, light});
@@ -67,12 +104,9 @@ void Load(Fixture &f, FixtureScene scene, const char *path, mtl::Extent2D extent
         f.Do(action::UpdateOf<&SceneLight::Intensity>(light, 500.f));
         f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::ShadowSamples>(viewport, 4u));
         if (scene == FixtureScene::MixedGlass) {
-            const auto materials = f.R.view<const Material>();
-            const auto glass = std::ranges::find_if(materials, [&](auto e) { return f.R.get<const Material>(e).Name == "Clear glass"; });
-            if (glass == materials.end()) throw std::runtime_error("Missing clear glass sphere material");
-            f.Do(action::object::UpdateMaterial<float>{*glass, offsetof(PBRMaterial, Transmission) + offsetof(Transmission, Factor), 0.f});
-            f.Do(action::object::UpdateMaterial<MaterialAlphaMode>{*glass, offsetof(PBRMaterial, AlphaMode), MaterialAlphaMode::Blend});
-            f.Do(action::object::UpdateMaterial<vec4>{*glass, offsetof(PBRMaterial, BaseColorFactor), {.6f, .9f, 1.f, .4f}});
+            const auto glass = NamedMaterial(f, "Clear glass");
+            f.Do(action::object::UpdateMaterial<float>{glass, offsetof(PBRMaterial, Transmission) + offsetof(Transmission, Factor), 0.f});
+            SetBlend(f, glass, MaterialAlphaMode::Blend, {.6f, .9f, 1.f, .4f});
         }
     } else if (scene == FixtureScene::Lights64 || scene == FixtureScene::Blocker || scene == FixtureScene::Emitter) {
         // One square area light, with the studio environment off.
@@ -100,31 +134,24 @@ void Load(Fixture &f, FixtureScene scene, const char *path, mtl::Extent2D extent
     } else if (scene == FixtureScene::Skin) {
         f.Do(action::animation::SelectAnimation{0});
         f.Do(action::timeline::SetFrame{1});
+    } else if (scene == FixtureScene::NormalTangent) {
+        // The rasterized view faces the model's front from near.
+        f.Do(action::view::OrbitViewCamera{viewport, {1.15f, -.46f}});
+        f.Do(action::view::ZoomViewCamera{viewport, .2f});
+        f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, false));
     }
 }
 
-// Gives every material a graph that computes its base color from the surface position, so the surfaces in view and the ones their rays hit read computed inputs.
+// Gives the material a graph that computes its base color from the surface position.
+void ComputeBaseColor(GraphFixture &f, state::Entity material) {
+    f.Do(action::nodes::AddMaterialGraph{material});
+    const auto scaled = f.Append(material, "multiply", {From("in1", f.Append(material, "position")), Literal("in2", .25f)});
+    const auto color = f.Append(material, "add", {From("in1", scaled), Literal("in2", .5f)});
+    f.Do(action::nodes::Link{material, color, f.Out(color), graph::SurfaceNodeOf(f.R, material), uint16_t(PbrInput::BaseColor)});
+}
+// Computes every material's base color, so the surfaces in view and the ones their rays hit read computed inputs.
 void ComputeBaseColors(GraphFixture &f) {
-    for (const auto material : SortedEntities(f.R.view<const Material>())) {
-        f.Do(action::nodes::AddMaterialGraph{material});
-        const auto scaled = f.Append(material, "multiply", {From("in1", f.Append(material, "position")), Literal("in2", .25f)});
-        const auto color = f.Append(material, "add", {From("in1", scaled), Literal("in2", .5f)});
-        f.Do(action::nodes::Link{material, color, f.Out(color), graph::SurfaceNodeOf(f.R, material), uint16_t(PbrInput::BaseColor)});
-    }
-}
-
-const Viewport &Draw(Fixture &f, unsigned frames) {
-    const auto viewport = FirstViewport(f.R);
-    f.P->Settle();
-    for (unsigned i = 0; i < frames; ++i) {
-        f.R.edit<Viewport>(viewport).RenderRequested = true;
-        SubmitViewports(f.R);
-        if (!f.R.Resources.get<const ViewportRenderResources>().RenderPending) throw std::runtime_error("No viewport frame submitted");
-        WaitForRender(f.R);
-    }
-    const auto &view = f.R.get<const Viewport>(viewport);
-    if (!RayTracingActive(view)) throw std::runtime_error("Hardware ray tracing inactive: " + view.RayTracingStatus);
-    return view;
+    for (const auto material : SortedEntities(f.R.view<const Material>())) ComputeBaseColor(f, material);
 }
 
 void SaveImage(const fs::path &path, const ViewportImageRgba8 &image) {
@@ -190,39 +217,53 @@ void CheckStability(Fixture &f, const char *path, mtl::Extent2D extent) {
 }
 } // namespace
 
-void TestRayTracing(Fixture &f) {
-    boost::ut::test("ray tracing viewport images") = [&] {
-        for (const auto &[scene, path] : Scenes) {
+void TestRayTracing() {
+    boost::ut::test("ray tracing viewport images") = [] {
+        GraphFixture f;
+        for (const auto &row : Scenes) {
             const TestDir dir{"ray-viewport"};
             f.Begin(dir);
-            Load(f, scene, path, Preview);
-            if (scene == FixtureScene::Studio) {
-                CheckImage(f, "studio");
-                f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Diffuse>(FirstViewport(f.R), DiffuseLighting::RayTraced));
-                CheckImage(f, "studio-diffuse");
-            } else if (scene == FixtureScene::Vase) {
-                CheckImage(f, "vase");
-            } else if (scene == FixtureScene::MixedGlass) {
-                CheckImage(f, "glass");
+            Load(f, row.Scene, row.Path, Preview);
+            if (row.Computed) ComputeBaseColor(f, NamedMaterial(f, row.Computed));
+            CheckImage(f, row.Image);
+            const auto viewport = FirstViewport(f.R);
+            if (row.Next.OneFragment) {
+                // The frame that overflows the lists adds no samples, so 65 frames accumulate as many as the first image's 64.
+                auto &targets = f.R.edit<Viewport>(viewport).Targets;
+                targets.Patterns->FragmentCapacity = 1u;
+                auto &rays = *targets.RayTracing;
+                rays.Frames = rays.SampleIndex = rays.JitterIndex = 0u;
+                CheckImage(f, row.Image, 65);
+            }
+            if (row.Next.Diffuse) {
+                f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Diffuse>(viewport, DiffuseLighting::RayTraced));
+                CheckImage(f, std::format("{}-diffuse", row.Image));
+            }
+            if (row.Next.Raster) {
+                f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, false));
+                CheckImage(f, std::format("{}-raster", row.Image), 1);
+            }
+            if (row.Next.MoveGlass) {
                 f.Do(action::UpdateOf<&Transform::P>(Node(f, 1), vec3{.8f, 2.f, 0.f}));
                 CheckImage(f, "glass-moving", 1);
                 CheckImage(f, "glass-settled");
-            } else {
-                CheckImage(f, "skin");
+            }
+            if (row.Next.Pose) {
                 f.Do(action::timeline::SetFrame{13});
                 CheckImage(f, "skin-posed");
             }
             boost::ut::expect(f.P->Close());
         }
     };
-    boost::ut::test("ray tracing fixed-input stability") = [&] {
-        for (const auto &[scene, path] : Scenes) {
+    boost::ut::test("ray tracing fixed-input stability") = [] {
+        Fixture f;
+        for (const auto &row : Scenes) {
             const TestDir dir{"ray-stability"};
             f.Begin(dir);
-            const auto extent = scene == FixtureScene::MixedGlass ? mtl::Extent2D{2560, 1600} : Preview;
-            Load(f, scene, path, extent);
+            const auto extent = row.Scene == FixtureScene::MixedGlass ? mtl::Extent2D{2560, 1600} : Preview;
+            Load(f, row.Scene, row.Path, extent);
             f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Denoise>(FirstViewport(f.R), false));
-            CheckStability(f, path, extent);
+            CheckStability(f, row.Path, extent);
             boost::ut::expect(f.P->Close());
         }
     };

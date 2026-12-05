@@ -4,8 +4,16 @@
 #include "gpu/NamedAttributeRef.h"
 #include "mesh/GeometrySelection.h"
 
+#include <algorithm>
+
 // A name fits Blender's 64-byte attribute name with its terminator.
 using AttributeName = std::array<char, 64>;
+// The name in a zeroed AttributeName, which fits names shorter than its size.
+inline AttributeName AttributeNameOf(std::string_view name) {
+    AttributeName n{};
+    std::ranges::copy(name, n.begin());
+    return n;
+}
 // The bits of a value's components, zero beyond them.
 using AttributeValue = std::array<uint32_t, 4>;
 AttributeValue Words(auto value) {

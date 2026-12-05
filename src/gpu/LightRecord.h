@@ -13,6 +13,8 @@ struct LightRecord {
     float OuterConeCos DEFAULT();
     LightType Type DEFAULT();
     vec2 Size DEFAULT();
+    // The link cells the light's light link and shadow link exclude, as instance mask bits.
+    uint32_t LightCells DEFAULT(), ShadowCells DEFAULT();
 };
 
 // Derived once per light and shutter pose, following EEVEE Light::sync preparation.

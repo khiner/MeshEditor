@@ -1,0 +1,660 @@
+// C functions over USDKit with no schema knowledge.
+// The declarations, storage types and handle rules are in StageApi.h.
+
+import Foundation
+import System
+import USDKit
+
+// A stage and the tables of its prims, attributes and relationships.
+final class StageBox {
+    let stage: USDStage
+    var prims: [USDPrim]
+    var attributes: [USDPrim.Attribute] = []
+    var relationships: [USDPrim.Relationship] = []
+    // An in-memory stage whose prim at ScratchPath converts between USDValue and typed values through its root layer fields.
+    lazy var scratchStage: USDStage = {
+        let stage = USDStage(displayName: "scratch")
+        _ = stage.definePrim(at: ScratchPath, type: USDToken())
+        return stage
+    }()
+    var scratchLayer: USDLayer { scratchStage.rootLayer }
+    // The flattened anchor stage, built at its first read once the reader has recorded every prototype, or none where it does not flatten.
+    lazy var anchor: Anchor? = flattenedAnchor(self)
+    // The first instance read of each prototype, by the prototype's path.
+    var prototypeInstances: [String: USDLayer.Path] = [:]
+
+    init(_ stage: USDStage) {
+        self.stage = stage
+        prims = [stage.pseudoRoot]
+    }
+}
+
+let ScratchPath = USDLayer.Path("/Scratch")
+let ScratchField = USDToken("value")
+let AnchorPath = USDLayer.Path("/Anchor")
+let DefaultField = USDToken("default")
+let CustomData = USDToken("customData")
+let TypeName = USDToken("typeName")
+let VariantSelection = USDToken("variantSelection")
+let Active = USDToken("active")
+let ApiSchemas = USDToken("apiSchemas")
+let PropertyOrder = USDToken("propertyOrder")
+let TransformOrder = USDToken("xformOpOrder")
+let ResetTransformStack = USDToken("!resetXformStack!")
+
+func box(_ stage: UnsafeMutableRawPointer) -> StageBox { Unmanaged<StageBox>.fromOpaque(stage).takeUnretainedValue() }
+
+func string(_ text: UsdText) -> String {
+    text.Count == 0 ? "" : String(decoding: UnsafeRawBufferPointer(start: text.Data, count: Int(text.Count)), as: UTF8.self)
+}
+
+func timeCode(_ time: Double, _ atDefault: Bool) -> USDStage.TimeCode { atDefault ? .default : USDStage.TimeCode(time) }
+
+func append(_ b: StageBox, _ prim: USDPrim) -> Int32 {
+    guard prim.isValid else { return -1 }
+    b.prims.append(prim)
+    return Int32(b.prims.count - 1)
+}
+
+func appendRange(_ b: StageBox, _ prims: [USDPrim], _ first: UnsafeMutablePointer<Int32>) -> Int32 {
+    first.pointee = Int32(b.prims.count)
+    b.prims.append(contentsOf: prims)
+    return Int32(prims.count)
+}
+
+func object(_ b: StageBox, _ kind: UsdObjectKind, _ index: Int32) -> any USDStage.Object.MetadataCollection {
+    switch kind {
+        case .prim: b.prims[Int(index)]
+        case .attribute: b.attributes[Int(index)]
+        case .relationship: b.relationships[Int(index)]
+    }
+}
+
+// The `over` prim spec at the path, created with its missing ancestors.
+func overSpec(_ layer: USDLayer, _ path: USDLayer.Path) -> USDPrim.Spec? {
+    if let spec = layer.prim(at: path) { return spec }
+    guard let parentPath = path.parent else { return nil }
+    let created: USDPrim.Spec?
+    if parentPath == .absoluteRoot {
+        created = USDPrim.Spec(parentLayer: layer, name: path.name, specifier: .over, typeName: "")
+    } else {
+        guard let parent = overSpec(layer, parentPath) else { return nil }
+        created = USDPrim.Spec(parentPrimSpec: parent, name: path.name, specifier: .over, typeName: "")
+    }
+    // A prim spec created without a type authors a placeholder type, which an empty value clears.
+    if let created { layer.setField(at: created.path, name: TypeName, value: USDValue()) }
+    return created
+}
+
+func send(_ value: String, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    var value = value
+    value.withUTF8 { sink(context, UnsafeRawPointer($0.baseAddress)?.assumingMemoryBound(to: CChar.self), Int64($0.count)) }
+}
+
+func sendEvent(_ value: String, _ event: UsdValueEvent, _ storage: UsdStorage, _ isArray: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) {
+    var value = value
+    value.withUTF8 { sink(context, event, storage, isArray, UnsafeRawPointer($0.baseAddress), Int64($0.count)) }
+}
+
+// Writes a value into the scratch field and reads it back as `T`.
+func convert<T: USDPrim.Attribute.Value>(_ b: StageBox, _ value: USDValue) -> T? {
+    b.scratchLayer.setField(at: ScratchPath, name: ScratchField, value: value)
+    let converted: T? = T._get(layer: b.scratchLayer, path: ScratchPath, fieldName: ScratchField, defaultValue: nil)
+    return converted
+}
+
+// MARK: Flat values
+
+// Element types whose bytes have the layout of OpenUSD's own types.
+protocol FlatValue: USDPrim.Attribute.Value, USDValueProtocol {}
+extension Bool: FlatValue {}
+extension UInt8: FlatValue {}
+extension Int32: FlatValue {}
+extension UInt32: FlatValue {}
+extension Int64: FlatValue {}
+extension UInt64: FlatValue {}
+extension Float16: FlatValue {}
+extension Float: FlatValue {}
+extension Double: FlatValue {}
+extension USDValue.Vec2i: FlatValue {}
+extension USDValue.Vec3i: FlatValue {}
+extension USDValue.Vec4i: FlatValue {}
+extension USDValue.Vec2h: FlatValue {}
+extension USDValue.Vec3h: FlatValue {}
+extension USDValue.Vec4h: FlatValue {}
+extension USDValue.Vec2f: FlatValue {}
+extension USDValue.Vec3f: FlatValue {}
+extension USDValue.Vec4f: FlatValue {}
+extension USDValue.Vec2d: FlatValue {}
+extension USDValue.Vec3d: FlatValue {}
+extension USDValue.Vec4d: FlatValue {}
+extension USDValue.Quath: FlatValue {}
+extension USDValue.Quatf: FlatValue {}
+extension USDValue.Quatd: FlatValue {}
+extension USDValue.Matrix2d: FlatValue {}
+extension USDValue.Matrix3d: FlatValue {}
+extension USDValue.Matrix4d: FlatValue {}
+
+let FlatTypes: [UsdStorage: any FlatValue.Type] = [
+    .bool: Bool.self, .uChar: UInt8.self, .int: Int32.self, .uInt: UInt32.self, .int64: Int64.self, .uInt64: UInt64.self,
+    .half: Float16.self, .float: Float.self, .double: Double.self,
+    .int2: USDValue.Vec2i.self, .int3: USDValue.Vec3i.self, .int4: USDValue.Vec4i.self,
+    .half2: USDValue.Vec2h.self, .half3: USDValue.Vec3h.self, .half4: USDValue.Vec4h.self,
+    .float2: USDValue.Vec2f.self, .float3: USDValue.Vec3f.self, .float4: USDValue.Vec4f.self,
+    .double2: USDValue.Vec2d.self, .double3: USDValue.Vec3d.self, .double4: USDValue.Vec4d.self,
+    .quath: USDValue.Quath.self, .quatf: USDValue.Quatf.self, .quatd: USDValue.Quatd.self,
+    .matrix2d: USDValue.Matrix2d.self, .matrix3d: USDValue.Matrix3d.self, .matrix4d: USDValue.Matrix4d.self,
+]
+
+extension FlatValue {
+    static var size: Int { MemoryLayout<Self>.size }
+    static var stride: Int { MemoryLayout<Self>.stride }
+}
+
+// A USDArray has OpenUSD's VtArray layout, with the element count in its first word and the data address in its last.
+func storageAddress<T>(_ array: USDArray<T>) -> UnsafeRawPointer? {
+    withUnsafeBytes(of: array) { $0.load(fromByteOffset: 32, as: UnsafeRawPointer?.self) }
+}
+
+// Checks an array built through the public interface against its count word and storage bytes.
+func checkAddressPath<T: FlatValue>(_: T.Type) -> Bool {
+    let count = 7
+    let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: count * T.stride, alignment: 16)
+    defer { bytes.deallocate() }
+    // Every byte holds a valid Bool, a valid pattern for each element type.
+    for i in 0 ..< bytes.count { bytes[i] = UInt8((i / 3 + i / T.stride) & 1) }
+    let source = UnsafeRawPointer(bytes.baseAddress!)
+    var built = USDArray<T>()
+    T._reserveCapacity(count, in: &built)
+    for i in 0 ..< count { built.append(source.loadUnaligned(fromByteOffset: i * T.stride, as: T.self)) }
+    guard withUnsafeBytes(of: built, { $0.load(as: Int.self) }) == count, let data = storageAddress(built) else { return false }
+    return memcmp(data, source, count * T.stride) == 0
+}
+
+// The element sizes of StageApi.h are the Swift sizes, and an array's storage address reaches its elements, checked once before any array crosses.
+let AddressPathWorks: Bool = {
+    for (storage, type) in FlatTypes {
+        precondition(type.size == Int(UsdStorageSize(storage)) && type.stride == type.size, "USD element size mismatch")
+    }
+    return MemoryLayout<USDArray<Float>>.size == 40 && FlatTypes.values.allSatisfy { checkAddressPath($0) }
+}()
+
+// A view of the array's elements, which a copy of the array holds until released.
+func view<T: FlatValue>(_ array: USDArray<T>) -> UsdArrayView {
+    precondition(AddressPathWorks, "USDArray layout mismatch")
+    return UsdArrayView(Holder: Unmanaged.passRetained(array as AnyObject).toOpaque(), Data: storageAddress(array), Count: Int64(array.count))
+}
+
+func sendFlatValue<T: FlatValue>(_: T.Type, _ b: StageBox, _ value: USDValue, _ storage: UsdStorage, _ isArray: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) -> Bool {
+    if isArray {
+        guard let array = convert(b, value) as USDArray<T>? else { return false }
+        let out = view(array)
+        sink(context, .elements, storage, true, out.Data, out.Count)
+        Unmanaged<AnyObject>.fromOpaque(out.Holder).release()
+    } else {
+        guard let scalar = value.value(as: T.self) else { return false }
+        withUnsafeBytes(of: scalar) { sink(context, .elements, storage, false, $0.baseAddress, 1) }
+    }
+    return true
+}
+
+func getFlat<T: FlatValue>(_: T.Type, _ attribute: USDPrim.Attribute, _ time: USDStage.TimeCode, _ out: UnsafeMutableRawPointer) -> Bool {
+    guard let value: T = attribute.value(at: time) else { return false }
+    out.storeBytes(of: value, as: T.self)
+    return true
+}
+
+func getFlatArray<T: FlatValue>(_: T.Type, _ attribute: USDPrim.Attribute, _ time: USDStage.TimeCode, _ out: UnsafeMutablePointer<UsdArrayView>) -> Bool {
+    guard let array: USDArray<T> = attribute.value(at: time) else { return false }
+    out.pointee = view(array)
+    return true
+}
+
+// MARK: Text values
+
+// Element types with no flat layout, sent one element per event.
+protocol TextValue: USDPrim.Attribute.Value, USDValueProtocol {
+    func send(_ isArray: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink)
+}
+
+extension String: TextValue {
+    func send(_ isArray: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) { sendEvent(self, .string, .string, isArray, context, sink) }
+}
+
+extension USDToken: TextValue {
+    func send(_ isArray: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) { sendEvent(string, .string, .token, isArray, context, sink) }
+}
+
+extension USDLayer.AssetPath: TextValue {
+    func send(_ isArray: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) {
+        sendEvent(authoredPath, .string, .asset, isArray, context, sink)
+        sendEvent(resolvedPath ?? "", .resolved, .asset, isArray, context, sink)
+    }
+}
+
+extension USDLayer.PathExpression: TextValue {
+    func send(_ isArray: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) { sendEvent(text, .string, .pathExpression, isArray, context, sink) }
+}
+
+extension USDLayer.TimeCode: TextValue {
+    func send(_ isArray: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) {
+        var time = value
+        sink(context, .elements, .timeCode, isArray, &time, 1)
+    }
+}
+
+let TextTypes: [UsdStorage: any TextValue.Type] = [
+    .string: String.self, .token: USDToken.self, .asset: USDLayer.AssetPath.self, .pathExpression: USDLayer.PathExpression.self, .timeCode: USDLayer.TimeCode.self,
+]
+
+func sendText<T: TextValue>(_ value: T?, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) -> Bool {
+    guard let value else { return false }
+    value.send(false, context, sink)
+    return true
+}
+
+func sendTextArray<T: TextValue>(_ array: USDArray<T>?, _ storage: UsdStorage, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) -> Bool {
+    guard let array else { return false }
+    if array.isEmpty { sink(context, .elements, storage, true, nil, 0) }
+    for element in array { element.send(true, context, sink) }
+    return true
+}
+
+func sendTextValue<T: TextValue>(_: T.Type, _ b: StageBox, _ value: USDValue, _ storage: UsdStorage, _ isArray: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) -> Bool {
+    isArray ? sendTextArray(convert(b, value) as USDArray<T>?, storage, context, sink) : sendText(value.value(as: T.self), context, sink)
+}
+
+func getText<T: TextValue>(_: T.Type, _ attribute: USDPrim.Attribute, _ time: USDStage.TimeCode, _ storage: UsdStorage, _ isArray: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) -> Bool {
+    isArray ? sendTextArray(attribute.value(at: time) as USDArray<T>?, storage, context, sink) : sendText(attribute.value(at: time) as T?, context, sink)
+}
+
+// MARK: Generic values
+
+// The storage of each OpenUSD value class name a USDValue reports.
+let StorageOfValueName: [String: UsdStorage] = [
+    "bool": .bool, "unsigned char": .uChar, "int": .int, "unsigned int": .uInt, "long long": .int64, "unsigned long long": .uInt64,
+    "pxr_half::half": .half, "float": .float, "double": .double, "SdfTimeCode": .timeCode,
+    "string": .string, "TfToken": .token, "SdfAssetPath": .asset, "SdfPathExpression": .pathExpression,
+    "GfVec2i": .int2, "GfVec3i": .int3, "GfVec4i": .int4, "GfVec2h": .half2, "GfVec3h": .half3, "GfVec4h": .half4,
+    "GfVec2f": .float2, "GfVec3f": .float3, "GfVec4f": .float4, "GfVec2d": .double2, "GfVec3d": .double3, "GfVec4d": .double4,
+    "GfQuath": .quath, "GfQuatf": .quatf, "GfQuatd": .quatd, "GfMatrix2d": .matrix2d, "GfMatrix3d": .matrix3d, "GfMatrix4d": .matrix4d,
+    "VtDictionary": .dictionary,
+]
+
+// Sends a value, with a dictionary sent as a Key event before each leaf in key order and nested keys joined by `:`.
+// A leaf of a type with no storage sends one Elements event of storage Unsupported.
+func sendValue(_ b: StageBox, _ value: USDValue, _ prefix: String, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) -> Bool {
+    let name = value.typeName
+    if name.contains("vector<TfToken") {
+        b.scratchLayer.setField(at: ScratchPath, name: PropertyOrder, value: value)
+        let tokens = b.scratchLayer.prim(at: ScratchPath)?.propertyOrder ?? []
+        if tokens.isEmpty { sink(context, .elements, .tokenList, true, nil, 0) }
+        for token in tokens { sendEvent(token.string, .string, .tokenList, true, context, sink) }
+        return true
+    }
+    // An int64 list op, such as a point instancer's `inactiveIds`, sends the items its operations apply.
+    if name == "SdfListOp<long long>" {
+        guard let operation = value.value(as: USDLayer.ListOperation<Int64>.self) else { return false }
+        operation.appliedItems.withUnsafeBufferPointer { sink(context, .elements, .int64, true, $0.baseAddress, Int64($0.count)) }
+        return true
+    }
+    let isArray = name.hasPrefix("VtArray<")
+    guard let storage = StorageOfValueName[isArray ? String(name.dropFirst(8).dropLast()) : name] else { return false }
+    if let type = FlatTypes[storage] { return sendFlatValue(type, b, value, storage, isArray, context, sink) }
+    if let type = TextTypes[storage] { return sendTextValue(type, b, value, storage, isArray, context, sink) }
+    guard !isArray else { return false }
+    b.scratchLayer.setField(at: ScratchPath, name: CustomData, value: value)
+    let entries = b.scratchLayer.prim(at: ScratchPath)?.customData ?? [:]
+    for key in entries.keys.sorted() {
+        let entry = entries[key]!
+        let path = prefix.isEmpty ? key : prefix + ":" + key
+        if entry.typeName != "VtDictionary" {
+            sendEvent(path, .key, .unsupported, false, context, sink)
+            if !sendValue(b, entry, path, context, sink) { sink(context, .elements, .unsupported, false, nil, 0) }
+        } else {
+            _ = sendValue(b, entry, path, context, sink)
+        }
+    }
+    return true
+}
+
+// MARK: Stage
+
+@_cdecl("usd_open")
+public func usd_open(_ path: UsdText, _ loadPayloads: Bool) -> UnsafeMutableRawPointer? {
+    guard let stage = try? USDStage.open(FilePath(string(path)), options: loadPayloads ? [] : [.loadRule(.none)]) else { return nil }
+    return Unmanaged.passRetained(StageBox(stage)).toOpaque()
+}
+
+@_cdecl("usd_open_over")
+public func usd_open_over(_ stage: UnsafeMutableRawPointer, _ prims: UnsafePointer<Int32>?, _ count: Int32) -> UnsafeMutableRawPointer? {
+    guard let layer = try? USDLayer() else { return nil }
+    let b = box(stage)
+    layer.subLayerPaths = [USDLayer.AssetPath(b.stage.rootLayer.identifier)]
+    for i in 0..<Int(count) { _ = overSpec(layer, b.prims[Int(prims![i])].path) }
+    guard let over = try? USDStage.open(rootLayer: layer) else { return nil }
+    return Unmanaged.passRetained(StageBox(over)).toOpaque()
+}
+
+@_cdecl("usd_release")
+public func usd_release(_ stage: UnsafeMutableRawPointer) { Unmanaged<StageBox>.fromOpaque(stage).release() }
+
+@_cdecl("usd_up_axis")
+public func usd_up_axis(_ stage: UnsafeMutableRawPointer, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    send(box(stage).stage.upAxis.string, context, sink)
+}
+
+@_cdecl("usd_meters_per_unit")
+public func usd_meters_per_unit(_ stage: UnsafeMutableRawPointer) -> Double { box(stage).stage.metersPerUnit }
+
+@_cdecl("usd_time_codes_per_second")
+public func usd_time_codes_per_second(_ stage: UnsafeMutableRawPointer) -> Double { box(stage).stage.timeCodesPerSecond }
+
+@_cdecl("usd_time_code_range")
+public func usd_time_code_range(_ stage: UnsafeMutableRawPointer, _ range: UnsafeMutablePointer<Double>) {
+    // The root layer holds the range as authored, which may run backward, where `USDStage.timeCodeRange` traps.
+    let layer = box(stage).stage.rootLayer
+    range[0] = layer.startTimeCode?.value ?? 0
+    range[1] = layer.endTimeCode?.value ?? 0
+}
+
+@_cdecl("usd_default_prim")
+public func usd_default_prim(_ stage: UnsafeMutableRawPointer) -> Int32 {
+    let b = box(stage)
+    return b.stage.defaultPrim.map { append(b, $0) } ?? -1
+}
+
+// MARK: Prims
+
+@_cdecl("usd_prim_at")
+public func usd_prim_at(_ stage: UnsafeMutableRawPointer, _ path: UsdText) -> Int32 {
+    guard let path = USDLayer.Path(validating: string(path)) else { return -1 }
+    let b = box(stage)
+    return append(b, b.stage.prim(at: path))
+}
+
+@_cdecl("usd_children")
+public func usd_children(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ first: UnsafeMutablePointer<Int32>) -> Int32 {
+    let b = box(stage)
+    return appendRange(b, b.prims[Int(prim)].allChildren, first)
+}
+
+@_cdecl("usd_descendants")
+public func usd_descendants(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ first: UnsafeMutablePointer<Int32>) -> Int32 {
+    let b = box(stage)
+    return appendRange(b, b.prims[Int(prim)].allDescendants, first)
+}
+
+@_cdecl("usd_prim_path")
+public func usd_prim_path(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    send(box(stage).prims[Int(prim)].path.description, context, sink)
+}
+
+@_cdecl("usd_prim_type")
+public func usd_prim_type(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    let type: USDToken? = box(stage).prims[Int(prim)].metadata(TypeName)
+    send(type?.string ?? "", context, sink)
+}
+
+@_cdecl("usd_prim_specifier")
+public func usd_prim_specifier(_ stage: UnsafeMutableRawPointer, _ prim: Int32) -> UsdSpecifier {
+    switch box(stage).prims[Int(prim)].specifier {
+        case .def: .def
+        case .over: .over
+        case .class: .class
+        @unknown default: .def
+    }
+}
+
+@_cdecl("usd_prim_active")
+public func usd_prim_active(_ stage: UnsafeMutableRawPointer, _ prim: Int32) -> Bool {
+    let active: Bool? = box(stage).prims[Int(prim)].metadata(Active)
+    return active ?? true
+}
+
+@_cdecl("usd_prototype")
+public func usd_prototype(_ stage: UnsafeMutableRawPointer, _ prim: Int32) -> Int32 {
+    let b = box(stage)
+    let instance = b.prims[Int(prim)]
+    let prototype = instance.prototype
+    if prototype.isValid, b.prototypeInstances[prototype.path.description] == nil { b.prototypeInstances[prototype.path.description] = instance.path }
+    return append(b, prototype)
+}
+
+@_cdecl("usd_is_schema")
+public func usd_is_schema(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ schema: UsdText) -> Bool {
+    box(stage).prims[Int(prim)].isSchema(USDToken(string(schema)))
+}
+
+@_cdecl("usd_has_api_schema")
+public func usd_has_api_schema(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ schema: UsdText) -> Bool {
+    box(stage).prims[Int(prim)].hasAPISchema(USDToken(string(schema)))
+}
+
+@_cdecl("usd_api_schemas")
+public func usd_api_schemas(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    let schemas = box(stage).prims[Int(prim)].allAuthoredMetadata[ApiSchemas]?.value(as: USDLayer.ListOperation<USDToken>.self)
+    for schema in schemas?.appliedItems ?? [] { send(schema.string, context, sink) }
+}
+
+@_cdecl("usd_property_names")
+public func usd_property_names(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    for name in box(stage).prims[Int(prim)].propertyNames { send(name.string, context, sink) }
+}
+
+@_cdecl("usd_attribute")
+public func usd_attribute(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ name: UsdText) -> Int32 {
+    let b = box(stage)
+    let attribute = b.prims[Int(prim)].attribute(named: USDToken(string(name)))
+    guard attribute.isValid else { return -1 }
+    b.attributes.append(attribute)
+    return Int32(b.attributes.count - 1)
+}
+
+@_cdecl("usd_relationship")
+public func usd_relationship(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ name: UsdText) -> Int32 {
+    let b = box(stage)
+    let prim = b.prims[Int(prim)]
+    let name = USDToken(string(name))
+    guard prim.hasRelationship(named: name) else { return -1 }
+    b.relationships.append(prim.relationship(named: name))
+    return Int32(b.relationships.count - 1)
+}
+
+@_cdecl("usd_variant_sets")
+public func usd_variant_sets(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    for name in box(stage).prims[Int(prim)].variantSets.names { send(name, context, sink) }
+}
+
+@_cdecl("usd_variants")
+public func usd_variants(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ set: UsdText, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    for name in box(stage).prims[Int(prim)].variantSets[string(set)]?.variantNames ?? [] { send(name, context, sink) }
+}
+
+@_cdecl("usd_variant_selection")
+public func usd_variant_selection(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ set: UsdText, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) -> Bool {
+    guard let selection = box(stage).prims[Int(prim)].variantSets[string(set)]?.selection else { return false }
+    send(selection, context, sink)
+    return true
+}
+
+@_cdecl("usd_local_transform")
+public func usd_local_transform(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ time: Double, _ atDefault: Bool, _ matrix: UnsafeMutableRawPointer) -> Bool {
+    guard let transform = box(stage).prims[Int(prim)].transform(at: timeCode(time, atDefault)) else { return false }
+    matrix.storeBytes(of: transform, as: USDValue.Matrix4d.self)
+    return true
+}
+
+@_cdecl("usd_resets_transform_stack")
+public func usd_resets_transform_stack(_ stage: UnsafeMutableRawPointer, _ prim: Int32) -> Bool {
+    let order: USDArray<USDToken>? = box(stage).prims[Int(prim)].attribute(named: TransformOrder).value()
+    return order.map { !$0.isEmpty && $0[0] == ResetTransformStack } ?? false
+}
+
+// MARK: Metadata
+
+@_cdecl("usd_metadata_keys")
+public func usd_metadata_keys(_ stage: UnsafeMutableRawPointer, _ kind: UsdObjectKind, _ index: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    for key in object(box(stage), kind, index).allAuthoredMetadata.keys.map(\.string).sorted() { send(key, context, sink) }
+}
+
+@_cdecl("usd_metadata")
+public func usd_metadata(_ stage: UnsafeMutableRawPointer, _ kind: UsdObjectKind, _ index: Int32, _ key: UsdText, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) -> Bool {
+    let b = box(stage)
+    let o = object(b, kind, index)
+    let field = USDToken(string(key))
+    // A key check and a token read each cost less than the whole metadata dictionary.
+    guard o.hasAuthoredMetadata(field) else { return false }
+    if let token: USDToken = o.metadata(field) { return sendValue(b, USDValue(token), "", context, sink) }
+    guard let value = o.allAuthoredMetadata[field] else { return false }
+    return sendValue(b, value, "", context, sink)
+}
+
+// MARK: Properties
+
+@_cdecl("usd_attribute_type")
+public func usd_attribute_type(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    send(box(stage).attributes[Int(attribute)].typeName.description, context, sink)
+}
+
+@_cdecl("usd_attribute_uniform")
+public func usd_attribute_uniform(_ stage: UnsafeMutableRawPointer, _ attribute: Int32) -> Bool {
+    box(stage).attributes[Int(attribute)].variability == .uniform
+}
+
+func property(_ b: StageBox, _ kind: UsdObjectKind, _ index: Int32) -> USDPrim.Property {
+    kind == .attribute ? USDPrim.Property(b.attributes[Int(index)]) : USDPrim.Property(b.relationships[Int(index)])
+}
+
+@_cdecl("usd_property_custom")
+public func usd_property_custom(_ stage: UnsafeMutableRawPointer, _ kind: UsdObjectKind, _ index: Int32) -> Bool {
+    property(box(stage), kind, index).isCustom
+}
+
+@_cdecl("usd_property_authored")
+public func usd_property_authored(_ stage: UnsafeMutableRawPointer, _ kind: UsdObjectKind, _ index: Int32) -> Bool {
+    property(box(stage), kind, index).isAuthored
+}
+
+@_cdecl("usd_time_samples")
+public func usd_time_samples(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdDoublesSink) {
+    // A layer offset with a negative scale reverses the order USDKit gives.
+    let times = box(stage).attributes[Int(attribute)].timeSamples.compactMap(\.value).sorted()
+    times.withUnsafeBufferPointer { sink(context, $0.baseAddress, Int64($0.count)) }
+}
+
+@_cdecl("usd_connections")
+public func usd_connections(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    for path in box(stage).attributes[Int(attribute)].connections { send(path.description, context, sink) }
+}
+
+@_cdecl("usd_targets")
+public func usd_targets(_ stage: UnsafeMutableRawPointer, _ relationship: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    for path in box(stage).relationships[Int(relationship)].targets { send(path.description, context, sink) }
+}
+
+@_cdecl("usd_get_scalar")
+public func usd_get_scalar(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ storage: UsdStorage, _ time: Double, _ atDefault: Bool, _ out: UnsafeMutableRawPointer) -> Bool {
+    guard let type = FlatTypes[storage] else { return false }
+    return getFlat(type, box(stage).attributes[Int(attribute)], timeCode(time, atDefault), out)
+}
+
+@_cdecl("usd_get_array")
+public func usd_get_array(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ storage: UsdStorage, _ time: Double, _ atDefault: Bool, _ out: UnsafeMutablePointer<UsdArrayView>) -> Bool {
+    guard let type = FlatTypes[storage] else { return false }
+    return getFlatArray(type, box(stage).attributes[Int(attribute)], timeCode(time, atDefault), out)
+}
+
+@_cdecl("usd_array_release")
+public func usd_array_release(_ holder: UnsafeMutableRawPointer) { Unmanaged<AnyObject>.fromOpaque(holder).release() }
+
+@_cdecl("usd_get_text")
+public func usd_get_text(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ storage: UsdStorage, _ isArray: Bool, _ time: Double, _ atDefault: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) -> Bool {
+    guard let type = TextTypes[storage] else { return false }
+    let a = box(stage).attributes[Int(attribute)]
+    // An asset or path expression read at the default time gives an empty value for a blocked or mistyped value, where a read at any other time gives none.
+    // Without time samples, every time reads the default.
+    let readsDefaultAtZero = atDefault && (storage == .asset || storage == .pathExpression) && a.timeSamples.isEmpty
+    return getText(type, a, readsDefaultAtZero ? USDStage.TimeCode(0) : timeCode(time, atDefault), storage, isArray, context, sink)
+}
+
+// Sends the attribute's default asset path anchored to the layer that authors it, and gives whether it has one.
+// USDKit gives no attribute's authoring layer, and a flattened stage holds each asset path anchored to its layer.
+@_cdecl("usd_anchored_asset")
+public func usd_anchored_asset(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) -> Bool {
+    let b = box(stage)
+    let attribute = b.attributes[Int(attribute)]
+    let scope = shadingScope(attribute.prim)
+    guard let anchor = b.anchor, let at = anchor.scopes[scope.path.description],
+          let anchored = anchor.layer.field(at: attribute.path.relative(to: scope.path).absolute(at: at), name: DefaultField)?.value(as: USDLayer.AssetPath.self)?.authoredPath else { return false }
+    send(anchored, context, sink)
+    return true
+}
+
+// The path of a prim in the stage's layers.
+// A prototype's prims have none, so the path reaches them through an instance of the prototype.
+func layerPath(_ b: StageBox, _ path: USDLayer.Path) -> USDLayer.Path? {
+    var path = path
+    while true {
+        var root: USDPrim? = b.stage.prim(at: path)
+        while let prim = root, !prim.isPrototype { root = prim.parent }
+        guard let prototype = root else { return path }
+        guard let instance = b.prototypeInstances[prototype.path.description] else { return nil }
+        path = path.relative(to: prototype.path).absolute(at: instance)
+    }
+}
+
+// The prim whose flattened copy holds a shading prim's asset paths: the material holding the prim, whose connections stay within it, or the prim outside a material.
+func shadingScope(_ prim: USDPrim) -> USDPrim {
+    var material: USDPrim? = prim
+    while let p = material, (p.metadata(TypeName) as USDToken?)?.string != "Material" { material = p.parent }
+    return material ?? prim
+}
+
+// A flattened layer holding each shading scope at its own prim under AnchorPath, by the scope's stage path.
+struct Anchor {
+    let layer: USDLayer
+    let scopes: [String: USDLayer.Path]
+}
+
+// Whether the attribute's default value is an asset path that the resolver does not resolve, such as a relative UDIM path.
+func unresolvedAsset(_ attribute: USDPrim.Attribute) -> Bool {
+    guard attribute.typeName.description == "asset", let path = attribute.value(at: .default) as USDLayer.AssetPath? else { return false }
+    return !path.authoredPath.isEmpty && (path.resolvedPath ?? "").isEmpty
+}
+
+// An in-memory stage whose prims under AnchorPath reference the shading scope of each shading prim of the stage and its recorded prototypes holding an unresolved asset path, flattened once.
+func flattenedAnchor(_ b: StageBox) -> Anchor? {
+    var scopes: [String: USDLayer.Path] = [:]
+    var text = "#usda 1.0\ndef \"\(AnchorPath.name)\"\n{\n"
+    let roots = [b.stage.pseudoRoot] + b.prototypeInstances.keys.sorted().map { b.stage.prim(at: USDLayer.Path($0)) }
+    for prim in roots.flatMap(\.allDescendants) {
+        guard ["Material", "NodeGraph", "Shader"].contains((prim.metadata(TypeName) as USDToken?)?.string), prim.attributes.contains(where: unresolvedAsset) else { continue }
+        let scope = shadingScope(prim)
+        let key = scope.path.description
+        guard scopes[key] == nil, let path = layerPath(b, scope.path) else { continue }
+        let name = "Scope\(scopes.count)"
+        scopes[key] = USDLayer.Path("\(AnchorPath)/\(name)")
+        text += "def \"\(name)\" (references = @\(b.stage.rootLayer.identifier)@<\(path)>) {}\n"
+    }
+    text += "}\n"
+    guard let layer = try? USDLayer(), (try? layer.importContents(from: text)) != nil, let stage = try? USDStage.open(rootLayer: layer) else { return nil }
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".usda")
+    defer { try? FileManager.default.removeItem(at: file) }
+    guard (try? stage.exportFlattened(to: file)) != nil, let flattened = try? USDLayer.open(file.path) else { return nil }
+    return Anchor(layer: flattened, scopes: scopes)
+}
+
+// MARK: Variant selection
+
+@_cdecl("usd_set_variant_selection")
+public func usd_set_variant_selection(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ set: UsdText, _ variant: UsdText) -> Bool {
+    let b = box(stage)
+    guard let spec = overSpec(b.stage.rootLayer, b.prims[Int(prim)].path) else { return false }
+    // The scratch prim builds the selection value, which the over takes in one field write.
+    guard let scratch = b.scratchLayer.prim(at: ScratchPath) else { return false }
+    for name in scratch.variantSelections.keys { scratch.clearVariantSelection(for: name) }
+    if set.Count > 0 { scratch.setVariantSelection(for: USDToken(string(set)), to: USDToken(string(variant))) }
+    b.stage.rootLayer.setField(at: spec.path, name: VariantSelection, value: b.scratchLayer.field(at: ScratchPath, name: VariantSelection) ?? USDValue())
+    return true
+}

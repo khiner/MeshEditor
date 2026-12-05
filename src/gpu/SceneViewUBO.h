@@ -25,9 +25,13 @@ struct SceneViewUBO {
     uint32_t RayTransmissionShadows DEFAULT();
     uint32_t LightCount DEFAULT();
     uint32_t LightSlot DEFAULT();
+    // The link cell bit of each instance slot, or zero for an instance no link excludes.
+    uint32_t InstanceLinkSlot DEFAULT(InvalidSlot);
+    // The link cells the environment's shadow link excludes, which environment light passes through.
+    uint32_t EnvironmentShadowCells DEFAULT();
     uint32_t UseSceneLightsRender DEFAULT();
     BackfaceCullingMode BackfaceCulling DEFAULT(BackfaceCullingMode::None);
-    float EnvIntensity DEFAULT();
+    vec3 EnvIntensity DEFAULT(); // In each linear color channel
     float Exposure DEFAULT();
     mat3 EnvRotation DEFAULT();
     float BackgroundBlur DEFAULT();

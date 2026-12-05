@@ -1,0 +1,123 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World" (
+    customData = {
+        string note = "kept"
+    }
+    kind = "assembly"
+)
+{
+    def Scope "Looks"
+    {
+        def Material "Red"
+        {
+            token outputs:surface.connect = </World/Looks/Red/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.8, 0.1, 0.1)
+                token outputs:surface
+            }
+        }
+
+        def Material "Blue"
+        {
+            token outputs:surface.connect = </World/Looks/Blue/Surface.outputs:surface>
+
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.1, 0.1, 0.8)
+                token outputs:surface
+            }
+        }
+    }
+
+    def Xform "Piece" (
+        variants = {
+            string shadingVariant = "Red"
+        }
+        prepend variantSets = "shadingVariant"
+    )
+    {
+        def Mesh "Body" (
+            assetInfo = {
+                string identifier = "body"
+            }
+        )
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)]
+            string primvars:label = "piece" (
+                interpolation = "constant"
+            )
+            custom float userWeight = 2
+        }
+        variantSet "shadingVariant" = {
+            "Blue" {
+                over "Body" (
+                    prepend apiSchemas = ["MaterialBindingAPI"]
+                )
+                {
+                    rel material:binding = </World/Looks/Blue>
+                }
+            }
+            "Red" {
+                over "Body" (
+                    prepend apiSchemas = ["MaterialBindingAPI"]
+                )
+                {
+                    rel material:binding = </World/Looks/Red>
+                }
+            }
+        }
+    }
+
+    def Xform "Prop" (
+        variants = {
+            string size = "small"
+        }
+        prepend variantSets = "size"
+    )
+    {
+        def Cube "Box"
+        {
+            double size = 1
+        }
+        variantSet "size" = {
+            "large" {
+                double3 xformOp:scale = (2, 2, 2)
+                uniform token[] xformOpOrder = ["xformOp:scale"]
+            }
+            "small" {
+                double3 xformOp:scale = (0.5, 0.5, 0.5)
+                uniform token[] xformOpOrder = ["xformOp:scale"]
+            }
+        }
+    }
+
+    def Rig "Controls"
+    {
+        custom float rig:gain = 3
+
+        def Xform "Handle"
+        {
+            def Sphere "Knob"
+            {
+                double radius = 0.1
+            }
+        }
+    }
+
+    def Cube "Guide"
+    {
+        uniform token purpose = "guide"
+    }
+}

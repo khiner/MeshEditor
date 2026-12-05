@@ -54,11 +54,8 @@ inline bool PrepareAreaEmitter(const thread Scene &scene, LightRecord light, flo
 __attribute__((noinline)) float AreaIntegral(texture2d_array<float> table, const thread eevee_ltc::LightShape &shape, float3 L, bool rectangle, eevee_ltc::LTCData data) {
     return rectangle ? eevee_ltc::evaluate_quad(table, shape, L, data) : eevee_ltc::evaluate_disk(table, shape, L, data);
 }
-inline float AreaDiffuse(texture2d_array<float> table, const thread AreaEmitter &emitter, float3 N, float3 V) {
-    return AreaIntegral(table, emitter.Shape, normalize(emitter.Center), emitter.Rectangle, eevee_ltc::diffuse(N, dot(N, V) < 0.0f ? -V : V));
-}
-inline float AreaGgx(texture2d_array<float> table, const thread AreaEmitter &emitter, float3 N, float3 V, float roughness) {
-    return AreaIntegral(table, emitter.Shape, normalize(emitter.Center), emitter.Rectangle, eevee_ltc::ggx(table, N, V, roughness));
+inline float AreaIntegral(texture2d_array<float> table, const thread AreaEmitter &emitter, eevee_ltc::LTCData data) {
+    return AreaIntegral(table, emitter.Shape, normalize(emitter.Center), emitter.Rectangle, data);
 }
 // EEVEE uses the exit surface and refracted cosine for solid transmission,
 // and the original roughness and view cosine for thin-sheet transmission.
@@ -77,5 +74,5 @@ inline float AreaTransmission(texture2d_array<float> table, const thread AreaEmi
     const float3x3 inverse(float3(p.x, 0, p.y), float3(0, 1, 0), float3(p.z, 0, p.w));
     const float3 frame_v = dot(-N, V) < -0.999999f ? -V : V;
     const eevee_ltc::LTCData data{inverse * transpose(eevee_ltc::from_incident_vector(-N, frame_v)), saturate((perceived - 0.15f) * 2.5f), eevee_ltc::LTCFormFactorType::OneSidedCosineSphereClipped};
-    return AreaIntegral(table, emitter.Shape, normalize(emitter.Center), emitter.Rectangle, data);
+    return AreaIntegral(table, emitter, data);
 }

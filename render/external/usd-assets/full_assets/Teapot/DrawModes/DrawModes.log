@@ -1,0 +1,6 @@
+Warning: The variant set modelVariant loads its selected variant and keeps the names of the others (35 prims)
+Warning: The variant set shadingVariant loads its selected variant and keeps the names of the others (30 prims)
+Warning: Model draw mode bounds is left out, so its models draw their geometry (7 prims)
+Warning: Model draw mode cards is left out, so its models draw their geometry (14 prims)
+Warning: Model draw mode origin is left out, so its models draw their geometry (7 prims)
+Saved screenshot: render/external/usd-assets/full_assets/Teapot/DrawModes/DrawModes.webp

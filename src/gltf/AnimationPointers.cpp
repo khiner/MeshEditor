@@ -4,7 +4,6 @@
 #include "animation/Fields.h"
 #include "armature/ArmatureComponents.h"
 #include "gltf/MaterialTable.h"
-#include "numeric/QuaternionMath.h"
 #include "render/LightComponents.h"
 #include "render/MaterialTextureSchema.h"
 #include "render/ObjectGeometry.h"
@@ -48,7 +47,7 @@ std::vector<PointerRow> BuildRows() {
         {"/materials/{}/pbrMetallicRoughness/roughnessFactor", Material, Target<&PBRMaterial::RoughnessFactor>()},
         {"/materials/{}/emissiveFactor", Material, Target<&PBRMaterial::EmissiveFactor>()},
         {"/materials/{}/alphaCutoff", Material, Target<&PBRMaterial::AlphaCutoff>()},
-        {"/materials/{}/normalTexture/scale", Material, Target<&PBRMaterial::NormalScale>()},
+        {"/materials/{}/normalTexture/scale", Material, Target<&PBRMaterial::NormalScale, &vec2::x>()},
         {"/materials/{}/occlusionTexture/strength", Material, Target<&PBRMaterial::OcclusionStrength>()},
         {"/cameras/{}/perspective/aspectRatio", Camera, Target<&Perspective::AspectRatio>()},
         {"/cameras/{}/perspective/yfov", Camera, Target<&Perspective::FieldOfViewRad>()},
@@ -128,29 +127,6 @@ std::optional<ParsedPointer> ParsePointer(std::string_view pointer) {
         return ParsedPointer{&row, indices[0], indices.size() > 1 ? std::optional{indices[1]} : std::nullopt};
     }
     return {};
-}
-
-void ConvertBoneChannel(AnimationChannel &channel, const Transform &rest, bool to_delta) {
-    const uint32_t n = channel.Target.Count;
-    const bool cubic = channel.Interp == AnimationInterpolation::CubicSpline;
-    const auto rotation = to_delta ? Conjugate(rest.R) : rest.R;
-    for (size_t i = 0; i < channel.Values.size(); i += n) {
-        const bool tangent = cubic && (i / n) % 3 != 1;
-        float *v = channel.Values.data() + i;
-        if (n == 4) {
-            const quat q = rotation * LoadQuat(v);
-            StoreQuat(v, tangent ? q : Normalize(q));
-        } else if (channel.Target.Offset == offsetof(Transform, P)) {
-            const vec3 p{v[0], v[1], v[2]};
-            const vec3 out = tangent ? rotation * p : to_delta ? rotation * (p - rest.P) :
-                                                                 rest.P + rotation * p;
-            v[0] = out.x;
-            v[1] = out.y;
-            v[2] = out.z;
-        } else {
-            for (uint32_t c = 0; c < 3; ++c) v[c] = to_delta ? v[c] / rest.S[c] : v[c] * rest.S[c];
-        }
-    }
 }
 
 const PointerRow *RowOf(const ChannelTarget &target) {

@@ -121,7 +121,7 @@ using Action = std::variant<
     AddEmpty, AddArmature, AddCamera, AddLight, AddMeshPrimitive, ImportMesh,
     SetMaterialSlotSelection, SetMaterialAssignment,
     AddMaterial, AddImage,
-    UpdateMaterial<float>, UpdateMaterial<vec2>, UpdateMaterial<vec3>, UpdateMaterial<vec4>, UpdateMaterial<uint16_t>, UpdateMaterial<uint32_t>, UpdateMaterial<MaterialAlphaMode>, UpdateMaterial<ThicknessShape>, UpdateMaterial<ColorChannel>,
+    UpdateMaterial<float>, UpdateMaterial<vec2>, UpdateMaterial<vec3>, UpdateMaterial<vec4>, UpdateMaterial<uint16_t>, UpdateMaterial<uint32_t>, UpdateMaterial<MaterialAlphaMode>, UpdateMaterial<ThicknessShape>, UpdateMaterial<SurfaceModel>, UpdateMaterial<ColorChannel>,
     SetLightType, SetSpotCone, SetProjection>;
 
 void Apply(state::Registry &, const Action &);

@@ -14,6 +14,9 @@ target_compile_definitions(MeshEditorTests PRIVATE
     MESHEDITOR_BUILD_DIR="${CMAKE_BINARY_DIR}"
     MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
+mesheditor_test(MeshEditorUsdTest UsdStageTest.cpp MeshEditorUsd mesheditor_support)
+target_compile_definitions(MeshEditorUsdTest PRIVATE MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+
 mesheditor_test(MeshEditorAudioTest SuiteMain.cpp MeshEditorAudio FastFEM::FastFEM)
 target_sources(MeshEditorAudioTest PRIVATE AudioFileTest.cpp ContactModelTest.cpp ModalRenderTest.cpp ModalSolveIntegrationTest.cpp)
 mesheditor_test(MeshEditorPhysicsTest SuiteMain.cpp MeshEditorPhysics rbp)
@@ -63,5 +66,5 @@ rbp_copy_shaders(MeshEditorProjectTest)
 
 mesheditor_test(MeshEditorGeometryTest GeometryOperationsTest.cpp MeshEditorEditor meshoptimizer manifold opensubdiv_far)
 target_sources(MeshEditorGeometryTest PRIVATE ClusterLodTest.cpp ManifoldOracleTest.cpp MetalBufferTest.cpp ProgramTest.cpp SubdivisionOracleTest.cpp)
-target_compile_definitions(MeshEditorGeometryTest PRIVATE MESHEDITOR_BUILD_DIR="${CMAKE_BINARY_DIR}")
+target_compile_definitions(MeshEditorGeometryTest PRIVATE MESHEDITOR_BUILD_DIR="${CMAKE_BINARY_DIR}" MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 rbp_copy_shaders(MeshEditorGeometryTest)

@@ -1,0 +1,89 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    endTimeCode = 48
+    metersPerUnit = 1
+    startTimeCode = 0
+    timeCodesPerSecond = 24
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Material "Preview"
+    {
+        token outputs:surface.connect = </World/Preview/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor.timeSamples = {
+                0: (1, 0, 0),
+                24: (0, 1, 0),
+                48: (0, 0, 1),
+            }
+            float inputs:metallic = 0
+            float inputs:roughness = 0.5
+            float inputs:roughness.timeSamples = {
+                0: 0.2,
+                48: 0.8,
+            }
+            token outputs:surface
+        }
+    }
+
+    def Material "Glass"
+    {
+        token outputs:mtlx:surface.connect = </World/Glass/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "ND_gltf_pbr_surfaceshader"
+            float inputs:metallic = 0
+            float inputs:transmission.timeSamples = {
+                12: 0,
+                36: 1,
+            }
+            token outputs:surface
+        }
+    }
+
+    def Sphere "PreviewBall" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Preview>
+    }
+
+    def Sphere "GlassBall" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Glass>
+        double3 xformOp:translate = (3, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Material "StaticGlass"
+    {
+        token outputs:mtlx:surface.connect = </World/StaticGlass/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "ND_gltf_pbr_surfaceshader"
+            color3f inputs:base_color = (1, 1, 1)
+            float inputs:metallic = 0
+            float inputs:roughness = 0
+            float inputs:transmission = 1
+            token outputs:surface
+        }
+    }
+
+    def Sphere "StaticGlassBall" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 1
+        rel material:binding = </World/StaticGlass>
+    }
+}

@@ -76,11 +76,16 @@ struct Records {
     std::vector<std::byte> Scratch, PageScratch;
     LiveTrie Trie;
 
+    // Whether restores and loads collect the records they change.
+    bool CollectChanged{};
+    // The records whose bytes or presence a restore or load changed, sorted.
     std::vector<uint32_t> Changed() const;
     std::vector<uint32_t> TakeChanged();
 
 private:
-    uint64_t ChangedLength{};
+    std::vector<uint32_t> ChangedRecords;
+    // Collects the records of the page at `first` whose bytes or presence differ between the two encoded pages.
+    void NoteChanged(uint64_t first, std::span<const std::byte> old, std::span<const std::byte> incoming);
     void Apply(RestorePlan &plan);
 };
 } // namespace store

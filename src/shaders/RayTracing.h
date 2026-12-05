@@ -21,12 +21,15 @@ constant bool TextureChannelsConstant [[function_constant(uint(PbrFeature::Textu
 // Otherwise it reads glTF's packing: metallic beside roughness, opacity in the base color texture, and each scalar in glTF's channel.
 constant bool ReadsChannels = !is_function_constant_defined(TextureChannelsConstant) || TextureChannelsConstant;
 constant bool EnableIridescence [[function_constant(uint(PbrFeature::Iridescence))]];
+constant bool EnableOpenPbr [[function_constant(uint(PbrFeature::OpenPbr))]];
 constant bool EnableTiledAlpha [[function_constant(uint(PbrFeature::TiledAlpha))]];
 constant bool EnableAlphaBlend [[function_constant(uint(PbrFeature::AlphaBlend))]];
 
 // A material's thin film weight and its thickness in nanometers, from its weight and thickness in the material's units.
 // A film without thickness has no weight.
 inline float2 ThinFilmOf(device const PBRMaterial &m, float weight, float thickness) {
+    // OpenPBR's thin film thickness is in micrometers.
+    if (EnableOpenPbr && m.Model == SurfaceModel::OpenPbr) thickness *= 1000.0f;
     return float2(thickness == 0.0f ? 0.0f : saturate(weight), thickness);
 }
 
@@ -49,6 +52,8 @@ struct RayGeometry {
     device const RayTracingInstance *Instances;
     device const uint *Triangles;
     RayIntersections Intersections;
+    // The instance mask bits a ray meets in its low word, which a light's shadow rays clear for the link cells its shadow link excludes.
+    ulong Mask = ~0u;
 };
 struct RayScene {
     instance_acceleration_structure Acceleration;
@@ -67,7 +72,7 @@ struct RayScene {
     texture2d<float, access::read> OpaqueRadiance, OpaqueGeometry, OpaqueNormal;
     texture2d<uint, access::read> OpaqueIdentity;
     float4x4 ClipToWorld;
-    RayGeometry Geometry() const { return {Acceleration, Instances, Triangles, Intersections}; }
+    RayGeometry Geometry(uint mask = ~0u) const { return {Acceleration, Instances, Triangles, Intersections, mask}; }
 };
 // What `RayHitAccepted` tests the triangles a ray crosses against.
 struct RayHitFilter {
@@ -257,7 +262,7 @@ inline auto RayAcceptedHit(ray r, thread RayHitFilter &filter, bool any = false)
     query.force_opacity(forced_opacity::non_opaque);
     query.set_triangle_front_facing_winding(winding::clockwise);
     query.accept_any_intersection(any);
-    return query.intersect(r, filter.Geometry.Acceleration, 0xffu, filter.Geometry.Intersections, filter);
+    return query.intersect(r, filter.Geometry.Acceleration, uint(filter.Geometry.Mask), filter.Geometry.Intersections, filter);
 }
 inline RayHit TraceRayHit(const thread Scene &scene, const thread RayScene &rt, float3 origin, float3 direction, bool skip_transmission = false, thread float3 *cached_light = nullptr, thread bool *cache_hit = nullptr) {
     const RayGeometry geometry = rt.Geometry();
@@ -281,7 +286,7 @@ inline RayHit TraceRayHit(const thread Scene &scene, const thread RayScene &rt, 
     }
     return {DecodeRaySurface(scene, geometry, hit.instance_id, hit.primitive_id, hit.triangle_barycentric_coord), uint4(hit.instance_id, hit.primitive_id, as_type<uint2>(hit.triangle_barycentric_coord))};
 }
-inline bool RayOpaqueOccluded(instance_acceleration_structure acceleration, float3 origin, float3 direction, float maximum, bool cull_backfaces) {
+inline bool RayOpaqueOccluded(instance_acceleration_structure acceleration, float3 origin, float3 direction, float maximum, bool cull_backfaces, uint mask) {
     if (maximum <= 0.0f) return false;
     intersector<instancing> query;
     query.assume_geometry_type(geometry_type::triangle);
@@ -289,10 +294,10 @@ inline bool RayOpaqueOccluded(instance_acceleration_structure acceleration, floa
     query.accept_any_intersection(true);
     query.set_triangle_front_facing_winding(winding::clockwise);
     query.set_triangle_cull_mode(cull_backfaces ? triangle_cull_mode::back : triangle_cull_mode::none);
-    return query.intersect(ray{origin, direction, 0.0f, maximum}, acceleration, 0xff).type != intersection_type::none;
+    return query.intersect(ray{origin, direction, 0.0f, maximum}, acceleration, mask).type != intersection_type::none;
 }
 inline bool RayOccluded(const thread Scene &scene, const thread RayGeometry &rt, float3 origin, float3 direction, float maximum, bool opaque, bool cull_backfaces) {
-    if (opaque) return RayOpaqueOccluded(rt.Acceleration, origin, direction, maximum, cull_backfaces);
+    if (opaque) return RayOpaqueOccluded(rt.Acceleration, origin, direction, maximum, cull_backfaces, uint(rt.Mask));
     if (maximum <= 0.0f) return false;
     RayHitFilter filter = MakeRayHitFilter(scene, rt);
     return RayAcceptedHit(ray{origin, direction, 0.0f, maximum}, filter, true).type != intersection_type::none;

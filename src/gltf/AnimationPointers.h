@@ -36,8 +36,4 @@ std::optional<ParsedPointer> ParsePointer(std::string_view pointer);
 
 // The row whose target matches a channel target, treating a bone's pose delta as a node pose.
 const PointerRow *RowOf(const ChannelTarget &);
-
-// Converts a bone channel between glTF's absolute joint transform and MeshEditor's rest-relative delta.
-// Cubic tangents take the linear part of the conversion.
-void ConvertBoneChannel(AnimationChannel &, const Transform &rest, bool to_delta);
 } // namespace gltf

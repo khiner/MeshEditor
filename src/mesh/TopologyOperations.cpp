@@ -300,16 +300,20 @@ std::vector<MeshTopologyTask> SmoothSurfaceTasks(const Mesh &mesh, uint32_t cuts
     return tasks;
 }
 
+uint32_t FindSubdivisionAttribute(const MeshStore &meshes, uint32_t id, std::string_view name) {
+    const auto attribute = meshes.FindAttribute(id, name);
+    return attribute != InvalidOffset && IsSubdivisionAttribute(meshes.GetAttribute(attribute)) ? attribute : InvalidOffset;
+}
+
 SubdivisionPlan PlanSubdivision(MeshStore &meshes, uint32_t id, uint32_t levels, const SubdivisionRules &rules) {
     const bool smooth = rules.Scheme == SubdivisionScheme::CatmullClark;
     const bool holes = smooth && rules.Boundary == BoundaryInterpolation::None;
     const bool adds = holes && meshes.FindAttribute(id, HoleName) == InvalidOffset;
     if (adds) meshes.AddAttribute(id, AttributeDomain::Face, AttributeType::Bool, HoleName);
-    const auto holds = [&](std::string_view name, AttributeDomain domain) {
-        const auto attribute = meshes.FindAttribute(id, name);
-        return attribute != InvalidOffset && meshes.GetAttribute(attribute).Domain == domain && meshes.GetAttribute(attribute).Type == AttributeType::Float;
-    };
-    const bool creased = smooth && (holds(EdgeCreaseName, AttributeDomain::Edge) || holds(VertexCreaseName, AttributeDomain::Vertex));
+    const bool creased = smooth && (FindSubdivisionAttribute(meshes, id, EdgeCreaseName) != InvalidOffset || FindSubdivisionAttribute(meshes, id, VertexCreaseName) != InvalidOffset);
+    // Each edge's face sides and unpaired face corners number two, except at an edge of more than two sides or of two winding one way.
+    const Mesh mesh{meshes, id};
+    const bool nonmanifold = smooth && uint64_t(mesh.HalfEdgeCount()) + mesh.GetConnectivity().UnpairedCornerCount > 2ull * mesh.EdgeCount();
     const uint32_t flags = TopologyFlagSelectAll | TopologyFlagFacePoints | (smooth ? 0u : TopologyFlagBilinear) | (creased ? TopologyFlagCreased : 0u) |
         (rules.Boundary == BoundaryInterpolation::EdgeAndCorner ? TopologyFlagSharpCorners : 0u) |
         (smooth && rules.Triangles == TriangleSubdivision::Smooth ? TopologyFlagSmoothTriangles : 0u) |
@@ -317,16 +321,14 @@ SubdivisionPlan PlanSubdivision(MeshStore &meshes, uint32_t id, uint32_t levels,
     SubdivisionPlan plan{.AddsHoles = adds};
     for (uint32_t level = 0u; level < levels; ++level) {
         // The boundary faces of the base level become holes, which their descendants inherit.
-        plan.Levels.push_back({.SourceId = id, .Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = flags | (holes && level == 0u ? TopologyFlagBoundaryHoles : 0u)});
+        plan.Levels.push_back({.SourceId = id, .Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = flags | (holes && level == 0u ? TopologyFlagBoundaryHoles : 0u), .BaseVertexCount = nonmanifold ? mesh.VertexCount() : 0u});
     }
     return plan;
 }
 
 std::optional<MeshTopologyTask> HoleTask(MeshStore &meshes, uint32_t id, const SubdivisionPlan &plan) {
-    const auto attribute = meshes.FindAttribute(id, HoleName);
+    const auto attribute = FindSubdivisionAttribute(meshes, id, HoleName);
     if (attribute == InvalidOffset) return {};
-    const auto &hole = meshes.GetAttribute(attribute);
-    if (hole.Domain != AttributeDomain::Face || hole.Type != AttributeType::Bool) return {};
     const auto holes = meshes.AttributeView<bool>(attribute);
     std::vector<uint32_t> faces;
     for (const auto face : Mesh{meshes, id}.faces()) {

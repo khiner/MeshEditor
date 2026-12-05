@@ -48,6 +48,23 @@ void ApplySelectBehavior(state::Registry &r, state::Entity e, MeshObjectCreateIn
     }
 }
 
+void SelectLoadedObjects(state::Registry &r, std::span<const state::Entity> objects) {
+    const auto priority = [&](state::Entity e) {
+        switch (r.get<const ObjectKind>(e).Value) {
+            case ObjectType::Camera: return 0;
+            case ObjectType::Mesh: return 1;
+            case ObjectType::Armature: return 2;
+            case ObjectType::Empty: return ParentOrNull(r, e) == state::Null ? 3 : 4;
+            default: return 4;
+        }
+    };
+    const auto order = SceneOrder(r);
+    const auto active = std::ranges::min_element(objects, {}, [&](state::Entity e) { return std::pair{priority(e), order[state::Index(e)]}; });
+    r.clear<Active, Selected>();
+    if (active != objects.end()) r.emplace<Active>(*active);
+    for (const auto e : objects) r.emplace<Selected>(e);
+}
+
 // Creates an object of the type instancing `instanced`, placed by the mesh or object creation `info` in its scene and graph.
 state::Entity PlaceObject(state::Registry &r, ObjectType type, state::Entity instanced, const auto &info, std::string_view name) {
     const auto e = r.create();
@@ -165,6 +182,21 @@ void CreateBoneEntities(state::Registry &r, MeshStore &meshes, state::Entity arm
 
     for (const auto bone_entity : arm_obj.BoneEntities) CreateBoneJoints(r, arm_obj_entity, bone_entity, joint_entity);
     arm_obj.JointEntity = joint_entity;
+}
+
+state::Entity AddArmature(state::Registry &r, state::Entity data_entity, const ObjectCreateInfo &info) {
+    if (data_entity == state::Null) {
+        data_entity = r.create();
+        r.emplace<Armature>(data_entity);
+    }
+    const auto entity = r.create();
+    EmplaceObject(r, entity, ObjectType::Armature, info.Scene);
+    r.emplace<ArmatureObject>(entity, data_entity);
+    r.emplace<Transform>(entity, info.Transform);
+    EmplaceUniqueName(r, entity, info.Name.empty() ? "Armature" : info.Name);
+    ApplySelectBehavior(r, entity, info.Select);
+    CreateBoneEntities(r, r.Resources.get<MeshStore>(), entity, data_entity);
+    return entity;
 }
 
 state::Entity AddLight(state::Registry &r, const ObjectCreateInfo &info, std::optional<SceneLight> props) {

@@ -99,7 +99,7 @@ template<typename O, typename T>
 void ReadField(O &ours, const T &theirs, const MaterialNormalField<O, T> &field, const fastgltf::Asset &asset) {
     const auto &texture = theirs.*field.Theirs;
     ours.*field.Texture = ToTextureIndex(texture, asset);
-    ours.*field.Scale = texture ? texture->scale : 1.f;
+    ours.*field.Scale = vec2{texture ? texture->scale : 1.f};
 }
 template<typename O, typename T>
 void ReadField(O &ours, const T &theirs, const MaterialDistanceField<O, T> &field, const fastgltf::Asset &) {
@@ -124,6 +124,7 @@ std::expected<SourceImage, std::string> ReadImage(const state::Registry &r, cons
         out.MimeType = ToMimeType(mime_type);
         if (out.MimeType == MimeType::None) out.MimeType = SniffMimeType(bytes);
         out.Source = std::move(bytes);
+        out.Meta.Unnamed = out.Name.empty();
     };
     if (const auto *uri = std::get_if<fastgltf::sources::URI>(&image.data)) {
         if (!uri->uri->isLocalPath()) return std::unexpected{std::format("glTF image {} URI '{}' is not a local path.", image_index, uri->uri->string())};
@@ -233,8 +234,7 @@ std::expected<void, std::string> AppendCustomAttributes(const fastgltf::Asset &a
         }
         auto custom = std::ranges::find_if(attrs.Custom, [&](const auto &c) { return std::string_view{c.Name.data()} == name; });
         if (custom == attrs.Custom.end()) {
-            custom = attrs.Custom.insert(attrs.Custom.end(), {.Type = type, .Words = std::vector<uint32_t>(size_t(base_vertex) * AttributeComponents(type), 0u)});
-            std::ranges::copy(name, custom->Name.begin());
+            custom = attrs.Custom.insert(attrs.Custom.end(), {.Name = AttributeNameOf(name), .Type = type, .Words = std::vector<uint32_t>(size_t(base_vertex) * AttributeComponents(type), 0u)});
         } else if (custom->Type != type) {
             return std::unexpected{std::format("glTF attribute {} changes type between primitives of a mesh.", name)};
         }
@@ -951,31 +951,6 @@ PrefilteredImageLight ConvertIBL(const fastgltf::ImageBasedLight &src_ibl, size_
 
 using NodeEntity = std::pair<uint32_t, state::Entity>;
 
-void SelectObjects(state::Registry &r, std::vector<NodeEntity> ordered) {
-    std::ranges::sort(ordered);
-
-    const auto priority = [&](state::Entity e) {
-        switch (r.get<const ObjectKind>(e).Value) {
-            case ObjectType::Camera: return 0;
-            case ObjectType::Mesh: return 1;
-            case ObjectType::Armature: return 2;
-            case ObjectType::Empty: return r.get<const GltfNode>(e).Parent ? 4 : 3;
-            default: return 4;
-        }
-    };
-    state::Entity active = state::Null;
-    int best = std::numeric_limits<int>::max();
-    for (const auto &[_, e] : ordered) {
-        if (const auto p = priority(e); p < best) {
-            best = p;
-            active = e;
-        }
-    }
-
-    r.clear<Active, Selected>();
-    if (active != state::Null) r.emplace<Active>(active);
-    for (const auto &[_, e] : ordered) r.emplace<Selected>(e);
-}
 SourceAssets ReadSourceAssets(const fastgltf::Asset &asset, ExtrasMap &&extras) {
     SourceAssets sa{
         .Copyright = asset.assetInfo ? std::string{asset.assetInfo->copyright} : std::string{},
@@ -1045,7 +1020,7 @@ SourceMaterials ReadMaterials(const fastgltf::Asset &asset) {
             .BaseColorTexture = ToTextureIndex(material.pbrData.baseColorTexture, asset, &meta.BaseSlotMeta[0]),
             .MetallicFactor = material.pbrData.metallicFactor,
             .RoughnessFactor = material.pbrData.roughnessFactor,
-            .NormalScale = material.normalTexture ? material.normalTexture->scale : 1.f,
+            .NormalScale = vec2{material.normalTexture ? material.normalTexture->scale : 1.f},
             .NormalTexture = ToTextureIndex(material.normalTexture, asset, &meta.BaseSlotMeta[2]),
             .OcclusionStrength = material.occlusionTexture ? material.occlusionTexture->strength : 1.f,
             .EmissiveFactor = ToVec3(material.emissiveFactor),
@@ -2112,6 +2087,10 @@ bool ImportAnimations(state::Registry &r, const fastgltf::Asset &asset, const Im
                 };
                 mirror(offsetof(PBRMaterial, RoughnessTexture), offsetof(PBRMaterial, MetallicTexture));
                 mirror(offsetof(PBRMaterial, BaseColorTexture), offsetof(PBRMaterial, OpacityTexture));
+                // A normal texture's one scale scales both axes of the tangent plane.
+                for (const auto scale : {offsetof(PBRMaterial, NormalScale), offsetof(PBRMaterial, Clearcoat) + offsetof(::Clearcoat, NormalScale)}) {
+                    if (row->Target.Offset == scale) mirror(scale, scale + sizeof(float));
+                }
                 break;
             }
             case gltf::PointerSpace::ImageLight:
@@ -2275,7 +2254,7 @@ std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &sourc
         auto &image = (*source_images)[i];
         images.push_back(AddImage(r, std::move(image.Source), image.MimeType, std::move(image.Name)));
         if (const auto image_extras = extras.extract(ExtrasKey(uint32_t(fastgltf::Category::Images), i))) image.Meta.Extras = std::move(image_extras.mapped());
-        if (image.Meta.DataUri || image.Meta.DeclaredMimeType || !image.Meta.Extras.empty()) r.emplace<ImageSourceMeta>(images.back(), std::move(image.Meta));
+        if (image.Meta.DataUri || image.Meta.DeclaredMimeType || image.Meta.Unnamed || !image.Meta.Extras.empty()) r.emplace<ImageSourceMeta>(images.back(), std::move(image.Meta));
     }
     auto source_assets = ReadSourceAssets(asset, std::move(extras));
     ReadTextures(asset, images, source_assets);
@@ -2310,15 +2289,17 @@ std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &sourc
     r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = r.all_of<ImageLight>(acting) ? 1.f : 0.f;
 
     {
-        std::vector<NodeEntity> selected;
-        selected.reserve(objects.Entities.size() + armatures.Objects.size());
+        // Objects by node, then armatures.
+        std::vector<NodeEntity> ordered;
+        ordered.reserve(objects.Entities.size() + armatures.Objects.size());
         for (const auto &[node_index, e] : objects.Entities) {
-            if (InScene(r, e, acting)) selected.emplace_back(node_index, e);
+            if (InScene(r, e, acting)) ordered.emplace_back(node_index, e);
         }
         for (const auto e : armatures.Objects) {
-            if (InScene(r, e, acting)) selected.emplace_back(std::numeric_limits<uint32_t>::max(), e);
+            if (InScene(r, e, acting)) ordered.emplace_back(std::numeric_limits<uint32_t>::max(), e);
         }
-        SelectObjects(r, std::move(selected));
+        std::ranges::sort(ordered);
+        SelectLoadedObjects(r, ordered | std::views::values | std::ranges::to<std::vector>());
     }
     r.emplace_or_replace<SourceAssets>(state::Document, std::move(source_assets));
 

@@ -1,0 +1,11 @@
+Warning: Material 'M_King_B' has input 'subsurface_radius_scale', which it does not compute
+Warning: Material 'M_Queen_B' has input 'subsurface_radius_scale', which it does not compute
+Warning: Material 'M_King_W' has input 'subsurface_radius_scale', which it does not compute
+Warning: Material 'M_Queen_W' has input 'subsurface_radius_scale', which it does not compute
+Warning: Material 'M_King_W' has input 'subsurface_radius_scale', which it does not compute
+Warning: Material 'M_Queen_W' has input 'subsurface_radius_scale', which it does not compute
+Warning: Material 'M_King_B' has input 'subsurface_radius_scale', which it does not compute
+Warning: Material 'M_Queen_B' has input 'subsurface_radius_scale', which it does not compute
+Saved screenshot: render/external/usd-assets/full_assets/OpenChessSet/chess_set/chess_set.webp
+Saved screenshot: render/external/usd-assets/full_assets/OpenChessSet/chess_set/chess_set.shadingVariant-Black.webp
+Saved screenshot: render/external/usd-assets/full_assets/OpenChessSet/chess_set/chess_set.shadingVariant-White.webp

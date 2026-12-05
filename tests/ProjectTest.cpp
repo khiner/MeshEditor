@@ -5,6 +5,7 @@
 #include "animation/Fields.h"
 #include "gltf/GltfScene.h"
 #include "graph/Graph.h"
+#include "image/ImageDecode.h"
 #include "materialx/Library.h"
 #include "project/Assets.h"
 #include "render/Image.h"
@@ -17,7 +18,7 @@
 
 using boost::ut::expect;
 
-void TestRayTracing(Fixture &);
+void TestRayTracing();
 // Writes the native documents of script/BenchmarkRayTracing to `dir`.
 void WriteRayTracingBenchmarks(const std::filesystem::path &dir);
 
@@ -549,12 +550,16 @@ void ArmatureAuthoring(Fixture &f) {
 void ActionReports(Fixture &f) {
     const auto &reports = f.R.Resources.get<const action::Reports>();
     const auto &errors = f.R.Resources.get<const action::Errors>();
+    const auto usd = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd";
     action::AppendReports(f.R);
     const auto cube = f.AddCube();
     std::vector<action::Action> actions;
     actions.push_back(action::MakeAction(action::io::Load{"/nonexistent/Missing.gltf"}));
+    actions.push_back(action::MakeAction(action::io::Load{usd / "value_clips_a.usda"}));
     actions.push_back(action::MakeAction(action::scene::Remove{FrameScene(f.R)}));
     actions.push_back(action::MakeAction(action::mesh::Boolean{}));
+    actions.push_back(action::MakeAction(action::io::Load{usd / "primvars.usda"}));
+    actions.push_back(action::MakeAction(action::io::Load{usd / "material_variants.usda"}));
     for (uint32_t i = 0; i < actions.size(); ++i) {
         const auto document = f.P->History.MaterializeLive();
         const auto nodes = f.P->History.Nodes.size();
@@ -576,6 +581,22 @@ void ActionReports(Fixture &f) {
         f.Do(action::UpdateOf<&Transform::P>(cube, vec3{float(i + 1), 0, 0}));
         expect(reports.Read == reports.Log.size());
     }
+}
+
+// The fixture stages no other fixture stage references, the corpus stages of a package, a skinned character, keyed transforms, a machine's physics and a dome, two glTF scenes of skinned physics and nested skeletons, and a package of their document load into one document.
+// The package saves at `package`, which outlives the scenario, whose replay and restore read it.
+void LoadedDocuments(Fixture &f, const std::filesystem::path &package) {
+    const std::filesystem::path source{MESHEDITOR_SOURCE_DIR};
+    auto files = UsdDocumentStages(source);
+    for (const auto *file : {"external/glTF_Physics/samples/Robot_skinned/Robot_skinned.gltf", "external/glTF-Sample-Assets/Models/RecursiveSkeletons/glTF/RecursiveSkeletons.gltf"}) files.push_back(source / file);
+    for (const auto &file : files) f.Do(action::io::Load{file});
+    std::filesystem::create_directories(package.parent_path());
+    // The save reports no error, and its report of approximate content is cleared before the next action's audit.
+    (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = package}));
+    auto &errors = f.R.Resources.get<action::Errors>().Messages;
+    expect(std::ranges::none_of(errors, [](const std::string &e) { return e.starts_with("Error"); }));
+    errors.clear();
+    f.Do(action::io::Load{package});
 }
 
 void TestProject() {
@@ -628,17 +649,51 @@ void TestProject() {
         Scenario(f, other, "image light on the default scene", [](Fixture &f) { SceneImageLights(f, "ImageLightDefaultScene", {"Warm", "EmptySceneWorld"}); });
         Scenario(f, other, "image light per scene", [](Fixture &f) { SceneImageLights(f, "ImageLightPerScene", {"Warm", "Cool"}); });
         Scenario(f, other, "image formats", ImageFormats);
-        TestRayTracing(f);
+        // An OpenEXR file's header holds its extent and holds alpha where its pixels do, and its first stored level decodes as ImageIO decodes the file.
+        boost::ut::test("openexr header and stored level") = [] {
+            const auto root = std::filesystem::path{MESHEDITOR_SOURCE_DIR};
+            uint32_t files = 0;
+            for (const auto *dir : {"tests/fixtures/ImageFormats", "external/usd-museum", "lib/basis_universal/test_files"}) {
+                for (const auto &entry : std::filesystem::recursive_directory_iterator{root / dir}) {
+                    if (entry.path().extension() != ".exr") continue;
+                    ++files;
+                    const auto bytes = *File::Read(entry.path());
+                    const auto decoded = DecodeImageRgba16f(bytes, "exr");
+                    const auto header = ReadImageFileHeader(entry.path(), "exr");
+                    const auto level = DecodeExrLevelRgba16f(bytes, 0);
+                    expect(decoded && header && level) << entry.path().string();
+                    if (!decoded || !header || !level) continue;
+                    expect(header->Width == decoded->Width && header->Height == decoded->Height) << entry.path().string();
+                    bool opaque = true;
+                    for (size_t i = 3; i < decoded->Pixels.size(); i += 4u) opaque &= decoded->Pixels[i] == _Float16(1);
+                    expect(header->Alpha || opaque) << entry.path().string();
+                    expect(level->Width == decoded->Width && level->Height == decoded->Height && std::ranges::equal(level->Pixels, decoded->Pixels, [](_Float16 a, _Float16 b) { return std::bit_cast<uint16_t>(a) == std::bit_cast<uint16_t>(b); })) << entry.path().string();
+                }
+            }
+            expect(files > 2u);
+        };
+        TestRayTracing();
     }
     Scenario(f, other, "object hierarchy", ObjectHierarchy);
     {
-        // A file of objects in an order that is neither their names' nor their nodes'.
+        // Two files of the same objects in an order that is neither their names' nor, in the glTF file, their nodes'.
         const TestDir order{"/tmp/mesheditor-scratch/scene-order-source"};
         WriteFile(order.Path / "Order.gltf", R"({
   "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [2, 1]}],
   "nodes": [{"name": "Item2"}, {"name": "Group", "children": [3, 0]}, {"name": "Zed"}, {"name": "item10"}]
 })");
-        for (const auto *name : {"Order.gltf"}) Scenario(f, other, std::format("scene order {}", name), [&](Fixture &f) { SceneOrderRows(f, order.Path / name); });
+        WriteFile(order.Path / "Order.usda", R"(#usda 1.0
+def Xform "Zed" {}
+def Xform "Group" {
+    def Xform "item10" {}
+    def Xform "Item2" {}
+}
+)");
+        for (const auto *name : {"Order.gltf", "Order.usda"}) Scenario(f, other, std::format("scene order {}", name), [&](Fixture &f) { SceneOrderRows(f, order.Path / name); });
+    }
+    {
+        const TestDir package{"/tmp/mesheditor-scratch/loaded-documents"};
+        Scenario(f, other, "loaded documents", [&](Fixture &f) { LoadedDocuments(f, package.Path / "scene.usdz"); });
     }
     Scenario(f, other, "action reports", ActionReports);
     Scenario(f, other, "instance lifecycle renders back", InstanceLifecycleRendersBack);

@@ -10,6 +10,20 @@ void ForEachEntity(auto &value, auto &&visit) {
         if (value) ForEachEntity(*value, visit);
     } else if constexpr (requires { value.data(); value.size(); }) {
         for (auto &v : value) ForEachEntity(v, visit);
+    } else if constexpr (requires { value.extract(value.begin()); }) {
+        // An associative container's entries leave it to have their keys visited, and go back in the order of their visited keys.
+        T visited;
+        while (!value.empty()) {
+            auto entry = value.extract(value.begin());
+            if constexpr (requires { entry.mapped(); }) {
+                ForEachEntity(entry.key(), visit);
+                ForEachEntity(entry.mapped(), visit);
+            } else {
+                ForEachEntity(entry.value(), visit);
+            }
+            visited.insert(std::move(entry));
+        }
+        value = std::move(visited);
     } else if constexpr (field::Walkable<T>) field::ForEach(value, [&](auto &v, auto) { ForEachEntity(v, visit); });
 }
 } // namespace state

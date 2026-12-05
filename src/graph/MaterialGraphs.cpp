@@ -1,6 +1,8 @@
 #include "graph/MaterialGraphs.h"
 #include "SortUnique.h"
 #include "Variant.h"
+#include "animation/Clips.h"
+#include "animation/Fields.h"
 #include "animation/Keying.h"
 #include "gltf/GltfScene.h"
 #include "graph/OpNodes.h"
@@ -21,6 +23,7 @@
 #include "scene/Entity.h"
 #include "state/Registry.h"
 #include "timeline/Timeline.h"
+#include "usd/Kept.h"
 #include "viewport/ViewportEvents.h"
 
 #include <format>
@@ -61,6 +64,32 @@ std::vector<OpAttributeRef> MaterialAttributes(const MeshStore &meshes, uint32_t
     return ops::AttributeTable(meshes, domain, found);
 }
 
+// The open_pbr_surface input of each Surface input in an OpenPbr record, which is empty for an input open_pbr_surface lacks.
+constexpr std::array<std::string_view, uint32_t(PbrInput::Count)> OpenPbrInputNames{
+    "base_color",
+    "base_metalness",
+    "specular_roughness",
+    "geometry_normal",
+    "",
+    "specular_weight",
+    "specular_color",
+    "geometry_opacity",
+    "thin_film_weight",
+    "thin_film_thickness",
+    "fuzz_color",
+    "fuzz_roughness",
+    "coat_weight",
+    "coat_roughness",
+    "geometry_coat_normal",
+    "emission_color",
+    "",
+    "specular_roughness_anisotropy",
+    "",
+    "subsurface_weight",
+    "subsurface_color",
+    "coat_color",
+    "specular_ior",
+};
 // The type of a Surface input's computed value, from its socket's types.
 constexpr mx::Type SurfaceInputType(uint32_t socket) {
     const auto types = detail::SurfaceSockets[socket].Types;
@@ -467,13 +496,14 @@ bool ReadsFirstTexcoords(const state::Registry &r, const CookPlan &plan, const O
     }
     return true;
 }
-
-uint32_t PortOf(const mx::Declaration &d, std::string_view name) { return uint32_t(std::ranges::find(d.Inputs, name, &mx::Port::Name) - d.Inputs.begin()); }
 } // namespace
 
-std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Registry &r, state::Entity material) {
+std::string_view SurfaceInputName(PbrInput input, bool open_pbr) { return open_pbr ? OpenPbrInputNames[uint32_t(input)] : detail::SurfaceSockets[uint32_t(input)].Name; }
+
+std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Registry &r, state::Entity material, const PBRMaterial &record) {
     const auto &lib = mx::Libraries();
-    const auto &name = r.get<const Material>(material).Name;
+    // MaterialX names hold letters, digits and underscores, and begin with a letter or underscore as USD names do.
+    const auto name = usd::PrimName(r.get<const Material>(material).Name);
     // A material without a graph computes none of its inputs.
     const auto links = r.all_of<MaterialGraph>(material) ? LinksOf(r, material) : SurfaceLinks{.Surface = NoNode};
     const auto &plan = links.Plan;
@@ -544,7 +574,6 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         document.Outputs.emplace_back(input, SurfaceInputType(socket));
         computed[socket] = uint32_t(o);
     }
-    const auto &record = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[r.get<const Material>(material).Index];
     const auto words = [](auto... values) { return mx::Value{std::vector<uint32_t>{std::bit_cast<uint32_t>(values)...}}; };
     const auto color = [&](vec3 c) { return words(c.x, c.y, c.z); };
     // A node of the named MaterialX node over the typed sources, resolved from their types.
@@ -556,10 +585,23 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         nodes.push_back(std::move(written));
         return {uint32_t(nodes.size() - 1u), 0u};
     };
+    // The record's fields that a channel of the material's animations keys.
+    std::vector<ChannelTarget> keyed;
+    if (const auto *clips = animation::ClipsOf(r, material)) {
+        for (const auto &clip : clips->Clips) {
+            for (const auto &channel : clip.Channels) {
+                if (channel.Target.Component == animation::StoreOf<PBRMaterial>()) keyed.push_back(channel.Target);
+            }
+        }
+    }
     // The texture's sample as the material takes it, as the type or as the channel of its texels, with the address modes of its read.
     const auto sample = [&](const TextureInfo &texture, mx::Type type, std::optional<uint32_t> channel = {}) -> mx::Source {
         const auto entity = ImageAt(r, texture.Slot);
-        const auto graph = ops::TextureGraph(lib, texture, type, channel);
+        // The texture is a field of the record, whose offset, scale and rotation span its bytes from its offset on.
+        const auto from = size_t(reinterpret_cast<const std::byte *>(&texture.UvOffset) - reinterpret_cast<const std::byte *>(&record));
+        const auto to = size_t(reinterpret_cast<const std::byte *>(&texture + 1) - reinterpret_cast<const std::byte *>(&record));
+        const bool transform_keyed = std::ranges::any_of(keyed, [&](const ChannelTarget &t) { return t.Offset >= from && t.Offset < to; });
+        const auto graph = ops::TextureGraph(lib, texture, type, channel, transform_keyed);
         const auto first = uint32_t(nodes.size());
         for (const auto &graph_node : graph.Nodes) {
             const auto declaration = std::get<uint32_t>(graph_node.Op);
@@ -576,18 +618,28 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
                                                                             input.Source),
                                           std::string{srgb ? mx::SrgbTexture : std::string_view{}}});
             }
+            // An image whose filtertype reads with other filters than the texture's sets its filter extension inputs.
+            if (d.Node == "image") {
+                const auto filtertype = std::ranges::find(written.Inputs, PortOf(d, "filtertype"), &mx::GraphInput::Input);
+                const auto s = UnpackSampling(texture.Sampling);
+                if (ops::FiltertypeFilters(filtertype == written.Inputs.end() ? "linear" : std::get<std::string>(std::get<mx::Value>(filtertype->Source))) != std::tuple{s.MagFilter, s.MinFilter, s.Mip}) {
+                    for (const auto name : {ops::TextureFilterNames[uint32_t(s.MagFilter)], ops::TextureFilterNames[uint32_t(s.MinFilter)], ops::MipFilterNames[uint32_t(s.Mip)]}) {
+                        written.Extensions.push_back({uint32_t(written.Extensions.size()), mx::Value{std::string{name}}});
+                    }
+                }
+            }
             nodes.push_back(std::move(written));
         }
         return mx::NodeOutput{first + graph.Outputs[0].Node, graph.Outputs[0].Output};
     };
     const auto scalar = [&](const TextureChannel &texture) { return sample(texture.Texture, mx::Type::Float, uint32_t(texture.Channel)); };
     const auto times = [&](mx::Source source, mx::Type type, mx::Value factor) -> mx::Source { return node("multiply", {{"in1", std::move(source), type}, {"in2", std::move(factor), type}}); };
-    // A normal texture's normal in the tangent frame, mapped to [-1, 1] and scaled in the tangent plane.
-    const auto normal = [&](const TextureInfo &texture, float scale) -> mx::Source {
+    // A normal texture's normal in the tangent frame, mapped to [-1, 1] and scaled along each axis of the tangent plane.
+    const auto normal = [&](const TextureInfo &texture, vec2 scale) -> mx::Source {
         const auto unit = node("subtract", {{"in1", node("multiply", {{"in1", sample(texture, mx::Type::Vector3), mx::Type::Vector3}, {"in2", words(2.f), mx::Type::Float}}), mx::Type::Vector3}, {"in2", words(1.f), mx::Type::Float}});
-        return times(unit, mx::Type::Vector3, words(scale, scale, 1.f));
+        return times(unit, mx::Type::Vector3, words(scale.x, scale.y, 1.f));
     };
-    // Each gltf_pbr input a Surface input computes reads its graph output, one a texture of the material scales reads the scaled sample through a graph output, and the material's values give the others.
+    // Each shader input a Surface input computes reads its graph output, one a texture of the material scales reads the scaled sample through a graph output, and the material's values give the others.
     const auto input = [&](std::string_view name, mx::Type type, mx::Value value) {
         if (!std::holds_alternative<std::string>(value) || !std::get<std::string>(value).empty()) document.Surface.push_back({.Name = std::string{name}, .Type = type, .Source = std::move(value)});
     };
@@ -597,12 +649,24 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         document.Surface.push_back({.Name = std::string{name}, .Type = type, .Source = uint32_t(document.Graph.Outputs.size() - 1u), .TangentNormal = tangent_normal});
     };
     const auto textured = [](const TextureInfo &texture) { return texture.Slot != InvalidSlot; };
+    // An OpenPbr record writes open_pbr_surface, whose inputs hold the values of its fields, and each Surface input it computes under the open_pbr_surface name of the same meaning.
+    // An unlit record writes surface_unlit, whose emission color is the base color and whose opacity is the alpha.
+    const bool unlit = record.Unlit != 0u, open_pbr = !unlit && record.Model == SurfaceModel::OpenPbr;
+    if (unlit) document.Shader = "ND_surface_unlit";
+    else if (open_pbr) document.Shader = "ND_open_pbr_surface_surfaceshader";
+    const auto shader_input = [&](uint32_t s) -> std::string_view {
+        if (unlit && s == uint32_t(PbrInput::BaseColor)) return "emission_color";
+        if (unlit) return s == uint32_t(PbrInput::Alpha) ? "opacity" : "";
+        return SurfaceInputName(PbrInput(s), open_pbr);
+    };
     const auto surface = [&](PbrInput pbr, mx::Value value, const TextureInfo *texture, auto &&textured_value) {
         const auto s = uint32_t(pbr);
         const auto &socket = detail::SurfaceSockets[s];
-        if (computed[s]) document.Surface.push_back({.Name = socket.Name, .Type = SurfaceInputType(s), .Source = *computed[s], .TangentNormal = socket.Types == detail::Normal3});
-        else if (texture && textured(*texture)) output(socket.Name, SurfaceInputType(s), textured_value(), socket.Types == detail::Normal3);
-        else input(socket.Name, SurfaceInputType(s), std::move(value));
+        const auto name = shader_input(s);
+        if (name.empty()) return;
+        if (computed[s]) document.Surface.push_back({.Name = std::string{name}, .Type = SurfaceInputType(s), .Source = *computed[s], .TangentNormal = socket.Types == detail::Normal3});
+        else if (texture && textured(*texture)) output(name, SurfaceInputType(s), textured_value(), socket.Types == detail::Normal3);
+        else input(name, SurfaceInputType(s), std::move(value));
     };
     // A float input that the scalar texture scales.
     const auto scaled = [&](PbrInput pbr, float factor, const TextureChannel &texture) {
@@ -612,56 +676,135 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
     const auto tinted = [&](PbrInput pbr, vec3 factor, const TextureInfo &texture) {
         surface(pbr, color(factor), &texture, [&] { return times(sample(texture, mx::Type::Color3), mx::Type::Color3, color(factor)); });
     };
-    tinted(PbrInput::BaseColor, vec3{record.BaseColorFactor}, record.BaseColorTexture);
-    scaled(PbrInput::Metallic, record.MetallicFactor, record.MetallicTexture);
-    scaled(PbrInput::Roughness, record.RoughnessFactor, record.RoughnessTexture);
-    surface(PbrInput::Normal, mx::Value{std::string{}}, &record.NormalTexture, [&] { return normal(record.NormalTexture, record.NormalScale); });
-    // The occlusion is one plus its strength times the texture's value less one.
-    surface(PbrInput::Occlusion, mx::Value{std::string{}}, &record.OcclusionTexture.Texture, [&] {
-        const auto less = node("subtract", {{"in1", scalar(record.OcclusionTexture), mx::Type::Float}, {"in2", words(1.f), mx::Type::Float}});
-        return node("add", {{"in1", times(less, mx::Type::Float, words(record.OcclusionStrength)), mx::Type::Float}, {"in2", words(1.f), mx::Type::Float}});
-    });
-    if (textured(record.Transmission.Texture.Texture)) output("transmission", mx::Type::Float, times(scalar(record.Transmission.Texture), mx::Type::Float, words(record.Transmission.Factor)));
-    else input("transmission", mx::Type::Float, words(record.Transmission.Factor));
-    scaled(PbrInput::Specular, record.Specular.Factor, record.Specular.Texture);
-    tinted(PbrInput::SpecularColor, record.Specular.ColorFactor, record.Specular.ColorTexture);
-    input("ior", mx::Type::Float, words(record.Ior));
-    // An opaque material's alpha is its factor, since its mode reads no coverage.
-    const auto *opacity = record.AlphaMode == MaterialAlphaMode::Opaque ? nullptr : &record.OpacityTexture.Texture;
-    surface(PbrInput::Alpha, words(record.BaseColorFactor.w), opacity, [&] { return times(scalar(record.OpacityTexture), mx::Type::Float, words(record.BaseColorFactor.w)); });
-    input("alpha_mode", mx::Type::Integer, mx::Value{std::vector<uint32_t>{uint32_t(record.AlphaMode)}});
-    input("alpha_cutoff", mx::Type::Float, words(record.AlphaCutoff));
-    scaled(PbrInput::Iridescence, record.Iridescence.Factor, record.Iridescence.Texture);
-    input("iridescence_ior", mx::Type::Float, words(record.Iridescence.Ior));
-    // The thickness texture maps from the minimum thickness to the maximum.
-    surface(PbrInput::IridescenceThickness, words(record.Iridescence.ThicknessMaximum), &record.Iridescence.ThicknessTexture.Texture, [&] {
-        const auto range = times(scalar(record.Iridescence.ThicknessTexture), mx::Type::Float, words(record.Iridescence.ThicknessMaximum - record.Iridescence.ThicknessMinimum));
-        return node("add", {{"in1", range, mx::Type::Float}, {"in2", words(record.Iridescence.ThicknessMinimum), mx::Type::Float}});
-    });
-    tinted(PbrInput::SheenColor, record.Sheen.ColorFactor, record.Sheen.ColorTexture);
-    scaled(PbrInput::SheenRoughness, record.Sheen.RoughnessFactor, record.Sheen.RoughnessTexture);
-    scaled(PbrInput::Clearcoat, record.Clearcoat.Factor, record.Clearcoat.Texture);
-    scaled(PbrInput::ClearcoatRoughness, record.Clearcoat.RoughnessFactor, record.Clearcoat.RoughnessTexture);
-    surface(PbrInput::ClearcoatNormal, mx::Value{std::string{}}, &record.Clearcoat.NormalTexture, [&] { return normal(record.Clearcoat.NormalTexture, record.Clearcoat.NormalScale); });
-    tinted(PbrInput::Emissive, record.EmissiveFactor, record.EmissiveTexture);
-    input("emissive_strength", mx::Type::Float, words(record.EmissiveStrength));
-    scaled(PbrInput::Thickness, record.Volume.ThicknessFactor, record.Volume.ThicknessTexture);
-    // A zero attenuation distance is infinite, which the shader's default gives.
-    if (record.Volume.AttenuationDistance > 0.f) input("attenuation_distance", mx::Type::Float, words(record.Volume.AttenuationDistance));
-    input("attenuation_color", mx::Type::Color3, color(record.Volume.AttenuationColor));
-    // The anisotropy texture holds the direction mapped to [0, 1] in its red and green channels, rotated by the rotation, and the strength in its blue channel.
-    const auto &anisotropy = record.Anisotropy.Texture;
-    surface(PbrInput::AnisotropyStrength, words(record.Anisotropy.Strength), &anisotropy, [&] { return times(sample(anisotropy, mx::Type::Float, 2u), mx::Type::Float, words(record.Anisotropy.Strength)); });
-    surface(PbrInput::AnisotropyRotation, words(record.Anisotropy.Rotation), &anisotropy, [&] {
-        const auto direction = [&](uint32_t c) { return node("subtract", {{"in1", times(sample(anisotropy, mx::Type::Float, c), mx::Type::Float, words(2.f)), mx::Type::Float}, {"in2", words(1.f), mx::Type::Float}}); };
-        const auto angle = node("atan2", {{"iny", direction(1u), mx::Type::Float}, {"inx", direction(0u), mx::Type::Float}});
-        return node("add", {{"in1", angle, mx::Type::Float}, {"in2", words(record.Anisotropy.Rotation), mx::Type::Float}});
-    });
+    if (unlit) {
+        tinted(PbrInput::BaseColor, vec3{record.BaseColorFactor}, record.BaseColorTexture);
+        const auto *opacity = record.AlphaMode == MaterialAlphaMode::Opaque ? nullptr : &record.OpacityTexture.Texture;
+        // An opaque record covers its surface whatever its alpha.
+        surface(PbrInput::Alpha, words(opacity ? record.BaseColorFactor.w : 1.f), opacity, [&] { return times(scalar(record.OpacityTexture), mx::Type::Float, words(record.BaseColorFactor.w)); });
+        // A masked record's alpha cutoff is an extension.
+        if (record.AlphaMode == MaterialAlphaMode::Mask) document.Extensions.push_back({.Name = std::string{mx::UnlitExtensionInputs[0].Name}, .Type = mx::Type::Float, .Source = words(record.AlphaCutoff)});
+    } else if (open_pbr) {
+        const auto &o = record.OpenPbr;
+        tinted(PbrInput::BaseColor, vec3{record.BaseColorFactor}, record.BaseColorTexture);
+        input("base_weight", mx::Type::Float, words(o.BaseWeight));
+        input("base_diffuse_roughness", mx::Type::Float, words(o.DiffuseRoughness));
+        scaled(PbrInput::Metallic, record.MetallicFactor, record.MetallicTexture);
+        scaled(PbrInput::Specular, record.Specular.Factor, record.Specular.Texture);
+        tinted(PbrInput::SpecularColor, record.Specular.ColorFactor, record.Specular.ColorTexture);
+        scaled(PbrInput::Roughness, record.RoughnessFactor, record.RoughnessTexture);
+        surface(PbrInput::Ior, words(record.Ior), nullptr, [] { return mx::Source{}; });
+        surface(PbrInput::AnisotropyStrength, words(record.Anisotropy.Strength), nullptr, [] { return mx::Source{}; });
+        if (textured(record.Transmission.Texture.Texture)) output("transmission_weight", mx::Type::Float, times(scalar(record.Transmission.Texture), mx::Type::Float, words(record.Transmission.Factor)));
+        else input("transmission_weight", mx::Type::Float, words(record.Transmission.Factor));
+        input("transmission_color", mx::Type::Color3, color(record.Volume.AttenuationColor));
+        input("transmission_depth", mx::Type::Float, words(record.Volume.AttenuationDistance));
+        input("transmission_scatter", mx::Type::Color3, color(o.TransmissionScatter));
+        input("transmission_scatter_anisotropy", mx::Type::Float, words(o.TransmissionScatterAnisotropy));
+        input("transmission_dispersion_scale", mx::Type::Float, words(record.Dispersion));
+        input("transmission_dispersion_abbe_number", mx::Type::Float, words(o.DispersionAbbe));
+        surface(PbrInput::SubsurfaceWeight, words(o.SubsurfaceWeight), nullptr, [] { return mx::Source{}; });
+        surface(PbrInput::SubsurfaceColor, color(o.SubsurfaceColor), nullptr, [] { return mx::Source{}; });
+        input("subsurface_radius", mx::Type::Float, words(o.SubsurfaceRadius));
+        input("subsurface_radius_scale", mx::Type::Color3, color(o.SubsurfaceRadiusScale));
+        input("subsurface_scatter_anisotropy", mx::Type::Float, words(o.SubsurfaceAnisotropy));
+        input("fuzz_weight", mx::Type::Float, words(o.FuzzWeight));
+        tinted(PbrInput::SheenColor, record.Sheen.ColorFactor, record.Sheen.ColorTexture);
+        scaled(PbrInput::SheenRoughness, record.Sheen.RoughnessFactor, record.Sheen.RoughnessTexture);
+        scaled(PbrInput::Clearcoat, record.Clearcoat.Factor, record.Clearcoat.Texture);
+        surface(PbrInput::CoatColor, color(o.CoatColor), nullptr, [] { return mx::Source{}; });
+        scaled(PbrInput::ClearcoatRoughness, record.Clearcoat.RoughnessFactor, record.Clearcoat.RoughnessTexture);
+        input("coat_roughness_anisotropy", mx::Type::Float, words(o.CoatAnisotropy));
+        input("coat_ior", mx::Type::Float, words(o.CoatIor));
+        input("coat_darkening", mx::Type::Float, words(o.CoatDarkening));
+        scaled(PbrInput::Iridescence, record.Iridescence.Factor, record.Iridescence.Texture);
+        surface(PbrInput::IridescenceThickness, words(record.Iridescence.ThicknessMaximum), nullptr, [] { return mx::Source{}; });
+        input("thin_film_ior", mx::Type::Float, words(record.Iridescence.Ior));
+        input("emission_luminance", mx::Type::Float, words(record.EmissiveStrength));
+        tinted(PbrInput::Emissive, record.EmissiveFactor, record.EmissiveTexture);
+        const auto *opacity = record.AlphaMode == MaterialAlphaMode::Opaque ? nullptr : &record.OpacityTexture.Texture;
+        surface(PbrInput::Alpha, words(record.BaseColorFactor.w), opacity, [&] { return times(scalar(record.OpacityTexture), mx::Type::Float, words(record.BaseColorFactor.w)); });
+        input("geometry_thin_walled", mx::Type::Boolean, mx::Value{std::vector<uint32_t>{record.Volume.ThicknessFactor == 0.f ? 1u : 0u}});
+        surface(PbrInput::Normal, mx::Value{std::string{}}, &record.NormalTexture, [&] { return normal(record.NormalTexture, record.NormalScale); });
+        surface(PbrInput::ClearcoatNormal, mx::Value{std::string{}}, &record.Clearcoat.NormalTexture, [&] { return normal(record.Clearcoat.NormalTexture, record.Clearcoat.NormalScale); });
+    } else {
+        tinted(PbrInput::BaseColor, vec3{record.BaseColorFactor}, record.BaseColorTexture);
+        scaled(PbrInput::Metallic, record.MetallicFactor, record.MetallicTexture);
+        scaled(PbrInput::Roughness, record.RoughnessFactor, record.RoughnessTexture);
+        surface(PbrInput::Normal, mx::Value{std::string{}}, &record.NormalTexture, [&] { return normal(record.NormalTexture, record.NormalScale); });
+        // The occlusion is one plus its strength times the texture's value less one.
+        surface(PbrInput::Occlusion, mx::Value{std::string{}}, &record.OcclusionTexture.Texture, [&] {
+            const auto less = node("subtract", {{"in1", scalar(record.OcclusionTexture), mx::Type::Float}, {"in2", words(1.f), mx::Type::Float}});
+            return node("add", {{"in1", times(less, mx::Type::Float, words(record.OcclusionStrength)), mx::Type::Float}, {"in2", words(1.f), mx::Type::Float}});
+        });
+        if (textured(record.Transmission.Texture.Texture)) output("transmission", mx::Type::Float, times(scalar(record.Transmission.Texture), mx::Type::Float, words(record.Transmission.Factor)));
+        else input("transmission", mx::Type::Float, words(record.Transmission.Factor));
+        scaled(PbrInput::Specular, record.Specular.Factor, record.Specular.Texture);
+        tinted(PbrInput::SpecularColor, record.Specular.ColorFactor, record.Specular.ColorTexture);
+        surface(PbrInput::Ior, words(record.Ior), nullptr, [] { return mx::Source{}; });
+        // The alpha mode decides whether the alpha covers, so an opaque material's alpha holds its opacity texture too.
+        surface(PbrInput::Alpha, words(record.BaseColorFactor.w), &record.OpacityTexture.Texture, [&] { return times(scalar(record.OpacityTexture), mx::Type::Float, words(record.BaseColorFactor.w)); });
+        input("alpha_mode", mx::Type::Integer, mx::Value{std::vector<uint32_t>{uint32_t(record.AlphaMode)}});
+        input("alpha_cutoff", mx::Type::Float, words(record.AlphaCutoff));
+        scaled(PbrInput::Iridescence, record.Iridescence.Factor, record.Iridescence.Texture);
+        input("iridescence_ior", mx::Type::Float, words(record.Iridescence.Ior));
+        // The thickness texture maps from the minimum thickness to the maximum.
+        surface(PbrInput::IridescenceThickness, words(record.Iridescence.ThicknessMaximum), &record.Iridescence.ThicknessTexture.Texture, [&] {
+            const auto range = times(scalar(record.Iridescence.ThicknessTexture), mx::Type::Float, words(record.Iridescence.ThicknessMaximum - record.Iridescence.ThicknessMinimum));
+            return node("add", {{"in1", range, mx::Type::Float}, {"in2", words(record.Iridescence.ThicknessMinimum), mx::Type::Float}});
+        });
+        tinted(PbrInput::SheenColor, record.Sheen.ColorFactor, record.Sheen.ColorTexture);
+        scaled(PbrInput::SheenRoughness, record.Sheen.RoughnessFactor, record.Sheen.RoughnessTexture);
+        scaled(PbrInput::Clearcoat, record.Clearcoat.Factor, record.Clearcoat.Texture);
+        scaled(PbrInput::ClearcoatRoughness, record.Clearcoat.RoughnessFactor, record.Clearcoat.RoughnessTexture);
+        surface(PbrInput::ClearcoatNormal, mx::Value{std::string{}}, &record.Clearcoat.NormalTexture, [&] { return normal(record.Clearcoat.NormalTexture, record.Clearcoat.NormalScale); });
+        tinted(PbrInput::Emissive, record.EmissiveFactor, record.EmissiveTexture);
+        input("emissive_strength", mx::Type::Float, words(record.EmissiveStrength));
+        scaled(PbrInput::Thickness, record.Volume.ThicknessFactor, record.Volume.ThicknessTexture);
+        // A zero attenuation distance is infinite, which the shader's default gives.
+        if (record.Volume.AttenuationDistance > 0.f) input("attenuation_distance", mx::Type::Float, words(record.Volume.AttenuationDistance));
+        input("attenuation_color", mx::Type::Color3, color(record.Volume.AttenuationColor));
+        // The anisotropy texture holds the direction mapped to [0, 1] in its red and green channels, rotated by the rotation, and the strength in its blue channel.
+        const auto &anisotropy = record.Anisotropy.Texture;
+        surface(PbrInput::AnisotropyStrength, words(record.Anisotropy.Strength), &anisotropy, [&] { return times(sample(anisotropy, mx::Type::Float, 2u), mx::Type::Float, words(record.Anisotropy.Strength)); });
+        surface(PbrInput::AnisotropyRotation, words(record.Anisotropy.Rotation), &anisotropy, [&] {
+            const auto direction = [&](uint32_t c) { return node("subtract", {{"in1", times(sample(anisotropy, mx::Type::Float, c), mx::Type::Float, words(2.f)), mx::Type::Float}, {"in2", words(1.f), mx::Type::Float}}); };
+            const auto angle = node("atan2", {{"iny", direction(1u), mx::Type::Float}, {"inx", direction(0u), mx::Type::Float}});
+            return node("add", {{"in1", angle, mx::Type::Float}, {"in2", words(record.Anisotropy.Rotation), mx::Type::Float}});
+        });
+        // The record's dispersion and diffuse transmission are extensions where they differ from their defaults, each a value or a graph output of its scaled texture.
+        const auto extension = [&](std::string_view name, mx::Type type, mx::Value value, bool at_default, const TextureInfo *texture, auto &&textured_value) {
+            if (texture && textured(*texture)) {
+                document.Graph.Outputs.push_back(textured_value());
+                document.Outputs.emplace_back(std::string{name}, type);
+                document.Extensions.push_back({.Name = std::string{name}, .Type = type, .Source = uint32_t(document.Graph.Outputs.size() - 1u)});
+            } else if (!at_default) {
+                document.Extensions.push_back({.Name = std::string{name}, .Type = type, .Source = std::move(value)});
+            }
+        };
+        const auto &diffuse = record.DiffuseTransmission;
+        extension("dispersion", mx::Type::Float, words(record.Dispersion), record.Dispersion == 0.f, nullptr, [] { return mx::Source{}; });
+        extension("diffuse_transmission", mx::Type::Float, words(diffuse.Factor), diffuse.Factor == 0.f, &diffuse.Texture.Texture, [&] { return times(scalar(diffuse.Texture), mx::Type::Float, words(diffuse.Factor)); });
+        extension("diffuse_transmission_color", mx::Type::Color3, color(diffuse.ColorFactor), diffuse.ColorFactor == vec3{1}, &diffuse.ColorTexture, [&] { return times(sample(diffuse.ColorTexture, mx::Type::Color3), mx::Type::Color3, color(diffuse.ColorFactor)); });
+    }
+    // A coordinate set that the material reads by another primvar than its index's own reads that primvar by name.
+    if (const auto *sets = r.try_get<const MaterialUvSets>(material)) {
+        const auto by_name = *mx::FindDeclaration(lib, "geompropvalue", std::array{mx::TypedInput{"geomprop", mx::Type::String}}, mx::Type::Vector2);
+        for (auto &written : nodes) {
+            const auto &d = lib.Declarations[written.Declaration];
+            if (d.Node != "texcoord") continue;
+            const auto index = std::ranges::find(written.Inputs, PortOf(d, "index"), &mx::GraphInput::Input);
+            const auto *value = index == written.Inputs.end() ? nullptr : std::get_if<mx::Value>(&index->Source);
+            if (index != written.Inputs.end() && !value) continue;
+            const auto set = value ? std::get<std::vector<uint32_t>>(*value).front() : 0u;
+            if (set >= sets->Names.size() || sets->Names[set] == UvSetName(set)) continue;
+            written = {.Name = std::move(written.Name), .Declaration = by_name, .Inputs = {{PortOf(lib.Declarations[by_name], "geomprop"), mx::Value{sets->Names[set]}}}};
+        }
+    }
     return document;
 }
 
 std::expected<std::string, std::string> WriteMaterialX(const state::Registry &r, state::Entity material) {
-    const auto document = MaterialXOf(r, material);
+    const auto document = MaterialXOf(r, material, r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[r.get<const Material>(material).Index]);
     if (!document) return std::unexpected{document.error()};
     const auto &lib = mx::Libraries();
     const auto declarations = document->Graph.Nodes | std::views::transform(&mx::GraphNode::Declaration) | std::ranges::to<std::vector>();
@@ -670,7 +813,7 @@ std::expected<std::string, std::string> WriteMaterialX(const state::Registry &r,
     return mx::WriteMaterial(lib, *document, *definitions);
 }
 
-MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size) {
+MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, std::string_view surface_format, std::string_view exported) {
     MaterialBake bake;
     if (r.view<const MaterialProgram>().empty()) return bake;
     auto &meshes = r.Resources.get<MeshStore>();
@@ -715,6 +858,11 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size) {
         const auto *block = r.try_get<const OpValueBlock>(material);
         baking.Values = block ? block->Block.Offset : 0u;
         for (size_t o = 0; o < outputs.size(); ++o) {
+            // The flat surface holds no subsurface weight, subsurface color, coat color or varying IOR.
+            if (const auto input = PbrInput(sockets[o]); input == PbrInput::SubsurfaceWeight || input == PbrInput::SubsurfaceColor || input == PbrInput::CoatColor || input == PbrInput::Ior) {
+                bake.Unbaked.push_back(std::format("Material '{}' computes its {}, which {} does not hold, so {} without it", r.get<const Material>(material).Name, detail::SurfaceSockets[sockets[o]].Name, surface_format, exported));
+                continue;
+            }
             auto graph = SurfaceGraph(r, plan, layout, std::span{outputs}.subspan(o, 1u), std::span{sockets}.subspan(o, 1u), surface);
             const auto &compiled = ops::CompileShared(drivers, graph.Graph, ops::Domain::Texel);
             if (!compiled.Program) {

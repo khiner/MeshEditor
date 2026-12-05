@@ -1,9 +1,11 @@
+#include "File.h"
 #include "MeshWalk.h"
 #include "Paths.h"
 #include "RunSuites.h"
 #include "TestGpu.h"
 #include "TestPaths.h"
 #include "action/Errors.h"
+#include "action/Io.h"
 #include "audio/ModalModelFile.h"
 #include "editor/Engine.h"
 #include "metal/Gpu.h"
@@ -11,16 +13,22 @@
 #include "project/ProjectActions.h"
 #include <barrier>
 #include <future>
+#include <set>
 #ifdef SURFACE_AUDIO
 #include "audio/surface/SurfaceAudio.h"
 #endif
+#include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
+#include "audio/AudioSamples.h"
+#include "audio/AudioSystem.h"
 #include "gltf/GltfScene.h"
 #include "graph/Graph.h"
+#include "graph/MaterialGraphs.h"
 #include "mesh/MeshComponents.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBuffers.h"
 #include "render/Image.h"
+#include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
 #include "render/MaterialTextureSchema.h"
 #include "render/ObjectGeometry.h"
@@ -28,7 +36,9 @@
 #include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
+#include "snapshot/SnapshotRegistration.h"
 #include "snapshot/Workspace.h"
+#include "usd/Stage.h"
 
 #include "numeric/FastGltf.h"
 #include <numeric>
@@ -37,7 +47,6 @@
 
 namespace {
 namespace fs = std::filesystem;
-using std::ranges::to, std::views::join, std::views::transform;
 
 std::vector<fs::path> CollectGltfSamples(const fs::path &root) {
     std::vector<fs::path> out;
@@ -72,13 +81,39 @@ fs::path StageSample(const fs::path &sample_gltf, const fs::path &dir) {
     return dir / sample_gltf.filename();
 }
 
-constexpr std::string_view SampleRoots[]{
-    "external/glTF-Sample-Assets/Models",
-    "external/glTF_Physics/samples",
-    "tests/fixtures",
+// The formats a document of a sample saves in and loads back from.
+constexpr std::string_view GltfAndCrate[]{".gltf", ".usdc"};
+constexpr std::string_view EveryFormat[]{".gltf", ".usda", ".usdc", ".usdz"};
+constexpr std::string_view UsdFormats[]{".usda", ".usdc", ".usdz"};
+
+struct SampleRoot {
+    std::string_view Path;
+    std::span<const std::string_view> Formats;
+};
+constexpr SampleRoot SampleRoots[]{
+    {"external/glTF-Sample-Assets/Models", GltfAndCrate},
+    {"external/glTF_Physics/samples", GltfAndCrate},
+    {"tests/fixtures", EveryFormat},
+    {"glTF_PhysicalAudio", EveryFormat},
 };
 
 fs::path SamplePath(std::string_view relative_to_repo_root) { return fs::path{MESHEDITOR_SOURCE_DIR} / relative_to_repo_root; }
+
+// The samples, by path relative to the repository root, whose documents a format loses, each with the defect.
+constexpr std::pair<std::string_view, std::string_view> Lost[]{
+    // A glTF save writes integer attributes as float accessors, which load as float attributes.
+    {"tests/fixtures/CustomAttributes/CustomAttributes.gltf", ".gltf"},
+    // An unlit material's metallic and roughness and an opaque material's opacity texture, which its record holds and its MaterialX network does not, are lost in a stage.
+    {"tests/fixtures/ray-tracing/behind-glass.gltf", ".usda"},
+    {"tests/fixtures/ray-tracing/behind-glass.gltf", ".usdc"},
+    {"tests/fixtures/ray-tracing/behind-glass.gltf", ".usdz"},
+    {"external/glTF-Sample-Assets/Models/DiffuseTransmissionTest/glTF/DiffuseTransmissionTest.gltf", ".usdc"},
+    {"external/glTF-Sample-Assets/Models/PointLightIntensityTest/glTF/PointLightIntensityTest.gltf", ".usdc"},
+    {"external/glTF-Sample-Assets/Models/TextureTransformMultiTest/glTF/TextureTransformMultiTest.gltf", ".usdc"},
+    // A stage loads keyed texture transforms as other channels, the offsets of extension textures and a rotation of a whole turn as none, and their materials' records with them.
+    {"external/glTF-Sample-Assets/Models/AnimationPointerUVs/glTF/AnimationPointerUVs.gltf", ".usdc"},
+    {"external/glTF-Sample-Assets/Models/PotOfCoalsAnimationPointer/glTF/PotOfCoalsAnimationPointer.gltf", ".usdc"},
+};
 
 // Exact patterns match one JSON path, while subtree patterns include descendants.
 struct Exception {
@@ -101,6 +136,8 @@ constexpr Exception SubtreeExceptions[]{
     {"animations[*].samplers", "samplers follow the re-emitted channel order"},
 
     {"extensions.KHR_lights_punctual.lights", "per-node SceneLight components aren't deduped on save"},
+    {"extensions.KHR_audio_rigid_bodies", "acoustic surfaces and modal models are re-emitted in scene entity order, with their defaults written"},
+    {"nodes[*].extensions.KHR_audio_rigid_bodies", "a node's surface and model indices follow the re-emitted order, and its default gain is written"},
 };
 
 constexpr Exception ExactExceptions[]{
@@ -156,6 +193,8 @@ constexpr Exception ExactExceptions[]{
     {"extensions.EXT_lights_image_based.lights[*].intensity", "default 1.0 omitted"},
     {"nodes[*].extensions.KHR_physics_rigid_bodies.collider.geometry.convexHull", "default false omitted"},
     {"nodes[*].extensions.KHR_physics_rigid_bodies.motion.centerOfMass", "default [0,0,0] omitted"},
+    {"nodes[*].extensions.KHR_physics_rigid_bodies.motion.inertiaOrientation", "default [0,0,0,1] written"},
+    {"images[*].mimeType", "omitted for an image written as a file, whose extension gives its type"},
     {"nodes[*].extensions.KHR_node_visibility", "extension block only emitted for visible:false (default true is omitted)"},
     {"meshes[*].primitives[*].mode", "default 4 (triangles) omitted"},
     {"nodes[*].translation", "default [0,0,0] omitted"},
@@ -178,7 +217,6 @@ constexpr Exception ExactExceptions[]{
     {"images[*].bufferView", "bufferView index depends on emission order"},
     {"meshes[*].primitives[*].indices", "strip/fan/loop primitive modes are unfolded to list mode on save; source Points with indices lose them"},
 
-    {"meshes[*].primitives[*].material", "line/point primitives lose per-primitive material on import (merged across primitives without retaining material refs)"},
     {"meshes[*].extensions", "mesh-level extensions (e.g. KHR_xmp_json_ld) not re-emitted"},
     {"scenes[*].extensions", "scene-level extensions not re-emitted"},
     {"nodes[*].extensions.KHR_lights_punctual.light", "renumbered to match the un-deduped lights table"},
@@ -819,6 +857,349 @@ bool Load(const fs::path &path, SceneFixture &fx) {
     return load.has_value();
 }
 
+// Loads the file into a new empty document of a project in `dir` as the app does, and returns whether the load fails none.
+bool LoadFile(SceneFixture &f, const fs::path &path, const fs::path &dir) {
+    if (!f.P->New(dir, true)) return false;
+    ProcessComponentEvents(f.R);
+    auto &messages = f.R.Resources.get<action::Errors>().Messages;
+    messages.clear();
+    action::io::Apply(f.R, action::io::Load{path});
+    ProcessComponentEvents(f.R);
+    return messages.empty();
+}
+
+// Entities of one document matched one to one with entities of another.
+struct Correspondence {
+    std::map<state::Entity, state::Entity> Of, Back;
+    std::vector<std::pair<state::Entity, state::Entity>> Unvisited;
+    // Whether the entities match, matching them when neither has a match yet.
+    bool Match(state::Entity a, state::Entity b) {
+        if (a == state::Null || b == state::Null) return a == b;
+        const auto of = Of.find(a);
+        const auto back = Back.find(b);
+        if (of != Of.end() || back != Back.end()) return of != Of.end() && of->second == b;
+        Of.emplace(a, b);
+        Back.emplace(b, a);
+        Unvisited.emplace_back(a, b);
+        return true;
+    }
+    // Whether the entities match each other, or neither has a match.
+    bool Agrees(state::Entity a, state::Entity b) const {
+        if (a == state::Null || b == state::Null) return a == b;
+        const auto of = Of.find(a);
+        return of != Of.end() ? of->second == b : !Back.contains(b);
+    }
+};
+
+// Each named entity by the names of its scene parents and its own, where no other entity has the same path.
+std::map<std::string, state::Entity> NamePaths(const state::Registry &r) {
+    std::map<std::string, std::vector<state::Entity>> paths;
+    for (const auto e : r.view<const Name>()) {
+        std::string path = r.get<const Name>(e).Value;
+        for (auto parent = ParentOrNull(r, e); parent != state::Null; parent = ParentOrNull(r, parent)) path = GetName(r, parent) + "/" + path;
+        paths[path].push_back(e);
+    }
+    std::map<std::string, state::Entity> unique;
+    for (const auto &[path, entities] : paths) {
+        if (entities.size() == 1u) unique.emplace(path, entities.front());
+    }
+    return unique;
+}
+
+// The content of a mesh record: each vertex's position, each face's vertex ordinals, flat flag and material record, each corner's edge sharpness and custom normal offset, each named attribute's values at each corner's element, each edge that bounds no face with its edge attributes' values, each vertex's joints and weights, and each vertex's morph target deltas with the targets' default weights.
+struct MeshContent {
+    std::vector<vec3> Positions;
+    std::vector<std::vector<uint32_t>> Faces;
+    std::vector<uint8_t> Flat, Sharp;
+    std::vector<uint32_t> Primitives;
+    std::vector<vec2> Offsets;
+    std::vector<std::tuple<std::string, AttributeDomain, std::vector<uint8_t>>> Attributes;
+    std::vector<std::pair<std::array<uint32_t, 2>, std::vector<uint8_t>>> LooseEdges;
+    std::vector<uvec4> Joints;
+    std::vector<vec4> Weights;
+    std::vector<vec3> MorphDeltas; // Each target's position and normal delta
+    std::vector<float> MorphWeights;
+    bool operator==(const MeshContent &) const = default;
+};
+MeshContent ContentOf(const state::Registry &r, uint32_t store_id) {
+    MeshContent m;
+    if (store_id == InvalidOffset) return m;
+    const auto &meshes = r.Resources.get<const MeshStore>();
+    const auto &arenas = meshes.Arenas();
+    const auto &record = meshes.Get(store_id);
+    const Mesh mesh{meshes, store_id};
+    const auto &c = mesh.GetConnectivity();
+    const auto corner_vertices = arenas.FaceCorners.Buffer.GetSpan<uint32_t>();
+    const auto ordinal = [&](uint32_t corner) { return mesh.VertexOrdinal(Mesh::VH{corner_vertices[c.HalfedgeAddress(corner).Value()]}); };
+    for (const auto v : mesh.vertices()) m.Positions.push_back(test::Position(mesh, v));
+    const auto primitives = arenas.PrimitiveMaterials.Get(record.PrimitiveMaterials);
+    const auto face_primitives = arenas.FacePrimitives.View(record.FacePrimitives);
+    for (const auto f : mesh.faces()) {
+        auto &face = m.Faces.emplace_back();
+        m.Flat.push_back(arenas.FaceSharpness.Buffer.GetSpan<uint8_t>()[c.FaceAddress(*f).Value()]);
+        const auto primitive = face_primitives.GetOr(*f, 0u);
+        m.Primitives.push_back(primitive < primitives.size() ? primitives[primitive] : InvalidSlot);
+        const auto range = c.FaceRange(*f);
+        for (auto corner = range.x; corner < range.y; ++corner) {
+            face.push_back(ordinal(corner));
+            m.Sharp.push_back(arenas.EdgeSharpness.Buffer.GetSpan<uint8_t>()[c.EdgeAddress(*c.Edge(he::HH{corner})).Value()]);
+            m.Offsets.push_back(record.CustomNormals.Count ? arenas.CustomNormals.View(record.CustomNormals)[corner].Offset : CustomNormal{}.Offset);
+        }
+    }
+    meshes.ForEachNamedAttribute(store_id, [&](uint32_t attribute, const NamedAttribute &entry) {
+        if (entry.NameView().starts_with('.')) return;
+        auto &[name, domain, bytes] = m.Attributes.emplace_back(std::string{entry.NameView()}, entry.Domain, std::vector<uint8_t>{});
+        WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
+            const auto values = meshes.AttributeView<T>(attribute);
+            for (const auto f : mesh.faces()) {
+                const auto range = c.FaceRange(*f);
+                for (auto corner = range.x; corner < range.y; ++corner) {
+                    const auto element = domain == AttributeDomain::Vertex ? corner_vertices[c.HalfedgeAddress(corner).Value()] : domain == AttributeDomain::Face ? *f :
+                        domain == AttributeDomain::Edge                                                                                                           ? *c.Edge(he::HH{corner}) :
+                                                                                                                                                                    corner;
+                    const T value = values[element];
+                    bytes.insert(bytes.end(), reinterpret_cast<const uint8_t *>(&value), reinterpret_cast<const uint8_t *>(&value) + sizeof(T));
+                }
+            }
+        });
+    });
+    std::ranges::sort(m.Attributes);
+    for (const auto edge : mesh.edges()) {
+        const auto halfedge = c.EdgeHalfedge(*edge);
+        if (!mesh.FaceCount() || c.FaceOf(halfedge)) continue;
+        auto &bytes = m.LooseEdges.emplace_back(std::array{ordinal(*c.Opposite(halfedge)), ordinal(*halfedge)}, std::vector<uint8_t>{}).second;
+        meshes.ForEachNamedAttribute(store_id, [&](uint32_t attribute, const NamedAttribute &entry) {
+            if (entry.Domain != AttributeDomain::Edge || entry.NameView().starts_with('.')) return;
+            WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
+                const T value = meshes.AttributeView<T>(attribute)[*edge];
+                bytes.insert(bytes.end(), reinterpret_cast<const uint8_t *>(&value), reinterpret_cast<const uint8_t *>(&value) + sizeof(T));
+            });
+        });
+    }
+    for (const auto v : mesh.vertices()) {
+        for (uint32_t g = 0; g < record.SkinGroups; ++g) {
+            const auto &deform = arenas.Skin.Get(record.Skin, *v, g, record.SkinGroups);
+            m.Joints.push_back(deform.Joints);
+            m.Weights.push_back(deform.Weights);
+        }
+        if (!record.MorphBlocksReady) continue;
+        for (uint32_t t = 0; t < record.MorphTargetCount; ++t) {
+            const auto &delta = arenas.Morph.Get(record.Morph, *v, t, record.MorphTargetCount);
+            m.MorphDeltas.insert(m.MorphDeltas.end(), {delta.PositionDelta, delta.NormalDelta});
+        }
+    }
+    if (record.MorphBlocksReady) m.MorphWeights = record.DefaultMorphWeights;
+    return m;
+}
+
+// An armature's bones and skins, with each skin's joints as the bones they identify.
+// A bone's joint index and a skin's own indices and name are a glTF document's, which the comparison leaves out as import provenance.
+// A skin without inverse bind matrices holds the identity for each joint, as glTF defines.
+using ArmatureValue = std::tuple<uint32_t, BoneId, std::vector<std::tuple<BoneId, BoneId, std::string, Transform>>, std::vector<std::pair<std::vector<BoneId>, std::vector<mat4>>>>;
+ArmatureValue ArmatureValues(const Armature &armature) {
+    ArmatureValue value{armature.Version, armature.NextBoneId, {}, {}};
+    for (const auto &bone : armature.Bones) std::get<2>(value).emplace_back(bone.Id, bone.ParentBoneId, bone.Name, bone.RestLocal);
+    for (const auto &skin : armature.Skins) {
+        auto &[bones, inverse_binds] = std::get<3>(value).emplace_back(std::vector<BoneId>{}, skin.InverseBindMatrices.empty() ? std::vector<mat4>(skin.OrderedJointNodeIndices.size(), I4) : skin.InverseBindMatrices);
+        for (const auto joint : skin.OrderedJointNodeIndices) {
+            const auto bone = std::ranges::find(armature.Bones, std::optional{joint}, &ArmatureBone::JointNodeIndex);
+            bones.push_back(bone == armature.Bones.end() ? BoneId{} : bone->Id);
+        }
+    }
+    return value;
+}
+
+// Persistent components a document comparison leaves out, each with its reason.
+const std::map<std::string_view, std::string_view> NotCompared{
+    {"GltfNode", "import provenance: a glTF document's node"},
+    {"MeshSourceLayout", "import provenance: a glTF mesh's primitive layout"},
+    {"SourceIndex", "import provenance: a glTF document's order"},
+    {"gltf::ImageSourceMeta", "import provenance: how a glTF document stored an image"},
+    {"gltf::MaterialSourceMeta", "import provenance: a glTF material's source data"},
+    {"gltf::SourceAssets", "import provenance: a glTF document's asset, samplers and textures"},
+    {"usd::KeptPrims", "import provenance: a stage's prims and properties"},
+    {"usd::PrimPath", "import provenance: a stage's prim path"},
+};
+
+// The differences of each Persistent component between documents `a` and `b`, by component name.
+// Entities match from the document, their name paths and the materials' order, then through the references the matched entities' values hold, and then by equal values.
+// An image matches through the texture reads of the matched materials, or by its bytes, wherever it holds them, and compares with its slot as the slot of its match.
+// Vertex sounds compare by their files' decoded frames.
+// A Source node's state and an evaluated mesh compare as the content of the mesh record they hold, and a material's record as its values with each texture read through the image correspondence, each with the floats of a component comparison.
+std::map<std::string, std::vector<std::string>> DocumentDifferences(const state::Registry &a, const state::Registry &b) {
+    Correspondence c;
+    c.Match(state::Document, state::Document);
+    const auto paths_a = NamePaths(a), paths_b = NamePaths(b);
+    for (const auto &[path, e] : paths_a) {
+        if (const auto found = paths_b.find(path); found != paths_b.end()) c.Match(e, found->second);
+    }
+    const auto materials_a = MaterialsByIndex(a), materials_b = MaterialsByIndex(b);
+    for (const auto &[ea, eb] : std::views::zip(materials_a, materials_b)) c.Match(ea, eb);
+    const auto &table = snapshot::SnapshotTable();
+    std::vector<state::TypeId> types;
+    for (const auto id : snapshot::TypesOf(snapshot::Role::Persistent)) {
+        if (!NotCompared.contains(table[id].Name)) types.push_back(id);
+    }
+    const auto match = [&](state::Entity x, state::Entity y) { return c.Match(x, y); };
+    const auto agrees = [&](state::Entity x, state::Entity y) { return c.Agrees(x, y); };
+    const auto propagate = [&] {
+        while (!c.Unvisited.empty()) {
+            const auto [ea, eb] = c.Unvisited.back();
+            c.Unvisited.pop_back();
+            for (const auto id : types) {
+                if (a.Tables[id].contains(ea) && b.Tables[id].contains(eb)) table[id].EqualThrough(a.Tables[id].value(ea), b.Tables[id].value(eb), match);
+            }
+        }
+    };
+    propagate();
+    // Each image matches the image of the slot its match reads where a matched material reads it.
+    const auto records_a = a.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>(), records_b = b.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
+    std::map<uint32_t, state::Entity> image_a, image_b;
+    for (const auto [e, image] : a.view<const Image>().each()) image_a.emplace(image.Slot, e);
+    for (const auto [e, image] : b.view<const Image>().each()) image_b.emplace(image.Slot, e);
+    std::map<uint32_t, uint32_t> slot_of; // Of each slot of `a` a matched material reads, the slot its match reads in its place
+    for (const auto &[ea, eb] : std::views::zip(materials_a, materials_b)) {
+        if (ea == state::Null || eb == state::Null) continue;
+        std::vector<uint32_t> slots_b;
+        ForEachTexture(records_b[b.get<const Material>(eb).Index], [&](const TextureInfo &texture) { slots_b.push_back(texture.Slot); });
+        size_t k = 0;
+        ForEachTexture(records_a[a.get<const Material>(ea).Index], [&](const TextureInfo &texture) {
+            const auto slot = slots_b[k++];
+            if (texture.Slot == InvalidSlot || slot == InvalidSlot) return;
+            slot_of.emplace(texture.Slot, slot);
+            if (image_a.contains(texture.Slot) && image_b.contains(slot)) c.Match(image_a.at(texture.Slot), image_b.at(slot));
+        });
+    }
+    propagate();
+    // Images are equal where their bytes, wherever they hold them, and their type are, and their names where both hold their bytes, which a name identifies.
+    const auto equal_images = [&](state::Entity ea, state::Entity eb) {
+        const auto bytes = [](const state::Registry &r, const Image &image) {
+            if (const auto *held = std::get_if<std::vector<std::byte>>(&image.Source)) return *held;
+            const auto read = File::Read(project::ResolveAsset(r, std::get<std::string>(image.Source)));
+            return read ? std::vector<std::byte>{std::as_bytes(std::span{*read}).begin(), std::as_bytes(std::span{*read}).end()} : std::vector<std::byte>{};
+        };
+        const auto &ia = a.get<const Image>(ea), &ib = b.get<const Image>(eb);
+        const bool held = std::holds_alternative<std::vector<std::byte>>(ia.Source) && std::holds_alternative<std::vector<std::byte>>(ib.Source);
+        return bytes(a, ia) == bytes(b, ib) && ia.MimeType == ib.MimeType && (!held || ia.Name == ib.Name);
+    };
+    // An entity no match reaches matches the one entity of equal values, where exactly one has them.
+    const auto equal_values = [&](state::Entity ea, state::Entity eb) {
+        return std::ranges::all_of(types, [&](state::TypeId id) {
+            const auto &ta = a.Tables[id], &tb = b.Tables[id];
+            if (ta.contains(ea) != tb.contains(eb)) return false;
+            if (ta.contains(ea) && table[id].Name == "Image") return equal_images(ea, eb);
+            return !ta.contains(ea) || table[id].EqualThrough(ta.value(ea), tb.value(eb), agrees);
+        });
+    };
+    for (uint32_t i = 0; i < a.EntityCapacity(); ++i) {
+        const auto ea = a.EntityAt(i);
+        if (!a.valid(ea) || c.Of.contains(ea)) continue;
+        std::optional<state::Entity> only;
+        bool several = false;
+        for (uint32_t j = 0; j < b.EntityCapacity() && !several; ++j) {
+            const auto eb = b.EntityAt(j);
+            if (!b.valid(eb) || c.Back.contains(eb) || !equal_values(ea, eb)) continue;
+            several = only.has_value();
+            only = eb;
+        }
+        if (only && !several) {
+            c.Match(ea, *only);
+            propagate();
+        }
+    }
+    // Whether the values are equal with the float rule of a component comparison.
+    const auto near = [](auto ours, const auto &theirs) {
+        snapshot::detail::SnapNear(ours, theirs);
+        return ours == theirs;
+    };
+    std::map<std::string, std::vector<std::string>> differences;
+    const auto differ = [&](std::string_view component, std::string text) { differences[std::string{component}].push_back(std::move(text)); };
+    for (const auto id : types) {
+        const auto &ta = a.Tables[id], &tb = b.Tables[id];
+        const auto name = table[id].Name;
+        ForEachEntity(ta, [&](state::Entity ea) {
+            const auto of = c.Of.find(ea);
+            if (of == c.Of.end()) return differ(name, std::format("{} has no match", GetName(a, ea)));
+            const auto eb = of->second;
+            if (!tb.contains(eb)) return differ(name, std::format("{} lacks it in the load", GetName(a, ea)));
+            if (name == "Image") {
+                const auto slot = slot_of.find(a.get<const Image>(ea).Slot);
+                if (!equal_images(ea, eb) || (slot != slot_of.end() && slot->second != b.get<const Image>(eb).Slot)) differ(name, std::format("{} differs", a.get<const Image>(ea).Name));
+                return;
+            }
+            const bool same = [&] {
+                if (name == "VertexSamples") {
+                    const auto frames = [](const state::Registry &r, const VertexSamples &samples) {
+                        std::map<uint32_t, std::vector<float>> by_vertex;
+                        for (const auto &[vertex, path] : samples.PathByVertex) by_vertex.emplace(vertex, LoadAudioFrames(project::ResolveAsset(r, path), DeviceSampleRate(r)));
+                        return by_vertex;
+                    };
+                    return frames(a, a.get<const VertexSamples>(ea)) == frames(b, b.get<const VertexSamples>(eb));
+                }
+                if (name == "Armature") return near(ArmatureValues(a.get<const Armature>(ea)), ArmatureValues(b.get<const Armature>(eb)));
+                if (name == "graph::SourceState") return near(ContentOf(a, a.get<const graph::SourceState>(ea).StoreId), ContentOf(b, b.get<const graph::SourceState>(eb).StoreId));
+                if (name == "EvaluatedMesh") {
+                    const auto &ma = a.get<const EvaluatedMesh>(ea), &mb = b.get<const EvaluatedMesh>(eb);
+                    auto held = ma;
+                    held.StoreId = mb.StoreId;
+                    return near(ContentOf(a, ma.StoreId), ContentOf(b, mb.StoreId)) && table[id].EqualThrough(&held, &mb, agrees);
+                }
+                return table[id].EqualThrough(ta.value(ea), tb.value(eb), agrees);
+            }();
+            if (!same) differ(name, std::format("{} differs", GetName(a, ea)));
+            if (name == "Material") {
+                // The record's copy holds the slot of each read in `b`.
+                auto record = records_a[a.get<const Material>(ea).Index];
+                ForEachTexture(record, [&](const TextureInfo &texture) {
+                    if (const auto slot = slot_of.find(texture.Slot); slot != slot_of.end()) const_cast<TextureInfo &>(texture).Slot = slot->second;
+                });
+                const auto &theirs = records_b[b.get<const Material>(eb).Index];
+                snapshot::detail::SnapNear(record, theirs);
+                if (std::memcmp(&record, &theirs, sizeof(PBRMaterial)) != 0) differ("Material record", std::format("{} differs", GetName(a, ea)));
+            }
+        });
+        ForEachEntity(tb, [&](state::Entity eb) {
+            if (const auto back = c.Back.find(eb); back == c.Back.end() || !ta.contains(back->second)) differ(name, std::format("{} only in the load", GetName(b, eb)));
+        });
+    }
+    return differences;
+}
+
+// Expects the file's document, saved in the format into `dir` and loaded again, to be the same document.
+// A stage in other units or axes than meters, kilograms and Y up, or a document whose save reports what it holds only approximately, compares from its first save's load.
+void ExpectSameDocument(const fs::path &file, std::string_view format, const fs::path &dir) {
+    using namespace boost::ut;
+    fs::create_directories(dir);
+    // The save keeps the file's name, which names the animation a stage's load keys.
+    const auto out = dir / fs::path{file.stem()}.replace_extension(format);
+    // Saves the document and returns whether the save reports what it holds only approximately.
+    const auto save = [&](SceneFixture &f) {
+        auto &messages = f.R.Resources.get<action::Errors>().Messages;
+        messages.clear();
+        if (format == ".gltf") action::io::Apply(f.R, action::io::SaveGltf{.Path = out});
+        else action::io::Apply(f.R, action::io::SaveUsd{.Path = out});
+        expect(std::ranges::none_of(messages, [](const std::string &m) { return m.starts_with("Error"); })) << file.string() << format;
+        return !messages.empty();
+    };
+    // Each document's project directory holds the assets its load stores.
+    uint32_t projects = 0;
+    const auto project = [&] { return dir / std::format("{}.{}.project", format.substr(1), projects++); };
+    auto source = std::make_unique<SceneFixture>();
+    auto loaded = std::make_unique<SceneFixture>();
+    expect(fatal(LoadFile(*source, file, project()))) << file.string();
+    const bool approximate = save(*source);
+    expect(fatal(LoadFile(*loaded, out, project()))) << file.string() << format;
+    const auto stage = file.extension() == ".gltf" ? std::nullopt : usd::Open(file, false);
+    if (approximate || (stage && (usd::UpAxis(*stage) != "Y" || usd::MetersPerUnit(*stage) != 1.0 || usd::KilogramsPerUnit(*stage) != 1.0))) {
+        save(*loaded);
+        source = std::exchange(loaded, std::make_unique<SceneFixture>());
+        expect(fatal(LoadFile(*loaded, out, project()))) << file.string() << format;
+    }
+    const auto differences = DocumentDifferences(source->R, loaded->R);
+    for (const auto &[component, found] : differences) std::println(stderr, "  {} {}: {}: {}", file.string(), format, component, found.front());
+    expect(differences.empty()) << file.string() << format;
+}
+
 state::Entity FirstMeshNode(state::Registry &r) {
     for (auto e : r.view<const ObjectGeometry, const GltfNode>()) {
         if (HasMesh(r, r.get<const ObjectGeometry>(e).Entity)) return e;
@@ -987,6 +1368,7 @@ constexpr std::pair<std::string_view, std::string_view> InvalidFixtureErrors[]{
     {"UnreachableArmatureRoot", "armature root node"},
 };
 } // namespace
+
 int main(int argc, const char **argv) {
     using namespace boost::ut;
 
@@ -1000,7 +1382,10 @@ int main(int argc, const char **argv) {
     const auto &tmp_root = roundtrip_dir.Path;
     fs::create_directories(tmp_root);
     Paths::SetProject(tmp_root);
-    const auto samples = SampleRoots | transform([](auto root) { return CollectGltfSamples(SamplePath(root)); }) | join | to<std::vector>();
+    std::vector<std::pair<fs::path, std::span<const std::string_view>>> samples;
+    for (const auto &root : SampleRoots) {
+        for (auto &sample : CollectGltfSamples(SamplePath(root.Path))) samples.emplace_back(std::move(sample), root.Formats);
+    }
 
     "hierarchy_skin_export"_test = [&] {
         size_t original_skins = 0;
@@ -1060,10 +1445,11 @@ int main(int argc, const char **argv) {
     SceneFixture fx;
     SceneFixture restore_fx;
     size_t sample_index = 0;
-    for (const auto &src : samples) {
+    for (const auto &[src, formats] : samples) {
         const auto sample_name = src.stem().string();
-        // Variants of one model share a stem, so project directories are numbered.
-        const auto dir = tmp_root / std::format("{}_{}.project", sample_name, sample_index++);
+        // Variants of one model share a stem, so project and document directories are numbered.
+        const auto dir = tmp_root / std::format("{}_{}.project", sample_name, sample_index);
+        const auto documents = tmp_root / std::format("{}_{}.documents", sample_name, sample_index++);
 
         boost::ut::test(sample_name) = [&] {
             ProcessComponentEvents(fx.R);
@@ -1106,6 +1492,9 @@ int main(int argc, const char **argv) {
             ProcessComponentEvents(restore_fx.R);
             expect(after == before) << sample_name << "persistent image diverged at byte" << std::ranges::mismatch(before, after).in1 - before.begin() << "of" << before.size() << "/" << after.size();
             CompareRegistries(sample_name, fx.R, restore_fx.R);
+            for (const auto format : formats) {
+                if (!std::ranges::contains(Lost, std::pair{std::string_view{fs::relative(src, SamplePath("")).string()}, format})) ExpectSameDocument(src, format, documents);
+            }
 
             const auto check = std::ranges::find(FixtureChecks, sample_name, &FixtureCheck::Name);
             if (check == std::ranges::end(FixtureChecks) || !save) return;
@@ -1113,6 +1502,16 @@ int main(int argc, const char **argv) {
             SceneFixture reloaded;
             if (!Load(out_path, reloaded)) return;
             check->Check(reloaded.R, false);
+        };
+    }
+
+    for (const auto &stage : UsdDocumentStages(SamplePath(""))) {
+        // The test runner reads a dot in a name filter as a nesting.
+        const auto relative = fs::relative(stage, SamplePath(""));
+        auto name = std::format("usd {}", relative.string());
+        std::ranges::replace(name, '.', '_');
+        boost::ut::test(name) = [&tmp_root, stage, relative] {
+            for (const auto format : UsdFormats) ExpectSameDocument(stage, format, tmp_root / relative);
         };
     }
 

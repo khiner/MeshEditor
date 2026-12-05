@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <format>
 #include <fstream>
 #include <ranges>
+#include <set>
 
 namespace mx {
 namespace {
@@ -115,6 +117,12 @@ std::optional<Type> ParseType(std::string_view name) {
     const auto it = std::ranges::find(Types, name, &TypeInfo::Name);
     if (it == Types.end()) return {};
     return Type(it - Types.begin());
+}
+
+// Whether an element's ports or nodes, or theirs, pass a closure, which only shader graphs pass and MeshEditor never evaluates.
+bool PassesClosure(const xml::Element &e) {
+    const auto type = xml::Find(e, "type");
+    return type == "BSDF" || type == "EDF" || type == "VDF" || std::ranges::any_of(e.Children, PassesClosure);
 }
 
 std::expected<std::vector<uint32_t>, std::string> ParseWords(Type type, std::span<const std::string_view> tokens) {
@@ -270,7 +278,7 @@ std::expected<Declaration, std::string> ParseDeclaration(const xml::Element &e, 
         if (!port) return Fail(std::format("{}: {}", d.Name, port.error()));
         (input ? d.Inputs : d.Outputs).push_back(std::move(*port));
     }
-    if (d.Outputs.empty()) return Fail(std::format("{} has no output", d.Name));
+    if (d.Outputs.empty() && xml::Find(e, "inherit").empty()) return Fail(std::format("{} has no output", d.Name));
     return d;
 }
 
@@ -707,7 +715,9 @@ std::expected<std::vector<uint32_t>, std::string> LoadFile(Library &lib, Loaded 
     for (const auto d : scope) names[loaded.Names[d]].push_back(d);
     for (const auto part : TopLevelParts(ported)) {
         const auto d = uint32_t(lib.Definitions.size());
-        lib.Definitions.push_back({std::format("{}\n", part), Uses(part, names)});
+        // A constant at program scope is in Metal's constant address space.
+        const auto text = part.starts_with("const ") ? std::format("constant {}\n", part.substr(6)) : std::format("{}\n", part);
+        lib.Definitions.push_back({text, Uses(part, names)});
         const auto &name = loaded.Names.emplace_back(DefinedName(part));
         names[name].push_back(d);
         scope.push_back(d);
@@ -764,16 +774,49 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
             geomprop_elements.push_back(&e);
         }
     }
+    // Declarations that pass a closure are left out, with the graphs and implementations of them.
+    std::set<std::string_view, std::less<>> closures;
+    std::vector<std::pair<uint32_t, std::string_view>> inherits;
     for (const auto &document : definitions) {
         for (const auto &e : document.Root.Children) {
             if (e.Name != "nodedef") continue;
+            if (PassesClosure(e)) {
+                closures.insert(xml::Find(e, "name"));
+                continue;
+            }
             auto declaration = ParseDeclaration(e, geomprop_indices);
             if (!declaration) return Fail(std::format("{}: {}", document.Path.string(), declaration.error()));
             const auto index = uint32_t(lib.Declarations.size());
-            lib.DeclarationsByNode[declaration->Node].push_back(index);
+            if (const auto inherit = xml::Find(e, "inherit"); !inherit.empty()) inherits.emplace_back(index, inherit);
+            // A node's default version comes first, which a node naming no declaration resolves to.
+            auto &by_node = lib.DeclarationsByNode[declaration->Node];
+            by_node.insert(xml::Find(e, "isdefaultversion") == "true" ? by_node.begin() : by_node.end(), index);
             lib.Declarations.push_back(std::move(*declaration));
             if (!lib.DeclarationsByName.emplace(xml::Find(e, "name"), index).second) return Fail(std::format("declaration {} repeats", xml::Find(e, "name")));
         }
+    }
+    // An inheriting declaration has its parent's ports, with its own in place of those of the same name and after the rest.
+    // Parents resolve before their children.
+    while (!inherits.empty()) {
+        const auto ready = std::ranges::find_if(inherits, [&](const auto &inherit) {
+            const auto parent = lib.DeclarationsByName.find(inherit.second);
+            return parent != lib.DeclarationsByName.end() && std::ranges::none_of(inherits, [&](const auto &other) { return other.first == parent->second; });
+        });
+        if (ready == inherits.end()) return Fail(std::format("{} inherits a missing declaration or itself", lib.Declarations[inherits.front().first].Name));
+        const auto &parent = lib.Declarations[lib.DeclarationsByName.find(ready->second)->second];
+        auto &child = lib.Declarations[ready->first];
+        const auto merge = [](const std::vector<Port> &inherited, std::vector<Port> &own) {
+            auto ports = inherited;
+            for (auto &port : own) {
+                const auto found = std::ranges::find(ports, port.Name, &Port::Name);
+                if (found == ports.end()) ports.push_back(std::move(port));
+                else *found = std::move(port);
+            }
+            own = std::move(ports);
+        };
+        merge(parent.Inputs, child.Inputs);
+        merge(parent.Outputs, child.Outputs);
+        inherits.erase(ready);
     }
     for (const auto *e : geomprop_elements) {
         const auto name = xml::Find(*e, "name");
@@ -797,7 +840,7 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
     std::vector<std::optional<GlslImplementation>> glsl(lib.Declarations.size());
     for (const auto &document : implementations) {
         for (const auto &e : document.Root.Children) {
-            if (e.Name != "implementation") continue;
+            if (e.Name != "implementation" || closures.contains(xml::Find(e, "nodedef"))) continue;
             const auto declaration = lib.DeclarationsByName.find(xml::Find(e, "nodedef"));
             if (declaration == lib.DeclarationsByName.end()) return Fail(std::format("{}: implementation {} names unknown declaration {}", document.Path.string(), xml::Find(e, "name"), xml::Find(e, "nodedef")));
             auto &implementation = glsl[declaration->second];
@@ -813,9 +856,11 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
     std::vector<std::optional<Graph>> graphs(lib.Declarations.size());
     for (const auto &document : definitions) {
         for (const auto &e : document.Root.Children) {
-            if (e.Name != "nodegraph" || xml::Find(e, "nodedef").empty()) continue;
+            if (e.Name != "nodegraph" || xml::Find(e, "nodedef").empty() || closures.contains(xml::Find(e, "nodedef"))) continue;
             const auto declaration = lib.DeclarationsByName.find(xml::Find(e, "nodedef"));
             if (declaration == lib.DeclarationsByName.end()) return Fail(std::format("{}: graph {} defines unknown declaration {}", document.Path.string(), xml::Find(e, "name"), xml::Find(e, "nodedef")));
+            // A shader's graph builds closures, and MeshEditor implements the shader itself.
+            if (PassesClosure(e)) continue;
             if (graphs[declaration->second]) return Fail(std::format("{} has several graph definitions", declaration->first));
             auto graph = ParseGraph(lib, e, lib.Declarations[declaration->second]);
             if (!graph) return Fail(std::format("{}: graph {}: {}", document.Path.string(), xml::Find(e, "name"), graph.error()));
@@ -879,7 +924,7 @@ void AddLibraryFolder(fs::path folder) { AddedFolders().push_back(std::move(fold
 const Library &Libraries() {
     static const Library library = [] {
         const auto standard = Paths::Base() / "materialx";
-        std::vector folders{standard / "stdlib", standard / "cmlib", standard / "nprlib", Paths::Res() / "nodes"};
+        std::vector folders{standard / "stdlib", standard / "cmlib", standard / "nprlib", standard / "pbrlib", standard / "bxdf", standard / "bxdf" / "translation", Paths::Res() / "nodes"};
         folders.append_range(AddedFolders());
         auto loaded = Load(folders);
         if (!loaded) throw std::runtime_error(std::format("Failed to load the node libraries: {}", loaded.error()));
@@ -892,6 +937,8 @@ std::span<const uint32_t> NodeDeclarations(const Library &lib, std::string_view 
     const auto it = lib.DeclarationsByNode.find(node);
     return it == lib.DeclarationsByNode.end() ? std::span<const uint32_t>{} : std::span{it->second};
 }
+
+uint32_t PortOf(const Declaration &d, std::string_view input) { return uint32_t(std::ranges::find(d.Inputs, input, &Port::Name) - d.Inputs.begin()); }
 
 bool OutputsMatch(const Declaration &d, std::optional<Type> output) {
     return !output || (*output == Type::MultiOutput ? d.Outputs.size() > 1 : d.Outputs.size() == 1 && d.Outputs[0].Type == *output);
@@ -926,12 +973,6 @@ xml::Element NormalElement(const Library &lib, std::string_view node, std::strin
     const auto declaration = *FindDeclaration(lib, node, std::array{TypedInput{first, Type::Vector3}, TypedInput{second, Type::Float}}, Type::Vector3);
     return NodeElement(lib.Declarations[declaration], std::move(name), std::move(inputs));
 }
-
-// The first child element that satisfies the predicate.
-const xml::Element *FindChild(const xml::Element &e, auto &&pred) {
-    const auto it = std::ranges::find_if(e.Children, pred);
-    return it == e.Children.end() ? nullptr : &*it;
-}
 } // namespace
 
 std::string WriteMaterial(const Library &lib, const MaterialDocument &material, std::span<const xml::Element> definitions) {
@@ -956,31 +997,38 @@ std::string WriteMaterial(const Library &lib, const MaterialDocument &material, 
         }
         nodegraph.Children.push_back(std::move(element));
     }
-    for (size_t o = 0; o < material.Outputs.size(); ++o) {
-        xml::Element output{.Name = "output", .Attributes = {{"name", material.Outputs[o].first}, {"type", std::string{Name(material.Outputs[o].second)}}}};
-        link(output, std::get<NodeOutput>(graph.Outputs[o]));
+    for (uint32_t o = 0; o < material.Outputs.size(); ++o) {
+        const auto &name = material.Outputs[o].first;
+        xml::Element output{.Name = "output", .Attributes = {{"name", name}, {"type", std::string{Name(material.Outputs[o].second)}}}};
+        const bool tangent_normal = std::ranges::any_of(material.Surface, [&](const SurfaceInput &input) {
+            const auto *index = std::get_if<uint32_t>(&input.Source);
+            return input.TangentNormal && index && *index == o;
+        });
+        if (tangent_normal) {
+            // The normal maps to [0, 1] as its half plus a half, which normalmap reads in the tangent frame.
+            const auto scaled = name + "_scaled", encoded = name + "_encoded", mapped = name + "_map";
+            const auto half = InputElement("in2", Type::Float, {{"value", "0.5"}});
+            auto normal = InputElement("in1", Type::Vector3, {});
+            link(normal, std::get<NodeOutput>(graph.Outputs[o]));
+            nodegraph.Children.push_back(NormalElement(lib, "multiply", scaled, {std::move(normal), half}));
+            nodegraph.Children.push_back(NormalElement(lib, "add", encoded, {InputElement("in1", Type::Vector3, {{"nodename", scaled}}), half}));
+            nodegraph.Children.push_back(NormalElement(lib, "normalmap", mapped, {InputElement("in", Type::Vector3, {{"nodename", encoded}})}));
+            output.Attributes.push_back({"nodename", mapped});
+        } else {
+            link(output, std::get<NodeOutput>(graph.Outputs[o]));
+        }
         nodegraph.Children.push_back(std::move(output));
     }
     root.Children.push_back(std::move(nodegraph));
     const auto shader_name = "SR_" + material.Name;
-    xml::Element shader{.Name = "gltf_pbr", .Attributes = {{"name", shader_name}, {"type", "surfaceshader"}, {"nodedef", "ND_gltf_pbr_surfaceshader"}}};
+    const auto declaration = std::ranges::find(lib.Declarations, material.Shader, &Declaration::Name);
+    xml::Element shader{.Name = declaration->Node, .Attributes = {{"name", shader_name}, {"type", "surfaceshader"}, {"nodedef", material.Shader}}};
     for (const auto &input : material.Surface) {
         if (const auto *value = std::get_if<Value>(&input.Source)) {
             shader.Children.push_back(InputElement(input.Name, input.Type, {{"value", FormatValue(input.Type, *value)}}));
             continue;
         }
-        const xml::Attribute from_graph{"nodegraph", graph.Name}, from_output{"output", material.Outputs[std::get<uint32_t>(input.Source)].first};
-        if (!input.TangentNormal) {
-            shader.Children.push_back(InputElement(input.Name, input.Type, {from_graph, from_output}));
-            continue;
-        }
-        // The normal maps to [0, 1] as its half plus a half, which normalmap reads in the tangent frame.
-        const auto scaled = input.Name + "_scaled", encoded = input.Name + "_encoded", mapped = input.Name + "_map";
-        const auto half = InputElement("in2", Type::Float, {{"value", "0.5"}});
-        root.Children.push_back(NormalElement(lib, "multiply", scaled, {InputElement("in1", Type::Vector3, {from_graph, from_output}), half}));
-        root.Children.push_back(NormalElement(lib, "add", encoded, {InputElement("in1", Type::Vector3, {{"nodename", scaled}}), half}));
-        root.Children.push_back(NormalElement(lib, "normalmap", mapped, {InputElement("in", Type::Vector3, {{"nodename", encoded}})}));
-        shader.Children.push_back(InputElement(input.Name, input.Type, {{"nodename", mapped}}));
+        shader.Children.push_back(InputElement(input.Name, input.Type, {{"nodegraph", graph.Name}, {"output", material.Outputs[std::get<uint32_t>(input.Source)].first}}));
     }
     root.Children.push_back(std::move(shader));
     xml::Element surface_material{.Name = "surfacematerial", .Attributes = {{"name", material.Name}, {"type", "material"}, {"nodedef", "ND_surfacematerial"}}};
@@ -989,60 +1037,13 @@ std::string WriteMaterial(const Library &lib, const MaterialDocument &material, 
     return xml::Write(root);
 }
 
-std::expected<MaterialDocument, std::string> ReadMaterial(const Library &lib, std::string_view text) {
-    const auto root = xml::Parse(text);
-    if (!root) return std::unexpected{root.error()};
-    const auto *material = FindChild(*root, [](const xml::Element &e) { return e.Name == "surfacematerial"; });
-    const auto *shader = FindChild(*root, [](const xml::Element &e) { return e.Name == "gltf_pbr"; });
-    const auto *nodegraph = FindChild(*root, [](const xml::Element &e) { return e.Name == "nodegraph" && xml::Find(e, "nodedef").empty(); });
-    if (!material || !shader) return Fail("the document holds no surface material of a gltf_pbr shader");
-    Declaration d{.Name = nodegraph ? std::string{xml::Find(*nodegraph, "name")} : std::string{}};
-    for (const auto &child : nodegraph ? std::span{nodegraph->Children} : std::span<const xml::Element>{}) {
-        if (child.Name != "output") continue;
-        const auto type = ParseType(xml::Find(child, "type"));
-        if (!type) return Fail(std::format("graph output '{}' has unknown type '{}'", xml::Find(child, "name"), xml::Find(child, "type")));
-        d.Outputs.push_back({.Name = std::string{xml::Find(child, "name")}, .Type = *type});
-    }
-    MaterialDocument read{.Name = std::string{xml::Find(*material, "name")}};
-    if (nodegraph) {
-        auto graph = ParseGraph(lib, *nodegraph, d);
-        if (!graph) return std::unexpected{graph.error()};
-        read.Graph = std::move(*graph);
-    }
-    for (const auto &output : d.Outputs) read.Outputs.emplace_back(output.Name, output.Type);
-    for (const auto &input : shader->Children) {
-        const auto type = ParseType(xml::Find(input, "type"));
-        if (!type) return Fail(std::format("shader input '{}' has unknown type '{}'", xml::Find(input, "name"), xml::Find(input, "type")));
-        SurfaceInput surface{.Name = std::string{xml::Find(input, "name")}, .Type = *type};
-        // A linked input reads a graph output, directly or through the first linked input of each document node it reads.
-        const xml::Element *at = &input;
-        while (xml::Find(*at, "nodegraph").empty() && !xml::Find(*at, "nodename").empty()) {
-            const auto *node = FindChild(*root, [&](const xml::Element &e) { return xml::Find(e, "name") == xml::Find(*at, "nodename"); });
-            if (!node) return Fail(std::format("shader input '{}' reads unknown node '{}'", surface.Name, xml::Find(*at, "nodename")));
-            surface.TangentNormal |= node->Name == "normalmap";
-            at = FindChild(*node, [](const xml::Element &e) { return !xml::Find(e, "nodegraph").empty() || !xml::Find(e, "nodename").empty(); });
-            if (!at) return Fail(std::format("shader input '{}' reads no graph output", surface.Name));
-        }
-        if (const auto output = xml::Find(*at, "output"); !xml::Find(*at, "nodegraph").empty()) {
-            const auto index = PortIndex(d.Outputs, output);
-            if (!index) return Fail(std::format("shader input '{}' reads unknown graph output '{}'", surface.Name, output));
-            surface.Source = *index;
-        } else {
-            auto value = ParseValue(*type, xml::Find(input, "value"));
-            if (!value) return Fail(std::format("shader input '{}': {}", surface.Name, value.error()));
-            surface.Source = std::move(*value);
-        }
-        read.Surface.push_back(std::move(surface));
-    }
-    return read;
-}
-
 std::expected<std::vector<xml::Element>, std::string> OwnDefinitions(const Library &lib, std::span<const uint32_t> declarations) {
     const auto documents = ReadDocuments(Paths::Res() / "nodes");
     if (!documents) return std::unexpected{documents.error()};
     const auto element = [&](std::string_view kind, std::string_view attribute, std::string_view value) -> const xml::Element * {
         for (const auto &document : *documents) {
-            if (const auto *found = FindChild(document.Root, [&](const xml::Element &e) { return e.Name == kind && xml::Find(e, attribute) == value; })) return found;
+            const auto &children = document.Root.Children;
+            if (const auto found = std::ranges::find_if(children, [&](const xml::Element &e) { return e.Name == kind && xml::Find(e, attribute) == value; }); found != children.end()) return &*found;
         }
         return nullptr;
     };
@@ -1064,5 +1065,75 @@ std::expected<std::vector<xml::Element>, std::string> OwnDefinitions(const Libra
         for (const auto &node : implementation->Nodes) pending.push_back(node.Declaration);
     }
     return definitions;
+}
+
+std::string SpaceName(std::string_view interop) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 16> Names{{
+        {"srgb_rec709_scene", SrgbTexture},
+        {"lin_rec709_scene", "lin_rec709"},
+        {"g18_rec709_scene", "g18_rec709"},
+        {"g22_rec709_scene", "g22_rec709"},
+        {"lin_ap1_scene", "acescg"},
+        {"lin_ap1", "acescg"},
+        {"g22_ap1_scene", "g22_ap1"},
+        {"lin_adobergb_scene", "lin_adobergb"},
+        {"g22_adobergb_scene", "adobergb"},
+        {"lin_p3d65_scene", "lin_displayp3"},
+        {"srgb_p3d65_scene", "srgb_displayp3"},
+        {"lin_rec2020_scene", "lin_rec2020"},
+        {"Raw", "raw"},
+        {"data", "raw"},
+        {"identity", "raw"},
+        {"sRGB", SrgbTexture},
+    }};
+    const auto found = std::ranges::find(Names, interop, &std::pair<std::string_view, std::string_view>::first);
+    return std::string{found == Names.end() ? interop : found->second};
+}
+
+std::optional<std::array<float, 3>> ToLinearRec709(std::string_view space, std::array<float, 3> color) {
+    // Each space's transfer function, then the rows of its primaries' matrix to Rec. 709, which a row vector multiplies, as the conversion nodes' graphs give them.
+    enum class Transfer : uint8_t {
+        Linear,
+        Srgb,
+        Gamma,
+    };
+    struct Conversion {
+        std::string_view Space;
+        Transfer Decode;
+        float Gamma;
+        std::array<float, 9> M;
+    };
+    static constexpr std::array<float, 9> Identity{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    static constexpr std::array<float, 9> Ap1{1.705050992658f, -0.130256417507f, -0.024003356805f, -0.621792120657f, 1.140804736575f, -0.128968976065f, -0.083258872001f, -0.010548319068f, 1.15297233287f};
+    static constexpr std::array<float, 9> AdobeRgb{1.39835574f, 0.f, 0.f, -0.398355744f, 1.f, -0.0429289893f, 0.f, 0.f, 1.04292899f};
+    static constexpr std::array<float, 9> DisplayP3{1.22493029f, -0.04205868f, -0.01964128f, -0.22492968f, 1.04205894f, -0.07864794f, 0.00000006f, -0.00000001f, 1.09828925f};
+    static constexpr std::array<float, 9> Rec2020{1.660491002f, -0.124550475f, -0.018150763f, -0.587641139f, 1.132899897f, -0.100578898f, -0.072849863f, -0.008349423f, 1.118729661f};
+    static constexpr std::array<Conversion, 15> Conversions{{
+        {"", Transfer::Linear, 1.f, Identity},
+        {"lin_rec709", Transfer::Linear, 1.f, Identity},
+        {"raw", Transfer::Linear, 1.f, Identity},
+        {"none", Transfer::Linear, 1.f, Identity},
+        {SrgbTexture, Transfer::Srgb, 1.f, Identity},
+        {"g18_rec709", Transfer::Gamma, 1.8f, Identity},
+        {"g22_rec709", Transfer::Gamma, 2.2f, Identity},
+        {"rec709_display", Transfer::Gamma, 2.4f, Identity},
+        {"acescg", Transfer::Linear, 1.f, Ap1},
+        {"g22_ap1", Transfer::Gamma, 2.2f, Ap1},
+        {"lin_adobergb", Transfer::Linear, 1.f, AdobeRgb},
+        {"adobergb", Transfer::Gamma, 563.f / 256.f, AdobeRgb},
+        {"lin_displayp3", Transfer::Linear, 1.f, DisplayP3},
+        {"srgb_displayp3", Transfer::Srgb, 1.f, DisplayP3},
+        {"lin_rec2020", Transfer::Linear, 1.f, Rec2020},
+    }};
+    const auto found = std::ranges::find(Conversions, space, &Conversion::Space);
+    if (found == Conversions.end()) return {};
+    const auto decode = [&](float v) {
+        if (found->Decode == Transfer::Srgb) return v > 0.04045f ? std::pow(std::max(v + 0.055f, 0.f) / 1.055f, 2.4f) : v / 12.92f;
+        if (found->Decode == Transfer::Gamma) return std::pow(std::max(v, 0.f), found->Gamma);
+        return v;
+    };
+    for (auto &c : color) c = decode(c);
+    const auto &m = found->M;
+    return std::array{color[0] * m[0] + color[1] * m[3] + color[2] * m[6], color[0] * m[1] + color[1] * m[4] + color[2] * m[7], color[0] * m[2] + color[1] * m[5] + color[2] * m[8]};
 }
 } // namespace mx

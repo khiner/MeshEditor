@@ -123,7 +123,7 @@ void TestRecordPagesAcrossResize() {
     std::vector<std::optional<std::string>> values(35);
     for (uint32_t i = 0; i < values.size(); ++i) values[i] = std::string(100u + i, char('a' + i % 26u));
     Records records{values, 3};
-    records.Trie.CollectChanged = true;
+    records.CollectChanged = true;
     std::vector<std::pair<Version, decltype(values)>> versions;
     versions.emplace_back(Pin(records), values);
     records.Write(31, 34);

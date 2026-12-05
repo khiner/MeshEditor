@@ -1,0 +1,147 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    endTimeCode = 20
+    startTimeCode = 0
+)
+
+class "_Shared"
+{
+    color3f[] primvars:displayColor = [(1, 0, 0)]
+    float weight = 1
+}
+
+def Material "BaseMaterial"
+{
+    float roughness = 0.5
+    float metallic = 0
+}
+
+def Xform "World"
+{
+    def "External" (
+        prepend references = @./composition_asset.usda@
+    )
+    {
+        double3 xformOp:translate = (2, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def "ExternalPrimPath" (
+        prepend references = @./composition_asset.usda@</Asset/Body>
+    )
+    {
+    }
+
+    def "Internal" (
+        prepend references = </World/Local>
+    )
+    {
+        over "Leaf"
+        {
+            double size = 3
+        }
+    }
+
+    def Xform "Local"
+    {
+        def Cube "Leaf"
+        {
+            double size = 1
+        }
+    }
+
+    def "Loaded" (
+        prepend payload = @./composition_asset.usda@
+    )
+    {
+    }
+
+    def "LoadedPrimPath" (
+        prepend payload = @./composition_asset.usda@</Asset/Body>
+    )
+    {
+    }
+
+    def Sphere "Inheriting" (
+        inherits = </_Shared>
+    )
+    {
+        float weight = 2
+    }
+
+    def Material "Specializing" (
+        specializes = </BaseMaterial>
+    )
+    {
+        float metallic = 1
+    }
+
+    def Xform "Variants" (
+        variants = {
+            string shape = "box"
+            string size = "large"
+        }
+        prepend variantSets = ["shape", "size"]
+    )
+    {
+        variantSet "shape" = {
+            "box" {
+                def Cube "Shape"
+                {
+                }
+
+            }
+            "ball" {
+                def Sphere "Shape"
+                {
+                    double radius = 2
+                }
+
+            }
+        }
+        variantSet "size" = {
+            "large" {
+                double3 xformOp:scale = (10, 10, 10)
+                uniform token[] xformOpOrder = ["xformOp:scale"]
+
+            }
+            "small" {
+                double3 xformOp:scale = (0.1, 0.1, 0.1)
+                uniform token[] xformOpOrder = ["xformOp:scale"]
+
+            }
+        }
+    }
+
+    def Xform "Clipped" (
+        clips = {
+            dictionary default = {
+                asset[] assetPaths = [@./value_clips_a.usda@, @./value_clips_b.usda@]
+                double2[] active = [(0, 0), (10, 1)]
+                asset manifestAssetPath = @./value_clips_manifest.usda@
+                string primPath = "/Clip"
+                double2[] times = [(0, 0), (10, 10), (10, 0), (20, 10)]
+            }
+        }
+    )
+    {
+        double radius
+    }
+
+    def Scope "Materials" (
+        prepend references = @./mtlx_reference.mtlx@</MaterialX>
+    )
+    {
+    }
+
+    def Mesh "Quad" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+        rel material:binding = </World/Materials/Materials/Checker>
+    }
+}

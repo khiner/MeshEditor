@@ -30,11 +30,17 @@ enum class PbrInput : uint32_t {
     Thickness, // In the mesh's space
     AnisotropyStrength,
     AnisotropyRotation, // In radians, counterclockwise from the tangent
+    // The inputs only the OpenPbr model reads.
+    SubsurfaceWeight,
+    SubsurfaceColor,
+    CoatColor,
+    Ior, // The index of refraction, which both models read
     Count,
 };
 // The inputs of three words, and every other input has one.
 GPU_CONSTANT uint32_t PbrInputTriples = (1u << uint32_t(PbrInput::BaseColor)) | (1u << uint32_t(PbrInput::Normal)) | (1u << uint32_t(PbrInput::SpecularColor)) |
-    (1u << uint32_t(PbrInput::SheenColor)) | (1u << uint32_t(PbrInput::ClearcoatNormal)) | (1u << uint32_t(PbrInput::Emissive));
+    (1u << uint32_t(PbrInput::SheenColor)) | (1u << uint32_t(PbrInput::ClearcoatNormal)) | (1u << uint32_t(PbrInput::Emissive)) | (1u << uint32_t(PbrInput::SubsurfaceColor)) |
+    (1u << uint32_t(PbrInput::CoatColor));
 
 // A material's computed inputs: the call of the program that computes them at a surface point, and the inputs it writes.
 // The program's index is InvalidOffset for a material without one.

@@ -27,6 +27,7 @@ inline TransparencyStore ShadeTransparent(Varyings meshlet_in, TransparencyValue
     PbrContext ctx{scene, in};
     ctx.LightLut = light_lut;
     ctx.PatternWord = pattern_word;
+    ctx.InstanceSlot = meshlet_in.InstanceSlot;
     return StoreTransparency(values, ShadeRaster(scene, view, ctx, topology, meshlet_in.PointCoord), in.Position.z);
 }
 // The arguments of a transparent fragment.

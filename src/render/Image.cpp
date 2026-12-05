@@ -10,7 +10,22 @@
 #include "state/Registry.h"
 
 #include <format>
+
+void Reset(EmbeddedImageNames &names, state::Registry &) { names = {}; }
+
 state::Entity AddImage(state::Registry &r, std::variant<std::string, std::vector<std::byte>> source, MimeType mime_type, std::string name) {
+    if (std::holds_alternative<std::vector<std::byte>>(source)) {
+        if (name.empty()) name = "Image";
+        auto &names = r.Resources.get<EmbeddedImageNames>();
+        if (names.Stale) {
+            names = {};
+            for (const auto [_, image] : r.view<const Image>().each()) {
+                if (std::holds_alternative<std::vector<std::byte>>(image.Source)) ++names.Counts[image.Name];
+            }
+        }
+        const std::filesystem::path path{name};
+        for (uint32_t n = 1; names.Counts.contains(name); ++n) name = (path.parent_path() / std::format("{}_{}{}", path.stem().string(), n, path.extension().string())).string();
+    }
     const auto slot = r.Resources.get<mtl::BindlessSet>().TryAllocate(SlotType::Texture);
     if (slot == InvalidSlot) {
         auto message = std::format("The document holds more than {} images, which is as many as Metal binds at once.", SlotCapacity(SlotType::Texture));

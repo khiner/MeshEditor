@@ -118,7 +118,12 @@ kernel void RayReconstruct(
             cl.Position = world;
             cl.Roughness = shape.z;
             cl.Thickness = shape.w;
-            cl.Ior = max(scene.Materials(view.MaterialSlot)[uint(g.w)].Ior, 1.0f);
+            // A material that computes its IOR computed it at the pixel's surface.
+            MeshVaryings surface{};
+            surface.MaterialIndex = uint(g.w);
+            PbrContext ctx{scene, surface};
+            ctx.PatternWord = PixelPatternWord(view, uint(MeshPrimitiveTopology::Triangle), pixel);
+            cl.Ior = max(ctx.Ior(scene.Materials(view.MaterialSlot)[surface.MaterialIndex]), 1.0f);
             for (uint i = 0; i < count; ++i) {
                 float3 direction;
                 if (reuse.Sample(i, direction)) reuse.Accumulate(reuse.Radiance, eevee_glass::pdf(cl, pc.Lobe, direction));

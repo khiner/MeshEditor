@@ -20,7 +20,7 @@ void RegisterScene(Tables &tables) {
     Classify(
         tables,
         TypeList<
-            Instance, CopyOf, Transform, SceneLight, Name, Selected, Active, ObjectKind, Scene, SceneMembership, SubElementOf,
+            Instance, CopyOf, Transform, SceneLight, LightLinks, Name, Selected, Active, ObjectKind, Scene, SceneMembership, SubElementOf,
             ScaleLocked, ObjectGeometry, Hidden, SceneParent, SceneChildren, ObjectExtrasTag, Path, Perspective, Orthographic, TimelineRange,
             TimelinePlayback, TimelineNavigation, TimelineView, TimelineTheme, AnimationClips, Animations, MorphWeightRange, ImageLight, Visibility, UnkeyedPose>{},
         TypeList<>{},

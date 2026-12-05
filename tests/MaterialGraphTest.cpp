@@ -4,9 +4,12 @@
 #include "gltf/SourceAssets.h"
 #include "gpu/PbrFeature.h"
 #include "graph/MaterialGraphs.h"
-#include "image/ImageDecode.h"
-#include "image/ImageEncode.h"
 #include "materialx/Library.h"
+#include "metal/AutoreleaseScope.h"
+#include "metal/MetalCpp.h"
+#include "metal/MslSource.h"
+#include "metal/PassChain.h"
+#include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
 #include "viewport/FrameState.h"
 #include "viewport/MaterialPreview.h"
@@ -64,10 +67,12 @@ state::Entity Constant(GraphFixture &f, state::Entity material, const std::vecto
     return constant;
 }
 void LinkInput(GraphFixture &f, state::Entity material, state::Entity from, PbrInput input) { f.Do(Link{material, from, f.Out(from), SurfaceNodeOf(f.R, material), uint16_t(input)}); }
-state::Entity AddImage(Fixture &f, std::string_view file) {
-    f.Do(action::object::AddImage{Textures / file});
+state::Entity AddImage(Fixture &f, const std::filesystem::path &path) {
+    f.Do(action::object::AddImage{path});
     return FindActiveNode(f.R);
 }
+// The slot of a new image node of the file.
+uint32_t ImageSlot(Fixture &f, const std::filesystem::path &path) { return f.R.get<const ::Image>(AddImage(f, path)).Slot; }
 // An image op reading the image's components of the type at the surface's first texture coordinates.
 state::Entity Image(GraphFixture &f, state::Entity material, ImageRead read, mx::Type type) {
     const auto node = f.Append(material, "image");
@@ -105,6 +110,7 @@ std::vector<ConstantCase> ConstantCases() {
         {"roughness", PbrInput::Roughness, Offset(&PBRMaterial::RoughnessFactor), {.35f}, {.9f}},
         {"specular", PbrInput::Specular, Nested<Specular>(&PBRMaterial::Specular, &Specular::Factor), {.4f}, {1.f}},
         {"specular_color", PbrInput::SpecularColor, Nested<Specular>(&PBRMaterial::Specular, &Specular::ColorFactor), {.9f, .6f, .3f}, {1.f, 1.f, 1.f}},
+        {"ior", PbrInput::Ior, Offset(&PBRMaterial::Ior), {2.5f}, {1.2f}},
         {"emissive", PbrInput::Emissive, Offset(&PBRMaterial::EmissiveFactor), {.3f, .1f, .05f}, {0.f, 0.f, 0.f}},
         {"blended base_color", PbrInput::BaseColor, Offset(&PBRMaterial::BaseColorFactor), {.2f, .5f, .8f}, {.9f, .1f, .1f}, Blend},
         {"blended roughness", PbrInput::Roughness, Offset(&PBRMaterial::RoughnessFactor), {.35f}, {.9f}, Blend},
@@ -134,6 +140,18 @@ std::vector<ConstantCase> ConstantCases() {
              SetField(f, m, Nested<Volume>(&PBRMaterial::Volume, &Volume::AttenuationDistance), .3f);
              SetField(f, m, Nested<Volume>(&PBRMaterial::Volume, &Volume::AttenuationColor), vec3{.3f, .6f, .9f});
          }},
+        {"subsurface_weight", PbrInput::SubsurfaceWeight, Nested<OpenPbr>(&PBRMaterial::OpenPbr, &OpenPbr::SubsurfaceWeight), {.7f}, {.1f}, [](Fixture &f, state::Entity m) {
+             SetField(f, m, Offset(&PBRMaterial::Model), SurfaceModel::OpenPbr);
+             SetField(f, m, Nested<OpenPbr>(&PBRMaterial::OpenPbr, &OpenPbr::SubsurfaceColor), vec3{.9f, .2f, .1f});
+         }},
+        {"subsurface_color", PbrInput::SubsurfaceColor, Nested<OpenPbr>(&PBRMaterial::OpenPbr, &OpenPbr::SubsurfaceColor), {.9f, .3f, .2f}, {.2f, .4f, .9f}, [](Fixture &f, state::Entity m) {
+             SetField(f, m, Offset(&PBRMaterial::Model), SurfaceModel::OpenPbr);
+             SetField(f, m, Nested<OpenPbr>(&PBRMaterial::OpenPbr, &OpenPbr::SubsurfaceWeight), .8f);
+         }},
+        {"coat_color", PbrInput::CoatColor, Nested<OpenPbr>(&PBRMaterial::OpenPbr, &OpenPbr::CoatColor), {.9f, .5f, .2f}, {.3f, .7f, .9f}, [](Fixture &f, state::Entity m) {
+             SetField(f, m, Offset(&PBRMaterial::Model), SurfaceModel::OpenPbr);
+             SetField(f, m, Nested<Clearcoat>(&PBRMaterial::Clearcoat, &Clearcoat::Factor), 1.f);
+         }},
     };
 }
 // Adds a mirror floor under the unit cube at the origin and traces the view's rays, whose reflections hit the cube.
@@ -145,14 +163,7 @@ void MirrorFloor(Fixture &f) {
 }
 // The view's image after eight ray-traced frames.
 std::vector<std::byte> RayImage(Fixture &f) {
-    f.P->Settle();
-    for (int frame = 0; frame < 8; ++frame) {
-        f.R.edit<Viewport>(FirstViewport(f.R)).RenderRequested = true;
-        SubmitViewports(f.R);
-        WaitForRender(f.R);
-    }
-    expect(RayTracingActive(f.R.get<const Viewport>(FirstViewport(f.R))));
-    const auto &image = f.R.get<const Viewport>(FirstViewport(f.R)).Targets.Screen->FinalColorImage;
+    const auto &image = Draw(f, 8).Targets.Screen->FinalColorImage;
     return ReadbackImageRgba8(f.R.Resources.get<const mtl::Context>(), image, 0, 0, image.Extent);
 }
 // The cube's position mapped into [0.25, 0.75] on each axis, by a multiply and an add.
@@ -217,9 +228,9 @@ struct GraphEquivalence {
     bool Ray{};
     // Each image renders alike again after the shaders recompile.
     bool Recompile{};
-    // The two images differ by at most one level, since a blended pass samples a texture.
-    // A program called through a function table samples it with explicit gradients and the blended material with automatic mip selection, which round differently.
-    bool Blended{};
+    // The largest difference of a channel between the two images.
+    // A blended pass's program called through a function table samples a texture with explicit gradients and the blended material with automatic mip selection, which round one level apart.
+    int Tolerance{};
 };
 
 // The scene's material holding the case's value, and the material's graph computing the value while the material holds the other value.
@@ -258,19 +269,37 @@ GraphEquivalence TextureRow(std::string name, const TextureCase &c, bool ray) {
         .Reference = [c, cube, ray](GraphFixture &f) {
             const auto material = cube(f);
             const auto plain = ray ? std::vector<std::byte>{} : f.Image();
-            c.Express(f, material, f.R.get<const ::Image>(AddImage(f, c.File)).Slot);
+            c.Express(f, material, ImageSlot(f, Textures / c.File));
             if (!ray) expect(f.Image() != plain);
             return Built{material, {}}; },
         .Graphed = [c, cube](GraphFixture &f) {
             const auto material = cube(f);
-            const ImageRead read{AddImage(f, c.File), c.Color};
+            const ImageRead read{AddImage(f, Textures / c.File), c.Color};
             f.Do(AddMaterialGraph{material});
             LinkInput(f, material, c.Graph(f, material, read), c.Input);
             return Built{material, {}}; },
         .Ray = ray,
-        .Blended = std::string_view{c.Name}.starts_with("blended"),
+        .Tolerance = int(std::string_view{c.Name}.starts_with("blended")),
     };
 }
+// Materials of a stage that render alike, and the largest difference of a channel between their images.
+struct AlikeMaterials {
+    const char *Stage;
+    std::vector<std::string> Names;
+    int Tolerance;
+};
+const std::array<AlikeMaterials, 6> AlikeStages{{
+    // Each normal map holds the normals of one height field in its own layout, which its scale and bias decode.
+    {"external/usd-assets/test_assets/NormalsTextureBiasAndScale/NormalsTextureBiasAndScale.usda", {"RNormals", "RNormalsReversedX0BiasZ", "RNormalsReversedY"}, 2},
+    // The values glTF packs in one texture's channels, and the same values in other textures and channels.
+    {"tests/fixtures/usd/materials.usda", {"PackedOrm", "SplitOrm"}, 0},
+    {"tests/fixtures/usd/materials.usda", {"PackedOpacity", "SplitOpacity"}, 0},
+    // A color value tagged with a color space, and a texture of that color its material's ColorSpaceAPI tags with the space.
+    {"tests/fixtures/usd/materials.usda", {"ValueLinAp1", "TaggedLinAp1"}, 0},
+    {"tests/fixtures/usd/materials.usda", {"ValueSrgbP3", "TaggedSrgbP3"}, 0},
+    // A color value, and the same value as a constant whose components two matrix inputs permute into place.
+    {"tests/fixtures/usd/materials.usda", {"PlainColor", "TurnedColor"}, 0},
+}};
 std::vector<GraphEquivalence> GraphEquivalences() {
     std::vector<GraphEquivalence> rows;
     // A graph computing a constant renders as the material holding that constant does, also after a value edit of each.
@@ -372,6 +401,21 @@ std::vector<GraphEquivalence> GraphEquivalences() {
             });
         }
     }
+    // Each stage's other materials render as its first material does on the cube and the stage's objects, also with ray tracing.
+    for (const auto &alike : AlikeStages) {
+        const auto drawn = [&alike](std::string name) -> Side {
+            return [path = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / alike.Stage, name](GraphFixture &f) {
+                MaterialCube(f);
+                f.Do(action::io::Load{path});
+                const auto material = *std::ranges::find_if(f.R.view<const Material>(), [&](state::Entity e) { return f.R.get<const Material>(e).Name == name; });
+                for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
+                return Built{material, {}};
+            };
+        };
+        for (const auto &name : alike.Names | std::views::drop(1)) {
+            for (const bool ray : {false, true}) rows.push_back({.Name = std::format("{}{} as {}", ray ? "ray " : "", name, alike.Names.front()), .Reference = drawn(alike.Names.front()), .Graphed = drawn(name), .Ray = ray, .Tolerance = alike.Tolerance});
+        }
+    }
     return rows;
 }
 // The largest difference of a channel between two images.
@@ -405,7 +449,7 @@ void Equivalences(GraphFixture &f) {
                 return shown;
             };
             const auto reference = shown("reference", row.Reference), graphed = shown("graphed", row.Graphed);
-            const auto within = [&row](const std::vector<std::byte> &a, const std::vector<std::byte> &b) { return a.size() == b.size() && Difference(a, b) <= int(row.Blended); };
+            const auto within = [&row](const std::vector<std::byte> &a, const std::vector<std::byte> &b) { return a.size() == b.size() && Difference(a, b) <= row.Tolerance; };
             expect(std::ranges::equal(graphed, reference, within));
             if (reference.size() == 2u) expect(reference[1] != reference[0]);
         };
@@ -433,42 +477,27 @@ void LoadText(Fixture &f, const std::filesystem::path &path, std::string_view te
     expect(File::WriteAtomic(path, std::as_bytes(std::span{text})).has_value());
     expect(LoadReporting(f, path).empty());
 }
-// Adds the graph of a MaterialX document to the material through node actions: an op for each node with its values, texts, images and links, then a link from each graph output to the Surface input it feeds.
-// A filename reads the document image of the file's name, decoding it from sRGB where the document's color space says so.
-void AddDocumentGraph(GraphFixture &f, state::Entity material, const mx::MaterialDocument &document) {
-    const auto &lib = mx::Libraries();
-    f.Do(AddMaterialGraph{material});
-    std::vector<state::Entity> ops;
-    // The output socket of the op a document link reads.
-    const auto output = [&](mx::NodeOutput from) { return f.OpSocket(ops[from.Node], lib.Declarations[document.Graph.Nodes[from.Node].Declaration].Outputs[from.Output].Name); };
-    for (const auto &node : document.Graph.Nodes) {
-        const auto &d = lib.Declarations[node.Declaration];
-        const auto op = f.Append(material, d.Node);
-        if (DefinitionOf(d.Node)->StoresOutput) f.Do(action::nodes::SetOpOutputType{op, d.Outputs.front().Type});
-        // An image takes its type from its default, which the document leaves at zero.
-        if (d.Node == "image") f.Do(OpInputOf(op, "default", action::nodes::OpLiteral{d.Outputs.front().Type, std::vector<uint32_t>(mx::Words(d.Outputs.front().Type))}));
-        for (const auto &[port, source, color_space] : node.Inputs) {
-            const auto &input = d.Inputs[port];
-            const auto socket = f.OpSocket(op, input.Name);
-            if (const auto *from = std::get_if<mx::NodeOutput>(&source)) {
-                f.Do(Link{material, ops[from->Node], output(*from), op, socket});
-            } else if (input.Type == mx::Type::Filename) {
-                f.Do(OpInputOf(op, input.Name, ImageRead{ImageNamed(f, std::filesystem::path{std::get<std::string>(std::get<mx::Value>(source))}.filename().string()), color_space == mx::SrgbTexture}));
-            } else if (input.Type == mx::Type::String) {
-                Text(input.Name, std::get<std::string>(std::get<mx::Value>(source)))(f, op);
-            } else {
-                f.Do(OpInputOf(op, input.Name, action::nodes::OpLiteral{input.Type, std::get<std::vector<uint32_t>>(std::get<mx::Value>(source))}));
-            }
-        }
-        ops.push_back(op);
-    }
-    for (const auto &input : document.Surface) {
-        const auto *index = std::get_if<uint32_t>(&input.Source);
-        if (!index) continue;
-        const auto socket = std::ranges::find(detail::SurfaceSockets, input.Name, [](const Socket &s) { return std::string_view{s.Name}; }) - std::begin(detail::SurfaceSockets);
-        const auto from = std::get<mx::NodeOutput>(document.Graph.Outputs[*index]);
-        f.Do(Link{material, ops[from.Node], output(from), SurfaceNodeOf(f.R, material), uint16_t(socket)});
-    }
+// Writes the source's material as a MaterialX document in the folder and loads it, makes every mesh's first primitive draw the loaded material, and gives that material, or none when the write fails.
+// The material written as MaterialX and loaded again is the same material, by its document and the primvar names it reads.
+std::optional<state::Entity> LoadMaterialX(GraphFixture &f, const std::filesystem::path &dir, const Fixture &source, state::Entity source_material) {
+    const auto text = WriteMaterialX(source.R, source_material);
+    expect(text.has_value());
+    if (!text) return {};
+    LoadText(f, dir / "material.mtlx", *text);
+    const auto material = NewestMaterial(f);
+    for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
+    const auto document = MaterialXOf(f.R, material, f.R.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[MaterialIndexOf(f.R, material)]);
+    const auto rewritten = WriteMaterialX(f.R, material);
+    expect(document.has_value() && rewritten.has_value());
+    if (!document || !rewritten) return material;
+    LoadText(f, dir / "again.mtlx", *rewritten);
+    const auto again = NewestMaterial(f);
+    const auto uv_sets = [&](state::Entity m) {
+        const auto *sets = f.R.try_get<const MaterialUvSets>(m);
+        return sets ? sets->Names : std::vector<std::string>{};
+    };
+    expect(again != material && MaterialXOf(f.R, again, f.R.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[MaterialIndexOf(f.R, again)]) == document && uv_sets(again) == uv_sets(material));
+    return material;
 }
 
 // The water bottle sample, scaled to the view, whose first primitive draws a new material, and a hidden copy of the bottle, whose mesh draws the material too.
@@ -486,28 +515,32 @@ state::Entity MaterialBottles(Fixture &f) {
     f.Do(action::object::SetVisible{false});
     return material;
 }
-// A material whose graph computes one input of each case, a layered graph of several nodes reading the position, a noise and a texture, or a read of a named attribute, on a scene whose meshes draw it.
+// A material whose graph computes one input of each case, a layered graph of several nodes reading the position, a noise and a texture, or a read of a named attribute, or whose record reads textures, on a scene whose meshes draw it.
 struct ExportCase {
     std::string Name;
     // Sets the material's values and adds the textures its graph reads, in both scenes that build the graph.
     std::function<void(Fixture &, state::Entity)> Values;
-    // Builds the graph the harness gives the material, before the image both renders compare.
+    // Builds the graph the harness gives the material, before the image both renders compare, or none for a material without a graph.
     std::function<void(GraphFixture &, state::Entity)> Graph;
     // The baked copies of the material the export writes: one that every mesh drawing the material shares where its inputs read nothing of a mesh, and else one for each mesh.
     uint32_t Copies{1u};
     // Builds the scene and returns its material.
     std::function<state::Entity(GraphFixture &)> Scene{MaterialBottles};
+    // Sets the values the case's input renders with, some of which gltf_pbr has no input for, so the loaded document's material takes them again.
+    std::function<void(Fixture &, state::Entity)> Setup{};
+    // glTF holds the computed input, which an OpenPbr-only input is not.
+    bool Gltf{true};
 };
 std::vector<ExportCase> ExportCases() {
     std::vector<ExportCase> cases;
     for (const auto &c : ConstantCases()) {
-        cases.push_back({c.Name, [c](Fixture &f, state::Entity m) {
+        cases.push_back({.Name = c.Name, .Values = [c](Fixture &f, state::Entity m) {
                              if (c.Setup) c.Setup(f, m);
-                             SetValue(f, m, c.Field, c.Other); }, [c](GraphFixture &f, state::Entity m) { LinkInput(f, m, Constant(f, m, c.Value), c.Input); }});
+                             SetValue(f, m, c.Field, c.Other); }, .Graph = [c](GraphFixture &f, state::Entity m) { LinkInput(f, m, Constant(f, m, c.Value), c.Input); }, .Setup = c.Setup, .Gltf = c.Input < PbrInput::SubsurfaceWeight});
     }
     const auto textures = [](Fixture &f, state::Entity) {
-        AddImage(f, "NormalTangentTest_BaseColor.png");
-        AddImage(f, "NormalTangentTest_Normal.png");
+        AddImage(f, Textures / "NormalTangentTest_BaseColor.png");
+        AddImage(f, Textures / "NormalTangentTest_Normal.png");
     };
     cases.push_back({"position base_color", {}, [](GraphFixture &f, state::Entity m) { LinkInput(f, m, PositionColor(f, m), PbrInput::BaseColor); }, 2u});
     cases.push_back({"image emissive", textures, [](GraphFixture &f, state::Entity m) {
@@ -553,6 +586,24 @@ std::vector<ExportCase> ExportCases() {
             f.AddSourced({.Data = primitive::CreateMesh(primitive::Cube{}).Data, .FlatShaded = true});
             return ActiveMaterial(f); },
     });
+    // A material whose scalar textures read other textures and channels than glTF packs them into exports them packed.
+    const auto materials = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/materials";
+    const auto read = [](Fixture &f, state::Entity m, uint16_t field, uint32_t slot, ColorChannel channel) {
+        SetField(f, m, uint16_t(field + offsetof(TextureChannel, Texture) + offsetof(TextureInfo, Slot)), slot);
+        SetField(f, m, uint16_t(field + offsetof(TextureChannel, Channel)), channel);
+    };
+    cases.push_back({.Name = "split metallic roughness occlusion clearcoat", .Values = [=](Fixture &f, state::Entity m) {
+                         const auto rotated = ImageSlot(f, materials / "orm_rotated.png");
+                         read(f, m, Offset(&PBRMaterial::MetallicTexture), rotated, ColorChannel::Green);
+                         read(f, m, Offset(&PBRMaterial::RoughnessTexture), rotated, ColorChannel::Red);
+                         read(f, m, Offset(&PBRMaterial::OcclusionTexture), rotated, ColorChannel::Blue);
+                         SetField(f, m, Nested<Clearcoat>(&PBRMaterial::Clearcoat, &Clearcoat::Factor), 1.f);
+                         read(f, m, Nested<Clearcoat>(&PBRMaterial::Clearcoat, &Clearcoat::Texture), rotated, ColorChannel::Blue);
+                         read(f, m, Nested<Clearcoat>(&PBRMaterial::Clearcoat, &Clearcoat::RoughnessTexture), rotated, ColorChannel::Red); }, .Copies = 0u});
+    cases.push_back({.Name = "split opacity", .Values = [=](Fixture &f, state::Entity m) {
+                         Blend(f, m);
+                         SetField(f, m, uint16_t(Offset(&PBRMaterial::BaseColorTexture) + offsetof(TextureInfo, Slot)), ImageSlot(f, materials / "color_alpha.png"));
+                         read(f, m, Offset(&PBRMaterial::OpacityTexture), ImageSlot(f, materials / "orm.png"), ColorChannel::Red); }, .Copies = 0u});
     return cases;
 }
 
@@ -571,8 +622,9 @@ std::vector<std::string> UndrawnMaterials(Fixture &f) {
     return names;
 }
 // A material's graph exported to glTF bakes its computed inputs to textures, and the imported scene renders within four levels of the material's image.
+// An input glTF does not hold exports without its bake, which the save reports.
 // The export writes the material's baked copies, and writes the material itself only where a mesh draws it without a bake, so every material the import holds that no primitive draws is one no primitive of the document draws.
-// Its graph written as a MaterialX document reads back to the same document, and the graph the read document builds renders the same image.
+// The material written as a MaterialX document and loaded renders the same image.
 void ExportRoundTrips(GraphFixture &f, GraphFixture &g, GraphFixture &h) {
     for (const auto &c : ExportCases()) {
         boost::ut::test(std::format("material graph export {}", c.Name)) = [&c, &f, &g, &h] {
@@ -580,34 +632,35 @@ void ExportRoundTrips(GraphFixture &f, GraphFixture &g, GraphFixture &h) {
             const auto material = c.Scene(f);
             const auto plain = f.Image();
             if (c.Values) c.Values(f, material);
-            f.Do(AddMaterialGraph{material});
-            c.Graph(f, material);
+            if (c.Graph) {
+                f.Do(AddMaterialGraph{material});
+                c.Graph(f, material);
+            }
             const auto image = f.Image();
             expect(image != plain);
             const auto path = scratch.Dir.Path / "export.gltf";
             action::io::Apply(f.R, action::io::SaveGltf{path, 256u});
-            // The save reports each mesh without texture coordinates, which exports the material's values.
-            expect(std::ranges::all_of(f.R.Resources.get<action::Errors>().Messages, [](const std::string &message) { return message.contains("has no texture coordinates"); }));
-            const Scratch read_scratch{g, std::format("export-{}-gltf", c.Name)};
-            MaterialView(g);
-            g.Do(action::io::LoadGltf{path});
-            expect(Difference(image, g.Image()) <= 4);
-            const auto copy = f.R.get<const Material>(material).Name + "_";
-            uint32_t copies = 0;
-            for (const auto [e, read] : g.R.view<const Material>().each()) copies += read.Name.starts_with(copy);
-            expect(copies == c.Copies);
-            expect(UndrawnMaterials(g) == UndrawnMaterials(f));
-            const auto document = MaterialXOf(f.R, material);
-            const auto text = WriteMaterialX(f.R, material);
-            expect(document.has_value() && text.has_value());
-            if (!document || !text) return;
-            const auto read = mx::ReadMaterial(mx::Libraries(), *text);
-            expect(read.has_value() && *read == *document);
-            if (!read) return;
+            const auto &messages = f.R.Resources.get<action::Errors>().Messages;
+            if (c.Gltf) {
+                // The save reports each mesh without texture coordinates, which exports the material's values.
+                expect(std::ranges::all_of(messages, [](const std::string &message) { return message.contains("has no texture coordinates"); }));
+                const Scratch read_scratch{g, std::format("export-{}-gltf", c.Name)};
+                MaterialView(g);
+                g.Do(action::io::LoadGltf{path});
+                expect(Difference(image, g.Image()) <= 4);
+                const auto copy = f.R.get<const Material>(material).Name + "_";
+                uint32_t copies = 0;
+                for (const auto [e, read] : g.R.view<const Material>().each()) copies += read.Name.starts_with(copy);
+                expect(copies == c.Copies);
+                expect(UndrawnMaterials(g) == UndrawnMaterials(f));
+            } else {
+                expect(std::ranges::any_of(messages, [](const std::string &message) { return message.contains("which glTF does not hold"); }));
+            }
             const Scratch document_scratch{h, std::format("export-{}-mtlx", c.Name)};
-            const auto read_material = c.Scene(h);
-            if (c.Values) c.Values(h, read_material);
-            AddDocumentGraph(h, read_material, *read);
+            c.Scene(h);
+            const auto loaded = LoadMaterialX(h, document_scratch.Dir.Path, f, material);
+            if (!loaded) return;
+            if (c.Setup) c.Setup(h, *loaded);
             expect(h.Image() == image);
         };
     }
@@ -729,6 +782,184 @@ void ValuePreviews(GraphFixture &f) {
     };
 }
 
+// Each material of MaterialX's example documents of the shaders MeshEditor translates and of the material fixture stage loads without a report, finds every texture it reads, and renders in raster and ray traced views with the lobes its values make live.
+// Written as MaterialX and loaded again, it is the same document and renders the same image.
+void MaterialXDocuments(GraphFixture &f, GraphFixture &h) {
+    const auto examples = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "lib/materialx/resources/Materials/Examples";
+    std::vector<std::filesystem::path> documents{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/materials.usda"};
+    for (const auto *shader : {"StandardSurface", "OpenPbr", "GltfPbr", "UsdPreviewSurface"}) {
+        for (const auto &entry : std::filesystem::directory_iterator{examples / shader})
+            if (entry.path().extension() == ".mtlx") documents.push_back(entry.path());
+    }
+    std::ranges::sort(documents);
+    for (const auto &path : documents) {
+        boost::ut::test(std::format("materialx document {}", path.stem().string())) = [&f, &h, path] {
+            const Scratch scratch{f, std::format("document-{}", path.stem().string())};
+            MaterialCube(f, primitive::UVSphere{});
+            const auto before = SortedEntities(f.R.view<const Material>());
+            expect(LoadReporting(f, path).empty());
+            expect(std::ranges::none_of(std::exchange(f.R.Resources.get<action::Errors>().Warnings, {}), [](const std::string &warning) { return warning.contains("missing texture"); }));
+            auto materials = SortedEntities(f.R.view<const Material>());
+            std::erase_if(materials, [&](state::Entity e) { return std::ranges::binary_search(before, e); });
+            expect(!materials.empty());
+            // The scene that loads each written material holds the document's objects too.
+            const Scratch document_scratch{h, std::format("document-{}-mtlx", path.stem().string())};
+            MaterialCube(h, primitive::UVSphere{});
+            LoadReporting(h, path);
+            const auto viewport = FirstViewport(f.R);
+            f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Diffuse>(viewport, DiffuseLighting::RayTraced));
+            for (const auto material : materials) {
+                for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
+                const auto image = f.Image();
+                f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, true));
+                expect(!f.Image().empty());
+                f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, false));
+                if (LoadMaterialX(h, document_scratch.Dir.Path, f, material)) expect(h.Image() == image) << f.R.get<const Material>(material).Name;
+            }
+        };
+    }
+}
+
+// A kernel that integrates each OpenPBR lobe over the hemisphere at a roughness and view cosine, by quadrature and by its own samples.
+// Each case writes the integrals of the EON lobe of a white and a half-gray color with their closed-form albedos, of the fuzz distribution and its cosine moment, the sampled estimates of the gray EON albedo and of the fuzz cosine moment, the largest relative difference of a fuzz sample's probability from its distribution, and the relative error of the F82-tint Fresnel at its tint angle.
+// It then writes the GGX lobe's integrals against the weights of F0, F90 and the F82-tint coefficient in the tinted Fresnel, sampled by the lobe's half vectors, and the albedo table's three terms.
+constexpr std::string_view LobeKernel{R"(
+inline uint LobeHash(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+// The GGX lobe's value times the cosine, without its Fresnel factor, as the shader evaluates it.
+inline float GgxLobe(float alpha, float NdotL, float NdotV, float NdotH) {
+    const float a2 = alpha * alpha, h2 = NdotH * NdotH, d = a2 / (M_PI_F * (1.0f - h2 + a2 * h2) * (1.0f - h2 + a2 * h2));
+    const auto g1 = [&](float x) { return 2.0f / (1.0f + sqrt(1.0f + a2 * (1.0f / (x * x) - 1.0f))); };
+    return NdotL > 0.0f ? d * g1(NdotV) * g1(NdotL) / (4.0f * NdotV) : 0.0f;
+}
+kernel void LobeIntegrals(uint i [[thread_position_in_grid]], device const float2 *cases [[buffer(0)]], device float *out [[buffer(1)]], texture2d_array<float> lut [[texture(0)]]) {
+    const float roughness = cases[i].x, mu = cases[i].y;
+    const float3 v{sqrt(1.0f - mu * mu), 0.0f, mu};
+    const float2 inverse = ZeltnerInverse(mu, roughness);
+    // The polar steps are dense at grazing angles, where a smooth fuzz lobe peaks.
+    constexpr uint Polar = 2048u, Azimuth = 512u;
+    float white = 0.0f, gray = 0.0f, fuzz = 0.0f, fuzz_cosine = 0.0f;
+    for (uint t = 0u; t < Polar; ++t) {
+        const float x = (float(t) + 0.5f) / float(Polar), c = x * x, s = sqrt(1.0f - c * c);
+        const float dw = 2.0f * x / float(Polar) * 2.0f * M_PI_F / float(Azimuth);
+        for (uint p = 0u; p < Azimuth; ++p) {
+            const float phi = 2.0f * M_PI_F * (float(p) + 0.5f) / float(Azimuth);
+            const float3 l{s * cos(phi), s * sin(phi), c};
+            white += EonValue(float3(1.0f), roughness, c, mu, dot(l, v)).x * dw;
+            gray += EonValue(float3(0.5f), roughness, c, mu, dot(l, v)).x * dw;
+            const float d = ZeltnerDistribution(l, inverse);
+            fuzz += d * dw;
+            fuzz_cosine += d * c * dw;
+        }
+    }
+    constexpr uint Samples = 1u << 18;
+    float gray_sampled = 0.0f, fuzz_sampled = 0.0f, mismatch = 0.0f;
+    for (uint k = 0u; k < Samples; ++k) {
+        const uint h = LobeHash(i * Samples + k);
+        const float2 u{(float(k) + 0.5f) / float(Samples), float(h >> 8) / 16777216.0f};
+        const float radius = sqrt(u.x), phi = 2.0f * M_PI_F * u.y;
+        const float3 l{radius * cos(phi), radius * sin(phi), sqrt(max(0.0f, 1.0f - u.x))};
+        gray_sampled += EonValue(float3(0.5f), roughness, l.z, mu, dot(l, v)).x / (max(l.z, 1e-7f) / M_PI_F);
+        float pdf;
+        const float3 w = ZeltnerSample(u, inverse, pdf);
+        fuzz_sampled += w.z;
+        const float d = ZeltnerDistribution(w, inverse);
+        if (d > 1e-4f) mismatch = max(mismatch, abs(pdf - d) / d);
+    }
+    const float3 f0(0.5f, 0.2f, 0.9f), tint(0.3f, 1.0f, 0.6f);
+    const float3 tinted = F82Fresnel(f0, float3(1), F82Coefficient(f0, float3(1), tint), 1.0f / 7.0f), schlick = F82Fresnel(f0, float3(1), float3(0), 1.0f / 7.0f) * tint;
+    // The half vector of each sample has the GGX distribution times its cosine, and reflects the view direction.
+    const float alpha = max(roughness * roughness, 1e-3f);
+    float3 terms(0.0f);
+    for (uint k = 0u; k < Samples; ++k) {
+        const uint h = LobeHash(i * Samples + k + 0x9e3779b9u);
+        const float2 u{(float(k) + 0.5f) / float(Samples), float(h >> 8) / 16777216.0f};
+        const float t2 = alpha * alpha * u.x / (1.0f - u.x), c = 1.0f / sqrt(1.0f + t2), s = sqrt(max(0.0f, 1.0f - c * c)), phi = 2.0f * M_PI_F * u.y;
+        const float3 m{s * cos(phi), s * sin(phi), c};
+        const float VdotH = dot(v, m);
+        if (VdotH <= 0.0f) continue;
+        const float3 l = 2.0f * VdotH * m - v;
+        if (l.z <= 0.0f) continue;
+        const float d = alpha * alpha / (M_PI_F * (1.0f - c * c + alpha * alpha * c * c) * (1.0f - c * c + alpha * alpha * c * c));
+        const float weight = GgxLobe(alpha, l.z, mu, c) * 4.0f * VdotH / (d * c);
+        const float x = 1.0f - VdotH, x5 = x * x * x * x * x;
+        terms += weight * float3(1.0f - x5, x5, VdotH * x5 * x);
+    }
+    terms /= float(Samples);
+    constexpr sampler linear(coord::normalized, address::clamp_to_edge, filter::linear);
+    const float3 table = lut.sample(linear, float2(roughness, sqrt(saturate(1.0f - mu))) * (63.0f / 64.0f) + (0.5f / 64.0f), 1u, level(0)).xyz;
+    device float *o = out + i * 16u;
+    o[0] = white; o[1] = EonAlbedo(float3(1.0f), roughness, mu).x; o[2] = gray; o[3] = EonAlbedo(float3(0.5f), roughness, mu).x;
+    o[4] = fuzz; o[5] = fuzz_cosine; o[6] = gray_sampled / float(Samples); o[7] = fuzz_sampled / float(Samples);
+    o[8] = mismatch; o[9] = max3(abs(tinted.x - schlick.x), abs(tinted.y - schlick.y), abs(tinted.z - schlick.z)) / max3(schlick.x, schlick.y, schlick.z);
+    o[10] = terms.x; o[11] = terms.y; o[12] = terms.z; o[13] = table.x; o[14] = table.y; o[15] = table.z;
+}
+)"};
+
+// Each OpenPBR lobe conserves energy over roughness and view angle: the white EON lobe integrates to one, the EON lobe's integral is its closed-form albedo, and the fuzz distribution integrates to one.
+// Each lobe's sampling converges to its integral, the fuzz sample's probability is its distribution, and the F82-tint Fresnel is the tinted Schlick Fresnel at its tint angle.
+// The tinted GGX lobe's reflected energy is the albedo table's F0, F90 and F82-tint terms, and a white base of any tint reflects at most all the light.
+void OpenPbrLobes(GraphFixture &f) {
+    boost::ut::test("openpbr lobe furnace and sampling") = [&f] {
+        const auto &ctx = f.R.Resources.get<const mtl::Context>();
+        std::vector<std::array<float, 2>> cases;
+        for (const float roughness : {0.f, .1f, .3f, .5f, .7f, 1.f}) {
+            for (const float mu : {.05f, .2f, .4f, .6f, .8f, 1.f}) cases.push_back({roughness, mu});
+        }
+        const mtl::AutoreleaseScope pool;
+        const auto text = msl::Load(std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "src/shaders", "OpenPbrLobes.h").Text + std::string{LobeKernel};
+        NS::Error *error = nullptr;
+        const auto options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
+        options->setMathMode(MTL::MathModeSafe);
+        const auto library = NS::TransferPtr(ctx.Device->newLibrary(mtl::Str(text).get(), options.get(), &error));
+        expect(library.get() != nullptr);
+        if (!library) return;
+        const auto function = NS::TransferPtr(MTL4::LibraryFunctionDescriptor::alloc()->init());
+        function->setName(mtl::Str("LobeIntegrals").get());
+        function->setLibrary(library.get());
+        const auto descriptor = NS::TransferPtr(MTL4::ComputePipelineDescriptor::alloc()->init());
+        descriptor->setComputeFunctionDescriptor(function.get());
+        const auto pipeline = NS::TransferPtr(f.R.Resources.get<const mtl::LibraryCache>().PipelineCompiler()->newComputePipelineState(descriptor.get(), nullptr, &error));
+        expect(pipeline.get() != nullptr);
+        if (!pipeline) return;
+        const mtl::ResidentBuffer inputs{ctx, cases.size() * sizeof(cases[0])}, outputs{ctx, cases.size() * 16u * sizeof(float)};
+        std::memcpy(inputs.Contents().data(), cases.data(), cases.size() * sizeof(cases[0]));
+        auto command = ctx.Begin();
+        {
+            mtl::PassChain passes{command};
+            const auto encoder = passes.BeginCompute("Lobes");
+            encoder->setComputePipelineState(pipeline.get());
+            command.SetAddress(inputs.Address(), 0u);
+            command.SetAddress(outputs.Address(), 1u);
+            command.SetTexture(*f.R.Resources.get<const GpuBuffers>().EeveeLut, 0u);
+            encoder->dispatchThreads(MTL::Size{cases.size(), 1u, 1u}, MTL::Size{std::min<size_t>(cases.size(), 32u), 1u, 1u});
+        }
+        expect(ctx.Run(std::move(command)).Error.empty());
+        const auto *out = reinterpret_cast<const float *>(outputs.Contents().data());
+        for (size_t i = 0; i < cases.size(); ++i) {
+            const auto *o = out + i * 16u;
+            const auto at = std::format("roughness {} cosine {}", cases[i][0], cases[i][1]);
+            expect(std::abs(o[0] - 1.f) < 5e-3f && std::abs(o[1] - 1.f) < 1e-5f) << at;
+            expect(std::abs(o[2] - o[3]) < 5e-3f) << at;
+            expect(std::abs(o[4] - 1.f) < 1e-2f) << at;
+            expect(std::abs(o[6] - o[3]) < 1e-2f) << at;
+            expect(std::abs(o[7] - o[5]) < 1e-2f) << at;
+            expect(o[8] < 1e-3f) << at;
+            expect(o[9] < 1e-5f) << at;
+            // The table stores half floats, which round its terms by up to two thousandths.
+            expect(std::abs(o[10] - o[13]) < 1e-2f && std::abs(o[11] - o[14]) < 1e-2f && std::abs(o[12] - o[15]) < 1.5e-3f) << at;
+            // A white base's F82-tint coefficient is (1 - tint) * 7 / (6/7)^6, which the tint of one makes zero.
+            constexpr float F = 6.f / 7.f, F6 = F * F * F * F * F * F;
+            for (const float tint : {0.f, .5f, 1.f}) {
+                const float b = (1.f - tint) * 7.f / F6;
+                expect(o[10] + o[11] - b * o[12] <= 1.f + 1e-3f && o[13] + o[14] - b * o[15] <= 1.f + 2e-3f) << at << tint;
+            }
+        }
+    };
+}
+
 void TestMaterialGraphs() {
     if (!Render) return;
     GraphFixture f, g, h;
@@ -736,4 +967,6 @@ void TestMaterialGraphs() {
     MaterialPreviews(f);
     ValuePreviews(f);
     ExportRoundTrips(f, g, h);
+    MaterialXDocuments(f, h);
+    OpenPbrLobes(f);
 }

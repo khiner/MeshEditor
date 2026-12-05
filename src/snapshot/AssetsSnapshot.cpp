@@ -2,10 +2,11 @@
 #include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "snapshot/SnapshotRegistration.h"
+#include "usd/Kept.h"
 
 namespace snapshot::detail {
 
 void RegisterAssets(Tables &tables) {
-    Classify(tables, TypeList<Material, MaterialPreview, MaterialVariants, MaterialVariantMappings, Image, GltfNode, SourceIndex, MeshSourceLayout, gltf::SourceAssets, gltf::MaterialSourceMeta, gltf::ImageSourceMeta>{}, TypeList<>{}, TypeList<>{});
+    Classify(tables, TypeList<Material, MaterialPreview, MaterialUvSets, MaterialSource, MaterialVariants, MaterialVariantMappings, Image, GltfNode, SourceIndex, MeshSourceLayout, gltf::SourceAssets, gltf::MaterialSourceMeta, gltf::ImageSourceMeta, usd::KeptPrims, usd::PrimPath>{}, TypeList<>{}, TypeList<>{});
 }
 } // namespace snapshot::detail

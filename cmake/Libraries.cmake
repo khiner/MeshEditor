@@ -44,6 +44,16 @@ mesheditor_library(mesheditor_support src/File.cpp src/Paths.cpp src/Compress.cp
 target_include_directories(mesheditor_support SYSTEM PRIVATE lib/basis_universal/zstd)
 target_link_libraries(mesheditor_support PRIVATE basisu_transcoder)
 
+# Stage.swift is the one Swift source, reached from C++ through the C functions of StageApi.h.
+# Executables load its dylib, with USDKit and the Swift runtime, at the first call into it.
+add_library(MeshEditorUsdSwift SHARED src/usd/Stage.swift)
+target_compile_options(MeshEditorUsdSwift PRIVATE -O -parse-as-library -disable-bridging-pch -import-objc-header "${CMAKE_SOURCE_DIR}/src/usd/StageApi.h")
+set_target_properties(MeshEditorUsdSwift PROPERTIES Swift_LANGUAGE_VERSION 5)
+mesheditor_library(MeshEditorUsd src/usd/Layer.cpp src/usd/LayerUsda.cpp src/usd/LayerUsdc.cpp src/usd/LayerUsdz.cpp src/usd/Stage.cpp src/usd/Package.cpp src/usd/Geom.cpp src/usd/Scene.cpp src/usd/Animation.cpp src/usd/Skel.cpp src/usd/Kept.cpp src/usd/Physics.cpp src/usd/Audio.cpp src/usd/Variants.cpp)
+add_dependencies(MeshEditorUsd MeshEditorUsdSwift)
+target_link_libraries(MeshEditorUsd PRIVATE mesheditor_support compression MeshEditorMaterialX)
+target_link_options(MeshEditorUsd INTERFACE "LINKER:-delay_library,$<TARGET_FILE:MeshEditorUsdSwift>" "LINKER:-rpath,$<TARGET_FILE_DIR:MeshEditorUsdSwift>")
+
 mesheditor_library(MeshEditorMaterialX
     src/materialx/Flatten.cpp
     src/materialx/Library.cpp
@@ -54,7 +64,7 @@ target_link_libraries(MeshEditorMaterialX PRIVATE mesheditor_support)
 
 mesheditor_library(mesheditor_image_codecs src/image/ImageDecode.cpp src/image/ImageEncode.cpp)
 target_include_directories(mesheditor_image_codecs SYSTEM PRIVATE lib/lunasvg/plutovg/source)
-target_link_libraries(mesheditor_image_codecs PRIVATE mesheditor_support webp AppleEXR "-framework Accelerate" "-framework CoreGraphics" "-framework ImageIO")
+target_link_libraries(mesheditor_image_codecs PRIVATE mesheditor_support webp basisu_transcoder AppleEXR "-framework Accelerate" "-framework CoreGraphics" "-framework ImageIO")
 
 add_library(mesheditor_imgui STATIC
     lib/imgui/imgui.cpp lib/imgui/imgui_draw.cpp lib/imgui/imgui_tables.cpp
@@ -145,7 +155,6 @@ mesheditor_library(MeshEditorMesh
 mesheditor_library(MeshEditorOps src/ops/Compile.cpp src/ops/Evaluate.cpp src/ops/TextureGraph.cpp)
 
 mesheditor_library(MeshEditorScene
-    src/TransformMath.cpp
     src/animation/Clips.cpp
     src/armature/Armature.cpp
     src/scene/Defaults.cpp
@@ -235,6 +244,11 @@ mesheditor_library(MeshEditorEditor
     src/action/Core.cpp
     src/action/Errors.cpp
     src/action/Io.cpp
+    src/usd/SceneExport.cpp
+    src/usd/SceneImport.cpp
+    src/usd/AnimationImport.cpp
+    src/usd/PhysicsImport.cpp
+    src/usd/AudioImport.cpp
     src/project/Sessions.cpp
     src/action/Mesh.cpp
     src/action/Nodes.cpp
@@ -255,6 +269,7 @@ mesheditor_library(MeshEditorEditor
     src/graph/Subgraph.cpp
     src/graph/BuiltinSubgraphs.cpp
     src/graph/MaterialGraphs.cpp
+    src/graph/MaterialImport.cpp
     src/graph/ItemGraph.cpp
     src/graph/OpNodes.cpp
     src/graph/SceneReferences.cpp
@@ -326,7 +341,7 @@ target_link_libraries(MeshEditorAudio PUBLIC MeshEditorScene PRIVATE mesheditor_
 target_link_libraries(MeshEditorAssets PUBLIC MeshEditorRender PRIVATE meshoptimizer MeshEditorAudio fastgltf::fastgltf simdjson::simdjson tinyobjloader tinyply mesheditor_image_codecs)
 target_include_directories(MeshEditorAssets SYSTEM PRIVATE lib/tinyobjloader lib/tinyply/source)
 target_include_directories(MeshEditorEditor SYSTEM PUBLIC lib/readerwriterqueue)
-target_link_libraries(MeshEditorEditor PUBLIC MeshEditorProjectStore mesheditor_serialization MeshEditorAssets MeshEditorPhysics MeshEditorAudio MeshEditorOps)
+target_link_libraries(MeshEditorEditor PUBLIC MeshEditorProjectStore mesheditor_serialization MeshEditorAssets MeshEditorPhysics MeshEditorAudio MeshEditorOps MeshEditorUsd)
 target_link_libraries(MeshEditorPlatform PUBLIC MeshEditorMetal PRIVATE "-framework AppKit" "-framework UniformTypeIdentifiers" "-framework GameController")
 target_link_libraries(MeshEditorUi PUBLIC MeshEditorEditor MeshEditorPlatform mesheditor_implot PRIVATE lunasvg)
 target_include_directories(MeshEditorUi SYSTEM PUBLIC lib/imspinner)

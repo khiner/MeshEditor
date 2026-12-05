@@ -1,0 +1,144 @@
+#include "usd/Layer.h"
+#include "usd/LayerFormats.h"
+
+#include <functional>
+
+namespace usd {
+namespace {
+uint64_t KeyOf(uint32_t owner, std::string_view name) { return uint64_t(owner) << 32u ^ std::hash<std::string_view>{}(name); }
+
+std::optional<uint32_t> Find(const Layer &layer, uint32_t owner, std::string_view name, SpecType type) {
+    const auto found = layer.Named.find(KeyOf(owner, name));
+    if (found == layer.Named.end()) return {};
+    for (const auto index : found->second) {
+        if (const auto &spec = layer.Specs[index]; spec.Name == name && spec.Type == type) return index;
+    }
+    return {};
+}
+
+uint32_t Add(Layer &layer, uint32_t owner, std::string_view name, SpecType type) {
+    const auto index = uint32_t(layer.Specs.size());
+    layer.Specs.push_back({.Type = type, .Name = std::string{name}});
+    layer.Named[KeyOf(owner, name)].push_back(index);
+    auto &parent = layer.Specs[owner];
+    switch (type) {
+        case SpecType::Prim: parent.Prims.push_back(index); break;
+        case SpecType::Attribute:
+        case SpecType::Relationship: parent.Properties.push_back(index); break;
+        case SpecType::VariantSet: parent.VariantSets.push_back(index); break;
+        case SpecType::Variant: parent.Variants.push_back(index); break;
+        case SpecType::PseudoRoot: break;
+    }
+    return index;
+}
+
+// The prim spec named below the owner, made with the specifier when missing.
+uint32_t PrimChild(Layer &layer, uint32_t owner, std::string_view name, Specifier specifier) {
+    if (const auto found = Find(layer, owner, name, SpecType::Prim)) return *found;
+    const auto index = Add(layer, owner, name, SpecType::Prim);
+    layer.Specs[index].Specifier = specifier;
+    return index;
+}
+
+// The property spec named below the owner, made with the value type name and variability when missing.
+uint32_t PropertyChild(Layer &layer, uint32_t owner, std::string_view name, SpecType type, std::string_view type_name, bool custom, bool uniform) {
+    if (const auto found = Find(layer, owner, name, type)) return *found;
+    const auto index = Add(layer, owner, name, type);
+    auto &spec = layer.Specs[index];
+    spec.TypeName = type_name;
+    spec.Custom = custom;
+    spec.Uniform = uniform;
+    return index;
+}
+} // namespace
+
+void detail::MergeMetadata(std::map<std::string, Value> &metadata, std::string_view key, const Value &value) {
+    if (value.Type != UsdStorageDictionary) {
+        metadata.insert_or_assign(std::string{key}, value);
+        return;
+    }
+    // Each leaf goes into the dictionary, which a value with no leaves leaves unauthored.
+    for (const auto &[path, entry] : value.Entries) {
+        if (entry.Type == UsdStorageUnsupported) continue;
+        auto &dictionary = metadata[std::string{key}];
+        if (dictionary.Type != UsdStorageDictionary) dictionary = Value{.Type = UsdStorageDictionary};
+        dictionary.Entries.insert_or_assign(path, entry);
+    }
+}
+
+Layer::Layer() { Specs.push_back({.Type = SpecType::PseudoRoot, .Name = {}}); }
+
+std::optional<PrimSpec> PrimAt(Layer &layer, std::string_view path) {
+    uint32_t at = 0;
+    for (size_t begin = 1; begin < path.size();) {
+        const auto end = std::min(path.find('/', begin), path.size());
+        const auto found = Find(layer, at, path.substr(begin, end - begin), SpecType::Prim);
+        if (!found) return {};
+        at = *found;
+        begin = end + 1;
+    }
+    return PrimSpec{&layer, at};
+}
+std::string TypeName(PrimSpec prim) { return prim.Owner->Specs[prim.Index].TypeName; }
+std::vector<std::string> ApiSchemas(PrimSpec prim) { return prim.Owner->Specs[prim.Index].ApiSchemas.value_or(std::vector<std::string>{}); }
+std::optional<AttributeSpec> AttributeOf(PrimSpec prim, std::string_view name) {
+    const auto found = Find(*prim.Owner, prim.Index, name, SpecType::Attribute);
+    return found ? std::optional{AttributeSpec{prim.Owner, *found}} : std::nullopt;
+}
+std::optional<RelationshipSpec> RelationshipOf(PrimSpec prim, std::string_view name) {
+    const auto found = Find(*prim.Owner, prim.Index, name, SpecType::Relationship);
+    return found ? std::optional{RelationshipSpec{prim.Owner, *found}} : std::nullopt;
+}
+std::vector<std::string> Targets(RelationshipSpec relationship) { return relationship.Owner->Specs[relationship.Index].Paths.value_or(std::vector<std::string>{}); }
+
+PrimSpec DefinePrim(Layer &layer, std::string_view path, std::string_view type) {
+    uint32_t at = 0;
+    for (size_t begin = 1; begin < path.size();) {
+        const auto end = std::min(path.find('/', begin), path.size());
+        at = PrimChild(layer, at, path.substr(begin, end - begin), UsdSpecifierDef);
+        if (layer.Specs[at].Specifier == UsdSpecifierOver) layer.Specs[at].Specifier = UsdSpecifierDef;
+        begin = end + 1;
+    }
+    if (!type.empty()) layer.Specs[at].TypeName = type;
+    return {&layer, at};
+}
+void SetSpecifier(PrimSpec prim, Specifier specifier) { prim.Owner->Specs[prim.Index].Specifier = specifier; }
+void SetApiSchemas(PrimSpec prim, std::span<const std::string> schemas) { prim.Owner->Specs[prim.Index].ApiSchemas.emplace(schemas.begin(), schemas.end()); }
+
+AttributeSpec MakeAttribute(PrimSpec prim, std::string_view name, std::string_view type_name, bool custom, bool uniform) {
+    return {prim.Owner, PropertyChild(*prim.Owner, prim.Index, name, SpecType::Attribute, type_name, custom, uniform)};
+}
+RelationshipSpec MakeRelationship(PrimSpec prim, std::string_view name, bool custom) {
+    return {prim.Owner, PropertyChild(*prim.Owner, prim.Index, name, SpecType::Relationship, {}, custom, false)};
+}
+void SetConnections(AttributeSpec attribute, std::span<const std::string> paths) { attribute.Owner->Specs[attribute.Index].Paths.emplace(paths.begin(), paths.end()); }
+void SetTargets(RelationshipSpec relationship, std::span<const std::string> paths) { relationship.Owner->Specs[relationship.Index].Paths.emplace(paths.begin(), paths.end()); }
+
+void AddReference(PrimSpec prim, std::string_view asset, std::string_view prim_path) { prim.Owner->Specs[prim.Index].References.push_back({std::string{asset}, std::string{prim_path}}); }
+PrimSpec AddVariant(PrimSpec prim, std::string_view set, std::string_view variant) {
+    auto &layer = *prim.Owner;
+    const auto found = Find(layer, prim.Index, set, SpecType::VariantSet);
+    const auto owner = found ? *found : Add(layer, prim.Index, set, SpecType::VariantSet);
+    if (const auto variant_index = Find(layer, owner, variant, SpecType::Variant)) return {&layer, *variant_index};
+    return {&layer, Add(layer, owner, variant, SpecType::Variant)};
+}
+PrimSpec OverChild(PrimSpec parent, std::string_view name) { return {parent.Owner, PrimChild(*parent.Owner, parent.Index, name, UsdSpecifierOver)}; }
+void SetVariantSelection(PrimSpec prim, std::string_view set, std::string_view variant) { prim.Owner->Specs[prim.Index].VariantSelections.insert_or_assign(std::string{set}, std::string{variant}); }
+
+void detail::Put(AttributeSpec attribute, Datum datum, Time time) {
+    auto &spec = attribute.Owner->Specs[attribute.Index];
+    // A sample time of negative zero is zero.
+    if (time) spec.Samples.insert_or_assign(*time + 0.0, std::move(datum));
+    else spec.Default.emplace(std::move(datum));
+}
+void SetValue(AttributeSpec attribute, const Value &value, Time time) { detail::Put(attribute, value, time); }
+void Block(AttributeSpec attribute) { detail::Put(attribute, Value{}, {}); }
+
+bool Export(const Layer &layer, const std::filesystem::path &path, std::span<const std::filesystem::path> files) {
+    const auto extension = path.extension();
+    if (extension == ".usdc" || extension == ".usd") return WriteUsdc(layer, path);
+    if (extension == ".usda") return WriteUsda(layer, path);
+    if (extension == ".usdz") return WriteUsdz(layer, path, files);
+    return false;
+}
+} // namespace usd

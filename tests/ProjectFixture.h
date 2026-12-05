@@ -170,11 +170,6 @@ struct Fixture : Engine {
         P->Settle();
         SubmitViewports(R);
         WaitForRender(R);
-        // A frame whose transparent fragments exceeded its fragment lists draws again with lists that hold them.
-        for (const auto &patterns = R.get<const Viewport>(FirstViewport(R)).Targets.Patterns; patterns && patterns->Overflowed;) {
-            SubmitViewports(R);
-            WaitForRender(R);
-        }
         CompleteViewportImages(R);
         const auto &image = R.get<const Viewport>(FirstViewport(R)).Targets.Screen->FinalColorImage;
         return ReadbackImageRgba8(R.Resources.get<const mtl::Context>(), image, 0, 0, image.Extent);
@@ -322,7 +317,7 @@ struct Live {
     }
     explicit Live(Fixture &f)
         : Image(Frame(f)), Document(f.P->History.MaterializeLive()), Workspace(snapshot::SerializeWorkspace(f.R)), Outputs(DrawnShapes(f)) {
-        CheckRecords(f);
+        CheckRecords(f, Render);
     }
     static std::map<state::Entity, uint32_t> DrawnRecords(const Fixture &f) {
         std::map<state::Entity, uint32_t> records;
@@ -337,8 +332,9 @@ struct Live {
     }
     // Every drawn record's polygon tessellation agrees with its elements, and so do its render primitives once a frame has built them.
     // The mesh layouts and the instance slots agree with a recount.
+    // After a frame outside edit mode, each vertex of each armature-deformed instance without morph targets is posed at the weighted sum of its joints' deform matrices applied to its rest position.
     // The records of the meshes in edit mode also keep a selection index that agrees with their elements.
-    static void CheckRecords(Fixture &f) {
+    static void CheckRecords(Fixture &f, bool framed) {
         const auto &meshes = f.Store();
         const auto drawn = DrawnRecords(f) | std::views::values | std::ranges::to<std::set>();
         for (const auto id : drawn) {
@@ -348,7 +344,37 @@ struct Live {
         }
         CheckLayout(f);
         CheckInstances(f);
-        if (f.R.get<const Interaction>(state::Document).Mode != InteractionMode::Edit) return;
+        const bool edit = f.R.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
+        if (framed && !edit) {
+            const auto &buffers = f.R.Resources.get<const GpuBuffers>();
+            const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
+            const auto mesh_records = meshes.Arenas().Render.MeshRecords.Buffer.GetSpan<MeshRecord>();
+            const auto matrices = buffers.ArmatureDeformBuffer.Buffer.GetSpan<mat4>();
+            for (const auto [entity, models] : f.R.view<const ModelsBuffer>().each()) {
+                const auto *record = TryRecordOf(f.R, entity);
+                if (!record || !record->SkinGroups || record->MorphBlocksReady) continue;
+                const Mesh mesh{meshes, record->StoreId};
+                for (const auto &instance : instances.subspan(models.InstanceRange.Offset, models.InstanceCount)) {
+                    const auto root = instance.PositionNamespace != InvalidOffset ? instance.PositionNamespace : mesh_records[instance.Mesh].Display.PositionNamespace;
+                    if (instance.ArmatureDeformOffset == InvalidOffset || root == InvalidOffset) continue;
+                    const auto posed = buffers.PosedPositions.View(root);
+                    for (const auto v : mesh.vertices()) {
+                        const auto position = test::Position(mesh, v);
+                        vec3 expected{0};
+                        for (uint32_t g = 0; g < record->SkinGroups; ++g) {
+                            const auto &deform = meshes.Arenas().Skin.Get(record->Skin, *v, g, record->SkinGroups);
+                            for (uint32_t k = 0; k < 4; ++k) {
+                                const auto &m = matrices[instance.ArmatureDeformOffset + deform.Joints[k]];
+                                expected += deform.Weights[k] * vec3{m[0] * position.x + m[1] * position.y + m[2] * position.z + m[3]};
+                            }
+                        }
+                        const auto actual = posed[meshes.Arenas().Vertices.Address(record->Vertices, ElementHandle{*v}).Value()];
+                        boost::ut::expect(numeric::Length(actual - expected) <= 1e-4f * std::max(1.f, numeric::Length(expected)));
+                    }
+                }
+            }
+        }
+        if (!edit) return;
         for (const auto [e, geometry] : f.R.view<const Selected, const ObjectGeometry>().each()) {
             if (const auto id = DrawnStoreId(f.R, geometry.Entity)) test::ExpectSelectionIndex(meshes, *id);
         }
@@ -361,7 +387,7 @@ struct Live {
         boost::ut::expect(f.P->History.MaterializeLive() == Document);
         if (present) boost::ut::expect(snapshot::SerializeWorkspace(f.R) == Workspace);
         boost::ut::expect(DrawnShapes(f) == Outputs);
-        CheckRecords(f);
+        CheckRecords(f, present && Render);
         f.Audit();
     }
 };

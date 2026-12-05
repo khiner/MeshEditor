@@ -111,6 +111,81 @@ void SetEditMode(state::Registry &r, Element mode) {
     for (const auto mesh_entity : editing) action::nodes::CaptureActiveSelection(r, mesh_entity);
 }
 
+// The instances of a scene partitioned by the links of its lights that exclude them.
+// Each part with an excluding link is a link cell, whose instance mask bit lies above the plain and volume bits.
+// A light skips the surfaces of the cells its light link excludes, and its shadow rays pass the cells its shadow link excludes.
+struct LinkCells {
+    std::vector<uint32_t> Slots; // The cell bit of each instance slot, empty when no link excludes an instance
+    uint32_t EnvironmentShadowCells{};
+    std::vector<std::string> Unlinked; // The links past the cell capacity, which act as if unlinked
+};
+constexpr uint32_t FirstLinkCellBit{2}, LinkCellCapacity{30};
+
+// Adds each light's excluded cells to its record's LightCells and ShadowCells, with the records in the lights' order.
+LinkCells LinkCellsOf(const state::Registry &r, state::Entity scene, std::span<const state::Entity> lights, std::span<LightRecord> records, uint32_t slot_count) {
+    struct Link {
+        const LinkCollection *Collection;
+        uint32_t Light; // Its index in the lights, or their count for the environment's
+        bool Shadow;
+    };
+    std::vector<Link> links;
+    for (uint32_t i = 0; i < lights.size(); ++i) {
+        if (const auto *of = r.try_get<const LightLinks>(lights[i])) {
+            if (of->Light != LinkCollection{}) links.push_back({&of->Light, i, false});
+            if (of->Shadow != LinkCollection{}) links.push_back({&of->Shadow, i, true});
+        }
+    }
+    if (const auto *of = r.try_get<const LightLinks>(scene); of && of->Shadow != LinkCollection{}) links.push_back({&of->Shadow, uint32_t(lights.size()), true});
+    LinkCells cells;
+    if (links.empty()) return cells;
+
+    std::vector<state::Entity> objects(slot_count, state::Null);
+    for (const auto [e, render] : r.view<const RenderInstance>().each()) {
+        if (render.BufferIndex < slot_count) objects[render.BufferIndex] = e;
+    }
+    // The links that exclude each slot's instance, in link order.
+    std::vector<std::vector<uint32_t>> signatures(slot_count);
+    for (uint32_t l = 0; l < links.size(); ++l) {
+        const auto &collection = *links[l].Collection;
+        auto next = signatures;
+        for (uint32_t slot = 0; slot < slot_count; ++slot) {
+            bool included = collection.IncludeRoot;
+            for (auto e = objects[slot]; e != state::Null; e = ParentOrNull(r, e)) {
+                if (const auto rule = collection.Rules.find(e); rule != collection.Rules.end()) {
+                    included = rule->second;
+                    break;
+                }
+            }
+            if (objects[slot] != state::Null && !included) next[slot].push_back(l);
+        }
+        std::set<std::vector<uint32_t>> distinct;
+        for (const auto &signature : next) {
+            if (!signature.empty()) distinct.insert(signature);
+        }
+        if (distinct.size() > LinkCellCapacity) {
+            const auto &link = links[l];
+            const auto owner = link.Light == lights.size() ? std::format("the image light of scene '{}'", GetName(r, scene)) : std::format("light '{}'", GetName(r, lights[link.Light]));
+            cells.Unlinked.push_back(std::format("the {} link of {}", link.Shadow ? "shadow" : "light", owner));
+            continue;
+        }
+        signatures = std::move(next);
+    }
+    std::map<std::vector<uint32_t>, uint32_t> bits;
+    cells.Slots.assign(slot_count, 0u);
+    for (uint32_t slot = 0; slot < slot_count; ++slot) {
+        if (!signatures[slot].empty()) cells.Slots[slot] = bits.try_emplace(signatures[slot], 1u << (FirstLinkCellBit + uint32_t(bits.size()))).first->second;
+    }
+    if (bits.empty()) cells.Slots.clear();
+    for (const auto &[signature, bit] : bits) {
+        for (const auto l : signature) {
+            const auto &link = links[l];
+            if (link.Light == lights.size()) cells.EnvironmentShadowCells |= bit;
+            else (link.Shadow ? records[link.Light].ShadowCells : records[link.Light].LightCells) |= bit;
+        }
+    }
+    return cells;
+}
+
 } // namespace
 
 void RequestRender(state::Registry &r, bool disoccludes) {
@@ -204,24 +279,40 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         }
     };
     // Pending assignments and the active variant's materials write to the drawn records before the graphs cook, which read the materials each mesh draws.
-    for (const auto mesh_entity : mesh_changes.Material) {
-        const auto *assignment = r.valid(mesh_entity) && r.all_of<EvaluatedMesh>(mesh_entity) ? r.try_get<const MeshMaterialAssignment>(mesh_entity) : nullptr;
-        if (!assignment) continue;
-        const auto stored = meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(*DrawnStoreId(r, mesh_entity)).PrimitiveMaterials);
-        const auto material = MaterialIndexOf(r, assignment->Material);
-        if (assignment->PrimitiveIndex < stored.size() && stored[assignment->PrimitiveIndex] != material) meshes.EditPrimitiveMaterials(*DrawnStoreId(r, mesh_entity))[assignment->PrimitiveIndex] = material;
-    }
-    if (!render_changes.ActiveMaterialVariant.empty()) {
+    // A mesh the graphs first cook in this pass takes its assignment and its variant's materials once it has a drawn record.
+    std::vector<state::Entity> uncooked_assignments;
+    const auto assign_materials = [&](auto &&mesh_entities) {
+        for (const auto mesh_entity : mesh_entities) {
+            const auto *assignment = r.valid(mesh_entity) ? r.try_get<const MeshMaterialAssignment>(mesh_entity) : nullptr;
+            if (!assignment) continue;
+            if (!r.all_of<EvaluatedMesh>(mesh_entity)) {
+                uncooked_assignments.push_back(mesh_entity);
+                continue;
+            }
+            const auto stored = meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(*DrawnStoreId(r, mesh_entity)).PrimitiveMaterials);
+            const auto material = MaterialIndexOf(r, assignment->Material);
+            if (assignment->PrimitiveIndex < stored.size() && stored[assignment->PrimitiveIndex] != material) meshes.EditPrimitiveMaterials(*DrawnStoreId(r, mesh_entity))[assignment->PrimitiveIndex] = material;
+        }
+    };
+    assign_materials(mesh_changes.Material);
+    std::vector<state::Entity> uncooked_variants;
+    const auto select_variants = [&](auto &&mesh_entities) {
         const auto *mv = r.try_get<const MaterialVariants>(state::Document);
         const auto active = mv ? mv->Active : std::nullopt;
-        for (const auto [e, mappings] : r.view<const MaterialVariantMappings>().each()) {
-            const auto primitive_materials = meshes.EditPrimitiveMaterials(*DrawnStoreId(r, e));
+        for (const auto mesh_entity : mesh_entities) {
+            if (!r.all_of<EvaluatedMesh>(mesh_entity)) {
+                uncooked_variants.push_back(mesh_entity);
+                continue;
+            }
+            const auto &mappings = r.get<const MaterialVariantMappings>(mesh_entity);
+            const auto primitive_materials = meshes.EditPrimitiveMaterials(*DrawnStoreId(r, mesh_entity));
             for (size_t i = 0; i < std::min(mappings.DefaultMaterials.size(), primitive_materials.size()); ++i) {
                 const auto &mapping = mappings.Mappings[i];
                 primitive_materials[i] = MaterialIndexOf(r, active && *active < mapping.size() && mapping[*active] ? *mapping[*active] : mappings.DefaultMaterials[i]);
             }
         }
-    }
+    };
+    if (!render_changes.ActiveMaterialVariant.empty()) select_variants(r.view<const MaterialVariantMappings>());
     // The material graphs settle before the graphs cook, which read the attributes each material samples, and again after, for the attribute tables of the cooked records.
     const auto settle_geometry_graphs = [&] {
         graph::SettleMaterialGraphs(r);
@@ -232,6 +323,8 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         ProcessObjectRemovals(r);
     };
     settle_geometry_graphs();
+    assign_materials(std::exchange(uncooked_assignments, {}));
+    select_variants(std::exchange(uncooked_variants, {}));
     if (pass == EventPass::Restore) r.Resources.get<FrameState>().Scene = ActingScene(r);
     // The active viewport takes an action's view setup before the records derive from its display.
     if (const auto viewport = FindActiveViewport(r); viewport != state::Null) TakePendingViewSetup(r, viewport);
@@ -513,11 +606,15 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             return a.Type == b.Type && a.Size == b.Size && a.Range == b.Range && a.InnerConeCos == b.InnerConeCos && a.OuterConeCos == b.OuterConeCos;
         };
         std::vector<LightRecord> records;
+        std::vector<state::Entity> drawn;
+        const auto slot_count = buffers.Instances.TransformBuffer.Count<Transform>();
         for (const auto scene : r.view<const SceneBuffers>()) {
             records.clear();
+            drawn.clear();
             for (const auto entity : light_entities) {
                 const auto slot = r.get<const RenderInstance>(entity).BufferIndex;
                 if (slot == UINT32_MAX || HiddenIn(r, entity, scene)) continue;
+                drawn.push_back(entity);
                 const auto &light = r.get<const SceneLight>(entity);
                 records.push_back({
                     .TransformSlotOffset = {buffers.Instances.TransformBuffer.Slot, slot},
@@ -530,9 +627,16 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
                     .Size = light.Size,
                 });
             }
-            auto &lights = r.edit<SceneBuffers>(scene).Lights;
-            if (!std::ranges::equal(lights.GetSpan<LightRecord>(), records, same_shape)) scene_state.OverlayJobsDirty = true;
-            std::ranges::copy(records, lights.SetCount<LightRecord>(uint32_t(records.size())).begin());
+            auto cells = LinkCellsOf(r, scene, drawn, records, slot_count);
+            auto &shown = r.edit<SceneBuffers>(scene);
+            if (!std::ranges::equal(shown.Lights.GetSpan<LightRecord>(), records, same_shape)) scene_state.OverlayJobsDirty = true;
+            std::ranges::copy(records, shown.Lights.SetCount<LightRecord>(uint32_t(records.size())).begin());
+            std::ranges::copy(cells.Slots, shown.Links.SetCount<uint32_t>(uint32_t(cells.Slots.size())).begin());
+            shown.EnvironmentShadowCells = cells.EnvironmentShadowCells;
+            if (cells.Unlinked != shown.UnlinkedCollections) {
+                for (const auto &link : cells.Unlinked) action::Warn(r, std::format("{} takes no link cell, since a scene holds at most {} distinct sets of linked objects. It acts as if it linked every object.", link, LinkCellCapacity));
+                shown.UnlinkedCollections = std::move(cells.Unlinked);
+            }
         }
         request();
     }
@@ -1196,7 +1300,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     render.Materials.bind(r);
     render.ActiveMaterialVariant.bind(r).on<MaterialVariants>(On::Create | On::Update);
     render.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy).on<Material>(On::Destroy).on<graph::Op>(On::Create | On::Update | On::Destroy);
-    render.SceneLight.bind(r).on<SceneLight>(On::Create | On::Update).on<RenderInstance>(On::Create).on<Hidden>(On::Destroy);
+    render.SceneLight.bind(r).on<SceneLight>(On::Create | On::Update).on<LightLinks>(On::Create | On::Update | On::Destroy).on<RenderInstance>(On::Create).on<Hidden>(On::Destroy);
     render.MorphWeights.bind(r);
     render.SceneLighting.bind(r).on<ImageLight>(On::Create | On::Update);
     render.CameraLens.bind(r).on<Perspective>(On::Create | On::Update).on<Orthographic>(On::Create | On::Update);

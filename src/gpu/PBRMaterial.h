@@ -5,6 +5,7 @@
 #include "gpu/DiffuseTransmission.h"
 #include "gpu/Iridescence.h"
 #include "gpu/MaterialAlphaMode.h"
+#include "gpu/OpenPbr.h"
 #include "gpu/Sheen.h"
 #include "gpu/Specular.h"
 #include "gpu/Transmission.h"
@@ -18,7 +19,7 @@ struct PBRMaterial {
     float RoughnessFactor DEFAULT(1);
     TextureChannel MetallicTexture DEFAULT(.Channel = ColorChannel::Blue);
     TextureChannel RoughnessTexture DEFAULT(.Channel = ColorChannel::Green);
-    float NormalScale DEFAULT(1);
+    vec2 NormalScale DEFAULT(1);
     TextureInfo NormalTexture DEFAULT();
     float OcclusionStrength DEFAULT(1);
     TextureChannel OcclusionTexture DEFAULT();
@@ -39,6 +40,8 @@ struct PBRMaterial {
     Clearcoat Clearcoat DEFAULT();
     Anisotropy Anisotropy DEFAULT();
     Iridescence Iridescence DEFAULT();
+    SurfaceModel Model DEFAULT(SurfaceModel::Gltf);
+    OpenPbr OpenPbr DEFAULT();
 };
 #ifndef __METAL_VERSION__
 template<> inline constexpr field::SpecTable<PBRMaterial> Specs<PBRMaterial>{
@@ -49,7 +52,7 @@ template<> inline constexpr field::SpecTable<PBRMaterial> Specs<PBRMaterial>{
     {&PBRMaterial::RoughnessFactor, {.Min = 0, .Max = 1, .Label = "Roughness", .Help = "Roughness, multiplied by the roughness texture"}},
     {&PBRMaterial::MetallicTexture, {.Help = "Metalness"}},
     {&PBRMaterial::RoughnessTexture, {.Help = "Roughness"}},
-    {&PBRMaterial::NormalScale, {.Min = -2, .Max = 2, .Help = "Multiplier on the sampled normal's X and Y"}},
+    {&PBRMaterial::NormalScale, {.Min = -2, .Max = 2, .Help = "Multipliers on the sampled normal's X and Y"}},
     {&PBRMaterial::NormalTexture, {.Help = "Tangent-space normal map"}},
     {&PBRMaterial::OcclusionStrength, {.Min = 0, .Max = 1, .Help = "Ambient occlusion amount"}},
     {&PBRMaterial::OcclusionTexture, {.Help = "Ambient occlusion"}},
@@ -70,5 +73,7 @@ template<> inline constexpr field::SpecTable<PBRMaterial> Specs<PBRMaterial>{
     {&PBRMaterial::Clearcoat, {.Help = "Clear reflective layer over the base material (KHR_materials_clearcoat)"}},
     {&PBRMaterial::Anisotropy, {.Help = "Directional stretching of specular highlights, as in brushed metal (KHR_materials_anisotropy)"}},
     {&PBRMaterial::Iridescence, {.Help = "Thin-film interference that shifts color with view angle (KHR_materials_iridescence)"}},
+    {&PBRMaterial::Model, {.Help = "The model whose inputs the fields hold: glTF's, or open_pbr_surface's with its own units in the shared fields"}},
+    {&PBRMaterial::OpenPbr, {.Help = "The open_pbr_surface inputs glTF has no field for, which the OpenPbr model reads"}},
 };
 #endif

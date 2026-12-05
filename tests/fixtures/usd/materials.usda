@@ -1,0 +1,644 @@
+#usda 1.0
+(
+    defaultPrim = "Materials"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Scope "Materials"
+{
+    rel mesheditor:materials = [</Materials/PackedOrm>, </Materials/SplitOrm>, </Materials/PackedOpacity>, </Materials/SplitOpacity>, </Materials/ValueLinAp1>, </Materials/TaggedLinAp1>, </Materials/ValueSrgbP3>, </Materials/TaggedSrgbP3>, </Materials/ReadsA>, </Materials/ReadsB>, </Materials/Presence>, </Materials/Masked>, </Materials/Standard>, </Materials/OpenPbr>, </Materials/PlainColor>, </Materials/TurnedColor>]
+
+    def Material "PackedOrm"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:surface.connect = </Materials/PackedOrm/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            float inputs:clearcoat.connect = </Materials/PackedOrm/Orm.outputs:r>
+            float inputs:clearcoatRoughness.connect = </Materials/PackedOrm/Orm.outputs:g>
+            float inputs:metallic.connect = </Materials/PackedOrm/Orm.outputs:b>
+            float inputs:occlusion.connect = </Materials/PackedOrm/Orm.outputs:r>
+            float inputs:roughness.connect = </Materials/PackedOrm/Orm.outputs:g>
+            token outputs:surface
+        }
+
+        def Shader "Orm"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/orm.png@
+            token inputs:sourceColorSpace = "raw"
+            float2 inputs:st.connect = </Materials/PackedOrm/Turn.outputs:result>
+            token inputs:wrapS = "repeat"
+            token inputs:wrapT = "repeat"
+            float outputs:b
+            float outputs:g
+            float outputs:r
+        }
+
+        def Shader "Turn"
+        {
+            uniform token info:id = "UsdTransform2d"
+            float2 inputs:in.connect = </Materials/PackedOrm/Coordinates.outputs:result>
+            float inputs:rotation = 30
+            float2 inputs:scale = (2, 1.5)
+            float2 inputs:translation = (0.25, 0.1)
+            float2 outputs:result
+        }
+
+        def Shader "Coordinates"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "st"
+            float2 outputs:result
+        }
+    }
+
+    def Material "SplitOrm"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:surface.connect = </Materials/SplitOrm/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            float inputs:clearcoat.connect = </Materials/SplitOrm/Orm.outputs:b>
+            float inputs:clearcoatRoughness.connect = </Materials/SplitOrm/Orm.outputs:r>
+            float inputs:metallic.connect = </Materials/SplitOrm/Orm.outputs:g>
+            float inputs:occlusion.connect = </Materials/SplitOrm/Orm.outputs:b>
+            float inputs:roughness.connect = </Materials/SplitOrm/Orm.outputs:r>
+            token outputs:surface
+        }
+
+        def Shader "Orm"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/orm_rotated.png@
+            token inputs:sourceColorSpace = "raw"
+            float2 inputs:st.connect = </Materials/SplitOrm/Turn.outputs:result>
+            token inputs:wrapS = "repeat"
+            token inputs:wrapT = "repeat"
+            float outputs:b
+            float outputs:g
+            float outputs:r
+        }
+
+        def Shader "Turn"
+        {
+            uniform token info:id = "UsdTransform2d"
+            float2 inputs:in.connect = </Materials/SplitOrm/Coordinates.outputs:result>
+            float inputs:rotation = 30
+            float2 inputs:scale = (2, 1.5)
+            float2 inputs:translation = (0.25, 0.1)
+            float2 outputs:result
+        }
+
+        def Shader "Coordinates"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "st"
+            float2 outputs:result
+        }
+    }
+
+    def Material "PackedOpacity"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:surface.connect = </Materials/PackedOpacity/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor.connect = </Materials/PackedOpacity/Color.outputs:rgb>
+            float inputs:opacity.connect = </Materials/PackedOpacity/Color.outputs:a>
+            uniform token inputs:opacityMode = "presence"
+            token outputs:surface
+        }
+
+        def Shader "Color"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/color_alpha.png@
+            float2 inputs:st.connect = </Materials/PackedOpacity/Coordinates.outputs:result>
+            float outputs:a
+            float3 outputs:rgb
+        }
+
+        def Shader "Coordinates"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "st"
+            float2 outputs:result
+        }
+    }
+
+    def Material "SplitOpacity"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:surface.connect = </Materials/SplitOpacity/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor.connect = </Materials/SplitOpacity/Color.outputs:rgb>
+            float inputs:opacity.connect = </Materials/SplitOpacity/Opacity.outputs:r>
+            uniform token inputs:opacityMode = "presence"
+            token outputs:surface
+        }
+
+        def Shader "Color"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/color_alpha.png@
+            float2 inputs:st.connect = </Materials/SplitOpacity/Coordinates.outputs:result>
+            float3 outputs:rgb
+        }
+
+        def Shader "Opacity"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/orm.png@
+            token inputs:sourceColorSpace = "raw"
+            float2 inputs:st.connect = </Materials/SplitOpacity/Coordinates.outputs:result>
+            float outputs:r
+        }
+
+        def Shader "Coordinates"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "st"
+            float2 outputs:result
+        }
+    }
+
+    def Material "ValueLinAp1"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:surface.connect = </Materials/ValueLinAp1/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.58823529, 0.43137255, 0.2745098) (
+                colorSpace = "lin_ap1_scene"
+            )
+            token outputs:surface
+        }
+    }
+
+    def Material "TaggedLinAp1" (
+        prepend apiSchemas = ["ColorSpaceAPI"]
+    )
+    {
+        uniform token colorSpace:name = "lin_ap1_scene"
+        token mesheditor:unboundSides = "double"
+        token outputs:surface.connect = </Materials/TaggedLinAp1/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor.connect = </Materials/TaggedLinAp1/Texture.outputs:rgb>
+            token outputs:surface
+        }
+
+        def Shader "Texture"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/pixel.png@
+            float3 outputs:rgb
+        }
+    }
+
+    def Material "ValueSrgbP3"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:surface.connect = </Materials/ValueSrgbP3/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.58823529, 0.43137255, 0.2745098) (
+                colorSpace = "srgb_p3d65_scene"
+            )
+            token outputs:surface
+        }
+    }
+
+    def Material "TaggedSrgbP3" (
+        prepend apiSchemas = ["ColorSpaceAPI"]
+    )
+    {
+        uniform token colorSpace:name = "srgb_p3d65_scene"
+        token mesheditor:unboundSides = "double"
+        token outputs:surface.connect = </Materials/TaggedSrgbP3/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor.connect = </Materials/TaggedSrgbP3/Texture.outputs:rgb>
+            token outputs:surface
+        }
+
+        def Shader "Texture"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/pixel.png@
+            float3 outputs:rgb
+        }
+    }
+
+    def Material "ReadsA"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:surface.connect = </Materials/ReadsA/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            float inputs:clearcoat.connect = </Materials/ReadsA/Metadata.outputs:r>
+            float inputs:clearcoatRoughness.connect = </Materials/ReadsA/Scaled.outputs:g>
+            color3f inputs:diffuseColor.connect = </Materials/ReadsA/Repeat.outputs:rgb>
+            color3f inputs:emissiveColor.connect = </Materials/ReadsA/Mirror.outputs:rgb>
+            float inputs:metallic.connect = </Materials/ReadsA/Black.outputs:g>
+            float inputs:occlusion.connect = </Materials/ReadsA/Fallback.outputs:b>
+            float inputs:roughness.connect = </Materials/ReadsA/Clamp.outputs:r>
+            token outputs:surface
+        }
+
+        def Shader "Repeat"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/color_alpha.png@
+            token inputs:sourceColorSpace = "sRGB"
+            float2 inputs:st.connect = </Materials/ReadsA/Turn.outputs:result>
+            token inputs:wrapS = "repeat"
+            token inputs:wrapT = "repeat"
+            float3 outputs:rgb
+        }
+
+        def Shader "Mirror"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/color_alpha.png@
+            float2 inputs:st.connect = </Materials/ReadsA/Turn.outputs:result>
+            token inputs:wrapS = "mirror"
+            token inputs:wrapT = "mirror"
+            float3 outputs:rgb
+        }
+
+        def Shader "Clamp"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/orm.png@
+            float2 inputs:st.connect = </Materials/ReadsA/Turn.outputs:result>
+            token inputs:wrapS = "clamp"
+            token inputs:wrapT = "clamp"
+            float outputs:r
+        }
+
+        def Shader "Black"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/orm.png@
+            float2 inputs:st.connect = </Materials/ReadsA/Turn.outputs:result>
+            token inputs:wrapS = "black"
+            token inputs:wrapT = "black"
+            float outputs:g
+        }
+
+        def Shader "Fallback"
+        {
+            uniform token info:id = "UsdUVTexture"
+            float4 inputs:fallback = (1, 0, 0, 1)
+            asset inputs:file = @./materials/orm.png@
+            float2 inputs:st.connect = </Materials/ReadsA/Turn.outputs:result>
+            token inputs:wrapS = "black"
+            token inputs:wrapT = "black"
+            float outputs:b
+        }
+
+        def Shader "Metadata"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/orm.png@
+            float2 inputs:st.connect = </Materials/ReadsA/Coordinates.outputs:result>
+            float outputs:r
+        }
+
+        def Shader "Scaled"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/orm.png@
+            float4 inputs:scale = (0.5, 0.25, 1, 1)
+            float2 inputs:st.connect = </Materials/ReadsA/Coordinates.outputs:result>
+            float outputs:g
+        }
+
+        def Shader "Turn"
+        {
+            uniform token info:id = "UsdTransform2d"
+            float2 inputs:in.connect = </Materials/ReadsA/Coordinates.outputs:result>
+            float inputs:rotation = 30
+            float2 inputs:scale = (2, 1.5)
+            float2 inputs:translation = (0.25, 0.1)
+            float2 outputs:result
+        }
+
+        def Shader "Coordinates"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "st"
+            float2 outputs:result
+        }
+    }
+
+    def Material "ReadsB"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:surface.connect = </Materials/ReadsB/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            float inputs:clearcoat.connect = </Materials/ReadsB/Udim.outputs:r>
+            float inputs:clearcoatRoughness.connect = </Materials/ReadsB/Named.outputs:g>
+            color3f inputs:diffuseColor.connect = </Materials/ReadsB/Acescg.outputs:rgb>
+            color3f inputs:emissiveColor.connect = </Materials/ReadsB/SrgbScene.outputs:rgb>
+            float inputs:metallic.connect = </Materials/ReadsB/RawRole.outputs:g>
+            float inputs:occlusion.connect = </Materials/ReadsB/Bias.outputs:r>
+            float inputs:roughness.connect = </Materials/ReadsB/Raw.outputs:r>
+            token outputs:surface
+        }
+
+        def Shader "Acescg"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/color_alpha.png@ (
+                colorSpace = "acescg"
+            )
+            float2 inputs:st.connect = </Materials/ReadsB/Coordinates.outputs:result>
+            float3 outputs:rgb
+        }
+
+        def Shader "SrgbScene"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/color_alpha.png@ (
+                colorSpace = "srgb_rec709_scene"
+            )
+            float2 inputs:st.connect = </Materials/ReadsB/Coordinates.outputs:result>
+            float3 outputs:rgb
+        }
+
+        def Shader "Raw"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/orm.png@
+            token inputs:sourceColorSpace = "raw"
+            float2 inputs:st.connect = </Materials/ReadsB/Coordinates.outputs:result>
+            float outputs:r
+        }
+
+        def Shader "RawRole"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/orm.png@ (
+                colorSpace = "Raw"
+            )
+            float2 inputs:st.connect = </Materials/ReadsB/Coordinates.outputs:result>
+            float outputs:g
+        }
+
+        def Shader "Bias"
+        {
+            uniform token info:id = "UsdUVTexture"
+            float4 inputs:bias = (0.1, 0.2, 0.3, 0)
+            asset inputs:file = @./materials/orm.png@
+            float2 inputs:st.connect = </Materials/ReadsB/Coordinates.outputs:result>
+            float outputs:r
+        }
+
+        def Shader "Udim"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./computed_opacity/opacity.<UDIM>.png@
+            float2 inputs:st.connect = </Materials/ReadsB/Coordinates.outputs:result>
+            float outputs:r
+        }
+
+        def Shader "Named"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./materials/orm.png@
+            float2 inputs:st.connect = </Materials/ReadsB/Uv.outputs:result>
+            float outputs:g
+        }
+
+        def Shader "Coordinates"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "st"
+            float2 outputs:result
+        }
+
+        def Shader "Uv"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "uv"
+            float2 outputs:result
+        }
+    }
+
+    def Material "Presence"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:surface.connect = </Materials/Presence/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            float inputs:opacity = 0.5
+            uniform token inputs:opacityMode = "presence"
+            token outputs:surface
+        }
+    }
+
+    def Material "Masked"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:surface.connect = </Materials/Masked/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            float inputs:opacity = 0.5
+            float inputs:opacityThreshold = 0.25
+            token outputs:surface
+        }
+    }
+
+    def Material "Standard"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:mtlx:surface.connect = </Materials/Standard/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            float inputs:coat = 1
+            float3 inputs:coat_normal.connect = </Materials/Standard/Map.outputs:out>
+            float3 inputs:normal.connect = </Materials/Standard/Map.outputs:out>
+            color3f inputs:opacity = (0.5, 0.5, 0.5)
+            float inputs:specular_roughness = 0.3
+            token outputs:surface
+        }
+
+        def Shader "Map"
+        {
+            uniform token info:id = "ND_normalmap_float"
+            float3 inputs:in.connect = </Materials/Standard/Image.outputs:out>
+            float3 outputs:out
+        }
+
+        def Shader "Image"
+        {
+            uniform token info:id = "ND_image_vector3"
+            asset inputs:file = @./materials/orm.png@
+            float3 outputs:out
+        }
+    }
+
+    def Material "OpenPbr"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:mtlx:surface.connect = </Materials/OpenPbr/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+            float3 inputs:geometry_normal.connect = </Materials/OpenPbr/Map.outputs:out>
+            float inputs:geometry_opacity = 0.5
+            token outputs:surface
+        }
+
+        def Shader "Map"
+        {
+            uniform token info:id = "ND_normalmap_float"
+            float3 inputs:in.connect = </Materials/OpenPbr/Image.outputs:out>
+            float3 outputs:out
+        }
+
+        def Shader "Image"
+        {
+            uniform token info:id = "ND_image_vector3"
+            asset inputs:file = @./materials/orm.png@
+            float3 outputs:out
+        }
+    }
+
+    def Material "PlainColor"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:mtlx:surface.connect = </Materials/PlainColor/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+            color3f inputs:base_color = (0.2, 0.5, 0.8)
+            token outputs:surface
+        }
+    }
+
+    def Material "TurnedColor"
+    {
+        token mesheditor:unboundSides = "double"
+        token outputs:mtlx:surface.connect = </Materials/TurnedColor/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+            color3f inputs:base_color.connect = </Materials/TurnedColor/Color.outputs:out>
+            token outputs:surface
+        }
+
+        def Shader "Color"
+        {
+            uniform token info:id = "ND_convert_vector3_color3"
+            float3 inputs:in.connect = </Materials/TurnedColor/SwapYZ.outputs:out>
+            color3f outputs:out
+        }
+
+        def Shader "SwapYZ"
+        {
+            uniform token info:id = "ND_transformmatrix_vector3M4"
+            float3 inputs:in.connect = </Materials/TurnedColor/SwapXY.outputs:out>
+            matrix4d inputs:mat = ((1, 0, 0, 0), (0, 0, 1, 0), (0, 1, 0, 0), (0, 0, 0, 1))
+            float3 outputs:out
+        }
+
+        def Shader "SwapXY"
+        {
+            uniform token info:id = "ND_transformmatrix_vector3"
+            float3 inputs:in = (0.8, 0.2, 0.5)
+            matrix3d inputs:mat = ((0, 1, 0), (1, 0, 0), (0, 0, 1))
+            float3 outputs:out
+        }
+    }
+}
+
+class "Asset"
+{
+    def Material "Instanced"
+    {
+        token outputs:surface.connect = </Asset/Instanced/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor.connect = </Asset/Instanced/Texture.outputs:rgb>
+            token outputs:surface
+        }
+
+        def Shader "Texture"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @../usd/computed_opacity/opacity.<UDIM>.png@
+            float3 outputs:rgb
+        }
+    }
+
+    def Mesh "Triangle" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        rel material:binding = </Asset/Instanced>
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (0, 1)] (
+            interpolation = "vertex"
+        )
+        token visibility = "invisible"
+    }
+}
+
+def Xform "First" (
+    inherits = </Asset>
+    instanceable = true
+)
+{
+    double3 xformOp:translate = (0, 0, 0)
+    double3 xformOp:translate.timeSamples = {
+        0: (1, 0, 0),
+    }
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+
+def Xform "Second" (
+    inherits = </Asset>
+    instanceable = true
+)
+{
+}

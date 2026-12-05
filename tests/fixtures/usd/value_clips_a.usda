@@ -1,0 +1,10 @@
+#usda 1.0
+
+over "Clip"
+{
+    double radius.timeSamples = {
+        0: 1,
+        5: 2,
+        10: 3,
+    }
+}

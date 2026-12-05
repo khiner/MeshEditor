@@ -33,14 +33,6 @@ struct Shape {
     double Extent{};
 };
 double TriangleArea(dvec3 a, dvec3 b, dvec3 c) { return Length(Cross(b - a, c - a)) / 2.0; }
-double Extent(std::span<const dvec3> points) {
-    dvec3 lo{1e300, 1e300, 1e300}, hi = -lo;
-    for (const auto p : points) {
-        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
-        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
-    }
-    return points.empty() ? 0.0 : Length(hi - lo);
-}
 
 Shape ShapeOf(const Mesh &mesh) {
     Shape shape;
@@ -51,7 +43,7 @@ Shape ShapeOf(const Mesh &mesh) {
     for (uint32_t i = 0; i < used.size(); ++i) {
         if (used[i]) shape.Points.emplace_back(test::Position(mesh, mesh.VertexAt(i)));
     }
-    shape.Extent = Extent(shape.Points);
+    shape.Extent = test::Extent(shape.Points);
     // The rendered triangles, which are also what the reference receives, so a non-planar face measures the same on both sides.
     for (const auto triangle : mesh.DerivedTriangles()) {
         const auto [a, b, c] = test::TrianglePositions(mesh, triangle);
@@ -74,7 +66,7 @@ Shape ShapeOf(const manifold::Manifold &solid) {
     const auto gl = solid.GetMeshGL64();
     Shape shape;
     for (size_t v = 0; v < gl.NumVert(); ++v) shape.Points.emplace_back(gl.vertProperties[v * gl.numProp], gl.vertProperties[v * gl.numProp + 1], gl.vertProperties[v * gl.numProp + 2]);
-    shape.Extent = Extent(shape.Points);
+    shape.Extent = test::Extent(shape.Points);
     for (size_t t = 0; t < gl.NumTri(); ++t) shape.Area += TriangleArea(shape.Points[gl.triVerts[3 * t]], shape.Points[gl.triVerts[3 * t + 1]], shape.Points[gl.triVerts[3 * t + 2]]);
     shape.Volume = solid.Volume();
     shape.Euler = int64_t(gl.NumVert()) - int64_t(UniqueEdges(gl).size()) + int64_t(gl.NumTri());
@@ -197,7 +189,7 @@ void ExpectSamePolygons(std::span<const std::vector<vec2>> loops, const manifold
     }
     expect(loops.size() == reference.size()) << label << "loops" << loops.size() << "vs" << reference.size();
     if (!subset) expect(actual_points.size() == reference_points.size()) << label << "points" << actual_points.size() << "vs" << reference_points.size();
-    const double tolerance = 2e-4 * std::max(1.0, Extent(reference_points));
+    const double tolerance = 2e-4 * std::max(1.0, test::Extent(reference_points));
     for (const auto p : actual_points) {
         double nearest = 1e300;
         for (const auto q : reference_points) nearest = std::min(nearest, Length(q - p));

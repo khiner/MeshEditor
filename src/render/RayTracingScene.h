@@ -33,7 +33,8 @@ public:
     ~RayTracingScene();
     RayTracingScene(const RayTracingScene &) = delete;
     // Returns the hit instance buffer address for this sample, or zero for an empty scene.
-    uint64_t Build(mtl::PassChain &, const MeshStore &, const GpuBuffers &, const SceneViewUBO &, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states, const state::Registry &, const MainPipeline &);
+    // Each instance's mask is its link cell bit, or the plain bit outside every cell, with the volume bit for a volume.
+    uint64_t Build(mtl::PassChain &, const MeshStore &, const GpuBuffers &, const SceneViewUBO &, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states, std::span<const uint32_t> link_cells, const state::Registry &, const MainPipeline &);
     void Bind(mtl::Command &, uint64_t hit_instances) const;
     void InvalidatePositions(bool canonical_geometry = false);
     bool HasDeformationHistory() const;

@@ -291,6 +291,7 @@ enum class MeshPass : uint16_t {
     SimplifyTrim,
     MeshletBoundsRefit,
     TopologyGatherCorners,
+    TopologyGatherCornersNonmanifold,
     TopologyCustomNormals,
     TopologyEdgeAttributes,
     LevelSetCount,

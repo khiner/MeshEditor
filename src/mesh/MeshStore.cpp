@@ -439,10 +439,10 @@ struct MeshStore::HistoryState {
     bool AllDirty{true};
 
     HistoryState(MeshStore &mesh, store::History &history) : Entries(mesh.Records), Free(mesh.FreeIds), Attributes(mesh.NamedAttributes) {
-        Entries.Trie.CollectChanged = true;
+        Entries.CollectChanged = true;
         history.Track(Entries, "mesh.entries", 0);
         history.Track(Free, "mesh.free", 0);
-        Attributes.Trie.CollectChanged = true;
+        Attributes.CollectChanged = true;
         history.Track(Attributes, "mesh.attributes", 0);
     }
 
@@ -1833,8 +1833,7 @@ std::expected<uint32_t, MeshStore::AttributeError> MeshStore::AddAttribute(uint3
     if (!Records.at(id).Alive) throw std::invalid_argument("Retired mesh.");
     if (name.empty() || name.size() >= AttributeName{}.size()) return std::unexpected{AttributeError::InvalidName};
     if (FindAttribute(id, name) != InvalidOffset) return std::unexpected{AttributeError::Duplicate};
-    NamedAttribute entry{.Record = id, .Domain = domain, .Type = type, .Default = fallback};
-    std::ranges::copy(name, entry.Name.begin());
+    NamedAttribute entry{.Record = id, .Domain = domain, .Type = type, .Name = AttributeNameOf(name), .Default = fallback};
     const auto elements = ElementDomainOf(domain);
     const auto blocks = WithDomain(Buffers, elements, [&](const auto &arena) { return arena.HandleBound(DomainSet(Records[id], elements)) / MeshElementBlockSize; });
     WithAttributeValues(Buffers.Named, type, [&](auto &values) {
@@ -1862,8 +1861,7 @@ std::expected<void, MeshStore::AttributeError> MeshStore::RenameAttribute(uint32
     if (name.empty() || name.size() >= AttributeName{}.size()) return std::unexpected{AttributeError::InvalidName};
     if (FindAttribute(NamedAttributes.at(attribute).Record, name) != InvalidOffset) return std::unexpected{AttributeError::Duplicate};
     auto &entry = WriteAttribute(attribute);
-    entry.Name = {};
-    std::ranges::copy(name, entry.Name.begin());
+    entry.Name = AttributeNameOf(name);
     return {};
 }
 

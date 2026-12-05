@@ -8,6 +8,7 @@
 #include "mesh/MeshClone.h"
 #include "mesh/Primitives.h"
 #include "numeric/MatrixMath.h"
+#include "render/ViewportSubmission.h"
 #include <imgui.h>
 
 using Matrix33 = std::array<float, 9>;
@@ -47,6 +48,20 @@ inline std::vector<std::byte> DrawPanels(Fixture &f, PanelContext &panels, bool 
     }
     boost::ut::expect(!drawn.empty());
     return drawn;
+}
+// Settles the project, draws the frames in the first viewport, and gives the viewport, whose ray tracing is active where it is enabled.
+inline const Viewport &Draw(Fixture &f, unsigned frames) {
+    const auto viewport = FirstViewport(f.R);
+    f.P->Settle();
+    for (unsigned i = 0; i < frames; ++i) {
+        f.R.edit<Viewport>(viewport).RenderRequested = true;
+        SubmitViewports(f.R);
+        if (!f.R.Resources.get<const ViewportRenderResources>().RenderPending) throw std::runtime_error("No viewport frame submitted");
+        WaitForRender(f.R);
+    }
+    const auto &view = f.R.get<const Viewport>(viewport);
+    if (f.R.get<const ViewportDisplay>(viewport).RayTracing.Enabled && !RayTracingActive(view)) throw std::runtime_error("Hardware ray tracing inactive: " + view.RayTracingStatus);
+    return view;
 }
 // A write the fixture does on a node once it is added.
 using NodeUpdate = std::function<void(GraphFixture &, state::Entity)>;

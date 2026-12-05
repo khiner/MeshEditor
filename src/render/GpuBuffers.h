@@ -44,6 +44,10 @@ struct SceneBuffers {
     mtl::Buffer States;
     // The scene's lights that draw.
     mtl::Buffer Lights;
+    // The link cell bit of each instance slot, empty when no light of the scene has a link.
+    mtl::Buffer Links;
+    uint32_t EnvironmentShadowCells{}; // The link cells the environment's shadow link excludes
+    std::vector<std::string> UnlinkedCollections; // The links past the cell capacity, which act as if unlinked
     // The PbrFeature bits of the lobes that the materials of the scene's shown instances make live, by their records and their computed inputs.
     // Patterns is among them when a drawn material computes inputs, and TransparentPatterns says whether such a material blends or transmits.
     uint32_t MaterialFeatures{};

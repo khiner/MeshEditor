@@ -73,20 +73,20 @@ void UpdateSurfaceRelief(state::Registry &r, state::Entity node_entity, state::E
         if (!surface || !surface->NormalTexture) return MeshMaterialNormalMap(r, mesh_entity);
         const auto &nt = *surface->NormalTexture;
         if (nt.ImageEntity == state::Null) return {};
-        return NormalMapRef{.ImageEntity = nt.ImageEntity, .TexCoord = nt.TexCoord, .Scale = nt.Scale};
+        return NormalMapRef{.ImageEntity = nt.ImageEntity, .TexCoord = nt.TexCoord, .Scale = vec2{nt.Scale}};
     }();
     if (!normal_map) {
         r.remove<SurfaceRelief>(node_entity);
         return;
     }
-    const auto source_key = HashParams(0xff51afd7ed558ccdull, state::Integral(normal_map->ImageEntity), normal_map->TexCoord, normal_map->Scale);
+    const auto source_key = HashParams(0xff51afd7ed558ccdull, state::Integral(normal_map->ImageEntity), normal_map->TexCoord, normal_map->Scale.x, normal_map->Scale.y);
     const auto *existing = r.try_get<const SurfaceRelief>(node_entity);
     if (!geometry_changed && existing && existing->SourceKey == source_key) return;
 
     // Lengths stay mesh-local, so one track serves every node instancing it, each sizing it by its own world scale.
     const auto mesh = TryGetMesh(r, mesh_entity);
     const float length_per_uv = mesh ? UvLengthScale(r.Resources.get<const MeshStore>(), GetMeshPipelines(r), *mesh, normal_map->TexCoord) : 0.f;
-    const auto key = HashParams(0x2545f4914f6cdd1dull, state::Integral(normal_map->ImageEntity), length_per_uv, normal_map->Scale);
+    const auto key = HashParams(0x2545f4914f6cdd1dull, state::Integral(normal_map->ImageEntity), length_per_uv, normal_map->Scale.x, normal_map->Scale.y);
     if (existing && existing->Key == key) return;
     const auto image = length_per_uv > 0 ? DecodeImageRgba8(r, normal_map->ImageEntity) : std::nullopt;
     if (!image || image->Width == 0 || image->Height == 0) {
@@ -109,7 +109,7 @@ void UpdateSurfaceRelief(state::Registry &r, state::Entity node_entity, state::E
         // A tangent-space normal satisfies n proportional to (-dh/du, -dh/dv, 1).
         const vec3 n = SampleNormal(*image, x, y);
         const float nz = std::max(n.z, 1e-3f);
-        const float slope = -normal_map->Scale * (n.x * travel.x + n.y * travel.y) / nz;
+        const float slope = -(normal_map->Scale.x * n.x * travel.x + normal_map->Scale.y * n.y * travel.y) / nz;
         height = height * leak + slope * step_length;
         heights[i] = height;
         x += dir_x;

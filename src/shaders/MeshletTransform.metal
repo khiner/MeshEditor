@@ -96,6 +96,7 @@ inline void ForwardMesh(
         out.Color = scene.View.InteractionMode == InteractionMode::Object && scene.View.ShowOverlays != 0u ?
             scene.ObjectSelectionColor(scene.InstanceState(work.Draw), float4(0.0f)) : float4(0.0f);
     }
+    out.InstanceSlot = work.Draw.FirstInstance;
     if (MeshletElementHidden(scene,work,pc,thread_index/(triangles_topology ? 3u : 6u))) out.Position=float4(0.f);
     if (SplitPatterns) {
         const bool patterned = triangles_topology && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[out.MaterialIndex].Program.Index != InvalidOffset;

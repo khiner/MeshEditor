@@ -1,0 +1,3 @@
+Warning: Time-sampled points and normals import at the first time the points are sampled, or else at the default time (133 prims)
+VideoRecorder: 1972x1440 @ 24fps -> render/external/usd-assets/intent-vfx/scenes/teapotScene/teapotScene.mp4
+VideoRecorder: wrote 72 frames

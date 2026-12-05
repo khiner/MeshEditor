@@ -1,0 +1,141 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+)
+
+def Xform "World" (
+    prepend apiSchemas = ["PrimvarsAPI"]
+)
+{
+    color3f[] primvars:displayColor = [(0.2, 0.4, 0.6)] (
+        interpolation = "constant"
+    )
+    float primvars:ambient = 0.5 (
+        interpolation = "constant"
+    )
+
+    def Scope "Looks"
+    {
+        def Material "Full"
+        {
+        }
+
+        def Material "Preview"
+        {
+        }
+
+        def Material "AllPurpose"
+        {
+        }
+
+        def Material "SubsetLook"
+        {
+        }
+    }
+
+    def Xform "Group" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/Looks/AllPurpose>
+        token visibility = "inherited"
+
+        def Mesh "Bound" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [3, 3]
+            int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+            rel material:binding:full = </World/Looks/Full>
+            rel material:binding:preview = </World/Looks/Preview>
+            color3f[] primvars:displayColor = [(1, 0, 0)] (
+                interpolation = "constant"
+            )
+
+            def GeomSubset "Half" (
+                prepend apiSchemas = ["MaterialBindingAPI"]
+            )
+            {
+                uniform token elementType = "face"
+                uniform token familyName = "materialBind"
+                int[] indices = [1]
+                rel material:binding = </World/Looks/SubsetLook>
+            }
+        }
+
+        def Mesh "Inheriting"
+        {
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        }
+    }
+
+    def Xform "Hidden"
+    {
+        token visibility = "invisible"
+
+        def Mesh "Child"
+        {
+            uniform token purpose = "proxy"
+        }
+    }
+
+    def Xform "Guides"
+    {
+        uniform token purpose = "guide"
+
+        def Cube "Box"
+        {
+        }
+    }
+
+    def SkelRoot "Character" (
+        prepend apiSchemas = ["SkelBindingAPI"]
+    )
+    {
+        rel skel:skeleton = </World/Character/Skeleton>
+        rel skel:animationSource = </World/Character/Skeleton/Anim>
+
+        def Skeleton "Skeleton" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        )
+        {
+            uniform token[] joints = ["Root", "Root/Arm", "Root/Arm/Hand"]
+            uniform matrix4d[] bindTransforms = [((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)), ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 1, 0, 1)), ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 2, 0, 1))]
+            uniform matrix4d[] restTransforms = [((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)), ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 1, 0, 1)), ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 1, 0, 1))]
+            rel skel:animationSource = </World/Character/Skeleton/Anim>
+
+            def SkelAnimation "Anim"
+            {
+                uniform token[] joints = ["Root/Arm/Hand", "Root/Arm"]
+                quatf[] rotations.timeSamples = {
+                    1: [(1, 0, 0, 0), (1, 0, 0, 0)],
+                    10: [(0.7071, 0, 0, 0.7071), (1, 0, 0, 0)],
+                }
+                half3[] scales = [(1, 1, 1), (1, 1, 1)]
+                float3[] translations = [(0, 1, 0), (0, 1, 0)]
+            }
+        }
+
+        def Mesh "Skin" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+            point3f[] points = [(0, 0, 0), (1, 1, 0), (0, 2, 0)]
+            uniform token[] skel:joints = ["Root/Arm/Hand", "Root"]
+            int[] primvars:skel:jointIndices = [1, 0, 1, 0, 0, 1] (
+                elementSize = 2
+                interpolation = "vertex"
+            )
+            float[] primvars:skel:jointWeights = [1, 0, 0.5, 0.5, 0.75, 0.25] (
+                elementSize = 2
+                interpolation = "vertex"
+            )
+            matrix4d primvars:skel:geomBindTransform = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
+        }
+    }
+}

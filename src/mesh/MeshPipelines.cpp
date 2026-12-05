@@ -1,4 +1,5 @@
 #include "mesh/MeshPipelines.h"
+#include "gpu/MeshTopologyConstant.h"
 #include "metal/Gpu.h"
 
 #include "Field.h"
@@ -90,8 +91,12 @@ constexpr auto PassFunctions = []<size_t... Is>(std::index_sequence<Is...>) {
 } // namespace
 
 mtl::FunctionRef PassFunction(MeshPass pass) {
+    // The corner gather of a non-manifold subdivision applies OpenSubdiv's non-manifold rules, which every other corner gather's pipeline leaves out.
+    if (pass == MeshPass::TopologyGatherCornersNonmanifold) return {.Path = "MeshTopology.metal", .Name = "TopologyGatherCorners"};
     const auto &[file, name] = PassFunctions[size_t(pass)];
-    return {.Path = file, .Name = name, .BinaryLinking = FamilyOf(pass).BinaryLinking};
+    mtl::FunctionRef function{.Path = file, .Name = name, .BinaryLinking = FamilyOf(pass).BinaryLinking};
+    if (pass == MeshPass::TopologyGatherCorners) function.Constants.push_back({uint32_t(MeshTopologyConstant::Manifold), MTL::DataTypeBool, 1u});
+    return function;
 }
 
 MeshPipelines::MeshPipelines(mtl::LibraryCache &libraries) : Libraries(libraries) {}

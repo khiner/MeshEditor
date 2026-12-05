@@ -1,5 +1,6 @@
 #include "armature/Armature.h"
 #include "TransformMath.h"
+#include "animation/AnimationData.h"
 #include "armature/ArmatureComponents.h"
 #include "scene/Entity.h"
 #include "selection/BoneSelection.h"
@@ -238,4 +239,27 @@ std::vector<uint32_t> CollectBonesForDeletion(const state::Registry &r, state::E
     }
     std::ranges::sort(to_delete, std::greater{});
     return to_delete;
+}
+
+void ConvertBoneChannel(AnimationChannel &channel, const Transform &rest, bool to_delta) {
+    const uint32_t n = channel.Target.Count;
+    const bool cubic = channel.Interp == AnimationInterpolation::CubicSpline;
+    const auto rotation = to_delta ? Conjugate(rest.R) : rest.R;
+    for (size_t i = 0; i < channel.Values.size(); i += n) {
+        const bool tangent = cubic && (i / n) % 3 != 1;
+        float *v = channel.Values.data() + i;
+        if (n == 4) {
+            const quat q = rotation * LoadQuat(v);
+            StoreQuat(v, tangent ? q : Normalize(q));
+        } else if (channel.Target.Offset == offsetof(Transform, P)) {
+            const vec3 p{v[0], v[1], v[2]};
+            const vec3 out = tangent ? rotation * p : to_delta ? rotation * (p - rest.P) :
+                                                                 rest.P + rotation * p;
+            v[0] = out.x;
+            v[1] = out.y;
+            v[2] = out.z;
+        } else {
+            for (uint32_t c = 0; c < 3; ++c) v[c] = to_delta ? v[c] / rest.S[c] : v[c] * rest.S[c];
+        }
+    }
 }

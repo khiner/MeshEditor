@@ -56,16 +56,21 @@ struct Cylinder {
     uint32_t Slices{32};
     FillType Cap{FillType::Face};
 };
+// A cylinder of Height between two hemispheres of Radius, along the Y axis.
+struct Capsule {
+    float Radius{0.5}, Height{1};
+    uint32_t Slices{32}, Rings{8};
+};
 } // namespace primitive
 
-using PrimitiveParameters = std::variant<primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder>;
+using PrimitiveParameters = std::variant<primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule>;
 
 namespace primitive {
 struct Preset {
     const char *Label;
     PrimitiveParameters Parameters;
 };
-inline const std::array<Preset, 9> Presets{{
+inline const std::array<Preset, 10> Presets{{
     {"Plane", Plane{}},
     {"Circle", Circle{}},
     {"Cube", Cube{}},
@@ -75,6 +80,7 @@ inline const std::array<Preset, 9> Presets{{
     {"Torus", Torus{}},
     {"Cylinder", Cylinder{}},
     {"Cone", Cylinder{.TopRadius = 0.f}},
+    {"Capsule", Capsule{}},
 }};
 
 constexpr FieldSpec SizeSpec(const char *help) { return {.Min = MinSize, .Max = MaxSize, .Speed = 0.01f, .Unit = FieldUnit::Meters, .Widget = FieldWidget::Drag, .Help = help}; }
@@ -119,4 +125,10 @@ template<> inline constexpr field::SpecTable<primitive::Cylinder> Specs<primitiv
     {&primitive::Cylinder::TopRadius, {.Min = 0, .Max = primitive::MaxSize, .Initial = 0, .Speed = 0.01f, .Unit = FieldUnit::Meters, .Widget = FieldWidget::Drag, .Help = "Radius of the top when it differs from the base, with zero for a tip"}},
     {&primitive::Cylinder::Slices, {.Min = 3, .Max = 128, .Help = "Number of segments around the side"}},
     {&primitive::Cylinder::Cap, {.Help = "Leave the ends open, close each with one face, or fan triangles around a center vertex"}},
+};
+template<> inline constexpr field::SpecTable<primitive::Capsule> Specs<primitive::Capsule>{
+    {&primitive::Capsule::Radius, primitive::SizeSpec("Radius of the side and of each end's hemisphere.")},
+    {&primitive::Capsule::Height, {.Min = 0, .Max = primitive::MaxSize, .Speed = 0.01f, .Unit = FieldUnit::Meters, .Widget = FieldWidget::Drag, .Help = "Length of the side between the two hemispheres"}},
+    {&primitive::Capsule::Slices, {.Min = 3, .Max = 128, .Help = "Number of segments around the Y axis"}},
+    {&primitive::Capsule::Rings, {.Min = 1, .Max = 64, .Help = "Number of rings over each hemisphere"}},
 };

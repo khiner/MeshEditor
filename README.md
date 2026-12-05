@@ -163,6 +163,28 @@ The manual covers the rest:
 * [Command-line options](https://karlhiner.com/MeshEditor/manual/advanced/cli/): the `file` argument and every option
 * [Builds and validation](https://karlhiner.com/MeshEditor/manual/advanced/validation/): build options, tests, and replay validation
 
+## USD
+
+MeshEditor loads and saves USD stages (`.usd`, `.usda`, `.usdc`, `.usdz`).
+It reads them with [USDKit](https://developer.apple.com/documentation/usdkit), Apple's interface to the OpenUSD library in macOS, and writes them with its own layer writer.
+
+| Schema | Loads as |
+| - | - |
+| UsdGeom meshes, shapes, points and linear curves | Meshes, with primvars as named attributes |
+| Subdivision surfaces | A Subdivision Surface node with creases, corners, holes and boundary rules |
+| Native instances and PointInstancer | Instances |
+| UsdShade materials | UsdPreviewSurface and MaterialX `gltf_pbr`, `standard_surface` and `open_pbr_surface`, with other nodes as a material graph |
+| Textures | UsdUVTexture and MaterialX images, with UDIM tiles and color spaces |
+| UsdGeom cameras | Cameras |
+| UsdLux | Distant, sphere, disk, rect and dome lights, with light and shadow links |
+| UsdSkel | Armatures, skins, blend shapes and skeletal animation |
+| Time samples | Transform, visibility and joint keys |
+| UsdPhysics | Rigid bodies, colliders, joints, physics materials and collision groups |
+| Variant sets | Material variants for a set that changes only materials, else the selected variant |
+
+A save writes one layer holding the whole document, including prims MeshEditor does not use, with MeshEditor-only data in `mesheditor:` attributes.
+MeshEditor does not yet load displacement, volumes, cubic and NURBS curves, time-sampled points or surfaces built from BSDF nodes, and renders OpenPBR volume scattering as diffuse transmission.
+
 See [production libraries](cmake/README.md) for source ownership, dependencies and optimization settings.
 
 ## Stack
@@ -172,6 +194,7 @@ See [production libraries](cmake/README.md) for source ownership, dependencies a
 - macOS Core Audio: HAL output and native audio-file I/O
 - [FastFEM](https://github.com/khiner/FastFEM): tetrahedralization, finite-element assembly, and modal eigensolves
 - [fastgltf](https://github.com/spnda/fastgltf): glTF 2.0 scene loading
+- [USDKit](https://developer.apple.com/documentation/usdkit) and the OpenUSD library in macOS: USD stage reading
 - [MaterialX](https://github.com/AcademySoftwareFoundation/MaterialX): the standard node definition libraries, loaded by MeshEditor's own reader (the MaterialX shader generator is a test-only reference)
 - [meshoptimizer](https://github.com/zeux/meshoptimizer): cluster LOD builds and `EXT_meshopt_compression` decoding
 - [RigidBodyPhysics](https://github.com/khiner/RigidBodyPhysics): rigid body physics
@@ -192,6 +215,13 @@ They populate **File → glTF Samples** and **File → glTF_Physics Samples**, w
 
 ```sh
 $ git submodule update --init external/glTF-Sample-Assets external/glTF_Physics
+```
+
+The USD tests and corpus scenes read [usd-wg/assets](https://github.com/usd-wg/assets) and the [USD Museum](https://github.com/beersandrew/usd-museum) from `external/usd-assets` and `external/usd-museum`.
+They also populate **File → USD Samples** and **File → USD Museum Samples**:
+
+```sh
+$ git submodule update --init external/usd-assets external/usd-museum
 ```
 
 The [external/RealImpact](https://samuelpclarke.com/realimpact/) submodule has each object's scanned mesh, texture, and measurement metadata:
@@ -218,12 +248,13 @@ An object without recordings still loads its mesh, microphone positions, and imp
 
 | Target | Covers |
 |-|-|
-| `MeshEditorTests` | glTF roundtrip over every sample, every action alternative through the action log, edit selection primaries |
+| `MeshEditorTests` | Saving every glTF sample and USD fixture stage in each format and loading it back gives the same document, every action alternative through the action log, edit selection primaries |
 | `MeshEditorProjectTest` | Every history scenario replays, restores cold and reopens to the same document and image: geometry graphs, viewport gestures, each mesh operator against its kernel and Blender references, subgraph instances and glTF samples |
 | `MeshEditorGeometryTest` | The headless mesh kernels over every topology operator: mask and list selections agree, unselected geometry and named attributes survive, booleans yield the expected solids, plus element arenas, Metal buffers and cluster LOD builds |
 | `MeshEditorStoreTest` | Sparse native tables, entity generations, mutation capture and dirty sets against a model, version and history models, persistence failures, `.project` archives |
 | `MeshEditorAudioTest` | Hertz and punch contact laws over a grid, inertia decomposition, modal superposition, thread and rate independence, wav round trips, FastFEM surface solves |
 | `MeshEditorPhysicsTest` | Rigid body mass properties against analytic tensors over random colliders, shape scaling, failure and replacement |
+| `MeshEditorUsdTest` | Every corpus stage, read through the stage layer and into a scene, equals its OpenUSD dump, package members included |
 | `MeshEditorMaterialXTest` | MaterialX node declarations against the reference library, and every native node implementation compiled as Metal and evaluated on its domains |
 | `MeshEditorMslCompileTest` | Every shader compiles, or only the shader files given as arguments |
 | `MeshEditorTransparencyTest` | The tile compositor against depth-sorted source-over |
@@ -255,7 +286,7 @@ $ git lfs pull
 ```
 
 Regenerate the corpus with `script/Render`.
-It requires the glTF submodules, and `ffmpeg` on `PATH` for videos.
+It requires the glTF and USD submodules, and `ffmpeg` on `PATH` for videos.
 The output is deterministic, so after a regeneration `git status` shows only the scenes whose rendering changed.
 
 `script/RenderFidelity --app-args "FLAGS"` renders a candidate corpus with `FLAGS` and reports each scene's pixel differences from the committed corpus.
