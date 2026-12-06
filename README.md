@@ -157,6 +157,8 @@ $ script/Build [--release]
 $ cd build && ./MeshEditor [file|--empty] [options]
 ```
 
+`script/Build` makes a Debug build, which still compiles MeshEditor's sources at `-O2`, except `PhysicsSystem.cpp` and `RbpShape.cpp` at `-O1` to avoid an LLVM miscompile.
+
 The manual covers the rest:
 
 * [Getting started](https://karlhiner.com/MeshEditor/manual/getting-started/): installation and a first edit
@@ -184,8 +186,6 @@ It reads them with [USDKit](https://developer.apple.com/documentation/usdkit), A
 
 A save writes one layer holding the whole document, including prims MeshEditor does not use, with MeshEditor-only data in `mesheditor:` attributes.
 MeshEditor does not yet load displacement, volumes, cubic and NURBS curves, time-sampled points or surfaces built from BSDF nodes, and renders OpenPBR volume scattering as diffuse transmission.
-
-See [production libraries](cmake/README.md) for source ownership, dependencies and optimization settings.
 
 ## Stack
 
