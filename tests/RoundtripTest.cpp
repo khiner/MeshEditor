@@ -1196,6 +1196,15 @@ void ExpectSameDocument(const fs::path &file, std::string_view format, const fs:
     const auto differences = DocumentDifferences(source->R, loaded->R);
     for (const auto &[component, found] : differences) std::println(stderr, "  {} {}: {}: {}", file.string(), format, component, found.front());
     expect(differences.empty()) << file.string() << format;
+    if (file.filename() == "ray_features.usda" && format == ".usdc") {
+        // The document comparison detects an edited link rule even when its target still resolves.
+        const auto lights = loaded->R.view<const LightLinks>();
+        const auto linked = std::ranges::find_if(lights, [&](state::Entity e) { return !loaded->R.get<const LightLinks>(e).Light.Rules.empty(); });
+        expect(fatal(linked != lights.end()));
+        auto &rules = loaded->R.edit<LightLinks>(*linked).Light.Rules;
+        rules.begin()->second = !rules.begin()->second;
+        expect(DocumentDifferences(source->R, loaded->R).contains("LightLinks"));
+    }
 }
 
 state::Entity FirstMeshNode(state::Registry &r) {

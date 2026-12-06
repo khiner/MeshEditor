@@ -44,6 +44,9 @@ struct StageTime {
 };
 StageTime TimeOf(const Stage &);
 
+// Whether the attribute has time samples or varies through a spline over the stage range.
+bool HasTimeSamplesOrSpline(Attribute, const StageTime &);
+
 // The union of the attributes' sample times, with each frame of the stage's range for a spline-valued one, which sets `resampled`.
 std::vector<double> SampleTimes(std::span<const std::optional<Attribute>>, const StageTime &, bool &resampled);
 // The attributes of the prim's transform operations.

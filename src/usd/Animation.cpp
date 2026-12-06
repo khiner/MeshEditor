@@ -13,9 +13,9 @@ std::optional<double> Number(Attribute attribute, Time time) {
     if (const auto value = Get<Half>(attribute, time)) return double(*value);
     return {};
 }
-// Whether the attribute holds a spline, which varies over the stage's range with no time samples.
+// Whether an attribute without time samples varies over the stage range.
 bool SplineValued(Attribute attribute, const StageTime &time) {
-    if (time.End <= time.Start || !IsAuthored(attribute) || !TimeSamples(attribute).empty()) return false;
+    if (time.End <= time.Start || !IsAuthored(attribute)) return false;
     const auto type = TypeOf(attribute);
     if (type.IsArray || (type.Type != UsdStorageDouble && type.Type != UsdStorageFloat && type.Type != UsdStorageHalf)) return false;
     const auto first = Number(attribute, time.Start);
@@ -32,12 +32,16 @@ StageTime TimeOf(const Stage &stage) {
     return {.Start = ZeroSecondsCode(start, end), .End = end > start ? end : 0, .TimeCodesPerSecond = tcps > 0 ? tcps : 24, .FramesPerSecond = fps > 0 ? fps : 24};
 }
 
+bool HasTimeSamplesOrSpline(Attribute attribute, const StageTime &time) {
+    return !TimeSamples(attribute).empty() || SplineValued(attribute, time);
+}
+
 std::vector<double> SampleTimes(std::span<const std::optional<Attribute>> attributes, const StageTime &time, bool &resampled) {
     std::vector<double> times;
     for (const auto &attribute : attributes) {
         if (!attribute) continue;
-        times.append_range(TimeSamples(*attribute));
-        if (SplineValued(*attribute, time)) {
+        if (const auto samples = TimeSamples(*attribute); !samples.empty()) times.append_range(samples);
+        else if (SplineValued(*attribute, time)) {
             resampled = true;
             const auto step = time.TimeCodesPerSecond / time.FramesPerSecond;
             for (double t = time.Start; t <= time.End + step * 1e-6; t += step) times.push_back(t);

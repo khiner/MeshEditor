@@ -9,12 +9,15 @@
 #include "usd/Animation.h"
 #include "usd/Geom.h"
 #include "usd/Kept.h"
+#include "usd/Layer.h"
 #include "usd/Package.h"
 #include "usd/Scene.h"
 #include "usd/Stage.h"
 
 #include <CommonCrypto/CommonDigest.h>
+#include <compression.h>
 #include <crt_externs.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <spawn.h>
 #include <sys/mman.h>
@@ -26,6 +29,13 @@
 #include <format>
 #include <set>
 #include <thread>
+
+// The writer failure check rejects compression on its calling thread.
+static thread_local bool RejectCompression = false;
+extern "C" size_t compression_encode_buffer(uint8_t *dest, size_t capacity, const uint8_t *source, size_t size, void *scratch, compression_algorithm algorithm) {
+    static const auto encode = reinterpret_cast<decltype(&compression_encode_buffer)>(dlsym(RTLD_NEXT, "compression_encode_buffer"));
+    return RejectCompression ? 0u : encode(dest, capacity, source, size, scratch, algorithm);
+}
 
 using namespace boost::ut;
 
@@ -1161,6 +1171,9 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
             return path == "-" ? std::string{} : path;
         }();
         if (const auto *shape = std::get_if<usd::Shape>(&node.Content); shape && bound != "<none>" && DumpPath(prims, stage, shape->Slot.Material) != bound) return fail(std::format("binds {} where the dump binds {}", shape->Slot.Material, bound));
+        if (std::holds_alternative<usd::Shape>(node.Content) && (prim.FirstSamples.contains("radiusTop") || prim.FirstSamples.contains("radiusBottom"))) {
+            if (std::ranges::none_of(scene->Problems, [&](const std::string &problem) { return problem.contains(node.Path) && problem.contains("Time-varying shape"); })) return fail("loads sampled radii without reporting their default-time approximation");
+        }
         // A point instancer places as many instances as the dump computes at the default time, and each transform the dump lists is a distinct instance's.
         // An instance's transform is its prototype root's, placed by the instance's position, rotation and scale.
         // OpenUSD composes a half orientation as if it were unit length, which holds the transform to 2e-3 of the unit orientation's.
@@ -1293,6 +1306,23 @@ int main(int argc, const char **argv) {
 }
 
 suite<"UsdStage"> usd_stage_tests = [] {
+    "A failed crate encode preserves the destination"_test = [] {
+        const TestDir dir{"UsdCrateFailure"};
+        std::filesystem::create_directories(dir.Path);
+        usd::Layer layer;
+        usd::DefinePrim(layer, "/First", "Xform");
+        for (const auto extension : {".usdc", ".usdz"}) {
+            const auto path = dir.Path / std::format("scene{}", extension);
+            expect(fatal(usd::Export(layer, path)));
+            const auto before = File::ReadAsString(path);
+            expect(fatal(before.has_value()));
+            RejectCompression = true;
+            const bool saved = usd::Export(layer, path);
+            RejectCompression = false;
+            expect(!saved);
+            expect(File::ReadAsString(path) == before);
+        }
+    };
     "Reads equal the oracle dump"_test = [] {
         const TestDir dir{"UsdStageTest"};
         const auto dumps = dir.Path / "dumps";

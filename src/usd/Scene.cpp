@@ -809,10 +809,11 @@ struct Reader {
                 add(ChannelField::OuterConeAngle, times, std::move(outer), std::array{rest.OuterConeAngle});
             }
         } else if (std::holds_alternative<Shape>(content)) {
-            bool shape_resampled = false;
-            std::vector<std::optional<Attribute>> attributes;
-            for (const auto name : {"size", "radius", "radiusTop", "radiusBottom", "height", "width", "length", "axis"}) attributes.push_back(AttributeOf(prim, name));
-            if (!SampleTimes(attributes, Timing, shape_resampled).empty()) Problem("Time-varying shape parameters import at their default values");
+            constexpr std::array names{"size", "radius", "radiusTop", "radiusBottom", "height", "width", "length", "axis"};
+            if (std::ranges::any_of(names, [&](const char *name) {
+                    const auto attribute = AttributeOf(prim, name);
+                    return attribute && HasTimeSamplesOrSpline(*attribute, Timing);
+                })) Problem(std::format("Time-varying shape parameters on {} import at their default values", Path(prim)));
         } else if (std::holds_alternative<uint32_t>(content)) {
             const auto cached = [&](std::string_view name) {
                 const auto attribute = AttributeOf(prim, name);
