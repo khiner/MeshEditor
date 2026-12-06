@@ -25,6 +25,7 @@
 #include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
 #include "mesh/Neighborhood.h"
+#include "numeric/FastGltf.h"
 #include "render/GpuBuffers.h"
 #include "render/Image.h"
 #include "render/MaterialComponents.h"
@@ -73,18 +74,6 @@ fastgltf::optional<fastgltf::AccessorBoundsArray> MakeBounds(std::initializer_li
     size_t i = 0;
     for (const double v : vals) arr.set<double>(i++, v);
     return arr;
-}
-
-uint32_t AppendAligned(std::vector<std::byte> &buffer, const std::byte *data, uint32_t size) {
-    const uint32_t offset = buffer.size();
-    buffer.insert(buffer.end(), data, data + size);
-    while (buffer.size() % 4 != 0) buffer.emplace_back(std::byte{0});
-    return offset;
-}
-
-template<typename T>
-uint32_t AppendAligned(std::vector<std::byte> &buffer, std::span<const T> data) {
-    return AppendAligned(buffer, reinterpret_cast<const std::byte *>(data.data()), data.size() * sizeof(T));
 }
 
 fastgltf::boxed_optional<fastgltf::TextureTransform> MakeTextureTransform(const ::TextureInfo &ti, const TextureTransformMeta *meta, bool &used) {
@@ -698,63 +687,93 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     std::vector<fastgltf::BufferView> bufferViews;
     std::vector<fastgltf::Accessor> accessors;
 
-    auto AddBufferView = [&](uint32_t offset, uint32_t length, std::optional<uint32_t> stride = {}, std::optional<fastgltf::BufferTarget> target = {}) {
+    const auto AddBufferView = [&](std::span<const std::byte> data, std::optional<uint32_t> stride = {}, std::optional<fastgltf::BufferTarget> target = {}) {
+        const auto offset = bin.size();
+        bin.insert(bin.end(), data.begin(), data.end());
+        while (bin.size() % 4 != 0) bin.emplace_back(std::byte{0});
         bufferViews.emplace_back(fastgltf::BufferView{
             .bufferIndex = 0,
             .byteOffset = offset,
-            .byteLength = length,
+            .byteLength = data.size(),
             .byteStride = ToFgOpt<size_t>(stride),
             .target = ToFgOpt<fastgltf::BufferTarget>(target),
         });
         return bufferViews.size() - 1;
     };
 
-    auto AddAccessor = [&](uint32_t bufferViewIdx, uint32_t count, fastgltf::AccessorType type, fastgltf::ComponentType component,
-                           fastgltf::optional<fastgltf::AccessorBoundsArray> min = {}, fastgltf::optional<fastgltf::AccessorBoundsArray> max = {}) {
-        accessors.emplace_back(fastgltf::Accessor{.count = count, .type = type, .componentType = component, .max = std::move(max), .min = std::move(min), .bufferViewIndex = bufferViewIdx});
+    const auto AddAccessor = [&](std::span<const std::byte> data, fastgltf::Accessor accessor, std::optional<fastgltf::BufferTarget> target = {}, std::optional<uint32_t> stride = {}) {
+        accessor.bufferViewIndex = AddBufferView(data, stride, target);
+        accessors.push_back(std::move(accessor));
         return accessors.size() - 1;
     };
-
-    const auto AddDataAccessor = [&]<typename T>(std::span<const T> data, fastgltf::AccessorType type, fastgltf::ComponentType component, std::optional<fastgltf::BufferTarget> target = {}) {
-        const uint32_t off = AppendAligned<T>(bin, data);
-        const uint32_t bv = AddBufferView(off, data.size() * sizeof(T), {}, target);
-        return AddAccessor(bv, data.size(), type, component);
+    const auto AddDataAccessor = [&]<typename T>(std::span<const T> data, std::optional<fastgltf::BufferTarget> target = {}) {
+        using Traits = fastgltf::ElementTraits<T>;
+        return AddAccessor(std::as_bytes(data), {.count = data.size(), .type = Traits::type, .componentType = Traits::enum_component_type}, target);
     };
 
-    const auto bounds_of = [](auto &&points) {
-        std::optional<std::pair<vec3, vec3>> bounds;
-        for (const vec3 p : points) bounds = bounds ? std::pair{Min(bounds->first, p), Max(bounds->second, p)} : std::pair{p, p};
-        return bounds;
-    };
-    const auto AddVec3Accessor = [&](std::span<const vec3> data, bool with_bounds, fastgltf::BufferTarget target) {
-        const uint32_t vcount = data.size();
-        const uint32_t bv = AddBufferView(AppendAligned<vec3>(bin, data), vcount * sizeof(vec3), {}, target);
-        const auto bounds = with_bounds ? bounds_of(data) : std::nullopt;
-        if (!bounds) return AddAccessor(bv, vcount, fastgltf::AccessorType::Vec3, fastgltf::ComponentType::Float);
-        const auto &[lo, hi] = *bounds;
-        return AddAccessor(bv, vcount, fastgltf::AccessorType::Vec3, fastgltf::ComponentType::Float, MakeBounds({lo.x, lo.y, lo.z}), MakeBounds({hi.x, hi.y, hi.z}));
-    };
-
-    const auto EmitCustom = [&](std::vector<fastgltf::Attribute> &out, uint32_t attribute, const auto &items, auto &&value) {
-        static constexpr std::array Types{fastgltf::AccessorType::Scalar, fastgltf::AccessorType::Vec2, fastgltf::AccessorType::Vec3, fastgltf::AccessorType::Vec4};
-        const auto &entry = meshes.GetAttribute(attribute);
-        const auto components = AttributeComponents(entry.Type);
-        std::vector<float> floats;
-        for (const auto &item : items) {
-            const auto item_floats = value(item);
-            floats.insert(floats.end(), item_floats.begin(), item_floats.begin() + components);
+    const auto AddPositionAccessor = [&](std::span<const vec3> data) {
+        const auto index = AddDataAccessor(data, fastgltf::BufferTarget::ArrayBuffer);
+        if (!data.empty()) {
+            vec3 lo = data.front(), hi = lo;
+            for (const vec3 point : data.subspan(1)) {
+                lo = Min(lo, point);
+                hi = Max(hi, point);
+            }
+            accessors[index].min = MakeBounds({lo.x, lo.y, lo.z});
+            accessors[index].max = MakeBounds({hi.x, hi.y, hi.z});
         }
-        const uint32_t off = AppendAligned<float>(bin, floats);
-        const uint32_t bv = AddBufferView(off, floats.size() * sizeof(float), {}, fastgltf::BufferTarget::ArrayBuffer);
-        out.emplace_back(fastgltf::Attribute{std::string{entry.NameView()}, AddAccessor(bv, floats.size() / components, Types[components - 1u], fastgltf::ComponentType::Float)});
+        return index;
+    };
+
+    // All primitives of a mesh use the same numeric type for a custom attribute.
+    std::map<uint32_t, fastgltf::ComponentType> integer_components;
+    const auto EmitCustom = [&](std::vector<fastgltf::Attribute> &out, uint32_t attribute, const auto &items, auto &&handle_of) {
+        const auto &entry = meshes.GetAttribute(attribute);
+        constexpr auto target = fastgltf::BufferTarget::ArrayBuffer;
+        auto &output = out.emplace_back(fastgltf::Attribute{std::string{entry.NameView()}, 0u});
+        if (entry.Type == AttributeType::Int) {
+            using Component = fastgltf::ComponentType;
+            const auto [it, inserted] = integer_components.try_emplace(attribute, Component::Float);
+            const auto values = meshes.AttributeView<int32_t>(attribute);
+            if (inserted) {
+                int32_t low = 0, high = 0;
+                const auto include = [&](uint32_t handle) {
+                    low = std::min(low, values[handle]);
+                    high = std::max(high, values[handle]);
+                };
+                if (entry.Domain == AttributeDomain::Vertex) {
+                    for (const auto vertex : Mesh{meshes, entry.Record}.vertices()) include(*vertex);
+                } else {
+                    const auto corners = meshes.GetTriangleCorners(entry.Record);
+                    for (uint32_t i = 0; i < 3u * corners.size(); ++i) include(corners[i]);
+                }
+                if (low >= 0 && high <= UINT16_MAX) it->second = Component::UnsignedShort;
+                else if (low >= INT16_MIN && high <= INT16_MAX) it->second = Component::Short;
+                else std::println(stderr, "Warning: integer attribute '{}' exceeds glTF vertex integer ranges and exports as floating point.", entry.NameView());
+            }
+            if (it->second != Component::Float) {
+                // Vertex elements start on four-byte boundaries with the 16-bit scalar in the low word.
+                std::vector<uint32_t> packed;
+                for (const auto &item : items) packed.push_back(uint16_t(values[handle_of(item)]));
+                output.accessorIndex = AddAccessor(std::as_bytes(std::span{packed}), {.count = packed.size(), .type = fastgltf::AccessorType::Scalar, .componentType = it->second}, target, sizeof(uint32_t));
+                return;
+            }
+        }
+        output.accessorIndex = WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
+            using Value = std::conditional_t<std::integral<T>, float, T>;
+            const auto source = meshes.AttributeView<T>(attribute);
+            std::vector<Value> values;
+            for (const auto &item : items) values.emplace_back(source[handle_of(item)]);
+            return AddDataAccessor(std::span<const Value>{values}, target);
+        });
     };
 
     const auto EmitColor0Values = [&](std::vector<fastgltf::Attribute> &out, std::span<const vec4> colors, uint8_t component_count) {
         if (component_count == 3) {
             const auto rgb = colors | std::views::transform([](const vec4 &c) { return vec3{c.x, c.y, c.z}; }) | std::ranges::to<std::vector>();
-            out.emplace_back(fastgltf::Attribute{"COLOR_0", AddDataAccessor(std::span<const vec3>(rgb), fastgltf::AccessorType::Vec3, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
+            out.emplace_back(fastgltf::Attribute{"COLOR_0", AddDataAccessor(std::span<const vec3>(rgb), fastgltf::BufferTarget::ArrayBuffer)});
         } else {
-            out.emplace_back(fastgltf::Attribute{"COLOR_0", AddDataAccessor(colors, fastgltf::AccessorType::Vec4, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
+            out.emplace_back(fastgltf::Attribute{"COLOR_0", AddDataAccessor(colors, fastgltf::BufferTarget::ArrayBuffer)});
         }
     };
 
@@ -842,7 +861,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 .name = name,
             });
         } else {
-            const uint32_t bv = bytes.empty() ? AddBufferView(AppendAligned(bin, reinterpret_cast<const std::byte *>("\0"), 1), 1) : AddBufferView(AppendAligned(bin, bytes.data(), bytes.size()), bytes.size());
+            constexpr std::array empty_image{std::byte{0}};
+            const auto bv = AddBufferView(bytes.empty() ? std::span<const std::byte>{empty_image} : std::span<const std::byte>{bytes});
             asset.images.emplace_back(fastgltf::Image{
                 .data = fastgltf::sources::BufferView{.bufferViewIndex = bv, .mimeType = FromMimeType(mime)},
                 .name = name,
@@ -1008,7 +1028,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 const auto image_name = std::format("{}_{}", name, label);
                 auto png = EncodeImagePngRgba8(std::as_bytes(std::span{rgba}), width, height, image_name);
                 if (!png) return std::unexpected{std::move(png.error())};
-                const uint32_t bv = AddBufferView(AppendAligned(bin, png->data(), png->size()), png->size());
+                const uint32_t bv = AddBufferView(*png);
                 asset.images.emplace_back(fastgltf::Image{.data = fastgltf::sources::BufferView{.bufferViewIndex = bv, .mimeType = fastgltf::MimeType::PNG}, .name = image_name});
                 image_extras.push_back(nullptr);
                 asset.textures.emplace_back(fastgltf::Texture{
@@ -1098,7 +1118,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 const auto image_name = std::format("{}_{}_{}", name, suffix_of(image.Inputs), MaterialTextureSlots[slot].Label);
                 auto png = EncodeImagePngRgba8(std::as_bytes(std::span{image.Rgba}), image.Width, image.Height, image_name);
                 if (!png) return std::unexpected{std::move(png.error())};
-                const uint32_t bv = AddBufferView(AppendAligned(bin, png->data(), png->size()), png->size());
+                const uint32_t bv = AddBufferView(*png);
                 asset.images.emplace_back(fastgltf::Image{.data = fastgltf::sources::BufferView{.bufferViewIndex = bv, .mimeType = fastgltf::MimeType::PNG}, .name = image_name});
                 image_extras.push_back(nullptr);
                 asset.textures.emplace_back(fastgltf::Texture{.imageIndex = asset.images.size() - 1u, .name = image_name});
@@ -1119,10 +1139,10 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         for (const auto &name : animation_names) asset.animations.emplace_back(fastgltf::Animation{.name = name});
         const auto push_channel = [&](size_t animation, fastgltf::AnimationChannel target, const AnimationChannel &channel) {
             const auto &times = channel.Times;
-            const uint32_t t_offset = AppendAligned<float>(bin, std::span<const float>{times});
-            const uint32_t t_bv = AddBufferView(t_offset, times.size() * sizeof(float));
             const auto [t_min, t_max] = std::ranges::minmax_element(times);
-            const uint32_t t_acc = AddAccessor(t_bv, times.size(), fastgltf::AccessorType::Scalar, fastgltf::ComponentType::Float, MakeBounds({double(*t_min)}), MakeBounds({double(*t_max)}));
+            const uint32_t t_acc = AddDataAccessor(std::span{times});
+            accessors[t_acc].min = MakeBounds({double(*t_min)});
+            accessors[t_acc].max = MakeBounds({double(*t_max)});
             // Weights channels pack every target into scalar elements, and bool channels are unsigned bytes.
             const uint32_t components = channel.Target.Count;
             const bool packed = channel.Target.Component == state::Key<MorphWeightRange>();
@@ -1134,11 +1154,9 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             if (channel.Target.Kind == ValueKind::Bool) {
                 std::vector<uint8_t> flags(channel.Values.size());
                 for (size_t i = 0; i < flags.size(); ++i) flags[i] = channel.Values[i] != 0.f;
-                const uint32_t v_offset = AppendAligned<uint8_t>(bin, std::span<const uint8_t>{flags});
-                v_acc = AddAccessor(AddBufferView(v_offset, flags.size()), v_count, v_type, fastgltf::ComponentType::UnsignedByte);
+                v_acc = AddAccessor(std::as_bytes(std::span{flags}), {.count = v_count, .type = v_type, .componentType = fastgltf::ComponentType::UnsignedByte});
             } else {
-                const uint32_t v_offset = AppendAligned<float>(bin, std::span<const float>{channel.Values});
-                v_acc = AddAccessor(AddBufferView(v_offset, channel.Values.size() * sizeof(float)), v_count, v_type, fastgltf::ComponentType::Float);
+                v_acc = AddAccessor(std::as_bytes(std::span{channel.Values}), {.count = v_count, .type = v_type, .componentType = fastgltf::ComponentType::Float});
             }
             auto &anim = asset.animations[animation];
             anim.samplers.emplace_back(fastgltf::AnimationSampler{.inputAccessor = t_acc, .outputAccessor = v_acc, .interpolation = FromInterp(channel.Interp)});
@@ -1243,17 +1261,17 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         const auto store_id = mesh.GetStoreId();
         const auto &record = meshes.Get(store_id);
         if (record.HasAuthoredNormals) {
-            out.emplace_back(fastgltf::Attribute{"NORMAL", AddDataAccessor(normals, fastgltf::AccessorType::Vec3, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
+            out.emplace_back(fastgltf::Attribute{"NORMAL", AddDataAccessor(normals, fastgltf::BufferTarget::ArrayBuffer)});
         }
         if (record.VertexAttributes & MeshAttributeBit_Color0) {
             const auto source = arenas.VertexColors.View(record.VertexColors);
             std::vector<vec4> colors;
             colors.reserve(arenas.Vertices.Count(record.Vertices));
             for (const auto v : mesh.vertices()) colors.push_back(source[*v]);
-            out.emplace_back(fastgltf::Attribute{"COLOR_0", AddDataAccessor(std::span<const vec4>{colors}, fastgltf::AccessorType::Vec4, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
+            out.emplace_back(fastgltf::Attribute{"COLOR_0", AddDataAccessor(std::span<const vec4>{colors}, fastgltf::BufferTarget::ArrayBuffer)});
         }
         for (const auto attribute : ExportedAttributes(meshes, store_id, false)) {
-            EmitCustom(out, attribute, mesh.vertices(), [&](Mesh::VH v) { return AttributeFloats(meshes, attribute, *v); });
+            EmitCustom(out, attribute, mesh.vertices(), [](Mesh::VH v) { return *v; });
         }
     };
     for (const auto &group : mesh_groups) {
@@ -1297,8 +1315,10 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 uint32_t Vertex, Corner;
             };
             const auto custom = ExportedAttributes(meshes, store_id, true);
-            const auto custom_value = [&](uint32_t attribute, const CornerRef &ref) {
-                return AttributeFloats(meshes, attribute, meshes.GetAttribute(attribute).Domain == AttributeDomain::Vertex ? vertex_handles[ref.Vertex] : triangle_corners[ref.Corner]);
+            // The vertex ordinal already distinguishes all vertex-domain values in the weld key.
+            const auto corner_custom = custom | std::views::filter([&](uint32_t attribute) { return meshes.GetAttribute(attribute).Domain == AttributeDomain::Corner; }) | std::ranges::to<std::vector>();
+            const auto custom_handle = [&](uint32_t attribute, const CornerRef &ref) {
+                return meshes.GetAttribute(attribute).Domain == AttributeDomain::Vertex ? vertex_handles[ref.Vertex] : triangle_corners[ref.Corner];
             };
             const auto read = read_of.at(entity);
             // A mesh of triangles holds its record's shading, and authored normals the record has not encoded yet derive the same shading again.
@@ -1386,7 +1406,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 if (emit_indices) {
                     uint32_t stride = sizeof(uint32_t) + (emit_normal ? sizeof(vec3) : 0u) + (emit_tangent ? sizeof(vec4) : 0u) + (emit_color ? sizeof(vec4) : 0u);
                     for (const auto uv : emit_uv) stride += uv ? sizeof(vec2) : 0u;
-                    stride += uint32_t(custom.size() * sizeof(std::array<float, 4>)) + (held ? sizeof(vec2) : 0u) + (with_offsets ? sizeof(vec2) : 0u);
+                    stride += uint32_t(corner_custom.size() * sizeof(std::array<float, 4>)) + (held ? sizeof(vec2) : 0u) + (with_offsets ? sizeof(vec2) : 0u);
                     std::vector<std::byte> keys(prim_corners.size() * size_t(stride));
                     for (size_t i = 0; i < prim_corners.size(); ++i) {
                         auto *dst = keys.data() + i * stride;
@@ -1402,7 +1422,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                         for (uint32_t set = 0; set < emit_uv.size(); ++set) {
                             if (emit_uv[set]) append(corner_uv_sets[set][c.Corner]);
                         }
-                        for (const auto attribute : custom) append(custom_value(attribute, c));
+                        for (const auto attribute : corner_custom) append(AttributeFloats(meshes, attribute, triangle_corners[c.Corner]));
                         if (held) append(sharpness_of(c));
                         if (with_offsets) append(offset_of(c));
                     }
@@ -1434,15 +1454,15 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     positions[i] = arenas.Vertices.Get({vertex_addresses[export_refs[i].Vertex], 1u})[0].Position;
                 }
                 std::vector<fastgltf::Attribute> prim_attrs;
-                prim_attrs.emplace_back(fastgltf::Attribute{"POSITION", AddVec3Accessor(positions, true, fastgltf::BufferTarget::ArrayBuffer)});
+                prim_attrs.emplace_back(fastgltf::Attribute{"POSITION", AddPositionAccessor(positions)});
 
                 if (emit_normal) {
                     const auto normals = gather_corner(corner_normals);
-                    prim_attrs.emplace_back(fastgltf::Attribute{"NORMAL", AddVec3Accessor(normals, false, fastgltf::BufferTarget::ArrayBuffer)});
+                    prim_attrs.emplace_back(fastgltf::Attribute{"NORMAL", AddDataAccessor(std::span<const vec3>{normals}, fastgltf::BufferTarget::ArrayBuffer)});
                 }
                 if (emit_tangent) {
                     const auto tangents = gather_corner(corner_tangents);
-                    prim_attrs.emplace_back(fastgltf::Attribute{"TANGENT", AddDataAccessor(std::span<const vec4>(tangents), fastgltf::AccessorType::Vec4, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
+                    prim_attrs.emplace_back(fastgltf::Attribute{"TANGENT", AddDataAccessor(std::span<const vec4>(tangents), fastgltf::BufferTarget::ArrayBuffer)});
                 }
                 if (emit_color) {
                     const auto colors = gather_corner(corner_colors);
@@ -1452,12 +1472,12 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 for (uint32_t set = 0; set < emit_uv.size(); ++set) {
                     if (!emit_uv[set]) continue;
                     const auto uvs = gather_corner(corner_uv_sets[set]);
-                    prim_attrs.emplace_back(fastgltf::Attribute{UvNames[set], AddDataAccessor(std::span<const vec2>(uvs), fastgltf::AccessorType::Vec2, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
+                    prim_attrs.emplace_back(fastgltf::Attribute{UvNames[set], AddDataAccessor(std::span<const vec2>(uvs), fastgltf::BufferTarget::ArrayBuffer)});
                 }
-                for (const auto attribute : custom) EmitCustom(prim_attrs, attribute, export_refs, [&](const CornerRef &ref) { return custom_value(attribute, ref); });
+                for (const auto attribute : custom) EmitCustom(prim_attrs, attribute, export_refs, [&](const CornerRef &ref) { return custom_handle(attribute, ref); });
                 const auto emit_held = [&](std::string_view name, auto &&value_of) {
                     const auto values = export_refs | std::views::transform(value_of) | std::ranges::to<std::vector<vec2>>();
-                    prim_attrs.emplace_back(fastgltf::Attribute{std::string{name}, AddDataAccessor(std::span<const vec2>(values), fastgltf::AccessorType::Vec2, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
+                    prim_attrs.emplace_back(fastgltf::Attribute{std::string{name}, AddDataAccessor(std::span<const vec2>(values), fastgltf::BufferTarget::ArrayBuffer)});
                 };
                 if (held) emit_held(HeldSharpnessAttribute, sharpness_of);
                 if (with_offsets) emit_held(HeldNormalOffsetAttribute, offset_of);
@@ -1470,10 +1490,11 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                         const auto j = skin(i).Joints;
                         joints[i] = {uint16_t(j.x), uint16_t(j.y), uint16_t(j.z), uint16_t(j.w)};
                     }
-                    prim_attrs.emplace_back(fastgltf::Attribute{std::format("JOINTS_{}", g), AddDataAccessor(std::span<const std::array<uint16_t, 4>>(joints), fastgltf::AccessorType::Vec4, fastgltf::ComponentType::UnsignedShort, fastgltf::BufferTarget::ArrayBuffer)});
+                    const auto joint_accessor = AddAccessor(std::as_bytes(std::span{joints}), {.count = joints.size(), .type = fastgltf::AccessorType::Vec4, .componentType = fastgltf::ComponentType::UnsignedShort}, fastgltf::BufferTarget::ArrayBuffer);
+                    prim_attrs.emplace_back(fastgltf::Attribute{std::format("JOINTS_{}", g), joint_accessor});
                     std::vector<vec4> weights(export_count);
                     for (uint32_t i = 0; i < export_count; ++i) weights[i] = skin(i).Weights;
-                    prim_attrs.emplace_back(fastgltf::Attribute{std::format("WEIGHTS_{}", g), AddDataAccessor(std::span<const vec4>(weights), fastgltf::AccessorType::Vec4, fastgltf::ComponentType::Float, fastgltf::BufferTarget::ArrayBuffer)});
+                    prim_attrs.emplace_back(fastgltf::Attribute{std::format("WEIGHTS_{}", g), AddDataAccessor(std::span<const vec4>(weights), fastgltf::BufferTarget::ArrayBuffer)});
                 }
 
                 std::vector<std::vector<fastgltf::Attribute>> prim_targets;
@@ -1484,14 +1505,14 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                         std::vector<fastgltf::Attribute> tattrs;
                         const auto target_base = t * total_vcount;
                         for (uint32_t i = 0; i < export_count; ++i) deltas[i] = arenas.Morph.Get(record.Morph, vertex_handles[export_refs[i].Vertex], t, target_count).PositionDelta;
-                        tattrs.emplace_back(fastgltf::Attribute{"POSITION", AddVec3Accessor(deltas, false, fastgltf::BufferTarget::ArrayBuffer)});
+                        tattrs.emplace_back(fastgltf::Attribute{"POSITION", AddDataAccessor(std::span<const vec3>{deltas}, fastgltf::BufferTarget::ArrayBuffer)});
                         if (has_normal_deltas) {
                             for (uint32_t i = 0; i < export_count; ++i) deltas[i] = arenas.Morph.Get(record.Morph, vertex_handles[export_refs[i].Vertex], t, target_count).NormalDelta;
-                            tattrs.emplace_back(fastgltf::Attribute{"NORMAL", AddVec3Accessor(deltas, false, fastgltf::BufferTarget::ArrayBuffer)});
+                            tattrs.emplace_back(fastgltf::Attribute{"NORMAL", AddDataAccessor(std::span<const vec3>{deltas}, fastgltf::BufferTarget::ArrayBuffer)});
                         }
                         if (has_tangent_deltas) {
                             for (uint32_t i = 0; i < export_count; ++i) deltas[i] = layout.MorphTangentDeltas[target_base + export_refs[i].Vertex];
-                            tattrs.emplace_back(fastgltf::Attribute{"TANGENT", AddVec3Accessor(deltas, false, fastgltf::BufferTarget::ArrayBuffer)});
+                            tattrs.emplace_back(fastgltf::Attribute{"TANGENT", AddDataAccessor(std::span<const vec3>{deltas}, fastgltf::BufferTarget::ArrayBuffer)});
                         }
                         prim_targets.emplace_back(std::move(tattrs));
                     }
@@ -1499,7 +1520,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
 
                 fastgltf::optional<size_t> indices_accessor;
                 if (emit_indices) {
-                    indices_accessor = AddDataAccessor(std::span<const uint32_t>(indices), fastgltf::AccessorType::Scalar, fastgltf::ComponentType::UnsignedInt, fastgltf::BufferTarget::ElementArrayBuffer);
+                    indices_accessor = AddDataAccessor(std::span<const uint32_t>(indices), fastgltf::BufferTarget::ElementArrayBuffer);
                 }
 
                 fastgltf::optional<size_t> material_index;
@@ -1553,7 +1574,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     for (const auto v : mesh.vertices()) by_primitive[primitive_of.GetOr(*v)].push_back(ordinal++);
                 }
                 std::vector<fastgltf::Attribute> attrs;
-                attrs.emplace_back(fastgltf::Attribute{"POSITION", AddVec3Accessor(positions, true, fastgltf::BufferTarget::ArrayBuffer)});
+                attrs.emplace_back(fastgltf::Attribute{"POSITION", AddPositionAccessor(positions)});
                 emit_non_triangle_attrs(attrs, mesh, loose_normals[read]);
                 // A line or point mesh writes a primitive of each source primitive its elements draw, which holds that primitive's material and reads the mesh's vertex accessors.
                 // A point primitive of the whole mesh reads every vertex without indices.
@@ -1562,14 +1583,14 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     fastgltf::optional<size_t> material;
                     if (primitive < materials.size() && materials[primitive] < material_indices.size()) material = material_indices[materials[primitive]];
                     const bool whole = !lines && by_primitive.size() == 1u;
-                    push_prim(lines ? fastgltf::PrimitiveType::Lines : fastgltf::PrimitiveType::Points, std::vector{attrs}, whole ? fastgltf::optional<size_t>{} : AddDataAccessor(std::span<const uint32_t>(indices), fastgltf::AccessorType::Scalar, fastgltf::ComponentType::UnsignedInt, fastgltf::BufferTarget::ElementArrayBuffer), material);
+                    push_prim(lines ? fastgltf::PrimitiveType::Lines : fastgltf::PrimitiveType::Points, std::vector{attrs}, whole ? fastgltf::optional<size_t>{} : AddDataAccessor(std::span<const uint32_t>(indices), fastgltf::BufferTarget::ElementArrayBuffer), material);
                 }
             }
         }
 
         if (primitives.empty()) {
             const vec3 stub{0.f, 0.f, 0.f};
-            const uint32_t pos_acc = AddVec3Accessor(std::span<const vec3>(&stub, 1), true, fastgltf::BufferTarget::ArrayBuffer);
+            const uint32_t pos_acc = AddPositionAccessor(std::span{&stub, 1});
             std::vector<fastgltf::Attribute> attrs;
             attrs.emplace_back(fastgltf::Attribute{"POSITION", pos_acc});
             push_prim(fastgltf::PrimitiveType::Points, std::move(attrs));
@@ -1621,7 +1642,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             }
             const auto ibm = [&]() -> fastgltf::optional<size_t> {
                 if (skin.InverseBindMatrices.empty()) return {};
-                return AddDataAccessor(std::span<const mat4>(skin.InverseBindMatrices), fastgltf::AccessorType::Mat4, fastgltf::ComponentType::Float);
+                return AddDataAccessor(std::span<const mat4>(skin.InverseBindMatrices));
             }();
             skin_remap[{binding.Object, binding.Slot}] = asset.skins.size();
             asset.skins.emplace_back(fastgltf::Skin{.inverseBindMatrices = ibm, .skeleton = skeleton, .joints = std::move(joints), .name = named.insert(binding.Object).second && std::ranges::all_of(arm.Skins, [](const auto &s) { return s.Name.empty(); }) && !named_by_load(GetName(r, binding.Object)) ? GetName(r, binding.Object) : skin.Name});
@@ -1839,11 +1860,11 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             }
 
             const auto add_vec3 = [&](const char *name, std::span<const vec3> data) {
-                instancing.emplace_back(fastgltf::Attribute{name, AddDataAccessor(data, fastgltf::AccessorType::Vec3, fastgltf::ComponentType::Float)});
+                instancing.emplace_back(fastgltf::Attribute{name, AddDataAccessor(data)});
             };
             if (any_t) add_vec3("TRANSLATION", translations);
             if (any_r) {
-                const uint32_t acc = AddDataAccessor(std::span<const vec4>(rotations), fastgltf::AccessorType::Vec4, fastgltf::ComponentType::Float);
+                const uint32_t acc = AddDataAccessor(std::span<const vec4>(rotations));
                 instancing.emplace_back(fastgltf::Attribute{"ROTATION", acc});
             }
             if (any_s) add_vec3("SCALE", scales);
@@ -1943,7 +1964,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 .name = contact_surface->Name,
             };
             if (contact_surface->HasMeasuredProfile()) {
-                out.profile = AddDataAccessor(std::span<const float>(contact_surface->Profile), fastgltf::AccessorType::Scalar, fastgltf::ComponentType::Float);
+                out.profile = AddDataAccessor(std::span<const float>(contact_surface->Profile));
                 out.sampleSpacing = contact_surface->SampleSpacing;
             }
             // The normal map reads its image without a sampler, so its texture is the first that holds the image.
@@ -1974,11 +1995,11 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             }
 
             fastgltf::ModalModel model{
-                .frequencies = AddDataAccessor(std::span<const float>(modes->Freqs), fastgltf::AccessorType::Scalar, fastgltf::ComponentType::Float),
-                .decayRates = AddDataAccessor(std::span<const float>(decay_rates), fastgltf::AccessorType::Scalar, fastgltf::ComponentType::Float),
-                .positions = AddDataAccessor(std::span<const vec3>(modes->Positions), fastgltf::AccessorType::Vec3, fastgltf::ComponentType::Float),
-                .shapes = AddDataAccessor(std::span<const vec3>(shapes), fastgltf::AccessorType::Vec3, fastgltf::ComponentType::Float),
-                .indices = modes->Indices.empty() ? fastgltf::optional<size_t>{} : fastgltf::optional<size_t>{AddDataAccessor(std::span<const uint32_t>(modes->Indices), fastgltf::AccessorType::Scalar, fastgltf::ComponentType::UnsignedInt)},
+                .frequencies = AddDataAccessor(std::span<const float>(modes->Freqs)),
+                .decayRates = AddDataAccessor(std::span<const float>(decay_rates)),
+                .positions = AddDataAccessor(std::span<const vec3>(modes->Positions)),
+                .shapes = AddDataAccessor(std::span<const vec3>(shapes)),
+                .indices = modes->Indices.empty() ? fastgltf::optional<size_t>{} : fastgltf::optional<size_t>{AddDataAccessor(std::span<const uint32_t>(modes->Indices))},
                 .material = acoustic_material_index,
                 .name = node_name,
             };

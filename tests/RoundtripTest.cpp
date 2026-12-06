@@ -101,8 +101,6 @@ fs::path SamplePath(std::string_view relative_to_repo_root) { return fs::path{ME
 
 // The samples, by path relative to the repository root, whose documents a format loses, each with the defect.
 constexpr std::pair<std::string_view, std::string_view> Lost[]{
-    // A glTF save writes integer attributes as float accessors, which load as float attributes.
-    {"tests/fixtures/CustomAttributes/CustomAttributes.gltf", ".gltf"},
     // An unlit material's metallic and roughness and an opaque material's opacity texture, which its record holds and its MaterialX network does not, are lost in a stage.
     {"tests/fixtures/ray-tracing/behind-glass.gltf", ".usda"},
     {"tests/fixtures/ray-tracing/behind-glass.gltf", ".usdc"},
@@ -1222,7 +1220,7 @@ std::unique_ptr<SceneFixture> RoundtripEdited(const fs::path &sample, const fs::
     return reloaded;
 }
 
-void CheckCustomAttributes(state::Registry &r, bool integer_ids) {
+void CheckCustomAttributes(state::Registry &r) {
     using namespace boost::ut;
     const auto node = FirstMeshNode(r);
     expect(fatal(node != state::Null));
@@ -1239,19 +1237,26 @@ void CheckCustomAttributes(state::Registry &r, bool integer_ids) {
     };
     const auto temperature = meshes.AttributeView<float>(find("_TEMPERATURE", AttributeDomain::Vertex, AttributeType::Float));
     const auto custom = meshes.AttributeView<vec3>(find("_CUSTOM", AttributeDomain::Vertex, AttributeType::Vec3));
-    const auto id_attribute = find("_ID", AttributeDomain::Vertex, integer_ids ? AttributeType::Int : AttributeType::Float);
+    const auto ids = meshes.AttributeView<int32_t>(find("_ID", AttributeDomain::Vertex, AttributeType::Int));
     for (const auto v : mesh.vertices()) {
         const auto p = test::Position(mesh, v);
         const auto expected = 1.f + p.x + 2.f * p.y;
         expect(temperature[*v] == expected);
         expect(custom[*v] == vec3{p.x + 1.f, 2.f * p.y, -3.f});
-        const auto ids = integer_ids ? float(meshes.AttributeView<int32_t>(id_attribute)[*v]) : meshes.AttributeView<float>(id_attribute)[*v];
-        expect(ids == 7.f + expected);
+        expect(ids[*v] == 40007 + int32_t(expected));
     }
+    const auto signed_seam = meshes.AttributeView<int32_t>(find("_SIGNED_SEAM", AttributeDomain::Corner, AttributeType::Int));
     const auto seam = meshes.AttributeView<vec2>(find("_SEAM", AttributeDomain::Corner, AttributeType::Vec2));
+    std::vector<int32_t> signed_values;
     std::vector<std::pair<float, float>> seams;
-    for (const auto face : mesh.faces())
-        for (const auto corner : test::FaceHalfedges(mesh, face)) seams.emplace_back(seam[*corner].x, seam[*corner].y);
+    for (const auto face : mesh.faces()) {
+        for (const auto corner : test::FaceHalfedges(mesh, face)) {
+            signed_values.push_back(signed_seam[*corner]);
+            seams.emplace_back(seam[*corner].x, seam[*corner].y);
+        }
+    }
+    std::ranges::sort(signed_values);
+    expect(signed_values == std::vector<int32_t>{INT16_MIN, -2, -1, 0, 1, INT16_MAX});
     std::ranges::sort(seams);
     expect(seams == std::vector<std::pair<float, float>>{{0, 0}, {0, 1}, {1, 0}, {1, 1}, {5, 5}, {6, 6}});
 }
@@ -1278,25 +1283,24 @@ SceneCounts CountScene(SceneFixture &f) {
     };
 }
 
-// Each runs on the fixture's import and, with `imported` false, on the import of its export.
+// Each checks the fixture's import and the import of its export.
 struct FixtureCheck {
     std::string_view Name;
-    void (*Check)(state::Registry &, bool imported);
+    void (*Check)(state::Registry &);
 };
 
 const FixtureCheck FixtureChecks[]{
     // Custom attributes import per vertex where the weld agrees and per corner where it does not.
-    // Integers export as floats, since glTF vertex attributes have no 32-bit integers.
     {"CustomAttributes", CheckCustomAttributes},
     // The comparator ignores the default scene index, and the second scene is the default.
-    {"MultiScene", [](state::Registry &r, bool) {
+    {"MultiScene", [](state::Registry &r) {
          using namespace boost::ut;
          const auto scene = FrameScene(r);
          expect(fatal(scene != state::Null));
          expect(r.get<const Name>(scene).Value == "Night");
      }},
     // Accessor contents are opaque to the comparator, so the hand-authored model's values check its decoding.
-    {"KHR_audio_rigid_bodies", [](state::Registry &r, bool) {
+    {"KHR_audio_rigid_bodies", [](state::Registry &r) {
          using namespace boost::ut;
          const auto bell = NodeWith<ModalModes>(r);
          expect(fatal(bell != state::Null));
@@ -1308,7 +1312,7 @@ const FixtureCheck FixtureChecks[]{
          expect(m.Shapes.size() == 1u && m.Shapes[0].size() == 1u && VecEq(m.Shapes[0][0], vec3{0.3f, 0.4f, -0.6f}));
      }},
     // Shapes are mode-major on the wire, so a transposed layout swaps the two shapes checked here.
-    {"AudioModal", [](state::Registry &r, bool) {
+    {"AudioModal", [](state::Registry &r) {
          using namespace boost::ut;
          const auto node = NodeWith<ModalModes>(r);
          expect(fatal(node != state::Null));
@@ -1319,7 +1323,7 @@ const FixtureCheck FixtureChecks[]{
          expect(VecEq(m.Shapes[0][2], vec3{-0.05f, 0.06f, 0.07f}) && VecEq(m.Shapes[2][0], vec3{0.05f, -0.3f, 0.12f}));
      }},
     // The measured profile is accessor content, which the comparator skips.
-    {"AudioSurface", [](state::Registry &r, bool) {
+    {"AudioSurface", [](state::Registry &r) {
          using namespace boost::ut;
          const auto node = NodeWith<ContactSurface>(r);
          expect(fatal(node != state::Null));
@@ -1344,7 +1348,7 @@ const FixtureCheck FixtureChecks[]{
      }},
 #ifdef SURFACE_AUDIO
     // A surface without its own normal map takes its relief from the material's, against a real tangent-space normal map.
-    {"AudioSurfaceInherited", [](state::Registry &r, bool) {
+    {"AudioSurfaceInherited", [](state::Registry &r) {
          using namespace boost::ut;
          const auto node = NodeWith<ContactSurface>(r);
          expect(fatal(node != state::Null));
@@ -1498,10 +1502,10 @@ int main(int argc, const char **argv) {
 
             const auto check = std::ranges::find(FixtureChecks, sample_name, &FixtureCheck::Name);
             if (check == std::ranges::end(FixtureChecks) || !save) return;
-            check->Check(fx.R, true);
+            check->Check(fx.R);
             SceneFixture reloaded;
             if (!Load(out_path, reloaded)) return;
-            check->Check(reloaded.R, false);
+            check->Check(reloaded.R);
         };
     }
 
