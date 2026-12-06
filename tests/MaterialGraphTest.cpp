@@ -321,6 +321,34 @@ std::vector<GraphEquivalence> GraphEquivalences() {
     // A texture input a graph's image lookup computes renders as the material holding the texture does.
     const auto textures = TextureCases();
     for (const auto &c : textures) rows.push_back(TextureRow(std::format("texture {}", c.Name), c, false));
+    // A named UV read uses the same minification gradients as the first texture coordinate set.
+    const auto tiled = [](bool named, bool blend) -> Side {
+        return [=](GraphFixture &f) {
+            auto source = primitive::CreateMesh(primitive::Cube{}, true);
+            auto &uv = *source.Attrs.TexCoords0;
+            std::vector<uint32_t> words;
+            for (auto &value : uv.Values) {
+                value *= vec2{64.f};
+                words.push_back(std::bit_cast<uint32_t>(value.x));
+                words.push_back(std::bit_cast<uint32_t>(1.f - value.y));
+            }
+            source.Attrs.Custom.push_back({AttributeNameOf("st4"), AttributeType::Vec2, std::move(words), uv.Domain});
+            f.AddSourced(std::move(source));
+            const auto material = ActiveMaterial(f);
+            if (blend) Blend(f, material);
+            f.Do(AddMaterialGraph{material});
+            const auto texture = Image(f, material, {AddImage(f, Textures / "NormalTangentTest_BaseColor.png"), true}, mx::Type::Color3);
+            if (named) {
+                const auto coordinates = f.Append(material, "geompropvalue", {Text("geomprop", "st4"), Literal("default", vec2{})});
+                f.Do(Link{material, coordinates, f.Out(coordinates), texture, f.OpSocket(texture, "texcoord")});
+            }
+            LinkInput(f, material, texture, PbrInput::BaseColor);
+            return Built{material, {}};
+        };
+    };
+    rows.push_back({.Name = "minified named UV texture", .Reference = tiled(false, false), .Graphed = tiled(true, false), .Tolerance = 2});
+    rows.push_back({.Name = "ray minified named UV texture", .Reference = tiled(false, false), .Graphed = tiled(true, false), .Ray = true, .Tolerance = 2});
+    rows.push_back({.Name = "blended minified named UV texture", .Reference = tiled(false, true), .Graphed = tiled(true, true), .Tolerance = 2});
     // A checkerboard over the cube's texture coordinates renders as the checkerboard one cell over with its colors swapped, also after a tiling edit of each.
     // The edit changes the image only where the coordinates vary over the cube.
     const auto checkerboard = [](vec3 color1, vec3 color2, vec2 offset) -> Side {
@@ -549,6 +577,11 @@ std::vector<ExportCase> ExportCases() {
     cases.push_back({"image normal", textures, [](GraphFixture &f, state::Entity m) {
                          LinkInput(f, m, DecodedNormal(f, m, {ImageNamed(f, "NormalTangentTest_Normal.png")}), PbrInput::Normal);
                      }});
+    cases.push_back({.Name = "rotated normal texture", .Values = [](Fixture &f, state::Entity m) {
+                         SetField(f, m, uint16_t(Offset(&PBRMaterial::NormalTexture) + offsetof(TextureInfo, Slot)), ImageSlot(f, Textures / "NormalTangentTest_Normal.png"));
+                         SetField(f, m, uint16_t(Offset(&PBRMaterial::NormalTexture) + offsetof(TextureInfo, UvRotation)), 0.85f);
+                     },
+                     .Copies = 0u});
     cases.push_back({"layered", textures, [](GraphFixture &f, state::Entity m) {
                          LinkInput(f, m, PositionColor(f, m), PbrInput::BaseColor);
                          LinkInput(f, m, f.Append(m, "noise3d", {Literal("amplitude", .5f)}), PbrInput::Roughness);
@@ -786,7 +819,8 @@ void ValuePreviews(GraphFixture &f) {
 // Written as MaterialX and loaded again, it is the same document and renders the same image.
 void MaterialXDocuments(GraphFixture &f, GraphFixture &h) {
     const auto examples = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "lib/materialx/resources/Materials/Examples";
-    std::vector<std::filesystem::path> documents{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/materials.usda"};
+    const auto usd_fixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd";
+    std::vector<std::filesystem::path> documents{usd_fixtures / "materials.usda", usd_fixtures / "mtlx_reference.mtlx"};
     for (const auto *shader : {"StandardSurface", "OpenPbr", "GltfPbr", "UsdPreviewSurface"}) {
         for (const auto &entry : std::filesystem::directory_iterator{examples / shader})
             if (entry.path().extension() == ".mtlx") documents.push_back(entry.path());
@@ -809,6 +843,10 @@ void MaterialXDocuments(GraphFixture &f, GraphFixture &h) {
             const auto viewport = FirstViewport(f.R);
             f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Diffuse>(viewport, DiffuseLighting::RayTraced));
             for (const auto material : materials) {
+                if (path.filename() == "mtlx_reference.mtlx") {
+                    const auto &record = f.R.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[MaterialIndexOf(f.R, material)];
+                    expect(record.BaseColorTexture.Slot != InvalidSlot && (record.BaseColorTexture.Sampling & SamplingSrgb) != 0u);
+                }
                 for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
                 const auto image = f.Image();
                 f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, true));

@@ -21,6 +21,7 @@
 #include "armature/ArmatureComponents.h"
 #include "audio/AudioSamples.h"
 #include "audio/AudioSystem.h"
+#include "gltf/AnimationPointers.h"
 #include "gltf/GltfScene.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
@@ -98,20 +99,6 @@ constexpr SampleRoot SampleRoots[]{
 };
 
 fs::path SamplePath(std::string_view relative_to_repo_root) { return fs::path{MESHEDITOR_SOURCE_DIR} / relative_to_repo_root; }
-
-// The samples, by path relative to the repository root, whose documents a format loses, each with the defect.
-constexpr std::pair<std::string_view, std::string_view> Lost[]{
-    // An unlit material's metallic and roughness and an opaque material's opacity texture, which its record holds and its MaterialX network does not, are lost in a stage.
-    {"tests/fixtures/ray-tracing/behind-glass.gltf", ".usda"},
-    {"tests/fixtures/ray-tracing/behind-glass.gltf", ".usdc"},
-    {"tests/fixtures/ray-tracing/behind-glass.gltf", ".usdz"},
-    {"external/glTF-Sample-Assets/Models/DiffuseTransmissionTest/glTF/DiffuseTransmissionTest.gltf", ".usdc"},
-    {"external/glTF-Sample-Assets/Models/PointLightIntensityTest/glTF/PointLightIntensityTest.gltf", ".usdc"},
-    {"external/glTF-Sample-Assets/Models/TextureTransformMultiTest/glTF/TextureTransformMultiTest.gltf", ".usdc"},
-    // A stage loads keyed texture transforms as other channels, the offsets of extension textures and a rotation of a whole turn as none, and their materials' records with them.
-    {"external/glTF-Sample-Assets/Models/AnimationPointerUVs/glTF/AnimationPointerUVs.gltf", ".usdc"},
-    {"external/glTF-Sample-Assets/Models/PotOfCoalsAnimationPointer/glTF/PotOfCoalsAnimationPointer.gltf", ".usdc"},
-};
 
 // Exact patterns match one JSON path, while subtree patterns include descendants.
 struct Exception {
@@ -689,10 +676,31 @@ size_t CompareGltfJson(const fs::path &a_path, const fs::path &b_path, std::stri
         const auto asset_b = gltf::ParseGltfAsset(b_path);
         if (asset_a && asset_b) {
             CompareMeshGeometry(*asset_a, *asset_b, all_diffs);
-            // Channels are re-emitted in another order, so each animation compares its channel count.
+            // Material tracks on the same field with identical interpolation and key data are one editable channel.
+            const auto channel_count = [&](const fastgltf::Animation &animation) {
+                std::map<std::string_view, const fastgltf::AnimationSampler *> material_tracks;
+                const auto same_accessor = [&](size_t x, size_t y) -> bool {
+                    if (x == y) return true;
+                    if (asset_a->accessors[x].type != asset_a->accessors[y].type) return false;
+                    return std::ranges::equal(DecodeCustomAccessor(*asset_a, x), DecodeCustomAccessor(*asset_a, y));
+                };
+                size_t count = 0u;
+                for (const auto &channel : animation.channels) {
+                    const auto parsed = channel.path == fastgltf::AnimationPath::Pointer ? gltf::ParsePointer(channel.pointer) : std::nullopt;
+                    if (parsed && parsed->Row->Space == gltf::PointerSpace::Material) {
+                        const auto &track = animation.samplers[channel.samplerIndex];
+                        const auto *previous = std::exchange(material_tracks[channel.pointer], &track);
+                        if (previous != nullptr) {
+                            if (track.interpolation == previous->interpolation && same_accessor(track.inputAccessor, previous->inputAccessor) && same_accessor(track.outputAccessor, previous->outputAccessor)) continue;
+                        }
+                    }
+                    ++count;
+                }
+                return count;
+            };
             if (asset_a->animations.size() == asset_b->animations.size()) {
                 for (size_t i = 0; i < asset_a->animations.size(); ++i) {
-                    const auto count_a = asset_a->animations[i].channels.size(), count_b = asset_b->animations[i].channels.size();
+                    const auto count_a = channel_count(asset_a->animations[i]), count_b = asset_b->animations[i].channels.size();
                     if (count_a != count_b) all_diffs.emplace_back(std::format("animationChannelCounts[{}]", i), std::format("{} vs {}", count_a, count_b));
                 }
             }
@@ -1153,7 +1161,7 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(const state:
                 });
                 const auto &theirs = records_b[b.get<const Material>(eb).Index];
                 snapshot::detail::SnapNear(record, theirs);
-                if (std::memcmp(&record, &theirs, sizeof(PBRMaterial)) != 0) differ("Material record", std::format("{} differs", GetName(a, ea)));
+                if (std::memcmp(&record, &theirs, sizeof(PBRMaterial)) != 0) differ("Material record", std::format("{} differs", a.get<const Material>(ea).Name));
             }
         });
         ForEachEntity(tb, [&](state::Entity eb) {
@@ -1196,6 +1204,24 @@ void ExpectSameDocument(const fs::path &file, std::string_view format, const fs:
     const auto differences = DocumentDifferences(source->R, loaded->R);
     for (const auto &[component, found] : differences) std::println(stderr, "  {} {}: {}: {}", file.string(), format, component, found.front());
     expect(differences.empty()) << file.string() << format;
+    if (file.filename() == "materials.usda") {
+        const auto exported = usd::Open(out, false);
+        expect(fatal(exported.has_value()));
+        const auto shade_metadata = [](const usd::Stage &stage) {
+            std::set<std::tuple<std::string, std::string, std::string>> result;
+            for (const auto prim : usd::Descendants(usd::Root(stage))) {
+                const auto data = usd::Metadata(prim, "customData");
+                if (!data) continue;
+                for (const auto &[key, value] : data->Entries) {
+                    if (value.Texts.size() == 1u && (key == "purpose" || key.ends_with("Origin"))) result.emplace(usd::TypeName(prim), key, value.Texts.front());
+                }
+            }
+            return result;
+        };
+        const auto original = shade_metadata(*stage);
+        expect(original.size() == 4u);
+        expect(shade_metadata(*exported) == original);
+    }
     if (file.filename() == "ray_features.usda" && format == ".usdc") {
         // The document comparison detects an edited link rule even when its target still resolves.
         const auto lights = loaded->R.view<const LightLinks>();
@@ -1506,7 +1532,7 @@ int main(int argc, const char **argv) {
             expect(after == before) << sample_name << "persistent image diverged at byte" << std::ranges::mismatch(before, after).in1 - before.begin() << "of" << before.size() << "/" << after.size();
             CompareRegistries(sample_name, fx.R, restore_fx.R);
             for (const auto format : formats) {
-                if (!std::ranges::contains(Lost, std::pair{std::string_view{fs::relative(src, SamplePath("")).string()}, format})) ExpectSameDocument(src, format, documents);
+                ExpectSameDocument(src, format, documents);
             }
 
             const auto check = std::ranges::find(FixtureChecks, sample_name, &FixtureCheck::Name);
@@ -1525,6 +1551,17 @@ int main(int argc, const char **argv) {
         std::ranges::replace(name, '.', '_');
         boost::ut::test(name) = [&tmp_root, stage, relative] {
             for (const auto format : UsdFormats) ExpectSameDocument(stage, format, tmp_root / relative);
+            if (stage.filename() == "materials.usda") {
+                SceneFixture materials;
+                expect(fatal(LoadFile(materials, stage, tmp_root / "dispersion.project")));
+                const auto out = tmp_root / "materials.gltf";
+                expect(fatal(gltf::SaveGltf(out, materials.R).has_value()));
+                const auto asset = gltf::ParseGltfAsset(out);
+                expect(fatal(asset.has_value()));
+                const auto material = std::ranges::find_if(asset->materials, [](const auto &m) { return m.name == "OpenPbr"; });
+                expect(fatal(material != asset->materials.end()));
+                expect(material->dispersion.value_or(0.f) == 10000000.f);
+            }
         };
     }
 

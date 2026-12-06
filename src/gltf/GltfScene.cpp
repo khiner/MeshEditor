@@ -2160,12 +2160,7 @@ bool ImportAnimations(state::Registry &r, const fastgltf::Asset &asset, const Im
         if (resolved.empty()) continue;
         const auto index = uint32_t(animations.Names.size());
         animations.Names.emplace_back(anim.name);
-        for (auto &[entity, channel] : resolved) {
-            auto &clips = r.get_or_emplace<AnimationClips>(entity);
-            auto *clip = clips.Find(index);
-            if (!clip) clip = &clips.Clips.emplace_back(AnimationClip{.Animation = index});
-            clip->Channels.emplace_back(std::move(channel));
-        }
+        animation::InstallImportedChannels(r, index, resolved);
         any = true;
     }
     if (!had_animations) animations.Active = 0;

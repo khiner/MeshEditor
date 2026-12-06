@@ -56,6 +56,9 @@ std::string PrimName(std::string_view);
 inline constexpr std::string_view MeshEditorNamespace{"mesheditor:"};
 // MeshEditor's attribute marking a prim without a transform of its own as part of its parent prim's object: a gprim as its geometry, or a guide gprim as its collider.
 inline constexpr std::string_view PartOfParentName{"mesheditor:partOfParent"};
+// Relative keys for a material's surface shader and node graph in KeptPrims.
+inline constexpr std::string_view SurfaceShaderKey{"Surface"};
+inline constexpr std::string_view MaterialNodeGraphKey{"NodeGraph"};
 // Whether the load maps the prim's property into MeshEditor's components, which leaves each other authored property to its kept data.
 bool Mapped(Prim, std::string_view property);
 // What the load keeps of the prim: its type, the API schemas and metadata it does not interpret, and each authored property `Mapped` leaves.

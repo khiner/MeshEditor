@@ -70,7 +70,7 @@ inline void SurfaceFields(const thread SurfaceCorners &corners, uint needs, floa
 // `uvs` holds each corner's coordinates in each texture coordinate set, and `sets` a bit per set the triangle's mesh has.
 // `texcoords` takes each set's coordinates with V down, then their derivatives along x, then along y, and a set the mesh lacks reads zero.
 // The neighbors share the point's elements, frame, time and image table.
-inline void WeightedSurfacePoint(const thread SurfaceCorners &corners, const thread float2 (&uvs)[4][3], uint sets, PerspectiveWeights weights, uint needs, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
+inline void WeightedSurfacePoint(const thread SurfaceCorners &corners, const thread float2 (&uvs)[4][3], uint sets, PerspectiveWeights weights, uint needs, bool attributes, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
     SurfaceFields(corners, needs, weights.Value, p);
     for (uint s = 0u; s < 4u && (needs & OpNeedsTexcoords); ++s) {
         texcoords[s] = texcoords[4u + s] = texcoords[8u + s] = p.Texcoords[s] = float2(0.0f);
@@ -82,7 +82,11 @@ inline void WeightedSurfacePoint(const thread SurfaceCorners &corners, const thr
     for (uint axis = 0u; axis < 2u; ++axis) {
         thread OpPoint &neighbor = neighbors[axis];
         neighbor = p;
-        SurfaceFields(corners, needs, weights.Value + (axis == 0u ? weights.Dx : weights.Dy), neighbor);
+        const float3 adjacent = weights.Value + (axis == 0u ? weights.Dx : weights.Dy);
+        SurfaceFields(corners, needs, adjacent, neighbor);
+        if (attributes) {
+            for (uint c = 0u; c < 3u; ++c) neighbor.Weights[c] = adjacent[c];
+        }
         NeighborTexcoords(neighbor, texcoords, axis, sets, needs);
     }
 }
@@ -113,7 +117,7 @@ inline void PixelSurfacePoint(const thread Scene &scene, const thread ResolvedVi
     }
     const PerspectiveWeights weights = TriangleWeights(pixel, clip[0], clip[1], clip[2], float2(scene.View.ViewportSize));
     if (attributes) SurfaceElements(p, scene.B, attributes, triangle.CornerIds, triangle.VertexIds, scene.CornerFace(draw, triangle.CornerIds[0]), weights.Value);
-    WeightedSurfacePoint(corners, uvs, sets, weights, needs, p, neighbors, texcoords);
+    WeightedSurfacePoint(corners, uvs, sets, weights, needs, attributes != nullptr, p, neighbors, texcoords);
 }
 
 // Fills the point at a ray hit with the fields `needs` asks for, in its object's space, at the hit's instance, primitive and barycentric coordinates.
@@ -154,6 +158,10 @@ inline void HitSurfacePoint(const thread Scene &scene, const thread RayGeometry 
         thread OpPoint &neighbor = neighbors[axis];
         neighbor = p;
         if (needs & OpNeedsPosition) neighbor.Position = p.Position + (corners.Position[axis + 1u] - corners.Position[0]) * footprint;
+        if (attributes) {
+            neighbor.Weights[0] -= footprint;
+            neighbor.Weights[axis + 1u] += footprint;
+        }
         NeighborTexcoords(neighbor, texcoords, axis, 0xFu, needs);
     }
 }

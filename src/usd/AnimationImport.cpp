@@ -203,12 +203,7 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
         const auto index = uint32_t(animations.Names.size());
         if (index == 0) animations.Active = 0;
         animations.Names.emplace_back(std::move(name));
-        for (auto &[entity, channel] : resolved) {
-            auto &clips = r.get_or_emplace<AnimationClips>(entity);
-            auto *clip = clips.Find(index);
-            if (!clip) clip = &clips.Clips.emplace_back(AnimationClip{.Animation = index});
-            clip->Channels.emplace_back(std::move(channel));
-        }
+        animation::InstallImportedChannels(r, index, resolved);
     }
     // Frame one shows the stage's start time code.
     const double seconds = time.End > time.Start ? (time.End - time.Start) / time.TimeCodesPerSecond : resolved.empty() ? 0.0 :

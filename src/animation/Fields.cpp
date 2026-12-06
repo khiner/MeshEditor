@@ -6,7 +6,6 @@
 #include "render/GpuBufferOps.h"
 #include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
-#include "render/MaterialTextureSchema.h"
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"
 
@@ -23,9 +22,12 @@ bool ForChannelComponent(state::TypeKey key, auto &&f) {
 bool NearlyEqual(float a, float b) { return std::abs(a - b) <= 1e-5f * std::max({1.f, std::abs(a), std::abs(b)}); }
 } // namespace
 
-uint16_t TextureSlotOffset(uint8_t texture) {
-    PBRMaterial m;
-    return uint16_t(reinterpret_cast<const std::byte *>(&MaterialTextureSlots[texture].Get(m)) - reinterpret_cast<const std::byte *>(&m));
+std::array<ChannelTarget, 3> TextureTransformTargets(const PBRMaterial &record, const TextureInfo &texture) {
+    const auto target = [&](const auto &value) {
+        using Field = std::remove_cvref_t<decltype(value)>;
+        return ChannelTarget{StoreOf<PBRMaterial>(), uint16_t(reinterpret_cast<const std::byte *>(&value) - reinterpret_cast<const std::byte *>(&record)), FieldCount<Field>(), FieldKind<Field>()};
+    };
+    return {target(texture.UvOffset), target(texture.UvScale), target(texture.UvRotation)};
 }
 
 ChannelTarget WeightsTarget(const state::Registry &r, state::Entity e) {

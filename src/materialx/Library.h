@@ -165,8 +165,6 @@ struct SurfaceInput {
     std::string Name;
     mx::Type Type;
     std::variant<Value, uint32_t> Source; // A value, or the graph output of that index
-    // A graph output holding a normal in the surface's tangent frame with components in [-1, 1], which the input reads through a normalmap of it mapped to [0, 1].
-    bool TangentNormal{};
     bool operator==(const SurfaceInput &) const = default;
 };
 struct MaterialDocument {
@@ -180,8 +178,14 @@ struct MaterialDocument {
 };
 // The glTF material properties gltf_pbr has no input for, each by the name and type such an input would have.
 inline constexpr std::array GltfExtensionInputs{TypedInput{"dispersion", Type::Float}, TypedInput{"diffuse_transmission", Type::Float}, TypedInput{"diffuse_transmission_color", Type::Color3}};
-// The alpha below which an unlit surface is cut away, which surface_unlit has no input for.
-inline constexpr std::array UnlitExtensionInputs{TypedInput{"alpha_cutoff", Type::Float}};
+// The editable material inputs surface_unlit has no input for.
+inline constexpr std::array UnlitExtensionInputs{
+    TypedInput{"alpha_cutoff", Type::Float},
+    TypedInput{"alpha_mode", Type::Integer},
+    TypedInput{"alpha", Type::Float},
+    TypedInput{"metallic", Type::Float},
+    TypedInput{"roughness", Type::Float},
+};
 // The magnification, minification and mip filters of a sampler, which image's one filtertype has no input for, each "nearest" or "linear", and the mip filter also "none".
 inline constexpr std::array ImageExtensionInputs{TypedInput{"magfilter", Type::String}, TypedInput{"minfilter", Type::String}, TypedInput{"mipfilter", Type::String}};
 // The extension inputs of the node.

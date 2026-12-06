@@ -961,18 +961,12 @@ xml::Element InputElement(std::string name, Type type, std::initializer_list<xml
     return input;
 }
 
-// The element of a node of declaration `d` named `name` with the input elements.
-xml::Element NodeElement(const Declaration &d, std::string name, std::vector<xml::Element> inputs = {}) {
+// The element of a node of declaration `d` named `name`.
+xml::Element NodeElement(const Declaration &d, std::string name) {
     const auto type = d.Outputs.size() == 1u ? Name(d.Outputs.front().Type) : Name(Type::MultiOutput);
-    return {.Name = d.Node, .Attributes = {{"name", std::move(name)}, {"type", std::string{type}}, {"nodedef", d.Name}}, .Children = std::move(inputs)};
+    return {.Name = d.Node, .Attributes = {{"name", std::move(name)}, {"type", std::string{type}}, {"nodedef", d.Name}}};
 }
 
-// The element of a node of `node` named `name` taking a vector3 and a float, which maps a normal between [-1, 1] and [0, 1].
-xml::Element NormalElement(const Library &lib, std::string_view node, std::string name, std::vector<xml::Element> inputs) {
-    const auto first = node == "normalmap" ? "in" : "in1", second = node == "normalmap" ? "scale" : "in2";
-    const auto declaration = *FindDeclaration(lib, node, std::array{TypedInput{first, Type::Vector3}, TypedInput{second, Type::Float}}, Type::Vector3);
-    return NodeElement(lib.Declarations[declaration], std::move(name), std::move(inputs));
-}
 } // namespace
 
 std::string WriteMaterial(const Library &lib, const MaterialDocument &material, std::span<const xml::Element> definitions) {
@@ -1000,23 +994,7 @@ std::string WriteMaterial(const Library &lib, const MaterialDocument &material, 
     for (uint32_t o = 0; o < material.Outputs.size(); ++o) {
         const auto &name = material.Outputs[o].first;
         xml::Element output{.Name = "output", .Attributes = {{"name", name}, {"type", std::string{Name(material.Outputs[o].second)}}}};
-        const bool tangent_normal = std::ranges::any_of(material.Surface, [&](const SurfaceInput &input) {
-            const auto *index = std::get_if<uint32_t>(&input.Source);
-            return input.TangentNormal && index && *index == o;
-        });
-        if (tangent_normal) {
-            // The normal maps to [0, 1] as its half plus a half, which normalmap reads in the tangent frame.
-            const auto scaled = name + "_scaled", encoded = name + "_encoded", mapped = name + "_map";
-            const auto half = InputElement("in2", Type::Float, {{"value", "0.5"}});
-            auto normal = InputElement("in1", Type::Vector3, {});
-            link(normal, std::get<NodeOutput>(graph.Outputs[o]));
-            nodegraph.Children.push_back(NormalElement(lib, "multiply", scaled, {std::move(normal), half}));
-            nodegraph.Children.push_back(NormalElement(lib, "add", encoded, {InputElement("in1", Type::Vector3, {{"nodename", scaled}}), half}));
-            nodegraph.Children.push_back(NormalElement(lib, "normalmap", mapped, {InputElement("in", Type::Vector3, {{"nodename", encoded}})}));
-            output.Attributes.push_back({"nodename", mapped});
-        } else {
-            link(output, std::get<NodeOutput>(graph.Outputs[o]));
-        }
+        link(output, std::get<NodeOutput>(graph.Outputs[o]));
         nodegraph.Children.push_back(std::move(output));
     }
     root.Children.push_back(std::move(nodegraph));

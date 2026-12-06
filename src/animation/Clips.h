@@ -4,14 +4,17 @@
 #include "state/Entity.h"
 
 #include <span>
+#include <utility>
 
-// Queries over clip data.
 namespace animation {
 const AnimationClips *ClipsOf(const state::Registry &, state::Entity);
 std::vector<state::Entity> AnimatedEntities(const state::Registry &);
 
 // The entity's clip in the scene's active animation.
 const AnimationClip *ActiveClip(const state::Registry &, const AnimationClips &);
+
+// Moves imported channels into their entities' clips, canonicalizing independent material writes.
+void InstallImportedChannels(state::Registry &, uint32_t animation, std::span<std::pair<state::Entity, AnimationChannel>>);
 
 // Interpolates the channel at `seconds`, holding the first and last key outside the keyed range.
 void EvaluateChannel(const AnimationChannel &, float seconds, std::span<float> out);

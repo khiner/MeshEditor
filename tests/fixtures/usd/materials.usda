@@ -520,6 +520,8 @@ def Scope "Materials"
             uniform token info:id = "ND_open_pbr_surface_surfaceshader"
             float3 inputs:geometry_normal.connect = </Materials/OpenPbr/Map.outputs:out>
             float inputs:geometry_opacity = 0.5
+            float inputs:transmission_dispersion_abbe_number = 0
+            float inputs:transmission_dispersion_scale = 0.5
             token outputs:surface
         }
 
@@ -586,6 +588,167 @@ def Scope "Materials"
             float3 outputs:out
         }
     }
+    def Material "FiveUvSets" (
+        customData = {
+            string purpose = "Texture coordinate testing"
+        }
+    )
+    {
+        asset inputs:texture = @./materials/orm.png@
+        token outputs:surface.connect = </Materials/FiveUvSets/Surface.outputs:surface>
+
+        def Shader "Surface" (
+            customData = {
+                string surfaceOrigin = "Standard preview surface"
+            }
+        )
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor.connect = </Materials/FiveUvSets/Base.outputs:rgb>
+            float inputs:metallic.connect = </Materials/FiveUvSets/Metal.outputs:b>
+            float inputs:roughness.connect = </Materials/FiveUvSets/Rough.outputs:g>
+            float inputs:occlusion.connect = </Materials/FiveUvSets/Occlusion.outputs:r>
+            color3f inputs:emissiveColor.connect = </Materials/FiveUvSets/Coordinates.outputs:emission>
+            token outputs:surface
+        }
+
+        def Shader "Base"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file.connect = </Materials/FiveUvSets.inputs:texture>
+            token inputs:sourceColorSpace = "raw"
+            token inputs:wrapS = "repeat"
+            token inputs:wrapT = "repeat"
+            float2 inputs:st.connect = </Materials/FiveUvSets/Uv0.outputs:result>
+            float3 outputs:rgb
+        }
+
+        def Shader "Uv0"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "st"
+            float2 outputs:result
+        }
+
+        def Shader "Metal"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file.connect = </Materials/FiveUvSets.inputs:texture>
+            token inputs:sourceColorSpace = "raw"
+            token inputs:wrapS = "repeat"
+            token inputs:wrapT = "repeat"
+            float2 inputs:st.connect = </Materials/FiveUvSets/Uv1.outputs:result>
+            float outputs:b
+        }
+
+        def Shader "Uv1"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "st1"
+            float2 outputs:result
+        }
+
+        def Shader "Rough"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file.connect = </Materials/FiveUvSets.inputs:texture>
+            token inputs:sourceColorSpace = "raw"
+            token inputs:wrapS = "repeat"
+            token inputs:wrapT = "repeat"
+            float2 inputs:st.connect = </Materials/FiveUvSets/Uv2.outputs:result>
+            float outputs:g
+        }
+
+        def Shader "Uv2"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "st2"
+            float2 outputs:result
+        }
+
+        def Shader "Occlusion"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file.connect = </Materials/FiveUvSets.inputs:texture>
+            token inputs:sourceColorSpace = "raw"
+            token inputs:wrapS = "repeat"
+            token inputs:wrapT = "repeat"
+            float2 inputs:st.connect = </Materials/FiveUvSets/Uv3.outputs:result>
+            float outputs:r
+        }
+
+        def Shader "Uv3"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "st3"
+            float2 outputs:result
+        }
+
+        def NodeGraph "Coordinates" (
+            customData = {
+                string graphOrigin = "Named attribute texture coordinates"
+            }
+        )
+        {
+            float3 outputs:emission.connect = </Materials/FiveUvSets/Coordinates/Tint.outputs:out>
+
+            def Shader "Tint" (
+                customData = {
+                    string shaderOrigin = "Authored emission multiplier"
+                }
+            )
+            {
+                uniform token info:id = "ND_multiply_color3"
+                color3f inputs:in1.connect = </Materials/FiveUvSets/Coordinates/Emission.outputs:rgb>
+                color3f inputs:in2 = (0.75, 0.6, 0.5)
+                color3f outputs:out
+            }
+
+            def Shader "Emission"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file.connect = </Materials/FiveUvSets.inputs:texture>
+                token inputs:sourceColorSpace = "raw"
+                token inputs:wrapS = "repeat"
+                token inputs:wrapT = "repeat"
+                float2 inputs:st.connect = </Materials/FiveUvSets/Coordinates/Uv4.outputs:result>
+                float3 outputs:rgb
+            }
+
+            def Shader "Uv4"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st4"
+                float2 outputs:result
+            }
+        }
+    }
+}
+
+def Mesh "FiveUvSets" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+)
+{
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    rel material:binding = </Materials/FiveUvSets>
+    uniform token subdivisionScheme = "none"
+    texCoord2f[] primvars:st = [(0, 0), (1, 0), (0, 1)] (
+        interpolation = "vertex"
+    )
+    texCoord2f[] primvars:st1 = [(0, 0), (1, 0), (0, 1)] (
+        interpolation = "vertex"
+    )
+    texCoord2f[] primvars:st2 = [(0, 0), (1, 0), (0, 1)] (
+        interpolation = "vertex"
+    )
+    texCoord2f[] primvars:st3 = [(0, 0), (1, 0), (0, 1)] (
+        interpolation = "vertex"
+    )
+    texCoord2f[] primvars:st4 = [(0.25, 0.75), (0.75, 0.75), (0.25, 0.25)] (
+        interpolation = "vertex"
+    )
 }
 
 class "Asset"

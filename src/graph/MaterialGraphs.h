@@ -1,5 +1,6 @@
 #pragma once
 
+#include "animation/AnimationData.h"
 #include "gpu/MaterialPattern.h"
 #include "graph/Cook.h"
 #include "materialx/Library.h"
@@ -14,6 +15,9 @@ struct PBRMaterial;
 namespace state {
 struct Registry;
 } // namespace state
+namespace usd {
+struct KeptPrim;
+} // namespace usd
 
 namespace graph {
 // Derived on a material entity whose graph links a Surface input: the program the linked inputs compile to on the surface domain, which graphs of the same shape share.
@@ -46,12 +50,20 @@ bool HasPreviewValue(state::Registry &, state::Entity material, std::span<const 
 void ShowNodeValue(state::Registry &, state::Registry &borrower, state::Entity material, std::span<const state::Entity> path);
 // The name of a Surface input in the shader of the record's model: gltf_pbr's, or open_pbr_surface's, which is empty for an input open_pbr_surface lacks.
 std::string_view SurfaceInputName(PbrInput, bool open_pbr);
+struct MaterialXInputChannel {
+    uint32_t Node, Port;
+    ChannelTarget Target;
+};
+struct MaterialXAuthoring {
+    std::vector<MaterialXInputChannel> Channels;
+    std::map<uint32_t, const usd::KeptPrim *> ShaderMetadata;
+};
 // The material as a MaterialX document: its graph's op nodes as MaterialX nodes, a graph output for each linked Surface input, and the record's values for the shader inputs no output computes.
 // The shader is surface_unlit for an unlit record, open_pbr_surface for an OpenPbr record, and else gltf_pbr.
 // An input a texture of the material scales reads a graph output of the texture's image node, under its coordinate set, texture transform, sampler address modes and channel.
 // A texture whose transform a channel of the material's animations keys holds its transform's nodes at any value, so the document's shape is the same at every time.
 // A subgraph's nodes are written in place of the subgraph node, and a blur reads as its input, as the material computes them.
-std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Registry &, state::Entity material, const PBRMaterial &record);
+std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Registry &, state::Entity material, const PBRMaterial &record, MaterialXAuthoring *authoring = nullptr);
 // The MaterialX document text of the material, holding the subgraphs of MeshEditor's own nodes it uses.
 std::expected<std::string, std::string> WriteMaterialX(const state::Registry &, state::Entity material);
 // An input a material's node graph computes, evaluated at each texel of a Width by Height grid: over the first texture coordinates of Mesh, or with a null Mesh over the unit square of texture coordinates, where the input's values depend on no mesh.

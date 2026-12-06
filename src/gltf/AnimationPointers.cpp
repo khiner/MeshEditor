@@ -14,7 +14,6 @@
 namespace gltf {
 namespace {
 using animation::Target;
-using animation::TextureTarget;
 
 template<animation::KeyableField F>
 ChannelTarget MaterialTarget(std::ptrdiff_t offset) {
@@ -73,11 +72,13 @@ std::vector<PointerRow> BuildRows() {
         const auto offset = action::detail::MemPtrOffset(extension.Ours);
         detail::ForEachMaterialField(extension, [&](const auto &field) { MaterialRow(rows, prefix, offset, field); });
     });
-    for (uint8_t slot = 0; slot < MTS_Count; ++slot) {
-        const auto prefix = std::format("/materials/{{}}/{}/extensions/KHR_texture_transform/", MaterialTextureSlots[slot].Pointer);
-        rows.emplace_back(prefix + "offset", Material, TextureTarget(slot, &TextureInfo::UvOffset));
-        rows.emplace_back(prefix + "scale", Material, TextureTarget(slot, &TextureInfo::UvScale));
-        rows.emplace_back(prefix + "rotation", Material, TextureTarget(slot, &TextureInfo::UvRotation));
+    PBRMaterial material;
+    for (const auto &slot : MaterialTextureSlots) {
+        const auto prefix = std::format("/materials/{{}}/{}/extensions/KHR_texture_transform/", slot.Pointer);
+        const auto [offset, scale, rotation] = animation::TextureTransformTargets(material, slot.Get(material));
+        rows.emplace_back(prefix + "offset", Material, offset);
+        rows.emplace_back(prefix + "scale", Material, scale);
+        rows.emplace_back(prefix + "rotation", Material, rotation);
     }
     return rows;
 }

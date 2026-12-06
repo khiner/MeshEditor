@@ -176,7 +176,7 @@ It reads them with [USDKit](https://developer.apple.com/documentation/usdkit), A
 | Subdivision surfaces | A Subdivision Surface node with creases, corners, holes and boundary rules |
 | Native instances and PointInstancer | Instances |
 | UsdShade materials | UsdPreviewSurface and MaterialX `gltf_pbr`, `standard_surface` and `open_pbr_surface`, with other nodes as a material graph |
-| Textures | UsdUVTexture and MaterialX images, with UDIM tiles and color spaces |
+| Textures | UsdUVTexture and MaterialX images, with UDIM tiles, named UV sets and inherited color spaces |
 | UsdGeom cameras | Cameras |
 | UsdLux | Distant, sphere, disk, rect and dome lights, with light and shadow links |
 | UsdSkel | Armatures, skins, blend shapes and skeletal animation |

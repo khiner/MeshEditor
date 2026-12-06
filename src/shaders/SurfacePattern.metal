@@ -159,6 +159,7 @@ inline void FragmentSurfacePoint(const thread MeshletPatternVaryings &in, uint n
     constant VisibilityShadingPushConstants &pc [[buffer(BufferIndex_PushConstants)]],
     OpPrograms programs [[buffer(BufferIndex_PatternPrograms)]]
 ) {
+    const float3 weights_dx = dfdx(weights), weights_dy = dfdy(weights);
     const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[in.MaterialIndex];
     OpPoint p, neighbors[2];
     float2 texcoords[12];
@@ -169,7 +170,10 @@ inline void FragmentSurfacePoint(const thread MeshletPatternVaryings &in, uint n
         const Scene scene{bindless, view, theme, workspace};
         const MeshletTriangleCorners triangle = ResolveMeshletCorners(scene, resolved.Draw, resolved.Payloads, resolved.Meshlet, resolved.Triangle, resolved.LocalTriangle);
         SurfaceElements(p, bindless, PatternAttributes(bindless, pattern, resolved.Instance.Mesh), triangle.CornerIds, triangle.VertexIds, scene.CornerFace(resolved.Draw, triangle.CornerIds[0]), weights);
-        for (uint axis = 0u; axis < 2u && (pattern.Program.Needs & OpNeedsNeighbors); ++axis) SurfaceElements(neighbors[axis], bindless, p.Attributes, triangle.CornerIds, triangle.VertexIds, p.Face, weights);
+        if (pattern.Program.Needs & OpNeedsNeighbors) {
+            SurfaceElements(neighbors[0], bindless, p.Attributes, triangle.CornerIds, triangle.VertexIds, p.Face, weights + weights_dx);
+            SurfaceElements(neighbors[1], bindless, p.Attributes, triangle.CornerIds, triangle.VertexIds, p.Face, weights + weights_dy);
+        }
     }
     device uint *words = BindlessBufferMutable(uint, bindless, view.PatternWordSlot);
     const uint entry = atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(words), 1u, memory_order_relaxed);

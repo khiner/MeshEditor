@@ -1,8 +1,8 @@
 <?xml version="1.0"?>
-<materialx version="1.39">
+<materialx version="1.39" colorspace="srgb_texture">
   <nodegraph name="NG_checker">
     <image name="base_image" type="color3">
-      <input name="file" type="filename" value="package_texture.png" colorspace="srgb_texture" />
+      <input name="file" type="filename" value="package_texture.png" />
     </image>
     <output name="out_color" type="color3" nodename="base_image" />
   </nodegraph>

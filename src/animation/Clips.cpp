@@ -1,8 +1,11 @@
 #include "animation/Clips.h"
 #include "TransformMath.h"
 
+#include "animation/Fields.h"
 #include "scene/Entity.h"
 #include "scene/Instance.h"
+
+#include <set>
 
 namespace animation {
 namespace {
@@ -12,11 +15,48 @@ uint32_t FindKeyframe(std::span<const float> times, float t) {
     if (t >= times.back()) return times.size() - 2;
     return std::distance(times.begin(), std::ranges::upper_bound(times, t)) - 1;
 }
+
+// Orders independent material fields and merges only repeated identical writes, preserving overlapping writes.
+void CanonicalizeImportedMaterialChannels(AnimationClip &clip) {
+    auto &channels = clip.Channels;
+    if (std::ranges::any_of(channels, [](const auto &channel) {
+            const auto &t = channel.Target;
+            return t.Component != StoreOf<PBRMaterial>() || t.Count == 0 || t.Offset % sizeof(float) != 0 || t.Offset + t.Count * sizeof(float) > sizeof(PBRMaterial);
+        })) return;
+    std::array<int32_t, sizeof(PBRMaterial) / sizeof(float)> last_write;
+    last_write.fill(-1);
+    uint32_t kept = 0u;
+    bool overlaps = false;
+    for (uint32_t i = 0u; i < channels.size(); ++i) {
+        const auto &channel = channels[i];
+        const auto words = std::span{last_write}.subspan(channel.Target.Offset / sizeof(float), channel.Target.Count);
+        const auto previous = words.front();
+        if (previous >= 0 && channels[previous] == channel && std::ranges::all_of(words, [previous](int32_t n) { return n == previous; })) continue;
+        overlaps |= std::ranges::any_of(words, [](int32_t n) { return n >= 0; });
+        std::ranges::fill(words, int32_t(kept));
+        if (kept != i) channels[kept] = std::move(channels[i]);
+        ++kept;
+    }
+    channels.resize(kept);
+    if (!overlaps) std::ranges::sort(channels, {}, [](const auto &channel) { return channel.Target.Offset; });
+}
 } // namespace
 
 const AnimationClips *ClipsOf(const state::Registry &r, state::Entity e) {
     return r.try_get<const AnimationClips>(SourceOfCopy(r, e));
 }
+void InstallImportedChannels(state::Registry &r, uint32_t animation, std::span<std::pair<state::Entity, AnimationChannel>> channels) {
+    std::set<state::Entity> material_owners;
+    for (auto &[entity, channel] : channels) {
+        auto &clips = r.get_or_emplace<AnimationClips>(entity);
+        auto *clip = clips.Find(animation);
+        if (!clip) clip = &clips.Clips.emplace_back(AnimationClip{.Animation = animation});
+        if (channel.Target.Component == StoreOf<PBRMaterial>()) material_owners.insert(entity);
+        clip->Channels.push_back(std::move(channel));
+    }
+    for (const auto entity : material_owners) CanonicalizeImportedMaterialChannels(*r.edit<AnimationClips>(entity).Find(animation));
+}
+
 std::vector<state::Entity> AnimatedEntities(const state::Registry &r) {
     auto entities = SortedEntities(r.view<const AnimationClips>());
     for (const auto e : r.view<const CopyOf>())

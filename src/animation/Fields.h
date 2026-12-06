@@ -41,13 +41,8 @@ ChannelTarget Target() {
     return {StoreOf<action::detail::first_class<Ms...>>(), action::detail::FieldOffset<Ms...>(), FieldCount<F>(), FieldKind<F>()};
 }
 
-// Byte offset of a texture slot's TextureInfo within PBRMaterial.
-uint16_t TextureSlotOffset(uint8_t texture);
-// A texture transform field of a material's texture slot.
-template<KeyableField F>
-ChannelTarget TextureTarget(uint8_t texture, F TextureInfo::*field) {
-    return {state::Key<Material>(), uint16_t(TextureSlotOffset(texture) + action::detail::MemPtrOffset(field)), FieldCount<F>(), FieldKind<F>()};
-}
+// The targets of a texture's UV offset, scale and rotation in its material record.
+std::array<ChannelTarget, 3> TextureTransformTargets(const PBRMaterial &, const TextureInfo &);
 
 // The entity's morph weights, or a zero-count target for an entity without them.
 ChannelTarget WeightsTarget(const state::Registry &, state::Entity);

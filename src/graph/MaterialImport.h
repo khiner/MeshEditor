@@ -34,6 +34,7 @@ struct ShadeNetwork;
 // The materials and images one import builds, which materials reading one file share.
 // Networks and Heads hold what the import read ahead of building them.
 struct MaterialImport {
+    std::string DocumentColorSpace;
     std::map<std::string, ImportedMaterial, std::less<>> Materials; // By Material prim path
     std::map<std::string, ImportedImage, std::less<>> Images; // By resolved file
     std::map<std::string, std::shared_ptr<const ShadeNetwork>, std::less<>> Networks; // By Material prim path
