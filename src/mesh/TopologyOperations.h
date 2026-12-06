@@ -32,12 +32,13 @@ std::vector<MeshTopologyTask> SmoothSurfaceTasks(const Mesh &, uint32_t cuts);
 // AddsHoles holds whether the plan added the record's hole attribute, for boundary faces the rules drop.
 struct SubdivisionPlan {
     std::vector<MeshTopologyTask> Levels;
+    uint32_t HoleAttribute;
     bool AddsHoles;
 };
 SubdivisionPlan PlanSubdivision(MeshStore &, uint32_t id, uint32_t levels, const SubdivisionRules &);
 // The deletion of the faces the record's hole attribute marks once the plan's levels completed, or none without such faces.
 // Releases the attribute the plan added.
-std::optional<MeshTopologyTask> HoleTask(MeshStore &, uint32_t id, const SubdivisionPlan &);
+std::optional<MeshTopologyTask> HoleTask(MeshStore &, uint32_t id, uint32_t attribute, bool temporary);
 // The hull of the selected vertices in place of the selection, or none when fewer than four are selected or they are degenerate.
 std::vector<MeshTopologyTask> ConvexHullTasks(state::Registry &, const Mesh &, const GeometrySelection &);
 // Records the hull request in the record's lane of the chain, which joins the other pending lanes' requests in one quickhull once the chain submits, and calls `then` with the tasks.

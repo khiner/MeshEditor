@@ -467,7 +467,7 @@ std::vector<std::pair<uint32_t, NamedAttributeRef>> SourceAttributeRefs(const Me
     return refs;
 }
 
-void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t output, std::span<const std::pair<uint32_t, NamedAttributeRef>> sources, BufferArena<uint32_t> &scratch, MeshTopologyJob &job) {
+void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t output, uint32_t boundary_mask, std::span<const std::pair<uint32_t, NamedAttributeRef>> sources, BufferArena<uint32_t> &scratch, MeshTopologyJob &job) {
     const auto read = [&](const NamedAttribute &entry) {
         const auto attribute = meshes.FindAttribute(source, entry.NameView());
         if (attribute == InvalidOffset || meshes.GetAttribute(attribute).Type != entry.Type || meshes.GetAttribute(attribute).Domain != entry.Domain) return NamedAttributeRef{};
@@ -475,7 +475,7 @@ void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t
     };
     std::vector<TopologyAttribute> attributes;
     const bool subdivides = job.Op == MeshTopologyOp::Subdivide && (job.Flags & TopologyFlagFacePoints);
-    const bool creased = subdivides && (job.Flags & TopologyFlagCreased), holes = subdivides && (job.Flags & TopologyFlagBoundaryHoles);
+    const bool creased = subdivides && (job.Flags & TopologyFlagCreased);
     for (uint32_t d = 0u; d < job.AttributeEnds.size(); ++d) {
         meshes.ForEachNamedAttribute(output, [&](uint32_t attribute, const NamedAttribute &entry) {
             if (uint32_t(entry.Domain) != d) return;
@@ -484,8 +484,8 @@ void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t
             if (IsSubdivisionAttribute(entry)) {
                 if (creased && name == EdgeCreaseName) job.CreaseEdgeAttribute = index;
                 if (creased && name == VertexCreaseName) job.CreaseVertexAttribute = index;
-                if (holes && name == HoleName) job.HoleAttribute = index;
             }
+            if (attribute == boundary_mask) job.HoleAttribute = index;
             attributes.push_back({.Type = entry.Type, .Source = read(entry), .Destination = meshes.AttributeRef(attribute), .Default = entry.Default});
         });
         job.AttributeEnds[d] = uint32_t(attributes.size());
@@ -559,7 +559,7 @@ struct MeshTopologyEdit::Closures {
 };
 
 MeshTopologyEdit::MeshTopologyEdit(mtl::ComputeChain &chain, const MeshTopologyTask &task)
-    : Chain{chain}, SourceId{task.SourceId}, StoreId{task.SourceId}, Op{task.Op}, SelectionOutput{task.SelectionOutput}, StoreSelectionSource{task.StoreSelectionSource}, NodeOutputs{task.NodeOutputs}, Places{task.Places} {}
+    : Chain{chain}, SourceId{task.SourceId}, StoreId{task.SourceId}, Op{task.Op}, SelectionOutput{task.SelectionOutput}, StoreSelectionSource{task.StoreSelectionSource}, NodeOutputs{task.NodeOutputs}, BoundaryHoleAttribute{task.BoundaryHoleAttribute}, Places{task.Places} {}
 MeshTopologyEdit::MeshTopologyEdit(MeshTopologyEdit &&) noexcept = default;
 MeshTopologyEdit::~MeshTopologyEdit() = default;
 
@@ -1156,7 +1156,7 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
             job.DstEdgeBits = MaskBinding(output->Edges);
             job.DstFaceBits = MaskBinding(output->Faces);
         }
-        UploadTopologyAttributes(meshes, edit->SourceId, edit->StoreId, plan.SourceAttributes, chain.Scratch, job);
+        UploadTopologyAttributes(meshes, edit->SourceId, edit->StoreId, edit->BoundaryHoleAttribute, plan.SourceAttributes, chain.Scratch, job);
         // The output gains each node output's attribute where it lacks it, false at every element until the job marks it, and else the job marks the values it carries.
         for (uint32_t o = 0u; o < edit->NodeOutputs.size(); ++o) {
             const auto &output = edit->NodeOutputs[o];

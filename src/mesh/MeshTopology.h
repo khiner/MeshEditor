@@ -28,6 +28,7 @@ struct MeshTopologyTask {
     uint32_t Steps{1};
     // A non-manifold subdivision's base vertex count, below which each level's vertices are the base vertices' descendants, and zero for any other task.
     uint32_t BaseVertexCount{};
+    uint32_t BoundaryHoleAttribute{InvalidOffset}; // Face mask written by the base subdivision level
     // The source vertex a merge keeps and its output position.
     uint32_t TargetVertex{InvalidOffset};
     vec3 TargetPosition{};

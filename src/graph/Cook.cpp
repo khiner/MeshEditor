@@ -1294,10 +1294,11 @@ Outcome Run(state::Registry &r, const SubdivisionSurface &p, uint32_t id, const 
         if (!Mesh{meshes, id}.FaceCount() || !p.Levels) return id;
         auto plan = PlanSubdivision(meshes, id, p.Levels, {p.Scheme, p.Boundary, p.FaceVarying, p.Triangles});
         const auto edited = ExecuteStages(r, plan.Levels, m);
-        m.Topology.Later.push_back([&r, id, plan = std::move(plan), m](StageRound &later) {
-            const auto staged = Later(m, later);
-            if (auto task = HoleTask(r.Resources.get<MeshStore>(), id, plan)) (void)Stage(r, std::move(task), staged);
-        });
+        if (plan.HoleAttribute != InvalidOffset) {
+            m.Topology.Later.push_back([&r, id, attribute = plan.HoleAttribute, temporary = plan.AddsHoles, m](StageRound &later) {
+                if (auto task = HoleTask(r.Resources.get<MeshStore>(), id, attribute, temporary)) (void)Stage(r, std::move(task), Later(m, later));
+            });
+        }
         return edited;
     });
 }

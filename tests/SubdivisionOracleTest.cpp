@@ -245,13 +245,12 @@ constexpr std::string_view CornerUv{"uv"};
 
 // The mesh's faces outside the hole attribute, with its vertex positions.
 // Its corner values pair the first coordinate of the corner attribute uv with the second of the texture coordinates, so both carried forms meet the reference.
-Refined Cooked(const MeshStore &meshes, uint32_t id) {
+Refined Cooked(const MeshStore &meshes, uint32_t id, uint32_t holes = InvalidOffset) {
     const Mesh mesh{meshes, id};
     const auto &a = meshes.Arenas();
     const auto &record = meshes.Get(id);
     Refined refined;
     for (const auto v : mesh.vertices()) refined.Positions.emplace_back(test::Position(mesh, v));
-    const auto holes = FindSubdivisionAttribute(meshes, id, HoleName);
     const auto uv = meshes.AttributeView<vec2>(meshes.FindAttribute(id, CornerUv));
     for (const auto face : mesh.faces()) {
         if (holes != InvalidOffset && meshes.AttributeView<bool>(holes)[*face]) continue;
@@ -351,17 +350,17 @@ void ExpectRefinesAsReference(GeometryFixture &f, uint32_t id, const Subdivision
             for (const auto h : test::FaceHalfedges(mesh, face)) meshes.SetAttribute<vec2>(uv, *h, std::array{meshes.Arenas().CornerUvs[0].Get(record.CornerUvs[0], *h)});
     }
     const auto reference = Reference(meshes, id, rules, levels);
-    const auto base_level = Cooked(meshes, id);
+    const auto base_level = Cooked(meshes, id, FindSubdivisionAttribute(meshes, id, HoleName));
     const double extent = test::Extent(base_level.Positions);
     double value_extent = 0.0;
     for (const auto &values : base_level.Values)
         for (const auto [u, v] : values) value_extent = std::max({value_extent, std::abs(u), std::abs(v)});
     const auto plan = PlanSubdivision(meshes, id, levels, rules);
-    for (uint32_t level = 0u; level < levels; ++level) {
-        f.Run(plan.Levels[level]);
-        ExpectEqual(Cooked(f.Store(), id), reference[level], extent, value_extent, std::format("{} level {}", label, level + 1u));
+    for (const auto &[level, task] : std::views::enumerate(plan.Levels)) {
+        f.Run(task);
+        ExpectEqual(Cooked(f.Store(), id, plan.HoleAttribute), reference[level], extent, value_extent, std::format("{} level {}", label, level + 1u));
     }
-    if (auto task = HoleTask(f.Store(), id, plan)) f.Run(std::move(*task));
+    if (auto task = HoleTask(f.Store(), id, plan.HoleAttribute, plan.AddsHoles)) f.Run(std::move(*task));
     // Only the faces of the last level outside the holes remain.
     const auto final_level = Cooked(f.Store(), id);
     expect(final_level.Faces.size() == reference.back().Faces.size() && Mesh{f.Store(), id}.FaceCount() == reference.back().Faces.size()) << label;
@@ -400,11 +399,16 @@ void RegisterSubdivisionOracleTests() {
                             meshes.SetAttribute<std::remove_const_t<decltype(v)>>(attribute, handle(i), std::span{&v, 1u});
                         }
                     };
+                    if (base.Name == "Dart grid") set(HoleName, AttributeDomain::Face, AttributeType::Int, mesh.FaceCount(), [&](uint32_t i) { return *mesh.FaceAt(i); }, [](uint32_t) { return 7; });
                     if (base.EdgeCrease) set(EdgeCreaseName, AttributeDomain::Edge, AttributeType::Float, mesh.EdgeCount(), [&](uint32_t i) { return *mesh.EdgeAt(i); }, base.EdgeCrease);
                     if (base.VertexCrease) set(VertexCreaseName, AttributeDomain::Vertex, AttributeType::Float, mesh.VertexCount(), [&](uint32_t i) { return *mesh.VertexAt(i); }, base.VertexCrease);
                     if (!base.Holes.empty()) set(HoleName, AttributeDomain::Face, AttributeType::Bool, mesh.FaceCount(), [&](uint32_t i) { return *mesh.FaceAt(i); }, [&](uint32_t i) { return std::ranges::contains(base.Holes, i); });
                 }
                 ExpectRefinesAsReference(f, id, mode.Rules, Levels, base.Name);
+                if (base.Name == "Dart grid") {
+                    const auto values = meshes.AttributeView<int32_t>(meshes.FindAttribute(id, HoleName));
+                    for (const auto face : Mesh{meshes, id}.faces()) expect(values[*face] == 7);
+                }
             };
         }
     }

@@ -63,6 +63,7 @@ private:
     std::optional<GeometryMasks> SelectionOutput;
     Element StoreSelectionSource;
     TopologyOutputs NodeOutputs;
+    uint32_t BoundaryHoleAttribute;
     bool Places;
     MeshTopologyEdit(mtl::ComputeChain &, const MeshTopologyTask &);
     // Records the task's source closures, or returns none when the task selects no source.
