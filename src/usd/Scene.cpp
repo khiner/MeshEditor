@@ -609,6 +609,13 @@ struct Reader {
         return vec3{float(std::max(r, 0.0) / Y), float(std::max(gr, 0.0) / Y), float(std::max(b, 0.0) / Y)};
     }
 
+    double LightRadius(Prim prim, Time time, bool as_point) const {
+        return as_point ? 0 : std::max(Read<float>(prim, "inputs:radius", 0.5f, time), 0.f) * C.Scale;
+    }
+    static float LightAngularDiameter(Prim prim, Time time) {
+        return std::clamp(Read<float>(prim, "inputs:angle", 0.53f, time), 0.f, 360.f);
+    }
+
     std::optional<SceneLight> ReadLight(Prim prim, std::string_view type, Time time = {}) {
         const double s = C.Scale;
         const bool normalize = Read<bool>(prim, "inputs:normalize", false, time);
@@ -616,18 +623,31 @@ struct Reader {
         const double radiance = Read<float>(prim, "inputs:intensity", type == "DistantLight" ? 50000.f : 1.f, time) * std::exp2(Read<float>(prim, "inputs:exposure", 0, time));
         SceneLight light{.Range = float(Read<float>(prim, "mesheditor:range", 0, time) * s), .Color = LightColor(prim, time), .Intensity = 0};
         if (type == "DistantLight") {
-            const double angle = Read<float>(prim, "inputs:angle", 0.53f, time) * std::numbers::pi / 180;
-            // The solid angle factor of the sun's disc, whose half angle UsdLux clamps to a hemisphere.
-            const double half = std::min(angle / 2, std::numbers::pi / 2), factor = angle > 0 ? std::numbers::pi * std::sin(half) * std::sin(half) : 1;
-            if (angle > std::numbers::pi) Problem("Distant lights wider than a hemisphere import at a hemisphere's illuminance");
             light.Type = LightType::Directional;
+            light.AngularDiameter = LightAngularDiameter(prim, time);
+            const double half = light.AngularDiameter * std::numbers::pi / 360;
+            const double sine = std::sin(half);
+            const double factor = half == 0 ? 1 : std::numbers::pi * (half <= std::numbers::pi / 2 ? sine * sine : 2 - sine * sine);
             light.Intensity = float(normalize ? radiance : radiance * factor);
         } else if (type == "SphereLight") {
-            // A light treated as a point is a sphere of no radius.
-            const double r = Read<bool>(prim, "treatAsPoint", false, time) ? 0.0 : Read<float>(prim, "inputs:radius", 0.5f, time) * s, area = 4 * std::numbers::pi * r * r;
-            // A sphere's intensity is its radiance over its projected disc.
-            const double candela = r > 0 ? radiance * std::numbers::pi * r * r : radiance;
-            light.Intensity = float(normalize && area > 0 ? candela / area : candela);
+            const double local_radius = LightRadius(prim, time, Read<bool>(prim, "treatAsPoint", false, time));
+            light.Radius = float(local_radius);
+            // The projected disc is one quarter of the sphere's surface area.
+            light.Intensity = float(normalize && local_radius != 0 ? radiance * 0.25 : radiance);
+            if (!normalize && local_radius != 0) {
+                auto world = Stack.back().World;
+                if (time) {
+                    world = Identity4;
+                    for (const auto &parent : Stack) {
+                        if (ResetsTransformStack(parent.P)) world = Identity4;
+                        if (const auto local = LocalTransform(parent.P, time)) world = Multiply(world, std::bit_cast<Matrix4>(local->Rows));
+                    }
+                }
+                // The renderer represents an anisotropically scaled sphere by its largest radius.
+                const double scale = std::max({std::hypot(world[0], world[1], world[2]), std::hypot(world[4], world[5], world[6]), std::hypot(world[8], world[9], world[10])});
+                const double radius = local_radius * scale;
+                light.Intensity = float(radiance * std::numbers::pi * radius * radius);
+            }
             const auto cone = AttributeOf(prim, "inputs:shaping:cone:angle");
             if (cone && IsAuthored(*cone)) {
                 const double outer = Read<float>(prim, "inputs:shaping:cone:angle", 90, time) * std::numbers::pi / 180;
@@ -668,7 +688,8 @@ struct Reader {
         const bool pole_z = pole == "Z" || (pole == "scene" && C.ZUp);
         const auto texture = AttributeOf(prim, "inputs:texture:file");
         const auto file = texture ? Get<AssetPath>(*texture) : std::nullopt;
-        if (const auto space = file ? ColorSpaceOf(prim, *texture) : std::string{}; !space.empty() && mx::SpaceName(space) != "lin_rec709" && mx::SpaceName(space) != "raw") Problem(std::format("Dome light textures in color space '{}' read as linear Rec. 709", space));
+        const auto space = file && !file->Authored.empty() ? mx::SpaceName(ColorSpaceOf(prim, *texture)) : std::string{};
+        if (!std::ranges::contains(mx::LinearRec709Spaces(), space)) Problem(std::format("Dome light texture color space '{}' uses automatic decoding", space));
         const auto format = TokenOf(prim, "inputs:texture:format", "automatic");
         if (format != "automatic" && format != "latlong") Problem(std::format("Dome light textures of format {} read as latlong", format));
         // A world direction d reads the dome's latlong texture at Ry(90°) R⁻¹ A⁻¹ d, with R the dome's world rotation.
@@ -686,6 +707,7 @@ struct Reader {
         DomePath = Path(prim);
         Out.DomeLight = Dome{
             .File = file ? file->Resolved : std::string{},
+            .ColorSpace = space,
             .Image = HeldImageOf(prim),
             .Color = LightColor(prim),
             .Intensity = float(Read<float>(prim, "inputs:intensity", 1) * std::exp2(Read<float>(prim, "inputs:exposure", 0))),
@@ -831,8 +853,7 @@ struct Reader {
             for (const auto t : times) visible.push_back(Get<Token>(*visibility, t).value_or(Token{}).Text == "invisible" ? 0.f : 1.f);
             add(ChannelField::Visible, times, std::move(visible), std::array{Out.Nodes[node].Invisible ? 0.f : 1.f});
         }
-        const auto sample = [&](std::initializer_list<std::string_view> names, auto &&read) {
-            std::vector<std::optional<Attribute>> attributes;
+        const auto sample = [&](std::initializer_list<std::string_view> names, auto &&read, std::vector<std::optional<Attribute>> attributes = {}) {
             for (const auto name : names) attributes.push_back(AttributeOf(prim, name));
             const auto times = SampleTimes(attributes, Timing, resampled);
             Sampling = true;
@@ -870,19 +891,45 @@ struct Reader {
             );
         } else if (const auto *light = std::get_if<Light>(&content)) {
             const auto rest = light->Value;
+            std::vector<std::optional<Attribute>> shape_transforms;
+            const auto normalization = type == "SphereLight" ? AttributeOf(prim, "inputs:normalize") : std::nullopt;
+            if (type == "SphereLight" && (!Read<bool>(prim, "inputs:normalize", false) || (normalization && !TimeSamples(*normalization).empty()))) {
+                for (const auto &parent : Stack) {
+                    if (ResetsTransformStack(parent.P)) shape_transforms.clear();
+                    shape_transforms.append_range(TransformAttributes(parent.P));
+                }
+            }
             std::vector<float> color, intensity, inner, outer;
-            const auto times = sample({"inputs:intensity", "inputs:exposure", "inputs:color", "inputs:enableColorTemperature", "inputs:colorTemperature", "inputs:normalize", "inputs:angle", "inputs:radius", "inputs:width", "inputs:height", "inputs:length", "inputs:shaping:cone:angle", "inputs:shaping:cone:softness"}, [&](double t) {
-                const auto l = ReadLight(prim, type, t).value_or(rest);
-                color.append_range(std::array{l.Color.x, l.Color.y, l.Color.z});
-                intensity.push_back(l.Intensity);
-                inner.push_back(l.InnerConeAngle);
-                outer.push_back(l.OuterConeAngle);
-            });
+            const auto times = sample(
+                {"inputs:intensity", "inputs:exposure", "inputs:color", "inputs:enableColorTemperature", "inputs:colorTemperature", "inputs:normalize", "inputs:angle", "inputs:radius", "treatAsPoint", "inputs:width", "inputs:height", "inputs:length", "inputs:shaping:cone:angle", "inputs:shaping:cone:softness"},
+                [&](double t) {
+                    const auto l = ReadLight(prim, type, t).value_or(rest);
+                    color.append_range(std::array{l.Color.x, l.Color.y, l.Color.z});
+                    intensity.push_back(l.Intensity);
+                    inner.push_back(l.InnerConeAngle);
+                    outer.push_back(l.OuterConeAngle);
+                },
+                std::move(shape_transforms)
+            );
             add(ChannelField::Color, times, std::move(color), std::array{rest.Color.x, rest.Color.y, rest.Color.z});
             add(ChannelField::Intensity, times, std::move(intensity), std::array{rest.Intensity});
             if (rest.Type == LightType::Spot) {
                 add(ChannelField::InnerConeAngle, times, std::move(inner), std::array{rest.InnerConeAngle});
                 add(ChannelField::OuterConeAngle, times, std::move(outer), std::array{rest.OuterConeAngle});
+            }
+            if (type == "SphereLight") {
+                std::vector<float> radius;
+                bool has_sphere = !Read<bool>(prim, "treatAsPoint", false);
+                const auto size_times = sample({"inputs:radius", "treatAsPoint"}, [&](double t) {
+                    const bool as_point = Read<bool>(prim, "treatAsPoint", false, t);
+                    radius.push_back(float(LightRadius(prim, t, as_point)));
+                    has_sphere |= !as_point;
+                });
+                if (has_sphere) add(ChannelField::LightRadius, size_times, std::move(radius), std::array{rest.Radius}, true);
+            } else if (type == "DistantLight") {
+                std::vector<float> angle;
+                const auto size_times = sample({"inputs:angle"}, [&](double t) { angle.push_back(LightAngularDiameter(prim, t)); });
+                add(ChannelField::LightAngularDiameter, size_times, std::move(angle), std::array{rest.AngularDiameter}, true);
             }
         } else if (std::holds_alternative<Shape>(content)) {
             constexpr std::array names{"size", "radius", "radiusTop", "radiusBottom", "height", "width", "length", "axis"};

@@ -34,6 +34,11 @@ struct SetEnvironmentImage {
     state::Entity Scene;
     std::filesystem::path Path;
 };
+struct SetEnvironmentColorSpace {
+    state::Entity Scene;
+    std::string ColorSpace;
+};
+
 struct MaterialVariantName {
     std::string Set, Variant;
 };
@@ -54,7 +59,7 @@ struct BindVariantMaterial {
     std::optional<state::Entity> Material;
 };
 
-using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, SetEnvironmentImage, DefineMaterialVariant, SelectMaterialVariant, BindVariantMaterial>;
+using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, SetEnvironmentImage, SetEnvironmentColorSpace, DefineMaterialVariant, SelectMaterialVariant, BindVariantMaterial>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::scene

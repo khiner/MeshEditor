@@ -8,6 +8,7 @@
 #include "gpu/CubeFacePushConstants.h"
 #include "gpu/PrefilterPushConstants.h"
 #include "image/ImageDecode.h"
+#include "materialx/Library.h"
 #include "metal/Command.h"
 #include "metal/MetalCpp.h"
 #include "metal/Mipmaps.h"
@@ -587,13 +588,13 @@ EnvironmentPrefiltered PrefilterEquirectangular(const mtl::Context &ctx, mtl::Bi
 }
 
 // The image node's decoded floating-point pixels.
-std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(const state::Registry &r, state::Entity entity) {
+std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(const state::Registry &r, state::Entity entity, FloatImageSamples samples = FloatImageSamples::Automatic) {
     const auto *image = r.valid(entity) ? r.try_get<const Image>(entity) : nullptr;
     if (!image) return std::unexpected{std::string{"The image does not exist."}};
     std::vector<std::byte> storage;
     const auto bytes = EncodedImageBytes(r, *image, storage);
     if (!bytes) return std::unexpected{bytes.error()};
-    return ::DecodeImageRgba32f(*bytes, image->Name);
+    return ::DecodeImageRgba32f(*bytes, image->Name, samples);
 }
 
 std::expected<CubemapMipFacesF32, std::string> DecodeCubeFaces(const state::Registry &r, const std::array<state::Entity, 6> &images) {
@@ -807,8 +808,10 @@ std::expected<EnvironmentPrefiltered, std::string> MaterializeImageLight(state::
         overloaded{
             [&](const PrefilteredImageLight &light) { return MaterializePrefiltered(r, slots, light); },
             [&](const EquirectangularImageLight &light) -> std::expected<EnvironmentPrefiltered, std::string> {
-                const auto decoded = DecodeImageRgba32f(r, light.ImageEntity);
+                const bool explicit_space = !light.ColorSpace.empty() && std::ranges::contains(mx::LinearRec709Spaces(), light.ColorSpace);
+                auto decoded = DecodeImageRgba32f(r, light.ImageEntity, explicit_space ? FloatImageSamples::Stored : FloatImageSamples::Automatic);
                 if (!decoded) return std::unexpected{decoded.error()};
+                if (explicit_space) mx::ToLinearRec709(light.ColorSpace, std::span{decoded->Pixels});
                 return PrefilterEquirectangular(ctx, slots, GetPipelines(r), *decoded, r.get<const Image>(light.ImageEntity).Name);
             },
             [&](vec3 color) -> std::expected<EnvironmentPrefiltered, std::string> { return BuildFlatColorEnvironment(ctx, slots, color, "World"); },

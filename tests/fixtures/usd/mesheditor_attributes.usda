@@ -1,6 +1,8 @@
 #usda 1.0
 (
     defaultPrim = "World"
+    startTimeCode = 1
+    endTimeCode = 25
     kilogramsPerUnit = 0.001
     metersPerUnit = 0.01
     upAxis = "Y"
@@ -29,13 +31,49 @@ def Xform "World"
         uniform token[] xformOpOrder = ["xformOp:translate"]
     }
 
-    def SphereLight "Bulb"
+    def SphereLight "Bulb" (
+        prepend apiSchemas = ["ShapingAPI", "ColorSpaceAPI"]
+    )
     {
+        token colorSpace:name = "srgb_rec709_scene"
+        color3f inputs:color = (0.5, 0.5, 0.5)
+        float inputs:exposure = 1
         float inputs:intensity = 5
         float inputs:radius = 10
+        float inputs:radius.timeSamples = {
+            1: 10,
+            25: 20,
+        }
+        float inputs:shaping:cone:angle = 45
+        float inputs:shaping:cone:softness = 0.25
         float mesheditor:range = 500
+        float3 xformOp:scale = (2, 2, 2)
         double3 xformOp:translate = (200, 300, 0)
-        uniform token[] xformOpOrder = ["xformOp:translate"]
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    def DistantLight "Distant"
+    {
+        float inputs:intensity = 5
+        float inputs:angle = 10
+        float inputs:angle.timeSamples = {
+            1: 10,
+            25: 240,
+        }
+        float3 xformOp:rotateXYZ = (-130, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+
+    def Xform "Lighting" (
+        prepend apiSchemas = ["ColorSpaceAPI"]
+    )
+    {
+        token colorSpace:name = "srgb_rec709_scene"
+
+        def DomeLight "Environment"
+        {
+            asset inputs:texture:file = @./package_texture.png@
+        }
     }
 
     def Mesh "Smooth"

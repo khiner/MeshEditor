@@ -22,6 +22,8 @@ enum class ChannelField : uint8_t {
     Intensity, // 1
     InnerConeAngle, // 1, in radians
     OuterConeAngle, // 1, in radians
+    LightRadius, // 1, in meters
+    LightAngularDiameter, // 1, in degrees
     Weights, // One per blend shape
 };
 // Keys of a scene node's value, of a skeleton's joint, or of a mesh's blend shape weights.

@@ -156,6 +156,8 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
             case ChannelField::Intensity: return Target<&SceneLight::Intensity>();
             case ChannelField::InnerConeAngle: return Target<&SceneLight::InnerConeAngle>();
             case ChannelField::OuterConeAngle: return Target<&SceneLight::OuterConeAngle>();
+            case ChannelField::LightRadius: return Target<&SceneLight::Radius>();
+            case ChannelField::LightAngularDiameter: return Target<&SceneLight::AngularDiameter>();
             case ChannelField::Weights: return animation::WeightsTarget(r, e);
         }
         return {};

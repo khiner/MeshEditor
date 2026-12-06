@@ -167,6 +167,7 @@ def Xform "World"
     {
         rel collection:shadowLink:excludes = </World/Unshadowed>
         float inputs:intensity = 3
+        float inputs:angle = 10
         bool inputs:normalize = 1
         float3 xformOp:rotateXYZ = (-130, 0, 0)
         uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
@@ -184,8 +185,9 @@ def Xform "World"
         rel collection:lightLink:excludes = </World/Unlit>
         rel collection:shadowLink:excludes = </World/Unshadowed>
         color3f inputs:color = (1, 0.8, 0.6)
-        float inputs:intensity = 30
-        bool treatAsPoint = 1
+        float inputs:intensity = 120
+        bool inputs:normalize = 1
+        float inputs:radius = 0.8
         double3 xformOp:translate = (0, 2.5, 2.5)
         uniform token[] xformOpOrder = ["xformOp:translate"]
     }

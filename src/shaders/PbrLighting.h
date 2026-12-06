@@ -119,6 +119,25 @@ __attribute__((noinline)) bool AreaRayOccluded(const thread Scene &scene, const 
     return RayOccluded(scene, rays, origin, direction, maximum, OpaqueShadows, CullShadowBackfaces);
 }
 
+inline float3 SampledShadowTransmittance(const thread Scene &scene, const thread RayGeometry &geometry, float3 origin, float3 direction, float maximum, const thread RayMediumState &media) {
+    if (EnableTransmission) {
+        const bool transmit = scene.View.RayTransmissionShadows;
+        return media.Count == 0u ? AreaRayTransmittanceEmpty(scene, geometry, origin, direction, maximum, transmit) : AreaRayTransmittance(scene, geometry, origin, direction, maximum, transmit, media);
+    }
+    if (EnableAlphaBlend) return AreaRayTransmittance<false>(scene, geometry, origin, direction, maximum, false);
+    return float3(!AreaRayOccluded(scene, geometry, origin, direction, maximum));
+}
+
+template<bool WrapSingle, typename Visibility>
+inline float3 AverageShadowSamples(float2 noise, uint count, Visibility visibility_at) {
+    float3 visibility(0);
+    for (uint i = 0; i < count; ++i) {
+        const float2 u = WrapSingle || count > 1u ? fract(noise + eevee_denoise::hammersley(i, count)) : noise;
+        visibility += visibility_at(u);
+    }
+    return visibility / float(count);
+}
+
 #ifdef BOUNDED_AREA_SHADOWS
 #include "AreaShadowConnection.h"
 #endif
@@ -130,30 +149,53 @@ inline float3 AreaShadowVisibility(const thread Scene &scene, const thread RaySc
     const AreaShadowBounds bounds = *reinterpret_cast<device const AreaShadowBounds *>(lights + scene.View.LightCount);
     const bool clear = media.Count == 0u && AreaConnectionClear(position, emitter.Center, abs(emitter.X) + abs(emitter.Y), bounds);
 #endif
-    float3 visibility(0);
-    for (uint sample_index = 0; sample_index < count; ++sample_index) {
-        const float2 u = fract(noise + eevee_denoise::hammersley(sample_index, count));
+    return AverageShadowSamples<true>(noise, count, [&](float2 u) {
         const float2 sample = eevee_ltc::sample_shape(u, emitter.Rectangle);
         const float3 target = emitter.Center + (emitter.X * sample.x + emitter.Y * sample.y);
         const float3 direction = normalize(target);
         const float3 origin = RayOrigin(position, normal, direction);
         const float maximum = length(target) - distance(origin, position);
 #ifdef BOUNDED_AREA_SHADOWS
-        if (clear) {
-            visibility += float(!RayOpaqueOccluded(geometry.Acceleration, origin, direction, maximum, bounds.CullBackfaces != 0u, mask));
-            continue;
-        }
+        if (clear) return float3(!RayOpaqueOccluded(geometry.Acceleration, origin, direction, maximum, bounds.CullBackfaces != 0u, mask));
 #endif
-        if (EnableTransmission || EnableAlphaBlend) {
-            visibility += EnableTransmission ? (media.Count == 0u ? AreaRayTransmittanceEmpty(scene, geometry, origin, direction, maximum, scene.View.RayTransmissionShadows) : AreaRayTransmittance(scene, geometry, origin, direction, maximum, scene.View.RayTransmissionShadows, media)) : AreaRayTransmittance<false>(scene, geometry, origin, direction, maximum, false);
-        } else visibility += float(!AreaRayOccluded(scene, geometry, origin, direction, maximum));
-    }
-    return visibility / float(count);
+        return SampledShadowTransmittance(scene, geometry, origin, direction, maximum, media);
+    });
 }
 
 __attribute__((always_inline)) inline uint RaySeed(const thread Scene &scene, const thread PbrContext &ctx) {
     const float3 position = ctx.In.WorldPosition;
     return RayHash(as_type<uint>(position.x) ^ RayHash(as_type<uint>(position.y)) ^ RayHash(as_type<uint>(position.z))) ^ RayHash(scene.View.RayFrame + ctx.SampleOffset);
+}
+
+__attribute__((noinline)) float3 SizedShadowVisibility(
+    const thread Scene &scene, const thread RayScene &rt, float3 to_light, float3 light_direction, float3 position, float3 normal,
+    float radius, bool distant, float2 noise, uint shadow_mask, RayMediumState media
+) {
+    constant SceneViewUBO &view = scene.View;
+    const float center_distance = distant ? 0.0f : length(to_light);
+    const bool inside = !distant && center_distance < radius;
+    const float sin_half = distant ? sin(radius * 0.5f) : 0.0f;
+    const float sin_cone = distant || inside ? 0.0f : min(radius / center_distance, 1.0f);
+    // Sample directions uniformly in the solid angle of the emitter.
+    const float cone = distant ? 2.0f * sin_half * sin_half : inside ? 2.0f :
+                                                                       sin_cone * sin_cone / (1.0f + sqrt(1.0f - sin_cone * sin_cone));
+    const float3x3 frame = eevee_ltc::from_up_axis(light_direction);
+    const uint count = MultipleShadowSamples ? clamp(view.RayShadowSamples, 1u, 64u) : 1u;
+    const RayGeometry geometry = rt.Geometry(shadow_mask);
+    return AverageShadowSamples<false>(noise, count, [&](float2 u) {
+        const float delta = u.x * cone;
+        const float theta = u.y * (2.0f * M_PI_F);
+        const float sine = sqrt(delta * (2.0f - delta)), cosine = 1.0f - delta;
+        const float3 direction = frame * float3(sine * cos(theta), sine * sin(theta), cosine);
+        const float3 origin = RayOrigin(position, normal, direction);
+        float maximum = INFINITY;
+        if (!distant) {
+            const float projection = center_distance * cosine;
+            const float chord = sqrt(max(0.0f, radius * radius - center_distance * center_distance * sine * sine));
+            maximum = projection + (inside ? chord : -chord) - distance(origin, position);
+        }
+        return maximum <= 0.0f ? float3(1) : SampledShadowTransmittance(scene, geometry, origin, direction, maximum, media);
+    });
 }
 
 // Scales the light by its visibility along shadow rays.
@@ -166,13 +208,27 @@ __attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene
     if (all(light.Radiance == float3(0)) ||
         (!light.Area && dot(cl.N, light.L) <= 0.0f && (!cl.HasClearcoat || dot(cl.ClearcoatN, light.L) <= 0.0f) &&
          cl.DiffuseTransmission == 0.0f && cl.Transmission == 0.0f)) return false;
+    const bool distant = record.Type == LightType::Directional;
+    float radius = record.ShadowSize;
+    if (!light.Area && !distant && radius > 0.0f) {
+        const uint model_slot = view.ModelSlotOverride != InvalidSlot ? view.ModelSlotOverride : record.TransformSlotOffset.Slot;
+        const float3 scale = abs(float3(scene.Models(model_slot)[record.TransformSlotOffset.Offset].S));
+        radius *= max3(scale.x, scale.y, scale.z);
+    }
+    const bool sized = !light.Area && radius > 0.0f;
     float2 noise{};
-    if (light.Area) {
+    if (light.Area || sized) {
         // EEVEE combines a per-pixel blue-noise tile with a temporal sequence.
-        const float2 rotation = light.Emitter.NoiseRotation;
-        noise = ctx.Secondary ? float2(RayRandom(rng), RayRandom(rng)) : fract(((!primary || MultipleShadowSamples || EnableTransmission || EnableAlphaBlend) ? rt.Lut.read(uint2(in.Position.xy) % 64u, 0u).xy : primary_noise) + rotation + RaySampleOffset(view.RayFrame + ctx.SampleOffset));
+        const float2 rotation = light.Area ? light.Emitter.NoiseRotation : float2(0);
+        noise = ctx.Secondary ? float2(RayRandom(rng), RayRandom(rng)) : fract(((!light.Area || !primary || MultipleShadowSamples || EnableTransmission || EnableAlphaBlend) ? rt.Lut.read(uint2(in.Position.xy) % 64u, 0u).xy : primary_noise) + rotation + RaySampleOffset(view.RayFrame + ctx.SampleOffset));
     }
     const uint shadow_mask = EnableLightLinks ? ~record.ShadowCells : ~0u;
+    if (sized) {
+        RayMediumState media{};
+        if (EnableTransmission && ctx.Media) media = *ctx.Media;
+        light.Radiance *= SizedShadowVisibility(scene, rt, light.ToLight, light.L, in.WorldPosition, ctx.GeometricNormal, radius, distant, noise, shadow_mask, media);
+        return true;
+    }
     if (MultipleShadowSamples && light.Area) {
         RayMediumState media{};
         if (ctx.Media) media = *ctx.Media;
@@ -185,7 +241,7 @@ __attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene
         }
         const float3 shadow_direction = light.Area ? normalize(shadow_vector) : light.L;
         const float3 origin = RayOrigin(in.WorldPosition, ctx.GeometricNormal, shadow_direction);
-        const float maximum = record.Type == LightType::Directional ? INFINITY : length(shadow_vector) - distance(origin, in.WorldPosition);
+        const float maximum = distant ? INFINITY : length(shadow_vector) - distance(origin, in.WorldPosition);
         const RayGeometry shadow_geometry = rt.Geometry(shadow_mask);
         if (EnableTransmission || EnableAlphaBlend) {
             RayMediumState media{};

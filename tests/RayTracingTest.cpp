@@ -161,12 +161,16 @@ void SaveImage(const fs::path &path, const ViewportImageRgba8 &image) {
     if (const auto saved = File::WriteAtomic(path, *png); !saved) throw std::runtime_error(saved.error());
 }
 
-void CheckImage(Fixture &f, std::string_view name, unsigned frames = 64) {
+ViewportImageRgba8 CaptureImage(Fixture &f, unsigned frames) {
     Draw(f, frames);
     CompleteViewportImages(f.R);
-    auto capture = ReadbackViewportImage(f.R, FirstViewport(f.R));
-    if (!capture) throw std::runtime_error(capture.error());
-    auto &image = *capture;
+    auto image = ReadbackViewportImage(f.R, FirstViewport(f.R));
+    if (!image) throw std::runtime_error(image.error());
+    return std::move(*image);
+}
+
+void CheckImage(Fixture &f, std::string_view name, unsigned frames = 64) {
+    auto image = CaptureImage(f, frames);
     const auto &actual = image.Pixels;
     const auto filename = std::format("{}.png", name);
     const auto output = fs::path{MESHEDITOR_BUILD_DIR} / "ray-tracing-failures";
@@ -210,7 +214,8 @@ void CheckStability(Fixture &f, const char *path, mtl::Extent2D extent) {
         for (size_t i = 0; i < channels; ++i) {
             const float value = pixels[i], reference = first[i];
             if (!std::isfinite(value) || std::abs(value - reference) > .002f * (1.f + std::abs(reference))) {
-                throw std::runtime_error(std::format("{} frame {}, pixel ({}, {}), channel {}: {} vs {}", path, frame, i / 4 % extent.Width, i / 4 / extent.Width, i % 4, value, reference));
+                boost::ut::expect(false) << std::format("{} frame {}, pixel ({}, {}), channel {}: {} vs {}", path, frame, i / 4 % extent.Width, i / 4 / extent.Width, i % 4, value, reference);
+                return;
             }
         }
     }
@@ -242,6 +247,26 @@ void TestRayTracing() {
             if (row.Next.Raster) {
                 f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, false));
                 CheckImage(f, std::format("{}-raster", row.Image), 1);
+            }
+            if (row.Scene == FixtureScene::Features) {
+                f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, true));
+                f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Denoise>(viewport, false));
+                f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Diffuse>(viewport, DiffuseLighting::Environment));
+                f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::ShadowSamples>(viewport, 16u));
+                const auto soft = CaptureImage(f, 1).Pixels;
+                for (const auto e : SortedEntities(f.R.view<const SceneLight>())) {
+                    const auto light = f.R.get<const SceneLight>(e);
+                    if (light.Type == LightType::Directional) f.Do(action::UpdateOf<&SceneLight::AngularDiameter>(e, 0.f));
+                    else f.Do(action::UpdateOf<&SceneLight::Radius>(e, 0.f));
+                    const auto hard = CaptureImage(f, 1).Pixels;
+                    size_t changed = 0;
+                    for (size_t i = 0; i < soft.size(); i += 4) {
+                        if (std::abs(int(soft[i]) - int(hard[i])) > 3) ++changed;
+                    }
+                    boost::ut::expect(changed > 20u) << GetName(f.R, e) << "changed shadow pixels" << changed;
+                    if (light.Type == LightType::Directional) f.Do(action::UpdateOf<&SceneLight::AngularDiameter>(e, light.AngularDiameter));
+                    else f.Do(action::UpdateOf<&SceneLight::Radius>(e, light.Radius));
+                }
             }
             if (row.Next.MoveGlass) {
                 f.Do(action::UpdateOf<&Transform::P>(Node(f, 1), vec3{.8f, 2.f, 0.f}));

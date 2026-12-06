@@ -1326,7 +1326,7 @@ Scene:
   --camera NAME               Frame the named camera
   --shading MODE              wireframe | solid | preview | rendered
   --ray-tracing N             Enable hardware ray tracing with 1-64 indirect samples
-  --ray-shadow-samples N      Rays per area light, 1-64 (default 1)
+  --ray-shadow-samples N      Rays per sized light, 1-64 (default 1)
   --ray-roughness N           Reflection roughness cutoff (default .5; 1 traces all)
   --ray-resolution MODE       full | half (default) | quarter indirect ray grid
   --ray-gi-resolution MODE    full | half (default) | quarter Fast GI grid

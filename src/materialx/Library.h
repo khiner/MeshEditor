@@ -97,9 +97,13 @@ inline constexpr std::string_view SrgbTexture = "srgb_texture";
 // The MaterialX name of a color space by its Color Interop Forum name or MaterialX alias, as MaterialX's color management maps them, with the names of data that holds no color reading as raw.
 // Any other name is its own MaterialX name.
 std::string SpaceName(std::string_view interop);
+std::string_view ColorInteropName(std::string_view space);
+std::span<const std::string_view> LinearRec709Spaces();
 // The color in the working space, linear Rec. 709, converted from its color space as the library's conversion nodes convert it, or none for a space they do not convert.
 // The working space and the spaces of data that hold no color give the color unchanged.
 std::optional<std::array<float, 3>> ToLinearRec709(std::string_view space, std::array<float, 3>);
+// Converts packed RGBA pixels in place, preserving alpha.
+bool ToLinearRec709(std::string_view space, std::span<float> rgba);
 struct GraphInput {
     uint32_t Input; // Input index in the node's declaration
     mx::Source Source;

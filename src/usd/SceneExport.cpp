@@ -555,10 +555,12 @@ struct Writer {
             default: return "SphereLight";
         }
     }
-    // The light's radiance, which the load reads back as its intensity: a directional light's illuminance, a point light's intensity over a point, and an area light's flux over pi.
-    static float RadianceOf(const SceneLight &light, float intensity) {
-        if (!IsAreaLight(light.Type)) return intensity;
-        return Solve(double(intensity) / std::numbers::pi, [&](float radiance) { return float(std::numbers::pi * radiance) == intensity; });
+    // The normalized UsdLux intensity, with sphere lights emitting one quarter of it through their projected disc.
+    static float RadianceOf(const SceneLight &light) {
+        if (IsAreaLight(light.Type)) {
+            return Solve(double(light.Intensity) / std::numbers::pi, [&](float radiance) { return float(std::numbers::pi * radiance) == light.Intensity; });
+        }
+        return light.Type != LightType::Directional && light.Radius > 0.f ? light.Intensity * 4.f : light.Intensity;
     }
     // A light's link collection, whose rules on the objects the stage holds are its includes and excludes.
     void WriteLink(PrimSpec prim, std::string_view name, const LinkCollection &link) {
@@ -582,51 +584,56 @@ struct Writer {
         Apply(prim, "ShapingAPI");
         WriteLinks(prim, e);
         const auto color = Attr(prim, "inputs:color", "color3f"), intensity = Attr(prim, "inputs:intensity", "float");
+        SetMetadata(color, "colorSpace", ScalarValue(Token{"lin_rec709_scene"}));
         Set(color, ToFloat3(light.Color));
-        Set(intensity, RadianceOf(light, light.Intensity));
+        Set(intensity, RadianceOf(light));
         // UsdLux lights have no range, so MeshEditor's attribute holds it.
         if (light.Range > 0) PutCustom(prim, "range", "float", light.Range);
-        if (light.Type == LightType::Directional) {
-            Put(prim, "inputs:normalize", "bool", true);
-        } else if (light.Type == LightType::Rectangle) {
-            Put(prim, "inputs:normalize", "bool", true);
-            Put(prim, "inputs:width", "float", light.Size.x);
-            Put(prim, "inputs:height", "float", light.Size.y);
-        } else if (light.Type == LightType::Ellipse) {
-            Put(prim, "inputs:normalize", "bool", true);
-            Put(prim, "inputs:radius", "float", light.Size.x / 2.f);
-            // A disk light is round, and MeshEditor's attribute holds an ellipse's height.
-            if (light.Size.x != light.Size.y) PutCustom(prim, "height", "float", light.Size.y);
+        Put(prim, "inputs:normalize", "bool", true);
+        if (IsAreaLight(light.Type)) {
+            if (light.Type == LightType::Rectangle) {
+                Put(prim, "inputs:width", "float", light.Size.x);
+                Put(prim, "inputs:height", "float", light.Size.y);
+            } else {
+                Put(prim, "inputs:radius", "float", light.Size.x / 2.f);
+                if (light.Size.x != light.Size.y) PutCustom(prim, "height", "float", light.Size.y);
+            }
         } else {
-            Put(prim, "inputs:radius", "float", 0.f);
-            Put(prim, "treatAsPoint", "bool", true);
+            const bool distant = light.Type == LightType::Directional;
+            const auto field = distant ? &SceneLight::AngularDiameter : &SceneLight::Radius;
+            const auto size = Attr(prim, distant ? "inputs:angle" : "inputs:radius", "float");
+            const auto keys = TimesOf(std::array{ChannelOf(e, distant ? animation::Target<&SceneLight::AngularDiameter>() : animation::Target<&SceneLight::Radius>())});
+            Set(size, light.*field);
+            if (!distant && keys.empty() && light.Radius == 0.f) Put(prim, "treatAsPoint", "bool", true);
+            for (const auto t : keys) {
+                const auto at = At(e, light, t);
+                const auto code = CodeOf(t);
+                Set(size, at.*field, code);
+                if (!distant) Set(intensity, RadianceOf(at), code);
+            }
         }
         // The cone angle in degrees and the softness that the load turns back into the outer and inner angles.
-        const auto cone = [](float inner, float outer) {
+        std::optional<std::array<AttributeSpec, 2>> cone;
+        if (light.Type == LightType::Spot) cone = std::array{Attr(prim, "inputs:shaping:cone:angle", "float"), Attr(prim, "inputs:shaping:cone:softness", "float")};
+        const auto write_cone = [&](const SceneLight &at, Time time = {}) {
+            if (!cone) return;
+            const auto [inner, outer] = std::pair{at.InnerConeAngle, at.OuterConeAngle};
             const float degrees = Solve(double(outer) * 180 / std::numbers::pi, [&](float a) { return float(a * std::numbers::pi / 180) == outer; });
             const double radians = degrees * std::numbers::pi / 180;
             const float softness = radians > 0 ? Solve(1 - inner / radians, [&](float s) { return float(radians * (1 - double(s))) == inner; }) : 0.f;
-            return std::array{degrees, softness};
+            const auto &[angle, spread] = *cone;
+            Set(angle, degrees, time);
+            Set(spread, softness, time);
         };
-        std::optional<AttributeSpec> angle, softness;
-        if (light.Type == LightType::Spot) {
-            angle = Attr(prim, "inputs:shaping:cone:angle", "float");
-            softness = Attr(prim, "inputs:shaping:cone:softness", "float");
-            const auto [a, s] = cone(light.InnerConeAngle, light.OuterConeAngle);
-            Set(*angle, a);
-            Set(*softness, s);
-        }
+        write_cone(light);
         const auto color_channel = ChannelOf(e, animation::Target<&SceneLight::Color>()), intensity_channel = ChannelOf(e, animation::Target<&SceneLight::Intensity>());
         const auto inner = ChannelOf(e, animation::Target<&SceneLight::InnerConeAngle>()), outer = ChannelOf(e, animation::Target<&SceneLight::OuterConeAngle>());
         for (const auto t : TimesOf(std::array{color_channel, intensity_channel, inner, outer})) {
             const auto at = At(e, light, t);
-            Set(color, ToFloat3(at.Color), CodeOf(t));
-            Set(intensity, RadianceOf(light, at.Intensity), CodeOf(t));
-            if (angle) {
-                const auto [a, s] = cone(at.InnerConeAngle, at.OuterConeAngle);
-                Set(*angle, a, CodeOf(t));
-                Set(*softness, s, CodeOf(t));
-            }
+            const auto code = CodeOf(t);
+            Set(color, ToFloat3(at.Color), code);
+            Set(intensity, RadianceOf(at), code);
+            write_cone(at, code);
         }
     }
 
@@ -649,15 +656,18 @@ struct Writer {
         const mat3 ry{{0, 0, -1}, {0, 1, 0}, {1, 0, 0}};
         const auto rotation = Normalize(ToQuat(Transpose(environment) * ry));
         WriteTransform(prim, state::Null, Transform{.R = rotation});
-        if (const auto *image = std::get_if<EquirectangularImageLight>(&light->Source)) {
-            Put(prim, "inputs:texture:file", "asset", AssetPath{AssetOf(ImageFileOf(image->ImageEntity)), ""});
-            PutHeldImage(prim, ImageFileOf(image->ImageEntity));
-            Put(prim, "inputs:intensity", "float", light->Intensity);
-            Put(prim, "inputs:color", "color3f", ToFloat3(light->Tint));
-        } else {
-            Put(prim, "inputs:color", "color3f", ToFloat3(std::get<vec3>(light->Source)));
-            Put(prim, "inputs:intensity", "float", 1.f);
+        const auto color = Attr(prim, "inputs:color", "color3f");
+        SetMetadata(color, "colorSpace", ScalarValue(Token{"lin_rec709_scene"}));
+        const auto *image = std::get_if<EquirectangularImageLight>(&light->Source);
+        if (image) {
+            const auto file = ImageFileOf(image->ImageEntity);
+            const auto texture = Attr(prim, "inputs:texture:file", "asset");
+            Set(texture, AssetPath{AssetOf(file), ""});
+            if (!image->ColorSpace.empty()) SetMetadata(texture, "colorSpace", ScalarValue(Token{std::string{mx::ColorInteropName(image->ColorSpace)}}));
+            PutHeldImage(prim, file);
         }
+        Put(prim, "inputs:intensity", "float", image ? light->Intensity : 1.f);
+        Set(color, ToFloat3(image ? light->Tint : std::get<vec3>(light->Source)));
     }
 
     std::string ImageFileOf(state::Entity entity) const {

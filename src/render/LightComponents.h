@@ -20,6 +20,7 @@ struct SceneLight {
     float InnerConeAngle{0.f}, OuterConeAngle{0.f};
     LightType Type{LightType::Point};
     vec2 Size{1.f, 1.f};
+    float Radius{0.f}, AngularDiameter{0.f};
 
     bool operator==(const SceneLight &) const = default;
 };
@@ -30,6 +31,8 @@ template<> inline constexpr field::SpecTable<SceneLight> Specs<SceneLight>{
     {&SceneLight::InnerConeAngle, {.Unit = FieldUnit::Radians, .Help = "Angle from the spot axis where the falloff begins"}},
     {&SceneLight::OuterConeAngle, {.Unit = FieldUnit::Radians, .Help = "Angle from the spot axis where the light ends"}},
     {&SceneLight::Size, {.Min = 0, .Max = 1000, .Speed = 0.01f, .Unit = FieldUnit::Meters, .Help = "Full local width and height of the emitter. Object scale also affects its size; total emitted flux stays constant."}},
+    {&SceneLight::Radius, {.Min = 0, .Max = 1000, .Speed = 0.01f, .Unit = FieldUnit::Meters, .Help = "Local radius of the point or spot emitter. The largest axis of object scale sets its world radius for ray-traced shadows."}},
+    {&SceneLight::AngularDiameter, {.Min = 0, .Max = 360, .Speed = 0.1f, .Unit = FieldUnit::Degrees, .Help = "Apparent diameter of the directional emitter for ray-traced shadows"}},
     {&SceneLight::Type, {.Help = "Directional lights shine from infinitely far away, point lights in all directions, and spot lights in a cone; rectangles and ellipses emit from a finite surface"}},
 };
 
@@ -61,6 +64,7 @@ struct PrefilteredImageLight {
 // An equirectangular image node.
 struct EquirectangularImageLight {
     state::Entity ImageEntity;
+    std::string ColorSpace{}; // Empty uses the image decoder's default interpretation
 
     bool operator==(const EquirectangularImageLight &) const = default;
 };

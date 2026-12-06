@@ -366,6 +366,7 @@ void Apply(state::Registry &r, const Action &action) {
                         next.Color = light.Color;
                         next.Intensity = light.Intensity;
                         next.Size = light.Size;
+                        if ((a.Type == LightType::Point || a.Type == LightType::Spot) && (light.Type == LightType::Point || light.Type == LightType::Spot)) next.Radius = light.Radius;
                         light = next;
                     });
                 });

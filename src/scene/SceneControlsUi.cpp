@@ -514,6 +514,8 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
         fields.Draw<&SceneLight::Color>();
         fields.Draw<&SceneLight::Intensity>(IsAreaLight(light.Type) ? "Flux (lm)" : "Intensity");
         if (IsAreaLight(light.Type)) fields.Draw<&SceneLight::Size>("Size");
+        else if (light.Type == LightType::Directional) fields.Draw<&SceneLight::AngularDiameter>("Angular diameter");
+        else fields.Draw<&SceneLight::Radius>();
         if (light.Type != LightType::Directional) {
             bool infinite_range = light.Range <= 0.f;
             if (Checkbox("Infinite range", &infinite_range)) fields.Set<&SceneLight::Range>(infinite_range ? 0.f : 100.f);

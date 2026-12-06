@@ -600,7 +600,7 @@ std::expected<state::Entity, std::string> LoadStage(state::Registry &r, const st
         const auto acting = FrameScene(r);
         ImageLight light{.Rotation = Normalize(ToQuat(dome.Environment)), .Intensity = dome.Intensity, .Source = dome.Color * dome.Intensity};
         if (!dome.File.empty()) {
-            light.Source = EquirectangularImageLight{graph::ImportImage(r, loader.Context, dome.File, dome.Image).Image};
+            light.Source = EquirectangularImageLight{graph::ImportImage(r, loader.Context, dome.File, dome.Image).Image, dome.ColorSpace};
             light.Tint = dome.Color;
         } else {
             light.Intensity = 1;

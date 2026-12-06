@@ -334,7 +334,7 @@ target_link_libraries(MeshEditorMetal PUBLIC MeshEditorProjectStore mesheditor_s
 target_link_libraries(MeshEditorMesh PUBLIC MeshEditorMetal PRIVATE meshoptimizer mesheditor_serialization)
 target_link_libraries(MeshEditorOps PUBLIC MeshEditorMesh MeshEditorMaterialX)
 target_link_libraries(MeshEditorScene PUBLIC MeshEditorMesh)
-target_link_libraries(MeshEditorRender PUBLIC MeshEditorScene PRIVATE meshoptimizer mesheditor_image_codecs basisu_transcoder)
+target_link_libraries(MeshEditorRender PUBLIC MeshEditorScene PRIVATE MeshEditorMaterialX meshoptimizer mesheditor_image_codecs basisu_transcoder)
 target_link_libraries(MeshEditorPhysics PUBLIC MeshEditorScene PRIVATE rbp)
 target_include_directories(MeshEditorPhysics PRIVATE ${PROJECT_SOURCE_DIR}/lib/RigidBodyPhysics/tools)
 target_link_libraries(MeshEditorAudio PUBLIC MeshEditorScene PRIVATE mesheditor_serialization FastFEM::FastFEM "-framework Accelerate" "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio")

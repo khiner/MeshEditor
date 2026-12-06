@@ -1229,8 +1229,9 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         }
         const auto light_hash = store::HashBytes(shading);
         object_motion = rt.SceneRevision != viewport.Rays->Revision();
-        scene_changed = object_motion || rt.PreviousCameraProj != camera_view_proj || rt.LightHash != light_hash;
-        if (!denoise || IsBlurAccumulate(phase) || rt.ShadingHash != shading_hash || rt.GeometryRevision != viewport.Rays->GeometryRevision()) rt.Frames = rt.SampleIndex = rt.JitterIndex = 0;
+        const bool lighting_changed = rt.LightHash != light_hash;
+        scene_changed = object_motion || rt.PreviousCameraProj != camera_view_proj || lighting_changed;
+        if (!denoise || IsBlurAccumulate(phase) || lighting_changed || rt.ShadingHash != shading_hash || rt.GeometryRevision != viewport.Rays->GeometryRevision()) rt.Frames = rt.SampleIndex = rt.JitterIndex = 0;
         history_valid = rt.Frames > 0;
         if (scene_changed) rt.Frames = 0;
         if (rt.Frames == 0) rt.FilmWeight = 0.f;
@@ -2489,9 +2490,10 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
         if (lights.size() >= 32u &&
             std::ranges::any_of(lights, [](const auto &light) { return light.Type != LightType::Directional && light.Range > 0.f && std::isfinite(light.Range); }))
             features |= PbrFeature::TiledLights;
-        if (HasFeature(features, PbrFeature::AreaLights) && many_shadow_samples) {
+        const bool area_lights = HasFeature(features, PbrFeature::AreaLights);
+        if (many_shadow_samples && (area_lights || std::ranges::any_of(lights, [](const auto &light) { return !IsAreaLight(light.Type) && light.ShadowSize > 0.f; }))) {
             features |= PbrFeature::MultipleShadowSamples;
-            if ((blended || HasFeature(features, PbrFeature::Transmission)) && !usage.ComplexCasterSlots.empty()) features |= PbrFeature::BoundedAreaShadows;
+            if (area_lights && (blended || HasFeature(features, PbrFeature::Transmission)) && !usage.ComplexCasterSlots.empty()) features |= PbrFeature::BoundedAreaShadows;
         }
     } else {
         // Only rays read a computed alpha as data.

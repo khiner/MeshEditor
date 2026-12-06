@@ -32,6 +32,7 @@
 #include "graph/MaterialGraphs.h"
 #include "mesh/MeshChanges.h"
 #include "mesh/Primitives.h"
+#include "numeric/Angles.h"
 #include "object/ObjectOps.h"
 #include "physics/PhysicsChanges.h"
 #include "physics/PhysicsSystem.h"
@@ -625,6 +626,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
                     .OuterConeCos = std::cos(light.OuterConeAngle),
                     .Type = light.Type,
                     .Size = light.Size,
+                    .ShadowSize = light.Type == LightType::Directional ? numeric::Radians(std::clamp(light.AngularDiameter, 0.f, 360.f) * 0.5f) : light.Radius,
                 });
             }
             auto cells = LinkCellsOf(r, scene, drawn, records, slot_count);

@@ -1045,73 +1045,94 @@ std::expected<std::vector<xml::Element>, std::string> OwnDefinitions(const Libra
     return definitions;
 }
 
-std::string SpaceName(std::string_view interop) {
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 16> Names{{
-        {"srgb_rec709_scene", SrgbTexture},
-        {"lin_rec709_scene", "lin_rec709"},
-        {"g18_rec709_scene", "g18_rec709"},
-        {"g22_rec709_scene", "g22_rec709"},
-        {"lin_ap1_scene", "acescg"},
-        {"lin_ap1", "acescg"},
-        {"g22_ap1_scene", "g22_ap1"},
-        {"lin_adobergb_scene", "lin_adobergb"},
-        {"g22_adobergb_scene", "adobergb"},
-        {"lin_p3d65_scene", "lin_displayp3"},
-        {"srgb_p3d65_scene", "srgb_displayp3"},
-        {"lin_rec2020_scene", "lin_rec2020"},
-        {"Raw", "raw"},
-        {"data", "raw"},
-        {"identity", "raw"},
-        {"sRGB", SrgbTexture},
-    }};
-    const auto found = std::ranges::find(Names, interop, &std::pair<std::string_view, std::string_view>::first);
-    return std::string{found == Names.end() ? interop : found->second};
-}
-
-std::optional<std::array<float, 3>> ToLinearRec709(std::string_view space, std::array<float, 3> color) {
-    // Each space's transfer function, then the rows of its primaries' matrix to Rec. 709, which a row vector multiplies, as the conversion nodes' graphs give them.
-    enum class Transfer : uint8_t {
-        Linear,
-        Srgb,
-        Gamma,
-    };
-    struct Conversion {
-        std::string_view Space;
-        Transfer Decode;
-        float Gamma;
-        std::array<float, 9> M;
-    };
-    static constexpr std::array<float, 9> Identity{1, 0, 0, 0, 1, 0, 0, 0, 1};
-    static constexpr std::array<float, 9> Ap1{1.705050992658f, -0.130256417507f, -0.024003356805f, -0.621792120657f, 1.140804736575f, -0.128968976065f, -0.083258872001f, -0.010548319068f, 1.15297233287f};
-    static constexpr std::array<float, 9> AdobeRgb{1.39835574f, 0.f, 0.f, -0.398355744f, 1.f, -0.0429289893f, 0.f, 0.f, 1.04292899f};
-    static constexpr std::array<float, 9> DisplayP3{1.22493029f, -0.04205868f, -0.01964128f, -0.22492968f, 1.04205894f, -0.07864794f, 0.00000006f, -0.00000001f, 1.09828925f};
-    static constexpr std::array<float, 9> Rec2020{1.660491002f, -0.124550475f, -0.018150763f, -0.587641139f, 1.132899897f, -0.100578898f, -0.072849863f, -0.008349423f, 1.118729661f};
-    static constexpr std::array<Conversion, 15> Conversions{{
-        {"", Transfer::Linear, 1.f, Identity},
-        {"lin_rec709", Transfer::Linear, 1.f, Identity},
-        {"raw", Transfer::Linear, 1.f, Identity},
-        {"none", Transfer::Linear, 1.f, Identity},
-        {SrgbTexture, Transfer::Srgb, 1.f, Identity},
-        {"g18_rec709", Transfer::Gamma, 1.8f, Identity},
-        {"g22_rec709", Transfer::Gamma, 2.2f, Identity},
-        {"rec709_display", Transfer::Gamma, 2.4f, Identity},
-        {"acescg", Transfer::Linear, 1.f, Ap1},
-        {"g22_ap1", Transfer::Gamma, 2.2f, Ap1},
-        {"lin_adobergb", Transfer::Linear, 1.f, AdobeRgb},
-        {"adobergb", Transfer::Gamma, 563.f / 256.f, AdobeRgb},
-        {"lin_displayp3", Transfer::Linear, 1.f, DisplayP3},
-        {"srgb_displayp3", Transfer::Srgb, 1.f, DisplayP3},
-        {"lin_rec2020", Transfer::Linear, 1.f, Rec2020},
-    }};
-    const auto found = std::ranges::find(Conversions, space, &Conversion::Space);
-    if (found == Conversions.end()) return {};
+namespace {
+constexpr std::array<std::pair<std::string_view, std::string_view>, 5> Aliases{{
+    {"lin_ap1", "acescg"},
+    {"Raw", "raw"},
+    {"data", "raw"},
+    {"identity", "raw"},
+    {"sRGB", SrgbTexture},
+}};
+// Each space's transfer function, then the rows of its primaries' matrix to Rec. 709, which a row vector multiplies, as the conversion nodes' graphs give them.
+enum class Transfer : uint8_t {
+    Linear,
+    Srgb,
+    Gamma,
+};
+struct Conversion {
+    std::string_view Space, Interop;
+    Transfer Decode;
+    float Gamma;
+    std::array<float, 9> M;
+};
+constexpr std::array<float, 9> Identity{1, 0, 0, 0, 1, 0, 0, 0, 1};
+constexpr std::array<float, 9> Ap1{1.705050992658f, -0.130256417507f, -0.024003356805f, -0.621792120657f, 1.140804736575f, -0.128968976065f, -0.083258872001f, -0.010548319068f, 1.15297233287f};
+constexpr std::array<float, 9> AdobeRgb{1.39835574f, 0.f, 0.f, -0.398355744f, 1.f, -0.0429289893f, 0.f, 0.f, 1.04292899f};
+constexpr std::array<float, 9> DisplayP3{1.22493029f, -0.04205868f, -0.01964128f, -0.22492968f, 1.04205894f, -0.07864794f, 0.00000006f, -0.00000001f, 1.09828925f};
+constexpr std::array<float, 9> Rec2020{1.660491002f, -0.124550475f, -0.018150763f, -0.587641139f, 1.132899897f, -0.100578898f, -0.072849863f, -0.008349423f, 1.118729661f};
+constexpr std::array<Conversion, 15> Conversions{{
+    {"", "", Transfer::Linear, 1.f, Identity},
+    {"lin_rec709", "lin_rec709_scene", Transfer::Linear, 1.f, Identity},
+    {"raw", "raw", Transfer::Linear, 1.f, Identity},
+    {"none", "none", Transfer::Linear, 1.f, Identity},
+    {SrgbTexture, "srgb_rec709_scene", Transfer::Srgb, 1.f, Identity},
+    {"g18_rec709", "g18_rec709_scene", Transfer::Gamma, 1.8f, Identity},
+    {"g22_rec709", "g22_rec709_scene", Transfer::Gamma, 2.2f, Identity},
+    {"rec709_display", "rec709_display", Transfer::Gamma, 2.4f, Identity},
+    {"acescg", "lin_ap1_scene", Transfer::Linear, 1.f, Ap1},
+    {"g22_ap1", "g22_ap1_scene", Transfer::Gamma, 2.2f, Ap1},
+    {"lin_adobergb", "lin_adobergb_scene", Transfer::Linear, 1.f, AdobeRgb},
+    {"adobergb", "g22_adobergb_scene", Transfer::Gamma, 563.f / 256.f, AdobeRgb},
+    {"lin_displayp3", "lin_p3d65_scene", Transfer::Linear, 1.f, DisplayP3},
+    {"srgb_displayp3", "srgb_p3d65_scene", Transfer::Srgb, 1.f, DisplayP3},
+    {"lin_rec2020", "lin_rec2020_scene", Transfer::Linear, 1.f, Rec2020},
+}};
+std::array<float, 3> ConvertToLinearRec709(const Conversion &conversion, std::array<float, 3> color) {
     const auto decode = [&](float v) {
-        if (found->Decode == Transfer::Srgb) return v > 0.04045f ? std::pow(std::max(v + 0.055f, 0.f) / 1.055f, 2.4f) : v / 12.92f;
-        if (found->Decode == Transfer::Gamma) return std::pow(std::max(v, 0.f), found->Gamma);
+        if (conversion.Decode == Transfer::Srgb) return v > 0.04045f ? std::pow(std::max(v + 0.055f, 0.f) / 1.055f, 2.4f) : v / 12.92f;
+        if (conversion.Decode == Transfer::Gamma) return std::pow(std::max(v, 0.f), conversion.Gamma);
         return v;
     };
     for (auto &c : color) c = decode(c);
-    const auto &m = found->M;
-    return std::array{color[0] * m[0] + color[1] * m[3] + color[2] * m[6], color[0] * m[1] + color[1] * m[4] + color[2] * m[7], color[0] * m[2] + color[1] * m[5] + color[2] * m[8]};
+    const auto &m = conversion.M;
+    return {color[0] * m[0] + color[1] * m[3] + color[2] * m[6], color[0] * m[1] + color[1] * m[4] + color[2] * m[7], color[0] * m[2] + color[1] * m[5] + color[2] * m[8]};
+}
+} // namespace
+
+std::string SpaceName(std::string_view interop) {
+    if (const auto found = std::ranges::find(Conversions, interop, &Conversion::Interop); found != Conversions.end()) return std::string{found->Space};
+    const auto alias = std::ranges::find(Aliases, interop, &std::pair<std::string_view, std::string_view>::first);
+    return std::string{alias == Aliases.end() ? interop : alias->second};
+}
+
+std::string_view ColorInteropName(std::string_view space) {
+    const auto found = std::ranges::find(Conversions, space, &Conversion::Space);
+    return found == Conversions.end() ? space : found->Interop;
+}
+
+std::span<const std::string_view> LinearRec709Spaces() {
+    static constexpr auto spaces = [] {
+        std::array<std::string_view, Conversions.size()> names{};
+        std::ranges::transform(Conversions, names.begin(), &Conversion::Space);
+        return names;
+    }();
+    return spaces;
+}
+
+std::optional<std::array<float, 3>> ToLinearRec709(std::string_view space, std::array<float, 3> color) {
+    const auto found = std::ranges::find(Conversions, space, &Conversion::Space);
+    if (found == Conversions.end()) return {};
+    return ConvertToLinearRec709(*found, color);
+}
+
+bool ToLinearRec709(std::string_view space, std::span<float> rgba) {
+    const auto found = std::ranges::find(Conversions, space, &Conversion::Space);
+    if (found == Conversions.end()) return false;
+    if (found->Decode == Transfer::Linear && found->M == Identity) return true;
+    for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+        const auto color = ConvertToLinearRec709(*found, {rgba[i], rgba[i + 1], rgba[i + 2]});
+        std::ranges::copy(color, rgba.begin() + i);
+    }
+    return true;
 }
 } // namespace mx

@@ -7,6 +7,7 @@
 #include <array>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -103,20 +104,17 @@ struct OsReleaser {
 };
 template<typename T> using OsOwned = std::unique_ptr<std::remove_pointer_t<T>, OsReleaser>;
 
-template<typename Result, typename Pixel>
-std::expected<Result, std::string> DecodeImage(std::string_view image_name, auto &&load) {
+template<typename Result, typename Pixel, typename Convert = std::identity>
+std::expected<Result, std::string> DecodeStb(std::span<const std::byte> encoded, std::string_view image_name, Pixel *(*load)(const stbi_uc *, int, int *, int *, int *, int), Convert convert = {}) {
     int width{0}, height{0}, channels{0};
-    void *pixels = load(&width, &height, &channels);
+    const auto *data = reinterpret_cast<const stbi_uc *>(encoded.data());
+    const std::unique_ptr<Pixel, decltype(&stbi_image_free)> pixels{load(data, encoded.size(), &width, &height, &channels, 4), stbi_image_free};
     if (!pixels) return std::unexpected{std::format("Failed to decode image '{}': {}", image_name, StbiFailureReasonOrUnknown())};
+    if (auto valid = ValidateDimensions(width, height, image_name); !valid) return std::unexpected{std::move(valid.error())};
 
-    if (auto valid = ValidateDimensions(width, height, image_name); !valid) {
-        stbi_image_free(pixels);
-        return std::unexpected{std::move(valid.error())};
-    }
-
-    Result decoded{.Pixels = std::vector<Pixel>(size_t(width) * size_t(height) * 4u), .Width = uint32_t(width), .Height = uint32_t(height)};
-    std::memcpy(decoded.Pixels.data(), pixels, decoded.Pixels.size() * sizeof(Pixel));
-    stbi_image_free(pixels);
+    Result decoded{.Pixels = decltype(Result::Pixels)(size_t(width) * size_t(height) * 4u), .Width = uint32_t(width), .Height = uint32_t(height)};
+    if constexpr (std::same_as<Convert, std::identity>) std::memcpy(decoded.Pixels.data(), pixels.get(), decoded.Pixels.size() * sizeof(Pixel));
+    else std::transform(pixels.get(), pixels.get() + decoded.Pixels.size(), decoded.Pixels.begin(), convert);
     return decoded;
 }
 // The extent of an OpenEXR header's data window, and whether a channel's name past its layer prefix is alpha.
@@ -209,9 +207,7 @@ std::expected<DecodedImage, std::string> DecodeImageRgba8(std::span<const std::b
     if (mime == MimeType::KTX2) return DecodeKtx2Rgba8(encoded, image_name);
     // OpenEXR and AVIF decode through ImageIO.
     if (mime == MimeType::EXR || mime == MimeType::AVIF) return DecodeImageIO<DecodedImage, std::byte>(encoded, image_name);
-    return DecodeImage<DecodedImage, std::byte>(image_name, [&](int *w, int *h, int *c) -> void * {
-        return stbi_load_from_memory(reinterpret_cast<const stbi_uc *>(encoded.data()), encoded.size(), w, h, c, 4);
-    });
+    return DecodeStb<DecodedImage>(encoded, image_name, stbi_load_from_memory);
 }
 
 std::expected<DecodedImageF16, std::string> DecodeImageRgba16f(std::span<const std::byte> encoded, std::string_view image_name) {
@@ -250,10 +246,25 @@ std::optional<DecodedImageF16> DecodeExrLevelRgba16f(std::span<const std::byte> 
     return converted ? std::optional{std::move(*converted)} : std::nullopt;
 }
 
-std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(std::span<const std::byte> encoded, std::string_view image_name) {
+std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(std::span<const std::byte> encoded, std::string_view image_name, FloatImageSamples samples) {
     if (encoded.empty()) return std::unexpected{std::format("Image '{}' has no encoded bytes.", image_name)};
-    if (const auto mime = SniffMimeType(encoded); mime == MimeType::EXR || mime == MimeType::AVIF) return DecodeImageIO<DecodedImageF32, float>(encoded, image_name);
-    return DecodeImage<DecodedImageF32, float>(image_name, [&](int *w, int *h, int *c) -> void * {
-        return stbi_loadf_from_memory(reinterpret_cast<const stbi_uc *>(encoded.data()), encoded.size(), w, h, c, 4);
-    });
+    const auto mime = SniffMimeType(encoded);
+    if (mime == MimeType::EXR || mime == MimeType::AVIF) return DecodeImageIO<DecodedImageF32, float>(encoded, image_name);
+    const auto *data = reinterpret_cast<const stbi_uc *>(encoded.data());
+    if (samples == FloatImageSamples::Automatic || mime == MimeType::HDR) {
+        return DecodeStb<DecodedImageF32>(encoded, image_name, stbi_loadf_from_memory);
+    }
+    // stb's float loader applies a gamma to integer images.
+    // An explicit source color space needs the stored samples before any transfer function.
+    if (mime == MimeType::PNG && stbi_is_16_bit_from_memory(data, encoded.size())) {
+        return DecodeStb<DecodedImageF32>(encoded, image_name, stbi_load_16_from_memory, [](stbi_us sample) { return float(sample) / 65535.f; });
+    }
+    if (mime != MimeType::WEBP && mime != MimeType::KTX2) {
+        return DecodeStb<DecodedImageF32>(encoded, image_name, stbi_load_from_memory, [](stbi_uc sample) { return float(sample) / 255.f; });
+    }
+    const auto decoded = mime == MimeType::WEBP ? DecodeWebpRgba8(encoded, image_name) : DecodeKtx2Rgba8(encoded, image_name);
+    if (!decoded) return std::unexpected{decoded.error()};
+    DecodedImageF32 result{.Pixels = std::vector<float>(decoded->Pixels.size()), .Width = decoded->Width, .Height = decoded->Height};
+    std::ranges::transform(decoded->Pixels, result.Pixels.begin(), [](std::byte sample) { return float(std::to_integer<uint8_t>(sample)) / 255.f; });
+    return result;
 }

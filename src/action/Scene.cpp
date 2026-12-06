@@ -3,6 +3,7 @@
 #include "action/Errors.h"
 #include "action/ScopeResolve.h"
 #include "graph/ItemGraph.h"
+#include "materialx/Library.h"
 #include "object/ObjectOps.h"
 #include "render/Image.h"
 #include "render/LightComponents.h"
@@ -44,6 +45,14 @@ void Apply(state::Registry &r, const Action &action) {
                 r.emplace_or_replace<ImageLight>(a.Scene, std::move(light));
                 // The active viewport shows the environment behind the scene under rendered lighting.
                 r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = 1.f;
+            },
+            [&](const SetEnvironmentColorSpace &a) {
+                const auto *light = r.try_get<const ImageLight>(a.Scene);
+                if (!light) return;
+                const auto *image = std::get_if<EquirectangularImageLight>(&light->Source);
+                const auto space = mx::SpaceName(a.ColorSpace);
+                if (!image || image->ColorSpace == space || !std::ranges::contains(mx::LinearRec709Spaces(), space)) return;
+                r.patch<ImageLight>(a.Scene, [&](ImageLight &changed) { std::get<EquirectangularImageLight>(changed.Source).ColorSpace = space; });
             },
             [&](const DefineMaterialVariant &a) {
                 if (!a.Name || !r.all_of<ObjectKind>(a.Owner) || r.all_of<CopyOf>(a.Owner) || a.Name->Set.empty() || a.Name->Variant.empty()) return;

@@ -178,9 +178,9 @@ It reads them with [USDKit](https://developer.apple.com/documentation/usdkit), A
 | UsdShade materials | UsdPreviewSurface and MaterialX `gltf_pbr`, `standard_surface` and `open_pbr_surface`, with other nodes as a material graph |
 | Textures | UsdUVTexture and MaterialX images, with UDIM tiles, named UV sets and inherited color spaces |
 | UsdGeom cameras | Cameras |
-| UsdLux | Distant, sphere, disk, rect and dome lights, with light and shadow links |
+| UsdLux | Distant, sphere, disk, rect and dome lights, with light and shadow links. Sphere radius and distant-light angle control shadow softness in the ray-traced viewport |
 | UsdSkel | Armatures, skins, blend shapes and skeletal animation |
-| Time samples | Transform, visibility and joint keys |
+| Time samples | Transform, visibility, joint, material, camera and light keys, including texture transforms and light size |
 | UsdPhysics | Rigid bodies, colliders, joints, physics materials and collision groups |
 | Variant sets | Objects can select their own material variant and share geometry with objects that have a different selection. Other variant sets load their authored selection |
 

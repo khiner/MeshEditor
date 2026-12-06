@@ -37,4 +37,6 @@ std::expected<DecodedImage, std::string> DecodeImageRgba8(std::span<const std::b
 std::expected<DecodedImageF16, std::string> DecodeImageRgba16f(std::span<const std::byte> encoded, std::string_view image_name);
 // The mip level an OpenEXR file stores, decoded as `DecodeImageRgba16f` decodes the whole image, or none where the file stores no such level of channels AppleEXR reads as RGBA or gray.
 std::optional<DecodedImageF16> DecodeExrLevelRgba16f(std::span<const std::byte> encoded, uint32_t level);
-std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(std::span<const std::byte> encoded, std::string_view image_name);
+enum class FloatImageSamples { Automatic,
+                               Stored };
+std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(std::span<const std::byte> encoded, std::string_view image_name, FloatImageSamples = FloatImageSamples::Automatic);

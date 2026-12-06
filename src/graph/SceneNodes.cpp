@@ -7,6 +7,7 @@
 #include "action/Selection.h"
 #include "graph/NodeEditor.h"
 #include "graph/NodeView.h"
+#include "materialx/Library.h"
 #include "physics/PhysicsUi.h"
 #include "render/Image.h"
 #include "render/MaterialComponents.h"
@@ -349,7 +350,19 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
         }
         ui::Describe("Choose environment image", "Light the scene with an equirectangular image.");
         if (const auto *light = r.try_get<const ImageLight>(entity)) {
-            if (const auto *image = std::get_if<EquirectangularImageLight>(&light->Source)) TextWrapped("Environment image: %s", ItemName(r, image->ImageEntity).c_str());
+            if (const auto *image = std::get_if<EquirectangularImageLight>(&light->Source)) {
+                TextWrapped("Environment image: %s", ItemName(r, image->ImageEntity).c_str());
+                if (BeginCombo("Source color space", image->ColorSpace.empty() ? "Automatic" : image->ColorSpace.c_str())) {
+                    for (const auto space : mx::LinearRec709Spaces()) {
+                        if (space == "none") continue;
+                        if (Selectable(space.empty() ? "Automatic" : space.data(), image->ColorSpace == space)) {
+                            action::Emit(action::scene::SetEnvironmentColorSpace{entity, std::string{space}});
+                        }
+                    }
+                    EndCombo();
+                }
+                ui::Describe("Source color space", "Decode the image from its source color space before filtering its lighting.");
+            }
             ui::Edit{r, entity}.Draw<&ImageLight::Intensity>();
             ui::Edit{r, entity}.Draw<&ImageLight::Tint>();
         }

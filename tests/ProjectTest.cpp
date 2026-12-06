@@ -20,6 +20,8 @@
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
 
+#include <numbers>
+
 using boost::ut::expect;
 
 void TestRayTracing();
@@ -685,6 +687,56 @@ void CheckMaterialOwnership(Fixture &f) {
     expect(material(a) == blue && material(b) == red);
 }
 
+void CheckLoadedLighting(Fixture &f) {
+    const auto scene = FrameScene(f.R);
+    const auto sky_blue = [&]() {
+        const auto &world = SceneWorld(f.R.Resources.get<const EnvironmentStore>(), f.R.try_get<const ImageLight>(scene));
+        expect(world.Name == "package_texture.png");
+        const auto &cube = world.SpecularEnv.Image;
+        const auto &ctx = f.R.Resources.get<const mtl::Context>();
+        mtl::ResidentBuffer texel{ctx, 256};
+        expect(mtl::CopyTextureRegion(ctx, cube, cube.Extent.Width / 2, cube.Extent.Height / 2, {1, 1}, *texel, 256));
+        return float(reinterpret_cast<const _Float16 *>(texel.Contents().data())[2]);
+    };
+    const auto *image_light = f.R.try_get<const ImageLight>(scene);
+    const auto *source_light = image_light ? std::get_if<EquirectangularImageLight>(&image_light->Source) : nullptr;
+    if (expect(source_light && source_light->ColorSpace == mx::SrgbTexture)) {
+        expect(std::holds_alternative<std::string>(f.R.get<const Image>(source_light->ImageEntity).Source));
+        const auto check_blue = [&](float value) { expect(std::abs(sky_blue() - value) < .0005f); };
+        constexpr float decoded_blue = 0.2158605f, stored_blue = 128.f / 255.f;
+        check_blue(decoded_blue);
+        f.Do(action::scene::SetEnvironmentColorSpace{scene, "lin_rec709"});
+        check_blue(stored_blue);
+        f.Undo();
+        check_blue(decoded_blue);
+        f.Redo();
+        check_blue(stored_blue);
+    }
+    const auto lights = f.R.view<const SceneLight, const AnimationClips>();
+    const auto bulb = std::ranges::find_if(lights, [&](state::Entity e) { return GetName(f.R, e) == "Bulb"; });
+    const auto distant = std::ranges::find_if(lights, [&](state::Entity e) { return GetName(f.R, e) == "Distant"; });
+    if (!expect(bulb != lights.end() && distant != lights.end())) return;
+    const auto bulb_entity = *bulb, distant_entity = *distant;
+    const auto spot = [&]() -> const SceneLight & { return f.R.get<const SceneLight>(bulb_entity); };
+    const auto sun = [&]() -> const SceneLight & { return f.R.get<const SceneLight>(distant_entity); };
+    f.Do(action::animation::SelectAnimation{f.R.get<const AnimationClips>(bulb_entity).Clips.back().Animation});
+    f.Do(action::timeline::SetFrame{1});
+    expect(spot().Type == LightType::Spot && spot().Radius == .1f && sun().AngularDiameter == 10.f);
+    expect(std::abs(spot().Color.x - .21404114f) < 1e-6f);
+    expect(std::abs(spot().Intensity - float(10 * std::numbers::pi * .2 * .2)) < 1e-6f);
+    expect(std::abs(sun().Intensity - float(5 * std::numbers::pi * std::pow(std::sin(std::numbers::pi / 36), 2))) < 1e-6f);
+    f.Do(action::timeline::SetFrame{25});
+    expect(spot().Radius == .2f && sun().AngularDiameter == 240.f);
+    expect(std::abs(spot().Intensity - float(10 * std::numbers::pi * .4 * .4)) < 1e-6f);
+    expect(std::abs(sun().Intensity - float(6.25 * std::numbers::pi)) < 2e-6f);
+    f.Do(action::UpdateOf<&SceneLight::Radius>(bulb_entity, .3f));
+    f.Do(action::animation::InsertKey{{bulb_entity, animation::Target<&SceneLight::Radius>()}});
+    f.Do(action::timeline::SetFrame{1});
+    expect(spot().Radius == .1f);
+    f.Do(action::timeline::SetFrame{25});
+    expect(spot().Radius == .3f);
+}
+
 // The package outlives the scenario, so replay and cold restore can read it.
 void LoadedDocuments(Fixture &f, const std::filesystem::path &package, bool material_ownership = false) {
     const std::filesystem::path source{MESHEDITOR_SOURCE_DIR};
@@ -692,7 +744,10 @@ void LoadedDocuments(Fixture &f, const std::filesystem::path &package, bool mate
         f.Do(action::io::Load{source / "tests/fixtures/usd/material_variants.usda"});
         CheckMaterialOwnership(f);
     } else {
-        for (const auto &file : UsdDocumentStages(source)) f.Do(action::io::Load{file});
+        for (const auto &file : UsdDocumentStages(source)) {
+            f.Do(action::io::Load{file});
+            if (file.filename() == "mesheditor_attributes.usda") CheckLoadedLighting(f);
+        }
         f.Do(action::io::Load{source / "external/glTF_Physics/samples/Robot_skinned/Robot_skinned.gltf"});
         f.Do(action::io::Load{source / "external/glTF-Sample-Assets/Models/RecursiveSkeletons/glTF/RecursiveSkeletons.gltf"});
     }

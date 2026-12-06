@@ -1661,6 +1661,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         const auto *node = r.try_get<const GltfNode>(entity);
         auto pl = r.get<const SceneLight>(entity);
         OverlayRest(r, entity, state::Key<SceneLight>(), std::as_writable_bytes(std::span{&pl, 1}));
+        if (pl.Radius > 0.f || pl.AngularDiameter > 0.f) std::println(stderr, "Warning: light '{}' exports with zero size because glTF punctual lights have no size.", GetName(r, entity));
         asset.lights.emplace_back(ConvertLightToFg(pl, node ? node->LightName : std::string_view{}));
     }
 

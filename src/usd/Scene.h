@@ -110,6 +110,7 @@ struct Light {
 // A DomeLight: its latlong texture file, else a constant color, scaled by its intensity.
 struct Dome {
     std::string File; // Resolved
+    std::string ColorSpace; // The texture's source encoding
     HeldImage Image;
     vec3 Color;
     float Intensity;

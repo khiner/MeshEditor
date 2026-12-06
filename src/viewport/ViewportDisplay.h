@@ -114,7 +114,7 @@ template<> inline constexpr field::SpecTable<RayTracingSettings> Specs<RayTracin
     {&RayTracingSettings::Denoise, {.Help = "Spatial reconstruction, temporal accumulation, and variance-guided filtering. Disable to inspect raw samples."}},
     {&RayTracingSettings::TransmissionShadows, {.Label = "Transmitted shadows", .Help = "Approximate glass attenuation along straight shadow rays. Does not bend light or focus caustics."}},
     {&RayTracingSettings::Samples, {.Min = 1, .Max = 64, .Help = "Indirect and glass samples per pixel. Higher values reduce noise at greater render cost."}},
-    {&RayTracingSettings::ShadowSamples, {.Min = 1, .Max = 64, .Label = "Shadow samples", .Help = "Rays per area light for each surface sample. More rays reduce soft-shadow noise without repeating reflection and glass reconstruction."}},
+    {&RayTracingSettings::ShadowSamples, {.Min = 1, .Max = 64, .Label = "Shadow samples", .Help = "Rays per sized light for each surface sample. More rays reduce soft-shadow noise without repeating reflection and glass reconstruction."}},
 };
 
 // Changes require command-buffer recording.
