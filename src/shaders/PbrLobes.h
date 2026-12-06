@@ -151,23 +151,25 @@ inline float TransmissionValue(float3 n, float3 v, float3 l, float alpha, float 
     return D_GGX(saturate(dot(n, h)), alpha_t) * V_GGX(saturate(dot(n, l_mirror)), saturate(dot(n, v)), alpha_t);
 }
 
-// The metal and dielectric mix beneath the coat and sheen, with `weight` the part of the light that reaches it.
-// Iridescence mixes in reflections with a thin-film Fresnel term that is constant over directions.
+// The metal and dielectric mix beneath the coat and sheen.
 struct PbrBaseLayer {
-    float3 SpecularF0, SpecularF90; // The GGX lobe of the metal and the dielectric, with their weights and multiple scattering
-    float Diffuse; // The weight of the layer beneath the dielectric reflection
+    float3 SpecularF0, SpecularF90;
+    float3 MetalF90; // The metal grazing term before the thin film, for the F82 tint
+    float Beneath; // The weight beneath the untinted dielectric reflection
 };
-inline PbrBaseLayer BaseLayer(float2 terms, float weight, float3 base_color, float metallic, float3 dielectric_f0, float dielectric_f90, float iridescence, float3 iridescent_dielectric, float3 iridescent_metal) {
-    const float metal = weight * metallic, dielectric = weight - metal;
-    const float3 metal_f0 = metal * (1.0f - iridescence) * GgxCompensation(base_color, float3(1), terms) * base_color;
+inline PbrBaseLayer BaseLayer(float2 terms, float metal, float dielectric, float3 base_color, float3 dielectric_f0, float dielectric_f90, float3 specular_tint, float iridescence, float3 iridescent_dielectric, float3 iridescent_metal) {
+    const auto film = [&](float weight, float3 fresnel) { return weight * GgxCompensation(fresnel, fresnel, terms) * fresnel; };
     const float3 metal_f90 = metal * (1.0f - iridescence) * GgxCompensation(base_color, float3(1), terms);
-    const float3 metal_film = metal * iridescence * GgxCompensation(iridescent_metal, iridescent_metal, terms) * iridescent_metal;
+    const float3 metal_film = film(metal * iridescence, iridescent_metal);
     const float3 dielectric_scale = (1.0f - iridescence) * GgxCompensation(dielectric_f0, float3(dielectric_f90), terms);
-    const float3 dielectric_film = iridescence * GgxCompensation(iridescent_dielectric, iridescent_dielectric, terms) * iridescent_dielectric;
-    const float3 albedo = (dielectric_scale * dielectric_f0 + dielectric_film) * terms.x + (dielectric_scale * dielectric_f90 + dielectric_film) * terms.y;
+    const float3 dielectric_film = film(iridescence, iridescent_dielectric);
+    const float3 f0 = dielectric_scale * dielectric_f0 + dielectric_film;
+    const float3 f90 = dielectric_scale * dielectric_f90 + dielectric_film;
+    const float3 albedo = f0 * terms.x + f90 * terms.y;
     return {
-        .SpecularF0 = metal_f0 + metal_film + dielectric * (dielectric_scale * dielectric_f0 + dielectric_film),
-        .SpecularF90 = metal_f90 + metal_film + dielectric * (dielectric_scale * dielectric_f90 + dielectric_film),
-        .Diffuse = dielectric * saturate(1.0f - max3(albedo.r, albedo.g, albedo.b)),
+        .SpecularF0 = metal_f90 * base_color + metal_film + dielectric * f0 * specular_tint,
+        .SpecularF90 = metal_f90 + metal_film + dielectric * f90 * specular_tint,
+        .MetalF90 = metal_f90,
+        .Beneath = dielectric * saturate(1.0f - max3(albedo.r, albedo.g, albedo.b)),
     };
 }

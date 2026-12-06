@@ -346,13 +346,15 @@ inline void LayerLobes(thread PbrClosure &cl, float2 terms, float2 coat_terms, f
     if (cl.HasSheen) base_weight *= 1.0f - max3(cl.SheenColor.r, cl.SheenColor.g, cl.SheenColor.b) * min(cl.SheenAlbedo, 1.0f);
 
     const float iridescence = EnableIridescence && cl.Iridescence > 0.0f ? cl.Iridescence : 0.0f;
-    const PbrBaseLayer layer = BaseLayer(terms, base_weight, cl.BaseColor.rgb, cl.Metallic, dielectric_f0, cl.SpecularWeight, iridescence, iridescent_dielectric, iridescent_metal);
+    const float metal = base_weight * cl.Metallic;
+    const PbrBaseLayer layer =
+        BaseLayer(terms, metal, base_weight - metal, cl.BaseColor.rgb, dielectric_f0, cl.SpecularWeight, float3(1), iridescence, iridescent_dielectric, iridescent_metal);
     cl.SpecularF0 = layer.SpecularF0;
     cl.SpecularF90 = layer.SpecularF90;
     cl.SpecularAlbedo = layer.SpecularF0 * terms.x + layer.SpecularF90 * terms.y;
     // Specular transmission, diffuse transmission and diffuse reflection share the layer beneath the dielectric reflection.
-    const float transmitted = layer.Diffuse * cl.Transmission;
-    const float diffuse = layer.Diffuse - transmitted;
+    const float transmitted = layer.Beneath * cl.Transmission;
+    const float diffuse = layer.Beneath - transmitted;
     cl.TransmissionWeight = transmitted * cl.BaseColor.rgb * attenuation;
     cl.DiffuseTransmissionWeight = diffuse * cl.DiffuseTransmission * cl.DiffuseTransmissionColor * attenuation;
     cl.DiffuseWeight = diffuse * (1.0f - cl.DiffuseTransmission) * cl.BaseColor.rgb;
@@ -396,27 +398,15 @@ inline void LayerOpenPbr(thread PbrClosure &cl, const thread PbrContext &ctx, de
 
     cl.BaseColor.rgb = color * o.BaseWeight;
     const float3 base_color = cl.BaseColor.rgb;
-    const float2 t = terms.xy;
     const float iridescence = EnableIridescence && cl.Iridescence > 0.0f ? cl.Iridescence : 0.0f;
-    // The metal is a Schlick Fresnel from the base color with an edge tint of the specular color, weighted by the specular weight.
-    const float metal = cl.Metallic * cl.SpecularWeight;
-    const float3 metal_scale = (1.0f - iridescence) * metal * GgxCompensation(base_color, float3(1), t);
-    const float3 metal_film = metal * iridescence * GgxCompensation(iridescent_metal, iridescent_metal, t) * iridescent_metal;
-    float3 f0 = metal_scale * base_color + metal_film, f90 = metal_scale + metal_film;
-    cl.SpecularF82 = EnableMetalTint ? substrate * metal_scale * F82Coefficient(base_color, float3(1), cl.SpecularColor * cl.SpecularWeight) : float3(0);
-    // The specular color tints the dielectric reflection, and the light beneath it follows the untinted reflection.
-    const float dielectric = 1.0f - cl.Metallic;
-    const float3 scale = (1.0f - iridescence) * GgxCompensation(float3(dielectric_f0), float3(dielectric_f90), t);
-    const float3 film = iridescence * GgxCompensation(iridescent_dielectric, iridescent_dielectric, t) * iridescent_dielectric;
-    const float3 reflected = (scale * dielectric_f0 + film) * t.x + (scale * dielectric_f90 + film) * t.y;
-    f0 += dielectric * (scale * dielectric_f0 + film) * cl.SpecularColor;
-    f90 += dielectric * (scale * dielectric_f90 + film) * cl.SpecularColor;
-    cl.SpecularF0 = substrate * f0;
-    cl.SpecularF90 = substrate * f90;
+    const PbrBaseLayer layer = BaseLayer(terms.xy, cl.Metallic * cl.SpecularWeight, 1.0f - cl.Metallic, base_color, float3(dielectric_f0), dielectric_f90, cl.SpecularColor, iridescence, iridescent_dielectric, iridescent_metal);
+    cl.SpecularF82 = EnableMetalTint ? substrate * layer.MetalF90 * F82Coefficient(base_color, float3(1), cl.SpecularColor * cl.SpecularWeight) : float3(0);
+    cl.SpecularF0 = substrate * layer.SpecularF0;
+    cl.SpecularF90 = substrate * layer.SpecularF90;
     cl.SpecularAlbedo = cl.SpecularF0 * terms.x + cl.SpecularF90 * terms.y - cl.SpecularF82 * terms.z;
 
     // Specular transmission and the opaque base of diffuse and subsurface light share the layer beneath the dielectric reflection.
-    const float3 beneath = substrate * dielectric * saturate(1.0f - max3(reflected.r, reflected.g, reflected.b));
+    const float3 beneath = substrate * layer.Beneath;
     const float3 transmitted = beneath * cl.Transmission, opaque = beneath - transmitted;
     // A transmission color without a depth tints the surface, and with one it is the color the volume absorbs to at that depth.
     cl.TransmissionWeight = transmitted * (m.Volume.AttenuationDistance > 0.0f ? float3(1) : float3(m.Volume.AttenuationColor)) * attenuation;
