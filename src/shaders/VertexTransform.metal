@@ -93,9 +93,9 @@ inline MeshVaryings TransformVertex(
             float4(float3(colors.EdgeSelectedIncidental), 1.0f);
     }
 
-    if (face_attributes && draw.ElementPrimitives.Slot != InvalidSlot && draw.PrimitiveMaterialOffset != InvalidOffset && (!is_face_draw || face_id != InvalidOffset)) {
+    if (face_attributes && draw.ElementPrimitives.Slot != InvalidSlot && (!is_face_draw || face_id != InvalidOffset)) {
         const uint primitive_index = scene.ElementPrimitive(draw.ElementPrimitives, is_face_draw ? face_id : idx);
-        material_index = scene.PrimitiveMaterials(scene.View.PrimitiveMaterialSlot)[draw.PrimitiveMaterialOffset + primitive_index];
+        material_index = scene.SlotMaterial(draw.PrimitiveMaterialOffset, draw.InstanceMaterialOffset, primitive_index);
     }
     float4 color = base_color;
     if (is_face_draw) {

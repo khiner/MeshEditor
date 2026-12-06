@@ -123,6 +123,7 @@ void Reset(MaterialRecords &materials, state::Registry &) {
 
 void Reset(GpuBuffers &b, state::Registry &) {
     b.ShownSceneCount = 0;
+    b.InstanceMaterials.Reset();
     b.PosedPositions.Reset();
     b.PosedMorphNormalDeltas.Reset();
     b.PosedVertexNormals.Reset();

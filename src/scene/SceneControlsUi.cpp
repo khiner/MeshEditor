@@ -24,6 +24,7 @@
 #include "render/ObjectGeometry.h"
 #include "scene/CameraLens.h"
 #include "scene/Entity.h"
+#include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionState.h"
 #include "ui/ChoiceCombo.h"
@@ -152,6 +153,94 @@ void MetaTable(const char *id, std::initializer_list<const char *> cols, size_t 
         per_row(i);
     }
     EndTable();
+}
+void RenderObjectMaterialVariants(const state::Registry &r, state::Entity owner) {
+    if (r.all_of<CopyOf>(owner) || !CollapsingHeader("Material variants")) return;
+    PushID(int(state::Index(owner)));
+    const auto *data = r.try_get<const ObjectMaterialVariants>(owner);
+    std::vector<state::Entity> targets = ObjectClosure(r, owner);
+    if (const auto *instance = r.try_get<const Instance>(owner)) targets.append_range(SubgraphClosure(r, instance->SubgraphEntity));
+    SortUnique(targets);
+    std::erase_if(targets, [&](state::Entity e) {
+        const auto *geometry = r.try_get<const ObjectGeometry>(e);
+        return !geometry || !HasMesh(r, geometry->Entity);
+    });
+    const auto &mesh_store = r.Resources.get<const MeshStore>();
+    std::vector<std::optional<state::Entity>> choices;
+    const auto label = [&](std::optional<state::Entity> material) {
+        if (!material) return std::string{"Inherit"};
+        if (*material == state::Null) return std::string{"Unbound"};
+        return r.valid(*material) ? r.get<const Material>(*material).Name : std::string{"Deleted"};
+    };
+    struct PurposeControl {
+        BindingPurpose Purpose;
+        const char *Name, *Help;
+    };
+    constexpr PurposeControl controls[]{
+        {BindingPurpose::All, "All purposes", "Fallback binding for every purpose. Inherit removes this opinion. Unbound uses the default surface."},
+        {BindingPurpose::Full, "Full", "Binding the viewport uses. Inherit removes this opinion. Unbound uses the all-purpose fallback."},
+        {BindingPurpose::Preview, "Preview", "Binding exported for USD preview-purpose consumers. Inherit removes this opinion. Unbound uses the all-purpose fallback."},
+    };
+    const auto edit_bindings = [&](const std::string &set, const MaterialBindings *bindings) {
+        if (choices.empty()) {
+            choices = {std::nullopt, state::Null};
+            for (const auto material : MaterialsByIndex(r)) {
+                if (material != state::Null) choices.emplace_back(material);
+            }
+        }
+        for (const auto object : targets) {
+            PushID(int(state::Index(object)));
+            if (TreeNode(GetName(r, object).c_str())) {
+                const auto mesh = GetMesh(r, r.get<const ObjectGeometry>(object).Entity).GetStoreId();
+                const auto slots = mesh_store.Get(mesh).PrimitiveMaterials.Count;
+                for (uint32_t slot = 0; slot < slots; ++slot) {
+                    PushID(int(slot));
+                    Text("Slot %u", slot);
+                    for (const auto &[purpose, purpose_name, help] : controls) {
+                        std::optional<state::Entity> current;
+                        if (bindings) {
+                            if (const auto found = bindings->find({object, slot, purpose}); found != bindings->end()) current = found->second;
+                        }
+                        ui::ChoiceCombo(purpose_name, current, choices, label, [&](std::optional<state::Entity> material) {
+                            action::Emit(action::scene::BindVariantMaterial{owner, object, std::make_unique<std::string>(set), slot, purpose, material});
+                        });
+                        ui::Describe(purpose_name, help);
+                    }
+                    PopID();
+                }
+                TreePop();
+            }
+            PopID();
+        }
+    };
+    if (TreeNode("Base bindings")) {
+        edit_bindings("", data ? &data->Base : nullptr);
+        TreePop();
+    }
+    if (data) {
+        auto sets = data->Sets | std::views::transform([](const auto &set) { return &set; }) | std::ranges::to<std::vector>();
+        std::ranges::sort(sets, {}, [](const auto *set) -> const std::string & { return set->Name; });
+        for (const auto *item : sets) {
+            const auto &set = *item;
+            const auto &name = set.Name;
+            if (!TreeNode(name.c_str())) continue;
+            std::vector<std::string> selections{""};
+            for (const auto &[variant, _] : set.Variants) selections.push_back(variant);
+            ui::ChoiceCombo("Selection", set.Selection, selections, [](const std::string &variant) { return variant.empty() ? std::string{"None"} : variant; }, [&](const std::string &variant) { action::Emit(action::scene::SelectMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>(name, variant)}); });
+            if (!set.Selection.empty()) {
+                if (Button("Remove selected variant")) action::Emit(action::scene::DefineMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>(name, set.Selection), true});
+                if (const auto selected = set.Variants.find(set.Selection); selected != set.Variants.end()) edit_bindings(name, &selected->second);
+            }
+            TreePop();
+        }
+    }
+    static std::string set_name, variant_name;
+    InputText("Set name", &set_name);
+    InputText("Variant name", &variant_name);
+    BeginDisabled(set_name.empty() || variant_name.empty());
+    if (Button("Add variant")) action::Emit(action::scene::DefineMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>(set_name, variant_name)});
+    EndDisabled();
+    PopID();
 }
 } // namespace
 
@@ -401,6 +490,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
             }
         }
     }
+    if (is_mesh_object || object_type == ObjectType::Empty) RenderObjectMaterialVariants(r, active_entity);
     if (HasLens(r, active_entity)) {
         if (CollapsingHeader("Camera")) {
             RenderCameraLensFields(r, active_entity, explicit_target);

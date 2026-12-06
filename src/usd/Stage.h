@@ -202,11 +202,13 @@ inline auto Children(Prim prim) { return PrimRange(prim, usd_children); }
 inline auto Descendants(Prim prim) { return PrimRange(prim, usd_descendants); }
 
 std::string Path(Prim);
+std::string PrimIdentifier(Prim);
 std::string TypeName(Prim);
 Specifier SpecifierOf(Prim);
 bool IsActive(Prim);
 // The prototype of an instance.
 std::optional<Prim> Prototype(Prim);
+std::string GeometrySource(const Stage &, std::string_view path);
 bool IsSchema(Prim, std::string_view schema);
 bool HasApiSchema(Prim, std::string_view schema);
 // The API schemas of the prim's composed `apiSchemas` metadata, without those its type includes.
@@ -306,7 +308,10 @@ template<Element T> auto GetArray(Prim prim, std::string_view name, Time time = 
 
 // The value at a time in any storage type.
 std::optional<Value> GetValue(Attribute, Time = {});
+bool ValuesEqual(Attribute, Attribute, Time = {});
 
 // Replaces the variant selections a stage from `OpenOver` authors at the prim with the one given, or with none for an empty set.
-bool SetVariantSelection(Prim, std::string_view set, std::string_view variant);
+bool SetVariantSelection(Prim, std::string_view set, std::string_view variant, std::span<const Token> blocked = {});
+// A direct authored target at a variant spec. An empty target denotes an explicit empty relationship.
+std::optional<std::string> AuthoredVariantTarget(const Stage &, std::string_view owner, std::string_view set, std::string_view variant, std::string_view target, std::string_view relationship);
 } // namespace usd

@@ -80,6 +80,103 @@ def Xform "World" (
         }
     }
 
+    def Xform "ChairA" (
+        prepend references = @./composition_asset.usda@</ChairGeometry>
+        instanceable = false
+        prepend variantSets = "finish"
+        variants = { string finish = "Red" }
+    )
+    {
+        double3 xformOp:translate = (-1, 2, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        variantSet "finish" = {
+            "Red" {
+                over "Seat" (
+                    prepend apiSchemas = ["MaterialBindingAPI"]
+                )
+                {
+                    rel material:binding:full = </World/Looks/Red>
+                    rel material:binding:preview = </World/Looks/Blue>
+                }
+            }
+            "Blue" {
+                over "Seat" (
+                    prepend apiSchemas = ["MaterialBindingAPI"]
+                )
+                {
+                    rel material:binding:full = </World/Looks/Blue>
+                    rel material:binding:preview = </World/Looks/Red>
+                }
+            }
+        }
+    }
+
+    def Xform "ChairB" (
+        prepend references = @./composition_asset.usda@</ChairGeometry>
+        instanceable = true
+        prepend variantSets = "finish"
+        variants = { string finish = "Blue" }
+    )
+    {
+        double3 xformOp:translate = (1, 2, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        variantSet "finish" = {
+            "Red" {
+                over "Seat" (
+                    prepend apiSchemas = ["MaterialBindingAPI"]
+                )
+                {
+                    rel material:binding:full = </World/Looks/Red>
+                    rel material:binding:preview = </World/Looks/Blue>
+                }
+            }
+            "Blue" {
+                over "Seat" (
+                    prepend apiSchemas = ["MaterialBindingAPI"]
+                )
+                {
+                    rel material:binding:full = </World/Looks/Blue>
+                    rel material:binding:preview = </World/Looks/Red>
+                }
+            }
+        }
+    }
+
+    def Xform "ChairC" (
+        prepend references = @./composition_asset.usda@</ChairGeometry>
+    )
+    {
+        double3 xformOp:translate = (3, 2, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        over "Seat"
+        {
+            point3f[] points = [(-0.4, -0.5, 0), (0.4, -0.5, 0), (0.4, 0.5, 0), (-0.4, 0.5, 0)]
+        }
+    }
+
+    def Cube "SampleRed" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+        prepend references = @./composition_asset.usda@</SharedBlock>
+    )
+    {
+        double3 xformOp:translate = (-1, 3, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Red>
+    }
+
+    def Cube "SampleBlue" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+        prepend references = @./composition_asset.usda@</SharedBlock>
+    )
+    {
+        double3 xformOp:translate = (1, 3, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Looks/Blue>
+    }
+
     def Xform "Prop" (
         variants = {
             string size = "small"

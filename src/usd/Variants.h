@@ -1,6 +1,6 @@
 #pragma once
 
-#include "usd/Stage.h"
+#include "usd/Geom.h"
 
 #include <map>
 #include <optional>
@@ -10,17 +10,24 @@
 namespace usd {
 struct Scene;
 
-// The variants of the variant sets whose variants differ only in material bindings, named `set/variant`, as material variants of the scene's gprims.
-struct SceneVariants {
-    std::vector<std::string> Names{};
-    // By gprim node, the Material prim path each material slot binds with each variant of its prim's sets, empty for none.
-    std::map<uint32_t, std::vector<std::vector<std::optional<std::string>>>> Slots{};
+struct SceneBinding {
+    uint32_t Node, Slot;
+    MaterialPurpose Purpose;
+    std::optional<std::string> Material;
 };
+struct SceneVariantSet {
+    uint32_t Owner, Order;
+    std::string Name, Selection;
+    std::vector<SceneBinding> Base;
+    std::map<std::string, std::vector<SceneBinding>> Variants;
+};
+using SceneVariants = std::vector<SceneVariantSet>;
 
 // A prim with variant sets and its scene node.
 struct VariantPrim {
     Prim P;
     uint32_t Node;
+    std::string ReadPath;
 };
 // Reads which variant sets of the prims differ only in material bindings into the scene's variants, by selecting each variant on a stage over the stage's layers.
 // Every other variant set keeps its selection and the names of its variants on its node, with a problem naming it.

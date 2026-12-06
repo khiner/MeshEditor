@@ -163,6 +163,7 @@ UsdSpecifier usd_prim_specifier(void *stage, int32_t prim);
 bool usd_prim_active(void *stage, int32_t prim);
 // Returns the prototype of an instance.
 int32_t usd_prototype(void *stage, int32_t prim);
+void usd_geometry_source(void *stage, UsdText path, void *context, UsdStringSink sink);
 bool usd_is_schema(void *stage, int32_t prim, UsdText schema);
 bool usd_has_api_schema(void *stage, int32_t prim, UsdText schema);
 void usd_api_schemas(void *stage, int32_t prim, void *context, UsdStringSink sink);
@@ -200,7 +201,8 @@ bool usd_get_text(void *stage, int32_t attribute, UsdStorage storage, bool is_ar
 bool usd_anchored_asset(void *stage, int32_t attribute, void *context, UsdStringSink sink);
 
 // Replaces the variant selections a stage from `usd_open_over` authors at the prim with the one given, or with none for an empty set, in one change.
-bool usd_set_variant_selection(void *stage, int32_t prim, UsdText set, UsdText variant);
+bool usd_set_variant_selection(void *stage, int32_t prim, UsdText set, UsdText variant, const UsdText *blocked, int32_t blocked_count);
+bool usd_authored_variant_target(void *stage, UsdText owner, UsdText set, UsdText variant, UsdText target, UsdText relationship, void *context, UsdStringSink sink);
 
 #ifdef __cplusplus
 }

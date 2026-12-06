@@ -1170,7 +1170,10 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
             const auto path = line->substr(16u);
             return path == "-" ? std::string{} : path;
         }();
-        if (const auto *shape = std::get_if<usd::Shape>(&node.Content); shape && bound != "<none>" && DumpPath(prims, stage, shape->Slot.Material) != bound) return fail(std::format("binds {} where the dump binds {}", shape->Slot.Material, bound));
+        if (const auto *shape = std::get_if<usd::Shape>(&node.Content); shape && bound != "<none>") {
+            const auto &material = usd::FullMaterialPath(shape->Slot);
+            if (DumpPath(prims, stage, material) != bound) return fail(std::format("binds {} where the dump binds {}", material, bound));
+        }
         if (std::holds_alternative<usd::Shape>(node.Content) && (prim.FirstSamples.contains("radiusTop") || prim.FirstSamples.contains("radiusBottom"))) {
             if (std::ranges::none_of(scene->Problems, [&](const std::string &problem) { return problem.contains(node.Path) && problem.contains("Time-varying shape"); })) return fail("loads sampled radii without reporting their default-time approximation");
         }
@@ -1208,7 +1211,8 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
         const auto *mesh_index = std::get_if<uint32_t>(&node.Content);
         if (!mesh_index) continue;
         const auto &mesh = scene->Meshes[*mesh_index];
-        if (bound != "<none>" && DumpPath(prims, stage, mesh.Slots.front().Material) != bound) return fail(std::format("binds {} where the dump binds {}", mesh.Slots.front().Material, bound));
+        const auto &material = usd::FullMaterialPath(usd::MaterialSlotsOf(*scene, node).front());
+        if (bound != "<none>" && DumpPath(prims, stage, material) != bound) return fail(std::format("binds {} where the dump binds {}", material, bound));
         // A mesh whose points are time-sampled reads its arrays at their first samples.
         const bool sampled = prim.FirstSamples.contains("points");
         const auto defaults = [&](std::string_view name) {

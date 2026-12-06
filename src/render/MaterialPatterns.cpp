@@ -2,7 +2,7 @@
 #include "SortUnique.h"
 #include "gpu/MeshAttributeBit.h"
 #include "mesh/MeshStore.h"
-#include "render/GpuBuffers.h"
+#include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 
@@ -38,9 +38,9 @@ uint32_t PatternLodAttributes(const MaterialPattern &pattern, bool authored_tang
 DrawnMaterials DrawnMaterialFeatures(const MaterialPatterns &patterns, const MeshStore &meshes, const GpuBuffers &buffers, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states) {
     if (instance_states.empty()) return {};
     const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
-    std::vector<uint32_t> drawn;
+    std::vector<std::pair<uint32_t, uint32_t>> drawn;
     for (const auto slot : buffers.GpuInstanceSlots.GetSpan<uint32_t>()) {
-        if (const auto mesh = instances[slot].Mesh; mesh != InvalidOffset && !(instance_states[slot] & InstanceStateHidden)) drawn.push_back(mesh);
+        if (const auto mesh = instances[slot].Mesh; mesh != InvalidOffset && !(instance_states[slot] & InstanceStateHidden)) drawn.emplace_back(mesh, instances[slot].MaterialOffset);
     }
     SortUnique(drawn);
     const auto records = PatternRecords(patterns);
@@ -48,13 +48,10 @@ DrawnMaterials DrawnMaterialFeatures(const MaterialPatterns &patterns, const Mes
     std::vector<bool> shaded(materials.size());
     uint32_t inputs = 0u;
     bool patterned = false;
-    for (const auto mesh : drawn) {
+    for (const auto &[mesh, override_offset] : drawn) {
         const auto *record = meshes.TryGet(mesh);
         if (!record || !record->TriangleCount) continue;
-        const auto assignments = meshes.Arenas().PrimitiveMaterials.Get(record->PrimitiveMaterials);
-        meshes.ForEachPrimitive(*record, [&](ElementHandle, const PrimitiveRecord &primitive) {
-            if (primitive.Topology != 0u || !primitive.TriangleCount) return;
-            const uint32_t index = primitive.PrimitiveIndex < assignments.size() ? assignments[primitive.PrimitiveIndex] : 0u;
+        ForEachTriangleMaterial(meshes, buffers, *record, override_offset, [&](uint32_t index) {
             if (index < materials.size()) shaded[index] = true;
             if (index >= records.size() || records[index].Program.Index == InvalidOffset) return;
             inputs |= records[index].Inputs;

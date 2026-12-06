@@ -165,7 +165,7 @@ void AddMembership(const Stage &stage, std::string_view prim_path, std::string_v
     }
 }
 
-constexpr std::array<std::string_view, 2> MaterialPurposeTokens{"full", "physics"};
+constexpr std::array<std::string_view, 4> MaterialCollections{"material:binding:collection:", "material:binding:collection:full:", "material:binding:collection:preview:", "material:binding:collection:physics:"};
 
 std::optional<Prim> MaterialAt(const Stage &stage, std::string_view path) {
     const auto material = PrimAt(stage, path);
@@ -179,29 +179,37 @@ const std::vector<std::string> &NamesAt(std::span<const Prim> chain, ChainNames 
     return read = PropertyNames(chain[i]);
 }
 
-std::optional<Prim> BoundMaterialFor(std::span<const Prim> chain, std::string_view purpose, ChainNames names) {
+std::optional<Prim> BoundMaterialFor(std::span<const Prim> chain, MaterialPurpose purpose, ChainNames names, bool *authored_empty = nullptr) {
     const auto &stage = *chain.back().Owner;
     const auto path = Path(chain.back());
-    const auto direct_name = purpose.empty() ? std::string{"material:binding"} : std::format("material:binding:{}", purpose);
-    const auto collection_prefix = purpose.empty() ? std::string{"material:binding:collection:"} : std::format("material:binding:collection:{}:", purpose);
+    const auto direct_name = MaterialRelationships[uint8_t(purpose)], collection_prefix = MaterialCollections[uint8_t(purpose)];
     std::optional<Prim> bound;
     std::vector<std::string> read;
     for (size_t i = chain.size(); i-- > 0;) {
         const auto prim = chain[i];
+        bool found_collection = false;
         for (const auto &name : NamesAt(chain, names, i, read)) {
             if (!name.starts_with(collection_prefix)) continue;
             // The all-purpose prefix also starts the names of purpose bindings, which name a purpose and a collection.
-            if (purpose.empty() && std::string_view{name}.substr(collection_prefix.size()).contains(':')) continue;
+            if (purpose == MaterialPurpose::All && std::string_view{name}.substr(collection_prefix.size()).contains(':')) continue;
             const auto binding = RelationshipOf(prim, name);
             if (!binding) continue;
             const auto targets = Targets(*binding);
             if (targets.size() != 2u || !CollectionIncludes(stage, targets[0], path)) continue;
-            if (const auto material = MaterialAt(stage, targets[1]); material && (!bound || Stronger(*binding))) bound = material;
-            break;
+            if (const auto material = MaterialAt(stage, targets[1])) {
+                if (!bound || Stronger(*binding)) bound = material;
+                found_collection = true;
+                break;
+            }
         }
+        if (found_collection) continue;
         if (const auto binding = RelationshipOf(prim, direct_name)) {
             const auto targets = Targets(*binding);
-            if (const auto material = targets.empty() ? std::nullopt : MaterialAt(stage, targets.front()); material && (!bound || Stronger(*binding))) bound = material;
+            if (targets.empty()) {
+                if (authored_empty && !*authored_empty) *authored_empty = IsAuthored(*binding);
+            } else if (const auto material = MaterialAt(stage, targets.front()); material && (!bound || Stronger(*binding))) {
+                bound = material;
+            }
         }
     }
     return bound;
@@ -276,16 +284,41 @@ std::string ComputedPurpose(std::span<const Prim> chain) {
 }
 
 std::optional<Prim> BoundMaterial(std::span<const Prim> chain, MaterialPurpose purpose, ChainNames names) {
-    if (auto bound = BoundMaterialFor(chain, MaterialPurposeTokens[uint32_t(purpose)], names)) return bound;
-    return BoundMaterialFor(chain, "", names);
+    if (auto bound = BoundMaterialFor(chain, purpose, names); bound || purpose == MaterialPurpose::All) return bound;
+    return BoundMaterialFor(chain, MaterialPurpose::All, names);
 }
-std::optional<Prim> BoundMaterial(const Stage &stage, std::string_view path, MaterialPurpose purpose) {
+static std::vector<Prim> PrimChain(const Stage &stage, std::string_view path) {
     std::vector<Prim> chain;
     for (size_t end = path.find('/', 1u);; end = path.find('/', end + 1u)) {
         if (const auto prim = PrimAt(stage, path.substr(0, end))) chain.push_back(*prim);
         if (end == std::string_view::npos) break;
     }
+    return chain;
+}
+
+std::optional<Prim> BoundMaterial(const Stage &stage, std::string_view path, MaterialPurpose purpose) {
+    const auto chain = PrimChain(stage, path);
     return chain.empty() ? std::nullopt : BoundMaterial(chain, purpose);
+}
+
+static std::optional<std::string> MaterialOpinion(std::span<const Prim> chain, MaterialPurpose purpose, ChainNames names) {
+    if (chain.empty()) return {};
+    bool authored_empty = false;
+    if (const auto material = BoundMaterialFor(chain, purpose, names, &authored_empty)) return Path(*material);
+    return authored_empty ? std::optional<std::string>{std::in_place} : std::nullopt;
+}
+
+ShadingOpinions MaterialOpinions(std::span<const Prim> chain, ChainNames names) {
+    ShadingOpinions result;
+    for (size_t i = 0; i < result.size(); ++i) result[i] = MaterialOpinion(chain, ShadingPurposes[i], names);
+    return result;
+}
+
+ShadingOpinions MaterialOpinions(const Stage &stage, std::string_view path) {
+    const auto chain = PrimChain(stage, path);
+    const auto properties = chain | std::views::transform(PropertyNames) | std::ranges::to<std::vector>();
+    const auto names = properties | std::views::transform([](const auto &names) { return &names; }) | std::ranges::to<std::vector>();
+    return MaterialOpinions(chain, names);
 }
 
 std::vector<Primvar> PrimvarsOf(std::span<const Prim> chain, ChainNames names) {

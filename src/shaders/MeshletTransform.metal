@@ -86,7 +86,7 @@ inline void ForwardMesh(
         out.Position = NonTrianglePosition(scene, work.Payloads, work.Draw, work.Meshlet, topology, element_index, corner);
         out.FlatWorldNormal = float3(0.0f);
         out.FaceOverlayFlags = 0u;
-        out.MaterialIndex = MeshletPrimitiveMaterialIndex(scene, work.Primitive);
+        out.MaterialIndex = MeshletPrimitiveMaterialIndex(scene, work.Primitive, work.Draw.InstanceMaterialOffset);
         const float3 scale = float3(MeshletWorld(scene, work.Draw).S);
         out.WorldScale = (abs(scale.x) + abs(scale.y) + abs(scale.z)) / 3.0f;
         SetIdentity(out, work.Instance.ObjectId, scene.ElementPickId(work.Draw, topology == uint(MeshPrimitiveTopology::Line), element), 0);

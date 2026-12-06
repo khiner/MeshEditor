@@ -4,6 +4,7 @@
 #include "render/RenderSchema.h"
 #include "state/Entity.h"
 
+#include <map>
 #include <span>
 #include <string>
 #include <vector>
@@ -91,6 +92,40 @@ struct MaterialVariantMappings {
     // Primitive-major optional material overrides indexed by variant.
     std::vector<std::vector<std::optional<state::Entity>>> Mappings;
 };
+
+// A material opinion addresses one slot of a placed object or a source object of an instance.
+enum class BindingPurpose : uint8_t { All,
+                                      Full,
+                                      Preview };
+struct MaterialBindingSlot {
+    state::Entity Object;
+    uint32_t Slot;
+    BindingPurpose Purpose{BindingPurpose::All};
+    auto operator<=>(const MaterialBindingSlot &) const = default;
+};
+using MaterialBindings = std::map<MaterialBindingSlot, state::Entity>;
+
+struct MaterialVariantSet {
+    std::string Name, Selection;
+    std::map<std::string, MaterialBindings, std::less<>> Variants;
+};
+// A placed object owns its base binding overrides and independently selected sets.
+struct ObjectMaterialVariants {
+    MaterialBindings Base;
+    std::vector<MaterialVariantSet> Sets; // Strongest first
+};
+
+// All authored opinions, including unselected finishes that may need geometry attributes.
+template<class Visit>
+void ForEachMaterialBinding(const ObjectMaterialVariants &materials, Visit visit) {
+    const auto apply = [&](const MaterialBindings &bindings) {
+        for (const auto &[slot, material] : bindings) visit(slot, material);
+    };
+    apply(materials.Base);
+    for (const auto &set : materials.Sets) {
+        for (const auto &[_, bindings] : set.Variants) apply(bindings);
+    }
+}
 
 // A record in glTF's model, and the inputs of the OpenPbr record it came from that glTF holds only approximately or not at all, by their open_pbr_surface names.
 struct GltfModel {

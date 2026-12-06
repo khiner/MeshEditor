@@ -174,7 +174,7 @@ It reads them with [USDKit](https://developer.apple.com/documentation/usdkit), A
 | - | - |
 | UsdGeom meshes, shapes, points and linear curves | Meshes, with primvars as named attributes |
 | Subdivision surfaces | A Subdivision Surface node with creases, corners, holes and boundary rules |
-| Native instances and PointInstancer | Instances |
+| Native instances and PointInstancer | Instances that share their prototype's geometry |
 | UsdShade materials | UsdPreviewSurface and MaterialX `gltf_pbr`, `standard_surface` and `open_pbr_surface`, with other nodes as a material graph |
 | Textures | UsdUVTexture and MaterialX images, with UDIM tiles, named UV sets and inherited color spaces |
 | UsdGeom cameras | Cameras |
@@ -182,7 +182,9 @@ It reads them with [USDKit](https://developer.apple.com/documentation/usdkit), A
 | UsdSkel | Armatures, skins, blend shapes and skeletal animation |
 | Time samples | Transform, visibility and joint keys |
 | UsdPhysics | Rigid bodies, colliders, joints, physics materials and collision groups |
-| Variant sets | Material variants for a set that changes only materials, else the selected variant |
+| Variant sets | Objects can select their own material variant and share geometry with objects that have a different selection. Other variant sets load their authored selection |
+
+In the scene node editor, open an object's **Material variants** section to create a finish, select it, or change its material slots. The viewport uses the **Full** binding, falling back to **All purposes**. USD export also preserves the **Preview** binding.
 
 A save writes one layer holding the whole document, including prims MeshEditor does not use, with MeshEditor-only data in `mesheditor:` attributes.
 MeshEditor does not yet load displacement, volumes, cubic and NURBS curves, time-sampled points or surfaces built from BSDF nodes, and renders OpenPBR volume scattering as diffuse transmission.

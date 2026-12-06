@@ -124,15 +124,19 @@ std::optional<Prim> DefaultPrim(const Stage &stage) { return Found<Prim>(&stage,
 std::optional<Prim> PrimAt(const Stage &stage, std::string_view path) { return Found<Prim>(&stage, usd_prim_at(stage.Handle.get(), ToText(path))); }
 
 std::string Path(Prim prim) { return ReadString(usd_prim_path, prim.Owner->Handle.get(), prim.Index); }
-std::string DisplayName(Prim prim) {
-    if (auto name = MetadataToken(prim, "displayName")) return std::move(*name);
+std::string PrimIdentifier(Prim prim) {
     const auto path = Path(prim);
     return path.substr(path.rfind('/') + 1u);
+}
+std::string DisplayName(Prim prim) {
+    if (auto name = MetadataToken(prim, "displayName")) return std::move(*name);
+    return PrimIdentifier(prim);
 }
 std::string TypeName(Prim prim) { return ReadString(usd_prim_type, prim.Owner->Handle.get(), prim.Index); }
 Specifier SpecifierOf(Prim prim) { return usd_prim_specifier(prim.Owner->Handle.get(), prim.Index); }
 bool IsActive(Prim prim) { return usd_prim_active(prim.Owner->Handle.get(), prim.Index); }
 std::optional<Prim> Prototype(Prim prim) { return Found<Prim>(prim.Owner, usd_prototype(prim.Owner->Handle.get(), prim.Index)); }
+std::string GeometrySource(const Stage &stage, std::string_view path) { return ReadString(usd_geometry_source, stage.Handle.get(), ToText(path)); }
 bool IsSchema(Prim prim, std::string_view schema) { return usd_is_schema(prim.Owner->Handle.get(), prim.Index, ToText(schema)); }
 bool HasApiSchema(Prim prim, std::string_view schema) { return usd_has_api_schema(prim.Owner->Handle.get(), prim.Index, ToText(schema)); }
 std::vector<std::string> ApiSchemas(Prim prim) { return ReadStrings(usd_api_schemas, prim.Owner->Handle.get(), prim.Index); }
@@ -188,7 +192,27 @@ std::optional<Value> GetValue(Attribute attribute, Time time) {
     return value;
 }
 
-bool SetVariantSelection(Prim prim, std::string_view set, std::string_view variant) {
-    return usd_set_variant_selection(prim.Owner->Handle.get(), prim.Index, ToText(set), ToText(variant));
+bool ValuesEqual(Attribute a, Attribute b, Time time) {
+    const auto type = TypeOf(a);
+    const auto size = size_t(UsdStorageSize(type.Type));
+    if (!type.IsArray || !size) return GetValue(a, time) == GetValue(b, time);
+    const auto read = [&](Attribute attribute) {
+        UsdArrayView view{};
+        if (!usd_get_array(attribute.Owner->Handle.get(), attribute.Index, type.Type, time.value_or(0), !time, &view)) return UsdArrayView{};
+        return view;
+    };
+    const auto x = read(a), y = read(b);
+    const std::unique_ptr<void, Releaser<usd_array_release>> hold_x{x.Holder}, hold_y{y.Holder};
+    if (bool(x.Holder) != bool(y.Holder) || x.Count != y.Count) return false;
+    return x.Data == y.Data || (x.Data && y.Data && std::memcmp(x.Data, y.Data, size * size_t(x.Count)) == 0);
+}
+
+bool SetVariantSelection(Prim prim, std::string_view set, std::string_view variant, std::span<const Token> blocked) {
+    const auto names = blocked | std::views::transform([](const Token &name) { return ToText(name.Text); }) | std::ranges::to<std::vector>();
+    return usd_set_variant_selection(prim.Owner->Handle.get(), prim.Index, ToText(set), ToText(variant), names.data(), int32_t(names.size()));
+}
+
+std::optional<std::string> AuthoredVariantTarget(const Stage &stage, std::string_view owner, std::string_view set, std::string_view variant, std::string_view target, std::string_view relationship) {
+    return ReadOptionalString(usd_authored_variant_target, stage.Handle.get(), ToText(owner), ToText(set), ToText(variant), ToText(target), ToText(relationship));
 }
 } // namespace usd

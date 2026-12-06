@@ -4,6 +4,7 @@
 #include "SortUnique.h"
 #include "armature/ArmatureComponents.h"
 #include "gpu/LightRecord.h"
+#include "graph/MaterialGraphs.h"
 #include "mesh/MeshChanges.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshStores.h"
@@ -13,6 +14,7 @@
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
 #include "render/LodNodeEdit.h"
+#include "render/MaterialComponents.h"
 #include "render/MaterialLodAttributes.h"
 #include "render/MaterialPatterns.h"
 #include "render/MaterialTextureSchema.h"
@@ -20,7 +22,9 @@
 #include "render/MeshletBuildGpu.h"
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"
+#include "render/RenderStores.h"
 #include "scene/Entity.h"
+#include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionState.h"
@@ -151,6 +155,98 @@ PbrFeatureMask TextureFeatures(const state::Registry &r) {
 }
 } // namespace
 
+void SyncInstanceMaterials(state::Registry &r) {
+    auto &buffers = r.Resources.get<GpuBuffers>();
+    const bool has_bindings = !r.view<const ObjectMaterialVariants>().empty();
+    if (!has_bindings && !buffers.InstanceMaterials.Buffer.UsedSize) return;
+    buffers.InstanceMaterials.Reset();
+    const auto &meshes = r.Resources.get<const MeshStore>();
+    const auto records = buffers.Instances.RecordBuffer.GetMutableSpan<InstanceRecord>();
+    const auto &scene = r.Resources.get<const GpuSceneState>();
+    const auto patterns = PatternRecords(r.Resources.get<const MaterialPatterns>());
+    const auto &shading = ShadingRegistry(r);
+    const auto entities = std::ranges::any_of(patterns, [](const auto &p) { return p.Program.Attributes.Slot != InvalidSlot; }) ?
+        MaterialsByIndex(shading) :
+        std::vector<state::Entity>{};
+    const auto named = [&](uint32_t material) -> std::span<const ops::Attribute> {
+        const auto *program = material < entities.size() ? shading.try_get<const graph::MaterialProgram>(entities[material]) : nullptr;
+        return program && program->Program ? std::span<const ops::Attribute>{program->Attributes} : std::span<const ops::Attribute>{};
+    };
+    std::vector<uint32_t> material_indices;
+    std::vector<const MaterialBindings *> bindings, prototype_bindings;
+    std::vector<state::Entity> sources;
+    const auto gather = [&](std::vector<const MaterialBindings *> &ordered, state::Entity object) {
+        const auto *owner = r.try_get<const ObjectMaterialVariants>(object);
+        if (!owner) return;
+        for (const auto &set : owner->Sets) {
+            if (const auto selected = set.Variants.find(set.Selection); selected != set.Variants.end()) ordered.push_back(&selected->second);
+        }
+        if (!owner->Base.empty()) ordered.push_back(&owner->Base);
+    };
+    for (const auto [object, placement] : r.view<const RenderInstance>().each()) {
+        if (placement.BufferIndex == InvalidOffset) continue;
+        auto &record = records[placement.BufferIndex];
+        record.MaterialOffset = InvalidOffset;
+        record.MaterialLodPinned = 0u;
+        if (!has_bindings || record.Mesh == InvalidOffset) continue;
+        const auto &mesh = meshes.Get(record.Mesh);
+        const auto defaults = meshes.Arenas().PrimitiveMaterials.Get(mesh.PrimitiveMaterials);
+        if (defaults.empty()) continue;
+        bindings.clear();
+        prototype_bindings.clear();
+        for (auto owner = object; owner != state::Null; owner = ParentOrNull(r, owner)) {
+            gather(bindings, owner);
+            for (auto copy = r.try_get<const CopyOf>(owner); copy; copy = r.try_get<const CopyOf>(copy->SourceEntity)) gather(prototype_bindings, copy->SourceEntity);
+        }
+        bindings.append_range(prototype_bindings);
+        if (bindings.empty()) continue;
+        sources.clear();
+        for (auto source = object; source != state::Null;) {
+            sources.push_back(source);
+            const auto *copy = r.try_get<const CopyOf>(source);
+            source = copy ? copy->SourceEntity : state::Null;
+        }
+        const auto opinion = [&](uint32_t slot, BindingPurpose purpose) -> std::optional<state::Entity> {
+            for (const auto *opinions : bindings) {
+                for (const auto source : sources) {
+                    if (const auto found = opinions->find({source, slot, purpose}); found != opinions->end()) return found->second;
+                }
+            }
+            return {};
+        };
+        material_indices.assign(defaults.begin(), defaults.end());
+        bool changed = false;
+        for (uint32_t slot = 0; slot < defaults.size(); ++slot) {
+            auto material = opinion(slot, BindingPurpose::Full);
+            if (!material || *material == state::Null) material = opinion(slot, BindingPurpose::All);
+            if (material) {
+                material_indices[slot] = MaterialIndexOf(r, *material);
+                changed |= material_indices[slot] != defaults[slot];
+            }
+        }
+        if (!changed) continue;
+        record.MaterialOffset = buffers.InstanceMaterials.Allocate(material_indices).Offset;
+        const bool tangents = (mesh.CornerAttributes & MeshAttributeBit_Tangent) != 0u;
+        const auto required = [&](uint32_t material) {
+            return material < scene.RequiredMaterialAttributes.size() ? scene.RequiredMaterialAttributes[material][tangents] :
+                                                                       MaterialAttributes(r, material, scene.Displays.DebugChannels, tangents);
+        };
+        meshes.ForEachPrimitive(mesh, [&](ElementHandle, const PrimitiveRecord &primitive) {
+            const auto slot = primitive.PrimitiveIndex;
+            if (record.MaterialLodPinned || primitive.Topology != 0u || slot >= defaults.size() || defaults[slot] == material_indices[slot]) return;
+            const auto material = material_indices[slot];
+            const auto base = defaults[slot];
+            const auto base_attributes = named(base);
+            const bool new_named_attribute = std::ranges::any_of(named(material), [&](const auto &attribute) {
+                return std::ranges::none_of(base_attributes, [&](const auto &input) {
+                    return input.Name == attribute.Name && input.Type == attribute.Type && input.Source == attribute.Source;
+                });
+            });
+            record.MaterialLodPinned = (required(material) & ~(required(base) | primitive.LodAttributes)) != 0u || new_named_attribute;
+        });
+    }
+}
+
 void DeriveMaterialFeatures(state::Registry &r) {
     r.Resources.get<GpuSceneState>().TextureFeatures = TextureFeatures(r);
     const auto &patterns = r.Resources.get<const MaterialPatterns>();
@@ -169,6 +265,19 @@ void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, s
     auto &meshes = r.Resources.get<MeshStore>();
     auto &render = meshes.Render();
     const auto debug = r.Resources.get<const GpuSceneState>().Displays.DebugChannels;
+    std::unordered_map<state::Entity, std::unordered_map<uint32_t, uint32_t>> placement_attributes;
+    // Every selectable finish contributes inputs to the shared hierarchy, so switching does not change its cut.
+    for (const auto [_, overrides] : r.view<const ObjectMaterialVariants>().each()) {
+        ForEachMaterialBinding(overrides, [&](const MaterialBindingSlot &slot, state::Entity material) {
+            if (slot.Purpose == BindingPurpose::Preview || material == state::Null || !r.valid(slot.Object)) return;
+            const auto *geometry = r.try_get<const ObjectGeometry>(slot.Object);
+            if (!geometry) return;
+            const auto *record = TryRecordOf(r, geometry->Entity);
+            if (!record) return;
+            const bool tangents = (record->CornerAttributes & MeshAttributeBit_Tangent) != 0u;
+            placement_attributes[geometry->Entity][slot.Slot] |= MaterialAttributes(r, MaterialIndexOf(r, material), debug, tangents);
+        });
+    }
     std::vector<ClusterGroupSeeds> seeds;
     std::vector<uint32_t> changed;
     for (const auto entity : mesh_entities) {
@@ -178,11 +287,15 @@ void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, s
         const auto assignments = meshes.Arenas().PrimitiveMaterials.Get(owner->PrimitiveMaterials);
         const bool authored_tangents = (owner->CornerAttributes & MeshAttributeBit_Tangent) != 0u;
         const bool coarse = meshes.ClusterGroupCount(*owner) != 0u;
+        const auto placement = placement_attributes.find(entity);
         changed.clear();
         meshes.ForEachPrimitive(*owner, [&](ElementHandle id, const PrimitiveRecord &primitive) {
             if (primitive.Topology != 0u) return;
             const uint32_t material = primitive.PrimitiveIndex < assignments.size() ? assignments[primitive.PrimitiveIndex] : 0u;
-            const uint32_t required = MaterialAttributes(r, material, debug, authored_tangents);
+            uint32_t required = MaterialAttributes(r, material, debug, authored_tangents);
+            if (placement != placement_attributes.end()) {
+                if (const auto it = placement->second.find(primitive.PrimitiveIndex); it != placement->second.end()) required |= it->second;
+            }
             if (required == primitive.LodAttributes) return;
             if (coarse) changed.push_back(id.Value);
             render.Primitives.GetMutable({render.Primitives.Address(owner->PrimitiveData, id).Value(), 1u})[0].LodAttributes = required;

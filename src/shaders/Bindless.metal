@@ -218,6 +218,7 @@ inline DrawData ComposeDraw(MeshRecord mesh, InstanceRecord instance, uint insta
         .VertexNormalNamespace = PoseNamespace(instance.VertexNormalNamespace, display.VertexNormalNamespace),
         .SectorNamespace = PoseNamespace(instance.SectorNamespace, display.SectorNamespace),
         .FaceNormalNamespace = PoseNamespace(instance.FaceNormalNamespace, display.FaceNormalNamespace),
+        .InstanceMaterialOffset = instance.MaterialOffset,
         .PrimitiveMaterialOffset = mesh.PrimitiveMaterialOffset,
         .ElementPrimitives = faces ? layers.FacePrimitives : layers.VertexPrimitives,
         .Skin = layers.Skin,
@@ -253,7 +254,11 @@ struct SceneT {
     device const float *MorphWeights(uint slot) const { return BindlessBuffer(float, B, slot); }
     device const LightRecord *Lights(uint slot) const { return BindlessBuffer(LightRecord, B, slot); }
     device const PBRMaterial *Materials(uint slot) const { return BindlessBuffer(PBRMaterial, B, slot); }
-    device const uint *PrimitiveMaterials(uint slot) const { return BindlessBuffer(uint, B, slot); }
+    uint SlotMaterial(uint mesh_offset, uint instance_offset, uint slot) const {
+        if (instance_offset != InvalidOffset) return BindlessBuffer(uint, B, View.InstanceMaterialSlot)[instance_offset + slot];
+        if (mesh_offset == InvalidOffset) return 0u;
+        return BindlessBuffer(uint, B, View.PrimitiveMaterialSlot)[mesh_offset + slot];
+    }
     uint VertexAddress(DrawData draw, uint v) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Vertices, v); }
     uint CornerAddress(DrawData draw, uint h) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Halfedges, h); }
     uint EdgeAddress(DrawData draw, uint e) const { return HandleAddress<MeshElementBlockSize>(B, draw.Connectivity.Tables.Edges, e); }

@@ -8,6 +8,7 @@ import USDKit
 // A stage and the tables of its prims, attributes and relationships.
 final class StageBox {
     let stage: USDStage
+    let authoredLayer: USDLayer
     var prims: [USDPrim]
     var attributes: [USDPrim.Attribute] = []
     var relationships: [USDPrim.Relationship] = []
@@ -23,8 +24,95 @@ final class StageBox {
     // The first instance read of each prototype, by the prototype's path.
     var prototypeInstances: [String: USDLayer.Path] = [:]
 
-    init(_ stage: USDStage) {
+    private struct Site: Hashable {
+        let layer: String
+        let path: USDLayer.Path
+    }
+    private var geometryLayers: [String: [USDLayer]] = [:]
+    private var geometrySpecs: [Site: [USDPrim.Reference]] = [:]
+    private var openedLayers: [String: USDLayer?] = [:]
+
+    func layer(_ asset: String, relativeTo anchor: USDLayer) -> USDLayer? {
+        let path: String
+        if asset.hasPrefix("/") {
+            path = asset
+        } else if let base = anchor.resolvedPath?.string, !base.contains("[") {
+            path = URL(fileURLWithPath: base).deletingLastPathComponent().appendingPathComponent(asset).standardizedFileURL.path
+        } else {
+            return nil
+        }
+        if let opened = openedLayers[path] { return opened }
+        let opened: USDLayer? = stage.isLayerMuted(path) ? nil : (USDLayer.find(identifier: path) ?? (try? USDLayer.open(path)))
+        openedLayers.updateValue(opened, forKey: path)
+        return opened
+    }
+
+    func layers(of root: USDLayer) -> [USDLayer] {
+        if let cached = geometryLayers[root.identifier] { return cached }
+        var result: [USDLayer] = []
+        var seen: Set<String> = []
+        func append(_ current: USDLayer) {
+            guard seen.insert(current.identifier).inserted else { return }
+            result.append(current)
+            for sublayer in current.subLayerPaths {
+                if let loaded = layer(sublayer.resolvedPath ?? sublayer.authoredPath, relativeTo: current) { append(loaded) }
+            }
+        }
+        append(root)
+        geometryLayers[root.identifier] = result
+        return result
+    }
+
+    func geometrySource(of path: USDLayer.Path) -> String? {
+        let placement = stage.prim(at: path)
+        guard placement.isValid else { return nil }
+        let type: USDToken? = placement.metadata(TypeName)
+        let root = stage.rootLayer
+
+        func referencedSource(_ stack: USDLayer, _ candidate: USDLayer.Path) -> (USDLayer, USDLayer.Path)? {
+            var owner: USDLayer.Path? = candidate
+            while let at = owner, at != .absoluteRoot {
+                for authored in layers(of: stack) {
+                    let key = Site(layer: authored.identifier, path: at)
+                    let references: [USDPrim.Reference]
+                    if let cached = geometrySpecs[key] {
+                        references = cached
+                    } else {
+                        references = authored.prim(at: at)?.references ?? []
+                        geometrySpecs[key] = references
+                    }
+                    for reference in references where reference.layerOffset == USDLayer.TimeOffset() {
+                        let asset: USDLayer? = reference.isInternal ? stack : reference.assetPath.flatMap { layer($0, relativeTo: authored) }
+                        guard let asset, let target = reference.primPath ?? asset.defaultPrim.map({ USDLayer.Path("/" + $0.string) }) else { continue }
+                        let source = at == candidate ? target : candidate.relative(to: at).absolute(at: target)
+                        if asset.identifier == root.identifier {
+                            let prim = stage.prim(at: source)
+                            guard prim.isValid, let sourceType: USDToken = prim.metadata(TypeName), sourceType == type else { continue }
+                        } else {
+                            guard layers(of: asset).contains(where: { $0.prim(at: source) != nil }) else { continue }
+                        }
+                        return (asset, source)
+                    }
+                }
+                owner = at.parent
+            }
+            return nil
+        }
+
+        var stack = root
+        var source = path
+        var visited: Set<Site> = [Site(layer: root.identifier, path: path)]
+        while let (layer, next) = referencedSource(stack, source), visited.insert(Site(layer: layer.identifier, path: next)).inserted {
+            stack = layer
+            source = next
+        }
+        if stack.identifier != root.identifier { return stack.identifier + ":" + source.description }
+        return source == path ? nil : source.description
+    }
+
+    init(_ stage: USDStage, authoredLayer: USDLayer? = nil) {
         self.stage = stage
+        self.authoredLayer = authoredLayer ?? stage.rootLayer
         prims = [stage.pseudoRoot]
     }
 }
@@ -331,9 +419,17 @@ public func usd_open_over(_ stage: UnsafeMutableRawPointer, _ prims: UnsafePoint
     guard let layer = try? USDLayer() else { return nil }
     let b = box(stage)
     layer.subLayerPaths = [USDLayer.AssetPath(b.stage.rootLayer.identifier)]
-    for i in 0..<Int(count) { _ = overSpec(layer, b.prims[Int(prims![i])].path) }
+    for i in 0..<Int(count) {
+        let prim = b.prims[Int(prims![i])]
+        _ = overSpec(layer, prim.path)
+        var parent = prim.parent
+        while let next = parent {
+            if next.prototype.isValid { overSpec(layer, next.path)?.isInstanceable = false }
+            parent = next.parent
+        }
+    }
     guard let over = try? USDStage.open(rootLayer: layer) else { return nil }
-    return Unmanaged.passRetained(StageBox(over)).toOpaque()
+    return Unmanaged.passRetained(StageBox(over, authoredLayer: b.authoredLayer)).toOpaque()
 }
 
 @_cdecl("usd_release")
@@ -383,6 +479,13 @@ public func usd_children(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ firs
 public func usd_descendants(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ first: UnsafeMutablePointer<Int32>) -> Int32 {
     let b = box(stage)
     return appendRange(b, b.prims[Int(prim)].allDescendants, first)
+}
+
+@_cdecl("usd_geometry_source")
+public func usd_geometry_source(_ stage: UnsafeMutableRawPointer, _ pathText: UsdText, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    if let path = USDLayer.Path(validating: string(pathText)), let source = box(stage).geometrySource(of: path) {
+        send(source, context, sink)
+    }
 }
 
 @_cdecl("usd_prim_path")
@@ -648,13 +751,36 @@ func flattenedAnchor(_ b: StageBox) -> Anchor? {
 // MARK: Variant selection
 
 @_cdecl("usd_set_variant_selection")
-public func usd_set_variant_selection(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ set: UsdText, _ variant: UsdText) -> Bool {
+public func usd_set_variant_selection(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ set: UsdText, _ variant: UsdText, _ blocked: UnsafePointer<UsdText>?, _ blockedCount: Int32) -> Bool {
     let b = box(stage)
     guard let spec = overSpec(b.stage.rootLayer, b.prims[Int(prim)].path) else { return false }
     // The scratch prim builds the selection value, which the over takes in one field write.
     guard let scratch = b.scratchLayer.prim(at: ScratchPath) else { return false }
     for name in scratch.variantSelections.keys { scratch.clearVariantSelection(for: name) }
-    if set.Count > 0 { scratch.setVariantSelection(for: USDToken(string(set)), to: USDToken(string(variant))) }
+    for i in 0..<Int(blockedCount) { scratch.blockVariantSelection(for: USDToken(string(blocked![i]))) }
+    if set.Count > 0 {
+        if variant.Count == 0 { scratch.blockVariantSelection(for: USDToken(string(set))) }
+        else { scratch.setVariantSelection(for: USDToken(string(set)), to: USDToken(string(variant))) }
+    }
     b.stage.rootLayer.setField(at: spec.path, name: VariantSelection, value: b.scratchLayer.field(at: ScratchPath, name: VariantSelection) ?? USDValue())
     return true
+}
+
+
+@_cdecl("usd_authored_variant_target")
+public func usd_authored_variant_target(_ stage: UnsafeMutableRawPointer, _ ownerText: UsdText, _ set: UsdText, _ variant: UsdText, _ targetText: UsdText, _ relationship: UsdText, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) -> Bool {
+    let b = box(stage)
+    guard let owner = USDLayer.Path(validating: string(ownerText)), let target = USDLayer.Path(validating: string(targetText)),
+          target.hasPrefix(owner) else { return false }
+    let selection = owner.appending(variantSet: USDToken(string(set)), variant: USDToken(string(variant)))
+    let site = target == owner ? selection : selection.appending(path: target.relative(to: owner))
+    let path = site.appending(property: USDToken(string(relationship)))
+    for layer in b.layers(of: b.authoredLayer) {
+        if let targets = layer.relationship(at: path)?.targetPaths {
+            guard targets.count <= 1 else { return false }
+            send(targets.first?.absolute(at: target).description ?? "", context, sink)
+            return true
+        }
+    }
+    return false
 }

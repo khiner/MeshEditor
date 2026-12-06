@@ -26,12 +26,21 @@ inline constexpr uint32_t NoIndex{~0u};
 
 // The material slot of a mesh's faces or a shape: the bound Material prim, none for an unbound gprim, and its sides.
 struct MaterialSlot {
-    std::string Material; // Material prim path, empty when unbound
+    ShadingOpinions Opinions;
     bool DoubleSided;
     // The constant displayColor and displayOpacity of an unbound gprim, which its generated material takes, or the primvar fallback.
     vec4 DisplayColor{DisplayColorFallback};
     bool Translucent{false}; // An unbound gprim's vertex opacity is below one somewhere
 };
+
+inline const std::string &AllMaterialPath(const MaterialSlot &slot) {
+    static const std::string empty;
+    return slot.Opinions[0] ? *slot.Opinions[0] : empty;
+}
+inline const std::string &FullMaterialPath(const MaterialSlot &slot) {
+    const auto &full = slot.Opinions[1];
+    return full && !full->empty() ? *full : AllMaterialPath(slot);
+}
 
 // A two-component primvar a bound material can read as a texture coordinate set, in its domain, with v unflipped.
 struct Texcoords {
@@ -60,7 +69,7 @@ struct SceneMesh {
     std::vector<Texcoords> Texcoords;
     std::vector<uint32_t> FaceSlots; // Slot by face, empty with one slot
     std::vector<MaterialSlot> Slots;
-    std::vector<std::string> SlotPrims; // The gprim or GeomSubset whose binding each slot takes
+    std::vector<std::string> SubsetNames; // Binding sites after slot zero, which is the gprim itself
     std::optional<Subdivision> Subdivision;
     uint32_t Skin{NoIndex}, BlendShapes{NoIndex}; // In the scene's animation
     MeshKind Kind{MeshKind::Polygons};
@@ -140,12 +149,15 @@ struct SceneNode {
     bool Invisible{false}; // Authored invisible, which hides its descendants too
     bool Dropped{false}; // A skeleton that only carries blend shape weights, which loads as no object
     NodeContent Content;
+    std::string GprimPath; // A mesh prim path when a mesh is part of its parent node
+    std::vector<MaterialSlot> SharedSlots;
+    std::string GeometrySource;
     KeptPrims Kept{}; // Of the prim and the prims its node holds
 };
 
 // The prims a native instance or a point instancer copies, whose nodes are the roots of one scene subgraph.
 struct ScenePrototype {
-    std::string Path, Name;
+    std::string Path, Name, InstancePath;
     std::vector<uint32_t> Roots;
 };
 
@@ -160,6 +172,13 @@ struct Scene {
     SceneVariants Variants;
     std::vector<std::string> Problems; // What the import leaves out or changes, one line each
 };
+
+inline std::span<const MaterialSlot> MaterialSlotsOf(const Scene &scene, const SceneNode &node) {
+    if (!node.SharedSlots.empty()) return node.SharedSlots;
+    if (const auto *shape = std::get_if<Shape>(&node.Content)) return {&shape->Slot, 1u};
+    if (const auto *mesh = std::get_if<uint32_t>(&node.Content)) return scene.Meshes[*mesh].Slots;
+    return {};
+}
 
 // The scene of a stage, reading arrays on the calling thread, the stage's, and converting them on workers.
 // Fails when the stage holds nothing to import.

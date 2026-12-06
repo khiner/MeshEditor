@@ -6,7 +6,7 @@
 #include "mesh/MeshStore.h"
 #include "metal/MetalCpp.h"
 #include "numeric/MatrixMath.h"
-#include "render/GpuBuffers.h"
+#include "render/GpuBufferOps.h"
 #include "render/ObjectGeometry.h"
 #include "render/Pipelines.h"
 #include "state/Registry.h"
@@ -109,12 +109,13 @@ RayTracingMaterials RayTracingMaterialUsage(const MeshStore &meshes, const GpuBu
                          SingleSided,
                          DoubleSided,
                          Complex };
-    std::map<uint32_t, Casters> checked;
+    std::map<std::pair<uint32_t, uint32_t>, Casters> checked;
     bool single_sided = false, double_sided = false;
     for (const auto slot : buffers.GpuInstanceSlots.GetSpan<uint32_t>()) {
         const auto mesh = instances[slot].Mesh;
         if (mesh == InvalidOffset || (states[slot] & InstanceStateHidden)) continue;
-        auto [entry, first] = checked.try_emplace(mesh, Casters::None);
+        const auto override_offset = instances[slot].MaterialOffset;
+        auto [entry, first] = checked.try_emplace(std::pair{mesh, override_offset}, Casters::None);
         if (!first) {
             if (entry->second == Casters::Complex) usage.ComplexCasterSlots.push_back(slot);
             continue;
@@ -122,10 +123,7 @@ RayTracingMaterials RayTracingMaterialUsage(const MeshStore &meshes, const GpuBu
         const auto *record = meshes.TryGet(mesh);
         if (!record || !record->TriangleCount) continue;
         usage.Traceable = true;
-        const auto assignments = meshes.Arenas().PrimitiveMaterials.Get(record->PrimitiveMaterials);
-        meshes.ForEachPrimitive(*record, [&](ElementHandle, const PrimitiveRecord &primitive) {
-            if (primitive.Topology != 0u || !primitive.TriangleCount) return;
-            const uint32_t index = primitive.PrimitiveIndex < assignments.size() ? assignments[primitive.PrimitiveIndex] : 0u;
+        ForEachTriangleMaterial(meshes, buffers, *record, override_offset, [&](uint32_t index) {
             const auto &material = materials[index];
             if (material.AlphaMode == MaterialAlphaMode::Blend) {
                 if (!material.Unlit && material.Transmission.Factor > 0.f) usage.BlendedTransmission = true;

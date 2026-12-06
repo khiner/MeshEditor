@@ -24,9 +24,8 @@ inline uint MeshletPrimitiveTopology(MeshletRecord meshlet) {
     return meshlet.Topology;
 }
 
-inline uint MeshletPrimitiveMaterialIndex(const thread Scene &scene, PrimitiveRecord primitive) {
-    if (primitive.PrimitiveMaterialOffset == InvalidOffset) return 0u;
-    return scene.PrimitiveMaterials(scene.View.PrimitiveMaterialSlot)[primitive.PrimitiveMaterialOffset + primitive.PrimitiveIndex];
+inline uint MeshletPrimitiveMaterialIndex(const thread Scene &scene, PrimitiveRecord primitive, uint instance_offset) {
+    return scene.SlotMaterial(primitive.PrimitiveMaterialOffset, instance_offset, primitive.PrimitiveIndex);
 }
 
 

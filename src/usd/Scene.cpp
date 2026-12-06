@@ -127,7 +127,11 @@ struct Reader {
     Conversion C;
     Scene Out;
     std::vector<MeshJob> Jobs;
-    std::map<std::string, uint32_t, std::less<>> MeshByPrim; // The mesh each gprim read draws, by its stage path
+    struct GeometryRead {
+        uint32_t Index;
+        std::vector<Prim> Chain;
+    };
+    std::map<std::string, std::vector<GeometryRead>, std::less<>> MeshBySource, ShapeBySource;
     std::map<std::string, std::pair<uint32_t, uint32_t>, std::less<>> Gprims; // The mesh and node of each gprim read, by its read path
     std::map<std::string, uint32_t, std::less<>> PrototypeByPath;
     std::map<std::string, uint32_t, std::less<>> ProblemCounts;
@@ -270,8 +274,7 @@ struct Reader {
     }
 
     MaterialSlot SlotOf(std::span<const Prim> chain, bool double_sided) {
-        const auto bound = BoundMaterial(chain, MaterialPurpose::Full, NamesOf(chain));
-        return {.Material = bound ? Path(*bound) : std::string{}, .DoubleSided = double_sided};
+        return {MaterialOpinions(chain, NamesOf(chain)), double_sided};
     }
 
     std::optional<FetchedPrimvar> FetchPrimvar(const Primvar &primvar, Time time = {}) {
@@ -301,14 +304,14 @@ struct Reader {
         return ColorMultiplied.emplace(material, multiplies).first->second;
     }
 
-    void ReadGprimColors(MeshJob &job, std::span<const Primvar> primvars, std::vector<MaterialSlot> &slots, Time time = {}) {
+    void ReadGprimColors(MeshJob &job, std::span<const Primvar> primvars, std::span<MaterialSlot> slots, Time time = {}) {
         const auto find = [&](std::string_view name) { return std::ranges::find(primvars, name, &Primvar::Name); };
         const auto color = find("displayColor"), opacity = find("displayOpacity");
-        const bool unbound = std::ranges::all_of(slots, [](const MaterialSlot &slot) { return slot.Material.empty(); });
+        const bool unbound = std::ranges::all_of(slots, [](const MaterialSlot &slot) { return FullMaterialPath(slot).empty(); });
         std::optional<FetchedPrimvar> fetched_color = color != primvars.end() ? FetchPrimvar(*color, time) : std::nullopt, fetched_opacity = opacity != primvars.end() ? FetchPrimvar(*opacity, time) : std::nullopt;
         const auto single = [](const std::optional<FetchedPrimvar> &p) { return p && p->Interpolation == Interpolation::Constant && p->Values.Count() >= 1u; };
         // A mesh's color set multiplies into every material, so the display color of a gprim whose bound materials multiply by it is its color set.
-        const bool multiplied = !unbound && (fetched_color || fetched_opacity) && std::ranges::all_of(slots, [&](const MaterialSlot &slot) { return MultipliesDisplayColor(slot.Material); });
+        const bool multiplied = !unbound && (fetched_color || fetched_opacity) && std::ranges::all_of(slots, [&](const MaterialSlot &slot) { return MultipliesDisplayColor(FullMaterialPath(slot)); });
         if (multiplied || (unbound && ((fetched_color && !single(fetched_color)) || (fetched_opacity && !single(fetched_opacity))))) {
             job.DisplayVertexColors = true;
             for (auto &slot : slots) slot.DisplayColor = {1, 1, 1, 1};
@@ -323,18 +326,100 @@ struct Reader {
         if (fetched_opacity) job.Primvars.push_back(std::move(*fetched_opacity));
     }
 
+    std::string PrototypeInstancePath(std::string path) const {
+        if (CurrentPrototype != NoIndex) {
+            const auto &prototype = Out.Prototypes[CurrentPrototype];
+            if (!prototype.InstancePath.empty() && path.starts_with(prototype.Path + "/")) path = prototype.InstancePath + path.substr(prototype.Path.size());
+        }
+        return path;
+    }
+
+    std::string GeometryKey(std::string path) const {
+        path = PrototypeInstancePath(std::move(path));
+        auto source = GeometrySource(S, path);
+        return source.empty() ? path : source;
+    }
+
+    bool SameGeometry(std::span<const Prim> source, std::span<const Prim> target) {
+        const auto same_attribute = [&](std::optional<Attribute> a, std::optional<Attribute> b) {
+            if (!a || !b) return !a && !b;
+            if (TypeName(*a) != TypeName(*b) || MetadataToken(*a, "interpolation") != MetadataToken(*b, "interpolation")) return false;
+            const auto times = TimeSamples(*a);
+            if (times != TimeSamples(*b) || !ValuesEqual(*a, *b)) return false;
+            return std::ranges::all_of(times, [&](Time time) { return ValuesEqual(*a, *b, time); });
+        };
+        const auto a = source.back(), b = target.back();
+        if (TypeName(a) != TypeName(b)) return false;
+        constexpr std::array attributes{
+            "points", "normals", "orientation", "faceVertexCounts", "faceVertexIndices", "curveVertexCounts", "type", "wrap", "subdivisionScheme",
+            "interpolateBoundary", "faceVaryingLinearInterpolation", "triangleSubdivisionRule", "creaseIndices", "creaseLengths", "creaseSharpnesses",
+            "cornerIndices", "cornerSharpnesses", "holeIndices", "size", "radius", "radiusBottom", "radiusTop", "height", "width", "length", "axis",
+            "mesheditor:looseEdges", "mesheditor:edgePrimvars", "mesheditor:flatFaces", "mesheditor:sharpEdges", "mesheditor:normalOffsets",
+            "mesheditor:authoredNormals", "mesheditor:subdivisionLevels"
+        };
+        for (const auto name : attributes) {
+            if (!same_attribute(AttributeOf(a, name), AttributeOf(b, name))) return false;
+        }
+        const auto primvars = PrimvarsOf(source, NamesOf(source)), other_primvars = PrimvarsOf(target, NamesOf(target));
+        // The bind transform belongs to each placement's skin, while joint indices and weights belong to its geometry.
+        const auto geometry_primvar = [](const Primvar &p) { return p.Name != "skel:geomBindTransform"; };
+        if (!std::ranges::equal(primvars | std::views::filter(geometry_primvar), other_primvars | std::views::filter(geometry_primvar), [&](const Primvar &p, const Primvar &q) {
+                if (p.Name != q.Name || p.Interpolation != q.Interpolation || p.ElementSize != q.ElementSize || !same_attribute(p.Value, q.Value) || !same_attribute(p.Indices, q.Indices)) return false;
+                const auto loose = std::format("mesheditor:looseEdges:{}", p.Name);
+                return same_attribute(AttributeOf(a, loose), AttributeOf(b, loose));
+            })) return false;
+        const auto subsets = [](Prim root) {
+            return Children(root) | std::views::filter([](Prim p) { return IsSchema(p, "GeomSubset") && IsActive(p) && TokenOf(p, "familyName") == "materialBind"; }) | std::ranges::to<std::vector>();
+        };
+        return std::ranges::equal(subsets(a), subsets(b), [&](Prim p, Prim q) {
+            return PrimIdentifier(p) == PrimIdentifier(q) &&
+                same_attribute(AttributeOf(p, "indices"), AttributeOf(q, "indices")) && same_attribute(AttributeOf(p, "elementType"), AttributeOf(q, "elementType"));
+        });
+    }
+
+    void ReadSubsets(Prim prim, SceneNode &node, auto &&read) {
+        for (const auto child : Children(prim)) {
+            if (!IsSchema(child, "GeomSubset") || !IsActive(child)) continue;
+            // A subset's node is its gprim's.
+            if (auto kept = Keep(child, *NamesOf(std::span{&child, 1u}).front()); HoldsData(kept)) node.Kept.Prims.emplace(Path(child), std::move(kept));
+            read(child);
+        }
+    }
+
+    MaterialSlot ReadSubsetSlot(Prim subset, bool double_sided) {
+        Chain.push_back(subset);
+        // MeshEditor's attribute holds the sidedness of a subset whose material's differs from its gprim's.
+        auto slot = SlotOf(Chain, Read<bool>(subset, "mesheditor:doubleSided", double_sided));
+        Chain.pop_back();
+        return slot;
+    }
+
     // Whether the gprim draws a mesh.
     bool ReadMesh(Prim prim, SceneNode &node, MeshKind kind) {
         const auto path = ProxyPath(Path(prim));
         const auto node_index = uint32_t(&node - Out.Nodes.data());
-        // A gprim that MeshEditor's relationship binds to a gprim read before it draws that gprim's mesh.
-        if (const auto shared = RelationshipOf(prim, "mesheditor:mesh")) {
-            if (const auto targets = Targets(*shared); targets.size() == 1u) {
-                if (const auto found = MeshByPrim.find(targets.front()); found != MeshByPrim.end()) {
-                    node.Content = found->second;
-                    Gprims.insert_or_assign(path, std::pair{found->second, node_index});
-                    return true;
-                }
+        if (path != node.Path) node.GprimPath = path;
+        const auto source = GeometryKey(path);
+        auto &placements = MeshBySource[source];
+        for (const auto &[mesh_index, chain] : placements) {
+            if (SameGeometry(chain, Chain)) {
+                node.Content = mesh_index;
+                const auto &original = Out.Meshes[mesh_index];
+                node.SharedSlots = original.Slots;
+                const bool double_sided = Read<bool>(prim, "doubleSided", false);
+                const auto read_slot = [&](uint32_t index, MaterialSlot binding) {
+                    auto &slot = node.SharedSlots[index];
+                    binding.DisplayColor = slot.DisplayColor;
+                    binding.Translucent = slot.Translucent;
+                    slot = std::move(binding);
+                };
+                read_slot(0u, SlotOf(Chain, double_sided));
+                ReadSubsets(prim, node, [&](Prim child) {
+                    const auto subset = std::ranges::find(original.SubsetNames, PrimIdentifier(child));
+                    if (subset != original.SubsetNames.end()) read_slot(uint32_t(subset - original.SubsetNames.begin()) + 1u, ReadSubsetSlot(child, double_sided));
+                });
+                Gprims.insert_or_assign(path, std::pair{mesh_index, node_index});
+                return true;
             }
         }
         // A mesh whose points are time-sampled reads its points, topology and primvars at the first sample, so that their counts agree.
@@ -354,7 +439,6 @@ struct Reader {
         job.LeftHanded = AuthoredToken(prim, "orientation") == "leftHanded";
         const bool double_sided = Read<bool>(prim, "doubleSided", false);
         mesh.Slots.push_back(SlotOf(Chain, double_sided));
-        mesh.SlotPrims.push_back(path);
         const auto primvars = PrimvarsOf(Chain, NamesOf(Chain));
         // The primvar normals take precedence over the attribute.
         const auto read_normals = [&] {
@@ -412,20 +496,14 @@ struct Reader {
                 }
             }
             // Each materialBind subset's faces take a slot of their own, so the faces keep the stage's order and each subset its own binding.
-            for (const auto child : Children(prim)) {
-                if (!IsSchema(child, "GeomSubset") || !IsActive(child)) continue;
-                // A subset's node is its gprim's.
-                if (auto kept = Keep(child, *NamesOf(std::span{&child, 1u}).front()); HoldsData(kept)) node.Kept.Prims.emplace(Path(child), std::move(kept));
-                if (TokenOf(child, "elementType", "face") != "face" || TokenOf(child, "familyName") != "materialBind") continue;
+            ReadSubsets(prim, node, [&](Prim child) {
+                if (TokenOf(child, "elementType", "face") != "face" || TokenOf(child, "familyName") != "materialBind") return;
                 auto faces = GetArray<int32_t>(child, "indices", time);
-                if (!faces) continue;
-                Chain.push_back(child);
-                // MeshEditor's attribute holds the sidedness of a subset whose material's differs from its gprim's.
-                mesh.Slots.push_back(SlotOf(Chain, Read<bool>(child, "mesheditor:doubleSided", double_sided)));
-                Chain.pop_back();
-                mesh.SlotPrims.push_back(Path(child));
+                if (!faces) return;
+                mesh.Slots.push_back(ReadSubsetSlot(child, double_sided));
+                mesh.SubsetNames.push_back(PrimIdentifier(child));
                 job.SubsetFaces.emplace_back(uint32_t(mesh.Slots.size() - 1u), std::move(*faces));
-            }
+            });
         } else {
             read_normals();
             job.Counts = GetArray<int32_t>(prim, "curveVertexCounts", time);
@@ -448,7 +526,7 @@ struct Reader {
         }
         node.Content = mesh_index;
         Jobs.push_back(std::move(job));
-        MeshByPrim.insert_or_assign(Path(prim), mesh_index);
+        placements.push_back({mesh_index, Chain});
         Gprims.insert_or_assign(path, std::pair{mesh_index, node_index});
         return true;
     }
@@ -489,11 +567,9 @@ struct Reader {
                 break;
         }
         shape.Slot = SlotOf(Chain, Read<bool>(prim, "doubleSided", shape.Type == ShapeType::Plane));
-        std::vector<MaterialSlot> slots{shape.Slot};
         MeshJob ignored{.Points = Array<Float3>{UsdArrayView{}}};
-        ReadGprimColors(ignored, PrimvarsOf(Chain, NamesOf(Chain)), slots);
+        ReadGprimColors(ignored, PrimvarsOf(Chain, NamesOf(Chain)), {&shape.Slot, 1u});
         if (ignored.DisplayVertexColors) Problem("Shapes take the first value of a displayColor that varies");
-        shape.Slot = slots.front();
         return shape;
     }
 
@@ -831,7 +907,8 @@ struct Reader {
         if (const auto found = PrototypeByPath.find(path); found != PrototypeByPath.end()) return found->second;
         const auto index = uint32_t(Out.Prototypes.size());
         PrototypeByPath.emplace(path, index);
-        Out.Prototypes.push_back({.Path = path, .Name = named.substr(named.rfind('/') + 1u)});
+        auto instance = is_root ? std::string{} : PrototypeInstancePath(named);
+        Out.Prototypes.push_back({.Path = path, .Name = named.substr(named.rfind('/') + 1u), .InstancePath = std::move(instance)});
         // The prototype's walk has its own stack and chain.
         auto stack = std::exchange(Stack, {});
         auto chain = std::exchange(Chain, {});
@@ -862,11 +939,10 @@ struct Reader {
         // MeshEditor's list of the document's materials belongs to the materials' scope, which is no object.
         if (std::ranges::any_of(names, [](std::string_view name) { return name.starts_with(MeshEditorNamespace) && name != "mesheditor:materials"; })) SoundPrims.push_back({prim, (node_here(), Stack.back().Node)});
         const bool typed_content = type == "Xform" || type == "Skeleton" || type == "Mesh" || type == "BasisCurves" || type == "Points" || type == "Camera" || type == "PointInstancer" || std::ranges::contains(ShapeTypes, type) || std::ranges::contains(LightTypes, type);
-        // A native instance's prototype has no path of the stage to select variants at, and a point instancer's prototype is a prim of the stage.
-        const bool stage_prim = CurrentPrototype == NoIndex || !Out.Prototypes[CurrentPrototype].Path.starts_with("/__Prototype");
-        if (stage_prim && !VariantSets(prim).empty()) {
+        if (!VariantSets(prim).empty()) {
+            auto path = PrototypeInstancePath(ProxyPath(Path(prim)));
             node_here();
-            VariantPrims.push_back({prim, Stack.back().Node});
+            VariantPrims.push_back({prim, Stack.back().Node, std::move(path)});
         }
         if (HoldsData(kept) || (Stack.back().Node != NoIndex && !typed_content)) node_here().Kept.Prims.emplace(Path(prim), std::move(kept));
         if (IsPhysicsPrim(type, ApiSchemas(prim)) || std::ranges::contains(names, "mesheditor:triggerNodes")) {
@@ -941,7 +1017,14 @@ struct Reader {
         } else if (type == "Points") {
             unread = !ReadMesh(prim, node_here(), MeshKind::Points);
         } else if (std::ranges::contains(ShapeTypes, type)) {
-            node_here().Content = ReadShape(prim, type);
+            auto &node = node_here();
+            node.Content = ReadShape(prim, type);
+            const auto key = GeometryKey(node.Path);
+            auto &placements = ShapeBySource[key];
+            const auto same = std::ranges::find_if(placements, [&](const GeometryRead &read) { return SameGeometry(read.Chain, Chain); });
+            const auto owner = same == placements.end() ? Stack.back().Node : same->Index;
+            if (same == placements.end()) placements.push_back({owner, Chain});
+            node.GeometrySource = Out.Nodes[owner].Path;
         } else if (type == "Camera") {
             node_here().Content = ReadCamera(prim);
         } else if (std::ranges::contains(LightTypes, type)) {

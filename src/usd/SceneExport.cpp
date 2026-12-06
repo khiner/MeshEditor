@@ -10,6 +10,7 @@
 
 #include "File.h"
 #include "Profile.h"
+#include "SortUnique.h"
 #include "TransformMath.h"
 #include "animation/Clips.h"
 #include "animation/Fields.h"
@@ -1204,21 +1205,23 @@ struct Writer {
         if (DoubleSided(material)) Put(prim, "doubleSided", "bool", true, true);
     }
 
-    void WriteShape(PrimSpec prim, state::Entity mesh_entity, const GprimShape &shape) {
-        const auto generator = shape.Generator;
-        if (shape.Type == "Cube") Put(prim, "size", "double", double(r_get<primitive::Cube>(generator).HalfExtents.x * 2.f));
-        else if (shape.Type == "Sphere") Put(prim, "radius", "double", double(r_get<primitive::UVSphere>(generator).Radius));
-        else if (shape.Type == "Plane") {
-            const auto &p = r_get<primitive::Plane>(generator);
-            Put(prim, "width", "double", double(p.HalfExtents.x * 2.f));
-            Put(prim, "length", "double", double(p.HalfExtents.y * 2.f));
-            PutToken(prim, "axis", shape.Axis);
-        } else if (shape.Type == "Capsule") {
-            const auto &c = r_get<primitive::Capsule>(generator);
-            PutRound(prim, c.Radius, {}, c.Height, shape.Axis);
-        } else {
-            const auto &c = r_get<primitive::Cylinder>(generator);
-            PutRound(prim, c.Radius, shape.Type == "Cylinder_1" ? c.TopRadius : std::nullopt, c.Height, shape.Axis);
+    void WriteShape(PrimSpec prim, std::optional<PrimSpec> geometry, state::Entity mesh_entity, const GprimShape &shape) {
+        if (geometry) {
+            const auto generator = shape.Generator;
+            if (shape.Type == "Cube") Put(*geometry, "size", "double", double(r_get<primitive::Cube>(generator).HalfExtents.x * 2.f));
+            else if (shape.Type == "Sphere") Put(*geometry, "radius", "double", double(r_get<primitive::UVSphere>(generator).Radius));
+            else if (shape.Type == "Plane") {
+                const auto &p = r_get<primitive::Plane>(generator);
+                Put(*geometry, "width", "double", double(p.HalfExtents.x * 2.f));
+                Put(*geometry, "length", "double", double(p.HalfExtents.y * 2.f));
+                PutToken(*geometry, "axis", shape.Axis);
+            } else if (shape.Type == "Capsule") {
+                const auto &c = r_get<primitive::Capsule>(generator);
+                PutRound(*geometry, c.Radius, {}, c.Height, shape.Axis);
+            } else {
+                const auto &c = r_get<primitive::Cylinder>(generator);
+                PutRound(*geometry, c.Radius, shape.Type == "Cylinder_1" ? c.TopRadius : std::nullopt, c.Height, shape.Axis);
+            }
         }
         const auto materials = MaterialsOf(mesh_entity, R.get<const EvaluatedMesh>(mesh_entity).StoreId);
         const auto material = materials.empty() ? state::Null : materials.front();
@@ -1408,6 +1411,35 @@ struct Writer {
         return roots;
     }
 
+    struct GeometryPlan {
+        uint32_t Placements{};
+        std::string Source;
+        std::vector<state::Entity> Materials;
+    };
+    std::map<state::Entity, GeometryPlan> Geometries;
+
+    void PlanGeometrySources() {
+        for (const auto [_, materials] : R.view<const ObjectMaterialVariants>().each()) {
+            ForEachMaterialBinding(materials, [&](const MaterialBindingSlot &slot, state::Entity material) {
+                if (material == state::Null || !R.all_of<Material>(material)) return;
+                if (const auto *geometry = R.try_get<const ObjectGeometry>(slot.Object)) Geometries[geometry->Entity].Materials.push_back(material);
+            });
+        }
+        for (const auto &job : Jobs) {
+            if (job.Kind == Kind::Mesh || job.Kind == Kind::Shape) ++Geometries[R.get<const ObjectGeometry>(job.Entity).Entity].Placements;
+        }
+        std::string parent;
+        for (auto &[_, geometry] : Geometries) {
+            SortUnique(geometry.Materials);
+            if (geometry.Placements < 2u) continue;
+            if (parent.empty()) {
+                parent = UniquePath("", "GeometrySources");
+                SetSpecifier(DefinePrim(S, parent, ""), UsdSpecifierClass);
+            }
+            geometry.Source = UniquePath(parent, "Geometry");
+        }
+    }
+
     void Write(const Job &job) {
         const auto e = job.Entity;
         const auto type = [&]() -> std::string {
@@ -1438,12 +1470,22 @@ struct Writer {
         WriteVisibility(object_prim, e);
         const auto prim = split ? DefinePrim(S, job.Geometry, type) : object_prim;
         if (split) PutCustom(prim, "partOfParent", "bool", true);
+        std::optional<PrimSpec> geometry = prim;
+        if (job.Kind == Kind::Mesh || job.Kind == Kind::Shape) {
+            const auto mesh = R.get<const ObjectGeometry>(e).Entity;
+            const auto &source = Geometries.at(mesh).Source;
+            if (!source.empty()) {
+                AddReference(prim, "", source);
+                if (PrimAt(S, source)) geometry.reset();
+                else geometry = DefinePrim(S, source, type);
+            }
+        }
         switch (job.Kind) {
             case Kind::Xform: break;
-            case Kind::Mesh: WriteMesh(prim, job.Geometry, e); break;
+            case Kind::Mesh: WriteMesh(prim, geometry, job.Geometry, e); break;
             case Kind::Shape: {
                 const auto mesh_entity = R.get<const ObjectGeometry>(e).Entity;
-                WriteShape(prim, mesh_entity, *ShapeOf(R, mesh_entity));
+                WriteShape(prim, geometry, mesh_entity, *ShapeOf(R, mesh_entity));
                 break;
             }
             case Kind::Camera: WriteCamera(prim, e); break;
@@ -1468,27 +1510,27 @@ struct Writer {
         }
     }
 
-    void WriteMesh(PrimSpec prim, const std::string &path, state::Entity object) {
+    void WriteMesh(PrimSpec prim, std::optional<PrimSpec> geometry, const std::string &path, state::Entity object) {
         const auto mesh_entity = R.get<const ObjectGeometry>(object).Entity;
         const auto cage = CageOf(R, mesh_entity, Cages);
         const auto store_id = cage ? cage->StoreId : R.get<const EvaluatedMesh>(mesh_entity).StoreId;
-        WriteMeshData(prim, mesh_entity, store_id, cage.has_value());
+        if (geometry) WriteMeshData(*geometry, mesh_entity, store_id, cage.has_value());
         if (!Mesh{R.Resources.get<const MeshStore>(), store_id}.FaceCount()) {
             const auto materials = MaterialsOf(mesh_entity, store_id);
             BindMaterial(prim, materials.empty() ? state::Null : materials.front(), mesh_entity);
             return;
         }
-        if (cage) {
+        if (geometry && cage) {
             const auto &rules = *cage->Rules;
-            PutToken(prim, "subdivisionScheme", SubdivisionSchemeTokens[uint32_t(rules.Scheme)]);
-            PutToken(prim, "interpolateBoundary", BoundaryTokens[uint32_t(rules.Boundary)], false);
-            PutToken(prim, "faceVaryingLinearInterpolation", FaceVaryingTokens[uint32_t(rules.FaceVarying)], false);
-            PutToken(prim, "triangleSubdivisionRule", TriangleSubdivisionTokens[uint32_t(rules.Triangles)], false);
+            PutToken(*geometry, "subdivisionScheme", SubdivisionSchemeTokens[uint32_t(rules.Scheme)]);
+            PutToken(*geometry, "interpolateBoundary", BoundaryTokens[uint32_t(rules.Boundary)], false);
+            PutToken(*geometry, "faceVaryingLinearInterpolation", FaceVaryingTokens[uint32_t(rules.FaceVarying)], false);
+            PutToken(*geometry, "triangleSubdivisionRule", TriangleSubdivisionTokens[uint32_t(rules.Triangles)], false);
             // The stage's own refinement draws the cage, and MeshEditor's attribute holds the levels its Subdivision Surface refines by.
-            if (rules.Levels > 0) PutCustom(prim, "subdivisionLevels", "int", int32_t(rules.Levels));
-            WriteSubdivisionAttributes(prim, cage->StoreId);
-        } else {
-            PutToken(prim, "subdivisionScheme", "none");
+            if (rules.Levels > 0) PutCustom(*geometry, "subdivisionLevels", "int", int32_t(rules.Levels));
+            WriteSubdivisionAttributes(*geometry, cage->StoreId);
+        } else if (geometry) {
+            PutToken(*geometry, "subdivisionScheme", "none");
             if (SubdivisionOf(R, mesh_entity) != state::Null) Problem("Subdivision Surfaces whose cage mesh storage no longer holds export as their refined mesh");
         }
         WriteSubsets(prim, path, mesh_entity, store_id);
@@ -2747,16 +2789,23 @@ struct Writer {
         return primitive < mappings.size() && *selection < mappings[primitive].size() && mappings[primitive][*selection].has_value();
     }
 
-    // Each material variant set as a variant set of binding opinions on each mesh that maps a material in it.
-    // The variant set and variant of a material variant's "set/variant" name, a name without a set in the set materialVariant.
-    // Each character a variant name does not take becomes an underscore.
-    static std::pair<std::string, std::string> VariantOf(std::string_view name) {
-        const auto slash = name.find('/');
-        auto variant = std::string{slash == std::string_view::npos ? name : name.substr(slash + 1u)};
+    static std::string SubsetName(size_t slot) { return std::format("subset_{}", slot); }
+    static std::string BindingPath(const std::string &gprim, size_t slot) { return slot == 0u ? gprim : gprim + "/" + SubsetName(slot); }
+
+    // Characters that USD excludes from a variant name become underscores.
+    static std::string VariantName(std::string_view name) {
+        auto variant = std::string{name};
         for (auto &c : variant) {
             if (!std::isalnum(uint8_t(c)) && c != '_' && c != '|' && c != '-') c = '_';
         }
-        return {slash == std::string_view::npos ? std::string{"materialVariant"} : PrimName(name.substr(0, slash)), std::move(variant)};
+        return variant;
+    }
+
+    // A glTF document-wide name takes the form "set/variant", with materialVariant as the default set.
+    static std::pair<std::string, std::string> VariantOf(std::string_view name) {
+        const auto slash = name.find('/');
+        if (slash == std::string_view::npos) return {"materialVariant", VariantName(name)};
+        return {PrimName(name.substr(0, slash)), VariantName(name.substr(slash + 1u))};
     }
 
     void WriteVariants() {
@@ -2778,7 +2827,7 @@ struct Writer {
             // The prim each primitive's material binds on: the gprim for the first, and its subset for each other.
             std::vector<std::string> subsets(mappings->DefaultMaterials.size());
             for (size_t p = 0; p < subsets.size(); ++p) {
-                if (auto subset = p == 0 ? job.Geometry : std::format("{}/subset_{}", job.Geometry, p); PrimAt(S, subset)) subsets[p] = std::move(subset);
+                if (auto subset = BindingPath(job.Geometry, p); PrimAt(S, subset)) subsets[p] = std::move(subset);
             }
             for (uint32_t p = 0; p < mappings->Mappings.size() && p < subsets.size(); ++p) {
                 if (!subsets[p].empty() && std::ranges::any_of(mappings->Mappings[p], [](const auto &m) { return m.has_value(); })) Apply(*PrimAt(S, subsets[p]), "MaterialBindingAPI");
@@ -2789,7 +2838,7 @@ struct Writer {
                 SetVariantSelection(prim, set, variant);
                 for (uint32_t p = 0; p < mappings->Mappings.size() && p < subsets.size(); ++p) {
                     if (v >= mappings->Mappings[p].size() || !mappings->Mappings[p][v] || subsets[p].empty()) continue;
-                    const auto target = p == 0 ? in_variant : OverChild(in_variant, std::format("subset_{}", p));
+                    const auto target = p == 0 ? in_variant : OverChild(in_variant, SubsetName(p));
                     // A variant's display material is the gprim's own color, which a binding without targets selects.
                     const auto material = *mappings->Mappings[p][v];
                     if (DisplayColorOf(material)) Bind(target, "material:binding", {});
@@ -2800,6 +2849,103 @@ struct Writer {
                 const auto [set, variant] = VariantOf(variants->Names[*selection]);
                 SetVariantSelection(prim, set, variant);
             }
+        }
+    }
+
+    void WriteObjectMaterialVariants() {
+        if (R.view<const ObjectMaterialVariants>().empty()) return;
+        struct Site {
+            std::string Path;
+            state::Entity Mesh;
+        };
+        std::map<state::Entity, std::vector<const Job *>> targets;
+        for (const auto &job : Jobs) {
+            if (job.Kind == Kind::Mesh || job.Kind == Kind::Shape) targets[job.Entity].push_back(&job);
+        }
+        const auto site = [&](const Job &owner, const MaterialBindingSlot &slot) -> std::optional<Site> {
+            const auto *geometry = R.try_get<const ObjectGeometry>(slot.Object);
+            const auto jobs = targets.find(slot.Object);
+            if (!geometry || jobs == targets.end()) return {};
+            for (const auto *target : jobs->second) {
+                auto path = BindingPath(target->Geometry, slot.Slot);
+                if (!PrimAt(S, path)) continue;
+                if (path == owner.Path || path.starts_with(owner.Path + "/")) return Site{std::move(path), geometry->Entity};
+                if (!owner.Prototype.empty() && path.starts_with(owner.Prototype + "/")) {
+                    return Site{owner.Path + path.substr(owner.Prototype.size()), geometry->Entity};
+                }
+            }
+            return {};
+        };
+        const auto at = [&](PrimSpec base, std::string_view path) {
+            for (size_t begin = 1; begin < path.size();) {
+                const auto end = std::min(path.find('/', begin), path.size());
+                base = OverChild(base, path.substr(begin, end - begin));
+                begin = end + 1u;
+            }
+            return base;
+        };
+        struct BindingSite {
+            std::optional<std::vector<std::string>> Base;
+            bool Varied{};
+        };
+        std::map<std::pair<std::string, std::string_view>, BindingSite> sites;
+        const auto paths = [&](state::Entity material, state::Entity mesh, BindingPurpose purpose) -> std::vector<std::string> {
+            if (material == state::Null || !R.all_of<Material>(material)) return {};
+            if (purpose == BindingPurpose::All && DisplayColorOf(material) == DisplayColorFallback) return {};
+            return {MaterialPath(material, mesh)};
+        };
+        for (const auto &owner : Jobs) {
+            const auto *materials = R.try_get<const ObjectMaterialVariants>(owner.Entity);
+            if (!materials) continue;
+            const auto prim = *PrimAt(S, owner.Path);
+            std::vector<Token> authored;
+            for (const auto &set : materials->Sets) {
+                const auto set_name = PrimName(set.Name);
+                authored.push_back({set_name});
+                const auto variant_name = [](std::string_view value) { return VariantOf(value).second; };
+                for (const auto &[name, bindings] : set.Variants) {
+                    const auto variant = AddVariant(prim, set_name, variant_name(name));
+                    for (const auto &[key, material] : bindings) {
+                        const auto target = site(owner, key);
+                        if (!target) continue;
+                        const auto relationship = MaterialRelationships[uint8_t(key.Purpose)];
+                        sites[{target->Path, relationship}].Varied = true;
+                        const auto spec = at(variant, std::string_view{target->Path}.substr(owner.Path.size()));
+                        Apply(spec, "MaterialBindingAPI");
+                        Bind(spec, relationship, paths(material, target->Mesh, key.Purpose));
+                    }
+                }
+                if (!set.Selection.empty()) SetVariantSelection(prim, set_name, variant_name(set.Selection));
+            }
+            if (!authored.empty()) SetArray(Custom(prim, "materialVariantSets", "token[]"), std::span<const Token>{authored});
+            for (const auto &[key, material] : materials->Base) {
+                if (const auto target = site(owner, key)) sites[{target->Path, MaterialRelationships[uint8_t(key.Purpose)]}].Base = paths(material, target->Mesh, key.Purpose);
+            }
+        }
+        std::string fallback_scope;
+        for (auto &[key, binding] : sites) {
+            const auto &[path, relationship] = key;
+            const auto existing = PrimAt(S, path);
+            if (binding.Varied && existing) {
+                if (const auto old = RelationshipOf(*existing, relationship)) {
+                    if (!binding.Base) binding.Base = Targets(*old);
+                    EraseRelationship(*existing, relationship);
+                }
+            }
+            if (!binding.Base) continue;
+            const auto local = existing ? *existing : at(Root(S), path);
+            auto destination = local;
+            if (binding.Varied) {
+                if (fallback_scope.empty()) {
+                    fallback_scope = UniquePath("", "MaterialDefaults");
+                    SetSpecifier(DefinePrim(S, fallback_scope, ""), UsdSpecifierClass);
+                }
+                const auto source_path = UniquePath(fallback_scope, "Binding");
+                destination = DefinePrim(S, source_path, "");
+                AddReference(local, "", source_path);
+            }
+            Apply(destination, "MaterialBindingAPI");
+            Bind(destination, relationship, *binding.Base);
         }
     }
 
@@ -2995,7 +3141,8 @@ struct Writer {
             });
         }
         // Texture coordinate sets with V down, as primvars of the names the materials read.
-        const auto materials = MaterialsOf(mesh_entity, store_id);
+        auto materials = MaterialsOf(mesh_entity, store_id);
+        if (const auto plan = Geometries.find(mesh_entity); plan != Geometries.end()) materials.append_range(plan->second.Materials);
         for (uint32_t set = 0; set < MeshStore::MaxUvSets; ++set) {
             if (!record.CornerUvs[set].Count) continue;
             const auto view = arenas.CornerUvs[set].View(record.CornerUvs[set]);
@@ -3126,7 +3273,7 @@ struct Writer {
         PutToken(prim, "subsetFamily:materialBind:familyType", "nonOverlapping");
         for (uint32_t p = 1; p < materials.size(); ++p) {
             if (faces[p].empty()) continue;
-            const auto subset_path = UniquePath(path, std::format("subset_{}", p));
+            const auto subset_path = UniquePath(path, SubsetName(p));
             const auto subset = DefinePrim(S, subset_path, "GeomSubset");
             PutToken(subset, "elementType", "face");
             PutToken(subset, "familyName", "materialBind");
@@ -3178,49 +3325,23 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     std::erase_if(roots, [&](state::Entity e) { return w.PhysicsFrames.contains(e); });
     for (const auto e : roots) w.Plan(e, "");
     w.PlanPrototypes();
+    w.PlanGeometrySources();
     // Sibling prims take their objects' scene order, which is the order a load links them in, though a skeleton writes before the meshes it skins.
     // A load makes the prototypes' objects before the others, and meets them where their instances stand, so they define after the scene's objects.
     std::vector<const Writer::Job *> ordered;
     for (const auto &job : w.Jobs) ordered.push_back(&job);
     std::ranges::stable_sort(ordered, {}, [&](const Writer::Job *job) { return !InScene(r, job->Entity, scene); });
-    // The place each prim path came to be defined at, which orders it among its siblings in a load's walk.
-    std::map<std::string, uint32_t, std::less<>> defined;
-    const auto define = [&](std::string_view path) {
-        for (auto slash = path.find('/', 1u);; slash = path.find('/', slash + 1u)) {
-            defined.try_emplace(std::string{path.substr(0, slash)}, uint32_t(defined.size()));
-            if (slash == std::string_view::npos) break;
-        }
-    };
     // A skinned mesh writes after the skeletons it binds to.
     std::vector<const Writer::Job *> skinned;
     for (const auto *job : ordered) {
         DefinePrim(stage, job->Path, "");
-        define(job->Path);
         if (job->Geometry != job->Path) {
             DefinePrim(stage, job->Geometry, "");
-            define(job->Geometry);
         }
         if (r.all_of<ArmatureModifier>(job->Entity)) skinned.push_back(job);
         else w.Write(*job);
     }
     for (const auto *job : skinned) w.Write(*job);
-    // MeshEditor's relationship binds each other gprim of a mesh that several scene objects draw to the gprim a load walks to first, whose mesh it draws.
-    const auto walk_order = [&](std::string_view path) {
-        std::vector<uint32_t> places;
-        for (auto slash = path.find('/', 1u);; slash = path.find('/', slash + 1u)) {
-            places.push_back(defined.find(path.substr(0, slash))->second);
-            if (slash == std::string_view::npos) break;
-        }
-        return places;
-    };
-    std::map<state::Entity, std::vector<std::pair<std::vector<uint32_t>, const Writer::Job *>>> gprims_of; // By mesh
-    for (const auto *job : ordered) {
-        if (job->Kind == Writer::Kind::Mesh && InScene(r, job->Entity, scene)) gprims_of[r.get<const ObjectGeometry>(job->Entity).Entity].emplace_back(walk_order(job->Geometry), job);
-    }
-    for (auto &[_, gprims] : gprims_of) {
-        std::ranges::sort(gprims, {}, &std::pair<std::vector<uint32_t>, const Writer::Job *>::first);
-        for (const auto &[_, job] : gprims | std::views::drop(1)) SetTargets(MakeRelationship(*PrimAt(stage, job->Geometry), "mesheditor:mesh", true), std::array{gprims.front().second->Geometry});
-    }
     // Native prototypes are classes, which a load visits only through the instances that reference them.
     if (!w.PrototypePaths.empty()) SetSpecifier(*PrimAt(stage, "/Prototypes"), UsdSpecifierClass);
     for (const auto &[subgraph, prototype] : w.PrototypePaths) SetSpecifier(*PrimAt(stage, prototype), UsdSpecifierClass);
@@ -3229,6 +3350,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     w.WriteAudio();
     w.WriteShapeWeights();
     w.WriteVariants();
+    w.WriteObjectMaterialVariants();
     w.WriteMaterials();
     w.WriteKept();
     if (!roots.empty()) {

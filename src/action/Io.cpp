@@ -101,6 +101,7 @@ void Apply(state::Registry &r, const Action &action) {
                 if (auto save = gltf::SaveGltf(a.Path, r, {.Baked = bake.Materials}); !save) {
                     return Fail(r, std::format("Error saving glTF file '{}': {}", a.Path.string(), save.error()));
                 }
+                if (!r.view<const ObjectMaterialVariants>().empty()) Warn(r, "glTF saves the mesh materials and document material variants. Object material bindings and variant sets require USD.");
                 // The save reports each graph material it exported with the material's values.
                 for (const auto &unbaked : bake.Unbaked) Fail(r, std::format("Saved glTF file '{}': {}", a.Path.string(), unbaked));
                 // The save reports each input of an OpenPbr material that glTF holds only approximately or not at all.

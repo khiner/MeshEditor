@@ -114,6 +114,14 @@ RelationshipSpec MakeRelationship(PrimSpec prim, std::string_view name, bool cus
 void SetConnections(AttributeSpec attribute, std::span<const std::string> paths) { attribute.Owner->Specs[attribute.Index].Paths.emplace(paths.begin(), paths.end()); }
 void SetTargets(RelationshipSpec relationship, std::span<const std::string> paths) { relationship.Owner->Specs[relationship.Index].Paths.emplace(paths.begin(), paths.end()); }
 
+void EraseRelationship(PrimSpec prim, std::string_view name) {
+    auto &layer = *prim.Owner;
+    const auto relationship = Find(layer, prim.Index, name, SpecType::Relationship);
+    if (!relationship) return;
+    std::erase(layer.Specs[prim.Index].Properties, *relationship);
+    std::erase(layer.Named.at(KeyOf(prim.Index, name)), *relationship);
+}
+
 void AddReference(PrimSpec prim, std::string_view asset, std::string_view prim_path) { prim.Owner->Specs[prim.Index].References.push_back({std::string{asset}, std::string{prim_path}}); }
 PrimSpec AddVariant(PrimSpec prim, std::string_view set, std::string_view variant) {
     auto &layer = *prim.Owner;

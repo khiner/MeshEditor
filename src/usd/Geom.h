@@ -3,6 +3,7 @@
 #include "gpu/Types.h"
 #include "usd/Stage.h"
 
+#include <array>
 #include <map>
 #include <span>
 #include <variant>
@@ -17,15 +18,24 @@ using ChainNames = std::span<const std::vector<std::string> *const>;
 std::string ComputedPurpose(std::span<const Prim> chain);
 
 enum class MaterialPurpose : uint8_t {
+    All,
     Full,
+    Preview,
     Physics,
 };
+inline constexpr std::array<std::string_view, 4> MaterialRelationships{"material:binding", "material:binding:full", "material:binding:preview", "material:binding:physics"};
 // The Material prim bound to the chain's last prim for the purpose, else the one bound for all purposes.
 // A binding of an ancestor is weaker than a descendant's unless the ancestor's binding is stronger than descendants.
 // At each prim, a direct binding is weaker than a collection binding that includes the prim.
 std::optional<Prim> BoundMaterial(std::span<const Prim> chain, MaterialPurpose, ChainNames = {});
 // The Material prim bound to the prim at the path, through the chain of it and its ancestors the stage holds, absent when the stage holds none of them.
 std::optional<Prim> BoundMaterial(const Stage &, std::string_view path, MaterialPurpose);
+
+inline constexpr std::array ShadingPurposes{MaterialPurpose::All, MaterialPurpose::Full, MaterialPurpose::Preview};
+using ShadingOpinions = std::array<std::optional<std::string>, ShadingPurposes.size()>;
+// The resolved binding for each shading purpose, including an authored empty relationship.
+ShadingOpinions MaterialOpinions(std::span<const Prim>, ChainNames = {});
+ShadingOpinions MaterialOpinions(const Stage &, std::string_view path);
 
 enum class Expansion : uint8_t {
     Exclude,

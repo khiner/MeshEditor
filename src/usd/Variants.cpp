@@ -43,16 +43,18 @@ struct Hasher {
 constexpr size_t OverStages = 4, MinPrimsPerOverStage = 64;
 
 // The hash of what the stage composes at each prim at and below the path, in walk order, apart from material bindings and the material networks they bind.
-// An instance hashes by its prototype's path, so a set whose variants instance different prototypes differs.
+// An instance hashes the contents of its prototype at their paths relative to the instance.
 // Without values it hashes the subtree's structure: its prims and the names, types and authored state of their properties.
 // The walk stops at the first prim whose hash differs from the reference's, when there is a reference.
 std::vector<uint64_t> ContentHashes(const Stage &stage, const std::string &path, bool values, std::span<const uint64_t> reference) {
     std::vector<uint64_t> hashes;
     const auto root = PrimAt(stage, path);
     if (!root) return hashes;
-    std::string network; // The path prefix of the material network being skipped
-    const auto add = [&](Prim prim) {
-        const auto prim_path = Path(prim);
+    const auto add = [&](this const auto &self, Prim prim, std::string_view prefix, const std::string &placement, std::string &network) -> bool {
+        const auto normalize = [&](const std::string &path) {
+            return !prefix.empty() && path.starts_with(prefix) ? placement + path.substr(prefix.size()) : path;
+        };
+        const auto prim_path = normalize(Path(prim));
         if (!network.empty() && prim_path.starts_with(network)) return true;
         const auto type = TypeName(prim);
         if (type == "Material" || type == "Shader" || type == "NodeGraph") {
@@ -69,7 +71,6 @@ std::vector<uint64_t> ContentHashes(const Stage &stage, const std::string &path,
         for (const auto &api : ApiSchemas(prim)) {
             if (api != "MaterialBindingAPI") hasher.Text(api);
         }
-        if (const auto prototype = Prototype(prim)) hasher.Text(Path(*prototype));
         for (const auto &name : PropertyNames(prim)) {
             if (name.starts_with("material:binding")) continue;
             hasher.Text(name);
@@ -84,17 +85,26 @@ std::vector<uint64_t> ContentHashes(const Stage &stage, const std::string &path,
                     hasher.Bytes(&time, sizeof time);
                     if (const auto value = GetValue(*attribute, time)) hasher.Add(*value);
                 }
-                for (const auto &source : Connections(*attribute)) hasher.Text(source);
+                for (const auto &source : Connections(*attribute)) hasher.Text(normalize(source));
             } else if (const auto relationship = values ? RelationshipOf(prim, name) : std::nullopt) {
-                for (const auto &target : Targets(*relationship)) hasher.Text(target);
+                for (const auto &target : Targets(*relationship)) hasher.Text(normalize(target));
             }
         }
         hashes.push_back(hasher.Hash);
-        return reference.empty() || (hashes.size() <= reference.size() && reference[hashes.size() - 1u] == hasher.Hash);
+        if (!reference.empty() && (hashes.size() > reference.size() || reference[hashes.size() - 1u] != hasher.Hash)) return false;
+        if (const auto prototype = Prototype(prim)) {
+            const auto prototype_path = Path(*prototype);
+            std::string child_network;
+            for (const auto child : Descendants(*prototype)) {
+                if (!self(child, prototype_path, prim_path, child_network)) return false;
+            }
+        }
+        return true;
     };
-    if (!add(*root)) return hashes;
+    std::string network;
+    if (!add(*root, {}, {}, network)) return hashes;
     for (const auto prim : Descendants(*root)) {
-        if (!add(prim)) break;
+        if (!add(prim, {}, {}, network)) break;
     }
     return hashes;
 }
@@ -106,179 +116,193 @@ struct PrimSet {
 };
 // A prim the check reads: its path, its scene node and its sets, read from the stage before the check.
 struct CheckedPrim {
-    std::string Path;
+    std::string Path, ReadPath;
     uint32_t Node;
     std::vector<PrimSet> Sets;
 };
-// A set's check: the gprim nodes at and below its prim, and each variant's bound material of each of their slots in gprim and slot order.
-// A set whose variants differ in more than material bindings holds no bound materials.
-struct SetCheck {
-    std::vector<uint32_t> Gprims;
-    std::optional<std::vector<std::vector<std::string>>> Bound;
+struct BindingSite {
+    uint32_t Node, Slot;
+    std::string Path;
+    ShadingOpinions Base;
+    std::array<bool, ShadingPurposes.size()> Varied{};
 };
-// The instance sets with a variant that composes another prototype than the selection, by the instance's prototype, the set, its selection and its variants.
-// Another instance of the prototype composes another prototype at that variant too, since its instancing key changes by the same arcs.
-using OtherPrototypes = std::set<std::tuple<std::string, std::string, std::string, std::vector<std::string>>>;
-
-// The material slots of a gprim node: a mesh's slot prims, or a shape's own prim.
-std::vector<std::string> SlotPrims(const Scene &scene, uint32_t n) {
-    const auto &content = scene.Nodes[n].Content;
-    return std::holds_alternative<uint32_t>(content) ? scene.Meshes[std::get<uint32_t>(content)].SlotPrims : std::vector{scene.Nodes[n].Path};
-}
 
 // Checks each set of the prim by selecting its variants on the over stage, which holds no selection before and after.
-std::vector<SetCheck> CheckSets(const Stage &over, const CheckedPrim &prim, const Scene &scene, OtherPrototypes &other_prototype) {
+SceneVariants CheckSets(const Stage &over, const CheckedPrim &prim, const Scene &scene) {
     const auto &path = prim.Path;
-    // The over authors at most one selection at the prim at a time, and none between prims, so each selection recomposes the stage once.
+    const auto owner = PrimAt(over, prim.ReadPath);
+    if (!owner) return {};
     bool authored = false;
-    const auto select = [&](std::string_view set, std::string_view variant) {
-        authored = !set.empty();
-        const auto target = PrimAt(over, path);
-        return target && SetVariantSelection(*target, set, variant);
+    const auto select = [&](std::string_view set, std::string_view variant, std::span<const Token> blocked = {}) {
+        authored = !set.empty() || !blocked.empty();
+        const auto target = PrimAt(over, prim.ReadPath);
+        return target && SetVariantSelection(*target, set, variant, blocked);
     };
-    const auto prototype_path = [&] {
-        const auto target = PrimAt(over, path);
-        const auto prototype = target ? Prototype(*target) : std::nullopt;
-        return prototype ? Path(*prototype) : std::string{};
-    };
-    const auto composed_prototype = prototype_path();
-    // The prim's hashes as the stage composes it, by whether they hold values, which every set of the prim compares its selected variant by.
+    // Cache hashes for the stage's original selections.
     std::array<std::optional<std::vector<uint64_t>>, 2> composed;
-    const auto composed_hashes = [&](bool values) {
+    const auto composed_hashes = [&](bool values) -> const std::vector<uint64_t> & {
         if (!composed[values]) {
             if (authored) select("", "");
-            composed[values] = ContentHashes(over, path, values, {});
+            composed[values] = ContentHashes(over, prim.ReadPath, values, {});
         }
         return *composed[values];
     };
-    std::vector<SetCheck> checks;
-    for (const auto &[set, selection, variants] : prim.Sets) {
-        // Each variant composes the same contents apart from material bindings as the first in the order, the selected variant when there is one.
-        // The structure of each variant compares first, and the values only when every variant's structure agrees.
-        const bool has_selection = std::ranges::contains(variants, selection);
-        std::vector<std::string_view> order;
-        if (has_selection) order.push_back(selection);
-        for (const auto &variant : variants) {
-            if (variant != selection) order.push_back(variant);
-        }
-        const auto key = std::tuple{composed_prototype, set, selection, variants};
-        const bool instance_switch = has_selection && !composed_prototype.empty();
-        bool bindings_only = variants.size() > 1u && !(instance_switch && other_prototype.contains(key));
-        for (const bool values : {false, true}) {
-            std::vector<uint64_t> first;
-            for (const auto variant : order) {
-                if (!bindings_only) break;
-                std::vector<uint64_t> hashes;
-                if (has_selection && variant == selection) {
-                    hashes = composed_hashes(values);
-                } else if (select(set, variant)) {
-                    if (!values && instance_switch && prototype_path() != composed_prototype) other_prototype.insert(key);
-                    hashes = ContentHashes(over, path, values, first);
-                } else {
-                    bindings_only = false;
-                    break;
-                }
-                if (variant == order.front()) first = std::move(hashes);
-                else if (hashes != first) bindings_only = false;
-            }
-        }
-        auto &check = checks.emplace_back();
-        if (!bindings_only) continue;
-        for (uint32_t n = prim.Node; n < scene.Nodes.size(); ++n) {
+    const auto authored_sets = GetArray<Token>(*owner, "mesheditor:materialVariantSets").value_or(std::vector<Token>{});
+    SceneVariants result;
+    const auto find_slots = [&] {
+        std::vector<BindingSite> sites;
+        const auto &node = scene.Nodes[prim.Node];
+        const auto *instance = std::get_if<Instance>(&node.Content);
+        const auto prototype = instance ? scene.Prototypes[instance->Prototype].Path : std::string{};
+        const auto descendants_prefix = path + "/";
+        const auto prototype_prefix = prototype + "/";
+        for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
             const auto &candidate = scene.Nodes[n];
-            if (candidate.Prototype != scene.Nodes[prim.Node].Prototype || (candidate.Path != path && !candidate.Path.starts_with(path + "/"))) continue;
-            if (std::holds_alternative<uint32_t>(candidate.Content) || std::holds_alternative<Shape>(candidate.Content)) check.Gprims.push_back(n);
-        }
-        std::vector<std::vector<std::string>> bound(variants.size());
-        for (size_t v = 0; v < bound.size(); ++v) {
-            select(set, variants[v]);
-            for (const auto n : check.Gprims) {
-                for (const auto &slot_prim : SlotPrims(scene, n)) bound[v].push_back(BoundMaterial(over, slot_prim, MaterialPurpose::Full).transform([](Prim p) { return Path(p); }).value_or(std::string{}));
+            const bool descendants = candidate.Prototype == node.Prototype && (candidate.Path == path || candidate.Path.starts_with(descendants_prefix));
+            const bool in_instance = instance && candidate.Prototype == instance->Prototype && candidate.Path.starts_with(prototype_prefix);
+            if (!descendants && !in_instance) continue;
+            const auto add_slot = [&](uint32_t slot, std::string slot_path) {
+                if (in_instance) slot_path.replace(0, prototype.size(), prim.ReadPath);
+                else if (slot_path.starts_with(path)) slot_path.replace(0, path.size(), prim.ReadPath);
+                sites.emplace_back(n, slot, std::move(slot_path));
+            };
+            if (const auto *mesh = std::get_if<uint32_t>(&candidate.Content)) {
+                const auto &gprim = candidate.GprimPath.empty() ? candidate.Path : candidate.GprimPath;
+                add_slot(0u, gprim);
+                const auto &subsets = scene.Meshes[*mesh].SubsetNames;
+                for (uint32_t i = 0; i < subsets.size(); ++i) add_slot(i + 1u, gprim + "/" + subsets[i]);
+            } else if (std::holds_alternative<Shape>(candidate.Content)) {
+                add_slot(0u, candidate.Path);
             }
         }
-        // A set whose variants bind the same materials is not a material variant set.
-        if (!std::ranges::all_of(bound, [&](const auto &b) { return b == bound.front(); })) check.Bound = std::move(bound);
+        return sites;
+    };
+    std::vector<Token> material_sets;
+    for (const auto &[set, selection, variants] : prim.Sets) {
+        if (variants.empty()) continue;
+        const bool has_selection = std::ranges::contains(variants, selection);
+        const auto &first = has_selection ? selection : variants.front();
+        const bool bindings_only = std::ranges::all_of(std::array{false, true}, [&](bool values) {
+            if (!has_selection && !select(set, first)) return false;
+            std::vector<uint64_t> first_hashes;
+            const auto &reference = has_selection ? composed_hashes(values) : (first_hashes = ContentHashes(over, prim.ReadPath, values, {}));
+            return std::ranges::all_of(variants, [&](const std::string &variant) {
+                return variant == first || (select(set, variant) && ContentHashes(over, prim.ReadPath, values, reference) == reference);
+            });
+        });
+        if (bindings_only) material_sets.push_back({set});
+    }
+    if (material_sets.empty()) {
+        if (authored) select("", "");
+        return result;
+    }
+    // Sets whose variants agree can still supply geometry missing when they are blocked.
+    // Keep the existing single-set probes if blocking the group changes the composed contents.
+    std::span<const Token> blocked;
+    if (material_sets.size() > 1u) {
+        const auto &structure = composed_hashes(false), &values = composed_hashes(true);
+        if (select("", "", material_sets) &&
+            ContentHashes(over, prim.ReadPath, false, structure) == structure &&
+            ContentHashes(over, prim.ReadPath, true, values) == values) blocked = material_sets;
+    }
+    auto sites = find_slots();
+    const auto read_base = [&] {
+        for (auto &site : sites) site.Base = MaterialOpinions(over, site.Path);
+    };
+    if (!blocked.empty()) read_base();
+    for (size_t k = 0; k < prim.Sets.size(); ++k) {
+        const auto &[set, selection, variants] = prim.Sets[k];
+        if (!std::ranges::contains(material_sets, set, &Token::Text)) continue;
+        if (blocked.empty()) {
+            if (std::ranges::contains(variants, selection)) select(set, "");
+            else if (authored) select("", "");
+            read_base();
+        }
+        SceneVariantSet out{.Owner = prim.Node, .Order = uint32_t(k), .Name = set, .Selection = selection};
+        for (const auto &variant : variants) {
+            select(set, variant, blocked);
+            auto &bindings = out.Variants.try_emplace(variant).first->second;
+            for (auto &site : sites) {
+                auto opinions = MaterialOpinions(over, site.Path);
+                for (size_t purpose = 0; purpose < opinions.size(); ++purpose) {
+                    // A direct opinion equal to the isolated result can still mask another set when it is selected.
+                    // If it did not win even in isolation, retain the composed USD result.
+                    if (opinions[purpose] == site.Base[purpose] &&
+                        (!opinions[purpose] || AuthoredVariantTarget(over, prim.ReadPath, set, variant, site.Path, MaterialRelationships[purpose]) != opinions[purpose])) continue;
+                    site.Varied[purpose] = true;
+                    bindings.push_back({site.Node, site.Slot, ShadingPurposes[purpose], std::move(opinions[purpose])});
+                }
+            }
+        }
+        for (auto &site : sites) {
+            for (size_t p = 0; p < site.Base.size(); ++p) {
+                if (!std::exchange(site.Varied[p], false)) continue;
+                out.Base.push_back({site.Node, site.Slot, ShadingPurposes[p], blocked.empty() ? std::move(site.Base[p]) : site.Base[p]});
+            }
+        }
+        if (!out.Base.empty() || std::ranges::contains(authored_sets, set, &Token::Text)) result.push_back(std::move(out));
     }
     if (authored) select("", "");
-    return checks;
+    return result;
 }
 } // namespace
 
 void ReadVariants(const Stage &stage, std::span<const VariantPrim> prims, Scene &scene) {
     if (prims.empty()) return;
     const auto checked = prims | std::views::transform([](const VariantPrim &prim) {
-                             return CheckedPrim{Path(prim.P), prim.Node, VariantSets(prim.P) | std::views::transform([&](const std::string &set) { return PrimSet{set, VariantSelection(prim.P, set).value_or(""), Variants(prim.P, set)}; }) | std::ranges::to<std::vector>()};
+                             return CheckedPrim{Path(prim.P), prim.ReadPath, prim.Node, VariantSets(prim.P) | std::views::transform([&](const std::string &set) { return PrimSet{set, VariantSelection(prim.P, set).value_or(""), Variants(prim.P, set)}; }) | std::ranges::to<std::vector>()};
                          }) |
         std::ranges::to<std::vector>();
     // The prims check on over stages of their own, each on its own thread, which takes the next group of prims when it finishes one.
     // The instances of one prototype group together, so one stage learns which of their sets switch prototypes.
     // Each prim's check reads only its own selections, so its result is the same on any stage.
-    std::vector<std::vector<uint32_t>> groups;
-    {
-        std::map<std::string, uint32_t> instances; // The group of each prototype path
-        for (uint32_t i = 0; i < prims.size(); ++i) {
-            const auto prototype = Prototype(prims[i].P);
-            if (!prototype) {
-                groups.push_back({i});
-                continue;
-            }
-            const auto [found, added] = instances.try_emplace(Path(*prototype), uint32_t(groups.size()));
-            if (added) groups.emplace_back();
-            groups[found->second].push_back(i);
-        }
-    }
-    // The groups start in the order of the scene nodes at and below their prims, the most first, which the check's walks grow with.
-    const auto subtree = [&](uint32_t i) {
-        const auto &path = checked[i].Path;
-        uint32_t n = checked[i].Node + 1u;
-        while (n < scene.Nodes.size() && scene.Nodes[n].Path.starts_with(path + "/")) ++n;
-        return size_t(n - checked[i].Node);
+    struct Group {
+        std::vector<uint32_t> Prims;
+        size_t Weight{};
     };
-    const auto sizes = groups | std::views::transform([&](const auto &group) { return std::ranges::fold_left(group | std::views::transform(subtree), size_t{0}, std::plus{}); }) | std::ranges::to<std::vector>();
-    auto order = std::views::iota(size_t{0}, groups.size()) | std::ranges::to<std::vector>();
-    std::ranges::stable_sort(order, std::greater{}, [&](size_t g) { return sizes[g]; });
-    std::vector<std::vector<SetCheck>> checks(prims.size());
+    std::vector<Group> groups;
+    std::map<std::string, size_t> instances;
+    for (uint32_t i = 0; i < prims.size(); ++i) {
+        const auto prototype = Prototype(prims[i].P);
+        const auto group = prototype ? instances.try_emplace(Path(*prototype), groups.size()).first->second : groups.size();
+        if (group == groups.size()) groups.emplace_back();
+        auto &work = groups[group];
+        work.Prims.push_back(i);
+        const auto prefix = checked[i].Path + "/";
+        uint32_t n = checked[i].Node + 1u;
+        while (n < scene.Nodes.size() && scene.Nodes[n].Path.starts_with(prefix)) ++n;
+        work.Weight += n - checked[i].Node;
+    }
+    // Start with the groups whose walks cover the most scene nodes.
+    std::ranges::stable_sort(groups, std::greater{}, &Group::Weight);
+    std::vector<SceneVariants> checks(prims.size());
     std::atomic<size_t> next_group{0};
     // The over stages release together once every check is done, since a stage's teardown can race another stage's composition.
     std::vector<std::optional<Stage>> overs(std::clamp<size_t>(prims.size() / MinPrimsPerOverStage, 1u, OverStages));
-    const auto all = prims | std::views::transform(&VariantPrim::P) | std::ranges::to<std::vector>();
+    const auto all = prims | std::views::transform([&](const VariantPrim &p) { return PrimAt(stage, p.ReadPath).value_or(p.P); }) | std::ranges::to<std::vector>();
     ParallelFor(uint32_t(overs.size()), [&](uint32_t s) {
         const auto &over = overs[s] = OpenOver(stage, all);
-        OtherPrototypes other_prototype;
         for (size_t g = next_group++; g < groups.size(); g = next_group++) {
-            for (const auto i : groups[order[g]]) checks[i] = over ? CheckSets(*over, checked[i], scene, other_prototype) : std::vector<SetCheck>(checked[i].Sets.size());
+            if (over)
+                for (const auto i : groups[g].Prims) checks[i] = CheckSets(*over, checked[i], scene);
         }
     });
 
     std::map<std::string, uint32_t> problem_counts;
     for (uint32_t i = 0; i < prims.size(); ++i) {
-        const auto &[path, node, sets] = checked[i];
+        const auto &[path, read_path, node, sets] = checked[i];
         auto &prims_kept = scene.Nodes[node].Kept.Prims;
         const auto [entry, inserted] = prims_kept.try_emplace(path, KeptPrim{.Type = TypeName(prims[i].P)});
         auto &kept = entry->second;
+        auto next = checks[i].begin();
         for (size_t k = 0; k < sets.size(); ++k) {
             const auto &[set, selection, variants] = sets[k];
-            const auto &[gprims, bound] = checks[i][k];
-            if (!bound) {
-                if (variants.size() > 1u) ++problem_counts[std::format("The variant set {} loads its selected variant and keeps the names of the others", set)];
-                kept.VariantSets.emplace(set, KeptVariantSet{.Selection = selection, .Variants = variants});
+            if (next != checks[i].end() && next->Order == k) {
+                scene.Variants.push_back(std::move(*next++));
                 continue;
             }
-            for (size_t v = 0; v < variants.size(); ++v) {
-                const auto name = std::format("{}/{}", set, variants[v]);
-                auto at = std::ranges::find(scene.Variants.Names, name);
-                if (at == scene.Variants.Names.end()) at = scene.Variants.Names.insert(at, name);
-                const auto index = size_t(at - scene.Variants.Names.begin());
-                size_t b = 0;
-                for (const auto n : gprims) {
-                    auto &slots = scene.Variants.Slots[n];
-                    slots.resize(SlotPrims(scene, n).size());
-                    for (auto &slot : slots) {
-                        if (slot.size() <= index) slot.resize(index + 1u);
-                        slot[index] = (*bound)[v][b++];
-                    }
-                }
-            }
+            if (variants.size() > 1u) ++problem_counts[std::format("The variant set {} loads its selected variant and keeps the names of the others", set)];
+            kept.VariantSets.emplace(set, KeptVariantSet{.Selection = selection, .Variants = variants});
         }
         if (inserted && !HoldsData(kept)) prims_kept.erase(entry);
     }

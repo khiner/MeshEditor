@@ -108,6 +108,7 @@ struct GpuBuffers {
     BufferArena<mat4> ArmatureDeformBuffer{Ctx};
     BufferArena<float> MorphWeightBuffer{Ctx};
     InstanceArena Instances;
+    BufferArena<uint32_t> InstanceMaterials{Ctx};
     // The scenes holding SceneBuffers at the last sync of the shown scenes.
     uint32_t ShownSceneCount{};
 

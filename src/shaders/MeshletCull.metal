@@ -38,15 +38,15 @@ inline MeshletRoute OpaqueVisibilityRoute(bool cull_backfaces, Transform world) 
 }
 
 struct CullInstance {
-    uint Mesh, Flags, PrimitiveCount, MeshletBoundsNamespace;
-    bool Deformed;
+    uint Mesh, Flags, PrimitiveCount, MeshletBoundsNamespace, MaterialOffset;
+    bool Deformed, MaterialLodPinned;
 };
 
 // An instance without a mesh, like an empty's, and a hidden instance draw no meshlets.
 inline CullInstance ResolveCullInstance(const thread Scene &scene, MeshletCullPushConstants pc, uint instance_slot) {
     const InstanceRecord record = BindlessBuffer(InstanceRecord, scene.B, pc.InstanceSlot)[instance_slot];
     const uint state = uint(scene.InstanceStates(scene.View.InstanceStateSlot)[instance_slot]);
-    if (record.Mesh == InvalidOffset || (state & STATE_HIDDEN) != 0u) return {InvalidOffset, 0u, 0u, InvalidOffset, false};
+    if (record.Mesh == InvalidOffset || (state & STATE_HIDDEN) != 0u) return {InvalidOffset, 0u, 0u, InvalidOffset, InvalidOffset, false, false};
     device const MeshDisplay &display = scene.MeshRecords(scene.View.MeshRecordSlot)[record.Mesh].Display;
     const bool deformed = record.ArmatureDeformOffset != InvalidOffset || display.MorphDeformOffset != InvalidOffset ||
         PoseNamespace(record.PositionNamespace, display.PositionNamespace) != InvalidOffset;
@@ -55,13 +55,15 @@ inline CullInstance ResolveCullInstance(const thread Scene &scene, MeshletCullPu
         InstanceFlags(display.Flags, display.PrimaryEditInstanceIndex, instance_slot, state),
         display.PrimitiveCount,
         PoseNamespace(record.MeshletBoundsNamespace, display.MeshletBoundsNamespace),
+        record.MaterialOffset,
         deformed,
+        record.MaterialLodPinned != 0u,
     };
 }
 
-// Edited and deformed instances, and those the view draws by a pinning flag, use original geometry covered by their posed bounds.
+// Edits, deformations and materials whose inputs the shared hierarchy lacks use original geometry.
 inline bool InstancePinsFinest(const thread Scene &scene, CullInstance instance) {
-    return (instance.Flags & scene.View.LodPinFlags) != 0u || instance.Deformed;
+    return (instance.Flags & scene.View.LodPinFlags) != 0u || instance.Deformed || instance.MaterialLodPinned;
 }
 
 // Nonpositive thresholds select original geometry.
@@ -232,7 +234,7 @@ inline RoutedMeshlet ClassifyMeshlet(
     const bool can_occlude = bounds.Valid && !(instance.PrimitiveCount == 1u && primitive.MeshletCount == 1u);
     PBRMaterial material{};
     const MeshletRouteMode mode = MeshletRouteMode(pc.RouteMode);
-    if (mode != MeshletRouteMode::Single) material = scene.Materials(scene.View.MaterialSlot)[MeshletPrimitiveMaterialIndex(scene, primitive)];
+    if (mode != MeshletRouteMode::Single) material = scene.Materials(scene.View.MaterialSlot)[MeshletPrimitiveMaterialIndex(scene, primitive, instance.MaterialOffset)];
     const bool edit_overlay = (instance.Flags & uint(MeshletInstanceFlag::EditOverlay)) != 0u;
     const bool overlay_only = (instance.Flags & uint(MeshletInstanceFlag::OverlayOnly)) != 0u;
     const bool cull_backfaces = CullBackfaces(scene.View, VisibilityDoubleSided(scene.View, material));

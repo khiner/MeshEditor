@@ -70,6 +70,7 @@ struct SceneViewUBO {
     uint32_t PosedMorphNormalNodesSlot DEFAULT();
     uint32_t ModelSlotOverride DEFAULT(InvalidSlot);
     uint32_t MaterialSlot DEFAULT();
+    uint32_t InstanceMaterialSlot DEFAULT(InvalidSlot);
     uint32_t PrimitiveMaterialSlot DEFAULT();
     uint32_t MeshRecordSlot DEFAULT();
     uint32_t InstanceRecordSlot DEFAULT();

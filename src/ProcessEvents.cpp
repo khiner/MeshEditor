@@ -792,7 +792,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     // A geometry whose material slots changed shows them on its node.
     for (const auto mesh_entity : material_meshes) r.Resources.get<graph::GraphChanges>().Nodes.emplace(mesh_entity);
     const bool every_mesh = (AnyChanged(render_changes.Materials) || displays_changed) && RefreshMaterialLodAttributes(r);
-    if (every_mesh) {
+    if (every_mesh || !render_changes.ObjectMaterials.empty()) {
         material_meshes.clear();
         for (const auto entity : r.view<const EvaluatedMesh>()) material_meshes.push_back(entity);
         for (const auto [_, owned] : r.view<const graph::GraphOwnedMesh>().each()) {
@@ -800,7 +800,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         }
     }
     if (!material_meshes.empty()) {
-        if (!every_mesh) SortUnique(material_meshes);
+        SortUnique(material_meshes);
         if (pass != EventPass::Restore) RefreshClusterLodAttributes(r, chain, material_meshes);
         for (const auto e : material_meshes) r.emplace_or_replace<MeshDisplayDirty>(e);
         request();
@@ -1262,7 +1262,11 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         UpdateModalPlacement(r);
         UpdateAudioContacts(r);
     }
-    if (shading_changed) DeriveMaterialFeatures(r);
+    if (!render_changes.ObjectMaterials.empty()) request();
+    if (shading_changed) {
+        SyncInstanceMaterials(r);
+        DeriveMaterialFeatures(r);
+    }
     for (const auto viewport : viewport_changes.View) RequestFrame(r, viewport);
     RecordWorldTransformChanges(r);
     graph::SettleItemGraphs(r, pass == EventPass::Restore);
@@ -1298,6 +1302,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     render.InstanceCreated.bind(r).on<RenderInstance>(On::Create);
     render.InstanceDestroyed.bind(r).on<RenderInstance>(On::Destroy);
     render.Materials.bind(r);
+    render.ObjectMaterials.bind(r).on<ObjectMaterialVariants>(On::Create | On::Update | On::Destroy);
     render.ActiveMaterialVariant.bind(r).on<MaterialVariants>(On::Create | On::Update);
     render.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy).on<Material>(On::Destroy).on<graph::Op>(On::Create | On::Update | On::Destroy);
     render.SceneLight.bind(r).on<SceneLight>(On::Create | On::Update).on<LightLinks>(On::Create | On::Update | On::Destroy).on<RenderInstance>(On::Create).on<Hidden>(On::Destroy);

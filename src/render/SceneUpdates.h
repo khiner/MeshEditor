@@ -27,6 +27,7 @@ uint32_t MaterialAttributes(const state::Registry &, uint32_t material, uint32_t
 // Recomputes each material's required LOD attributes and returns whether any differ from the attributes the primitives contain.
 bool RefreshMaterialLodAttributes(state::Registry &);
 // Derives the shading features that follow the materials: the texture features of the document's materials, and for each shown scene the lobes its shown instances' materials make live.
+void SyncInstanceMaterials(state::Registry &);
 void DeriveMaterialFeatures(state::Registry &);
 // Refreshes primitive dependencies and records the refit of coarse groups those changes invalidate.
 void RefreshClusterLodAttributes(state::Registry &, mtl::ComputeChain &, std::span<const state::Entity>);

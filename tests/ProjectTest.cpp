@@ -8,11 +8,15 @@
 #include "image/ImageDecode.h"
 #include "materialx/Library.h"
 #include "project/Assets.h"
+#include "render/GpuBufferOps.h"
 #include "render/Image.h"
 #include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
 #include "render/Textures.h"
+#include "scene/SceneGraph.h"
+
 #include "selection/SelectionState.h"
+#include "usd/Kept.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
 
@@ -583,20 +587,143 @@ void ActionReports(Fixture &f) {
     }
 }
 
-// The fixture stages no other fixture stage references, the corpus stages of a package, a skinned character, keyed transforms, a machine's physics and a dome, two glTF scenes of skinned physics and nested skeletons, and a package of their document load into one document.
-// The package saves at `package`, which outlives the scenario, whose replay and restore read it.
-void LoadedDocuments(Fixture &f, const std::filesystem::path &package) {
+const InstanceRecord &PlacedInstance(const Fixture &f, state::Entity object) {
+    const auto &gpu = f.R.Resources.get<const GpuBuffers>();
+    return gpu.Instances.RecordBuffer.GetSpan<InstanceRecord>()[f.R.get<const RenderInstance>(object).BufferIndex];
+}
+
+uint32_t PlacedMaterial(Fixture &f, state::Entity object) {
+    const auto &record = PlacedInstance(f, object);
+    const auto &gpu = f.R.Resources.get<const GpuBuffers>();
+    return InstancePrimitiveMaterials(f.Store(), gpu, f.Store().Get(record.Mesh).PrimitiveMaterials, record.MaterialOffset).front();
+}
+
+void CheckMaterialOwnership(Fixture &f) {
+    const auto objects = f.R.view<const Name, const ObjectKind>();
+    const auto named = [&](std::string_view name) {
+        const auto path = std::format("/World/{}", name);
+        const auto found = std::ranges::find_if(objects, [&](state::Entity e) {
+            if (const auto *prim = f.R.try_get<const usd::PrimPath>(e)) return prim->Value == path;
+            return f.R.get<const Name>(e).Value == name;
+        });
+        return found == objects.end() ? state::Null : *found;
+    };
+    const auto first_owner = named("ChairA"), second_owner = named("ChairB"), third_owner = named("ChairC");
+    if (!expect(first_owner != state::Null && second_owner != state::Null && third_owner != state::Null)) return;
+    const auto seat = [&](state::Entity owner) {
+        const Children children{&f.R, owner};
+        const auto found = std::ranges::find_if(children, [&](auto child) { return f.R.all_of<ObjectGeometry>(child); });
+        return found == children.end() ? state::Null : *found;
+    };
+    const auto a = seat(first_owner), b = seat(second_owner), c = seat(third_owner);
+    if (!expect(a != state::Null && b != state::Null && c != state::Null)) return;
+    const auto geometry = [&](state::Entity object) { return f.R.get<const ObjectGeometry>(object).Entity; };
+    expect(geometry(a) == geometry(b) && geometry(a) != geometry(c));
+    const auto material = [&](state::Entity object) { return PlacedMaterial(f, object); };
+    const auto bind = [&](state::Entity owner, state::Entity object, BindingPurpose purpose, std::optional<uint32_t> index, std::string_view set = {}) {
+        const auto value = index ? std::optional{MaterialAt(f.R, *index)} : std::nullopt;
+        f.Do(action::scene::BindVariantMaterial{owner, object, std::make_unique<std::string>(set), 0u, purpose, value});
+    };
+
+    const auto plain_mesh = named("SampleRed"), other_mesh = named("SampleBlue");
+    if (!expect(plain_mesh != state::Null && other_mesh != state::Null)) return;
+    expect(geometry(plain_mesh) == geometry(other_mesh));
+    const auto original_plain_material = material(plain_mesh), alternate_plain_material = material(other_mesh);
+    expect(original_plain_material != alternate_plain_material);
+    bind(plain_mesh, plain_mesh, BindingPurpose::All, alternate_plain_material);
+    expect(material(plain_mesh) == alternate_plain_material);
+    bind(plain_mesh, plain_mesh, BindingPurpose::All, std::nullopt);
+    expect(material(plain_mesh) == original_plain_material);
+    if (Render) {
+        const auto camera = f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Name = "Finish View", .Transform = Transform{.P = {0.f, 2.f, 7.f}}})});
+        const auto viewport = FirstViewport(f.R);
+        f.Do(action::view::SetLookThroughCamera{viewport, camera});
+        f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::MaterialPreview});
+    }
+    const auto red_chair_image = Render ? f.Image() : std::vector<std::byte>{};
+    const auto red = material(a), blue = material(b);
+    expect(red != 0u && blue != 0u && red != blue);
+    const auto select = [&](state::Entity owner, std::string selection, std::string_view set = "finish") {
+        f.Do(action::scene::SelectMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>(std::string{set}, std::move(selection))});
+    };
+    select(first_owner, "Blue");
+    expect(PlacedInstance(f, a).MaterialLodPinned == 0u);
+    expect(material(a) == blue && material(b) == blue);
+    if (Render) expect(f.Image() != red_chair_image);
+    select(second_owner, "Red");
+    expect(material(a) == blue && material(b) == red);
+    f.Undo();
+    expect(material(a) == blue && material(b) == blue);
+    f.Redo();
+    expect(material(a) == blue && material(b) == red);
+
+    f.Do(action::scene::DefineMaterialVariant{first_owner, std::make_unique<action::scene::MaterialVariantName>("finish", "Custom")});
+    select(first_owner, "Custom");
+    bind(first_owner, a, BindingPurpose::Full, red, "finish");
+    expect(material(a) == red && material(b) == red);
+    select(first_owner, "Blue");
+    bind(a, a, BindingPurpose::Full, red);
+    expect(material(a) == red);
+    bind(a, a, BindingPurpose::Full, std::nullopt);
+    expect(material(a) == blue);
+
+    f.Do(action::selection::Select{a});
+    f.EnterEdit(Element::Face);
+    SelectOrdinals(f, geometry(a), std::array{0u}, Element::Face);
+    f.Do(action::mesh::Subdivide{2u});
+    f.Do(action::view::SetInteractionMode{InteractionMode::Object});
+    expect(geometry(a) == geometry(b) && geometry(a) != geometry(c));
+    expect(material(a) == blue && material(b) == red);
+
+    // Deleting a set between two others preserves their strength, even when name order disagrees.
+    for (const auto *set : {"discarded", "alternate"}) {
+        f.Do(action::scene::DefineMaterialVariant{first_owner, std::make_unique<action::scene::MaterialVariantName>(set, "Red")});
+    }
+    select(first_owner, "Red", "alternate");
+    bind(first_owner, a, BindingPurpose::Full, red, "alternate");
+    f.Do(action::scene::DefineMaterialVariant{first_owner, std::make_unique<action::scene::MaterialVariantName>("discarded", "Red"), true});
+    expect(material(a) == blue && material(b) == red);
+}
+
+// The package outlives the scenario, so replay and cold restore can read it.
+void LoadedDocuments(Fixture &f, const std::filesystem::path &package, bool material_ownership = false) {
     const std::filesystem::path source{MESHEDITOR_SOURCE_DIR};
-    auto files = UsdDocumentStages(source);
-    for (const auto *file : {"external/glTF_Physics/samples/Robot_skinned/Robot_skinned.gltf", "external/glTF-Sample-Assets/Models/RecursiveSkeletons/glTF/RecursiveSkeletons.gltf"}) files.push_back(source / file);
-    for (const auto &file : files) f.Do(action::io::Load{file});
+    if (material_ownership) {
+        f.Do(action::io::Load{source / "tests/fixtures/usd/material_variants.usda"});
+        CheckMaterialOwnership(f);
+    } else {
+        for (const auto &file : UsdDocumentStages(source)) f.Do(action::io::Load{file});
+        f.Do(action::io::Load{source / "external/glTF_Physics/samples/Robot_skinned/Robot_skinned.gltf"});
+        f.Do(action::io::Load{source / "external/glTF-Sample-Assets/Models/RecursiveSkeletons/glTF/RecursiveSkeletons.gltf"});
+    }
     std::filesystem::create_directories(package.parent_path());
     // The save reports no error, and its report of approximate content is cleared before the next action's audit.
     (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = package}));
     auto &errors = f.R.Resources.get<action::Errors>().Messages;
     expect(std::ranges::none_of(errors, [](const std::string &e) { return e.starts_with("Error"); }));
     errors.clear();
+    const auto original_owners = SortedEntities(f.R.view<const ObjectMaterialVariants>());
     f.Do(action::io::Load{package});
+    if (material_ownership) {
+        for (const auto [owner, materials] : f.R.view<const ObjectMaterialVariants>().each()) {
+            if (std::ranges::binary_search(original_owners, owner)) continue;
+            const auto &sets = materials.Sets;
+            if (sets.size() != 2u || sets[0].Name != "finish" || sets[1].Name != "alternate") continue;
+            expect(sets[0].Selection == "Blue" && sets[1].Selection == "Red");
+            const auto variant = sets[1].Variants.find("Red");
+            if (!expect(variant != sets[1].Variants.end() && variant->second.size() == 1u)) return;
+            const auto [slot, red] = *variant->second.begin();
+            const auto stronger = sets[0].Variants.find("Blue");
+            if (!expect(stronger != sets[0].Variants.end() && stronger->second.contains(slot))) return;
+            const auto blue_index = MaterialIndexOf(f.R, stronger->second.at(slot)), red_index = MaterialIndexOf(f.R, red);
+            expect(blue_index != 0u && red_index != 0u && blue_index != red_index);
+            expect(PlacedMaterial(f, slot.Object) == blue_index);
+            f.Do(action::scene::SelectMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>("finish", "")});
+            expect(PlacedMaterial(f, slot.Object) == red_index);
+            return;
+        }
+        expect(false) << "Missing roundtripped owner with both material sets";
+    }
 }
 
 void TestProject() {
@@ -694,6 +821,7 @@ def Xform "Group" {
     {
         const TestDir package{"/tmp/mesheditor-scratch/loaded-documents"};
         Scenario(f, other, "loaded documents", [&](Fixture &f) { LoadedDocuments(f, package.Path / "scene.usdz"); });
+        Scenario(f, other, "loaded documents material ownership", [&](Fixture &f) { LoadedDocuments(f, package.Path / "finish.usdz", true); });
     }
     Scenario(f, other, "action reports", ActionReports);
     Scenario(f, other, "instance lifecycle renders back", InstanceLifecycleRendersBack);

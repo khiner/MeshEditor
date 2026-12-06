@@ -8,7 +8,7 @@ struct RenderChanges {
     state::DirtySet InstanceCreated;
     state::DirtySet InstanceDestroyed; // A live entity lost its render instance.
     state::DirtySet Materials; // Material values changed in the UMA material buffer.
-    state::DirtySet ActiveMaterialVariant, SceneLight;
+    state::DirtySet ActiveMaterialVariant, ObjectMaterials, SceneLight;
     state::DirtySet Textures; // An image, a material or an op's image reads changed, which the textures follow.
     state::DirtySet MorphWeights; // Morph weights changed in the UMA weight buffer.
     state::DirtySet SceneLighting; // An image light changed.

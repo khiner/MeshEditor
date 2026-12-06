@@ -24,6 +24,7 @@
 #include "object/ObjectOps.h"
 #include "physics/PhysicsTypes.h"
 #include "render/GpuBuffers.h"
+#include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"
 #include "scene/SceneGraph.h"
@@ -443,6 +444,7 @@ void Detach(state::Registry &r, std::span<const SourceCopy> copies, std::vector<
             }(),
              ...);
         }(Shared{});
+        Copy<ObjectMaterialVariants>(r, pair, copies);
         if (linked) continue;
         if (const auto *geometry = r.try_get<const ObjectGeometry>(pair.CopyEntity)) {
             const auto mesh = copy_resource(geometries, geometry->Entity, [&] { return GraphRecord(r, geometry->Entity) != InvalidOffset ? action::nodes::CopyGraph(r, geometry->Entity, *clone++) : geometry->Entity; });
@@ -516,6 +518,9 @@ state::Entity MakeInstanceUnique(state::Registry &r, state::Entity instance) {
     const auto clones = CloneRecords(r, records);
     auto clone = clones.begin();
     Detach(r, own, clone, false);
+    if (r.all_of<ObjectMaterialVariants>(instance)) r.patch<ObjectMaterialVariants>(instance, [&](auto &materials) {
+        state::ForEachEntity(materials, [&](auto &entity) { entity = CopyFor(copies, entity); });
+    });
     r.remove<Instance>(instance);
     // The copies of the subgraph's objects are the items of a new subgraph, whose ports promote the copies' fields.
     const auto objects = SubgraphObjects(r, source);

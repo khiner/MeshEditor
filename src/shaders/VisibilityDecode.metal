@@ -287,7 +287,7 @@ inline DecodedSurface DecodeVisibilityResolved(
         result.V.WorldTangent = float4(0, 0, 0, 1);
         result.V.FlatWorldNormal = float3(0.0f);
         result.V.FaceOverlayFlags = 0u;
-        result.V.MaterialIndex = MeshletPrimitiveMaterialIndex(scene, primitive);
+        result.V.MaterialIndex = MeshletPrimitiveMaterialIndex(scene, primitive, draw.InstanceMaterialOffset);
         const float3 scale = float3(MeshletWorld(scene, draw).S);
         result.V.WorldScale = (abs(scale.x) + abs(scale.y) + abs(scale.z)) / 3.0f;
         result.ObjectId = instance.ObjectId;

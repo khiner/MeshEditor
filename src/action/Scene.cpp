@@ -6,6 +6,8 @@
 #include "object/ObjectOps.h"
 #include "render/Image.h"
 #include "render/LightComponents.h"
+#include "render/MaterialComponents.h"
+#include "render/ObjectGeometry.h"
 #include "scene/SceneGraph.h"
 #include "viewport/ViewportEvents.h"
 #include "viewport/ViewportScene.h"
@@ -23,6 +25,11 @@ std::vector<state::Entity> TargetRoots(const state::Registry &r, const Target &t
     SortUnique(roots);
     return roots;
 }
+// An owner with neither bindings nor variant definitions needs no component.
+void PatchMaterialVariants(state::Registry &r, state::Entity owner, auto &&patch) {
+    const auto &materials = r.patch<ObjectMaterialVariants>(owner, patch);
+    if (materials.Base.empty() && materials.Sets.empty()) r.remove<ObjectMaterialVariants>(owner);
+}
 } // namespace
 
 void Apply(state::Registry &r, const Action &action) {
@@ -37,6 +44,59 @@ void Apply(state::Registry &r, const Action &action) {
                 r.emplace_or_replace<ImageLight>(a.Scene, std::move(light));
                 // The active viewport shows the environment behind the scene under rendered lighting.
                 r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = 1.f;
+            },
+            [&](const DefineMaterialVariant &a) {
+                if (!a.Name || !r.all_of<ObjectKind>(a.Owner) || r.all_of<CopyOf>(a.Owner) || a.Name->Set.empty() || a.Name->Variant.empty()) return;
+                if (!r.all_of<ObjectMaterialVariants>(a.Owner)) {
+                    if (a.Remove) return;
+                    r.emplace<ObjectMaterialVariants>(a.Owner);
+                }
+                PatchMaterialVariants(r, a.Owner, [&](auto &materials) {
+                    auto &sets = materials.Sets;
+                    const auto set = std::ranges::find(sets, a.Name->Set, &MaterialVariantSet::Name);
+                    if (set == sets.end()) {
+                        if (!a.Remove) sets.push_back({.Name = a.Name->Set, .Variants = {{a.Name->Variant, {}}}});
+                        return;
+                    }
+                    if (!a.Remove) {
+                        set->Variants.try_emplace(a.Name->Variant);
+                        return;
+                    }
+                    set->Variants.erase(a.Name->Variant);
+                    if (set->Selection == a.Name->Variant) set->Selection.clear();
+                    if (set->Variants.empty()) sets.erase(set);
+                });
+            },
+            [&](const SelectMaterialVariant &a) {
+                const auto *materials = r.try_get<const ObjectMaterialVariants>(a.Owner);
+                if (!a.Name || !materials) return;
+                const auto set = std::ranges::find(materials->Sets, a.Name->Set, &MaterialVariantSet::Name);
+                if (set == materials->Sets.end() || (!a.Name->Variant.empty() && !set->Variants.contains(a.Name->Variant))) return;
+                if (set->Selection == a.Name->Variant) return;
+                const auto index = set - materials->Sets.begin();
+                r.patch<ObjectMaterialVariants>(a.Owner, [&](auto &m) { m.Sets[index].Selection = a.Name->Variant; });
+            },
+            [&](const BindVariantMaterial &a) {
+                if (!a.Set || !r.all_of<ObjectKind>(a.Owner) || r.all_of<CopyOf>(a.Owner) || !r.all_of<ObjectGeometry>(a.Object)) return;
+                if (a.Material && *a.Material != state::Null && !r.all_of<Material>(*a.Material)) return;
+                const auto *materials = r.try_get<const ObjectMaterialVariants>(a.Owner);
+                std::optional<size_t> set_index;
+                if (!a.Set->empty()) {
+                    if (!materials) return;
+                    const auto set = std::ranges::find(materials->Sets, *a.Set, &MaterialVariantSet::Name);
+                    if (set == materials->Sets.end() || set->Selection.empty()) return;
+                    set_index = set - materials->Sets.begin();
+                }
+                const auto *instance = r.try_get<const Instance>(a.Owner);
+                const bool included = std::ranges::contains(ObjectClosure(r, a.Owner), a.Object) || (instance && SubgraphCopies(r, instance->SubgraphEntity, a.Object));
+                if (!included) return;
+                if (!materials) r.emplace<ObjectMaterialVariants>(a.Owner);
+                PatchMaterialVariants(r, a.Owner, [&](auto &m) {
+                    const MaterialBindingSlot slot{a.Object, a.Slot, a.Purpose};
+                    auto &bindings = set_index ? m.Sets[*set_index].Variants.at(m.Sets[*set_index].Selection) : m.Base;
+                    if (a.Material) bindings.insert_or_assign(slot, *a.Material);
+                    else bindings.erase(slot);
+                });
             },
             [&](const Add &a) {
                 if (r.view<const Scene>().size() >= MaxScenes) return Fail(r, std::format("Cannot add more than {} scenes", MaxScenes));

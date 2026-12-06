@@ -105,6 +105,7 @@ AttributeSpec MakeAttribute(PrimSpec, std::string_view name, std::string_view ty
 RelationshipSpec MakeRelationship(PrimSpec, std::string_view name, bool custom);
 void SetConnections(AttributeSpec, std::span<const std::string> paths);
 void SetTargets(RelationshipSpec, std::span<const std::string> paths);
+void EraseRelationship(PrimSpec, std::string_view name);
 // Prepends a reference to the asset's prim, or to a prim of this layer when `asset` is empty.
 // An empty `prim_path` targets the asset's default prim.
 void AddReference(PrimSpec, std::string_view asset, std::string_view prim_path);

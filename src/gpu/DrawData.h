@@ -32,6 +32,7 @@ struct DrawData {
     uint32_t VertexNormalNamespace DEFAULT(InvalidOffset);
     uint32_t SectorNamespace DEFAULT(InvalidOffset);
     uint32_t FaceNormalNamespace DEFAULT(InvalidOffset);
+    uint32_t InstanceMaterialOffset DEFAULT(InvalidOffset);
     uint32_t PrimitiveMaterialOffset DEFAULT(InvalidOffset);
     SlotOffset ElementPrimitives DEFAULT();
     SlotOffset Skin DEFAULT(), Morph DEFAULT();

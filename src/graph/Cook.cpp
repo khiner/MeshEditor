@@ -39,6 +39,7 @@
 #include "render/ElementWorkOps.h"
 #include "render/GpuBuffers.h"
 #include "render/GpuSceneState.h"
+#include "render/MaterialComponents.h"
 #include "render/MeshTopologyRepair.h"
 #include "render/MeshletBuildGpu.h"
 #include "render/ObjectGeometry.h"
@@ -5097,12 +5098,22 @@ void SettleChanges(state::Registry &r, EventPass pass) {
     // The settle pass keeps each graph's writers directly, outside an action's Apply, since the document derives them.
     // A restore, a change of what any graph reads or of the materials, and a replanned mesh refresh them.
     const auto &render_changes = r.Resources.get<const RenderChanges>();
-    const bool refresh = pass == EventPass::Restore || references || !render_changes.Materials.empty() || !render_changes.ActiveMaterialVariant.empty() || !r.Resources.get<const MeshChanges>().Material.empty();
+    const bool refresh = pass == EventPass::Restore || references || AnyChanged(render_changes.Materials, render_changes.ActiveMaterialVariant, render_changes.ObjectMaterials, r.Resources.get<const MeshChanges>().Material);
+    std::vector<state::Entity> material_coordinate_readers;
+    if (refresh || !planned.empty()) {
+        for (const auto [_, materials] : r.view<const ObjectMaterialVariants>().each()) {
+            ForEachMaterialBinding(materials, [&](const MaterialBindingSlot &slot, state::Entity material) {
+                if (!(MaterialAttributes(r, MaterialIndexOf(r, material), 0u, false) & MeshAttributeBit_TexCoord0)) return;
+                if (const auto *geometry = r.try_get<const ObjectGeometry>(slot.Object)) material_coordinate_readers.push_back(geometry->Entity);
+            });
+        }
+        SortUnique(material_coordinate_readers);
+    }
     for (const auto mesh : refresh ? SortedEntities(r.view<const CookPlan>()) : planned) {
         const auto *held = r.try_get<const TexcoordWriters>(mesh);
         const bool replanned = std::ranges::binary_search(planned, mesh);
         if (!held && !replanned) continue;
-        const bool all = TexcoordsRead(r, mesh, changes.Readers);
+        const bool all = std::ranges::binary_search(material_coordinate_readers, mesh) || TexcoordsRead(r, mesh, changes.Readers);
         if (!replanned && held->All == all) continue;
         const auto &plan = r.get<const CookPlan>(mesh);
         std::vector<uint32_t> generators;

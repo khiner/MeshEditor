@@ -2415,6 +2415,7 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .PosedMorphNormalDeltaSlot = buffers.PosedMorphNormalDeltas.Values.Buffer.Slot,
         .PosedMorphNormalNodesSlot = buffers.PosedMorphNormalDeltas.Nodes.Buffer.Slot,
         .MaterialSlot = r.Resources.get<const MaterialRecords>().Slot,
+        .InstanceMaterialSlot = buffers.InstanceMaterials.Buffer.Slot,
         .PrimitiveMaterialSlot = mesh_slots.PrimitiveMaterial,
         .MeshRecordSlot = render.MeshRecords.Buffer.Slot,
         .InstanceRecordSlot = buffers.Instances.RecordBuffer.Slot,

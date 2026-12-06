@@ -15,5 +15,7 @@ struct InstanceRecord {
     uint32_t VertexNormalNamespace DEFAULT(InvalidOffset);
     uint32_t SectorNamespace DEFAULT(InvalidOffset);
     uint32_t FaceNormalNamespace DEFAULT(InvalidOffset);
+    uint32_t MaterialOffset DEFAULT(InvalidOffset);
+    uint32_t MaterialLodPinned DEFAULT();
     uint32_t ExcitedVertex DEFAULT(InvalidOffset);
 };

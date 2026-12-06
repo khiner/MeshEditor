@@ -7,6 +7,8 @@
 #include <string>
 #include <variant>
 
+enum class BindingPurpose : uint8_t;
+
 namespace action::scene {
 // Creates an empty scene, unless the document holds MaxScenes.
 struct Add {
@@ -32,8 +34,27 @@ struct SetEnvironmentImage {
     state::Entity Scene;
     std::filesystem::path Path;
 };
+struct MaterialVariantName {
+    std::string Set, Variant;
+};
+struct DefineMaterialVariant {
+    state::Entity Owner;
+    std::unique_ptr<MaterialVariantName> Name;
+    bool Remove{};
+};
+struct SelectMaterialVariant {
+    state::Entity Owner;
+    std::unique_ptr<MaterialVariantName> Name;
+};
+struct BindVariantMaterial {
+    state::Entity Owner, Object;
+    std::unique_ptr<std::string> Set{std::make_unique<std::string>()}; // Empty for base bindings.
+    uint32_t Slot;
+    BindingPurpose Purpose;
+    std::optional<state::Entity> Material;
+};
 
-using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, SetEnvironmentImage>;
+using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, SetEnvironmentImage, DefineMaterialVariant, SelectMaterialVariant, BindVariantMaterial>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::scene

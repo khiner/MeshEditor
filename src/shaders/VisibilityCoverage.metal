@@ -23,7 +23,7 @@ inline uint CoveredMeshletObject(
     constant SceneViewUBO &view = scene.View;
     ResolvedVisibility resolved = ResolveVisibilityPrimitive(primitive_id, bindless, view, pc);
     const uint topology = MeshletPrimitiveTopology(resolved.Meshlet);
-    const uint material_index = MeshletPrimitiveMaterialIndex(scene, resolved.Primitive);
+    const uint material_index = MeshletPrimitiveMaterialIndex(scene, resolved.Primitive, resolved.Draw.InstanceMaterialOffset);
     device const PBRMaterial &material = scene.Materials(view.MaterialSlot)[material_index];
     if (opaque_layer && ((material.AlphaMode != MaterialAlphaMode::Opaque && !(motion_layer && material.AlphaMode == MaterialAlphaMode::Mask)) || (!material.Unlit && material.Transmission.Factor > 0.0f))) discard_fragment();
     const bool cull_backfaces = CullBackfaces(view, VisibilityDoubleSided(view, material));
