@@ -2,13 +2,43 @@
 
 Real-time mesh viewer and editor supporting conversion of meshes into interactive rigid body audio models.
 
-[Manual](https://karlhiner.com/MeshEditor/manual/), [Renders](https://karlhiner.com/MeshEditor/render)
+[Manual](https://karlhiner.com/MeshEditor/manual/), [Renders](https://karlhiner.com/MeshEditor/render), [Build and run](#build-and-run)
 
 ![](screenshots/DefaultScene.webp)
 ![](screenshots/Modeling.webp)
 ![](screenshots/FlightHelmet.webp)
 ![](screenshots/IronSkillet.webp)
 ![](screenshots/PitcherCeramic.webp)
+
+## Physical audio modeling
+
+MeshEditor generates a physical audio model from a mesh using linear modal analysis and synthesis.
+It began as a Georgia Tech PHYS-6260 Computational Physics project, documented in the [final report](paper/PAMofPassiveRigidBodies.pdf) and the poster below.
+
+![](paper/ProjectPoster36X48.png)
+
+The report and poster describe an earlier synthesis path that generated [Faust](https://github.com/grame-cncm/faust) code, last used in commit [31a817dd](https://github.com/khiner/MeshEditor/commit/31a817ddf1fd28d1b7aa1724e3e166b9c0eb58e4).
+The current modal resonator bank plays many objects at once and responds to physics collisions.
+
+### Impact audio experiments
+
+These examples compare synthesized modal impacts with recorded impacts from [RealImpact](https://samuelpclarke.com/realimpact/), using its scanned meshes.
+Each synthesized impact injects a short wideband pulse at the selected vertex.
+The [blog post](https://karlhiner.com/mesh_audio_editor) has embedded audio players.
+
+_The cylinders mark the recorded microphone positions.
+Every recording here uses one microphone centered near the impacted object.
+The modal samples are estimated surface vibrations, as a contact microphone would record them, with no acoustic radiation model._
+
+| Object Name | Mesh | Real Impact Audio | Modal Impact Audio |
+|-|-|-|-|
+| Ceramic Koi Bowl | ![Mesh](paper/images/impacts/CeramicKoiBowlMesh.png) | [Impact](audio_samples/CeramicKoiBowlImpact.wav) | [Modal](audio_samples/CeramicKoiBowlModal.wav) |
+| Ceramic Pitcher | ![Mesh](paper/images/impacts/CeramicPitcherMesh.png) | [Impact](audio_samples/PitcherCeramicImpact.wav) | [Modal](audio_samples/PitcherCeramicModal.wav) |
+| Glass Cup | ![Mesh](paper/images/impacts/GlassCupMesh.png) | [Impact](audio_samples/CupImpact.wav) | [Modal](audio_samples/CupModal.wav) |
+| Iron Mortar | ![Mesh](paper/images/impacts/IronMortarMesh.png) | [Impact](audio_samples/IronMortarImpact.wav) | [Modal](audio_samples/IronMortarModal.wav) |
+| Iron Skillet | ![Mesh](paper/images/impacts/IronSkilletMesh.png) | [Impact](audio_samples/IronSkilletImpact.wav) | [Modal](audio_samples/IronSkilletModal.wav) |
+| Plastic Scoop | ![Mesh](paper/images/impacts/PlasticScoopMesh.png) | [Impact](audio_samples/PlasticScoopImpact.wav) | [Modal](audio_samples/PlasticScoopModal.wav) |
+| Small Swan Ceramic | ![Mesh](paper/images/impacts/SwanSmallCeramicMesh.png) | [Impact](audio_samples/SmallSwanCeramicImpact.wav) | [Modal](audio_samples/SmallSwanCeramicModal.wav) |
 
 ## Rendering and architecture
 
@@ -71,36 +101,6 @@ The notes below cover notable implementation details.
 
 The [comparison with Blender EEVEE](docs/RayTracing.md) has frame timings during motion, glass refinement after the camera stops, and matching images.
 
-## Physical audio modeling
-
-MeshEditor generates a physical audio model from a mesh using linear modal analysis and synthesis.
-It began as a Georgia Tech PHYS-6260 Computational Physics project, documented in the [final report](paper/PAMofPassiveRigidBodies.pdf) and the poster below.
-
-![](paper/ProjectPoster36X48.png)
-
-The report and poster describe an earlier synthesis path that generated [Faust](https://github.com/grame-cncm/faust) code, last used in commit [31a817dd](https://github.com/khiner/MeshEditor/commit/31a817ddf1fd28d1b7aa1724e3e166b9c0eb58e4).
-The current modal resonator bank plays many objects at once and responds to physics collisions.
-
-### Impact audio experiments
-
-These examples compare synthesized modal impacts with recorded impacts from [RealImpact](https://samuelpclarke.com/realimpact/), using its scanned meshes.
-Each synthesized impact injects a short wideband pulse at the selected vertex.
-The [blog post](https://karlhiner.com/mesh_audio_editor) has embedded audio players.
-
-_The cylinders mark the recorded microphone positions.
-Every recording here uses one microphone centered near the impacted object.
-The modal samples are estimated surface vibrations, as a contact microphone would record them, with no acoustic radiation model._
-
-| Object Name | Mesh | Real Impact Audio | Modal Impact Audio |
-|-|-|-|-|
-| Ceramic Koi Bowl | ![Mesh](paper/images/impacts/CeramicKoiBowlMesh.png) | [Impact](audio_samples/CeramicKoiBowlImpact.wav) | [Modal](audio_samples/CeramicKoiBowlModal.wav) |
-| Ceramic Pitcher | ![Mesh](paper/images/impacts/CeramicPitcherMesh.png) | [Impact](audio_samples/PitcherCeramicImpact.wav) | [Modal](audio_samples/PitcherCeramicModal.wav) |
-| Glass Cup | ![Mesh](paper/images/impacts/GlassCupMesh.png) | [Impact](audio_samples/CupImpact.wav) | [Modal](audio_samples/CupModal.wav) |
-| Iron Mortar | ![Mesh](paper/images/impacts/IronMortarMesh.png) | [Impact](audio_samples/IronMortarImpact.wav) | [Modal](audio_samples/IronMortarModal.wav) |
-| Iron Skillet | ![Mesh](paper/images/impacts/IronSkilletMesh.png) | [Impact](audio_samples/IronSkilletImpact.wav) | [Modal](audio_samples/IronSkilletModal.wav) |
-| Plastic Scoop | ![Mesh](paper/images/impacts/PlasticScoopMesh.png) | [Impact](audio_samples/PlasticScoopImpact.wav) | [Modal](audio_samples/PlasticScoopModal.wav) |
-| Small Swan Ceramic | ![Mesh](paper/images/impacts/SwanSmallCeramicMesh.png) | [Impact](audio_samples/SmallSwanCeramicImpact.wav) | [Modal](audio_samples/SmallSwanCeramicModal.wav) |
-
 ## glTF
 
 MeshEditor views, edits, and exports glTF 2.0.
@@ -114,56 +114,35 @@ A change to the feature mask rebuilds the affected pipeline states from cached M
 
 ### Supported extensions
 
-| Extension | Status | Notes |
-| - | - | - |
-| `KHR_mesh_quantization` | ✅ | Handled by the fastgltf parser |
-| `EXT_mesh_gpu_instancing` | ✅ | Imported as instances |
-| `KHR_lights_punctual` | ✅ | Imported as lights |
-| `KHR_texture_transform` | ✅ | |
-| `KHR_texture_basisu` | ✅ | Transcodes KTX2 via [basis_universal](https://github.com/BinomialLLC/basis_universal) to BC7, ETC2, or RGBA32, chosen by device support |
-| `EXT_texture_webp` | ✅ | Decodes via [libwebp](https://github.com/webmproject/libwebp). Export re-encodes edited textures as lossless WebP |
-| `KHR_materials_emissive_strength` | ✅ | |
-| `KHR_materials_unlit` | ✅ | |
-| `KHR_materials_specular` | ✅ | |
-| `KHR_materials_sheen` | ✅ | |
-| `KHR_materials_ior` | ✅ | |
-| `KHR_materials_dispersion` | ✅ | |
-| `KHR_materials_transmission` | ✅ | With **Real transmission** on in the viewport shading options, samples a pre-rendered scene texture. With it off, samples the IBL |
-| `KHR_materials_diffuse_transmission` | ✅ | |
-| `KHR_materials_volume` | ✅ | |
-| `KHR_materials_clearcoat` | ✅ | |
-| `KHR_materials_anisotropy` | ✅ | |
-| `KHR_materials_iridescence` | ✅ | |
-| `KHR_materials_variants` | ✅ | |
-| `KHR_physics_rigid_bodies` | ✅ | Not yet ratified |
-| `KHR_implicit_shapes` | ✅ | Not yet ratified |
-| `KHR_node_visibility` | ✅ | Loads and roundtrips conformantly, with the export limitation below |
-| `KHR_animation_pointer` | ✅ | Every mutable Object Model property of the supported extensions |
-| `EXT_lights_image_based` | ✅ | Imported as the scene IBL |
-| `EXT_meshopt_compression` | ✅ | Decodes compressed bufferViews via [meshoptimizer](https://github.com/zeux/meshoptimizer). Export writes uncompressed geometry |
+| Extension | Notes |
+| - | - |
+| `KHR_mesh_quantization` | Handled by the fastgltf parser |
+| `EXT_mesh_gpu_instancing` | Imported as instances |
+| `KHR_lights_punctual` | Imported as lights |
+| `KHR_texture_transform` | |
+| `KHR_texture_basisu` | Transcodes KTX2 via [basis_universal](https://github.com/BinomialLLC/basis_universal) to BC7, ETC2, or RGBA32, chosen by device support |
+| `EXT_texture_webp` | Decodes via [libwebp](https://github.com/webmproject/libwebp). Export re-encodes edited textures as lossless WebP |
+| `KHR_materials_emissive_strength` | |
+| `KHR_materials_unlit` | |
+| `KHR_materials_specular` | |
+| `KHR_materials_sheen` | |
+| `KHR_materials_ior` | |
+| `KHR_materials_dispersion` | |
+| `KHR_materials_transmission` | With **Real transmission** on in the viewport shading options, samples a pre-rendered scene texture. With it off, samples the IBL |
+| `KHR_materials_diffuse_transmission` | |
+| `KHR_materials_volume` | |
+| `KHR_materials_clearcoat` | |
+| `KHR_materials_anisotropy` | |
+| `KHR_materials_iridescence` | |
+| `KHR_materials_variants` | |
+| `KHR_physics_rigid_bodies` | Not yet ratified |
+| `KHR_implicit_shapes` | Not yet ratified |
+| `KHR_node_visibility` | Loads and roundtrips conformantly, with the export limitation below |
+| `KHR_animation_pointer` | Every mutable Object Model property of the supported extensions |
+| `EXT_lights_image_based` | Imported as the scene IBL |
+| `EXT_meshopt_compression` | Decodes compressed bufferViews via [meshoptimizer](https://github.com/zeux/meshoptimizer). Export writes uncompressed geometry |
 
 glTF cannot represent a hidden parent with visible descendants, so export drops that state.
-
-## Build & run
-
-Requires an Apple Silicon Mac with macOS 27 or later and the Xcode command-line tools.
-
-```sh
-$ brew install cmake ninja llvm
-$ git clone --recurse-submodules git@github.com:khiner/MeshEditor.git
-$ cd MeshEditor
-$ script/Clean # optionally clean first
-$ script/Build [--release]
-$ cd build && ./MeshEditor [file|--empty] [options]
-```
-
-`script/Build` makes a Debug build, which still compiles MeshEditor's sources at `-O2`, except `PhysicsSystem.cpp` and `RbpShape.cpp` at `-O1` to avoid an LLVM miscompile.
-
-The manual covers the rest:
-
-* [Getting started](https://karlhiner.com/MeshEditor/manual/getting-started/): installation and a first edit
-* [Command-line options](https://karlhiner.com/MeshEditor/manual/advanced/cli/): the `file` argument and every option
-* [Builds and validation](https://karlhiner.com/MeshEditor/manual/advanced/validation/): build options, tests, and replay validation
 
 ## USD
 
@@ -188,6 +167,26 @@ In the scene node editor, open an object's **Material variants** section to crea
 
 A save writes one layer holding the whole document, including prims MeshEditor does not use, with MeshEditor-only data in `mesheditor:` attributes.
 MeshEditor does not yet load displacement, volumes, cubic and NURBS curves, time-sampled points or surfaces built from BSDF nodes, and renders OpenPBR volume scattering as diffuse transmission.
+
+## Build and run
+
+Requires an Apple Silicon Mac with macOS 27 or later and the Xcode command-line tools.
+
+```sh
+brew install cmake ninja llvm
+git clone --recurse-submodules git@github.com:khiner/MeshEditor.git
+cd MeshEditor
+script/Build                # Add --release for a Release build
+(cd build && ./MeshEditor)  # Pass a file to open it, or --empty to start with an empty scene
+```
+
+`script/Build` makes a Debug build, which still compiles MeshEditor's sources at `-O2`, except `PhysicsSystem.cpp` and `RbpShape.cpp` at `-O1` to avoid an LLVM miscompile.
+
+The manual covers the rest:
+
+* [Getting started](https://karlhiner.com/MeshEditor/manual/getting-started/): installation and a first edit
+* [Command-line options](https://karlhiner.com/MeshEditor/manual/advanced/cli/): the `file` argument and every option
+* [Builds and validation](https://karlhiner.com/MeshEditor/manual/advanced/validation/): build options, tests, and replay validation
 
 ## Stack
 
@@ -216,29 +215,29 @@ MeshEditor does not yet load displacement, volumes, cubic and NURBS curves, time
 They populate **File → glTF Samples** and **File → glTF_Physics Samples**, which are empty until the submodules are initialized:
 
 ```sh
-$ git submodule update --init external/glTF-Sample-Assets external/glTF_Physics
+git submodule update --init external/glTF-Sample-Assets external/glTF_Physics
 ```
 
 The USD tests and corpus scenes read [usd-wg/assets](https://github.com/usd-wg/assets) and the [USD Museum](https://github.com/beersandrew/usd-museum) from `external/usd-assets` and `external/usd-museum`.
 They also populate **File → USD Samples** and **File → USD Museum Samples**:
 
 ```sh
-$ git submodule update --init external/usd-assets external/usd-museum
+git submodule update --init external/usd-assets external/usd-museum
 ```
 
 The [external/RealImpact](https://samuelpclarke.com/realimpact/) submodule has each object's scanned mesh, texture, and measurement metadata:
 
 ```sh
-$ git submodule update --init external/RealImpact
+git submodule update --init external/RealImpact
 ```
 
 See [RealImpact import](https://karlhiner.com/MeshEditor/manual/physical-audio/recordings/#realimpact-import) in the manual for loading an object.
 The recordings are 2.8 GB per object and are not stored in Git.
-Download them with:
+The download script requires `wget` (`brew install wget`).
 
 ```sh
-$ external/RealImpact/dataset/download.sh # every object, 128 GB
-$ external/RealImpact/dataset/download.sh 9_BowlCeramic 22_Cup # just these two
+external/RealImpact/dataset/download.sh 9_BowlCeramic 22_Cup
+# external/RealImpact/dataset/download.sh  # All objects, 128 GB
 ```
 
 An object without recordings still loads its mesh, microphone positions, and impact vertices, but has no sample-based audio model.
@@ -248,33 +247,10 @@ An object without recordings still loads its mesh, microphone positions, and imp
 [Builds and validation](https://karlhiner.com/MeshEditor/manual/advanced/validation/) in the manual covers the build options and a basic test run.
 `cmake --build build --target tests/all` builds every test target:
 
-| Target | Covers |
-|-|-|
-| `MeshEditorTests` | Saving every glTF sample and USD fixture stage in each format and loading it back gives the same document, every action alternative through the action log, edit selection primaries |
-| `MeshEditorProjectTest` | Every history scenario replays, restores cold and reopens to the same document and image: geometry graphs, viewport gestures, each mesh operator against its kernel and Blender references, subgraph instances and glTF samples |
-| `MeshEditorGeometryTest` | The headless mesh kernels over every topology operator: mask and list selections agree, unselected geometry and named attributes survive, booleans yield the expected solids, plus element arenas, Metal buffers and cluster LOD builds |
-| `MeshEditorStoreTest` | Sparse native tables, entity generations, mutation capture and dirty sets against a model, version and history models, persistence failures, `.project` archives |
-| `MeshEditorAudioTest` | Hertz and punch contact laws over a grid, inertia decomposition, modal superposition, thread and rate independence, wav round trips, FastFEM surface solves |
-| `MeshEditorPhysicsTest` | Rigid body mass properties against analytic tensors over random colliders, shape scaling, failure and replacement |
-| `MeshEditorUsdTest` | Every corpus stage, read through the stage layer and into a scene, equals its OpenUSD dump, package members included |
-| `MeshEditorMaterialXTest` | MaterialX node declarations against the reference library, and every native node implementation compiled as Metal and evaluated on its domains |
-| `MeshEditorMslCompileTest` | Every shader compiles, or only the shader files given as arguments |
-| `MeshEditorTransparencyTest` | The tile compositor against depth-sorted source-over |
-| `MeshEditorPipelineCacheTest` | Writing and reading a Metal pipeline archive, run through `script/ValidatePipelineCache` |
-| `MeshEditorProjectBench` | Time and bytes the history costs per edit |
-| `MeshEditorEditBench` | End-to-end time of a mesh edit |
-
-The first seven take a test name pattern as an argument, and `MeshEditorProjectTest` also takes `--no-render`.
-
-Run both ray-tracing viewport tests with `build/tests/MeshEditorProjectTest 'ray tracing*'`.
-They render the studio, vase, area-lit glass, and animated skin headlessly.
-An image mismatch writes the current frame and an amplified difference to `build/ray-tracing-failures/`.
-The fixed-input test checks the linear HDR frames before tone mapping.
-
-A `SURFACE_AUDIO=1` build adds the surface-contact audio model (`src/audio/surface/`) with its tests, benchmarks, and scores under `tests/surface/`.
-See [src/audio/SurfaceContact.h](src/audio/SurfaceContact.h) for its entry points from the core modal code.
-
-FastFEM has its own analytical, tetrahedralization, real-mesh, and performance corpora, documented in [`lib/FastFEM/README.md`](lib/FastFEM/README.md).
+- `MeshEditorTests`, `MeshEditorProjectTest`, `MeshEditorGeometryTest`, `MeshEditorStoreTest`
+- `MeshEditorAudioTest`, `MeshEditorPhysicsTest`, `MeshEditorUsdTest`, `MeshEditorMaterialXTest`
+- `MeshEditorMslCompileTest`, `MeshEditorTransparencyTest`, `MeshEditorPipelineCacheTest`
+- `MeshEditorProjectBench`, `MeshEditorEditBench`
 
 ### Render corpus
 
@@ -283,8 +259,8 @@ Binary artifacts are stored in [git-lfs](https://git-lfs.com).
 Fetch them after cloning:
 
 ```sh
-$ git lfs install
-$ git lfs pull
+git lfs install
+git lfs pull
 ```
 
 Regenerate the corpus with `script/Render`.
@@ -299,14 +275,3 @@ See [Render and audio comparisons](https://karlhiner.com/MeshEditor/manual/advan
 
 See [Performance benchmarks](https://karlhiner.com/MeshEditor/manual/advanced/benchmarks/) in the manual.
 The large generated datasets under `res/benchmarks/` are ignored by Git, and the small `Overlays/` scene is committed for the render corpus.
-
-### Update submodules
-
-Submodules are in `lib` (libraries) and `external`.
-Update a library submodule to its branch tip:
-
-```sh
-$ git submodule update --remote {path}/{submodule}
-$ git add .
-$ git commit -m "Update {submodule} ..."
-```
