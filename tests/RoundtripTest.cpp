@@ -39,6 +39,7 @@
 #include "scene/SceneGraph.h"
 #include "snapshot/SnapshotRegistration.h"
 #include "snapshot/Workspace.h"
+#include "usd/Geom.h"
 #include "usd/Stage.h"
 
 #include "numeric/FastGltf.h"
@@ -1171,6 +1172,28 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(const state:
     return differences;
 }
 
+// Each element set's path, family, element type and sorted elements, an edge being its two ends in order.
+std::set<std::tuple<std::string, std::string, std::string, std::vector<int32_t>>> ElementSets(const usd::Stage &stage) {
+    std::set<std::tuple<std::string, std::string, std::string, std::vector<int32_t>>> sets;
+    for (const auto prim : usd::Descendants(usd::Root(stage))) {
+        if (usd::TypeName(prim) != "GeomSubset" || !usd::IsElementSet(prim)) continue;
+        const auto element = usd::TokenOf(prim, "elementType", "face");
+        std::vector<int32_t> elements;
+        if (const auto indices = usd::GetArray<int32_t>(prim, "indices")) elements.assign(indices->Elements.begin(), indices->Elements.end());
+        if (element == "edge") {
+            std::vector<std::pair<int32_t, int32_t>> ends;
+            for (size_t k = 0; k + 1u < elements.size(); k += 2u) ends.push_back(std::minmax(elements[k], elements[k + 1u]));
+            std::ranges::sort(ends);
+            elements.clear();
+            for (const auto &[a, b] : ends) elements.append_range(std::array{a, b});
+        } else {
+            std::ranges::sort(elements);
+        }
+        sets.emplace(usd::Path(prim), usd::TokenOf(prim, "familyName"), element, std::move(elements));
+    }
+    return sets;
+}
+
 // Expects the file's document, saved in the format into `dir` and loaded again, to be the same document.
 // A stage in other units or axes than meters, kilograms and Y up, or a document whose save reports what it holds only approximately, compares from its first save's load.
 void ExpectSameDocument(const fs::path &file, std::string_view format, const fs::path &dir) {
@@ -1204,6 +1227,12 @@ void ExpectSameDocument(const fs::path &file, std::string_view format, const fs:
     const auto differences = DocumentDifferences(source->R, loaded->R);
     for (const auto &[component, found] : differences) std::println(stderr, "  {} {}: {}: {}", file.string(), format, component, found.front());
     expect(differences.empty()) << file.string() << format;
+    if (stage.has_value() && !format.ends_with("gltf")) {
+        const auto exported = usd::Open(out, false);
+        expect(fatal(exported.has_value()));
+        const bool same_sets = ElementSets(*exported) == ElementSets(*stage);
+        expect(same_sets) << file.string() << format << "element sets";
+    }
     if (file.filename() == "materials.usda") {
         const auto exported = usd::Open(out, false);
         expect(fatal(exported.has_value()));

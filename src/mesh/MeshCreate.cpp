@@ -172,6 +172,12 @@ void CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const Cust
                 else uniform = std::ranges::equal(value, stored);
                 seen[v] = 1u;
             }
+            // A vertex that only wire edges reach takes the value of its first wire corner.
+            for (uint32_t k = face_corners; uniform && k < corners.Count && size_t(k + 1u) * n <= custom.Words.size(); ++k) {
+                const auto v = corner_vertices[k];
+                if (std::exchange(seen[v], uint8_t{1u})) continue;
+                std::ranges::copy(std::span{custom.Words}.subspan(size_t(k) * n, n), element_words.begin() + size_t(v) * n);
+            }
         }
         // An edge takes the value of the last face corner it runs to, and a wire edge the value past the face corners' at its order.
         if (custom.Domain == SourceDomain::Edge) {

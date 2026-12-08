@@ -99,6 +99,8 @@ inline constexpr double CameraFocalLength{50}, CameraHorizontalAperture{20.955},
 std::string TokenOf(Prim, std::string_view attribute, std::string_view fallback = {});
 // The token value of an attribute that a layer authors.
 std::optional<std::string> AuthoredToken(Prim, std::string_view attribute);
+// Whether the GeomSubset is a face, point or edge set of a family other than materialBind, which a mesh holds as a Bool attribute of the subset's name.
+bool IsElementSet(Prim subset);
 
 // A property of a prim, by its full name such as `inputs:file`.
 struct Property {

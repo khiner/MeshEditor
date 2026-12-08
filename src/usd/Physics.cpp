@@ -132,13 +132,13 @@ struct Reader {
 
     void ReadBody(Prim prim, uint32_t node) {
         if (!ValueOf<bool>(prim, "physics:rigidBodyEnabled", true)) return Problem("Disabled rigid bodies import as static colliders");
-        if (ValueOf<bool>(prim, "physics:startsAsleep", false)) Problem("Rigid bodies that start asleep import awake");
         constexpr PhysicsMotion Default{};
         PhysicsBody body{
             .Node = node,
             .Motion = {
                 .IsKinematic = ValueOf<bool>(prim, "physics:kinematicEnabled", false),
                 .GravityFactor = ValueOf<float>(prim, "mesheditor:gravityFactor", Default.GravityFactor),
+                .StartsAsleep = ValueOf<bool>(prim, "physics:startsAsleep", false),
                 .LinearDamping = ValueOf<float>(prim, "mesheditor:linearDamping", Default.LinearDamping),
                 .AngularDamping = ValueOf<float>(prim, "mesheditor:angularDamping", Default.AngularDamping),
             },

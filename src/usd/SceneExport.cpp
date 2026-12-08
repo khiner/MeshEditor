@@ -577,7 +577,13 @@ struct Writer {
         const auto *links = R.try_get<const LightLinks>(e);
         if (!links) return;
         WriteLink(prim, "lightLink", links->Light);
-        WriteLink(prim, "shadowLink", links->Shadow);
+        // A shadow link that excludes every object is written as shadows off.
+        if (links->Shadow == LinkCollection{.IncludeRoot = false}) {
+            Apply(prim, "ShadowAPI");
+            Put(prim, "inputs:shadow:enable", "bool", false);
+        } else {
+            WriteLink(prim, "shadowLink", links->Shadow);
+        }
     }
     void WriteLight(PrimSpec prim, state::Entity e) {
         const auto light = At(e, R.get<const SceneLight>(e));
@@ -1425,6 +1431,7 @@ struct Writer {
         uint32_t Placements{};
         std::string Source;
         std::vector<state::Entity> Materials;
+        std::set<std::string, std::less<>> ElementSets; // The names of the kept GeomSubsets of the objects that draw it, whose Bool attributes are written as those subsets
     };
     std::map<state::Entity, GeometryPlan> Geometries;
 
@@ -1437,6 +1444,11 @@ struct Writer {
         }
         for (const auto &job : Jobs) {
             if (job.Kind == Kind::Mesh || job.Kind == Kind::Shape) ++Geometries[R.get<const ObjectGeometry>(job.Entity).Entity].Placements;
+        }
+        for (const auto [_, kept, geometry] : R.view<const KeptPrims, const ObjectGeometry>().each()) {
+            for (const auto &[path, prim] : kept.Prims) {
+                if (prim.Type == "GeomSubset") Geometries[geometry.Entity].ElementSets.insert(path.substr(path.rfind('/') + 1u));
+            }
         }
         std::string parent;
         for (auto &[_, geometry] : Geometries) {
@@ -2254,6 +2266,7 @@ struct Writer {
         const auto prim = *PrimAt(S, found->second);
         Apply(prim, "PhysicsRigidBodyAPI");
         if (motion.IsKinematic) Put(prim, "physics:kinematicEnabled", "bool", true);
+        if (motion.StartsAsleep) Put(prim, "physics:startsAsleep", "bool", true, true);
         if (motion.Mass || motion.CenterOfMass || motion.InertiaDiagonal) {
             Apply(prim, "PhysicsMassAPI");
             // A zero mass or inertia element is infinite, where UsdPhysics computes a zero one, so MeshEditor's attributes hold it with the inertia's axes.
@@ -3200,14 +3213,42 @@ struct Writer {
                 }
             });
         }
-        // Named attributes as primvars of their domain's interpolation, except a cage's crease and hole attributes, which its subdivision attributes hold.
+        // Named attributes as primvars of their domain's interpolation, except a cage's crease and hole attributes, which its subdivision attributes hold, and element sets, which GeomSubsets hold.
         // USD has no edge interpolation, so an edge attribute is a face-varying primvar holding at each corner the value of the edge to it from the previous corner, which MeshEditor's attribute lists.
         // MeshEditor's attribute beside the loose edges holds an edge attribute's value at each loose edge.
         std::vector<Token> edge_primvars;
+        const auto plan = Geometries.find(mesh_entity);
+        const auto *element_sets = plan != Geometries.end() ? &plan->second.ElementSets : nullptr;
         meshes.ForEachNamedAttribute(store_id, [&](uint32_t attribute, const NamedAttribute &entry) {
             const auto name = entry.NameView();
             if (name.starts_with('.') || (cage && IsSubdivisionAttribute(entry))) return;
             if (entry.Domain == AttributeDomain::Edge && face_count == 0) return Problem("Edge attributes of meshes without faces are left out");
+            if (entry.Type == AttributeType::Bool && entry.Domain != AttributeDomain::Corner && element_sets && element_sets->contains(name)) {
+                const auto values = meshes.AttributeView<bool>(attribute);
+                std::vector<int32_t> indices;
+                if (entry.Domain == AttributeDomain::Vertex) {
+                    for (uint32_t i = 0; i < point_vertices.size(); ++i) {
+                        if (values[point_vertices[i]]) indices.push_back(int32_t(i));
+                    }
+                } else if (entry.Domain == AttributeDomain::Face) {
+                    int32_t i = 0;
+                    for (const auto f : mesh.faces()) {
+                        if (values[*f]) indices.push_back(i);
+                        ++i;
+                    }
+                } else {
+                    for (const auto e : mesh.edges()) {
+                        if (!values[*e]) continue;
+                        const auto [a, b] = EdgeEnds(mesh, corners, *e);
+                        indices.append_range(std::array{int32_t(a), int32_t(b)});
+                    }
+                }
+                const auto subset = OverChild(prim, name);
+                PutToken(subset, "elementType", entry.Domain == AttributeDomain::Vertex ? "point" : entry.Domain == AttributeDomain::Face ? "face" :
+                                                                                                                                            "edge");
+                PutArray(subset, "indices", "int[]", std::span<const int32_t>{indices});
+                return;
+            }
             if (entry.Domain == AttributeDomain::Edge) edge_primvars.push_back({std::string{name}});
             const auto interpolation = entry.Domain == AttributeDomain::Vertex ? "vertex" : entry.Domain == AttributeDomain::Face ? "uniform" :
                                                                                                                                     "faceVarying";

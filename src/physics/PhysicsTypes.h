@@ -196,6 +196,7 @@ struct PhysicsMotion {
     std::optional<vec3> InertiaDiagonal{};
     quat InertiaOrientation{1, 0, 0, 0};
     float GravityFactor{1.};
+    bool StartsAsleep{false};
     // Engine-specific (not in KHR_physics_rigid_bodies).
     // Defaults match Blender.
     float LinearDamping{0.04f}, AngularDamping{0.1f};
@@ -208,6 +209,7 @@ template<> inline constexpr field::SpecTable<PhysicsMotion> Specs<PhysicsMotion>
     {&PhysicsMotion::InertiaDiagonal, {.Min = 0.001, .Max = 1e6, .Initial = 1, .Speed = 0.01f, .Widget = FieldWidget::Drag, .Help = "Principal moments of inertia. Absent computes them from the collider shape and mass."}},
     {&PhysicsMotion::InertiaOrientation, {.Help = "Rotation of the principal inertia axes from the body axes"}},
     {&PhysicsMotion::GravityFactor, {.Min = -10, .Max = 10, .Speed = 0.01f, .Widget = FieldWidget::Drag, .Help = "Multiplier on gravity for this body"}},
+    {&PhysicsMotion::StartsAsleep, {.Help = "Start the simulation at rest until a contact, joint or velocity change wakes the body"}},
     {&PhysicsMotion::LinearDamping, {.Min = 0, .Max = 1, .Speed = 0.01f, .Widget = FieldWidget::Drag, .Help = "Fraction of linear velocity removed per second"}},
     {&PhysicsMotion::AngularDamping, {.Min = 0, .Max = 1, .Speed = 0.01f, .Widget = FieldWidget::Drag, .Help = "Fraction of angular velocity removed per second"}},
 };

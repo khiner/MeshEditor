@@ -276,6 +276,11 @@ std::string TokenOf(Prim prim, std::string_view attribute, std::string_view fall
     return value ? value->Text : std::string{fallback};
 }
 
+bool IsElementSet(Prim subset) {
+    const auto element = TokenOf(subset, "elementType", "face");
+    return TokenOf(subset, "familyName") != "materialBind" && (element == "face" || element == "point" || element == "edge");
+}
+
 std::string ComputedPurpose(std::span<const Prim> chain) {
     for (const auto prim : chain | std::views::reverse) {
         if (auto purpose = AuthoredToken(prim, "purpose")) return std::move(*purpose);

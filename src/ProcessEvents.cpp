@@ -133,7 +133,9 @@ LinkCells LinkCellsOf(const state::Registry &r, state::Entity scene, std::span<c
     for (uint32_t i = 0; i < lights.size(); ++i) {
         if (const auto *of = r.try_get<const LightLinks>(lights[i])) {
             if (of->Light != LinkCollection{}) links.push_back({&of->Light, i, false});
-            if (of->Shadow != LinkCollection{}) links.push_back({&of->Shadow, i, true});
+            // A light whose shadow link excludes every object traces no shadow rays.
+            if (!of->Shadow.IncludeRoot && std::ranges::none_of(of->Shadow.Rules, [](const auto &rule) { return rule.second; })) records[i].ShadowCells = ~0u;
+            else if (of->Shadow != LinkCollection{}) links.push_back({&of->Shadow, i, true});
         }
     }
     if (const auto *of = r.try_get<const LightLinks>(scene); of && of->Shadow != LinkCollection{}) links.push_back({&of->Shadow, uint32_t(lights.size()), true});

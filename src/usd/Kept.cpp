@@ -22,7 +22,7 @@ constexpr std::array<std::string_view, 3> AxialNames{"radius", "height", "axis"}
 constexpr std::array<std::string_view, 4> TwoRadiiNames{"radiusTop", "radiusBottom", "height", "axis"};
 constexpr std::array<std::string_view, 3> PlaneNames{"width", "length", "axis"};
 constexpr std::array<std::string_view, 5> CameraNames{"projection", "focalLength", "horizontalAperture", "verticalAperture", "clippingRange"};
-constexpr std::array<std::string_view, 6> LightNames{"inputs:intensity", "inputs:exposure", "inputs:color", "inputs:enableColorTemperature", "inputs:colorTemperature", "inputs:normalize"};
+constexpr std::array<std::string_view, 7> LightNames{"inputs:intensity", "inputs:exposure", "inputs:color", "inputs:enableColorTemperature", "inputs:colorTemperature", "inputs:normalize", "inputs:shadow:enable"};
 constexpr std::array<std::string_view, 1> DistantNames{"inputs:angle"};
 constexpr std::array<std::string_view, 4> SphereLightNames{"inputs:radius", "treatAsPoint", "inputs:shaping:cone:angle", "inputs:shaping:cone:softness"};
 constexpr std::array<std::string_view, 2> RectNames{"inputs:width", "inputs:height"};
@@ -31,7 +31,8 @@ constexpr std::array<std::string_view, 2> CylinderLightNames{"inputs:length", "i
 constexpr std::array<std::string_view, 3> DomeNames{"inputs:texture:file", "inputs:texture:format", "poleAxis"};
 constexpr std::array<std::string_view, 9> InstancerNames{"extent", "prototypes", "protoIndices", "positions", "scales", "orientations", "orientationsf", "ids", "invisibleIds"};
 constexpr std::array<std::string_view, 3> SubsetNames{"indices", "elementType", "familyName"};
-constexpr std::array<std::string_view, 4> BodyNames{"physics:rigidBodyEnabled", "physics:kinematicEnabled", "physics:velocity", "physics:angularVelocity"};
+constexpr std::array<std::string_view, 2> ElementSetNames{"indices", "elementType"};
+constexpr std::array<std::string_view, 5> BodyNames{"physics:rigidBodyEnabled", "physics:kinematicEnabled", "physics:startsAsleep", "physics:velocity", "physics:angularVelocity"};
 constexpr std::array<std::string_view, 5> MassNames{"physics:mass", "physics:density", "physics:centerOfMass", "physics:diagonalInertia", "physics:principalAxes"};
 constexpr std::array<std::string_view, 1> CollisionNames{"physics:collisionEnabled"};
 constexpr std::array<std::string_view, 1> MeshCollisionNames{"physics:approximation"};
@@ -99,6 +100,7 @@ Mapping MappingOf(Prim prim) {
     const auto found = std::ranges::find(TypeNames, type, &std::pair<std::string_view, Names>::first);
     if (found != TypeNames.end()) add(found->second);
     else if (type == "GeomSubset" && TokenOf(prim, "familyName") == "materialBind") add(SubsetNames);
+    else if (type == "GeomSubset" && IsElementSet(prim)) add(ElementSetNames);
     else if (IsJoint(type)) add(JointNames);
     m.Dome = type == "DomeLight" || type == "DomeLight_1";
     m.Light = found != TypeNames.end() && type.ends_with("Light") && !m.Dome;

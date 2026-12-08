@@ -12,6 +12,7 @@
 #include <map>
 #include <numbers>
 #include <ranges>
+#include <set>
 #include <unordered_map>
 
 namespace usd {
@@ -115,6 +116,13 @@ struct MeshJob {
     std::optional<Array<int32_t>> LooseEdges; // MeshEditor's point pairs of the edges that bound no face
     std::vector<std::pair<std::string, FetchedValues>> LooseEdgeValues; // MeshEditor's values of each edge primvar at the loose edges
     std::vector<std::pair<uint32_t, Array<int32_t>>> SubsetFaces; // Slot of each subset's faces
+    // The element sets, each a Bool attribute of its subset's name in its element type's domain.
+    struct ElementSet {
+        std::string Name;
+        SourceDomain Domain;
+        Array<int32_t> Indices; // Faces or points, or point pairs for edges
+    };
+    std::vector<ElementSet> ElementSets;
     bool DisplayVertexColors{false}; // Non-constant displayColor or displayOpacity of an unbound gprim, or of one whose materials multiply by it, become Colors0
 };
 
@@ -369,19 +377,20 @@ struct Reader {
                 return same_attribute(AttributeOf(a, loose), AttributeOf(b, loose));
             })) return false;
         const auto subsets = [](Prim root) {
-            return Children(root) | std::views::filter([](Prim p) { return IsSchema(p, "GeomSubset") && IsActive(p) && TokenOf(p, "familyName") == "materialBind"; }) | std::ranges::to<std::vector>();
+            return Children(root) | std::views::filter([](Prim p) { return IsSchema(p, "GeomSubset") && IsActive(p); }) | std::ranges::to<std::vector>();
         };
         return std::ranges::equal(subsets(a), subsets(b), [&](Prim p, Prim q) {
             return PrimIdentifier(p) == PrimIdentifier(q) &&
-                same_attribute(AttributeOf(p, "indices"), AttributeOf(q, "indices")) && same_attribute(AttributeOf(p, "elementType"), AttributeOf(q, "elementType"));
+                same_attribute(AttributeOf(p, "indices"), AttributeOf(q, "indices")) && same_attribute(AttributeOf(p, "elementType"), AttributeOf(q, "elementType")) &&
+                same_attribute(AttributeOf(p, "familyName"), AttributeOf(q, "familyName"));
         });
     }
 
     void ReadSubsets(Prim prim, SceneNode &node, auto &&read) {
         for (const auto child : Children(prim)) {
             if (!IsSchema(child, "GeomSubset") || !IsActive(child)) continue;
-            // A subset's node is its gprim's.
-            if (auto kept = Keep(child, *NamesOf(std::span{&child, 1u}).front()); HoldsData(kept)) node.Kept.Prims.emplace(Path(child), std::move(kept));
+            // A subset's node is its gprim's, and an element set's kept prim identifies its attribute to write back as the subset.
+            if (auto kept = Keep(child, *NamesOf(std::span{&child, 1u}).front()); HoldsData(kept) || IsElementSet(child)) node.Kept.Prims.emplace(Path(child), std::move(kept));
             read(child);
         }
     }
@@ -497,6 +506,17 @@ struct Reader {
             }
             // Each materialBind subset's faces take a slot of their own, so the faces keep the stage's order and each subset its own binding.
             ReadSubsets(prim, node, [&](Prim child) {
+                if (IsElementSet(child)) {
+                    const auto element = TokenOf(child, "elementType", "face");
+                    const auto indices = AttributeOf(child, "indices");
+                    if (indices && !TimeSamples(*indices).empty()) Problem(std::format("Time-varying indices of the GeomSubset {} import at one time", Path(child)));
+                    if (auto values = GetArray<int32_t>(child, "indices", time)) {
+                        job.ElementSets.push_back({PrimIdentifier(child), element == "point" ? SourceDomain::Vertex : element == "edge" ? SourceDomain::Edge :
+                                                                                                                                          SourceDomain::Face,
+                                                   std::move(*values)});
+                    }
+                    return;
+                }
                 if (TokenOf(child, "elementType", "face") != "face" || TokenOf(child, "familyName") != "materialBind") return;
                 auto faces = GetArray<int32_t>(child, "indices", time);
                 if (!faces) return;
@@ -736,17 +756,32 @@ struct Reader {
         }
         return link;
     }
+    // Whether the light casts shadows, as its ShadowAPI's default value holds.
+    bool CastsShadows(std::string_view light_path) {
+        const auto prim = PrimAt(S, light_path);
+        if (!prim) return true;
+        const auto enable = AttributeOf(*prim, "inputs:shadow:enable");
+        if (enable && !TimeSamples(*enable).empty()) Problem(std::format("Time-varying shadow:enable on {} imports at its default value", light_path));
+        if (std::ranges::any_of(std::array{"inputs:shadow:color", "inputs:shadow:distance", "inputs:shadow:falloff", "inputs:shadow:falloffGamma"}, [&](const char *name) {
+                const auto attribute = AttributeOf(*prim, name);
+                return attribute && IsAuthored(*attribute);
+            })) Problem("Light shadow colors, distances and falloffs are left out");
+        return Read<bool>(*prim, "inputs:shadow:enable", true);
+    }
     void ReadLinks() {
         for (const auto &[path, node] : LightPrims) {
             auto &light = std::get<Light>(Out.Nodes[node].Content);
             light.LightLink = ReadLink(path, "lightLink");
             light.ShadowLink = ReadLink(path, "shadowLink");
-            if (Out.Nodes[node].Prototype == NoIndex || (light.LightLink == Link{} && light.ShadowLink == Link{})) continue;
-            Problem("Links of lights in instance prototypes are left out");
-            light.LightLink = light.ShadowLink = {};
+            if (Out.Nodes[node].Prototype != NoIndex && (light.LightLink != Link{} || light.ShadowLink != Link{})) {
+                Problem("Links of lights in instance prototypes are left out");
+                light.LightLink = light.ShadowLink = {};
+            }
+            // A light with shadows off excludes every object from its shadow link.
+            if (!CastsShadows(path)) light.ShadowLink = {.IncludeRoot = false};
         }
         if (!Out.DomeLight) return;
-        Out.DomeLight->ShadowLink = ReadLink(DomePath, "shadowLink");
+        Out.DomeLight->ShadowLink = CastsShadows(DomePath) ? ReadLink(DomePath, "shadowLink") : Link{.IncludeRoot = false};
         if (ReadLink(DomePath, "lightLink") != Link{}) Problem("Dome light light links are left out, so the dome lights every surface");
     }
 
@@ -1437,6 +1472,39 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
         };
         if (corners) listed(VertexCreaseName, AttributeType::Float, SourceDomain::Vertex, point_count, job.CornerIndices->Elements.first(std::min(job.CornerIndices->Elements.size(), job.CornerSharpness->Elements.size())), [&](size_t i) { return std::bit_cast<uint32_t>(job.CornerSharpness->Elements[i]); });
         if (holes) listed(HoleName, AttributeType::Bool, SourceDomain::Face, face_count, job.Holes->Elements, [](size_t) { return 1u; });
+    }
+
+    // An element set's attribute is true at each element it lists.
+    // An edge set's words are by face corner, each corner's word for the edge to it from the previous corner, then by loose edge.
+    for (const auto &set : job.ElementSets) {
+        const auto taken = [&](std::string_view name) { return std::ranges::any_of(mesh.Attrs.Custom, [&](const CustomAttribute &a) { return std::string_view{a.Name.data(), strnlen(a.Name.data(), a.Name.size())} == name; }) || std::ranges::contains(mesh.Texcoords, name, &Texcoords::Name); };
+        if (set.Name.size() >= sizeof(AttributeName) || taken(set.Name)) {
+            left_out.push_back(std::format("the GeomSubset {}, whose name is too long or names another attribute", set.Name));
+            continue;
+        }
+        CustomAttribute attribute{.Name = AttributeNameOf(set.Name), .Type = AttributeType::Bool, .Domain = set.Domain};
+        if (set.Domain == SourceDomain::Edge) {
+            std::set<std::pair<uint32_t, uint32_t>> edges;
+            const auto &ends = set.Indices.Elements;
+            for (size_t k = 0; k + 1u < ends.size(); k += 2u) {
+                if (ends[k] >= 0 && ends[k + 1u] >= 0) edges.insert(std::minmax(uint32_t(ends[k]), uint32_t(ends[k + 1u])));
+            }
+            const auto listed = [&](uint32_t a, uint32_t b) { return uint32_t(edges.contains(std::minmax(a, b))); };
+            attribute.Words.assign(corner_count, 0u);
+            const auto indices = job.Indices->Elements;
+            for (uint32_t f = 0; f < face_count; ++f) {
+                const auto n = face_starts[f + 1] - face_starts[f];
+                for (uint32_t k = 0; k < n; ++k) attribute.Words[face_starts[f] + k] = listed(uint32_t(indices[source_corner(f, (k + n - 1u) % n)]), uint32_t(indices[source_corner(f, k)]));
+            }
+            for (const auto &[a, b] : data.Edges) attribute.Words.push_back(listed(a, b));
+        } else {
+            const auto count = set.Domain == SourceDomain::Vertex ? point_count : face_count;
+            attribute.Words.assign(count, 0u);
+            for (const auto i : set.Indices.Elements) {
+                if (i >= 0 && uint32_t(i) < count) attribute.Words[i] = 1u;
+            }
+        }
+        mesh.Attrs.Custom.push_back(std::move(attribute));
     }
 
     if (!job.SubsetFaces.empty()) {

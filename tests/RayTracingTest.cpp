@@ -263,7 +263,10 @@ void TestRayTracing() {
                     for (size_t i = 0; i < soft.size(); i += 4) {
                         if (std::abs(int(soft[i]) - int(hard[i])) > 3) ++changed;
                     }
-                    boost::ut::expect(changed > 20u) << GetName(f.R, e) << "changed shadow pixels" << changed;
+                    // A light with shadows off has no shadows to soften.
+                    const auto *links = f.R.try_get<const LightLinks>(e);
+                    if (links && links->Shadow == LinkCollection{.IncludeRoot = false}) boost::ut::expect(changed == 0u) << GetName(f.R, e) << "changed shadow pixels" << changed;
+                    else boost::ut::expect(changed > 20u) << GetName(f.R, e) << "changed shadow pixels" << changed;
                     if (light.Type == LightType::Directional) f.Do(action::UpdateOf<&SceneLight::AngularDiameter>(e, light.AngularDiameter));
                     else f.Do(action::UpdateOf<&SceneLight::Radius>(e, light.Radius));
                 }

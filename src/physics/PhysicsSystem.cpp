@@ -631,6 +631,9 @@ void Restart(PhysicsState &s, state::Registry &r) {
         s.SensorFollowers.push_back({body, owner_body, rbp::ComposePose(Inverse(s.World->Poses[owner_body]), s.World->Poses[body])});
     }
     s.World->WeldStatic();
+    for (const auto &[entity, record] : s.Bodies) {
+        if (record.Input.Motion && record.Input.Motion->StartsAsleep) s.World->Quiet[record.Cooked.Body] = s.Settings.SleepSteps;
+    }
     s.Baked = s.CacheStartFrame;
     s.ContactFrames = {{r.Resources.get<PhysicsContactImpacts>(), r.Resources.get<PhysicsSustainedContacts>()}};
 }

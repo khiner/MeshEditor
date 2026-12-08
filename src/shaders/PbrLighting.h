@@ -223,6 +223,7 @@ __attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene
         noise = ctx.Secondary ? float2(RayRandom(rng), RayRandom(rng)) : fract(((!light.Area || !primary || MultipleShadowSamples || EnableTransmission || EnableAlphaBlend) ? rt.Lut.read(uint2(in.Position.xy) % 64u, 0u).xy : primary_noise) + rotation + RaySampleOffset(view.RayFrame + ctx.SampleOffset));
     }
     const uint shadow_mask = EnableLightLinks ? ~record.ShadowCells : ~0u;
+    if (shadow_mask == 0u) return true;
     if (sized) {
         RayMediumState media{};
         if (EnableTransmission && ctx.Media) media = *ctx.Media;

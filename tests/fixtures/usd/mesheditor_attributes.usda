@@ -106,6 +106,7 @@ def Xform "World"
         )
         uniform token subdivisionScheme = "none"
         uniform token subsetFamily:materialBind:familyType = "nonOverlapping"
+        uniform token subsetFamily:paint:familyType = "unrestricted"
         double3 xformOp:translate = (300, 100, 0)
         uniform token[] xformOpOrder = ["xformOp:translate"]
 
@@ -118,6 +119,29 @@ def Xform "World"
             int[] indices = [1]
             rel material:binding = </World/Materials/Cutout>
             bool mesheditor:doubleSided = 1
+        }
+
+        def GeomSubset "Painted"
+        {
+            uniform token familyName = "paint"
+            int[] indices = [0]
+        }
+
+        def GeomSubset "Pinned"
+        {
+            uniform token elementType = "point"
+            int[] indices = [0, 6, 7]
+        }
+
+        def GeomSubset "Seam" (
+            customData = {
+                string note = "kept"
+            }
+        )
+        {
+            uniform token elementType = "edge"
+            uniform token familyName = "seams"
+            int[] indices = [1, 4, 6, 7]
         }
     }
 
@@ -216,6 +240,7 @@ def Xform "World"
         float mesheditor:linearDamping = 0.1
         float mesheditor:mass = 0
         quatf mesheditor:principalAxes = (1, 0, 0, 0)
+        uniform bool physics:startsAsleep = 1
         double size = 100
         double3 xformOp:translate = (0, 200, 0)
         uniform token[] xformOpOrder = ["xformOp:translate"]
