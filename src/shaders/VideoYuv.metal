@@ -1,21 +1,24 @@
 #include "gpu/VideoYuvPushConstants.h"
 using namespace metal;
 
-// The plane value of an 8-bit RGB color with 15-bit fixed-point coefficients and an offset that includes the rounding.
-uchar Plane(int3 rgb, int3 coefficients, int offset) { return uchar((rgb.r * coefficients.r + rgb.g * coefficients.g + rgb.b * coefficients.b + offset) >> 15); }
-
-// Writes the capture region's Y, U and V planes in turn, one byte per texel, as FFmpeg's swscale converts BGRA to yuv444p.
-// The conversion is BT.601 limited range in swscale's 15-bit fixed point, so each byte equals swscale's.
+// Writes the capture region's 10-bit BT.709 limited-range 4:2:2 planes, each value in the high bits of 16.
+// Each thread writes two horizontally adjacent luma texels and the chroma of their mean.
 kernel void VideoYuvKernel(
     uint2 id [[thread_position_in_grid]],
     texture2d<float, access::read> source [[texture(0)]],
-    device uchar *planes [[buffer(0)]],
-    constant VideoYuvPushConstants &pc [[buffer(1)]]
+    texture2d<uint, access::write> luma [[texture(1)]],
+    texture2d<uint, access::write> chroma [[texture(2)]],
+    constant VideoYuvPushConstants &pc [[buffer(0)]]
 ) {
-    if (id.x >= pc.Width || id.y >= pc.Height) return;
-    const int3 rgb = int3(rint(source.read(id + uint2(pc.OriginX, pc.OriginY)).rgb * 255.0f));
-    const uint texel = id.y * pc.Width + id.x, plane = pc.Width * pc.Height;
-    planes[texel] = Plane(rgb, int3(8414, 16519, 3208), 540928);
-    planes[plane + texel] = Plane(rgb, int3(-4865, -9528, 14392), 4210944);
-    planes[2u * plane + texel] = Plane(rgb, int3(14392, -12061, -2332), 4210944);
+    if (id.x >= pc.Width / 2u || id.y >= pc.Height) return;
+    const float3 weights{0.2126f, 0.7152f, 0.0722f};
+    float2 difference = 0.0f;
+    for (uint i = 0u; i < 2u; ++i) {
+        const uint2 texel{2u * id.x + i, id.y};
+        const float3 rgb = rint(source.read(texel + uint2(pc.OriginX, pc.OriginY)).rgb * 255.0f) / 255.0f;
+        const float y = dot(rgb, weights);
+        luma.write(uint4(uint(rint(64.0f + 876.0f * y)) << 6u), texel);
+        difference += float2((rgb.b - y) / 1.8556f, (rgb.r - y) / 1.5748f);
+    }
+    chroma.write(uint4(uint2(rint(512.0f + 448.0f * difference)) << 6u, 0u, 0u), id);
 }

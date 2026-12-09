@@ -283,7 +283,7 @@ mesheditor_library(MeshEditorEditor
     src/snapshot/ViewportSnapshot.cpp
     src/snapshot/SnapshotRoles.cpp
     src/snapshot/Workspace.cpp
-    src/VideoRecorder.cpp
+    src/VideoRecorder.mm
     src/viewport/MaterialPreview.cpp
     src/viewport/Viewport.cpp
     src/viewport/ViewportOps.cpp
@@ -342,15 +342,12 @@ target_link_libraries(MeshEditorAssets PUBLIC MeshEditorRender PRIVATE meshoptim
 target_include_directories(MeshEditorAssets SYSTEM PRIVATE lib/tinyobjloader lib/tinyply/source)
 target_include_directories(MeshEditorEditor SYSTEM PUBLIC lib/readerwriterqueue)
 target_link_libraries(MeshEditorEditor PUBLIC MeshEditorProjectStore mesheditor_serialization MeshEditorAssets MeshEditorPhysics MeshEditorAudio MeshEditorOps MeshEditorUsd)
-# The video recorder encodes and muxes through FFmpeg's libraries.
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(FFmpeg REQUIRED IMPORTED_TARGET libavcodec libavformat libavutil)
-target_link_libraries(MeshEditorEditor PRIVATE PkgConfig::FFmpeg)
+target_link_libraries(MeshEditorEditor PRIVATE "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox")
 target_link_libraries(MeshEditorPlatform PUBLIC MeshEditorMetal PRIVATE "-framework AppKit" "-framework UniformTypeIdentifiers" "-framework GameController")
 target_link_libraries(MeshEditorUi PUBLIC MeshEditorEditor MeshEditorPlatform mesheditor_implot PRIVATE lunasvg)
 target_include_directories(MeshEditorUi SYSTEM PUBLIC lib/imspinner)
 # Only these sources include action/Action.h, the variant over every domain's actions.
 set_source_files_properties(src/project/ProjectActions.cpp src/project/HistoryUi.cpp PROPERTIES COMPILE_DEFINITIONS MESHEDITOR_FULL_ACTION)
-set_source_files_properties(src/FileDialog.mm src/MacPlatform.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+set_source_files_properties(src/FileDialog.mm src/MacPlatform.mm src/VideoRecorder.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 set_property(SOURCE src/project/Sessions.cpp APPEND PROPERTY COMPILE_DEFINITIONS RESTORE_SESSION_RETAIN=${RESTORE_SESSION_RETAIN})
 

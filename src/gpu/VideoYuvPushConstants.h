@@ -5,6 +5,6 @@
 struct VideoYuvPushConstants {
     // The source texel at the capture region's top-left corner.
     uint32_t OriginX DEFAULT(), OriginY DEFAULT();
-    // The capture region's extent, which each plane holds in rows of Width bytes.
+    // The extent of the frame, whose width is even.
     uint32_t Width DEFAULT(), Height DEFAULT();
 };

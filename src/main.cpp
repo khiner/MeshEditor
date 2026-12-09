@@ -73,7 +73,6 @@
 #include "imspinner_demo.h"
 
 #include <charconv>
-#include <csignal>
 #include <future>
 #include <iomanip>
 #include <print>
@@ -2456,9 +2455,6 @@ bool RunHeadlessQueue(const fs::path &spool, const CaptureRequest &harness) {
 
 int main(int argc, char **argv) {
     const auto autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-
-    // Convert ffmpeg pipe closure into EPIPE for VideoRecorder error handling.
-    std::signal(SIGPIPE, SIG_IGN);
 
     std::set_terminate([]() {
         try {

@@ -119,10 +119,10 @@ bool ViewportImageReady(const Viewport &);
 void CompleteViewportImages(state::Registry &);
 bool RayTracingActive(const Viewport &);
 
-// Starts H.264 recording through an `ffmpeg` subprocess.
+// Starts recording an HEVC video, or a .wav of the audio alone.
 // A look-through camera records only the framed region inside the dimmed overlay.
 // Resizing or changing look-through state after capture begins stops recording.
-// `with_audio` also captures the master output and muxes it in when the recording stops.
+// `with_audio` also records the master output into the video.
 void StartRecording(state::Registry &, state::Entity viewport, const std::filesystem::path &, int fps, bool with_audio = false);
 // Call after WaitForRender() so the source image is coherent.
 void CaptureRecordFrame(state::Registry &, state::Entity viewport);

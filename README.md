@@ -173,7 +173,7 @@ MeshEditor does not yet load displacement, volumes, cubic and NURBS curves, time
 Requires an Apple Silicon Mac with macOS 27 or later and the Xcode command-line tools.
 
 ```sh
-brew install cmake ninja llvm ffmpeg
+brew install cmake ninja llvm
 git clone --recurse-submodules git@github.com:khiner/MeshEditor.git
 cd MeshEditor
 script/Build                # Add --release for a Release build
@@ -264,7 +264,7 @@ git lfs pull
 ```
 
 Regenerate the corpus with `script/Render`.
-It requires the glTF and USD submodules, and `ffmpeg` on `PATH` for videos with audio.
+It requires the glTF and USD submodules.
 The output is deterministic, so after a regeneration `git status` shows only the scenes whose rendering changed.
 
 `script/RenderFidelity --app-args "FLAGS"` renders a candidate corpus with `FLAGS` and reports each scene's pixel differences from the committed corpus.

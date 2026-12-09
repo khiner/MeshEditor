@@ -9,13 +9,12 @@ struct ComputePipeline;
 } // namespace mtl
 struct WavWriter;
 
-// Record a fixed viewport region as H.264 or mono float audio to a .wav path.
-// Video encodes in process, byte for byte as `ffmpeg -pix_fmt yuv444p -c:v libx264` encodes the region's BGRA pixels.
-// Muxing audio into a video requires ffmpeg on PATH.
+// Record a fixed viewport region as an HEVC video, with mono AAC audio when the audio sample rate is nonzero, or mono float audio to a .wav path.
+// Video frames are 10-bit 4:2:2 with an even width, so a region of odd width leaves out its last column.
+// Equal frames and audio write equal files.
 // IsActive is false when startup fails.
-// Stop muxes captured audio when the audio sample rate is nonzero.
 struct VideoRecorder {
-    // `yuv` converts the captured region to the planes of a video frame.
+    // `yuv` writes the captured region into the planes of a video frame.
     VideoRecorder(
         const mtl::Context &, const mtl::ComputePipeline &yuv,
         const std::filesystem::path &output_path, uint32_t x, uint32_t y, mtl::Extent2D extent, int fps,
@@ -47,11 +46,9 @@ private:
     uint32_t OffsetX{0}, OffsetY{0};
     mtl::Extent2D Ex{};
 
-    mtl::ResidentBuffer Planes; // The Y, U and V planes of the frame being encoded.
-
     std::unique_ptr<Encoder> Video;
     uint64_t FrameCount{0};
 
-    std::filesystem::path FinalPath, VideoPath, AudioPath;
-    std::unique_ptr<WavWriter> Wav;
+    std::filesystem::path FinalPath;
+    std::unique_ptr<WavWriter> Wav; // Writes an audio-only recording.
 };
