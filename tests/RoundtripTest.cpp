@@ -864,9 +864,9 @@ bool Load(const fs::path &path, SceneFixture &fx) {
     return load.has_value();
 }
 
-// Loads the file into a new empty document of a project in `dir` as the app does, and returns whether the load fails none.
+// Closes the fixture's project and loads the file into a new empty document of a project in `dir` as the app does, and returns whether the load fails none.
 bool LoadFile(SceneFixture &f, const fs::path &path, const fs::path &dir) {
-    if (!f.P->New(dir, true)) return false;
+    if (!f.P->Close() || !f.P->New(dir, true)) return false;
     ProcessComponentEvents(f.R);
     auto &messages = f.R.Resources.get<action::Errors>().Messages;
     messages.clear();
@@ -1196,7 +1196,8 @@ std::set<std::tuple<std::string, std::string, std::string, std::vector<int32_t>>
 
 // Expects the file's document, saved in the format into `dir` and loaded again, to be the same document.
 // A stage in other units or axes than meters, kilograms and Y up, or a document whose save reports what it holds only approximately, compares from its first save's load.
-void ExpectSameDocument(const fs::path &file, std::string_view format, const fs::path &dir) {
+// The documents load into `source` and `loaded`, which can trade places.
+void ExpectSameDocument(const fs::path &file, std::string_view format, const fs::path &dir, std::unique_ptr<SceneFixture> &source, std::unique_ptr<SceneFixture> &loaded) {
     using namespace boost::ut;
     fs::create_directories(dir);
     // The save keeps the file's name, which names the animation a stage's load keys.
@@ -1213,15 +1214,13 @@ void ExpectSameDocument(const fs::path &file, std::string_view format, const fs:
     // Each document's project directory holds the assets its load stores.
     uint32_t projects = 0;
     const auto project = [&] { return dir / std::format("{}.{}.project", format.substr(1), projects++); };
-    auto source = std::make_unique<SceneFixture>();
-    auto loaded = std::make_unique<SceneFixture>();
     expect(fatal(LoadFile(*source, file, project()))) << file.string();
     const bool approximate = save(*source);
     expect(fatal(LoadFile(*loaded, out, project()))) << file.string() << format;
     const auto stage = file.extension() == ".gltf" ? std::nullopt : usd::Open(file, false);
     if (approximate || (stage && (usd::UpAxis(*stage) != "Y" || usd::MetersPerUnit(*stage) != 1.0 || usd::KilogramsPerUnit(*stage) != 1.0))) {
         save(*loaded);
-        source = std::exchange(loaded, std::make_unique<SceneFixture>());
+        std::swap(source, loaded);
         expect(fatal(LoadFile(*loaded, out, project()))) << file.string() << format;
     }
     const auto differences = DocumentDifferences(source->R, loaded->R);
@@ -1512,6 +1511,8 @@ int main(int argc, const char **argv) {
     // Registries compare for derived components omitted from the persistent image.
     SceneFixture fx;
     SceneFixture restore_fx;
+    // Each document round trip loads into these two, as a render queue worker loads each job into one engine.
+    auto source = std::make_unique<SceneFixture>(), loaded = std::make_unique<SceneFixture>();
     size_t sample_index = 0;
     for (const auto &[src, formats] : samples) {
         const auto sample_name = src.stem().string();
@@ -1561,7 +1562,7 @@ int main(int argc, const char **argv) {
             expect(after == before) << sample_name << "persistent image diverged at byte" << std::ranges::mismatch(before, after).in1 - before.begin() << "of" << before.size() << "/" << after.size();
             CompareRegistries(sample_name, fx.R, restore_fx.R);
             for (const auto format : formats) {
-                ExpectSameDocument(src, format, documents);
+                ExpectSameDocument(src, format, documents, source, loaded);
             }
 
             const auto check = std::ranges::find(FixtureChecks, sample_name, &FixtureCheck::Name);
@@ -1578,8 +1579,8 @@ int main(int argc, const char **argv) {
         const auto relative = fs::relative(stage, SamplePath(""));
         auto name = std::format("usd {}", relative.string());
         std::ranges::replace(name, '.', '_');
-        boost::ut::test(name) = [&tmp_root, stage, relative] {
-            for (const auto format : UsdFormats) ExpectSameDocument(stage, format, tmp_root / relative);
+        boost::ut::test(name) = [&tmp_root, &source, &loaded, stage, relative] {
+            for (const auto format : UsdFormats) ExpectSameDocument(stage, format, tmp_root / relative, source, loaded);
             if (stage.filename() == "materials.usda") {
                 SceneFixture materials;
                 expect(fatal(LoadFile(materials, stage, tmp_root / "dispersion.project")));
