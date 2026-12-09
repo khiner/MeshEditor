@@ -2,6 +2,7 @@
 #include "action/Core.h"
 #include "action/Io.h"
 #include "action/Object.h"
+#include "action/Scene.h"
 #include "action/Selection.h"
 #include "action/Timeline.h"
 #include "action/View.h"
@@ -1575,6 +1576,37 @@ struct CaptureDriver {
         RecordFps = FixedStep ? int(std::lround(timeline_fps)) : capture.Fps;
         // Include audio in corpus videos only for scenes with sound objects.
         RecordAudio = capture.RecordAudio || (RenderMode() && !r.view<const ModalModes>().empty());
+        if (RenderMode() && ScreenshotMode()) {
+            // A choice that every owner of its set already selects would capture the default image again.
+            std::map<std::pair<std::string, std::string>, bool> choices; // Whether some owner selects another variant.
+            for (const auto [owner, materials] : r.view<const ObjectMaterialVariants>().each()) {
+                for (const auto &set : materials.Sets) {
+                    SetSelections.emplace_back(owner, set.Name, set.Selection);
+                    for (const auto &variant : set.Variants | std::views::keys) choices[{set.Name, variant}] |= variant != set.Selection;
+                }
+            }
+            for (const auto &[choice, changes] : choices) {
+                if (changes) ObjectVariantChoices.emplace_back(choice);
+            }
+        }
+    }
+
+    // Selects the next material variant to capture and returns its name, or nothing after the last.
+    // Each object variant choice selects one variant of a set on every object holding the set, and the original selection of every other set.
+    std::optional<std::string> SelectNextVariant(state::Registry &r) {
+        if (const auto *mv = r.try_get<const MaterialVariants>(state::Document); mv && NextRenderVariant < mv->Names.size()) {
+            const auto variant = NextRenderVariant++;
+            action::Emit(action::UpdateOf<&MaterialVariants::Active>(state::Document, std::optional{variant}));
+            return mv->Names[variant].empty() ? std::format("Variant {}", variant) : mv->Names[variant];
+        }
+        if (NextObjectVariant >= ObjectVariantChoices.size()) return {};
+        const auto &[set, variant] = ObjectVariantChoices[NextObjectVariant++];
+        if (action::Begin(action::Phase::Record)) {
+            for (const auto &[owner, owner_set, original] : SetSelections) {
+                action::AddToGesture(action::scene::SelectMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>(owner_set, owner_set == set ? variant : original)});
+            }
+        }
+        return set + "/" + variant;
     }
 
     bool RenderMode() const { return !RenderBasename.empty(); }
@@ -1613,13 +1645,9 @@ struct CaptureDriver {
         if (ScreenshotMode() && !ScreenshotSaved && settled) {
             ReportScreenshot(r, viewport, ScreenshotPath);
             // Save the default image before each material variant.
-            const auto *mv = RenderMode() ? r.try_get<const MaterialVariants>(state::Document) : nullptr;
-            if (mv && NextRenderVariant < mv->Names.size()) {
-                auto name = mv->Names[NextRenderVariant].empty() ? std::format("Variant {}", NextRenderVariant) : mv->Names[NextRenderVariant];
-                std::ranges::replace(name, '/', '-');
-                ScreenshotPath = fs::path{RenderBasename.string() + "." + name + ".webp"};
-                action::Emit(action::UpdateOf<&MaterialVariants::Active>(state::Document, std::optional{NextRenderVariant}));
-                ++NextRenderVariant;
+            if (auto name = RenderMode() ? SelectNextVariant(r) : std::nullopt) {
+                std::ranges::replace(*name, '/', '-');
+                ScreenshotPath = fs::path{RenderBasename.string() + "." + *name + ".webp"};
             } else {
                 ScreenshotSaved = true;
                 if (!RecordingMode() && PlayDuration <= 0) done = true;
@@ -1675,6 +1703,9 @@ struct CaptureDriver {
     float ElapsedPlayTime{0}; // Caller-accumulated sim seconds, for the play-duration cap.
     uint32_t NextRenderClip{1}; // Next clip to capture once the current loop finishes.
     uint32_t NextRenderVariant{0}; // Next material variant to capture once the default image saves.
+    std::vector<std::pair<std::string, std::string>> ObjectVariantChoices; // Each object variant set and variant, captured after the document variants.
+    std::vector<std::tuple<state::Entity, std::string, std::string>> SetSelections; // Each object variant set's owner, name and loaded selection.
+    size_t NextObjectVariant{0};
     bool PlaybackStarted{false}, ScreenshotSaved{false}, ViewFramed{false}, RecordingStarted{false};
 };
 

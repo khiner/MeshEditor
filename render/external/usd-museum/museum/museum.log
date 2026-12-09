@@ -47,7 +47,7 @@ Warning: The SkelAnimation /museum/wings/animation/characters/skinning/Hero/Perf
 Warning: The SkelAnimation /museum/wings/animation/characters/skinning/Hero/Performer/Anim_SoliloquyInPlace is read by no skeleton or mesh binding, so it is left out
 Warning: The SkelAnimation /museum/wings/instancing/crowds/crowds/Audience/Anims/ArmsUp is read by no skeleton or mesh binding, so it is left out
 Warning: Time-sampled points and normals import at the first time the points are sampled, or else at the default time (4 prims)
-Warning: Time-varying shape parameters import at their default values
+Warning: Time-varying shape parameters on /museum/wings/foundations/model/specifiers/Pieces/Uniform/Spot/Scroll import at their default values
 Warning: Volume prims import as Empties (2 prims)
 Warning: Xform prims below point instancers outside their prototypes are left out (31 prims)
 Warning: Xform prims of point instancer prototypes no instance uses are left out (4 prims)
