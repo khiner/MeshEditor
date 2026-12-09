@@ -1,11 +1,11 @@
 """Writes the canonical text dump of USD stages as OpenUSD reads them.
 
-Usage: UsdOracle.py <archive.zst> <repo_root>
+Usage: UsdOracle.py <repo_root> <corpus directory> <output directory>
        UsdOracle.py --stdout <stage path>
 
-The stages are the USD and MaterialX files under the corpus directories of `repo_root`.
-The archive holds each stage's dump as `<relative path>.txt`, and `manifest.txt` listing every stage with its status.
-The status is `ok`, `unopened` when OpenUSD cannot open the stage, `error` when the dump raises, `crash` when OpenUSD crashes on it, or `excluded` for a stage that composes other stages of the corpus and holds nothing they do not.
+The stages are the USD and MaterialX files under the corpus directory, relative to `repo_root`.
+Each stage gets the file `<relative path>.<status>` in the output directory, which replaces what it held for the corpus.
+The status is `ok` for a stage whose file holds its dump, `unopened` when OpenUSD cannot open the stage, `error` when the dump raises, `crash` when OpenUSD crashes on it, or `excluded` for a stage that composes other stages of the corpus and holds nothing they do not.
 Lines starting with `~` hold what OpenUSD's schema classes compute.
 The stage layer reads none of them except the material surfaces and shader input sources, which its shading reads compute.
 Zeros print and hash without their sign, which the crate format drops from integral values.
@@ -17,6 +17,7 @@ import concurrent.futures
 import hashlib
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -61,7 +62,6 @@ PRIM_FIELDS = {
     "clips", "clipSets", "subLayers", "subLayerOffsets",
 }
 PROPERTY_FIELDS = {"typeName", "custom", "variability", "default", "timeSamples", "connectionPaths", "targetPaths", "spline"}
-CORPUS_DIRS = ("tests/fixtures/usd", "external/usd-assets", "external/usd-museum")
 CORPUS_EXTENSIONS = (".usd", ".usda", ".usdc", ".usdz", ".mtlx")
 MUSEUM_WINGS = ("animation", "cameras", "composition", "foundations", "geometry", "instancing", "lights", "materials", "physics", "rigging", "stage")
 # The museum's tours and wings, which reference its exhibits, and a thumbnail that references its asset.
@@ -463,12 +463,6 @@ def dump_file(path):
     return status, result.stdout if status == "ok" else None, result.stderr
 
 
-# An entry of the archive format of MeshEditor's `Decompress`, one zstd stream of path and data records.
-def archive_entry(path, data):
-    name = path.encode()
-    return struct.pack("<I", len(name)) + name + struct.pack("<Q", len(data)) + data
-
-
 def main():
     if sys.argv[1] == "--stdout":
         path = sys.argv[2]
@@ -484,25 +478,26 @@ def main():
             sys.exit(1)
         sys.stdout.write(text)
         return
-    archive, repo_root = sys.argv[1], sys.argv[2]
+    repo_root, corpus, out = sys.argv[1], sys.argv[2], sys.argv[3]
     paths = sorted(
         os.path.relpath(os.path.join(directory, name), repo_root)
-        for corpus in CORPUS_DIRS
         for directory, _, names in os.walk(os.path.join(repo_root, corpus))
         for name in names
         if name.endswith(CORPUS_EXTENSIONS)
     )
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(lambda relative: ("excluded", None, "") if relative in EXCLUDED else dump_file(os.path.join(repo_root, relative)), paths))
-    manifest, entries = [], []
-    for relative, (status, text, errors) in zip(paths, results):
+    shutil.rmtree(os.path.join(out, corpus), ignore_errors=True)
+
+    def write(relative):
+        status, text, errors = ("excluded", None, "") if relative in EXCLUDED else dump_file(os.path.join(repo_root, relative))
         if status not in ("ok", "excluded"):
             print("%s: %s\n%s" % (relative, status, errors[-2000:]), file=sys.stderr)
-        manifest.append("%s\t%s" % (relative, status))
-        if text is not None:
-            entries.append(archive_entry(relative + ".txt", text.encode()))
-    entries.insert(0, archive_entry("manifest.txt", ("\n".join(manifest) + "\n").encode()))
-    subprocess.run(["zstd", "-q", "-19", "-T4", "-f", "-o", archive], input=b"".join(entries), check=True)
+        path = os.path.join(out, "%s.%s" % (relative, status))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as file:
+            file.write(text or "")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(write, paths))
 
 if __name__ == "__main__":
     main()

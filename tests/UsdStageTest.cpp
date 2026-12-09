@@ -1,4 +1,3 @@
-#include "Compress.h"
 #include "File.h"
 #include "Parallel.h"
 #include "RunSuites.h"
@@ -41,6 +40,8 @@ using namespace boost::ut;
 
 namespace {
 const std::filesystem::path SourceDir{MESHEDITOR_SOURCE_DIR};
+// The oracle's file of each corpus stage, which the build writes as `<path>.<status>`.
+const std::filesystem::path OracleDir{MESHEDITOR_USD_ORACLE_DIR};
 
 // Fields the dump shows in their own lines, and composition fields whose results it shows.
 const std::set<std::string, std::less<>> PrimFields{
@@ -468,7 +469,7 @@ std::vector<std::string> StageShading(const usd::Stage &stage) {
     return lines;
 }
 
-// A corpus stage with the status the oracle's manifest gives it, which is empty for a stage the oracle has not dumped.
+// A corpus stage with the status of its oracle file, which is empty for a stage the oracle has not dumped.
 // A stage of status `ok` has a dump and one of status `unopened` is one OpenUSD cannot open.
 // Stages the oracle excludes, crashed on or failed to dump have no reference and are left out.
 struct Entry {
@@ -476,19 +477,15 @@ struct Entry {
 };
 
 // The stages of the corpus directories in path order.
-std::vector<Entry> Manifest(const std::filesystem::path &dumps) {
-    std::map<std::string, std::string, std::less<>> statuses;
-    // Every stage has an empty status where the manifest does not read.
-    for (const auto view : Split(File::ReadAsString(dumps / "manifest.txt").value_or(""), '\n')) {
-        if (const auto tab = view.find('\t'); tab != std::string_view::npos) statuses.emplace(view.substr(0, tab), view.substr(tab + 1));
-    }
+std::vector<Entry> Manifest() {
     std::vector<Entry> entries;
     for (const auto *corpus : {"tests/fixtures/usd", "external/usd-assets", "external/usd-museum"}) {
         for (const auto &file : std::filesystem::recursive_directory_iterator{SourceDir / corpus}) {
             if (const auto extension = file.path().extension().string(); !std::ranges::contains(usd::StageExtensions, extension) && extension != ".mtlx") continue;
-            const auto path = file.path().lexically_relative(SourceDir).string();
-            const auto status = statuses.find(path);
-            entries.push_back({path, status == statuses.end() ? "" : status->second});
+            auto &entry = entries.emplace_back(file.path().lexically_relative(SourceDir).string());
+            for (const auto *status : {"ok", "unopened", "error", "crash", "excluded"}) {
+                if (std::filesystem::exists(OracleDir / std::format("{}.{}", entry.Path, status))) entry.Status = status;
+            }
         }
     }
     std::ranges::sort(entries, {}, &Entry::Path);
@@ -555,9 +552,9 @@ bool SameRead(std::string_view expected, std::string_view actual) {
 }
 
 // The work of reading a stage, estimated from its oracle dump as its size plus the array elements of every value.
-size_t ReadCost(const std::filesystem::path &dumps, const Entry &entry) {
+size_t ReadCost(const Entry &entry) {
     if (entry.Status != "ok") return 0;
-    const auto dump = WithoutComputed(File::ReadAsString(dumps / (entry.Path + ".txt")).value_or(""));
+    const auto dump = WithoutComputed(File::ReadAsString(OracleDir / (entry.Path + ".ok")).value_or(""));
     size_t cost{dump.size()}, samples{1};
     for (const auto line : Split(dump, '\n')) {
         // A summarized run of samples shows its first and last.
@@ -1288,7 +1285,7 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
 }
 
 // How a stage's reads differ from its oracle dump, empty when they read alike.
-std::string ReadFailure(const std::filesystem::path &dumps, const Entry &entry) {
+std::string ReadFailure(const Entry &entry) {
     if (entry.Status.empty()) return "has no dump";
     if (entry.Status != "ok" && entry.Status != "unopened") return {};
     const auto path = SourceDir / entry.Path;
@@ -1296,7 +1293,7 @@ std::string ReadFailure(const std::filesystem::path &dumps, const Entry &entry) 
     const bool opens = entry.Status == "ok";
     if (stage.has_value() != opens) return opens ? "does not open" : "opens";
     if (!stage || std::ranges::any_of(VersionSkippedStages, [&](std::string_view prefix) { return entry.Path.starts_with(prefix); })) return {};
-    const auto expected = File::ReadAsString(dumps / (entry.Path + ".txt")).value_or("");
+    const auto expected = File::ReadAsString(OracleDir / (entry.Path + ".ok")).value_or("");
     const auto actual = Dumper{.RootDir = std::filesystem::absolute(path).parent_path().lexically_normal()}.Dump(*stage);
     const bool materialx = entry.Path.ends_with(".mtlx");
     if (auto difference = FirstDifference(Comparable(WithoutComputed(expected), materialx), Comparable(WithoutComputed(actual), materialx), SameRead); !difference.empty()) return difference;
@@ -1307,11 +1304,9 @@ std::string ReadFailure(const std::filesystem::path &dumps, const Entry &entry) 
 }
 
 // Reads stages until none are left, and writes each stage's failure to the file `dir/<task>`.
-// The directory `dir/dumps` holds the oracle dumps.
 // The file `dir/tasks` holds the counter of the next task, which workers share through a mapping, followed by the manifest index of each stage in task order.
 [[noreturn]] void RunWorker(const std::filesystem::path &dir) {
-    const auto dumps = dir / "dumps";
-    const auto manifest = Manifest(dumps);
+    const auto manifest = Manifest();
     // A worker that cannot map the tasks exits with a failure status.
     const auto file = open((dir / "tasks").c_str(), O_RDWR);
     if (file < 0) std::_Exit(1);
@@ -1320,7 +1315,7 @@ std::string ReadFailure(const std::filesystem::path &dumps, const Entry &entry) 
     if (mapped == MAP_FAILED) std::_Exit(1);
     auto *tasks = static_cast<uint32_t *>(mapped);
     for (uint32_t i; (i = std::atomic_ref{tasks[0]}.fetch_add(1)) < manifest.size();) {
-        const auto failure = ReadFailure(dumps, manifest[tasks[1 + i]]);
+        const auto failure = ReadFailure(manifest[tasks[1 + i]]);
         (void)File::WriteAtomic(dir / std::to_string(i), std::as_bytes(std::span{failure}));
     }
     // Exiting skips the suites, which the test runner otherwise runs at exit.
@@ -1358,12 +1353,11 @@ suite<"UsdStage"> usd_stage_tests = [] {
     };
     "Reads equal the oracle dump"_test = [] {
         const TestDir dir{"UsdStageTest"};
-        const auto dumps = dir.Path / "dumps";
-        expect(Decompress(SourceDir / "tests/fixtures/usd/dumps.zst", dumps));
-        const auto manifest = Manifest(dumps);
+        std::filesystem::create_directories(dir.Path);
+        const auto manifest = Manifest();
         // Stages run in order of their estimated cost, so that the longest tasks start first.
         std::vector<std::pair<size_t, uint32_t>> costs(manifest.size());
-        ParallelFor(uint32_t(manifest.size()), [&](uint32_t i) { costs[i] = {ReadCost(dumps, manifest[i]), i}; });
+        ParallelFor(uint32_t(manifest.size()), [&](uint32_t i) { costs[i] = {ReadCost(manifest[i]), i}; });
         std::ranges::sort(costs, std::greater{});
         std::vector<uint32_t> tasks{0};
         for (const auto &[cost, i] : costs) tasks.push_back(i);

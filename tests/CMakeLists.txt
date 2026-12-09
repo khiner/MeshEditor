@@ -15,7 +15,34 @@ target_compile_definitions(MeshEditorTests PRIVATE
     MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
 mesheditor_test(MeshEditorUsdTest UsdStageTest.cpp MeshEditorUsd mesheditor_support)
-target_compile_definitions(MeshEditorUsdTest PRIVATE MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+set(usd_oracle_dir "${CMAKE_BINARY_DIR}/usd-oracle")
+target_compile_definitions(MeshEditorUsdTest PRIVATE MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}" MESHEDITOR_USD_ORACLE_DIR="${usd_oracle_dir}")
+
+# OpenUSD's own reading of each corpus stage, which the stage test compares its reads against.
+# Each corpus is dumped again when its files, the oracle script or the OpenUSD build change.
+set(MESHEDITOR_USD_ORACLE "${CMAKE_SOURCE_DIR}/../blender/lib/macos_arm64" CACHE PATH "Blender library folder whose OpenUSD Python build dumps the stage test's references")
+if(EXISTS "${MESHEDITOR_USD_ORACLE}/python/bin/python3.13")
+    file(GLOB usd_oracle_libraries LIST_DIRECTORIES true "${MESHEDITOR_USD_ORACLE}/*/lib")
+    list(JOIN usd_oracle_libraries ":" usd_oracle_library_path)
+    set(usd_oracle_stamps "")
+    foreach(corpus tests/fixtures/usd external/usd-assets external/usd-museum)
+        if(corpus MATCHES "^external/")
+            # A corpus submodule changes with its checked-out commit.
+            set(inputs "${CMAKE_SOURCE_DIR}/.git/modules/${corpus}/HEAD")
+        else()
+            file(GLOB_RECURSE inputs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/${corpus}/*")
+        endif()
+        add_custom_command(OUTPUT "${usd_oracle_dir}/${corpus}.stamp"
+            COMMAND ${CMAKE_COMMAND} -E env "DYLD_LIBRARY_PATH=${usd_oracle_library_path}" "${MESHEDITOR_USD_ORACLE}/python/bin/python3.13" -I "${CMAKE_SOURCE_DIR}/script/UsdOracle.py" "${CMAKE_SOURCE_DIR}" "${corpus}" "${usd_oracle_dir}"
+            COMMAND ${CMAKE_COMMAND} -E touch "${usd_oracle_dir}/${corpus}.stamp"
+            DEPENDS ${inputs} "${CMAKE_SOURCE_DIR}/script/UsdOracle.py" "${MESHEDITOR_USD_ORACLE}/usd/lib/libusd_ms.dylib"
+            COMMENT "Dumping ${corpus} through OpenUSD"
+            VERBATIM)
+        list(APPEND usd_oracle_stamps "${usd_oracle_dir}/${corpus}.stamp")
+    endforeach()
+    add_custom_target(UsdOracleDumps DEPENDS ${usd_oracle_stamps})
+    add_dependencies(MeshEditorUsdTest UsdOracleDumps)
+endif()
 
 mesheditor_test(MeshEditorAudioTest SuiteMain.cpp MeshEditorAudio FastFEM::FastFEM)
 target_sources(MeshEditorAudioTest PRIVATE AudioFileTest.cpp ContactModelTest.cpp ModalRenderTest.cpp ModalSolveIntegrationTest.cpp)
