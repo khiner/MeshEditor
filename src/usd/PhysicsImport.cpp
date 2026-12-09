@@ -101,7 +101,7 @@ std::vector<state::Entity> ImportPhysics(state::Registry &r, const Scene &scene,
             r.emplace<JointDescription>(description, joint.Description);
             if (joint.SharedDescription) shared.try_emplace(*joint.SharedDescription, description);
         }
-        r.emplace<PhysicsJoint>(owner, PhysicsJoint{.ConnectedNode = connected, .JointDescriptionEntity = description, .EnableCollision = joint.EnableCollision});
+        r.emplace<PhysicsJoint>(owner, PhysicsJoint{.ConnectedNode = connected, .JointDescriptionEntity = description, .EnableCollision = joint.EnableCollision, .BreakForce = joint.BreakForce, .BreakTorque = joint.BreakTorque});
         r.emplace<KeptPrims>(owner, KeptPrims{{{joint.Path, joint.Kept}}});
     }
     // Each frame with a place links at it among its parent's children, or among the roots of the acting scene this load makes.

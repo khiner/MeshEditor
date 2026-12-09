@@ -378,6 +378,8 @@ void physics_ui::RenderEntityProperties(state::Registry &r, state::Entity entity
         }
 
         fields.Draw<&PhysicsJoint::EnableCollision>();
+        fields.Draw<&PhysicsJoint::BreakForce>();
+        fields.Draw<&PhysicsJoint::BreakTorque>();
 
         // ConnectedNode picker.
         // KHR joint.connectedNode is the second attachment frame.

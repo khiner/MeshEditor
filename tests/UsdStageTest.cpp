@@ -989,6 +989,12 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
                 if ((joint != physics.Joints.end()) != expected) return fail("joint presence differs");
                 if (joint == physics.Joints.end()) continue;
                 if (joint->EnableCollision != (w[at("collision") + 1u] == "1")) return fail("collision differs");
+                // A break force carries mass, and a break torque a lever arm.
+                const auto same_limit = [&](uint32_t k, double unit, std::optional<float> actual) {
+                    const double value = Num(w[at("break") + k]);
+                    return std::isfinite(value) ? actual && Near(value * unit, *actual) : !actual;
+                };
+                if (!same_limit(1, kilograms * scale, joint->BreakForce) || !same_limit(2, kilograms * scale * scale, joint->BreakTorque)) return fail("break limits differ");
                 for (const int i : {0, 1}) {
                     const auto &frame = (i == 0) != joint->Swapped ? joint->Owner : joint->Connected;
                     const auto position = frame.Node == usd::NoIndex ? frame.Position : numeric::vec3{world(frame.Node) * numeric::vec4{frame.Position, 1.f}};

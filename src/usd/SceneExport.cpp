@@ -2416,6 +2416,8 @@ struct Writer {
         Put(prim, "physics:localPos1", "point3f", ToFloat3(connected_side.Position));
         Put(prim, "physics:localRot1", "quatf", ToQuatf(connected_side.Rotation));
         if (joint.EnableCollision) Put(prim, "physics:collisionEnabled", "bool", true);
+        if (joint.BreakForce) Put(prim, "physics:breakForce", "float", *joint.BreakForce);
+        if (joint.BreakTorque) Put(prim, "physics:breakTorque", "float", *joint.BreakTorque);
         std::vector<std::string> apis;
         for (const auto &l : limits) {
             // A soft limit's spring is MeshEditor's attribute of its degree of freedom, with angular gains per degree as a drive's.

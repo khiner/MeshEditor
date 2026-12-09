@@ -441,8 +441,8 @@ def physics_lines(stage):
                     target_prim = stage.GetPrimAtPath(target) if target else None
                     world = cache.GetLocalToWorldTransform(target_prim) if target_prim and target_prim.IsA(UsdGeom.Xformable) else Gf.Matrix4d(1)
                     frames.append(vector(world.Transform(Gf.Vec3d(position))))
-                line = "~ physics joint %s enabled %s collision %s body0 %s body1 %s frame0 %s frame1 %s" % (
-                    kind, number(bool(desc.jointEnabled)), number(bool(desc.collisionEnabled)), str(desc.body0) or "-", str(desc.body1) or "-", frames[0], frames[1])
+                line = "~ physics joint %s enabled %s collision %s break %s %s body0 %s body1 %s frame0 %s frame1 %s" % (
+                    kind, number(bool(desc.jointEnabled)), number(bool(desc.collisionEnabled)), number(desc.breakForce), number(desc.breakTorque), str(desc.body0) or "-", str(desc.body1) or "-", frames[0], frames[1])
                 if kind in ("RevoluteJoint", "PrismaticJoint", "SphericalJoint"):
                     line += " axis %s limit %s %s %s" % (desc.axis, number(bool(desc.limit.enabled)), number(desc.limit.lower), number(desc.limit.upper))
                 if kind in ("RevoluteJoint", "PrismaticJoint"):

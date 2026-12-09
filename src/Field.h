@@ -19,6 +19,8 @@ enum class FieldUnit : uint8_t { None,
                                  Kilograms,
                                  KilogramsPerCubicMeter,
                                  Pascals,
+                                 Newtons,
+                                 NewtonMeters,
                                  PerSecond,
                                  Seconds,
                                  Hertz,
@@ -30,7 +32,7 @@ enum class FieldUnit : uint8_t { None,
                                  Frames,
                                  Factor };
 // The symbol shown after a value, in enumerator order.
-inline constexpr std::string_view UnitSymbols[]{"", "°", "°", " m", " m/s", " rad/s", " kg", " kg/m³", " Pa", " 1/s", " s", " Hz", " nm", " EV", " pt", " px", " cells", " frames", "x"};
+inline constexpr std::string_view UnitSymbols[]{"", "°", "°", " m", " m/s", " rad/s", " kg", " kg/m³", " Pa", " N", " N·m", " 1/s", " s", " Hz", " nm", " EV", " pt", " px", " cells", " frames", "x"};
 constexpr std::string_view UnitSymbol(FieldUnit unit) { return UnitSymbols[size_t(unit)]; }
 // Decimals a unit's values show by default.
 constexpr uint8_t UnitDigits(FieldUnit unit) {

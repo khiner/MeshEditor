@@ -248,7 +248,9 @@ struct Reader {
                 if (places->Elements[1] >= 0) joint.Connected.Place = uint32_t(places->Elements[1]);
             }
         }
-        if (std::isfinite(ValueOf<float>(prim, "physics:breakForce", INFINITY)) || std::isfinite(ValueOf<float>(prim, "physics:breakTorque", INFINITY))) Problem("Physics joint break forces are left out");
+        // Break forces and torques carry mass, and torques a lever arm.
+        joint.BreakForce = Finite(ValueOf<float>(prim, "physics:breakForce", INFINITY) * float(Kilograms * C.Scale));
+        joint.BreakTorque = Finite(ValueOf<float>(prim, "physics:breakTorque", INFINITY) * float(Kilograms * C.Scale * C.Scale));
         auto &limits = joint.Description.Limits;
         const float sign = swapped ? -1.f : 1.f;
         // A range of the owner frame, negated for a swapped joint.

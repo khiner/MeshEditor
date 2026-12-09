@@ -107,6 +107,7 @@ def Xform "World"
     {
         rel physics:body0 = </World/Arm>
         rel physics:body1 = </World/Weight>
+        float physics:breakForce = 2e10
         point3f physics:localPos0 = (30, 0, 0)
         point3f physics:localPos1 = (0, 0, 0)
     }
@@ -122,6 +123,7 @@ def Xform "World"
         uniform token drive:angular:physics:type = "force"
         uniform token physics:axis = "Y"
         rel physics:body1 = </World/Arm>
+        float physics:breakTorque = 3e11
         point3f physics:localPos0 = (0, 0, 50)
         float physics:lowerLimit = -30
         float physics:upperLimit = 60

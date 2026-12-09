@@ -69,6 +69,7 @@ struct PhysicsJointPrim {
     JointFrame Owner, Connected;
     JointDescription Description;
     std::optional<uint32_t> SharedDescription; // Joints of one index whose descriptions are equal share one
+    std::optional<float> BreakForce{}, BreakTorque{};
     bool EnableCollision{false}, Swapped{false};
     KeptPrim Kept;
 };

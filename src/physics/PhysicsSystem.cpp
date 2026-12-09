@@ -571,6 +571,8 @@ void BuildJoint(PhysicsState &s, state::Registry &r, state::Entity entity) {
         .FrameB = b.Orientation,
         .Linear = {rbp::AxisFree, rbp::AxisFree, rbp::AxisFree},
         .Collide = joint.EnableCollision,
+        .BreakForce = joint.BreakForce.value_or(INFINITY),
+        .BreakTorque = joint.BreakTorque.value_or(INFINITY),
     };
     for (const auto &limit : def.Limits) {
         const bool linear = !limit.LinearAxes.empty();

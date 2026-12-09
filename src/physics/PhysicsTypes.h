@@ -263,7 +263,13 @@ struct PhysicsJoint {
     state::Entity ConnectedNode{state::Null};
     state::Entity JointDescriptionEntity{state::Null};
     bool EnableCollision{false};
+    // Absent never breaks.
+    std::optional<float> BreakForce{}, BreakTorque{};
     bool operator==(const PhysicsJoint &) const = default;
+};
+template<> inline constexpr field::SpecTable<PhysicsJoint> Specs<PhysicsJoint>{
+    {&PhysicsJoint::BreakForce, {.Min = 0, .Max = 1e9, .Initial = 1000, .Speed = 10, .Unit = FieldUnit::Newtons, .Widget = FieldWidget::Drag, .Help = "Break the joint once its limits and locks carry more force than this in a simulation step. Absent never breaks."}},
+    {&PhysicsJoint::BreakTorque, {.Min = 0, .Max = 1e9, .Initial = 1000, .Speed = 10, .Unit = FieldUnit::NewtonMeters, .Widget = FieldWidget::Drag, .Help = "Break the joint once its limits and locks carry more torque than this in a simulation step. Absent never breaks."}},
 };
 
 // The nodes that never collide with this node.

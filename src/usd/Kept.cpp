@@ -37,7 +37,7 @@ constexpr std::string_view MassNames[]{"physics:mass", "physics:density", "physi
 constexpr std::string_view CollisionNames[]{"physics:collisionEnabled"};
 constexpr std::string_view FilteredPairsNames[]{"physics:filteredPairs"};
 constexpr std::string_view MeshCollisionNames[]{"physics:approximation"};
-constexpr std::string_view JointNames[]{"physics:body0", "physics:body1", "physics:localPos0", "physics:localPos1", "physics:localRot0", "physics:localRot1", "physics:jointEnabled", "physics:collisionEnabled", "physics:axis", "physics:lowerLimit", "physics:upperLimit", "physics:coneAngle0Limit", "physics:coneAngle1Limit", "physics:minDistance", "physics:maxDistance"};
+constexpr std::string_view JointNames[]{"physics:body0", "physics:body1", "physics:localPos0", "physics:localPos1", "physics:localRot0", "physics:localRot1", "physics:jointEnabled", "physics:collisionEnabled", "physics:breakForce", "physics:breakTorque", "physics:axis", "physics:lowerLimit", "physics:upperLimit", "physics:coneAngle0Limit", "physics:coneAngle1Limit", "physics:minDistance", "physics:maxDistance"};
 constexpr std::string_view PhysicsSceneNames[]{"physics:gravityDirection", "physics:gravityMagnitude"};
 constexpr std::string_view GroupNames[]{"physics:filteredGroups", "physics:mergeGroup", "physics:invertFilteredGroups"};
 constexpr std::string_view SkeletonNames[]{"joints", "bindTransforms", "restTransforms"};
