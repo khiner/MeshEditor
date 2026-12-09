@@ -4,8 +4,8 @@
 
 #include "metal/MetalCpp.h"
 
-#include <algorithm>
 #include <cstdlib>
+#include <dispatch/dispatch.h>
 #include <format>
 #include <objc/message.h>
 
@@ -39,8 +39,10 @@ void ComputePipeline::Bind(ComputeEncoder encoder) const {
 }
 
 namespace {
-// The size the directory of set archives stays under.
-constexpr uintmax_t MaxSetBytes{512u << 20};
+// A set archive not loaded for this long is deleted.
+constexpr std::chrono::days SetArchiveLifetime{30};
+
+const char *ErrorText(const NS::Error *error) { return error ? error->localizedDescription()->utf8String() : "unknown"; }
 
 bool DepsUnchanged(std::span<const std::pair<std::filesystem::path, std::filesystem::file_time_type>> deps, const std::filesystem::path &root) {
     std::error_code ec;
@@ -177,7 +179,7 @@ LibraryCache::LibraryCache(const Context &ctx, std::filesystem::path shaders_dir
     NS::Error *error = nullptr;
     Compiler = NS::TransferPtr(Ctx.Device->newCompiler(compiler_descriptor.get(), &error));
     if (!Compiler) {
-        throw std::runtime_error(std::format("Failed to create the Metal pipeline compiler:\n{}", error ? error->localizedDescription()->utf8String() : "unknown"));
+        throw std::runtime_error(std::format("Failed to create the Metal pipeline compiler:\n{}", ErrorText(error)));
     }
 }
 
@@ -206,23 +208,13 @@ bool LibraryCache::CompileSet(std::string_view name, const std::function<void(Li
     if (SetsDir.empty()) return false;
     {
         LibraryCache cache{Ctx, ShadersDir, SetsDir / std::format("{}.mtl4a", name), ArchiveMode::Write};
-        cache.CompileOnly = true;
         create(cache);
         if (!cache.WriteArchive()) return false;
     }
-    struct File {
-        std::filesystem::path Path;
-        std::filesystem::file_time_type Time;
-        uintmax_t Size;
-    };
-    std::vector<File> files;
+    const auto oldest = std::filesystem::file_time_type::clock::now() - SetArchiveLifetime;
     std::error_code ec;
     for (const auto &entry : std::filesystem::directory_iterator{SetsDir, ec}) {
-        if (entry.path().extension() == ".mtl4a") files.emplace_back(entry.path(), entry.last_write_time(ec), entry.file_size(ec));
-    }
-    std::ranges::sort(files, std::greater{}, &File::Time);
-    for (uintmax_t total = 0; const auto &file : files) {
-        if ((total += file.Size) > MaxSetBytes) std::filesystem::remove(file.Path, ec);
+        if (entry.path().extension() == ".mtl4a" && entry.last_write_time(ec) < oldest) std::filesystem::remove(entry.path(), ec);
     }
     return true;
 }
@@ -234,6 +226,7 @@ std::unique_ptr<LibraryCache> LibraryCache::PrewarmCache() const {
 
 LibraryCache::~LibraryCache() {
     const AutoreleaseScope pool;
+    for (auto &compile : Compiles) compile.wait();
     // Removes the capture of pipelines created since the last write.
     if (Serializer) {
         std::error_code ec;
@@ -244,6 +237,10 @@ LibraryCache::~LibraryCache() {
 
 bool LibraryCache::WriteArchive() {
     const AutoreleaseScope pool;
+    std::string failures;
+    for (auto &compile : Compiles) failures += compile.get();
+    Compiles.clear();
+    if (!failures.empty()) throw std::runtime_error(failures);
     if (!Serializer) return true;
     std::error_code ec;
     std::filesystem::create_directories(ArchivePath.parent_path(), ec);
@@ -258,6 +255,22 @@ bool LibraryCache::WriteArchive() {
     const bool saved = serialized && !ec;
     std::filesystem::remove(tmp, ec);
     return saved;
+}
+
+// A synchronous compile on a worker thread, since the compiler's asynchronous calls crash in its connection queue.
+void LibraryCache::CompileInBackground(MTL4::ComputePipelineDescriptor *descriptor, std::string what) {
+    auto *task = new std::packaged_task<std::string()>([compiler = Compiler, options = Lookup, descriptor = NS::RetainPtr(descriptor), what = std::move(what)] {
+        const AutoreleaseScope pool;
+        NS::Error *error = nullptr;
+        const bool compiled = bool(NS::TransferPtr(compiler->newComputePipelineState(descriptor.get(), options.get(), &error)));
+        return compiled ? std::string{} : std::format("Failed to create the {}:\n{}\n", what, ErrorText(error));
+    });
+    Compiles.push_back(task->get_future());
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), task, [](void *context) {
+        auto *task = static_cast<std::packaged_task<std::string()> *>(context);
+        (*task)();
+        delete task;
+    });
 }
 
 NS::SharedPtr<MTL::ComputePipelineState> LibraryCache::FindComputePipeline(const MTL4::ComputePipelineDescriptor *descriptor) const {
@@ -301,7 +314,7 @@ MTL::Library *LibraryCache::Get(const std::filesystem::path &relative_path, cons
         NS::TransferPtr(Ctx.Device->newLibrary(Str(binary.string()).get(), &error)) :
         NS::TransferPtr(Ctx.Device->newLibrary(Str(source.Text).get(), msl::CompileOptions().get(), &error));
     if (!library) {
-        throw std::runtime_error(std::format("Failed to load shader '{}' from {}:\n{}", relative_path.string(), fresh ? binary.string() : "source", error ? error->localizedDescription()->utf8String() : "unknown"));
+        throw std::runtime_error(std::format("Failed to load shader '{}' from {}:\n{}", relative_path.string(), fresh ? binary.string() : "source", ErrorText(error)));
     }
     if (fresh) ++BinaryLibraries;
     else ++SourceLibraries;
@@ -346,9 +359,10 @@ RenderPipeline MakeRenderPipeline(
             cache.NotePipelineAbsent();
             return {};
         }
+        // Render pipelines compile in turn, since concurrent ones corrupt the archive's serialization.
         state = NS::TransferPtr(cache.PipelineCompiler()->newRenderPipelineState(descriptor.get(), cache.CompileOptions(), &error));
     }
-    if (!state) throw std::runtime_error(std::format("Failed to create the {} pipeline for '{}':\n{}", family, primary.Name, error ? error->localizedDescription()->utf8String() : "unknown"));
+    if (!state) throw std::runtime_error(std::format("Failed to create the {} pipeline for '{}':\n{}", family, primary.Name, ErrorText(error)));
     if (!archive_hit) cache.NotePipelineCreated();
     auto intersections = fragment ? MakeIntersectionTable(cache, *fragment, state.get(), MTL::RenderStageFragment) : nullptr;
     return {std::move(state), MakeDepthState(cache, depth), std::move(intersections)};
@@ -396,10 +410,15 @@ ComputePipeline::ComputePipeline(LibraryCache &cache, FunctionRef fn, const NS::
             cache.NotePipelineAbsent();
             return;
         }
+        if (!cache.BindsPipelines()) {
+            cache.CompileInBackground(descriptor.get(), std::format("compute pipeline for '{}'", fn.Name));
+            cache.NotePipelineCreated();
+            return;
+        }
         PipelineState = NS::TransferPtr(cache.PipelineCompiler()->newComputePipelineState(descriptor.get(), cache.CompileOptions(), &error));
     }
     if (!PipelineState) {
-        throw std::runtime_error(std::format("Failed to create the compute pipeline for '{}':\n{}", fn.Name, error ? error->localizedDescription()->utf8String() : "unknown"));
+        throw std::runtime_error(std::format("Failed to create the compute pipeline for '{}':\n{}", fn.Name, ErrorText(error)));
     }
     if (!archive_hit) cache.NotePipelineCreated();
     Intersections = MakeIntersectionTable(cache, fn, PipelineState.get());

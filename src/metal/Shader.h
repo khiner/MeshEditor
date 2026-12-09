@@ -5,6 +5,8 @@
 #include "metal/MetalSchema.h"
 #include "metal/MslSource.h"
 
+#include <future>
+
 #include <Metal/MTLComputePipeline.hpp>
 #include <Metal/MTLLibrary.hpp>
 #include <Metal/MTLRenderPipeline.hpp>
@@ -30,7 +32,7 @@ struct FunctionConstant {
 enum class ArchiveMode : uint8_t {
     Read, // Creates pipelines from the archive and compiles the rest.
     ReadOnly, // Creates pipelines from the archive only, and leaves one it lacks without a state.
-    Write, // Compiles every pipeline, reusing the archive's binaries, for `WriteArchive` to replace the archive with.
+    Write, // Compiles every pipeline, compute pipelines concurrently, reusing the archive's binaries, for `WriteArchive` to replace the archive with.
 };
 
 // Caches shader libraries until their source or included files change, and creates Metal 4 pipelines through one pipeline archive.
@@ -48,18 +50,21 @@ struct LibraryCache {
     // Runs `create` with pipelines created only from the set's archive or this cache's, and returns whether none was absent.
     bool LoadSet(std::string_view name, const std::function<void()> &create);
     // Writes the set's archive from the pipelines `create` makes through the cache it receives, on any thread, and returns whether it wrote one.
-    // Past the directory's size limit, the least recently loaded archives are deleted.
+    // Set archives not loaded within the last 30 days are deleted.
     bool CompileSet(std::string_view name, const std::function<void(LibraryCache &)> &create) const;
     void Clear();
-    // Replaces the archive with every pipeline this write-mode cache created.
+    // Replaces the archive with every pipeline this write-mode cache created, and throws for a pipeline that failed to compile.
     // Call it once, after the last pipeline.
     bool WriteArchive();
 
     MTL4::Compiler *PipelineCompiler() const { return Compiler.get(); }
     MTL4::CompilerTaskOptions *CompileOptions() const { return Lookup.get(); }
     bool ArchiveOnly() const { return Mode == ArchiveMode::ReadOnly || LoadingSet; }
-    // False for the cache that compiles a set, whose pipelines no command binds.
-    bool BindsPipelines() const { return !CompileOnly; }
+    // False for a write-mode cache, whose pipelines compile only into its archive.
+    bool BindsPipelines() const { return Mode != ArchiveMode::Write; }
+    // Starts compiling a compute pipeline for the archive, which `WriteArchive` waits for.
+    // `what` identifies the pipeline in a compile error.
+    void CompileInBackground(MTL4::ComputePipelineDescriptor *, std::string what);
     NS::SharedPtr<MTL::ComputePipelineState> FindComputePipeline(const MTL4::ComputePipelineDescriptor *) const;
     NS::SharedPtr<MTL::RenderPipelineState> FindRenderPipeline(const MTL4::PipelineDescriptor *) const;
     void NotePipelineCreated() { ++CompileMisses; }
@@ -82,7 +87,6 @@ private:
     std::unordered_map<std::string, Entry> Entries;
     std::filesystem::path ArchivePath, SetsDir;
     ArchiveMode Mode;
-    bool CompileOnly{false};
     bool LoadingSet{false};
     bool Absent{false}; // Whether the set that is loading lacks a pipeline.
     NS::SharedPtr<MTL4::PipelineDataSetSerializer> Serializer;
@@ -90,6 +94,7 @@ private:
     NS::SharedPtr<MTL4::Archive> Archive; // Read modes look pipelines up here.
     NS::SharedPtr<MTL4::Archive> SetArchive; // The archive of the set that is loading, which lookups try first.
     NS::SharedPtr<MTL4::CompilerTaskOptions> Lookup; // Write mode compiles with the archive as a lookup archive.
+    std::vector<std::future<std::string>> Compiles; // Each background compile's error, or empty.
     mutable uint32_t ArchiveHits{};
     uint32_t CompileMisses{};
     uint32_t BinaryLibraries{}, SourceLibraries{};
@@ -144,7 +149,7 @@ struct RenderPipeline {
     NS::SharedPtr<MTL::RenderPipelineState> PipelineState;
     NS::SharedPtr<MTL::DepthStencilState> DepthStencilState;
     // The table of the fragment function's intersection function, which `Bind` binds at `BufferIndex_Intersections`.
-    // A compile cache's pipeline has none.
+    // A write-mode cache's pipeline has none.
     std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> Intersections;
 };
 
@@ -166,7 +171,7 @@ struct ComputePipeline {
 
     NS::SharedPtr<MTL::ComputePipelineState> PipelineState;
     // The table of the function's intersection function, which `Bind` binds at `BufferIndex_Intersections`.
-    // A compile cache's pipeline has none.
+    // A write-mode cache's pipeline has none.
     std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> Intersections;
 };
 
