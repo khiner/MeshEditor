@@ -37,6 +37,11 @@ const std::vector<state::Entity> *ReferenceList(const state::Registry &r, SceneR
     if (reference.Kind == ReferenceKind::TriggerMember) return &r.get<const TriggerNodes>(e).Nodes;
     if (reference.Kind == ReferenceKind::FilterSystem) return &r.get<const ::CollisionFilter>(e).Systems;
     if (reference.Kind == ReferenceKind::FilterCollideSystem) return &r.get<const ::CollisionFilter>(e).CollideSystems;
+    if (reference.Kind == ReferenceKind::ExcludedNode) {
+        static const std::vector<state::Entity> None;
+        const auto *exclusions = r.try_get<const CollisionExclusions>(e);
+        return exclusions ? &exclusions->Nodes : &None;
+    }
     return nullptr;
 }
 void ForEachReference(const state::Registry &r, state::Entity e, auto &&visit) {
@@ -67,6 +72,10 @@ void ForEachReference(const state::Registry &r, state::Entity e, auto &&visit) {
     if (r.all_of<ColliderMaterial>(e)) {
         add(ReferenceKind::PhysicsMaterial);
         add(ReferenceKind::CollisionFilter);
+    }
+    if (r.any_of<PhysicsMotion, ColliderShape>(e)) {
+        const auto *exclusions = r.try_get<const CollisionExclusions>(e);
+        add_list(ReferenceKind::ExcludedNode, exclusions ? exclusions->Nodes.size() : 0u);
     }
     if (r.all_of<PhysicsJoint>(e)) {
         add(ReferenceKind::JointBody);
@@ -101,7 +110,8 @@ decltype(auto) ReferenceTarget(ReferenceKind kind, auto &&visit) {
         case FilterCollideSystem: return visit.template operator()<CollisionSystem>();
         case Constraint:
         case JointBody:
-        case TriggerMember: return visit.template operator()<Transform>();
+        case TriggerMember:
+        case ExcludedNode: return visit.template operator()<Transform>();
         case Material: return visit.template operator()<::Material>();
         case Image: return visit.template operator()<::Image>();
     }
@@ -121,6 +131,7 @@ bool Accepts(const state::Registry &r, SceneReference reference, state::Entity e
     if (reference.Kind == Skin) return r.get<const ArmatureObject>(e).Entity == r.get<const ArmatureModifier>(reference.Owner).ArmatureEntity;
     if (reference.Kind == Geometry) return e != reference.Owner && DrawnGeometry(r, e) != state::Null;
     if (reference.Kind == ColliderMesh) return DrawnGeometry(r, e) != state::Null;
+    if (reference.Kind == ExcludedNode) return e != reference.Owner && r.any_of<PhysicsMotion, ColliderShape>(e);
     return true;
 }
 
@@ -156,7 +167,8 @@ state::Entity StoredValue(const state::Registry &r, SceneReference reference) {
         }
         case TriggerMember:
         case FilterSystem:
-        case FilterCollideSystem: std::unreachable();
+        case FilterCollideSystem:
+        case ExcludedNode: std::unreachable();
     }
     std::unreachable();
 }
@@ -276,7 +288,7 @@ bool NodesSettled(const state::Registry &r) {
 std::string ReferenceLabel(const state::Registry &r, SceneReference reference) {
     using enum ReferenceKind;
     if (reference.Kind == Image) return TextureLabel(reference.Index);
-    constexpr std::array labels{"Parent", "Geometry", "Skin armature", "Constraint target", "Collider geometry", "Physics material", "Collision filter", "Joint body", "Joint description", "Trigger filter", "Trigger member", "Material slot", "Image", "Subgraph", "Member system", "Collide system"};
+    constexpr std::array labels{"Parent", "Geometry", "Skin armature", "Constraint target", "Collider geometry", "Physics material", "Collision filter", "Joint body", "Joint description", "Trigger filter", "Trigger member", "Material slot", "Image", "Subgraph", "Member system", "Collide system", "Excluded node"};
     std::string label{labels[uint8_t(reference.Kind)]};
     if (reference.Kind == FilterCollideSystem && r.get<const ::CollisionFilter>(reference.Owner).Mode == CollideMode::Blocklist) label = "Blocked system";
     if (const auto *list = ReferenceList(r, reference)) {
@@ -325,6 +337,14 @@ std::vector<SceneReference> ReferencesTo(const state::Registry &r, state::Entity
 
 namespace action::nodes {
 using namespace graph;
+
+namespace {
+// Removes the list's entry at the index, and appends the source unless it is null or already listed.
+void AssignEntry(std::vector<state::Entity> &list, uint32_t index, state::Entity source) {
+    if (index < list.size()) list.erase(list.begin() + index);
+    if (source != state::Null && !std::ranges::contains(list, source)) list.push_back(source);
+}
+} // namespace
 void Apply(state::Registry &r, const AssignReference &a) {
     if (!ReferenceAccepts(r, a.Reference, a.Source)) return Fail(r, "The source does not match this scene input");
     // An instance's subgraph is its own, and any other reference of a copy is its source's.
@@ -370,11 +390,15 @@ void Apply(state::Registry &r, const AssignReference &a) {
         case TriggerFilter: action::Apply(r, Core{UpdateOf<&TriggerNodes::CollisionFilterEntity>(e, source)}); break;
         // A list reference replaces its entry, or removes it for no source, and the reference past the last entry adds one.
         case TriggerMember:
-            r.patch<TriggerNodes>(e, [&](auto &trigger) {
-                if (index < trigger.Nodes.size()) trigger.Nodes.erase(trigger.Nodes.begin() + index);
-                if (source != state::Null && !std::ranges::contains(trigger.Nodes, source)) trigger.Nodes.push_back(source);
-            });
+            r.patch<TriggerNodes>(e, [&](auto &trigger) { AssignEntry(trigger.Nodes, index, source); });
             break;
+        case ExcludedNode: {
+            auto nodes = *ReferenceList(r, a.Reference);
+            AssignEntry(nodes, index, source);
+            if (nodes.empty()) r.remove<CollisionExclusions>(e);
+            else r.emplace_or_replace<CollisionExclusions>(e, std::move(nodes));
+            break;
+        }
         case FilterSystem:
         case FilterCollideSystem: {
             using Toggle = physics::ToggleFilterEntity;

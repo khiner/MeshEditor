@@ -9,7 +9,7 @@ void RegisterPhysics(Tables &tables) {
         tables,
         TypeList<
             PhysicsSimulationSettings, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription, PhysicsMotion,
-            ColliderShape, ColliderMaterial, ColliderPolicy, PhysicsVelocity, TriggerTag, TriggerNodes, PhysicsJoint>{},
+            ColliderShape, ColliderMaterial, ColliderPolicy, PhysicsVelocity, TriggerTag, TriggerNodes, PhysicsJoint, CollisionExclusions>{},
         TypeList<>{},
         TypeList<PhysicsBodyHandle, PhysicsConstraintHandle, BodyPoseCache, MeshColliderList, ColliderListedUnder>{}
     );

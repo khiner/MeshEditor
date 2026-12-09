@@ -124,6 +124,10 @@ std::optional<Prim> DefaultPrim(const Stage &stage) { return Found<Prim>(&stage,
 std::optional<Prim> PrimAt(const Stage &stage, std::string_view path) { return Found<Prim>(&stage, usd_prim_at(stage.Handle.get(), ToText(path))); }
 
 std::string Path(Prim prim) { return ReadString(usd_prim_path, prim.Owner->Handle.get(), prim.Index); }
+bool HasPrefix(std::string_view path, std::string_view prefix) {
+    if (prefix == "/") return path.starts_with('/');
+    return path.starts_with(prefix) && (path.size() == prefix.size() || path[prefix.size()] == '/' || path[prefix.size()] == '.');
+}
 std::string PrimIdentifier(Prim prim) {
     const auto path = Path(prim);
     return path.substr(path.rfind('/') + 1u);

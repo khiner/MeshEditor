@@ -882,6 +882,11 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
         }
         return "-";
     };
+    // A joint's body is the body of its frame's node, else the node as a static collider, as UsdPhysics resolves it.
+    const auto joint_body_path = [&](uint32_t node) {
+        const auto body = body_path(node);
+        return body == "-" && std::ranges::contains(physics.Colliders, node, &usd::PhysicsCollider::Node) ? scene.Nodes[node].Path : body;
+    };
     const auto material_line = [&](std::string_view path) -> std::vector<std::string_view> {
         const auto found = prims.find(path);
         if (found == prims.end()) return {};
@@ -898,6 +903,10 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
     // A scene that holds MeshEditor's collision systems gives each collider the filter of one of its groups, named as the group.
     const bool held = std::ranges::any_of(prims, [](const auto &entry) { return entry.second.Defaults.contains("mesheditor:collisionSystems"); });
     bool scene_seen{false};
+    // The nodes each body, collider and articulation prim stands for in filtered pairs, and the filtered pairs of each prim.
+    // A prim's body or collider node is the one the scene reads for it, and an articulation's are its bodies' nodes.
+    std::map<std::string_view, std::set<uint32_t>, std::less<>> pair_nodes;
+    std::map<std::string_view, std::vector<std::string_view>, std::less<>> filtered;
     for (const auto &[path, prim] : prims) {
         for (const auto &line : prim.Computed) {
             if (!line.starts_with("~ physics ")) continue;
@@ -915,10 +924,12 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
                 const auto body = node == node_of.end() ? physics.Bodies.end() : std::ranges::find(physics.Bodies, node->second, &usd::PhysicsBody::Node);
                 if ((body != physics.Bodies.end()) != (w[4] == "1")) return fail("body presence differs");
                 if (body != physics.Bodies.end() && body->Motion.IsKinematic != (w[6] == "1")) return fail("kinematic differs");
+                if (body != physics.Bodies.end()) pair_nodes[path].insert(body->Node);
             } else if (w[2] == "collider") {
                 const auto collider = std::ranges::find(physics.Colliders, path, &usd::PhysicsCollider::Path);
                 if ((collider != physics.Colliders.end()) != (w[at("enabled") + 1u] == "1")) return fail("collider presence differs");
                 if (collider == physics.Colliders.end()) continue;
+                pair_nodes[path].insert(collider->Node);
                 const auto kind = w[3];
                 const std::array<double, 3> local_scale{Num(w[at("scale") + 1u]), Num(w[at("scale") + 2u]), Num(w[at("scale") + 3u])};
                 const bool unscaled = local_scale == std::array<double, 3>{1, 1, 1};
@@ -989,7 +1000,7 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
                     for (uint32_t c = 0; c < 3; ++c) {
                         if (!Near(Num(w[k + c]), p[c] / scale)) return fail(std::format("frame {} differs", i));
                     }
-                    if (frame.Node != usd::NoIndex ? body_path(frame.Node) != w[at(std::format("body{}", i)) + 1u] : w[at(std::format("body{}", i)) + 1u] != "-") return fail(std::format("body {} differs", i));
+                    if (frame.Node != usd::NoIndex ? joint_body_path(frame.Node) != w[at(std::format("body{}", i)) + 1u] : w[at(std::format("body{}", i)) + 1u] != "-") return fail(std::format("body {} differs", i));
                 }
                 const auto kind = w[3];
                 if (kind != "RevoluteJoint" && kind != "PrismaticJoint" && kind != "SphericalJoint") continue;
@@ -1030,12 +1041,30 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
                     if (!Near(Num(w[d + 5u]) * mass * gain, drive->Stiffness) || !Near(Num(w[d + 6u]) * mass * gain, drive->Damping)) return fail("drive gains differ");
                     if (!Near(std::isfinite(force_limit) && force_limit < 3e38 ? force_limit * kilograms * (linear ? scale : scale * scale) : std::numeric_limits<float>::max(), drive->MaxForce)) return fail("drive force limit differs");
                 }
+            } else if (w[2] == "filtered") {
+                filtered[path] = {w.begin() + 3, w.end()};
+            } else if (w[2] == "articulation") {
+                for (const auto body : std::span{w}.subspan(4)) {
+                    if (const auto found = node_of.find(body); found != node_of.end()) pair_nodes[path].insert(found->second);
+                }
             } else if (w[2] == "group") {
                 const auto merge = w[w.size() - 1u];
                 if (held ? !std::ranges::contains(physics.Filters, group_name(path), &usd::PhysicsFilter::Name) : !std::ranges::contains(physics.Systems, merge == "-" ? group_name(path) : merge)) return fail("collision system is missing");
             }
         }
     }
+    std::map<uint32_t, std::set<uint32_t>> expected, read;
+    for (const auto &[path, targets] : filtered) {
+        for (const auto target : targets) {
+            for (const auto owner : pair_nodes[path]) {
+                for (const auto other : pair_nodes[target]) {
+                    if (owner != other) expected[owner].insert(other);
+                }
+            }
+        }
+    }
+    for (const auto &exclusion : physics.Exclusions) read[exclusion.Node].insert(exclusion.Nodes.begin(), exclusion.Nodes.end());
+    if (read != expected) return "filtered pairs differ";
     return {};
 }
 

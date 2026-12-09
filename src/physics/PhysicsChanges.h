@@ -10,4 +10,5 @@ struct PhysicsChanges {
     state::DirtySet Scenes; // A scene was created or destroyed, kept until physics::ProcessChanges reads it.
     state::DirtySet Geometry, BodyMesh, ColliderPolicy;
     state::DirtySet Colliders; // A collider shape was created, changed or destroyed.
+    state::DirtySet Exclusions; // A node's collision exclusions were created, changed or destroyed.
 };

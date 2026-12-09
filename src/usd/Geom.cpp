@@ -10,10 +10,6 @@
 
 namespace usd {
 namespace {
-bool HasPrefix(std::string_view path, std::string_view prefix) {
-    if (prefix == "/") return path.starts_with('/');
-    return path.starts_with(prefix) && (path.size() == prefix.size() || path[prefix.size()] == '/' || path[prefix.size()] == '.');
-}
 
 // Whether a path element matches a glob of `*`, `?` and `[...]` classes.
 bool Glob(std::string_view pattern, std::string_view text) {

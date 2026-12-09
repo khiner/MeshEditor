@@ -72,6 +72,11 @@ rbp::BodyDesc DescribeBody(RbpBody &result, const Transform &node, std::optional
         .Sensor = sensor,
     };
 }
+// Gives the body the shape, keeping its mass.
+void HoldShape(rbp::World &world, rbp::Index body, rbp::Index shape) {
+    const auto mass = world.Masses[body];
+    if (!world.SetBodyShape(body, shape, 1, rbp::AuthoredMass{0, {0, 0, 0}}) || !world.SetBodyMass(body, mass)) throw std::runtime_error("RBP could not replace the body's colliders.");
+}
 void StoreInitialState(rbp::World &world, RbpBody &body, const rbp::BodyDesc &desc) {
     body.InitialPose = desc.Pose;
     body.InitialVelocity = desc.Velocity;
@@ -97,6 +102,7 @@ RbpBody BuildRbpBody(rbp::World &world, std::span<const rbp::Index> colliders, c
             mass.LinearDamping = desc.LinearDamping;
             mass.AngularDamping = desc.AngularDamping;
             if (previous->Shape != rbp::NoIndex) world.RemoveShape(previous->Shape);
+            if (previous->FrameShape.value_or(rbp::NoIndex) != rbp::NoIndex) world.RemoveShape(*previous->FrameShape);
         } else {
             result.Body = world.AddBody(desc);
             if (result.Body == rbp::NoIndex) throw std::runtime_error("RBP could not allocate the body.");
@@ -131,15 +137,22 @@ void ReshapeRbpBody(rbp::World &world, RbpBody &body, std::span<const rbp::Index
     rbp::Pose cooked = rbp::IdentityPose;
     const auto shape = colliders.empty() ? rbp::NoIndex : world.AddCompound(colliders, &cooked);
     if (!colliders.empty() && shape == rbp::NoIndex) throw std::runtime_error("RBP could not allocate the body's colliders.");
-    const auto mass = world.Masses[body.Body];
-    if (!world.SetBodyShape(body.Body, shape, 1, rbp::AuthoredMass{0, {0, 0, 0}}) || !world.SetBodyMass(body.Body, mass)) {
+    try {
+        HoldShape(world, body.Body, shape);
+    } catch (...) {
         if (shape != rbp::NoIndex) world.RemoveShape(shape);
-        throw std::runtime_error("RBP could not replace the body's colliders.");
+        throw;
     }
-    if (body.Shape != rbp::NoIndex) world.RemoveShape(body.Shape);
-    body.Shape = shape;
-    body.CookedFrame = cooked;
+    if (body.FrameShape.value_or(rbp::NoIndex) != rbp::NoIndex) world.RemoveShape(*body.FrameShape);
+    body.FrameShape = shape;
     if (shape != rbp::NoIndex) world.Shapes[shape].Local = rbp::ComposePose(Inverse(body.Frame), cooked);
+}
+
+void RestoreRbpBodyShape(rbp::World &world, RbpBody &body) {
+    if (!body.FrameShape) return;
+    HoldShape(world, body.Body, body.Shape);
+    if (*body.FrameShape != rbp::NoIndex) world.RemoveShape(*body.FrameShape);
+    body.FrameShape.reset();
 }
 
 CachedPose RbpNodePose(rbp::Pose body_pose, rbp::Pose frame) {

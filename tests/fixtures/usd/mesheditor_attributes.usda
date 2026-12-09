@@ -231,9 +231,10 @@ def Xform "World"
     }
 
     def Cube "Wheel" (
-        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI", "PhysicsMassAPI"]
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI", "PhysicsMassAPI", "PhysicsFilteredPairsAPI"]
     )
     {
+        rel physics:filteredPairs = </World/Ground/Collider>
         float mesheditor:angularDamping = 0.5
         float3 mesheditor:diagonalInertia = (0, 1, 0)
         float mesheditor:gravityFactor = 0.25
@@ -247,10 +248,11 @@ def Xform "World"
     }
 
     def Cube "Sensor" (
-        prepend apiSchemas = ["PhysicsCollisionAPI"]
+        prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsFilteredPairsAPI"]
         displayName = "Sensor.001"
     )
     {
+        rel physics:filteredPairs = </World/Wheel>
         bool mesheditor:trigger = 1
         double size = 200
         double3 xformOp:translate = (0, 100, -300)

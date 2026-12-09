@@ -28,6 +28,8 @@ inline rbp::Pose Inverse(rbp::Pose pose) {
 
 struct RbpBody {
     rbp::Index Body = rbp::NoIndex, Shape = rbp::NoIndex;
+    // The shape of a baked frame that the body holds in place of `Shape`, which is NoIndex for a frame without geometry.
+    std::optional<rbp::Index> FrameShape{};
     // Centre-of-mass and principal-axis frame in the node's rigid frame, in world metres.
     rbp::Pose Frame = rbp::IdentityPose;
     rbp::Pose CookedFrame = rbp::IdentityPose, InitialPose = rbp::IdentityPose;
@@ -45,8 +47,10 @@ RbpBody BuildRbpBody(rbp::World &, std::span<const rbp::Index> colliders, const 
 // Restore initial states and reset dynamics before advancing.
 void UpdateRbpBody(rbp::World &, RbpBody &, const Transform &, std::optional<const PhysicsMotion &>, std::optional<const PhysicsVelocity &>);
 
-// Replace the body's colliders with copies of these during a simulation, keeping its pose, velocity, mass and mass frame.
+// Give the body copies of these colliders as its frame shape during a simulation, keeping its cooked shape, pose, velocity, mass and mass frame.
 void ReshapeRbpBody(rbp::World &, RbpBody &, std::span<const rbp::Index> colliders);
+// Give the body its cooked shape back in place of its frame shape.
+void RestoreRbpBodyShape(rbp::World &, RbpBody &);
 
 CachedPose RbpNodePose(rbp::Pose body_pose, rbp::Pose frame);
 

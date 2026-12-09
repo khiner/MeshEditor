@@ -406,7 +406,8 @@ class Dumper:
 
 def physics_lines(stage):
     """The `~ physics` lines of each prim the UsdPhysics parser reads, by path, in the stage's units and frame.
-    A joint's frames are the world positions of its local positions in the space of their relationship targets."""
+    A joint's frames are the world positions of its local positions in the space of their relationship targets.
+    A prim's filtered pairs, which the parser gives each of its body, collider and articulation, appear once."""
     lines = {}
     paths = lambda targets: " ".join(sorted(str(p) for p in targets)) or "-"
     vector = lambda v: " ".join(number(x) for x in v)
@@ -416,6 +417,9 @@ def physics_lines(stage):
         kind = str(kind).split(".")[-1]
         for path, desc in zip(prim_paths, descs):
             out = lines.setdefault(str(path), [])
+            filtered = getattr(desc, "filteredCollisions", None)
+            if filtered and not any(line.startswith("~ physics filtered ") for line in out):
+                out.append("~ physics filtered %s" % paths(filtered))
             if kind == "Scene":
                 out.append("~ physics scene gravity %s %s" % (vector(desc.gravityDirection), number(desc.gravityMagnitude)))
             elif kind == "RigidBodyMaterial":
@@ -448,7 +452,7 @@ def physics_lines(stage):
             elif kind == "CollisionGroup":
                 out.append("~ physics group filtered %s invert %s merge %s" % (paths(desc.filteredGroups), number(bool(desc.invertFilteredGroups)), desc.mergeGroupName or "-"))
             elif kind == "Articulation":
-                out.append("~ physics articulation")
+                out.append("~ physics articulation bodies %s" % paths(p for p in desc.articulatedBodies if str(p)))
     return lines
 
 

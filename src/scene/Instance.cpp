@@ -35,7 +35,7 @@
 #include <stdexcept>
 
 namespace {
-using Values = TypeList<Transform, Name, Path, ObjectKind, ObjectGeometry, Visibility, ScaleLocked, Perspective, Orthographic, SceneLight, ArmatureObject, BoneJoint, BoneSubPartOf, BoneJointEntities, SubElementOf, ArmatureModifier, BoneIndex, BoneDisplayScale, BoneAttachment, BoneDelta, BoneConstraints, PhysicsMotion, PhysicsVelocity, ColliderShape, ColliderMaterial, ColliderPolicy, TriggerTag, TriggerNodes, PhysicsJoint, Striker, ModalSoundControls, ContactSurface, SurfaceSoundControls, AcousticMaterial, SoundVerticesModel, ModalGain, ModalTuning, ModalSolveSettings, MassProperties, RealImpactMicrophone, RealImpactActiveMicrophone>;
+using Values = TypeList<Transform, Name, Path, ObjectKind, ObjectGeometry, Visibility, ScaleLocked, Perspective, Orthographic, SceneLight, ArmatureObject, BoneJoint, BoneSubPartOf, BoneJointEntities, SubElementOf, ArmatureModifier, BoneIndex, BoneDisplayScale, BoneAttachment, BoneDelta, BoneConstraints, PhysicsMotion, PhysicsVelocity, ColliderShape, ColliderMaterial, ColliderPolicy, TriggerTag, TriggerNodes, PhysicsJoint, CollisionExclusions, Striker, ModalSoundControls, ContactSurface, SurfaceSoundControls, AcousticMaterial, SoundVerticesModel, ModalGain, ModalTuning, ModalSolveSettings, MassProperties, RealImpactMicrophone, RealImpactActiveMicrophone>;
 // What a copy reads through its source, and holds itself once it stops being a copy.
 using Shared = TypeList<AnimationClips, VertexSamples, ModalModes, ModalEigenSummary, RealImpactVertices>;
 

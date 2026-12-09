@@ -1182,6 +1182,7 @@ state::Entity Mechanism(GraphFixture &f) {
     f.R.emplace<JointDescription>(description);
     f.R.emplace<PhysicsJoint>(a, b, description);
     f.R.emplace<TriggerNodes>(root, std::vector{a, b});
+    f.R.emplace<CollisionExclusions>(a, std::vector{b});
     ModalModes modes;
     modes.Freqs = {440};
     modes.T60s = {1};
@@ -2291,6 +2292,9 @@ void Timed(GraphFixture &f, const TimedGraph &row) {
 // A static hull collider fit to a graph's cooked mesh, under a falling cube, bakes the same reached by playing frame by frame as reached by one jump, and a jump back reads the baked frames.
 // Playing bakes one more frame each tick and keeps the frames baked before it.
 // A collider whose mesh reads the time bakes each frame with that frame's geometry.
+// A cube that excludes the collider bakes the fall it takes with no collider.
+// Restoring a removed collider with an undo and clearing the exclusion bake the landing again.
+// A collider restored while the timeline starts at another frame bakes the landing again once the start frame returns.
 void TimeCollider(GraphFixture &f, const GraphDescription &graph) {
     using action::timeline::SetFrame, action::timeline::TogglePlay;
     auto &r = f.R;
@@ -2329,6 +2333,25 @@ void TimeCollider(GraphFixture &f, const GraphDescription &graph) {
     expect(same(poses(), jumped));
     f.Do(SetFrame{5});
     expect(physics::BakedThrough(r) == uint32_t(Last));
+
+    const graph::SceneReference excluded{body, graph::ReferenceKind::ExcludedNode, 0};
+    f.Do(action::nodes::AssignReference{excluded, f.Object(mesh)});
+    expect(r.get<const CollisionExclusions>(body).Nodes == std::vector{f.Object(mesh)});
+    f.Do(SetFrame{Last});
+    const auto through = poses();
+    expect(!same(through, jumped));
+    f.Do(action::physics::SetMotionType{action::physics::SetMotionType::Type::None, f.Object(mesh)});
+    expect(same(poses(), through));
+    f.Undo();
+    expect(r.all_of<ColliderShape>(f.Object(mesh)));
+    f.Do(action::nodes::AssignReference{excluded, state::Null});
+    expect(!r.all_of<CollisionExclusions>(body));
+    expect(same(poses(), jumped));
+    f.Do(action::timeline::SetStartFrame{5});
+    f.Do(action::physics::SetMotionType{action::physics::SetMotionType::Type::None, f.Object(mesh)});
+    f.Undo();
+    f.Do(action::timeline::SetStartFrame{1});
+    expect(same(poses(), jumped));
 }
 
 constexpr std::array<std::pair<std::string_view, AttributeDomain>, 4> DomainNames{{{"vertex", AttributeDomain::Vertex}, {"edge", AttributeDomain::Edge}, {"face", AttributeDomain::Face}, {"corner", AttributeDomain::Corner}}};

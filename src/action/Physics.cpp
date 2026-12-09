@@ -30,7 +30,7 @@ void Apply(state::Registry &r, const Action &action) {
                         const bool want_motion = a.Value == Type::Kinematic || a.Value == Type::Dynamic;
                         const bool want_collider = a.Value == Type::Static || want_motion;
                         if (!want_motion) r.remove<PhysicsMotion>(e);
-                        if (!want_collider) r.remove<ColliderShape>(e);
+                        if (!want_collider) r.remove<ColliderShape, CollisionExclusions>(e);
                         if (want_collider && !r.all_of<ColliderShape>(e)) {
                             r.emplace<ColliderShape>(e);
                             r.emplace<ColliderPolicy>(e);

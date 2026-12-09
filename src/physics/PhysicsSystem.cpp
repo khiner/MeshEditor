@@ -15,6 +15,7 @@
 #include "mesh/Neighborhood.h"
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
+#include "timeline/Timeline.h"
 #include "viewport/ViewportEvents.h"
 
 #include <map>
@@ -289,6 +290,8 @@ rbp::WorldLimits Limits(const state::Registry &r) {
     const uint32_t colliders = uint32_t(r.view<const ColliderShape>().size());
     const uint32_t motions = uint32_t(r.view<const PhysicsMotion>().size());
     const auto joints = uint32_t(r.view<const PhysicsJoint>().size());
+    uint32_t excluded = 0;
+    for (const auto [_, exclusions] : r.view<const CollisionExclusions>().each()) excluded += uint32_t(exclusions.Nodes.size());
     uint64_t hulls = 0, vertices = 1, triangles = 1;
     for (const auto [e, collider] : r.view<const ColliderShape>().each()) {
         if (std::holds_alternative<physics::TriangleMesh>(collider.Shape)) {
@@ -307,6 +310,7 @@ rbp::WorldLimits Limits(const state::Registry &r) {
         .Bodies = room(colliders + motions + 1, HeadroomColliders + 1),
         .Shapes = room(4 * colliders + motions + 4, 4 * HeadroomColliders + 4),
         .Joints = std::max(8u, joints + joints / 2),
+        .ExcludedPairs = std::max(8u, excluded + excluded / 2),
         .ShapeVertices = room(vertices * 3, HeadroomColliders * rbp::MaxHullVertices * 3),
         .HullFaces = room(hulls * 384, HeadroomColliders * 384),
         .Triangles = room(triangles * 3, HeadroomColliders * 4 * 3),
@@ -333,12 +337,12 @@ struct LeafMeshes {
     std::map<uint32_t, std::vector<vec3>> Positions;
     std::map<uint32_t, std::vector<uint32_t>> Triangles;
 };
-// Reads the records of the leaves of every list in one gather each for positions and triangles.
-LeafMeshes ReadLeafMeshes(const state::Registry &r, auto &&leaf_lists) {
+// Reads the records of the leaves of every list that `read` does not hold, in one gather each for positions and triangles.
+LeafMeshes ReadLeafMeshes(const state::Registry &r, auto &&leaf_lists, LeafMeshes read = {}) {
     std::vector<uint32_t> positioned, triangulated;
     for (const auto &leaves : leaf_lists) {
         for (const auto &leaf : leaves) {
-            if (const auto mesh = LeafMesh(r, leaf)) {
+            if (const auto mesh = LeafMesh(r, leaf); mesh && !read.Positions.contains(mesh->first)) {
                 positioned.push_back(mesh->first);
                 if (mesh->second) triangulated.push_back(mesh->first);
             }
@@ -350,7 +354,6 @@ LeafMeshes ReadLeafMeshes(const state::Registry &r, auto &&leaf_lists) {
     const auto &pipelines = GetMeshPipelines(r);
     auto positions = OrdinalPositions(meshes, pipelines, positioned);
     auto triangles = OrdinalTriangles(meshes, pipelines, triangulated);
-    LeafMeshes read;
     for (uint32_t i = 0; i < positioned.size(); ++i) read.Positions.emplace(positioned[i], std::move(positions[i]));
     for (uint32_t i = 0; i < triangulated.size(); ++i) read.Triangles.emplace(triangulated[i], std::move(triangles[i]));
     return read;
@@ -390,9 +393,9 @@ physics::RbpBody CookBody(PhysicsState &s, const state::Registry &r, const LeafM
     }
 }
 
-// Gives the bodies whose colliders fit or cook from time-dependent meshes the collider geometry of the frame.
-void ShapeTimeBodies(PhysicsState &s, state::Registry &r, int frame) {
-    if (r.view<const graph::TimeReads>().empty()) return;
+// The bodies whose colliders are listed under time-dependent meshes, and those meshes, each sorted.
+std::pair<std::vector<state::Entity>, std::vector<state::Entity>> TimeBodies(const PhysicsState &s, const state::Registry &r) {
+    if (r.view<const graph::TimeReads>().empty()) return {};
     std::vector<state::Entity> bodies, meshes;
     for (const auto mesh : TimeDependentMeshes(r)) {
         for (const auto collider : MeshCollidersOf(r, mesh)) {
@@ -402,10 +405,21 @@ void ShapeTimeBodies(PhysicsState &s, state::Registry &r, int frame) {
             }
         }
     }
-    if (bodies.empty()) return;
     SortUnique(bodies);
     SortUnique(meshes);
-    // A graph without a result at the frame leaves its mesh without geometry.
+    return {std::move(bodies), std::move(meshes)};
+}
+
+// Time-dependent meshes, sorted, with their geometry at one frame under each mesh's drawn record id, and the bounds of each mesh the frame gives geometry.
+struct FrameMeshes {
+    std::vector<state::Entity> Meshes;
+    LeafMeshes Geometry;
+    std::map<state::Entity, AABB> Bounds;
+};
+
+// Evaluates the meshes' graphs at the frame once for all of them.
+// A graph without a result at the frame leaves its mesh without geometry.
+FrameMeshes ReadFrameMeshes(state::Registry &r, std::vector<state::Entity> meshes, int frame) {
     std::vector<std::vector<vec3>> positions(meshes.size());
     std::vector<std::vector<uint32_t>> triangles(meshes.size());
     ReadAtFrame(r, meshes, frame, [&](std::span<const uint32_t> records) {
@@ -420,33 +434,45 @@ void ShapeTimeBodies(PhysicsState &s, state::Registry &r, int frame) {
             triangles[valid[k]] = std::move(read_triangles[k]);
         }
     });
-    // Each time leaf reads its mesh's geometry at the frame under the drawn record's id.
-    LeafMeshes frame_meshes;
-    std::map<state::Entity, AABB> bounds;
-    for (uint32_t i = 0; i < meshes.size(); ++i) {
-        const auto drawn = TryGetMesh(r, meshes[i])->GetStoreId();
-        frame_meshes.Positions.emplace(drawn, positions[i]);
-        frame_meshes.Triangles.emplace(drawn, triangles[i]);
-        if (positions[i].empty()) continue;
-        AABB box{positions[i].front(), positions[i].front()};
-        for (const auto &p : positions[i]) box = {Min(box.Min, p), Max(box.Max, p)};
-        bounds.emplace(meshes[i], box);
+    FrameMeshes read{.Meshes = std::move(meshes)};
+    for (uint32_t i = 0; i < read.Meshes.size(); ++i) {
+        if (!positions[i].empty()) {
+            AABB box{positions[i].front(), positions[i].front()};
+            for (const auto &p : positions[i]) box = {Min(box.Min, p), Max(box.Max, p)};
+            read.Bounds.emplace(read.Meshes[i], box);
+        }
+        const auto drawn = TryGetMesh(r, read.Meshes[i])->GetStoreId();
+        read.Geometry.Positions.emplace(drawn, std::move(positions[i]));
+        read.Geometry.Triangles.emplace(drawn, std::move(triangles[i]));
     }
+    return read;
+}
+
+// Fits each leaf listed under one of the meshes to that mesh's bounds at their frame.
+void FitLeaves(const state::Registry &r, const FrameMeshes &frame, const BodyInput &input, std::span<ColliderInput> leaves) {
+    for (uint32_t i = 0; i < leaves.size(); ++i) {
+        const auto *listed = r.try_get<const ColliderListedUnder>(input.Colliders[i]);
+        if (!listed || !std::ranges::binary_search(frame.Meshes, listed->MeshEntity)) continue;
+        const auto box = frame.Bounds.find(listed->MeshEntity);
+        if (auto shape = DeriveColliderShape(r, input.Colliders[i], box != frame.Bounds.end() ? std::optional{box->second} : std::nullopt)) leaves[i].Shape = std::move(*shape);
+    }
+}
+
+// Gives the bodies whose colliders fit or cook from time-dependent meshes the collider geometry of the frame.
+void ShapeTimeBodies(PhysicsState &s, state::Registry &r, int frame) {
+    auto [bodies, meshes] = TimeBodies(s, r);
+    if (bodies.empty()) return;
+    const auto read = ReadFrameMeshes(r, std::move(meshes), frame);
     auto &world = *s.World;
     for (const auto entity : bodies) {
         auto &record = s.Bodies.at(entity);
         std::vector<ColliderInput> leaves;
         auto input = ReadBody(s, r, entity, leaves);
         if (!input || input->Colliders != record.Input.Colliders) continue;
-        for (uint32_t i = 0; i < leaves.size(); ++i) {
-            const auto *listed = r.try_get<const ColliderListedUnder>(input->Colliders[i]);
-            if (!listed || !std::ranges::binary_search(meshes, listed->MeshEntity)) continue;
-            const auto box = bounds.find(listed->MeshEntity);
-            if (auto shape = DeriveColliderShape(r, input->Colliders[i], box != bounds.end() ? std::optional{box->second} : std::nullopt)) leaves[i].Shape = std::move(*shape);
-        }
+        FitLeaves(r, read, *input, leaves);
         std::vector<rbp::Index> shapes;
         try {
-            BuildLeafShapes(world, r, frame_meshes, *input, leaves, shapes);
+            BuildLeafShapes(world, r, read.Geometry, *input, leaves, shapes);
             physics::ReshapeRbpBody(world, record.Cooked, shapes);
         } catch (...) {
             world.RemoveShapes(shapes);
@@ -462,8 +488,44 @@ void ReleaseLeaves(PhysicsState &s, state::Entity body, std::span<const state::E
     }
 }
 
-void BuildBody(PhysicsState &s, state::Registry &r, const LeafMeshes &meshes, state::Entity entity, BodyInput input, std::vector<ColliderInput> leaves) {
-    const auto body = CookBody(s, r, meshes, input, leaves);
+// A body as its components describe it, and whether its shapes cook again.
+struct Pending {
+    state::Entity Entity;
+    BodyInput Input;
+    std::vector<ColliderInput> Leaves;
+    bool Recook = false;
+    // The leaves fit to their time-dependent meshes at the simulation's start frame, where that differs from `Leaves`.
+    std::optional<std::vector<ColliderInput>> Fit{};
+};
+std::span<const ColliderInput> CookLeaves(const Pending &p) { return p.Fit ? *p.Fit : p.Leaves; }
+
+// Reads the meshes that the bodies cook from in one gather, and the time-dependent ones at the simulation's start frame in one evaluation.
+// A body that reads a time-dependent mesh cooks from leaves fit to it at the start frame, so its cook is the same at every current frame.
+LeafMeshes ReadCookMeshes(const PhysicsState &s, state::Registry &r, std::span<Pending *const> bodies) {
+    std::vector<state::Entity> meshes;
+    if (!r.view<const graph::TimeReads>().empty()) {
+        const auto dependent = TimeDependentMeshes(r);
+        for (const auto *body : bodies) {
+            for (const auto collider : body->Input.Colliders) {
+                if (const auto *listed = r.try_get<const ColliderListedUnder>(collider); listed && std::ranges::binary_search(dependent, listed->MeshEntity)) meshes.push_back(listed->MeshEntity);
+            }
+        }
+        SortUnique(meshes);
+    }
+    const auto leaf_lists = bodies | std::views::transform([](const Pending *p) { return CookLeaves(*p); });
+    if (meshes.empty()) return ReadLeafMeshes(r, leaf_lists);
+    auto start = ReadFrameMeshes(r, std::move(meshes), int(s.CacheStartFrame));
+    for (auto *body : bodies) {
+        auto fit = body->Leaves;
+        FitLeaves(r, start, body->Input, fit);
+        if (fit != body->Leaves) body->Fit = std::move(fit);
+    }
+    return ReadLeafMeshes(r, leaf_lists, std::move(start.Geometry));
+}
+
+void BuildBody(PhysicsState &s, state::Registry &r, const LeafMeshes &meshes, Pending &&pending) {
+    auto &[entity, input, leaves, _, __] = pending;
+    const auto body = CookBody(s, r, meshes, input, CookLeaves(pending));
     s.World->SetBodyScope(body.Body, input.Scenes);
     for (const auto collider : input.Colliders) s.LeafOwners[collider] = entity;
     if (s.Entities.size() <= body.Body) s.Entities.resize(body.Body + 1, state::Null);
@@ -472,14 +534,6 @@ void BuildBody(PhysicsState &s, state::Registry &r, const LeafMeshes &meshes, st
     if (input.Motion) r.emplace_or_replace<BodyPoseCache>(entity, BodyPoseCache{{physics::RbpNodePose(body.InitialPose, body.Frame)}});
     s.Bodies.emplace(entity, BodyRecord{body, std::move(input), std::move(leaves)});
 }
-
-// A body as its components describe it, and whether its shapes cook again.
-struct Pending {
-    state::Entity Entity;
-    BodyInput Input;
-    std::vector<ColliderInput> Leaves;
-    bool Recook = false;
-};
 
 void BuildBodies(PhysicsState &s, state::Registry &r) {
     std::vector<Pending> pending;
@@ -491,8 +545,9 @@ void BuildBodies(PhysicsState &s, state::Registry &r) {
     };
     for (const auto entity : SortedEntities(r.view<const PhysicsMotion>())) read_body(entity);
     for (const auto entity : SortedEntities(r.view<const ColliderShape>())) read_body(entity);
-    const auto meshes = ReadLeafMeshes(r, pending | std::views::transform(&Pending::Leaves));
-    for (auto &[entity, input, body_leaves, _] : pending) BuildBody(s, r, meshes, entity, std::move(input), std::move(body_leaves));
+    const auto cooks = pending | std::views::transform([](Pending &p) { return &p; }) | std::ranges::to<std::vector>();
+    const auto meshes = ReadCookMeshes(s, r, cooks);
+    for (auto &body : pending) BuildBody(s, r, meshes, std::move(body));
 }
 
 void BuildJoint(PhysicsState &s, state::Registry &r, state::Entity entity) {
@@ -579,6 +634,27 @@ void BuildJoint(PhysicsState &s, state::Registry &r, state::Entity entity) {
     r.emplace_or_replace<PhysicsConstraintHandle>(entity, PhysicsConstraintHandle{handle});
 }
 
+// The pairs that collision exclusions keep apart: a body's node stands for its body, and a collider's node for its leaf of its body.
+std::vector<rbp::ExcludedPair> ExcludedPairs(const PhysicsState &s, const state::Registry &r) {
+    const auto side = [&](state::Entity node) -> std::optional<rbp::ExclusionSide> {
+        if (const auto it = s.Bodies.find(node); it != s.Bodies.end()) return rbp::ExclusionSide{it->second.Cooked.Body};
+        const auto owner = s.LeafOwners.find(node);
+        if (owner == s.LeafOwners.end()) return {};
+        const auto &body = s.Bodies.at(owner->second);
+        return rbp::ExclusionSide{body.Cooked.Body, rbp::Index(std::ranges::find(body.Input.Colliders, node) - body.Input.Colliders.begin())};
+    };
+    std::vector<rbp::ExcludedPair> pairs;
+    for (const auto [e, exclusions] : r.view<const CollisionExclusions>().each()) {
+        const auto a = side(e);
+        for (const auto node : exclusions.Nodes) {
+            const auto b = side(node);
+            if (a && b && a->Body != b->Body) pairs.push_back(*b < *a ? rbp::ExcludedPair{*b, *a} : rbp::ExcludedPair{*a, *b});
+        }
+    }
+    SortUnique(pairs);
+    return pairs;
+}
+
 void Rebuild(state::Registry &r) {
     const profile::CpuScope scope{"PhysicsRebuild"};
     auto &s = r.Resources.get<PhysicsState>();
@@ -588,6 +664,7 @@ void Rebuild(state::Registry &r) {
     UpdateMasks(s, r);
     s.World.emplace(*s.Context, Limits(r));
     BuildBodies(s, r);
+    if (!s.World->SetExcludedPairs(ExcludedPairs(s, r))) throw std::runtime_error("RBP could not hold the collision exclusions.");
     for (const auto entity : SortedEntities(r.view<const PhysicsJoint>())) {
         s.Joints.emplace(entity, ReadJoint(s, r, entity, r.get<const PhysicsJoint>(entity)));
         BuildJoint(s, r, entity);
@@ -610,7 +687,8 @@ const std::vector<state::Entity> &SampleOrder(PhysicsState &s, const state::Regi
 
 void Restart(PhysicsState &s, state::Registry &r) {
     const profile::CpuScope scope{"PhysicsReset"};
-    ShapeTimeBodies(s, r, int(s.CacheStartFrame));
+    // Each body takes back the shape it cooked from the start frame.
+    for (auto &record : s.Bodies | std::views::values) physics::RestoreRbpBodyShape(*s.World, record.Cooked);
     ClearContacts(s, r);
     RecomputeWorldTransforms(r, SampleOrder(s, r), {}, {});
     for (const auto &[entity, record] : s.Bodies) {
@@ -796,9 +874,16 @@ void ProcessChanges(state::Registry &r) {
     auto &s = r.Resources.get<PhysicsState>();
     const auto &inputs = changes.Input, &moved = changes.Transform, &geometry = changes.Geometry;
     const bool definitions = AnyChanged(changes.MaterialDef, changes.CollisionSystemDef, changes.CollisionFilterDef);
-    const bool scenes = !changes.Scenes.empty();
+    const bool scenes = !changes.Scenes.empty(), exclusions = !changes.Exclusions.empty();
     r.Resources.get<PhysicsChanges>().Scenes.clear();
-    if (inputs.empty() && moved.empty() && geometry.empty() && !definitions && !scenes && s.Destroyed.empty()) return;
+    // Bodies that read time-dependent meshes cook from the simulation's start frame, so a new start frame cooks them again.
+    const auto start_frame = uint32_t(r.get<const TimelineRange>(state::Document).StartFrame);
+    const bool started = start_frame != s.CacheStartFrame;
+    if (started) {
+        s.CacheStartFrame = start_frame;
+        s.Invalidate();
+    }
+    if (inputs.empty() && moved.empty() && geometry.empty() && !definitions && !scenes && !exclusions && !started && s.Destroyed.empty()) return;
     const auto destroyed = std::exchange(s.Destroyed, {});
     if (r.view<const PhysicsMotion>().empty() && r.view<const ColliderShape>().empty()) {
         if (s.World) Reset(s, r);
@@ -846,6 +931,8 @@ void ProcessChanges(state::Registry &r) {
     if (scenes) {
         for (const auto e : s.Bodies | std::views::keys) touch(e);
     }
+    const auto refit = started ? TimeBodies(s, r).first : std::vector<state::Entity>{};
+    candidates.append_range(refit);
     SortUnique(candidates);
 
     std::vector<state::Entity> removed;
@@ -865,13 +952,14 @@ void ProcessChanges(state::Registry &r) {
             continue;
         }
         const auto &record = it->second;
+        const bool refit_body = std::ranges::binary_search(refit, e);
         // Shapes that the time alone changed leave the body as its bake holds it.
-        if (*input == record.Input && leaves.size() == record.Leaves.size() && std::ranges::all_of(std::views::iota(0u, uint32_t(leaves.size())), [&](uint32_t i) {
+        if (!refit_body && *input == record.Input && leaves.size() == record.Leaves.size() && std::ranges::all_of(std::views::iota(0u, uint32_t(leaves.size())), [&](uint32_t i) {
                 auto leaf = leaves[i];
                 if (time_leaf(input->Colliders[i])) leaf.Shape = record.Leaves[i].Shape;
                 return leaf == record.Leaves[i];
             })) continue;
-        const bool recook = input->Colliders != record.Input.Colliders || std::ranges::any_of(leaves, mesh_edited) ||
+        const bool recook = refit_body || input->Colliders != record.Input.Colliders || std::ranges::any_of(leaves, mesh_edited) ||
             !std::ranges::equal(leaves, record.Leaves, [](const auto &a, const auto &b) { return a.Shape == b.Shape && a.Local == b.Local; });
         if (recook || *input != record.Input || leaves != record.Leaves) changed.push_back({e, std::move(*input), std::move(leaves), recook});
     }
@@ -886,6 +974,7 @@ void ProcessChanges(state::Registry &r) {
             const auto &body = it->second.Cooked;
             bodies.push_back(body.Body);
             if (body.Shape != rbp::NoIndex) shapes.push_back(body.Shape);
+            if (body.FrameShape.value_or(rbp::NoIndex) != rbp::NoIndex) shapes.push_back(*body.FrameShape);
             ReleaseLeaves(s, e, it->second.Input.Colliders);
             s.Entities[body.Body] = state::Null;
             if (r.remove<BodyPoseCache>(e)) released.push_back(e);
@@ -897,24 +986,25 @@ void ProcessChanges(state::Registry &r) {
         ClearContacts(s, r);
     }
 
-    std::vector<std::span<const ColliderInput>> cooked;
-    for (const auto &pending : changed) {
-        if (pending.Recook) cooked.emplace_back(pending.Leaves);
+    std::vector<Pending *> cooks;
+    for (auto &pending : changed) {
+        if (pending.Recook) cooks.push_back(&pending);
     }
-    for (const auto &pending : added) cooked.emplace_back(pending.Leaves);
-    const auto meshes = ReadLeafMeshes(r, cooked);
+    for (auto &pending : added) cooks.push_back(&pending);
+    const auto meshes = ReadCookMeshes(s, r, cooks);
 
     std::set<rbp::Index> reframed;
     const auto overflows = PoolOverflows(*s.World);
     try {
-        for (auto &[e, input, next_leaves, recook] : changed) {
+        for (auto &pending : changed) {
+            auto &[e, input, next_leaves, recook, _] = pending;
             auto &record = s.Bodies.at(e);
             auto &body = record.Cooked;
             const auto old_pose = body.InitialPose;
             const auto old_mass = s.World->Masses[body.Body];
             if (input.Scenes != record.Input.Scenes) s.World->SetBodyScope(body.Body, input.Scenes);
             if (recook) {
-                body = CookBody(s, r, meshes, input, next_leaves, body);
+                body = CookBody(s, r, meshes, input, CookLeaves(pending), body);
             } else {
                 if (input != record.Input) physics::UpdateRbpBody(*s.World, body, input.Node, input.Motion, input.Velocity);
                 // Compound children follow the collider order, so each changed leaf updates its surface in place.
@@ -931,7 +1021,7 @@ void ProcessChanges(state::Registry &r) {
             record.Input = std::move(input);
             record.Leaves = std::move(next_leaves);
         }
-        for (auto &[e, input, next_leaves, _] : added) BuildBody(s, r, meshes, e, std::move(input), std::move(next_leaves));
+        for (auto &pending : added) BuildBody(s, r, meshes, std::move(pending));
     } catch (...) {
         if (PoolOverflows(*s.World) == overflows) throw;
         Rebuild(r);
@@ -986,7 +1076,17 @@ void ProcessChanges(state::Registry &r) {
         return;
     }
     if (!released.empty()) RecomputeWorldTransforms(r, released, r.view<const BodyPoseCache>() | std::ranges::to<std::vector>(), {});
-    if (removed.empty() && changed.empty() && added.empty() && updated.empty() && !erased) return;
+    // A body's slot changes when it leaves or joins the world, and a collider's leaf when its body's colliders change, so the excluded pairs follow every body change.
+    bool excluded = false;
+    if (exclusions || !removed.empty() || !changed.empty() || !added.empty()) {
+        const auto pairs = ExcludedPairs(s, r);
+        excluded = !std::ranges::equal(pairs, s.World->ExcludedPairs());
+        if (excluded && !s.World->SetExcludedPairs(pairs)) {
+            Rebuild(r);
+            return;
+        }
+    }
+    if (removed.empty() && changed.empty() && added.empty() && updated.empty() && !erased && !excluded) return;
     s.Invalidate();
     s.SampleOrder.reset();
     for (const auto entity : reread) {
@@ -1015,17 +1115,17 @@ bool DoesFilterAllow(const state::Registry &r, state::Entity source, state::Enti
     return a == masks.end() || b == masks.end() || (a->second.Layer & b->second.Collides) != 0;
 }
 void InvalidateCache(state::Registry &r) { r.Resources.get<PhysicsState>().CacheInvalid = true; }
-bool AdvancePlayback(state::Registry &r, int from_frame, int to_frame, int range_start_frame, int range_end_frame, float fps) {
+bool AdvancePlayback(state::Registry &r, int from_frame, int to_frame, int range_end_frame, float fps) {
     auto &s = r.Resources.get<PhysicsState>();
     UpdateSettings(r, fps);
-    if (std::exchange(s.CacheInvalid, false) || uint32_t(range_start_frame) != s.CacheStartFrame) s.Invalidate();
-    s.CacheStartFrame = range_start_frame;
+    if (std::exchange(s.CacheInvalid, false)) s.Invalidate();
     s.CacheEndFrame = range_end_frame;
     if (s.Bodies.empty()) return false;
+    // An edit restarts the simulation and bakes through the current frame, so a frame shows the same bake however it was reached.
     const bool restarted = !s.Baked;
     if (restarted) Restart(s, r);
     if (from_frame == to_frame && !restarted) return false;
-    if (from_frame != to_frame) BakeThrough(r, to_frame, fps);
+    BakeThrough(r, to_frame, fps);
     SamplePosesAtFrame(r, float(to_frame));
     const auto &contacts = s.ContactFrames[std::clamp(uint32_t(to_frame), s.CacheStartFrame, *s.Baked) - s.CacheStartFrame];
     r.Resources.get<PhysicsContactImpacts>() = contacts.Impacts;
@@ -1101,6 +1201,7 @@ void Init(state::Registry &r) {
     changes.CollisionSystemDef.bind(r).on<CollisionSystem>(On::Create | On::Update | On::Destroy);
     changes.CollisionFilterDef.bind(r).on<CollisionFilter>(On::Create | On::Update | On::Destroy);
     changes.Scenes.bind(r, state::Clearing::Explicit).on<Scene>(On::Create | On::Destroy);
+    changes.Exclusions.bind(r).on<CollisionExclusions>(On::Create | On::Update | On::Destroy);
     changes.BodyMesh.bind(r).on<PhysicsBodyHandle>(On::Create | On::Destroy).on<ColliderShape>(On::Create | On::Update | On::Destroy);
 }
 void Deinit(state::Registry &r) {

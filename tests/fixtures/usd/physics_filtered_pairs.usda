@@ -1,0 +1,248 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    kilogramsPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def PhysicsScene "Scene"
+    {
+    }
+
+    def Cube "Ground" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1
+        float3 xformOp:scale = (20, 0.2, 20)
+        double3 xformOp:translate = (0, -0.1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    def Xform "Shelf" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+    )
+    {
+        double3 xformOp:translate = (0, 1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Cube "Left" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsFilteredPairsAPI"]
+        )
+        {
+            rel physics:filteredPairs = </World/Ball>
+            double size = 1
+            double3 xformOp:translate = (-2, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def Cube "Right" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsFilteredPairsAPI"]
+        )
+        {
+            rel physics:filteredPairs = </World/Lamp>
+            double size = 1
+            double3 xformOp:translate = (2, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+    }
+
+    def Sphere "Ball" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI", "PhysicsFilteredPairsAPI"]
+    )
+    {
+        rel physics:filteredPairs = [</World/Ground>, </World>]
+        double radius = 0.5
+        double3 xformOp:translate = (-2, 3, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Xform "Robot" (
+        prepend apiSchemas = ["PhysicsArticulationRootAPI", "PhysicsFilteredPairsAPI"]
+    )
+    {
+        rel physics:filteredPairs = </World/Ground>
+        double3 xformOp:translate = (6, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Cube "Base" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI"]
+        )
+        {
+            double size = 1
+            double3 xformOp:translate = (0, 0.5, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def Cube "Arm" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI"]
+        )
+        {
+            double size = 1
+            double3 xformOp:translate = (0, 1.5, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+
+        def PhysicsRevoluteJoint "Hinge"
+        {
+            rel physics:body0 = </World/Robot/Base>
+            rel physics:body1 = </World/Robot/Arm>
+            uniform token physics:axis = "Z"
+            point3f physics:localPos0 = (0, 0.5, 0)
+            point3f physics:localPos1 = (0, -0.5, 0)
+        }
+
+        def PhysicsRevoluteJoint "Reach"
+        {
+            rel physics:body0 = </World/Robot/Arm>
+            rel physics:body1 = </World/Outside>
+            uniform token physics:axis = "Z"
+            point3f physics:localPos0 = (0, 0.5, 0)
+            point3f physics:localPos1 = (0, -0.5, 0)
+        }
+
+        def PhysicsRevoluteJoint "Loose"
+        {
+            rel physics:body0 = </World/Robot/Arm>
+            rel physics:body1 = </World/Loose>
+            bool physics:excludeFromArticulation = 1
+            uniform token physics:axis = "Z"
+            point3f physics:localPos0 = (0.5, 0, 0)
+            point3f physics:localPos1 = (-0.5, 0, 0)
+        }
+
+        def PhysicsRevoluteJoint "Driven"
+        {
+            rel physics:body0 = </World/Robot/Base>
+            rel physics:body1 = </World/Driver>
+            uniform token physics:axis = "Z"
+            point3f physics:localPos0 = (0, 0, 0.5)
+            point3f physics:localPos1 = (0, 0, -0.5)
+        }
+
+        def PhysicsRevoluteJoint "Pinned"
+        {
+            rel physics:body0 = </World/Robot/Base>
+            rel physics:body1 = </World/Ground>
+            uniform token physics:axis = "Z"
+            point3f physics:localPos0 = (0, -0.5, 0)
+            point3f physics:localPos1 = (6, 0.1, 0)
+        }
+
+        def PhysicsRevoluteJoint "Off"
+        {
+            rel physics:body0 = </World/Robot/Arm>
+            rel physics:body1 = </World/Off>
+            bool physics:jointEnabled = 0
+            uniform token physics:axis = "Z"
+            point3f physics:localPos0 = (-0.5, 0, 0)
+            point3f physics:localPos1 = (0.5, 0, 0)
+        }
+    }
+
+    def Cube "Outside" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1
+        double3 xformOp:translate = (6, 2.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "Driver" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI"]
+    )
+    {
+        bool physics:kinematicEnabled = 1
+        double size = 1
+        double3 xformOp:translate = (6, 0.5, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "Loose" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1
+        double3 xformOp:translate = (7, 1.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "Off" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI", "PhysicsFilteredPairsAPI"]
+    )
+    {
+        rel physics:filteredPairs = </World/Robot>
+        double size = 1
+        double3 xformOp:translate = (5, 1.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "Lamp" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI", "PhysicsArticulationRootAPI", "PhysicsFilteredPairsAPI"]
+    )
+    {
+        rel physics:filteredPairs = </World/Shelf>
+        double size = 1
+        double3 xformOp:translate = (-6, 0.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "Shade" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1
+        double3 xformOp:translate = (-6, 1.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def PhysicsSphericalJoint "LampJoint"
+    {
+        rel physics:body0 = </World/Lamp>
+        rel physics:body1 = </World/Shade>
+        uniform token physics:axis = "Y"
+        point3f physics:localPos0 = (0, 0.5, 0)
+        point3f physics:localPos1 = (0, -0.5, 0)
+    }
+
+    def PhysicsFixedJoint "Mount" (
+        prepend apiSchemas = ["PhysicsArticulationRootAPI", "PhysicsFilteredPairsAPI"]
+    )
+    {
+        rel physics:filteredPairs = </World/Shelf/Left>
+        rel physics:body1 = </World/Post>
+        point3f physics:localPos0 = (-10, 0.5, 0)
+        point3f physics:localPos1 = (0, -0.5, 0)
+    }
+
+    def Cube "Post" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1
+        double3 xformOp:translate = (-10, 1, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "Flag" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1
+        double3 xformOp:translate = (-10, 2, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def PhysicsRevoluteJoint "FlagJoint"
+    {
+        rel physics:body0 = </World/Post>
+        rel physics:body1 = </World/Flag>
+        uniform token physics:axis = "Z"
+        point3f physics:localPos0 = (0, 0.5, 0)
+        point3f physics:localPos1 = (0, -0.5, 0)
+    }
+}

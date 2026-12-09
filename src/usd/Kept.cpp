@@ -1,5 +1,6 @@
 #include "usd/Kept.h"
 #include "usd/Geom.h"
+#include "usd/Physics.h"
 
 #include <algorithm>
 #include <array>
@@ -35,6 +36,7 @@ constexpr std::array<std::string_view, 2> ElementSetNames{"indices", "elementTyp
 constexpr std::array<std::string_view, 5> BodyNames{"physics:rigidBodyEnabled", "physics:kinematicEnabled", "physics:startsAsleep", "physics:velocity", "physics:angularVelocity"};
 constexpr std::array<std::string_view, 5> MassNames{"physics:mass", "physics:density", "physics:centerOfMass", "physics:diagonalInertia", "physics:principalAxes"};
 constexpr std::array<std::string_view, 1> CollisionNames{"physics:collisionEnabled"};
+constexpr std::array<std::string_view, 1> FilteredPairsNames{"physics:filteredPairs"};
 constexpr std::array<std::string_view, 1> MeshCollisionNames{"physics:approximation"};
 constexpr std::array<std::string_view, 15> JointNames{"physics:body0", "physics:body1", "physics:localPos0", "physics:localPos1", "physics:localRot0", "physics:localRot1", "physics:jointEnabled", "physics:collisionEnabled", "physics:axis", "physics:lowerLimit", "physics:upperLimit", "physics:coneAngle0Limit", "physics:coneAngle1Limit", "physics:minDistance", "physics:maxDistance"};
 constexpr std::array<std::string_view, 2> PhysicsSceneNames{"physics:gravityDirection", "physics:gravityMagnitude"};
@@ -45,9 +47,7 @@ constexpr std::array<std::string_view, 3> BlendShapeNames{"offsets", "normalOffs
 constexpr std::array<std::string_view, 9> SkelBindingNames{"skel:skeleton", "skel:animationSource", "skel:joints", "skel:blendShapes", "skel:blendShapeTargets", "primvars:skel:jointIndices", "primvars:skel:jointWeights", "primvars:skel:geomBindTransform", "primvars:skel:skinningMethod"};
 // The property names each prim type maps beyond its API schemas' and a gprim's.
 constexpr std::array<std::pair<std::string_view, Names>, 25> TypeNames{{{"Mesh", MeshNames}, {"BasisCurves", CurveNames}, {"Points", PointNames}, {"Cube", CubeNames}, {"Sphere", SphereNames}, {"Cylinder", AxialNames}, {"Cone", AxialNames}, {"Capsule", AxialNames}, {"Cylinder_1", TwoRadiiNames}, {"Capsule_1", TwoRadiiNames}, {"Plane", PlaneNames}, {"Camera", CameraNames}, {"DistantLight", DistantNames}, {"SphereLight", SphereLightNames}, {"RectLight", RectNames}, {"DiskLight", DiskNames}, {"CylinderLight", CylinderLightNames}, {"DomeLight", DomeNames}, {"DomeLight_1", DomeNames}, {"PointInstancer", InstancerNames}, {"Skeleton", SkeletonNames}, {"SkelAnimation", SkelAnimationNames}, {"BlendShape", BlendShapeNames}, {"PhysicsScene", PhysicsSceneNames}, {"PhysicsCollisionGroup", GroupNames}}};
-constexpr std::array<std::string_view, 7> InterpretedApis{"MaterialBindingAPI", "ShapingAPI", "SkelBindingAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI", "PhysicsMeshCollisionAPI"};
-
-bool IsJoint(std::string_view type) { return type.starts_with("Physics") && type.ends_with("Joint"); }
+constexpr std::array<std::string_view, 8> InterpretedApis{"MaterialBindingAPI", "ShapingAPI", "SkelBindingAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "PhysicsFilteredPairsAPI"};
 
 // The property names a prim's type and API schemas map.
 struct Mapping {
@@ -63,7 +63,7 @@ struct Mapping {
         if (Imageable && (name == "visibility" || name == "extentsHint")) return true;
         if (name == "xformOpOrder" || std::ranges::contains(Ops, name)) return true;
         if (std::ranges::any_of(Lists, [&](Names names) { return std::ranges::contains(names, name); })) return true;
-        if (IsJoint(Type) && (name.starts_with("limit:") || name.starts_with("drive:"))) return true;
+        if (IsPhysicsJoint(Type) && (name.starts_with("limit:") || name.starts_with("drive:"))) return true;
         if (Group && name.starts_with("collection:colliders:")) return true;
         // A dome's light link is kept, since its light reaches every surface.
         if ((Light || Dome) && name.starts_with("collection:shadowLink:")) return true;
@@ -101,7 +101,7 @@ Mapping MappingOf(Prim prim) {
     if (found != TypeNames.end()) add(found->second);
     else if (type == "GeomSubset" && TokenOf(prim, "familyName") == "materialBind") add(SubsetNames);
     else if (type == "GeomSubset" && IsElementSet(prim)) add(ElementSetNames);
-    else if (IsJoint(type)) add(JointNames);
+    else if (IsPhysicsJoint(type)) add(JointNames);
     m.Dome = type == "DomeLight" || type == "DomeLight_1";
     m.Light = found != TypeNames.end() && type.ends_with("Light") && !m.Dome;
     if (m.Light || m.Dome) add(LightNames);
@@ -111,6 +111,7 @@ Mapping MappingOf(Prim prim) {
     if (m.Has("PhysicsMassAPI")) add(MassNames);
     if (m.Has("PhysicsCollisionAPI") && gprim) add(CollisionNames);
     if (m.Has("PhysicsMeshCollisionAPI") && type == "Mesh") add(MeshCollisionNames);
+    if (m.Has("PhysicsFilteredPairsAPI")) add(FilteredPairsNames);
     return m;
 }
 

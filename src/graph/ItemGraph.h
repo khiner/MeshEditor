@@ -71,7 +71,8 @@ enum class ReferenceKind : uint8_t {
     Image,
     InstanceSubgraph,
     FilterSystem,
-    FilterCollideSystem
+    FilterCollideSystem,
+    ExcludedNode
 };
 struct SceneReference {
     state::Entity Owner{state::Null};

@@ -1,7 +1,9 @@
 
 #include "PhysicsUi.h"
 #include "PhysicsSystem.h"
+#include "action/Nodes.h"
 #include "action/Physics.h"
+#include "graph/ItemGraph.h"
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
 #include "timeline/Timeline.h"
@@ -338,6 +340,30 @@ void physics_ui::RenderEntityProperties(state::Registry &r, state::Entity entity
 
         // Kinematic bodies have no mass properties, gravity, or damping.
         if (!motion->IsKinematic) ui::DrawFields<PhysicsMotion, &PhysicsMotion::IsKinematic>(fields);
+    }
+
+    if (motion || collider) {
+        Spacing();
+        SeparatorText("Collision exclusions");
+        PushID("Exclusions");
+        const auto *exclusions = r.try_get<const CollisionExclusions>(entity);
+        const uint32_t count = exclusions ? uint32_t(exclusions->Nodes.size()) : 0u;
+        for (uint32_t i = 0; i <= count; ++i) {
+            const graph::SceneReference reference{entity, graph::ReferenceKind::ExcludedNode, i};
+            PushID(int(i));
+            ui::ChoiceCombo(
+                graph::ReferenceLabel(r, reference).c_str(), graph::ReferenceValue(r, reference),
+                [&] {
+                    std::vector<state::Entity> nodes{state::Null};
+                    nodes.append_range(graph::ReferenceCandidates(r, reference));
+                    return nodes;
+                },
+                [&](state::Entity e) { return e == state::Null ? std::string{"None"} : GetName(r, e); },
+                [&](state::Entity e) { action::Emit(action::nodes::AssignReference{reference, e}); }
+            );
+            PopID();
+        }
+        PopID();
     }
 
     if (const auto *joint = r.try_get<const PhysicsJoint>(entity)) {

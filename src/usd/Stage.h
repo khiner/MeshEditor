@@ -202,6 +202,8 @@ inline auto Children(Prim prim) { return PrimRange(prim, usd_children); }
 inline auto Descendants(Prim prim) { return PrimRange(prim, usd_descendants); }
 
 std::string Path(Prim);
+// Whether the path is the prefix or a prim or property path below it.
+bool HasPrefix(std::string_view path, std::string_view prefix);
 std::string PrimIdentifier(Prim);
 std::string TypeName(Prim);
 Specifier SpecifierOf(Prim);

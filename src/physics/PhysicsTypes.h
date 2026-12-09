@@ -266,6 +266,13 @@ struct PhysicsJoint {
     bool operator==(const PhysicsJoint &) const = default;
 };
 
+// The nodes that never collide with this node.
+// A node with motion stands for every collider of its body, and any other collider node for its own collider.
+struct CollisionExclusions {
+    std::vector<state::Entity> Nodes{};
+    bool operator==(const CollisionExclusions &) const = default;
+};
+
 // --- Internal (not serialized to glTF) ---
 
 struct PhysicsBodyHandle {};

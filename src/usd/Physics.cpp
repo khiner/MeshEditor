@@ -438,7 +438,55 @@ struct Reader {
         }
     }
 };
+// The bodies of each articulation root prim, by its path, as OpenUSD's physics parse gathers them.
+// The bodies at and under the root, or under the one body of a root joint to the world, join every body that enabled joints reach from them.
+// A joint excluded from articulation joins its other body without reaching past it, and a body that an earlier articulation holds starts no new reach.
+std::map<std::string, std::set<uint32_t>, std::less<>> ArticulationBodies(const Reader &reader, std::span<const PhysicsPrim> prims) {
+    struct Link {
+        std::array<std::optional<uint32_t>, 2> Bodies;
+        bool Excluded;
+    };
+    std::vector<Link> links;
+    const auto body_at = [&](const std::optional<std::string> &path) -> std::optional<uint32_t> {
+        const auto node = path ? reader.NodeByPath.find(*path) : reader.NodeByPath.end();
+        return node == reader.NodeByPath.end() ? std::nullopt : reader.BodyAbove(node->second);
+    };
+    for (const auto &prim : prims) {
+        const auto type = TypeName(prim.P);
+        if (!IsPhysicsJoint(type) || !ValueOf<bool>(prim.P, "physics:jointEnabled", true)) continue;
+        links.push_back({{body_at(FirstTarget(prim.P, "physics:body0")), body_at(FirstTarget(prim.P, "physics:body1"))}, ValueOf<bool>(prim.P, "physics:excludeFromArticulation", false)});
+    }
+    std::set<uint32_t> reached;
+    std::map<std::string, std::set<uint32_t>, std::less<>> articulations;
+    for (const auto &prim : prims) {
+        if (!HasApiSchema(prim.P, "PhysicsArticulationRootAPI")) continue;
+        auto base = prim.Path;
+        if (IsPhysicsJoint(TypeName(prim.P))) {
+            const auto body0 = FirstTarget(prim.P, "physics:body0"), body1 = FirstTarget(prim.P, "physics:body1");
+            if (!body0 != !body1) base = body0 ? *body0 : *body1;
+        }
+        auto &bodies = articulations[prim.Path];
+        const auto reach = [&](this auto &&self, uint32_t body) -> void {
+            if (!reached.insert(body).second) return;
+            bodies.insert(body);
+            for (const auto &link : links) {
+                for (const uint32_t side : {0u, 1u}) {
+                    const auto other = link.Bodies[1u - side];
+                    if (link.Bodies[side] != body || !other) continue;
+                    if (link.Excluded) bodies.insert(*other);
+                    else self(*other);
+                }
+            }
+        };
+        for (uint32_t body = 0; body < reader.P.Bodies.size(); ++body) {
+            if (HasPrefix(reader.Out.Nodes[reader.P.Bodies[body].Node].Path, base)) reach(body);
+        }
+    }
+    return articulations;
+}
 } // namespace
+
+bool IsPhysicsJoint(std::string_view type) { return type.starts_with("Physics") && type.ends_with("Joint"); }
 
 bool IsPhysicsPrim(std::string_view type, std::span<const std::string> api_schemas) {
     return type.starts_with("Physics") || std::ranges::any_of(api_schemas, [](std::string_view api) { return api == "PhysicsRigidBodyAPI" || api == "PhysicsCollisionAPI" || api == "PhysicsFilteredPairsAPI" || api == "PhysicsArticulationRootAPI"; });
@@ -456,7 +504,6 @@ void ReadPhysics(const Stage &stage, const Conversion &conversion, std::span<con
         if (TypeName(prim.P) == "PhysicsScene") reader.ReadScene(prim.P);
         if (has("PhysicsRigidBodyAPI") && prim.Node != NoIndex) reader.ReadBody(prim.P, prim.Node);
         if (has("PhysicsArticulationRootAPI")) reader.Problem("Articulation roots import as joints of their bodies");
-        if (has("PhysicsFilteredPairsAPI")) reader.Problem("Filtered collision pairs are left out");
     }
     // A collider's mass is its own, else its density's, else its body's density's, else its material's density's, over its volume in the scene.
     std::vector<std::optional<float>> body_density(scene.Physics.Bodies.size());
@@ -473,7 +520,7 @@ void ReadPhysics(const Stage &stage, const Conversion &conversion, std::span<con
             groups.push_back(prim);
             continue;
         }
-        if (type.starts_with("Physics") && type.ends_with("Joint")) continue;
+        if (IsPhysicsJoint(type)) continue;
         if (!HasApiSchema(prim.P, "PhysicsCollisionAPI")) continue;
         if (prim.Node == NoIndex || !IsSchema(prim.P, "Gprim")) {
             reader.Problem("Collision APIs on prims other than gprims are left out");
@@ -540,9 +587,38 @@ void ReadPhysics(const Stage &stage, const Conversion &conversion, std::span<con
         collider.Node = guide.Parent;
         guide.Dropped = true;
     }
+    // The nodes a filtered pair's owner or target stands for: a body prim's body, a collider prim's collider, and an articulation's bodies.
+    std::map<std::string, std::set<uint32_t>, std::less<>> physics_nodes;
+    for (const auto &body : scene.Physics.Bodies) physics_nodes[scene.Nodes[body.Node].Path].insert(body.Node);
+    for (const auto &collider : scene.Physics.Colliders) {
+        if (!physics_nodes.contains(collider.Path)) physics_nodes[collider.Path].insert(collider.Node);
+    }
+    for (const auto &[path, bodies] : ArticulationBodies(reader, prims)) {
+        for (const auto body : bodies) physics_nodes[path].insert(scene.Physics.Bodies[body].Node);
+    }
+    const auto nodes_of = [&](std::string_view path) {
+        const auto found = physics_nodes.find(path);
+        if (found == physics_nodes.end()) reader.Problem("Filtered pairs of prims other than bodies, colliders and articulations are left out");
+        return found == physics_nodes.end() ? std::set<uint32_t>{} : found->second;
+    };
+    std::map<uint32_t, std::set<uint32_t>> exclusions; // The nodes each node never collides with
+    for (const auto &prim : prims) {
+        const auto pairs = HasApiSchema(prim.P, "PhysicsFilteredPairsAPI") ? RelationshipOf(prim.P, "physics:filteredPairs") : std::nullopt;
+        if (!pairs) continue;
+        const auto owners = nodes_of(prim.Path);
+        if (owners.empty()) continue;
+        for (const auto &target : Targets(*pairs)) {
+            for (const auto other : nodes_of(target)) {
+                for (const auto owner : owners) {
+                    if (owner != other) exclusions[owner].insert(other);
+                }
+            }
+        }
+    }
+    for (const auto &[node, others] : exclusions) scene.Physics.Exclusions.push_back({.Node = node, .Nodes = {others.begin(), others.end()}});
     for (const auto &prim : prims) {
         const auto type = TypeName(prim.P);
-        if (type.starts_with("Physics") && type.ends_with("Joint")) reader.ReadJoint(prim.P, type, Keep(prim.P, PropertyNames(prim.P)));
+        if (IsPhysicsJoint(type)) reader.ReadJoint(prim.P, type, Keep(prim.P, PropertyNames(prim.P)));
         else if (type == "PhysicsScene" || type == "PhysicsCollisionGroup") scene.Physics.Kept.emplace_back(Path(prim.P), Keep(prim.P, PropertyNames(prim.P)));
     }
     for (const auto &[text, count] : reader.ProblemCounts) scene.Problems.push_back(count > 1u ? std::format("{} ({} prims)", text, count) : text);

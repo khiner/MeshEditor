@@ -34,10 +34,12 @@ std::vector<state::Entity> ImportPhysics(state::Registry &r, const Scene &scene,
         filters.push_back(r.create());
         r.emplace<CollisionFilter>(filters.back(), CollisionFilter{.Systems = systems_of(filter.Systems), .Mode = filter.Mode, .CollideSystems = systems_of(filter.CollideSystems), .Name = filter.Name});
     }
+    std::map<uint32_t, state::Entity> physics_entities; // The entity of each body node, and else of each collider node's collider
     for (const auto &body : physics.Bodies) {
         const auto e = objects[body.Node];
         r.emplace<PhysicsMotion>(e, body.Motion);
         if (body.Velocity != PhysicsVelocity{}) r.replace<PhysicsVelocity>(e, body.Velocity);
+        physics_entities.emplace(body.Node, e);
     }
     for (const auto &collider : physics.Colliders) {
         auto e = objects[collider.Node];
@@ -53,6 +55,7 @@ std::vector<state::Entity> ImportPhysics(state::Registry &r, const Scene &scene,
             e = frame;
         }
         r.emplace<ColliderShape>(e, ColliderShape{.Shape = collider.Shape, .MeshEntity = mesh_entity, .LocalOffset = collider.Offset});
+        physics_entities.try_emplace(collider.Node, e);
         r.emplace<ColliderPolicy>(e, ColliderPolicy{.AutoFitDims = false, .LockedKind = true});
         if (collider.Trigger) r.emplace<TriggerTag>(e);
         const auto material = collider.Material ? materials[*collider.Material] : state::Null, filter = collider.Filter ? filters[*collider.Filter] : state::Null;
@@ -65,6 +68,18 @@ std::vector<state::Entity> ImportPhysics(state::Registry &r, const Scene &scene,
             if (objects[node] != state::Null) nodes.push_back(objects[node]);
         }
         r.emplace<TriggerNodes>(objects[trigger.Node], TriggerNodes{.Nodes = std::move(nodes), .CollisionFilterEntity = trigger.Filter ? filters[*trigger.Filter] : state::Null});
+    }
+    const auto physics_entity = [&](uint32_t node) {
+        const auto found = physics_entities.find(node);
+        return found != physics_entities.end() ? found->second : state::Null;
+    };
+    for (const auto &exclusion : physics.Exclusions) {
+        const auto e = physics_entity(exclusion.Node);
+        std::vector<state::Entity> nodes;
+        for (const auto node : exclusion.Nodes) {
+            if (const auto other = physics_entity(node); other != state::Null && other != e) nodes.push_back(other);
+        }
+        if (e != state::Null && !nodes.empty()) r.emplace<CollisionExclusions>(e, std::move(nodes));
     }
     // Each joint is a frame below its owner body's prim and a frame below its connected body's prim, or at the scene root for the world.
     std::map<uint32_t, state::Entity> shared; // The description of each shared index

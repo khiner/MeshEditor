@@ -915,7 +915,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         const auto &range = r.get<const TimelineRange>(state::Document);
         if (!rendering) {
             const auto frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
-            if (physics::AdvancePlayback(r, evaluated_from, frame, range.StartFrame, range.EndFrame, range.Fps)) redraw();
+            if (physics::AdvancePlayback(r, evaluated_from, frame, range.EndFrame, range.Fps)) redraw();
             else if (std::ranges::any_of(sync.NewlyInserted, [&](auto e) { return r.all_of<BodyPoseCache>(e); })) physics::SamplePosesAtFrame(r, float(frame));
         }
     }
@@ -1355,7 +1355,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
         graph.Nodes,
         TypeList<
             ObjectKind, BoneIndex, Scene, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription, graph::SubgraphItems, graph::GeometryGraph,
-            Name, SceneParent, ObjectGeometry, Instance, ArmatureModifier, BoneConstraints, ColliderShape, ColliderMaterial, PhysicsJoint, TriggerNodes,
+            Name, SceneParent, ObjectGeometry, Instance, ArmatureModifier, BoneConstraints, PhysicsMotion, ColliderShape, ColliderMaterial, PhysicsJoint, TriggerNodes, CollisionExclusions,
             EvaluatedMesh, MeshHandle>{}
     );
     // A node kind with an operation is titled and labeled by it.

@@ -2127,6 +2127,7 @@ struct Writer {
     }
 
     std::map<state::Entity, std::string> PhysicsMaterialPaths{};
+    std::map<state::Entity, std::string> PhysicsPrimPaths{}; // The prim of each body, and else of each collider
     std::vector<std::pair<state::Entity, std::string>> FilteredColliders{}; // The collision filter and prim of each collider with a filter
     std::map<state::Entity, std::string> GroupPaths{}; // The collision group prim of each collision system or filter
     std::string PhysicsPath(std::string_view name) {
@@ -2243,6 +2244,7 @@ struct Writer {
             WriteTransform(prim, state::Null, transform);
         }
         const auto prim = *PrimAt(S, path);
+        PhysicsPrimPaths.try_emplace(e, path);
         Apply(prim, "PhysicsCollisionAPI");
         if (owned && !owned->empty()) {
             Apply(prim, "PhysicsMeshCollisionAPI");
@@ -2264,6 +2266,7 @@ struct Writer {
         const auto found = Paths.find(e);
         if (found == Paths.end()) return;
         const auto prim = *PrimAt(S, found->second);
+        PhysicsPrimPaths.emplace(e, found->second);
         Apply(prim, "PhysicsRigidBodyAPI");
         if (motion.IsKinematic) Put(prim, "physics:kinematicEnabled", "bool", true);
         if (motion.StartsAsleep) Put(prim, "physics:startsAsleep", "bool", true, true);
@@ -2321,7 +2324,7 @@ struct Writer {
         std::string path, type = "PhysicsJoint";
         if (kept) {
             for (const auto &[kept_path, prim] : kept->Prims) {
-                if (prim.Type.starts_with("Physics") && prim.Type.ends_with("Joint")) path = kept_path, type = prim.Type;
+                if (IsPhysicsJoint(prim.Type)) path = kept_path, type = prim.Type;
             }
         }
         const auto owner_side = SideOf(owner), connected_side = SideOf(joint.ConnectedNode);
@@ -2481,6 +2484,22 @@ struct Writer {
         for (const auto [e, joint] : joints.each()) WriteJoint(e, joint);
         WriteCollisionGroups(kept, scene_path);
         for (const auto [e, trigger] : R.view<const TriggerNodes>().each()) WriteTriggerNodes(e, trigger);
+        for (const auto [e, exclusions] : R.view<const CollisionExclusions>().each()) WriteExclusions(e, exclusions);
+    }
+
+    // A node's collision exclusions as filtered pairs of the prim of its body or collider.
+    void WriteExclusions(state::Entity e, const CollisionExclusions &exclusions) {
+        const auto found = PhysicsPrimPaths.find(e);
+        if (found == PhysicsPrimPaths.end()) return Problem("Collision exclusions of nodes without body or collider prims are left out");
+        std::vector<std::string> targets;
+        for (const auto node : exclusions.Nodes) {
+            if (const auto path = PhysicsPrimPaths.find(node); path != PhysicsPrimPaths.end()) targets.push_back(path->second);
+            else Problem("Collision exclusions of nodes without body or collider prims are left out");
+        }
+        if (targets.empty()) return;
+        const auto prim = *PrimAt(S, found->second);
+        Apply(prim, "PhysicsFilteredPairsAPI");
+        Bind(prim, "physics:filteredPairs", targets);
     }
 
     // A compound trigger's nodes and filter, which MeshEditor's relationships hold on its object's prim.

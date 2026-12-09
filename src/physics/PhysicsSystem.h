@@ -23,8 +23,8 @@ std::optional<uint32_t> BakedThrough(const state::Registry &);
 // Restart the simulation from authored initial conditions on the next playback advance.
 void InvalidateCache(state::Registry &);
 // Advances playback and returns whether a body pose changed.
-// An invalid cache restarts at once and bakes on the next frame change, showing the cached start until then.
-bool AdvancePlayback(state::Registry &, int from_frame, int to_frame, int range_start_frame, int range_end_frame, float fps);
+// An invalid cache restarts and bakes through the current frame at once.
+bool AdvancePlayback(state::Registry &, int from_frame, int to_frame, int range_end_frame, float fps);
 
 // Extends the contiguous cache frontier through `through_frame`, capped at the cache end.
 void BakeThrough(state::Registry &, int through_frame, float fps);

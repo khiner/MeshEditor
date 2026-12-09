@@ -50,6 +50,11 @@ struct PhysicsTrigger {
     std::vector<uint32_t> Nodes;
     std::optional<uint32_t> Filter{}; // Into ScenePhysics's filters
 };
+// A body or collider node whose body never collides with the bodies of the other nodes, which a filtered pairs relationship holds.
+struct PhysicsExclusion {
+    uint32_t Node;
+    std::vector<uint32_t> Nodes;
+};
 // A joint frame of one body, in the space of its node, or of the scene for a body that is the world.
 struct JointFrame {
     uint32_t Node; // NoIndex for the world
@@ -74,6 +79,7 @@ struct ScenePhysics {
     std::vector<std::string> Systems{}; // Collision system names
     std::vector<PhysicsFilter> Filters{};
     std::vector<PhysicsTrigger> Triggers{};
+    std::vector<PhysicsExclusion> Exclusions{};
     std::vector<PhysicsBody> Bodies{};
     std::vector<PhysicsCollider> Colliders{};
     std::vector<PhysicsJointPrim> Joints{};
@@ -88,6 +94,8 @@ struct PhysicsPrim {
 };
 // Reads the physics of the prims into the scene, after its meshes convert, and reports what the components cannot hold in its problems.
 void ReadPhysics(const Stage &, const Conversion &, std::span<const PhysicsPrim>, Scene &);
+// Whether the prim type is a UsdPhysics joint.
+bool IsPhysicsJoint(std::string_view type);
 // Whether the prim of the type and API schemas is one ReadPhysics reads.
 bool IsPhysicsPrim(std::string_view type, std::span<const std::string> api_schemas);
 } // namespace usd
