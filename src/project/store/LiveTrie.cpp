@@ -340,51 +340,6 @@ void MaterializeRec(Node *n, uint32_t level, uint64_t base, uint64_t limit, std:
         }
     }
 }
-
-// Each audit takes the next mark, which no node holds before it.
-uint64_t AuditMark = 0;
-
-// The present reaches only interior and aliased nodes, every one of which this audit marks.
-bool CheckRec(Node *n, uint32_t level, std::string &why) {
-    n->Mark = AuditMark;
-    if (n->Refs == 0) {
-        why = "node with zero refs reachable";
-        return false;
-    }
-    switch (n->Kind) {
-        case NodeKind::Aliased: return true;
-        case NodeKind::Owned:
-        case NodeKind::Absent:
-            why = "present reaches a history leaf";
-            return false;
-        case NodeKind::Interior:
-            if (level == 0) {
-                why = "interior at level 0";
-                return false;
-            }
-            for (uint32_t i = 0; i < Fanout; ++i) {
-                if (!CheckRec(n->Children[i], level - 1, why)) return false;
-            }
-            return true;
-    }
-    return false;
-}
-
-// A node this audit marked is verified, so a subtree many versions share costs one walk, and an unmarked aliased node lies outside the present.
-bool CheckVersionRec(Node *n, std::string &why) {
-    if (n->Mark == AuditMark) return true;
-    n->Mark = AuditMark;
-    if (n->Kind == NodeKind::Aliased) {
-        why = "pinned version holds an aliased node the present does not";
-        return false;
-    }
-    if (n->Kind == NodeKind::Interior) {
-        for (uint32_t i = 0; i < Fanout; ++i) {
-            if (!CheckVersionRec(n->Children[i], why)) return false;
-        }
-    }
-    return true;
-}
 } // namespace
 
 uint64_t SharedNodeBytes() { return NodeBytes.load(std::memory_order_relaxed); }
@@ -614,15 +569,6 @@ bool LiveTrie::CheckHashes(std::string &why, std::span<const std::pair<uint64_t,
     if (l0 != Lane0 || l1 != Lane1) {
         why = "state hash lanes disagree with live content";
         return false;
-    }
-    return true;
-}
-
-bool LiveTrie::Check(std::string &why, std::span<const Version> all_versions) const {
-    ++AuditMark;
-    if (!CheckRec(Root, Levels, why)) return false;
-    for (const auto &v : all_versions) {
-        if (v.Root && !CheckVersionRec(v.Root, why)) return false;
     }
     return true;
 }

@@ -22,7 +22,6 @@ struct Node {
     uint32_t Refs;
     NodeKind Kind;
     bool Default{}; // Owned zero-default pages, recorded when the value is captured.
-    uint64_t Mark{}; // The audit that last verified the node, so each audit walks a shared subtree once.
     Blob Value; // Owned only
     Node **Children; // Interior only
     Hash128 Hash; // Owned only: the content hash of Value
@@ -143,8 +142,6 @@ struct LiveTrie {
     std::vector<uint64_t> TakeChanged() { return std::exchange(ChangedSlots, {}); }
 
     const TrieStats &Stats() const { return S; }
-    // Checks trie structure and that all pinned Aliased nodes are reachable from the present.
-    bool Check(std::string &why, std::span<const Version> all_versions) const;
     // Compare current hashes with the hashes of live non-default slots, given in slot order.
     bool CheckHashes(std::string &why, std::span<const std::pair<uint64_t, Hash128>> live) const;
 

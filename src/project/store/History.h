@@ -187,8 +187,7 @@ struct History {
     std::string ValidateReplay();
 
     HistoryStats Stats() const;
-    bool Check(std::string &why) const;
-    // Update hashes and verify trie structure and hashes against live data.
+    // Update hashes and verify them against live data.
     bool Audit(std::string &why);
     // Return and clear IntegrityError.
     std::string TakeIntegrityError();

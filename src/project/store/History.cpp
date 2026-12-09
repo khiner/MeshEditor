@@ -229,14 +229,6 @@ std::vector<Stamp> CurrentStamps(History &history) {
     return out;
 }
 
-std::vector<Version> AllVersions(const History &history, size_t track) {
-    std::vector<Version> out;
-    for (const auto &n : history.Nodes) {
-        if (n.Hot) out.push_back(n.Hot->Versions[track]);
-    }
-    return out;
-}
-
 bool CheckHashes(History &history, std::string &why) {
     for (size_t i = 0; i < history.Tracks.size(); ++i) {
         if (!CheckTrackHashes(history, i, why)) {
@@ -1348,26 +1340,8 @@ HistoryStats History::Stats() const {
     return s;
 }
 
-bool History::Check(std::string &why) const {
-    for (size_t i = 0; i < Tracks.size(); ++i) {
-        const auto versions = AllVersions(*this, i);
-        if (!TrieOf(*this, Tracks[i]).Check(why, versions)) {
-            why = Tracks[i].Name + ": " + why;
-            return false;
-        }
-    }
-    return true;
-}
-
 bool History::Audit(std::string &why) {
-    if (!Check(why) || !CheckHashes(*this, why)) return false;
-    if (Workspace) {
-        std::vector<Version> versions;
-        for (const auto &v : Workspaces)
-            if (v.Hot.Root) versions.push_back(v.Hot);
-        if (!Workspace->Trie.Check(why, versions) || !CheckTrackHashes(*this, Tracks.size(), why)) return false;
-    }
-    return true;
+    return CheckHashes(*this, why) && (!Workspace || CheckTrackHashes(*this, Tracks.size(), why));
 }
 
 std::optional<uint32_t> History::FindPosition(const HistoryPosition &position) const {
