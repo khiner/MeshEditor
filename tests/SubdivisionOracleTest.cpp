@@ -409,6 +409,7 @@ void RegisterSubdivisionOracleTests() {
                     const auto values = meshes.AttributeView<int32_t>(meshes.FindAttribute(id, HoleName));
                     for (const auto face : Mesh{meshes, id}.faces()) expect(values[*face] == 7);
                 }
+                meshes.Release(id);
             };
         }
     }
@@ -433,6 +434,7 @@ void RegisterSubdivisionOracleTests() {
                 const auto id = f.Create({.Data = std::move(mesh.Data), .Attrs = std::move(mesh.Attrs)});
                 usd::WriteEdgeCreases(f.Store(), id, *mesh.Subdivision);
                 ExpectRefinesAsReference(f, id, mesh.Subdivision->Rules, CorpusLevels, mesh.Path);
+                f.Store().Release(id);
             }
             expect(compared > 0u);
         };
