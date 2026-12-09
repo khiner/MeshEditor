@@ -192,7 +192,7 @@ def measure_motion(common, out, case, executable_hash):
 if args.stage != "eevee":
     shaders = app.parent / "shaders"
     sources = sorted(path.name for path in shaders.glob("*.metal"))
-    subprocess.run([app.parent / "MeshEditorMslCompileTest", "--check-offline", shaders, *sources], check=True)
+    subprocess.run([app.parent / "MeshEditorMslCompileTest", shaders, *sources], check=True)
     before = digest(app)
     if any(case[2] for case in selected):
         run([app.parent / "tests/MeshEditorProjectTest", "--ray-tracing-benchmarks", documents], root / "documents.log")
