@@ -52,10 +52,10 @@ struct LightLinks {
     bool operator==(const LightLinks &) const = default;
 };
 
-// Prefiltered cubemaps: the specular faces of each mip level, and the irradiance as spherical harmonics or else the last specular level.
+// Prefiltered cubemaps: the specular faces of each mip level, and the irradiance as spherical harmonics.
 struct PrefilteredImageLight {
     std::vector<std::array<state::Entity, 6>> SpecularImagesByMip; // Image nodes, mip-major, with faces +X, -X, +Y, -Y, +Z, -Z.
-    std::optional<std::array<vec3, 9>> IrradianceCoefficients; // L00, L1-1, L10, L11, L2-2, L2-1, L20, L21, L22.
+    std::array<vec3, 9> IrradianceCoefficients; // L00, L1-1, L10, L11, L2-2, L2-1, L20, L21, L22.
     uint32_t SpecularImageSize{0}; // Pixel dimension of the highest-resolution specular mip (0 = unspecified).
     std::string Name;
 

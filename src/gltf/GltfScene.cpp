@@ -41,13 +41,22 @@
 #include "numeric/FastGltf.h"
 #include <fastgltf/core.hpp>
 #include <numeric>
+#include <simdjson.h>
 
 namespace gltf {
 using namespace detail;
 namespace {
-void CollectExtras(simdjson::dom::object *extras, size_t idx, fastgltf::Category cat, void *userPtr) {
-    if (!extras || !userPtr) return;
-    static_cast<ExtrasMap *>(userPtr)->emplace(ExtrasKey(uint32_t(cat), idx), simdjson::minify(*extras));
+std::string Minify(std::string_view json) {
+    if (json.empty()) return {};
+    std::string out(json.size(), '\0');
+    size_t size = 0;
+    if (simdjson::minify(json.data(), json.size(), out.data(), size) != simdjson::SUCCESS) return std::string{json};
+    out.resize(size);
+    return out;
+}
+void CollectExtras(std::string_view extras, size_t idx, fastgltf::Category cat, void *userPtr) {
+    if (!userPtr) return;
+    static_cast<ExtrasMap *>(userPtr)->emplace(ExtrasKey(uint32_t(cat), idx), Minify(extras));
 }
 std::optional<uint32_t> ToIndex(size_t index, size_t upper_bound) {
     if (index >= upper_bound) return {};
@@ -562,8 +571,8 @@ std::expected<fastgltf::Asset, LoadError> ParseAsset(const std::filesystem::path
         if (parsed.error() == fastgltf::Error::MissingExtensions) {
             // A reparse with every extension recovers extensionsRequired after fastgltf aborts the first pass.
             gltf_file.get().reset();
-            fastgltf::Parser probe{fastgltf::Extensions(~0U)};
-            if (auto probed = probe.loadGltf(gltf_file.get(), path.parent_path(), Options::DontRequireValidAssetMember | Options::AllowDouble);
+            fastgltf::Parser probe{fastgltf::Extensions(~0ULL)};
+            if (auto probed = probe.loadGltf(gltf_file.get(), path.parent_path(), Options::AllowDouble);
                 probed.error() == fastgltf::Error::None) {
                 const auto enabled = fastgltf::stringifyExtensionBits(EnabledExtensions);
                 std::string missing;
@@ -626,8 +635,10 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
         if (const auto material_index = ToIndex(primitive.materialIndex, material_count)) materials[primitive_index] = *material_index;
         layout.HasSourceIndices[primitive_index] = primitive.indicesAccessor.has_value() ? 1u : 0u;
         auto &mappings = variants[primitive_index];
-        mappings.reserve(primitive.mappings.size());
-        for (const auto &m : primitive.mappings) mappings.emplace_back(m.has_value() ? ToIndex(*m, material_count) : std::nullopt);
+        if (!primitive.mappings.empty()) mappings.assign(asset.materialVariants.size(), std::nullopt);
+        for (const auto &m : primitive.mappings) {
+            if (m.variantIndex < mappings.size()) mappings[m.variantIndex] = ToIndex(m.materialIndex, material_count);
+        }
 
         auto &flags = layout.AttributeFlags[primitive_index];
         if (IsTriangleType(primitive.type)) {
@@ -930,6 +941,7 @@ SceneLight ConvertLight(const fastgltf::Light &light) {
 
 PrefilteredImageLight ConvertIBL(const fastgltf::ImageBasedLight &src_ibl, size_t index, std::span<const state::Entity> images) {
     PrefilteredImageLight ibl{
+        .IrradianceCoefficients = std::bit_cast<std::array<vec3, 9>>(src_ibl.irradianceCoefficients),
         .SpecularImageSize = src_ibl.specularImageSize,
         .Name = src_ibl.name.empty() ? std::format("ImageBasedLight{}", index) : std::string{src_ibl.name},
     };
@@ -939,13 +951,6 @@ PrefilteredImageLight ConvertIBL(const fastgltf::ImageBasedLight &src_ibl, size_
         for (size_t face = 0; face < 6; ++face) faces[face] = mip[face] < images.size() ? images[mip[face]] : state::Null;
         ibl.SpecularImagesByMip.emplace_back(faces);
     }
-    if (src_ibl.irradianceCoefficients) {
-        std::array<vec3, 9> coefficients{};
-        for (size_t i = 0; i < 9; ++i) {
-            coefficients[i] = std::bit_cast<vec3>((*src_ibl.irradianceCoefficients)[i]);
-        }
-        ibl.IrradianceCoefficients = coefficients;
-    }
     return ibl;
 }
 
@@ -953,11 +958,11 @@ using NodeEntity = std::pair<uint32_t, state::Entity>;
 
 SourceAssets ReadSourceAssets(const fastgltf::Asset &asset, ExtrasMap &&extras) {
     SourceAssets sa{
-        .Copyright = asset.assetInfo ? std::string{asset.assetInfo->copyright} : std::string{},
-        .Generator = asset.assetInfo ? std::string{asset.assetInfo->generator} : std::string{},
-        .MinVersion = asset.assetInfo ? std::string{asset.assetInfo->minVersion} : std::string{},
-        .AssetExtras = asset.assetInfo ? std::string{asset.assetInfo->extras} : std::string{},
-        .AssetExtensions = asset.assetInfo ? std::string{asset.assetInfo->extensions} : std::string{},
+        .Copyright = asset.assetInfo.copyright,
+        .Generator = asset.assetInfo.generator,
+        .MinVersion = asset.assetInfo.minVersion ? asset.assetInfo.minVersion->asString() : std::string{},
+        .AssetExtras = Minify(asset.assetInfo.extras),
+        .AssetExtensions = Minify(asset.assetInfo.extensions),
         .ExtrasByEntity = std::move(extras),
     };
     sa.ExtensionsRequired.reserve(asset.extensionsRequired.size());
@@ -1543,7 +1548,7 @@ PhysicsShape ToPhysicsShape(const fastgltf::Asset &asset, const fastgltf::Geomet
                 [](const fastgltf::CylinderShape &s) -> PhysicsShape { return physics::Cylinder{std::max(float(s.height), physics::MinShapeHeight), s.radiusTop, s.radiusBottom}; },
                 [](const fastgltf::PlaneShape &s) -> PhysicsShape { return physics::Plane{s.sizeX > 0 ? std::optional{float(s.sizeX)} : std::nullopt, s.sizeZ > 0 ? std::optional{float(s.sizeZ)} : std::nullopt, s.doubleSided}; },
             },
-            asset.shapes[*geom.shape]
+            asset.shapes[*geom.shape].data
         );
     }
     if (geom.convexHull) return physics::ConvexHull{};

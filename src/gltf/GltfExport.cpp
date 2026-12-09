@@ -674,11 +674,12 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         }
     }
 
+    fastgltf::optional<fastgltf::Version> min_version;
+    if (fastgltf::Version v; std::sscanf(sa.MinVersion.c_str(), "%u.%u", &v.major, &v.minor) == 2) min_version = v;
     asset.assetInfo = fastgltf::AssetInfo{
-        .gltfVersion = "2.0",
-        .minVersion = sa.MinVersion,
         .copyright = sa.Copyright,
         .generator = sa.Generator,
+        .minVersion = min_version,
         .extras = sa.AssetExtras,
         .extensions = sa.AssetExtensions,
     };
@@ -1530,10 +1531,12 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     if (const auto baked = baked_indices.find({entity, reg_idx}); baked != baked_indices.end()) material_index = baked->second;
                 }
 
-                std::vector<fastgltf::optional<size_t>> mappings;
+                std::vector<fastgltf::MaterialMapping> mappings;
                 if (variant_mappings && prim_idx < variant_mappings->Mappings.size()) {
-                    for (const auto &m : variant_mappings->Mappings[prim_idx]) {
-                        mappings.emplace_back(m ? material_indices[MaterialIndexOf(r, *m)] : fastgltf::optional<size_t>{});
+                    const auto &prim_mappings = variant_mappings->Mappings[prim_idx];
+                    for (size_t variant = 0; variant < prim_mappings.size(); ++variant) {
+                        if (!prim_mappings[variant]) continue;
+                        if (const auto material = material_indices[MaterialIndexOf(r, *prim_mappings[variant])]) mappings.push_back({variant, *material});
                     }
                 }
 
@@ -1666,30 +1669,31 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     }
 
     using ShapeKey = std::tuple<uint8_t, float, float, float, float>;
-    const auto to_fg_shape = [](const PhysicsShape &s) -> std::optional<fastgltf::Shape> {
+    using ShapeData = decltype(fastgltf::Shape::data);
+    const auto to_fg_shape = [](const PhysicsShape &s) -> std::optional<ShapeData> {
         return std::visit(
             overloaded{
-                [](const physics::Box &b) -> std::optional<fastgltf::Shape> {
+                [](const physics::Box &b) -> std::optional<ShapeData> {
                     return fastgltf::BoxShape{.size = std::bit_cast<fastgltf::math::fvec3>(b.Size)};
                 },
-                [](const physics::Sphere &s) -> std::optional<fastgltf::Shape> {
+                [](const physics::Sphere &s) -> std::optional<ShapeData> {
                     return fastgltf::SphereShape{.radius = s.Radius};
                 },
-                [](const physics::Capsule &c) -> std::optional<fastgltf::Shape> {
+                [](const physics::Capsule &c) -> std::optional<ShapeData> {
                     return fastgltf::CapsuleShape{.height = c.Height, .radiusBottom = c.RadiusBottom, .radiusTop = c.RadiusTop};
                 },
-                [](const physics::Cylinder &c) -> std::optional<fastgltf::Shape> {
+                [](const physics::Cylinder &c) -> std::optional<ShapeData> {
                     return fastgltf::CylinderShape{.height = c.Height, .radiusBottom = c.RadiusBottom, .radiusTop = c.RadiusTop};
                 },
-                [](const physics::Plane &p) -> std::optional<fastgltf::Shape> {
+                [](const physics::Plane &p) -> std::optional<ShapeData> {
                     return fastgltf::PlaneShape{.sizeX = p.SizeX.value_or(0), .sizeZ = p.SizeZ.value_or(0), .doubleSided = p.DoubleSided};
                 },
-                [](const auto &) -> std::optional<fastgltf::Shape> { return std::nullopt; },
+                [](const auto &) -> std::optional<ShapeData> { return std::nullopt; },
             },
             s
         );
     };
-    const auto shape_key = [](const fastgltf::Shape &s) -> ShapeKey {
+    const auto shape_key = [](const ShapeData &s) -> ShapeKey {
         return std::visit(
             overloaded{
                 [](const fastgltf::BoxShape &b) { return ShapeKey{0, b.size[0], b.size[1], b.size[2], 0}; },
@@ -1702,10 +1706,10 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         );
     };
     std::map<ShapeKey, size_t> shape_index_by_key;
-    const auto emit_shape_index = [&](const fastgltf::Shape &s) -> size_t {
+    const auto emit_shape_index = [&](const ShapeData &s) -> size_t {
         const auto key = shape_key(s);
         if (const auto it = shape_index_by_key.find(key); it != shape_index_by_key.end()) return it->second;
-        asset.shapes.emplace_back(s);
+        asset.shapes.emplace_back(fastgltf::Shape{.data = s});
         const auto idx = asset.shapes.size() - 1;
         shape_index_by_key[key] = idx;
         return idx;
@@ -2053,7 +2057,11 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     for (const auto se : image_light_scenes) {
         const auto light = rest_image_light(se);
         const auto &src_ibl = std::get<PrefilteredImageLight>(light.Source);
-        auto &ibl = asset.imageBasedLights.emplace_back(fastgltf::ImageBasedLight{.specularImageSize = src_ibl.SpecularImageSize, .name = src_ibl.Name});
+        auto &ibl = asset.imageBasedLights.emplace_back(fastgltf::ImageBasedLight{
+            .specularImageSize = src_ibl.SpecularImageSize,
+            .irradianceCoefficients = std::bit_cast<std::array<fastgltf::math::fvec3, 9>>(src_ibl.IrradianceCoefficients),
+            .name = src_ibl.Name,
+        });
         ibl.intensity = light.Intensity;
         ibl.rotation = fastgltf::math::fquat(light.Rotation.x, light.Rotation.y, light.Rotation.z, light.Rotation.w);
         ibl.specularImages.reserve(src_ibl.SpecularImagesByMip.size());
@@ -2061,11 +2069,6 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             std::array<size_t, 6> faces{};
             for (size_t face = 0; face < 6; ++face) faces[face] = image_index_of.at(mip[face]);
             ibl.specularImages.emplace_back(faces);
-        }
-        if (src_ibl.IrradianceCoefficients) {
-            std::array<fastgltf::math::fvec3, 9> coeffs{};
-            for (size_t i = 0; i < 9; ++i) coeffs[i] = std::bit_cast<fastgltf::math::fvec3>((*src_ibl.IrradianceCoefficients)[i]);
-            ibl.irradianceCoefficients = coeffs;
         }
     }
 

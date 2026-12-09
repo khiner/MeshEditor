@@ -187,6 +187,7 @@ constexpr Exception ExactExceptions[]{
     {"nodes[*].rotation", "default [0,0,0,1] omitted"},
     {"nodes[*].scale", "default [1,1,1] omitted"},
     {"asset.copyright", "empty source copyright string omitted by fastgltf's writer"},
+    {"asset.generator", "fastgltf's writer names itself when the source asset held no generator"},
     {"extensions", "empty root-level extensions block omitted by fastgltf's writer (source emits `\"extensions\":{}`)"},
     {"materials[*].extensions", "empty material-level extensions block omitted"},
     {"nodes[*].extensions", "empty per-node extensions block omitted"},
