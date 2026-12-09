@@ -3,51 +3,50 @@
 #include "usd/Physics.h"
 
 #include <algorithm>
-#include <array>
 
 namespace usd {
 namespace {
 // Prim metadata that composition consumes or that the load maps.
-constexpr std::array<std::string_view, 15> MappedPrimFields{"specifier", "typeName", "apiSchemas", "references", "payload", "inherits", "specializes", "variantSetNames", "variantSelection", "variants", "clips", "clipSets", "instanceable", "active", "displayName"};
+constexpr std::string_view MappedPrimFields[]{"specifier", "typeName", "apiSchemas", "references", "payload", "inherits", "specializes", "variantSetNames", "variantSelection", "variants", "clips", "clipSets", "instanceable", "active", "displayName"};
 // Property metadata held in a kept property's own fields.
-constexpr std::array<std::string_view, 8> PropertyFields{"typeName", "custom", "variability", "default", "timeSamples", "connectionPaths", "targetPaths", "spline"};
+constexpr std::string_view PropertyFields[]{"typeName", "custom", "variability", "default", "timeSamples", "connectionPaths", "targetPaths", "spline"};
 
 using Names = std::span<const std::string_view>;
-constexpr std::array<std::string_view, 7> GprimNames{"doubleSided", "orientation", "extent", "primvars:displayColor", "primvars:displayColor:indices", "primvars:displayOpacity", "primvars:displayOpacity:indices"};
-constexpr std::array<std::string_view, 15> MeshNames{"points", "normals", "faceVertexCounts", "faceVertexIndices", "subdivisionScheme", "interpolateBoundary", "faceVaryingLinearInterpolation", "triangleSubdivisionRule", "holeIndices", "cornerIndices", "cornerSharpnesses", "creaseIndices", "creaseLengths", "creaseSharpnesses", "subsetFamily:materialBind:familyType"};
-constexpr std::array<std::string_view, 6> CurveNames{"points", "normals", "curveVertexCounts", "type", "wrap", "basis"};
-constexpr std::array<std::string_view, 2> PointNames{"points", "normals"};
-constexpr std::array<std::string_view, 1> CubeNames{"size"};
-constexpr std::array<std::string_view, 1> SphereNames{"radius"};
-constexpr std::array<std::string_view, 3> AxialNames{"radius", "height", "axis"};
-constexpr std::array<std::string_view, 4> TwoRadiiNames{"radiusTop", "radiusBottom", "height", "axis"};
-constexpr std::array<std::string_view, 3> PlaneNames{"width", "length", "axis"};
-constexpr std::array<std::string_view, 5> CameraNames{"projection", "focalLength", "horizontalAperture", "verticalAperture", "clippingRange"};
-constexpr std::array<std::string_view, 7> LightNames{"inputs:intensity", "inputs:exposure", "inputs:color", "inputs:enableColorTemperature", "inputs:colorTemperature", "inputs:normalize", "inputs:shadow:enable"};
-constexpr std::array<std::string_view, 1> DistantNames{"inputs:angle"};
-constexpr std::array<std::string_view, 4> SphereLightNames{"inputs:radius", "treatAsPoint", "inputs:shaping:cone:angle", "inputs:shaping:cone:softness"};
-constexpr std::array<std::string_view, 2> RectNames{"inputs:width", "inputs:height"};
-constexpr std::array<std::string_view, 1> DiskNames{"inputs:radius"};
-constexpr std::array<std::string_view, 2> CylinderLightNames{"inputs:length", "inputs:radius"};
-constexpr std::array<std::string_view, 3> DomeNames{"inputs:texture:file", "inputs:texture:format", "poleAxis"};
-constexpr std::array<std::string_view, 9> InstancerNames{"extent", "prototypes", "protoIndices", "positions", "scales", "orientations", "orientationsf", "ids", "invisibleIds"};
-constexpr std::array<std::string_view, 3> SubsetNames{"indices", "elementType", "familyName"};
-constexpr std::array<std::string_view, 2> ElementSetNames{"indices", "elementType"};
-constexpr std::array<std::string_view, 5> BodyNames{"physics:rigidBodyEnabled", "physics:kinematicEnabled", "physics:startsAsleep", "physics:velocity", "physics:angularVelocity"};
-constexpr std::array<std::string_view, 5> MassNames{"physics:mass", "physics:density", "physics:centerOfMass", "physics:diagonalInertia", "physics:principalAxes"};
-constexpr std::array<std::string_view, 1> CollisionNames{"physics:collisionEnabled"};
-constexpr std::array<std::string_view, 1> FilteredPairsNames{"physics:filteredPairs"};
-constexpr std::array<std::string_view, 1> MeshCollisionNames{"physics:approximation"};
-constexpr std::array<std::string_view, 15> JointNames{"physics:body0", "physics:body1", "physics:localPos0", "physics:localPos1", "physics:localRot0", "physics:localRot1", "physics:jointEnabled", "physics:collisionEnabled", "physics:axis", "physics:lowerLimit", "physics:upperLimit", "physics:coneAngle0Limit", "physics:coneAngle1Limit", "physics:minDistance", "physics:maxDistance"};
-constexpr std::array<std::string_view, 2> PhysicsSceneNames{"physics:gravityDirection", "physics:gravityMagnitude"};
-constexpr std::array<std::string_view, 3> GroupNames{"physics:filteredGroups", "physics:mergeGroup", "physics:invertFilteredGroups"};
-constexpr std::array<std::string_view, 3> SkeletonNames{"joints", "bindTransforms", "restTransforms"};
-constexpr std::array<std::string_view, 6> SkelAnimationNames{"joints", "translations", "rotations", "scales", "blendShapes", "blendShapeWeights"};
-constexpr std::array<std::string_view, 3> BlendShapeNames{"offsets", "normalOffsets", "pointIndices"};
-constexpr std::array<std::string_view, 9> SkelBindingNames{"skel:skeleton", "skel:animationSource", "skel:joints", "skel:blendShapes", "skel:blendShapeTargets", "primvars:skel:jointIndices", "primvars:skel:jointWeights", "primvars:skel:geomBindTransform", "primvars:skel:skinningMethod"};
+constexpr std::string_view GprimNames[]{"doubleSided", "orientation", "extent", "primvars:displayColor", "primvars:displayColor:indices", "primvars:displayOpacity", "primvars:displayOpacity:indices"};
+constexpr std::string_view MeshNames[]{"points", "normals", "faceVertexCounts", "faceVertexIndices", "subdivisionScheme", "interpolateBoundary", "faceVaryingLinearInterpolation", "triangleSubdivisionRule", "holeIndices", "cornerIndices", "cornerSharpnesses", "creaseIndices", "creaseLengths", "creaseSharpnesses", "subsetFamily:materialBind:familyType"};
+constexpr std::string_view CurveNames[]{"points", "normals", "curveVertexCounts", "type", "wrap", "basis"};
+constexpr std::string_view PointNames[]{"points", "normals"};
+constexpr std::string_view CubeNames[]{"size"};
+constexpr std::string_view SphereNames[]{"radius"};
+constexpr std::string_view AxialNames[]{"radius", "height", "axis"};
+constexpr std::string_view TwoRadiiNames[]{"radiusTop", "radiusBottom", "height", "axis"};
+constexpr std::string_view PlaneNames[]{"width", "length", "axis"};
+constexpr std::string_view CameraNames[]{"projection", "focalLength", "horizontalAperture", "verticalAperture", "clippingRange"};
+constexpr std::string_view LightNames[]{"inputs:intensity", "inputs:exposure", "inputs:color", "inputs:enableColorTemperature", "inputs:colorTemperature", "inputs:normalize", "inputs:shadow:enable"};
+constexpr std::string_view DistantNames[]{"inputs:angle"};
+constexpr std::string_view SphereLightNames[]{"inputs:radius", "treatAsPoint", "inputs:shaping:cone:angle", "inputs:shaping:cone:softness"};
+constexpr std::string_view RectNames[]{"inputs:width", "inputs:height"};
+constexpr std::string_view DiskNames[]{"inputs:radius"};
+constexpr std::string_view CylinderLightNames[]{"inputs:length", "inputs:radius"};
+constexpr std::string_view DomeNames[]{"inputs:texture:file", "inputs:texture:format", "poleAxis"};
+constexpr std::string_view InstancerNames[]{"extent", "prototypes", "protoIndices", "positions", "scales", "orientations", "orientationsf", "ids", "invisibleIds"};
+constexpr std::string_view SubsetNames[]{"indices", "elementType", "familyName"};
+constexpr std::string_view ElementSetNames[]{"indices", "elementType"};
+constexpr std::string_view BodyNames[]{"physics:rigidBodyEnabled", "physics:kinematicEnabled", "physics:startsAsleep", "physics:velocity", "physics:angularVelocity"};
+constexpr std::string_view MassNames[]{"physics:mass", "physics:density", "physics:centerOfMass", "physics:diagonalInertia", "physics:principalAxes"};
+constexpr std::string_view CollisionNames[]{"physics:collisionEnabled"};
+constexpr std::string_view FilteredPairsNames[]{"physics:filteredPairs"};
+constexpr std::string_view MeshCollisionNames[]{"physics:approximation"};
+constexpr std::string_view JointNames[]{"physics:body0", "physics:body1", "physics:localPos0", "physics:localPos1", "physics:localRot0", "physics:localRot1", "physics:jointEnabled", "physics:collisionEnabled", "physics:axis", "physics:lowerLimit", "physics:upperLimit", "physics:coneAngle0Limit", "physics:coneAngle1Limit", "physics:minDistance", "physics:maxDistance"};
+constexpr std::string_view PhysicsSceneNames[]{"physics:gravityDirection", "physics:gravityMagnitude"};
+constexpr std::string_view GroupNames[]{"physics:filteredGroups", "physics:mergeGroup", "physics:invertFilteredGroups"};
+constexpr std::string_view SkeletonNames[]{"joints", "bindTransforms", "restTransforms"};
+constexpr std::string_view SkelAnimationNames[]{"joints", "translations", "rotations", "scales", "blendShapes", "blendShapeWeights"};
+constexpr std::string_view BlendShapeNames[]{"offsets", "normalOffsets", "pointIndices"};
+constexpr std::string_view SkelBindingNames[]{"skel:skeleton", "skel:animationSource", "skel:joints", "skel:blendShapes", "skel:blendShapeTargets", "primvars:skel:jointIndices", "primvars:skel:jointWeights", "primvars:skel:geomBindTransform", "primvars:skel:skinningMethod"};
 // The property names each prim type maps beyond its API schemas' and a gprim's.
-constexpr std::array<std::pair<std::string_view, Names>, 25> TypeNames{{{"Mesh", MeshNames}, {"BasisCurves", CurveNames}, {"Points", PointNames}, {"Cube", CubeNames}, {"Sphere", SphereNames}, {"Cylinder", AxialNames}, {"Cone", AxialNames}, {"Capsule", AxialNames}, {"Cylinder_1", TwoRadiiNames}, {"Capsule_1", TwoRadiiNames}, {"Plane", PlaneNames}, {"Camera", CameraNames}, {"DistantLight", DistantNames}, {"SphereLight", SphereLightNames}, {"RectLight", RectNames}, {"DiskLight", DiskNames}, {"CylinderLight", CylinderLightNames}, {"DomeLight", DomeNames}, {"DomeLight_1", DomeNames}, {"PointInstancer", InstancerNames}, {"Skeleton", SkeletonNames}, {"SkelAnimation", SkelAnimationNames}, {"BlendShape", BlendShapeNames}, {"PhysicsScene", PhysicsSceneNames}, {"PhysicsCollisionGroup", GroupNames}}};
-constexpr std::array<std::string_view, 8> InterpretedApis{"MaterialBindingAPI", "ShapingAPI", "SkelBindingAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "PhysicsFilteredPairsAPI"};
+constexpr std::pair<std::string_view, Names> TypeNames[]{{"Mesh", MeshNames}, {"BasisCurves", CurveNames}, {"Points", PointNames}, {"Cube", CubeNames}, {"Sphere", SphereNames}, {"Cylinder", AxialNames}, {"Cone", AxialNames}, {"Capsule", AxialNames}, {"Cylinder_1", TwoRadiiNames}, {"Capsule_1", TwoRadiiNames}, {"Plane", PlaneNames}, {"Camera", CameraNames}, {"DistantLight", DistantNames}, {"SphereLight", SphereLightNames}, {"RectLight", RectNames}, {"DiskLight", DiskNames}, {"CylinderLight", CylinderLightNames}, {"DomeLight", DomeNames}, {"DomeLight_1", DomeNames}, {"PointInstancer", InstancerNames}, {"Skeleton", SkeletonNames}, {"SkelAnimation", SkelAnimationNames}, {"BlendShape", BlendShapeNames}, {"PhysicsScene", PhysicsSceneNames}, {"PhysicsCollisionGroup", GroupNames}};
+constexpr std::string_view InterpretedApis[]{"MaterialBindingAPI", "ShapingAPI", "SkelBindingAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "PhysicsFilteredPairsAPI"};
 
 // The property names a prim's type and API schemas map.
 struct Mapping {
@@ -98,12 +97,12 @@ Mapping MappingOf(Prim prim) {
     const auto add = [&](Names names) { m.Lists.push_back(names); };
     if (gprim) add(GprimNames);
     const auto found = std::ranges::find(TypeNames, type, &std::pair<std::string_view, Names>::first);
-    if (found != TypeNames.end()) add(found->second);
+    if (found != std::ranges::end(TypeNames)) add(found->second);
     else if (type == "GeomSubset" && TokenOf(prim, "familyName") == "materialBind") add(SubsetNames);
     else if (type == "GeomSubset" && IsElementSet(prim)) add(ElementSetNames);
     else if (IsPhysicsJoint(type)) add(JointNames);
     m.Dome = type == "DomeLight" || type == "DomeLight_1";
-    m.Light = found != TypeNames.end() && type.ends_with("Light") && !m.Dome;
+    m.Light = found != std::ranges::end(TypeNames) && type.ends_with("Light") && !m.Dome;
     if (m.Light || m.Dome) add(LightNames);
     m.Group = type == "PhysicsCollisionGroup";
     if (m.Has("SkelBindingAPI")) add(SkelBindingNames);
@@ -141,7 +140,7 @@ KeptPrim Keep(Prim prim, std::span<const std::string> property_names, bool unrea
     auto mapping = MappingOf(prim);
     if (unread) {
         mapping.Primvars = false;
-        std::erase_if(mapping.Lists, [](Names names) { return names.data() == GprimNames.data() || names.data() == MeshNames.data() || names.data() == CurveNames.data() || names.data() == PointNames.data() || names.data() == InstancerNames.data(); });
+        std::erase_if(mapping.Lists, [](Names names) { return names.data() == GprimNames || names.data() == MeshNames || names.data() == CurveNames || names.data() == PointNames || names.data() == InstancerNames; });
     }
     KeptPrim kept{.Type = mapping.Type};
     for (const auto &api : mapping.Apis) {
