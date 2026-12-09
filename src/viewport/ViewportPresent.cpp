@@ -81,7 +81,7 @@ void StartRecording(state::Registry &r, state::Entity viewport, const std::files
     // Video playback uses device units.
     // WAV measurement output remains in pascals.
     const bool monitor = with_audio && path.extension() != ".wav";
-    live.Recording.emplace(VideoRecording{.Recorder = std::make_unique<VideoRecorder>(ctx, path, region.first.x, region.first.y, region.second, fps, audio_rate), .Region = region, .Monitor = monitor, .OfflineRate = offline_rate, .Fps = fps});
+    live.Recording.emplace(VideoRecording{.Recorder = std::make_unique<VideoRecorder>(ctx, GetPipelines(r).VideoYuv, path, region.first.x, region.first.y, region.second, fps, audio_rate), .Region = region, .Monitor = monitor, .OfflineRate = offline_rate, .Fps = fps});
 }
 
 bool IsRecording(const Viewport &viewport) {

@@ -129,6 +129,8 @@ struct Pipelines {
     mtl::ComputePipeline MipDownsample;
     // Encodes the BC6H blocks of a half-float texture level.
     mtl::ComputePipeline Bc6hEncode;
+    // Converts a recording's captured region to the planes of its video frame.
+    mtl::ComputePipeline VideoYuv;
 };
 
 // Returns the pipeline set, compiling every pipeline on first use.

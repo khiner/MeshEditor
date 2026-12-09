@@ -19,7 +19,7 @@ jobs:
           GIT_LFS_SKIP_SMUDGE: 1 # The RealImpact submodule's git-lfs meshes are only needed by the modal-corpus job
 
       - name: Install dependencies
-        run: brew install llvm ninja
+        run: brew install llvm ninja ffmpeg
 
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2

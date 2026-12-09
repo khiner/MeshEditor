@@ -342,6 +342,10 @@ target_link_libraries(MeshEditorAssets PUBLIC MeshEditorRender PRIVATE meshoptim
 target_include_directories(MeshEditorAssets SYSTEM PRIVATE lib/tinyobjloader lib/tinyply/source)
 target_include_directories(MeshEditorEditor SYSTEM PUBLIC lib/readerwriterqueue)
 target_link_libraries(MeshEditorEditor PUBLIC MeshEditorProjectStore mesheditor_serialization MeshEditorAssets MeshEditorPhysics MeshEditorAudio MeshEditorOps MeshEditorUsd)
+# The video recorder encodes and muxes through FFmpeg's libraries.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FFmpeg REQUIRED IMPORTED_TARGET libavcodec libavformat libavutil)
+target_link_libraries(MeshEditorEditor PRIVATE PkgConfig::FFmpeg)
 target_link_libraries(MeshEditorPlatform PUBLIC MeshEditorMetal PRIVATE "-framework AppKit" "-framework UniformTypeIdentifiers" "-framework GameController")
 target_link_libraries(MeshEditorUi PUBLIC MeshEditorEditor MeshEditorPlatform mesheditor_implot PRIVATE lunasvg)
 target_include_directories(MeshEditorUi SYSTEM PUBLIC lib/imspinner)

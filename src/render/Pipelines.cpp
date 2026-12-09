@@ -301,6 +301,7 @@ Pipelines::Pipelines(mtl::LibraryCache &libraries)
       DiffuseIrradiance{libraries, {"IblPrefilter.metal", "DiffuseIrradianceKernel"}},
       SpecularPrefilter{libraries, {"IblPrefilter.metal", "SpecularPrefilterKernel"}},
       MipDownsample{libraries, {"MipDownsample.metal", "MipDownsampleKernel"}},
-      Bc6hEncode{libraries, {"Bc6hEncode.metal", "Bc6hEncodeKernel"}} {}
+      Bc6hEncode{libraries, {"Bc6hEncode.metal", "Bc6hEncodeKernel"}},
+      VideoYuv{libraries, {"VideoYuv.metal", "VideoYuvKernel"}} {}
 
 Pipelines &GetPipelines(state::Registry &r) { return r.Resources.get<mtl::Gpu>().emplace<Pipelines>(r.Resources.get<mtl::LibraryCache>()); }
