@@ -34,11 +34,17 @@ state::Entity LookThroughCamera(const state::Registry &r, state::Entity viewport
     return camera != state::Null && HasLens(r, camera) && InScene(r, camera, SceneOf(r, viewport)) ? camera : state::Null;
 }
 
+CameraLens LookThroughLens(const state::Registry &r, state::Entity viewport, state::Entity camera) {
+    const auto lens = *LensOf(r, camera);
+    const auto &live = r.get<const Viewport>(viewport);
+    return IsRecording(live) && live.Recording->CameraAspect > 0 ? ExpandAperture(lens, live.Recording->CameraAspect) : lens;
+}
+
 ViewCamera ViewCameraOf(const state::Registry &r, state::Entity viewport) {
     const auto &active = r.get<const ViewCameraState>(viewport).Active;
     const auto camera = LookThroughCamera(r, viewport);
     if (camera == state::Null) return active;
-    const auto lens = WidenForLookThrough(*LensOf(r, camera), AspectRatio(RenderExtentPx(r, viewport)));
+    const auto lens = WidenForLookThrough(LookThroughLens(r, viewport, camera), AspectRatio(RenderExtentPx(r, viewport)));
     if (active.IsAnimating()) {
         auto view = active;
         view.Data = lens;

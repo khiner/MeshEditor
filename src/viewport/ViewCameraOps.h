@@ -21,5 +21,7 @@ void ClearLookThrough(ViewCameraState &);
 void LeaveLookThrough(ViewCameraState &, const ViewCamera &shown);
 // The camera the viewport looks through, or null while that camera is absent from the viewport's scene.
 state::Entity LookThroughCamera(const state::Registry &, state::Entity viewport);
+// The look-through camera's lens, with its aperture expanded to the aspect a recording started with.
+CameraLens LookThroughLens(const state::Registry &, state::Entity viewport, state::Entity camera);
 // A viewport looking through a camera views from the camera's pose through its lens widened to the viewport's aspect, once its transition into the camera ends.
 ViewCamera ViewCameraOf(const state::Registry &, state::Entity viewport);

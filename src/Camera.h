@@ -31,6 +31,27 @@ inline Orthographic OrthographicFromPerspective(const Perspective &perspective, 
     };
 }
 
+// Grow the aperture's short side to match `aspect`, as UsdRender's `expandAperture` conform policy does.
+inline CameraLens ExpandAperture(const CameraLens &camera, float aspect) {
+    const float camera_aspect = AspectRatio(camera);
+    if (camera_aspect == aspect) return camera;
+    return std::visit(
+        [camera_aspect, aspect](const auto &projection) -> CameraLens {
+            using Projection = std::decay_t<decltype(projection)>;
+            auto expanded = projection;
+            if constexpr (std::same_as<Projection, Perspective>) {
+                if (aspect < camera_aspect) expanded.FieldOfViewRad = std::min(2.f * std::atan(std::tan(projection.FieldOfViewRad * 0.5f) * camera_aspect / aspect), Radians(179.f));
+                expanded.AspectRatio = aspect;
+            } else {
+                if (aspect < camera_aspect) expanded.Mag.y = projection.Mag.x / aspect;
+                else expanded.Mag.x = projection.Mag.y * aspect;
+            }
+            return expanded;
+        },
+        camera
+    );
+}
+
 inline float LookThroughFrameRatio(float camera_aspect, float viewport_aspect, float pad_ratio = 0.9f) {
     return camera_aspect > viewport_aspect ? viewport_aspect * pad_ratio / camera_aspect : pad_ratio;
 }

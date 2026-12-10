@@ -126,7 +126,10 @@ bool RayTracingActive(const Viewport &);
 void StartRecording(state::Registry &, state::Entity viewport, const std::filesystem::path &, int fps, bool with_audio = false);
 // Call after WaitForRender() so the source image is coherent.
 void CaptureRecordFrame(state::Registry &, state::Entity viewport);
-bool IsRecording(const Viewport &);
+inline bool IsRecording(const Viewport &viewport) {
+    const auto &rec = viewport.Recording;
+    return rec && rec->Recorder && rec->Recorder->IsActive();
+}
 uint64_t CapturedFrameCount(const Viewport &);
 
 struct ViewportImageRgba8 {

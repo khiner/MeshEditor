@@ -21,10 +21,9 @@ namespace {
 std::pair<uvec2, mtl::Extent2D> GetCaptureRegion(const state::Registry &r, state::Entity viewport) {
     const auto full = r.get<const Viewport>(viewport).Targets.Screen->FinalColorImage.Extent;
     const auto camera = LookThroughCamera(r, viewport);
-    const auto cd = camera != state::Null ? LensOf(r, camera) : std::nullopt;
-    if (!cd) return {{0, 0}, full};
+    if (camera == state::Null) return {{0, 0}, full};
 
-    const auto cam_aspect = AspectRatio(*cd);
+    const auto cam_aspect = AspectRatio(LookThroughLens(r, viewport, camera));
     const auto ratio = LookThroughFrameRatio(cam_aspect, float(full.Width) / float(full.Height));
     // yuv420p requires even width and height.
     const auto w = uint32_t(float(full.Height) * cam_aspect * ratio) & ~1u;
@@ -71,6 +70,8 @@ void StartRecording(state::Registry &r, state::Entity viewport, const std::files
         return;
     }
     const auto region = GetCaptureRegion(r, viewport);
+    const auto camera = LookThroughCamera(r, viewport);
+    const float camera_aspect = camera != state::Null ? AspectRatio(*LensOf(r, camera)) : 0.f;
     const auto &ctx = r.Resources.get<const mtl::Context>();
     // Zero selects video-only encoding, identical to a recording made without audio.
     // Render one audio frame per captured video frame when live device capture is unavailable.
@@ -81,12 +82,7 @@ void StartRecording(state::Registry &r, state::Entity viewport, const std::files
     // Video playback uses device units.
     // WAV measurement output remains in pascals.
     const bool monitor = with_audio && path.extension() != ".wav";
-    live.Recording.emplace(VideoRecording{.Recorder = std::make_unique<VideoRecorder>(ctx, GetPipelines(r).VideoYuv, path, region.first.x, region.first.y, region.second, fps, audio_rate), .Region = region, .Monitor = monitor, .OfflineRate = offline_rate, .Fps = fps});
-}
-
-bool IsRecording(const Viewport &viewport) {
-    const auto &rec = viewport.Recording;
-    return rec && rec->Recorder && rec->Recorder->IsActive();
+    live.Recording.emplace(VideoRecording{.Recorder = std::make_unique<VideoRecorder>(ctx, GetPipelines(r).VideoYuv, path, region.first.x, region.first.y, region.second, fps, audio_rate), .Region = region, .CameraAspect = camera_aspect, .Monitor = monitor, .OfflineRate = offline_rate, .Fps = fps});
 }
 
 uint64_t CapturedFrameCount(const Viewport &viewport) {
@@ -101,7 +97,7 @@ void CaptureRecordFrame(state::Registry &r, state::Entity viewport) {
     if (!rec || !rec->Recorder || !rec->Recorder->IsActive() || !targets.Screen) return;
     if (GetCaptureRegion(r, viewport) != rec->Region) {
         std::println(stderr, "Viewport: capture region changed; stopping recording.");
-        rec.reset();
+        rec->Recorder->Stop();
         return;
     }
     // Drain all device audio produced since the last frame to preserve wall-clock duration.

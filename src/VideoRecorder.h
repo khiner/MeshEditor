@@ -33,13 +33,14 @@ struct VideoRecorder {
     bool IsActive() const { return Wav || Video; }
     uint64_t CapturedFrameCount() const { return FrameCount; }
 
+    // Finish the file. Later captures do nothing, and the frame count remains.
+    void Stop();
+
     // Return whether any recording failed during this process.
     static bool AnyFailed();
 
 private:
     struct Encoder;
-
-    void Stop();
 
     const mtl::Context *Ctx{nullptr};
     const mtl::ComputePipeline *Yuv{nullptr};

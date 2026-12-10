@@ -27,7 +27,6 @@
 #include "project/Project.h"
 #include "render/HdriRefs.h"
 #include "render/ObjectGeometry.h"
-#include "scene/CameraLens.h"
 #include "scene/Defaults.h"
 #include "scene/Entity.h"
 #include "scene/SceneControlsUi.h"
@@ -1312,7 +1311,7 @@ void DrawOverlay(state::Registry &r, FrameState &frame, state::Entity viewport, 
     }
 
     if (const auto look_through_entity = LookThroughCamera(r, viewport); look_through_entity != state::Null && !camera.IsAnimating()) {
-        const float cam_aspect = AspectRatio(*LensOf(r, look_through_entity));
+        const float cam_aspect = AspectRatio(LookThroughLens(r, viewport, look_through_entity));
         const auto frame_size = vec2{viewport_rect.size.y * cam_aspect, viewport_rect.size.y} * LookThroughFrameRatio(cam_aspect, viewport_rect.size.x / viewport_rect.size.y);
         const vec2 vp_center = viewport_rect.pos + viewport_rect.size * 0.5f;
         const vec2 fmin = vp_center - frame_size * 0.5f, fmax = vp_center + frame_size * 0.5f;
