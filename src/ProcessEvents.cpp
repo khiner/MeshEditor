@@ -112,6 +112,99 @@ void SetEditMode(state::Registry &r, Element mode) {
     for (const auto mesh_entity : editing) action::nodes::CaptureActiveSelection(r, mesh_entity);
 }
 
+// Applies the pending element mode switch, mesh import and box select.
+// In a selection edit, the mode switch and the box select capture the elements they leave selected into the edited node.
+void ApplyPendingRequests(state::Registry &r) {
+    if (const auto *pending = r.try_get<const PendingSetEditMode>(state::Document)) {
+        const auto mode = pending->Mode;
+        r.remove<PendingSetEditMode>(state::Document);
+        SetEditMode(r, mode);
+    }
+    if (const auto *pending = r.try_get<PendingImportMesh>(state::Document)) {
+        const auto path = pending->Path;
+        const auto info = pending->Info;
+        r.remove<PendingImportMesh>(state::Document);
+        if (const auto imported = ImportMesh(r, path, info); !imported) action::Fail(r, imported.error());
+    }
+    if (const auto *pending = r.try_get<const PendingBoxSelect>(state::Document)) {
+        const auto viewport = pending->Viewport;
+        PrepareSelectionViewport(r, viewport);
+        const auto extent = RenderExtentPx(r, viewport);
+        const auto box_px = std::pair{SelectionPixel(vec2{extent.x, extent.y}, pending->Box.first), SelectionPixel(vec2{extent.x, extent.y}, pending->Box.second)};
+        const bool additive = pending->Additive;
+        r.remove<PendingBoxSelect>(state::Document);
+
+        const auto &interaction = r.get<const Interaction>(state::Document);
+        const bool element_mode = interaction.Mode == InteractionMode::Edit && !IsBoneEditMode(r);
+        if (additive && !r.all_of<AdditiveBoxSelectBaseline>(state::Document)) {
+            auto &baseline = r.emplace<AdditiveBoxSelectBaseline>(state::Document);
+            if (interaction.Mode == InteractionMode::Pose || IsBoneEditMode(r)) {
+                for (const auto e : r.view<BoneSelection>()) baseline.BoneSelections.emplace_back(e, r.get<BoneSelection>(e));
+            } else if (!element_mode) {
+                for (const auto e : r.view<Selected>()) baseline.SelectedEntities.emplace_back(e);
+            }
+        }
+        if (element_mode) {
+            const auto ranges = GetElementRangesForSelected(r);
+            if (!additive) {
+                for (const auto &range : ranges) r.remove<MeshActiveElement>(range.MeshEntity);
+            }
+            RunBoxSelectElements(r, viewport, ranges, r.get<const EditMode>(state::Document).Value, box_px, additive);
+            for (const auto &range : ranges) action::nodes::CaptureActiveSelection(r, range.MeshEntity);
+        } else {
+            const bool bone_mode = interaction.Mode == InteractionMode::Pose || IsBoneEditMode(r);
+            const auto hits = ResolveHits(r, RunBoxSelect(r, viewport, box_px), bone_mode, true);
+            const auto *baseline = additive ? r.try_get<const AdditiveBoxSelectBaseline>(state::Document) : nullptr;
+            state::DirtySet target;
+            if (bone_mode) {
+                std::vector<std::pair<state::Entity, BoneSelection>> parts;
+                if (baseline) {
+                    for (const auto &[e, sel] : baseline->BoneSelections) {
+                        if (!r.valid(e)) continue;
+                        target.emplace(e);
+                        parts.emplace_back(e, sel);
+                    }
+                }
+                for (const auto &hit : hits) {
+                    const auto sel = BoneSelection::From(std::get<BoneHit>(hit).Part);
+                    if (target.contains(HitEntity(hit))) {
+                        auto &part = parts[target.Positions[state::Index(HitEntity(hit))]].second;
+                        part = additive ? part | sel : sel;
+                    } else {
+                        target.emplace(HitEntity(hit));
+                        parts.emplace_back(HitEntity(hit), sel);
+                    }
+                }
+                std::vector<state::Entity> deselected;
+                for (const auto e : r.view<const BoneSelection>()) {
+                    if (!target.contains(e)) deselected.emplace_back(e);
+                }
+                for (const auto e : deselected) r.remove<BoneSelection>(e);
+                for (const auto &[e, sel] : parts) {
+                    const auto *current = r.try_get<const BoneSelection>(e);
+                    if (!current) r.emplace<BoneSelection>(e, sel);
+                    else if (*current != sel) r.replace<BoneSelection>(e, sel);
+                }
+            } else {
+                if (baseline) {
+                    for (const auto e : baseline->SelectedEntities) {
+                        if (r.valid(e)) target.emplace(e);
+                    }
+                }
+                for (const auto &hit : hits) target.emplace(HitEntity(hit));
+                std::vector<state::Entity> deselected;
+                for (const auto e : r.view<const Selected>()) {
+                    if (!target.contains(e)) deselected.emplace_back(e);
+                }
+                for (const auto e : deselected) r.remove<Selected>(e);
+                for (const auto e : target.Entities) {
+                    if (!r.all_of<Selected>(e)) r.emplace<Selected>(e);
+                }
+            }
+        }
+    }
+}
+
 // The instances of a scene partitioned by the links of its lights that exclude them.
 // Each part with an excluding link is a link cell, whose instance mask bit lies above the plain and volume bits.
 // A light skips the surfaces of the cells its light link excludes, and its shadow rays pass the cells its shadow link excludes.
@@ -325,6 +418,10 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         if (pass != EventPass::Restore) CollectUnplacedSubgraphs(r);
         ProcessObjectRemovals(r);
     };
+    // In a selection edit, the requests read the edited node's input, which no cook changes, so they apply before the cook, which also cooks their capture.
+    // Otherwise they read meshes this pass cooks, so they apply after it.
+    const bool selection_editing = r.all_of<graph::SelectionEditing>(state::Document);
+    if (selection_editing) ApplyPendingRequests(r);
     settle_geometry_graphs();
     assign_materials(std::exchange(uncooked_assignments, {}));
     select_variants(std::exchange(uncooked_variants, {}));
@@ -367,99 +464,8 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         if (!environment) action::Fail(r, std::format("Cannot load the image light: {}", environment.error()));
         environments.Imported.emplace_back(source, environment ? std::optional{std::move(*environment)} : std::nullopt);
     }
-    // A selection edit captures the elements an edit mode change or a box select leaves selected into its node.
-    const bool captures = r.all_of<graph::SelectionEditing>(state::Document) && r.any_of<PendingSetEditMode, PendingBoxSelect>(state::Document);
     // Process pending handlers before consuming the reactive trackers they update.
-    if (const auto *pending = r.try_get<const PendingSetEditMode>(state::Document)) {
-        const auto mode = pending->Mode;
-        r.remove<PendingSetEditMode>(state::Document);
-        SetEditMode(r, mode);
-    }
-    if (const auto *pending = r.try_get<PendingImportMesh>(state::Document)) {
-        const auto path = pending->Path;
-        const auto info = pending->Info;
-        r.remove<PendingImportMesh>(state::Document);
-        if (const auto imported = ImportMesh(r, path, info); !imported) action::Fail(r, imported.error());
-    }
-    if (const auto *pending = r.try_get<const PendingBoxSelect>(state::Document)) {
-        const auto viewport = pending->Viewport;
-        PrepareSelectionViewport(r, viewport);
-        const auto extent = RenderExtentPx(r, viewport);
-        const auto box_px = std::pair{SelectionPixel(vec2{extent.x, extent.y}, pending->Box.first), SelectionPixel(vec2{extent.x, extent.y}, pending->Box.second)};
-        const bool additive = pending->Additive;
-        r.remove<PendingBoxSelect>(state::Document);
-
-        const auto &interaction = r.get<const Interaction>(state::Document);
-        const bool element_mode = interaction.Mode == InteractionMode::Edit && !IsBoneEditMode(r);
-        if (additive && !r.all_of<AdditiveBoxSelectBaseline>(state::Document)) {
-            auto &baseline = r.emplace<AdditiveBoxSelectBaseline>(state::Document);
-            if (interaction.Mode == InteractionMode::Pose || IsBoneEditMode(r)) {
-                for (const auto e : r.view<BoneSelection>()) baseline.BoneSelections.emplace_back(e, r.get<BoneSelection>(e));
-            } else if (!element_mode) {
-                for (const auto e : r.view<Selected>()) baseline.SelectedEntities.emplace_back(e);
-            }
-        }
-        if (element_mode) {
-            const auto ranges = GetElementRangesForSelected(r);
-            if (!additive) {
-                for (const auto &range : ranges) r.remove<MeshActiveElement>(range.MeshEntity);
-            }
-            RunBoxSelectElements(r, viewport, ranges, r.get<const EditMode>(state::Document).Value, box_px, additive);
-            for (const auto &range : ranges) action::nodes::CaptureActiveSelection(r, range.MeshEntity);
-        } else {
-            const bool bone_mode = interaction.Mode == InteractionMode::Pose || IsBoneEditMode(r);
-            const auto hits = ResolveHits(r, RunBoxSelect(r, viewport, box_px), bone_mode, true);
-            const auto *baseline = additive ? r.try_get<const AdditiveBoxSelectBaseline>(state::Document) : nullptr;
-            state::DirtySet target;
-            if (bone_mode) {
-                std::vector<std::pair<state::Entity, BoneSelection>> parts;
-                if (baseline) {
-                    for (const auto &[e, sel] : baseline->BoneSelections) {
-                        if (!r.valid(e)) continue;
-                        target.emplace(e);
-                        parts.emplace_back(e, sel);
-                    }
-                }
-                for (const auto &hit : hits) {
-                    const auto sel = BoneSelection::From(std::get<BoneHit>(hit).Part);
-                    if (target.contains(HitEntity(hit))) {
-                        auto &part = parts[target.Positions[state::Index(HitEntity(hit))]].second;
-                        part = additive ? part | sel : sel;
-                    } else {
-                        target.emplace(HitEntity(hit));
-                        parts.emplace_back(HitEntity(hit), sel);
-                    }
-                }
-                std::vector<state::Entity> deselected;
-                for (const auto e : r.view<const BoneSelection>()) {
-                    if (!target.contains(e)) deselected.emplace_back(e);
-                }
-                for (const auto e : deselected) r.remove<BoneSelection>(e);
-                for (const auto &[e, sel] : parts) {
-                    const auto *current = r.try_get<const BoneSelection>(e);
-                    if (!current) r.emplace<BoneSelection>(e, sel);
-                    else if (*current != sel) r.replace<BoneSelection>(e, sel);
-                }
-            } else {
-                if (baseline) {
-                    for (const auto e : baseline->SelectedEntities) {
-                        if (r.valid(e)) target.emplace(e);
-                    }
-                }
-                for (const auto &hit : hits) target.emplace(HitEntity(hit));
-                std::vector<state::Entity> deselected;
-                for (const auto e : r.view<const Selected>()) {
-                    if (!target.contains(e)) deselected.emplace_back(e);
-                }
-                for (const auto e : deselected) r.remove<Selected>(e);
-                for (const auto e : target.Entities) {
-                    if (!r.all_of<Selected>(e)) r.emplace<Selected>(e);
-                }
-            }
-        }
-    }
-    // The graphs cook the captured selection in the same pass.
-    if (captures) settle_geometry_graphs();
+    if (!selection_editing) ApplyPendingRequests(r);
     // Animation evaluates before render state syncs.
     bool anim_advanced;
     int evaluated_from;

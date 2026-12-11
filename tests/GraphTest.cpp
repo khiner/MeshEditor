@@ -1016,6 +1016,11 @@ void ViewportSelection(GraphFixture &f) {
                         expect(std::ranges::contains(shaped.Vertices, Corner{p.x, p.y, p.z}));
                     }
                 }
+                // A box over the viewport captures the faces facing the camera into the node, and its pass cooks them.
+                const auto clicked = f.Shaped(mesh);
+                edit(action::selection::ApplyBoxSelect{{vec2{0}, vec2{1}}, false});
+                expect(SelectedCount(selection().Faces) == FacingFaceCenters(cage, f.View().CameraPosition).size());
+                if (kind == KindOf<action::mesh::Bevel>) expect(f.Shaped(mesh) != clicked);
                 edit(action::selection::SelectAll{});
                 expect(SelectedCount(selection().Faces) == 6u);
                 if (cancel) {
