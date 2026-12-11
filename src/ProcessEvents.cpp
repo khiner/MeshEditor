@@ -361,6 +361,17 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         const auto new_frame = int(std::floor(pf));
         if (new_frame != playback.CurrentFrame) r.patch<TimelinePlayback>(state::Document, [&](auto &p) { p.CurrentFrame = new_frame; });
     }
+    // The animation evaluates at the current frame where it changed or the clips changed, and for each render sample.
+    // A restore evaluates the poses alone, since history restores the other fields.
+    const auto &playback = r.get<const TimelinePlayback>(state::Document);
+    auto &pf = r.edit<PlaybackFrame>(state::Document).Value;
+    if (pass == EventPass::Restore || (!rendering && !playback.Playing)) pf = float(playback.CurrentFrame);
+    const int evaluated_from = r.edit<LastEvaluatedFrame>(state::Document).Value;
+    const bool anim_advanced = pass != EventPass::Restore && !rendering && (playback.CurrentFrame != evaluated_from || !animation_changes.Edited.empty());
+    const bool restore_poses = pass == EventPass::Restore && (playback.CurrentFrame != evaluated_from || AnyChanged(animation_changes.Edited, scene_changes.TransformDirty));
+    if (anim_advanced || pass == EventPass::Restore) r.edit<LastEvaluatedFrame>(state::Document).Value = playback.CurrentFrame;
+    // Display frames are 1-based, and motion-blur samples keep their fractional frame.
+    const float eval_seconds = pass == EventPass::Sample ? std::max(0.f, pf - 1.f) / r.get<const TimelineRange>(state::Document).Fps : animation::FrameSeconds(r, playback.CurrentFrame);
     // A registry that borrows its shading leaves the textures, environments and sampler anisotropy to their owner.
     const bool owns_shading = OwnsShading(r);
     // The textures of the images that materials and ops read upload after the material programs compile, which tell the channels they read, and before the graphs cook, which sample them.
@@ -419,24 +430,22 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         }
     };
     if (!render_changes.ActiveMaterialVariant.empty()) select_variants(r.view<const MaterialVariantMappings>());
-    // The material graphs settle before the graphs cook, which read the attributes each material samples, and again after, for the attribute tables of the cooked records.
-    // The instances publish after the cook, which places the objects the graphs generate.
-    const auto settle_geometry_graphs = [&] {
-        graph::SettleMaterialGraphs(r);
-        sync_textures();
-        SettleGeometryGraphs(r, pass);
-        graph::SettleMaterialGraphs(r);
-        if (pass != EventPass::Restore) {
-            CollectUnplacedSubgraphs(r);
-            PublishSubgraphInstances(r);
-        } else Reset(r.Resources.get<InstanceChanges>(), r);
-        ProcessObjectRemovals(r);
-    };
     // In a selection edit, the requests read the edited node's input, which no cook changes, so they apply before the cook, which also cooks their capture.
     // Otherwise they read meshes this pass cooks, so they apply after it.
     const bool selection_editing = r.all_of<graph::SelectionEditing>(state::Document);
     if (selection_editing) ApplyPendingRequests(r);
-    settle_geometry_graphs();
+    // The material graphs settle before the graphs cook, which read the attributes each material samples, and again after, for the attribute tables of the cooked records.
+    // The instances publish after the cook, which places the objects the graphs generate, and after the animated fields, which publication copies.
+    graph::SettleMaterialGraphs(r);
+    sync_textures();
+    SettleGeometryGraphs(r, pass);
+    graph::SettleMaterialGraphs(r);
+    if (pass != EventPass::Restore) {
+        if (anim_advanced || rendering) animation::EvaluateFields(r, eval_seconds);
+        CollectUnplacedSubgraphs(r);
+        PublishSubgraphInstances(r);
+    } else Reset(r.Resources.get<InstanceChanges>(), r);
+    ProcessObjectRemovals(r);
     SelectAddedBones(r);
     assign_materials(std::exchange(uncooked_assignments, {}));
     select_variants(std::exchange(uncooked_variants, {}));
@@ -481,35 +490,27 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     }
     // Process pending handlers before consuming the reactive trackers they update.
     if (!selection_editing) ApplyPendingRequests(r);
-    // Animation evaluates before render state syncs.
-    bool anim_advanced;
-    int evaluated_from;
-    {
-        const auto &range = r.get<const TimelineRange>(state::Document);
-        const auto &playback = r.get<const TimelinePlayback>(state::Document);
-        auto &pf = r.edit<PlaybackFrame>(state::Document).Value;
-        anim_advanced = [&] {
-            if (pass == EventPass::Restore) {
-                pf = float(playback.CurrentFrame);
-                return false;
+    // The poses evaluate before render state syncs.
+    // A pass that evaluates no other poses evaluates those of the copies whose Transform publication wrote, new ones included, and of the copies of each animated object whose transform or pose changed.
+    if (anim_advanced) r.clear<UnkeyedPose>();
+    if (anim_advanced || rendering || restore_poses) animation::EvaluatePoses(r, eval_seconds);
+    else {
+        const auto &moved = scene_changes.TransformDirty;
+        std::vector<state::Entity> copies;
+        bool sources_moved = false;
+        for (const auto e : moved) {
+            if (r.all_of<CopyOf>(e)) copies.push_back(e);
+            else sources_moved |= r.all_of<AnimationClips>(e);
+        }
+        if (sources_moved) {
+            for (const auto copy : r.view<const CopyOf>()) {
+                if (moved.contains(SourceOfCopy(r, copy))) copies.push_back(copy);
             }
-            if (rendering) return false;
-            if (!playback.Playing) pf = float(playback.CurrentFrame);
-            return playback.CurrentFrame != r.edit<LastEvaluatedFrame>(state::Document).Value || !animation_changes.Edited.empty();
-        }();
-
-        evaluated_from = r.edit<LastEvaluatedFrame>(state::Document).Value;
-        const bool restore_poses = pass == EventPass::Restore &&
-            (playback.CurrentFrame != evaluated_from || AnyChanged(animation_changes.Edited, scene_changes.TransformDirty));
-        if (anim_advanced || pass == EventPass::Restore) r.edit<LastEvaluatedFrame>(state::Document).Value = playback.CurrentFrame;
-        // Display frames are 1-based, and motion-blur samples keep their fractional frame.
-        const float frame_seconds = animation::FrameSeconds(r, playback.CurrentFrame);
-        const float eval_seconds = pass == EventPass::Sample ? std::max(0.f, pf - 1.f) / range.Fps : frame_seconds;
-
-        if (anim_advanced) r.clear<UnkeyedPose>();
-        if (anim_advanced || rendering || restore_poses) animation::Evaluate(r, eval_seconds, pass != EventPass::Restore);
-        if (anim_advanced) redraw();
+        }
+        SortUnique(copies);
+        animation::EvaluatePoses(r, eval_seconds, copies);
     }
+    if (anim_advanced) redraw();
 
     // Render instances derive after animation updates visibility.
     if (DeriveRenderInstances(r, AnyChanged(scene_changes.Hierarchy, scene_changes.Membership))) request();

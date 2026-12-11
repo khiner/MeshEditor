@@ -1214,6 +1214,13 @@ state::Entity ImportedRig(GraphFixture &f) {
     return root;
 }
 
+// The writes of a copy's animated fields outside publication, counted while `CountingCopyWrites` is set.
+uint32_t CopyFieldWrites{};
+bool CountingCopyWrites{};
+void CountCopyWrite(state::Registry &r, state::Entity e) {
+    if (CountingCopyWrites && !r.Resources.get<const InstanceChanges>().Publishing && r.all_of<CopyOf>(e)) ++CopyFieldWrites;
+}
+
 // An instance of a subgraph that holds an instance keeps its geometry and animated appearance when the placed subgraphs go, and through each way to objects of their own: make unique, expand, and expand of all levels.
 void SubgraphInstances(GraphFixture &f, Fixture &other) {
     for (const auto [name, build] : std::array<std::pair<const char *, state::Entity (*)(GraphFixture &)>, 3>{{{"Assembly", AnimatedAssembly}, {"Mechanism", Mechanism}, {"Rig", ImportedRig}}}) {
@@ -1244,13 +1251,43 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
             expect(r.valid(original) && !RootMembership(r, original));
             for (size_t i = 0; i < roots.size(); ++i) expect(r.get<const Instance>(roots[i]).Copies == shown[i]);
             f.Do(action::selection::DeselectAll{});
+            // Each copy shows its source's animated fields and pose at each frame, a copy made at the current frame included.
+            // Animation writes the sources' fields, and publication writes the copies'.
+            const auto expect_shown = [&] {
+                for (const auto [copy, of] : r.view<const CopyOf>().each()) {
+                    if (const auto *light = r.try_get<const SceneLight>(of.SourceEntity)) expect(r.get<const SceneLight>(copy) == *light);
+                    if (const auto *delta = r.try_get<const BoneDelta>(of.SourceEntity)) expect(r.get<const BoneDelta>(copy).Value == delta->Value);
+                    const auto *posed = r.try_get<const PosedLocal>(SourceOfCopy(r, copy));
+                    expect(r.all_of<PosedLocal>(copy) == bool(posed));
+                    if (posed && r.all_of<PosedLocal>(copy)) expect(r.get<const PosedLocal>(copy).Value == posed->Value);
+                }
+            };
+            r.on_update<SceneLight, &CountCopyWrite>();
+            r.on_update<BoneDelta, &CountCopyWrite>();
+            CopyFieldWrites = 0;
+            CountingCopyWrites = true;
             // The second image shows Object mode, which a restore keeps where the objects have sound vertices.
             const auto mode = r.get<const Interaction>(state::Document).Mode;
             std::array<std::vector<std::byte>, 2> images;
             for (int frame = 0; frame < 2; ++frame) {
                 f.Do(action::timeline::SetFrame{1 + frame * 30});
+                expect_shown();
                 if (frame == 1 && mode != InteractionMode::Object) f.Do(action::view::SetInteractionMode{InteractionMode::Object});
                 if (Render) images[frame] = f.Image();
+            }
+            expect(CopyFieldWrites == 0u);
+            CountingCopyWrites = false;
+            // A pose edit through a copy of an animated object lands on its source, and each copy shows the source's pose after an edit of an animated component and of an unanimated one.
+            const auto copies = SortedEntities(r.view<const CopyOf>());
+            if (const auto posed = std::ranges::find_if(copies, [&](state::Entity copy) { return r.all_of<AnimationClips, Transform>(SourceOfCopy(r, copy)); }); posed != copies.end()) {
+                f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::P>(*posed, vec3{0, 1, 0}));
+                expect(r.all_of<UnkeyedPose>(SourceOfCopy(r, *posed)));
+                expect_shown();
+                f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::S>(*posed, vec3{1.5f}));
+                expect_shown();
+                f.Undo();
+                f.Undo();
+                expect_shown();
             }
             const auto subgraphs = r.view<const graph::SubgraphItems>().size();
             const auto active = FindActiveEntity(r);
@@ -1328,6 +1365,15 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
         std::array<uint32_t, 4> words{};
         const vec3 own{7, 0, 0};
         std::memcpy(words.data(), &own, sizeof(own));
+        // The pose of a copy of an animated object holds its instance's port values in the components no channel animates.
+        f.Do(action::animation::AddAnimation{"Rotation"});
+        f.Do(action::animation::InsertKey{{b, animation::Target<&Transform::R>()}});
+        f.Do(action::nodes::SetPortValue{instances[0], port, words});
+        expect(r.get<const PosedLocal>(copy(0u, b)).Value.P == own && r.get<const PosedLocal>(copy(1u, b)).Value.P == vec3{3, 0, 0});
+        f.Undo();
+        expect(r.get<const PosedLocal>(copy(0u, b)).Value.P == vec3{3, 0, 0});
+        f.Undo();
+        f.Undo();
         f.Do(action::nodes::SetPortValue{instances[0], port, words});
         expect(held(copy(0u, b)) == own && held(copy(1u, b)) == vec3{3, 0, 0} && held(b) == vec3{3, 0, 0});
         // The Properties panel draws a copy with a field of the instance's own, and one without.

@@ -39,7 +39,6 @@ Warning: Model draw mode cards is left out, so its models draw their geometry
 Warning: Model draw mode bounds is left out, so its models draw their geometry
 Warning: Model draw mode origin is left out, so its models draw their geometry
 Warning: Model draw mode origin is left out, so its models draw their geometry
-Coding Error: in _PublishOneOutput at line 1591 of pcp/cache.cpp -- Failed verification: ' allowInvalid && !iresult.first->second.IsValid() ' -- PrimIndex </World/FancyTeapot_0/Geometry/Handle> already exists in cache
 Warning: Model draw mode cards is left out, so its models draw their geometry
 Warning: Model draw mode cards is left out, so its models draw their geometry
 Warning: Model draw mode bounds is left out, so its models draw their geometry
