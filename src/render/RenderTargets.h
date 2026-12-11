@@ -137,26 +137,29 @@ struct RenderTargets {
     // The scene lights of each screen tile, and the area lights prepared for shadow rays, present while the frame traces them.
     std::unique_ptr<mtl::Buffer> LightTiles, PreparedAreaLights;
 
+    // Lazily allocated while a frame lists fragments: the fragment lists, laid out as `FragmentListHeader` describes.
+    struct FragmentListsT {
+        std::unique_ptr<mtl::Buffer> Words;
+        uint32_t Entries{}; // The first word of the entries
+        // The entries the lists hold, which a frame starts at one per pixel and each completed frame's listed count sets, up to Limit.
+        // Limit is the most entries whose words, and whose pattern words in a frame with patterns, the largest buffers hold.
+        // Listed is set while a submitted frame lists fragments.
+        // Overflowed holds whether the last completed frame listed more fragments than the lists held.
+        uint32_t Capacity{}, Limit{};
+        bool Listed{}, Overflowed{};
+    };
+    std::unique_ptr<FragmentListsT> Fragments;
+
     // Lazily allocated while a material in view computes inputs: the pattern words, laid out as `PatternWordsHeader` describes, the list of the pixels the pattern pass covers, and for a ray-traced view the list of ray samples whose first surface computes inputs.
     struct PatternResourcesT {
         PatternResourcesT(const mtl::Context &, mtl::Extent2D, uint32_t ray_samples);
-        // The words of the transparent fragment lists, laid out as `PatternWordsHeader` describes.
-        struct FragmentLists {
-            uint32_t Heads, Entries, Words, Capacity;
-        };
         std::unique_ptr<mtl::Buffer> Words;
         mtl::ResidentBuffer Work;
         std::optional<mtl::ResidentBuffer> Hits; // Laid out as `BufferIndex_PatternHits` describes
         mtl::Texture OpaqueVisibility; // The visibility of the surfaces behind the blended ones that rays draw into visibility
         uint32_t RaySamples;
         uint32_t Ring; // The first word of the listed ray samples' words
-        FragmentLists Fragments;
-        // The fragments the lists hold, which a frame starts at one per pixel and each completed frame's listed count sets, up to FragmentLimit.
-        // FragmentLimit is the most fragments whose entries and words the largest pattern words' buffer holds.
-        // Listed is set while a submitted frame lists fragments.
-        // Overflowed holds whether the last completed frame listed more fragments than the lists held.
-        uint32_t FragmentCapacity{}, FragmentLimit{};
-        bool Listed{}, Overflowed{};
+        uint32_t FragmentWords; // The first word of the listed fragments' words
     };
     std::unique_ptr<PatternResourcesT> Patterns;
 
@@ -165,8 +168,11 @@ struct RenderTargets {
     // Returns whether the allocation changed.
     bool EnsureTransmissionResources(const mtl::Context &, mtl::Extent2D, bool wanted);
     bool EnsureMotionBlurResources(const mtl::Context &, bool fast);
-    // The pattern resources with `stride` words per pixel and per listed ray sample of `ray_samples`, and with fragment lists of a fragment per pixel for `fragments`, or none for a zero stride.
-    PatternResourcesT *EnsurePatternResources(const mtl::Context &, mtl::BufferContext &, uint32_t stride, uint32_t ray_samples, bool fragments);
+    // The fragment lists while `wanted`, and else none.
+    FragmentListsT *EnsureFragmentLists(const mtl::Context &, mtl::BufferContext &, bool wanted);
+    // The pattern resources with `stride` words per pixel, per listed ray sample of `ray_samples` and per entry the fragment lists hold, or none for a zero stride.
+    // The lists' limit and capacity shrink to the entries whose words the largest buffer holds.
+    PatternResourcesT *EnsurePatternResources(const mtl::Context &, mtl::BufferContext &, uint32_t stride, uint32_t ray_samples);
     enum class FragmentFit : uint8_t {
         Held, // The lists held every fragment the frame listed.
         Overflowed, // The lists dropped fragments, and now hold the frame's count.

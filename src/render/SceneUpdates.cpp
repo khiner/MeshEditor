@@ -229,7 +229,7 @@ void SyncInstanceMaterials(state::Registry &r) {
         const bool tangents = (mesh.CornerAttributes & MeshAttributeBit_Tangent) != 0u;
         const auto required = [&](uint32_t material) {
             return material < scene.RequiredMaterialAttributes.size() ? scene.RequiredMaterialAttributes[material][tangents] :
-                                                                       MaterialAttributes(r, material, scene.Displays.DebugChannels, tangents);
+                                                                        MaterialAttributes(r, material, scene.Displays.DebugChannels, tangents);
         };
         meshes.ForEachPrimitive(mesh, [&](ElementHandle, const PrimitiveRecord &primitive) {
             const auto slot = primitive.PrimitiveIndex;
@@ -255,9 +255,7 @@ void DeriveMaterialFeatures(state::Registry &r) {
     const auto materials = GetMaterials(r);
     for (const auto scene : r.view<const SceneBuffers>()) {
         auto &shown = r.edit<SceneBuffers>(scene);
-        const auto drawn = DrawnMaterialFeatures(patterns, meshes, buffers, materials, shown.States.GetSpan<uint8_t>());
-        shown.MaterialFeatures = drawn.Features;
-        shown.TransparentPatterns = drawn.TransparentPatterns;
+        shown.MaterialFeatures = DrawnMaterialFeatures(patterns, meshes, buffers, materials, shown.States.GetSpan<uint8_t>());
     }
 }
 

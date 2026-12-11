@@ -63,15 +63,6 @@ inline uint PixelPatternWord(constant SceneViewUBO &view, uint topology, uint2 p
     return EnablePatterns && topology == uint(MeshPrimitiveTopology::Triangle) ? PatternPixelWord(view, pixel) : 0u;
 }
 
-// The first word of the inputs a transparent fragment's pattern computed, found in its pixel's fragment list by its triangle's key, or zero for a fragment the list lacks.
-inline uint FragmentPatternWord(device const BindlessSet &b, constant SceneViewUBO &view, uint2 pixel, uint key) {
-    device const uint *words = BindlessBuffer(uint, b, view.PatternWordSlot);
-    for (uint entry = words[view.PatternFragmentHeads + pixel.y * view.PatternWidth + pixel.x]; entry != PatternListEnd; entry = words[view.PatternFragmentEntries + 2u * entry + 1u]) {
-        if (words[view.PatternFragmentEntries + 2u * entry] == key) return view.PatternFragmentWords + entry * view.PatternStride;
-    }
-    return 0u;
-}
-
 // A surface point's occlusion, and the factor on the light beneath the coat, which a texture's strength scales.
 struct PbrOcclusion {
     float Value, Scale;
@@ -429,14 +420,18 @@ inline void LayerOpenPbr(thread PbrClosure &cl, const thread PbrContext &ctx, de
 // Shades a surface that takes no lighting: a colored point or line, a point or line without a normal, or an unlit material.
 // Returns false for a lit surface, with its base color in `base_color`.
 // It writes both outputs on every path, since a ray kernel's results differ between runs when a stack value holds bytes nothing wrote.
-// Fragment shading discards culled back faces, fragments outside a point's disk and alpha-masked fragments.
-template<bool Fragment>
+// Raster shading culls back faces, points outside their disk and alpha-masked surface points.
+// A fragment discards them and continues so neighboring texture-gradient calculations remain valid at masked edges.
+// A listed fragment returns them unlit without coverage.
+template<bool Fragment, bool Culls = Fragment>
 __attribute__((always_inline)) inline bool ShadeUnlit(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, uint topology, float2 point_coord, thread float4 &base_color, thread float4 &unlit) {
     base_color = unlit = float4(0.0f);
     const thread MeshVaryings &in = ctx.In;
-    // Discarded lanes continue so neighboring texture-gradient calculations remain valid at masked edges.
-    if constexpr (Fragment)
-        if (topology == uint(MeshPrimitiveTopology::Point) && length(point_coord - float2(0.5f)) > 0.5f) discard_fragment();
+    if constexpr (Culls)
+        if (topology == uint(MeshPrimitiveTopology::Point) && length(point_coord - float2(0.5f)) > 0.5f) {
+            if constexpr (Fragment) discard_fragment();
+            else return true;
+        }
 
     if (topology != uint(MeshPrimitiveTopology::Triangle) && in.Color.a > 0.0f && view.DebugChannel == DebugChannel::None) {
         unlit = float4(in.Color.rgb, 1.0f);
@@ -445,8 +440,11 @@ __attribute__((always_inline)) inline bool ShadeUnlit(const thread Scene &scene,
 
     device const PBRMaterial &material = scene.Materials(view.MaterialSlot)[in.MaterialIndex];
     const float3 world_normal = ShadingWorldNormal(in);
-    if constexpr (Fragment)
-        if (!ctx.Secondary && CullBackfaces(view, material.DoubleSided) && !IsFrontFacing(scene, world_normal, in.WorldPosition)) discard_fragment();
+    if constexpr (Culls)
+        if (!ctx.Secondary && CullBackfaces(view, material.DoubleSided) && !IsFrontFacing(scene, world_normal, in.WorldPosition)) {
+            if constexpr (Fragment) discard_fragment();
+            else return true;
+        }
 
     base_color = float4(material.BaseColorFactor);
     if (!ReadsChannels) {
@@ -465,8 +463,11 @@ __attribute__((always_inline)) inline bool ShadeUnlit(const thread Scene &scene,
     const bool no_normal = topology != uint(MeshPrimitiveTopology::Triangle) && dot(world_normal, world_normal) < 1e-12f;
     if (no_normal || (material.Unlit != 0u && view.DebugChannel == DebugChannel::None)) {
         if (material.AlphaMode == MaterialAlphaMode::Mask) {
-            if constexpr (Fragment)
-                if (!ctx.Secondary && base_color.a < material.AlphaCutoff) discard_fragment();
+            if constexpr (Culls)
+                if (!ctx.Secondary && base_color.a < material.AlphaCutoff) {
+                    if constexpr (Fragment) discard_fragment();
+                    else return true;
+                }
             base_color.a = 1.0f;
         }
         float3 color = base_color.rgb;

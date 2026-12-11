@@ -1,7 +1,6 @@
 #include "render/Pipelines.h"
 #include "gpu/BackgroundConstant.h"
 #include "gpu/EditOverlayConstant.h"
-#include "gpu/MeshVertexConstant.h"
 #include "gpu/MeshletVisibilityConstant.h"
 #include "gpu/RayTemporalConstant.h"
 #include "metal/Gpu.h"
@@ -21,28 +20,8 @@ constexpr DepthState DepthTestNoWriteGreaterEqual{.Write = false, .Compare = MTL
 constexpr mtl::FunctionConstant BoolConstant(auto index, bool value) {
     return {uint32_t(index), MTL::DataTypeBool, value ? 1u : 0u};
 }
-std::vector<mtl::FunctionConstant> MeshVertexConstants(bool non_triangle_topology = false) {
-    return {
-        BoolConstant(MeshVertexConstant::NonTriangleTopology, non_triangle_topology),
-    };
-}
-
-FunctionRef MeshletVertex(bool non_triangle_topology = false) {
-    return {
-        "MeshletTransform.metal", "MeshletForwardMesh",
-        MeshVertexConstants(non_triangle_topology)
-    };
-}
-// The forward vertices of a frame with patterned materials, split between the forward pipeline and the pattern pipelines.
-FunctionRef MeshletSplitVertex(const char *name, bool non_triangle_topology) {
-    auto constants = MeshVertexConstants(non_triangle_topology);
-    constants.push_back(BoolConstant(MeshVertexConstant::SplitPatterns, true));
-    return {"MeshletTransform.metal", name, std::move(constants)};
-}
-
-FunctionRef MeshletVisibilityVertex() {
-    return {"MeshletTransform.metal", "MeshletVisibilityMesh", MeshVertexConstants(false)};
-}
+FunctionRef MeshletVertex() { return {"MeshletTransform.metal", "MeshletForwardMesh"}; }
+FunctionRef MeshletVisibilityVertex() { return {"MeshletTransform.metal", "MeshletVisibilityMesh"}; }
 
 RenderPipeline CreateMeshPipeline(
     mtl::LibraryCache &libraries, std::optional<FunctionRef> fragment, const PassFormats &formats,
@@ -89,31 +68,26 @@ RenderPipeline MeshletElementRaster(mtl::LibraryCache &libraries, FunctionRef me
         FunctionRef{"SelectionElementPick.metal", "SelectionElementPickFragment"};
     return CreateMeshPipeline(libraries, fragment, SelectionFormats(), {}, xray ? DepthOff : DepthTestNoWriteGreaterEqual, std::move(mesh));
 }
-// The variant's pipelines other than its pattern list pass, which links programs outside any archive.
 PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats, PbrFeatureMask mask) {
     // Raster fragments trace shadow rays in a frame without ray traced lighting, where a computed alpha is data the rays read.
     const bool raster_shadows = HasFeature(mask, PbrFeature::Shadows) && !HasFeature(mask, PbrFeature::RayTracing);
     const auto raster = mask & ~(FeatureBit(PbrFeature::TraceDiffuse) | PbrFeature::TraceReflections | (raster_shadows ? PbrFeatureMask{} : FeatureBit(PbrFeature::Shadows) | PbrFeature::TiledAlpha));
     const char *raster_library = raster_shadows && HasFeature(mask, PbrFeature::BoundedAreaShadows) ? "PbrBounded.metal" : "pbr.metal";
-    const auto fragment = [&](const char *name, PbrFeatureMask features) { return PbrFunction(name, features, raster_library, raster_shadows); };
+    const auto raster_function = [&](const char *name, PbrFeatureMask features) { return PbrFunction(name, features, raster_library, raster_shadows); };
     // Filtered surfaces write their color, and their sized and area lights' shadowed and unshadowed light.
     const bool filtered = raster_shadows && HasFeature(mask, PbrFeature::FilteredShadows);
     const PassFormats filtered_formats{{formats.Color.front(), Format::HdrColor, Format::HdrColor}, formats.Depth};
     const auto visibility = [&](PbrFeatureMask features, bool filter) {
-        if (filter) return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, fragment("PbrVisibilityFilteredFragment", features), filtered_formats, std::vector<BlendState>{Blend, NoBlend, NoBlend}, DepthOff);
-        return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, fragment("PbrVisibilityFragment", features), formats, std::vector<BlendState>{Blend}, DepthOff);
+        if (filter) return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, raster_function("PbrVisibilityFilteredFragment", features), filtered_formats, std::vector<BlendState>{Blend, NoBlend, NoBlend}, DepthOff);
+        return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, raster_function("PbrVisibilityFragment", features), formats, std::vector<BlendState>{Blend}, DepthOff);
     };
     const bool transmission = HasFeature(mask, PbrFeature::Transmission);
-    const bool non_triangle = HasFeature(mask, PbrFeature::NonTriangleTopology), patterns = HasFeature(mask, PbrFeature::Patterns);
     PbrVariant variant{
         .Mask = mask,
-        .Transparent = mtl::MakeMeshPipeline(libraries, patterns ? MeshletSplitVertex("MeshletForwardMesh", non_triangle) : MeshletVertex(non_triangle), fragment("PbrTransparentFragment", raster), formats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual),
         .Visibility = visibility(raster, filtered),
         .Prepass = transmission ? std::optional{visibility(raster | PbrFeature::TransmissionPrepass, false)} : std::nullopt,
     };
-    if (patterns) {
-        variant.TransparentPatterns = mtl::MakeMeshPipeline(libraries, MeshletSplitVertex("MeshletPatternMesh", non_triangle), fragment("PbrTransparentPatternFragment", raster), formats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual);
-    }
+    if (!HasFeature(mask, PbrFeature::RayTracing)) variant.TransparentShade.emplace(libraries, raster_function("PbrTransparentShade", raster));
     if (filtered) {
         variant.FilteredBackground = CreateBackgroundPipeline(libraries, filtered_formats, {Blend, NoWrite, NoWrite}, false);
         variant.TransparencyResolveMean = CreateQuadPipeline(libraries, formats, "Transparency.metal", "TransparencyResolveMeanFragment", NoBlend);
@@ -166,18 +140,13 @@ std::optional<PbrVariant> PbrCompiler::Load(PbrFeatureMask mask) {
     return variant;
 }
 
-const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask, mtl::ProgramRegistry *programs) {
+const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask) {
     auto it = std::ranges::find(Variants, mask, &PbrVariant::Mask);
     if (it == Variants.end()) {
         auto variant = Load(mask);
         if (!variant && !std::ranges::contains(Compiled, mask) && CompileVariant(Libraries, SceneFormats, mask)) variant = Load(mask);
         // A variant its archive does not supply compiles here, which reports the error.
         it = Variants.insert(it, variant ? std::move(*variant) : MakeVariant(Libraries, SceneFormats, mask));
-    }
-    if (programs && HasFeature(mask, PbrFeature::Patterns) && !it->PatternList) {
-        it->PatternList = &mtl::AddDriver(*programs, [&libraries = Libraries, non_triangle = HasFeature(mask, PbrFeature::NonTriangleTopology), depth = SceneFormats.Depth](const NS::Array *functions) {
-            return mtl::MakeMeshPipeline(libraries, MeshletSplitVertex("MeshletPatternMesh", non_triangle), FunctionRef{.Path = "SurfacePattern.metal", .Name = "SurfacePatternListFragment", .BinaryLinking = true}, {{}, depth}, {}, DepthTestNoWriteGreaterEqual, functions);
-        });
     }
     return *it;
 }
@@ -241,6 +210,9 @@ MainPipeline::MainPipeline(mtl::LibraryCache &libraries)
       WorkspaceTransparent{CreateMeshPipeline(libraries, FunctionRef{"WorkspaceLighting.metal", "WorkspaceTransparentFragment"}, SceneFormats(), {NoWrite}, DepthOff)},
       TransparencyInit{CreateQuadPipeline(libraries, SceneFormats(), "Transparency.metal", "TransparencyInitFragment", NoWrite)},
       TransparencyResolve{CreateQuadPipeline(libraries, SceneFormats(), "Transparency.metal", "TransparencyResolveFragment", NoBlend)},
+      TransparentList{CreateMeshPipeline(libraries, FunctionRef{"Transparency.metal", "TransparentListFragment"}, {{}, SceneFormats().Depth}, {}, DepthTestNoWriteGreaterEqual, MeshletVisibilityVertex())},
+      FragmentListArguments{libraries, {"Transparency.metal", "FragmentListArguments"}},
+      TransparentComposite{CreateMeshPipeline(libraries, FunctionRef{"Transparency.metal", "TransparentCompositeFragment"}, SceneFormats(), {NoWrite}, DepthTestNoWriteGreaterEqual, MeshletVisibilityVertex())},
       MeshletVisibilityOpaque{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityOpaqueFragment"}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
       MeshletVisibilityCoverage{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityPrimitiveFragment"}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},
       MeshletVisibilityLayer{CreateMeshPipeline(libraries, FunctionRef{"MeshletVisibility.metal", "MeshletVisibilityLayerFragment", {BoolConstant(MeshletVisibilityConstant::MotionLayer, false)}}, {{Format::Uint}, Format::Depth}, {NoBlend}, DepthTestWrite, MeshletVisibilityVertex())},

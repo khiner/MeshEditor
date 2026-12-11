@@ -22,21 +22,21 @@ struct MeshVaryings {
 
 // The shading members of a forward vertex.
 // Flat per-face attributes go on unshared corner vertices because indexed output is nondeterministic on this driver.
-#define MESHLET_SHADING_VARYINGS \
-    float4 Position [[position]]; \
-    float3 WorldNormal [[user(WorldNormal)]]; \
-    float3 WorldPosition [[user(WorldPosition)]]; \
-    float4 Color [[user(Color)]]; \
-    float2 TexCoord0 [[user(TexCoord0)]]; \
-    float2 TexCoord1 [[user(TexCoord1)]]; \
-    float2 TexCoord2 [[user(TexCoord2)]]; \
-    float2 TexCoord3 [[user(TexCoord3)]]; \
-    float4 VertexColor [[user(VertexColor)]]; \
-    float4 WorldTangent [[user(WorldTangent)]]; \
+#define MESHLET_SHADING_VARYINGS                               \
+    float4 Position [[position]];                              \
+    float3 WorldNormal [[user(WorldNormal)]];                  \
+    float3 WorldPosition [[user(WorldPosition)]];              \
+    float4 Color [[user(Color)]];                              \
+    float2 TexCoord0 [[user(TexCoord0)]];                      \
+    float2 TexCoord1 [[user(TexCoord1)]];                      \
+    float2 TexCoord2 [[user(TexCoord2)]];                      \
+    float2 TexCoord3 [[user(TexCoord3)]];                      \
+    float4 VertexColor [[user(VertexColor)]];                  \
+    float4 WorldTangent [[user(WorldTangent)]];                \
     float3 FlatWorldNormal [[user(FlatWorldNormal)]] [[flat]]; \
     uint FaceOverlayFlags [[user(FaceOverlayFlags)]] [[flat]]; \
-    uint MaterialIndex [[user(MaterialIndex)]] [[flat]]; \
-    float WorldScale [[user(WorldScale)]] [[flat]]; \
+    uint MaterialIndex [[user(MaterialIndex)]] [[flat]];       \
+    float WorldScale [[user(WorldScale)]] [[flat]];            \
     uint InstanceSlot [[user(InstanceSlot)]] [[flat]];
 
 struct MeshletVertexVaryings {
@@ -46,18 +46,6 @@ struct MeshletVertexVaryings {
     int Facing [[user(Facing)]] [[flat]];
     uint Topology [[user(Topology)]] [[flat]];
     float2 PointCoord [[user(PointCoord)]];
-};
-
-// The forward varyings of a transparent triangle of a material that computes inputs: the shading members, then the surface in its object's space and the triangle's key.
-struct MeshletPatternVaryings {
-    MESHLET_SHADING_VARYINGS
-    uint Topology [[user(Topology)]] [[flat]];
-    float2 PointCoord [[user(PointCoord)]];
-    float3 ObjectPosition [[user(ObjectPosition)]];
-    float3 ObjectNormal [[user(ObjectNormal)]];
-    // Half precision keeps the mesh output within its size limit.
-    half3 ObjectTangent [[user(ObjectTangent)]];
-    uint Key [[user(Key)]] [[flat]]; // The visibility id of the fragment's triangle, which identifies it among the frame's transparent triangles
 };
 
 inline float3 ShadingWorldNormal(const thread MeshVaryings &v) {

@@ -1,4 +1,5 @@
 #include "render/RenderTargets.h"
+#include "gpu/FragmentList.h"
 #include "gpu/MaterialPattern.h"
 #include "gpu/RayTracingRecord.h"
 #include "gpu/SurfacePattern.h"
@@ -11,6 +12,17 @@
 namespace Format = mtl::Format;
 
 namespace {
+// The most words of the largest workspace buffer that a word index reaches.
+uint64_t MaxBufferWords(const mtl::Context &ctx) { return std::min<uint64_t>(std::bit_floor(uint64_t(ctx.Device->maxBufferLength())) / sizeof(uint32_t), std::numeric_limits<uint32_t>::max()); }
+
+// Reserves `words` words in the workspace buffer, which takes a new buffer when it is missing or more than twice as large, since a buffer only grows.
+void ReserveWords(std::unique_ptr<mtl::Buffer> &buffer, mtl::BufferContext &buffers, uint64_t words) {
+    const auto bytes = words * sizeof(uint32_t);
+    if (buffer && bytes <= buffer->Contents().size() / 2u) buffer.reset();
+    if (!buffer) buffer = std::make_unique<mtl::Buffer>(buffers, bytes, mtl::BufferLifetime::Workspace);
+    else buffer->Reserve(bytes);
+}
+
 RenderTargets::ScreenT::Pyramid MakePyramid(const mtl::Context &ctx, mtl::Extent2D extent, mtl::BindlessSet &slots) {
     const mtl::Extent2D padded{std::bit_ceil((extent.Width + 1) / 2), std::bit_ceil((extent.Height + 1) / 2)};
     auto image = mtl::CreateTexture2D(ctx, Format::Float, padded, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite, mtl::MipLevelCount(padded.Width, padded.Height));
@@ -68,6 +80,7 @@ void RenderTargets::SetExtent(const mtl::Context &ctx, mtl::Extent2D extent, mtl
     MotionBlur.reset();
     RayTracing.reset();
     Shadows.reset();
+    Fragments.reset();
     Patterns.reset();
 }
 
@@ -82,7 +95,24 @@ RenderTargets::PatternResourcesT::PatternResourcesT(const mtl::Context &ctx, mtl
     std::ranges::fill(Hits->Contents().first(PatternHitEntries * sizeof(uint32_t)), std::byte{});
 }
 
-RenderTargets::PatternResourcesT *RenderTargets::EnsurePatternResources(const mtl::Context &ctx, mtl::BufferContext &buffers, uint32_t stride, uint32_t ray_samples, bool fragments) {
+RenderTargets::FragmentListsT *RenderTargets::EnsureFragmentLists(const mtl::Context &ctx, mtl::BufferContext &buffers, bool wanted) {
+    if (!wanted) {
+        Fragments.reset();
+        return nullptr;
+    }
+    const auto extent = Screen->SceneColorImage.Extent; // SetExtent releases Fragments when this changes.
+    const auto pixels = extent.Width * extent.Height;
+    if (!Fragments) Fragments = std::make_unique<FragmentListsT>(FragmentListsT{.Capacity = pixels});
+    auto &lists = *Fragments;
+    lists.Entries = FragmentListHeader + pixels;
+    const auto words = MaxBufferWords(ctx);
+    lists.Limit = uint32_t(words > lists.Entries ? std::min<uint64_t>((words - lists.Entries) / FragmentEntryWords, std::numeric_limits<uint32_t>::max()) : 0u);
+    lists.Capacity = std::min(lists.Capacity, lists.Limit);
+    ReserveWords(lists.Words, buffers, uint64_t(lists.Entries) + uint64_t(lists.Capacity) * FragmentEntryWords);
+    return &lists;
+}
+
+RenderTargets::PatternResourcesT *RenderTargets::EnsurePatternResources(const mtl::Context &ctx, mtl::BufferContext &buffers, uint32_t stride, uint32_t ray_samples) {
     if (stride == 0u) {
         Patterns.reset();
         return nullptr;
@@ -90,47 +120,39 @@ RenderTargets::PatternResourcesT *RenderTargets::EnsurePatternResources(const mt
     const auto extent = Screen->SceneColorImage.Extent; // SetExtent releases Patterns when this changes.
     if (!Patterns || Patterns->RaySamples != ray_samples) {
         auto words = Patterns ? std::move(Patterns->Words) : nullptr;
-        const auto held = Patterns ? Patterns->FragmentCapacity : 0u;
         Patterns = std::make_unique<PatternResourcesT>(ctx, extent, ray_samples);
         Patterns->Words = std::move(words);
-        Patterns->FragmentCapacity = held;
     }
-    const auto pixels = extent.Width * extent.Height;
-    Patterns->Ring = PatternWordsHeader + pixels * stride;
-    const auto heads = Patterns->Ring + ray_samples * stride;
-    // Each listed fragment takes its key, its next entry and its words, within the largest workspace buffer and the words a word index reaches.
-    const auto words = std::min<uint64_t>(std::bit_floor(uint64_t(ctx.Device->maxBufferLength())) / sizeof(uint32_t), std::numeric_limits<uint32_t>::max());
-    const auto lists = uint64_t(heads) + pixels;
-    Patterns->FragmentLimit = uint32_t(words > lists ? std::min<uint64_t>((words - lists) / (2u + stride), std::numeric_limits<uint32_t>::max()) : 0u);
-    if (fragments && !Patterns->FragmentCapacity) Patterns->FragmentCapacity = pixels;
-    Patterns->FragmentCapacity = std::min(Patterns->FragmentCapacity, Patterns->FragmentLimit);
-    const auto capacity = fragments ? Patterns->FragmentCapacity : 0u;
-    Patterns->Fragments = {.Heads = heads, .Entries = heads + (fragments ? pixels : 0u), .Words = heads + (fragments ? pixels + 2u * capacity : 0u), .Capacity = capacity};
-    const auto bytes = (uint64_t(Patterns->Fragments.Words) + uint64_t(capacity) * stride) * sizeof(uint32_t);
-    // A buffer only grows, so a layout under half its size takes a new one.
-    if (Patterns->Words && bytes <= Patterns->Words->Contents().size() / 2u) Patterns->Words.reset();
-    if (!Patterns->Words) Patterns->Words = std::make_unique<mtl::Buffer>(buffers, bytes, mtl::BufferLifetime::Workspace);
-    else Patterns->Words->Reserve(bytes);
+    Patterns->Ring = PatternWordsHeader + extent.Width * extent.Height * stride;
+    Patterns->FragmentWords = Patterns->Ring + ray_samples * stride;
+    uint32_t capacity = 0u;
+    if (Fragments) {
+        const auto words = MaxBufferWords(ctx);
+        const auto limit = words > Patterns->FragmentWords ? std::min<uint64_t>((words - Patterns->FragmentWords) / stride, std::numeric_limits<uint32_t>::max()) : 0u;
+        Fragments->Limit = std::min(Fragments->Limit, uint32_t(limit));
+        capacity = Fragments->Capacity = std::min(Fragments->Capacity, Fragments->Limit);
+    }
+    ReserveWords(Patterns->Words, buffers, uint64_t(Patterns->FragmentWords) + uint64_t(capacity) * stride);
     return Patterns.get();
 }
 
 RenderTargets::FragmentFit RenderTargets::FitFragmentLists() {
-    if (!Patterns) return FragmentFit::Held;
-    Patterns->Overflowed = false;
-    if (!std::exchange(Patterns->Listed, false)) return FragmentFit::Held;
+    if (!Fragments) return FragmentFit::Held;
+    Fragments->Overflowed = false;
+    if (!std::exchange(Fragments->Listed, false)) return FragmentFit::Held;
     // The list pass counts every fragment it lists in the header's first word, including those past the lists' end.
-    const auto listed = Patterns->Words->GetSpan<uint32_t>({0u, 1u})[0];
-    auto &capacity = Patterns->FragmentCapacity;
+    const auto listed = Fragments->Words->GetSpan<uint32_t>({0u, 1u})[0];
+    auto &capacity = Fragments->Capacity;
     if (listed <= capacity) {
         if (listed < capacity / 4u) capacity = std::bit_ceil(std::max(listed, 1u));
         return FragmentFit::Held;
     }
-    if (capacity == Patterns->FragmentLimit) return FragmentFit::Exhausted;
-    capacity = uint32_t(std::min(std::bit_ceil(uint64_t(listed)), uint64_t(Patterns->FragmentLimit)));
-    // A frame that dropped fragments leaves their surfaces' inputs out of its samples, so accumulation starts again.
+    if (capacity == Fragments->Limit) return FragmentFit::Exhausted;
+    capacity = uint32_t(std::min(std::bit_ceil(uint64_t(listed)), uint64_t(Fragments->Limit)));
+    // A frame that dropped fragments left their surfaces out of its samples, so accumulation starts again.
     if (RayTracing) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
     if (Shadows) Shadows->Frames = 0u;
-    Patterns->Overflowed = true;
+    Fragments->Overflowed = true;
     return FragmentFit::Overflowed;
 }
 

@@ -6,6 +6,7 @@
 #include "RayPatternHits.h"
 #include "RayReuse.h"
 #include "RayWork.h"
+#include "gpu/FragmentList.h"
 #include "gpu/RayLightingPushConstants.h"
 
 // The extra deferred lobes a scene traces: the coat with reflections, diffuse transmission with diffuse light, and sheen with diffuse light or else with reflections.
@@ -163,14 +164,14 @@ struct RayCameraPixel {
 // The first word of the inputs that the pattern of a surface a camera pixel's ray hits at `identity` computed, found in the pixel's fragment list, or zero for a surface the list lacks.
 inline uint LayerPatternWord(const thread Scene &scene, const thread RayScene &rt, const thread RayCameraPixel &camera, uint4 identity, uint material) {
     constant SceneViewUBO &view = scene.View;
-    if (!EnablePatterns || view.PatternFragmentCapacity == 0u || BindlessBuffer(MaterialPattern, scene.B, view.PatternSlot)[material].Program.Index == InvalidOffset) return 0u;
+    if (!EnablePatterns || view.FragmentCapacity == 0u || BindlessBuffer(MaterialPattern, scene.B, view.PatternSlot)[material].Program.Index == InvalidOffset) return 0u;
     const RayTracingInstance mapping = rt.Instances[identity.x];
     const uint triangle = mapping.Triangles[identity.y];
-    device const uint *words = BindlessBuffer(uint, scene.B, view.PatternWordSlot);
-    for (uint entry = words[view.PatternFragmentHeads + camera.Pixel.y * view.PatternWidth + camera.Pixel.x]; entry != PatternListEnd; entry = words[view.PatternFragmentEntries + 2u * entry + 1u]) {
-        const ResolvedVisibility listed = ResolveVisibilityPrimitive(words[view.PatternFragmentEntries + 2u * entry], scene.B, view, camera.Visibility);
+    device const uint *words = BindlessBuffer(uint, scene.B, view.FragmentListSlot);
+    for (uint entry = words[FragmentHead(view, camera.Pixel)]; entry != FragmentListEnd; entry = words[FragmentEntryWord(view, entry) + 1u]) {
+        const ResolvedVisibility listed = ResolveVisibilityPrimitive(words[FragmentEntryWord(view, entry)], scene.B, view, camera.Visibility);
         if (listed.Valid && !MeshletCoarse(listed.Meshlet) && listed.Draw.FirstInstance == mapping.InstanceSlot && listed.Payloads.TriangleIds[listed.Meshlet.TriangleOffset + listed.LocalTriangle] == triangle) {
-            return view.PatternFragmentWords + entry * view.PatternStride;
+            return PatternFragmentWord(view, entry);
         }
     }
     return 0u;

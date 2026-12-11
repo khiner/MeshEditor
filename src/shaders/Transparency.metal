@@ -1,7 +1,7 @@
 #pragma once
 #include "Varyings.metal"
 #include "gpu/BindlessBindings.h"
-#include "gpu/SceneViewUBO.h"
+#include "gpu/FragmentList.h"
 
 // The nearest four surfaces stay in raster-depth order, where a greater depth is nearer.
 // Deeper layers keep their coverage and mean radiance in a weighted tail.
@@ -44,9 +44,8 @@ inline bool TransparencyBefore(float depth, half4 color, float other_depth, half
     return false;
 }
 
-inline TransparencyStore StoreTransparency(TransparencyValues values, float4 color, float depth) {
-    if (color.a <= 0.0f) return {values};
-    half4 incoming = half4(float4(color.rgb * color.a, color.a));
+// Stores a layer of color premultiplied by its alpha.
+inline TransparencyStore StoreTransparencyLayer(TransparencyValues values, half4 incoming, float depth) {
     for (uint i = 0; i < TransparencyLayers; ++i) {
         if (TransparencyBefore(depth, incoming, values.Depths[i], values.Colors[i])) {
             const half4 displaced_color = values.Colors[i];
@@ -67,6 +66,48 @@ inline TransparencyStore StoreTransparency(TransparencyValues values, float4 col
             const float3 mean = mix(float3(values.Tail.rgb), float3(incoming.rgb) / alpha, weight / total);
             values.Tail = half4(float4(mean, min(total, 65504.0f)));
         }
+    }
+    return {values};
+}
+
+inline TransparencyStore StoreTransparency(TransparencyValues values, float4 color, float depth) {
+    if (color.a <= 0.0f) return {values};
+    return StoreTransparencyLayer(values, half4(float4(color.rgb * color.a, color.a)), depth);
+}
+
+// Lists each transparent fragment in front of the opaque surfaces by its triangle's key under its pixel, for the kernels that compute its pattern's inputs and shade it.
+// The count includes a fragment past the lists' capacity, which the lists leave out.
+[[early_fragment_tests]] fragment void TransparentListFragment(
+    float4 position [[position]],
+    uint key [[primitive_id]],
+    device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]],
+    constant SceneViewUBO &view [[buffer(BufferIndex_SceneView)]]
+) {
+    ListFragment(BindlessBufferMutable(uint, bindless, view.FragmentListSlot), view, uint2(position.xy), key);
+}
+
+// Writes the dispatch arguments of the entries the fragment lists hold.
+kernel void FragmentListArguments(device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]], constant SceneViewUBO &view [[buffer(BufferIndex_SceneView)]]) {
+    device uint *words = BindlessBufferMutable(uint, bindless, view.FragmentListSlot);
+    words[1] = (min(words[0], view.FragmentCapacity) + FragmentThreadgroup - 1u) / FragmentThreadgroup;
+    words[2] = words[3] = 1u;
+}
+
+// Stores the color the shading kernel wrote to a transparent fragment's entry, which its triangle's key finds in its pixel's list, in its pixel's transparency layers.
+// A negative alpha marks a fragment without coverage, and a fragment the lists left out stores nothing.
+fragment TransparencyStore TransparentCompositeFragment(
+    float4 position [[position]],
+    uint key [[primitive_id]],
+    TransparencyValues values [[imageblock_data]],
+    device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]],
+    constant SceneViewUBO &view [[buffer(BufferIndex_SceneView)]]
+) {
+    device const uint *words = BindlessBuffer(uint, bindless, view.FragmentListSlot);
+    for (uint entry = words[FragmentHead(view, uint2(position.xy))]; entry != FragmentListEnd; entry = words[FragmentEntryWord(view, entry) + 1u]) {
+        device const uint *listed = words + FragmentEntryWord(view, entry);
+        if (listed[0] != key) continue;
+        const half4 color = as_type<half4>(uint2(listed[2], listed[3]));
+        return color.a < 0.0h ? TransparencyStore{values} : StoreTransparencyLayer(values, color, position.z);
     }
     return {values};
 }

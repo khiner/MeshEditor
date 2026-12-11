@@ -19,11 +19,10 @@ struct PbrVariant {
     std::optional<mtl::ComputePipeline> RayDirect, RayDirectFiltered, PreparePrimary, GlassWeights, Special, Generate, Shade, ShadeOpaque, OpaqueLayer, Reconstruct;
     // With the patterns feature, the hit kernels that shade the samples whose first surface the hit driver evaluated.
     std::optional<mtl::ComputePipeline> ShadeResume, ShadeOpaqueResume;
-    mtl::RenderPipeline Transparent, Visibility;
+    mtl::RenderPipeline Visibility;
     std::optional<mtl::RenderPipeline> Prepass; // Present with the transmission feature.
-    // With the patterns feature, the transparent pipeline of the patterned materials' fragments, and the pattern list pass that computes their inputs before it.
-    std::optional<mtl::RenderPipeline> TransparentPatterns;
-    mtl::RenderDriver *PatternList{};
+    // The kernel that shades the fragments the fragment lists hold, absent with ray traced lighting, whose rays shade the transparent surfaces.
+    std::optional<mtl::ComputePipeline> TransparentShade;
     // With filtered shadows, the background of the pass whose surfaces write their sized and area lights apart, and the filter that adds that light.
     // The transparent layers resolve with their light the mean of the refinement frames' light.
     std::optional<mtl::RenderPipeline> FilteredBackground, TransparencyResolveMean;
@@ -38,8 +37,7 @@ struct PbrCompiler {
     PbrCompiler(mtl::LibraryCache &, mtl::PassFormats scene);
 
     // The variant for the mask, compiled on first use.
-    // A mask with the patterns feature links the programs of `programs` into its pattern list pass.
-    const PbrVariant &Variant(PbrFeatureMask, mtl::ProgramRegistry *programs);
+    const PbrVariant &Variant(PbrFeatureMask);
     // Whether Variant returns the mask's variant without a long compile, which is always so without Background.
     // A mask that would compile starts compiling in the background instead, one mask at a time, and is ready once that finishes.
     bool Ready(PbrFeatureMask);
@@ -74,6 +72,10 @@ struct MainPipeline {
     mtl::ComputePipeline MotionBlurTilesFlatten, MotionBlurTilesDilate;
     mtl::RenderPipeline WorkspaceVisibility, WorkspaceTransparent;
     mtl::RenderPipeline TransparencyInit, TransparencyResolve;
+    // The pass that lists the transparent fragments, the kernel that writes the dispatch arguments of the lists' entries, and the pass that stores the shaded fragments in their pixels' layers.
+    mtl::RenderPipeline TransparentList;
+    mtl::ComputePipeline FragmentListArguments;
+    mtl::RenderPipeline TransparentComposite;
     mtl::RenderPipeline MeshletVisibilityOpaque, MeshletVisibilityCoverage, MeshletVisibilityLayer, MeshletVisibilityMotion;
     mtl::RenderPipeline MeshletEditEdges, MeshletEditSmoothEdges;
     mtl::RenderPipeline VertexBlockPoints;

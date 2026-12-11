@@ -397,12 +397,10 @@ void SubmitViewports(state::Registry &r) {
         }
         for (const auto &[viewport, requested, stale] : requests) {
             auto &live = r.edit<Viewport>(viewport);
-            if (std::ranges::contains(blurring, viewport)) {
-                live.RenderRequested = live.OcclusionStale = false;
-            } else {
-                live.RenderRequested = requested;
-                live.OcclusionStale = stale;
-            }
+            // The blurred frames draw what their viewports asked for, and a completion that found a viewport overflowed asks again.
+            const bool blurred = std::ranges::contains(blurring, viewport);
+            live.RenderRequested = (!blurred && requested) || ViewportOverflowed(live);
+            live.OcclusionStale = !blurred && stale;
         }
     }
     std::vector<std::pair<state::Entity, RenderView>> sharp;

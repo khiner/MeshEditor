@@ -322,7 +322,8 @@ inline float PbrSurfaceScale(const thread Scene &scene, constant SceneViewUBO &v
 }
 
 // The final color of a lit surface: emission, alpha masking, debug channels, exposure and face overlays.
-template<bool Fragment>
+// Raster shading culls alpha-masked surface points, which a fragment discards and a listed fragment returns without coverage.
+template<bool Fragment, bool Culls = Fragment>
 __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread PbrClosure &cl, float3 color, float ao) {
     const thread MeshVaryings &in = ctx.In;
     device const PBRMaterial &material = *cl.Material;
@@ -335,8 +336,11 @@ __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene 
     color += emissive;
 
     if (material.AlphaMode == MaterialAlphaMode::Mask) {
-        if constexpr (Fragment)
-            if (!ctx.Secondary && base_color.a < material.AlphaCutoff) discard_fragment();
+        if constexpr (Culls)
+            if (!ctx.Secondary && base_color.a < material.AlphaCutoff) {
+                if constexpr (Fragment) discard_fragment();
+                else return float4(0.0f);
+            }
         base_color.a = 1.0f;
     }
 

@@ -15,6 +15,7 @@
 #include "gpu/AreaShadowBounds.h"
 #include "gpu/BoundsReducePushConstants.h"
 #include "gpu/DepthPyramidReducePushConstants.h"
+#include "gpu/FragmentList.h"
 #include "gpu/GeometryEditJob.h"
 #include "gpu/LightCulling.h"
 #include "gpu/LightRecord.h"
@@ -1037,8 +1038,8 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     signature_view.PendingTranslation = {};
     signature_view.PendingRotation = quat{1, 0, 0, 0};
     signature_view.PendingScale = vec3{1};
-    // The pattern words' buffer, where its fragment lists start and how many fragments they hold follow the ray queue's capacity and the listed count, which change nothing a frame shades.
-    signature_view.PatternWordSlot = signature_view.PatternFragmentHeads = signature_view.PatternFragmentEntries = signature_view.PatternFragmentWords = signature_view.PatternFragmentCapacity = 0u;
+    // The pattern words' and fragment lists' buffers, where the listed fragments' words start and how many fragments the lists hold follow the ray queue's capacity and the listed count, which change nothing a frame shades.
+    signature_view.PatternWordSlot = signature_view.PatternFragmentWords = signature_view.FragmentListSlot = signature_view.FragmentEntries = signature_view.FragmentCapacity = 0u;
     std::vector<std::byte> shading;
     const auto append = [&](const auto &value) { shading.append_range(BytesOf(value)); };
     append(signature_view);
@@ -1172,21 +1173,30 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     auto *const ray_targets = trace_surface ? &targets.EnsureRayTracingResources(chain.Cmd.Ctx, step, ray_lobes, ray_view.RayFastGI != 0u, ray_glass, trace_coat, trace_diffuse_transmission, trace_sheen) : nullptr;
     auto &patterns = r.Resources.get<MaterialPatterns>();
     const auto main_extent = targets.Screen->SceneColorImage.Extent;
+    const bool xray_fill = xray && show_fill && meshlet_fill;
+    const bool transparent = xray_fill || (!ray_tracing && show_rendered && (real_transmission || std::ranges::any_of(r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>(), [](const auto &m) { return m.AlphaMode == MaterialAlphaMode::Blend; })));
+    // Rendered transparent surfaces list their fragments, which kernels shade before the transparent pass stores them in their pixels' layers.
+    const bool shade_transparent = transparent && show_fill && meshlet_fill && draw_scene && show_rendered;
+    const bool patterned = HasFeature(pbr_features, PbrFeature::Patterns) && patterns.Words != 0u;
+    // Under rays, the walks behind blended camera surfaces get the inputs that the patterns of the surfaces they pass compute.
+    // The blended fragments in front of the other surfaces list them, and so does the surface a blended surface covers.
+    const bool ray_lists = ray_tracing && usage.Coverage && patterned && show_rendered && show_fill && meshlet_fill;
+    // The motion blur resolve keeps the lists the frame's other phases fill.
+    auto *const lists = targets.EnsureFragmentLists(r.Resources.get<const mtl::Context>(), buffers.Ctx, shade_transparent || ray_lists || (phase == RenderPhase::BlurResolve && targets.Fragments));
     // The ray kernels list at most one sample for each entry of the ray queue.
-    auto *const pattern_targets = targets.EnsurePatternResources(r.Resources.get<const mtl::Context>(), buffers.Ctx, HasFeature(pbr_features, PbrFeature::Patterns) ? patterns.Words : 0u, ray_targets ? ray_targets->RayCapacity * ray_lobes : 0u, viewport.Shading.TransparentPatterns || (ray_tracing && usage.Coverage));
+    auto *const pattern_targets = targets.EnsurePatternResources(r.Resources.get<const mtl::Context>(), buffers.Ctx, patterned ? patterns.Words : 0u, ray_targets ? ray_targets->RayCapacity * ray_lobes : 0u);
     const auto timeline_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
     for (auto *view : {&canonical, &ray_view}) {
+        view->PixelWidth = main_extent.Width;
         view->PatternWordSlot = pattern_targets ? pattern_targets->Words->Slot : InvalidSlot;
         view->PatternStride = pattern_targets ? patterns.Words : 0u;
         view->PatternFrame = pattern_targets ? float(timeline_frame) : 0.f;
         view->PatternTime = pattern_targets ? animation::FrameSeconds(r, timeline_frame) : 0.f;
-        view->PatternWidth = pattern_targets ? main_extent.Width : 0u;
         view->PatternRing = pattern_targets ? pattern_targets->Ring : 0u;
-        const auto fragments = pattern_targets ? pattern_targets->Fragments : RenderTargets::PatternResourcesT::FragmentLists{};
-        view->PatternFragmentHeads = fragments.Heads;
-        view->PatternFragmentEntries = fragments.Entries;
-        view->PatternFragmentWords = fragments.Words;
-        view->PatternFragmentCapacity = fragments.Capacity;
+        view->PatternFragmentWords = pattern_targets ? pattern_targets->FragmentWords : 0u;
+        view->FragmentListSlot = lists ? lists->Words->Slot : InvalidSlot;
+        view->FragmentEntries = lists ? lists->Entries : 0u;
+        view->FragmentCapacity = lists ? lists->Capacity : 0u;
     }
     auto &gpu = r.Resources.get<mtl::Gpu>();
     if (pattern_targets && !gpu.find<PatternPasses>()) {
@@ -1199,30 +1209,40 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         };
         const auto kernel = [&](const char *name) { return mtl::ComputePipeline{libraries, {"SurfacePattern.metal", name}}; };
         gpu.emplace<PatternPasses>(
-            kernel("SurfacePatternClassify"), kernel("SurfacePatternArguments"), kernel("SurfacePatternHitArguments"),
-            driver("SurfacePatternDriver"), driver("SurfacePatternHitDriver"), driver("SurfacePatternUnderDriver")
+            kernel("SurfacePatternClassify"), kernel("SurfacePatternArguments"), kernel("SurfacePatternHitArguments"), kernel("SurfacePatternUnderList"),
+            driver("SurfacePatternDriver"), driver("SurfacePatternHitDriver"), driver("SurfacePatternFragmentDriver")
         );
     }
-    const auto *pbr = show_rendered ? &pipelines.Main.Compiler.Variant(pbr_features, r.Resources.get<mtl::Gpu>().find<mtl::ProgramRegistry>()) : nullptr;
+    const auto *pbr = show_rendered ? &pipelines.Main.Compiler.Variant(pbr_features) : nullptr;
+    const auto &main = pipelines.Main;
     // Previous completed medium state schedules the cache; current GPU state still gates every lookup.
     const bool opaque_layer = pbr && pbr->OpaqueLayer && viewport.Rays->PreviousCameraInsideMedium();
     mtl::RenderEncoder encoder;
     const auto draw_quad = [&] { encoder->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, NS::UInteger(0), NS::UInteger(4)); };
-    // The programs of the patterned blended materials compute the inputs of their fragments in front of `depth`, which each pixel lists.
-    const auto list_pattern_fragments = [&](mtl::DepthAttachment depth) {
-        pattern_targets->Listed = true;
-        auto *words = **pattern_targets->Words;
-        const auto &lists = pattern_targets->Fragments;
+    // The transparent fragments in front of the opaque surfaces join their pixels' lists, by their triangles' keys.
+    const auto list_transparent_fragments = [&] {
+        lists->Listed = true;
+        auto *words = **lists->Words;
         const auto blit = chain.BeginBlit(MTL::StageFragment);
         blit->fillBuffer(words, NS::Range::Make(0, sizeof(uint32_t)), 0);
-        blit->fillBuffer(words, NS::Range::Make(uint64_t(lists.Heads) * sizeof(uint32_t), uint64_t(lists.Entries - lists.Heads) * sizeof(uint32_t)), 0xFF);
-        const auto pass = mtl::MakePassDescriptor({}, depth);
-        encoder = encode::BeginScenePass(chain, pass.get(), "SurfacePatternList", {{MTL::StageBlit | MTL::StageDispatch, MTL::StageMesh | MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
-        mtl::Bind(encoder, *pbr->PatternList, BufferIndex_PatternPrograms);
-        // A fragment resolves its triangle from its key to read named attributes.
-        encode::SetFragmentPushConstants(encoder, encode::VisibilityDecodePc(buffers));
+        blit->fillBuffer(words, NS::Range::Make(FragmentListHeader * sizeof(uint32_t), uint64_t(lists->Entries - FragmentListHeader) * sizeof(uint32_t)), 0xFF);
+        const auto pass = mtl::MakePassDescriptor({}, mtl::LoadDepth(*targets.Screen->VisibilityDepth));
+        encoder = encode::BeginScenePass(chain, pass.get(), "TransparentList", {{MTL::StageBlit | MTL::StageDispatch, MTL::StageMesh | MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
+        main.TransparentList.Bind(encoder);
         if (real_transmission) DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Transmission));
         DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Blend));
+    };
+    const auto listed_arguments = [&] { return (**lists->Words)->gpuAddress() + sizeof(uint32_t); };
+    // Writes the dispatch arguments of the listed fragments, whose patterned materials' programs then compute their inputs.
+    // The encoder holds the scene's bindings and the visibility decoding push constants.
+    const auto compute_listed_patterns = [&](mtl::ComputeEncoder compute) {
+        main.FragmentListArguments.Bind(compute);
+        compute->dispatchThreads({1, 1, 1}, {1, 1, 1});
+        mtl::ComputeBarrier(compute);
+        if (!pattern_targets) return;
+        mtl::Bind(compute, gpu.get<const PatternPasses>().FragmentDriver, BufferIndex_Programs);
+        compute->dispatchThreadgroups(listed_arguments(), {FragmentThreadgroup, 1, 1});
+        mtl::ComputeBarrier(compute);
     };
     const auto decode_visibility = [&] {
         encoder.Cmd->SetTexture(*targets.Screen->VisibilityImage, 0u);
@@ -1230,7 +1250,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         draw_quad();
     };
 
-    const auto &main = pipelines.Main;
     const mat4 camera_view_proj = ray_view.ViewProj;
     const bool denoise = settings.RayTracing.Denoise;
     const uint32_t samples = denoise ? ray_view.RaySamples : 1u;
@@ -1263,8 +1282,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         rt.SceneRevision = viewport.Rays->Revision();
         rt.GeometryRevision = viewport.Rays->GeometryRevision();
     }
-    const bool xray_fill = xray && show_fill && meshlet_fill;
-    const bool transparent = xray_fill || (!ray_tracing && show_rendered && (real_transmission || std::ranges::any_of(r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>(), [](const auto &m) { return m.AlphaMode == MaterialAlphaMode::Blend; })));
     float shadow_radius = 0.f;
     bool shadow_restart = false;
     if (filter_shadows) {
@@ -1380,9 +1397,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
     // Under rays the nearest blended surface draws into visibility after the opaque surfaces.
     const bool ray_blends = ray_tracing && usage.Coverage;
-    // Between the two, the walks behind blended camera surfaces get the inputs that the patterns of the surfaces they pass compute.
-    // The blended fragments in front of the other surfaces list them, and so does the surface a blended surface covers.
-    const bool ray_lists = ray_blends && need_visibility && show_rendered && pattern_targets && pattern_targets->Fragments.Capacity;
     // Overlay depth needs a cleared visibility depth even without meshlets.
     if (need_visibility || overlay_scene_depth || phase == RenderPhase::BlurFast) {
         RecordMeshletVisibilityPass(chain, slots, pipelines, viewport, buffers, real_transmission, ray_blends && !ray_lists, ubo_offset, {});
@@ -1391,7 +1405,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         auto &behind = pattern_targets->OpaqueVisibility;
         if (!behind) behind = mtl::CreateTexture2D(chain.Cmd.Ctx, mtl::Format::Uint, main_extent, MTL::TextureUsageShaderRead);
         chain.BeginBlit(MTL::StageFragment)->copyFromTexture(*targets.Screen->VisibilityImage, 0, 0, MTL::Origin(0, 0, 0), MTL::Size(main_extent.Width, main_extent.Height, 1), *behind, 0, 0, MTL::Origin(0, 0, 0));
-        list_pattern_fragments(mtl::LoadDepth(*targets.Screen->VisibilityDepth));
+        list_transparent_fragments();
         {
             // The blended surfaces draw over the visibility of the others, covering where their alpha is positive.
             // The pass writes the visibility depth, so it waits for the passes before it that test against that depth.
@@ -1407,8 +1421,10 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         encode::BindScene(compute, slots, buffers, viewport, ubo_offset);
         encode::SetPushConstants(compute, encode::VisibilityDecodePc(buffers));
         BindTextures(chain.Cmd, 0, {*targets.Screen->VisibilityImage, *behind});
-        mtl::Bind(compute, gpu.get<const PatternPasses>().UnderDriver, BufferIndex_Programs);
+        gpu.get<const PatternPasses>().UnderList.Bind(compute);
         compute->dispatchThreads({main_extent.Width, main_extent.Height, 1}, ThreadgroupSize::Tile8);
+        mtl::ComputeBarrier(compute);
+        compute_listed_patterns(compute);
     }
     // The programs of the patterned materials write their pixels' pattern words before the passes that shade the visibility image read them.
     if (pattern_targets && need_visibility) {
@@ -1460,9 +1476,17 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         if (targets.Transmission->Image.MipLevels > 1) mtl::RecordMipmaps(chain.BeginCompute("TransmissionMips", MTL::StageFragment), pipelines.MipDownsample, targets.Transmission->Mips);
     }
 
-    // The programs of the patterned transparent materials compute their fragments' inputs before the transparent passes shade the fragments.
-    const bool pattern_fragments = pattern_targets && pattern_targets->Fragments.Capacity && show_fill && meshlet_fill && draw_scene && show_rendered && transparent;
-    if (pattern_fragments) list_pattern_fragments(!xray ? mtl::LoadDepth(*targets.Screen->VisibilityDepth) : ScratchDepth(*targets.Screen));
+    // The programs of the listed transparent fragments' patterned materials compute their inputs, and a kernel shades each fragment, before the transparent pass stores the fragments in their pixels' layers.
+    if (shade_transparent) {
+        list_transparent_fragments();
+        const auto compute = chain.BeginCompute("TransparentShade", MTL::StageFragment | MTL::StageDispatch | MTL::StageAccelerationStructure);
+        encode::BindScene(compute, slots, buffers, viewport, ubo_offset);
+        encode::SetPushConstants(compute, encode::VisibilityDecodePc(buffers));
+        compute_listed_patterns(compute);
+        pbr->TransparentShade->Bind(compute);
+        if (raster_shadows) viewport.Rays->Bind(chain.Cmd, hit_instances);
+        compute->dispatchThreadgroups(listed_arguments(), {FragmentThreadgroup, 1, 1});
+    }
 
     // With filtered shadows, the transparent surfaces blend over the filtered opaque surfaces in a pass after the filter.
     auto *const shadow = filter_shadows ? targets.Shadows.get() : nullptr;
@@ -1470,15 +1494,10 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const auto draw_transparent = [&] {
         main.TransparencyInit.Bind(encoder);
         draw_quad();
-        pbr->Transparent.Bind(encoder);
+        main.TransparentComposite.Bind(encoder);
+        SetCullMode(encoder, MTL::CullModeNone);
         if (real_transmission) DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Transmission));
         DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Blend));
-        // In a frame with patterned materials the forward pipeline draws the other materials' triangles, and the pattern pipeline draws theirs.
-        if (pattern_fragments) {
-            pbr->TransparentPatterns->Bind(encoder);
-            if (real_transmission) DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Transmission));
-            DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Blend));
-        }
         if (shadow) {
             pbr->TransparencyResolveMean->Bind(encoder);
             encoder.Cmd->SetTexture(**shadow->Transparent, 0u);
@@ -1554,7 +1573,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             const auto pass = mtl::MakePassDescriptor(colors, mtl::LoadDepth(*targets.Screen->VisibilityDepth));
             set_transparency_tiles(pass.get());
             encoder = encode::BeginScenePass(chain, pass.get(), "TransparentPass", {{MTL::StageDispatch, MTL::StageFragment}}, main_extent, slots, buffers, viewport, ubo_offset);
-            viewport.Rays->Bind(chain.Cmd, hit_instances);
             draw_transparent();
         }
     }
@@ -2526,10 +2544,7 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     auto &features = shading.Features;
     auto &usage = shading.Usage;
     // The lobes of the materials in view are live, and the points a drawn material with computed inputs shades read them from the pattern words.
-    if (show_rendered) {
-        features |= scene_buffers.MaterialFeatures;
-        shading.TransparentPatterns = scene_buffers.TransparentPatterns;
-    }
+    if (show_rendered) features |= scene_buffers.MaterialFeatures;
     if (lighting.UseSceneLights) features |= PbrFeature::SceneLights;
     if (std::ranges::any_of(lights, [](const auto &light) { return IsAreaLight(light.Type); })) features |= PbrFeature::AreaLights;
     if (std::ranges::any_of(lights, [](const auto &light) { return light.LightCells != 0u || light.ShadowCells != 0u; })) features |= PbrFeature::LightLinks;

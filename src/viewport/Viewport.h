@@ -15,7 +15,6 @@ struct FrameShading {
     PbrFeatureMask Features{};
     // Of the frame the viewport last asked for.
     RayTracingMaterials Usage;
-    bool TransparentPatterns{false}; // A drawn material that computes inputs blends or transmits.
 };
 
 // The live render state of a viewport entity, with the GPU resources its frames render into.
@@ -113,7 +112,9 @@ void WaitForRender(state::Registry &);
 void PresentViewport(state::Registry &, state::Entity viewport);
 
 bool ViewportImageReady(const Viewport &);
-// Draws the viewports again while a ready image's last completed frame dropped transparent fragments or ray samples, so every ready image is complete.
+// Whether the viewport's last completed frame dropped transparent fragments or ray samples, whose storage now holds them.
+bool ViewportOverflowed(const Viewport &);
+// Draws the viewports again while a ready image's last completed frame overflowed, so every ready image is complete.
 void CompleteViewportImages(state::Registry &);
 // Whether a ready image refines its soft shadows over the frames that follow.
 bool ViewportsRefining(const state::Registry &);

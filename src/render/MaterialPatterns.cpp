@@ -35,7 +35,7 @@ uint32_t PatternLodAttributes(const MaterialPattern &pattern, bool authored_tang
     return (needs & OpNeedsTexcoords ? Texcoords : 0u) | (authored_tangents && (needs & OpNeedsTangent) ? uint32_t(MeshAttributeBit_Tangent) : 0u);
 }
 
-DrawnMaterials DrawnMaterialFeatures(const MaterialPatterns &patterns, const MeshStore &meshes, const GpuBuffers &buffers, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states) {
+PbrFeatureMask DrawnMaterialFeatures(const MaterialPatterns &patterns, const MeshStore &meshes, const GpuBuffers &buffers, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states) {
     if (instance_states.empty()) return {};
     const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
     std::vector<std::pair<uint32_t, uint32_t>> drawn;
@@ -44,7 +44,7 @@ DrawnMaterials DrawnMaterialFeatures(const MaterialPatterns &patterns, const Mes
     }
     SortUnique(drawn);
     const auto records = PatternRecords(patterns);
-    DrawnMaterials drawn_materials;
+    PbrFeatureMask features{};
     std::vector<bool> shaded(materials.size());
     uint32_t inputs = 0u;
     bool patterned = false;
@@ -56,13 +56,12 @@ DrawnMaterials DrawnMaterialFeatures(const MaterialPatterns &patterns, const Mes
             if (index >= records.size() || records[index].Program.Index == InvalidOffset) return;
             inputs |= records[index].Inputs;
             patterned = true;
-            if (records[index].Alpha) drawn_materials.Features |= PbrFeature::TiledAlpha;
-            if (index < materials.size()) drawn_materials.TransparentPatterns |= materials[index].AlphaMode == MaterialAlphaMode::Blend || materials[index].Transmission.Factor > 0.f;
+            if (records[index].Alpha) features |= PbrFeature::TiledAlpha;
         });
     }
     for (uint32_t index = 0; index < shaded.size(); ++index) {
-        if (shaded[index]) drawn_materials.Features |= PbrFeaturesOf(materials[index]);
+        if (shaded[index]) features |= PbrFeaturesOf(materials[index]);
     }
-    if (patterned) drawn_materials.Features |= PatternFeatures(inputs);
-    return drawn_materials;
+    if (patterned) features |= PatternFeatures(inputs);
+    return features;
 }

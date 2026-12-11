@@ -235,7 +235,7 @@ void TestRayTracing() {
             if (row.Next.OneFragment) {
                 // The frame that overflows the lists adds no samples, so 65 frames accumulate as many as the first image's 64.
                 auto &targets = f.R.edit<Viewport>(viewport).Targets;
-                targets.Patterns->FragmentCapacity = 1u;
+                targets.Fragments->Capacity = 1u;
                 auto &rays = *targets.RayTracing;
                 rays.Frames = rays.SampleIndex = rays.JitterIndex = 0u;
                 CheckImage(f, row.Image, 65);

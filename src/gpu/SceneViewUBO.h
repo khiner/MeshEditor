@@ -104,13 +104,16 @@ struct SceneViewUBO {
     // The weight of the frame's sample in the means of the raster refinement frames' shadowed light and transparent light, or zero once the means hold every frame's.
     float ShadowSampleWeight DEFAULT();
     uint32_t RayAreaLightSlot DEFAULT(InvalidSlot);
+    // The width of the rows of the view's pixels, which index their pattern words and fragment lists.
+    uint32_t PixelWidth DEFAULT();
     // While a material in view computes inputs: the MaterialPattern of each material by record index, the pattern word buffer, its words per pixel, and the timeline frame and time the programs read.
-    // The pixels' words are rows of the view's pixel width, and the listed ray samples' words begin at the ring's first word.
+    // The listed ray samples' words begin at the ring's first word, and the listed fragments' words at the fragment words' first word.
     uint32_t PatternSlot DEFAULT(InvalidSlot);
     uint32_t PatternWordSlot DEFAULT(InvalidSlot);
     uint32_t PatternStride DEFAULT();
     float PatternFrame DEFAULT(), PatternTime DEFAULT();
-    uint32_t PatternWidth DEFAULT(), PatternRing DEFAULT();
-    // With patterned transparent surfaces: the first word of the pixels' fragment lists, of the listed entries' keys and links, and of their computed words, and how many entries fit.
-    uint32_t PatternFragmentHeads DEFAULT(), PatternFragmentEntries DEFAULT(), PatternFragmentWords DEFAULT(), PatternFragmentCapacity DEFAULT();
+    uint32_t PatternRing DEFAULT(), PatternFragmentWords DEFAULT();
+    // With fragment lists: their buffer, laid out as `FragmentListHeader` describes, the word of its first entry, and how many entries it holds.
+    uint32_t FragmentListSlot DEFAULT(InvalidSlot);
+    uint32_t FragmentEntries DEFAULT(), FragmentCapacity DEFAULT();
 };

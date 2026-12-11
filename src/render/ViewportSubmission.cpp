@@ -42,12 +42,16 @@ bool ViewportImageReady(const Viewport &viewport) {
     return extent.Width != 0 && extent.Height != 0;
 }
 
+bool ViewportOverflowed(const Viewport &viewport) {
+    const auto &targets = viewport.Targets;
+    return (targets.Fragments && targets.Fragments->Overflowed) || (targets.RayTracing && targets.RayTracing->Overflowed);
+}
+
 void CompleteViewportImages(state::Registry &r) {
     const auto incomplete = [&] {
         return std::ranges::any_of(r.view<const Viewport>(), [&](state::Entity viewport) {
             const auto &live = r.get<const Viewport>(viewport);
-            const auto &targets = live.Targets;
-            return ViewportImageReady(live) && ((targets.Patterns && targets.Patterns->Overflowed) || (targets.RayTracing && targets.RayTracing->Overflowed));
+            return ViewportImageReady(live) && ViewportOverflowed(live);
         });
     };
     while (incomplete()) {
@@ -78,10 +82,10 @@ void WaitForRender(state::Registry &r) {
     resources.InFlight = 0u;
     // A frame whose transparent fragments exceeded its fragment lists, or whose sampled pixels exceeded its ray queue, draws again with storage that holds them.
     for (const auto viewport : r.view<Viewport>()) {
-        if (r.get<const Viewport>(viewport).Targets.Patterns) {
+        if (r.get<const Viewport>(viewport).Targets.Fragments) {
             const auto fit = r.edit<Viewport>(viewport).Targets.FitFragmentLists();
             if (fit == RenderTargets::FragmentFit::Overflowed) r.edit<Viewport>(viewport).RenderRequested = true;
-            else if (fit == RenderTargets::FragmentFit::Exhausted) action::Fail(r, "The blended surfaces in view have more fragments than the fragment lists can hold, so some draw without the inputs their materials compute.");
+            else if (fit == RenderTargets::FragmentFit::Exhausted) action::Fail(r, "The transparent surfaces in view have more fragments than the fragment lists can hold, so some are left out.");
         }
         if (r.get<const Viewport>(viewport).Targets.RayTracing && r.edit<Viewport>(viewport).Targets.FitRayQueue()) r.edit<Viewport>(viewport).RenderRequested = true;
     }

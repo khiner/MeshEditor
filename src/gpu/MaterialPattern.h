@@ -68,11 +68,8 @@ struct PatternAlphaTile {
 
 // The pattern word buffer holds the words of the computed inputs at each surface point a pattern covers.
 // Its first words are a header, then each pixel's words at the stride of the frame's widest pattern, then the words of the ray samples the hit driver evaluates.
-// With patterned transparent surfaces, each pixel's list of transparent fragments follows: the pixels' first entries, each entry's key and next entry, and each entry's words.
-// The header's first word counts the listed fragments.
+// With fragment lists, the words of each entry the lists hold follow.
 GPU_CONSTANT uint32_t PatternWordsHeader = 4u;
-// No fragment follows a list's last entry.
-GPU_CONSTANT uint32_t PatternListEnd = ~0u;
 
 // The first word of a computed input among the words of a pattern computing `inputs`.
 inline uint32_t PbrInputWord(uint32_t inputs, PbrInput input) {
@@ -86,7 +83,9 @@ inline uint32_t PbrInputWord(uint32_t inputs, PbrInput input) {
 
 #ifdef __METAL_VERSION__
 // The first pattern word of the pixel.
-inline uint PatternPixelWord(constant SceneViewUBO &view, uint2 pixel) { return PatternWordsHeader + (pixel.y * view.PatternWidth + pixel.x) * view.PatternStride; }
+inline uint PatternPixelWord(constant SceneViewUBO &view, uint2 pixel) { return PatternWordsHeader + (pixel.y * view.PixelWidth + pixel.x) * view.PatternStride; }
+// The first pattern word of the listed fragment.
+inline uint PatternFragmentWord(constant SceneViewUBO &view, uint entry) { return view.PatternFragmentWords + entry * view.PatternStride; }
 // The first pattern word of the listed ray sample.
 inline uint PatternRingWord(constant SceneViewUBO &view, uint listed) { return view.PatternRing + listed * view.PatternStride; }
 #endif
