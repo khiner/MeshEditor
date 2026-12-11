@@ -16,7 +16,6 @@ struct FrameShading {
     // Of the frame the viewport last asked for.
     RayTracingMaterials Usage;
     bool TransparentPatterns{false}; // A drawn material that computes inputs blends or transmits.
-    bool Traces{false}; // The frame's display asks for ray tracing and the device traces rays.
 };
 
 // The live render state of a viewport entity, with the GPU resources its frames render into.
@@ -35,7 +34,6 @@ struct Viewport {
 
     RenderTargets Targets;
     std::unique_ptr<RayTracingScene> Rays;
-    std::string RayTracingStatus;
     RenderSamplerSlots Samplers; // The bindless slots the render passes read Targets through.
     // The live view at instance zero and one aligned instance per motion-blur step.
     mtl::Buffer SceneViewUBO;
@@ -81,7 +79,7 @@ DisplayUnion VisibleDisplays(const state::Registry &);
 // The viewport's Rendered lighting when the display shades in Rendered mode, and its Material Preview lighting otherwise.
 const PBRViewportLighting &ActivePbrLighting(const state::Registry &, state::Entity viewport, const ViewportDisplay &);
 // Whether the viewport shades with materials and refracts through real transmission.
-bool RealTransmission(const state::Registry &, state::Entity viewport, const ViewportDisplay &, uint32_t mesh_features);
+bool RealTransmission(const state::Registry &, state::Entity viewport, const ViewportDisplay &, PbrFeatureMask mesh_features);
 
 // Build the process-lifetime engine and create the document entity.
 // With a shading owner, the registry draws that registry's materials in place and holds none of its own.
@@ -117,6 +115,10 @@ void PresentViewport(state::Registry &, state::Entity viewport);
 bool ViewportImageReady(const Viewport &);
 // Draws the viewports again while a ready image's last completed frame dropped transparent fragments or ray samples, so every ready image is complete.
 void CompleteViewportImages(state::Registry &);
+// Whether a ready image refines its soft shadows over the frames that follow.
+bool ViewportsRefining(const state::Registry &);
+// Draws the viewports again while a ready image refines its soft shadows, so every ready image is complete and holds its last refinement frame.
+void ConvergeViewportImages(state::Registry &);
 bool RayTracingActive(const Viewport &);
 
 // Starts recording an HEVC video, or a .wav of the audio alone.

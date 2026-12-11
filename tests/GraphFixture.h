@@ -60,7 +60,7 @@ inline const Viewport &Draw(Fixture &f, unsigned frames) {
         WaitForRender(f.R);
     }
     const auto &view = f.R.get<const Viewport>(viewport);
-    if (f.R.get<const ViewportDisplay>(viewport).RayTracing.Enabled && !RayTracingActive(view)) throw std::runtime_error("Hardware ray tracing inactive: " + view.RayTracingStatus);
+    if (f.R.get<const ViewportDisplay>(viewport).RayTracing.Enabled && !RayTracingActive(view)) throw std::runtime_error("Ray tracing inactive");
     return view;
 }
 // A write the fixture does on a node once it is added.

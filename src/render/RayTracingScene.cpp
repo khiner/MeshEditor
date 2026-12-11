@@ -31,10 +31,8 @@ struct Structure {
     }
 };
 } // namespace
-struct RayTracingScene::Storage {
-    explicit Storage(const mtl::Context &ctx) : Context(ctx), Environment(ctx, RayEnvironmentCount * sizeof(float) + sizeof(RayMediumState)) { CameraMedia() = {}; }
-    RayMediumState &CameraMedia() { return *reinterpret_cast<RayMediumState *>(Environment.Contents().data() + RayEnvironmentCount * sizeof(float)); }
-    const mtl::Context &Context;
+struct RayGeometryCache {
+    using Key = std::pair<uint32_t, uint32_t>; // The mesh and the root of its positions.
     struct Geometry {
         std::unique_ptr<Structure> Acceleration;
         mtl::ResidentBuffer Indices;
@@ -42,19 +40,51 @@ struct RayTracingScene::Storage {
         uint32_t VertexBase{}, VertexCount{};
         MTL::IndexType IndexType{MTL::IndexTypeUInt32};
         std::tuple<uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t> Revision{};
-        uint32_t TriangleOffset{};
+        // The cache's position revisions at the last build or refit.
+        uint64_t CanonicalRevision{}, PositionRevision{};
+        // The triangle handles in index order, which hit shading reads through each instance's mapping.
+        mtl::ResidentBuffer Triangles;
+        // Each build or refit advances the version, and each one that invalidates temporal history also advances the history version.
+        uint64_t Version{}, HistoryVersion{};
+        uint32_t Users{}; // The scenes whose top-level structure holds it.
     };
-    std::map<std::pair<uint32_t, uint32_t>, Geometry> Bottom;
-    uint64_t Epoch{};
+    std::map<Key, Geometry> Entries;
+    uint64_t Epoch{}, Generation{}, CanonicalRevision{}, PositionRevision{};
+
+    void Release(const Key &key) {
+        if (const auto entry = Entries.find(key); entry != Entries.end() && --entry->second.Users == 0u) Entries.erase(entry);
+    }
+};
+std::shared_ptr<RayGeometryCache> MakeRayGeometryCache() { return std::make_shared<RayGeometryCache>(); }
+void InvalidateRayPositions(RayGeometryCache &cache, bool canonical_geometry) {
+    ++cache.PositionRevision;
+    if (canonical_geometry) ++cache.CanonicalRevision;
+}
+
+struct RayTracingScene::Storage {
+    Storage(const mtl::Context &ctx, std::shared_ptr<RayGeometryCache> cache)
+        : Context(ctx), Cache(std::move(cache)), Generation(Cache->Generation), CanonicalRevision(Cache->CanonicalRevision), PositionRevision(Cache->PositionRevision),
+          Environment(ctx, RayEnvironmentCount * sizeof(float) + sizeof(RayMediumState)) { CameraMedia() = {}; }
+    ~Storage() {
+        if (Generation != Cache->Generation) return;
+        for (const auto &[key, _] : Versions) Cache->Release(key);
+    }
+    RayMediumState &CameraMedia() { return *reinterpret_cast<RayMediumState *>(Environment.Contents().data() + RayEnvironmentCount * sizeof(float)); }
+    const mtl::Context &Context;
+    std::shared_ptr<RayGeometryCache> Cache;
+    // The version and history version of each cached geometry the top-level structure holds.
+    std::map<RayGeometryCache::Key, std::pair<uint64_t, uint64_t>> Versions;
+    // The cache's generation and position revisions at the last build.
+    uint64_t Generation, CanonicalRevision, PositionRevision;
     uint64_t Revision{}, GeometryRevision{};
-    bool PositionsDirty{}, CanonicalGeometryDirty{}, PoseSnapshotValid{}, CapturePose{}, DeformationHistory{};
+    bool PoseSnapshotValid{}, CapturePose{}, DeformationHistory{};
     mtl::ResidentBuffer PreviousPositions;
     std::vector<uint32_t> PositionBlocks;
     bool PositionLayoutDirty{};
     std::unique_ptr<Structure> Top;
-    mtl::ResidentBuffer Instances, HitInstances, Triangles, Environment, Motion;
+    mtl::ResidentBuffer Instances, HitInstances, Environment, Motion;
 };
-RayTracingScene::RayTracingScene(const mtl::Context &ctx) : Data(std::make_unique<Storage>(ctx)) {}
+RayTracingScene::RayTracingScene(const mtl::Context &ctx, std::shared_ptr<RayGeometryCache> cache) : Data(std::make_unique<Storage>(ctx, std::move(cache))) {}
 RayTracingScene::~RayTracingScene() = default;
 bool RayTracingScene::HasDeformationHistory() const { return Data->DeformationHistory; }
 void RayTracingScene::BindPreviousPositions(mtl::Command &cmd) const { cmd.SetBuffer(*Data->PreviousPositions, 0, 12); }
@@ -91,15 +121,10 @@ void RayTracingScene::CapturePositions(mtl::PassChain &chain, const GpuBuffers &
     profile::RecordCounter("RayPreviousPositionBytes", bytes);
     profile::RecordCounter("RayPreviousPositionCopiedBytes", out.PositionBlocks.size() * block_bytes);
 }
-void RayTracingScene::InvalidatePositions(bool canonical_geometry) {
-    Data->PositionsDirty = true;
-    Data->CanonicalGeometryDirty |= canonical_geometry;
-}
 bool RayTracingScene::PreviousCameraInsideMedium() const { return Data->CameraMedia().Count != 0u; }
 uint32_t RayTracingScene::InstanceCount() const { return Data->Top && Data->Instances ? uint32_t(Data->Instances.Length() / sizeof(MTL::IndirectAccelerationStructureInstanceDescriptor)) : 0u; }
 uint64_t RayTracingScene::Revision() const { return Data->Revision; }
 uint64_t RayTracingScene::GeometryRevision() const { return Data->GeometryRevision; }
-bool TracesRays(const mtl::Context &ctx) { return ctx.Device->supportsFamily(MTL::GPUFamilyApple10) && ctx.Device->supportsRaytracing(); }
 
 RayTracingMaterials RayTracingMaterialUsage(const MeshStore &meshes, const GpuBuffers &buffers, std::span<const PBRMaterial> materials, std::span<const uint8_t> states, bool classify_casters) {
     RayTracingMaterials usage;
@@ -151,7 +176,6 @@ void RayTracingScene::Bind(mtl::Command &cmd, uint64_t hit_instances) const {
     cmd.Arguments()->setResource(Data->Top->Handle->gpuResourceID(), 5);
     cmd.FragmentArguments()->setResource(Data->Top->Handle->gpuResourceID(), 5);
     cmd.SetAddress(hit_instances, 6);
-    cmd.SetBuffer(*Data->Triangles, 0, 7);
     cmd.SetBuffer(*Data->Environment, 0, 8);
     cmd.SetBuffer(*Data->Motion, 0, 10);
 }
@@ -159,17 +183,23 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     const profile::CpuScope scope{"BuildRayTracingScene"};
     // Frame submissions complete before the next frame mutates the shared scene arenas.
     auto &out = *Data;
-    const bool positions_changed = std::exchange(out.PositionsDirty, false);
+    auto &cache = *out.Cache;
     const auto &ctx = out.Context;
-    if (out.Epoch != registry.Epoch) {
-        out.Bottom.clear();
+    if (cache.Epoch != registry.Epoch) {
+        cache.Entries.clear();
+        cache.Epoch = registry.Epoch;
+        ++cache.Generation;
+    }
+    if (out.Generation != cache.Generation) {
+        out.Versions.clear();
         out.Top.reset();
-        out.Epoch = registry.Epoch;
+        out.Generation = cache.Generation;
         out.CameraMedia() = {};
         out.PoseSnapshotValid = false;
     }
+    const bool positions_changed = std::exchange(out.PositionRevision, cache.PositionRevision) != cache.PositionRevision;
+    const bool canonical_geometry_changed = std::exchange(out.CanonicalRevision, cache.CanonicalRevision) != cache.CanonicalRevision;
     uint32_t builds{}, refits{};
-    const bool canonical_geometry_changed = std::exchange(out.CanonicalGeometryDirty, false);
     bool geometry_updated{}, history_invalid = canonical_geometry_changed, has_pose{};
     out.DeformationHistory = out.CapturePose = false;
     const auto environment = chain.BeginCompute("RayEnvironment", MTL::StageFragment | MTL::StageDispatch);
@@ -201,9 +231,10 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     const auto slots = states.empty() ? std::span<const uint32_t>{} : buffers.GpuInstanceSlots.GetSpan<uint32_t>();
     std::vector<MTL::IndirectAccelerationStructureInstanceDescriptor> native;
     std::vector<RayTracingInstance> mappings;
-    std::vector<uint32_t> triangleHandles;
-    std::set<std::pair<uint32_t, uint32_t>> used_geometry;
-    std::map<uint32_t, uint32_t> triangle_offsets;
+    decltype(out.Versions) used_geometry;
+    // The options of each mesh's instances under each material override.
+    // The hardware accepts a triangle of an opaque instance without calling `RayHitAccepted`, and culls back faces where it would reject them.
+    std::map<std::pair<uint32_t, uint32_t>, MTL::AccelerationStructureInstanceOptions> instance_options;
     uint64_t ray_triangles{};
     mtl::ComputeEncoder encoder{};
     const auto acceleration = [&] {
@@ -237,23 +268,21 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
             }
         }
         const auto key = std::pair{instance.Mesh, geometry_root};
-        auto &cached = out.Bottom[key];
-        if (used_geometry.insert(key).second) {
+        auto &cached = cache.Entries[key];
+        if (const auto [used, first_use] = used_geometry.try_emplace(key); first_use) {
             const auto pose = buffers.PosedPositions.View(geometry_root);
-            const auto [triangle_entry, first_mesh] = triangle_offsets.try_emplace(instance.Mesh, uint32_t(triangleHandles.size()));
-            const auto offset = triangle_entry->second;
             const auto &vertices = pose.empty() ? meshes.Arenas().Vertices.Buffer : buffers.PosedPositions.Values.Buffer;
             const std::pair<uint64_t, uint64_t> vertex_buffer{(*vertices)->gpuAddress(), vertices.UsedSize};
             const auto revision = std::tuple{record->MeshletRevision, meshes.GetDerived(instance.Mesh).NormalRevision, record->Vertices.Index, record->TriangleData.Index, record->TriangleCount, meshes.Arenas().Vertices.Set(record->Vertices).Revision, pose.empty() ? 0u : buffers.PosedPositions.MappingRevision()};
             const bool same_geometry = cached.Acceleration && cached.VertexBuffer == vertex_buffer && cached.Revision == revision;
             has_pose |= !pose.empty();
-            history_invalid |= !same_geometry || (!pose.empty() && !out.PoseSnapshotValid);
+            history_invalid |= !pose.empty() && !out.PoseSnapshotValid;
             bool same_indices = true;
             if (!same_geometry) {
                 const TriangleVertexView triangles{meshes.GetTriangleCorners(instance.Mesh), meshes.Arenas().FaceCorners.Buffer.GetSpan<uint32_t>()};
-                std::vector<uint32_t> indices;
+                std::vector<uint32_t> indices, handles;
                 meshes.Arenas().Triangles.ForEach(record->TriangleData, [&](ElementHandle h, ElementAddress) {
-                    if (first_mesh) triangleHandles.push_back(h.Value);
+                    handles.push_back(h.Value);
                     for (const auto vertex : triangles.TriangleAtHandle(h.Value)) {
                         const auto address = meshes.Arenas().Vertices.Address(record->Vertices, ElementHandle{vertex}).Value();
                         indices.push_back(pose.empty() ? address : pose.Index(address));
@@ -277,14 +306,15 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
                     cached.Indices = {ctx, index_bytes.size()};
                     std::memcpy(cached.Indices.Contents().data(), index_bytes.data(), index_bytes.size());
                 }
+                if (const auto handle_bytes = std::as_bytes(std::span{handles}); !cached.Triangles || !std::ranges::equal(cached.Triangles.Contents(), handle_bytes)) {
+                    cached.Triangles = {ctx, handle_bytes.size()};
+                    std::memcpy(cached.Triangles.Contents().data(), handle_bytes.data(), handle_bytes.size());
+                }
                 cached.Revision = revision;
-            } else if (first_mesh) {
-                const auto *previous = reinterpret_cast<const uint32_t *>(out.Triangles.Contents().data()) + cached.TriangleOffset;
-                triangleHandles.insert(triangleHandles.end(), previous, previous + record->TriangleCount);
             }
-            cached.TriangleOffset = offset;
             ray_triangles += record->TriangleCount;
-            if (!same_geometry || canonical_geometry_changed || (!pose.empty() && positions_changed)) {
+            const bool canonical_refit = cached.CanonicalRevision != cache.CanonicalRevision;
+            if (!same_geometry || canonical_refit || (!pose.empty() && cached.PositionRevision != cache.PositionRevision)) {
                 const auto geometry = NS::TransferPtr(MTL4::AccelerationStructureTriangleGeometryDescriptor::alloc()->init());
                 geometry->setVertexBuffer({(*vertices)->gpuAddress() + size_t(cached.VertexBase) * sizeof(vec3), size_t(cached.VertexCount) * sizeof(vec3)});
                 geometry->setVertexStride(sizeof(vec3));
@@ -303,11 +333,19 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
                 const bool refit = same_indices && cached.Acceleration && cached.VertexBuffer == vertex_buffer;
                 if (!refit) cached.Acceleration = std::make_unique<Structure>(ctx, desc.get());
                 cached.Acceleration->Build(acceleration(), desc.get(), refit);
-                geometry_updated = true;
                 if (refit) ++refits;
                 else ++builds;
                 cached.VertexBuffer = vertex_buffer;
+                cached.CanonicalRevision = cache.CanonicalRevision;
+                cached.PositionRevision = cache.PositionRevision;
+                ++cached.Version;
+                if (!same_geometry || canonical_refit) ++cached.HistoryVersion;
             }
+            used->second = {cached.Version, cached.HistoryVersion};
+            const auto held = out.Versions.find(key);
+            if (held == out.Versions.end()) ++cached.Users;
+            geometry_updated |= held == out.Versions.end() || held->second.first != cached.Version;
+            history_invalid |= held == out.Versions.end() || held->second.second != cached.HistoryVersion;
         }
         const auto &transform = transforms[slot];
         const auto rotation = numeric::ToMat3(transform.R);
@@ -332,12 +370,32 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         }
         const uint32_t cell = slot < link_cells.size() ? link_cells[slot] : 0u;
         descriptor.mask = (cell != 0u ? cell : 1u) | (volume_material != InvalidOffset ? 2u : 0u);
+        const auto [options, first_options] = instance_options.try_emplace(std::pair{instance.Mesh, instance.MaterialOffset});
+        if (first_options) {
+            // Edit-mode hidden faces need `RayHitAccepted` to reject them.
+            // An opaque instance needs one sidedness, so that culling decides each back face the way `RayHitAccepted` would.
+            bool opaque = view.InteractionMode != InteractionMode::Edit, cull = true, double_sided = true;
+            ForEachTriangleMaterial(meshes, buffers, *record, instance.MaterialOffset, [&](uint32_t index) {
+                const auto &material = materials[index];
+                const bool transmissive = !material.Unlit && material.Transmission.Factor > 0.f;
+                opaque &= material.AlphaMode == MaterialAlphaMode::Opaque && !transmissive;
+                cull &= !material.DoubleSided && !(transmissive && material.Volume.ThicknessFactor > 0.f);
+                double_sided &= material.DoubleSided;
+            });
+            options->second = (opaque && (cull || double_sided) ? MTL::AccelerationStructureInstanceOptionOpaque : MTL::AccelerationStructureInstanceOptionNonOpaque) |
+                (cull ? MTL::AccelerationStructureInstanceOptionNone : MTL::AccelerationStructureInstanceOptionDisableTriangleCulling);
+        }
+        descriptor.options = options->second;
         descriptor.accelerationStructureID = cached.Acceleration->Handle->gpuResourceID();
         native.push_back(descriptor);
-        mappings.push_back({slot, cached.TriangleOffset, volume_material});
+        mappings.push_back({cached.Triangles.Address(), slot, volume_material});
     }
-    const auto removed = std::erase_if(out.Bottom, [&](const auto &entry) { return !used_geometry.contains(entry.first); });
-    history_invalid |= removed != 0u;
+    for (const auto &[key, _] : out.Versions) {
+        if (used_geometry.contains(key)) continue;
+        cache.Release(key);
+        history_invalid = true;
+    }
+    out.Versions = std::move(used_geometry);
     std::ranges::sort(position_blocks);
     position_blocks.erase(std::unique(position_blocks.begin(), position_blocks.end()), position_blocks.end());
     if (out.PositionBlocks != position_blocks) {
@@ -420,17 +478,17 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     }
     upload(out.Motion, BytesOf(motion));
     const bool instances_changed = upload(out.Instances, native_bytes);
-    upload(out.Triangles, BytesOf(triangleHandles));
     const uint64_t hit_instances = pose ? chain.Cmd.Upload(hit_bytes) : out.HitInstances.Address();
     profile::RecordCounter("RayBlasBuilds", builds);
     profile::RecordCounter("RayBlasRefits", refits);
     profile::RecordCounter("RayTriangles", ray_triangles);
-    profile::RecordCounter("RayTriangleMapBytes", triangleHandles.size() * sizeof(uint32_t));
-    uint64_t index_bytes{}, compact_geometries{};
-    for (const auto &[key, geometry] : out.Bottom) {
+    uint64_t index_bytes{}, triangle_map_bytes{}, compact_geometries{};
+    for (const auto &[key, geometry] : cache.Entries) {
         index_bytes += geometry.Indices.Length();
+        triangle_map_bytes += geometry.Triangles.Length();
         compact_geometries += geometry.IndexType == MTL::IndexTypeUInt16;
     }
+    profile::RecordCounter("RayTriangleMapBytes", triangle_map_bytes);
     profile::RecordCounter("RayIndexBytes", index_bytes);
     profile::RecordCounter("RayCompactGeometries", compact_geometries);
     const bool update_top = !out.Top || instances_changed || geometry_updated;

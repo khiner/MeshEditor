@@ -2,6 +2,7 @@
 
 #include "gpu/MeshletClassification.h"
 #include "render/GpuBuffers.h"
+#include "render/RayTracingScene.h"
 
 #include "Paths.h"
 #include "state/Registry.h"
@@ -99,7 +100,8 @@ GpuBuffers::GpuBuffers(mtl::BufferContext &ctx, const mtl::Texture &eevee_lut)
       ObjectPickSeenBitset{Ctx, sizeof(uint32_t), mtl::NoSlot{}},
       ObjectBoxBitset{Ctx, sizeof(uint32_t), mtl::NoSlot{}},
       ElementPickKey{Ctx, sizeof(uint32_t), mtl::NoSlot{}},
-      ElementPickId{Ctx, sizeof(uint32_t), mtl::NoSlot{}} {}
+      ElementPickId{Ctx, sizeof(uint32_t), mtl::NoSlot{}},
+      RayGeometry{MakeRayGeometryCache()} {}
 
 EeveeLut::EeveeLut(const mtl::Context &ctx) {
     constexpr size_t size = 19u * 64u * 64u * 4u * sizeof(float);

@@ -214,7 +214,7 @@ for name, source, document, motion, shading, grid, shadows in selected:
             "1",
             "--bench-warmup",
             "64",
-            "--ray-shadow-samples",
+            "--shadow-samples",
             str(shadows),
             "--ray-resolution",
             grid,

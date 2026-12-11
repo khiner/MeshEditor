@@ -127,7 +127,7 @@ const PBRViewportLighting &ActivePbrLighting(const state::Registry &r, state::En
     if (display.ViewportShading == ViewportShadingMode::Rendered) return r.get<const RenderedLighting>(viewport).Value;
     return r.get<const MaterialPreviewLighting>(viewport).Value;
 }
-bool RealTransmission(const state::Registry &r, state::Entity viewport, const ViewportDisplay &display, uint32_t mesh_features) {
+bool RealTransmission(const state::Registry &r, state::Entity viewport, const ViewportDisplay &display, PbrFeatureMask mesh_features) {
     return !WorkbenchShading(display.ViewportShading) && ActivePbrLighting(r, viewport, display).RealTransmission && HasFeature(mesh_features, PbrFeature::Transmission);
 }
 
@@ -408,12 +408,20 @@ void SubmitViewports(state::Registry &r) {
     std::vector<std::pair<state::Entity, RenderView>> sharp;
     for (const auto &[viewport, view] : displayed) {
         const auto &live = r.get<const Viewport>(viewport);
-        const bool accumulating = view.Display.RayTracing.Enabled && view.Display.RayTracing.Denoise && live.RayTracingStatus.empty() && live.Targets.RayTracing && live.Targets.RayTracing->Frames > 0 && live.Targets.RayTracing->Frames < std::clamp<uint32_t>(view.Display.RayTracing.RefinementFrames, 1, 4096);
+        const bool accumulating = (view.Display.RayTracing.Enabled && view.Display.RayTracing.Denoise && live.Targets.RayTracing && live.Targets.RayTracing->Frames > 0 && live.Targets.RayTracing->Frames < std::clamp<uint32_t>(view.Display.RayTracing.RefinementFrames, 1, 4096)) ||
+            (live.Targets.Shadows && live.Targets.Shadows->Refining);
         if ((live.RenderRequested || accumulating) && ViewportImageReady(live) && !MotionBlurActive(r, viewport)) sharp.emplace_back(viewport, view);
     }
     ReserveFrameScratch(r);
     for (const auto &[viewport, view] : sharp) SubmitFrame(r, viewport, view);
     SubmitMaterialPreview(r);
+}
+
+bool ViewportsRefining(const state::Registry &r) {
+    return std::ranges::any_of(r.view<const Viewport>(), [&](state::Entity viewport) {
+        const auto &live = r.get<const Viewport>(viewport);
+        return Displayed(r, viewport) && ViewportImageReady(live) && !MotionBlurActive(r, viewport) && live.Targets.Shadows && live.Targets.Shadows->Refining;
+    });
 }
 
 bool AwaitingPipelines(const state::Registry &r) {

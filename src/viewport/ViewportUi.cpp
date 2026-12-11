@@ -992,6 +992,9 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                 }
 
                 if (!WorkbenchShading(current_mode)) {
+                    SeparatorText("Shadows");
+                    auto shadow_edit = ui::Edit{r, viewport}.Sub<&ViewportDisplay::Shadows>();
+                    ui::DrawFields<ShadowSettings>(shadow_edit);
                     SeparatorText("Ray tracing");
                     auto ray_edit = ui::Edit{r, viewport}.Sub<&ViewportDisplay::RayTracing>();
                     ui::DrawFields<RayTracingSettings, &RayTracingSettings::FastGiDistance, &RayTracingSettings::FastGiThickness, &RayTracingSettings::FastGiResolution, &RayTracingSettings::RefinementFrames>(ray_edit);
@@ -1001,8 +1004,6 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                         ray_edit.Draw<&RayTracingSettings::FastGiDistance>();
                         ray_edit.Draw<&RayTracingSettings::FastGiThickness>();
                     }
-                    const auto &status = r.get<const Viewport>(viewport).RayTracingStatus;
-                    if (!status.empty()) TextWrapped("%s Raster rendering is active.", status.c_str());
                 }
                 if (current_mode == ViewportShadingMode::MaterialPreview) {
                     SeparatorText("Material Preview lighting");

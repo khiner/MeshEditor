@@ -103,7 +103,6 @@ kernel void SurfacePatternHitDriver(
     SCENE_ARGS,
     instance_acceleration_structure acceleration [[buffer(5)]],
     device const RayTracingInstance *instances [[buffer(6)]],
-    device const uint *triangles [[buffer(7)]],
     device const RayLightingSample *queue [[buffer(11)]],
     device const uint *hits [[buffer(BufferIndex_PatternHits)]],
     OpPrograms programs [[buffer(BufferIndex_PatternPrograms)]]
@@ -112,7 +111,7 @@ kernel void SurfacePatternHitDriver(
     const uint2 entry = PatternHitEntry(hits, listed);
     const RayLightingSample sample = queue[entry.x];
     const Scene scene{bindless, view, theme, workspace};
-    const RayGeometry geometry{acceleration, instances, triangles};
+    const RayGeometry geometry{acceleration, instances};
     const uint4 hit = PatternHitIdentity(sample, entry.y);
     const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[ResolveRayTriangle(scene, geometry, hit.x, hit.y).Material(scene)];
     OpPoint p, neighbors[2];

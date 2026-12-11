@@ -11,8 +11,9 @@ void CreateBuiltinPipelines(mtl::LibraryCache &cache) {
     for (uint32_t i = 0; i < uint32_t(MeshPass::Count); ++i)
         (void)mesh[MeshPass(i)];
     Pipelines render{cache};
-    // The variants that shade a scene without features, under the studio environment and under scene lights.
-    for (const auto mask : {PbrFeatureMask{}, FeatureBit(PbrFeature::SceneLights)}) (void)render.Main.Compiler.Variant(mask, nullptr);
+    // The variants that shade a scene without features under the studio environment, and under scene lights without and with the shadows of opaque single-sided meshes.
+    const auto scene_lights = FeatureBit(PbrFeature::SceneLights);
+    for (const auto mask : {PbrFeatureMask{}, scene_lights, scene_lights | PbrFeature::Shadows | PbrFeature::OpaqueShadows | PbrFeature::CullShadowBackfaces}) (void)render.Main.Compiler.Variant(mask, nullptr);
     (void)mtl::ImGuiPipeline(cache, mtl::Format::Color);
 }
 } // namespace

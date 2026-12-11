@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/ElementWork.h"
+#include "gpu/PbrFeature.h"
 #include "render/RenderSchema.h"
 
 struct PosedNamespaces {
@@ -93,7 +94,7 @@ struct GpuSceneState {
     std::vector<std::array<uint32_t, 2>> RequiredMaterialAttributes;
     DisplayUnion Displays{};
     // The PbrFeature bits Textures, UvSets and TextureChannels, as the document's materials read their textures.
-    uint32_t TextureFeatures{};
+    PbrFeatureMask TextureFeatures{};
     bool EditPositionsPending{};
     bool EditSelectionDirty{};
     bool OverlayJobsDirty{true};

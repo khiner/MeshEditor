@@ -1,15 +1,19 @@
 #pragma once
 #include "Varyings.metal"
+#include "gpu/BindlessBindings.h"
+#include "gpu/SceneViewUBO.h"
 
 // The nearest four surfaces stay in raster-depth order, where a greater depth is nearer.
 // Deeper layers keep their coverage and mean radiance in a weighted tail.
 constant uint TransparencyLayers = 4u;
 struct TransparencyValues {
-    half4 Colors [[raster_order_group(0)]] [TransparencyLayers];
-    float Depths [[raster_order_group(0)]] [TransparencyLayers];
+    half4 Colors [[raster_order_group(0)]][TransparencyLayers];
+    float Depths [[raster_order_group(0)]][TransparencyLayers];
     half4 Tail [[raster_order_group(0)]];
 };
-struct TransparencyStore { TransparencyValues Values [[imageblock_data]]; };
+struct TransparencyStore {
+    TransparencyValues Values [[imageblock_data]];
+};
 
 fragment TransparencyStore TransparencyInitFragment() {
     TransparencyStore out{};
@@ -17,9 +21,26 @@ fragment TransparencyStore TransparencyInitFragment() {
     return out;
 }
 
+// Composites the layers over `under`, and sets `transmittance` to the part of `under` they leave uncovered.
+inline float4 CompositeTransparency(TransparencyValues values, float4 under, thread float &transmittance) {
+    transmittance = exp(-float(values.Tail.a));
+    const float tail_alpha = 1.0f - transmittance;
+    float4 color = under;
+    if (values.Tail.a > 0.0f) color = float4(float3(values.Tail.rgb) * tail_alpha, tail_alpha) + transmittance * color;
+    for (uint i = TransparencyLayers; i > 0u; --i) {
+        const float4 layer = float4(values.Colors[i - 1u]);
+        if (layer.a > 0.0f) {
+            color = layer + (1.0f - layer.a) * color;
+            transmittance *= 1.0f - layer.a;
+        }
+    }
+    return color;
+}
+
 inline bool TransparencyBefore(float depth, half4 color, float other_depth, half4 other_color) {
     if (depth != other_depth) return depth > other_depth;
-    for (uint i = 0; i < 4u; ++i) if (color[i] != other_color[i]) return color[i] < other_color[i];
+    for (uint i = 0; i < 4u; ++i)
+        if (color[i] != other_color[i]) return color[i] < other_color[i];
     return false;
 }
 
@@ -54,15 +75,28 @@ fragment half4 TransparencyResolveFragment(
     TransparencyValues values [[imageblock_data]],
     half4 background [[color(0), raster_order_group(0)]]
 ) {
-    float4 color = float4(background);
-    const float transmittance = exp(-float(values.Tail.a));
-    const float tail_alpha = 1.0f - transmittance;
-    if (values.Tail.a > 0.0f) {
-        color = float4(float3(values.Tail.rgb) * tail_alpha, tail_alpha) + transmittance * color;
+    float transmittance;
+    return half4(CompositeTransparency(values, float4(background), transmittance));
+}
+
+// Resolves the transparent layers over the background, with their light the mean of the refinement frames' light, which `mean` holds.
+// The layers' coverage is the same in every frame, so the mean of their composite over black is the composite of their mean light.
+fragment half4 TransparencyResolveMeanFragment(
+    TransparencyValues values [[imageblock_data]],
+    half4 background [[color(0), raster_order_group(0)]],
+    float4 position [[position]],
+    texture2d<float, access::read_write> mean [[texture(0)]],
+    constant SceneViewUBO &view [[buffer(BufferIndex_SceneView)]]
+) {
+    float transmittance;
+    const float4 layers = CompositeTransparency(values, float4(0.0f), transmittance);
+    const uint2 pixel = uint2(position.xy);
+    const float weight = view.ShadowSampleWeight;
+    float3 light = layers.rgb;
+    if (weight < 1.0f) {
+        const float3 previous = mean.read(pixel).rgb;
+        light = previous + (light - previous) * weight;
     }
-    for (uint i = TransparencyLayers; i > 0u; --i) {
-        const float4 layer = float4(values.Colors[i - 1u]);
-        if (layer.a > 0.0f) color = layer + (1.0f - layer.a) * color;
-    }
-    return half4(color);
+    if (weight > 0.0f) mean.write(float4(light, 0.0f), pixel);
+    return half4(float4(light, layers.a) + transmittance * float4(background));
 }

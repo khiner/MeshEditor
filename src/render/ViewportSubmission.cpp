@@ -56,6 +56,15 @@ void CompleteViewportImages(state::Registry &r) {
     }
 }
 
+void ConvergeViewportImages(state::Registry &r) {
+    CompleteViewportImages(r);
+    while (ViewportsRefining(r)) {
+        SubmitViewports(r);
+        WaitForRender(r);
+        CompleteViewportImages(r);
+    }
+}
+
 void WaitForRender(state::Registry &r) {
     const mtl::AutoreleaseScope native_scope;
     if (const auto *preview = r.Resources.find<MaterialPreviewScene>(); preview && preview->R) WaitForRender(*preview->R);

@@ -53,8 +53,8 @@ void DisplayViewport(state::Registry &r, state::Entity viewport, bool active) {
     constexpr float Margin{8};
     ImVec2 lower_left{p.x + Margin, p.y + float(extent.y) - Margin};
     // A compile that has ended by the frame after it began shows nothing.
-    if (const char *status = live.Compiling && GetPipelines(r).Main.Compiler.Compiling() ? "Compiling shaders" : live.RayTracingStatus.c_str(); *status) {
-        dl.AddText(lower_left - ImVec2{0, ImGui::GetTextLineHeight()}, IM_COL32(255, 190, 90, 255), status);
+    if (live.Compiling && GetPipelines(r).Main.Compiler.Compiling()) {
+        dl.AddText(lower_left - ImVec2{0, ImGui::GetTextLineHeight()}, IM_COL32(255, 190, 90, 255), "Compiling shaders");
         lower_left.y -= ImGui::GetTextLineHeightWithSpacing();
     }
     if (active && ui::DrawReportLine(r, lower_left, {std::max(float(extent.x) - 2 * Margin, 0.f), std::max(lower_left.y - p.y - Margin, 0.f)})) frame.OverlayControlsHovered = true;

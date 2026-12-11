@@ -50,7 +50,6 @@ enum class RayHitMode : uint {
 struct RayGeometry {
     instance_acceleration_structure Acceleration;
     device const RayTracingInstance *Instances;
-    device const uint *Triangles;
     RayIntersections Intersections;
     // The instance mask bits a ray meets in its low word, which a light's shadow rays clear for the link cells its shadow link excludes.
     ulong Mask = ~0u;
@@ -58,7 +57,6 @@ struct RayGeometry {
 struct RayScene {
     instance_acceleration_structure Acceleration;
     device const RayTracingInstance *Instances;
-    device const uint *Triangles;
     RayIntersections Intersections;
     device const float *Environment;
     texture2d_array<float> Lut;
@@ -66,13 +64,13 @@ struct RayScene {
     texture2d<uint, access::read> HistoryMaterial;
     device const RayMotionTransform *Motion;
     // Nonzero when the history holds earlier frames, and when its surfaces move by the motion records.
-    uint HistoryValid = 0u, ApplyMotion = 0u;
+    ulong HistoryValid = 0u, ApplyMotion = 0u;
     float4x4 PreviousViewProj;
     float4x4 PreviousClipToWorld;
     texture2d<float, access::read> OpaqueRadiance, OpaqueGeometry, OpaqueNormal;
     texture2d<uint, access::read> OpaqueIdentity;
     float4x4 ClipToWorld;
-    RayGeometry Geometry(uint mask = ~0u) const { return {Acceleration, Instances, Triangles, Intersections, mask}; }
+    RayGeometry Geometry(uint mask = ~0u) const { return {Acceleration, Instances, Intersections, mask}; }
 };
 // What `RayHitAccepted` tests the triangles a ray crosses against.
 struct RayHitFilter {
@@ -84,8 +82,9 @@ struct RayHitFilter {
     RayGeometry Geometry;
     // What the ray meets.
     RayHitMode Mode;
-    // The product of the uncovered parts of the blended layers a gathering ray passed.
-    float Transmittance;
+    // The sum of -log2 of the uncovered parts of the blended layers a gathering ray passed, in RayDepthUnit steps.
+    // An integer sum is the same in any traversal order.
+    uint Depth;
     // The instance and primitive of a triangle the ray passes through, or invalid for none.
     uint2 Passed;
 };
@@ -101,7 +100,7 @@ inline RayTriangle ResolveRayTriangle(const thread Scene &scene, const thread Ra
     const RayTracingInstance mapping = rt.Instances[instance_id];
     const InstanceRecord instance = scene.InstanceRecords(scene.View.InstanceRecordSlot)[mapping.InstanceSlot];
     const MeshRecord mesh = scene.MeshRecords(scene.View.MeshRecordSlot)[instance.Mesh];
-    return {ComposeDraw(mesh, instance, mapping.InstanceSlot, uint(MeshPrimitiveTopology::Triangle)), rt.Triangles[mapping.TriangleOffset + primitive_id], instance.ObjectId};
+    return {ComposeDraw(mesh, instance, mapping.InstanceSlot, uint(MeshPrimitiveTopology::Triangle)), mapping.Triangles[primitive_id], instance.ObjectId};
 }
 // The word of the pattern records that holds the material's computed alpha a ray reads as data, and zero for none.
 inline uint RayTiledAlphaWord(const thread Scene &scene, uint material) { return EnableTiledAlpha ? TiledAlphaWord(scene, material) : 0u; }
@@ -199,7 +198,7 @@ inline float3 RayOrigin(float3 p, float3 n, float3 direction) {
 inline bool RayOpaqueFeedback(const thread Scene &scene, const thread RayScene &rt, float3 position, float3 direction, uint instance, uint primitive, uint material, thread float3 &light, thread float3 &normal) {
     const RayTracingInstance mapping = rt.Instances[instance];
     const float3 outgoing = scene.View.ScreenPixelScale < 0.0f ? transpose(scene.View.ViewRotation.Unpack()) * float3(0, 0, 1) : float3(scene.View.CameraPosition) - position;
-    return RayOpaqueFeedback(rt.OpaqueRadiance, rt.OpaqueGeometry, rt.OpaqueNormal, rt.OpaqueIdentity, scene.View.ViewProj.Unpack(), rt.ClipToWorld, outgoing, position, direction, mapping.InstanceSlot, rt.Triangles[mapping.TriangleOffset + primitive], material, light, normal);
+    return RayOpaqueFeedback(rt.OpaqueRadiance, rt.OpaqueGeometry, rt.OpaqueNormal, rt.OpaqueIdentity, scene.View.ViewProj.Unpack(), rt.ClipToWorld, outgoing, position, direction, mapping.InstanceSlot, mapping.Triangles[primitive], material, light, normal);
 }
 // A traced surface, and the instance, primitive and barycentric coordinates DecodeRaySurface decodes it from, which a cached surface has none of.
 struct RayHit {
@@ -211,8 +210,12 @@ __attribute__((noinline)) float RayOcclusionAlpha(const thread Scene &scene, con
     return RaySurfaceAlpha(scene, surface, material);
 }
 inline RayHitFilter MakeRayHitFilter(const thread Scene &scene, const thread RayGeometry &rt, RayHitMode mode = RayHitMode::Nearest) {
-    return {&scene.B, &scene.View, &scene.Theme, &scene.Workspace, rt, mode, 1.0f, uint2(InvalidOffset)};
+    return {&scene.B, &scene.View, &scene.Theme, &scene.Workspace, rt, mode, 0u, uint2(InvalidOffset)};
 }
+constant float RayDepthUnit = 1.0f / 65536.0f;
+// A gathered depth at or past this leaves no light, 2^-24 of it.
+constant uint RayOpaqueDepth = 24u << 16u;
+inline float RayGatheredTransmittance(const thread RayHitFilter &filter) { return filter.Depth >= RayOpaqueDepth ? 0.0f : exp2(-float(filter.Depth) * RayDepthUnit); }
 // The alpha of a layer a ray crosses, from the material's pattern data, its factor alone, or else the decoded surface.
 inline float RayLayerAlpha(const thread Scene &scene, const thread RayGeometry &rt, const thread RayTriangle &triangle, uint instance, uint primitive, float2 barycentric, uint material_index, device const PBRMaterial &material) {
     const uint tiled = RayTiledAlphaWord(scene, material_index);
@@ -221,16 +224,17 @@ inline float RayLayerAlpha(const thread Scene &scene, const thread RayGeometry &
     return RayOcclusionAlpha(scene, rt, instance, primitive, barycentric, material);
 }
 // Whether a layer a gathering ray crosses ends the ray, which an opaque layer, a masked layer at its cutoff and a blended layer that leaves nothing uncovered do.
-// A blended layer multiplies the ray's transmittance by its uncovered part.
+// A blended layer adds -log2 of its uncovered part to the ray's depth.
 // Past glass, a glass layer that transmits light is left to the walk through glass, which accepts those layers alone.
-inline bool RayGatherLayer(const thread Scene &scene, const thread RayGeometry &rt, const thread RayTriangle &triangle, uint instance, uint primitive, float2 barycentric, uint material_index, device const PBRMaterial &material, bool transmissive, RayHitMode mode, thread float &transmittance) {
+inline bool RayGatherLayer(const thread Scene &scene, const thread RayGeometry &rt, const thread RayTriangle &triangle, uint instance, uint primitive, float2 barycentric, uint material_index, device const PBRMaterial &material, bool transmissive, RayHitMode mode, thread uint &depth) {
     const bool glass = transmissive && mode != RayHitMode::Gather;
     if (glass != (mode == RayHitMode::Glass)) return false;
     if (material.AlphaMode == MaterialAlphaMode::Opaque) return true;
     const float alpha = RayLayerAlpha(scene, rt, triangle, instance, primitive, barycentric, material_index, material);
     if (material.AlphaMode == MaterialAlphaMode::Mask || glass) return material.AlphaMode != MaterialAlphaMode::Mask || alpha >= material.AlphaCutoff;
-    transmittance *= 1.0f - saturate(alpha);
-    return transmittance <= 0.0f;
+    const float uncovered = 1.0f - saturate(alpha);
+    depth = uncovered <= 0.0f ? RayOpaqueDepth : min(depth + uint(rint(-log2(uncovered) / RayDepthUnit)), RayOpaqueDepth);
+    return depth >= RayOpaqueDepth;
 }
 // Whether a triangle a ray crosses is a surface the ray meets.
 // Metal calls it for every triangle the ray crosses, so a triangle it rejects hides no other triangle at the same distance.
@@ -247,20 +251,22 @@ bool RayHitAccepted(uint instance [[instance_id]], uint primitive [[primitive_id
     if (filter.Mode == RayHitMode::SkipTransmission && transmissive) return false;
     if (!front && !material.DoubleSided && !(transmissive && material.Volume.ThicknessFactor > 0.0f)) return false;
     if (filter.Mode >= RayHitMode::Gather) {
-        float transmittance = filter.Transmittance;
-        const bool accepted = RayGatherLayer(scene, geometry, triangle, instance, primitive, barycentric, material_index, material, transmissive, filter.Mode, transmittance);
-        filter.Transmittance = transmittance;
+        uint depth = filter.Depth;
+        const bool accepted = RayGatherLayer(scene, geometry, triangle, instance, primitive, barycentric, material_index, material, transmissive, filter.Mode, depth);
+        filter.Depth = depth;
         return accepted;
     }
     return material.AlphaMode != MaterialAlphaMode::Mask || RayLayerAlpha(scene, geometry, triangle, instance, primitive, barycentric, material_index, material) >= material.AlphaCutoff;
 }
 // The nearest triangle along a ray that `RayHitAccepted` accepts, or the first one found when `any`.
 // A triangle's front is the side the meshes wind it from.
+// The hardware accepts the triangles of opaque instances and culls back faces where `RayHitAccepted` would reject them, except that the walk through glass offers it every triangle.
 inline auto RayAcceptedHit(ray r, thread RayHitFilter &filter, bool any = false) {
     intersector<triangle_data, instancing> query;
     query.assume_geometry_type(geometry_type::triangle);
-    query.force_opacity(forced_opacity::non_opaque);
+    query.force_opacity(filter.Mode == RayHitMode::Glass ? forced_opacity::non_opaque : forced_opacity::none);
     query.set_triangle_front_facing_winding(winding::clockwise);
+    query.set_triangle_cull_mode(triangle_cull_mode::back);
     query.accept_any_intersection(any);
     return query.intersect(r, filter.Geometry.Acceleration, uint(filter.Geometry.Mask), filter.Geometry.Intersections, filter);
 }
@@ -296,9 +302,25 @@ inline bool RayOpaqueOccluded(instance_acceleration_structure acceleration, floa
     query.set_triangle_cull_mode(cull_backfaces ? triangle_cull_mode::back : triangle_cull_mode::none);
     return query.intersect(ray{origin, direction, 0.0f, maximum}, acceleration, mask).type != intersection_type::none;
 }
+// Whether a triangle of an opaque instance lies on the ray, which the hardware finds without calling `RayHitAccepted`.
+// Such a triangle ends every ray that `RayHitAccepted` filters, so a ray it ends needs no traversal that reads materials.
+// Edit mode has no opaque instances.
+// A query without the intersection functions treats non-opaque instances as opaque, so this one binds them, and culling them leaves none to call.
+inline bool RayOpaqueInstanceHit(const thread Scene &scene, const thread RayGeometry &rt, float3 origin, float3 direction, float maximum) {
+    if (scene.View.InteractionMode == InteractionMode::Edit) return false;
+    intersector<triangle_data, instancing> query;
+    query.assume_geometry_type(geometry_type::triangle);
+    query.set_opacity_cull_mode(opacity_cull_mode::non_opaque);
+    query.accept_any_intersection(true);
+    query.set_triangle_front_facing_winding(winding::clockwise);
+    query.set_triangle_cull_mode(triangle_cull_mode::back);
+    RayHitFilter filter = MakeRayHitFilter(scene, rt, RayHitMode::Gather);
+    return query.intersect(ray{origin, direction, 0.0f, maximum}, rt.Acceleration, uint(rt.Mask), rt.Intersections, filter).type != intersection_type::none;
+}
 inline bool RayOccluded(const thread Scene &scene, const thread RayGeometry &rt, float3 origin, float3 direction, float maximum, bool opaque, bool cull_backfaces) {
     if (opaque) return RayOpaqueOccluded(rt.Acceleration, origin, direction, maximum, cull_backfaces, uint(rt.Mask));
     if (maximum <= 0.0f) return false;
+    if (RayOpaqueInstanceHit(scene, rt, origin, direction, maximum)) return true;
     RayHitFilter filter = MakeRayHitFilter(scene, rt);
     return RayAcceptedHit(ray{origin, direction, 0.0f, maximum}, filter, true).type != intersection_type::none;
 }
@@ -357,14 +379,15 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
     const bool walk_glass = Glass && transmit_glass;
     RayHitFilter filter = MakeRayHitFilter(scene, rt, walk_glass ? RayHitMode::GatherPastGlass : RayHitMode::Gather);
     if (EnableAlphaBlend || !walk_glass) {
+        if (RayOpaqueInstanceHit(scene, rt, origin, direction, maximum)) return float3(0);
         if (RayAcceptedHit(ray{origin, direction, 0.0f, maximum}, filter, true).type != intersection_type::none) return float3(0);
         if (!walk_glass) {
-            if constexpr (Glass) return filter.Transmittance * RayMediumAttenuation(scene, media, maximum);
-            else return float3(filter.Transmittance);
+            if constexpr (Glass) return RayGatheredTransmittance(filter) * RayMediumAttenuation(scene, media, maximum);
+            else return float3(RayGatheredTransmittance(filter));
         }
         filter.Mode = RayHitMode::Glass;
     } else filter.Mode = RayHitMode::Nearest;
-    float3 weight(filter.Transmittance);
+    float3 weight(RayGatheredTransmittance(filter));
     float previous = 0.0f;
     ray r{origin, direction, 0.0f, maximum};
     float taken = 0.0f;

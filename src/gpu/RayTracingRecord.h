@@ -1,8 +1,14 @@
 #pragma once
 #include "gpu/Types.h"
+// The record of an instance in a ray tracing scene.
 struct RayTracingInstance {
+    // The handles of its mesh's triangles, by primitive index.
+#ifdef __METAL_VERSION__
+    device const uint *Triangles;
+#else
+    uint64_t Triangles DEFAULT();
+#endif
     uint32_t InstanceSlot DEFAULT();
-    uint32_t TriangleOffset DEFAULT();
     uint32_t VolumeMaterial DEFAULT(InvalidOffset);
 };
 

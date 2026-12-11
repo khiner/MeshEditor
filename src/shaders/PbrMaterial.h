@@ -9,6 +9,8 @@ constant bool TiledLights [[function_constant(uint(PbrFeature::TiledLights))]];
 constant bool EnableSceneLights [[function_constant(uint(PbrFeature::SceneLights))]];
 constant bool EnableAreaLights [[function_constant(uint(PbrFeature::AreaLights))]];
 constant bool EnableLightLinks [[function_constant(uint(PbrFeature::LightLinks))]];
+constant bool EnableShadows [[function_constant(uint(PbrFeature::Shadows))]];
+constant bool FilterShadows [[function_constant(uint(PbrFeature::FilteredShadows))]];
 constant bool MultipleShadowSamples [[function_constant(uint(PbrFeature::MultipleShadowSamples))]];
 constant bool OpaqueShadows [[function_constant(uint(PbrFeature::OpaqueShadows))]];
 constant bool CullShadowBackfaces [[function_constant(uint(PbrFeature::CullShadowBackfaces))]];
@@ -86,7 +88,7 @@ struct PbrContext {
     float2 UvDx[4];
     float2 UvDy[4];
     bool ExplicitGradients;
-    bool Secondary, RayTracing, Opaque;
+    bool Secondary, Opaque;
     float3 Outgoing, PositionDx, PositionDy, GeometricNormal;
     float Footprint;
     uint SampleOffset;

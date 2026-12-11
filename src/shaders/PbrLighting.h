@@ -198,10 +198,17 @@ __attribute__((noinline)) float3 SizedShadowVisibility(
     });
 }
 
-// Scales the light by its visibility along shadow rays.
+// Scales `radiance` by the light's visibility along shadow rays, which only a frame with shadows traces.
+// Sets `sampled` for a sized or area light, whose visibility is an estimate from sampled rays, and leaves `radiance` unscaled for such a light when `trace` is false.
+// Scaling the caller's radiance in place keeps ray-traced frames repeatable, where a separate visibility output made glass pixels vary between identical frames.
 // Returns false for a light that cannot reach the closure.
 // The primary pass of a camera pixel shares `primary_noise` across lights when each light takes one shadow ray.
-__attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, LightRecord record, thread PbrLight &light, thread uint &rng, bool primary, float2 primary_noise) {
+__attribute__((always_inline)) inline bool LightVisibility(
+    const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, LightRecord record, const thread PbrLight &light,
+    thread uint &rng, bool primary, float2 primary_noise, bool trace, thread float3 &radiance, thread bool &sampled
+) {
+    sampled = false;
+    if (!EnableShadows) return true;
     constant SceneViewUBO &view = scene.View;
     const thread MeshVaryings &in = ctx.In;
     // Reject zero-contribution punctual lights before tracing their visibility.
@@ -216,6 +223,8 @@ __attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene
         radius *= max3(scale.x, scale.y, scale.z);
     }
     const bool sized = !light.Area && radius > 0.0f;
+    sampled = light.Area || sized;
+    if (sampled && !trace) return true;
     float2 noise{};
     if (light.Area || sized) {
         // EEVEE combines a per-pixel blue-noise tile with a temporal sequence.
@@ -227,13 +236,13 @@ __attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene
     if (sized) {
         RayMediumState media{};
         if (EnableTransmission && ctx.Media) media = *ctx.Media;
-        light.Radiance *= SizedShadowVisibility(scene, rt, light.ToLight, light.L, in.WorldPosition, ctx.GeometricNormal, radius, distant, noise, shadow_mask, media);
+        radiance *= SizedShadowVisibility(scene, rt, light.ToLight, light.L, in.WorldPosition, ctx.GeometricNormal, radius, distant, noise, shadow_mask, media);
         return true;
     }
     if (MultipleShadowSamples && light.Area) {
         RayMediumState media{};
         if (ctx.Media) media = *ctx.Media;
-        light.Radiance *= AreaShadowVisibility(scene, rt, in.WorldPosition, ctx.GeometricNormal, light.Emitter, noise, media, shadow_mask);
+        radiance *= AreaShadowVisibility(scene, rt, in.WorldPosition, ctx.GeometricNormal, light.Emitter, noise, media, shadow_mask);
     } else {
         float3 shadow_vector = light.ToLight;
         if (light.Area) {
@@ -247,21 +256,28 @@ __attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene
         if (EnableTransmission || EnableAlphaBlend) {
             RayMediumState media{};
             if (ctx.Media) media = *ctx.Media;
-            light.Radiance *= EnableTransmission ? RayTransmittance(scene, shadow_geometry, origin, shadow_direction, maximum, view.RayTransmissionShadows, media) : RayTransmittance<false>(scene, shadow_geometry, origin, shadow_direction, maximum, false);
+            radiance *= EnableTransmission ? RayTransmittance(scene, shadow_geometry, origin, shadow_direction, maximum, view.RayTransmissionShadows, media) : RayTransmittance<false>(scene, shadow_geometry, origin, shadow_direction, maximum, false);
         }
 #ifdef FILTER_AREA_SHADOWS
         else {
             const bool lit = !RayOccluded(scene, shadow_geometry, origin, shadow_direction, maximum, OpaqueShadows, CullShadowBackfaces);
             if (primary && light.Area)
-                light.Radiance *= ctx.ShadowNeighbors.visibility(lit);
-            else if (!lit) light.Radiance = float3(0);
+                radiance *= ctx.ShadowNeighbors.visibility(lit);
+            else if (!lit) radiance = float3(0);
         }
 #else
         else if (RayOccluded(scene, shadow_geometry, origin, shadow_direction, maximum, OpaqueShadows, CullShadowBackfaces))
-            light.Radiance = float3(0);
+            radiance = float3(0);
 #endif
     }
     return true;
+}
+
+// Scales the light by its visibility along shadow rays.
+// Returns false for a light that cannot reach the closure.
+__attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, LightRecord record, thread PbrLight &light, thread uint &rng, bool primary, float2 primary_noise) {
+    bool sampled;
+    return LightVisibility(scene, ctx, rt, cl, record, light, rng, primary, primary_noise, true, light.Radiance, sampled);
 }
 
 __attribute__((always_inline)) inline uint SceneLightCount(constant SceneViewUBO &view) { return EnableSceneLights && view.UseSceneLightsRender != 0u ? view.LightCount : 0u; }
@@ -288,6 +304,21 @@ __attribute__((always_inline)) inline void ForEachLight(const thread Scene &scen
         PbrLight light{L, point_to_light, light_intensity, area, emitter};
         shade(record, light);
     }
+}
+
+// The color a selected face's overlay mixes over the surface, and how much of it, or none for an unselected face.
+inline float4 FaceOverlay(const thread Scene &scene, constant SceneViewUBO &view, uint flags) {
+    if ((flags & 3u) == 0u) return float4(0);
+    constant ViewportThemeColors &colors = scene.Theme.Colors;
+    const bool is_edit_face = view.InteractionMode == InteractionMode::Edit && view.EditElement == Element::Face;
+    const float4 selected = is_edit_face ? float4(colors.FaceSelected) : float4(colors.FaceSelectedIncidental);
+    return float4((flags & 2u) != 0u ? mix(selected.rgb, float4(colors.ElementActive).rgb, 0.5f) : selected.rgb, selected.a);
+}
+
+// The factor by which `PbrSurfaceColor` scales the light of a surface without a debug channel.
+inline float PbrSurfaceScale(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx) {
+    const float exposure = !TransmissionPrepass && !ctx.Secondary ? view.Exposure : 1.0f;
+    return exposure * (1.0f - FaceOverlay(scene, view, ctx.In.FaceOverlayFlags).a);
 }
 
 // The final color of a lit surface: emission, alpha masking, debug channels, exposure and face overlays.
@@ -352,14 +383,7 @@ __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene 
 
     if (!TransmissionPrepass && !ctx.Secondary) color *= view.Exposure;
 
-    const uint overlay_flags = in.FaceOverlayFlags & 3u;
-    if (overlay_flags != 0u) {
-        constant ViewportThemeColors &colors = scene.Theme.Colors;
-        const bool is_edit_face = view.InteractionMode == InteractionMode::Edit && view.EditElement == Element::Face;
-        const float4 selected = is_edit_face ? float4(colors.FaceSelected) : float4(colors.FaceSelectedIncidental);
-        const float3 overlay = (overlay_flags & 2u) != 0u ? mix(selected.rgb, float4(colors.ElementActive).rgb, 0.5f) : selected.rgb;
-        color = mix(color, overlay, selected.a);
-    }
+    if (const float4 overlay = FaceOverlay(scene, view, in.FaceOverlayFlags); overlay.a > 0.0f) color = mix(color, overlay.rgb, overlay.a);
 
     return float4(color, base_color.a);
 }

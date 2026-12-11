@@ -67,8 +67,13 @@ void RenderTargets::SetExtent(const mtl::Context &ctx, mtl::Extent2D extent, mtl
     Transmission.reset();
     MotionBlur.reset();
     RayTracing.reset();
+    Shadows.reset();
     Patterns.reset();
 }
+
+RenderTargets::ShadowResourcesT::ShadowResourcesT(const mtl::Context &ctx, mtl::Extent2D extent)
+    : Shadowed{mtl::CreateTexture2D(ctx, Format::HdrColor, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)},
+      Unshadowed{mtl::CreateTexture2D(ctx, Format::HdrColor, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)} {}
 
 RenderTargets::PatternResourcesT::PatternResourcesT(const mtl::Context &ctx, mtl::Extent2D extent, uint32_t ray_samples)
     : Work{ctx, (uint64_t(extent.Width) * extent.Height + SurfacePatternPixels) * sizeof(uint32_t)}, RaySamples{ray_samples} {
@@ -124,6 +129,7 @@ RenderTargets::FragmentFit RenderTargets::FitFragmentLists() {
     capacity = uint32_t(std::min(std::bit_ceil(uint64_t(listed)), uint64_t(Patterns->FragmentLimit)));
     // A frame that dropped fragments leaves their surfaces' inputs out of its samples, so accumulation starts again.
     if (RayTracing) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
+    if (Shadows) Shadows->Frames = 0u;
     Patterns->Overflowed = true;
     return FragmentFit::Overflowed;
 }
@@ -160,6 +166,12 @@ bool RenderTargets::EnsureMotionBlurResources(const mtl::Context &ctx, bool fast
     if (!Screen || (MotionBlur && bool(MotionBlur->VelocityImage) == fast)) return false;
     MotionBlur = std::make_unique<MotionBlurResourcesT>(ctx, Screen->SceneColorImage.Extent, fast);
     return true;
+}
+
+RenderTargets::ShadowResourcesT &RenderTargets::EnsureShadowResources(const mtl::Context &ctx) {
+    // SetExtent releases Shadows when the color extent changes.
+    if (!Shadows) Shadows = std::make_unique<ShadowResourcesT>(ctx, Screen->SceneColorImage.Extent);
+    return *Shadows;
 }
 
 RenderTargets::RayTracingResourcesT &RenderTargets::EnsureRayTracingResources(const mtl::Context &ctx, uint32_t step, uint32_t lobes, bool fast_gi, bool glass, bool coat, bool diffuse_transmission, bool sheen) {

@@ -102,7 +102,7 @@ void Load(Fixture &f, FixtureScene scene, const char *path, mtl::Extent2D extent
         f.Do(action::object::SetLightType{LightType::Rectangle, light});
         f.Do(action::UpdateOf<&SceneLight::Size>(light, vec2{2.5f, 1.5f}));
         f.Do(action::UpdateOf<&SceneLight::Intensity>(light, 500.f));
-        f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::ShadowSamples>(viewport, 4u));
+        f.Do(action::UpdateOf<&ViewportDisplay::Shadows, &ShadowSettings::Samples>(viewport, 4u));
         if (scene == FixtureScene::MixedGlass) {
             const auto glass = NamedMaterial(f, "Clear glass");
             f.Do(action::object::UpdateMaterial<float>{glass, offsetof(PBRMaterial, Transmission) + offsetof(Transmission, Factor), 0.f});
@@ -163,7 +163,7 @@ void SaveImage(const fs::path &path, const ViewportImageRgba8 &image) {
 
 ViewportImageRgba8 CaptureImage(Fixture &f, unsigned frames) {
     Draw(f, frames);
-    CompleteViewportImages(f.R);
+    ConvergeViewportImages(f.R);
     auto image = ReadbackViewportImage(f.R, FirstViewport(f.R));
     if (!image) throw std::runtime_error(image.error());
     return std::move(*image);
@@ -252,7 +252,7 @@ void TestRayTracing() {
                 f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, true));
                 f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Denoise>(viewport, false));
                 f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Diffuse>(viewport, DiffuseLighting::Environment));
-                f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::ShadowSamples>(viewport, 16u));
+                f.Do(action::UpdateOf<&ViewportDisplay::Shadows, &ShadowSettings::Samples>(viewport, 16u));
                 const auto soft = CaptureImage(f, 1).Pixels;
                 for (const auto e : SortedEntities(f.R.view<const SceneLight>())) {
                     const auto light = f.R.get<const SceneLight>(e);
@@ -282,6 +282,52 @@ void TestRayTracing() {
             }
             boost::ut::expect(f.P->Close());
         }
+    };
+    // Two viewports trace the bottom-level structures one cache holds, and after an edit moves a cube's vertices each shows the shadows the other shows.
+    boost::ut::test("ray tracing shared geometry") = [] {
+        GraphFixture f;
+        const TestDir dir{"ray-shared"};
+        f.Begin(dir);
+        Load(f, FixtureScene::Features, "tests/fixtures/usd/ray_features.usda", Preview);
+        const auto first = FirstViewport(f.R);
+        f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(first, false));
+        f.Do(action::view::AddViewport{});
+        const auto viewports = SortedEntities(f.R.view<const Viewport>());
+        const auto second = *std::ranges::find_if(viewports, [&](state::Entity e) { return e != first; });
+        f.R.replace<ViewportPanel>(second, ViewportPanel{.Extent = {Preview.Width, Preview.Height}});
+        for (const auto [entity, name] : f.R.view<const Name>().each())
+            if (name.Value == "Camera" && HasLens(f.R, entity)) f.Do(action::view::SetLookThroughCamera{second, entity});
+        f.Do(action::view::SetViewportShading{second, ViewportShadingMode::Rendered});
+        f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(second, false));
+        f.Do(action::UpdateOf<&RenderedLighting::Value, &PBRViewportLighting::WorldOpacity>(second, f.R.get<const RenderedLighting>(first).Value.WorldOpacity));
+        const auto images = [&] {
+            f.P->Settle();
+            for (const auto viewport : {first, second}) f.R.edit<Viewport>(viewport).RenderRequested = true;
+            SubmitViewports(f.R);
+            WaitForRender(f.R);
+            ConvergeViewportImages(f.R);
+            std::array<std::vector<std::byte>, 2> pixels;
+            for (const auto [i, viewport] : std::views::enumerate(std::array{first, second})) {
+                auto image = ReadbackViewportImage(f.R, viewport);
+                if (!image) throw std::runtime_error(image.error());
+                pixels[i] = std::move(image->Pixels);
+            }
+            return pixels;
+        };
+        const auto before = images();
+        boost::ut::expect(before[0] == before[1]);
+        state::Entity cube{};
+        for (const auto [entity, name] : f.R.view<const Name>().each())
+            if (name.Value == "Plain") cube = entity;
+        f.Do(action::selection::Select{cube});
+        f.Do(action::view::SetInteractionMode{InteractionMode::Edit});
+        f.Do(action::selection::SelectAll{});
+        f.Do(action::view::TransformSelection{Transform{.P = {0, .5f, 0}}});
+        f.Do(action::view::SetInteractionMode{InteractionMode::Object});
+        const auto after = images();
+        boost::ut::expect(after[0] == after[1]);
+        boost::ut::expect(after[0] != before[0]);
+        boost::ut::expect(f.P->Close());
     };
     boost::ut::test("ray tracing fixed-input stability") = [] {
         Fixture f;

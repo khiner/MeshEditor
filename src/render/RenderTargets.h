@@ -94,7 +94,6 @@ struct RenderTargets {
         };
         std::unique_ptr<OpaqueLayerT> OpaqueLayer;
         std::unique_ptr<VisibilityLayer> FilmLayer;
-        std::unique_ptr<mtl::Buffer> LightTiles, PreparedAreaLights;
         // The second closure stores transmission on glass and diffuse on opaque surfaces.
         // Its weight is present with a second lobe or Fast GI, which read it.
         mtl::Texture Transmission, TransmissionHit, SampleBase, Feedback;
@@ -121,6 +120,22 @@ struct RenderTargets {
         bool Sampled{}, Overflowed{};
     };
     std::unique_ptr<RayTracingResourcesT> RayTracing;
+
+    // While raster shading filters shadows: the mean of the refinement frames' shadowed light of sized and area lights and the frame's unshadowed light of them, and what the mean's frames shaded.
+    struct ShadowResourcesT {
+        ShadowResourcesT(const mtl::Context &, mtl::Extent2D);
+        mtl::Texture Shadowed, Unshadowed;
+        // The mean of the transparent layers' light over the refinement frames, present while transparent surfaces draw.
+        std::optional<mtl::Texture> Transparent;
+        // The frames recorded since the last restart, of which the means hold the first `RefinementFrames`.
+        uint32_t Frames{};
+        bool Refining{true}; // Whether the next stationary frame changes the image
+        // The shading and light hashes, the ray scene's revision and geometry revision, and the camera of the means' frames.
+        std::tuple<std::pair<store::Hash128, store::Hash128>, uint64_t, uint64_t, mat4> Shaded{};
+    };
+    std::unique_ptr<ShadowResourcesT> Shadows;
+    // The scene lights of each screen tile, and the area lights prepared for shadow rays, present while the frame traces them.
+    std::unique_ptr<mtl::Buffer> LightTiles, PreparedAreaLights;
 
     // Lazily allocated while a material in view computes inputs: the pattern words, laid out as `PatternWordsHeader` describes, the list of the pixels the pattern pass covers, and for a ray-traced view the list of ray samples whose first surface computes inputs.
     struct PatternResourcesT {
@@ -165,6 +180,7 @@ struct RenderTargets {
     // The queue keeps its size until the count exceeds it or falls below a quarter of it.
     bool FitRayQueue();
     RayTracingResourcesT &EnsureRayTracingResources(const mtl::Context &, uint32_t step, uint32_t lobes, bool fast_gi, bool glass, bool coat, bool diffuse_transmission, bool sheen);
+    ShadowResourcesT &EnsureShadowResources(const mtl::Context &);
 
     // Null lazy targets fall back to scene color to keep bindings valid.
     SampledTexture Nearest(const mtl::Texture *) const;

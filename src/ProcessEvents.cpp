@@ -347,8 +347,10 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     auto &libraries = gpu.get<mtl::LibraryCache>();
     if (std::exchange(frame_state.RecompileShaders, false)) DropCompiledShaders(gpu);
     if (std::exchange(frame_state.ShaderEpoch, libraries.Epoch) != libraries.Epoch) {
-        for (const auto [_, viewport] : r.view<Viewport>().each())
+        for (const auto [_, viewport] : r.view<Viewport>().each()) {
             if (viewport.Targets.RayTracing) viewport.Targets.RayTracing->Frames = 0;
+            if (viewport.Targets.Shadows) viewport.Targets.Shadows->Frames = 0;
+        }
         graph::ResetPrograms(r);
         if (owns_shading) RebuildStudioEnvironments(r);
         request();
@@ -1233,8 +1235,10 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     }
     if (scene_state.EditSelectionDirty) {
         // Face selection is shaded before stationary film accumulation.
-        for (auto [_, viewport] : r.view<Viewport>().each())
+        for (auto [_, viewport] : r.view<Viewport>().each()) {
             if (viewport.Targets.RayTracing) viewport.Targets.RayTracing->Frames = 0;
+            if (viewport.Targets.Shadows) viewport.Targets.Shadows->Frames = 0;
+        }
         for (auto [_, work] : r.view<MeshEditWork>().each()) work.CandidateReady = false;
         scene_state.EditPositionsPending = is_edit_mode;
         scene_state.EditSelectionDirty = false;

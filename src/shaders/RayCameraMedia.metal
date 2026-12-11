@@ -7,10 +7,10 @@ kernel void RayCameraMedia(
     device const BindlessSet &bindless [[buffer(0)]], constant SceneViewUBO &view [[buffer(2)]],
     constant ViewportThemeUbo &theme [[buffer(3)]], constant WorkspaceLights &workspace [[buffer(4)]],
     instance_acceleration_structure acceleration [[buffer(5)]], device const RayTracingInstance *instances [[buffer(6)]],
-    device const uint *triangles [[buffer(7)]], device float *environment [[buffer(8)]]
+    device float *environment [[buffer(8)]]
 ) {
     const Scene scene{bindless, view, theme, workspace};
-    const RayGeometry rt{acceleration, instances, triangles};
+    const RayGeometry rt{acceleration, instances};
     RayMediumState media{};
     float distances[RayMediumCapacity];
     const float3 direction = normalize(float3(0.75487766f, 0.312349f, 0.57821f));

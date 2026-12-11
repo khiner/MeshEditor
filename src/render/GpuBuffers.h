@@ -15,6 +15,7 @@
 #include "gpu/NormalDeriveEntry.h"
 #include "gpu/OverlayJob.h"
 #include "gpu/PBRMaterial.h"
+#include "gpu/PbrFeature.h"
 #include "gpu/SceneViewUBO.h"
 #include "gpu/Transform.h"
 #include "gpu/ViewportTheme.h"
@@ -23,6 +24,8 @@
 #include "render/PoseAttributeStore.h"
 #include "render/RenderSchema.h"
 #include "render/VertexBoundsStore.h"
+
+struct RayGeometryCache;
 
 // An mtl::Gpu resource: the EEVEE lookup tables of res/eevee/utility.bin.
 struct EeveeLut {
@@ -50,7 +53,7 @@ struct SceneBuffers {
     std::vector<std::string> UnlinkedCollections; // The links past the cell capacity, which act as if unlinked
     // The PbrFeature bits of the lobes that the materials of the scene's shown instances make live, by their records and their computed inputs.
     // Patterns is among them when a drawn material computes inputs, and TransparentPatterns says whether such a material blends or transmits.
-    uint32_t MaterialFeatures{};
+    PbrFeatureMask MaterialFeatures{};
     bool TransparentPatterns{};
 };
 
@@ -220,6 +223,8 @@ struct GpuBuffers {
     mtl::Buffer ElementPickKey, ElementPickId;
     BufferArena<uint32_t> GeometryWork{Ctx};
     mtl::Buffer WireCoverageBuffer{Ctx, 0};
+    // The bottom-level ray tracing structures of the registry's meshes, with their index buffers and triangle handles, which the ray scenes of its viewports share.
+    std::shared_ptr<RayGeometryCache> RayGeometry;
 };
 
 // Resets every per-scene arena, table, and tally to the scene-load baseline, keeping the GPU allocations.

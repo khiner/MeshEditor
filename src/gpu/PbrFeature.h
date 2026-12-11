@@ -44,14 +44,18 @@ enum class PbrFeature : uint32_t {
     TiledAlpha,
     // A light's light link or shadow link excludes a link cell, which the light loop tests and the light's shadow rays mask.
     LightLinks,
+    // Scene lights cast shadows, which raster shading traces rays for.
+    Shadows,
+    // Raster shading writes the light of sized and area lights with and without shadows apart, for a filter to combine.
+    FilteredShadows,
     // These two select pipelines on the CPU.
     BoundedAreaShadows,
     RayTracing,
 };
 
 #ifndef __METAL_VERSION__
-using PbrFeatureMask = uint32_t;
-constexpr PbrFeatureMask FeatureBit(PbrFeature f) { return 1u << uint32_t(f); }
+using PbrFeatureMask = uint64_t;
+constexpr PbrFeatureMask FeatureBit(PbrFeature f) { return uint64_t(1) << uint32_t(f); }
 constexpr PbrFeatureMask operator|(PbrFeatureMask a, PbrFeature b) { return a | FeatureBit(b); }
 constexpr PbrFeatureMask &operator|=(PbrFeatureMask &a, PbrFeature b) { return a = a | b; }
 constexpr bool HasFeature(PbrFeatureMask mask, PbrFeature f) { return (mask & FeatureBit(f)) != 0; }

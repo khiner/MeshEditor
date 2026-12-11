@@ -3,8 +3,8 @@
 #pragma once
 #include "PbrLighting.h"
 #include "RayEnvironmentSampling.h"
-#include "RayReuse.h"
 #include "RayPatternHits.h"
+#include "RayReuse.h"
 #include "RayWork.h"
 #include "gpu/RayLightingPushConstants.h"
 
@@ -132,7 +132,7 @@ __attribute__((noinline)) float3 ShadeCoverageLayer(const thread Scene &scene, c
     } else if (coverage > 0.0f) {
         const bool cached = rt.HistoryValid && allow_feedback && RayCameraState(rt).Count == 0u && dot(surface.GeometricNormal, -direction) * dot(surface.GeometricNormal, float3(scene.View.CameraPosition) - surface.V.WorldPosition) > 0.0f && coverage >= 1.0f &&
             RayFeedback(rt.Feedback, rt.HistoryGeometry, rt.HistoryNormal, rt.HistoryMaterial, rt.Motion, rt.PreviousViewProj, rt.PreviousClipToWorld, rt.ApplyMotion,
-                surface.V.WorldPosition, surface.GeometricNormal, surface.InstanceSlot, surface.V.MaterialIndex, color);
+                        surface.V.WorldPosition, surface.GeometricNormal, surface.InstanceSlot, surface.V.MaterialIndex, color);
         if (cached) color /= max(scene.View.Exposure, 1e-8f);
         else color = ShadeSecondary(scene, ctx, uint(MeshPrimitiveTopology::Triangle), float2(0), rt).rgb;
     }
@@ -165,7 +165,7 @@ inline uint LayerPatternWord(const thread Scene &scene, const thread RayScene &r
     constant SceneViewUBO &view = scene.View;
     if (!EnablePatterns || view.PatternFragmentCapacity == 0u || BindlessBuffer(MaterialPattern, scene.B, view.PatternSlot)[material].Program.Index == InvalidOffset) return 0u;
     const RayTracingInstance mapping = rt.Instances[identity.x];
-    const uint triangle = rt.Triangles[mapping.TriangleOffset + identity.y];
+    const uint triangle = mapping.Triangles[identity.y];
     device const uint *words = BindlessBuffer(uint, scene.B, view.PatternWordSlot);
     for (uint entry = words[view.PatternFragmentHeads + camera.Pixel.y * view.PatternWidth + camera.Pixel.x]; entry != PatternListEnd; entry = words[view.PatternFragmentEntries + 2u * entry + 1u]) {
         const ResolvedVisibility listed = ResolveVisibilityPrimitive(words[view.PatternFragmentEntries + 2u * entry], scene.B, view, camera.Visibility);
@@ -178,8 +178,7 @@ inline uint LayerPatternWord(const thread Scene &scene, const thread RayScene &r
 // Secondary lighting uses native shading at the Metal geometry hit.
 // The first surface reads the inputs its pattern computed from `pattern_word`, and the surfaces behind it read their data inputs.
 // Along a camera pixel's ray, each surface the walk hits, and the first one at `identity`, reads the inputs the pixel's fragment list holds for it.
-inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene &rt, DecodedSurface surface, float3 direction, float footprint, const thread RayMediumState *initial_media, float initial_distance, thread float *camera_hole = nullptr, uint pattern_word = 0u,
-    const thread RayCameraPixel *camera = nullptr, uint4 identity = uint4(InvalidOffset)) {
+inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene &rt, DecodedSurface surface, float3 direction, float footprint, const thread RayMediumState *initial_media, float initial_distance, thread float *camera_hole = nullptr, uint pattern_word = 0u, const thread RayCameraPixel *camera = nullptr, uint4 identity = uint4(InvalidOffset)) {
     float3 result(0), throughput = initial_media ? RayMediumAttenuation(scene, *initial_media, initial_distance) : float3(1);
     float uncovered = 1.0f;
     if (camera_hole) *camera_hole = 0.0f;
@@ -191,7 +190,8 @@ inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene 
         }
         if (!camera_hole && depth == 0u) result += throughput * LinkedEnvironment(scene, rt, surface, direction);
         device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[surface.V.MaterialIndex];
-        const uint word = depth == 0u && pattern_word != 0u ? pattern_word : camera && identity.x != InvalidOffset ? LayerPatternWord(scene, rt, *camera, identity, surface.V.MaterialIndex) : 0u;
+        const uint word = depth == 0u && pattern_word != 0u ? pattern_word : camera && identity.x != InvalidOffset ? LayerPatternWord(scene, rt, *camera, identity, surface.V.MaterialIndex) :
+                                                                                                                     0u;
         const float coverage = EnableAlphaBlend && m.AlphaMode == MaterialAlphaMode::Blend ? clamp(RayBlendAlpha(scene, surface, m, word), 0.0f, 1.0f) : 1.0f;
         const float3 color = ShadeCoverageLayer(scene, rt, surface, direction, footprint, coverage, camera_hole == nullptr, word);
         result += throughput * coverage * color;
@@ -348,7 +348,9 @@ inline float4 DeferredSample(float3 n, float roughness, float3 v, bool diffuse, 
 }
 
 // A lobe of a ray that several lobes share: its normal, roughness, sample kind and selection weight.
-enum class DeferredKind : uint { Ggx, Diffuse, Sheen };
+enum class DeferredKind : uint { Ggx,
+                                 Diffuse,
+                                 Sheen };
 struct DeferredSharedLobe {
     float3 N;
     float Roughness;
@@ -356,8 +358,9 @@ struct DeferredSharedLobe {
     float Weight;
 };
 inline float DeferredSharedPdf(DeferredSharedLobe lobe, float3 v, float3 direction) {
-    return lobe.Kind == DeferredKind::Ggx ? GgxPdf(lobe.N, v, direction, GgxAlpha(lobe.Roughness)) :
-        lobe.Kind == DeferredKind::Diffuse ? DiffusePdf(lobe.N, direction, 0.0f) : SheenPdf(lobe.N, direction);
+    return lobe.Kind == DeferredKind::Ggx  ? GgxPdf(lobe.N, v, direction, GgxAlpha(lobe.Roughness)) :
+        lobe.Kind == DeferredKind::Diffuse ? DiffusePdf(lobe.N, direction, 0.0f) :
+                                             SheenPdf(lobe.N, direction);
 }
 // The lobes one deferred ray carries at a pixel, each with its color weight, whose average selects it, and the integral of its value.
 // A lobe that faces away from the shading normal `N` scatters through the surface.
@@ -384,7 +387,8 @@ struct DeferredRay {
             const float3 n = lobe.N;
             const float NdotL = dot(n, direction);
             const float f = lobe.Kind != DeferredKind::Sheen ? DeferredSharedPdf(lobe, v, direction) :
-                NdotL > 0.0f ? SheenValue(SheenAlpha(lobe.Roughness), NdotL, saturate(dot(n, v)), saturate(dot(n, normalize(direction + v)))) / Albedo[i] : 0.0f;
+                NdotL > 0.0f                                 ? SheenValue(SheenAlpha(lobe.Roughness), NdotL, saturate(dot(n, v)), saturate(dot(n, normalize(direction + v)))) / Albedo[i] :
+                                                               0.0f;
             value += Weights[i] * f;
         }
         return value;
@@ -406,7 +410,8 @@ inline float4 DeferredSharedSample(const thread DeferredRay &ray, float3 v, floa
     }
     const DeferredSharedLobe lobe = lobes[chosen];
     const float3 direction = lobe.Kind == DeferredKind::Ggx ? DeferredSample(lobe.N, lobe.Roughness, v, false, noise).xyz :
-        lobe.Kind == DeferredKind::Diffuse ? DiffuseSample(lobe.N, noise, false) : SheenSample(lobe.N, noise);
+        lobe.Kind == DeferredKind::Diffuse                  ? DiffuseSample(lobe.N, noise, false) :
+                                                              SheenSample(lobe.N, noise);
     float pdf = 0.0f;
     for (uint i = 0u; i < count; ++i) pdf += lobes[i].Weight / ray.Total * DeferredSharedPdf(lobes[i], v, direction);
     transmit = dot(lobe.N, ray.N) < 0.0f;
@@ -415,8 +420,7 @@ inline float4 DeferredSharedSample(const thread DeferredRay &ray, float3 v, floa
 // The lobes ray `lobe` of a deferred pixel carries, from the closure the direct pass stored: the ray's weight in `weight`, the shading normal, the base roughness in the guide, and the extra lobes' weights.
 // The reflection ray carries the base reflection, the coat, and sheen without traced diffuse light, and the diffuse ray carries the diffuse reflection, diffuse transmission, and sheen with traced diffuse light.
 // Fast GI stores the whole base reflection, of which the reflection ray carries the part its roughness allows.
-inline DeferredRay DeferredLobes(constant SceneViewUBO &view, uint lobe, uint2 pixel, float4 guide, float3 v, texture2d<float, access::read> weight, texture2d<float, access::read> normal,
-    texture2d<float, access::read> coat_weight, texture2d<float, access::read> coat_normal, texture2d<float, access::read> diffuse_transmission_weight, texture2d<float, access::read> sheen_weight) {
+inline DeferredRay DeferredLobes(constant SceneViewUBO &view, uint lobe, uint2 pixel, float4 guide, float3 v, texture2d<float, access::read> weight, texture2d<float, access::read> normal, texture2d<float, access::read> coat_weight, texture2d<float, access::read> coat_normal, texture2d<float, access::read> diffuse_transmission_weight, texture2d<float, access::read> sheen_weight) {
     DeferredRay ray{.N = DecodeRayNormal(normal.read(pixel).xy)};
     const float3 n = ray.N;
     const bool coated = TraceCoat && lobe == 0u, transmits = TraceDiffuseTransmission && lobe == 1u, sheen_lobe = TraceSheen && lobe == (TraceDiffuse ? 1u : 0u);
@@ -444,7 +448,7 @@ inline float4 ShadeDirect(const thread Scene &scene, const thread PbrContext &ct
     const float reflection_weight = TracedReflection(roughness, view);
     const PbrAreaTerms area = AreaTerms(view, cl, rt.Lut);
     float2 shadow_blue_noise{};
-    if (!MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(view) && !ctx.Secondary) shadow_blue_noise = rt.Lut.read(uint2(ctx.In.Position.xy) % 64u, 0u).xy;
+    if (EnableShadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(view) && !ctx.Secondary) shadow_blue_noise = rt.Lut.read(uint2(ctx.In.Position.xy) % 64u, 0u).xy;
     uint rng = RaySeed(scene, ctx);
     float3 direct(0);
     ForEachLight(scene, scene.View, ctx, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
@@ -517,16 +521,15 @@ __attribute__((always_inline)) inline bool RayTransparentGuide(const thread PbrC
 // Its alpha is the part the background does not show through.
 // With Prepare, only glass surfaces and points and lines are shaded.
 template<bool Prepare = false>
-inline float4 ShadeRayPixel(const thread Scene &scene, const thread RayScene &rays, const thread DecodedSurface &decoded,
-    constant RayLightingPushConstants &pc, thread float4 &guide, thread RayClosureWeights &weights, uint pattern_word
+inline float4 ShadeRayPixel(const thread Scene &scene, const thread RayScene &rays, const thread DecodedSurface &decoded, constant RayLightingPushConstants &pc, thread float4 &guide, thread RayClosureWeights &weights, uint pattern_word
 #ifdef FILTER_AREA_SHADOWS
-    , uint lane = 0u, uint visibility_id = 0u
+                            ,
+                            uint lane = 0u, uint visibility_id = 0u
 #endif
 ) {
     PbrContext ctx{scene, decoded.V};
     ctx.SampleOffset = pc.SampleOffset;
     ctx.SetSurface(decoded, pattern_word);
-    ctx.RayTracing = true;
     const RayMediumState camera_media = RayCameraState(rays);
     ctx.Media = &camera_media;
     if (NonTriangleTopology && decoded.Topology != uint(MeshPrimitiveTopology::Triangle)) {
@@ -589,12 +592,10 @@ inline float4 ShadeRayPixel(const thread Scene &scene, const thread RayScene &ra
 
 // Traces the indirect light of a camera pixel whose material is off the deferred path, and writes its guide.
 // A blended glass surface returns the light through its coverage layers and their uncovered fraction in `camera_hole`.
-inline float3 TraceRayPixel(const thread Scene &scene, const thread RayScene &rays, const thread DecodedSurface &decoded,
-    constant RayLightingPushConstants &pc, thread float4 &guide, thread float &hit_distance, thread float &camera_hole, thread RayReuseSample &sample, uint pattern_word) {
+inline float3 TraceRayPixel(const thread Scene &scene, const thread RayScene &rays, const thread DecodedSurface &decoded, constant RayLightingPushConstants &pc, thread float4 &guide, thread float &hit_distance, thread float &camera_hole, thread RayReuseSample &sample, uint pattern_word) {
     PbrContext ctx{scene, decoded.V};
     ctx.SampleOffset = pc.SampleOffset;
     ctx.SetSurface(decoded, pattern_word);
-    ctx.RayTracing = true;
     const RayMediumState camera_media = RayCameraState(rays);
     ctx.Media = &camera_media;
     if (NonTriangleTopology && decoded.Topology != uint(MeshPrimitiveTopology::Triangle)) {
@@ -618,7 +619,7 @@ inline float3 TraceRayPixel(const thread Scene &scene, const thread RayScene &ra
 }
 
 // The scene and ray tracing arguments of every lit ray kernel.
-#define RAY_KERNEL_ARGS SCENE_ARGS, instance_acceleration_structure acceleration [[buffer(5)]], device const RayTracingInstance *instances [[buffer(6)]], device const uint *triangles [[buffer(7)]], RayIntersections intersections [[buffer(BufferIndex_Intersections)]], device const float *environment [[buffer(8)]], texture2d_array<float> lut [[texture(15)]]
+#define RAY_KERNEL_ARGS SCENE_ARGS, instance_acceleration_structure acceleration [[buffer(5)]], device const RayTracingInstance *instances [[buffer(6)]], RayIntersections intersections [[buffer(BufferIndex_Intersections)]], device const float *environment [[buffer(8)]], texture2d_array<float> lut [[texture(15)]]
 // The history and motion arguments of a ray kernel that reads cached light.
 #define RAY_HISTORY_ARGS texture2d<float, access::read> feedback [[texture(16)]], texture2d<float, access::read> history_geometry [[texture(17)]], texture2d<float, access::read> history_normal [[texture(18)]], texture2d<uint, access::read> history_material [[texture(19)]], device const RayMotionTransform *motion [[buffer(10)]]
 
@@ -644,7 +645,7 @@ kernel void PbrOpaqueLayer(
     // A surface whose material computes inputs is not cached, so rays that hit it shade it from its computed inputs.
     if (EnablePatterns && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[decoded.V.MaterialIndex].Program.Index != InvalidOffset) return;
     const Scene scene{bindless, view, theme, workspace};
-    const RayScene rays{acceleration, instances, triangles, intersections, environment, lut};
+    const RayScene rays{acceleration, instances, intersections, environment, lut};
     PbrContext ctx{scene, decoded.V};
     ctx.SetSurface(decoded, 0u);
     ctx.Secondary = ctx.Opaque = true;
@@ -684,7 +685,7 @@ kernel void PbrRayDirect(
     device uint *work [[buffer(9)]],
     constant RayLightingPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    const RayScene rays{acceleration, instances, triangles, intersections, environment, lut};
+    const RayScene rays{acceleration, instances, intersections, environment, lut};
     // Inside a medium, prepare glass once and compact the opaque primary pixels.
     const bool compact = EnableTransmission && RayCameraState(rays).Count != 0u;
     if (PreparePrimary && !compact) {
@@ -737,7 +738,8 @@ kernel void PbrRayDirect(
         ShadeRayPixel<true>(scene, rays, decoded, pc, guide, weights, pattern_word) :
         ShadeRayPixel(scene, rays, decoded, pc, guide, weights, pattern_word
 #ifdef FILTER_AREA_SHADOWS
-            , lane, visibility_id
+                      ,
+                      lane, visibility_id
 #endif
         );
     if (NonTriangleTopology && decoded.Topology != uint(MeshPrimitiveTopology::Triangle)) {
@@ -788,14 +790,13 @@ kernel void PbrRayGlassWeights(
     texture2d<float, access::write> glass_shape [[texture(21)]],
     constant RayLightingPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    const RayScene rays{acceleration, instances, triangles, intersections, environment, lut};
+    const RayScene rays{acceleration, instances, intersections, environment, lut};
     if (RayCameraState(rays).Count != 0u || !RayGuideGlass(guide_image.read(pixel))) return;
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
     const Scene scene{bindless, view, theme, workspace};
 
     PbrContext ctx{scene, decoded.V};
     ctx.SetSurface(decoded, PixelPatternWord(view, decoded.Topology, pixel));
-    ctx.RayTracing = true;
     const auto weights = GlassWeights(PrepareGlass(ctx, rays));
     reflection_weight.write(weights.Reflection, pixel);
     transmission_weight.write(weights.Transmission, pixel);
@@ -819,8 +820,7 @@ kernel void PbrRaySpecial(
     const uint2 pixel = RayWorkPixel(work, index, visibility.get_width());
     if (RayGuideDeferred(guide_image.read(pixel))) return;
     const Scene scene{bindless, view, theme, workspace};
-    const RayScene rays{acceleration, instances, triangles, intersections, environment, lut, feedback, history_geometry, history_normal, history_material,
-        motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
+    const RayScene rays{acceleration, instances, intersections, environment, lut, feedback, history_geometry, history_normal, history_material, motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
     float4 guide{};
     float hit_distance = -2.0f;
@@ -866,11 +866,10 @@ kernel void PbrRayGenerate(
     const float4 guide = guide_image.read(pixel);
     if (!RayGuideDeferred(guide)) return;
     const Scene scene{bindless, view, theme, workspace};
-    const RayScene rays{acceleration, instances, triangles, intersections, environment, lut};
+    const RayScene rays{acceleration, instances, intersections, environment, lut};
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
     PbrContext ctx{scene, decoded.V};
     ctx.SetSurface(decoded, PixelPatternWord(view, decoded.Topology, pixel));
-    ctx.RayTracing = true;
     const RayMediumState camera_media = RayCameraState(rays);
     ctx.Media = &camera_media;
     // Match the pre-split sample coordinates, including projection rounding.
@@ -963,8 +962,7 @@ kernel void PbrRayShade(
     float hit_distance = active ? -1.0f : -2.0f;
     if (valid) {
         const Scene scene{bindless, view, theme, workspace};
-        RayScene rays{acceleration, instances, triangles, intersections, environment, lut, feedback, history_geometry, history_normal, history_material,
-            motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
+        RayScene rays{acceleration, instances, intersections, environment, lut, feedback, history_geometry, history_normal, history_material, motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
         if (EnableOpaqueReceiver) {
             rays.OpaqueRadiance = opaque_radiance;
             rays.OpaqueGeometry = opaque_geometry;
@@ -976,17 +974,15 @@ kernel void PbrRayShade(
         // A glass sample's transmitted ray from inside a medium reads the opaque layer's light where it hits an opaque surface.
         const bool opaque_cache = EnableOpaqueReceiver && EnableTransmission && pc.OpaqueLayerActive != 0u && glass && lobe != 0u && camera_media.Count != 0u;
         bool cached = false;
-        const RayHit traced = PatternResume ? RayHit{PatternHitSurface(scene, rays.Geometry(), sample, entry.y), uint4(0u)} : EnableOpaqueReceiver ?
-            TraceRayHit(scene, rays, origin.xyz, ray.xyz, glass && lobe != 0u, opaque_cache ? &incoming : nullptr, &cached) :
-            TraceRayHit(scene, rays, origin.xyz, ray.xyz, glass && lobe != 0u);
+        const RayHit traced = PatternResume ? RayHit{PatternHitSurface(scene, rays.Geometry(), sample, entry.y), uint4(0u)} : EnableOpaqueReceiver ? TraceRayHit(scene, rays, origin.xyz, ray.xyz, glass && lobe != 0u, opaque_cache ? &incoming : nullptr, &cached) :
+                                                                                                                                                     TraceRayHit(scene, rays, origin.xyz, ray.xyz, glass && lobe != 0u);
         const DecodedSurface hit = traced.Surface;
         const uint4 hit_identity = traced.Identity;
         // A first surface whose material computes inputs waits for the hit driver, and the resuming kernel shades the sample.
         if (EnablePatterns && !PatternResume && !cached && hit.Valid && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[hit.V.MaterialIndex].Program.Index != InvalidOffset) {
             return DeferPatternHit(pattern_hits, pattern_queue[queue_index], queue_index, hit_identity);
         }
-        if (!cached) incoming = TraceRayRadiance(scene, rays, hit, ray.xyz, origin.w, glass ? nullptr : &camera_media, hit.Valid ? length(hit.V.WorldPosition - position.xyz) : INFINITY, nullptr,
-            PatternResume ? PatternRingWord(view, listed) : 0u);
+        if (!cached) incoming = TraceRayRadiance(scene, rays, hit, ray.xyz, origin.w, glass ? nullptr : &camera_media, hit.Valid ? length(hit.V.WorldPosition - position.xyz) : INFINITY, nullptr, PatternResume ? PatternRingWord(view, listed) : 0u);
         incoming *= view.Exposure;
         if (!glass) incoming *= RayMediumAttenuation(scene, camera_media, length(float3(view.CameraPosition) - position.xyz));
         if (hit.Valid) {

@@ -91,20 +91,33 @@ RenderPipeline MeshletElementRaster(mtl::LibraryCache &libraries, FunctionRef me
 }
 // The variant's pipelines other than its pattern list pass, which links programs outside any archive.
 PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats, PbrFeatureMask mask) {
-    const auto raster = mask & ~(FeatureBit(PbrFeature::TraceDiffuse) | PbrFeature::TraceReflections | PbrFeature::TiledAlpha);
-    const auto visibility = [&](PbrFeatureMask features) {
-        return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, PbrFunction("PbrVisibilityFragment", features), formats, std::vector<BlendState>{Blend}, DepthOff);
+    // Raster fragments trace shadow rays in a frame without ray traced lighting, where a computed alpha is data the rays read.
+    const bool raster_shadows = HasFeature(mask, PbrFeature::Shadows) && !HasFeature(mask, PbrFeature::RayTracing);
+    const auto raster = mask & ~(FeatureBit(PbrFeature::TraceDiffuse) | PbrFeature::TraceReflections | (raster_shadows ? PbrFeatureMask{} : FeatureBit(PbrFeature::Shadows) | PbrFeature::TiledAlpha));
+    const char *raster_library = raster_shadows && HasFeature(mask, PbrFeature::BoundedAreaShadows) ? "PbrBounded.metal" : "pbr.metal";
+    const auto fragment = [&](const char *name, PbrFeatureMask features) { return PbrFunction(name, features, raster_library, raster_shadows); };
+    // Filtered surfaces write their color, and their sized and area lights' shadowed and unshadowed light.
+    const bool filtered = raster_shadows && HasFeature(mask, PbrFeature::FilteredShadows);
+    const PassFormats filtered_formats{{formats.Color.front(), Format::HdrColor, Format::HdrColor}, formats.Depth};
+    const auto visibility = [&](PbrFeatureMask features, bool filter) {
+        if (filter) return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, fragment("PbrVisibilityFilteredFragment", features), filtered_formats, std::vector<BlendState>{Blend, NoBlend, NoBlend}, DepthOff);
+        return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, fragment("PbrVisibilityFragment", features), formats, std::vector<BlendState>{Blend}, DepthOff);
     };
     const bool transmission = HasFeature(mask, PbrFeature::Transmission);
     const bool non_triangle = HasFeature(mask, PbrFeature::NonTriangleTopology), patterns = HasFeature(mask, PbrFeature::Patterns);
     PbrVariant variant{
         .Mask = mask,
-        .Transparent = mtl::MakeMeshPipeline(libraries, patterns ? MeshletSplitVertex("MeshletForwardMesh", non_triangle) : MeshletVertex(non_triangle), PbrFunction("PbrTransparentFragment", raster), formats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual),
-        .Visibility = visibility(raster),
-        .Prepass = transmission ? std::optional{visibility(raster | PbrFeature::TransmissionPrepass)} : std::nullopt,
+        .Transparent = mtl::MakeMeshPipeline(libraries, patterns ? MeshletSplitVertex("MeshletForwardMesh", non_triangle) : MeshletVertex(non_triangle), fragment("PbrTransparentFragment", raster), formats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual),
+        .Visibility = visibility(raster, filtered),
+        .Prepass = transmission ? std::optional{visibility(raster | PbrFeature::TransmissionPrepass, false)} : std::nullopt,
     };
     if (patterns) {
-        variant.TransparentPatterns = mtl::MakeMeshPipeline(libraries, MeshletSplitVertex("MeshletPatternMesh", non_triangle), PbrFunction("PbrTransparentPatternFragment", raster), formats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual);
+        variant.TransparentPatterns = mtl::MakeMeshPipeline(libraries, MeshletSplitVertex("MeshletPatternMesh", non_triangle), fragment("PbrTransparentPatternFragment", raster), formats, std::vector<BlendState>{NoWrite}, DepthTestNoWriteGreaterEqual);
+    }
+    if (filtered) {
+        variant.FilteredBackground = CreateBackgroundPipeline(libraries, filtered_formats, {Blend, NoWrite, NoWrite}, false);
+        variant.TransparencyResolveMean = CreateQuadPipeline(libraries, formats, "Transparency.metal", "TransparencyResolveMeanFragment", NoBlend);
+        variant.ShadowFilter.emplace(libraries, FunctionRef{"ShadowFilter.metal", "ShadowFilterKernel"});
     }
     if (HasFeature(mask, PbrFeature::RayTracing)) {
         const auto triangles = mask & ~FeatureBit(PbrFeature::NonTriangleTopology);
@@ -112,7 +125,7 @@ PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats,
             return mtl::ComputePipeline{libraries, PbrFunction(name, features, library, true)};
         };
         variant.RayDirect = kernel("PbrRayDirect", mask, HasFeature(mask, PbrFeature::BoundedAreaShadows) ? "RayDirectBounded.metal" : "RayLighting.metal");
-        if (HasFeature(mask, PbrFeature::AreaLights) && !HasFeature(mask, PbrFeature::MultipleShadowSamples) && !transmission && !HasFeature(mask, PbrFeature::AlphaBlend)) {
+        if (HasFeature(mask, PbrFeature::AreaLights) && HasFeature(mask, PbrFeature::Shadows) && !HasFeature(mask, PbrFeature::MultipleShadowSamples) && !transmission && !HasFeature(mask, PbrFeature::AlphaBlend)) {
             variant.RayDirectFiltered = kernel("PbrRayDirect", mask, "RayDirectFiltered.metal");
         }
         if (transmission) {
@@ -133,7 +146,7 @@ PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats,
     return variant;
 }
 
-std::string VariantSet(PbrFeatureMask mask) { return std::format("Pbr{:08x}", mask); }
+std::string VariantSet(PbrFeatureMask mask) { return std::format("Pbr{:016x}", mask); }
 
 // Writes the variant's archive, and returns false for a failed compile, which the variant's first use reports.
 bool CompileVariant(const mtl::LibraryCache &libraries, const PassFormats &formats, PbrFeatureMask mask) {

@@ -1091,6 +1091,7 @@ ValidationResult RestoreForValidation(
     for (const auto viewport : restored.view<const Viewport>()) {
         if (Displayed(restored, viewport)) PresentViewport(restored, viewport);
     }
+    ConvergeViewportImages(restored);
     timings.ResetMs += reset_ms;
     auto *draw_data = RenderValidationApp(restored, inputs);
     // The restored UI drew its material preview, which a viewport submission renders.
@@ -1326,7 +1327,6 @@ Scene:
   --camera NAME               Frame the named camera
   --shading MODE              wireframe | solid | preview | rendered
   --ray-tracing N             Enable hardware ray tracing with 1-64 indirect samples
-  --ray-shadow-samples N      Rays per sized light, 1-64 (default 1)
   --ray-roughness N           Reflection roughness cutoff (default .5; 1 traces all)
   --ray-resolution MODE       full | half (default) | quarter indirect ray grid
   --ray-gi-resolution MODE    full | half (default) | quarter Fast GI grid
@@ -1336,7 +1336,10 @@ Scene:
   --ray-gi-distance N         Fast GI search radius in scene units (default 10)
   --ray-gi-thickness N        Fast GI minimum thickness (default .1)
   --ray-raw                   Disable noise filtering (grid reconstruction remains)
-  --ray-opaque-shadows        Block glass in shadow rays instead of straight-ray transmission
+  --no-shadows                Turn off shadows of scene lights
+  --shadow-samples N          Rays per sized light, 1-64 (default 1)
+  --shadow-refinement-frames N  Raster soft-shadow refinement budget, 1-4096 (default 16)
+  --opaque-shadows            Block glass in shadow rays instead of straight-ray transmission
   --edit ELEMENT              Enter edit mode on vertex | edge | face
   --select-all                Select all objects or edited elements
   --xray                      Turn on X-ray for the capture's shading mode
@@ -1403,6 +1406,7 @@ struct CaptureRequest {
     bool XRay{false};
     bool SelectAll{false};
     RayTracingSettings Rays;
+    std::optional<ShadowSettings> Shadows;
     float LodErrorPixels{-1.f}; // Cluster LOD error override in pixels; negative uses the viewport setting.
     SelectionOverlays Selection{};
 };
@@ -1753,14 +1757,16 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
     if (driver.Presenting() && capture.BenchFrames == 0) Perform(r, action::timeline::EnterPresentation{});
     // Apply the explicit overlay override after enabling presentation mode.
     const auto viewport = FirstViewport(r);
+    // Sets each of `fields` in the viewport's display `group` to its value in `settings`.
+    const auto apply = [&]<auto group, auto... fields>(const auto &settings) {
+        (Perform(r, action::UpdateOf<group, fields>(viewport, settings.*fields)), ...);
+    };
     if (capture.Rays.Enabled) {
         using Ray = RayTracingSettings;
-        const auto apply = [&]<auto... fields>() {
-            (Perform(r, action::UpdateOf<&ViewportDisplay::RayTracing, fields>(viewport, capture.Rays.*fields)), ...);
-        };
         // Headless flags override these fields and preserve the loaded viewport's reflection setting.
-        apply.operator()<&Ray::Enabled, &Ray::Samples, &Ray::ShadowSamples, &Ray::Resolution, &Ray::FastGiResolution, &Ray::RefinementFrames, &Ray::MaxRoughness, &Ray::Diffuse, &Ray::FastGiDistance, &Ray::FastGiThickness, &Ray::Denoise, &Ray::TransmissionShadows>();
+        apply.operator()<&ViewportDisplay::RayTracing, &Ray::Enabled, &Ray::Samples, &Ray::Resolution, &Ray::FastGiResolution, &Ray::RefinementFrames, &Ray::MaxRoughness, &Ray::Diffuse, &Ray::FastGiDistance, &Ray::FastGiThickness, &Ray::Denoise>(capture.Rays);
     }
+    if (capture.Shadows) apply.operator()<&ViewportDisplay::Shadows, &ShadowSettings::Enabled, &ShadowSettings::Samples, &ShadowSettings::RefinementFrames, &ShadowSettings::Transmission>(*capture.Shadows);
     if (capture.Overlays) Perform(r, action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, *capture.Overlays));
     if (capture.LodErrorPixels >= 0.f) {
         Perform(r, action::UpdateOf<&ViewportDisplay::LodErrorPixels>(viewport, capture.LodErrorPixels));
@@ -1946,7 +1952,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
             const bool ui_matches_scene = ui_revision == scene_revision && ui_hash && ui_hash == previous_ui_hash;
             previous_ui_hash = ui_hash;
             // Background progress is transient; compare only frames drawn after it disappears.
-            const bool validation_ready = validate && !Session(r).HasStaged() && ui_gesture_settled && !ui_has_pending_solves && !HasPendingModalSolves(r) && !AwaitingPipelines(r);
+            const bool validation_ready = validate && !Session(r).HasStaged() && ui_gesture_settled && !ui_has_pending_solves && !HasPendingModalSolves(r) && !AwaitingPipelines(r) && !ViewportsRefining(r);
             const bool present_frame = !validation_ready || ui_matches_scene;
 #else
             constexpr bool present_frame{true};
@@ -2076,7 +2082,9 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
             // Continue event processing while audio-only capture suppresses GPU rendering after initial framing.
             if (!driver.AudioOnly() || !driver.RecordingStarted) SubmitViewports(r);
             WaitForRender(r);
-            CompleteViewportImages(r);
+            // A benchmark measures each frame as it renders, and captures hold refined images.
+            if (capture.BenchFrames > 0) CompleteViewportImages(r);
+            else ConvergeViewportImages(r);
             if (!submitted) first_frame_at = std::chrono::steady_clock::now();
             submitted = true;
         }
@@ -2086,7 +2094,7 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
         }
 #ifdef VALIDATE_ACTIONS
         const auto revision = std::pair{Session(r).Revision, RestoreGeneration};
-        if (settled && revision != validated_revision && !Session(r).HasStaged() && !HasPendingModalSolves(r) && !AwaitingPipelines(r)) {
+        if (settled && revision != validated_revision && !Session(r).HasStaged() && !HasPendingModalSolves(r) && !AwaitingPipelines(r) && !ViewportsRefining(r)) {
             const ValidationInputs inputs{
                 .WorkingDir = Paths::Project(),
                 .Workspace = CaptureWorkspace(r),
@@ -2224,6 +2232,8 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
 
     LaunchOptions options{.Capture = std::move(capture_defaults)};
     auto &[initial_file, empty, headless, render_queue, capture] = options;
+    // The shadow flags change the fields they name and keep the rest at the viewport defaults.
+    const auto shadows = [&capture]() -> ShadowSettings & { return capture.Shadows ? *capture.Shadows : capture.Shadows.emplace(); };
     for (auto it = args.begin(); it != args.end(); ++it) {
         const std::string_view a{*it};
         if (a == "--help" || a == "-h") {
@@ -2326,8 +2336,8 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
         } else if (a == "--ray-tracing" && std::next(it) != args.end()) {
             capture.Rays.Enabled = true;
             capture.Rays.Samples = uint8_t(std::clamp(std::atoi((++it)->c_str()), 1, 64));
-        } else if (a == "--ray-shadow-samples" && std::next(it) != args.end()) {
-            capture.Rays.ShadowSamples = uint8_t(std::clamp(std::atoi((++it)->c_str()), 1, 64));
+        } else if (a == "--shadow-samples" && std::next(it) != args.end()) {
+            shadows().Samples = uint8_t(std::clamp(std::atoi((++it)->c_str()), 1, 64));
         } else if ((a == "--ray-resolution" || a == "--ray-gi-resolution") && std::next(it) != args.end()) {
             const auto &mode = *++it;
             auto &resolution = a == "--ray-resolution" ? capture.Rays.Resolution : capture.Rays.FastGiResolution;
@@ -2338,15 +2348,15 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
                 std::println(stderr, "Invalid ray resolution: {}", mode);
                 return std::unexpected(1);
             }
-        } else if (a == "--ray-refinement-frames" && std::next(it) != args.end()) {
+        } else if ((a == "--ray-refinement-frames" || a == "--shadow-refinement-frames") && std::next(it) != args.end()) {
             const auto &value = *++it;
             unsigned frames{};
             const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), frames);
             if (error != std::errc{} || end != value.data() + value.size() || frames < 1u || frames > 4096u) {
-                std::println(stderr, "Ray refinement frames must be an integer between 1 and 4096: {}", value);
+                std::println(stderr, "Refinement frames must be an integer between 1 and 4096: {}", value);
                 return std::unexpected(1);
             }
-            capture.Rays.RefinementFrames = frames;
+            (a == "--ray-refinement-frames" ? capture.Rays.RefinementFrames : shadows().RefinementFrames) = frames;
         } else if (a == "--ray-roughness" && std::next(it) != args.end()) {
             const auto &value = *++it;
             float roughness{};
@@ -2364,8 +2374,10 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
             capture.Rays.FastGiThickness = std::clamp(std::stof(*++it), 0.f, 10.f);
         } else if (a == "--ray-diffuse") {
             capture.Rays.Diffuse = DiffuseLighting::RayTraced;
-        } else if (a == "--ray-opaque-shadows") {
-            capture.Rays.TransmissionShadows = false;
+        } else if (a == "--opaque-shadows") {
+            shadows().Transmission = false;
+        } else if (a == "--no-shadows") {
+            shadows().Enabled = false;
         } else if (a == "--ray-raw") {
             capture.Rays.Denoise = false;
         } else if (a == "--bench-cameras" && std::next(it) != args.end()) {

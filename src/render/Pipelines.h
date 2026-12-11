@@ -24,6 +24,10 @@ struct PbrVariant {
     // With the patterns feature, the transparent pipeline of the patterned materials' fragments, and the pattern list pass that computes their inputs before it.
     std::optional<mtl::RenderPipeline> TransparentPatterns;
     mtl::RenderDriver *PatternList{};
+    // With filtered shadows, the background of the pass whose surfaces write their sized and area lights apart, and the filter that adds that light.
+    // The transparent layers resolve with their light the mean of the refinement frames' light.
+    std::optional<mtl::RenderPipeline> FilteredBackground, TransparencyResolveMean;
+    std::optional<mtl::ComputePipeline> ShadowFilter;
 };
 
 // Specializes PBR pipelines to the features each viewport shades with and to the output attachments.

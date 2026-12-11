@@ -74,6 +74,7 @@ Context::Context() {
     if (!device) throw std::runtime_error("No Metal device.");
     if (!device->hasUnifiedMemory()) throw std::runtime_error("MeshEditor targets unified-memory Apple Silicon.");
     if (!device->supportsFamily(MTL::GPUFamilyMetal4)) throw std::runtime_error("MeshEditor renders with Metal 4, which this device does not support.");
+    if (!device->supportsRaytracing()) throw std::runtime_error("MeshEditor traces rays with Metal, which this device does not support.");
     if (!device->supportsPlacementSparse()) throw std::runtime_error("MeshEditor requires Metal placement sparse buffers (macOS 26.4 or later, Apple M2 or later).");
     if (device->argumentBuffersSupport() < MTL::ArgumentBuffersTier2) {
         throw std::runtime_error("The bindless argument buffer needs argument buffer tier 2.");
