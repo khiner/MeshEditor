@@ -14,5 +14,6 @@ state::Entity AddSkeleton(state::Registry &, const SceneAnimation &, uint32_t sk
 // Parents each skinned mesh object to its skeleton's armature with its skin, constrains the bones of the skeletons' constraints, and gives each blend shape mesh object its weights.
 void SkinMeshes(state::Registry &, const Scene &, std::span<const state::Entity> objects);
 // Moves the scene's channels and the entities' material channels into a new animation of the name as keys, and sets the timeline to the stage's range.
-void KeyChannels(state::Registry &, Scene &, std::span<const state::Entity> objects, std::vector<std::pair<state::Entity, AnimationChannel>> material_channels, std::string name);
+// A splice moves them into the animation of the name it finds, and leaves the timeline as it is.
+void KeyChannels(state::Registry &, Scene &, std::span<const state::Entity> objects, std::vector<std::pair<state::Entity, AnimationChannel>> material_channels, std::string name, bool splice);
 } // namespace usd

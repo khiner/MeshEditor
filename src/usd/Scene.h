@@ -148,7 +148,7 @@ struct SceneNode {
     mat4 Transform; // Local, in its parent's space
     std::optional<::Transform> Ops; // The local transform read from its operations' values, which the object takes in place of the matrix's decomposition
     bool Invisible{false}; // Authored invisible, which hides its descendants too
-    bool Dropped{false}; // A skeleton that only carries blend shape weights, which loads as no object
+    bool Dropped{false}; // A skeleton that only carries blend shape weights, or an ancestor of a read's root, which loads as no object
     NodeContent Content;
     std::string GprimPath; // A mesh prim path when a mesh is part of its parent node
     std::vector<MaterialSlot> SharedSlots;
@@ -182,6 +182,7 @@ inline std::span<const MaterialSlot> MaterialSlotsOf(const Scene &scene, const S
 }
 
 // The scene of a stage, reading arrays on the calling thread, the stage's, and converting them on workers.
+// A read below a root reads the prims at and below it, with each ancestor a dropped node that parents the root's node.
 // Fails when the stage holds nothing to import.
-std::expected<Scene, std::string> ReadScene(const Stage &);
+std::expected<Scene, std::string> ReadScene(const Stage &, std::string_view root = {});
 } // namespace usd

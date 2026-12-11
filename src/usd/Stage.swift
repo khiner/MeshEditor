@@ -409,8 +409,19 @@ func sendValue(_ b: StageBox, _ value: USDValue, _ prefix: String, _ context: Un
 // MARK: Stage
 
 @_cdecl("usd_open")
-public func usd_open(_ path: UsdText, _ loadPayloads: Bool) -> UnsafeMutableRawPointer? {
-    guard let stage = try? USDStage.open(FilePath(string(path)), options: loadPayloads ? [] : [.loadRule(.none)]) else { return nil }
+public func usd_open(_ path: UsdText, _ loadPayloads: Bool, _ selections: UnsafePointer<UsdText>?, _ selectionCount: Int32) -> UnsafeMutableRawPointer? {
+    // The session layer holds the selections, which the stage composes over every opinion of its layers.
+    var session: USDLayer?
+    if selectionCount > 0 {
+        guard let layer = try? USDLayer() else { return nil }
+        for i in 0..<Int(selectionCount) {
+            guard let path = USDLayer.Path(validating: string(selections![3 * i])), let spec = overSpec(layer, path) else { continue }
+            let set = USDToken(string(selections![3 * i + 1])), variant = string(selections![3 * i + 2])
+            if variant.isEmpty { spec.blockVariantSelection(for: set) } else { spec.setVariantSelection(for: set, to: USDToken(variant)) }
+        }
+        session = layer
+    }
+    guard let stage = try? USDStage.open(FilePath(string(path)), sessionLayer: session, options: loadPayloads ? [] : [.loadRule(.none)]) else { return nil }
     return Unmanaged.passRetained(StageBox(stage)).toOpaque()
 }
 

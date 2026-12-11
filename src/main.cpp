@@ -1583,11 +1583,9 @@ struct CaptureDriver {
         if (RenderMode() && ScreenshotMode()) {
             // A choice that every owner of its set already selects would capture the default image again.
             std::map<std::pair<std::string, std::string>, bool> choices; // Whether some owner selects another variant.
-            for (const auto [owner, materials] : r.view<const ObjectMaterialVariants>().each()) {
-                for (const auto &set : materials.Sets) {
-                    SetSelections.emplace_back(owner, set.Name, set.Selection);
-                    for (const auto &variant : set.Variants | std::views::keys) choices[{set.Name, variant}] |= variant != set.Selection;
-                }
+            for (const auto &set : usd::ObjectVariantSets(r)) {
+                Originals.emplace(std::pair{set.PrimPath, set.Name}, set.Selection);
+                for (const auto &variant : set.Variants) choices[{set.Name, variant}] |= variant != set.Selection;
             }
             for (const auto &[choice, changes] : choices) {
                 if (changes) ObjectVariantChoices.emplace_back(choice);
@@ -1596,7 +1594,7 @@ struct CaptureDriver {
     }
 
     // Selects the next material variant to capture and returns its name, or nothing after the last.
-    // Each object variant choice selects one variant of a set on every object holding the set, and the original selection of every other set.
+    // An object variant choice selects its variant in each set of its name holding it, and the loaded selection in every other set, through SwitchTowardChoice.
     std::optional<std::string> SelectNextVariant(state::Registry &r) {
         if (const auto *mv = r.try_get<const MaterialVariants>(state::Document); mv && NextRenderVariant < mv->Names.size()) {
             const auto variant = NextRenderVariant++;
@@ -1605,12 +1603,26 @@ struct CaptureDriver {
         }
         if (NextObjectVariant >= ObjectVariantChoices.size()) return {};
         const auto &[set, variant] = ObjectVariantChoices[NextObjectVariant++];
-        if (action::Begin(action::Phase::Record)) {
-            for (const auto &[owner, owner_set, original] : SetSelections) {
-                action::AddToGesture(action::scene::SelectMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>(owner_set, owner_set == set ? variant : original)});
-            }
-        }
+        Switched.clear();
         return set + "/" + variant;
+    }
+    // Emits one switch of an object variant set toward the current choice and returns whether it did.
+    // A switch can replace the objects below its prim, with their sets, or turn a USD set into a material variant set, so each frame reads the sets the objects hold then, outer prims first.
+    // Each set switches at most once a choice, so a switch that fails leaves its set as it is.
+    bool SwitchTowardChoice(state::Registry &r) {
+        if (NextObjectVariant == 0) return false;
+        const auto &[set, variant] = ObjectVariantChoices[NextObjectVariant - 1];
+        auto sets = usd::ObjectVariantSets(r);
+        std::ranges::stable_sort(sets, {}, [](const usd::ObjectVariantSet &held) { return held.PrimPath.size(); });
+        for (const auto &held : sets) {
+            const auto original = Originals.find({held.PrimPath, held.Name});
+            const auto &loaded = original != Originals.end() ? original->second : held.Selection;
+            const auto &selection = held.Name == set && std::ranges::contains(held.Variants, variant) ? variant : loaded;
+            if (held.Selection == selection || !Switched.emplace(held.PrimPath, held.Name).second) continue;
+            action::Emit(action::scene::SelectVariant{held.Owner, std::make_unique<action::scene::VariantName>(held.Prim, held.Name, selection)});
+            return true;
+        }
+        return false;
     }
 
     bool RenderMode() const { return !RenderBasename.empty(); }
@@ -1646,7 +1658,7 @@ struct CaptureDriver {
 
     bool CaptureFrame(state::Registry &r, state::Entity viewport, bool settled) {
         bool done = false;
-        if (ScreenshotMode() && !ScreenshotSaved && settled) {
+        if (ScreenshotMode() && !ScreenshotSaved && settled && !SwitchTowardChoice(r)) {
             ReportScreenshot(r, viewport, ScreenshotPath);
             // Save the default image before each material variant.
             if (auto name = RenderMode() ? SelectNextVariant(r) : std::nullopt) {
@@ -1708,7 +1720,8 @@ struct CaptureDriver {
     uint32_t NextRenderClip{1}; // Next clip to capture once the current loop finishes.
     uint32_t NextRenderVariant{0}; // Next material variant to capture once the default image saves.
     std::vector<std::pair<std::string, std::string>> ObjectVariantChoices; // Each object variant set and variant, captured after the document variants.
-    std::vector<std::tuple<state::Entity, std::string, std::string>> SetSelections; // Each object variant set's owner, name and loaded selection.
+    std::map<std::pair<std::string, std::string>, std::string> Originals; // The loaded selection of each object variant set, by its prim's path and its name.
+    std::set<std::pair<std::string, std::string>> Switched; // The object variant sets switched toward the current choice, by prim path and name.
     size_t NextObjectVariant{0};
     bool PlaybackStarted{false}, ScreenshotSaved{false}, ViewFramed{false}, RecordingStarted{false};
 };

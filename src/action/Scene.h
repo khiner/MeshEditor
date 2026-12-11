@@ -47,9 +47,13 @@ struct DefineMaterialVariant {
     std::unique_ptr<MaterialVariantName> Name;
     bool Remove{};
 };
-struct SelectMaterialVariant {
+// A variant of a set, or none for an empty variant: a material variant set of the owner for an empty prim, and else a set of the prim the owner keeps.
+struct VariantName {
+    std::string Prim, Set, Variant;
+};
+struct SelectVariant {
     state::Entity Owner;
-    std::unique_ptr<MaterialVariantName> Name;
+    std::unique_ptr<VariantName> Name;
 };
 struct BindVariantMaterial {
     state::Entity Owner, Object;
@@ -59,7 +63,7 @@ struct BindVariantMaterial {
     std::optional<state::Entity> Material;
 };
 
-using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, SetEnvironmentImage, SetEnvironmentColorSpace, DefineMaterialVariant, SelectMaterialVariant, BindVariantMaterial>;
+using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, SetEnvironmentImage, SetEnvironmentColorSpace, DefineMaterialVariant, SelectVariant, BindVariantMaterial>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::scene

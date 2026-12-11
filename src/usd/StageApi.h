@@ -139,7 +139,8 @@ typedef struct UsdText {
 // Every function runs on the thread that holds the stage, except `usd_array_release`.
 
 // Opens a stage, or returns null.
-void *usd_open(UsdText path, bool load_payloads);
+// Each selection is three texts, a prim path, a variant set and a variant, which a session layer authors before the stage composes, with an empty variant selecting none.
+void *usd_open(UsdText path, bool load_payloads, const UsdText *selections, int32_t selection_count);
 // Opens a stage whose root layer is a new in-memory layer with the stage's root layer as its one sublayer, or returns null.
 // The root layer holds an over at each of the stage's prims given, authored before the stage composes.
 void *usd_open_over(void *stage, const int32_t *prims, int32_t count);

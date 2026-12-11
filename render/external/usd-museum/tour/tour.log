@@ -2,18 +2,9 @@ Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
 Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
 Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
 Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
-Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
-Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
-Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
-Warning: in _ReportErrors at line 3707 of usd/stage.cpp -- <private>
 Warning: Articulation roots import as joints of their bodies
 Warning: Elliptic cone limits import as a limit about each swing axis
 Warning: Physics scenes after the first are left out
-Warning: The variant set glaze loads its selected variant and keeps the names of the others (6 prims)
-Warning: The variant set prop loads its selected variant and keeps the names of the others
-Warning: The variant set stock loads its selected variant and keeps the names of the others (2 prims)
-Warning: The variant set trim loads its selected variant and keeps the names of the others (2 prims)
-Warning: The variant set wrap loads its selected variant and keeps the names of the others (2 prims)
 Warning: AlienPlant prims import as Empties
 Warning: BasisCurves prims without points are left out (2 prims)
 Warning: Blend shape inbetweens are left out

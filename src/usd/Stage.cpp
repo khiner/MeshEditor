@@ -95,9 +95,12 @@ ValueType TypeOfName(std::string_view name) {
     return {it == Storages.end() ? UsdStorageUnsupported : it->second, is_array};
 }
 
-std::optional<Stage> Open(const std::filesystem::path &path, bool load_payloads) {
+std::optional<Stage> Open(const std::filesystem::path &path, bool load_payloads, std::span<const VariantChoice> selections) {
     CreateLog();
-    auto *handle = usd_open(ToText(path.native()), load_payloads);
+    std::vector<UsdText> texts;
+    texts.reserve(selections.size() * 3u);
+    for (const auto &[prim, set, variant] : selections) texts.insert(texts.end(), {ToText(prim), ToText(set), ToText(variant)});
+    auto *handle = usd_open(ToText(path.native()), load_payloads, texts.data(), int32_t(selections.size()));
     return handle ? std::optional<Stage>{std::in_place, handle} : std::nullopt;
 }
 std::optional<Stage> OpenOver(const Stage &stage, std::span<const Prim> prims) {

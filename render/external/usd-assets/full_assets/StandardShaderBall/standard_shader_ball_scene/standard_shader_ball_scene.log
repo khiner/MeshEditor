@@ -1,6 +1,18 @@
-Warning: The variant set example_material loads its selected variant and keeps the names of the others
-Warning: The variant set internal_emitter loads its selected variant and keeps the names of the others
-Warning: The variant set material_model loads its selected variant and keeps the names of the others (2 prims)
-Warning: The variant set scene_lights loads its selected variant and keeps the names of the others
-Warning: The variant set surface_geometry loads its selected variant and keeps the names of the others
+Warning: Material 'glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
 Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.example_material-mtlx_bubblegum.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.example_material-mtlx_glass.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.example_material-mtlx_gold.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.example_material-mtlx_plastic.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.example_material-usdpreview_copper.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.example_material-usdpreview_glass.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.example_material-usdpreview_plastic.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.example_material-uvgrid.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.internal_emitter-bulb.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.internal_emitter-bulb_and_ribbon.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.internal_emitter-ribbon.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.material_model-standard_surface.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.scene_lights-left.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.scene_lights-off.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.scene_lights-top.webp
+Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.surface_geometry-triangulated.webp

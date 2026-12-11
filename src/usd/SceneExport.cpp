@@ -254,6 +254,7 @@ struct Writer {
     std::set<std::filesystem::path> Packaged{}; // The files a package holds beside the stage
     std::map<std::string, bool> IdentifierOnly{}; // Whether only assetInfo identifiers hold each written asset, which name a source and which a package leaves out as OpenUSD's packager does
     std::map<state::Entity, std::string> PrototypePaths{}; // Native prototype class prims by subgraph
+    std::map<std::string, std::vector<Token>> MaterialVariantSets{}; // The material variant sets of each prim by its path, which a load reads as material variants
     std::map<std::string, std::string> ConvertedSounds{}; // The WAV file a package holds for each sound file of another format
     double StartCode{0}, CodesPerSecond{24}; // The time code of zero seconds, and the time codes per second
     std::optional<uint32_t> ActiveAnimation{};
@@ -2876,8 +2877,10 @@ struct Writer {
             for (uint32_t p = 0; p < mappings->Mappings.size() && p < subsets.size(); ++p) {
                 if (!subsets[p].empty() && std::ranges::any_of(mappings->Mappings[p], [](const auto &m) { return m.has_value(); })) Apply(*PrimAt(S, subsets[p]), "MaterialBindingAPI");
             }
+            auto &listed = MaterialVariantSets[job.Geometry];
             for (uint32_t v = 0; v < variants->Names.size(); ++v) {
                 const auto [set, variant] = VariantOf(variants->Names[v]);
+                if (!std::ranges::contains(listed, set, &Token::Text)) listed.push_back({set});
                 const auto in_variant = AddVariant(prim, set, variant);
                 SetVariantSelection(prim, set, variant);
                 for (uint32_t p = 0; p < mappings->Mappings.size() && p < subsets.size(); ++p) {
@@ -2942,10 +2945,10 @@ struct Writer {
             const auto *materials = R.try_get<const ObjectMaterialVariants>(owner.Entity);
             if (!materials) continue;
             const auto prim = *PrimAt(S, owner.Path);
-            std::vector<Token> authored;
+            auto &listed = MaterialVariantSets[owner.Path];
             for (const auto &set : materials->Sets) {
                 const auto set_name = PrimName(set.Name);
-                authored.push_back({set_name});
+                if (!std::ranges::contains(listed, set_name, &Token::Text)) listed.push_back({set_name});
                 const auto variant_name = [](std::string_view value) { return VariantOf(value).second; };
                 for (const auto &[name, bindings] : set.Variants) {
                     const auto variant = AddVariant(prim, set_name, variant_name(name));
@@ -2961,7 +2964,6 @@ struct Writer {
                 }
                 if (!set.Selection.empty()) SetVariantSelection(prim, set_name, variant_name(set.Selection));
             }
-            if (!authored.empty()) SetArray(Custom(prim, "materialVariantSets", "token[]"), std::span<const Token>{authored});
             for (const auto &[key, material] : materials->Base) {
                 if (const auto target = site(owner, key)) sites[{target->Path, MaterialRelationships[uint8_t(key.Purpose)]}].Base = paths(material, target->Mesh, key.Purpose);
             }
@@ -3423,6 +3425,9 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     w.WriteShapeWeights();
     w.WriteVariants();
     w.WriteObjectMaterialVariants();
+    for (const auto &[path, sets] : w.MaterialVariantSets) {
+        if (!sets.empty()) SetArray(w.Custom(*PrimAt(stage, path), "materialVariantSets", "token[]"), std::span<const Token>{sets});
+    }
     w.WriteMaterials();
     w.WriteKept();
     if (!roots.empty()) {

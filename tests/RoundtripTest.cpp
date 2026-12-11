@@ -1021,6 +1021,7 @@ ArmatureValue ArmatureValues(const Armature &armature) {
 const std::map<std::string_view, std::string_view> NotCompared{
     {"GltfNode", "import provenance: a glTF document's node"},
     {"MeshSourceLayout", "import provenance: a glTF mesh's primitive layout"},
+    {"Path", "import provenance: the file an entity loaded from"},
     {"SourceIndex", "import provenance: a glTF document's order"},
     {"gltf::ImageSourceMeta", "import provenance: how a glTF document stored an image"},
     {"gltf::MaterialSourceMeta", "import provenance: a glTF material's source data"},

@@ -159,6 +159,9 @@ struct Reader {
     std::map<std::string, bool, std::less<>> ColorMultiplied; // By material path, whether its surface's color multiplies by the displayColor primvar
     std::vector<std::pair<std::string, uint32_t>> LightPrims; // The path of each light prim and its node
     std::string DomePath;
+    // The prim a read below one starts at, and whether the walk has reached it.
+    std::string Root;
+    bool Reached{false};
 
     void Problem(std::string text) {
         if (!Sampling) ++ProblemCounts[std::move(text)];
@@ -1033,18 +1036,31 @@ struct Reader {
         }
     }
 
+    // Visits the children of the stage's root or of an ancestor of the read's root, of which a read below a root visits the one on the way to it.
+    void VisitToward(Prim parent) {
+        for (const auto child : Children(parent)) {
+            if (Root.empty() || HasPrefix(Root, Path(child))) Visit(child, false);
+        }
+    }
+
     void Visit(Prim prim, bool prototype_root) {
         if (!IsActive(prim) || SpecifierOf(prim) != UsdSpecifierDef) return;
         const auto type = TypeName(prim);
         if (type == "Material" || type == "Shader" || type == "NodeGraph" || type == "GeomSubset") return;
+        // An ancestor of the read's root reads only its transform and what its descendants inherit.
+        bool ancestor = false;
+        if (!Root.empty() && !Reached) {
+            Reached = Path(prim) == Root;
+            ancestor = !Reached;
+        }
         // A skeleton poses the meshes it skins whatever its purpose.
         // A prim of purpose proxy or guide, or below one, loads only as a hidden collider, since the physics reads a collider's shape whatever its purpose.
         const auto purpose = AuthoredToken(prim, "purpose");
         const bool excluded = type != "Skeleton" && (purpose == "proxy" || purpose == "guide" || (!Stack.empty() && Stack.back().Excluded && !purpose));
         if (excluded && !HasApiSchema(prim, "PhysicsCollisionAPI")) return Problem(std::format("{} prims of purpose {} are left out", type.empty() ? "Typeless" : type, purpose ? *purpose : ComputedPurpose(Chain)));
-        if (const auto mode = AppliedDrawMode(prim)) Problem(std::format("Model draw mode {} is left out, so its models draw their geometry", *mode));
+        if (const auto mode = ancestor ? std::nullopt : AppliedDrawMode(prim)) Problem(std::format("Model draw mode {} is left out, so its models draw their geometry", *mode));
         Chain.push_back(prim);
-        const bool skel_root = type == "SkelRoot";
+        const bool skel_root = type == "SkelRoot" && !ancestor;
         if (skel_root) {
             ++SkelRootDepth;
             for (auto &binding : SkeletonBindings(Chain)) {
@@ -1066,6 +1082,12 @@ struct Reader {
             local = Multiply(InverseAffine(parent_world), local);
         }
         Stack.push_back({.P = prim, .Local = local, .World = world, .Ops = resets ? std::nullopt : OpTransform(prim, {}), .Invisible = excluded || (IsSchema(prim, "Imageable") && AuthoredToken(prim, "visibility") == "invisible"), .Excluded = excluded});
+        if (ancestor) {
+            VisitToward(prim);
+            Stack.pop_back();
+            Chain.pop_back();
+            return;
+        }
         const auto depth = Stack.size();
         // A prim that MeshEditor's attribute marks as part of its parent's object, without a transform of its own, adds its content to its parent's node.
         const bool part_of_parent = !excluded && !resets && local == Identity4 && !prototype_root && depth > 1u && Read<bool>(prim, PartOfParentName, false);
@@ -1524,10 +1546,14 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
 }
 } // namespace
 
-std::expected<Scene, std::string> ReadScene(const Stage &stage) {
-    Reader reader{.S = stage, .C = {.Scale = MetersPerUnit(stage), .ZUp = UpAxis(stage) == "Z"}, .Timing = TimeOf(stage)};
+std::expected<Scene, std::string> ReadScene(const Stage &stage, std::string_view root) {
+    Reader reader{.S = stage, .C = {.Scale = MetersPerUnit(stage), .ZUp = UpAxis(stage) == "Z"}, .Timing = TimeOf(stage), .Root = std::string{root}};
     reader.Out.Animation.Time = reader.Timing;
-    for (const auto child : Children(Root(stage))) reader.Visit(child, false);
+    reader.VisitToward(Root(stage));
+    // The ancestors' nodes parent the root's node and load as no objects.
+    if (!root.empty()) {
+        for (auto &node : reader.Out.Nodes) node.Dropped |= node.Prototype == NoIndex && !HasPrefix(node.Path, root);
+    }
     if (reader.Out.Nodes.empty() && !reader.Out.DomeLight) return std::unexpected{std::string{"the stage holds nothing to import"}};
     reader.ReadLinks();
 

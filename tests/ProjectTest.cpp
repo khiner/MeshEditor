@@ -645,24 +645,36 @@ void CheckMaterialOwnership(Fixture &f) {
     const auto red_chair_image = Render ? f.Image() : std::vector<std::byte>{};
     const auto red = material(a), blue = material(b);
     expect(red != 0u && blue != 0u && red != blue);
-    const auto select = [&](state::Entity owner, std::string selection, std::string_view set = "finish") {
-        f.Do(action::scene::SelectMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>(std::string{set}, std::move(selection))});
+    const auto switch_set = [&](state::Entity owner, std::string prim, std::string set, std::string variant) {
+        f.Do(action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>(std::move(prim), std::move(set), std::move(variant))});
     };
-    select(first_owner, "Blue");
+    const auto select = [&](state::Entity owner, std::string selection, std::string set = "finish") { switch_set(owner, "", std::move(set), std::move(selection)); };
+    const auto kept_selection = [&](state::Entity owner, const std::string &prim, const std::string &set) -> std::optional<std::string> {
+        const auto *kept = f.R.try_get<const usd::KeptPrims>(owner);
+        const auto found = kept ? kept->Prims.find(prim) : decltype(kept->Prims.end()){};
+        if (!kept || found == kept->Prims.end() || !found->second.VariantSets.contains(set)) return {};
+        return found->second.VariantSets.at(set).Selection;
+    };
+    // A set's first switch makes a set whose variants differ only in material bindings a material variant set of its prim's object, which stays.
+    expect(kept_selection(first_owner, "/World/ChairA", "finish") == "Red");
+    switch_set(first_owner, "/World/ChairA", "finish", "Blue");
+    expect(f.R.valid(first_owner) && f.R.valid(a) && !kept_selection(first_owner, "/World/ChairA", "finish"));
+    const auto *converted = f.R.try_get<const ObjectMaterialVariants>(first_owner);
+    expect(converted && converted->Sets.size() == 1u && converted->Sets[0].Name == "finish" && converted->Sets[0].Selection == "Blue");
     expect(PlacedInstance(f, a).MaterialLodPinned == 0u);
     expect(material(a) == blue && material(b) == blue);
     if (Render) expect(f.Image() != red_chair_image);
-    select(second_owner, "Red");
-    expect(material(a) == blue && material(b) == red);
+    select(first_owner, "Red");
+    expect(material(a) == red && material(b) == blue);
     f.Undo();
     expect(material(a) == blue && material(b) == blue);
     f.Redo();
-    expect(material(a) == blue && material(b) == red);
+    expect(material(a) == red && material(b) == blue);
 
     f.Do(action::scene::DefineMaterialVariant{first_owner, std::make_unique<action::scene::MaterialVariantName>("finish", "Custom")});
     select(first_owner, "Custom");
     bind(first_owner, a, BindingPurpose::Full, red, "finish");
-    expect(material(a) == red && material(b) == red);
+    expect(material(a) == red && material(b) == blue);
     select(first_owner, "Blue");
     bind(a, a, BindingPurpose::Full, red);
     expect(material(a) == red);
@@ -675,7 +687,7 @@ void CheckMaterialOwnership(Fixture &f) {
     f.Do(action::mesh::Subdivide{2u});
     f.Do(action::view::SetInteractionMode{InteractionMode::Object});
     expect(geometry(a) == geometry(b) && geometry(a) != geometry(c));
-    expect(material(a) == blue && material(b) == red);
+    expect(material(a) == blue && material(b) == blue);
 
     // Deleting a set between two others preserves their strength, even when name order disagrees.
     for (const auto *set : {"discarded", "alternate"}) {
@@ -684,7 +696,37 @@ void CheckMaterialOwnership(Fixture &f) {
     select(first_owner, "Red", "alternate");
     bind(first_owner, a, BindingPurpose::Full, red, "alternate");
     f.Do(action::scene::DefineMaterialVariant{first_owner, std::make_unique<action::scene::MaterialVariantName>("discarded", "Red"), true});
-    expect(material(a) == blue && material(b) == red);
+    expect(material(a) == blue);
+    f.Do(action::scene::DefineMaterialVariant{first_owner, std::make_unique<action::scene::MaterialVariantName>("unbound", "Plain")});
+
+    // An instance's prims belong to the prototype its instances share, so a switch on an instance reads it again in place of its objects.
+    // The object of the active object's prim stays the only active object.
+    f.Do(action::selection::Select{second_owner});
+    switch_set(second_owner, "/World/ChairB", "finish", "Red");
+    const auto switched_chair = named("ChairB");
+    expect(!f.R.valid(second_owner) && switched_chair != state::Null && kept_selection(switched_chair, "/World/ChairB", "finish") == "Red");
+    expect(f.R.all_of<Active>(switched_chair) && f.R.view<const Active>().size() == 1u);
+    expect(switched_chair != state::Null && material(seat(switched_chair)) == red);
+    f.Undo();
+    expect(f.R.valid(second_owner) && material(b) == blue);
+    f.Redo();
+
+    // A geometry variant's switch reads the prim's objects again, and a nested prim keeps its selection through its parent's switch.
+    const auto prop = named("Prop");
+    const auto box_size = [&] { return f.R.get<const Transform>(named("Prop")).S.x; };
+    expect(box_size() == .5f);
+    const auto box = [&] { return named("Box"); };
+    switch_set(box(), "/World/Prop/Box", "shape", "tall");
+    expect(f.R.valid(prop) && kept_selection(box(), "/World/Prop/Box", "shape") == "tall");
+    // A viewport looking through a camera the switch reads again looks through the camera of the same prim.
+    const auto viewport = FirstViewport(f.R);
+    f.Do(action::view::SetLookThroughCamera{viewport, named("View")});
+    switch_set(prop, "/World/Prop", "size", "large");
+    expect(!f.R.valid(prop) && box_size() == 2.f && kept_selection(box(), "/World/Prop/Box", "shape") == "tall");
+    expect(named("View") != state::Null && LookThroughCamera(f.R, viewport) == named("View"));
+    f.Undo();
+    expect(f.R.valid(prop) && box_size() == .5f);
+    f.Redo();
 }
 
 void CheckLoadedLighting(Fixture &f) {
@@ -757,14 +799,27 @@ void LoadedDocuments(Fixture &f, const std::filesystem::path &package, bool mate
     auto &errors = f.R.Resources.get<action::Errors>().Messages;
     expect(std::ranges::none_of(errors, [](const std::string &e) { return e.starts_with("Error"); }));
     errors.clear();
+    if (material_ownership) {
+        // The save lists every material variant set, which a load reads as one.
+        std::vector<std::vector<usd::Token>> listed;
+        if (const auto stage = usd::Open(package); expect(stage.has_value())) {
+            for (const auto prim : usd::Descendants(usd::Root(*stage))) {
+                if (auto sets = usd::GetArray<usd::Token>(prim, "mesheditor:materialVariantSets")) listed.push_back(std::move(*sets));
+            }
+        }
+        expect(listed == std::vector<std::vector<usd::Token>>{{usd::Token{"finish"}, usd::Token{"alternate"}, usd::Token{"unbound"}}});
+    }
     const auto original_owners = SortedEntities(f.R.view<const ObjectMaterialVariants>());
     f.Do(action::io::Load{package});
     if (material_ownership) {
         for (const auto [owner, materials] : f.R.view<const ObjectMaterialVariants>().each()) {
             if (std::ranges::binary_search(original_owners, owner)) continue;
             const auto &sets = materials.Sets;
-            if (sets.size() != 2u || sets[0].Name != "finish" || sets[1].Name != "alternate") continue;
-            expect(sets[0].Selection == "Blue" && sets[1].Selection == "Red");
+            if (sets.size() != 3u || sets[0].Name != "finish" || sets[1].Name != "alternate" || sets[2].Name != "unbound") continue;
+            expect(sets[0].Selection == "Blue" && sets[1].Selection == "Red" && sets[2].Selection.empty());
+            // A set none of whose variants binds a material loads from its listing in mesheditor:materialVariantSets.
+            const auto plain = sets[2].Variants.find("Plain");
+            expect(plain != sets[2].Variants.end() && plain->second.empty());
             const auto variant = sets[1].Variants.find("Red");
             if (!expect(variant != sets[1].Variants.end() && variant->second.size() == 1u)) return;
             const auto [slot, red] = *variant->second.begin();
@@ -773,11 +828,11 @@ void LoadedDocuments(Fixture &f, const std::filesystem::path &package, bool mate
             const auto blue_index = MaterialIndexOf(f.R, stronger->second.at(slot)), red_index = MaterialIndexOf(f.R, red);
             expect(blue_index != 0u && red_index != 0u && blue_index != red_index);
             expect(PlacedMaterial(f, slot.Object) == blue_index);
-            f.Do(action::scene::SelectMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>("finish", "")});
+            f.Do(action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>("", "finish", "")});
             expect(PlacedMaterial(f, slot.Object) == red_index);
             return;
         }
-        expect(false) << "Missing roundtripped owner with both material sets";
+        expect(false) << "Missing roundtripped owner with its three material sets";
     }
 }
 

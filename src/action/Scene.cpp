@@ -10,6 +10,7 @@
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "scene/SceneGraph.h"
+#include "usd/SceneImport.h"
 #include "viewport/ViewportEvents.h"
 #include "viewport/ViewportScene.h"
 
@@ -76,9 +77,14 @@ void Apply(state::Registry &r, const Action &action) {
                     if (set->Variants.empty()) sets.erase(set);
                 });
             },
-            [&](const SelectMaterialVariant &a) {
+            [&](const SelectVariant &a) {
+                if (!a.Name || !r.valid(a.Owner)) return;
+                if (!a.Name->Prim.empty()) {
+                    if (const auto selected = usd::SelectVariant(r, a.Owner, a.Name->Prim, a.Name->Set, a.Name->Variant); !selected) Fail(r, std::format("Cannot select variant '{}' of set '{}': {}", a.Name->Variant, a.Name->Set, selected.error()));
+                    return;
+                }
                 const auto *materials = r.try_get<const ObjectMaterialVariants>(a.Owner);
-                if (!a.Name || !materials) return;
+                if (!materials) return;
                 const auto set = std::ranges::find(materials->Sets, a.Name->Set, &MaterialVariantSet::Name);
                 if (set == materials->Sets.end() || (!a.Name->Variant.empty() && !set->Variants.contains(a.Name->Variant))) return;
                 if (set->Selection == a.Name->Variant) return;

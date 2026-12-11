@@ -129,7 +129,7 @@ void SkinMeshes(state::Registry &r, const Scene &scene, std::span<const state::E
     }
 }
 
-void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity> objects, std::vector<std::pair<state::Entity, AnimationChannel>> material_channels, std::string name) {
+void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity> objects, std::vector<std::pair<state::Entity, AnimationChannel>> material_channels, std::string name, bool splice) {
     auto &animation = scene.Animation;
     std::vector<std::pair<state::Entity, AnimationChannel>> resolved;
     const auto add = [&](state::Entity e, ChannelTarget target, ChannelField field, std::vector<float> times, std::vector<float> values, const Transform *bone_rest) {
@@ -202,11 +202,14 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
     const auto &time = animation.Time;
     if (!resolved.empty()) {
         auto &animations = r.get_or_emplace<Animations>(state::Document);
-        const auto index = uint32_t(animations.Names.size());
-        if (index == 0) animations.Active = 0;
-        animations.Names.emplace_back(std::move(name));
+        const auto index = uint32_t(splice ? std::ranges::find(animations.Names, name) - animations.Names.begin() : animations.Names.size());
+        if (index == animations.Names.size()) {
+            if (index == 0) animations.Active = 0;
+            animations.Names.emplace_back(std::move(name));
+        }
         animation::InstallImportedChannels(r, index, resolved);
     }
+    if (splice) return;
     // Frame one shows the stage's start time code.
     const double seconds = time.End > time.Start ? (time.End - time.Start) / time.TimeCodesPerSecond : resolved.empty() ? 0.0 :
                                                                                                                           double(animation::LastKeySeconds(r));

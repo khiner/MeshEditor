@@ -30,6 +30,7 @@
 #include "ui/ChoiceCombo.h"
 #include "ui/GoTo.h"
 #include "ui/ItemList.h"
+#include "usd/Kept.h"
 #include "viewport/FrameState.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/RenderExtent.h"
@@ -154,9 +155,32 @@ void MetaTable(const char *id, std::initializer_list<const char *> cols, size_t 
     }
     EndTable();
 }
-void RenderObjectMaterialVariants(const state::Registry &r, state::Entity owner) {
-    if (r.all_of<CopyOf>(owner) || !CollapsingHeader("Material variants")) return;
+// The variant sets of the prims the object loaded from, each switched by reading its prims again, and its material variant sets.
+// The sets of a native prototype's prims belong to every instance of it.
+void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool edits_materials) {
+    const auto *kept = r.all_of<Path>(owner) ? r.try_get<const usd::KeptPrims>(owner) : nullptr;
+    const auto switchable = [](const auto &entry) { return !entry.second.VariantSets.empty() && !entry.first.starts_with("/__Prototype"); };
+    const auto held = kept ? std::ranges::count_if(kept->Prims, switchable) : 0;
+    if (r.all_of<CopyOf>(owner) || (!edits_materials && held == 0) || !CollapsingHeader("Variants")) return;
     PushID(int(state::Index(owner)));
+    const auto none = [](const std::string &variant) { return variant.empty() ? std::string{"None"} : variant; };
+    if (held > 0) {
+        for (const auto &[prim, kept_prim] : kept->Prims | std::views::filter(switchable)) {
+            for (const auto &[set, kept_set] : kept_prim.VariantSets) {
+                // An object holding the sets of several prims names each set's prim.
+                const auto label = held > 1 ? std::format("{} ({})", set, prim.substr(prim.rfind('/') + 1u)) : set;
+                std::vector<std::string> choices{""};
+                choices.append_range(kept_set.Variants);
+                PushID(prim.c_str());
+                ui::ChoiceCombo(label.c_str(), kept_set.Selection, choices, none, [&](const std::string &variant) { action::Emit(action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>(prim, set, variant)}); });
+                PopID();
+            }
+        }
+    }
+    if (!edits_materials) {
+        PopID();
+        return;
+    }
     const auto *data = r.try_get<const ObjectMaterialVariants>(owner);
     std::vector<state::Entity> targets = ObjectClosure(r, owner);
     if (const auto *instance = r.try_get<const Instance>(owner)) targets.append_range(SubgraphClosure(r, instance->SubgraphEntity));
@@ -226,7 +250,7 @@ void RenderObjectMaterialVariants(const state::Registry &r, state::Entity owner)
             if (!TreeNode(name.c_str())) continue;
             std::vector<std::string> selections{""};
             for (const auto &[variant, _] : set.Variants) selections.push_back(variant);
-            ui::ChoiceCombo("Selection", set.Selection, selections, [](const std::string &variant) { return variant.empty() ? std::string{"None"} : variant; }, [&](const std::string &variant) { action::Emit(action::scene::SelectMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>(name, variant)}); });
+            ui::ChoiceCombo("Selection", set.Selection, selections, none, [&](const std::string &variant) { action::Emit(action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>("", name, variant)}); });
             if (!set.Selection.empty()) {
                 if (Button("Remove selected variant")) action::Emit(action::scene::DefineMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>(name, set.Selection), true});
                 if (const auto selected = set.Variants.find(set.Selection); selected != set.Variants.end()) edit_bindings(name, &selected->second);
@@ -490,7 +514,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
             }
         }
     }
-    if (is_mesh_object || object_type == ObjectType::Empty) RenderObjectMaterialVariants(r, active_entity);
+    RenderObjectVariants(r, active_entity, is_mesh_object || object_type == ObjectType::Empty);
     if (HasLens(r, active_entity)) {
         if (CollapsingHeader("Camera")) {
             RenderCameraLensFields(r, active_entity, explicit_target);

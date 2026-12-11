@@ -173,7 +173,13 @@ template<Flat T> struct Array {
     explicit Array(UsdArrayView view) : Holder{view.Holder}, Elements{static_cast<const T *>(view.Data), size_t(view.Count)} {}
 };
 
-std::optional<Stage> Open(const std::filesystem::path &, bool load_payloads = true);
+// A variant set's selection at a prim, with an empty variant selecting none.
+struct VariantChoice {
+    std::string Prim, Set, Variant;
+    bool operator==(const VariantChoice &) const = default;
+};
+// Opens the stage with the selections in its session layer, which are stronger than every opinion of its layers.
+std::optional<Stage> Open(const std::filesystem::path &, bool load_payloads = true, std::span<const VariantChoice> selections = {});
 // A stage over the stage's root layer, whose variant selections go into a new in-memory root layer and leave the stage's layers unchanged.
 // The root layer holds an over at each prim given, so a selection at one recomposes the stage once.
 std::optional<Stage> OpenOver(const Stage &, std::span<const Prim>);
