@@ -3233,17 +3233,25 @@ std::vector<std::optional<uint32_t>> Realize(state::Registry &r, std::span<const
     return realized;
 }
 
-void PublishInstances(state::Registry &r, state::Entity mesh_entity, state::Entity instanced, std::span<const Transform> transforms, state::Entity prototype = state::Null) {
+// Adds an object the graph generates below the object at the placement, which draws the instanced geometry, or with a prototype has an Instance of that scene subgraph.
+state::Entity Generate(state::Registry &r, state::Entity object, const Transform &placement, state::Entity instanced, state::Entity prototype) {
+    const auto e = prototype == state::Null ? r.create() : AddGeneratedInstance(r, object, prototype, placement);
+    if (prototype == state::Null) {
+        r.emplace<Transform>(e, placement);
+        SetParent(r, e, object);
+        r.emplace<ObjectGeometry>(e, instanced);
+        EmplaceObject(r, e, ObjectType::Mesh);
+    }
+    ApplyVisibility(r, e);
+    return e;
+}
+
+// Places a set of the instances at the transforms below each of the objects, which draw the mesh and are no copies, sorted.
+// A copy shows copies of the objects its source places.
+void PublishInstances(state::Registry &r, state::Entity mesh_entity, std::span<const state::Entity> objects, state::Entity instanced, std::span<const Transform> transforms, state::Entity prototype = state::Null) {
     const auto *current = r.try_get<const GraphInstances>(mesh_entity);
     if (!current && transforms.empty()) return;
     const auto previous = current ? current->Entities : std::vector<state::Entity>{};
-    std::vector<state::Entity> objects;
-    if (!transforms.empty()) {
-        for (const auto [e, geometry] : std::as_const(r).view<const ObjectGeometry>().each()) {
-            if (geometry.Entity == mesh_entity) objects.push_back(e);
-        }
-    }
-    std::ranges::sort(objects);
     const auto count = uint32_t(transforms.size());
     std::vector<state::Entity> published(objects.size() * count, state::Null), extras;
     std::vector<uint32_t> kept(objects.size(), 0u);
@@ -3256,18 +3264,6 @@ void PublishInstances(state::Registry &r, state::Entity mesh_entity, state::Enti
         else extras.push_back(e);
     }
     Destroy(r, extras);
-    // A published object draws the instanced geometry, or with a prototype has an Instance of that scene subgraph.
-    const auto publish = [&](state::Entity object, const Transform &placement) {
-        const auto e = prototype == state::Null ? r.create() : AddGeneratedInstance(r, object, prototype, placement);
-        if (prototype == state::Null) {
-            r.emplace<Transform>(e, placement);
-            SetParent(r, e, object);
-            r.emplace<ObjectGeometry>(e, instanced);
-            EmplaceObject(r, e, ObjectType::Mesh);
-        }
-        ApplyVisibility(r, e);
-        return e;
-    };
     for (uint32_t o = 0u; o < objects.size(); ++o) {
         for (uint32_t i = 0u; i < count; ++i) {
             auto &e = published[o * count + i];
@@ -3276,7 +3272,7 @@ void PublishInstances(state::Registry &r, state::Entity mesh_entity, state::Enti
                 e = state::Null;
             }
             if (e == state::Null) {
-                e = publish(objects[o], transforms[i]);
+                e = Generate(r, objects[o], transforms[i], instanced, prototype);
                 continue;
             }
             if (prototype != state::Null) SetInstanceSubgraph(r, e, prototype);
@@ -3286,6 +3282,28 @@ void PublishInstances(state::Registry &r, state::Entity mesh_entity, state::Enti
     }
     if (published.empty()) r.remove<GraphInstances>(mesh_entity);
     else if (previous != published) r.emplace_or_replace<GraphInstances>(mesh_entity, std::move(published));
+}
+
+// Places below each of the objects that draw the mesh and hold no set a set like the first object's set of the instances the mesh's graph publishes, where every published instance is still there.
+void PlaceSets(state::Registry &r, state::Entity mesh_entity, std::span<const state::Entity> objects) {
+    auto published = r.get<const GraphInstances>(mesh_entity).Entities;
+    const auto first = ParentOrNull(r, published.front());
+    const auto count = size_t(std::ranges::find_if(published, [&](state::Entity e) { return ParentOrNull(r, e) != first; }) - published.begin());
+    const auto *instance = r.try_get<const Instance>(published.front());
+    const auto prototype = instance ? instance->SubgraphEntity : state::Null;
+    const auto instanced = instance ? state::Null : r.get<const ObjectGeometry>(published.front()).Entity;
+    auto holding = published | std::views::transform([&](state::Entity e) { return ParentOrNull(r, e); }) | std::ranges::to<std::vector>();
+    SortUnique(holding);
+    for (const auto object : objects) {
+        if (std::ranges::binary_search(holding, object)) continue;
+        for (size_t i = 0u; i < count; ++i) {
+            const auto placement = r.get<const Transform>(published[i]);
+            published.push_back(Generate(r, object, placement, instanced, prototype));
+        }
+    }
+    // The sets stay in the order of their objects, as a cook publishes them.
+    std::ranges::stable_sort(published, {}, [&](state::Entity e) { return ParentOrNull(r, e); });
+    r.replace<GraphInstances>(mesh_entity, std::move(published));
 }
 
 state::Entity OwnMesh(state::Registry &r, state::Entity mesh_entity, uint32_t record) {
@@ -3824,7 +3842,7 @@ void FinishChain(state::Registry &r, const PathRun &run) {
     ReleasePrefixed(meshes, run.Record, OutputPrefix);
     if (run.Replaced != InvalidOffset && run.Replaced != run.Start && meshes.TryGet(run.Replaced)) ReleaseReplaced(r, run.Replaced);
     OwnMesh(r, run.Mesh, InvalidOffset);
-    PublishInstances(r, run.Mesh, state::Null, {});
+    PublishInstances(r, run.Mesh, {}, state::Null, {});
     PublishCooked(r, run.Mesh, run.Record, run.Faulted ? NodePath{} : NodePath{std::from_range, PathOf(*run.Plan, run.Path.back())}, run.Rendered, run.Reuse == TopologyReuse::Restored || run.Record != run.Start || TopologyRevisions(meshes, run.Record) != run.Topology);
 }
 
@@ -4451,13 +4469,27 @@ std::vector<uint32_t> FinishGraphs(state::Registry &r, std::span<GraphCook> cook
         }
     }
     meshes.Release(released);
+    // The objects drawing each mesh that places instances, apart from copies, sorted by mesh and then by object, from one pass over the objects.
+    std::vector<state::Entity> placing;
+    for (uint32_t i = 0u; i < cooks.size(); ++i) {
+        if (publishes(cooks[i]) && !transforms[i].empty()) placing.push_back(cooks[i].Mesh);
+    }
+    SortUnique(placing);
+    std::vector<std::pair<state::Entity, state::Entity>> drawing;
+    if (!placing.empty()) {
+        for (const auto [e, geometry] : std::as_const(r).view<const ObjectGeometry>(state::Exclude<CopyOf>).each()) {
+            if (std::ranges::binary_search(placing, geometry.Entity)) drawing.emplace_back(geometry.Entity, e);
+        }
+        std::ranges::sort(drawing);
+    }
     for (uint32_t i = 0u; i < cooks.size(); ++i) {
         const auto &cook = cooks[i];
         const auto &[result, published] = results[i];
         if (!publishes(cook)) continue;
         const auto owned = OwnMesh(r, cook.Mesh, owns[i] ? published->Instance : InvalidOffset);
-        PublishInstances(r, cook.Mesh, owns[i] ? owned : published ? published->MeshEntity :
-                                                                     state::Null,
+        const auto objects = std::ranges::equal_range(drawing, cook.Mesh, {}, &std::pair<state::Entity, state::Entity>::first) | std::views::values | std::ranges::to<std::vector>();
+        PublishInstances(r, cook.Mesh, objects, owns[i] ? owned : published ? published->MeshEntity :
+                                                                              state::Null,
                          transforms[i], published ? published->Prototype : state::Null);
         PublishCooked(r, cook.Mesh, result, {}, false, true);
     }
@@ -4799,7 +4831,7 @@ void RegisterGraphHandlers(state::Registry &r) {
     auto &inputs = changes.Inputs.bind(r);
     inputs.on<MeshGeometryDirty>(On::Create).on<MeshPositionsChanged>(On::Create);
     inputs.on<InlineSelection>(On::Create | On::Update | On::Destroy);
-    inputs.on<ObjectGeometry>(On::Create).on<SceneParent>(On::Destroy);
+    inputs.on<ObjectGeometry>(On::Create | On::Update).on<SceneParent>(On::Destroy);
     changes.Moved.bind(r, state::Clearing::Explicit).on<Transform>(On::Update).on<PosedLocal>(On::Create | On::Update | On::Destroy).on<SceneParent>(On::Create | On::Destroy);
     ForEachKind([&]<typename K> { inputs.on<K>(On::Update); });
 }
@@ -5215,8 +5247,16 @@ void SettleChanges(state::Registry &r, EventPass pass) {
     }
     SortUnique(inputs);
     const auto input = [&](state::Entity e) { return std::ranges::binary_search(inputs, e); };
+    // A graph cooks where a published instance changed, or where one hangs below an object that draws another geometry now.
     for (const auto [e, published] : std::as_const(r).view<const GraphInstances>().each()) {
-        if (std::ranges::any_of(published.Entities, input)) {
+        const auto changed = [&](state::Entity instance) {
+            if (input(instance)) return true;
+            const auto parent = r.valid(instance) ? ParentOrNull(r, instance) : state::Null;
+            if (!input(parent)) return false;
+            const auto *geometry = r.try_get<const ObjectGeometry>(parent);
+            return !geometry || geometry->Entity != e;
+        };
+        if (std::ranges::any_of(published.Entities, changed)) {
             cooked.push_back(e);
             authored.push_back(e);
         }
@@ -5225,12 +5265,22 @@ void SettleChanges(state::Registry &r, EventPass pass) {
         const auto [first, last] = std::ranges::equal_range(readers, source, {}, &std::pair<state::Entity, state::Entity>::first);
         return std::ranges::subrange(first, last);
     };
+    // An object that draws a graph's instances and holds no set of them, such as a new object or one that draws another geometry now, places a set like the other objects' sets.
+    // A copy shows copies of its source's instead.
+    // The graph cooks for the object only where an instance it published is gone.
+    std::vector<std::pair<state::Entity, state::Entity>> placing;
     for (const auto e : inputs) {
-        if (const auto *geometry = r.try_get<const ObjectGeometry>(e); geometry && r.all_of<GraphInstances>(geometry->Entity)) {
+        const auto *geometry = r.try_get<const ObjectGeometry>(e);
+        const auto *published = geometry && !r.all_of<CopyOf>(e) ? r.try_get<const GraphInstances>(geometry->Entity) : nullptr;
+        if (!published) continue;
+        if (std::ranges::all_of(published->Entities, [&](state::Entity instance) { return r.valid(instance); })) {
+            placing.emplace_back(geometry->Entity, e);
+        } else {
             cooked.push_back(geometry->Entity);
             authored.push_back(geometry->Entity);
         }
     }
+    std::ranges::sort(placing);
     // A graph whose placing objects moved cooks only when the motion changed one of its Boolean nodes' placements.
     // An edit that cooked in its own pass then does not cook again for the world transform it published.
     std::vector<state::Entity> moved;
@@ -5289,6 +5339,10 @@ void SettleChanges(state::Registry &r, EventPass pass) {
     // A graph that the time alone reaches, without an authored change of its own or of what it reads, is a time cook.
     auto &time_cooks = r.Resources.get<TimeCooks>().Meshes;
     std::ranges::set_difference(cooked, authored, std::back_inserter(time_cooks));
+    // A graph that cooks publishes the new objects' sets with the others.
+    for (const auto drawing : placing | std::views::chunk_by([](const auto &a, const auto &b) { return a.first == b.first; })) {
+        if (const auto mesh = drawing.front().first; !std::ranges::binary_search(cooked, mesh)) PlaceSets(r, mesh, drawing | std::views::values | std::ranges::to<std::vector>());
+    }
     if (order.empty()) {
         handle();
         return;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "armature/BoneId.h"
 #include "selection/Selection.h"
 
 constexpr uint32_t ElementStateSelected{1u << 0}, ElementStateActive{1u << 1};
@@ -21,6 +22,14 @@ struct AdditiveBoxSelectBaseline {
 // Excite uses edit-selection storage temporarily and restores this authoritative edit domain on return to Edit mode.
 struct ExciteSelectionBaseline {
     Element Mode{Element::None};
+};
+
+// The bones of the armature object to select with the parts once the instances publish, which gives a copy its bones.
+// The last bone becomes active.
+struct PendingBoneSelection {
+    state::Entity ArmatureObjectEntity;
+    std::vector<BoneId> Bones;
+    BoneSelection Parts;
 };
 
 // Object/bone box-select awaiting GPU resolution against current scene state.

@@ -6,22 +6,43 @@
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 
+std::vector<state::Entity> GeneratedBelow(const state::Registry &r, state::Entity object) {
+    std::vector<state::Entity> below;
+    if (const auto *copy = r.try_get<const CopyOf>(object)) {
+        if (const auto *instance = r.try_get<const Instance>(copy->ObjectEntity)) {
+            for (const auto source : GeneratedBelow(r, copy->SourceEntity))
+                if (const auto e = CopyFor(instance->Copies, source); e != source) below.push_back(e);
+        }
+    } else if (const auto *geometry = r.try_get<const ObjectGeometry>(object)) {
+        if (const auto *generated = r.try_get<const graph::GraphInstances>(geometry->Entity)) {
+            for (const auto e : generated->Entities)
+                if (ParentOrNull(r, e) == object) below.push_back(e);
+        }
+    }
+    std::ranges::sort(below);
+    return below;
+}
+
 namespace {
 // A part belongs to the object above it: a sub-element, a bone or its joints, or a copy an instance shows.
 bool IsPart(const state::Registry &r, state::Entity e) {
     return !r.all_of<ObjectKind>(e) || r.any_of<SubElementOf, BoneSubPartOf, BoneJoint, CopyOf>(e);
 }
-// Appends what each entity from `first` brings with it: its parts, or with `descendants` each of its children, and its armature's joints.
-// The instances a graph generates below its object stay out, since the copy's own graph generates them.
-void Close(const state::Registry &r, std::vector<state::Entity> &closure, size_t first, bool descendants) {
-    for (size_t i = first; i < closure.size(); ++i) {
+// What a closure takes below each of its entities besides the entity's parts and its armature's joints.
+enum class Below : uint8_t {
+    Parts, // Nothing else
+    Generated, // The objects GeneratedBelow gives
+    Descendants, // Every other child
+};
+// Appends what each entity of the closure brings with it.
+void Close(const state::Registry &r, std::vector<state::Entity> &closure, Below below) {
+    for (size_t i = 0; i < closure.size(); ++i) {
         const auto e = closure[i];
         if (!r.valid(e)) continue;
-        const auto *object = r.try_get<const ObjectGeometry>(e);
-        const auto *generated = object ? r.try_get<const graph::GraphInstances>(object->Entity) : nullptr;
+        const auto generated = GeneratedBelow(r, e);
+        if (below == Below::Generated) closure.append_range(generated);
         for (const auto child : Children{&r, e}) {
-            if (generated && std::ranges::contains(generated->Entities, child)) continue;
-            if (descendants || IsPart(r, child)) closure.push_back(child);
+            if (!std::ranges::binary_search(generated, child) && (below == Below::Descendants || IsPart(r, child))) closure.push_back(child);
         }
         if (const auto *arm = r.try_get<const ArmatureObject>(e)) closure.push_back(arm->JointEntity);
         if (const auto *joints = r.try_get<const BoneJointEntities>(e)) {
@@ -111,15 +132,19 @@ std::vector<state::Entity> SubgraphObjects(const state::Registry &r, state::Enti
 }
 
 std::vector<state::Entity> ObjectsWithParts(const state::Registry &r, std::vector<state::Entity> objects) {
-    Close(r, objects, 0u, false);
+    Close(r, objects, Below::Parts);
     return objects;
 }
 
-std::vector<state::Entity> SubgraphClosure(const state::Registry &r, state::Entity subgraph) { return ObjectsWithParts(r, SubgraphObjects(r, subgraph)); }
+std::vector<state::Entity> SubgraphClosure(const state::Registry &r, state::Entity subgraph) {
+    auto closure = SubgraphObjects(r, subgraph);
+    Close(r, closure, Below::Generated);
+    return closure;
+}
 
 std::vector<state::Entity> ObjectClosure(const state::Registry &r, state::Entity object) {
     std::vector<state::Entity> closure{object};
-    Close(r, closure, 0u, true);
+    Close(r, closure, Below::Descendants);
     return closure;
 }
 

@@ -44,9 +44,9 @@ using Change = InstanceChanges::Change;
 // A restore brings back instances as they were published.
 template<typename T> void Changed(state::Registry &r, state::Entity e) {
     auto &changes = r.Resources.get<InstanceChanges>();
-    if (r.Restoring) return;
+    if (r.Restoring || changes.Publishing) return;
     if constexpr (std::same_as<T, Instance> || std::same_as<T, graph::InstanceOnPoints>) changes.Uses = true;
-    if (!changes.Publishing && !r.view<const Instance>().empty()) changes.Values.emplace_back(e, state::Slot<T>);
+    if (!r.view<const Instance>().empty()) changes.Values.emplace_back(e, state::Slot<T>);
 }
 // An action writes a value a copy shows to the copy's source, or to its instance's port, and publication writes the copy.
 template<typename T> void Written(state::Registry &r, state::Entity e) {
@@ -97,7 +97,10 @@ void SetPortValues(state::Registry &r, const Instance &instance, std::span<const
 // A holder with an Instance stores the copies there and has its port values set on them.
 // A copy whose source's parent has a copy hangs below that copy, and any other object's copy hangs below `top`, or has no parent for none.
 // `resync` copies every value again.
+// The instance changes leave out the writes it makes.
 std::vector<state::Entity> Publish(state::Registry &r, state::Entity holder, state::Entity top, std::vector<SourceCopy> &copies, std::span<const state::Entity> closure, std::span<const Change> changes, bool resync = false) {
+    auto &publishing = r.Resources.get<InstanceChanges>().Publishing;
+    publishing = true;
     const auto before = copies;
     const auto removed = ReconcileCopies(r, copies, closure);
     const bool reshaped = copies != before;
@@ -163,21 +166,8 @@ std::vector<state::Entity> Publish(state::Registry &r, state::Entity holder, sta
     // A removed copy that the subgraph of another instance holds is no longer a copy of this one.
     for (const auto e : removed) r.remove<CopyOf>(e);
     Destroy(r, removed);
+    publishing = false;
     return moved;
-}
-// Publishes without recording the changes the publication makes.
-std::vector<state::Entity> PublishNow(state::Registry &r, state::Entity holder, state::Entity top, std::vector<SourceCopy> &copies, std::span<const state::Entity> closure) {
-    auto &changes = r.Resources.get<InstanceChanges>();
-    const bool publishing = std::exchange(changes.Publishing, true);
-    auto moved = Publish(r, holder, top, copies, closure, {});
-    changes.Publishing = publishing;
-    return moved;
-}
-// Gives the object an Instance of the scene subgraph with the port values, and makes its copies.
-void Attach(state::Registry &r, state::Entity object, state::Entity subgraph, std::vector<graph::PortValue> values = {}) {
-    r.emplace<Instance>(object, subgraph, std::move(values));
-    std::vector<SourceCopy> copies;
-    PublishNow(r, object, object, copies, SubgraphClosure(r, subgraph));
 }
 // Whether the subgraph is the other or a subgraph inside it.
 bool Within(const state::Registry &r, state::Entity subgraph, state::Entity other) {
@@ -195,12 +185,12 @@ void Reset(InstanceChanges &changes, state::Registry &) {
 bool IsSceneSubgraph(const state::Registry &r, state::Entity e) {
     if (!r.valid(e) || !r.all_of<graph::SubgraphItems>(e)) return false;
     const auto root = graph::GraphRoot(r, e);
-    return r.valid(root) && (r.all_of<Scene>(root) || (root == state::Document && !SubgraphClosure(r, e).empty()));
+    return r.valid(root) && (r.all_of<Scene>(root) || (root == state::Document && !SubgraphObjects(r, e).empty()));
 }
 
 state::Entity AddInstance(state::Registry &r, state::Entity subgraph, const ObjectCreateInfo &info, std::vector<graph::PortValue> values) {
     const auto object = AddEmpty(r, info);
-    Attach(r, object, subgraph, std::move(values));
+    r.emplace<Instance>(object, subgraph, std::move(values));
     return object;
 }
 
@@ -211,7 +201,7 @@ state::Entity AddGeneratedInstance(state::Registry &r, state::Entity parent, sta
     EmplaceObject(r, object, ObjectType::Empty);
     r.emplace<Visibility>(object);
     EmplaceUniqueName(r, object, NameStem(GetName(r, subgraph)));
-    Attach(r, object, subgraph);
+    r.emplace<Instance>(object, subgraph);
     return object;
 }
 
@@ -223,7 +213,7 @@ void SetInstanceSubgraph(state::Registry &r, state::Entity object, state::Entity
     r.remove<Instance>(object);
     for (const auto e : removed) r.remove<CopyOf>(e);
     Destroy(r, removed);
-    Attach(r, object, subgraph);
+    r.emplace<Instance>(object, subgraph);
 }
 
 void PublishSubgraphInstances(state::Registry &r) {
@@ -235,42 +225,74 @@ void PublishSubgraphInstances(state::Registry &r) {
         changes.Values.clear();
         return;
     }
-    auto values = std::move(changes.Values);
+    auto values = std::exchange(changes.Values, {});
     SortUnique(values);
-    const auto instances = SortedEntities(r.view<const Instance>());
-    // An instance publishes after each instance whose copies it copies.
-    std::vector<state::Entity> ordered, visiting;
-    const auto visit = [&](auto &&self, state::Entity instance) -> void {
-        if (std::ranges::contains(ordered, instance) || std::ranges::contains(visiting, instance)) return;
-        visiting.push_back(instance);
-        for (const auto &pair : r.get<const Instance>(instance).Copies) {
-            if (r.all_of<Instance>(pair.SourceEntity)) self(self, pair.SourceEntity);
-            else if (const auto *binding = r.try_get<const CopyOf>(pair.SourceEntity); binding && binding->ObjectEntity != instance) self(self, binding->ObjectEntity);
+    // A subgraph's level is one above the highest level of the subgraphs that its objects and the objects their graphs generate use, or zero for none.
+    // An instance copies the copies of instances at lower levels only, so the levels publish in order and the instances of one level publish independently.
+    std::unordered_map<state::Entity, uint32_t> levels;
+    const auto level_of = [&](this const auto &self, state::Entity subgraph) -> uint32_t {
+        if (const auto found = levels.find(subgraph); found != levels.end()) return found->second;
+        levels.emplace(subgraph, 0u);
+        uint32_t level = 0;
+        auto objects = r.valid(subgraph) && r.all_of<graph::SubgraphItems>(subgraph) ? SubgraphObjects(r, subgraph) : std::vector<state::Entity>{};
+        for (size_t i = 0; i < objects.size(); ++i) {
+            for (const auto used : UsedSubgraphs(r, objects[i])) level = std::max(level, self(used) + 1u);
+            objects.append_range(GeneratedBelow(r, objects[i]));
         }
-        visiting.pop_back();
-        ordered.push_back(instance);
+        return levels[subgraph] = level;
     };
-    for (const auto instance : instances) visit(visit, instance);
+    std::vector<std::pair<uint32_t, state::Entity>> ordered;
+    for (const auto [instance, held] : r.view<const Instance>().each()) ordered.emplace_back(level_of(held.SubgraphEntity), instance);
+    std::ranges::sort(ordered);
     // The subgraphs whose items changed, and the instances that copied every value again.
     std::vector<state::Entity> regrouped, resynced;
     for (const auto &change : values)
         if (change.Type == state::Slot<graph::SubgraphItems>) regrouped.push_back(change.Entity);
-    changes.Publishing = true;
-    for (const auto instance : ordered) {
-        if (!r.all_of<Instance>(instance)) continue;
+    // Each subgraph's closure, taken once its level publishes, when the copies of the instances it holds are complete.
+    std::unordered_map<state::Entity, std::vector<state::Entity>> closures;
+    const auto closure_of = [&](state::Entity subgraph) -> const std::vector<state::Entity> & {
+        auto [at, added] = closures.try_emplace(subgraph);
+        if (added) at->second = SubgraphClosure(r, subgraph);
+        return at->second;
+    };
+    // The changes of the copies that a level's publications make, which the next level reads as changes of its sources.
+    std::vector<Change> propagated;
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        const auto instance = ordered[i].second;
+        if (i > 0 && ordered[i - 1].first != ordered[i].first && !propagated.empty()) {
+            SortUnique(propagated);
+            const auto merged = values.size();
+            values.append_range(std::exchange(propagated, {}));
+            std::ranges::inplace_merge(values, values.begin() + merged);
+            values.erase(std::ranges::unique(values).begin(), values.end());
+        }
         auto copies = r.get<const Instance>(instance).Copies;
         const auto subgraph = r.get<const Instance>(instance).SubgraphEntity;
-        const auto affected = [&](const auto &change) {
-            return CopyFor(copies, change.Entity) != change.Entity || (change.Type == state::Slot<SceneParent> && CopyFor(copies, ParentOrNull(r, change.Entity)) != ParentOrNull(r, change.Entity));
+        const bool revalued = std::ranges::binary_search(values, Change{instance, state::Slot<Instance>});
+        // A new instance copies its subgraph's closure, and the change that made it reaches each instance that copies it.
+        if (copies.empty() && revalued) {
+            Publish(r, instance, instance, copies, closure_of(subgraph), {});
+            continue;
+        }
+        // A change reaches the instance when its entity is a source, or a new child of one.
+        // The test walks the shorter of the changes and the copies.
+        const auto affected = [&] {
+            if (values.size() <= copies.size()) return std::ranges::any_of(values, [&](const auto &change) {
+                const auto parent = change.Type == state::Slot<SceneParent> ? ParentOrNull(r, change.Entity) : state::Null;
+                return CopyFor(copies, change.Entity) != change.Entity || CopyFor(copies, parent) != parent;
+            });
+            return std::ranges::any_of(copies, [&](const auto &pair) {
+                const auto at = std::ranges::lower_bound(values, pair.SourceEntity, {}, &Change::Entity);
+                return (at != values.end() && at->Entity == pair.SourceEntity) || std::ranges::any_of(Children{&r, pair.SourceEntity}, [&](state::Entity child) { return std::ranges::binary_search(values, Change{child, state::Slot<SceneParent>}); });
+            });
         };
         // A changed interface, or a source instance that copied every value again, copies every value again.
-        const bool resync = std::ranges::binary_search(values, Change{subgraph, state::Slot<graph::SubgraphInterface>}) || std::ranges::any_of(copies, [&](const auto &pair) {
+        const bool resync = std::ranges::binary_search(values, Change{subgraph, state::Slot<graph::SubgraphInterface>}) || (!resynced.empty() && std::ranges::any_of(copies, [&](const auto &pair) {
                                 const auto *source = r.try_get<const CopyOf>(pair.SourceEntity);
                                 return source && std::ranges::contains(resynced, source->ObjectEntity);
-                            });
-        const bool revalued = std::ranges::binary_search(values, Change{instance, state::Slot<Instance>});
+                            }));
         const bool reshaped = std::ranges::any_of(regrouped, [&](state::Entity changed) { return Within(r, changed, subgraph); });
-        if (!resync && !revalued && !reshaped && !std::ranges::any_of(values, affected)) continue;
+        if (!resync && !revalued && !reshaped && !affected()) continue;
         // A use that set or cleared a port value copies each promoted field again before the values it still holds apply.
         std::vector<Change> revalues;
         if (revalued) {
@@ -281,21 +303,17 @@ void PublishSubgraphInstances(state::Registry &r) {
             }
             SortUnique(revalues);
         }
-        const auto moved = Publish(r, instance, instance, copies, SubgraphClosure(r, subgraph), revalued ? revalues : values, resync);
+        const auto &seen = revalued ? revalues : values;
+        const auto moved = Publish(r, instance, instance, copies, closure_of(subgraph), seen, resync);
         if (resync) resynced.push_back(instance);
         // Each change of a source is a change of its copy for the instances that copy this one's copies.
-        const auto count = revalued ? revalues.size() : values.size();
-        const auto seen = [&](size_t i) { return revalued ? revalues[i] : values[i]; };
         size_t change = 0;
         for (const auto &m : copies) {
-            while (change < count && seen(change).Entity < m.SourceEntity) ++change;
-            for (; change < count && seen(change).Entity == m.SourceEntity; ++change) values.push_back({m.CopyEntity, seen(change).Type});
+            while (change < seen.size() && seen[change].Entity < m.SourceEntity) ++change;
+            for (; change < seen.size() && seen[change].Entity == m.SourceEntity; ++change) propagated.push_back({m.CopyEntity, seen[change].Type});
         }
-        for (const auto e : moved) values.push_back({e, state::Slot<SceneParent>});
-        SortUnique(values);
+        for (const auto e : moved) propagated.push_back({e, state::Slot<SceneParent>});
     }
-    changes.Publishing = false;
-    changes.Values.clear();
 }
 
 void UnplaceSubgraph(state::Registry &r, state::Entity subgraph) {
@@ -305,10 +323,8 @@ void UnplaceSubgraph(state::Registry &r, state::Entity subgraph) {
     std::vector<state::Entity> detached;
     for (const auto e : closure) {
         if (const auto parent = ParentOrNull(r, e); parent != state::Null && !held(parent)) detached.push_back(e);
-        const auto *object = r.try_get<const ObjectGeometry>(e);
-        const auto *generated = object ? r.try_get<const graph::GraphInstances>(object->Entity) : nullptr;
         for (const auto child : Children{&r, e}) {
-            if (!held(child) && (!generated || !std::ranges::contains(generated->Entities, child))) detached.push_back(child);
+            if (!held(child)) detached.push_back(child);
         }
     }
     for (const auto e : detached) SetParent(r, e, state::Null);
@@ -488,9 +504,7 @@ state::Entity GraphShowing(const state::Registry &r, state::Entity object) {
 state::Entity MakeInstanceUnique(state::Registry &r, state::Entity instance) {
     const auto placed = [&] {
         if (!r.valid(instance) || !r.all_of<Instance>(instance) || r.all_of<CopyOf>(instance)) return false;
-        const auto *producer = r.try_get<const ObjectGeometry>(ParentOrNull(r, instance));
-        const auto *generated = producer ? r.try_get<const graph::GraphInstances>(producer->Entity) : nullptr;
-        return !generated || !std::ranges::contains(generated->Entities, instance);
+        return !std::ranges::binary_search(GeneratedBelow(r, ParentOrNull(r, instance)), instance);
     };
     if (!placed()) {
         action::Fail(r, "Choose an object with an Instance, placed in a scene");
@@ -501,6 +515,19 @@ state::Entity MakeInstanceUnique(state::Registry &r, state::Entity instance) {
     // The copies of the subgraph's own entities become objects of their own.
     auto own = copies;
     std::erase_if(own, [&](const auto &pair) { return r.all_of<CopyOf>(pair.SourceEntity); });
+    // The copies of the objects their graphs generate go, with the copies those objects' Instances show, since the graphs the new objects draw generate their own.
+    std::vector<state::Entity> generated, dropped;
+    for (const auto &pair : own) generated.append_range(GeneratedBelow(r, pair.SourceEntity));
+    std::ranges::sort(generated);
+    const auto generates = [&](state::Entity source) {
+        const auto *copy = r.try_get<const CopyOf>(source);
+        return std::ranges::binary_search(generated, copy ? copy->ObjectEntity : source);
+    };
+    for (const auto &pair : copies)
+        if (generates(pair.SourceEntity)) dropped.push_back(pair.CopyEntity);
+    std::erase_if(own, [&](const auto &pair) { return generates(pair.SourceEntity); });
+    for (const auto e : dropped) r.remove<CopyOf>(e);
+    Destroy(r, dropped);
     // The copy of an object with an Instance has an Instance of the same subgraph with the same port values.
     // The copies of that Instance's copies are its copies.
     for (const auto &pair : own) {
@@ -552,7 +579,7 @@ std::vector<std::vector<state::Entity>> DuplicateObjects(state::Registry &r, std
             const auto *copy = r.try_get<const CopyOf>(e);
             return copy && std::ranges::binary_search(instances, copy->ObjectEntity);
         });
-        PublishNow(r, holders.emplace_back(r.create()), state::Null, held.emplace_back(), closure);
+        Publish(r, holders.emplace_back(r.create()), state::Null, held.emplace_back(), closure, {});
         if (!linked) AppendGraphRecords(r, held.back(), records);
     }
     const auto clones = CloneRecords(r, records);
@@ -563,7 +590,7 @@ std::vector<std::vector<state::Entity>> DuplicateObjects(state::Registry &r, std
         Detach(r, copies, clone, linked);
         for (const auto &pair : copies) {
             const auto *instance = r.try_get<const Instance>(pair.SourceEntity);
-            if (instance) Attach(r, pair.CopyEntity, instance->SubgraphEntity, instance->PortValues);
+            if (instance) r.emplace<Instance>(pair.CopyEntity, instance->SubgraphEntity, instance->PortValues);
         }
         // The root's duplicate takes the root's place in the world.
         const auto root = groups[i].front();

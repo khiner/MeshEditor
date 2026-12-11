@@ -727,6 +727,18 @@ void CheckMaterialOwnership(Fixture &f) {
     f.Undo();
     expect(f.R.valid(prop) && box_size() == .5f);
     f.Redo();
+
+    // An instance's binding takes no part of an object that a point instancer in its subgraph generates.
+    f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/instancing.usda"});
+    const auto scatter = named("Scatter");
+    const auto holder = f.Instantiate(scatter);
+    std::vector<state::Entity> generated_parts;
+    for (const auto instancer : Children{&f.R, scatter})
+        for (const auto generated : GeneratedBelow(f.R, instancer))
+            for (const auto part : Children{&f.R, generated})
+                if (f.R.all_of<ObjectGeometry>(part)) generated_parts.push_back(part);
+    for (const auto part : generated_parts) bind(holder, part, BindingPurpose::All, red);
+    expect(!generated_parts.empty() && !f.R.all_of<ObjectMaterialVariants>(holder));
 }
 
 void CheckLoadedLighting(Fixture &f) {

@@ -120,7 +120,7 @@ state::Entity ItemGraph(const state::Registry &r, state::Entity target) {
     }
     if (const auto *copy = r.try_get<const CopyOf>(target)) graph = copy->ObjectEntity;
     const auto parent = ParentOrNull(r, target);
-    if (const auto *drawn = r.try_get<const ObjectGeometry>(parent); drawn && r.all_of<GraphInstances>(drawn->Entity) && std::ranges::contains(r.get<const GraphInstances>(drawn->Entity).Entities, target)) graph = parent;
+    if (std::ranges::binary_search(GeneratedBelow(r, parent), target)) graph = parent;
     for (;;) {
         const auto representative = GraphRepresentative(r, graph, target);
         if (representative == target || !r.all_of<SubgraphItems>(representative)) break;

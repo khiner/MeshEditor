@@ -183,7 +183,7 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
     }
     const auto *data = r.try_get<const ObjectMaterialVariants>(owner);
     std::vector<state::Entity> targets = ObjectClosure(r, owner);
-    if (const auto *instance = r.try_get<const Instance>(owner)) targets.append_range(SubgraphClosure(r, instance->SubgraphEntity));
+    if (const auto *instance = r.try_get<const Instance>(owner)) targets.append_range(ObjectsWithParts(r, SubgraphObjects(r, instance->SubgraphEntity)));
     SortUnique(targets);
     std::erase_if(targets, [&](state::Entity e) {
         const auto *geometry = r.try_get<const ObjectGeometry>(e);

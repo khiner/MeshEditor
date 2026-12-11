@@ -26,6 +26,7 @@ struct Instance {
 struct CopyOf {
     state::Entity ObjectEntity, SourceEntity;
 };
+// Values and Uses leave out the writes of publication, which change no use.
 // Uses holds whether an Instance or a prototype changed since the last collection of unplaced subgraphs.
 struct InstanceChanges {
     struct Change {
@@ -44,12 +45,14 @@ void CollectUnplacedSubgraphs(state::Registry &);
 
 // The objects the scene subgraph holds, through its nested subgraphs, sorted.
 std::vector<state::Entity> SubgraphObjects(const state::Registry &, state::Entity subgraph);
-// The entities an Instance of the scene subgraph copies, sorted: each object the subgraph holds with its parts.
+// The objects the graph of the object's geometry generates below it, or for a copy the copies of those its source has, sorted.
+std::vector<state::Entity> GeneratedBelow(const state::Registry &, state::Entity object);
+// The entities an Instance of the scene subgraph copies, sorted: each object the subgraph holds and each object GeneratedBelow gives for one, with its parts.
 // An object's parts are its descendants that are no items of a scene's graph, and its armature's joints.
 std::vector<state::Entity> SubgraphClosure(const state::Registry &, state::Entity subgraph);
 // The objects with their parts, sorted.
 std::vector<state::Entity> ObjectsWithParts(const state::Registry &, std::vector<state::Entity> objects);
-// The object with its descendants and their parts, sorted.
+// The object with its descendants and their parts, apart from the objects GeneratedBelow gives, sorted.
 std::vector<state::Entity> ObjectClosure(const state::Registry &, state::Entity object);
 // The subgraph that holds the item, or null for an item of a scene's or the document's own graph.
 state::Entity SubgraphHolding(const state::Registry &, state::Entity item);

@@ -1302,11 +1302,10 @@ struct Writer {
     }
     // The object's children, apart from the instances its graph generates, which the point instancer it writes places.
     std::vector<state::Entity> ChildrenOf(state::Entity e) const {
-        const auto *geometry = R.try_get<const ObjectGeometry>(e);
-        const auto *generated = geometry && R.valid(geometry->Entity) ? R.try_get<const graph::GraphInstances>(geometry->Entity) : nullptr;
+        const auto generated = GeneratedBelow(R, e);
         std::vector<state::Entity> children;
         for (const auto child : ::Children{&R, e}) {
-            if (!Skipped(child) && !(generated && std::ranges::contains(generated->Entities, child))) children.push_back(child);
+            if (!Skipped(child) && !std::ranges::binary_search(generated, child)) children.push_back(child);
         }
         return children;
     }
@@ -2078,11 +2077,10 @@ struct Writer {
         std::set<state::Entity> parents;
         for (const auto frame : PhysicsFrames) parents.insert(ParentOrNull(R, frame));
         for (const auto parent : parents) {
-            const auto *geometry = parent == state::Null ? nullptr : R.try_get<const ObjectGeometry>(parent);
-            const auto *generated = geometry && R.valid(geometry->Entity) ? R.try_get<const graph::GraphInstances>(geometry->Entity) : nullptr;
+            const auto generated = GeneratedBelow(R, parent);
             int32_t place = 0;
             for (const auto child : ::Children{&R, parent}) {
-                if (parent == state::Null ? !InScene(R, child, scene) : generated && std::ranges::contains(generated->Entities, child)) continue;
+                if (parent == state::Null ? !InScene(R, child, scene) : std::ranges::binary_search(generated, child)) continue;
                 if (PhysicsFrames.contains(child)) FramePlaces.emplace(child, place);
                 ++place;
             }

@@ -1,5 +1,6 @@
 #include "GraphFixture.h"
 #include "TopologyCases.h"
+#include "TransformMath.h"
 #include "animation/Fields.h"
 #include "animation/Keying.h"
 #include "armature/Armature.h"
@@ -15,6 +16,7 @@
 #include "render/MaterialComponents.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
+#include "scene/WorldTransform.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewportRenderGpu.h"
 #include <imgui_internal.h>
@@ -1381,6 +1383,113 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
         }
         expect(!r.valid(a) && !r.valid(b) && !r.valid(subgraph));
     });
+}
+
+// The publication writes of each copy's Transform, counted while `CountingPublication` is set.
+std::map<state::Entity, uint32_t> PublicationWrites;
+bool CountingPublication{};
+void CountPublication(state::Registry &r, state::Entity e) {
+    if (CountingPublication && r.Resources.get<const InstanceChanges>().Publishing && r.all_of<CopyOf>(e)) ++PublicationWrites[e];
+}
+
+// An action publishes each copy it writes once, and each copy it makes.
+// An edit of values publishes the copies of the edited sources alone.
+// A copy of an object whose graph generates objects shows a copy of each, at the world transform the object's own would have below the copy.
+void InstancePublication(GraphFixture &f) {
+    auto &r = f.R;
+    r.on_construct<Transform, &CountPublication>();
+    r.on_update<Transform, &CountPublication>();
+    CountingPublication = true;
+    const auto near = [](const mat4 &a, const mat4 &b) {
+        for (uint32_t c = 0; c < 4u; ++c)
+            for (uint32_t i = 0; i < 4u; ++i)
+                if (std::abs(a[c][i] - b[c][i]) > 1e-4f * std::max(1.f, std::abs(b[c][i]))) return false;
+        return true;
+    };
+    // With `changed`, a copy that was there before the action is written exactly when it copies one of those sources.
+    const auto check = [&](auto action, std::optional<std::vector<state::Entity>> changed = {}) {
+        const auto before = SortedEntities(r.view<const CopyOf>());
+        PublicationWrites.clear();
+        f.Do(std::move(action));
+        for (const auto &[copy, count] : PublicationWrites) expect(count == 1u);
+        for (const auto copy : r.view<const CopyOf>()) {
+            const bool made = !std::ranges::binary_search(before, copy), written = PublicationWrites.contains(copy);
+            if (made) expect(written || !r.all_of<Transform>(copy));
+            else if (changed) expect(written == std::ranges::contains(*changed, SourceOfCopy(r, copy)));
+        }
+        for (const auto [copy, of] : r.view<const CopyOf>().each()) {
+            const auto sources = GeneratedBelow(r, of.SourceEntity);
+            expect(GeneratedBelow(r, copy).size() == sources.size());
+            const auto &copies = r.get<const Instance>(of.ObjectEntity).Copies;
+            const auto relative = ToMatrix(*WorldTransformOf(r, copy)) * Inverse(ToMatrix(*WorldTransformOf(r, of.SourceEntity)));
+            for (const auto generated : sources) {
+                const auto shown = CopyFor(copies, generated);
+                expect(ParentOrNull(r, shown) == copy && near(ToMatrix(*WorldTransformOf(r, shown)), relative * ToMatrix(*WorldTransformOf(r, generated))));
+            }
+        }
+    };
+    // A stage with instances, an instance in another's prototype, and a point instancer.
+    check(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/instancing.usda"}, std::vector<state::Entity>{});
+    // A plane places a prototype of two cubes at its points.
+    const std::array cubes{f.Object(f.AddGenerated(primitive::Cube{})), f.Object(f.AddGenerated(primitive::Cube{}))};
+    f.Do(action::nodes::Collapse{FrameScene(r), {cubes.begin(), cubes.end()}});
+    const auto prototype = FindActiveNode(r);
+    const auto mesh = f.AddGenerated(primitive::Plane{});
+    const auto plane = f.Object(mesh);
+    const auto to_points = f.Append(mesh, KindOf<MeshToPoints>), instancer = f.Append(mesh, KindOf<InstanceOnPoints>);
+    f.Route(mesh, {f.Node(mesh, 0u), to_points, instancer});
+    check(UpdateOf<&InstanceOnPoints::Prototype>(instancer, prototype), std::vector<state::Entity>{});
+    // A linked duplicate of the plane places a set like the plane's without cooking the plane's graph.
+    f.Do(action::selection::Select{plane});
+    const auto cooks = Cooks(r);
+    check(action::object::DuplicateLinked{}, std::vector<state::Entity>{});
+    const auto linked = FindActiveEntity(r);
+    const auto placed = GeneratedBelow(r, linked), placing = GeneratedBelow(r, plane);
+    expect(Cooks(r) == cooks && linked != plane && placed.size() == 4u && placed.size() == placing.size());
+    for (const auto e : placed) {
+        expect(r.get<const Instance>(e).SubgraphEntity == prototype);
+        expect(std::ranges::any_of(placing, [&](state::Entity g) { return r.get<const Transform>(g) == r.get<const Transform>(e); }));
+    }
+    // The duplicate drops its set when it draws another geometry, and places one again when it draws the plane's.
+    const auto children = [&](state::Entity e) { return std::ranges::distance(Children{&r, e}); };
+    const auto cube = f.AddCube();
+    f.Do(action::nodes::AssignReference{{linked, ReferenceKind::Geometry, 0u}, cube});
+    expect(children(linked) == 0 && GeneratedBelow(r, plane).size() == 4u);
+    f.Do(action::nodes::AssignReference{{linked, ReferenceKind::Geometry, 0u}, plane});
+    expect(children(linked) == 4 && GeneratedBelow(r, linked).size() == 4u);
+    // A change of the duplicate's parent keeps its one set.
+    f.Do(action::object::SetParent{linked, cube});
+    f.Do(action::object::ClearParent{linked});
+    expect(children(linked) == 4 && GeneratedBelow(r, linked).size() == 4u);
+    // An instance of the plane's subgraph, and an instance of a subgraph that holds that instance.
+    const auto plane_subgraph = f.CollapseHierarchy(plane);
+    check(action::object::Instantiate{plane_subgraph}, std::vector<state::Entity>{});
+    const auto inner = FindActiveEntity(r);
+    check(UpdateOf<&Transform::P>(inner, vec3{0, 4, 0}), std::vector{inner});
+    const auto outer_subgraph = f.CollapseHierarchy(inner);
+    check(action::object::Instantiate{outer_subgraph}, std::vector<state::Entity>{});
+    const auto outer = FindActiveEntity(r);
+    check(UpdateOf<&Transform::P>(outer, vec3{6, 0, 0}), std::vector{outer});
+    // An edit of a source reaches its copies through each level, and a cook that moves the generated objects reaches theirs.
+    check(UpdateOf<&Transform::P>(cubes[1], vec3{0, 2, 0}), std::vector{cubes[1]});
+    check(UpdateOf<&Transform::P>(inner, vec3{0, 5, 0}), std::vector{inner});
+    check(UpdateOf<&InstanceOnPoints::Scale>(instancer, vec3{.5f, .5f, .5f}), r.get<const GraphInstances>(mesh).Entities);
+    // A duplicate of the outer instance, which then shows the plane's subgraph instead.
+    f.Do(action::selection::Select{outer});
+    check(action::object::Duplicate{}, std::vector<state::Entity>{});
+    const auto duplicate = FindActiveEntity(r);
+    check(action::nodes::AssignReference{{duplicate, ReferenceKind::InstanceSubgraph, 0u}, plane_subgraph}, std::vector<state::Entity>{});
+    expect(r.get<const Instance>(duplicate).SubgraphEntity == plane_subgraph);
+    // Making the inner instance unique gives its copy of the plane a graph of its own, which places its own instances of the prototype.
+    const auto own_plane = CopyFor(r.get<const Instance>(inner).Copies, plane);
+    check(action::nodes::MakeUnique{inner});
+    const auto own_mesh = r.get<const ObjectGeometry>(own_plane).Entity;
+    expect(own_mesh != mesh && !r.all_of<CopyOf>(own_plane) && GeneratedBelow(r, own_plane).size() == 4u);
+    for (const auto e : GeneratedBelow(r, own_plane)) expect(!r.all_of<CopyOf>(e) && r.get<const Instance>(e).SubgraphEntity == prototype);
+    // An edit of an object no instance shows publishes nothing.
+    const auto lone = f.AddCube();
+    check(UpdateOf<&Transform::P>(lone, vec3{0, 0, 3}), std::vector{lone});
+    CountingPublication = false;
 }
 
 // An instance's copy of an object draws the object's geometry, whose graph reads the objects it refers to.
@@ -2963,6 +3072,7 @@ void TestGraphs() {
     for (const auto &row : BuiltGraphs) Survives(f, other, row.Name, row.Build);
     TestOperators(f, other);
     SubgraphInstances(f, other);
+    Scenario(f, other, "InstancePublication", InstancePublication);
     Scenario(f, other, "HistoryPanelEdit", HistoryPanelEdit);
     Scenario(f, other, "ViewportSelection", ViewportSelection);
     boost::ut::test("BeginKeepsStates") = [&f] {

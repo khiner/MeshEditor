@@ -29,18 +29,15 @@ namespace {
 // The kinds of entity the document page shows beside the document itself: the scenes, the items their objects share, and the subgraphs that subgraph nodes use.
 // A scene subgraph the document keeps for its instances shows there too, with the objects it holds.
 using DocumentKinds = TypeList<Scene, Material, Image, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription>;
-// Whether the document or the scene holds the item.
-bool IsLeaf(const state::Registry &r, state::Entity root, state::Entity e) {
+// Whether the document or the scene holds the item, where `generated` holds, sorted, the objects GeneratedBelow gives for the item's parent, and may hold others.
+bool IsLeaf(const state::Registry &r, state::Entity root, state::Entity e, std::span<const state::Entity> generated) {
     if (root == state::Document && (e == state::Document || (r.valid(e) && ([]<typename... Ks>(const state::Registry &r, state::Entity e, TypeList<Ks...>) { return r.any_of<Ks...>(e); }(r, e, DocumentKinds{}) || r.all_of<Subgraph, GraphNodes>(e))))) return true;
     if (!r.valid(e) || !r.all_of<ObjectKind>(e) || r.any_of<SubElementOf, BoneSubPartOf, BoneJoint, CopyOf>(e)) return false;
     // An object in no scene is an item of a subgraph the document keeps.
     if (root == state::Document) return !RootMembership(r, e) && SubgraphHolding(r, e) != state::Null;
     if (!InScene(r, e, root)) return false;
     // An instance a graph generates shows on its parent object's page.
-    const auto parent = ParentOrNull(r, e);
-    const auto *object = parent == state::Null ? nullptr : r.try_get<const ObjectGeometry>(parent);
-    const auto *generated = object ? r.try_get<const GraphInstances>(object->Entity) : nullptr;
-    return !generated || !std::ranges::contains(generated->Entities, e);
+    return !std::ranges::binary_search(generated, e);
 }
 std::vector<state::Entity> CanonicalItems(const state::Registry &r, state::Entity graph) {
     std::vector<state::Entity> items;
@@ -52,16 +49,22 @@ std::vector<state::Entity> CanonicalItems(const state::Registry &r, state::Entit
         for (const auto [subgraph, held] : r.view<const SubgraphItems>().each())
             if (held.ParentEntity == state::Document) items.append_range(SubgraphObjects(r, subgraph));
     } else if (const auto *object = r.try_get<const ObjectGeometry>(graph); object && r.all_of<GraphInstances>(object->Entity)) {
-        for (const auto e : r.get<const GraphInstances>(object->Entity).Entities)
-            if (ParentOrNull(r, e) == graph) items.push_back(e);
+        items = GeneratedBelow(r, graph);
     } else if (const auto *instance = r.try_get<const Instance>(graph)) {
+        // The copy of an object a graph generates shows on the page of the copy it is below.
+        std::vector<state::Entity> generated;
+        for (const auto &pair : instance->Copies) generated.append_range(GeneratedBelow(r, pair.CopyEntity));
+        std::ranges::sort(generated);
         for (const auto &pair : instance->Copies)
-            if (r.any_of<ObjectKind, BoneIndex>(pair.CopyEntity)) items.push_back(pair.CopyEntity);
+            if (r.any_of<ObjectKind, BoneIndex>(pair.CopyEntity) && !std::ranges::binary_search(generated, pair.CopyEntity)) items.push_back(pair.CopyEntity);
     } else if (const auto *armature = r.try_get<const ArmatureObject>(graph)) {
         for (const auto e : armature->BoneEntities) items.push_back(e);
     } else if (r.all_of<Scene>(graph)) {
+        std::vector<state::Entity> generated;
+        for (const auto e : r.view<const ObjectGeometry>(state::Exclude<CopyOf>)) generated.append_range(GeneratedBelow(r, e));
+        std::ranges::sort(generated);
         for (const auto e : r.view<const ObjectKind>()) {
-            if (IsLeaf(r, graph, e)) items.push_back(e);
+            if (IsLeaf(r, graph, e, generated)) items.push_back(e);
         }
     }
     SortUnique(items);
@@ -92,7 +95,7 @@ bool ShowsItem(const state::Registry &r, state::Entity graph, state::Entity item
     // The document and a scene hold too many items to list for one check, so they answer per item.
     if (root != state::Document && !r.all_of<Scene>(root)) return std::ranges::binary_search(GraphItems(r, graph), item);
     if (r.valid(item) && r.all_of<SubgraphItems>(item)) return r.get<const SubgraphItems>(item).ParentEntity == graph;
-    if (!IsLeaf(r, root, item)) return false;
+    if (!IsLeaf(r, root, item, GeneratedBelow(r, ParentOrNull(r, item)))) return false;
     if (graph != root) return std::ranges::binary_search(r.get<const SubgraphItems>(graph).Items, item);
     for (const auto [subgraph, held] : r.view<const SubgraphItems>().each()) {
         if (GraphRoot(r, subgraph) == root && std::ranges::binary_search(held.Items, item)) return false;

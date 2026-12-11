@@ -205,6 +205,18 @@ void ApplyPendingRequests(state::Registry &r) {
     }
 }
 
+// Selects the bones a bone action added, once the instances have published the bones of a copy.
+void SelectAddedBones(state::Registry &r) {
+    const auto *pending = r.try_get<const PendingBoneSelection>(state::Document);
+    if (!pending) return;
+    const auto &object = r.get<const ArmatureObject>(pending->ArmatureObjectEntity);
+    const auto &armature = r.get<const Armature>(object.Entity);
+    const auto bone = [&](BoneId id) { return object.BoneEntities[*armature.FindBoneIndex(id)]; };
+    for (const auto id : pending->Bones) r.emplace<BoneSelection>(bone(id), pending->Parts);
+    r.emplace<BoneActive>(bone(pending->Bones.back()));
+    r.remove<PendingBoneSelection>(state::Document);
+}
+
 // The instances of a scene partitioned by the links of its lights that exclude them.
 // Each part with an excluding link is a link cell, whose instance mask bit lies above the plain and volume bits.
 // A light skips the surfaces of the cells its light link excludes, and its shadow rays pass the cells its shadow link excludes.
@@ -335,8 +347,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
 
     std::unordered_set<state::Entity> bone_state_dirty;
 
-    if (pass != EventPass::Restore) PublishSubgraphInstances(r);
-    else Reset(r.Resources.get<InstanceChanges>(), r);
     ProcessObjectRemovals(r);
 
     // Playback advances the current frame before the graphs cook and the poses evaluate at it.
@@ -410,12 +420,16 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     };
     if (!render_changes.ActiveMaterialVariant.empty()) select_variants(r.view<const MaterialVariantMappings>());
     // The material graphs settle before the graphs cook, which read the attributes each material samples, and again after, for the attribute tables of the cooked records.
+    // The instances publish after the cook, which places the objects the graphs generate.
     const auto settle_geometry_graphs = [&] {
         graph::SettleMaterialGraphs(r);
         sync_textures();
         SettleGeometryGraphs(r, pass);
         graph::SettleMaterialGraphs(r);
-        if (pass != EventPass::Restore) CollectUnplacedSubgraphs(r);
+        if (pass != EventPass::Restore) {
+            CollectUnplacedSubgraphs(r);
+            PublishSubgraphInstances(r);
+        } else Reset(r.Resources.get<InstanceChanges>(), r);
         ProcessObjectRemovals(r);
     };
     // In a selection edit, the requests read the edited node's input, which no cook changes, so they apply before the cook, which also cooks their capture.
@@ -423,6 +437,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const bool selection_editing = r.all_of<graph::SelectionEditing>(state::Document);
     if (selection_editing) ApplyPendingRequests(r);
     settle_geometry_graphs();
+    SelectAddedBones(r);
     assign_materials(std::exchange(uncooked_assignments, {}));
     select_variants(std::exchange(uncooked_variants, {}));
     if (pass == EventPass::Restore) r.Resources.get<FrameState>().Scene = ActingScene(r);

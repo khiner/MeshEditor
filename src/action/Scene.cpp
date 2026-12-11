@@ -103,7 +103,13 @@ void Apply(state::Registry &r, const Action &action) {
                     set_index = set - materials->Sets.begin();
                 }
                 const auto *instance = r.try_get<const Instance>(a.Owner);
-                const bool included = std::ranges::contains(ObjectClosure(r, a.Owner), a.Object) || (instance && SubgraphCopies(r, instance->SubgraphEntity, a.Object));
+                // A cook can replace the objects a graph generates, so a binding takes no object at or below one, or below an instance's copy of one.
+                const auto generated = [&] {
+                    for (auto e = a.Object; e != state::Null; e = ParentOrNull(r, e))
+                        if (std::ranges::binary_search(GeneratedBelow(r, ParentOrNull(r, e)), e)) return true;
+                    return false;
+                };
+                const bool included = std::ranges::contains(ObjectClosure(r, a.Owner), a.Object) || (instance && !generated() && SubgraphCopies(r, instance->SubgraphEntity, a.Object));
                 if (!included) return;
                 if (!materials) r.emplace<ObjectMaterialVariants>(a.Owner);
                 PatchMaterialVariants(r, a.Owner, [&](auto &m) {

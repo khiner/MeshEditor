@@ -8,6 +8,7 @@
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
 #include "selection/Selection.h"
+#include "selection/SelectionComponents.h"
 #include "timeline/Timeline.h"
 #include "viewport/ViewportInteractionState.h"
 
@@ -37,6 +38,7 @@ void RebuildBoneStructure(state::Registry &r, state::Entity arm_data_entity) {
 // The bone an action edits: the given bone, or else the active bone, as the bone a copy stands for.
 state::Entity EditedBone(const state::Registry &r, state::Entity bone) { return SourceOfCopy(r, bone != state::Null ? bone : FindActiveBone(r)); }
 
+// Gives each armature object that draws the armature and is no copy the entities of its new bones, and returns the bone's entity on the source of `arm_obj_entity`.
 // `display_scales` contains every bone's display scale, in bone order.
 state::Entity AddBoneEntity(state::Registry &r, state::Entity arm_obj_entity, BoneId bone_id, std::span<const float> display_scales) {
     const auto data = r.get<const ArmatureObject>(arm_obj_entity).Entity;
@@ -52,8 +54,7 @@ state::Entity AddBoneEntity(state::Registry &r, state::Entity arm_obj_entity, Bo
             arm_obj.BoneEntities.push_back(bone);
         }
     }
-    if (r.all_of<CopyOf>(arm_obj_entity)) PublishSubgraphInstances(r);
-    return r.get<const ArmatureObject>(arm_obj_entity).BoneEntities[*armature.FindBoneIndex(bone_id)];
+    return r.get<const ArmatureObject>(SourceOfCopy(r, arm_obj_entity)).BoneEntities[*armature.FindBoneIndex(bone_id)];
 }
 
 void RemoveBoneEntities(state::Registry &r, state::Entity object, const Armature &armature, std::span<const uint32_t> indices) {
@@ -98,9 +99,9 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto new_id = armature.AddBone("Bone", {}, {.P = (Conjugate(Normalize(arm_wt.R)) * -arm_wt.P) / arm_wt.S});
                 RebuildBoneStructure(r, r.get<ArmatureObject>(arm_obj_entity).Entity);
 
-                const auto bone_entity = AddBoneEntity(r, arm_obj_entity, new_id, ComputeBoneDisplayScales(armature));
-                SelectBone(r, bone_entity);
-                r.emplace_or_replace<BoneSelection>(bone_entity, false, true, false);
+                AddBoneEntity(r, arm_obj_entity, new_id, ComputeBoneDisplayScales(armature));
+                r.clear<BoneSelection, BoneActive>();
+                r.emplace_or_replace<PendingBoneSelection>(state::Document, arm_obj_entity, std::vector{new_id}, BoneSelection{false, true, false});
             },
             [&](Extrude) {
                 const auto arm_obj_entity = FindArmatureObject(r, FindActiveEntity(r));
@@ -137,12 +138,8 @@ void Apply(state::Registry &r, const Action &action) {
                 r.clear<BoneSelection, BoneActive>();
 
                 const auto display_scales = ComputeBoneDisplayScales(armature);
-                for (const auto id : new_bone_ids) {
-                    const auto bone_entity = AddBoneEntity(r, arm_obj_entity, id, display_scales);
-                    r.replace<BoneDisplayScale>(SourceOfCopy(r, bone_entity), 0.f);
-                    r.emplace<BoneSelection>(bone_entity, false, true, false);
-                    r.emplace_or_replace<BoneActive>(bone_entity);
-                }
+                for (const auto id : new_bone_ids) r.replace<BoneDisplayScale>(AddBoneEntity(r, arm_obj_entity, id, display_scales), 0.f);
+                r.emplace_or_replace<PendingBoneSelection>(state::Document, arm_obj_entity, new_bone_ids, BoneSelection{false, true, false});
                 for (const auto idx : updated_parent_indices) {
                     r.replace<BoneDisplayScale>(SourceOfCopy(r, arm_obj.BoneEntities[idx]), display_scales[idx]);
                 }
@@ -180,13 +177,8 @@ void Apply(state::Registry &r, const Action &action) {
                 r.clear<BoneSelection, BoneActive>();
 
                 const auto display_scales = ComputeBoneDisplayScales(armature);
-                state::Entity last_bone{};
-                for (const auto &[orig_entity, new_id] : duplicated) {
-                    last_bone = AddBoneEntity(r, arm_obj_entity, new_id, display_scales);
-                    r.replace<BoneDisplayScale>(SourceOfCopy(r, last_bone), r.get<const BoneDisplayScale>(orig_entity).Value);
-                    r.emplace<BoneSelection>(last_bone);
-                }
-                r.emplace<BoneActive>(last_bone);
+                for (const auto &[orig_entity, new_id] : duplicated) r.replace<BoneDisplayScale>(AddBoneEntity(r, arm_obj_entity, new_id, display_scales), r.get<const BoneDisplayScale>(orig_entity).Value);
+                r.emplace_or_replace<PendingBoneSelection>(state::Document, arm_obj_entity, duplicated | std::views::values | std::ranges::to<std::vector>(), BoneSelection{});
 
                 r.emplace_or_replace<StartScreenTransform>(state::Document, TransformGizmo::TransformType::Translate);
             },
