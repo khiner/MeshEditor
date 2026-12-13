@@ -2,8 +2,10 @@
 
 #include "Compress.h"
 #include "MeshChecks.h"
+#include "SortUnique.h"
 #include "TestGpu.h"
 #include "TestPaths.h"
+#include "TransformMath.h"
 #include "WorkspaceState.h"
 #include "action/Build.h"
 #include "action/Errors.h"
@@ -24,6 +26,8 @@
 #include "render/Textures.h"
 #include "scene/Entity.h"
 #include "scene/Instance.h"
+#include "scene/SceneGraph.h"
+#include "selection/SelectionComponents.h"
 #include "selection/SelectionGpu.h"
 #include "snapshot/Workspace.h"
 #include "viewport/InteractionComponents.h"
@@ -216,8 +220,7 @@ inline void CheckLayout(Fixture &f) {
         }
         bool deformed = false;
         if (!edit) {
-            for (const auto id : buffers.Instances.ObjectIdBuffer.GetSpan<uint32_t>({models.InstanceRange.Offset, models.InstanceCount})) {
-                const auto object = r.EntityAt(ObjectIndex(id));
+            for (const auto object : std::span{buffers.Instances.Owners}.subspan(models.InstanceRange.Offset, models.InstanceCount)) {
                 const auto *modifier = record->SkinGroups ? r.try_get<const ArmatureModifier>(object) : nullptr;
                 const auto *pose_state = modifier ? r.try_get<const ArmaturePoseState>(modifier->ArmatureObjectEntity) : nullptr;
                 deformed |= pose_state && modifier->SkinSlot < pose_state->GpuDeformRanges.size();
@@ -273,35 +276,247 @@ inline void CheckLayout(Fixture &f) {
     if (buffers.SharpEditMeshes != sharp_meshes) fail("sharp-edge tally");
 }
 
-// Every object that draws a mesh has a render instance of it in a slot of the mesh's instance range that holds its object ID.
-// The slot's hidden bit in each shown scene agrees with the object's Hidden component and scene membership.
-// Each mesh's instance count equals its render instances, so every slot in a range belongs to a live object.
+// The sources the entities of the object's block show, with the entities, in block order.
+inline std::vector<std::pair<state::Entity, state::Entity>> PlacedPairs(const state::Registry &r, state::Entity object) {
+    std::vector<std::pair<state::Entity, state::Entity>> pairs;
+    if (const auto *placed = r.try_get<const PlacedEntities>(object)) {
+        const auto &block = r.BlockAt(placed->First);
+        for (uint32_t k = 0; k < block.Bases.size(); ++k) {
+            for (uint32_t p = 0; p < block.Count; ++p) pairs.push_back({block.Bases[k], r.BlockEntity(block, k, p)});
+        }
+    }
+    return pairs;
+}
+// The entities of every block, sorted.
+inline std::vector<state::Entity> AllPlaced(const state::Registry &r) {
+    std::vector<state::Entity> placed;
+    for (const auto &block : r.Blocks) {
+        for (uint32_t k = 0; k < block.Bases.size(); ++k) {
+            for (uint32_t p = 0; p < block.Count; ++p) placed.push_back(r.BlockEntity(block, k, p));
+        }
+    }
+    std::ranges::sort(placed);
+    return placed;
+}
+
+// What an object draws, expanded from the scene, the subgraphs and the graphs' placements alone: its mesh, each member of its Instance's subgraph at every depth, and each placement of its graph's subgraph or mesh.
+// A member shows the value of the entity of the object's block that stands for it below the nodes placing it, and composes under its parent member, or under the frame it is placed at.
+// A drawn mesh is hidden where its member or a placed entity standing for it is hidden, or where the object, member or placement that placed it draws hidden, and belongs to the object's placement it was placed at.
+// A member's parent member does not hide it.
+struct NaiveExpansion {
+    struct Drawn {
+        state::Entity Mesh, Source;
+        mat4 World;
+        bool Hidden;
+        uint32_t Placement;
+    };
+    // The scope of the object's block that holds the entities standing for a subgraph's members: the node placing the subgraph and the block's placement, or no block.
+    struct Scope {
+        const PlacedEntities *Placed{};
+        uint32_t Placement{0}, Node{InvalidOffset};
+        // The scope's node for the source at the graph's placement `at`, or InvalidOffset for the source itself, or no scope where the block has no such node.
+        Scope Below(state::Entity source, uint32_t at = InvalidOffset) const {
+            if (!Placed) return {};
+            for (uint32_t k = 0; k < Placed->Nodes.size(); ++k) {
+                const auto &node = Placed->Nodes[k];
+                if (node.Placer == Node && node.Source == source && node.At == at) return {Placed, Placement, k};
+            }
+            return {};
+        }
+    };
+    const state::Registry &R;
+    state::Entity Object;
+    std::vector<Drawn> Out{};
+    std::vector<state::Entity> Walking{};
+
+    // Whether the entity or the source it shows is hidden.
+    bool SourceHidden(state::Entity e) const { return R.all_of<::Hidden>(e) || (R.BaseOf(e) != state::Null && R.all_of<::Hidden>(R.BaseOf(e))); }
+    // The entity `e`, showing the values of `shown`, draws its mesh at the world matrix and places what its Instance and its graph place, each hidden where `e` draws hidden.
+    // `scope` is the scope of the node standing for `e`, whose Instance's members are below it.
+    void Entity(state::Entity e, state::Entity shown, const Scope &scope, const mat4 &world, bool hidden, uint32_t placement) {
+        if (const auto *geometry = R.try_get<const ObjectGeometry>(shown)) Out.push_back({geometry->Entity, e, world, hidden, placement});
+        if (const auto *instance = R.try_get<const Instance>(e)) Subgraph(instance->SubgraphEntity, scope, world, hidden, placement);
+        const auto *placements = PlacementsOf(R, shown);
+        for (uint32_t i = 0; placements && i < placements->Transforms.size(); ++i) {
+            const auto frame = ToMatrix(ComposeUnder(&world, placements->Transforms[i]));
+            const auto at = e == Object ? i : placement;
+            const auto placed = e == Object ? Scope{scope.Placed, i, InvalidOffset}.Below(e, OwnPlacement) : Scope{scope.Placed, scope.Placement, scope.Placed ? scope.Placed->Nodes[scope.Node].Placer : InvalidOffset}.Below(e, i);
+            if (placements->Subgraph != state::Null) Subgraph(placements->Subgraph, placed, frame, hidden, at);
+            else Out.push_back({placements->MeshEntity, e, frame, hidden, at});
+        }
+    }
+    // The subgraph's objects with their parts, whose entities are in the scope.
+    // Each member is hidden where `placed_hidden`, the hidden state of what places the subgraph, is.
+    void Subgraph(state::Entity subgraph, const Scope &scope, const mat4 &frame, bool placed_hidden, uint32_t placement) {
+        if (!R.valid(subgraph) || !R.all_of<graph::SubgraphItems>(subgraph) || std::ranges::contains(Walking, subgraph)) return;
+        Walking.push_back(subgraph);
+        const auto members = SubgraphClosure(R, subgraph);
+        for (const auto m : members) {
+            if (!std::ranges::binary_search(members, ParentOrNull(R, m))) Member(m, members, scope, frame, placed_hidden, placement);
+        }
+        Walking.pop_back();
+    }
+    void Member(state::Entity m, std::span<const state::Entity> members, const Scope &scope, const mat4 &parent, bool placed_hidden, uint32_t placement) {
+        const auto node = scope.Below(m);
+        const auto *block = node.Placed ? &R.BlockAt(node.Placed->First) : nullptr;
+        const auto shown = block ? R.BlockEntity(*block, node.Node, node.Placement) : m;
+        const auto *local = ComposedLocal(R, shown);
+        const auto world = local ? ToMatrix(ComposeUnder(&parent, *local)) : parent;
+        Entity(m, shown, node, world, placed_hidden || SourceHidden(shown), placement);
+        for (const auto child : Children{&R, m}) {
+            if (std::ranges::binary_search(members, child)) Member(child, members, scope, world, placed_hidden, placement);
+        }
+    }
+};
+
+// Every document object that draws a mesh has a render instance of it, and every entity of a block whose node draws a mesh has one, in the mesh's instance range.
+// The slot names its entity and its record holds the ID of the object that draws it, which for an entity of a block is the block's object.
+// A drawing node's entities hold one run of slots in placement order, and each base of a block lists the block's nodes that show it.
+// The slots each object draws, its own and those of its block, hold the meshes, world transforms and states of its NaiveExpansion.
+// A state is hidden where the expansion is hidden or outside the object's scenes, and selected and active where the object or the placement it belongs to is.
+// The bone display writes the transforms and states of the slots of bones and their parts, whose hidden bits follow the expansion too.
+// Each mesh's instance count equals its slots, and no placed entity is selected or active.
+// The drawing order lists each live slot once: the slots of the blocks by descending object ID, then by descending placement and node, and then the document entities' slots by descending ID.
 inline void CheckInstances(Fixture &f) {
     const auto &r = f.R;
     const auto &buffers = r.Resources.get<const GpuBuffers>();
-    const auto object_ids = buffers.Instances.ObjectIdBuffer.GetSpan<uint32_t>();
+    const auto records = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
+    const auto transforms = buffers.Instances.TransformBuffer.GetSpan<Transform>();
+    const auto &owners = buffers.Instances.Owners;
     const auto fail = [&](state::Entity e, std::string_view what) {
         std::println("object {} at node {}: {}", state::Index(e), f.P->History.Present.value(), what);
         boost::ut::expect(false);
     };
-    boost::ut::expect(r.view<const RenderInstance>().size() == r.view<const ObjectGeometry>().size());
-    std::map<state::Entity, uint32_t> placed;
-    for (const auto [e, geometry] : r.view<const ObjectGeometry>().each()) {
+    for (const auto e : r.view<const Selected>()) {
+        if (state::IsDerived(e)) fail(e, "a placed entity is selected");
+    }
+    for (const auto e : r.view<const Active>()) {
+        if (state::IsDerived(e)) fail(e, "a placed entity is active");
+    }
+    // Each drawing entity with the mesh it draws and the source it stands for.
+    struct Drawer {
+        state::Entity Entity, Mesh, Source;
+    };
+    std::vector<Drawer> drawers;
+    for (const auto [e, geometry] : r.view<const ObjectGeometry>(state::Documents).each()) drawers.push_back({e, geometry.Entity, e});
+    size_t places = 0;
+    for (const auto &block : r.Blocks) {
+        const auto *placed = r.try_get<const PlacedEntities>(block.Owner);
+        if (!placed || placed->First != block.First) {
+            fail(block.Owner, "holds no block at its first slot");
+            continue;
+        }
+        for (uint32_t k = 0; k < placed->Nodes.size(); ++k) {
+            const auto &node = placed->Nodes[k];
+            if (block.Bases[k] != state::Null) {
+                ++places;
+                const auto *held = r.Places.at<const std::vector<state::Place>>(block.Bases[k]);
+                if (!held || !std::ranges::contains(*held, state::Place{block.First, k})) fail(block.Owner, "a base lists no place of its node");
+            }
+            const auto first = r.BlockEntity(block, k, 0);
+            const auto *geometry = r.try_get<const ObjectGeometry>(first);
+            if (node.At == InvalidOffset && node.MeshEntity != (geometry ? geometry->Entity : state::Null)) fail(block.Owner, "a node draws other than its entities' geometry");
+            if (node.MeshEntity == state::Null) continue;
+            const auto *run = r.try_get<const RenderInstance>(first);
+            for (uint32_t p = 0; p < block.Count; ++p) {
+                const auto e = r.BlockEntity(block, k, p);
+                const auto *render = r.try_get<const RenderInstance>(e);
+                if (!run || !render || render->BufferIndex != run->BufferIndex + p) fail(block.Owner, "a drawing node's entities hold no run of slots in placement order");
+                drawers.push_back({e, node.MeshEntity, node.At == InvalidOffset ? node.Source : block.Owner});
+            }
+        }
+    }
+    size_t listed_places = 0;
+    for (uint32_t page = 0; page < r.Places.pages(); ++page) {
+        for (auto mask = r.Places.mask(page); mask; mask &= mask - 1u) listed_places += r.Places.at<const std::vector<state::Place>>(r.Places.entity(page, uint32_t(std::countr_zero(mask))))->size();
+    }
+    if (listed_places != places) fail(state::Document, "the bases list places of no block");
+    boost::ut::expect(r.view<const RenderInstance>().size() == drawers.size()) << "render instances";
+    // Each object's drawn slots and NaiveExpansion, with the slot's state in each shown scene, and only the hidden bit and no transform for a bone or bone part.
+    struct Drawn {
+        state::Entity Mesh;
+        std::vector<uint8_t> States;
+        mat4 World;
+    };
+    std::map<state::Entity, std::vector<Drawn>> actual, expected;
+    std::vector<state::Entity> scenes;
+    for (const auto scene : r.view<const SceneBuffers>()) scenes.push_back(scene);
+    const auto bone = [&](state::Entity source) { return r.any_of<BoneIndex, BoneSubPartOf>(source); };
+    // The object whose expansion draws the entity: the entity, or for a placed entity the object whose block holds it.
+    const auto object_of = [&](state::Entity e) {
+        const auto at = PlacedAtOf(r, e);
+        return at ? at->Owner : e;
+    };
+    std::map<state::Entity, uint32_t> counts;
+    std::vector<uint32_t> live;
+    for (const auto &[e, mesh, source] : drawers) {
         const auto *render = r.try_get<const RenderInstance>(e);
-        const auto *models = render && render->Entity == geometry.Entity ? r.try_get<const ModelsBuffer>(geometry.Entity) : nullptr;
-        if (!models || render->BufferIndex < models->InstanceRange.Offset || render->BufferIndex >= models->InstanceRange.Offset + models->InstanceCount || object_ids[render->BufferIndex] != ObjectId(e)) {
+        const auto *models = r.try_get<const ModelsBuffer>(mesh);
+        const auto slot = render ? render->BufferIndex : UINT32_MAX;
+        if (!render || render->Entity != mesh || !models || slot < models->InstanceRange.Offset || slot >= models->InstanceRange.Offset + models->InstanceCount || owners[slot] != e || records[slot].ObjectId != ObjectId(object_of(e))) {
             fail(e, "not placed in its mesh's instance range");
             continue;
         }
-        for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) {
-            const bool hidden = (shown.States.GetSpan<uint8_t>()[render->BufferIndex] & InstanceStateHidden) != 0u;
-            if (hidden != HiddenIn(r, e, scene)) fail(e, "hidden bit");
+        ++counts[mesh];
+        live.push_back(slot);
+        const uint8_t kept = bone(source) ? InstanceStateHidden : 0xffu;
+        auto states = scenes | std::views::transform([&](state::Entity scene) { return uint8_t(r.get<const SceneBuffers>(scene).States.GetSpan<uint8_t>()[slot] & kept); }) | std::ranges::to<std::vector>();
+        actual[object_of(e)].push_back({mesh, std::move(states), bone(source) ? mat4{1.f} : ToMatrix(transforms[slot])});
+    }
+    std::vector<state::Entity> objects{std::from_range, r.view<const ObjectKind>(state::Documents)};
+    objects.append_range(r.view<const ObjectGeometry>(state::Documents));
+    SortUnique(objects);
+    for (const auto e : objects) {
+        NaiveExpansion expansion{r, e};
+        const auto *world = WorldTransformOf(r, e);
+        expansion.Entity(e, e, {r.try_get<const PlacedEntities>(e)}, world ? ToMatrix(*world) : mat4{1.f}, expansion.SourceHidden(e), InvalidOffset);
+        const auto *placements = r.try_get<const PlacementSelection>(e);
+        for (const auto &drawn : expansion.Out) {
+            const bool bone_part = bone(drawn.Source);
+            const bool selected = !bone_part && (r.all_of<Selected>(e) || (placements && placements->Placements.contains(drawn.Placement)));
+            const bool active = !bone_part && (r.all_of<Active>(e) || (placements && drawn.Placement != InvalidOffset && placements->Active == drawn.Placement));
+            const auto bits = uint8_t((selected ? ElementStateSelected : 0) | (active ? ElementStateActive : 0) | (drawn.Hidden ? InstanceStateHidden : 0));
+            auto states = scenes | std::views::transform([&](state::Entity scene) { return uint8_t(bits | (InScene(r, e, scene) ? 0u : InstanceStateHidden)); }) | std::ranges::to<std::vector>();
+            expected[e].push_back({drawn.Mesh, std::move(states), bone_part ? mat4{1.f} : drawn.World});
         }
-        ++placed[geometry.Entity];
     }
+    // Matches each drawn slot to an unmatched expansion entry of the same mesh and states at a world transform within rounding, scanning the entries near its x translation.
+    const auto near = [](float a, float b) { return std::abs(a - b) <= 1e-3f * std::max({1.f, std::abs(a), std::abs(b)}); };
+    for (auto &[object, wanted] : expected) {
+        auto &drawn = actual[object];
+        std::ranges::sort(wanted, {}, [](const Drawn &d) { return d.World[3][0]; });
+        std::vector<uint8_t> matched(wanted.size(), 0u);
+        uint32_t unmatched = 0;
+        for (const auto &d : drawn) {
+            const auto x = d.World[3][0], tolerance = 1e-3f * std::max(1.f, std::abs(x));
+            bool found = false;
+            for (auto it = std::ranges::lower_bound(wanted, x - tolerance, {}, [](const Drawn &w) { return w.World[3][0]; }); !found && it != wanted.end() && it->World[3][0] <= x + tolerance; ++it) {
+                auto &taken = matched[size_t(it - wanted.begin())];
+                found = !taken && it->Mesh == d.Mesh && it->States == d.States && std::ranges::all_of(std::views::iota(0, 16), [&](int k) { return near(it->World[k / 4][k % 4], d.World[k / 4][k % 4]); });
+                if (found) taken = 1u;
+            }
+            unmatched += found ? 0u : 1u;
+        }
+        if (unmatched > 0u || drawn.size() != wanted.size()) fail(object, std::format("draws {} slots where its expansion draws {}, {} unmatched", drawn.size(), wanted.size(), unmatched));
+    }
+    for (const auto &[object, drawn] : actual) {
+        if (!expected.contains(object)) fail(object, "draws slots outside any expansion");
+    }
+    uint32_t count = 0;
     for (const auto [mesh, models] : r.view<const ModelsBuffer>().each()) {
-        if (const auto it = placed.find(mesh); models.InstanceCount != (it != placed.end() ? it->second : 0u)) fail(mesh, "instance count");
+        if (const auto it = counts.find(mesh); models.InstanceCount != (it != counts.end() ? it->second : 0u)) fail(mesh, "instance count");
+        count += models.InstanceCount;
     }
+    const auto order = buffers.GpuInstanceSlots.GetSpan<uint32_t>();
+    auto listed = order | std::ranges::to<std::vector>();
+    std::ranges::sort(listed);
+    std::ranges::sort(live);
+    // A slot's drawing key: whether a block holds it, its object's ID, then its placement and node in the object's block.
+    const auto key = [&](uint32_t slot) {
+        const auto at = PlacedAtOf(r, owners[slot]);
+        return at ? std::tuple{1u, ObjectId(at->Owner), at->Placement, at->Node} : std::tuple{0u, ObjectId(owners[slot]), 0u, 0u};
+    };
+    boost::ut::expect(order.size() == count && listed == live && std::ranges::is_sorted(order, std::ranges::greater_equal{}, key) && std::ranges::adjacent_find(order, {}, key) == order.end()) << "drawing order";
 }
 
 // The live application at a node: the first viewport's image, the document, the workspace, and the record each mesh, owned mesh and Source node holds.
@@ -496,6 +711,7 @@ template<typename F> void Scenario(F &f, Fixture &other, std::string name, auto 
             if constexpr (requires { f.CheckStep(); }) f.CheckStep();
             // Each item's stored node is the one its entity derives, and a page that changed advanced the revision.
             boost::ut::expect(graph::NodesSettled(f.R)) << name << "stores a stale node";
+            boost::ut::expect(BlocksSettled(f.R)) << name << "has a block that differs from what its object places";
             const auto revised = f.R.Resources.template get<const graph::GraphChanges>().Revision;
             auto shown = GraphPages(f.R);
             boost::ut::expect(shown == pages || revised != revision) << name << "changed a page at one revision";

@@ -161,7 +161,7 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
     const auto *kept = r.all_of<Path>(owner) ? r.try_get<const usd::KeptPrims>(owner) : nullptr;
     const auto switchable = [](const auto &entry) { return !entry.second.VariantSets.empty() && !entry.first.starts_with("/__Prototype"); };
     const auto held = kept ? std::ranges::count_if(kept->Prims, switchable) : 0;
-    if (r.all_of<CopyOf>(owner) || (!edits_materials && held == 0) || !CollapsingHeader("Variants")) return;
+    if ((!edits_materials && held == 0) || !CollapsingHeader("Variants")) return;
     PushID(int(state::Index(owner)));
     const auto none = [](const std::string &variant) { return variant.empty() ? std::string{"None"} : variant; };
     if (held > 0) {
@@ -183,7 +183,7 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
     }
     const auto *data = r.try_get<const ObjectMaterialVariants>(owner);
     std::vector<state::Entity> targets = ObjectClosure(r, owner);
-    if (const auto *instance = r.try_get<const Instance>(owner)) targets.append_range(ObjectsWithParts(r, SubgraphObjects(r, instance->SubgraphEntity)));
+    if (const auto *instance = r.try_get<const Instance>(owner)) targets.append_range(SubgraphClosure(r, instance->SubgraphEntity));
     SortUnique(targets);
     std::erase_if(targets, [&](state::Entity e) {
         const auto *geometry = r.try_get<const ObjectGeometry>(e);
@@ -290,7 +290,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
         ui::ActionField("Visible", !r.all_of<Hidden>(active_entity), [&](bool visible) { return action::object::SetVisible{visible, target_for(active_entity)}; }, {.Help = "Show this object in the viewport."});
         const auto parents = [&] {
             std::vector<state::Entity> candidates{state::Null};
-            for (const auto candidate : SortedEntities(r.view<const ObjectKind>())) {
+            for (const auto candidate : SortedEntities(r.view<const ObjectKind>(state::Documents))) {
                 if (r.any_of<SubElementOf, BoneIndex>(candidate)) continue;
                 bool descendant = false;
                 for (auto ancestor = candidate; ancestor != state::Null; ancestor = ParentOrNull(r, ancestor)) descendant |= ancestor == active_entity;
@@ -443,7 +443,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
                 const auto &c = constraints->Stack[i];
                 const auto targets = [&] {
                     std::vector<state::Entity> objects{state::Null};
-                    for (const auto te : r.view<const ObjectKind, const Name>()) {
+                    for (const auto te : r.view<const ObjectKind, const Name>(state::Documents)) {
                         if (!r.any_of<BoneIndex, BoneSubPartOf, BoneJoint, SubElementOf>(te)) objects.push_back(te);
                     }
                     return objects;
@@ -580,7 +580,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
                 }
             }
             if (target == state::Null) {
-                for (const auto [e, _, inst] : r.view<const SoundVerticesModel, const ObjectGeometry>().each()) {
+                for (const auto [e, _, inst] : r.view<const SoundVerticesModel, const ObjectGeometry>(state::Documents).each()) {
                     if (r.all_of<Path>(inst.Entity)) {
                         target = e;
                         break;

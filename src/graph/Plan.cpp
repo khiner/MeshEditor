@@ -207,7 +207,7 @@ CookPlan Compile(const state::Registry &r, state::Entity graph) {
     for (uint32_t n = 0; n < plan.Nodes.size(); ++n) {
         const auto &node = plan.Nodes[n];
         const auto &at = Authored(r, node);
-        if (const auto *instances = at.try_get<const InstanceOnPoints>(node.Entity); instances && instances->Prototype != state::Null) plan.Inputs[plan.InputFirst[n] + 1u] = {};
+        if (const auto *instances = at.try_get<const InstanceOnPoints>(node.Entity); instances && instances->Subgraph != state::Null) plan.Inputs[plan.InputFirst[n] + 1u] = {};
         if (at.all_of<NodeBypassed>(node.Entity)) std::fill(plan.Inputs.begin() + plan.InputFirst[n], plan.Inputs.begin() + plan.InputFirst[n + 1], PlanLink{});
         if (node.Parent == NoNode && node.Kind == KindOf<SubgraphNode>) plan.SubgraphNodes.emplace_back(n, ShapeOf(r, node.Entity));
     }

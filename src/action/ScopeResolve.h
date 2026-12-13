@@ -3,7 +3,6 @@
 #include "Variant.h"
 #include "action/Core.h"
 #include "scene/Entity.h"
-#include "scene/Instance.h"
 #include "selection/Selection.h"
 #include "state/Registry.h"
 
@@ -32,13 +31,13 @@ template<typename T> void ForEachSelectedWith(const state::Registry &r, auto &&f
         if (r.all_of<T>(e)) fn(e);
     }
 }
-// Visits the object each entity the target resolves to stands for.
+// Visits each object the target resolves to.
 void ForEachObjectTarget(const state::Registry &r, const Target &target, auto &&fn) {
-    ForEachTarget(target, [&] { return FindActiveEntity(r); }, [&](auto &&f) { for (const auto e : SelectedIn(r)) f(e); }, [&](state::Entity e) { fn(SourceOfCopy(r, e)); });
+    ForEachTarget(target, [&] { return FindActiveEntity(r); }, [&](auto &&f) { for (const auto e : SelectedIn(r)) f(e); }, fn);
 }
 // Visits each entity holding T that the target resolves to.
 template<typename T, typename F>
 void ForEachComponentTarget(state::Registry &r, const Target &target, F &&fn) {
-    ForEachTarget(target, [&] { return ActiveWith<T>(r); }, [&](auto &&f) { ForEachSelectedWith<T>(r, f); }, [&](state::Entity e) { fn(SourceOfCopy(r, e)); });
+    ForEachTarget(target, [&] { return ActiveWith<T>(r); }, [&](auto &&f) { ForEachSelectedWith<T>(r, f); }, fn);
 }
 } // namespace action

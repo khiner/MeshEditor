@@ -659,8 +659,9 @@ private:
     bool FrameReadsBlockLists{};
     mutable std::vector<Range> RetiredBlockLists{}; // Replaced list words a submitted frame can still read
     uint64_t NextNormalRevision{};
-    // Advances whenever the store's state is hashed, pinned or restored, and at each step end.
+    // Advances whenever the store's state is kept, pinned or restored, and at each step end.
     // A record created at the current value is in no state, and the pages it wrote are captured.
+    // A hash that only compares states leaves it unchanged, so a cache check has no effect on what a later release writes.
     uint64_t Step{1};
     std::vector<uint32_t> FreeIds{};
     std::vector<uint32_t> Released{};

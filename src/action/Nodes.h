@@ -88,7 +88,7 @@ struct Expand {
     bool AllLevels{};
 };
 // Makes the subgraph node use a new subgraph copied from its subgraph.
-// Makes the copies of an object's Instance the items of a new scene subgraph, and removes the Instance.
+// Makes objects of an object's own from what its Instance places, as the items of a new scene subgraph, and removes the Instance.
 struct MakeUnique {
     state::Entity Use;
 };
@@ -178,7 +178,7 @@ struct RenameItem {
 // Deletes the items of a scene or document page, and the items inside each subgraph among them.
 // A deleted material leaves its slots with the default material, and a deleted image leaves each material field, op input, image light and contact surface that read it without an image.
 // The document, a bone, and a subgraph that a subgraph node uses stay.
-// A scene subgraph that an instance or a prototype uses moves to the document with its items.
+// A scene subgraph that an Instance or an Instance on Points node uses moves to the document with its items.
 struct DeleteItems {
     std::vector<state::Entity> Items;
 };

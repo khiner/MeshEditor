@@ -30,6 +30,7 @@
 #include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
+#include "render/SceneUpdates.h"
 #include "scene/CameraLens.h"
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
@@ -41,10 +42,10 @@
 namespace gltf {
 using namespace detail;
 namespace {
-// The extras of the source document's items, and the source index of each written scene and texture, and the extras of each written image.
+// The extras of the source document's items, and the source index of each written scene, texture and node, and the extras of each written image.
 struct ExportExtras {
     const ExtrasMap &Source;
-    std::span<const std::optional<uint32_t>> SceneSources, TextureSources;
+    std::span<const std::optional<uint32_t>> SceneSources, TextureSources, NodeSources;
     std::span<const std::string *const> ImageExtras;
 };
 
@@ -55,8 +56,9 @@ std::optional<std::string> EmitExtras(size_t idx, fastgltf::Category cat, void *
         if (idx >= extras.ImageExtras.size() || !extras.ImageExtras[idx] || extras.ImageExtras[idx]->empty()) return std::nullopt;
         return *extras.ImageExtras[idx];
     }
-    if (cat == fastgltf::Category::Scenes || cat == fastgltf::Category::Textures) {
-        const auto sources = cat == fastgltf::Category::Scenes ? extras.SceneSources : extras.TextureSources;
+    if (cat == fastgltf::Category::Scenes || cat == fastgltf::Category::Textures || cat == fastgltf::Category::Nodes) {
+        const auto sources = cat == fastgltf::Category::Scenes ? extras.SceneSources : cat == fastgltf::Category::Textures ? extras.TextureSources :
+                                                                                                                             extras.NodeSources;
         if (idx >= sources.size() || !sources[idx]) return std::nullopt;
         idx = *sources[idx];
     }
@@ -145,7 +147,7 @@ fastgltf::Camera ConvertCameraToFg(const CameraLens &cam, std::string_view name)
 }
 
 void OverlayRest(const state::Registry &r, state::Entity e, state::TypeKey component, std::span<std::byte> record) {
-    const auto *clips = animation::ClipsOf(r, e);
+    const auto *clips = r.try_get<const AnimationClips>(e);
     if (!clips) return;
     for (const auto &clip : clips->Clips) {
         for (const auto &channel : clip.Channels) {
@@ -452,6 +454,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         std::vector<uint32_t> Children;
         std::optional<uint32_t> OffsetChild;
         state::Entity OffsetOwner{state::Null};
+        // A placement node's node in its object's block.
+        const PlacedNode *Placed{};
         bool Hidden{};
     };
     std::vector<ExportNode> nodes;
@@ -475,7 +479,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 if (kind && kind->Value != ObjectType::Armature && r.all_of<Transform>(e)) node.Instances.emplace_back(e);
             }
         }
-        for (const auto [e, _t, kind] : r.view<const Transform, const ObjectKind>().each()) {
+        for (const auto [e, _t, kind] : r.view<const Transform, const ObjectKind>(state::Documents).each()) {
             if (node_index_of.contains(e)) continue;
             if (kind.Value == ObjectType::Armature) {
                 const auto &arm = r.get<const ArmatureObject>(e);
@@ -486,11 +490,39 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             node.Entity = e;
             node.Instances = {e};
         }
-        for (const auto bone : SortedEntities(r.view<const BoneIndex>())) {
+        for (const auto bone : SortedEntities(r.view<const BoneIndex>(state::Documents))) {
             if (node_index_of.contains(bone)) continue;
             node_index_of[bone] = uint32_t(nodes.size());
             nodes.emplace_back().Entity = bone;
         }
+        // Each entity of an object's block is a node below the object's node, or below the node of the entity it composes under, by placement and then by node.
+        // A placement node exports its placement's transform, and draws its geometry or else stands for the placement as a frame.
+        const auto entity_nodes = uint32_t(nodes.size());
+        for (const auto owner : SortedEntities(r.view<const PlacedEntities>())) {
+            const auto owner_node = node_index_of.find(owner);
+            if (owner_node == node_index_of.end()) continue;
+            const auto &placed = r.get<const PlacedEntities>(owner);
+            const auto &block = r.BlockAt(placed.First);
+            std::vector<uint32_t> node_of(placed.Nodes.size());
+            for (uint32_t p = 0; p < block.Count; ++p) {
+                std::ranges::fill(node_of, InvalidOffset);
+                for (uint32_t k = 0; k < placed.Nodes.size(); ++k) {
+                    const auto &node = placed.Nodes[k];
+                    const auto parent = node.Parent == InvalidOffset ? owner_node->second : node_of[node.Parent];
+                    const auto e = r.BlockEntity(block, k, p);
+                    if (parent == InvalidOffset) continue;
+                    if (node.At != InvalidOffset) {
+                        nodes.push_back({.Entity = e, .Parent = parent, .Placed = &node});
+                    } else if (r.all_of<BoneIndex>(e) || (r.all_of<Transform, ObjectKind>(e) && !r.all_of<SubElementOf>(e))) {
+                        nodes.push_back({.Entity = e, .Instances = {e}, .Parent = parent});
+                    } else {
+                        continue;
+                    }
+                    node_of[k] = node_index_of[e] = uint32_t(nodes.size() - 1u);
+                }
+            }
+        }
+        const auto placed_nodes = uint32_t(nodes.size());
         // A node's child with its entity's parent and scene order, and its source sibling place.
         struct Child {
             state::Entity Parent;
@@ -501,7 +533,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             const auto e = nodes[ni].Entity;
             return Child{ParentOrNull(r, e), scene_order[state::Index(e)], sibling.value_or(UINT32_MAX), ni};
         };
-        for (uint32_t ni = 0; ni < nodes.size(); ++ni) {
+        for (uint32_t ni = 0; ni < entity_nodes; ++ni) {
             const auto *node = r.try_get<const GltfNode>(nodes[ni].Entity);
             if (node && node->Parent) {
                 const auto pit = source_to_dense.find(*node->Parent);
@@ -515,7 +547,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 }
             }
         }
-        for (uint32_t ni = 0, count = uint32_t(nodes.size()); ni < count; ++ni) {
+        for (uint32_t ni = 0; ni < placed_nodes; ++ni) {
             const auto *cs = r.try_get<const ColliderShape>(nodes[ni].Entity);
             if (!cs || cs->LocalOffset == vec3{0}) continue;
             const auto child = uint32_t(nodes.size());
@@ -542,6 +574,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             }
             if (nodes[ni].OffsetChild) nodes[ni].Children.emplace_back(*nodes[ni].OffsetChild);
         }
+        for (uint32_t ni = entity_nodes; ni < placed_nodes; ++ni) nodes[*nodes[ni].Parent].Children.emplace_back(ni);
     }
 
     const auto scenes_ordered = OrderedScenes(r);
@@ -567,9 +600,9 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             continue;
         }
         const auto rest = rest_image_light(scene);
-        const auto *clips = animation::ClipsOf(r, scene);
+        const auto *clips = r.try_get<const AnimationClips>(scene);
         const auto first = std::ranges::find_if(image_light_scenes, [&](state::Entity other) {
-            const auto *other_clips = animation::ClipsOf(r, other);
+            const auto *other_clips = r.try_get<const AnimationClips>(other);
             return rest_image_light(other) == rest && (clips && other_clips ? clips->Clips == other_clips->Clips : clips == other_clips);
         });
         image_light_of.emplace(scene, size_t(first - image_light_scenes.begin()));
@@ -590,7 +623,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     {
         const auto dfs = [&](this const auto &self, uint32_t ni) -> bool {
             auto &node = nodes[ni];
-            bool hidden = node.Entity != state::Null && (!r.all_of<ObjectGeometry>(node.Entity) || r.all_of<Hidden>(node.Entity));
+            bool hidden = node.Placed ? node.Placed->MeshEntity == state::Null || PlacedHidden(r, node.Entity) : node.Entity != state::Null && (!r.all_of<ObjectGeometry>(node.Entity) || PlacedHidden(r, node.Entity));
             for (const auto child : node.Children) {
                 if (!self(child)) hidden = false;
             }
@@ -1167,8 +1200,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         const auto pointer_channel = [](const gltf::PointerRow &row, size_t index, size_t element = 0) {
             return fastgltf::AnimationChannel{.samplerIndex = 0, .path = fastgltf::AnimationPath::Pointer, .pointer = std::vformat(row.Template, std::make_format_args(index, element))};
         };
-        for (const auto entity : animation::AnimatedEntities(r)) {
-            for (const auto &clip : animation::ClipsOf(r, entity)->Clips) {
+        for (const auto entity : SortedEntities(r.view<const AnimationClips>())) {
+            for (const auto &clip : r.get<const AnimationClips>(entity).Clips) {
                 if (clip.Animation >= animation_names.size()) continue;
                 for (const auto &source : clip.Channels) {
                     if (source.Times.empty() || source.Target.Count == 0) continue;
@@ -1633,7 +1666,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             }
             if (joints.size() != skin.OrderedJointNodeIndices.size()) continue;
             fastgltf::optional<size_t> skeleton;
-            if (r.all_of<CopyOf>(binding.Object) || !std::ranges::any_of(ao.BoneEntities, [&](state::Entity bone) { return r.all_of<GltfNode>(bone); })) {
+            if (!std::ranges::any_of(ao.BoneEntities, [&](state::Entity bone) { return r.all_of<GltfNode>(bone); })) {
                 if (const auto parent = node_index_of.find(binding.Object); parent != node_index_of.end()) skeleton = parent->second;
             } else if (skin.SkeletonNodeIndex) {
                 for (const auto [e, node] : r.view<const GltfNode>().each()) {
@@ -1767,8 +1800,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         if (const auto it = rest_world.find(e); it != rest_world.end()) return it->second;
         const auto bit = bone_rest.find(e);
         const mat4 local = ToMatrix(bit != bone_rest.end() ? bit->second : r.get<const Transform>(e));
-        const auto *parent = r.try_get<const SceneParent>(e);
-        const mat4 world = parent ? self(parent->Parent) * local : local;
+        const auto parent = ParentOrNull(r, e);
+        const mat4 world = parent != state::Null ? self(parent) * local : local;
         rest_world.emplace(e, world);
         return world;
     };
@@ -1786,6 +1819,25 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         mirror.emplace_back(*value);
         return index;
     };
+    // A node's name is the name of its entity's source: the source document's name of the node it loaded from, none where that was empty, or else its Name.
+    const auto node_name = [&](state::Entity e) {
+        const auto source = PlacedSource(r, e);
+        const auto *gltf_node = r.try_get<const GltfNode>(source);
+        if (gltf_node && gltf_node->EmptyName) return std::string{};
+        if (gltf_node && !gltf_node->Name.empty()) return gltf_node->Name;
+        const auto *name = r.try_get<const Name>(source);
+        return name ? name->Value : std::string{};
+    };
+    // A node is visible unless it is hidden below a parent that is not, and the rest Visibility of the object it stands for decides where it has one.
+    const auto visible_of = [&](const ExportNode &export_node, state::Entity object) {
+        bool visible = !export_node.Hidden || (export_node.Parent && nodes[*export_node.Parent].Hidden);
+        if (const auto *visibility = object != state::Null ? r.try_get<const Visibility>(object) : nullptr) {
+            auto flag = *visibility;
+            OverlayRest(r, object, state::Key<Visibility>(), std::as_writable_bytes(std::span{&flag, 1}));
+            visible = flag.Visible != 0;
+        }
+        return visible;
+    };
     for (const auto &export_node : nodes) {
         const auto entity = export_node.Entity;
 
@@ -1793,6 +1845,22 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         children.reserve(export_node.Children.size());
         for (const auto child : export_node.Children) children.emplace_back(child);
 
+        if (const auto *placed = export_node.Placed) {
+            const auto mesh = mesh_entity_to_index.find(placed->MeshEntity);
+            const auto &local = *ComposedLocal(r, entity);
+            asset.nodes.emplace_back(fastgltf::Node{
+                .meshIndex = mesh != mesh_entity_to_index.end() ? fastgltf::optional<size_t>{mesh->second} : fastgltf::optional<size_t>{},
+                .children = std::move(children),
+                .transform = fastgltf::TRS{
+                    .translation = std::bit_cast<fastgltf::math::fvec3>(local.P),
+                    .rotation = std::bit_cast<fastgltf::math::fquat>(local.R),
+                    .scale = std::bit_cast<fastgltf::math::fvec3>(local.S),
+                },
+                .visible = visible_of(export_node, state::Null),
+                .name = node_name(placed->Source),
+            });
+            continue;
+        }
         if (export_node.OffsetOwner != state::Null) {
             const auto owner = export_node.OffsetOwner;
             const auto &cs = r.get<const ColliderShape>(owner);
@@ -1817,11 +1885,6 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         }
 
         const auto *gltf_node = r.try_get<const GltfNode>(entity);
-        std::string node_name;
-        if (!gltf_node || !gltf_node->EmptyName) {
-            if (gltf_node && !gltf_node->Name.empty()) node_name = gltf_node->Name;
-            else if (const auto *nm = r.try_get<const Name>(entity)) node_name = nm->Value;
-        }
 
         const auto &world_transform = *WorldTransformOf(r, entity);
 
@@ -1939,7 +2002,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         }();
 
         fastgltf::optional<fastgltf::AudioRigidBody> audio_rigid_body;
-        const auto *modes = r.try_get<const ModalModes>(SourceOfCopy(r, entity));
+        const auto *modes = r.try_get<const ModalModes>(entity);
         const bool has_modal_model = modes && !modes->Freqs.empty();
         const auto *contact_surface = r.try_get<const ContactSurface>(entity);
         const bool has_acoustic_surface = contact_surface != nullptr;
@@ -2006,7 +2069,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 .shapes = AddDataAccessor(std::span<const vec3>(shapes)),
                 .indices = modes->Indices.empty() ? fastgltf::optional<size_t>{} : fastgltf::optional<size_t>{AddDataAccessor(std::span<const uint32_t>(modes->Indices))},
                 .material = acoustic_material_index,
-                .name = node_name,
+                .name = node_name(entity),
             };
             if (const auto *mp = r.try_get<const MassProperties>(entity)) {
                 const double rho_ratio = ModalDensityRatio(r, entity);
@@ -2031,14 +2094,6 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             audio_rigid_body = fastgltf::AudioRigidBody{.acousticSurface = acoustic_surface_index};
         }
 
-        bool visible = !export_node.Hidden || (export_node.Parent && nodes[*export_node.Parent].Hidden);
-        if (const auto owner = export_node.Instances.empty() ? state::Null : export_node.Instances.front(); owner != state::Null) {
-            if (const auto *visibility = r.try_get<const Visibility>(owner)) {
-                auto flag = *visibility;
-                OverlayRest(r, owner, state::Key<Visibility>(), std::as_writable_bytes(std::span{&flag, 1}));
-                visible = flag.Visible != 0;
-            }
-        }
         asset.nodes.emplace_back(fastgltf::Node{
             .meshIndex = mesh_index,
             .skinIndex = skin_index,
@@ -2046,11 +2101,11 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             .lightIndex = light_index,
             .children = std::move(children),
             .transform = fg_transform,
-            .visible = visible,
+            .visible = visible_of(export_node, export_node.Instances.empty() ? state::Null : export_node.Instances.front()),
             .instancingAttributes = std::move(instancing),
             .physicsRigidBody = std::move(physics_rigid_body),
             .audioRigidBody = audio_rigid_body,
-            .name = node_name,
+            .name = node_name(entity),
         });
     }
 
@@ -2122,7 +2177,13 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
 
     fastgltf::FileExporter exporter;
     const auto scene_sources = scenes_ordered | std::views::transform(source_index) | std::ranges::to<std::vector>();
-    ExportExtras extras{sa.ExtrasByEntity, scene_sources, texture_sources, image_extras};
+    // A node takes the extras of the source node its entity loaded from, and a node an object places takes none.
+    const auto node_sources = nodes | std::views::transform([&](const ExportNode &node) {
+                                  const auto *gltf_node = node.Entity != state::Null ? r.try_get<const GltfNode>(node.Entity) : nullptr;
+                                  return gltf_node ? gltf_node->Index : std::nullopt;
+                              }) |
+        std::ranges::to<std::vector>();
+    ExportExtras extras{sa.ExtrasByEntity, scene_sources, texture_sources, node_sources, image_extras};
     if (!sa.ExtrasByEntity.empty()) {
         exporter.setUserPointer(&extras);
         exporter.setExtrasWriteCallback(EmitExtras);

@@ -139,7 +139,7 @@ state::Entity CreateBoneEntity(state::Registry &r, state::Entity arm_obj_entity,
     r.emplace<ObjectGeometry>(bone_entity, arm_obj_entity);
     EmplaceUniqueName(r, bone_entity, bone.Name);
     r.emplace<BoneDisplayScale>(bone_entity, display_scale);
-    r.emplace<PosedLocal>(bone_entity, Transform{bone.RestLocal.P, bone.RestLocal.R, vec3{1}});
+    r.emplace<PosedLocal>(bone_entity, bone.RestLocal);
     r.emplace<BoneDelta>(bone_entity);
     SetParent(r, bone_entity, parent_entity);
     return bone_entity;

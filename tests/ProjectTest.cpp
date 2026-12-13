@@ -589,9 +589,21 @@ void ActionReports(Fixture &f) {
     }
 }
 
+// The entity drawing for the object: the first entity of its block whose node draws a mesh, or else the object.
+state::Entity Drawer(const state::Registry &r, state::Entity object) {
+    if (const auto *placed = r.try_get<const PlacedEntities>(object)) {
+        const auto &block = r.BlockAt(placed->First);
+        for (uint32_t k = 0; k < placed->Nodes.size(); ++k) {
+            if (placed->Nodes[k].MeshEntity != state::Null) return r.BlockEntity(block, k, 0);
+        }
+    }
+    return object;
+}
+
+// The record of the slot of the object's drawer.
 const InstanceRecord &PlacedInstance(const Fixture &f, state::Entity object) {
     const auto &gpu = f.R.Resources.get<const GpuBuffers>();
-    return gpu.Instances.RecordBuffer.GetSpan<InstanceRecord>()[f.R.get<const RenderInstance>(object).BufferIndex];
+    return gpu.Instances.RecordBuffer.GetSpan<InstanceRecord>()[f.R.get<const RenderInstance>(Drawer(f.R, object)).BufferIndex];
 }
 
 uint32_t PlacedMaterial(Fixture &f, state::Entity object) {
@@ -612,14 +624,16 @@ void CheckMaterialOwnership(Fixture &f) {
     };
     const auto first_owner = named("ChairA"), second_owner = named("ChairB"), third_owner = named("ChairC");
     if (!expect(first_owner != state::Null && second_owner != state::Null && third_owner != state::Null)) return;
+    // A chair's seat is its own child that draws a mesh, or else the chair, whose Instance places the seat in its block, since an action names no entity of a block.
     const auto seat = [&](state::Entity owner) {
         const Children children{&f.R, owner};
-        const auto found = std::ranges::find_if(children, [&](auto child) { return f.R.all_of<ObjectGeometry>(child); });
-        return found == children.end() ? state::Null : *found;
+        const auto found = std::ranges::find_if(children, [&](auto child) { return !state::IsDerived(child) && f.R.all_of<ObjectGeometry>(child); });
+        return found != children.end() ? *found : Drawer(f.R, owner) != owner ? owner :
+                                                                                state::Null;
     };
     const auto a = seat(first_owner), b = seat(second_owner), c = seat(third_owner);
     if (!expect(a != state::Null && b != state::Null && c != state::Null)) return;
-    const auto geometry = [&](state::Entity object) { return f.R.get<const ObjectGeometry>(object).Entity; };
+    const auto geometry = [&](state::Entity object) { return f.R.get<const RenderInstance>(Drawer(f.R, object)).Entity; };
     expect(geometry(a) == geometry(b) && geometry(a) != geometry(c));
     const auto material = [&](state::Entity object) { return PlacedMaterial(f, object); };
     const auto bind = [&](state::Entity owner, state::Entity object, BindingPurpose purpose, std::optional<uint32_t> index, std::string_view set = {}) {
@@ -727,18 +741,6 @@ void CheckMaterialOwnership(Fixture &f) {
     f.Undo();
     expect(f.R.valid(prop) && box_size() == .5f);
     f.Redo();
-
-    // An instance's binding takes no part of an object that a point instancer in its subgraph generates.
-    f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/instancing.usda"});
-    const auto scatter = named("Scatter");
-    const auto holder = f.Instantiate(scatter);
-    std::vector<state::Entity> generated_parts;
-    for (const auto instancer : Children{&f.R, scatter})
-        for (const auto generated : GeneratedBelow(f.R, instancer))
-            for (const auto part : Children{&f.R, generated})
-                if (f.R.all_of<ObjectGeometry>(part)) generated_parts.push_back(part);
-    for (const auto part : generated_parts) bind(holder, part, BindingPurpose::All, red);
-    expect(!generated_parts.empty() && !f.R.all_of<ObjectMaterialVariants>(holder));
 }
 
 void CheckLoadedLighting(Fixture &f) {

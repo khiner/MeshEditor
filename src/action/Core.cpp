@@ -14,6 +14,7 @@
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "scene/CameraLens.h"
+#include "scene/Instance.h"
 #include "snapshot/SnapshotRoles.h"
 #include "timeline/Timeline.h"
 #include "timeline/TimelineTheme.h"
@@ -34,6 +35,7 @@ struct UpdateEntry {
     void (*ForEachSelected)(state::Registry &, const std::function<void(state::Entity)> &);
     void (*Read)(const state::Registry &, state::Entity, uint16_t offset, void *dst, size_t size);
     void (*Write)(state::Registry &, state::Entity, uint16_t offset, const void *src, size_t size);
+    void (*Store)(state::Registry &, state::Entity, state::Entity base, uint16_t offset, const void *src, size_t size);
     const FieldSpec &(*Bounds)(const state::Registry &, state::Entity, uint16_t offset);
     std::optional<Core> (*ReadUpdate)(const state::Registry &, state::Entity, uint16_t offset);
     // Returns whether the entity value can be assigned, and fails when it cannot.
@@ -59,6 +61,19 @@ std::optional<Core> ReadComponentUpdate(const state::Registry &r, state::Entity 
     return result;
 }
 
+template<typename C> void StoreValue(state::Registry &r, state::Entity e, state::Entity base, uint16_t offset, const void *src, size_t size) {
+    const auto *value = r.try_get<const C>(base);
+    if (!value) {
+        r.remove<C>(e);
+        return;
+    }
+    if (!size) return;
+    C stored = *value;
+    std::memcpy(reinterpret_cast<std::byte *>(&stored) + offset, src, size);
+    if (r.stores<C>(e) && snapshot::ComponentValuesEqual(state::Type<C>(), &r.get<const C>(e), &stored).value_or(false)) return;
+    r.store<C>(e, std::move(stored));
+}
+
 bool AcceptsObjectReference(state::Registry &r, const UpdateEntry &entry, const Update<state::Entity> &a) {
     std::vector<state::Entity> nodes;
     ForEachTarget(a.Target, [&] { return entry.Active(r); }, [&](auto &&fn) { entry.ForEachSelected(r, fn); }, [&](state::Entity e) { if (entry.Has(r, e)) nodes.push_back(e); });
@@ -66,9 +81,9 @@ bool AcceptsObjectReference(state::Registry &r, const UpdateEntry &entry, const 
     Fail(r, "Object references would create a geometry dependency cycle");
     return false;
 }
-bool AcceptsPrototype(state::Registry &r, const UpdateEntry &entry, const Update<state::Entity> &a) {
+bool AcceptsPlacedSubgraph(state::Registry &r, const UpdateEntry &entry, const Update<state::Entity> &a) {
     if (a.Value != state::Null && !IsSceneSubgraph(r, a.Value)) {
-        Fail(r, "Choose a scene subgraph as the prototype");
+        Fail(r, "Choose a scene subgraph to place");
         return false;
     }
     bool cycle = false;
@@ -79,7 +94,7 @@ bool AcceptsPrototype(state::Registry &r, const UpdateEntry &entry, const Update
         const auto meshes = graph::MeshesUsing(r, uses, owner->Graph);
         for (const auto [object, geometry] : r.view<const ObjectGeometry>().each())
             if (std::ranges::contains(meshes, geometry.Entity) && UseRecurses(r, a.Value, SubgraphHolding(r, object))) cycle = true; });
-    if (cycle) Fail(r, "The prototype would recursively instance its producer");
+    if (cycle) Fail(r, "The subgraph would recursively instance its producer");
     return !cycle;
 }
 
@@ -95,9 +110,10 @@ template<typename C> constexpr UpdateEntry EntryFor() {
         .ForEachSelected = &Traits::ForEachSelected,
         .Read = &Traits::Read,
         .Write = &Traits::Write,
+        .Store = &StoreValue<C>,
         .Bounds = &Traits::Bounds,
         .ReadUpdate = &ReadComponentUpdate<C>,
-        .AcceptsReference = std::same_as<C, graph::ObjectInfo> ? &AcceptsObjectReference : std::same_as<C, graph::InstanceOnPoints> ? &AcceptsPrototype :
+        .AcceptsReference = std::same_as<C, graph::ObjectInfo> ? &AcceptsObjectReference : std::same_as<C, graph::InstanceOnPoints> ? &AcceptsPlacedSubgraph :
                                                                                                                                       nullptr,
     };
 }
@@ -119,19 +135,6 @@ void ApplyUpdate(state::Registry &r, const Update<Field> &a) {
     }
     const auto write = [&](state::Entity e, Field value) {
         if constexpr (DeltaField<Field> && !RotationField<Field>) value = ClampField(value, entry->Bounds(r, e, a.Offset));
-        if constexpr (std::same_as<Field, state::Entity>) {
-            std::tie(e, value) = CopyReferenceTarget(r, e, value);
-        } else {
-            const auto target = CopyFieldTarget(r, e, a.ComponentType, a.Offset);
-            if constexpr (sizeof(Field) <= sizeof(graph::NumericValue::Words)) {
-                if (target.InstanceEntity != state::Null) {
-                    graph::NumericValue own{};
-                    std::memcpy(own.Words.data(), &value, sizeof(Field));
-                    return SetInstancePortValue(r, target.InstanceEntity, target.PortId, own);
-                }
-            }
-            e = SourceOfCopy(r, target.Entity);
-        }
         entry->Write(r, e, a.Offset, &value, sizeof(Field));
     };
     if constexpr (DeltaField<Field>) {
@@ -193,21 +196,20 @@ std::optional<state::TypeId> UpdatedType(state::TypeKey key) {
     return entry ? std::optional{entry->Type} : std::nullopt;
 }
 
-void WriteField(state::Registry &r, state::Entity entity, state::TypeKey key, uint16_t offset, const std::array<uint32_t, 4> &words) {
+void StoreField(state::Registry &r, state::Entity entity, state::Entity base, state::TypeKey key, uint16_t offset, const std::array<uint32_t, 4> &words) {
     const auto *entry = EntryOf(key);
-    const auto current = entry ? entry->ReadUpdate(r, entity, offset) : std::nullopt;
-    if (!current) return;
-    std::visit([&]<typename A>(const A &update) {
-        if constexpr (IsUpdate<A>) {
-            using V = decltype(update.Value);
-            if constexpr (sizeof(V) <= sizeof(words)) {
-                V value;
-                std::memcpy(&value, words.data(), sizeof(V));
-                if (!(value == update.Value)) entry->Write(r, entity, offset, &value, sizeof(V));
+    if (!entry) return;
+    size_t size = 0;
+    if (const auto current = entry->ReadUpdate(r, base, offset)) {
+        std::visit([&]<typename A>(const A &update) {
+            if constexpr (IsUpdate<A>) {
+                static_assert(sizeof(update.Value) <= sizeof(words));
+                size = sizeof(update.Value);
             }
-        }
-    },
-               *current);
+        },
+                   *current);
+    }
+    entry->Store(r, entity, base, offset, words.data(), size);
 }
 
 void TrackFieldRemovals(state::DirtySet &set) {

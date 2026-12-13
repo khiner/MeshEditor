@@ -36,7 +36,7 @@ struct ResolvedVisibility {
 };
 
 struct VisibilityMetadata {
-    uint ObjectId;
+    uint PickId;
     uint ElementId;
     bool Valid;
 };
@@ -233,7 +233,7 @@ inline VisibilityMetadata DecodeVisibilityMetadata(
     const ResolvedVisibility resolved = ResolveVisibilityId(id, bindless, view, theme, workspace, pc);
     if (!resolved.Valid) return {};
     return {
-        resolved.Instance.ObjectId,
+        resolved.Draw.FirstInstance + 1u,
         resolved.ElementId,
         true,
     };
@@ -348,7 +348,7 @@ inline DecodedSurface DecodeVisibilityResolved(
     result.V.FaceOverlayFlags = face.FaceOverlayFlags;
     result.V.MaterialIndex = face.MaterialIndex;
     result.V.WorldScale = face.WorldScale;
-    result.ObjectId = face.ObjectId;
+    result.ObjectId = instance.ObjectId;
     result.InstanceSlot = draw.FirstInstance;
     result.ElementId = face.ElementId;
     result.Topology = uint(uint(MeshPrimitiveTopology::Triangle));

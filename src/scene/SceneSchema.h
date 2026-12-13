@@ -3,8 +3,8 @@
 #include "state/Slot.h"
 
 struct Instance;
-struct CopyOf;
 struct InstanceChanges;
+struct PlacedEntities;
 struct Orthographic;
 struct Perspective;
 struct Path;
@@ -25,7 +25,14 @@ struct WorldTransform;
 struct PosedLocal;
 struct UnkeyedPose;
 
-using SceneSchema = state::Schema<state::SceneBase, state::SceneCount, Orthographic, Perspective, Path, EntityNameCounts, Name, Scene, SceneMembership, Selected, Active, MeshActiveElement, SubElementOf, ScaleLocked, ObjectKind, SceneChanges, SceneParent, SceneChildren, WorldTransform, PosedLocal, Instance, CopyOf, InstanceChanges, UnkeyedPose>;
+using SceneSchema = state::Schema<state::SceneBase, state::SceneCount, Orthographic, Perspective, Path, EntityNameCounts, Name, Scene, SceneMembership, Selected, Active, MeshActiveElement, SubElementOf, ScaleLocked, ObjectKind, SceneChanges, SceneParent, SceneChildren, WorldTransform, PosedLocal, Instance, InstanceChanges, PlacedEntities, UnkeyedPose>;
 template<typename T>
     requires SceneSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = SceneSchema::Of<T>();
+template<> inline constexpr bool state::Shown<Path> = true;
+template<> inline constexpr bool state::Shown<Name> = true;
+template<> inline constexpr bool state::Shown<ScaleLocked> = true;
+template<> inline constexpr bool state::Shown<ObjectKind> = true;
+template<> inline constexpr bool state::Shown<Perspective> = true;
+template<> inline constexpr bool state::Shown<Orthographic> = true;
+template<> inline constexpr bool state::Shown<UnkeyedPose> = true;

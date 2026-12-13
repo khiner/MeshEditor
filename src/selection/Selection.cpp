@@ -3,6 +3,7 @@
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
 #include "mesh/Mesh.h"
+#include "render/GpuBuffers.h"
 #include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
@@ -84,7 +85,7 @@ std::vector<ElementRange> GetElementRangesForSelected(const state::Registry &r, 
 }
 
 void Select(state::Registry &r, state::Entity e) {
-    r.clear<Selected>();
+    r.clear<Selected, PlacementSelection>();
     if (e != state::Null) {
         r.clear<Active>();
         r.emplace<Active>(e);
@@ -103,7 +104,7 @@ void SelectBone(state::Registry &r, state::Entity e) {
 
 std::vector<SelectionHit> ResolveHits(state::Registry &r, std::span<const state::Entity> raw, bool bone_mode, bool merge_parts) {
     std::vector<SelectionHit> hits;
-    std::vector<uint64_t> seen((r.EntityCapacity() + 63) / 64);
+    std::vector<uint64_t> seen((r.DocumentCapacity() + 63) / 64);
     const auto first = [&](state::Entity target) {
         const auto index = state::Index(target);
         const auto bit = uint64_t{1} << index % 64;
@@ -111,22 +112,28 @@ std::vector<SelectionHit> ResolveHits(state::Registry &r, std::span<const state:
         seen[index / 64] |= bit;
         return true;
     };
+    std::set<std::pair<state::Entity, uint32_t>> placements;
     const auto merge = [&](state::Entity target) {
         if (merge_parts) std::get<BoneHit>(*find(hits, target, HitEntity)).Part = BoneSel::Body;
     };
+    // A hit on a bone of a placed rig is a hit on the source's bone, which holds its selection.
     for (const auto e : raw) {
         if (bone_mode && r.all_of<BoneIndex>(e)) {
-            if (first(e)) hits.emplace_back(BoneHit{{e}, BoneSel::Body});
-            else merge(e);
+            const auto bone = PlacedSource(r, e);
+            if (first(bone)) hits.emplace_back(BoneHit{{bone}, BoneSel::Body});
+            else merge(bone);
         } else if (bone_mode && r.all_of<BoneSubPartOf>(e)) {
             const auto &sub = r.get<BoneSubPartOf>(e);
-            if (first(sub.BoneEntity)) hits.emplace_back(BoneHit{{sub.BoneEntity}, sub.IsTip ? BoneSel::Tip : BoneSel::Root});
-            else merge(sub.BoneEntity);
+            const auto bone = PlacedSource(r, sub.BoneEntity);
+            if (first(bone)) hits.emplace_back(BoneHit{{bone}, sub.IsTip ? BoneSel::Tip : BoneSel::Root});
+            else merge(bone);
         } else if (!bone_mode) {
-            // A hit on a copy is a hit on the object whose Instance shows it.
-            auto target = r.all_of<SubElementOf>(e) ? r.get<SubElementOf>(e).Parent : e;
-            while (const auto *copy = r.try_get<const CopyOf>(target)) target = copy->ObjectEntity;
-            if (first(target)) hits.emplace_back(ObjectHit{{target}});
+            const auto [target, placement] = SelectionOwner(r, r.all_of<SubElementOf>(e) ? r.get<SubElementOf>(e).Parent : e);
+            if (placement != InvalidOffset) {
+                if (placements.emplace(target, placement).second) hits.emplace_back(PlacementHit{{target}, placement});
+            } else if (first(target)) {
+                hits.emplace_back(ObjectHit{{target}});
+            }
         }
     }
     return hits;

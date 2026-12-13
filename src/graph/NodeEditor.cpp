@@ -2274,7 +2274,7 @@ bool ObjectChoice(const state::Registry &r, const char *label, state::Entity &va
     const auto current = r.valid(value) ? value : state::Null;
     const auto objects = [&] {
         std::vector<state::Entity> choices{state::Null};
-        for (const auto [e, geometry] : r.view<const ObjectGeometry>().each()) {
+        for (const auto [e, geometry] : r.view<const ObjectGeometry>(state::Documents).each()) {
             if (DrawsMesh(r, geometry.Entity)) choices.push_back(e);
         }
         return choices;
@@ -2380,7 +2380,7 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
 state::Entity ViewportObject(const state::Registry &r, state::Entity mesh) {
     const auto object = r.Resources.get<const PanelsState>().Nodes.Canvas.Object;
     if (const auto *geometry = r.try_get<const ObjectGeometry>(object); geometry && geometry->Entity == mesh) return object;
-    for (const auto [e, geometry] : r.view<const ObjectGeometry>().each()) {
+    for (const auto [e, geometry] : r.view<const ObjectGeometry>(state::Documents).each()) {
         if (geometry.Entity == mesh && InScene(r, e, FrameScene(r)) && !r.all_of<Hidden>(e)) return e;
     }
     return state::Null;

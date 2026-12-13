@@ -30,6 +30,7 @@
 #include "gltf/GltfScene.h"
 #include "graph/NodeEditor.h"
 #include "image/ImageEncode.h"
+#include "mesh/Mesh.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshStore.h"
 #include "metal/ImGuiRenderer.h"
@@ -44,6 +45,8 @@
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "render/Pipelines.h"
+#include "render/RenderStores.h"
+#include "render/SceneUpdates.h"
 #include "render/Textures.h"
 #include "scene/CameraLens.h"
 #include "scene/Entity.h"
@@ -1279,15 +1282,12 @@ bool FrameScene(state::Registry &r, state::Entity viewport, float aspect_ratio) 
     const auto &buffers = r.Resources.get<const GpuBuffers>();
     AABB scene;
     bool any_bounded_instance = false;
-    // Mesh objects frame the view, which waits for their GPU bounds.
-    for (const auto [e, ri, kind] : r.view<const RenderInstance, const ObjectKind>(state::Exclude<Hidden>).each()) {
-        const auto *world = WorldTransformOf(r, e);
-        if (kind.Value != ObjectType::Mesh || ri.BufferIndex == UINT32_MAX || !world) continue;
+    const auto frame = [&](uint32_t slot, const Transform &world) {
         any_bounded_instance = true;
-        const auto &local = buffers.Instances.GetBounds(ri.BufferIndex);
-        if (local.Min.x > local.Max.x || local.Min.y > local.Max.y || local.Min.z > local.Max.z) continue;
+        const auto &local = buffers.Instances.GetBounds(slot);
+        if (local.Min.x > local.Max.x || local.Min.y > local.Max.y || local.Min.z > local.Max.z) return;
 
-        const auto m = ToMatrix(*world);
+        const auto m = ToMatrix(world);
         for (int c = 0; c < 8; ++c) {
             const vec3 v{m * vec4{(c & 1) ? local.Max.x : local.Min.x, (c & 2) ? local.Max.y : local.Min.y, (c & 4) ? local.Max.z : local.Min.z, 1.f}};
             scene.Min = Min(scene.Min, v);
@@ -1298,6 +1298,17 @@ bool FrameScene(state::Registry &r, state::Entity viewport, float aspect_ratio) 
             rgt = std::max(rgt, a / tx + f);
             lft = std::max(lft, -a / tx + f);
         }
+    };
+    // Mesh objects and the meshes of the objects' blocks frame the view where they draw shown, which waits for their GPU bounds.
+    for (const auto [e, ri, kind] : r.view<const RenderInstance, const ObjectKind>(state::Documents, state::Exclude<Hidden>).each()) {
+        if (const auto *world = WorldTransformOf(r, e); kind.Value == ObjectType::Mesh && ri.BufferIndex != UINT32_MAX && world) frame(ri.BufferIndex, *world);
+    }
+    const auto worlds = buffers.Instances.TransformBuffer.GetSpan<Transform>();
+    for (const auto &block : r.Blocks) {
+        ForEachDrawingNode(r, block, [&](state::Entity first, const RenderInstance &ri) {
+            if (!HasMesh(r, ri.Entity) || PlacedHidden(r, first)) return;
+            for (uint32_t p = 0; p < block.Count; ++p) frame(ri.BufferIndex + p, worlds[ri.BufferIndex + p]);
+        });
     }
     if (scene.Min.x > scene.Max.x || scene.Min.y > scene.Max.y || scene.Min.z > scene.Max.z) return !any_bounded_instance;
 
@@ -1422,7 +1433,7 @@ struct BenchmarkDriver {
     BenchmarkDriver(state::Registry &r, const CaptureRequest &capture) : Action(capture.BenchAction), TotalFrames(uint32_t(capture.BenchFrames)) {
         if (Action != BenchAction::Transform && Action != BenchAction::Visibility && Action != BenchAction::Drag && Action != BenchAction::Material) return;
         std::vector<state::Entity> entities;
-        for (const auto [entity, kind] : r.view<const ObjectKind>(state::Exclude<SubElementOf>).each()) {
+        for (const auto [entity, kind] : r.view<const ObjectKind>(state::Documents, state::Exclude<SubElementOf>).each()) {
             if (kind.Value == ObjectType::Mesh && r.all_of<ObjectGeometry, Transform>(entity) && !r.all_of<Hidden>(entity)) entities.emplace_back(entity);
         }
         std::ranges::sort(entities);
@@ -1516,7 +1527,7 @@ struct BenchmarkDriver {
 
 bool SelectSceneCamera(state::Registry &r, std::string_view name) {
     if (name.empty()) return true;
-    for (const auto [entity, object_name] : r.view<const Name>().each()) {
+    for (const auto [entity, object_name] : r.view<const Name>(state::Documents).each()) {
         const auto *node = r.try_get<const GltfNode>(entity);
         if ((object_name.Value != name && !(node && node->CameraName == name)) || !HasLens(r, entity)) continue;
         Perform(r, action::view::SetLookThroughCamera{FirstViewport(r), entity});
@@ -1739,7 +1750,7 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
     }
     if (capture.EditMode) {
         std::vector<state::Entity> meshes;
-        for (const auto [entity, kind, _] : r.view<const ObjectKind, const ObjectGeometry>().each()) {
+        for (const auto [entity, kind, _] : r.view<const ObjectKind, const ObjectGeometry>(state::Documents).each()) {
             if (kind.Value == ObjectType::Mesh) meshes.emplace_back(entity);
         }
         std::ranges::sort(meshes);

@@ -123,7 +123,7 @@ void ComputeKeyframes(const state::Registry &r, const ModeScope &scope, std::spa
     auto &frames = out.Frames;
     frames.clear();
     const auto append = [&](state::Entity e, auto &&include) {
-        const auto *clips = animation::ClipsOf(r, e);
+        const auto *clips = r.try_get<const AnimationClips>(e);
         const auto *clip = clips ? animation::ActiveClip(r, *clips) : nullptr;
         if (!clip) return;
         for (const auto &channel : clip->Channels) {
@@ -229,7 +229,7 @@ std::optional<uint32_t> OutlinerRows::Find(state::Entity e) const {
 void BuildOutlinerRows(const state::Registry &r, OutlinerRows &out) {
     const auto scene = out.Scene = FrameScene(r);
     out.Rows.clear();
-    out.RowOf.assign(r.EntityCapacity(), UINT32_MAX);
+    out.RowOf.assign(r.DocumentCapacity(), UINT32_MAX);
     // Depth-first, so each open row's subtree follows it with its children in the chosen order.
     const bool alphabetical = out.Sort == OutlinerRows::SortKind::Alphabetical;
     std::vector<std::pair<state::Entity, uint32_t>> pending;
@@ -244,8 +244,7 @@ void BuildOutlinerRows(const state::Registry &r, OutlinerRows &out) {
     while (!pending.empty()) {
         const auto [e, depth] = pending.back();
         pending.pop_back();
-        const auto *links = r.try_get<const SceneChildren>(e);
-        const bool has_children = links && links->FirstChild != state::Null;
+        const bool has_children = !std::ranges::empty(Children{&r, e});
         out.RowOf[state::Index(e)] = uint32_t(out.Rows.size());
         out.Rows.push_back({e, depth, has_children});
         if (has_children && out.Open.contains(e)) push_level(Children{&r, e}, depth + 1u);
@@ -261,7 +260,7 @@ std::vector<state::Entity> UpdateSelectionState(state::Registry &r) {
     const auto &animation_changes = r.Resources.get<const AnimationChanges>();
     // A scene switch or a membership change moves nodes in or out of the aggregates' scene, and a destroyed node leaves every aggregate.
     const auto scene = FrameScene(r);
-    const bool rescoped = r.get<const OutlinerRows>(state::Document).Scene != scene || AnyChanged(scene_changes.Membership, scene_changes.Destroyed);
+    const bool rescoped = r.get<const OutlinerRows>(state::Document).Scene != scene || state::AnyDocumentChanged(scene_changes.Membership, scene_changes.Destroyed);
     // Selection editing scopes the selection to the edited node's mesh.
     const bool selection = rescoped || AnyChanged(selection_changes.Selected, selection_changes.ActiveObject, selection_changes.BoneSelection, selection_changes.Editing);
     const bool interaction = AnyChanged(viewport_changes.InteractionMode);
@@ -305,7 +304,8 @@ std::vector<state::Entity> UpdateSelectionState(state::Registry &r) {
         ComputeKeyframes(r, scope, selected, r.edit<SelectedKeyframes>(state::Document));
     }
 
-    if (rescoped || AnyChanged(scene_changes.Hierarchy, scene_changes.Names)) BuildOutlinerRows(r, r.edit<OutlinerRows>(state::Document));
+    // The outliner lists document entities only, so a block's publication leaves it.
+    if (rescoped || state::AnyDocumentChanged(scene_changes.Hierarchy, scene_changes.Names)) BuildOutlinerRows(r, r.edit<OutlinerRows>(state::Document));
     if (ancestors_changed) ComputeSelectedAncestors(r, selected, r.edit<OutlinerRows>(state::Document));
     r.Resources.get<SceneChanges>().Destroyed.clear();
     return changed_primaries;

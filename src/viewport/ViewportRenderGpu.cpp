@@ -155,11 +155,12 @@ ExtrasLine ExtrasGizmoParams(const state::Registry &r, state::Entity object, Obj
 
 void BuildOverlayJobs(const state::Registry &r, GpuBuffers &buffers, bool bounding_boxes) {
     constexpr uint32_t LinesPerJob{uint32_t(OverlayDispatch::LineGroupLines)};
-    const auto object_ids = buffers.Instances.ObjectIdBuffer.GetSpan<uint32_t>();
+    const auto &owners = buffers.Instances.Owners;
     // The jobs follow the instances' drawing order, so coplanar lines resolve the same way across loads.
+    // A placed entity draws its source's extras, which it shows.
     const auto for_each_job = [&](auto &&emit) {
         for (const auto slot : buffers.GpuInstanceSlots.GetSpan<uint32_t>()) {
-            const auto object = r.EntityAt(ObjectIndex(object_ids[slot]));
+            const auto object = owners[slot];
             const auto buffer_entity = r.get<const RenderInstance>(object).Entity;
             if (r.all_of<ObjectExtrasTag>(buffer_entity)) {
                 const auto gizmo = ExtrasGizmoParams(r, object, r.get<const ObjectKind>(object).Value);
@@ -169,7 +170,7 @@ void BuildOverlayJobs(const state::Registry &r, GpuBuffers &buffers, bool boundi
                 const auto wire = ColliderWireParams(shape->Shape);
                 emit(OverlayJob{.Kind = OverlayJobKind::Extras, .InstanceIndex = slot, .ExtrasKind = wire.Kind, .LocalOffset = shape->LocalOffset, .Params = wire.Params}, wire.LineCount);
             }
-            if (const auto *geometry = bounding_boxes ? r.try_get<const ObjectGeometry>(object) : nullptr; geometry && DrawsMesh(r, geometry->Entity)) {
+            if (bounding_boxes && DrawsMesh(r, buffer_entity)) {
                 emit(OverlayJob{.Kind = OverlayJobKind::Bounds, .InstanceIndex = slot}, 12u);
             }
             if (const auto *tets = r.try_get<const TetBuffers>(buffer_entity); tets && tets->EdgeIndices.Count != 0u) {
@@ -247,9 +248,9 @@ struct MeshDeform {
 
 MeshDeform DeformOf(const state::Registry &r, const GpuBuffers &buffers, const MeshStore::Record &record, const ModelsBuffer &models) {
     MeshDeform deform;
-    const auto object_ids = buffers.Instances.ObjectIdBuffer.GetSpan<uint32_t>({models.InstanceRange.Offset, models.InstanceCount});
-    for (uint32_t i = 0u; i < object_ids.size(); ++i) {
-        const auto instance = r.EntityAt(ObjectIndex(object_ids[i]));
+    const auto owners = std::span{buffers.Instances.Owners}.subspan(models.InstanceRange.Offset, models.InstanceCount);
+    for (uint32_t i = 0u; i < owners.size(); ++i) {
+        const auto instance = owners[i];
         if (const auto *modifier = record.SkinGroups ? r.try_get<const ArmatureModifier>(instance) : nullptr) {
             const auto *pose_state = r.try_get<const ArmaturePoseState>(modifier->ArmatureObjectEntity);
             if (pose_state && modifier->SkinSlot < pose_state->GpuDeformRanges.size()) {
@@ -259,14 +260,14 @@ MeshDeform DeformOf(const state::Registry &r, const GpuBuffers &buffers, const M
                     deform.ArmatureDeformOffset = offset;
                 }
                 if (!std::ranges::contains(deform.Armatures, modifier->ArmatureObjectEntity)) deform.Armatures.push_back(modifier->ArmatureObjectEntity);
-                if (deform.ArmatureOffsets.empty()) deform.ArmatureOffsets.assign(object_ids.size(), InvalidOffset);
+                if (deform.ArmatureOffsets.empty()) deform.ArmatureOffsets.assign(owners.size(), InvalidOffset);
                 deform.ArmatureOffsets[i] = offset;
             }
         }
         if (const auto *weights = record.MorphBlocksReady ? r.try_get<const MorphWeightRange>(instance) : nullptr) {
             deform.MorphDeformOffset = 0u;
             deform.MorphTargetCount = record.MorphTargetCount;
-            if (deform.WeightOffsets.empty()) deform.WeightOffsets.assign(object_ids.size(), InvalidOffset);
+            if (deform.WeightOffsets.empty()) deform.WeightOffsets.assign(owners.size(), InvalidOffset);
             deform.WeightOffsets[i] = weights->Weights.Offset;
         }
     }

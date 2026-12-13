@@ -41,3 +41,18 @@ using AudioSchema = state::Schema<state::AudioBase, state::AudioCount, AcousticM
 template<typename T>
     requires AudioSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = AudioSchema::Of<T>();
+template<> inline constexpr bool state::Shown<AcousticMaterial> = true;
+template<> inline constexpr bool state::Shown<VertexSamples> = true;
+template<> inline constexpr bool state::Shown<ModalSoundControls> = true;
+template<> inline constexpr bool state::Shown<SoundVerticesModel> = true;
+template<> inline constexpr bool state::Shown<ModalSolveSettings> = true;
+template<> inline constexpr bool state::Shown<fastfem::MassProperties> = true;
+template<> inline constexpr bool state::Shown<Striker> = true;
+template<> inline constexpr bool state::Shown<ContactSurface> = true;
+template<> inline constexpr bool state::Shown<SurfaceSoundControls> = true;
+template<> inline constexpr bool state::Shown<ModalEigenSummary> = true;
+template<> inline constexpr bool state::Shown<ModalModes> = true;
+template<> inline constexpr bool state::Shown<ModalGain> = true;
+template<> inline constexpr bool state::Shown<ModalTuning> = true;
+template<> inline constexpr bool state::Shown<RealImpactMicrophone> = true;
+template<> inline constexpr bool state::Shown<RealImpactVertices> = true;

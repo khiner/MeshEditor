@@ -64,12 +64,12 @@ inline EdgeQuadVaryings StrokeQuadCorner(
 template<typename Output>
 inline void EmitStroke(
     thread Output output, uint index, const thread Scene &scene,
-    float4 a, float4 b, float4 color, bool scene_occluded, uint object_id = 0u
+    float4 a, float4 b, float4 color, bool scene_occluded, uint pick_id = 0u
 ) {
     for (uint corner = 0u; corner < 4u; ++corner) {
         auto out = StrokeQuadCorner(scene, a, b, color, float4(0), scene.Theme.EdgeWidth + 0.5f, corner);
         if (scene_occluded) out.Position = AtEarlyDepth(scene, out.Position);
-        out.ObjectId = object_id;
+        out.PickId = pick_id;
         output.set_vertex(index * 4u + corner, out);
     }
     for (uint i = 0u; i < 6u; ++i) output.set_index(index * 6u + i, index * 4u + line_quad_corner(i));

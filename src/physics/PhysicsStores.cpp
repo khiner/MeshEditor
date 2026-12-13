@@ -15,8 +15,9 @@ void RemoveOwned(state::Registry &r, state::Entity e) {
 
 } // namespace
 void RegisterPhysicsStoreHandlers(state::Registry &r) {
-    r.on_construct<PhysicsMotion, &EmplaceIfAbsent<PhysicsVelocity>>();
-    r.on_destroy<PhysicsMotion, &RemoveOwned<PhysicsVelocity>>();
-    r.on_construct<ColliderShape, &EmplaceIfAbsent<ColliderMaterial>>();
-    r.on_destroy<ColliderShape, &RemoveOwned<ColliderMaterial>>();
+    // A placed body shows its source's motion and collider, and takes or drops the values they own with them.
+    r.on_construct<PhysicsMotion, &EmplaceIfAbsent<PhysicsVelocity>>(state::Observes::Shown);
+    r.on_destroy<PhysicsMotion, &RemoveOwned<PhysicsVelocity>>(state::Observes::Shown);
+    r.on_construct<ColliderShape, &EmplaceIfAbsent<ColliderMaterial>>(state::Observes::Shown);
+    r.on_destroy<ColliderShape, &RemoveOwned<ColliderMaterial>>(state::Observes::Shown);
 }

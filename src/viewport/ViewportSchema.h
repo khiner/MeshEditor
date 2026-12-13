@@ -10,6 +10,7 @@ struct FrameState;
 struct ActionInputs;
 struct StartTransform;
 struct StartBoneLength;
+struct StartBoneDelta;
 struct Interaction;
 struct EditMode;
 struct EnabledInteractionModes;
@@ -38,7 +39,7 @@ struct TransformGizmoState;
 struct ViewportScene;
 struct MaterialPreviewScene;
 
-using ViewportSchema = state::Schema<state::ViewportBase, state::ViewportCount, PanelsState, std::unique_ptr<ValidationSession>, FrameState, StartTransform, StartBoneLength, Interaction, EditMode, EnabledInteractionModes, ViewportChanges, ViewportConsumerFence, AnisotropicFilter, MeshGeometryDirty, MeshPositionsChanged, PendingSetEditMode, PendingImportMesh, PendingViewSetup, ViewportIcons, StartPivot, PendingTransform, StartScreenTransform, TransformGizmoState, ViewportScene, Viewport, ViewportPanel, ActiveViewport, ViewCameraState, OrbitToActive, ViewportDisplay, MaterialPreviewLighting, RenderedLighting, StudioEnvironment, ActionInputs, MaterialPreviewScene>;
+using ViewportSchema = state::Schema<state::ViewportBase, state::ViewportCount, PanelsState, std::unique_ptr<ValidationSession>, FrameState, StartTransform, StartBoneLength, StartBoneDelta, Interaction, EditMode, EnabledInteractionModes, ViewportChanges, ViewportConsumerFence, AnisotropicFilter, MeshGeometryDirty, MeshPositionsChanged, PendingSetEditMode, PendingImportMesh, PendingViewSetup, ViewportIcons, StartPivot, PendingTransform, StartScreenTransform, TransformGizmoState, ViewportScene, Viewport, ViewportPanel, ActiveViewport, ViewCameraState, OrbitToActive, ViewportDisplay, MaterialPreviewLighting, RenderedLighting, StudioEnvironment, ActionInputs, MaterialPreviewScene>;
 template<typename T>
     requires ViewportSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = ViewportSchema::Of<T>();

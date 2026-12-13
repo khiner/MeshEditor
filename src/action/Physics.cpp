@@ -26,7 +26,6 @@ void Apply(state::Registry &r, const Action &action) {
                         }
                     },
                     [&](state::Entity e) {
-                        e = SourceOfCopy(r, e);
                         const bool want_motion = a.Value == Type::Kinematic || a.Value == Type::Dynamic;
                         const bool want_collider = a.Value == Type::Static || want_motion;
                         if (!want_motion) r.remove<PhysicsMotion>(e);

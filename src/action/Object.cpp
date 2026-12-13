@@ -23,6 +23,8 @@
 #include "render/RenderChanges.h"
 #include "scene/CameraLens.h"
 #include "scene/Defaults.h"
+#include "scene/Instance.h"
+#include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
 #include "selection/SelectionState.h"
 #include "viewport/InteractionComponents.h"
@@ -257,7 +259,7 @@ void Apply(state::Registry &r, const Action &action) {
         overloaded{
             [&](Delete) {
                 if (!CanDelete(r)) return;
-                auto removed = SelectedIn(r) | std::views::filter([&](state::Entity e) { return !r.all_of<SubElementOf>(e); }) | std::views::transform([&](state::Entity e) { return SourceOfCopy(r, e); }) | std::ranges::to<std::vector>();
+                auto removed = SelectedIn(r) | std::views::filter([&](state::Entity e) { return !r.all_of<SubElementOf>(e); }) | std::ranges::to<std::vector>();
                 SortUnique(removed);
                 Destroy(r, removed);
             },
@@ -269,9 +271,8 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](ToggleHidden) {
                 for (const auto e : SelectedIn(r)) {
-                    const auto target = SourceOfCopy(r, e);
-                    if (!r.all_of<Hidden>(e)) Hide(r, target);
-                    else Show(r, target);
+                    if (!r.all_of<Hidden>(e)) Hide(r, e);
+                    else Show(r, e);
                 }
             },
             [&](const SetVisible &a) {
@@ -287,7 +288,7 @@ void Apply(state::Registry &r, const Action &action) {
                 if (active == state::Null) return;
                 std::vector<std::pair<state::Entity, state::Entity>> targets;
                 for (const auto e : SelectedIn(r))
-                    if (e != active) targets.push_back(CopyReferenceTarget(r, e, active));
+                    if (e != active) targets.emplace_back(e, active);
                 SortUnique(targets);
                 for (const auto [entity, parent] : targets)
                     if (ParentCycle(r, entity, parent)) return Fail(r, "Loop in parents");
@@ -304,9 +305,8 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const SetParent &a) {
                 if (!r.all_of<ObjectKind>(a.Entity) || !r.all_of<ObjectKind>(a.Parent) || r.any_of<SubElementOf, BoneIndex>(a.Entity) || r.any_of<SubElementOf, BoneIndex>(a.Parent)) return action::Fail(r, "Parenting requires two scene objects");
-                const auto [entity, parent] = CopyReferenceTarget(r, a.Entity, a.Parent);
-                if (ParentCycle(r, entity, parent)) return Fail(r, "Loop in parents");
-                SetParentKeepWorld(r, std::array{entity}, parent, r.view<const BodyPoseCache>() | std::ranges::to<std::vector>());
+                if (ParentCycle(r, a.Entity, a.Parent)) return Fail(r, "Loop in parents");
+                SetParentKeepWorld(r, std::array{a.Entity}, a.Parent, r.view<const BodyPoseCache>() | std::ranges::to<std::vector>());
             },
             [&](const AddEmpty &a) { ::AddEmpty(r, *a.Info); if (a.Info->BeginTranslate) begin_translate(); },
             [&](const AddArmature &a) {

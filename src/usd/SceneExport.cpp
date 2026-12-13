@@ -301,7 +301,7 @@ struct Writer {
     std::vector<const AnimationChannel *> ChannelsOf(state::Entity e) const {
         std::vector<const AnimationChannel *> channels;
         if (!ActiveAnimation) return channels;
-        const auto *clips = animation::ClipsOf(R, e);
+        const auto *clips = R.try_get<const AnimationClips>(e);
         const auto *clip = clips ? clips->Find(*ActiveAnimation) : nullptr;
         if (!clip) return channels;
         for (const auto &channel : clip->Channels) channels.push_back(&channel);
@@ -1298,14 +1298,13 @@ struct Writer {
         return ShapeOf(R, R.get<const ObjectGeometry>(object).Entity) ? Kind::Shape : Kind::Mesh;
     }
     bool Skipped(state::Entity e) const {
-        return R.any_of<CopyOf, BoneIndex, BoneJoint>(e) || !R.all_of<ObjectKind>(e) || PhysicsFrames.contains(e);
+        return R.any_of<BoneIndex, BoneJoint>(e) || !R.all_of<ObjectKind>(e) || PhysicsFrames.contains(e);
     }
-    // The object's children, apart from the instances its graph generates, which the point instancer it writes places.
+    // The object's children that the export writes as prims of their own.
     std::vector<state::Entity> ChildrenOf(state::Entity e) const {
-        const auto generated = GeneratedBelow(R, e);
         std::vector<state::Entity> children;
         for (const auto child : ::Children{&R, e}) {
-            if (!Skipped(child) && !std::ranges::binary_search(generated, child)) children.push_back(child);
+            if (!Skipped(child)) children.push_back(child);
         }
         return children;
     }
@@ -1391,7 +1390,7 @@ struct Writer {
         std::vector<std::pair<state::Entity, std::string>> prototype_roots;
         for (const auto part : job.Parts) {
             const auto mesh_entity = R.get<const ObjectGeometry>(part).Entity;
-            const auto subgraph = R.get<const graph::InstanceOnPoints>(R.get<const graph::GeometryGraph>(mesh_entity).DisplayNode).Prototype;
+            const auto subgraph = R.get<const graph::InstanceOnPoints>(R.get<const graph::GeometryGraph>(mesh_entity).DisplayNode).Subgraph;
             job.Prototypes.push_back(InstancerPrototype(path, subgraph, prototype_roots));
         }
         Jobs.push_back(std::move(job));
@@ -1616,11 +1615,9 @@ struct Writer {
         std::vector<quat> rotations;
         for (int32_t index = 0; index < int32_t(job.Parts.size()); ++index) {
             const auto part = job.Parts[index];
-            const auto *generated = R.try_get<const graph::GraphInstances>(R.get<const ObjectGeometry>(part).Entity);
-            if (!generated) continue;
-            for (const auto e : generated->Entities) {
-                if (ParentOrNull(R, e) != part) continue;
-                const auto &placement = R.get<const Transform>(e);
+            const auto *placements = PlacementsOf(R, part);
+            if (!placements) continue;
+            for (const auto &placement : placements->Transforms) {
                 indices.push_back(index);
                 positions.push_back(ToFloat3(placement.P));
                 rotations.push_back(placement.R);
@@ -2077,10 +2074,9 @@ struct Writer {
         std::set<state::Entity> parents;
         for (const auto frame : PhysicsFrames) parents.insert(ParentOrNull(R, frame));
         for (const auto parent : parents) {
-            const auto generated = GeneratedBelow(R, parent);
             int32_t place = 0;
             for (const auto child : ::Children{&R, parent}) {
-                if (parent == state::Null ? !InScene(R, child, scene) : std::ranges::binary_search(generated, child)) continue;
+                if (parent == state::Null && !InScene(R, child, scene)) continue;
                 if (PhysicsFrames.contains(child)) FramePlaces.emplace(child, place);
                 ++place;
             }

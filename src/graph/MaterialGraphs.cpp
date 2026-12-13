@@ -596,7 +596,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
     };
     // The record's fields that a channel of the material's animations keys.
     std::vector<ChannelTarget> keyed;
-    if (const auto *clips = animation::ClipsOf(r, material)) {
+    if (const auto *clips = r.try_get<const AnimationClips>(material)) {
         for (const auto &clip : clips->Clips) {
             for (const auto &channel : clip.Channels) {
                 if (channel.Target.Component == animation::StoreOf<PBRMaterial>()) keyed.push_back(channel.Target);

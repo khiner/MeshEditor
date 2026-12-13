@@ -161,7 +161,7 @@ mesheditor_library(MeshEditorScene
     src/scene/Entity.cpp
     src/scene/ObjectCreation.cpp
     src/scene/RotationUi.cpp
-    src/scene/InstanceCopies.cpp
+    src/scene/Placed.cpp
     src/scene/SceneGraph.cpp
     src/selection/Selection.cpp
     src/viewport/RenderExtent.cpp

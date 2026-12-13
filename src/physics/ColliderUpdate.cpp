@@ -126,8 +126,10 @@ std::optional<ColliderShape> DeriveColliderShape(const state::Registry &r, state
 void RederiveColliders(state::Registry &r, std::span<const state::Entity> entities) {
     const auto &meshes = r.Resources.get<const MeshStore>();
     for (const auto e : entities) {
-        const auto *cs = r.try_get<const ColliderShape>(e);
-        const auto mesh = cs ? TryGetMesh(r, ColliderMesh(r, e, *cs)) : std::nullopt;
+        // An entity with a base takes its collider from its base through publication.
+        const auto *cs = r.BaseOf(e) == state::Null ? r.try_get<const ColliderShape>(e) : nullptr;
+        if (!cs) continue;
+        const auto mesh = TryGetMesh(r, ColliderMesh(r, e, *cs));
         const auto bounds = mesh && mesh->VertexCount() != 0u ? std::optional{meshes.GetSelectionRoot(mesh->GetStoreId(), Element::Vertex).Bounds} : std::nullopt;
         auto derived = DeriveColliderShape(r, e, bounds);
         if (!derived || r.get<const ColliderShape>(e) == *derived) continue;

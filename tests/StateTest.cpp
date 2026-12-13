@@ -11,67 +11,221 @@ using namespace boost::ut;
 
 const boost::ut::suite State = [] {
     static_assert(std::same_as<decltype(std::declval<state::Registry &>().get<Name>(state::Null)), const Name &>);
-    "owned tables agree with an independent sparse model"_test = [] {
+    "owned tables and the values entities show agree with an independent model"_test = [] {
+        static_assert(state::Shown<Name> && !state::Shown<Selected>);
         state::Registry r;
         std::mt19937 rng{173};
-        std::map<state::Entity, std::pair<std::string, bool>> model;
+        // Each live entity's own name, its base, and whether it is selected.
+        // An entity with a base is an entity of a block, and the blocks list each block's first slot.
+        struct Held {
+            std::optional<std::string> Name;
+            state::Entity Base{state::Null};
+            bool Selected{};
+        };
+        std::map<state::Entity, Held> model;
         std::vector<state::Entity> dead;
-        for (unsigned step = 0; step < 5000; ++step) {
-            if (model.empty() || rng() % 4 == 0) {
-                const auto e = r.create();
-                const auto name = std::to_string(rng());
-                model.emplace(e, std::pair{name, false});
-                r.emplace<Name>(e, name);
-            } else {
-                auto it = std::next(model.begin(), rng() % model.size());
-                const auto e = it->first;
-                switch (rng() % 4) {
-                    case 0:
-                        dead.push_back(e);
-                        r.destroy(e);
-                        model.erase(it);
-                        break;
-                    case 1:
-                        it->second.first = std::string(256 + rng() % 512, char('a' + rng() % 26));
-                        r.edit<Name>(e).Value = it->second.first;
-                        break;
-                    case 2:
-                        it->second.second = true;
-                        r.emplace_or_replace<Selected>(e);
-                        break;
-                    case 3:
-                        it->second.second = false;
-                        r.remove<Selected>(e);
-                        break;
+        std::vector<uint32_t> blocks;
+        // The name an entity holds: its own, or else the one its base holds.
+        const auto shown = [&](state::Entity e) -> std::optional<std::string> {
+            for (auto at = model.find(e); at != model.end(); at = model.find(at->second.Base)) {
+                if (at->second.Name) return at->second.Name;
+            }
+            return {};
+        };
+        // The name each entity holds according to the events it received, checked as each arrives.
+        static std::map<state::Entity, std::string> notified;
+        static bool consistent, ordered;
+        notified.clear();
+        consistent = ordered = true;
+        r.on_construct<Name, [](state::Registry &r, state::Entity e) {
+            const auto *name = r.try_get<Name>(e);
+            consistent &= name && !notified.contains(e);
+            // An entity is notified of a value it shows after its base.
+            if (const auto base = r.BaseOf(e); base != state::Null && !r.stores<Name>(e)) ordered &= notified.contains(base);
+            if (name) notified[e] = name->Value;
+        }>(state::Observes::Shown);
+        r.on_update<Name, [](state::Registry &r, state::Entity e) {
+            const auto *name = r.try_get<Name>(e);
+            consistent &= name && notified.contains(e);
+            if (name) notified[e] = name->Value;
+        }>(state::Observes::Shown);
+        r.on_destroy<Name, [](state::Registry &r, state::Entity e) {
+            const auto *name = r.try_get<Name>(e);
+            consistent &= name && notified.contains(e) && notified[e] == name->Value;
+            notified.erase(e);
+        }>(state::Observes::Shown);
+        const auto pick = [&] { return std::next(model.begin(), rng() % model.size())->first; };
+        // A document entity, or null for none.
+        const auto pick_document = [&] {
+            const auto e = pick();
+            return state::IsDerived(e) ? state::Null : e;
+        };
+        // The block's entities leave the model and its slots die.
+        const auto destroy_block = [&](uint32_t first) {
+            const auto &block = r.BlockAt(first);
+            for (uint32_t k = 0; k < block.Bases.size(); ++k) {
+                for (uint32_t p = 0; p < block.Count; ++p) {
+                    dead.push_back(r.BlockEntity(block, k, p));
+                    model.erase(r.BlockEntity(block, k, p));
                 }
             }
-            if (step % 50) continue;
-            std::set<state::Entity> seen;
+            r.DestroyBlock(first);
+        };
+        for (unsigned step = 0; step < 8000; ++step) {
+            if (model.empty() || (model.size() < 48 && rng() % 8 == 0)) {
+                const auto e = r.create();
+                auto &held = model[e];
+                if (rng() % 2) r.emplace<Name>(e, *(held.Name = std::to_string(rng())));
+                continue;
+            }
+            const auto e = pick();
+            auto &held = model.at(e);
+            switch (rng() % 13) {
+                case 0:
+                    if (rng() % 3 || state::IsDerived(e)) break;
+                    dead.push_back(e);
+                    r.destroy(e);
+                    model.erase(e);
+                    break;
+                case 1:
+                    if (!held.Name) break;
+                    held.Name = std::string(256 + rng() % 512, char('a' + rng() % 26));
+                    r.patch<Name>(e, [&](auto &name) { name.Value = *held.Name; });
+                    break;
+                case 2:
+                    held.Selected = true;
+                    r.emplace_or_replace<Selected>(e);
+                    break;
+                case 3:
+                    held.Selected = false;
+                    r.remove<Selected>(e);
+                    break;
+                case 4: {
+                    // A block of up to three document bases or none, repeated up to three times.
+                    if (model.size() >= 48) break;
+                    std::vector<state::Entity> bases;
+                    for (auto n = 1 + rng() % 3; n--;) bases.push_back(rng() % 4 ? pick_document() : state::Null);
+                    const auto count = 1u + uint32_t(rng() % 3);
+                    const auto first = r.CreateBlock(state::Null, bases, count);
+                    blocks.push_back(first);
+                    for (uint32_t k = 0; k < bases.size(); ++k) {
+                        for (uint32_t p = 0; p < count; ++p) model[r.BlockEntity(r.BlockAt(first), k, p)].Base = bases[k];
+                    }
+                    break;
+                }
+                case 5: {
+                    if (blocks.empty()) break;
+                    const auto at = blocks.begin() + rng() % blocks.size();
+                    destroy_block(*at);
+                    blocks.erase(at);
+                    break;
+                }
+                case 6: {
+                    // A new document entity stores the values a document entity stores.
+                    if (state::IsDerived(e) || model.size() >= 48) break;
+                    const auto stored = r.create();
+                    r.StoreShownValues(stored, e);
+                    model[stored].Name = model.at(e).Name;
+                    break;
+                }
+                case 7:
+                case 8:
+                    held.Name = std::to_string(rng());
+                    r.store<Name>(e, *held.Name);
+                    break;
+                case 9:
+                    held.Name.reset();
+                    r.remove<Name>(e);
+                    break;
+                case 10:
+                    if (rng() % 100) break;
+                    if (rng() % 2) {
+                        for (auto &[_, other] : model) other.Name.reset();
+                        r.clear<Name>();
+                    } else {
+                        for (const auto first : blocks) destroy_block(first);
+                        blocks.clear();
+                    }
+                    break;
+                case 11: {
+                    // A base that dies leaves the entities of its blocks showing nothing through its index, which a new entity may take.
+                    // The base can die with another document entity in one batch.
+                    const auto base = held.Base;
+                    if (!model.contains(base) || rng() % 2) break;
+                    std::vector doomed{base};
+                    if (const auto other = pick_document(); other != state::Null && other != base && rng() % 2) doomed.push_back(other);
+                    r.destroy(doomed);
+                    for (const auto d : doomed) {
+                        dead.push_back(d);
+                        model.erase(d);
+                    }
+                    break;
+                }
+                case 12:
+                    // The document entity loses every value, and keeps the entities showing its values.
+                    if (rng() % 2 || state::IsDerived(e)) break;
+                    held = {};
+                    r.RemoveComponents(std::span{&e, 1u});
+                    break;
+            }
+            if (step % 40) continue;
+            expect(consistent && ordered);
+            // The entities showing the entity's values, which a base that died lists no more.
+            const auto showing_listed = [&](state::Entity e) {
+                std::vector<state::Entity> showing, expected;
+                r.ForEachShowing(e, [&](uint32_t page, uint32_t mask) {
+                    for (auto bits = mask; bits; bits &= bits - 1u) showing.push_back(r.EntityAt(page * state::IndexPage + uint32_t(std::countr_zero(bits))));
+                });
+                for (const auto &[at, other] : model) {
+                    if (other.Base == e && r.valid(e)) expected.push_back(at);
+                }
+                std::ranges::sort(showing, {}, state::Index);
+                std::ranges::sort(expected, {}, state::Index);
+                return std::ranges::equal(showing, expected);
+            };
+            std::set<state::Entity> seen, stored;
             for (auto [e, name] : r.view<const Name>().each()) {
                 expect(seen.insert(e).second && model.contains(e));
-                expect(name.Value == model.at(e).first);
+                expect(std::optional{name.Value} == shown(e));
             }
-            expect(seen.size() == model.size());
+            for (const auto e : r.view<const Name>(state::Stored)) stored.insert(e);
+            expect(r.view<const Name>().size() == seen.size());
+            expect(r.view<const Name>(state::Stored).size() == stored.size() && r.storage<Name>().size() == stored.size());
+            size_t holding = 0, storing = 0;
             for (const auto &[e, value] : model) {
+                const auto name = shown(e);
+                holding += name.has_value();
+                storing += value.Name.has_value();
                 expect(r.valid(e));
-                expect(r.all_of<Selected>(e) == value.second);
-                expect(r.view<const Name>(state::Exclude<Selected>).contains(e) == !value.second);
+                expect(r.all_of<Selected>(e) == value.Selected);
+                expect(r.stores<Name>(e) == value.Name.has_value() && stored.contains(e) == value.Name.has_value());
+                expect((r.try_get<Name>(e) ? std::optional{r.get<Name>(e).Value} : std::nullopt) == name);
+                expect(r.BaseOf(e) == value.Base);
+                expect(r.view<const Name>(state::Exclude<Selected>).contains(e) == (name && !value.Selected));
+                expect(r.view<const Selected>(state::Exclude<Name>).contains(e) == (value.Selected && !name));
+                expect(r.view<const Name, const Selected>().contains(e) == (name && value.Selected));
+                expect((notified.contains(e) ? std::optional{notified.at(e)} : std::nullopt) == name);
+                expect(showing_listed(e));
             }
-            for (const auto e : dead) expect(!r.valid(e) && !r.try_get<Name>(e));
+            expect(seen.size() == holding && stored.size() == storing);
+            // A Derived id names a live entity of a block again once its slot's generations wrap.
+            for (const auto e : dead) {
+                if (!state::IsDerived(e) || !model.contains(e)) expect(!r.valid(e) && !r.try_get<Name>(e) && !notified.contains(e) && showing_listed(e));
+            }
         }
         // Removing the current record while traversing must visit each record once.
         size_t removed = 0;
-        for (const auto e : r.view<const Name>()) {
+        for (const auto e : r.view<const Name>(state::Stored)) {
             r.destroy(e);
             ++removed;
         }
-        expect(removed == model.size() && r.view<const Name>().empty());
+        expect(removed > 0u && r.view<const Name>().empty() && notified.empty());
     };
     "generation exhaustion retires a slot"_test = [] {
         state::Registry r;
         const auto first = r.create();
         auto current = first;
-        for (uint32_t i = 0; i < 0xfffu; ++i) {
+        for (uint32_t i = 0; i < state::GenerationCount - 1u; ++i) {
             expect(state::Generation(current) == i);
             r.destroy(current);
             current = r.create();
@@ -147,7 +301,7 @@ const boost::ut::suite State = [] {
         const auto reused = r.create();
         expect(!std::ranges::contains(entities, reused));
         r.emplace<Name>(reused, "survivor");
-        r.RemoveComponents(stale);
+        r.RemoveComponents(std::span{&stale, 1u});
         expect(r.get<Name>(reused).Value == "survivor");
     };
     "clearing a component captures each page once and notifies every holder"_test = [] {
@@ -213,29 +367,6 @@ const boost::ut::suite State = [] {
         r.Reset();
         expect(removed.empty() && managed.empty());
         expect(state::Integral(r.create()) == 0u);
-    };
-    "dirty parity tells whether a tag existed before the set's events"_test = [] {
-        state::Registry r;
-        state::DirtySet tags;
-        tags.bind(r, state::Clearing::Explicit);
-        tags.on<Selected>(state::On::Create | state::On::Update | state::On::Destroy);
-        const auto churned = r.create(), created = r.create(), destroyed = r.create(), updated = r.create();
-        r.emplace<Selected>(destroyed);
-        r.emplace<Selected>(updated);
-        tags.clear();
-        r.emplace<Selected>(churned);
-        r.remove<Selected>(churned);
-        r.emplace<Selected>(created);
-        r.remove<Selected>(destroyed);
-        r.patch<Selected>(updated);
-        expect(tags.size() == 4u);
-        expect(!tags.Existed(churned, r.all_of<Selected>(churned)) && !r.all_of<Selected>(churned));
-        expect(!tags.Existed(created, r.all_of<Selected>(created)) && r.all_of<Selected>(created));
-        expect(tags.Existed(destroyed, r.all_of<Selected>(destroyed)) && !r.all_of<Selected>(destroyed));
-        expect(tags.Existed(updated, r.all_of<Selected>(updated)) && r.all_of<Selected>(updated));
-        tags.clear();
-        r.remove<Selected>(created);
-        expect(tags.Existed(created, false));
     };
     "bulk range retirement preserves unrelated allocations and address ordering"_test = [] {
         RangeAllocator batch, scalar;

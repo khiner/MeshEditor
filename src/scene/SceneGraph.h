@@ -37,6 +37,7 @@ struct ChildrenIterator {
 };
 
 // A node's children in scene order, or the roots for a null node.
+// An entity of a block's children are the entities of its child nodes at its placement.
 struct Children {
     const state::Registry *R;
     state::Entity ParentEntity;
@@ -49,6 +50,8 @@ struct Children {
 std::vector<uint32_t> SceneOrder(const state::Registry &);
 
 mat4 GetParentDelta(const state::Registry &, state::Entity);
+// The world transform of a node with the local transform under the parent's world matrix, or the local transform itself at a root.
+Transform ComposeUnder(const mat4 *parent_world, const Transform &local);
 
 // The node's parent, or null at a root.
 state::Entity ParentOrNull(const state::Registry &, state::Entity);
@@ -69,16 +72,9 @@ state::Entity FindAncestorIf(const state::Registry &r, state::Entity e, auto &&p
 
 // The local transform composing into the world transform: the pose when present, else the authored Transform.
 const Transform *ComposedLocal(const state::Registry &, state::Entity);
-// Writes an edited local transform.
-// A posed node takes the edit in its pose, and components the active animation does not pose persist in its Transform.
+// Writes an edited local transform of a node with a Transform.
+// Components the active animation poses persist in its UnkeyedPose, and the others in its Transform.
 void CommitEditedLocal(state::Registry &, state::Entity, const Transform &edited);
-void PatchEditedLocal(state::Registry &r, state::Entity e, auto &&fn) {
-    const auto *current = ComposedLocal(r, e);
-    if (!current) return;
-    Transform edited = *current;
-    fn(edited);
-    CommitEditedLocal(r, e, edited);
-}
 
 // The node's transform relative to the frame, which is the node, an ancestor of it or null for world space, by the rule the settle pass composes world transforms with.
 // An owned node's transform is its published world transform, so owned nodes lie only below a null frame.
@@ -87,7 +83,8 @@ void PatchEditedLocal(state::Registry &r, state::Entity e, auto &&fn) {
 Transform ComposeTransform(const state::Registry &, state::Entity, state::Entity frame, std::span<const state::Entity> owned);
 
 // Recompute roots and descendants top-down.
-// Include every node with a changed local transform, parent, or instance slot in roots.
+// Include every node with a changed local transform, parent, or instance slot in roots, or for a placed entity other than a bone in `placed_roots`.
+// A placed root recomposes its node and the nodes below it at each placement of its block.
 // Skip owned nodes and subtrees; recompute held nodes while preserving descendants.
 // Sort owned and held by entity index.
-void RecomputeWorldTransforms(state::Registry &, std::span<const state::Entity> roots, std::span<const state::Entity> owned, std::span<const state::Entity> held);
+void RecomputeWorldTransforms(state::Registry &, std::span<const state::Entity> roots, std::span<const state::Entity> owned, std::span<const state::Entity> held, const state::DirtySet *placed_roots = nullptr);

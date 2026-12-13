@@ -25,10 +25,12 @@
 #include "mesh/SelectedChains.h"
 #include "numeric/MatrixMath.h"
 #include "project/Project.h"
+#include "render/GpuBuffers.h"
 #include "render/HdriRefs.h"
 #include "render/ObjectGeometry.h"
 #include "scene/Defaults.h"
 #include "scene/Entity.h"
+#include "scene/Instance.h"
 #include "scene/SceneControlsUi.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionGpu.h"
@@ -757,10 +759,11 @@ void Interact(state::Registry &r, FrameState &frame) {
 
     if (interaction_mode == InteractionMode::Excite) {
         if (IsMouseClicked(ImGuiMouseButton_Left)) {
-            if (const auto hit_entities = RunObjectPick(r, viewport, mouse_px); !hit_entities.empty()) {
-                if (const auto hit_entity = hit_entities.front(); r.all_of<SoundVertices>(hit_entity)) {
+            if (const auto hits = RunObjectPick(r, viewport, mouse_px); !hits.empty()) {
+                if (const auto hit_entity = hits.front(); r.all_of<SoundVertices>(hit_entity)) {
                     if (const auto vertex = RunSoundVerticesVertexPick(r, viewport, hit_entity, mouse_px)) {
-                        action::Emit(action::audio::ApplyExciteImpact{.InstanceEntity = hit_entity, .VertexIndex = *vertex});
+                        const auto at = PlacedAtOf(r, hit_entity);
+                        action::Emit(at ? action::audio::ApplyExciteImpact{at->Owner, *vertex, at->Node, at->Placement} : action::audio::ApplyExciteImpact{hit_entity, *vertex});
                     }
                 }
             }

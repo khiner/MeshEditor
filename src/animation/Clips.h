@@ -7,9 +7,6 @@
 #include <utility>
 
 namespace animation {
-const AnimationClips *ClipsOf(const state::Registry &, state::Entity);
-std::vector<state::Entity> AnimatedEntities(const state::Registry &);
-
 // The entity's clip in the scene's active animation.
 const AnimationClip *ActiveClip(const state::Registry &, const AnimationClips &);
 

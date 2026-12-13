@@ -133,7 +133,7 @@ void DropUnreachablePorts(state::Registry &, state::Entity root);
 // Persistent on a subgraph of a scene's or the document's graph: what it contains.
 // ParentEntity is the graph or subgraph whose page shows it, and Items its items and subgraphs, sorted.
 // Its items stay items of their scene or of the document, and containment is independent of scene membership and transform parenting.
-// A scene subgraph that an instance or a prototype uses stays in the document, with the document as its parent, once it is deleted from its scene.
+// A scene subgraph that an Instance or an Instance on Points node uses stays in the document, with the document as its parent, once it is deleted from its scene.
 struct SubgraphItems {
     state::Entity ParentEntity{state::Null};
     std::vector<state::Entity> Items;

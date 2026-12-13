@@ -8,11 +8,14 @@
 #include <vector>
 
 namespace action::selection {
+// An action with a placement acts on that placement of the graph of the geometry the object draws, in place of the object.
 struct Select {
     state::Entity Entity;
+    uint32_t Placement{InvalidOffset};
 };
 struct ToggleSelected {
     state::Entity Entity;
+    uint32_t Placement{InvalidOffset};
 };
 // `Part`/`Additive` describe an optional sub-part merged after the selection state is established.
 struct SelectBone {
@@ -22,6 +25,7 @@ struct SelectBone {
 };
 struct ExtendActive {
     state::Entity Entity;
+    uint32_t Placement{InvalidOffset};
 };
 struct ExtendBoneActive {
     state::Entity Entity;

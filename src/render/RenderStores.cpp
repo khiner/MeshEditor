@@ -40,13 +40,14 @@ void InitRenderStoreContext(state::Registry &r, const mtl::Context &ctx, state::
 
 void RegisterRenderStoreHandlers(state::Registry &r) {
     r.on_destroy<ModelsBuffer, [](state::Registry &r, state::Entity e) {
-        r.Resources.emplace<PendingSlotRemovals>().Retired.push_back(e);
+        r.Resources.emplace<PendingSlots>().Retired.push_back(e);
         if (!r.Restoring) r.Resources.emplace<PendingObjectRemovals>().InstanceRanges.push_back(r.get<const ModelsBuffer>(e).InstanceRange);
     }>();
     r.on_destroy<ArmaturePoseState, [](state::Registry &r, state::Entity e) {
         r.Resources.emplace<PendingObjectRemovals>().DeformRanges.append_range(r.get<const ArmaturePoseState>(e).GpuDeformRanges);
     }>();
     // History restores the tracked allocator, so a restore releases nothing.
+    // A placed entity shows its source's range, which stays.
     r.on_destroy<MorphWeightRange, [](state::Registry &r, state::Entity e) {
         if (!r.Restoring) r.Resources.emplace<PendingObjectRemovals>().MorphRanges.push_back(r.get<const MorphWeightRange>(e).Weights);
     }>();
@@ -71,8 +72,16 @@ void RegisterRenderStoreHandlers(state::Registry &r) {
     r.on_destroy<RenderInstance, [](state::Registry &r, state::Entity e) {
         const auto &ri = r.get<const RenderInstance>(e);
         if (ri.BufferIndex == UINT32_MAX) return;
-        r.Resources.emplace<PendingSlotRemovals>().Instances.push_back({ri.Entity, ri.BufferIndex});
+        r.Resources.emplace<PendingSlots>().Released.push_back({ri.BufferIndex, 1u});
     }>();
+}
+void ReleaseBlockSlots(state::Registry &r, const state::Block &block) {
+    // A drawing node's run of slots stays in order as the slots move.
+    ForEachDrawingNode(r, block, [&](state::Entity, const RenderInstance &ri) { r.Resources.emplace<PendingSlots>().Released.push_back({ri.BufferIndex, block.Count}); });
+    auto &instances = r.storage<RenderInstance>();
+    state::ForEachRunPage(block.First, block.Size(), [&](uint32_t page, uint32_t mask) {
+        if (const auto held = instances.mask(page) & mask) instances.erase(page, held);
+    });
 }
 mtl::BufferContext &InitRenderStores(state::Registry &r) {
     auto &gpu = r.Resources.get<mtl::Gpu>();

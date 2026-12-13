@@ -9,6 +9,7 @@
 #include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
+#include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "usd/SceneImport.h"
 #include "viewport/ViewportEvents.h"
@@ -56,7 +57,7 @@ void Apply(state::Registry &r, const Action &action) {
                 r.patch<ImageLight>(a.Scene, [&](ImageLight &changed) { std::get<EquirectangularImageLight>(changed.Source).ColorSpace = space; });
             },
             [&](const DefineMaterialVariant &a) {
-                if (!a.Name || !r.all_of<ObjectKind>(a.Owner) || r.all_of<CopyOf>(a.Owner) || a.Name->Set.empty() || a.Name->Variant.empty()) return;
+                if (!a.Name || !r.all_of<ObjectKind>(a.Owner) || a.Name->Set.empty() || a.Name->Variant.empty()) return;
                 if (!r.all_of<ObjectMaterialVariants>(a.Owner)) {
                     if (a.Remove) return;
                     r.emplace<ObjectMaterialVariants>(a.Owner);
@@ -92,7 +93,7 @@ void Apply(state::Registry &r, const Action &action) {
                 r.patch<ObjectMaterialVariants>(a.Owner, [&](auto &m) { m.Sets[index].Selection = a.Name->Variant; });
             },
             [&](const BindVariantMaterial &a) {
-                if (!a.Set || !r.all_of<ObjectKind>(a.Owner) || r.all_of<CopyOf>(a.Owner) || !r.all_of<ObjectGeometry>(a.Object)) return;
+                if (!a.Set || !r.all_of<ObjectKind>(a.Owner) || !r.all_of<ObjectGeometry>(a.Object)) return;
                 if (a.Material && *a.Material != state::Null && !r.all_of<Material>(*a.Material)) return;
                 const auto *materials = r.try_get<const ObjectMaterialVariants>(a.Owner);
                 std::optional<size_t> set_index;
@@ -103,13 +104,7 @@ void Apply(state::Registry &r, const Action &action) {
                     set_index = set - materials->Sets.begin();
                 }
                 const auto *instance = r.try_get<const Instance>(a.Owner);
-                // A cook can replace the objects a graph generates, so a binding takes no object at or below one, or below an instance's copy of one.
-                const auto generated = [&] {
-                    for (auto e = a.Object; e != state::Null; e = ParentOrNull(r, e))
-                        if (std::ranges::binary_search(GeneratedBelow(r, ParentOrNull(r, e)), e)) return true;
-                    return false;
-                };
-                const bool included = std::ranges::contains(ObjectClosure(r, a.Owner), a.Object) || (instance && !generated() && SubgraphCopies(r, instance->SubgraphEntity, a.Object));
+                const bool included = std::ranges::contains(ObjectClosure(r, a.Owner), a.Object) || (instance && SubgraphPlaces(r, instance->SubgraphEntity, a.Object));
                 if (!included) return;
                 if (!materials) r.emplace<ObjectMaterialVariants>(a.Owner);
                 PatchMaterialVariants(r, a.Owner, [&](auto &m) {
@@ -128,11 +123,11 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const Remove &a) {
                 if (!r.all_of<Scene>(a.Scene)) return;
                 if (r.view<const Scene>().size() == 1) return Fail(r, "Cannot remove the only scene");
-                // A subgraph of the scene that an instance or a prototype uses moves to the document with its items.
+                // A subgraph of the scene that an Instance or an Instance on Points node uses moves to the document with its items.
                 for (const auto subgraph : SortedEntities(r.view<const graph::SubgraphItems>())) {
                     if (graph::GraphRoot(r, subgraph) == a.Scene && SubgraphInstanced(r, subgraph)) UnplaceSubgraph(r, subgraph);
                 }
-                // A root in another scene leaves this one, and a root only in this one goes with its descendants.
+                // A root in another scene leaves this one, and a root only in this one goes with its document descendants.
                 std::vector<state::Entity> destroyed;
                 const auto add_subtree = [&](this const auto &self, state::Entity e) -> void {
                     if (!r.all_of<SubElementOf>(e)) destroyed.push_back(e);

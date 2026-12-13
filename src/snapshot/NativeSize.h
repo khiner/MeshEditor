@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <unordered_map>
 
 namespace snapshot::detail {
@@ -39,6 +40,13 @@ template<typename K, typename V, typename Compare, typename A> struct NativeAllo
     static uint64_t Extra(const auto &v) {
         uint64_t bytes = v.size() * (sizeof(typename std::remove_cvref_t<decltype(v)>::value_type) + 4 * sizeof(void *));
         for (const auto &[key, value] : v) bytes += NativeExtra(key) + NativeExtra(value);
+        return bytes;
+    }
+};
+template<typename K, typename Compare, typename A> struct NativeAllocation<std::set<K, Compare, A>> {
+    static uint64_t Extra(const auto &v) {
+        uint64_t bytes = v.size() * (sizeof(K) + 4 * sizeof(void *));
+        for (const auto &key : v) bytes += NativeExtra(key);
         return bytes;
     }
 };

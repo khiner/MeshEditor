@@ -3,12 +3,12 @@
 #include "project/WorkspacePool.h"
 #include "project/store/Pages.h"
 #include "snapshot/SnapshotRoles.h"
+#include "state/DirtySet.h"
 
 namespace store {
 struct History;
 } // namespace store
 namespace state {
-enum class Event : uint8_t;
 struct PageMask;
 } // namespace state
 
@@ -24,14 +24,9 @@ struct EntityStore {
     void BeginRestore();
     std::vector<state::Entity> RemovedEntities() const;
     void FinishRestore(std::span<const state::Entity> removed);
-    struct Change {
-        state::TypeId Type;
-        state::Entity Entity;
-        state::Event Event;
-    };
-    std::vector<Change> TakeChanges() { return std::exchange(Changes, {}); }
+    std::vector<state::Change> TakeChanges() { return std::exchange(Changes, {}); }
 
-    // Visit the entity index range [first, last) of each generation page that changed during the current restoration.
+    // Visit the document slot range [first, last) of each generation page that changed during the current restoration.
     void ForEachIdentityChangeRun(auto &&fn) const {
         const auto per_page = Table.P.PageBytes / sizeof(uint32_t);
         const auto end = std::max(Table.size(), PreviousLength);
@@ -40,10 +35,10 @@ struct EntityStore {
             if (first < end) fn(uint32_t(first), uint32_t(std::min<uint64_t>(end, (page + 1) * per_page)));
         }
     }
-    // Visit every entity index whose generation page changed during the current restoration.
+    // Visit the entity index of every document slot whose generation page changed during the current restoration.
     void ForEachIdentityChange(auto &&fn) const {
         ForEachIdentityChangeRun([&](uint32_t first, uint32_t last) {
-            for (auto i = first; i < last; ++i) fn(i);
+            for (auto slot = first; slot < last; ++slot) fn(state::DocumentIndex(slot));
         });
     }
 
@@ -52,6 +47,6 @@ struct EntityStore {
     store::VersionedVector<uint32_t> &Table;
     size_t PreviousLength{};
     std::array<std::unique_ptr<ComponentPool>, state::SchemaSize> Pools;
-    std::vector<Change> Changes;
+    std::vector<state::Change> Changes;
 };
 } // namespace project

@@ -1,10 +1,13 @@
 #pragma once
 
 #include "action/Emit.h"
+#include "gpu/Transform.h"
 #include "numeric/quat.h"
 #include "numeric/vec3.h"
 
 #include "state/Entity.h"
+
+#include <span>
 
 namespace action::bone {
 using numeric::quat, numeric::vec3;
@@ -64,4 +67,9 @@ void Apply(state::Registry &, const Action &);
 } // namespace action::bone
 namespace action {
 void Append(Destination, bone::Action);
-}
+
+// Writes each edited local transform of a node or bone to the node or bone it stands for.
+// A bone's edit sets its armature's rest in Edit mode and its delta in any other mode, and any other node's edit goes through CommitEditedLocal.
+// A drag reads its start values from the edited entity.
+void CommitEditedLocals(state::Registry &, std::span<const std::pair<state::Entity, Transform>>);
+} // namespace action

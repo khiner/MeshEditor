@@ -18,7 +18,8 @@ const Transform *WorldTransformOf(const state::Registry &, state::Entity);
 void SetWorldTransform(state::Registry &, state::Entity, const Transform &);
 
 // Evaluated local pose of an animated node or a bone.
-// Derived.
+// Derived in the process pass, an animated node's from its Transform, active channels and UnkeyedPose, and a bone's from its armature's rest, its delta and its constraints.
+// A bone's first value is its rest, written at its creation.
 // When present, the world transform composes from this instead of Transform.
 // Bones carry only a pose.
 struct PosedLocal {
@@ -26,7 +27,7 @@ struct PosedLocal {
 };
 
 // Manually edited animated components, retained until animation advances or channels change.
-// Persistent; PosedLocal remains the evaluated local transform.
+// Persistent. PosedLocal remains the evaluated local transform.
 struct UnkeyedPose {
     Transform Value;
     uint32_t Components{};

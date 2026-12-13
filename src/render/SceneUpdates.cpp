@@ -2,8 +2,10 @@
 #include "Parallel.h"
 #include "Profile.h"
 #include "SortUnique.h"
+#include "TransformMath.h"
 #include "armature/ArmatureComponents.h"
 #include "gpu/LightRecord.h"
+#include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
 #include "mesh/MeshChanges.h"
 #include "mesh/MeshComponents.h"
@@ -25,6 +27,7 @@
 #include "render/RenderStores.h"
 #include "scene/Entity.h"
 #include "scene/Instance.h"
+#include "scene/SceneChanges.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionState.h"
@@ -32,20 +35,138 @@
 #include "viewport/Viewport.h"
 #include "viewport/ViewportConsumerFence.h"
 
-bool HiddenIn(const state::Registry &r, state::Entity e, state::Entity scene) { return r.all_of<Hidden>(e) || !InScene(r, e, scene); }
-
-uint8_t InstanceStateBits(const state::Registry &r, state::Entity e) {
-    return (r.all_of<Selected>(e) ? ElementStateSelected : 0) | (r.all_of<Active>(e) ? ElementStateActive : 0) | (r.all_of<Hidden>(e) ? InstanceStateHidden : 0);
-}
-
 namespace {
-uint8_t SceneState(const state::Registry &r, state::Entity e, state::Entity scene, uint8_t base) {
-    return uint8_t(base | (InScene(r, e, scene) ? 0u : InstanceStateHidden));
+// Whether the node's parent node places it: as a placement of the parent's geometry's graph, at a placement, or as a root object of the subgraph of the parent's Instance.
+// A child object's parent node places nothing of it.
+bool ParentPlaces(const state::Registry &r, std::span<const PlacedNode> nodes, uint32_t n) {
+    const auto &node = nodes[n];
+    if (node.Parent == InvalidOffset) return false;
+    const auto &parent = nodes[node.Parent];
+    return node.At != InvalidOffset || parent.At != InvalidOffset || ParentOrNull(r, node.Source) != parent.Source;
 }
 } // namespace
 
-void WriteInstanceState(const state::Registry &r, state::Entity e, uint32_t slot, uint8_t base) {
-    for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) shown.States.GetMutableSpan<uint8_t>()[slot] = SceneState(r, e, scene, base);
+bool PlacedHidden(const state::Registry &r, state::Entity e) {
+    if (r.all_of<Hidden>(e)) return true;
+    const auto at = PlacedAtOf(r, e);
+    if (!at) return false;
+    if (PlacedHidden(r, at->Owner)) return true;
+    // The walk checks the source of each node that places the one below it, and passes over a child object's parent.
+    // A part without a parent node is below the node placing its scope.
+    const auto nodes = std::span{at->Placed->Nodes};
+    auto node = at->Node;
+    for (bool places = true; node != InvalidOffset;) {
+        const auto &placed = nodes[node];
+        if (places && PlacedHidden(r, placed.Source)) return true;
+        places = placed.Parent == InvalidOffset || ParentPlaces(r, nodes, node);
+        node = placed.Parent != InvalidOffset ? placed.Parent : placed.Placer;
+    }
+    return false;
+}
+
+bool HiddenIn(const state::Registry &r, state::Entity e, state::Entity scene) { return PlacedHidden(r, e) || !InScene(r, e, scene); }
+
+uint8_t SelectionBits(const state::Registry &r, std::pair<state::Entity, uint32_t> owner) {
+    const auto [object, placement] = owner;
+    const auto *placements = placement != InvalidOffset ? r.try_get<const PlacementSelection>(object) : nullptr;
+    const bool selected = r.all_of<Selected>(object) || (placements && placements->Placements.contains(placement));
+    const bool active = r.all_of<Active>(object) || (placements && placements->Active == placement);
+    return (selected ? ElementStateSelected : 0) | (active ? ElementStateActive : 0);
+}
+
+uint8_t WriteInstanceState(const state::Registry &r, state::Entity e, uint32_t first, std::span<const uint8_t> base) {
+    uint8_t changed = 0u;
+    for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) {
+        const auto outside = uint8_t(InScene(r, e, scene) ? 0u : InstanceStateHidden);
+        const auto states = shown.States.GetMutableSpan<uint8_t>({first, uint32_t(base.size())});
+        for (size_t i = 0; i < base.size(); ++i) {
+            if (const auto next = uint8_t(base[i] | outside); next != states[i]) {
+                changed |= states[i] ^ next;
+                states[i] = next;
+            }
+        }
+    }
+    return changed;
+}
+
+SlotStateWrites WriteSlotStates(state::Registry &r, std::span<const state::Entity> selected, std::span<const state::Entity> hidden, std::span<const state::Entity> placed, bool all) {
+    SlotStateWrites writes;
+    std::vector<state::Entity> retallied;
+    const auto &slot_owners = r.Resources.get<const GpuBuffers>().Instances.Owners;
+    // The armature of a bone or joint, whose slot state the bone pass writes, or null for another entity.
+    const auto armature_of = [&](state::Entity e) {
+        const auto *part = r.try_get<const BoneSubPartOf>(e);
+        return part || r.all_of<BoneIndex>(e) ? FindArmatureObject(r, part ? part->BoneEntity : e) : state::Null;
+    };
+    // Whether the hidden bit of a bone or joint slot differs from where its owner draws hidden in a shown scene.
+    const auto stale = [&](uint32_t slot) {
+        for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) {
+            if (((shown.States.GetSpan<uint8_t>()[slot] & InstanceStateHidden) != 0u) != HiddenIn(r, slot_owners[slot], scene)) return true;
+        }
+        return false;
+    };
+    // Writes the run of slots from the slot of `first`, a document entity or the entity of a block's node at the first placement, with one selection state for each.
+    // The bone pass writes a bone or joint slot, and a rescope sends the slot there only where its hidden bit is stale.
+    std::vector<uint8_t> bases;
+    const auto restate = [&](state::Entity first, const RenderInstance &ri, std::span<const uint8_t> selection) {
+        if (const auto armature = armature_of(first); armature != state::Null) {
+            for (uint32_t p = 0; p < selection.size(); ++p) {
+                if (!all || stale(ri.BufferIndex + p)) writes.Armatures.push_back(p == 0 ? armature : armature_of(slot_owners[ri.BufferIndex + p]));
+            }
+            return;
+        }
+        const auto hidden = uint8_t(PlacedHidden(r, first) ? InstanceStateHidden : 0u);
+        bases.resize(selection.size());
+        std::ranges::transform(selection, bases.begin(), [hidden](uint8_t bits) { return uint8_t(bits | hidden); });
+        if (const auto changed = WriteInstanceState(r, first, ri.BufferIndex, bases)) {
+            writes.Changed |= changed;
+            retallied.push_back(ri.Entity);
+        }
+    };
+    // The entities of the object's block take the selection of the object or of their placement.
+    std::vector<uint8_t> selection;
+    const auto restate_block = [&](state::Entity object) {
+        const auto *placed_entities = r.valid(object) ? r.try_get<const PlacedEntities>(object) : nullptr;
+        if (!placed_entities) return;
+        const auto &block = r.BlockAt(placed_entities->First);
+        const bool by_placement = !r.all_of<Instance>(object);
+        selection.resize(block.Count);
+        for (uint32_t p = 0; p < block.Count; ++p) selection[p] = SelectionBits(r, {object, by_placement ? p : InvalidOffset});
+        ForEachDrawingNode(r, block, [&](state::Entity first, const RenderInstance &ri) { restate(first, ri, selection); });
+    };
+    // A selection or visibility change reaches the entity's own slot and its block, and a visibility change also each block holding a node of the entity.
+    std::vector<state::Entity> owners{placed.begin(), placed.end()}, blocks{placed.begin(), placed.end()};
+    for (const auto e : selected) {
+        owners.push_back(e);
+        blocks.push_back(e);
+    }
+    for (const auto e : hidden) {
+        owners.push_back(e);
+        blocks.push_back(e);
+        if (const auto *held = r.valid(e) ? r.Places.at<const std::vector<state::Place>>(e) : nullptr) {
+            for (const auto &place : *held) blocks.push_back(r.BlockAt(place.First).Owner);
+        }
+    }
+    // A rescope writes every slot.
+    if (all) {
+        owners.clear();
+        blocks.clear();
+        owners.append_range(r.view<const RenderInstance>(state::Documents));
+        for (const auto &block : r.Blocks) blocks.push_back(block.Owner);
+    }
+    SortUnique(owners);
+    for (const auto owner : owners) {
+        const auto *ri = r.valid(owner) ? r.try_get<const RenderInstance>(owner) : nullptr;
+        if (!ri || ri->BufferIndex == UINT32_MAX) continue;
+        const auto bits = SelectionBits(r, {owner, InvalidOffset});
+        restate(owner, *ri, {&bits, 1u});
+    }
+    SortUnique(blocks);
+    for (const auto object : blocks) restate_block(object);
+    SortUnique(retallied);
+    for (const auto mesh_entity : retallied) RetallyMesh(r, mesh_entity);
+    SortUnique(writes.Armatures);
+    return writes;
 }
 
 bool IsSilhouetteEligible(const state::Registry &r, state::Entity mesh_entity) {
@@ -104,17 +225,12 @@ void RepointMeshInstances(state::Registry &r, std::span<const state::Entity> mes
         const auto *models = r.try_get<const ModelsBuffer>(mesh_entity);
         if (!models || !models->InstanceCount) continue;
         const auto first = models->InstanceRange.Offset;
-        const auto ids = buffers.Instances.ObjectIdBuffer.GetSpan<uint32_t>({first, models->InstanceCount});
+        const auto owners = std::span{buffers.Instances.Owners}.subspan(first, models->InstanceCount);
         const auto records = buffers.Instances.RecordBuffer.GetMutableSpan<InstanceRecord>({first, models->InstanceCount});
         const auto *mesh_buffers = TryRecordOf(r, mesh_entity);
         const auto mesh = mesh_buffers && mesh_buffers->RenderTopologies != 0u ? mesh_buffers->StoreId : InvalidOffset;
-        for (uint32_t i = 0u; i < ids.size(); ++i) {
-            if (!ids[i]) continue;
-            const auto object_entity = r.EntityAt(ObjectIndex(ids[i]));
-            if (object_entity == state::Null) continue;
-            const auto *ri = r.try_get<const RenderInstance>(object_entity);
-            if (!ri || ri->Entity != mesh_entity || ri->BufferIndex != first + i) continue;
-            records[i].Mesh = mesh;
+        for (uint32_t i = 0u; i < owners.size(); ++i) {
+            if (owners[i] != state::Null) records[i].Mesh = mesh;
         }
         RetallyMesh(r, mesh_entity);
     }
@@ -173,8 +289,7 @@ void SyncInstanceMaterials(state::Registry &r) {
         return program && program->Program ? std::span<const ops::Attribute>{program->Attributes} : std::span<const ops::Attribute>{};
     };
     std::vector<uint32_t> material_indices;
-    std::vector<const MaterialBindings *> bindings, prototype_bindings;
-    std::vector<state::Entity> sources;
+    std::vector<const MaterialBindings *> bindings, source_bindings;
     const auto gather = [&](std::vector<const MaterialBindings *> &ordered, state::Entity object) {
         const auto *owner = r.try_get<const ObjectMaterialVariants>(object);
         if (!owner) return;
@@ -183,6 +298,8 @@ void SyncInstanceMaterials(state::Registry &r) {
         }
         if (!owner->Base.empty()) ordered.push_back(&owner->Base);
     };
+    // Each instance binds by the opinions about its entity and its entity's source: those of the objects on the way to the root first, then those of the sources each placed entity on the way stands for.
+    std::vector<state::Entity> sources;
     for (const auto [object, placement] : r.view<const RenderInstance>().each()) {
         if (placement.BufferIndex == InvalidOffset) continue;
         auto &record = records[placement.BufferIndex];
@@ -193,19 +310,15 @@ void SyncInstanceMaterials(state::Registry &r) {
         const auto defaults = meshes.Arenas().PrimitiveMaterials.Get(mesh.PrimitiveMaterials);
         if (defaults.empty()) continue;
         bindings.clear();
-        prototype_bindings.clear();
+        source_bindings.clear();
         for (auto owner = object; owner != state::Null; owner = ParentOrNull(r, owner)) {
             gather(bindings, owner);
-            for (auto copy = r.try_get<const CopyOf>(owner); copy; copy = r.try_get<const CopyOf>(copy->SourceEntity)) gather(prototype_bindings, copy->SourceEntity);
+            if (const auto base = r.BaseOf(owner); base != state::Null) gather(source_bindings, base);
         }
-        bindings.append_range(prototype_bindings);
+        bindings.append_range(source_bindings);
         if (bindings.empty()) continue;
-        sources.clear();
-        for (auto source = object; source != state::Null;) {
-            sources.push_back(source);
-            const auto *copy = r.try_get<const CopyOf>(source);
-            source = copy ? copy->SourceEntity : state::Null;
-        }
+        sources.assign({object});
+        if (const auto base = r.BaseOf(object); base != state::Null) sources.push_back(base);
         const auto opinion = [&](uint32_t slot, BindingPurpose purpose) -> std::optional<state::Entity> {
             for (const auto *opinions : bindings) {
                 for (const auto source : sources) {
@@ -414,69 +527,51 @@ bool SyncShownScenes(state::Registry &r) {
     for (const auto scene : shown) {
         if (r.all_of<SceneBuffers>(scene)) continue;
         changed = true;
-        const auto bytes = r.emplace<SceneBuffers>(scene, mtl::Buffer{buffers.Ctx, 0}, mtl::Buffer{buffers.Ctx, sizeof(LightRecord)}, mtl::Buffer{buffers.Ctx, 0}).States.SetCount<uint8_t>(slot_count);
-        std::ranges::fill(bytes, uint8_t{0});
-        for (const auto [e, render] : r.view<const RenderInstance>().each()) {
-            if (render.BufferIndex != UINT32_MAX) bytes[render.BufferIndex] = SceneState(r, e, scene, InstanceStateBits(r, e));
-        }
+        std::ranges::fill(r.emplace<SceneBuffers>(scene, mtl::Buffer{buffers.Ctx, 0}, mtl::Buffer{buffers.Ctx, sizeof(LightRecord)}, mtl::Buffer{buffers.Ctx, 0}).States.SetCount<uint8_t>(slot_count), uint8_t{0});
     }
-    if (!changed) return false;
-    for (const auto mesh_entity : r.view<const ModelsBuffer>()) RetallyMesh(r, mesh_entity);
-    return true;
+    return changed;
 }
 
-bool DeriveRenderInstances(state::Registry &r, bool rescope) {
-    std::vector<std::pair<state::Entity, std::span<uint8_t>>> scene_states;
-    for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) scene_states.emplace_back(scene, shown.States.GetMutableSpan<uint8_t>());
-    std::vector<state::Entity> retallied;
-    const auto write_hidden = [&](state::Entity e, const RenderInstance &render) {
-        if (render.BufferIndex == UINT32_MAX) return;
-        bool changed = false;
-        for (const auto &[scene, states] : scene_states) {
-            auto &state = states[render.BufferIndex];
-            const auto next = uint8_t((state & ~InstanceStateHidden) | (HiddenIn(r, e, scene) ? InstanceStateHidden : 0u));
-            changed |= next != state;
-            state = next;
-        }
-        if (changed) retallied.push_back(render.Entity);
-    };
-    for (const auto e : r.Resources.get<const RenderChanges>().InstanceVisibility.Entities) {
+void DeriveRenderInstances(state::Registry &r) {
+    for (const auto e : r.Resources.get<const RenderChanges>().InstanceVisibility.Documents()) {
         if (!r.valid(e)) continue;
         const auto *geometry = r.try_get<const ObjectGeometry>(e);
         if (const auto *render = r.try_get<const RenderInstance>(e)) {
-            if (geometry && render->Entity == geometry->Entity) {
-                write_hidden(e, *render);
-                continue;
-            }
+            if (geometry && render->Entity == geometry->Entity) continue;
             r.remove<RenderInstance>(e);
         }
         if (geometry) r.emplace<RenderInstance>(e, geometry->Entity, UINT32_MAX);
     }
-    if (rescope) {
-        for (const auto [e, render] : r.view<const RenderInstance>().each()) write_hidden(e, render);
-    }
-    SortUnique(retallied);
-    for (const auto mesh_entity : retallied) RetallyMesh(r, mesh_entity);
-    return !retallied.empty();
 }
 
 namespace {
-uint32_t SlotPosition(std::span<const uint32_t> list, std::span<const uint32_t> object_ids, uint32_t slot) {
-    return uint32_t(std::ranges::lower_bound(list, object_ids[slot], std::ranges::greater{}, [&](uint32_t s) { return object_ids[s]; }) - list.begin());
+// Points each owner of the slots at its slot.
+void RebaseSlots(state::Registry &r, Range slots) {
+    const auto &owners = r.Resources.get<const GpuBuffers>().Instances.Owners;
+    for (uint32_t slot = slots.Offset; slot < slots.Offset + slots.Count; ++slot) r.edit<RenderInstance>(owners[slot]).BufferIndex = slot;
 }
 
-void RebaseRenderInstances(state::Registry &r, std::span<const uint32_t> object_ids, Range slots) {
-    for (uint32_t slot = slots.Offset; slot < slots.Offset + slots.Count; ++slot) r.edit<RenderInstance>(r.EntityAt(ObjectIndex(object_ids[slot]))).BufferIndex = slot;
-}
-
-void MergeInsertedSlots(GpuBuffers &buffers, std::vector<uint32_t> inserted) {
-    auto &list = buffers.GpuInstanceSlots;
-    const auto object_ids = buffers.Instances.ObjectIdBuffer.GetSpan<uint32_t>();
-    std::ranges::sort(inserted, std::ranges::greater{}, [&](uint32_t slot) { return object_ids[slot]; });
-    const auto old_count = list.Count<uint32_t>();
-    const auto slots = list.SetCount<uint32_t>(old_count + uint32_t(inserted.size()));
-    std::ranges::copy(inserted, slots.begin() + old_count);
-    std::ranges::inplace_merge(slots, slots.begin() + old_count, std::ranges::greater{}, [&](uint32_t s) { return object_ids[s]; });
+// Lists every slot in drawing order: the slots of the blocks first, by the ID of the block's object, descending, then by placement and by node, descending, and then the slots of the document entities by ID, descending.
+void ListDrawingOrder(state::Registry &r) {
+    std::vector<std::pair<uint32_t, uint32_t>> blocks, own;
+    for (const auto &block : r.Blocks) blocks.emplace_back(ObjectId(block.Owner), block.First);
+    std::ranges::sort(blocks, std::ranges::greater{});
+    for (const auto [e, ri] : r.view<const RenderInstance>(state::Documents).each()) {
+        if (ri.BufferIndex != UINT32_MAX) own.emplace_back(ObjectId(e), ri.BufferIndex);
+    }
+    std::ranges::sort(own, std::ranges::greater{});
+    std::vector<uint32_t> order, firsts;
+    for (const auto [_, first] : blocks) {
+        // A drawing node's entities hold one run of slots in placement order.
+        const auto &block = r.BlockAt(first);
+        firsts.clear();
+        ForEachDrawingNode(r, block, [&](state::Entity, const RenderInstance &ri) { firsts.push_back(ri.BufferIndex); });
+        for (uint32_t p = block.Count; p-- > 0;) {
+            for (auto at = firsts.rbegin(); at != firsts.rend(); ++at) order.push_back(*at + p);
+        }
+    }
+    for (const auto [_, slot] : own) order.push_back(slot);
+    std::ranges::copy(order, r.Resources.get<GpuBuffers>().GpuInstanceSlots.SetCount<uint32_t>(uint32_t(order.size())).begin());
 }
 } // namespace
 
@@ -502,57 +597,45 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
     const auto relayout = [&](state::Entity buffer_entity) { r.emplace_or_replace<MeshLayoutDirty>(buffer_entity); };
 
     bool slots_changed = false;
-    if (auto *pending = r.Resources.find<PendingSlotRemovals>()) {
-        auto &removals = pending->Instances;
+    if (auto *pending = r.Resources.find<PendingSlots>()) {
         auto &retired = pending->Retired;
         std::ranges::sort(retired);
-        SortUnique(removals);
-        const auto object_ids = buffers.Instances.ObjectIdBuffer.GetSpan<uint32_t>();
-        const auto list = buffers.GpuInstanceSlots.GetMutableSpan<uint32_t>();
-        // Each removed slot's drawing-order entry, found by the ID it contains before its buffer compacts.
-        std::vector<uint32_t> erased_positions;
-        erased_positions.reserve(removals.size());
-        for (const auto &removal : removals) erased_positions.push_back(SlotPosition(list, object_ids, removal.Index));
-        std::erase_if(removals, [&](const auto &removal) {
-            return !r.valid(removal.Owner) || std::ranges::binary_search(retired, removal.Owner) || !r.all_of<ModelsBuffer>(removal.Owner);
-        });
-        auto by_owner = removals | std::views::chunk_by([](const auto &a, const auto &b) { return a.Owner == b.Owner; }); // NOLINT(misc-const-correctness)
-        // Every entry is found before any buffer compacts, while each slot still contains its ID.
-        struct SlotMove {
-            uint32_t Position, Slot;
+        auto &released = pending->Released;
+        std::ranges::sort(released, {}, &Range::Offset);
+        // Each released run with the mesh whose instance range holds it, apart from the runs of retired meshes, whose ranges went with them.
+        struct Removal {
+            state::Entity Owner;
+            Range Slots;
         };
-        std::vector<SlotMove> moves;
-        for (const auto erased : by_owner) {
-            const auto &mb = r.get<const ModelsBuffer>(erased.front().Owner);
-            uint32_t shift = 0u;
-            auto next = erased.begin();
-            for (auto slot = erased.front().Index; slot < mb.InstanceRange.Offset + mb.InstanceCount; ++slot) {
-                if (next != erased.end() && next->Index == slot) {
-                    ++shift;
-                    ++next;
-                    continue;
-                }
-                moves.push_back({SlotPosition(list, object_ids, slot), slot - shift});
+        std::vector<Removal> removals;
+        if (!released.empty()) {
+            std::vector<std::pair<uint32_t, state::Entity>> ranges;
+            for (const auto [mesh_entity, models] : r.view<const ModelsBuffer>().each()) {
+                if (models.InstanceCount != 0u && !std::ranges::binary_search(retired, mesh_entity)) ranges.emplace_back(models.InstanceRange.Offset, mesh_entity);
             }
+            std::ranges::sort(ranges);
+            for (const auto run : released) {
+                const auto at = std::ranges::upper_bound(ranges, run.Offset, {}, &std::pair<uint32_t, state::Entity>::first);
+                if (at == ranges.begin()) continue;
+                const auto mesh_entity = std::prev(at)->second;
+                if (const auto &models = r.get<const ModelsBuffer>(mesh_entity); run.Offset < models.InstanceRange.Offset + models.InstanceCount) removals.push_back({mesh_entity, run});
+            }
+            std::ranges::sort(removals, {}, [](const Removal &removal) { return std::pair{removal.Owner, removal.Slots.Offset}; });
         }
-        std::vector<std::pair<state::Entity, Range>> compacted;
-        for (const auto erased : by_owner) {
-            const auto owner = erased.front().Owner;
+        std::vector<Range> erased;
+        for (const auto group : removals | std::views::chunk_by([](const auto &a, const auto &b) { return a.Owner == b.Owner; })) {
+            const auto owner = group.front().Owner;
             auto &mb = r.edit<ModelsBuffer>(owner);
             // The survivors move to the front of the range, and the slots past them hold no instance.
             const Range active{mb.InstanceRange.Offset, mb.InstanceCount};
-            ForEachSurvivorRun(active, erased, [&](uint32_t from, uint32_t to, uint32_t count) { CopyInstances(r, from, to, count); }, &PendingSlotRemovals::Removal::Index);
-            const auto erased_count = uint32_t(std::ranges::size(erased));
-            ClearInstanceStates(r, {active.Offset + active.Count - erased_count, erased_count});
+            erased.assign_range(group | std::views::transform(&Removal::Slots));
+            ForEachSurvivorRun(active, erased, [&](uint32_t from, uint32_t to, uint32_t count) { CopyInstances(r, from, to, count); });
+            uint32_t erased_count = 0;
+            for (const auto run : erased) erased_count += run.Count;
+            ClearInstances(r, {active.Offset + active.Count - erased_count, erased_count});
             mb.InstanceCount -= erased_count;
-            const auto first = erased.front().Index;
-            compacted.emplace_back(owner, Range{first, mb.InstanceRange.Offset + mb.InstanceCount - first});
-        }
-        for (const auto &move : moves) list[move.Position] = move.Slot;
-        for (const auto position : erased_positions) list[position] = InvalidOffset;
-        buffers.GpuInstanceSlots.SetCount<uint32_t>(uint32_t(std::ranges::remove(list, InvalidOffset).begin() - list.begin()));
-        for (const auto &[owner, moved] : compacted) {
-            RebaseRenderInstances(r, object_ids, moved);
+            const auto first = erased.front().Offset;
+            RebaseSlots(r, {first, mb.InstanceRange.Offset + mb.InstanceCount - first});
             relayout(owner);
             RetallyMesh(r, owner);
         }
@@ -561,41 +644,64 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
             relayout(owner);
             RetallyMesh(r, owner);
         }
-        slots_changed = !erased_positions.empty();
-        removals.clear();
+        slots_changed = !released.empty();
+        released.clear();
         retired.clear();
     }
 
-    std::vector<std::pair<state::Entity, state::Entity>> placements;
-    for (auto entity : r.Resources.get<const RenderChanges>().InstanceCreated) {
+    // Each instance awaiting slots, with the mesh it draws: each new render instance of a document entity, and each drawing node of a new block, whose entities take one run.
+    struct Placement {
+        state::Entity MeshEntity, Entity;
+        uint32_t Count;
+    };
+    std::vector<Placement> placements;
+    // The settle pass writes the new slots' transforms and states before submission.
+    std::vector<state::Entity> newly_inserted;
+    for (const auto entity : r.Resources.get<const RenderChanges>().InstanceCreated.Documents()) {
         if (!r.valid(entity)) continue;
-        if (const auto *ri = r.try_get<const RenderInstance>(entity); ri && ri->BufferIndex == UINT32_MAX) placements.emplace_back(ri->Entity, entity);
+        if (const auto *ri = r.try_get<const RenderInstance>(entity); ri && ri->BufferIndex == UINT32_MAX) {
+            placements.push_back({ri->Entity, entity, 1u});
+            newly_inserted.push_back(entity);
+        }
     }
-    std::ranges::sort(placements);
-    auto groups = placements | std::views::chunk_by([](const auto &a, const auto &b) { return a.first == b.first; }); // NOLINT(misc-const-correctness)
+    auto &made = r.Resources.get<InstanceChanges>().Made;
+    SortUnique(made);
+    std::vector<state::Entity> blocks;
+    for (const auto object : std::exchange(made, {})) {
+        const auto *placed = r.valid(object) ? r.try_get<const PlacedEntities>(object) : nullptr;
+        if (!placed) continue;
+        const auto &block = r.BlockAt(placed->First);
+        bool allocated = false;
+        for (uint32_t k = 0; k < placed->Nodes.size(); ++k) {
+            const auto e = r.BlockEntity(block, k, 0);
+            if (placed->Nodes[k].MeshEntity == state::Null || r.all_of<RenderInstance>(e)) continue;
+            placements.push_back({placed->Nodes[k].MeshEntity, e, block.Count});
+            allocated = true;
+        }
+        if (allocated) blocks.push_back(object);
+    }
+    std::ranges::sort(placements, {}, [](const Placement &p) { return std::pair{p.MeshEntity, state::Integral(p.Entity)}; });
+    auto groups = placements | std::views::chunk_by([](const auto &a, const auto &b) { return a.MeshEntity == b.MeshEntity; }); // NOLINT(misc-const-correctness)
     const auto new_capacity = [&](state::Entity buffer_entity, uint32_t n) {
         const auto *models = r.try_get<const ModelsBuffer>(buffer_entity);
         if (!models) return n;
         const auto total = models->InstanceCount + n;
         return total > models->InstanceRange.Count ? std::max(models->InstanceRange.Count * 2, total) : 0u;
     };
+    const auto slot_count = [](const auto &group) { return std::ranges::fold_left(group | std::views::transform(&Placement::Count), 0u, std::plus{}); };
     uint32_t capacity = 0u;
-    for (const auto group : groups) capacity += new_capacity(group.front().first, uint32_t(std::ranges::size(group)));
+    for (const auto group : groups) capacity += new_capacity(group.front().MeshEntity, slot_count(group));
     auto block = AllocateInstances(r, capacity);
     const auto carve = [&](uint32_t count) {
         const Range range{block.Offset, count};
         block.Offset += count;
         return range;
     };
-    // The settle pass writes the returned instances' transform slots before submission.
-    std::vector<state::Entity> newly_inserted;
-    newly_inserted.reserve(placements.size());
-    std::vector<uint32_t> object_ids, inserted_slots;
-    std::vector<uint8_t> bases;
     std::vector<InstanceRecord> instance_records;
+    auto &owners = buffers.Instances.Owners;
     for (const auto group : groups) {
-        const auto buffer_entity = group.front().first;
-        const auto n = uint32_t(std::ranges::size(group));
+        const auto buffer_entity = group.front().MeshEntity;
+        const auto n = slot_count(group);
         const auto grown = new_capacity(buffer_entity, n);
         if (!r.all_of<ModelsBuffer>(buffer_entity)) r.emplace<ModelsBuffer>(buffer_entity, ModelsBuffer{carve(grown), 0});
         auto &mb = r.edit<ModelsBuffer>(buffer_entity);
@@ -604,47 +710,40 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
             const auto old_range = mb.InstanceRange;
             mb.InstanceRange = carve(grown);
             CopyInstances(r, old_range.Offset, mb.InstanceRange.Offset, mb.InstanceCount);
-            const auto ids = buffers.Instances.ObjectIdBuffer.GetSpan<uint32_t>();
-            const auto list = buffers.GpuInstanceSlots.GetMutableSpan<uint32_t>();
-            for (uint32_t i = 0u; i < mb.InstanceCount; ++i) list[SlotPosition(list, ids, old_range.Offset + i)] = mb.InstanceRange.Offset + i;
-            RebaseRenderInstances(r, ids, {mb.InstanceRange.Offset, mb.InstanceCount});
+            RebaseSlots(r, {mb.InstanceRange.Offset, mb.InstanceCount});
             FreeInstances(r, old_range);
-            slots_changed = true;
         }
-        object_ids.resize(n);
-        bases.resize(n);
         instance_records.assign(n, {});
         const auto base_index = mb.InstanceRange.Offset + mb.InstanceCount;
         const auto *mesh_buffers = TryRecordOf(r, buffer_entity);
         const auto mesh_record = mesh_buffers && mesh_buffers->RenderTopologies != 0u ? mesh_buffers->StoreId : InvalidOffset;
-        for (uint32_t j = 0; j < n; ++j) {
-            const auto object_entity = group[j].second;
-            r.edit<RenderInstance>(object_entity).BufferIndex = base_index + j;
-            inserted_slots.push_back(base_index + j);
-            object_ids[j] = ObjectId(object_entity);
-            bases[j] = InstanceStateBits(r, object_entity);
-            instance_records[j] = {
-                .Mesh = mesh_record,
-                .ObjectId = ObjectId(object_entity),
-            };
+        auto slot = base_index;
+        for (const auto &placement : group) {
+            // A document entity takes one slot, and the entities of a block's node take consecutive slots and draw with the ID of the block's object.
+            const auto *placed_block = r.BlockOf(placement.Entity);
+            const auto first = state::EntitySlot(placement.Entity), run = slot;
+            if (placed_block) r.EmplaceRun<RenderInstance>(first, placement.Count, [&](uint32_t p) { return RenderInstance{buffer_entity, run + p}; });
+            else r.edit<RenderInstance>(placement.Entity).BufferIndex = slot;
+            const auto id = ObjectId(placed_block ? placed_block->Owner : placement.Entity);
+            for (uint32_t p = 0; p < placement.Count; ++p, ++slot) {
+                owners[slot] = p == 0 ? placement.Entity : r.EntityAt(state::DerivedIndex(first + p));
+                instance_records[slot - base_index] = {.Mesh = mesh_record, .ObjectId = id};
+            }
         }
-        // Transform slots stay unwritten here, and the world-transform recompute and the bone display pass write them before submit.
-        buffers.Instances.ObjectIdBuffer.Update(BytesOf(object_ids), uint64_t(base_index) * sizeof(uint32_t));
-        for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) {
-            const auto states = shown.States.GetMutableSpan<uint8_t>({base_index, n});
-            for (uint32_t j = 0; j < n; ++j) states[j] = SceneState(r, group[j].second, scene, bases[j]);
-        }
+        // Transform slots and states stay unwritten here, and the world-transform recompute, the slot state pass and the bone display pass write them before submit.
         buffers.Instances.RecordBuffer.Update(BytesOf(instance_records), uint64_t(base_index) * sizeof(InstanceRecord));
         std::ranges::fill(buffers.Instances.GetMutableBounds({base_index, n}), AABB{});
         mb.InstanceCount = new_total;
-        for (const auto &[_, object_entity] : group) newly_inserted.push_back(object_entity);
         relayout(buffer_entity);
         RetallyMesh(r, buffer_entity);
+        slots_changed = true;
     }
-    if (!inserted_slots.empty()) MergeInsertedSlots(buffers, std::move(inserted_slots));
-    slots_changed |= !newly_inserted.empty();
-    if (slots_changed) scene.OverlayJobsDirty = true;
-    return {std::move(newly_inserted), std::move(new_mesh_entities), std::move(new_extras_entities), slots_changed};
+    if (slots_changed) {
+        ListDrawingOrder(r);
+        scene.OverlayJobsDirty = true;
+    }
+    SortUnique(newly_inserted);
+    return {std::move(newly_inserted), std::move(new_mesh_entities), std::move(new_extras_entities), std::move(blocks), slots_changed};
 }
 
 bool SyncViewportRenderResources(state::Registry &r, state::Entity viewport_entity, uvec2 extent) {

@@ -44,7 +44,7 @@ inline uint MeshletVisibilityId(uint visible_index, uint triangle) {
     out.FaceOverlayFlags = face.FaceOverlayFlags;
     out.MaterialIndex = face.MaterialIndex;
     out.WorldScale = face.WorldScale;
-    out.ObjectId = face.ObjectId;
+    out.PickId = work.Draw.FirstInstance + 1u;
     out.ElementId = face.ElementId;
     out.Facing = BackfaceCullFacing(view, VisibilityDoubleSided(view, scene.Materials(view.MaterialSlot)[face.MaterialIndex]), float3(world.S));
     out.Topology = uint(MeshPrimitiveTopology::Triangle);

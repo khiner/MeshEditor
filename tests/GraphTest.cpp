@@ -17,6 +17,7 @@
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "scene/WorldTransform.h"
+#include "selection/SelectionComponents.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewportRenderGpu.h"
 #include <imgui_internal.h>
@@ -266,9 +267,9 @@ void GraphFixture::CheckFreshCooks() {
     auto kept = std::exchange(images.Images, {});
     std::vector<state::Entity> drawn;
     for (const auto [mesh, plan] : R.view<const CookPlan>().each()) {
-        // A mesh that publishes instances draws them as objects of their own, which a cook that publishes nothing leaves out.
-        const auto *instances = R.try_get<const GraphInstances>(mesh);
-        if (plan.ResultNode != NoNode && DrawnStoreId(R, mesh) && (!instances || instances->Entities.empty())) drawn.push_back(mesh);
+        // A mesh that publishes placements draws them as rows of the objects that draw it, which a cook that publishes nothing leaves out.
+        const auto *placements = R.try_get<const GraphPlacements>(mesh);
+        if (plan.ResultNode != NoNode && DrawnStoreId(R, mesh) && (!placements || placements->Transforms.empty())) drawn.push_back(mesh);
     }
     std::ranges::sort(drawn);
     if (!drawn.empty()) {
@@ -560,10 +561,10 @@ void ExpectOneFaceOfArea(GraphFixture &f, state::Entity mesh, double expected) {
 void ExpectSourceInstances(GraphFixture &f, const BuiltGraph &g) {
     const auto &r = f.R;
     const auto plane = ShapePositions(primitive::Plane{});
-    const auto &entities = r.get<const GraphInstances>(g.Mesh).Entities;
+    const auto &placements = r.get<const GraphPlacements>(g.Mesh);
     expect(!f.Fault(g.Nodes[2]));
-    expect(fatal(entities.size() == plane.size()));
-    const auto instanced = r.get<const ObjectGeometry>(entities.front()).Entity;
+    expect(fatal(placements.Transforms.size() == plane.size()));
+    const auto instanced = placements.MeshEntity;
     const auto placed = r.get<const MeshHandle>(instanced).StoreId;
     expect(instanced != g.Mesh && placed != f.Output(g.Mesh) && Near(Describe(f.Store(), placed).Vertices, plane));
     expect(Near(SourcePoints(f, g.Mesh, [](uint32_t, vec3 p) { return p; }), plane) && f.Shaped(g.Mesh).Vertices != plane);
@@ -574,8 +575,8 @@ void UnlinkInstance(GraphFixture &f, state::Entity mesh) {
     f.Do(action::nodes::Unlink{mesh, instancer, 1u});
     expect(f.Fault(instancer) == NodeFault::NoMesh);
     const Mesh points{f.Store(), f.Output(mesh)};
-    const auto *instances = f.R.try_get<const GraphInstances>(mesh);
-    expect(points.VertexCount() == 4u && points.FaceCount() == 0u && (!instances || instances->Entities.empty()));
+    const auto *placements = f.R.try_get<const GraphPlacements>(mesh);
+    expect(points.VertexCount() == 4u && points.FaceCount() == 0u && (!placements || placements->Transforms.empty()));
 }
 // The joined vertices share one block, and the Delete still removes every vertex at or above y = 1.5.
 void ExpectJoinedSelection(GraphFixture &f, const BuiltGraph &g) {
@@ -835,16 +836,15 @@ template<bool Borrowed, bool Realize> GraphCase Instances(GraphFixture &f) {
                             std::ranges::sort(realized);
                             expect(Near(f.Shaped(mesh).Vertices, realized));
                         } else {
-                            const auto &entities = r.get<const GraphInstances>(mesh).Entities;
-                            expect(entities.size() == 4u);
+                            const auto &placements = r.get<const GraphPlacements>(mesh);
+                            const auto &block = r.BlockAt(r.get<const PlacedEntities>(object).First);
+                            expect(placements.Transforms.size() == 4u && block.Size() == 4u && r.all_of<RenderInstance>(r.BlockEntity(block, 0u, 0u)));
                             std::vector<Corner> points;
-                            for (const auto e : entities) {
-                                expect(ParentOrNull(r, e) == object);
-                                const auto &t = r.get<const Transform>(e);
+                            for (const auto &t : placements.Transforms) {
                                 expect(t.S == vec3{.5f, .5f, .5f});
                                 points.push_back({t.P.x, t.P.y, t.P.z});
-                                expect(Near(f.Shaped(r.get<const ObjectGeometry>(e).Entity).Vertices, cube));
                             }
+                            expect(Near(f.Shaped(placements.MeshEntity).Vertices, cube));
                             std::ranges::sort(points);
                             expect(Near(points, plane));
                         }
@@ -853,33 +853,35 @@ template<bool Borrowed, bool Realize> GraphCase Instances(GraphFixture &f) {
     return graph;
 }
 
-// An instance of the prototype subgraph publishes at each of the plane's points, with a copy of each object the subgraph holds, and follows an edit of one.
-GraphCase InstancesOfPrototype(GraphFixture &f) {
+// The subgraph of a cube with a child cube and a light places at each of the plane's points, and follows an edit of one.
+// A recook to fewer points drops the selected placement past the count, and selecting all selects no placement.
+GraphCase InstancesOfSubgraph(GraphFixture &f) {
     auto &r = f.R;
     const std::array cubes{f.Object(f.AddGenerated(primitive::Cube{})), f.Object(f.AddGenerated(primitive::Cube{}))};
+    f.Do(action::object::SetParent{cubes[1], cubes[0]});
     f.Do(action::nodes::Collapse{FrameScene(r), {cubes.begin(), cubes.end()}});
-    const auto prototype = FindActiveNode(r);
-    const auto mesh = f.AddGenerated(primitive::Plane{});
+    const auto subgraph = FindActiveNode(r);
+    const auto mesh = f.AddGenerated(primitive::Plane{.Subdivisions = {2u, 1u}});
     const auto object = FindActiveEntity(r);
     const auto to_points = f.Append(mesh, KindOf<MeshToPoints>);
     const auto instancer = f.Append(mesh, KindOf<InstanceOnPoints>);
     f.Route(mesh, {f.Node(mesh, 0u), to_points, instancer});
-    f.Do(UpdateOf<&InstanceOnPoints::Prototype>(instancer, prototype));
+    f.Do(UpdateOf<&InstanceOnPoints::Subgraph>(instancer, subgraph));
     f.Do(UpdateOf<&Transform::P>(cubes[1], vec3{0.f, 2.f, 0.f}));
+    f.Do(action::selection::Pick{false, PlacementHit{{object}, 5u}});
+    f.Do(action::selection::Pick{true, PlacementHit{{object}, 1u}});
+    f.Do(UpdateOf<&primitive::Plane::Subdivisions>(f.Node(mesh, 0u), uvec2{1u, 1u}));
+    expect(r.get<const PlacementSelection>(object).Placements == std::set{1u} && !r.all_of<Selected>(object));
+    f.Do(action::selection::SelectAll{});
+    expect(!r.all_of<PlacementSelection>(object) && r.all_of<Selected>(object));
+    const auto light = f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>()});
+    f.Do(action::nodes::MoveItems{FrameScene(r), subgraph, {light}});
     return {mesh, [=](GraphFixture &f) {
                 const auto &r = f.R;
-                const auto &entities = r.get<const GraphInstances>(mesh).Entities;
-                expect(entities.size() == 4u);
+                const auto &placements = r.get<const GraphPlacements>(mesh);
+                expect(fatal(placements.Transforms.size() == 4u && placements.Subgraph == subgraph && r.all_of<PlacedEntities>(object)));
                 std::vector<Corner> points;
-                for (const auto e : entities) {
-                    expect(ParentOrNull(r, e) == object && r.get<const Instance>(e).SubgraphEntity == prototype);
-                    const auto &t = r.get<const Transform>(e);
-                    points.push_back({t.P.x, t.P.y, t.P.z});
-                    for (const auto cube : cubes) {
-                        const auto copy = CopyFor(r.get<const Instance>(e).Copies, cube);
-                        expect(copy != cube && ParentOrNull(r, copy) == e && r.get<const Transform>(copy) == r.get<const Transform>(cube) && r.get<const ObjectGeometry>(copy).Entity == r.get<const ObjectGeometry>(cube).Entity);
-                    }
-                }
+                for (const auto &t : placements.Transforms) points.push_back({t.P.x, t.P.y, t.P.z});
                 std::ranges::sort(points);
                 expect(Near(points, ShapePositions(primitive::Plane{})));
             }};
@@ -1214,13 +1216,6 @@ state::Entity ImportedRig(GraphFixture &f) {
     return root;
 }
 
-// The writes of a copy's animated fields outside publication, counted while `CountingCopyWrites` is set.
-uint32_t CopyFieldWrites{};
-bool CountingCopyWrites{};
-void CountCopyWrite(state::Registry &r, state::Entity e) {
-    if (CountingCopyWrites && !r.Resources.get<const InstanceChanges>().Publishing && r.all_of<CopyOf>(e)) ++CopyFieldWrites;
-}
-
 // An instance of a subgraph that holds an instance keeps its geometry and animated appearance when the placed subgraphs go, and through each way to objects of their own: make unique, expand, and expand of all levels.
 void SubgraphInstances(GraphFixture &f, Fixture &other) {
     for (const auto [name, build] : std::array<std::pair<const char *, state::Entity (*)(GraphFixture &)>, 3>{{{"Assembly", AnimatedAssembly}, {"Mechanism", Mechanism}, {"Rig", ImportedRig}}}) {
@@ -1233,39 +1228,30 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
             const auto inner_subgraph = r.get<const Instance>(inner).SubgraphEntity, outer_subgraph = r.get<const Instance>(first).SubgraphEntity;
             const std::array roots{first, f.Add(action::object::Instantiate{outer_subgraph}), f.Add(action::object::Instantiate{outer_subgraph})};
             for (size_t i = 0; i < roots.size(); ++i) f.Do(UpdateOf<&Transform::P>(roots[i], vec3{2.f * float(i + 1u), 0, 0}));
-            std::array<std::vector<SourceCopy>, 3> shown;
-            std::vector<std::pair<state::Entity, Shape>> drawn;
+            std::array<std::vector<std::pair<state::Entity, state::Entity>>, 3> shown;
+            // A source that draws, which the placed subgraphs hold.
             auto original = state::Null;
             for (size_t i = 0; i < roots.size(); ++i) {
-                shown[i] = r.get<const Instance>(roots[i]).Copies;
-                for (const auto &pair : shown[i]) {
-                    if (const auto *object = r.try_get<const ObjectGeometry>(pair.CopyEntity); object && DrawnStoreId(r, object->Entity)) {
-                        expect(f.Shaped(object->Entity) == f.Shaped(r.get<const ObjectGeometry>(pair.SourceEntity).Entity));
-                        drawn.emplace_back(pair.CopyEntity, f.Shaped(object->Entity));
-                        original = SourceOfCopy(r, pair.CopyEntity);
-                    }
+                shown[i] = PlacedPairs(r, roots[i]);
+                for (const auto &[source, e] : shown[i]) {
+                    if (const auto *object = r.try_get<const ObjectGeometry>(e); object && DrawnStoreId(r, object->Entity)) original = PlacedSource(r, e);
                 }
             }
             // Deleting the placed subgraphs leaves their items in the document for the instances, which stay as they are.
             f.Do(action::nodes::DeleteItems{{inner_subgraph, outer_subgraph}});
             expect(r.valid(original) && !RootMembership(r, original));
-            for (size_t i = 0; i < roots.size(); ++i) expect(r.get<const Instance>(roots[i]).Copies == shown[i]);
+            for (size_t i = 0; i < roots.size(); ++i) expect(PlacedPairs(r, roots[i]) == shown[i]);
+            // The images have an Empty of its own as the active object, since the objects placed through an active Instance draw active.
+            f.AddEmpty("Active");
             f.Do(action::selection::DeselectAll{});
-            // Each copy shows its source's animated fields and pose at each frame, a copy made at the current frame included.
-            // Animation writes the sources' fields, and publication writes the copies'.
+            // Each placed entity shows its source's pose at each frame, one placed at the current frame included.
             const auto expect_shown = [&] {
-                for (const auto [copy, of] : r.view<const CopyOf>().each()) {
-                    if (const auto *light = r.try_get<const SceneLight>(of.SourceEntity)) expect(r.get<const SceneLight>(copy) == *light);
-                    if (const auto *delta = r.try_get<const BoneDelta>(of.SourceEntity)) expect(r.get<const BoneDelta>(copy).Value == delta->Value);
-                    const auto *posed = r.try_get<const PosedLocal>(SourceOfCopy(r, copy));
-                    expect(r.all_of<PosedLocal>(copy) == bool(posed));
-                    if (posed && r.all_of<PosedLocal>(copy)) expect(r.get<const PosedLocal>(copy).Value == posed->Value);
+                for (const auto e : AllPlaced(r)) {
+                    const auto *posed = r.try_get<const PosedLocal>(PlacedSource(r, e));
+                    expect(r.all_of<PosedLocal>(e) == bool(posed));
+                    if (posed && r.all_of<PosedLocal>(e)) expect(r.get<const PosedLocal>(e).Value == posed->Value);
                 }
             };
-            r.on_update<SceneLight, &CountCopyWrite>();
-            r.on_update<BoneDelta, &CountCopyWrite>();
-            CopyFieldWrites = 0;
-            CountingCopyWrites = true;
             // The second image shows Object mode, which a restore keeps where the objects have sound vertices.
             const auto mode = r.get<const Interaction>(state::Document).Mode;
             std::array<std::vector<std::byte>, 2> images;
@@ -1275,15 +1261,13 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
                 if (frame == 1 && mode != InteractionMode::Object) f.Do(action::view::SetInteractionMode{InteractionMode::Object});
                 if (Render) images[frame] = f.Image();
             }
-            expect(CopyFieldWrites == 0u);
-            CountingCopyWrites = false;
-            // A pose edit through a copy of an animated object lands on its source, and each copy shows the source's pose after an edit of an animated component and of an unanimated one.
-            const auto copies = SortedEntities(r.view<const CopyOf>());
-            if (const auto posed = std::ranges::find_if(copies, [&](state::Entity copy) { return r.all_of<AnimationClips, Transform>(SourceOfCopy(r, copy)); }); posed != copies.end()) {
-                f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::P>(*posed, vec3{0, 1, 0}));
-                expect(r.all_of<UnkeyedPose>(SourceOfCopy(r, *posed)));
+            // A pose edit of a placed animated object's source, which an action names in its place, and each placed entity shows the source's pose after an edit of an animated component and of an unanimated one.
+            const auto placed = AllPlaced(r);
+            if (const auto posed = std::ranges::find_if(placed, [&](state::Entity e) { return r.all_of<AnimationClips, Transform>(PlacedSource(r, e)); }); posed != placed.end()) {
+                f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::P>(PlacedSource(r, *posed), vec3{0, 1, 0}));
+                expect(r.all_of<UnkeyedPose>(PlacedSource(r, *posed)));
                 expect_shown();
-                f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::S>(*posed, vec3{1.5f}));
+                f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::S>(PlacedSource(r, *posed), vec3{1.5f}));
                 expect_shown();
                 f.Undo();
                 f.Undo();
@@ -1291,45 +1275,50 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
             }
             const auto subgraphs = r.view<const graph::SubgraphItems>().size();
             const auto active = FindActiveEntity(r);
-            // Make unique acts on one level: the copy of the instance inside stays an instance, whose copies keep sharing the geometry.
-            const auto nested = CopyFor(shown[0], inner);
+            // The object below the root that has an Instance, or null.
+            const auto instance_below = [&](state::Entity root) {
+                const auto closure = ObjectClosure(r, root);
+                const auto found = std::ranges::find_if(closure, [&](state::Entity e) { return e != root && r.all_of<Instance>(e); });
+                return found == closure.end() ? state::Null : *found;
+            };
+            // Make unique acts on one level: the object made for the instance inside stays an instance, which keeps sharing the geometry.
             f.Do(action::nodes::MakeUnique{roots[0]});
+            const auto nested = instance_below(roots[0]);
+            expect(fatal(nested != state::Null));
             expect(!r.all_of<Instance>(roots[0]) && r.valid(original) && r.get<const Instance>(nested).SubgraphEntity == inner_subgraph);
-            for (const auto &pair : r.get<const Instance>(nested).Copies) {
-                expect(r.get<const CopyOf>(pair.CopyEntity).ObjectEntity == nested && CopyFor(shown[0], CopyFor(r.get<const Instance>(inner).Copies, pair.SourceEntity)) == pair.CopyEntity);
-                if (const auto *object = r.try_get<const ObjectGeometry>(pair.SourceEntity); object && r.all_of<graph::GeometryGraph>(object->Entity)) expect(r.get<const ObjectGeometry>(pair.CopyEntity).Entity == object->Entity);
+            for (const auto &[source, e] : PlacedPairs(r, nested)) {
+                if (const auto *object = r.try_get<const ObjectGeometry>(source); object && r.all_of<graph::GeometryGraph>(object->Entity)) expect(r.get<const ObjectGeometry>(e).Entity == object->Entity);
             }
             f.Do(action::nodes::MakeUnique{nested});
             // Expand also acts on one level and leaves plain objects, and with all levels it expands the instance inside too.
             f.Do(action::nodes::Expand{roots[1]});
-            expect(r.all_of<Instance>(CopyFor(shown[1], inner)));
-            f.Do(action::nodes::Expand{CopyFor(shown[1], inner)});
+            expect(fatal(instance_below(roots[1]) != state::Null));
+            f.Do(action::nodes::Expand{instance_below(roots[1])});
             f.Do(action::nodes::Expand{roots[2], true});
             // Expand selects what replaced the instance, and the images show the object that was active before.
             f.Do(action::selection::Select{active});
             f.Do(action::selection::DeselectAll{});
             for (int frame = 1; frame >= 0; --frame) {
                 f.Do(action::timeline::SetFrame{1 + frame * 30});
-                if (frame == 0 && mode != InteractionMode::Object) f.Do(action::view::SetInteractionMode{mode});
+                // The objects that make unique and expand made have new sound vertices, which show in Excite mode.
+                if (const auto shown = frame == 1 ? InteractionMode::Object : mode; r.get<const Interaction>(state::Document).Mode != shown) f.Do(action::view::SetInteractionMode{shown});
                 if (Render) expect(f.Image() == images[frame]);
             }
-            // Each copy is an object of its own with the geometry it drew, and a geometry with a graph is its alone.
+            // The images show each root's objects of its own where its placed entities drew, none has an Instance or a block, and a geometry with a graph is its object's alone.
             // The document drops the subgraphs it kept for the instances, and only the two that make unique made remain.
             std::vector<state::Entity> geometries;
-            for (const auto &[copy, shape] : drawn) {
-                const auto geometry = r.get<const ObjectGeometry>(copy).Entity;
-                expect(f.Shaped(geometry) == shape);
-                if (r.all_of<graph::GeometryGraph>(geometry)) geometries.push_back(geometry);
+            for (const auto root : roots) {
+                for (const auto e : ObjectClosure(r, root)) {
+                    expect(!r.any_of<Instance, PlacedEntities>(e));
+                    if (const auto *object = r.try_get<const ObjectGeometry>(e); object && DrawnStoreId(r, object->Entity) && r.all_of<graph::GeometryGraph>(object->Entity)) geometries.push_back(object->Entity);
+                }
             }
             std::ranges::sort(geometries);
             expect(std::ranges::adjacent_find(geometries) == geometries.end());
-            for (const auto &copies : shown) {
-                for (const auto &pair : copies) expect(r.valid(pair.CopyEntity) && !r.any_of<CopyOf, Instance>(pair.CopyEntity));
-            }
             expect(!r.valid(original) && !r.valid(inner) && r.view<const graph::SubgraphItems>().size() == subgraphs);
         });
     }
-    // Each instance of a subgraph of two objects shows both, follows an edit of either, and keeps its own value of a port through an edit of the subgraph.
+    // Each instance of a subgraph of two cubes and a camera places an entity of each in its block, follows an edit of any, and keeps its own value of a port through an edit of the subgraph.
     Scenario(f, other, "InstancePorts", [](GraphFixture &f) {
         auto &r = f.R;
         const auto a = f.AddCube(), b = f.AddCube();
@@ -1338,49 +1327,42 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
         const auto objects = r.view<const ObjectKind>().size();
         f.Do(action::nodes::Collapse{FrameScene(r), {a, b, camera}});
         const auto subgraph = FindActiveNode(r);
-        // Collapsing copies nothing.
-        expect(r.view<const ObjectKind>().size() == objects && r.view<const CopyOf>().empty());
+        // Collapsing places nothing.
+        expect(r.view<const ObjectKind>().size() == objects && r.Blocks.empty());
         const std::array instances{f.Add(action::object::Instantiate{subgraph}), f.Add(action::object::Instantiate{subgraph})};
         for (size_t i = 0; i < 2u; ++i) f.Do(UpdateOf<&Transform::P>(instances[i], vec3{0, 5.f * float(i + 1u), 0}));
-        const auto copy = [&](size_t i, state::Entity item) { return CopyFor(r.get<const Instance>(instances[i]).Copies, item); };
+        const auto placed = [&](size_t i, state::Entity item) { return PlacedFor(r, instances[i], item); };
         const auto held = [&](state::Entity e) { return r.get<const Transform>(e).P; };
+        for (size_t i = 0; i < 2u; ++i) expect(fatal(placed(i, a) != a && placed(i, b) != b && placed(i, camera) != camera));
+        // An edit of an item reaches every instance.
+        f.Do(UpdateOf<&Transform::P>(a, vec3{2, 0, 0}));
+        f.Do(action::object::SetProjection{true, camera});
+        expect(r.all_of<Orthographic>(placed(0u, camera)) && r.all_of<Orthographic>(placed(1u, camera)));
+        // A hit on a placed entity in the viewport is a hit on the object whose Instance places it.
         for (size_t i = 0; i < 2u; ++i) {
-            for (const auto item : {a, b}) {
-                expect(fatal(copy(i, item) != item));
-                expect(ParentOrNull(r, copy(i, item)) == instances[i] && r.get<const ObjectGeometry>(copy(i, item)).Entity == r.get<const ObjectGeometry>(item).Entity && held(copy(i, item)) == held(item));
-            }
+            const auto hits = ResolveHits(r, std::array{placed(i, a), placed(i, camera)}, false);
+            expect(hits.size() == 1u && HitEntity(hits.front()) == instances[i]);
         }
-        // An edit of an item reaches every instance, through the item or through a copy of it.
-        f.Do(UpdateOf<&Transform::P>(a, vec3{1, 0, 0}));
-        expect(held(copy(0u, a)) == vec3{1, 0, 0} && held(copy(1u, a)) == vec3{1, 0, 0});
-        f.Do(UpdateOf<&Transform::P>(copy(0u, a), vec3{2, 0, 0}));
-        expect(held(a) == vec3{2, 0, 0} && held(copy(1u, a)) == vec3{2, 0, 0});
-        f.Do(action::object::SetProjection{true, copy(0u, camera)});
-        expect(r.all_of<Orthographic>(camera) && r.all_of<Orthographic>(copy(0u, camera)) && r.all_of<Orthographic>(copy(1u, camera)));
-        // A hit on a copy in the viewport is a hit on the object whose Instance shows it.
-        for (size_t i = 0; i < 2u; ++i) expect(HitEntity(ResolveHits(r, std::array{copy(i, a)}, false).front()) == instances[i]);
-        // A port's value on one instance is that instance's alone, set at the port or through its copy's field, and an edit of the subgraph leaves it.
+        // A port's value on one instance is that instance's alone, and an edit of the subgraph leaves it.
         f.Do(action::nodes::ExposePort{subgraph, graph::PromotedField{b, state::Key<Transform>(), uint16_t(offsetof(Transform, P))}, std::make_unique<std::string>("Position")});
         const auto port = r.get<const graph::SubgraphInterface>(subgraph).Ports.front().Id;
         std::array<uint32_t, 4> words{};
         const vec3 own{7, 0, 0};
         std::memcpy(words.data(), &own, sizeof(own));
-        // The pose of a copy of an animated object holds its instance's port values in the components no channel animates.
+        // The pose of a placed animated object holds its instance's port values in the components no channel animates.
         f.Do(action::animation::AddAnimation{"Rotation"});
         f.Do(action::animation::InsertKey{{b, animation::Target<&Transform::R>()}});
         f.Do(action::nodes::SetPortValue{instances[0], port, words});
-        expect(r.get<const PosedLocal>(copy(0u, b)).Value.P == own && r.get<const PosedLocal>(copy(1u, b)).Value.P == vec3{3, 0, 0});
+        expect(r.get<const PosedLocal>(placed(0u, b)).Value.P == own && r.get<const PosedLocal>(placed(1u, b)).Value.P == vec3{3, 0, 0});
         f.Undo();
-        expect(r.get<const PosedLocal>(copy(0u, b)).Value.P == vec3{3, 0, 0});
+        expect(r.get<const PosedLocal>(placed(0u, b)).Value.P == vec3{3, 0, 0});
         f.Undo();
         f.Undo();
         f.Do(action::nodes::SetPortValue{instances[0], port, words});
-        expect(held(copy(0u, b)) == own && held(copy(1u, b)) == vec3{3, 0, 0} && held(b) == vec3{3, 0, 0});
-        // The Properties panel draws a copy with a field of the instance's own, and one without.
-        for (const auto item : {a, b}) {
-            f.Do(action::selection::Select{copy(0u, item)});
-            DrawPanels(f, *f.Panels);
-        }
+        expect(held(placed(0u, b)) == own && held(placed(1u, b)) == vec3{3, 0, 0} && held(b) == vec3{3, 0, 0});
+        // The Properties panel draws the instance with the field of its port.
+        f.Do(action::selection::Select{instances[0]});
+        DrawPanels(f, *f.Panels);
         // A duplicate of an object alone has nothing below it, and takes the object's place: below its parent, at its local transform and in the subgraph that holds it.
         // Duplicated with a selected object below it, it holds that object's duplicate, which has an Instance of the same subgraph with the same port values.
         const auto above = f.AddEmpty("Above");
@@ -1397,32 +1379,30 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
             f.Do(action::object::Delete{});
             f.Do(action::selection::Select{b});
             const auto twin = duplicated();
-            expect(SubgraphHolding(r, twin) == subgraph && copy(0u, twin) != twin && copy(1u, twin) != twin);
+            expect(SubgraphHolding(r, twin) == subgraph && placed(0u, twin) != twin && placed(1u, twin) != twin);
             f.Do(action::object::Delete{});
             f.Do(action::selection::Select{instances[0]});
             f.Do(action::selection::ExtendActive{above});
             const auto duplicate = duplicated();
             const auto below = *Children{&r, duplicate}.begin();
             expect(fatal(r.all_of<Instance>(below)));
-            expect(r.get<const Instance>(below).SubgraphEntity == subgraph && held(CopyFor(r.get<const Instance>(below).Copies, b)) == own);
+            expect(r.get<const Instance>(below).SubgraphEntity == subgraph && held(PlacedFor(r, below, b)) == own);
             f.Do(action::selection::Select{below});
             f.Do(action::object::Delete{});
         }
         f.Do(UpdateOf<&Transform::P>(b, vec3{4, 0, 0}));
-        expect(held(copy(0u, b)) == own && held(copy(1u, b)) == vec3{4, 0, 0});
-        f.Do(UpdateOf<&Transform::P>(copy(1u, b), vec3{9, 0, 0}));
-        expect(held(copy(1u, b)) == vec3{9, 0, 0} && held(copy(0u, b)) == own && held(b) == vec3{4, 0, 0});
+        expect(held(placed(0u, b)) == own);
         f.Do(action::nodes::ClearPortValue{instances[0], port});
-        expect(held(copy(0u, b)) == vec3{4, 0, 0} && held(copy(1u, b)) == vec3{9, 0, 0});
-        // A copy hangs below the copy of its item's parent, and below the object of the Instance where the parent is no item of the subgraph.
+        expect(held(placed(0u, b)) == held(b));
+        // A placed entity composes under the entity of its item's parent, and under the object of the Instance where the parent is no item of the subgraph.
         const auto outside = f.AddEmpty("Outside");
         f.Do(action::object::SetParent{a, outside});
         f.Do(action::object::SetParent{b, a});
-        for (size_t i = 0; i < 2u; ++i) expect(ParentOrNull(r, copy(i, a)) == instances[i] && ParentOrNull(r, copy(i, b)) == copy(i, a));
+        for (size_t i = 0; i < 2u; ++i) expect(ParentOrNull(r, placed(i, a)) == instances[i] && ParentOrNull(r, placed(i, b)) == placed(i, a));
         // The deleted subgraph stays in the document for its instances, and goes with the last of them.
-        const auto copies = r.get<const Instance>(instances[1]).Copies;
+        const auto pairs = PlacedPairs(r, instances[1]);
         f.Do(action::nodes::DeleteItems{{subgraph}});
-        expect(r.valid(a) && !RootMembership(r, a) && graph::GraphRoot(r, subgraph) == state::Document && r.get<const Instance>(instances[1]).Copies == copies && held(copy(1u, b)) == vec3{9, 0, 0});
+        expect(r.valid(a) && !RootMembership(r, a) && graph::GraphRoot(r, subgraph) == state::Document && PlacedPairs(r, instances[1]) == pairs);
         for (const auto instance : instances) {
             f.Do(action::selection::Select{instance});
             f.Do(action::object::Delete{});
@@ -1431,116 +1411,143 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
     });
 }
 
-// The publication writes of each copy's Transform, counted while `CountingPublication` is set.
-std::map<state::Entity, uint32_t> PublicationWrites;
-bool CountingPublication{};
-void CountPublication(state::Registry &r, state::Entity e) {
-    if (CountingPublication && r.Resources.get<const InstanceChanges>().Publishing && r.all_of<CopyOf>(e)) ++PublicationWrites[e];
+// An Instance of a subgraph holding a point instancer, a point instancer placing that subgraph, and an Instance of a subgraph holding an Instance of an outside subgraph each draw what the fixture's expansion gives at every step.
+// The steps lower, raise and keep the point count while the points move, hide and show a point instancer placing rows, one placing entities and a member, add and remove items of the outside subgraph, and place a cube beside a light below one parent.
+// They hide and show that parent, raise a point instancer's point count while it is hidden, hide and show an Instance of a rig, and hide and show a plain Instance that a point instancer's subgraph holds.
+// They bind a material on the Instance for its member below the point instancer, and delete the Instance through a pick of a member's placed entity.
+void InstancedPlacements(GraphFixture &f) {
+    auto &r = f.R;
+    const auto cube = f.AddCube();
+    f.Do(action::nodes::Collapse{FrameScene(r), {cube}});
+    const auto cube_subgraph = FindActiveNode(r);
+    // A generated plane whose graph places the subgraph at its points.
+    const auto place = [&](state::Entity subgraph, primitive::Plane shape) {
+        const auto mesh = f.AddGenerated(shape);
+        const auto points = f.Append(mesh, KindOf<MeshToPoints>), instancer = f.Append(mesh, KindOf<InstanceOnPoints>);
+        f.Route(mesh, {f.Node(mesh, 0u), points, instancer});
+        f.Do(UpdateOf<&InstanceOnPoints::Subgraph>(instancer, subgraph));
+        return mesh;
+    };
+    const auto plane = place(cube_subgraph, {.Subdivisions = {2u, 1u}});
+    const auto instancer = f.Object(plane);
+    f.Do(action::nodes::Collapse{FrameScene(r), {instancer}});
+    const auto holding = FindActiveNode(r);
+    const auto instance = f.Add(action::object::Instantiate{holding});
+    const auto outer_plane = place(holding, {});
+    const auto outer = f.Object(outer_plane);
+    const auto recount = [&] {
+        for (const auto subdivisions : {uvec2{1u, 1u}, uvec2{3u, 2u}}) f.Do(UpdateOf<&primitive::Plane::Subdivisions>(f.Node(plane, 0u), subdivisions));
+        f.Do(UpdateOf<&primitive::Plane::HalfExtents>(f.Node(plane, 0u), vec2{2.f, .5f}));
+    };
+    const auto toggle = [&](state::Entity e) {
+        for (const bool visible : {false, true}) f.Do(action::object::SetVisible{visible, e});
+    };
+    recount();
+    toggle(outer);
+    toggle(cube);
+    // A light in the subgraph makes each point instancer place entities.
+    const auto light = f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>()});
+    f.Do(action::nodes::MoveItems{FrameScene(r), cube_subgraph, {light}});
+    recount();
+    toggle(outer);
+    toggle(instancer);
+    // Placements added while their point instancer is hidden draw hidden, and draw again with the others once it shows.
+    for (const auto [object, mesh] : {std::pair{outer, outer_plane}, {instancer, plane}}) {
+        f.Do(action::object::SetVisible{false, object});
+        f.Do(UpdateOf<&primitive::Plane::Subdivisions>(f.Node(mesh, 0u), uvec2{4u, 2u}));
+        f.Do(action::object::SetVisible{true, object});
+    }
+    // A cube beside a light below one parent.
+    const std::array tree{f.AddCube(), f.AddCube(), f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>()})};
+    for (const auto child : {tree[1], tree[2]}) f.Do(action::object::SetParent{child, tree[0]});
+    f.Do(action::nodes::Collapse{FrameScene(r), {tree.begin(), tree.end()}});
+    f.Add(action::object::Instantiate{FindActiveNode(r)});
+    // Hiding the parent leaves its placed light and cube drawn, as the parent's scene draws its children.
+    toggle(tree[0]);
+    // An Instance of a subgraph holding an Instance of an outside subgraph places the items the outside subgraph gains and loses.
+    f.Do(action::nodes::Collapse{FrameScene(r), {f.AddCube()}});
+    const auto outside = FindActiveNode(r);
+    f.Do(action::nodes::Collapse{FrameScene(r), {f.Add(action::object::Instantiate{outside})}});
+    f.Add(action::object::Instantiate{FindActiveNode(r)});
+    const auto gained = f.AddCube();
+    f.Do(action::nodes::MoveItems{FrameScene(r), outside, {gained}});
+    f.Do(action::nodes::DeleteItems{{gained}});
+    // A material bound on the Instance for the cube, which the Instance's block draws through the placements.
+    f.Do(action::object::AddMaterial{});
+    auto material = state::Null;
+    for (const auto [e, added] : r.view<const Material>().each()) {
+        if (material == state::Null || added.Index > r.get<const Material>(material).Index) material = e;
+    }
+    f.Do(action::scene::BindVariantMaterial{.Owner = instance, .Object = cube, .Slot = 0u, .Purpose = BindingPurpose::All, .Material = material});
+    // A pick of a placed light below the Instance selects the Instance, which the delete then deletes.
+    const auto placed = AllPlaced(r);
+    const auto placed_light = std::ranges::find_if(placed, [&](state::Entity e) { return PlacedSource(r, e) == light && SelectionOwner(r, e).first == instance; });
+    f.Do(action::selection::Pick{false, ResolveHits(r, std::array{*placed_light}, false).front()});
+    f.Do(action::object::Delete{});
+    expect(!r.valid(instance));
+    // Hiding an Instance of a rig hides its placed bones and joints.
+    toggle(f.Instantiate(ImportedRig(f)));
+    // Hiding a plain Instance that a point instancer's subgraph holds hides what it places at each placement, and leaves its sibling drawn.
+    const auto nested = f.Add(action::object::Instantiate{outside});
+    f.Do(action::nodes::Collapse{FrameScene(r), {nested, f.AddCube()}});
+    place(FindActiveNode(r), {.Subdivisions = {2u, 1u}});
+    toggle(nested);
 }
 
-// An action publishes each copy it writes once, and each copy it makes.
-// An edit of values publishes the copies of the edited sources alone.
-// A copy of an object whose graph generates objects shows a copy of each, at the world transform the object's own would have below the copy.
-void InstancePublication(GraphFixture &f) {
+// A point instancer's plane with a linked duplicate, an Instance of the plane's subgraph, and an Instance of a subgraph holding that Instance each draw what the fixture's expansion gives at every step.
+void NestedPlacements(GraphFixture &f) {
     auto &r = f.R;
-    r.on_construct<Transform, &CountPublication>();
-    r.on_update<Transform, &CountPublication>();
-    CountingPublication = true;
-    const auto near = [](const mat4 &a, const mat4 &b) {
-        for (uint32_t c = 0; c < 4u; ++c)
-            for (uint32_t i = 0; i < 4u; ++i)
-                if (std::abs(a[c][i] - b[c][i]) > 1e-4f * std::max(1.f, std::abs(b[c][i]))) return false;
-        return true;
-    };
-    // With `changed`, a copy that was there before the action is written exactly when it copies one of those sources.
-    const auto check = [&](auto action, std::optional<std::vector<state::Entity>> changed = {}) {
-        const auto before = SortedEntities(r.view<const CopyOf>());
-        PublicationWrites.clear();
-        f.Do(std::move(action));
-        for (const auto &[copy, count] : PublicationWrites) expect(count == 1u);
-        for (const auto copy : r.view<const CopyOf>()) {
-            const bool made = !std::ranges::binary_search(before, copy), written = PublicationWrites.contains(copy);
-            if (made) expect(written || !r.all_of<Transform>(copy));
-            else if (changed) expect(written == std::ranges::contains(*changed, SourceOfCopy(r, copy)));
-        }
-        for (const auto [copy, of] : r.view<const CopyOf>().each()) {
-            const auto sources = GeneratedBelow(r, of.SourceEntity);
-            expect(GeneratedBelow(r, copy).size() == sources.size());
-            const auto &copies = r.get<const Instance>(of.ObjectEntity).Copies;
-            const auto relative = ToMatrix(*WorldTransformOf(r, copy)) * Inverse(ToMatrix(*WorldTransformOf(r, of.SourceEntity)));
-            for (const auto generated : sources) {
-                const auto shown = CopyFor(copies, generated);
-                expect(ParentOrNull(r, shown) == copy && near(ToMatrix(*WorldTransformOf(r, shown)), relative * ToMatrix(*WorldTransformOf(r, generated))));
-            }
-        }
-    };
-    // A stage with instances, an instance in another's prototype, and a point instancer.
-    check(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/instancing.usda"}, std::vector<state::Entity>{});
-    // A plane places a prototype of two cubes at its points.
-    const std::array cubes{f.Object(f.AddGenerated(primitive::Cube{})), f.Object(f.AddGenerated(primitive::Cube{}))};
+    // A stage with instances, an instance in another's prototype, and a point instancer, as USD names them.
+    f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/instancing.usda"});
+    // A plane places a subgraph of two cubes at its points.
+    // The first cube's vertices sit off its origin, and its collider is a box fitted to them.
+    const auto offset_mesh = f.AddGenerated(primitive::Cube{});
+    f.Route(offset_mesh, {f.Node(offset_mesh, 0u), f.Append(offset_mesh, KindOf<TransformElements>, {Set<&TransformElements::Delta, &Transform::P>(vec3{1, 0, 0})})});
+    const std::array cubes{f.Object(offset_mesh), f.Object(f.AddGenerated(primitive::Cube{}))};
+    f.Do(action::physics::SetMotionType{action::physics::SetMotionType::Type::Static, cubes[0]});
+    f.Do(action::physics::SetColliderShape{physics::Box{}, true, cubes[0]});
+    expect(r.get<const ColliderShape>(cubes[0]).LocalOffset == vec3{1, 0, 0});
     f.Do(action::nodes::Collapse{FrameScene(r), {cubes.begin(), cubes.end()}});
-    const auto prototype = FindActiveNode(r);
+    const auto subgraph = FindActiveNode(r);
     const auto mesh = f.AddGenerated(primitive::Plane{});
     const auto plane = f.Object(mesh);
     const auto to_points = f.Append(mesh, KindOf<MeshToPoints>), instancer = f.Append(mesh, KindOf<InstanceOnPoints>);
     f.Route(mesh, {f.Node(mesh, 0u), to_points, instancer});
-    check(UpdateOf<&InstanceOnPoints::Prototype>(instancer, prototype), std::vector<state::Entity>{});
+    f.Do(UpdateOf<&InstanceOnPoints::Subgraph>(instancer, subgraph));
     // A linked duplicate of the plane places a set like the plane's without cooking the plane's graph.
     f.Do(action::selection::Select{plane});
     const auto cooks = Cooks(r);
-    check(action::object::DuplicateLinked{}, std::vector<state::Entity>{});
-    const auto linked = FindActiveEntity(r);
-    const auto placed = GeneratedBelow(r, linked), placing = GeneratedBelow(r, plane);
-    expect(Cooks(r) == cooks && linked != plane && placed.size() == 4u && placed.size() == placing.size());
-    for (const auto e : placed) {
-        expect(r.get<const Instance>(e).SubgraphEntity == prototype);
-        expect(std::ranges::any_of(placing, [&](state::Entity g) { return r.get<const Transform>(g) == r.get<const Transform>(e); }));
-    }
+    const auto linked = f.Add(action::object::DuplicateLinked{});
+    expect(Cooks(r) == cooks && linked != plane);
     // The duplicate drops its set when it draws another geometry, and places one again when it draws the plane's.
-    const auto children = [&](state::Entity e) { return std::ranges::distance(Children{&r, e}); };
     const auto cube = f.AddCube();
-    f.Do(action::nodes::AssignReference{{linked, ReferenceKind::Geometry, 0u}, cube});
-    expect(children(linked) == 0 && GeneratedBelow(r, plane).size() == 4u);
-    f.Do(action::nodes::AssignReference{{linked, ReferenceKind::Geometry, 0u}, plane});
-    expect(children(linked) == 4 && GeneratedBelow(r, linked).size() == 4u);
+    for (const auto drawn : {cube, plane}) f.Do(action::nodes::AssignReference{{linked, ReferenceKind::Geometry, 0u}, drawn});
     // A change of the duplicate's parent keeps its one set.
     f.Do(action::object::SetParent{linked, cube});
     f.Do(action::object::ClearParent{linked});
-    expect(children(linked) == 4 && GeneratedBelow(r, linked).size() == 4u);
     // An instance of the plane's subgraph, and an instance of a subgraph that holds that instance.
     const auto plane_subgraph = f.CollapseHierarchy(plane);
-    check(action::object::Instantiate{plane_subgraph}, std::vector<state::Entity>{});
-    const auto inner = FindActiveEntity(r);
-    check(UpdateOf<&Transform::P>(inner, vec3{0, 4, 0}), std::vector{inner});
-    const auto outer_subgraph = f.CollapseHierarchy(inner);
-    check(action::object::Instantiate{outer_subgraph}, std::vector<state::Entity>{});
-    const auto outer = FindActiveEntity(r);
-    check(UpdateOf<&Transform::P>(outer, vec3{6, 0, 0}), std::vector{outer});
-    // An edit of a source reaches its copies through each level, and a cook that moves the generated objects reaches theirs.
-    check(UpdateOf<&Transform::P>(cubes[1], vec3{0, 2, 0}), std::vector{cubes[1]});
-    check(UpdateOf<&Transform::P>(inner, vec3{0, 5, 0}), std::vector{inner});
-    check(UpdateOf<&InstanceOnPoints::Scale>(instancer, vec3{.5f, .5f, .5f}), r.get<const GraphInstances>(mesh).Entities);
-    // A duplicate of the outer instance, which then shows the plane's subgraph instead.
+    const auto inner = f.Add(action::object::Instantiate{plane_subgraph});
+    f.Do(UpdateOf<&Transform::P>(inner, vec3{0, 4, 0}));
+    const auto outer = f.Add(action::object::Instantiate{f.CollapseHierarchy(inner)});
+    f.Do(UpdateOf<&Transform::P>(outer, vec3{6, 0, 0}));
+    // An edit of a source reaches its placed entities through each level, and a cook that moves the placements reaches theirs.
+    f.Do(UpdateOf<&Transform::P>(cubes[1], vec3{0, 2, 0}));
+    f.Do(UpdateOf<&Transform::P>(inner, vec3{0, 5, 0}));
+    f.Do(UpdateOf<&InstanceOnPoints::Scale>(instancer, vec3{.5f, .5f, .5f}));
+    // A duplicate of the outer instance, which then places the plane's subgraph instead.
     f.Do(action::selection::Select{outer});
-    check(action::object::Duplicate{}, std::vector<state::Entity>{});
-    const auto duplicate = FindActiveEntity(r);
-    check(action::nodes::AssignReference{{duplicate, ReferenceKind::InstanceSubgraph, 0u}, plane_subgraph}, std::vector<state::Entity>{});
-    expect(r.get<const Instance>(duplicate).SubgraphEntity == plane_subgraph);
-    // Making the inner instance unique gives its copy of the plane a graph of its own, which places its own instances of the prototype.
-    const auto own_plane = CopyFor(r.get<const Instance>(inner).Copies, plane);
-    check(action::nodes::MakeUnique{inner});
-    const auto own_mesh = r.get<const ObjectGeometry>(own_plane).Entity;
-    expect(own_mesh != mesh && !r.all_of<CopyOf>(own_plane) && GeneratedBelow(r, own_plane).size() == 4u);
-    for (const auto e : GeneratedBelow(r, own_plane)) expect(!r.all_of<CopyOf>(e) && r.get<const Instance>(e).SubgraphEntity == prototype);
-    // An edit of an object no instance shows publishes nothing.
-    const auto lone = f.AddCube();
-    check(UpdateOf<&Transform::P>(lone, vec3{0, 0, 3}), std::vector{lone});
-    CountingPublication = false;
+    f.Do(action::nodes::AssignReference{{f.Add(action::object::Duplicate{}), ReferenceKind::InstanceSubgraph, 0u}, plane_subgraph});
+    // Making the inner instance unique gives the object made for the plane a graph of its own, which places the subgraph.
+    f.Do(action::nodes::MakeUnique{inner});
+    const auto closure = ObjectClosure(r, inner);
+    const auto own_plane = *std::ranges::find_if(closure, [&](state::Entity e) { return PlacementsOf(r, e) != nullptr; });
+    expect(r.get<const ObjectGeometry>(own_plane).Entity != mesh && PlacementsOf(r, own_plane)->Subgraph == subgraph);
 }
 
-// An instance's copy of an object draws the object's geometry, whose graph reads the objects it refers to.
-// A copy that becomes an object of its own, by making the instance unique or by duplicating the hierarchy, draws its own geometry.
-// That geometry's graph and the subgraphs it uses refer to the copies, and keep the result.
+// An instance's placed entity of an object draws the object's geometry, whose graph reads the objects it refers to.
+// The object of its own that making the instance unique or duplicating the hierarchy makes for the object draws its own geometry.
+// That geometry's graph and the subgraphs it uses refer to the objects made beside it, and keep the result.
 void ContextualSubgraph(GraphFixture &f) {
     auto &r = f.R;
     // The nodes of the mesh's graph and of each subgraph it uses.
@@ -1566,22 +1573,22 @@ void ContextualSubgraph(GraphFixture &f) {
             if (collapsed) f.Do(action::nodes::Collapse{mesh, {boolean, info}});
             for (const auto child : {operand, object}) f.Do(action::object::SetParent{child, root});
             const auto shape = f.Shaped(mesh);
-            // The copies of the graph's object and of the operand, as objects of their own.
+            // The graph's object and the operand as objects of their own, below the instance's or the duplicate's root.
             auto own_object = state::Null, own_operand = state::Null;
+            const auto find_own = [&](state::Entity own_root) {
+                for (const auto child : Children{&r, own_root}) (NodesOf(r, r.get<const ObjectGeometry>(child).Entity).size() > 1u ? own_object : own_operand) = child;
+            };
             if (instanced) {
                 const auto instance = f.Instantiate(root);
                 f.Do(UpdateOf<&Transform::P>(instance, vec3{2.f, 0.f, 0.f}));
-                const auto copies = r.get<const Instance>(instance).Copies;
-                own_object = CopyFor(copies, object);
-                own_operand = CopyFor(copies, operand);
-                expect(r.get<const ObjectGeometry>(own_object).Entity == mesh);
                 f.Do(action::nodes::MakeUnique{instance});
+                find_own(*Children{&r, instance}.begin());
             } else {
                 f.Do(action::selection::Select{object});
                 for (const auto e : {operand, root}) f.Do(action::selection::ExtendActive{e});
                 const auto copy = f.Add(action::object::Duplicate{});
                 f.Do(UpdateOf<&Transform::P>(copy, vec3{2.f, 0.f, 0.f}));
-                for (const auto child : Children{&r, copy}) (NodesOf(r, r.get<const ObjectGeometry>(child).Entity).size() > 1u ? own_object : own_operand) = child;
+                find_own(copy);
             }
             const auto own = r.get<const ObjectGeometry>(own_object).Entity;
             expect(own != mesh && f.Shaped(own) == shape);
@@ -2192,7 +2199,7 @@ constexpr std::array<GraphRow, 16> BuiltGraphs{{
     {"ObjectInfo", ObjectInfo},
     {"InstancesBorrowedPublish", Instances<true, false>},
     {"InstancesGeneratedRealize", Instances<false, true>},
-    {"InstancesOfPrototype", InstancesOfPrototype},
+    {"InstancesOfSubgraph", InstancesOfSubgraph},
     {"NodeEditing", NodeEditing},
     {"UnsubdivideSelection", UnsubdivideSelection},
     {"JoinedMaterials", JoinedMaterials},
@@ -3118,7 +3125,8 @@ void TestGraphs() {
     for (const auto &row : BuiltGraphs) Survives(f, other, row.Name, row.Build);
     TestOperators(f, other);
     SubgraphInstances(f, other);
-    Scenario(f, other, "InstancePublication", InstancePublication);
+    Scenario(f, other, "NestedPlacements", NestedPlacements);
+    Scenario(f, other, "InstancedPlacements", InstancedPlacements);
     Scenario(f, other, "HistoryPanelEdit", HistoryPanelEdit);
     Scenario(f, other, "ViewportSelection", ViewportSelection);
     boost::ut::test("BeginKeepsStates") = [&f] {

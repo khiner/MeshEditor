@@ -17,6 +17,7 @@
 #include "SortUnique.h"
 #include "TransformMath.h"
 #include "animation/AnimationChanges.h"
+#include "animation/Clips.h"
 #include "animation/Evaluate.h"
 #include "animation/Keying.h"
 #include "animation/MorphWeights.h"
@@ -142,6 +143,7 @@ void ApplyPendingRequests(state::Registry &r) {
                 for (const auto e : r.view<BoneSelection>()) baseline.BoneSelections.emplace_back(e, r.get<BoneSelection>(e));
             } else if (!element_mode) {
                 for (const auto e : r.view<Selected>()) baseline.SelectedEntities.emplace_back(e);
+                for (const auto [e, selection] : r.view<const PlacementSelection>().each()) baseline.Placements.emplace(e, selection.Placements);
             }
         }
         if (element_mode) {
@@ -155,23 +157,22 @@ void ApplyPendingRequests(state::Registry &r) {
             const bool bone_mode = interaction.Mode == InteractionMode::Pose || IsBoneEditMode(r);
             const auto hits = ResolveHits(r, RunBoxSelect(r, viewport, box_px), bone_mode, true);
             const auto *baseline = additive ? r.try_get<const AdditiveBoxSelectBaseline>(state::Document) : nullptr;
-            state::DirtySet target;
+            // The position of each targeted entity in the targets.
+            std::unordered_map<state::Entity, uint32_t> target;
             if (bone_mode) {
                 std::vector<std::pair<state::Entity, BoneSelection>> parts;
                 if (baseline) {
                     for (const auto &[e, sel] : baseline->BoneSelections) {
-                        if (!r.valid(e)) continue;
-                        target.emplace(e);
+                        if (!r.valid(e) || !target.emplace(e, uint32_t(parts.size())).second) continue;
                         parts.emplace_back(e, sel);
                     }
                 }
                 for (const auto &hit : hits) {
                     const auto sel = BoneSelection::From(std::get<BoneHit>(hit).Part);
-                    if (target.contains(HitEntity(hit))) {
-                        auto &part = parts[target.Positions[state::Index(HitEntity(hit))]].second;
+                    if (const auto [at, added] = target.emplace(HitEntity(hit), uint32_t(parts.size())); !added) {
+                        auto &part = parts[at->second].second;
                         part = additive ? part | sel : sel;
                     } else {
-                        target.emplace(HitEntity(hit));
                         parts.emplace_back(HitEntity(hit), sel);
                     }
                 }
@@ -186,35 +187,115 @@ void ApplyPendingRequests(state::Registry &r) {
                     else if (*current != sel) r.replace<BoneSelection>(e, sel);
                 }
             } else {
+                // Intentional direct mutation outside Apply: the box resolves on the GPU after its action applied, and the selection takes what it holds.
+                // A placement selection takes the boxed placements and keeps its active placement.
+                std::map<state::Entity, std::set<uint32_t>> placements;
+                std::vector<state::Entity> targets;
+                const auto add = [&](state::Entity e) {
+                    if (target.emplace(e, uint32_t(targets.size())).second) targets.push_back(e);
+                };
                 if (baseline) {
                     for (const auto e : baseline->SelectedEntities) {
-                        if (r.valid(e)) target.emplace(e);
+                        if (r.valid(e)) add(e);
+                    }
+                    for (const auto &[e, selected] : baseline->Placements) {
+                        if (r.valid(e)) placements.emplace(e, selected);
                     }
                 }
-                for (const auto &hit : hits) target.emplace(HitEntity(hit));
+                for (const auto &hit : hits) {
+                    if (const auto *placement = std::get_if<PlacementHit>(&hit)) placements[placement->Entity.Value].insert(placement->Placement);
+                    else add(HitEntity(hit));
+                }
                 std::vector<state::Entity> deselected;
                 for (const auto e : r.view<const Selected>()) {
                     if (!target.contains(e)) deselected.emplace_back(e);
                 }
                 for (const auto e : deselected) r.remove<Selected>(e);
-                for (const auto e : target.Entities) {
+                for (const auto e : targets) {
                     if (!r.all_of<Selected>(e)) r.emplace<Selected>(e);
+                }
+                for (const auto e : r.view<const PlacementSelection>()) placements.try_emplace(e);
+                for (auto &[e, selected] : placements) {
+                    const auto *current = r.try_get<const PlacementSelection>(e);
+                    const auto active = current ? current->Active : InvalidOffset;
+                    if (selected.empty() && active == InvalidOffset) r.remove<PlacementSelection>(e);
+                    else if (!current) r.emplace<PlacementSelection>(e, std::move(selected), active);
+                    else if (current->Placements != selected) r.replace<PlacementSelection>(e, std::move(selected), active);
                 }
             }
         }
     }
 }
 
-// Selects the bones a bone action added, once the instances have published the bones of a copy.
-void SelectAddedBones(state::Registry &r) {
-    const auto *pending = r.try_get<const PendingBoneSelection>(state::Document);
-    if (!pending) return;
-    const auto &object = r.get<const ArmatureObject>(pending->ArmatureObjectEntity);
-    const auto &armature = r.get<const Armature>(object.Entity);
-    const auto bone = [&](BoneId id) { return object.BoneEntities[*armature.FindBoneIndex(id)]; };
-    for (const auto id : pending->Bones) r.emplace<BoneSelection>(bone(id), pending->Parts);
-    r.emplace<BoneActive>(bone(pending->Bones.back()));
-    r.remove<PendingBoneSelection>(state::Document);
+// The entities of the set with an active clip, sorted.
+std::vector<state::Entity> AnimatedEntities(const state::Registry &r, const state::DirtySet &entities) {
+    std::vector<state::Entity> animated;
+    state::ForEachMarked(r.view<const AnimationClips>(), entities, [&](state::Entity e) {
+        if (animation::ActiveClip(r, r.get<const AnimationClips>(e))) animated.push_back(e);
+    });
+    std::ranges::sort(animated);
+    return animated;
+}
+
+// Whether a bone of the armature object has a constraint, which reads world transforms.
+bool HasBoneConstraint(const state::Registry &r, const ArmatureObject &arm_obj) {
+    return std::ranges::any_of(arm_obj.BoneEntities, [&](state::Entity b) {
+        const auto *constraints = r.try_get<const BoneConstraints>(b);
+        return constraints && !constraints->Stack.empty();
+    });
+}
+
+// The armature objects of the bones of the set, sorted.
+// A restore can give a block's base another kind before the block publishes again, so a placed bone can lack its armature here.
+std::vector<state::Entity> ArmaturesOf(const state::Registry &r, const state::DirtySet &bones) {
+    std::vector<state::Entity> armatures;
+    for (const auto b : bones) {
+        if (const auto *armature = r.try_get<const SubElementOf>(b); armature && r.all_of<BoneIndex>(b)) armatures.push_back(armature->Parent);
+    }
+    SortUnique(armatures);
+    return armatures;
+}
+
+// Gives each armature object with bones and no pose state one, and returns the objects it gave one.
+std::vector<state::Entity> CreatePoseStates(state::Registry &r) {
+    std::vector<state::Entity> created;
+    for (const auto [arm_obj_entity, arm_obj] : r.view<const ArmatureObject>().each()) {
+        const auto *armature = r.try_get<const Armature>(arm_obj.Entity);
+        if (!armature || armature->Bones.empty() || r.all_of<ArmaturePoseState>(arm_obj_entity)) continue;
+        r.emplace<ArmaturePoseState>(arm_obj_entity, ArmaturePoseState{.BonePoseWorld = std::vector<mat4>(armature->Bones.size(), I4)});
+        created.emplace_back(arm_obj_entity);
+    }
+    return created;
+}
+
+// Derives the pose of each bone of the armature object from its armature's rest, and outside Edit mode from its delta and constraints.
+// Returns whether a bone's posed world transform changed.
+bool PoseBones(state::Registry &r, state::Entity arm_obj_entity, bool edit_mode) {
+    const auto &arm_obj = r.get<const ArmatureObject>(arm_obj_entity);
+    const auto &armature = r.get<const Armature>(arm_obj.Entity);
+    auto &pose_state = r.edit<ArmaturePoseState>(arm_obj_entity);
+    const mat4 armature_world_inv = HasBoneConstraint(r, arm_obj) ? Inverse(ToMatrix(*WorldTransformOf(r, arm_obj_entity))) : I4;
+    pose_state.BonePoseWorld.resize(armature.Bones.size(), I4);
+    bool changed = false;
+    for (uint32_t i = 0; i < arm_obj.BoneEntities.size(); ++i) {
+        const auto b = arm_obj.BoneEntities[i];
+        const auto &rest = armature.Bones[i].RestLocal;
+        const uint32_t parent = armature.Bones[i].ParentIndex;
+        const mat4 parent_pose_world = parent == InvalidBoneIndex ? I4 : pose_state.BonePoseWorld[parent];
+        const auto local = edit_mode ? rest : [&] {
+            const auto posed = ComposeWithDelta(rest, r.get<const BoneDelta>(b).Value);
+            const auto *constraints = r.try_get<const BoneConstraints>(b);
+            return constraints ? ApplyBoneConstraints(r, *constraints, posed, parent_pose_world, armature_world_inv) : posed;
+        }();
+        const Transform pose{local.P, local.R, rest.S};
+        // The pose compares by its bits, so a value equal to the current one in other bits, such as a zero of the other sign, still writes, and a cold open derives the same bits.
+        if (const auto *current = r.try_get<const PosedLocal>(b); !current) r.emplace<PosedLocal>(b, pose);
+        else if (std::memcmp(&current->Value, &pose, sizeof(Transform)) != 0) r.replace<PosedLocal>(b, pose); // NOLINT(bugprone-suspicious-memory-comparison)
+        const mat4 world = parent_pose_world * ToMatrix(local);
+        changed |= pose_state.BonePoseWorld[i] != world;
+        pose_state.BonePoseWorld[i] = world;
+    }
+    return changed;
 }
 
 // The instances of a scene partitioned by the links of its lights that exclude them.
@@ -317,7 +398,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const auto &selection_changes = r.Resources.get<const SelectionChanges>();
     const auto &viewport_changes = r.Resources.get<const ViewportChanges>();
     const auto &scene_changes = r.Resources.get<const SceneChanges>();
-    const auto &armature_changes = r.Resources.get<const ArmatureChanges>();
+    auto &armature_changes = r.Resources.get<ArmatureChanges>();
     const auto &animation_changes = r.Resources.get<const AnimationChanges>();
     const auto &mesh_changes = r.Resources.get<const MeshChanges>();
     const auto &render_changes = r.Resources.get<const RenderChanges>();
@@ -434,19 +515,48 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     // Otherwise they read meshes this pass cooks, so they apply after it.
     const bool selection_editing = r.all_of<graph::SelectionEditing>(state::Document);
     if (selection_editing) ApplyPendingRequests(r);
+    // The animated fields, which include bone deltas, evaluate before the graphs cook, which read them.
+    // The poses whose inputs the actions and the frame changed derive before the cook for the same reason.
+    // A pass that evaluates no other node poses evaluates those of the animated nodes whose pose inputs changed.
+    if (anim_advanced || rendering) animation::EvaluateFields(r, eval_seconds);
+    if (anim_advanced) r.clear<UnkeyedPose>();
+    if (anim_advanced || rendering || restore_poses) animation::EvaluatePoses(r, eval_seconds);
+    else animation::EvaluatePoses(r, eval_seconds, AnimatedEntities(r, scene_changes.PoseInputs));
+    if (anim_advanced) redraw();
+    // The pose inputs written later in the pass pose their nodes again before render state syncs.
+    r.Resources.get<SceneChanges>().PoseInputs.clear();
+    // The bones of a new pose state or of an armature whose deltas, constraints, rests or interaction mode changed derive here when no constraint reads a world transform.
+    const bool posed_rest = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit, pose_mode_changed = !viewport_changes.InteractionMode.empty();
+    const auto early_created_pose_armatures = CreatePoseStates(r);
+    const auto pose_triggered = [&] {
+        if (pose_mode_changed) return SortedEntities(r.view<const ArmatureObject>());
+        auto triggered = early_created_pose_armatures;
+        for (const auto *bones : {&armature_changes.BonePose, &armature_changes.BoneConstraints}) triggered.append_range(ArmaturesOf(r, *bones));
+        if (!armature_changes.Armature.empty()) {
+            for (const auto [arm_obj_entity, arm_obj] : r.view<const ArmatureObject>().each()) {
+                if (armature_changes.Armature.contains(arm_obj.Entity)) triggered.push_back(arm_obj_entity);
+            }
+        }
+        SortUnique(triggered);
+        return triggered;
+    }();
+    std::vector<state::Entity> early_posed_armatures, deformed_armatures;
+    for (const auto arm_obj_entity : pose_triggered) {
+        if (!r.all_of<ArmaturePoseState>(arm_obj_entity) || HasBoneConstraint(r, r.get<const ArmatureObject>(arm_obj_entity))) continue;
+        early_posed_armatures.push_back(arm_obj_entity);
+        if (PoseBones(r, arm_obj_entity, posed_rest) || pose_mode_changed || std::ranges::contains(early_created_pose_armatures, arm_obj_entity)) deformed_armatures.push_back(arm_obj_entity);
+    }
+    // The deltas written later in the pass pose their bones again after the world transforms.
+    armature_changes.BonePose.clear();
     // The material graphs settle before the graphs cook, which read the attributes each material samples, and again after, for the attribute tables of the cooked records.
-    // The instances publish after the cook, which places the objects the graphs generate, and after the animated fields, which publication copies.
+    // The instances publish after the cook, which places the objects the graphs generate, and after the animated fields, which port values start from.
     graph::SettleMaterialGraphs(r);
     sync_textures();
     SettleGeometryGraphs(r, pass);
     graph::SettleMaterialGraphs(r);
-    if (pass != EventPass::Restore) {
-        if (anim_advanced || rendering) animation::EvaluateFields(r, eval_seconds);
-        CollectUnplacedSubgraphs(r);
-        PublishSubgraphInstances(r);
-    } else Reset(r.Resources.get<InstanceChanges>(), r);
+    if (pass != EventPass::Restore) CollectUnplacedSubgraphs(r);
+    PublishSubgraphInstances(r, pass == EventPass::Restore);
     ProcessObjectRemovals(r);
-    SelectAddedBones(r);
     assign_materials(std::exchange(uncooked_assignments, {}));
     select_variants(std::exchange(uncooked_variants, {}));
     if (pass == EventPass::Restore) r.Resources.get<FrameState>().Scene = ActingScene(r);
@@ -456,7 +566,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     auto &scene_state = r.Resources.get<GpuSceneState>();
     const auto displays = VisibleDisplays(r);
     const bool displays_changed = std::exchange(scene_state.Displays, displays) != displays;
-    // A newly shown scene's states take each bone's state from the bone pass below.
+    // A newly shown scene's states take each slot's state from the slot state pass below, and each bone's from the bone pass.
     const bool scenes_changed = SyncShownScenes(r);
     if (scenes_changed) {
         for (const auto arm : r.view<const ArmatureObject>()) bone_state_dirty.insert(arm);
@@ -490,30 +600,11 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     }
     // Process pending handlers before consuming the reactive trackers they update.
     if (!selection_editing) ApplyPendingRequests(r);
-    // The poses evaluate before render state syncs.
-    // A pass that evaluates no other poses evaluates those of the copies whose Transform publication wrote, new ones included, and of the copies of each animated object whose transform or pose changed.
-    if (anim_advanced) r.clear<UnkeyedPose>();
-    if (anim_advanced || rendering || restore_poses) animation::EvaluatePoses(r, eval_seconds);
-    else {
-        const auto &moved = scene_changes.TransformDirty;
-        std::vector<state::Entity> copies;
-        bool sources_moved = false;
-        for (const auto e : moved) {
-            if (r.all_of<CopyOf>(e)) copies.push_back(e);
-            else sources_moved |= r.all_of<AnimationClips>(e);
-        }
-        if (sources_moved) {
-            for (const auto copy : r.view<const CopyOf>()) {
-                if (moved.contains(SourceOfCopy(r, copy))) copies.push_back(copy);
-            }
-        }
-        SortUnique(copies);
-        animation::EvaluatePoses(r, eval_seconds, copies);
-    }
-    if (anim_advanced) redraw();
+    // The animated nodes whose pose inputs changed after the cook, such as the placed entities the instances published, evaluate their poses before render state syncs.
+    animation::EvaluatePoses(r, eval_seconds, AnimatedEntities(r, scene_changes.PoseInputs));
 
-    // Render instances derive after animation updates visibility.
-    if (DeriveRenderInstances(r, AnyChanged(scene_changes.Hierarchy, scene_changes.Membership))) request();
+    // Render instances derive after publication, object removal and the animation updates of visibility.
+    DeriveRenderInstances(r);
     auto sync = SyncModelsBuffers(r);
     if (sync.SlotsChanged) {
         request();
@@ -529,22 +620,12 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         }
     }
 
-    std::vector<state::Entity> created_pose_armatures;
-    for (const auto [arm_obj_entity, arm_obj_comp] : r.view<const ArmatureObject>().each()) {
-        const auto data_entity = arm_obj_comp.Entity;
-        const auto *armature = r.try_get<const Armature>(data_entity);
-        if (!armature || armature->Bones.empty() || r.all_of<ArmaturePoseState>(arm_obj_entity)) continue;
-        const auto n = armature->Bones.size();
-        r.emplace<ArmaturePoseState>(arm_obj_entity, ArmaturePoseState{.BoneUserOffset = std::vector<Transform>(n), .BonePoseWorld = std::vector<mat4>(n, I4)});
-        for (uint32_t i = 0; i < n && i < arm_obj_comp.BoneEntities.size(); ++i) {
-            const auto b = arm_obj_comp.BoneEntities[i];
-            if (!r.all_of<BoneDelta>(b)) r.emplace<BoneDelta>(b);
-            const auto &rest = armature->Bones[i].RestLocal;
-            const auto posed = ComposeWithDelta(rest, r.get<const BoneDelta>(b).Value);
-            r.emplace_or_replace<PosedLocal>(b, Transform{posed.P, posed.R, rest.S});
-        }
-        created_pose_armatures.emplace_back(arm_obj_entity);
-    }
+    // The armature objects created after the cook, such as the placed entities the instances published, take their pose states here.
+    const auto created_pose_armatures = [&] {
+        auto created = CreatePoseStates(r);
+        created.append_range(early_created_pose_armatures);
+        return created;
+    }();
 
     {
         uint32_t total_joints = 0;
@@ -686,18 +767,18 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
 
     // Non-bone nodes recompose before physics and constraints read them, and bones recompose after their poses apply below.
     const auto &transform_dirty = scene_changes.TransformDirty;
-    const size_t first_pass_end = transform_dirty.size();
+    r.Resources.get<SceneChanges>().TransformDirtyLater.clear();
     std::vector<state::Entity> dirty_bones;
     {
         std::vector<state::Entity> roots;
-        for (const auto e : transform_dirty.Entities) {
-            if (r.all_of<BoneIndex>(e)) dirty_bones.push_back(e);
-            else roots.push_back(e);
+        state::ForEachMarked(r.view<const BoneIndex>(), transform_dirty, [&](state::Entity e) { dirty_bones.push_back(e); });
+        for (const auto e : transform_dirty.Documents()) {
+            if (!r.all_of<BoneIndex>(e)) roots.push_back(e);
         }
         for (const auto e : sync.NewlyInserted) {
             if (!transform_dirty.contains(e) && !r.all_of<SubElementOf>(e)) roots.push_back(e);
         }
-        if (!roots.empty()) RecomputeWorldTransforms(r, roots, r.view<const BodyPoseCache>() | to<std::vector>(), {});
+        if (!transform_dirty.empty() || !roots.empty()) RecomputeWorldTransforms(r, roots, r.view<const BodyPoseCache>() | to<std::vector>(), {}, &transform_dirty);
     }
 
     if (!rendering) {
@@ -744,20 +825,29 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         }
         if (!selected_tracker.empty() || (!active_tracker.empty() && mode != InteractionMode::Object)) redraw(mode == InteractionMode::Edit);
 
-        bool states_written = false;
-        const auto write_instance_state = [&](state::Entity object_entity) {
-            if (const auto *ri = r.try_get<const RenderInstance>(object_entity); ri && ri->BufferIndex != UINT32_MAX) {
-                WriteInstanceState(r, object_entity, ri->BufferIndex, InstanceStateBits(r, object_entity));
-                states_written = true;
-            }
-        };
+        // The slots that follow an object take its selection, and those that follow a source or owner its visibility.
+        // New slots take their states here, and a rescope or a newly shown scene restates every slot.
+        std::vector<state::Entity> reselected;
         for (const auto *tracker : {&selected_tracker, &active_tracker}) {
             for (const auto object_entity : *tracker) {
-                write_instance_state(object_entity);
+                reselected.push_back(object_entity);
                 if (const auto arm = FindArmatureObject(r, object_entity); arm != state::Null) bone_state_dirty.insert(arm);
             }
         }
-        if (states_written) redraw();
+        SortUnique(reselected);
+        const auto rehidden = render_changes.InstanceVisibility.Documents() | to<std::vector>();
+        auto placed = sync.NewlyInserted;
+        placed.append_range(sync.Made);
+        SortUnique(placed);
+        const bool rescoped = scenes_changed || AnyChanged(scene_changes.Hierarchy, scene_changes.Membership);
+        const auto writes = WriteSlotStates(r, reselected, rehidden, placed, rescoped);
+        for (const auto arm : writes.Armatures) bone_state_dirty.insert(arm);
+        // A newly shown or removed scene changes where each slot draws, so every mesh retallies.
+        if (scenes_changed) {
+            for (const auto mesh_entity : r.view<const ModelsBuffer>()) RetallyMesh(r, mesh_entity);
+        }
+        if (writes.Changed & InstanceStateHidden) request();
+        else if (writes.Changed || !reselected.empty() || !rehidden.empty()) redraw();
     }
     {
         const auto &bone_sel_tracker = selection_changes.BoneSelection;
@@ -940,7 +1030,12 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         if (!rendering) {
             const auto frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
             if (physics::AdvancePlayback(r, evaluated_from, frame, range.EndFrame, range.Fps)) redraw();
-            else if (std::ranges::any_of(sync.NewlyInserted, [&](auto e) { return r.all_of<BodyPoseCache>(e); })) physics::SamplePosesAtFrame(r, float(frame));
+            else if (std::ranges::any_of(sync.NewlyInserted, [&](auto e) { return r.all_of<BodyPoseCache>(e); }) || std::ranges::any_of(sync.Made, [&](state::Entity object) {
+                         const auto &block = r.BlockAt(r.get<const PlacedEntities>(object).First);
+                         return state::RunStores(r.storage<BodyPoseCache>(), block.First, block.Size());
+                     })) {
+                physics::SamplePosesAtFrame(r, float(frame));
+            }
         }
     }
     // Evaluation writes materials and morph weights, so their consumers follow it.
@@ -954,17 +1049,18 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     {
         const bool is_object_mode = interaction_mode == InteractionMode::Object;
         for (const auto arm_obj_entity : bone_state_dirty) {
-            if (!r.valid(arm_obj_entity) || !TryRecordOf(r, arm_obj_entity)) continue;
+            if (!r.valid(arm_obj_entity)) continue;
+            // A placed armature's bones and joints draw in the instance ranges of its source's.
+            const auto drawing = PlacedSource(r, arm_obj_entity);
+            if (!TryRecordOf(r, drawing)) continue;
             const auto &arm_obj = r.get<const ArmatureObject>(arm_obj_entity);
-            r.emplace_or_replace<MeshDisplayDirty>(arm_obj_entity);
-            r.emplace_or_replace<MeshDisplayDirty>(arm_obj.JointEntity);
+            r.emplace_or_replace<MeshDisplayDirty>(drawing);
+            r.emplace_or_replace<MeshDisplayDirty>(r.get<const ArmatureObject>(drawing).JointEntity);
             const auto &bone_entities = arm_obj.BoneEntities;
+            // In object mode the bones take the selection the armature's own slot follows, with Active only where it is selected.
             uint8_t max_state = 0;
             if (is_object_mode) {
-                if (r.all_of<Selected>(arm_obj_entity)) {
-                    max_state |= ElementStateSelected;
-                    if (r.all_of<Active>(arm_obj_entity)) max_state |= ElementStateActive;
-                }
+                if (const auto bits = SelectionBits(r, SelectionOwner(r, arm_obj_entity)); bits & ElementStateSelected) max_state = bits;
             }
             const auto compute_state = [&](state::Entity b, BoneSel part) {
                 if (is_object_mode) return max_state;
@@ -978,14 +1074,21 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
                 return s;
             };
 
-            const auto hidden = [&](state::Entity e) { return r.all_of<Hidden>(e) ? InstanceStateHidden : uint8_t{0}; };
+            // The bone and joint meshes retally the states that change here.
+            std::vector<state::Entity> retallied;
+            const auto write = [&](state::Entity e, uint8_t state) {
+                const auto *ri = r.try_get<const RenderInstance>(e);
+                if (!ri) return;
+                const auto base = uint8_t(state | (PlacedHidden(r, e) ? InstanceStateHidden : 0u));
+                if (WriteInstanceState(r, e, ri->BufferIndex, {&base, 1u})) retallied.push_back(ri->Entity);
+            };
             for (const auto b : bone_entities) {
-                if (const auto *ri = r.try_get<RenderInstance>(b)) WriteInstanceState(r, b, ri->BufferIndex, uint8_t(compute_state(b, BoneSel::Body) | hidden(b)));
+                write(b, compute_state(b, BoneSel::Body));
                 const auto &joints = r.get<const BoneJointEntities>(b);
-                for (const auto &[je, part] : {std::pair{joints.Head, BoneSel::Root}, {joints.Tail, BoneSel::Tip}}) {
-                    if (const auto *ri = r.try_get<const RenderInstance>(je)) WriteInstanceState(r, je, ri->BufferIndex, uint8_t(compute_state(b, part) | hidden(je)));
-                }
+                for (const auto &[je, part] : {std::pair{joints.Head, BoneSel::Root}, {joints.Tail, BoneSel::Tip}}) write(je, compute_state(b, part));
             }
+            SortUnique(retallied);
+            for (const auto mesh_entity : retallied) RetallyMesh(r, mesh_entity);
             request();
         }
 
@@ -1008,178 +1111,62 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             }
         }
 
-        const auto &transform_end = viewport_changes.TransformEnd;
-        const auto &pose_changes = armature_changes.BonePose;
-        std::vector<state::Entity> posed_armatures;
-        if (rendering || mode_changed) {
-            for (const auto arm_obj_entity : r.view<const ArmatureObject>()) posed_armatures.push_back(arm_obj_entity);
-        } else {
-            posed_armatures = created_pose_armatures;
-            const auto add_bone = [&](state::Entity e) {
-                if (r.all_of<BoneIndex>(e)) posed_armatures.push_back(r.get<const SubElementOf>(e).Parent);
-            };
-            for (const auto b : dirty_bones) add_bone(b);
-            for (const auto e : transform_end) add_bone(e);
-            for (const auto b : pose_changes) add_bone(b);
-            for (const auto b : constraint_changes) add_bone(b);
+        // The bones of an armature with a constraint derive here, after the world transforms the constraints read, and so do the bones of a new pose state and those whose delta or constraints a write after the cook changed.
+        // A render, or a change of Edit mode within the pass, derives every armature's bones here.
+        const bool rest_changed = is_edit_mode != posed_rest;
+        const auto repose_armatures = ArmaturesOf(r, armature_changes.BonePose);
+        const auto posed_armatures = [&] {
+            if (rendering || rest_changed) return SortedEntities(r.view<const ArmatureObject>());
+            auto armatures = created_pose_armatures;
+            armatures.append_range(pose_triggered);
+            armatures.append_range(repose_armatures);
+            armatures.append_range(ArmaturesOf(r, constraint_changes));
             const auto &moved = scene_changes.WorldTransform;
-            for (const auto &[target, armatures] : constraint_targets) {
-                if (moved.contains(target)) posed_armatures.append_range(armatures);
+            for (const auto &[target, constrained] : constraint_targets) {
+                if (moved.contains(target)) armatures.append_range(constrained);
             }
-            SortUnique(posed_armatures);
-        }
-        std::vector<state::Entity> synced_armatures;
-        std::vector<std::pair<state::Entity, state::Entity>> edited_rests;
+            SortUnique(armatures);
+            return armatures;
+        }();
         for (const auto arm_obj_entity : posed_armatures) {
             // The constraint target map can hold an armature deleted since it was built.
             const auto *arm_obj = r.try_get<const ArmatureObject>(arm_obj_entity);
-            if (!arm_obj) continue;
-            const auto &arm_obj_comp = *arm_obj;
-            auto *pose_state = r.try_edit<ArmaturePoseState>(arm_obj_entity);
-            if (!pose_state) continue;
-
-            const auto &armature = r.get<Armature>(arm_obj_comp.Entity);
-            const bool created = std::ranges::contains(created_pose_armatures, arm_obj_entity);
-            const bool has_any_constraint = std::ranges::any_of(arm_obj_comp.BoneEntities, [&](auto e) { return r.all_of<BoneConstraints>(e); });
-            const mat4 armature_world_inv = has_any_constraint ? Inverse(ToMatrix(*WorldTransformOf(r, arm_obj_entity))) : I4;
-
-            bool need_sync = created;
-            bool rest_pose_edited = false;
-            for (uint32_t i = 0; i < arm_obj_comp.BoneEntities.size(); ++i) {
-                const auto b = arm_obj_comp.BoneEntities[i];
-                if (!r.all_of<BoneDelta>(b)) continue;
-                const auto &rest = armature.Bones[i].RestLocal;
-                const auto posed = [&] { return ComposeWithDelta(rest, ComposeWithDelta(r.get<const BoneDelta>(b).Value, pose_state->BoneUserOffset[i])); };
-                const auto &bt = r.get<const PosedLocal>(b).Value;
-                Transform local{bt.P, bt.R, rest.S};
-                bool should_patch = false;
-                if (pass == EventPass::Restore) {
-                    local = is_edit_mode ? rest : posed();
-                    should_patch = need_sync = true;
-                } else if (rendering) {
-                    if (!is_edit_mode) {
-                        local = posed();
-                        should_patch = true;
-                    }
-                } else if (is_edit_mode) {
-                    if (mode_changed) {
-                        local = {rest.P, rest.R, rest.S};
-                        should_patch = need_sync = true;
-                    } else if (transform_end.contains(b) || (transform_dirty.contains(b) && !r.all_of<StartTransform>(b))) {
-                        auto &edited = r.edit<Armature>(arm_obj_comp.Entity).Bones[i].RestLocal;
-                        edited.P = bt.P;
-                        edited.R = bt.R;
-                        rest_pose_edited = need_sync = true;
-                    }
-                } else if (const auto *st = r.try_get<const StartTransform>(b)) {
-                    const auto &pd = st->ParentDelta;
-                    const auto grab_delta = AbsoluteToDelta(
-                        rest,
-                        {
-                            .P = Conjugate(pd.R) * ((st->T.P - pd.P) / pd.S),
-                            .R = Conjugate(pd.R) * st->T.R,
-                            .S = st->T.S / pd.S,
-                        }
-                    );
-                    const Transform gizmo_local{bt.P, bt.R, rest.S};
-                    pose_state->BoneUserOffset[i] = AbsoluteToDelta(grab_delta, AbsoluteToDelta(rest, gizmo_local));
-                    local = posed();
-                    should_patch = need_sync = true;
-                } else if (transform_end.contains(b)) {
-                    r.edit<BoneDelta>(b).Value = AbsoluteToDelta(rest, {bt.P, bt.R, rest.S});
-                    pose_state->BoneUserOffset[i] = {};
-                    local = posed();
-                    should_patch = need_sync = true;
-                } else if (mode_changed || created || pose_changes.contains(b)) {
-                    local = posed();
-                    should_patch = need_sync = true;
-                } else if (transform_dirty.contains(b)) {
-                    if (const auto expected = posed();
-                        bt.P != expected.P || bt.R != expected.R) {
-                        r.edit<BoneDelta>(b).Value = AbsoluteToDelta(rest, {bt.P, bt.R, rest.S});
-                        pose_state->BoneUserOffset[i] = {};
-                        local = posed();
-                        should_patch = need_sync = true;
-                    }
-                }
-
-                const uint32_t parent_idx = armature.Bones[i].ParentIndex;
-                const mat4 parent_pose_world = (parent_idx == InvalidBoneIndex) ? I4 : pose_state->BonePoseWorld[parent_idx];
-
-                // Constraints apply to the unconstrained pose, so no drift accumulates.
-                if (!is_edit_mode) {
-                    if (const auto *cs = r.try_get<const BoneConstraints>(b); cs && !cs->Stack.empty()) {
-                        if (!should_patch) local = posed();
-                        for (const auto &c : cs->Stack) {
-                            if (c.TargetEntity == state::Null || !r.valid(c.TargetEntity)) continue;
-                            const auto *twt = WorldTransformOf(r, c.TargetEntity);
-                            if (twt) local = ApplyBoneConstraint(c, local, parent_pose_world, armature_world_inv, ToMatrix(*twt));
-                        }
-                        if (local.P != bt.P || local.R != bt.R) should_patch = true;
-                    }
-                }
-
-                if (should_patch && (!rendering || local.P != bt.P || local.R != bt.R)) r.patch<PosedLocal>(b, [&](auto &posed) { posed.Value.P = local.P; posed.Value.R = local.R; });
-                const mat4 world = parent_pose_world * ToMatrix(local);
-                need_sync |= pose_state->BonePoseWorld[i] != world;
-                pose_state->BonePoseWorld[i] = world;
-            }
-            if (rest_pose_edited) {
-                auto &edited = r.edit<Armature>(arm_obj_comp.Entity);
-                // RestWorld recomputes in topological order and keeps unchanged bone positions.
-                for (uint32_t i = 0; i < edited.Bones.size(); ++i) {
-                    const auto parent = edited.Bones[i].ParentIndex;
-                    const mat4 parent_world = (parent == InvalidBoneIndex) ? I4 : edited.Bones[parent].RestWorld;
-                    const auto b = arm_obj_comp.BoneEntities[i];
-                    if (transform_end.contains(b) || (transform_dirty.contains(b) && !r.all_of<StartTransform>(b))) {
-                        edited.Bones[i].RestWorld = parent_world * ToMatrix(edited.Bones[i].RestLocal);
-                    } else {
-                        const mat4 new_local_mat = Inverse(parent_world) * edited.Bones[i].RestWorld;
-                        edited.Bones[i].RestLocal.P = vec3(new_local_mat[3]);
-                        edited.Bones[i].RestLocal.R = Normalize(ToQuat(ToMat3(new_local_mat)));
-                        r.patch<PosedLocal>(b, [&](auto &posed) { posed.Value.P = edited.Bones[i].RestLocal.P; posed.Value.R = edited.Bones[i].RestLocal.R; });
-                    }
-                    edited.Bones[i].InvRestWorld = Inverse(edited.Bones[i].RestWorld);
-                }
-                edited.RecomputeInverseBindMatrices();
-                edited_rests.emplace_back(arm_obj_comp.Entity, arm_obj_entity);
-            }
-            if (need_sync) {
-                if (!is_edit_mode) {
-                    for (uint32_t s = 0; s < pose_state->GpuDeformRanges.size(); ++s) {
-                        ComputeDeformMatrices(armature, s, pose_state->BonePoseWorld, buffers.ArmatureDeformBuffer.GetMutable(pose_state->GpuDeformRanges[s]));
-                    }
-                    synced_armatures.push_back(arm_obj_entity);
-                }
-                redraw();
-            }
+            if (!arm_obj || !r.all_of<ArmaturePoseState>(arm_obj_entity)) continue;
+            // An armature posed before the cook poses again where a later write changed a delta or gave it a constraint, or where the Edit mode changed within the pass.
+            if (!rest_changed && std::ranges::binary_search(early_posed_armatures, arm_obj_entity) && !std::ranges::binary_search(repose_armatures, arm_obj_entity) && !HasBoneConstraint(r, *arm_obj)) continue;
+            if (PoseBones(r, arm_obj_entity, is_edit_mode) || mode_changed || std::ranges::contains(created_pose_armatures, arm_obj_entity)) deformed_armatures.push_back(arm_obj_entity);
         }
-        for (const auto [data, edited_object] : edited_rests) {
-            const auto &armature = r.get<const Armature>(data);
-            for (const auto [object, arm] : r.view<const ArmatureObject>().each()) {
-                if (arm.Entity != data || object == edited_object) continue;
-                auto &pose = r.edit<ArmaturePoseState>(object);
-                for (uint32_t i = 0; i < arm.BoneEntities.size(); ++i) {
-                    const auto &rest = armature.Bones[i];
-                    r.patch<PosedLocal>(arm.BoneEntities[i], [&](auto &posed) { posed.Value.P = rest.RestLocal.P; posed.Value.R = rest.RestLocal.R; });
-                    pose.BonePoseWorld[i] = rest.RestWorld;
+        SortUnique(deformed_armatures);
+        std::vector<state::Entity> synced_armatures;
+        for (const auto arm_obj_entity : deformed_armatures) {
+            const auto *pose_state = r.try_get<const ArmaturePoseState>(arm_obj_entity);
+            if (!pose_state) continue;
+            if (!is_edit_mode) {
+                const auto &armature = r.get<const Armature>(r.get<const ArmatureObject>(arm_obj_entity).Entity);
+                for (uint32_t s = 0; s < pose_state->GpuDeformRanges.size(); ++s) {
+                    ComputeDeformMatrices(armature, s, pose_state->BonePoseWorld, buffers.ArmatureDeformBuffer.GetMutable(pose_state->GpuDeformRanges[s]));
                 }
+                synced_armatures.push_back(arm_obj_entity);
             }
+            redraw();
         }
         if (!synced_armatures.empty()) {
-            SortUnique(synced_armatures);
             for (const auto [mesh_entity, pose] : r.view<const PosedLayout>().each()) {
                 if (std::ranges::any_of(pose.Armatures, [&](state::Entity armature) { return std::ranges::binary_search(synced_armatures, armature); })) r.emplace_or_replace<MeshBoundsDirty>(mesh_entity);
             }
         }
 
         {
+            const auto &later = scene_changes.TransformDirtyLater;
             auto roots = std::move(dirty_bones);
-            roots.append_range(std::span{transform_dirty.Entities}.subspan(first_pass_end));
-            if (!roots.empty()) {
+            roots.append_range(later.Documents());
+            state::ForEachMarked(r.view<const BoneIndex>(), later, [&](state::Entity e) {
+                if (state::IsDerived(e)) roots.push_back(e);
+            });
+            if (!roots.empty() || !later.empty()) {
                 std::vector<state::Entity> held;
                 if (is_edit_mode && FindArmatureObject(r, FindActiveEntity(r)) != state::Null) held = r.view<const StartTransform>() | to<std::vector>();
-                RecomputeWorldTransforms(r, roots, r.view<const BodyPoseCache>() | to<std::vector>(), held);
+                RecomputeWorldTransforms(r, roots, r.view<const BodyPoseCache>() | to<std::vector>(), held, &later);
             }
         }
         {
@@ -1201,7 +1188,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
                 place_joint(joints->Head, wt.P);
                 place_joint(joints->Tail, wt.P + wt.R * vec3{0, bone_length, 0});
             };
-            for (const auto e : moved) write(e);
+            state::ForEachMarked(r.view<const BoneDisplayScale, const RenderInstance>(), moved, write);
             for (const auto e : sync.NewlyInserted) {
                 if (!moved.contains(e)) write(e);
             }
@@ -1243,13 +1230,13 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         }
         ApplyEditSelectionLists(r, sound_selections, Element::Vertex);
         const auto records = buffers.Instances.RecordBuffer.GetMutableSpan<InstanceRecord>();
-        const auto object_ids = buffers.Instances.ObjectIdBuffer.GetSpan<uint32_t>();
+        const auto &owners = buffers.Instances.Owners;
         for (const auto mesh_entity : dirty_sound_selection_meshes) {
             if (r.valid(mesh_entity)) r.emplace_or_replace<MeshDisplayDirty>(mesh_entity);
             const auto *models = r.try_get<const ModelsBuffer>(mesh_entity);
             if (!models) continue;
             for (uint32_t slot = models->InstanceRange.Offset; slot < models->InstanceRange.Offset + models->InstanceCount; ++slot) {
-                const auto *force = r.try_get<const VertexForce>(r.EntityAt(ObjectIndex(object_ids[slot])));
+                const auto *force = owners[slot] != state::Null ? r.try_get<const VertexForce>(owners[slot]) : nullptr;
                 records[slot].ExcitedVertex = force ? force->Vertex : InvalidOffset;
             }
         }
@@ -1278,8 +1265,9 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     // A mesh's outlined objects follow its primary edit object and its objects' selection and visibility.
     if (!changed_primaries.empty() || AnyChanged(selection_changes.Selected, selection_changes.ActiveObject, render_changes.InstanceVisibility)) {
         auto retallied = changed_primaries;
+        // A placed entity draws its source's geometry, which its source's change retallies.
         for (const auto *changed : {&selection_changes.Selected, &selection_changes.ActiveObject, &render_changes.InstanceVisibility}) {
-            for (const auto e : *changed) {
+            for (const auto e : changed->Documents()) {
                 if (const auto *geometry = r.valid(e) ? r.try_get<const ObjectGeometry>(e) : nullptr) retallied.push_back(geometry->Entity);
             }
         }
@@ -1313,7 +1301,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     r.on_destroy<MeshEditWork, &ReleaseMeshEditWorkRanges>();
     r.on_destroy<BoundsRun, &ReleaseMeshLayout>();
     auto &selection = r.Resources.emplace<SelectionChanges>();
-    selection.Selected.bind(r).on<Selected>(On::Create | On::Destroy);
+    selection.Selected.bind(r).on<Selected>(On::Create | On::Destroy).on<PlacementSelection>(On::Create | On::Update | On::Destroy);
     selection.ActiveObject.bind(r).on<Active>(On::Create | On::Destroy);
     selection.BoneSelection.bind(r).on<BoneSelection>(On::Create | On::Update | On::Destroy).on<BoneActive>(On::Create | On::Destroy);
     selection.MeshActiveElement.bind(r).on<MeshActiveElement>(On::Create | On::Update);
@@ -1355,13 +1343,19 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     scene.Names.bind(r).on<Name>(On::Create | On::Destroy);
     scene.Destroyed.bind(r, state::Clearing::Explicit).on<ObjectKind>(On::Destroy).on<BoneIndex>(On::Destroy);
     scene.ScaleLocked.bind(r).on<ScaleLocked>(On::Create | On::Destroy);
-    scene.TransformDirty.bind(r)
+    for (auto *set : {&scene.TransformDirty, &scene.TransformDirtyLater}) {
+        set->bind(r)
+            .on<Transform>(On::Create | On::Update)
+            .on<PosedLocal>(On::Create | On::Update | On::Destroy)
+            .on<UnkeyedPose>(On::Create | On::Update | On::Destroy)
+            .on<SceneParent>(On::Create | On::Update | On::Destroy);
+    }
+    scene.PoseInputs.bind(r)
         .on<Transform>(On::Create | On::Update)
-        .on<PosedLocal>(On::Create | On::Update | On::Destroy)
-        .on<UnkeyedPose>(On::Create | On::Update | On::Destroy)
-        .on<SceneParent>(On::Create | On::Update | On::Destroy);
+        .on<UnkeyedPose>(On::Create | On::Update | On::Destroy);
     auto &armature = r.Resources.emplace<ArmatureChanges>();
-    armature.BonePose.bind(r).on<BoneDelta>(On::Update);
+    armature.BonePose.bind(r).on<BoneDelta>(On::Create | On::Update | On::Destroy);
+    armature.Armature.bind(r).on<Armature>(On::Update);
     armature.BoneConstraints.bind(r).on<BoneConstraints>(On::Create | On::Update | On::Destroy);
     armature.SkinBinding.bind(r).on<ArmatureModifier>(On::Create | On::Update | On::Destroy);
     r.Resources.emplace<ConstraintTargets>();
@@ -1388,7 +1382,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     graph::ForEachKind([&]<typename K> {
         if constexpr (requires { &K::Operation; }) graph.Nodes.on<K>(On::Update);
     });
-    bind(graph.Pages, TypeList<SceneMembership, CopyOf, ArmatureObject, Material, Image, graph::SubgraphItems, graph::GraphInstances, graph::GraphNode, graph::Subgraph>{});
+    bind(graph.Pages, TypeList<SceneMembership, ArmatureObject, Material, Image, graph::SubgraphItems, graph::GraphPlacements, graph::GraphNode, graph::Subgraph>{});
     bind(graph.Cells, TypeList<graph::GraphLayout>{});
     action::TrackFieldRemovals(graph.Fields.bind(r, state::Clearing::Explicit));
 }

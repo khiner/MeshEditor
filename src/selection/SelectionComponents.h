@@ -3,9 +3,19 @@
 #include "armature/BoneId.h"
 #include "selection/Selection.h"
 
+#include <map>
+#include <set>
+
 constexpr uint32_t ElementStateSelected{1u << 0}, ElementStateActive{1u << 1};
 
 struct MeshElementSelection {};
+
+// Persistent on an object whose geometry's graph places instances: the selected placements by index, and the active one or InvalidOffset.
+// A selected placement leaves the object itself unselected.
+struct PlacementSelection {
+    std::set<uint32_t> Placements;
+    uint32_t Active{InvalidOffset};
+};
 
 struct ElementRange {
     state::Entity MeshEntity;
@@ -15,6 +25,7 @@ struct ElementRange {
 // The selection an additive box drag started from, recorded by the drag's first update and removed when its gesture ends.
 struct AdditiveBoxSelectBaseline {
     std::vector<state::Entity> SelectedEntities;
+    std::map<state::Entity, std::set<uint32_t>> Placements;
     std::vector<std::pair<state::Entity, BoneSelection>> BoneSelections;
     bool ElementSelectionCaptured{};
 };
@@ -22,14 +33,6 @@ struct AdditiveBoxSelectBaseline {
 // Excite uses edit-selection storage temporarily and restores this authoritative edit domain on return to Edit mode.
 struct ExciteSelectionBaseline {
     Element Mode{Element::None};
-};
-
-// The bones of the armature object to select with the parts once the instances publish, which gives a copy its bones.
-// The last bone becomes active.
-struct PendingBoneSelection {
-    state::Entity ArmatureObjectEntity;
-    std::vector<BoneId> Bones;
-    BoneSelection Parts;
 };
 
 // Object/bone box-select awaiting GPU resolution against current scene state.

@@ -49,3 +49,6 @@ using RenderSchema = state::Schema<state::RenderBase, state::RenderCount, GpuBuf
 template<typename T>
     requires RenderSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = RenderSchema::Of<T>();
+template<> inline constexpr bool state::Shown<ObjectGeometry> = true;
+template<> inline constexpr bool state::Shown<Visibility> = true;
+template<> inline constexpr bool state::Shown<SceneLight> = true;

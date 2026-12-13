@@ -13,6 +13,8 @@
 #include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
+#include "scene/Instance.h"
+#include "scene/SceneGraph.h"
 
 namespace graph {
 namespace {
@@ -121,11 +123,12 @@ decltype(auto) ReferenceTarget(ReferenceKind kind, auto &&visit) {
 bool Accepts(const state::Registry &r, SceneReference reference, state::Entity e) {
     using enum ReferenceKind;
     if (e == state::Null) return true;
-    if (!r.valid(e) || !ReferenceTarget(reference.Kind, [&]<typename T> { return r.all_of<T>(e); })) return false;
+    // The document holds no reference to a placed entity.
+    if (!r.valid(e) || state::IsDerived(e) || !ReferenceTarget(reference.Kind, [&]<typename T> { return r.all_of<T>(e); })) return false;
     if (reference.Kind == InstanceSubgraph) {
         // The subgraph holds neither the object of the Instance nor an object below it.
         if (!IsSceneSubgraph(r, e) || UseRecurses(r, e, SubgraphHolding(r, reference.Owner))) return false;
-        return std::ranges::none_of(ObjectClosure(r, reference.Owner), [&](state::Entity below) { return !r.all_of<CopyOf>(below) && SubgraphCopies(r, e, below); });
+        return std::ranges::none_of(ObjectClosure(r, reference.Owner), [&](state::Entity below) { return SubgraphPlaces(r, e, below); });
     }
     if (reference.Kind == Parent) return !r.any_of<BoneIndex, SubElementOf>(e);
     if (reference.Kind == Skin) return r.get<const ArmatureObject>(e).Entity == r.get<const ArmatureModifier>(reference.Owner).ArmatureEntity;
@@ -194,8 +197,9 @@ void StoredReferences(const state::Registry &r, state::Entity owner, std::vector
 }
 // An entity with one of these components has a node: the kinds of item a page shows, and a geometry for its material slots.
 using ItemKinds = TypeList<ObjectKind, BoneIndex, Scene, ::PhysicsMaterial, CollisionSystem, ::CollisionFilter, JointDescription, SubgraphItems, GeometryGraph>;
+// A placed entity is no item.
 bool HasNode(const state::Registry &r, state::Entity e) {
-    return []<typename... Ks>(const state::Registry &r, state::Entity e, TypeList<Ks...>) { return r.any_of<Ks...>(e); }(r, e, ItemKinds{});
+    return !state::IsDerived(e) && []<typename... Ks>(const state::Registry &r, state::Entity e, TypeList<Ks...>) { return r.any_of<Ks...>(e); }(r, e, ItemKinds{});
 }
 bool CanExpose(const state::Registry &r, std::span<const state::Entity> items, const SubgraphPort &port) {
     if (std::ranges::contains(items, std::get<PromotedField>(port.Binding).Entity)) return true;
@@ -280,7 +284,7 @@ void ShownReferences(const state::Registry &r, state::Entity item, const Geometr
 bool NodesSettled(const state::Registry &r) {
     bool settled = true;
     for (const auto e : r.view<const ItemNode>()) settled &= HasNode(r, e) && r.get<const ItemNode>(e) == DeriveNode(r, e);
-    const auto kind = [&]<typename K> { for (const auto e : r.view<const K>()) settled &= r.all_of<ItemNode>(e); };
+    const auto kind = [&]<typename K> { for (const auto e : r.view<const K>()) settled &= r.all_of<ItemNode>(e) == HasNode(r, e); };
     [&]<typename... Ks>(TypeList<Ks...>) { (kind.template operator()<Ks>(), ...); }(ItemKinds{});
     return settled;
 }
@@ -347,16 +351,16 @@ void AssignEntry(std::vector<state::Entity> &list, uint32_t index, state::Entity
 } // namespace
 void Apply(state::Registry &r, const AssignReference &a) {
     if (!ReferenceAccepts(r, a.Reference, a.Source)) return Fail(r, "The source does not match this scene input");
-    // An instance's subgraph is its own, and any other reference of a copy is its source's.
-    const auto [e, source] = a.Reference.Kind == ReferenceKind::InstanceSubgraph ? std::pair{a.Reference.Owner, a.Source} : CopyReferenceTarget(r, a.Reference.Owner, a.Source);
+    const auto e = a.Reference.Owner, source = a.Source;
     const auto index = a.Reference.Index;
     // A geometry the object stops using is removed once no object or collider uses it.
     const auto release = [&](state::Entity geometry) { r.Resources.emplace<PendingObjectRemovals>().Buffers.emplace(geometry); };
     using enum ReferenceKind;
     switch (a.Reference.Kind) {
         case InstanceSubgraph:
+            // Another subgraph replaces the Instance's, with no port values.
             if (source == state::Null) MakeInstanceUnique(r, e);
-            else SetInstanceSubgraph(r, e, source);
+            else if (r.get<const Instance>(e).SubgraphEntity != source) r.replace<Instance>(e, source);
             return;
         case Parent:
             if (source == state::Null) object::Apply(r, object::ClearParent{e});
@@ -451,9 +455,10 @@ void DropUnreachablePorts(state::Registry &r, state::Entity root) {
 
 void SettleItemGraphs(state::Registry &r, bool restoring) {
     auto &changes = r.Resources.get<GraphChanges>();
-    bool changed = !changes.Pages.empty();
+    // Items, graph nodes and ports are document entities, so the marks of placed entities change nothing here.
+    bool changed = state::AnyDocumentChanged(changes.Pages);
     std::vector<state::Entity> dead;
-    for (const auto e : changes.Nodes) {
+    for (const auto e : changes.Nodes.Documents()) {
         if (!r.valid(e)) {
             dead.push_back(e);
         } else if (!HasNode(r, e)) {
@@ -464,16 +469,16 @@ void SettleItemGraphs(state::Registry &r, bool restoring) {
             changed = true;
         }
     }
-    for (const auto e : changes.Pages) {
+    for (const auto e : changes.Pages.Documents()) {
         if (!r.valid(e)) dead.push_back(e);
     }
     if (changed || !dead.empty()) ++changes.Revision;
     if (!changes.Cells.empty()) ++changes.CellsRevision;
-    const bool fields = !changes.Fields.empty();
+    const bool field_removed = state::AnyDocumentChanged(changes.Fields);
     for (auto *set : {&changes.Nodes, &changes.Pages, &changes.Cells, &changes.Fields}) set->clear();
     // A restore brings back cells, items and ports that already match its entities.
     // A pass that destroyed no entity and no component a port can address leaves them as they are.
-    if (restoring || (dead.empty() && !fields)) return;
+    if (restoring || (dead.empty() && !field_removed)) return;
     SortUnique(dead);
     const auto is_dead = [&](state::Entity item) { return std::ranges::binary_search(dead, item); };
     for (const auto graph : SortedEntities(r.view<const GraphLayout>())) {

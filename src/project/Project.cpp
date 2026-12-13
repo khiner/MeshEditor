@@ -19,6 +19,7 @@
 #include "render/Image.h"
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"
+#include "render/RenderStores.h"
 #include "render/Textures.h"
 #include "selection/SelectionComponents.h"
 #include "state/Registry.h"
@@ -105,16 +106,18 @@ void Project::TrackStores() {
         .AfterTracks = [this] {
             const profile::CpuScope scope{"RestoreAfterTracks"};
             const auto removed = Entities.RemovedEntities();
-            // Instances destroy before the mesh entities they reference, covering each removed instance and each instance placed in a removed mesh's range.
-            const auto &render_instances = std::as_const(R).storage<RenderInstance>();
-            const auto object_ids = R.Resources.get<const GpuBuffers>().Instances.ObjectIdBuffer.GetSpan<uint32_t>();
+            // Instances release their slots before the mesh entities they reference, covering each removed instance and each one drawing in a removed mesh's range.
+            // A block's entity in such a range releases the slots of its whole block.
+            const auto &owners = R.Resources.get<const GpuBuffers>().Instances.Owners;
             for (const auto e : removed) {
                 R.remove<RenderInstance>(e);
                 const auto *models = R.try_get<const ModelsBuffer>(e);
                 if (!models) continue;
                 for (uint32_t slot = models->InstanceRange.Offset; slot < models->InstanceRange.Offset + models->InstanceCount; ++slot) {
-                    const auto object_entity = render_instances.entity_at(ObjectIndex(object_ids[slot]));
-                    if (const auto *ri = object_entity != state::Null ? R.try_get<const RenderInstance>(object_entity) : nullptr; ri && ri->Entity == e) R.remove<RenderInstance>(object_entity);
+                    const auto owner = owners[slot];
+                    if (owner == state::Null || !R.valid(owner) || !R.storage<RenderInstance>().contains(owner)) continue;
+                    if (state::IsDerived(owner)) ReleaseBlockSlots(R, *R.BlockOf(owner));
+                    else R.remove<RenderInstance>(owner);
                 }
                 FreeInstances(R, models->InstanceRange);
             }
@@ -286,7 +289,7 @@ void Project::Settle(EventPass pass) {
     History.SettleHashes();
 }
 void Project::ClearInteraction() {
-    R.clear<StartTransform, StartBoneLength, StartPivot, StartScreenTransform, PendingTransform, action::DragFieldStart, AdditiveBoxSelectBaseline, PendingViewSetup>();
+    R.clear<StartTransform, StartBoneLength, StartBoneDelta, StartPivot, StartScreenTransform, PendingTransform, action::DragFieldStart, AdditiveBoxSelectBaseline, PendingViewSetup>();
     if (auto *gizmo = R.try_edit<GizmoInteraction>(state::Document)) *gizmo = {};
     auto &frame = R.Resources.get<FrameState>();
     frame.BoxDrag.reset();

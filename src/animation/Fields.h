@@ -58,6 +58,7 @@ std::string FieldLabel(const ChannelTarget &);
 // A node without a pose reads its Transform.
 bool ReadField(const state::Registry &, state::Entity, const ChannelTarget &, std::span<float> out);
 // Writes the target's value when it differs from the current one.
+// A pose target writes nothing, since a pose derives from Transform and the active channels.
 void WriteField(state::Registry &, state::Entity, const ChannelTarget &, std::span<const float>);
 
 // Whether two values of the target are the same, allowing float rounding and quaternion sign.

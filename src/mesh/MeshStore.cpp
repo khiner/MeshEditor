@@ -594,7 +594,6 @@ void MeshStore::Release(Version &version) {
 }
 
 store::Hash128 MeshStore::StateHash() {
-    ++Step;
     std::vector<store::Stamp> stamps;
     stamps.reserve(Owners.size());
     for (auto &owner : Owners) {
@@ -635,6 +634,7 @@ MeshStore::KeptState *MeshStore::UseKept(store::Hash128 state) {
 }
 
 store::Hash128 MeshStore::KeepState() {
+    ++Step;
     const auto state = StateHash();
     if (UseKept(state)) return state;
     Kept.emplace_back(state, Pin(), false);

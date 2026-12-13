@@ -1,13 +1,13 @@
 #include "action/View.h"
 #include "TransformMath.h"
 #include "Variant.h"
+#include "action/Bone.h"
 #include "action/Nodes.h"
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
 #include "graph/NodeTheme.h"
 #include "scene/CameraLens.h"
 #include "scene/Entity.h"
-#include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionState.h"
@@ -177,15 +177,17 @@ void Apply(state::Registry &r, const Action &action) {
 
                 // Every start transform is recorded before any patch, so no patch perturbs a later start.
                 for (const auto &[e, _] : locals) {
-                    if (!r.all_of<StartTransform>(e)) r.emplace<StartTransform>(e, *WorldTransformOf(r, e), ToTransform(GetParentDelta(r, e)));
+                    if (r.all_of<StartTransform>(e)) continue;
+                    r.emplace<StartTransform>(e, *WorldTransformOf(r, e), ToTransform(GetParentDelta(r, e)));
+                    if (const auto *delta = r.try_get<const BoneDelta>(e)) r.emplace<StartBoneDelta>(e, delta->Value);
                 }
                 for (const auto &[e, _] : bone_scales) {
                     if (!r.all_of<StartBoneLength>(e)) {
                         if (const auto *ds = r.try_get<BoneDisplayScale>(e)) r.emplace<StartBoneLength>(e, ds->Value);
                     }
                 }
-                for (const auto &[e, local] : locals) PatchEditedLocal(r, SourceOfCopy(r, e), [&](auto &t) { t = local; });
-                for (const auto &[e, length] : bone_scales) r.emplace_or_replace<BoneDisplayScale>(SourceOfCopy(r, e), length);
+                CommitEditedLocals(r, locals);
+                for (const auto &[e, length] : bone_scales) r.emplace_or_replace<BoneDisplayScale>(e, length);
             },
             [&](const TransformElements &a) {
                 for (const auto &[_, object_entity] : r.get<const EditPrimaries>(state::Document).Transformable) {
@@ -238,14 +240,14 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const LatchTransform &a) {
                 // StartTransform and StartBoneLength stay for the next drag under the new latched type.
                 r.remove<PendingTransform>(state::Document);
+                std::vector<std::pair<state::Entity, Transform>> starts;
                 for (const auto [e, st] : r.view<const StartTransform>().each()) {
+                    const auto *current = ComposedLocal(r, e);
+                    if (!current) continue;
                     const auto &pd = st.ParentDelta;
-                    PatchEditedLocal(r, e, [&](auto &t) {
-                        t.P = Conjugate(pd.R) * ((st.T.P - pd.P) / pd.S);
-                        t.R = Conjugate(pd.R) * st.T.R;
-                        if (!r.all_of<ScaleLocked>(e)) t.S = st.T.S / pd.S;
-                    });
+                    starts.emplace_back(e, Transform{.P = Conjugate(pd.R) * ((st.T.P - pd.P) / pd.S), .R = Conjugate(pd.R) * st.T.R, .S = r.all_of<ScaleLocked>(e) ? current->S : st.T.S / pd.S});
                 }
+                CommitEditedLocals(r, starts);
                 for (const auto [e, sbl] : r.view<const StartBoneLength>().each()) {
                     r.emplace_or_replace<BoneDisplayScale>(e, sbl.Value);
                 }

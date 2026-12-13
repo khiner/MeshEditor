@@ -20,6 +20,20 @@ ApplyTreeSelection SelectNodes(const state::Registry &r, std::vector<state::Enti
     return {.Entities = std::move(nodes), .SelectCount = count, .NavToActive = active, .Clear = bones ? Clear::BonesOnly : Clear::All};
 }
 
+namespace {
+// Makes the placement the only active one, or no placement active for InvalidOffset, and removes each placement selection left empty.
+void SetActivePlacement(state::Registry &r, state::Entity object, uint32_t placement) {
+    std::vector<state::Entity> emptied;
+    for (const auto [e, selection] : r.view<const PlacementSelection>().each()) {
+        const auto active = e == object ? placement : InvalidOffset;
+        if (selection.Active == active) continue;
+        r.patch<PlacementSelection>(e, [&](auto &s) { s.Active = active; });
+        if (selection.Placements.empty() && active == InvalidOffset) emptied.push_back(e);
+    }
+    for (const auto e : emptied) r.remove<PlacementSelection>(e);
+}
+} // namespace
+
 void Apply(state::Registry &r, const Action &action) {
     auto merge_bone_sel = [&](state::Entity e, const std::optional<BoneSel> &part, bool additive) {
         const auto sel = part ? BoneSelection::From(*part) : BoneSelection{};
@@ -34,18 +48,25 @@ void Apply(state::Registry &r, const Action &action) {
         Fail(r, "The item to select does not exist");
         return false;
     };
-
     std::visit(
         overloaded{
             [&](Select a) {
                 if (!object(a.Entity)) return;
                 end_box_select_interaction();
-                ::Select(r, a.Entity);
+                if (a.Placement == InvalidOffset) return ::Select(r, a.Entity);
+                ::Select(r, state::Null);
+                r.clear<Active>();
+                r.emplace<PlacementSelection>(a.Entity, std::set{a.Placement}, a.Placement);
             },
             [&](ToggleSelected a) {
                 if (a.Entity == state::Null || !object(a.Entity)) return;
                 end_box_select_interaction();
-                if (r.all_of<Selected>(a.Entity)) r.remove<Selected>(a.Entity);
+                if (a.Placement != InvalidOffset) {
+                    auto selection = r.all_of<PlacementSelection>(a.Entity) ? r.get<const PlacementSelection>(a.Entity) : PlacementSelection{};
+                    if (!selection.Placements.erase(a.Placement)) selection.Placements.insert(a.Placement);
+                    if (selection.Placements.empty() && selection.Active == InvalidOffset) r.remove<PlacementSelection>(a.Entity);
+                    else r.emplace_or_replace<PlacementSelection>(a.Entity, std::move(selection));
+                } else if (r.all_of<Selected>(a.Entity)) r.remove<Selected>(a.Entity);
                 else r.emplace_or_replace<Selected>(a.Entity);
             },
             [&](SelectBone a) {
@@ -57,8 +78,14 @@ void Apply(state::Registry &r, const Action &action) {
                 if (a.Entity == state::Null || !object(a.Entity)) return;
                 end_box_select_interaction();
                 r.clear<Active>();
-                r.emplace<Active>(a.Entity);
-                r.emplace_or_replace<Selected>(a.Entity);
+                if (a.Placement != InvalidOffset) {
+                    if (!r.all_of<PlacementSelection>(a.Entity)) r.emplace<PlacementSelection>(a.Entity);
+                    r.patch<PlacementSelection>(a.Entity, [&](auto &selection) { selection.Placements.insert(a.Placement); });
+                } else {
+                    r.emplace<Active>(a.Entity);
+                    r.emplace_or_replace<Selected>(a.Entity);
+                }
+                SetActivePlacement(r, a.Entity, a.Placement);
             },
             [&](ExtendBoneActive a) {
                 end_box_select_interaction();
@@ -81,7 +108,7 @@ void Apply(state::Registry &r, const Action &action) {
                     ApplyEditSelectionCommand(r, ranges, element, EditSelectionOperation::Clear);
                     for (const auto &range : ranges) nodes::CaptureActiveSelection(r, range.MeshEntity);
                 } else {
-                    r.clear<Selected>();
+                    r.clear<Selected, PlacementSelection>();
                 }
             },
             // GPU selection resolves the rectangle after action application, against the viewport the gesture was emitted in.
@@ -92,15 +119,18 @@ void Apply(state::Registry &r, const Action &action) {
                 const bool bone_mode = r.get<const Interaction>(state::Document).Mode == InteractionMode::Pose || IsBoneEditMode(r);
                 const auto entity = pick ? HitEntity(*pick) : state::Null;
                 const auto part = pick ? HitPart(*pick) : std::nullopt;
+                const auto *placed = pick ? std::get_if<PlacementHit>(&*pick) : nullptr;
+                const auto placement = placed ? placed->Placement : InvalidOffset;
                 if (pick && (bone_mode != part.has_value() || (bone_mode ? !r.all_of<BoneIndex>(entity) : !object(entity)))) return;
-                const auto active = bone_mode ? FindActiveBone(r) : FindActiveEntity(r);
+                const auto *placements = placed ? r.try_get<const PlacementSelection>(entity) : nullptr;
+                const bool active = placed ? placements && placements->Active == placement : entity == (bone_mode ? FindActiveBone(r) : FindActiveEntity(r));
                 if (pick && shift) {
-                    if (active == entity && !bone_mode) Apply(r, ToggleSelected{entity});
+                    if (active && !bone_mode) Apply(r, ToggleSelected{entity, placement});
                     else if (bone_mode) Apply(r, ExtendBoneActive{entity, part, true});
-                    else Apply(r, ExtendActive{entity});
+                    else Apply(r, ExtendActive{entity, placement});
                 } else if (pick || !shift) {
                     if (pick && bone_mode) Apply(r, SelectBone{entity, part, false});
-                    else if (pick) Apply(r, Select{entity});
+                    else if (pick) Apply(r, Select{entity, placement});
                     else Apply(r, DeselectAll{});
                 }
             },
@@ -126,28 +156,29 @@ void Apply(state::Registry &r, const Action &action) {
                     if (!r.all_of<BoneIndex>(e) && !object(e)) return;
                 }
                 if (a.Clear == Clear::BonesOnly) r.clear<BoneSelection>();
-                else if (a.Clear == Clear::All) r.clear<Selected, BoneSelection>();
-                for (const auto e : a.ToSelect()) {
-                    if (r.all_of<BoneIndex>(e)) r.emplace_or_replace<BoneSelection>(e);
-                    else if (!r.all_of<Selected>(e)) r.emplace<Selected>(e);
-                }
-                for (const auto e : a.ToDeselect()) {
+                else if (a.Clear == Clear::All) r.clear<Selected, BoneSelection, PlacementSelection>();
+                const auto place = [&](state::Entity e, bool selected) {
                     if (r.all_of<BoneIndex>(e)) {
-                        if (r.all_of<BoneSelection>(e)) r.remove<BoneSelection>(e);
-                    } else if (r.all_of<Selected>(e)) {
+                        if (selected) r.emplace_or_replace<BoneSelection>(e);
+                        else if (r.all_of<BoneSelection>(e)) r.remove<BoneSelection>(e);
+                    } else if (selected && !r.all_of<Selected>(e)) {
+                        r.emplace<Selected>(e);
+                    } else if (!selected && r.all_of<Selected>(e)) {
                         r.remove<Selected>(e);
                     }
-                }
+                };
+                for (const auto e : a.ToSelect()) place(e, true);
+                for (const auto e : a.ToDeselect()) place(e, false);
                 if (a.NavToActive != state::Null) {
-                    const bool is_bone = r.all_of<BoneIndex>(a.NavToActive);
-                    if (is_bone ? r.all_of<BoneSelection>(a.NavToActive) : r.all_of<Selected>(a.NavToActive)) {
-                        if (is_bone) {
+                    if (r.all_of<BoneIndex>(a.NavToActive)) {
+                        if (r.all_of<BoneSelection>(a.NavToActive)) {
                             r.clear<BoneActive>();
                             r.emplace<BoneActive>(a.NavToActive);
-                        } else {
-                            r.clear<Active>();
-                            r.emplace<Active>(a.NavToActive);
                         }
+                    } else if (r.all_of<Selected>(a.NavToActive)) {
+                        r.clear<Active>();
+                        r.emplace<Active>(a.NavToActive);
+                        SetActivePlacement(r, a.NavToActive, InvalidOffset);
                     }
                 }
             },
@@ -168,9 +199,10 @@ void Apply(state::Registry &r, const Action &action) {
                     ApplyEditSelectionCommand(r, ranges, element, EditSelectionOperation::Fill);
                     for (const auto &range : ranges) nodes::CaptureActiveSelection(r, range.MeshEntity);
                 } else if (interaction_mode == InteractionMode::Object) {
-                    r.clear<Selected>();
+                    // Every object the scene lists is selected, and no placed entity or placement.
+                    r.clear<Selected, PlacementSelection>();
                     const auto scene = FrameScene(r);
-                    for (const auto e : r.view<const ObjectKind>()) {
+                    for (const auto e : r.view<const ObjectKind>(state::Documents)) {
                         if (InScene(r, e, scene)) r.emplace<Selected>(e);
                     }
                 }

@@ -12,7 +12,7 @@ WorkspacePool::WorkspacePool(state::Registry &r, const snapshot::SnapshotEntries
     for (uint32_t i = 0; i < Types.size(); ++i) Ordinals[Types[i]] = i;
 }
 std::span<const std::byte> WorkspacePool::Read(uint64_t slot) {
-    Entries[Types[slot % Types.size()]].ReadWorkspacePage(R, uint32_t(slot / Types.size()), Scratch);
+    Entries[Types[slot % Types.size()]].ReadWorkspacePage(R, TablePage(slot / Types.size()), Scratch);
     return Scratch;
 }
 std::span<const std::byte> WorkspacePool::Encode(const store::Blob &blob) {
@@ -24,12 +24,12 @@ bool WorkspacePool::Decodes(uint64_t slot, std::span<const std::byte> bytes) con
     return Entries[Types[slot % Types.size()]].DecodesWorkspacePage(bytes);
 }
 store::Blob WorkspacePool::Copy(uint64_t slot) {
-    return Entries[Types[slot % Types.size()]].CopyWorkspacePage(R, uint32_t(slot / Types.size()));
+    return Entries[Types[slot % Types.size()]].CopyWorkspacePage(R, TablePage(slot / Types.size()));
 }
 void WorkspacePool::Capture(state::TypeId type, std::span<const state::PageMask> pages) {
     if (Ordinals[type] == UINT32_MAX || R.Resources.get<const snapshot::Retention>().Installing) return;
     for (const auto &page : pages) {
-        const auto slot = uint64_t(page.Page) * Types.size() + Ordinals[type];
+        const auto slot = uint64_t(page.Page / 2u) * Types.size() + Ordinals[type];
         Trie.Capture(slot, 1, this, [](void *p, uint64_t s) -> std::optional<store::Blob> {
             auto value = static_cast<WorkspacePool *>(p)->Copy(s);
             return value.Data ? std::optional{value} : std::nullopt;
@@ -59,7 +59,7 @@ void WorkspacePool::Apply(store::RestorePlan &plan) {
             change.Unchanged = true;
             continue;
         }
-        Entries[Types[change.Slot % Types.size()]].ApplyWorkspacePage(R, uint32_t(change.Slot / Types.size()), change.Incoming);
+        Entries[Types[change.Slot % Types.size()]].ApplyWorkspacePage(R, TablePage(change.Slot / Types.size()), change.Incoming);
         store::FreeBlob(change.Incoming);
     }
     installing = false;

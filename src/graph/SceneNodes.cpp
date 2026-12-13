@@ -12,7 +12,10 @@
 #include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
+#include "scene/Instance.h"
 #include "scene/SceneControlsUi.h"
+#include "scene/SceneGraph.h"
+#include "selection/SelectionComponents.h"
 #include "ui/MaterialEdit.h"
 
 #include <imgui_stdlib.h>
@@ -61,7 +64,7 @@ void DrawGraphNavigation(const state::Registry &r, NodesPanel &panel) {
         SameLine();
         if (Button(SceneLabel(r, FrameScene(r)).c_str())) EnterGraph(panel, state::Null);
     }
-    if (holds_items || !subgraphs.empty() || r.all_of<GraphNodes>(graph) || r.any_of<ArmatureObject, Instance>(graph)) {
+    if (holds_items || !subgraphs.empty() || r.all_of<GraphNodes>(graph) || r.all_of<ArmatureObject>(graph)) {
         const auto owner = holds_items ? GraphRoot(r, graph) : root;
         const auto object = holds_items || r.all_of<Subgraph>(owner) ? state::Null : panel.Canvas.Object;
         const auto button = [&](state::Entity e, std::string label, state::Entity entered, std::vector<state::Entity> path) {
@@ -118,9 +121,6 @@ state::Entity ItemGraph(const state::Registry &r, state::Entity target) {
                 }
         }
     }
-    if (const auto *copy = r.try_get<const CopyOf>(target)) graph = copy->ObjectEntity;
-    const auto parent = ParentOrNull(r, target);
-    if (std::ranges::binary_search(GeneratedBelow(r, parent), target)) graph = parent;
     for (;;) {
         const auto representative = GraphRepresentative(r, graph, target);
         if (representative == target || !r.all_of<SubgraphItems>(representative)) break;
@@ -159,18 +159,28 @@ void FollowActiveNode(const state::Registry &r, NodesPanel &panel) {
 }
 
 namespace {
-// Draws the editor of the field a port promotes, on the entity that holds it: the subgraph's item, or an instance's copy of it.
-void DrawPromotedField(const state::Registry &r, const SubgraphPort &port, state::Entity entity, bool interactive) {
+// Draws the editor of the field a port promotes, as the entity holds it: the subgraph's item, or the entity of an instance's block that stands for it, or the item itself.
+// An edit sets the instance's own value of the port where an instance is given, and else the entity's field.
+void DrawPromotedField(const state::Registry &r, const SubgraphPort &port, state::Entity entity, bool interactive, state::Entity instance = state::Null) {
     const auto &field = std::get<PromotedField>(port.Binding);
     auto update = action::ReadUpdate(r, entity, field.Component, field.Offset);
     if (!update) return TextDisabled("%s (missing field)", port.Name.c_str());
     const auto &range = action::UpdatedField(field.Component, field.Offset).Field;
     std::visit([&]<typename A>(A &value) {
         if constexpr (action::IsUpdate<A>) {
+            const auto gesture = [&](bool changed) {
+                if (instance == state::Null) return ui::Gesture(changed, [&] { return value; });
+                ui::Gesture(changed, [&] {
+                    action::nodes::SetPortValue set{instance, port.Id, {}};
+                    static_assert(sizeof(value.Value) <= sizeof(set.Words));
+                    std::memcpy(set.Words.data(), &value.Value, sizeof(value.Value));
+                    return set;
+                });
+            };
             if constexpr (std::unsigned_integral<decltype(value.Value)>) {
-                if (!range.Labels.empty()) return ui::Gesture(ui::DrawChoice(port.Name.c_str(), value.Value, range.Values, range.Labels) && interactive, [&] { return value; });
+                if (!range.Labels.empty()) return gesture(ui::DrawChoice(port.Name.c_str(), value.Value, range.Values, range.Labels) && interactive);
             }
-            if constexpr (ui::DrawableField<decltype(value.Value)>) ui::Gesture(ui::DrawField(port.Name.c_str(), value.Value, range.Spec) && interactive, [&] { return value; });
+            if constexpr (ui::DrawableField<decltype(value.Value)>) gesture(ui::DrawField(port.Name.c_str(), value.Value, range.Spec) && interactive);
         }
     },
                *update);
@@ -236,7 +246,7 @@ uint32_t UseCount(const UseCounts &uses, SubgraphId id) {
 }
 
 void DrawAnimationTargets(const state::Registry &r, NodesPanel &panel, uint32_t animation) {
-    for (const auto entity : SortedEntities(r.view<const AnimationClips>())) {
+    for (const auto entity : SortedEntities(r.view<const AnimationClips>(state::Stored))) {
         const auto *clip = r.get<const AnimationClips>(entity).Find(animation);
         if (!clip) continue;
         PushID(int(state::Integral(entity)));
@@ -270,7 +280,7 @@ void DrawUsers(const state::Registry &r, NodesPanel &panel, state::Entity item) 
     }
 }
 
-// Draws an instance's subgraph, and the field each port promotes as the instance's copy holds it.
+// Draws an instance's subgraph, and the field each port promotes as the instance shows it: on the entity of its block that stands for the field's entity, or on the subgraph's item where its block has none.
 // An edit of such a field sets the instance's own value of the port.
 void DrawInstance(state::Registry &r, NodesPanel &panel, state::Entity instance) {
     const auto &held = r.get<const Instance>(instance);
@@ -279,7 +289,7 @@ void DrawInstance(state::Registry &r, NodesPanel &panel, state::Entity instance)
     if (Button("Reveal subgraph")) Reveal(r, panel, subgraph);
     SameLine();
     if (Button("Make unique")) action::Emit(action::nodes::MakeUnique{instance});
-    ui::Describe("Make unique", "Make this instance's copies the items of a new subgraph, which edits then change alone.");
+    ui::Describe("Make unique", "Make objects of this instance's own from what it places, as the items of a new subgraph, which edits then change alone.");
     if (Button("Expand")) action::Emit(action::nodes::Expand{instance});
     ui::Describe("Expand", "Replace this instance with copies of its subgraph's items.");
     SameLine();
@@ -287,7 +297,7 @@ void DrawInstance(state::Registry &r, NodesPanel &panel, state::Entity instance)
     ui::Describe("Expand all levels", "Also replace each instance among the copies, at every depth.");
     for (const auto &port : r.get<const SubgraphInterface>(subgraph).Ports) {
         PushID(int(port.Id));
-        DrawPromotedField(r, port, CopyFor(held.Copies, std::get<PromotedField>(port.Binding).Entity), true);
+        DrawPromotedField(r, port, PlacedFor(r, instance, std::get<PromotedField>(port.Binding).Entity), true, instance);
         if (PortValueOf(held, port.Id)) {
             SameLine();
             if (SmallButton("Reset")) action::Emit(action::nodes::ClearPortValue{instance, port.Id});
@@ -367,24 +377,33 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
             ui::Edit{r, entity}.Draw<&ImageLight::Tint>();
         }
     } else {
-        // An object draws its sections after the buttons that open its source and generated instances in the node editor.
-        if (const auto *copy = r.try_get<const CopyOf>(entity)) {
-            Text("Copy of %s", GetName(r, copy->SourceEntity).c_str());
-            if (Button("Reveal source")) Reveal(r, panel, copy->SourceEntity);
-            ui::Describe("Reveal source", "Show the item this copy stands for.");
-            // The fields the instance's subgraph has a port for hold the instance's own value, and an edit of any other field edits the source.
-            std::string own;
-            for (const auto &port : r.get<const SubgraphInterface>(r.get<const Instance>(copy->ObjectEntity).SubgraphEntity).Ports) {
-                if (const auto *field = std::get_if<PromotedField>(&port.Binding); field && field->Entity == copy->SourceEntity) own += (own.empty() ? "" : ", ") + port.Name;
-            }
-            if (own.empty()) TextWrapped("An edit changes %s in every instance.", GetName(r, copy->SourceEntity).c_str());
-            else TextWrapped("This instance's own: %s. Any other edit changes %s in every instance.", own.c_str(), GetName(r, copy->SourceEntity).c_str());
-        }
+        // An instance draws its subgraph and ports before the object's sections.
         if (r.all_of<Instance>(entity)) DrawInstance(r, panel, entity);
-        if (const auto *object = r.try_get<const ObjectGeometry>(entity); object && r.all_of<GraphInstances>(object->Entity)) {
-            if (Button("Inspect generated instances")) EnterGraph(panel, entity);
-        }
         RenderEntityControls(r, entity);
+    }
+}
+} // namespace
+
+namespace {
+// The active placement of the graph of an object's geometry: its object, index, what it places and its transform, with buttons to select the object and to open the subgraph it places.
+void DrawActivePlacement(const state::Registry &r, NodesPanel &nodes) {
+    for (const auto [object, selection] : r.view<const PlacementSelection>().each()) {
+        const auto *placements = PlacementsOf(r, object);
+        if (selection.Active == InvalidOffset || !placements || selection.Active >= placements->Transforms.size()) continue;
+        SeparatorText(std::format("{} placement {}", GetName(r, object), selection.Active).c_str());
+        const bool subgraph = placements->Subgraph != state::Null;
+        TextUnformatted(std::format("{}: {}", subgraph ? "Subgraph" : "Geometry", GetName(r, subgraph ? placements->Subgraph : placements->MeshEntity)).c_str());
+        const auto &transform = placements->Transforms[selection.Active];
+        const auto r_euler = Degrees(EulerAngles(transform.R));
+        TextUnformatted(std::format("Location {:.3f} {:.3f} {:.3f}", transform.P.x, transform.P.y, transform.P.z).c_str());
+        TextUnformatted(std::format("Rotation {:.1f} {:.1f} {:.1f}", r_euler.x, r_euler.y, r_euler.z).c_str());
+        TextUnformatted(std::format("Scale {:.3f} {:.3f} {:.3f}", transform.S.x, transform.S.y, transform.S.z).c_str());
+        if (Button("Select object")) action::Emit(action::selection::Select{object});
+        if (subgraph) {
+            SameLine();
+            if (Button("Open subgraph")) EnterGraph(nodes, placements->Subgraph);
+        }
+        return;
     }
 }
 } // namespace
@@ -402,6 +421,8 @@ void DrawPropertiesPanel(state::Registry &r, NodesPanel &nodes, Panel &panel, bo
             if (active != state::Document && !r.all_of<SubElementOf>(active)) ui::Gesture(InputText("Name", &name), [&] { return action::nodes::RenameItem{active, name}; });
             DrawNodeProperties(r, nodes, active);
             PopID();
+        } else if (active == state::Null) {
+            DrawActivePlacement(r, nodes);
         }
     }
     End();
@@ -533,7 +554,9 @@ bool EnterNode(const state::Registry &r, NodesPanel &panel, state::Entity item) 
         auto path = panel.Canvas.Path;
         path.push_back(item);
         EnterGraph(panel, panel.Canvas.Path.empty() ? GraphOf(r, item) : panel.Canvas.Root, panel.Canvas.Object, std::move(path));
-    } else if (r.all_of<GraphNodes>(item) || r.any_of<Scene, ArmatureObject, SubgraphItems, Instance>(item)) {
+    } else if (const auto *instance = r.try_get<const Instance>(item)) {
+        EnterGraph(panel, instance->SubgraphEntity, state::Null);
+    } else if (r.all_of<GraphNodes>(item) || r.any_of<Scene, ArmatureObject, SubgraphItems>(item)) {
         EnterGraph(panel, item, state::Null);
     } else if (const auto mesh = GetMeshEntity(r, item); r.all_of<GeometryGraph>(mesh)) {
         EnterGraph(panel, mesh, item);
@@ -554,8 +577,8 @@ void DrawSceneNodeMenu(const state::Registry &r, NodesPanel &panel, state::Entit
         if (MenuItem("Expand all levels")) action::Emit(action::nodes::Expand{entity, true});
         if (MenuItem("Instance", nullptr, false, IsSceneSubgraph(r, entity))) action::Emit(action::object::Instantiate{entity});
     }
-    if (entity != state::Document && r.all_of<Instance>(entity)) {
-        if (MenuItem("Enter")) EnterGraph(panel, entity);
+    if (const auto *instance = entity != state::Document ? r.try_get<const Instance>(entity) : nullptr) {
+        if (MenuItem("Enter")) EnterGraph(panel, instance->SubgraphEntity);
         if (MenuItem("Make unique")) action::Emit(action::nodes::MakeUnique{entity});
         if (MenuItem("Expand")) action::Emit(action::nodes::Expand{entity});
         if (MenuItem("Expand all levels")) action::Emit(action::nodes::Expand{entity, true});

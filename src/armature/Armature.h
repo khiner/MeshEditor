@@ -61,10 +61,12 @@ void ConvertBoneChannel(AnimationChannel &, const Transform &rest, bool to_delta
 // For each joint j of skin `skin_slot`: out[j] = bone_pose_world[bone_for_j] * inverse_bind[j], or I4 if the joint maps to no bone.
 void ComputeDeformMatrices(const Armature &, uint32_t skin_slot, std::span<const mat4> bone_pose_world, std::span<mat4> out);
 
-// Blend `pre_local` toward the transform implied by `target_world` at `c.Influence`.
-// Performs calculations in armature-local space after `armature_world_inv` converts the target from world space.
-// Preserves scale from `pre_local`.
-Transform ApplyBoneConstraint(const BoneConstraint &, const Transform &pre_local, const mat4 &parent_pose_world, const mat4 &armature_world_inv, const mat4 &target_world);
+// Applies each constraint of the stack with a target that has a world transform, in order, to `local`, a bone's unconstrained local transform.
+// Performs calculations in armature-local space after `armature_world_inv` converts each target from world space, and preserves the scale of `local`.
+Transform ApplyBoneConstraints(const state::Registry &, const BoneConstraints &, Transform local, const mat4 &parent_pose_world, const mat4 &armature_world_inv);
+
+// Sets the rest position and rotation of each indexed bone, keeping the rest world transform of every other bone.
+void SetRestLocals(Armature &, std::span<const std::pair<uint32_t, Transform>>);
 
 // Returns each bone's display scale, in bone order.
 // A non-leaf bone's scale is the minimum nonzero distance to a child, and a leaf bone takes its parent's scale or 1.0.

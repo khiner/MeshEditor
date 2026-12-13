@@ -1,20 +1,19 @@
-#include "scene/Instance.h"
-
 #include "ContactModel.h"
 #include "ModalEigenSummary.h"
 #include "ModalModes.h"
 #include "TransformMath.h"
 #include "physics/PhysicsTypes.h"
+#include "state/Registry.h"
 
 double ModalDensityRatio(const state::Registry &r, state::Entity e) {
-    const auto *summary = r.try_get<const ModalEigenSummary>(SourceOfCopy(r, e));
+    const auto *summary = r.try_get<const ModalEigenSummary>(e);
     const auto *mat = r.try_get<const AcousticMaterial>(e);
     return summary && mat && summary->SolvedMaterial.Density > 0 ? mat->Properties.Density / summary->SolvedMaterial.Density : 1.0;
 }
 
 void UpdateContactDynamics(state::Registry &r, state::Entity e) {
     const auto *mp = r.try_get<const MassProperties>(e);
-    const auto *modes = r.try_get<const ModalModes>(SourceOfCopy(r, e));
+    const auto *modes = r.try_get<const ModalModes>(e);
     if (!mp || !modes || modes->Positions.empty()) {
         r.remove<ContactDynamics>(e);
         return;

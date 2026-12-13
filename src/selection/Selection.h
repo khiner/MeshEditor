@@ -34,7 +34,7 @@ vec3 EditSelectionCenter(const state::Registry &);
 // The pivot a transform of the current selection turns and scales about: the selection's center, with the active target's rotation.
 StartPivot TransformPivot(const state::Registry &);
 
-// Exclusive select: clears Selected/Active, then selects `e` (null clears everything).
+// Exclusive select: clears Selected, Active and the placement selections, then selects `e` (null clears everything but Active).
 void Select(state::Registry &, state::Entity);
 // Exclusive bone select: clears BoneSelection/BoneActive, then selects `e` (null clears everything).
 void SelectBone(state::Registry &, state::Entity);
@@ -50,7 +50,13 @@ struct BoneHit {
     BoneSel Part{BoneSel::Body};
     bool operator==(const BoneHit &) const = default;
 };
-using SelectionHit = std::variant<ObjectHit, BoneHit>;
+// A placement of the graph of the geometry the object draws, by its index.
+struct PlacementHit {
+    state::EntityRef<ObjectKind> Entity;
+    uint32_t Placement{};
+    bool operator==(const PlacementHit &) const = default;
+};
+using SelectionHit = std::variant<ObjectHit, BoneHit, PlacementHit>;
 inline state::Entity HitEntity(const SelectionHit &hit) {
     return std::visit([](const auto &h) { return h.Entity.Value; }, hit);
 }
@@ -64,7 +70,8 @@ struct ElementHit {
     uint32_t Handle{};
 };
 
-// Resolves raw GPU hits to logical targets, collapsing bone parts and object sub-elements.
+// Resolves the owners of the slots a pick hit to logical targets, collapsing bone parts and object sub-elements.
+// A slot that an Instance shows resolves to the object with the Instance, and a slot of a graph's placement to the placement.
 std::vector<SelectionHit> ResolveHits(state::Registry &, std::span<const state::Entity> raw, bool bone_mode, bool merge_parts = false);
 
 namespace selection {

@@ -28,6 +28,13 @@ EntityStore::~EntityStore() {
 }
 
 void EntityStore::Capture(state::TypeId type, std::span<const state::PageMask> pages) {
+    // The document holds the values of document entities only.
+    std::vector<state::PageMask> documents;
+    if (std::ranges::any_of(pages, [](const state::PageMask &page) { return state::IsDerivedIndex(page.Page * state::Table::PageCount); })) {
+        documents.assign_range(pages | std::views::filter([](const state::PageMask &page) { return !state::IsDerivedIndex(page.Page * state::Table::PageCount); }));
+        if (documents.empty()) return;
+        pages = documents;
+    }
     Workspace.Capture(type, pages);
     if (!R.Restoring)
         if (const auto &pool = Pools[type]) {
@@ -62,11 +69,6 @@ void EntityStore::FinishRestore(std::span<const state::Entity> removed) {
         if (before != state::Null) R.Living.erase(before);
         if (after != state::Null) R.Living.insert(after);
     });
-    R.RestoringEvents = true;
-    for (const auto &[type, e, event] : Changes) {
-        if (event != state::Event::Destroy) state::Notify(R, type, event, e);
-    }
-    R.RestoringEvents = false;
-    R.Restoring = false;
+    state::FinishRestore(R, Changes);
 }
 } // namespace project

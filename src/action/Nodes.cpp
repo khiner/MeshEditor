@@ -7,9 +7,13 @@
 #include "graph/OpNodes.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshStore.h"
+#include "object/ObjectOps.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "scene/Entity.h"
+#include "scene/Instance.h"
+#include "scene/SceneGraph.h"
+#include "scene/SceneGraphOps.h"
 #include "selection/SelectionComponents.h"
 #include "state/EntityReferences.h"
 #include "viewport/InteractionComponents.h"
@@ -546,10 +550,32 @@ void Apply(state::Registry &r, const Action &action) {
                 // The new Source node takes the evaluated record's state where its history step ends, and the mesh keeps drawing it.
                 const auto record = evaluated->StoreId;
                 const auto nodes = NodesOf(r, a.MeshEntity);
-                // Detach published instance lists before destroying the nodes to retain the objects.
-                if (r.all_of<GraphInstances>(a.MeshEntity)) r.replace<GraphInstances>(a.MeshEntity);
+                // Each object drawing the mesh keeps its placements as objects of its own below it: an Empty with an Instance of the subgraph, or a mesh object drawing the instanced mesh.
+                // The owned instanced mesh detaches before the nodes destroy so the objects keep drawing it.
+                if (const auto *placements = r.try_get<const GraphPlacements>(a.MeshEntity)) {
+                    const auto kept = *placements;
+                    r.remove<GraphPlacements>(a.MeshEntity);
+                    for (const auto object : ObjectsDrawing(r, std::array{a.MeshEntity})) {
+                        r.remove<PlacementSelection>(object);
+                        for (const auto &transform : kept.Transforms) {
+                            const auto e = r.create();
+                            r.emplace<Transform>(e, transform);
+                            SetParent(r, e, object);
+                            if (kept.Subgraph != state::Null) {
+                                EmplaceObject(r, e, ObjectType::Empty);
+                                r.emplace<Visibility>(e);
+                                EmplaceUniqueName(r, e, NameStem(GetName(r, kept.Subgraph)));
+                                r.emplace<Instance>(e, kept.Subgraph);
+                            } else {
+                                r.emplace<ObjectGeometry>(e, kept.MeshEntity);
+                                EmplaceObject(r, e, ObjectType::Mesh);
+                            }
+                            ApplyVisibility(r, e);
+                        }
+                    }
+                }
                 if (r.all_of<GraphOwnedMesh>(a.MeshEntity)) r.replace<GraphOwnedMesh>(a.MeshEntity, state::Null);
-                r.remove<GraphInstances, GraphOwnedMesh>(a.MeshEntity);
+                r.remove<GraphOwnedMesh>(a.MeshEntity);
                 const auto source = CreateNode(r, KindOf<Source>);
                 r.emplace<SourceState>(source, store::Hash128{}, record);
                 RootGraph(r, a.MeshEntity, source, KindOf<Source>);

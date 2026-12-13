@@ -1,5 +1,6 @@
 #pragma once
 
+#include "state/DirtySet.h"
 #include "state/Table.h"
 
 #include <bit>
@@ -8,80 +9,59 @@
 namespace state {
 template<typename... C> struct ExcludeList {};
 template<typename... C> inline constexpr ExcludeList<C...> Exclude{};
-template<typename R, typename Ex, typename... C> struct View;
+// The entities a view lists: those that store or show each listed component, those that store each, or the document entities, which store each.
+enum class Listing : uint8_t { Shown,
+                               Stored,
+                               Documents };
+template<Listing L> struct ListingTag {};
+inline constexpr ListingTag<Listing::Stored> Stored{};
+inline constexpr ListingTag<Listing::Documents> Documents{};
+template<typename R, typename Ex, Listing L, typename... C> struct View;
 
 // Entities holding every listed component and none of the excluded ones, joined page by page on the table masks.
-template<typename R, typename... X, typename... C>
-struct View<R, ExcludeList<X...>, C...> : std::ranges::view_interface<View<R, ExcludeList<X...>, C...>> {
+// An entity holds a component it stores or shows, and a view of stored values or of document entities counts a listed component it stores.
+template<typename R, typename... X, Listing L, typename... C>
+struct View<R, ExcludeList<X...>, L, C...> : std::ranges::view_interface<View<R, ExcludeList<X...>, L, C...>> {
     using Driver = std::tuple_element_t<0, std::tuple<C...>>;
-    // Walks the live slots in entity index order.
-    // Slots removed ahead of the cursor are skipped.
-    struct Iterator {
-        using value_type = Entity;
-        using difference_type = std::ptrdiff_t;
-        using iterator_category = std::forward_iterator_tag;
-        static constexpr uint32_t End = UINT32_MAX;
-        View Source{};
-        uint32_t Page{}, Bits{};
-        // Move to the first page at or after Page with live slots.
-        void Seek() {
-            while (Page < Source.pages()) {
-                const auto word = Source.occupied(Page / 64) & (~uint64_t{0} << Page % 64);
-                if (!word) {
-                    Page = (Page / 64 + 1) * 64;
-                    continue;
-                }
-                Page = Page / 64 * 64 + std::countr_zero(word);
-                if ((Bits = Source.mask(Page))) return;
-                ++Page;
-            }
-            Page = End;
-            Bits = 0;
-        }
-        Entity operator*() const { return Source.entity(Page, std::countr_zero(Bits)); }
-        Iterator &operator++() {
-            Bits = (Bits & (Bits - 1)) & Source.mask(Page);
-            if (!Bits) {
-                ++Page;
-                Seek();
-            }
-            return *this;
-        }
-        Iterator operator++(int) {
-            auto old = *this;
-            ++*this;
-            return old;
-        }
-        bool operator==(const Iterator &) const = default;
-    };
+    using Iterator = PageIterator<View>;
     R *Owner{};
     View() = default;
     explicit View(R &r) : Owner(&r) {}
     bool operator==(const View &o) const { return Owner == o.Owner; }
     template<typename T> const Table &table() const { return std::as_const(*Owner).template storage<T>(); }
-    uint32_t pages() const { return std::min({table<C>().pages()...}); }
-    uint64_t occupied(uint32_t word) const { return (table<C>().occupied(word) & ...); }
+    // Whether the view counts the entities that show the component.
+    template<typename T> static constexpr bool ListedShowing = Shown<std::remove_const_t<T>> && L == Listing::Shown;
+    template<typename T, bool Shows> uint32_t Pages() const { return std::max(table<T>().pages(), Shows ? uint32_t(table<T>().Showing.Masks.size()) : 0u); }
+    template<typename T, bool Shows> uint64_t Occupied(uint32_t word) const { return table<T>().occupied(word) | (Shows ? table<T>().Showing.occupied(word) : 0u); }
+    template<typename T, bool Shows> uint32_t Slots(uint32_t page) const { return table<T>().mask(page) | (Shows ? table<T>().Showing.mask(page) : 0u); }
+    uint32_t pages() const { return std::min({Pages<C, ListedShowing<C>>()...}); }
+    uint64_t occupied(uint32_t word) const { return (Occupied<C, ListedShowing<C>>(word) & ...) & (L == Listing::Documents ? DocumentPages : ~uint64_t{0}); }
     uint32_t mask(uint32_t page) const {
-        return (table<C>().mask(page) & ...) & ~(0u | ... | table<X>().mask(page));
+        if constexpr (L == Listing::Documents) {
+            if (IsDerivedIndex(page * Table::PageCount)) return 0u;
+        }
+        return (Slots<C, ListedShowing<C>>(page) & ...) & ~(0u | ... | Slots<X, Shown<std::remove_const_t<X>>>(page));
     }
-    Entity entity(uint32_t page, uint32_t slot) const { return table<Driver>().entity(page, slot); }
+    Entity entity(uint32_t page, uint32_t slot) const {
+        if constexpr (ListedShowing<Driver>) {
+            if (!(table<Driver>().mask(page) >> slot & 1u)) return Owner->EntityAt(page * Table::PageCount + slot);
+        }
+        return table<Driver>().entity(page, slot);
+    }
     bool contains(Entity e) const {
-        return table<Driver>().contains(e) && (mask(Index(e) / Table::PageCount) >> (Index(e) % Table::PageCount) & 1);
+        const bool held = table<Driver>().contains(e) || (ListedShowing<Driver> && Owner->BaseOf(e) != Null);
+        return held && (mask(Index(e) / Table::PageCount) >> (Index(e) % Table::PageCount) & 1);
     }
-    Iterator begin() const {
-        Iterator it{*this};
-        it.Seek();
-        return it;
-    }
+    Iterator begin() const { return Iterator::Begin(*this); }
     Iterator end() const { return {*this, Iterator::End, 0}; }
-    // A single component without exclusions answers from its table.
-    static constexpr bool Direct = sizeof...(C) == 1 && sizeof...(X) == 0;
+    // A single component without exclusions answers from its table, unless the view lists only document entities.
+    static constexpr bool Direct = sizeof...(C) == 1 && sizeof...(X) == 0 && L != Listing::Documents;
     bool empty() const {
-        if constexpr (Direct) return table<Driver>().empty();
+        if constexpr (Direct) return table<Driver>().empty() && (!ListedShowing<Driver> || table<Driver>().Showing.empty());
         else return begin() == end();
     }
     size_t size() const {
-        if constexpr (Direct) return table<Driver>().size();
+        if constexpr (Direct) return table<Driver>().size() + (ListedShowing<Driver> ? table<Driver>().Showing.size() : 0u);
         else {
             size_t n = 0;
             for (auto it = begin(); it != end(); it.Page++, it.Seek()) n += std::popcount(it.Bits);
@@ -98,8 +78,14 @@ struct View<R, ExcludeList<X...>, C...> : std::ranges::view_interface<View<R, Ex
     }
 };
 
+// Calls `fn` with each entity of the view whose index the set marks, joining the view's masks with the set's masks page by page.
+void ForEachMarked(const auto &view, const DirtySet &set, auto &&fn) {
+    set.ForEachPage(~uint64_t{0}, [&](uint32_t page, uint32_t mask) {
+        for (auto slots = view.mask(page) & mask; slots; slots &= slots - 1u) fn(view.entity(page, uint32_t(std::countr_zero(slots))));
+    });
+}
 } // namespace state
 
 namespace std::ranges {
-template<typename R, typename Ex, typename... C> inline constexpr bool enable_borrowed_range<state::View<R, Ex, C...>> = true;
+template<typename R, typename Ex, state::Listing L, typename... C> inline constexpr bool enable_borrowed_range<state::View<R, Ex, L, C...>> = true;
 } // namespace std::ranges

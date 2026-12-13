@@ -14,8 +14,9 @@ inline float4 VisibilitySampleTexture(
     );
 }
 
+// The instance slot of a covered pixel, which discards an uncovered one.
 // With `blend_coverage`, a blended surface covers only where its alpha is positive.
-inline uint CoveredMeshletObject(
+inline uint CoveredMeshletSlot(
     const thread Scene &scene, VisibilityShadingPushConstants pc, uint primitive_id,
     float2 pixel, bool front_facing, bool transmission, bool opaque_layer = false, bool motion_layer = false, bool blend_coverage = false
 ) {
@@ -36,12 +37,12 @@ inline uint CoveredMeshletObject(
     const bool transmission_mask = transmission && material.Unlit == 0u &&
         material.Transmission.Factor > 0.0f;
     const bool point_coverage = topology == uint(MeshPrimitiveTopology::Point);
-    if (!alpha_mask && !transmission_mask && !point_coverage) return resolved.Instance.ObjectId;
+    if (!alpha_mask && !transmission_mask && !point_coverage) return resolved.Draw.FirstInstance;
     // A blended triangle without an opacity texture or corner colors has its material's alpha everywhere.
     if (material.AlphaMode == MaterialAlphaMode::Blend && alpha_mask && !transmission_mask && topology == uint(MeshPrimitiveTopology::Triangle) &&
         material.OpacityTexture.Texture.Slot == InvalidSlot && resolved.Draw.CornerColor.Slot == InvalidSlot) {
         if (material.BaseColorFactor.a <= 0.0f) discard_fragment();
-        return resolved.Instance.ObjectId;
+        return resolved.Draw.FirstInstance;
     }
 
     if (!MeshletCoarse(resolved.Meshlet)) {
@@ -75,5 +76,5 @@ inline uint CoveredMeshletObject(
         }
         if (transmission > 0.0f) discard_fragment();
     }
-    return resolved.Instance.ObjectId;
+    return resolved.Draw.FirstInstance;
 }

@@ -57,7 +57,6 @@ struct BoneDelta {
 
 // Derived on each armature object from its bone deltas and the shared rest pose.
 struct ArmaturePoseState {
-    std::vector<Transform> BoneUserOffset;
     std::vector<mat4> BonePoseWorld;
     std::vector<Range> GpuDeformRanges;
 };

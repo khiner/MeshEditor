@@ -26,7 +26,7 @@ struct SelectionSlots {
 
 // The selection queries below resolve against the viewport's targets, view uniforms, and the display of its frame view.
 
-// Returns box hits in object-id order.
+// Returns the owners of the slots the box hits, in slot order.
 // X-ray display includes occluded objects.
 std::vector<state::Entity> RunBoxSelect(state::Registry &, state::Entity viewport, std::pair<uvec2, uvec2> box_px);
 
@@ -38,7 +38,7 @@ bool SelectionThrough(const state::Registry &, state::Entity viewport);
 uvec2 SelectionPixel(vec2 extent, vec2 fraction);
 std::optional<SelectionHit> PickObject(state::Registry &, state::Entity viewport, uvec2 mouse_px, bool cycle = false);
 
-// Returns click hits sorted by distance, depth, and object id, then advances the 8-bit epoch tag.
+// Returns the owners of the slots a click hits, sorted by distance, depth, and slot, then advances the 8-bit epoch tag.
 std::vector<state::Entity> RunObjectPick(state::Registry &, state::Entity viewport, uvec2 mouse_px, uint32_t radius_px = 0);
 
 // Pick the nearest sound-vertex of an object under the cursor.

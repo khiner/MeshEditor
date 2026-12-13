@@ -216,7 +216,7 @@ inline constexpr std::string_view InstanceRotation = ".instance.rotation", Insta
 struct MeshToPoints {};
 
 struct InstanceOnPoints {
-    state::Entity Prototype{state::Null};
+    state::Entity Subgraph{state::Null};
     vec3 Scale{1, 1, 1};
     quat Rotation{1, 0, 0, 0};
 };
@@ -235,7 +235,7 @@ struct Surface {};
 template<typename K> inline constexpr auto ObjectInput = nullptr;
 template<> inline constexpr auto ObjectInput<ObjectInfo> = &ObjectInfo::Object;
 template<> inline constexpr auto ObjectInput<Boolean> = &Boolean::Space;
-template<> inline constexpr auto ObjectInput<InstanceOnPoints> = &InstanceOnPoints::Prototype;
+template<> inline constexpr auto ObjectInput<InstanceOnPoints> = &InstanceOnPoints::Subgraph;
 
 // A set of data types, one TypeBit each.
 using DataTypes = uint16_t;
@@ -1091,8 +1091,12 @@ inline std::optional<uint16_t> MainSocket(uint16_t kind, SocketDirection directi
     return {};
 }
 
-struct GraphInstances {
-    std::vector<state::Entity> Entities;
+// Persistent on a mesh entity whose graph places instances: the scene subgraph each placement shows, or else the mesh each draws, and each placement's transform.
+// Each object that draws the mesh places them relative to itself.
+struct GraphPlacements {
+    state::Entity Subgraph{state::Null}, MeshEntity{state::Null};
+    std::vector<Transform> Transforms;
+    bool operator==(const GraphPlacements &) const = default;
 };
 
 // The mesh entity has no object, transform or name, and is destroyed when the graph stops instancing its geometry or is removed.
@@ -1376,7 +1380,7 @@ template<> inline constexpr field::SpecTable<graph::Shade> Specs<graph::Shade>{
     {&graph::Shade::Angle, {.Min = 0, .Max = std::numbers::pi, .Unit = FieldUnit::Radians, .Help = "Largest angle between adjacent face normals that shades smooth"}},
 };
 template<> inline constexpr field::SpecTable<graph::InstanceOnPoints> Specs<graph::InstanceOnPoints>{
-    {&graph::InstanceOnPoints::Prototype, {.Help = "Scene subgraph that an instance at each point shows. When empty, use the Instance geometry input."}},
+    {&graph::InstanceOnPoints::Subgraph, {.Help = "Scene subgraph that an instance at each point shows. When empty, use the Instance geometry input."}},
     {&graph::InstanceOnPoints::Scale, {.Help = "Scale of each instance while the Scale input is unlinked"}},
     {&graph::InstanceOnPoints::Rotation, {.Help = "Rotation of each instance while the Rotation input is unlinked"}},
 };

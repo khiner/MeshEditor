@@ -4,12 +4,12 @@
 #include "gpu/ObjectSelectionPushConstants.h"
 
 fragment void SelectionFragment(
-    ObjectIdFragmentVaryings in [[stage_in]],
+    PickIdFragmentVaryings in [[stage_in]],
     device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]],
     constant SceneViewUBO &view [[buffer(BufferIndex_SceneView)]],
     constant ObjectSelectionPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    WriteObjectSelect(bindless, pc.Query, uint2(in.Position.xy), DepthRank(view, in.Position.z), in.ObjectId);
+    WriteObjectSelect(bindless, pc.Query, uint2(in.Position.xy), DepthRank(view, in.Position.z), in.PickId);
 }
 
 fragment void SelectionStrokeFragment(
@@ -19,5 +19,5 @@ fragment void SelectionStrokeFragment(
 ) {
     const Scene scene{bindless, view, theme, workspace};
     ShadeEdgeQuad(in, scene, false, false);
-    WriteObjectSelect(bindless, pc.Query, uint2(in.Position.xy), DepthRank(view, OverlayDepth(scene, in.Position.z)), in.ObjectId);
+    WriteObjectSelect(bindless, pc.Query, uint2(in.Position.xy), DepthRank(view, OverlayDepth(scene, in.Position.z)), in.PickId);
 }

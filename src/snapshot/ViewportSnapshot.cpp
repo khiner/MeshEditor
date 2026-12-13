@@ -24,12 +24,12 @@ template<> ViewCameraState CopyNative(const ViewCameraState &source) {
 void RegisterViewport(Tables &tables) {
     Classify(
         tables,
-        TypeList<ViewportTheme, InterfaceTheme, Interaction, EditMode, AnisotropicFilter, TransformGizmoState, ViewportScene>{},
+        TypeList<ViewportTheme, InterfaceTheme, Interaction, EditMode, AnisotropicFilter, TransformGizmoState, ViewportScene, PlacementSelection>{},
         Concat(TypeList<ActiveViewport, ActionInputs>{}, ViewValues{}),
         TypeList<
             Viewport, EnabledInteractionModes, AdditiveBoxSelectBaseline, ExciteSelectionBaseline,
-            PendingBoneSelection, PendingBoxSelect, PendingViewSetup, BoxSelectState,
-            GizmoInteraction, PendingTransform, StartPivot, StartScreenTransform, StartTransform, StartBoneLength, action::DragFieldStart,
+            PendingBoxSelect, PendingViewSetup, BoxSelectState,
+            GizmoInteraction, PendingTransform, StartPivot, StartScreenTransform, StartTransform, StartBoneLength, StartBoneDelta, action::DragFieldStart,
             TransformRoots, EditPrimaries, SelectionFlags, SelectedKeyframes, OutlinerRows>{}
     );
 }

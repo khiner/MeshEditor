@@ -10,3 +10,4 @@ using GpuSchema = state::Schema<state::GpuBase, state::GpuCount, Transform, View
 template<typename T>
     requires GpuSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = GpuSchema::Of<T>();
+template<> inline constexpr bool state::Shown<Transform> = true;

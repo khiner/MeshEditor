@@ -39,7 +39,7 @@ template<typename C> struct ComponentPage : NativePage {
 
 template<typename C>
 void EmplaceTag(state::Registry &r, state::Entity e, std::span<const std::byte>) {
-    r.emplace_or_replace<C>(e);
+    r.store<C>(e);
 }
 
 template<typename C>
@@ -101,7 +101,7 @@ template<typename C> bool Decode(std::span<const std::byte> bytes, C &value) {
 template<typename C>
 void EmplaceDecoded(state::Registry &r, state::Entity e, std::span<const std::byte> bytes) {
     if constexpr (CustomEmplace<C> != nullptr) CustomEmplace<C>(r, e, bytes);
-    else if (C value{}; Decode(bytes, value)) r.emplace_or_replace<C>(e, std::move(value));
+    else if (C value{}; Decode(bytes, value)) r.store<C>(e, std::move(value));
 }
 
 // Checks the byte encoding against zpp on a value whose bytes count upward, so reordered or resized members differ.
@@ -238,6 +238,7 @@ void Add(Tables &tables) {
     const auto id = state::Type<C>();
     if (std::exchange(tables.Classified[id], true)) throw std::logic_error("Duplicate snapshot component classification");
     constexpr bool Recorded = ComponentRole != Role::Derived;
+    static_assert(ComponentRole == Role::Persistent || !state::Shown<C>, "a shown type is Persistent");
     tables.Comparators[id] = MakeComparator<C, Recorded>();
     if constexpr (Recorded) {
         auto entry = MakeEntry<C>();
@@ -254,7 +255,7 @@ void Add(Tables &tables) {
                 r.remove<C>(previous);
                 if (current != state::Null) {
                     PrepareNative(value);
-                    r.emplace_or_replace<C>(current, std::move(value));
+                    r.store<C>(current, std::move(value));
                 }
             };
             entry.EqualThrough = [](const void *a, const void *b, const std::function<bool(state::Entity, state::Entity)> &match) {
@@ -294,7 +295,7 @@ void Add(Tables &tables) {
             entry.MovePageValue = [](state::Registry &r, state::Entity e, store::Blob &value, uint32_t slot) {
                 auto &native = static_cast<ComponentPage<C> *>(reinterpret_cast<NativePage *>(value.Data))->Values[slot].Value;
                 PrepareNative(native);
-                r.emplace_or_replace<C>(e, std::move(native));
+                r.store<C>(e, std::move(native));
             };
         } else {
             entry.CopyWorkspacePage = [](const state::Registry &r, uint32_t page) {

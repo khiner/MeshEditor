@@ -18,16 +18,14 @@ inline void AppendRange(std::vector<Range> &ranges, Range range) {
 // Rewrites the ranges as ascending disjoint ranges covering the same elements, merging overlapping and touching ones.
 void CoalesceRanges(std::vector<Range> &);
 
-// Copy surviving runs to their compacted positions after removing sorted indices.
-template<typename Index = std::identity>
-inline void ForEachSurvivorRun(Range active, const auto &indices, auto &&copy, Index index_of = {}) {
+// Copy surviving runs to their compacted positions after removing the sorted disjoint ranges.
+inline void ForEachSurvivorRun(Range active, const std::vector<Range> &erased, auto &&copy) {
     auto read = active.Offset, write = active.Offset;
-    for (const auto &entry : indices) {
-        const auto index = std::invoke(index_of, entry);
-        assert(index >= read && index < active.Offset + active.Count);
-        copy(read, write, index - read);
-        write += index - read;
-        read = index + 1u;
+    for (const auto range : erased) {
+        assert(range.Offset >= read && range.Offset + range.Count <= active.Offset + active.Count);
+        copy(read, write, range.Offset - read);
+        write += range.Offset - read;
+        read = range.Offset + range.Count;
     }
     copy(read, write, active.Offset + active.Count - read);
 }

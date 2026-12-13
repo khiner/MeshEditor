@@ -44,10 +44,8 @@ void Destroy(state::Registry &r, state::Entity e) {
 
 void Destroy(state::Registry &r, std::span<const state::Entity> entities) {
     if (entities.empty()) return;
-    const auto expanded = PrepareInstanceRemoval(r, entities);
-    entities = expanded;
-    if (entities.empty()) return;
     const profile::CpuScope scope{"DestroyObjects"};
+    DestroyBlocksOf(r, entities);
     auto &pending = r.Resources.emplace<PendingObjectRemovals>();
     ClearRelationships(r, entities);
     std::vector<state::Entity> destroyed;
@@ -85,21 +83,19 @@ void Destroy(state::Registry &r, std::span<const state::Entity> entities) {
 }
 
 void Reset(PendingObjectRemovals &pending, state::Registry &) { pending = {}; }
-void Reset(PendingSlotRemovals &pending, state::Registry &) { pending = {}; }
+void Reset(PendingSlots &pending, state::Registry &) { pending = {}; }
 
 void ProcessObjectRemovals(state::Registry &r) {
     auto *pending = r.Resources.find<PendingObjectRemovals>();
     if (!pending) return;
     const profile::CpuScope scope{"ProcessObjectRemovals"};
-    while (!pending->Objects.empty() || !pending->Buffers.empty() || !pending->Armatures.empty() || !pending->Dependents.empty()) {
-        auto objects = std::exchange(pending->Objects, {});
-        Destroy(r, objects);
+    while (!pending->Buffers.empty() || !pending->Armatures.empty() || !pending->Dependents.empty()) {
         auto &geometry = pending->Buffers, &armatures = pending->Armatures;
-        for (const auto [_, drawn] : r.view<const ObjectGeometry>().each()) geometry.remove(drawn.Entity);
-        for (const auto [_, collider] : r.view<const ColliderShape>().each()) geometry.remove(collider.MeshEntity);
-        for (const auto [_, arm] : r.view<const ArmatureObject>().each()) armatures.remove(arm.Entity);
-        for (const auto [_, modifier] : r.view<const ArmatureModifier>().each()) armatures.remove(modifier.ArmatureEntity);
-        for (const auto [_, attachment] : r.view<const BoneAttachment>().each()) armatures.remove(attachment.ArmatureEntity);
+        for (const auto [_, drawn] : r.view<const ObjectGeometry>().each()) geometry.erase(drawn.Entity);
+        for (const auto [_, collider] : r.view<const ColliderShape>().each()) geometry.erase(collider.MeshEntity);
+        for (const auto [_, arm] : r.view<const ArmatureObject>().each()) armatures.erase(arm.Entity);
+        for (const auto [_, modifier] : r.view<const ArmatureModifier>().each()) armatures.erase(modifier.ArmatureEntity);
+        for (const auto [_, attachment] : r.view<const BoneAttachment>().each()) armatures.erase(attachment.ArmatureEntity);
         auto removed = std::exchange(pending->Dependents, {});
         removed.append_range(geometry);
         removed.append_range(armatures);

@@ -52,9 +52,11 @@ struct RemoveVertexSamples {
     std::vector<uint32_t> MeshVertices;
     state::Entity Entity{state::Null};
 };
+// An impact on the sound object, or on the entity of the object's block at the node and placement, since an action names no placed entity.
 struct ApplyExciteImpact {
     state::Entity InstanceEntity;
     uint32_t VertexIndex;
+    uint32_t Node{InvalidOffset}, Placement{};
 };
 struct ClearExciteImpacts {};
 

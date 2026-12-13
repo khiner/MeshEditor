@@ -20,12 +20,12 @@ void RegisterScene(Tables &tables) {
     Classify(
         tables,
         TypeList<
-            Instance, CopyOf, Transform, SceneLight, LightLinks, Name, Selected, Active, ObjectKind, Scene, SceneMembership, SubElementOf,
+            Instance, Transform, SceneLight, LightLinks, Name, Selected, Active, ObjectKind, Scene, SceneMembership, SubElementOf,
             ScaleLocked, ObjectGeometry, Hidden, SceneParent, SceneChildren, ObjectExtrasTag, Path, Perspective, Orthographic, TimelineRange,
             TimelinePlayback, TimelineNavigation, TimelineView, TimelineTheme, AnimationClips, Animations, MorphWeightRange, ImageLight, Visibility, UnkeyedPose>{},
         TypeList<>{},
         TypeList<
-            RenderInstance, WorldTransform, ModelsBuffer, LastEvaluatedFrame, PlaybackFrame,
+            PlacedEntities, RenderInstance, WorldTransform, ModelsBuffer, LastEvaluatedFrame, PlaybackFrame,
             PosedLayout, MeshEditWork, MeshVertexOverlays, BoundsRun, TalliedRecord,
             MeshletPositionsDirty, ClusterLodDirty, ClusterLodDemand, MeshDisplayDirty, MeshLayoutDirty, MeshBoundsDirty, SceneBuffers>{}
     );

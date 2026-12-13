@@ -57,7 +57,7 @@ struct SceneBuffers {
 };
 
 // Per-instance GPU data behind one RangeAllocator, so every buffer shares the same instance offsets.
-// The instance operations in GpuBufferOps.h allocate, free and move slots here and in each shown scene's states together.
+// The instance operations in GpuBufferOps.h allocate, free and move slots here, in the slot owners and in each shown scene's states together.
 struct InstanceArena {
     InstanceArena(mtl::BufferContext &ctx);
 
@@ -71,7 +71,9 @@ struct InstanceArena {
     // Zeroes the used sizes and the allocator and keeps the GPU allocations for reuse.
     void Reset();
 
-    mtl::Buffer TransformBuffer, ObjectIdBuffer, BoundsBuffer, RecordBuffer;
+    mtl::Buffer TransformBuffer, BoundsBuffer, RecordBuffer;
+    // The entity whose render instance holds each slot, or null for a slot without an instance.
+    std::vector<state::Entity> Owners;
     RangeAllocator Allocator;
 };
 

@@ -50,7 +50,7 @@ struct MeshletFaceValues {
     float3 FlatWorldNormal;
     uint FaceOverlayFlags, MaterialIndex;
     float WorldScale;
-    uint ObjectId, ElementId;
+    uint ElementId;
 };
 
 // True for a coarse LOD cluster, whose triangles carry no source-triangle or source-face identity.
@@ -113,7 +113,6 @@ inline MeshletFaceValues MeshletCoarseFace(
         0u,
         MeshletPrimitiveMaterialIndex(scene, primitive, draw.InstanceMaterialOffset),
         (abs(scale.x) + abs(scale.y) + abs(scale.z)) / 3.0f,
-        instance.ObjectId,
         0u,
     };
 }
@@ -143,7 +142,6 @@ inline MeshletFaceValues MeshletFace(
             ((element_state & STATE_ACTIVE) != 0u ? 2u : 0u) | (flat_face ? 4u : 0u),
         material_index,
         (abs(scale.x) + abs(scale.y) + abs(scale.z)) / 3.0f,
-        instance.ObjectId,
         scene.FacePickId(draw, face_id),
     };
 }

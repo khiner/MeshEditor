@@ -443,9 +443,18 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     bool identity_changed = false;
     const auto old_motion_count = out.Motion ? out.Motion.Length() / sizeof(RayMotionTransform) : 0u;
     const auto *old_motion = out.Motion ? reinterpret_cast<const RayMotionTransform *>(out.Motion.Contents().data()) : nullptr;
+    // A block's entity takes the identity of its block's object, its node's base and its offset in the block, since a Derived entity's generation wraps.
+    const state::Block *block = nullptr;
+    const auto identity = [&](state::Entity owner) {
+        if (!state::IsDerived(owner)) return state::Integral(owner);
+        if (!block || state::EntitySlot(owner) - block->First >= block->Size()) block = registry.BlockOf(owner);
+        if (!block) return state::Integral(owner);
+        const auto offset = state::EntitySlot(owner) - block->First;
+        return state::Integral(block->Owner) ^ state::Integral(block->Bases[offset / block->Count]) * 0x85ebca6bu ^ (offset + 1u) * 0x9e3779b1u;
+    };
     for (const auto &mapping : mappings) {
         const auto slot = mapping.InstanceSlot;
-        motion[slot].Identity = state::Integral(registry.EntityAt(instances[slot].ObjectId - 1u));
+        motion[slot].Identity = identity(buffers.Instances.Owners[slot]);
         identity_changed |= slot >= old_motion_count || old_motion[slot].Identity != motion[slot].Identity;
     }
     const auto matrix = [](const auto &descriptor) {

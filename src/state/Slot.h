@@ -56,7 +56,7 @@ inline constexpr TypeId SnapshotCount = 1;
 inline constexpr TypeId TimelineCount = 7;
 inline constexpr TypeId UiCount = 1;
 inline constexpr TypeId UsdCount = 2;
-inline constexpr TypeId ViewportCount = 33; // Viewport domain and the root event, panel and main types
+inline constexpr TypeId ViewportCount = 34; // Viewport domain and the root event, panel and main types
 
 inline constexpr TypeId ActionBase = 0;
 inline constexpr TypeId AnimationBase = ActionBase + ActionCount;
@@ -97,6 +97,9 @@ template<TypeId Base, TypeId Count, typename... Ts> struct Schema {
     }
 };
 template<typename T> inline constexpr TypeId Slot = SchemaSize;
+// Whether an entity with a base and no value of the type of its own shows its base's value.
+// Each domain sets it for its types in its <Domain>Schema.h header.
+template<typename T> inline constexpr bool Shown = false;
 template<typename T> consteval TypeId Type() {
     static_assert(Slot<std::remove_cv_t<T>> < SchemaSize, "list this type in its domain's Schema header");
     return Slot<std::remove_cv_t<T>>;

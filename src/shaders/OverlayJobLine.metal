@@ -244,6 +244,5 @@ inline float4 OverlayJobClipVertex(
 
     uint end_class;
     const float4 end = OverlayJobClipVertex(scene, bindless, pc, job, job.FirstElement + thread_index, 1u, end_class);
-    const uint object_id = BindlessBuffer(InstanceRecord, bindless, pc.InstanceSlot)[job.InstanceIndex].ObjectId;
-    EmitStroke(output, thread_index, scene, clip, end, color, true, object_id);
+    EmitStroke(output, thread_index, scene, clip, end, color, true, job.InstanceIndex + 1u);
 }

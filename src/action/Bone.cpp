@@ -4,47 +4,59 @@
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
 #include "object/ObjectOps.h"
-#include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
 #include "selection/Selection.h"
 #include "selection/SelectionComponents.h"
 #include "timeline/Timeline.h"
+#include "viewport/GizmoDrag.h"
+#include "viewport/InteractionComponents.h"
 #include "viewport/ViewportInteractionState.h"
 
 #include <format>
+#include <map>
 #include <unordered_set>
 
 namespace {
-// After AddBone/RemoveBone, reset pose state, resolve animation indices, and re-evaluate the current frame.
+// After AddBone/RemoveBone, publish the armature's structure and re-evaluate the current frame.
 void RebuildBoneStructure(state::Registry &r, state::Entity arm_data_entity) {
-    auto &armature = r.edit<Armature>(arm_data_entity);
-    armature.FinalizeStructure();
-    armature.RecomputeRestWorld();
-
-    for (const auto [object, arm_obj] : r.view<const ArmatureObject>().each()) {
-        if (arm_obj.Entity != arm_data_entity) continue;
-        for (const auto b : arm_obj.BoneEntities) {
-            if (!r.all_of<BoneDelta>(b)) r.emplace<BoneDelta>(b);
-        }
-        if (auto *ps = r.try_edit<ArmaturePoseState>(object)) {
-            ps->BoneUserOffset.assign(armature.Bones.size(), Transform{});
-            ps->BonePoseWorld.assign(armature.Bones.size(), I4);
-        }
-    }
+    r.patch<Armature>(arm_data_entity, [](Armature &armature) {
+        armature.FinalizeStructure();
+        armature.RecomputeRestWorld();
+    });
     r.edit<LastEvaluatedFrame>(state::Document).Value = -1;
 }
 
-// The bone an action edits: the given bone, or else the active bone, as the bone a copy stands for.
-state::Entity EditedBone(const state::Registry &r, state::Entity bone) { return SourceOfCopy(r, bone != state::Null ? bone : FindActiveBone(r)); }
+// The bone an action edits: the given bone, or else the active bone.
+state::Entity EditedBone(const state::Registry &r, state::Entity bone) { return bone != state::Null ? bone : FindActiveBone(r); }
 
-// Gives each armature object that draws the armature and is no copy the entities of its new bones, and returns the bone's entity on the source of `arm_obj_entity`.
+// Writes the position and rotation of the bone's delta from its edited local transform, and keeps the delta's scale.
+// A drag moves the delta it started from by the drag's motion since its start, so the delta holds no effect of the bone's constraints.
+// Any other edit sets the delta's position or rotation where it changes the pose's.
+void CommitBonePose(state::Registry &r, state::Entity bone, const Transform &edited) {
+    const auto &armature = r.get<const Armature>(r.get<const ArmatureObject>(r.get<const SubElementOf>(bone).Parent).Entity);
+    const auto &rest = armature.Bones[r.get<const BoneIndex>(bone).Index].RestLocal;
+    const auto &delta = r.get<const BoneDelta>(bone).Value;
+    const auto edited_delta = AbsoluteToDelta(rest, {edited.P, edited.R, rest.S});
+    const auto next = [&] {
+        if (const auto *start = r.try_get<const StartTransform>(bone)) {
+            const auto &pd = start->ParentDelta;
+            const auto grab = AbsoluteToDelta(rest, {.P = Conjugate(pd.R) * ((start->T.P - pd.P) / pd.S), .R = Conjugate(pd.R) * start->T.R, .S = start->T.S / pd.S});
+            return AbsoluteToDelta(rest, ComposeWithDelta(rest, ComposeWithDelta(r.get<const StartBoneDelta>(bone).Value, AbsoluteToDelta(grab, edited_delta))));
+        }
+        const auto &shown = r.get<const PosedLocal>(bone).Value;
+        return Transform{.P = edited.P != shown.P ? edited_delta.P : delta.P, .R = edited.R != shown.R ? edited_delta.R : delta.R};
+    }();
+    if (next.P != delta.P || next.R != delta.R) r.replace<BoneDelta>(bone, Transform{next.P, next.R, delta.S});
+}
+
+// Gives each document armature object that draws the armature the entities of its new bones, and returns the bone's entity on `arm_obj_entity`.
 // `display_scales` contains every bone's display scale, in bone order.
 state::Entity AddBoneEntity(state::Registry &r, state::Entity arm_obj_entity, BoneId bone_id, std::span<const float> display_scales) {
     const auto data = r.get<const ArmatureObject>(arm_obj_entity).Entity;
     const auto &armature = r.get<const Armature>(data);
-    for (const auto object : SortedEntities(r.view<const ArmatureObject>())) {
-        if (r.get<const ArmatureObject>(object).Entity != data || r.all_of<CopyOf>(object)) continue;
+    for (const auto object : SortedEntities(r.view<const ArmatureObject>(state::Documents))) {
+        if (r.get<const ArmatureObject>(object).Entity != data) continue;
         auto &arm_obj = r.edit<ArmatureObject>(object);
         for (uint32_t index = arm_obj.BoneEntities.size(); index < armature.Bones.size(); ++index) {
             const auto parent = armature.Bones[index].ParentIndex;
@@ -54,7 +66,7 @@ state::Entity AddBoneEntity(state::Registry &r, state::Entity arm_obj_entity, Bo
             arm_obj.BoneEntities.push_back(bone);
         }
     }
-    return r.get<const ArmatureObject>(SourceOfCopy(r, arm_obj_entity)).BoneEntities[*armature.FindBoneIndex(bone_id)];
+    return r.get<const ArmatureObject>(arm_obj_entity).BoneEntities[*armature.FindBoneIndex(bone_id)];
 }
 
 void RemoveBoneEntities(state::Registry &r, state::Entity object, const Armature &armature, std::span<const uint32_t> indices) {
@@ -68,9 +80,12 @@ void RemoveBoneEntities(state::Registry &r, state::Entity object, const Armature
         destroyed.insert(destroyed.end(), {joints.Head, joints.Tail});
         const auto children = Children{&r, bone_entity} | std::ranges::to<std::vector>();
         for (const auto child : children) {
-            const auto ct = *ComposedLocal(r, child);
-            const auto t = ComposeLocalTransforms(bone.RestLocal, ct);
-            PatchEditedLocal(r, child, [&](auto &local) { local = Transform{t.P, t.R, r.all_of<ScaleLocked>(child) ? ct.S : t.S}; });
+            // A child bone's rest composes with the removed bone's in Armature::RemoveBone.
+            if (!r.all_of<BoneIndex>(child)) {
+                const auto ct = *ComposedLocal(r, child);
+                const auto t = ComposeLocalTransforms(bone.RestLocal, ct);
+                CommitEditedLocal(r, child, Transform{t.P, t.R, r.all_of<ScaleLocked>(child) ? ct.S : t.S});
+            }
             SetParent(r, child, grandparent);
         }
         Unlink(r, bone_entity);
@@ -84,6 +99,20 @@ void RemoveBoneEntities(state::Registry &r, state::Entity object, const Armature
     }
 }
 } // namespace
+
+namespace action {
+void CommitEditedLocals(state::Registry &r, std::span<const std::pair<state::Entity, Transform>> edits) {
+    const bool edit_mode = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
+    // Each armature's rests are set once for all its edited bones, since a set keeps the rest world transform of each bone it does not edit.
+    std::map<state::Entity, std::vector<std::pair<uint32_t, Transform>>> rests;
+    for (const auto &[e, edited] : edits) {
+        if (!r.all_of<BoneIndex>(e)) CommitEditedLocal(r, e, edited);
+        else if (edit_mode) rests[r.get<const ArmatureObject>(r.get<const SubElementOf>(e).Parent).Entity].emplace_back(r.get<const BoneIndex>(e).Index, edited);
+        else CommitBonePose(r, e, edited);
+    }
+    for (const auto &[data, edited] : rests) r.patch<Armature>(data, [&](Armature &armature) { SetRestLocals(armature, edited); });
+}
+} // namespace action
 
 namespace action::bone {
 void Apply(state::Registry &r, const Action &action) {
@@ -99,9 +128,10 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto new_id = armature.AddBone("Bone", {}, {.P = (Conjugate(Normalize(arm_wt.R)) * -arm_wt.P) / arm_wt.S});
                 RebuildBoneStructure(r, r.get<ArmatureObject>(arm_obj_entity).Entity);
 
-                AddBoneEntity(r, arm_obj_entity, new_id, ComputeBoneDisplayScales(armature));
+                const auto added = AddBoneEntity(r, arm_obj_entity, new_id, ComputeBoneDisplayScales(armature));
                 r.clear<BoneSelection, BoneActive>();
-                r.emplace_or_replace<PendingBoneSelection>(state::Document, arm_obj_entity, std::vector{new_id}, BoneSelection{false, true, false});
+                r.emplace<BoneSelection>(added, BoneSelection{false, true, false});
+                r.emplace<BoneActive>(added);
             },
             [&](Extrude) {
                 const auto arm_obj_entity = FindArmatureObject(r, FindActiveEntity(r));
@@ -138,10 +168,16 @@ void Apply(state::Registry &r, const Action &action) {
                 r.clear<BoneSelection, BoneActive>();
 
                 const auto display_scales = ComputeBoneDisplayScales(armature);
-                for (const auto id : new_bone_ids) r.replace<BoneDisplayScale>(AddBoneEntity(r, arm_obj_entity, id, display_scales), 0.f);
-                r.emplace_or_replace<PendingBoneSelection>(state::Document, arm_obj_entity, new_bone_ids, BoneSelection{false, true, false});
+                // The new bones are selected at their tips, and the last one becomes active.
+                auto added = state::Null;
+                for (const auto id : new_bone_ids) {
+                    added = AddBoneEntity(r, arm_obj_entity, id, display_scales);
+                    r.replace<BoneDisplayScale>(added, 0.f);
+                    r.emplace<BoneSelection>(added, BoneSelection{false, true, false});
+                }
+                r.emplace<BoneActive>(added);
                 for (const auto idx : updated_parent_indices) {
-                    r.replace<BoneDisplayScale>(SourceOfCopy(r, arm_obj.BoneEntities[idx]), display_scales[idx]);
+                    r.replace<BoneDisplayScale>(arm_obj.BoneEntities[idx], display_scales[idx]);
                 }
                 r.emplace_or_replace<StartScreenTransform>(state::Document, TransformGizmo::TransformType::Translate);
             },
@@ -177,15 +213,21 @@ void Apply(state::Registry &r, const Action &action) {
                 r.clear<BoneSelection, BoneActive>();
 
                 const auto display_scales = ComputeBoneDisplayScales(armature);
-                for (const auto &[orig_entity, new_id] : duplicated) r.replace<BoneDisplayScale>(AddBoneEntity(r, arm_obj_entity, new_id, display_scales), r.get<const BoneDisplayScale>(orig_entity).Value);
-                r.emplace_or_replace<PendingBoneSelection>(state::Document, arm_obj_entity, duplicated | std::views::values | std::ranges::to<std::vector>(), BoneSelection{});
+                // The duplicates are selected, and the last one becomes active.
+                auto added = state::Null;
+                for (const auto &[orig_entity, new_id] : duplicated) {
+                    added = AddBoneEntity(r, arm_obj_entity, new_id, display_scales);
+                    r.replace<BoneDisplayScale>(added, r.get<const BoneDisplayScale>(orig_entity).Value);
+                    r.emplace<BoneSelection>(added, BoneSelection{});
+                }
+                r.emplace<BoneActive>(added);
 
                 r.emplace_or_replace<StartScreenTransform>(state::Document, TransformGizmo::TransformType::Translate);
             },
             [&](const ClearSelectedTransforms &a) {
                 if (FindArmatureObject(r, FindActiveEntity(r)) == state::Null) return;
                 for (const auto b : r.view<const BoneSelection, const BoneDelta>()) {
-                    r.patch<BoneDelta>(SourceOfCopy(r, b), [&](auto &delta) {
+                    r.patch<BoneDelta>(b, [&](auto &delta) {
                         if (a.Position) delta.Value.P = {};
                         if (a.Rotation) delta.Value.R = {};
                         if (a.Scale) delta.Value.S = vec3{1};
@@ -203,8 +245,8 @@ void Apply(state::Registry &r, const Action &action) {
                 if (to_delete.empty()) return;
 
                 const auto data = arm_obj.Entity;
-                for (const auto object : SortedEntities(r.view<const ArmatureObject>())) {
-                    if (r.get<const ArmatureObject>(object).Entity == data && !r.all_of<CopyOf>(object)) RemoveBoneEntities(r, object, armature, to_delete);
+                for (const auto object : SortedEntities(r.view<const ArmatureObject>(state::Documents))) {
+                    if (r.get<const ArmatureObject>(object).Entity == data) RemoveBoneEntities(r, object, armature, to_delete);
                 }
                 for (const auto idx : to_delete) armature.RemoveBone(armature.Bones[idx].Id);
                 RebuildBoneStructure(r, data);
@@ -212,7 +254,8 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const SetEditHeadTailRoll &a) {
                 const auto e = EditedBone(r, a.BoneEntity);
-                r.patch<PosedLocal>(e, [&](auto &posed) { posed.Value.P = a.LocalP; posed.Value.R = a.LocalR; });
+                const std::pair edit{e, Transform{.P = a.LocalP, .R = a.LocalR}};
+                CommitEditedLocals(r, {&edit, 1});
                 r.replace<BoneDisplayScale>(e, a.DisplayScale);
             },
             [&](const SetConstraintTarget &a) {

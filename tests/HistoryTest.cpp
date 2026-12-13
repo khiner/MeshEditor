@@ -104,7 +104,7 @@ constexpr std::array<std::string_view, size_t(WalkStep::Count)> WalkStepNames{
 };
 
 // The rules a walk reaches at least once, each counted at a step that exercises it.
-constexpr std::array WalkRules{"index reuse", "fresh identity", "kind change", "name collision", "loop in parents", "viewport removal", "look through", "rejected", "cancelled"};
+constexpr std::array WalkRules{"index reuse", "fresh identity", "kind change", "name collision", "loop in parents", "viewport removal", "look through", "rejected", "cancelled", "nested port value"};
 
 // The MaterialX nodes a geometry graph offers, in name order.
 const std::vector<std::string_view> &GeometryOps() {
@@ -236,7 +236,8 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         }
         const auto &generations = fresh_generation.at(node);
         for (const auto e : alive) {
-            if (state::Index(e) < generations.size() && generations[state::Index(e)] != 0u) {
+            // A Derived entity's generation wraps, so only a document index returns at a later generation.
+            if (!state::IsDerived(e) && state::Index(e) < generations.size() && generations[state::Index(e)] != 0u) {
                 expect(state::Generation(e) >= generations[state::Index(e)]) << at() << "index" << state::Index(e);
                 ++reached["index reuse"];
             }
@@ -309,7 +310,8 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         return true;
     };
     const auto pick = [&](const auto &entities) { return entities.empty() ? state::Null : entities[below(entities.size())]; };
-    const auto objects = [&] { return SortedEntities(r.view<const ObjectKind>()); };
+    // The document objects, since an action names no placed entity.
+    const auto objects = [&] { return SortedEntities(r.view<const ObjectKind>(state::Documents)); };
     const auto viewports = [&] { return SortedEntities(r.view<const ViewportScene>()); };
     // The meshes whose graphs the walk edits, and the graphs it edits: theirs and the user subgraphs'.
     const auto meshes = [&] { return SortedEntities(r.view<const graph::GeometryGraph>()); };
@@ -317,7 +319,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
     const auto select_mesh = [&] {
         const auto edited = meshes();
         std::vector<state::Entity> drawn;
-        for (const auto [e, geometry] : r.view<const ObjectGeometry>().each())
+        for (const auto [e, geometry] : r.view<const ObjectGeometry>(state::Documents).each())
             if (std::ranges::contains(edited, geometry.Entity)) drawn.push_back(e);
         std::ranges::sort(drawn);
         const auto object = pick(drawn);
@@ -385,7 +387,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
     // A random object with an Instance, placed in a scene, which is a new one when the document has none.
     const auto some_instance = [&] {
         auto instances = SortedEntities(r.view<const Instance>());
-        std::erase_if(instances, [&](state::Entity e) { return r.all_of<CopyOf>(e) || !RootMembership(r, e) || ParentOrNull(r, e) != state::Null; });
+        std::erase_if(instances, [&](state::Entity e) { return !RootMembership(r, e) || ParentOrNull(r, e) != state::Null; });
         if (!instances.empty()) return pick(instances);
         const auto subgraph = some_scene_subgraph();
         return subgraph != state::Null && attempt(action::object::Instantiate{subgraph}) ? FindActiveEntity(r) : state::Null;
@@ -622,8 +624,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                         if (ParentOrNull(r, child) == parent) {
                             f.Do(action::selection::Select{parent});
                             f.Do(action::selection::ExtendActive{child});
-                            // An instance's copy parents through its source, so only two plain objects make a known loop.
-                            loop = !r.any_of<CopyOf>(child) && !r.any_of<CopyOf>(parent);
+                            loop = true;
                         }
                     }
                     return parent_to_active(loop);
@@ -734,8 +735,18 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     return subgraph != state::Null && expose_position(subgraph);
                 }
                 case WalkStep::InstancePortValue: {
-                    // An instance's own value of a port, set at the port or through the field of its copy, or cleared.
-                    const auto instance = some_instance();
+                    // An instance's own value of a port, set at the port, or cleared, on an instance in a scene or on one a scene subgraph holds, whose value reaches the blocks placing that subgraph.
+                    // A nested instance is made where none is, by collapsing an instance into a subgraph that a new instance places.
+                    const auto some_nested = [&] {
+                        auto nested = SortedEntities(r.view<const Instance>(state::Documents));
+                        std::erase_if(nested, [&](state::Entity e) { return !IsSceneSubgraph(r, SubgraphHolding(r, e)); });
+                        if (!nested.empty()) return pick(nested);
+                        const auto inner = some_instance();
+                        if (inner == state::Null || !attempt(Collapse{FrameScene(r), {inner}})) return state::Null;
+                        return attempt(action::object::Instantiate{SubgraphHolding(r, inner)}) ? inner : state::Null;
+                    };
+                    const bool nests = below(2) == 0u;
+                    const auto instance = nests ? some_nested() : some_instance();
                     if (instance == state::Null) return false;
                     // An instance whose subgraph has no port takes one for the position of an object the subgraph holds.
                     const auto subgraph = r.get<const Instance>(instance).SubgraphEntity;
@@ -743,17 +754,17 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     const auto &ports = r.get<const graph::SubgraphInterface>(subgraph).Ports;
                     const auto port = ports[below(ports.size())].Id;
                     const vec3 position{coordinate(), coordinate(), coordinate()};
-                    const auto copy = CopyFor(r.get<const Instance>(instance).Copies, std::get<graph::PromotedField>(graph::PortOf(r, instance, port)->Binding).Entity);
-                    const auto held = [&] { return r.get<const Transform>(copy).P; };
-                    switch (below(3)) {
-                        case 0u: return attempt(ClearPortValue{instance, port});
-                        case 1u: {
-                            std::array<uint32_t, 4> words{};
-                            std::memcpy(words.data(), &position, sizeof(position));
-                            return attempt(SetPortValue{instance, port, words}) && (expect(held() == position) << at(), true);
-                        }
-                        default: return attempt(action::UpdateOf<&Transform::P>(copy, position)) && (expect(held() == position) << at(), true);
-                    }
+                    // The member a port value sets is an entity of the instance's block, so its entity is read after the value is set.
+                    // A nested instance has no block, and the copies check covers the blocks of the instances placing it.
+                    const auto member = std::get<graph::PromotedField>(graph::PortOf(r, instance, port)->Binding).Entity;
+                    const auto held = [&] { return !r.all_of<PlacedEntities>(instance) || r.get<const Transform>(PlacedFor(r, instance, member)).P == position; };
+                    const bool done = below(3) == 0u ? attempt(ClearPortValue{instance, port}) : [&] {
+                        std::array<uint32_t, 4> words{};
+                        std::memcpy(words.data(), &position, sizeof(position));
+                        return attempt(SetPortValue{instance, port, words}) && (expect(held()) << at(), true);
+                    }();
+                    if (done && nests) ++reached["nested port value"];
+                    return done;
                 }
                 case WalkStep::AddNode: {
                     const auto graph = pick(graphs());
@@ -1441,23 +1452,6 @@ void TestHistory() {
         expect(boost::ut::fatal(empty == bone && r.get<const ObjectGeometry>(empty).Entity == bone_mesh));
         const auto branch = *f.P->History.Present;
         for (const auto node : {rig, branch, rig}) f.Navigate(node);
-    });
-    // Deleting a copy deletes the item it stands for, and with it each copy of that item, through copies of copies.
-    Scenario(f, other, "nested occurrence removal", [](HistoryFixture &f) {
-        const auto parent = f.AddEmpty("Thing"), child = f.AddEmpty("Other");
-        f.Do(action::selection::Select{child});
-        f.Do(action::selection::ExtendActive{parent});
-        f.Do(action::object::ParentToActive{});
-        f.Do(action::selection::Select{parent});
-        const auto inner = f.Instantiate(parent);
-        const auto outer = f.Instantiate(inner);
-        const auto copies = f.R.get<const Instance>(outer).Copies;
-        const auto occurrence = std::ranges::find_if(copies, [&](const auto &pair) { return SourceOfCopy(f.R, pair.CopyEntity) == child; })->CopyEntity;
-        f.Do(action::selection::Select{occurrence});
-        f.Do(action::object::Delete{});
-        expect(!f.R.valid(child) && !f.R.valid(occurrence));
-        // The inner instance keeps its copy of the parent, and the outer one its copies of the inner instance and of that copy.
-        expect(f.R.get<const Instance>(inner).Copies.size() == 1u && f.R.get<const Instance>(outer).Copies.size() == 2u);
     });
     // The default seed's walk reaches every rule and completes every vocabulary entry.
     for (auto seed = WalkSeeds[0]; seed <= WalkSeeds[1]; ++seed) {

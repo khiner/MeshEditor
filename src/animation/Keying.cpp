@@ -1,8 +1,8 @@
 #include "animation/Keying.h"
-#include "scene/Instance.h"
 
 #include "animation/Clips.h"
 #include "animation/Fields.h"
+#include "state/Registry.h"
 #include "timeline/Timeline.h"
 
 #include <cmath>
@@ -63,7 +63,7 @@ bool FieldChanged(const state::Registry &r, state::Entity e, const AnimationChan
 // Call `fn` for active channels whose field value differs from evaluation at `seconds`.
 // Stop when `fn` returns true.
 void ForEachChanged(const state::Registry &r, float seconds, auto &&fn) {
-    for (const auto [entity, clips] : r.view<const AnimationClips>().each()) {
+    for (const auto [entity, clips] : r.view<const AnimationClips>(state::Stored).each()) {
         const auto *clip = ActiveClip(r, clips);
         if (!clip) continue;
         for (const auto &channel : clip->Channels) {
@@ -78,11 +78,11 @@ float FrameSeconds(const state::Registry &r, int frame) {
 }
 
 ChannelState QueryChannel(const state::Registry &r, const KeyTarget &key, float seconds) {
-    const auto *clips = ClipsOf(r, key.Entity);
+    const auto *clips = r.try_get<const AnimationClips>(key.Entity);
     const auto *clip = clips ? ActiveClip(r, *clips) : nullptr;
     const auto *channel = clip ? FindChannel(*clip, key.Target) : nullptr;
     if (!channel) return {};
-    return {.HasChannel = true, .KeyAtFrame = FindKey(channel->Times, seconds).second, .Changed = FieldChanged(r, SourceOfCopy(r, key.Entity), *channel, seconds)};
+    return {.HasChannel = true, .KeyAtFrame = FindKey(channel->Times, seconds).second, .Changed = FieldChanged(r, key.Entity, *channel, seconds)};
 }
 
 void InsertKey(state::Registry &r, const KeyTarget &key, float seconds) {
@@ -135,7 +135,7 @@ bool AnyChanged(const state::Registry &r, float seconds) {
 }
 
 void RestoreRest(state::Registry &r, uint32_t from, uint32_t to) {
-    for (const auto [entity, clips] : r.view<const AnimationClips>().each()) {
+    for (const auto [entity, clips] : r.view<const AnimationClips>(state::Stored).each()) {
         const auto *leaving = clips.Find(from);
         if (!leaving) continue;
         const auto *entering = clips.Find(to);

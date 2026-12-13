@@ -7,6 +7,8 @@ namespace state {
 struct PageMask;
 }
 namespace project {
+// The table page of the document page, since document entities hold the even pages.
+inline uint32_t TablePage(uint64_t page) { return uint32_t(page) * 2u; }
 // One trie over workspace component pages, including values retained for absent owners.
 struct WorkspacePool {
     WorkspacePool(state::Registry &, const snapshot::SnapshotEntries &);

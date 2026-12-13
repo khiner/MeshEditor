@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/Element.h"
 #include "gpu/InteractionMode.h"
 
 #include <numbers>

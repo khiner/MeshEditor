@@ -50,6 +50,7 @@ void Track(EntityNameCounts &names, std::string_view name) {
     else names.Suffixes.emplace(parsed->Stem, std::multiset{parsed->Suffix});
 }
 
+// The counts hold stored names, which the handlers observe, since a shown name equals its base's.
 void TrackName(state::Registry &r, state::Entity e) {
     if (auto *names = r.Resources.find<EntityNameCounts>()) Track(*names, r.get<const Name>(e).Value);
 }
@@ -86,7 +87,7 @@ Name &EmplaceUniqueName(state::Registry &r, state::Entity e, std::string_view pr
     auto &names = r.Resources.get<EntityNameCounts>();
     if (names.Stale) {
         Reset(names, r);
-        for (const auto &[_, name] : r.view<const Name>().each()) Track(names, name.Value);
+        for (const auto &[_, name] : r.view<const Name>(state::Stored).each()) Track(names, name.Value);
     }
     if (!names.Counts.contains(prefix)) return r.emplace<Name>(e, std::string{prefix});
     const auto it = names.Suffixes.find(prefix);

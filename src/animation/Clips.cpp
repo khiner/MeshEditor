@@ -3,7 +3,7 @@
 
 #include "animation/Fields.h"
 #include "scene/Entity.h"
-#include "scene/Instance.h"
+#include "state/Registry.h"
 
 #include <set>
 
@@ -42,9 +42,6 @@ void CanonicalizeImportedMaterialChannels(AnimationClip &clip) {
 }
 } // namespace
 
-const AnimationClips *ClipsOf(const state::Registry &r, state::Entity e) {
-    return r.try_get<const AnimationClips>(SourceOfCopy(r, e));
-}
 void InstallImportedChannels(state::Registry &r, uint32_t animation, std::span<std::pair<state::Entity, AnimationChannel>> channels) {
     std::set<state::Entity> material_owners;
     for (auto &[entity, channel] : channels) {
@@ -55,14 +52,6 @@ void InstallImportedChannels(state::Registry &r, uint32_t animation, std::span<s
         clip->Channels.push_back(std::move(channel));
     }
     for (const auto entity : material_owners) CanonicalizeImportedMaterialChannels(*r.edit<AnimationClips>(entity).Find(animation));
-}
-
-std::vector<state::Entity> AnimatedEntities(const state::Registry &r) {
-    auto entities = SortedEntities(r.view<const AnimationClips>());
-    for (const auto e : r.view<const CopyOf>())
-        if (ClipsOf(r, e)) entities.push_back(e);
-    std::ranges::sort(entities);
-    return entities;
 }
 
 const AnimationClip *ActiveClip(const state::Registry &r, const AnimationClips &clips) {
@@ -100,7 +89,7 @@ void EvaluateChannel(const AnimationChannel &channel, float seconds, std::span<f
 
 float LastKeySeconds(const state::Registry &r, std::optional<uint32_t> animation) {
     float end = 0;
-    for (const auto [_, clips] : r.view<const AnimationClips>().each()) {
+    for (const auto [_, clips] : r.view<const AnimationClips>(state::Stored).each()) {
         for (const auto &clip : clips.Clips) {
             if (animation && clip.Animation != *animation) continue;
             for (const auto &channel : clip.Channels) {
@@ -112,7 +101,7 @@ float LastKeySeconds(const state::Registry &r, std::optional<uint32_t> animation
 }
 
 uint8_t PosedTransformComponents(const state::Registry &r, state::Entity e) {
-    const auto *clips = r.all_of<Animations>(state::Document) ? ClipsOf(r, e) : nullptr;
+    const auto *clips = r.all_of<Animations>(state::Document) ? r.try_get<const AnimationClips>(e) : nullptr;
     const auto *clip = clips ? ActiveClip(r, *clips) : nullptr;
     if (!clip) return 0;
     uint8_t mask = 0;

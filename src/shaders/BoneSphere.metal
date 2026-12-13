@@ -5,7 +5,7 @@
 #include "gpu/OverlayDispatch.h"
 
 inline BoneSphereVaryings BoneSphereMeshVertexAt(
-    const thread Scene &scene, DrawData draw, uint object_id, uint vertex_id
+    const thread Scene &scene, DrawData draw, uint vertex_id
 ) {
     const uint idx = scene.ExtrasVertex(draw, vertex_id);
     const Vertex vert = scene.Vertices(draw.VertexSlot)[scene.VertexAddress(draw, idx)];
@@ -25,7 +25,7 @@ inline BoneSphereVaryings BoneSphereMeshVertexAt(
     return {
         .Position = scene.ViewProj() * float4(bb.world_pos, 1.0f),
         .SphereCenter = (view_matrix * float4(bb.center, 1.0f)).xyz,
-        .ObjectId = object_id,
+        .PickId = draw.FirstInstance + 1u,
         .ViewPos = (view_matrix * float4(bb.world_pos, 1.0f)).xyz,
         .BoneColor = float4(bone_solid, 1.0f),
         .StateColor = float4(hint_color * hint_color * 0.1f, 1.0f),
@@ -53,7 +53,7 @@ using BoneSphereMeshOutput = metal::mesh<BoneSphereVaryings, void, uint(OverlayD
 
     output.set_vertex(
         thread_index,
-        BoneSphereMeshVertexAt(scene, work.Draw, work.Instance.ObjectId, thread_index)
+        BoneSphereMeshVertexAt(scene, work.Draw, thread_index)
     );
     output.set_index(thread_index, thread_index);
 }

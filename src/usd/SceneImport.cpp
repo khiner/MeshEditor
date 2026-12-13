@@ -599,7 +599,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         const auto &points = std::get<PointInstancer>(scene.Nodes[n].Content).Points[p];
         const auto mesh_entity = instancer_meshes[i];
         const auto node = loader.AppendNode(mesh_entity, graph::KindOf<graph::InstanceOnPoints>);
-        r.patch<graph::InstanceOnPoints>(node, [&](auto &instances) { instances.Prototype = subgraphs[points.Prototype]; });
+        r.patch<graph::InstanceOnPoints>(node, [&](auto &instances) { instances.Subgraph = subgraphs[points.Prototype]; });
         loader.LinkAttribute(mesh_entity, node, "Rotation", "orientations", mx::Type::Vector4, {0u, 0u, 0u, std::bit_cast<uint32_t>(1.f)});
         loader.LinkAttribute(mesh_entity, node, "Scale", "scales", mx::Type::Vector3, {std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f)});
         // The object takes the prim names of the instancer and the prototype.
@@ -797,7 +797,7 @@ std::expected<void, std::string> SelectVariant(state::Registry &r, state::Entity
     // The document's objects of the root's prims, by path.
     std::map<std::string, state::Entity> placed;
     const auto collect = [&](this const auto &self, state::Entity e) -> void {
-        if (r.any_of<SubElementOf, CopyOf>(e)) return;
+        if (r.any_of<SubElementOf>(e)) return;
         placed.emplace(PrimPathOf(r, e), e);
         for (const auto child : ::Children{&r, e}) self(child);
     };

@@ -51,7 +51,14 @@ std::optional<SelectionHit> PickObject(state::Registry &r, state::Entity viewpor
     if (hits.empty()) return {};
     if (!cycle) return hits.front();
     const auto *bs = r.try_get<const BoneSelection>(active);
-    auto it = std::ranges::find_if(hits, [&](const SelectionHit &h) { return HitEntity(h) == active && (!HitPart(h) || (bs && bs->Has(*HitPart(h)))); });
+    const auto is_active = [&](const SelectionHit &h) {
+        if (const auto *placement = std::get_if<PlacementHit>(&h)) {
+            const auto *selection = r.try_get<const PlacementSelection>(placement->Entity.Value);
+            return selection && selection->Active == placement->Placement;
+        }
+        return HitEntity(h) == active && (!HitPart(h) || (bs && bs->Has(*HitPart(h))));
+    };
+    auto it = std::ranges::find_if(hits, is_active);
     return it != hits.end() && ++it != hits.end() ? *it : hits.front();
 }
 
@@ -434,29 +441,30 @@ void ReserveObjectPicking(state::Registry &r, uint32_t count) {
     slots.SetBuffer(selection.ObjectBoxBitset, *buffers.ObjectBoxBitset);
 }
 
+// A pick reports instance slots, each by its pick ID, the slot plus one.
 uint32_t PrepareObjectQuery(state::Registry &r) {
-    const uint32_t next_object_id = r.EntityCapacity() + 1;
-    if (next_object_id <= 1) return 0;
-    const uint32_t max_object_id = std::min(next_object_id - 1, GpuBuffers::MaxSelectableObjects);
-    ReserveObjectPicking(r, max_object_id);
-    return max_object_id;
+    const auto slot_count = uint32_t(r.Resources.get<const GpuBuffers>().Instances.Owners.size());
+    if (slot_count == 0) return 0;
+    const uint32_t max_slots = std::min(slot_count, GpuBuffers::MaxSelectableObjects);
+    ReserveObjectPicking(r, max_slots);
+    return max_slots;
 }
 
-void ForEachHitObject(const state::Registry &r, std::span<const uint32_t> bits, uint32_t max_object_id, auto &&fn) {
-    for (uint32_t word = 0; word < (max_object_id + 31) / 32; ++word) {
+void ForEachHitSlot(const state::Registry &r, std::span<const uint32_t> bits, uint32_t max_slots, auto &&fn) {
+    const auto &owners = r.Resources.get<const GpuBuffers>().Instances.Owners;
+    for (uint32_t word = 0; word < (max_slots + 31) / 32; ++word) {
         for (auto set = bits[word]; set; set &= set - 1u) {
-            const uint32_t index = word * 32 + std::countr_zero(set);
-            if (index >= max_object_id) break;
-            const auto entity = r.EntityAt(index);
-            if (r.all_of<RenderInstance>(entity)) fn(index, entity);
+            const uint32_t slot = word * 32 + std::countr_zero(set);
+            if (slot >= max_slots) break;
+            if (const auto owner = owners[slot]; owner != state::Null) fn(slot, owner);
         }
     }
 }
 } // namespace
 
 std::vector<state::Entity> RunObjectPick(state::Registry &r, state::Entity viewport, uvec2 mouse_px, uint32_t radius_px) {
-    const uint32_t max_object_id = PrepareObjectQuery(r);
-    if (max_object_id == 0) return {};
+    const uint32_t max_slots = PrepareObjectQuery(r);
+    if (max_slots == 0) return {};
     const auto &sel_slots = r.Resources.get<const SelectionSlots>();
     auto &buffers = r.Resources.get<GpuBuffers>();
     const profile::CpuScope scope{"RunObjectPick"};
@@ -467,12 +475,12 @@ std::vector<state::Entity> RunObjectPick(state::Registry &r, state::Entity viewp
     }
     const uint32_t epoch_inv = buffers.ObjectPickEpochTag--;
 
-    std::ranges::fill(buffers.ObjectPickSeenBitset.GetMutableSpan<uint32_t>({0, (max_object_id + 31) / 32}), 0u);
+    std::ranges::fill(buffers.ObjectPickSeenBitset.GetMutableSpan<uint32_t>({0, (max_slots + 31) / 32}), 0u);
     SubmitSelectionPasses(r, [&](mtl::PassChain &chain) {
         RenderSelectionPickPass(
             r, r.get<const Viewport>(viewport), chain,
             ObjectSelectQuery{
-                .MaxId = max_object_id,
+                .MaxId = max_slots,
                 .TargetPx = mouse_px,
                 .RadiusSq = radius_px * radius_px,
                 .EpochInv = epoch_inv,
@@ -487,41 +495,38 @@ std::vector<state::Entity> RunObjectPick(state::Registry &r, state::Entity viewp
         uint32_t DistSq;
         uint32_t Layer;
         uint32_t Depth;
-        state::Entity Entity;
+        uint32_t Slot;
         auto operator<=>(const SortedHit &) const = default;
     };
 
     const auto keys = buffers.ObjectPickKeys.GetSpan<uint32_t>();
     std::vector<SortedHit> hits;
-    ForEachHitObject(r, buffers.ObjectPickSeenBitset.GetSpan<uint32_t>(), max_object_id, [&](uint32_t index, state::Entity entity) {
-        const uint32_t packed_key = keys[index];
+    ForEachHitSlot(r, buffers.ObjectPickSeenBitset.GetSpan<uint32_t>(), max_slots, [&](uint32_t slot, state::Entity owner) {
+        const uint32_t packed_key = keys[slot];
         if ((packed_key >> 24) != epoch_inv) return;
-        const uint32_t layer = r.any_of<BoneIndex, BoneSubPartOf>(entity) ? 0u : 1u;
-        hits.emplace_back(SortedHit{(packed_key >> 16) & 0xffu, layer, packed_key & 0xffffu, entity});
+        const uint32_t layer = r.any_of<BoneIndex, BoneSubPartOf>(owner) ? 0u : 1u;
+        hits.emplace_back(SortedHit{(packed_key >> 16) & 0xffu, layer, packed_key & 0xffffu, slot});
     });
     std::ranges::sort(hits);
 
-    std::vector<state::Entity> entities;
-    entities.reserve(hits.size());
-    for (const auto &hit : hits) entities.emplace_back(hit.Entity);
-    return entities;
+    return hits | std::views::transform([&](const SortedHit &hit) { return buffers.Instances.Owners[hit.Slot]; }) | std::ranges::to<std::vector>();
 }
 
 std::vector<state::Entity> RunBoxSelect(state::Registry &r, state::Entity viewport_entity, std::pair<uvec2, uvec2> box_px) {
     const auto [box_min, box_max] = box_px;
     if (box_min.x > box_max.x || box_min.y > box_max.y) return {};
-    const uint32_t max_object_id = PrepareObjectQuery(r);
-    if (max_object_id == 0) return {};
+    const uint32_t max_slots = PrepareObjectQuery(r);
+    if (max_slots == 0) return {};
     const auto &buffers = r.Resources.get<GpuBuffers>();
     const profile::CpuScope scope{"RunBoxSelect"};
     const auto &sel_slots = r.Resources.get<const SelectionSlots>();
-    std::ranges::fill(buffers.ObjectBoxBitset.GetMutableSpan<uint32_t>({0, (max_object_id + 31) / 32}), 0u);
+    std::ranges::fill(buffers.ObjectBoxBitset.GetMutableSpan<uint32_t>({0, (max_slots + 31) / 32}), 0u);
     const auto &viewport = r.get<const Viewport>(viewport_entity);
     SubmitSelectionPasses(r, [&](mtl::PassChain &chain) {
         RenderSelectionPickPass(
             r, viewport, chain,
             ObjectSelectQuery{
-                .MaxId = max_object_id,
+                .MaxId = max_slots,
                 .BestKeySlot = InvalidSlot,
                 .Box = {box_min.x, box_min.y, box_max.x, box_max.y},
                 .BoxResultSlot = sel_slots.ObjectBoxBitset,
@@ -529,9 +534,9 @@ std::vector<state::Entity> RunBoxSelect(state::Registry &r, state::Entity viewpo
             XRayActive(viewport.FrameView.Display)
         );
     });
-    std::vector<state::Entity> entities;
-    ForEachHitObject(r, buffers.ObjectBoxBitset.GetSpan<uint32_t>(), max_object_id, [&](uint32_t, state::Entity entity) { entities.emplace_back(entity); });
-    return entities;
+    std::vector<state::Entity> owners;
+    ForEachHitSlot(r, buffers.ObjectBoxBitset.GetSpan<uint32_t>(), max_slots, [&](uint32_t, state::Entity owner) { owners.emplace_back(owner); });
+    return owners;
 }
 
 namespace {

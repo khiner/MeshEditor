@@ -9,4 +9,6 @@ struct SceneChanges {
     state::DirtySet Names; // A name was created or destroyed.
     state::DirtySet Destroyed; // An object or bone was destroyed, kept until the selection aggregates drop it.
     state::DirtySet ScaleLocked, TransformDirty;
+    state::DirtySet TransformDirtyLater; // The TransformDirty marks since the settle pass first recomposed world transforms.
+    state::DirtySet PoseInputs; // A node's Transform, unkeyed pose or source changed since the node poses before the cook evaluated.
 };

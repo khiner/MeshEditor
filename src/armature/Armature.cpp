@@ -3,6 +3,7 @@
 #include "animation/AnimationData.h"
 #include "armature/ArmatureComponents.h"
 #include "scene/Entity.h"
+#include "scene/WorldTransform.h"
 #include "selection/BoneSelection.h"
 
 #include "state/Registry.h"
@@ -194,6 +195,10 @@ void ComputeDeformMatrices(
     }
 }
 
+namespace {
+// Blend `pre_local` toward the transform implied by `target_world` at `c.Influence`.
+// Performs calculations in armature-local space after `armature_world_inv` converts the target from world space.
+// Preserves scale from `pre_local`.
 Transform ApplyBoneConstraint(
     const BoneConstraint &c, const Transform &pre_local,
     const mat4 &parent_pose_world, const mat4 &armature_world_inv, const mat4 &target_world
@@ -209,6 +214,41 @@ Transform ApplyBoneConstraint(
     const Transform tl{vec3(constrained_local[3]), Normalize(ToQuat(ToMat3(constrained_local))), pre_local.S};
     if (c.Influence >= 1.f) return tl;
     return {Mix(pre_local.P, tl.P, c.Influence), Slerp(pre_local.R, tl.R, c.Influence), pre_local.S};
+}
+} // namespace
+
+Transform ApplyBoneConstraints(const state::Registry &r, const BoneConstraints &constraints, Transform local, const mat4 &parent_pose_world, const mat4 &armature_world_inv) {
+    for (const auto &c : constraints.Stack) {
+        if (c.TargetEntity == state::Null || !r.valid(c.TargetEntity)) continue;
+        if (const auto *target_world = WorldTransformOf(r, c.TargetEntity)) local = ApplyBoneConstraint(c, local, parent_pose_world, armature_world_inv, ToMatrix(*target_world));
+    }
+    return local;
+}
+
+void SetRestLocals(Armature &armature, std::span<const std::pair<uint32_t, Transform>> edited) {
+    auto &bones = armature.Bones;
+    // Each bone whose rest world transform changes.
+    std::vector<bool> moved(bones.size());
+    for (const auto &[i, local] : edited) {
+        bones[i].RestLocal.P = local.P;
+        bones[i].RestLocal.R = local.R;
+        moved[i] = true;
+    }
+    // A parent precedes its children, so its rest world transform is current when a child reads it.
+    for (uint32_t i = 0; i < bones.size(); ++i) {
+        auto &bone = bones[i];
+        const auto parent = bone.ParentIndex;
+        const mat4 parent_world = parent == InvalidBoneIndex ? I4 : bones[parent].RestWorld;
+        if (moved[i]) {
+            bone.RestWorld = parent_world * ToMatrix(bone.RestLocal);
+            bone.InvRestWorld = Inverse(bone.RestWorld);
+        } else if (parent != InvalidBoneIndex && moved[parent]) {
+            const mat4 local = Inverse(parent_world) * bone.RestWorld;
+            bone.RestLocal.P = vec3(local[3]);
+            bone.RestLocal.R = Normalize(ToQuat(ToMat3(local)));
+        }
+    }
+    armature.RecomputeInverseBindMatrices();
 }
 
 std::vector<float> ComputeBoneDisplayScales(const Armature &armature) {

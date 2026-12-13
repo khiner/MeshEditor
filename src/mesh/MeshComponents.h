@@ -15,8 +15,6 @@ struct RenderInstance {
 // GPU object IDs are the entity slot plus one.
 // Zero remains the background.
 constexpr uint32_t ObjectId(state::Entity e) { return state::Index(e) + 1; }
-// The entity index an ObjectId names.
-constexpr uint32_t ObjectIndex(uint32_t object_id) { return object_id - 1u; }
 
 struct ModelsBuffer {
     Range InstanceRange{};

@@ -35,7 +35,7 @@ uint32_t GetActiveVertexIndex(const state::Registry &r, state::Entity object_ent
 }
 
 std::optional<fs::path> ActiveSamplePath(const state::Registry &r, state::Entity object_entity) {
-    const auto *samples = r.try_get<const VertexSamples>(SourceOfCopy(r, object_entity));
+    const auto *samples = r.try_get<const VertexSamples>(object_entity);
     if (!samples) return std::nullopt;
     const auto mesh_entity = r.get<const ObjectGeometry>(object_entity).Entity;
     const auto *active = r.try_get<const MeshActiveElement>(mesh_entity);

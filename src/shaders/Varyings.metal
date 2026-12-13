@@ -41,7 +41,7 @@ struct MeshVaryings {
 
 struct MeshletVertexVaryings {
     MESHLET_SHADING_VARYINGS
-    uint ObjectId [[user(ObjectId)]] [[flat]];
+    uint PickId [[user(PickId)]] [[flat]];
     uint ElementId [[user(ElementId)]] [[flat]];
     int Facing [[user(Facing)]] [[flat]];
     uint Topology [[user(Topology)]] [[flat]];
@@ -107,9 +107,10 @@ struct GridVaryings {
     float4 Position [[position]];
 };
 
-struct ObjectIdFragmentVaryings {
+// A pick ID is the instance slot plus one, and zero for a primitive no pick reports.
+struct PickIdFragmentVaryings {
     float4 Position [[position]];
-    uint ObjectId [[user(ObjectId)]] [[flat]];
+    uint PickId [[user(PickId)]] [[flat]];
 };
 
 struct PointVaryings {
@@ -122,7 +123,7 @@ struct EdgeQuadVaryings {
     float4 Position [[position]];
     float2 EdgeCoord [[user(EdgeCoord)]] [[center_no_perspective]];
     float EdgeLength [[user(EdgeLength)]] [[flat]];
-    uint ObjectId [[user(ObjectId)]] [[flat]];
+    uint PickId [[user(PickId)]] [[flat]];
     float4 Color [[user(Color)]];
     float4 OuterColor [[user(OuterColor)]] [[flat]];
 };
@@ -132,13 +133,13 @@ struct BoneSolidVaryings {
     float4 Position [[position]];
     float4 Color [[user(Color)]];
     int Inverted [[user(Inverted)]] [[flat]];
-    uint ObjectId [[user(ObjectId)]] [[flat]];
+    uint PickId [[user(PickId)]] [[flat]];
 };
 
 struct BoneSphereVaryings {
     float4 Position [[position]];
     float3 SphereCenter [[user(SphereCenter)]] [[flat]];
-    uint ObjectId [[user(ObjectId)]] [[flat]];
+    uint PickId [[user(PickId)]] [[flat]];
     float3 ViewPos [[user(ViewPos)]];
     float4 BoneColor [[user(BoneColor)]] [[flat]];
     float4 StateColor [[user(StateColor)]] [[flat]];

@@ -12,6 +12,7 @@
 #include "mesh/MeshStore.h"
 #include "numeric/Serialize.h"
 #include "project/Assets.h"
+#include "state/EntityReferences.h"
 #include "viewport/FrameState.h"
 #include "viewport/Viewport.h"
 
@@ -91,6 +92,13 @@ bool ContinuesSelection(const action::Action &a) {
     }
     return !action::IsRecordable(a) || Is<action::nodes::FinishSelection>(a) || Is<action::selection::ApplyEditElementClick>(a) ||
         Is<action::selection::ApplyBoxSelect>(a) || Is<action::selection::SelectAll>(a) || Is<action::selection::DeselectAll>(a) || Is<action::view::SetEditMode>(a);
+}
+
+// Whether the action names a Derived entity.
+bool NamesDerived(action::Action &a) {
+    bool derived = false;
+    state::ForEachEntity(a, [&](state::Entity e) { derived |= e != state::Null && state::IsDerived(e); });
+    return derived;
 }
 
 // The output archive takes a mutable reference, since zpp aggregate reflection mis-encodes a const aggregate.
@@ -268,6 +276,8 @@ bool Record(Project &session, std::span<action::Action> actions, EventPass pass,
             break;
         }
         if (!keep) continue;
+        // A recorded action names no Derived entity, since a replay starts from a document that holds none.
+        assert(!NamesDerived(a));
         if (!recorded) {
             session.ResizeRecorded(first);
             if (staged) session.StageFirst = first;
@@ -489,7 +499,7 @@ void Project::FinishGesture(EventPass pass, bool keep_selection) {
     ReleaseGesture();
 }
 void Project::EndGesture(EventPass pass) {
-    R.clear<StartTransform, StartBoneLength, StartPivot, action::DragFieldStart, AdditiveBoxSelectBaseline>();
+    R.clear<StartTransform, StartBoneLength, StartBoneDelta, StartPivot, action::DragFieldStart, AdditiveBoxSelectBaseline>();
     R.remove<StartScreenTransform>(state::Document);
     R.Resources.get<FrameState>().GestureOpen = false;
     Settle(pass);

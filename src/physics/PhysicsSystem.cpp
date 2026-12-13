@@ -14,6 +14,7 @@
 #include "mesh/MeshStore.h"
 #include "mesh/Neighborhood.h"
 #include "scene/Entity.h"
+#include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "timeline/Timeline.h"
 #include "viewport/ViewportEvents.h"
@@ -183,11 +184,13 @@ std::optional<BodyInput> ReadBody(const PhysicsState &s, const state::Registry &
     if (r.all_of<ColliderShape>(entity)) body.Colliders.push_back(entity);
     if (motion && !sensor) {
         const auto gather = [&](this const auto &self, state::Entity node) -> void {
-            for (const auto child : Children{&r, node}) {
-                if (r.all_of<PhysicsMotion>(child)) continue;
+            const auto visit = [&](state::Entity child) {
+                if (r.all_of<PhysicsMotion>(child)) return;
                 if (r.all_of<ColliderShape>(child) && !r.all_of<TriggerTag>(child)) body.Colliders.push_back(child);
                 self(child);
-            }
+            };
+            for (const auto child : Children{&r, node}) visit(child);
+            ForEachPlacedRoot(r, node, visit);
         };
         gather(entity);
     }
@@ -906,14 +909,32 @@ void ProcessChanges(state::Registry &r) {
         candidates.push_back(e);
         if (const auto owner = MotionOwner(r, e); owner != state::Null) candidates.push_back(owner);
     };
+    // Whether an entity of the block holds a body or collider input, since the walks pass over a block that holds none.
+    std::unordered_map<uint32_t, bool> block_inputs;
+    const auto holds_inputs = [&](const state::Block &block) {
+        const auto [at, added] = block_inputs.try_emplace(block.First, false);
+        if (added) {
+            const auto &motion = r.storage<PhysicsMotion>(), &shape = r.storage<ColliderShape>();
+            state::ForEachRunPage(block.First, block.Size(), [&](uint32_t page, uint32_t mask) {
+                at->second |= ((motion.mask(page) | motion.Showing.mask(page) | shape.mask(page) | shape.Showing.mask(page)) & mask) != 0u;
+            });
+        }
+        return at->second;
+    };
     const auto touch_subtree = [&](this const auto &self, state::Entity e) -> void {
         touch(e);
         reached.push_back(e);
         if (!r.valid(e)) return;
         for (const auto child : Children{&r, e}) self(child);
+        if (const auto *placed = r.try_get<const PlacedEntities>(e); placed && holds_inputs(r.BlockAt(placed->First))) ForEachPlacedRoot(r, e, self);
     };
     for (const auto e : inputs) touch_subtree(e);
-    for (const auto e : moved) touch_subtree(e);
+    for (const auto e : moved.Documents()) touch_subtree(e);
+    // A block's entities that moved walk only where the block holds an input.
+    state::ForEachMarkedBlock(r, moved, [&](const state::Block &block, uint32_t page, uint32_t mask) {
+        if (!holds_inputs(block)) return;
+        for (; mask; mask &= mask - 1u) touch_subtree(r.EntityAt(page * state::IndexPage + uint32_t(std::countr_zero(mask))));
+    });
     for (const auto e : destroyed) touch(e);
     reached.append_range(destroyed);
     // A body takes the geometry that the timeline's frame or time alone changed in its bake, frame by frame.
@@ -1033,6 +1054,7 @@ void ProcessChanges(state::Registry &r) {
     const auto reach_subtree = [&](this const auto &self, state::Entity e) -> void {
         reached.push_back(e);
         for (const auto child : Children{&r, e}) self(child);
+        ForEachPlacedRoot(r, e, self);
     };
     for (const auto e : removed) {
         if (r.valid(e)) reach_subtree(e);
@@ -1168,6 +1190,7 @@ void SamplePosesAtFrame(state::Registry &r, float frame) {
         if (world.P == position && world.R == rotation && world.S == scale) continue;
         SetWorldTransform(r, entity, {position, rotation, scale});
         moved_children.append_range(Children{&r, entity});
+        ForEachPlacedRoot(r, entity, [&](state::Entity root) { moved_children.push_back(root); });
     }
     // The posed bodies in entity index order, as `owned` requires.
     RecomputeWorldTransforms(r, moved_children, r.view<const BodyPoseCache>() | std::ranges::to<std::vector>(), {});
@@ -1180,8 +1203,9 @@ void Init(state::Registry &r) {
     r.Resources.emplace<PhysicsSustainedContacts>();
     RegisterMeshColliderHandlers(r);
     r.on_destroy<PhysicsConstraintHandle, &OnDestroyPhysicsConstraint>();
-    r.on_destroy<PhysicsMotion, &OnDestroyPhysicsInput>();
-    r.on_destroy<ColliderShape, &OnDestroyPhysicsInput>();
+    // A placed body's motion and collider are shown values, which the bodies of the world follow.
+    r.on_destroy<PhysicsMotion, &OnDestroyPhysicsInput>(state::Observes::Shown);
+    r.on_destroy<ColliderShape, &OnDestroyPhysicsInput>(state::Observes::Shown);
     r.on_destroy<PhysicsJoint, &OnDestroyPhysicsInput>();
     r.on_destroy<JointDescription, &OnDestroyPhysicsInput>();
     auto &changes = r.Resources.emplace<PhysicsChanges>();

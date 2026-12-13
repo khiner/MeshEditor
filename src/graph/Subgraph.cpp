@@ -760,10 +760,9 @@ void Apply(state::Registry &r, const SetPortValue &a) {
         if (!update) return Fail(r, "The promoted field no longer exists");
         std::visit([&]<typename A>(A &value) {
             if constexpr (action::IsUpdate<A>) {
-                if constexpr (sizeof(value.Value) <= sizeof(a.Words)) {
-                    std::memcpy(&value.Value, a.Words.data(), sizeof(value.Value));
-                    action::Apply(r, action::Core{value});
-                }
+                static_assert(sizeof(value.Value) <= sizeof(a.Words));
+                std::memcpy(&value.Value, a.Words.data(), sizeof(value.Value));
+                action::Apply(r, action::Core{value});
             }
         },
                    *update);

@@ -4,12 +4,12 @@
 #include "animation/Clips.h"
 #include "animation/Fields.h"
 #include "scene/Entity.h"
-#include "scene/Instance.h"
+#include "state/Registry.h"
 
 namespace animation {
 void EvaluateFields(state::Registry &r, float seconds) {
     std::vector<float> value;
-    for (const auto entity : SortedEntities(r.view<const AnimationClips>())) {
+    for (const auto entity : SortedEntities(r.view<const AnimationClips>(state::Stored))) {
         const auto *clip = ActiveClip(r, r.get<const AnimationClips>(entity));
         if (!clip) continue;
         for (const auto &channel : clip->Channels) {
@@ -24,8 +24,7 @@ void EvaluateFields(state::Registry &r, float seconds) {
 void EvaluatePoses(state::Registry &r, float seconds, std::span<const state::Entity> entities) {
     std::vector<float> value;
     for (const auto entity : entities) {
-        const auto source = SourceOfCopy(r, entity);
-        const auto *clips = r.try_get<const AnimationClips>(source);
+        const auto *clips = r.try_get<const AnimationClips>(entity);
         const auto *clip = clips ? ActiveClip(r, *clips) : nullptr;
         if (!clip) continue;
         // The node's pose, seeded from its Transform so unanimated components follow edits to it.
@@ -43,7 +42,7 @@ void EvaluatePoses(state::Registry &r, float seconds, std::span<const state::Ent
         }
         // Publish pose writes only on changes.
         if (!pose) continue;
-        if (const auto *edited = r.try_get<const UnkeyedPose>(source)) {
+        if (const auto *edited = r.try_get<const UnkeyedPose>(entity)) {
             if (edited->Components & TranslationBit) pose->P = edited->Value.P;
             if (edited->Components & RotationBit) pose->R = edited->Value.R;
             if (edited->Components & ScaleBit) pose->S = edited->Value.S;
@@ -62,6 +61,6 @@ void EvaluatePoses(state::Registry &r, float seconds) {
         if (!PosedTransformComponents(r, entity)) stale.emplace_back(entity);
     }
     for (const auto entity : stale) r.remove<PosedLocal>(entity);
-    EvaluatePoses(r, seconds, AnimatedEntities(r));
+    EvaluatePoses(r, seconds, SortedEntities(r.view<const AnimationClips>()));
 }
 } // namespace animation

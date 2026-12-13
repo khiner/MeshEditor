@@ -30,50 +30,58 @@ namespace {
 void ForEachInstanceBuffer(state::Registry &r, auto &&fn) {
     auto &instances = r.Resources.get<GpuBuffers>().Instances;
     fn(instances.TransformBuffer, sizeof(Transform));
-    fn(instances.ObjectIdBuffer, sizeof(uint32_t));
     fn(instances.BoundsBuffer, sizeof(AABB));
     fn(instances.RecordBuffer, sizeof(InstanceRecord));
     for (const auto scene : r.view<const SceneBuffers>()) fn(r.edit<SceneBuffers>(scene).States, sizeof(uint8_t));
 }
 } // namespace
 
-void ClearInstanceStates(const state::Registry &r, Range range) {
+void ClearInstances(state::Registry &r, Range range) {
     for (const auto [_, scene] : r.view<const SceneBuffers>().each()) std::ranges::fill(scene.States.GetMutableSpan<uint8_t>(range), uint8_t{0});
+    auto &owners = r.Resources.get<GpuBuffers>().Instances.Owners;
+    std::fill_n(owners.begin() + range.Offset, std::min<size_t>(range.Count, owners.size() - std::min<size_t>(range.Offset, owners.size())), state::Null);
 }
 
 Range AllocateInstances(state::Registry &r, uint32_t count) {
-    const auto range = r.Resources.get<GpuBuffers>().Instances.Allocator.Allocate(count);
+    auto &instances = r.Resources.get<GpuBuffers>().Instances;
+    const auto range = instances.Allocator.Allocate(count);
     if (range.Count == 0) return range;
-    ForEachInstanceBuffer(r, [end = uint64_t(range.Offset) + range.Count](mtl::Buffer &buffer, size_t size) {
+    const auto end = uint64_t(range.Offset) + range.Count;
+    ForEachInstanceBuffer(r, [end](mtl::Buffer &buffer, size_t size) {
         const auto required = end * size;
         buffer.Reserve(required);
         buffer.UsedSize = std::max(buffer.UsedSize, required);
     });
-    ClearInstanceStates(r, range);
+    if (instances.Owners.size() < end) instances.Owners.resize(end, state::Null);
+    ClearInstances(r, range);
     return range;
 }
 void FreeInstances(state::Registry &r, Range range) {
-    ClearInstanceStates(r, range);
+    ClearInstances(r, range);
     r.Resources.get<GpuBuffers>().Instances.Allocator.Free(range);
 }
 void FreeInstances(state::Registry &r, std::vector<Range> ranges) {
-    for (const auto range : ranges) ClearInstanceStates(r, range);
+    for (const auto range : ranges) ClearInstances(r, range);
     r.Resources.get<GpuBuffers>().Instances.Allocator.Free(std::move(ranges));
 }
 void CopyInstances(state::Registry &r, uint32_t src_offset, uint32_t dst_offset, uint32_t count) {
     if (count == 0 || src_offset == dst_offset) return;
     ForEachInstanceBuffer(r, [&](mtl::Buffer &buffer, size_t size) { buffer.Move(uint64_t(src_offset) * size, uint64_t(dst_offset) * size, count * size); });
+    auto &owners = r.Resources.get<GpuBuffers>().Instances.Owners;
+    const auto from = owners.begin() + src_offset;
+    if (dst_offset < src_offset) std::copy(from, from + count, owners.begin() + dst_offset);
+    else std::copy_backward(from, from + count, owners.begin() + dst_offset + count);
 }
 
 InstanceArena::InstanceArena(mtl::BufferContext &ctx)
     : TransformBuffer(ctx, 0),
-      ObjectIdBuffer(ctx, 0),
       BoundsBuffer(ctx, 0),
       RecordBuffer(ctx, 0) {}
 
 void InstanceArena::Reset() {
     Allocator = {};
-    for (auto *buffer : {&TransformBuffer, &ObjectIdBuffer, &BoundsBuffer, &RecordBuffer}) buffer->UsedSize = 0;
+    Owners.clear();
+    for (auto *buffer : {&TransformBuffer, &BoundsBuffer, &RecordBuffer}) buffer->UsedSize = 0;
 }
 
 GpuBuffers::GpuBuffers(mtl::BufferContext &ctx, const mtl::Texture &eevee_lut)

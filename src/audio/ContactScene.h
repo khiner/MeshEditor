@@ -10,7 +10,6 @@
 #include "mesh/Neighborhood.h"
 #include "render/MeshletSpatial.h"
 #include "render/ObjectGeometry.h"
-#include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 
 inline const ModalSoundControls &ModalControls(const state::Registry &r) {
@@ -20,7 +19,7 @@ inline const ModalSoundControls &ModalControls(const state::Registry &r) {
 }
 
 inline bool IsModalSounding(const state::Registry &r, state::Entity e) {
-    return r.valid(e) && r.all_of<ModalModes>(SourceOfCopy(r, e)) && r.all_of<SoundVertices, SoundVerticesModel>(e) && r.get<SoundVerticesModel>(e) == SoundVerticesModel::Modal;
+    return r.valid(e) && r.all_of<ModalModes>(e) && r.all_of<SoundVertices, SoundVerticesModel>(e) && r.get<SoundVerticesModel>(e) == SoundVerticesModel::Modal;
 }
 
 // Mean surface curvature in 1/m where a contact touches a node, read from that node's own mesh at `world_point`.

@@ -31,3 +31,9 @@ using PhysicsSchema = state::Schema<state::PhysicsBase, state::PhysicsCount, Mes
 template<typename T>
     requires PhysicsSchema::Has<T>
 inline constexpr state::TypeId state::Slot<T> = PhysicsSchema::Of<T>();
+template<> inline constexpr bool state::Shown<PhysicsMotion> = true;
+template<> inline constexpr bool state::Shown<PhysicsVelocity> = true;
+template<> inline constexpr bool state::Shown<ColliderShape> = true;
+template<> inline constexpr bool state::Shown<ColliderMaterial> = true;
+template<> inline constexpr bool state::Shown<ColliderPolicy> = true;
+template<> inline constexpr bool state::Shown<TriggerTag> = true;

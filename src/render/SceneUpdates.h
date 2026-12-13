@@ -8,9 +8,10 @@ struct ComputeChain;
 } // namespace mtl
 
 struct SyncResult {
-    std::vector<state::Entity> NewlyInserted;
+    std::vector<state::Entity> NewlyInserted; // The document entities whose render instances took a slot, sorted
     std::vector<state::Entity> NewMeshEntities;
     std::vector<state::Entity> NewExtrasEntities;
+    std::vector<state::Entity> Made; // The objects whose new blocks took slots, sorted
     bool SlotsChanged{false}; // An instance slot was inserted, removed or moved.
 };
 
@@ -34,23 +35,34 @@ void RefreshClusterLodAttributes(state::Registry &, mtl::ComputeChain &, std::sp
 // Builds the cluster hierarchy for each face mesh that lacks one and that an unpinned instance draws, and returns whether any mesh took one.
 // The primitives' refreshed LOD attributes record on the chain.
 bool BuildDemandedClusterLods(state::Registry &, mtl::ComputeChain &);
-// Keeps SceneBuffers on each shown scene and no other, fills the states of each newly shown scene, and retallies every mesh when the shown scenes change.
-// Returns whether the shown scenes changed.
+// Keeps SceneBuffers on each shown scene and no other, with zero states in each newly shown scene, and returns whether the shown scenes changed.
 bool SyncShownScenes(state::Registry &);
-// Derives a RenderInstance for the ObjectGeometry of each entity in RenderChanges::InstanceVisibility, and writes its hidden bit into a placed instance's state in each shown scene.
-// A rescope rewrites the hidden bit of every placed instance.
-// Returns whether a placed instance's visibility changed.
-bool DeriveRenderInstances(state::Registry &, bool rescope);
-// Places new render instances and compacts removed ones, and marks each buffer entity whose slots changed for layout.
+// Derives a RenderInstance for the ObjectGeometry of each document entity in RenderChanges::InstanceVisibility.
+void DeriveRenderInstances(state::Registry &);
+// Places the new render instances of document entities and gives each drawing node of each new block a run of slots, with a render instance for each of its entities, and compacts the released slots.
+// It marks each buffer entity whose slots changed for layout, and lists the slots in drawing order again where any changed.
 SyncResult SyncModelsBuffers(state::Registry &);
+// The armatures whose bone and joint states the bone pass writes, sorted, and the state bits that changed in any slot.
+struct SlotStateWrites {
+    std::vector<state::Entity> Armatures;
+    uint8_t Changed{};
+};
+// Writes the state of each slot whose bytes differ from its state: of the placed entities' own slots and blocks, of the slots that follow the selected and hidden entities, and of every slot where `all`.
+// A selection reaches the entity's own slot and its block, whose entities are what it places at any depth.
+// A visibility change also reaches each block holding a node of the entity.
+// The bone pass writes the reached bone and joint slots, and with `all` those whose hidden bit differs from PlacedHidden.
+SlotStateWrites WriteSlotStates(state::Registry &, std::span<const state::Entity> selected, std::span<const state::Entity> hidden, std::span<const state::Entity> placed, bool all);
 // Sizes the viewport's targets to the render extent once the live consumer finishes sampling them, keeps the transmission target its lighting needs, and binds the sampler slot of each target that changed.
 // Returns whether a target changed.
 bool SyncViewportRenderResources(state::Registry &, state::Entity viewport, numeric::uvec2 render_extent);
-// Whether the node draws hidden in the scene: Hidden, or outside the scene.
+// Whether the entity is hidden where it draws: it is Hidden, or for an entity of a block the block's object is PlacedHidden, or the source of its node or of a node placing it at any depth is.
+// A placed entity's parent does not hide it, since Hidden holds each object's visibility in its own scene.
+bool PlacedHidden(const state::Registry &, state::Entity);
+// Whether the node draws hidden in the scene: PlacedHidden, or outside the scene.
 bool HiddenIn(const state::Registry &, state::Entity, state::Entity scene);
-// The instance's Selected, Active and Hidden state bits.
-uint8_t InstanceStateBits(const state::Registry &, state::Entity);
-// Writes the base state into the slot of each shown scene's states, with the hidden bit also set in each scene the instance is outside.
-void WriteInstanceState(const state::Registry &, state::Entity, uint32_t slot, uint8_t base);
+// The Selected and Active state bits of the slots that follow the object, or the object's placement, as SelectionOwner gives them: where the object is selected or active, or holds the placement selected or active.
+uint8_t SelectionBits(const state::Registry &, std::pair<state::Entity, uint32_t> owner);
+// Writes the base states into the run of slots from `first` in each shown scene's states where they differ, with the hidden bit also set in each scene the entity is outside, and returns the bits that changed.
+uint8_t WriteInstanceState(const state::Registry &, state::Entity, uint32_t first, std::span<const uint8_t> base);
 // Whether a mesh's selected instances outline through the screen-space silhouette, which face meshes do and extras, bones, and joints do not.
 bool IsSilhouetteEligible(const state::Registry &, state::Entity mesh_entity);

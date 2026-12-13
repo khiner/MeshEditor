@@ -121,6 +121,7 @@ void WriteField(state::Registry &r, state::Entity e, const ChannelTarget &target
         return;
     }
     ForChannelComponent(target.Component, [&]<typename C> {
+        if constexpr (std::same_as<C, PosedLocal>) return;
         // The field's new bytes, written only when they differ from the record's.
         const uint32_t flag = in[0] != 0.f;
         const auto written = target.Kind == ValueKind::Bool ? std::as_bytes(std::span{&flag, 1u}) : source;

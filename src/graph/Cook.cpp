@@ -235,7 +235,7 @@ struct SocketValue {
     DataType Type{DataType::Geometry}; // A record's type, Geometry or Instances, an image's, or the type of an op output that does not vary
     // The cook owns records when MeshEntity is null, and otherwise borrows them read-only from MeshEntity, which keeps owning them.
     state::Entity MeshEntity{state::Null};
-    state::Entity Prototype{state::Null};
+    state::Entity Subgraph{state::Null};
     state::Entity Object{state::Null}; // For geometry, the object whose local space the geometry is in, or null for this graph's mesh space
     uint32_t Instance{InvalidOffset}; // The record an instances value's points each place, or InvalidOffset for points placing nothing
     union {
@@ -3233,77 +3233,29 @@ std::vector<std::optional<uint32_t>> Realize(state::Registry &r, std::span<const
     return realized;
 }
 
-// Adds an object the graph generates below the object at the placement, which draws the instanced geometry, or with a prototype has an Instance of that scene subgraph.
-state::Entity Generate(state::Registry &r, state::Entity object, const Transform &placement, state::Entity instanced, state::Entity prototype) {
-    const auto e = prototype == state::Null ? r.create() : AddGeneratedInstance(r, object, prototype, placement);
-    if (prototype == state::Null) {
-        r.emplace<Transform>(e, placement);
-        SetParent(r, e, object);
-        r.emplace<ObjectGeometry>(e, instanced);
-        EmplaceObject(r, e, ObjectType::Mesh);
+// Publishes the placements the mesh's graph cooked: of the scene subgraph, or else of the instanced geometry, at the transforms.
+// A selection of the placements of an object that draws the mesh keeps the indices below the new count.
+// Intentional direct mutation outside Apply: the placements are the cook's publication, and a selected placement that is gone leaves the selection with it.
+void PublishPlacements(state::Registry &r, state::Entity mesh_entity, state::Entity instanced, std::span<const Transform> transforms, state::Entity subgraph = state::Null) {
+    const auto *current = r.try_get<const GraphPlacements>(mesh_entity);
+    if (transforms.empty()) {
+        if (current) r.remove<GraphPlacements>(mesh_entity);
+    } else if (GraphPlacements placements{subgraph, subgraph == state::Null ? instanced : state::Null, {transforms.begin(), transforms.end()}}; !current || *current != placements) {
+        r.emplace_or_replace<GraphPlacements>(mesh_entity, std::move(placements));
     }
-    ApplyVisibility(r, e);
-    return e;
-}
-
-// Places a set of the instances at the transforms below each of the objects, which draw the mesh and are no copies, sorted.
-// A copy shows copies of the objects its source places.
-void PublishInstances(state::Registry &r, state::Entity mesh_entity, std::span<const state::Entity> objects, state::Entity instanced, std::span<const Transform> transforms, state::Entity prototype = state::Null) {
-    const auto *current = r.try_get<const GraphInstances>(mesh_entity);
-    if (!current && transforms.empty()) return;
-    const auto previous = current ? current->Entities : std::vector<state::Entity>{};
     const auto count = uint32_t(transforms.size());
-    std::vector<state::Entity> published(objects.size() * count, state::Null), extras;
-    std::vector<uint32_t> kept(objects.size(), 0u);
-    for (const auto e : previous) {
-        if (!r.valid(e)) continue;
-        const auto parent = ParentOrNull(r, e);
-        const auto object = std::ranges::lower_bound(objects, parent);
-        const auto o = uint32_t(object - objects.begin());
-        if (object != objects.end() && *object == parent && kept[o] < count) published[o * count + kept[o]++] = e;
-        else extras.push_back(e);
+    std::vector<state::Entity> pruned;
+    for (const auto [object, selection] : r.view<const PlacementSelection>().each()) {
+        const auto *geometry = r.try_get<const ObjectGeometry>(object);
+        if (geometry && geometry->Entity == mesh_entity && ((!selection.Placements.empty() && *selection.Placements.rbegin() >= count) || (selection.Active != InvalidOffset && selection.Active >= count))) pruned.push_back(object);
     }
-    Destroy(r, extras);
-    for (uint32_t o = 0u; o < objects.size(); ++o) {
-        for (uint32_t i = 0u; i < count; ++i) {
-            auto &e = published[o * count + i];
-            if (e != state::Null && r.all_of<Instance>(e) != (prototype != state::Null)) {
-                Destroy(r, e);
-                e = state::Null;
-            }
-            if (e == state::Null) {
-                e = Generate(r, objects[o], transforms[i], instanced, prototype);
-                continue;
-            }
-            if (prototype != state::Null) SetInstanceSubgraph(r, e, prototype);
-            else if (r.get<const ObjectGeometry>(e).Entity != instanced) r.replace<ObjectGeometry>(e, instanced);
-            if (r.get<const Transform>(e) != transforms[i]) r.replace<Transform>(e, transforms[i]);
-        }
+    for (const auto object : pruned) {
+        auto selection = r.get<const PlacementSelection>(object);
+        selection.Placements.erase(selection.Placements.lower_bound(count), selection.Placements.end());
+        if (selection.Active != InvalidOffset && selection.Active >= count) selection.Active = InvalidOffset;
+        if (selection.Placements.empty() && selection.Active == InvalidOffset) r.remove<PlacementSelection>(object);
+        else r.replace<PlacementSelection>(object, std::move(selection));
     }
-    if (published.empty()) r.remove<GraphInstances>(mesh_entity);
-    else if (previous != published) r.emplace_or_replace<GraphInstances>(mesh_entity, std::move(published));
-}
-
-// Places below each of the objects that draw the mesh and hold no set a set like the first object's set of the instances the mesh's graph publishes, where every published instance is still there.
-void PlaceSets(state::Registry &r, state::Entity mesh_entity, std::span<const state::Entity> objects) {
-    auto published = r.get<const GraphInstances>(mesh_entity).Entities;
-    const auto first = ParentOrNull(r, published.front());
-    const auto count = size_t(std::ranges::find_if(published, [&](state::Entity e) { return ParentOrNull(r, e) != first; }) - published.begin());
-    const auto *instance = r.try_get<const Instance>(published.front());
-    const auto prototype = instance ? instance->SubgraphEntity : state::Null;
-    const auto instanced = instance ? state::Null : r.get<const ObjectGeometry>(published.front()).Entity;
-    auto holding = published | std::views::transform([&](state::Entity e) { return ParentOrNull(r, e); }) | std::ranges::to<std::vector>();
-    SortUnique(holding);
-    for (const auto object : objects) {
-        if (std::ranges::binary_search(holding, object)) continue;
-        for (size_t i = 0u; i < count; ++i) {
-            const auto placement = r.get<const Transform>(published[i]);
-            published.push_back(Generate(r, object, placement, instanced, prototype));
-        }
-    }
-    // The sets stay in the order of their objects, as a cook publishes them.
-    std::ranges::stable_sort(published, {}, [&](state::Entity e) { return ParentOrNull(r, e); });
-    r.replace<GraphInstances>(mesh_entity, std::move(published));
 }
 
 state::Entity OwnMesh(state::Registry &r, state::Entity mesh_entity, uint32_t record) {
@@ -3376,12 +3328,12 @@ std::optional<std::vector<uint32_t>> ChainImages(const state::Registry &r, const
     for (const auto node : path.subspan(root + 1u)) {
         if (plan.Nodes[node].Kind == KindOf<RealizeInstances>) return {};
     }
-    // The root outputs geometry, which a Realize Instances node of a prototype's instances does not.
+    // The root outputs geometry, which a Realize Instances node of a scene subgraph's instances does not.
     const auto first = path[root];
     if (std::ranges::any_of(NodeSockets(plan, first), [](const Socket &socket) { return socket.Direction == SocketDirection::Out && (socket.Types & TypeBit(DataType::Instances)); })) return {};
     if (plan.Nodes[first].Kind == KindOf<RealizeInstances>) {
         const auto from = plan.Inputs[plan.InputFirst[first]].FromNode;
-        if (from == NoNode || plan.Nodes[from].Kind != KindOf<InstanceOnPoints> || Authored(r, plan.Nodes[from]).get<const InstanceOnPoints>(plan.Nodes[from].Entity).Prototype != state::Null) return {};
+        if (from == NoNode || plan.Nodes[from].Kind != KindOf<InstanceOnPoints> || Authored(r, plan.Nodes[from]).get<const InstanceOnPoints>(plan.Nodes[from].Entity).Subgraph != state::Null) return {};
     }
     std::vector<uint32_t> position(plan.Nodes.size(), NoNode);
     for (size_t i = root; i < path.size(); ++i) position[path[i]] = uint32_t(i - root);
@@ -3842,7 +3794,7 @@ void FinishChain(state::Registry &r, const PathRun &run) {
     ReleasePrefixed(meshes, run.Record, OutputPrefix);
     if (run.Replaced != InvalidOffset && run.Replaced != run.Start && meshes.TryGet(run.Replaced)) ReleaseReplaced(r, run.Replaced);
     OwnMesh(r, run.Mesh, InvalidOffset);
-    PublishInstances(r, run.Mesh, {}, state::Null, {});
+    PublishPlacements(r, run.Mesh, state::Null, {});
     PublishCooked(r, run.Mesh, run.Record, run.Faulted ? NodePath{} : NodePath{std::from_range, PathOf(*run.Plan, run.Path.back())}, run.Rendered, run.Reuse == TopologyReuse::Restored || run.Record != run.Start || TopologyRevisions(meshes, run.Record) != run.Topology);
 }
 
@@ -4385,13 +4337,13 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         const auto instance = Take(r, cook, round, node, 1u);
         values[first + InputCount[kind]] = in;
         if (input == InvalidOffset) return;
-        const auto prototype = at.get<const InstanceOnPoints>(entity).Prototype;
-        if (prototype != state::Null && !IsSceneSubgraph(r, prototype)) return fail(NodeFault::Parameter);
-        if (instance.Record == InvalidOffset && prototype == state::Null) return fail(NodeFault::NoMesh);
-        const auto place = [&output = values[first + InputCount[kind]], prototype, instance, fail](const Outcome &placed) {
+        const auto subgraph = at.get<const InstanceOnPoints>(entity).Subgraph;
+        if (subgraph != state::Null && !IsSceneSubgraph(r, subgraph)) return fail(NodeFault::Parameter);
+        if (instance.Record == InvalidOffset && subgraph == state::Null) return fail(NodeFault::NoMesh);
+        const auto place = [&output = values[first + InputCount[kind]], subgraph, instance, fail](const Outcome &placed) {
             if (!placed) return fail(placed.error());
             output.Type = DataType::Instances;
-            output.Prototype = prototype;
+            output.Subgraph = subgraph;
             output.MeshEntity = instance.MeshEntity;
             output.Instance = instance.Record;
         };
@@ -4399,7 +4351,7 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
     }
     // A Realize Instances realizes with the step's other Realize Instances nodes.
     if (kind == KindOf<RealizeInstances>) {
-        if (in.Prototype != state::Null) {
+        if (in.Subgraph != state::Null) {
             fail(NodeFault::Parameter);
             values[first + 1u] = in;
             return;
@@ -4447,7 +4399,7 @@ std::vector<uint32_t> FinishGraphs(state::Registry &r, std::span<GraphCook> cook
                 published->MeshEntity = state::Null;
                 published->Instance = CloneRecord(r, published->Instance);
             }
-            owns[i] = !transforms[i].empty() && published->Prototype == state::Null && published->MeshEntity == state::Null;
+            owns[i] = !transforms[i].empty() && published->Subgraph == state::Null && published->MeshEntity == state::Null;
             if (owns[i]) Disown(cook, published->Instance);
             if (result == InvalidOffset) result = CreateShadedMesh(r, {});
             // The drawn record holds no hidden attribute.
@@ -4469,28 +4421,14 @@ std::vector<uint32_t> FinishGraphs(state::Registry &r, std::span<GraphCook> cook
         }
     }
     meshes.Release(released);
-    // The objects drawing each mesh that places instances, apart from copies, sorted by mesh and then by object, from one pass over the objects.
-    std::vector<state::Entity> placing;
-    for (uint32_t i = 0u; i < cooks.size(); ++i) {
-        if (publishes(cooks[i]) && !transforms[i].empty()) placing.push_back(cooks[i].Mesh);
-    }
-    SortUnique(placing);
-    std::vector<std::pair<state::Entity, state::Entity>> drawing;
-    if (!placing.empty()) {
-        for (const auto [e, geometry] : std::as_const(r).view<const ObjectGeometry>(state::Exclude<CopyOf>).each()) {
-            if (std::ranges::binary_search(placing, geometry.Entity)) drawing.emplace_back(geometry.Entity, e);
-        }
-        std::ranges::sort(drawing);
-    }
     for (uint32_t i = 0u; i < cooks.size(); ++i) {
         const auto &cook = cooks[i];
         const auto &[result, published] = results[i];
         if (!publishes(cook)) continue;
         const auto owned = OwnMesh(r, cook.Mesh, owns[i] ? published->Instance : InvalidOffset);
-        const auto objects = std::ranges::equal_range(drawing, cook.Mesh, {}, &std::pair<state::Entity, state::Entity>::first) | std::views::values | std::ranges::to<std::vector>();
-        PublishInstances(r, cook.Mesh, objects, owns[i] ? owned : published ? published->MeshEntity :
-                                                                              state::Null,
-                         transforms[i], published ? published->Prototype : state::Null);
+        PublishPlacements(r, cook.Mesh, owns[i] ? owned : published ? published->MeshEntity :
+                                                                      state::Null,
+                          transforms[i], published ? published->Subgraph : state::Null);
         PublishCooked(r, cook.Mesh, result, {}, false, true);
     }
     return results | std::views::transform(&GraphResult::Record) | std::ranges::to<std::vector>();
@@ -4718,10 +4656,6 @@ void QueueNodeRemovals(state::Registry &r, state::Entity mesh_entity) {
     auto &dependents = r.Resources.emplace<PendingObjectRemovals>().Dependents;
     dependents.append_range(NodesOf(r, mesh_entity));
 }
-void QueueInstanceRemovals(state::Registry &r, state::Entity mesh_entity) {
-    if (r.Restoring) return;
-    r.Resources.emplace<PendingObjectRemovals>().Objects.append_range(r.get<const GraphInstances>(mesh_entity).Entities);
-}
 void QueueOwnedMeshRemoval(state::Registry &r, state::Entity mesh_entity) {
     if (r.Restoring) return;
     r.Resources.emplace<PendingObjectRemovals>().Dependents.push_back(r.get<const GraphOwnedMesh>(mesh_entity).MeshEntity);
@@ -4815,7 +4749,6 @@ void RegisterGraphHandlers(state::Registry &r) {
         .on<ObjectGeometry>(On::Create | On::Update | On::Destroy)
         .on<SceneParent>(On::Create | On::Update | On::Destroy);
     r.on_destroy<GeometryGraph, &QueueNodeRemovals>();
-    r.on_destroy<GraphInstances, &QueueInstanceRemovals>();
     r.on_destroy<GraphOwnedMesh, &QueueOwnedMeshRemoval>();
     // History restores the op value store's allocator, so a restore releases nothing.
     r.on_destroy<OpValueBlock, [](state::Registry &r, state::Entity e) {
@@ -4941,7 +4874,7 @@ void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Ent
     auto pin = store.Pin();
     // The geometry changes the evaluation and the restore report leave the next cooks' inputs as they were.
     auto &inputs = r.Resources.get<CookChanges>().Inputs;
-    const auto changed = inputs.Entities;
+    const auto changed = inputs.Masks;
     auto pass = PassAt(r, frame);
     for (const auto [mesh, plan] : plans) PrepareOpPrograms(r, pass, mesh, *plan);
     if (!pass.Programs.empty()) ops::LinkCompiled(r, ops::GetDrivers(r));
@@ -4951,9 +4884,7 @@ void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Ent
     store.Restore(pin);
     store.Release(pin);
     ReconcileRestoredStore(r, state::Null);
-    for (const auto e : inputs.Entities | std::ranges::to<std::vector>()) {
-        if (!std::ranges::contains(changed, e)) inputs.remove(e);
-    }
+    for (uint32_t page = 0; page < inputs.Masks.size(); ++page) inputs.Unmark(page, page < changed.size() ? ~changed[page] : ~0u);
 }
 } // namespace
 } // namespace graph
@@ -5246,45 +5177,14 @@ void SettleChanges(state::Registry &r, EventPass pass) {
         return;
     }
     SortUnique(inputs);
-    const auto input = [&](state::Entity e) { return std::ranges::binary_search(inputs, e); };
-    // A graph cooks where a published instance changed, or where one hangs below an object that draws another geometry now.
-    for (const auto [e, published] : std::as_const(r).view<const GraphInstances>().each()) {
-        const auto changed = [&](state::Entity instance) {
-            if (input(instance)) return true;
-            const auto parent = r.valid(instance) ? ParentOrNull(r, instance) : state::Null;
-            if (!input(parent)) return false;
-            const auto *geometry = r.try_get<const ObjectGeometry>(parent);
-            return !geometry || geometry->Entity != e;
-        };
-        if (std::ranges::any_of(published.Entities, changed)) {
-            cooked.push_back(e);
-            authored.push_back(e);
-        }
-    }
     const auto readers_of = [](const auto &readers, state::Entity source) {
         const auto [first, last] = std::ranges::equal_range(readers, source, {}, &std::pair<state::Entity, state::Entity>::first);
         return std::ranges::subrange(first, last);
     };
-    // An object that draws a graph's instances and holds no set of them, such as a new object or one that draws another geometry now, places a set like the other objects' sets.
-    // A copy shows copies of its source's instead.
-    // The graph cooks for the object only where an instance it published is gone.
-    std::vector<std::pair<state::Entity, state::Entity>> placing;
-    for (const auto e : inputs) {
-        const auto *geometry = r.try_get<const ObjectGeometry>(e);
-        const auto *published = geometry && !r.all_of<CopyOf>(e) ? r.try_get<const GraphInstances>(geometry->Entity) : nullptr;
-        if (!published) continue;
-        if (std::ranges::all_of(published->Entities, [&](state::Entity instance) { return r.valid(instance); })) {
-            placing.emplace_back(geometry->Entity, e);
-        } else {
-            cooked.push_back(geometry->Entity);
-            authored.push_back(geometry->Entity);
-        }
-    }
-    std::ranges::sort(placing);
     // A graph whose placing objects moved cooks only when the motion changed one of its Boolean nodes' placements.
     // An edit that cooked in its own pass then does not cook again for the world transform it published.
     std::vector<state::Entity> moved;
-    for (const auto source : changes.Moved) {
+    for (const auto source : changes.Moved.Documents()) {
         for (const auto [_, reader] : readers_of(changes.PlacementReaders, source)) moved.push_back(reader);
     }
     changes.Moved.clear();
@@ -5339,10 +5239,6 @@ void SettleChanges(state::Registry &r, EventPass pass) {
     // A graph that the time alone reaches, without an authored change of its own or of what it reads, is a time cook.
     auto &time_cooks = r.Resources.get<TimeCooks>().Meshes;
     std::ranges::set_difference(cooked, authored, std::back_inserter(time_cooks));
-    // A graph that cooks publishes the new objects' sets with the others.
-    for (const auto drawing : placing | std::views::chunk_by([](const auto &a, const auto &b) { return a.first == b.first; })) {
-        if (const auto mesh = drawing.front().first; !std::ranges::binary_search(cooked, mesh)) PlaceSets(r, mesh, drawing | std::views::values | std::ranges::to<std::vector>());
-    }
     if (order.empty()) {
         handle();
         return;
@@ -5436,8 +5332,9 @@ void ReadNodeInputs(state::Registry &r, std::span<const state::Entity> nodes, co
 }
 
 void RecordWorldTransformChanges(state::Registry &r) {
+    // A graph places by the world transforms of document objects only.
     auto &moved = r.Resources.get<graph::CookChanges>().Moved;
-    for (const auto e : r.Resources.get<const SceneChanges>().WorldTransform) moved.emplace(e);
+    r.Resources.get<const SceneChanges>().WorldTransform.ForEachPage(state::DocumentPages, [&](uint32_t page, uint32_t mask) { moved.Mark(page, mask); });
 }
 
 void FinishCookPass(state::Registry &r) {

@@ -1,10 +1,11 @@
 #pragma once
 
+#include "action/Bone.h"
 #include "action/Nodes.h"
 #include "action/ScopeResolve.h"
 #include "action/Updatable.h"
 #include "armature/ArmatureComponents.h"
-#include "scene/SceneGraph.h"
+#include "scene/WorldTransform.h"
 #include "selection/Selection.h"
 
 namespace action {
@@ -108,13 +109,14 @@ struct UpdateTraits<BoneDelta> : ComponentUpdateTraits<BoneDelta> {
     }
 };
 
-// A pose edit also persists its unanimated components in the node's Transform.
+// A pose edit writes the values the pose derives from.
 template<>
 struct UpdateTraits<PosedLocal> : ComponentUpdateTraits<PosedLocal> {
     static void Write(state::Registry &r, state::Entity e, uint16_t offset, const void *src, size_t size) {
         PosedLocal edited = r.get<const PosedLocal>(e);
         std::memcpy(reinterpret_cast<std::byte *>(&edited) + offset, src, size);
-        CommitEditedLocal(r, e, edited.Value);
+        const std::pair edit{e, edited.Value};
+        CommitEditedLocals(r, {&edit, 1});
     }
 };
 
