@@ -103,6 +103,21 @@ inline void TopoWriteMap(device uint *map, uint4 sources, float s, float t) {
     map[5] = as_type<uint>(t);
 }
 
+// The face corners of a fan in fan order, which leave out its wire corners, as a range that is its own iterator.
+// A wire corner has no next corner, so a walk over the faces at a vertex takes this range.
+struct TopoFaceCorners {
+    device const packed_uint2 *Items;
+    uint Index, End;
+    thread TopoFaceCorners &operator++() {
+        while (++Index < End && Items[Index].y == InvalidOffset) {}
+        return *this;
+    }
+    TopoFaceCorners begin() const { return Index < End && Items[Index].y == InvalidOffset ? ++TopoFaceCorners(*this) : *this; }
+    TopoFaceCorners end() const { return {Items, End, End}; }
+    bool operator!=(TopoFaceCorners other) const { return Index != other.Index; }
+    uint operator*() const { return Items[Index].x; }
+};
+
 struct TopoContext {
     device const BindlessSet &B;
     constant MeshTopologyPushConstants &Pc;
@@ -183,9 +198,20 @@ struct TopoContext {
     float3 SrcPosition(device const MeshTopologyJob &job, uint v) const { return float3(SrcVertices(job)[v].Position); }
     uint2 SrcFan(device const MeshTopologyJob &job, uint v) const { return Src(job).Incoming(SrcVertexDomain(job).Handle(v)); }
     uint SrcFanCorner(device const MeshTopologyJob &job, uint index) const { return Src(job).FanCorner(index); }
+    TopoFaceCorners SrcFaceCorners(device const MeshTopologyJob &job, uint v) const {
+        const ConnectivityFan fan = Src(job).Fan(SrcVertexDomain(job).Handle(v));
+        return {fan.Items, fan.First, fan.First + fan.Count};
+    }
+    // The first face corner in `v`'s fan, or InvalidOffset at a vertex without one.
+    uint SrcFaceCornerAt(device const MeshTopologyJob &job, uint v) const {
+        const TopoFaceCorners first = SrcFaceCorners(job, v).begin();
+        return first.Index < first.End ? *first : InvalidOffset;
+    }
+    // A corner at `v` to read corner attributes from: its first face corner, else its first wire corner, else the source's first halfedge.
     uint SrcAnyCornerAt(device const MeshTopologyJob &job, uint v) const {
+        const uint face = SrcFaceCornerAt(job, v);
         const uint2 fan = SrcFan(job, v);
-        return fan.y ? SrcFanCorner(job,fan.x) : SrcHalfedgeDomain(job).Handle(0u);
+        return face != InvalidOffset ? face : fan.y ? SrcFanCorner(job, fan.x) : SrcHalfedgeDomain(job).Handle(0u);
     }
 
     uint SrcFaceOf(device const MeshTopologyJob &job, uint h) const { return h == InvalidOffset ? InvalidOffset : SrcFaceDomain(job).Index(Src(job).HalfedgeFace(h)); }

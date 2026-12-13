@@ -155,11 +155,13 @@ uint32_t LayoutTopologyScratch(MeshTopologyJob &job, MeshStore::TopologyCounts s
     job.CornerProvenanceOffset = take(job.CornerAttributes & (MeshAttributeBit_Normal | MeshAttributeBit_Tangent) ? 2ull * bounds.Halfedges : 0u);
     job.LabelOffset = take(TopologyIterates(op) ? 4 * F + 2 * V : 0u);
     // Triangulation keeps ear links, projected corners and ear costs per source halfedge, so polygon valence has no shader limit.
-    job.HalfedgeAuxOffset = take(op == MeshTopologyOp::ExtrudeRegion ? 2ull * H : op == MeshTopologyOp::Wireframe                                                                                                                            ? 2ull * H :
-                                     op == MeshTopologyOp::Triangulate || op == MeshTopologyOp::SplitConcaveFaces                                                                                                                            ? 2ull * PolygonTriangulationWords * H :
-                                     op == MeshTopologyOp::EdgeSplit || op == MeshTopologyOp::BevelEdges || (TopologyMapsWireEdges(op) && op != MeshTopologyOp::Subdivide) || (job.Flags & (TopologyFlagEdgeLists | TopologyFlagScreenCuts)) ? H :
-                                                                                                                                                                                                                                               0u);
-    job.WireEdgeMapOffset = op == MeshTopologyOp::Subdivide || op == MeshTopologyOp::ExtrudeRegion ? take(H) : job.HalfedgeAuxOffset;
+    const uint64_t aux = op == MeshTopologyOp::ExtrudeRegion || op == MeshTopologyOp::Wireframe                                               ? 2ull * H :
+        op == MeshTopologyOp::Triangulate || op == MeshTopologyOp::SplitConcaveFaces                                                          ? 2ull * PolygonTriangulationWords * H :
+        op == MeshTopologyOp::EdgeSplit || op == MeshTopologyOp::BevelEdges || (job.Flags & (TopologyFlagEdgeLists | TopologyFlagScreenCuts)) ? H :
+                                                                                                                                                0u;
+    // The wire edge map takes a run of its own beside other halfedge aux state, and is the aux run otherwise, where a deletion and a copy first classify their edges.
+    job.HalfedgeAuxOffset = take(aux || !TopologyMapsWireEdges(op) ? aux : H);
+    job.WireEdgeMapOffset = aux && TopologyMapsWireEdges(op) ? take(H) : job.HalfedgeAuxOffset;
     const uint64_t split_width = op == MeshTopologyOp::Subdivide ?
         uint64_t(Cuts(job.Flags, job.Param0)) + 1u :
         1u;

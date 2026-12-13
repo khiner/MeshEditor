@@ -919,7 +919,8 @@ void RegisterGeometryOperationsTests() {
             const auto uvs = [] {
                 MeshAttributes attributes;
                 std::vector<vec2> texcoords;
-                for (uint32_t i = 0u; i < 28u; ++i) texcoords.push_back({float(i) / 28.f, 1.f - float(i) / 28.f});
+                const auto count = uint32_t(Patchwork().Positions.size());
+                for (uint32_t i = 0u; i < count; ++i) texcoords.push_back({float(i) / float(count), 1.f - float(i) / float(count)});
                 attributes.TexCoords0 = SourceValues<vec2>{std::move(texcoords)};
                 return attributes;
             };

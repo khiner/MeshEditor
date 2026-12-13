@@ -455,16 +455,14 @@ inline float TopoChildSharpness(float sharpness) { return sharpness >= 10.f ? 10
 inline float TopoCreaseAt(TopoContext ctx, device const MeshTopologyJob &job, uint attribute, uint handle) {
     return attribute == InvalidOffset ? 0.f : as_type<float>(TopoReadAttribute(ctx, TopoAttribute(ctx, job, attribute), handle).x);
 }
+// The edge walks below skip a vertex's wire corners, which have no next corner.
+// A vertex at a wire edge takes the wire rules of TopoSubdivideVertexMask and TopoFaceVaryingVertex, so the vertex walks below never reach a wire corner.
 // The face sides of halfedge h's edge, which are its halfedges arriving at or leaving h's vertex.
 inline uint TopoEdgeSides(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     const auto src = ctx.Src(job);
-    const uint2 fan = ctx.SrcFan(job, ctx.SrcCorners(job)[h]);
     const uint edge = src.Edge(h);
     uint sides = 0u;
-    for (uint i = 0u; i < fan.y; ++i) {
-        const uint c = ctx.SrcFanCorner(job, fan.x + i);
-        sides += (src.Edge(c) == edge ? 1u : 0u) + (src.Edge(ctx.SrcNext(job, c)) == edge ? 1u : 0u);
-    }
+    for (const uint c : ctx.SrcFaceCorners(job, ctx.SrcCorners(job)[h])) sides += (src.Edge(c) == edge ? 1u : 0u) + (src.Edge(ctx.SrcNext(job, c)) == edge ? 1u : 0u);
     return sides;
 }
 // Whether halfedge h's edge borders fewer than two faces.
@@ -499,15 +497,18 @@ inline bool TopoVisitsLeaving(TopoContext ctx, device const MeshTopologyJob &job
     const uint edge = ctx.Src(job).Edge(next);
     for (uint j = 0u; j < fan.y; ++j) {
         const uint c = ctx.SrcFanCorner(job, fan.x + j);
+        if (ctx.Src(job).HalfedgeFace(c) == InvalidOffset) continue;
         if (ctx.Src(job).Edge(c) == edge || (j < i && ctx.Src(job).Edge(ctx.SrcNext(job, c)) == edge)) return false;
     }
     return true;
 }
-// Visits each edge at a vertex once, as a halfedge of a fan face: each fan corner's arriving halfedge, then each halfedge leaving the vertex on an edge no fan corner arrives on.
+// Visits each face edge at a vertex once, as a halfedge of a fan face: each fan corner's arriving halfedge, then each halfedge leaving the vertex on an edge no fan corner arrives on.
 template<typename Visit>
 inline void TopoVertexEdges(TopoContext ctx, device const MeshTopologyJob &job, uint2 fan, Visit visit) {
     for (uint i = 0u; i < fan.y; ++i) {
-        const uint h = ctx.SrcFanCorner(job, fan.x + i), next = ctx.SrcNext(job, h);
+        const uint h = ctx.SrcFanCorner(job, fan.x + i);
+        if (ctx.Src(job).HalfedgeFace(h) == InvalidOffset) continue;
+        const uint next = ctx.SrcNext(job, h);
         if (TopoVisitsArriving(ctx, job, fan, i, h)) visit(h);
         if (TopoVisitsLeaving(ctx, job, fan, i, next)) visit(next);
     }
@@ -682,9 +683,24 @@ inline uint TopoSubdivisionEdge(TopoContext ctx, device const MeshTopologyJob &j
     }
     return pairs;
 }
+// How many of a fan's corners are wire corners.
+inline uint TopoWireCorners(TopoContext ctx, device const MeshTopologyJob &job, uint2 fan) {
+    uint wires = 0u;
+    for (uint i = 0u; i < fan.y; ++i) wires += ctx.Src(job).HalfedgeFace(ctx.SrcFanCorner(job, fan.x + i)) == InvalidOffset ? 1u : 0u;
+    return wires;
+}
+// Blender leaves wire edges out of OpenSubdiv's topology and makes each vertex at one infinitely sharp, so such a vertex keeps its position.
+// A vertex of exactly two wire edges and no face takes the cubic B-spline's vertex mask over its chain, whose edge points are the wires' midpoints, except in the bilinear scheme.
 template<typename Emit>
 inline uint TopoSubdivideVertexMask(TopoContext ctx, device const MeshTopologyJob &job, uint v, Emit emit) {
-    return TopoSubdivisionRules(job) ? TopoSubdivisionVertex(ctx, job, v, emit) : TopoCatmullClarkVertex(ctx, job, v, emit);
+    const uint2 fan = ctx.SrcFan(job, v);
+    const uint wires = TopoWireCorners(ctx, job, fan);
+    if (wires == 0u) return TopoSubdivisionRules(job) ? TopoSubdivisionVertex(ctx, job, v, emit) : TopoCatmullClarkVertex(ctx, job, v, emit);
+    if (wires != 2u || fan.y != 2u || (job.Flags & TopologyFlagBilinear)) return 0u;
+    emit(0u, v, .75f);
+    emit(1u, ctx.SrcFrom(job, ctx.SrcFanCorner(job, fan.x)), .125f);
+    emit(2u, ctx.SrcFrom(job, ctx.SrcFanCorner(job, fan.x + 1u)), .125f);
+    return 3u;
 }
 template<typename Emit>
 inline uint TopoSubdivideEdgeMask(TopoContext ctx, device const MeshTopologyJob &job, uint h, Emit emit) {
@@ -785,6 +801,8 @@ inline auto TopoFaceVaryingVertex(TopoContext ctx, device const MeshTopologyJob 
     const uint2 fan = ctx.SrcFan(job, v);
     const uint n = fan.y, mode = TopoFaceVarying(job);
     const auto value = read(c);
+    // A vertex at a wire edge is infinitely sharp, so each of its values stays.
+    if (TopoWireCorners(ctx, job, fan)) return value;
     const bool linear_boundaries = mode == uint(FaceVaryingInterpolation::Boundaries) || mode == uint(FaceVaryingInterpolation::All);
     const bool corners_sharp = mode != uint(FaceVaryingInterpolation::None);
     // Each value at a non-manifold vertex whose values mismatch its topology is a sharp corner.

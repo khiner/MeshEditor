@@ -9,7 +9,9 @@
 
 // The topology operator table over a patchwork region.
 namespace test {
-// A 4x4 grid with a nonplanar cell, a concave cell, a triangulated cell and a short edge, then an isolated vertex and a loose edge.
+// A 4x4 grid with a nonplanar cell, a concave cell, a triangulated cell and a short edge, then an isolated vertex 25 and a loose edge 26-27.
+// Wire edges touch the grid's inner vertices: one from vertex 7 out to vertex 28, one between vertices 6 and 18, which share no edge, and a chain from vertex 16 through vertex 29, which holds exactly two wire edges and no face, to vertex 30.
+// A created mesh's wire halfedges follow all of its face corners, so no fan here lists a wire corner first at a vertex with faces.
 inline MeshData Patchwork() {
     MeshData data;
     for (uint32_t y = 0u; y < 5u; ++y)
@@ -25,8 +27,8 @@ inline MeshData Patchwork() {
                 data.AddFace(std::array{v + 1u, v + 6u, v + 5u});
             } else data.AddFace(std::array{v, v + 1u, v + 6u, v + 5u});
         }
-    data.Positions.insert(data.Positions.end(), {{6.f, 6.f, 0.f}, {6.f, 0.f, 0.f}, {7.f, 0.f, 0.f}});
-    data.Edges.push_back({26u, 27u});
+    data.Positions.insert(data.Positions.end(), {{6.f, 6.f, 0.f}, {6.f, 0.f, 0.f}, {7.f, 0.f, 0.f}, {2.3f, 1.4f, 1.f}, {.6f, 3.4f, 1.f}, {.2f, 3.8f, 1.7f}});
+    data.Edges.insert(data.Edges.end(), {{26u, 27u}, {7u, 28u}, {6u, 18u}, {16u, 29u}, {29u, 30u}});
     return data;
 }
 // The vertices `inside` accepts, and the edges and faces whose vertices it all accepts.
@@ -40,7 +42,7 @@ inline GeometrySelection SelectionWhere(const Mesh &mesh, auto &&inside) {
         if (std::ranges::all_of(FaceVertices(mesh, face), inside)) selection.Faces.push_back(*face);
     return selection;
 }
-// The inner 3x3 grid vertices, the isolated vertex and the loose edge, with every edge and face among them.
+// The inner 3x3 grid vertices and every vertex after the grid, with every edge and face among them, so the isolated vertex, the loose edge and every wire edge.
 inline GeometrySelection Region(const Mesh &mesh) {
     const auto inside = [&](he::VH v) {
         const auto i = mesh.VertexOrdinal(v);
@@ -163,7 +165,12 @@ inline const std::array<TopologyCase, 42> TopologyCases = [] {
              return std::optional{KnifeTask(mesh, grid_to_clip, {100.f, 100.f}, {37.5f, 0.f}, {37.5f, 100.f})}; }, [](const Mesh &mesh) { return Uncrossed(mesh, 1.5f, 1.f, 3.f); }},
         // The plane through the grid's x = 2 column crosses faces at their vertices and through their interiors.
         {"PlaneCut", {}, {.Op = Subdivide}, [](state::Registry &, const Mesh &mesh, const GeometrySelection &) { return std::optional{PlaneCutTask(mesh, {2.f, 0.f, 0.f}, {1.f, 0.f, 0.f})}; }, [](const Mesh &mesh) { return Uncrossed(mesh, 2.f, -1e30f, 1e30f); }},
-        {"EdgeSplit", KindOf<m::EdgeSplit>, Op(EdgeSplit, 0.f, TopologyFlagSelectCopies)},
+        // The region holds every wire edge, and Blender's vertex separation gives each wire edge at a split vertex a vertex of its own, so each end of a wire edge holds no other edge.
+        {"EdgeSplit", KindOf<m::EdgeSplit>, Op(EdgeSplit, 0.f, TopologyFlagSelectCopies), {}, [](const Mesh &mesh) {
+             const auto &c = mesh.GetConnectivity();
+             for (const auto e : mesh.edges())
+                 if (!c.FaceOf(Halfedge(mesh, e)) && std::ranges::any_of(EdgeVertices(mesh, e), [&](Mesh::VH v) { return c.Incoming(v).y != 1u; })) return false;
+             return true; }},
         {"Triangulate", KindOf<m::SplitFaces>, Op(Triangulate)},
         {"SplitNonplanarFaces", KindOf<m::SplitFaces>, Op(SplitNonplanarFaces, .01f)},
         {"SplitConcaveFaces", KindOf<m::SplitFaces>, Op(SplitConcaveFaces)},

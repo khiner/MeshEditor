@@ -154,10 +154,10 @@ inline bool TopologyIsMerge(MeshTopologyOp op) {
 inline bool TopologyIsDissolve(MeshTopologyOp op) {
     return op == MeshTopologyOp::DissolveVertices || op == MeshTopologyOp::DissolveEdges || op == MeshTopologyOp::DissolveFaces || op == MeshTopologyOp::DissolveLimited || op == MeshTopologyOp::RotateEdges;
 }
-inline bool TopologyMapsWireEdges(MeshTopologyOp op) {
-    return TopologyClassifiesEdges(op) || TopologyIsMerge(op) || TopologyIsDissolve(op) || op == MeshTopologyOp::ExtrudeEdges || op == MeshTopologyOp::Subdivide;
-}
 inline bool TopologyIsBevel(MeshTopologyOp op) { return op == MeshTopologyOp::BevelEdges || op == MeshTopologyOp::BevelVertices; }
+inline bool TopologyMapsWireEdges(MeshTopologyOp op) {
+    return TopologyClassifiesEdges(op) || TopologyIsMerge(op) || TopologyIsDissolve(op) || op == MeshTopologyOp::ExtrudeEdges || op == MeshTopologyOp::Subdivide || TopologyIsBevel(op) || op == MeshTopologyOp::Wireframe || op == MeshTopologyOp::EdgeSplit;
+}
 // Operators whose output lines can join at the same endpoints, of which a line core keeps one.
 inline bool TopologyJoinsLines(MeshTopologyOp op) {
     return TopologyIsMerge(op) || op == MeshTopologyOp::DissolveVertices || op == MeshTopologyOp::DissolveEdges || op == MeshTopologyOp::DissolveLimited;

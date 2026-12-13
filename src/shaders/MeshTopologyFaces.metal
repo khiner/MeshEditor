@@ -57,7 +57,9 @@ inline float TopoJoinCost(TopoContext ctx, device const MeshTopologyJob &job, ui
 }
 
 // The lowest halfedge arriving at corner `h`'s vertex reachable without crossing a selected edge or a boundary: its edge-split sector.
+// A wire corner is a sector of its own.
 inline uint TopoSectorRep(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
+    if (ctx.Src(job).HalfedgeFace(h) == InvalidOffset) return h;
     uint rep = h;
     const uint v = ctx.SrcCorners(job)[h];
     const uint fan_length = ctx.SrcFan(job, v).y;

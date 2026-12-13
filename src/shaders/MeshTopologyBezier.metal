@@ -124,22 +124,43 @@ inline float3 BezierFaceNormal(TopoContext ctx, device const MeshTopologyJob &jo
 }
 inline float3 BezierNormalAt(TopoContext ctx, device const MeshTopologyJob &job, uint h) { return TopoDerivedCornerNormal(ctx, ctx.Pc.Source, job.SrcLayers, ctx.Src(job), ctx.SrcPrev(job, h)); }
 inline float3 BezierEdge(TopoContext ctx, device const MeshTopologyJob &job, uint h) { return ctx.SrcPosition(job, BezierEnd(ctx, job, h)) - ctx.SrcPosition(job, ctx.SrcFrom(job, h)); }
-inline float4 BezierTangentFromNormal(TopoContext ctx, device const MeshTopologyJob &job, float3 normal, uint h) {
-    const float3 edge = BezierEdge(ctx, job, h);
-    const float3 edge_normal = BezierFaceNormal(ctx, job, h) + BezierFaceNormal(ctx, job, ctx.SrcOpposite(job, h));
+// The circular tangent along `edge` in the plane of `normal`, where `edge_normal` sums the normals of the faces at the edge.
+inline float4 BezierTangentFromNormal(float3 normal, float3 edge, float3 edge_normal) {
     const float3 bi_tangent = dot(normal, edge_normal) < 0.f ? cross(edge_normal, edge) : cross(normal, edge);
     return BezierCircularTangent(cross(bi_tangent, normal), edge);
+}
+// The edge normal of halfedge `h` sums its face's normal and its opposite's, or is its face's normal alone at a boundary.
+inline float4 BezierTangentFromNormal(TopoContext ctx, device const MeshTopologyJob &job, float3 normal, uint h) {
+    const uint opposite = ctx.SrcOpposite(job, h);
+    return BezierTangentFromNormal(normal, BezierEdge(ctx, job, h), BezierFaceNormal(ctx, job, h) + (opposite == InvalidOffset ? float3(0.f) : BezierFaceNormal(ctx, job, opposite)));
 }
 
 // Each vertex's halfedges take circular tangents constrained to their corner normals.
 // A tangent is fixed where two normals meet in a crease, and tangents align across a lone flat face.
+// Manifold's meshes have no boundary, so each halfedge leaving a vertex on a boundary edge takes the tangent of the vertex normal, unfixed.
 kernel void TopologyTangents(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(v);
     if (v >= job.SrcVertexCount) return;
+    // The walk starts at the halfedge leaving the vertex after its first face corner, and a vertex of only wire corners has no tangent.
     const uint2 fan = ctx.SrcFan(job, v);
-    if (!fan.y) return;
+    const uint first = ctx.SrcFaceCornerAt(job, v);
+    if (first == InvalidOffset) return;
     const BezierTangents tangents = TopoTangents(ctx, job);
-    const uint e = ctx.SrcNext(job, ctx.SrcFanCorner(job, fan.x));
+    const bool boundary = [&] {
+        for (const uint corner : ctx.SrcFaceCorners(job, v))
+            if (ctx.SrcOpposite(job, corner) == InvalidOffset || ctx.SrcOpposite(job, ctx.SrcNext(job, corner)) == InvalidOffset) return true;
+        return false;
+    }();
+    if (boundary) {
+        const float3 normal = float3(ctx.SrcVertexNormals(job)[v]);
+        for (const uint corner : ctx.SrcFaceCorners(job, v)) {
+            const uint h = ctx.SrcNext(job, corner);
+            tangents.Set(h, BezierTangentFromNormal(ctx, job, normal, h));
+            tangents.Fix(h, false);
+        }
+        return;
+    }
+    const uint e = ctx.SrcNext(job, first);
     int face_edges[2] = {-1, -1};
     int start_halfedge = -1;
     float3 last_normal = float3(0.f);
@@ -225,10 +246,11 @@ inline float BezierTurn(float3 tangent, float3 first_tangent, float3 approx_norm
 }
 
 // Each fixed halfedge spreads the tangents after it, up to the next fixed one, so their angles share the ratios of the angles between the edges.
+// A wire halfedge has no tangent.
 kernel void TopologyTangentsDistribute(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(hi);
     const uint halfedge = ctx.SrcHalfedgeDomain(job).Handle(hi);
-    if (halfedge == InvalidOffset) return;
+    if (halfedge == InvalidOffset || ctx.Src(job).HalfedgeFace(halfedge) == InvalidOffset) return;
     const BezierTangents tangents = TopoTangents(ctx, job);
     if (!tangents.IsFixed(halfedge)) return;
     const uint start_vertex = ctx.SrcFrom(job, halfedge);
@@ -304,6 +326,12 @@ inline float3 BezierInterpolate(TopoContext ctx, device const MeshTopologyJob &j
     const uint n = range.y - range.x;
     // Manifold's halfedge i leaves corner i, which is the halfedge arriving at corner i + 1.
     const auto leaving = [&](uint i) { return range.x + (i + 1u) % n; };
+    // The tangent at halfedge `h`'s end back along it: its opposite's, or at a boundary edge the tangent of the end vertex's normal.
+    const auto back = [&](uint h) {
+        const uint opposite = ctx.SrcOpposite(job, h);
+        if (opposite != InvalidOffset) return tangents.Get(opposite);
+        return BezierTangentFromNormal(float3(ctx.SrcVertexNormals(job)[BezierEnd(ctx, job, h)]), -BezierEdge(ctx, job, h), BezierFaceNormal(ctx, job, h));
+    };
     float3 corners[4];
     for (uint i = 0u; i < 4u; ++i) corners[i] = i < n ? ctx.SrcPosition(job, ctx.SrcCorners(job)[range.x + i]) : float3(0.f);
     for (uint i = 0u; i < n; ++i) {
@@ -314,7 +342,7 @@ inline float3 BezierInterpolate(TopoContext ctx, device const MeshTopologyJob &j
         float4 tangent_r[3], tangent_l[3];
         for (uint i = 0u; i < 3u; ++i) {
             tangent_r[i] = tangents.Get(leaving(i));
-            tangent_l[i] = tangents.Get(ctx.SrcOpposite(job, leaving((i + 2u) % 3u)));
+            tangent_l[i] = back(leaving((i + 2u) % 3u));
         }
         const float3 centroid = (corners[0] + corners[1] + corners[2]) / 3.f;
         for (uint i = 0u; i < 3u; ++i) {
@@ -326,8 +354,8 @@ inline float3 BezierInterpolate(TopoContext ctx, device const MeshTopologyJob &j
             pos_h += BezierHomogeneous(float4(p, uvw[j] * uvw[k]));
         }
     } else {
-        const float4 tx0 = tangents.Get(leaving(0u)), tx1 = tangents.Get(ctx.SrcOpposite(job, leaving(0u))), tx2 = tangents.Get(leaving(2u)), tx3 = tangents.Get(ctx.SrcOpposite(job, leaving(2u)));
-        const float4 ty0 = tangents.Get(ctx.SrcOpposite(job, leaving(3u))), ty1 = tangents.Get(leaving(1u)), ty2 = tangents.Get(ctx.SrcOpposite(job, leaving(1u))), ty3 = tangents.Get(leaving(3u));
+        const float4 tx0 = tangents.Get(leaving(0u)), tx1 = back(leaving(0u)), tx2 = tangents.Get(leaving(2u)), tx3 = back(leaving(2u));
+        const float4 ty0 = back(leaving(3u)), ty1 = tangents.Get(leaving(1u)), ty2 = back(leaving(1u)), ty3 = tangents.Get(leaving(3u));
         const float3 centroid = (corners[0] + corners[1] + corners[2] + corners[3]) * .25f;
         const float x = uvw[1] + uvw[2], y = uvw[2] + uvw[3];
         const float3 px = Bezier2D(corners[0], corners[1], corners[2], corners[3], tx0, tx1, tx2, tx3, ty0, ty1, ty2, ty3, x, y, centroid);

@@ -636,7 +636,9 @@ std::optional<MeshTopologyEdit::Closures> MeshTopologyEdit::RecordClosures(state
             around = EncodeVertexClosure(r, chain, StoreId, seed);
             if (lines && task.Op != MeshTopologyOp::AddPrimitives) edges = AroundVertices(r, StoreId, Element::Edge, around->Elements[3], seed);
             else faces = AroundVertices(r, StoreId, Element::Face, around->Elements[2], seed);
-            if ((fresh || TopologyIsMerge(task.Op) || TopologyIsDissolve(task.Op) || TopologyDeletesEdges(task.Op) || task.Op == MeshTopologyOp::DeleteVertices || task.Op == MeshTopologyOp::ExtrudeEdges || task.Op == MeshTopologyOp::Subdivide) && !lines) {
+            // A bevel and an edge split take the wire edges at their vertices.
+            // A wire edge at a vertex a bevel retires ends on that vertex's ring, and one at a vertex an edge split separates takes a vertex of its own.
+            if ((fresh || TopologyIsMerge(task.Op) || TopologyIsDissolve(task.Op) || TopologyDeletesEdges(task.Op) || task.Op == MeshTopologyOp::DeleteVertices || task.Op == MeshTopologyOp::ExtrudeEdges || task.Op == MeshTopologyOp::Subdivide || TopologyIsBevel(task.Op) || task.Op == MeshTopologyOp::EdgeSplit) && !lines) {
                 edges = AroundVertices(r, StoreId, Element::Edge, around->Elements[3], seed);
             }
         }
@@ -757,8 +759,9 @@ std::optional<MeshTopologyEdit::Closures> MeshTopologyEdit::RecordClosures(state
         retained = selected(Element::Vertex);
     }
     auto core = EncodePrimitiveClosure(r, chain, StoreId, faces, edges, retained, task.Op == MeshTopologyOp::DeleteLoose);
-    if (faces.Count && !lines && (task.Op == MeshTopologyOp::DissolveFaces || task.Op == MeshTopologyOp::DissolveVertices || (task.Op == MeshTopologyOp::DissolveLimited && task.SelectionElement == Element::Face) || task.Op == MeshTopologyOp::Wireframe) && (!select_all || TopologyIsDissolve(task.Op))) {
+    if (faces.Count && !lines && (task.Op == MeshTopologyOp::DissolveFaces || task.Op == MeshTopologyOp::DissolveVertices || (task.Op == MeshTopologyOp::DissolveLimited && task.SelectionElement == Element::Face) || task.Op == MeshTopologyOp::Wireframe)) {
         // A vertex can be retired only after every face incident to the selected face core has marked whether it still keeps that vertex.
+        // The core also takes the wire edges at those vertices, which a wireframe deletes with a vertex it retires.
         auto vertices = core.Seed(Element::Vertex);
         vertices.All = faces.All || edges.All || retained.All;
         if (!vertices.All) {
@@ -768,7 +771,7 @@ std::optional<MeshTopologyEdit::Closures> MeshTopologyEdit::RecordClosures(state
             SortUnique(vertices.Vertices);
         }
         const auto incident = EncodeVertexClosure(r, chain, StoreId, vertices);
-        core = EncodePrimitiveClosure(r, chain, StoreId, AroundVertices(r, StoreId, Element::Face, incident.Elements[2], vertices), TopologyIsDissolve(task.Op) ? AroundVertices(r, StoreId, Element::Edge, incident.Elements[3], vertices) : ClosureSeed{}, retained);
+        core = EncodePrimitiveClosure(r, chain, StoreId, AroundVertices(r, StoreId, Element::Face, incident.Elements[2], vertices), AroundVertices(r, StoreId, Element::Edge, incident.Elements[3], vertices), retained);
     }
     MeshClosure neighborhood;
     if (!fresh) {

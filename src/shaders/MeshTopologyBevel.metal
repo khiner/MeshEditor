@@ -24,11 +24,8 @@ inline bool TopoEdgeBeveled(TopoContext ctx, device const MeshTopologyJob &job, 
 
 inline bool TopoVertexBeveled(TopoContext ctx, device const MeshTopologyJob &job, uint v) {
     if (TopoBevelVertices(job)) return ctx.SrcSelectedVertex(job, v);
-    const uint2 fan = ctx.SrcFan(job, v);
-    for (uint k = 0u; k < fan.y; ++k) {
-        const uint h = ctx.SrcFanCorner(job,fan.x+k);
+    for (const uint h : ctx.SrcFaceCorners(job, v))
         if (TopoEdgeBeveled(ctx, job, h) || TopoEdgeBeveled(ctx, job, ctx.SrcNext(job, h))) return true;
-    }
     return false;
 }
 
@@ -80,9 +77,8 @@ __attribute__((noinline)) bool TopoBevelEdgeDirection(TopoContext ctx, device co
     // An edge that shares no corner with a beveled edge at its beveled vertex slides by the widest of that vertex's beveled edges.
     // Every edge at a beveled vertex then ends at a point of its own on the vertex's ring.
     float width = -1.f;
-    const uint2 fan = ctx.SrcFan(job, v);
-    for (uint k = 0u; k < fan.y; ++k) {
-        const uint h = ctx.SrcFanCorner(job, fan.x + k), next = ctx.SrcNext(job, h);
+    for (const uint h : ctx.SrcFaceCorners(job, v)) {
+        const uint next = ctx.SrcNext(job, h);
         if (TopoEdgeBeveled(ctx, job, h)) width = max(width, TopoUnit0Edge(ctx, job, ctx.SrcEdge(job, h)));
         if (TopoEdgeBeveled(ctx, job, next)) width = max(width, TopoUnit0Edge(ctx, job, ctx.SrcEdge(job, next)));
     }
@@ -233,8 +229,8 @@ struct BevelRingInfo { uint Length, FirstSource; };
 template<typename Emit>
 inline BevelRingInfo TopoBevelRing(TopoContext ctx, device const MeshTopologyJob &job, uint v, Emit emit) {
     const uint2 fan = ctx.SrcFan(job, v);
-    if (fan.y == 0u) return {0u, InvalidOffset};
-    uint start = ctx.SrcFanCorner(job,fan.x);
+    uint start = ctx.SrcFaceCornerAt(job, v);
+    if (start == InvalidOffset) return {0u, InvalidOffset};
     uint back = start;
     for (uint step = 0u; step < fan.y; ++step) {
         const uint opposite = ctx.SrcOpposite(job, back);
@@ -281,4 +277,33 @@ inline BevelRingInfo TopoBevelRing(TopoContext ctx, device const MeshTopologyJob
     }
     if (length > 1u && TopoBevelKeyEqual(first_vertex, previous_vertex)) --length;
     return {length, first_source};
+}
+
+// The output vertex that the end at `v` of a wire edge to `far` takes: v's own where the bevel keeps v, and otherwise the boundary point of v's ring whose offset runs farthest toward `far`.
+// Blender's bevel reattaches a wire edge at the boundary vertex nearest the wire's other end, and at a small width that vertex is this point.
+// The choice reads offsets per unit width, so it is the same at every width the operator places.
+__attribute__((noinline)) uint TopoBevelWireVertex(TopoContext ctx, device const MeshTopologyJob &job, uint v, uint far) {
+    if (TopoVertexKept(ctx, job, v)) return ctx.Counts(job, TopoCountVertices)[ctx.VertexEntry(v)];
+    const auto corners = ctx.SrcCorners(job);
+    const float3 toward = ctx.SrcPosition(job, far) - ctx.SrcPosition(job, v);
+    uint2 nearest = uint2(InvalidOffset);
+    float reach = 0.f;
+    for (const uint h : ctx.SrcFaceCorners(job, v)) {
+        const BevelCornerPoints points = TopoBevelCornerPoints(ctx, job, h);
+        for (uint i = 0u; i < points.Count; ++i) {
+            // A point off the corner's edges is the corner's own point, and a point on an edge is that edge's end point at v.
+            float3 direction = float3(0.f);
+            if (points.Edge[i] == InvalidOffset) direction = TopoBevelCornerDirection(ctx, job, h);
+            else {
+                const uint representative = ctx.SrcEdgeHalfedge(job, ctx.SrcEdge(job, points.Edge[i]));
+                TopoBevelEdgeDirection(ctx, job, representative, corners[representative] == v, direction);
+            }
+            const float d = dot(direction, toward);
+            if (!TopoBevelKeyValid(nearest) || d > reach) {
+                nearest = points.Vertex[i];
+                reach = d;
+            }
+        }
+    }
+    return TopoBevelVertexOf(ctx, job, nearest);
 }

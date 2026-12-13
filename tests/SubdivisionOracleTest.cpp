@@ -77,8 +77,6 @@ MeshData FlippedGrid() {
 
 std::vector<OracleMesh> OracleMeshes() {
     auto patchwork = test::Patchwork();
-    patchwork.Positions.resize(25u);
-    patchwork.Edges.clear();
     const auto island = [](vec3 center, vec3) { return center.x > 2.f && center.y > 2.f ? vec2{1.f, 0.f} : vec2{0.f}; };
     const auto edge_pattern = [](uint32_t e) { return std::array{0.f, .5f, 1.5f, 0.f, 2.7f, 10.f, 0.f, 1.f}[e % 8u]; };
     const auto vertex_pattern = [](uint32_t v) { return std::array{0.f, 1.3f, 0.f, 10.f, .6f, 0.f, 0.f, 2.2f}[v % 8u]; };
@@ -139,11 +137,24 @@ struct Value {
     }
 };
 
+// Each vertex ordinal's index among the vertices on faces, in ordinal order, or InvalidOffset for a vertex on no face.
+// OpenSubdiv refines only the faces, so the comparison leaves out a vertex on no face: an isolated vertex, or one that only wire edges reach.
+std::vector<uint32_t> FaceVertexIndices(const Mesh &mesh) {
+    std::vector<uint32_t> index(mesh.VertexCount(), InvalidOffset);
+    for (const auto face : mesh.faces())
+        for (const auto v : test::FaceVertices(mesh, face)) index[mesh.VertexOrdinal(v)] = 0u;
+    for (uint32_t next = 0u; auto &i : index)
+        if (i != InvalidOffset) i = next++;
+    return index;
+}
+
 // The reference refinement of the base mesh's own topology, values and creases, at each level up to `levels`, without its hole faces.
+// A vertex on a face and a wire edge is infinitely sharp, as Blender makes it, since OpenSubdiv takes no wire edges.
 std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const SubdivisionRules &rules, uint32_t levels) {
     const Mesh mesh{meshes, id};
     const auto &a = meshes.Arenas();
     const auto &record = meshes.Get(id);
+    const auto index = FaceVertexIndices(mesh);
     std::vector<int> sizes;
     std::vector<Far::Index> loops, value_indices;
     std::vector<Value> values;
@@ -151,7 +162,7 @@ std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const Subdi
     for (const auto face : mesh.faces()) {
         sizes.push_back(int(test::Valence(mesh, face)));
         for (const auto h : test::FaceHalfedges(mesh, face)) {
-            const auto v = mesh.VertexOrdinal(test::ToVertex(mesh, h));
+            const auto v = index[mesh.VertexOrdinal(test::ToVertex(mesh, h))];
             loops.push_back(Far::Index(v));
             const auto uv = a.CornerUvs[0].Get(record.CornerUvs[0], *h);
             const auto [it, inserted] = value_of.try_emplace({v, uv.x, uv.y}, Far::Index(values.size()));
@@ -161,22 +172,28 @@ std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const Subdi
     }
     std::vector<Far::Index> crease_pairs, corners, holes;
     std::vector<float> crease_weights, corner_weights;
+    const auto wire = [&](Mesh::EH e) { return !test::Face(mesh, test::Halfedge(mesh, e)); };
     if (const auto attribute = FindSubdivisionAttribute(meshes, id, EdgeCreaseName); attribute != InvalidOffset) {
         const auto sharpness = meshes.AttributeView<float>(attribute);
         for (const auto e : mesh.edges()) {
-            if (sharpness[*e] <= 0.f) continue;
+            if (sharpness[*e] <= 0.f || wire(e)) continue;
             const auto [from, to] = test::EdgeVertices(mesh, e);
-            crease_pairs.insert(crease_pairs.end(), {Far::Index(mesh.VertexOrdinal(from)), Far::Index(mesh.VertexOrdinal(to))});
+            crease_pairs.insert(crease_pairs.end(), {Far::Index(index[mesh.VertexOrdinal(from)]), Far::Index(index[mesh.VertexOrdinal(to)])});
             crease_weights.push_back(sharpness[*e]);
         }
     }
+    std::vector<float> vertex_sharpness(mesh.VertexCount(), 0.f);
     if (const auto attribute = FindSubdivisionAttribute(meshes, id, VertexCreaseName); attribute != InvalidOffset) {
         const auto sharpness = meshes.AttributeView<float>(attribute);
-        for (const auto v : mesh.vertices()) {
-            if (sharpness[*v] <= 0.f) continue;
-            corners.push_back(Far::Index(mesh.VertexOrdinal(v)));
-            corner_weights.push_back(sharpness[*v]);
-        }
+        for (const auto v : mesh.vertices()) vertex_sharpness[mesh.VertexOrdinal(v)] = sharpness[*v];
+    }
+    for (const auto e : mesh.edges())
+        if (wire(e))
+            for (const auto v : test::EdgeVertices(mesh, e)) vertex_sharpness[mesh.VertexOrdinal(v)] = 10.f;
+    for (uint32_t v = 0u; v < mesh.VertexCount(); ++v) {
+        if (vertex_sharpness[v] <= 0.f || index[v] == InvalidOffset) continue;
+        corners.push_back(Far::Index(index[v]));
+        corner_weights.push_back(vertex_sharpness[v]);
     }
     if (const auto attribute = FindSubdivisionAttribute(meshes, id, HoleName); attribute != InvalidOffset) {
         const auto hole = meshes.AttributeView<bool>(attribute);
@@ -187,7 +204,7 @@ std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const Subdi
     channel.numValues = int(values.size());
     channel.valueIndices = value_indices.data();
     Far::TopologyDescriptor descriptor;
-    descriptor.numVertices = int(mesh.VertexCount());
+    descriptor.numVertices = int(std::ranges::count_if(index, [](uint32_t i) { return i != InvalidOffset; }));
     descriptor.numFaces = int(sizes.size());
     descriptor.numVertsPerFace = sizes.data();
     descriptor.vertIndicesPerFace = loops.data();
@@ -209,7 +226,8 @@ std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const Subdi
     const std::unique_ptr<Far::TopologyRefiner> refiner{Far::TopologyRefinerFactory<Far::TopologyDescriptor>::Create(descriptor, {scheme, options})};
     refiner->RefineUniform(Far::TopologyRefiner::UniformOptions{int(levels)});
     std::vector<Point> points(refiner->GetNumVerticesTotal());
-    for (const auto v : mesh.vertices()) points[mesh.VertexOrdinal(v)].P = dvec3{test::Position(mesh, v)};
+    for (const auto v : mesh.vertices())
+        if (const auto i = index[mesh.VertexOrdinal(v)]; i != InvalidOffset) points[i].P = dvec3{test::Position(mesh, v)};
     values.resize(refiner->GetNumFVarValuesTotal(0));
     const Far::PrimvarRefinerReal<double> primvars{*refiner};
     std::vector<Refined> result;
@@ -243,21 +261,23 @@ std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const Subdi
 // The name of the Vec2 corner attribute that holds the texture coordinates.
 constexpr std::string_view CornerUv{"uv"};
 
-// The mesh's faces outside the hole attribute, with its vertex positions.
+// The mesh's faces outside the hole attribute, with the positions of its vertices on faces.
 // Its corner values pair the first coordinate of the corner attribute uv with the second of the texture coordinates, so both carried forms meet the reference.
 Refined Cooked(const MeshStore &meshes, uint32_t id, uint32_t holes = InvalidOffset) {
     const Mesh mesh{meshes, id};
     const auto &a = meshes.Arenas();
     const auto &record = meshes.Get(id);
+    const auto index = FaceVertexIndices(mesh);
     Refined refined;
-    for (const auto v : mesh.vertices()) refined.Positions.emplace_back(test::Position(mesh, v));
+    for (const auto v : mesh.vertices())
+        if (index[mesh.VertexOrdinal(v)] != InvalidOffset) refined.Positions.emplace_back(test::Position(mesh, v));
     const auto uv = meshes.AttributeView<vec2>(meshes.FindAttribute(id, CornerUv));
     for (const auto face : mesh.faces()) {
         if (holes != InvalidOffset && meshes.AttributeView<bool>(holes)[*face]) continue;
         auto &loop = refined.Faces.emplace_back();
         auto &values = refined.Values.emplace_back();
         for (const auto h : test::FaceHalfedges(mesh, face)) {
-            loop.push_back(mesh.VertexOrdinal(test::ToVertex(mesh, h)));
+            loop.push_back(index[mesh.VertexOrdinal(test::ToVertex(mesh, h))]);
             values.push_back({uv[*h].x, a.CornerUvs[0].Get(record.CornerUvs[0], *h).y});
         }
     }

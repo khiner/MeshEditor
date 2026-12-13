@@ -192,7 +192,8 @@ kernel void TopologyMarkHalfedges(TOPOLOGY_ARGS) {
     if (job.Op == MeshTopologyOp::BevelEdges && hi < job.SrcEdgeCount) ctx.EdgeParams(job)[hi] = TopoEdgeTwoFaced(ctx, job, ctx.SrcEdgeHalfedge(job, hi)) ? 1u : 0u;
     const uint h = ctx.SrcHalfedgeDomain(job).Handle(hi);
     if (h == InvalidOffset) return;
-    if ((TopologyIsMerge(job.Op) || TopologyIsDissolve(job.Op)) && hi<job.SrcEdgeCount) ctx.WireEdgeMap(job)[hi]=0u;
+    // Each edge maps by its ends until the scatter maps a wire edge to its line, except under a deletion or a copy, whose counts read their edge classification from the map's run.
+    if (TopologyMapsWireEdges(job.Op) && !TopologyIsDelete(job.Op) && !TopologyCopiesSelection(job.Op) && hi<job.SrcEdgeCount) ctx.WireEdgeMap(job)[hi]=0u;
     if (job.Op==MeshTopologyOp::ExtrudeRegion && hi<job.SrcEdgeCount) {
         ctx.EdgeParams(job)[2u*hi]=0u;
         ctx.EdgeParams(job)[2u*hi+1u]=InvalidOffset;
@@ -700,12 +701,7 @@ kernel void TopologyCountHalfedges(TOPOLOGY_ARGS) {
     }
     const bool cut = job.Op == MeshTopologyOp::Subdivide && ctx.SrcEdgeFirst(job, h) && TopoEdgeCut(ctx, job, h);
     const uint added = cut && !TopoJunctions(job) ? TopoEdgeCuts(ctx, job, h) : 0u;
-    if (TopologyExtrudesSides(job.Op) && ctx.Src(job).HalfedgeFace(h)==InvalidOffset && !side) {
-        ctx.WriteCounts(job,entry,uint3(0u),ctx.SrcEdgeFirst(job,h) ? 2u : 0u);
-        return;
-    }
-    if (TopologyIsMerge(job.Op) || (TopologyIsDissolve(job.Op) && (TopoLineJoins(job) || ctx.Src(job).HalfedgeFace(h)==InvalidOffset)) || (TopoLineCore(job) && !TopologyExtrudesSides(job.Op)) ||
-        ((job.Op==MeshTopologyOp::Subdivide || job.Op==MeshTopologyOp::KeepSelectedFaces) && ctx.Src(job).HalfedgeFace(h)==InvalidOffset)) {
+    if (TopologyIsMerge(job.Op) || (TopologyIsDissolve(job.Op) && (TopoLineJoins(job) || ctx.Src(job).HalfedgeFace(h)==InvalidOffset)) || TopoOwnLine(ctx, job, h)) {
         ctx.WriteCounts(job, entry, uint3(added, 0u, 0u), (ctx.SrcEdgeFirst(job,h) || (TopologyIsDissolve(job.Op) && ctx.Src(job).HalfedgeFace(h)!=InvalidOffset)) ? TopoLineCorners(ctx,job,h) : 0u);
         return;
     }
@@ -982,9 +978,9 @@ kernel void TopologyScatterHalfedges(TOPOLOGY_ARGS) {
         ctx.WireEdgeMap(job)[ctx.SrcEdge(job,h)]=mapped;
         return;
     }
-    if ((TopologyExtrudesSides(job.Op) || job.Op==MeshTopologyOp::Subdivide || TopologyCopiesSelection(job.Op)) && hi<job.SrcEdgeCount &&
-        ctx.Src(job).HalfedgeFace(ctx.SrcEdgeHalfedge(job,hi))!=InvalidOffset) ctx.WireEdgeMap(job)[hi]=0u;
     if (TopologyCopiesSelection(job.Op)) {
+        // The counts read a copy's edge classification from the wire edge map's run, so its face edges map by their ends only here.
+        if (hi<job.SrcEdgeCount && ctx.Src(job).HalfedgeFace(ctx.SrcEdgeHalfedge(job,hi))!=InvalidOffset) ctx.WireEdgeMap(job)[hi]=0u;
         const uint count=ctx.Span(job, TopoCountWireCorners, entry);
         if (!count) return;
         TopoScatterLine(ctx, job, h, entry);
@@ -1002,27 +998,16 @@ kernel void TopologyScatterHalfedges(TOPOLOGY_ARGS) {
         return;
     }
     if (job.Op==MeshTopologyOp::AddPrimitives && ctx.Src(job).HalfedgeFace(h)==InvalidOffset) return;
-    if (TopologyExtrudesSides(job.Op) && ctx.SrcEdgeFirst(job,h) && ctx.Src(job).HalfedgeFace(h)==InvalidOffset) {
-        const uint e=ctx.SrcEdge(job,h);
-        ctx.WireEdgeMap(job)[e]=0u;
-        if (!TopoHalfedgeMakesSide(ctx,job,h)) {
-            TopoScatterLine(ctx, job, h, entry);
-            ctx.WireEdgeMap(job)[e] = ctx.WireEdgeCorner(job, entry);
-            return;
-        }
-    }
-    if ((TopoLineCore(job) && !TopologyExtrudesSides(job.Op)) ||
-        ((job.Op==MeshTopologyOp::Subdivide || job.Op==MeshTopologyOp::KeepSelectedFaces) && ctx.Src(job).HalfedgeFace(h)==InvalidOffset)) {
-        if (ctx.SrcEdgeFirst(job, h)) {
-            TopoScatterLine(ctx, job, h, entry);
-            if (job.Op==MeshTopologyOp::Subdivide)
-                ctx.WireEdgeMap(job)[ctx.SrcEdge(job,h)]=TopoEdgeCut(ctx,job,h) ? InvalidOffset : ctx.WireEdgeCorner(job, entry);
-        }
+    if (TopoOwnLine(ctx, job, h)) {
+        if (!ctx.SrcEdgeFirst(job, h)) return;
+        TopoScatterLine(ctx, job, h, entry);
+        // A wire edge maps to its line, or to none where the operator drops or cuts it.
+        if (TopologyMapsWireEdges(job.Op)) ctx.WireEdgeMap(job)[ctx.SrcEdge(job,h)]=ctx.Span(job, TopoCountWireCorners, entry)==0u || (job.Op==MeshTopologyOp::Subdivide && TopoEdgeCut(ctx,job,h)) ? InvalidOffset : ctx.WireEdgeCorner(job, entry);
         return;
     }
     if (TopologyIsBevel(job.Op)) {
-        const BevelHalfedgeOutputs o = TopoBevelOutputs(ctx, job, h);
         const auto corners = ctx.SrcCorners(job);
+        const BevelHalfedgeOutputs o = TopoBevelOutputs(ctx, job, h);
         const uint v = corners[h], u = ctx.SrcFrom(job, h);
         const uint base = ctx.Counts(job, TopoCountVertices)[entry];
         const auto place = [&](uint d, uint anchor, float3 direction) {
@@ -1613,10 +1598,10 @@ kernel void TopologyGatherCorners(TOPOLOGY_ARGS) {
     TopoSources sources = TopoSourcesOf(ctx, job, ctx.CornerMap(job) + TopoCornerMapWords * h);
     if (job.Op==MeshTopologyOp::Decimate) {
         const uint root=ctx.VertexTargets(job)[ctx.SrcCorners(job)[sources.Source(0u)]];
-        // Corners at a collapsed vertex all take one surviving corner's attributes, which are continuous there.
+        // Corners at a collapsed vertex all take its first face corner's attributes, which are continuous there.
         if (ctx.FlagVertices(job)[root]&TopoListed) {
-            const auto fan=ctx.SrcFan(job,root);
-            if (fan.y) sources = TopoSources::Single(ctx.SrcFanCorner(job,fan.x));
+            const uint corner=ctx.SrcFaceCornerAt(job,root);
+            if (corner!=InvalidOffset) sources = TopoSources::Single(corner);
         }
     }
     const uint layers = job.SourceLayers;
