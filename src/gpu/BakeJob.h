@@ -2,9 +2,9 @@
 
 #include "gpu/ElementWork.h"
 
-// A bake's coverage of a Width by Height texel grid by a record's triangles, in texel space, where UV (0, 0) is the grid's top left and texel (x, y) spans [x, x + 1] by [y, y + 1].
-// Counts holds a word per triangle slot of the record's blocks and a terminator.
-// Texels and Jumped hold a word per texel: a triangle address plus one, or zero for none.
+// UV (0, 0) is the upper left of the bake grid and texel (x, y) spans [x, x + 1] by [y, y + 1].
+// Allocate one count per triangle slot plus a terminator.
+// Texels and Jumped store a triangle address plus one per texel, or zero for no triangle.
 struct BakeJob {
     DomainBlocks Triangles DEFAULT();
     uint32_t TrianglesSlot DEFAULT(InvalidSlot); // Triangle arena, by address
@@ -14,5 +14,4 @@ struct BakeJob {
     uint32_t Step DEFAULT(); // The margin pass's jump in texels
 };
 
-// Each tile of a bake pass runs BakeTile of a job's threads.
 GPU_CONSTANT uint32_t BakeTile = 256u;

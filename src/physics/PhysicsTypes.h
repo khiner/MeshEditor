@@ -24,10 +24,6 @@ template<> inline constexpr field::SpecTable<PhysicsSimulationSettings> Specs<Ph
     {&PhysicsSimulationSettings::Gravity, {.Speed = 0.1f}},
 };
 
-// KHR_physics_rigid_bodies-aligned component structs.
-
-// --- Document-level resources ---
-
 enum class PhysicsCombineMode : uint8_t {
     Average,
     Minimum,
@@ -47,7 +43,7 @@ template<> inline constexpr field::SpecTable<PhysicsMaterial> Specs<PhysicsMater
     {&PhysicsMaterial::Restitution, {.Min = 0, .Max = 1}},
 };
 
-// Defines a document-level collision system assigned a collision mask bit at world creation.
+// Assign one collision mask bit per system at world creation.
 struct CollisionSystem {
     std::string Name{};
 };
@@ -58,11 +54,8 @@ enum class CollideMode : uint8_t {
     Blocklist
 };
 
-// KHR_physics_rigid_bodies-aligned collision filter.
-// Mode == All: no filtering beyond membership (CollideSystems ignored at rebuild, but preserved across mode toggles).
-// Mode == Allowlist: collides only with bodies whose membership intersects CollideSystems.
-// Mode == Blocklist: blocks collisions with bodies whose membership intersects CollideSystems.
-// Type enforces the KHR schema's mutual-exclusion of collideWithSystems / notCollideWithSystems.
+// Allowlist and Blocklist apply opposite tests for membership in CollideSystems as required by KHR_physics_rigid_bodies.
+// All ignores the list and preserves it across mode changes.
 struct CollisionFilter {
     std::vector<state::Entity> Systems{};
     CollideMode Mode{CollideMode::All};
@@ -104,15 +97,12 @@ struct JointDescription {
     bool operator==(const JointDescription &) const = default;
 };
 
-// --- Per-shape ---
-
 namespace physics {
 // KHR_implicit_shapes requires capsule/cylinder height strictly > 0.
 inline constexpr float MinShapeHeight{1e-6f};
 
-// KHR_physics_rigid_bodies / KHR_implicit_shapes-aligned shape primitives.
 struct Box {
-    vec3 Size{1.f}; // full size (not half-extents) per KHR spec
+    vec3 Size{1.f}; // Full size per KHR
     bool operator==(const Box &) const = default;
 };
 struct Sphere {
@@ -127,15 +117,13 @@ struct Cylinder {
     float Height{0.5f}, RadiusTop{0.25f}, RadiusBottom{0.25f};
     bool operator==(const Cylinder &) const = default;
 };
-// Plane lies in the XZ plane with +Y normal.
-// An absent size means infinite along that axis.
+// XZ plane with +Y normal and infinite extent along axes without size.
 struct Plane {
     std::optional<float> SizeX{}, SizeZ{};
     bool DoubleSided{false};
     bool operator==(const Plane &) const = default;
 };
-// Mesh-backed shape kinds.
-// Mesh reference lives on the ColliderShape wrapper.
+// ColliderShape stores the mesh reference.
 struct ConvexHull {
     bool operator==(const ConvexHull &) const = default;
 };
@@ -178,17 +166,11 @@ inline bool IsMeshBackedShape(const PhysicsShape &shape) {
     return std::holds_alternative<physics::ConvexHull>(shape) || std::holds_alternative<physics::TriangleMesh>(shape);
 }
 
-// --- Per-node ---
-
-// Engine default mass (kg) when PhysicsMotion::Mass is unset.
+// Mass in kg for bodies without PhysicsMotion::Mass.
 inline constexpr float DefaultMass{1};
 
-// Motion states (KHR_physics_rigid_bodies terms):
-// Static: Only ColliderShape (~Blender Passive, unanimated).
-// Dynamic: PhysicsMotion present.
-// IsKinematic toggles infinite mass:
-//   false: force-driven (~Blender Active)
-//   true:  velocity-constant, animation-driven (~Blender Passive, animated)
+// A collider alone is static (Blender Passive) and PhysicsMotion adds force-driven dynamics (Active).
+// Kinematic motion uses infinite mass and animation-driven velocity (animated Passive).
 struct PhysicsMotion {
     bool IsKinematic{false};
     std::optional<float> Mass{}; // nullopt = DefaultMass
@@ -197,8 +179,7 @@ struct PhysicsMotion {
     quat InertiaOrientation{1, 0, 0, 0};
     float GravityFactor{1.};
     bool StartsAsleep{false};
-    // Engine-specific (not in KHR_physics_rigid_bodies).
-    // Defaults match Blender.
+    // MeshEditor-specific settings with Blender defaults.
     float LinearDamping{0.04f}, AngularDamping{0.1f};
     bool operator==(const PhysicsMotion &) const = default;
 };
@@ -214,7 +195,6 @@ template<> inline constexpr field::SpecTable<PhysicsMotion> Specs<PhysicsMotion>
     {&PhysicsMotion::AngularDamping, {.Min = 0, .Max = 1, .Speed = 0.01f, .Widget = FieldWidget::Drag, .Help = "Fraction of angular velocity removed per second"}},
 };
 
-// Defines a force-driven positive-mass body whose mass properties control contact dynamics.
 inline bool IsAuthoritativeDynamicBody(const PhysicsMotion &m) { return !m.IsKinematic && m.Mass.value_or(DefaultMass) > 0; }
 
 // Present iff PhysicsMotion is present.
@@ -227,8 +207,8 @@ template<> inline constexpr field::SpecTable<PhysicsVelocity> Specs<PhysicsVeloc
     {&PhysicsVelocity::Angular, {.Speed = 0.1f, .Unit = FieldUnit::RadiansPerSecond, .Label = "Angular velocity", .Help = "Initial angular velocity in the node's frame"}},
 };
 
-// MeshEntity present for ConvexHull/TriangleMesh, null for primitives.
-// LocalOffset is the shape's center in entity-local pre-scale coords (same convention as PhysicsMotion::CenterOfMass).
+// Only convex hulls and triangle meshes reference MeshEntity.
+// LocalOffset and PhysicsMotion::CenterOfMass use unscaled local coordinates.
 struct ColliderShape {
     PhysicsShape Shape{};
     state::Entity MeshEntity{state::Null};
@@ -240,20 +220,16 @@ struct ColliderMaterial {
     state::Entity PhysicsMaterialEntity{state::Null}, CollisionFilterEntity{state::Null};
 };
 
-// Marker: this entity's ColliderShape participates as a sensor (KHR GeometryTrigger), not a solid body.
-// CollisionFilterEntity for shape-flavor triggers lives on the shared ColliderMaterial (material slot unused).
+// KHR GeometryTrigger sensors use ColliderMaterial for the collision filter only.
 struct TriggerTag {};
 
-// Engine-only collider derivation policy, not serialized to glTF.
-// AutoFitDims: refit ColliderShape dimensions to the mesh AABB on mesh changes.
-// LockedKind: user picked the variant from the dropdown — engine never auto-changes the kind.
+// MeshEditor refits automatic dimensions to mesh bounds and preserves manually selected shape kinds.
+// Omit both policies from glTF.
 struct ColliderPolicy {
     bool AutoFitDims{true}, LockedKind{false};
 };
 
-// Compound trigger (KHR NodesTrigger): zone defined by child nodes — no own shape.
-// Listed nodes supply the geometry; engine reports entry/exit for any of them.
-// Does not produce a rigid body; exists for document structure and filter assignment.
+// KHR NodesTrigger reports entry or exit through any listed child using a shared filter without creating a body or shape.
 struct TriggerNodes {
     std::vector<state::Entity> Nodes{};
     state::Entity CollisionFilterEntity{state::Null};
@@ -272,14 +248,11 @@ template<> inline constexpr field::SpecTable<PhysicsJoint> Specs<PhysicsJoint>{
     {&PhysicsJoint::BreakTorque, {.Min = 0, .Max = 1e9, .Initial = 1000, .Speed = 10, .Unit = FieldUnit::NewtonMeters, .Widget = FieldWidget::Drag, .Help = "Break the joint once its limits and locks carry more torque than this in a simulation step. Absent never breaks."}},
 };
 
-// The nodes that never collide with this node.
-// A node with motion stands for every collider of its body, and any other collider node for its own collider.
+// Exclude all colliders of a motion node or the specified collider for other nodes.
 struct CollisionExclusions {
     std::vector<state::Entity> Nodes{};
     bool operator==(const CollisionExclusions &) const = default;
 };
-
-// --- Internal (not serialized to glTF) ---
 
 struct PhysicsBodyHandle {};
 struct PhysicsConstraintHandle {

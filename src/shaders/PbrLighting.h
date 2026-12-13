@@ -4,7 +4,6 @@
 #include "PbrMaterial.h"
 #include "tonemapping.metal"
 
-// Radiance arriving from one direction.
 // An area light carries its emitter, and `L` points to its center.
 struct PbrLight {
     float3 L, ToLight, Radiance;
@@ -12,7 +11,7 @@ struct PbrLight {
     const thread AreaEmitter &Emitter;
 };
 
-// Light-independent area-light terms, which EEVEE prepares once per surface.
+// Prepare light-independent terms once per surface as in EEVEE.
 struct PbrAreaTerms {
     eevee_ltc::LTCData Diffuse, Back, Specular, Coat, Fuzz;
 };
@@ -28,11 +27,10 @@ __attribute__((always_inline)) inline PbrAreaTerms AreaTerms(constant SceneViewU
     return area;
 }
 
-// One light's radiance toward the view, from the diffuse group (diffuse reflection, diffuse transmission and specular transmission) and from the glossy group (the GGX, sheen and coat lobes).
+// Group diffuse reflection and both transmission terms separately from GGX reflection, sheen and coat.
 struct PbrLightColor {
     float3 Diffuse, Glossy;
 };
-// Evaluates the diffuse group only when `diffuse` is true.
 __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread PbrClosure &cl, const thread PbrLight &light, const thread PbrAreaTerms &area, texture2d_array<float> lut, bool diffuse) {
     const float3 n = cl.N, v = cl.V, L = light.L;
     float3 l_diffuse(0), l_glossy;
@@ -56,7 +54,7 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
         const float NdotL = clampedDot(n, L), NdotH = clampedDot(n, h), VdotH = clampedDot(v, h);
         const float alpha = GgxAlpha(cl.Roughness);
         if (diffuse) {
-            // The EON lobe's weight is its directional albedo, which normalizes its value.
+            // Normalize the EON lobe by its directional albedo.
             if (EnableDiffuseRoughness && cl.DiffuseRoughness > 0.0f) l_diffuse = cl.DiffuseWeight * EonValue(cl.DiffuseAlbedo, cl.DiffuseRoughness, NdotL, cl.NdotV, dot(L, v)) / max(EonAlbedo(cl.DiffuseAlbedo, cl.DiffuseRoughness, cl.NdotV), 1e-6f);
             else l_diffuse = cl.DiffuseWeight * DiffuseValue(n, L);
             if (cl.DiffuseTransmission > 0.0f) l_diffuse += cl.DiffuseTransmissionWeight * DiffuseValue(-n, L);
@@ -76,7 +74,6 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
     return {l_diffuse * light.Radiance, l_glossy * light.Radiance};
 }
 
-// Image-based light toward the view in the same two groups.
 // Occlusion applies to the layers beneath the coat.
 struct PbrImageLight {
     float3 Diffuse, Glossy;
@@ -90,7 +87,7 @@ __attribute__((always_inline)) inline PbrImageLight ImageLight(const thread Scen
     if (cl.DiffuseTransmission > 0.0f) diffuse += cl.DiffuseTransmissionWeight * DiffuseEnvironment(scene, -n);
     if (cl.Transmission > 0.0f) {
         const bool real = !TransmissionPrepass && view.UseRealTransmission != 0u && view.TransmissionFramebufferSamplerSlot != InvalidSlot;
-        // OpenPBR's dispersion is its scale over its Abbe number, which glTF's dispersion scales by twenty.
+        // glTF dispersion is twenty times the OpenPBR dispersion scale divided by its Abbe number.
         const float dispersion = EnableOpenPbr && cl.OpenPbr ? 20.0f * material.Dispersion / max(material.OpenPbr.DispersionAbbe, 1e-6f) : material.Dispersion;
         diffuse += cl.TransmissionWeight * getVolumeRefraction(scene, n, v, ctx.In.WorldPosition, cl.Thickness, cl.Roughness, cl.Ior, dispersion, real);
     }
@@ -198,9 +195,8 @@ __attribute__((noinline)) float3 SizedShadowVisibility(
     });
 }
 
-// Scales `radiance` by the light's visibility along shadow rays, which only a frame with shadows traces.
-// Sets `sampled` for a sized or area light, whose visibility is an estimate from sampled rays, and leaves `radiance` unscaled for such a light when `trace` is false.
-// Scaling the caller's radiance in place keeps ray-traced frames repeatable, where a separate visibility output made glass pixels vary between identical frames.
+// Mark sized and area lights as sampled and leave radiance unscaled when trace is false.
+// Scale radiance in place for reproducible glass pixels across ray-traced frames.
 // Returns false for a light that cannot reach the closure.
 // The primary pass of a camera pixel shares `primary_noise` across lights when each light takes one shadow ray.
 __attribute__((always_inline)) inline bool LightVisibility(
@@ -273,7 +269,6 @@ __attribute__((always_inline)) inline bool LightVisibility(
     return true;
 }
 
-// Scales the light by its visibility along shadow rays.
 // Returns false for a light that cannot reach the closure.
 __attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, LightRecord record, thread PbrLight &light, thread uint &rng, bool primary, float2 primary_noise) {
     bool sampled;
@@ -306,7 +301,6 @@ __attribute__((always_inline)) inline void ForEachLight(const thread Scene &scen
     }
 }
 
-// The color a selected face's overlay mixes over the surface, and how much of it, or none for an unselected face.
 inline float4 FaceOverlay(const thread Scene &scene, constant SceneViewUBO &view, uint flags) {
     if ((flags & 3u) == 0u) return float4(0);
     constant ViewportThemeColors &colors = scene.Theme.Colors;
@@ -315,14 +309,12 @@ inline float4 FaceOverlay(const thread Scene &scene, constant SceneViewUBO &view
     return float4((flags & 2u) != 0u ? mix(selected.rgb, float4(colors.ElementActive).rgb, 0.5f) : selected.rgb, selected.a);
 }
 
-// The factor by which `PbrSurfaceColor` scales the light of a surface without a debug channel.
 inline float PbrSurfaceScale(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx) {
     const float exposure = !TransmissionPrepass && !ctx.Secondary ? view.Exposure : 1.0f;
     return exposure * (1.0f - FaceOverlay(scene, view, ctx.In.FaceOverlayFlags).a);
 }
 
-// The final color of a lit surface: emission, alpha masking, debug channels, exposure and face overlays.
-// Raster shading culls alpha-masked surface points, which a fragment discards and a listed fragment returns without coverage.
+// Discard masked fragments during rasterization and return zero coverage for listed fragments.
 template<bool Fragment, bool Culls = Fragment>
 __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread PbrClosure &cl, float3 color, float ao) {
     const thread MeshVaryings &in = ctx.In;

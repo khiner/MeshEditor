@@ -9,7 +9,7 @@ struct SelectedBlock {
     uint32_t Local;
     SelectionBlock Mask;
 };
-// One domain's selected handles of a node's input record, as ascending handles or as ascending local blocks with their masks, whichever is smaller.
+// Store the smaller of sorted handles and sorted local block masks.
 struct DomainSelection {
     std::vector<uint32_t> Handles;
     std::vector<SelectedBlock> Blocks;
@@ -23,7 +23,7 @@ inline uint32_t SelectedCount(std::span<const SelectedBlock> blocks) {
     return count;
 }
 inline uint32_t SelectedCount(const DomainSelection &selection) { return uint32_t(selection.Handles.size()) + SelectedCount(selection.Blocks); }
-// Calls visit(local block, mask) for each local block holding one of the ascending handles, in ascending order.
+// Visit nonempty blocks as (local block, mask) in ascending order.
 void ForEachHandleBlock(std::span<const uint32_t> handles, auto &&visit) {
     for (size_t i = 0u; i < handles.size();) {
         const auto local = handles[i] / MeshElementBlockSize;
@@ -36,7 +36,6 @@ void ForEachHandleBlock(std::span<const uint32_t> handles, auto &&visit) {
     }
 }
 
-// The selection of the ascending local blocks with their nonempty masks.
 inline DomainSelection CompactSelection(std::vector<SelectedBlock> blocks) {
     const auto count = SelectedCount(blocks);
     if (count * sizeof(uint32_t) > blocks.size() * sizeof(blocks.front())) return {.Blocks = std::move(blocks)};
@@ -55,15 +54,14 @@ inline DomainSelection SelectionOf(std::span<const uint32_t> handles) {
     ForEachHandleBlock(handles, [&](uint32_t local, const SelectionBlock &mask) { blocks.push_back({local, mask}); });
     return CompactSelection(std::move(blocks));
 }
-// Calls visit(local block, mask) for each local block holding a selected handle, in ascending order.
+// Visit selected blocks as (local block, mask) in ascending order.
 void ForEachSelectedBlock(const DomainSelection &selection, auto &&visit) {
     for (const auto &[local, words] : selection.Blocks) visit(local, words);
     ForEachHandleBlock(selection.Handles, visit);
 }
 
-// The selected handles of a node's input record and the edit domain they were captured in.
-// All selects every element of the input record, as does a node without an inline selection.
-// Published selects the elements the input record holds selected, as an upstream node with PublishSelection leaves them.
+// Missing inline selections and All both select every element.
+// Published uses the input record's selection from upstream nodes.
 struct InlineSelection {
     DomainSelection Vertices, Edges, Faces;
     Element Domain{Element::Vertex};

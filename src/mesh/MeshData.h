@@ -38,7 +38,6 @@ struct MeshData {
         if (!FaceOffsets.empty()) FaceOffsets.emplace_back(uint32_t(FaceCorners.size()));
         ++Faces;
     }
-    // Appends `corner_count` triangle corners and returns their writable span.
     std::span<uint32_t> AddTriangleCorners(uint32_t corner_count) {
         const auto first = uint32_t(FaceCorners.size());
         FaceCorners.resize(first + corner_count);
@@ -56,7 +55,7 @@ struct MeshData {
 private:
     uint32_t Faces{0};
 
-    // Materialize the offsets a mesh of triangles computes arithmetically, so a face of another size can follow.
+    // Materialize implicit triangle offsets before appending a nontriangle face.
     void SpellOutFaceOffsets() {
         FaceOffsets.resize(size_t(Faces) + 1);
         for (uint32_t f = 0; f <= Faces; ++f) FaceOffsets[f] = 3u * f;

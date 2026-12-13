@@ -5,9 +5,8 @@
 #include <string>
 
 namespace ui {
-// Combo over `choices` named by `name(choice)`, drawing the visible entries only.
-// `choices` is a random-access range, or a callable that lists one while the popup is open.
-// Calls `pick(choice)` when an entry other than `current` is chosen.
+// Supply a random-access range or a callable returning one while the popup is open.
+// Draw visible entries with name(choice) and invoke pick(choice) only on change.
 template<typename T, typename Choices, typename Name, typename Pick>
 void ChoiceCombo(const char *label, const T &current, Choices &&choices, Name &&name, Pick &&pick) {
     if (!ImGui::BeginCombo(label, std::string{name(current)}.c_str())) return;

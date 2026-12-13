@@ -2,8 +2,8 @@
 
 #include "gpu/Types.h"
 
-// Mesh records contain every flag except Silhouette, which an instance takes from its selection state.
-// A record takes a display flag when any visible viewport shows it, and each viewport's passes select theirs by the flags they require.
+// Instances derive Silhouette from selection and inherit the other flags from mesh records.
+// Combine flags across visible viewports and filter by pass per viewport.
 // ElementSelection and EditOverlay apply only to the mesh's primary edit instance.
 enum class MeshletInstanceFlag : uint32_t {
     // A selected instance of a SilhouetteEligible mesh, apart from its mesh's primary edit instance.
@@ -23,12 +23,12 @@ enum class MeshletInstanceFlag : uint32_t {
     BoneJointWire = 512u,
     FaceNormal = 1024u,
     EdgeOverlay = 2048u,
-    // A face mesh, whose selected instances outline through the screen-space silhouette.
+    // Outline selected face meshes with screen-space silhouettes.
     SilhouetteEligible = 4096u,
-    // A face-less Wire mesh, whose wire Solid shading draws.
+    // Draw faceless wire meshes in Solid shading.
     SolidWire = 8192u,
-    // A face-less Wire mesh without materials, whose wire material shading draws.
+    // Draw faceless wire meshes without materials in material shading.
     MaterialWire = 16384u,
-    // A selected mesh showing vertex normals, which a view showing them draws from original source geometry.
+    // Draw vertex normals on selected meshes from original geometry.
     VertexNormal = 32768u,
 };

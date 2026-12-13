@@ -14,7 +14,7 @@ std::optional<std::filesystem::path> ResolveTexturePath(const std::filesystem::p
 }
 
 ObjPlyMaterial ToObjPlyMaterial(const tinyobj::material_t &material, uint32_t index, const std::filesystem::path &base_dir) {
-    // OBJ/MTL uses Phong terms, converted here to metallic-roughness with a common heuristic.
+    // Approximate metallic roughness from OBJ/MTL Phong terms.
     const vec3 kd{material.diffuse[0], material.diffuse[1], material.diffuse[2]};
     const vec3 ks{material.specular[0], material.specular[1], material.specular[2]};
 
@@ -64,13 +64,12 @@ std::expected<MeshDataWithMaterials, std::string> ReadObj(const std::filesystem:
     MeshDataWithMaterials result{};
     auto &data = result.Mesh;
     auto &attrs = result.Attrs;
-    // The file's positions are the mesh's vertices, and its normals and texture coordinates attach to face corners.
+    // Store positions per vertex and normals and texture coordinates per corner.
     data.Positions.reserve(attrib.vertices.size() / 3u);
     for (size_t i = 0; i + 2u < attrib.vertices.size(); i += 3u) data.Positions.emplace_back(attrib.vertices[i], attrib.vertices[i + 1u], attrib.vertices[i + 2u]);
     if (!attrib.normals.empty()) attrs.Normals = SourceValues<vec3>{.Domain = SourceDomain::Corner};
     if (!attrib.texcoords.empty()) attrs.TexCoords0 = SourceValues<vec2>{.Domain = SourceDomain::Corner};
 
-    // Appends the strided source element at `index` (when valid), else `fallback`.
     const auto append_attr = [](auto &dst, const auto &src, int index, auto fallback) {
         constexpr auto N = decltype(fallback)::ComponentCount;
         if (index >= 0 && size_t(index) * N + (N - 1) < src.size()) {
@@ -85,7 +84,7 @@ std::expected<MeshDataWithMaterials, std::string> ReadObj(const std::filesystem:
         if (attrs.Normals) append_attr(attrs.Normals->Values, attrib.normals, index.normal_index, vec3{0.f});
         if (attrs.TexCoords0) {
             append_attr(attrs.TexCoords0->Values, attrib.texcoords, index.texcoord_index, vec2{0.f});
-            // OBJ texture coordinates run up from the image's bottom row, and a mesh's run down from its top row.
+            // Flip V from OBJ's bottom origin to the mesh's top origin.
             attrs.TexCoords0->Values.back().y = 1.f - attrs.TexCoords0->Values.back().y;
         }
         return uint32_t(index.vertex_index);
@@ -240,7 +239,7 @@ MeshDataWithMaterials ReadPly(const std::filesystem::path &path) {
     }
 
     if (colors && colors->count == vertices->count && data.FaceCount() > 0) {
-        // Bake vertex colors down to one albedo value, since the render path carries no per-vertex color channel.
+        // Average vertex colors into one albedo because rendering lacks a vertex color channel.
         const auto avg = ComputeAverageVertexColor(*colors);
         result.Materials.emplace_back(ObjPlyMaterial{.BaseColorFactor = {avg.x, avg.y, avg.z, 1.f}, .MetallicFactor = 0.f, .RoughnessFactor = 1.f, .Name = "VertexColor"});
         result.Primitives.ElementPrimitiveIndices = std::vector<uint32_t>(data.FaceCount(), 0u);

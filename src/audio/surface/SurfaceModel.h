@@ -34,7 +34,7 @@ inline float FinishTrackSpacing(float short_wavelength) {
     return std::clamp(short_wavelength / per_cutoff, 1e-9f, 1e-4f);
 }
 
-// Distance a contact travels over which a track's local mean is removed, m.
+// Distance for local mean removal, m.
 constexpr float ReliefDcLength{1e-2f};
 
 // Least-squares fit of a flat spectrum below its corner and a power law above it.
@@ -50,19 +50,17 @@ struct RoughnessTrack {
     float Cutoff{0};
     float Rms{1}; // Root-mean-square height of the source, m.
     MeasuredBand Band{}; // Zero for tracks synthesized from parameters.
-    float HeightMax{0}; // The tallest height, over the unit root-mean-square heights.
-    // RMS first difference of unit-RMS heights; multiply by height scale / spacing for gradient.
+    float HeightMax{0};
+    // Multiply RMS first difference by height scale / spacing for physical gradient.
     float SlopeRms{0};
-    // RMS second difference of unit-RMS heights.
+    // RMS second difference.
     float CurvatureRms{0};
-    // RMS boxcar mean of unit-RMS heights at widths of 2^i samples.
+    // RMS boxcar height by octave.
     std::array<float, TrackWidthCount> WindowRms{};
-    // RMS gradient per sample at boxcar widths of 2^i, using unit-RMS heights.
-    // Width one equals SlopeRms; unresolved widths repeat the widest measurement.
+    // RMS gradient per sample from SlopeRms at width one through the widest resolved window, repeated thereafter.
     std::array<float, TrackWidthCount> SlopeWindowRms{};
 };
 
-// Interpolate table values by log2 sample width.
 inline float TrackOctaveAt(const std::array<float, TrackWidthCount> &table, float width) {
     if (width <= 1) return table[0];
     const float octave = std::min(std::log2(width), float(TrackWidthCount - 1));
@@ -71,9 +69,7 @@ inline float TrackOctaveAt(const std::array<float, TrackWidthCount> &table, floa
     return table[lo] + (octave - float(lo)) * (table[lo + 1] - table[lo]);
 }
 
-// Return RMS boxcar-mean height at the requested width.
 inline float TrackWindowRms(const RoughnessTrack &t, float width) { return TrackOctaveAt(t.WindowRms, width); }
-// Return RMS gradient per sample at the requested width.
 inline float TrackSlopeAtWidth(const RoughnessTrack &t, float width) { return TrackOctaveAt(t.SlopeWindowRms, width); }
 
 // Return the interpolated sample width at half the unit-RMS height.
@@ -129,7 +125,6 @@ RoughnessTrack MakeProfileTrack(std::span<const float> heights, float spacing);
 // Synthesizes an isotropic patch whose first row exactly matches a measured trace.
 RoughnessField SynthesizeProfileField(std::span<const float> heights, float spacing, uint32_t rows, uint32_t realization);
 
-// Cyclic track position with sample index, fraction, and traversal count.
 struct TrackPos {
     size_t Index;
     float Frac;
@@ -155,7 +150,6 @@ inline float TrackHeight(const RoughnessTrack &t, const TrackPos &p) {
     return t.Heights[p.Index] + p.Frac * (t.Heights[j] - t.Heights[p.Index]);
 }
 
-// Filtered height and slope per track sample.
 struct TrackReading {
     float Height, Slope;
 };
@@ -182,13 +176,11 @@ inline TrackReading TrackBoxcar(const RoughnessTrack &t, double pos, float windo
     return {(TrackIntegral(t, hi) - TrackIntegral(t, lo)) / window, (TrackHeight(t, hi) - TrackHeight(t, lo)) / window};
 }
 
-// Uses smooth reconstruction for windows narrower than one sample.
 inline TrackReading ReadTrackSloped(const RoughnessTrack &t, double pos, float window) {
     return window <= 1.f ? ReadTrackSmooth(t, pos) : TrackBoxcar(t, pos, window);
 }
 
-// Accumulate sigma-scaled cell heights into out using sub_window samples per cell.
-// Return height and slope over the full window.
+// Accumulate sigma-scaled heights in out at sub_window samples per cell and return full-window height and slope.
 inline TrackReading ReadTrackSpots(const RoughnessTrack &t, double pos, float window, float sub_window, uint32_t spots, float sigma, float *out) {
     const double half = 0.5 * double(window);
     const double stride = double(window) / double(spots);
@@ -210,12 +202,11 @@ inline TrackReading ReadTrackSpots(const RoughnessTrack &t, double pos, float wi
 struct SubCutoffRoughness {
     // RMS height at width w is Amplitude * w^Hurst, in meters (Pastewka et al. 2013, Eq. B19).
     double Amplitude{0};
-    double Hurst{0}; // Self-affine exponent the height is extrapolated along.
+    double Hurst{0};
     double MaxWidth{0}; // Maximum width in meters for applying this band.
 };
 
-// Return the unresolved band for one-dimensional exponent slope, with Hurst = -(1 + slope)/2.
-// Return zero outside the self-affine range or when cutoff exceeds correlation length.
+// Return the unresolved band for Hurst = -(1 + slope)/2 or zero outside the self-affine range or above the correlation length.
 SubCutoffRoughness UnresolvedBand(double roughness, double correlation_length, double short_wavelength, double slope);
 
 // Return mean separation at contact width in meters.
@@ -235,33 +226,30 @@ inline uint32_t FlankSpectrumBin(double depth, double engagement) {
 struct ElementSprings {
     float Width{0}; // Along-track extent of one element, m
     float EngagementMax{0}; // Deepest engagement the curves are tabulated to, m
-    uint32_t Knots{0}; // Engagement knots per element
+    uint32_t Knots{0};
     // Number of distinct curve sets tiled across Crest.
     uint32_t Curves{0};
     float CrestRange{0}; // Spread of the crests the curves were gathered from, m.
     std::vector<float> Engagement; // Knots shared by every element, ascending from 0.
-    std::vector<float> Crest; // Per element: height of its highest point, m.
-    std::vector<float> Force; // Per element: force at each knot, N. Element-major, Knots per element.
-    std::vector<float> Slope; // Per element: the interpolant's slope at each knot, N/m.
-    std::vector<float> Potential; // Per element: the force curve's own integral at each knot, J.
-    // Sum of squared bearing-summit forces per knot, N^2; variance for independent slip redraws.
+    std::vector<float> Crest; // Highest point per element, m.
+    std::vector<float> Force; // Force in N at each knot in element-major order.
+    std::vector<float> Slope; // Interpolant slope at each knot, N/m.
+    std::vector<float> Potential; // Integrated force at each knot, J.
+    // Sum of squared summit forces per knot (N²) for independent slip redraws.
     std::vector<float> ForceVariance;
     // Sum of bearing-summit oblique-flank moments per knot, N/m^2.
     std::vector<float> FlankMoment;
-    std::vector<float> BearingCount; // Per element: how many of its summits bear at each knot, fractional between knots.
-    // Sum of bearing-contact widths, m; each width equals Hertz stiffness / modulus.
+    std::vector<float> BearingCount; // Bearing summit count, fractional between knots.
+    // Summed contact widths (m) from Hertz stiffness / modulus.
     std::vector<float> BearingWidth;
     std::vector<float> FlankSpectrum;
-    // Normal force per strength bin.
-    // Coulomb force divided by stiffness determines breakaway displacement; force and flank moment determine both.
+    // Bin breakaway displacement equals Coulomb force divided by stiffness from force and flank moment.
     std::vector<float> FlankSpectrumForce;
 
-    // Cache maximum crests per aligned block, wrapping the final partial block.
-    // Call RefreshCrestBlocks after crest changes.
+    // Call RefreshCrestBlocks after crest changes to refresh block maxima including the wrapped final block.
     static constexpr uint32_t CrestBlock{64};
     std::vector<float> BlockCrest;
-    // Last knot below each power-of-two engagement from KnotExponentFloor.
-    // An empty table selects bisection.
+    // Last knot below each power-of-two engagement from KnotExponentFloor or empty for bisection.
     int32_t KnotExponentFloor{0};
     std::vector<uint8_t> KnotByExponent;
 
@@ -274,20 +262,18 @@ struct FlankSpectrumShares {
     std::array<float, FlankSpectrumBins> Moment{};
     std::array<float, FlankSpectrumBins> Force{};
 };
-// Return force and flank-moment fractions by strength bin at the knot nearest engagement.
+// Return force and flank-moment fractions by strength bin at the requested engagement.
 FlankSpectrumShares FlankSpectrumShareAt(const ElementSprings &, float engagement);
 
-// Force and stored energy of one element's spring at one engagement.
 struct SpringRead {
     float Force{0}; // N
     float Potential{0}; // J
 };
 
-// Return force and potential at engagement meters below the crest; return zero at or above it.
+// Return force and potential at engagement meters below the crest or zero at or above it.
 SpringRead ReadElementSpring(const ElementSprings &, uint32_t element, float engagement);
 
-// Return slip-turnover force variance in N^2, linearly interpolated between knots.
-// Return zero at or above the crest.
+// Return interpolated turnover force variance (N²) or zero at or above the crest.
 float ElementForceVariance(const ElementSprings &, uint32_t element, float engagement);
 
 void RefreshCrestBlocks(ElementSprings &);
@@ -295,7 +281,6 @@ void RefreshCrestBlocks(ElementSprings &);
 // Return the reach in elements where quadratic body lift exceeds the highest crest above maximum engagement.
 uint32_t ElementReach(const ElementSprings &, double combined_curvature);
 
-// Returns the first-contact body height at each element center.
 std::vector<float> ElementEnvelope(const ElementSprings &, double combined_curvature, uint32_t reach);
 
 // Returns the first-contact envelope over a crest array.
@@ -307,9 +292,8 @@ std::vector<float> BearingDatum(const ElementSprings &, double combined_curvatur
 // Returns the cyclic envelope at a fractional element position.
 float EnvelopeAt(std::span<const float> envelope, double position);
 
-// Registers the slower surface's crest deviation against the composite element array.
 struct SlidingRegistration {
-    std::span<const float> SlowCrestDev; // Slower-side zero-mean crest deviation per element, m; empty disables it.
+    std::span<const float> SlowCrestDev; // Optional zero-mean crest deviation per element, m.
     double Slip{0}; // Offset behind the array in elements.
 };
 
@@ -333,7 +317,6 @@ float SolveSpringEngagement(const ElementSprings &, std::span<const float> envel
 
 void SweepModeDrives(std::span<const float> field, std::span<const float> phi, uint32_t modes, uint32_t reach, std::span<float> table);
 
-// The bearing population's oblique-flank moment and normal stiffness at one engagement.
 struct SpringFlankRead {
     double Modulus{0};
     // Sum bearing-contact stiffnesses in N/m, with sub-contact roughness compliance in series at each contact.
@@ -347,28 +330,24 @@ inline double SpringBearingWidth(const SpringFlankRead &read) {
     return read.Bearing > 0 ? read.Width / read.Bearing : 0.0;
 }
 
-// Mark samples at or above all eight neighbors, wrapping columns and clamping rows.
-// Require row-major heights with columns along the track.
+// Mark maxima among eight neighbors in row-major heights with columns along the track, wrapping columns and clamping rows.
 std::vector<uint8_t> MarkFieldSummits(std::span<const float> folded, uint32_t columns, uint32_t rows);
 
-// Return summit curvature in 1/m as the negative discrete Laplacian.
-// Both principal curvatures are negative at a maximum; Hertz contact uses their negated sum.
-// Wrap columns and clamp rows; use isotropic along-track curvature at edge rows.
+// Return the negative discrete Laplacian in m⁻¹ with cyclic columns and isotropic along-track curvature at edge rows.
 double FieldSummitCurvature(std::span<const float> folded, uint32_t columns, uint32_t rows, float column_spacing, uint32_t column, uint32_t row);
 
 // Summit population grouped by element across several independent surface realizations.
 struct ElementSummits {
     float Width{0}; // Along-sweep extent of one element, m.
     double InvModulus{0}; // Pair compliance 1/E* used for contact sizing.
-    std::vector<float> Crest; // Highest point of each element over every realization, m. One per element.
-    std::vector<uint32_t> Element; // Element index for each summit.
+    std::vector<float> Crest; // Maximum crest per element across realizations, m.
+    std::vector<uint32_t> Element; // Element index per summit.
     std::vector<float> Height; // Summit height under the body's gap, m.
-    std::vector<float> Stiffness; // Hertz constant the summit's own curvature gives it, N/m^(3/2).
+    std::vector<float> Stiffness; // Hertz constant from summit curvature, N/m^(3/2).
 };
 
-// Gather summits into elements of element_columns columns.
-// Require row-major heights in meters, with columns along the track.
-// Apply element_lift as a rigid offset per element.
+// Group `element_columns` adjacent columns of row-major heights in meters along the track.
+// Apply `element_lift` as a rigid offset per element.
 void GatherElementSummits(
     ElementSummits &out, std::span<const float> heights, uint32_t columns, uint32_t rows,
     std::span<const float> transverse_gap, std::span<const float> element_lift,
@@ -383,8 +362,7 @@ void GatherElementCrests(
     std::span<const float> transverse_gap, std::span<const float> element_lift, uint32_t element_columns
 );
 
-// Build per-element force curves with sub-cutoff compliance in series per summit.
-// Tabulate knots geometrically up to engagement_max.
+// Build force curves with per-summit roughness compliance in series at geometric knots up to engagement_max.
 ElementSprings BuildElementSprings(const ElementSummits &, const SubCutoffRoughness &, double engagement_max, uint32_t knots);
 
 ElementSprings BuildElementSprings(
@@ -430,9 +408,7 @@ uint32_t FlankJunctionSpread(
     std::span<const float> moment_share, std::span<const float> force_share, std::span<FlankJunctionBin> out
 );
 
-// Return asperity pressure p = E*|grad h|_rms/2 in Pa.
-// Pressure is independent of load and area, making real contact area proportional to load.
-// Assume isotropy to double profile-gradient variance for the full surface gradient.
+// Return load-independent pressure E*|grad h|_rms/2 in Pa for isotropic roughness.
 double AsperityPressure(double inv_effective_modulus, double profile_slope_rms);
 
 double RealContactArea(double normal_force, double bound_area, double inv_effective_modulus, double profile_slope_rms);
@@ -442,15 +418,15 @@ double HurstExponent(double spectral_slope);
 // Return q0 = 2*pi/l in rad/m from correlation length in meters.
 double RollOffWavevector(double correlation_length);
 
-// Persson coefficients: u0 = roughness / Alpha; Beta sets full-contact pressure.
+// Persson coefficients for u0 = roughness / Alpha and full-contact pressure set by Beta.
 struct SeparationCoefficients {
     double Alpha{2.5}, Beta{0.5};
 };
 
-// Persson 2007 Eq. 15 fit: gamma = 0.4 matches numerical contact decay lengths; gamma = 1 reproduces the figures.
+// In Persson (2007) equation 15, gamma = 0.4 fits numerical decay lengths and gamma = 1 reproduces the figures.
 inline constexpr double SeparationGamma = 0.4;
 
-// Integrate q1/q0 over three decades; Alpha varies under 2% across four decades.
+// Integrate q1/q0 over three decades because Alpha varies under 2% across four decades.
 inline constexpr double RoughnessBandRatio = 1e3;
 
 SeparationCoefficients PerssonSeparationCoefficients(double hurst, double band_ratio, double gamma = SeparationGamma);
@@ -475,11 +451,9 @@ double SolveBedSeparation(double normal_force, double spot_count, double spot_st
 // Return tabulated load and stiffness factors, with unloaded and full-contact limits outside the table.
 float BedLoadFactor(float lambda);
 
-// Return per-asperity load variance in BedLoadFactor units.
-// Independent asperities add variances.
+// Return per-asperity load variance in BedLoadFactor units, additive for independent asperities.
 float BedVarianceFactor(float lambda);
 
-// Return the clamped linear load factor.
 float BedLinearLoadFactor(float lambda);
 
 // Return the load factor integrated from the table lower bound.
@@ -508,8 +482,7 @@ double BedStiffness(const AsperityBed &);
 // Return total Hertz contact area in m^2.
 double BedContactArea(const AsperityBed &);
 
-// Return the fraction of surface excursion absorbed by asperities in series with bulk compliance.
-// The fraction approaches one for wide geometry-fixed patches and decreases for small load-created patches.
+// Return the asperity share of deformation in series with bulk compliance, near one for wide patches and smaller for load-dependent patches.
 double BedSurfaceShare(double inv_effective_modulus, double bound_area, const AsperityBed &);
 
 inline uint32_t BedCellCount(double patch_width, double region_width, double peak_density) {
@@ -527,9 +500,8 @@ inline double BedCellWindow(double patch_width, double region_width, double peak
 AsperityBed ResolveAsperityBed(double normal_force, double patch_width, double region_width, double inv_effective_modulus, double peak_density, double cell_window, auto &&spot_curvature, auto &&spot_height_rms) {
     const double across = std::max(patch_width * peak_density, 1.0);
     const double total = across * across;
-    // The cells sample the sites along the region, so a cell's weight can fall below one asperity.
+    // Cell weights can be fractional because cells sample the entire region.
     const auto cells = BedCellCount(patch_width, region_width, peak_density);
-    // One asperity spans the peak spacing.
     const double asperity_width = peak_density > 0 ? 1 / peak_density : patch_width;
     const double curvature = std::max(spot_curvature(asperity_width), 1e-6);
     const double height_rms = spot_height_rms(asperity_width);
@@ -556,8 +528,7 @@ struct SamplePointBlend {
     vec3 Weights{1, 0, 0};
 };
 
-// Resolve local force variation across the footprint even when total force is nearly constant.
-// Each position bin drives modes at its own contact position, retaining excitation lost by summing forces first.
+// Drive each bin at its contact position to preserve local force variation even at constant total force.
 constexpr uint32_t MaxSpringBins{32};
 // Return the bin center offset from footprint center in meters.
 inline float SpringBinOffset(uint32_t bin, uint32_t bins, float half_extent) {
@@ -571,17 +542,16 @@ struct ContactTrack {
     float Rate{0}; // Track samples advanced per output sample, from that surface's own sweep.
     float Sigma{0}; // Height scale applied to the track, m.
     float Window{0}; // Extent the contact reads over the track, in track samples.
-    // Cell filter width in samples; zero uses the whole-window mean.
+    // Cell filter width in samples or zero for the whole-window mean.
     float SubWindow{0};
     float Step{0}; // Distance along the surface per output sample, m.
     float Spacing{0}; // Distance along the surface between track samples, m.
 };
 
-// Store sustained-contact state from KHR_audio_rigid_bodies and derived force-model constants.
 struct SustainedState {
     SamplePointBlend Blend{};
     vec3 N{0}; // Node-local unit normal, directed into the object.
-    vec3 SlipDir{0}; // Node-local unit slip direction; zero at rest.
+    vec3 SlipDir{0}; // Node-local unit slip direction or zero at rest.
     // Node-local geometric force directions, signed for equal and opposite body excitation.
     std::array<vec3, 2> SweepDir{};
     float NormalForce{0}; // N, the load the excitation fluctuates about.
@@ -589,39 +559,36 @@ struct SustainedState {
     float SlipSpeed{0}; // Relative tangential speed in m/s.
     // Applied tangential force along SlipDir in newtons, used as the stiction fluctuation baseline.
     float SolverFriction{0};
-    float Stiffness{0}; // k, N/m^(3/2). Zero for a contact two faces fix the area of, which bears on a bed of asperities.
+    float Stiffness{0}; // Hertz k in N/m^(3/2) or zero for face-to-face asperity contact.
     // Equilibrium approach in meters: Hertz penetration or loaded-spot separation.
     float StaticPenetration{0};
-    // Positive SpotCount selects distributed asperity cells instead of a single Hertz spring.
+    // Positive values select distributed asperity cells.
     uint32_t SpotCount{0};
     float SpotWeight{0};
-    float SpotStiffness{0}; // k of one asperity, N/m^(3/2), from the radius of curvature at one.
+    float SpotStiffness{0}; // Single-asperity Hertz constant, N/m^(3/2).
     float CellSpread{0}; // Spread of asperity heights about their cell's local mean, m.
-    float SurfaceCompliance{1}; // Share of a surface excursion the bed takes, the bulk taking the rest.
-    // Dimensionless Hunt-Crossley coefficient, 1.5 * (1 - restitution).
-    // Convert to s/m using approach speed.
+    float SurfaceCompliance{1}; // Fraction of surface displacement absorbed by asperities.
+    // Divide the Hunt-Crossley coefficient 1.5 * (1 - restitution) by approach speed for s/m.
     float DampingFactor{0};
-    // Shear stiffness in N/m, using Mindlin's shear ratio for the interfacial patch.
-    // Zero rigidly binds the junction to the contact point.
+    // Mindlin patch shear stiffness (N/m) or zero for a rigid junction.
     float ShearStiffness{0};
     float FlankStiffness{0};
     uint32_t FlankBins{0};
     std::array<FlankJunctionBin, MaxFlankBins> FlankBin{};
     float RelaxScale{0};
-    // Spring pool slot; negative selects the bed model.
+    // Spring pool index or negative for the asperity bed.
     int32_t SpringIndex{-1};
     float SpringRate{0}; // Elements the contact advances per output sample.
-    // Slower-surface lag in elements per output sample; zero for equal sweep rates.
+    // Slower-surface lag in elements per output sample.
     float SlipRate{0};
     uint32_t SlowSide{0};
     float SpringScale{1}; // This side's force scale on the shared springs, from the stiffness cap.
-    uint32_t SpringBins{0}; // Position bins across the footprint; zero disables the channel.
+    uint32_t SpringBins{0}; // Position bins across the footprint or zero to disable.
     std::array<SamplePointBlend, MaxSpringBins> SpringBinBlend{};
     // Half the sweep footprint in metres, used for outer-bin centers and force moment arms.
     float SpringHalfExtent{0};
     float InverseAngularInertia{0};
-    // Moving-load sweep pool slot for a footprint fixed on this side's surface.
-    // Negative disables the channel.
+    // Moving-load pool slot for a footprint fixed on this surface or negative to disable.
     int32_t SweepIndex{-1};
     // Footprint turnover-force RMS in N before SpringScale, assuming independent junction redraws.
     float NoiseRms{0};
@@ -630,8 +597,7 @@ struct SustainedState {
     float JunctionSpacing{0};
     float JunctionTransit{0};
     float FootprintLength{0};
-    // Order tracks as both microscale finishes, then both mesoscale reliefs.
-    // The low index bit identifies the surface, matching SweepDir on both contact sides.
+    // List both finishes before both reliefs with the low bit indexing SweepDir on each contact side.
     static constexpr uint32_t TrackCount{4};
     std::array<ContactTrack, TrackCount> Tracks{};
     // Surface-fixed asperity heights for turnover noise.
@@ -641,9 +607,9 @@ struct SustainedState {
 struct SustainedCarry {
     std::array<double, SustainedState::TrackCount> Pos{};
     double TurnoverPos{0};
-    double SpringPos{0}; // Shared pair position in elements; both voices read the same gap.
+    double SpringPos{0}; // Shared position in elements for both voices.
     double SlipPos{0};
-    double NoisePos{0}; // Position along the fast side's finish track the slip-turnover noise reads, in track samples.
+    double NoisePos{0}; // Turnover position in fast-side finish samples.
     std::array<float, MaxSpringBins> NoiseMean{}; // Each turnover read's sub-audio mean, the channel's DC blocker.
     std::array<float, MaxSpringBins> NoisePool{};
     std::array<float, MaxSpringBins> NoiseSmooth{};
@@ -655,18 +621,18 @@ struct SustainedCarry {
     float NoiseEngagePrev{0};
     float ReliefMean{0};
     float SpringDatum{0};
-    double PrevSpringPos{0}; // The position along the springs at the previous sample, in elements.
-    double PrevSlipPos{0}; // The slip the slower surface stood at the previous sample, in elements.
+    double PrevSpringPos{0};
+    double PrevSlipPos{0}; // Previous slower-surface slip in elements.
     // Slow mean contact-force share per bin, initialized to sum to one with zero fluctuation.
     std::array<float, MaxSpringBins> SpringShareMean{};
     std::array<float, MaxSpringBins> PsiBins{};
     std::array<float, MaxSpringBins> PrevBinDefl{};
     std::array<float, MaxSpringBins> RawApproachBins{};
     std::array<float, MaxSpringBins> LastBearingG{};
-    bool BinsPrimed{false}; // Set once the bin channels seed their psi, so a voice gaining bins mid-life seeds cleanly.
-    // Rigid contact-axis tilt in radians and its rate; bin lever arms convert tilt to engagement.
+    bool BinsPrimed{false}; // Initialize psi when bins first appear, including during playback.
+    // Convert contact tilt (rad) to engagement using bin lever arms.
     float Tilt{0};
-    float PrevTilt{0}; // The tilt at the previous sample, so its work is metered the same way.
+    float PrevTilt{0};
     float TiltRate{0}; // rad/s
     float TiltMoment{0}; // N*m, the previous sample's reactions about the pitch axis.
     float TiltMean{0};
@@ -677,10 +643,10 @@ struct SustainedCarry {
     // Previous raw approach for sample-to-sample damping velocity.
     float RawApproach{0};
     float EngagementDamping{0};
-    float PrevDeflection{0}; // The modal deflection read at the previous sample, m, so the datum's motion is separable.
-    // How far the body has travelled along this contact's normal, m.
+    float PrevDeflection{0}; // Previous modal deflection (m) to isolate reference motion.
+    // Body travel along contact normal, m.
     float RigidNormal{0};
-    float PrevRigidNormal{0}; // The same, as of the previous sample, so the body's travel is separable.
+    float PrevRigidNormal{0}; // Previous body travel, m.
     float RigidTangent{0};
     float PrevRigidTangent{0};
     float PrevTangentDefl{0};
@@ -699,10 +665,9 @@ struct SustainedCarry {
     // Integrated approach and tangential position in metres from the last fully released state.
     float RelaxDepth{0};
     float RelaxTangentPos{0};
-    bool PrevStick{false}; // Whether the previous sample took the stick branch, for the transition count.
-    bool Primed{false}; // Set once the local mean is seeded from the first sample's relief height.
-    // Reseed anchors and means after changes beyond the engagement range.
-    // Preserve traversal and body displacement to suppress swap-induced force.
+    bool PrevStick{false};
+    bool Primed{false};
+    // Reset means and anchors after large changes but preserve travel and displacement to prevent spurious force.
     bool Rebase{false};
     float Psi{0}; // The voice's auxiliary variable sqrt(2 * stored contact energy).
     float PrevRelief{0};
@@ -717,7 +682,6 @@ void ResetRelaxation(SustainedCarry &);
 // The oblique-flank junction's force on the normal channel over one approach step, N, positive opposing the approach.
 float FlankJunctionStep(const SustainedState &, SustainedCarry &, float load, float step, float cn);
 
-// Publish all contacts each frame; omitted contacts end.
 struct VoiceSet {
     struct Voice {
         uint64_t Id;
@@ -725,31 +689,29 @@ struct VoiceSet {
         SustainedState State;
     };
 
-    uint64_t Frame{0}; // The frame this was built in.
+    uint64_t Frame{0};
     std::vector<Voice> Voices;
 };
 
-// Share immutable values by content key.
-// The audio thread reads Live without synchronization; the main thread replaces slots only when no audio-thread readers remain.
+// The main thread can replace immutable slots only after all audio readers finish.
 template<typename T> struct PoolSlot {
     std::atomic<const T *> Live{nullptr};
     std::shared_ptr<const T> Owned;
-    uint64_t Key{0}; // Content key of Owned. Main thread only.
+    uint64_t Key{0}; // Main-thread content key of Owned.
 };
 
 using SurfaceTrackSlot = PoolSlot<RoughnessTrack>;
 
-// Store element springs with the curvature reach and envelope used to construct them.
 struct ContactSpringSet {
     ElementSprings Springs;
-    std::vector<float> Envelope; // Element crests under the contact's own gap, m. One entry per element.
+    std::vector<float> Envelope; // Crest under contact gap per element, m.
     std::vector<float> AnchorForce; // Mean stack force over sampled contact centres at each engagement knot, N.
-    double Curvature{0}; // Combined curvature bucket used to build the set; zero for a face.
+    double Curvature{0}; // Combined curvature used to build the set (zero for a face).
     uint32_t Reach{0}; // Elements either side of centre the body can reach.
     float StripWidth{0};
-    // The band below the pair's stated cutoffs, in series with every contact these springs make.
+    // Roughness below both cutoffs in series with each contact.
     SubCutoffRoughness SubCutoff;
-    // Zero-mean per-element crest deviations in meters; empty arrays preserve composite crests.
+    // Zero-mean crest deviations (m) or empty for composite crests.
     std::array<std::vector<float>, 2> SideCrestDev;
 };
 
@@ -758,8 +720,7 @@ struct SpringStrips {
     std::array<std::vector<float>, 2> SideCrests;
 };
 
-// Summed flank moments at anchor, sampling every stride elements.
-// Divide by Sampled for per-element means.
+// Divide by Sampled for mean flank moments per sampled element.
 struct SpringFlankTotals {
     SpringFlankRead Moments;
     uint32_t Sampled{0};
@@ -830,71 +791,67 @@ inline float SolveSpringAnchor(const ContactSpringSet &set, double normal_force)
 using ContactSpringSlot = PoolSlot<ContactSpringSet>;
 
 struct SweepTableSet {
-    uint32_t Modes{0}; // Rows, the object's tuned mode count when the table was built.
-    uint32_t Positions{0}; // Columns, one per element along the springs.
+    uint32_t Modes{0}; // Tuned mode count at table creation.
+    uint32_t Positions{0};
     std::vector<float> Table; // Mode-major, Modes rows of Positions, N per unit mass-normalized shape.
-    float ForceTotal{0}; // The anchored footprint force the table was built at, N.
+    float ForceTotal{0}; // Reference footprint force, N.
     float NoiseVariance{0};
     float NoiseStiffness{0};
-    // Per-row mean stiffness projected through squared mode shapes, in s^-2 at baked scale.
-    // Apply w^2/(w^2 + projection) using current frequency and world scale.
+    // Scale the modal projection of mean stiffness (s⁻² at baked scale) by current frequency and world scale for w²/(w² + projection).
     std::vector<float> ModeStiffness;
 };
 
-// One sweep table in the pool, one per (spring set, object, footprint) in use.
 using SweepTableSlot = PoolSlot<SweepTableSet>;
 
 struct SurfaceAudioState {
-    std::atomic<float> SustainLevel{1}; // Level of the sustained-contact excitation
-    std::atomic<float> AccelNoiseGain{1}; // Level of the acceleration noise a body's rigid recoil radiates
+    std::atomic<float> SustainLevel{1};
+    std::atomic<float> AccelNoiseGain{1};
     std::atomic<float> Coupling{1};
-    // Silence one modal drive row each, for isolating a feedback loop.
     std::atomic<bool> MuteGeometricDrive{false}, MuteFrictionDrive{false};
     std::atomic<float> ContactShockRate{0}, ContactFreeShare{0}, ContactBearingShare{0};
 
     uint64_t SurfaceTracksRefused{0}, VoicesRefused{0}; // Main thread only.
 
-    // The live voices, one per contact side.
-    // Audio thread only, and cleared with the bank they address.
+    // Only the audio thread updates the voice for each contact side until bank reset.
     std::vector<uint64_t> VoiceId;
     std::vector<uint32_t> VoiceObject;
     std::vector<SustainedState> VoiceState;
     std::vector<SustainedCarry> VoiceCarry;
 
-    // Publish once per main-thread frame and adopt once per callback.
-    // Three slots allow a callback to retain the preceding frame.
+    // Three slots support one publication per main-thread frame and one adoption per callback with the preceding frame still in use.
     std::array<VoiceSet, 3> VoiceSets;
     std::atomic<const VoiceSet *> PublishedVoices{nullptr};
-    uint32_t VoiceSetWrite{0}; // Main thread only.
-    uint64_t VoiceFrame{0}; // Main thread only.
-    uint64_t ContactStep{0}; // Simulation step used to build the newest published set; main thread only.
-    uint64_t AdoptedVoiceFrame{~0ull}; // Audio thread only.
-    uint32_t VoiceSetIdleSamples{0}; // Samples since the published frame last advanced; audio thread only.
+    uint32_t VoiceSetWrite{0}; // Main thread through ContactStep.
+    uint64_t VoiceFrame{0};
+    uint64_t ContactStep{0}; // Simulation step of last publication.
+    uint64_t AdoptedVoiceFrame{~0ull}; // Audio thread through VoiceSetIdleSamples.
+    uint32_t VoiceSetIdleSamples{0}; // Samples since last frame advance.
 
-    // Cache tracks by content key until an unreferenced slot is reused.
-    static constexpr uint32_t MaxSurfaceTracks{64}; // One bit per slot in VoiceTrackMask.
+    // The main thread owns all slot maps and clears each reusable bit on claim.
+    // Each audio callback publishes masks of referenced slots to prevent their reuse.
+    static constexpr uint32_t MaxSurfaceTracks{64};
     std::array<SurfaceTrackSlot, MaxSurfaceTracks> SurfaceTracks;
-    std::unordered_map<uint64_t, uint32_t> SurfaceTrackSlotByKey; // Content key to slot; main thread only.
-    // Audio-thread slot references; the main thread may replace unreferenced slots.
+    std::unordered_map<uint64_t, uint32_t> SurfaceTrackSlotByKey;
+    // The main thread can replace slots without audio thread references.
     std::atomic<uint64_t> VoiceTrackMask{0};
-    uint64_t ReusableSlots{0}; // Reusable slots this frame, cleared on claim; main thread only.
+    uint64_t ReusableSlots{0};
 
     static constexpr uint32_t MaxContactSprings{8};
     std::array<ContactSpringSlot, MaxContactSprings> ContactSprings;
-    std::unordered_map<uint64_t, uint32_t> ContactSpringSlotByKey; // Content key to slot; main thread only.
-    std::atomic<uint64_t> VoiceSpringMask{0}; // The spring slots this callback's voices read.
-    uint64_t ReusableSpringSlots{0}; // Reusable spring slots this frame; main thread only.
-    // Main-thread spring cache excluding load, allowing a copied surface to be reseated.
+    std::unordered_map<uint64_t, uint32_t> ContactSpringSlotByKey;
+    std::atomic<uint64_t> VoiceSpringMask{0};
+    uint64_t ReusableSpringSlots{0};
+    // Exclude load from the spring cache to reuse surfaces at new loads.
     std::unordered_map<uint64_t, std::shared_ptr<const ContactSpringSet>> SpringSurfaceByKey;
-    // Main-thread strip cache excluding footprint, allowing reuse across footprint changes.
+    // Exclude footprint from the strip cache to reuse strips across footprints.
     std::unordered_map<uint64_t, std::shared_ptr<const SpringStrips>> SpringStripsByKey;
 
     // Share moving-load sweep tables by (spring set, object, footprint).
     static constexpr uint32_t MaxSweepTables{8};
     std::array<SweepTableSlot, MaxSweepTables> SweepTables;
-    std::unordered_map<uint64_t, uint32_t> SweepTableSlotByKey; // Content key to slot; main thread only.
-    std::atomic<uint64_t> VoiceSweepMask{0}; // The sweep slots this callback's voices read.
-    uint64_t ReusableSweepSlots{0}; // Reusable sweep slots this frame; main thread only.
+    std::unordered_map<uint64_t, uint32_t> SweepTableSlotByKey;
+    std::atomic<uint64_t> VoiceSweepMask{0};
+    uint64_t ReusableSweepSlots{0};
 };
 
 static_assert(SurfaceAudioState::MaxSurfaceTracks == 8 * sizeof(decltype(SurfaceAudioState::VoiceTrackMask)::value_type));
@@ -927,23 +884,22 @@ struct ModeReadGains {
 
 // Reuse renderer scratch across blocks to avoid steady-state allocation.
 struct SurfaceRenderScratch {
-    std::vector<uint32_t> Voices; // The object's own, gathered out of the flat voice lists.
-    // Five direction rows per voice: normal, two geometric, frictional, and transverse frictional; then one row per impact.
+    std::vector<uint32_t> Voices; // Indices in the global voice arrays.
+    // Store normal, two geometric and friction rows per voice before impacts and append bin and transverse rows separately.
     std::vector<float> DriveGains;
     ModeReadGains PointRead;
-    std::vector<float> Forces; // This sample's force behind each drive row.
-    std::vector<float> Excite; // This sample's excitation of each mode.
+    std::vector<float> Forces;
+    std::vector<float> Excite;
     std::vector<float> SweepExcite;
-    std::vector<const RoughnessTrack *> Tracks; // Each voice's surface tracks, resolved once per block.
-    std::vector<const RoughnessTrack *> TurnoverTracks; // Each voice's turnover noise track, likewise.
-    std::vector<const ContactSpringSet *> SpringSets; // Each voice's element springs, likewise.
-    std::vector<const SweepTableSet *> SweepSets; // Each voice's moving-load table, likewise.
-    std::vector<float> SweepConformity; // Each voice's per-mode sweep conformity gain, fixed for the block.
-    std::vector<VoiceBlock> VoiceBlocks; // Each voice's block-fixed constants, likewise.
+    std::vector<const RoughnessTrack *> Tracks; // Resolve per-voice tracks, springs, tables, gains and constants once per block.
+    std::vector<const RoughnessTrack *> TurnoverTracks;
+    std::vector<const ContactSpringSet *> SpringSets;
+    std::vector<const SweepTableSet *> SweepSets;
+    std::vector<float> SweepConformity;
+    std::vector<VoiceBlock> VoiceBlocks;
     std::vector<uint32_t> BinRowBase; // Each voice's first distributed-excitation drive row.
     ModeReadGains BinRead;
-    // Use one exchange channel per spring bin or one per unbinned voice.
-    // Size channel arrays by the total count.
+    // Allocate one channel per spring bin or one per unbinned voice.
     std::vector<uint32_t> ChannelBase, ChannelCount;
     std::vector<float> ChSupport; // Each channel's share of its voice's solver support force.
     std::vector<float> SolvedForce; // Each voice's solved contact force this sample, for the sweep read.
@@ -961,8 +917,8 @@ struct SurfaceRenderScratch {
     // Transverse stiction state along normal cross slip for spring voices.
     ModeReadGains TransverseRead;
     std::vector<float> QuadCtTr, QuadCntTr, QuadRhsTr, QuadDeflTr;
-    std::vector<vec3> TransverseDir; // Each voice's transverse direction, fixed for the block.
-    std::vector<uint32_t> TransverseRow; // Each voice's appended transverse drive row, or none.
+    std::vector<vec3> TransverseDir;
+    std::vector<uint32_t> TransverseRow;
     std::vector<uint8_t> QuadTransverse;
 };
 
@@ -989,8 +945,8 @@ inline void BeginSurfaceTrackFrame(SurfaceAudioState &s) {
     s.ReusableSweepSlots = ~named_sweeps;
 }
 
-// Return a main-thread pool slot for key, or -1 when all slots are referenced.
-// make must return a shared_ptr.
+// Return the main-thread slot for key or -1 if all slots are in use.
+// Require make to return a shared_ptr.
 template<typename T, size_t N>
 int32_t AdoptPoolSlot(std::array<PoolSlot<T>, N> &slots, std::unordered_map<uint64_t, uint32_t> &by_key, uint64_t &reusable, uint64_t key, auto &&make) {
     static_assert(N <= 64); // One bit per slot in the reusable mask.
@@ -1047,5 +1003,5 @@ inline int32_t AdoptSweepTable(SurfaceAudioState &s, uint64_t key, auto &&make) 
 
 // Return an empty contact set with no callback readers, on the main thread.
 VoiceSet &NextVoiceSet(SurfaceAudioState &);
-// Publish the NextVoiceSet result on the main thread; omitted contacts end.
+// Publish NextVoiceSet on the main thread and end omitted contacts.
 void PublishVoiceSet(SurfaceAudioState &);

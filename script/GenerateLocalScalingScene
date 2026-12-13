@@ -72,7 +72,7 @@ def generate(size: int, output: Path, parts: int) -> None:
     }
     output.with_suffix(".bin").write_bytes(blob)
     output.write_text(json.dumps(scene, separators=(",", ":")))
-    # EditBench chooses faces/2, which lands in the unchanged center grid.
+    # Keep face index faces/2 in the fixed center grid for EditBench.
     print(f"{output}: {2 * outer_faces + local_faces} faces; {len(primitives)} primitives; local face {outer_faces + local_faces // 2}")
 
 

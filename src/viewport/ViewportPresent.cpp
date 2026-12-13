@@ -52,7 +52,7 @@ void DisplayViewport(state::Registry &r, state::Entity viewport, bool active) {
     // Status and report lines stack upward from the lower left corner.
     constexpr float Margin{8};
     ImVec2 lower_left{p.x + Margin, p.y + float(extent.y) - Margin};
-    // A compile that has ended by the frame after it began shows nothing.
+    // Hide the indicator when compilation finishes by the next frame.
     if (live.Compiling && GetPipelines(r).Main.Compiler.Compiling()) {
         dl.AddText(lower_left - ImVec2{0, ImGui::GetTextLineHeight()}, IM_COL32(255, 190, 90, 255), "Compiling shaders");
         lower_left.y -= ImGui::GetTextLineHeightWithSpacing();
@@ -60,7 +60,7 @@ void DisplayViewport(state::Registry &r, state::Entity viewport, bool active) {
     if (active && ui::DrawReportLine(r, lower_left, {std::max(float(extent.x) - 2 * Margin, 0.f), std::max(lower_left.y - p.y - Margin, 0.f)})) frame.OverlayControlsHovered = true;
 }
 
-// Intentionally mutates the viewport's recording outside Apply (not replayed).
+// Recording state changes outside Apply and is excluded from replay.
 void StartRecording(state::Registry &r, state::Entity viewport, const std::filesystem::path &path, int fps, bool with_audio) {
     auto &live = r.edit<Viewport>(viewport);
     live.Recording.reset();
@@ -73,14 +73,13 @@ void StartRecording(state::Registry &r, state::Entity viewport, const std::files
     const auto camera = LookThroughCamera(r, viewport);
     const float camera_aspect = camera != state::Null ? AspectRatio(*LensOf(r, camera)) : 0.f;
     const auto &ctx = r.Resources.get<const mtl::Context>();
-    // Zero selects video-only encoding, identical to a recording made without audio.
+    // Zero selects video-only encoding.
     // Render one audio frame per captured video frame when live device capture is unavailable.
     const auto device_rate = with_audio ? BeginAudioCapture(r) : 0u;
-    // The offline render follows the same rate the modal bank was built at, so a headless capture and the bank agree at any AUDIO_SAMPLE_RATE.
+    // Match the modal bank rate at any AUDIO_SAMPLE_RATE for headless capture.
     const auto offline_rate = with_audio && device_rate == 0 ? DeviceSampleRate(r) : 0u;
     const auto audio_rate = device_rate ? device_rate : offline_rate;
-    // Video playback uses device units.
-    // WAV measurement output remains in pascals.
+    // Use device units for video playback and pascals for WAV measurements.
     const bool monitor = with_audio && path.extension() != ".wav";
     live.Recording.emplace(VideoRecording{.Recorder = std::make_unique<VideoRecorder>(ctx, GetPipelines(r).VideoYuv, path, region.first.x, region.first.y, region.second, fps, audio_rate), .Region = region, .CameraAspect = camera_aspect, .Monitor = monitor, .OfflineRate = offline_rate, .Fps = fps});
 }
@@ -125,7 +124,7 @@ std::expected<ViewportImageRgba8, std::string> ReadbackViewportImage(state::Regi
 
     const auto &ctx = r.Resources.get<const mtl::Context>();
     auto pixels = ReadbackImageRgba8(ctx, targets.Screen->FinalColorImage, offset.x, offset.y, extent);
-    // Format::Color is BGRA, so red and blue trade places.
+    // Swap red and blue for BGRA Format::Color.
     for (size_t i = 0; i < pixels.size(); i += 4) std::swap(pixels[i], pixels[i + 2]);
 
     return ViewportImageRgba8{std::move(pixels), extent.Width, extent.Height};

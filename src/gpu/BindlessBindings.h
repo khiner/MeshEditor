@@ -2,10 +2,9 @@
 
 #include "gpu/TextureInfo.h"
 
-// The arrays of the bindless set.
 enum class SlotType : uint8_t {
     Image,
-    Texture, // A document image's linear and sRGB views.
+    Texture, // Document image views in raw, then sRGB-decoded order
     Sampler,
     CubeSampler,
     Buffer,
@@ -14,8 +13,8 @@ enum class SlotType : uint8_t {
 GPU_CONSTANT uint32_t SlotTypeCount = uint32_t(SlotType::Count);
 
 // Shared capacities keep CPU and GPU slot indices identical.
-// A registry holds about 190 buffers whatever its scene, since arena-backed resources do not scale with scene size, and a set holds the buffers of each registry that borrows it.
-// Document images scale with the scene, so their table grows up to the views Metal holds at once beside the app's own textures.
+// Each registry sharing a set uses about 190 buffers regardless of scene size.
+// The document image table can grow to Metal's view limit minus the application's own textures.
 constexpr uint32_t SlotCapacity(SlotType type) { return type == SlotType::Buffer ? 512 : type == SlotType::Texture ? 200000 :
                                                                                                                      1024; }
 
@@ -24,9 +23,7 @@ GPU_CONSTANT uint32_t BufferIndex_PushConstants = 1;
 GPU_CONSTANT uint32_t BufferIndex_SceneView = 2;
 GPU_CONSTANT uint32_t BufferIndex_ViewportTheme = 3;
 GPU_CONSTANT uint32_t BufferIndex_WorkspaceLights = 4;
-// A driver's program table.
 GPU_CONSTANT uint32_t BufferIndex_Programs = 5;
-// A pipeline's intersection function table.
 GPU_CONSTANT uint32_t BufferIndex_Intersections = 15;
 
 #ifdef __METAL_VERSION__
@@ -38,7 +35,6 @@ struct BindlessSamplerCube {
     texturecube<float> Texture;
     sampler Sampler;
 };
-// An image's texture read without decoding, then read with sRGB decoding.
 struct BindlessTexture {
     array<texture2d<float>, 2> Views;
 };
@@ -61,13 +57,12 @@ using BindlessBufferRef = uint64_t;
 using BindlessTextureTable = uint64_t;
 #endif
 
-// Tier-2 argument buffer.
-// Members follow SlotType order, then the sampler of each read sampling state.
-// The table uses device address space because it exceeds constant-space limits and contains device addresses.
+// The Tier 2 argument buffer follows SlotType order, then one sampler per sampling state.
+// Use device space for the table because it contains device addresses and exceeds constant-space limits.
 // Image-writing shaders instantiate the same layout with a writable image type.
 template<typename ImageT> struct BindlessSetT {
     GpuArray<ImageT, SlotCapacity(SlotType::Image)> Image;
-    BindlessTextureTable Texture; // The address of the document images' table, which grows with their count.
+    BindlessTextureTable Texture; // Address of the variable-length document image table
     GpuArray<BindlessSampler2D, SlotCapacity(SlotType::Sampler)> Sampler;
     GpuArray<BindlessSamplerCube, SlotCapacity(SlotType::CubeSampler)> CubeSampler;
     GpuArray<BindlessBufferRef, SlotCapacity(SlotType::Buffer)> Buffer;
@@ -78,12 +73,11 @@ template<typename ImageT> struct BindlessSetT {
 using BindlessSet = BindlessSetT<texture2d<float, access::read>>;
 using BindlessSetImageWrite = BindlessSetT<texture2d<float, access::write>>;
 
-// A buffer slot's bytes as elements of T.
 // Writable slots cast away the table's const view.
 #define BindlessBuffer(T, set, slot) reinterpret_cast<device const T *>((set).Buffer[(slot)])
 #define BindlessBufferMutable(T, set, slot) reinterpret_cast<device T *>(const_cast<device uchar *>((set).Buffer[(slot)]))
 #else
 using BindlessSet = BindlessSetT<uint64_t>;
 #endif
-// Each language sizes the table from its own entry types, so the two layouts agree.
+// Match CPU and GPU table layouts using native entry sizes.
 static_assert(sizeof(BindlessSet) == 8u * (SlotCapacity(SlotType::Image) + 1u + SlotCapacity(SlotType::Buffer) + SamplerStates) + 16u * (SlotCapacity(SlotType::Sampler) + SlotCapacity(SlotType::CubeSampler)), "BindlessSet size");

@@ -9,7 +9,6 @@
 #include "state/Registry.h"
 
 namespace {
-// A Beautify plan between its submits.
 struct BeautifyWork {
     uint32_t StoreId;
     GeometrySelection Selection;
@@ -17,7 +16,6 @@ struct BeautifyWork {
     uint32_t Nodes, Slots, Edges{}, Rounds{};
     std::function<void(std::optional<MeshTopologyTask>)> Then;
 };
-// Reads the rotated triangles into the task once no round changed anything or every edge has had its round.
 void Finish(const mtl::ComputeChain &chain, BeautifyWork &work) {
     const auto &pc = work.Pc;
     const auto &scratch = chain.Scratch;
@@ -44,7 +42,6 @@ void Finish(const mtl::ComputeChain &chain, BeautifyWork &work) {
     }
     work.Then(std::move(task));
 }
-// Records a round of rotations, and the next once it completes having changed something, up to one round per edge.
 void RecordRound(const MeshPipelines &pipelines, mtl::ComputeChain &chain, std::shared_ptr<BeautifyWork> work) {
     if (work->Rounds == work->Edges) return Finish(chain, *work);
     auto &pc = work->Pc;
@@ -74,7 +71,7 @@ void RecordBeautifyFaceTask(state::Registry &r, mtl::ComputeChain &chain, const 
     const auto id = mesh.GetStoreId();
     const auto &record = meshes.Get(id);
     const uint32_t nodes = 3u * uint32_t(selection.Faces.size()), edge_bound = a.EdgeHalfedges.HandleBound(record.EdgeData);
-    // Soup edges number at most the corners, so twice the corners in slots keeps the table under half full.
+    // Twice the corner count keeps the edge table at most half full.
     const uint32_t slots = std::bit_ceil(2u * nodes);
     chain.Scratch.ReserveAdditional(uint64_t(selection.Faces.size()) + selection.Edges.size() + uint64_t(BeautifyNodeWords + 3u + BeautifyEdgeWords + 1u) * nodes + edge_bound + uint64_t(KeyTableWords) * slots + TileCount(nodes + 1u, BlockElements) + 4u);
     auto &scratch = chain.Scratch;

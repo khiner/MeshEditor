@@ -19,8 +19,7 @@ void TopologyReadView::Add(state::Registry &r, uint32_t id, const MeshClosure &n
     const auto halfedges = WorkBlocks(storage, neighborhood.Elements[1], neighborhood.Counts[1], corner_table);
     const auto faces = WorkBlocks(storage, neighborhood.Elements[2], neighborhood.Counts[2], face_table);
     const auto edges = WorkBlocks(storage, neighborhood.Elements[3], neighborhood.Counts[3], edge_table);
-    // Wire corners belong to no loop, so the neighborhood's own corners join them.
-    // Loop corners arrive out of block order, so their blocks collect in marks.
+    // Include wire corners explicitly because they lie outside loops and mark loop blocks to handle unordered visits.
     IndexMarks corner_marks, ring_marks, root_marks;
     for (const auto block : vertices) ring_marks.Mark(block);
     std::vector<uint32_t> fans;
@@ -95,7 +94,7 @@ void TopologyReadView::Add(state::Registry &r, uint32_t id, const MeshClosure &n
     Pages.Add(a.EdgeHalfedges.Buffer, edges, BlockBytes<uint32_t>);
     Pages.Add(a.EdgeSharpness.Buffer, edges, BlockBytes<uint8_t>);
     Pages.Add(a.EdgeHidden.Buffer, edges, sizeof(SelectionBlock));
-    // Named attributes read their values through these clones at their ranges before the edit's insertions.
+    // Bind named attributes at pre-insertion offsets.
     const std::array domain_blocks{&vertices, &edges, &faces, &halfedges}; // By AttributeDomain
     meshes.ForEachNamedAttribute(id, [&](uint32_t, const NamedAttribute &entry) {
         const auto members = WithDomain(a, ElementDomainOf(entry.Domain), [](const auto &arena) { return arena.Blocks.Buffer.template GetSpan<MeshElementBlock>(); });

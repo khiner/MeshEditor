@@ -9,7 +9,6 @@ struct StartBoneLength {
     float Value;
 };
 
-// A dragged bone's delta at the drag start.
 struct StartBoneDelta {
     Transform Value;
 };

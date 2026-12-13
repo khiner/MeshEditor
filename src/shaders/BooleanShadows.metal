@@ -1,14 +1,14 @@
 #pragma once
-// Manifold's shadow predicates over a geometry G with Position(v), Move(v) and Tol: values within the tolerance tie, and the moves decide ties.
+// Match Manifold shadow predicates using Move(v) to break Position(v) ties within Tol.
 #include "gpu/Types.h"
 
-// The tie tolerance: RelativePrecision times `scale`, the smaller operand's largest coordinate magnitude, or zero when `scale` is not finite.
+// Scale RelativePrecision by the smaller operand's largest coordinate magnitude and use zero for nonfinite scale.
 inline float BoolTolerance(float scale) { return isfinite(scale) ? RelativePrecision * scale : 0.f; }
 
-// p < q, with p of P and q of Q.
+// Compare the coordinate p from operand P with q from operand Q.
 inline bool Shadows(float p, float q, float move_p, float move_q, float tol) { return abs(p - q) > tol ? p < q : move_p < move_q; }
 
-// The (y, z) of segment l-r at x clamped onto the segment, measured from the end nearer x.
+// Interpolate y and z at clamped x from the nearer endpoint.
 inline float2 BoolInterpolate(float3 l, float3 r, float x) {
     x = clamp(x, min(l.x, r.x), max(l.x, r.x));
     const float dxl = x - l.x, dxr = x - r.x;
@@ -18,7 +18,7 @@ inline float2 BoolInterpolate(float3 l, float3 r, float x) {
     if (!isfinite(lambda) || !isfinite(d.y) || !isfinite(d.z)) return l.yz;
     return float2(lambda * d.y + (use_l ? l.y : r.y), lambda * d.z + (use_l ? l.z : r.z));
 }
-// The (y, z) of the whole line through l and r at x, measured from l, and its move when the ends move by dl and dr and x by dx.
+// Return y and z and first-order displacement at x on the full line from l to r.
 inline void BoolLineAt(float3 l, float3 r, float3 dl, float3 dr, float x, float dx, thread float2 &yz, thread float2 &dyz) {
     const float width = r.x - l.x;
     const float t = width == 0.f ? .5f : (x - l.x) / width;
@@ -27,7 +27,7 @@ inline void BoolLineAt(float3 l, float3 r, float3 dl, float3 dr, float x, float 
     dyz = dl.yz + t * (dr.yz - dl.yz) + dt * (r.yz - l.yz);
 }
 
-// The crossing of segments a and b over one x interval whose y gaps bracket zero, as (x, y, a.z, b.z).
+// Return (x, y, a.z, b.z) at the crossing of segments a and b over a shared x interval where their y differences bracket zero.
 inline float4 BoolIntersect(float3 al, float3 ar, float3 bl, float3 br, float tol) {
     if (abs(bl.y - al.y) <= tol) bl.y = al.y;
     if (abs(br.y - ar.y) <= tol) br.y = ar.y;
@@ -46,7 +46,7 @@ inline float4 BoolIntersect(float3 al, float3 ar, float3 bl, float3 br, float to
         lambda * (br.z - bl.z) + (use_l ? bl.z : br.z)
     );
 }
-// The heights (a.z, b.z) where the whole lines through a and b cross, measured from the left, and their moves when the ends move.
+// Return heights and displacements at the projected line crossing measured from the left.
 inline void BoolCrossingZ(float3 al, float3 ar, float3 bl, float3 br, float3 dal, float3 dar, float3 dbl, float3 dbr, thread float2 &zw, thread float2 &dzw) {
     const float dyl = bl.y - al.y, dyr = br.y - ar.y;
     const float ddyl = dbl.y - dal.y, ddyr = dbr.y - dar.y;
@@ -87,7 +87,7 @@ template<typename G> inline BoolShadow Shadow01(G g, bool forward, uint a0, uint
 }
 
 // The crossing of edges p and q in the xy projection: its sign, and (x, y) with each edge's z there.
-// Prl and Qrl hold the shadow points on each side that the z stage interpolates between.
+// Interpolate between shadow points Prl and Qrl in the z stage.
 // S is zero without a crossing.
 struct BoolCrossXY {
     int S;

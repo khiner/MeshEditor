@@ -11,13 +11,8 @@ namespace state {
 struct Registry;
 } // namespace state
 
-// Records the rebuild of the packed fans of connectivity jobs' writable vertices into `chain`.
-// Each job's fans fill one run of its supplied incidence count, allocated before recording, and a device scan places each fan inside it.
-// Work includes complete incidence of writable vertices.
-// Other vertices retain their roots and items.
-// A fresh job has dense vertices and corners and no former runs.
-// Record after canonical corner/face ownership is available and sparse halfedge work is sorted and finished.
-// The recording captures the runs and the roots in `vertex_blocks`, the ascending blocks of every writable vertex.
-// The chain's next submit frees the writable vertices' former runs and each run's unused tail.
-// Former runs of a record the store's current step created return to zero, and `store_ids` holds each job's record.
+// Require canonical corner and face ownership, finished sorted work and complete incidence for all writable vertices.
+// Supply each job's record in `store_ids` and sorted writable blocks in `vertex_blocks` for capture.
+// Fresh jobs use dense vertices and corners without prior runs.
+// Preserve other vertices and release replaced runs and unused capacity at submission, zeroing old runs for current-step records.
 void EncodeVertexFans(state::Registry &, mtl::ComputeChain &, std::span<const MeshConnectivityJob>, std::span<const uint32_t> store_ids, std::span<const uint32_t> vertex_blocks, bool fresh = false);

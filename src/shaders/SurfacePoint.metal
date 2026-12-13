@@ -1,18 +1,17 @@
 #pragma once
-// The surface points at which materials' programs compute their inputs.
 #include "OpCall.metal"
 #include "RayPatternHits.h"
 #include "VisibilityDecode.metal"
 #include "gpu/MaterialPattern.h"
 #include "gpu/OpPoint.h"
 
-// The material record index of a visible surface: its face's on a finest-level triangle, and its primitive's otherwise.
+// Return the face material index for finest-level triangles and the primitive material index otherwise.
 inline uint SurfaceMaterialIndex(const thread Scene &scene, const thread ResolvedVisibility &resolved) {
     if (MeshletCoarse(resolved.Meshlet) || MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle)) return MeshletPrimitiveMaterialIndex(scene, resolved.Primitive, resolved.Draw.InstanceMaterialOffset);
     return MeshletFaceMaterialIndex(scene, resolved.Draw, scene.TriangleFace(resolved.Draw, resolved.Triangle));
 }
 
-// The attribute table of a pattern that reads named attributes on the mesh record, which holds no attribute for a record the pattern's directory lacks, or null for a pattern that reads none.
+// Return null for patterns without named reads and an empty table for records missing from the directory.
 inline device const OpAttributeRef *PatternAttributes(device const BindlessSet &b, MaterialPattern pattern, uint mesh) {
     const SlotOffset attributes = pattern.Program.Attributes;
     if (attributes.Slot == InvalidSlot) return nullptr;
@@ -20,19 +19,18 @@ inline device const OpAttributeRef *PatternAttributes(device const BindlessSet &
     const uint table = mesh < directory[0] && directory[2u + mesh] != InvalidOffset ? directory[2u + mesh] : directory[1];
     return reinterpret_cast<device const OpAttributeRef *>(OpWords(b, SlotOffset{attributes.Slot, table}));
 }
-// Starts a point of the pattern at the view's timeline frame and time, whose texture coordinates and neighbors its surface fills into `texcoords` and `neighbors`.
+// Initialize pattern points with the view's timeline frame and time before supplying surface coordinates and neighbors.
 inline void PatternPoint(thread OpPoint &p, device const BindlessSet &b, constant SceneViewUBO &view, MaterialPattern pattern, thread OpPoint *neighbors, thread float2 *texcoords) {
     OpStart(p, b, pattern.Program, view.PatternFrame, view.PatternTime);
     p.SurfaceTexcoords = texcoords;
     p.Neighbors = neighbors;
 }
-// Calls the pattern's program at the point, and writes its output words in order to `words`.
 inline void CallPattern(OpPrograms programs, device const BindlessSet &b, MaterialPattern pattern, const thread OpPoint &p, device uint *words) {
     uint out[OpMaxOutputWords];
     OpRun(programs, b, pattern.Program, p, out);
     for (uint c = 0u; c < pattern.Words; ++c) words[c] = out[c];
 }
-// Sets a neighbor's texture coordinates in the sets `sets` holds a bit for, one derivative along `axis` from the point's in `texcoords`.
+// Offset selected texture sets by one derivative along axis for each neighbor.
 inline void NeighborTexcoords(thread OpPoint &neighbor, const thread float2 *texcoords, uint axis, uint sets, uint needs) {
     for (uint s = 0u; s < 4u && (needs & OpNeedsTexcoords); ++s) {
         if (!((sets >> s) & 1u)) continue;
@@ -41,7 +39,7 @@ inline void NeighborTexcoords(thread OpPoint &neighbor, const thread float2 *tex
     }
 }
 
-// Sets the corners, their vertices and the face of a point at weights over a triangle's corners, at which the point's attribute table reads named attributes.
+// Supply weighted corners, vertices and face for named attribute reads.
 inline void SurfaceElements(thread OpPoint &p, device const BindlessSet &b, device const OpAttributeRef *attributes, uint3 corners, uint3 vertices, uint face, float3 weights) {
     p.Buffers = &b.Buffer[0];
     p.Attributes = attributes;
@@ -66,9 +64,9 @@ inline void SurfaceFields(const thread SurfaceCorners &corners, uint needs, floa
     if (needs & OpNeedsColor) p.Color = PerspectiveValue(weights, corners.Color[0], corners.Color[1], corners.Color[2]);
 }
 
-// Fills the fields and texture coordinates `needs` asks for at perspective weights over a triangle's corners, and the neighbors with those at the next pixel along x and y.
-// `uvs` holds each corner's coordinates in each texture coordinate set, and `sets` a bit per set the triangle's mesh has.
-// `texcoords` takes each set's coordinates with V down, then their derivatives along x, then along y, and a set the mesh lacks reads zero.
+// Interpolate fields selected by needs with perspective correction at this pixel and the next pixel along each axis.
+// Index uvs by corner and texture set with one presence bit per set in sets.
+// Store V-down coordinates then x and y derivatives, using zero for missing sets.
 // The neighbors share the point's elements, frame, time and image table.
 inline void WeightedSurfacePoint(const thread SurfaceCorners &corners, const thread float2 (&uvs)[4][3], uint sets, PerspectiveWeights weights, uint needs, bool attributes, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
     SurfaceFields(corners, needs, weights.Value, p);
@@ -91,9 +89,9 @@ inline void WeightedSurfacePoint(const thread SurfaceCorners &corners, const thr
     }
 }
 
-// Fills the point at a pixel of a visible triangle with the fields `needs` asks for, and its neighbors with those at the next pixel along x and y.
-// `texcoords` takes each set's coordinates with V down, then their derivatives along x, then along y, which the lit pass's decode of the pixel gives.
-// With an attribute table, the point also holds the triangle's corners at the pixel's weights.
+// Populate visible fields selected by needs and the next pixel along each axis.
+// Use decoded V-down coordinates followed by x and y derivatives.
+// Include weighted corners for named attribute reads.
 inline void PixelSurfacePoint(const thread Scene &scene, const thread ResolvedVisibility &resolved, float2 pixel, uint needs, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
     if (!(needs & (OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsColor | OpNeedsTexcoords)) && !attributes) return;
     const DrawData draw = resolved.Draw;
@@ -120,10 +118,10 @@ inline void PixelSurfacePoint(const thread Scene &scene, const thread ResolvedVi
     WeightedSurfacePoint(corners, uvs, sets, weights, needs, attributes != nullptr, p, neighbors, texcoords);
 }
 
-// Fills the point at a ray hit with the fields `needs` asks for, in its object's space, at the hit's instance, primitive and barycentric coordinates.
-// Its neighbors lie one ray footprint along the surface's derivatives, which the hit's material filters its textures over.
+// Evaluate fields selected by needs in object space at the hit instance, primitive and barycentric coordinates.
+// Offset texture neighbors by one ray footprint along the surface derivatives for filtering.
 // `texcoords` takes each set's coordinates with V down, then their derivatives toward each neighbor.
-// With an attribute table, the point also holds the triangle's corners at the hit's weights.
+// Include weighted corners for named attribute reads.
 inline void HitSurfacePoint(const thread Scene &scene, const thread RayGeometry &geometry, uint4 hit, float ray_footprint, uint needs, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
     if (!(needs & (OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsColor | OpNeedsTexcoords)) && !attributes) return;
     const RayTriangle triangle = ResolveRayTriangle(scene, geometry, hit.x, hit.y);
@@ -143,7 +141,7 @@ inline void HitSurfacePoint(const thread Scene &scene, const thread RayGeometry 
     SurfaceFields(corners, needs, float3(1.0f - barycentric.x - barycentric.y, barycentric), p);
     if (attributes) SurfaceElements(p, scene.B, attributes, corner_ids, vertex_ids, scene.CornerFace(draw, corner_ids[0]), float3(1.0f - barycentric.x - barycentric.y, barycentric));
     if (!(needs & (OpNeedsTexcoords | OpNeedsNeighbors))) return;
-    // Coordinates and their derivatives are the decoded surface's, which the material's textures sample at.
+    // Sample material textures with the decoded surface coordinates and derivatives.
     const DecodedSurface surface = DecodeRaySurface(scene, geometry, hit.x, hit.y, barycentric);
     const float footprint = HitFootprint(surface, ray_footprint);
     const float2 sets[4]{surface.V.TexCoord0, surface.V.TexCoord1, surface.V.TexCoord2, surface.V.TexCoord3};

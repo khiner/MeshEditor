@@ -116,7 +116,7 @@ struct ComplexDft {
 
     uint32_t N;
     vDSP_DFT_Setup Direct{};
-    uint32_t M{}; // Convolution length of the chirp path.
+    uint32_t M{};
     vDSP_DFT_Setup Forward{}, Inverse{};
     std::unique_ptr<Split> Chirp, Kernel;
 };

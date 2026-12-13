@@ -11,8 +11,7 @@ constexpr uint32_t Alive = 1u << 31;
 constexpr uint8_t DerivedAlive = 0x80u;
 std::byte *Bytes(Table::Page &page) { return reinterpret_cast<std::byte *>(&page); }
 
-// The slot's generation, with Alive while an entity holds it.
-// A slot past its kind's table reads as 1, as if its generation 0 entity had died.
+// Combine generation with Alive for occupied slots and use generation 1 beyond the table as for a released generation-0 slot.
 uint32_t SlotValue(const Allocation &a, bool derived, uint32_t slot) {
     if (!derived) return slot < a.Generations.size() ? a.Generations[slot] : 1u;
     const uint32_t value = slot < a.DerivedGenerations.size() ? a.DerivedGenerations[slot] : 1u;
@@ -45,7 +44,7 @@ std::vector<PageMask> OccupiedPages(const Table &table) {
 
 bool Held(const Registry &r, Event event) { return r.Restoring && !r.RestoringEvents && event != Event::Destroy; }
 
-// The indices of the page whose components a running destroy removes.
+// Indices pending removal on this page.
 uint32_t Dying(const Registry &r, uint32_t page) {
     uint32_t mask = 0;
     for (const auto pages : r.DyingPages) {
@@ -62,7 +61,7 @@ void Dispatch(Registry &r, TypeId type, Event event, Entity e, bool shown) {
         if (!shown || handler.Values == Observes::Shown) handler.Fn(r, e);
     }
 }
-// Dispatches the event of the values of the page's entities in the mask, which they show where `shown` holds.
+// Dispatch page events for masked entities, using shown for inherited values.
 void DispatchPage(Registry &r, TypeId type, Event event, uint32_t page, uint32_t mask, bool shown) {
     if (!mask) return;
     for (auto *dirty : r.Dirty[type][size_t(event)]) dirty->Mark(page, mask);
@@ -73,14 +72,13 @@ void DispatchPage(Registry &r, TypeId type, Event event, uint32_t page, uint32_t
     }
 }
 
-// Marks each entity whose base is the entity as not showing the type's value.
-// An entity a running destroy removes keeps its mark until the destroy erases it.
+// Clear inherited values for entities using this base unless destruction is already removing them.
 void HideAtPlaces(Registry &r, TypeId type, Entity base) {
     auto &showing = r.Tables[type].Showing;
     r.ForEachShowing(base, [&](uint32_t page, uint32_t mask) { showing.Unmark(page, mask & ~Dying(r, page)); });
 }
 
-// Unmarks the indices of the pages in each managed set, which drops destroyed entities.
+// Remove destroyed entities from managed sets by page.
 void UnmarkManaged(Registry &r, std::span<const PageMask> pages) {
     for (auto *set : r.Bound) {
         if (set->Clears != Clearing::Managed || set->empty()) continue;
@@ -88,12 +86,9 @@ void UnmarkManaged(Registry &r, std::span<const PageMask> pages) {
     }
 }
 
-// Removes the values of the document entities of the pages.
 void RemoveComponentPages(Registry &r, std::span<const PageMask> pages, bool dying) {
-    // Every removed value is notified before any is erased, so destroy handlers observe all of an entity's values.
-    // Capture each type's affected pages once before callbacks mutate its values.
-    // Destroy handlers may bind a new table, so the index walks a list that can grow.
-    // A removed value notifies the entities that show it and outlive the destroy.
+    // Notify before erasing so destroy handlers see all components, including inherited values on surviving entities.
+    // Capture each affected page before callbacks can mutate values and allow handlers to bind new tables during traversal.
     r.DyingPages.push_back(pages);
     std::vector<std::pair<TypeId, std::vector<PageMask>>> notified;
     for (size_t i = 0; i < r.Active.size(); ++i) {
@@ -124,8 +119,8 @@ void RemoveComponentPages(Registry &r, std::span<const PageMask> pages, bool dyi
             if (const auto removed = table.mask(page) & mask) table.erase(page, removed);
         }
     }
-    // A base that dies, or that a restore removed, leaves the places it had, and the blocks keep it as a base that shows nothing.
-    // A live entity that loses its values keeps its places.
+    // Remove reverse references for destroyed bases but retain empty base entries in their blocks.
+    // Live bases retain their positions even after losing all values.
     for (const auto [page, mask] : pages) {
         for (auto bits = r.Places.mask(page) & mask; bits; bits &= bits - 1u) {
             const auto slot = uint32_t(std::countr_zero(bits));
@@ -253,7 +248,6 @@ void FinishRestore(Registry &r, std::span<const Change> changes) {
     }
     r.RestoringEvents = r.Restoring = false;
 }
-// Null names the last Derived slot, which no entity holds.
 bool Registry::valid(Entity e) const { return SlotValue(*AllocationStorage, IsDerived(e), EntitySlot(e)) == (Alive | Generation(e)); }
 uint32_t Registry::EntityCapacity() const {
     const auto derived = uint32_t(AllocationStorage->DerivedGenerations.size());
@@ -310,7 +304,7 @@ uint32_t Registry::CreateBlock(Entity owner, std::vector<Entity> bases, uint32_t
         if (!held) held = ::new (Places.insert(base)) std::vector<Place>{};
         held->insert(std::ranges::lower_bound(*held, Place{first, node}), {first, node});
     }
-    // Every entity shows its base's values before any creation is notified.
+    // Install all inherited values before sending any creation events.
     const auto shown_runs = [&](auto &&fn) {
         for (const auto type : ShownTypes) {
             for (uint32_t node = 0; node < stride; ++node) {
@@ -337,7 +331,7 @@ void Registry::DestroyBlock(uint32_t first) {
     const auto size = BlockAt(first).Size();
     std::vector<PageMask> pages;
     ForEachRunPage(first, size, [&](uint32_t page, uint32_t mask) { pages.push_back({page, mask}); });
-    // Every value is notified before any is erased, and no entity of a block is a base.
+    // Notify before erasure and skip base propagation because block members cannot serve as bases.
     DyingPages.push_back(pages);
     std::vector<TypeId> notified;
     for (size_t i = 0; i < Active.size(); ++i) {
@@ -429,7 +423,7 @@ void Registry::clear(TypeId type) {
     if (table.empty() && table.Showing.empty()) return;
     const auto pages = OccupiedPages(table);
     if (Capture && !pages.empty()) Capture(*this, type, pages);
-    // Every value is notified before any is erased, since a shown value is its base's.
+    // Notify before erasure so inherited values remain readable.
     for (uint32_t page = 0; page < std::max(table.pages(), uint32_t(table.Showing.Masks.size())); ++page) {
         DispatchPage(*this, type, Event::Destroy, page, table.Showing.mask(page), true);
         for (auto bits = table.mask(page); bits; bits &= bits - 1u) Dispatch(*this, type, Event::Destroy, table.entity(page, uint32_t(std::countr_zero(bits))), false);

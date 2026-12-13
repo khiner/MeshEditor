@@ -3,7 +3,6 @@
 #include "ListRank.metal"
 #include "gpu/SelectedChainsJob.h"
 
-// The chains of a record's selected edges.
 struct ChainContext {
     device const BindlessSet &B;
     constant SelectedChainsJob &Pc;
@@ -29,7 +28,6 @@ struct ChainContext {
     }
     static bool Before(uint2 key, uint2 other) { return key.x < other.x || (key.x == other.x && key.y < other.y); }
 };
-// Declares a job table kernel's context, its job `pc` and the thread's index `index` within the job.
 #define CHAIN_THREAD(index) JOB_THREAD(pc, index); const ChainContext ctx{b, table, pc}
 
 // Each listed edge with two distinct ends makes both its orientations candidates and counts itself at each end.
@@ -64,7 +62,7 @@ kernel void SelectedChainEdgeFacts(JOB_TABLE_ARGS(SelectedChainsJob)) {
     reinterpret_cast<device EdgeFacts *>(ctx.Runs.Run(pc.EdgeInfo))[i] = {ends.x, ends.y, ctx.Source(2u * e), ctx.View.HalfedgeFace(ctx.View.EdgeHalfedge(e)), ctx.Runs.Run(pc.Counts)[e]};
 }
 
-// Each orientation of a candidate links to the other selected edge at its end, oriented away from it, when exactly two meet there, and flags an end with more.
+// At a degree-two selection link to the outgoing edge and flag higher-degree endpoints.
 kernel void SelectedChainLink(JOB_TABLE_ARGS(SelectedChainsJob)) {
     CHAIN_THREAD(i);
     const uint e = ctx.Handle(i);
@@ -100,7 +98,7 @@ kernel void SelectedChainHeads(JOB_TABLE_ARGS(SelectedChainsJob)) {
     }
 }
 
-// Each round takes the lower keys a jump away, learns the tail a forward jump knows and the head a backward jump knows, and doubles both jumps.
+// Propagate minimum keys, tails from forward jumps and heads from backward jumps before doubling both jumps.
 kernel void SelectedChainLabel(JOB_TABLE_ARGS(SelectedChainsJob)) {
     CHAIN_THREAD(i);
     const uint e = ctx.Handle(i);
@@ -133,7 +131,7 @@ kernel void SelectedChainLabel(JOB_TABLE_ARGS(SelectedChainsJob)) {
 }
 
 // A chain whose forward jumps never ran out is closed, and its representative is its lowest keyed oriented edge, else its head.
-// Parameter holds the final label buffers' parity.
+// Parameter encodes final label buffer parity.
 kernel void SelectedChainRankInit(JOB_TABLE_ARGS(SelectedChainsJob)) {
     CHAIN_THREAD(i);
     const uint e = ctx.Handle(i);
@@ -154,8 +152,8 @@ kernel void SelectedChainRank(JOB_TABLE_ARGS(SelectedChainsJob)) {
     for (uint d = 0u; d < 2u; ++d) RankRound(ctx.Runs.Run(pc.Distances), ctx.Runs.Run(pc.Successors), 2u * pc.EdgeBound, table.Parameter & 1u, 2u * e + d);
 }
 
-// Each representative whose direction is the lower keyed one counts its chain's vertices and itself for the scans, with a zero terminator.
-// Parameter holds the final buffers' parity, which the terminator's thread writes, one thread per oriented edge and one for the terminator.
+// Count vertices and chains only in the lower-key direction and terminate counts with zero.
+// Save final parity from Parameter with one terminator thread after the oriented edges.
 kernel void SelectedChainCount(JOB_TABLE_ARGS(SelectedChainsJob)) {
     CHAIN_THREAD(i);
     const uint bound = 2u * pc.EdgeBound;
@@ -180,7 +178,7 @@ kernel void SelectedChainCount(JOB_TABLE_ARGS(SelectedChainsJob)) {
     flags[i] = 1u;
 }
 
-// Each member of a kept chain writes its origin and the source of the oriented edge before it at its place, and an open chain's tail adds its end.
+// Emit origins with preceding edge sources and append the final endpoint for open chains.
 kernel void SelectedChainOutput(JOB_TABLE_ARGS(SelectedChainsJob)) {
     CHAIN_THREAD(i);
     const uint e = ctx.Handle(i);
@@ -212,7 +210,6 @@ kernel void SelectedChainOutput(JOB_TABLE_ARGS(SelectedChainsJob)) {
     }
 }
 
-// Each chain records the winding of the face halfedges supplying its corners and whether a face spans exactly its vertices.
 kernel void SelectedChainSummaries(JOB_TABLE_ARGS(SelectedChainsJob)) {
     CHAIN_THREAD(c);
     if (c >= pc.ChainCount) return;
@@ -249,7 +246,7 @@ kernel void SelectedChainSummaries(JOB_TABLE_ARGS(SelectedChainsJob)) {
     reinterpret_cast<device ChainSummary *>(ctx.Runs.Run(pc.Summaries))[c] = summary;
 }
 
-// The vertex of the chain nearest the point, the lowest at a tie.
+// Break nearest-vertex ties by lowest index.
 kernel void SelectedChainNearest(JOB_TABLE_ARGS(SelectedChainsJob)) {
     CHAIN_THREAD(i);
     if (i) return;
@@ -268,7 +265,7 @@ kernel void SelectedChainNearest(JOB_TABLE_ARGS(SelectedChainsJob)) {
     ctx.Runs.Run(pc.Nearest)[0] = nearest;
 }
 
-// A point cloud's angles about its center in the plane of its farthest point and the farthest point across that, as Blender orders a vertex fill.
+// Match Blender vertex fill by ordering angles around the center in the plane of the farthest point and farthest transverse point.
 // The flag after the angles clears when the cloud is a point or a line.
 kernel void SelectedChainPointAngles(JOB_TABLE_ARGS(SelectedChainsJob)) {
     JOB_TILE(pc);

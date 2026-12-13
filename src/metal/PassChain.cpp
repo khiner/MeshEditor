@@ -7,7 +7,7 @@ namespace {
 constexpr auto RenderStages = MTL::StageVertex | MTL::StageMesh | MTL::StageObject | MTL::StageFragment;
 constexpr auto ComputeStages = MTL::StageDispatch | MTL::StageBlit;
 
-// The start timestamp precedes the earliest stage the barriers hold back, since earlier stages run ahead of the barriers.
+// Sample before the earliest stage delayed by barriers because preceding stages can run ahead.
 MTL::RenderStages StartStage(std::initializer_list<Barrier> barriers) {
     MTL::Stages before{};
     for (const auto &barrier : barriers) before |= barrier.Before;
@@ -52,7 +52,6 @@ RenderEncoder PassChain::BeginRender(const MTL4::RenderPassDescriptor *pass, std
     ClosePass();
     auto encoder = Cmd.BeginRender(pass);
     encoder->setLabel(Str(name).get());
-    // Use counter-clockwise front faces for imported and generated geometry.
     encoder->setFrontFacingWinding(MTL::WindingCounterClockwise);
     const auto start = Encoded ? StartStage(barriers) : MTL::RenderStageVertex;
     OpenPass(encoder.Pass, RenderStages, barriers);
@@ -71,7 +70,7 @@ ComputeEncoder PassChain::BeginCompute(std::string_view name, MTL::Stages after)
     if (Timer) {
         if (const auto slot = Timer->Claim(name)) {
             OpenSlot = slot;
-            // Encoder start timestamps under-report long dispatches on M5; sample before opening the encoder.
+            // Sample before opening the encoder to avoid underreporting long M5 dispatches.
             (*Cmd)->writeTimestampIntoHeap(Timer->Heap(), *slot * 2);
         }
     }

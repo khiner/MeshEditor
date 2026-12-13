@@ -8,8 +8,8 @@
 
 using numeric::vec2;
 
-// A mesh operator driven by the mouse, staged again on every change.
-// A loop slide's factor is the mouse's travel from StartPx along RailPx in units of its length.
+// Restage the mesh operation on each mouse change.
+// Measure loop slide from StartPx along RailPx in rail lengths.
 struct MeshOperatorDrag {
     enum class Op : uint8_t { Inset,
                               BevelEdges,
@@ -58,8 +58,7 @@ struct FrameState {
     state::Entity Scene{state::Null};
     float DeltaTime{0};
     bool FixedFrameStep{false};
-    // A gesture is open, set by each staged action and replayed from it.
-    // The settle that ends the gesture runs with it cleared.
+    // Replay the gesture flag from each staged action and clear it for the final update.
     bool GestureOpen{false};
     vec2 DisplayFramebufferScale{1, 1};
     vec2 AccumulatedWrapMouseDelta{0, 0};

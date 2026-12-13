@@ -18,7 +18,7 @@ struct EditSharpnessContext {
         if (edge == InvalidOffset) return;
         const auto conn = Connectivity();
         const uint other = conn.OtherEnd(conn.EdgeHalfedge(edge), vertex_id);
-        // Only the lower endpoint of an edge between selected vertices writes its byte, so no two lanes store to the same edge.
+        // Assign selected edges to the lower endpoint for exclusive byte writes.
         if (other < vertex_id && VertexSelected(other)) return;
         WriteEdge(edge, Pc.Value);
     }

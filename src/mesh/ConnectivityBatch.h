@@ -3,12 +3,9 @@
 #include "gpu/MeshConnectivityJob.h"
 #include "mesh/TiledJobBatch.h"
 
-// Scratch follows compact work ordinals.
-// All connectivity values use canonical handles.
-// Face ranges and corner values must be readable for the supplied halfedges.
-// Halfedge work includes complete incidence for each rebuilt edge, and all incoming and outgoing corners of the writable vertices.
-// Boundary vertices outside that vertex set retain their incidence, so a local driver supplies the closure.
-// New edges take the first of the job's edge handles, and the count word at StateOffset reports how many.
+// Use compact scratch indices and canonical connectivity handles with readable face ranges and corners.
+// Supply complete rebuilt edge incidence and all corners touching writable vertices to preserve external incidence.
+// Allocate new edges from the first supplied handle and read the count at StateOffset.
 using ConnectivityBatch = TiledJobBatch<MeshConnectivityJob, 6>;
 inline constexpr std::array ConnectivityPasses{
     TiledPass{MeshPass::ConnectivityFaces, 4},

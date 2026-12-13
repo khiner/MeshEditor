@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// BGRA8Unorm reads preserve all 256 channel values; report the first differing byte in BGRA order.
+// Report the first differing byte in BGRA order with BGRA8Unorm preserving all 256 channel values.
 kernel void CompareValidationImages(
     texture2d<float, access::read> expected [[texture(0)]],
     texture2d<float, access::read> actual [[texture(1)]],

@@ -6,14 +6,14 @@ namespace state {
 struct Registry;
 } // namespace state
 
-// The initial build visits each owner's mesh once, and the owners build concurrently.
-// Thereafter a replace touches only changed finest meshlets and their spatial ancestors, and so does a refit of a small part of a tree, which otherwise builds the tree again.
+// Build each owner's tree concurrently in one mesh traversal.
+// Restrict replacement and small refits to changed finest meshlets and their ancestors and rebuild for larger refits.
 void BuildMeshletSpatial(state::Registry &, std::span<MeshStore::Record *const>);
 void ReplaceMeshletSpatial(state::Registry &, const MeshStore::Record &, std::span<const uint32_t> removed, std::span<const uint32_t> added);
 void RefitMeshletSpatial(state::Registry &, const MeshStore::Record &, std::span<const uint32_t> changed);
 
 struct SpatialSurfacePoint {
-    std::array<uint32_t, 3> Vertices{}; // Canonical vertex handles.
+    std::array<uint32_t, 3> Vertices{};
     vec3 Weights{0};
 };
 SpatialSurfacePoint ClosestMeshletPoint(const RenderArenas &, const MeshStore::Record &, HandleValues<Vertex>, TriangleVertexView, vec3 point);

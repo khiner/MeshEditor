@@ -42,7 +42,6 @@ inline void MarkWork(device const BindlessSet &bindless, ElementWork work, uint 
     InsertWork(bindless,work,element);
 }
 
-// The live element at ordinal `rank` within one element block, as the block's key times the block size plus its slot.
 inline uint SelectLiveElement(device const uint *live, uint block, uint rank) {
     for (uint word = 0u; word < MeshElementBlockWords; ++word) {
         uint bits = live[word];
@@ -53,7 +52,6 @@ inline uint SelectLiveElement(device const uint *live, uint block, uint rank) {
     }
     return InvalidOffset;
 }
-// The live element at compact ordinal `ordinal` of the work.
 // noinline keeps the topology kernels fast to compile.
 __attribute__((noinline)) uint WorkGroupElement(device const BindlessSet &bindless, ElementWork work, uint ordinal) {
     if (work.Storage.Slot == InvalidSlot) return ordinal < work.Count ? ordinal : InvalidOffset;

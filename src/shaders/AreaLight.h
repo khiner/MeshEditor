@@ -42,8 +42,7 @@ inline bool PrepareAreaEmitter(const thread Scene &scene, LightRecord light, flo
     emitter.Rectangle = light.Type == LightType::Rectangle;
     emitter.Shape = eevee_ltc::shape(emitter.Center, emitter.X, emitter.Y, emitter.Rectangle);
 #ifdef FILTER_AREA_SHADOWS
-    // The emitter rotation supplies an orthonormal basis. PrepareAreaLight
-    // applies the same mirror sign to Y and Z when scaling the emitter.
+    // PrepareAreaLight applies the same mirror sign to Y and Z of the emitter's orthonormal rotation basis.
     emitter.Shape.N = float3(prepared.Z);
 #endif
     emitter.Radiance = float3(light.Color) * (falloff * prepared.Radiance);
@@ -57,8 +56,7 @@ __attribute__((noinline)) float AreaIntegral(texture2d_array<float> table, const
 inline float AreaIntegral(texture2d_array<float> table, const thread AreaEmitter &emitter, eevee_ltc::LTCData data) {
     return AreaIntegral(table, emitter.Shape, normalize(emitter.Center), emitter.Rectangle, data);
 }
-// EEVEE uses the exit surface and refracted cosine for solid transmission,
-// and the original roughness and view cosine for thin-sheet transmission.
+// EEVEE uses exit geometry and refracted cosine for solid transmission and original roughness and view cosine for thin sheets.
 inline float AreaTransmission(texture2d_array<float> table, const thread AreaEmitter &emitter, float3 N, float3 V, float roughness, float ior, float thickness) {
     const float perceived = thickness == 0.0f ? roughness : eevee_microfacet::bxdf_ggx_perceived_roughness_transmission(roughness, ior);
     if (thickness != 0.0f) {

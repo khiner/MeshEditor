@@ -8,7 +8,7 @@ kernel void ScratchFill(JOB_TABLE_ARGS(ScratchFillRun)) {
     if (i < fill.Count) ScratchOf(b, table).Run(fill.Values)[i] = fill.Value;
 }
 
-// Exclusive scans of runs of values in place, each run's sum landing in the entry past it when the run ends with a zero.
+// Append a zero to include the total in an exclusive scan.
 // The sum and offset passes take one tile per scan block of a run, and the prefix pass one tile per run.
 kernel void ScratchScanSum(JOB_TABLE_ARGS(ScratchScanRun), uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]) {
     JOB_TILE(run);

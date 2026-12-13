@@ -26,7 +26,7 @@ struct SetSpotCone {
     float OuterAngle, Blend;
     Target Target{OnActive{}};
 };
-// Switches a camera between perspective and orthographic, keeping the view size at the camera's distance from the origin.
+// Preserve view size at the distance to the origin when switching projection.
 struct SetProjection {
     bool Orthographic;
     Target Target{OnActive{}};
@@ -34,7 +34,7 @@ struct SetProjection {
 struct Delete {};
 struct Duplicate {};
 struct DuplicateLinked {};
-// Adds an Empty with an Instance of the scene subgraph to the frame's scene, at the origin.
+// Place an instancing Empty at the current scene's origin.
 struct Instantiate {
     state::Entity Subgraph;
 };
@@ -43,7 +43,7 @@ struct SetVisible {
     bool Visible;
     Target Target{OnSelected{}};
 };
-// Shade every face of the selected meshes flat, smooth, or smooth with edges sharp where the dihedral angle exceeds Angle in radians.
+// In angle mode, mark edges sharp above the dihedral threshold in radians.
 struct ShadeSelected {
     graph::ShadeMode Mode;
     float Angle{};
@@ -73,7 +73,6 @@ struct AddCamera {
 struct AddLight {
     std::unique_ptr<ObjectCreateInfo> Info;
 };
-// Creates a mesh whose graph displays a generator node with the parameters.
 struct AddMeshPrimitive {
     PrimitiveParameters Parameters;
     std::unique_ptr<MeshObjectCreateInfo> Info;
@@ -82,7 +81,7 @@ struct ImportMesh {
     std::filesystem::path Path;
     std::unique_ptr<MeshObjectCreateInfo> Info;
 };
-// Writes `Value` to the field at byte `Offset` of the material's record in the material buffer.
+// Interpret Offset in bytes within the material buffer record.
 template<typename T>
 struct UpdateMaterial {
     state::Entity Material;
@@ -96,20 +95,18 @@ struct SetMaterialSlotSelection {
     uint32_t PrimitiveIndex;
     Target Target{OnActive{}};
 };
-// Targets the mesh entity, where no material leaves the slot with the default record.
+// A null material restores the default slot on the mesh entity.
 struct SetMaterialAssignment {
     uint32_t PrimitiveIndex;
     state::Entity Material;
     Target Target{OnActive{}};
 };
 
-// Adds a material and makes it the active node.
-// With a primitive, the material is assigned to that slot of the target mesh, and the selection stays as it is.
+// Activate the added material or assign it to a specified primitive slot without changing selection.
 struct AddMaterial {
     std::optional<uint32_t> PrimitiveIndex{};
     Target Target{OnActive{}};
 };
-// Adds an image node of the image file, and makes it the active node.
 struct AddImage {
     std::filesystem::path Path;
 };
@@ -125,7 +122,7 @@ using Action = std::variant<
     SetLightType, SetSpotCone, SetProjection>;
 
 void Apply(state::Registry &, const Action &);
-// A new geometry holding a copy of the geometry's graph and drawn record.
+// Copy both geometry graph and drawn record.
 state::Entity CopyGeometry(state::Registry &, state::Entity geometry);
 } // namespace action::object
 namespace action {

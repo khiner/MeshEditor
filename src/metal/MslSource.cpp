@@ -41,8 +41,7 @@ std::optional<std::string_view> IncludeTarget(std::string_view line) {
     return line.substr(open + 1, close - open - 1);
 }
 
-// Conditionals on __METAL_VERSION__ select one side of a header shared with C++.
-// Lines on the CPU side pass through verbatim, since the Metal preprocessor discards them.
+// Leave the CPU side of shared headers intact for the Metal preprocessor to discard.
 struct Conditional {
     bool SelectsSide;
     bool CpuSide;
@@ -59,8 +58,7 @@ void Append(Source &out, const std::filesystem::path &root, const std::filesyste
     out.Files.emplace_back(relative);
 
     const auto text = ReadFile(path);
-    // Use `#line` to map compiler diagnostics to included source files.
-    // Metal accepts line numbers but represents the file name through the preceding marker comment.
+    // Use line directives for diagnostics and preceding comment markers for file names.
     out.Text += std::format("\n// ---- {} ----\n", relative.string());
     std::vector<Conditional> conditionals;
     size_t line_number = 0;
@@ -81,7 +79,6 @@ void Append(Source &out, const std::filesystem::path &root, const std::filesyste
         const auto target = cpu_side ? std::nullopt : IncludeTarget(line);
         if (target) {
             Append(out, root, *target);
-            // Resume parent-file numbering after each include.
             out.Text += std::format("#line {}\n", line_number + 1);
         } else if (directive == "pragma" && Trim(line).ends_with("once")) {
             // Repeated includes are already omitted, and the flattened source is one file.

@@ -1,6 +1,5 @@
 #pragma once
 #include "gpu/Types.h"
-// The record of an instance in a ray tracing scene.
 struct RayTracingInstance {
     // The handles of its mesh's triangles, by primitive index.
 #ifdef __METAL_VERSION__
@@ -43,7 +42,7 @@ struct RayLightingSample {
     vec4 PositionFlags DEFAULT();
 };
 static_assert(sizeof(RayLightingSample) == 48);
-// The flag bits of PositionFlags.w, whose upper 16 bits hold the sample's light scale as a half.
+// Store the half-precision light scale in the upper 16 bits of PositionFlags.w.
 GPU_CONSTANT uint32_t RaySampleActive = 1u;
 GPU_CONSTANT uint32_t RaySampleValid = 2u;
 GPU_CONSTANT uint32_t RaySampleGlass = 4u;

@@ -2,7 +2,7 @@
 
 #include "gpu/Types.h"
 
-// Byte copies and shifts run 256 threads per tile, and each copy thread moves sixteen bytes.
+// Use 256 threads per tile for copies and shifts and copy 16 bytes per thread.
 GPU_CONSTANT uint32_t CloneRunThreads = 256u;
 GPU_CONSTANT uint32_t CloneCopyThreadBytes = 16u;
 GPU_CONSTANT uint32_t CloneCopyTileBytes = CloneRunThreads * CloneCopyThreadBytes;

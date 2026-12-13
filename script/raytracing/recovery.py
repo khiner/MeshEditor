@@ -25,7 +25,6 @@ def sphere_mask(scene_file, pose):
         bounds = scene["accessors"][primitive["attributes"]["POSITION"]]
         assert bounds["min"] == [-1] * 3 and bounds["max"] == [1] * 3
         cx, cy, cz, _ = view @ [*node["translation"], 1]
-        # Intersect pixel-center camera rays with the analytic unit sphere.
         dot = dx * cx + dy * cy - cz
         mask |= (dot > 0) & (dot * dot >= squared_length * (cx * cx + cy * cy + cz * cz - 1))
     assert mask.any()

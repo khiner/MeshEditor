@@ -18,7 +18,6 @@ struct Reader {
         const auto line = 1 + std::ranges::count(Text.substr(0, Pos), '\n');
         return std::unexpected{std::format("line {}: {}", line, message)};
     }
-    // Moves past `close`, returning false when the text ends first.
     bool SkipPast(std::string_view close) {
         const auto end = Text.find(close, Pos);
         if (end == std::string_view::npos) return false;
@@ -75,7 +74,6 @@ void WriteElement(const Element &element, uint32_t depth, std::string &out) {
     out += std::format("</{}>\n", element.Name);
 }
 
-// Skips the declaration, comments and text before the next element or closing tag.
 std::expected<void, std::string> SkipMisc(Reader &r) {
     while (true) {
         while (!r.AtEnd() && r.Text[r.Pos] != '<') ++r.Pos;
@@ -90,7 +88,7 @@ std::expected<void, std::string> SkipMisc(Reader &r) {
 }
 
 std::expected<Element, std::string> ParseElement(Reader &r) {
-    ++r.Pos; // '<'
+    ++r.Pos;
     Element element{.Name = std::string{r.Name()}};
     if (element.Name.empty()) return r.Error("expected an element name");
     while (true) {

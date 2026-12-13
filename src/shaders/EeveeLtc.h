@@ -75,15 +75,14 @@ inline float2 sample_shape(float2 noise, bool rectangle) {
     const float sin_phi = sqrt(1.0f - square(cos_phi)) * sign(phi);
     return float2(cos_phi, sin_phi) * sqrt(noise.x);
 }
-// Light::shape_radiance_get converts flux to radiance. Half extents are world-space.
+// Match Light::shape_radiance_get with world-space half extents.
 inline float area(float3 X, float3 Y, bool rectangle) {
     return length(cross(X, Y)) * (rectangle ? 4.0f : M_PI_F);
 }
 inline float radiance(float flux, float3 X, float3 Y, bool rectangle) {
     return flux / (M_PI_F * area(X, Y, rectangle));
 }
-// X and Y are world-space half-extent vectors. Rectangle winding and ellipse
-// bounding domain match LightShape::get; emission is toward -cross(X, Y).
+// Use LightShape::get winding and ellipse bounds with world half-extents X and Y and emission along -cross(X, Y).
 inline LightShape shape(float3 center, float3 X, float3 Y, bool rectangle) {
     LightShape result;
     if (rectangle) {

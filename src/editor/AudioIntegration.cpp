@@ -110,8 +110,8 @@ double DisplacedVolume(const state::Registry &r, state::Entity e, double mass, c
 
 double VolumeEquivalentRadius(double volume) { return std::cbrt(3.0 * volume / (4.0 * std::numbers::pi)); }
 
-// Uniform scaling gives d' = alpha/2 + (d - alpha/2)/scale^2 and T60 = ln(1000)/d'.
-// A T60 of 0 is the undamped sentinel and stays 0, muting the mode.
+// Under uniform scaling, d' = alpha/2 + (d - alpha/2)/scale^2 and T60 = ln(1000)/d'.
+// Zero T60 marks an undamped, muted mode.
 void RetuneModalObject(const state::Registry &r, ModalBank &b, uint32_t slot, state::Entity e) {
     const auto &modes = r.get<const ModalModes>(e);
     const auto mode_count = modes.Freqs.size();
@@ -191,19 +191,18 @@ void SetModel(state::Registry &r, state::Entity e, SoundVerticesModel model) {
 }
 
 namespace {
-// The mean curvature in 1/m of the solid sphere with this mass and density.
-// Zero for an immovable body.
+// Mean curvature in 1/m for an equivalent sphere of equal mass and density, or zero for an immovable body.
 double SphereEquivalentCurvature(double density, double inv_mass) { return std::cbrt(4.0 * std::numbers::pi / 3.0 * density * inv_mass); }
 
-// Its presence marks `force` as the true contact impulse, not a nominal level.
+// When present, force is the measured contact impulse.
 struct PhysicsStrike {
     vec3 Direction; // node-local contact direction
-    vec3 Point; // world-space contact point, which the struck body's curvature is read at
+    vec3 Point; // World-space point for curvature evaluation
     state::Entity GeometryEntity;
     state::Entity SurfaceEntity;
     Impactor Impactor;
-    float NominalArea; // area the two faces share, m^2, zero where the touch is a point or an edge
-    float CombinedRoughness; // the pair's rms asperity heights in quadrature, m
+    float NominalArea; // Shared area in m², zero for point or edge contact
+    float CombinedRoughness; // RMS asperity heights combined in quadrature, in meters
     uint32_t ResultantIndex;
 };
 
@@ -219,7 +218,7 @@ void TriggerModalStrike(state::Registry &r, state::Entity e, uint32_t excitable_
 
     const auto *cd = r.try_get<const ContactDynamics>(e);
     const auto *mat = r.try_get<const AcousticMaterial>(e);
-    double tau = 1e-4; // seconds
+    double tau = 1e-4;
     float click_amp = 0;
     ClickFilter click{};
     if (cd && mat) {
@@ -267,7 +266,7 @@ struct AudioChanges {
     state::DirtySet VertexForce, ModalGain, ModalTuning, ModalSoundControls, RecordingStart;
     state::DirtySet SoundVerticesDerivation, ContactReportingDerivation, ContactDynamicsDerivation, ModelRescaleEdit;
     state::DirtySet Mix;
-    // Explicit sets that keep destroyed entities until ApplyCompletedModalSolves consumes them.
+    // Retain destroyed identities until ApplyCompletedModalSolves processes them.
     state::DirtySet Modes, Samples;
 };
 
@@ -277,14 +276,14 @@ bool IsSolving(const state::Registry &r, state::Entity e) {
 
 namespace {
 
-// The cancelled job thread exits at its next checkpoint, and its result is discarded on arrival.
+// Discard pending results even if the worker finishes before its next cancellation checkpoint.
 void CancelModalSolves(state::Registry &r, state::Entity e) {
     for (const auto &job : r.Resources.get<ModalSolveJobs>().Jobs) {
         if (job->Entity == e) job->Work.RequestCancel();
     }
 }
 
-// Masses compare at the baked model size the solve recorded.
+// Compare masses at the baked scale of the previous solve.
 AcousticMaterialProperties EffectiveModalMaterial(AcousticMaterialProperties props, const ModalEigenSummary &summary, double solve_mass, const PhysicsMotion *motion) {
     if (!motion || !IsAuthoritativeDynamicBody(*motion) || solve_mass <= 0 || summary.SolvedMaterial.Density <= 0 || props.Density <= 0) return props;
     const double rho_eff = summary.SolvedMaterial.Density * double(motion->Mass.value_or(DefaultMass)) / solve_mass;
@@ -423,7 +422,7 @@ std::vector<uint32_t> SampleSurfaceTriangles(std::span<const uint32_t> triangle_
     return UniqueSampleTriangles(collapsed);
 }
 
-// The excitation vertices a solve's sample points came from, one per sample point, in sample point order.
+// Return excitation vertices in solve sample order.
 std::vector<uint32_t> CompactExcitationVertices(std::span<const uint32_t> vertices, std::span<const uint32_t> sample_point_of) {
     std::vector<uint32_t> out;
     out.reserve(sample_point_of.empty() ? 0 : sample_point_of.back() + 1);
@@ -470,7 +469,6 @@ bool ModalModelStale(const state::Registry &r, state::Entity e, const SolveInput
     return material.Properties.PoissonRatio != summary->SolvedMaterial.PoissonRatio;
 }
 
-// Launches an async solve unless one is already running or the baked model matches the inputs.
 void LaunchModalSolve(state::Registry &r, state::Entity e, const ModalSolveSettings &settings, const AcousticMaterial &material) {
     if (!r.valid(e) || IsSolving(r, e)) return;
     const auto *inst = r.try_get<const ObjectGeometry>(e);
@@ -491,7 +489,7 @@ void LaunchModalSolve(state::Registry &r, state::Entity e, const ModalSolveSetti
     fastfem::ModeBasis warm_basis;
     if (const auto &warm = r.Resources.get<const ModalWarmStart>(); inputs.Discretization == fastfem::Discretization::Tet10 && warm.Basis && warm.OperatorHash == inputs.OperatorHash) warm_basis = warm.Basis;
     auto work = [inputs = std::move(inputs), material_props = material.Properties, excite_positions = std::move(excite_positions), warm_basis = std::move(warm_basis)](fastfem::SolveMonitor &monitor) mutable -> ModalGenerationResult {
-        // The sample-surface triangulation reads the mesh before simplification.
+        // Use the original mesh for sample triangulation before simplification.
         auto sample_triangles = SampleSurfaceTriangles(inputs.TriangleIndices, uint32_t(inputs.Positions.size()), inputs.Vertices);
         auto result = modal::SolveSurfaceModes(
             inputs.Positions, inputs.TriangleIndices, material_props, excite_positions, inputs.NodeScale,
@@ -513,7 +511,7 @@ void LaunchModalSolve(state::Registry &r, state::Entity e, const ModalSolveSetti
         monitor.Stage.store(fastfem::SolveStage::Complete, std::memory_order_relaxed);
         return {ModalModelData{std::move(result->Modes), result->Mass, std::move(result->Tetrahedra), std::move(result->Summary)}, {inputs.OperatorHash, std::move(result->Basis)}};
     };
-    // Direct write outside Apply for transient background-job bookkeeping.
+    // This write tracks a transient job outside Apply.
     r.Resources.get<ModalSolveJobs>().Jobs.push_back(std::make_shared<ModalSolveJob>(e, r.Epoch, Job<ModalGenerationResult, fastfem::SolveMonitor>{GetName(r, e), std::move(work)}));
 }
 
@@ -531,7 +529,7 @@ void KeepModalSolves(state::Registry &r, uint64_t epoch) {
 }
 
 void RegisterAudioComponentHandlers(state::Registry &r) {
-    // The audio resources are created once here because ProcessAudio reads them concurrently.
+    // Allocate once because ProcessAudio reads these resources concurrently.
     r.Resources.emplace<AudioSamples>();
     r.Resources.emplace<ModalWarmStart>();
     r.Resources.emplace<ModalSolveJobs>();
@@ -579,7 +577,7 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
             continue;
         }
         if (!job.Work.Cancelled() && job.Epoch == r.Epoch) {
-            // Direct write outside Apply, since the warm-start slot is a derived memo.
+            // The warm-start slot is derived state.
             if (result->WarmStart.Basis) r.Resources.get<ModalWarmStart>() = std::move(result->WarmStart);
             if (!result->Model) std::println(stderr, "Modal model computation failed.");
             else if (r.valid(job.Entity) && r.all_of<ModalSolveSettings>(job.Entity)) {
@@ -591,7 +589,7 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
         it = solve_jobs.erase(it);
     }
     if (pass != EventPass::Restore) {
-        // An entity with a base shows its base's modes.
+        // Inherit modes from the base entity.
         for (const auto e : changes.ModelRescaleEdit) {
             if (!r.valid(e) || !r.stores<::ModalModes>(e) || !r.all_of<ModalEigenSummary>(e)) continue;
             RescaleModalObject(r, e);
@@ -619,7 +617,7 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
         }
         std::erase_if(samples, [&](const auto &entry) { return !used_samples.contains(entry.first); });
     }
-    // SoundVertices rebuild from VertexSamples or ModalModes as SoundVerticesModel selects, before any handler reads them.
+    // Rebuild SoundVertices from the model selected by SoundVerticesModel before handlers run.
     for (const auto e : changes.SoundVerticesDerivation) {
         const auto *model = r.try_get<const SoundVerticesModel>(e);
         std::vector<uint32_t> new_vertices;
@@ -652,7 +650,7 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
             if (!FindSoundVertexIndex(vertices, active->Handle)) r.emplace_or_replace<MeshActiveElement>(mesh_entity, vertices.front());
         }
     }
-    // Direct write outside Apply, derived from the sound models under each body.
+    // Derive from the body's sound models.
     {
         const auto owning_body = [&r](state::Entity e) { return FindAncestorIf(r, e, [&r](state::Entity node) { return r.all_of<PhysicsBodyHandle>(node); }); };
         std::vector<state::Entity> bodies;
@@ -679,7 +677,6 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
             else r.remove<ReportContacts>(body);
         }
     }
-    // Contact dynamics refresh before the strike loop below reads them.
     for (const auto e : changes.ContactDynamicsDerivation) UpdateContactDynamics(r, e);
     for (const auto e : changes.VertexForce) {
         if (!r.all_of<SoundVerticesModel>(e)) continue;
@@ -713,7 +710,6 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
 
     const auto &modal_tracker = changes.Modes;
     if (!modal_tracker.empty() || device_rate_changed) {
-        // An entity with a base shows its base's settings.
         for (const auto e : modal_tracker) {
             const auto *modes = r.try_get<const ::ModalModes>(e);
             if (!modes || r.BaseOf(e) != state::Null) continue;
@@ -725,7 +721,7 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
             if (!r.all_of<AcousticMaterial>(e)) r.emplace<AcousticMaterial>(e, materials::acoustic::All.front());
         }
         auto &m = r.Resources.get<ModalAudio>();
-        // An entity of the bank that died rebuilds it, since a new entity of a block can take its index before this pass.
+        // Rebuild the bank after deletion because new block entities can already reuse deleted indices.
         bool rebuild = std::ranges::any_of(LiveBank(m).Entities, [&](state::Entity e) { return !r.valid(e); });
         for (const auto e : modal_tracker) {
             if (rebuild) break;
@@ -756,7 +752,7 @@ void ApplyCompletedModalSolves(state::Registry &r, EventPass pass) {
             const auto &controls = r.get<const ModalSoundControls>(e);
             m.ClickGain.store(controls.ClickGain, std::memory_order_relaxed);
             m.MaxImpacts.store(controls.MaxImpacts, std::memory_order_relaxed);
-            // Sized from the main thread, since a render call cannot spawn threads.
+            // Size the pool on the main thread because audio callbacks cannot start threads.
             const auto *device = r.Resources.find<const AudioDeviceResource>();
             m.RenderPool.SetSize(controls.RenderThreads);
             m.RenderPool.SetWorkgroup(device ? device->RenderWorkgroup : nullptr);
@@ -778,7 +774,7 @@ void UpdateModalPlacement(state::Registry &r) {
             if (WorldMeanScale(r, e) != bank.RetunedWorldScale[slot]) RetuneModalObject(r, bank, slot, e);
         }
     }
-    // Camera-derived object attenuation publishes here because the audio thread cannot read the registry.
+    // Publish camera attenuation here because the audio thread cannot read the registry.
     const auto *device = r.Resources.find<AudioDeviceResource>();
     if (!device) return;
     const auto listener = ListenerPosition(r);
@@ -817,7 +813,7 @@ void UpdateAudioContacts(state::Registry &r) {
         }
         contacts->Events.clear();
     }
-    // Edited surfaces recompute before this step's persistent contacts publish.
+    // Update edited surfaces before publishing persistent contacts.
     SurfaceUpdateContacts(r);
 }
 

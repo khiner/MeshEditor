@@ -15,7 +15,6 @@
 
 namespace ops {
 namespace {
-// The stored values the domain's point fields read.
 OpGeometry GeometryOf(const MeshStore &meshes, uint32_t id, Domain domain) {
     const auto &a = meshes.Arenas();
     const auto layers = meshes.Layers(id);
@@ -39,8 +38,7 @@ OpGeometry GeometryOf(const MeshStore &meshes, uint32_t id, Domain domain) {
     };
 }
 
-// The program's call at the live elements of the record's domain, without its named attribute and image tables.
-// A texel's call has its record's corner geometry.
+// Omit attribute and image tables but include corner geometry for texels.
 OpCall CallOf(const MeshStore &meshes, uint32_t id, Domain domain, const Compiled &compiled, SlotOffset values, float frame, float time) {
     const auto stored = StoringDomain(domain);
     return {
@@ -52,18 +50,17 @@ OpCall CallOf(const MeshStore &meshes, uint32_t id, Domain domain, const Compile
     };
 }
 template<typename T> SlotOffset UploadTable(mtl::ComputeChain &chain, std::span<const T> table) { return table.empty() ? SlotOffset{} : chain.Upload(std::as_bytes(table), alignof(T)); }
-// Registers the pass's kernel as a driver, which is the mesh pipelines' own pipeline while no program is registered.
+// Use the mesh pipeline until a program is registered.
 mtl::ComputeDriver &AddDriver(mtl::ProgramRegistry &programs, const MeshPipelines &pipelines, MeshPass pass) {
     return mtl::AddDriver(programs, [&pipelines, pass](const NS::Array *functions) {
         return functions ? mtl::ComputePipeline{pipelines.Libraries, PassFunction(pass), functions} : pipelines[pass];
     });
 }
-// The driver of the pass, registered on first use.
 mtl::ComputeDriver &Registered(Drivers &drivers, mtl::ComputeDriver *&driver, MeshPass pass) {
     if (!driver) driver = &AddDriver(drivers.Registry, drivers.Pipelines, pass);
     return *driver;
 }
-// Records the driver over `threads` threads of the job, whose call reads the attribute and image tables, with the jobs the other pending lanes gather for the driver at the same step.
+// Batch matching driver steps across pending lanes.
 void GatherDriver(mtl::ComputeChain &chain, const mtl::ComputeDriver &driver, auto job, std::span<const OpAttributeRef> attributes, std::span<const OpImageTexture> images, uint32_t threads) {
     job.Call.Program.Attributes = UploadTable(chain, attributes);
     job.Call.Program.Images = UploadTable(chain, images);
@@ -100,7 +97,7 @@ store::Hash128 ShapeOf(const Graph &graph, Domain domain) {
                         put(word.Type);
                         put(word.Offset);
                     },
-                    [&](auto other) { put(other); }, // A link or an image
+                    [&](auto other) { put(other); },
                 },
                 source
             );
@@ -145,7 +142,7 @@ AttributeDomain AttributeDomainOf(Domain domain) {
         case Domain::Uv:
         case Domain::Surface: break;
     }
-    std::unreachable(); // One point, a texel grid and surface points store no attribute
+    std::unreachable(); // No attribute storage on point, image or surface domains
 }
 Domain DomainOf(AttributeDomain domain) {
     switch (domain) {
@@ -223,7 +220,7 @@ void RecordTexels(mtl::ComputeChain &chain, Drivers &drivers, const MeshStore &m
         .Width = grid.Width,
         .Height = grid.Height,
     };
-    // Each texel holds the triangle whose point it evaluates at: a covering triangle, or else the nearest one the margin's jumps reach.
+    // Use the covering triangle or the nearest one within reach of the margin passes.
     FillScratch(chain, pipelines, std::array{ScratchFillRun{job.Texels.Offset, texels, 0u}});
     mtl::GatherPass(chain, pipelines[MeshPass::BakeTriangleCounts], job, slots + 1u, BakeTile);
     ScanScratch(chain, pipelines, std::array{Range{job.Counts.Offset, slots + 1u}});
@@ -270,7 +267,7 @@ void RecordGrid(mtl::ComputeChain &chain, Drivers &drivers, const Compiled &comp
 
 void RecordBlur(mtl::ComputeChain &chain, const MeshPipelines &pipelines, UvGrid grid, SlotOffset texels, uint32_t stride, float size, bool gaussian, SlotOffset output) {
     const auto rows_height = grid.Height + 2u * grid.Apron;
-    // The rows pass blurs each grid row into the square's columns, and the columns pass blurs those into the square's rows.
+    // Retain the vertical margin through the row pass for the subsequent column pass.
     const SlotOffset rows{chain.Scratch.Buffer.Slot, TakeScratch(chain, uint64_t(grid.Width) * rows_height * stride).Offset};
     const ImageFilterPushConstants along_rows{
         .Input = texels,

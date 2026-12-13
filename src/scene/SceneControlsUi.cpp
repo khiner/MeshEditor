@@ -53,7 +53,6 @@ namespace {
 
 using namespace he;
 
-// A clip distance slider over `[min, max]` on the field's scale.
 template<auto Member> bool ClipSlider(const char *label, float &v, float min, float max) {
     return SliderFloat(label, &v, min, max, ui::NumberFormat<float>(field::SpecOf<Member>).data(), ImGuiSliderFlags_Logarithmic);
 }
@@ -72,7 +71,7 @@ void RenderPerspectiveFields(auto &&fields, const Perspective &perspective) {
 void RenderOrthographicFields(auto &&fields, const Orthographic &orthographic) {
     fields.template Draw<&Orthographic::Mag, &vec2::x>("X Mag");
     fields.template Draw<&Orthographic::Mag, &vec2::y>("Y Mag");
-    // A lens without a far clip takes its depth range from the view.
+    // Use the view depth range for lenses without far clipping.
     if (!orthographic.HasFarClip()) return;
     const float near_max = std::clamp(orthographic.FarClip - MinNearFarDelta, MinNearClip, MaxNearClip);
     const float far_min = orthographic.NearClip + MinNearFarDelta;
@@ -155,8 +154,7 @@ void MetaTable(const char *id, std::initializer_list<const char *> cols, size_t 
     }
     EndTable();
 }
-// The variant sets of the prims the object loaded from, each switched by reading its prims again, and its material variant sets.
-// The sets of a native prototype's prims belong to every instance of it.
+// Reload prims to switch source variants and share prototype variant sets across instances.
 void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool edits_materials) {
     const auto *kept = r.all_of<Path>(owner) ? r.try_get<const usd::KeptPrims>(owner) : nullptr;
     const auto switchable = [](const auto &entry) { return !entry.second.VariantSets.empty() && !entry.first.starts_with("/__Prototype"); };
@@ -167,7 +165,6 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
     if (held > 0) {
         for (const auto &[prim, kept_prim] : kept->Prims | std::views::filter(switchable)) {
             for (const auto &[set, kept_set] : kept_prim.VariantSets) {
-                // An object holding the sets of several prims names each set's prim.
                 const auto label = held > 1 ? std::format("{} ({})", set, prim.substr(prim.rfind('/') + 1u)) : set;
                 std::vector<std::string> choices{""};
                 choices.append_range(kept_set.Variants);
@@ -274,7 +271,7 @@ std::string SceneLabel(const state::Registry &r, state::Entity scene) {
 }
 
 void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
-    // An object in the viewport's scene is edited as the active entity, or with Alt held as the selection, and shows the active bone.
+    // Edit the active object or the whole selection with Alt in the viewport scene.
     const bool explicit_target = FindActiveEntity(r) != active_entity;
     const auto active_bone_entity = explicit_target ? state::Null : FindActiveBone(r);
     const auto fields_for = [&](state::Entity e) {
@@ -479,7 +476,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
         if (CollapsingHeader("Material")) {
             const auto &active_mesh = GetMesh(r, active_mesh_entity);
             const std::span<const uint32_t> primitive_materials = meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(active_mesh.GetStoreId()).PrimitiveMaterials);
-            // Each material's entity by record index, where record 0 is the default that a slot without a material draws.
+            // Material slot zero uses the default record.
             const auto materials = MaterialsByIndex(r);
             const auto at = [&](uint32_t index) { return index < materials.size() ? materials[index] : state::Null; };
             const auto name = [&](state::Entity e) { return e == state::Null ? std::string{"None"} : r.get<const Material>(e).Name; };
@@ -719,7 +716,7 @@ void RenderControls(state::Registry &r) {
                     if (changed) f.Set<&ViewportDisplay::MotionBlur>(std::optional{mb});
                 }
             }
-            // A direct write outside Apply, since the flag is engine state that never replays.
+            // Update engine-only flags outside Apply because replay excludes them.
             if (Button("Recompile shaders")) r.Resources.get<FrameState>().RecompileShaders = true;
 
             if (!SelectedIn(r).empty()) {
@@ -881,8 +878,7 @@ static void RenderObjectTree(state::Registry &r) {
             }
             if (request.Type != ImGuiSelectionRequestType_SetRange) continue;
 
-            // The request reflects this frame's input.
-            // ImGui's NavIdItem catches up next frame.
+            // Use the request this frame because ImGui updates NavIdItem next frame.
             if (request.Selected) out.NavToActive = FromSelectionUserData(request.RangeDirection >= 0 ? request.RangeLastItem : request.RangeFirstItem);
 
             const auto first = FromSelectionUserData(request.RangeFirstItem), last = FromSelectionUserData(request.RangeLastItem);

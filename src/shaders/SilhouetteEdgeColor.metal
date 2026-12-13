@@ -45,7 +45,7 @@ fragment OverlayTargetsDepth SilhouetteEdgeColorFragment(
     const int2 texel = int2(in.Position.xy);
     const SilhouetteEdgeHit edge = SilhouetteEdge(bindless.Sampler[pc.SilhouetteSamplerIndex].Texture, texel, int(theme.SilhouetteEdgeWidth));
     const uint object_id = uint(edge.ObjectId);
-    // The output depth is the nearer of the scene and the outline, which hide later overlays behind them.
+    // Use the nearer scene or outline depth to occlude subsequent overlays.
     const float scene_depth = pc.SceneDepthSamplerIndex == InvalidSlot ? 0.0f : scene.FetchTex(pc.SceneDepthSamplerIndex, texel, 0).r;
     const float depth = max(scene_depth, edge.Depth);
     if (object_id == 0u) return {float4(0.0f), depth};
@@ -54,7 +54,6 @@ fragment OverlayTargetsDepth SilhouetteEdgeColorFragment(
     const bool is_active = pc.ActiveObjectId == 0xFFFFFFFFu || (pc.ActiveObjectId != 0u && object_id == pc.ActiveObjectId);
     constant ViewportThemeColors &colors = scene.Theme.Colors;
     const float3 color = pc.Manipulating != 0u ? float3(colors.Transform) : is_active ? float3(colors.ObjectActive) : float3(colors.ObjectSelected);
-    // The outlined surface is occluded where the scene depth at its own pixel is nearer.
     const float surface_depth = pc.SceneDepthSamplerIndex == InvalidSlot ? 0.0f : scene.FetchTex(pc.SceneDepthSamplerIndex, edge.Texel, 0).r;
     const float alpha = DepthBehind(edge.Depth, surface_depth) ? OccludedOutlineAlpha : 1.0f;
     return {float4(color * alpha, alpha), depth};

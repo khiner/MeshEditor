@@ -2,7 +2,7 @@
 #include "Bindless.metal"
 #include "gpu/MaterialPattern.h"
 
-// The word of the pattern records that holds the material's computed alpha read as data, and zero for none.
+// Return zero for materials without direct computed alpha.
 inline uint TiledAlphaWord(const thread Scene &scene, uint material) {
     return scene.View.PatternSlot != InvalidSlot ? BindlessBuffer(MaterialPattern, scene.B, scene.View.PatternSlot)[material].Alpha : 0u;
 }
@@ -24,7 +24,7 @@ inline TiledAlphaRead TiledAlphaOf(const thread Scene &scene, uint material, uin
 // The texture coordinate set the read takes its coordinates from.
 inline uint TiledAlphaSet(const thread TiledAlphaRead &tiled) { return min(tiled.Values[tiled.Read.Set], 3u); }
 // The alpha at texture coordinates of the read's set as stored, with V up as the pattern reads them.
-// `sample` reads a tile's image at coordinates as stored within the tile, which change with the stored coordinates at the same rate.
+// Sample in stored tile coordinates with unchanged derivatives.
 template<typename Sample>
 inline float TiledAlpha(const thread TiledAlphaRead &tiled, float2 stored, Sample sample) {
     const PatternAlpha read = tiled.Read;

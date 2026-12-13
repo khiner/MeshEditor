@@ -3,7 +3,7 @@
 #include "action/Updatable.h"
 
 namespace action {
-// Ms... walks from the component down to the leaf field being written.
+// Ms... indexes nested members from component to edited field.
 template<auto... Ms>
 Update<UpdateValue<detail::last_field<Ms...>>> UpdateOf(Target target, detail::last_field<Ms...> v) {
     using C = detail::first_class<Ms...>;

@@ -2,8 +2,7 @@
 
 #include "render/MaterialTextureSchema.h"
 
-// Preserve declared material inputs even when a viewport disables an extension, and the inputs each debug channel in `debug_channels` shows.
-// `debug_channels` holds one bit per DebugChannel.
+// Preserve declared inputs even for disabled extensions and include inputs required by debug_channels, one bit per DebugChannel.
 inline uint32_t MaterialLodAttributes(const PBRMaterial &material, uint32_t debug_channels, bool authored_tangents) {
     const auto shows = [debug_channels](DebugChannel channel) { return ((debug_channels >> uint32_t(channel)) & 1u) != 0u; };
     uint32_t attributes = MeshAttributeBit_Normal | MeshAttributeBit_Color0;

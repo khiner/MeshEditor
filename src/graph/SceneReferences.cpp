@@ -18,7 +18,6 @@
 
 namespace graph {
 namespace {
-// The geometry the object draws, or null.
 state::Entity DrawnGeometry(const state::Registry &r, state::Entity object) {
     const auto *geometry = r.try_get<const ObjectGeometry>(object);
     return geometry && r.all_of<GeometryGraph>(geometry->Entity) ? geometry->Entity : state::Null;
@@ -27,13 +26,11 @@ state::Entity FirstDrawer(const GeometryDrawers &drawers, state::Entity geometry
     const auto at = std::ranges::lower_bound(drawers, geometry, {}, &GeometryDrawers::value_type::first);
     return at != drawers.end() && at->first == geometry ? at->second : state::Null;
 }
-// The material of each of the geometry's primitives, or none for a null geometry or one without a mesh.
 std::span<const uint32_t> MaterialSlots(const state::Registry &r, state::Entity geometry) {
     if (geometry == state::Null || !HasMesh(r, geometry)) return {};
     const auto &meshes = r.Resources.get<const MeshStore>();
     return meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(GetMesh(r, geometry).GetStoreId()).PrimitiveMaterials);
 }
-// The list a list reference indexes, or null for any other reference.
 const std::vector<state::Entity> *ReferenceList(const state::Registry &r, SceneReference reference) {
     const auto e = reference.Owner;
     if (reference.Kind == ReferenceKind::TriggerMember) return &r.get<const TriggerNodes>(e).Nodes;
@@ -91,11 +88,10 @@ void ForEachReference(const state::Registry &r, state::Entity e, auto &&visit) {
         add_list(ReferenceKind::FilterSystem, filter->Systems.size());
         if (filter->Mode != CollideMode::All) add_list(ReferenceKind::FilterCollideSystem, filter->CollideSystems.size());
     }
-    // An object shows the material slots of the geometry it draws, after its own references.
+    // Append geometry material slots after object references.
     for (uint32_t i = 0; i < MaterialSlots(r, geometry).size(); ++i) add(ReferenceKind::Material, i);
 }
 
-// The component required on the target of an entity reference.
 decltype(auto) ReferenceTarget(ReferenceKind kind, auto &&visit) {
     using enum ReferenceKind;
     switch (kind) {
@@ -123,10 +119,10 @@ decltype(auto) ReferenceTarget(ReferenceKind kind, auto &&visit) {
 bool Accepts(const state::Registry &r, SceneReference reference, state::Entity e) {
     using enum ReferenceKind;
     if (e == state::Null) return true;
-    // The document holds no reference to a placed entity.
+    // Document references exclude placed entities.
     if (!r.valid(e) || state::IsDerived(e) || !ReferenceTarget(reference.Kind, [&]<typename T> { return r.all_of<T>(e); })) return false;
     if (reference.Kind == InstanceSubgraph) {
-        // The subgraph holds neither the object of the Instance nor an object below it.
+        // Exclude the instance object and its descendants from the subgraph.
         if (!IsSceneSubgraph(r, e) || UseRecurses(r, e, SubgraphHolding(r, reference.Owner))) return false;
         return std::ranges::none_of(ObjectClosure(r, reference.Owner), [&](state::Entity below) { return SubgraphPlaces(r, e, below); });
     }
@@ -143,8 +139,7 @@ bool HasReference(const state::Registry &r, SceneReference reference) {
     ForEachReference(r, reference.Owner, [&](auto candidate) { found |= candidate == reference; });
     return found;
 }
-// The value of a reference its owner has, as the owner's components and buffers hold it.
-// A geometry or collider geometry reference holds the geometry.
+// Return the stored geometry entity for both geometry and collider references.
 state::Entity StoredValue(const state::Registry &r, SceneReference reference) {
     const auto e = reference.Owner;
     const auto index = reference.Index;
@@ -175,7 +170,7 @@ state::Entity StoredValue(const state::Registry &r, SceneReference reference) {
     }
     std::unreachable();
 }
-// The item a stored value shows as: the object that stands for a geometry, or the value itself.
+// Represent geometry by its drawing object.
 state::Entity Resolved(const state::Registry &r, SceneReference reference, state::Entity stored, const GeometryDrawers &drawers) {
     const auto e = reference.Owner, geometry = stored;
     if (reference.Kind == ReferenceKind::Geometry) {
@@ -189,15 +184,14 @@ state::Entity Resolved(const state::Registry &r, SceneReference reference, state
     }
     return stored;
 }
-// Appends the owner's references with their stored values, except an object's material slots, which its geometry's node holds.
+// Exclude material slots because they belong to the geometry node.
 void StoredReferences(const state::Registry &r, state::Entity owner, std::vector<ItemReference> &stored) {
     ForEachReference(r, owner, [&](auto reference) {
         if (reference.Kind != ReferenceKind::Material) stored.push_back({reference.Kind, reference.Index, StoredValue(r, reference)});
     });
 }
-// An entity with one of these components has a node: the kinds of item a page shows, and a geometry for its material slots.
+// Include geometry nodes to track material slots.
 using ItemKinds = TypeList<ObjectKind, BoneIndex, Scene, ::PhysicsMaterial, CollisionSystem, ::CollisionFilter, JointDescription, SubgraphItems, GeometryGraph>;
-// A placed entity is no item.
 bool HasNode(const state::Registry &r, state::Entity e) {
     return !state::IsDerived(e) && []<typename... Ks>(const state::Registry &r, state::Entity e, TypeList<Ks...>) { return r.any_of<Ks...>(e); }(r, e, ItemKinds{});
 }
@@ -245,7 +239,7 @@ std::string ItemName(const state::Registry &r, state::Entity entity) {
     if (entity == state::Document) return "Document";
     if (const auto *material = r.try_get<const ::Material>(entity)) return material->Name.empty() ? "Material" : material->Name;
     if (const auto *image = r.try_get<const Image>(entity)) return image->Name.empty() ? "Image" : image->Name;
-    // A geometry is named only as a collider's value, when no object draws it.
+    // Use a geometry name only for collider references without drawing objects.
     if (r.all_of<GeometryGraph>(entity)) return "Separate mesh";
     if (const auto *m = r.try_get<const ::PhysicsMaterial>(entity)) return m->Name;
     if (const auto *f = r.try_get<const ::CollisionFilter>(entity)) return f->Name;
@@ -268,7 +262,7 @@ ItemNode DeriveNode(const state::Registry &r, state::Entity e) {
 void ShownReferences(const state::Registry &r, state::Entity item, const GeometryDrawers &drawers, std::vector<ItemReference> &shown) {
     shown.clear();
     if (!r.valid(item)) return;
-    // A material's texture slots are read from its record, which no stored node holds.
+    // Read texture slots directly from the material record.
     if (r.all_of<::Material>(item)) {
         StoredReferences(r, item, shown);
     } else if (const auto *node = r.try_get<const ItemNode>(item)) {
@@ -330,7 +324,6 @@ std::vector<SceneReference> ReferencesTo(const state::Registry &r, state::Entity
         }
     };
     for (const auto e : r.view<const ::Material>()) visit(e);
-    // A geometry's node holds the material slots that each object drawing it shows.
     for (const auto e : r.view<const ItemNode>()) {
         if (!r.all_of<GeometryGraph>(e)) visit(e);
     }
@@ -343,7 +336,7 @@ namespace action::nodes {
 using namespace graph;
 
 namespace {
-// Removes the list's entry at the index, and appends the source unless it is null or already listed.
+// Remove the indexed entry and append only a distinct non-null source.
 void AssignEntry(std::vector<state::Entity> &list, uint32_t index, state::Entity source) {
     if (index < list.size()) list.erase(list.begin() + index);
     if (source != state::Null && !std::ranges::contains(list, source)) list.push_back(source);
@@ -353,12 +346,11 @@ void Apply(state::Registry &r, const AssignReference &a) {
     if (!ReferenceAccepts(r, a.Reference, a.Source)) return Fail(r, "The source does not match this scene input");
     const auto e = a.Reference.Owner, source = a.Source;
     const auto index = a.Reference.Index;
-    // A geometry the object stops using is removed once no object or collider uses it.
+    // Delete unused geometry only after checking both objects and colliders.
     const auto release = [&](state::Entity geometry) { r.Resources.emplace<PendingObjectRemovals>().Buffers.emplace(geometry); };
     using enum ReferenceKind;
     switch (a.Reference.Kind) {
         case InstanceSubgraph:
-            // Another subgraph replaces the Instance's, with no port values.
             if (source == state::Null) MakeInstanceUnique(r, e);
             else if (r.get<const Instance>(e).SubgraphEntity != source) r.replace<Instance>(e, source);
             return;
@@ -367,7 +359,7 @@ void Apply(state::Registry &r, const AssignReference &a) {
             else object::Apply(r, object::SetParent{e, source});
             break;
         case Geometry: {
-            // Clearing gives the object its own copy of a geometry another object also draws.
+            // Duplicate shared geometry when clearing the reference.
             const auto drawn = r.get<const ObjectGeometry>(e).Entity;
             if (source == state::Null) {
                 bool shared = false;
@@ -392,7 +384,7 @@ void Apply(state::Registry &r, const AssignReference &a) {
         case JointBody: action::Apply(r, Core{UpdateOf<&PhysicsJoint::ConnectedNode>(e, source)}); break;
         case JointDescription: action::Apply(r, Core{UpdateOf<&PhysicsJoint::JointDescriptionEntity>(e, source)}); break;
         case TriggerFilter: action::Apply(r, Core{UpdateOf<&TriggerNodes::CollisionFilterEntity>(e, source)}); break;
-        // A list reference replaces its entry, or removes it for no source, and the reference past the last entry adds one.
+        // Null removes an entry and the index past the last entry appends.
         case TriggerMember:
             r.patch<TriggerNodes>(e, [&](auto &trigger) { AssignEntry(trigger.Nodes, index, source); });
             break;
@@ -455,14 +447,13 @@ void DropUnreachablePorts(state::Registry &r, state::Entity root) {
 
 void SettleItemGraphs(state::Registry &r, bool restoring) {
     auto &changes = r.Resources.get<GraphChanges>();
-    // Items, graph nodes and ports are document entities, so the marks of placed entities change nothing here.
+    // Ignore changes to placed entities because items, graph nodes and ports are document entities.
     bool changed = state::AnyDocumentChanged(changes.Pages);
     std::vector<state::Entity> dead;
     for (const auto e : changes.Nodes.Documents()) {
         if (!r.valid(e)) {
             dead.push_back(e);
         } else if (!HasNode(r, e)) {
-            // A geometry page titles a subgraph node by its subgraph's name, and titles and labels a node by its operation.
             changed |= r.remove<ItemNode>(e) > 0u || r.all_of<GraphNode>(e) || r.all_of<Subgraph, GraphNodes>(e);
         } else if (auto node = DeriveNode(r, e); !r.all_of<ItemNode>(e) || r.get<const ItemNode>(e) != node) {
             r.emplace_or_replace<ItemNode>(e, std::move(node));
@@ -476,8 +467,8 @@ void SettleItemGraphs(state::Registry &r, bool restoring) {
     if (!changes.Cells.empty()) ++changes.CellsRevision;
     const bool field_removed = state::AnyDocumentChanged(changes.Fields);
     for (auto *set : {&changes.Nodes, &changes.Pages, &changes.Cells, &changes.Fields}) set->clear();
-    // A restore brings back cells, items and ports that already match its entities.
-    // A pass that destroyed no entity and no component a port can address leaves them as they are.
+    // Restored cells, items and ports already match restored entities.
+    // Only deleted entities and addressable components require cleanup.
     if (restoring || (dead.empty() && !field_removed)) return;
     SortUnique(dead);
     const auto is_dead = [&](state::Entity item) { return std::ranges::binary_search(dead, item); };
@@ -489,7 +480,6 @@ void SettleItemGraphs(state::Registry &r, bool restoring) {
     }
     for (const auto subgraph : SortedEntities(r.view<const SubgraphItems>())) {
         if (std::ranges::any_of(r.get<const SubgraphItems>(subgraph).Items, is_dead)) r.patch<SubgraphItems>(subgraph, [&](auto &edited) { std::erase_if(edited.Items, is_dead); });
-        // A value port lasts while its field exists.
         const auto exists = [&](const SubgraphPort &port) {
             const auto &field = std::get<PromotedField>(port.Binding);
             return bool(action::ReadUpdate(r, field.Entity, field.Component, field.Offset));

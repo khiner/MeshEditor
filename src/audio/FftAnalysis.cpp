@@ -14,13 +14,12 @@ std::optional<float> EstimateFundamentalFrequency(const FFTData &fft, uint32_t s
     nth_element(upper, upper.begin() + upper.size() / 2);
     const float threshold = upper[upper.size() / 2] + 15.f;
 
-    constexpr size_t W{15}; // Prominence window
+    constexpr size_t W{15};
     const size_t min_bin = 50 * fft.NumReal / sample_rate;
     for (size_t i = std::max(min_bin, W); i < n_bins - W; ++i) {
         if (mag_db[i] <= mag_db[i - 1] || mag_db[i] <= mag_db[i + 1] || mag_db[i] < threshold) continue;
 
         constexpr float ProminenceThresholdDb{10.f};
-        // Prominence check: peak must be above the local mean by ProminenceThresholdDb
         float local_sum = 0;
         for (size_t j = i - W; j <= i + W; ++j) local_sum += mag_db[j];
         const float local_mean = local_sum / (2 * W + 1);
@@ -29,7 +28,6 @@ std::optional<float> EstimateFundamentalFrequency(const FFTData &fft, uint32_t s
     return std::nullopt;
 }
 
-// Capture a short audio segment shortly after the impact for FFT.
 FFTData ComputeFft(std::span<const float> frames, uint32_t sample_rate) {
     constexpr uint32_t FftStartFrame = 30;
     const uint32_t FftEndFrame = sample_rate / 16;

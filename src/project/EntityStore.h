@@ -35,7 +35,6 @@ struct EntityStore {
             if (first < end) fn(uint32_t(first), uint32_t(std::min<uint64_t>(end, (page + 1) * per_page)));
         }
     }
-    // Visit the entity index of every document slot whose generation page changed during the current restoration.
     void ForEachIdentityChange(auto &&fn) const {
         ForEachIdentityChangeRun([&](uint32_t first, uint32_t last) {
             for (auto slot = first; slot < last; ++slot) fn(state::DocumentIndex(slot));

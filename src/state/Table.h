@@ -12,7 +12,7 @@ struct PageMask {
     uint32_t Page{}, Mask{};
 };
 
-// A set of entity indices: one bit per index in each page of the index space, and one bit per page that has one.
+// Use one bit per index and a second mask for nonempty pages.
 struct IndexSet {
     std::vector<uint32_t> Masks;
     std::vector<uint64_t> Occupied;
@@ -22,7 +22,6 @@ struct IndexSet {
     uint32_t mask(uint32_t page) const { return page < Masks.size() ? Masks[page] : 0u; }
     uint64_t occupied(uint32_t word) const { return word < Occupied.size() ? Occupied[word] : 0u; }
     bool contains_index(uint32_t index) const { return mask(index / IndexPage) >> (index % IndexPage) & 1u; }
-    // Marks the indices of the mask in the page.
     void Mark(uint32_t page, uint32_t mask) {
         if (!mask) return;
         if (page >= Masks.size()) {
@@ -34,7 +33,6 @@ struct IndexSet {
         bits |= mask;
         Occupied[page / 64] |= uint64_t{1} << page % 64;
     }
-    // Unmarks the indices of the mask in the page.
     void Unmark(uint32_t page, uint32_t mask) {
         if (page >= Masks.size()) return;
         auto &bits = Masks[page];
@@ -42,7 +40,7 @@ struct IndexSet {
         bits &= ~mask;
         if (!bits) Occupied[page / 64] &= ~(uint64_t{1} << page % 64);
     }
-    // Calls `fn(page, mask)` for each page with a marked index among the pages `pages` holds in each word of page bits.
+    // Call fn(page, mask) for each marked page in the supplied occupancy words.
     void ForEachPage(uint64_t pages, auto &&fn) const {
         for (uint32_t word = 0; word < Occupied.size(); ++word) {
             for (auto bits = Occupied[word] & pages; bits; bits &= bits - 1u) {
@@ -58,9 +56,7 @@ struct IndexSet {
     }
 };
 
-// Paged sparse set of raw values.
-// Each page contains its slot owners and then the values.
-// Small pages keep unrelated sparse components inexpensive and addresses stable.
+// Store slot owners before values on small pages to maintain stable addresses with low sparse storage cost.
 struct Table {
     static constexpr uint32_t PageCount = IndexPage;
     struct Page {
@@ -69,20 +65,18 @@ struct Table {
     };
     uint32_t Size{}, Align{alignof(Page)}, ValueOffset{sizeof(Page)}, Count{};
     void (*Destroy)(void *){};
-    // Constructs a copy of a value in uninitialized storage, for a shown type.
+    // Copy a value of a shown type into uninitialized storage.
     void (*CopyConstruct)(void *, const void *){};
-    std::string_view Name; // The bound value type's name.
+    std::string_view Name;
     std::vector<uint64_t> Occupied; // One bit per allocated page.
     std::vector<Page *> Pages;
-    bool Shows{}; // The bound type's Shown trait.
-    IndexSet Showing; // A shown type's entities that show their base's value.
+    bool Shows{};
+    IndexSet Showing; // Entities inheriting this type from their base
     Table() = default;
     Table(const Table &) = delete;
     Table &operator=(const Table &) = delete;
     ~Table() { clear(); }
-    // Describes the value type.
-    // An unbound table contains no value bytes.
-    // A table binds to one type, so two types declaring the same slot fail here.
+    // Allocate value storage only after binding the table to one type and reject conflicting slot declarations.
     template<typename C> void Bind() {
         Name = TypeName<C>();
         Size = sizeof(C);
@@ -115,7 +109,7 @@ struct Table {
     bool empty() const { return Count == 0; }
     // Links the slot and returns its uninitialized value storage.
     void *insert(Entity);
-    // Links the slots of the mask in the page to the entities `entity` gives for each index, and returns the page's value storage.
+    // Associate masked slots with entity(index) and return the page's value storage.
     std::byte *insert(uint32_t page, uint32_t mask, auto &&entity) {
         auto &at = Allocate(page);
         for (auto bits = mask; bits; bits &= bits - 1u) {
@@ -126,7 +120,6 @@ struct Table {
         Count += uint32_t(std::popcount(mask));
         return reinterpret_cast<std::byte *>(&at) + ValueOffset;
     }
-    // Destroys the value and unlinks the slot.
     void erase(Entity);
     void erase(uint32_t page, uint32_t mask);
     void clear();

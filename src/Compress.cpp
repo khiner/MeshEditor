@@ -10,7 +10,7 @@ namespace fs = std::filesystem;
 
 namespace {
 constexpr int CompressionLevel{5};
-constexpr size_t ChunkSize{1 << 20}; // 1 MiB streaming buffer.
+constexpr size_t ChunkSize{1 << 20};
 constexpr uint32_t MetadataMagic = 0x184D2A50; // Zstd skippable frame.
 
 // Encode each archive entry as [uint32 path length][path][uint64 data length][data] in one zstd stream.
@@ -36,7 +36,7 @@ bool CompressToStream(const fs::path &src, std::span<const std::string_view> ent
     ZSTD_CCtx_setParameter(cctx.get(), ZSTD_c_compressionLevel, CompressionLevel);
 
     std::vector<char> out_buf(ZSTD_CStreamOutSize()), chunk(ChunkSize);
-    // A path passes when it is an entry, lies under one, or leads to one.
+    // Include selected paths, their ancestors and their descendants.
     const auto listed = [&](const fs::path &path) {
         return std::ranges::any_of(entries, [&](std::string_view entry) {
             const fs::path listed_path{entry};
@@ -116,7 +116,6 @@ bool Decompress(const fs::path &src, const fs::path &dst) {
     uint64_t data_left = 0;
     std::vector<char> header;
 
-    // Parse entry headers across buffer boundaries and stream entry data to the current file.
     const auto consume = [&](const char *buf, size_t n) {
         for (size_t off = 0; off < n;) {
             if (data_left > 0) {
@@ -146,8 +145,7 @@ bool Decompress(const fs::path &src, const fs::path &dst) {
             const auto path = dst / entry;
             if (const auto parent = path.parent_path(); !parent.empty()) fs::create_directories(parent, ec);
             if (ec) return false;
-            // Each entry gets a new stream.
-            // Reopening a stream that was closed without writes leaves it unbuffered, and it then makes one write call per byte.
+            // Use a fresh stream per file because reopening a stream closed before its first write can cause one system call per byte.
             output = std::ofstream{path, std::ios::binary | std::ios::trunc};
             if (!output) return false;
 

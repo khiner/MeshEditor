@@ -25,7 +25,7 @@ void RecordCount(mtl::ComputeChain &chain, const MeshPipelines &pipelines, Neigh
     pc.Counts = chain.Scratch.Allocate(pc.ElementCount).Offset;
     chain.Threads(pipelines[count], pc, pc.ElementCount);
 }
-// Scans the submitted counts into each element's first item, which the fill pass reads in place of its count, and records the fill.
+// Replace counts with starting offsets for the fill pass.
 template<typename T> std::vector<uint32_t> RecordFill(mtl::ComputeChain &chain, const MeshPipelines &pipelines, NeighborhoodPushConstants &pc, MeshPass fill) {
     constexpr uint32_t Words = sizeof(T) / sizeof(uint32_t);
     std::vector<uint32_t> first(pc.ElementCount + 1u, 0u);
@@ -50,7 +50,6 @@ template<typename T> std::vector<T> Direct(const MeshStore &meshes, const MeshPi
     return ReadScratch<T>(chain, pc.*run, elements.size());
 }
 
-// The elements of several records in record order, each beside its record's index, with each record's first element.
 struct Listing {
     std::vector<uint32_t> Elements, Records, Starts{0u};
 
@@ -62,9 +61,7 @@ struct Listing {
     uint32_t First(uint32_t record) const { return Starts[record]; }
     std::span<const uint32_t> Of(uint32_t record) const { return std::span{Elements}.subspan(Starts[record], Starts[record + 1u] - Starts[record]); }
 };
-// The scratch words a listing takes for one record's elements, with `words` of results per element.
 uint64_t ListingWords(uint64_t elements, uint32_t words) { return (2u + words) * elements + sizeof(NeighborhoodRecord) / sizeof(uint32_t); }
-// The constants of a pass over the listed elements of the records, each element resolving through its own record.
 NeighborhoodPushConstants Constants(const MeshStore &meshes, mtl::ComputeChain &chain, std::span<const uint32_t> ids, const Listing &listing) {
     const auto &a = meshes.Arenas();
     std::vector<NeighborhoodRecord> records;
@@ -75,7 +72,7 @@ NeighborhoodPushConstants Constants(const MeshStore &meshes, mtl::ComputeChain &
     pc.RecordTable = chain.Upload(std::as_bytes(std::span{records})).Offset;
     return pc;
 }
-// A lane's gather of one record's listed elements, the first of them in the listing the gather shares with the other pending lanes, and its elements' first items once the host scanned the counts.
+// Index each lane's elements in the shared list and their first items after the host scan.
 template<typename T> struct GatherState {
     uint32_t Record;
     std::vector<uint32_t> Elements;
@@ -84,7 +81,8 @@ template<typename T> struct GatherState {
     uint32_t Items{};
     std::function<void(Gathered<T>)> Then;
 };
-// Records the count pass over the record's elements with the other pending lanes' gathers through the same passes, scans the counts on the host once it completes, records the fill pass, and calls `then` with the record's items once that completes.
+// Batch matching counts across lanes and scan on the host before the fill.
+// Call `then` after the fill completes.
 template<typename T> void RecordGather(const MeshStore &meshes, const MeshPipelines &pipelines, mtl::ComputeChain &chain, uint32_t id, std::span<const uint32_t> elements, MeshPass count, MeshPass fill, std::function<void(Gathered<T>)> then) {
     if (elements.empty()) return then({.First = {0u}});
     auto state = std::make_shared<GatherState<T>>(GatherState<T>{.Record = id, .Elements = {elements.begin(), elements.end()}, .Then = std::move(then)});
@@ -118,11 +116,10 @@ template<typename T> void RecordGather(const MeshStore &meshes, const MeshPipeli
         });
     });
 }
-// The record's gather on a chain of its own.
 template<typename T> Gathered<T> Gather(const MeshStore &meshes, const MeshPipelines &pipelines, uint32_t id, std::span<const uint32_t> elements, MeshPass count, MeshPass fill) {
     return mtl::Drained<Gathered<T>>(meshes.BufferContext(), [&](mtl::ComputeChain &chain, auto then) { RecordGather<T>(meshes, pipelines, chain, id, elements, count, fill, std::move(then)); });
 }
-// Visits the records in chunks within the scratch budget, `words_of(i)` giving record i's demand, each chunk on a chain reserving its words.
+// Reserve `words_of(i)` per record and split at the scratch limit.
 void ForEachChunk(const MeshStore &meshes, uint32_t count, auto &&words_of, auto &&visit) {
     const auto split = ChunkByScratch(count, ScratchWordBudget, [&](uint32_t i) { return uint32_t(std::min<uint64_t>(words_of(i), UINT32_MAX)); });
     for (const auto chunk : split.Chunks) {
@@ -133,7 +130,7 @@ void ForEachChunk(const MeshStore &meshes, uint32_t count, auto &&words_of, auto
         visit(chain, chunk.Offset, chunk.Count);
     }
 }
-// Each record's results of a direct pass over its listed elements, one submit per chunk.
+// Submit each chunk once.
 template<typename T> std::vector<std::vector<T>> Direct(const MeshStore &meshes, const MeshPipelines &pipelines, std::span<const RecordElements> records, MeshPass pass, uint32_t NeighborhoodPushConstants::*run) {
     constexpr uint32_t Words = sizeof(T) / sizeof(uint32_t);
     std::vector<std::vector<T>> values(records.size());
@@ -225,12 +222,11 @@ std::vector<float> VertexExtents(const MeshStore &meshes, const MeshPipelines &p
 }
 
 namespace {
-// Records the pass of each query point's nearest live vertex of its record closer than its query's radius, and calls `then` with them after the submit that completes it.
 void RecordNearest(const MeshStore &meshes, const MeshPipelines &pipelines, mtl::ComputeChain &chain, std::span<const RecordPoints> queries, std::span<const float> radii, std::function<void(std::vector<std::vector<uint32_t>>)> then) {
     std::vector<std::vector<uint32_t>> nearest(queries.size());
     const auto &a = meshes.Arenas();
     const auto leaves = a.VertexAggregates.Buffer.GetSpan<SelectionAggregate>();
-    // Each point's candidate blocks, whose vertices the pass reads by arena address, so points of several records share one pass.
+    // Use arena addresses to batch candidate blocks across records.
     std::vector<uint32_t> first{0u}, blocks;
     std::vector<vec3> points;
     std::vector<float> squared;
@@ -270,7 +266,6 @@ void RecordNearest(const MeshStore &meshes, const MeshPipelines &pipelines, mtl:
         then(std::move(nearest));
     });
 }
-// A lane's query of its record's vertices nearest its points.
 struct NearestQuery {
     uint32_t Record;
     std::vector<vec3> Points;
@@ -343,7 +338,6 @@ std::vector<std::vector<vec3>> OrdinalPositions(const MeshStore &meshes, const M
 void VisitFaceLoops(const MeshStore &meshes, const MeshPipelines &pipelines, std::span<const uint32_t> ids, const std::function<void(uint32_t, FaceLoops &&)> &visit) {
     constexpr uint32_t CornerWords = sizeof(FaceCorner) / sizeof(uint32_t), PositionWords = sizeof(vec3) / sizeof(uint32_t);
     const auto &a = meshes.Arenas();
-    // Each face with its count, the face corner items, and each vertex with its position.
     const auto words = [&](uint32_t i) {
         const auto &record = meshes.Get(ids[i]);
         return ListingWords(a.FaceTriangles.Count(record.FaceData), 1u) + uint64_t(CornerWords) * a.FaceCorners.Count(record.FaceCorners) + ListingWords(a.Vertices.Count(record.Vertices), PositionWords);
@@ -386,7 +380,6 @@ FaceLoops ReadFaceLoops(const MeshStore &meshes, const MeshPipelines &pipelines,
 }
 
 namespace {
-// The faces of the fans' corners, sorted.
 std::vector<uint32_t> FanFaces(const Gathered<VertexCorner> &fans) {
     std::vector<uint32_t> faces;
     for (const auto &corner : fans.Items) {
@@ -395,7 +388,7 @@ std::vector<uint32_t> FanFaces(const Gathered<VertexCorner> &fans) {
     SortUnique(faces);
     return faces;
 }
-// The first halfedges of the edges at the set's vertices that no face corner holds, sorted.
+// Sort first halfedges of incident edges without face corners.
 std::vector<uint32_t> UncorneredHalfedges(std::span<const uint32_t> set, const Gathered<VertexEdge> &edges, const Gathered<FaceCorner> &corners) {
     auto cornered = corners.Items | std::views::transform(&FaceCorner::Halfedge) | std::ranges::to<std::vector>();
     SortUnique(cornered);
@@ -408,7 +401,6 @@ std::vector<uint32_t> UncorneredHalfedges(std::span<const uint32_t> set, const G
     SortUnique(firsts);
     return firsts;
 }
-// Records the facts of the listed corners in the record's lane of the chain and calls `then` with them after the submit that completes them.
 void RecordCorners(const MeshStore &meshes, const MeshPipelines &pipelines, mtl::ComputeChain &chain, uint32_t id, std::span<const uint32_t> corners, std::function<void(std::vector<CornerFacts>)> then) {
     if (corners.empty()) return then({});
     auto pc = Constants(meshes, chain, id, corners);

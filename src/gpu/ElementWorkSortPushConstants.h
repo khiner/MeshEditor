@@ -7,6 +7,6 @@ struct ElementWorkSortJob {
 };
 
 struct ElementWorkSortPushConstants {
-    SlotOffset Jobs DEFAULT(); // Word offset, and temporary arrays share this buffer.
+    SlotOffset Jobs DEFAULT(); // Word offset into the buffer shared with temporary arrays
     uint32_t Shift DEFAULT();
 };

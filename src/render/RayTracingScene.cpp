@@ -32,11 +32,11 @@ struct Structure {
 };
 } // namespace
 struct RayGeometryCache {
-    using Key = std::pair<uint32_t, uint32_t>; // The mesh and the root of its positions.
+    using Key = std::pair<uint32_t, uint32_t>;
     struct Geometry {
         std::unique_ptr<Structure> Acceleration;
         mtl::ResidentBuffer Indices;
-        std::pair<uint64_t, uint64_t> VertexBuffer{}; // Address and byte length used by the acceleration structure.
+        std::pair<uint64_t, uint64_t> VertexBuffer{};
         uint32_t VertexBase{}, VertexCount{};
         MTL::IndexType IndexType{MTL::IndexTypeUInt32};
         std::tuple<uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t> Revision{};
@@ -44,9 +44,9 @@ struct RayGeometryCache {
         uint64_t CanonicalRevision{}, PositionRevision{};
         // The triangle handles in index order, which hit shading reads through each instance's mapping.
         mtl::ResidentBuffer Triangles;
-        // Each build or refit advances the version, and each one that invalidates temporal history also advances the history version.
+        // Increment the version on build or refit and the history version only on temporal invalidation.
         uint64_t Version{}, HistoryVersion{};
-        uint32_t Users{}; // The scenes whose top-level structure holds it.
+        uint32_t Users{};
     };
     std::map<Key, Geometry> Entries;
     uint64_t Epoch{}, Generation{}, CanonicalRevision{}, PositionRevision{};
@@ -72,7 +72,6 @@ struct RayTracingScene::Storage {
     RayMediumState &CameraMedia() { return *reinterpret_cast<RayMediumState *>(Environment.Contents().data() + RayEnvironmentCount * sizeof(float)); }
     const mtl::Context &Context;
     std::shared_ptr<RayGeometryCache> Cache;
-    // The version and history version of each cached geometry the top-level structure holds.
     std::map<RayGeometryCache::Key, std::pair<uint64_t, uint64_t>> Versions;
     // The cache's generation and position revisions at the last build.
     uint64_t Generation, CanonicalRevision, PositionRevision;
@@ -213,8 +212,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     environment->dispatchThreads({1, 1, 1}, {1, 1, 1});
     const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
     const auto *pose = buffers.RenderPoseFor(view);
-    // Equal deformation inputs produce equal mesh-local positions. Instances retain their
-    // own transforms, hit identities and position history even when their BLAS is shared.
+    // Share BLAS for identical deformation inputs but preserve per-instance transforms, hit identities and position history.
     std::map<uint32_t, uint32_t> armature_counts;
     for (const auto [_, armature] : registry.view<const ArmaturePoseState>().each())
         for (const auto range : armature.GpuDeformRanges)
@@ -233,7 +231,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     std::vector<RayTracingInstance> mappings;
     decltype(out.Versions) used_geometry;
     // The options of each mesh's instances under each material override.
-    // The hardware accepts a triangle of an opaque instance without calling `RayHitAccepted`, and culls back faces where it would reject them.
+    // For opaque instances match RayHitAccepted with hardware back-face culling.
     std::map<std::pair<uint32_t, uint32_t>, MTL::AccelerationStructureInstanceOptions> instance_options;
     uint64_t ray_triangles{};
     mtl::ComputeEncoder encoder{};
@@ -323,7 +321,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
                 geometry->setIndexType(cached.IndexType);
                 geometry->setTriangleCount(record->TriangleCount);
                 geometry->setOpaque(true);
-                // A shadow ray multiplies in each blended triangle it crosses once, so the intersection function sees each triangle once per ray.
+                // Invoke the intersection function once per triangle per ray to avoid multiplying blended shadows twice.
                 geometry->setAllowDuplicateIntersectionFunctionInvocation(false);
                 const auto desc = NS::TransferPtr(MTL4::PrimitiveAccelerationStructureDescriptor::alloc()->init());
                 const NS::Object *objects[]{geometry.get()};
@@ -373,7 +371,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         const auto [options, first_options] = instance_options.try_emplace(std::pair{instance.Mesh, instance.MaterialOffset});
         if (first_options) {
             // Edit-mode hidden faces need `RayHitAccepted` to reject them.
-            // An opaque instance needs one sidedness, so that culling decides each back face the way `RayHitAccepted` would.
+            // Opaque instances require uniform sidedness for hardware culling.
             bool opaque = view.InteractionMode != InteractionMode::Edit, cull = true, double_sided = true;
             ForEachTriangleMaterial(meshes, buffers, *record, instance.MaterialOffset, [&](uint32_t index) {
                 const auto &material = materials[index];
@@ -417,8 +415,8 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         out.Top->Build(encoder, desc.get());
     };
     if (native.empty()) {
-        // A structure without instances, which a frame that shades with the features of its last one traces without a hit.
-        // Metal takes no null instance buffer, and reads nothing of this one.
+        // Use an empty structure for misses when retaining the previous frame's features.
+        // Supply a valid unused buffer because Metal rejects null instance buffers.
         if (!out.Top || out.Instances) {
             out.Instances = {};
             build_top(out.Environment.Address(), out.Environment.Length(), 0u, true);
@@ -443,7 +441,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     bool identity_changed = false;
     const auto old_motion_count = out.Motion ? out.Motion.Length() / sizeof(RayMotionTransform) : 0u;
     const auto *old_motion = out.Motion ? reinterpret_cast<const RayMotionTransform *>(out.Motion.Contents().data()) : nullptr;
-    // A block's entity takes the identity of its block's object, its node's base and its offset in the block, since a Derived entity's generation wraps.
+    // Identify placed entities by owner object, node base and offset because Derived generations wrap.
     const state::Block *block = nullptr;
     const auto identity = [&](state::Entity owner) {
         if (!state::IsDerived(owner)) return state::Integral(owner);
@@ -465,7 +463,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         }
         return result;
     };
-    // Shutter samples do not reproject between times; their motion records contain identities only.
+    // Store only identities for shutter samples without reprojection across times.
     if (!pose && !history_invalid && !mappings_changed && !identity_changed && out.Instances) {
         const auto *previous = reinterpret_cast<const MTL::IndirectAccelerationStructureInstanceDescriptor *>(out.Instances.Contents().data());
         for (size_t i = 0; i < native.size(); ++i) {

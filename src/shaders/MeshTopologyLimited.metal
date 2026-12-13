@@ -1,7 +1,7 @@
 #pragma once
 #include "MeshTopologyContext.metal"
 
-// Whether the job's delimit flags stop a dissolve at an edge: a sharp mark, or face users that differ in material or in any UV set.
+// Stop dissolution at enabled sharpness, material and UV boundaries.
 inline bool TopoLimitedDelimiter(TopoContext ctx,device const MeshTopologyJob &job,uint h,uint opposite) {
     if ((job.Flags&TopologyFlagDelimitSharp) && ctx.SrcEdgeSharpness(job)[ctx.SrcEdge(job,h)]) return true;
     // Primitive indices are the mesh's material slots, including distinct slots that currently reference the same material.
@@ -66,7 +66,7 @@ inline void TopoLimitedJump(TopoContext ctx,device const MeshTopologyJob &job,ui
     if (atomic_fetch_min_explicit(labels+v,root,memory_order_relaxed)>root) ctx.State(job)[1]=1u;
 }
 
-// The chain root's thread dissolves the chain's vertices whose turn stays within the angle limit.
+// Only the chain root processes vertices within the turn angle limit.
 inline void TopoLimitedSimplify(TopoContext ctx,device const MeshTopologyJob &job,uint root) {
     if (!(ctx.State(job)[0]&TopoLabelsConverged)) return;
     const auto work=TopoLimited(ctx,job);

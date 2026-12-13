@@ -2,7 +2,7 @@
 
 #include "gpu/Types.h"
 
-// The lowbias32 integer mixer, whose output bits each depend on every input bit.
+// Mix all input bits into each output bit with lowbias32.
 inline uint32_t HashMix(uint32_t value) {
     value = (value ^ (value >> 16u)) * 0x7feb352du;
     value = (value ^ (value >> 15u)) * 0x846ca68bu;

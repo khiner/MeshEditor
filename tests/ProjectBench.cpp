@@ -12,7 +12,7 @@
 using boost::ut::expect;
 
 namespace {
-// An exception reports before engine teardown, since teardown waits for every GPU command and a command that never completes blocks later output.
+// Report failures before teardown because a stalled GPU command can block it indefinitely.
 bool RunBench(const char *name, auto &&bench) {
     const TestDir dir{name};
     Paths::SetProject(dir);
@@ -31,7 +31,7 @@ bool RunBench(const char *name, auto &&bench) {
 }
 
 constexpr uint64_t MiB = 1u << 20;
-// Times hot navigations alternating between the last two nodes, then cold navigations from the last node to each earlier one after evicting from the root.
+// Alternate between the last two nodes while cached, then evict from the root and navigate from the last node to each earlier one.
 std::pair<std::vector<double>, std::vector<double>> Navigations(store::History &history, uint32_t root, std::span<const uint32_t> nodes, auto &&navigate) {
     std::vector<double> hot, cold;
     const auto last = nodes.size() - 1u;
@@ -46,7 +46,7 @@ std::pair<std::vector<double>, std::vector<double>> Navigations(store::History &
     }
     return {std::move(hot), std::move(cold)};
 }
-// The history bytes a node append and a parameter change copy on a graph of the node count.
+// Measure copied history bytes for a node append and parameter change at each graph size.
 bool BenchGraphHistory(uint32_t node_count) {
     return RunBench("mesheditor-project-graph-bench", [&](state::Registry &r, project::Project &p) {
         p.Settle();

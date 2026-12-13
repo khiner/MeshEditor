@@ -69,7 +69,7 @@ bool EditVisibility(state::Registry &r, std::span<const uint32_t> ids, Element e
     uint64_t changed = 0u;
     for (const auto &job : jobs) {
         const auto id = job.Id;
-        // Change words by handle map onto mask words by arena address through the record's blocks.
+        // Map change bits by handle to mask bits by arena address.
         std::array<std::vector<std::pair<uint32_t, uint32_t>>, 3> words;
         for (uint32_t d = 0u; d < 3u; ++d) {
             const auto blocks = meshes.GetBlockList(id, SelectionDomains[d]).Blocks;

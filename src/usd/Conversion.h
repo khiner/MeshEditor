@@ -9,9 +9,8 @@
 #include <cmath>
 #include <numbers>
 
-// The conversion of a stage's values into the meters and Y up of MeshEditor's scene.
 namespace usd {
-// A 4x4 matrix of doubles in column-major order, which is the row-major order of a USD row-vector matrix.
+// Column-major storage matches USD row-major storage for row vectors.
 using Matrix4 = std::array<double, 16>;
 inline constexpr Matrix4 Identity4{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 
@@ -22,7 +21,6 @@ inline Matrix4 Multiply(const Matrix4 &a, const Matrix4 &b) {
             for (int k = 0; k < 4; ++k) m[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
     return m;
 }
-// The inverse of an affine matrix.
 inline Matrix4 InverseAffine(const Matrix4 &m) {
     const double a = m[0], b = m[4], c = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], i = m[10];
     const double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
@@ -33,7 +31,6 @@ inline Matrix4 InverseAffine(const Matrix4 &m) {
     for (int r = 0; r < 3; ++r) inverse[12 + r] = -(inverse[r] * m[12] + inverse[4 + r] * m[13] + inverse[8 + r] * m[14]);
     return inverse;
 }
-// The matrix of a transform, composed in double precision so that Decompose returns the transform's floats.
 inline Matrix4 Compose(const ::Transform &t) {
     const double length = std::sqrt(double(t.R.w) * t.R.w + double(t.R.x) * t.R.x + double(t.R.y) * t.R.y + double(t.R.z) * t.R.z);
     const double w = t.R.w / length, x = t.R.x / length, y = t.R.y / length, z = t.R.z / length;
@@ -49,9 +46,8 @@ inline Matrix4 Compose(const ::Transform &t) {
     m[12] = t.P.x, m[13] = t.P.y, m[14] = t.P.z, m[15] = 1;
     return m;
 }
-// The translation, rotation and scale of an affine matrix without shear, in double precision until they round to float.
-// A reflection is the sign of the X scale.
-// A matrix that Compose wrote returns the floats it was composed from, whose rotation lies within a float step of each rounded component.
+// Decompose shear-free affine transforms in double precision with reflections on X.
+// Recover Compose inputs by checking quaternion components within one float step of rounding.
 inline ::Transform Decompose(const Matrix4 &m) {
     std::array<std::array<double, 3>, 3> c{{{m[0], m[1], m[2]}, {m[4], m[5], m[6]}, {m[8], m[9], m[10]}}};
     std::array<double, 3> s{};
@@ -61,7 +57,6 @@ inline ::Transform Decompose(const Matrix4 &m) {
     for (int k = 0; k < 3; ++k) {
         if (s[k] != 0) c[k] = {c[k][0] / s[k], c[k][1] / s[k], c[k][2] / s[k]};
     }
-    // The rotation's largest quaternion component divides the others, as in ToQuat.
     const std::array<double, 4> squares{c[0][0] + c[1][1] + c[2][2], c[0][0] - c[1][1] - c[2][2], c[1][1] - c[0][0] - c[2][2], c[2][2] - c[0][0] - c[1][1]};
     const auto largest = int(std::ranges::max_element(squares) - squares.begin());
     const double big = std::sqrt(squares[largest] + 1) / 2, f = 0.25 / big;
@@ -99,12 +94,12 @@ inline mat4 ToMat4(const Matrix4 &m) {
     return result;
 }
 
-// The stage's conversion C = s A, with A the rotation of its up axis onto Y.
+// C = s A for unit scale s and rotation A from stage up to Y.
 struct Conversion {
     double Scale{1};
     bool ZUp{false};
 
-    // A x, which takes Z up to Y up as (x, z, -y).
+    // Map Z-up to Y-up as (x, z, -y).
     template<typename T> std::array<T, 3> Rotate(std::array<T, 3> v) const { return ZUp ? std::array<T, 3>{v[0], v[2], -v[1]} : v; }
     vec3 Point(const Float3 &p) const {
         const auto r = Rotate(p);
@@ -116,18 +111,17 @@ struct Conversion {
     }
     // The diagonal of A S Aᵀ for the scale factors S.
     vec3 ScaleFactors(const Float3 &s) const { return ZUp ? vec3{s[0], s[2], s[1]} : vec3{s[0], s[1], s[2]}; }
-    // A R Aᵀ for the rotation R, whose axis A turns.
+    // A R Aᵀ for rotation R
     quat Rotation(const Quat<float> &q) const {
         const auto axis = Rotate(q.Imaginary);
         return quat{q.Real, axis[0], axis[1], axis[2]};
     }
-    // A q, which turns a frame of the stage's axes into MeshEditor's.
+    // A q maps a stage frame into MeshEditor axes.
     quat FrameRotation(quat q) const { return ZUp ? quat{std::numbers::sqrt2_v<float> / 2, -std::numbers::sqrt2_v<float> / 2, 0, 0} * q : q; }
-    // C M C⁻¹, whose linear part is A L Aᵀ and whose translation is C t.
+    // C M C⁻¹ with linear part A L Aᵀ and translation C t.
     Matrix4 Transform(const Matrix4 &m) const {
         Matrix4 result = m;
         if (ZUp) {
-            // Columns and rows both permute by A.
             const auto at = [&](int c, int r) { return m[c * 4 + r]; };
             const std::array<int, 3> from{0, 2, 1};
             const std::array<double, 3> sign{1, 1, -1};

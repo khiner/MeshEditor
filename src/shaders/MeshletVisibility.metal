@@ -34,7 +34,6 @@ fragment uint MeshletVisibilityLayerFragment(
     SCENE_ARGS,
     constant MeshletDrawPushConstants &draw_pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    // Raster-time coverage decodes IDs against the current draw's list.
     const VisibilityShadingPushConstants pc{
         .PrimitiveSlot = draw_pc.PrimitiveSlot,
         .InstanceSlot = draw_pc.InstanceSlot,

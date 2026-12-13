@@ -2,7 +2,7 @@
 
 #include "gpu/VisibleMeshlet.h"
 
-// A cull entry's routes and the drawn cluster its classification resolved, which compaction copies to each route.
+// Copy the resolved cluster to each selected draw list during compaction.
 struct MeshletClassification {
     uint32_t Routes DEFAULT();
     VisibleMeshlet Entry DEFAULT();

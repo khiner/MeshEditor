@@ -10,16 +10,15 @@ std::vector<uint32_t> ClusterGroupClosure(const RenderArenas &, const MeshStore:
 // Rewrites the member and proxy runs of every group of the owner a removed or added cluster names.
 // Removed records still carry the group fields they were linked under.
 void ReplaceGroupClusters(MeshStore &, MeshStore::Record &owner, std::span<const uint32_t> removed, std::span<const uint32_t> added);
-// One render owner's seed groups.
 struct ClusterGroupSeeds {
     state::Entity Entity;
     std::vector<uint32_t> Groups;
 };
 // Marks the closure of each entity's seed groups stale on its render owner until the next repair.
-// A stale group's error is infinite, so the cut refines through it to current geometry.
-// Returns each entity's members of its stale groups in ascending order, whose traversal leaves carry those errors.
+// Assign infinite error to stale groups to force refinement to current geometry.
+// Return each entity's stale group members in ascending order for traversal leaf refits.
 std::vector<std::vector<uint32_t>> InvalidateClusterGroups(state::Registry &, std::span<const ClusterGroupSeeds>);
-// Rebuilds the DAG above each entity's stale groups and every group they feed, with the pools of every owner simplifying together.
-// Each primitive's kept members pool by level and re-partition as a full build of them does, and the stale groups retire with their coarse clusters.
-// The chain records each owner's traversal refit, and its next submit retires the stale groups, after which the owners have none.
+// Rebuild each stale group and its dependents across owners in one batch.
+// Repartition retained members per primitive by level as in a full build.
+// Retire stale groups and their coarse clusters on the next chain submit after traversal refits.
 void RepairDirtyClusterGroups(state::Registry &, mtl::ComputeChain &, std::span<const state::Entity>);

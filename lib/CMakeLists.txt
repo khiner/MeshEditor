@@ -15,11 +15,10 @@ set(RBP_METAL_CPP_IMPL OFF CACHE BOOL "" FORCE)
 set(RBP_TOOLS OFF CACHE BOOL "" FORCE)
 add_subdirectory(RigidBodyPhysics)
 
-# fastgltf links this simdjson::simdjson target
 add_subdirectory(simdjson)
 target_compile_options(simdjson PRIVATE -w)
 
-# fastgltf links this simdutf::simdutf target, built with only base64 like fastgltf's own download.
+# Match fastgltf's base64-only simdutf dependency.
 set(SIMDUTF_TESTS OFF CACHE BOOL "" FORCE)
 set(SIMDUTF_TOOLS OFF CACHE BOOL "" FORCE)
 set(SIMDUTF_ICONV OFF CACHE BOOL "" FORCE)
@@ -34,7 +33,6 @@ target_compile_definitions(simdutf PUBLIC
     SIMDUTF_FEATURE_UTF16=0
     SIMDUTF_FEATURE_UTF32=0)
 
-# libwebp: build only the codec libraries (no tools/extras).
 set(WEBP_BUILD_ANIM_UTILS OFF CACHE BOOL "" FORCE)
 set(WEBP_BUILD_CWEBP OFF CACHE BOOL "" FORCE)
 set(WEBP_BUILD_DWEBP OFF CACHE BOOL "" FORCE)
@@ -50,14 +48,14 @@ set(FASTGLTF_ENABLE_INSTALL OFF CACHE BOOL "" FORCE) # We provide our own simdjs
 add_subdirectory(fastgltf)
 target_compile_options(fastgltf PRIVATE -w)
 
-# The test oracle for solid operations. Only the geometry test links it.
+# Only the geometry test links this reference for solid operations.
 set(MANIFOLD_TEST OFF CACHE BOOL "" FORCE)
 set(MANIFOLD_CBIND OFF CACHE BOOL "" FORCE)
 set(MANIFOLD_DOWNLOADS OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 add_subdirectory(manifold EXCLUDE_FROM_ALL)
 
-# The test oracle for subdivision surfaces: OpenSubdiv's topology refiner and primvar refiner alone. Only the geometry test links it.
+# The geometry test uses only OpenSubdiv's topology and primvar refiners as references.
 foreach(option EXAMPLES TUTORIALS REGRESSION PTEX DOC OMP TBB CUDA OPENCL CLEW OPENGL METAL DX TESTS GLTESTS GLFW MACOS_FRAMEWORK)
     set(NO_${option} ON CACHE BOOL "" FORCE)
 endforeach()
@@ -65,8 +63,7 @@ add_subdirectory(opensubdiv EXCLUDE_FROM_ALL)
 add_library(opensubdiv_far STATIC EXCLUDE_FROM_ALL $<TARGET_OBJECTS:sdc_obj> $<TARGET_OBJECTS:vtr_obj> $<TARGET_OBJECTS:far_obj>)
 target_include_directories(opensubdiv_far SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/opensubdiv)
 
-# The test oracle for op nodes, MaterialX's own Metal shader generator.
-# Only the MaterialX oracle test links it.
+# Only the MaterialX oracle test links the reference Metal shader generator for op nodes.
 foreach(option PYTHON VIEWER GRAPH_EDITOR GEN_OSL GEN_MDL RENDER TESTS USE_CCACHE)
     set(MATERIALX_BUILD_${option} OFF CACHE BOOL "" FORCE)
 endforeach()

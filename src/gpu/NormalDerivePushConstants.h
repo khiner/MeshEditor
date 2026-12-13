@@ -2,9 +2,7 @@
 
 #include "gpu/Types.h"
 
-// Configures two-phase normal derivation over 256-element tiles.
-// Phase 0 derives face normals.
-// Phase 1 gathers vertex and normal-sector values through FaceNormalSlot.
+// Phase 0 writes face normals to FaceNormalSlot for phase 1 to gather vertex and sector values.
 // FirstTile and the buffer slots select the dispatch's tile range and posed or base storage.
 struct NormalDerivePushConstants {
     uint32_t EntriesSlot DEFAULT();

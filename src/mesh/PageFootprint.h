@@ -28,9 +28,9 @@ inline void AddBlock(std::vector<uint32_t> &blocks, uint32_t address) {
 }
 std::vector<uint32_t> TableBlocks(std::span<const uint32_t> table, std::span<const uint32_t> locals);
 std::vector<uint32_t> RunBlocks(std::span<const uint32_t> table, uint32_t first, uint32_t count);
-// The arena blocks of sparse work's handles, or of the first `count` handles when the work has no storage, through the record's table entries.
+// Map sparse handles through the record table or use the first `count` handles without storage.
 std::vector<uint32_t> WorkBlocks(const BufferArena<uint32_t> &, ElementWork, uint32_t count, std::span<const uint32_t> table);
-// Visits the ascending handles of sparse work, or the `count` handles from `origin` when the work has no storage.
+// Visit sparse handles in ascending order or `count` consecutive handles starting at `origin` without storage.
 void ForEachWorkHandle(const BufferArena<uint32_t> &arena, ElementWork work, uint32_t count, uint32_t origin, auto &&visit) {
     if (work.Storage.Slot != InvalidSlot) ForEachWorkElement(arena, work, visit);
     else {
@@ -42,7 +42,7 @@ void ForEachWorkHandle(const BufferArena<uint32_t> &arena, ElementWork work, uin
 class PageFootprint {
 public:
     void Add(const mtl::Buffer &, std::span<const uint32_t> blocks, uint64_t block_bytes);
-    // Adds every entry's values of a record's layer range at the local blocks `members` holds for the arena blocks, and nothing for an empty range.
+    // Include all entries for local blocks in `members` when the layer exists.
     template<typename Block> void Layer(const BufferArena<Block> &values, Range range, std::span<const MeshElementBlock> members, std::span<const uint32_t> blocks, uint32_t entries = 1u) {
         if (!range.Count) return;
         std::vector<uint32_t> layer;
@@ -54,7 +54,6 @@ public:
     }
 
     std::span<const uint32_t> Pages(const mtl::Buffer &);
-    // Captures each buffer's pages before the GPU writes them.
     void CaptureWrites();
 
 private:

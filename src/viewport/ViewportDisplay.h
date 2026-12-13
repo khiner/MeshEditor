@@ -28,7 +28,6 @@ enum class AnisotropicFilterLevel : uint8_t {
 // Levels are consecutive powers of two from Off->1 through X16->16.
 constexpr float ToMaxAnisotropy(AnisotropicFilterLevel level) { return float(1u << unsigned(level)); }
 
-// The document's material sampler anisotropy.
 struct AnisotropicFilter {
     AnisotropicFilterLevel Value{AnisotropicFilterLevel::X16};
 };
@@ -66,7 +65,6 @@ template<> inline constexpr field::SpecTable<ViewportOverlays> Specs<ViewportOve
     {&ViewportOverlays::Statistics, {.Help = "Count of the selected elements in Edit mode"}},
 };
 
-// Overlays on selected objects.
 struct SelectionOverlays {
     bool VertexNormals{false}, FaceNormals{false}, BoundingBoxes{false}, TetWireframe{false};
     bool operator==(const SelectionOverlays &) const = default;
@@ -113,7 +111,7 @@ template<> inline constexpr field::SpecTable<RayTracingSettings> Specs<RayTracin
     {&RayTracingSettings::Samples, {.Min = 1, .Max = 64, .Help = "Indirect and glass samples per pixel. Higher values reduce noise at greater render cost."}},
 };
 
-// Shadows of scene lights, which rays trace in raster and ray traced shading alike.
+// Trace shadows in both raster and ray-traced shading.
 struct ShadowSettings {
     bool Enabled{true};
     uint8_t Samples{1};
@@ -135,8 +133,7 @@ struct ViewportDisplay {
     bool ShowOverlays{true};
     ViewportOverlays Overlays;
     SelectionOverlays Selection;
-    // Screen-space error budget for the cluster LOD cut, in pixels.
-    // Zero renders original geometry alone.
+    // Screen-space LOD error in pixels, zero for original geometry
     float LodErrorPixels{1.f};
     DebugChannel DebugChannel{DebugChannel::None};
     std::optional<MotionBlur> MotionBlur;
@@ -167,13 +164,11 @@ template<> inline constexpr field::SpecTable<ViewportDisplay> Specs<ViewportDisp
 
 // Wireframe and Solid shade with the workspace lights and support X-ray display.
 constexpr bool WorkbenchShading(ViewportShadingMode mode) { return mode == ViewportShadingMode::Wireframe || mode == ViewportShadingMode::Solid; }
-// The X-ray flag of the current shading family.
-// Edit-mode element selection follows it directly.
+// Edit selection follows the X-ray flag directly.
 constexpr bool XRayFlag(const ViewportDisplay &d) { return d.ViewportShading == ViewportShadingMode::Wireframe ? d.XRayWireframe : d.XRaySolid; }
 constexpr float XRayOpacity(const ViewportDisplay &d) { return d.ViewportShading == ViewportShadingMode::Wireframe ? d.XRayAlphaWireframe : d.XRayAlpha; }
-// X-ray display: the flag is set, the opacity is below one, and the shading is workbench.
+// Require workbench shading and opacity below one for X-ray display.
 constexpr bool XRayActive(const ViewportDisplay &d) { return WorkbenchShading(d.ViewportShading) && XRayFlag(d) && XRayOpacity(d) < 1.f; }
-// Strength of overlays behind the scene surface.
 // X-ray display fades them by its opacity, and Edit mode with the flag draws back wires at half strength, as in Blender.
 constexpr float OverlayBehindOpacity(const ViewportDisplay &d, InteractionMode mode) {
     if (XRayActive(d)) return 1.f - XRayOpacity(d);
@@ -189,12 +184,11 @@ struct PBRViewportLighting {
     float BackgroundBlur{0.5f}, WorldOpacity{0.f};
     // Sample a mipmapped scene framebuffer at the refracted exit point for transmission.
     bool RealTransmission{true};
-    // Exposure in EV stops.
     // Scales linear color by 2^EV before tone mapping.
     float ExposureEV{0.f};
     bool operator==(const PBRViewportLighting &) const = default;
 };
-// Exposure stays within 10 EV of zero so 2^EV stays finite.
+// Clamp exposure to ±10 EV for finite scaling.
 template<> inline constexpr field::SpecTable<PBRViewportLighting> Specs<PBRViewportLighting>{
     {&PBRViewportLighting::UseSceneLights, {.Label = "Scene lights", .Help = "Light with the scene's punctual lights"}},
     {&PBRViewportLighting::UseSceneWorld, {.Label = "Scene world", .Help = "Light with the scene's image-based light instead of a studio environment"}},
@@ -215,7 +209,7 @@ struct RenderedLighting {
     bool operator==(const RenderedLighting &) const = default;
 };
 
-// The active studio HDRI environment, by source name so it stays stable across runs (unlike the directory-scan index).
+// Identify studio HDRIs by name for stability across directory scans.
 struct StudioEnvironment {
     std::string Name{"forest"};
     bool operator==(const StudioEnvironment &) const = default;

@@ -10,11 +10,10 @@
 #include <unordered_set>
 
 namespace {
-// Faces holds indices into the selection's faces.
+// Index Faces relative to the selection.
 struct Group {
     std::vector<uint32_t> Vertices, Faces;
 };
-// Packs the groups of the selected faces and wires into the plan.
 FlattenPlan Pack(const GeometrySelection &selection, const Gathered<FaceCorner> &corners, std::vector<Group> groups) {
     FlattenPlan plan;
     for (auto &group : groups) {
@@ -59,7 +58,7 @@ FlattenPlan Pack(const GeometrySelection &selection, const Gathered<FaceCorner> 
 void RecordPlanFlatten(const MeshStore &meshes, const MeshPipelines &pipelines, mtl::ComputeChain &chain, uint32_t id, const GeometrySelection &selection, std::function<void(FlattenPlan)> then) {
     RecordFaceCorners(meshes, pipelines, chain, id, selection.Faces, [&meshes, &pipelines, &chain, id, selection, then = std::move(then)](Gathered<FaceCorner> corners) mutable {
         RecordComponentLabels(meshes, pipelines, chain, id, Element::Face, selection.Faces, FieldAdjacency::Radial, false, [&meshes, &pipelines, &chain, id, selection = std::move(selection), corners = std::move(corners), then = std::move(then)](std::vector<uint32_t> face_labels) mutable {
-            // Each group by the label of its component, in the order the components first appear.
+            // Order component groups by first appearance.
             auto groups = std::make_shared<std::vector<Group>>();
             std::unordered_map<uint32_t, uint32_t> components;
             const auto group_of = [&](uint32_t label) -> Group & {

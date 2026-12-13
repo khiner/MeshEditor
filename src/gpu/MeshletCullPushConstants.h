@@ -15,7 +15,6 @@ struct MeshletCullPushConstants {
     uint32_t LodFrontierStateSlot DEFAULT();
     uint32_t LodFrontierBlockStateSlot DEFAULT();
     uint32_t LodExpandArgsSlot DEFAULT();
-    // Selects the input frontier buffer and state.
     uint32_t LodFrontierIndex DEFAULT();
     // Marks the seed level, which derives its frontier from instance IDs.
     uint32_t LodSeedLevel DEFAULT();
@@ -31,7 +30,6 @@ struct MeshletCullPushConstants {
     uint32_t PrimitiveSlot DEFAULT();
     uint32_t MeshletSlot DEFAULT();
     uint32_t MemberSlot DEFAULT();
-    // Mesh records reference these render collections by set index.
     SetArenaSlots Primitives DEFAULT(), Nodes DEFAULT(), Groups DEFAULT(), Meshlets DEFAULT(), Members DEFAULT();
     uint32_t ClusterGroupSlot DEFAULT(InvalidSlot);
     uint32_t BoundsSlot DEFAULT();
@@ -46,7 +44,6 @@ struct MeshletCullPushConstants {
     uint32_t RequiredInstanceFlags DEFAULT();
     uint32_t RouteMask DEFAULT(AllMeshletRoutes());
     uint32_t PyramidSamplerSlot DEFAULT(InvalidSlot);
-    // Counts coarse clusters selected across classification blocks.
     uint32_t CoarseCountSlot DEFAULT(InvalidSlot);
     uint32_t ExactEditGeometry DEFAULT();
     float MinEditOverlayDiameterPixels DEFAULT();

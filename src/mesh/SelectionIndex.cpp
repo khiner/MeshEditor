@@ -43,7 +43,7 @@ void SelectionIndex::Update(uint32_t root, std::span<const uint32_t> blocks, uin
             id = child;
         }
     }
-    // A fixed child order makes each sum a function of current values, so edits, undo and redo accumulate no floating-point error.
+    // Sum in a fixed child order to avoid cumulative rounding differences through edits, undo and redo.
     uint32_t updated = 0u;
     for (uint32_t level = 0u; level < SelectionIndexLevels; ++level) {
         auto &ids = paths[level];

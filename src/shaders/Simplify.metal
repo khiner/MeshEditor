@@ -1,10 +1,8 @@
-// Edge collapses over a record's connectivity, elected in independent sets.
 #include "ConnectivityRead.metal"
 #include "SimplifyQuadric.metal"
 #include "gpu/MeshAttributeBit.h"
 #include "gpu/Simplify.h"
 
-// A job table pass's job of threadgroup `group`, its record's SimplifyJob, and the job's thread `I` at `lane`.
 struct SimplifyAt {
     device const BindlessSet &B;
     uint I;
@@ -13,15 +11,13 @@ struct SimplifyAt {
     SimplifyAt(device const BindlessSet &b, constant JobTablePushConstants &table, constant SimplifyPass *jobs, uint group, uint lane)
         : B(b), Pass(TileJobOf(jobs, b, table, group, I)), Job(*reinterpret_cast<device SimplifyJob *>(BindlessBufferMutable(uint, b, Pass.Job.Slot) + Pass.Job.Offset)) { I = I * JobTileThreads + lane; }
     device uint *Words(uint offset) const { return BindlessBufferMutable(uint, B, Pass.Job.Slot) + offset; }
-    // The collapses the election pass of the parity elected.
     device uint &Elected(uint parity) const { return Words(Job.Counts)[SimplifyElected + (parity & 1u)]; }
-    // Whether the trim runs: the election converged with collapses whose reduction exceeds the budget.
+    // Trim after convergence only if elected collapses exceed the reduction budget.
     bool Trims() const {
         device const uint *counts = Words(Job.Counts);
         return Elected((Pass.Parameter & SimplifyLastParity) != 0u) == 0u && counts[0] && counts[1] > Job.Budget;
     }
 };
-// A pass's view of its record, holding the record's references the pass reads per element.
 struct SimplifyMesh {
     device const BindlessSet &B;
     device SimplifyJob &Job;
@@ -52,8 +48,7 @@ struct SimplifyMesh {
             if (item.y != InvalidOffset && !Conn.FaceHas(item.y, a)) visit(item.y);
         }
     }
-    // Calls `visit(k, vertex)` over the face's loop once `b` joins `a`, dropping consecutive repeats and a last vertex repeating the first.
-    // Returns the loop's vertex count.
+    // Visit the merged loop without consecutive duplicates or a repeated first vertex at the end.
     template<typename Visit> uint Replaced(uint f, uint a, uint b, Visit visit) const {
         const uint2 range = Conn.FaceHalfedges(f);
         uint count = 0u, first = InvalidOffset, last = InvalidOffset;
@@ -128,7 +123,7 @@ kernel void SimplifyVertexSetup(JOB_TABLE_ARGS(SimplifyPass)) {
     q.Store(m.Quadric(v));
     m.Words(m.FlagRun)[v] = flags;
 }
-// An edge locks its ends where it is sharp, where its faces' primitives differ, or where a corner layer differs across it at either end.
+// Lock endpoints on sharp, primitive or corner attribute boundaries.
 kernel void SimplifyEdgeLocks(JOB_TABLE_ARGS(SimplifyPass)) {
     const SimplifyAt at{b, table, jobs, group, lane};
     const uint e = BlockHandle(at.I, b, at.Job.Edges);
@@ -244,7 +239,7 @@ inline bool SimplifyValid(SimplifyMesh m, uint a, uint b, float3 position) {
     return valid && kept > 0u;
 }
 
-// Each edge between selected unlocked ends proposes collapsing its higher end onto its lower, placed at the cheaper end, with its cost.
+// Collapse selected unlocked edges toward the lower handle at the cheaper position.
 kernel void SimplifyCandidates(JOB_TABLE_ARGS(SimplifyPass)) {
     const SimplifyAt at{b, table, jobs, group, lane};
     const uint e = BlockHandle(at.I, b, at.Job.Edges);
@@ -280,7 +275,7 @@ kernel void SimplifyCandidates(JOB_TABLE_ARGS(SimplifyPass)) {
 inline uint2 SimplifyPriority(float cost, uint2 ends) {
     return uint2(cost > 0.f ? as_type<uint>(cost) >> 19u : 0u, HashPair(ends.x, ends.y));
 }
-// Calls `visit(g)` for each edge other than `e` on a face at either of its ends, until a call returns true, returning whether one did.
+// Return true on the first successful visit to another edge on a face at either endpoint.
 template<typename Visit> bool SimplifyAnyNear(SimplifyMesh m, uint e, uint2 ends, Visit visit) {
     for (uint side = 0u; side < 2u; ++side) {
         for (const auto item : m.Conn.Fan(side ? ends.y : ends.x)) {
@@ -297,9 +292,9 @@ template<typename Visit> bool SimplifyAnyNear(SimplifyMesh m, uint e, uint2 ends
 // A cost's bits once costs at most `floor` take it.
 inline uint SimplifyFloored(float cost, float floor) { return as_type<uint>(cost > floor ? cost : floor); }
 
-// Each undecided proposal at most the threshold runs when no such proposal on a face at either end has a lower priority, with ties going to the lower ends.
-// The passes alternate with SimplifyBlock until one elects nothing, electing the proposals greedily in priority order.
-// A pass after the first exits at once after a pass that elected nothing, and counts its collapses at its parity.
+// Elect a proposal within threshold if it has the minimum priority among undecided face neighbors, breaking ties by lower endpoints.
+// Alternate with SimplifyBlock until no further proposals qualify.
+// Count collapses by pass parity.
 kernel void SimplifyElect(JOB_TABLE_ARGS(SimplifyPass)) {
     const SimplifyAt at{b, table, jobs, group, lane};
     const uint pass = at.Pass.Parameter;
@@ -327,7 +322,7 @@ kernel void SimplifyElect(JOB_TABLE_ARGS(SimplifyPass)) {
     atomic_fetch_add_explicit(counts + 1u, m.Words(m.Job.Reductions)[e], memory_order_relaxed);
     atomic_fetch_add_explicit(counts + SimplifyElected + (pass & 1u), 1u, memory_order_relaxed);
 }
-// Blocks the undecided proposals near a winner, after an Elect pass that elected any, and clears the count of the Elect pass that follows.
+// Block undecided neighbors of winners after a successful Elect pass and reset the next pass count.
 kernel void SimplifyBlock(JOB_TABLE_ARGS(SimplifyPass)) {
     const SimplifyAt at{b, table, jobs, group, lane};
     const uint pass = at.Pass.Parameter;
@@ -342,17 +337,16 @@ kernel void SimplifyBlock(JOB_TABLE_ARGS(SimplifyPass)) {
     if (SimplifyAnyNear(m, e, m.Ends(e), [&](uint g) { return winners[g] != 0u; })) errors[e] = INFINITY;
 }
 
-// The bits a histogram level's mask covers, and the lowest bit its bins hold.
 constant uint SimplifyLevelMasks[3] = {0u, 0xfff80000u, 0xffffff80u};
 constant uint SimplifyLevelShifts[3] = {19u, 7u, 0u};
-// Whether a select pass runs: a trim's runs when the trim does, and a level after the first when the select has not fallen short.
+// Skip selection after a shortfall and skip trim selection unless trimming.
 inline bool SimplifySelects(const thread SimplifyAt &at) {
     const uint parameter = at.Pass.Parameter;
     if ((parameter & SimplifySelectWinners) && !at.Trims()) return false;
     return !(parameter & 3u) || at.Job.Bits != as_type<uint>(INFINITY);
 }
-// Each proposal, or each winner, whose floored cost bits have the select's bits so far adds its reduction to the bin of its bits at the level.
-// A winner's cost is not floored.
+// Bin reductions matching the selected cost prefix at this histogram level.
+// Use floored proposal costs and exact winner costs.
 kernel void SimplifyHistogram(JOB_TABLE_ARGS(SimplifyPass)) {
     const SimplifyAt at{b, table, jobs, group, lane};
     if (!SimplifySelects(at)) return;
@@ -367,9 +361,8 @@ kernel void SimplifyHistogram(JOB_TABLE_ARGS(SimplifyPass)) {
     device atomic_uint *bins = AtomicWord(at.Words(at.Job.Histogram));
     atomic_fetch_add_explicit(bins + ((bits & ~mask) >> SimplifyLevelShifts[level]), at.Words(at.Job.Reductions)[e], memory_order_relaxed);
 }
-// One threadgroup per record selects the histogram's least bin at which the reductions below the select's bits so far reach the target, appends the bin to the bits, and clears the bins.
-// The target is the budget among the proposals and one past it among the winners, and a select whose total falls short takes infinity's bits, which its later levels keep.
-// The proposals' select sets the election's threshold to 1.5 times the crossing and clears its counts, and the winners' sets the trim's kept bits and reduction.
+// Use one threadgroup per record to append the first bin reaching the target and reset all bins.
+// Target the budget for proposals and one more for winners, preserving infinity on shortfall through later levels.
 kernel void SimplifySelect(JOB_TABLE_ARGS(SimplifyPass), uint simd_lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
     const SimplifyAt at{b, table, jobs, group, lane};
     if (!SimplifySelects(at)) return;
@@ -407,11 +400,12 @@ kernel void SimplifySelect(JOB_TABLE_ARGS(SimplifyPass), uint simd_lane [[thread
         return;
     }
     job.Crossing = job.Bits;
+    // Match meshoptimizer's 1.5× limit above the first cost meeting the budget because each selected collapse excludes nearby candidates.
     job.Threshold = 1.5f * as_type<float>(job.Bits);
     device uint *counts = at.Words(job.Counts);
     counts[0] = counts[1] = counts[SimplifyElected] = 0u;
 }
-// The trim keeps the winners whose unfloored cost bits are at most the kept bits.
+// Compare unfloored winner costs against the selected trim limit.
 kernel void SimplifyTrim(JOB_TABLE_ARGS(SimplifyPass)) {
     const SimplifyAt at{b, table, jobs, group, lane};
     if (!at.Trims()) return;

@@ -14,7 +14,7 @@ inline float EdgeQuadSmoothWeight(float distance) {
 }
 
 inline OverlayTargets ShadeEdgeQuad(EdgeQuadVaryings in, const thread Scene &scene, bool include_outer, bool scene_occluded) {
-    // The fragment's offset from the nearest point of the stroke's center line, and the depth the stroke rasterized with at that point.
+    // Return the offset and raster depth at the nearest stroke centerline point.
     const float2 tangent = float2(dfdx(in.EdgeCoord.x), dfdy(in.EdgeCoord.x)), normal = float2(dfdx(in.EdgeCoord.y), dfdy(in.EdgeCoord.y));
     const float2 from_center = tangent * (in.EdgeCoord.x - clamp(in.EdgeCoord.x, 0.0f, in.EdgeLength)) + normal * in.EdgeCoord.y;
     const float center_depth = in.Position.z - dot(float2(dfdx(in.Position.z), dfdy(in.Position.z)), from_center);

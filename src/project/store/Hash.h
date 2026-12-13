@@ -11,7 +11,6 @@ struct Hash128 {
     bool operator==(const Hash128 &) const = default;
 };
 
-// H sums the Term values for non-default slots.
 struct Stamp {
     Hash128 H{};
     uint64_t Length{};

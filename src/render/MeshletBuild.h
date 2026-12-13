@@ -17,14 +17,12 @@ struct MeshletBuildInputs {
     bool FaceTopology{};
 };
 
-// Captures stable input spans for the duration of the batch.
 MeshletBuildInputs CaptureMeshletInputs(const Mesh &, const MeshStore &, TriangleCorners);
-// Builds the DAG over the mesh's committed level-zero clusters.
 // A face-less mesh, and one whose clusters fit a single partition, returns an empty build.
 ClusterLodBuild BuildMeshletClusterLod(const MeshStore &, const MeshStore::Record &, const MeshletBuildInputs &, std::span<const uint32_t> primitive_triangle_counts = {});
 // Places each owner's finished DAG, retaining finest identities and allocating only new coarse records.
 void CommitClusterLods(state::Registry &, std::span<MeshStore::Record *const>, std::span<const ClusterLodBuild>);
 
-// Adds the coarse clusters and groups to the owner's sets with their geometry, then publishes each group's member/proxy run and proxy IDs directly in UMA.
+// Publish coarse clusters and groups with member and proxy ranges and proxy IDs directly in unified memory.
 // Callers fill member IDs in their established order and retain the returned coarse cluster run.
 RenderRun PublishClusterLodStorage(MeshStore &, MeshStore::Record &owner, const ClusterLodBuild &, std::span<const uint32_t> primitive_ids, RenderRun &groups);

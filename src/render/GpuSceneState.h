@@ -26,7 +26,7 @@ struct PosedNamespaces {
 
 struct PosedLayout {
     PosedNamespaces Namespaces;
-    // The skin groups and morph deform offset the record display fields hold, zero or InvalidOffset without that deformation.
+    // Use zero skin groups and InvalidOffset morph offsets for absent deformations.
     uint32_t SkinGroups{0}, MorphDeformOffset{InvalidOffset}, MorphTargetCount{0};
     std::vector<state::Entity> Armatures;
 };
@@ -40,7 +40,6 @@ struct MeshEditWork {
     bool CandidateReady{}, FootprintReady{}, Modified{}, PreviewActive{};
 };
 
-// An overlay over a mesh's canonical vertex blocks, a bit in its mesh's MeshVertexOverlays mask.
 enum class VertexOverlay : uint8_t {
     EditPoints, // On the mesh's primary edit instance.
     Points,
@@ -48,7 +47,7 @@ enum class VertexOverlay : uint8_t {
     Normals,
 };
 
-// The vertex overlays a mesh's instances draw, as a nonzero mask of VertexOverlay bits.
+// Use a nonzero VertexOverlay mask when present.
 struct MeshVertexOverlays {
     uint8_t Mask;
 };
@@ -66,19 +65,19 @@ struct TalliedRecord {
     uint32_t StoreId;
 };
 
-// A mesh whose meshlets contain position-dirty bits, which the next settle outside edit mode stages.
+// Stage dirty meshlet positions on the next update outside edit mode.
 struct MeshletPositionsDirty {};
-// A mesh whose cluster groups contain dirty bits, which the next settle outside edit mode repairs.
+// Repair dirty cluster groups on the next update outside edit mode.
 struct ClusterLodDirty {};
 struct ClusterLodDemand {};
-// A mesh whose record display fields rederive at the end of the settle pass, after its render data changed.
+// Recompute display fields after render data changes.
 struct MeshDisplayDirty {};
-// A mesh whose bounds entries, prelude tiles and pose namespaces lay out again at the end of the settle pass, after its own inputs changed.
+// Rebuild bounds entries, prelude tiles and pose layout at the end of the update after input changes.
 struct MeshLayoutDirty {};
-// A laid-out mesh whose bounds entries the next recorded prelude recomputes.
+// Recompute bounds in the next recorded prelude.
 struct MeshBoundsDirty {};
 
-// A record takes a route or an overlay when any visible viewport shows it, and each viewport's passes select their own.
+// Combine draw and overlay flags across visible viewports and filter per pass.
 struct DisplayUnion {
     bool Overlays{}, Bones{}, VertexNormals{}, FaceNormals{};
     bool BoundingBoxes{};
@@ -93,7 +92,6 @@ struct GpuSceneState {
     // Required LOD attributes per material, without and with authored tangents.
     std::vector<std::array<uint32_t, 2>> RequiredMaterialAttributes;
     DisplayUnion Displays{};
-    // The PbrFeature bits Textures, UvSets and TextureChannels, as the document's materials read their textures.
     PbrFeatureMask TextureFeatures{};
     bool EditPositionsPending{};
     bool EditSelectionDirty{};

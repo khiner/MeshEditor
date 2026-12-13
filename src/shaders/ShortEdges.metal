@@ -24,7 +24,7 @@ kernel void FlagShortEdges(JOB_TABLE_ARGS(ShortEdgesJob)) {
     BindlessBufferMutable(uint, b, ctx.Job.Flag.Slot)[ctx.Job.Flag.Offset] = 1u;
 }
 
-// A vertex next to an end of an edge in a face splits the faces on the edge when it lies within the distance of the edge's interior.
+// Split incident faces where a neighboring vertex lies within tolerance of the edge interior.
 // It must also lie nearer each end than the ends lie to each other.
 kernel void FindJunctions(JOB_TABLE_ARGS(ShortEdgesJob)) {
     JOB_THREAD(job, i);

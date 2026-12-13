@@ -87,7 +87,7 @@ inline FaceSplitPolygons TopoInitFaceSplit(TopoContext ctx, device const MeshTop
 }
 
 inline uint3 TopoNonplanarCount(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
-    // Blender's connect_verts_nonplanar rule: minimize the sum of absolute plane height changes on both loops, then compare their normals to the angle limit.
+    // Match Blender connect_verts_nonplanar by minimizing total absolute plane height changes before testing the loop normal angle.
     const uint2 range = ctx.SrcFaceRange(job, f);
     const uint n = range.y - range.x;
     if (!ctx.SrcSelectedFace(job, f) || n <= 3u) return uint3(0u, 1u, n);

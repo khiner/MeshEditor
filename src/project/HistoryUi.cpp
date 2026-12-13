@@ -54,7 +54,7 @@ template<typename T> void DrawValue(const state::Registry &r, const char *label,
             if constexpr (state::IsEntityRef<T>) return v.Value;
             else return v;
         }();
-        // A material, texture or physics resource has no Name component, so the preview reads the item's name, and a graph node's reads its title.
+        // Use item names for materials, textures and physics resources without Name components and titles for graph nodes.
         const auto current = entity == state::Null || !r.valid(entity) ? std::string{"None"} : r.all_of<graph::GraphNode>(entity) ? graph::NodeTitle(r, entity) :
                                                                                                                                     graph::ItemName(r, entity);
         bool edited = false;
@@ -114,7 +114,7 @@ template<typename T> void DrawValue(const state::Registry &r, const char *label,
             [&]<size_t... Is>(std::index_sequence<Is...>) { (..., (Is == size_t(index) ? void(v.template emplace<Is>()) : void())); }(std::make_index_sequence<N>{});
             changed = finished = true;
         }
-        // The alternative draws under its own scope, since it shares the label with the combo.
+        // Use a separate ImGui scope because the combo and alternative share a label.
         PushID(index);
         std::visit([&](auto &alternative) { DrawValue(r, label, alternative, spec, changed, finished); }, v);
         PopID();
@@ -135,7 +135,7 @@ template<typename T> void DrawValue(const state::Registry &r, const char *label,
             }
         });
     } else if constexpr (Vector<T>) {
-        // A recorded vector can contain a whole selection, so it opens on request and draws its visible elements.
+        // Defer drawing large selections until expanded and restrict work to visible elements.
         if (!TreeNodeEx(label, ImGuiTreeNodeFlags_None, "%s (%zu)", label, v.size())) return;
         ImGuiListClipper clipper;
         clipper.Begin(int(v.size()));
@@ -170,7 +170,7 @@ template<typename T> void DrawValue(const state::Registry &r, const char *label,
     }
 }
 
-// A socket or port of `node` as a choice of the node's sockets, or false for an entity without sockets.
+// Return false for entities without sockets.
 bool DrawSocket(const state::Registry &r, const char *label, state::Entity node, uint16_t &socket, bool &changed, bool &finished) {
     const auto titles = node != state::Null && r.valid(node) ? graph::SocketTitles(r, node) : std::vector<graph::SocketTitle>{};
     if (titles.empty()) return false;
@@ -189,7 +189,7 @@ bool DrawSocket(const state::Registry &r, const char *label, state::Entity node,
     return true;
 }
 
-// A socket or port field belongs to the entity field before it.
+// Resolve socket and port fields against the preceding entity field.
 template<typename T> void DrawFields(const state::Registry &r, T &value, bool &changed, bool &finished) {
     auto node = state::Null;
     field::ForEach(value, [&]<size_t I>(auto &member, std::integral_constant<size_t, I>) {
@@ -203,7 +203,7 @@ template<typename T> void DrawFields(const state::Registry &r, T &value, bool &c
     });
 }
 
-// The node's label names the component and field a write targets, so only its target and value draw here.
+// The node label already identifies the component and field.
 template<typename L> void DrawLeaf(const state::Registry &r, L &leaf, bool &changed, bool &finished) {
     if constexpr (action::IsUpdate<L>) {
         Text("Target: %s", TargetName(r, leaf.Target).c_str());
@@ -229,8 +229,7 @@ template<typename L> void DrawLeaf(const state::Registry &r, L &leaf, bool &chan
     }
 }
 
-// A change re-runs the node's actions with the edited values on its parent.
-// A release commits them in the node's place.
+// Preview changes by replaying the edited actions on the parent and commit on release.
 void DrawNodeEditor(Project &session, uint32_t node, bool interactive) {
     auto &draft = DraftOf(session, node);
     size_t leaves = 0;
@@ -342,8 +341,7 @@ bool DrawHistoryPanel(Project &session, HistoryPanel &panel, bool interactive) {
             }
             return mask;
         };
-        // An open edit highlights its node while the present node is its parent.
-        // The highlighted node's editor opens below it, and the arrow collapses it.
+        // Highlight the edited node while its parent is current and use the arrow to collapse its editor.
         const auto shown = session.Editing ? session.Editing : present;
         if (panel.EditorNode != shown) {
             panel.EditorNode = shown;

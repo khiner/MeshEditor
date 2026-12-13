@@ -23,41 +23,35 @@ using action::nodes::AddMaterialGraph, action::nodes::Link;
 
 const auto Textures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/NormalTangentTest/glTF";
 
-// A scratch folder of the name, in which the fixture begins a project.
 struct Scratch {
     TestDir Dir;
     Scratch(GraphFixture &f, std::string_view name) : Dir{std::format("/tmp/mesheditor-scratch/material-{}", name).c_str()} { f.Begin(Dir.Path); }
 };
 
-// The material whose record was added last.
 state::Entity NewestMaterial(const Fixture &f) {
     const auto materials = SortedEntities(f.R.view<const Material>());
     return *std::ranges::max_element(materials, {}, [&](state::Entity e) { return f.R.get<const Material>(e).Index; });
 }
-// Shades the view's materials without overlays, with anisotropic filtering off so a program's texture lookups filter as the material's do.
+// Disable overlays and anisotropic filtering to match graph and material texture filtering.
 void MaterialView(Fixture &f) {
     f.Do(action::view::SetViewportShading{FirstViewport(f.R), ViewportShadingMode::MaterialPreview});
     f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(FirstViewport(f.R), false));
     f.Do(action::UpdateOf<&AnisotropicFilter::Value>(state::Document, AnisotropicFilterLevel::Off));
 }
-// Shades the view's materials, and adds a material that the active mesh's first primitive draws.
 state::Entity ActiveMaterial(Fixture &f) {
     MaterialView(f);
     f.Do(action::object::AddMaterial{0u});
     return NewestMaterial(f);
 }
-// A shaded cube, or another shape at the position, whose first primitive draws a new material.
 state::Entity MaterialCube(Fixture &f, PrimitiveParameters shape = primitive::Cube{}, vec3 position = {}) {
     f.Add(action::object::AddMeshPrimitive{std::move(shape), std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Transform = {.P = position}})});
     return ActiveMaterial(f);
 }
 template<typename T> void SetField(Fixture &f, state::Entity material, uint16_t offset, T value) { f.Do(action::object::UpdateMaterial<T>{material, offset, value}); }
-// Sets the material field to the value, a float or a color.
 void SetValue(Fixture &f, state::Entity material, uint16_t offset, const std::vector<float> &value) {
     if (value.size() == 1u) SetField(f, material, offset, value[0]);
     else SetField(f, material, offset, vec3{value[0], value[1], value[2]});
 }
-// Sets the op's input of the name to the value, a float or a color.
 void SetConstant(GraphFixture &f, state::Entity node, std::string_view input, const std::vector<float> &value) {
     f.Do(OpInputOf(node, input, action::nodes::OpLiteral{value.size() == 1u ? mx::Type::Float : mx::Type::Color3, value | std::views::transform([](float v) { return std::bit_cast<uint32_t>(v); }) | std::ranges::to<std::vector>()}));
 }
@@ -71,16 +65,15 @@ state::Entity AddImage(Fixture &f, const std::filesystem::path &path) {
     f.Do(action::object::AddImage{path});
     return FindActiveNode(f.R);
 }
-// The slot of a new image node of the file.
 uint32_t ImageSlot(Fixture &f, const std::filesystem::path &path) { return f.R.get<const ::Image>(AddImage(f, path)).Slot; }
-// An image op reading the image's components of the type at the surface's first texture coordinates.
+// Sample the image at the first UV set.
 state::Entity Image(GraphFixture &f, state::Entity material, ImageRead read, mx::Type type) {
     const auto node = f.Append(material, "image");
     f.Do(OpInputOf(node, "default", action::nodes::OpLiteral{type, std::vector<uint32_t>(mx::Words(type))}));
     f.Do(OpInputOf(node, "file", read));
     return node;
 }
-// The normal a normal map holds at the surface point, mapped to [-1, 1].
+// Remap sampled normals to [-1, 1].
 state::Entity DecodedNormal(GraphFixture &f, state::Entity material, ImageRead read) {
     const auto multiply = f.Append(material, "multiply", {From("in1", Image(f, material, read, mx::Type::Vector3)), Literal("in2", 2.f)});
     return f.Append(material, "subtract", {From("in1", multiply), Literal("in2", 1.f)});
@@ -88,13 +81,13 @@ state::Entity DecodedNormal(GraphFixture &f, state::Entity material, ImageRead r
 
 constexpr auto Offset(auto member) { return uint16_t(reinterpret_cast<std::size_t>(&(static_cast<const PBRMaterial *>(nullptr)->*member))); }
 template<typename E> constexpr uint16_t Nested(auto member, auto inner) { return uint16_t(Offset(member) + reinterpret_cast<std::size_t>(&(static_cast<const E *>(nullptr)->*inner))); }
-// A blended material, whose surfaces shade per fragment.
+// Use blending for per-fragment shading.
 void Blend(Fixture &f, state::Entity material) {
     SetField(f, material, Offset(&PBRMaterial::AlphaMode), MaterialAlphaMode::Blend);
     SetField(f, material, uint16_t(Offset(&PBRMaterial::BaseColorFactor) + 3u * sizeof(float)), .5f);
 }
 
-// A material input a constant computes, the material field whose value the material also expresses it with, and another value of the field.
+// Pair a graph constant with its equivalent material field and an alternate test value.
 struct ConstantCase {
     const char *Name;
     PbrInput Input;
@@ -154,28 +147,25 @@ std::vector<ConstantCase> ConstantCases() {
          }},
     };
 }
-// Adds a mirror floor under the unit cube at the origin and traces the view's rays, whose reflections hit the cube.
 void MirrorFloor(Fixture &f) {
     const auto floor = MaterialCube(f, primitive::Plane{.HalfExtents = {4, 4}}, {0, 0, -1.01f});
     SetField(f, floor, Offset(&PBRMaterial::MetallicFactor), 1.f);
     SetField(f, floor, Offset(&PBRMaterial::RoughnessFactor), .05f);
     f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(FirstViewport(f.R), true));
 }
-// The view's image after eight ray-traced frames.
 std::vector<std::byte> RayImage(Fixture &f) {
     const auto &image = Draw(f, 8).Targets.Screen->FinalColorImage;
     return ReadbackImageRgba8(f.R.Resources.get<const mtl::Context>(), image, 0, 0, image.Extent);
 }
-// The cube's position mapped into [0.25, 0.75] on each axis, by a multiply and an add.
+// Map cube coordinates to [0.25, 0.75] on every axis.
 state::Entity PositionColor(GraphFixture &f, state::Entity m) {
     const auto multiply = f.Append(m, "multiply", {From("in1", f.Append(m, "position")), Literal("in2", .25f)});
     return f.Append(m, "add", {From("in1", multiply), Literal("in2", .5f)});
 }
-// A cube whose graph stores its position as PositionColor maps it as the named attribute "tint" on the domain, displaying the store.
+// Store PositionColor as tint on the requested domain.
 GraphDescription TintCube(AttributeDomain domain) {
     return {primitive::Cube{}, {{"position"}, {"multiply", {Literal("in2", .25f)}}, {"add", {Literal("in2", .5f)}}, {KindOf<StoreNamedAttribute>, {Named("tint"), Set<&StoreNamedAttribute::Domain>(domain)}}}, {{1, 2, 0, "in1"}, {2, 3, 0, "in1"}, {3, 4, 1}, {0, 4, 0}}, 4};
 }
-// A texture input a graph's image lookup computes, the material's texture slot that expresses it, and the file of the texture.
 struct TextureCase {
     const char *Name;
     PbrInput Input;
@@ -186,7 +176,6 @@ struct TextureCase {
     std::function<void(Fixture &, state::Entity)> Setup{};
 };
 std::vector<TextureCase> TextureCases() {
-    // Sets the material's texture slot at the field.
     const auto slot_at = [](uint16_t field) { return [field](Fixture &f, state::Entity m, uint32_t slot) { SetField(f, m, field, slot); }; };
     const auto express_base_color = slot_at(Nested<TextureInfo>(&PBRMaterial::BaseColorTexture, &TextureInfo::Slot));
     const auto graph_base_color = [](GraphFixture &f, state::Entity m, ImageRead read) { return Image(f, m, read, mx::Type::Color3); };
@@ -202,7 +191,7 @@ std::vector<TextureCase> TextureCases() {
              SetField(f, m, uint16_t(Offset(&PBRMaterial::OcclusionTexture) + offsetof(TextureInfo, Slot)), slot);
          },
          [](GraphFixture &f, state::Entity m, ImageRead read) {
-             // The occlusion is one plus its strength times the texture's red channel less one.
+             // Occlusion equals 1 + strength * (red - 1).
              const auto subtract = f.Append(m, "subtract", {From("in1", Image(f, m, read, mx::Type::Float)), Literal("in2", 1.f)});
              return f.Append(m, "add", {From("in1", f.Append(m, "multiply", {From("in1", subtract), Literal("in2", .5f)})), Literal("in2", 1.f)});
          }},
@@ -210,31 +199,25 @@ std::vector<TextureCase> TextureCases() {
     };
 }
 
-// An edit of one side of a graph equivalence.
 using Edit = std::function<void()>;
-// One side's material, and its edit or an empty edit.
 struct Built {
     state::Entity Material;
     Edit Change;
 };
-// Builds one side's scene.
 using Side = std::function<Built(GraphFixture &)>;
-// A scene rendered two ways: a reference, and a material's graph that computes the same inputs.
-// The two render alike, and after their edits alike again and unlike before.
+// Compare reference and graph images before and after matching edits and require the edit to change the image.
 struct GraphEquivalence {
     std::string Name;
     Side Reference, Graphed;
-    // Ray traces the view, with a mirror floor whose reflection rays hit the scene.
+    // Place a mirror floor to exercise reflected hits.
     bool Ray{};
-    // Each image renders alike again after the shaders recompile.
     bool Recompile{};
-    // The largest difference of a channel between the two images.
-    // A blended pass's program called through a function table samples a texture with explicit gradients and the blended material with automatic mip selection, which round one level apart.
+    // Allow explicit texture gradients and automatic mip selection to round to adjacent levels in blended shading.
     int Tolerance{};
 };
 
-// The scene's material holding the case's value, and the material's graph computing the value while the material holds the other value.
-// Without ray tracing, each side's edit sets the other value: the reference's field and the graph's constant, whose edit writes the value block the next frame's pattern pass reads.
+// Keep the material field distinct from the graph constant to detect use of the wrong input.
+// Raster edits update the value block for the next pattern pass.
 GraphEquivalence ConstantRow(std::string name, const ConstantCase &c, std::function<state::Entity(GraphFixture &)> scene, bool ray) {
     return {
         .Name = std::move(name),
@@ -252,7 +235,6 @@ GraphEquivalence ConstantRow(std::string name, const ConstantCase &c, std::funct
         .Ray = ray,
     };
 }
-// The cube of the case's setup.
 std::function<state::Entity(GraphFixture &)> CaseCube(std::function<void(Fixture &, state::Entity)> setup) {
     return [setup](GraphFixture &f) {
         const auto material = MaterialCube(f);
@@ -260,8 +242,7 @@ std::function<state::Entity(GraphFixture &)> CaseCube(std::function<void(Fixture
         return material;
     };
 }
-// The cube holding the case's texture, and the cube's graph computing the input from the texture.
-// Without ray tracing, the reference also expects the texture to change the cube's image.
+// In raster mode, also require the reference texture to change the image.
 GraphEquivalence TextureRow(std::string name, const TextureCase &c, bool ray) {
     const auto cube = CaseCube(c.Setup);
     return {
@@ -282,43 +263,39 @@ GraphEquivalence TextureRow(std::string name, const TextureCase &c, bool ray) {
         .Tolerance = int(std::string_view{c.Name}.starts_with("blended")),
     };
 }
-// Materials of a stage that render alike, and the largest difference of a channel between their images.
 struct AlikeMaterials {
     const char *Stage;
     std::vector<std::string> Names;
     int Tolerance;
 };
 const std::array<AlikeMaterials, 6> AlikeStages{{
-    // Each normal map holds the normals of one height field in its own layout, which its scale and bias decode.
+    // Decode the same height field from normal maps with different layouts, scales and biases.
     {"external/usd-assets/test_assets/NormalsTextureBiasAndScale/NormalsTextureBiasAndScale.usda", {"RNormals", "RNormalsReversedX0BiasZ", "RNormalsReversedY"}, 2},
-    // The values glTF packs in one texture's channels, and the same values in other textures and channels.
+    // Compare glTF channel packing with independent textures and alternate channels.
     {"tests/fixtures/usd/materials.usda", {"PackedOrm", "SplitOrm"}, 0},
     {"tests/fixtures/usd/materials.usda", {"PackedOpacity", "SplitOpacity"}, 0},
-    // A color value tagged with a color space, and a texture of that color its material's ColorSpaceAPI tags with the space.
+    // Compare a tagged color with an equivalent texture tagged via ColorSpaceAPI.
     {"tests/fixtures/usd/materials.usda", {"ValueLinAp1", "TaggedLinAp1"}, 0},
     {"tests/fixtures/usd/materials.usda", {"ValueSrgbP3", "TaggedSrgbP3"}, 0},
-    // A color value, and the same value as a constant whose components two matrix inputs permute into place.
+    // Permute constant components using two matrix inputs.
     {"tests/fixtures/usd/materials.usda", {"PlainColor", "TurnedColor"}, 0},
 }};
 std::vector<GraphEquivalence> GraphEquivalences() {
     std::vector<GraphEquivalence> rows;
-    // A graph computing a constant renders as the material holding that constant does, also after a value edit of each.
     for (const auto &c : ConstantCases()) rows.push_back(ConstantRow(std::format("constant {}", c.Name), c, CaseCube(c.Setup), false));
-    // A blended cube filling the view, whose front and back faces put two transparent fragments at each pixel, computes the inputs of every fragment.
+    // Use a fullscreen blended cube to check two fragments per pixel.
     rows.push_back(ConstantRow("constant double-sided blended base_color", ConstantCases().front(), [](GraphFixture &f) {
         const auto material = MaterialCube(f);
         Blend(f, material);
         SetField(f, material, Offset(&PBRMaterial::DoubleSided), 1u);
         f.Do(action::UpdateOf<&Transform::S>(action::OnActive{}, vec3{6.f}));
         return material; }, false));
-    // A smooth sphere filling the view renders as its material's preview does.
     rows.push_back(ConstantRow("constant sphere base_color", ConstantCases().front(), [](GraphFixture &f) {
         const auto material = MaterialCube(f, primitive::UVSphere{});
         f.Do(action::view::ZoomViewCamera{FirstViewport(f.R), .2f});
         f.Do(action::object::ShadeSelected{ShadeMode::Smooth});
         SetField(f, material, Offset(&PBRMaterial::RoughnessFactor), .4f);
         return material; }, false));
-    // A texture input a graph's image lookup computes renders as the material holding the texture does.
     const auto textures = TextureCases();
     for (const auto &c : textures) rows.push_back(TextureRow(std::format("texture {}", c.Name), c, false));
     // A named UV read uses the same minification gradients as the first texture coordinate set.
@@ -349,8 +326,8 @@ std::vector<GraphEquivalence> GraphEquivalences() {
     rows.push_back({.Name = "minified named UV texture", .Reference = tiled(false, false), .Graphed = tiled(true, false), .Tolerance = 2});
     rows.push_back({.Name = "ray minified named UV texture", .Reference = tiled(false, false), .Graphed = tiled(true, false), .Ray = true, .Tolerance = 2});
     rows.push_back({.Name = "blended minified named UV texture", .Reference = tiled(false, true), .Graphed = tiled(true, true), .Tolerance = 2});
-    // A checkerboard over the cube's texture coordinates renders as the checkerboard one cell over with its colors swapped, also after a tiling edit of each.
-    // The edit changes the image only where the coordinates vary over the cube.
+    // A one-cell offset and swapped colors should cancel even after changing tiling.
+    // Expect image changes only where UVs vary.
     const auto checkerboard = [](vec3 color1, vec3 color2, vec2 offset) -> Side {
         return [=](GraphFixture &f) {
             const auto material = MaterialCube(f);
@@ -362,11 +339,9 @@ std::vector<GraphEquivalence> GraphEquivalences() {
         };
     };
     rows.push_back({.Name = "checkerboard base_color", .Reference = checkerboard({.9f, .6f, .2f}, {.1f, .2f, .5f}, {0.f, 0.f}), .Graphed = checkerboard({.1f, .2f, .5f}, {.9f, .6f, .2f}, {1.f, 0.f})});
-    // With ray tracing, a mirror floor's reflection rays hit the cube, whose material's graph computes its inputs at the hits as its pixels' pattern does.
-    // Each constant input of an opaque cube and a texture lookup render as the material holding them does, and a graph material's own field holds another value.
-    // A reflection ray computes the inputs of its first surface only, so a blended cube's far side reads its data inputs.
+    // Check graph shading at reflected hits with distinct fallback field values.
+    // Only the first reflected surface evaluates the graph and the far side of blended geometry uses stored inputs.
     auto ray_cases = ConstantCases();
-    // Glass traces through its volume, whose thickness the graph computes.
     ray_cases.push_back({"glass thickness", PbrInput::Thickness, Nested<Volume>(&PBRMaterial::Volume, &Volume::ThicknessFactor), {.5f}, {2.f}, [](Fixture &f, state::Entity m) {
                              SetField(f, m, Nested<Transmission>(&PBRMaterial::Transmission, &Transmission::Factor), 1.f);
                              SetField(f, m, Nested<Volume>(&PBRMaterial::Volume, &Volume::AttenuationDistance), .3f);
@@ -376,15 +351,14 @@ std::vector<GraphEquivalence> GraphEquivalences() {
         if (!std::string_view{c.Name}.starts_with("blended")) rows.push_back(ConstantRow(std::format("ray constant {}", c.Name), c, CaseCube(c.Setup), true));
     }
     rows.push_back(TextureRow("ray texture base_color", textures.front(), true));
-    // With ray tracing, a patterned cube renders as the material holding its computed constant in the ray paths beside the deferred hits.
-    // A blended transmissive plane puts one blended surface on each camera ray, whose pixels trace through their own surface.
-    // A shadow ray through a transmissive surface tints by its data inputs, so the plane computes its roughness, which no shadow reads.
+    // Use a single blended plane per camera ray for transmission.
+    // Vary roughness because shadow tint depends on stored inputs and ignores roughness.
     rows.push_back(ConstantRow("ray blended transmission", {"roughness", PbrInput::Roughness, Offset(&PBRMaterial::RoughnessFactor), {.35f}, {.9f}}, [](GraphFixture &f) {
         const auto material = MaterialCube(f, primitive::Plane{.HalfExtents = {1.5f, 1.5f}}, {0, 0, .5f});
         Blend(f, material);
         SetField(f, material, Nested<Transmission>(&PBRMaterial::Transmission, &Transmission::Factor), .7f);
         return material; }, true));
-    // An opaque cube seen from inside a glass volume around the scene and the camera, which puts the camera inside a medium, leaves its surfaces to the rays.
+    // Enclose the camera and cube in glass to force ray shading of the cube inside a medium.
     rows.push_back(ConstantRow("ray opaque layer", ConstantCases().front(), [](GraphFixture &f) {
         const auto material = MaterialCube(f);
         const auto glass = MaterialCube(f, primitive::Cube{.HalfExtents = {40, 40, 40}});
@@ -393,12 +367,10 @@ std::vector<GraphEquivalence> GraphEquivalences() {
         SetField(f, glass, Offset(&PBRMaterial::RoughnessFactor), 0.f);
         SetField(f, glass, Offset(&PBRMaterial::DoubleSided), 1u);
         return material; }, true));
-    // A material reading a named attribute a geometry graph stores on vertices or corners renders as a material computing the attribute's value itself, at pixels, at transparent fragments and at ray hits.
-    // A value edit upstream of the store reaches the material's reads.
-    // The opaque vertex row also recompiles its patterned materials' programs.
+    // Compare stored vertex and corner attributes with direct evaluation at pixels, transparent fragments and ray hits after upstream edits.
+    // Also recompile the opaque vertex case.
     for (const auto domain : {AttributeDomain::Vertex, AttributeDomain::Corner}) {
         for (const std::string_view mode : {"opaque", "blended", "ray"}) {
-            // The cube whose graph stores the attribute, and its material's graph.
             const auto scene = [domain, mode](GraphFixture &f) {
                 const auto built = Build(f, TintCube(domain));
                 MaterialView(f);
@@ -417,7 +389,6 @@ std::vector<GraphEquivalence> GraphEquivalences() {
             const Side read = [scene](GraphFixture &f) {
                 const auto [built, material] = scene(f);
                 LinkInput(f, material, f.Append(material, "geompropvalue", {Literal("default", vec3{}), Text("geomprop", "tint")}), PbrInput::BaseColor);
-                // The graph stores the position at another offset.
                 return Built{material, [&f, built] { SetLiteral(f, built.Nodes[3], "in2", .4f); }};
             };
             rows.push_back({
@@ -429,7 +400,7 @@ std::vector<GraphEquivalence> GraphEquivalences() {
             });
         }
     }
-    // Each stage's other materials render as its first material does on the cube and the stage's objects, also with ray tracing.
+    // Compare each material with the first on the cube and stage objects in raster and ray-traced views.
     for (const auto &alike : AlikeStages) {
         const auto drawn = [&alike](std::string name) -> Side {
             return [path = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / alike.Stage, name](GraphFixture &f) {
@@ -446,13 +417,11 @@ std::vector<GraphEquivalence> GraphEquivalences() {
     }
     return rows;
 }
-// The largest difference of a channel between two images.
 int Difference(std::span<const std::byte> a, std::span<const std::byte> b) {
     int largest = 0;
     for (size_t i = 0; i < a.size(); ++i) largest = std::max(largest, std::abs(int(a[i]) - int(b[i])));
     return largest;
 }
-// Each row's graphed side renders as its reference, before and after their edits, and its reference's edit changes its image.
 void Equivalences(GraphFixture &f) {
     for (const auto &row : GraphEquivalences()) {
         boost::ut::test(std::format("material graph {}", row.Name)) = [&row, &f] {
@@ -484,13 +453,12 @@ void Equivalences(GraphFixture &f) {
     }
 }
 
-// The image node of the file's name.
 state::Entity ImageNamed(const Fixture &f, std::string_view file) {
     for (const auto [e, image] : f.R.view<const ::Image>().each())
         if (image.Name == file) return e;
     return state::Null;
 }
-// Loads the file, and gives the inputs and textures the load reports, which its replay reports again.
+// Require identical input and texture reports on replay.
 std::vector<std::string> LoadReporting(Fixture &f, const std::filesystem::path &path) {
     expect(project::Do(*f.P, action::MakeAction(action::io::Load{path})).has_value());
     auto &messages = f.R.Resources.get<action::Errors>().Messages;
@@ -500,13 +468,12 @@ std::vector<std::string> LoadReporting(Fixture &f, const std::filesystem::path &
     messages.clear();
     return reported;
 }
-// Writes the text to the file and loads it, which reports nothing.
 void LoadText(Fixture &f, const std::filesystem::path &path, std::string_view text) {
     expect(File::WriteAtomic(path, std::as_bytes(std::span{text})).has_value());
     expect(LoadReporting(f, path).empty());
 }
-// Writes the source's material as a MaterialX document in the folder and loads it, makes every mesh's first primitive draw the loaded material, and gives that material, or none when the write fails.
-// The material written as MaterialX and loaded again is the same material, by its document and the primvar names it reads.
+// Reload the exported MaterialX document and compare its contents and primvar names.
+// Assign it to each mesh's first primitive and return the material or none on write failure.
 std::optional<state::Entity> LoadMaterialX(GraphFixture &f, const std::filesystem::path &dir, const Fixture &source, state::Entity source_material) {
     const auto text = WriteMaterialX(source.R, source_material);
     expect(text.has_value());
@@ -528,8 +495,7 @@ std::optional<state::Entity> LoadMaterialX(GraphFixture &f, const std::filesyste
     return material;
 }
 
-// The water bottle sample, scaled to the view, whose first primitive draws a new material, and a hidden copy of the bottle, whose mesh draws the material too.
-// Each mesh's texture coordinates are unique to each point, which the export bakes over.
+// Use a hidden bottle copy to test shared materials with unique UVs for each point on both meshes.
 state::Entity MaterialBottles(Fixture &f) {
     MaterialView(f);
     f.Do(action::io::LoadGltf{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/WaterBottle/glTF/WaterBottle.gltf"});
@@ -543,20 +509,16 @@ state::Entity MaterialBottles(Fixture &f) {
     f.Do(action::object::SetVisible{false});
     return material;
 }
-// A material whose graph computes one input of each case, a layered graph of several nodes reading the position, a noise and a texture, or a read of a named attribute, or whose record reads textures, on a scene whose meshes draw it.
 struct ExportCase {
     std::string Name;
-    // Sets the material's values and adds the textures its graph reads, in both scenes that build the graph.
     std::function<void(Fixture &, state::Entity)> Values;
-    // Builds the graph the harness gives the material, before the image both renders compare, or none for a material without a graph.
     std::function<void(GraphFixture &, state::Entity)> Graph;
-    // The baked copies of the material the export writes: one that every mesh drawing the material shares where its inputs read nothing of a mesh, and else one for each mesh.
+    // Expect one shared bake for mesh-independent inputs and one bake per mesh otherwise.
     uint32_t Copies{1u};
-    // Builds the scene and returns its material.
     std::function<state::Entity(GraphFixture &)> Scene{MaterialBottles};
-    // Sets the values the case's input renders with, some of which gltf_pbr has no input for, so the loaded document's material takes them again.
+    // Restore values absent from gltf_pbr after loading the document.
     std::function<void(Fixture &, state::Entity)> Setup{};
-    // glTF holds the computed input, which an OpenPbr-only input is not.
+    // Exclude OpenPBR-only inputs from glTF expectations.
     bool Gltf{true};
 };
 std::vector<ExportCase> ExportCases() {
@@ -589,7 +551,7 @@ std::vector<ExportCase> ExportCases() {
                          LinkInput(f, m, DecodedNormal(f, m, {ImageNamed(f, "NormalTangentTest_Normal.png")}), PbrInput::Normal);
                      },
                      2u});
-    // A material's bake reads a named attribute a geometry graph stores on vertices or corners at each texel's corners, for each mesh.
+    // Check per-mesh texel sampling of named vertex and corner attributes.
     for (const auto domain : {AttributeDomain::Vertex, AttributeDomain::Corner}) {
         cases.push_back({
             .Name = std::format("attribute {}", domain == AttributeDomain::Vertex ? "vertex" : "corner"),
@@ -597,7 +559,6 @@ std::vector<ExportCase> ExportCases() {
             .Copies = 2u,
             .Scene = [domain](GraphFixture &f) {
                 const auto material = MaterialBottles(f);
-                // Each bottle's graph stores its position as PositionColor maps it as the named attribute "tint" on the domain.
                 for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) {
                     const auto source = f.Node(mesh, 0u);
                     const auto add = PositionColor(f, mesh);
@@ -609,7 +570,6 @@ std::vector<ExportCase> ExportCases() {
                 return material; },
         });
     }
-    // A mesh without texture coordinates exports the material's values, which its graph computes too.
     cases.push_back({
         .Name = "unbaked base_color",
         .Values = [](Fixture &f, state::Entity m) { SetValue(f, m, Offset(&PBRMaterial::BaseColorFactor), {.2f, .5f, .8f}); },
@@ -619,7 +579,7 @@ std::vector<ExportCase> ExportCases() {
             f.AddSourced({.Data = primitive::CreateMesh(primitive::Cube{}).Data, .FlatShaded = true});
             return ActiveMaterial(f); },
     });
-    // A material whose scalar textures read other textures and channels than glTF packs them into exports them packed.
+    // Check repacking of scalar textures from separate images or alternate channels.
     const auto materials = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/materials";
     const auto read = [](Fixture &f, state::Entity m, uint16_t field, uint32_t slot, ColorChannel channel) {
         SetField(f, m, uint16_t(field + offsetof(TextureChannel, Texture) + offsetof(TextureInfo, Slot)), slot);
@@ -640,7 +600,7 @@ std::vector<ExportCase> ExportCases() {
     return cases;
 }
 
-// The names of the materials no primitive of a mesh draws, other than an imported glTF default material, in name order.
+// Return sorted unused material names excluding the imported glTF default.
 std::vector<std::string> UndrawnMaterials(Fixture &f) {
     std::set<uint32_t> drawn;
     for (const auto mesh : f.R.view<const EvaluatedMesh>()) {
@@ -654,10 +614,9 @@ std::vector<std::string> UndrawnMaterials(Fixture &f) {
     std::ranges::sort(names);
     return names;
 }
-// A material's graph exported to glTF bakes its computed inputs to textures, and the imported scene renders within four levels of the material's image.
-// An input glTF does not hold exports without its bake, which the save reports.
-// The export writes the material's baked copies, and writes the material itself only where a mesh draws it without a bake, so every material the import holds that no primitive draws is one no primitive of the document draws.
-// The material written as a MaterialX document and loaded renders the same image.
+// Allow four levels of image error after glTF baking and require reports for unsupported inputs.
+// Export the original alongside baked materials only for unbaked users and check for newly unused materials.
+// Require the same image after MaterialX round-trip.
 void ExportRoundTrips(GraphFixture &f, GraphFixture &g, GraphFixture &h) {
     for (const auto &c : ExportCases()) {
         boost::ut::test(std::format("material graph export {}", c.Name)) = [&c, &f, &g, &h] {
@@ -675,7 +634,7 @@ void ExportRoundTrips(GraphFixture &f, GraphFixture &g, GraphFixture &h) {
             action::io::Apply(f.R, action::io::SaveGltf{path, 256u});
             const auto &messages = f.R.Resources.get<action::Errors>().Messages;
             if (c.Gltf) {
-                // The save reports each mesh without texture coordinates, which exports the material's values.
+                // Report meshes without UVs and export their stored material values.
                 expect(std::ranges::all_of(messages, [](const std::string &message) { return message.contains("has no texture coordinates"); }));
                 const Scratch read_scratch{g, std::format("export-{}-gltf", c.Name)};
                 MaterialView(g);
@@ -700,7 +659,6 @@ void ExportRoundTrips(GraphFixture &f, GraphFixture &g, GraphFixture &h) {
 }
 } // namespace
 
-// Whether the image's first channel sums higher than its third.
 bool FirstStronger(std::span<const std::byte> pixels) {
     uint64_t first = 0, third = 0;
     for (size_t i = 0; i + 4u <= pixels.size(); i += 4u) {
@@ -709,17 +667,16 @@ bool FirstStronger(std::span<const std::byte> pixels) {
     }
     return first > third;
 }
-// The mean difference of a byte between two images of one size.
 float MeanDifference(std::span<const std::byte> a, std::span<const std::byte> b) {
     uint64_t sum = 0;
     for (size_t i = 0; i < a.size(); ++i) sum += uint64_t(std::abs(int(a[i]) - int(b[i])));
     return float(sum) / float(a.size());
 }
-// The preview's image of the material, or of the first output of the node at the path in its graph, after the frames a UI would draw it in.
+// Return the UI preview of a material or the first output of a node at the given path.
 std::vector<std::byte> PreviewImage(Fixture &f, state::Entity material, std::span<const state::Entity> path = {}) {
     f.P->Settle();
     const mtl::Texture *image{};
-    // The preview draws once the pipelines it shades with have compiled.
+    // Wait for preview pipelines to compile before drawing.
     for (int frame = 0; frame < 8; frame += image != nullptr) {
         image = ShowMaterialPreview(f.R, material, path, {96u, 96u});
         SubmitViewports(f.R);
@@ -727,9 +684,8 @@ std::vector<std::byte> PreviewImage(Fixture &f, state::Entity material, std::spa
     }
     return ReadbackImageRgba8(f.R.Resources.get<const mtl::Context>(), *image, 0, 0, image->Extent);
 }
-// A material's preview draws it on each shape, each with its own image, and follows the material's edits.
-// A graph's read of a named attribute resolves on the preview's shape, which stores none, so it shows the read's default.
-// The document's bytes, sampler anisotropy and replay stay as they were.
+// Check distinct shapes and material edits while preserving document bytes, sampler anisotropy and replay.
+// Preview shapes lack named attributes and must use the read's default.
 void MaterialPreviews(GraphFixture &f) {
     boost::ut::test("material preview") = [&f] {
         const Scratch scratch{f, "preview"};
@@ -742,14 +698,13 @@ void MaterialPreviews(GraphFixture &f) {
             const auto document = f.P->History.MaterializeLive();
             shapes.push_back(PreviewImage(f, material));
             expect(f.P->History.MaterializeLive() == document);
-            // A viewport image holds blue first, and the material is red.
+            // Viewport bytes start with blue even for this red material.
             expect(!FirstStronger(shapes.back()));
         }
         for (size_t a = 0; a < shapes.size(); ++a)
             for (size_t b = a + 1u; b < shapes.size(); ++b) expect(shapes[a] != shapes[b]);
         SetField(f, material, Offset(&PBRMaterial::BaseColorFactor), vec4{.1f, .1f, .9f, 1.f});
         expect(FirstStronger(PreviewImage(f, material)));
-        // The document's cube stores "tint", and its anisotropic filtering leaves its default.
         const auto built = Build(f, TintCube(AttributeDomain::Vertex));
         MaterialView(f);
         f.Do(action::object::AddMaterial{0u, built.Mesh});
@@ -767,8 +722,8 @@ void MaterialPreviews(GraphFixture &f) {
         f.ValidateReplay();
     };
 }
-// A node's preview draws its first output as a color at the shape's center, through the sRGB transfer: a number as a gray, and a vector's first three components as red, green and blue.
-// A node without such an output has no preview, and the material's preview draws lit again afterwards.
+// Check sRGB output at the center for scalar gray and the first three vector components as RGB.
+// Unsupported outputs skip the node preview.
 void ValuePreviews(GraphFixture &f) {
     struct Value {
         mx::Type Type;
@@ -802,21 +757,21 @@ void ValuePreviews(GraphFixture &f) {
             const auto *center = &image[(side / 2u * side + side / 2u) * 4u];
             for (size_t c = 0; c < 3u; ++c) {
                 const float encoded = std::pow(value.Color[c], 1.f / 2.2f);
-                // A viewport image holds blue first.
+                // The viewport uses blue-first channel order.
                 expect(std::abs(int(center[2u - c]) - int(std::lround(encoded * 255.f))) <= 1) << std::format("type {} channel {}: {} for {}", uint32_t(value.Type), c, int(center[2u - c]), std::lround(encoded * 255.f));
             }
         }
         const std::array surface{SurfaceNodeOf(f.R, material)};
         expect(!HasPreviewValue(f.R, material, surface));
-        // The material's preview draws lit again, as its first image within the noise of its rays.
+        // Allow ray noise when comparing the restored lit preview with its original.
         expect(MeanDifference(PreviewImage(f, material), lit) < 2.f);
         f.Audit();
         f.ValidateReplay();
     };
 }
 
-// Each material of MaterialX's example documents of the shaders MeshEditor translates and of the material fixture stage loads without a report, finds every texture it reads, and renders in raster and ray traced views with the lobes its values make live.
-// Written as MaterialX and loaded again, it is the same document and renders the same image.
+// Check MaterialX examples and fixture materials for diagnostics, texture resolution and active lobes in raster and ray-traced views.
+// Require identical documents and images after reimport.
 void MaterialXDocuments(GraphFixture &f, GraphFixture &h) {
     const auto examples = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "lib/materialx/resources/Materials/Examples";
     const auto usd_fixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd";
@@ -836,7 +791,6 @@ void MaterialXDocuments(GraphFixture &f, GraphFixture &h) {
             auto materials = SortedEntities(f.R.view<const Material>());
             std::erase_if(materials, [&](state::Entity e) { return std::ranges::binary_search(before, e); });
             expect(!materials.empty());
-            // The scene that loads each written material holds the document's objects too.
             const Scratch document_scratch{h, std::format("document-{}-mtlx", path.stem().string())};
             MaterialCube(h, primitive::UVSphere{});
             LoadReporting(h, path);
@@ -858,9 +812,9 @@ void MaterialXDocuments(GraphFixture &f, GraphFixture &h) {
     }
 }
 
-// A kernel that integrates each OpenPBR lobe over the hemisphere at a roughness and view cosine, by quadrature and by its own samples.
-// Each case writes the integrals of the EON lobe of a white and a half-gray color with their closed-form albedos, of the fuzz distribution and its cosine moment, the sampled estimates of the gray EON albedo and of the fuzz cosine moment, the largest relative difference of a fuzz sample's probability from its distribution, and the relative error of the F82-tint Fresnel at its tint angle.
-// It then writes the GGX lobe's integrals against the weights of F0, F90 and the F82-tint coefficient in the tinted Fresnel, sampled by the lobe's half vectors, and the albedo table's three terms.
+// Integrate OpenPBR lobes by quadrature and sampling across roughness and view cosine.
+// Compare white and gray EON albedos, fuzz normalization, cosine moment and density, and F82-tint error at the tint angle.
+// Compare the GGX half-vector estimates for F0, F90 and F82 tint with the albedo table.
 constexpr std::string_view LobeKernel{R"(
 inline uint LobeHash(uint x) {
     x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
@@ -936,9 +890,8 @@ kernel void LobeIntegrals(uint i [[thread_position_in_grid]], device const float
 }
 )"};
 
-// Each OpenPBR lobe conserves energy over roughness and view angle: the white EON lobe integrates to one, the EON lobe's integral is its closed-form albedo, and the fuzz distribution integrates to one.
-// Each lobe's sampling converges to its integral, the fuzz sample's probability is its distribution, and the F82-tint Fresnel is the tinted Schlick Fresnel at its tint angle.
-// The tinted GGX lobe's reflected energy is the albedo table's F0, F90 and F82-tint terms, and a white base of any tint reflects at most all the light.
+// Require unit white EON albedo and fuzz integral, convergence to the reference integrals and agreement with tinted Schlick at the tint angle.
+// Check that a white base reflects at most the incident energy for each tint.
 void OpenPbrLobes(GraphFixture &f) {
     boost::ut::test("openpbr lobe furnace and sampling") = [&f] {
         const auto &ctx = f.R.Resources.get<const mtl::Context>();
@@ -986,9 +939,9 @@ void OpenPbrLobes(GraphFixture &f) {
             expect(std::abs(o[7] - o[5]) < 1e-2f) << at;
             expect(o[8] < 1e-3f) << at;
             expect(o[9] < 1e-5f) << at;
-            // The table stores half floats, which round its terms by up to two thousandths.
+            // Allow 0.002 for half-precision table rounding.
             expect(std::abs(o[10] - o[13]) < 1e-2f && std::abs(o[11] - o[14]) < 1e-2f && std::abs(o[12] - o[15]) < 1.5e-3f) << at;
-            // A white base's F82-tint coefficient is (1 - tint) * 7 / (6/7)^6, which the tint of one makes zero.
+            // A white base has F82 coefficient (1 - tint) * 7 / (6/7)^6, zero at unit tint.
             constexpr float F = 6.f / 7.f, F6 = F * F * F * F * F * F;
             for (const float tint : {0.f, .5f, 1.f}) {
                 const float b = (1.f - tint) * 7.f / F6;

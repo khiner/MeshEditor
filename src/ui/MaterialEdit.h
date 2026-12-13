@@ -9,8 +9,7 @@
 #include <format>
 
 namespace ui {
-// Edits fields of the material entity's record through UpdateMaterial actions.
-// The material's animation channels belong to its entity.
+// Use UpdateMaterial on the material entity that owns the animation channels.
 template<auto... Prefix>
 struct MaterialEdit : FieldWidgets<Prefix...> {
     MaterialEdit(state::Registry &r, state::Entity material) : R{r}, Material{material}, Index{r.get<const ::Material>(material).Index} {}
@@ -47,7 +46,6 @@ struct MaterialEdit : FieldWidgets<Prefix...> {
 MaterialEdit(state::Registry &, state::Entity) -> MaterialEdit<>;
 
 namespace detail {
-// Draws the image combo of the edited texture, with the label and help of the field that holds it.
 template<auto... Prefix>
 void DrawTextureSlot(MaterialEdit<Prefix...> &e, const char *label, const char *help) {
     std::vector<std::pair<uint32_t, std::string>> images;
@@ -88,7 +86,6 @@ void DrawTextureSlot(MaterialEdit<Prefix...> &e, const char *label, const char *
         return changed;
     });
 }
-// Draws the wrap modes, filters and decoding of the edited texture's read.
 template<auto... Prefix>
 void DrawTextureSampling(MaterialEdit<Prefix...> &e) {
     e.template Draw<&TextureInfo::Sampling>([](const char *, uint16_t &bits) {

@@ -9,16 +9,15 @@
 #include "selection/Selection.h"
 
 namespace action {
-// A field's byte range in its component, its path, and its spec, which takes the enclosing bounds when it has none.
+// Inherit enclosing bounds for fields without explicit limits.
 struct FieldRange {
     uint16_t Offset, Size;
     std::string Path;
     FieldSpec Spec;
-    // An enumerated field's values and their labels in declaration order, and empty for any other field.
+    // Return values and labels in declaration order or an empty list for non-enums.
     std::span<const uint32_t> Values{};
     std::span<const char *const> Labels{};
 };
-// An enumerated type's values as unsigned integers, in declaration order.
 template<typename E> inline constexpr auto EnumIntegers = [] {
     std::array<uint32_t, field::EnumCount<E>> out{};
     for (size_t i = 0; i < out.size(); ++i) out[i] = uint32_t(field::EnumValues<E>[i]);
@@ -95,7 +94,7 @@ struct UpdateTraits<C> : ComponentUpdateTraits<C> {
     }
 };
 
-// A bone delta edits the active bone, and a selection edit fans out to the selected bones.
+// Apply bone deltas to the active bone and selection edits to selected bones.
 template<>
 struct UpdateTraits<BoneDelta> : ComponentUpdateTraits<BoneDelta> {
     static state::Entity Active(const state::Registry &r) {
@@ -109,7 +108,7 @@ struct UpdateTraits<BoneDelta> : ComponentUpdateTraits<BoneDelta> {
     }
 };
 
-// A pose edit writes the values the pose derives from.
+// Update the underlying values used to derive the pose.
 template<>
 struct UpdateTraits<PosedLocal> : ComponentUpdateTraits<PosedLocal> {
     static void Write(state::Registry &r, state::Entity e, uint16_t offset, const void *src, size_t size) {

@@ -11,7 +11,6 @@
 #include <variant>
 #include <vector>
 
-// MaterialX node definitions: declarations, implementations and graph definitions.
 namespace mx {
 enum class Type : uint8_t {
     Boolean,
@@ -31,23 +30,21 @@ enum class Type : uint8_t {
     VolumeShader,
     LightShader,
     Material,
-    // The type of a node with several outputs.
     MultiOutput,
 };
 std::string_view Name(Type);
-// The 32-bit words of a value of the type, or zero for a type with no Metal value.
+// Return the 32-bit word count or zero for types without Metal values.
 uint32_t Words(Type);
-// The Metal type of a value of the type, or empty for a type with no Metal value.
+// Return an empty name for types without Metal values.
 std::string_view MetalType(Type);
 
-// A literal: the 32-bit words of its components in file order, or the text of a string or filename.
-// A boolean is one word holding zero or one.
+// Store components in file order, booleans as one word (0 or 1) and strings and filenames as text.
 using Value = std::variant<std::vector<uint32_t>, std::string>;
 
 struct Port {
     std::string Name;
     mx::Type Type;
-    // The value an unconnected input takes, or zero when the file gives none.
+    // Unspecified defaults are zero.
     Value Default;
     bool Uniform;
     std::vector<std::string> EnumNames;
@@ -63,20 +60,19 @@ struct Declaration {
     std::vector<Port> Inputs, Outputs;
 };
 
-// An implementation as one expression, in which `{{input}}` stands for an input's value.
+// Substitute input values for {{input}}.
 struct InlineExpression {
     std::string Source;
-    std::vector<uint32_t> Definitions; // The math library definitions it names and the operators on its port types, as indices into Library::Definitions
+    std::vector<uint32_t> Definitions; // Library::Definitions indices of math references and port operators.
 };
 // An implementation as a function taking the inputs in declaration order, then a reference for each output.
 struct FunctionCall {
     std::string Function;
     std::vector<uint32_t> Definitions; // The function's overloads, as indices into Library::Definitions
 };
-// MeshEditor implements the declaration itself, since it reads the evaluation point, a texture, screen-space derivatives or a whole stored field, or passes a string, filename, shader or material.
-// Function and its overloads in Definitions are the MaterialX function that MeshEditor's implementation calls, for a node that has one.
-// Their textures are OpImageSampler values, and their texture coordinates have V up over images whose first row is the top.
-// A function that takes derivatives takes each value parameter's values at the point's two neighbors after it, which give them.
+// Native nodes can call a MaterialX function with overloads indexed by Definitions.
+// Use OpImageSampler with V up and the top row first.
+// Derivative calls pass each value parameter followed by its x and y neighbors.
 struct Native {
     std::vector<uint32_t> Definitions{};
     std::string Function{};
@@ -92,32 +88,29 @@ struct InterfaceInput {
 };
 using Source = std::variant<Value, NodeOutput, InterfaceInput>;
 
-// The color space of an image encoded with the sRGB transfer function and Rec. 709 primaries.
+// sRGB transfer with Rec. 709 primaries.
 inline constexpr std::string_view SrgbTexture = "srgb_texture";
-// The MaterialX name of a color space by its Color Interop Forum name or MaterialX alias, as MaterialX's color management maps them, with the names of data that holds no color reading as raw.
-// Any other name is its own MaterialX name.
+// Resolve Color Interop Forum names and MaterialX aliases, map non-color data to raw and preserve unknown names.
 std::string SpaceName(std::string_view interop);
 std::string_view ColorInteropName(std::string_view space);
 std::span<const std::string_view> LinearRec709Spaces();
-// The color in the working space, linear Rec. 709, converted from its color space as the library's conversion nodes convert it, or none for a space they do not convert.
-// The working space and the spaces of data that hold no color give the color unchanged.
+// Return linear Rec. 709 or no value for unsupported conversions, preserving working-space colors and raw data.
 std::optional<std::array<float, 3>> ToLinearRec709(std::string_view space, std::array<float, 3>);
 // Converts packed RGBA pixels in place, preserving alpha.
 bool ToLinearRec709(std::string_view space, std::span<float> rgba);
 struct GraphInput {
     uint32_t Input; // Input index in the node's declaration
     mx::Source Source;
-    std::string ColorSpace{}; // The color space a filename input's image decodes from, or empty for the working space
+    std::string ColorSpace{}; // Source space for filename inputs or empty for the working space.
     bool operator==(const GraphInput &) const = default;
 };
 struct GraphNode {
     std::string Name;
     uint32_t Declaration;
-    std::vector<GraphInput> Inputs; // The inputs the graph sets, which leaves the rest at their defaults
-    std::vector<GraphInput> Extensions{}; // The inputs of ExtensionInputs of the node that it sets, by index into them, which a MaterialX document leaves out
+    std::vector<GraphInput> Inputs; // Omitted inputs use defaults.
+    std::vector<GraphInput> Extensions{}; // ExtensionInputs indices omitted from MaterialX documents.
     bool operator==(const GraphNode &) const = default;
 };
-// A graph definition in terms of other nodes.
 struct Graph {
     std::string Name;
     std::vector<GraphNode> Nodes;
@@ -130,7 +123,7 @@ using Implementation = std::variant<Native, InlineExpression, FunctionCall, Grap
 // A top-level function, structure, constant or macro of a function file ported to Metal.
 struct Definition {
     std::string Text;
-    std::vector<uint32_t> Uses; // The earlier definitions its text names, as indices into Library::Definitions
+    std::vector<uint32_t> Uses; // Dependencies by earlier Library::Definitions index.
 };
 
 struct Library {
@@ -138,18 +131,16 @@ struct Library {
     std::vector<Implementation> Implementations; // By declaration index
     std::map<std::string, std::vector<uint32_t>, std::less<>> DeclarationsByNode; // In load order, after the node's default version
     std::map<std::string, uint32_t, std::less<>> DeclarationsByName;
-    std::vector<GraphNode> GeomProps; // The node that reads each geometric property, named for the property
-    std::vector<Definition> Definitions; // The math library's, then each function file's after those of the files it includes, each file's in text order
+    std::vector<GraphNode> GeomProps;
+    std::vector<Definition> Definitions; // Math first, then files after includes in source order.
 };
 
-// Loads the declarations, graph definitions and GLSL implementations of each library folder.
-// Fails when a declaration has no implementation, or a graph definition and another implementation.
+// Load library declarations, graphs and GLSL, rejecting missing implementations and competing graph definitions.
 std::expected<Library, std::string> Load(std::span<const std::filesystem::path> folders);
 
 // MaterialX's stdlib, cmlib, nprlib, pbrlib, bxdf and translation nodes with MeshEditor's own nodes, and any added folders, loaded on first use.
 const Library &Libraries();
-// Adds a folder Libraries() loads after MeshEditor's own nodes, when called before its first use.
-// Tests add nodes the app does not ship.
+// Register extra folders before first use to load them after MeshEditor's nodes.
 void AddLibraryFolder(std::filesystem::path);
 
 struct TypedInput {
@@ -157,14 +148,14 @@ struct TypedInput {
     mx::Type Type;
 };
 std::span<const uint32_t> NodeDeclarations(const Library &, std::string_view node);
-// The index of the declaration's input of the name, or its input count where it has none.
+// Return the input index or input count when absent.
 uint32_t PortOf(const Declaration &, std::string_view input);
-// Whether the declaration's outputs are `output`, or several for MultiOutput, or any when it is not given.
+// Match the specified type, multiple outputs for MultiOutput or any outputs when unspecified.
 bool OutputsMatch(const Declaration &, std::optional<Type> output);
-// The first declaration of `node` that has each given input with its type and, when given, the output type.
+// Return the first declaration matching all supplied input names, input types and optional output type.
 std::optional<uint32_t> FindDeclaration(const Library &, std::string_view node, std::span<const TypedInput> inputs, std::optional<Type> output = {});
 
-// A material as a MaterialX document: a surface shader whose inputs hold values or read the outputs of one node graph, and the surface material of that shader.
+// Surface shader inputs use literals or outputs of a single node graph.
 struct SurfaceInput {
     std::string Name;
     mx::Type Type;
@@ -173,16 +164,16 @@ struct SurfaceInput {
 };
 struct MaterialDocument {
     std::string Name;
-    std::string Shader{"ND_gltf_pbr_surfaceshader"}; // The surface shader's declaration
-    mx::Graph Graph; // A node graph whose nodes name their declarations
-    std::vector<std::pair<std::string, Type>> Outputs; // The name and type of each graph output
-    std::vector<SurfaceInput> Surface; // The inputs the shader sets, which leaves the rest at their defaults
-    std::vector<SurfaceInput> Extensions; // The values of the surface shader's extension inputs that the material sets, which a MaterialX document leaves out
+    std::string Shader{"ND_gltf_pbr_surfaceshader"};
+    mx::Graph Graph;
+    std::vector<std::pair<std::string, Type>> Outputs;
+    std::vector<SurfaceInput> Surface;
+    std::vector<SurfaceInput> Extensions; // MaterialX omits these shader extension values.
     bool operator==(const MaterialDocument &) const = default;
 };
-// The glTF material properties gltf_pbr has no input for, each by the name and type such an input would have.
+// Additional named glTF properties outside gltf_pbr.
 inline constexpr std::array GltfExtensionInputs{TypedInput{"dispersion", Type::Float}, TypedInput{"diffuse_transmission", Type::Float}, TypedInput{"diffuse_transmission_color", Type::Color3}};
-// The editable material inputs surface_unlit has no input for.
+// Extra editable inputs for surface_unlit.
 inline constexpr std::array UnlitExtensionInputs{
     TypedInput{"alpha_cutoff", Type::Float},
     TypedInput{"alpha_mode", Type::Integer},
@@ -190,18 +181,16 @@ inline constexpr std::array UnlitExtensionInputs{
     TypedInput{"metallic", Type::Float},
     TypedInput{"roughness", Type::Float},
 };
-// The magnification, minification and mip filters of a sampler, which image's one filtertype has no input for, each "nearest" or "linear", and the mip filter also "none".
+// Each sampler filter accepts nearest or linear, plus none for mip filtering, beyond image's single filtertype.
 inline constexpr std::array ImageExtensionInputs{TypedInput{"magfilter", Type::String}, TypedInput{"minfilter", Type::String}, TypedInput{"mipfilter", Type::String}};
-// The extension inputs of the node.
 constexpr std::span<const TypedInput> ExtensionInputs(std::string_view node) {
     if (node == "gltf_pbr") return GltfExtensionInputs;
     if (node == "surface_unlit") return UnlitExtensionInputs;
     if (node == "image") return ImageExtensionInputs;
     return {};
 }
-// The document of the material, holding before it each element of `definitions`.
+// Write definitions before the material.
 std::string WriteMaterial(const Library &, const MaterialDocument &, std::span<const xml::Element> definitions = {});
-// The definitions a document needs for the declarations of MeshEditor's own nodes among `declarations`: each declaration, and the graph defining it with the definitions that graph needs.
-// Fails for a declaration whose implementation is MeshEditor's own code, which other MaterialX readers lack.
+// Include custom declarations and their transitive graph definitions or fail for native implementations unavailable to other readers.
 std::expected<std::vector<xml::Element>, std::string> OwnDefinitions(const Library &, std::span<const uint32_t> declarations);
 } // namespace mx

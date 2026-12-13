@@ -11,39 +11,35 @@
 #include "state/DirtySet.h"
 #include "state/Registry.h"
 
-// The use of a scene subgraph. Persistent, always on an object of type Empty.
-// The object places the subgraph's objects at its transform, each as a Derived entity of the object's block.
-// A placed entity shows each value of its source that it does not store.
-// It stores each value whose references map to other entities of the same placement, the values the port values set, and the state the systems derive for it.
-// It shares what its source refers to: the geometry it draws, its materials and its armature.
+// Persist Instance on Empty objects and place subgraph objects as Derived entities relative to the Empty.
+// Inherit source values except remapped references, port overrides and derived state.
+// Share source geometry, materials and armature.
 struct Instance {
     state::Entity SubgraphEntity{state::Null};
-    std::vector<graph::PortValue> PortValues; // Its own value of each port that has one, sorted by port id
+    std::vector<graph::PortValue> PortValues; // Local overrides sorted by port ID
 };
 
-// One node of what a document object places: an object of a scene subgraph or a part of one, at any depth of the subgraphs its objects' Instances and graphs place, or a placement of an object's graph.
-// A node with a mesh draws it in an instance slot of each of its entities, and a node without one only places the nodes below it.
+// Include nested objects, parts and graph placements.
+// Allocate one instance slot per entity only for nodes with a mesh.
 struct PlacedNode {
-    state::Entity Source; // The object or part, or the object whose graph's placement the node is
-    state::Entity MeshEntity{state::Null}; // The mesh the node draws, or null
-    uint32_t Parent{InvalidOffset}; // The node it composes under, or InvalidOffset for the frame of the placement it belongs to or for a part with no parent
-    uint32_t At{InvalidOffset}; // The index of the source's graph placement the node is, OwnPlacement for an object's own placement, or InvalidOffset for the source itself
-    uint32_t Placer{InvalidOffset}; // The node whose Instance or placement places the node's subgraph, or InvalidOffset for the subgraph the nodes start from
+    state::Entity Source; // Object, part or owner of the placement
+    state::Entity MeshEntity{state::Null};
+    uint32_t Parent{InvalidOffset}; // Parent index or InvalidOffset for the placement frame or an unparented part
+    uint32_t At{InvalidOffset}; // Graph placement index, OwnPlacement for the object's placement or InvalidOffset for the source
+    uint32_t Placer{InvalidOffset}; // Placing node or InvalidOffset for the outermost subgraph
     bool operator==(const PlacedNode &) const = default;
 };
-// The At of the node of an object's own graph placement, whose index is the placement of the entity.
+// Use the entity's placement index for OwnPlacement.
 inline constexpr uint32_t OwnPlacement = InvalidOffset - 1u;
-// Whether the node's entities compose under the block's object: it has no parent node, and it is a placement or an object.
 inline bool UnderObject(const state::Registry &r, const PlacedNode &node) { return node.Parent == InvalidOffset && (node.At != InvalidOffset || r.all_of<ObjectKind>(node.Source)); }
-// Derived on a document object that places entities: the first slot of its block, and the block's nodes, whose Parent and Placer index these nodes.
-// The block holds the entity of node `k` at placement `p` at offset `k * Count + p`, so each node's entities are one run.
-// A node's children are the nodes whose Parent it is, and a placement's roots are its entities of the nodes UnderObject gives.
+// Index node k at placement p by k * Count + p in the object's Derived block.
+// Parent and Placer index nodes and UnderObject identifies placement roots.
 struct PlacedEntities {
     uint32_t First;
     std::vector<PlacedNode> Nodes;
-    std::vector<uint32_t> FirstChild{}, NextSibling{}; // Each node's first child and next sibling among its parent's children, or InvalidOffset
+    std::vector<uint32_t> FirstChild{}, NextSibling{}; // InvalidOffset marks absent children or siblings
 };
-// Calls `fn` with each root of the object's block, by placement and then by node.
+// Visit roots in placement order then node order.
 void ForEachPlacedRoot(const state::Registry &r, state::Entity object, auto &&fn) {
     const auto *placed = r.try_get<const PlacedEntities>(object);
     if (!placed) return;
@@ -55,92 +51,73 @@ void ForEachPlacedRoot(const state::Registry &r, state::Entity object, auto &&fn
     }
 }
 
-// The changes publication reads, which it empties.
-// Structure holds the entities whose parent, kind, geometry or references changed, and the objects whose Instance changed.
-// Subgraphs holds the subgraphs whose items or interface changed.
-// Ported holds the entities whose value of a type that a port value sets changed.
-// Placements holds the meshes whose graphs' placements changed.
+// Consume changes at publication and track structural, subgraph, port value and placement updates separately.
 struct InstanceChanges {
     state::DirtySet Structure, Subgraphs, Ported, Placements;
-    std::vector<state::TypeId> PortedTypes; // The types Ported tracks, sorted
-    std::vector<state::Entity> Made; // The objects whose publication made a block since their slots last allocated, sorted
-    bool Uses{}; // Whether an Instance or an Instance on Points node changed since the last collection of unplaced subgraphs
+    std::vector<state::TypeId> PortedTypes; // Sorted component types tracked by Ported
+    std::vector<state::Entity> Made; // Sorted owners of blocks created since slot allocation
+    bool Uses{}; // Instance or Instance on Points changes since collecting unused subgraphs
 };
 void Reset(InstanceChanges &, state::Registry &);
 void RegisterInstances(state::Registry &);
-// Brings the block of each object that a change reached up to date, or of each placing object with `all`, and destroys each block whose object no longer places it.
+// Refresh affected blocks or all placing objects with `all` and remove obsolete blocks.
 void PublishSubgraphInstances(state::Registry &, bool all);
-// Destroys the blocks the objects hold.
 void DestroyBlocksOf(state::Registry &, std::span<const state::Entity> objects);
-// Destroys each unplaced subgraph that no Instance and no Instance on Points node uses, with its items.
+// Delete unused unplaced subgraphs with their contents after checking both Instance and Instance on Points references.
 void CollectUnplacedSubgraphs(state::Registry &);
 
-// The objects the scene subgraph holds, through its nested subgraphs, sorted.
+// Return sorted objects including nested subgraphs.
 std::vector<state::Entity> SubgraphObjects(const state::Registry &, state::Entity subgraph);
-// The objects of the scene subgraph with their parts, sorted.
-// An object's parts are its descendants that are no items of a scene's graph, and its armature's joints.
+// Include non-item descendants and armature joints as parts in sorted order.
 std::vector<state::Entity> SubgraphClosure(const state::Registry &, state::Entity subgraph);
-// The objects with their parts, sorted.
+// Include parts in sorted order.
 std::vector<state::Entity> ObjectsWithParts(const state::Registry &, std::vector<state::Entity> objects);
-// The object with its descendants and their parts, sorted.
+// Include descendants and their parts in sorted order.
 std::vector<state::Entity> ObjectClosure(const state::Registry &, state::Entity object);
-// The subgraph that holds the item, or null for an item of a scene's or the document's own graph.
+// Return null for direct scene or document items.
 state::Entity SubgraphHolding(const state::Registry &, state::Entity item);
-// The scene subgraphs the object uses: an Instance's subgraph, and the subgraph of each Instance on Points node of the geometry it draws.
+// Include Instance and geometry graph Instance on Points references.
 std::vector<state::Entity> UsedSubgraphs(const state::Registry &, state::Entity object);
-// Whether an item of the holder that uses the subgraph would place itself.
-// It would where the subgraph, through the subgraphs its items use at any depth, is the holder or a subgraph the holder is inside.
+// Check for direct or nested placement of the holder or any containing subgraph.
 bool UseRecurses(const state::Registry &, state::Entity used, state::Entity holder);
-// Whether a use of the subgraph places the object, at any depth of the subgraphs its objects use.
+// Include nested placements at any depth.
 bool SubgraphPlaces(const state::Registry &, state::Entity subgraph, state::Entity object);
-// Whether an Instance or an Instance on Points node uses the scene subgraph.
+// Check both Instance and Instance on Points uses.
 bool SubgraphInstanced(const state::Registry &, state::Entity subgraph);
-// Whether the entity is a subgraph of a scene's graph, or one the document keeps for its Instances.
+// Include scene subgraphs retained by the document for instances.
 bool IsSceneSubgraph(const state::Registry &, state::Entity);
 
-// The Instance's own value of the port, or null.
 const graph::NumericValue *PortValueOf(const Instance &, uint16_t port_id);
-// Sets the own value of the port on the object's Instance.
 void SetInstancePortValue(state::Registry &, state::Entity object, uint16_t port_id, graph::NumericValue);
-// Where a placed entity is: the object whose block holds it, its placement and its node in the object's PlacedEntities.
+// Locate the owner, placement and node index within PlacedEntities.
 struct PlacedAt {
     state::Entity Owner;
     uint32_t Placement, Node;
     const PlacedEntities *Placed;
 };
-// Where the entity is placed, or nullopt for an entity no block holds.
 std::optional<PlacedAt> PlacedAtOf(const state::Registry &, state::Entity);
-// The source a placed entity shows, or the entity itself.
+// Return the source or the entity itself outside a placement.
 state::Entity PlacedSource(const state::Registry &, state::Entity);
-// The entity of the object's block that stands for the source in the scope of the node `placer` at the placement, or the source itself where the block has none.
+// Resolve the source at the specified placement within `placer` or return the original source.
 state::Entity PlacedFor(const state::Registry &, state::Entity object, state::Entity source, uint32_t placement = 0, uint32_t placer = InvalidOffset);
-// Whether the parent is the child, is below it, or is at or below an object whose Instance places the child.
+// Detect self-parenting and cycles through descendants or instancing ancestors.
 bool ParentCycle(const state::Registry &, state::Entity child, state::Entity parent);
 
-// Adds an Empty with an Instance of the scene subgraph and the port values, and returns it.
 state::Entity AddInstance(state::Registry &, state::Entity subgraph, const ObjectCreateInfo &, std::vector<graph::PortValue> = {});
-// Makes objects of the object's own from the sources its Instance places, with its port values set, as the items of a new subgraph of the object's scene.
-// It removes the Instance and returns the subgraph.
-// Each new object takes its own copy of the resources it shared with its source.
-// The new object for an object with an Instance has an Instance of the same subgraph with the same port values.
-// It reports a failure and returns null for an object that has no Instance or is not placed in a scene.
+// Replace an in-scene Instance with a subgraph of independent copies with overrides applied.
+// Preserve nested instances and their port values and report failure with null for invalid targets.
 state::Entity MakeInstanceUnique(state::Registry &, state::Entity object);
-// A duplicate of each group's objects with their parts, as independent objects, in each group's order.
-// A group's first object is its root, whose duplicate stands at the root's world transform, and each other object is below an object of the group, whose duplicate its own hangs below.
-// A linked duplicate draws its source's geometry and poses its source's armature, and any other duplicate has its own.
+// Duplicate groups in order with roots first, preserving root world transforms and descendant parenting.
+// Share geometry and armatures only for linked duplicates.
 std::vector<std::vector<state::Entity>> DuplicateObjects(state::Registry &, std::span<const std::vector<state::Entity>> groups, bool linked);
-// Moves a scene subgraph to the document: its items leave their scenes and stay for the objects that place them.
+// Retain the subgraph and its items in the document outside scene membership for existing placements.
 void UnplaceSubgraph(state::Registry &, state::Entity subgraph);
-// Whether each object's block holds exactly the nodes of what it places, at each of its placements, with the sources as bases.
-// Each placed entity also stores each value with references as its source's value mapped to the entities of its placement, stores each value a port value sets with the port's value, and shows each other value of its source.
+// Verify block nodes and placement counts against sources and check mapped references, overrides and inherited values.
 bool BlocksSettled(const state::Registry &);
 
-// The placements of the graph of the object's geometry, or null.
 const graph::GraphPlacements *PlacementsOf(const state::Registry &, state::Entity object);
-// The document objects that draw one of the sorted meshes, in index order.
+// Require sorted meshes and return drawing document objects in index order.
 std::vector<state::Entity> ObjectsDrawing(const state::Registry &, std::span<const state::Entity> meshes);
-// The nodes the scene subgraph places.
 std::vector<PlacedNode> DeriveSubgraphNodes(const state::Registry &, state::Entity subgraph);
-// The object an entity's selection follows, and the placement of that object it belongs to or InvalidOffset for the object itself.
-// A placed entity follows the object whose block holds it, at its placement where that object's graph places it, and any other entity follows itself.
+// Resolve placed selections to the block owner and optional placement or use the original entity with InvalidOffset.
 std::pair<state::Entity, uint32_t> SelectionOwner(const state::Registry &, state::Entity);

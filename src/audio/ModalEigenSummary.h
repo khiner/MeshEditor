@@ -1,7 +1,6 @@
 #pragma once
 
-// Stores raw eigenpairs sampled at excitation positions and the material used for the solve.
-// modal::RescaleModes re-derives ModalModes for material edits that scale the FEM matrices.
+// Use the original sampled eigenpairs and material to rescale modes after proportional FEM matrix changes.
 struct ModalEigenSummary : fastfem::ModalEigenSummary {
     size_t OperatorHash{};
     size_t ModalConfigHash{};

@@ -164,7 +164,6 @@ inline ExtrasLineVertex ExtrasLineVertexAt(OverlayJob job, uint line, uint end, 
     return LightHaloVertex(local, end);
 }
 
-// Returns one extra-line endpoint in clip space.
 inline ExtrasLineVertex ExtrasLineClipVertex(
     const thread Scene &scene, constant OverlayJobDrawPushConstants &pc,
     OverlayJob job, uint line, uint end, thread float4 &clip

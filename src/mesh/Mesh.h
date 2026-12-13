@@ -49,7 +49,6 @@ using HH = Handle<tag::Halfedge>;
 using EH = Handle<tag::Edge>;
 using FH = Handle<tag::Face>;
 
-// A record's live handles in one domain, ascending.
 template<typename H>
 struct HandleRange {
     struct Iterator {
@@ -102,8 +101,7 @@ static constexpr uint32_t InvalidStoreId{~0u};
 
 struct MeshStore;
 
-// A record's connectivity: each domain's table entries, which resolve its handles to arena addresses, and the arenas' values at those addresses.
-// Every argument and stored reference is a record-relative handle.
+// Use record-relative handles for arguments and stored references and resolve addresses through domain tables.
 struct MeshConnectivity {
     std::span<const uint32_t> VertexTable, HalfedgeTable, EdgeTable, FaceTable;
     std::span<const MeshElementBlock> VertexBlocks, HalfedgeBlocks, EdgeBlocks, FaceBlocks;
@@ -123,13 +121,13 @@ struct MeshConnectivity {
     he::HH Opposite(he::HH hh) const { return {OppositeValues[HalfedgeAddress(*hh).Value()]}; }
     he::EH Edge(he::HH hh) const { return {HalfedgeEdgeValues[HalfedgeAddress(*hh).Value()]}; }
     he::HH EdgeHalfedge(uint32_t edge) const { return {EdgeHalfedgeValues[EdgeAddress(edge).Value()]}; }
-    // A face's loop range [first, end) belongs to that face alone.
+    // Each face owns its half-open loop range.
     uvec2 FaceRange(uint32_t face) const { return FaceRangeValues[FaceAddress(face).Value()]; }
     he::HH FaceHalfedge(uint32_t face) const { return {FaceRange(face).x}; }
-    // The vertex's run of fan items: the first and the count.
+    // Fan offset and count.
     uvec2 Incoming(he::VH v) const { return VertexCornerValues[VertexAddress(*v).Value()]; }
 
-    // The halfedge's face, or empty for a wire corner.
+    // Wire corners have no face.
     he::FH FaceOf(he::HH hh) const { return {HalfedgeFaceValues[HalfedgeAddress(*hh).Value()]}; }
 
     he::HH Next(he::HH hh) const {
@@ -147,7 +145,6 @@ struct MeshConnectivity {
     }
 };
 
-// Borrows connectivity and vertex data from MeshStore.
 struct Mesh {
     using VH = he::VH;
     using HH = he::HH;
@@ -166,7 +163,7 @@ struct Mesh {
     uint32_t FaceOrdinal(FH f) const;
     uint32_t FaceCount() const { return C.FaceCount; }
     uint32_t HalfEdgeCount() const { return C.HalfedgeCount; }
-    // The halfedges number twice the edges and every face corner has an opposite.
+    // Require two halfedges per edge and an opposite for each face corner.
     bool HasClosedSurface() const { return FaceCount() && uint64_t(HalfEdgeCount()) == 2ull * EdgeCount() && !C.UnpairedCornerCount; }
 
     const MeshStore &GetStore() const { return *Store; }
@@ -192,12 +189,10 @@ private:
     MeshConnectivity C{};
 };
 
-// Whether the entity is a mesh entity, which holds a geometry graph.
 bool HasMesh(const state::Registry &, state::Entity);
-// Whether an instance of the entity draws a mesh record: a cooked mesh entity's, or the record a graph's instances place.
+// Include graph outputs and instanced records.
 bool DrawsMesh(const state::Registry &, state::Entity);
-// The store record an entity's instances draw: its evaluated graph output, its owned record, or the vertex record of a bone or joint.
+// Resolve graph outputs, owned records and bone or joint vertex records.
 std::optional<uint32_t> DrawnStoreId(const state::Registry &, state::Entity);
-// TryGetMesh returns empty for an entity drawing no mesh record.
 Mesh GetMesh(const state::Registry &, state::Entity);
 std::optional<Mesh> TryGetMesh(const state::Registry &, state::Entity);

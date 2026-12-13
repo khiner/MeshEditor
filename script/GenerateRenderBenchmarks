@@ -161,7 +161,6 @@ def cross(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple
 
 
 def camera_rotation(position: tuple[float, float, float], target: tuple[float, float, float]) -> list[float]:
-    # glTF cameras look down local -Z with local +Y up.
     z = normalize(tuple(position[i] - target[i] for i in range(3)))
     x = normalize(cross((0.0, 1.0, 0.0), z))
     y = cross(z, x)
@@ -524,7 +523,7 @@ def generate_deformation(profile: Profile, output: Path) -> dict:
     })
 
 
-# These cases share one fixed dataset, so corpus images and timings exercise identical geometry.
+# Use identical geometry for corpus images and timings.
 OVERLAY_CASES = [
     {"id": "axes", "camera": "Axes", "selectAll": True},
     {"id": "overview", "camera": "Overview", "selectAll": True, "display": "bounds,face-normals,vertex-normals", "action": "playback", "captureFrames": 12},
@@ -575,7 +574,7 @@ def generate_overlays(output: Path) -> dict:
         asset["nodes"].append({"name": name, "mesh": len(asset["meshes"])})
         asset["meshes"].append({"name": name, "primitives": [primitive]})
 
-    # Two linked skin instances put bone X-ray behind a cube and exercise mirrored bone winding.
+    # Two linked skins test bone X-ray through a cube and mirrored winding.
     skinned = dict(box)
     skinned["attributes"] = dict(box["attributes"])
     position_accessor = buffer.accessors[box["attributes"]["POSITION"]]

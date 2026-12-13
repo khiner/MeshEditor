@@ -18,7 +18,7 @@ void SolveEdgeCurve(uint n,bool closed,device const float *knots,device float *u
         return;
     }
     // Solve xyz together.
-    // The fourth lane solves the rank-one correction for the cyclic matrix; open chains have zero endpoint curvature.
+    // Use the fourth lane for cyclic rank-one correction and zero endpoint curvature on open chains.
     float previous_upper=0.f;
     float4 previous_rhs=0.f;
     for (uint k=0u;k<n;++k) {
@@ -61,8 +61,8 @@ float3 SampleEdgeCurve(uint n,uint segment,float target,bool cubic,device const 
     return a+dt*(slope+dt*(c+dt*(last-c)/(3.f*h)));
 }
 
-// One invocation per independent chain: a linear sweep measures arc length, solves the natural/periodic cubic, and samples in increasing distance order.
-// Only handle metadata comes from the host; all geometry stays in GPU buffers.
+// Solve one natural or periodic cubic per chain and sample in increasing arc length order.
+// Upload only handle metadata and keep geometry in GPU buffers.
 kernel void SpaceEvenlyGather(
     uint i [[thread_position_in_grid]],
     device const BindlessSet &b [[buffer(BufferIndex_Bindless)]],

@@ -199,7 +199,7 @@ struct PipelineScope {
     }
 };
 
-// Replays a node from its parent's state, returning an action error or the first track whose stamp differs.
+// Replay from the parent and report the action error or first differing track.
 std::string ReplayStep(History &history, const HistoryNode &node) {
     const auto replayed = history.Callbacks.Replay(history, history.ActionsOf(node), history.WorkspacesOf(node));
     if (!replayed) return replayed.error();
@@ -271,17 +271,15 @@ void ReleaseNode(History &history, uint32_t node) {
     n.Hot.reset();
     std::erase(history.HotNodes, node);
 }
-// Holds the live state as the snapshot of the node, which holds none.
 void PinNode(History &history, uint32_t node) {
     history.Nodes[node].Hot = history.Pin();
     history.HotNodes.push_back(node);
 }
 
-// Ends the lineage at the node, whose ancestors' redo children then lead to it.
-// The walk stops at the first ancestor on the lineage, whose own ancestors already lead to it.
+// Update redo links up to the first ancestor already on the active branch.
 void SelectLineage(History &history, uint32_t node) {
     auto &lineage = history.Lineage;
-    // A depth the lineage did not reach holds no node until the walk fills it.
+    // Leave unvisited depths empty until traversal reaches them.
     lineage.resize(history.Nodes[node].Depth + 1u, ~0u);
     for (auto child = node; lineage[history.Nodes[child].Depth] != child;) {
         lineage[history.Nodes[child].Depth] = child;
@@ -298,7 +296,6 @@ void SetPresent(History &history, uint32_t node) {
     history.Nodes[node].LastVisited = ++history.VisitCounter;
 }
 
-// Release descendant snapshots and detach those nodes from the history tree.
 void DropDescendants(History &history, uint32_t node) {
     auto pending = history.Nodes[node].Children;
     history.Nodes[node].Children.clear();
@@ -321,7 +318,7 @@ void DropDescendants(History &history, uint32_t node) {
     }
 }
 
-// The tree distance from the node to the present, through its nearest ancestor on the lineage.
+// Measure distance to the present through the nearest common ancestor.
 uint32_t PresentDistance(const History &history, uint32_t node) {
     auto x = node;
     while (history.Nodes[x].Depth >= history.Lineage.size() || history.Lineage[history.Nodes[x].Depth] != x) x = *history.Nodes[x].Parent;
@@ -346,7 +343,6 @@ std::string StreamError(History &history) {
     return {};
 }
 
-// Flush every open stream to the OS and report the first failure.
 std::string Flush(History &history) {
     for (auto &stream : history.Streams) {
         if (stream.is_open()) stream.flush();
@@ -378,7 +374,7 @@ std::string CloseStreams(History &history) {
     return error;
 }
 
-// Reports the write that fails a stream, which stays failed until it closes.
+// Report the first failed write because the stream stays failed until close.
 void Append(History &history, size_t file, std::span<const std::byte> bytes) {
     auto &stream = history.Streams[file];
     const bool good = bool(stream);
@@ -490,7 +486,7 @@ bool ReadProject(History &history, const std::filesystem::path &dir, uint64_t &t
                 kept.Roots.push_back(root);
             }
             if (std::ranges::any_of(kept.Tracks, [&](uint32_t track) { return track >= history.Tracks.size(); })) break;
-            // A kept state whose content a partial write lost stays unresolved.
+            // A partial write can leave a retained state unresolved.
             if (std::ranges::all_of(kept.Roots, resolvable)) history.Kept.insert_or_assign(state, std::move(kept));
         } else if (kind == RecordKind::State) {
             HistoryNode state;
@@ -558,8 +554,8 @@ bool ReadProject(History &history, const std::filesystem::path &dir, uint64_t &t
     return !history.Nodes.empty();
 }
 
-// Build the tree of an actions log, whose nodes have no state and whose root is the only baseline.
-// Actions log format: [u64 magic][u32 node count][u32 present], then per node its optional parent and actions.
+// Actions logs start with [u64 magic][u32 node count][u32 present], then optional parent and actions per node.
+// Only the root is a replay baseline and all nodes start without stored state.
 bool ReadActions(History &history, const std::filesystem::path &dir) {
     std::vector<std::byte> bytes;
     if (!ReadFile(dir / History::ActionsLogName, bytes)) return false;
@@ -622,7 +618,6 @@ bool AdoptProject(History &history, History &candidate) {
     return true;
 }
 
-// Visit changed leaves, validating that the stored tree fits its target length.
 bool DiffManifest(History &history, std::ifstream &nodes, size_t track, Hash128 root, uint64_t limit, auto &&visit) {
     auto &trie = TrieOf(history, TrackAt(history, track));
     if (limit > SlotSpan(trie.Levels)) return false;
@@ -685,7 +680,7 @@ std::expected<void, std::string> ApplyLoad(History &history, uint32_t node, cons
     const auto &n = history.Nodes[node];
     const auto restored = RunPipeline(history, [&](size_t i) { LoadTrack(history, i, n.Stamps[i].Length, plan); });
     if (!restored) return restored;
-    // Values that decode to other encodings load a state other than the recorded one.
+    // Require the decoded value to reproduce its recorded bytes.
     for (size_t i = 0; i < history.Tracks.size(); ++i) {
         if (CurrentStamp(history, i) != n.Stamps[i]) return std::unexpected{history.Tracks[i].Name + ": cold load verification failed"};
     }
@@ -703,8 +698,7 @@ void AppendContent(History &history, History::ContentLog &log, Hash128 hash, std
     log.Size += ContentHeader + payload.size();
 }
 
-// Persists the live manifest node of the hash at the indexed position, with the nodes and leaves under it the logs lack.
-// Indexed roots have indexed descendants.
+// Persist missing descendants with each new manifest node so every indexed root has a complete subtree.
 void PersistLiveSubtree(History &history, auto &owner, uint64_t length, Hash128 hash, uint32_t level, uint64_t index) {
     if (hash == Hash128{} || history.NodeLog.Idx.contains(hash)) return;
     const auto children = owner.Trie.ChildrenAt(level, index, length);
@@ -727,12 +721,11 @@ Hash128 BuildManifest(History &history, size_t track) {
     });
 }
 
-// The manifest hash of each interior node a version walked within its length, which every version sharing the node persists alike.
+// Versions sharing an interior node within their lengths use the same manifest hash.
 using PersistedNodes = std::unordered_map<const Node *, Hash128>;
 
-// Persist a pinned version's content and return its manifest root.
-// The version's owned leaves and the manifest nodes above them join the content logs, and the subtrees it shares with live content persist from live data.
-// The walk reuses the nodes an earlier version persisted against the same live state.
+// Return the pinned version's manifest root after writing missing owned leaves and their ancestors.
+// Use live data for shared subtrees and reuse nodes persisted against the same live state.
 Hash128 PersistVersion(History &history, size_t track, const Version &v, PersistedNodes &persisted) {
     return With(history, TrackAt(history, track), [&](auto &owner) {
         owner.Settle();
@@ -746,15 +739,15 @@ Hash128 PersistVersion(History &history, size_t track, const Version &v, Persist
             if (hash != Hash128{} && !history.NodeLog.Idx.contains(hash)) AppendContent(history, history.NodeLog, hash, manifest.View());
             return hash;
         };
-        // The live slot's hash, which the version shares, or none beyond either length.
+        // Share the live slot hash only within both lengths.
         const auto live_slot = [&](uint64_t slot) {
             if (slot >= limit || slot >= live_limit || slot >= trie.SlotHashes.size() || trie.SlotHashes[slot].State != LiveTrie::SlotState::Value) return Hash128{};
             const auto hash = trie.SlotHashes[slot].H;
             if (!history.LeafLog.Idx.contains(hash)) AppendContent(history, history.LeafLog, hash, owner.Read(slot));
             return hash;
         };
-        // The manifest hash of the live slots under a trie level, bounded by the version's length.
-        // A subtree within both lengths, or any subtree while the lengths agree, is the live manifest node.
+        // Reuse the live manifest for subtrees within both lengths or when the lengths match.
+        // Limit other subtrees to the version length.
         const auto live_subtree = [&](this auto &&self, uint32_t level, uint64_t base) -> Hash128 {
             if (base >= limit) return {};
             if (level == 0) return live_slot(base);
@@ -769,8 +762,8 @@ Hash128 PersistVersion(History &history, size_t track, const Version &v, Persist
             for (uint64_t digit = 0; digit < Fanout; ++digit) children[digit] = self(level - 1, base + digit * SlotSpan(level - 1));
             return record(level - 1, children);
         };
-        // `present` is the node the live trie holds at the same position, or null where the live trie holds none.
-        // A node the live trie also holds there has only aliased leaves, so its subtree is the live manifest node.
+        // present is the live node at this position, or null.
+        // A shared node aliases all live leaves and can reuse the live manifest.
         const auto walk = [&](this auto &&self, const Node *n, const Node *present, uint32_t level, uint64_t base) -> Hash128 {
             if (base >= limit) return {};
             if (n == present) return live_subtree(level, base);
@@ -843,15 +836,13 @@ std::expected<void, std::string> RestoreNode(History &history, uint32_t node) {
     return restored ? restored : failed(restored.error());
 }
 
-// The nearest node at or above `node` that has state.
 std::optional<uint32_t> StateOrigin(const History &history, uint32_t node) {
     std::optional<uint32_t> origin = node;
     while (origin && history.Nodes[*origin].Stamps.empty()) origin = history.Nodes[*origin].Parent;
     return origin;
 }
 
-// Replay each node below `origin` down to `node` from `origin`'s live state, or from the empty state when it is absent.
-// Persist, pin and record the content of each replayed node.
+// Replay from origin's live state or the empty state through node, persisting and pinning each result.
 std::expected<void, std::string> ReplayPath(History &history, std::optional<uint32_t> origin, uint32_t node) {
     std::vector<uint32_t> path;
     for (auto id = std::optional{node}; id != origin; id = history.Nodes[*id].Parent) path.push_back(*id);
@@ -955,7 +946,7 @@ void RecordKept(History &history, Hash128 state, KeptState kept) {
     history.Kept.emplace(state, std::move(kept));
 }
 
-// Copies the manifest node of the hash, with the nodes and leaves under it that the logs of `to` lack, from the logs `from` reads, and returns whether `from` held them all.
+// Copy missing manifest nodes and leaves from the source logs and return false for incomplete source data.
 bool CarrySubtree(History &to, StateReader &from, Hash128 hash) {
     if (hash == Hash128{} || to.NodeLog.Idx.contains(hash)) return true;
     uint8_t level;
@@ -1141,7 +1132,7 @@ uint32_t History::Commit(std::string label, std::vector<std::byte> actions, std:
     const auto stamps = CurrentStamps(*this);
     if (stamps == Nodes[*Present].Stamps) {
         for (auto id : workspaces) ReleaseWorkspace(id);
-        Adopt(*this, *Nodes[*Present].Hot); // Release redundant copies for equal state.
+        Adopt(*this, *Nodes[*Present].Hot);
         return *Present;
     }
     const auto adopt = [&](uint32_t node) {
@@ -1376,7 +1367,7 @@ bool History::Open(const std::filesystem::path &dir, const HistoryPosition *posi
         candidate.Present = candidate.FindPosition(*position);
         if (candidate.Present) SelectLineage(candidate, *candidate.Present);
     }
-    // The present node replays from its nearest ancestor with state, which loads from the content logs.
+    // Replay the present node from its nearest ancestor with stored state in the content logs.
     const auto origin = candidate.Present ? StateOrigin(candidate, *candidate.Present) : std::nullopt;
     LoadPlan plan;
     if (!candidate.Present || (origin && !PrepareLoad(candidate, *origin, plan))) {
@@ -1391,7 +1382,7 @@ bool History::Open(const std::filesystem::path &dir, const HistoryPosition *posi
     }
     if (!CheckIO(*this, OpenStreams(candidate.Streams, candidate.StreamBuffers, dir, false))) return false;
     if (!pages) {
-        // The actions log becomes a tree log of nodes without state.
+        // Convert actions into tree records without stored state.
         Append(candidate, FileTree, std::as_bytes(std::span{&TreeMagic, 1u}));
         candidate.PersistWorkspaces();
         for (auto i = uint32_t{0}; i < candidate.Nodes.size(); ++i) AppendTreeRecord(candidate, i ? RecordKind::Action : RecordKind::Root, candidate.Nodes[i].Parent, NodePayload(candidate, candidate.Nodes[i]));

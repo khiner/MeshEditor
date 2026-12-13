@@ -3,8 +3,8 @@
 #include "gpu/BindlessBindings.h"
 #include "gpu/FragmentList.h"
 
-// The nearest four surfaces stay in raster-depth order, where a greater depth is nearer.
-// Deeper layers keep their coverage and mean radiance in a weighted tail.
+// Sort the nearest four surfaces by raster depth, with larger values closer to the camera.
+// Accumulate coverage and weighted mean radiance for deeper layers.
 constant uint TransparencyLayers = 4u;
 struct TransparencyValues {
     half4 Colors [[raster_order_group(0)]][TransparencyLayers];
@@ -44,7 +44,6 @@ inline bool TransparencyBefore(float depth, half4 color, float other_depth, half
     return false;
 }
 
-// Stores a layer of color premultiplied by its alpha.
 inline TransparencyStore StoreTransparencyLayer(TransparencyValues values, half4 incoming, float depth) {
     for (uint i = 0; i < TransparencyLayers; ++i) {
         if (TransparencyBefore(depth, incoming, values.Depths[i], values.Colors[i])) {
@@ -60,7 +59,7 @@ inline TransparencyStore StoreTransparencyLayer(TransparencyValues values, half4
     if (isfinite(depth)) {
         const float alpha = float(incoming.a);
         if (alpha > 0.0f) {
-            // Optical density supplies both the color weight and total transmittance, keeping the explicit image block within Metal's 64-byte sample limit.
+            // Use optical density for color weighting and transmittance to fit Metal's 64-byte sample limit.
             const float weight = -log(max(1.0f - alpha, 1e-6f));
             const float total = float(values.Tail.a) + weight;
             const float3 mean = mix(float3(values.Tail.rgb), float3(incoming.rgb) / alpha, weight / total);
@@ -75,8 +74,8 @@ inline TransparencyStore StoreTransparency(TransparencyValues values, float4 col
     return StoreTransparencyLayer(values, half4(float4(color.rgb * color.a, color.a)), depth);
 }
 
-// Lists each transparent fragment in front of the opaque surfaces by its triangle's key under its pixel, for the kernels that compute its pattern's inputs and shade it.
-// The count includes a fragment past the lists' capacity, which the lists leave out.
+// List visible transparent triangle keys per pixel for pattern evaluation and shading.
+// Count overflowing fragments even when the list has no space to store them.
 [[early_fragment_tests]] fragment void TransparentListFragment(
     float4 position [[position]],
     uint key [[primitive_id]],
@@ -86,14 +85,13 @@ inline TransparencyStore StoreTransparency(TransparencyValues values, float4 col
     ListFragment(BindlessBufferMutable(uint, bindless, view.FragmentListSlot), view, uint2(position.xy), key);
 }
 
-// Writes the dispatch arguments of the entries the fragment lists hold.
 kernel void FragmentListArguments(device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]], constant SceneViewUBO &view [[buffer(BufferIndex_SceneView)]]) {
     device uint *words = BindlessBufferMutable(uint, bindless, view.FragmentListSlot);
     words[1] = (min(words[0], view.FragmentCapacity) + FragmentThreadgroup - 1u) / FragmentThreadgroup;
     words[2] = words[3] = 1u;
 }
 
-// Stores the color the shading kernel wrote to a transparent fragment's entry, which its triangle's key finds in its pixel's list, in its pixel's transparency layers.
+// Resolve each triangle key in its pixel list and store the shaded color in the corresponding transparency layer.
 // A negative alpha marks a fragment without coverage, and a fragment the lists left out stores nothing.
 fragment TransparencyStore TransparentCompositeFragment(
     float4 position [[position]],
@@ -120,8 +118,8 @@ fragment half4 TransparencyResolveFragment(
     return half4(CompositeTransparency(values, float4(background), transmittance));
 }
 
-// Resolves the transparent layers over the background, with their light the mean of the refinement frames' light, which `mean` holds.
-// The layers' coverage is the same in every frame, so the mean of their composite over black is the composite of their mean light.
+// Resolve over the background using mean layer lighting across refinement frames.
+// Constant coverage makes the mean composite over black equal to compositing the mean light.
 fragment half4 TransparencyResolveMeanFragment(
     TransparencyValues values [[imageblock_data]],
     half4 background [[color(0), raster_order_group(0)]],

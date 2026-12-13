@@ -11,22 +11,20 @@
 #include <string>
 #include <vector>
 
-// The sound of a prim as custom attributes in MeshEditor's own `mesheditor:` namespace, one namespace per audio component, read into the values of those components in MeshEditor's frame and units.
+// Use one mesheditor: subnamespace per audio component and convert to MeshEditor units and axes.
 namespace usd {
 struct Scene;
 struct Conversion;
 
-// A file that plays at a mesh vertex.
 struct SoundSample {
     uint32_t Vertex; // Ordinal
     std::string File; // Resolved
 };
-// The audio components of a scene node, whose vertex references are vertex ordinals of its mesh.
 struct SceneSound {
     uint32_t Node;
     std::optional<AcousticMaterial> Material{};
-    std::optional<ContactSurface> Surface{}; // With no image in its normal texture
-    std::string SurfaceNormalFile{}; // Resolved, empty for a surface without a normal texture
+    std::optional<ContactSurface> Surface{}; // Image stored separately
+    std::string SurfaceNormalFile{}; // Resolved path or empty without a normal texture
     HeldImage SurfaceNormalImage{};
     std::optional<ModalModes> Modes{};
     std::optional<fastfem::MassProperties> Mass{};
@@ -36,11 +34,10 @@ struct SceneSound {
     std::vector<SoundSample> Samples{};
 };
 
-// A prim with sound, with its scene node.
 struct SoundPrim {
     Prim P;
     uint32_t Node;
 };
-// Reads the sound of the prims into the scene, and reports what the components cannot hold in its problems.
+// Report unsupported audio data in scene problems.
 void ReadAudio(const Stage &, const Conversion &, std::span<const SoundPrim>, Scene &);
 } // namespace usd

@@ -43,7 +43,7 @@ scene.eevee.fast_gi_thickness_near = 0.1
 scene.eevee.ray_tracing_options.resolution_scale = "4" if grid == "quarter" else "2"
 scene.eevee.shadow_ray_count = int(shadows)
 scene.eevee.ray_tracing_options.trace_max_roughness = 0.5
-# Match Material Preview: forest HDRI, unit intensity, no punctual lights.
+# Match Material Preview with the forest HDRI at unit intensity and punctual lights disabled.
 for obj in scene.objects:
     if obj.type == "LIGHT":
         obj.hide_render = True
@@ -219,7 +219,7 @@ def draw(offscreen, pose, image_render=False):
     bpy.context.view_layer.update()
     view = (conversion @ Matrix(pose["cameraToWorld"])).inverted()
     projection = Matrix(pose["projection"])
-    # Blender's draw API accepts OpenGL clip depth; Metal remapping is internal.
+    # Blender accepts OpenGL clip depth and converts it to Metal internally.
     projection[2] = 2 * projection[2] - projection[3]
     offscreen.draw_view3d(
         scene,
@@ -233,7 +233,7 @@ def draw(offscreen, pose, image_render=False):
         is_image_render=image_render,
     )
     with offscreen.bind():
-        # Synchronize using one pixel, without a full-frame readback in the timed region.
+        # Read one pixel to synchronize during timing.
         gpu.state.active_framebuffer_get().read_color(0, 0, 1, 1, 4, 0, "FLOAT")
 
 

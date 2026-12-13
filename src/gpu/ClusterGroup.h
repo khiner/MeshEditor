@@ -2,7 +2,7 @@
 
 #include "gpu/Types.h"
 
-// Stores conservative mesh-space bounds and monotonic accumulated simplification error for one cluster group.
+// Store conservative bounds in mesh space.
 // Contained member spheres and monotonic error produce a crack-free projected-error cut.
 struct ClusterGroup {
     vec3 Center DEFAULT();

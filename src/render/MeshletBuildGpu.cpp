@@ -120,7 +120,7 @@ uint64_t SourceBuildWords(const MeshStore &meshes, const MeshletBuildSource &sou
 void ValidateSources(const MeshStore &meshes, std::span<const MeshletBuildSource> sources) {
     const auto &render = meshes.Render();
     // Validate every borrowed binding before releasing any destination.
-    // A fragment must never own or destroy its parent's primitive/LOD records.
+    // Keep primitive and LOD record ownership with the parent.
     std::unordered_map<const MeshStore::Record *, uint32_t> destinations;
     for (const auto &source : sources) {
         if (!source.Destination || source.Topology > 2u) throw std::invalid_argument("Meshlet build requires a destination and triangle, line or point topology.");
@@ -189,7 +189,7 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
         if (i == 0u || sources[i].Destination != sources[i - 1u].Destination) destinations.push_back({i, 1u});
         else ++destinations.back().Count;
     }
-    // Fragments already know their primitive counts; canonical builds gather them.
+    // Gather primitive counts only for canonical builds.
     const bool owned = std::ranges::all_of(sources, [](const auto &source) { return source.Owner != nullptr; });
     membership.ReserveAdditional(MeshletBuildScratchWords(meshes, sources));
     {
@@ -234,9 +234,7 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
     }
     job_buffer.SetUsedSize(BytesOf(jobs).size());
     job_buffer.Update(BytesOf(jobs));
-    // Each stage dispatches all independent jobs together.
-    // Tiles carry only job/local-group metadata.
-    // Geometry and sort state stay in GPU arenas.
+    // Store only job and local group metadata in tiles and keep geometry and sort state in GPU arenas.
     enum Domain : uint32_t { MembershipDomain,
                              InputDomain,
                              InitDomain,
@@ -299,7 +297,7 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
     }
     render.MeshletTriangleIds.ReserveAdditional(triangle_ids);
     render.MeshletLocalTriangles.ReserveAdditional(local_triangles);
-    // A fragment's payload runs append to the ranges of its render owner, and a canonical destination's fill fresh ranges of exactly their size.
+    // Append fragment payloads to owner ranges and allocate exact new ranges for canonical destinations.
     const auto payload_owner = [&](Range group) -> MeshStore::Record & { return sources[group.Offset].Owner ? *sources[group.Offset].Owner : *sources[group.Offset].Destination; };
     // Store destination payload offsets relative to the payload owner ranges.
     struct PayloadRuns {
@@ -368,8 +366,7 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
     job_buffer.Update(BytesOf(jobs));
     {
         const profile::CpuScope phase{"MeshletConstruct"};
-        // The production build is one submission.
-        // Profiling splits a build without an owner into its major GPU phases, so a load regression has an owner.
+        // Use one submission in production and split ownerless builds by GPU phase during profiling.
         const auto profile_phase = [&](std::string_view name) {
             if (!profile::Enabled || owned) return;
             const profile::CpuScope timed{name};
@@ -536,7 +533,7 @@ void BuildGpuMeshlets(state::Registry &r, mtl::ComputeChain &chain, std::span<Me
     if (sources.empty()) return;
     const auto &meshes = r.Resources.get<const MeshStore>();
     ValidateSources(meshes, sources);
-    // Keep every topology of an owner in the same chunk: releasing or publishing that owner again in a later chunk would discard its earlier outputs.
+    // Keep each owner's topologies together to prevent later chunks from discarding earlier results.
     struct Group {
         std::vector<MeshletBuildSource> Sources;
         uint64_t Words{};

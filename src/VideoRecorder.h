@@ -9,10 +9,10 @@ struct ComputePipeline;
 } // namespace mtl
 struct WavWriter;
 
-// Record a fixed viewport region as an HEVC video, with mono AAC audio when the audio sample rate is nonzero, or mono float audio to a .wav path.
-// Video frames are 10-bit 4:2:2 with an even width, so a region of odd width leaves out its last column.
-// Equal frames and audio write equal files.
-// IsActive is false when startup fails.
+// Record 10-bit 4:2:2 HEVC with optional mono AAC at a nonzero sample rate, or mono float audio for .wav.
+// Video omits the last column of odd-width regions.
+// Identical inputs produce identical files.
+// IsActive remains false on startup failure.
 struct VideoRecorder {
     // `yuv` writes the captured region into the planes of a video frame.
     VideoRecorder(
@@ -27,13 +27,12 @@ struct VideoRecorder {
 
     void CaptureFrame(const mtl::Texture &);
 
-    // Capture mono frames at the configured sample rate.
     void CaptureAudio(std::span<const float>);
 
     bool IsActive() const { return Wav || Video; }
     uint64_t CapturedFrameCount() const { return FrameCount; }
 
-    // Finish the file. Later captures do nothing, and the frame count remains.
+    // Finish recording and preserve the frame count across subsequent ignored captures.
     void Stop();
 
     // Return whether any recording failed during this process.
@@ -51,5 +50,5 @@ private:
     uint64_t FrameCount{0};
 
     std::filesystem::path FinalPath;
-    std::unique_ptr<WavWriter> Wav; // Writes an audio-only recording.
+    std::unique_ptr<WavWriter> Wav;
 };

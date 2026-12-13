@@ -15,20 +15,17 @@ struct ElementSetRef {
     auto operator<=>(const ElementSetRef &) const = default;
 };
 
-// A block that gained elements in one insertion, with the slots it gained.
 struct ElementBlockGain {
     uint32_t Block;
     std::array<uint32_t, MeshElementBlockWords> Added;
 };
-// The handles of one insertion and the blocks that gained them.
 struct ElementInsert {
     ElementHandleRange Handles;
     std::vector<ElementBlockGain> Blocks;
 };
 
-// A domain owns geometry once in 256-slot blocks with live masks, written on the CPU and read by kernels.
-// A set's table run names the block of each of its local blocks, so a record-relative handle resolves to an arena address through its set's table.
-// A Derived index of each set's blocks with free slots, ordered by their longest free run, places insertions.
+// Map record-relative handles through a per-set table to 256-slot arena blocks with CPU-written live masks.
+// Index free blocks by longest available run for insertion.
 template<typename T, uint32_t Size = MeshElementBlockSize>
 struct ElementArena {
     static constexpr uint32_t BlockSize = Size, BlockWords = (Size + 31u) / 32u;
@@ -50,15 +47,14 @@ struct ElementArena {
     }
     uint32_t Capacity() const { return Blocks.HighWaterMark() * BlockSize; }
     uint32_t Count(ElementSetRef set) const { return set ? Set(set).Count : 0u; }
-    // The set's table entries in local block order, InvalidOffset at a local block without a block.
+    // Return entries in local order with InvalidOffset for absent blocks.
     std::span<const uint32_t> Entries(ElementSetRef set) const {
         if (!set) return {};
         const auto &header = Set(set);
         return Table.Get({header.First, header.BlockCount});
     }
-    // The bound of the set's handles.
     uint32_t HandleBound(ElementSetRef set) const { return set ? Set(set).BlockCount * BlockSize : 0u; }
-    // One past the set's last live handle, or zero without one.
+    // Return one past the last live handle or zero for an empty set.
     uint32_t LiveBound(ElementSetRef set) const {
         if (!set || !Set(set).Count) return 0u;
         const auto entries = Entries(set);
@@ -71,22 +67,16 @@ struct ElementArena {
         }
         return 0u;
     }
-    // The set's table run in the table arena.
     SlotOffset TableRef(ElementSetRef set) const { return {Table.Buffer.Slot, set ? Set(set).First : 0u}; }
-    // The set headers and table runs kernels resolve a set's index through.
     SetArenaSlots Slots() const { return {Sets.Buffer.Slot, Table.Buffer.Slot, Blocks.Buffer.Slot}; }
-    // The arena address of one of the set's handles.
     ElementAddress Address(ElementSetRef set, ElementHandle handle) const { return Resolve<BlockSize>(Entries(set), handle); }
-    // Whether the handle names a live element of the set.
     bool Contains(ElementSetRef set, ElementHandle handle) const { return set && Contains(Entries(set), handle); }
-    // Whether the handle names a live element of the set whose table entries are `entries`.
     bool Contains(std::span<const uint32_t> entries, ElementHandle handle) const {
         const auto local = handle.Value / BlockSize, slot = handle.Value % BlockSize;
         return local < entries.size() && entries[local] != InvalidOffset && (Blocks.Get({entries[local], 1u})[0].Live[slot / 32u] >> (slot % 32u) & 1u);
     }
-    // Visits the arena address runs of the set's `count` handles from `first`, one run per local block.
+    // Visit one arena range per local block for the requested handles.
     void ForEachAddressRun(ElementSetRef set, ElementHandle first, uint32_t count, auto &&visit) const { ForEachAddressRun(Entries(set), first, count, visit); }
-    // Visits those runs of a set whose table entries are `entries`.
     static void ForEachAddressRun(std::span<const uint32_t> entries, ElementHandle first, uint32_t count, auto &&visit) {
         for (auto h = first.Value; h < first.Value + count;) {
             const auto end = std::min(first.Value + count, (h / BlockSize + 1u) * BlockSize);
@@ -102,7 +92,7 @@ struct ElementArena {
         if (header.Count && !(header.Flags & 1u)) throw std::invalid_argument("Element set has no dense view.");
         return {Table.Get({header.First, 1u})[0] * BlockSize, header.Count};
     }
-    // Visits the set's blocks in local order, including its first block when it contains no element.
+    // Visit blocks in local order including an empty first block.
     void ForEachBlock(ElementSetRef set, auto &&visit) const {
         if (!set) return;
         const auto blocks = Blocks.Buffer.template GetSpan<MeshElementBlock>();
@@ -110,14 +100,13 @@ struct ElementArena {
             if (b != InvalidOffset) visit(b, blocks[b]);
         }
     }
-    // Visits the live slots of one block in ascending order.
     void ForEachSlot(uint32_t block, auto &&visit) const {
         const auto &members = Blocks.Get({block, 1})[0];
         for (uint32_t w = 0u; w < BlockWords; ++w) {
             for (auto bits = members.Live[w]; bits; bits &= bits - 1u) visit(w * 32u + uint32_t(std::countr_zero(bits)));
         }
     }
-    // Visits the set's live handles in ascending order with their addresses.
+    // Visit live handles and their addresses in ascending handle order.
     void ForEach(ElementSetRef set, auto &&visit) const {
         ForEachBlock(set, [&](uint32_t b, const auto &block) {
             for (uint32_t w = 0u; w < BlockWords; ++w) {
@@ -136,7 +125,6 @@ struct ElementArena {
         if (range.Count) Buffer.SetUsedSize(std::max(Buffer.UsedSize, (uint64_t(range.Offset) + range.Count) * sizeof(T)));
     }
 
-    // A dense set whose first `count` handles are live.
     ElementSetRef Create(uint32_t count = 0) {
         auto block_allocation = Blocks.BeginAllocation();
         auto set_allocation = Sets.BeginAllocation();
@@ -159,9 +147,8 @@ struct ElementArena {
         return set;
     }
 
-    // Insert count live elements and return their handles and changed blocks.
-    // Create a dense set when absent.
-    // Without list, require consecutive handles; otherwise store nonconsecutive handles in list.
+    // Create a dense set if absent and return inserted handles and changed blocks.
+    // Require consecutive handles unless `list` can receive separate handles.
     ElementInsert Insert(ElementSetRef &set, uint32_t count, BufferArena<uint32_t> *list) {
         ElementInsert result;
         if (!count) return result;
@@ -232,9 +219,8 @@ struct ElementArena {
         return result;
     }
 
-    // Clears the live bits the sparse work table names, keyed by the set's local blocks, and returns the ascending blocks it names.
-    // Blocks left empty leave the set, except its first block.
-    // Work naming a local block the set lacks or a slot outside its handles is rejected before any write.
+    // Validate all block and slot references before writing and return affected blocks in ascending order.
+    // Release empty blocks except the first.
     std::vector<uint32_t> Erase(ElementSetRef set, const mtl::Buffer &storage, ElementWork work)
         requires(Size == MeshElementBlockSize)
     {
@@ -264,7 +250,7 @@ struct ElementArena {
         return ClearSlots(set, std::move(cleared), 0u);
     }
 
-    // Retires the sets, whose ascending blocks the caller compiled.
+    // Supply blocks in ascending order.
     void Destroy(std::span<const ElementSetRef> sets, std::span<const uint32_t> blocks) {
         if (sets.empty()) return;
         std::vector<uint32_t> owners;
@@ -277,7 +263,7 @@ struct ElementArena {
         }
         if (!std::ranges::is_sorted(owners)) std::ranges::sort(owners);
         if (std::ranges::adjacent_find(owners) != owners.end()) throw std::invalid_argument("Repeated owner in element retirement.");
-        // The free-slot index is ordered by owner: unlink each retiring owner run once.
+        // Unlink each retiring owner once from the owner-ordered free index.
         ForEachIndexRun(owners, [&](size_t first, size_t count) {
             Available.erase(Available.lower_bound({owners[first], 0u, 0u}), Available.lower_bound({owners[first] + uint32_t(count), 0u, 0u}));
         });
@@ -297,8 +283,8 @@ struct ElementArena {
         });
     }
 
-    // A set whose blocks are fresh and consecutive in table order, with `live` holding each block's live mask words and no live handle at or past `bound`.
-    // The set is dense when its live handles are the first `bound`.
+    // Allocate consecutive blocks in table order and require all live handles below `bound`.
+    // A dense set uses every handle below `bound`.
     ElementSetRef CreateLive(std::span<const uint32_t> live, uint32_t bound) {
         std::vector<MeshElementBlock> members(live.size() / BlockWords);
         std::vector<uint32_t> locals(members.size());
@@ -310,20 +296,19 @@ struct ElementArena {
         }
         return CloneMembership({.Count = count, .BlockCount = uint32_t(members.size()), .Flags = uint32_t(count == bound)}, locals, [&](uint32_t i) { return members[i]; });
     }
-    // Import/current count-scatter emission consumes a dense view of a new set.
+    // Count and scatter during import require a dense view of the new set.
     ElementSetRef Allocate(uint32_t count) {
         if (!count) return {};
         return Create(count);
     }
-    // A set with the source's table shape and live slots, its blocks fresh and consecutive in table order.
-    // Its handles name the same elements as the source's, so values copy without remapping.
+    // Copy live slots and table shape to consecutive blocks without remapping handles.
     ElementSetRef CloneMembership(ElementSetRef source) {
         if (!source) return {};
         const auto header = Set(source);
         const std::vector<uint32_t> from{Entries(source).begin(), Entries(source).end()};
         return CloneMembership(header, from, [&](uint32_t block) { return Blocks.Get({block, 1u})[0]; });
     }
-    // A set with the table shape and live slots of a header, its table entries and `block_of(block)` metadata, its blocks fresh and consecutive in table order.
+    // Allocate fresh consecutive blocks using the supplied table and `block_of` metadata.
     ElementSetRef CloneMembership(const MeshElementSet &header, std::span<const uint32_t> from, auto &&block_of) {
         const auto owned = uint32_t(std::ranges::count_if(from, [](uint32_t b) { return b != InvalidOffset; }));
         auto block_allocation = Blocks.BeginAllocation();
@@ -354,10 +339,9 @@ struct ElementArena {
         Buffer.Update(BytesOf(values), uint64_t(Dense(set).Offset) * sizeof(T));
         return set;
     }
-    // Keeps the first `used` handles of an insertion into the set, a run or listed in `list`, clears the others, and shrinks `inserted` to the used ones.
-    // A dense set's allocation is its only insertion, so it stays dense.
-    // Blocks left without elements leave the set, except its first block, and a set left without elements retires.
-    // Returns the ascending blocks that lost elements.
+    // Retain the first `used` handles, trim `inserted` and return affected blocks in ascending order.
+    // Release empty blocks except the first and retire empty sets.
+    // Dense sets remain dense after trimming their sole insertion.
     std::vector<uint32_t> Shrink(ElementSetRef &set, ElementHandleRange &inserted, std::span<const uint32_t> list, uint32_t used) {
         if (used >= inserted.Count) return {};
         std::vector<uint32_t> blocks;
@@ -384,8 +368,7 @@ struct ElementArena {
         }
         return blocks;
     }
-    // Clears the set's ascending live handles and returns the ascending blocks that lost them.
-    // Blocks left without elements leave the set, except its first block.
+    // Clear sorted handles and return affected blocks in ascending order, retaining the first block even if empty.
     std::vector<uint32_t> Erase(ElementSetRef set, std::span<const uint32_t> handles) {
         if (handles.empty()) return {};
         const auto entries = Entries(set);
@@ -401,14 +384,14 @@ struct ElementArena {
         }
         return ClearSlots(set, std::move(cleared), 0u);
     }
-    // Clears every live slot of the set's ascending blocks, which leave the set unless one is its first block.
+    // Clear sorted blocks and release all except the first.
     std::vector<uint32_t> Clear(ElementSetRef set, std::span<const uint32_t> blocks) {
         std::vector<std::pair<uint32_t, LiveMask>> cleared;
         cleared.reserve(blocks.size());
         for (const auto b : blocks) cleared.emplace_back(b, Blocks.Get({b, 1})[0].Live);
         return ClearSlots(set, std::move(cleared), 0u);
     }
-    // Gives the set an empty fresh block at each ascending local block it lacks, growing its table to cover them, and returns the blocks in that order.
+    // Allocate missing blocks in ascending local order, extending the table as needed.
     std::vector<uint32_t> Place(ElementSetRef set, std::span<const uint32_t> locals) {
         std::vector<uint32_t> added;
         if (locals.empty()) return added;
@@ -446,7 +429,7 @@ struct ElementArena {
         Indexed.clear();
         Available.clear();
     }
-    // Refreshes the free-run index of blocks whose metadata a history restore changed.
+    // Reindex blocks with restored metadata.
     void Reindex(Range blocks) {
         for (uint32_t b = blocks.Offset; b < blocks.Offset + blocks.Count; ++b) Index(b);
     }
@@ -460,12 +443,12 @@ struct ElementArena {
     mtl::Buffer Buffer;
     BufferArena<MeshElementBlock> Blocks;
     BufferArena<MeshElementSet> Sets;
-    BufferArena<uint32_t> Table; // Every set's table run
+    BufferArena<uint32_t> Table;
 
 private:
     using LiveMask = std::array<uint32_t, MeshElementBlockWords>;
     uint32_t PlannedBlocks{};
-    // Derived: the owner and longest free run each block is indexed under, and the indexed blocks ordered by owner, run and block.
+    // Order derived entries by owner, longest free run and block.
     std::vector<std::pair<uint32_t, uint32_t>> Indexed;
     std::set<std::array<uint32_t, 3>> Available;
 
@@ -482,7 +465,7 @@ private:
         for (const auto word : live) count += uint32_t(std::popcount(word));
         return count;
     }
-    // Calls visit(first, count) for each maximal run of dead slots in ascending order, stopping when it returns true.
+    // Visit maximal dead ranges as (first, count) in ascending order until the callback returns true.
     static void ForEachFreeRun(const LiveMask &live, auto &&visit) {
         uint32_t first = InvalidOffset;
         for (uint32_t i = 0u; i < BlockSize;) {
@@ -513,7 +496,6 @@ private:
         });
         return start;
     }
-    // Rederives a block's free-run index entry from its metadata.
     void Index(uint32_t b) {
         if (b >= Indexed.size()) Indexed.resize(b + 1u, {InvalidOffset, 0u});
         auto &entry = Indexed[b];
@@ -526,8 +508,8 @@ private:
         entry = {block.Owner, run};
         Available.insert({block.Owner, run, b});
     }
-    // Return blocks with free runs of at least minimum, ordered by run length, until their free capacity reaches slots.
-    // Entries that disagree with their block's metadata are refreshed first.
+    // Return qualifying blocks by increasing run length until free capacity reaches slots.
+    // Refresh stale entries first.
     std::vector<uint32_t> AvailableBlocks(ElementSetRef set, uint32_t minimum, uint32_t slots) {
         while (true) {
             std::vector<uint32_t> blocks, stale;
@@ -545,8 +527,7 @@ private:
             for (const auto b : stale) Index(b);
         }
     }
-    // Appends the table entries naming `blocks`, or InvalidOffset entries for an InvalidOffset offset, to the header's run, growing the run when full.
-    // Returns the local index of the first appended entry.
+    // Append table entries or InvalidOffset placeholders and return the first new local index.
     uint32_t Append(MeshElementSet &header, Range blocks) {
         const auto local = header.BlockCount;
         if (local + blocks.Count > header.Capacity) {
@@ -573,15 +554,15 @@ private:
         for (uint32_t i = 0u; i < blocks.Count; ++i) filled[i] = blocks.Offset + i;
         return local;
     }
-    // Clears the masked slots of the set's blocks, gives the set the flags, and returns the blocks in ascending order.
-    // Release empty blocks except the first, then trim empty trailing table entries.
+    // Clear masked slots, set flags and return sorted blocks.
+    // Release empty blocks except the first and trim trailing table gaps.
     std::vector<uint32_t> ClearSlots(ElementSetRef set, std::vector<std::pair<uint32_t, LiveMask>> cleared, uint32_t flags) {
         std::ranges::sort(cleared, {}, &std::pair<uint32_t, LiveMask>::first);
         auto header = Set(set);
         header.Flags = flags;
         std::vector<uint32_t> blocks, emptied;
         blocks.reserve(cleared.size());
-        // Consecutive blocks capture their metadata in one write.
+        // Capture consecutive block metadata in one write.
         for (size_t first = 0u; first < cleared.size();) {
             auto end = first + 1u;
             while (end < cleared.size() && cleared[end].first == cleared[end - 1u].first + 1u) ++end;
@@ -614,7 +595,7 @@ private:
         for (const auto b : blocks) Index(b);
         return blocks;
     }
-    // Each listed block's handles are checked against the set's table where the work is applied.
+    // Validate handles against the current table when applying the work.
     uint32_t CheckWork(const mtl::Buffer &storage, ElementWork work) const {
         if (work.Storage.Slot != storage.Slot || work.Storage.Slot == InvalidSlot || !std::has_single_bit(work.Capacity)) {
             throw std::invalid_argument("Element mutation requires a sparse work table in its supplied buffer.");

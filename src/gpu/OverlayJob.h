@@ -3,7 +3,7 @@
 #include "gpu/ExtrasLineKind.h"
 #include "gpu/OverlayJobKind.h"
 
-// Defines one persistent single-threadgroup procedural-line chunk with common visibility and indirect submission.
+// One threadgroup per persistent line segment batch shares visibility and indirect submission.
 struct OverlayJob {
     OverlayJobKind Kind DEFAULT();
     uint32_t InstanceIndex DEFAULT();

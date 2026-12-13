@@ -27,37 +27,35 @@
 
 struct RayGeometryCache;
 
-// An mtl::Gpu resource: the EEVEE lookup tables of res/eevee/utility.bin.
+// EEVEE lookup tables from res/eevee/utility.bin
 struct EeveeLut {
     explicit EeveeLut(const mtl::Context &);
     mtl::Texture Texture;
 };
 
-// The material records, one PBRMaterial per record index.
 // A registry owns its records, or borrows those of the registry whose materials it draws.
 struct MaterialRecords : mtl::Buffer {
     using mtl::Buffer::Buffer;
 };
 void Reset(MaterialRecords &, state::Registry &);
 
-// Derived: the per-scene bytes of a scene some viewport shows, on the scene entity.
+// Store SceneBuffers only on scenes visible in a viewport.
 struct SceneBuffers {
-    // One state byte per instance slot: the instance's base state, with the hidden bit also set when the instance is outside the scene.
-    // A slot without an instance holds zero, so a pass over every slot skips it.
+    // Store one state byte per instance slot with the hidden bit set outside the scene.
+    // Use zero for unused slots.
     mtl::Buffer States;
-    // The scene's lights that draw.
     mtl::Buffer Lights;
     // The link cell bit of each instance slot, empty when no light of the scene has a link.
     mtl::Buffer Links;
     uint32_t EnvironmentShadowCells{}; // The link cells the environment's shadow link excludes
     std::vector<std::string> UnlinkedCollections; // The links past the cell capacity, which act as if unlinked
-    // The PbrFeature bits of the lobes that the materials of the scene's shown instances make live, by their records and their computed inputs.
-    // Patterns is among them when a drawn material computes inputs.
+    // Compute PbrFeature bits from records and computed inputs of visible materials.
+    // Include Patterns for any visible material with computed inputs.
     PbrFeatureMask MaterialFeatures{};
 };
 
-// Per-instance GPU data behind one RangeAllocator, so every buffer shares the same instance offsets.
-// The instance operations in GpuBufferOps.h allocate, free and move slots here, in the slot owners and in each shown scene's states together.
+// Use one RangeAllocator for common offsets across instance buffers.
+// Update owners and shown scene states together with slots in GpuBufferOps.h.
 struct InstanceArena {
     InstanceArena(mtl::BufferContext &ctx);
 
@@ -72,7 +70,7 @@ struct InstanceArena {
     void Reset();
 
     mtl::Buffer TransformBuffer, BoundsBuffer, RecordBuffer;
-    // The entity whose render instance holds each slot, or null for a slot without an instance.
+    // Null for an unused slot
     std::vector<state::Entity> Owners;
     RangeAllocator Allocator;
 };
@@ -104,16 +102,16 @@ struct GpuBuffers {
     GpuBuffers(mtl::BufferContext &ctx, const mtl::Texture &eevee_lut);
     const RenderArenas *Render{};
 
-    mtl::BufferContext &Ctx; // The buffer context of the registry's bindless set.
+    mtl::BufferContext &Ctx;
     const mtl::Texture &EeveeLut;
 
-    // Every instance slot in drawing order, by descending object ID, so coplanar ties resolve the same way across loads.
+    // Draw by descending object ID for stable coplanar ties across loads.
     mtl::Buffer GpuInstanceSlots;
     BufferArena<mat4> ArmatureDeformBuffer{Ctx};
     BufferArena<float> MorphWeightBuffer{Ctx};
     InstanceArena Instances;
     BufferArena<uint32_t> InstanceMaterials{Ctx};
-    // The scenes holding SceneBuffers at the last sync of the shown scenes.
+    // Scenes with SceneBuffers at the previous sync
     uint32_t ShownSceneCount{};
 
     mtl::Buffer MeshletWorkRanges, MeshletWorkBlocks, MeshletWorkState, MeshletWorkDispatchArgs;
@@ -140,16 +138,14 @@ struct GpuBuffers {
 
     MeshletFlagWork &FlagWork(uint32_t flag) { return MeshletFlagWorkByBit[std::countr_zero(flag)]; }
     const MeshletFlagWork &FlagWork(uint32_t flag) const { return MeshletFlagWorkByBit[std::countr_zero(flag)]; }
-    // A tally counts Silhouette over its outlined instances and every other counted flag over its drawn instances.
+    // Count Silhouette over outlined instances and other flags over drawn instances.
     static constexpr uint32_t CountedMeshletFlags = ((1u << MeshletInstanceFlagCount) - 1u) &
         ~(uint32_t(MeshletInstanceFlag::Silhouette) | uint32_t(MeshletInstanceFlag::LodPinFinest) | uint32_t(MeshletInstanceFlag::VertexNormal) |
           uint32_t(MeshletInstanceFlag::OverlayOnly) | uint32_t(MeshletInstanceFlag::SilhouetteEligible));
-    // Outlined counts the mesh's instances that take the Silhouette flag.
     struct MeshFlagTally {
         uint32_t Flags{0}, Instances{0}, Outlined{0}, Nodes{0}, Meshlets{0}, Depth{0}, Topologies{0};
         bool SharpEdges{};
     };
-    // Each mesh record's tally, by store id.
     std::vector<MeshFlagTally> FlagTallies;
     void Retally(uint32_t store_id, MeshFlagTally tally);
 
@@ -172,10 +168,8 @@ struct GpuBuffers {
 
         mtl::Buffer Transforms, ArmatureDeform, MorphWeights;
         std::shared_ptr<mtl::Buffer> Materials;
-        // Each shown scene's lights.
         std::vector<std::pair<state::Entity, mtl::Buffer>> Lights;
 
-        // The lights of a scene shown at the capture.
         const mtl::Buffer &LightsOf(state::Entity scene) const { return std::ranges::find(Lights, scene, &std::pair<state::Entity, mtl::Buffer>::first)->second; }
         void ApplyTo(::SceneViewUBO &view, state::Entity scene) const {
             view.ModelSlotOverride = Transforms.Slot;
@@ -193,7 +187,7 @@ struct GpuBuffers {
     static constexpr uint32_t RayViewUboBytes() { return SceneViewUboOffset(3u * (MaxBlurSteps + 1u)); }
 
     const RenderPose *RenderPoseFor(const ::SceneViewUBO &) const;
-    // Each geometry graph's op values, in the block its OpValueBlock holds.
+    // Index op values through the graph's OpValueBlock.
     BufferArena<uint32_t> OpValues{Ctx};
 
     mtl::Buffer ViewportThemeUBO;
@@ -202,7 +196,6 @@ struct GpuBuffers {
     BufferArena<BoundsEntry> BoundsReduceEntries{Ctx};
     VertexBoundsStore VertexBounds{Ctx};
     PoseAttributeStore<vec3> PosedPositions{Ctx};
-    // Local-space posed meshlet AABBs.
     PoseAttributeStore<AABB> PosedMeshletBounds{Ctx};
     // One entry per posed bounds entry whose normals derive, in each laid-out mesh's range.
     BufferArena<NormalDeriveEntry> NormalDeriveEntries{Ctx};
@@ -212,7 +205,7 @@ struct GpuBuffers {
     PoseAttributeStore<vec3> PosedSectors{Ctx};
     PoseAttributeStore<vec3> PosedFaceNormals{Ctx};
     PoseAttributeStore<vec3> PosedMorphNormalDeltas{Ctx};
-    // Bounds tiles hold entry and node keys, and derive tiles hold entry and block keys with face blocks first.
+    // Use entry and node keys for bounds and entry and block keys for derivation, with face blocks first.
     mtl::Buffer SparseBoundsTiles{Ctx, 0}, SparseDeriveTiles{Ctx, 0}, SparsePosedMeshletBoundsJobs{Ctx, 0};
 
     // Visibility IDs index the visible list and require matching cull and raster generations for decoding.
@@ -224,7 +217,7 @@ struct GpuBuffers {
     mtl::Buffer ElementPickKey, ElementPickId;
     BufferArena<uint32_t> GeometryWork{Ctx};
     mtl::Buffer WireCoverageBuffer{Ctx, 0};
-    // The bottom-level ray tracing structures of the registry's meshes, with their index buffers and triangle handles, which the ray scenes of its viewports share.
+    // Share bottom-level structures, indices and triangle handles across viewport ray scenes.
     std::shared_ptr<RayGeometryCache> RayGeometry;
 };
 

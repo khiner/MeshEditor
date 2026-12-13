@@ -8,8 +8,8 @@
 #include <bit>
 #endif
 
-// The gltf_pbr inputs a material's node graph computes per surface point, in the order of the Surface node's sockets.
-// Each is a bit of a pattern's input mask, and a pattern's words hold its computed inputs in this order.
+// Assign one input mask bit per gltf_pbr socket in Surface order.
+// Store computed words in the same order.
 enum class PbrInput : uint32_t {
     BaseColor,
     Metallic,
@@ -30,22 +30,21 @@ enum class PbrInput : uint32_t {
     Thickness, // In the mesh's space
     AnisotropyStrength,
     AnisotropyRotation, // In radians, counterclockwise from the tangent
-    // The inputs only the OpenPbr model reads.
+    // OpenPbr-specific inputs
     SubsurfaceWeight,
     SubsurfaceColor,
     CoatColor,
     Ior, // The index of refraction, which both models read
     Count,
 };
-// The inputs of three words, and every other input has one.
+// Three-word inputs, with one word for all others
 GPU_CONSTANT uint32_t PbrInputTriples = (1u << uint32_t(PbrInput::BaseColor)) | (1u << uint32_t(PbrInput::Normal)) | (1u << uint32_t(PbrInput::SpecularColor)) |
     (1u << uint32_t(PbrInput::SheenColor)) | (1u << uint32_t(PbrInput::ClearcoatNormal)) | (1u << uint32_t(PbrInput::Emissive)) | (1u << uint32_t(PbrInput::SubsurfaceColor)) |
     (1u << uint32_t(PbrInput::CoatColor));
 
-// A material's computed inputs: the call of the program that computes them at a surface point, and the inputs it writes.
-// The program's index is InvalidOffset for a material without one.
-// Its attribute table is the directory of the attribute tables of a program that reads named attributes, which holds the count of mesh records, then each record's table word, and has no slot for a program that reads none.
-// Alpha is the word of the records buffer that holds its PatternAlpha, and zero for a pattern whose alpha a ray cannot read as data.
+// Use InvalidOffset for materials without a program.
+// For programs with named attributes, store the mesh record count followed by each record's table offset in words.
+// Alpha indexes PatternAlpha in record words, or zero if rays cannot read alpha directly.
 struct MaterialPattern {
     OpProgramRef Program DEFAULT();
     uint32_t Inputs DEFAULT(); // A bit per PbrInput
@@ -53,25 +52,22 @@ struct MaterialPattern {
     uint32_t Alpha DEFAULT();
 };
 
-// An alpha a pattern computes as one channel of a read of UDIM tiles, times a scale plus a bias, which a ray reads as data without calling the program.
-// The tile number is the integer part of coordinate component U, plus Columns times the integer part of component V, plus First.
-// The tile whose number matches reads its image at the fractional parts of the coordinates, and Fallback is the value where none matches.
-// Each member other than Channel and Tiles is a word of the pattern's values, and a scale or bias at InvalidOffset is one or zero.
-// The tiles follow it.
+// Rays can read a scaled and biased UDIM channel directly.
+// Tile number = First + floor(U) + Columns × floor(V).
+// Sample at fractional UV or use Fallback for a missing tile.
+// Fields except Channel and Tiles index value words, with default scale 1 and bias 0 for InvalidOffset.
+// Tiles follow this record.
 struct PatternAlpha {
     uint32_t Set, U, V, Columns, First, Fallback, Scale, Bias, Channel, Tiles;
 };
-// A tile of a computed alpha: the value word of its number, the texture slot and sampling of its image, and the value word of the image's default, which it reads without a texture.
+// Each tile stores its number and default as value indices, plus a texture slot and sampling state.
 struct PatternAlphaTile {
     uint32_t Number, Slot, Sampling, Default;
 };
 
-// The pattern word buffer holds the words of the computed inputs at each surface point a pattern covers.
-// Its first words are a header, then each pixel's words at the stride of the frame's widest pattern, then the words of the ray samples the hit driver evaluates.
-// With fragment lists, the words of each entry the lists hold follow.
+// Follow the header with pixel words at the widest pattern stride, then ray sample words and any listed fragment words.
 GPU_CONSTANT uint32_t PatternWordsHeader = 4u;
 
-// The first word of a computed input among the words of a pattern computing `inputs`.
 inline uint32_t PbrInputWord(uint32_t inputs, PbrInput input) {
     const uint32_t before = inputs & ((1u << uint32_t(input)) - 1u);
 #ifdef __METAL_VERSION__
@@ -82,10 +78,7 @@ inline uint32_t PbrInputWord(uint32_t inputs, PbrInput input) {
 }
 
 #ifdef __METAL_VERSION__
-// The first pattern word of the pixel.
 inline uint PatternPixelWord(constant SceneViewUBO &view, uint2 pixel) { return PatternWordsHeader + (pixel.y * view.PixelWidth + pixel.x) * view.PatternStride; }
-// The first pattern word of the listed fragment.
 inline uint PatternFragmentWord(constant SceneViewUBO &view, uint entry) { return view.PatternFragmentWords + entry * view.PatternStride; }
-// The first pattern word of the listed ray sample.
 inline uint PatternRingWord(constant SceneViewUBO &view, uint listed) { return view.PatternRing + listed * view.PatternStride; }
 #endif

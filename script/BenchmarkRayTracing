@@ -20,8 +20,8 @@ def example(suffix):
     return EXAMPLES / name / (name + ".gltf")
 
 
-# Label, Blender source, native document, motion, lighting, indirect grid, area shadow rays.
-# A native document is built from the source by MeshEditorProjectTest --ray-tracing-benchmarks.
+# Label, Blender source, document, motion, lighting, indirect grid and area shadow rays.
+# Generate the documents with MeshEditorProjectTest --ray-tracing-benchmarks.
 CASES = [
     ("opaque", example(""), False, "orbit", "preview", "half", 1),
     ("fast-gi", example(""), False, "orbit", "preview", "half", 1),
@@ -84,7 +84,7 @@ def competing(exclude=None):
 
 def launch(command, log, timed):
     if timed:
-        # A build ends on its own within the wait. An application left open does not.
+        # Wait for builds to finish and report applications that require manual closure.
         deadline = time.monotonic() + 120
         while program := competing():
             if time.monotonic() > deadline:

@@ -12,7 +12,6 @@ struct ComponentPool;
 struct WorkspacePool;
 } // namespace project
 
-// Branching history over registered tracks with opaque action bytes.
 namespace store {
 struct Pages;
 struct Records;
@@ -26,10 +25,10 @@ enum class RecordKind : uint8_t {
     Root, // Replace history with the current baseline and optional saved baseline.
     Action,
     Navigate, // Restore Parent when reopening.
-    Replace, // Give the node named by Parent new content and drop its descendants.
-    State, // Give the node named by Parent the content its replay produced.
+    Replace, // Replace Parent's content and drop its descendants.
+    State, // Update Parent with the replay result.
     Workspace, // A workspace version referenced by recorded actions.
-    Kept, // Record the manifest roots of some tracks in the state with a given hash.
+    Kept, // Retain manifest roots for selected tracks by state hash.
 };
 
 struct WorkspaceVersion {
@@ -50,11 +49,11 @@ struct HistoryNode {
     HistoryRange Workspaces; // Into the parallel workspace references.
     std::string Label;
     uint32_t Depth{};
-    bool ReplayBaseline{true}; // Replay starts from this node's stored state, and a baseline without state runs its actions from the empty state.
-    bool Editable{false}; // Whether any of the node's actions has parameters to edit, set by the project that records them.
+    bool ReplayBaseline{true}; // Start replay here from stored state or run the baseline actions from empty state.
+    bool Editable{false}; // Set by the recording project if any action has editable parameters.
     std::optional<Snapshot> Hot;
-    // Stamps and Roots use track registration order and remain available after eviction.
-    // Both are empty until the node's first visit replays its actions from its nearest ancestor with state.
+    // Stamps and Roots use track order and survive eviction.
+    // For nodes without state, first access populates both by replay from the nearest stored ancestor.
     std::vector<Stamp> Stamps;
     std::vector<Hash128> Roots;
     uint64_t LastVisited{}; // VisitCounter value at the last navigation to this node.
@@ -66,10 +65,9 @@ struct HistoryPosition {
     std::vector<Hash128> Roots;
 };
 
-// The hash that identifies the content of tracks with these stamps.
 Hash128 StateHash(std::span<const Stamp>);
 
-// Manifest roots of some tracks in the state with a given hash, which Clear retains.
+// Clear preserves these manifest roots by state hash.
 struct KeptState {
     std::vector<uint32_t> Tracks;
     std::vector<Hash128> Roots;
@@ -82,13 +80,12 @@ struct HistoryStats {
 
 struct History {
     struct Hooks {
-        // Whether a node's encoded actions hold a value to edit, or why they do not decode.
+        // Return whether any action has editable parameters or report a decoding error.
         std::function<std::expected<bool, std::string>(std::span<const std::byte>)> Editable{};
         // Complete all writes caused by replay before returning.
         std::function<std::expected<void, std::string>(History &, std::span<const std::byte>, std::span<const uint32_t>)> Replay{};
         // Replace live state with the empty state that baseline actions run from, resolving project files in dir.
         std::function<void(const std::filesystem::path &dir)> Reset{};
-        // Run before restoring any track.
         std::function<void()> BeforeRestore{};
         // Run after every track is restored and before enabling track writes.
         std::function<void()> AfterTracks{};
@@ -101,14 +98,11 @@ struct History {
     void Track(Pages &, std::string name, int phase);
     void Track(Records &, std::string name, int phase);
     void Track(project::ComponentPool &, std::string name, int phase);
-    // Create a history with live state as node 0, reached by `actions` from the empty state, in a directory other than the currently open project.
-    // Each listed state this history keeps stays kept in the new history, with its content carried from this history's logs.
-    // Return false on failure and preserve the current tree.
+    // Start in a different directory with actions that reproduce the live root from empty state.
+    // Copy listed retained states from the current logs and preserve the current tree on failure.
     bool Begin(const std::filesystem::path &dir, std::vector<std::byte> actions = {}, std::vector<uint32_t> workspaces = {}, std::span<const Hash128> kept = {});
-    // Restore position, or the latest working position when omitted, after validating the format and target.
-    // Build the history tree from the actions log when content logs are absent.
-    // Replay the present node from empty state.
-    // Return false on failure and preserve live state and the current tree.
+    // Validate and restore the requested or latest position, preserving live state and the tree on failure.
+    // Without content logs, rebuild from the actions log and replay from empty state.
     bool Open(const std::filesystem::path &dir, const HistoryPosition *position = nullptr);
     std::optional<uint32_t> FindPosition(const HistoryPosition &) const;
     bool Close();
@@ -130,7 +124,6 @@ struct History {
     void Undo() {
         if (const auto node = UndoTarget()) Navigate(*node);
     }
-    // Redo follows the most recently active lineage.
     void Redo() {
         if (const auto node = RedoTarget()) Navigate(*node);
     }
@@ -149,25 +142,24 @@ struct History {
     Snapshot Pin();
     std::expected<void, std::string> Restore(const Snapshot &);
     void Release(Snapshot &);
-    // The listed tracks' manifest roots in the state whose StateHash over their stamps is `state`, from a node recording it or a kept state, or empty when none holds it.
+    // Return manifest roots for the requested tracks from a matching node or retained state, or an empty vector if unavailable.
     std::vector<Hash128> RootsOf(Hash128 state, std::span<const size_t> tracks) const;
-    // A state to keep with the listed tracks' pinned versions of it.
+    // Pin one version per listed track.
     struct KeptVersions {
         Hash128 State;
         std::span<const Version> Versions;
     };
-    // Record the roots of each state in order, so it resolves after Clear drops the nodes that record it, and return whether the history is open to record them.
-    // Each state persists the content no recorded state holds, and each node the versions share is walked once.
+    // Retain roots in input order across Clear and return false if history is closed.
+    // Persist missing content and visit shared nodes once.
     bool Keep(std::span<const KeptVersions> states, std::span<const size_t> tracks);
 
     // Record the present node, flush streams to the OS cache, and return whether all writes and flushes succeeded.
     bool Save();
-    // Retain live state and the optional saved state as replay baselines after flushing one replacement record.
-    // Preserve content records for deduplication.
+    // Flush a single replacement record with live and optional saved replay baselines, retaining content for deduplication.
     // The saved state must reference this history's content records.
     bool Clear(const HistoryPosition *saved = nullptr);
-    // Write the present node and each reachable node's actions, label and parent, in index order, as an actions log, and return those nodes.
-    // Return why the tree cannot replay when its root contains state without actions.
+    // Write and return reachable nodes in index order, recording the present node and each node's parent, label and actions.
+    // Report an error if root state lacks replay actions.
     std::expected<std::vector<uint32_t>, std::string> WriteActions(const std::filesystem::path &) const;
 
     // Eviction preserves snapshots for the present and this many ancestors, through its replay baseline.
@@ -178,9 +170,8 @@ struct History {
 
     // Serialize live state for byte comparisons.
     std::vector<std::byte> MaterializeLive();
-    // Validate replay against retained states for the present node and its ancestors.
-    // Replay the present node from its replay baseline, returning an error or differing track name, or empty on success.
-    // Restore original live state on failure.
+    // Replay from the present node's baseline and compare with retained ancestor and current states.
+    // Return the error or first differing track and restore live state on failure.
     std::string Replay();
     // Replay the present node's actions from its parent, returning an error or differing track name, or empty on success.
     // Restore the present node before returning.
@@ -189,7 +180,6 @@ struct History {
     HistoryStats Stats() const;
     // Update hashes and verify them against live data.
     bool Audit(std::string &why);
-    // Return and clear IntegrityError.
     std::string TakeIntegrityError();
 
     enum class Kind : uint8_t { Pages,
@@ -226,9 +216,9 @@ struct History {
     std::vector<uint32_t> WorkspaceRefs;
     std::vector<HistoryNode> Nodes;
     std::optional<uint32_t> Present;
-    // The nodes from the root to the present by depth, each one's redo child the next.
+    // Root-to-present path by depth, with RedoChild pointing to the next node.
     std::vector<uint32_t> Lineage;
-    std::vector<uint32_t> HotNodes; // The nodes holding a snapshot
+    std::vector<uint32_t> HotNodes;
     uint64_t VisitCounter{};
     uint64_t Revision{}; // changes when nodes are added, replaced, or removed
     Hooks Callbacks;
@@ -240,13 +230,13 @@ struct History {
     std::string IntegrityError;
 };
 
-// Reads slots of recorded states from the content logs, flushed when the reader opens.
+// Opening the reader flushes the content logs.
 struct StateReader {
     explicit StateReader(History &);
     bool Open() const { return Leaves && Nodes; }
-    // The slot's encoded value in the state where the track's manifest root is `root`, empty for an absent or default slot, or none for missing records.
+    // Return the encoded slot under root, empty bytes for absent or default slots, or nullopt for missing records.
     std::optional<std::vector<std::byte>> Read(size_t track, Hash128 root, uint64_t slot);
-    // The ascending slots whose content in that state differs from the track's live content, or none when its records are missing.
+    // Return differing slots in ascending order relative to live content, or nullopt for missing records.
     std::optional<std::vector<uint64_t>> DifferingSlots(size_t track, Hash128 root);
 
     History &Hist;

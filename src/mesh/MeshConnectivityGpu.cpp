@@ -9,7 +9,7 @@
 #include "mesh/VertexFanBuild.h"
 #include "state/Registry.h"
 
-// Probing stays short at a load factor below three quarters.
+// Keep the load factor below three quarters to limit probes.
 uint32_t LayoutConnectivityScratch(MeshConnectivityJob &job, uint32_t first_word) {
     const uint64_t table_size = std::bit_ceil(uint64_t(job.HalfedgeCount) + job.HalfedgeCount / 2u + 1u);
     const auto words = uint32_t((uint64_t(job.HalfedgeCount) + 31u) / 32u);

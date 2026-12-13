@@ -18,7 +18,7 @@ uint64_t SkipDraws(uint64_t state, uint64_t draws) { return state + draws * 0x9e
 float UniformDraw(uint64_t &state) { return float(SplitMix64(state) >> 40) * 0x1p-24f; }
 float NextPhase(uint64_t &state) { return UniformDraw(state) * 2 * std::numbers::pi_v<float>; }
 
-// Fill the running integral and rescale the heights to zero mean and unit root-mean-square, returning the root-mean-square divided out.
+// Normalize heights to zero mean and unit RMS, fill the running integral and return the original RMS.
 float Finish(RoughnessTrack &t) {
     const auto n = t.Heights.size();
     const auto mean = float(std::ranges::fold_left(t.Heights, 0.0, std::plus{}) / double(n));
@@ -83,10 +83,9 @@ float Finish(RoughnessTrack &t) {
     return rms;
 }
 
-// Returns fixed fractional-octave cells with each center bin and mean power.
-// One realization scatters exponentially about its expected spectrum bin by bin, so the low end stays as measured and the high end averages down.
+// Fractional-octave averaging preserves low bins and reduces exponential scatter at higher frequencies.
 struct SpectrumCells {
-    std::vector<double> At, Power; // The bin a cell is centred on, and the mean power over it.
+    std::vector<double> At, Power;
 };
 SpectrumCells CellSpectrum(std::span<const double> power, double per_octave) {
     const auto bins = uint32_t(power.size());
@@ -102,14 +101,11 @@ SpectrumCells CellSpectrum(std::span<const double> power, double per_octave) {
     return cells;
 }
 
-// The model every surface here is described by, fitted to a measured spectrum: flat below a corner and a power law above it.
-// The corner is scanned over the cells and the two remaining terms solve in closed form at each.
-// The corner is returned in bins.
+// Fit a constant below the corner and a power law above it by solving both coefficients for each candidate corner bin.
 struct FittedBand {
     double Corner{0}, Slope{0};
 };
-// The dynamic range below a spectrum's peak that a band is read over.
-// A measurement stops resolving surface below its instrument's noise, so a fit reaching to zero would be fitting the floor.
+// Exclude power below this fraction of the spectral peak to avoid fitting instrument noise.
 constexpr double BandRange{1e-8};
 
 FittedBand FitBand(const SpectrumCells &cells) {
@@ -202,8 +198,7 @@ std::vector<double> RadialSpectrum(std::span<const double> power, uint32_t rows,
     return radial;
 }
 
-// Re-realizes every synthesized surface, so a result can be checked across independent surface draws.
-// Unset, every draw is fixed by its parameters alone.
+// Override the parameter-based seed to test independent surface realizations.
 uint64_t SurfaceSeed() {
     static const uint64_t seed = [] {
         const char *v = std::getenv("SURFACE_SEED");
@@ -220,7 +215,7 @@ uint64_t SurfaceDraw(uint64_t base, auto... values) {
 
 std::atomic<uint32_t> RequestedTransformThreads{0};
 
-// The thread count a synthesis runs at: SURFACE_FFT_THREADS when set, else the last requested count, else the machine's spare cores.
+// Prefer SURFACE_FFT_THREADS, then the last requested count, then spare cores.
 uint32_t TransformThreads() {
     static const int forced = [] {
         const char *v = std::getenv("SURFACE_FFT_THREADS");
@@ -231,8 +226,7 @@ uint32_t TransformThreads() {
     return std::max(1u, std::thread::hardware_concurrency() - 1);
 }
 
-// Run `work(begin, end)` over contiguous column ranges, one per synthesis thread.
-// Every range derives its own starting state, so the split makes exactly the draws a serial pass would.
+// Partition columns by thread with starting states that reproduce serial draws.
 void ParallelColumns(uint32_t columns, auto &&work) {
     constexpr uint32_t MinColumnsPerThread = 256;
     const uint32_t threads = std::min(TransformThreads(), std::max(columns / MinColumnsPerThread, 1u));
@@ -264,10 +258,10 @@ RoughnessTrack SynthesizeRoughness(float correlation_length, float spectral_slop
     const float qs = 1.f / track.Cutoff;
     const float dq = 1.f / (float(count) * spacing);
     uint64_t state = SurfaceDraw(0x517cc1b727220a95ull, correlation_length, spectral_slope, short_wavelength, spacing);
-    spectrum[0] = {}; // Zero mean.
+    spectrum[0] = {};
     for (uint32_t i = 1; i < bins; ++i) {
         const float q = float(i) * dq;
-        // The phase is drawn whether or not the bin has amplitude, so a band the surface does not reach leaves the rest of the realization untouched.
+        // Draw a phase even for zero amplitude to preserve all later phases across bandwidth changes.
         const float phase = NextPhase(state);
         const float amplitude = q > qs ? 0.f : (q > q0 ? std::pow(q / q0, spectral_slope * 0.5f) : 1.f);
         spectrum[i] = {amplitude * std::cos(phase), amplitude * std::sin(phase)};
@@ -282,30 +276,26 @@ RoughnessField SynthesizeRoughnessPatch(float correlation_length, float spectral
     RoughnessField field{.Heights = std::vector<float>(size_t(columns) * rows, 0.f), .Columns = columns, .Rows = rows, .Spacing = spacing};
     if (columns < 2 || rows < 2 || spacing <= 0) return field;
 
-    // Integrating a radial power law q^a over the perpendicular wavenumber leaves qx^(a+1), so a cut is one power shallower than the field it came from.
-    // The patch therefore takes the track's slope less one.
+    // Subtract one from the track exponent because integrating radial q^a over transverse wavenumber gives qx^(a+1).
     const float radial_slope = spectral_slope - 1;
-    // Real-to-complex leaves the last axis half-length plus one.
     const uint32_t bins = rows / 2 + 1;
     std::vector<std::complex<float>> spectrum(size_t(columns) * bins);
     const float q0 = 1.f / std::max(correlation_length, 1e-9f);
-    // The same cutoff a track takes, on the radial wavenumber.
+    // Apply the track cutoff to radial wavenumber.
     const float qs = 1.f / std::max(short_wavelength, 2 * spacing);
     const float dqx = 1.f / (float(columns) * spacing), dqy = 1.f / (float(rows) * spacing);
     const uint64_t state = SurfaceDraw(0x9e6b1f37a41c05d3ull, correlation_length, spectral_slope, short_wavelength, spacing, columns, rows, realization);
-    // One phase draw per sample in row-major order, so parallel column ranges make the same draws as a serial pass.
-    // The zero-wavenumber origin takes no draw.
+    // Draw phases in row-major order except at zero wavenumber to match serial draws.
     ParallelColumns(columns, [&](uint32_t begin, uint32_t end) {
         uint64_t local = SkipDraws(state, uint64_t(begin) * bins - (begin > 0 ? 1 : 0));
         for (uint32_t i = begin; i < end; ++i) {
-            // Negative frequencies mirror, so the wavenumber runs to the Nyquist and back.
             const float qx = float(i <= columns / 2 ? i : columns - i) * dqx;
             for (uint32_t j = 0; j < bins; ++j) {
                 const float qy = float(j) * dqy;
                 const float q = std::sqrt(qx * qx + qy * qy);
                 const size_t at = size_t(i) * bins + j;
                 if (q <= 0) {
-                    spectrum[at] = {}; // Zero mean.
+                    spectrum[at] = {};
                     continue;
                 }
                 const float phase = NextPhase(local);
@@ -363,7 +353,7 @@ RoughnessTrack SynthesizeTurnover(float spacing, uint32_t count, uint64_t seed) 
     RoughnessTrack track{
         .Heights = std::vector<float>(count),
         .Spacing = spacing,
-        .Cutoff = SurfaceSamplesPerCutoff * spacing, // Sampling determines the white-noise cutoff.
+        .Cutoff = SurfaceSamplesPerCutoff * spacing,
     };
     uint64_t state = SurfaceDraw(seed);
     for (float &h : track.Heights) h = float(SplitMix64(state) >> 40) / float(1 << 24) - 0.5f;
@@ -375,7 +365,7 @@ RoughnessTrack MakeProfileTrack(std::span<const float> heights, float spacing) {
     RoughnessTrack track{
         .Heights = {heights.begin(), heights.end()},
         .Spacing = spacing,
-        .Cutoff = SurfaceSamplesPerCutoff * spacing, // Sampling determines the measured cutoff.
+        .Cutoff = SurfaceSamplesPerCutoff * spacing,
     };
     track.Rms = Finish(track);
     if (heights.size() >= 8 && spacing > 0) {
@@ -397,7 +387,7 @@ RoughnessField SynthesizeProfileField(std::span<const float> heights, float spac
     const uint32_t bins_x = columns / 2 + 1, bins_y = rows / 2 + 1;
     const double rho = double(columns) / rows;
     const auto trace = fft::RealToComplex(heights);
-    // The transform's inverse includes the sample count, so the cut the field is conditioned on is the trace's spectrum over that count.
+    // Divide the conditioning trace's spectrum by sample count to compensate for the unnormalized inverse.
     std::vector<double> power(bins_x);
     for (uint32_t i = 0; i < bins_x; ++i) power[i] = std::norm(trace[i]) / (double(columns) * columns);
     const auto radial = RadialSpectrum(power, rows, rho);
@@ -413,7 +403,6 @@ RoughnessField SynthesizeProfileField(std::span<const float> heights, float spac
         for (const float h : heights) s = HashParams(s, h);
         return SurfaceDraw(s);
     }();
-    // One phase draw per sample in row-major order, so parallel column ranges make the same draws as a serial pass.
     ParallelColumns(columns, [&](uint32_t begin, uint32_t end) {
         uint64_t local = SkipDraws(state, uint64_t(begin) * bins_y);
         for (uint32_t i = begin; i < end; ++i) {
@@ -462,14 +451,13 @@ RoughnessField SynthesizeProfileField(std::span<const float> heights, float spac
 }
 
 namespace {
-// Fritsch-Carlson slopes: the tightest slopes that keep a cubic Hermite monotone through monotone data.
-// A bearing curve only grows with engagement, and a dip between knots would read as an adhesive force.
+// Use Fritsch-Carlson slopes to preserve monotonicity between knots and prevent spurious adhesion.
 void MonotoneSlopes(std::span<const float> x, std::span<const float> y, std::span<float> slope) {
     const size_t n = y.size();
     if (n < 2) return;
     for (size_t i = 0; i + 1 < n; ++i) {
         const float h = x[i + 1] - x[i];
-        slope[i] = h > 0 ? (y[i + 1] - y[i]) / h : 0.f; // delta, replaced below for interior knots
+        slope[i] = h > 0 ? (y[i + 1] - y[i]) / h : 0.f;
     }
     const float first = slope[0], last = slope[n - 2];
     for (size_t i = n - 2; i >= 1; --i) {
@@ -486,13 +474,11 @@ void MonotoneSlopes(std::span<const float> x, std::span<const float> y, std::spa
     slope[n - 1] = last;
 }
 
-// An element index offset by up to `reach` either way, wrapped into the surface it tiles.
 uint32_t Wrap(int64_t at, uint32_t count, uint32_t reach) {
     const int64_t n = int64_t(count);
     return uint32_t((at + n * (1 + int64_t(reach) / n)) % n);
 }
 
-// The monotone cubic Hermite's force at `t` across a knot interval of width `h`.
 float HermiteForce(float f0, float f1, float d0, float d1, float h, float t, float t2, float t3) {
     return f0 * (2 * t3 - 3 * t2 + 1) + h * d0 * (t3 - 2 * t2 + t) +
         f1 * (-2 * t3 + 3 * t2) + h * d1 * (t3 - t2);
@@ -550,10 +536,9 @@ void WalkFootprintElements(const ElementSprings &s, double position, double comb
     }
 }
 
-// A summit's depth as divided between its contact and the roughness inside that contact.
 struct SummitDepth {
-    double Hertz{0}; // Depth the contact itself takes, m.
-    double Share{1}; // Share of a step of approach the contact takes, the roughness taking the rest.
+    double Hertz{0}; // Contact depth excluding roughness, m.
+    double Share{1}; // Fraction of the approach increment absorbed by contact deformation.
 };
 
 class DepthSplit {
@@ -563,12 +548,12 @@ public:
         if (!Splits) return;
         ClampWidth = sub.MaxWidth;
         ClampSeparation = SubCutoffSeparation(sub, sub.MaxWidth);
-        // The depth the roughness takes at a summit whose Hertz constant is one, which one coefficient scales to the whole population.
+        // Normalize to unit Hertz stiffness to reuse one roughness curve for all summits.
         Coefficient = (3 / Hurst) * ClampSeparation * std::pow(1.5 * inv_modulus / sub.MaxWidth, Hurst);
         LogHertz.resize(Count);
         for (uint32_t i = 0; i < Count; ++i) {
             const double t = std::exp(LogMin + LogStep * i);
-            // Both asymptotes are exact at their own end, so one of them is a close start for every solve.
+            // Initialize with the closer of the two limiting solutions.
             double y = t < 1 ? std::pow(t, 2 / Hurst) : t;
             for (uint32_t step = 0; step < 40; ++step) {
                 const double p = std::pow(y, 0.5 * Hurst);
@@ -580,12 +565,10 @@ public:
         }
     }
 
-    // The depth scale of a summit's split, which is all it enters the curve through.
     double Scale(double stiffness) const {
         return Splits ? std::pow(Coefficient * std::pow(stiffness, Hurst), 2 / (2 - Hurst)) : 0.0;
     }
 
-    // How a summit of Hertz constant `stiffness` at its `scale` divides a total depth `d`.
     SummitDepth Split(double d, double stiffness, double scale) const {
         if (!Splits || d <= 0) return {d, 1};
         const double t = d / scale;
@@ -612,7 +595,7 @@ private:
         const auto i = uint32_t(at);
         return std::exp(LogHertz[i] + (at - double(i)) * (LogHertz[i + 1] - LogHertz[i]));
     }
-    // Depth at which this summit's contact reaches the width the band stops widening at.
+    // Depth at the band's limiting contact width.
     double ClampDepth(double stiffness) const {
         const double root = ClampWidth / (1.5 * stiffness * InvModulus);
         return root * root;
@@ -623,8 +606,7 @@ private:
     std::vector<double> LogHertz;
 };
 
-// The engagement knots and their power-of-two index, shared by the realized and ensemble builds.
-// Geometric from a sub-asperity toe, since first touch is one summit and the light-load regime falls within microns of it.
+// Both builds use geometric knots to resolve the first few microns of single-summit contact.
 void FillEngagementKnots(ElementSprings &out, double engagement_max, uint32_t knots) {
     out.Engagement.resize(knots);
     constexpr double ToeEngagement = 2e-8;
@@ -666,8 +648,7 @@ void InitSpringTables(ElementSprings &out, std::span<const float> crests, float 
     out.FlankSpectrumForce.assign(size_t(knots) * FlankSpectrumBins, 0.f);
 }
 
-// One filled force curve's interpolant slopes and its own integral at the knots.
-// The potential at the knots is that integral, so a read at a knot and a read either side of it agree.
+// Integrate the interpolant at knots for continuous potential.
 void FillCurveTail(ElementSprings &out, uint32_t curve) {
     const uint32_t knots = out.Knots;
     const size_t base = size_t(curve) * knots;
@@ -701,7 +682,7 @@ SpringRead ReadElementSpring(const ElementSprings &s, uint32_t element, float en
     const auto *f = s.Force.data() + base;
     const auto *d = s.Slope.data() + base;
     const auto *u = s.Potential.data() + base;
-    // Past the tabulated reach the curve continues at its final slope, so force and potential stay consistent instead of saturating into a false equilibrium.
+    // Extrapolate at the final slope to avoid a false equilibrium from force saturation.
     if (engagement >= z[k - 1]) {
         const float e = engagement - z[k - 1];
         return {f[k - 1] + d[k - 1] * e, u[k - 1] + f[k - 1] * e + 0.5f * d[k - 1] * e * e};
@@ -711,7 +692,7 @@ SpringRead ReadElementSpring(const ElementSprings &s, uint32_t element, float en
     if (h <= 0) return {f[i], u[i]};
     const float t = (engagement - z[i]) / h, t2 = t * t, t3 = t2 * t, t4 = t3 * t;
     const float force = HermiteForce(f[i], f[i + 1], d[i], d[i + 1], h, t, t2, t3);
-    // The potential is that same cubic's integral, so the force is its exact derivative everywhere.
+    // Integrate the same cubic to preserve force as the exact potential derivative.
     const float potential = u[i] +
         h * (f[i] * (0.5f * t4 - t3 + t) + h * d[i] * (0.25f * t4 - (2.f / 3) * t3 + 0.5f * t2) + f[i + 1] * (-0.5f * t4 + t3) + h * d[i + 1] * (0.25f * t4 - (1.f / 3) * t3));
     return {force, potential};
@@ -743,7 +724,7 @@ void RefreshCrestBlocks(ElementSprings &s) {
 uint32_t ElementReach(const ElementSprings &s, double combined_curvature) {
     const uint32_t count = s.Count();
     if (count == 0 || s.Width <= 0) return 0;
-    if (combined_curvature <= 0) return count / 2; // A flat body reaches everywhere its footprint spans.
+    if (combined_curvature <= 0) return count / 2;
     const double stand = double(s.CrestRange) + double(s.EngagementMax);
     const double distance = std::sqrt(2 * stand / combined_curvature);
     return std::min(uint32_t(distance / double(s.Width)) + 2, count / 2);
@@ -769,7 +750,7 @@ std::vector<float> ElementEnvelope(const ElementSprings &s, double combined_curv
 }
 
 namespace {
-// Force and the force curve's slope at one element's engagement, the Hermite cubic of ReadElementSpring differentiated in place.
+// Differentiate the ReadElementSpring cubic for stiffness.
 std::pair<float, float> ElementForceSlope(const ElementSprings &s, uint32_t element, float engagement) {
     const uint32_t k = s.Knots;
     if (k < 2 || element >= s.Count() || engagement <= 0) return {0.f, 0.f};
@@ -788,7 +769,6 @@ std::pair<float, float> ElementForceSlope(const ElementSprings &s, uint32_t elem
     return {HermiteForce(f[i], f[i + 1], d[i], d[i + 1], h, t, t2, t3), slope};
 }
 
-// Returns first contact, force, and stiffness over the footprint at `position`.
 struct FootprintWalk {
     double Touch{-std::numeric_limits<double>::max()}; // Highest crest under the body's gap, m.
     double Force{0}; // N
@@ -796,7 +776,7 @@ struct FootprintWalk {
 };
 FootprintWalk WalkFootprint(const ElementSprings &s, double surface, double position, double combined_curvature, uint32_t reach) {
     FootprintWalk walk;
-    // The block top bounds a skipped run's touch as well as its force, so the same bound covers both.
+    // Use the block maximum to bound both first contact and force.
     WalkFootprintElements(
         s, position, combined_curvature, reach,
         [&] { return std::min(surface, walk.Touch); },
@@ -810,8 +790,7 @@ FootprintWalk WalkFootprint(const ElementSprings &s, double surface, double posi
     );
     return walk;
 }
-// An element's fractional split between the two bins nearest its footprint coordinate, `coord` in elements from the window's leading edge.
-// The tent weights slide continuously with the contact's travel, so a bin's share of an element never steps.
+// Split each element between adjacent bins by distance from the leading edge for continuous weights during travel.
 struct BinShare {
     size_t B0, B1;
     float W1;
@@ -843,7 +822,7 @@ std::vector<float> BearingDatum(const ElementSprings &s, double combined_curvatu
                 seated = true;
                 break;
             }
-            // A surface standing above every crest bears nothing and has no slope to steer by, so it descends from first touch until it finds the population.
+            // Start at first touch because force and slope are both zero above all crests.
             if (walk.Stiffness <= 0) {
                 y = std::min(y, top) - 0.25 * double(s.EngagementMax);
                 continue;
@@ -856,14 +835,13 @@ std::vector<float> BearingDatum(const ElementSprings &s, double combined_curvatu
         unseated += seated ? 0u : 1u;
         worst = std::max(worst, residual);
     }
-    // A position whose balance never closed keeps whatever height it reached, and the array is read as a datum either way.
+    // Retain the last height as the reference even without convergence.
     if (unseated > 0) {
         std::println(
             stderr, "SPRINGSEAT {} of {} positions did not close on a load of {:g} N, worst off by {:.3g} of it",
             unseated, count, load, worst
         );
     }
-    // Add seat variation to the mean height at first touch.
     double gauge = 0;
     for (uint32_t e = 0; e < count; ++e) gauge += touch[e] - seat[e];
     gauge /= double(count);
@@ -893,7 +871,6 @@ SpringRead ReadContactSpringBins(
 ) {
     const uint32_t count = s.Count();
     if (count == 0 || envelope.size() < count || engagement <= 0) return {};
-    // Place the surface at its current descent below first touch.
     const double surface = double(EnvelopeAt(envelope, position)) + double(Reregister(slide, position - 0.5)) - double(engagement);
     const auto bins = int64_t(bin_force.size());
     const bool modulated = bin_engagement.size() >= bin_force.size() && !bin_force.empty();
@@ -931,7 +908,6 @@ SpringRead ReadContactSpringChannels(
     const uint32_t count = s.Count();
     const auto bins = int64_t(bin_force.size());
     if (count == 0 || envelope.size() < count || bins == 0) return {};
-    // A stack whose deepest channel cannot reach the surface bears exactly zero.
     float deepest = bin_engagement.empty() ? 0.f : bin_engagement[0];
     for (const float off : bin_engagement) deepest = std::max(deepest, off);
     if (engagement + deepest <= 0) return {};
@@ -963,15 +939,13 @@ SpringRead ReadContactSprings(const ElementSprings &s, std::span<const float> en
 }
 
 namespace {
-// The tabulated knot a read at `engagement` takes its spectrum from, the deepest one at or below it.
 uint32_t SpectrumKnot(const ElementSprings &s, float engagement) {
     uint32_t knot = 1;
     while (knot + 1 < s.Knots && s.Engagement[knot + 1] <= engagement) ++knot;
     return knot;
 }
 
-// One knot's shares, each array normalised over the bins.
-// Zero where that knot bears nothing.
+// Normalize each knot over its bins and use zero shares for unloaded knots.
 bool KnotShares(const ElementSprings &s, uint32_t knot, std::span<float> moment_out, std::span<float> force_out) {
     const size_t at = size_t(knot) * FlankSpectrumBins;
     const auto *moment = s.FlankSpectrum.data() + at;
@@ -993,8 +967,7 @@ bool KnotShares(const ElementSprings &s, uint32_t knot, std::span<float> moment_
 FlankSpectrumShares FlankSpectrumShareAt(const ElementSprings &s, float engagement) {
     FlankSpectrumShares out;
     if (s.Knots == 0 || s.FlankSpectrum.empty() || s.FlankSpectrumForce.empty() || !(engagement > 0)) return out;
-    // Interpolated between the bracketing knots, as every other tabulated curve here is read.
-    // A bin is a fixed fraction of its knot's engagement, so bin `b` means the same relative band of strengths at every knot.
+    // Express bin boundaries as fractions of knot engagement for interpolation between knots.
     const uint32_t lo = SpectrumKnot(s, engagement);
     if (!KnotShares(s, lo, out.Moment, out.Force)) return {};
     if (lo + 1 >= s.Knots) return out;
@@ -1035,7 +1008,7 @@ SpringFlankRead SpringFlankMoments(const ElementSprings &s, std::span<const floa
 float SolveSpringEngagement(const ElementSprings &s, std::span<const float> envelope, double normal_force, double combined_curvature, uint32_t reach) {
     const uint32_t count = s.Count();
     if (count == 0 || normal_force <= 0) return 0;
-    // Every element in turn as the contact centre, so the anchor is the surface average.
+    // Average over all element centers.
     const auto mean_force = [&](float engagement) {
         double sum = 0;
         for (uint32_t e = 0; e < count; ++e) sum += ReadContactSprings(s, envelope, double(e) + 0.5, engagement, combined_curvature, reach).Force;
@@ -1054,7 +1027,6 @@ void SweepModeDrives(std::span<const float> field, std::span<const float> phi, u
     const auto count = uint32_t(field.size());
     if (count == 0 || modes == 0) return;
     const uint32_t window = 2 * reach + 1;
-    // Sorted positions of the elements bearing force, which contact leaves sparse.
     std::vector<uint32_t> bearing;
     for (uint32_t e = 0; e < count; ++e) {
         if (field[e] > 0) bearing.push_back(e);
@@ -1091,8 +1063,7 @@ bool IsSummit(const float *prev, const float *cur, const float *next, uint32_t r
     return true;
 }
 
-// Curvature at that summit, the mean of the second differences along and across the track.
-// A summit on the field's edge has no across neighbours, so it takes the along curvature for both.
+// Use the along-track curvature for both directions at edges without transverse neighbors.
 double SummitCurvature(const float *prev, const float *cur, const float *next, uint32_t r, uint32_t rows, float column_spacing) {
     const double h = cur[r];
     const double along = double(prev[r]) - 2 * h + double(next[r]);
@@ -1165,7 +1136,7 @@ void GatherElementSummits(
     float crest = -std::numeric_limits<float>::max();
     for (uint32_t c = 0; c < count * element_columns; ++c) {
         const uint32_t e = c / element_columns;
-        // A flank sample belongs to a neighbouring summit and has no spring of its own, so an element's onset stiffness is its tallest asperity's.
+        // Flanks contribute to neighboring summits and only the highest summit determines initial contact stiffness.
         const float lift = e < element_lift.size() ? element_lift[e] : 0.f;
         for (uint32_t r = 0; r < rows; ++r) {
             crest = std::max(crest, cur[r]);
@@ -1205,11 +1176,11 @@ ElementSprings BuildElementSprings(const ElementSummits &summits, const SubCutof
     InitSpringTables(out, summits.Crest, summits.Width, engagement_max, count, knots);
     out.Crest.resize(count);
 
-    // The gathered summits bucketed into their elements, so one element's population is contiguous however many realizations it was gathered from.
+    // Group summits by element across realizations.
     std::vector<uint32_t> start(size_t(count) + 1, 0);
     for (const uint32_t e : summits.Element) ++start[size_t(e) + 1];
     for (uint32_t e = 0; e < count; ++e) start[size_t(e) + 1] += start[e];
-    // A summit's height, the Hertz constant its curvature gives it, k = (4/3) E* / sqrt(kappa), and the depth scale its contact splits at.
+    // Each summit uses k = (4/3) E* / sqrt(curvature) and its own depth scale.
     struct Summit {
         float Height;
         float Stiffness;
@@ -1223,10 +1194,8 @@ ElementSprings BuildElementSprings(const ElementSummits &summits, const SubCutof
         }
     }
     for (uint32_t e = 0; e < count; ++e) {
-        // The element's curve is the Hertz sum over its summits at the full asperity constant.
         const std::span<Summit> sample{sorted.data() + start[e], start[e + 1] - start[e]};
-        // Descending, so a knot sums only the summits already bearing.
-        // The stiffness breaks a tie in height, so the order is a property of the population.
+        // Accumulate in descending height order to skip unloaded summits and break ties by stiffness for reproducibility.
         std::ranges::sort(sample, [](const Summit &a, const Summit &b) {
             return a.Height != b.Height ? a.Height > b.Height : a.Stiffness > b.Stiffness;
         });
@@ -1250,14 +1219,13 @@ ElementSprings BuildElementSprings(const ElementSummits &summits, const SubCutof
                 const double force = k * depth * root;
                 sum += force;
                 square += force * force;
-                // One Hertz summit's slope^2 / force, which leaves its stiffness and depth alone: (1.5 k sqrt(d))^2 / (k d sqrt(d)) is 2.25 k / sqrt(d).
-                // The roughness inside the contact takes its share of the slope with it.
+                // For one summit, slope² / force = 2.25 k / sqrt(d) before accounting for series roughness compliance.
                 const double term = 2.25 * k * share * share / root;
                 flank += term;
                 const size_t bin = size_t(j) * FlankSpectrumBins + FlankSpectrumBin(depth, out.Engagement[j]);
                 out.FlankSpectrum[bin] += float(term);
                 out.FlankSpectrumForce[bin] += float(force);
-                // The contact's width, dF/dd = 2 a E* read at the depth the contact takes.
+                // Use contact depth alone in dF/dd = 2 a E* for width.
                 width += 1.5 * k * root * summits.InvModulus;
             }
             f[j] = float(sum);
@@ -1282,7 +1250,7 @@ ElementSprings BuildEnsembleSprings(
     const auto count = uint32_t(crests.size());
     if (count == 0 || knots < 2 || rows < 3 || spacing <= 0 || element_columns == 0) return out;
 
-    // The summed bands' lattice covariance: independent draws add in variance, so the field's law is the sigma-squared-weighted mix of the bands'.
+    // Weight lattice covariances by variance for independent bands.
     double variance = 0;
     LatticeCovariance cov{};
     for (const auto &band : bands) {
@@ -1307,7 +1275,7 @@ ElementSprings BuildEnsembleSprings(
         crest_max = std::max(crest_max, double(c));
     }
     const double xi_crest = crest_sum / count / sigma;
-    // A crest reference at or below the field's mean is not a crest, so the population law has nothing to anchor to and the realized build is used instead.
+    // Use realized summits when the reference crest is at or below the field mean.
     if (!(xi_crest > 1)) return out;
     constexpr double XLo{-4};
     constexpr uint32_t CeilingBins{16};
@@ -1321,8 +1289,8 @@ ElementSprings BuildEnsembleSprings(
         ceiling_sum[b] += xi;
     }
 
-    // The eight neighbour offsets, the four axial first so the Laplacian reads a prefix.
-    // The conditional law given the centre height has neighbours of mean rho_i x with an x-free covariance, Cholesky-factored for the deviate draw.
+    // List the four axial neighbors first for the Laplacian.
+    // At center height x, draw neighbors with mean rho_i x and a Cholesky factor independent of x.
     constexpr int Off[8][2]{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
     double rho[8], s[8][8];
     for (uint32_t i = 0; i < 8; ++i) rho[i] = cov[Off[i][0] + 2][Off[i][1] + 2];
@@ -1414,7 +1382,7 @@ ElementSprings BuildEnsembleSprings(
         ugrid.push_back(e);
     }
     const auto nu = uint32_t(ugrid.size());
-    // One family per ceiling bin, each anchored at and truncated below its own crest height.
+    // Truncate each ceiling bin's population at its crest height.
     std::vector<double> site_force(size_t(CeilingBins) * nu, 0.0), site_square(size_t(CeilingBins) * nu, 0.0), site_moment(size_t(CeilingBins) * nu, 0.0);
     std::vector<double> site_width(size_t(CeilingBins) * nu, 0.0), site_count(size_t(CeilingBins) * nu, 0.0);
     std::vector<double> site_spec_moment(size_t(CeilingBins) * nu * QuarterBins, 0.0), site_spec_force(size_t(CeilingBins) * nu * QuarterBins, 0.0);
@@ -1503,7 +1471,7 @@ ElementSprings BuildEnsembleSprings(
         const double e = out.Engagement[j];
         for (uint32_t cb = 0; cb < CeilingBins; ++cb) {
             if (!(ceiling_weight[cb] > 0)) continue;
-            // Elements share the one composed curve, so each ceiling's family takes its own share of the element population.
+            // Weight each family by its element fraction in the shared curve.
             const double share = ceiling_weight[cb] / count;
             if (flat) {
                 read_site(cb, e, j, site_scale * rows * share);
@@ -1567,7 +1535,7 @@ uint32_t FlankJunctionSpread(
 }
 
 double AsperityPressure(double inv_effective_modulus, double profile_slope_rms) {
-    // Persson 2007: recover the isotropic surface gradient from the profile slope.
+    // Double profile-gradient variance for an isotropic surface (Persson 2007).
     return inv_effective_modulus > 0 ? profile_slope_rms / (std::numbers::sqrt2 * inv_effective_modulus) : 0.0;
 }
 
@@ -1575,8 +1543,7 @@ double RealContactArea(double normal_force, double bound_area, double inv_effect
     const double pressure = AsperityPressure(inv_effective_modulus, profile_slope_rms);
     const double load = std::max(normal_force, 0.0);
     if (pressure <= 0 || load <= 0) return 0;
-    // The error function's argument overflows to full contact long before the exponential in it underflows.
-    // A contact with no bounding region is the load over the pressure outright.
+    // The error function saturates at full contact before exponential underflow.
     if (!(bound_area > 0) || !std::isfinite(bound_area)) return load / pressure;
     return bound_area * std::erf(std::sqrt(std::numbers::pi) * load / (2 * bound_area * pressure));
 }
@@ -1586,21 +1553,21 @@ double HurstExponent(double spectral_slope) { return std::clamp(-(1.0 + spectral
 double RollOffWavevector(double correlation_length) { return 2 * std::numbers::pi / std::max(correlation_length, 1e-9); }
 
 namespace {
-// Persson's g(x) = x^-H (x^2 - x^2H)^-1/2 times dx/dt, at x = 1 + t^2.
-// x^2 - x^2H loses every significant digit near x = 1, so it is factored as x^2H * expm1((2-2H) log x).
+// Evaluate Persson's x^-H / sqrt(x² - x^(2H)) times dx/dt at x = 1 + t².
+// Factor out x^(2H) and use expm1 to avoid cancellation near x = 1.
 double SeparationWeight(double t, double hurst) {
     const double log_x = std::log1p(t * t);
     const double gap = std::expm1((2 - 2 * hurst) * log_x);
     return gap > 0 ? 2 * t * std::exp(-2 * hurst * log_x) / std::sqrt(gap) : 0.0;
 }
 
-// The logarithm Eq. 17 weights by, at the same point and factored the same way.
+// Use the same factorization for the logarithm in equation 17.
 double SeparationLogArg(double t, double hurst) {
     const double arg = hurst / (2 * (1 - hurst)) * std::expm1(2 * (1 - hurst) * std::log1p(t * t));
     return arg > 0 ? std::log(arg) : 0.0;
 }
 
-// Pressure at full contact, where Eq. 18's exponential is 1 and the roughness has flattened out.
+// Full contact corresponds to a unit exponential in equation 18.
 double FullContactPressure(double roughness, double roll_off_wavevector, double inv_effective_modulus, const SeparationCoefficients &c) {
     return inv_effective_modulus > 0 ? c.Beta * roll_off_wavevector * roughness / inv_effective_modulus : 0.0;
 }
@@ -1622,7 +1589,7 @@ SeparationCoefficients PerssonSeparationCoefficients(double hurst, double band_r
         log_sum += node * SeparationLogArg(t, hurst);
     }
     if (weight_sum <= 0) return {};
-    // The quadrature's scale is common to both sums, so it cancels out of Beta and applies only to Alpha.
+    // The quadrature scale cancels in Beta.
     const double inv_alpha = std::sqrt(2 * hurst * (1 - hurst) / std::numbers::pi) * gamma * 0.5 * t_max * Step * weight_sum;
     return {.Alpha = inv_alpha > 0 ? 1 / inv_alpha : 1.0, .Beta = std::exp(log_sum / (2 * weight_sum))};
 }
@@ -1665,11 +1632,11 @@ double BedHeightIntegral(double lambda, double power) {
 
 double SolveBedSeparation(double normal_force, double spot_count, double spot_stiffness, double height_rms, double power) {
     if (spot_count <= 0 || spot_stiffness <= 0 || height_rms <= 0) return 0;
-    // Each spot bears k*delta^(3/2), so the bed's mean load is the integral times the load one spot bears at a separation of the height spread.
+    // Scale the integral by the Hertz load at a depth of one standard deviation.
     const double unit_load = spot_count * spot_stiffness * height_rms * std::sqrt(height_rms);
     const double target = std::max(normal_force, 0.0) / unit_load;
     if (target <= 0) return -8;
-    // The integral rises monotonically in lambda, so the separation is bracketed instead of iterated on a derivative that vanishes once every spot has parted.
+    // Bracket the monotone integral because its derivative vanishes at full separation.
     double lo = -8, hi = 8;
     for (int i = 0; i < 60; ++i) {
         const double mid = 0.5 * (lo + hi);
@@ -1698,21 +1665,18 @@ double BedSurfaceShare(double inv_effective_modulus, double bound_area, const As
 }
 
 namespace {
-// The two integrals a cell reads every sample, tabulated over the range the clamp at zero makes nonlinear.
-// Outside that range they have closed forms and the table goes unread.
+// Tabulate only the nonlinear range of the clamped integrals and use closed forms elsewhere.
 constexpr int BedTableSize = 1024;
 constexpr float BedTableLimit = 8;
 
 struct BedTable {
     std::array<float, BedTableSize + 1> Load{}, Variance{}, LinearLoad{};
-    // Cumulative integrals of the load factors from the low edge, for the stored elastic potential.
     std::array<float, BedTableSize + 1> Potential{}, LinearPotential{};
     BedTable() {
         for (int i = 0; i <= BedTableSize; ++i) {
             const double lambda = -BedTableLimit + 2.0 * BedTableLimit * i / BedTableSize;
             const double load = BedHeightIntegral(lambda, 1.5);
             Load[i] = float(load);
-            // The second moment of one spot's load less the square of its first.
             Variance[i] = float(std::max(BedHeightIntegral(lambda, 3.0) - load * load, 0.0));
             LinearLoad[i] = float(BedHeightIntegral(lambda, 1.0));
         }
@@ -1731,7 +1695,6 @@ const BedTable &Table() {
     return table;
 }
 
-// Where a height ratio falls in the tables, in table steps from the low limit.
 float BedTableIndex(float lambda) { return (lambda + BedTableLimit) * (BedTableSize / (2 * BedTableLimit)); }
 
 float ReadBedInterp(const std::array<float, BedTableSize + 1> &values, float t) {
@@ -1739,7 +1702,6 @@ float ReadBedInterp(const std::array<float, BedTableSize + 1> &values, float t) 
     return values[i] + (t - float(i)) * (values[i + 1] - values[i]);
 }
 
-// One table's value at `lambda`, continued past the table's limit at `power`.
 float ReadBedTable(const std::array<float, BedTableSize + 1> &values, float lambda, float power) {
     if (lambda <= -BedTableLimit) return 0;
     if (lambda >= BedTableLimit) return std::pow(lambda, power);
@@ -1752,22 +1714,20 @@ float BedLinearLoadFactor(float lambda) { return ReadBedTable(Table().LinearLoad
 
 float BedVarianceFactor(float lambda) {
     if (lambda <= -BedTableLimit) return 0;
-    // Once every spot bears, the load is smooth in the height and its variance is the slope squared.
+    // With every spot loaded, load variance approaches slope squared.
     if (lambda >= BedTableLimit) return 2.25f * lambda;
     return ReadBedInterp(Table().Variance, BedTableIndex(lambda));
 }
 
 float BedPotentialFactor(float lambda) {
     if (lambda <= -BedTableLimit) return 0;
-    // Beyond the table the load factor is its argument to the 3/2, so the integral continues in closed form.
     if (lambda >= BedTableLimit)
         return Table().Potential[BedTableSize] + (std::pow(lambda, 2.5f) - std::pow(float(BedTableLimit), 2.5f)) / 2.5f;
     return ReadBedInterp(Table().Potential, BedTableIndex(lambda));
 }
 
 float BedLoadAt(float engagement, float spread) {
-    // Beyond the table every asperity bears, so the mean is the engagement's 3/2 power.
-    // That branch is evaluated in meters, which stays finite however small the spread is.
+    // Evaluate the full-contact 3/2 power in meters to avoid overflow at small spreads.
     if (engagement >= spread * BedTableLimit) return engagement > 0 ? engagement * std::sqrt(engagement) : 0.f;
     if (engagement <= -spread * BedTableLimit) return 0;
     return spread * std::sqrt(spread) * ReadBedTable(Table().Load, engagement / spread, 1.5f);
@@ -1791,9 +1751,8 @@ float BedLinearPotentialFactor(float lambda) {
 namespace {
 // A voice ends after this long without a fresh contact report.
 constexpr float MaxVoiceIdleSeconds{0.1f};
-// Ceiling on a cell's absolute engagement, m.
-// A contact whose geometry changes under it can report an approach from far outside any physical regime, where the spot law's powers overflow float.
-// Clamping the engagement saturates force, potential and gradient together, and the ceiling sits far beyond every real contact.
+// A geometry change can cause extreme approach and overflow in the asperity law.
+// Cap engagement in meters beyond physical contact to bound force, potential and gradient together.
 constexpr float MaxEngagement{1.f};
 
 std::optional<uint32_t> FindIndex(const auto &v, const auto &value) {
@@ -1831,7 +1790,7 @@ void SurfaceAdoptVoices(ModalAudio &m, ModalBank &b, uint32_t frame_count) {
     }
     if (reporting) {
         for (const auto &voice : set->Voices) {
-            // A set built against a bank that has since been replaced can name slots this one does not have.
+            // Reject stale bank indices after replacement.
             if (voice.Object >= b.Entities.size()) continue;
             if (const auto v = FindIndex(surface.VoiceId, voice.Id)) {
                 surface.VoiceObject[*v] = voice.Object;
@@ -1857,8 +1816,7 @@ void SurfaceAdoptVoices(ModalAudio &m, ModalBank &b, uint32_t frame_count) {
             b.Ringing[voice.Object] = 1;
         }
     }
-    // Published so the main thread never repoints a slot a live voice reads.
-    // Every slot a voice reads is named, the turnover track included.
+    // Publish all referenced slots, including turnover tracks, to prevent main-thread replacement during playback.
     uint64_t mask = 0, spring_mask = 0, sweep_mask = 0;
     for (const auto &st : surface.VoiceState) {
         for (const auto &t : st.Tracks) {
@@ -1875,14 +1833,13 @@ void SurfaceAdoptVoices(ModalAudio &m, ModalBank &b, uint32_t frame_count) {
 
 namespace {
 struct VoiceForce {
-    float Normal; // The fluctuation about the load, which drives the modes and accelerates the body alike.
-    std::array<float, 2> Geometric; // Per surface, in the contact's surface order, matching SustainedState::SweepDir.
+    float Normal; // Load fluctuation for modal excitation and rigid acceleration.
+    std::array<float, 2> Geometric;
     float Frictional;
-    float Transverse; // The junction's force along normal cross slip, the interface's second in-plane axis.
+    float Transverse; // Force along normal cross slip.
 };
 
-// Shock statistics of the contact the renderer runs, reported under CONTACT_REPORT.
-// A cell taking up load again after parting is one shock, and a sample where the whole contact bears nothing is time the body spends clear of the surface.
+// CONTACT_REPORT counts shocks on cell reengagement and free time on samples with all cells unloaded.
 struct ContactReport {
     std::atomic<uint64_t> Samples{0}, Free{0}, Shocks{0}, CellSamples{0}, CellBearing{0};
     std::atomic<uint64_t> TurnoverEvents{0};
@@ -1957,7 +1914,7 @@ struct SiteSums {
     float Potential; // mean of 0.4 [engaged + spread * h]^(5/2), the spot law's integral, m^(5/2)
 };
 SiteSums SampleCellSites(const RoughnessTrack &t, double centre, float footprint, float taper, float engaged, float spread) {
-    // A cell whose engagement cannot reach the track's tallest site bears nothing, the same result the full sum gives.
+    // Skip the sum when even the highest site is clear.
     if (engaged + spread * t.HeightMax <= 0) return {0.f, 0.f};
     const auto size = int64_t(t.Heights.size());
     const double lane_stride = double(size) / double(SampledLanes);
@@ -1981,30 +1938,27 @@ SiteSums SampleCellSites(const RoughnessTrack &t, double centre, float footprint
 }
 
 struct QuadInputs {
-    float PsiTilde; // The auxiliary variable after the datum's metered rebase.
+    float PsiTilde; // Auxiliary variable after adjusting for reference motion.
     float GNominal; // The analytic gradient dpsi/dw at the current state.
     float Gamma; // The constrained Hunt-Crossley damping's denominator term, h * psi / (2 dt).
     float Hx; // The constrained damping function at the physical relative rate.
-    float WNew; // The current approach.
-    float SlamSpeed{0}; // The engagement rate at a landing that crosses the whole spread in one sample, zero otherwise.
+    float WNew;
+    float SlamSpeed{0}; // Approach speed for a landing across the full spread in one sample.
     bool InContact;
     bool Rebased;
     std::array<float, 2> Slope;
-    // The bin channels: a binned spring voice exchanges through one collocated channel per bin, each with the scalar scheme's quantities.
-    // Zero channels is every other voice, exchanging as one.
+    // Use one collocated channel per bin or a single scalar exchange for zero bins.
     uint32_t Channels{0};
     uint32_t ChContact{0}; // One bearing bit per channel.
     std::array<float, MaxSpringBins> ChPsi{}, ChGNominal{}, ChGamma{}, ChHx{}, ChW{};
 };
 
-// Whether a voice bears on the pool's per-element springs rather than on the statistical bed's cells.
 bool BearsOnSprings(const SustainedState &st, const ContactSpringSet *set) {
     return st.SpringIndex >= 0 && set != nullptr && set->Springs.Count() > 0;
 }
 
 VoiceBlock BlockConstants(const SustainedState &st, const ContactSpringSet *spring_set, const RoughnessTrack *turnover, float sample_rate) {
-    // A sub-audio one-pole mean removes static junction-force offsets after sweep motion stops.
-    // The 10 Hz corner sits below the channel's band.
+    // Remove static junction-force offsets after motion stops with a 10 Hz one-pole mean below the signal band.
     VoiceBlock out{.Dcn = std::min(2 * std::numbers::pi_v<float> * 10.f / sample_rate, 1.f)};
     const uint32_t spots = st.SpotCount;
     const bool spring_read = BearsOnSprings(st, spring_set);
@@ -2085,9 +2039,7 @@ QuadInputs StepVoiceQuad(const SustainedState &st, const RoughnessTrack *const *
     const bool sampled = spots > 0 && st.CellSpread > 0 && !spring_read;
     const bool sites_live = sampled && turnover && st.Turnover.Index >= 0;
     const float load_w = block.LoadW, csite = block.CSite, cutoff_m = block.CutoffM, pot_cut_m = block.PotCutM, taper_s = block.TaperS;
-    // The stored energy of the given readings at the given body state, and each cell's site force into `force_out`.
-    // The psi rebase differences this at two states, so the site share is evaluated fresh both times.
-    // Recompute site potential to exclude previous-body state from the difference.
+    // Recompute site force and potential at both states for the psi correction to exclude previous body motion.
     const auto sampled_potential = [&](float approach_v, const float *heights, double turnover_pos, float *force_out = nullptr) {
         const double stride_t = double(st.Turnover.Window) / double(spots);
         const double base_t = turnover_pos - 0.5 * double(st.Turnover.Window);
@@ -2115,7 +2067,6 @@ QuadInputs StepVoiceQuad(const SustainedState &st, const RoughnessTrack *const *
         carry.TiltMean += (carry.Tilt - carry.TiltMean) * std::min(2 * std::numbers::pi_v<float> * 10.f / sample_rate, 1.f);
     }
     const float tilt_now = carry.Tilt - carry.TiltMean;
-    // Convert rigid tilt at a bin lever arm into interface engagement.
     const auto bin_tilt = [&](uint32_t bb, float tilt) {
         return tilt_live ? st.SurfaceCompliance * tilt * SpringBinOffset(bb, st.SpringBins, st.SpringHalfExtent) : 0.f;
     };
@@ -2151,7 +2102,7 @@ QuadInputs StepVoiceQuad(const SustainedState &st, const RoughnessTrack *const *
         carry.ReliefMean = relief;
         for (uint32_t k = 0; k < spots; ++k) carry.SpotMean[k] = spot_height[k];
         if (spring_read) carry.SpringDatum = env_here;
-        ResetRelaxation(carry); // The moved datum steps both positions the channel's history is measured in.
+        ResetRelaxation(carry); // Reference motion changes both positions in the history.
     }
     carry.ReliefMean += (relief - carry.ReliefMean) * dc;
     for (uint32_t k = 0; k < spots; ++k) carry.SpotMean[k] += (spot_height[k] - carry.SpotMean[k]) * dc;
@@ -2236,7 +2187,7 @@ QuadInputs StepVoiceQuad(const SustainedState &st, const RoughnessTrack *const *
     std::array<float, MaxSpringBins> bin_force{};
     std::array<float, MaxSpringBins> bin_potential{};
     if (spring_read) {
-        // With bins each element is read at its own bin's engagement, and the totals are the bins' exact sums.
+        // Sum bins at their individual engagements.
         stack = bins > 0 ?
             ReadContactSpringChannels(
                 spring_set->Springs, spring_set->Envelope, spring_pos, approach, spring_set->Curvature, spring_set->Reach,
@@ -2256,9 +2207,8 @@ QuadInputs StepVoiceQuad(const SustainedState &st, const RoughnessTrack *const *
     }
     const float psi_new = std::sqrt(2 * potential_new / compliance_share);
     const float psi = rebase ? psi_new : std::max(carry.Psi + psi_new - std::sqrt(2 * potential_old / compliance_share), 0.f);
-    // The elastic force at the current state, whose ratio to psi is the analytic gradient.
-    // Damping enters through the scheme rather than as a force factor.
-    // Cell loads are reported after the loops, keeping the peak and engagement instruments on the whole force.
+    // Compute the analytic gradient as elastic force / psi before applying damping.
+    // Report total cell loads after accumulation for peak and engagement statistics.
     std::array<float, MaxBedSpots> report_load{};
     float raw_elastic = 0;
     if (spring_read) {
@@ -2295,7 +2245,7 @@ QuadInputs StepVoiceQuad(const SustainedState &st, const RoughnessTrack *const *
         }
     }
     if (ReportContacts && spring_read) {
-        // The stack reads as one force, so the engagement instruments count the whole contact as one cell.
+        // Count the combined force as one cell.
         ReportCell(carry, st, 0, raw_elastic);
     } else if (ReportContacts && spots > 0) {
         for (uint32_t k = 0; k < spots; ++k) ReportCell(carry, st, k, report_load[k]);
@@ -2307,8 +2257,7 @@ QuadInputs StepVoiceQuad(const SustainedState &st, const RoughnessTrack *const *
     }
     const float eta = carry.EngagementDamping;
     const float hx = eta > 0 ? (v_rel >= -1.f / eta ? eta : -1.f / v_rel) : 0.f;
-    // The scheme's damping term scales with psi, so a contact made and broken within one sample returns near-elastically at any damping factor.
-    // A landing whose approach crosses the whole engagement spread in one sample therefore resolves impulsively in the sample loop.
+    // Use an impulse for landings across the full spread in one sample because psi-scaled damping gives nearly elastic rebound.
     const float engagement_spread = st.CellSpread > 0 ? st.CellSpread : std::abs(st.StaticPenetration);
     const bool slam = spring_read && !rebase && !carry.PrevContact && raw_elastic > 0 && engagement_spread > 0 && v_rel >= engagement_spread * sample_rate;
     carry.RawApproach = approach;
@@ -2354,16 +2303,16 @@ QuadInputs StepVoiceQuad(const SustainedState &st, const RoughnessTrack *const *
 }
 
 struct TangentInputs {
-    float Rhs; // The contact point's free step relative to the surface, before any friction force.
+    float Rhs; // Free displacement relative to the surface before friction.
     float Ct; // Tangential displacement response per newton of friction force, modal plus body.
     float Cnt; // Tangential displacement per newton of normal reaction, through modes carrying both shapes.
-    float Defl; // This sample's tangential deflection read.
+    float Defl;
     float RhsTr; // Transverse free step excludes surface travel along the slip direction.
     float CtTr; // Transverse displacement response per newton of transverse force.
     float CntTr; // Transverse displacement per newton of normal reaction.
-    float DeflTr; // This sample's transverse deflection read.
-    bool Active; // A frictional voice with a tangent direction and a resolvable tangential compliance.
-    bool ActiveTr; // A spring voice's transverse channel, resolvable the same way.
+    float DeflTr;
+    bool Active; // Requires friction, a tangent direction and resolvable compliance.
+    bool ActiveTr; // Requires spring contact and resolvable transverse compliance.
 };
 
 struct DahlStep {
@@ -2371,8 +2320,8 @@ struct DahlStep {
     float Stretch;
 };
 
-// The exact Dahl relaxation factor over a junction step of `x` cone widths, r = (1 - exp(-x)) / x, and its derivative.
-// Both are series-expanded near zero, where the quotient cancels.
+// Return the Dahl factor (1 - exp(-x)) / x and its derivative for x cone widths.
+// Use series near zero to avoid cancellation.
 struct DahlRelax {
     float R, dR;
 };
@@ -2383,7 +2332,7 @@ DahlRelax DahlRelaxation(float x) {
 }
 
 DahlStep SolveDahlDirection(float z, float kt, float zmax, float rhs, float compliance) {
-    // The linear stick solution starts the iteration and is exact in the small-step limit.
+    // Start with the linear stick solution, exact in the small-step limit.
     float ft = -kt * (z + 0.25f * rhs) / (1 + 0.25f * kt * compliance);
     float s = 1.f;
     for (uint32_t it = 0; it < 3; ++it) {
@@ -2395,7 +2344,7 @@ DahlStep SolveDahlDirection(float z, float kt, float zmax, float rhs, float comp
         const float dg = 1.f + 0.25f * kt * compliance * (z - s * zmax) * dr * s / zmax;
         ft -= g / dg;
     }
-    // Commit the exact map at the solved step, so the stored stretch is the path's endpoint.
+    // Store the endpoint stretch from the solved step.
     const float du = 0.5f * (rhs + compliance * ft);
     const float sf = du >= 0.f ? 1.f : -1.f;
     const float zn = sf * zmax + (z - sf * zmax) * std::exp(-std::abs(du) / zmax);
@@ -2443,7 +2392,7 @@ float FlankJunctionStep(const SustainedState &st, SustainedCarry &carry, float l
         return 0.f;
     }
     const float compliance = st.SurfaceCompliance * cn;
-    // The spread replaces the single element with the population's own strengths, and its stick stiffness is the sum over its bins.
+    // Sum bin stiffnesses for the population's stick stiffness.
     const std::span bins{st.FlankBin.data(), st.FlankBins};
     const std::span stretches{carry.PatchFlankBin.data(), st.FlankBins};
     float force = 0;
@@ -2471,8 +2420,8 @@ float RelaxationRelease(const SustainedState &st, SustainedCarry &carry, float a
     carry.RelaxTangentPos = x;
     if (carry.RelaxEdges > 0 && d == carry.RelaxApproach[carry.RelaxEdges - 1]) return 0.f;
     if (carry.RelaxEdges == 0 || d > carry.RelaxApproach[carry.RelaxEdges - 1]) {
-        // Growing: the depth this step covers engages along the ramp the step's motion draws, which the point it ends at records.
-        // A full history keeps every other point and the deepest one, halving the resolution evenly over the whole span.
+        // Record the endpoint of each newly engaged depth interval for linear interpolation on release.
+        // At capacity retain alternating points and the deepest sample.
         if (carry.RelaxEdges == MaxRelaxEdges) {
             uint32_t kept = 0;
             for (uint32_t i = 0; i < MaxRelaxEdges - 1; i += 2, ++kept) {
@@ -2499,7 +2448,7 @@ float RelaxationRelease(const SustainedState &st, SustainedCarry &carry, float a
         const float s_lo = x + release_slope * (lo - d) - engaged_lo;
         energy += double(st.RelaxScale) * (double(hi) - lo) * (double(s_hi) * s_hi + double(s_hi) * s_lo + double(s_lo) * s_lo) / 3.0;
         if (lo > d) {
-            --carry.RelaxEdges; // spent, and the annulus under it is now the edge
+            --carry.RelaxEdges; // The next inner annulus becomes the edge.
         } else {
             carry.RelaxApproach[top] = d;
             carry.RelaxTangent[top] = engaged_lo;
@@ -2517,7 +2466,7 @@ float RelaxationRelease(const SustainedState &st, SustainedCarry &carry, float a
 
 namespace {
 
-// The junction's forces on the two in-plane axes: the frictional fluctuation along the slip direction and the transverse force.
+// Return the friction fluctuation along slip and the transverse force.
 struct FrictionForces {
     float Frictional;
     float Transverse;
@@ -2533,8 +2482,7 @@ FrictionForces SolveVoiceFriction(const SustainedState &st, SustainedCarry &carr
         float ft;
         bool stick = false;
         if (const float zmax = fmax / kt; kt > 0 && fmax > 0 && zmax >= std::numeric_limits<float>::min() && st.SpringIndex >= 0) {
-            // Evaluate both spring displacements at half-steps, like psi.
-            // The shared Coulomb cone couples both axes; force projection onto it can only release spring displacement.
+            // Evaluate both axes at half-steps like psi and project onto their shared Coulomb cone.
             const auto along = SolveDahlDirection(carry.PatchShear, kt, zmax, rhs, tan.Ct);
             ft = along.Force;
             carry.PatchShear = along.Stretch;
@@ -2551,7 +2499,7 @@ FrictionForces SolveVoiceFriction(const SustainedState &st, SustainedCarry &carr
                 ft *= scale;
                 transverse *= scale;
             }
-            // The stretch vector projects onto the cone ball, and scaling stored stretch only releases energy.
+            // Scaling the stored stretch during projection can only release energy.
             const float stretch_norm = std::sqrt(carry.PatchShear * carry.PatchShear + carry.PatchShearTransverse * carry.PatchShearTransverse);
             if (stretch_norm > zmax) {
                 const float stretch_scale = zmax / stretch_norm;
@@ -2584,10 +2532,9 @@ FrictionForces SolveVoiceFriction(const SustainedState &st, SustainedCarry &carr
             ft = hold * scale;
             transverse = hold_tr * scale;
         }
-        // Relaxation removes energy only from stored junction shear.
-        // Remove shear energy from annuli released by a receding contact.
+        // Remove only stored shear energy in annuli released by a receding contact.
         if (kt > 0 && fmax <= 0) {
-            ResetRelaxation(carry); // A parted contact has no edge, so its history no longer applies.
+            ResetRelaxation(carry);
         } else if (kt > 0) {
             const float tangent_step = rhs + tan.Ct * ft;
             const float released = RelaxationRelease(st, carry, approach_step, tangent_step);
@@ -2637,9 +2584,8 @@ void ReportSample(float force, float sample_rate) {
     if (force <= 0) Report.Free.fetch_add(1, std::memory_order_relaxed);
 }
 
-// The junction forces on a solved reaction: friction, the transverse axis, and the oblique-flank element on the normal channel.
-// The flank force is returned apart so a binned voice can spread it over its rows.
-// The geometric rows keep the exchange's load, the flank force being a fluctuation about it.
+// Return friction, transverse force and separate normal flank force for distribution across bins.
+// Geometric rows use the load before flank fluctuations.
 struct VoiceJunctions {
     VoiceForce Force;
     float Flank;
@@ -2689,14 +2635,13 @@ VoiceForce FinishBinnedVoiceQuad(
         share[bb] = support_total > 0 ? support[bb] / support_total : 1.f / float(channels);
         mean_step += share[bb] * step[bb];
     }
-    // The bins share one flank junction on the voice's channel total, as the friction does, the interface being one population under one footprint.
-    // Its force is distributed over the same bin rows the reactions are, so the modes and the body read one contact.
+    // Distribute the shared junction force over the reaction rows for consistent modal and body excitation.
     const auto solved = SolveVoiceJunctions(st, carry, force - st.NormalForce, fy, mean_step, cn, slope0, slope1, tan);
     for (uint32_t bb = 0; bb < channels; ++bb) bin_reaction[bb] += share[bb] * solved.Flank;
     return solved.Force;
 }
 
-// One channel's step against its own diagonal, which is the one-channel solve and the whole solve past the coupling cap.
+// Use the diagonal response alone for a single channel or above the coupling limit.
 float SolveChannelStep(float cross, float free_step, float psi, float gamma, float g) {
     return (free_step - cross * psi * g) / (1 + cross * (gamma * g + 0.25f * g * g));
 }
@@ -2708,7 +2653,6 @@ float ReadDeflection(const float *__restrict gains_im, const float *__restrict g
     return sum;
 }
 
-// The displacement an already-known excitation adds through one read row.
 void AccumulateDot(float &acc, const float *__restrict gains, const float *__restrict excite, uint32_t count) {
     for (uint32_t k = 0; k < count; ++k) acc += gains[k] * excite[k];
 }
@@ -2731,8 +2675,7 @@ RowRead ReadRow(
     return out;
 }
 
-// A voice's drive rows: the normal, each surface's geometric tangential, and the frictional.
-// The transverse frictional row is appended per candidate voice like the bin rows.
+// Append transverse friction rows separately from normal, geometric and slip rows.
 constexpr uint32_t VoiceDrives{4};
 constexpr uint32_t NoTransverseRow{~0u};
 
@@ -2763,8 +2706,8 @@ void GatherExcitation(const float *__restrict gains, const float *__restrict for
     if (!seeded) std::fill_n(excite, count, 0.f);
 }
 
-// Advances every mode by one sample and returns the radiated pressure.
-// The first voice's drive rows enter here directly, and the sum runs the length of the mode count, so it reassociates into independent partial sums.
+// Advance all modes one sample and return radiated pressure.
+// Direct input from the first voice allows independent partial sums over modes.
 float AdvanceModes(
     float *__restrict state_re, float *__restrict state_im, const float *__restrict coeff_re, const float *__restrict coeff_im,
     const float *__restrict gains, const float *__restrict forces, const float *__restrict excite,
@@ -2784,17 +2727,15 @@ float AdvanceModes(
     return acc;
 }
 
-// Fix the mode window, drive levels, row and channel layout, and contact support for this block.
 struct RenderBlock {
-    uint32_t K0{0}, Count{0}; // The object's first mode, and how many of them still sound.
+    uint32_t K0{0}, Count{0};
     float OutGain{0}, ListenerGain{0}, SustainLevel{0};
-    uint32_t ExtraBase{0}; // The first drive row past the voices' own and the impacts'.
+    uint32_t ExtraBase{0}; // First row after voice and impact inputs.
     uint32_t Drives{0}, Channels{0};
-    bool Coupled{false}; // Whether the channels solve as one system rather than each against its own diagonal.
+    bool Coupled{false};
     vec3 SupportForce{0};
 };
 
-// Block-constant object render state resolved before the first sample.
 RenderBlock PrepareRenderBlock(SurfaceAudioState &surface, SurfaceRenderScratch &w, ModalBank &b, uint32_t o, std::span<const uint32_t> impacts, std::span<const uint32_t> voices) {
     const auto k0 = b.ModeOffset[o], stride = b.ModeCount[o], count = b.TunedModeCount[o];
     const auto shape0 = b.ShapeOffset[o];
@@ -2805,8 +2746,7 @@ RenderBlock PrepareRenderBlock(SurfaceAudioState &surface, SurfaceRenderScratch 
     const auto sustain = surface.SustainLevel.load(std::memory_order_relaxed);
     const auto sustain_level = sustain / sample_rate;
 
-    // Distributed-excitation rows follow the voices' own rows and the impact rows, one per bin per spring voice, gathered as impact rows are.
-    // A voice without bins reserves nothing.
+    // Allocate one row per distributed spring bin after the voice and impact rows.
     const uint32_t extra_base = uint32_t(voices.size()) * VoiceDrives + uint32_t(impacts.size());
     w.BinRowBase.resize(voices.size());
     uint32_t bin_rows = 0;
@@ -2814,7 +2754,7 @@ RenderBlock PrepareRenderBlock(SurfaceAudioState &surface, SurfaceRenderScratch 
         w.BinRowBase[t] = extra_base + bin_rows;
         bin_rows += std::min(surface.VoiceState[voices[t]].SpringBins, MaxSpringBins);
     }
-    // The transverse frictional rows follow the bin rows, one per spring voice with a junction.
+    // Append a transverse friction row per spring junction.
     w.TransverseRow.resize(voices.size());
     uint32_t transverse_rows = 0;
     for (size_t t = 0; t < voices.size(); ++t) {
@@ -2832,7 +2772,7 @@ RenderBlock PrepareRenderBlock(SurfaceAudioState &surface, SurfaceRenderScratch 
     w.Excite.resize(count);
     w.SweepExcite.resize(count);
     const size_t nv = voices.size();
-    // Past MaxCoupledVoices only each voice's own diagonal is built and solved against.
+    // Above MaxCoupledVoices, store only diagonal responses.
     const bool coupled = nv <= MaxCoupledVoices;
     w.ChannelBase.resize(nv);
     w.ChannelCount.resize(nv);
@@ -2856,8 +2796,7 @@ RenderBlock PrepareRenderBlock(SurfaceAudioState &surface, SurfaceRenderScratch 
     w.QuadContact.resize(nch);
     w.TransverseDir.resize(nv);
     const auto drive_row = [&](size_t i) { return &w.DriveGains[i * count]; };
-    // Voice state is fixed for the block, so each voice's surface tracks resolve once here.
-    // The load orders against the reader generation, so an ended generation means no track read here is still in use.
+    // Resolve tracks once per block under the reader generation to prevent reuse during rendering.
     w.Tracks.resize(voices.size() * SustainedState::TrackCount);
     w.TurnoverTracks.resize(voices.size());
     w.SpringSets.resize(voices.size());
@@ -2891,8 +2830,7 @@ RenderBlock PrepareRenderBlock(SurfaceAudioState &surface, SurfaceRenderScratch 
         auto *gain_fric = drive_row(t * VoiceDrives + 3);
         const auto base0 = shape0 + st.Blend.Points[0] * stride, base1 = shape0 + st.Blend.Points[1] * stride, base2 = shape0 + st.Blend.Points[2] * stride;
         const float w0 = st.Blend.Weights.x, w1 = st.Blend.Weights.y, w2 = st.Blend.Weights.z;
-        // A tangent direction marks the junction: the slip direction while sliding, the resting basis of a spring contact at rest.
-        // Voices without one read a zero direction.
+        // Use the slip direction in motion, the spring basis at rest and zero without a junction.
         const bool tangent_candidate = st.Friction > 0 && Dot(st.SlipDir, st.SlipDir) > 0;
         const vec3 transverse_raw = Cross(st.N, st.SlipDir);
         const float transverse_len2 = Dot(transverse_raw, transverse_raw);
@@ -2905,12 +2843,12 @@ RenderBlock PrepareRenderBlock(SurfaceAudioState &surface, SurfaceRenderScratch 
         float cn_modal = 0, ct_modal = 0, cnt_modal = 0, ct_tr_modal = 0, cnt_tr_modal = 0;
         for (uint32_t k = 0; k < count; ++k) {
             const auto shape = BlendedShape(b, base0, base1, base2, {w0, w1, w2}, k);
-            // Every drive takes the radiation gain here, so the sample loop does not.
+            // Apply radiation gains once per block.
             const float radiation = b.RadiationGain[k0 + k];
             const float normal = Dot(shape, st.N);
             gain_n[k] = radiation * normal;
             cn_modal += normal * normal * b.QuadCompliance[k0 + k];
-            // Each surface's geometric force acts along the contact's travel over it, and the frictional one along the slip.
+            // Geometric force follows each surface's travel and friction follows slip.
             gain_geo0[k] = radiation * Dot(shape, st.SweepDir[0]);
             gain_geo1[k] = radiation * Dot(shape, st.SweepDir[1]);
             gain_fric[k] = radiation * Dot(shape, st.SlipDir);
@@ -2954,7 +2892,7 @@ RenderBlock PrepareRenderBlock(SurfaceAudioState &surface, SurfaceRenderScratch 
             }
         }
         const float body_ct = dtb * dtb * b.RigidInvMass[o];
-        // The junction's normal displacement response per newton, modal plus body, for sizing the slam closure's impulse.
+        // Use modal plus body compliance to size the landing impulse.
         w.QuadCn[t] = coupling * sustain_level * cn_modal + body_ct;
         const float ct = coupling * sustain_level * ct_modal + body_ct;
         w.QuadTangent[t] = tangent_candidate && ct > 0 ? 1 : 0;
@@ -3062,15 +3000,12 @@ void RenderObjectCoupled(
     auto rad_z1 = b.RadiatorZ1[o], rad_z2 = b.RadiatorZ2[o];
     auto air_z1 = b.AirZ1[o], air_z2 = b.AirZ2[o];
     {
-        // The diagonal sits at stride nch+1 in the full matrix, and the uncoupled fallback stores only that.
         const size_t diag_stride = coupled ? size_t(nch) + 1 : 1;
         const float drive_level = sustain_level;
-        // Each drive row silences on its own, so a feedback loop through the modes can be attributed to a row.
-        // Keep the body input enabled.
         const float geo_level = surface.MuteGeometricDrive.load(std::memory_order_relaxed) ? 0.f : drive_level;
         const float fric_level = surface.MuteFrictionDrive.load(std::memory_order_relaxed) ? 0.f : drive_level;
         for (uint32_t s = 0; s < frame_count; ++s) {
-            // Impact rows are known before the voices' solve, so they fill and gather first and each voice's free prediction includes their arrival.
+            // Include known impacts in each voice's free prediction before solving contact forces.
             const bool impact_drive = !impacts.empty();
             for (size_t t = 0; t < impacts.size(); ++t) forces[nv * VoiceDrives + t] = m.ForceScratch[size_t(impacts[t]) * frame_count + s];
             if (impact_drive) {
@@ -3158,8 +3093,7 @@ void RenderObjectCoupled(
                 }
                 w.QuadRhsT[t] = rhs_t;
                 w.QuadDeflT[t] = defl_t1;
-                // The transverse contact point's free step, the tangential trio along the second axis.
-                // The countersurface slides along the slip direction alone, so the transverse junction rests on a still surface and no surface travel enters.
+                // Exclude surface travel from the transverse step because sliding is along slip.
                 float rhs_tr = 0, defl_tr1 = 0;
                 if (w.QuadTransverse[t] != 0) {
                     const auto across = ReadRow(w.TransverseRead, t * count, state_im, state_re, count, impact_arrival, nullptr);
@@ -3172,7 +3106,7 @@ void RenderObjectCoupled(
                 w.QuadRhsTr[t] = rhs_tr;
                 w.QuadDeflTr[t] = defl_tr1;
                 if (binned) {
-                    // Each bin channel's free prediction: its engagement advanced by the shared body motion and its local deflection history.
+                    // Combine shared body motion with local deflection history for each bin.
                     for (uint32_t bb = 0; bb < nchv; ++bb) {
                         const auto ch = ch0 + bb;
                         const float dprev_b = q.Rebased ? 0.f : (carry.RigidNormal - carry.PrevRigidNormal) + (defl_bins[bb] - carry.PrevBinDefl[bb]);
@@ -3246,8 +3180,7 @@ void RenderObjectCoupled(
                     w.QuadS[t] = s;
                 }
             }
-            // The channels' shared step, re-solved with any violator's gradient reduced until every psi stays non-negative.
-            // Zero gradients are always feasible, so the loop ends.
+            // Reduce gradients and repeat until every psi is nonnegative, with zero gradients always feasible.
             for (size_t attempt = 0; coupled; ++attempt) {
                 if (nch == 1) {
                     w.QuadS[0] = SolveChannelStep(w.QuadCross[0], w.QuadFree[0] - w.QuadPrevW[0], w.QuadPsi[0], w.QuadGamma[0], w.QuadG[0]);
@@ -3437,13 +3370,12 @@ void SurfaceInstallBank(ModalAudio &m) {
     ResetPool(surface.SurfaceTracks, surface.SurfaceTrackSlotByKey, surface.VoiceTrackMask, surface.ReusableSlots);
     ResetPool(surface.ContactSprings, surface.ContactSpringSlotByKey, surface.VoiceSpringMask, surface.ReusableSpringSlots);
     ResetPool(surface.SweepTables, surface.SweepTableSlotByKey, surface.VoiceSweepMask, surface.ReusableSweepSlots);
-    // Every published set addresses the replaced bank's object slots.
     surface.PublishedVoices.store(nullptr, std::memory_order_relaxed);
     for (auto &set : surface.VoiceSets) set.Voices.clear();
 }
 
 VoiceSet &NextVoiceSet(SurfaceAudioState &s) {
-    // Two publishes back, which no callback can still be reading by the time a third frame comes round.
+    // Readers finish before the third publication.
     s.VoiceSetWrite = (s.VoiceSetWrite + 1) % uint32_t(s.VoiceSets.size());
     auto &set = s.VoiceSets[s.VoiceSetWrite];
     set.Voices.clear();

@@ -5,9 +5,8 @@
 
 #include <fastgltf/types.hpp>
 
-// The glTF Object Model pointers MeshEditor animates and the channel targets they name.
 namespace gltf {
-// The array a pointer indexes into.
+// Select the array indexed by an animation pointer.
 enum class PointerSpace : uint8_t {
     Node,
     Material,
@@ -19,21 +18,20 @@ enum class PointerSpace : uint8_t {
 struct PointerRow {
     std::string Template; // The pointer with "{}" in place of the index.
     PointerSpace Space;
-    ChannelTarget Target; // A weights target has Count 0 until bound to a mesh object, and Count 1 for one weight.
+    ChannelTarget Target; // Count is zero before mesh binding and one for a single weight.
 };
 const std::vector<PointerRow> &PointerRows();
 
-// The row a classic channel path names, and the path of a node row.
 const PointerRow &NodePathRow(fastgltf::AnimationPath);
 fastgltf::AnimationPath NodePath(const PointerRow &);
 
 struct ParsedPointer {
     const PointerRow *Row;
     uint32_t Index;
-    std::optional<uint32_t> Element; // The second index of a row with two.
+    std::optional<uint32_t> Element; // Second index for rows with two indices.
 };
 std::optional<ParsedPointer> ParsePointer(std::string_view pointer);
 
-// The row whose target matches a channel target, treating a bone's pose delta as a node pose.
+// Match bone pose deltas as node poses.
 const PointerRow *RowOf(const ChannelTarget &);
 } // namespace gltf

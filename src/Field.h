@@ -31,10 +31,8 @@ enum class FieldUnit : uint8_t { None,
                                  Cells,
                                  Frames,
                                  Factor };
-// The symbol shown after a value, in enumerator order.
 inline constexpr std::string_view UnitSymbols[]{"", "°", "°", " m", " m/s", " rad/s", " kg", " kg/m³", " Pa", " N", " N·m", " 1/s", " s", " Hz", " nm", " EV", " pt", " px", " cells", " frames", "x"};
 constexpr std::string_view UnitSymbol(FieldUnit unit) { return UnitSymbols[size_t(unit)]; }
-// Decimals a unit's values show by default.
 constexpr uint8_t UnitDigits(FieldUnit unit) {
     switch (unit) {
         case FieldUnit::Radians:
@@ -48,8 +46,8 @@ constexpr uint8_t UnitDigits(FieldUnit unit) {
         default: return 3;
     }
 }
-// Auto picks a checkbox for a bool, a combo for an enum, the rotation widget for a quaternion, a slider for a bounded number, and a drag otherwise.
-// Checkbox toggles an integer between 0 and 1.
+// Auto uses checkboxes for bools, combos for enums, rotation controls for quaternions, sliders for bounded numbers and drags otherwise.
+// An explicit checkbox toggles integers between 0 and 1.
 enum class FieldWidget : uint8_t { Auto,
                                    Drag,
                                    Slider,
@@ -59,17 +57,17 @@ enum class FieldScale : uint8_t { Linear,
                                   Logarithmic };
 struct FieldSpec {
     double Min{-std::numeric_limits<double>::infinity()}, Max{std::numeric_limits<double>::infinity()};
-    // The range a slider spans, which typed values may leave within Min and Max.
+    // Typed values may exceed the slider range within Min and Max.
     double SoftMin{-std::numeric_limits<double>::infinity()}, SoftMax{std::numeric_limits<double>::infinity()};
-    double Initial{std::numeric_limits<double>::quiet_NaN()}; // The value an enabled optional field starts with, or NaN for the clamped type default
+    double Initial{std::numeric_limits<double>::quiet_NaN()}; // Initial optional value on enable, or NaN for the clamped type default
     float Speed{1.f};
-    std::optional<uint8_t> Digits{}; // Decimals shown for a floating-point value, or the unit's default
+    std::optional<uint8_t> Digits{}; // Decimal places, defaulting to the unit's precision
     FieldUnit Unit{FieldUnit::None};
     FieldWidget Widget{FieldWidget::Auto};
     FieldScale Scale{FieldScale::Linear};
     const char *Label{}; // Overrides the spaced field name
-    const char *Format{}; // Overrides the number conversion built from Digits, ahead of the unit symbol
-    const char *Help{}; // A description of the field
+    const char *Format{}; // Overrides the numeric format before the unit symbol
+    const char *Help{};
 
     constexpr bool HasMin() const { return Min > -std::numeric_limits<double>::infinity(); }
     constexpr bool HasMax() const { return Max < std::numeric_limits<double>::infinity(); }
@@ -95,7 +93,7 @@ template<size_t N> fixed_string(const char (&)[N]) -> fixed_string<N>;
 namespace detail {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wundefined-var-template"
-// Never defined, since only the addresses of its members are formed, as template arguments that print their names.
+// Member addresses supply names through template arguments without requiring an instance definition.
 template<typename T> extern const T Instance;
 
 template<typename T, size_t I> consteval auto &Member() {
@@ -151,7 +149,6 @@ constexpr void SpaceWords(std::string_view s, char *out) {
         *out++ = s[i];
     }
 }
-// "OuterConeAngle" reads "Outer Cone Angle".
 template<fixed_string S> consteval auto Spaced() {
     fixed_string<SpacedSize(S.View()) + 1> out{};
     SpaceWords(S.View(), out.Chars);
@@ -233,8 +230,7 @@ template<auto M> auto &Get(auto &obj) {
 template<typename E> inline constexpr bool Enumerated = true;
 template<> inline constexpr bool Enumerated<state::Entity> = false;
 template<> inline constexpr bool Enumerated<state::TypeKey> = false;
-// Fails to compile when E's definition is not visible.
-// A forward-declared enum would produce empty tables, and the linker keeps only one copy of each table.
+// Require a visible definition of E to prevent the linker from selecting an empty table generated from a forward declaration.
 template<typename E> inline constexpr size_t EnumCount = [] {
     constexpr auto count = detail::CountEnumerators<E>();
     static_assert(count > 0 || !Enumerated<E>, "Include the enum's definition before reflecting its enumerators.");
@@ -250,12 +246,11 @@ template<typename E> inline constexpr auto EnumValues = []<size_t... Is>(std::in
 template<typename E> inline constexpr auto EnumLabels = []<size_t... Is>(std::index_sequence<Is...>) {
     return std::array<const char *, EnumCount<E>>{EnumeratorLabel<E, size_t(EnumValues<E>[Is])>.c_str()...};
 }(std::make_index_sequence<EnumCount<E>>{});
-// The label of an enumerator.
 template<typename E> constexpr const char *EnumLabel(E value) { return EnumLabels<E>[std::ranges::find(EnumValues<E>, value) - EnumValues<E>.begin()]; }
 
 template<typename T> inline constexpr bool IsArray = false;
 template<typename T, size_t N> inline constexpr bool IsArray<std::array<T, N>> = true;
-// An aggregate whose members bind to a structured binding, which a type with members in a base class is not.
+// Structured bindings exclude aggregates with fields in both a base and the derived class.
 template<typename T>
 concept Walkable = std::is_class_v<T> && std::is_aggregate_v<T> && !IsArray<T> && requires { __builtin_structured_binding_size(T); };
 
@@ -267,8 +262,8 @@ constexpr void ForEach(auto &value, auto &&f) {
 } // namespace field
 
 namespace field {
-void DuplicateEntry(); // Never defined, so a second entry for one field fails to compile.
-// A value per field of T, indexed by field, with fields left out holding the default value.
+void DuplicateEntry(); // A duplicate field entry requires this undefined function.
+// Omitted fields use the default value.
 template<typename T, typename V> struct Table {
     struct Entry {
         size_t Index;
@@ -327,7 +322,6 @@ template<auto... Ms> consteval auto MakeChainPath() {
 }
 } // namespace detail
 
-// The leaf's label: its spec Label or spaced name.
 template<auto... Ms> inline constexpr auto ChainLabel = fixed_string<MemberLabel<detail::Last<Ms...>>().size() + 1>{MemberLabel<detail::Last<Ms...>>()};
 // The component name and each enclosing member's label, joined by " / ".
 template<auto... Ms> inline constexpr auto ChainPath = detail::MakeChainPath<Ms...>();

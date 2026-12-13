@@ -95,7 +95,7 @@ std::string_view ToString(const GizmoInteraction &g) {
 namespace {
 using enum InteractionOp;
 
-// Axis ops and translate planes follow their enumerator order, each plane normal to the axis of its index.
+// Match axis and plane indices to enum order, with each plane perpendicular to the corresponding axis.
 constexpr InteractionOp AxisOp(uint32_t axis_i) { return InteractionOp(axis_i); }
 constexpr InteractionOp TranslatePlanes[]{YZ, ZX, XY};
 constexpr std::optional<uint32_t> TranslatePlaneIndex(InteractionOp plane) {
@@ -141,7 +141,7 @@ constexpr vec2 WsToUv(vec3 ws, const mat4 &vp) { return NdcToUv(vec2{WsToNdc(ws,
 constexpr ImVec2 WsToPx(const ViewFrame &f, vec3 ws) { return UvToPx(f, WsToUv(ws, f.Vp)); }
 constexpr float SizeToPx(const ViewFrame &f, float size = 1.f) { return f.ScreenRect.size.x * Style.SizeUv * size; }
 
-// World units per (signed) NDC at world point `p`, sampling along camera-right (2xNDC spans screen width).
+// World units per NDC unit at p along camera-right, with two NDC units across the screen.
 float WorldPerNdcAt(const mat4 &vp, vec3 cam_right_ws, vec3 p) {
     return 2 * Style.SizeUv / Length(CsToNdc(vp * vec4{p + cam_right_ws, 1}) - CsToNdc(vp * vec4{p, 1}));
 }
@@ -757,7 +757,6 @@ Transform GetDeltaTransform(const GizmoTransform &ts, const LocalTransformDelta 
     if (type == TransformType::Scale) {
         auto s = Max(snap ? Snap(dt.S, snap_value) : dt.S, 0.001f);
         if (mode == Mode::World) {
-            // Convert the world-axis scale to the object's local axes.
             const auto Rm = ToMat3(ts.R);
             const mat3 squared{Rm[0] * Rm[0], Rm[1] * Rm[1], Rm[2] * Rm[2]};
             s = Sqrt(Transpose(squared) * (s * s));

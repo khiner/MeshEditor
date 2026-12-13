@@ -40,7 +40,7 @@ struct OwnerNodes {
         for (uint32_t i = first; i < end; ++i) members.push_back(values[Resolve<RenderBlockSize>(entries, ElementHandle{leaf.Members + i}).Value()]);
         return members;
     }
-    // The index of the leaf's first member not below the cluster, with that member, or InvalidOffset past the last member.
+    // Return the lower bound and matching member or InvalidOffset at the end.
     std::pair<uint32_t, uint32_t> LowerBound(const LodNode &leaf, uint32_t cluster) const {
         if (leaf.Members == InvalidOffset) return {0u, InvalidOffset};
         const auto entries = Buffers.LodMembers.Entries(Owner.MemberData);
@@ -54,7 +54,7 @@ struct OwnerNodes {
         }
         return {lo, lo < leaf.MeshletCount ? member(lo) : InvalidOffset};
     }
-    // The headroom members after the leaf's run, counted up to `limit`.
+    // Count spare member slots after the leaf up to limit.
     uint32_t Headroom(const LodNode &leaf, uint32_t limit = InvalidOffset) const {
         if (leaf.Members == InvalidOffset) return 0u;
         const auto &members = Buffers.LodMembers;
@@ -104,8 +104,7 @@ struct SpanPlacement {
         return {run.Handle.Value, run.Count};
     }
 
-    // Gives `node` the entries as its children.
-    // A node past twice the build's width keeps its first even run and returns the others as siblings its parent takes after it.
+    // Above twice the build width, split evenly and insert additional siblings immediately after this node.
     // A root instead adds levels below itself until it contains every entry.
     std::vector<LodNode> Adopt(uint32_t node, std::vector<NodeEntry> entries) {
         if (entries.size() > MaxNodeChildren && Nodes.Parent(node) != InvalidOffset) {
@@ -154,13 +153,12 @@ struct SpanPlacement {
     }
 };
 
-// Splits each overfull leaf's final members into even runs of at most one leaf span in cluster order, and removes each emptied leaf from its parent's run.
-// An ancestor that outgrows twice the node width splits the same way, and one left without children leaves its parent in turn.
+// Split overfull leaves evenly in cluster order up to one leaf span per range and remove empty leaves.
+// Repeat splits above twice the node width and propagate removals through empty ancestors.
 // A primitive's root stays, and a root left without children becomes an empty leaf.
 void RestructureLeaves(OwnerNodes &nodes, const std::map<uint32_t, std::vector<uint32_t>> &overfull, std::span<const uint32_t> emptied, std::set<uint32_t> &affected) {
     const profile::CpuScope scope{"LodNodeSplit"};
     SpanPlacement placement{nodes};
-    // Each parent's edited children, which add siblings right after themselves or, with none, leave.
     std::map<uint32_t, std::map<uint32_t, std::optional<std::vector<LodNode>>>> changes;
     for (const auto &[leaf, all] : overfull) {
         nodes.Unlist(nodes.Get(leaf));
@@ -214,7 +212,7 @@ LodNodeRefit EditLodNodes(state::Registry &r, MeshStore::Record &owner, std::spa
     auto &buffers = r.Resources.get<MeshStore>().Render();
     if (!owner.MeshletData || !owner.NodeData) throw std::invalid_argument("LOD membership edit requires a live render owner.");
     OwnerNodes nodes{buffers, owner};
-    // The visits insert nothing, so the owner's meshlet and node tables stay in place while they read them.
+    // Keep meshlet and node tables stable during traversal by deferring insertions.
     const auto meshlet_table = buffers.Meshlets.Entries(owner.MeshletData), node_table = buffers.LodNodes.Entries(owner.NodeData);
     // Require the cluster to belong to this traversal leaf unless it is being added.
     const auto holds = [&](uint32_t node, uint32_t cluster, bool adding) {
@@ -250,7 +248,7 @@ LodNodeRefit EditLodNodes(state::Registry &r, MeshStore::Record &owner, std::spa
         }
         if (leaf == last_leaf) return;
         last_leaf = leaf;
-        // A node already affected had its whole path to the root validated and recorded.
+        // Each previously affected node already has a validated path to the root.
         for (uint32_t node = leaf, depth = 0u; affected.insert(node).second; ++depth) {
             const auto parent = nodes.Parent(node);
             if (parent == InvalidOffset) {
@@ -284,7 +282,7 @@ LodNodeRefit EditLodNodes(state::Registry &r, MeshStore::Record &owner, std::spa
         auto &[gains, losses] = members;
         std::ranges::sort(gains);
         std::ranges::sort(losses);
-        // The members before the first loss and before the first gain's place stay.
+        // Retain the prefix preceding the first removal or insertion.
         const auto first = std::min(losses.empty() ? value.MeshletCount : nodes.LowerBound(value, losses.front()).first, gains.empty() ? value.MeshletCount : nodes.LowerBound(value, gains.front()).first);
         auto tail = nodes.Members(value, first);
         std::erase_if(tail, [&](uint32_t cluster) { return std::ranges::binary_search(losses, cluster); });
@@ -300,7 +298,6 @@ LodNodeRefit EditLodNodes(state::Registry &r, MeshStore::Record &owner, std::spa
             continue;
         }
         if (!count && !pinned.contains(node) && !roots.contains(node)) emptied.push_back(node);
-        // Resize in place when capacity permits and write from first.
         // Retain vacated entries as spare capacity.
         auto updated = value;
         if (value.Members != InvalidOffset && count && (count <= value.MeshletCount || nodes.Headroom(value, count - value.MeshletCount) == count - value.MeshletCount)) {
@@ -324,7 +321,7 @@ LodNodeRefit EditLodNodes(state::Registry &r, MeshStore::Record &owner, std::spa
     }
     if (!overfull.empty() || !emptied.empty()) RestructureLeaves(nodes, overfull, emptied, affected);
 
-    // Deeper nodes refit first, since their parents read their bounds and counts.
+    // Refit deepest nodes first for parents to read updated bounds and counts.
     std::map<uint32_t, std::vector<uint32_t>, std::greater<>> levels;
     uint32_t tree_depth = 0u;
     for (const auto node : affected) {

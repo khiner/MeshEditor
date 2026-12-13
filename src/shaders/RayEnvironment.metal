@@ -1,11 +1,10 @@
-// Fast math that keeps Inf and NaN semantics.
 #pragma METAL fp math_mode(relaxed)
 #pragma once
 #include "Bindless.metal"
 #include "CubemapFace.metal"
 #include "gpu/RayEnvironment.h"
 
-// Piecewise-constant cube-cell proposal. The PDF below includes the cube projection Jacobian.
+// Include the cube projection Jacobian in the piecewise-constant cube-cell proposal density.
 kernel void RayEnvironmentRowsKernel(device const BindlessSet &b [[buffer(0)]], constant uint &slot [[buffer(1)]],
                                      device float *cdf [[buffer(8)]], uint row [[thread_position_in_grid]]) {
     const uint face = row / RayEnvironmentSize, y = row % RayEnvironmentSize;

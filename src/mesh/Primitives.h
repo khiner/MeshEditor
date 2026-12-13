@@ -3,14 +3,13 @@
 #include "mesh/PrimitiveType.h"
 
 namespace primitive {
-// The primitive's polygons, flat shaded, with texture coordinate set 0 per face corner where `texcoords` holds.
+// Return flat-shaded polygons with optional per-corner UV set zero.
 MeshSource CreateMesh(const PrimitiveParameters &, bool texcoords = false);
-// A run of the elements of a cylinder CreateMesh generates, by handle: faces, or the vertices of an end without a cap face.
+// Return face handles or uncapped endpoint vertex handles in cylinder creation order.
 struct CylinderPart {
     Element Domain;
     uint32_t First, Count;
 };
-// The cylinder's top, bottom and side.
 std::array<CylinderPart, 3> CylinderParts(const Cylinder &);
 
 struct BoneOctahedronData {

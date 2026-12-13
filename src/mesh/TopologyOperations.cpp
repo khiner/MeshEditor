@@ -71,7 +71,7 @@ std::unordered_map<uint64_t, uint32_t> SourcesOf(const SelectedChains &chains) {
     }
     return sources;
 }
-// The loop reversed, each vertex keeping the source of the edge now before it.
+// Reverse vertices with the preceding edge source for each.
 CornerLoop Reversed(const CornerLoop &loop) {
     const auto n = loop.size();
     CornerLoop reversed(n);
@@ -92,7 +92,7 @@ std::vector<MeshTopologyTask> SeparateGeometryTasks(state::Registry &r, const Me
         group = selection.Get(element);
         if (group.empty()) groups.clear();
     } else if (mode == GeometrySeparateMode::LooseParts) {
-        // Each component's label is its lowest vertex, so the groups come in order of their first vertices.
+        // Order components by their minimum vertex label.
         const auto vertices = HandleList(mesh.vertices());
         const auto labels = ComponentLabels(meshes, GetMeshPipelines(r), id, Element::Vertex, vertices, FieldAdjacency::Domain);
         std::map<uint32_t, std::vector<uint32_t>> components;
@@ -163,7 +163,7 @@ void RecordBridgeEdgeLoopsTask(state::Registry &r, mtl::ComputeChain &chain, con
             };
             if (!summaries[1].Winding) align(summaries[0], b, summaries[1]);
             else if (!summaries[0].Winding) align(summaries[1], a, summaries[0]);
-            // Each rail pairs its vertices with the other's, the second starting nearest the first's first vertex when the rails close.
+            // For closed rails, begin the second at the vertex nearest the first rail's start.
             const auto bridge = [&meshes, id, closed, chains = std::move(chains), then = std::move(then)](const std::vector<uint32_t> &a, const std::vector<uint32_t> &b) {
                 const auto na = uint32_t(a.size()) - uint32_t(!closed), nb = uint32_t(b.size()) - uint32_t(!closed);
                 std::vector<std::vector<uint32_t>> faces;
@@ -209,7 +209,7 @@ void RecordGridFillTask(state::Registry &r, mtl::ComputeChain &chain, const Mesh
             if (uint64_t(appended_base) + interior > UINT32_MAX || 5ull + length + 9u * cells > UINT32_MAX) {
                 throw std::length_error("Grid fill exceeds the vertex or face-list address space.");
             }
-            // Nodes run along the first side and up the second, with the loop's four sides as the rails.
+            // Index along the first side and then the second using all four sides as boundaries.
             const auto node = [&](uint32_t i, uint32_t j) {
                 if (j == 0u) return loop[i];
                 if (j == t) return loop[(2u * s + t - i) % length];
@@ -244,7 +244,7 @@ std::optional<MeshTopologyTask> SubdivideLengthTask(state::Registry &r, const Me
     const auto position = [&](uint32_t v) { return positions[uint32_t(std::ranges::lower_bound(vertices, v) - vertices.begin())]; };
     for (uint32_t i = 0u; i < selection.Edges.size(); ++i) {
         const auto edge = selection.Edges[i];
-        // Manifold measures in double, which decides ratios that land near a whole number.
+        // Match Manifold's double precision near integer ratios.
         const auto a = position(ends[i].To), b = position(ends[i].From);
         const double dx = double(a.x) - double(b.x), dy = double(a.y) - double(b.y), dz = double(a.z) - double(b.z);
         const auto count = uint32_t(std::sqrt(dx * dx + dy * dy + dz * dz) / double(length));
@@ -272,8 +272,7 @@ std::optional<MeshTopologyTask> SubdivideLengthTask(state::Registry &r, const Me
             ++sides;
         }
         if (!cut || sides < 3u || sides > 4u || std::ranges::all_of(divisions | std::views::take(sides), [&](uint32_t d) { return d == divisions[0]; })) continue;
-        // The kernel's side c runs from corner c along the edge arriving at the next corner.
-        // A quad's sorted divisions depend on its first side, so the table's key starts where the kernel's does.
+        // Number each side from its starting corner as in the kernel to preserve quad division order in table keys.
         std::rotate(divisions.begin(), divisions.begin() + 1, divisions.begin() + sides);
         tables.insert(SortDivisions(divisions).Sorted);
     }
@@ -317,7 +316,7 @@ SubdivisionPlan PlanSubdivision(MeshStore &meshes, uint32_t id, uint32_t levels,
         mask = meshes.AddAttribute(id, AttributeDomain::Face, AttributeType::Bool, name).value();
     }
     const bool creased = smooth && (FindSubdivisionAttribute(meshes, id, EdgeCreaseName) != InvalidOffset || FindSubdivisionAttribute(meshes, id, VertexCreaseName) != InvalidOffset);
-    // Each edge's face sides and unpaired face corners number two, except at an edge of more than two sides or of two winding one way.
+    // More than two incident faces or two with the same winding raise the corner-plus-unpaired count above two per edge.
     const Mesh mesh{meshes, id};
     const bool nonmanifold = smooth && uint64_t(mesh.HalfEdgeCount()) + mesh.GetConnectivity().UnpairedCornerCount > 2ull * mesh.EdgeCount();
     const uint32_t flags = TopologyFlagSelectAll | TopologyFlagFacePoints | (smooth ? 0u : TopologyFlagBilinear) | (creased ? TopologyFlagCreased : 0u) |
@@ -349,13 +348,11 @@ std::optional<MeshTopologyTask> HoleTask(MeshStore &meshes, uint32_t id, uint32_
 }
 
 namespace {
-// A record's convex hull request, which the gathered requests' completion takes.
 struct HullRequest {
     uint32_t StoreId;
     GeometrySelection Selection;
     std::function<void(std::vector<MeshTopologyTask>)> Then;
 };
-// The tasks that replace a record's selection with the hull of its selected vertices, whose loops index those vertices.
 std::vector<MeshTopologyTask> HullTasks(const MeshStore &meshes, uint32_t id, const GeometrySelection &selection, std::vector<std::vector<uint32_t>> hull) {
     if (hull.empty()) return {};
     const auto &points = selection.Vertices;
@@ -363,7 +360,7 @@ std::vector<MeshTopologyTask> HullTasks(const MeshStore &meshes, uint32_t id, co
         for (auto &v : loop) v = points[v];
     }
     const Mesh mesh{meshes, id};
-    // A planar selection's polygon faces the way the mesh's faces do.
+    // Match existing winding for planar hulls.
     if (hull.size() == 1u && mesh.FaceCount()) {
         const auto positions = VertexPositions(meshes, id, hull[0]);
         vec3 normal{};
@@ -380,7 +377,7 @@ std::vector<MeshTopologyTask> HullTasks(const MeshStore &meshes, uint32_t id, co
     tasks.push_back({.SourceId = id, .Op = MeshTopologyOp::DeleteLoose, .Selection = remaining});
     return tasks;
 }
-// Computes the hulls of the requests' selected vertices in one quickhull on a chain of its own and calls each request's `Then` with its tasks.
+// Batch selected vertex hulls in one Quickhull and call each request's Then with its tasks.
 void RunHulls(state::Registry &r, std::span<const HullRequest> requests) {
     const auto &meshes = r.Resources.get<const MeshStore>();
     mtl::ComputeChain chain{meshes.BufferContext()};
@@ -466,7 +463,7 @@ void RecordFillTask(state::Registry &r, mtl::ComputeChain &chain, const Mesh &me
                 loops = WithSources(std::array{loop}, SourcesOf(chains));
             }
             const auto summaries = SummarizeLoops(meshes, pipelines, id, loops);
-            // A loop a face already spans adds nothing, and one winding with its faces turns against them.
+            // Skip loops spanning existing faces and reverse loops that follow adjacent face winding.
             std::vector<CornerLoop> filled;
             for (uint32_t i = 0u; i < loops.size(); ++i) {
                 if (summaries[i].MatchesFace) continue;

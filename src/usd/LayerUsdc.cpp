@@ -12,7 +12,7 @@
 #include <set>
 #include <unordered_map>
 
-// The crate format of the AOUSD Core Specification 1.0.1, section 16.3, as OpenUSD's crateFile.cpp writes it.
+// Crate format per AOUSD Core 1.0.1 §16.3 and OpenUSD crateFile.cpp.
 namespace usd {
 namespace {
 enum class Crate : uint8_t {
@@ -62,7 +62,6 @@ enum class Crate : uint8_t {
     PathExpression,
 };
 
-// The crate type of each storage type, indexed by the storage type.
 constexpr std::array<Crate, UsdStorageUnsupported + 1> Crates{
     Crate::Bool, Crate::UChar, Crate::Int, Crate::UInt, Crate::Int64, Crate::UInt64, Crate::Half, Crate::Float, Crate::Double, Crate::TimeCode,
     Crate::Vec2i, Crate::Vec3i, Crate::Vec4i, Crate::Vec2h, Crate::Vec3h, Crate::Vec4h, Crate::Vec2f, Crate::Vec3f, Crate::Vec4f, Crate::Vec2d, Crate::Vec3d, Crate::Vec4d,
@@ -73,15 +72,15 @@ constexpr std::array<Crate, UsdStorageUnsupported + 1> Crates{
 constexpr uint64_t ArrayBit = 1ull << 63u, InlinedBit = 1ull << 62u, CompressedBit = 1ull << 61u;
 // LZ4's greatest input to one block.
 constexpr size_t MaxBlockInput = 0x7E000000;
-// An array of 32-bit integers with this many elements or more is written in the integer coding, as in OpenUSD's writer.
-// The coding of n integers takes at most 5 + 34n / 8 bytes, and an array whose coding can exceed the one LZ4 block `Compress` writes is written as its elements.
+// Follow OpenUSD's threshold for 32-bit integer coding.
+// Store raw elements if the 5 + 34n / 8 byte bound exceeds one LZ4 block.
 constexpr size_t MinCompressedCount = 16, MaxCompressedCount = (MaxBlockInput - 5u) * 8u / 34u;
 constexpr uint64_t Rep(Crate type, uint64_t payload, bool inlined = false, bool array = false) { return (array ? ArrayBit : 0) | (inlined ? InlinedBit : 0) | uint64_t(type) << 48u | payload; }
 
-// An array this size or larger is written from its own storage rather than through the section buffer.
+// Write large arrays directly from their own storage.
 constexpr size_t DirectBytes = 1u << 14u;
 
-// The file as segments of the buffer between the arrays written from their own storage.
+// Interleave section buffer segments with direct arrays.
 struct Sink {
     std::vector<std::byte> Buffer{};
     struct Segment {
@@ -97,8 +96,7 @@ struct Sink {
         Buffer.insert(Buffer.end(), b, b + size);
     }
     template<typename T> void Put(const T &v) { Bytes(&v, sizeof v); }
-    bool Failed{false}; // Whether a compression failed
-    // The compressed bytes after their count.
+    bool Failed{false};
     void Sized(const std::optional<std::vector<std::byte>> &bytes) {
         if (!bytes) {
             Failed = true;
@@ -115,15 +113,14 @@ struct Sink {
     }
 };
 
-// LZ4 in OpenUSD's TfFastCompression form: a zero chunk count, then one LZ4 block.
-// It is empty for data past one block's input or where the encoder fails.
+// Use TfFastCompression's zero chunk count and one LZ4 block or return empty on oversize input or encoder failure.
 std::optional<std::vector<std::byte>> Compress(std::span<const std::byte> data) {
     if (data.size() > MaxBlockInput) return {};
-    // LZ4's worst case, with the 128 bytes libcompression needs at the least.
+    // Allow for worst-case LZ4 size and libcompression's 128-byte minimum.
     std::vector<std::byte> out(1 + data.size() + data.size() / 255u + 16u + 128u);
     out[0] = std::byte{0};
     if (data.empty()) {
-        // An empty block is one token of no literals.
+        // Encode an empty block as one token with zero literals.
         out[1] = std::byte{0};
         out.resize(2);
         return out;
@@ -134,10 +131,10 @@ std::optional<std::vector<std::byte>> Compress(std::span<const std::byte> data) 
     return out;
 }
 
-// OpenUSD's integer coding of 32-bit integers: the most common difference, two bits per integer, and each other difference in the fewest bytes, then compressed.
+// OpenUSD packs the modal difference, two bits per integer and minimal-width exceptions before compression.
 std::optional<std::vector<std::byte>> CompressInts(std::span<const int32_t> values) {
     if (values.empty()) return Compress({});
-    // The differences count in a map, and those that fit 16 bits in a table where the array is at least the table's size.
+    // Use a table for 16-bit differences only for arrays at least as large as the table.
     constexpr size_t TableSize = 1u << 16u;
     std::vector<uint32_t> small(values.size() >= TableSize ? TableSize : 0);
     std::unordered_map<int32_t, uint32_t> large;
@@ -148,7 +145,7 @@ std::optional<std::vector<std::byte>> CompressInts(std::span<const int32_t> valu
         else ++large[d];
         previous = v;
     }
-    // Among the most common differences, the greatest.
+    // Prefer the largest difference on ties.
     int32_t common = 0;
     uint32_t most = 0;
     const auto count = [&](int32_t d, uint32_t n) {
@@ -185,7 +182,6 @@ struct Writer {
     std::unordered_map<std::string_view, uint32_t> TokenIndex{};
     std::vector<uint32_t> Strings{};
     std::unordered_map<uint32_t, uint32_t> StringIndex{};
-    // The path tree: each node's parent, element token, whether it is a property, and children in order.
     struct Node {
         uint32_t Parent, Token;
         bool Property;
@@ -201,7 +197,7 @@ struct Writer {
         TokenIndex.emplace(text, index);
         return index;
     }
-    // The token of a text no spec holds, kept in stable storage.
+    // Stable token storage for strings outside specs.
     uint32_t OwnedToken(std::string_view text) {
         if (const auto found = TokenIndex.find(text); found != TokenIndex.end()) return found->second;
         return Token(*Interned.emplace(text).first);
@@ -224,7 +220,6 @@ struct Writer {
         }
         return found->second;
     }
-    // The path index of a path's text: prims, variant selections and a final property.
     uint32_t Path(std::string_view path) {
         uint32_t at = 0;
         size_t i = 1;
@@ -261,7 +256,6 @@ struct Writer {
         for (const auto s : specs) Out.Put(Token(L.Specs[s].Name));
         return Rep(Crate::TokenVector, at);
     }
-    // A list op's header and its one list of items, prepended or explicit.
     void ListHeader(bool explicit_items, bool any) { Out.Put(uint8_t((explicit_items ? 1u : 0u) | (any ? (explicit_items ? 2u : 32u) : 0u))); }
     uint64_t PathListOp(std::span<const std::string> paths) {
         std::vector<uint32_t> indices;
@@ -271,7 +265,7 @@ struct Writer {
         if (!indices.empty()) Indices(indices);
         return Rep(Crate::PathListOp, at);
     }
-    // The empty path has an index outside the path tree.
+    // Reserve a separate index for the empty path.
     std::optional<uint32_t> Empty{};
     uint64_t ReferenceListOp(std::span<const ArcTarget> arcs) {
         std::vector<std::pair<uint32_t, uint32_t>> items;
@@ -292,9 +286,8 @@ struct Writer {
         return Rep(Crate::ReferenceListOp, at);
     }
 
-    // The reps of the values written, by the hash of their kind and bytes, so that equal values share one copy as in OpenUSD's writer.
+    // Deduplicate values by type and bytes as in OpenUSD.
     std::unordered_map<uint64_t, std::vector<std::tuple<uint64_t, std::span<const std::byte>, uint64_t>>> Written{};
-    // The rep of the bytes of a kind, a rep's type and array bit, which `write` writes where no equal value was written.
     uint64_t Once(uint64_t kind, std::span<const std::byte> bytes, auto &&write) {
         auto &candidates = Written[std::hash<std::string_view>{}({reinterpret_cast<const char *>(bytes.data()), bytes.size()}) ^ kind];
         for (const auto &[k, b, rep] : candidates) {
@@ -304,7 +297,6 @@ struct Writer {
         candidates.emplace_back(kind, bytes, rep);
         return rep;
     }
-    // Writes an array's elements after its count, and returns the rep bit of the form they take.
     uint64_t Elements(Storage type, size_t count, std::span<const std::byte> bytes) {
         if ((type != UsdStorageInt && type != UsdStorageUInt) || count < MinCompressedCount || count > MaxCompressedCount) {
             Out.Array(bytes);
@@ -313,7 +305,6 @@ struct Writer {
         Out.Sized(CompressInts({reinterpret_cast<const int32_t *>(bytes.data()), count}));
         return CompressedBit;
     }
-    // An array of flat elements, written once for equal arrays.
     uint64_t FlatArray(Storage storage, size_t count, std::span<const std::byte> bytes) {
         const auto type = Crates[storage];
         if (count == 0) return Rep(type, 0, false, true);
@@ -324,7 +315,6 @@ struct Writer {
             return Rep(type, at, false, true) | Elements(storage, count, bytes);
         });
     }
-    // A value of any storage, written where it does not fit the rep.
     uint64_t Pack(const Value &v) {
         const auto type = Crates[v.Type];
         if (v.Type == UsdStorageDictionary) {
@@ -342,7 +332,7 @@ struct Writer {
             Out.Align(8);
             const auto at = Out.Tell();
             Out.Put(uint64_t(v.Texts.size()));
-            // An array's asset paths are strings, where a single one is a token.
+            // Use strings for asset path arrays and tokens for individual paths.
             for (const auto &t : v.Texts) Out.Put(v.Type == UsdStorageToken ? Token(t) : String(t));
             return Rep(type, at, false, true);
         }
@@ -355,7 +345,7 @@ struct Writer {
             }
             return Rep(type, Token(v.Texts.front()), true);
         }
-        // Elements of four bytes or fewer are the rep's payload.
+        // Inline elements up to four bytes in the representation.
         if (v.Bytes.size() <= 4) {
             uint32_t payload = 0;
             std::memcpy(&payload, v.Bytes.data(), v.Bytes.size());
@@ -371,7 +361,7 @@ struct Writer {
     uint64_t Pack(const Datum &d) {
         return std::visit([&](const auto &v) { return Pack(v); }, d);
     }
-    // Writes the distance past the data `write` writes, then that data, and returns what `write` returns.
+    // Prefix the data with the distance to its end and forward the callback result.
     auto Nested(auto &&write) {
         const uint64_t start = Out.Tell();
         const size_t slot = Out.Buffer.size();
@@ -381,7 +371,6 @@ struct Writer {
         std::memcpy(Out.Buffer.data() + slot, &distance, sizeof distance);
         return result;
     }
-    // A dictionary of the `:` separated leaf paths, nested by their keys.
     uint64_t Dictionary(const std::map<std::string, Value> &entries) {
         const auto write = [&](this const auto &self, const DictionaryTree &tree) -> uint64_t {
             const auto at = Out.Tell();
@@ -394,7 +383,7 @@ struct Writer {
         };
         return write(TreeOf(entries));
     }
-    // The sample times of each attribute, kept while the reps of equal times point to them.
+    // Keep sample times alive while shared representations reference them.
     std::deque<std::vector<double>> Times{};
     uint64_t TimeSamples(const std::map<double, Datum> &samples) {
         const auto at = Out.Tell();
@@ -426,20 +415,19 @@ struct Writer {
     std::vector<SpecRecord> SpecRecords{};
     std::vector<int32_t> Current{};
 
-    // The buffer size and segment count after the bootstrap or the last field's value, since a field's value is the only data written between fields.
+    // Only field data follows the last recorded buffer and segment boundaries.
     size_t Mark{88}, MarkSegments{0};
-    // The field values written in the buffer, by the hash of their bytes and rep.
     struct Region {
         size_t Begin, Size;
         uint64_t Relative, Rep;
     };
     std::unordered_map<uint64_t, std::vector<Region>> Regions{};
-    // The rep of the earlier field value with the same bytes, which takes the place of this one, as OpenUSD's writer shares equal values.
+    // Reuse earlier field representations with identical bytes.
     uint64_t Shared(uint64_t rep) {
         const auto size = Out.Buffer.size() - Mark;
         if (size == 0 || Out.Segments.size() != MarkSegments || rep & InlinedBit) return rep;
         const auto *bytes = Out.Buffer.data() + Mark;
-        // The rep with its offset taken from the start of the value's bytes.
+        // Offset relative to the value start.
         const auto relative = rep - (Out.Tell() - size);
         auto &candidates = Regions[std::hash<std::string_view>{}({reinterpret_cast<const char *>(bytes), size}) ^ relative];
         for (const auto &region : candidates) {
@@ -493,7 +481,6 @@ struct Writer {
         }
     }
 
-    // Writes the spec and its descendants, under their path's node.
     void Visit(uint32_t index, uint32_t node) {
         const auto &spec = L.Specs[index];
         Current.clear();
@@ -556,7 +543,6 @@ struct Writer {
 
 std::optional<std::vector<std::span<const std::byte>>> CrateRuns(const Layer &layer, std::vector<std::byte> &buffer) {
     Writer w{.L = layer};
-    // The bootstrap: identifier, version, table of contents offset and reserved words.
     w.Out.Buffer.resize(88);
     w.Token(";-)");
     w.Paths.push_back({0, 0, false});
@@ -574,7 +560,7 @@ std::optional<std::vector<std::span<const std::byte>>> CrateRuns(const Layer &la
         s.Size = int64_t(w.Out.Tell()) - s.Start;
         sections.push_back(s);
     };
-    // The path tree encodes in a depth-first order with each node's tokens known, so it encodes before the tokens are written.
+    // Encode paths depth-first before writing tokens to include every node's token.
     w.Encode(0, false);
     section("TOKENS", [&] {
         std::vector<std::byte> text;

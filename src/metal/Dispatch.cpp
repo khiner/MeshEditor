@@ -29,7 +29,7 @@ ComputeChain::~ComputeChain() {
     }
     EndEncoding();
     Recording.reset();
-    // A chain that never committed leaves its scratch unread, so the scratch releases without a fence.
+    // Release scratch immediately for chains with no committed readers.
     if (!Committed) {
         const auto first = Buffers.Retired.size();
         Scratch.Buffer = Buffer{Buffers, 0u, NoSlot{}};
@@ -50,7 +50,6 @@ ComputeEncoder ComputeChain::Encoder() {
     if (!Recording) Recording.emplace(Buffers.Ctx.Begin());
     if (!Encoding) {
         const auto encoder = Recording->BeginCompute();
-        // The passes read what every earlier command wrote.
         encoder->barrierAfterQueueStages(MTL::StageAll, MTL::StageDispatch | MTL::StageBlit, MTL4::VisibilityOptionDevice);
         Encoding = NS::RetainPtr(encoder.Pass);
     }
@@ -99,7 +98,7 @@ void ComputeChain::RecordLanes() {
                 if (k < lane.size() && lane[k].Record) lane[k].Record();
             }
         });
-        // Each kind's gathered values record once, in the order the lanes first gathered it.
+        // Record each kind once in first-gather order.
         std::vector<const void *> kinds;
         for (const auto &lane : lanes) {
             if (k < lane.size() && lane[k].Kind && !std::ranges::contains(kinds, lane[k].Kind)) kinds.push_back(lane[k].Kind);
@@ -118,7 +117,7 @@ void ComputeChain::RecordLanes() {
 }
 
 void ComputeChain::ReleaseScratch() {
-    // Fresh scratch reads zero, as a new or recycled workspace does.
+    // Fresh scratch reads zero.
     std::ranges::fill(Scratch.Buffer.Contents().first(Scratch.Buffer.UsedSize), std::byte{});
     Scratch.Reset();
     Scratch.Allocate(1u);
@@ -141,7 +140,7 @@ void ComputeChain::Submit() {
         EndEncoding();
         const auto serial = Buffers.Ctx.Commit(std::move(*Recording));
         Recording.reset();
-        // The command fences the buffers retired while recording, since it runs after every command committed before it.
+        // Fence retirements and replaced workspaces at the last reading command.
         Buffers.FenceRetiredBuffers(serial);
         Committed = true;
         const auto completion = Buffers.Ctx.Wait(serial);
@@ -150,7 +149,6 @@ void ComputeChain::Submit() {
             profile::RecordCounter("ComputeGpuMicroseconds", (completion.GpuEndTime - completion.GpuStartTime) * 1e6);
             profile::RecordCounter("ComputeScratchBytes", double(Scratch.Buffer.UsedSize));
         }
-        // The retained buffers and the scratch workspaces growth replaced had their last readers in the command.
         Retained.clear();
         Scratch.Buffer.RetirePreviousWorkspaces();
         Buffers.ReleaseRetiredBuffers();

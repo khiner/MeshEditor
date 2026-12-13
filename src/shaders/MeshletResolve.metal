@@ -53,10 +53,10 @@ struct MeshletFaceValues {
     uint ElementId;
 };
 
-// True for a coarse LOD cluster, whose triangles carry no source-triangle or source-face identity.
+// Coarse triangles omit source triangle and face identities.
 inline bool MeshletCoarse(MeshletRecord meshlet) { return meshlet.RefinedGroup != InvalidOffset; }
 
-// Hides finest-level elements through their edit visibility masks, and never hides coarse clusters.
+// Apply edit visibility masks only to finest elements.
 inline bool MeshletElementHidden(const thread Scene &scene,const thread MeshletWork &work,
     constant MeshletDrawPushConstants &pc,uint element) {
     if (scene.View.InteractionMode!=InteractionMode::Edit || MeshletCoarse(work.Meshlet)) return false;

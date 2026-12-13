@@ -113,8 +113,7 @@ void SetEditMode(state::Registry &r, Element mode) {
     for (const auto mesh_entity : editing) action::nodes::CaptureActiveSelection(r, mesh_entity);
 }
 
-// Applies the pending element mode switch, mesh import and box select.
-// In a selection edit, the mode switch and the box select capture the elements they leave selected into the edited node.
+// Mode switches and box selection record the resulting selection in the node under edit.
 void ApplyPendingRequests(state::Registry &r) {
     if (const auto *pending = r.try_get<const PendingSetEditMode>(state::Document)) {
         const auto mode = pending->Mode;
@@ -157,7 +156,6 @@ void ApplyPendingRequests(state::Registry &r) {
             const bool bone_mode = interaction.Mode == InteractionMode::Pose || IsBoneEditMode(r);
             const auto hits = ResolveHits(r, RunBoxSelect(r, viewport, box_px), bone_mode, true);
             const auto *baseline = additive ? r.try_get<const AdditiveBoxSelectBaseline>(state::Document) : nullptr;
-            // The position of each targeted entity in the targets.
             std::unordered_map<state::Entity, uint32_t> target;
             if (bone_mode) {
                 std::vector<std::pair<state::Entity, BoneSelection>> parts;
@@ -187,8 +185,8 @@ void ApplyPendingRequests(state::Registry &r) {
                     else if (*current != sel) r.replace<BoneSelection>(e, sel);
                 }
             } else {
-                // Intentional direct mutation outside Apply: the box resolves on the GPU after its action applied, and the selection takes what it holds.
-                // A placement selection takes the boxed placements and keeps its active placement.
+                // GPU box results arrive after Apply and update selection directly.
+                // Preserve the active placement when replacing the placement selection.
                 std::map<state::Entity, std::set<uint32_t>> placements;
                 std::vector<state::Entity> targets;
                 const auto add = [&](state::Entity e) {
@@ -227,7 +225,7 @@ void ApplyPendingRequests(state::Registry &r) {
     }
 }
 
-// The entities of the set with an active clip, sorted.
+// Return entities with active clips in sorted order.
 std::vector<state::Entity> AnimatedEntities(const state::Registry &r, const state::DirtySet &entities) {
     std::vector<state::Entity> animated;
     state::ForEachMarked(r.view<const AnimationClips>(), entities, [&](state::Entity e) {
@@ -237,7 +235,7 @@ std::vector<state::Entity> AnimatedEntities(const state::Registry &r, const stat
     return animated;
 }
 
-// Whether a bone of the armature object has a constraint, which reads world transforms.
+// Bone constraints require world transforms.
 bool HasBoneConstraint(const state::Registry &r, const ArmatureObject &arm_obj) {
     return std::ranges::any_of(arm_obj.BoneEntities, [&](state::Entity b) {
         const auto *constraints = r.try_get<const BoneConstraints>(b);
@@ -245,8 +243,8 @@ bool HasBoneConstraint(const state::Registry &r, const ArmatureObject &arm_obj) 
     });
 }
 
-// The armature objects of the bones of the set, sorted.
-// A restore can give a block's base another kind before the block publishes again, so a placed bone can lack its armature here.
+// Return the bones' armature objects in sorted order.
+// A restore can change a base's kind before republication and temporarily leave a placed bone without an armature.
 std::vector<state::Entity> ArmaturesOf(const state::Registry &r, const state::DirtySet &bones) {
     std::vector<state::Entity> armatures;
     for (const auto b : bones) {
@@ -256,7 +254,7 @@ std::vector<state::Entity> ArmaturesOf(const state::Registry &r, const state::Di
     return armatures;
 }
 
-// Gives each armature object with bones and no pose state one, and returns the objects it gave one.
+// Return the armature objects for which this call created missing pose state.
 std::vector<state::Entity> CreatePoseStates(state::Registry &r) {
     std::vector<state::Entity> created;
     for (const auto [arm_obj_entity, arm_obj] : r.view<const ArmatureObject>().each()) {
@@ -268,8 +266,8 @@ std::vector<state::Entity> CreatePoseStates(state::Registry &r) {
     return created;
 }
 
-// Derives the pose of each bone of the armature object from its armature's rest, and outside Edit mode from its delta and constraints.
-// Returns whether a bone's posed world transform changed.
+// Derive poses from rest, applying deltas and constraints outside Edit mode.
+// Return true if any bone's world pose changed.
 bool PoseBones(state::Registry &r, state::Entity arm_obj_entity, bool edit_mode) {
     const auto &arm_obj = r.get<const ArmatureObject>(arm_obj_entity);
     const auto &armature = r.get<const Armature>(arm_obj.Entity);
@@ -288,7 +286,7 @@ bool PoseBones(state::Registry &r, state::Entity arm_obj_entity, bool edit_mode)
             return constraints ? ApplyBoneConstraints(r, *constraints, posed, parent_pose_world, armature_world_inv) : posed;
         }();
         const Transform pose{local.P, local.R, rest.S};
-        // The pose compares by its bits, so a value equal to the current one in other bits, such as a zero of the other sign, still writes, and a cold open derives the same bits.
+        // Compare bits to reproduce signed zeros exactly on a cold open.
         if (const auto *current = r.try_get<const PosedLocal>(b); !current) r.emplace<PosedLocal>(b, pose);
         else if (std::memcmp(&current->Value, &pose, sizeof(Transform)) != 0) r.replace<PosedLocal>(b, pose); // NOLINT(bugprone-suspicious-memory-comparison)
         const mat4 world = parent_pose_world * ToMatrix(local);
@@ -298,28 +296,26 @@ bool PoseBones(state::Registry &r, state::Entity arm_obj_entity, bool edit_mode)
     return changed;
 }
 
-// The instances of a scene partitioned by the links of its lights that exclude them.
-// Each part with an excluding link is a link cell, whose instance mask bit lies above the plain and volume bits.
-// A light skips the surfaces of the cells its light link excludes, and its shadow rays pass the cells its shadow link excludes.
+// Group instances by identical sets of excluding links, with one mask bit per group above the plain and volume bits.
+// Light links exclude surfaces from illumination and shadow links exclude them from shadow tests.
 struct LinkCells {
-    std::vector<uint32_t> Slots; // The cell bit of each instance slot, empty when no link excludes an instance
+    std::vector<uint32_t> Slots; // Cell bit per slot, empty without exclusions
     uint32_t EnvironmentShadowCells{};
-    std::vector<std::string> Unlinked; // The links past the cell capacity, which act as if unlinked
+    std::vector<std::string> Unlinked; // Treat links beyond capacity as unlinked
 };
 constexpr uint32_t FirstLinkCellBit{2}, LinkCellCapacity{30};
 
-// Adds each light's excluded cells to its record's LightCells and ShadowCells, with the records in the lights' order.
+// Light and shadow records use light order.
 LinkCells LinkCellsOf(const state::Registry &r, state::Entity scene, std::span<const state::Entity> lights, std::span<LightRecord> records, uint32_t slot_count) {
     struct Link {
         const LinkCollection *Collection;
-        uint32_t Light; // Its index in the lights, or their count for the environment's
+        uint32_t Light; // Light index or light count for the environment
         bool Shadow;
     };
     std::vector<Link> links;
     for (uint32_t i = 0; i < lights.size(); ++i) {
         if (const auto *of = r.try_get<const LightLinks>(lights[i])) {
             if (of->Light != LinkCollection{}) links.push_back({&of->Light, i, false});
-            // A light whose shadow link excludes every object traces no shadow rays.
             if (!of->Shadow.IncludeRoot && std::ranges::none_of(of->Shadow.Rules, [](const auto &rule) { return rule.second; })) records[i].ShadowCells = ~0u;
             else if (of->Shadow != LinkCollection{}) links.push_back({&of->Shadow, i, true});
         }
@@ -332,7 +328,7 @@ LinkCells LinkCellsOf(const state::Registry &r, state::Entity scene, std::span<c
     for (const auto [e, render] : r.view<const RenderInstance>().each()) {
         if (render.BufferIndex < slot_count) objects[render.BufferIndex] = e;
     }
-    // The links that exclude each slot's instance, in link order.
+    // Preserve link order within each slot.
     std::vector<std::vector<uint32_t>> signatures(slot_count);
     for (uint32_t l = 0; l < links.size(); ++l) {
         const auto &collection = *links[l].Collection;
@@ -386,7 +382,7 @@ void RequestRender(state::Registry &r, bool disoccludes) {
 
 void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const bool rendering = pass == EventPass::Sample || pass == EventPass::Render;
-    // A gesture or playback leaves the coarse level-of-detail work its edits invalidate to the settle that follows it.
+    // Defer coarse LOD updates until the gesture or playback ends.
     const bool deferred = r.Resources.get<const FrameState>().GestureOpen || r.get<const TimelinePlayback>(state::Document).Playing;
     const auto &ctx = r.Resources.get<const mtl::Context>();
     auto &slots = r.Resources.get<mtl::BindlessSet>();
@@ -408,29 +404,27 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
 
     // Submit before host reads of GPU results.
     mtl::ComputeChain chain{buffers.Ctx};
-    // Classify: the new meshes' corner classification plans and normal membership.
+    // Read corner classification plans and normal membership for new meshes.
     const auto classify = [&] { chain.Submit(); };
-    // Construct: an edit commit's changed vertices, and the staged meshlet refits the hierarchy repair reads.
+    // Read changed vertices and staged meshlet refits before hierarchy repair.
     const auto construct = [&] { chain.Submit(); };
-    // Select: derived normals, selection aggregates and selection summaries.
+    // Read derived normals, selection aggregates and summaries.
     const auto select = [&] { chain.Submit(); };
-    // End: every value the frame reads.
+    // Make all frame inputs available.
     const auto end = [&] { chain.Submit(); };
 
-    // A change can change which materials a scene draws and the lobes they make live.
     bool shading_changed = pass == EventPass::Restore;
     const auto request = [&](bool disoccludes = true) {
         RequestRender(r, disoccludes);
         shading_changed = true;
     };
-    // Motion, poses, weights and selection draw the materials already drawn.
+    // Motion, poses, weights and selection preserve the active materials and shading lobes.
     const auto redraw = [&r](bool disoccludes = true) { RequestRender(r, disoccludes); };
 
     std::unordered_set<state::Entity> bone_state_dirty;
 
     ProcessObjectRemovals(r);
 
-    // Playback advances the current frame before the graphs cook and the poses evaluate at it.
     if (const auto &playback = r.get<const TimelinePlayback>(state::Document); playback.Playing && pass == EventPass::Frame && playback.CurrentFrame == r.get<const LastEvaluatedFrame>(state::Document).Value) {
         const auto &range = r.get<const TimelineRange>(state::Document);
         const auto &frame_state = r.Resources.get<const FrameState>();
@@ -442,8 +436,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         const auto new_frame = int(std::floor(pf));
         if (new_frame != playback.CurrentFrame) r.patch<TimelinePlayback>(state::Document, [&](auto &p) { p.CurrentFrame = new_frame; });
     }
-    // The animation evaluates at the current frame where it changed or the clips changed, and for each render sample.
-    // A restore evaluates the poses alone, since history restores the other fields.
+    // Restore only poses because history supplies the other animated fields.
     const auto &playback = r.get<const TimelinePlayback>(state::Document);
     auto &pf = r.edit<PlaybackFrame>(state::Document).Value;
     if (pass == EventPass::Restore || (!rendering && !playback.Playing)) pf = float(playback.CurrentFrame);
@@ -451,15 +444,15 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const bool anim_advanced = pass != EventPass::Restore && !rendering && (playback.CurrentFrame != evaluated_from || !animation_changes.Edited.empty());
     const bool restore_poses = pass == EventPass::Restore && (playback.CurrentFrame != evaluated_from || AnyChanged(animation_changes.Edited, scene_changes.TransformDirty));
     if (anim_advanced || pass == EventPass::Restore) r.edit<LastEvaluatedFrame>(state::Document).Value = playback.CurrentFrame;
-    // Display frames are 1-based, and motion-blur samples keep their fractional frame.
+    // Display frames start at one and motion blur uses fractional frames.
     const float eval_seconds = pass == EventPass::Sample ? std::max(0.f, pf - 1.f) / r.get<const TimelineRange>(state::Document).Fps : animation::FrameSeconds(r, playback.CurrentFrame);
-    // A registry that borrows its shading leaves the textures, environments and sampler anisotropy to their owner.
+    // Only the shading owner updates textures, environments and sampler anisotropy.
     const bool owns_shading = OwnsShading(r);
-    // The textures of the images that materials and ops read upload after the material programs compile, which tell the channels they read, and before the graphs cook, which sample them.
+    // Upload textures after compilation identifies the sampled channels and before geometry evaluation samples them.
     const auto sync_textures = [&] {
         if (!owns_shading || (pass != EventPass::Restore && render_changes.Textures.empty() && !AnyChanged(render_changes.Materials))) return;
         std::vector<ImageRead> op_reads;
-        // The program of a material graph tells which of its ops' reads take alpha, and every other op's read takes it.
+        // Outside material graphs, assume every image read uses alpha.
         std::vector<state::Entity> alpha_images;
         for (const auto [e, op] : r.view<const graph::Op>().each()) {
             op_reads.append_range(op.Images | std::views::values);
@@ -476,8 +469,8 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             request();
         }
     };
-    // Pending assignments and the active variant's materials write to the drawn records before the graphs cook, which read the materials each mesh draws.
-    // A mesh the graphs first cook in this pass takes its assignment and its variant's materials once it has a drawn record.
+    // Geometry evaluation reads drawn materials, including pending assignments and active variants.
+    // Defer assignments for new meshes until their first evaluation creates the draw records.
     std::vector<state::Entity> uncooked_assignments;
     const auto assign_materials = [&](auto &&mesh_entities) {
         for (const auto mesh_entity : mesh_entities) {
@@ -511,21 +504,19 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         }
     };
     if (!render_changes.ActiveMaterialVariant.empty()) select_variants(r.view<const MaterialVariantMappings>());
-    // In a selection edit, the requests read the edited node's input, which no cook changes, so they apply before the cook, which also cooks their capture.
-    // Otherwise they read meshes this pass cooks, so they apply after it.
+    // Capture selection edits before evaluation because they read the edited node's unchanged input.
+    // Other requests require the evaluated meshes.
     const bool selection_editing = r.all_of<graph::SelectionEditing>(state::Document);
     if (selection_editing) ApplyPendingRequests(r);
-    // The animated fields, which include bone deltas, evaluate before the graphs cook, which read them.
-    // The poses whose inputs the actions and the frame changed derive before the cook for the same reason.
-    // A pass that evaluates no other node poses evaluates those of the animated nodes whose pose inputs changed.
+    // Geometry evaluation requires current animated fields, bone deltas and poses.
     if (anim_advanced || rendering) animation::EvaluateFields(r, eval_seconds);
     if (anim_advanced) r.clear<UnkeyedPose>();
     if (anim_advanced || rendering || restore_poses) animation::EvaluatePoses(r, eval_seconds);
     else animation::EvaluatePoses(r, eval_seconds, AnimatedEntities(r, scene_changes.PoseInputs));
     if (anim_advanced) redraw();
-    // The pose inputs written later in the pass pose their nodes again before render state syncs.
+    // Recompute poses after later input changes and before synchronizing render state.
     r.Resources.get<SceneChanges>().PoseInputs.clear();
-    // The bones of a new pose state or of an armature whose deltas, constraints, rests or interaction mode changed derive here when no constraint reads a world transform.
+    // Update new and changed armatures early only when constraints permit evaluation before world transforms.
     const bool posed_rest = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit, pose_mode_changed = !viewport_changes.InteractionMode.empty();
     const auto early_created_pose_armatures = CreatePoseStates(r);
     const auto pose_triggered = [&] {
@@ -546,10 +537,10 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         early_posed_armatures.push_back(arm_obj_entity);
         if (PoseBones(r, arm_obj_entity, posed_rest) || pose_mode_changed || std::ranges::contains(early_created_pose_armatures, arm_obj_entity)) deformed_armatures.push_back(arm_obj_entity);
     }
-    // The deltas written later in the pass pose their bones again after the world transforms.
+    // Reapply later bone deltas after computing world transforms.
     armature_changes.BonePose.clear();
-    // The material graphs settle before the graphs cook, which read the attributes each material samples, and again after, for the attribute tables of the cooked records.
-    // The instances publish after the cook, which places the objects the graphs generate, and after the animated fields, which port values start from.
+    // Resolve sampled attributes before geometry evaluation and refresh attribute tables for the resulting records afterward.
+    // Publish instances once generated objects and animated port defaults are available.
     graph::SettleMaterialGraphs(r);
     sync_textures();
     SettleGeometryGraphs(r, pass);
@@ -560,13 +551,12 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     assign_materials(std::exchange(uncooked_assignments, {}));
     select_variants(std::exchange(uncooked_variants, {}));
     if (pass == EventPass::Restore) r.Resources.get<FrameState>().Scene = ActingScene(r);
-    // The active viewport takes an action's view setup before the records derive from its display.
     if (const auto viewport = FindActiveViewport(r); viewport != state::Null) TakePendingViewSetup(r, viewport);
     else r.remove<PendingViewSetup>(state::Document);
     auto &scene_state = r.Resources.get<GpuSceneState>();
     const auto displays = VisibleDisplays(r);
     const bool displays_changed = std::exchange(scene_state.Displays, displays) != displays;
-    // A newly shown scene's states take each slot's state from the slot state pass below, and each bone's from the bone pass.
+    // Later passes initialize slot and bone states for newly visible scenes.
     const bool scenes_changed = SyncShownScenes(r);
     if (scenes_changed) {
         for (const auto arm : r.view<const ArmatureObject>()) bone_state_dirty.insert(arm);
@@ -588,7 +578,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     }
 
     if (owns_shading && !render_changes.SceneLighting.empty()) ReleaseOrphanEnvironments(r);
-    // The source of each shown scene's image light loads once, and a source that fails leaves its scene the empty world.
+    // Cache each image light source once, including failures that produce an empty world.
     for (const auto scene : r.view<const SceneBuffers, const ImageLight>()) {
         if (!owns_shading) break;
         const auto &source = r.get<const ImageLight>(scene).Source;
@@ -598,17 +588,15 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         if (!environment) action::Fail(r, std::format("Cannot load the image light: {}", environment.error()));
         environments.Imported.emplace_back(source, environment ? std::optional{std::move(*environment)} : std::nullopt);
     }
-    // Process pending handlers before consuming the reactive trackers they update.
     if (!selection_editing) ApplyPendingRequests(r);
-    // The animated nodes whose pose inputs changed after the cook, such as the placed entities the instances published, evaluate their poses before render state syncs.
+    // Evaluate changed poses, including new placements, before synchronizing render state.
     animation::EvaluatePoses(r, eval_seconds, AnimatedEntities(r, scene_changes.PoseInputs));
 
-    // Render instances derive after publication, object removal and the animation updates of visibility.
     DeriveRenderInstances(r);
     auto sync = SyncModelsBuffers(r);
     if (sync.SlotsChanged) {
         request();
-        // The primaries derive later in the pass, so a restore can leave a mesh here that it destroyed.
+        // Until edit primaries update, they can still reference meshes removed by a restore.
         for (const auto &[mesh_entity, _] : r.get<const EditPrimaries>(state::Document).All) {
             if (r.valid(mesh_entity)) r.emplace_or_replace<MeshDisplayDirty>(mesh_entity);
         }
@@ -620,7 +608,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         }
     }
 
-    // The armature objects created after the cook, such as the placed entities the instances published, take their pose states here.
+    // Include armatures created during instance publication.
     const auto created_pose_armatures = [&] {
         auto created = CreatePoseStates(r);
         created.append_range(early_created_pose_armatures);
@@ -670,7 +658,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         select();
         FinalizeAuthoredShading(r, chain);
     }
-    // New, restored and rebuilt meshes and new bone meshes build their meshlets in one batch after the geometry block.
     std::vector<state::Entity> meshlet_meshes{sync.NewMeshEntities}, bone_mesh_entities;
     if (!sync.NewMeshEntities.empty()) request();
 
@@ -765,7 +752,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         RederiveColliders(r, to_rederive);
     }
 
-    // Non-bone nodes recompose before physics and constraints read them, and bones recompose after their poses apply below.
+    // Compute non-bone world transforms before physics and constraints, then bone transforms after posing.
     const auto &transform_dirty = scene_changes.TransformDirty;
     r.Resources.get<SceneChanges>().TransformDirtyLater.clear();
     std::vector<state::Entity> dirty_bones;
@@ -786,7 +773,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         ApplyCompletedModalSolves(r, pass);
     }
 
-    { // Runs before InteractionMode changes apply because selection can change the mode.
+    { // Selection can change the interaction mode.
         const auto interaction_mode = r.get<const Interaction>(state::Document).Mode;
         auto &enabled_modes = r.edit<EnabledInteractionModes>(state::Document).Value;
         if (r.view<const SoundVertices>().empty()) {
@@ -800,7 +787,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
                 }
                 request();
             } else if (!r.DocumentReadOnly) {
-                // New sound vertices show in Excite mode, and a restore brings back the mode it held.
+                // Show new sound vertices in Excite mode and preserve the previous mode on restore.
                 SetInteractionMode(r, InteractionMode::Excite);
             }
         }
@@ -825,8 +812,8 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         }
         if (!selected_tracker.empty() || (!active_tracker.empty() && mode != InteractionMode::Object)) redraw(mode == InteractionMode::Edit);
 
-        // The slots that follow an object take its selection, and those that follow a source or owner its visibility.
-        // New slots take their states here, and a rescope or a newly shown scene restates every slot.
+        // Copy selection from the object and visibility from the source or owner.
+        // Refresh every slot on scope changes or when another scene becomes visible.
         std::vector<state::Entity> reselected;
         for (const auto *tracker : {&selected_tracker, &active_tracker}) {
             for (const auto object_entity : *tracker) {
@@ -842,7 +829,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         const bool rescoped = scenes_changed || AnyChanged(scene_changes.Hierarchy, scene_changes.Membership);
         const auto writes = WriteSlotStates(r, reselected, rehidden, placed, rescoped);
         for (const auto arm : writes.Armatures) bone_state_dirty.insert(arm);
-        // A newly shown or removed scene changes where each slot draws, so every mesh retallies.
+        // Recount all meshes when a change in visible scenes affects where slots draw.
         if (scenes_changed) {
             for (const auto mesh_entity : r.view<const ModelsBuffer>()) RetallyMesh(r, mesh_entity);
         }
@@ -894,20 +881,18 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             if (const auto *inst = r.try_get<const ObjectGeometry>(object_entity)) dirty_sound_selection_meshes.insert(inst->Entity);
         }
     }
-    // Camera overlays use the lenses evaluated by animation above.
     if (!render_changes.CameraLens.empty()) {
         scene_state.OverlayJobsDirty = true;
         request();
     }
     std::vector<state::Entity> material_meshes;
-    // A mesh is tracked for its pending assignment, or for slots a deleted material left.
+    // Check pending assignments and slots referencing deleted materials.
     for (const auto mesh_entity : mesh_changes.Material) {
         if (r.valid(mesh_entity) && r.all_of<EvaluatedMesh>(mesh_entity)) material_meshes.push_back(mesh_entity);
     }
     if (!render_changes.ActiveMaterialVariant.empty()) {
         for (const auto e : r.view<const MaterialVariantMappings>()) material_meshes.push_back(e);
     }
-    // A geometry whose material slots changed shows them on its node.
     for (const auto mesh_entity : material_meshes) r.Resources.get<graph::GraphChanges>().Nodes.emplace(mesh_entity);
     const bool every_mesh = (AnyChanged(render_changes.Materials) || displays_changed) && RefreshMaterialLodAttributes(r);
     if (every_mesh || !render_changes.ObjectMaterials.empty()) {
@@ -923,14 +908,13 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         for (const auto e : material_meshes) r.emplace_or_replace<MeshDisplayDirty>(e);
         request();
     }
-    // A gesture or playback keeps the position edit work its next frame reuses.
+    // Reuse position edits between frames during gestures and playback.
     if (!is_edit_mode && (!r.view<const MeshletPositionsDirty>().empty() || (!deferred && (!r.view<const MeshEditWork>().empty() || !r.view<const ClusterLodDirty>().empty())))) {
         auto edited = r.view<const MeshletPositionsDirty>() | to<std::vector>();
         if (!edited.empty() || !r.view<const ClusterLodDirty>().empty()) {
             StageDirtyPositionMeshlets(r, chain, edited);
-            // Staged refits complete before their traversal nodes and memberships repair.
             construct();
-            // The settle that ends a gesture repairs the coarse groups it left dirty, which draw as their finer clusters until then.
+            // Draw finer clusters until the gesture ends and coarse groups can be repaired.
             if (!deferred) {
                 const auto repaired = r.view<const ClusterLodDirty>() | to<std::vector>();
                 RepairDirtyClusterGroups(r, chain, repaired);
@@ -962,7 +946,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             else if (!std::ranges::contains(sync.NewMeshEntities, e)) meshlet_meshes.push_back(e);
         }
         RepointMeshInstances(r, ready);
-        // Selection bits resize after topology changes, and each mesh then clears invalid selections or derives retained ones.
         const auto resets = [&](state::Entity mesh_entity) {
             return r.get<const MeshGeometryDirty>(mesh_entity).Selection != EditSelectionAfter::Keep && r.all_of<MeshElementSelection>(mesh_entity) && edit_mode != Element::None;
         };
@@ -981,7 +964,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             auto &ranges = selection_after == EditSelectionAfter::Reset ? reset_ranges : carried_ranges;
             ranges.emplace_back(mesh_entity, count);
         }
-        // A mesh without elements of the edit domain holds its empty selection in that domain.
+        // Preserve the selection domain even on meshes with no elements in that domain.
         RefreshElementSelectionSummaries(r, empty, edit_mode);
         if (!reset_ranges.empty() || !carried_ranges.empty()) select();
         if (!reset_ranges.empty()) ApplyEditSelectionCommand(r, reset_ranges, edit_mode, EditSelectionOperation::Clear);
@@ -1038,7 +1021,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             }
         }
     }
-    // Evaluation writes materials and morph weights, so their consumers follow it.
     if (!render_changes.Materials.empty()) request();
     if (!render_changes.MorphWeights.empty()) {
         for (const auto [mesh_entity, pose] : r.view<const PosedLayout>().each()) {
@@ -1050,14 +1032,14 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         const bool is_object_mode = interaction_mode == InteractionMode::Object;
         for (const auto arm_obj_entity : bone_state_dirty) {
             if (!r.valid(arm_obj_entity)) continue;
-            // A placed armature's bones and joints draw in the instance ranges of its source's.
+            // Placed bones and joints use their source's instance ranges.
             const auto drawing = PlacedSource(r, arm_obj_entity);
             if (!TryRecordOf(r, drawing)) continue;
             const auto &arm_obj = r.get<const ArmatureObject>(arm_obj_entity);
             r.emplace_or_replace<MeshDisplayDirty>(drawing);
             r.emplace_or_replace<MeshDisplayDirty>(r.get<const ArmatureObject>(drawing).JointEntity);
             const auto &bone_entities = arm_obj.BoneEntities;
-            // In object mode the bones take the selection the armature's own slot follows, with Active only where it is selected.
+            // In Object mode, copy selection from the armature slot and restrict Active to selected bones.
             uint8_t max_state = 0;
             if (is_object_mode) {
                 if (const auto bits = SelectionBits(r, SelectionOwner(r, arm_obj_entity)); bits & ElementStateSelected) max_state = bits;
@@ -1074,7 +1056,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
                 return s;
             };
 
-            // The bone and joint meshes retally the states that change here.
             std::vector<state::Entity> retallied;
             const auto write = [&](state::Entity e, uint8_t state) {
                 const auto *ri = r.try_get<const RenderInstance>(e);
@@ -1111,8 +1092,8 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             }
         }
 
-        // The bones of an armature with a constraint derive here, after the world transforms the constraints read, and so do the bones of a new pose state and those whose delta or constraints a write after the cook changed.
-        // A render, or a change of Edit mode within the pass, derives every armature's bones here.
+        // Constraints require current world transforms.
+        // Update new or changed poses here and all armatures on render or a mid-pass Edit mode change.
         const bool rest_changed = is_edit_mode != posed_rest;
         const auto repose_armatures = ArmaturesOf(r, armature_changes.BonePose);
         const auto posed_armatures = [&] {
@@ -1129,10 +1110,10 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             return armatures;
         }();
         for (const auto arm_obj_entity : posed_armatures) {
-            // The constraint target map can hold an armature deleted since it was built.
+            // Constraint targets can reference deleted armatures.
             const auto *arm_obj = r.try_get<const ArmatureObject>(arm_obj_entity);
             if (!arm_obj || !r.all_of<ArmaturePoseState>(arm_obj_entity)) continue;
-            // An armature posed before the cook poses again where a later write changed a delta or gave it a constraint, or where the Edit mode changed within the pass.
+            // Recompute early poses after delta, constraint or Edit mode changes.
             if (!rest_changed && std::ranges::binary_search(early_posed_armatures, arm_obj_entity) && !std::ranges::binary_search(repose_armatures, arm_obj_entity) && !HasBoneConstraint(r, *arm_obj)) continue;
             if (PoseBones(r, arm_obj_entity, is_edit_mode) || mode_changed || std::ranges::contains(created_pose_armatures, arm_obj_entity)) deformed_armatures.push_back(arm_obj_entity);
         }
@@ -1195,7 +1176,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             if (!moved.empty()) redraw();
         }
     }
-    // The selection aggregates read this pass's world transforms.
     select();
     const bool normals = displays.VertexNormals || displays.FaceNormals;
     const auto selected_before = normals ? r.get<const SelectionFlags>(state::Document).Meshes : std::vector<state::Entity>{};
@@ -1208,8 +1188,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             if (r.valid(mesh_entity)) r.emplace_or_replace<MeshDisplayDirty>(mesh_entity);
         }
     }
-    // Demanded LODs build after meshlet publication and keep edit-mode pins.
-    // The settle that ends a gesture or playback builds the ones it demanded.
+    // Build requested LODs after meshlet publication, deferring updates during gestures and playback and preserving Edit mode pins.
     if (!deferred && BuildDemandedClusterLods(r, chain)) request();
 
     end();
@@ -1243,7 +1222,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         request();
     }
     if (scene_state.EditSelectionDirty) {
-        // Face selection is shaded before stationary film accumulation.
         for (auto [_, viewport] : r.view<Viewport>().each()) {
             if (viewport.Targets.RayTracing) viewport.Targets.RayTracing->Frames = 0;
             if (viewport.Targets.Shadows) viewport.Targets.Shadows->Frames = 0;
@@ -1262,10 +1240,10 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         RefreshMeshDisplays(r);
         request();
     }
-    // A mesh's outlined objects follow its primary edit object and its objects' selection and visibility.
+    // Outlines depend on the primary edit object, selection and visibility.
     if (!changed_primaries.empty() || AnyChanged(selection_changes.Selected, selection_changes.ActiveObject, render_changes.InstanceVisibility)) {
         auto retallied = changed_primaries;
-        // A placed entity draws its source's geometry, which its source's change retallies.
+        // Count placed geometry changes once at the source.
         for (const auto *changed : {&selection_changes.Selected, &selection_changes.ActiveObject, &render_changes.InstanceVisibility}) {
             for (const auto e : changed->Documents()) {
                 if (const auto *geometry = r.valid(e) ? r.try_get<const ObjectGeometry>(e) : nullptr) retallied.push_back(geometry->Entity);
@@ -1364,8 +1342,9 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
         .on<AnimationClips>(On::Create | On::Update | On::Destroy)
         .on<Animations>(On::Update);
     animation.KeyframeSources.bind(r).on<TimelineRange>(On::Create | On::Update).on<MeshMaterialSlotSelection>(On::Create | On::Update | On::Destroy);
-    // Nodes binds the components an item's title and references are derived from and a graph node's title and labels follow, Pages those that decide which items a page shows and how many subgraph nodes use each subgraph,
-    // and Fields the destruction of each component a value port can address.
+    // Nodes tracks item titles and references and graph labels.
+    // Pages tracks page membership and subgraph use counts.
+    // Fields tracks removal of components exposed through value ports.
     auto &graph = r.Resources.emplace<graph::GraphChanges>();
     const auto bind = [&]<typename... Cs>(state::DirtySet &set, TypeList<Cs...>) {
         set.bind(r, state::Clearing::Explicit);
@@ -1378,7 +1357,6 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
             Name, SceneParent, ObjectGeometry, Instance, ArmatureModifier, BoneConstraints, PhysicsMotion, ColliderShape, ColliderMaterial, PhysicsJoint, TriggerNodes, CollisionExclusions,
             EvaluatedMesh, MeshHandle>{}
     );
-    // A node kind with an operation is titled and labeled by it.
     graph::ForEachKind([&]<typename K> {
         if constexpr (requires { &K::Operation; }) graph.Nodes.on<K>(On::Update);
     });

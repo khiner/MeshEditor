@@ -60,7 +60,7 @@ fragment OverlayTargetsDepth BoneSolidFragment(
     constant ViewportThemeUbo &theme [[buffer(BufferIndex_ViewportTheme)]],
     constant WorkspaceLights &workspace [[buffer(BufferIndex_WorkspaceLights)]]
 ) {
-    // The fill's depth sits behind its outline strokes, which reach this many pixels across it.
+    // Offset the fill behind the outline by this many pixels.
     const float stroke_reach = theme.EdgeWidth + 1.0f;
     const float depth = in.Position.z * (1.0f - DepthRounding) - stroke_reach * (abs(dfdx(in.Position.z)) + abs(dfdy(in.Position.z)));
     // Account for mirrored instances during manual backface culling.

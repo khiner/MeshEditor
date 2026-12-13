@@ -75,7 +75,7 @@ inline uint ScanBlockStart(
     return blocks[block] + rank;
 }
 
-// Each thread loads its inputs before the group scan and overwrites only its own run, so `offsets` may alias `values`.
+// Allow offsets to alias values by reading all inputs before the scan and writing disjoint ranges.
 inline void ScanBlockOffsets(
     device const uint *values, uint count, uint block, device const uint *blocks, device uint *offsets,
     uint lane, uint simd_lane, uint simd_group, threadgroup uint *sums

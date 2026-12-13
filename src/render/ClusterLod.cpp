@@ -197,7 +197,7 @@ void BuildWeld(const ClusterLodMesh &mesh, const ClusterLodPrimitive &primitive,
                 });
             };
             // The earliest corner of each source vertex determines the serial weld's render-vertex order.
-            // The final corner array holds source handles while the minima are found concurrently.
+            // Store source handles in the final corner array during parallel reduction.
             for_each_triangle_block([&](uint32_t, uint32_t first, uint32_t last) {
                 for (uint32_t triangle = first; triangle < last; ++triangle) {
                     const auto vertices = primitive_indices.TriangleAt(triangle);
@@ -602,7 +602,7 @@ void EmitCluster(auto &&sink, const PrimitiveWeld &weld, const WorkCluster &clus
     }
 }
 
-// Shared partition edges keep both endpoints locked, so every newly created open edge follows a physical boundary.
+// Lock both ends of shared partition edges to restrict new open edges to physical boundaries.
 void ClassifyOutputBoundaries(const PrimitiveWeld &weld, std::span<const uint64_t> artificial, std::vector<WorkCluster> &output) {
     const auto edge = [&](const WorkCluster &cluster, uint32_t c) {
         return std::pair{weld.Remap[cluster.Vertices[cluster.LocalTriangles[c]]], weld.Remap[cluster.Vertices[cluster.LocalTriangles[c / 3u * 3u + (c + 1u) % 3u]]]};
@@ -629,7 +629,6 @@ void ClassifyOutputBoundaries(const PrimitiveWeld &weld, std::span<const uint64_
     }
 }
 
-// A coarse cluster therefore holds only corners its finest descendants hold.
 void AssignMemberCorners(std::span<const WorkCluster> clusters, std::span<const uint32_t> members, std::vector<WorkCluster> &output) {
     thread_local FlatKeyMap first_corners;
     size_t member_vertices = 0;
@@ -665,7 +664,7 @@ void RunGroup(GroupScratch &scratch, const PrimitiveWeld &weld, std::span<const 
     const auto triangle_count = merged.size() / 3u;
     const size_t target_size = size_t(float(triangle_count) * SimplifyRatio) * 3u;
     float error = 0.f;
-    // Single-triangle groups stay unsimplified so every coarser level is complete.
+    // Keep single triangles unsimplified for complete coverage at every level.
     const auto simplified = target_size == 0 ? merged : SimplifyGroup(weld, merged, target_size, &error);
     scratch.Stuck = float(simplified.size()) > float(merged.size()) * SimplifyThreshold;
 
@@ -678,7 +677,7 @@ void RunGroup(GroupScratch &scratch, const PrimitiveWeld &weld, std::span<const 
         if (cluster.Level0Id == ClusterLodInvalid) EmitCluster(scratch, weld, cluster, primitive, group);
     }
     if (scratch.Stuck) {
-        scratch.Sphere.Error = FLT_MAX; // A terminal group simplifies no further.
+        scratch.Sphere.Error = FLT_MAX;
         return;
     }
 
@@ -745,7 +744,7 @@ uint32_t BuildLevels(ClusterLodBuild &build, PrimitiveWeld &weld, std::vector<Wo
             }
         }
 
-        // Groups merge in partition order, so the DAG never depends on which group finished first.
+        // Merge in partition order to preserve the DAG across worker schedules.
         const profile::CpuScope stage{"LodMerge"};
         pending.clear();
         for (uint32_t i = 0; i < groups.size(); ++i) {
@@ -787,7 +786,7 @@ uint32_t BuildLevels(ClusterLodBuild &build, PrimitiveWeld &weld, std::vector<Wo
         terminal();
         ++depth;
     }
-    // Workers release the clusters' storage, as they allocated it.
+    // Free cluster storage on the allocating worker.
     constexpr size_t ReleaseBlock{1024u};
     ParallelFor(uint32_t((clusters.size() + ReleaseBlock - 1u) / ReleaseBlock), [&](uint32_t block) {
         for (auto i = block * ReleaseBlock; i < std::min(clusters.size(), (block + 1u) * ReleaseBlock); ++i) clusters[i] = {};
@@ -893,7 +892,7 @@ void BuildSpanTrees(ClusterLodBuild &build, const ClusterLodMesh &mesh) {
 }
 } // namespace
 
-// A mixed-normal cluster stores the never-culls cutoff, so the cone test needs no separate flag.
+// Disable cone culling on mixed normals using the cutoff sentinel.
 uint32_t PackCone(const meshopt_Bounds &bounds, bool cone_cull_safe) {
     return uint32_t(uint8_t(bounds.cone_axis_s8[0])) |
         uint32_t(uint8_t(bounds.cone_axis_s8[1])) << 8u |

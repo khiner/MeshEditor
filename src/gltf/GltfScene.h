@@ -1,12 +1,7 @@
-// Round-trip limitations are tested in tests/RoundtripTest.cpp.
-// Lossy conversions:
-// - Additional skin influence sets (JOINTS_1+, WEIGHTS_1+) are compressed at import to the top 4 weights per vertex (sorted, renormalized).
-// - KHR_mesh_quantization attributes decode to FLOAT and save as FLOAT.
-// - EXT_meshopt_compression buffer views decode and save uncompressed.
-// - EXT_mesh_gpu_instancing retains TRS attributes only.
-// - KHR_animation_pointer channels to properties outside the pointer rows are dropped.
-// Unsupported conversions:
-// - KHR_draco_mesh_compression does not provide geometry to the importer.
+// Round-trip limits (tests/RoundtripTest.cpp)
+// Export KHR_mesh_quantization attributes as FLOAT and EXT_meshopt_compression buffers as uncompressed data.
+// EXT_mesh_gpu_instancing retains only TRS and KHR_animation_pointer requires a supported target.
+// KHR_draco_mesh_compression requires an uncompressed alternative.
 
 #pragma once
 
@@ -35,17 +30,15 @@ enum class MeshKind : uint8_t {
     Points
 };
 
-// Source references preserve glTF ordering and hierarchy independently of the runtime hierarchy.
-// Every imported object, node stub, and bone carries one.
-// Armature objects have no source node, so Index is empty.
+// Imported objects, stubs and bones preserve source order and hierarchy independently of runtime parents.
+// Armatures use an empty Index.
 struct GltfNode {
     std::optional<uint32_t> Index, Parent, Sibling, Camera, Light;
     // Retains a source matrix while runtime state uses TRS.
     std::optional<mat4> Matrix;
-    // Source names that runtime naming changed.
-    // Empty when the runtime name matches.
+    // Store names only when runtime names differ.
     std::string Name, CameraName, LightName;
-    // The source name was empty and the runtime name is synthesized, so saves omit it.
+    // Omit synthesized names on save.
     bool EmptyName{};
 };
 
@@ -77,28 +70,26 @@ struct LoadResult {
     bool ImportedAnimation{false};
 };
 
-// Why the inputs a material's graph computes cannot pack into its glTF textures, or none: an input that shares a texture with a computed input holds a texture of its own.
+// Return a conflict if another input needs its own texture in a shared computed slot.
 std::optional<std::string> BakeConflict(const state::Registry &, state::Entity material, std::span<const PbrInput> computed);
 
 struct SaveOptions {
-    // Each mesh's primitives drawing a material listed here for it export a material whose textures hold the baked inputs.
-    // Meshes whose baked inputs are the same share one such material, and materials share the texture of the same inputs.
+    // Reuse materials and textures across meshes with identical baked inputs.
     std::span<const graph::BakedMaterial> Baked{};
 };
 
-// Parses and validates the whole document before creating any entity or touching any store, so a failed load leaves the scene unchanged.
-// The default scene's roots join the frame's scene, and every other source scene becomes a scene of its own.
+// A failed load preserves the scene.
+// The default roots join the current scene and other scenes remain separate.
 std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &, state::Registry &);
 std::expected<void, std::string> SaveGltf(const std::filesystem::path &, const state::Registry &, SaveOptions = {});
 
 // Parses with import extensions, loads external buffers, and decodes meshopt buffer views.
 std::expected<fastgltf::Asset, LoadError> ParseGltfAsset(const std::filesystem::path &);
 
-// The scenes in source order, then the scenes without a source, with ties in entity index order.
+// Return source scenes first in source order with ties by entity index.
 std::vector<state::Entity> OrderedScenes(const state::Registry &);
 
-// Extras keys use fastgltf::Category bits.
-// These name the categories the UI reads.
+// UI categories use fastgltf::Category bits.
 constexpr uint32_t ExtrasCameras = 1u << 7, ExtrasMeshes = 1u << 9, ExtrasNodes = 1u << 11, ExtrasLights = 1u << 18;
 std::optional<std::string_view> GetExtras(const SourceAssets &, uint32_t category, uint32_t source_index);
 } // namespace gltf

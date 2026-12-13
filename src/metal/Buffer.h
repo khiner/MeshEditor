@@ -7,7 +7,7 @@ struct History;
 struct Pages;
 } // namespace store
 
-// The bytes of a container's or span's elements, and of any other value's object representation.
+// Use element bytes for containers and spans and object bytes for other values.
 template<typename T>
 constexpr std::span<const std::byte> BytesOf(const std::vector<T> &v) { return std::as_bytes(std::span{v}); }
 template<typename T, uint32_t N>
@@ -19,39 +19,38 @@ constexpr std::span<const std::byte> BytesOf(const auto &v) { return {reinterpre
 namespace mtl {
 struct SparseBuffer;
 // Canonical storage has stable CPU views and versioned physical pages.
-// Workspaces have no history or page clones, and their growth preserves the used bytes and zeroes the rest.
-// Growth invalidates borrowed CPU spans and direct GPU bindings, so finish or reserve them before encoding consumers.
+// Workspace growth preserves used bytes and zeroes the rest without history or cloning.
+// Reserve before encoding consumers because growth invalidates CPU spans and direct GPU bindings.
 enum class BufferLifetime { Canonical,
                             Workspace };
-// Tracked buffers the GPU writes capture and restore history in pages of this size, the unit of their write footprints.
+// History page size for GPU writes and their footprints
 inline constexpr uint64_t HistoryPageBytes = 16u << 10;
-// Tracked buffers of small values only the host writes capture and restore history in pages of this size.
+// History page size for small CPU-only writes
 inline constexpr uint64_t HostValuePageBytes = 512u;
-// Commit GPU consumers before retiring their owners.
-// Slots, virtual mappings, and physical pages survive together until the serial fencing their retirement completes.
+// Commit GPU consumers before retiring owners to retain slots, mappings and pages through completion.
 struct BufferContext {
     BufferContext(const Context &, BindlessSet &);
     ~BufferContext();
     BufferContext(const BufferContext &) = delete;
     BufferContext(BufferContext &&) = delete;
 
-    // Fences the buffers retired since the last reclaim behind the latest commit and releases the batches whose fence completed.
-    // Chain submits, finished frames and scene resets reclaim, so allocations never wait for retired readers.
+    // Fence new retirements at the latest commit and release completed batches.
+    // Reclaim on chain submit, frame completion and scene reset to avoid allocation stalls.
     void ReclaimRetiredBuffers(bool wait = false);
-    // Fences the buffers retired since the last reclaim behind the commit `serial`, which completes after every commit before it.
+    // Fence retirements since the last reclaim at commit serial.
     void FenceRetiredBuffers(uint64_t serial);
-    // Releases the retired buffers from `first` on at once, since every GPU reader of theirs has completed or none read them.
+    // Release retired buffers from first onward only after all readers complete.
     void ReleaseRetiredBuffers(size_t first = 0u);
-    // A free buffer slot, reclaiming retired readers' slots only when the table is full.
+    // Reclaim retired slots only when the table is full.
     uint32_t AllocateSlot();
-    // A workspace of at least `bytes` that starts with `prefix` and reads zero after it.
+    // Return at least bytes of workspace with prefix followed by zeros.
     ResidentBuffer AcquireWorkspace(uint64_t bytes, std::span<const std::byte> prefix);
 
     std::string DebugHeapUsage() const;
 
     const Context &Ctx;
     BindlessSet &Slots;
-    // A workspace and the bytes written to it, which are the ones a reuse clears.
+    // Record written bytes for clearing on reuse.
     struct UsedWorkspace {
         ResidentBuffer Buffer;
         uint64_t Used{};
@@ -81,22 +80,18 @@ struct BufferFootprint {
     const Buffer *Source;
     std::span<const uint32_t> Pages;
 };
-// Copies each footprint's history pages on the CPU into a read-only clone of its source.
-// A clone maps the physical pages holding its footprint at the source's offsets, reads its unmapped pages as zero, and has no CPU view.
-// Only the footprint's bytes are copied, so readers read only those.
-// Later source writes leave the clone unchanged.
-// Submit a clone's readers before destroying it.
-// Its slot and pages retire after those readers complete.
+// Return a read-only CPU copy of each footprint at its original page offsets.
+// Unmapped pages read as zero and clones have no CPU view.
+// Read only copied footprint bytes.
+// Submit readers before destroying a clone to retain its slot and pages through completion.
 std::vector<Buffer> CloneFootprints(BufferContext &, std::span<const BufferFootprint>);
 
-// Selects the buffer constructor that takes no slot.
 struct NoSlot {};
 
-// Shaders read a buffer through its slot of the bindless set.
 struct Buffer {
     Buffer(BufferContext &, uint64_t size, BufferLifetime = BufferLifetime::Canonical);
     Buffer(BufferContext &, std::span<const std::byte>, BufferLifetime = BufferLifetime::Canonical);
-    // A buffer without a slot, which a pass binds by buffer index.
+    // Bind buffers without slots directly by index.
     Buffer(BufferContext &, uint64_t size, NoSlot);
 
     Buffer(const Buffer &) = delete;
@@ -109,13 +104,12 @@ struct Buffer {
     void Reserve(uint64_t);
     void SetUsedSize(uint64_t);
     void CaptureWrite(uint64_t offset, uint64_t size) const;
-    // Capture a complete sparse write footprint.
     // History pages are increasing and unique, and element indices may be unordered or repeated.
     void CaptureWritePages(std::span<const uint32_t> pages) const;
     void CaptureWriteElements(std::span<const uint32_t> elements, uint32_t stride) const;
     void CaptureWriteRanges(std::span<const Range> ranges, uint32_t stride) const;
     void Track(store::History &, std::string name, uint64_t page_bytes);
-    // Retires the workspaces growth replaced, once no recorded pass binds them directly.
+    // Retire replaced workspaces after the last direct binding.
     void RetirePreviousWorkspaces();
     store::Pages *History() const { return Tracked.get(); }
 
@@ -157,7 +151,6 @@ private:
     std::vector<BufferContext::UsedWorkspace> PreviousWorkspaces;
     BufferLifetime Lifetime{BufferLifetime::Canonical};
     std::unique_ptr<store::Pages> Tracked;
-    // Points the tracked pages at this buffer's storage and used size.
     void BindTracked();
     void Retire();
     void UpdateSlot();

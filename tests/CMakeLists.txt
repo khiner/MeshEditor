@@ -1,4 +1,3 @@
-# Test executables link the production libraries rather than recompiling their sources.
 function(mesheditor_test target source)
     add_executable(${target} ${source})
     mesheditor_compile_policy(${target})
@@ -18,8 +17,7 @@ mesheditor_test(MeshEditorUsdTest UsdStageTest.cpp MeshEditorUsd mesheditor_supp
 set(usd_oracle_dir "${CMAKE_BINARY_DIR}/usd-oracle")
 target_compile_definitions(MeshEditorUsdTest PRIVATE MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}" MESHEDITOR_USD_ORACLE_DIR="${usd_oracle_dir}")
 
-# OpenUSD's own reading of each corpus stage, which the stage test compares its reads against.
-# Each corpus is dumped again when its files, the oracle script or the OpenUSD build change.
+# Compare stage imports with OpenUSD dumps regenerated on corpus, script or OpenUSD build changes.
 set(MESHEDITOR_USD_ORACLE "${CMAKE_SOURCE_DIR}/../blender/lib/macos_arm64" CACHE PATH "Blender library folder whose OpenUSD Python build dumps the stage test's references")
 if(EXISTS "${MESHEDITOR_USD_ORACLE}/python/bin/python3.13")
     file(GLOB usd_oracle_libraries LIST_DIRECTORIES true "${MESHEDITOR_USD_ORACLE}/*/lib")
@@ -27,7 +25,6 @@ if(EXISTS "${MESHEDITOR_USD_ORACLE}/python/bin/python3.13")
     set(usd_oracle_stamps "")
     foreach(corpus tests/fixtures/usd external/usd-assets external/usd-museum)
         if(corpus MATCHES "^external/")
-            # A corpus submodule changes with its checked-out commit.
             set(inputs "${CMAKE_SOURCE_DIR}/.git/modules/${corpus}/HEAD")
         else()
             file(GLOB_RECURSE inputs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/${corpus}/*")

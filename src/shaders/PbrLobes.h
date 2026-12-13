@@ -6,11 +6,10 @@
 #include "OpenPbrLobes.h"
 #include "ibl.metal"
 
-// The lobe types of a glTF surface.
-// Each type defines its value for one light direction (the BSDF times the cosine), its directional albedo, its prefiltered environment, its area-light transform, its sample and its probability.
+// Define BSDF × cosine, directional albedo, prefiltered environment, area-light transform, sample and probability per lobe.
 // A closure scales each lobe by a weight that depends on the view direction only.
 
-// GGX microfacet reflection with separable Smith shadowing and a Schlick Fresnel term from F0 at normal incidence to F90 at grazing incidence.
+// Use GGX reflection with separable Smith masking and Schlick Fresnel from F0 at normal to F90 at grazing incidence.
 inline float GgxAlpha(float roughness) { return max(roughness * roughness, 1e-3f); }
 
 // The value without its Fresnel factor.
@@ -33,14 +32,13 @@ inline float OpenPbrAnisotropicValue(float2 alpha, float3 n, float3 v, float3 l,
 inline float3 GgxAlbedoTerms(texture2d_array<float> lut, float roughness, float NdotV) {
     return eevee_glass::lut2(lut, float2(roughness, sqrt(saturate(1.0f - NdotV))), 1u).xyz;
 }
-// Scale that adds the light scattered more than once between microfacets, from the hemispherical average of the Fresnel term.
+// Estimate multiple scattering from the hemispherical average Fresnel term.
 inline float3 GgxCompensation(float3 f0, float3 f90, float2 terms) {
     return 1.0f / (1.0f - (1.0f - terms.x - terms.y) * (f0 + (f90 - f0) / 21.0f));
 }
 
 inline float3 GgxEnvironment(const thread Scene &scene, float3 n, float3 v, float roughness) { return getIBLRadianceGGX(scene, n, v, roughness); }
 
-// Samples the visible normals of the bounded cap above the view direction.
 // `u.x` selects the height in the cap and `u.y` the angle around the normal.
 // A reflection below the surface has zero probability.
 inline eevee_microfacet::BsdfSample GgxSample(float3 n, float3 v, float alpha, float2 u) {
@@ -53,7 +51,6 @@ inline eevee_microfacet::BsdfSample GgxSample(float3 n, float3 v, float alpha, f
 }
 inline float GgxPdf(float3 n, float3 v, float3 l, float alpha) { return dot(n, l) > 0.0f ? eevee_microfacet::bxdf_ggx_eval_reflection(n, l, v, alpha, true).pdf : 0.0f; }
 
-// Lambertian reflection about `n`, which is transmission about the opposite normal.
 inline float DiffuseValue(float3 n, float3 l) { return saturate(dot(n, l)) / M_PI_F; }
 inline float3 DiffuseEnvironment(const thread Scene &scene, float3 n) { return getDiffuseLight(scene, n); }
 // Samples the cosine-weighted hemisphere about `n`, or about `-n` for transmission.
@@ -61,8 +58,8 @@ inline float3 DiffuseSample(float3 n, float2 u, bool transmission) { return RayF
 // The probability of the mixture that transmits a `transmission` fraction of its samples.
 inline float DiffusePdf(float3 n, float3 l, float transmission) { return eevee_diffuse::pdf(dot(n, l), transmission); }
 
-// Sheen: the Charlie distribution and its sheen visibility term, whose `alpha` is the squared sheen roughness.
-// Sheen scatters over the whole hemisphere, so its prefiltered environment and its area-light integral are the diffuse ones.
+// Use squared sheen roughness for alpha in the Charlie distribution and visibility term.
+// Use diffuse environment and area integrals for sheen over the full hemisphere.
 inline float SheenAlpha(float roughness) { return max(roughness * roughness, 1e-12f); }
 inline float SheenLambda(float cosine, float alpha) {
     const float s = (1.0f - alpha) * (1.0f - alpha);
@@ -119,17 +116,15 @@ inline float SheenAlbedo(float roughness, float NdotV) {
     const float high = mix(SheenAlbedoTable[i.y + 1][i.x], SheenAlbedoTable[i.y + 1][i.x + 1], f.x);
     return mix(low, high, f.y);
 }
-// Samples the hemisphere about `n` uniformly.
 inline float3 SheenSample(float3 n, float2 u) {
     const float radius = sqrt(saturate(1.0f - u.x * u.x)), phi = 2.0f * M_PI_F * u.y;
     return RayFrame(n) * float3(radius * cos(phi), radius * sin(phi), u.x);
 }
 inline float SheenPdf(float3 n, float3 l) { return dot(n, l) > 0.0f ? 0.5f / M_PI_F : 0.0f; }
 
-// OpenPBR's fuzz: Zeltner's sheen about `n`, whose frame's x axis is the view direction `v` projected onto the surface.
-// Its prefiltered environment is the diffuse one, and its sample is exact, with the distribution as its probability.
+// Project the view direction v onto the surface for the local x axis of Zeltner's sheen about n.
+// Use the diffuse prefiltered environment and sample the exact distribution.
 inline float3x3 FuzzFrame(float3 n, float3 v) { return eevee_ltc::from_incident_vector(n, v); }
-// The lobe's distribution at the light direction, which its directional albedo scales to its value.
 inline float FuzzDistribution(float3 n, float3 v, float3 l, float roughness) {
     return dot(n, l) > 0.0f ? ZeltnerDistribution(transpose(FuzzFrame(n, v)) * l, ZeltnerInverse(saturate(dot(n, v)), roughness)) : 0.0f;
 }
@@ -151,7 +146,6 @@ inline float TransmissionValue(float3 n, float3 v, float3 l, float alpha, float 
     return D_GGX(saturate(dot(n, h)), alpha_t) * V_GGX(saturate(dot(n, l_mirror)), saturate(dot(n, v)), alpha_t);
 }
 
-// The metal and dielectric mix beneath the coat and sheen.
 struct PbrBaseLayer {
     float3 SpecularF0, SpecularF90;
     float3 MetalF90; // The metal grazing term before the thin film, for the F82 tint

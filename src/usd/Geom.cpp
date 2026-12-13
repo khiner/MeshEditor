@@ -11,7 +11,6 @@
 namespace usd {
 namespace {
 
-// Whether a path element matches a glob of `*`, `?` and `[...]` classes.
 bool Glob(std::string_view pattern, std::string_view text) {
     if (pattern.empty()) return text.empty();
     if (pattern[0] == '*') return Glob(pattern.substr(1), text) || (!text.empty() && Glob(pattern, text.substr(1)));
@@ -41,11 +40,11 @@ std::vector<std::string_view> Elements(std::string_view path) {
     }
     return elements;
 }
-// Whether the path matches a path pattern, whose `//` matches any run of elements.
+// The path operator `//` matches any sequence of elements.
 bool PatternMatches(std::string_view pattern, std::span<const std::string_view> path) {
-    // A predicate in braces is not evaluated, and its pattern element matches any prim.
+    // Treat braced predicates as matching any prim.
     bool any_run_next{false};
-    std::vector<std::pair<std::string_view, bool>> steps; // Element and whether any run of elements precedes it
+    std::vector<std::pair<std::string_view, bool>> steps;
     size_t i = pattern.starts_with('/') ? 1u : 0u;
     while (i <= pattern.size()) {
         const auto slash = std::min(pattern.find('/', i), pattern.size());
@@ -67,7 +66,7 @@ bool PatternMatches(std::string_view pattern, std::span<const std::string_view> 
     };
     return match(match, 0u, 0u);
 }
-// Evaluates a path expression for the path: patterns combined by complement `~`, intersection `&`, difference `-`, and union `+` or whitespace, in that order of precedence.
+// Apply complement ~, intersection &, difference - and union (+ or whitespace) in descending precedence.
 struct ExpressionMatch {
     std::string_view Text;
     std::span<const std::string_view> Path;
@@ -124,11 +123,9 @@ struct ExpressionMatch {
     }
 };
 
-// Adds the rules of the collection `name` of the prim at the path to the membership.
-// A light's link collection is built in, and includes the root unless it authors otherwise.
 void AddMembership(const Stage &stage, std::string_view prim_path, std::string_view name, Membership &membership, uint32_t depth, bool light_link = false) {
     const auto prim = PrimAt(stage, prim_path);
-    // A collection is the instance of the CollectionAPI its prim applies, or the `colliders` collection a PhysicsCollisionGroup holds built in.
+    // Include both applied CollectionAPI instances and PhysicsCollisionGroup's built-in colliders collection.
     if (!prim || depth > 64u) return;
     if (!light_link && !std::ranges::contains(ApiSchemas(*prim), std::format("CollectionAPI:{}", name)) && !(name == "colliders" && TypeName(*prim) == "PhysicsCollisionGroup")) return;
     const auto prefix = std::format("collection:{}:", name);
@@ -169,7 +166,6 @@ std::optional<Prim> MaterialAt(const Stage &stage, std::string_view path) {
 }
 bool Stronger(const Relationship &binding) { return MetadataToken(binding, "bindMaterialAs") == "strongerThanDescendants"; }
 
-// The property names of the chain's prim at the index, given or read into `read`.
 const std::vector<std::string> &NamesAt(std::span<const Prim> chain, ChainNames names, size_t i, std::vector<std::string> &read) {
     if (!names.empty()) return *names[i];
     return read = PropertyNames(chain[i]);
@@ -186,7 +182,7 @@ std::optional<Prim> BoundMaterialFor(std::span<const Prim> chain, MaterialPurpos
         bool found_collection = false;
         for (const auto &name : NamesAt(chain, names, i, read)) {
             if (!name.starts_with(collection_prefix)) continue;
-            // The all-purpose prefix also starts the names of purpose bindings, which name a purpose and a collection.
+            // Distinguish all-purpose bindings from purpose-specific names with the same prefix.
             if (purpose == MaterialPurpose::All && std::string_view{name}.substr(collection_prefix.size()).contains(':')) continue;
             const auto binding = RelationshipOf(prim, name);
             if (!binding) continue;
@@ -211,14 +207,12 @@ std::optional<Prim> BoundMaterialFor(std::span<const Prim> chain, MaterialPurpos
     return bound;
 }
 
-// A chain of connections longer than any network's nodes, which only a cycle makes.
+// A connection chain longer than the node count implies a cycle.
 constexpr uint32_t MaxConnections{1024};
 
 InputSource SourceOf(Prim prim, std::string_view property, uint32_t depth) {
     const auto attribute = depth < MaxConnections ? AttributeOf(prim, property) : std::nullopt;
     if (!attribute) return {};
-    // A shader output is the source, and a node graph's output or an interface input passes on its own source.
-    // An attribute of several connections takes the first that reaches a source.
     for (const auto &connection : Connections(*attribute)) {
         const std::string_view path{connection};
         const auto dot = path.rfind('.');
@@ -254,7 +248,7 @@ Membership LightLinkMembership(const Stage &stage, std::string_view light_path, 
     return membership;
 }
 bool Includes(const Membership &membership, std::string_view path) {
-    // The longest path that is the prim path or an ancestor of it decides.
+    // Prefer the longest matching ancestor path including the prim itself.
     const std::pair<const std::string, Expansion> *found = nullptr;
     for (const auto &entry : membership.Rules) {
         if (HasPrefix(path, entry.first) && (!found || entry.first.size() > found->first.size())) found = &entry;
@@ -334,7 +328,7 @@ std::vector<Primvar> PrimvarsOf(std::span<const Prim> chain, ChainNames names) {
             if (!attribute || !IsAuthored(*attribute)) continue;
             const auto interpolation = MetadataToken(*attribute, "interpolation").value_or("constant");
             if (!own && interpolation != "constant") continue;
-            // A primvar with a value replaces the one of its name an ancestor gives, and a blocked one leaves it.
+            // A blocked primvar preserves its inherited value.
             if (!GetValue(*attribute) && TimeSamples(*attribute).empty()) continue;
             const auto primvar_name = name.substr(9);
             std::erase_if(primvars, [&](const Primvar &p) { return p.Name == primvar_name; });
@@ -358,7 +352,7 @@ std::vector<SkeletonBinding> SkeletonBindings(std::span<const Prim> root_chain) 
         if (!tokens) return {};
         return *tokens | std::views::transform(&Token::Text) | std::ranges::to<std::vector>();
     };
-    // A skeleton is bound by the path its binding names, which may be a proxy of an instance's prototype.
+    // The binding path can refer to an instance proxy of a skeleton.
     struct Bound {
         Prim Skeleton;
         std::string Path;
@@ -367,7 +361,7 @@ std::vector<SkeletonBinding> SkeletonBindings(std::span<const Prim> root_chain) 
         const auto relationship = RelationshipOf(prim, "skel:skeleton");
         const auto targets = relationship ? Targets(*relationship) : std::vector<std::string>{};
         if (targets.empty()) return {};
-        // A target the stage has no prim at is a proxy of a prim of the prototype of the instance it is below, and binds nothing below a prim that is no instance.
+        // Resolve missing targets as prototype proxies only below instances.
         std::string_view path{targets.front()};
         for (size_t slash = path.size(); slash != std::string_view::npos && slash > 0; slash = path.rfind('/', slash - 1)) {
             const auto ancestor = PrimAt(stage, path.substr(0, slash));
@@ -383,7 +377,6 @@ std::vector<SkeletonBinding> SkeletonBindings(std::span<const Prim> root_chain) 
         if (found != bindings.end()) return *found;
         return bindings.emplace_back(SkeletonBinding{.Skeleton = bound.Skeleton, .Path = bound.Path, .Joints = joints_of(bound.Skeleton, "joints").value_or(std::vector<std::string>{})});
     };
-    // The skeleton and joint order each prim binds, inherited down the hierarchy.
     struct Inherited {
         std::optional<Bound> Skeleton;
         std::optional<std::vector<std::string>> Joints;
@@ -399,7 +392,7 @@ std::vector<SkeletonBinding> SkeletonBindings(std::span<const Prim> root_chain) 
         root = bind(prim, std::move(root));
         chain.push_back(prim);
     }
-    // Visits the active defined prims below, through the prototypes of instances, as their proxies.
+    // Visit active, defined prims through instance proxies.
     const auto visit = [&](auto &&self, Prim prim, std::string path, const Inherited &parent) -> void {
         if (!IsActive(prim) || SpecifierOf(prim) != UsdSpecifierDef) return;
         chain.push_back(prim);

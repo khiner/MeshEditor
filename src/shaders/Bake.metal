@@ -1,4 +1,3 @@
-// The texels of a grid over a record's UV layout that each triangle covers, and the nearest triangle of the texels near the layout.
 // The triangles' bounds span fewer than 2^32 rows of texels in all.
 #include "BakeTexels.metal"
 #include "gpu/BakeJob.h"
@@ -14,12 +13,12 @@ inline uint BakeTriangleAddress(device const BindlessSet &b, DomainBlocks blocks
 inline BakeTriangle BakeTriangleAt(device const BindlessSet &b, thread const BakeJob &job, uint address) {
     return BakeTriangleOf(b, job.Uvs, uint3(BindlessBuffer(packed_uint3, b, job.TrianglesSlot)[address]), job.Width, job.Height);
 }
-// The first and last column and row of the texels whose centers lie in the triangle's bounds, empty when the last precedes the first.
+// Bound texel centers inclusively and encode an empty range with last < first.
 inline float4 BakeBounds(BakeTriangle t, uint width, uint height) {
     const float2 low = min(min(t.Q[0], t.Q[1]), t.Q[2]), high = max(max(t.Q[0], t.Q[1]), t.Q[2]);
     return float4(max(ceil(low - 0.5f), 0.0f), min(floor(high - 0.5f), float2(width, height) - 1.0f));
 }
-// The first and last column of the texels of a row of the triangle's bounds whose centers can lie in the triangle, one texel past where its edges cross the row's centers, empty when the last precedes the first.
+// Include one column past each edge crossing at row center and use last < first for empty rows.
 inline float2 BakeSpan(BakeTriangle t, float4 bounds, float row) {
     const float y = row + 0.5f;
     float low = INFINITY, high = -INFINITY;
@@ -34,13 +33,12 @@ inline float2 BakeSpan(BakeTriangle t, float4 bounds, float row) {
     return float2(max(bounds.x, ceil(low - 0.5f) - 1.0f), min(bounds.z, floor(high - 0.5f) + 1.0f));
 }
 inline device uint *BakeWords(device const BindlessSet &b, SlotOffset words) { return BindlessBufferMutable(uint, b, words.Slot) + words.Offset; }
-// The distance in texels from the position to the triangle.
 inline float BakeDistance(device const BindlessSet &b, thread const BakeJob &job, uint address, float2 c) {
     const BakeTriangle t = BakeTriangleAt(b, job, address);
     return distance(BakePosition(t, BakeNearest(t, c)), c);
 }
 
-// Counts the rows of texels in each live triangle's bounds, and none for a triangle with no area, then ends the counts with zero.
+// Count zero rows for degenerate triangles and append a zero terminator.
 kernel void BakeTriangleCounts(JOB_TABLE_ARGS(BakeJob)) {
     JOB_TILE_THREAD(tiled, i, BakeTile);
     const BakeJob job = tiled;
@@ -55,8 +53,8 @@ kernel void BakeTriangleCounts(JOB_TABLE_ARGS(BakeJob)) {
     BakeWords(b, job.Counts)[i] = count;
 }
 
-// Marks each texel whose center lies in a triangle with the largest such triangle's address plus one, from the scanned counts.
-// A thread visits every thread-count-th row of the triangles' bounds, and one thread runs per texel or per triangle slot, whichever are more.
+// Mark covered texel centers with one plus the largest covering triangle address from the scan.
+// Stride rows by the larger of the texel count and triangle slot count.
 kernel void BakeCoverTexels(JOB_TABLE_ARGS(BakeJob)) {
     JOB_TILE_THREAD(tiled, i, BakeTile);
     const BakeJob job = tiled;
@@ -77,7 +75,7 @@ kernel void BakeCoverTexels(JOB_TABLE_ARGS(BakeJob)) {
     }
 }
 
-// One jump of the texels' search for their nearest triangle: each texel takes the nearest of its own and the triangles of the texels Step away along each axis and diagonal, the larger address on a tie.
+// Compare the current triangle with eight neighbors at Step texels and break equal distances by larger address.
 kernel void BakeMarginJump(JOB_TABLE_ARGS(BakeJob)) {
     JOB_TILE_THREAD(tiled, i, BakeTile);
     const BakeJob job = tiled;

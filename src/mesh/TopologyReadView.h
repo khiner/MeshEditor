@@ -12,27 +12,22 @@ struct Registry;
 struct MeshClosure;
 struct MeshStore;
 
-// Read-only clones of every page the source neighborhoods of a batch of in-place edits read, including the sources' table runs.
-// Each source reads the clones at its own offsets, so the batch takes one slot per read buffer.
-// Clones preserve bytes, not allocator identities: the caller keeps source handles reserved until the clones and their submitted consumers retire.
-// Bindings without read pages stay invalid.
+// Share one clone slot per buffer with original offsets and invalid bindings for unread pages.
+// Clones preserve bytes only, so reserve source handles until clones and submitted consumers retire.
 struct TopologyReadView {
-    // Adds the pages the rules of a source's neighborhood read, whose work lives in `scratch`.
     void Add(state::Registry &, uint32_t source_id, const MeshClosure &, const BufferArena<uint32_t> &scratch);
-    // Clones the added pages and binds them, after every source of the batch is added.
+    // Bind clones after adding all batch sources.
     void Clone(state::Registry &);
-    // A source's connectivity through its table runs in the clones.
     ConnectivityRef SourceConnectivity(const MeshStore &, uint32_t source_id) const;
-    // A source's element layers at its ranges in the clones, read before its insertions move any range.
+    // Resolve layer ranges before insertions can move them.
     ElementLayers SourceLayers(const MeshStore &, uint32_t source_id) const;
 
-    MeshTopologyArenas Arenas; // Clone slots
-    ElementLayers Layers; // Clone slots, without a source's offsets
-    // The clone of each named attribute value arena, by AttributeType.
+    MeshTopologyArenas Arenas;
+    ElementLayers Layers; // Clone slots without source offsets
     std::array<uint32_t, AttributeTypeCount> AttributeValues;
     std::vector<mtl::Buffer> Clones;
 
 private:
     PageFootprint Pages;
-    ConnectivityRef Connectivity; // Clone slots, without a source's offsets
+    ConnectivityRef Connectivity; // Clone slots without source offsets
 };

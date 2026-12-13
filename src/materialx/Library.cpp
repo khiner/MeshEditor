@@ -16,8 +16,8 @@ namespace fs = std::filesystem;
 
 struct TypeInfo {
     std::string_view Name;
-    uint32_t Words; // Zero for a type with no Metal value
-    std::string_view MetalType; // Empty for a type with no Metal value
+    uint32_t Words;
+    std::string_view MetalType;
 };
 constexpr std::array<TypeInfo, 18> Types{{
     {"boolean", 1, "bool"},
@@ -40,9 +40,8 @@ constexpr std::array<TypeInfo, 18> Types{{
     {"multioutput", 0, ""},
 }};
 
-// Nodes that read the evaluation point, a texture, screen-space derivatives, or a whole stored field.
-// MeshEditor implements them in place of any graph definition MaterialX gives.
-// Declarations with no graph definition whose implementation reads or produces a string, filename, shader or material are MeshEditor's as well.
+// Override graph definitions for evaluation-point, texture, derivative and whole-field reads.
+// Implement string, filename, shader and material operations directly when no graph exists.
 constexpr std::array<std::string_view, 30> NativeNodes{
     "adjacent",
     "blur",
@@ -119,7 +118,7 @@ std::optional<Type> ParseType(std::string_view name) {
     return Type(it - Types.begin());
 }
 
-// Whether an element's ports or nodes, or theirs, pass a closure, which only shader graphs pass and MeshEditor never evaluates.
+// Only shader graphs pass closures through nested ports.
 bool PassesClosure(const xml::Element &e) {
     const auto type = xml::Find(e, "type");
     return type == "BSDF" || type == "EDF" || type == "VDF" || std::ranges::any_of(e.Children, PassesClosure);
@@ -145,7 +144,7 @@ std::expected<std::vector<uint32_t>, std::string> ParseWords(Type type, std::spa
     return words;
 }
 
-// An empty text is the type's zero value.
+// Empty text denotes zero.
 std::expected<Value, std::string> ParseValue(Type type, std::string_view text) {
     if (type == Type::String || type == Type::Filename) return Value{std::string{text}};
     const auto tokens = SplitList(text);
@@ -154,7 +153,6 @@ std::expected<Value, std::string> ParseValue(Type type, std::string_view text) {
     return ParseWords(type, tokens).transform([](std::vector<uint32_t> words) { return Value{std::move(words)}; });
 }
 
-// A comma-separated list of values, each taking the type's component count.
 std::expected<std::vector<Value>, std::string> ParseValues(Type type, std::string_view text) {
     const auto tokens = SplitList(text);
     std::vector<Value> values;
@@ -178,7 +176,6 @@ std::expected<std::optional<Value>, std::string> ParseOptionalValue(Type type, s
     return ParseValue(type, text).transform([](Value value) { return std::optional{std::move(value)}; });
 }
 
-// A value's text in a document.
 std::string FormatValue(Type type, const Value &value) {
     if (const auto *text = std::get_if<std::string>(&value)) return *text;
     const auto &words = std::get<std::vector<uint32_t>>(value);
@@ -282,7 +279,7 @@ std::expected<Declaration, std::string> ParseDeclaration(const xml::Element &e, 
     return d;
 }
 
-// The graph of the element defining declaration `d`, whose node elements name their declarations or give their output and input types.
+// Node elements specify a declaration or a signature.
 std::expected<Graph, std::string> ParseGraph(const Library &lib, const xml::Element &e, const Declaration &d) {
     Graph graph{.Name = std::string{xml::Find(e, "name")}};
     std::map<std::string_view, uint32_t, std::less<>> node_indices;
@@ -360,7 +357,6 @@ std::expected<Graph, std::string> ParseGraph(const Library &lib, const xml::Elem
     return graph;
 }
 
-// The rewrites of the function files of MeshEditor's native texture nodes, for the calls Native describes.
 constexpr std::array<std::pair<std::string_view, std::string_view>, 3> NativeRewrites{{
     {"$fileTransformUv", "mx_transform_uv_vflip.glsl"},
     {"$texSamplerSignature", "OpImageSampler tex_sampler"},
@@ -373,12 +369,9 @@ std::string Rewritten(std::string text) {
     return text;
 }
 
-// The GLSL types of the parameters a function that differentiates takes at the point's neighbors.
 constexpr std::array<std::string_view, 9> ValueTypeNames{"float", "vec2", "vec3", "vec4", "int", "bool", "mat2", "mat3", "mat4"};
-// The suffixes of a parameter's names at the point's neighbors along x and y.
 constexpr std::array<std::string_view, 2> NeighborSuffixes{"_nbx", "_nby"};
 
-// The end of the comment that starts at `i`, or `i` where none starts.
 size_t SkipComment(std::string_view text, size_t i) {
     if (text.substr(i).starts_with("//")) return std::min(text.find('\n', i), text.size());
     if (text.substr(i).starts_with("/*")) return std::min(text.find("*/", i + 2), text.size() - 2) + 2;
@@ -392,7 +385,6 @@ size_t SkipSpace(std::string_view text, size_t i) {
     }
     return i;
 }
-// The position after the bracket that closes the one at `open`, past comments.
 size_t Matching(std::string_view text, size_t open) {
     int depth = 0;
     for (size_t i = open; i < text.size();) {
@@ -406,7 +398,6 @@ size_t Matching(std::string_view text, size_t open) {
     }
     return text.size();
 }
-// The text's comma-separated parts outside brackets.
 std::vector<std::string_view> SplitArguments(std::string_view text) {
     std::vector<std::string_view> parts;
     size_t start = 0;
@@ -423,20 +414,17 @@ std::vector<std::string_view> SplitArguments(std::string_view text) {
     if (!Trim(text.substr(start)).empty()) parts.push_back(Trim(text.substr(start)));
     return parts;
 }
-// Whether the identifier at `i` starts there.
 bool StartsIdentifier(std::string_view text, size_t i) { return IsIdentifierStart(text[i]) && (i == 0 || (!IsIdentifier(text[i - 1]) && text[i - 1] != '.')); }
 size_t IdentifierEnd(std::string_view text, size_t i) {
     while (i < text.size() && IsIdentifier(text[i])) ++i;
     return i;
 }
-// The start of the first identifier at or after `i` outside comments, or the text's end.
 size_t NextIdentifier(std::string_view text, size_t i) {
     while (i < text.size() && !StartsIdentifier(text, i)) i = std::max(SkipComment(text, i), i + 1);
     return i;
 }
 
-// Rewrites GLSL vector and matrix type names to Metal's, and `out T x` and `inout T x` parameters to `thread T &x`.
-// Comments stay as they are.
+// Preserve comments while mapping GLSL types and output parameters to Metal types and thread references.
 std::string PortToMetal(std::string_view glsl) {
     const auto metal_name = [](std::string_view name) {
         const auto it = std::ranges::find(MetalTypeNames, name, &std::pair<std::string_view, std::string_view>::first);
@@ -461,7 +449,7 @@ std::string PortToMetal(std::string_view glsl) {
     return out;
 }
 
-// The value a local variable of the function body takes where it is declared with one and never assigned again.
+// Only substitute locals initialized once and never reassigned.
 std::optional<std::string_view> SingleValue(std::string_view body, std::string_view name) {
     std::optional<std::string_view> value;
     uint32_t assignments = 0;
@@ -480,7 +468,7 @@ std::optional<std::string_view> SingleValue(std::string_view body, std::string_v
     }
     return assignments == 1 ? value : std::nullopt;
 }
-// The expression at the point's neighbor along `axis`: each value parameter's neighbor, and each local the body assigns once at its value there.
+// Substitute neighboring parameter values and single-assignment locals along the given axis.
 std::expected<std::string, std::string> AtNeighbor(std::string_view expression, uint32_t axis, std::span<const std::string_view> parameters, std::string_view body) {
     std::string out;
     for (size_t i = 0; i < expression.size();) {
@@ -504,11 +492,9 @@ std::expected<std::string, std::string> AtNeighbor(std::string_view expression, 
     }
     return out;
 }
-// The file with each function that differentiates taking its value parameters' values at the point's two neighbors after them, and `differentiates` listing it.
-// A function differentiates when it takes dFdx or dFdy of an expression of its parameters, or calls a function that differentiates.
-// dFdx(e) becomes e at the neighbor along x less e, and dFdy(e) the same along y.
-// A call to a function that differentiates passes each of its value arguments at the neighbors after it.
-using Differentiates = std::map<std::string, std::vector<bool>, std::less<>>; // By function, whether each parameter takes neighbors
+// Pass neighboring x and y values after each argument in derivative functions and their transitive callers.
+// Replace dFdx and dFdy with forward differences on the corresponding axis.
+using Differentiates = std::map<std::string, std::vector<bool>, std::less<>>;
 std::expected<std::string, std::string> Differentiated(std::string_view text, Differentiates &differentiates) {
     std::string out;
     size_t copied = 0;
@@ -592,7 +578,7 @@ std::expected<std::string, std::string> Differentiated(std::string_view text, Di
     return out + std::string{text.substr(copied)};
 }
 
-// The top-level parts of a function file: each preprocessor line, and each function, structure or constant through its closing brace or semicolon.
+// Group top-level definitions through the closing brace or semicolon and keep preprocessor lines separate.
 std::vector<std::string_view> TopLevelParts(std::string_view text) {
     std::vector<std::string_view> parts;
     for (auto i = SkipSpace(text, 0); i < text.size(); i = SkipSpace(text, i)) {
@@ -622,15 +608,13 @@ std::vector<std::string_view> TopLevelParts(std::string_view text) {
     return parts;
 }
 
-// The identifier that ends at `end`, past spaces before it.
 std::string_view IdentifierBefore(std::string_view text, size_t end) {
     while (end > 0 && std::isspace(uint8_t(text[end - 1]))) --end;
     auto start = end;
     while (start > 0 && IsIdentifier(text[start - 1])) --start;
     return text.substr(start, end - start);
 }
-// The name a top-level part defines: a macro's, a structure's, or a function's or constant's.
-// An operator is named by the type it returns, so the code that holds values of that type names it.
+// Index operators by return type to include them wherever that type appears.
 std::string_view DefinedName(std::string_view part) {
     if (part.starts_with('#')) {
         const auto directive = SkipSpace(part, 1);
@@ -647,10 +631,9 @@ std::string_view DefinedName(std::string_view part) {
     return name.empty() ? IdentifierBefore(part, part.find("operator")) : name;
 }
 
-// The definitions by name, each in definition order.
 using DefinitionNames = std::map<std::string, std::vector<uint32_t>, std::less<>>;
 
-// The definitions among `names` that the identifiers of the text outside comments name, in definition order.
+// Return definitions in source order for identifiers outside comments.
 std::vector<uint32_t> Uses(std::string_view text, const DefinitionNames &names) {
     std::vector<uint32_t> uses;
     for (auto i = NextIdentifier(text, 0); i < text.size(); i = NextIdentifier(text, i)) {
@@ -664,12 +647,11 @@ std::vector<uint32_t> Uses(std::string_view text, const DefinitionNames &names) 
     return uses;
 }
 
-// The function files loaded so far and the math library.
 struct Loaded {
-    std::map<fs::path, std::vector<uint32_t>> Scopes; // By file, its definitions after those of the files it includes
-    std::vector<std::string> Names; // By definition, the name it defines
-    std::vector<uint32_t> Math; // The math library's definitions, which every function file and expression can use
-    Differentiates Differentiating; // The functions loaded so far that differentiate
+    std::map<fs::path, std::vector<uint32_t>> Scopes;
+    std::vector<std::string> Names;
+    std::vector<uint32_t> Math;
+    Differentiates Differentiating;
 };
 
 DefinitionNames NamesOf(const Loaded &loaded, std::span<const uint32_t> scope) {
@@ -678,8 +660,8 @@ DefinitionNames NamesOf(const Loaded &loaded, std::span<const uint32_t> scope) {
     return names;
 }
 
-// Loads the file after the files it includes, each relative to the including file, and returns its scope: its definitions after those of the files it includes.
-// The files of a native node's implementation take NativeRewrites, and their functions that differentiate take neighbor values.
+// Resolve includes relative to each file and load dependencies first.
+// Apply NativeRewrites and derivative arguments to native implementations.
 std::expected<std::vector<uint32_t>, std::string> LoadFile(Library &lib, Loaded &loaded, const fs::path &path, bool native = false) {
     const auto normal = path.lexically_normal();
     if (const auto it = loaded.Scopes.find(normal); it != loaded.Scopes.end()) return it->second;
@@ -715,7 +697,6 @@ std::expected<std::vector<uint32_t>, std::string> LoadFile(Library &lib, Loaded 
     for (const auto d : scope) names[loaded.Names[d]].push_back(d);
     for (const auto part : TopLevelParts(ported)) {
         const auto d = uint32_t(lib.Definitions.size());
-        // A constant at program scope is in Metal's constant address space.
         const auto text = part.starts_with("const ") ? std::format("constant {}\n", part.substr(6)) : std::format("{}\n", part);
         lib.Definitions.push_back({text, Uses(part, names)});
         const auto &name = loaded.Names.emplace_back(DefinedName(part));
@@ -725,7 +706,6 @@ std::expected<std::vector<uint32_t>, std::string> LoadFile(Library &lib, Loaded 
     return loaded.Scopes.emplace(normal, std::move(scope)).first->second;
 }
 
-// An implementation element of a genglsl file.
 struct GlslImplementation {
     std::string Source, Function;
     fs::path File;
@@ -740,7 +720,6 @@ std::expected<InlineExpression, std::string> ParseExpression(const Declaration &
         const auto name = expression.substr(open + 2, close - open - 2);
         if (close == std::string_view::npos || !PortIndex(d.Inputs, name)) return Fail(std::format("{}: expression refers to unknown input '{}'", d.Name, name));
     }
-    // An expression also names the operators on its port types.
     std::string named{expression};
     for (const auto &port : d.Inputs) named += std::format(" {}", MetalType(port.Type));
     for (const auto &port : d.Outputs) named += std::format(" {}", MetalType(port.Type));
@@ -774,7 +753,7 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
             geomprop_elements.push_back(&e);
         }
     }
-    // Declarations that pass a closure are left out, with the graphs and implementations of them.
+    // Skip declarations, graphs and implementations that pass closures.
     std::set<std::string_view, std::less<>> closures;
     std::vector<std::pair<uint32_t, std::string_view>> inherits;
     for (const auto &document : definitions) {
@@ -788,15 +767,14 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
             if (!declaration) return Fail(std::format("{}: {}", document.Path.string(), declaration.error()));
             const auto index = uint32_t(lib.Declarations.size());
             if (const auto inherit = xml::Find(e, "inherit"); !inherit.empty()) inherits.emplace_back(index, inherit);
-            // A node's default version comes first, which a node naming no declaration resolves to.
+            // Order default versions first for implicit declaration lookup.
             auto &by_node = lib.DeclarationsByNode[declaration->Node];
             by_node.insert(xml::Find(e, "isdefaultversion") == "true" ? by_node.begin() : by_node.end(), index);
             lib.Declarations.push_back(std::move(*declaration));
             if (!lib.DeclarationsByName.emplace(xml::Find(e, "name"), index).second) return Fail(std::format("declaration {} repeats", xml::Find(e, "name")));
         }
     }
-    // An inheriting declaration has its parent's ports, with its own in place of those of the same name and after the rest.
-    // Parents resolve before their children.
+    // Resolve parent ports first and append child ports after removing inherited names they override.
     while (!inherits.empty()) {
         const auto ready = std::ranges::find_if(inherits, [&](const auto &inherit) {
             const auto parent = lib.DeclarationsByName.find(inherit.second);
@@ -859,7 +837,7 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
             if (e.Name != "nodegraph" || xml::Find(e, "nodedef").empty() || closures.contains(xml::Find(e, "nodedef"))) continue;
             const auto declaration = lib.DeclarationsByName.find(xml::Find(e, "nodedef"));
             if (declaration == lib.DeclarationsByName.end()) return Fail(std::format("{}: graph {} defines unknown declaration {}", document.Path.string(), xml::Find(e, "name"), xml::Find(e, "nodedef")));
-            // A shader's graph builds closures, and MeshEditor implements the shader itself.
+            // MeshEditor evaluates shaders directly because their graphs produce closures.
             if (PassesClosure(e)) continue;
             if (graphs[declaration->second]) return Fail(std::format("{} has several graph definitions", declaration->first));
             auto graph = ParseGraph(lib, e, lib.Declarations[declaration->second]);
@@ -887,7 +865,6 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
         const auto is_value = [](const Port &p) { return Words(p.Type) > 0; };
         const auto read = [&](const Port &p) { return !has_source || implementation->Source.empty() || implementation->Source.contains("{{" + p.Name + "}}"); };
         const bool passes_non_value = !std::ranges::all_of(d.Outputs, is_value) || std::ranges::any_of(d.Inputs, [&](const Port &p) { return !is_value(p) && read(p); });
-        // The overloads of the function an implementation names in its file.
         const auto function = [&](bool native) -> std::expected<std::vector<uint32_t>, std::string> {
             const auto scope = LoadFile(lib, loaded, implementation->File, native);
             if (!scope) return std::unexpected{scope.error()};
@@ -954,14 +931,12 @@ std::optional<uint32_t> FindDeclaration(const Library &lib, std::string_view nod
 }
 
 namespace {
-// An input element of the name and type, with the attributes of its source.
 xml::Element InputElement(std::string name, Type type, std::initializer_list<xml::Attribute> source) {
     xml::Element input{.Name = "input", .Attributes = {{"name", std::move(name)}, {"type", std::string{Name(type)}}}};
     input.Attributes.append_range(source);
     return input;
 }
 
-// The element of a node of declaration `d` named `name`.
 xml::Element NodeElement(const Declaration &d, std::string name) {
     const auto type = d.Outputs.size() == 1u ? Name(d.Outputs.front().Type) : Name(Type::MultiOutput);
     return {.Name = d.Node, .Attributes = {{"name", std::move(name)}, {"type", std::string{type}}, {"nodedef", d.Name}}};
@@ -974,7 +949,6 @@ std::string WriteMaterial(const Library &lib, const MaterialDocument &material, 
     root.Children.append_range(definitions);
     const auto &graph = material.Graph;
     xml::Element nodegraph{.Name = "nodegraph", .Attributes = {{"name", graph.Name}}};
-    // A link to an output of a node, naming the output when the node has several.
     const auto link = [&](xml::Element &input, const NodeOutput &from) {
         input.Attributes.push_back({"nodename", graph.Nodes[from.Node].Name});
         if (const auto &outputs = lib.Declarations[graph.Nodes[from.Node].Declaration].Outputs; outputs.size() > 1u) input.Attributes.push_back({"output", outputs[from.Output].Name});
@@ -1053,7 +1027,7 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 5> Aliases{{
     {"identity", "raw"},
     {"sRGB", SrgbTexture},
 }};
-// Each space's transfer function, then the rows of its primaries' matrix to Rec. 709, which a row vector multiplies, as the conversion nodes' graphs give them.
+// Apply each space's transfer function before multiplying the row vector by its Rec. 709 primaries matrix.
 enum class Transfer : uint8_t {
     Linear,
     Srgb,

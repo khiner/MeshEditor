@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  # The hosted VM's paravirtual GPU has no Metal 4, so it runs the binaries that create no Metal context.
+  # The hosted VM lacks Metal 4 support and can run only tests that skip Metal initialization.
   test:
     runs-on: macos-26
     timeout-minutes: 60
@@ -42,7 +42,7 @@ jobs:
           ./build/tests/MeshEditorAudioTest
           ./build/tests/MeshEditorStoreTest
 
-  # The Metal tests run on a self-hosted Apple silicon machine, which only same-repository branches may use.
+  # Only branches in this repository can run Metal tests on the self-hosted Apple Silicon machine.
   metal-test:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, macOS, ARM64, metal4]
@@ -90,7 +90,6 @@ jobs:
       - name: Fetch RealImpact meshes
         run: git -C external/RealImpact lfs pull
 
-      # Use the script hash as the cache key for downloaded corpus data.
       - name: Cache Thingi10K meshes
         uses: actions/cache@v4
         with:

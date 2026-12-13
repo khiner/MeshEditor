@@ -3,7 +3,6 @@
 #include "gpu/ElementLayers.h"
 #include "gpu/MeshDisplay.h"
 
-// The connectivity's tables resolve the mesh's record-relative handles to arena addresses.
 struct MeshRecord {
     MeshDisplay Display DEFAULT();
     uint32_t VertexSlot DEFAULT(InvalidSlot);
@@ -17,6 +16,6 @@ struct MeshRecord {
     uint32_t MorphShadingAuthored DEFAULT();
     uint32_t PrimitiveMaterialOffset DEFAULT(InvalidOffset);
     ElementLayers Layers DEFAULT();
-    // Rounds the record to whole cache lines, so each record's display fields start one.
+    // Align each record's display fields to a cache line.
     GpuArray<uint32_t, 6> Padding DEFAULT();
 };

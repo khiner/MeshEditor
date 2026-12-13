@@ -72,7 +72,7 @@ rbp::BodyDesc DescribeBody(RbpBody &result, const Transform &node, std::optional
         .Sensor = sensor,
     };
 }
-// Gives the body the shape, keeping its mass.
+// Preserve mass during shape replacement.
 void HoldShape(rbp::World &world, rbp::Index body, rbp::Index shape) {
     const auto mass = world.Masses[body];
     if (!world.SetBodyShape(body, shape, 1, rbp::AuthoredMass{0, {0, 0, 0}}) || !world.SetBodyMass(body, mass)) throw std::runtime_error("RBP could not replace the body's colliders.");
@@ -116,7 +116,7 @@ RbpBody BuildRbpBody(rbp::World &world, std::span<const rbp::Index> colliders, c
 
 void UpdateRbpBody(rbp::World &world, RbpBody &body, const Transform &node, std::optional<const PhysicsMotion &> motion, std::optional<const PhysicsVelocity &> velocity) {
     auto updated = body;
-    // A body cooked without motion weighs its geometry once it moves.
+    // Derive mass from geometry when a static body first moves.
     if (motion && updated.Shape != rbp::NoIndex && !(updated.NaturalMass.InvMass > 0)) {
         updated.NaturalMass = rbp::MassProperties(world.Shapes[updated.Shape], 1, world.ShapeVertices.All(), world.Shapes.All(), world.CompoundChildren.All());
     }

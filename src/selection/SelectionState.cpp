@@ -51,8 +51,7 @@ void ComputePivot(const state::Registry &r, const ModeScope &scope, TransformRoo
     out.PivotRotation = active_world ? active_world->R : quat{1, 0, 0, 0};
     vec3 sum{};
     uint32_t count = 0;
-    // A bone contributes its head for a selected root and its tail for a selected tip, so a whole bone contributes its midpoint.
-    // A selected entity outside the scene graph, like a mesh data entity, has no position to contribute.
+    // Use the selected head, tip or midpoint for bones and exclude entities outside the scene graph from position averages.
     for (const auto e : out.Roots) {
         const auto *world = WorldTransformOf(r, e);
         if (!world) continue;
@@ -77,7 +76,6 @@ bool PivotMoved(const state::Registry &r, const ModeScope &scope, const Transfor
     return std::ranges::any_of(roots.Roots, [&](state::Entity e) { return moved.contains(e); });
 }
 
-// The flags that read the meshes' geometry and element selections.
 void ComputeElementFlags(const state::Registry &r, const ModeScope &scope, std::span<const state::Entity> selected, SelectionFlags &out) {
     const auto *task = r.try_get<const graph::SelectionEditing>(state::Document);
     const auto element = r.get<const EditMode>(state::Document).Value;
@@ -134,7 +132,7 @@ void ComputeKeyframes(const state::Registry &r, const ModeScope &scope, std::spa
     };
     const auto all = [](const AnimationChannel &) { return true; };
     if (!r.view<const AnimationClips>().empty()) {
-        // Pose mode shows the keys of the selected bones, and every other mode shows the keys of all bones of a selected armature.
+        // Show keys for selected bones in Pose mode and all bones of selected armatures in other modes.
         const bool posing = scope.Mode == InteractionMode::Pose && scope.Bone;
         for (const auto e : selected) {
             append(e, all);
@@ -153,7 +151,6 @@ void ComputeKeyframes(const state::Registry &r, const ModeScope &scope, std::spa
         const auto *geometry = r.try_get<const ObjectGeometry>(active);
         if (const auto material = geometry ? DisplayedMaterial(r, geometry->Entity) : std::nullopt; material && *material != state::Null) append(*material, all);
     } else if (const auto node = FindActiveNode(r); node != state::Null && r.all_of<Material>(node)) {
-        // An active material node shows its own keys.
         append(node, all);
     }
     SortUnique(frames);
@@ -169,12 +166,12 @@ void ComputeSelectedAncestors(const state::Registry &r, std::span<const state::E
     for (const auto e : r.view<const BoneSelection>()) mark(e);
 }
 
-// Orders names as Blender's outliner sorts them: ignoring case, with runs of digits compared by value and a period before any other character.
+// Match Blender's case-insensitive outliner order with numeric digit runs and periods first.
 int CompareNames(std::string_view a, std::string_view b) {
     const auto at = [](std::string_view s, size_t i) { return i < s.size() ? s[i] : '\0'; };
     const auto digit = [](char c) { return c >= '0' && c <= '9'; };
     const auto lower = [](char c) { return uint8_t(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); };
-    // The difference in leading zeros of the first runs of digits of equal value that have one.
+    // Break numeric ties by the first difference in leading zero count.
     int tiebreaker = 0;
     for (size_t i = 0, j = 0;; ++i, ++j) {
         if (digit(at(a, i)) && digit(at(b, j))) {
@@ -230,7 +227,7 @@ void BuildOutlinerRows(const state::Registry &r, OutlinerRows &out) {
     const auto scene = out.Scene = FrameScene(r);
     out.Rows.clear();
     out.RowOf.assign(r.DocumentCapacity(), UINT32_MAX);
-    // Depth-first, so each open row's subtree follows it with its children in the chosen order.
+    // Keep each open subtree contiguous in depth-first order.
     const bool alphabetical = out.Sort == OutlinerRows::SortKind::Alphabetical;
     std::vector<std::pair<state::Entity, uint32_t>> pending;
     std::vector<std::pair<std::string, state::Entity>> level;
@@ -258,7 +255,7 @@ std::vector<state::Entity> UpdateSelectionState(state::Registry &r) {
     const auto &render_changes = r.Resources.get<const RenderChanges>();
     const auto &mesh_changes = r.Resources.get<const MeshChanges>();
     const auto &animation_changes = r.Resources.get<const AnimationChanges>();
-    // A scene switch or a membership change moves nodes in or out of the aggregates' scene, and a destroyed node leaves every aggregate.
+    // Refresh scene membership on switches and remove destroyed nodes from all aggregates.
     const auto scene = FrameScene(r);
     const bool rescoped = r.get<const OutlinerRows>(state::Document).Scene != scene || state::AnyDocumentChanged(scene_changes.Membership, scene_changes.Destroyed);
     // Selection editing scopes the selection to the edited node's mesh.
@@ -271,7 +268,7 @@ std::vector<state::Entity> UpdateSelectionState(state::Registry &r) {
     const bool primaries_changed = selection || interaction || render_instances;
     const bool roots_changed = selection || interaction || parents;
     const bool flags_changed = primaries_changed || AnyChanged(viewport_changes.EditMode);
-    // A geometry or element selection change alone leaves the selected objects, which only mesh Edit mode's element flags then read.
+    // Only mesh Edit mode flags depend on geometry or element selection changes alone.
     const bool element_flags_changed = AnyChanged(mesh_changes.Geometry) || r.Resources.get<const GpuSceneState>().EditSelectionDirty;
     const bool keyframes_changed = selection || interaction || AnyChanged(animation_changes.Edited, animation_changes.KeyframeSources, mesh_changes.Material, render_changes.ActiveMaterialVariant);
     const bool ancestors_changed = selection || parents;
@@ -280,7 +277,6 @@ std::vector<state::Entity> UpdateSelectionState(state::Registry &r) {
     if (primaries_changed) {
         auto &primaries = r.edit<EditPrimaries>(state::Document);
         auto next = scope.Mode == InteractionMode::Edit ? ComputeEditPrimaries(r) : EditPrimaries{};
-        // A mesh a restore destroyed has no display to change.
         for (const auto &[mesh_entity, object_entity] : primaries.All) {
             if (const auto found = next.All.find(mesh_entity); r.valid(mesh_entity) && (found == next.All.end() || found->second != object_entity)) changed_primaries.push_back(mesh_entity);
         }
@@ -304,7 +300,7 @@ std::vector<state::Entity> UpdateSelectionState(state::Registry &r) {
         ComputeKeyframes(r, scope, selected, r.edit<SelectedKeyframes>(state::Document));
     }
 
-    // The outliner lists document entities only, so a block's publication leaves it.
+    // Block publication leaves the document-only outliner unchanged.
     if (rescoped || state::AnyDocumentChanged(scene_changes.Hierarchy, scene_changes.Names)) BuildOutlinerRows(r, r.edit<OutlinerRows>(state::Document));
     if (ancestors_changed) ComputeSelectedAncestors(r, selected, r.edit<OutlinerRows>(state::Document));
     r.Resources.get<SceneChanges>().Destroyed.clear();

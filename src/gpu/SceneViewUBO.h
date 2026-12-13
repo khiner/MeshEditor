@@ -27,7 +27,7 @@ struct SceneViewUBO {
     uint32_t LightSlot DEFAULT();
     // The link cell bit of each instance slot, or zero for an instance no link excludes.
     uint32_t InstanceLinkSlot DEFAULT(InvalidSlot);
-    // The link cells the environment's shadow link excludes, which environment light passes through.
+    // Environment light passes through excluded shadow link cells.
     uint32_t EnvironmentShadowCells DEFAULT();
     uint32_t UseSceneLightsRender DEFAULT();
     BackfaceCullingMode BackfaceCulling DEFAULT(BackfaceCullingMode::None);
@@ -46,8 +46,7 @@ struct SceneViewUBO {
     vec3 PendingScale DEFAULT();
     float ScreenPixelScale DEFAULT();
     vec2 ViewportSize DEFAULT();
-    // Cluster LOD error threshold in pixels.
-    // Zero selects original geometry.
+    // Cluster LOD error threshold in pixels, with zero for original geometry
     float LodErrorPixels DEFAULT();
     uint32_t EdgeSharpnessSlot DEFAULT();
     uint32_t FaceSharpnessSlot DEFAULT();
@@ -86,34 +85,34 @@ struct SceneViewUBO {
     uint32_t ShowTetWireframe DEFAULT();
     // The stored depth of the view target's plane in an orthographic view.
     float TargetDepth DEFAULT();
-    // An overlay that tests the scene depth in its shader draws at stored depth `depth * EarlyDepthScale + EarlyDepthOffset`, a fixed number of pixel footprints nearer.
-    // The hardware depth test then rejects only its fragments that lie farther than that behind the scene, before their shader runs.
+    // Bias stored depth by a fixed number of pixel footprints toward the camera for overlays with shader depth tests.
+    // Hardware rejects only fragments farther behind the scene than this bias.
     float EarlyDepthScale DEFAULT(1);
     float EarlyDepthOffset DEFAULT();
     uint32_t TransmissionFramebufferSamplerSlot DEFAULT(InvalidSlot);
     uint32_t TransmissionFramebufferMipCount DEFAULT();
     uint32_t UseRealTransmission DEFAULT();
     DebugChannel DebugChannel DEFAULT();
-    // The object id of the camera the view looks through, whose overlay draws only its frame, or zero.
+    // Camera ID for a frame-only overlay, or zero
     uint32_t LookThroughObjectId DEFAULT();
     // The instance flags that pin an instance to original source geometry in this view.
     uint32_t LodPinFlags DEFAULT();
     uint32_t LightTileSlot DEFAULT(InvalidSlot);
     vec2 LightTileViewport DEFAULT();
     uint32_t RayShadowSamples DEFAULT(1u);
-    // The weight of the frame's sample in the means of the raster refinement frames' shadowed light and transparent light, or zero once the means hold every frame's.
+    // Raster refinement sample weight for shadowed and transparent light means, zero after the final sample
     float ShadowSampleWeight DEFAULT();
     uint32_t RayAreaLightSlot DEFAULT(InvalidSlot);
-    // The width of the rows of the view's pixels, which index their pattern words and fragment lists.
+    // Pixel stride for pattern words and fragment lists
     uint32_t PixelWidth DEFAULT();
-    // While a material in view computes inputs: the MaterialPattern of each material by record index, the pattern word buffer, its words per pixel, and the timeline frame and time the programs read.
-    // The listed ray samples' words begin at the ring's first word, and the listed fragments' words at the fragment words' first word.
+    // Index MaterialPattern by record and supply frame and time for computed inputs.
+    // Ray sample words start at the ring base and listed fragment words at the fragment base.
     uint32_t PatternSlot DEFAULT(InvalidSlot);
     uint32_t PatternWordSlot DEFAULT(InvalidSlot);
     uint32_t PatternStride DEFAULT();
     float PatternFrame DEFAULT(), PatternTime DEFAULT();
     uint32_t PatternRing DEFAULT(), PatternFragmentWords DEFAULT();
-    // With fragment lists: their buffer, laid out as `FragmentListHeader` describes, the word of its first entry, and how many entries it holds.
+    // See FragmentListHeader for the buffer layout.
     uint32_t FragmentListSlot DEFAULT(InvalidSlot);
     uint32_t FragmentEntries DEFAULT(), FragmentCapacity DEFAULT();
 };

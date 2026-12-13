@@ -19,13 +19,13 @@ struct NodeThemeColors {
     vec4 Selected{Rgba8(240, 150, 40)};
     vec4 Active{Rgba8(255, 255, 255)};
     vec4 Error{ErrorColor};
-    vec4 Warning{WarningColor}; // A node whose fault leaves its cook unchanged
+    vec4 Warning{WarningColor}; // Fault with unchanged geometry
     vec4 Outline{Rgba8(0, 0, 0)};
     vec4 Hovered{Rgba8(255, 255, 255)};
     vec4 WireHighlight{Rgba8(255, 255, 255)};
     vec4 BoxSelect{Rgba8(100, 140, 220, 40)};
     vec4 BoxSelectBorder{Rgba8(100, 140, 220, 160)};
-    vec4 Dimmed{Rgba8(74, 74, 78)}; // A socket a held wire cannot link with
+    vec4 Dimmed{Rgba8(74, 74, 78)}; // Incompatible wire target
     vec4 DimmedLabel{Rgba8(110, 110, 110)};
     vec4 Chevron{Rgba8(130, 130, 130)};
     vec4 ChevronLinked{Rgba8(220, 220, 220)};
@@ -37,7 +37,7 @@ struct NodeThemeColors {
     vec4 MathTitle{Rgba8(53, 96, 131)};
     vec4 GeneratorsTitle{Rgba8(50, 110, 60)};
     vec4 InstancesTitle{Rgba8(40, 80, 140)};
-    vec4 DisplayedTitle{Rgba8(170, 80, 70)}; // The title of the displayed node
+    vec4 DisplayedTitle{Rgba8(170, 80, 70)};
 
     vec4 GeometrySocket{Rgba8(0, 214, 163)};
     vec4 InstancesSocket{Rgba8(59, 140, 220)};
@@ -52,7 +52,6 @@ struct NodeThemeColors {
     vec4 MixedSocket{Rgba8(150, 150, 190)};
 };
 
-// A node grid cell's side.
 struct CellSize {
     bool FollowFrameHeight{true};
     float Points{21};

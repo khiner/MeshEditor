@@ -10,9 +10,8 @@ struct TimelineRange {
     float Fps{24.f};
 };
 
-// Per-tick state that does not invalidate the physics cache.
-// Reverse plays toward the start frame and wraps to the end frame.
-// PlayStartFrame is the frame playback started from, restored by CancelPlay.
+// Playback changes preserve the physics cache.
+// Reverse wraps to the end frame and CancelPlay restores PlayStartFrame.
 struct TimelinePlayback {
     int CurrentFrame{1};
     int PlayStartFrame{1};
@@ -20,9 +19,8 @@ struct TimelinePlayback {
     bool Reverse{false};
 };
 
-// Frame-step settings for Jump Time by Delta and the arrow-key frame offsets.
-// JumpDelta counts frames, or seconds when JumpInSeconds is set.
-// Wrap keeps stepped frames inside the timeline range.
+// JumpDelta uses frames or seconds according to JumpInSeconds.
+// Wrap keeps keyboard steps within the timeline.
 struct TimelineNavigation {
     float JumpDelta{1.f};
     bool JumpInSeconds{false};

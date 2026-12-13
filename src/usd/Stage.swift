@@ -1,27 +1,25 @@
-// C functions over USDKit with no schema knowledge.
-// The declarations, storage types and handle rules are in StageApi.h.
+// See StageApi.h for C declarations, storage types and handle lifetimes.
 
 import Foundation
 import System
 import USDKit
 
-// A stage and the tables of its prims, attributes and relationships.
 final class StageBox {
     let stage: USDStage
     let authoredLayer: USDLayer
     var prims: [USDPrim]
     var attributes: [USDPrim.Attribute] = []
     var relationships: [USDPrim.Relationship] = []
-    // An in-memory stage whose prim at ScratchPath converts between USDValue and typed values through its root layer fields.
+    // Use root-layer fields at ScratchPath for typed USDValue conversion.
     lazy var scratchStage: USDStage = {
         let stage = USDStage(displayName: "scratch")
         _ = stage.definePrim(at: ScratchPath, type: USDToken())
         return stage
     }()
     var scratchLayer: USDLayer { scratchStage.rootLayer }
-    // The flattened anchor stage, built at its first read once the reader has recorded every prototype, or none where it does not flatten.
+    // Flatten on first read after registering all prototypes.
     lazy var anchor: Anchor? = flattenedAnchor(self)
-    // The first instance read of each prototype, by the prototype's path.
+    // First instance per prototype path
     var prototypeInstances: [String: USDLayer.Path] = [:]
 
     private struct Site: Hashable {
@@ -158,7 +156,6 @@ func object(_ b: StageBox, _ kind: UsdObjectKind, _ index: Int32) -> any USDStag
     }
 }
 
-// The `over` prim spec at the path, created with its missing ancestors.
 func overSpec(_ layer: USDLayer, _ path: USDLayer.Path) -> USDPrim.Spec? {
     if let spec = layer.prim(at: path) { return spec }
     guard let parentPath = path.parent else { return nil }
@@ -169,7 +166,7 @@ func overSpec(_ layer: USDLayer, _ path: USDLayer.Path) -> USDPrim.Spec? {
         guard let parent = overSpec(layer, parentPath) else { return nil }
         created = USDPrim.Spec(parentPrimSpec: parent, name: path.name, specifier: .over, typeName: "")
     }
-    // A prim spec created without a type authors a placeholder type, which an empty value clears.
+    // Clear the placeholder type authored for a typeless prim.
     if let created { layer.setField(at: created.path, name: TypeName, value: USDValue()) }
     return created
 }
@@ -184,7 +181,6 @@ func sendEvent(_ value: String, _ event: UsdValueEvent, _ storage: UsdStorage, _
     value.withUTF8 { sink(context, event, storage, isArray, UnsafeRawPointer($0.baseAddress), Int64($0.count)) }
 }
 
-// Writes a value into the scratch field and reads it back as `T`.
 func convert<T: USDPrim.Attribute.Value>(_ b: StageBox, _ value: USDValue) -> T? {
     b.scratchLayer.setField(at: ScratchPath, name: ScratchField, value: value)
     let converted: T? = T._get(layer: b.scratchLayer, path: ScratchPath, fieldName: ScratchField, defaultValue: nil)
@@ -193,7 +189,6 @@ func convert<T: USDPrim.Attribute.Value>(_ b: StageBox, _ value: USDValue) -> T?
 
 // MARK: Flat values
 
-// Element types whose bytes have the layout of OpenUSD's own types.
 protocol FlatValue: USDPrim.Attribute.Value, USDValueProtocol {}
 extension Bool: FlatValue {}
 extension UInt8: FlatValue {}
@@ -239,17 +234,16 @@ extension FlatValue {
     static var stride: Int { MemoryLayout<Self>.stride }
 }
 
-// A USDArray has OpenUSD's VtArray layout, with the element count in its first word and the data address in its last.
+// USDArray follows VtArray layout with count in the first word and data address in the last.
 func storageAddress<T>(_ array: USDArray<T>) -> UnsafeRawPointer? {
     withUnsafeBytes(of: array) { $0.load(fromByteOffset: 32, as: UnsafeRawPointer?.self) }
 }
 
-// Checks an array built through the public interface against its count word and storage bytes.
 func checkAddressPath<T: FlatValue>(_: T.Type) -> Bool {
     let count = 7
     let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: count * T.stride, alignment: 16)
     defer { bytes.deallocate() }
-    // Every byte holds a valid Bool, a valid pattern for each element type.
+    // Use valid Bool bytes for patterns valid across all element types.
     for i in 0 ..< bytes.count { bytes[i] = UInt8((i / 3 + i / T.stride) & 1) }
     let source = UnsafeRawPointer(bytes.baseAddress!)
     var built = USDArray<T>()
@@ -259,7 +253,7 @@ func checkAddressPath<T: FlatValue>(_: T.Type) -> Bool {
     return memcmp(data, source, count * T.stride) == 0
 }
 
-// The element sizes of StageApi.h are the Swift sizes, and an array's storage address reaches its elements, checked once before any array crosses.
+// Check Swift sizes against StageApi.h and verify array storage addresses once before crossing the interface.
 let AddressPathWorks: Bool = {
     for (storage, type) in FlatTypes {
         precondition(type.size == Int(UsdStorageSize(storage)) && type.stride == type.size, "USD element size mismatch")
@@ -267,7 +261,7 @@ let AddressPathWorks: Bool = {
     return MemoryLayout<USDArray<Float>>.size == 40 && FlatTypes.values.allSatisfy { checkAddressPath($0) }
 }()
 
-// A view of the array's elements, which a copy of the array holds until released.
+// Retain an array copy to keep element addresses valid.
 func view<T: FlatValue>(_ array: USDArray<T>) -> UsdArrayView {
     precondition(AddressPathWorks, "USDArray layout mismatch")
     return UsdArrayView(Holder: Unmanaged.passRetained(array as AnyObject).toOpaque(), Data: storageAddress(array), Count: Int64(array.count))
@@ -300,7 +294,7 @@ func getFlatArray<T: FlatValue>(_: T.Type, _ attribute: USDPrim.Attribute, _ tim
 
 // MARK: Text values
 
-// Element types with no flat layout, sent one element per event.
+// Send non-flat types one element per event.
 protocol TextValue: USDPrim.Attribute.Value, USDValueProtocol {
     func send(_ isArray: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink)
 }
@@ -358,7 +352,6 @@ func getText<T: TextValue>(_: T.Type, _ attribute: USDPrim.Attribute, _ time: US
 
 // MARK: Generic values
 
-// The storage of each OpenUSD value class name a USDValue reports.
 let StorageOfValueName: [String: UsdStorage] = [
     "bool": .bool, "unsigned char": .uChar, "int": .int, "unsigned int": .uInt, "long long": .int64, "unsigned long long": .uInt64,
     "pxr_half::half": .half, "float": .float, "double": .double, "SdfTimeCode": .timeCode,
@@ -369,8 +362,7 @@ let StorageOfValueName: [String: UsdStorage] = [
     "VtDictionary": .dictionary,
 ]
 
-// Sends a value, with a dictionary sent as a Key event before each leaf in key order and nested keys joined by `:`.
-// A leaf of a type with no storage sends one Elements event of storage Unsupported.
+// Send sorted dictionary leaves after colon-separated key paths and one Unsupported Elements event per unsupported leaf.
 func sendValue(_ b: StageBox, _ value: USDValue, _ prefix: String, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) -> Bool {
     let name = value.typeName
     if name.contains("vector<TfToken") {
@@ -380,7 +372,7 @@ func sendValue(_ b: StageBox, _ value: USDValue, _ prefix: String, _ context: Un
         for token in tokens { sendEvent(token.string, .string, .tokenList, true, context, sink) }
         return true
     }
-    // An int64 list op, such as a point instancer's `inactiveIds`, sends the items its operations apply.
+    // Apply int64 list operations before sending items such as inactiveIds.
     if name == "SdfListOp<long long>" {
         guard let operation = value.value(as: USDLayer.ListOperation<Int64>.self) else { return false }
         operation.appliedItems.withUnsafeBufferPointer { sink(context, .elements, .int64, true, $0.baseAddress, Int64($0.count)) }
@@ -410,7 +402,6 @@ func sendValue(_ b: StageBox, _ value: USDValue, _ prefix: String, _ context: Un
 
 @_cdecl("usd_open")
 public func usd_open(_ path: UsdText, _ loadPayloads: Bool, _ selections: UnsafePointer<UsdText>?, _ selectionCount: Int32) -> UnsafeMutableRawPointer? {
-    // The session layer holds the selections, which the stage composes over every opinion of its layers.
     var session: USDLayer?
     if selectionCount > 0 {
         guard let layer = try? USDLayer() else { return nil }
@@ -459,7 +450,7 @@ public func usd_time_codes_per_second(_ stage: UnsafeMutableRawPointer) -> Doubl
 
 @_cdecl("usd_time_code_range")
 public func usd_time_code_range(_ stage: UnsafeMutableRawPointer, _ range: UnsafeMutablePointer<Double>) {
-    // The root layer holds the range as authored, which may run backward, where `USDStage.timeCodeRange` traps.
+    // Use authored root-layer times because reversed ranges trap in USDStage.timeCodeRange.
     let layer = box(stage).stage.rootLayer
     range[0] = layer.startTimeCode?.value ?? 0
     range[1] = layer.endTimeCode?.value ?? 0
@@ -617,7 +608,7 @@ public func usd_metadata(_ stage: UnsafeMutableRawPointer, _ kind: UsdObjectKind
     let b = box(stage)
     let o = object(b, kind, index)
     let field = USDToken(string(key))
-    // A key check and a token read each cost less than the whole metadata dictionary.
+    // Key checks and token reads cost less than fetching the full dictionary.
     guard o.hasAuthoredMetadata(field) else { return false }
     if let token: USDToken = o.metadata(field) { return sendValue(b, USDValue(token), "", context, sink) }
     guard let value = o.allAuthoredMetadata[field] else { return false }
@@ -652,7 +643,7 @@ public func usd_property_authored(_ stage: UnsafeMutableRawPointer, _ kind: UsdO
 
 @_cdecl("usd_time_samples")
 public func usd_time_samples(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdDoublesSink) {
-    // A layer offset with a negative scale reverses the order USDKit gives.
+    // Negative layer scales reverse USDKit sample order.
     let times = box(stage).attributes[Int(attribute)].timeSamples.compactMap(\.value).sorted()
     times.withUnsafeBufferPointer { sink(context, $0.baseAddress, Int64($0.count)) }
 }
@@ -686,14 +677,13 @@ public func usd_array_release(_ holder: UnsafeMutableRawPointer) { Unmanaged<Any
 public func usd_get_text(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ storage: UsdStorage, _ isArray: Bool, _ time: Double, _ atDefault: Bool, _ context: UnsafeMutableRawPointer?, _ sink: UsdValueSink) -> Bool {
     guard let type = TextTypes[storage] else { return false }
     let a = box(stage).attributes[Int(attribute)]
-    // An asset or path expression read at the default time gives an empty value for a blocked or mistyped value, where a read at any other time gives none.
-    // Without time samples, every time reads the default.
+    // At default time USDKit returns empty asset or expression values for blocks and type mismatches.
+    // Other times return absence and resolve the default when unsampled.
     let readsDefaultAtZero = atDefault && (storage == .asset || storage == .pathExpression) && a.timeSamples.isEmpty
     return getText(type, a, readsDefaultAtZero ? USDStage.TimeCode(0) : timeCode(time, atDefault), storage, isArray, context, sink)
 }
 
-// Sends the attribute's default asset path anchored to the layer that authors it, and gives whether it has one.
-// USDKit gives no attribute's authoring layer, and a flattened stage holds each asset path anchored to its layer.
+// Flatten the stage to anchor default asset paths because USDKit omits the authoring layer.
 @_cdecl("usd_anchored_asset")
 public func usd_anchored_asset(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) -> Bool {
     let b = box(stage)
@@ -705,8 +695,7 @@ public func usd_anchored_asset(_ stage: UnsafeMutableRawPointer, _ attribute: In
     return true
 }
 
-// The path of a prim in the stage's layers.
-// A prototype's prims have none, so the path reaches them through an instance of the prototype.
+// Use instance paths for prototype prims absent from the source layers.
 func layerPath(_ b: StageBox, _ path: USDLayer.Path) -> USDLayer.Path? {
     var path = path
     while true {
@@ -718,26 +707,25 @@ func layerPath(_ b: StageBox, _ path: USDLayer.Path) -> USDLayer.Path? {
     }
 }
 
-// The prim whose flattened copy holds a shading prim's asset paths: the material holding the prim, whose connections stay within it, or the prim outside a material.
+// Flatten the enclosing material to preserve internal connections or the prim itself outside materials.
 func shadingScope(_ prim: USDPrim) -> USDPrim {
     var material: USDPrim? = prim
     while let p = material, (p.metadata(TypeName) as USDToken?)?.string != "Material" { material = p.parent }
     return material ?? prim
 }
 
-// A flattened layer holding each shading scope at its own prim under AnchorPath, by the scope's stage path.
 struct Anchor {
     let layer: USDLayer
     let scopes: [String: USDLayer.Path]
 }
 
-// Whether the attribute's default value is an asset path that the resolver does not resolve, such as a relative UDIM path.
+// Include unresolved relative UDIM paths.
 func unresolvedAsset(_ attribute: USDPrim.Attribute) -> Bool {
     guard attribute.typeName.description == "asset", let path = attribute.value(at: .default) as USDLayer.AssetPath? else { return false }
     return !path.authoredPath.isEmpty && (path.resolvedPath ?? "").isEmpty
 }
 
-// An in-memory stage whose prims under AnchorPath reference the shading scope of each shading prim of the stage and its recorded prototypes holding an unresolved asset path, flattened once.
+// Flatten references below AnchorPath once for shading scopes with unresolved assets across stage and registered prototype prims.
 func flattenedAnchor(_ b: StageBox) -> Anchor? {
     var scopes: [String: USDLayer.Path] = [:]
     var text = "#usda 1.0\ndef \"\(AnchorPath.name)\"\n{\n"
@@ -765,7 +753,7 @@ func flattenedAnchor(_ b: StageBox) -> Anchor? {
 public func usd_set_variant_selection(_ stage: UnsafeMutableRawPointer, _ prim: Int32, _ set: UsdText, _ variant: UsdText, _ blocked: UnsafePointer<UsdText>?, _ blockedCount: Int32) -> Bool {
     let b = box(stage)
     guard let spec = overSpec(b.stage.rootLayer, b.prims[Int(prim)].path) else { return false }
-    // The scratch prim builds the selection value, which the over takes in one field write.
+    // Prepare the selection on the scratch prim for a single field write on the over.
     guard let scratch = b.scratchLayer.prim(at: ScratchPath) else { return false }
     for name in scratch.variantSelections.keys { scratch.clearVariantSelection(for: name) }
     for i in 0..<Int(blockedCount) { scratch.blockVariantSelection(for: USDToken(string(blocked![i]))) }
@@ -776,7 +764,6 @@ public func usd_set_variant_selection(_ stage: UnsafeMutableRawPointer, _ prim: 
     b.stage.rootLayer.setField(at: spec.path, name: VariantSelection, value: b.scratchLayer.field(at: ScratchPath, name: VariantSelection) ?? USDValue())
     return true
 }
-
 
 @_cdecl("usd_authored_variant_target")
 public func usd_authored_variant_target(_ stage: UnsafeMutableRawPointer, _ ownerText: UsdText, _ set: UsdText, _ variant: UsdText, _ targetText: UsdText, _ relationship: UsdText, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) -> Bool {

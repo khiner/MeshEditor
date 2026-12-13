@@ -10,9 +10,7 @@ struct AcousticMaterial {
 
     bool operator==(const AcousticMaterial &) const = default;
 };
-// Ranges cover the acoustic material presets with headroom.
-// Limit Poisson ratio below 0.5 to keep Lame's lambda finite.
-// Set the beta floor above the logarithmic slider's zero epsilon.
+// Keep Poisson's ratio below 0.5 for finite Lamé lambda and beta above the log slider's zero epsilon.
 template<> inline constexpr field::SpecTable<AcousticMaterialProperties> Specs<AcousticMaterialProperties>{
     {&AcousticMaterialProperties::Density, {.Min = 1, .Max = 25000, .Unit = FieldUnit::KilogramsPerCubicMeter, .Label = "Density", .Help = "Mass per unit volume"}},
     {&AcousticMaterialProperties::YoungModulus, {.Min = 1e5, .Max = 1e12, .Unit = FieldUnit::Pascals, .Scale = FieldScale::Logarithmic, .Label = "Young's modulus", .Format = "%.3g", .Help = "Stiffness in tension. Higher values raise every mode frequency."}},
@@ -21,8 +19,7 @@ template<> inline constexpr field::SpecTable<AcousticMaterialProperties> Specs<A
     {&AcousticMaterialProperties::Beta, {.Min = 1e-9, .Max = 1e-4, .Unit = FieldUnit::Seconds, .Scale = FieldScale::Logarithmic, .Label = "Rayleigh beta", .Format = "%.3g", .Help = "Stiffness-proportional Rayleigh damping coefficient. Mostly damps high frequencies."}},
 };
 
-// Material presets from KleinPAT, Table 4.
-// https://graphics.stanford.edu/projects/kleinpat/assets/mfpat_opt.pdf
+// Material presets from KleinPAT Table 4 at https://graphics.stanford.edu/projects/kleinpat/assets/mfpat_opt.pdf
 
 namespace materials::acoustic {
 constexpr AcousticMaterial
@@ -36,7 +33,6 @@ constexpr AcousticMaterial
 
 constexpr std::array All{Ceramic, Glass, Wood, Plastic, Iron, Polycarbonate, Steel};
 
-// The material with this name, or null.
 inline const AcousticMaterial *Find(std::string_view name) {
     for (const auto &m : All) {
         if (m.Name == name) return &m;

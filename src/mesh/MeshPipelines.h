@@ -8,7 +8,6 @@
 #include <mutex>
 #include <thread>
 
-// Each shader file's passes form contiguous enumerator ranges, which MeshPipelines.cpp maps to the file.
 enum class MeshPass : uint16_t {
     ConnectivityFaces,
     ConnectivityInit,
@@ -318,7 +317,6 @@ enum class MeshPass : uint16_t {
     Count,
 };
 
-// The kernel a pass runs.
 mtl::FunctionRef PassFunction(MeshPass);
 
 struct MeshPipelines {
@@ -332,7 +330,6 @@ struct MeshPipelines {
     std::jthread PrewarmWorker;
 };
 
-// The registry's mesh pipelines, created on first use, where each pass compiles when first requested.
+// Create pipelines on first use.
 MeshPipelines &GetMeshPipelines(state::Registry &);
-// The pipelines a registry whose meshes have shaded already holds.
 const MeshPipelines &GetMeshPipelines(const state::Registry &);

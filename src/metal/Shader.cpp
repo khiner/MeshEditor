@@ -39,7 +39,6 @@ void ComputePipeline::Bind(ComputeEncoder encoder) const {
 }
 
 namespace {
-// A set archive not loaded for this long is deleted.
 constexpr std::chrono::days SetArchiveLifetime{30};
 
 const char *ErrorText(const NS::Error *error) { return error ? error->localizedDescription()->utf8String() : "unknown"; }
@@ -95,7 +94,7 @@ NS::SharedPtr<MTL4::FunctionDescriptor> MakeFunctionDescriptor(LibraryCache &cac
     auto function = NS::TransferPtr(MTL4::LibraryFunctionDescriptor::alloc()->init());
     function->setName(Str(ref.Name).get());
     function->setLibrary(library);
-    // A function whose library declares function constants builds a pipeline only once specialized, with or without values.
+    // Specialize functions from libraries declaring constants even when passing no values.
     const auto values = MakeConstantValues(ref);
     auto specialized = NS::TransferPtr(MTL4::SpecializedFunctionDescriptor::alloc()->init());
     specialized->setFunctionDescriptor(function.get());
@@ -103,7 +102,7 @@ NS::SharedPtr<MTL4::FunctionDescriptor> MakeFunctionDescriptor(LibraryCache &cac
     return specialized;
 }
 
-// The descriptor that links the intersection function of `ref` into its pipeline, or empty when it has none.
+// Return an empty descriptor when ref has no intersection function.
 NS::SharedPtr<MTL4::StaticLinkingDescriptor> MakeIntersectionLinking(LibraryCache &cache, const FunctionRef &ref) {
     if (ref.Intersection.empty()) return {};
     auto function = ref;
@@ -113,8 +112,7 @@ NS::SharedPtr<MTL4::StaticLinkingDescriptor> MakeIntersectionLinking(LibraryCach
     return linking;
 }
 
-// The table of the intersection function of `ref` in its pipeline `state`, at the `stage` a render pipeline gives.
-// A table joins the residency set, which only the thread that binds pipelines changes.
+// Modify residency for new tables only on the pipeline binding thread.
 std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> MakeIntersectionTable(const LibraryCache &cache, const FunctionRef &ref, auto *state, auto... stage) {
     if (ref.Intersection.empty() || !cache.BindsPipelines()) return {};
     const auto descriptor = NS::TransferPtr(MTL::IntersectionFunctionTableDescriptor::alloc()->init());
@@ -124,7 +122,7 @@ std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> MakeIntersection
     return std::make_shared<const Resident<MTL::IntersectionFunctionTable>>(cache.Ctx, std::move(table));
 }
 
-// The archive at `path`, or empty for a path without a file or with one Metal does not accept.
+// Return an empty archive for a missing or rejected file.
 NS::SharedPtr<MTL4::Archive> OpenArchive(const Context &ctx, const std::filesystem::path &path) {
     std::error_code ec;
     if (path.empty() || !std::filesystem::exists(path, ec)) return {};
@@ -132,9 +130,9 @@ NS::SharedPtr<MTL4::Archive> OpenArchive(const Context &ctx, const std::filesyst
     return NS::TransferPtr(ctx.Device->newArchive(NS::URL::fileURLWithPath(Str(path.string()).get()), &error));
 }
 
-// Metal builds a serializer's capture in a directory under the user cache and never removes it.
-// The first captured pipeline creates the directory, and a private method of the capture's binary archive reports its path.
-// The result is empty unless the reported path has the shape of a capture directory.
+// Remove Metal's capture directory from the user cache after use.
+// Read the private binary archive path after the first pipeline creates its directory.
+// Accept only paths matching a capture directory.
 std::filesystem::path CaptureDirectory(MTL4::PipelineDataSetSerializer *serializer) {
     const auto send = [](void *object, const char *name, auto... args) -> void * {
         auto *const selector = sel_registerName(name);
@@ -163,12 +161,12 @@ LibraryCache::LibraryCache(const Context &ctx, std::filesystem::path shaders_dir
     auto opened = OpenArchive(Ctx, ArchivePath);
     const auto compiler_descriptor = NS::TransferPtr(MTL4::CompilerDescriptor::alloc()->init());
     if (Mode == ArchiveMode::Write) {
-        // A compiler with a serializer reads the system compile cache but never adds to it.
+        // Use the system compile cache read-only with a serializer.
         const auto serializer_descriptor = NS::TransferPtr(MTL4::PipelineDataSetSerializerDescriptor::alloc()->init());
         serializer_descriptor->setConfiguration(MTL4::PipelineDataSetSerializerConfigurationCaptureBinaries);
         Serializer = NS::TransferPtr(Ctx.Device->newPipelineDataSetSerializer(serializer_descriptor.get()));
         compiler_descriptor->setPipelineDataSetSerializer(Serializer.get());
-        // The serializer captures pipelines the compiler takes from a lookup archive.
+        // Include pipelines loaded from a lookup archive in the capture.
         if (opened) {
             Lookup = NS::TransferPtr(MTL4::CompilerTaskOptions::alloc()->init());
             Lookup->setLookupArchives(NS::Array::array(opened.get()));
@@ -190,7 +188,7 @@ bool LibraryCache::LoadSet(std::string_view name, const std::function<void()> &c
     SetArchive = OpenArchive(Ctx, path);
     LoadingSet = true;
     Absent = false;
-    // A set whose creation fails counts as absent, and its compile reports the error.
+    // Treat set creation errors as misses and report them during compilation.
     try {
         create();
     } catch (...) {
@@ -227,7 +225,6 @@ std::unique_ptr<LibraryCache> LibraryCache::PrewarmCache() const {
 LibraryCache::~LibraryCache() {
     const AutoreleaseScope pool;
     for (auto &compile : Compiles) compile.wait();
-    // Removes the capture of pipelines created since the last write.
     if (Serializer) {
         std::error_code ec;
         std::filesystem::remove_all(CaptureDirectory(Serializer.get()), ec);
@@ -257,7 +254,7 @@ bool LibraryCache::WriteArchive() {
     return saved;
 }
 
-// A synchronous compile on a worker thread, since the compiler's asynchronous calls crash in its connection queue.
+// Compile synchronously on a worker to avoid connection queue crashes from asynchronous compilation.
 void LibraryCache::CompileInBackground(MTL4::ComputePipelineDescriptor *descriptor, std::string what) {
     auto *task = new std::packaged_task<std::string()>([compiler = Compiler, options = Lookup, descriptor = NS::RetainPtr(descriptor), what = std::move(what)] {
         const AutoreleaseScope pool;
@@ -328,7 +325,7 @@ MTL::Library *LibraryCache::Get(const std::filesystem::path &relative_path, cons
 
 namespace {
 // `set_primary` installs the vertex or mesh function and its stage settings on the descriptor.
-// A pipeline whose fragment stage links `fragment_functions` compiles with them, outside the archive.
+// Compile linked fragment functions outside the archive.
 template<typename Descriptor>
 RenderPipeline MakeRenderPipeline(
     LibraryCache &cache, const FunctionRef &primary, const std::optional<FunctionRef> &fragment, const PassFormats &formats,
@@ -359,7 +356,7 @@ RenderPipeline MakeRenderPipeline(
             cache.NotePipelineAbsent();
             return {};
         }
-        // Render pipelines compile in turn, since concurrent ones corrupt the archive's serialization.
+        // Serialize render pipeline compilation to prevent archive corruption.
         state = NS::TransferPtr(cache.PipelineCompiler()->newRenderPipelineState(descriptor.get(), cache.CompileOptions(), &error));
     }
     if (!state) throw std::runtime_error(std::format("Failed to create the {} pipeline for '{}':\n{}", family, primary.Name, ErrorText(error)));

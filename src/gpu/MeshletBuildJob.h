@@ -3,7 +3,7 @@
 #include "gpu/ElementWork.h"
 #include "gpu/MeshRecord.h"
 
-// A tile can fill eight 48-triangle meshlets without forcing a short final cluster.
+// Fill eight 48-triangle meshlets per tile to avoid a short final cluster.
 // Its 1,152 corner keys fit the shared-memory construction workspace.
 GPU_CONSTANT uint32_t MeshletBuildTileElements = 384u;
 GPU_CONSTANT uint32_t MeshletBuildTileRecords = (MeshletBuildTileElements + 20u) / 21u;
@@ -29,7 +29,7 @@ struct MeshletBuildJob {
     uint32_t TileCountsOffset DEFAULT();
     uint32_t RecordScratchOffset DEFAULT();
     uint32_t VertexScratchOffset DEFAULT();
-    // The pool positions the job's payload runs fill, and their offsets within the payload ranges its records index.
+    // Pool positions and offsets relative to each record's payload range
     uint32_t TriangleAddress DEFAULT(), TriangleOffset DEFAULT();
     uint32_t LocalTriangleAddress DEFAULT(), LocalTriangleOffset DEFAULT();
     uint32_t VertexAddress DEFAULT(), VertexOffset DEFAULT();

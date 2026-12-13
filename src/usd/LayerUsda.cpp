@@ -6,7 +6,7 @@
 #include <cmath>
 #include <format>
 
-// The text format of the AOUSD Core Specification 1.0.1, section 16.2, with each number in the shortest form that reads back as it is.
+// Write shortest round-trip numerals per AOUSD Core 1.0.1 §16.2.
 namespace usd {
 namespace {
 struct Printer {
@@ -39,7 +39,7 @@ struct Printer {
         }
         Out.push_back('"');
     }
-    // An asset path that holds `@` takes triple delimiters, within which each `@@@` is escaped.
+    // Triple-delimit paths containing @ and escape each embedded @@@.
     void Asset(std::string_view s) {
         if (!s.contains('@')) return Out.append("@").append(s).append("@"), void();
         Out.append("@@@");
@@ -50,7 +50,6 @@ struct Printer {
         Out.append("@@@");
     }
     void Path(std::string_view p) { Out.append("<").append(p).append(">"); }
-    // The `count` elements that `each` writes by index, separated by commas between the open and close characters.
     void List(char open, char close, size_t count, auto &&each) {
         Out.push_back(open);
         for (size_t i = 0; i < count; ++i) {
@@ -60,7 +59,7 @@ struct Printer {
         Out.push_back(close);
     }
 
-    // One flat element, with a quaternion's real part first.
+    // Write quaternion real components first.
     void Element(Storage type, const std::byte *e) {
         const auto read = [&]<typename T>(size_t i) {
             T v;
@@ -127,12 +126,10 @@ struct Printer {
         if (const auto *a = std::get_if<ArrayValue>(&d)) return Flat(a->Type, a->Bytes.get(), a->Count, true);
         Print(std::get<Value>(d));
     }
-    // A metadata value, with booleans as words.
     void PrintMetadata(const Value &v) {
         if (v.Type == UsdStorageBool && !v.IsArray) return Out.append(v.Bytes[0] != std::byte{0} ? "true" : "false"), void();
         Print(v);
     }
-    // A dictionary of the `:` separated leaf paths, nested by their keys, with each entry typed.
     void Dictionary(const std::map<std::string, Value> &entries) {
         const auto write = [&](this const auto &self, const DictionaryTree &tree) -> void {
             Out.append("{\n");
@@ -168,7 +165,7 @@ struct Printer {
     }
     void Arcs(std::span<const ArcTarget> arcs) {
         List('[', ']', arcs.size(), [&](size_t i) {
-            // An arc within the layer writes its path even where empty, which targets the default prim.
+            // Write empty paths for internal arcs targeting the default prim.
             if (!arcs[i].Asset.empty()) Asset(arcs[i].Asset);
             if (arcs[i].Asset.empty() || !arcs[i].PrimPath.empty()) Path(arcs[i].PrimPath);
         });
@@ -177,7 +174,6 @@ struct Printer {
         List('[', ']', strings.size(), [&](size_t i) { Quoted(strings[i]); });
     }
 
-    // Writes metadata lines in parentheses, or nothing where there are none.
     void MetadataBlock(auto &&lines) {
         std::string body;
         std::swap(body, Out);
@@ -196,8 +192,7 @@ struct Printer {
         value();
         Out.push_back('\n');
     }
-    // Order metadata is a reorder statement of the body instead.
-    // A comment is a bare string.
+    // Write order metadata as a body reorder statement and comments as bare strings.
     void Metadata(const std::map<std::string, Value> &metadata) {
         for (const auto &[key, value] : metadata) {
             if (key == "comment") {
@@ -290,7 +285,6 @@ struct Printer {
         MetadataBlock([&] { Metadata(spec.Metadata); });
         Out.push_back('\n');
     }
-    // The properties, prims and variant sets of a prim or variant.
     void Body(const Layer &layer, const Spec &spec) {
         Indent();
         Out.append("{\n");
@@ -345,7 +339,7 @@ struct Printer {
 
 bool WriteUsda(const Layer &layer, const std::filesystem::path &path) {
     Printer t;
-    // The header is a line of its own, which the layer metadata follows.
+    // Keep the header on a separate line before metadata.
     t.Out.append("#usda 1.0\n");
     const auto &root = layer.Specs.front();
     t.MetadataBlock([&] { t.Metadata(root.Metadata); });

@@ -15,7 +15,6 @@ namespace {
 constexpr uint32_t Width{16};
 using Float4 = std::array<float, 4>;
 
-// Every driver evaluates program `y` at `Width` elements `x`.
 constexpr std::string_view DriverSource{R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -51,7 +50,7 @@ inline float4 Twice(float4 x) { return x * 2.0f; }
 
 struct ProgramCase {
     std::string Body;
-    std::function<float(Float4, size_t)> Host; // Component `i` of the result
+    std::function<float(Float4, size_t)> Host;
 };
 
 std::vector<ProgramCase> Cases() {
@@ -64,7 +63,7 @@ std::vector<ProgramCase> Cases() {
         cases.push_back({std::format("return select(x, -x * {}.0f, x < 0.0f);", k), [f](Float4 x, size_t i) { return x[i] < 0.f ? -x[i] * f : x[i]; }});
         cases.push_back({std::format("return sqrt(abs(x) + {}.0f);", k), [f](Float4 x, size_t i) { return std::sqrt(std::abs(x[i]) + f); }});
     }
-    // A repeated source shares the program of its first occurrence.
+    // Repeated sources must share the original program.
     cases.push_back(cases.front());
     return cases;
 }
@@ -117,7 +116,7 @@ const boost::ut::suite Programs = [] {
             return mtl::MakeRenderPipeline(cache, {.Path = "Drivers.metal", .Name = "FullScreenVertex"}, mtl::FunctionRef{.Path = "Drivers.metal", .Name = "RenderDriver", .BinaryLinking = true}, {{MTL::PixelFormatRGBA32Float}}, {}, {}, functions);
         };
 
-        // The second cache serves both driver pipelines from the archive the first cache writes.
+        // Load both driver pipelines from the first cache's archive.
         {
             mtl::LibraryCache compiled{ctx, dir.Path, archive, mtl::ArchiveMode::Write};
             compute(compiled);
@@ -134,7 +133,7 @@ const boost::ut::suite Programs = [] {
             drivers.emplace_back([&ctx, &compute_driver](uint32_t count) { return Run(ctx, compute_driver, count); });
             drivers.emplace_back([&ctx, &render_driver](uint32_t count) { return Run(ctx, render_driver, count); });
         };
-        // The first drivers register before any program, from the archive, and the second after the first batch.
+        // Register drivers both before any program and after the first batch.
         add_drivers();
         expect(archived.ArchiveHitCount() == 2u);
 

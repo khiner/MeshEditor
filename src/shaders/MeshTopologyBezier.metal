@@ -1,6 +1,6 @@
 #pragma once
 // Manifold's smooth patches over the source mesh.
-// Each halfedge takes a circular tangent at its start from the derived corner normals, creased where a vertex's corner normals differ.
+// Derive circular start tangents from corner normals and crease at discontinuities.
 #include "MeshTopologyContext.metal"
 
 constant float BezierMissingNormal = -3.f;
@@ -101,7 +101,6 @@ inline float3 Bezier2D(float3 c0, float3 c1, float3 c2, float3 c3, float4 tx0, f
     return BezierPoint(bez, y);
 }
 
-// The tangents per source halfedge, at the halfedge's start along it, and whether each is fixed.
 struct BezierTangents {
     device packed_float4 *Tangent;
     device uint *Fixed;
@@ -124,24 +123,23 @@ inline float3 BezierFaceNormal(TopoContext ctx, device const MeshTopologyJob &jo
 }
 inline float3 BezierNormalAt(TopoContext ctx, device const MeshTopologyJob &job, uint h) { return TopoDerivedCornerNormal(ctx, ctx.Pc.Source, job.SrcLayers, ctx.Src(job), ctx.SrcPrev(job, h)); }
 inline float3 BezierEdge(TopoContext ctx, device const MeshTopologyJob &job, uint h) { return ctx.SrcPosition(job, BezierEnd(ctx, job, h)) - ctx.SrcPosition(job, ctx.SrcFrom(job, h)); }
-// The circular tangent along `edge` in the plane of `normal`, where `edge_normal` sums the normals of the faces at the edge.
+// Return the circular tangent along edge in the plane of normal, given the sum of incident face normals in edge_normal.
 inline float4 BezierTangentFromNormal(float3 normal, float3 edge, float3 edge_normal) {
     const float3 bi_tangent = dot(normal, edge_normal) < 0.f ? cross(edge_normal, edge) : cross(normal, edge);
     return BezierCircularTangent(cross(bi_tangent, normal), edge);
 }
-// The edge normal of halfedge `h` sums its face's normal and its opposite's, or is its face's normal alone at a boundary.
+// Sum adjacent normals or use the single incident normal on boundaries.
 inline float4 BezierTangentFromNormal(TopoContext ctx, device const MeshTopologyJob &job, float3 normal, uint h) {
     const uint opposite = ctx.SrcOpposite(job, h);
     return BezierTangentFromNormal(normal, BezierEdge(ctx, job, h), BezierFaceNormal(ctx, job, h) + (opposite == InvalidOffset ? float3(0.f) : BezierFaceNormal(ctx, job, opposite)));
 }
 
-// Each vertex's halfedges take circular tangents constrained to their corner normals.
-// A tangent is fixed where two normals meet in a crease, and tangents align across a lone flat face.
-// Manifold's meshes have no boundary, so each halfedge leaving a vertex on a boundary edge takes the tangent of the vertex normal, unfixed.
+// Fix tangents at creases and align them across isolated flat faces.
+// Extend Manifold to boundary edges with unfixed vertex-normal tangents.
 kernel void TopologyTangents(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(v);
     if (v >= job.SrcVertexCount) return;
-    // The walk starts at the halfedge leaving the vertex after its first face corner, and a vertex of only wire corners has no tangent.
+    // Start after the first face corner and skip vertices with only wire corners.
     const uint2 fan = ctx.SrcFan(job, v);
     const uint first = ctx.SrcFaceCornerAt(job, v);
     if (first == InvalidOffset) return;
@@ -238,14 +236,14 @@ kernel void TopologyTangents(TOPOLOGY_ARGS) {
     }
 }
 
-// A tangent's angle from the first tangent around the approximate normal, or a full turn for the first tangent itself.
+// Measure rotation about the approximate normal from the first tangent, assigning that tangent a full turn.
 inline float BezierTurn(float3 tangent, float3 first_tangent, float3 approx_normal, bool first) {
     if (first) return 2.f * M_PI_F;
     const float angle = BezierAngle(tangent, first_tangent);
     return dot(approx_normal, cross(tangent, first_tangent)) < 0.f ? 2.f * M_PI_F - angle : angle;
 }
 
-// Each fixed halfedge spreads the tangents after it, up to the next fixed one, so their angles share the ratios of the angles between the edges.
+// Distribute tangents between fixed endpoints in proportion to edge angles.
 // A wire halfedge has no tangent.
 kernel void TopologyTangentsDistribute(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(hi);
@@ -324,9 +322,9 @@ kernel void TopologyTangentsDistribute(TOPOLOGY_ARGS) {
 inline float3 BezierInterpolate(TopoContext ctx, device const MeshTopologyJob &job, uint2 range, float4 uvw) {
     const BezierTangents tangents = TopoTangents(ctx, job);
     const uint n = range.y - range.x;
-    // Manifold's halfedge i leaves corner i, which is the halfedge arriving at corner i + 1.
+    // Manifold indexes halfedges by the starting corner i and MeshEditor by the ending corner i + 1.
     const auto leaving = [&](uint i) { return range.x + (i + 1u) % n; };
-    // The tangent at halfedge `h`'s end back along it: its opposite's, or at a boundary edge the tangent of the end vertex's normal.
+    // Use the opposite tangent or the end vertex's normal-based tangent on boundaries.
     const auto back = [&](uint h) {
         const uint opposite = ctx.SrcOpposite(job, h);
         if (opposite != InvalidOffset) return tangents.Get(opposite);

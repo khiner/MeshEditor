@@ -1,61 +1,96 @@
 # Architecture & engineering policies
 
+## Platform and memory
+
 - Target Apple Silicon on macOS 27 or later.
-    - Use host-visible unified-memory buffers for direct CPU/GPU writes.
-    - Store each GPU-readable live value exactly once, in its UMA buffer.
-      Capture changed pages before in-place CPU or GPU writes.
-    - A buffer that outlives one operation is canonical, whether its data is Persistent or Derived, because a canonical buffer grows in place.
-      A workspace buffer is only for scratch that one operation creates and discards.
-- A mesh entity's geometry is the cook of its `GeometryGraph`, so operators edit meshes only by appending or changing nodes.
-- A scene subgraph is placed by an Instance, or once per point by an Instance on Points node, which can also place a mesh once per point.
-  Each document object that places owns a block of Derived entities, one for each node of what it places at each of its placements.
-  The nodes list a node for the placement of an Instance on Points node, and every placed object and part of the subgraph at any depth, with nested port values applied below their node.
-  The entity of node `k` at placement `p` is the block's entity `k × placements + p`, so each node's entities form one run, and a placed entity is never in a file, in history or in an action payload.
-  A placed entity shows its source's values and stores only Derived values: its render instance, the values whose references map to the entities of its placement, the fields that port values set, and the state systems derive for it.
-  Its parent and children follow from its block's nodes.
-  A drawing node's entities hold one run of instance slots in placement order, and each slot records the entity that owns it.
-  The blocks' slots draw first, by the ID of their object and then by placement and node, and the document entities' slots draw after them by ID, so the document gives the drawing order.
-  The placements of an Instance on Points node are a Persistent record on its mesh, and the entity of a placement takes the placement's transform as its local transform.
-  A selected placement is an index in its object's placement selection, which selects no object.
-  A placed entity is never selected or active, since the selection actions select the object or placement it stands for, and the source's bone holds the selection of a placed bone.
-  A placed object draws hidden where its source is hidden or where the object placing it draws hidden, and its parent inside its subgraph does not hide it, since `Hidden` holds each object's visibility in its own scene.
-- UI and event code emits actions whose `Apply` handlers mutate document state.
-    - Direct writes are also permitted in Derived or reactive systems, engine/GPU write-back, and background-worker continuations.
-- One `mtl::Gpu` per process owns the device-lifetime resources: the context and queue, shader libraries, pipelines and programs.
-  Every registry borrows it, so registries share one queue and each pipeline compiles once.
-- `state::Registry` owns entity allocation, native component pages, domain resources, and dirty sets.
-    - A registry can draw another registry's materials in place: it borrows that registry's bindless set, material records, textures and environments, holds none of its own, and never writes them.
-      Its pattern records are its own, since they resolve named attributes on its own meshes.
-    - Component and resource access uses fixed compile-time schema slots, with no runtime type lookup.
-    - Keep component definitions, registration, and encoding in their owning domain TUs.
-    - Each component is Persistent, Workspace, or Derived, declared in its domain's snapshot registration.
-      Workspace components belong to the Persistent component that defines their entity's kind, are emplaced and removed with it, and belong to the identity through its returns from history.
-      A fresh identity starts from defaults.
-      Every recorded action references the workspace page version captured before it runs; document navigation leaves the live workspace in place.
-      Action payloads contain intent, and execution reads document state and the captured workspace.
-    - Reads return const values.
-      Use `edit` to capture before a write, or `patch` to also publish an update.
-      Mutable views capture each value they expose; use const views for reading.
-    - Create/update/destroy publish lifecycle changes.
-      Destroy handlers observe the old value.
-      A scene reset drops components without handlers, and each resource holding scene state declares `Reset(T &, Registry &)` to restore its post-init state.
-      Managed dirty sets discard destroyed identities; explicit removal trackers retain them until consumed.
-    - An entity with a base shows each value of a shown type that it does not store, and holds no bytes for it.
-      Reads, views and change events give the base's value, and a base's events repeat to the entities that show its value: to the dirty sets by page, and to the handlers that observe shown values.
-      A block gives bases: a run of Derived entities that its owner creates and destroys together, which repeats a list of bases, so a placed entity stores only the values that differ from its source's.
-      `store` gives an entity its own value, and `remove` returns it to the shown one.
-      Each block records its bases, and each base records its places in the blocks in one of the registry's paged tables, so the relation costs what its occupied pages cost.
-      A base value never changes in place, and `store` replaces it.
-      Capture, history, serialization and workspace pages hold stored values of document entities only.
-    - History owns native copies of changed CPU records and shares unchanged trie branches.
-      Serialization is for hashes and persistent records, not hot value installation.
-    - Entity generation/free-list state is versioned once.
-      Exhausted generations retire their slot.
-      A Derived entity's generation is unversioned and wraps, since no file, history or payload holds its ID.
-      Navigation and reset advance a separate epoch used to reject stale worker results.
-- Use ordered containers in Persistent components.
-- `Project::AfterRestore()` reconciles Derived state and must not mutate Persistent state.
-- After any committed action, a cold restore and a replay of the history, each with the live workspace applied, reproduce document and workspace state exactly. Rasterized viewport and composed UI pixels also reproduce exactly. A rasterized image is a function of document, workspace and refinement frame, and replay checks compare images at their last refinement frame. Ray-traced viewport pixels, and composed application images containing those viewports, are excluded from exact pixel replay checks: temporal rendering history is Derived state and may reset on restoration. Validate ray-traced image quality, convergence, history rejection, and performance separately.
-- MeshEditor-owned files and records use one unversioned current format.
-  Keep no schema revision fields, schema compatibility checks, legacy readers, migrations, or old-format tests.
-  Imported formats follow their external specifications.
+- Use host-visible unified-memory buffers for direct CPU and GPU writes.
+  Store each live GPU-readable value exactly once in its buffer.
+  Capture affected pages before in-place CPU or GPU writes.
+- Treat every buffer that outlives one operation as canonical, whether its data is Persistent or Derived.
+  Grow canonical buffers in place.
+  Use workspace buffers only for scratch data created and discarded within one operation.
+- Create one `mtl::Gpu` per process to own the context, queue, shader libraries, pipelines and programs for the device lifetime.
+  Every registry borrows that `mtl::Gpu` and uses the same queue.
+  Compile each pipeline once.
+
+## Geometry and placement
+
+- Derive each mesh's geometry by evaluating its `GeometryGraph`.
+  Operators edit meshes only by appending or changing nodes.
+- Use Instance to place a scene subgraph and Instance on Points to place a subgraph or mesh at each point.
+  Store Instance on Points placements as a Persistent record on the mesh.
+  Use each placement's transform as the local transform of its placement entity.
+- Each document object that places a mesh or subgraph owns a contiguous block of Derived entities, one per node per placement.
+  The owner creates and destroys the entire block as a unit.
+  Include the placement node for Instance on Points and every placed object and part at every depth.
+  Derive parent and child relationships from the block nodes and apply nested port values below their node.
+- Use block offset `k × placements + p` for the entity of node `k` at placement `p`.
+  Each node's entities occupy one contiguous range.
+  Allocate one contiguous run of instance slots per drawing node in placement order and record the owning entity in each slot.
+  Draw block slots first by owner ID, then by placement and node.
+  Draw document entity slots afterward in entity ID order.
+- Placed entities inherit source values and store only Derived values that differ from the source.
+  These include render instances, values with references remapped to entities in the same placement, fields set by ports and system-derived state.
+  Exclude placed entities from files, history and action payloads.
+- Selection actions select the object or placement that a placed entity represents.
+  A placed entity can never be selected or active.
+  Record placement indices in the object's placement selection without selecting any object.
+  Record placed bone selection on the source bone.
+- Hide a placed object if its source or any instancer in its placement hierarchy is hidden.
+  Ignore parent visibility within the subgraph unless the parent also places the child.
+  `Hidden` records each object's visibility in its own scene.
+
+## Registry and components
+
+- `state::Registry` owns entity allocation, native component pages, domain resources and dirty sets.
+  Access components and resources through fixed compile-time schema slots without runtime type lookup.
+  Keep component definitions, registration and encoding in the owning domain's translation units.
+- A registry that draws another registry's materials borrows the owner's bindless set, material records, textures and environments read-only.
+  The borrowing registry owns none of these resources.
+  It owns its pattern records to resolve named attributes on its own meshes.
+- Declare each component as Persistent, Workspace or Derived in its domain's snapshot registration.
+  Use ordered containers in Persistent components.
+  The Persistent component that defines an entity's kind owns its Workspace components.
+  Create and remove them together.
+  Preserve Workspace values for each identity across history navigation and use defaults for fresh identities.
+- Return const values for reads and use const views for iteration without capture.
+  Use `edit` to capture before writing or `patch` to publish an update as well.
+  Mutable views capture every exposed value.
+- Publish create, update and destroy events and expose the old value to destroy handlers.
+  Scene reset discards components without handlers.
+  Each resource with scene state must declare `Reset(T &, Registry &)` to restore its post-initialization state.
+  Managed dirty sets drop destroyed identities and explicit removal trackers retain them until consumed.
+- Record each block's list of base entities and reuse it across placements.
+  Use paged registry tables to index each base's positions across blocks with storage proportional to occupied pages.
+- For types marked `state::Shown`, an entity inherits its base's value unless it stores a local override.
+  Inherited values occupy no local storage.
+  Reads, views and change events expose the base value for each entity that inherits it.
+  Forward base events for those entities to dirty sets by page and to handlers observing shown values.
+  Use `store` for a local override and `remove` to resume inheritance.
+  Replace base values through `store` and prohibit in-place mutation.
+
+## Actions, history and replay
+
+- UI and event code emit actions whose `Apply` handlers mutate the document.
+  Allow direct writes in Derived or reactive systems, engine or GPU write-back and background-worker continuations.
+- Store intent in each action payload.
+  Each recorded action references the workspace page version captured before execution.
+  Execute against the document and captured workspace.
+  Preserve the live workspace during document navigation.
+- Restrict capture, history, serialization and workspace pages to stored values of document entities.
+  History owns native copies of changed CPU records and shares unchanged trie branches.
+  Install native values directly and reserve serialization for hashes and persistent records.
+- Version document entity generations and the free list once and retire each slot when its generation is exhausted.
+  Derived entity generations are unversioned and wrap because files, history and action payloads never contain Derived entity IDs.
+  Advance a separate epoch on navigation and reset to reject stale worker results.
+- `Project::AfterRestore()` reconciles Derived state and must never mutate Persistent state.
+- After every committed action, both cold restore and history replay must reproduce document and workspace state exactly.
+  Apply the live workspace in both cases.
+  Both must also reproduce rasterized viewport and composed UI pixels exactly at the last refinement frame.
+  Raster output depends only on the document, workspace and refinement frame.
+- Exclude ray-traced viewports and application images containing them from exact pixel checks.
+  Temporal rendering history is Derived state and may reset on restore.
+  Validate ray-traced quality, convergence, history rejection and performance separately.
+- Use one unversioned current format for MeshEditor-owned files and records.
+  Keep no schema revision fields, schema compatibility checks, legacy readers, migrations or old-format tests.
+  Follow external specifications for imported formats.

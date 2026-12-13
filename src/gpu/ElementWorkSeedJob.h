@@ -1,7 +1,7 @@
 #pragma once
 #include "gpu/ElementWork.h"
 
-// Each listed block contributes its live elements with handles from First below End, masked by a selection when one is named.
+// Include selected live handles in [First, End) or all live handles in that range without a selection.
 struct ElementWorkSeedJob {
     ElementWork Work DEFAULT();
     SlotOffset BlockIds DEFAULT();

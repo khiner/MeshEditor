@@ -46,8 +46,8 @@ void RegisterRenderStoreHandlers(state::Registry &r) {
     r.on_destroy<ArmaturePoseState, [](state::Registry &r, state::Entity e) {
         r.Resources.emplace<PendingObjectRemovals>().DeformRanges.append_range(r.get<const ArmaturePoseState>(e).GpuDeformRanges);
     }>();
-    // History restores the tracked allocator, so a restore releases nothing.
-    // A placed entity shows its source's range, which stays.
+    // Skip releases on restore because history restores the allocator.
+    // Preserve the source range for placed entities.
     r.on_destroy<MorphWeightRange, [](state::Registry &r, state::Entity e) {
         if (!r.Restoring) r.Resources.emplace<PendingObjectRemovals>().MorphRanges.push_back(r.get<const MorphWeightRange>(e).Weights);
     }>();
@@ -56,13 +56,12 @@ void RegisterRenderStoreHandlers(state::Registry &r) {
         const auto store_id = r.get<const TalliedRecord>(e).StoreId;
         if (const auto owner = MeshEntityOf(r, store_id); owner == state::Null || owner == e) r.Resources.get<GpuBuffers>().Retally(store_id, {});
     }>();
-    // The names of the images holding their bytes follow the images.
     r.Resources.emplace<EmbeddedImageNames>();
     r.on_construct<Image, [](state::Registry &r, state::Entity e) {
         if (const auto &image = r.get<const Image>(e); std::holds_alternative<std::vector<std::byte>>(image.Source)) ++r.Resources.get<EmbeddedImageNames>().Counts[image.Name];
     }>();
     r.on_update<Image, [](state::Registry &r, state::Entity) { r.Resources.get<EmbeddedImageNames>().Stale = true; }>();
-    // An image's texture slot goes with it, and a restore reserves the slots of the images it keeps.
+    // Release image slots on deletion and reserve surviving slots on restore.
     r.on_destroy<Image, [](state::Registry &r, state::Entity e) {
         const auto &image = r.get<const Image>(e);
         if (!r.Restoring && image.Slot != InvalidSlot) r.Resources.get<mtl::BindlessSet>().Release({SlotType::Texture, image.Slot});
@@ -86,7 +85,6 @@ void ReleaseBlockSlots(state::Registry &r, const state::Block &block) {
 mtl::BufferContext &InitRenderStores(state::Registry &r) {
     auto &gpu = r.Resources.get<mtl::Gpu>();
     auto &buffers = r.Resources.emplace<GpuBuffers>(r.Resources.get<mtl::BufferContext>(), gpu.emplace<EeveeLut>(gpu.get<const mtl::Context>()).Texture);
-    // The default record draws a primitive without a material.
     if (OwnsShading(r)) r.Resources.emplace<MaterialRecords>(buffers.Ctx, sizeof(PBRMaterial)).Append(PBRMaterial{.MetallicFactor = 0.f, .DoubleSided = 1u});
     return buffers.Ctx;
 }

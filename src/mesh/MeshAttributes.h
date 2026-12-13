@@ -8,8 +8,7 @@
 
 using numeric::vec2, numeric::vec3, numeric::vec4;
 
-// The elements a source channel holds one value for: vertices, face corners in face loop order, or faces.
-// An Edge channel holds at each face corner the value of the edge to it from the previous corner of its face, then a custom attribute's one value at each wire edge.
+// Edge channels index incoming edges by face corner in loop order and append one custom value per wire edge.
 enum class SourceDomain : uint8_t {
     Vertex,
     Corner,
@@ -17,13 +16,12 @@ enum class SourceDomain : uint8_t {
     Edge,
 };
 
-// A source channel's values, one per element of its domain.
 template<typename T> struct SourceValues {
     std::vector<T> Values{};
     SourceDomain Domain{SourceDomain::Vertex};
 };
 
-// A source attribute with its type's component words per element of its domain, which becomes a named attribute of the created mesh.
+// Pack named attributes by element with the type's component word count.
 struct CustomAttribute {
     AttributeName Name;
     AttributeType Type;
@@ -31,22 +29,20 @@ struct CustomAttribute {
     SourceDomain Domain{SourceDomain::Vertex};
 };
 
-// The shading a record holds, which a source of faces holds in place of authored normals to derive it from.
+// Face sources may supply shading directly instead of authored normals.
 struct HeldShading {
-    std::vector<uint8_t> FlatFaces; // By face, where 1 marks a flat-shaded face
-    std::vector<uint8_t> SharpEdges; // By face corner, where 1 marks the edge to it from the previous corner sharp
-    std::vector<CustomNormal> CornerNormals; // By face corner, or empty without custom normals
-    bool AuthoredNormals{true}; // Whether the record's normals are authored
+    std::vector<uint8_t> FlatFaces; // One for flat shading
+    std::vector<uint8_t> SharpEdges; // One for a sharp incoming edge
+    std::vector<CustomNormal> CornerNormals; // Empty without custom corner normals
+    bool AuthoredNormals{true};
 };
 
-// A mesh source's channels, each in its own domain.
-// A mesh without faces holds Vertex channels.
-// Absent channels use GPU defaults.
+// Use vertex channels for meshes without faces and GPU defaults for absent channels.
 struct MeshAttributes {
     std::optional<SourceValues<vec3>> Normals{};
     std::optional<SourceValues<vec4>> Tangents{}, Colors0{};
     std::optional<SourceValues<vec2>> TexCoords0{}, TexCoords1{}, TexCoords2{}, TexCoords3{};
-    uint8_t Colors0ComponentCount{}; // 3 or 4 (0 = COLOR_0 absent); CPU storage is always vec4
-    std::vector<CustomAttribute> Custom{}; // Unique names
+    uint8_t Colors0ComponentCount{}; // 3 or 4 components, 0 for absent COLOR_0, always vec4 on CPU
+    std::vector<CustomAttribute> Custom{};
     std::optional<HeldShading> Shading{};
 };

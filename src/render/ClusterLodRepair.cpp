@@ -81,7 +81,7 @@ void ReplaceGroupClusters(MeshStore &meshes, MeshStore::Record &owner, std::span
             run.Changed[side] = true;
         }
     }
-    // The replaced runs leave the owner's range, and every rewritten run shares one appended run, so its history capture is a single range.
+    // Replace all rewritten ranges with a single append for one history capture.
     uint64_t total = 0u;
     std::vector<Range> replaced;
     for (uint32_t i = 0; i < groups.size(); ++i) {
@@ -216,8 +216,8 @@ void GatherPool(const RenderArenas &buffers, const OwnerTables &tables, const Me
     pool.Inputs = CaptureMeshletInputs(mesh, meshes, {ElementView<uvec3>{pool.Corners}, {}, {}, meshes.GetTriangleCorners(mesh.GetStoreId()).CornerTable});
 }
 
-// A group of original geometry sits at level zero, and any other group sits one level above the groups its members came from.
-// Members of one group share a level, so the first member decides.
+// Original geometry starts at level zero and simplified groups start one level above their source groups.
+// Read the common level from the first member.
 uint32_t GroupLevel(const RenderArenas &buffers, const OwnerTables &tables, uint32_t group, std::unordered_map<uint32_t, uint32_t> &levels) {
     if (const auto found = levels.find(group); found != levels.end()) return found->second;
     const auto links = buffers.GroupLinks.Get({Resolve<RenderBlockSize>(tables.Groups, ElementHandle{group}).Value(), 1u})[0];
@@ -231,8 +231,6 @@ uint32_t GroupLevel(const RenderArenas &buffers, const OwnerTables &tables, uint
     return level;
 }
 
-// Places the pool's rebuilt groups and new clusters, points its members at their new groups, and links every new group.
-// Appends the new clusters and groups.
 void CommitPool(MeshStore &meshes, MeshStore::Record &owner, const PoolBuild &pool, std::vector<uint32_t> &added, std::vector<uint32_t> &new_groups) {
     auto &buffers = meshes.Render();
     const auto &build = pool.Build;
@@ -248,13 +246,13 @@ void CommitPool(MeshStore &meshes, MeshStore::Record &owner, const PoolBuild &po
     for (uint32_t i = 0; i < pool.Members.size(); ++i) meshlets[members[i]].GroupIndex = group_id(build.Level0Groups[i]);
     const auto record_of = [&](uint32_t id) { return id < build.Level0Count() ? pool.Members[id] : allocation.Handle.Value + id - build.Level0Count(); };
 
-    // Groups follow level order, so every new cluster's refined group has its level before any group the cluster joins.
+    // Process groups in level order to assign source levels before referencing new clusters.
     std::vector<uint32_t> group_levels(build.Groups.size());
     for (uint32_t g = 0; g < build.Groups.size(); ++g) {
         const auto first = build.GroupClusters[build.Groups[g].FirstCluster];
         group_levels[g] = first < build.Level0Count() ? pool.Levels[first] : group_levels[build.Clusters[first - build.Level0Count()].RefinedGroup] + 1u;
     }
-    // A new cluster joins the leaf of the lowest cluster its level replaces, or the leaf the level below chose where its level replaces none.
+    // Use the leaf of the lowest replaced cluster at each level or reuse the preceding level's leaf.
     std::vector<uint32_t> anchors;
     for (uint32_t level = 0, anchor = pool.Members.front(); level < build.LevelCount; ++level) {
         if (level < pool.Replaced.size() && pool.Replaced[level] != InvalidOffset) anchor = pool.Replaced[level];
@@ -315,7 +313,7 @@ void RepairDirtyClusterGroups(state::Registry &r, mtl::ComputeChain &chain, std:
                 const auto proxies = tables.GroupClusters.subspan(links.ProxyOffset, links.ProxyCount);
                 repair.Removed.insert(repair.Removed.end(), proxies.begin(), proxies.end());
             }
-            // Each primitive's pool re-partitions every level as a full build does, and its kept members join at their groups' levels.
+            // Repartition as in a full build and add retained members at their original levels.
             auto &pools = repair.Pools;
             const auto first_level = by_level.begin()->first, level_count = by_level.rbegin()->first - first_level + 1u;
             const auto pool_of = [&](uint32_t id) -> PoolBuild & {
@@ -324,7 +322,6 @@ void RepairDirtyClusterGroups(state::Registry &r, mtl::ComputeChain &chain, std:
                 pool.Replaced.resize(level_count, InvalidOffset);
                 return pool;
             };
-            // Levels ascend, so each pool's members arrive in level order.
             for (const auto &[level, groups] : by_level) {
                 for (const auto group : groups) {
                     const auto links = links_of(group);
@@ -332,7 +329,6 @@ void RepairDirtyClusterGroups(state::Registry &r, mtl::ComputeChain &chain, std:
                         auto &replaced = pool_of(id).Replaced[level - first_level];
                         replaced = std::min(replaced, id);
                     }
-                    // A stale group's error is infinite, so a member simplified from one retires with it.
                     for (const auto id : tables.GroupClusters.subspan(links.MemberOffset, links.MemberCount)) {
                         const auto refined = record_of(id).RefinedGroup;
                         if (refined != InvalidOffset && std::isinf(buffers.ClusterGroups.Get({Resolve<RenderBlockSize>(tables.Groups, ElementHandle{refined}).Value(), 1u})[0].Error)) continue;
@@ -377,7 +373,6 @@ void RepairDirtyClusterGroups(state::Registry &r, mtl::ComputeChain &chain, std:
             auto &owner = EditRecordOf(r, repairs[i].Entity);
             for (const auto &[primitive, pool] : repairs[i].Pools) {
                 CommitPool(meshes, owner, pool, added[i], new_groups[i]);
-                // The kept members joined new groups, so their leaves refit.
                 touched[i].insert(touched[i].end(), pool.Members.begin(), pool.Members.end());
             }
             std::ranges::sort(added[i]);
@@ -403,14 +398,13 @@ void RepairDirtyClusterGroups(state::Registry &r, mtl::ComputeChain &chain, std:
         refits.push_back(EditLodNodes(r, owner, repair.Removed, runs, touched[i]));
     }
     RecordLodNodeRefits(r, chain, refits);
-    // The retired clusters and stale groups stay live until the recorded refits complete, and their release clears the owner's dirty groups.
+    // Keep retired clusters and stale groups through refit completion and clear dirty groups on release.
     chain.AfterSubmit([&r, repairs = std::move(repairs)] {
         auto &meshes = r.Resources.get<MeshStore>();
         auto &buffers = meshes.Render();
         for (const auto &repair : repairs) {
             auto &owner = EditRecordOf(r, repair.Entity);
             RetireMeshletStorage(r, owner, repair.Removed);
-            // Release stale group link ranges and clear their dirty bits.
             const auto entries = buffers.ClusterGroups.Entries(owner.GroupData);
             std::vector<Range> runs;
             for (const auto group : repair.Closure) {
@@ -421,7 +415,6 @@ void RepairDirtyClusterGroups(state::Registry &r, mtl::ComputeChain &chain, std:
             }
             meshes.ReleasePayloadRuns(owner, RenderPayload::GroupClusters, std::move(runs));
             buffers.ClusterGroups.Erase(owner.GroupData, repair.Closure);
-            // The mesh's tally counted the retired clusters.
             RetallyMesh(r, repair.Entity);
         }
     });

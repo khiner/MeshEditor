@@ -54,7 +54,7 @@ std::vector<Corner> ShapePositions(const auto &shape) {
     return points;
 }
 
-// Steps each scalar parameter of the node's kind up and down through the node panel's field update, clamped by the field's spec.
+// Exercise scalar parameters through the panel's update path within each field's bounds.
 template<typename K> void SweepParameters(GraphFixture &f, state::Entity node) {
     const auto before = f.R.get<const K>(node);
     field::ForEach(before, [&]<size_t I>(const auto &member, std::integral_constant<size_t, I>) {
@@ -93,7 +93,6 @@ GeometrySelection LiveHandles(const MeshStore &meshes, uint32_t id, const Inline
     }
     return handles;
 }
-// Whether the path, flattened into straight pieces, passes through the interior of the rectangle.
 bool Enters(std::span<const vec2> path, const CanvasGeometry::Rect &rect) {
     constexpr float Inset{1e-3f};
     constexpr int Pieces{32};
@@ -116,7 +115,6 @@ bool Enters(std::span<const vec2> path, const CanvasGeometry::Rect &rect) {
 }
 bool Overlap(const CanvasGeometry::Rect &a, const CanvasGeometry::Rect &b) { return a.Min.x < b.Max.x && b.Min.x < a.Max.x && a.Min.y < b.Max.y && b.Min.y < a.Max.y; }
 
-// Each wire of a subgraph's page is the authored link it stands for.
 void CheckSubgraphWires(const state::Registry &a, state::Entity page) {
     const auto view = ProjectGraph(a, page, {});
     for (uint32_t n = 0u; n < view.Nodes.size(); ++n) {
@@ -128,8 +126,7 @@ void CheckSubgraphWires(const state::Registry &a, state::Entity page) {
         }
     }
 }
-// Draws the panels read-only until two frames in a row draw the same.
-// A frame sizes its windows by the content of the frame before, and a scrollbar that comes or goes changes the width content wraps at.
+// Require identical successive read-only frames because scrollbars depend on prior content size and affect wrapping.
 std::vector<std::byte> Settled(Fixture &f, PanelContext &panels) {
     auto drawn = DrawPanels(f, panels);
     for (int frame = 0; frame < 4; ++frame) {
@@ -139,7 +136,6 @@ std::vector<std::byte> Settled(Fixture &f, PanelContext &panels) {
     }
     return drawn;
 }
-// The texels of an image of 32-bit float channels, as their floats.
 std::vector<float> Texels(MTL::Texture *image) {
     const auto format = image->pixelFormat();
     const auto stride = format == MTL::PixelFormatR32Float ? 1u : format == MTL::PixelFormatRG32Float ? 2u :
@@ -151,8 +147,7 @@ std::vector<float> Texels(MTL::Texture *image) {
 }
 } // namespace
 
-// A display path of only topology tasks on one Source node draws what those tasks make of a clone of the Source, and a faulted node passes its input through.
-// With EveryStep, the fresh-cook and canvas checks follow.
+// Compare single-source topology chains against kernel results on a clone, passing inputs through faulted nodes.
 void GraphFixture::CheckStep() {
     auto &meshes = Store();
     bool cloned = false;
@@ -164,11 +159,11 @@ void GraphFixture::CheckStep() {
         bool runs = true;
         for (const auto n : plan.Order) {
             if (!upstream[n]) continue;
-            // A constant or a link into an input other than the geometry has no kernel reference.
+            // The kernel reference supports only geometry links and excludes constants.
             const auto inputs = std::span{plan.Inputs}.subspan(plan.InputFirst[n], plan.InputFirst[n + 1] - plan.InputFirst[n]);
             if (std::ranges::any_of(inputs, [](const auto &input) { return input.Constant.has_value(); }) || std::ranges::any_of(inputs.subspan(std::min<size_t>(1u, inputs.size())), [](const auto &input) { return input.FromNode != NoNode; })) runs = false;
             const auto &[node, kind, parent, in_builtin_subgraph] = plan.Nodes[n];
-            // A built-in subgraph's nodes hold their parameters in the registry of built-in subgraphs.
+            // Read built-in parameters from the built-in subgraph registry.
             if (in_builtin_subgraph) {
                 runs = false;
                 break;
@@ -178,7 +173,7 @@ void GraphFixture::CheckStep() {
             else if (std::ranges::contains(TopologyCases, std::optional{kind}, &::test::TopologyCase::Kind)) path.push_back(plan.Nodes[n]);
             else runs = false;
         }
-        // A Source node holding no mesh faults, so its path has no kernel reference.
+        // Missing Source meshes preclude kernel comparison.
         if (!runs || !source || path.empty() || (source->State == store::Hash128{} && !meshes.TryGet(source->StoreId))) continue;
         const auto id = CloneSource(*source);
         cloned = true;
@@ -190,7 +185,7 @@ void GraphFixture::CheckStep() {
                 .In = listed ? std::optional<SelectionSource>{*listed} : std::nullopt,
                 .Domain = inline_selection ? inline_selection->Domain : Element::Vertex,
             };
-            // A hull and a beautify plan on the host as the cook's GPU planners do.
+            // Reproduce GPU planning for hull and beautify on the CPU.
             const Mesh record{meshes, id};
             const auto selection = listed ? *listed : AllHandles(record);
             std::vector<MeshTopologyTask> tasks;
@@ -205,27 +200,25 @@ void GraphFixture::CheckStep() {
                     else if (planned) tasks.push_back(std::move(*planned));
                 }
             });
-            // A plan without a task leaves the record as the cook's node leaves it.
             if (!tasks.empty()) ExecuteGeometryTopologyStages(R, tasks);
         }
         expect(Describe(meshes, id) == Shaped(mesh));
         meshes.Release(id);
     }
-    // The present node holds mesh storage as it stood before the clones.
+    // Restore the pre-clone mesh storage from the current history node.
     if (cloned) P->History.Revert();
     if (EveryStep) CheckEnd();
 }
 
-// The page the Nodes panel keeps across steps draws what a page built from nothing draws.
-// Every page of the Nodes panel draws the same Nodes and Properties panels interactively as read-only, and drawing leaves the document unchanged.
-// A page at its automatic layout keeps its node boxes and lanes apart and draws each wire clear of the box of every node but its two, and a subgraph's wires are its authored links.
+// Compare retained and rebuilt pages and require identical interactive and read-only panels without document changes.
+// Check automatic layout for overlaps, wires crossing unrelated nodes and discrepancies with authored subgraph links.
 void GraphFixture::CheckCanvas() {
     auto &panels = *Panels;
     const auto document = P->History.MaterializeLive();
     const auto kept = Settled(*this, panels);
     panels.Nodes.Page.reset();
     expect(Settled(*this, panels) == kept) << "the kept page differs from a page built from nothing";
-    // The pages draw in a Nodes panel of their own, which leaves the kept page as it is.
+    // Use a separate panel to preserve the current page.
     NodesPanel pages_panel{{"Nodes"}};
     std::swap(panels.Nodes, pages_panel);
     std::vector<std::pair<state::Entity, std::vector<state::Entity>>> pages{{state::Document, {}}};
@@ -260,14 +253,13 @@ void GraphFixture::CheckCanvas() {
     expect(P->History.MaterializeLive() == document) << "drawing changed the document";
 }
 
-// Each graph mesh draws what a cook of its graph from nothing makes, and each image a Bake or filter occurrence keeps equals an evaluation of the occurrence from nothing.
-// The kept images return afterwards, so the check leaves the evaluations' state as it found it.
+// Compare meshes, bakes and filtered images with fresh evaluations and restore cached images afterward.
 void GraphFixture::CheckFreshCooks() {
     auto &images = CurrentImages(R);
     auto kept = std::exchange(images.Images, {});
     std::vector<state::Entity> drawn;
     for (const auto [mesh, plan] : R.view<const CookPlan>().each()) {
-        // A mesh that publishes placements draws them as rows of the objects that draw it, which a cook that publishes nothing leaves out.
+        // Include placement rows only when evaluation publishes placements.
         const auto *placements = R.try_get<const GraphPlacements>(mesh);
         if (plan.ResultNode != NoNode && DrawnStoreId(R, mesh) && (!placements || placements->Transforms.empty())) drawn.push_back(mesh);
     }
@@ -287,7 +279,7 @@ void GraphFixture::CheckFreshCooks() {
         if (fresh && image.Views) expect(Texels(*image.Views->Texture) == Texels(fresh->Image)) << "mesh" << state::Index(key.first) << "keeps a stale image";
     }
     images.Images = std::move(kept);
-    // A frame settles and lays out what the evaluations' restores left, which an image comparison's frame does under rendering.
+    // Refresh layout after restore unless rendering already did so for image comparison.
     if (!::Render) {
         P->Settle();
         LayOutMeshes(R);
@@ -295,9 +287,9 @@ void GraphFixture::CheckFreshCooks() {
 }
 
 namespace {
-// Every operator kind cooks like its kernel on the patchwork at every parameter value, each generator kind like its primitive, and a fan-out cooks the read branch alone.
+// Compare operators and generators with their reference outputs and require evaluation of only the requested branch.
 void OperatorKinds(GraphFixture &f, Fixture &other) {
-    // Rows sharing a kind run its scenario once, under the first row's name.
+    // Run shared scenarios once under the first matching row.
     for (const auto &c : TopologyCases) {
         const auto kind = c.Kind;
         if (!kind || &c != &*std::ranges::find(TopologyCases, kind, &::test::TopologyCase::Kind)) continue;
@@ -321,7 +313,7 @@ void OperatorKinds(GraphFixture &f, Fixture &other) {
             const auto generator = f.Append(mesh, uint16_t(KindOf<primitive::Plane> + shape.index()));
             const auto subdivide = f.Append(mesh, KindOf<action::mesh::Subdivide>);
             f.Route(mesh, {generator, subdivide});
-            // The generated mesh holds texture coordinate set 0 while a material it draws reads the set.
+            // Request UV set 0 through a material that samples it.
             const auto texcoords = [&] { return (meshes.Get(f.Output(mesh)).CornerAttributes & MeshAttributeBit_TexCoord0) != 0u; };
             expect(!texcoords());
             f.Do(action::object::AddMaterial{0u, mesh});
@@ -329,7 +321,6 @@ void OperatorKinds(GraphFixture &f, Fixture &other) {
             constexpr auto strength = uint16_t(offsetof(PBRMaterial, Anisotropy) + offsetof(Anisotropy, Strength));
             f.Do(action::object::UpdateMaterial<float>{material, strength, .5f});
             expect(texcoords());
-            // The set lies in the unit square, and each face maps to a polygon of nonzero area.
             const Mesh output{meshes, f.Output(mesh)};
             const auto &record = meshes.Get(f.Output(mesh));
             for (const auto face : output.faces()) {
@@ -367,7 +358,6 @@ void OperatorKinds(GraphFixture &f, Fixture &other) {
     });
 }
 
-// A graph on `Mesh`, an oracle for its output beyond the kernels each step checks, and an edit that changes a copy's output.
 struct GraphCase {
     state::Entity Mesh;
     std::function<void(GraphFixture &)> Oracle{};
@@ -377,7 +367,7 @@ struct GraphRow {
     std::string_view Name;
     GraphCase (*Build)(GraphFixture &);
 };
-// The link from an op output into a consumer input that calls its program at each element, the default of the read that takes its place in the stored graph, and the input's domain.
+// Replace per-element program calls with stored reads on the consumer's domain using the same default.
 struct CalledInput {
     uint32_t Link;
     OpLiteral Default;
@@ -389,11 +379,10 @@ struct GraphData {
     void (*Oracle)(GraphFixture &, const BuiltGraph &);
     void (*Edit)(GraphFixture &, state::Entity);
     std::optional<CalledInput> Called{};
-    // The face counts of the output and of the edited copy's output.
     std::optional<uint32_t> Faces{}, EditedFaces{};
 };
 
-// The graph's output matches its oracle, and a duplicate of its object cooks the same and edits apart.
+// Require equal initial output and independent edits after duplication.
 void Survives(GraphFixture &f, Fixture &other, std::string_view name, auto &&build) {
     Scenario(f, other, std::string{name}, [&build](GraphFixture &f) {
         auto &r = f.R;
@@ -426,7 +415,7 @@ bool RestMatches(GraphFixture &f, state::Entity mesh) {
     return true;
 }
 
-// Expects a plane of eight unit cells a side, centered at the origin, to keep exactly its vertex columns at x up to `last` and the cells between them.
+// Keep columns through x = last and the cells between them on the centered 8 × 8 grid.
 void ExpectColumnsThrough(GraphFixture &f, state::Entity mesh, int last) {
     const Mesh output{f.Store(), f.Output(mesh)};
     const auto columns = uint32_t(last + 5);
@@ -439,7 +428,7 @@ std::vector<uint16_t> PortIds(const state::Registry &r, state::Entity use) {
     for (const auto &port : InterfaceOf(r, use)->Ports) ids.push_back(port.Id);
     return ids;
 }
-// Feeds the cube's Source node and a generated bar through it into the built-in subgraph's first two ports, displays its third, and returns the mesh and the port ids.
+// Connect the cube and intersecting bar to the first two ports and display the third.
 std::pair<state::Entity, std::vector<uint16_t>> CubeAndBarInto(GraphFixture &f, BuiltinSubgraphId builtin) {
     const auto mesh = f.AddMesh(primitive::Cube{});
     const auto source = f.Node(mesh, 0u);
@@ -473,7 +462,6 @@ uint32_t AddValues(MeshStore &meshes, uint32_t id, std::string_view name, auto &
 void AddOffsets(GraphFixture &f, uint32_t source) {
     AddValues<vec3>(f.Store(), source, "offset", [](const Mesh &, he::VH v) { return OffsetOf(*v); });
 }
-// Gives each source vertex a "weight" of 5 over the attribute's default of -1.
 void AddWeights(GraphFixture &f, uint32_t source) {
     AddValues<float>(f.Store(), source, "weight", [](const Mesh &, he::VH) { return 5.f; }, AttributeValue{std::bit_cast<uint32_t>(-1.f), 0u, 0u, 0u});
 }
@@ -496,7 +484,6 @@ void ExpectUpperExtruded(GraphFixture &f, const BuiltGraph &g) {
     });
     expect(f.Shaped(g.Mesh) == extruded);
 }
-// The output vertices beyond and within the unit major radius around the Y axis.
 std::pair<uint32_t, uint32_t> OuterInner(GraphFixture &f, state::Entity mesh) {
     uint32_t outer = 0u, inner = 0u;
     for (const auto p : f.Shaped(mesh).Vertices) {
@@ -534,7 +521,7 @@ void ExpectSphere(GraphFixture &f, state::Entity mesh, double radius) {
     const auto volume = test::EnclosedVolume(output).value_or(-1.0), expected = 4.0 / 3.0 * std::numbers::pi * radius * radius * radius;
     expect(output.HasClosedSurface() && std::abs(volume - expected) < .03 * expected) << "volume" << volume << "vs" << expected;
 }
-// One Catmull-Clark level turns the cube into 24 quads whose corners sit at five ninths, with the heat of each corner blending into the new points.
+// One Catmull-Clark level yields 24 quads at corner coordinates ±5/9 with interpolated heat.
 void ExpectCatmullClarkCube(GraphFixture &f, const BuiltGraph &g) {
     const Mesh output{f.Store(), f.Output(g.Mesh)};
     expect(output.VertexCount() == 26u && output.FaceCount() == 24u) << "vertices" << output.VertexCount() << "faces" << output.FaceCount();
@@ -569,7 +556,6 @@ void ExpectSourceInstances(GraphFixture &f, const BuiltGraph &g) {
     expect(instanced != g.Mesh && placed != f.Output(g.Mesh) && Near(Describe(f.Store(), placed).Vertices, plane));
     expect(Near(SourcePoints(f, g.Mesh, [](uint32_t, vec3 p) { return p; }), plane) && f.Shaped(g.Mesh).Vertices != plane);
 }
-// An instancer without an Instance input faults and passes its points through.
 void UnlinkInstance(GraphFixture &f, state::Entity mesh) {
     const auto instancer = f.Node(mesh, 2u);
     f.Do(action::nodes::Unlink{mesh, instancer, 1u});
@@ -578,7 +564,7 @@ void UnlinkInstance(GraphFixture &f, state::Entity mesh) {
     const auto *placements = f.R.try_get<const GraphPlacements>(mesh);
     expect(points.VertexCount() == 4u && points.FaceCount() == 0u && (!placements || placements->Transforms.empty()));
 }
-// The joined vertices share one block, and the Delete still removes every vertex at or above y = 1.5.
+// Exercise Delete across joined inputs sharing a single block.
 void ExpectJoinedSelection(GraphFixture &f, const BuiltGraph &g) {
     const auto &meshes = f.Store();
     expect(!f.Fault(g.Nodes[5]) && !f.Fault(g.Nodes[6]));
@@ -589,7 +575,7 @@ void ExpectJoinedSelection(GraphFixture &f, const BuiltGraph &g) {
     for (const auto v : output.vertices()) expect(test::Position(output, v).y < 1.5f);
 }
 
-// A sphere's cap above y = 0.9, with a vertex moved before its Source node's state is kept, insets through position, extract and if greater ops and Inset.
+// Move a vertex before recording the sphere's Source state to test a position-dependent inset.
 GraphCase CapInset(GraphFixture &f) {
     const auto [mesh, nodes] = Build(f, {primitive::UVSphere{.Slices = 128u, .Stacks = 64u}, {{"position"}, {"extract", {Literal("index", 1)}}, {"ifgreater", {Literal("value2", .9f)}}, {KindOf<action::mesh::Inset>}}, {{1, 2, 0, "in"}, {2, 3, 0, "value1"}, {3, 4, 1}, {0, 4, 0}}, 4, MoveFirstVertex});
     const auto inset = nodes[4];
@@ -620,7 +606,7 @@ GraphCase CapInset(GraphFixture &f) {
     };
 }
 
-// A Store Selection of the cube's upper face survives a later subdivision, so a Delete reading it through a geometric property op removes the four faces it became.
+// Subdivision propagates the stored top-face selection to all four child faces.
 GraphCase StoreSelectionDelete(GraphFixture &f) {
     const auto &meshes = f.Store();
     const auto mesh = f.AddMesh(primitive::Cube{});
@@ -666,7 +652,7 @@ std::map<uint32_t, float> Heat(const MeshStore &meshes, uint32_t id) {
     meshes.Arenas().Vertices.ForEach(meshes.Get(id).Vertices, [&](ElementHandle v, ElementAddress) { heat.emplace(v.Value, view[v.Value]); });
     return heat;
 }
-// Retained vertices keep their heat, and an edge midpoint takes the mean of two corners and a face center the mean of four.
+// Retain vertex heat and average two corner values at edge midpoints and four at face centers.
 GraphCase HeatSubdivide(GraphFixture &f) {
     auto &meshes = f.Store();
     const auto mesh = f.AddPrepared(primitive::Cube{}, [&](GraphFixture &, uint32_t id) {
@@ -701,7 +687,6 @@ GraphCase HeatSubdivide(GraphFixture &f) {
             }};
 }
 
-// The built-in Cross Section subgraph across a cone's Y axis leaves a disc whose radius shrinks with height, and the section moves with the plane.
 GraphCase CrossSectionOfCone(GraphFixture &f) {
     const auto mesh = f.AddMesh(primitive::Cylinder{.TopRadius = 0.f, .Slices = 32});
     const auto source = f.Node(mesh, 0u);
@@ -712,7 +697,7 @@ GraphCase CrossSectionOfCone(GraphFixture &f) {
     f.Do(Link{mesh, source, f.Out(source), section, ports[0]});
     f.Do(action::nodes::SetPortValue{section, ports[2], {0u, std::bit_cast<uint32_t>(1.f), 0u, 0u}});
     f.Do(SetDisplay{mesh, section, ports[3]});
-    // A section of radius r is the 32-gon of area 16 r^2 sin(pi / 16).
+    // A section of radius r has the area of a regular 32-gon, 16 r^2 sin(pi / 16).
     const auto disc = [](GraphFixture &f, state::Entity mesh, double radius) { ExpectOneFaceOfArea(f, mesh, 16.0 * radius * radius * std::sin(std::numbers::pi / 16.0)); };
     return {
         mesh,
@@ -724,7 +709,7 @@ GraphCase CrossSectionOfCone(GraphFixture &f) {
     };
 }
 
-// The split subgraph's outside and inside of the cube cut by a bar hold the cube's volume between them.
+// The two pieces of the split must conserve the original cube volume.
 GraphCase SplitBySolid(GraphFixture &f) {
     const auto [mesh, ports] = CubeAndBarInto(f, BuiltinSubgraphId::SplitBySolid);
     expect(ports.size() == 4u);
@@ -741,7 +726,7 @@ GraphCase SplitBySolid(GraphFixture &f) {
         },
     };
 }
-// The built-in Hull of Objects subgraph over the cube and a bar through it adds a frustum of 7/3 at each end.
+// Each end of the bar adds a frustum of volume 7/3.
 GraphCase HullOfObjects(GraphFixture &f) {
     const auto [mesh, ports] = CubeAndBarInto(f, BuiltinSubgraphId::HullOfObjects);
     expect(ports.size() == 3u);
@@ -758,7 +743,7 @@ GraphCase HullOfObjects(GraphFixture &f) {
     };
 }
 
-// The boolean action makes the active object's mesh the active cube minus the other selected cube, in the active object's space.
+// Compute the difference in the active cube's coordinate space.
 GraphCase BooleanAction(GraphFixture &f) {
     const auto &r = f.R;
     const auto target = f.AddMesh(primitive::Cube{});
@@ -780,8 +765,8 @@ GraphCase GeneratorEdit(GraphFixture &f) {
     return {mesh, [mesh](GraphFixture &f) { expect(Near(f.Shaped(mesh).Vertices, ShapePositions(primitive::Cube{{1.f, 1.f, 3.f}}))); }};
 }
 
-// An Object Info node reading its own graph's mesh errs and forwards the source.
-// One reading a mesh with a graph of its own cooks after that graph, so a resize there reaches the join.
+// Self-reference reports an error and preserves the source.
+// Evaluate external graphs first so Join reflects upstream size changes.
 GraphCase ObjectInfo(GraphFixture &f) {
     const auto mesh = f.AddMesh(primitive::Plane{});
     const auto plane = f.Shaped(mesh);
@@ -806,7 +791,6 @@ GraphCase ObjectInfo(GraphFixture &f) {
             }};
 }
 
-// Instances on the plane's points publish as entities or realize as geometry, following scale, plane and cube edits.
 template<bool Borrowed, bool Realize> GraphCase Instances(GraphFixture &f) {
     const auto &r = f.R;
     const auto mesh = f.AddGenerated(primitive::Plane{});
@@ -853,8 +837,7 @@ template<bool Borrowed, bool Realize> GraphCase Instances(GraphFixture &f) {
     return graph;
 }
 
-// The subgraph of a cube with a child cube and a light places at each of the plane's points, and follows an edit of one.
-// A recook to fewer points drops the selected placement past the count, and selecting all selects no placement.
+// Reducing the point count clears out-of-range placements and Select All applies only to objects.
 GraphCase InstancesOfSubgraph(GraphFixture &f) {
     auto &r = f.R;
     const std::array cubes{f.Object(f.AddGenerated(primitive::Cube{})), f.Object(f.AddGenerated(primitive::Cube{}))};
@@ -887,7 +870,6 @@ GraphCase InstancesOfSubgraph(GraphFixture &f) {
             }};
 }
 
-// Selecting, duplicating, inserting and deleting nodes leaves the output the chain they form.
 GraphCase NodeEditing(GraphFixture &f) {
     const auto &r = f.R;
     const auto mesh = f.AddMesh(primitive::Cube{});
@@ -938,7 +920,7 @@ float WidthAt(const Mesh &mesh, he::VH v) {
     return .05f * (p.x + p.y + p.z) + .2f;
 }
 
-// The source's shape after the topology op over every element, whose first parameter reads the attribute `parameter` adds to the clone.
+// Apply the topology operation to every element using the clone's attribute for the first parameter.
 Shape TopologyReference(GraphFixture &f, state::Entity mesh, MeshTopologyOp op, auto &&parameter) {
     return EditedSource(f, mesh, [&](uint32_t clone) {
         auto task = Op(op, 0.f, TopologyFlagSelectAll);
@@ -947,11 +929,11 @@ Shape TopologyReference(GraphFixture &f, state::Entity mesh, MeshTopologyOp op, 
     });
 }
 
-// Editing input selections keeps Display and the viewport selection independent, and commits or cancels the whole task.
+// Keep Display and viewport selection independent and commit or cancel the entire selection edit.
 void ViewportSelection(GraphFixture &f) {
     auto &r = f.R;
-    // A collapsed node's selection exposed as a port is the subgraph node's own selection.
-    // In a crowded edit a dense mesh is also in edit mode, and its cluster LOD builds once the selection edit's gesture ends.
+    // Exposing a selection port transfers selection to the subgraph node.
+    // The second mesh defers its cluster LOD build until the gesture ends.
     for (const auto [kind, vertices, port, crowded] : {std::tuple{KindOf<graph::Extrude>, false, false, false}, {KindOf<action::mesh::Bevel>, false, false, false}, {KindOf<action::mesh::Bevel>, false, false, true}, {KindOf<action::mesh::Bevel>, true, false, false}, {KindOf<TransformElements>, false, false, false}, {KindOf<TransformElements>, false, true, false}}) {
         const auto mesh = kind == KindOf<action::mesh::Bevel> ? f.AddMesh(primitive::Cube{}) : f.AddGenerated(primitive::Cube{});
         const auto node = f.Append(mesh, kind);
@@ -974,7 +956,7 @@ void ViewportSelection(GraphFixture &f) {
                 f.Do(action::selection::ApplyEditElementClick{false, ElementHit{mesh, *GetMesh(r, mesh).VertexAt(0u)}});
             }
             for (const bool cancel : {true, false}) {
-                // The crowded edit commits a selection edit of one step, whose cook keeps the whole mesh storage with that LOD.
+                // A single-step commit must preserve the full mesh storage including the deferred LOD.
                 if (crowded && !cancel && mode == InteractionMode::Edit) {
                     f.AddGenerated(primitive::UVSphere{.Radius = .25f, .Slices = 64u, .Stacks = 32u});
                     f.Do(action::selection::ExtendActive{f.Object(mesh)});
@@ -1020,7 +1002,6 @@ void ViewportSelection(GraphFixture &f) {
                         expect(std::ranges::contains(shaped.Vertices, Corner{p.x, p.y, p.z}));
                     }
                 }
-                // A box over the viewport captures the faces facing the camera into the node, and its pass cooks them.
                 const auto clicked = f.Shaped(mesh);
                 edit(action::selection::ApplyBoxSelect{{vec2{0}, vec2{1}}, false});
                 expect(SelectedCount(selection().Faces) == FacingFaceCenters(cage, f.View().CameraPosition).size());
@@ -1045,7 +1026,7 @@ void ViewportSelection(GraphFixture &f) {
     }
 }
 
-// An Unsubdivide node's first pass publishes the selection the kernel publishes, and its second pass reads that selection as the viewport operator's second iteration does.
+// The second Unsubdivide pass must consume the kernel selection from the first, as in the viewport.
 GraphCase UnsubdivideSelection(GraphFixture &f) {
     const auto &meshes = f.Store();
     const auto mesh = f.AddMesh(primitive::Plane{});
@@ -1075,10 +1056,10 @@ GraphCase UnsubdivideSelection(GraphFixture &f) {
     };
 }
 
-// A history begun on a live document resolves every state its Source nodes and node results refer to, which the cooks after it read.
+// Starting history on a live document must preserve states referenced by Source nodes and graph results.
 void BeginKeepsStates(GraphFixture &f, const std::filesystem::path &next) {
     const auto chained = Build(f, {primitive::Cube{}, {{KindOf<action::mesh::Subdivide>}}, {{0, 1, 0}}, 1});
-    // A graph joining its Source node's cube with a box generator, which reads the Source node's state on each cook.
+    // Each Join evaluation rereads the cube's Source state.
     const auto joined = Build(f, {primitive::Cube{}, {{KindOf<primitive::Cube>}, {KindOf<Join>}}, {{0, 2, 0}, {1, 2, 0}}, 2});
     const auto output = f.Shaped(joined.Mesh);
     for (int i = 0; i < 9; ++i) f.AddMesh(primitive::Cube{});
@@ -1090,7 +1071,7 @@ void BeginKeepsStates(GraphFixture &f, const std::filesystem::path &next) {
     expect(!f.Fault(joined.Nodes[0]) && f.Shaped(joined.Mesh) == output);
 }
 
-// A gesture's steps leave the coarse cluster groups they invalidate dirty, and its commit repairs them.
+// Defer coarse cluster repairs until gesture commit.
 void GestureLodRepair(GraphFixture &f) {
     using namespace action::mesh;
     const auto mesh = f.AddGenerated(primitive::UVSphere{.Slices = 96, .Stacks = 48});
@@ -1109,8 +1090,7 @@ void GestureLodRepair(GraphFixture &f) {
     expect(!dirty() && groups() == built);
 }
 
-// A gesture on a graph whose cook starts from a new record of its root commits the state its recorded actions reach.
-// A copied graph starts so, since its nodes hold no state of its own record.
+// A copied graph starts with a fresh root record and must reproduce the committed result on replay.
 void GestureOnNewRecord(GraphFixture &f) {
     using namespace action::mesh;
     const auto stage = [&](state::Entity object, auto &&updates) {
@@ -1132,7 +1112,6 @@ void GestureOnNewRecord(GraphFixture &f) {
     });
 }
 
-// The history panel edits a recorded action's selection hit.
 void HistoryPanelEdit(GraphFixture &f) {
     const auto object = f.AddEmpty("Object choice");
     f.AddEmpty("Other");
@@ -1198,7 +1177,7 @@ state::Entity Mechanism(GraphFixture &f) {
     modes.Shapes = {{{1, 0, 0}}};
     modes.Positions = {{-1, -1, -1}};
     modes.Vertices = {0};
-    // The first sound vertices enter Excite mode, which marks them, and the next ones are marked in that mode.
+    // New sound vertices enter Excite mode on first assignment and receive marks on subsequent assignments.
     for (const auto object : {a, b}) {
         f.R.emplace<ModalModes>(object, modes);
         f.R.emplace<SoundVerticesModel>(object, SoundVerticesModel::Modal);
@@ -1216,20 +1195,18 @@ state::Entity ImportedRig(GraphFixture &f) {
     return root;
 }
 
-// An instance of a subgraph that holds an instance keeps its geometry and animated appearance when the placed subgraphs go, and through each way to objects of their own: make unique, expand, and expand of all levels.
+// Compare geometry and animation after deleting referenced subgraphs, making nested instances unique and expanding one or all levels.
 void SubgraphInstances(GraphFixture &f, Fixture &other) {
     for (const auto [name, build] : std::array<std::pair<const char *, state::Entity (*)(GraphFixture &)>, 3>{{{"Assembly", AnimatedAssembly}, {"Mechanism", Mechanism}, {"Rig", ImportedRig}}}) {
         Scenario(f, other, std::string{"Instance"} + name, [&](GraphFixture &f) {
             auto &r = f.R;
             const auto source = build(f);
             const auto inner = f.Instantiate(source);
-            // Three instances of a subgraph that holds an instance, one for each way to objects of their own.
             const auto first = f.Instantiate(inner);
             const auto inner_subgraph = r.get<const Instance>(inner).SubgraphEntity, outer_subgraph = r.get<const Instance>(first).SubgraphEntity;
             const std::array roots{first, f.Add(action::object::Instantiate{outer_subgraph}), f.Add(action::object::Instantiate{outer_subgraph})};
             for (size_t i = 0; i < roots.size(); ++i) f.Do(UpdateOf<&Transform::P>(roots[i], vec3{2.f * float(i + 1u), 0, 0}));
             std::array<std::vector<std::pair<state::Entity, state::Entity>>, 3> shown;
-            // A source that draws, which the placed subgraphs hold.
             auto original = state::Null;
             for (size_t i = 0; i < roots.size(); ++i) {
                 shown[i] = PlacedPairs(r, roots[i]);
@@ -1237,14 +1214,14 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
                     if (const auto *object = r.try_get<const ObjectGeometry>(e); object && DrawnStoreId(r, object->Entity)) original = PlacedSource(r, e);
                 }
             }
-            // Deleting the placed subgraphs leaves their items in the document for the instances, which stay as they are.
+            // Retain deleted subgraph items while instances reference them.
             f.Do(action::nodes::DeleteItems{{inner_subgraph, outer_subgraph}});
             expect(r.valid(original) && !RootMembership(r, original));
             for (size_t i = 0; i < roots.size(); ++i) expect(PlacedPairs(r, roots[i]) == shown[i]);
-            // The images have an Empty of its own as the active object, since the objects placed through an active Instance draw active.
+            // Activate an independent Empty to exclude selection highlighting from comparisons.
             f.AddEmpty("Active");
             f.Do(action::selection::DeselectAll{});
-            // Each placed entity shows its source's pose at each frame, one placed at the current frame included.
+            // Include instances created at the current animation frame in pose comparisons.
             const auto expect_shown = [&] {
                 for (const auto e : AllPlaced(r)) {
                     const auto *posed = r.try_get<const PosedLocal>(PlacedSource(r, e));
@@ -1252,7 +1229,7 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
                     if (posed && r.all_of<PosedLocal>(e)) expect(r.get<const PosedLocal>(e).Value == posed->Value);
                 }
             };
-            // The second image shows Object mode, which a restore keeps where the objects have sound vertices.
+            // Restore must preserve Object mode even for objects with sound vertices.
             const auto mode = r.get<const Interaction>(state::Document).Mode;
             std::array<std::vector<std::byte>, 2> images;
             for (int frame = 0; frame < 2; ++frame) {
@@ -1261,7 +1238,7 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
                 if (frame == 1 && mode != InteractionMode::Object) f.Do(action::view::SetInteractionMode{InteractionMode::Object});
                 if (Render) images[frame] = f.Image();
             }
-            // A pose edit of a placed animated object's source, which an action names in its place, and each placed entity shows the source's pose after an edit of an animated component and of an unanimated one.
+            // Apply pose edits to the source and verify propagation of animated and unanimated components.
             const auto placed = AllPlaced(r);
             if (const auto posed = std::ranges::find_if(placed, [&](state::Entity e) { return r.all_of<AnimationClips, Transform>(PlacedSource(r, e)); }); posed != placed.end()) {
                 f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::P>(PlacedSource(r, *posed), vec3{0, 1, 0}));
@@ -1275,13 +1252,12 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
             }
             const auto subgraphs = r.view<const graph::SubgraphItems>().size();
             const auto active = FindActiveEntity(r);
-            // The object below the root that has an Instance, or null.
             const auto instance_below = [&](state::Entity root) {
                 const auto closure = ObjectClosure(r, root);
                 const auto found = std::ranges::find_if(closure, [&](state::Entity e) { return e != root && r.all_of<Instance>(e); });
                 return found == closure.end() ? state::Null : *found;
             };
-            // Make unique acts on one level: the object made for the instance inside stays an instance, which keeps sharing the geometry.
+            // Make Unique copies one level and preserves shared geometry for nested instances.
             f.Do(action::nodes::MakeUnique{roots[0]});
             const auto nested = instance_below(roots[0]);
             expect(fatal(nested != state::Null));
@@ -1290,22 +1266,21 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
                 if (const auto *object = r.try_get<const ObjectGeometry>(source); object && r.all_of<graph::GeometryGraph>(object->Entity)) expect(r.get<const ObjectGeometry>(e).Entity == object->Entity);
             }
             f.Do(action::nodes::MakeUnique{nested});
-            // Expand also acts on one level and leaves plain objects, and with all levels it expands the instance inside too.
+            // Expand converts one level to objects unless all levels are requested.
             f.Do(action::nodes::Expand{roots[1]});
             expect(fatal(instance_below(roots[1]) != state::Null));
             f.Do(action::nodes::Expand{instance_below(roots[1])});
             f.Do(action::nodes::Expand{roots[2], true});
-            // Expand selects what replaced the instance, and the images show the object that was active before.
+            // Restore the prior active object for image comparisons after Expand changes selection.
             f.Do(action::selection::Select{active});
             f.Do(action::selection::DeselectAll{});
             for (int frame = 1; frame >= 0; --frame) {
                 f.Do(action::timeline::SetFrame{1 + frame * 30});
-                // The objects that make unique and expand made have new sound vertices, which show in Excite mode.
+                // Check new sound vertices in Excite mode.
                 if (const auto shown = frame == 1 ? InteractionMode::Object : mode; r.get<const Interaction>(state::Document).Mode != shown) f.Do(action::view::SetInteractionMode{shown});
                 if (Render) expect(f.Image() == images[frame]);
             }
-            // The images show each root's objects of its own where its placed entities drew, none has an Instance or a block, and a geometry with a graph is its object's alone.
-            // The document drops the subgraphs it kept for the instances, and only the two that make unique made remain.
+            // Expect independent geometry and only the two subgraphs created by Make Unique.
             std::vector<state::Entity> geometries;
             for (const auto root : roots) {
                 for (const auto e : ObjectClosure(r, root)) {
@@ -1318,7 +1293,6 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
             expect(!r.valid(original) && !r.valid(inner) && r.view<const graph::SubgraphItems>().size() == subgraphs);
         });
     }
-    // Each instance of a subgraph of two cubes and a camera places an entity of each in its block, follows an edit of any, and keeps its own value of a port through an edit of the subgraph.
     Scenario(f, other, "InstancePorts", [](GraphFixture &f) {
         auto &r = f.R;
         const auto a = f.AddCube(), b = f.AddCube();
@@ -1327,29 +1301,27 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
         const auto objects = r.view<const ObjectKind>().size();
         f.Do(action::nodes::Collapse{FrameScene(r), {a, b, camera}});
         const auto subgraph = FindActiveNode(r);
-        // Collapsing places nothing.
         expect(r.view<const ObjectKind>().size() == objects && r.Blocks.empty());
         const std::array instances{f.Add(action::object::Instantiate{subgraph}), f.Add(action::object::Instantiate{subgraph})};
         for (size_t i = 0; i < 2u; ++i) f.Do(UpdateOf<&Transform::P>(instances[i], vec3{0, 5.f * float(i + 1u), 0}));
         const auto placed = [&](size_t i, state::Entity item) { return PlacedFor(r, instances[i], item); };
         const auto held = [&](state::Entity e) { return r.get<const Transform>(e).P; };
         for (size_t i = 0; i < 2u; ++i) expect(fatal(placed(i, a) != a && placed(i, b) != b && placed(i, camera) != camera));
-        // An edit of an item reaches every instance.
         f.Do(UpdateOf<&Transform::P>(a, vec3{2, 0, 0}));
         f.Do(action::object::SetProjection{true, camera});
         expect(r.all_of<Orthographic>(placed(0u, camera)) && r.all_of<Orthographic>(placed(1u, camera)));
-        // A hit on a placed entity in the viewport is a hit on the object whose Instance places it.
+        // Picking a placed entity selects its owning Instance.
         for (size_t i = 0; i < 2u; ++i) {
             const auto hits = ResolveHits(r, std::array{placed(i, a), placed(i, camera)}, false);
             expect(hits.size() == 1u && HitEntity(hits.front()) == instances[i]);
         }
-        // A port's value on one instance is that instance's alone, and an edit of the subgraph leaves it.
+        // Instance port overrides survive subgraph edits.
         f.Do(action::nodes::ExposePort{subgraph, graph::PromotedField{b, state::Key<Transform>(), uint16_t(offsetof(Transform, P))}, std::make_unique<std::string>("Position")});
         const auto port = r.get<const graph::SubgraphInterface>(subgraph).Ports.front().Id;
         std::array<uint32_t, 4> words{};
         const vec3 own{7, 0, 0};
         std::memcpy(words.data(), &own, sizeof(own));
-        // The pose of a placed animated object holds its instance's port values in the components no channel animates.
+        // Unanimated pose components retain instance port values.
         f.Do(action::animation::AddAnimation{"Rotation"});
         f.Do(action::animation::InsertKey{{b, animation::Target<&Transform::R>()}});
         f.Do(action::nodes::SetPortValue{instances[0], port, words});
@@ -1360,11 +1332,9 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
         f.Undo();
         f.Do(action::nodes::SetPortValue{instances[0], port, words});
         expect(held(placed(0u, b)) == own && held(placed(1u, b)) == vec3{3, 0, 0} && held(b) == vec3{3, 0, 0});
-        // The Properties panel draws the instance with the field of its port.
         f.Do(action::selection::Select{instances[0]});
         DrawPanels(f, *f.Panels);
-        // A duplicate of an object alone has nothing below it, and takes the object's place: below its parent, at its local transform and in the subgraph that holds it.
-        // Duplicated with a selected object below it, it holds that object's duplicate, which has an Instance of the same subgraph with the same port values.
+        // Duplicate only selected descendants and preserve parentage, local transforms, subgraph membership and instance port values.
         const auto above = f.AddEmpty("Above");
         f.Do(action::object::SetParent{instances[0], above});
         for (const bool linked : {false, true}) {
@@ -1394,12 +1364,12 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
         expect(held(placed(0u, b)) == own);
         f.Do(action::nodes::ClearPortValue{instances[0], port});
         expect(held(placed(0u, b)) == held(b));
-        // A placed entity composes under the entity of its item's parent, and under the object of the Instance where the parent is no item of the subgraph.
+        // Use the Instance as parent for items whose original parent lies outside the subgraph.
         const auto outside = f.AddEmpty("Outside");
         f.Do(action::object::SetParent{a, outside});
         f.Do(action::object::SetParent{b, a});
         for (size_t i = 0; i < 2u; ++i) expect(ParentOrNull(r, placed(i, a)) == instances[i] && ParentOrNull(r, placed(i, b)) == placed(i, a));
-        // The deleted subgraph stays in the document for its instances, and goes with the last of them.
+        // Release the deleted subgraph with its final instance.
         const auto pairs = PlacedPairs(r, instances[1]);
         f.Do(action::nodes::DeleteItems{{subgraph}});
         expect(r.valid(a) && !RootMembership(r, a) && graph::GraphRoot(r, subgraph) == state::Document && PlacedPairs(r, instances[1]) == pairs);
@@ -1411,16 +1381,12 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
     });
 }
 
-// An Instance of a subgraph holding a point instancer, a point instancer placing that subgraph, and an Instance of a subgraph holding an Instance of an outside subgraph each draw what the fixture's expansion gives at every step.
-// The steps lower, raise and keep the point count while the points move, hide and show a point instancer placing rows, one placing entities and a member, add and remove items of the outside subgraph, and place a cube beside a light below one parent.
-// They hide and show that parent, raise a point instancer's point count while it is hidden, hide and show an Instance of a rig, and hide and show a plain Instance that a point instancer's subgraph holds.
-// They bind a material on the Instance for its member below the point instancer, and delete the Instance through a pick of a member's placed entity.
+// Compare nested instances and point placements with explicit expansion after each edit.
 void InstancedPlacements(GraphFixture &f) {
     auto &r = f.R;
     const auto cube = f.AddCube();
     f.Do(action::nodes::Collapse{FrameScene(r), {cube}});
     const auto cube_subgraph = FindActiveNode(r);
-    // A generated plane whose graph places the subgraph at its points.
     const auto place = [&](state::Entity subgraph, primitive::Plane shape) {
         const auto mesh = f.AddGenerated(shape);
         const auto points = f.Append(mesh, KindOf<MeshToPoints>), instancer = f.Append(mesh, KindOf<InstanceOnPoints>);
@@ -1445,26 +1411,25 @@ void InstancedPlacements(GraphFixture &f) {
     recount();
     toggle(outer);
     toggle(cube);
-    // A light in the subgraph makes each point instancer place entities.
+    // Include a light to force entity placement at every point.
     const auto light = f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>()});
     f.Do(action::nodes::MoveItems{FrameScene(r), cube_subgraph, {light}});
     recount();
     toggle(outer);
     toggle(instancer);
-    // Placements added while their point instancer is hidden draw hidden, and draw again with the others once it shows.
+    // Placements added while hidden must appear with the original placements when visibility returns.
     for (const auto [object, mesh] : {std::pair{outer, outer_plane}, {instancer, plane}}) {
         f.Do(action::object::SetVisible{false, object});
         f.Do(UpdateOf<&primitive::Plane::Subdivisions>(f.Node(mesh, 0u), uvec2{4u, 2u}));
         f.Do(action::object::SetVisible{true, object});
     }
-    // A cube beside a light below one parent.
     const std::array tree{f.AddCube(), f.AddCube(), f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>()})};
     for (const auto child : {tree[1], tree[2]}) f.Do(action::object::SetParent{child, tree[0]});
     f.Do(action::nodes::Collapse{FrameScene(r), {tree.begin(), tree.end()}});
     f.Add(action::object::Instantiate{FindActiveNode(r)});
-    // Hiding the parent leaves its placed light and cube drawn, as the parent's scene draws its children.
+    // Hiding a parent leaves its placed children visible, matching source scene visibility.
     toggle(tree[0]);
-    // An Instance of a subgraph holding an Instance of an outside subgraph places the items the outside subgraph gains and loses.
+    // Nested instances must reflect changes in the external subgraph's membership.
     f.Do(action::nodes::Collapse{FrameScene(r), {f.AddCube()}});
     const auto outside = FindActiveNode(r);
     f.Do(action::nodes::Collapse{FrameScene(r), {f.Add(action::object::Instantiate{outside})}});
@@ -1472,35 +1437,32 @@ void InstancedPlacements(GraphFixture &f) {
     const auto gained = f.AddCube();
     f.Do(action::nodes::MoveItems{FrameScene(r), outside, {gained}});
     f.Do(action::nodes::DeleteItems{{gained}});
-    // A material bound on the Instance for the cube, which the Instance's block draws through the placements.
+    // Propagate the Instance material override through point placements.
     f.Do(action::object::AddMaterial{});
     auto material = state::Null;
     for (const auto [e, added] : r.view<const Material>().each()) {
         if (material == state::Null || added.Index > r.get<const Material>(material).Index) material = e;
     }
     f.Do(action::scene::BindVariantMaterial{.Owner = instance, .Object = cube, .Slot = 0u, .Purpose = BindingPurpose::All, .Material = material});
-    // A pick of a placed light below the Instance selects the Instance, which the delete then deletes.
+    // Picking a placed light targets the owning Instance for deletion.
     const auto placed = AllPlaced(r);
     const auto placed_light = std::ranges::find_if(placed, [&](state::Entity e) { return PlacedSource(r, e) == light && SelectionOwner(r, e).first == instance; });
     f.Do(action::selection::Pick{false, ResolveHits(r, std::array{*placed_light}, false).front()});
     f.Do(action::object::Delete{});
     expect(!r.valid(instance));
-    // Hiding an Instance of a rig hides its placed bones and joints.
     toggle(f.Instantiate(ImportedRig(f)));
-    // Hiding a plain Instance that a point instancer's subgraph holds hides what it places at each placement, and leaves its sibling drawn.
+    // Hiding the nested Instance must preserve its sibling at each point.
     const auto nested = f.Add(action::object::Instantiate{outside});
     f.Do(action::nodes::Collapse{FrameScene(r), {nested, f.AddCube()}});
     place(FindActiveNode(r), {.Subdivisions = {2u, 1u}});
     toggle(nested);
 }
 
-// A point instancer's plane with a linked duplicate, an Instance of the plane's subgraph, and an Instance of a subgraph holding that Instance each draw what the fixture's expansion gives at every step.
+// Compare linked copies and two levels of nested instances against explicit expansion.
 void NestedPlacements(GraphFixture &f) {
     auto &r = f.R;
-    // A stage with instances, an instance in another's prototype, and a point instancer, as USD names them.
     f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/instancing.usda"});
-    // A plane places a subgraph of two cubes at its points.
-    // The first cube's vertices sit off its origin, and its collider is a box fitted to them.
+    // Offset the first cube's vertices from its origin to check box fitting.
     const auto offset_mesh = f.AddGenerated(primitive::Cube{});
     f.Route(offset_mesh, {f.Node(offset_mesh, 0u), f.Append(offset_mesh, KindOf<TransformElements>, {Set<&TransformElements::Delta, &Transform::P>(vec3{1, 0, 0})})});
     const std::array cubes{f.Object(offset_mesh), f.Object(f.AddGenerated(primitive::Cube{}))};
@@ -1514,43 +1476,39 @@ void NestedPlacements(GraphFixture &f) {
     const auto to_points = f.Append(mesh, KindOf<MeshToPoints>), instancer = f.Append(mesh, KindOf<InstanceOnPoints>);
     f.Route(mesh, {f.Node(mesh, 0u), to_points, instancer});
     f.Do(UpdateOf<&InstanceOnPoints::Subgraph>(instancer, subgraph));
-    // A linked duplicate of the plane places a set like the plane's without cooking the plane's graph.
+    // Linked duplicates must place independently without reevaluating the shared graph.
     f.Do(action::selection::Select{plane});
     const auto cooks = Cooks(r);
     const auto linked = f.Add(action::object::DuplicateLinked{});
     expect(Cooks(r) == cooks && linked != plane);
-    // The duplicate drops its set when it draws another geometry, and places one again when it draws the plane's.
+    // Changing geometry drops the duplicate's placements until the original geometry returns.
     const auto cube = f.AddCube();
     for (const auto drawn : {cube, plane}) f.Do(action::nodes::AssignReference{{linked, ReferenceKind::Geometry, 0u}, drawn});
-    // A change of the duplicate's parent keeps its one set.
+    // Reparenting must preserve a single placement set.
     f.Do(action::object::SetParent{linked, cube});
     f.Do(action::object::ClearParent{linked});
-    // An instance of the plane's subgraph, and an instance of a subgraph that holds that instance.
     const auto plane_subgraph = f.CollapseHierarchy(plane);
     const auto inner = f.Add(action::object::Instantiate{plane_subgraph});
     f.Do(UpdateOf<&Transform::P>(inner, vec3{0, 4, 0}));
     const auto outer = f.Add(action::object::Instantiate{f.CollapseHierarchy(inner)});
     f.Do(UpdateOf<&Transform::P>(outer, vec3{6, 0, 0}));
-    // An edit of a source reaches its placed entities through each level, and a cook that moves the placements reaches theirs.
+    // Propagate source edits and placement motion through every level.
     f.Do(UpdateOf<&Transform::P>(cubes[1], vec3{0, 2, 0}));
     f.Do(UpdateOf<&Transform::P>(inner, vec3{0, 5, 0}));
     f.Do(UpdateOf<&InstanceOnPoints::Scale>(instancer, vec3{.5f, .5f, .5f}));
-    // A duplicate of the outer instance, which then places the plane's subgraph instead.
     f.Do(action::selection::Select{outer});
     f.Do(action::nodes::AssignReference{{f.Add(action::object::Duplicate{}), ReferenceKind::InstanceSubgraph, 0u}, plane_subgraph});
-    // Making the inner instance unique gives the object made for the plane a graph of its own, which places the subgraph.
+    // Making the inner instance unique creates a separate placement graph for its plane.
     f.Do(action::nodes::MakeUnique{inner});
     const auto closure = ObjectClosure(r, inner);
     const auto own_plane = *std::ranges::find_if(closure, [&](state::Entity e) { return PlacementsOf(r, e) != nullptr; });
     expect(r.get<const ObjectGeometry>(own_plane).Entity != mesh && PlacementsOf(r, own_plane)->Subgraph == subgraph);
 }
 
-// An instance's placed entity of an object draws the object's geometry, whose graph reads the objects it refers to.
-// The object of its own that making the instance unique or duplicating the hierarchy makes for the object draws its own geometry.
-// That geometry's graph and the subgraphs it uses refer to the objects made beside it, and keep the result.
+// Instances use source geometry and original references.
+// Make Unique and hierarchy duplication must remap graph and subgraph operands to the new objects without changing the result.
 void ContextualSubgraph(GraphFixture &f) {
     auto &r = f.R;
-    // The nodes of the mesh's graph and of each subgraph it uses.
     const auto nodes_of = [&](state::Entity mesh) {
         auto nodes = NodesOf(r, mesh);
         for (size_t i = 0; i < nodes.size(); ++i) {
@@ -1573,7 +1531,6 @@ void ContextualSubgraph(GraphFixture &f) {
             if (collapsed) f.Do(action::nodes::Collapse{mesh, {boolean, info}});
             for (const auto child : {operand, object}) f.Do(action::object::SetParent{child, root});
             const auto shape = f.Shaped(mesh);
-            // The graph's object and the operand as objects of their own, below the instance's or the duplicate's root.
             auto own_object = state::Null, own_operand = state::Null;
             const auto find_own = [&](state::Entity own_root) {
                 for (const auto child : Children{&r, own_root}) (NodesOf(r, r.get<const ObjectGeometry>(child).Entity).size() > 1u ? own_object : own_operand) = child;
@@ -1602,7 +1559,7 @@ void ContextualSubgraph(GraphFixture &f) {
     }
 }
 
-// A selected part of an object, such as a bone's joint, duplicates nothing on its own.
+// A selected joint alone cannot duplicate its bone.
 void DuplicateSkipsParts(GraphFixture &f) {
     ImportedRig(f);
     const auto part = *f.R.view<const BoneSubPartOf>().begin();
@@ -1652,7 +1609,7 @@ void LinkedSkinPoses(GraphFixture &f) {
     check();
 }
 
-// The mesh's source after the position edit over every vertex, which reads the parameter attribute holding `value` at each vertex when given.
+// Supply the optional parameter attribute on every source vertex.
 Shape PositionEdited(GraphFixture &f, state::Entity mesh, PositionEditOp op, float factor, uint32_t repeat, PositionOperationOptions options, float (*value)(const Mesh &, he::VH) = nullptr) {
     auto &meshes = f.Store();
     return EditedSource(f, mesh, [&](uint32_t clone) {
@@ -1660,29 +1617,25 @@ Shape PositionEdited(GraphFixture &f, state::Entity mesh, PositionEditOp op, flo
         ExecuteGeometryPositions(f.R, {.StoreId = clone, .Selection = AllHandles(Mesh{meshes, clone})}, op, factor, repeat, options);
     });
 }
-// Shrink/Fatten moves each vertex by the width the ops compute from its position.
-// The kernel reads the factor at each vertex from the attribute, past the constant factor's zero check.
+// Use per-vertex widths even when the constant Shrink/Fatten factor is zero.
 void ExpectWidthsShrunk(GraphFixture &f, const BuiltGraph &g) { expect(f.Shaped(g.Mesh) == PositionEdited(f, g.Mesh, PositionEditOp::ShrinkFatten, 1.f, 1u, {}, WidthAt)); }
-// Smooth moves each vertex by the factor the ops compute from its height, which a repeated smooth reads once from its input.
+// Repeated smoothing must sample the height-dependent factor once from the input.
 void ExpectSmoothFactors(GraphFixture &f, const BuiltGraph &g) {
     const auto smooth = f.R.get<const action::mesh::SmoothVertices>(g.Nodes[5]);
     expect(Near(f.Shaped(g.Mesh).Vertices, PositionEdited(f, g.Mesh, PositionEditOp::Smooth, smooth.Factor, smooth.Repeat, {}, [](const Mesh &mesh, he::VH v) { return .25f * test::Position(mesh, v).z + .5f; }).Vertices));
 }
-// Randomize moves each vertex by the amount the ops compute from its distance to the origin.
 void ExpectRandomAmounts(GraphFixture &f, const BuiltGraph &g) {
     const auto randomize = f.R.get<const action::mesh::Randomize>(g.Nodes[4]);
     expect(Near(f.Shaped(g.Mesh).Vertices, PositionEdited(f, g.Mesh, PositionEditOp::Randomize, randomize.Amount, 1u, {.Randomize = PositionRandomize{randomize.Uniform, randomize.Normal, randomize.Seed}}, [](const Mesh &mesh, he::VH v) { return .1f * Length(test::Position(mesh, v)); }).Vertices));
 }
-// Set Position doubles the smoothed positions and raises them by one.
 void ExpectSmoothedOffsets(GraphFixture &f, const BuiltGraph &g) {
     const auto offset = PositionEdited(f, g.Mesh, PositionEditOp::Smooth, .5f, 1u, {}).Vertices | std::views::transform([](const Corner &p) { return Corner{2.f * p[0], 2.f * p[1], 2.f * p[2] + 1.f}; }) | std::ranges::to<std::vector>();
     expect(Near(f.Shaped(g.Mesh).Vertices, offset));
 }
-// Poke offsets each face of the source by `offset` at the face.
 void ExpectPokes(GraphFixture &f, state::Entity mesh, float (*offset)(const Mesh &, he::FH)) {
     expect(f.Shaped(mesh) == TopologyReference(f, mesh, MeshTopologyOp::Poke, [&](uint32_t clone) { return f.Store().AttributeRef(AddValues<float, AttributeDomain::Face>(f.Store(), clone, "parameter", offset)); }));
 }
-// A face reads the mean of its vertices' positions, so each face's offset is the width at its center.
+// Face offsets use width at the mean vertex position.
 void ExpectCenterPokes(GraphFixture &f, const BuiltGraph &g) {
     expect(!f.Fault(g.Nodes[1]));
     ExpectPokes(f, g.Mesh, [](const Mesh &m, he::FH face) {
@@ -1700,43 +1653,38 @@ void ExpectCuts(GraphFixture &f, state::Entity mesh, float cuts) {
     expect(f.Shaped(mesh) == EditedSource(f, mesh, [&](uint32_t clone) { f.Run(clone, {Op(MeshTopologyOp::Subdivide, cuts, TopologyFlagSelectAll)}); }));
 }
 
-// Whether the shapes are equal, with their sorted vertex positions equal bit for bit.
+// Compare sorted positions bit for bit.
 bool SameBits(const Shape &a, const Shape &b) {
     const auto bits = [](const Shape &shape) { return shape.Vertices | std::views::join | std::views::transform([](float c) { return std::bit_cast<uint32_t>(c); }) | std::ranges::to<std::vector>(); };
     return a == b && bits(a) == bits(b);
 }
 using action::mesh::DeleteMode;
 constexpr auto Cuts = ParameterSocket<&action::mesh::Subdivide::Cuts>;
-// The stored output type of an op node.
 NodeUpdate OutputType(mx::Type type) {
     return [type](GraphFixture &f, state::Entity node) { f.Do(action::nodes::SetOpOutputType{node, type}); };
 }
-// The node's selection applies to the domain and selects every element while unlinked.
+// An unlinked selection includes every element of the target domain.
 NodeUpdate SelectsOn(Element domain) {
     return [domain](GraphFixture &f, state::Entity node) { f.Do(action::nodes::SetInlineSelection{node, std::make_unique<InlineSelection>(InlineSelection{.Domain = domain, .All = true})}); };
 }
-// Plane Side selects the positions in front of the plane through (-0.5, 0, -0.5) facing +x and +z.
 const std::vector<NodeUpdate> FrontOfDiagonal{Literal("point", vec3{-.5f, 0.f, -.5f}), Literal("normal", vec3{1.f, 0.f, 1.f}), Literal("side", 0)};
-// A Convert Domain node's source domain, target domain and mode.
 NodeUpdate Converts(std::string_view source, std::string_view target, std::string_view mode) {
     return [source, target, mode](GraphFixture &f, state::Entity node) {
         for (const auto [input, value] : {std::pair{"source", source}, std::pair{"target", target}, std::pair{"mode", mode}}) f.Do(OpInputOf(node, input, std::string{value}));
     };
 }
-// Set Position sets each vertex to twice its position.
 const GraphDescription DoubledPositions{primitive::Cube{}, {{"position"}, {"multiply", {Literal("in2", 2.f)}}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}}, {{1, 2, 0, "in1"}, {2, 3, 1}, {0, 3, 0}}, 3};
-// Ops before, between and after two Convert Domain nodes offset the positions.
 const GraphDescription ConvertedOffsets{primitive::Cube{}, {{"position"}, {"multiply", {Literal("in2", 2.f)}}, {"convertdomain", {Converts("vertex", "face", "mean")}}, {"add", {Literal("in2", vec3{0.f, 0.f, 1.f})}}, {"convertdomain", {Converts("face", "vertex", "max")}}, {"multiply", {Literal("in2", .25f)}}, {KindOf<SetPosition>}}, {{1, 2, 0, "in1"}, {2, 3, 0, "in"}, {3, 4, 0, "in1"}, {4, 5, 0, "in"}, {5, 6, 0, "in1"}, {6, 7, 1}, {0, 7, 0}}, 7};
-// The same graph with each conversion's result written by a Store node on its domain and read back.
+// Use explicit Store nodes on the converted domains as the reference.
 const GraphDescription StoredOffsets{primitive::Cube{}, {{"position"}, {"multiply", {Literal("in2", 2.f)}}, {"convertdomain", {Converts("vertex", "face", "mean")}}, {KindOf<StoreNamedAttribute>, {Named("a"), Set<&StoreNamedAttribute::Domain>(AttributeDomain::Face)}}, {"geompropvalue", {Text("geomprop", "a"), Literal("default", vec3{})}}, {"add", {Literal("in2", vec3{0.f, 0.f, 1.f})}}, {"convertdomain", {Converts("face", "vertex", "max")}}, {KindOf<StoreNamedAttribute>, {Named("b")}}, {"geompropvalue", {Text("geomprop", "b"), Literal("default", vec3{})}}, {"multiply", {Literal("in2", .25f)}}, {KindOf<SetPosition>}}, {{1, 2, 0, "in1"}, {2, 3, 0, "in"}, {3, 4, 1}, {0, 4, 0}, {5, 6, 0, "in1"}, {6, 7, 0, "in"}, {7, 8, 1}, {4, 8, 0}, {9, 10, 0, "in1"}, {10, 11, 1}, {8, 11, 0}}, 11};
-// The rotation leaves no two moved corners a GPU rounding apart in sort order.
+// Separate rotated coordinates enough to keep GPU rounding from changing sort order.
 const Transform ConstantDelta{{1.f, 2.f, 3.f}, numeric::AngleAxis(.5f, Normalize(vec3{1.f, 2.f, 3.f})), {2.f, 1.f, .5f}};
-// A geompropvalue op that finds no attribute of its name and type shows that it found none, and Set Position reads its default.
+// A missing name or type reports an absent attribute and Set Position uses the default.
 void ExpectProbeDefault(GraphFixture &f, const BuiltGraph &g) {
     expect(f.Fault(g.Nodes[1]) == NodeFault::NotFound && !f.Fault(g.Nodes[2]));
     expect(Near(f.Shaped(g.Mesh).Vertices, SourcePoints(f, g.Mesh, [](uint32_t, vec3 p) { return p + vec3{0.f, 0.f, 1.f}; })));
 }
-// A program on corners reads each corner's shading normal as the viewport shades it: its face's on a flat face, its sector's beside a sharp edge, and else its vertex's.
+// Match viewport corner normals using the face normal on flat faces, sector normals at sharp edges and vertex normals elsewhere.
 void ExpectCornerNormals(GraphFixture &f, const BuiltGraph &g) {
     expect(!f.Fault(g.Nodes[10]));
     const auto &meshes = f.Store();
@@ -1755,10 +1703,10 @@ void ExpectCornerNormals(GraphFixture &f, const BuiltGraph &g) {
             normals.insert({std::round(expected.x * 1e3f), std::round(expected.y * 1e3f), std::round(expected.z * 1e3f)});
         }
     }
-    // Flat, sector and vertex normals give the corners more distinct normals than the six faces have.
+    // Expect more distinct shading normals than faces.
     expect(normals.size() > 6u);
 }
-// Four points on a line, each with a color of its own, which a record without faces holds on its vertices.
+// Point-only meshes store colors on vertices.
 MeshSource ColoredPoints() {
     MeshSource points;
     auto &colors = points.Attrs.Colors0.emplace().Values;
@@ -1770,7 +1718,6 @@ MeshSource ColoredPoints() {
     points.Data.Edges = {{0u, 1u}, {1u, 2u}, {2u, 3u}};
     return points;
 }
-// A color read on the vertices of a record without faces is each vertex's own color.
 void ExpectVertexColors(GraphFixture &f, const BuiltGraph &g) {
     const auto &meshes = f.Store();
     const auto id = f.Output(g.Mesh);
@@ -1783,7 +1730,7 @@ void ExpectVertexColors(GraphFixture &f, const BuiltGraph &g) {
         for (uint32_t c = 0u; c < 4u; ++c) expect(std::bit_cast<float>(words[c]) == expected[c]);
     }
 }
-// A Bevel without a selection of its own evaluates its linked selection on edges, as a selection the Domain combo sets to edges does, which selects other elements than one on vertices.
+// Compare Bevel's implicit edge selection with explicit edge and vertex domains.
 void ExpectNaturalEdges(GraphFixture &f, const BuiltGraph &g) {
     const auto natural = f.Shaped(g.Mesh);
     const auto shaped = [&](Element domain) {
@@ -1792,7 +1739,6 @@ void ExpectNaturalEdges(GraphFixture &f, const BuiltGraph &g) {
     };
     expect(natural == shaped(Element::Edge) && natural != shaped(Element::Vertex));
 }
-// The Vec3 attribute holds the position each output vertex has in the source.
 bool HoldsSourcePositions(GraphFixture &f, state::Entity mesh, std::string_view name) {
     const auto &meshes = f.Store();
     const auto attribute = meshes.FindAttribute(f.Output(mesh), name);
@@ -1805,15 +1751,14 @@ bool HoldsSourcePositions(GraphFixture &f, state::Entity mesh, std::string_view 
         return held;
     });
 }
-// The output holds no attribute of a node output.
 bool HoldsNoOutputs(GraphFixture &f, state::Entity mesh) {
     bool none = true;
     f.Store().ForEachNamedAttribute(f.Output(mesh), [&](uint32_t, const auto &a) { none = none && !a.NameView().starts_with(".out."); });
     return none;
 }
-// Capture holds the positions before Set Position doubles them, and Store Named Attribute writes them as "rest".
+// Capture preserves original positions as rest across Set Position.
 const GraphDescription CapturedRest{primitive::Cube{}, {{"position"}, {KindOf<Capture>}, {"position"}, {"multiply", {Literal("in2", 2.f)}}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}, {KindOf<StoreNamedAttribute>, {Named("rest")}}}, {{1, 2, 1}, {0, 2, 0}, {3, 4, 0, "in1"}, {2, 5, 0}, {4, 5, 1}, {5, 6, 0}, {2, 6, 1, {}, 3}}, 6};
-// Store Named Attribute writes the positions before Set Position doubles them, and a second one writes them again as "rest" from a read by name.
+// Compare Capture with a named attribute stored before Set Position.
 const GraphDescription StoredRest{primitive::Cube{}, {{"position"}, {KindOf<StoreNamedAttribute>, {Named("held")}}, {"position"}, {"multiply", {Literal("in2", 2.f)}}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}, {"geompropvalue", {Text("geomprop", "held"), Literal("default", vec3{})}}, {KindOf<StoreNamedAttribute>, {Named("rest")}}}, {{1, 2, 1}, {0, 2, 0}, {3, 4, 0, "in1"}, {2, 5, 0}, {4, 5, 1}, {5, 7, 0}, {6, 7, 1}}, 7};
 void ExpectCapturedRest(GraphFixture &f, const BuiltGraph &g) {
     expect(HoldsSourcePositions(f, g.Mesh, "rest") && HoldsNoOutputs(f, g.Mesh));
@@ -1824,7 +1769,6 @@ void ExpectCapturedRest(GraphFixture &f, const BuiltGraph &g) {
     expect(SameBits(f.Shaped(stored.Mesh), f.Shaped(g.Mesh)));
     for (const auto v : Mesh{meshes, f.Output(g.Mesh)}.vertices()) expect(captured[*v] == read[*v]);
 }
-// The output elements where the Bool attribute holds.
 uint32_t Marked(GraphFixture &f, state::Entity mesh, std::string_view name) {
     const auto &meshes = f.Store();
     const auto id = f.Output(mesh);
@@ -1833,7 +1777,7 @@ uint32_t Marked(GraphFixture &f, state::Entity mesh, std::string_view name) {
     const auto view = meshes.AttributeView<bool>(attribute);
     return uint32_t(std::ranges::count_if(AllHandles(Mesh{meshes, id}).Get(ElementOf(meshes.GetAttribute(attribute).Domain)), [&](uint32_t handle) { return view[handle]; }));
 }
-// Expects the counts of the elements the stored outputs mark, from "a" on, and no hidden attribute on the output.
+// Check marked element counts in consecutive named outputs and exclude hidden attributes.
 void ExpectMarked(GraphFixture &f, state::Entity mesh, std::initializer_list<uint32_t> counts) {
     for (char name = 'a'; const auto count : counts) {
         const auto marked = Marked(f, mesh, std::string(1u, name++));
@@ -1841,7 +1785,7 @@ void ExpectMarked(GraphFixture &f, state::Entity mesh, std::initializer_list<uin
     }
     expect(HoldsNoOutputs(f, mesh));
 }
-// A chain of nodes after the displayed node writing consecutive outputs of the description's kind node `node` as "a", "b" and on, on the domains, the last of which it then displays.
+// Append stores named a, b and so on for successive outputs on their specified domains and display the final store.
 GraphDescription StoringOutputs(GraphDescription graph, uint32_t node, std::initializer_list<AttributeDomain> domains) {
     auto output = FieldOutput(std::get<uint16_t>(graph.Nodes[node - 1u].Kind));
     for (char name = 'a'; const auto domain : domains) {
@@ -1853,12 +1797,11 @@ GraphDescription StoringOutputs(GraphDescription graph, uint32_t node, std::init
     }
     return graph;
 }
-// The 2 by 2 plane's extrusion of every face, before a Subdivide whose cuts the edit raises.
 const GraphDescription ExtrudedPlane{primitive::Plane{.Subdivisions = {2u, 2u}}, {{KindOf<graph::Extrude>, {Set<&graph::Extrude::OffsetScale>(.5f)}}, {KindOf<action::mesh::Subdivide>}}, {{0, 1, 0}, {1, 2, 0}}, 2};
-// Each of the extrusion's four top faces and eight side faces splits into four, and then into nine.
+// Each of four top faces and eight sides splits into four quads and then nine.
 void ExpectTopSide(GraphFixture &f, const BuiltGraph &g) {
     ExpectMarked(f, g.Mesh, {16u, 32u});
-    // A change to the cuts keeps the extrusion's output, and the next change cooks from it, which holds the extrusion's outputs for the stores after it.
+    // Editing cuts must reuse the extrusion and preserve its outputs for subsequent stores.
     f.Do(UpdateOf<&action::mesh::Subdivide::Cuts>(g.Nodes[2], 2u));
     ExpectMarked(f, g.Mesh, {36u, 72u});
     const auto nodes = f.R.Resources.get<const CookCount>().Nodes;
@@ -1866,17 +1809,14 @@ void ExpectTopSide(GraphFixture &f, const BuiltGraph &g) {
     expect(f.R.Resources.get<const CookCount>().Nodes - nodes == 3u) << "cooked" << f.R.Resources.get<const CookCount>().Nodes - nodes;
     ExpectMarked(f, g.Mesh, {16u, 32u});
 }
-// The 2 by 2 plane under an operator of the kind with the updates.
 GraphDescription PlaneUnder(uint16_t kind, std::vector<NodeUpdate> updates) { return {primitive::Plane{.Subdivisions = {2u, 2u}}, {{kind, std::move(updates)}}, {{0, 1, 0}}, 1}; }
-// An oracle that expects those counts of the built graph's output.
 template<uint32_t... Counts> constexpr auto Marks = [](GraphFixture &f, const BuiltGraph &g) { ExpectMarked(f, g.Mesh, {Counts...}); };
-// An eight-slice cylinder generated in place of the source.
 GraphDescription Generated(std::vector<NodeUpdate> updates) {
     updates.push_back(Set<&primitive::Cylinder::Slices>(8u));
     return {primitive::Cube{}, {{KindOf<primitive::Cylinder>, std::move(updates)}}, {}, 1};
 }
-// The intersection of the cube with a bar through its x sides is the bar's middle, whose faces along x come from the bar and whose caps come from the cube.
-// The intersection edges are the edges between a face of the bar and a face of the cube.
+// Intersection side faces come from the bar and caps from the cube.
+// Intersection edges separate faces from different sources.
 void ExpectBooleanOutputs(GraphFixture &f, const BuiltGraph &g) {
     const auto &meshes = f.Store();
     const auto id = f.Output(g.Mesh);
@@ -1895,9 +1835,7 @@ void ExpectBooleanOutputs(GraphFixture &f, const BuiltGraph &g) {
     }
     expect(bar > 0u && intersection >= 8u && HoldsNoOutputs(f, g.Mesh)) << "bar" << bar << "intersection" << intersection;
 }
-// An eight-segment circle of edges, which loops without a face.
 const primitive::Circle EdgeLoop{.Segments = 8u, .Fill = primitive::FillType::None};
-// The hull's faces are every face of its output.
 void ExpectHull(GraphFixture &f, const BuiltGraph &g) {
     const auto faces = Mesh{f.Store(), f.Output(g.Mesh)}.FaceCount();
     expect(faces > 0u);
@@ -1906,14 +1844,14 @@ void ExpectHull(GraphFixture &f, const BuiltGraph &g) {
 const std::array<GraphData, 81> DataGraphs{{
     {"ExtrudeSubdivide", {primitive::Plane{}, {{KindOf<graph::Extrude>}, {KindOf<action::mesh::Subdivide>, {Set<&action::mesh::Subdivide::Cuts>(2u)}}}, {{0, 1, 0}, {1, 2, 0}}, 2}, nullptr, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&action::mesh::Subdivide::Cuts>(f.Node(mesh, 2u), 3u)); }},
     {"ScalePositions", DoubledPositions, [](GraphFixture &f, const BuiltGraph &g) { expect(Near(f.Shaped(g.Mesh).Vertices, SourcePoints(f, g.Mesh, [](uint32_t, vec3 p) { return 2.f * p; }))); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 2u), "in2", 3.f); }, CalledInput{1u, vec3{}}},
-    // The selection evaluates on vertices in place of Extrude's faces, so its program reads the positions where they are stored.
+    // Override Extrude's face domain to read positions directly on vertices.
     {"CompareSelectsExtrusion", {primitive::Cube{}, {{"position"}, {"extract", {Literal("index", 2)}}, {"ifgreater", {Literal("value2", 0.f)}}, {KindOf<graph::Extrude>, {SelectsOn(Element::Vertex)}}}, {{1, 2, 0, "in"}, {2, 3, 0, "value1"}, {3, 4, 1}, {0, 4, 0}}, 4}, ExpectUpperExtruded, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 2u), "index", 0); }, CalledInput{2u, false}},
     {"NamedAttributeReads", {primitive::Plane{}, {{"geompropvalue", {Text("geomprop", "offset"), Literal("default", vec3{})}}, {KindOf<SetPosition>}}, {{1, 2, 1}, {0, 2, 0}}, 2, AddOffsets}, [](GraphFixture &f, const BuiltGraph &g) { expect(Near(f.Shaped(g.Mesh).Vertices, SourcePoints(f, g.Mesh, [](uint32_t v, vec3 p) { return p + OffsetOf(v); }))); }, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&SetPosition::Offset>(f.Node(mesh, 2u), false)); }, CalledInput{0u, vec3{}}},
     // The rings at the major radius have zero curvature and stay with either comparison.
     {"CurvatureSelectsOuterTorus", {primitive::Torus{}, {{"curvature", {Text("kind", "gaussian")}}, {"ifgreater", {Literal("value2", .1f)}}, {KindOf<action::mesh::Delete>}}, {{1, 2, 0, "value1"}, {2, 3, 1}, {0, 3, 0}}, 3}, [](GraphFixture &f, const BuiltGraph &g) {
          const auto [outer, inner] = OuterInner(f, g.Mesh);
          expect(outer == 0u && inner > 0u) << "outer" << outer << "inner" << inner; }, [](GraphFixture &f, state::Entity mesh) {
-         // The curvature moves to the second operand in one gesture, so the comparison takes the curvatures below the threshold.
+         // Reversing operands in one gesture selects curvatures below the threshold.
          const auto curvature = f.Node(mesh, 1u), compare = f.Node(mesh, 2u);
          const auto first = f.OpSocket(compare, "value1");
          f.Stage(action::nodes::Unlink{mesh, compare, first}, OpInputOf(compare, "value1", action::nodes::OpLiteral{mx::Type::Float, {std::bit_cast<uint32_t>(.1f)}}), Link{mesh, curvature, f.Out(curvature), compare, f.OpSocket(compare, "value2")});
@@ -1923,56 +1861,54 @@ const std::array<GraphData, 81> DataGraphs{{
     {"StorePromotes", {primitive::Plane{}, {{"position"}, {KindOf<StoreNamedAttribute>, {Named("rest")}}, {KindOf<action::mesh::Subdivide>, {Set<&action::mesh::Subdivide::Cuts>(2u)}}}, {{1, 2, 1}, {0, 2, 0}, {2, 3, 0}}, 3}, [](GraphFixture &f, const BuiltGraph &g) { expect(RestMatches(f, g.Mesh)); }, [](GraphFixture &f, state::Entity mesh) {
          f.Do(UpdateOf<&action::mesh::Subdivide::Cuts>(f.Node(mesh, 3u), 3u));
          expect(RestMatches(f, mesh)); }},
-    // An and op reads a vertex and a face field on Delete's vertices, where the face field holds at a vertex when a face around it does.
-    // The selection is the 16 boundary vertices, and deleting them leaves the middle four faces.
-    // Deleting faces reads both fields on faces, where the vertex field holds at a face when all its vertices do, which no face's do.
+    // Vertex conversion accepts any incident selected face, giving 16 boundary vertices and four surviving interior faces.
+    // Face conversion requires all vertices, excluding every face here.
     {"DomainMismatch", {primitive::Plane{.Subdivisions = {4u, 4u}}, {{"boundary", {Text("domain", "vertex")}}, {"boundary", {Text("domain", "face")}}, {"and"}, {KindOf<action::mesh::Delete>}}, {{1, 3, 0, "in1"}, {2, 3, 0, "in2"}, {3, 4, 1}, {0, 4, 0}}, 4}, [](GraphFixture &f, const BuiltGraph &g) { expect(!f.Fault(g.Nodes[3])); }, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&action::mesh::Delete::Mode>(f.Node(mesh, 4u), DeleteMode::Faces)); }, {}, 4u, 16u},
     {"JoinGenerated", {primitive::Cube{}, {{KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{2.f, .5f, 1.f})}}, {KindOf<Join>}}, {{0, 2, 0}, {1, 2, 0}}, 2, AddWeights}, ExpectJoinedDefaults, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&primitive::Cube::HalfExtents>(f.Node(mesh, 1u), vec3{.5f, .5f, .5f})); }},
     {"BooleanIntersection", {primitive::Cube{}, {{KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{2.f, .25f, .75f})}}, {KindOf<graph::Boolean>, {Set<&graph::Boolean::Operation>(BooleanOperation::Intersection)}}}, {{0, 2, 0}, {1, 2, 1}}, 2}, [](GraphFixture &f, const BuiltGraph &g) { expect(std::abs(OutputVolume(f, g.Mesh) - 1.5) < 1e-4); }, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&graph::Boolean::Operation>(f.Node(mesh, 2u), BooleanOperation::Union)); }},
-    // Deleting the top vertices takes the sides too, and Fill declines the loop that already bounds the remaining face.
+    // Deleting the top vertices removes the sides and exposes a loop already bounded by the remaining face.
     {"BoundaryFillsHole", {primitive::Cube{}, {{"position"}, {"extract", {Literal("index", 2)}}, {"ifgreater", {Literal("value2", .9f)}}, {KindOf<action::mesh::Delete>, {Set<&action::mesh::Delete::Mode>(DeleteMode::Faces)}}, {"boundary"}, {KindOf<action::mesh::Fill>}}, {{1, 2, 0, "in"}, {2, 3, 0, "value1"}, {3, 4, 1}, {5, 6, 1}, {0, 4, 0}, {4, 6, 0}}, 6}, [](GraphFixture &f, const BuiltGraph &g) {
          const Mesh output{f.Store(), f.Output(g.Mesh)};
          expect(output.FaceCount() == 6u && output.HasClosedSurface()) << "faces" << output.FaceCount();
          expect(std::abs(test::EnclosedVolume(output).value_or(-1.0) - 8.0) < 1e-4); }, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&action::mesh::Delete::Mode>(f.Node(mesh, 4u), DeleteMode::Vertices)); }, CalledInput{2u, false}, {}, 1u},
-    // A threshold above every vertex seeds nothing, so both cubes stay.
     {"LinkedDeletesComponent", {primitive::Cube{}, {{KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{.5f, .5f, .5f})}}, {KindOf<Join>}, {"position"}, {"extract", {Literal("index", 2)}}, {"ifgreater", {Literal("value2", .9f)}}, {"linked"}, {KindOf<action::mesh::Delete>}}, {{0, 2, 0}, {1, 2, 0}, {2, 7, 0}, {3, 4, 0, "in"}, {4, 5, 0, "value1"}, {5, 6, 0}, {6, 7, 1}}, 7}, [](GraphFixture &f, const BuiltGraph &g) {
          const Mesh output{f.Store(), f.Output(g.Mesh)};
          expect(output.VertexCount() == 8u && output.FaceCount() == 6u) << "vertices" << output.VertexCount() << "faces" << output.FaceCount();
          expect(std::abs(test::EnclosedVolume(output).value_or(-1.0) - 1.0) < 1e-4); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 5u), "value2", 10.f); }, {}, {}, 12u},
-    // Seeding Adjacent, at More by one step, with the plane's three vertex columns past x = 1.5 grows the seed by the column beside it, which Delete removes with the seed.
+    // Growing the three columns beyond x = 1.5 by one step includes the adjacent column.
     {"AdjacentDeletesRing", {primitive::Plane{.HalfExtents = {4.f, 4.f}, .Subdivisions = {8u, 8u}}, {{"position"}, {"extract", {Literal("index", 0)}}, {"ifgreater", {Literal("value2", 1.5f)}}, {"adjacent"}, {KindOf<action::mesh::Delete>}}, {{0, 5, 0}, {1, 2, 0, "in"}, {2, 3, 0, "value1"}, {3, 4, 0}, {4, 5, 1}}, 5}, [](GraphFixture &f, const BuiltGraph &g) { ExpectColumnsThrough(f, g.Mesh, 0); },
-     // Less shrinks the seed by its column beside the rest, so Delete removes the two columns past x = 2.5.
+     // Shrinking once leaves two columns beyond x = 2.5.
      [](GraphFixture &f, state::Entity mesh) {
          Text("mode", "less")(f, f.Node(mesh, 4u));
          ExpectColumnsThrough(f, mesh, 2);
      }},
-    // Plane Side holds the edge on the +x border of the row of faces at the greatest z, whose ring is the row's five edges along z, which Adjacent grows by the 13 edges touching them.
-    // Deleting the 18 edges deletes the eight faces of the two rows at the greatest z.
-    // Every ring edge touches an unselected edge, so shrinking the ring selects nothing.
+    // The +x boundary edge at maximum z defines a five-edge ring along z.
+    // Growing adds 13 adjacent edges and removes two rows of four faces on deletion.
+    // Shrinking removes every ring edge because each touches an unselected edge.
     {"EdgeRingAdjacentDeletes", {primitive::Plane{.HalfExtents = {2.f, 2.f}, .Subdivisions = {4u, 4u}}, {{"planeside", {Literal("point", vec3{2.625f, 0.f, 0.f}), Literal("normal", vec3{2.f, 0.f, 1.f}), Literal("side", 0)}}, {"edgering"}, {"adjacent", {Text("domain", "edge")}}, {KindOf<action::mesh::Delete>, {Set<&action::mesh::Delete::Mode>(DeleteMode::Edges)}}}, {{1, 2, 0}, {2, 3, 0}, {3, 4, 1}, {0, 4, 0}}, 4}, nullptr, [](GraphFixture &f, state::Entity mesh) { Text("mode", "less")(f, f.Node(mesh, 3u)); }, {}, 8u, 16u},
-    // The open box's rim is its boundary, and the box is the component holding it, so Delete removes the box and keeps the cube inside it.
-    // No face has only rim edges, so the face components hold nothing and Delete keeps both meshes.
+    // The rim identifies the entire open box by connectivity and excludes the enclosed cube.
+    // No face has only rim edges, so conversion to faces preserves both components.
     {"BoundaryLinkedDeletes", {primitive::Cube{}, {{"position"}, {"extract", {Literal("index", 2)}}, {"ifgreater", {Literal("value2", .9f)}}, {KindOf<action::mesh::Delete>, {Set<&action::mesh::Delete::Mode>(DeleteMode::Faces)}}, {KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{.5f, .5f, .5f})}}, {KindOf<Join>}, {"boundary"}, {"linked"}, {KindOf<action::mesh::Delete>}}, {{1, 2, 0, "in"}, {2, 3, 0, "value1"}, {3, 4, 1}, {0, 4, 0}, {4, 6, 0}, {5, 6, 0}, {7, 8, 0}, {8, 9, 1}, {6, 9, 0}}, 9}, nullptr, [](GraphFixture &f, state::Entity mesh) { Text("domain", "face")(f, f.Node(mesh, 8u)); }, {}, 6u, 11u},
-    // The primitive shades flat, which the patches would keep as creases, so a Shade node supplies the smooth normals.
+    // Supply smooth normals to prevent flat shading from introducing creases.
     {"SmoothSurfaceIcoSphere", {primitive::IcoSphere{.Subdivisions = 1}, {{KindOf<Shade>}, {KindOf<SmoothSurface>}}, {{0, 1, 0}, {1, 2, 0}}, 2}, ExpectSmoothedTowardSphere, [](GraphFixture &f, state::Entity mesh) {
          const auto vertices = Mesh{f.Store(), f.Output(mesh)}.VertexCount();
          f.Do(UpdateOf<&SmoothSurface::Cuts>(f.Node(mesh, 2u), 4u));
          expect(Mesh{f.Store(), f.Output(mesh)}.VertexCount() > vertices);
      }},
-    // The cylinder's caps are polygons, which Smooth Surface triangulates before it subdivides: 12 cap triangles and 8 side quads, each into the square of one more than the cuts.
+    // Triangulation gives 12 cap triangles and eight side quads, each subdivided into (cuts + 1)^2 faces.
     {"SmoothSurfacePolygons", {primitive::Cylinder{.Slices = 8u}, {{KindOf<SmoothSurface>}}, {{0, 1, 0}}, 1}, [](GraphFixture &f, const BuiltGraph &g) { expect(Mesh{f.Store(), f.Output(g.Mesh)}.HasClosedSurface()); }, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&SmoothSurface::Cuts>(f.Node(mesh, 1u), 1u)); }, {}, 180u, 80u},
-    // Flipping the faces on one side of a plane leaves the corners along the seam without opposites, so Smooth Surface rejects the mesh as not closed.
-    // Flipping every face gives each corner an opposite again.
+    // Flipping one side leaves unpaired corners at the boundary and fails the closed-surface check.
+    // Flipping all faces restores opposite pairs.
     {"SmoothSurfaceFlippedSide", {primitive::Cylinder{.Slices = 8u}, {{"planeside", {Literal("normal", vec3{1.f, 0.f, 1.f}), Literal("side", 0)}}, {KindOf<action::mesh::FlipNormals>}, {KindOf<SmoothSurface>}}, {{1, 2, 1}, {0, 2, 0}, {2, 3, 0}}, 3}, [](GraphFixture &f, const BuiltGraph &g) { expect(f.Fault(g.Nodes[3]) == NodeFault::NotClosed); }, [](GraphFixture &f, state::Entity mesh) {
          SetLiteral(f, f.Node(mesh, 1u), "point", vec3{-5.f, 0.f, -5.f});
          expect(!f.Fault(f.Node(mesh, 3u))); }, {}, {}, 180u},
-    // The seam's corners without opposites make the Boolean reject the cylinder as not closed.
-    // Flipping no face leaves the closed cylinder, which the cube holds, so the intersection is the cylinder.
+    // Boolean requires paired corners throughout the cylinder.
+    // With consistent winding the intersection equals the cylinder inside the cube.
     {"BooleanFlippedSide", {primitive::Cylinder{.Slices = 8u}, {{"planeside", {Literal("normal", vec3{1.f, 0.f, 1.f}), Literal("side", 0)}}, {KindOf<action::mesh::FlipNormals>}, {KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{2.f})}}, {KindOf<graph::Boolean>, {Set<&graph::Boolean::Operation>(BooleanOperation::Intersection)}}}, {{1, 2, 1}, {0, 2, 0}, {2, 4, 0}, {3, 4, 1}}, 4}, [](GraphFixture &f, const BuiltGraph &g) { expect(f.Fault(g.Nodes[4]) == NodeFault::NotClosed); }, [](GraphFixture &f, state::Entity mesh) {
          SetLiteral(f, f.Node(mesh, 1u), "point", vec3{5.f, 0.f, 5.f});
          expect(!f.Fault(f.Node(mesh, 4u)));
          expect(std::abs(OutputVolume(f, mesh) - 4.0 * std::numbers::sqrt2) < 1e-4); }},
-    // A level set of one minus the distance from the origin is a sphere, which the level shrinks.
+    // The field 1 - distance from origin gives smaller spheres at higher levels.
     {"LevelSetSphere", {primitive::Cube{}, {{"position"}, {"magnitude"}, {"multiply", {Literal("in2", -1.f)}}, {"add", {Literal("in2", .6f)}}, {KindOf<LevelSet>}}, {{1, 2, 0, "in"}, {2, 3, 0, "in1"}, {3, 4, 0, "in1"}, {4, 5, 0}}, 5}, [](GraphFixture &f, const BuiltGraph &g) { ExpectSphere(f, g.Mesh, .6); }, [](GraphFixture &f, state::Entity mesh) {
          f.Do(UpdateOf<&LevelSet::Level>(f.Node(mesh, 5u), .2f));
          ExpectSphere(f, mesh, .4); }},
@@ -1980,7 +1916,7 @@ const std::array<GraphData, 81> DataGraphs{{
          f.Do(UpdateOf<&SubdivisionSurface::Levels>(f.Node(mesh, 1u), 2u));
          expect(Mesh{f.Store(), f.Output(mesh)}.VertexCount() == 98u);
      }},
-    // Without boundary interpolation the faces at the grid's boundary vertices drop, which leaves the four inner faces' children, and creased boundaries keep every face.
+    // Disabling boundary interpolation preserves only children of the four interior faces, while creased boundaries retain every face.
     {"SubdivisionSurfaceHoles", {primitive::Plane{.Subdivisions = {4u, 4u}}, {{KindOf<SubdivisionSurface>, {Set<&SubdivisionSurface::Boundary>(BoundaryInterpolation::None)}}}, {{0, 1, 0}}, 1}, nullptr, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&SubdivisionSurface::Boundary>(f.Node(mesh, 1u), BoundaryInterpolation::EdgeOnly)); }, {}, 16u, 64u},
     // A cylinder seen along its axis projects to its cap polygon, and seen across it to a rectangle.
     {"ProjectCylinder", {primitive::Cylinder{.Slices = 32}, {{KindOf<Project>, {Set<&Project::Normal>(vec3{0.f, 1.f, 0.f})}}}, {{0, 1, 0}}, 1}, [](GraphFixture &f, const BuiltGraph &g) { ExpectOneFaceOfArea(f, g.Mesh, 16.0 * std::sin(std::numbers::pi / 16.0)); }, [](GraphFixture &f, state::Entity mesh) {
@@ -1990,25 +1926,24 @@ const std::array<GraphData, 81> DataGraphs{{
          f.Do(UpdateOf<&Minkowski::Operation>(f.Node(mesh, 2u), MinkowskiOperation::Difference));
          expect(std::abs(OutputVolume(f, mesh) - 1.0 * 1.5 * 1.75) < 1e-3); }},
     {"SourceInstances", {primitive::Plane{}, {{KindOf<MeshToPoints>}, {KindOf<InstanceOnPoints>}}, {{0, 1, 0}, {1, 2, 0}, {0, 2, 1}}, 2}, ExpectSourceInstances, UnlinkInstance},
-    // A Join takes every link into its one input socket, in order, and Unlink removes the link at its index.
+    // Preserve input order when unlinking by index from Join.
     {"JoinLinks", {primitive::Cube{}, {{KindOf<primitive::Cube>}, {KindOf<primitive::Cube>}, {KindOf<Join>}}, {{0, 3, 0}, {1, 3, 0}, {2, 3, 0}}, 3}, nullptr, [](GraphFixture &f, state::Entity mesh) {
          const auto join = f.Node(mesh, 3u);
          const auto links = f.R.get<const NodeInputs>(join).Links;
          f.Do(action::nodes::Unlink{mesh, join, 0u, 1u});
          expect(f.R.get<const NodeInputs>(join).Links == std::vector{links[0], links[2]}); }, {}, 18u, 12u},
-    // A Boolean subtracts every Mesh 2 from Mesh 1.
-    // Two crossing 1 x 1 bars through the cube remove 2 + 2 - 1 of its volume of 8.
+    // Two crossing unit bars remove volume 2 + 2 - 1 from a cube of volume 8.
     {"BooleanCutters", {primitive::Cube{}, {{KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{.5f, .5f, 2.f})}}, {KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{2.f, .5f, .5f})}}, {KindOf<graph::Boolean>}}, {{0, 3, 0}, {1, 3, 1}, {2, 3, 1}}, 3}, [](GraphFixture &f, const BuiltGraph &g) { expect(std::abs(OutputVolume(f, g.Mesh) - 5.0) < 1e-3) << OutputVolume(f, g.Mesh); }, [](GraphFixture &f, state::Entity mesh) {
          f.Do(action::nodes::Unlink{mesh, f.Node(mesh, 3u), 1u, 0u});
          expect(std::abs(OutputVolume(f, mesh) - 6.0) < 1e-3) << OutputVolume(f, mesh); }},
-    // The source clone takes lower blocks than the generated cube and the Join appends them after the cube's, so the joined block table is not in ascending order.
-    // A comparison linked into a Delete still selects the cube's upper vertices in its higher block.
+    // Joining lower-numbered source blocks after the cube produces an unsorted block table.
+    // Delete must still select the upper vertices in the cube's higher block.
     {"JoinedSelection", {primitive::Cube{}, {{KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{1.f, 2.f, 1.f})}}, {KindOf<Join>}, {"position"}, {"extract", {Literal("index", 1)}}, {"ifgreater", {Literal("value2", 1.5f)}}, {KindOf<action::mesh::Delete>}}, {{1, 2, 0}, {0, 2, 0}, {3, 4, 0, "in"}, {4, 5, 0, "value1"}, {5, 6, 1}, {2, 6, 0}}, 6}, ExpectJoinedSelection, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 5u), "value2", .5f); }, CalledInput{4u, false}},
-    // An edge lies in front of a plane when both its vertices do.
-    // A plane past the torus's outer equator holds one equator edge, whose edge loop is the 32-edge equator, and Delete removes the 64 faces beside it.
-    // Tilting the plane toward the tube holds one edge across the equator instead, whose loop is the 16-edge tube ring with 32 faces beside it.
+    // Both endpoints must lie in front of the plane.
+    // The equatorial edge selects a 32-edge loop bordering 64 faces.
+    // Tilting the plane selects a 16-edge tube loop bordering 32 faces.
     {"EdgeLoopDeletesRing", {primitive::Torus{}, {{"planeside", {Literal("point", vec3{0.f, 0.f, 1.48f}), Literal("normal", vec3{.0985f, 0.f, 1.f}), Literal("side", 0)}}, {"convertdomain", {Converts("vertex", "edge", "all")}}, {"edgeloop"}, {KindOf<action::mesh::Delete>, {Set<&action::mesh::Delete::Mode>(DeleteMode::Edges)}}}, {{1, 2, 0, "in"}, {2, 3, 0}, {3, 4, 1}, {0, 4, 0}}, 4}, nullptr, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 1u), "normal", vec3{0.f, .1989f, 1.f}); }, {}, 32u * 16u - 64u, 32u * 16u - 32u},
-    // A selection the Domain combo sets to faces in place of Mark Sharp's edges reads the face field of the faces whose vertices all lie in front of the plane, so Mark Sharp smooths the top and +x faces.
+    // Override Mark Sharp's edge domain to smooth faces with every vertex in front of the plane (top and +x).
     {"FaceFieldMarksSharp", {primitive::Cube{}, {{"planeside", FrontOfDiagonal}, {"convertdomain", {Converts("vertex", "face", "all")}}, {KindOf<MarkSharp>, {Set<&MarkSharp::Sharp>(false), SelectsOn(Element::Face)}}}, {{1, 2, 0, "in"}, {2, 3, 1}, {0, 3, 0}}, 3}, [](GraphFixture &f, const BuiltGraph &g) {
          const auto &meshes = f.Store();
          const Mesh marked{meshes, f.Output(g.Mesh)};
@@ -2020,13 +1955,12 @@ const std::array<GraphData, 81> DataGraphs{{
          expect(smooth == std::vector<vec3>{{0.f, 0.f, 1.f}, {1.f, 0.f, 0.f}}); }, nullptr},
     {"FaceFieldFills", {primitive::Cube{}, {{"planeside", FrontOfDiagonal}, {"convertdomain", {Converts("vertex", "face", "all")}}, {KindOf<action::mesh::Fill>, {SelectsOn(Element::Face)}}}, {{1, 2, 0, "in"}, {2, 3, 1}, {0, 3, 0}}, 3}, nullptr, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 1u), "side", 1); }, {}, 5u},
     {"WidthsShrinkFatten", {primitive::Cube{}, {{"position"}, {"dotproduct", {Literal("in2", vec3{.05f, .05f, .05f})}}, {"add", {Literal("in2", .2f)}}, {KindOf<action::mesh::ShrinkFatten>}}, {{1, 2, 0, "in1"}, {2, 3, 0, "in1"}, {3, 4, ParameterSocket<&action::mesh::ShrinkFatten::Distance>}, {0, 4, 0}}, 4}, ExpectWidthsShrunk, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 3u), "in2", .3f); }, CalledInput{2u, 0.f}},
-    // A position edit whose selection reads a stored-field op moves the selected vertices.
     {"BoundaryMoves", {primitive::Plane{.Subdivisions = {4u, 4u}}, {{"boundary", {Text("domain", "vertex")}}, {"position"}, {"multiply", {Literal("in2", .5f)}}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}}, {{1, 4, 2}, {2, 3, 0, "in1"}, {3, 4, 1}, {0, 4, 0}}, 4}, [](GraphFixture &f, const BuiltGraph &g) { expect(f.Shaped(g.Mesh) != f.WithSource(g.Mesh, [&](uint32_t id) { return Describe(f.Store(), id); })); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 3u), "in2", .25f); }, CalledInput{0u, false}},
-    // A constant passed through a dot op sets the cuts from the value store, and an add of two literals evaluates them at one point.
+    // Compare a stored constant through Dot with a single-point sum of two literals.
     {"ConstantCuts", {primitive::Plane{}, {{"constant", {Literal("value", 2)}}, {"dot"}, {KindOf<action::mesh::Subdivide>}}, {{1, 2, 0, "in"}, {2, 3, Cuts}, {0, 3, 0}}, 3}, [](GraphFixture &f, const BuiltGraph &g) { ExpectCuts(f, g.Mesh, 2.f); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 1u), "value", 3); }},
     {"SumCuts", {primitive::Plane{}, {{"add", {Literal("in1", 1), Literal("in2", 1)}}, {KindOf<action::mesh::Subdivide>}}, {{1, 2, Cuts}, {0, 2, 0}}, 2}, [](GraphFixture &f, const BuiltGraph &g) { ExpectCuts(f, g.Mesh, 2.f); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 1u), "in2", 2); }},
-    // Each torus quad between the outer two rings cuts three sides twice and its outer side three times, and a partition table fills it.
-    // The torus quads are planar, so the subdivided surface encloses the same volume.
+    // Each outer quad has three sides with two cuts and one with three.
+    // Partitioning planar quads preserves volume.
     {"SubdivideToLength", {primitive::Torus{.MajorSegments = 12, .MinorSegments = 6}, {{KindOf<action::mesh::Subdivide>, {Set<&action::mesh::Subdivide::MaxLength>(.24f)}}}, {{0, 1, 0}}, 1}, [](GraphFixture &f, const BuiltGraph &g) {
          const auto [faces, source] = f.WithSource(g.Mesh, [&](uint32_t id) { const Mesh mesh{f.Store(), id}; return std::pair{mesh.FaceCount(), test::EnclosedVolume(mesh).value_or(-1.0)}; });
          const Mesh output{f.Store(), f.Output(g.Mesh)};
@@ -2039,98 +1973,81 @@ const std::array<GraphData, 81> DataGraphs{{
          expect(meshes.GetAttribute(heat).Domain == AttributeDomain::Face && meshes.GetAttribute(heat).Type == AttributeType::Float);
          const auto values = meshes.AttributeView<float>(heat);
          for (const auto face : Mesh{meshes, f.Output(g.Mesh)}.faces()) expect(values[*face] == 2.5f); }, nullptr},
-    // The smooth before Set Position records its edit over every vertex unsubmitted, and Set Position's program reads the smoothed positions.
+    // Set Position must read smoothed positions before submission.
     {"OffsetPositions", {primitive::Cube{}, {{KindOf<action::mesh::SmoothVertices>}, {"position"}, {"multiply", {Literal("in2", 2.f)}}, {"add", {Literal("in2", vec3{0.f, 0.f, 1.f})}}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}}, {{0, 1, 0}, {1, 5, 0}, {2, 3, 0, "in1"}, {3, 4, 0, "in1"}, {4, 5, 1}}, 5}, ExpectSmoothedOffsets, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 4u), "in2", vec3{0.f, 0.f, 2.f}); }, CalledInput{4u, vec3{}}},
-    // Shrink/Fatten reads the normals of the sheared positions before Set Position, and the three edits record unsubmitted.
+    // Shrink/Fatten must read normals after shear with all three edits still pending.
     {"ShrunkOffsetPositions", {primitive::Cube{}, {{KindOf<graph::Shear>}, {"position"}, {"dotproduct", {Literal("in2", vec3{.05f, .05f, .05f})}}, {"add", {Literal("in2", .2f)}}, {KindOf<action::mesh::ShrinkFatten>}, {"position"}, {"multiply", {Literal("in2", 2.f)}}, {"add", {Literal("in2", vec3{0.f, 0.f, 1.f})}}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}}, {{0, 1, 0}, {1, 5, 0}, {2, 3, 0, "in1"}, {3, 4, 0, "in1"}, {4, 5, ParameterSocket<&action::mesh::ShrinkFatten::Distance>}, {5, 9, 0}, {6, 7, 0, "in1"}, {7, 8, 0, "in1"}, {8, 9, 1}}, 9}, nullptr, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 4u), "in2", .3f); }, CalledInput{4u, 0.f}},
-    // Set Position offsets the sheared positions along their normals, and Subdivide follows the two unsubmitted edits.
+    // Check Subdivide after two pending edits that shear positions and offset them along the resulting normals.
     {"NormalOffsetsSubdivide", {primitive::Cube{}, {{KindOf<graph::Shear>}, {"normal"}, {"multiply", {Literal("in2", .25f)}}, {KindOf<SetPosition>}, {KindOf<action::mesh::Subdivide>}}, {{0, 1, 0}, {1, 4, 0}, {2, 3, 0, "in1"}, {3, 4, 1}, {4, 5, 0}}, 5}, nullptr, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 3u), "in2", .5f); }, CalledInput{3u, vec3{}}},
-    // Each vertex of the cube's source rises by a tenth of its index among the live vertices, which are its handles.
+    // On the source cube, live vertex ordinals equal handles.
     {"IndexOffsets", {primitive::Cube{}, {{"elementindex"}, {"convert", {OutputType(mx::Type::Float)}}, {"multiply", {Literal("in1", vec3{0.f, 0.f, .1f})}}, {KindOf<SetPosition>}}, {{1, 2, 0, "in"}, {2, 3, 0, "in2"}, {3, 4, 1}, {0, 4, 0}}, 4}, [](GraphFixture &f, const BuiltGraph &g) { expect(Near(f.Shaped(g.Mesh).Vertices, SourcePoints(f, g.Mesh, [](uint32_t v, vec3 p) { return p + vec3{0.f, 0.f, .1f * float(v)}; }))); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 3u), "in1", vec3{.1f, 0.f, 0.f}); }, CalledInput{2u, vec3{}}},
     {"SmoothFactors", {primitive::Cube{}, {{"position"}, {"extract", {Literal("index", 2)}}, {"multiply", {Literal("in2", .25f)}}, {"add", {Literal("in2", .5f)}}, {KindOf<action::mesh::SmoothVertices>}}, {{1, 2, 0, "in"}, {2, 3, 0, "in1"}, {3, 4, 0, "in1"}, {4, 5, ParameterSocket<&action::mesh::SmoothVertices::Factor>}, {0, 5, 0}}, 5}, ExpectSmoothFactors, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 4u), "in2", .25f); }, CalledInput{3u, 0.f}},
-    // A repeated smooth whose factor reads positions reads it once from its input, as a stored attribute.
+    // Repeated smoothing samples factors once, as a stored attribute would.
     {"RepeatedSmoothFactors", {primitive::Cube{}, {{"position"}, {"extract", {Literal("index", 2)}}, {"multiply", {Literal("in2", .25f)}}, {"add", {Literal("in2", .5f)}}, {KindOf<action::mesh::SmoothVertices>, {Set<&action::mesh::SmoothVertices::Repeat>(3u)}}}, {{1, 2, 0, "in"}, {2, 3, 0, "in1"}, {3, 4, 0, "in1"}, {4, 5, ParameterSocket<&action::mesh::SmoothVertices::Factor>}, {0, 5, 0}}, 5}, ExpectSmoothFactors, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 4u), "in2", .25f); }},
-    // Noise read at each vertex's unset position offsets the sphere's vertices, which lie off the noise lattice.
+    // Use sphere vertices off the noise lattice to check the default position input.
     {"NoiseOffsets", {primitive::UVSphere{}, {{"noise3d", {OutputType(mx::Type::Vector3)}}, {KindOf<SetPosition>}}, {{1, 2, 1}, {0, 2, 0}}, 2}, [](GraphFixture &f, const BuiltGraph &g) { expect(f.Shaped(g.Mesh) != f.WithSource(g.Mesh, [&](uint32_t id) { return Describe(f.Store(), id); })); }, nullptr},
     {"RandomAmounts", {primitive::Cube{}, {{"position"}, {"magnitude"}, {"multiply", {Literal("in2", .1f)}}, {KindOf<action::mesh::Randomize>}}, {{1, 2, 0, "in"}, {2, 3, 0, "in1"}, {3, 4, ParameterSocket<&action::mesh::Randomize::Amount>}, {0, 4, 0}}, 4}, ExpectRandomAmounts, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 3u), "in2", .2f); }, CalledInput{2u, 0.f}},
-    // Deleting faces reads its selection on faces, which reads a face attribute and fills its face masks, so Delete removes the faces past index 2.
+    // Evaluate the selection directly on faces to exercise face masks.
     {"FaceIndexDeletes", {primitive::Cube{}, {{"elementindex"}, {KindOf<StoreNamedAttribute>, {Set<&StoreNamedAttribute::Domain>(AttributeDomain::Face), Named("index")}}, {"geompropvalue", {Text("geomprop", "index"), Literal("default", 0)}}, {"ifgreater", {Literal("value2", 2)}}, {KindOf<action::mesh::Delete>, {Set<&action::mesh::Delete::Mode>(DeleteMode::Faces)}}}, {{1, 2, 1}, {0, 2, 0}, {3, 4, 0, "value1"}, {4, 5, 1}, {2, 5, 0}}, 5}, nullptr, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 4u), "value2", 0); }, CalledInput{3u, false, AttributeDomain::Face}, 3u},
-    // The stored-field ops' results cook bit for bit as the graph that stores each with a Store node and reads it back.
+    // Require bitwise equality with explicit Store and readback.
     {"ConvertedOffsets", ConvertedOffsets, [](GraphFixture &f, const BuiltGraph &g) {
          const auto stored = Build(f, StoredOffsets);
          const auto shape = f.Shaped(g.Mesh);
          expect(shape != f.WithSource(g.Mesh, [&](uint32_t id) { return Describe(f.Store(), id); }));
          expect(SameBits(f.Shaped(stored.Mesh), shape)); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 2u), "in2", 3.f); }},
-    // A negative integer into Cuts clamps to its least value.
     {"NegativeCuts", {primitive::Plane{}, {{"add", {Literal("in1", -3), Literal("in2", 1)}}, {KindOf<action::mesh::Subdivide>}}, {{1, 2, Cuts}, {0, 2, 0}}, 2}, [](GraphFixture &f, const BuiltGraph &g) { ExpectCuts(f, g.Mesh, 1.f); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 1u), "in2", 5); }},
-    // Bevel's vertex widths are the widths the ops compute from each vertex's position.
     {"WidthsBevelVertices", {primitive::Cube{}, {{"position"}, {"dotproduct", {Literal("in2", vec3{.05f, .05f, .05f})}}, {"add", {Literal("in2", .2f)}}, {KindOf<action::mesh::Bevel>, {Set<&action::mesh::Bevel::Vertices>(true)}}}, {{1, 2, 0, "in1"}, {2, 3, 0, "in1"}, {3, 4, ParameterSocket<&action::mesh::Bevel::Width>}, {0, 4, 0}}, 4}, [](GraphFixture &f, const BuiltGraph &g) { expect(f.Shaped(g.Mesh) == TopologyReference(f, g.Mesh, MeshTopologyOp::BevelVertices, [&](uint32_t clone) { return f.Store().AttributeRef(AddValues<float>(f.Store(), clone, "parameter", WidthAt)); })); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 3u), "in2", .3f); }},
-    // Poke's offset evaluates on faces, so it reads each face's mean of the vertex widths.
+    // Poke averages vertex widths on each face.
     {"CenterPokes", {primitive::Cube{}, {{"position"}, {"dotproduct", {Literal("in2", vec3{.05f, .05f, .05f})}}, {"add", {Literal("in2", .2f)}}, {KindOf<action::mesh::Poke>}}, {{1, 2, 0, "in1"}, {2, 3, 0, "in1"}, {3, 4, ParameterSocket<&action::mesh::Poke::Offset>}, {0, 4, 0}}, 4}, ExpectCenterPokes, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 3u), "in2", .3f); }},
-    // A face normal's z sets each face's offset.
     {"NormalPokes", {primitive::Cube{}, {{"normal"}, {"dotproduct", {Literal("in2", vec3{0.f, 0.f, .3f})}}, {KindOf<action::mesh::Poke>}}, {{1, 2, 0, "in1"}, {2, 3, ParameterSocket<&action::mesh::Poke::Offset>}, {0, 3, 0}}, 3}, [](GraphFixture &f, const BuiltGraph &g) { ExpectPokes(f, g.Mesh, [](const Mesh &m, he::FH face) { return .3f * test::Normal(m, face).z; }); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 2u), "in2", vec3{0.f, 0.f, .5f}); }},
-    // Each face reads its own ordinal, which is its handle on the cube's source.
+    // Source cube face ordinals equal handles.
     {"OrdinalPokes", {primitive::Cube{}, {{"elementindex"}, {"convert", {OutputType(mx::Type::Float)}}, {"multiply", {Literal("in1", .1f)}}, {KindOf<action::mesh::Poke>}}, {{1, 2, 0, "in"}, {2, 3, 0, "in2"}, {3, 4, ParameterSocket<&action::mesh::Poke::Offset>}, {0, 4, 0}}, 4}, [](GraphFixture &f, const BuiltGraph &g) { ExpectPokes(f, g.Mesh, [](const Mesh &, he::FH face) { return .1f * float(*face); }); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 3u), "in1", .2f); }},
-    // Two constants set the translation and the rotation of Transform Elements, beside its own scale.
     {"ConstantTransform", {primitive::Cube{}, {{"constant", {Literal("value", ConstantDelta.P)}}, {"constant", {Literal("value", std::bit_cast<vec4>(ConstantDelta.R))}}, {KindOf<TransformElements>, {Set<&TransformElements::Delta, &Transform::S>(ConstantDelta.S)}}}, {{1, 3, ParameterSocket<&TransformElements::Delta, &Transform::P>}, {2, 3, ParameterSocket<&TransformElements::Delta, &Transform::R>}, {0, 3, 0}}, 3}, [](GraphFixture &f, const BuiltGraph &g) { expect(Near(f.Shaped(g.Mesh).Vertices, SourcePoints(f, g.Mesh, [](uint32_t, vec3 p) { return ConstantDelta.R * (ConstantDelta.S * p) + ConstantDelta.P; }))); }, [](GraphFixture &f, state::Entity mesh) { SetLiteral(f, f.Node(mesh, 1u), "value", vec3{-1.f, 0.f, 0.f}); }},
     {"ProbeDefault", {primitive::Cube{}, {{"geompropvalue", {Text("geomprop", "probe"), Literal("default", vec3{0.f, 0.f, 1.f})}}, {KindOf<SetPosition>}}, {{1, 2, 1}, {0, 2, 0}}, 2}, ExpectProbeDefault, nullptr},
-    // Only the top face's normal and none of the vertices' normals rise past 0.7.
+    // Only the top face normal exceeds 0.7 and all vertex normals remain below it.
     {"ConsumerDomains", {primitive::Cube{}, {{"normal"}, {"extract", {Literal("index", 2)}}, {"ifgreater", {Literal("value2", .7f)}}, {KindOf<action::mesh::Delete>, {Set<&action::mesh::Delete::Mode>(DeleteMode::Faces), SelectsOn(Element::Face)}}}, {{1, 2, 0, "in"}, {2, 3, 0, "value1"}, {3, 4, 1}, {0, 4, 0}}, 4}, nullptr, [](GraphFixture &f, state::Entity mesh) { SelectsOn(Element::Vertex)(f, f.Node(mesh, 4u)); }, {}, 5u, 6u},
-    // The smooth cube's top edges are sharp and its +x face flat.
     {"CornerNormals", {primitive::Cube{}, {{KindOf<Shade>}, {"position"}, {"extract", {Literal("index", 2)}}, {"ifgreater", {Literal("value2", .5f)}}, {KindOf<MarkSharp>}, {"position"}, {"extract", {Literal("index", 0)}}, {"ifgreater", {Literal("value2", .5f)}}, {KindOf<MarkSharp>, {SelectsOn(Element::Face)}}, {"normal"}, {KindOf<StoreNamedAttribute>, {Named("shading"), Set<&StoreNamedAttribute::Domain>(AttributeDomain::Corner)}}}, {{0, 1, 0}, {1, 5, 0}, {2, 3, 0, "in"}, {3, 4, 0, "value1"}, {4, 5, 1}, {5, 9, 0}, {6, 7, 0, "in"}, {7, 8, 0, "value1"}, {8, 9, 1}, {9, 11, 0}, {10, 11, 1}}, 11}, ExpectCornerNormals, nullptr},
     {"PointColors", {ColoredPoints(), {{"geomcolor", {OutputType(mx::Type::Color4)}}, {KindOf<StoreNamedAttribute>, {Named("color")}}}, {{1, 2, 1}, {0, 2, 0}}, 2}, ExpectVertexColors, nullptr},
-    // The positions in front of the plane x + z = 0 are two vertices, five edges and two faces of the cube.
     {"NaturalEdges", {primitive::Cube{}, {{"planeside", {Literal("normal", vec3{1.f, 0.f, 1.f}), Literal("side", 0)}}, {KindOf<action::mesh::Bevel>}}, {{1, 2, 1}, {0, 2, 0}}, 2}, ExpectNaturalEdges, nullptr},
-    // The edit triples the positions in place of doubling them, which leaves the held positions as they were.
+    // Changing the multiplier must preserve the previously captured positions.
     {"CaptureBeforeSetPosition", CapturedRest, ExpectCapturedRest, [](GraphFixture &f, state::Entity mesh) {
          SetLiteral(f, f.Node(mesh, 4u), "in2", 3.f);
          expect(HoldsSourcePositions(f, mesh, "rest")); }},
     {"ExtrudeTopSide", StoringOutputs(ExtrudedPlane, 1u, {AttributeDomain::Face, AttributeDomain::Face}), ExpectTopSide, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&graph::Extrude::OffsetScale>(f.Node(mesh, 1u), 1.f)); }},
-    // Deleting the extrusion's four top faces leaves its 12 other faces.
     {"ExtrudeTopDeletes", {primitive::Plane{.Subdivisions = {2u, 2u}}, {{KindOf<graph::Extrude>, {Set<&graph::Extrude::OffsetScale>(.5f)}}, {KindOf<action::mesh::Delete>, {Set<&action::mesh::Delete::Mode>(DeleteMode::Faces)}}}, {{0, 1, 0}, {1, 2, 0}, {1, 2, 1, {}, FieldOutput(KindOf<graph::Extrude>)}}, 2}, [](GraphFixture &f, const BuiltGraph &g) { expect(HoldsNoOutputs(f, g.Mesh)); }, [](GraphFixture &f, state::Entity mesh) { f.Do(UpdateOf<&graph::Extrude::OffsetScale>(f.Node(mesh, 1u), 1.f)); }, {}, 12u},
-    // Each of the plane's 12 edges extrudes to a top edge and a side face.
     {"ExtrudeEdgesTopSide", StoringOutputs(PlaneUnder(KindOf<graph::Extrude>, {Set<&graph::Extrude::Mode>(action::mesh::ExtrudeMode::Edges), Set<&graph::Extrude::OffsetScale>(.5f)}), 1u, {AttributeDomain::Edge, AttributeDomain::Face}), Marks<12u, 12u>, nullptr},
-    // Each of the plane's nine vertices extrudes to a top vertex along a side edge.
     {"ExtrudeVerticesTopSide", StoringOutputs(PlaneUnder(KindOf<graph::Extrude>, {Set<&graph::Extrude::Mode>(action::mesh::ExtrudeMode::Vertices), Set<&graph::Extrude::OffsetScale>(.5f)}), 1u, {AttributeDomain::Vertex, AttributeDomain::Edge}), Marks<9u, 9u>, nullptr},
-    // The region's four inner faces sit inside a rim of eight, one along each boundary edge.
     {"InsetInnerRim", StoringOutputs(PlaneUnder(KindOf<action::mesh::Inset>, {}), 1u, {AttributeDomain::Face, AttributeDomain::Face}), Marks<4u, 8u>, nullptr},
-    // Each face's inner face sits inside a rim of four.
     {"InsetIndividualInnerRim", StoringOutputs(PlaneUnder(KindOf<action::mesh::Inset>, {Set<&action::mesh::Inset::Individual>(true)}), 1u, {AttributeDomain::Face, AttributeDomain::Face}), Marks<4u, 16u>, nullptr},
-    // Each end's cap is a face, a fan of eight triangles, or else the end's eight vertices, a cone's top is its tip, and the side is the eight faces between the ends.
+    // Each cap contributes one polygon, eight triangles or eight open vertices, except for the cone tip.
+    // Eight side faces connect the ends.
     {"CylinderParts", StoringOutputs(Generated({}), 1u, {AttributeDomain::Face, AttributeDomain::Face, AttributeDomain::Face}), Marks<1u, 1u, 8u>, [](GraphFixture &f, state::Entity mesh) {
          f.Do(UpdateOf<&primitive::Cylinder::Cap>(f.Node(mesh, 1u), primitive::FillType::Fan));
          ExpectMarked(f, mesh, {8u, 8u, 8u}); }},
     {"CylinderOpenEnds", StoringOutputs(Generated({Set<&primitive::Cylinder::Cap>(primitive::FillType::None)}), 1u, {AttributeDomain::Vertex, AttributeDomain::Vertex}), Marks<8u, 8u>, nullptr},
     {"ConeTopBottom", StoringOutputs(Generated({Set<&primitive::Cylinder::TopRadius>(std::optional{0.f})}), 1u, {AttributeDomain::Vertex, AttributeDomain::Face}), Marks<1u, 1u>, nullptr},
-    // The cube's two-segment edge bevel has a face at each of its eight corners and a strip of two faces along each of its 12 edges, whose rows are two outer edges and one in the middle.
+    // Count one face per corner and two per edge for the two-segment bevel, with three edge rows per strip.
     {"BevelOutputs", StoringOutputs({primitive::Cube{}, {{KindOf<action::mesh::Bevel>, {Set<&action::mesh::Bevel::Segments>(2u)}}}, {{0, 1, 0}}, 1}, 1u, {AttributeDomain::Face, AttributeDomain::Face, AttributeDomain::Edge, AttributeDomain::Edge}), Marks<8u, 24u, 24u, 12u>, [](GraphFixture &f, state::Entity mesh) {
          f.Do(UpdateOf<&action::mesh::Bevel::Segments>(f.Node(mesh, 1u), 1u));
          ExpectMarked(f, mesh, {8u, 12u, 24u, 12u}); }},
     {"BooleanOutputs", StoringOutputs({primitive::Cube{}, {{KindOf<primitive::Cube>, {Set<&primitive::Cube::HalfExtents>(vec3{2.f, .25f, .75f})}}, {KindOf<graph::Boolean>, {Set<&graph::Boolean::Operation>(BooleanOperation::Intersection)}}}, {{0, 2, 0}, {1, 2, 1}}, 2}, 2u, {AttributeDomain::Edge, AttributeDomain::Face}), ExpectBooleanOutputs, nullptr},
-    // Each face's poke adds one center vertex.
     {"PokeCenter", StoringOutputs(PlaneUnder(KindOf<action::mesh::Poke>, {}), 1u, {AttributeDomain::Vertex}), Marks<4u>, nullptr},
-    // One cut through every edge splits each face into four, across four new edges.
     {"SubdivideCut", StoringOutputs(PlaneUnder(KindOf<action::mesh::Subdivide>, {}), 1u, {AttributeDomain::Edge}), Marks<16u>, nullptr},
-    // The plane x = 0.5 crosses the two faces of the plane's x > 0 column.
     {"BisectCut", StoringOutputs(PlaneUnder(KindOf<graph::Bisect>, {Set<&graph::Bisect::Point>(vec3{.5f, 0.f, 0.f})}), 1u, {AttributeDomain::Edge}), Marks<2u>, nullptr},
-    // A view along z, two pixels wide, sees the line x = 0.5 cross the cube's four edges along x, which cut its four faces around x.
+    // Looking along z, x = 0.5 crosses four x-directed edges and splits four faces.
     {"KnifeCut", StoringOutputs({primitive::Cube{}, {{KindOf<graph::Knife>, {Set<&graph::Knife::Start>(vec2{1.5f, -1.f}), Set<&graph::Knife::End>(vec2{1.5f, 3.f}), Set<&graph::Knife::Extent>(vec2{2.f, 2.f})}}}, {{0, 1, 0}}, 1}, 1u, {AttributeDomain::Edge}), Marks<4u>, nullptr},
-    // The plane's vertices on the line x + z = 0 are opposite corners of two faces, which each split along one chord.
+    // The line x + z = 0 splits two faces along opposite corners.
     {"ConnectCut", StoringOutputs({primitive::Plane{.Subdivisions = {2u, 2u}}, {{"position"}, {"dotproduct", {Literal("in2", vec3{1.f, 0.f, 1.f})}}, {"absval"}, {"ifgreater", {Literal("value1", .01f)}}, {KindOf<action::mesh::ConnectVertices>}}, {{1, 2, 0, "in1"}, {2, 3, 0, "in"}, {3, 4, 0, "value2"}, {4, 5, 1}, {0, 5, 0}}, 5}, 5u, {AttributeDomain::Edge}), Marks<2u>, nullptr},
     {"FillFace", StoringOutputs({EdgeLoop, {{KindOf<action::mesh::Fill>}}, {{0, 1, 0}}, 1}, 1u, {AttributeDomain::Face}), Marks<1u>, nullptr},
-    // A grid two edges along the loop's first side fills it with four quads.
     {"GridFillFaces", StoringOutputs({EdgeLoop, {{KindOf<action::mesh::GridFill>, {Set<&action::mesh::GridFill::Span>(2u)}}}, {{0, 1, 0}}, 1}, 1u, {AttributeDomain::Face}), Marks<4u>, nullptr},
-    // Two loops of eight edges a unit apart bridge with eight faces.
     {"BridgeFaces", StoringOutputs({EdgeLoop, {{KindOf<TransformElements>, {Set<&TransformElements::Delta, &Transform::P>(vec3{0.f, 1.f, 0.f})}}, {KindOf<Join>}, {KindOf<action::mesh::BridgeEdgeLoops>}}, {{0, 1, 0}, {0, 2, 0}, {1, 2, 0}, {2, 3, 0}}, 3}, 3u, {AttributeDomain::Face}), Marks<8u>, nullptr},
     {"HullFaces", StoringOutputs({primitive::Cube{}, {{KindOf<action::mesh::ConvexHull>}}, {{0, 1, 0}}, 1}, 1u, {AttributeDomain::Face}), ExpectHull, nullptr},
-    // The copies of the plane's nine vertices, and of its four faces where the selection applies to faces.
     {"DuplicateCopies", StoringOutputs(PlaneUnder(KindOf<action::mesh::Duplicate>, {}), 1u, {AttributeDomain::Vertex}), Marks<9u>, nullptr},
     {"DuplicateFaceCopies", StoringOutputs(PlaneUnder(KindOf<action::mesh::Duplicate>, {SelectsOn(Element::Face)}), 1u, {AttributeDomain::Face}), Marks<4u>, nullptr},
-    // The four faces' shell joins them along a rim of eight.
     {"SolidifyShellRim", StoringOutputs(PlaneUnder(KindOf<action::mesh::Solidify>, {}), 1u, {AttributeDomain::Face, AttributeDomain::Face}), Marks<4u, 8u>, nullptr},
 }};
 const auto BoxTextured = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/BoxTextured/glTF/BoxTextured.gltf";
-// A Join appends the primitive tables of a textured box and its subdivided copy, and a generated cube's faces read one primitive past them.
+// Join appends both primitive tables before assigning a new primitive to the generated cube.
 GraphCase JoinedMaterials(GraphFixture &f) {
     auto &r = f.R;
     f.Do(action::io::LoadGltf{BoxTextured});
@@ -2142,7 +2059,6 @@ GraphCase JoinedMaterials(GraphFixture &f) {
     f.Do(Link{mesh, source, f.Out(source), subdivide, 0u});
     for (const auto input : {source, subdivide, cube}) f.Do(Link{mesh, input, f.Out(input), join, 0u});
     f.Do(SetDisplay{mesh, join});
-    // The joined record's face count of each primitive, and its primitives' materials.
     const auto joined = [](GraphFixture &f, state::Entity mesh) {
         const auto &record = f.Store().Get(f.Output(mesh));
         const auto &a = f.Store().Arenas();
@@ -2163,7 +2079,7 @@ GraphCase JoinedMaterials(GraphFixture &f) {
         },
     };
 }
-// The Bisect Fill subgraph's Fill port gives the face that caps the cube's cut, through its Fill node's output.
+// Expose the cap from the internal Fill node through the subgraph's Fill port.
 GraphCase BisectFillCap(GraphFixture &f) {
     const auto mesh = f.AddMesh(primitive::Cube{});
     const auto source = f.Node(mesh, 0u);
@@ -2205,7 +2121,7 @@ constexpr std::array<GraphRow, 16> BuiltGraphs{{
     {"JoinedMaterials", JoinedMaterials},
 }};
 
-// The graph with the called link's op output stored on the input's domain by a Store node on the consumer's geometry and read back by a geompropvalue op.
+// Store the op result on the consumer's input domain and read it back with geompropvalue.
 GraphDescription Stored(GraphDescription graph, const CalledInput &called) {
     const auto [from, to, socket, input, output] = graph.Links[called.Link];
     const auto store = uint32_t(graph.Nodes.size() + 1u), read = store + 1u;
@@ -2218,14 +2134,13 @@ GraphDescription Stored(GraphDescription graph, const CalledInput &called) {
     graph.Links.push_back({read, to, socket, input});
     return graph;
 }
-// Cooks every node after the graph's Source node again in one cook, which gathers consecutive position edits.
+// Reevaluate all nodes after Source together to group consecutive position edits.
 void Recook(GraphFixture &f, const GraphDescription &graph, const BuiltGraph &built) {
     const auto first = built.Nodes[std::ranges::find_if(graph.Links, [](const auto &link) { return link.From == 0u && link.Socket == 0u && link.Input.empty(); })->To];
     f.Do(action::nodes::SetBypass{first, true});
     f.Do(action::nodes::SetBypass{first, false});
 }
-// A consumer input that calls its op program at each element cooks bit for bit as the graph with the program's output stored and read back.
-// It creates no temporary attribute, so a graph whose only temporaries could be its op outputs leaves no released attribute slot, which holds no record.
+// Compare per-element calls with explicit storage bit for bit and check for released temporary attribute slots.
 void CalledEqualsStored(GraphFixture &f, const GraphData &row) {
     const auto called = Build(f, row.Description);
     Recook(f, row.Description, called);
@@ -2240,7 +2155,7 @@ void CalledEqualsStored(GraphFixture &f, const GraphData &row) {
     expect(SameBits(f.Shaped(stored.Mesh), shape));
 }
 
-// Adds a subgraph node of the subgraph to the other mesh, whose ports read the other mesh's Source node where the subgraph's read its own mesh's, and displays its port.
+// Connect the second mesh's Source to the same ports and display the corresponding output.
 state::Entity AddSubgraphNodeOf(GraphFixture &f, state::Entity use, state::Entity other, std::optional<uint16_t> port) {
     auto &r = f.R;
     const auto source = f.Node(GraphOf(r, use), 0u), other_source = f.Node(other, 0u);
@@ -2252,8 +2167,7 @@ state::Entity AddSubgraphNodeOf(GraphFixture &f, state::Entity use, state::Entit
     f.Do(SetDisplay{other, node, port});
     return node;
 }
-// The graph's nodes other than its Source node as one shared subgraph, whose occurrence cooks bit for bit as the nodes inline.
-// Two subgraph nodes of it in a chain on one mesh cook as the graph twice inline, also after a literal edit inside the subgraph, and a second mesh's subgraph node of it cooks as the nodes inline there.
+// Compare shared subgraphs with inline nodes on two meshes and with two chained occurrences after a literal edit.
 void SharedSubgraph(GraphFixture &f, const GraphData &row) {
     auto &r = f.R;
     const auto float_literal = [&](state::Entity node) -> std::optional<uint16_t> {
@@ -2262,14 +2176,13 @@ void SharedSubgraph(GraphFixture &f, const GraphData &row) {
         const auto literal = std::ranges::find(op->Literals, mx::Type::Float, &std::pair<const std::string, mx::Type>::second);
         return literal == op->Literals.end() ? std::nullopt : std::optional{f.OpSocket(node, literal->first)};
     };
-    // Raises the literal by a quarter and returns its prior word.
     const auto raise = [&](state::Entity node, uint16_t input) {
         const auto word = ParameterDefault(r, node, input)->Words[0];
         f.Do(OpInputOf(node, SocketOf(r, node, input).Name, action::nodes::OpLiteral{mx::Type::Float, {std::bit_cast<uint32_t>(std::bit_cast<float>(word) + .25f)}}));
         return word;
     };
     const auto displayed_index = row.Description.Display;
-    // The graph twice inline: copies of its nodes read the first result where the originals read the Source node.
+    // Connect each copy to the first result wherever the original reads Source.
     const auto chain = Build(f, row.Description);
     const auto inline_once = f.Shaped(chain.Mesh);
     const auto displayed = chain.Nodes[displayed_index];
@@ -2310,11 +2223,9 @@ void SharedSubgraph(GraphFixture &f, const GraphData &row) {
     const auto shows = [&](const SubgraphPort &port) { return port.Direction == SocketDirection::Out && port.Source() == shown; };
     if (std::ranges::none_of(r.get<const SubgraphInterface>(subgraph).Ports, shows)) f.Do(action::nodes::ExposeSocket{subgraph, shown.FromNode, shown.FromSocket, {}});
     const auto port = std::ranges::find_if(r.get<const SubgraphInterface>(subgraph).Ports, shows)->Id;
-    // A second mesh's subgraph node of the subgraph reads that mesh's Source node at the same ports.
     const auto other = Build(f, {row.Description.Shape, {}, {}, 0u, row.Description.Prepare});
     AddSubgraphNodeOf(f, first, other.Mesh, port);
     expect(SameBits(f.Shaped(other.Mesh), inline_once));
-    // Each input port of the second subgraph node reads the first's result where the first's reads the Source node.
     f.Do(AddNode{mesh, action::nodes::UserSubgraphNode{subgraph}});
     const auto second = ActiveNodeOf(r, mesh);
     for (const auto &own : r.get<const SubgraphNode>(first).Ports) {
@@ -2322,7 +2233,6 @@ void SharedSubgraph(GraphFixture &f, const GraphData &row) {
     }
     f.Do(SetDisplay{mesh, second, port});
     expect(SameBits(f.Shaped(mesh), inline_twice));
-    // A literal edit of the subgraph's op reaches both occurrences.
     if (literal) {
         const auto node = NodesOf(r, subgraph)[*literal];
         raise(node, *float_literal(node));
@@ -2330,7 +2240,7 @@ void SharedSubgraph(GraphFixture &f, const GraphData &row) {
     }
 }
 
-// How a timed graph's scenario builds it: on one mesh, as a subgraph two meshes instance, or on a mesh another mesh's Join reads through an Object Info node, which a subgraph can hold.
+// Exercise direct evaluation, sharing across meshes and Object Info dependencies inside or outside subgraphs.
 enum class TimedForm : uint8_t { Inline,
                                  Shared,
                                  Operand,
@@ -2340,15 +2250,13 @@ struct TimedGraph {
     GraphDescription Description;
     TimedForm Form{TimedForm::Inline};
 };
-// Set Position moves each vertex along a direction by the time.
 const GraphDescription TimeMoves{primitive::Cube{}, {{"position"}, {"time"}, {"multiply", {Literal("in1", vec3{0.f, .5f, 1.f})}}, {"add"}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}}, {{1, 4, 0, "in1"}, {2, 3, 0, "in2"}, {3, 4, 0, "in2"}, {4, 5, 1}, {0, 5, 0}}, 5};
-// Set Position sets each vertex to the mean, over the faces around it, of the time-moved positions' face means.
+// Average time-displaced positions per face and then average incident face means per vertex.
 const GraphDescription TimeConverts{primitive::Cube{}, {{"position"}, {"time"}, {"multiply", {Literal("in1", vec3{0.f, .5f, 1.f})}}, {"add"}, {"convertdomain", {Converts("vertex", "face", "mean")}}, {"convertdomain", {Converts("face", "vertex", "mean")}}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}}, {{1, 4, 0, "in1"}, {2, 3, 0, "in2"}, {3, 4, 0, "in2"}, {4, 5, 0, "in"}, {5, 6, 0, "in"}, {6, 7, 1}, {0, 7, 0}}, 7};
 const std::array<TimedGraph, 11> TimedGraphs{{
     {"TimeSetsPositions", TimeMoves},
-    // A Join with one input passes Set Position's edit through, which repairs the render records itself.
+    // A single-input Join preserves Set Position's render record repairs.
     {"TimeSetsPositionsJoined", {primitive::Cube{}, {{"position"}, {"time"}, {"multiply", {Literal("in1", vec3{0.f, .5f, 1.f})}}, {"add"}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}, {KindOf<Join>}}, {{1, 4, 0, "in1"}, {2, 3, 0, "in2"}, {3, 4, 0, "in2"}, {4, 5, 1}, {0, 5, 0}, {5, 6, 0}}, 6}},
-    // The vertices right of a threshold that rises with the frame are deleted.
     {"FrameSelects", {primitive::Plane{.Subdivisions = {4u, 4u}}, {{"position"}, {"extract", {Literal("index", 0)}}, {"frame"}, {"multiply", {Literal("in2", .25f)}}, {"subtract", {Literal("in2", 1.f)}}, {"ifgreater"}, {KindOf<action::mesh::Delete>}}, {{1, 2, 0, "in"}, {2, 6, 0, "value1"}, {3, 4, 0, "in1"}, {4, 5, 0, "in1"}, {5, 6, 0, "value2"}, {6, 7, 1}, {0, 7, 0}}, 7}},
     {"TimePokesFaces", {primitive::Cube{}, {{"normal"}, {"extract", {Literal("index", 0)}}, {"time"}, {"multiply"}, {KindOf<action::mesh::Poke>}}, {{1, 2, 0, "in"}, {2, 4, 0, "in1"}, {3, 4, 0, "in2"}, {4, 5, ParameterSocket<&action::mesh::Poke::Offset>}, {0, 5, 0}}, 5}},
     {"TimeMidChain", {primitive::UVSphere{.Slices = 16, .Stacks = 8}, {{KindOf<action::mesh::SmoothVertices>}, {KindOf<action::mesh::Subdivide>}, {KindOf<ToSphere>, {Set<&ToSphere::Factor>(.5f)}}, {"position"}, {"time"}, {"multiply", {Literal("in1", vec3{0.f, 0.f, .5f})}}, {"add"}, {KindOf<SetPosition>, {Set<&SetPosition::Offset>(false)}}, {KindOf<action::mesh::Subdivide>}, {KindOf<Shade>, {Set<&Shade::Mode>(ShadeMode::Flat)}}}, {{0, 1, 0}, {1, 2, 0}, {2, 3, 0}, {3, 8, 0}, {4, 7, 0, "in1"}, {5, 6, 0, "in2"}, {6, 7, 0, "in2"}, {7, 8, 1}, {8, 9, 0}, {9, 10, 0}}, 10}},
@@ -2359,7 +2267,7 @@ const std::array<TimedGraph, 11> TimedGraphs{{
     {"TimeConvertsDomainsShared", TimeConverts, TimedForm::Shared},
     {"Untimed", DoubledPositions},
 }};
-// Builds the graph in the form, and returns the meshes whose output the graph decides and the built nodes, starting with the first mesh's Source node.
+// Return affected meshes and built nodes starting with the first mesh's Source.
 std::pair<std::vector<state::Entity>, std::vector<state::Entity>> BuildTimed(GraphFixture &f, const GraphDescription &graph, TimedForm form) {
     auto &r = f.R;
     const auto built = Build(f, graph);
@@ -2376,8 +2284,8 @@ std::pair<std::vector<state::Entity>, std::vector<state::Entity>> BuildTimed(Gra
     return {{built.Mesh, other}, built.Nodes};
 }
 
-// The cook at each frame equals the cook of the graph with its frame and time ops replaced by constants of the frame and its time, at every frame a user reaches.
-// Playing adds the two history nodes of its start and its stop at any length, and its frames after the second add no history or trie storage.
+// Compare time and frame inputs with constants at each visited frame.
+// Only playback start and stop add history nodes.
 void Timed(GraphFixture &f, const TimedGraph &row) {
     using action::timeline::OffsetFrame, action::timeline::SetFrame, action::timeline::TogglePlay;
     auto &r = f.R;
@@ -2390,7 +2298,6 @@ void Timed(GraphFixture &f, const TimedGraph &row) {
         replaced.emplace_back(i + 1u, *op == "time");
         constant.Nodes[i] = {"constant", {Literal("value", 0.f)}};
     }
-    // The outputs at each frame, from the graph with constants.
     std::map<int, std::vector<Shape>> expected;
     {
         const auto [meshes, nodes] = BuildTimed(f, constant, row.Form);
@@ -2412,15 +2319,14 @@ void Timed(GraphFixture &f, const TimedGraph &row) {
     expect_outputs();
     f.Do(OffsetFrame{-2});
     expect_outputs();
-    // Undo and redo restore each frame's outputs.
     f.Undo();
     expect(frame_now() == 5);
     expect_outputs();
     f.Redo();
     expect(frame_now() == 3);
     expect_outputs();
-    // Plays `ticks` frames from the current one, then stops, and returns the history nodes it added.
-    // The history's owned bytes and the trie node bytes stay at or below the most either of the first two frames leaves, since a frame owns no copy of a page it leaves unchanged.
+    // Return the history nodes added by playback.
+    // After two frames, unchanged pages must keep history and trie memory within the first two frames' maxima.
     auto &frame_state = r.Resources.get<FrameState>();
     const auto play = [&](uint32_t ticks) {
         const auto before = f.P->History.Nodes.size();
@@ -2444,7 +2350,7 @@ void Timed(GraphFixture &f, const TimedGraph &row) {
     expect(play(1u) == 2u);
     expect(play(4u) == 2u);
     expect(frame_now() == 11);
-    // A frame change while the mesh shows another node leaves no state of the earlier frame for the node shown again.
+    // Switching the displayed node across a frame change must invalidate the previous frame's output.
     if (row.Form == TimedForm::Inline) {
         const auto display = nodes[row.Description.Display];
         f.Do(action::nodes::SetBypass{display, true});
@@ -2456,12 +2362,9 @@ void Timed(GraphFixture &f, const TimedGraph &row) {
     }
 }
 
-// A static hull collider fit to a graph's cooked mesh, under a falling cube, bakes the same reached by playing frame by frame as reached by one jump, and a jump back reads the baked frames.
-// Playing bakes one more frame each tick and keeps the frames baked before it.
-// A collider whose mesh reads the time bakes each frame with that frame's geometry.
-// A cube that excludes the collider bakes the fall it takes with no collider.
-// Restoring a removed collider with an undo and clearing the exclusion bake the landing again.
-// A collider restored while the timeline starts at another frame bakes the landing again once the start frame returns.
+// Compare incremental baking with direct jumps and reuse baked frames on rewind.
+// Fit the hull to each frame's geometry and compare excluded collisions with free fall.
+// Undoing removal, clearing exclusions or restoring the original start frame must reproduce the landing.
 void TimeCollider(GraphFixture &f, const GraphDescription &graph) {
     using action::timeline::SetFrame, action::timeline::TogglePlay;
     auto &r = f.R;
@@ -2480,7 +2383,6 @@ void TimeCollider(GraphFixture &f, const GraphDescription &graph) {
     f.Do(SetFrame{Last});
     expect(physics::BakedThrough(r) == uint32_t(Last));
     const auto jumped = poses();
-    // The rising collider lifts the cube after it lands.
     if (timed) expect(jumped.back().P.y > std::ranges::min(jumped | std::views::transform([](const CachedPose &p) { return p.P.y; })));
     f.Do(SetFrame{1});
     physics::InvalidateCache(r);
@@ -2522,12 +2424,10 @@ void TimeCollider(GraphFixture &f, const GraphDescription &graph) {
 }
 
 constexpr std::array<std::pair<std::string_view, AttributeDomain>, 4> DomainNames{{{"vertex", AttributeDomain::Vertex}, {"edge", AttributeDomain::Edge}, {"face", AttributeDomain::Face}, {"corner", AttributeDomain::Corner}}};
-// Each field type Convert Domain takes, with the modes it admits.
 struct ConvertedType {
     mx::Type Type;
     std::vector<std::pair<std::string_view, DomainReduction>> Modes;
 };
-// The modes of a numeric type.
 const std::vector<std::pair<std::string_view, DomainReduction>> Arithmetic{{"mean", DomainReduction::Mean}, {"min", DomainReduction::Min}, {"max", DomainReduction::Max}};
 const std::array<ConvertedType, 8> ConvertedTypes{{
     {mx::Type::Boolean, {{"any", DomainReduction::Any}, {"all", DomainReduction::All}}},
@@ -2539,7 +2439,7 @@ const std::array<ConvertedType, 8> ConvertedTypes{{
     {mx::Type::Color3, Arithmetic},
     {mx::Type::Color4, Arithmetic},
 }};
-// The live elements of the domain, by ascending handle, where corners are the corners of faces.
+// Use ascending live handles and enumerate corners by face.
 std::vector<uint32_t> Elements(const Mesh &mesh, AttributeDomain domain) {
     std::vector<uint32_t> handles;
     if (domain == AttributeDomain::Vertex) {
@@ -2556,7 +2456,7 @@ std::vector<uint32_t> Elements(const Mesh &mesh, AttributeDomain domain) {
     std::ranges::sort(handles);
     return handles;
 }
-// The elements of domain `from` related to element t of domain `to`, by the adjacency each conversion reduces over.
+// Return source elements adjacent to target t for the domain reduction.
 std::vector<uint32_t> Related(const Mesh &mesh, AttributeDomain from, AttributeDomain to, uint32_t t) {
     using D = AttributeDomain;
     const auto &c = mesh.GetConnectivity();
@@ -2596,7 +2496,7 @@ std::vector<uint32_t> Related(const Mesh &mesh, AttributeDomain from, AttributeD
     }
     return related;
 }
-// The input value of a Convert Domain test at element `handle` of the domain with index `domain`, whose floats are integers so that sums are exact in any order.
+// Use integer-valued floats for exact sums in any reduction order.
 AttributeValue InputValue(AttributeType type, uint32_t domain, uint32_t handle) {
     if (type == AttributeType::Bool) return {uint32_t((handle * 7u + domain * 3u + 1u) % 5u < 2u), 0u, 0u, 0u};
     if (type == AttributeType::Int) return {std::bit_cast<uint32_t>(int32_t((handle * 13u + domain * 7u + 5u) % 17u) - 8), 0u, 0u, 0u};
@@ -2604,7 +2504,7 @@ AttributeValue InputValue(AttributeType type, uint32_t domain, uint32_t handle) 
     for (uint32_t c = 0u; c < AttributeComponents(type); ++c) words[c] = std::bit_cast<uint32_t>(float(int32_t((handle * 11u + c * 5u + domain * 3u + 3u) % 19u) - 9));
     return words;
 }
-// The reduction of the values, and zero for none.
+// Return zero for an empty reduction.
 AttributeValue Reduce(AttributeType type, DomainReduction reduction, std::span<const AttributeValue> values) {
     if (values.empty()) return {};
     if (type == AttributeType::Bool) {
@@ -2635,7 +2535,6 @@ AttributeValue Reduce(AttributeType type, DomainReduction reduction, std::span<c
     }
     return reduced;
 }
-// The attribute's words at each live element of its domain.
 std::vector<AttributeValue> StoredWords(GraphFixture &f, state::Entity mesh, std::string_view name) {
     const auto &meshes = f.Store();
     const auto id = f.Output(mesh);
@@ -2643,7 +2542,6 @@ std::vector<AttributeValue> StoredWords(GraphFixture &f, state::Entity mesh, std
     if (attribute == InvalidOffset) return {};
     return Elements(Mesh{meshes, id}, meshes.GetAttribute(attribute).Domain) | std::views::transform([&](uint32_t handle) { return test::AttributeWords(meshes, attribute, handle); }) | std::ranges::to<std::vector>();
 }
-// The named attribute of the mesh's output is on the domain and holds `expected(output, element)` at each live element of the domain.
 void ExpectStored(GraphFixture &f, state::Entity mesh, std::string_view name, AttributeDomain domain, auto &&expected) {
     const auto &meshes = f.Store();
     const auto id = f.Output(mesh);
@@ -2653,7 +2551,6 @@ void ExpectStored(GraphFixture &f, state::Entity mesh, std::string_view name, At
     const Mesh output{meshes, id};
     for (const auto element : Elements(output, domain)) expect(test::AttributeWords(meshes, attribute, element) == expected(output, element)) << name << element;
 }
-// Applies the actions, in order, as one frame's gesture.
 void Gesture(GraphFixture &f, auto &&add) {
     action::Begin(action::Phase::Record);
     add();
@@ -2661,7 +2558,7 @@ void Gesture(GraphFixture &f, auto &&add) {
     f.Audit();
 }
 
-// For each mode, pair of domains and type Convert Domain admits, its output at each element equals the reduction of the input at the related elements, on meshes with boundary edges, irregular valence, triangles, quads and n-gons.
+// Check every supported domain, mode and type against adjacent-element reductions on mixed polygons with irregular valence and boundaries.
 void DomainConversions(GraphFixture &f) {
     const std::array<PrimitiveParameters, 5> shapes{primitive::Plane{.Subdivisions = {3u, 2u}}, primitive::Circle{.Segments = 5}, primitive::IcoSphere{.Subdivisions = 1}, primitive::Cylinder{.Slices = 5}, primitive::UVSphere{.Slices = 6, .Stacks = 4}};
     for (const auto &shape : shapes) {
@@ -2687,7 +2584,6 @@ void DomainConversions(GraphFixture &f) {
                     for (const auto &[mode, reduction] : modes) conversions.push_back({from, to, mode, reduction, std::format("out.{}.{}.{}", from, to, mode)});
                 }
             }
-            // One read per source domain, then a Convert Domain node and a Store node for each conversion.
             Gesture(f, [&] {
                 for (uint32_t d = 0u; d < DomainNames.size(); ++d) action::AddToGesture(AddNode{mesh, action::nodes::OpNode{"geompropvalue"}});
                 for (size_t i = 0u; i < conversions.size(); ++i) {
@@ -2728,7 +2624,7 @@ void DomainConversions(GraphFixture &f) {
     }
 }
 
-// A graph whose consumer reads a field of another domain through link `Link`, which converts from `Source` to `Target` with `Mode`, and the attribute its Store node writes, if any.
+// Describe an implicit domain conversion at Link and the optional stored result.
 struct ConvertedLink {
     std::string_view Name;
     GraphDescription Description;
@@ -2736,7 +2632,6 @@ struct ConvertedLink {
     std::string_view Source, Target, Mode;
     std::string_view Stored{};
 };
-// The graph with a Convert Domain node in the link from its source.
 GraphDescription Explicit(GraphDescription graph, const ConvertedLink &row) {
     const auto convert = uint32_t(graph.Nodes.size() + 1u);
     graph.Nodes.push_back({"convertdomain", {Converts(row.Source, row.Target, row.Mode)}});
@@ -2744,24 +2639,19 @@ GraphDescription Explicit(GraphDescription graph, const ConvertedLink &row) {
     graph.Links.push_back({from, convert, 0u, "in"});
     return graph;
 }
-// Plane Side selects the positions above z = 0.5.
 const std::vector<NodeUpdate> TopHalf{Literal("point", vec3{0.f, 0.f, .5f}), Literal("side", 0)};
 const std::array<ConvertedLink, 8> ConvertedLinks{{
-    // A face selection reads the mean of each face's vertex positions.
     {"SelectionReadsFacePositions", {primitive::Cube{}, {{"position"}, {"extract", {Literal("index", 2)}}, {"ifgreater", {Literal("value2", 0.f)}}, {KindOf<action::mesh::Delete>, {Set<&action::mesh::Delete::Mode>(DeleteMode::Faces)}}}, {{1, 2, 0, "in"}, {2, 3, 0, "value1"}, {3, 4, 1}, {0, 4, 0}}, 4}, 0u, "vertex", "face", "mean"},
-    // A vertex selection holds where any face around the vertex is selected, and a face selection where all its vertices are.
+    // Vertex selection requires any incident face and face selection requires all vertices.
     {"SelectionReadsFaceField", {primitive::Cube{}, {{"planeside", TopHalf}, {"convertdomain", {Converts("vertex", "face", "all")}}, {KindOf<action::mesh::Delete>}}, {{1, 2, 0, "in"}, {2, 3, 1}, {0, 3, 0}}, 3}, 1u, "face", "vertex", "any"},
     {"SelectionReadsVertexField", {primitive::Cube{}, {{"planeside", TopHalf}, {KindOf<StoreNamedAttribute>, {Named("top")}}, {"geompropvalue", {Text("geomprop", "top"), Literal("default", false)}}, {KindOf<action::mesh::Delete>, {Set<&action::mesh::Delete::Mode>(DeleteMode::Faces)}}}, {{1, 2, 1}, {0, 2, 0}, {3, 4, 1}, {2, 4, 0}}, 4}, 2u, "vertex", "face", "all"},
-    // Poke's per-face offset reads the mean of each face's vertex heights.
     {"PokeReadsVertexHeat", {primitive::Cube{}, {{"geompropvalue", {Text("geomprop", "heat"), Literal("default", 0.f)}}, {KindOf<action::mesh::Poke>}}, {{1, 2, ParameterSocket<&action::mesh::Poke::Offset>}, {0, 2, 0}}, 2, AddHeightHeat}, 0u, "vertex", "face", "mean"},
-    // Set Position reads the mean of the stored normals of the faces around each vertex.
     {"PositionsReadFaceNormals", {primitive::Cube{}, {{"normal"}, {KindOf<StoreNamedAttribute>, {Named("facing"), Set<&StoreNamedAttribute::Domain>(AttributeDomain::Face)}}, {"geompropvalue", {Text("geomprop", "facing"), Literal("default", vec3{})}}, {KindOf<SetPosition>}}, {{1, 2, 1}, {0, 2, 0}, {3, 4, 1}, {2, 4, 0}}, 4}, 2u, "face", "vertex", "mean"},
     {"EdgesStoreVertexHeat", {primitive::Cube{}, {{"geompropvalue", {Text("geomprop", "heat"), Literal("default", 0.f)}}, {KindOf<StoreNamedAttribute>, {Named("edge heat"), Set<&StoreNamedAttribute::Domain>(AttributeDomain::Edge)}}}, {{1, 2, 1}, {0, 2, 0}}, 2, AddHeightHeat}, 0u, "vertex", "edge", "mean", "edge heat"},
-    // A corner reads its vertex's position and its face's attribute through the point.
     {"CornersStorePositions", {primitive::Cube{}, {{"position"}, {KindOf<StoreNamedAttribute>, {Named("corner position"), Set<&StoreNamedAttribute::Domain>(AttributeDomain::Corner)}}}, {{1, 2, 1}, {0, 2, 0}}, 2}, 0u, "vertex", "corner", "mean", "corner position"},
     {"CornersStoreFaceIndex", {primitive::Cube{}, {{"elementindex"}, {KindOf<StoreNamedAttribute>, {Named("index"), Set<&StoreNamedAttribute::Domain>(AttributeDomain::Face)}}, {"geompropvalue", {Text("geomprop", "index"), Literal("default", 0)}}, {KindOf<StoreNamedAttribute>, {Named("corner index"), Set<&StoreNamedAttribute::Domain>(AttributeDomain::Corner)}}}, {{1, 2, 1}, {0, 2, 0}, {3, 4, 1}, {2, 4, 0}}, 4}, 2u, "face", "corner", "max", "corner index"},
 }};
-// A consumer that reads a field of another domain cooks bit for bit as the graph with an explicit Convert Domain node of the default mode in its link.
+// Compare implicit conversion bit for bit with an explicit Convert Domain node in its default mode.
 void AutomaticEqualsExplicit(GraphFixture &f, const ConvertedLink &row) {
     const auto automatic = Build(f, row.Description);
     const auto shape = f.Shaped(automatic.Mesh);
@@ -2773,14 +2663,12 @@ void AutomaticEqualsExplicit(GraphFixture &f, const ConvertedLink &row) {
     expect(!stored.empty() && StoredWords(f, converted.Mesh, row.Stored) == stored);
 }
 
-// Each element's rank among the live elements of its domain, by handle.
 std::map<uint32_t, uint32_t> Ordinals(const Mesh &mesh, AttributeDomain domain) {
     std::map<uint32_t, uint32_t> ordinals;
     for (const auto handle : Elements(mesh, domain)) ordinals.emplace(handle, uint32_t(ordinals.size()));
     return ordinals;
 }
 
-// A grid of `count` quads along each side whose vertex (x, z) holds the texture coordinates `uv(x, z)` and the position `position(x, z)`.
 MeshSource UvGrid(uint32_t count, auto &&uv, auto &&position) {
     MeshSource source;
     auto &uvs = source.Attrs.TexCoords0.emplace().Values;
@@ -2798,12 +2686,11 @@ MeshSource UvGrid(uint32_t count, auto &&uv, auto &&position) {
     }
     return source;
 }
-// The unit square of texture coordinates as a grid of quads whose positions are their texture coordinates.
 MeshSource UvSquare(uint32_t quads) {
     const auto uv = [quads](uint32_t x, uint32_t z) { return vec2{float(x) / float(quads), float(z) / float(quads)}; };
     return UvGrid(quads, uv, [&](uint32_t x, uint32_t z) { return vec3{uv(x, z).x, 0.f, uv(x, z).y}; });
 }
-// A grid whose vertices hold two texture coordinate sets and a color, which its corners store, with values whose means are exact.
+// Use corner colors and two UV sets with exactly representable means.
 MeshSource UvColorGrid() {
     auto source = UvGrid(2u, [](uint32_t x, uint32_t z) { return vec2{float(x) / 2.f, float(z) / 2.f}; }, [](uint32_t x, uint32_t z) { return vec3{float(x) - 1.f, 0.f, float(z) - 1.f}; });
     auto &second = source.Attrs.TexCoords1.emplace().Values;
@@ -2817,7 +2704,7 @@ MeshSource UvColorGrid() {
     }
     return source;
 }
-// A field the last of `Nodes` computes on the shape, which a Store node writes under the row's name on the domain, and its value at each element of the stored mesh.
+// Store the last node's field under the row name and check its value per element.
 struct StoredFieldRow {
     std::string Name;
     std::variant<PrimitiveParameters, MeshSource> Shape;
@@ -2829,16 +2716,15 @@ struct StoredFieldRow {
 std::vector<StoredFieldRow> StoredFieldRows() {
     using D = AttributeDomain;
     std::vector<StoredFieldRow> rows;
-    // Element Index gives each element its ordinal in its own domain.
     for (const auto &[name, domain] : DomainNames) {
         rows.push_back({std::format("index {}", name), primitive::Cylinder{.Slices = 5}, {{"elementindex"}}, {}, domain, [domain](const Mesh &m, uint32_t element) { return AttributeValue{Ordinals(m, domain).at(element)}; }});
     }
-    // Convert Domain's input evaluates on its source domain, so each vertex takes the greatest ordinal of the faces around it.
+    // Evaluate the input on the source domain to obtain the largest incident face ordinal per vertex.
     rows.push_back({"around", primitive::Cylinder{.Slices = 5}, {{"elementindex"}, {"convertdomain", {Converts("face", "vertex", "max")}}}, {{1, 2, 0, "in"}}, D::Vertex, [](const Mesh &m, uint32_t vertex) {
                         const auto faces = Ordinals(m, D::Face);
                         return AttributeValue{std::ranges::max(Related(m, D::Face, D::Vertex, vertex) | std::views::transform([&](uint32_t face) { return faces.at(face); }))};
                     }});
-    // Plane Side reads the position on its consumer's domain: each vertex's, each edge's midpoint and each face's center.
+    // Sample Plane Side at vertices, edge midpoints or face centers according to the consumer domain.
     constexpr vec3 Normal{1.f, 1.f, 0.f};
     for (const auto &[name, domain] : DomainNames) {
         if (domain == D::Corner) continue;
@@ -2855,9 +2741,9 @@ std::vector<StoredFieldRow> StoredFieldRows() {
                             }});
         }
     }
-    // A source the consumer's domain lacks evaluates on the domain that stores it and is read as the mean of its values there.
-    // The second texture coordinates read with a computed set index or nested in a test node, a ramp's unset input reads the first, and a color reads the corners that hold it, read or nested, each against the mean of the corners' values.
-    // The texture coordinates of a set at a corner, with V up as the driver reads them.
+    // Average corner values when the consumer uses another domain.
+    // Check computed and nested reads of UV set 1, default ramp input from set 0 and direct and nested color reads.
+    // Use upward V as in the driver.
     const auto texcoord = [](const Mesh &m, uint32_t set, uint32_t corner) {
         const auto uv = m.GetStore().Arenas().CornerUvs[set].Get(m.GetStore().Get(m.GetStoreId()).CornerUvs[set], corner);
         return vec2{uv.x, 1.f - uv.y};
@@ -2868,7 +2754,7 @@ std::vector<StoredFieldRow> StoredFieldRows() {
     };
     const auto ramp = [texcoord](const Mesh &m, uint32_t corner) { return vec4{std::clamp(texcoord(m, 0u, corner).x, 0.f, 1.f), 0.f, 0.f, 0.f}; };
     const auto color = [](const Mesh &m, uint32_t corner) { return m.GetStore().Arenas().CornerColors.Get(m.GetStore().Get(m.GetStoreId()).CornerColors, corner); };
-    // Rows of the read on each domain, whose field holds the first `components` of the mean of the value at the corners of each element.
+    // Compare the requested components of each element's mean corner value.
     const auto reads = [&](std::string_view name, std::vector<GraphDescription::Node> nodes, std::vector<GraphDescription::Link> links, std::initializer_list<D> domains, uint32_t components, std::function<vec4(const Mesh &, uint32_t)> value) {
         for (const auto domain : domains) {
             const auto domain_name = std::ranges::find(DomainNames, domain, &std::pair<std::string_view, D>::second)->first;
@@ -2890,7 +2776,6 @@ std::vector<StoredFieldRow> StoredFieldRows() {
     reads("nested color", {{"testcolor"}}, {}, {D::Vertex, D::Face}, 4u, color);
     return rows;
 }
-// Each row's field holds its value at each element of its domain, and no node of its graph faults.
 void StoredFields(GraphFixture &f) {
     for (const auto &row : StoredFieldRows()) {
         auto nodes = row.Nodes;
@@ -2905,16 +2790,15 @@ void StoredFields(GraphFixture &f) {
     }
 }
 
-// The texels of the image the occurrence of a Bake node or a filter holds, as their floats.
 std::vector<float> BakedTexels(GraphFixture &f, state::Entity node) {
     const auto image = OccurrenceImageOf(f.R, GraphOf(f.R, node), std::array{node});
     expect(fatal(image.has_value()));
     return Texels(image->Image);
 }
-// The texels of a Width by Height image of Stride floats per texel blurred by a kernel `size` wide in texture coordinates along each axis in turn, each texel the weighted mean of the texels around it, clamped to the image.
-// A box kernel weighs a texel by its overlap with the box, and a Gaussian one by a Gaussian whose deviation is a sixth of the kernel's width.
+// Apply a separable blur in UV space with samples clamped to image bounds.
+// Weight by box overlap or use a Gaussian with standard deviation one sixth of the kernel width.
 std::vector<float> Blurred(std::span<const float> texels, uint32_t width, uint32_t height, uint32_t stride, float size, bool gaussian) {
-    // A pass of a kernel `extent` texels wide, where `at(t, k)` is the texel k texels from texel t along the pass's axis, clamped to the image.
+    // Sample at offset k from t along the pass axis with clamping at the image bounds.
     const auto pass = [&](std::span<const float> in, float extent, auto &&at) {
         std::vector<float> out(in.size());
         const auto radius = int(std::ceil(gaussian ? .5f * extent : .5f * extent + .5f));
@@ -2935,8 +2819,7 @@ std::vector<float> Blurred(std::span<const float> texels, uint32_t width, uint32
     const auto rows = pass(texels, size * float(width), [&](uint32_t t, int k) { return t / width * width + uint32_t(std::clamp(int(t % width) + k, 0, int(width) - 1)); });
     return pass(rows, size * float(height), [&](uint32_t t, int k) { return uint32_t(std::clamp(int(t / width) + k, 0, int(height) - 1)) * width + t % width; });
 }
-// Bakes each value without a margin on a Width by Height grid over the mesh's layout, and returns the Bake nodes.
-// A Set Position reads every image, which demands the bakes.
+// Force each zero-margin bake by reading its output in Set Position.
 std::vector<state::Entity> BakeEach(GraphFixture &f, state::Entity mesh, std::span<const state::Entity> values, uint32_t width, uint32_t height) {
     const auto root = f.Node(mesh, 0u);
     std::vector<state::Entity> bakes;
@@ -2953,13 +2836,11 @@ std::vector<state::Entity> BakeEach(GraphFixture &f, state::Entity mesh, std::sp
     f.Route(mesh, {root, set});
     return bakes;
 }
-// The texture coordinates of the unit square's mesh as an op, and an op separating them into their components.
 std::pair<state::Entity, state::Entity> UvComponents(GraphFixture &f) {
     const auto mesh = f.AddSourced(UvSquare(4)).first;
     const auto uv = f.Append(mesh, "texcoord", {OutputType(mx::Type::Vector2)});
     return {uv, f.Append(mesh, "separate2", {From("in", uv)})};
 }
-// One where the coordinate along the axis exceeds the threshold, and else zero.
 state::Entity Step(GraphFixture &f, state::Entity components, std::string_view axis, float threshold) {
     const auto mesh = GraphOf(f.R, components);
     const auto step = f.Append(mesh, "ifgreater", {Literal("value2", threshold), Literal("in1", 1.f), Literal("in2", 0.f)});
@@ -2971,10 +2852,9 @@ state::Entity Blur(GraphFixture &f, state::Entity input, float size, std::string
 }
 state::Entity HeightNormal(GraphFixture &f, state::Entity height, float scale) { return f.Append(GraphOf(f.R, height), "heighttonormal", {From("in", height), Literal("scale", scale)}); }
 constexpr uint32_t BakeWidth{37}, BakeHeight{29};
-// A bake of the field, an image read of it, or another image.
 state::Entity BakeOf(GraphFixture &f, state::Entity value) { return BakeEach(f, GraphOf(f.R, value), std::array{value}, BakeWidth, BakeHeight).front(); }
 
-// What an image row checks of the node its graph builds: a bake of the field read back at its texel centers holds the field, a blur holds one host blur of its input's texels, and a derivative holds the normal of the forward differences of its height's texels.
+// Compare bakes at texel centers, blurs against a CPU pass and normals against forward height differences.
 enum class ImageProperty : uint8_t { Readback,
                                      Blur,
                                      Derivative };
@@ -3017,7 +2897,7 @@ const std::array<ImageRow, 13> ImageRows{{
          const auto mesh = GraphOf(f.R, step);
          return HeightNormal(f, f.Append(mesh, "image", {From("file", BakeOf(f, Blur(f, step, .25f, "box"))), Literal("default", 0.f), Text("uaddressmode", "clamp"), Text("vaddressmode", "clamp")}), 4.f); }, 4.f},
 }};
-// The sRGB-encoded bytes of the image a read decodes from sRGB, decoded to linear floats.
+// Decode sRGB bytes into linear floats.
 std::vector<float> DecodedTexture(GraphFixture &f, const ImageRead &read) {
     const auto &picture = std::ranges::find(f.R.Resources.get<const TextureStore>().Textures, read.ImageEntity, &TextureEntry::ImageEntity)->Texture;
     return ReadbackImageRgba8(f.R.Resources.get<const mtl::Context>(), picture, 0u, 0u, picture.Extent) | std::views::transform([](std::byte b) {
@@ -3026,7 +2906,7 @@ std::vector<float> DecodedTexture(GraphFixture &f, const ImageRead &read) {
            }) |
         std::ranges::to<std::vector>();
 }
-// Deletes each image node in turn, with readers of each kind: a material and a contact surface read one image, an image light reads six and a blur op reads one.
+// Delete images referenced by material, contact surface, six-face light and blur inputs.
 void DeleteImages(GraphFixture &f) {
     const auto fixtures = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures";
     f.Do(action::io::LoadGltf{fixtures / "AudioSurface/AudioSurface.gltf"});
@@ -3048,7 +2928,6 @@ void CheckImage(GraphFixture &f, const ImageRow &row) {
         case ImageProperty::Readback: {
             const auto bake = BakeOf(f, node);
             const auto texels = BakedTexels(f, bake);
-            // The read takes the type of the bake's values.
             const auto read = f.Append(mesh, "image", {From("file", bake), texels.size() == BakeWidth * BakeHeight ? Literal("default", 0.f) : Literal("default", vec3{}), Text("filtertype", "closest")});
             expect(texels == BakedTexels(f, BakeOf(f, read)) && size_t(std::ranges::count(texels, 0.f)) < texels.size());
             break;
@@ -3058,7 +2937,6 @@ void CheckImage(GraphFixture &f, const ImageRow &row) {
             expect(fatal(image.has_value()));
             const auto blurred = Texels(image->Image);
             const auto width = image->Width, height = image->Height, stride = uint32_t(blurred.size()) / (width * height);
-            // The input's texels: a texture's, an image's, or a field's on the blur's grid.
             const auto &op = f.R.get<const graph::Op>(node);
             const auto input = InputOf(f.R, node, f.OpSocket(node, "in")).FromNode;
             const auto texels = op.Images.contains("in")                                                                                                 ? DecodedTexture(f, op.Images.find("in")->second) :
@@ -3073,7 +2951,7 @@ void CheckImage(GraphFixture &f, const ImageRow &row) {
             const auto bakes = BakeEach(f, mesh, std::array{node, height_node}, Width, Height);
             const auto normals = BakedTexels(f, bakes[0]), heights = BakedTexels(f, bakes[1]);
             const auto stride = uint32_t(normals.size()) / (Width * Height), height_stride = uint32_t(heights.size()) / (Width * Height);
-            // Each texel differs toward the next texel right and down, short of the last column and row, and V runs up.
+            // Use forward differences to the right and down except at the last column and row, with V increasing upward.
             uint32_t held = 0u, checked = 0u;
             for (uint32_t t = 0u; t < Width * Height; ++t) {
                 if (t % Width == Width - 1u || t / Width == Height - 1u) continue;

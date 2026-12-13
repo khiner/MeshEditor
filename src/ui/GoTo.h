@@ -8,7 +8,7 @@
 #include <imgui.h>
 
 namespace ui {
-// An icon button beside a reference picker that makes the referenced node the active one, which the node editor and the Properties panel then show.
+// Activate the referenced node in the node editor and Properties panel.
 inline void GoToButton(const SvgResource *icon, const char *id, state::Entity target) {
     ImGui::SameLine();
     ImGui::PushID(id);

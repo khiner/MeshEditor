@@ -9,7 +9,7 @@
 namespace state {
 template<typename... C> struct ExcludeList {};
 template<typename... C> inline constexpr ExcludeList<C...> Exclude{};
-// The entities a view lists: those that store or show each listed component, those that store each, or the document entities, which store each.
+// Views may include inherited values, require stored values or restrict stored values to document entities.
 enum class Listing : uint8_t { Shown,
                                Stored,
                                Documents };
@@ -18,8 +18,7 @@ inline constexpr ListingTag<Listing::Stored> Stored{};
 inline constexpr ListingTag<Listing::Documents> Documents{};
 template<typename R, typename Ex, Listing L, typename... C> struct View;
 
-// Entities holding every listed component and none of the excluded ones, joined page by page on the table masks.
-// An entity holds a component it stores or shows, and a view of stored values or of document entities counts a listed component it stores.
+// Intersect required component masks and subtract exclusions per page.
 template<typename R, typename... X, Listing L, typename... C>
 struct View<R, ExcludeList<X...>, L, C...> : std::ranges::view_interface<View<R, ExcludeList<X...>, L, C...>> {
     using Driver = std::tuple_element_t<0, std::tuple<C...>>;
@@ -29,7 +28,6 @@ struct View<R, ExcludeList<X...>, L, C...> : std::ranges::view_interface<View<R,
     explicit View(R &r) : Owner(&r) {}
     bool operator==(const View &o) const { return Owner == o.Owner; }
     template<typename T> const Table &table() const { return std::as_const(*Owner).template storage<T>(); }
-    // Whether the view counts the entities that show the component.
     template<typename T> static constexpr bool ListedShowing = Shown<std::remove_const_t<T>> && L == Listing::Shown;
     template<typename T, bool Shows> uint32_t Pages() const { return std::max(table<T>().pages(), Shows ? uint32_t(table<T>().Showing.Masks.size()) : 0u); }
     template<typename T, bool Shows> uint64_t Occupied(uint32_t word) const { return table<T>().occupied(word) | (Shows ? table<T>().Showing.occupied(word) : 0u); }
@@ -54,7 +52,7 @@ struct View<R, ExcludeList<X...>, L, C...> : std::ranges::view_interface<View<R,
     }
     Iterator begin() const { return Iterator::Begin(*this); }
     Iterator end() const { return {*this, Iterator::End, 0}; }
-    // A single component without exclusions answers from its table, unless the view lists only document entities.
+    // Use the table directly for one component without exclusions except in document-only views.
     static constexpr bool Direct = sizeof...(C) == 1 && sizeof...(X) == 0 && L != Listing::Documents;
     bool empty() const {
         if constexpr (Direct) return table<Driver>().empty() && (!ListedShowing<Driver> || table<Driver>().Showing.empty());
@@ -78,7 +76,7 @@ struct View<R, ExcludeList<X...>, L, C...> : std::ranges::view_interface<View<R,
     }
 };
 
-// Calls `fn` with each entity of the view whose index the set marks, joining the view's masks with the set's masks page by page.
+// Visit the intersection of the view and marked indices by page.
 void ForEachMarked(const auto &view, const DirtySet &set, auto &&fn) {
     set.ForEachPage(~uint64_t{0}, [&](uint32_t page, uint32_t mask) {
         for (auto slots = view.mask(page) & mask; slots; slots &= slots - 1u) fn(view.entity(page, uint32_t(std::countr_zero(slots))));

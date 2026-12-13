@@ -92,7 +92,7 @@ inline void RadixTreeNode(BoolRadixTree tree, uint internal, device packed_uint2
     parents[child0] = parents[child1] = 2u * internal + 1u;
     counters[internal] = 0u;
 }
-// Writes a leaf's box and climbs, where the second child to arrive at a node writes its union.
+// Combine child bounds at each parent when its second child finishes.
 inline void RefitClimb(JobRuns storage, ColliderRuns runs, uint leaf, float3 low, float3 high) {
     device atomic_uint *boxes = storage.Run<atomic_uint>(runs.NodeBoxes), *counters = storage.Run<atomic_uint>(runs.Counters);
     device const uint *parents = storage.Run<uint>(runs.NodeParents);

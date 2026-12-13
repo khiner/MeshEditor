@@ -13,33 +13,31 @@ namespace action {
 struct Errors {
     std::vector<std::string> Messages;
     bool OnlyUnsupportedExtensions{false};
-    std::vector<uint32_t> DocumentFailures; // The indices of the messages after which the document on disk or in memory is not what the user expects
-    std::vector<std::string> Warnings; // What actions that succeed leave out or change
+    std::vector<uint32_t> DocumentFailures; // Message indices for document failures on disk or in memory
+    std::vector<std::string> Warnings;
 };
 
 enum class Severity : uint8_t {
     Warning,
     Error,
-    DocumentError, // An error after which the document on disk or in memory is not what the user expects
+    DocumentError,
 };
 struct Report {
     action::Severity Severity;
     std::string Text;
     bool operator==(const Report &) const = default;
 };
-// The session's reports, oldest first.
+// List reports in chronological order.
 struct Reports {
     std::vector<Report> Log;
-    size_t Read{0}; // The reports before this index are read.
+    size_t Read{0}; // First unread report
 };
 
-// Fails the running action, which leaves the document as it was.
+// Fail without modifying the document.
 void Fail(state::Registry &, std::string, bool unsupported_extensions = false);
-// Fails an operation after which the document on disk or in memory is not what the user expects.
+// Report an operation that left the document on disk or in memory in an unexpected state.
 void FailDocument(state::Registry &, std::string);
-// Reports what the running action leaves out or changes, which does not fail it.
 void Warn(state::Registry &, std::string);
-// Appends the pending warnings, then the pending failures, to the session's reports and clears them.
-// A report equal to the newest unread one is left out, so a failure that repeats shows once until it is read.
+// Flush warnings before failures and suppress consecutive duplicates until read.
 void AppendReports(state::Registry &);
 } // namespace action

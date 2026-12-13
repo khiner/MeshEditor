@@ -13,12 +13,11 @@
 
 namespace graph {
 namespace {
-// Whether the value a port passes varies, which its resolved source decides.
 bool PortVaries(const state::Registry &r, state::Entity use, uint16_t port) {
     const auto resolved = ResolveSocket(r, {use, port});
     return resolved.Source.FromNode != state::Null && SocketOf(*resolved.Registry, resolved.Source.FromNode, resolved.Source.FromSocket).Varies;
 }
-// The non-null links of the kind's multi-input socket, in order and without duplicates.
+// Preserve link order and exclude nulls and duplicates.
 std::vector<SocketLink> MultiLinks(uint16_t kind, std::span<const SocketLink> links) {
     std::vector<SocketLink> listed;
     for (uint16_t slot = MultiInput[kind]; slot < links.size(); slot = NextMultiSlot(kind, slot)) {
@@ -239,7 +238,7 @@ std::vector<SocketLink> InputLinks(const state::Registry &r, state::Entity node,
 ResolvedSocket ResolveSocket(const state::Registry &r, NodePath path, SocketLink link, bool bypass, const SocketEdit *edit) {
     std::vector<std::pair<NodePath, SocketLink>> visited;
     const auto *at = &RegistryAt(r, path);
-    // An edit changes a link of the document, never one of a built-in subgraph.
+    // Restrict link edits to the document registry.
     const auto edited = [&](state::Entity node, uint16_t socket) { return edit && at == &r && edit->Node == node && edit->Socket == socket; };
     while (link.FromNode != state::Null) {
         const auto from = link.FromNode;
@@ -254,11 +253,10 @@ ResolvedSocket ResolveSocket(const state::Registry &r, NodePath path, SocketLink
             link = edited(from, *input) ? edit->Source : at->get<const NodeInputs>(from).Links[*input];
             continue;
         }
-        // The subgraph node whose input port the link reads, and the port.
         auto subgraph_node = from;
         auto port_id = link.FromSocket;
         if (subgraph) {
-            // A subgraph's input port reads the input port of the subgraph node the path entered the subgraph through.
+            // Resolve the input through the subgraph instance on the current path.
             if (path.empty()) return {};
             subgraph_node = path.back();
             path.pop_back();
@@ -301,7 +299,7 @@ std::optional<NumericValue> ParameterDefault(const state::Registry &r, state::En
         return own && own->Value ? own->Value : port->Default;
     }
     const auto descriptor = SocketOf(r, node, socket);
-    // An op input without a literal has the default of the first declaration of its node that has it, unless that reads a geometric property.
+    // Default to the first applicable declaration unless the input reads a geometric property.
     if (const auto *op = r.try_get<const Op>(node)) {
         const std::string_view name{descriptor.Name};
         if (const auto literal = op->Literals.find(name); literal != op->Literals.end()) {
@@ -335,7 +333,7 @@ std::optional<NumericValue> ParameterDefault(const state::Registry &r, state::En
     return value;
 }
 namespace {
-// Drops from each subgraph node and Instance that uses the subgraph its own state of each port the subgraph no longer has.
+// Remove obsolete port overrides from subgraph nodes and instances.
 void DropUsePorts(state::Registry &r, state::Entity subgraph) {
     const auto &ports = r.get<const SubgraphInterface>(subgraph).Ports;
     const auto gone = [&](const auto &own) { return !std::ranges::contains(ports, own.PortId, &SubgraphPort::Id); };
@@ -453,7 +451,6 @@ NodeCopies CopyInto(state::Registry &r, state::Entity graph, const state::Regist
     return copies;
 }
 void RewritePaths(state::Registry &r, const std::function<void(NodePath &)> &rewrite) {
-    // Each occurrence's state moves to where its rewritten path keeps it.
     const auto move = [&]<typename T> {
         std::vector<std::pair<NodePath, T>> held, moved;
         for (const auto node : SortedEntities(r.view<const T>())) held.emplace_back(NodePath{node}, r.get<const T>(node));
@@ -471,7 +468,6 @@ void RewritePaths(state::Registry &r, const std::function<void(NodePath &)> &rew
             if constexpr (std::same_as<T, NodeResult>) rewrite(rewritten.Input);
             if (to == path && rewritten == value) continue;
             Drop<T>(r, path);
-            // A state whose rewritten path holds no node is of an occurrence that no longer exists.
             bool exists = !std::ranges::contains(to, state::Null);
             if constexpr (std::same_as<T, NodeResult>) exists = exists && !std::ranges::contains(rewritten.Input, state::Null);
             if (exists) moved.emplace_back(std::move(to), std::move(rewritten));
@@ -484,9 +480,8 @@ void RewritePaths(state::Registry &r, const std::function<void(NodePath &)> &rew
         rewrite(tip);
         if (tip != r.get<const EvaluatedMesh>(mesh).Tip) r.patch<EvaluatedMesh>(mesh, [&](EvaluatedMesh &m) { m.Tip = std::move(tip); });
     }
-    // A plan's occurrences are rewritten in place, so the next settle pass matches each rewritten occurrence to the one it was.
-    // A node's parent is its nearest enclosing occurrence whose rewritten path leads its own, or none.
-    // A plan is Derived, so the actions that rewrite paths write it directly.
+    // Rewrite derived plan paths in place to preserve occurrence matches in the next pass.
+    // Use the nearest enclosing rewritten prefix as parent.
     for (const auto mesh : SortedEntities(r.view<const CookPlan>())) {
         const auto &plan = r.get<const CookPlan>(mesh);
         std::vector<NodePath> paths(plan.Nodes.size());
@@ -524,7 +519,7 @@ namespace action::nodes {
 namespace {
 using namespace graph;
 
-// A subgraph's port identities last while NextId is at most UINT16_MAX, which each action that adds ports checks before it changes anything.
+// Check NextId against UINT16_MAX before modifying ports.
 constexpr const char *NoPortIdentities{"The subgraph has no available port identities"};
 uint16_t AddPort(state::Registry &r, state::Entity subgraph, Socket descriptor, std::string name, SocketLink source, std::optional<NumericValue> value = {}) {
     const auto next = r.get<const SubgraphInterface>(subgraph).NextId;
@@ -566,16 +561,15 @@ void Apply(state::Registry &r, const Collapse &a) {
     }
     const auto collapsed = [&](state::Entity node) { return std::ranges::binary_search(selected, node); };
     const auto nodes = NodesOf(r, graph);
-    // Each link that crosses the subgraph's boundary takes at most one port of the new subgraph.
+    // Allocate at most one port per crossing link.
     size_t crossing = 0u;
     ForEachGraphInput(r, graph, [&](state::Entity node, uint16_t, SocketLink link) { crossing += link.FromNode != state::Null && collapsed(node) != collapsed(link.FromNode); });
     if (crossing > UINT16_MAX) return Fail(r, NoPortIdentities);
-    // The moved nodes' literals move to the subgraph's block.
     std::vector<std::pair<state::Entity, OpLiteralWords>> literals;
     for (const auto node : nodes)
         if (collapsed(node) && r.all_of<Op>(node)) literals.emplace_back(node, LiteralsOf(r, node));
     const auto subgraph = CreateSubgraph(r, "Subgraph");
-    // The subgraph node takes the first collapsed node's place in the graph's order.
+    // Insert the subgraph at the first collapsed node's position.
     const auto use = r.create();
     std::vector<state::Entity> kept, moved;
     for (const auto node : nodes) {
@@ -588,7 +582,7 @@ void Apply(state::Registry &r, const Collapse &a) {
     OrderGraph(r, graph, kept);
     OrderGraph(r, subgraph, moved);
     for (const auto node : moved) ClearGraphPosition(r, graph, node);
-    // Links from outside into moved nodes read new input ports, which the subgraph node links to the outside sources.
+    // Map incoming links to new input ports and preserve their external sources.
     for (const auto node : moved) {
         ForEachInput(r, node, [&](uint16_t slot, SocketLink link) {
             if (link.FromNode == state::Null || collapsed(link.FromNode)) return;
@@ -599,7 +593,7 @@ void Apply(state::Registry &r, const Collapse &a) {
             SetInput(r, use, port, link);
         });
     }
-    // Links from moved nodes into the rest read output ports bound to the moved nodes' sockets.
+    // Bind outgoing links to output ports on the moved nodes.
     const auto output = [&](SocketLink link) {
         const auto &ports = r.get<const SubgraphInterface>(subgraph).Ports;
         const auto existing = std::ranges::find_if(ports, [&](const auto &p) { return p.Direction == SocketDirection::Out && p.Source() == link; });
@@ -616,7 +610,6 @@ void Apply(state::Registry &r, const Collapse &a) {
             }
         }
     }
-    // Every occurrence of a moved node is now inside the new subgraph node.
     RewritePaths(r, [&](NodePath &path) {
         if (const auto at = std::ranges::find_if(path, collapsed); at != path.end()) path.insert(at, use);
     });
@@ -626,12 +619,11 @@ void Apply(state::Registry &r, const Collapse &a) {
     r.emplace_or_replace<GraphActive>(graph, use, std::vector{use});
 }
 namespace {
-// Replaces the subgraph node with a copy of its subgraph's nodes, and returns the copies in the graph's order.
 std::vector<state::Entity> ExpandNode(state::Registry &r, state::Entity use) {
     const auto graph = GraphOf(r, use);
     const auto subgraph = SubgraphOf(r, use);
     const auto ports = r.get<const SubgraphNode>(use).Ports;
-    // A read of an input port reads the subgraph node's link into it, and an unlinked port's value moves to each reader.
+    // Copy linked sources or distribute each unlinked port's value to its readers.
     const auto port_read = [&](uint16_t id) {
         const auto own = std::ranges::find(ports, id, &SubgraphNodePort::PortId);
         return own != ports.end() ? own->Source : SocketLink{};
@@ -644,8 +636,7 @@ std::vector<state::Entity> ExpandNode(state::Registry &r, state::Entity use) {
     const auto copies = CopyNodes(r, from, originals, read);
     for (const auto node : originals) AddToGraph(r, graph, {copies(node), from.get<const GraphNode>(node).Kind}, CopiedInputs(from, node, copies, read));
     const auto copied = [&](state::Entity node) { return std::ranges::contains(copies.Items, node, &std::pair<state::Entity, state::Entity>::second); };
-    // A read of an output port reads its source's copy, or the link into the input port it passes.
-    // A bypassed subgraph's output port reads what the bypass passes.
+    // Resolve outputs through copied sources, connected inputs or bypass links.
     const bool bypassed = r.all_of<NodeBypassed>(use);
     const auto out_source = [&](uint16_t id) -> SocketLink {
         if (bypassed) {
@@ -660,7 +651,7 @@ std::vector<state::Entity> ExpandNode(state::Registry &r, state::Entity use) {
     ForEachGraphInput(r, graph, [&](state::Entity node, uint16_t slot, SocketLink link) {
         if (node != use && !copied(node) && link.FromNode == use) SetInput(r, node, slot, out_source(link.FromSocket));
     });
-    // A mesh displaying an output port of the subgraph node, in its own graph or through the subgraph nodes of its display path, displays what the port reads.
+    // Redirect displayed outputs to their resolved sources, including nested display paths.
     for (const auto mesh : SortedEntities(r.view<const GeometryGraph>())) {
         const auto &graph = r.get<const GeometryGraph>(mesh);
         if (graph.DisplayNode != use || &RegistryAt(r, graph.DisplayPath) != &r) continue;
@@ -677,7 +668,6 @@ std::vector<state::Entity> ExpandNode(state::Registry &r, state::Entity use) {
         *(at + 1) = copies(*(at + 1));
         path.erase(at);
     });
-    // The copies take the subgraph node's place in the graph's order.
     std::vector<state::Entity> order{nodes.begin(), position}, selection;
     for (const auto original : originals) selection.push_back(copies(original));
     order.append_range(selection);
@@ -686,7 +676,6 @@ std::vector<state::Entity> ExpandNode(state::Registry &r, state::Entity use) {
     ClearGraphPosition(r, graph, use);
     LayoutGraphValues(r, graph);
     CopyLiterals(r, from, copies);
-    // Each unlinked input port's value then replaces the copied value of each parameter that reads it.
     for (const auto [original, copy] : copies.Items) {
         ForEachInput(from, original, [&](uint16_t slot, SocketLink link) {
             if (link.FromNode != subgraph.Entity || port_read(link.FromSocket).FromNode != state::Null) return;
@@ -715,7 +704,6 @@ void Apply(state::Registry &r, const Expand &a) {
         nodes.erase(nodes.begin() + i);
         nodes.insert(nodes.begin() + i, inner.begin(), inner.end());
     }
-    // The copy of the subgraph's last node is active.
     const auto active = nodes.empty() ? state::Null : nodes.back();
     std::ranges::sort(nodes);
     r.emplace_or_replace<GraphActive>(graph, active, std::move(nodes));
@@ -753,7 +741,7 @@ void Apply(state::Registry &r, const SetPortValue &a) {
     const auto *port = PortOf(r, a.Owner, a.Port);
     const auto *field = port ? std::get_if<PromotedField>(&port->Binding) : nullptr;
     if (!field && (!port || !ReadsDefault(*port))) return Fail(r, "This port has no parameter default");
-    // An instance holds its own value of a promoted field, and the subgraph's value is the field itself.
+    // Store instance overrides separately from promoted fields.
     if (field && r.all_of<Instance>(a.Owner)) return SetInstancePortValue(r, a.Owner, a.Port, {a.Words});
     if (field) {
         auto update = action::ReadUpdate(r, field->Entity, field->Component, field->Offset);
@@ -810,7 +798,7 @@ void Apply(state::Registry &r, const MovePort &a) {
 void Apply(state::Registry &r, const RemovePort &a) {
     if (!r.all_of<SubgraphInterface>(a.Subgraph) || !PortOf(r, a.Subgraph, a.Port)) return Fail(r, "The port does not exist");
     if (r.all_of<GraphNodes>(a.Subgraph)) {
-        // A removed input port's readers keep its value, and every link to a removed port is removed.
+        // Preserve input values on readers before removing obsolete port links.
         const auto port = *PortOf(r, a.Subgraph, a.Port);
         for (const auto node : NodesOf(r, a.Subgraph)) {
             ForEachInput(r, node, [&](uint16_t slot, SocketLink link) {
@@ -846,7 +834,6 @@ NodeView ProjectGraph(const state::Registry &r, state::Entity graph, std::span<c
     for (uint32_t n = 0; n < view.Nodes.size(); ++n) {
         const auto entity = view.Nodes[n].Item;
         if (view.Nodes[n].Kind == KindOf<SubgraphNode>) {
-            // A boundary shows the ports of its direction facing the other way.
             const bool boundary = entity == graph, input_boundary = boundary && input_ports && n == 0u;
             for (const auto direction : {SocketDirection::In, SocketDirection::Out}) {
                 for (const auto &port : InterfaceOf(r, entity)->Ports) {

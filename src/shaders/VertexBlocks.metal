@@ -15,7 +15,7 @@ struct VertexBlockLane {
     InstanceRecord Instance;
     DrawData Draw;
     uint ActiveVertex;
-    // The lane's live vertex handle, InvalidOffset for a dead slot or a culled block.
+    // InvalidOffset marks an unused slot or culled block.
     uint VertexId;
 };
 
@@ -41,7 +41,7 @@ inline bool VertexBlockVisible(
         !BoxPastPyramid(scene, pc.PyramidSamplerSlot, box.Center, box.Ax, box.Ay, box.Az, margin);
 }
 
-// The threadgroup's quarter of its block, with each lane gated by the block's live mask and the block's visibility.
+// Apply block visibility and live masks to each threadgroup's quarter block.
 inline VertexBlockLane ResolveVertexBlockLane(
     const thread Scene &scene, constant VertexBlockPushConstants &pc, uint group, uint lane, float margin = 0.0f
 ) {

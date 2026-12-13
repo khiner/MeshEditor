@@ -28,7 +28,6 @@ EntityStore::~EntityStore() {
 }
 
 void EntityStore::Capture(state::TypeId type, std::span<const state::PageMask> pages) {
-    // The document holds the values of document entities only.
     std::vector<state::PageMask> documents;
     if (std::ranges::any_of(pages, [](const state::PageMask &page) { return state::IsDerivedIndex(page.Page * state::Table::PageCount); })) {
         documents.assign_range(pages | std::views::filter([](const state::PageMask &page) { return !state::IsDerivedIndex(page.Page * state::Table::PageCount); }));
@@ -62,7 +61,7 @@ std::vector<state::Entity> EntityStore::RemovedEntities() const {
 
 void EntityStore::FinishRestore(std::span<const state::Entity> removed) {
     R.RemoveComponents(removed);
-    // Only the changed generation pages can contain an entity whose liveness changed.
+    // Check liveness only on changed generation pages.
     ForEachIdentityChange([&](uint32_t index) {
         const auto before = R.Living.entity_at(index), after = R.EntityAt(index);
         if (before == after) return;

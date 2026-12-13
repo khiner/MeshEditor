@@ -35,7 +35,6 @@ std::optional<float> Finite(float value) { return std::isfinite(value) ? std::op
 uint8_t AxisOf(std::string_view token) { return token == "Y" ? 1u : token == "Z" ? 2u :
                                                                                    0u; }
 
-// The volume of a shape in its own frame.
 float VolumeOf(const PhysicsShape &shape) {
     return std::visit(
         [](const auto &s) -> float {
@@ -49,7 +48,7 @@ float VolumeOf(const PhysicsShape &shape) {
         shape
     );
 }
-// The volume a mesh's faces enclose, by the divergence theorem over a fan of each face.
+// Apply the divergence theorem to triangle fans over each face.
 float MeshVolume(const MeshData &data) {
     double volume = 0;
     for (uint32_t f = 0; f < data.FaceCount(); ++f) {
@@ -71,21 +70,19 @@ struct Reader {
     std::vector<float> MaterialDensities{}; // In kilograms per cubic meter
     std::map<std::string, uint32_t> ProblemCounts{};
     std::map<uint32_t, uint32_t> BodyByNode{};
-    std::optional<std::vector<std::string>> HeldSystems{}; // The collision systems MeshEditor's attribute of the physics scene holds
-    std::map<std::string, uint32_t, std::less<>> FilterByGroup{}; // The filter of each group that MeshEditor's attributes hold one of
+    std::optional<std::vector<std::string>> HeldSystems{};
+    std::map<std::string, uint32_t, std::less<>> FilterByGroup{};
 
     void Problem(std::string text) { ++ProblemCounts[std::move(text)]; }
 
     float Mass(double mass) const { return float(mass * Kilograms); }
     float Density(double density) const { return float(density * Kilograms / (C.Scale * C.Scale * C.Scale)); }
 
-    // The node's transform in the scene.
     mat4 World(uint32_t node) const {
         mat4 world{1.f};
         for (; node != NoIndex; node = Out.Nodes[node].Parent) world = Out.Nodes[node].Transform * world;
         return world;
     }
-    // The body of the node or of its closest ancestor.
     std::optional<uint32_t> BodyAbove(uint32_t node) const {
         for (; node != NoIndex; node = Out.Nodes[node].Parent) {
             if (const auto found = BodyByNode.find(node); found != BodyByNode.end()) return found->second;
@@ -93,14 +90,14 @@ struct Reader {
         return {};
     }
 
-    // The physics material a collider binds for physics, read once by Material prim.
+    // Cache physics materials by bound prim.
     std::optional<uint32_t> MaterialOf(std::string_view collider_path) {
         const auto material = BoundMaterial(S, collider_path, MaterialPurpose::Physics);
         if (!material || !HasApiSchema(*material, "PhysicsMaterialAPI")) return {};
         const auto path = Path(*material);
         if (const auto found = MaterialByPath.find(path); found != MaterialByPath.end()) return found->second;
         const auto index = uint32_t(P.Materials.size());
-        // UsdPhysics combines by the average, and MeshEditor's attributes hold the other modes.
+        // UsdPhysics defaults to averaging and custom attributes specify other combine modes.
         const auto combine = [&](std::string_view name) {
             const auto token = ValueOf<Token>(*material, name, Token{std::string{CombineModeTokens[0]}}).Text;
             const auto found = std::ranges::find(CombineModeTokens, token);
@@ -124,7 +121,7 @@ struct Reader {
         if (P.Gravity) return Problem("Physics scenes after the first are left out");
         const auto direction = ValueOf<Float3>(prim, "physics:gravityDirection", Float3{0, 0, 0});
         const auto magnitude = ValueOf<float>(prim, "physics:gravityMagnitude", -INFINITY);
-        // A zero direction is the stage's down, and a negative magnitude is earth's gravity in meters.
+        // Zero direction means stage down and negative magnitude means Earth gravity in meters.
         const auto down = direction == Float3{0, 0, 0} ? vec3{0, -1, 0} : Normalize(C.Direction(direction));
         P.Gravity = down * (magnitude < 0 ? 9.81f : float(magnitude * C.Scale));
         if (const auto attribute = AttributeOf(prim, "mesheditor:collisionSystems")) HeldSystems = GetArray<std::string>(*attribute);
@@ -143,7 +140,7 @@ struct Reader {
                 .AngularDamping = ValueOf<float>(prim, "mesheditor:angularDamping", Default.AngularDamping),
             },
         };
-        // MeshEditor's mass and inertia attributes hold the infinite ones, whose zero UsdPhysics computes instead.
+        // Use custom attributes for infinite mass and inertia because USD zero requests automatic calculation.
         if (const auto mass = AuthoredValue<float>(prim, "mesheditor:mass")) body.Motion.Mass = Mass(*mass);
         else if (const auto mass = ValueOf<float>(prim, "physics:mass", 0); mass > 0) body.Motion.Mass = Mass(mass);
         if (const auto center = ValueOf<Float3>(prim, "physics:centerOfMass", Float3{-INFINITY, -INFINITY, -INFINITY}); std::isfinite(center[0])) body.Motion.CenterOfMass = C.Point(center);
@@ -154,7 +151,7 @@ struct Reader {
             const auto axes = ValueOf<Quatf>(prim, infinite_inertia ? "mesheditor:principalAxes" : "physics:principalAxes", Quatf{{0, 0, 0}, 0});
             body.Motion.InertiaOrientation = Normalize(C.FrameRotation(axes == Quatf{{0, 0, 0}, 0} ? quat{1, 0, 0, 0} : ToQuat(axes)));
         }
-        // Velocities are in the space of the node's parent, and MeshEditor's in the node's own frame.
+        // Convert parent-frame velocities to node-local velocities.
         const auto local = Out.Nodes[node].Transform;
         const auto rotation = Inverse(Normalize(numeric::ToQuat(mat3{Normalize(vec3{local[0]}), Normalize(vec3{local[1]}), Normalize(vec3{local[2]})})));
         const auto velocity = ValueOf<Float3>(prim, "physics:velocity", Float3{0, 0, 0}), angular = ValueOf<Float3>(prim, "physics:angularVelocity", Float3{0, 0, 0});
@@ -163,7 +160,6 @@ struct Reader {
         P.Bodies.push_back(std::move(body));
     }
 
-    // The shape of the gprim node's collider and its volume, or none for a gprim of no collider shape.
     std::optional<std::pair<PhysicsCollider, float>> ShapeOf(Prim prim, uint32_t node) {
         const auto &content = Out.Nodes[node].Content;
         PhysicsCollider collider{.Node = node};
@@ -175,7 +171,7 @@ struct Reader {
                 case ShapeType::Cylinder: collider.Shape = physics::Cylinder{std::max(shape->Height, physics::MinShapeHeight), shape->TopRadius.value_or(shape->Radius), shape->Radius}; break;
                 case ShapeType::Cone: collider.Shape = physics::Cylinder{std::max(shape->Height, physics::MinShapeHeight), 0.f, shape->Radius}; break;
                 case ShapeType::Plane: {
-                    // MeshEditor's attributes hold the infinite sides of a plane.
+                    // Custom attributes preserve infinite plane extents.
                     const auto side = [&](std::string_view name, float size) {
                         const auto held = AuthoredValue<double>(prim, name);
                         return held && std::isinf(*held) ? std::nullopt : std::optional{size};
@@ -215,7 +211,7 @@ struct Reader {
     void ReadJoint(Prim prim, const std::string &type, const KeptPrim &kept) {
         const auto path = Path(prim);
         if (!ValueOf<bool>(prim, "physics:jointEnabled", true)) return Problem(std::format("Disabled {} prims are left out", type));
-        // The frame of body i in the node of the prim its relationship targets, or in the scene for none.
+        // Use scene space for missing body targets and the target node frame otherwise.
         const auto frame = [&](int i) -> std::optional<JointFrame> {
             const auto target = FirstTarget(prim, std::format("physics:body{}", i));
             JointFrame f{.Node = NoIndex, .Position = C.Point(ValueOf<Float3>(prim, std::format("physics:localPos{}", i), Float3{0, 0, 0})), .Rotation = UnitRotation(C.FrameRotation(ToQuat(ValueOf<Quatf>(prim, std::format("physics:localRot{}", i), Quatf{{0, 0, 0}, 1}))))};
@@ -229,7 +225,7 @@ struct Reader {
         if (!frame0 || !frame1) return Problem(std::format("{} prims of a body the load leaves out are left out", type));
         const auto body_of = [&](const JointFrame &f) { return f.Node == NoIndex ? std::nullopt : BodyAbove(f.Node); };
         if (!body_of(*frame0) && !body_of(*frame1)) return Problem(std::format("{} prims between two static prims are left out", type));
-        // The owner frame is in a body or a static collider, so a joint whose body 0 is in neither swaps its frames.
+        // Swap frames if body 0 lacks a body or static collider to own the joint.
         const auto anchored = [&](const JointFrame &f) {
             for (auto node = f.Node; node != NoIndex; node = Out.Nodes[node].Parent) {
                 if (BodyByNode.contains(node) || std::ranges::contains(P.Colliders, node, &PhysicsCollider::Node)) return true;
@@ -237,23 +233,23 @@ struct Reader {
             return false;
         };
         const bool swapped = !anchored(*frame0);
-        // The prim's display name is the owner frame's name, and MeshEditor's attribute holds the connected frame's.
+        // Use the prim display name for the owner and a custom attribute for the connected frame.
         const auto name = DisplayName(prim);
         const auto connected_name = swapped ? std::string{} : ValueOf<std::string>(prim, "mesheditor:connectedName", "");
         PhysicsJointPrim joint{.Path = path, .Name = name, .ConnectedName = connected_name.empty() ? std::format("{} connected", name) : connected_name, .Owner = swapped ? *frame1 : *frame0, .Connected = swapped ? *frame0 : *frame1, .EnableCollision = ValueOf<bool>(prim, "physics:collisionEnabled", false), .Swapped = swapped, .Kept = kept};
-        // MeshEditor's attribute holds the place of each frame among its siblings.
+        // Preserve sibling positions in custom attributes.
         if (const auto attribute = swapped ? std::nullopt : AttributeOf(prim, "mesheditor:framePlaces")) {
             if (const auto places = GetArray<int32_t>(*attribute); places && places->Elements.size() == 2u) {
                 if (places->Elements[0] >= 0) joint.Owner.Place = uint32_t(places->Elements[0]);
                 if (places->Elements[1] >= 0) joint.Connected.Place = uint32_t(places->Elements[1]);
             }
         }
-        // Break forces and torques carry mass, and torques a lever arm.
+        // Scale break force and torque by mass units and torque by length too.
         joint.BreakForce = Finite(ValueOf<float>(prim, "physics:breakForce", INFINITY) * float(Kilograms * C.Scale));
         joint.BreakTorque = Finite(ValueOf<float>(prim, "physics:breakTorque", INFINITY) * float(Kilograms * C.Scale * C.Scale));
         auto &limits = joint.Description.Limits;
         const float sign = swapped ? -1.f : 1.f;
-        // A range of the owner frame, negated for a swapped joint.
+        // Negate limits when swapping frames.
         const auto range = [&](std::optional<float> low, std::optional<float> high) {
             return swapped ? std::pair{high ? std::optional{-*high} : std::nullopt, low ? std::optional{-*low} : std::nullopt} : std::pair{low, high};
         };
@@ -282,7 +278,7 @@ struct Reader {
                 limits.push_back({.AngularAxes = others(axis), .Max = cone0 * Radians});
             } else {
                 if (cone0 >= 0 && cone1 >= 0) Problem("Elliptic cone limits import as a limit about each swing axis");
-                // Cone 0 swings the axis toward the next axis, about the axis after that, and cone 1 toward the axis after next, about the next.
+                // Cone 0 swings toward the next axis around the third and cone 1 reverses those roles.
                 if (cone0 >= 0) limit(false, {uint8_t((axis + 2u) % 3u)}, -cone0 * Radians, cone0 * Radians);
                 if (cone1 >= 0) limit(false, {uint8_t((axis + 1u) % 3u)}, -cone1 * Radians, cone1 * Radians);
             }
@@ -295,7 +291,7 @@ struct Reader {
         } else if (type != "PhysicsJoint") {
             return Problem(std::format("{} prims are left out", type));
         }
-        std::set<std::string_view> grouped; // The degrees of freedom of limits read with their group's first
+        std::set<std::string_view> grouped;
         for (const auto &api : ApiSchemas(prim)) {
             if (api.starts_with("PhysicsLimitAPI:")) {
                 const auto dof = std::string_view{api}.substr(16);
@@ -308,7 +304,7 @@ struct Reader {
                 if (dof == "distance") {
                     limits.push_back({.LinearAxes = {0, 1, 2}, .Min = low >= 0 && std::isfinite(low) ? std::optional{low * length} : std::nullopt, .Max = std::isfinite(high) ? std::optional{high * length} : std::nullopt});
                 } else {
-                    // MeshEditor's attribute of a limit's first degree of freedom lists the degrees of freedom of a limit of several axes in order, which share its range.
+                    // Store ordered axes of a shared limit on its first degree of freedom.
                     std::vector<uint8_t> axes{uint8_t((at - DofTokens.begin()) % 3)};
                     const auto group = AttributeOf(prim, std::format("mesheditor:limit:{}:axes", dof));
                     if (const auto members = group ? GetArray<Token>(*group) : std::nullopt) {
@@ -321,12 +317,11 @@ struct Reader {
                         }
                     }
                     const float unit = linear ? length : Radians;
-                    // A low limit above the high one locks the axes.
                     if (low > high) lock(linear, std::move(axes));
                     else limit(linear, std::move(axes), Finite(low * unit), Finite(high * unit));
                 }
                 if (limits.size() == count) continue;
-                // MeshEditor's attributes hold a soft limit's spring, whose gains carry mass and are per degree as a force drive's.
+                // Scale custom soft-limit gains by mass and express angular gains per degree.
                 const float gain = float(Kilograms) * (linear ? 1.f : float(C.Scale * C.Scale) * (1.f / Radians));
                 if (const auto stiffness = AuthoredValue<float>(prim, std::format("mesheditor:limit:{}:stiffness", dof))) limits.back().Stiffness = *stiffness * gain;
                 limits.back().Damping = ValueOf<float>(prim, std::format("mesheditor:limit:{}:damping", dof), 0) * gain;
@@ -338,7 +333,7 @@ struct Reader {
                 if (at == DofTokens.end() && dof != "linear" && dof != "angular") continue;
                 const auto drive_axis = at == DofTokens.end() ? axis : uint8_t((at - DofTokens.begin()) % 3);
                 const bool acceleration = TokenOf(prim, prefix + "type", "force") == "acceleration";
-                // Force-mode gains and force limits carry mass, and angular gains are per degree.
+                // Scale force-mode gains and limits by mass with angular gains per degree.
                 const float mass = acceleration ? 1.f : float(Kilograms), lever = linear ? length : length * length, per_angle = linear ? 1.f : 1.f / Radians;
                 const float max_force = ValueOf<float>(prim, prefix + "maxForce", INFINITY);
                 joint.Description.Drives.push_back({
@@ -353,13 +348,13 @@ struct Reader {
                 });
             }
         }
-        // MeshEditor's attributes hold the description's name where it differs from the joint's, and the index of a description that several joints share.
+        // Preserve distinct description names and shared indices as custom attributes.
         joint.Description.Name = AuthoredValue<std::string>(prim, "mesheditor:descriptionName").value_or(joint.Name);
         if (const auto shared = AuthoredValue<int32_t>(prim, "mesheditor:description"); shared && *shared >= 0) joint.SharedDescription = uint32_t(*shared);
         P.Joints.push_back(std::move(joint));
     }
 
-    // MeshEditor's attributes hold a filter of each group, with its systems by index into the physics scene's list of them.
+    // Read filter system indices from custom group attributes.
     void ReadHeldGroups(std::span<const PhysicsPrim> groups) {
         P.Systems = *HeldSystems;
         const auto systems = [&](Prim prim, std::string_view name) {
@@ -393,7 +388,7 @@ struct Reader {
 
     void ReadGroups(std::span<const PhysicsPrim> groups) {
         if (HeldSystems) return ReadHeldGroups(groups);
-        // Groups of one merge name share one collision system.
+        // Groups with the same merge name share a system.
         std::vector<uint32_t> system_of_group;
         std::map<std::string, uint32_t> system_by_merge;
         for (const auto &group : groups) {
@@ -410,7 +405,7 @@ struct Reader {
         }
         std::map<std::string, uint32_t, std::less<>> group_by_path;
         for (uint32_t g = 0; g < groups.size(); ++g) group_by_path.emplace(Path(groups[g].P), g);
-        // Each collider's filter is its groups' systems, colliding with the systems its groups filter or, for an inverted group, only with those.
+        // Treat filteredGroups as a blocklist unless inverted, then as an allowlist.
         std::map<PhysicsFilter, uint32_t, decltype([](const PhysicsFilter &a, const PhysicsFilter &b) { return std::tie(a.Systems, a.Mode, a.CollideSystems) < std::tie(b.Systems, b.Mode, b.CollideSystems); })> filters;
         for (auto &collider : P.Colliders) {
             const auto &path = collider.Path;
@@ -440,9 +435,8 @@ struct Reader {
         }
     }
 };
-// The bodies of each articulation root prim, by its path, as OpenUSD's physics parse gathers them.
-// The bodies at and under the root, or under the one body of a root joint to the world, join every body that enabled joints reach from them.
-// A joint excluded from articulation joins its other body without reaching past it, and a body that an earlier articulation holds starts no new reach.
+// Follow enabled joints from bodies below each articulation root, including the root body or the body of a world joint.
+// Include the far endpoint of an excluded joint but stop there and at bodies already in another articulation.
 std::map<std::string, std::set<uint32_t>, std::less<>> ArticulationBodies(const Reader &reader, std::span<const PhysicsPrim> prims) {
     struct Link {
         std::array<std::optional<uint32_t>, 2> Bodies;
@@ -507,7 +501,7 @@ void ReadPhysics(const Stage &stage, const Conversion &conversion, std::span<con
         if (has("PhysicsRigidBodyAPI") && prim.Node != NoIndex) reader.ReadBody(prim.P, prim.Node);
         if (has("PhysicsArticulationRootAPI")) reader.Problem("Articulation roots import as joints of their bodies");
     }
-    // A collider's mass is its own, else its density's, else its body's density's, else its material's density's, over its volume in the scene.
+    // Prefer explicit collider mass, then density from collider, body or material times world volume.
     std::vector<std::optional<float>> body_density(scene.Physics.Bodies.size());
     for (const auto &prim : prims) {
         const auto found = reader.BodyByNode.find(prim.Node);
@@ -515,7 +509,7 @@ void ReadPhysics(const Stage &stage, const Conversion &conversion, std::span<con
         if (const auto density = ValueOf<float>(prim.P, "physics:density", 0); density > 0) body_density[found->second] = reader.Density(density);
     }
     std::vector<std::optional<float>> body_mass(scene.Physics.Bodies.size());
-    std::vector<bool> folded; // By collider
+    std::vector<bool> folded;
     for (const auto &prim : prims) {
         const auto type = TypeName(prim.P);
         if (type == "PhysicsCollisionGroup") {
@@ -560,7 +554,6 @@ void ReadPhysics(const Stage &stage, const Conversion &conversion, std::span<con
         if (!motion.Mass && body_mass[b]) motion.Mass = *body_mass[b];
     }
     if (!groups.empty() || reader.HeldSystems) reader.ReadGroups(groups);
-    // MeshEditor's relationships hold a compound trigger's nodes and filter.
     for (const auto &prim : prims) {
         const auto nodes = prim.Node == NoIndex ? std::nullopt : RelationshipOf(prim.P, "mesheditor:triggerNodes");
         if (!nodes) continue;
@@ -573,8 +566,7 @@ void ReadPhysics(const Stage &stage, const Conversion &conversion, std::span<con
         }
         scene.Physics.Triggers.push_back(std::move(trigger));
     }
-    // A guide gprim that MeshEditor's attribute marks as part of its parent's object holds the collider of its parent's node and loads as no object of its own.
-    // Its translation is the collider's offset, its scale a box's size, and its mesh a mesh collider's.
+    // Import marked guides as parent colliders using translation for offset, scale for box size and mesh for mesh colliders.
     for (size_t c = 0; c < folded.size(); ++c) {
         if (!folded[c]) continue;
         auto &collider = scene.Physics.Colliders[c];
@@ -589,7 +581,7 @@ void ReadPhysics(const Stage &stage, const Conversion &conversion, std::span<con
         collider.Node = guide.Parent;
         guide.Dropped = true;
     }
-    // The nodes a filtered pair's owner or target stands for: a body prim's body, a collider prim's collider, and an articulation's bodies.
+    // Resolve filtered pairs to individual colliders, bodies or every body in an articulation.
     std::map<std::string, std::set<uint32_t>, std::less<>> physics_nodes;
     for (const auto &body : scene.Physics.Bodies) physics_nodes[scene.Nodes[body.Node].Path].insert(body.Node);
     for (const auto &collider : scene.Physics.Colliders) {
@@ -603,7 +595,7 @@ void ReadPhysics(const Stage &stage, const Conversion &conversion, std::span<con
         if (found == physics_nodes.end()) reader.Problem("Filtered pairs of prims other than bodies, colliders and articulations are left out");
         return found == physics_nodes.end() ? std::set<uint32_t>{} : found->second;
     };
-    std::map<uint32_t, std::set<uint32_t>> exclusions; // The nodes each node never collides with
+    std::map<uint32_t, std::set<uint32_t>> exclusions;
     for (const auto &prim : prims) {
         const auto pairs = HasApiSchema(prim.P, "PhysicsFilteredPairsAPI") ? RelationshipOf(prim.P, "physics:filteredPairs") : std::nullopt;
         if (!pairs) continue;

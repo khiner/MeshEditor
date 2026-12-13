@@ -8,7 +8,7 @@
 namespace usd {
 struct Scene;
 
-// Adds the scene's physics components to the objects of its nodes, with a frame object of each joint below each of its bodies' objects, and returns the frame objects it adds.
-// `meshes` holds the mesh entity of each of the scene's meshes.
+// Return frame objects created under each joint's bodies.
+// Supply mesh entities in scene order.
 std::vector<state::Entity> ImportPhysics(state::Registry &, const Scene &, std::span<const state::Entity> objects, std::span<const state::Entity> meshes);
 } // namespace usd

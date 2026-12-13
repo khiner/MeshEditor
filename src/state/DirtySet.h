@@ -15,25 +15,23 @@ constexpr On operator|(On a, On b) { return On(uint8_t(a) | uint8_t(b)); }
 enum class Event : uint8_t { Create,
                              Update,
                              Destroy };
-// A stored value's event that a restore notifies once it finishes.
+// Publish stored value changes after restore.
 struct Change {
     TypeId Type;
     state::Entity Entity;
     state::Event Event;
 };
-// A managed set empties whenever the registry clears its changes, and drops each destroyed entity.
-// An explicit set keeps its entities, destroyed ones included, until its owner clears it.
+// Managed sets clear with registry changes and omit destroyed entities.
+// Explicit sets retain even destroyed entities until the owner clears them.
 enum class Clearing : uint8_t { Managed,
                                 Explicit };
-// The entity at the index, or the last entity that held it where none does.
+// Return the current or last entity at this index.
 Entity IdentityAt(const Registry &, uint32_t index);
 
-// The bits of the document pages in a word of page bits, since document entities hold the even pages.
+// Even page bits identify document pages.
 inline constexpr uint64_t DocumentPages = 0x5555555555555555ull;
 
-// Walks the entities at the indices a source lists, in index order.
-// The source gives its page count, each word of occupied page bits, each page's mask and the entity at each index.
-// Indices removed ahead of the cursor are skipped.
+// Visit indices in order using occupancy words and page masks, skipping entries removed before the iterator reaches them.
 template<typename Source> struct PageIterator {
     using value_type = Entity;
     using difference_type = std::ptrdiff_t;
@@ -46,7 +44,6 @@ template<typename Source> struct PageIterator {
         it.Seek();
         return it;
     }
-    // Moves to the first page at or after Page with a listed index.
     void Seek() {
         while (Page < From.pages()) {
             const auto word = From.occupied(Page / 64) & (~uint64_t{0} << Page % 64);
@@ -78,17 +75,16 @@ template<typename Source> struct PageIterator {
     bool operator==(const PageIterator &) const = default;
 };
 
-// A set of the indices of the entities whose values the tracked events changed.
-// It iterates in index order, giving the entity at each index or the last one that held it.
+// Track changed indices in order and return the current or last entity at each index.
 struct DirtySet : IndexSet {
-    // Declared so the set is no aggregate, since a structured binding cannot list the members of both the set and its base.
+    // Disable aggregate binding because structured bindings cannot combine members from DirtySet and its base.
     DirtySet() = default;
     ~DirtySet();
     std::vector<std::pair<TypeId, Event>> Bindings;
     Registry *Owner{};
     Clearing Clears{};
 
-    // The marked indices of the pages that each word of page bits `Pages` holds.
+    // Marked indices grouped by page occupancy word.
     struct Marked {
         const DirtySet *Set;
         uint64_t Pages;
@@ -102,11 +98,10 @@ struct DirtySet : IndexSet {
     };
     PageIterator<Marked> begin() const { return Marked{this, ~uint64_t{0}}.begin(); }
     PageIterator<Marked> end() const { return Marked{this, ~uint64_t{0}}.end(); }
-    // The marked document entities.
     Marked Documents() const { return {this, DocumentPages}; }
     bool contains(Entity e) const { return e != Null && contains_index(Index(e)) && IdentityAt(*Owner, Index(e)) == e; }
     void emplace(Entity e) { Mark(Index(e) / IndexPage, 1u << (Index(e) % IndexPage)); }
-    // Registers the set with the registry, which clears it on reset.
+    // Clear registered sets on registry reset.
     DirtySet &bind(Registry &, Clearing = Clearing::Managed);
     void Track(TypeId, Event);
     void Untrack();
@@ -118,8 +113,6 @@ struct DirtySet : IndexSet {
     }
 };
 
-// Whether any of the sets contains an entity.
 inline bool AnyChanged(const std::same_as<DirtySet> auto &...sets) { return (... || !sets.empty()); }
-// Whether any of the sets contains a document entity.
 inline bool AnyDocumentChanged(const std::same_as<DirtySet> auto &...sets) { return (... || (sets.Documents().begin() != sets.Documents().end())); }
 } // namespace state

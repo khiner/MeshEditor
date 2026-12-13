@@ -1,6 +1,5 @@
 #pragma once
 
-// A dashed line from `a` to `b`.
 inline void DrawDashedLine(ImDrawList &dl, ImVec2 a, ImVec2 b, ImU32 color, float thickness = 1.f) {
     static constexpr float DashLen{4}, GapLen{3};
 
@@ -14,7 +13,7 @@ inline void DrawDashedLine(ImDrawList &dl, ImVec2 a, ImVec2 b, ImU32 color, floa
     }
 }
 
-// The dashed guide from a mouse-driven operator's center to the mouse, shadowed for contrast on any background.
+// Draw a shadowed guide from the operator center to the pointer for contrast.
 inline void DrawDashedGuide(ImDrawList &dl, ImVec2 center_px, ImVec2 mouse_px) {
     static constexpr auto LineColor{IM_COL32(255, 255, 255, 255)}, ShadowColor{IM_COL32(90, 90, 90, 200)};
     static constexpr ImVec2 ShadowOffset{1.5, 1.5};

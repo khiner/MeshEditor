@@ -8,7 +8,7 @@ constexpr uint32_t MaxWeldUvSets{4};
 // Vertex, class, face/sector identity, custom-normal corner identity, four UV sets, tangent, and color.
 constexpr uint32_t MaxWeldKeyWords{20};
 
-// Defines identical render-vertex equivalence for level-zero and coarse clusters.
+// Use identical weld keys at level zero and coarser levels.
 struct CornerWeldSource {
     uint32_t CornerClassMode{InvalidOffset};
     CornerAttributeView<uint32_t> CornerSectors;
@@ -22,9 +22,8 @@ struct CornerWeldSource {
     bool MorphShadingAuthored{};
 };
 
-// Draw-corner input resolves once to canonical handles.
-// Meshlets use handles directly.
-// `attributes` holds the MeshAttributeBit channels a primitive's coarse levels preserve, and the key covers its texture coordinate sets and tangents among them.
+// Resolve draw corners to canonical handles once for direct meshlet access.
+// Include the texture coordinate sets and tangents selected by the primitive's MeshAttributeBit mask in the key.
 struct CornerWeldKey {
     CornerWeldKey(const CornerWeldSource &source, uint32_t first_corner, uint32_t attributes)
         : Uvs{Keyed(source, attributes, 0u), Keyed(source, attributes, 1u), Keyed(source, attributes, 2u), Keyed(source, attributes, 3u)},
@@ -32,7 +31,6 @@ struct CornerWeldKey {
           Source(source), FirstCorner(first_corner),
           Words(3u + (source.CustomNormals.empty() ? 0u : 1u) + 2u * uint32_t(std::ranges::count(Uvs, true)) + (Tangents ? 4u : 0u) + (source.CornerColors.empty() ? 0u : 4u)) {}
 
-    // The texture coordinate sets and the tangents the key covers.
     const std::array<bool, MaxWeldUvSets> Uvs;
     const bool Tangents;
 
@@ -49,7 +47,7 @@ struct CornerWeldKey {
         return true;
     }
 
-    // The arena address of a corner handle, which indexes the corners' faces, while the corner layers index the handle.
+    // Index faces by corner arena address and layers by handle.
     uint32_t Address(uint32_t handle) const {
         const auto &table = Source.TriangleFaces.Corners.CornerTable;
         return table.empty() ? handle : Resolve<MeshElementBlockSize>(table, ElementHandle{handle}).Value();

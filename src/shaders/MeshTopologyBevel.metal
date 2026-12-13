@@ -6,16 +6,14 @@
 
 inline bool TopoBevelVertices(device const MeshTopologyJob &job) { return job.Op == MeshTopologyOp::BevelVertices; }
 inline uint TopoBevelSegments(device const MeshTopologyJob &job) { return max(job.Steps, 1u); }
-// Whether the edge of its representative halfedge `h` lies between exactly two faces that run it opposite ways.
-// The faces count at the edge's end with the smaller fan.
+// Require exactly two incident faces with opposite winding.
 inline bool TopoEdgeTwoFaced(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     if (ctx.SrcOpposite(job, h) == InvalidOffset) return false;
     const auto conn = ctx.Src(job);
     const uint to = conn.VertexOf(h), from = conn.From(h);
     return (conn.Incoming(to).y <= conn.Incoming(from).y ? conn.FaceSides(to, from) : conn.FaceSides(from, to)) == 2u;
 }
-// A selected edge bevels where it lies between two faces, whose sides its strip joins, which the halfedge marks hold per edge.
-// An edge of one face or of more than two stays as it is.
+// EdgeParams marks two-sided edges during TopologyMarkHalfedges.
 inline bool TopoEdgeBeveled(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     if (TopoBevelVertices(job)) return false;
     const uint edge = ctx.SrcEdge(job, h);
@@ -29,20 +27,20 @@ inline bool TopoVertexBeveled(TopoContext ctx, device const MeshTopologyJob &job
     return false;
 }
 
-// Whether the corner where `h` arrives has its arriving and leaving edges beveled, as (in, out).
+// Return bevel flags for the incoming and outgoing edges at the end of h.
 inline bool2 TopoCornerBeveled(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     return bool2(TopoEdgeBeveled(ctx, job, h), TopoEdgeBeveled(ctx, job, ctx.SrcNext(job, h)));
 }
 
-// The distance along a corner's other edge where an offset line of its beveled edge meets it.
+// Measure the distance along the adjacent edge to its intersection with the bevel offset line.
 inline float TopoBevelSlide(float3 v, float3 along, float3 beveled, float width) {
     const float3 a = TopoDirection(along - v), b = TopoDirection(beveled - v);
     const float sine = length(cross(a, b));
     return width / max(sine, 1e-3f);
 }
 
-// The direction from end `v` of unbeveled edge `rep` to its point, or false when `v` is not beveled.
-// The point lies where the offset line of a beveled edge that shares a corner with `rep` at `v` meets `rep`, at the farther of the two sides' meetings.
+// Return false if v has no bevel.
+// Use the farther intersection of rep with the adjacent beveled edge offsets at v.
 __attribute__((noinline)) bool TopoBevelEdgeDirection(TopoContext ctx, device const MeshTopologyJob &job, uint rep, bool at_to, thread float3 &direction) {
     const auto corners = ctx.SrcCorners(job);
     const uint opposite = ctx.SrcOpposite(job, rep);
@@ -75,7 +73,6 @@ __attribute__((noinline)) bool TopoBevelEdgeDirection(TopoContext ctx, device co
     }
     if (best >= 0.f) return true;
     // An edge that shares no corner with a beveled edge at its beveled vertex slides by the widest of that vertex's beveled edges.
-    // Every edge at a beveled vertex then ends at a point of its own on the vertex's ring.
     float width = -1.f;
     for (const uint h : ctx.SrcFaceCorners(job, v)) {
         const uint next = ctx.SrcNext(job, h);
@@ -87,7 +84,7 @@ __attribute__((noinline)) bool TopoBevelEdgeDirection(TopoContext ctx, device co
     return true;
 }
 
-// A corner between two beveled edges insets by the mean of their widths, along the direction from its vertex.
+// Inset corners shared by two beveled edges by their mean width.
 inline float3 TopoBevelCornerDirection(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     const auto corners = ctx.SrcCorners(job);
     const uint prev = ctx.SrcPrev(job, h), next = ctx.SrcNext(job, h);
@@ -119,7 +116,7 @@ __attribute__((noinline)) BevelHalfedgeOutputs TopoBevelOutputs(TopoContext ctx,
     return o;
 }
 
-// A point key holds a count entry and a local index, which resolve to an output vertex after the scan.
+// Resolve point keys from count entries and local indices after scanning.
 inline uint2 TopoBevelKey(uint entry, uint local) { return uint2(entry, local); }
 inline bool TopoBevelKeyValid(uint2 key) { return key.x != InvalidOffset; }
 inline bool TopoBevelKeyEqual(uint2 a, uint2 b) { return all(a == b); }
@@ -133,8 +130,7 @@ inline uint TopoBevelVertexRingIndex(TopoContext ctx, device const MeshTopologyJ
         ctx.Counts(job, TopoCountVertices)[entry] + (ring - 1u) * length + index;
 }
 
-// The halfedge that holds the outputs of `h`'s edge, and whether `h` runs the way it does.
-// An edge of more than two faces has several halfedges each way.
+// Return the output halfedge and whether h has matching orientation.
 inline uint TopoBevelRepresentative(TopoContext ctx, device const MeshTopologyJob &job, uint h, thread bool &same_way) {
     const uint representative = ctx.SrcEdgeHalfedge(job, ctx.SrcEdge(job, h));
     same_way = ctx.SrcCorners(job)[representative] == ctx.SrcCorners(job)[h];
@@ -151,7 +147,6 @@ inline uint2 TopoBevelEdgeVertex(TopoContext ctx, device const MeshTopologyJob &
     return TopoBevelKey(ctx.HalfedgeEntry(job, representative), o.EndIndex(end));
 }
 
-// The direction from beveled vertex `v` to its ring point.
 inline float3 TopoBevelVertexRingDirection(TopoContext ctx, device const MeshTopologyJob &job, uint v, uint2 boundary,
                                          uint source, uint ring) {
     const auto corners = ctx.SrcCorners(job);
@@ -170,8 +165,8 @@ inline uint2 TopoBevelCornerVertex(TopoContext ctx, device const MeshTopologyJob
     return TopoBevelKey(ctx.HalfedgeEntry(job, h), TopoBevelOutputs(ctx, job, h).CornerIndex());
 }
 
-// A corner's replacement points: up to two point keys with the corner as their attribute source.
-// Edge holds the halfedge whose edge a point lies on, or InvalidOffset for the corner's own point.
+// Use the original corner as the attribute source for both replacement points.
+// Use InvalidOffset for a corner point off the edges.
 struct BevelCornerPoints {
     uint Count;
     uint2 Vertex[2];
@@ -224,7 +219,7 @@ inline uint2 TopoBevelSideVertex(TopoContext ctx, device const MeshTopologyJob &
     return at_to ? points.Vertex[0] : points.Vertex[points.Count - 1u];
 }
 
-// Walks the corners around vertex `v` in rotation order from an open side, calling `emit(key, source, index)` for each distinct ring point.
+// Visit distinct ring points in rotational order from an open side.
 struct BevelRingInfo { uint Length, FirstSource; };
 template<typename Emit>
 inline BevelRingInfo TopoBevelRing(TopoContext ctx, device const MeshTopologyJob &job, uint v, Emit emit) {
@@ -254,7 +249,7 @@ inline BevelRingInfo TopoBevelRing(TopoContext ctx, device const MeshTopologyJob
     for (uint step = 0u; step < fan.y; ++step) {
         const BevelCornerPoints points = TopoBevelCornerPoints(ctx, job, h);
         for (uint i = 0u; i < points.Count; ++i) {
-            // An edge of more than two faces gives its point to the ring once, from the pair of halfedges that hold its outputs.
+            // Emit non-manifold edge points once from the halfedge pair with outputs.
             if (points.Edge[i] != InvalidOffset && ctx.Src(job).IncomingEdge(points.Edge[i]) == InvalidOffset) continue;
             push(points.Vertex[i], h);
         }
@@ -263,7 +258,6 @@ inline BevelRingInfo TopoBevelRing(TopoContext ctx, device const MeshTopologyJob
         if (opposite != InvalidOffset && TopoEdgeBeveled(ctx, job, out) && segments > 1u) {
             bool same_way;
             const uint representative = TopoBevelRepresentative(ctx, job, out, same_way);
-            // `out` leaves v, so v is the representative's from-end when `out` runs its way.
             const bool at_to = !same_way;
             const BevelHalfedgeOutputs o = TopoBevelOutputs(ctx, job, representative);
             const uint entry = ctx.HalfedgeEntry(job, representative);
@@ -279,9 +273,9 @@ inline BevelRingInfo TopoBevelRing(TopoContext ctx, device const MeshTopologyJob
     return {length, first_source};
 }
 
-// The output vertex that the end at `v` of a wire edge to `far` takes: v's own where the bevel keeps v, and otherwise the boundary point of v's ring whose offset runs farthest toward `far`.
-// Blender's bevel reattaches a wire edge at the boundary vertex nearest the wire's other end, and at a small width that vertex is this point.
-// The choice reads offsets per unit width, so it is the same at every width the operator places.
+// Keep a surviving wire endpoint or attach it to the ring point with the largest offset toward far.
+// This matches Blender's nearest boundary vertex for small widths.
+// Use per-unit offsets for width-independent selection.
 __attribute__((noinline)) uint TopoBevelWireVertex(TopoContext ctx, device const MeshTopologyJob &job, uint v, uint far) {
     if (TopoVertexKept(ctx, job, v)) return ctx.Counts(job, TopoCountVertices)[ctx.VertexEntry(v)];
     const auto corners = ctx.SrcCorners(job);
@@ -291,7 +285,6 @@ __attribute__((noinline)) uint TopoBevelWireVertex(TopoContext ctx, device const
     for (const uint h : ctx.SrcFaceCorners(job, v)) {
         const BevelCornerPoints points = TopoBevelCornerPoints(ctx, job, h);
         for (uint i = 0u; i < points.Count; ++i) {
-            // A point off the corner's edges is the corner's own point, and a point on an edge is that edge's end point at v.
             float3 direction = float3(0.f);
             if (points.Edge[i] == InvalidOffset) direction = TopoBevelCornerDirection(ctx, job, h);
             else {

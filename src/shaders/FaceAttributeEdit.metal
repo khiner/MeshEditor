@@ -2,7 +2,7 @@
 #include "ElementWorkShared.metal"
 #include "gpu/FaceAttributeEditPushConstants.h"
 
-// Each face exclusively owns its corners, so the permutation runs in place.
+// Disjoint face corners permit in-place permutation.
 template<typename T>
 void PermuteCorners(device T *values, SlotOffset at, uint2 range, uint operation) {
     const auto index = [&](uint h) { return at.Offset + h; };

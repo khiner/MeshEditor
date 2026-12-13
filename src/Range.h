@@ -15,7 +15,7 @@ inline void AppendRange(std::vector<Range> &ranges, Range range) {
     if (!ranges.empty() && ranges.back().Offset + ranges.back().Count == range.Offset) ranges.back().Count += range.Count;
     else ranges.push_back(range);
 }
-// Rewrites the ranges as ascending disjoint ranges covering the same elements, merging overlapping and touching ones.
+// Merge touching and overlapping ranges in ascending order.
 void CoalesceRanges(std::vector<Range> &);
 
 // Copy surviving runs to their compacted positions after removing the sorted disjoint ranges.
@@ -30,8 +30,7 @@ inline void ForEachSurvivorRun(Range active, const std::vector<Range> &erased, a
     copy(read, write, active.Offset + active.Count - read);
 }
 
-// Visit maximal consecutive runs as (first entry, entry count).
-// Retain entry positions for callers with parallel payload arrays.
+// Visit maximal consecutive runs as (first entry, count), using entry positions to index parallel payloads.
 template<typename Index = std::identity>
 inline void ForEachIndexRun(const auto &indices, auto &&visit, Index index = {}) {
     for (size_t first = 0; first < indices.size();) {

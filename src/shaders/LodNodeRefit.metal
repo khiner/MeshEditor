@@ -59,7 +59,7 @@ struct LodRefitReader {
     }
 };
 
-// The same seven-axis extrema and ordered Ritter expansion as meshoptimizer's computeSphereBounds, then ClusterLod's conservative containment pass.
+// Use meshoptimizer computeSphereBounds seven-axis extrema and ordered Ritter expansion before ClusterLod containment.
 // The host dispatches only populated nodes that are not pinned finest nodes, and writes their member counts.
 kernel void LodNodeRefit(device const BindlessSet &b [[buffer(BufferIndex_Bindless)]],
     constant LodNodeRefitPushConstants &pc [[buffer(BufferIndex_PushConstants)]],

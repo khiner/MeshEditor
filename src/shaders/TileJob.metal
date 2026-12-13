@@ -1,6 +1,6 @@
 #pragma once
 
-// A table holds its job count, then the first tile of each job in ascending order.
+// Prefix ascending first tile indices with the job count.
 // Returns the job of tile `group` and sets `tile` to the tile's index within the job.
 inline uint TileJob(device const uint *firsts, uint group, thread uint &tile) {
     uint low = 0u, high = firsts[0];

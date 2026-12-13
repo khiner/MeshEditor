@@ -74,7 +74,7 @@ std::vector<fs::path> CollectGltfSamples(const fs::path &root) {
     return out;
 }
 
-// Copies a sample and every file beside it into `dir`, so a test can move or rewrite the asset's external files.
+// Copy sibling files with the asset to isolate edits to external references.
 fs::path StageSample(const fs::path &sample_gltf, const fs::path &dir) {
     fs::create_directories(dir);
     for (const auto &entry : fs::directory_iterator{sample_gltf.parent_path()}) {
@@ -83,7 +83,6 @@ fs::path StageSample(const fs::path &sample_gltf, const fs::path &dir) {
     return dir / sample_gltf.filename();
 }
 
-// The formats a document of a sample saves in and loads back from.
 constexpr std::string_view GltfAndCrate[]{".gltf", ".usdc"};
 constexpr std::string_view EveryFormat[]{".gltf", ".usda", ".usdc", ".usdz"};
 constexpr std::string_view UsdFormats[]{".usda", ".usdc", ".usdz"};
@@ -301,7 +300,7 @@ std::string_view TypeName(ElType t) {
 std::string JoinKey(std::string_view path, std::string_view key) { return path.empty() ? std::string{key} : std::format("{}.{}", path, key); }
 std::string JoinIndex(std::string_view path, size_t i) { return std::format("{}[{}]", path, i); }
 
-// Accessor indices depend on emission order, so their numeric values never compare.
+// Compare accessor data independently of emission order.
 bool MatchesAnyChildOf(std::string_view norm, std::string_view prefix) {
     if (!norm.starts_with(prefix)) return false;
     const auto rest = norm.substr(prefix.size());
@@ -360,7 +359,7 @@ bool IsTrianglePrimitive(fastgltf::PrimitiveType t) {
     return t == fastgltf::PrimitiveType::Triangles || t == fastgltf::PrimitiveType::TriangleStrip || t == fastgltf::PrimitiveType::TriangleFan;
 }
 
-// Corner vertex indices in the importer's triangulation order, where strips and fans unfold to lists.
+// Expand strips and fans in importer triangulation order.
 std::vector<uint32_t> CornerIndices(const fastgltf::Asset &asset, const fastgltf::Primitive &prim, size_t vertex_count) {
     std::vector<uint32_t> indices;
     if (prim.indicesAccessor) {
@@ -384,7 +383,7 @@ std::vector<uint32_t> CornerIndices(const fastgltf::Asset &asset, const fastgltf
     return corners;
 }
 
-// Faceted-face normals re-derive from positions on export, so exact equality is too strict for them.
+// Allow rounding when export recomputes flat normals from positions.
 bool DirectionEq(vec3 a, vec3 b) {
     const auto la = numeric::Length(a), lb = numeric::Length(b);
     if (la < 1e-6f || lb < 1e-6f) return VecEq(a, b);
@@ -392,7 +391,7 @@ bool DirectionEq(vec3 a, vec3 b) {
     return numeric::Dot(a / la, b / lb) >= CosTol;
 }
 
-// Each vertex's influences of nonzero weight over every JOINTS and WEIGHTS set, sorted by joint.
+// Sort nonzero influences across all JOINTS and WEIGHTS sets by joint.
 std::vector<std::vector<std::pair<uint32_t, float>>> Influences(const fastgltf::Asset &asset, const fastgltf::Primitive &primitive) {
     std::vector<std::vector<std::pair<uint32_t, float>>> out;
     for (uint32_t set = 0;; ++set) {
@@ -659,7 +658,6 @@ void CompareJson(simdjson::dom::element a, simdjson::dom::element b, std::string
     }
 }
 
-// Compares parsed glTF JSON with known exceptions and reports up to 20 unexpected differences.
 size_t CompareGltfJson(const fs::path &a_path, const fs::path &b_path, std::string_view sample_name) {
     using namespace boost::ut;
     simdjson::dom::parser pa, pb;
@@ -776,8 +774,8 @@ void CompareRegistries(std::string_view name, state::Registry &a, state::Registr
         }
     }
 
-    // ComponentValuesEqual returns nullopt for derived components without serializers.
-    // Meshlet arena ranges follow build order, and a restore rebuilds reclassified meshes after the import built them.
+    // ComponentValuesEqual returns nullopt for Derived components without serializers.
+    // Meshlet ranges depend on build order and can differ when restore rebuilds reclassified meshes.
     std::map<std::string, int> value_diffs;
     for (const auto id : a.Active) {
         const auto tn = a.Tables[id].Name;
@@ -865,7 +863,7 @@ bool Load(const fs::path &path, SceneFixture &fx) {
     return load.has_value();
 }
 
-// Closes the fixture's project and loads the file into a new empty document of a project in `dir` as the app does, and returns whether the load fails none.
+// Load into a fresh project document under dir and return whether loading succeeded.
 bool LoadFile(SceneFixture &f, const fs::path &path, const fs::path &dir) {
     if (!f.P->Close() || !f.P->New(dir, true)) return false;
     ProcessComponentEvents(f.R);
@@ -876,11 +874,10 @@ bool LoadFile(SceneFixture &f, const fs::path &path, const fs::path &dir) {
     return messages.empty();
 }
 
-// Entities of one document matched one to one with entities of another.
 struct Correspondence {
     std::map<state::Entity, state::Entity> Of, Back;
     std::vector<std::pair<state::Entity, state::Entity>> Unvisited;
-    // Whether the entities match, matching them when neither has a match yet.
+    // Establish a new correspondence only when both entities are unmatched.
     bool Match(state::Entity a, state::Entity b) {
         if (a == state::Null || b == state::Null) return a == b;
         const auto of = Of.find(a);
@@ -891,7 +888,6 @@ struct Correspondence {
         Unvisited.emplace_back(a, b);
         return true;
     }
-    // Whether the entities match each other, or neither has a match.
     bool Agrees(state::Entity a, state::Entity b) const {
         if (a == state::Null || b == state::Null) return a == b;
         const auto of = Of.find(a);
@@ -899,7 +895,7 @@ struct Correspondence {
     }
 };
 
-// Each named entity by the names of its scene parents and its own, where no other entity has the same path.
+// Index only unique paths through named parents.
 std::map<std::string, state::Entity> NamePaths(const state::Registry &r) {
     std::map<std::string, std::vector<state::Entity>> paths;
     for (const auto e : r.view<const Name>()) {
@@ -914,7 +910,8 @@ std::map<std::string, state::Entity> NamePaths(const state::Registry &r) {
     return unique;
 }
 
-// The content of a mesh record: each vertex's position, each face's vertex ordinals, flat flag and material record, each corner's edge sharpness and custom normal offset, each named attribute's values at each corner's element, each edge that bounds no face with its edge attributes' values, each vertex's joints and weights, and each vertex's morph target deltas with the targets' default weights.
+// Compare mesh contents by vertex ordinal including topology, materials, shading, corner attributes, loose edges and edge attributes.
+// Include joint weights, morph deltas and default target weights.
 struct MeshContent {
     std::vector<vec3> Positions;
     std::vector<std::vector<uint32_t>> Faces;
@@ -1000,9 +997,8 @@ MeshContent ContentOf(const state::Registry &r, uint32_t store_id) {
     return m;
 }
 
-// An armature's bones and skins, with each skin's joints as the bones they identify.
-// A bone's joint index and a skin's own indices and name are a glTF document's, which the comparison leaves out as import provenance.
-// A skin without inverse bind matrices holds the identity for each joint, as glTF defines.
+// Compare skin joints by bone, ignoring glTF indices and skin names as import provenance.
+// Default missing inverse bind matrices to identity.
 using ArmatureValue = std::tuple<uint32_t, BoneId, std::vector<std::tuple<BoneId, BoneId, std::string, Transform>>, std::vector<std::pair<std::vector<BoneId>, std::vector<mat4>>>>;
 ArmatureValue ArmatureValues(const Armature &armature) {
     ArmatureValue value{armature.Version, armature.NextBoneId, {}, {}};
@@ -1017,7 +1013,6 @@ ArmatureValue ArmatureValues(const Armature &armature) {
     return value;
 }
 
-// Persistent components a document comparison leaves out, each with its reason.
 const std::map<std::string_view, std::string_view> NotCompared{
     {"GltfNode", "import provenance: a glTF document's node"},
     {"MeshSourceLayout", "import provenance: a glTF mesh's primitive layout"},
@@ -1030,11 +1025,9 @@ const std::map<std::string_view, std::string_view> NotCompared{
     {"usd::PrimPath", "import provenance: a stage's prim path"},
 };
 
-// The differences of each Persistent component between documents `a` and `b`, by component name.
-// Entities match from the document, their name paths and the materials' order, then through the references the matched entities' values hold, and then by equal values.
-// An image matches through the texture reads of the matched materials, or by its bytes, wherever it holds them, and compares with its slot as the slot of its match.
-// Vertex sounds compare by their files' decoded frames.
-// A Source node's state and an evaluated mesh compare as the content of the mesh record they hold, and a material's record as its values with each texture read through the image correspondence, each with the floats of a component comparison.
+// Report persistent component differences by name.
+// Match entities by document, unique name paths and material order, then references and finally unique values.
+// Compare source and evaluated mesh contents, decoded sound frames and material values with remapped image slots under component float tolerances.
 std::map<std::string, std::vector<std::string>> DocumentDifferences(const state::Registry &a, const state::Registry &b) {
     Correspondence c;
     c.Match(state::Document, state::Document);
@@ -1061,12 +1054,12 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(const state:
         }
     };
     propagate();
-    // Each image matches the image of the slot its match reads where a matched material reads it.
+    // Match images by corresponding texture reads on paired materials.
     const auto records_a = a.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>(), records_b = b.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
     std::map<uint32_t, state::Entity> image_a, image_b;
     for (const auto [e, image] : a.view<const Image>().each()) image_a.emplace(image.Slot, e);
     for (const auto [e, image] : b.view<const Image>().each()) image_b.emplace(image.Slot, e);
-    std::map<uint32_t, uint32_t> slot_of; // Of each slot of `a` a matched material reads, the slot its match reads in its place
+    std::map<uint32_t, uint32_t> slot_of; // Slot mapping from a to b for matched materials
     for (const auto &[ea, eb] : std::views::zip(materials_a, materials_b)) {
         if (ea == state::Null || eb == state::Null) continue;
         std::vector<uint32_t> slots_b;
@@ -1080,7 +1073,7 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(const state:
         });
     }
     propagate();
-    // Images are equal where their bytes, wherever they hold them, and their type are, and their names where both hold their bytes, which a name identifies.
+    // Compare image type and bytes regardless of storage and compare names when both images embed their bytes.
     const auto equal_images = [&](state::Entity ea, state::Entity eb) {
         const auto bytes = [](const state::Registry &r, const Image &image) {
             if (const auto *held = std::get_if<std::vector<std::byte>>(&image.Source)) return *held;
@@ -1091,7 +1084,7 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(const state:
         const bool held = std::holds_alternative<std::vector<std::byte>>(ia.Source) && std::holds_alternative<std::vector<std::byte>>(ib.Source);
         return bytes(a, ia) == bytes(b, ib) && ia.MimeType == ib.MimeType && (!held || ia.Name == ib.Name);
     };
-    // An entity no match reaches matches the one entity of equal values, where exactly one has them.
+    // Require unique equal values for entities unreachable through matched references.
     const auto equal_values = [&](state::Entity ea, state::Entity eb) {
         return std::ranges::all_of(types, [&](state::TypeId id) {
             const auto &ta = a.Tables[id], &tb = b.Tables[id];
@@ -1116,7 +1109,6 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(const state:
             propagate();
         }
     }
-    // Whether the values are equal with the float rule of a component comparison.
     const auto near = [](auto ours, const auto &theirs) {
         snapshot::detail::SnapNear(ours, theirs);
         return ours == theirs;
@@ -1157,7 +1149,7 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(const state:
             }();
             if (!same) differ(name, std::format("{} differs", GetName(a, ea)));
             if (name == "Material") {
-                // The record's copy holds the slot of each read in `b`.
+                // Remap texture reads to slots in b before comparing.
                 auto record = records_a[a.get<const Material>(ea).Index];
                 ForEachTexture(record, [&](const TextureInfo &texture) {
                     if (const auto slot = slot_of.find(texture.Slot); slot != slot_of.end()) const_cast<TextureInfo &>(texture).Slot = slot->second;
@@ -1174,7 +1166,7 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(const state:
     return differences;
 }
 
-// Each element set's path, family, element type and sorted elements, an edge being its two ends in order.
+// Compare set path, family, element type and sorted elements with ordered endpoint pairs for edges.
 std::set<std::tuple<std::string, std::string, std::string, std::vector<int32_t>>> ElementSets(const usd::Stage &stage) {
     std::set<std::tuple<std::string, std::string, std::string, std::vector<int32_t>>> sets;
     for (const auto prim : usd::Descendants(usd::Root(stage))) {
@@ -1196,15 +1188,14 @@ std::set<std::tuple<std::string, std::string, std::string, std::vector<int32_t>>
     return sets;
 }
 
-// Expects the file's document, saved in the format into `dir` and loaded again, to be the same document.
-// A stage in other units or axes than meters, kilograms and Y up, or a document whose save reports what it holds only approximately, compares from its first save's load.
-// The documents load into `source` and `loaded`, which can trade places.
+// Compare reloaded documents using the first save as baseline for approximate exports or stages outside meters, kilograms and Y-up.
+// The source and loaded fixtures may exchange roles.
 void ExpectSameDocument(const fs::path &file, std::string_view format, const fs::path &dir, std::unique_ptr<SceneFixture> &source, std::unique_ptr<SceneFixture> &loaded) {
     using namespace boost::ut;
     fs::create_directories(dir);
-    // The save keeps the file's name, which names the animation a stage's load keys.
+    // Preserve the filename because it determines the animation name on stage import.
     const auto out = dir / fs::path{file.stem()}.replace_extension(format);
-    // Saves the document and returns whether the save reports what it holds only approximately.
+    // Return whether saving reported approximate content.
     const auto save = [&](SceneFixture &f) {
         auto &messages = f.R.Resources.get<action::Errors>().Messages;
         messages.clear();
@@ -1213,7 +1204,7 @@ void ExpectSameDocument(const fs::path &file, std::string_view format, const fs:
         expect(std::ranges::none_of(messages, [](const std::string &m) { return m.starts_with("Error"); })) << file.string() << format;
         return !messages.empty();
     };
-    // Each document's project directory holds the assets its load stores.
+    // Keep imported assets in the corresponding project directory.
     uint32_t projects = 0;
     const auto project = [&] { return dir / std::format("{}.{}.project", format.substr(1), projects++); };
     expect(fatal(LoadFile(*source, file, project()))) << file.string();
@@ -1253,7 +1244,6 @@ void ExpectSameDocument(const fs::path &file, std::string_view format, const fs:
         expect(shade_metadata(*exported) == original);
     }
     if (file.filename() == "ray_features.usda" && format == ".usdc") {
-        // The document comparison detects an edited link rule even when its target still resolves.
         const auto lights = loaded->R.view<const LightLinks>();
         const auto linked = std::ranges::find_if(lights, [&](state::Entity e) { return !loaded->R.get<const LightLinks>(e).Light.Rules.empty(); });
         expect(fatal(linked != lights.end()));
@@ -1270,13 +1260,12 @@ state::Entity FirstMeshNode(state::Registry &r) {
     return state::Null;
 }
 
-// Loads the sample, applies the edit, saves to the output path after a frame settles, and reloads the saved file.
 std::unique_ptr<SceneFixture> RoundtripEdited(const fs::path &sample, const fs::path &out_path, auto &&edit) {
     using namespace boost::ut;
     SceneFixture fx;
     if (!Load(sample, fx)) return nullptr;
     edit(fx);
-    ProcessComponentEvents(fx.R); // A frame settles world transforms before save, as in the app.
+    ProcessComponentEvents(fx.R); // Update world transforms before saving.
     const auto save = gltf::SaveGltf(out_path, fx.R);
     expect(save.has_value()) << "save failed: " << (save ? "" : save.error());
     if (!save) return nullptr;
@@ -1326,7 +1315,7 @@ void CheckCustomAttributes(state::Registry &r) {
     expect(seams == std::vector<std::pair<float, float>>{{0, 0}, {0, 1}, {1, 0}, {1, 1}, {5, 5}, {6, 6}});
 }
 
-// Every count a load changes, so a failed load can prove it changed none of them.
+// Snapshot affected counts to check that failed loads changed none.
 struct SceneCounts {
     size_t Entities, MeshHandles, Textures, Materials, MaterialNames, Images, Environments;
     uint64_t VertexBytes;
@@ -1348,23 +1337,22 @@ SceneCounts CountScene(SceneFixture &f) {
     };
 }
 
-// Each checks the fixture's import and the import of its export.
 struct FixtureCheck {
     std::string_view Name;
     void (*Check)(state::Registry &);
 };
 
 const FixtureCheck FixtureChecks[]{
-    // Custom attributes import per vertex where the weld agrees and per corner where it does not.
+    // Preserve custom attributes per corner when welded values disagree and per vertex otherwise.
     {"CustomAttributes", CheckCustomAttributes},
-    // The comparator ignores the default scene index, and the second scene is the default.
+    // Check the second scene explicitly because the comparator ignores the default scene index.
     {"MultiScene", [](state::Registry &r) {
          using namespace boost::ut;
          const auto scene = FrameScene(r);
          expect(fatal(scene != state::Null));
          expect(r.get<const Name>(scene).Value == "Night");
      }},
-    // Accessor contents are opaque to the comparator, so the hand-authored model's values check its decoding.
+    // Check decoded values against the authored fixture because the JSON comparison skips accessor contents.
     {"KHR_audio_rigid_bodies", [](state::Registry &r) {
          using namespace boost::ut;
          const auto bell = NodeWith<ModalModes>(r);
@@ -1376,7 +1364,7 @@ const FixtureCheck FixtureChecks[]{
          expect(m.Positions.size() == 1u && VecEq(m.Positions[0], vec3{1.5f, -0.5f, 0.25f}));
          expect(m.Shapes.size() == 1u && m.Shapes[0].size() == 1u && VecEq(m.Shapes[0][0], vec3{0.3f, 0.4f, -0.6f}));
      }},
-    // Shapes are mode-major on the wire, so a transposed layout swaps the two shapes checked here.
+    // File shapes use mode-major order and transposition swaps the two checked shapes.
     {"AudioModal", [](state::Registry &r) {
          using namespace boost::ut;
          const auto node = NodeWith<ModalModes>(r);
@@ -1412,7 +1400,7 @@ const FixtureCheck FixtureChecks[]{
 #endif
      }},
 #ifdef SURFACE_AUDIO
-    // A surface without its own normal map takes its relief from the material's, against a real tangent-space normal map.
+    // Use a real tangent-space normal map to check material relief on surfaces without their own map.
     {"AudioSurfaceInherited", [](state::Registry &r) {
          using namespace boost::ut;
          const auto node = NodeWith<ContactSurface>(r);
@@ -1463,7 +1451,6 @@ int main(int argc, const char **argv) {
             auto root = *source.R.view<const ArmatureObject>().begin();
             while (ParentOrNull(source.R, root) != state::Null) root = ParentOrNull(source.R, root);
             original_skins = source.R.view<const ArmatureModifier>().size();
-            // An instance of a scene subgraph that holds the rig.
             auto items = graph::GraphItems(source.R, FrameScene(source.R));
             std::erase_if(items, [&, closure = ObjectClosure(source.R, root)](state::Entity e) { return !std::ranges::binary_search(closure, e); });
             action::nodes::Apply(source.R, action::nodes::Action{action::nodes::Collapse{FrameScene(source.R), std::move(items)}});
@@ -1510,15 +1497,15 @@ int main(int argc, const char **argv) {
         }
     };
 
-    // Registries compare for derived components omitted from the persistent image.
+    // Compare registries for Derived components outside the persistent image.
     SceneFixture fx;
     SceneFixture restore_fx;
-    // Each document round trip loads into these two, as a render queue worker loads each job into one engine.
+    // Reuse two engines across documents as queue workers do.
     auto source = std::make_unique<SceneFixture>(), loaded = std::make_unique<SceneFixture>();
     size_t sample_index = 0;
     for (const auto &[src, formats] : samples) {
         const auto sample_name = src.stem().string();
-        // Variants of one model share a stem, so project and document directories are numbered.
+        // Number directories to distinguish variants with identical stems.
         const auto dir = tmp_root / std::format("{}_{}.project", sample_name, sample_index);
         const auto documents = tmp_root / std::format("{}_{}.documents", sample_name, sample_index++);
 
@@ -1527,13 +1514,13 @@ int main(int argc, const char **argv) {
             fx.P->ClearDocument();
 
             const auto load = gltf::LoadGltf(src, fx.R);
-            // A sample fails to load only for an extension the loader does not support, which skips both round trips.
+            // Skip both round trips only for unsupported extensions.
             if (!load) {
                 expect(load.error().UnsupportedExtensions) << load.error().Message;
                 return;
             }
-            ProcessComponentEvents(fx.R); // A frame poses skinned models before save, as in the app.
-            // Each image a material or an op reads has one texture, and no other image has one.
+            ProcessComponentEvents(fx.R); // Update skin poses before saving.
+            // Require one texture per image referenced by a material or op and none for unused images.
             std::set<state::Entity> read;
             const auto records = fx.R.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
             for (const auto [_, material] : fx.R.view<const Material>().each()) {
@@ -1577,7 +1564,7 @@ int main(int argc, const char **argv) {
     }
 
     for (const auto &stage : UsdDocumentStages(SamplePath(""))) {
-        // The test runner reads a dot in a name filter as a nesting.
+        // Dots indicate nested test names in filters.
         const auto relative = fs::relative(stage, SamplePath(""));
         auto name = std::format("usd {}", relative.string());
         std::ranges::replace(name, '.', '_');
@@ -1616,7 +1603,7 @@ int main(int argc, const char **argv) {
     const auto edit_root = tmp_root / "edits";
     fs::create_directories(edit_root);
 
-    // An area light's node exports without a light, and every other light stays on its node.
+    // Export area light nodes without a light and preserve all other node bindings.
     if (const fs::path lamp = SamplePath("external/glTF-Sample-Assets/Models/LightsPunctualLamp/glTF/LightsPunctualLamp.gltf"); fs::exists(lamp)) {
         boost::ut::test("area_light_exports_as_node") = [&] {
             const auto intensities = [](const state::Registry &r) {
@@ -1643,7 +1630,7 @@ int main(int argc, const char **argv) {
         };
     }
 
-    // An external image keeps its file reference and requires that file even after GPU upload.
+    // External images still require the referenced file after GPU upload.
     const fs::path box_external = SamplePath("external/glTF-Sample-Assets/Models/BoxTextured/glTF/BoxTextured.gltf");
     if (fs::exists(box_external)) {
         boost::ut::test("missing_external_source_errors") = [&] {
@@ -1653,7 +1640,6 @@ int main(int argc, const char **argv) {
             expect(fs::exists(staged_png)) << "fixture missing PNG";
             SceneFixture fx;
             if (!Load(staged_gltf, fx)) return;
-            // The image's source file, which an embedded image has none of.
             const auto source_file = [](const state::Registry &r) -> std::optional<fs::path> {
                 const auto images = r.view<const Image>();
                 if (images.size() != 1u) return {};
@@ -1661,7 +1647,7 @@ int main(int argc, const char **argv) {
                 return file ? std::optional{project::ResolveAsset(r, *file)} : std::nullopt;
             };
             expect(source_file(fx.R) == staged_png) << "external image lost its file";
-            ProcessComponentEvents(fx.R); // A frame settles world transforms before save, as in the app.
+            ProcessComponentEvents(fx.R); // Update world transforms before saving.
             const auto relocated_path = edit_root / "relocated" / "BoxTextured.gltf";
             fs::create_directories(relocated_path.parent_path());
             const auto relocated_save = gltf::SaveGltf(relocated_path, fx.R);

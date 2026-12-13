@@ -57,13 +57,13 @@ inline float3x3 GetNormalMapTBN(float3 t, float3 b, float3 n, float uv_rotation)
     return float3x3(c * t - s * b, s * t + c * b, n);
 }
 
-// The first word of the inputs a pixel's pattern computed, for a triangle surface's pixel in a view whose materials compute inputs, and else zero.
-// A material without a pattern has no computed input, so its pixels read none of the words.
+// Return the first pattern input word for a triangle pixel or zero for other surfaces.
+// Skip pattern word reads for materials without a pattern.
 inline uint PixelPatternWord(constant SceneViewUBO &view, uint topology, uint2 pixel) {
     return EnablePatterns && topology == uint(MeshPrimitiveTopology::Triangle) ? PatternPixelWord(view, pixel) : 0u;
 }
 
-// A surface point's occlusion, and the factor on the light beneath the coat, which a texture's strength scales.
+// Value is the raw occlusion and Scale includes texture strength for lighting beneath the coat.
 struct PbrOcclusion {
     float Value, Scale;
 };
@@ -71,8 +71,7 @@ struct PbrOcclusion {
 #ifdef FILTER_AREA_SHADOWS
 #include "RayShadowNeighborhood.h"
 #endif
-// The surface point a material is evaluated at.
-// Its copy of the scene serves its own lookups, and lighting code reads the caller's scene.
+// Use the local scene copy for material lookups and the caller's scene for lighting.
 struct PbrContext {
     Scene S;
     const thread MeshVaryings &In;
@@ -88,9 +87,8 @@ struct PbrContext {
     ShadowNeighborhood ShadowNeighbors;
 #endif
     texture2d_array<float> LightLut;
-    // The first word of the inputs the surface point's pattern computed in the pattern word buffer, or zero where none did.
     uint PatternWord;
-    uint InstanceSlot = InvalidOffset; // Of the surface's instance
+    uint InstanceSlot = InvalidOffset;
 
     void SetSurface(const thread DecodedSurface &decoded, uint pattern_word) {
         ExplicitGradients = true;
@@ -113,7 +111,6 @@ struct PbrContext {
     float2 GetUv(TextureInfo tex) const {
         return ApplyUvTransform(RayUv(In, tex.TexCoord), float2(tex.UvOffset), float2(tex.UvScale), tex.UvRotation);
     }
-    // The index of the texture's coordinate set among the sets the surface point holds.
     uint UvSet(TextureInfo tex) const { return ShadedUvSets > 1u ? min(uint(tex.TexCoord), 3u) : 0u; }
     float4 SampleTexture(TextureInfo tex) const {
         // A variant without the Textures feature compiles no texture sampling.
@@ -126,7 +123,6 @@ struct PbrContext {
         return S.SampleImageGrad(tex, uv, TransformUvGradient(UvDx[set] * footprint, scale, tex.UvRotation), TransformUvGradient(UvDy[set] * footprint, scale, tex.UvRotation));
     }
 
-    // Whether the surface point's pattern computes the input, and its computed value.
     uint MaterialPatternInputs() const { return BindlessBuffer(MaterialPattern, S.B, S.View.PatternSlot)[In.MaterialIndex].Inputs; }
     bool Computes(PbrInput input) const { return EnablePatterns && PatternWord != 0u && ((MaterialPatternInputs() >> uint(input)) & 1u) != 0u; }
     device const float *PatternValue(PbrInput input) const { return BindlessBuffer(float, S.B, S.View.PatternWordSlot) + PatternWord + PbrInputWord(MaterialPatternInputs(), input); }
@@ -138,14 +134,14 @@ struct PbrContext {
 
     // The value in the texture's channel, or in glTF's channel `packed` without the TextureChannels feature.
     float SampleChannel(TextureChannel tex, ColorChannel packed) const { return SampleTexture(tex.Texture)[uint(ReadsChannels ? tex.Channel : packed)]; }
-    // The value in the texture's channel, read from `texel` when the texture takes the sample of `sampled` that `texel` holds.
+    // Reuse texel when the texture matches sampled.
     float ChannelBeside(TextureChannel tex, TextureInfo sampled, bool holds, float4 texel) const {
         const TextureInfo t = tex.Texture;
         const bool same = holds && t.Slot == sampled.Slot && t.TexCoord == sampled.TexCoord && t.Sampling == sampled.Sampling && all(float2(t.UvOffset) == float2(sampled.UvOffset)) && all(float2(t.UvScale) == float2(sampled.UvScale)) && t.UvRotation == sampled.UvRotation;
         return (same ? texel : SampleTexture(t))[uint(tex.Channel)];
     }
 
-    // Whether the surface point samples a texture that scales the input: the material holds one, and no pattern computes the input.
+    // Sample the texture only for inputs without computed values.
     bool Samples(TextureInfo tex, PbrInput input) const { return tex.Slot != InvalidSlot && !Computes(input); }
     bool Samples(TextureChannel tex, PbrInput input) const { return Samples(tex.Texture, input); }
 
@@ -172,7 +168,7 @@ struct PbrContext {
         return specular;
     }
 
-    // The thin film's weight and its thickness in nanometers, with no weight where the film has no thickness.
+    // Use nanometers for film thickness and zero weight for films of zero thickness.
     float2 ThinFilm(device const PBRMaterial &m) const {
         float weight = m.Iridescence.Factor;
         if (Samples(m.Iridescence.Texture, PbrInput::Iridescence)) weight *= SampleChannel(m.Iridescence.Texture, ColorChannel::Red);
@@ -238,11 +234,11 @@ struct PbrContext {
             const float3 projected_t = derivative_t - ng * dot(ng, derivative_t);
             if (det != 0.0f && dot(projected_t, projected_t) > 0.0f) {
                 t = normalize(projected_t);
-                // The bitangent runs toward decreasing V, which is up in the image, as a normal map's green channel does.
+                // Orient the bitangent toward decreasing V to match the normal map green channel.
                 const float handedness = dot(cross(ng, t), derivative_b) < 0.0f ? 1.0f : -1.0f;
                 b = cross(ng, t) * handedness;
             } else {
-                // A surface without a tangent or texture coordinates takes the direction around the world's up axis, which is continuous away from the poles.
+                // Without tangents or UVs, use a direction around world up that remains continuous away from the poles.
                 const float3 axis = abs(ng.y) < 0.999f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
                 t = normalize(cross(axis, ng));
                 b = cross(ng, t);
@@ -269,8 +265,7 @@ struct PbrContext {
     }
 };
 
-// What the lighting reads from a material at a surface point: the material's parameters and the weight of each lobe.
-// A lobe outside the feature mask keeps its zero weight.
+// Assign zero weight to disabled lobes.
 struct PbrClosure {
     device const PBRMaterial *Material;
     float4 BaseColor;
@@ -306,9 +301,8 @@ struct PbrClosure {
     float CoatF0, CoatF90, CoatAlbedo; // The coat GGX lobe, with its weight and multiple scattering
     float CoatThroughput; // The part of the light the coat passes to the layers beneath, including emission
 
-    // The lobes and terms an OpenPbr material adds, which its features make live.
     bool OpenPbr;
-    float DiffuseRoughness; // The roughness of the EON diffuse lobe, whose color is `DiffuseAlbedo` and whose weight at the view direction is its directional albedo
+    float DiffuseRoughness; // Use DiffuseAlbedo for EON color and directional albedo for view-dependent weight.
     float3 DiffuseAlbedo;
     float3 SpecularF82; // The F82-tint coefficient of the base GGX lobe, with its weight and multiple scattering
     float2 AnisotropicAlpha; // The GGX alphas along the anisotropy direction and across it
@@ -318,10 +312,9 @@ struct PbrClosure {
     float3 EmissionTint; // The part of the emission the coat passes
 };
 
-// Weights every lobe by layering at the view direction, with the coat over the sheen over the metal and dielectric mix.
-// `terms` and `coat_terms` are the GGX albedo terms of the base and the coat, and `attenuation` is the transmittance of the volume through its thickness.
+// Use base and coat GGX albedo terms and volume transmittance through the full thickness.
 inline void LayerLobes(thread PbrClosure &cl, float2 terms, float2 coat_terms, float3 dielectric_f0, float3 iridescent_dielectric, float3 iridescent_metal, float3 attenuation) {
-    constexpr float CoatF0 = 0.04f; // An ior 1.5 dielectric
+    constexpr float CoatF0 = 0.04f; // Dielectric with IOR 1.5
     float base_weight = 1.0f;
     cl.CoatF0 = cl.CoatF90 = cl.CoatAlbedo = 0.0f;
     if (cl.HasClearcoat) {
@@ -333,7 +326,7 @@ inline void LayerLobes(thread PbrClosure &cl, float2 terms, float2 coat_terms, f
     }
     cl.CoatThroughput = base_weight;
     cl.SheenAlpha = SheenAlpha(cl.SheenRoughness);
-    // A smooth sheen seen at grazing angles reflects more light than it receives, so its weight scales its albedo down to one.
+    // Limit sheen albedo to one at grazing angles to conserve energy.
     cl.SheenAlbedo = cl.HasSheen ? SheenAlbedo(cl.SheenRoughness, cl.NdotV) : 0.0f;
     cl.SheenWeight = cl.HasSheen ? base_weight * cl.SheenColor / max(cl.SheenAlbedo, 1.0f) : float3(0);
     if (cl.HasSheen) base_weight *= 1.0f - max3(cl.SheenColor.r, cl.SheenColor.g, cl.SheenColor.b) * min(cl.SheenAlbedo, 1.0f);
@@ -353,9 +346,8 @@ inline void LayerLobes(thread PbrClosure &cl, float2 terms, float2 coat_terms, f
     cl.DiffuseWeight = diffuse * (1.0f - cl.DiffuseTransmission) * cl.BaseColor.rgb;
 }
 
-// Weights every lobe of an OpenPbr material by layering at the view direction, with the fuzz over the coat over the metal and dielectric mix.
-// `color` is the base color before the base weight, `terms` holds the base's GGX albedo terms with the F82-tint term, and `dielectric_f0` and `dielectric_f90` are the untinted Fresnel of the IOR the specular weight scales.
-// The subsurface weight and color and the coat color are the pattern's where it computes them.
+// Layer OpenPbr fuzz over coat and then the metal and dielectric mixture at the view direction.
+// Use color before base weighting, GGX terms including F82 tint and untinted dielectric Fresnel before specular weighting.
 inline void LayerOpenPbr(thread PbrClosure &cl, const thread PbrContext &ctx, device const PBRMaterial &m, float3 color, float3 terms, float2 coat_terms, float dielectric_f0, float dielectric_f90, float3 iridescent_dielectric, float3 iridescent_metal, float3 attenuation) {
     device const OpenPbr &o = m.OpenPbr;
     const float subsurface = ctx.Computes(PbrInput::SubsurfaceWeight) ? saturate(ctx.Computed(PbrInput::SubsurfaceWeight)) : o.SubsurfaceWeight;
@@ -401,9 +393,9 @@ inline void LayerOpenPbr(thread PbrClosure &cl, const thread PbrContext &ctx, de
     // Specular transmission and the opaque base of diffuse and subsurface light share the layer beneath the dielectric reflection.
     const float3 beneath = substrate * layer.Beneath;
     const float3 transmitted = beneath * cl.Transmission, opaque = beneath - transmitted;
-    // A transmission color without a depth tints the surface, and with one it is the color the volume absorbs to at that depth.
+    // Use transmission color as a surface tint without depth or as the volume attenuation color at the given depth.
     cl.TransmissionWeight = transmitted * (m.Volume.AttenuationDistance > 0.0f ? float3(1) : float3(m.Volume.AttenuationColor)) * attenuation;
-    // Subsurface light is diffuse light of the subsurface color, which a thin wall splits by its anisotropy between reflection and transmission.
+    // Split thin-wall subsurface diffuse light between reflection and transmission by anisotropy.
     const float g = o.SubsurfaceAnisotropy;
     const bool split = EnableDiffuseTrans && subsurface > 0.0f && m.Volume.ThicknessFactor == 0.0f;
     cl.DiffuseAlbedo = split ? (1.0f - subsurface) * base_color + subsurface * subsurface_color * (0.5f - 0.5f * g) : mix(base_color, subsurface_color, subsurface);
@@ -414,12 +406,12 @@ inline void LayerOpenPbr(thread PbrClosure &cl, const thread PbrContext &ctx, de
     cl.DiffuseTransmissionWeight = split ? opaque * subsurface * subsurface_color * (0.5f + 0.5f * g) : float3(0);
 }
 
-// The parts of an integrator are always inlined, so each integrator compiles as one function.
-// Each part takes the bound view as its own argument, which shades faster than reading it through the scene.
+// Inline each integrator's parts to compile as one function.
+// Pass the bound view directly for faster access than through the scene.
 
 // Shades a surface that takes no lighting: a colored point or line, a point or line without a normal, or an unlit material.
 // Returns false for a lit surface, with its base color in `base_color`.
-// It writes both outputs on every path, since a ray kernel's results differ between runs when a stack value holds bytes nothing wrote.
+// Initialize both outputs on every path to prevent run-to-run variation from uninitialized stack bytes.
 // Raster shading culls back faces, points outside their disk and alpha-masked surface points.
 // A fragment discards them and continues so neighboring texture-gradient calculations remain valid at masked edges.
 // A listed fragment returns them unlit without coverage.
@@ -482,8 +474,7 @@ __attribute__((always_inline)) inline bool ShadeUnlit(const thread Scene &scene,
     return false;
 }
 
-// Evaluates a lit surface's material at the surface point.
-// Fragment evaluation discards the transmissive fragments of the transmission prepass and takes gradients from the raster.
+// Use raster gradients for fragment evaluation.
 template<bool Fragment>
 __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, float4 base_color, texture2d_array<float> lut) {
     const thread MeshVaryings &in = ctx.In;
@@ -601,7 +592,7 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
     cl.HasAnisotropy = EnableAnisotropy && cl.AnisotropyStrength > 0.0f;
     cl.AnisotropicAlpha = open_pbr ? OpenPbrAnisotropicAlpha(GgxAlpha(cl.Roughness), cl.AnisotropyStrength) : float2(0);
 
-    // OpenPBR's specular weight scales the reflectance of the specular IOR, which is relative to the coat it mixes beneath.
+    // Scale reflectance by OpenPBR specular weight using the specular IOR relative to the coat.
     float open_f0 = 0.0f, open_f90 = 0.0f;
     if (open_pbr) {
         const float ratio = cl.Ior / max(material.OpenPbr.CoatIor, 1e-4f);

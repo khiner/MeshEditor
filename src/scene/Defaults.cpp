@@ -12,7 +12,7 @@ DerivedThemeColors DeriveThemeColors(const ViewportTheme &theme) {
     const auto &c = theme.Colors;
     const auto &axis = theme.AxisColors;
     return {
-        // Grid-derived colors, matching Blender's overlay_instance.cc
+        // Match grid colors in Blender's overlay_instance.cc.
         .GridLine = {Shade(vec3(c.Grid), 10), c.Grid.w},
         .GridEmphasis = {Shade(vec3(c.Grid), 20), 1.f},
         .GridAxisX = BlendShade(vec3(c.Grid), axis.X, 0.85f, -20),
@@ -33,7 +33,7 @@ ViewCamera Defaults::ViewCamera{
 constexpr float DefaultPerspectiveFieldOfViewRad{Radians(60.f)};
 Perspective Defaults::PerspectiveCamera = {.FieldOfViewRad = DefaultPerspectiveFieldOfViewRad, .FarClip = DefaultPerspectiveFarClip, .NearClip = DefaultPerspectiveNearClip};
 
-// Blender's default BKE_studiolight_default values (studiolight.cc)
+// Match Blender's BKE_studiolight_default values in studiolight.cc.
 WorkspaceLights Defaults::WorkspaceLights{
     .Lights = {{
         {.Direction = {-0.352546f, 0.170931f, -0.920051f}, .SpecularColor = {0.266761f, 0.266761f, 0.266761f}, .DiffuseColor = {0.033103f, 0.033103f, 0.033103f}, .Wrap = 0.526620f},

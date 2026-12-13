@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory(
     assert run("pipelines", "read") == written
     assert run("pipelines", "write") == written
     assert run("pipelines", "read") == served
-    # A rewrite takes its binaries from the archive it replaces and holds every pipeline again.
+    # Reuse binaries from the old archive and include every pipeline in the replacement.
     assert run("pipelines", "write") == written
     assert run("pipelines", "read") == served
     run("unwind", "unwind")
@@ -47,11 +47,11 @@ with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory(
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert all(result == written for result in pool.map(run, parallel, ["write"] * 4))
         assert all(result == served for result in pool.map(run, parallel, ["read"] * 4))
-    # Each archive is one file, and reading or unwinding writes nothing.
+    # Expect one file per archive and no writes during reads or stack unwinding.
     files = sorted(path.name for path in work.iterdir() if path.suffix != ".metal")
     assert files == sorted(name + ".mtl4a" for name in ["pipelines", *parallel]), files
     assert sentinel.read_text() == "foreign data"
-    # Other applications can create directories concurrently. Only flag this fixture's pipelines.
+    # Check only fixture pipelines because other applications can create directories concurrently.
     for directory in set(cache.iterdir()) - before:
         for descriptor in directory.glob("descriptor/*.airp"):
             try:

@@ -1,8 +1,7 @@
-// Fast math that keeps Inf and NaN semantics.
 #pragma METAL fp math_mode(relaxed)
 #include "RayTracing.h"
 
-// A boundary's first hit from an interior point is an exit. Only volume instances use mask bit 2.
+// The first boundary from inside is an exit and mask bit 2 selects only volumes.
 kernel void RayCameraMedia(
     device const BindlessSet &bindless [[buffer(0)]], constant SceneViewUBO &view [[buffer(2)]],
     constant ViewportThemeUbo &theme [[buffer(3)]], constant WorkspaceLights &workspace [[buffer(4)]],

@@ -73,7 +73,7 @@ for name in functions:
         depth += (upstream[end] == '{') - (upstream[end] == '}')
         end += 1
     body = upstream[match.start():end].replace('float &G_V', 'thread float &G_V').replace('M_PI ', 'M_PI_F ')
-    # Blender carries one disabled early return in the reflection evaluator.
+    # The Blender reflection evaluator includes a disabled early return.
     active = re.sub(r'  if \(NV <= 0\.0f\) \{\n#if 0[^\n]*\n.*?^#endif\n  \}\n', '', body, flags=re.M | re.S)
     assert active in production, 'Production equation changed: ' + name
 print('Verified packed tables and nine copied microfacet functions at ' + revision)

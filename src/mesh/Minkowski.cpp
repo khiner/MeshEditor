@@ -56,7 +56,6 @@ struct Geometry : FaceLoops {
         return mesh.VertexCount() ? sum / float(mesh.VertexCount()) : sum;
     }
 };
-// The connected components of the face loops, each with one of its vertices and its bounds, and each face's component.
 struct Components {
     struct Component {
         uint32_t Vertex;
@@ -94,7 +93,7 @@ Components ConnectedComponents(const Geometry &geometry) {
     }
     return components;
 }
-// Whether each component's face loops wind around the point, by the solid angles of a solid's fan triangles or the angles of a region's edges about the plane normal, summed in double.
+// Sum solid angles of fan triangles or planar edge angles about the plane normal in double precision to test winding.
 std::vector<bool> Winds(const Geometry &geometry, const Components &components, vec3 point, const std::optional<RegionPlane> &plane) {
     using numeric::dvec3;
     const auto at = [&](uint32_t v) { return dvec3{geometry.Positions[v]} - dvec3{point}; };
@@ -115,8 +114,8 @@ std::vector<bool> Winds(const Geometry &geometry, const Components &components, 
     }
     return turns | std::views::transform([](double t) { return std::abs(t) >= .5; }) | std::ranges::to<std::vector>();
 }
-// The brush reflected through the origin, with a solid's loops reversed so its faces still face out.
-// The reflection of a region turns it within its plane, which keeps its loops' direction.
+// Reverse solid loops after reflection through the origin to preserve outward normals.
+// Planar reflection through the origin preserves winding.
 MeshSource Reflection(const Geometry &brush, bool solid) {
     MeshData data;
     std::vector<uint32_t> index(brush.Positions.size(), InvalidOffset), loop;
@@ -134,7 +133,6 @@ MeshSource Reflection(const Geometry &brush, bool solid) {
     }
     return {.Data = std::move(data)};
 }
-// Each record's face loops, positions and face normals, in one gather of each.
 std::vector<Geometry> ReadGeometry(state::Registry &r, std::span<const uint32_t> ids) {
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto &pipelines = GetMeshPipelines(r);
@@ -145,8 +143,7 @@ std::vector<Geometry> ReadGeometry(state::Registry &r, std::span<const uint32_t>
     for (uint32_t i = 0u; auto &normals : FaceNormals(meshes, pipelines, faces)) geometry[i++].Normals = std::move(normals);
     return geometry;
 }
-// The sums `a + Sign * b + Offset` of one task's point sets, set s holding points first_point[s] to first_point[s + 1].
-// A negative sign reflects the second mesh, which is the brush an erosion subtracts.
+// Evaluate a + Sign * b + Offset on each first_point range with negative Sign for erosion.
 struct HullSums {
     uint32_t First, Second;
     std::vector<uint32_t> FirstHandles, SecondHandles;
@@ -156,7 +153,6 @@ struct HullSums {
     vec3 Offset;
     vec3 Facing;
 };
-// Each task's records of the convex hulls of its point sets, with every task's hulls in one quickhull.
 std::vector<std::vector<uint32_t>> HullRecords(state::Registry &r, std::span<const HullSums> tasks) {
     const auto &meshes = r.Resources.get<const MeshStore>();
     mtl::ComputeChain chain{meshes.BufferContext()};
@@ -221,14 +217,12 @@ std::vector<std::vector<uint32_t>> HullRecords(state::Registry &r, std::span<con
     ShadeNewMeshes(r);
     return records;
 }
-// Two records to combine, the second moved by Offset, as solids or as regions in a plane.
 struct Combination {
     const std::optional<RegionPlane> &Plane;
     uint32_t First, Second;
     BooleanOperation Operation;
     vec3 Offset{};
 };
-// Each combination's new record, with every solid combination in one batch.
 std::vector<std::optional<uint32_t>> Combine(state::Registry &r, std::span<const Combination> combinations) {
     const auto &meshes = r.Resources.get<const MeshStore>();
     std::vector<std::optional<uint32_t>> combined(combinations.size());
@@ -249,7 +243,6 @@ std::vector<std::optional<uint32_t>> Combine(state::Registry &r, std::span<const
         regions.push_back({*plane, {RegionOperand{.Record = first}, RegionOperand{.Record = second, .Translation = offset}}, fill});
         regioned.push_back(i);
     }
-    // The region combinations fill together and their records create in one batch.
     std::vector<MeshSource> sources;
     std::vector<uint32_t> filled;
     for (uint32_t k = 0u; const auto &loops : RegionLoops(r, regions)) {
@@ -267,14 +260,13 @@ std::vector<std::optional<uint32_t>> Combine(state::Registry &r, std::span<const
     for (uint32_t k = 0u; const auto record : ExecuteGeometryBooleans(r, tasks)) combined[tasked[k++]] = record;
     return combined;
 }
-// A record moved by Offset that combines with a fold's result.
 struct Term {
     uint32_t Record;
     BooleanOperation Operation;
     vec3 Offset;
 };
-// A task's hulls, united in order and then united with or subtracted from its first record.
-// The result then combines with each term in order and moves by Move.
+// Unite hulls in order before adding or subtracting them from the first operand.
+// Apply remaining terms in order before Move.
 struct Fold {
     uint32_t Task, First;
     std::vector<uint32_t> Hulls;
@@ -284,7 +276,7 @@ struct Fold {
     std::vector<Term> Terms{};
     std::optional<uint32_t> Swept{};
 };
-// Folds every task's hulls, the k-th hull of every task in one batch, and returns each task's result.
+// Batch equal hull indices across tasks.
 std::vector<std::optional<uint32_t>> FoldHulls(state::Registry &r, std::vector<Fold> &folds) {
     auto &meshes = r.Resources.get<MeshStore>();
     for (size_t k = 0u; std::ranges::any_of(folds, [k](const Fold &fold) { return k < fold.Hulls.size(); }); ++k) {
@@ -304,7 +296,8 @@ std::vector<std::optional<uint32_t>> FoldHulls(state::Registry &r, std::vector<F
             meshes.Release(fold.Hulls[k]);
             meshes.Release(*fold.Swept);
             fold.Swept = joined;
-            // A union of non-empty operands is never empty, so a union without a result ends its fold without one.
+            // A union of nonempty operands must be nonempty.
+            // Abort on an absent result.
             if (!joined) {
                 for (size_t rest = k + 1u; rest < fold.Hulls.size(); ++rest) meshes.Release(fold.Hulls[rest]);
                 fold.Hulls.resize(k + 1u);
@@ -324,7 +317,6 @@ std::vector<std::optional<uint32_t>> FoldHulls(state::Registry &r, std::vector<F
         meshes.Release(*folds[finished[i]].Swept);
         results[finished[i++]] = result;
     }
-    // The k-th term of every fold combines in one batch.
     for (size_t k = 0u;; ++k) {
         std::vector<Combination> combinations;
         std::vector<uint32_t> combined;
@@ -367,7 +359,6 @@ std::vector<std::optional<uint32_t>> MinkowskiRecords(state::Registry &r, std::s
         ids.insert(ids.end(), {tasks[t].First, tasks[t].Second});
     }
     const auto geometry = ReadGeometry(r, ids);
-    // Each active task's operands after the swap, its plane, whether each is convex, and whether it is a sum of convex operands.
     struct Operands {
         uint32_t Task, A, B;
         const Geometry *AGeometry, *BGeometry;
@@ -382,7 +373,7 @@ std::vector<std::optional<uint32_t>> MinkowskiRecords(state::Registry &r, std::s
         Operands o{active[i], first, second, &geometry[2u * i], &geometry[2u * i + 1u], plane};
         bool a_convex = plane ? o.AGeometry->ConvexRegion(*plane) : o.AGeometry->Convex(first_mesh);
         o.BConvex = plane ? o.BGeometry->ConvexRegion(*plane) : o.BGeometry->Convex(second_mesh);
-        // A sum commutes, so the convex operand is the one swept along the other's faces.
+        // Use commutativity to sweep the convex operand along the other surface.
         if (operation == MinkowskiOperation::Sum && a_convex && !o.BConvex) {
             std::swap(o.A, o.B);
             std::swap(o.AGeometry, o.BGeometry);
@@ -391,7 +382,6 @@ std::vector<std::optional<uint32_t>> MinkowskiRecords(state::Registry &r, std::s
         o.ConvexSum = operation == MinkowskiOperation::Sum && a_convex && o.BConvex;
         operands.push_back(std::move(o));
     }
-    // The triangles of the solid operands that sweep by their triangles.
     std::vector<uint32_t> triangulated;
     for (const auto &o : operands) {
         if (o.ConvexSum || o.Plane) continue;
@@ -429,24 +419,24 @@ std::vector<std::optional<uint32_t>> MinkowskiRecords(state::Registry &r, std::s
             for (uint32_t sa = 0u; sa < a_simplices.size(); sa += k) {
                 const auto na = o.Plane ? vec3{} : o.AGeometry->TriangleNormal(std::span{a_simplices}.subspan(sa, 3u));
                 for (uint32_t sb = 0u; sb < b_handles.size(); sb += k) {
-                    // Parallel faces sweep a flat hull, which adds nothing.
+                    // Parallel faces contribute zero volume.
                     if (!o.Plane && std::abs(std::abs(Dot(na, o.BGeometry->TriangleNormal(std::span{b_handles}.subspan(sb, 3u)))) - 1.f) < 1e-6f) continue;
                     sets.push_back({.First = first_point.back(), .FirstA = sa, .FirstB = sb, .CountB = k});
                     first_point.push_back(first_point.back() + k * k);
                 }
             }
         }
-        // For closed A and B, the sum A + B is the sweep of A's surface by B's surface, united with A moved by one point of each component of B's surface and with B moved by one point of each component of A's surface.
-        // The erosion of A by B is the intersection of A moved by minus one point of each component of B's surface, less the sweep of A's surface by the reflected surface of B, less the reflected B moved to one point of each component of A's surface.
-        // Any point of B's solid joined to a component of B's surface serves as that component's point.
-        // The hulls sweep relative to a point p of B, so the first record in place stands for the term of p's component, and the result moves by p, negated for an erosion.
-        // p is the point the construction holds already, the origin for a sum and the vertex average for an erosion, when exactly one component winds around it, and otherwise the vertex of B's first component.
-        // Each other component of B's surface adds its translate of A.
-        // A convex B sweeps as a solid, which holds B moved to every point of A's surface, so it adds no translate of B.
-        // A component of A's surface adds its translate of B only when B's bounds cover the component's extent, which every translate of B holding the component requires.
+        // For closed A and B, unite the surface sweep with A translated by a point from each component of B and vice versa.
+        // For erosion, intersect copies of A translated by negated B points and subtract the reflected sweep and translated reflected copies of B.
+        // Any point in B connected to a surface component can represent it.
+        // Sweep relative to point p in B to reuse A for that component, then translate by p for sums or −p for erosion.
+        // Use the origin for sums or the vertex average for erosion when exactly one component encloses that point.
+        // Otherwise use a vertex of the first component of B.
+        // A convex solid sweep already includes every required translate of B.
+        // Skip translations of B when its bounds cannot contain the component of A.
         const auto erosion = tasks[o.Task].Operation == MinkowskiOperation::Difference;
         const float sign = erosion ? -1.f : 1.f;
-        // A convex B holds its vertex average, so an erosion by it reads no components.
+        // The vertex average lies inside convex B, avoiding component analysis for erosion.
         const auto brush = erosion && o.BConvex ? Components{} : ConnectedComponents(*o.BGeometry);
         const auto held = erosion ? o.BGeometry->Centroid(b) : vec3{};
         const auto winds = Winds(*o.BGeometry, brush, held, o.Plane);
@@ -476,7 +466,6 @@ std::vector<std::optional<uint32_t>> MinkowskiRecords(state::Registry &r, std::s
             reflected.push_back(uint32_t(folds.size() - 1u));
         }
     }
-    // An erosion's terms of B take the reflected brush.
     std::vector<uint32_t> brushes;
     if (!reflections.empty()) {
         for (uint32_t i = 0u; const auto &created : CreateMeshes(r, reflections)) {
@@ -487,7 +476,7 @@ std::vector<std::optional<uint32_t>> MinkowskiRecords(state::Registry &r, std::s
         }
         ShadeNewMeshes(r);
     }
-    // An operand's words are those of its hull records, each at most a record of its set's points triangulated.
+    // Bound each hull by a triangulated record of its point set.
     const auto words = sums | std::views::transform([&](const HullSums &sum) {
                            uint64_t total = 0u;
                            for (size_t s = 1u; s < sum.FirstPoint.size(); ++s) {
@@ -497,7 +486,6 @@ std::vector<std::optional<uint32_t>> MinkowskiRecords(state::Registry &r, std::s
                            return uint32_t(std::min<uint64_t>(total, UINT32_MAX));
                        }) |
         std::ranges::to<std::vector>();
-    // The operands sweep and fold in chunks whose hull records stay within the budget, in order.
     for (uint32_t f = 0u; const auto chunk : ChunkByScratch(uint32_t(sums.size()), ScratchWordBudget, [&](uint32_t i) { return words[i]; }).Chunks) {
         const auto hulls = HullRecords(r, std::span{sums}.subspan(chunk.Offset, chunk.Count));
         std::vector<Fold> folding;

@@ -25,7 +25,6 @@ std::vector<uint32_t> ChangedClusters(state::Registry &r, const MeshStore::Recor
     const auto vertex_corners = render.MeshletVertexCorners.Get(owner.MeshletVertices.Values);
     ForEachWorkElement(storage, changed, [&](uint32_t triangle) {
         const auto cluster = owners[triangle];
-        // A triangle no cluster draws changes no cluster.
         if (cluster == InvalidOffset) return;
         const auto &record = records[Resolve<RenderBlockSize>(meshlet_entries, ElementHandle{cluster}).Value()];
         const auto corners = vertex_corners.subspan(record.VertexOffset, record.VertexCount);
@@ -124,7 +123,7 @@ std::vector<uint32_t> AdoptMeshletFragments(state::Registry &r, MeshStore::Recor
         for (uint32_t i = 0u; i < job.Count; ++i) addresses.push_back(first + i);
     }
     std::ranges::sort(addresses);
-    // The owner now owns every new payload, so exception cleanup finds no provisional range to release.
+    // Transfer all payloads to the owner before exception cleanup.
     for (auto &fragment : fragments) fragment = {};
     PrepareMeshletOwners(r, owner, topology, ranges, blocks, owner_jobs);
     UpdatePosedMeshletBlocks(r, owner, addresses);

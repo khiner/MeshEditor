@@ -9,9 +9,8 @@ namespace state {
 struct Registry;
 } // namespace state
 
-// Prepares publishing the finest cluster of every element the clusters' payloads name in the given topology, as runs of the owner's meshlet handles.
-// Blocks names the record's local element blocks those elements occupy, which the owner range covers.
-// Appends one job per cluster run, whose owner values RecordMeshletOwners writes.
+// Publish finest clusters by topology as ranges of owner meshlet handles.
+// Supply local element blocks within the owner range.
 void PrepareMeshletOwners(state::Registry &, MeshStore::Record &owner, uint32_t topology, std::span<const Range> clusters, std::span<const uint32_t> blocks, std::vector<MeshletOwnersJob> &);
 // Records the owner writes of every job in one dispatch, with one threadgroup per cluster.
 void RecordMeshletOwners(state::Registry &, mtl::ComputeChain &, std::span<const MeshletOwnersJob>);

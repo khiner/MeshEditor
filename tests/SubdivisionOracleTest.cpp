@@ -21,7 +21,6 @@ namespace {
 // Positions and corner values match the reference within these fractions of the base mesh's extents.
 constexpr double PositionTolerance = 1e-4, ValueTolerance = 1e-4;
 
-// A base mesh for the comparison, with its crease sharpness and hole faces by ordinal.
 struct OracleMesh {
     std::string Name;
     MeshSource Source;
@@ -29,7 +28,6 @@ struct OracleMesh {
     std::vector<uint32_t> Holes{};
 };
 
-// An n by n grid of unit quads in the XY plane.
 MeshData Grid(uint32_t n) {
     MeshData data;
     for (uint32_t y = 0u; y <= n; ++y)
@@ -41,7 +39,6 @@ MeshData Grid(uint32_t n) {
         }
     return data;
 }
-// Corner values from each corner's position, shifted by `offset` of each face and corner position.
 MeshSource WithCornerValues(MeshData data, auto &&offset) {
     std::vector<vec2> uvs;
     for (uint32_t face = 0u; face < data.FaceCount(); ++face) {
@@ -55,12 +52,12 @@ MeshSource WithCornerValues(MeshData data, auto &&offset) {
     }
     return {.Data = std::move(data), .Attrs = {.TexCoords0 = SourceValues<vec2>{std::move(uvs), SourceDomain::Corner}}};
 }
-// A grid whose corner values part along one edge path from the center vertex to the boundary, which leaves the center a dart.
+// Split corner values along a single path from the center to the boundary to create a dart.
 MeshSource DartGrid() {
     return WithCornerValues(Grid(4u), [](vec3 center, vec3 p) { return center.x > 2.f && center.y > 2.f ? vec2{0.f, .5f * (p.y - 2.f)} : vec2{0.f}; });
 }
 
-// A two by two grid with a fin, a third face on the edge between the grid's middle vertices on one side.
+// Attach a third face to one interior edge of a 2 × 2 grid.
 MeshData FinGrid() {
     auto data = Grid(2u);
     data.Positions.push_back({1.f, 0.f, 1.f});
@@ -68,7 +65,7 @@ MeshData FinGrid() {
     data.AddFace(std::array{1u, 4u, 10u, 9u});
     return data;
 }
-// A two by two grid whose first face winds the other way, which leaves its two inner edges with two faces winding one way.
+// Reverse the first face to give both incident faces the same winding along each shared interior edge.
 MeshData FlippedGrid() {
     auto data = Grid(2u);
     std::ranges::reverse(std::span{data.FaceCorners}.first(data.FaceSize(0u)));
@@ -117,7 +114,6 @@ std::vector<OracleMode> OracleModes() {
 }
 
 using Uv = std::array<double, 2>;
-// One level of a refined mesh: each face's vertices, positions, and each face corner's value.
 struct Refined {
     std::vector<dvec3> Positions;
     std::vector<std::vector<uint32_t>> Faces;
@@ -137,8 +133,7 @@ struct Value {
     }
 };
 
-// Each vertex ordinal's index among the vertices on faces, in ordinal order, or InvalidOffset for a vertex on no face.
-// OpenSubdiv refines only the faces, so the comparison leaves out a vertex on no face: an isolated vertex, or one that only wire edges reach.
+// OpenSubdiv refines faces only, so use InvalidOffset for isolated and wire-only vertices.
 std::vector<uint32_t> FaceVertexIndices(const Mesh &mesh) {
     std::vector<uint32_t> index(mesh.VertexCount(), InvalidOffset);
     for (const auto face : mesh.faces())
@@ -148,8 +143,7 @@ std::vector<uint32_t> FaceVertexIndices(const Mesh &mesh) {
     return index;
 }
 
-// The reference refinement of the base mesh's own topology, values and creases, at each level up to `levels`, without its hole faces.
-// A vertex on a face and a wire edge is infinitely sharp, as Blender makes it, since OpenSubdiv takes no wire edges.
+// Refine without hole faces and match Blender by treating vertices shared by wire edges and faces as infinitely sharp.
 std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const SubdivisionRules &rules, uint32_t levels) {
     const Mesh mesh{meshes, id};
     const auto &a = meshes.Arenas();
@@ -258,11 +252,9 @@ std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const Subdi
     return result;
 }
 
-// The name of the Vec2 corner attribute that holds the texture coordinates.
 constexpr std::string_view CornerUv{"uv"};
 
-// The mesh's faces outside the hole attribute, with the positions of its vertices on faces.
-// Its corner values pair the first coordinate of the corner attribute uv with the second of the texture coordinates, so both carried forms meet the reference.
+// Pair U from the uv corner attribute with V from texture coordinates to check both representations against the reference.
 Refined Cooked(const MeshStore &meshes, uint32_t id, uint32_t holes = InvalidOffset) {
     const Mesh mesh{meshes, id};
     const auto &a = meshes.Arenas();
@@ -284,7 +276,7 @@ Refined Cooked(const MeshStore &meshes, uint32_t id, uint32_t holes = InvalidOff
     return refined;
 }
 
-// Expects the cooked level to hold the reference's vertices within the tolerance, its faces as the same loops of those vertices, and their corner values within the tolerance.
+// Match positions and corner values within tolerance and require identical ordered face loops.
 void ExpectEqual(const Refined &cooked, const Refined &reference, double extent, double value_extent, std::string_view label) {
     expect(cooked.Positions.size() == reference.Positions.size()) << label << "has" << cooked.Positions.size() << "vertices, the reference" << reference.Positions.size();
     expect(cooked.Faces.size() == reference.Faces.size()) << label << "has" << cooked.Faces.size() << "faces, the reference" << reference.Faces.size();
@@ -308,7 +300,7 @@ void ExpectEqual(const Refined &cooked, const Refined &reference, double extent,
         expect(cooked_of[r] != InvalidOffset) << label << "has no vertex at reference vertex" << r << p.x << p.y << p.z;
     }
     if (std::ranges::contains(cooked_of, InvalidOffset)) return;
-    // Coincident vertices, within a hundredth of the tolerance, are one point, which the least cooked vertex at its position identifies.
+    // Merge points within one hundredth of the tolerance under the lowest output vertex index.
     const double coincident = .01 * tolerance;
     std::vector<uint32_t> point_of(cooked.Positions.size());
     for (uint32_t v = 0u; v < cooked.Positions.size(); ++v) {
@@ -318,7 +310,7 @@ void ExpectEqual(const Refined &cooked, const Refined &reference, double extent,
             if (Length(cooked.Positions[*it] - p) <= coincident) point_of[v] = std::min(point_of[v], *it);
         }
     }
-    // Each face loop of points takes its least rotation, with its corner values in the same order.
+    // Rotate each loop to its lexicographic minimum with corner values in the same order.
     using Loop = std::vector<uint32_t>;
     const auto canonical = [&](const Loop &vertices, std::vector<Uv> values) {
         Loop loop;
@@ -345,7 +337,7 @@ void ExpectEqual(const Refined &cooked, const Refined &reference, double extent,
         const auto [first, last] = cooked_faces.equal_range(key);
         expect(first != last) << label << "lacks reference face" << face;
         if (first == last) continue;
-        // Faces on coincident points compare by the one whose values match, if any.
+        // Disambiguate faces on coincident points by corner values.
         const auto held = [&](const std::vector<Uv> &cooked_values, uint32_t i) {
             return std::abs(cooked_values[i][0] - values[i][0]) <= value_tolerance && std::abs(cooked_values[i][1] - values[i][1]) <= value_tolerance;
         };
@@ -359,7 +351,7 @@ void ExpectEqual(const Refined &cooked, const Refined &reference, double extent,
     }
 }
 
-// Expects each of `levels` refinements of the mesh under `rules`, and the last level once its holes drop, to equal OpenSubdiv's.
+// Compare every level with OpenSubdiv including the final level after removing holes.
 void ExpectRefinesAsReference(GeometryFixture &f, uint32_t id, const SubdivisionRules &rules, uint32_t levels, std::string_view label) {
     auto &meshes = f.Store();
     {
@@ -381,13 +373,12 @@ void ExpectRefinesAsReference(GeometryFixture &f, uint32_t id, const Subdivision
         ExpectEqual(Cooked(f.Store(), id, plan.HoleAttribute), reference[level], extent, value_extent, std::format("{} level {}", label, level + 1u));
     }
     if (auto task = HoleTask(f.Store(), id, plan.HoleAttribute, plan.AddsHoles)) f.Run(std::move(*task));
-    // Only the faces of the last level outside the holes remain.
     const auto final_level = Cooked(f.Store(), id);
     expect(final_level.Faces.size() == reference.back().Faces.size() && Mesh{f.Store(), id}.FaceCount() == reference.back().Faces.size()) << label;
 }
 } // namespace
 
-// The stages whose subdivision meshes author creases, corners, holes, rules or face-varying texture coordinates.
+// Include stages with authored creases, corners, holes, rules or face-varying UVs.
 constexpr std::array CorpusSubdivisionStages{
     "external/usd-museum/museum.usda",
     "external/usd-assets/full_assets/OpenChessSet/assets/Pawn/Pawn_geom.usd",
@@ -398,7 +389,6 @@ constexpr std::array CorpusSubdivisionStages{
     "tests/fixtures/usd/primvars.usda",
 };
 
-// One test per mesh and rule set, each named for both, and one per corpus stage, whose imported subdivision meshes with their creases, corners and holes refine as OpenSubdiv refines them, all on one fixture.
 void RegisterSubdivisionOracleTests() {
     constexpr uint32_t Levels = 3u;
     const auto fixture = std::make_shared<std::optional<GeometryFixture>>();
@@ -411,7 +401,6 @@ void RegisterSubdivisionOracleTests() {
                 auto &meshes = f.Store();
                 {
                     const Mesh mesh{meshes, id};
-                    // Each element's value by its ordinal.
                     const auto set = [&](std::string_view name, AttributeDomain domain, AttributeType type, uint32_t count, auto &&handle, auto &&value) {
                         const auto attribute = meshes.AddAttribute(id, domain, type, name).value();
                         for (uint32_t i = 0u; i < count; ++i) {
@@ -448,7 +437,7 @@ void RegisterSubdivisionOracleTests() {
             for (auto &mesh : scene->Meshes) {
                 if (!mesh.Subdivision || mesh.Kind != usd::MeshKind::Polygons || mesh.Data.Positions.empty()) continue;
                 ++compared;
-                // The first texture coordinate set carries the corner values, or zeros without one.
+                // Use UV set zero for corner values or zeros when absent.
                 const auto corners = mesh.Data.FaceCorners.size();
                 mesh.Attrs.TexCoords0 = mesh.Texcoords.empty() ? SourceValues<vec2>{std::vector<vec2>(corners), SourceDomain::Corner} : std::move(mesh.Texcoords.front().Values);
                 const auto id = f.Create({.Data = std::move(mesh.Data), .Attrs = std::move(mesh.Attrs)});

@@ -28,7 +28,7 @@ kernel void EquirectToCubemapKernel(
 
     // Equirect images put V=0 at the north pole, and lat 0 is the south pole.
     const float4 color = equirect_map.sample(equirect_sampler, float2(lon, 1.0f - lat), level(0.0f));
-    // The filtered cubes hold half floats, so the source clamps to the largest finite half.
+    // Clamp inputs to the largest finite half for filtered cubemaps.
     cube_face.write(min(color, 65504.0f), uint2(px), face);
 }
 
@@ -45,7 +45,7 @@ kernel void DiffuseIrradianceKernel(
     const float2 uv = (float2(px) + 0.5f) / float(pc.FaceSize) * 2.0f - 1.0f;
     const float3 normal = FaceDirection(face, uv);
 
-    // The irradiance sums every texel of a source mip by its solid angle, so each part of the environment adds its energy once.
+    // Weight each mip texel by solid angle to count environment energy once.
     const uint source_size = env_map.get_width();
     const uint mip = source_size > IrradianceSourceSize ? uint(log2(float(source_size / IrradianceSourceSize))) : 0u;
     const uint size = max(source_size >> mip, 1u);

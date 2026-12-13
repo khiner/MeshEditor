@@ -50,7 +50,7 @@ public:
     ReadView View(uint32_t root) const { return {Nodes.Buffer.GetSpan<VertexBoundsMapNode>(), Values.Buffer.GetSpan<AABB>(), Members.GetSpan<uint32_t>(), root}; }
     Prepared Prepare(state::Entity entity, uint32_t store, uint64_t revision, uint32_t count, std::span<const uint32_t> blocks) {
         auto &group = Groups[entity];
-        // A restored element set takes an earlier revision again, so its blocks also decide whether the group holds it.
+        // Check block membership as well as revision because restores can reuse earlier revision numbers.
         const bool held = blocks.size() == group.Keys[0].size() && std::ranges::all_of(blocks, [&](uint32_t block) { return group.Positions[0].contains(block); });
         if (group.Store == store && group.Revision == revision && group.Roots.size() == count && held) return {group.Roots, group.Keys, false, group.LayoutRevision};
         if (group.Store != store) {
@@ -67,7 +67,7 @@ public:
             group.Roots.pop_back();
         }
         std::unordered_set<uint32_t> changed_masks;
-        // Removal swaps the last key into its slot, so inspect that slot again.
+        // Recheck the vacated slot after swapping in the last key.
         for (size_t i = 0u; i < group.Keys[0].size();) {
             const auto block = group.Keys[0][i];
             if (membership.contains(block)) ++i;
@@ -99,7 +99,6 @@ public:
             group.Revision = revision;
         }
     }
-    // Releases the entity's roots, if it has any.
     void Release(state::Entity entity) {
         const auto it = Groups.find(entity);
         if (it == Groups.end()) return;

@@ -58,7 +58,6 @@ bool PlansFromMesh(PositionEditOp operation, const PositionOperationOptions &opt
     return options.EdgeSlide || options.SnapSymmetry || operation == PositionEditOp::Planar || operation == PositionEditOp::RelaxEdgeLoops || operation == PositionEditOp::SpaceEvenly || operation == PositionEditOp::Copy;
 }
 
-// The faces of more than three corners a planar edit flattens, and their vertices, sorted.
 struct PlanarFaces {
     std::vector<uint32_t> Faces, Vertices;
 };
@@ -106,7 +105,6 @@ void RecordPositionPlan(const MeshStore &meshes, const MeshPipelines &pipelines,
 }
 
 namespace {
-// The plan of an edit planned from the mesh, read on a chain of its own.
 std::shared_ptr<const PositionPlan> PlanPositions(const MeshStore &meshes, const MeshPipelines &pipelines, const PositionOperationTarget &target, PositionEditOp operation, const PositionOperationOptions &options) {
     return mtl::Drained<std::shared_ptr<const PositionPlan>>(meshes.BufferContext(), [&](mtl::ComputeChain &chain, auto then) { RecordPositionPlan(meshes, pipelines, chain, target, operation, options, std::move(then)); });
 }
@@ -135,11 +133,10 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     if (symmetry && (!std::has_single_bit(axes) || !std::isfinite(symmetry->Threshold) || symmetry->Threshold <= 0.f)) return {};
     if (transform && (!Finite(transform->Delta.P) || !Finite(transform->Delta.S) || !Finite(transform->Pivot) || !ValidPlane(transform->Delta.R, {}, 0.f))) return {};
     const auto id = target.StoreId;
-    // An edit planned from the mesh without a given plan reads its own.
     const auto own = !plan && PlansFromMesh(operation, options) ? PlanPositions(meshes, pipelines, target, operation, options) : nullptr;
     if (own) plan = own.get();
     if (warp) flags = (flags & ~PositionEditWarpAutoRange) | (warp->AutoRange ? PositionEditWarpAutoRange : 0u);
-    // A placement's second scalar moves its vertices where its factor is zero.
+    // The second scalar can move vertices even with zero factor.
     const bool zero_moves = symmetry || warp || (placement && placement->SecondFactor != 0.f) || (slide && slide->Even && slide->Flipped) || (edge_slide && edge_slide->Even);
     if (!axes || (!zero_moves && factor == 0.f) || !std::isfinite(factor)) return {};
     const bool planar = operation == PositionEditOp::Planar;
@@ -152,7 +149,7 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     const auto gather = edge_chains ? (relax ? MeshPass::RelaxEdgeLoopsGather : MeshPass::SpaceEvenlyGather) : MeshPass::PositionVerticesGather;
     const bool centered = sphere || operation == PositionEditOp::PushPull || operation == PositionEditOp::Shear;
     const bool transformed = centered || warp || bend || slide || edge_slide || flatten_direction || transform;
-    // An operation that plans nothing on the host moves every vertex from a handle list a pass writes on the GPU.
+    // Use a GPU handle list for all-vertex edits without host planning.
     const bool listed = !target.Every || slide || edge_slide || symmetry || planar || edge_chains || operation == PositionEditOp::Copy;
     const SelectionSource every{target.Every && listed ? AllHandles(Mesh{meshes, id}) : GeometrySelection{}};
     const SelectedHandles selection{meshes, id, target.Every ? every : target.Selection}, excluded{meshes, id, target.Excluded};
@@ -272,7 +269,7 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
         auto flattened = std::get<FlattenPlan>(plan->Plan);
         if (flattened.Vertices.empty()) return {};
         chain.Scratch.ReserveAdditional(flattened.Words.size() + flattened.Groups.size() + 4ull * flattened.Vertices.size());
-        // Parameters hold Flatten's packed groups, and Planes holds their offsets.
+        // Index packed Flatten groups in Parameters by offsets in Planes.
         pc.Parameters = chain.Upload(BytesOf(flattened.Words));
         pc.Planes = chain.Upload(BytesOf(flattened.Groups));
         pc.PlaneCount = uint32_t(flattened.Groups.size());
@@ -326,7 +323,7 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     std::vector<Range> runs;
     if (listed) {
         pc.Handles = chain.Upload(BytesOf(vertices));
-        // Only history capture needs sorted handles, and fitting jobs keep their own output order.
+        // Sort handles only for history capture to preserve fitting order.
         if (edge_chains || ordered_chains) std::ranges::sort(vertices);
         ForEachIndexRun(vertices, [&](size_t first, size_t count) { runs.push_back({vertices[first], uint32_t(count)}); });
     } else {
@@ -344,10 +341,10 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     profile::RecordCounter("CurveEditChains", ordered_chains && !batches.empty() ? pc.ChainCount : 0u);
     profile::RecordCounter("CurveEditBatches", ordered_chains ? batches.size() : 0u);
     if (statistics) {
-        // Each level of the statistics reduction gathers with the same level of the other edits.
+        // Batch statistics reductions by level across edits.
         mtl::GatherPass(chain, pipelines[MeshPass::PositionStatisticsGather], pc, pc.Count);
         const auto reduce = [&](SlotOffset input, uint32_t count) {
-            // Sphere normalizes even one partial, and other bounds already hold their result when a mesh fits in one group.
+            // Normalize even a single partial for Sphere and use final bounds directly for other single-group jobs.
             if (sphere || count > 1u) {
                 do {
                     const uint32_t next = TileCount(count, TileElements);
@@ -379,7 +376,6 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
         for (const auto batch : batches) {
             auto batch_pc = pc;
             if (flatten) {
-                // Each tile of a batch's job flattens one group.
                 batch_pc.Planes.Offset += batch.Offset;
                 mtl::GatherPass(chain, pipelines[MeshPass::FlattenGroups], std::span{&batch_pc, 1u}, std::array{batch.Count}, JobTileThreads);
             } else {

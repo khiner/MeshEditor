@@ -1,6 +1,6 @@
 #pragma once
 
-// The scene a viewport entity shows and its actions act on, beside the viewport's Name.
+// Use the viewport scene for both drawing and actions.
 struct ViewportScene {
     state::Entity Scene;
 };

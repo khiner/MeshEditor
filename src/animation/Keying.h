@@ -4,13 +4,12 @@
 #include "state/Entity.h"
 
 namespace animation {
-// A channel target on the entity holding its clips.
 struct KeyTarget {
     state::Entity Entity;
     ChannelTarget Target;
 };
 
-// Seconds of a timeline frame in the viewport's frame rate.
+// Convert a frame to seconds at the viewport frame rate.
 float FrameSeconds(const state::Registry &, int frame);
 
 struct ChannelState {
@@ -18,18 +17,17 @@ struct ChannelState {
 };
 ChannelState QueryChannel(const state::Registry &, const KeyTarget &, float seconds);
 
-// Keys the target's current value at `seconds`, creating its clip in the active animation and its channel when missing.
+// Key the current value and create the active clip and channel as needed.
 void InsertKey(state::Registry &, const KeyTarget &, float seconds);
-// Removes the key at `seconds`, and the channel, clip, and component that become empty.
+// Remove the key and any resulting empty channel, clip or component.
 bool DeleteKey(state::Registry &, const KeyTarget &, float seconds);
-// Deletes every key of the entity's active clip at `seconds`.
+// Delete keys at this time across all channels of the entity's active clip.
 bool DeleteKeys(state::Registry &, state::Entity, float seconds);
 
-// Whether any animated field's value differs from its channel at `seconds`.
+// Compare current field values with the active channels evaluated at seconds.
 bool AnyChanged(const state::Registry &, float seconds);
-// Keys every animated field whose value differs from its channel at `seconds`.
 void RecordChanged(state::Registry &, float seconds);
 
-// Writes the rest value back to each field animation `from` animates and animation `to` does not.
+// Restore rest values for fields animated only by the outgoing animation.
 void RestoreRest(state::Registry &, uint32_t from, uint32_t to);
 } // namespace animation

@@ -1,6 +1,5 @@
 #pragma once
-// Adapted from KhronosGroup/glTF-Sample-Renderer (iridescence.glsl)
-// https://belcour.github.io/blog/research/2017/05/01/brdf-thin-film.html
+// Adapted from KhronosGroup/glTF-Sample-Renderer (iridescence.glsl) https://belcour.github.io/blog/research/2017/05/01/brdf-thin-film.html
 #include "brdf.metal"
 
 inline float sq(float x) { return x * x; }

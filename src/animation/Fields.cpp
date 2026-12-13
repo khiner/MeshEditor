@@ -71,7 +71,6 @@ bool ReadField(const state::Registry &r, state::Entity e, const ChannelTarget &t
     bool found = false;
     ForChannelComponent(target.Component, [&]<typename C> {
         const void *record = r.try_get<const C>(e);
-        // A node without a pose reads its Transform.
         if constexpr (std::same_as<C, PosedLocal>) {
             if (!record) record = r.try_get<const Transform>(e);
         }
@@ -122,7 +121,6 @@ void WriteField(state::Registry &r, state::Entity e, const ChannelTarget &target
     }
     ForChannelComponent(target.Component, [&]<typename C> {
         if constexpr (std::same_as<C, PosedLocal>) return;
-        // The field's new bytes, written only when they differ from the record's.
         const uint32_t flag = in[0] != 0.f;
         const auto written = target.Kind == ValueKind::Bool ? std::as_bytes(std::span{&flag, 1u}) : source;
         const auto *record = r.try_get<const C>(e);

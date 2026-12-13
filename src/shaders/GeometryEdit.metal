@@ -19,7 +19,7 @@ inline void MarkOwnedMeshlet(device const BindlessSet &b, constant GeometryEditJ
     if (owner != InvalidOffset) MarkWork(b,job.MeshletAddresses,Resolve<RenderBlockSize>(meshlets,owner));
 }
 
-// Each job's tile k runs the elements of the k-th occupied block of the work its phase reads, and tiles past the work's blocks do nothing.
+// Map tile k to occupied block k of the current phase and skip excess tiles.
 kernel void GeometryEditKernel(JOB_TABLE_ARGS(GeometryEditJob)) {
     JOB_THREAD(job, invocation);
     if (table.Parameter == 4u) {

@@ -22,10 +22,8 @@ using namespace boost::ut::literals;
 using numeric::dvec3;
 
 namespace {
-// Cases per row, each a seeded placement of random primitives.
 constexpr uint32_t Seeds = 8;
 
-// A closed surface in a form indifferent to representation and precision: its face vertices, surface area, volume and Euler characteristic.
 struct Shape {
     std::vector<dvec3> Points;
     double Area{}, Volume{};
@@ -44,7 +42,7 @@ Shape ShapeOf(const Mesh &mesh) {
         if (used[i]) shape.Points.emplace_back(test::Position(mesh, mesh.VertexAt(i)));
     }
     shape.Extent = test::Extent(shape.Points);
-    // The rendered triangles, which are also what the reference receives, so a non-planar face measures the same on both sides.
+    // Supply the rendered triangulation to both sides to eliminate ambiguity on nonplanar faces.
     for (const auto triangle : mesh.DerivedTriangles()) {
         const auto [a, b, c] = test::TrianglePositions(mesh, triangle);
         shape.Area += TriangleArea(dvec3{a}, dvec3{b}, dvec3{c});
@@ -109,7 +107,7 @@ std::vector<bool> MatchPoints(std::span<const dvec3> points, std::span<const dve
     }
     return matched;
 }
-// A reference cut on triangles carries vertices on the diagonals of the faces a polygon cut leaves whole, which `subset` admits.
+// Allow extra reference vertices where cuts intersect triangulation diagonals.
 void ExpectSame(const Shape &actual, const Shape &reference, std::string_view label, bool subset = false) {
     const double tolerance = 2e-4 * std::max(1.0, reference.Extent);
     if (!subset) expect(actual.Points.size() == reference.Points.size()) << label << "points" << actual.Points.size() << "vs" << reference.Points.size();
@@ -117,7 +115,7 @@ void ExpectSame(const Shape &actual, const Shape &reference, std::string_view la
     ExpectSameMeasures(actual, reference, label);
 }
 
-// Equality as solids within the precision of a float result against a double reference, up to the collinear vertices the result keeps on the reference's edges.
+// Compare float results against double precision and allow additional collinear vertices on reference edges.
 void ExpectSameSolid(const Mesh &actual_mesh, const manifold::Manifold &reference_solid, std::string_view label) {
     const auto actual = ShapeOf(actual_mesh), reference = ShapeOf(reference_solid);
     const double tolerance = 2e-4 * std::max(1.0, reference.Extent);
@@ -149,7 +147,7 @@ struct Random {
     Transform Placement() {
         return {.P = {Uniform(-1.2f, 1.2f), Uniform(-1.2f, 1.2f), Uniform(-1.2f, 1.2f)}, .R = Rotation(), .S = {Uniform(.6f, 1.6f), Uniform(.6f, 1.6f), Uniform(.6f, 1.6f)}};
     }
-    // A random primitive, with the ico sphere in place of the quad sphere when every face must be planar.
+    // Use an icosphere when all faces must be planar.
     PrimitiveParameters Shape(bool planar = false) {
         switch (Below(5)) {
             case 0: return primitive::Cube{};
@@ -166,7 +164,7 @@ MeshData Placed(const PrimitiveParameters &shape, const Transform &t) {
     return data;
 }
 std::string Label(std::string_view row, uint32_t seed) { return std::format("{} seed {}", row, seed); }
-// The signed area of the loop's XY projection, positive where it winds counterclockwise.
+// Positive XY area indicates counterclockwise winding.
 double SignedArea(const auto &loop) {
     double area = 0.0;
     for (size_t i = 0; i < loop.size(); ++i) {
@@ -175,7 +173,7 @@ double SignedArea(const auto &loop) {
     }
     return area / 2.0;
 }
-// A reference sliced from triangles carries vertices on the diagonals of faces the plane fill leaves whole, which `subset` admits.
+// Allow extra reference vertices at triangle diagonals inside uncut polygons.
 void ExpectSamePolygons(std::span<const std::vector<vec2>> loops, const manifold::Polygons &reference, std::string_view label, bool subset = false) {
     std::vector<dvec3> actual_points, reference_points;
     double actual_area = 0.0, reference_area = 0.0;
@@ -205,7 +203,6 @@ std::vector<std::vector<vec2>> PlanarLoops(const Mesh &mesh) {
     }
     return loops;
 }
-// A regular polygon in the XY plane, counterclockwise, as a region record and as manifold's polygon.
 std::pair<MeshData, manifold::SimplePolygon> RegularPolygon(uint32_t sides, vec2 center, float radius, float phase, bool star = false) {
     MeshData data;
     manifold::SimplePolygon reference;
@@ -220,7 +217,6 @@ std::pair<MeshData, manifold::SimplePolygon> RegularPolygon(uint32_t sides, vec2
     data.AddFace(face);
     return std::pair{std::move(data), std::move(reference)};
 }
-// The task `record(chain, then)` plans once its reads complete.
 std::optional<MeshTopologyTask> Planned(GeometryFixture &f, auto &&record) {
     mtl::ComputeChain chain{f.Store().BufferContext()};
     std::optional<MeshTopologyTask> planned;
@@ -228,16 +224,14 @@ std::optional<MeshTopologyTask> Planned(GeometryFixture &f, auto &&record) {
     chain.Drain();
     return planned;
 }
-// Deletes the vertices on the cleared side of the plane.
 uint32_t Cleared(GeometryFixture &f, uint32_t id, vec3 point, vec3 normal, PlaneSideKind cleared) {
     const auto clear = Planned(f, [&](mtl::ComputeChain &chain, auto then) { RecordPlaneSideDeleteTask(f.Scene, chain, f.Get(id), point, normal, cleared, PlaneSideTolerance, std::move(then)); });
     return clear ? f.Run(*clear).GeometryId : id;
 }
-// Bisect's run: the plane cut, then the vertices on the cleared side deleted.
 uint32_t Bisected(GeometryFixture &f, uint32_t id, vec3 point, vec3 normal, PlaneSideKind cleared) {
     return Cleared(f, f.Run(PlaneCutTask(f.Get(id), point, normal)).GeometryId, point, normal, cleared);
 }
-// The built-in subgraphs' cap: Fill over the boundary edges whose vertices lie on the plane, with the vertices a linked edge selection derives.
+// Match the built-in cap by filling boundary edges on the plane with their derived vertex selection.
 uint32_t Capped(GeometryFixture &f, uint32_t id, vec3 point, vec3 normal) {
     auto &meshes = f.Store();
     const auto on = PlaneSideField(f.Scene, id, AttributeDomain::Edge, point, normal, PlaneSideKind::On, PlaneSideTolerance, "on").value();
@@ -305,10 +299,10 @@ std::array<double, 2> AreasFrom(const manifold::Manifold &solid, int original) {
     }
     return areas;
 }
-// The inputs stay as they were, and the first's face attribute marks the result's faces from it, which cover the area of manifold's triangles from it.
+// Require unchanged inputs and compare the marked area with Manifold's triangles from the first operand.
 std::pair<std::optional<uint32_t>, manifold::Manifold> MatchBoolean(GeometryFixture &f, uint32_t a, uint32_t b, BooleanOperation operation, manifold::OpType reference_operation, std::string_view label) {
     auto &meshes = f.Store();
-    // An original ID marks the first solid's triangles in manifold's result.
+    // Use the original ID to trace triangles to the first solid.
     const auto ma = ToManifold(f.Get(a)).AsOriginal(), mb = ToManifold(f.Get(b));
     const auto reference = ma.Boolean(mb, reference_operation);
     const auto weight = meshes.AddAttribute(a, AttributeDomain::Face, AttributeType::Float, "weight", AttributeValue{std::bit_cast<uint32_t>(-1.f), 0u, 0u, 0u}).value();
@@ -334,11 +328,10 @@ void ExpectSameBoolean(const Mesh &actual, const manifold::Manifold &reference, 
     else ExpectSameSolid(actual, reference, label);
 }
 
-// How a row's result compares with manifold's: as the same shape, as a shape whose points are a subset of manifold's, or as the same solid.
 enum class Match { Same,
                    Subset,
                    Solid };
-// Run draws the operator's parameters after the input and returns our result record and manifold's result on the same input.
+// Draw parameters after generating input to keep both implementations on identical cases.
 struct SolidRow {
     std::string_view Name;
     MeshData (*Input)(Random &);
@@ -375,7 +368,7 @@ const std::array<SolidRow, 12> SolidRows{{
          return std::pair{std::optional{id}, reference.Refine(int(cuts) + 1)};
      },
      Match::Same},
-    // Both divide each edge into pieces no longer than the length, by the truncated ratio, and fill triangles whose counts differ with manifold's partition tables.
+    // Edge splits use the truncated length ratio, but partition tables can produce different triangle counts.
     {"subdivide to length", RandomIcoSphere, [](GeometryFixture &f, Random &rng, uint32_t id) {
          const auto reference = ToManifold(f.Get(id));
          const auto length = rng.Uniform(.25f, .6f);
@@ -384,7 +377,7 @@ const std::array<SolidRow, 12> SolidRows{{
          return std::pair{task ? std::optional{id} : std::nullopt, reference.RefineToLength(length)};
      },
      Match::Same},
-    // A coarse ico sphere with uniform scale leaves every triangle unpaired, so both sides evaluate the same tangents on the same triangles.
+    // Uniform scaling on a coarse icosphere prevents triangle pairing and keeps tangent inputs identical.
     {"smooth surface", [](Random &rng) {
          auto placement = rng.Placement();
          placement.S = vec3{placement.S.x};
@@ -408,15 +401,14 @@ const std::array<SolidRow, 12> SolidRows{{
          return std::pair{changed ? std::optional{id} : std::nullopt, reference.Transform(matrix)};
      },
      Match::Same},
-    // Planar-faced solids are convex to both sides, so each answers with one hull of the vertex sums, keeping nearly coplanar vertices by its own tolerance.
+    // Both convex results use a single hull of vertex sums and may differ on nearly coplanar vertices.
     {"minkowski sum", [](Random &rng) { return Placed(rng.Shape(true), rng.Placement()); }, [](GeometryFixture &f, Random &rng, uint32_t a) {
-         // The brush contains the origin, which keeps manifold's union with the first operand inside the hull of the sums.
+         // Including the origin in the brush keeps the first operand inside the hull of pairwise sums.
          auto brush = rng.Placement();
          brush.P = {};
          brush.S *= .3f;
          const auto b = f.Create(Placed(rng.Shape(true), brush));
          return std::pair{Minkowski(f, a, b, MinkowskiOperation::Sum), ToManifold(f.Get(a)).MinkowskiSum(ToManifold(f.Get(b)))}; }, Match::Subset},
-    // Every triangle of the solid with its own three vertices welds back into the solid.
     {"merge by distance", RandomSolid, [](GeometryFixture &f, Random &, uint32_t whole_id) {
          const auto whole = f.Get(whole_id);
          MeshData soup;
@@ -439,8 +431,7 @@ const std::array<SolidRow, 12> SolidRows{{
          return std::pair{std::optional{id}, reference};
      },
      Match::Same},
-    // A lone face extrudes into a closed prism with its original as the far cap, which is manifold's extrusion.
-    // The circle lies in the XZ plane, and the disc is its polygon in the XY plane, counterclockwise.
+    // Compare the extruded prism with Manifold's XY polygon by mapping the XZ circle to a counterclockwise disc.
     {"extrusion", [](Random &rng) {
          const auto circle = primitive::CreateMesh(primitive::Circle{.Segments = 5u + rng.Below(8), .Fill = primitive::FillType::Face}).Data;
          MeshData data;
@@ -456,7 +447,7 @@ const std::array<SolidRow, 12> SolidRows{{
          for (const auto v : test::FaceVertices(disc, disc.FaceAt(0))) polygon.emplace_back(test::Position(disc, v).x, test::Position(disc, v).y);
          f.Run(ExtrudeStepsTask(disc, AllHandles(disc), Element::Face, 1u, mat3{1.f}, {0.f, 0.f, height}, {}));
          return std::pair{std::optional{id}, manifold::Manifold::Extrude({polygon}, height)}; }, Match::Same},
-    // Manifold also removes the flat vertices a second cut leaves on the first cut's edges, which ours keep as collinear vertices.
+    // Manifold removes collinear vertices introduced by the second cut on edges of the first.
     {"chained booleans", RandomSolid, [](GeometryFixture &f, Random &rng, uint32_t a) {
          const auto b = f.Create(RandomSolid(rng)), c = f.Create(RandomSolid(rng));
          const auto reference = ToManifold(f.Get(a)).Boolean(ToManifold(f.Get(b)), manifold::OpType::Add).Boolean(ToManifold(f.Get(c)), manifold::OpType::Subtract);
@@ -466,8 +457,7 @@ const std::array<SolidRow, 12> SolidRows{{
      Match::Solid},
 }};
 
-// A planar operation on seeded inputs, run by ours and by manifold, whose results compare as polygons: the same loops, points and area.
-// Run returns our result's loops in the XY plane and manifold's polygons, and Subset admits reference points ours lacks.
+// Compare planar loops, points and area, allowing additional reference points in Subset mode.
 struct PolygonRow {
     std::string_view Name;
     std::pair<std::optional<std::vector<std::vector<vec2>>>, manifold::Polygons> (*Run)(GeometryFixture &, Random &);
@@ -482,14 +472,14 @@ std::array<std::pair<MeshData, manifold::SimplePolygon>, 2> RandomPolygonPair(Ra
     auto b = polygon({rng.Uniform(-.8f, .8f), rng.Uniform(-.8f, .8f)}, rng.Uniform(.4f, 1.f));
     return {std::move(a), std::move(b)};
 }
-// A region is a coplanar face set whose holes wind against their outer loops, which is manifold's polygon model.
+// Wind holes opposite the outer loop to match Manifold's polygon convention.
 template<RegionFill Fill, manifold::OpType ReferenceOperation> std::pair<std::optional<std::vector<std::vector<vec2>>>, manifold::Polygons> RegionBoolean(GeometryFixture &f, Random &rng) {
     const auto [a, b] = RandomPolygonPair(rng);
     const auto a_id = f.Create(a.first), b_id = f.Create(b.first);
     const manifold::CrossSection section_a{a.second}, section_b{b.second};
     return {RegionLoops(f.Scene, std::array{RegionTask{PlaneAt({}, {0.f, 0.f, 1.f}), {RegionOperand{a_id}, RegionOperand{b_id}}, Fill}}).front(), section_a.Boolean(section_b, ReferenceOperation).ToPolygons()};
 }
-// A convex erosion is the intersection of the region's translates against each brush vertex, which a brush off the origin shifts.
+// Intersect translations by the negative brush vertices for convex erosion, including any brush offset.
 std::pair<std::optional<std::vector<std::vector<vec2>>>, manifold::Polygons> Eroded(GeometryFixture &f, Random &rng, const std::pair<MeshData, manifold::SimplePolygon> &brush) {
     const auto [c_data, c_polygon] = RegularPolygon(5u + rng.Below(4u), {rng.Uniform(-.3f, .3f), rng.Uniform(-.3f, .3f)}, rng.Uniform(.8f, 1.2f), rng.Uniform(0.f, 6.28f));
     const auto c = f.Create(c_data), brush_id = f.Create(brush.first);
@@ -499,13 +489,12 @@ std::pair<std::optional<std::vector<std::vector<vec2>>>, manifold::Polygons> Ero
     return {difference ? std::optional{PlanarLoops(f.Get(*difference))} : std::nullopt, manifold::CrossSection::BatchBoolean(translates, manifold::OpType::Intersect).ToPolygons()};
 }
 const std::array<PolygonRow, 10> PolygonRows{{
-    // Manifold slices the triangulation, so its loops also carry the crossings of face diagonals, which makes ours a subset.
+    // Allow extra crossings on triangulation diagonals in Manifold's slice.
     {"cross section", [](GeometryFixture &f, Random &rng) {
          const auto placement = rng.Placement();
          const auto id = f.Create(Placed(rng.Shape(true), placement));
          const auto polygons = ToManifold(f.Get(id)).Slice(placement.P.z);
          const vec3 point{0.f, 0.f, placement.P.z}, normal{0.f, 0.f, 1.f};
-         // Cross Section's run: the side in front cleared, the cut capped, then the vertices behind the plane deleted.
          const auto section_id = Cleared(f, Capped(f, Bisected(f, id, point, normal, PlaneSideKind::Positive), point, normal), point, normal, PlaneSideKind::Negative);
          return std::pair{std::optional{PlanarLoops(f.Get(section_id))}, polygons};
      },
@@ -513,7 +502,6 @@ const std::array<PolygonRow, 10> PolygonRows{{
     {"union", RegionBoolean<RegionFill::Union, manifold::OpType::Add>, false},
     {"difference", RegionBoolean<RegionFill::Difference, manifold::OpType::Subtract>, false},
     {"intersection", RegionBoolean<RegionFill::Intersection, manifold::OpType::Intersect>, false},
-    // Both polygons in one record fill where either winds positive.
     {"positive fill", [](GeometryFixture &f, Random &rng) {
          const auto [a, b] = RandomPolygonPair(rng);
          MeshData joined = a.first;
@@ -522,7 +510,7 @@ const std::array<PolygonRow, 10> PolygonRows{{
          return std::pair{RegionLoops(f.Scene, std::array{RegionTask{PlaneAt({}, {0.f, 0.f, 1.f}), {RegionOperand{both}}, RegionFill::Positive}}).front(), manifold::CrossSection{manifold::Polygons{a.second, b.second}}.ToPolygons()};
      },
      false},
-    // The silhouette along z is the loops of halfedges whose face faces +z and whose opposite face does not, filled where they wind positive, which is manifold's projection.
+    // Project +z-facing boundaries against adjacent non-facing triangles and fill positive winding as in Manifold.
     {"projection", [](GeometryFixture &f, Random &rng) {
          const auto id = f.Create(Placed(rng.Shape(true), rng.Placement()));
          return std::pair{RegionLoops(f.Scene, std::array{RegionTask{PlaneAt({}, {0.f, 0.f, 1.f}), {RegionOperand{.Record = id, .Silhouette = true}}, RegionFill::Positive}}).front(), manifold::CrossSection{ToManifold(f.Get(id)).Project()}.ToPolygons()};
@@ -545,7 +533,7 @@ const std::array<PolygonRow, 10> PolygonRows{{
          return std::pair{tasks.empty() ? std::nullopt : std::optional{PlanarLoops(f.Get(id))}, manifold::CrossSection::Hull(polygons).ToPolygons()};
      },
      false},
-    // Prisms over two regions sum to a prism over their plane sum, whose middle slice is that sum.
+    // The middle slice of the prism sum equals the planar sum.
     {"region sum", [](GeometryFixture &f, Random &rng) {
          const auto [a_data, a_polygon] = RegularPolygon(6u + 2u * rng.Below(4u), {rng.Uniform(-.3f, .3f), rng.Uniform(-.3f, .3f)}, rng.Uniform(.8f, 1.2f), rng.Uniform(0.f, 6.28f), true);
          const auto [b_data, b_polygon] = RegularPolygon(4u + 2u * rng.Below(3u), {}, rng.Uniform(.1f, .25f), rng.Uniform(0.f, 6.28f));
@@ -555,12 +543,12 @@ const std::array<PolygonRow, 10> PolygonRows{{
          return std::pair{sum ? std::optional{PlanarLoops(f.Get(*sum))} : std::nullopt, manifold::CrossSection{prism.Slice(1.0)}.ToPolygons()};
      },
      true},
-    // The brush is symmetric about the origin, so eroding by it or by its reflection is the same.
+    // Reflection preserves this origin-symmetric brush.
     {"region difference", [](GeometryFixture &f, Random &rng) { return Eroded(f, rng, RegularPolygon(4u + 2u * rng.Below(3u), {}, rng.Uniform(.1f, .25f), rng.Uniform(0.f, 6.28f))); }, false},
     {"region difference off origin", [](GeometryFixture &f, Random &rng) { return Eroded(f, rng, RegularPolygon(4u + 2u * rng.Below(3u), {rng.Uniform(.1f, .2f), rng.Uniform(-.2f, -.1f)}, rng.Uniform(.1f, .2f), rng.Uniform(0.f, 6.28f))); }, false},
 }};
 
-// A tetrahedron of the cylinder primitive's orientation whose base is pushed in to a point on its axis below its vertex average.
+// Indent the tetrahedron's base along its axis below the vertex average, preserving cylinder orientation.
 MeshData Dented(const Transform &t) {
     MeshData data;
     for (uint32_t i = 0u; i < 3u; ++i) data.Positions.emplace_back(__cospi(2.f * float(i) / 3.f), 0.f, __sinpi(2.f * float(i) / 3.f));
@@ -572,7 +560,6 @@ MeshData Dented(const Transform &t) {
     for (auto &p : data.Positions) p = t.P + t.R * (t.S * p);
     return data;
 }
-// One vertex of each connected component of the solid's surface.
 std::vector<manifold::vec3> ComponentPoints(const manifold::Manifold &solid) {
     const auto gl = solid.GetMeshGL64();
     std::vector<uint64_t> parent(gl.NumVert());
@@ -590,9 +577,9 @@ std::vector<manifold::vec3> ComponentPoints(const manifold::Manifold &solid) {
     }
     return points;
 }
-// Manifold's sum unites its sweep with its first operand in place.
-// That is the sum of a non-convex x and a y whose surface is one component around the origin, once it unites y moved to a point of each surface component of x.
-// So each piece of y sums moved to hold its vertex average, which one surface component of the piece must hold, and unites moved to one vertex of each surface component of x.
+// Manifold combines the sweep with the first operand.
+// Center each connected brush piece at its vertex average inside the piece.
+// Include a translated brush copy at one vertex per surface component of the first operand to complete the nonconvex sum.
 manifold::Manifold ReferenceSum(const manifold::Manifold &x, const manifold::Manifold &y) {
     manifold::Manifold sum;
     for (const auto &piece : y.Decompose()) {
@@ -604,8 +591,7 @@ manifold::Manifold ReferenceSum(const manifold::Manifold &x, const manifold::Man
     }
     return sum;
 }
-// A Minkowski result of fixed operands.
-// A sum's reference is the reference sum, and an erosion's is the complement, inside a box the brush stays within, of the reference sum of the source's complement with the reflected brush.
+// Compute reference erosion by complementing the sum of the source complement and reflected brush within a box enclosing the brush.
 struct MinkowskiRow {
     std::string_view Name;
     MeshData First, Second;
@@ -614,13 +600,13 @@ struct MinkowskiRow {
 std::vector<MinkowskiRow> MinkowskiRows() {
     Random rng{std::mt19937{1u}};
     const auto tetrahedron = [](float radius, float height) { return primitive::Cylinder{.Radius = radius, .Height = height, .TopRadius = 0.f, .Slices = 3}; };
-    // The two tetrahedra's vertex average lies in neither of them, and the hulls of the sweep meet in coplanar faces within the tie tolerance.
+    // The combined vertex average lies outside both tetrahedra and the swept hulls meet within the coplanar tie tolerance.
     auto pair = primitive::CreateMesh(tetrahedron(.1f, .2f)).Data;
     Append(pair, Placed(tetrahedron(.1f, .2f), {.P = {0.f, 0.f, .3f}}));
     // With the second tetrahedron along x, two of the hulls also share an edge where coplanar faces of each meet from opposite sides.
     auto pair_along_x = primitive::CreateMesh(tetrahedron(.1f, .2f)).Data;
     Append(pair_along_x, Placed(tetrahedron(.1f, .2f), {.P = {.3f, 0.f, 0.f}}));
-    // The cavity is a small reversed tetrahedron at the source's insphere center, which the brush's interior can hold.
+    // The brush can enclose the reversed tetrahedral cavity at the source's insphere center.
     auto cavity = Placed(tetrahedron(.05f, .1f), {.P = {0.f, -.96f, 0.f}, .R = rng.Rotation()});
     for (uint32_t face = 0u; face < cavity.FaceCount(); ++face) std::reverse(cavity.FaceCorners.begin() + cavity.FaceStart(face), cavity.FaceCorners.begin() + cavity.FaceStart(face) + cavity.FaceSize(face));
     auto hollow = primitive::CreateMesh(tetrahedron(3.f, 4.f)).Data;
@@ -659,15 +645,14 @@ void RegisterManifoldOracleTests() {
             };
         }
     };
-    // Coincident placements put faces and vertices on each other's planes, which random placements never do.
-    // A boolean with an open input plans nothing.
+    // Use coincident placements for exact coplanarity absent from random cases.
+    // Open Boolean inputs must produce no plan.
     "booleans of coincident solids match manifold"_test = [] {
         GeometryFixture f;
         const std::array<std::pair<std::string_view, MeshData>, 8> seconds{{
             {"overlapping", Placed(primitive::Cube{}, {.P = vec3{1.f}})},
             {"sphere", Placed(primitive::UVSphere{.Radius = .75f}, {.P = {1.f, 0.f, 0.f}})},
             {"flush", Placed(primitive::Cube{}, {.P = {2.f, 0.f, 0.f}})},
-            // The cubes share an edge, where coplanar faces of each meet from opposite sides.
             {"edge", Placed(primitive::Cube{}, {.P = {2.f, 2.f, 0.f}})},
             {"offset", Placed(primitive::Cube{}, {.P = {2.f, .5f, .5f}})},
             {"disjoint", Placed(primitive::Cube{}, {.P = {5.f, 0.f, 0.f}})},
@@ -686,7 +671,7 @@ void RegisterManifoldOracleTests() {
         expect(!BooleanTask(f.Get(cube), f.Get(quad), BooleanOperation::Union, mat3{1.f}, vec3{0.f}).has_value());
         expect(!BooleanTask(f.Get(quad), f.Get(cube), BooleanOperation::Intersection, mat3{1.f}, vec3{0.f}).has_value());
     };
-    // The hulls of two adjacent triangles swept by a cube share the swept edge's faces exactly, which only the moved-vertex ties resolve.
+    // Adjacent swept triangles share identical faces along their common edge and require the moved-vertex tie rule.
     "unions of adjacent sweep hulls match manifold"_test = [] {
         GeometryFixture f;
         const auto brush = primitive::CreateMesh(primitive::Cube{}).Data;
@@ -755,13 +740,13 @@ void RegisterManifoldOracleTests() {
             for (size_t i = 0; i < std::min(actual.size(), expected.size()); ++i) ExpectSame(actual[i], expected[i], Label("part", seed));
         }
     };
-    // Bisect Fill clearing either side keeps the half manifold splits off on the other.
+    // Compare Bisect Fill with the opposite half of Manifold's split.
     "filled bisects match split by plane"_test = [] {
         GeometryFixture f;
         for (uint32_t seed = 0; seed < Seeds; ++seed) {
             Random rng{std::mt19937{seed}};
             const auto placement = rng.Placement();
-            // A plane cut through a non-planar face splits its volume by the face's triangulation, so every face is planar here.
+            // Use planar faces to make cut volumes independent of triangulation.
             const auto data = Placed(rng.Shape(true), placement);
             const auto normal = Normalize(vec3{rng.Uniform(-1.f, 1.f), rng.Uniform(-1.f, 1.f), rng.Uniform(-1.f, 1.f)});
             const auto point = placement.P + vec3{rng.Uniform(-.3f, .3f), rng.Uniform(-.3f, .3f), rng.Uniform(-.3f, .3f)};
@@ -783,7 +768,7 @@ void RegisterManifoldOracleTests() {
             for (const auto record : {id, before}) f.Run({.SourceId = record, .Op = MeshTopologyOp::Subdivide, .Param0 = float(cuts), .Flags = TopologyFlagSelectAll});
             const auto reference = ToManifold(f.Get(id));
             SimplifyGeometry(f.Scene, id, AllHandles(f.Get(id)), 1e-3f, 1.f, [&](const MeshTopologyTask &task) { f.Run(task); });
-            // Manifold promises a vertex subset within the tolerance rather than the smallest one, and its greedy pass leaves some cap vertices that the quadric pass removes.
+            // Manifold guarantees tolerance only and can retain extra cap vertices after greedy simplification.
             const auto actual = ShapeOf(f.Get(id)), simplified = ShapeOf(reference.Simplify(1e-3));
             const auto label = Label(std::format("simplify after {} cuts", cuts), seed);
             expect(test::SimplifiedWithin(f.Get(id), f.Get(before), f.Get(before).FaceCount() - 1u, 1e-3f)) << label << "faces" << f.Get(id).FaceCount() << "of" << f.Get(before).FaceCount();
@@ -862,14 +847,13 @@ void RegisterManifoldOracleTests() {
             expect(actual == test::ManifoldTriangles(loop)) << loop.size() << "corners";
         }
     };
-    // Welding a full revolve's seam leaves one coincident cap as a membrane across the ring, and deleting it gives manifold's revolve.
+    // Remove the coincident internal cap after welding the endpoints of a full revolution to match Manifold.
     "full revolves with a welded seam match revolve"_test = [] {
         GeometryFixture f;
         for (uint32_t seed = 0; seed < Seeds; ++seed) {
             Random rng{std::mt19937{seed}};
             const auto slices = 5u + rng.Below(8), steps = 6u + rng.Below(12);
             const auto offset = rng.Uniform(1.5f, 3.f);
-            // The circle lies in the XZ plane, which is the half plane manifold revolves around Z.
             auto data = primitive::CreateMesh(primitive::Circle{.Segments = slices, .Fill = primitive::FillType::Face}).Data;
             for (auto &p : data.Positions) p.x += offset;
             const auto id = f.Create(std::move(data));
@@ -901,7 +885,7 @@ void RegisterManifoldOracleTests() {
             ExpectSame(ShapeOf(f.Get(id)), ShapeOf(reference), Label("revolve", seed));
         }
     };
-    // Both march the same lattice with linearly interpolated crossings, and manifold also snaps lattice points near the surface onto it, so the two agree in measure.
+    // Compare measures because Manifold additionally snaps nearby lattice points to the surface.
     "level sets match manifold in measure"_test = [] {
         GeometryFixture f;
         for (uint32_t seed = 0; seed < Seeds; ++seed) {
@@ -930,7 +914,7 @@ void RegisterManifoldOracleTests() {
             expect(actual.Euler == reference.Euler) << label << "euler" << actual.Euler << "vs" << reference.Euler;
         }
     };
-    // Booleans of the same hulls place their crossing vertices by their own arithmetic, so the swept results agree in measure.
+    // Compare measures to allow for rounding differences at hull intersections.
     "minkowski sweeps of faces match manifold in measure"_test = [] {
         GeometryFixture f;
         for (uint32_t seed = 0; seed < Seeds; ++seed) {
@@ -941,7 +925,7 @@ void RegisterManifoldOracleTests() {
             expect(sum.has_value()) << Label("torus sum", seed);
             if (sum) ExpectSameMeasures(ShapeOf(f.Get(*sum)), ShapeOf(ToManifold(f.Get(torus)).MinkowskiSum(ToManifold(f.Get(cube)))), Label("torus sum", seed));
             const auto block = f.Create(Placed(primitive::Cube{}, rng.Placement()));
-            // Manifold's own Minkowski difference returns empty for some placements, so the reference is that intersection.
+            // Use the intersection reference because Manifold's Minkowski difference can be empty for these placements.
             const auto offset_cube = f.Create(Placed(primitive::Cube{}, {.P = {.2f, .1f, -.15f}, .R = rng.Rotation(), .S = vec3{.15f}}));
             const auto block_solid = ToManifold(f.Get(block));
             for (const auto [brush, label] : {std::pair{cube, "block difference"}, std::pair{offset_cube, "block difference off origin"}}) {

@@ -26,7 +26,6 @@ struct RenderSamplerSlots {
     uint32_t Silhouette, SceneColor, OverlayColor, Transmission, MotionBlurOutput, Velocity, SceneDepth, DepthPyramid, OutlineOccluderPyramid;
 };
 
-// The screen-space targets and the lazily allocated transmission and motion-blur targets.
 struct RenderTargets {
     struct ScreenT {
         ScreenT(const mtl::Context &, mtl::Extent2D, mtl::BindlessSet &, bool overlays);
@@ -74,7 +73,7 @@ struct RenderTargets {
 
     struct RayTracingResourcesT {
         RayTracingResourcesT(const mtl::Context &, mtl::Extent2D, uint32_t step, uint32_t lobes, bool fast_gi, bool glass, bool coat, bool diffuse_transmission, bool sheen);
-        // Hit and TransmissionHit hold the distance to each lobe's first hit, negative for a miss.
+        // Hit and TransmissionHit store first hit distances per lobe, negative for misses.
         mtl::Texture Radiance, Guide, Hit, Spatial, SpatialInfo, RayData, Incident;
         // Glass shape stores the octahedral normal, roughness and thickness in FP32.
         mtl::Texture ClosureNormal, GlassShape;
@@ -95,62 +94,62 @@ struct RenderTargets {
         std::unique_ptr<OpaqueLayerT> OpaqueLayer;
         std::unique_ptr<VisibilityLayer> FilmLayer;
         // The second closure stores transmission on glass and diffuse on opaque surfaces.
-        // Its weight is present with a second lobe or Fast GI, which read it.
+        // Allocate weights for a second lobe or Fast GI.
         mtl::Texture Transmission, TransmissionHit, SampleBase, Feedback;
         mtl::Texture ReflectionWeight, TransmissionWeight, TransmissionRayData, TransmissionIncident, GlassDirect;
         struct HistoryT {
             mtl::Texture Radiance, MaterialValidity, Moments, Transmission, TransmissionMoments, Geometry, Normal;
         };
-        // With one lobe only the first history holds radiance: each frame's filtered radiance takes the traced radiance's texture, and the two then trade textures.
+        // With one lobe use only the first radiance history and swap it with filtered radiance in the traced texture.
         std::array<HistoryT, 2> History;
-        // The accumulated film, which each frame's accumulation writes over that frame's guide, and the two then trade textures.
+        // Accumulate film over the guide before swapping textures.
         mtl::Texture Film;
-        // The weights of the coat, diffuse transmission and sheen lobes the reflection and diffuse rays carry, and the coat's normal, present when the scene traces them.
+        // Allocate coat, diffuse transmission and sheen weights and the coat normal only for active lobes.
         mtl::Texture CoatWeight, CoatNormal, DiffuseTransmissionWeight, SheenWeight;
         uint32_t Frames{}, SampleIndex{}, JitterIndex{}, HistoryIndex{};
         uint64_t SceneRevision{}, GeometryRevision{};
         mat4 PreviousViewProj{1}, PreviousCameraProj{1};
         float FilmWeight{};
         store::Hash128 ShadingHash{}, LightHash{};
-        // The queue holds the samples of RayCapacity sampled pixels, which each completed frame's count sets.
-        // Sampled is set while a submitted frame counts its sampled pixels.
-        // Overflowed holds whether the last completed frame sampled more pixels than the queue held.
+        // Set RayCapacity from the completed frame's sampled pixel count.
+        // Sampled marks a pending count.
+        // Overflowed records excess samples in the last completed frame.
         mtl::ResidentBuffer Work, RayQueue;
         uint32_t Lobes, RayCapacity;
         bool Sampled{}, Overflowed{};
     };
     std::unique_ptr<RayTracingResourcesT> RayTracing;
 
-    // While raster shading filters shadows: the mean of the refinement frames' shadowed light of sized and area lights and the frame's unshadowed light of them, and what the mean's frames shaded.
+    // For raster shadow filtering, track mean shadowed light and current unshadowed light from sized and area lights.
     struct ShadowResourcesT {
         ShadowResourcesT(const mtl::Context &, mtl::Extent2D);
         mtl::Texture Shadowed, Unshadowed;
-        // The mean of the transparent layers' light over the refinement frames, present while transparent surfaces draw.
+        // Average transparent layer lighting over refinement frames while drawing transparency.
         std::optional<mtl::Texture> Transparent;
-        // The frames recorded since the last restart, of which the means hold the first `RefinementFrames`.
+        // Count frames since restart and average only the first RefinementFrames.
         uint32_t Frames{};
-        bool Refining{true}; // Whether the next stationary frame changes the image
-        // The shading and light hashes, the ray scene's revision and geometry revision, and the camera of the means' frames.
+        bool Refining{true};
+        // Track shading and light hashes, scene and geometry revisions and the camera for these means.
         std::tuple<std::pair<store::Hash128, store::Hash128>, uint64_t, uint64_t, mat4> Shaded{};
     };
     std::unique_ptr<ShadowResourcesT> Shadows;
-    // The scene lights of each screen tile, and the area lights prepared for shadow rays, present while the frame traces them.
+    // Allocate light tiles and prepared area lights for shadow ray tracing.
     std::unique_ptr<mtl::Buffer> LightTiles, PreparedAreaLights;
 
-    // Lazily allocated while a frame lists fragments: the fragment lists, laid out as `FragmentListHeader` describes.
+    // Allocate fragment lists on demand using FragmentListHeader layout.
     struct FragmentListsT {
         std::unique_ptr<mtl::Buffer> Words;
-        uint32_t Entries{}; // The first word of the entries
-        // The entries the lists hold, which a frame starts at one per pixel and each completed frame's listed count sets, up to Limit.
-        // Limit is the most entries whose words, and whose pattern words in a frame with patterns, the largest buffers hold.
-        // Listed is set while a submitted frame lists fragments.
-        // Overflowed holds whether the last completed frame listed more fragments than the lists held.
+        uint32_t Entries{};
+        // Start with one entry per pixel and resize from completed counts up to Limit.
+        // Limit accounts for maximum buffer sizes including pattern words when active.
+        // Listed marks a pending count.
+        // Overflowed records excess fragments in the last completed frame.
         uint32_t Capacity{}, Limit{};
         bool Listed{}, Overflowed{};
     };
     std::unique_ptr<FragmentListsT> Fragments;
 
-    // Lazily allocated while a material in view computes inputs: the pattern words, laid out as `PatternWordsHeader` describes, the list of the pixels the pattern pass covers, and for a ray-traced view the list of ray samples whose first surface computes inputs.
+    // Allocate PatternWordsHeader storage and pixel lists for visible computed inputs plus first-surface sample lists in ray-traced views.
     struct PatternResourcesT {
         PatternResourcesT(const mtl::Context &, mtl::Extent2D, uint32_t ray_samples);
         std::unique_ptr<mtl::Buffer> Words;
@@ -158,31 +157,30 @@ struct RenderTargets {
         std::optional<mtl::ResidentBuffer> Hits; // Laid out as `BufferIndex_PatternHits` describes
         mtl::Texture OpaqueVisibility; // The visibility of the surfaces behind the blended ones that rays draw into visibility
         uint32_t RaySamples;
-        uint32_t Ring; // The first word of the listed ray samples' words
-        uint32_t FragmentWords; // The first word of the listed fragments' words
+        uint32_t Ring;
+        uint32_t FragmentWords;
     };
     std::unique_ptr<PatternResourcesT> Patterns;
 
-    // Without overlays, the targets only overlays, outlines and wires draw into hold one texel.
+    // Allocate a single texel for unused overlay, outline and wire targets to keep bindings valid.
     void SetExtent(const mtl::Context &, mtl::Extent2D, mtl::BindlessSet &, bool overlays);
     // Returns whether the allocation changed.
     bool EnsureTransmissionResources(const mtl::Context &, mtl::Extent2D, bool wanted);
     bool EnsureMotionBlurResources(const mtl::Context &, bool fast);
-    // The fragment lists while `wanted`, and else none.
     FragmentListsT *EnsureFragmentLists(const mtl::Context &, mtl::BufferContext &, bool wanted);
-    // The pattern resources with `stride` words per pixel, per listed ray sample of `ray_samples` and per entry the fragment lists hold, or none for a zero stride.
-    // The lists' limit and capacity shrink to the entries whose words the largest buffer holds.
+    // Reserve stride words per pixel, listed ray sample and fragment entry or release pattern resources for zero stride.
+    // Reduce list capacity and limit to fit the largest buffer.
     PatternResourcesT *EnsurePatternResources(const mtl::Context &, mtl::BufferContext &, uint32_t stride, uint32_t ray_samples);
     enum class FragmentFit : uint8_t {
-        Held, // The lists held every fragment the frame listed.
-        Overflowed, // The lists dropped fragments, and now hold the frame's count.
-        Exhausted, // The lists dropped fragments at their limit.
+        Held,
+        Overflowed,
+        Exhausted,
     };
     // Sizes the fragment lists to the completed frame's listed count, up to their limit.
     // The lists keep their size until the count exceeds it or falls below a quarter of it.
     // An overflow starts the ray accumulation again.
     FragmentFit FitFragmentLists();
-    // Sizes the ray queue to the completed frame's sampled pixel count, and returns whether the frame sampled more pixels than it held.
+    // Size the queue from the completed sample count and return whether it overflowed.
     // The queue keeps its size until the count exceeds it or falls below a quarter of it.
     bool FitRayQueue();
     RayTracingResourcesT &EnsureRayTracingResources(const mtl::Context &, uint32_t step, uint32_t lobes, bool fast_gi, bool glass, bool coat, bool diffuse_transmission, bool sheen);

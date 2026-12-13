@@ -80,7 +80,7 @@ void WaitForRender(state::Registry &r) {
         profile::Resolve(r.Resources.get<const mtl::Context>().Wait(resources.InFlight));
     }
     resources.InFlight = 0u;
-    // A frame whose transparent fragments exceeded its fragment lists, or whose sampled pixels exceeded its ray queue, draws again with storage that holds them.
+    // Redraw after growing overflowed fragment lists or ray queues.
     for (const auto viewport : r.view<Viewport>()) {
         if (r.get<const Viewport>(viewport).Targets.Fragments) {
             const auto fit = r.edit<Viewport>(viewport).Targets.FitFragmentLists();

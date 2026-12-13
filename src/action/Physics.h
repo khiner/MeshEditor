@@ -29,19 +29,18 @@ struct AddTrigger {
 struct RemoveTriggerNodes {
     Target Target{OnActive{}};
 };
-// Marks the targeted ColliderShape as a sensor.
 struct SetTrigger {
     bool Value;
     Target Target{OnActive{}};
 };
 
-// Document-level resources, created with an ordinal name.
+// Assign ordinal names to document resources.
 struct AddPhysicsMaterial {};
 struct AddCollisionSystem {};
 struct AddCollisionFilter {};
 struct AddJointDescription {};
 
-// `Add` appends a missing node or removes all occurrences.
+// Add inserts once and removal clears every occurrence.
 struct ToggleFilterEntity {
     enum class List : uint8_t { Systems,
                                 CollideSystems };
@@ -51,7 +50,6 @@ struct ToggleFilterEntity {
     bool Add;
 };
 
-// Maps a joint item type to its JointDescription vector.
 template<typename T> inline constexpr std::vector<T> JointDescription::*JointVecMember = nullptr;
 template<> inline constexpr std::vector<PhysicsJointLimit> JointDescription::*JointVecMember<PhysicsJointLimit> = &JointDescription::Limits;
 template<> inline constexpr std::vector<PhysicsJointDrive> JointDescription::*JointVecMember<PhysicsJointDrive> = &JointDescription::Drives;

@@ -17,21 +17,19 @@ std::vector<std::string> Tokens(Prim prim, std::string_view name) {
     return *tokens | std::views::transform(&Token::Text) | std::ranges::to<std::vector>();
 }
 
-// The skeleton joint of each joint of a list, or -1 for one the skeleton lacks.
 std::vector<int32_t> JointMap(std::span<const std::string> joints, std::span<const std::string> skeleton_joints) {
     std::map<std::string_view, int32_t> index;
     for (uint32_t j = 0; j < skeleton_joints.size(); ++j) index.emplace(skeleton_joints[j], int32_t(j));
     return joints | std::views::transform([&](const std::string &joint) { const auto found = index.find(joint); return found == index.end() ? -1 : found->second; }) | std::ranges::to<std::vector>();
 }
 
-// The animation's local transform channels of each skeleton joint it animates.
-// UsdSkel computes no pose from an animation without all of translations, rotations and scales.
+// UsdSkel requires translation, rotation and scale channels together.
 void ReadJointChannels(Prim animation, SceneSkeleton &skeleton, const Conversion &C, const StageTime &time, const std::function<void(std::string)> &problem) {
     const auto joints = Tokens(animation, "joints");
     const auto joint_of = JointMap(joints, skeleton.Joints);
     const auto translations = AttributeOf(animation, "translations"), rotations = AttributeOf(animation, "rotations"), scales = AttributeOf(animation, "scales");
     if (!translations || !rotations || !scales || !IsAuthored(*translations) || !IsAuthored(*rotations) || !IsAuthored(*scales)) return;
-    // MeshEditor's attributes hold the keyed fields' values relative to the joints' rest transforms at full precision.
+    // Use custom attributes for full-precision rest-relative keys.
     const auto held = [&](std::string_view name) {
         const auto attribute = AttributeOf(animation, std::format("mesheditor:{}", name));
         return attribute && IsAuthored(*attribute) ? attribute : std::nullopt;
@@ -51,12 +49,12 @@ void ReadJointChannels(Prim animation, SceneSkeleton &skeleton, const Conversion
             kept.push_back(t);
             for (uint32_t a = 0; a < joints.size(); ++a) convert(array->Elements[a], values[a]);
         }
-        // MeshEditor's attribute lists the joints whose field is keyed at its rest value.
+        // Preserve explicit keys at rest.
         const auto at_rest = Tokens(animation, std::format("mesheditor:keyedAtRest:{}", field == ChannelField::Translation ? "translations" : field == ChannelField::Rotation ? "rotations" :
                                                                                                                                                                                 "scales"));
         for (uint32_t a = 0; a < joints.size(); ++a) {
             if (joint_of[a] < 0) continue;
-            // A joint whose samples are its rest transform at the attribute's precision holds its rest transform.
+            // Use rest transforms when samples match at attribute precision.
             const auto &rest = skeleton.Rest[joint_of[a]];
             const auto r = Normalize(rest.R);
             const auto rest_values = rest_relative ? field == ChannelField::Rotation ? std::vector{0.f, 0.f, 0.f, 1.f} : std::vector(3u, field == ChannelField::Scale ? 1.f : 0.f) :
@@ -111,7 +109,7 @@ void ReadBlendShapes(const Stage &stage, const SkinTarget &target, MeshRef mesh,
             if (with_normals) shapes.Targets.NormalDeltas[at] = C.Direction(normals->Elements[i]);
         }
     }
-    // The weights of the skeleton's animation, by blend shape name, and zero for a blend shape it does not weigh.
+    // Map blend weights by name with zero for missing shapes.
     shapes.Targets.DefaultWeights.assign(count, 0.f);
     const auto source = skeleton.Animation.empty() ? std::nullopt : PrimAt(stage, skeleton.Animation);
     const auto weights_attribute = source ? AttributeOf(*source, "blendShapeWeights") : std::nullopt;
@@ -142,7 +140,6 @@ std::optional<SceneSkeleton> ReadSkeleton(std::span<const Prim> chain, std::stri
     const auto n = uint32_t(skeleton.Joints.size());
     skeleton.Names = Tokens(prim, "jointNames");
     if (skeleton.Names.size() != n) skeleton.Names = skeleton.Joints | std::views::transform([](const std::string &joint) { return joint.substr(joint.rfind('/') + 1u); }) | std::ranges::to<std::vector>();
-    // A joint's parent is the joint of its parent path, and a joint without one is a root.
     skeleton.Parents.assign(n, NoJoint);
     std::map<std::string_view, uint32_t> index;
     for (uint32_t j = 0; j < n; ++j) index.emplace(skeleton.Joints[j], j);
@@ -177,7 +174,7 @@ std::optional<SceneSkeleton> ReadSkeleton(std::span<const Prim> chain, std::stri
         skeleton.Rest.push_back(Decompose(C.Transform(rest[j])));
         skeleton.Bind.push_back(C.Transform(bind[j]));
     }
-    // MeshEditor's attributes hold the joints' rest transforms where one differs from its matrix's decomposition.
+    // Prefer preserved rest transforms to rounded matrix decompositions.
     const auto held = [&]<typename T>(std::string_view name) {
         const auto array = GetArray<T>(prim, name);
         return array && array->Elements.size() == n ? std::vector<T>{array->Elements.begin(), array->Elements.end()} : std::vector<T>{};
@@ -187,7 +184,6 @@ std::optional<SceneSkeleton> ReadSkeleton(std::span<const Prim> chain, std::stri
             for (uint32_t j = 0; j < n; ++j) skeleton.Rest[j] = {.P = C.Point(translations[j]), .R = C.Rotation(rotations[j]), .S = C.ScaleFactors(scales[j])};
         }
     }
-    // MeshEditor's attributes hold the joints' constraints.
     for (uint32_t k = 0;; ++k) {
         const auto name = std::format("mesheditor:constraint{}:", k);
         const auto joint = Get<Token>(prim, name + "joint");
@@ -204,7 +200,7 @@ std::optional<SceneSkeleton> ReadSkeleton(std::span<const Prim> chain, std::stri
             .Inverse = matrix ? std::optional{C.Transform(std::bit_cast<Matrix4>(matrix->Rows))} : std::nullopt,
         });
     }
-    // The animation source is inherited down the hierarchy, and the nearest authored one binds.
+    // Inherit the nearest authored animation source.
     for (const auto ancestor : std::views::reverse(chain)) {
         const auto relationship = RelationshipOf(ancestor, "skel:animationSource");
         if (!relationship || !IsAuthored(*relationship)) continue;
@@ -229,16 +225,15 @@ std::set<std::string, std::less<>> BindingReads(const SceneAnimation &animation)
 }
 
 void ReadSkins(const Stage &stage, std::span<const SkeletonBinding> bindings, const std::function<std::optional<MeshRef>(std::string_view)> &mesh_of, const Conversion &C, SceneAnimation &animation, const std::function<void(std::string)> &problem) {
-    // A skin's arrays, fetched on this thread for conversion on a worker.
     struct Job {
         uint32_t Skin;
         Array<int32_t> Indices;
         Array<float> Weights;
-        uint32_t Influences; // Per point
+        uint32_t Influences;
         bool Constant;
-        std::vector<int32_t> JointMap; // Skeleton joint of each of the target's joints, empty when they match
+        std::vector<int32_t> JointMap; // Skeleton index per target joint, empty for matching orders.
         uint32_t JointCount, Points;
-        bool Unmapped{false}; // Weighs a joint the skeleton lacks
+        bool Unmapped{false}; // Influence references a missing joint.
     };
     std::vector<Job> jobs;
     std::set<std::string, std::less<>> skinned;
@@ -266,11 +261,11 @@ void ReadSkins(const Stage &stage, std::span<const SkeletonBinding> bindings, co
                 } else {
                     if (TokenOf(target.Target, "primvars:skel:skinningMethod", "classicLinear") == "dualQuaternion") problem("Dual quaternion skinning imports as linear skinning");
                     const auto joint_count = uint32_t(target.Joints ? target.Joints->size() : skeleton.Joints.size());
-                    // A mesh that several gprims draw takes the joint influences of the first.
+                    // Use the first gprim's influences on shared meshes.
                     if (std::ranges::none_of(animation.Skins, [&](const SceneSkin &skin) { return skin.Mesh == mesh->Mesh; })) {
                         jobs.push_back({uint32_t(animation.Skins.size()), std::move(*index_array), std::move(*weight_array), influences, constant, target.JointMap, joint_count, mesh->Points});
                     }
-                    // MeshEditor's attribute holds the skin's inverse bind matrices, which inverting the bind transforms again rounds.
+                    // Avoid inversion rounding by using preserved inverse bind matrices.
                     const auto inverse_binds = GetArray<Matrix4d>(target.Target, "mesheditor:inverseBindMatrices");
                     animation.Skins.push_back({
                         .Mesh = mesh->Mesh,
@@ -285,7 +280,7 @@ void ReadSkins(const Stage &stage, std::span<const SkeletonBinding> bindings, co
             if (mesh && std::ranges::none_of(animation.BlendShapes, [&](const SceneBlendShapes &shapes) { return shapes.Mesh == mesh->Mesh; })) ReadBlendShapes(stage, target, *mesh, found->second, C, animation, problem);
         }
     }
-    // Each point keeps its influences on the skin's joints in order, and constant influences repeat at every point.
+    // Preserve influence order and repeat constant influences at every point.
     ParallelFor(uint32_t(jobs.size()), [&](uint32_t i) {
         auto &job = jobs[i];
         auto &deform = animation.Skins[job.Skin].Deform;

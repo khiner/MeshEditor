@@ -159,7 +159,7 @@ std::optional<uint32_t> ReadNearestPickedElement(const GpuBuffers &buffers, uint
     return id - 1;
 }
 
-// Visibility mode leaves them out so surfaces alone occlude elements.
+// Only surfaces occlude elements in visibility mode.
 void RecordSelectionVisibility(
     state::Registry &r, const Viewport &viewport, mtl::PassChain &chain, const PixelRect &rect, MeshletRouteMode mode,
     bool exact_edit_geometry = false
@@ -194,7 +194,7 @@ void RunSelectionPass(
         const auto pass = mtl::MakePassDescriptor({}, depth);
         pass->setRenderTargetWidth(extent.Width);
         pass->setRenderTargetHeight(extent.Height);
-        // The pick resolve reads the key an earlier raster wrote, and bindless buffers carry no tracked hazard.
+        // Synchronize the raster key before resolving picks because bindless hazards are untracked.
         const auto encoder = encode::BeginScenePass(chain, pass.get(), "SelectionPass", {{MTL::StageDispatch, MTL::StageVertex | MTL::StageMesh}, {MTL::StageBlit | MTL::StageFragment, MTL::StageFragment}}, extent, slots, buffers, viewport);
         record_draws(encoder, extent, index == 1u);
     }
@@ -319,7 +319,7 @@ void RecordVisibilityObjectSelection(
     );
 }
 
-// `through` rasters every covered surface for an object box instead of the visible surface alone.
+// Include every covered surface in through mode.
 void RenderSelectionPickPass(state::Registry &r, const Viewport &viewport, mtl::PassChain &chain, std::optional<ObjectSelectQuery> object, bool through, state::Entity sound_object = state::Null, std::optional<ElementPickTarget> pick = {}) {
     const auto &sel_slots = r.Resources.get<const SelectionSlots>();
     auto &buffers = r.Resources.get<GpuBuffers>();
@@ -388,7 +388,7 @@ void RunBoxSelectElements(state::Registry &r, state::Entity viewport_entity, std
 
     const profile::CpuScope scope{"RunBoxSelectElements"};
 
-    // A query abandoned by a rejected transaction still contains its words.
+    // A rejected transaction can leave stale query words.
     const auto &query = r.Resources.get<const MeshStore>().Arenas().Query;
     if (const auto count = query.WordCount()) {
         const auto masks = query.Masks.GetMutableSpan<uint32_t>();
@@ -421,7 +421,7 @@ std::optional<uint32_t> RunSoundVerticesVertexPick(state::Registry &r, state::En
     SubmitSelectionPasses(r, [&](mtl::PassChain &chain) {
         RenderSelectionPickPass(r, r.get<const Viewport>(viewport), chain, std::nullopt, false, object_entity, ElementPickTarget{mouse_px, ElementPickRadiusSq(Element::Vertex)});
     });
-    // Sound point pick ids are the mesh's vertex handles, which on a sparse set reach past the vertex count.
+    // Sparse sound vertex IDs are mesh handles and can exceed the vertex count.
     const auto &meshes = r.Resources.get<const MeshStore>();
     return ReadNearestPickedElement(buffers, meshes.Arenas().Vertices.HandleBound(meshes.Get(mesh.GetStoreId()).Vertices));
 }
@@ -441,7 +441,7 @@ void ReserveObjectPicking(state::Registry &r, uint32_t count) {
     slots.SetBuffer(selection.ObjectBoxBitset, *buffers.ObjectBoxBitset);
 }
 
-// A pick reports instance slots, each by its pick ID, the slot plus one.
+// Pick IDs start at one and equal the instance slot plus one.
 uint32_t PrepareObjectQuery(state::Registry &r) {
     const auto slot_count = uint32_t(r.Resources.get<const GpuBuffers>().Instances.Owners.size());
     if (slot_count == 0) return 0;
@@ -468,7 +468,7 @@ std::vector<state::Entity> RunObjectPick(state::Registry &r, state::Entity viewp
     const auto &sel_slots = r.Resources.get<const SelectionSlots>();
     auto &buffers = r.Resources.get<GpuBuffers>();
     const profile::CpuScope scope{"RunObjectPick"};
-    // The high byte rejects stale keys, and the keys clear on first use and whenever the 8-bit epoch wraps.
+    // Reject stale keys by the high byte and clear them on first use and 8-bit epoch wrap.
     if (buffers.ObjectPickEpochTag == 0) {
         std::ranges::fill(buffers.ObjectPickKeys.GetMutableSpan<uint32_t>(), std::numeric_limits<uint32_t>::max());
         buffers.ObjectPickEpochTag = 255;
@@ -595,7 +595,7 @@ void ApplySelection(state::Registry &r, std::span<const SelectionRequest> reques
             meshes.SetSelectionBaseline(id, element, std::move(baseline), summary.ActiveHandle);
         }
         if (replace || rederive) update.Blocks = selected;
-        // Words gain these bits after replacement clears the old source blocks.
+        // Add these bits after replacement clears old source blocks.
         std::vector<std::pair<uint32_t, uint32_t>> additions;
         const auto add = [&](ElementAddress address) { additions.emplace_back(address.Value() / 32u, 1u << (address.Value() % 32u)); };
         WithDomain(meshes.Arenas(), SelectionDomains[source], [&](const auto &arena) {

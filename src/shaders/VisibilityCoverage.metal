@@ -14,8 +14,8 @@ inline float4 VisibilitySampleTexture(
     );
 }
 
-// The instance slot of a covered pixel, which discards an uncovered one.
-// With `blend_coverage`, a blended surface covers only where its alpha is positive.
+// Return the instance slot for covered pixels and discard uncovered pixels.
+// With `blend_coverage`, require positive alpha on blended surfaces.
 inline uint CoveredMeshletSlot(
     const thread Scene &scene, VisibilityShadingPushConstants pc, uint primitive_id,
     float2 pixel, bool front_facing, bool transmission, bool opaque_layer = false, bool motion_layer = false, bool blend_coverage = false
@@ -57,7 +57,7 @@ inline uint CoveredMeshletSlot(
     if (topology == uint(MeshPrimitiveTopology::Point) &&
         length(coverage.PointCoord - float2(0.5f)) > 0.5f) discard_fragment();
     if (alpha_mask) {
-        // A masked material whose pattern computes its alpha as a read of UDIM tiles covers by that read.
+        // Use the sampled UDIM alpha for masked coverage.
         const uint tiled = material.AlphaMode == MaterialAlphaMode::Mask ? TiledAlphaWord(scene, material_index) : 0u;
         float alpha = material.BaseColorFactor.a * coverage.VertexColor.a;
         if (tiled) {

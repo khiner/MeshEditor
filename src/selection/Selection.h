@@ -26,17 +26,17 @@ std::vector<ElementRange> GetElementRangesForSelected(const state::Registry &, s
 
 // Returns the containing armature, or null if the entity is unrelated to an armature.
 state::Entity FindArmatureObject(const state::Registry &, state::Entity);
-// Returns null if no bone is active.
+// Return Null when no bone is active.
 state::Entity FindActiveBone(const state::Registry &);
 
 // The mean world position of the selected vertices of each mesh's transformable primary object.
 vec3 EditSelectionCenter(const state::Registry &);
-// The pivot a transform of the current selection turns and scales about: the selection's center, with the active target's rotation.
+// Use the selection center and the active target's rotation for scaling and rotation.
 StartPivot TransformPivot(const state::Registry &);
 
-// Exclusive select: clears Selected, Active and the placement selections, then selects `e` (null clears everything but Active).
+// Clear object and placement selections and select e exclusively, preserving Active for Null.
 void Select(state::Registry &, state::Entity);
-// Exclusive bone select: clears BoneSelection/BoneActive, then selects `e` (null clears everything).
+// Select e exclusively or clear BoneSelection while preserving BoneActive for Null.
 void SelectBone(state::Registry &, state::Entity);
 
 struct ObjectKind;
@@ -50,7 +50,6 @@ struct BoneHit {
     BoneSel Part{BoneSel::Body};
     bool operator==(const BoneHit &) const = default;
 };
-// A placement of the graph of the geometry the object draws, by its index.
 struct PlacementHit {
     state::EntityRef<ObjectKind> Entity;
     uint32_t Placement{};
@@ -70,8 +69,8 @@ struct ElementHit {
     uint32_t Handle{};
 };
 
-// Resolves the owners of the slots a pick hit to logical targets, collapsing bone parts and object sub-elements.
-// A slot that an Instance shows resolves to the object with the Instance, and a slot of a graph's placement to the placement.
+// Combine bone parts and object sub-elements by target.
+// Resolve Instance slots to the owning object and graph placements to their placement indices.
 std::vector<SelectionHit> ResolveHits(state::Registry &, std::span<const state::Entity> raw, bool bone_mode, bool merge_parts = false);
 
 namespace selection {

@@ -20,8 +20,7 @@ void UpdateContactDynamics(state::Registry &r, state::Entity e) {
     }
     const float baked_scale = std::max(MeanScale(modes->BakedScale), 1e-6f);
 
-    // A dynamic KHR_physics_rigid_bodies body (no density scaling) is authoritative for contact response.
-    // Otherwise the modal mass properties apply, scaled by rho_ratio.
+    // Use unscaled KHR_physics_rigid_bodies mass for dynamic bodies and density-scaled modal mass otherwise.
     MassProperties resolved = *mp;
     double mass_scale = ModalDensityRatio(r, e);
     if (const auto *motion = r.try_get<const PhysicsMotion>(e); motion && IsAuthoritativeDynamicBody(*motion)) {

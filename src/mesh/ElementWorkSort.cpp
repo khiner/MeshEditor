@@ -14,12 +14,10 @@ uint32_t TemporaryWords(uint32_t capacity) { return capacity + 16u * TileCount(c
 uint32_t SortElementWorkWords(uint32_t capacity) { return TemporaryWords(capacity) + sizeof(ElementWorkSortJob) / sizeof(uint32_t); }
 
 void EncodeElementMembershipWork(state::Registry &r, mtl::ComputeChain &chain, std::span<const ElementWorkSeedJob> jobs) {
-    // A job takes a tile per listed block.
     mtl::GatherPass(chain, GetMeshPipelines(r)[MeshPass::ElementWorkSeed], jobs, jobs | std::views::transform(&ElementWorkSeedJob::BlockCount) | std::ranges::to<std::vector>(), MeshElementBlockSize);
 }
 
 namespace {
-// Sorts works whose dispatches cover the largest one's tiles for each work.
 void EncodeSortChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<const ElementWork> work) {
     std::vector<ElementWorkSortJob> jobs;
     uint32_t capacity = 0u;
@@ -28,15 +26,13 @@ void EncodeSortChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<con
         const auto temporary = chain.Scratch.Allocate(TemporaryWords(domain.Capacity));
         jobs.push_back({domain, temporary.Offset});
         capacity = std::max(capacity, domain.Capacity);
-        // Work keys are one-based 256-element block numbers.
-        // Higher radix digits are zero for every key in this domain and need no passes.
+        // One-based 256-element block numbers require only the low radix digits.
         largest_key = std::max(largest_key, TileCount(domain.Count, TileElements));
     }
     ElementWorkSortPushConstants pc{.Jobs = chain.Upload(BytesOf(jobs))};
     const auto &pipelines = GetMeshPipelines(r);
     const auto domains = uint32_t(work.size()), groups = TileCount(capacity, TileElements);
-    // Each pass alternates the order and temporary arrays.
-    // An even number of passes leaves the final order in its canonical array for FinishWork.
+    // Use an even pass count to leave the final order in the canonical array for FinishWork.
     const uint32_t passes = std::max(2u, 2u * ((std::bit_width(largest_key) + 7u) / 8u));
     for (pc.Shift = 0u; pc.Shift < 4u * passes; pc.Shift += 4u) {
         chain.Groups(pipelines[MeshPass::ElementWorkHistogram], pc, groups, 256u, domains);
@@ -46,7 +42,7 @@ void EncodeSortChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<con
     chain.Groups(pipelines[MeshPass::ElementWorkFinish], pc, 1u, 256u, domains);
 }
 
-// Sorts the works in chunks whose covered tiles stay within twice their own tiles, each within a grid's depth.
+// Limit chunk depth to the grid depth and padded tile count to twice the active count.
 void EncodeSortChunks(state::Registry &r, mtl::ComputeChain &chain, std::span<const ElementWork> work) {
     constexpr size_t MaxDepth{65535u};
     constexpr uint64_t SlackTiles{64u};

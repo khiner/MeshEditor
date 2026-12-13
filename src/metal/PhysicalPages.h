@@ -9,8 +9,8 @@ class Buffer;
 class Heap;
 } // namespace MTL
 
-// Canonical buffers and page clones map physical pages of this size, so a buffer holding any bytes holds at least one.
-// Metal maps a buffer page by page, which a larger page makes faster for a large buffer.
+// Any nonempty canonical buffer or clone requires at least one page.
+// Larger pages reduce mapping overhead for large buffers.
 inline constexpr uint64_t PhysicalPageBytes = 64u << 10;
 
 namespace mtl {
@@ -20,8 +20,7 @@ struct PhysicalPageSlab;
 inline constexpr uint32_t PhysicalSlabPages = 64u;
 inline constexpr uint64_t PhysicalSlabBytes = PhysicalPageBytes * PhysicalSlabPages;
 
-// A reference owns one physical page independently of any arena mapping.
-// Keep the reference until GPU commands using the page have completed.
+// Retain page references independently of arena mappings until GPU commands finish.
 struct PhysicalPage {
     ~PhysicalPage();
     PhysicalPage(const PhysicalPage &) = delete;
@@ -40,7 +39,7 @@ private:
 };
 using PhysicalPageRef = std::shared_ptr<PhysicalPage>;
 
-// The available-slab list is intrusive: allocating/releasing a page never searches other slabs.
+// Use an intrusive list to avoid searching slabs on allocation and release.
 // Empty slabs are reused until trimming at a GPU idle point.
 struct PhysicalPagePool : std::enable_shared_from_this<PhysicalPagePool> {
     explicit PhysicalPagePool(const Context &ctx) : Ctx(ctx) {}

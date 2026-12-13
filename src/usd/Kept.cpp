@@ -6,9 +6,7 @@
 
 namespace usd {
 namespace {
-// Prim metadata that composition consumes or that the load maps.
 constexpr std::string_view MappedPrimFields[]{"specifier", "typeName", "apiSchemas", "references", "payload", "inherits", "specializes", "variantSetNames", "variantSelection", "variants", "clips", "clipSets", "instanceable", "active", "displayName"};
-// Property metadata held in a kept property's own fields.
 constexpr std::string_view PropertyFields[]{"typeName", "custom", "variability", "default", "timeSamples", "connectionPaths", "targetPaths", "spline"};
 
 using Names = std::span<const std::string_view>;
@@ -44,11 +42,9 @@ constexpr std::string_view SkeletonNames[]{"joints", "bindTransforms", "restTran
 constexpr std::string_view SkelAnimationNames[]{"joints", "translations", "rotations", "scales", "blendShapes", "blendShapeWeights"};
 constexpr std::string_view BlendShapeNames[]{"offsets", "normalOffsets", "pointIndices"};
 constexpr std::string_view SkelBindingNames[]{"skel:skeleton", "skel:animationSource", "skel:joints", "skel:blendShapes", "skel:blendShapeTargets", "primvars:skel:jointIndices", "primvars:skel:jointWeights", "primvars:skel:geomBindTransform", "primvars:skel:skinningMethod"};
-// The property names each prim type maps beyond its API schemas' and a gprim's.
 constexpr std::pair<std::string_view, Names> TypeNames[]{{"Mesh", MeshNames}, {"BasisCurves", CurveNames}, {"Points", PointNames}, {"Cube", CubeNames}, {"Sphere", SphereNames}, {"Cylinder", AxialNames}, {"Cone", AxialNames}, {"Capsule", AxialNames}, {"Cylinder_1", TwoRadiiNames}, {"Capsule_1", TwoRadiiNames}, {"Plane", PlaneNames}, {"Camera", CameraNames}, {"DistantLight", DistantNames}, {"SphereLight", SphereLightNames}, {"RectLight", RectNames}, {"DiskLight", DiskNames}, {"CylinderLight", CylinderLightNames}, {"DomeLight", DomeNames}, {"DomeLight_1", DomeNames}, {"PointInstancer", InstancerNames}, {"Skeleton", SkeletonNames}, {"SkelAnimation", SkelAnimationNames}, {"BlendShape", BlendShapeNames}, {"PhysicsScene", PhysicsSceneNames}, {"PhysicsCollisionGroup", GroupNames}};
 constexpr std::string_view InterpretedApis[]{"MaterialBindingAPI", "ShapingAPI", "SkelBindingAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "PhysicsFilteredPairsAPI"};
 
-// The property names a prim's type and API schemas map.
 struct Mapping {
     std::string Type;
     std::vector<std::string> Apis, Ops;
@@ -64,10 +60,10 @@ struct Mapping {
         if (std::ranges::any_of(Lists, [&](Names names) { return std::ranges::contains(names, name); })) return true;
         if (IsPhysicsJoint(Type) && (name.starts_with("limit:") || name.starts_with("drive:"))) return true;
         if (Group && name.starts_with("collection:colliders:")) return true;
-        // A dome's light link is kept, since its light reaches every surface.
+        // Preserve dome links because MeshEditor illuminates every surface with the dome.
         if ((Light || Dome) && name.starts_with("collection:shadowLink:")) return true;
         if (Light && name.starts_with("collection:lightLink:")) return true;
-        // Numeric primvars become the attributes of a point-based gprim or of the gprims below that inherit them, and string and token primvars are kept.
+        // Map numeric primvars to point-based gprims through inheritance and preserve string and token primvars separately.
         if (Primvars && name.starts_with("primvars:")) {
             const auto value_name = name.ends_with(":indices") ? name.substr(0, name.size() - 8u) : name;
             const auto attribute = AttributeOf(Owner, value_name);
@@ -114,7 +110,7 @@ Mapping MappingOf(Prim prim) {
     return m;
 }
 
-// The value as authored, with each asset path that resolves replaced by the path it resolves to, which resolves from any layer.
+// Resolve asset paths before moving values between layers.
 Value Anchored(Value value) {
     for (size_t i = 0; i < value.Resolved.size() && i < value.Texts.size(); ++i) {
         if (!value.Resolved[i].empty()) value.Texts[i] = std::move(value.Resolved[i]);
@@ -148,7 +144,7 @@ KeptPrim Keep(Prim prim, std::span<const std::string> property_names, bool unrea
         if (!interpreted) kept.ApiSchemas.push_back(api);
     }
     kept.Metadata = MetadataOf(prim, MappedPrimFields);
-    // A point instancer's load leaves out the instances `inactiveIds` deactivates.
+    // Skip instances listed in inactiveIds.
     if (mapping.Type == "PointInstancer") kept.Metadata.erase("inactiveIds");
     for (const auto &name : property_names) {
         if (mapping.Maps(name)) continue;

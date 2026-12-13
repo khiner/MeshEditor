@@ -3,7 +3,6 @@
 #include "Field.h"
 #include "ui/UiSchema.h"
 
-// Editor chrome sizes shared across windows.
 struct InterfaceTheme {
     float IconButtonRounding{4};
     numeric::vec2 ToolButtonSize{36, 30}, HeaderButtonSize{20, 20};

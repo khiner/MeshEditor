@@ -33,14 +33,13 @@
 namespace {
 using numeric::Radians;
 
-// The scene's measurements are those of Blender's preview.blend, in its Z-up frame with negative Y forward.
+// Match Blender preview.blend measurements in Z-up coordinates with negative Y forward.
 constexpr vec3 YUp(vec3 v) { return {v.x, v.z, -v.y}; }
 quat YUpRotation(vec3 euler_degrees) { return AngleAxis(-std::numbers::pi_v<float> / 2.f, vec3{1, 0, 0}) * FromEulerAngles(Radians(euler_degrees)); }
 
-// The material of a shape file whose faces draw the previewed material.
 constexpr std::string_view SubjectMaterial{"Preview"};
 
-// A two meter floor of twenty checks a side, each a face with its color at its corners, as the checker texture of Blender's floor colors it.
+// Match Blender's two-meter floor with 20 checks per side and per-corner colors.
 MeshSource Floor() {
     constexpr uint32_t Checks = 20u;
     constexpr float Check = 2.f / Checks;
@@ -60,8 +59,7 @@ MeshSource Floor() {
     return floor;
 }
 
-// Loads the shape's file as one object.
-// Its faces of the subject material draw the previewed material, and each other face draws its material's color on the default record.
+// Use the preview material on subject faces and the default record with face colors elsewhere.
 MaterialPreviewScene::ShapeObject LoadShape(state::Registry &b, PreviewShape shape, state::Entity scene) {
     // A shape's file has the name of its label without spaces.
     std::string name{field::EnumLabel(shape)};
@@ -87,7 +85,6 @@ MaterialPreviewScene::ShapeObject LoadShape(state::Registry &b, PreviewShape sha
     return object;
 }
 
-// Builds the preview registry with the floor, the lights and the view of Blender's preview scene.
 void Build(state::Registry &r, MaterialPreviewScene &preview) {
     preview.R.reset(new state::Registry);
     auto &b = *preview.R;
@@ -97,12 +94,11 @@ void Build(state::Registry &r, MaterialPreviewScene &preview) {
     action::io::Apply(b, action::io::LoadEmptyScene{});
     ProcessComponentEvents(b);
     preview.Viewport = FirstViewport(b);
-    // A preview draws no overlay, outline or wire.
     b.edit<Viewport>(preview.Viewport).Overlays = false;
     const auto scene = SceneOf(b, preview.Viewport);
     constexpr auto Unselected = MeshObjectCreateInfo::SelectBehavior::None;
     preview.Floor = AddMesh(b, CreateMesh(b, Floor()).StoreId, {.Name = "Floor", .Select = Unselected, .Scene = scene}).second;
-    // Blender's watts of an area light are this renderer's lumens, since both divide the flux by pi times the area.
+    // Use Blender area light watts as lumens here because both renderers divide flux by π times area.
     AddLight(b, {.Name = "SquaredLight", .Transform = {.P = YUp(vec3{-1.0845f, -.5092f, .466f}), .R = YUpRotation(vec3{-9.86f, -76.24f, 35.11f})}, .Select = Unselected, .Scene = scene}, SceneLight{.Intensity = 8.f, .Type = LightType::Rectangle, .Size = {.4f, .4f}});
     AddLight(b, {.Name = "CircularLight", .Transform = {.P = YUp(vec3{.9256f, -1.1602f, 1.0034f}), .R = YUpRotation(vec3{22.21f, 55.36f, -23.f})}, .Select = Unselected, .Scene = scene}, SceneLight{.Intensity = 54.978f, .Type = LightType::Ellipse, .Size = {.33f, .33f}});
     // A 100 mm lens on a 32 mm sensor.
@@ -114,12 +110,11 @@ void Build(state::Registry &r, MaterialPreviewScene &preview) {
         display.ViewportShading = display.FillMode = ViewportShadingMode::Rendered;
         display.ShowOverlays = false;
         display.RayTracing.Enabled = true;
-        // A traced diffuse bounce carries the floor's light to the faces the lights do not reach.
+        // Trace a diffuse bounce to illuminate unlit faces from the floor.
         display.RayTracing.Diffuse = DiffuseLighting::RayTraced;
     });
 }
 
-// Replaces the scene's shape with the one asked for.
 void SetShape(MaterialPreviewScene &preview, PreviewShape shape) {
     if (preview.Shape && preview.Shape->Shape == shape) return;
     auto &b = *preview.R;
@@ -142,12 +137,12 @@ const mtl::Texture *ShowMaterialPreview(state::Registry &r, state::Entity materi
     auto &b = *preview->R;
     b.Resources.get<FrameState>().DisplayFramebufferScale = r.Resources.get<const FrameState>().DisplayFramebufferScale;
     if (b.get<const ViewportPanel>(preview->Viewport).Extent != extent) b.patch<ViewportPanel>(preview->Viewport, [&](ViewportPanel &panel) { panel.Extent = extent; });
-    // The image the UI draws this frame holds its size from here on, and the frame's submission fills it.
+    // Fix the preview size before this frame's submission renders the UI image.
     const bool sized = SyncViewportRenderResources(b, preview->Viewport, RenderExtentPx(b, preview->Viewport));
     preview->Asked = MaterialPreviewScene::Subject{material, {path.begin(), path.end()}};
     const auto &viewport = b.get<const Viewport>(preview->Viewport);
     const auto &image = viewport.Targets.Screen->FinalColorImage;
-    // A viewport that changes its display records nothing for a frame, and a new image then shows as empty.
+    // A display change skips one frame and would leave a new image empty.
     if (sized) {
         const auto &ctx = b.Resources.get<const mtl::Context>();
         auto command = ctx.Begin();
@@ -159,8 +154,8 @@ const mtl::Texture *ShowMaterialPreview(state::Registry &r, state::Entity materi
         }
         ctx.Commit(std::move(command));
     }
-    // Another display is the lit material in place of a node's value, or Solid, which is no preview of the subject.
-    // A compile that has ended by the frame after it began shows no spinner.
+    // Avoid substituting a lit material or Solid view for the selected node.
+    // Skip the spinner if compilation finishes by the following frame.
     const bool waits = viewport.Compiling && viewport.Shading.Display != b.get<const ViewportDisplay>(preview->Viewport);
     return waits && GetPipelines(b).Main.Compiler.Compiling() ? nullptr : &image;
 }
@@ -170,7 +165,7 @@ void SubmitMaterialPreview(state::Registry &r) {
     if (!preview) return;
     auto subject = std::exchange(preview->Asked, std::nullopt);
     if (!subject || !r.valid(subject->Material) || !r.all_of<Material>(subject->Material)) {
-        // A preview no frame shows holds no ray tracing targets, and draws its subject anew when a frame next shows it.
+        // Release ray targets for hidden previews and redraw on next display.
         if (std::exchange(preview->Shown, std::nullopt)) {
             auto &b = *preview->R;
             WaitForRender(b);
@@ -186,7 +181,7 @@ void SubmitMaterialPreview(state::Registry &r) {
     const auto *world = settings.World && active != state::Null ? r.try_get<const ImageLight>(SceneOf(r, active)) : nullptr;
     MaterialPreviewScene::Drawn drawn{std::move(*subject), settings, world ? std::optional{*world} : std::nullopt, graph::MaterialsRevision(r)};
     if (preview->Shown != drawn) {
-        // A node's value draws alone as the default record's base color, without lighting.
+        // Show node output as unlit base color on the default record.
         const bool value = !drawn.Subject.Path.empty();
         SetShape(*preview, drawn.Settings.Shape);
         if (value) Hide(b, preview->Floor);

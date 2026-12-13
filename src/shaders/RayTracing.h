@@ -12,20 +12,20 @@ using namespace raytracing;
 
 constant bool TexturesConstant [[function_constant(uint(PbrFeature::Textures))]];
 constant bool UvSetsConstant [[function_constant(uint(PbrFeature::UvSets))]];
-// The texture coordinate sets a shaded surface reads: 0, 1 or 4 by the Textures and UvSets features, and 4 in a pipeline that sets no features.
+// Select 0, 1 or 4 coordinate sets by Textures and UvSets and use 4 for unspecialized pipelines.
 constant uint ShadedUvSets = !is_function_constant_defined(TexturesConstant) ? 4u : !TexturesConstant ? 0u :
     UvSetsConstant                                                                                    ? 4u :
                                                                                                         1u;
 constant bool TextureChannelsConstant [[function_constant(uint(PbrFeature::TextureChannels))]];
-// Whether a shaded surface reads each scalar texture's own channel and the metallic and opacity textures, by the TextureChannels feature, and true in a pipeline that sets no features.
-// Otherwise it reads glTF's packing: metallic beside roughness, opacity in the base color texture, and each scalar in glTF's channel.
+// Enable separate channels and metallic and opacity textures with TextureChannels or unspecialized pipelines.
+// Otherwise use glTF channels with metallic in roughness and opacity in base color.
 constant bool ReadsChannels = !is_function_constant_defined(TextureChannelsConstant) || TextureChannelsConstant;
 constant bool EnableIridescence [[function_constant(uint(PbrFeature::Iridescence))]];
 constant bool EnableOpenPbr [[function_constant(uint(PbrFeature::OpenPbr))]];
 constant bool EnableTiledAlpha [[function_constant(uint(PbrFeature::TiledAlpha))]];
 constant bool EnableAlphaBlend [[function_constant(uint(PbrFeature::AlphaBlend))]];
 
-// A material's thin film weight and its thickness in nanometers, from its weight and thickness in the material's units.
+// Return thin film thickness in nanometers.
 // A film without thickness has no weight.
 inline float2 ThinFilmOf(device const PBRMaterial &m, float weight, float thickness) {
     // OpenPBR's thin film thickness is in micrometers.
@@ -35,8 +35,8 @@ inline float2 ThinFilmOf(device const PBRMaterial &m, float weight, float thickn
 
 // Entry 0 of the intersection functions is `RayHitAccepted`.
 using RayIntersections = intersection_function_table<triangle_data, instancing>;
-// What a ray meets: the nearest accepted triangle, optionally passing surfaces that transmit light, or in one traversal the layers a shadow ray gathers.
-// A ray gathering past glass leaves the glass layers that transmit light to a later walk, which meets those layers alone.
+// Return the nearest accepted triangle, optionally skipping transmissive surfaces, or gather shadow layers in one traversal.
+// Defer transmitting glass layers to a separate traversal.
 enum class RayHitMode : uint {
     Nearest,
     SkipTransmission,
@@ -44,14 +44,14 @@ enum class RayHitMode : uint {
     GatherPastGlass,
     Glass,
 };
-// A struct that holds a ray handle has no padding, since the GPU code reads the unwritten bytes of such a struct.
+// Avoid padding in structs containing ray handles because GPU reads include unwritten bytes.
 #pragma clang diagnostic push
 #pragma clang diagnostic error "-Wpadded"
 struct RayGeometry {
     instance_acceleration_structure Acceleration;
     device const RayTracingInstance *Instances;
     RayIntersections Intersections;
-    // The instance mask bits a ray meets in its low word, which a light's shadow rays clear for the link cells its shadow link excludes.
+    // Clear excluded link cells in the low instance mask word for shadow rays.
     ulong Mask = ~0u;
 };
 struct RayScene {
@@ -63,7 +63,7 @@ struct RayScene {
     texture2d<float, access::read> Feedback, HistoryGeometry, HistoryNormal;
     texture2d<uint, access::read> HistoryMaterial;
     device const RayMotionTransform *Motion;
-    // Nonzero when the history holds earlier frames, and when its surfaces move by the motion records.
+    // HistoryValid marks prior frames and ApplyMotion enables surface motion from the motion records.
     ulong HistoryValid = 0u, ApplyMotion = 0u;
     float4x4 PreviousViewProj;
     float4x4 PreviousClipToWorld;
@@ -72,18 +72,14 @@ struct RayScene {
     float4x4 ClipToWorld;
     RayGeometry Geometry(uint mask = ~0u) const { return {Acceleration, Instances, Intersections, mask}; }
 };
-// What `RayHitAccepted` tests the triangles a ray crosses against.
 struct RayHitFilter {
-    // The members of the scene, which a payload holds by address.
     device const BindlessSet *B;
     constant SceneViewUBO *View;
     constant ViewportThemeUbo *Theme;
     constant WorkspaceLights *Workspace;
     RayGeometry Geometry;
-    // What the ray meets.
     RayHitMode Mode;
-    // The sum of -log2 of the uncovered parts of the blended layers a gathering ray passed, in RayDepthUnit steps.
-    // An integer sum is the same in any traversal order.
+    // Sum −log2 of uncovered fractions in integer RayDepthUnit steps for order independence.
     uint Depth;
     // The instance and primitive of a triangle the ray passes through, or invalid for none.
     uint2 Passed;
@@ -102,9 +98,9 @@ inline RayTriangle ResolveRayTriangle(const thread Scene &scene, const thread Ra
     const MeshRecord mesh = scene.MeshRecords(scene.View.MeshRecordSlot)[instance.Mesh];
     return {ComposeDraw(mesh, instance, mapping.InstanceSlot, uint(MeshPrimitiveTopology::Triangle)), mapping.Triangles[primitive_id], instance.ObjectId};
 }
-// The word of the pattern records that holds the material's computed alpha a ray reads as data, and zero for none.
+// Return the computed alpha word index or zero for no direct alpha.
 inline uint RayTiledAlphaWord(const thread Scene &scene, uint material) { return EnableTiledAlpha ? TiledAlphaWord(scene, material) : 0u; }
-// The alpha at a point of a ray's triangle whose material's pattern computes it as a read of UDIM tiles, times the vertex color's alpha.
+// Multiply pattern UDIM alpha by interpolated vertex alpha.
 inline float RayTiledAlpha(const thread Scene &scene, const thread RayTriangle &hit, float2 barycentric, uint material, uint word) {
     const TiledAlphaRead tiled = TiledAlphaOf(scene, material, word);
     const thread DrawData &draw = hit.Draw;
@@ -141,7 +137,7 @@ __attribute__((noinline)) DecodedSurface DecodeRaySurface(const thread Scene &sc
         const uint corner = TriangleCornerHandle(scene.B, draw.TriangleSlot, draw.Connectivity, hit.Triangle, i);
         return TransformVertex(scene, draw, corner, corner, scene.CornerVertex(draw, corner), true, true, false, float3(0.0f), ShadedUvSets);
     };
-    // Each corner is initialized by a constant index, since filling the array in a loop is slower and makes ray results differ between runs.
+    // Use constant corner indices for faster execution and repeatable ray results.
     const MeshVaryings corners[3] = {varyings(0u), varyings(1u), varyings(2u)};
     const float3 weights = float3(1.0f - bary.x - bary.y, bary);
     DecodedSurface result{};
@@ -200,7 +196,7 @@ inline bool RayOpaqueFeedback(const thread Scene &scene, const thread RayScene &
     const float3 outgoing = scene.View.ScreenPixelScale < 0.0f ? transpose(scene.View.ViewRotation.Unpack()) * float3(0, 0, 1) : float3(scene.View.CameraPosition) - position;
     return RayOpaqueFeedback(rt.OpaqueRadiance, rt.OpaqueGeometry, rt.OpaqueNormal, rt.OpaqueIdentity, scene.View.ViewProj.Unpack(), rt.ClipToWorld, outgoing, position, direction, mapping.InstanceSlot, mapping.Triangles[primitive], material, light, normal);
 }
-// A traced surface, and the instance, primitive and barycentric coordinates DecodeRaySurface decodes it from, which a cached surface has none of.
+// Cached surfaces omit instance, primitive and barycentric inputs to DecodeRaySurface.
 struct RayHit {
     DecodedSurface Surface;
     uint4 Identity;
@@ -213,7 +209,7 @@ inline RayHitFilter MakeRayHitFilter(const thread Scene &scene, const thread Ray
     return {&scene.B, &scene.View, &scene.Theme, &scene.Workspace, rt, mode, 0u, uint2(InvalidOffset)};
 }
 constant float RayDepthUnit = 1.0f / 65536.0f;
-// A gathered depth at or past this leaves no light, 2^-24 of it.
+// Treat remaining light at or below 2⁻²⁴ as zero.
 constant uint RayOpaqueDepth = 24u << 16u;
 inline float RayGatheredTransmittance(const thread RayHitFilter &filter) { return filter.Depth >= RayOpaqueDepth ? 0.0f : exp2(-float(filter.Depth) * RayDepthUnit); }
 // The alpha of a layer a ray crosses, from the material's pattern data, its factor alone, or else the decoded surface.
@@ -223,9 +219,8 @@ inline float RayLayerAlpha(const thread Scene &scene, const thread RayGeometry &
     if (triangle.Draw.CornerColor.Slot == InvalidSlot && material.OpacityTexture.Texture.Slot == InvalidSlot) return material.BaseColorFactor.a;
     return RayOcclusionAlpha(scene, rt, instance, primitive, barycentric, material);
 }
-// Whether a layer a gathering ray crosses ends the ray, which an opaque layer, a masked layer at its cutoff and a blended layer that leaves nothing uncovered do.
+// End gathering at opaque layers, masked layers meeting the cutoff and full-coverage blended layers.
 // A blended layer adds -log2 of its uncovered part to the ray's depth.
-// Past glass, a glass layer that transmits light is left to the walk through glass, which accepts those layers alone.
 inline bool RayGatherLayer(const thread Scene &scene, const thread RayGeometry &rt, const thread RayTriangle &triangle, uint instance, uint primitive, float2 barycentric, uint material_index, device const PBRMaterial &material, bool transmissive, RayHitMode mode, thread uint &depth) {
     const bool glass = transmissive && mode != RayHitMode::Gather;
     if (glass != (mode == RayHitMode::Glass)) return false;
@@ -236,8 +231,7 @@ inline bool RayGatherLayer(const thread Scene &scene, const thread RayGeometry &
     depth = uncovered <= 0.0f ? RayOpaqueDepth : min(depth + uint(rint(-log2(uncovered) / RayDepthUnit)), RayOpaqueDepth);
     return depth >= RayOpaqueDepth;
 }
-// Whether a triangle a ray crosses is a surface the ray meets.
-// Metal calls it for every triangle the ray crosses, so a triangle it rejects hides no other triangle at the same distance.
+// Test every crossing to preserve coincident triangles behind rejected hits.
 [[intersection(triangle, triangle_data, instancing)]]
 bool RayHitAccepted(uint instance [[instance_id]], uint primitive [[primitive_id]], float2 barycentric [[barycentric_coord]], bool front [[front_facing]], ray_data RayHitFilter &filter [[payload]]) {
     if (all(filter.Passed == uint2(instance, primitive))) return false;
@@ -260,7 +254,7 @@ bool RayHitAccepted(uint instance [[instance_id]], uint primitive [[primitive_id
 }
 // The nearest triangle along a ray that `RayHitAccepted` accepts, or the first one found when `any`.
 // A triangle's front is the side the meshes wind it from.
-// The hardware accepts the triangles of opaque instances and culls back faces where `RayHitAccepted` would reject them, except that the walk through glass offers it every triangle.
+// Use hardware acceptance and back-face culling for opaque instances except during glass traversal, which tests every triangle.
 inline auto RayAcceptedHit(ray r, thread RayHitFilter &filter, bool any = false) {
     intersector<triangle_data, instancing> query;
     query.assume_geometry_type(geometry_type::triangle);
@@ -302,10 +296,10 @@ inline bool RayOpaqueOccluded(instance_acceleration_structure acceleration, floa
     query.set_triangle_cull_mode(cull_backfaces ? triangle_cull_mode::back : triangle_cull_mode::none);
     return query.intersect(ray{origin, direction, 0.0f, maximum}, acceleration, mask).type != intersection_type::none;
 }
-// Whether a triangle of an opaque instance lies on the ray, which the hardware finds without calling `RayHitAccepted`.
-// Such a triangle ends every ray that `RayHitAccepted` filters, so a ray it ends needs no traversal that reads materials.
+// Test opaque triangles in hardware without RayHitAccepted.
+// Skip further material tests after a hit that terminates all filtered rays.
 // Edit mode has no opaque instances.
-// A query without the intersection functions treats non-opaque instances as opaque, so this one binds them, and culling them leaves none to call.
+// Bind intersection functions even when culling nonopaque instances because queries without them treat every instance as opaque.
 inline bool RayOpaqueInstanceHit(const thread Scene &scene, const thread RayGeometry &rt, float3 origin, float3 direction, float maximum) {
     if (scene.View.InteractionMode == InteractionMode::Edit) return false;
     intersector<triangle_data, instancing> query;
@@ -334,7 +328,7 @@ inline float3x3 RayFrame(float3 n) {
     return float3x3(t, cross(n, t), n);
 }
 
-// eta is incident IOR / transmitted IOR; the normal faces the incident medium.
+// Use incident IOR divided by transmitted IOR for eta and orient the normal toward the incident medium.
 inline float RayDielectricFresnel(float cosine, float eta) {
     if (eta == 1.0f) return 0.0f;
     cosine = clamp(cosine, 0.0f, 1.0f);
@@ -371,8 +365,8 @@ inline void RayMediumRemove(thread RayMediumState &media, uint index) {
     --media.Count;
 }
 
-// Straight connections approximate glass shadows; coverage alpha remains untinted visibility.
-// Off glass, or with blended surfaces in the frame, one traversal first gathers every layer whose transmittance is the same in any order, and the walk then meets only the glass layers that transmit light.
+// Approximate glass shadows by straight connections with untinted coverage alpha.
+// Off glass or with blending, gather order-independent transmittance first and traverse only transmitting glass afterward.
 template<bool Glass = true>
 inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeometry &rt, float3 origin, float3 direction, float maximum, bool transmit_glass, RayMediumState media = {}) {
     if (maximum <= 0.0f) return float3(1);
@@ -397,8 +391,8 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
             if constexpr (Glass) return weight * RayMediumAttenuation(scene, media, maximum - previous);
             else return weight;
         }
-        // A second surface can share this one's distance, so the ray resumes just before it and passes through this triangle.
-        // It resumes past the distance after the second.
+        // Resume just before the hit and skip this triangle to allow a second coincident hit.
+        // Resume past the distance after two hits.
         const bool second = hit.distance == taken;
         taken = hit.distance;
         filter.Passed = second ? uint2(InvalidOffset) : uint2(hit.instance_id, hit.primitive_id);
@@ -411,7 +405,7 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
         const bool solid = glass && material.Volume.ThicknessFactor > 0.0f;
         const bool blend = material.AlphaMode == MaterialAlphaMode::Blend;
         if ((!glass || !transmit_glass) && !blend && material.AlphaMode != MaterialAlphaMode::Mask) return float3(0);
-        // An untextured shadow boundary needs coverage, tint and the geometric normal, and a computed alpha read as data needs no decode off glass.
+        // Use coverage, tint and geometric normal at untextured boundaries and read computed alpha directly outside glass.
         // Skip shading normals, tangents and UV derivatives on this path.
         const uint tiled = material.AlphaMode == MaterialAlphaMode::Opaque ? 0u : RayTiledAlphaWord(scene, material_index);
         DecodedSurface surface{};
@@ -449,7 +443,7 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
             transmission *= 1.0f - saturate(metallic);
             if (material.Transmission.Texture.Texture.Slot != InvalidSlot) transmission *= RaySurfaceChannel(scene, surface, material.Transmission.Texture, ColorChannel::Red);
             if (material.BaseColorTexture.Slot != InvalidSlot) tint *= RaySurfaceTexel(scene, surface, material.BaseColorTexture).rgb;
-            // Both sides use the exterior incidence angle: the straight-ray approximation does not model internal focusing or TIR.
+            // Use exterior incidence on both sides for straight rays without internal focusing or total internal reflection.
             const float cosine = abs(dot(surface.GeometricNormal, direction));
             float3 f = RayDielectricFresnel(cosine, 1.0f / material.Ior);
             // A thin film mixes in its reflectance by its weight, as on the shaded surface.

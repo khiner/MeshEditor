@@ -47,16 +47,15 @@ const boost::ut::suite ModalRender = [] {
         }
     };
 
-    // The click is the rigid recoil the contact force radiates, discretized at the bank rate.
-    // Its physical peak belongs to the collision, so oversampling the render must not move it.
+    // Oversampling must preserve the physical peak of the rigid recoil click.
     "the acceleration-noise click does not depend on the output sample rate"_test = [] {
-        constexpr double Tau{5e-4}; // seconds, the same physical contact whatever the rate renders it
+        constexpr double Tau{5e-4}; // Seconds independent of sample rate
         constexpr double Radius{0.05}, Volume{4.0 / 3.0 * std::numbers::pi * Radius * Radius * Radius}, Mass{1.0}, Impulse{0.5};
         const auto peak_at = [](float rate) {
             ModalScene scene{1, 64, 0.2f, 1, 0.f, rate};
             const auto step = float(1.0 / (Tau * double(rate)));
             const auto click = RecoilClickFilter(Radius, Volume, Mass, rate);
-            // No impulse on the modes, so they stay silent and the click is the whole output.
+            // Apply zero modal impulse to isolate the click.
             EnqueueModalEvent(scene.Audio, {.Object = scene.Objects.front(), .PulseStep = step, .AccelAmp = float(Impulse) * rate, .ClickB0 = click.B0, .ClickA1 = click.A1, .ClickA2 = click.A2});
             const auto blocks = uint32_t(std::ceil(4 * Tau * double(rate) / BlockSize));
             return Peak(scene.Render(blocks, BlockSize));

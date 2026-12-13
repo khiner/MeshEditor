@@ -2,7 +2,6 @@
 
 #include "gpu/Types.h"
 
-// Viewport colors computed from the authored theme colors.
 struct DerivedThemeColors {
     vec4 GridLine DEFAULT();
     vec4 GridEmphasis DEFAULT();

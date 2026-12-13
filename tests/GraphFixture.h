@@ -12,11 +12,9 @@
 #include <imgui.h>
 
 using Matrix33 = std::array<float, 9>;
-// A literal of an op input, of its own type.
 using OpLiteral = std::variant<float, int32_t, bool, vec2, vec3, vec4, Matrix33>;
 struct GraphFixture;
 
-// An ImGui context of its own, with a Nodes and a Properties panel.
 struct PanelContext {
     ImGuiContext *Context{ImGui::CreateContext()};
     NodesPanel Nodes{{"Nodes"}};
@@ -30,7 +28,6 @@ struct PanelContext {
     }
     ~PanelContext() { ImGui::DestroyContext(Context); }
 };
-// The geometry the Nodes and Properties panels draw in one frame.
 inline std::vector<std::byte> DrawPanels(Fixture &f, PanelContext &panels, bool interactive = false) {
     ImGui::SetCurrentContext(panels.Context);
     ImGui::NewFrame();
@@ -49,7 +46,7 @@ inline std::vector<std::byte> DrawPanels(Fixture &f, PanelContext &panels, bool 
     boost::ut::expect(!drawn.empty());
     return drawn;
 }
-// Settles the project, draws the frames in the first viewport, and gives the viewport, whose ray tracing is active where it is enabled.
+// Render the first viewport and require active ray tracing when enabled.
 inline const Viewport &Draw(Fixture &f, unsigned frames) {
     const auto viewport = FirstViewport(f.R);
     f.P->Settle();
@@ -63,14 +60,12 @@ inline const Viewport &Draw(Fixture &f, unsigned frames) {
     if (f.R.get<const ViewportDisplay>(viewport).RayTracing.Enabled && !RayTracingActive(view)) throw std::runtime_error("Ray tracing inactive");
     return view;
 }
-// A write the fixture does on a node once it is added.
 using NodeUpdate = std::function<void(GraphFixture &, state::Entity)>;
 
-// A project fixture for graph scenarios, with node authoring, viewport clicks and kernel references on clones of a mesh's source.
 struct GraphFixture : Fixture {
-    // The panels the step checks draw, whose Nodes panel keeps the page it shows across steps.
+    // Preserve the Nodes page between steps.
     std::unique_ptr<PanelContext> Panels{std::make_unique<PanelContext>()};
-    // Whether the fresh-cook and canvas checks run at every step, or once at the end of a script.
+    // Check fresh evaluations and canvas layout after each step or only at script end.
     bool EveryStep{};
     void Begin(const std::filesystem::path &dir) {
         Fixture::Begin(dir);
@@ -82,18 +77,17 @@ struct GraphFixture : Fixture {
         boost::ut::expect(!R.Resources.get<action::Errors>().Messages.empty());
         R.Resources.get<action::Errors>().Messages.clear();
     }
-    // Adds a mesh whose graph displays a generator of the primitive.
     state::Entity AddGenerated(PrimitiveParameters parameters) {
         Do(action::object::AddMeshPrimitive{std::move(parameters), std::make_unique<MeshObjectCreateInfo>()});
         return R.get<const ObjectGeometry>(FindActiveEntity(R)).Entity;
     }
-    // Adds a mesh whose graph displays a Source node holding the primitive's record.
+    // Freeze the generator output into a Source node.
     state::Entity AddMesh(PrimitiveParameters parameters) {
         const auto mesh = AddGenerated(std::move(parameters));
         Do(action::nodes::FreezeGraph{mesh});
         return mesh;
     }
-    // Adds a mesh of the primitive whose Source node refers to a record that `prepare` edits before the node's state is kept.
+    // Run prepare before recording the Source state.
     state::Entity AddPrepared(const PrimitiveParameters &shape, auto &&prepare) {
         const auto source = CreateMesh(R, primitive::CreateMesh(shape)).StoreId;
         P->Settle();
@@ -102,7 +96,7 @@ struct GraphFixture : Fixture {
         Commit("Add prepared mesh");
         return mesh;
     }
-    // Adds an unlinked node of the kind, or an op node evaluating the MaterialX node, to a graph without changing the displayed stage, and applies the updates to it.
+    // Apply updates to an unlinked node without changing the displayed stage.
     state::Entity Append(state::Entity graph, std::variant<uint16_t, std::string_view> kind, const std::vector<NodeUpdate> &updates = {}) {
         const auto spec = std::visit(overloaded{[](uint16_t k) -> action::nodes::NodeSpec { return action::nodes::KindNode{k}; }, [](std::string_view op) -> action::nodes::NodeSpec { return action::nodes::OpNode{std::string{op}}; }}, kind);
         Do(action::nodes::AddNode{graph, spec});
@@ -110,45 +104,42 @@ struct GraphFixture : Fixture {
         for (const auto &update : updates) update(*this, node);
         return node;
     }
-    // The op node's input socket of the name, or else its output socket of the name.
+    // Prefer a named input over an output of the same name.
     uint16_t OpSocket(state::Entity node, std::string_view name) const {
         const auto sockets = graph::DefinitionOf(R.get<const graph::Op>(node).Node)->Sockets;
         return uint16_t(std::ranges::find(sockets, name, [](const graph::Socket &socket) { return std::string_view{socket.Name}; }) - sockets.begin());
     }
-    // Links each node's first output into the next node's first input and displays the last node.
+    // Connect first outputs to first inputs and display the last node.
     void Route(state::Entity mesh_entity, std::initializer_list<state::Entity> nodes) {
         for (const auto *from = nodes.begin(); from + 1 != nodes.end(); ++from) Do(action::nodes::Link{mesh_entity, *from, Out(*from), *(from + 1), 0u});
         Do(action::nodes::SetDisplay{mesh_entity, *(nodes.end() - 1)});
     }
-    // The node at the index in the graph's authoring order.
+    // Index nodes in authoring order.
     state::Entity Node(state::Entity mesh_entity, uint32_t node) const { return R.get<const graph::CookPlan>(mesh_entity).Nodes[node].Entity; }
-    // The node's first output socket.
     uint16_t Out(state::Entity node) const { return graph::InputCountOf(R, node); }
     void Render() {
         SubmitViewports(R);
         WaitForRender(R);
     }
     const SceneViewUBO &View() const { return *reinterpret_cast<const SceneViewUBO *>(R.get<const Viewport>(FirstViewport(R)).SceneViewUBO.Contents().data()); }
-    // The world position's fraction of the viewport across from its left edge and down from its top edge, as the last frame projects it.
+    // Return viewport fractions from the top left using the last rendered projection.
     vec2 ScreenFraction(vec3 world) const {
         const auto clip = View().ViewProj * vec4{world.x, world.y, world.z, 1.f};
         return {.5f + .5f * clip.x / clip.w, .5f - .5f * clip.y / clip.w};
     }
-    // Renders a frame and picks the element of the domain nearest the world position.
     std::optional<ElementHit> Pick(vec3 position, Element domain) {
         Render();
         return RunEditElementPick(R, FirstViewport(R), domain, SelectionPixel(View().ViewportSize, ScreenFraction(position)));
     }
-    // Clicks the element nearest the world position, adding it to the selection with `toggle`.
+    // Click the nearest element and use toggle for additive selection.
     void Click(vec3 position, bool toggle) { Do(action::selection::ApplyEditElementClick{toggle, Pick(position, R.get<const EditMode>(state::Document).Value)}); }
-    // The state of the mesh's first Source node.
     graph::SourceState SourceOf(state::Entity mesh_entity) const {
         for (const auto &node : R.get<const graph::CookPlan>(mesh_entity).Nodes) {
             if (node.Kind == graph::KindOf<graph::Source>) return R.get<const graph::SourceState>(node.Entity);
         }
         return {};
     }
-    // A new record holding the Source node's geometry, with selection state.
+    // Clone Source geometry including selection state.
     uint32_t CloneSource(const graph::SourceState &source) {
         auto &meshes = Store();
         MeshStore::StateReaders readers;
@@ -159,7 +150,7 @@ struct GraphFixture : Fixture {
         chain.Submit();
         return id;
     }
-    // Calls `read` with a new record holding the geometry of the mesh's first Source node, which it then releases with a direct commit.
+    // Pass a temporary clone of the first Source to read and release it by direct commit.
     auto WithSource(state::Entity mesh_entity, auto &&read) {
         const auto id = CloneSource(SourceOf(mesh_entity));
         auto result = read(id);
@@ -172,12 +163,10 @@ struct GraphFixture : Fixture {
             if (geometry.Entity == mesh_entity) return e;
         return state::Null;
     }
-    // The fault the cook of the node's mesh holds for the node.
     std::optional<graph::NodeFault> Fault(state::Entity node) const {
         const auto *error = graph::CookedOf<graph::NodeError>(R, std::array{node});
         return error ? std::optional{error->Fault} : std::nullopt;
     }
-    // The record the mesh draws.
     uint32_t Output(state::Entity mesh_entity) const { return *DrawnStoreId(R, mesh_entity); }
     Shape Shaped(state::Entity mesh_entity) { return Describe(Store(), Output(mesh_entity)); }
     void Run(uint32_t id, std::vector<MeshTopologyTask> tasks) {
@@ -187,21 +176,18 @@ struct GraphFixture : Fixture {
     void CheckStep();
     void CheckFreshCooks();
     void CheckCanvas();
-    // Runs the fresh-cook and canvas checks on the state a script ends with.
     void CheckEnd() {
         CheckFreshCooks();
         CheckCanvas();
     }
 };
 
-// The action that sets the op node's input of the name to the value.
 inline action::nodes::SetOpInput OpInputOf(state::Entity node, std::string_view input, action::nodes::OpInputValue value) {
     return {node, std::string{input}, std::make_unique<action::nodes::OpInputValue>(std::move(value))};
 }
 template<auto... Ms> NodeUpdate Set(action::detail::last_field<Ms...> value) {
     return [value](GraphFixture &f, state::Entity node) { f.Do(action::UpdateOf<Ms...>(node, value)); };
 }
-// The attribute name of a Store node.
 inline NodeUpdate Named(std::string name) {
     return [name = std::move(name)](GraphFixture &f, state::Entity node) { f.Do(action::nodes::SetAttributeName{node, name}); };
 }
@@ -221,26 +207,23 @@ inline void SetLiteral(GraphFixture &f, state::Entity node, std::string_view inp
     );
     f.Do(OpInputOf(node, input, action::nodes::OpLiteral{type, words}));
 }
-// A link from the first output of `from` into the op node's input of the name.
 inline NodeUpdate From(std::string_view input, state::Entity from) {
     return [input, from](GraphFixture &f, state::Entity node) { f.Do(action::nodes::Link{graph::GraphOf(f.R, node), from, f.Out(from), node, f.OpSocket(node, input)}); };
 }
 inline NodeUpdate Literal(std::string_view input, OpLiteral value) {
     return [input, value](GraphFixture &f, state::Entity node) { SetLiteral(f, node, input, value); };
 }
-// The text of an op node's string input of the name.
 inline NodeUpdate Text(std::string_view input, std::string text) {
     return [input, text = std::move(text)](GraphFixture &f, state::Entity node) { f.Do(OpInputOf(node, input, text)); };
 }
 
-// A geometry graph on a mesh of a primitive or a source, whose Source node is node 0 and whose listed nodes follow it in authoring order.
+// Number nodes in authoring order with Source at index zero.
 struct GraphDescription {
-    // A node of a kind, or an op node of a MaterialX node.
     struct Node {
         std::variant<uint16_t, std::string_view> Kind;
         std::vector<NodeUpdate> Updates{};
     };
-    // A link from output `Output` of node `From`, or its first output, into socket `Socket` of node `To`, or into the op input named `Input`.
+    // Default to the first output and address the destination by socket index or op input name.
     struct Link {
         uint32_t From, To;
         uint16_t Socket;
@@ -251,12 +234,10 @@ struct GraphDescription {
     std::vector<Node> Nodes;
     std::vector<Link> Links;
     uint32_t Display;
-    // Edits the primitive's record before the Source node keeps its state.
     std::function<void(GraphFixture &, uint32_t)> Prepare{};
 };
 struct BuiltGraph {
     state::Entity Mesh;
-    // The node entities in description order, starting with the Source node.
     std::vector<state::Entity> Nodes;
 };
 inline BuiltGraph Build(GraphFixture &f, const GraphDescription &graph) {
@@ -270,7 +251,7 @@ inline BuiltGraph Build(GraphFixture &f, const GraphDescription &graph) {
     return built;
 }
 
-// The record and the selected elements a kernel edit leaves on a clone of `id`, where `edit` runs the kernel on the clone and returns the elements it selects.
+// Return the edited clone and kernel selection.
 struct Kernel {
     Shape Output, Selected;
 };
@@ -291,7 +272,6 @@ Kernel Reference(GraphFixture &f, uint32_t id, auto &&edit) {
     f.Commit("Release reference");
     return kernel;
 }
-// The shape the edit leaves on a record holding the mesh's Source geometry.
 Shape EditedSource(GraphFixture &f, state::Entity mesh, auto &&edit) {
     return f.WithSource(mesh, [&](uint32_t id) {
         edit(id);
@@ -307,10 +287,9 @@ inline std::vector<vec3> FacingFaceCenters(const Mesh &mesh, vec3 eye) {
     return centers;
 }
 
-// The volume the record the mesh draws encloses, or -1 when its surface is open.
+// Return the displayed volume or -1 for an open surface.
 inline double OutputVolume(GraphFixture &f, state::Entity mesh) { return test::EnclosedVolume(Mesh{f.Store(), f.Output(mesh)}).value_or(-1.0); }
 
-// Runs the topology task on the clone, publishes its emitted selection and returns that selection.
 inline GeometrySelection PublishedKernel(GraphFixture &f, uint32_t clone, MeshTopologyTask task) {
     task.SourceId = clone;
     PublishStoreSelection(f.Store(), task);
@@ -318,5 +297,4 @@ inline GeometrySelection PublishedKernel(GraphFixture &f, uint32_t clone, MeshTo
     return EditorGeometrySelection(f.Store(), clone);
 }
 
-// Runs the viewport gesture rows, the recorded operator rows and the mesh edit scenarios.
 void TestOperators(GraphFixture &f, Fixture &other);

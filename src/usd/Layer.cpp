@@ -32,7 +32,6 @@ uint32_t Add(Layer &layer, uint32_t owner, std::string_view name, SpecType type)
     return index;
 }
 
-// The prim spec named below the owner, made with the specifier when missing.
 uint32_t PrimChild(Layer &layer, uint32_t owner, std::string_view name, Specifier specifier) {
     if (const auto found = Find(layer, owner, name, SpecType::Prim)) return *found;
     const auto index = Add(layer, owner, name, SpecType::Prim);
@@ -40,7 +39,6 @@ uint32_t PrimChild(Layer &layer, uint32_t owner, std::string_view name, Specifie
     return index;
 }
 
-// The property spec named below the owner, made with the value type name and variability when missing.
 uint32_t PropertyChild(Layer &layer, uint32_t owner, std::string_view name, SpecType type, std::string_view type_name, bool custom, bool uniform) {
     if (const auto found = Find(layer, owner, name, type)) return *found;
     const auto index = Add(layer, owner, name, type);
@@ -57,7 +55,7 @@ void detail::MergeMetadata(std::map<std::string, Value> &metadata, std::string_v
         metadata.insert_or_assign(std::string{key}, value);
         return;
     }
-    // Each leaf goes into the dictionary, which a value with no leaves leaves unauthored.
+    // Leave empty dictionaries unauthored.
     for (const auto &[path, entry] : value.Entries) {
         if (entry.Type == UsdStorageUnsupported) continue;
         auto &dictionary = metadata[std::string{key}];
@@ -135,7 +133,7 @@ void SetVariantSelection(PrimSpec prim, std::string_view set, std::string_view v
 
 void detail::Put(AttributeSpec attribute, Datum datum, Time time) {
     auto &spec = attribute.Owner->Specs[attribute.Index];
-    // A sample time of negative zero is zero.
+    // Normalize negative zero in sample time keys.
     if (time) spec.Samples.insert_or_assign(*time + 0.0, std::move(datum));
     else spec.Default.emplace(std::move(datum));
 }

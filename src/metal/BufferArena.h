@@ -18,11 +18,11 @@ struct BufferArena {
         if (count == 0) return;
         Buffer.Reserve(Buffer.UsedSize + count * sizeof(T));
     }
-    // Accumulate a coming allocation so one CommitPlanned grows the buffer once for a batch.
+    // Batch allocation requests for one resize in CommitPlanned.
     void PlanAdditional(uint32_t count) { Planned += count; }
     void CommitPlanned() { ReserveAdditional(std::exchange(Planned, 0u)); }
 
-    // Size the buffer to cover `range`, which a master arena this one mirrors element for element allocated.
+    // Cover the same range as the master arena.
     void Mirror(Range range) {
         if (range.Count == 0) return;
         Buffer.SetUsedSize(std::max(Buffer.UsedSize, uint64_t(range.Offset + range.Count) * sizeof(T)));
@@ -60,12 +60,11 @@ struct BufferArena {
         transaction.Commit();
     }
 
-    // Backing capacity may remain enlarged after cancellation.
-    // No range stays allocated.
+    // Cancellation frees all ranges and may retain capacity.
     // The journal contains allocator metadata only.
     auto BeginAllocation() { return RangeAllocator::Transaction{Allocator}; }
 
-    // Grows the range in place by `count` when the storage after it is free, and returns whether it grew.
+    // Return true on in-place extension by count into adjacent free storage.
     bool Extend(Range &range, uint32_t count) {
         auto transaction = BeginAllocation();
         if (!Allocator.Reserve({range.Offset + range.Count, count})) return false;
@@ -74,7 +73,7 @@ struct BufferArena {
         transaction.Commit();
         return true;
     }
-    // Allocates exactly `range` when its storage is free, and returns whether it did.
+    // Return true if the exact range was available and allocated.
     bool Reserve(Range range) {
         auto transaction = BeginAllocation();
         if (!Allocator.Reserve(range)) return false;
@@ -83,7 +82,7 @@ struct BufferArena {
         return true;
     }
     void Release(Range range) { Allocator.Free(range); }
-    // Releases every range, freeing each run of adjacent ranges at once.
+    // Release adjacent ranges together.
     void Release(std::vector<Range> ranges) {
         Allocator.Free(std::move(ranges));
     }
@@ -102,7 +101,7 @@ struct BufferArena {
 
     std::span<const T> Get(Range range) const { return Buffer.GetSpan<T>(range); }
     std::span<T> GetMutable(Range range) { return Buffer.GetMutableSpan<T>(range); }
-    // Captures the range's pages before a GPU write, which a new range needs where it reuses pages an older edit view pins.
+    // Capture pages before GPU writes even on fresh allocations that reuse pages pinned by older edit views.
     void CaptureWrite(Range range) const {
         if (range.Count) Buffer.CaptureWrite(uint64_t(range.Offset) * sizeof(T), uint64_t(range.Count) * sizeof(T));
     }

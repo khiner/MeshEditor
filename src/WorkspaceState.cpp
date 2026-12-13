@@ -52,7 +52,7 @@ std::vector<PanelState> CapturePanels(const PanelsState &panels) {
             if ((window->Flags & ImGuiWindowFlags_NoSavedSettings) && !(window->Flags & ImGuiWindowFlags_ChildWindow)) continue;
             auto &state = states.emplace_back(PanelState{window->ID, window->Scroll.x, window->Scroll.y, {}});
             for (const auto &entry : window->StateStorage.Data) {
-                // App window storage contains only 32-bit scalars (int, bool, float), never pointers.
+                // App windows store only 32-bit scalar values (int, bool and float).
                 uint32_t value;
                 std::memcpy(&value, &entry.val_i, sizeof(value));
                 state.Storage.push_back({entry.key, value});
@@ -91,7 +91,7 @@ void Apply(state::Registry &r, PanelsState &panels, const State &state) {
 
 void ApplyPending(PanelsState &panels) {
     if (!ImGui::GetCurrentContext()) return;
-    // A window appearing in the frame after the ini loads takes focus, which would override its dock node's restored tab selection.
+    // Suppress focus changes on the first frame after loading the layout to preserve the restored dock tab.
     if (std::exchange(panels.IniApplied, false)) ImGui::SetWindowFocus(nullptr);
     ApplyPendingIni(panels);
     std::erase_if(panels.PendingTabs, [](const TabSelection &selection) {

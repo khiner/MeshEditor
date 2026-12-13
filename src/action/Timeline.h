@@ -7,13 +7,11 @@ namespace action::timeline {
 // Enter presentation view (material-preview shading, overlays off) without starting playback.
 struct EnterPresentation {};
 
-// Frame pins CurrentFrame on apply, so a recorded stop replays to the same frame.
-// Reverse sets the direction when playback starts and is ignored when it stops.
+// Record Frame to reproduce the stop position and use Reverse only at playback start.
 struct TogglePlay {
     int Frame;
     bool Reverse{false};
 };
-// Stops playback and returns to the frame it started from.
 struct CancelPlay {};
 struct SetFrame {
     int Frame;
@@ -26,15 +24,13 @@ struct SetEndFrame {
 };
 struct JumpToStart {};
 struct JumpToEnd {};
-// Moves the current frame by Delta frames.
 struct OffsetFrame {
     int Delta;
 };
-// Moves the current frame by the TimelineNavigation delta.
 struct JumpTime {
     bool Backward;
 };
-// Moves to the nearest selected-object keyframe after or before the current frame.
+// Navigate among keyframes of selected objects.
 struct JumpKeyframe {
     bool Next;
 };

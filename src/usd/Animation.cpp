@@ -6,14 +6,12 @@
 
 namespace usd {
 namespace {
-// A floating-point scalar's value at the time.
 std::optional<double> Number(Attribute attribute, Time time) {
     if (const auto value = Get<double>(attribute, time)) return *value;
     if (const auto value = Get<float>(attribute, time)) return *value;
     if (const auto value = Get<Half>(attribute, time)) return double(*value);
     return {};
 }
-// Whether an attribute without time samples varies over the stage range.
 bool SplineValued(Attribute attribute, const StageTime &time) {
     if (time.End <= time.Start || !IsAuthored(attribute)) return false;
     const auto type = TypeOf(attribute);

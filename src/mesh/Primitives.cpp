@@ -7,15 +7,13 @@ using std::views::transform, std::ranges::iota_view, std::ranges::to;
 
 namespace primitive {
 namespace {
-// The layouts give texture coordinates with V up, and the store holds them with V down.
+// Flip V when converting layout coordinates to storage.
 vec2 StoredUv(float u, float v) { return {u, 1.f - v}; }
-// Texture coordinate set 0 per face corner, or none without values.
 std::optional<SourceValues<vec2>> CornerUvs(std::vector<vec2> uvs) {
     if (uvs.empty()) return {};
     return SourceValues<vec2>{std::move(uvs), SourceDomain::Corner};
 }
 
-// The grid offsets of a grid cell's corners in loop order.
 constexpr std::array<std::array<uint32_t, 2>, 4> CellCorners{{{0u, 0u}, {1u, 0u}, {1u, 1u}, {0u, 1u}}};
 
 MeshSource Generate(const Plane &p, bool texcoords) {
@@ -41,7 +39,7 @@ MeshSource Generate(const Plane &p, bool texcoords) {
     return {.Data = {std::move(vertices), faces}, .Attrs{.TexCoords0 = CornerUvs(std::move(uvs))}};
 }
 
-// Fills the ring with a face or a fan around a new center vertex, whose corners append the ring's texture coordinates and the center's to `uvs` where `ring_uvs` holds them.
+// Fill the ring with one face or a center fan and append UVs when `ring_uvs` is available.
 void Close(MeshData &data, std::vector<vec2> &uvs, FillType fill, std::span<const uint32_t> ring, std::span<const vec2> ring_uvs, vec3 center, vec2 center_uv) {
     if (fill == FillType::Face) {
         data.AddFace(ring);
@@ -70,7 +68,7 @@ MeshSource Generate(const Circle &p, bool texcoords) {
     return source;
 }
 
-// A face of the cube layout, a cross of quarter squares: the axes its U and V run along on the cube, each in its positive or negative direction, and its lower left texture coordinates.
+// Map each cube face to a quarter-size square in a cross using signed axes and a lower-left UV origin.
 struct CubeFaceLayout {
     uint32_t U;
     bool UPositive;
@@ -78,7 +76,7 @@ struct CubeFaceLayout {
     bool VPositive;
     vec2 Origin;
 };
-// The faces by the axis they face and their side, negative first.
+// Order faces by axis with the negative side first.
 constexpr std::array<CubeFaceLayout, 6> CubeLayout{{
     {1u, true, 2u, false, {.375f, 0.f}},
     {1u, true, 2u, true, {.375f, .5f}},
@@ -87,7 +85,6 @@ constexpr std::array<CubeFaceLayout, 6> CubeLayout{{
     {1u, true, 0u, true, {.375f, .25f}},
     {1u, true, 0u, false, {.375f, .75f}},
 }};
-// The texture coordinates of the point at grid index `g` of a cube whose faces are n by n grids, on the face facing the axis on the side.
 vec2 CubeFaceUv(uint32_t axis, bool positive, std::array<uint32_t, 3> g, uint32_t n) {
     const auto &face = CubeLayout[2u * axis + uint32_t(positive)];
     const auto steps = [&](uint32_t a, bool forward) { return float(forward ? g[a] : n - g[a]); };
@@ -96,9 +93,8 @@ vec2 CubeFaceUv(uint32_t axis, bool positive, std::array<uint32_t, 3> g, uint32_
 
 MeshSource Generate(const Cube &p, bool texcoords) {
     const auto x = p.HalfExtents.x, y = p.HalfExtents.y, z = p.HalfExtents.z;
-    // Each vertex as its grid index on each axis, zero on the negative side.
+    // Use grid index zero on the negative side of each axis.
     constexpr std::array<std::array<uint32_t, 3>, 8> Corners{{{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}}};
-    // Each face as its vertices and the axis and side it faces.
     struct Face {
         std::array<uint32_t, 4> Vertices;
         uint32_t Axis;
@@ -124,7 +120,7 @@ MeshSource Generate(const Cube &p, bool texcoords) {
     return source;
 }
 
-// The net of the icosahedron, eleven columns wide over rows of equilateral triangles, as the column and row of each face's corners.
+// Place the triangular icosahedron net across eleven columns.
 constexpr std::array<std::array<std::array<uint8_t, 2>, 3>, 20> IcoNet{{
     {{{1, 3}, {0, 2}, {2, 2}}},
     {{{3, 3}, {2, 2}, {4, 2}}},
@@ -179,7 +175,7 @@ MeshSource Generate(const IcoSphere &p, bool texcoords) {
         return i;
     };
 
-    // Each face's corners' texture coordinates with V up, which each subdivision interpolates linearly.
+    // Interpolate V-up corner UVs linearly at each subdivision.
     const auto net = [](std::array<uint8_t, 2> cell) { return vec2{float(cell[0]) / 11.f, float(cell[1]) * std::numbers::sqrt3_v<float> / 11.f}; };
     std::vector<std::array<vec2, 3>> uvs;
     if (texcoords) {
@@ -215,10 +211,10 @@ MeshSource Generate(const IcoSphere &p, bool texcoords) {
     return {.Data = {std::move(vertices), std::move(indices)}, .Attrs{.TexCoords0 = CornerUvs(std::move(corner_uvs))}};
 }
 
-// A top pole at height `pole`, `rows` rings of `n_slices` vertices and a bottom pole at `-pole`, in that vertex order, with their faces and texture coordinates.
-// `ring(k)` gives ring k's polar angle over pi and its height, and the ring's radius is the angle's sine times `radius`.
-// U runs east around the axis from the slice nearest -X, and V runs from the bottom pole to the top.
-// The slices between i and i + 1 span column (seam - 1 - i) mod n, and a pole's corner takes its column's middle.
+// Emit the top pole, `rows` rings of `n_slices` vertices and then the bottom pole.
+// `ring(k)` returns the polar angle divided by π and height, with ring radius equal to `radius` times the sine of the angle.
+// U increases east from the slice nearest −X and V increases from bottom to top.
+// Assign slices i and i + 1 to column (seam − 1 − i) mod n and center pole corners in their columns.
 MeshSource PolarRings(float radius, float pole, uint32_t n_slices, uint32_t rows, auto &&ring, bool texcoords) {
     std::vector<vec3> vertices;
     vertices.reserve(2u + n_slices * rows);
@@ -266,8 +262,8 @@ MeshSource Generate(const UVSphere &p, bool texcoords) {
 
 MeshSource Generate(const QuadSphere &p, bool texcoords) {
     const auto [radius, n, method] = p;
-    // Each axis warps independently by the tangent of its angle from the face center, scaled so a face edge lands on the neighbor's face.
-    // The even-area angle, about 49.77 degrees, minimizes area distortion between quads.
+    // Scale each axis by the tangent of its angle from face center to align adjacent edges.
+    // An angle near 49.77 degrees minimizes area distortion between quads.
     const float angle = method == QuadSphereMethod::EvenAngle ? std::numbers::pi_v<float> / 4 : 0.8687f;
     const auto warp = [angle, n, scale = 1.f / std::tan(angle)](uint32_t i) { return std::tan((2.f * i / n - 1.f) * angle) * scale; };
 
@@ -281,7 +277,6 @@ MeshSource Generate(const QuadSphere &p, bool texcoords) {
     std::vector<std::vector<uint32_t>> faces;
     std::vector<vec2> uvs;
     uvs.reserve(texcoords ? 24u * n * n : 0u);
-    // Each cube face takes its square of the cube layout.
     for (uint32_t axis = 0; axis < 3; ++axis) {
         const uint32_t b = (axis + 1) % 3, c = (axis + 2) % 3;
         for (const uint32_t side : {n, 0u}) {
@@ -326,8 +321,7 @@ MeshSource Generate(const Torus &p, bool texcoords) {
     indices.reserve(n_major * n_minor);
     std::vector<vec2> uvs;
     uvs.reserve(texcoords ? 4u * n_major * n_minor : 0u);
-    // The layout is a grid over the two angles, with U around the ring and V around the tube.
-    // Each angle's first cell starts at the first cell boundary at or past the middle of the texture.
+    // Map U around the ring and V around the tube, starting each at the first cell boundary at or beyond the texture midpoint.
     const auto start = [](uint32_t n) { return (n + 1u) / 2u; };
     for (uint32_t i = 0; i < n_major; ++i) {
         for (uint32_t j = 0; j < n_minor; ++j) {
@@ -348,7 +342,7 @@ MeshSource Generate(const Torus &p, bool texcoords) {
 
 MeshSource Generate(const Capsule &p, bool texcoords) {
     const auto [radius, height, n_slices, n_rings] = p;
-    // Rings run from the top pole over the top hemisphere to its equator, then from the bottom hemisphere's equator to the bottom pole.
+    // Order rings from the top pole to its equator, then from the lower equator to the bottom pole.
     const uint32_t n_ring_rows = 2u * n_rings;
     return PolarRings(radius, radius + height / 2, n_slices, n_ring_rows, [&](uint32_t k) {
         const bool top = k < n_rings;
@@ -370,8 +364,8 @@ MeshSource Generate(const Cylinder &p, bool texcoords) {
     if (tip) data.Positions.emplace_back(0, height / 2, 0);
     else ring(top_radius, height / 2);
 
-    // The side unrolls over the top half and each cap is a disc in the bottom half, or the side unrolls over the whole square without caps.
-    // A cone's side projects onto the top disc from above.
+    // Map sides to the top half and caps to discs in the bottom half, using the whole square for uncapped sides.
+    // Project cone sides onto the upper disc from above.
     const bool capped = cap != FillType::None;
     const float side_bottom = capped ? .5f : 0.f, disc_radius = capped ? .24f : .5f;
     const vec2 top_center{capped ? .25f : .5f, capped ? .25f : .5f}, bottom_center{capped ? .75f : .5f, top_center.y};
@@ -391,14 +385,14 @@ MeshSource Generate(const Cylinder &p, bool texcoords) {
             if (texcoords) uvs.append_range(std::array{StoredUv(u0, side_bottom), StoredUv(u0, 1.f), StoredUv(u1, 1.f), StoredUv(u1, side_bottom)});
         }
     }
-    // The top loop runs in reverse to face outward.
+    // Reverse the top loop for outward winding.
     if (!tip) Close(data, uvs, cap, iota_view{0u, slices} | transform([ring_top](uint32_t i) { return ring_top + i; }) | std::views::reverse | to<std::vector>(), discs(top_center, iota_view{0u, slices} | std::views::reverse), {0, height / 2, 0}, StoredUv(top_center.x, top_center.y));
     source.Attrs.TexCoords0 = CornerUvs(std::move(uvs));
     return source;
 }
 } // namespace
 
-// The bottom cap's faces come first, then the side's, then the top cap's.
+// Order faces by bottom cap, side and top cap.
 std::array<CylinderPart, 3> CylinderParts(const Cylinder &p) {
     const auto [radius, height, top, slices, cap] = p;
     const bool tip = top.value_or(radius) <= 0.f;

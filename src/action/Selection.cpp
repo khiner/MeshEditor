@@ -21,7 +21,7 @@ ApplyTreeSelection SelectNodes(const state::Registry &r, std::vector<state::Enti
 }
 
 namespace {
-// Makes the placement the only active one, or no placement active for InvalidOffset, and removes each placement selection left empty.
+// InvalidOffset clears active placement and empty placement selections are removed.
 void SetActivePlacement(state::Registry &r, state::Entity object, uint32_t placement) {
     std::vector<state::Entity> emptied;
     for (const auto [e, selection] : r.view<const PlacementSelection>().each()) {
@@ -42,7 +42,7 @@ void Apply(state::Registry &r, const Action &action) {
     };
     // Click selection ends an active box-select drag.
     auto end_box_select_interaction = [&] { r.remove<AdditiveBoxSelectBaseline>(state::Document); };
-    // The selection tags any node: a scene object, which the gizmo and pivot read through its transform, or a document item.
+    // Use entity tags for scene objects and document items and read object transforms for pivots and gizmos.
     const auto object = [&](state::Entity e) {
         if (e == state::Null || r.valid(e)) return true;
         Fail(r, "The item to select does not exist");
@@ -199,7 +199,7 @@ void Apply(state::Registry &r, const Action &action) {
                     ApplyEditSelectionCommand(r, ranges, element, EditSelectionOperation::Fill);
                     for (const auto &range : ranges) nodes::CaptureActiveSelection(r, range.MeshEntity);
                 } else if (interaction_mode == InteractionMode::Object) {
-                    // Every object the scene lists is selected, and no placed entity or placement.
+                    // Select scene objects only, excluding placements and placed entities.
                     r.clear<Selected, PlacementSelection>();
                     const auto scene = FrameScene(r);
                     for (const auto e : r.view<const ObjectKind>(state::Documents)) {

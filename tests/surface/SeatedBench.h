@@ -19,7 +19,6 @@ inline std::shared_ptr<const RoughnessTrack> MakeTrack() {
     return std::make_shared<const RoughnessTrack>(std::move(t));
 }
 
-// A modal bank carrying a track pool, ready to publish voices into.
 struct Scene : ModalScene {
     using ModalScene::Render;
 
@@ -28,22 +27,21 @@ struct Scene : ModalScene {
     Scene(uint32_t object_count, uint32_t mode_count, float longest_t60, uint32_t renderers, float rigid_inv_mass = 0.f, float sample_rate = SampleRate, float shape_scale = 1.f)
         : Scene(MakeModes(mode_count, longest_t60, shape_scale), object_count, renderers, rigid_inv_mass, sample_rate) {}
 
-    // One bank of whatever modes a case needs to press, for a bench that needs its own frequency.
     Scene(const ModalModes &modes, uint32_t object_count, uint32_t renderers, float rigid_inv_mass, float sample_rate = SampleRate)
         : ModalScene(modes, object_count, renderers, rigid_inv_mass, sample_rate) {
-        // The install also clears the track pool, so the track is adopted after it.
+        // Adopt the track after bank installation clears the pool.
         BeginSurfaceTrackFrame(Surface(Audio));
         Slot = AdoptSurfaceTrack(Surface(Audio), 1, [] { return MakeTrack(); });
     }
 
-    // Publish one voice per object, as the frame loop does every step a contact lasts.
+    // Republish one voice per object on each frame of sustained contact.
     void Publish(const SustainedState &state) {
         auto &set = NextVoiceSet(Surface(Audio));
         for (uint32_t o = 0; o < Objects.size(); ++o) set.Voices.emplace_back(uint64_t(o) + 1, Objects[o], state);
         PublishVoiceSet(Surface(Audio));
     }
 
-    // Render `blocks` of `frames` each, republishing `state` before every one, and return the whole signal.
+    // Republish state before each block and return the complete signal.
     std::vector<float> Render(uint32_t blocks, uint32_t frames, const SustainedState *state) {
         std::vector<float> signal(size_t(blocks) * frames, 0.f);
         for (uint32_t block = 0; block < blocks; ++block) {
@@ -54,7 +52,7 @@ struct Scene : ModalScene {
     }
 };
 
-// The seated contact's axes, which the states below hand the voice as its normal and its resting slip direction.
+// Contact normal and resting slip direction for the voice.
 constexpr vec3 ContactNormal{0.f, 1.f, 0.f}, ContactTangent{1.f, 0.f, 0.f};
 
 constexpr float SeatedModeShape{1.f};
@@ -79,7 +77,7 @@ inline SubCutoffRoughness SeatedSubCutoff() {
 }
 
 inline std::shared_ptr<const ContactSpringSet> MakeSpringSet() {
-    // Deterministic and load-independent, so every case presses the one set rather than rebuilding it.
+    // Reuse the deterministic, load-independent contact set across cases.
     static const std::shared_ptr<const ContactSpringSet> shared = [] {
         constexpr uint32_t Columns = 1024, Realizations = 8;
         const float spacing = SeatedSpacing();
@@ -116,7 +114,7 @@ inline SustainedState SeatedSpringContact(int32_t spring_slot, const ContactSpri
         .NormalForce = load,
         .Friction = 0.5f,
         .StaticPenetration = SolveSpringAnchor(set, load),
-        .DampingFactor = 1.5f, // Restitution zero, the ceiling PressedRing must author to seat at all.
+        .DampingFactor = 1.5f, // PressedRing requires zero restitution to maintain contact.
         .FlankStiffness = flank_stiffness,
         .SpringIndex = spring_slot,
     };
@@ -133,7 +131,7 @@ inline SustainedState SeatedTangentContact(int32_t spring_slot, const ContactSpr
 
 struct SeatedFlankRead {
     double SineCube{0};
-    double Modulus{0}; // N/m^2, per element, as the resolve's own walk averages it.
+    double Modulus{0}; // Mean pressure per element in N/m² as in contact resolution
 };
 inline SeatedFlankRead SeatedFlank(const ContactSpringSet &set, float load) {
     const auto [moments, sampled] = SpringFlankSum(set, SolveSpringAnchor(set, load), 1);
@@ -147,11 +145,10 @@ inline float SeatedFlankStiffness(const ContactSpringSet &set, float load) {
     return float(FlankJunctionStiffness(read.SineCube, double(load), read.Modulus));
 }
 
-constexpr uint32_t RingWindowSamples{1200}; // 25 ms, the pressed-ring envelope's own window
+constexpr uint32_t RingWindowSamples{1200}; // Match the 25 ms PressedRing envelope window
 constexpr uint32_t RingBlocks{94}; // About one second past the strike
 
-// One window's fluctuation level, dB.
-// The anchor solves the stack's mean force over positions and the contact sits at one of them, so removing the window's own mean leaves the ring alone.
+// Subtract the local window mean to isolate ringing in dB because the reference force averages over multiple positions.
 inline double WindowLevelDb(std::span<const float> w) {
     double mean = 0;
     for (const float s : w) mean += double(s);
@@ -171,7 +168,7 @@ inline std::vector<float> SeatedStrikeRender(const ModalModes &modes, const std:
     return scene.Render(blocks, BlockSize, &seated);
 }
 
-// The fluctuation level in each window of one struck arm, dB.
+// Fluctuation level in dB per window after a strike.
 inline std::vector<double> SeatedRingLevels(const ModalModes &modes, const std::shared_ptr<const ContactSpringSet> &springs, auto &&make_state, float impulse) {
     const auto signal = SeatedStrikeRender(modes, springs, make_state, impulse, RingBlocks);
     std::vector<double> levels;
@@ -184,7 +181,7 @@ inline std::vector<double> SeatedRingLevels(const ModalModes &modes, const std::
 struct RingFit {
     double Exponent{0}; // n in rate ~ A^(n-2), from the local rate's slope against level
     double Rate{0}; // The contact-borne rate at the loudest fitted window, dB/s
-    double Level{0}; // That window's own level, dB
+    double Level{0}; // Level at the same window in dB
     uint32_t Points{0};
 };
 
@@ -203,7 +200,7 @@ inline RingFit FitRing(const std::vector<double> &levels, double material_rate, 
         if (levels[i] < peak - 40) break;
         const double rate = (levels[i] - levels[i + 1]) / window_seconds - material_rate - RingRateAt(baseline, levels[i]);
         if (!(rate > 0)) continue;
-        // Level is an amplitude in dB, so a decade of amplitude is 20 dB and the slope is n-2.
+        // Amplitude changes by 20 dB per decade, giving a slope of n-2.
         const double x = levels[i] / 20, y = std::log10(rate);
         sx += x;
         sy += y;

@@ -21,7 +21,7 @@ std::vector<BooleanWork> RecordBooleanWork(state::Registry &r, mtl::ComputeChain
     works.reserve(sources.size());
     jobs.reserve(sources.size());
     for (const auto &[task, first, second] : sources) {
-        // A closed surface's corners all belong to its faces, which derive two fewer triangles than corners.
+        // Each closed polygon contributes two fewer triangles than corners.
         const std::array triangles{first.Counts[1] - 2u * first.Counts[2], second.Counts[1] - 2u * second.Counts[2]};
         const auto &job = jobs.emplace_back(BooleanJob{
             .Operation = BooleanOperation(uint32_t(task.Param0)),
@@ -44,11 +44,10 @@ std::vector<BooleanWork> RecordBooleanWork(state::Registry &r, mtl::ComputeChain
     const auto upload = [&](size_t i) { scratch.Buffer.Update(std::as_bytes(std::span{&jobs[i], 1u}), uint64_t(works[i].Job.Offset) * sizeof(uint32_t)); };
     const auto halfedges = [&](size_t i) { return 3u * works[i].Triangles; };
     const auto faces = [&](size_t i) { return jobs[i].Faces[0] + jobs[i].Faces[1]; };
-    // Every pass runs over the jobs whose records lie in the scratch, each threadgroup finding its job through a table of first tiles.
+    // Resolve each threadgroup's job through the first-tile table in scratch.
     std::vector<SlotOffset> records;
     const auto tiles = [&](auto &&threads_of) { return std::views::iota(size_t{0}, works.size()) | std::views::transform([&](size_t i) { return TileCount(threads_of(i), JobTileThreads); }) | std::ranges::to<std::vector>(); };
     const auto dispatch = [&](MeshPass pass, const mtl::JobTable &table) { chain.Jobs(pipelines[pass], table, JobTileThreads); };
-    // Records `fn(table, jobs)` with the table of the jobs that `threads_of(i)` threads of each job run over.
     const auto with_table = [&](MeshPass pass, auto &&threads_of, auto &&fn) { mtl::GatherJobs(chain, &pipelines[pass], std::span{records}, tiles(threads_of), fn); };
     const auto record = [&](MeshPass pass, auto &&threads_of) { mtl::GatherPass(chain, pipelines[pass], std::span{records}, tiles(threads_of), JobTileThreads); };
     const auto scan = [&](auto &&run_of) { ScanScratch(chain, pipelines, std::views::iota(size_t{0}, works.size()) | std::views::transform(run_of) | std::ranges::to<std::vector>()); };
@@ -122,7 +121,7 @@ std::vector<BooleanWork> RecordBooleanWork(state::Registry &r, mtl::ComputeChain
             std::ranges::fill(scratch.GetMutable({jobs[i].LabelState, 2u}), 0u);
             upload(i);
         }
-        // Each submit runs its rounds over every job, with twice the rounds of the submit before it, until every job's labels converge.
+        // Double the rounds per submission until labels converge across all jobs.
         with_table(MeshPass::BooleanLink, halfedges, [&](const mtl::JobTable &edges, auto) {
             with_table(MeshPass::BooleanJump, [&](size_t i) { return works[i].Vertices; }, [&](const mtl::JobTable &vertices, auto) {
                 bool converged = false;
@@ -189,7 +188,6 @@ std::vector<BooleanWork> RecordBooleanWork(state::Registry &r, mtl::ComputeChain
             upload(i);
         }
         record(MeshPass::BooleanOutputs, [&](size_t i) { return std::max(works[i].Vertices + works[i].Intersections, works[i].Triangles); });
-        // Each pass appends to the polygons through their atomic cursors.
         chain.Concurrent([&] {
             record(MeshPass::BooleanWholeEdges, halfedges);
             record(MeshPass::BooleanPartialEdges, halfedges);

@@ -13,10 +13,10 @@ void FillScratch(mtl::ComputeChain &chain, const MeshPipelines &pipelines, std::
 
 void RecordColliderBuild(mtl::ComputeChain &chain, const MeshPipelines &pipelines, std::span<const ColliderBuild> colliders) {
     const auto records = colliders | std::views::transform([&](const ColliderBuild &collider) { return SlotOffset{chain.Scratch.Buffer.Slot, collider.Runs}; }) | std::ranges::to<std::vector>();
-    // Sorting and tree passes take a tile per JobTileThreads leaves, and prefix passes a tile per digit.
+    // Use JobTileThreads leaves per sort or tree tile and one tile per prefix digit.
     const auto leaf_tiles = colliders | std::views::transform([](const ColliderBuild &collider) { return TileCount(collider.Leaves, JobTileThreads); }) | std::ranges::to<std::vector>();
     const std::vector<uint32_t> digit_tiles(colliders.size(), 16u);
-    // Inside a lane the sort records once the lanes record, so it holds its records and tile counts.
+    // Retain records and tile counts until lane recording finishes.
     mtl::GatherJobs(chain, &pipelines[MeshPass::ColliderSortHistogram], std::span{records}, leaf_tiles, [&chain, &pipelines, records, digit_tiles](const mtl::JobTable &leaves, auto) {
         mtl::GatherJobs(chain, &pipelines[MeshPass::ColliderSortPrefix], std::span{records}, digit_tiles, [&](const mtl::JobTable &digits, auto) {
             const auto dispatch = [&](MeshPass pass, mtl::JobTable table, uint32_t shift) {
@@ -37,7 +37,7 @@ void ScanScratch(mtl::ComputeChain &chain, const MeshPipelines &pipelines, std::
     const auto blocks = [&](const Range &run) { return TileCount(run.Count, BlockElements); };
     std::vector<ScratchScanRun> scans;
     for (const auto &run : runs) scans.push_back({run.Offset, run.Count, TakeScratch(chain, blocks(run)).Offset});
-    // The sum and offset passes take a tile per scan block of a run, and the prefix pass a tile per run.
+    // Allocate one tile per block for sums and offsets and one per run for prefixes.
     const auto block_tiles = runs | std::views::transform(blocks) | std::ranges::to<std::vector>();
     const std::vector<uint32_t> run_tiles(runs.size(), 1u);
     mtl::GatherPass(chain, pipelines[MeshPass::ScratchScanSum], std::span{scans}, block_tiles, JobTileThreads);

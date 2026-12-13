@@ -1,4 +1,3 @@
-// Fast math that keeps Inf and NaN semantics.
 #pragma METAL fp math_mode(relaxed)
 /* SPDX-FileCopyrightText: 2023 Blender Authors
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -50,7 +49,7 @@ inline float4 history_sample(texture2d<float, access::read> history, texture2d<u
             if (all(p >= 0) && all(p < int2(size))) {
                 const float4 ng = guide.read(uint2(p));
                 if (RayLobeActive(ng, pc)) {
-                    // Spatial is shared by the lobes. An unscheduled neighbor has zero radiance.
+                    // Use zero radiance for unscheduled neighbors in shared spatial storage.
                     const bool empty = pc.SplitTiles && RayLobeEmpty(ng, pc.Lobe, closure_weight, uint2(p));
                     value = float4(empty ? float3(0) : to_ycocg(spatial.read(uint2(p)).rgb), 1);
                     identity = uint2(as_type<uint>(ng.w), as_type<uint>(current_geometry.read(uint2(p)).y));
@@ -72,7 +71,7 @@ inline float4 history_sample(texture2d<float, access::read> history, texture2d<u
         return;
     }
     float variance = info.read(pixel).x;
-    // Coverage is forward-composited transport, not a deferred EEVEE closure.
+    // Composite coverage during forward shading.
     if (!pc.Denoise || !pc.HistoryValid || g.w < 0.0f) {
         output.write(current, pixel);
         output_moments.write(float4(variance, 0, 1, 0), pixel);
@@ -177,8 +176,8 @@ inline void RayFilmGather(texture2d<float, access::read> color, uint2 pixel, con
         }
 }
 
-// EEVEE sample_accum_combined and stationary store_combined; input is already exposed.
-// PreviousWeight tracks spatial sample weights, not the luminance-weighted color sum.
+// Use exposed input for EEVEE sample_accum_combined and stationary store_combined.
+// PreviousWeight tracks spatial weights independently of luminance.
 kernel void RayAccumulate(texture2d<float, access::read> color [[texture(0)]], texture2d<float, access::read> accumulation [[texture(1)]], texture2d<float, access::write> output [[texture(2)]], texture2d<float, access::write> next_history [[texture(3)]], constant RayFilmPushConstants &pc [[buffer(1)]], uint2 pixel [[thread_position_in_grid]]) {
     using namespace eevee_film;
     float4 sum(0);
@@ -212,7 +211,7 @@ inline float RayFilmDepth(uint2 pixel, depth2d<float, access::read> depth,
     return FilmLayer && materials.read(pixel).r == 0u ? layer_depth.read(pixel) : depth.read(pixel);
 }
 
-// Film reads the previous image and writes a separate history image, which holds the frame's guide until each pixel writes it.
+// Read previous film separately and overwrite each guide pixel with its new history.
 kernel void RayFilmReproject(
     texture2d<float, access::read> color [[texture(0)]], texture2d<float> history [[texture(1)]],
     texture2d<float, access::write> output [[texture(2)]], texture2d<float, access::read_write> next_history [[texture(3)]],

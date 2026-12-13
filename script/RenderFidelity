@@ -1,8 +1,6 @@
 #!/bin/bash
 
-# Renders the corpus with additional application flags and compares it with the committed corpus.
-# Writes to a separate directory and leaves render/ unchanged.
-# Returns zero when every scene is pixel identical to the committed corpus.
+# Render with extra application flags in a separate directory and return zero for a pixel match against render/.
 
 set -uo pipefail
 

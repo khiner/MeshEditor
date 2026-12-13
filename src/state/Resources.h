@@ -8,18 +8,16 @@
 
 namespace state {
 struct Registry;
-// The reset hook of a resource type that declares `void Reset(T &, Registry &)`, and null for one that declares none.
+// Use Reset(T &, Registry &) when declared beside the type.
 template<typename T> inline constexpr void (*ResetOf)(void *, Registry &) = nullptr;
 template<typename T>
     requires requires(T &t, Registry &r) { Reset(t, r); }
 inline constexpr void (*ResetOf<T>)(void *, Registry &) = [](void *p, Registry &r) { Reset(*static_cast<T *>(p), r); };
 
-// A slot owns its value, or borrows one that another Resources owns and outlives it with.
-// A resource holding scene state declares `void Reset(T &, Registry &)` beside its type, which returns it to its post-init state.
-// Reset touches only its own domain and engine-lifetime resources, so resources reset in any order.
-// An engine-lifetime resource, such as the bindless set whose allocation is order-independent, declares none.
-// Fixed resource slots are selected at compile time.
-// Subgraphs stay in the owning TU.
+// Borrowed resources require an owner that outlives the borrower.
+// Reset scene resources to post-init state using only their domain and engine-lifetime resources to allow arbitrary reset order.
+// Engine-lifetime resources such as the bindless set omit Reset.
+// Select slots at compile time and keep subgraphs in the owning translation unit.
 struct Resources {
     struct Slot {
         void *Value{};
@@ -27,7 +25,6 @@ struct Resources {
         void (*Reset)(void *, Registry &){};
         uint32_t Order{}; // The value's place in its container's creation order.
         ~Slot() { Release(); }
-        // Creates the value when the slot is empty and returns it.
         template<typename T, typename... A> T &Emplace(A &&...args) {
             if (!Value) {
                 Value = static_cast<void *>(new T(std::forward<A>(args)...));
@@ -36,7 +33,7 @@ struct Resources {
             }
             return *static_cast<T *>(Value);
         }
-        // Destroys an owned value, and lets go of a borrowed one.
+        // Destroy owned values and detach borrowed ones.
         void Release() {
             if (auto *value = std::exchange(Value, nullptr); value && Destroy) Destroy(value);
         }
@@ -58,7 +55,7 @@ struct Resources {
         if (!slot.Value) slot.Order = ++Created;
         return slot.template Emplace<T>(std::forward<A>(args)...);
     }
-    // Points the empty slot at a value its owner destroys and resets.
+    // Borrow into an empty slot and leave reset and destruction to the owner.
     template<typename T> T &borrow(T &value) {
         auto &slot = Slots[Type<T>()];
         assert(!slot.Value);
@@ -68,7 +65,7 @@ struct Resources {
         return value;
     }
     template<typename T> void erase() { Slots[Type<T>()].Release(); }
-    // Releases each value after the ones created after it, which may refer to it.
+    // Release in reverse creation order to preserve dependencies.
     void Clear() {
         std::array<Slot *, SchemaSize> held;
         size_t count = 0;

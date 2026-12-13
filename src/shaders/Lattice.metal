@@ -1,7 +1,7 @@
 #pragma once
 // Manifold's level set: marching tetrahedra over a lattice of grid points and body centers.
 // Lattice points have ordinals in lattice order, grid points before body centers, and a field value each.
-// Each point owns the seven lattice edges to its first seven neighbors and the six tetrahedra around its edge toward the next body center or grid point.
+// Assign each lattice point its first seven outgoing edges and six tetrahedra about the edge connecting body center and grid point.
 #include "Bindless.metal"
 
 // A lattice point: its grid index and W, 1 at a grid point and 0 at the body center half a step below it.
@@ -37,13 +37,13 @@ inline LatticeIndex LatticeAt(int3 size, uint v) {
     const int3 limit = size + (w ? 0 : 1);
     return {int3(int(u / uint(limit.y * limit.z)), int((u / uint(limit.z)) % uint(limit.y)), int(u % uint(limit.z))), w};
 }
-// A lattice of `Size` grid points per axis whose point of ordinal v holds the field value Value(v), and the level its surface crosses.
+// Index lattice values by point ordinal with Size grid points per axis.
 template<typename Values> struct LatticeField {
     int3 Size;
     Values Value;
     float Level;
 };
-// The value at a lattice point less the level, zero outside the lattice and at most zero on the box boundary, which closes the surface at the box.
+// Close the surface by capping field minus level at zero on the box boundary and returning zero outside.
 template<typename Values> inline float LatticeValue(LatticeField<Values> field, LatticeIndex i) {
     const uint v = LatticeOrdinal(field.Size, i);
     if (v == InvalidOffset) return 0.f;
@@ -59,7 +59,7 @@ inline bool LatticeInside(float d) { return d > 0.f; }
 struct LatticeEdges {
     uint E[7];
 };
-// `first(v)` is the output vertex of the first crossing of point v once the output is counted, or InvalidOffset to key the crossings.
+// first(v) indexes the first counted crossing of v or returns InvalidOffset for uncounted crossings.
 template<typename Values, typename First> inline LatticeEdges LatticeCrossings(LatticeField<Values> field, LatticeIndex i, First first) {
     LatticeEdges edges;
     const uint v = LatticeOrdinal(field.Size, i);
@@ -76,7 +76,6 @@ template<typename Values, typename First> inline LatticeEdges LatticeCrossings(L
     }
     return edges;
 }
-// Keys the crossings of a lattice whose output is not counted.
 inline uint LatticeKeys(uint) { return InvalidOffset; }
 template<typename Values, typename First, typename Emit> inline void LatticeMarch(LatticeField<Values> field, LatticeIndex base, First first, Emit emit) {
     const LatticeEdges base_edges = LatticeCrossings(field, base, first);
@@ -119,7 +118,6 @@ template<typename Values, typename First, typename Emit> inline void LatticeMarc
         tet[2] = tet[3];
     }
 }
-// The crossings on a point's owned edges and the triangles of its tetrahedra.
 template<typename Values> inline uint2 LatticeCounts(LatticeField<Values> field, LatticeIndex i) {
     const LatticeEdges edges = LatticeCrossings(field, i, LatticeKeys);
     uint crossings = 0u, triangles = 0u;

@@ -28,9 +28,8 @@ std::optional<RegionPlane> FacePlane(state::Registry &r, const Mesh &mesh) {
 }
 
 namespace {
-// Float bits whose unsigned order is the floats' order, matching the kernels.
+// Preserve float order under unsigned comparison as in the kernels.
 float OrderedFloat(uint32_t bits) { return std::bit_cast<float>((bits & 0x80000000u) ? bits & 0x7fffffffu : ~bits); }
-// A task's fill between its submits: its job record in the chain's scratch and what its passes read back.
 struct RegionWork {
     RegionJob Job{};
     uint32_t Record{}, Deviation{}, Aliases{}, Operands{};
@@ -40,7 +39,6 @@ struct RegionWork {
     std::optional<std::vector<std::vector<vec2>>> Loops{std::vector<std::vector<vec2>>{}};
     bool Done{};
 };
-// A Project node's projection of its record onto its plane.
 struct ProjectionRequest {
     uint32_t Record;
     RegionPlane Plane;
@@ -57,7 +55,7 @@ std::vector<std::optional<std::vector<std::vector<vec2>>>> RegionLoops(state::Re
     auto &scratch = chain.Scratch;
     std::vector<RegionWork> works(tasks.size());
     const auto upload = [&](const RegionWork &work) { scratch.Buffer.Update(std::as_bytes(std::span{&work.Job, 1u}), uint64_t(work.Record) * sizeof(uint32_t)); };
-    // Each task's passes record in a lane of its own, so a pass of every task records once.
+    // Use one lane per task to batch matching passes.
     const auto record = [&](const RegionWork &work, MeshPass pass, uint32_t threads) { mtl::GatherPass(chain, pipelines[pass], SlotOffset{scratch.Buffer.Slot, work.Record}, threads); };
     const auto active = [&] { return std::views::iota(0u, uint32_t(works.size())) | std::views::filter([&](uint32_t t) { return !works[t].Done; }); };
     for (uint32_t t = 0u; t < tasks.size(); ++t) {

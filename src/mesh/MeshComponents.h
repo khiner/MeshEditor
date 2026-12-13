@@ -12,8 +12,7 @@ struct RenderInstance {
     state::Entity Entity;
     uint32_t BufferIndex{0};
 };
-// GPU object IDs are the entity slot plus one.
-// Zero remains the background.
+// Use entity slot plus one for GPU object IDs and reserve zero for the background.
 constexpr uint32_t ObjectId(state::Entity e) { return state::Index(e) + 1; }
 
 struct ModelsBuffer {
@@ -25,18 +24,18 @@ struct VertexStoreId {
     uint32_t StoreId;
 };
 
-// The record a graph's instances place, held by its owned mesh entity.
+// The owned mesh entity stores the instanced record.
 struct MeshHandle {
     uint32_t StoreId{~0u};
 };
-// The record a mesh entity's geometry graph evaluates to, which its instances draw and its display path edits in place.
+// Display paths edit the drawn graph output in place.
 struct EvaluatedMesh {
     uint32_t StoreId;
-    // The occurrence of the last display-path node whose output the record holds, or empty after a cook that faulted or evaluated a path that is not chained.
+    // Identify the last node with output in the record or none for failed or unchained evaluations.
     std::vector<state::Entity> Tip{};
 };
-// A new mesh's authored normals in polygon-corner order, held until its base normals derive and the custom corner-normal layer encodes them.
-// A mesh whose source held its shading holds the custom corner normals the layer takes as they are, by halfedge, in their place.
+// Retain authored normals in polygon corner order until base normals are available for offset encoding.
+// Use existing custom offsets by halfedge for sources with explicit shading.
 struct AuthoredCornerNormals {
     std::vector<vec3> Corners;
     std::vector<CustomNormal> Offsets{};

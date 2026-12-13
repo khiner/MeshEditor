@@ -45,8 +45,6 @@ void EmplaceTag(state::Registry &r, state::Entity e, std::span<const std::byte>)
 template<typename C>
 void SerializeThunk(const void *component, std::vector<std::byte> &out) {
     const auto start = out.size();
-    // Grow only the appended record.
-    // Vector capacity handles allocation growth.
     zpp::bits::out archive{out, zpp::bits::exact_enlarger{}};
     archive.reset(start);
     const auto result = archive(*static_cast<const C *>(component));
@@ -84,7 +82,6 @@ template<typename T, size_t N> struct PaddingFreeTrait<std::array<T, N>> {
 template<typename C>
 constexpr bool EncodesAsBytes = PaddingFreeTrait<C>::Value;
 
-// Decodes a whole record in the entry's encoding.
 template<typename C> bool Decode(std::span<const std::byte> bytes, C &value) {
     if constexpr (std::is_empty_v<C>) {
         return bytes.empty();
@@ -104,7 +101,7 @@ void EmplaceDecoded(state::Registry &r, state::Entity e, std::span<const std::by
     else if (C value{}; Decode(bytes, value)) r.store<C>(e, std::move(value));
 }
 
-// Checks the byte encoding against zpp on a value whose bytes count upward, so reordered or resized members differ.
+// Compare ascending byte patterns against zpp to detect reordered or resized members.
 template<typename C>
 bool BytesMatchSerialization() {
     alignas(C) std::byte storage[sizeof(C)];
@@ -130,7 +127,7 @@ bool ValuesEqual(const void *a, const void *b) {
     }
 }
 
-// Visits each float of a value and its nested values, with a quaternion as one value.
+// Visit nested floats and treat each quaternion as a unit.
 void ForEachFloat(auto &value, auto &&visit) {
     using T = std::remove_cvref_t<decltype(value)>;
     if constexpr (std::same_as<T, float> || std::same_as<T, numeric::quat>) visit(value);
@@ -147,7 +144,7 @@ void ForEachFloat(auto &value, auto &&visit) {
     else if constexpr (field::Walkable<T>) field::ForEach(value, [&](auto &v, auto) { ForEachFloat(v, visit); });
 }
 
-// Gives each float of `ours` within a relative 1e-5 of its counterpart in `theirs` the counterpart's value, and each quaternion within it of its counterpart or its negation.
+// Copy matching floats from theirs into ours within relative tolerance 1e-5, accepting either quaternion sign.
 void SnapNear(auto &ours, const auto &theirs) {
     std::vector<float> floats;
     std::vector<numeric::quat> quats;
@@ -179,7 +176,6 @@ constexpr Comparator MakeComparator() {
     else return nullptr;
 }
 
-// Selects the Tag, Bytes or Serialized encoding from the component traits.
 template<typename C>
 snapshot::SnapshotEntry MakeEntry() {
     using snapshot::Encoding;
@@ -192,7 +188,6 @@ snapshot::SnapshotEntry MakeEntry() {
     }
 }
 
-// Encodes a whole record in the entry's encoding.
 template<typename C> void Encode(const C &value, std::vector<std::byte> &out) {
     if constexpr (!std::is_empty_v<C>) {
         if constexpr (EncodesAsBytes<C>) SerializeBytes<C>(&value, out);
@@ -265,7 +260,7 @@ void Add(Tables &tables) {
                 auto ours = CopyNative(*static_cast<const C *>(a));
                 size_t i = 0;
                 bool matched = true;
-                // A reference pairs with the reference at its position, or else with the one it matches, since a map orders its keys by entity.
+                // Match references by position first and then by identity mapping because maps sort keys by entity.
                 state::ForEachEntity(ours, [&](state::Entity &e) {
                     if (i < references.size()) {
                         if (match(e, references[i])) e = references[i];
@@ -372,7 +367,7 @@ void Add(Tables &tables) {
             entry.Place = [](state::Registry &r, state::Entity e, std::span<const std::byte> bytes) {
                 C value{};
                 if (!Decode(bytes, value)) return;
-                // An identity without this value may become its kind of entity through history.
+                // History can restore the component that determines this identity's kind.
                 if (r.all_of<C>(e)) r.replace_if_changed(e, value);
                 else Retain(r, e, std::move(value));
             };
@@ -381,7 +376,6 @@ void Add(Tables &tables) {
     }
     tables.Snapshots[id].Kind = ComponentRole;
 }
-// Classifies one domain's Persistent, Workspace, and Derived components.
 template<typename... Ps, typename... Ws, typename... Ds>
 void Classify(Tables &tables, TypeList<Ps...>, TypeList<Ws...>, TypeList<Ds...>) {
     (Add<Ps, Role::Persistent>(tables), ...);

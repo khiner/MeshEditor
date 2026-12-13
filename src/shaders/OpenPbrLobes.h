@@ -2,7 +2,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// The lobes OpenPBR adds to the glTF lobe set, in the frame of the surface normal.
+// Express additional OpenPBR lobes in the surface normal frame.
 // Each value is the BSDF times the cosine of the light direction.
 
 // Energy-compensated Oren-Nayar diffuse reflection (EON), on Fujii's single-scattering lobe.
@@ -15,12 +15,11 @@ inline float EonSingleAlbedo(float mu, float roughness) {
     const float g = s * (acos(c) - s * c) + 2.0f * ((s / c) * (1.0f - s * s * s) - s) / 3.0f;
     return a + b * g / M_PI_F;
 }
-// The hemispherical average of the single-scattering albedo.
 inline float EonSingleAverage(float roughness) {
     const float a = 1.0f / (1.0f + EonFujii1 * roughness);
     return a * (1.0f + EonFujii2 * roughness);
 }
-// The color of the multiple-scattering lobe that restores the energy the single-scattering lobe loses.
+// Restore lost single-scattering energy with multiple scattering.
 inline float3 EonMultipleColor(float3 color, float roughness) {
     const float average = EonSingleAverage(roughness);
     return color * color * average / (1.0f - color * max(0.0f, 1.0f - average));
@@ -36,7 +35,7 @@ inline float3 EonValue(float3 color, float roughness, float NdotL, float NdotV, 
 }
 inline float3 EonAlbedo(float3 color, float roughness, float NdotV) { return mix(EonMultipleColor(color, roughness), color, EonSingleAlbedo(NdotV, roughness)); }
 
-// Zeltner's sheen: a linearly transformed cosine whose frame's x axis is the view direction projected onto the surface.
+// Align the transformed cosine frame in Zeltner sheen with the projected view direction.
 // Its distribution integrates to one over the hemisphere, and the lobe's value is the distribution times the directional albedo.
 inline float ZeltnerRoughness(float roughness) { return clamp(roughness, 0.01f, 1.0f); }
 // The directional albedo, by a Gaussian fit.
@@ -53,13 +52,13 @@ inline float2 ZeltnerInverse(float NdotV, float roughness) {
     const float x = NdotV, y = ZeltnerRoughness(roughness);
     return {(2.58126f * x + 0.813703f * y) * y / (1.0f + 0.310327f * x * x + 2.60994f * x * y), sqrt(1.0f - x) * (y - 1.0f) * y * y * y / (0.0000254053f + 1.71228f * x - 1.71506f * x * y + 1.34174f * y * y)};
 }
-// The distribution of a light direction `w` in the lobe's frame, where `inverse` holds the inverse transform's diagonal and shear.
+// Evaluate the lobe distribution at w using the diagonal and shear of the inverse transform.
 inline float ZeltnerDistribution(float3 w, float2 inverse) {
     const float3 original{inverse.x * w.x + inverse.y * w.z, inverse.x * w.y, w.z};
     const float length2 = dot(original, original), scale = inverse.x / length2;
     return max(original.z, 0.0f) / M_PI_F * scale * scale;
 }
-// Samples a direction in the lobe's frame by the distribution, which is its probability.
+// Sample in the lobe's local frame using its distribution as the probability density.
 inline float3 ZeltnerSample(float2 u, float2 inverse, thread float &pdf) {
     const float radius = sqrt(u.x), phi = 2.0f * M_PI_F * u.y;
     const float3 original{radius * cos(phi), radius * sin(phi), sqrt(max(0.0f, 1.0f - u.x))};
@@ -71,8 +70,8 @@ inline float3 ZeltnerSample(float2 u, float2 inverse, thread float &pdf) {
     return w;
 }
 
-// The F82-tint Fresnel: a Schlick Fresnel from `f0` to `f90` less `b` times the cosine times its sixth power of one less it.
-// `b` makes the value at the cosine of one seventh the Schlick value times the tint.
+// Compute F82 tint as Schlick Fresnel minus b × cosine × (1 − cosine)⁶.
+// Choose b to scale Schlick by tint at cosine 1/7.
 inline float3 F82Coefficient(float3 f0, float3 f90, float3 tint) {
     constexpr float f = 6.0f / 7.0f, f5 = f * f * f * f * f, f6 = f5 * f;
     return mix(f0, f90, f5) * (1.0f - tint) * (7.0f / f6);

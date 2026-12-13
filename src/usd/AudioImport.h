@@ -11,6 +11,6 @@ struct MaterialImport;
 namespace usd {
 struct Scene;
 
-// Adds the scene's audio components to the objects of its nodes, with each sound file a document asset.
+// Add audio components with document asset references for sound files.
 void ImportAudio(state::Registry &, const Scene &, std::span<const state::Entity> objects, graph::MaterialImport &);
 } // namespace usd

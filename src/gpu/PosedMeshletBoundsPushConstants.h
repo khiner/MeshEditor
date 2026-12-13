@@ -2,8 +2,7 @@
 
 #include "gpu/MeshElementSet.h"
 
-// A full-frame descriptor expands a pinned finest node's member run on the GPU, through the record's member and meshlet sets.
-// There is no per-meshlet CPU tile list, and output addresses do not depend on rank.
+// Expand pinned finest nodes through the member and meshlet sets on the GPU, with output addresses independent of rank.
 struct PosedMeshletBoundsJob {
     uint32_t FirstGroup DEFAULT(), Count DEFAULT(), Instance DEFAULT();
     uint32_t Members DEFAULT(), MemberSet DEFAULT(), MeshletSet DEFAULT();

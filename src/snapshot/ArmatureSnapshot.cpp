@@ -4,8 +4,8 @@
 #include "selection/BoneSelection.h"
 #include "snapshot/SnapshotRegistration.h"
 
-// Excludes derived caches because unordered-map iteration would make snapshots nondeterministic.
-// Static because zpp::bits finds `serialize` by argument-dependent lookup, which skips anonymous namespaces.
+// Exclude derived caches to avoid nondeterministic map order.
+// Use static because zpp::bits locates serialize by argument-dependent lookup, which skips anonymous namespaces.
 
 static constexpr auto serialize(auto &archive, const ArmatureBone &b) { return archive(b.Id, b.ParentBoneId, b.JointNodeIndex, b.Name, b.RestLocal); }
 static constexpr auto serialize(auto &archive, ArmatureBone &b) { return archive(b.Id, b.ParentBoneId, b.JointNodeIndex, b.Name, b.RestLocal); }

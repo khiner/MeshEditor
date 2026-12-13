@@ -3,9 +3,7 @@
 #include "mesh/NamedAttribute.h"
 
 namespace graph {
-// The data types a socket carries.
-// A color is three or four floats, and a matrix has no attribute storage.
-// An image is a grid of values that image nodes sample.
+// Colors have three or four floats and matrices have no attribute storage.
 enum class DataType : uint8_t { Float,
                                 Vec2,
                                 Vec3,
@@ -20,13 +18,11 @@ enum class DataType : uint8_t { Float,
                                 Instances,
                                 Image,
                                 Reference };
-// A value of a numeric data type, in the words of its components.
 struct NumericValue {
     AttributeValue Words{};
     DataType Type{DataType::Float};
     bool operator==(const NumericValue &) const = default;
 };
-// The value of one port of a subgraph, by the port's id.
 struct PortValue {
     uint16_t PortId{};
     NumericValue Value{};

@@ -26,16 +26,15 @@ struct BeautifyContext {
     uint2 KeyOf(uint n) const { return Key(Vertex(n), Vertex(Next(n))); }
     // The key of the diagonal a soup edge rotates to, between the corners before its two users.
     uint2 Diagonal(device const uint *edge) const { return Key(Vertex(Prev(edge[2])), Vertex(Prev(edge[3]))); }
-    // True when a slot written before this pass holds the key.
     bool TableExists(uint2 key) const { return Find(key) != nullptr; }
     void Claim(uint2 key) const { Table().Claim(key, HashPair(key.x, key.y)); }
-    // The first slot holding the key, once every claim of the round has written its value.
+    // Return the first matching slot after all claims finish.
     device uint *Find(uint2 key) const { return Table().Find(key, HashPair(key.x, key.y)); }
 };
 
 inline float3 BeautifyCross(float3 a, float3 b, float3 c) { return cross(b - a, c - a); }
 // Blender's BLI_polyfill_edge_calc_rotate_beauty__area over the quad a, b, c, d, whose diagonal b-d rotates to a-c.
-// The cost is negative where the rotation raises the two triangles' summed area-to-perimeter ratios.
+// Negative costs increase the sum of triangle area-to-perimeter ratios.
 inline float BeautifyCost(float3 a, float3 b, float3 c, float3 d) {
     const float3 sum = BeautifyCross(b, c, d) + BeautifyCross(b, d, a);
     const float scale = length(sum);
@@ -57,13 +56,12 @@ inline float BeautifyCost(float3 a, float3 b, float3 c, float3 d) {
     const float ab = length(a - b), bc = length(b - c), cd = length(c - d), da = length(d - a), ac = length(a - c), bd = length(b - d);
     const float old_quality = abs(old_a) / (bc + cd + bd) + abs(old_b) / (da + ab + bd);
     const float new_quality = abs(new_a) / (ab + bc + ac) + abs(new_b) / (cd + da + ac);
-    // A cost within rounding of zero counts as zero, so equal-quality diagonals do not rotate.
+    // Round near-zero costs to zero to preserve equal-quality diagonals.
     const float cost = old_quality - new_quality;
     return abs(cost) <= 8.f * FLT_EPSILON * max(old_quality, new_quality) ? 0.f : cost;
 }
 
-// Each corner of a selected triangle records its halfedge and vertex and claims a slot for the edge key it starts.
-// A corner of any other face writes InvalidOffset.
+// Reserve an edge key per selected triangle corner and use InvalidOffset for other corners.
 kernel void BeautifyCorners(JOB_TABLE_ARGS(BeautifyJob)) {
     JOB_THREAD(pc, n);
     if (n >= pc.NodeCount) return;
@@ -82,7 +80,7 @@ kernel void BeautifyCorners(JOB_TABLE_ARGS(BeautifyJob)) {
     const uint next = range.x + (n + 1u) % 3u;
     ctx.Claim(ctx.Key(a, ctx.View.VertexOf(next)));
 }
-// Each corner finds its key's first slot and offers itself as its owner, the lowest corner winning.
+// Choose the lowest corner per key.
 kernel void BeautifyOwners(JOB_TABLE_ARGS(BeautifyJob)) {
     JOB_THREAD(pc, n);
     if (n >= pc.NodeCount) return;
@@ -90,7 +88,6 @@ kernel void BeautifyOwners(JOB_TABLE_ARGS(BeautifyJob)) {
     if (ctx.Node(n)[0] == InvalidOffset) return;
     atomic_fetch_min_explicit(AtomicWord(ctx.Find(ctx.KeyOf(n)) + 2u), n, memory_order_relaxed);
 }
-// Each corner joins its owner's users and marks the owner, which the scan turns into compact edge indices.
 kernel void BeautifyUsers(JOB_TABLE_ARGS(BeautifyJob)) {
     JOB_THREAD(pc, n);
     if (n > pc.NodeCount) return;
@@ -104,8 +101,7 @@ kernel void BeautifyUsers(JOB_TABLE_ARGS(BeautifyJob)) {
     atomic_fetch_max_explicit(AtomicWord(ctx.Runs.Run(pc.Second) + owner), n, memory_order_relaxed);
     if (owner == n) owners[n] = 1u;
 }
-// An eligible edge is selected and has exactly two faces, both in the soup.
-// An edge whose faces are all in the soup marks its mesh edge as soup-owned.
+// Require exactly two incident faces in the triangle set for each selected edge.
 kernel void BeautifyEdges(JOB_TABLE_ARGS(BeautifyJob)) {
     JOB_THREAD(pc, n);
     if (n >= pc.NodeCount) return;
@@ -148,8 +144,8 @@ kernel void BeautifyCost(JOB_TABLE_ARGS(BeautifyJob)) {
     edge[4] = as_type<uint>(cost);
     if (cost < 0.f) ctx.Runs.Run(pc.Flags)[e] = BeautifyFlagCandidate;
 }
-// A candidate rotates when no candidate on its two triangles costs less, or the same with a lower index.
-// Its new diagonal must not already be an edge, and it claims the diagonal for the round.
+// Choose the cheapest candidate incident to either triangle and break ties by lower index.
+// Require a new diagonal and reserve it for this round.
 kernel void BeautifySelect(JOB_TABLE_ARGS(BeautifyJob)) {
     JOB_THREAD(pc, e);
     if (e >= pc.EdgeCount) return;
@@ -181,7 +177,7 @@ kernel void BeautifyResolve(JOB_TABLE_ARGS(BeautifyJob)) {
     device const uint *edge = ctx.Edge(e);
     atomic_fetch_min_explicit(AtomicWord(ctx.Find(ctx.Diagonal(edge)) + 2u), e, memory_order_relaxed);
 }
-// Blender's BM_edge_rotate over the soup: the two triangles take the other diagonal, and each outer edge keeps its identity under its new corner.
+// Match Blender BM_edge_rotate by preserving outer edge identities across diagonal changes.
 kernel void BeautifyFlip(JOB_TABLE_ARGS(BeautifyJob)) {
     JOB_THREAD(pc, e);
     if (e >= pc.EdgeCount) return;

@@ -19,7 +19,7 @@ int WrapFrame(int frame, const TimelineRange &range) {
 } // namespace
 
 void Apply(state::Registry &r, const Action &action) {
-    // The active viewport presents the scene in its next frame step, with its authored lighting when it has some.
+    // Present the scene next frame with authored lighting when available.
     const auto enter_presentation = [&] {
         const auto scene = FrameScene(r);
         const bool explicit_ibl = r.all_of<ImageLight>(scene);
@@ -72,10 +72,9 @@ void Apply(state::Registry &r, const Action &action) {
                 const int current = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
                 const auto &range = r.get<const TimelineRange>(state::Document);
                 const bool wrap = r.get<const TimelineNavigation>(state::Document).Wrap;
-                // Wrapping ignores keys outside the range and continues from the far end when none remain.
+                // Wrap to the opposite end of the range and ignore keys outside it.
                 const auto in_range = [&](float key) { return !wrap || (key >= float(range.StartFrame) && key <= float(range.EndFrame)); };
                 const auto frame_of = [](float key) { return int(std::lround(key)); };
-                // The first key in the order past the current frame, or the first key at all when wrapping.
                 const auto first_past = [&](auto &&ordered, auto &&past) -> std::optional<int> {
                     for (const float key : ordered) {
                         if (in_range(key) && past(frame_of(key))) return frame_of(key);

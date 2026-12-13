@@ -10,9 +10,7 @@ kernel void RetessellateFaces(JOB_TABLE_ARGS(RetessellateFacesJob), uint simd_la
     const ElementValues<packed_uint3> triangles{BindlessBufferMutable(packed_uint3,b,job.TriangleSlot),BindlessBuffer(uint,b,job.Tables.Triangles.Slot)+job.Tables.Triangles.Offset};
     device uint *first_triangles=BindlessBufferMutable(uint,b,job.FaceTrianglesSlot);
     const bool dense=job.Faces.Slot==InvalidSlot;
-    // Entry k's face handle and scratch offset.
     const auto entry_of=[&](uint k) { return dense ? uint2(k,0u) : uint2(reinterpret_cast<device const packed_uint2 *>(BindlessBuffer(uint,b,job.Faces.Slot)+job.Faces.Offset)[k]); };
-    // Calls `visit` with entry k's face corner count, corner positions, scratch and triangle writer.
     const auto polygon=[&](uint k,auto visit) {
         const uint2 entry=entry_of(k);
         const uint face=HandleAddress<MeshElementBlockSize>(b,job.Tables.Faces,entry.x);

@@ -55,7 +55,7 @@ Result Capture(state::Registry &r, const char *variable) {
     return {};
 }
 
-// An operator the benchmark prepares an input or a selection for, or Plain for one applied to the selected elements of a sphere.
+// Plain uses the selected elements of a sphere.
 enum class SingleEdit { Plain,
                         Inset,
                         SeparateSelected,
@@ -95,9 +95,9 @@ enum class SingleEdit { Plain,
                         Position,
                         Join };
 template<typename A> action::Action Edit(A a) { return action::MakeAction(std::move(a)); }
-// `Make` builds the action of an edit applied in one step, or is null for an edit the benchmark drives itself.
-// `Stage` emits step `i` of an edit applied as a gesture, over one element or over all.
-// `Kinds` are the nodes of a chain appended in Object mode, whose gesture changes a parameter of its first or last node.
+// Make supplies single-step actions unless the benchmark drives the edit directly.
+// Stage emits gesture steps for one or all elements.
+// Kinds specifies an Object mode chain with a parameter edit at either end.
 struct EditSpec {
     SingleEdit Op;
     const char *Argument;
@@ -192,7 +192,6 @@ constexpr std::array EditSpecs{
     EditSpec{SingleEdit::Plain, "wireframe", Element::Face, [] { return Edit(action::mesh::Wireframe{}); }},
 };
 
-// One run: the mesh, the edit, and how much of the mesh the edit covers.
 struct Run {
     uint32_t Slices{};
     std::filesystem::path Scene{};
@@ -202,15 +201,13 @@ struct Run {
     const EditSpec *Edit{};
     // `one` element or `all` elements of the operator's domain, or the `first` or `last` node of a chain.
     std::string_view Selection{"one"};
-    // Also times a restore of the edit after the history evicts its state, which saves the project.
+    // Save the project to time a restore after eviction.
     bool Cold{};
 };
-// The phases a run timed, which the table reads in place of printed rows.
 struct Report {
     uint32_t Faces{};
     std::vector<std::pair<std::string, double>> Phases;
 };
-// A run's engine and the mesh it edits.
 struct Session {
     state::Registry &R;
     project::Project &P;
@@ -219,13 +216,11 @@ struct Session {
     state::Entity Entity{state::Null};
     uint32_t Vertices{}, Faces{};
     size_t Selected{};
-    // The history node and mesh storage state the edit starts from, and the mesh's vertex and face counts there.
     uint32_t Base{};
     store::Hash128 State{};
     std::array<uint32_t, 2> Source{};
 };
 
-// Progress on stderr, which a table run omits.
 template<typename... Args> void Note(const Session &s, std::format_string<Args...> format, Args &&...args) {
     if (!s.Table) std::println(stderr, format, std::forward<Args>(args)...);
 }
@@ -247,7 +242,6 @@ Result RenderStep(const Session &s, std::string_view name) {
     return {};
 }
 
-// Renders the mesh and commits the history node the edit starts from.
 void Baseline(Session &s) {
     Note(s, "Rendering the baseline...");
     SubmitViewports(s.R);
@@ -260,14 +254,14 @@ void Baseline(Session &s) {
     profile::ClearStats();
     profile::Enable(!s.Table && !std::getenv("MESHEDITOR_EDIT_BENCH_UNPROFILED"));
 }
-// Fails for an edit that left the history node or the mesh storage state it started from.
+// Require changes to both the history node and mesh storage.
 Result Changed(const Session &s) {
     if (*s.P.History.Present == s.Base || s.R.Resources.get<MeshStore>().StateHash() == s.State) return std::unexpected{std::string{s.Config.Edit->Argument} + " changed nothing"};
     return {};
 }
 
-// Times each step of a gesture with the frame that cooks it, then the commit.
-// `probe` runs after the first step, outside the timings.
+// Include frame evaluation in each gesture step and time the commit separately.
+// Run probe outside timing after the first step.
 Result Gesture(Session &s, auto &&stage, auto &&probe) {
     std::vector<double> warm;
     for (uint32_t i = 0; i < s.Config.Updates; ++i) {
@@ -293,8 +287,8 @@ Result Gesture(Session &s, auto &&stage, auto &&probe) {
     return Changed(s);
 }
 
-// Times navigation to the baseline and back to the edit, then with Cold a restore of the edit once the history evicted its state.
-// A gesture's history also replays to the same state.
+// Time undo and redo, adding a restore after eviction for Cold.
+// Check gesture replay against the same final state.
 Result Navigation(Session &s) {
     auto &p = s.P;
     const auto edited = *p.History.Present;
@@ -317,7 +311,7 @@ Result Navigation(Session &s) {
     return {};
 }
 
-// Adds the mesh the edit runs on: the operator's own input, the scene file's largest mesh, or a UV sphere.
+// Use the operator's input, the largest mesh in the scene or a UV sphere.
 Result PlaceScene(Session &s) {
     auto &r = s.R;
     auto &p = s.P;
@@ -404,7 +398,6 @@ Result PlaceScene(Session &s) {
     return {};
 }
 
-// Times a gesture that changes a parameter of the first or last node of a chain appended to the mesh's graph.
 Result BenchChain(Session &s) {
     using namespace action::mesh;
     auto &r = s.R;
@@ -435,7 +428,6 @@ Result BenchChain(Session &s) {
     return Navigation(s);
 }
 
-// Times an Edit mode operator on a selection of the mesh: a gesture's steps and commit, or one committed action.
 Result BenchEdit(Session &s) {
     auto &r = s.R;
     auto &p = s.P;
@@ -795,8 +787,8 @@ Result BenchEdit(Session &s) {
     return {};
 }
 
-// Timings include the production project, event and history path, and exclude audits and rendering.
-// A table run fills `table` and prints nothing.
+// Include project, event and history processing and exclude audits and rendering.
+// Table runs collect results silently.
 Result Bench(const Run &run, Report *table) {
     const TestDir dir{"mesheditor-edit-bench"};
     Paths::Init(MESHEDITOR_BUILD_DIR, dir.Path);
@@ -820,7 +812,7 @@ Result Bench(const Run &run, Report *table) {
         if (auto result = PlaceScene(s); !result) return result;
         return run.Edit->Kinds.empty() ? BenchEdit(s) : BenchChain(s);
     };
-    // An operator's exception reports before engine teardown, since teardown waits for every GPU command and a command that never completes blocks later output.
+    // Report exceptions before teardown because a stalled GPU command can block it indefinitely.
     const auto result = [&]() -> Result {
         try {
             return body();
@@ -847,7 +839,7 @@ Result Bench(const Run &run, Report *table) {
     return {};
 }
 
-// The runs a call without arguments times: a gesture on the first and on the last node of each chain, and a drag of every vertex in Edit mode without and with rendering.
+// By default time edits at both ends of each chain and a full vertex drag with and without rendering.
 struct TableRow {
     uint32_t Slices;
     std::string_view Op, Selection;
@@ -883,7 +875,7 @@ int main(int argc, char **argv) {
             Report report;
             if (const auto result = Bench({.Slices = row.Slices, .Updates = 11u, .Render = row.Render, .Edit = &*spec_of(row.Op), .Selection = row.Selection, .Cold = true}, &report); !result) return fail(result.error());
             const auto phase = [&](std::string_view name) { return std::ranges::find(report.Phases, name, [](const auto &timed) -> std::string_view { return timed.first; })->second; };
-            // The median over the warm steps, which follow the phase's step zero.
+            // Exclude step zero from the median.
             const auto warm = [&](std::string_view prefix) {
                 std::vector<double> steps;
                 for (const auto &[name, ms] : report.Phases) {

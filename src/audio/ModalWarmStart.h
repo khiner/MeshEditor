@@ -1,7 +1,6 @@
 #pragma once
 
-// Stores the latest full eigenvector basis for matching Tet10 operator inputs.
-// One scene-level slot supports the object under active editing.
+// Retain one full eigenvector basis for the active object's matching Tet10 operator inputs.
 struct ModalWarmStart {
     size_t OperatorHash{};
     fastfem::ModeBasis Basis{};

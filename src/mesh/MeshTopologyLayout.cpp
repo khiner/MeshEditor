@@ -20,7 +20,7 @@ MeshStore::TopologyCounts TopologyOutputBounds(const MeshTopologyTask &task, Mes
     const auto counts = [](uint64_t v, uint64_t h, uint64_t f) {
         return MeshStore::TopologyCounts{GpuCount(v), GpuCount(h), GpuCount(f)};
     };
-    // Welding can leave loose edges, and each face keeps at least three of the source corners.
+    // Allow loose edges after welding and at least three surviving corners per face.
     if (TopologyIsMerge(task.Op)) return counts(V, 2 * H, F ? H / 3u : 0u);
     switch (TopologyBaseOp(task.Op)) {
         case MeshTopologyOp::DeleteVertices:
@@ -44,7 +44,7 @@ MeshStore::TopologyCounts TopologyOutputBounds(const MeshTopologyTask &task, Mes
             const uint64_t width = GpuCount(c + 1);
             const auto rows = GpuCount(width * width), inner = GpuCount(c * c);
             const auto face_rows = GpuCount(uint64_t(rows) * F), hc = GpuCount(H * c);
-            // A partition fills a quad with twice a grid's triangles, and face points add a quad per corner.
+            // Allow twice the grid triangle count per quad and one quad per corner for face points.
             const uint64_t partition = (task.Flags & TopologyFlagListCounts) ? face_rows : 0u, quads = (task.Flags & TopologyFlagFacePoints) ? H : 0u;
             return counts(V + hc + GpuCount(uint64_t(inner) * F) + F, 4ull * face_rows + H + 2ull * hc + 6ull * partition + 4ull * quads, uint64_t(face_rows) + hc + F + 2ull * partition + quads);
         }
@@ -126,7 +126,6 @@ uint32_t TopologyTableWords(MeshTopologyOp op, MeshStore::TopologyCounts source)
     return GpuCount(std::bit_ceil(keys + keys / 2 + 1));
 }
 
-// Allocate scratch runs from `base` and return their total word count.
 uint32_t LayoutTopologyScratch(MeshTopologyJob &job, MeshStore::TopologyCounts source, MeshStore::TopologyCounts bounds, uint32_t base) {
     const auto op = job.Op;
     const uint64_t V = source.Vertices, H = source.Halfedges, F = source.Faces;
@@ -154,12 +153,13 @@ uint32_t LayoutTopologyScratch(MeshTopologyJob &job, MeshStore::TopologyCounts s
     job.FaceMapOffset = take(bounds.Faces);
     job.CornerProvenanceOffset = take(job.CornerAttributes & (MeshAttributeBit_Normal | MeshAttributeBit_Tangent) ? 2ull * bounds.Halfedges : 0u);
     job.LabelOffset = take(TopologyIterates(op) ? 4 * F + 2 * V : 0u);
-    // Triangulation keeps ear links, projected corners and ear costs per source halfedge, so polygon valence has no shader limit.
+    // Allocate ear links, projected corners and costs per halfedge to avoid fixed shader valence limits.
     const uint64_t aux = op == MeshTopologyOp::ExtrudeRegion || op == MeshTopologyOp::Wireframe                                               ? 2ull * H :
         op == MeshTopologyOp::Triangulate || op == MeshTopologyOp::SplitConcaveFaces                                                          ? 2ull * PolygonTriangulationWords * H :
         op == MeshTopologyOp::EdgeSplit || op == MeshTopologyOp::BevelEdges || (job.Flags & (TopologyFlagEdgeLists | TopologyFlagScreenCuts)) ? H :
                                                                                                                                                 0u;
-    // The wire edge map takes a run of its own beside other halfedge aux state, and is the aux run otherwise, where a deletion and a copy first classify their edges.
+    // Reserve separate wire edge scratch only when other halfedge data uses the auxiliary range.
+    // Classify edges before deletion or copying.
     job.HalfedgeAuxOffset = take(aux || !TopologyMapsWireEdges(op) ? aux : H);
     job.WireEdgeMapOffset = aux && TopologyMapsWireEdges(op) ? take(H) : job.HalfedgeAuxOffset;
     const uint64_t split_width = op == MeshTopologyOp::Subdivide ?

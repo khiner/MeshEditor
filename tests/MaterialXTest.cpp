@@ -15,8 +15,7 @@ std::string Join(const std::vector<std::string> &parts) {
     return joined;
 }
 
-// A Metal function named for the declaration that evaluates its native implementation.
-// Implementations read no input without a Metal value, so those inputs have no parameter.
+// Omit parameters for inputs without a Metal representation because native implementations never read them.
 std::string Function(const mx::Declaration &d, const auto &implementation) {
     std::vector<std::string> parameters, arguments, results;
     for (const auto &input : d.Inputs) {

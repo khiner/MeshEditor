@@ -16,12 +16,10 @@ using namespace boost::ut;
 namespace ref = MaterialX;
 
 namespace {
-// The value sets of a declaration's literals, each its own evaluation.
+// Evaluate each set of literal values independently.
 constexpr uint32_t ValueSets{32};
-// The test mesh is a grid of this many quads along each side.
 constexpr uint32_t GridSize{16};
 
-// Nodes with value outputs that one side cannot evaluate yet, and why.
 const std::array<std::pair<std::vector<std::string_view>, std::string_view>, 9> Skipped{{
     {{"blur"}, "MaterialX passes the input through, which the specification's blur gives only at size zero."},
     {{"bitangent"}, "Reads a bitangent, which no domain stores."},
@@ -39,10 +37,9 @@ bool IsSkipped(std::string_view node) {
 }
 bool IsMatrix(mx::Type type) { return type == mx::Type::Matrix33 || type == mx::Type::Matrix44; }
 
-// Every image input reads the test image, a grid of this many texels along each side.
 constexpr uint32_t ImageSize{8};
 
-// The reference library: MaterialX's libraries MeshEditor loads and MeshEditor's own nodes, read by MaterialX.
+// Load both the shared libraries and MeshEditor nodes with MaterialX for reference.
 const ref::DocumentPtr &ReferenceLibrary() {
     static const auto library = [] {
         auto doc = ref::createDocument();
@@ -53,7 +50,7 @@ const ref::DocumentPtr &ReferenceLibrary() {
     return library;
 }
 
-// The words of a reference value of the type, in file order, or the text of a string.
+// Preserve file word order and represent strings as text.
 mx::Value ReferenceValue(std::string_view type_name, const ref::ValuePtr &value) {
     if (type_name == "string" || type_name == "filename") return value ? value->getValueString() : std::string{};
     const auto type = *std::ranges::find_if(std::views::iota(0u, uint32_t(mx::Type::MultiOutput) + 1u), [&](uint32_t t) { return mx::Name(mx::Type(t)) == type_name; });
@@ -81,7 +78,6 @@ mx::Value ReferenceValue(std::string_view type_name, const ref::ValuePtr &value)
     return words;
 }
 
-// What a declaration states about its ports, comparable between the registry and the reference library.
 struct PortStatement {
     std::string Name, Type;
     mx::Value Default;
@@ -118,10 +114,9 @@ DeclarationStatement Statement(const ref::NodeDef &d) {
     return statement;
 }
 
-// The declaration's output type, or the multi-output type for several outputs.
 std::string_view OutputTypeName(const mx::Declaration &d) { return d.Outputs.size() == 1 ? mx::Name(d.Outputs[0].Type) : mx::Name(mx::Type::MultiOutput); }
 
-// Whether another declaration of the node takes the same input types to a different output type, so a node stores its output type.
+// Store an explicit output type for overloads with identical input types and different outputs.
 bool StoresOutput(const mx::Library &lib, const mx::Declaration &d) {
     const auto inputs = [](const mx::Declaration &other) { return other.Inputs | std::views::transform([](const mx::Port &p) { return std::pair{p.Name, p.Type}; }) | std::ranges::to<std::vector>(); };
     return std::ranges::any_of(mx::NodeDeclarations(lib, d.Node), [&](uint32_t other) {
@@ -142,7 +137,6 @@ mx::Type TypeOf(AttributeType storage) {
     std::unreachable();
 }
 
-// A grid of quads with random heights, texture coordinates, tangents and colors.
 MeshSource OracleMesh() {
     std::mt19937 rng{7u};
     std::uniform_real_distribution unit{-1.f, 1.f};
@@ -163,7 +157,6 @@ MeshSource OracleMesh() {
     return {.Data = std::move(data), .Attrs = std::move(attributes)};
 }
 
-// The (input, output) type pairs of the `convert` declarations.
 std::vector<std::pair<mx::Type, mx::Type>> ConvertSignatures(const mx::Library &lib) {
     std::vector<std::pair<mx::Type, mx::Type>> signatures;
     for (const auto i : mx::NodeDeclarations(lib, "convert")) {
@@ -176,30 +169,28 @@ std::vector<std::pair<mx::Type, mx::Type>> ConvertSignatures(const mx::Library &
     return signatures;
 }
 
-// A literal of a test graph: input `Input` of node `Node`, random in each value set or fixed, which the program reads from word `Offset` of its value block.
+// Read fixed or randomized node input literals at Offset in the value block.
 struct LiteralInput {
     uint32_t Node, Input;
     mx::Type Type;
     std::optional<std::vector<uint32_t>> Fixed;
     uint32_t Offset;
 };
-// Each image input reads the test image through its slot of the program's image table, and Words are the words of the value block.
+// Map image inputs through program slots and literal values through Words.
 struct TestGraph {
     ops::Graph Graph;
     std::vector<LiteralInput> Literals;
     uint32_t Images{}, Words{};
 };
 
-// Where a test graph's value inputs come from.
 enum class Inputs : uint8_t {
     Literals,
     Attributes, // Named attributes of the domain
-    Geometry, // The geometric property an input reads when unset, and named attributes for the rest
+    Geometry, // Use default geometric properties where available and named attributes elsewhere.
 };
 constexpr std::array<std::string_view, 3> InputsNames{"literals", "attributes", "geometry"};
 
-// The declaration with each value input set from the source, where a uniform input takes its default literal.
-// Off one point, a matrix output reaches stored values through the matrix's product with each basis vector.
+// Keep uniform defaults and multiply matrix outputs by each basis vector for storage on mesh domains.
 TestGraph DeclarationGraph(const mx::Library &lib, uint32_t declaration, Inputs inputs, ops::Domain domain, auto &&attribute) {
     const auto &d = lib.Declarations[declaration];
     TestGraph t;
@@ -266,8 +257,7 @@ TestGraph DeclarationGraph(const mx::Library &lib, uint32_t declaration, Inputs 
     return t;
 }
 
-// The graph of the sample a material record takes of the image, whose varying value literals the program reads from its value block.
-// A uniform input keeps its literal, whose value the reference generator reads.
+// Vary image sample inputs through the program's value block and preserve uniform literals for the reference generator.
 TestGraph TextureTestGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type type, std::optional<uint32_t> channel) {
     TestGraph t{.Graph = ops::TextureGraph(lib, texture, type, channel, false), .Images = 1u};
     for (uint32_t n = 0; n < t.Graph.Nodes.size(); ++n) {
@@ -286,8 +276,7 @@ TestGraph TextureTestGraph(const mx::Library &lib, const TextureInfo &texture, m
     return t;
 }
 
-// One evaluation of a test graph: its program on a domain, the literal words of each value set, and the per-point attribute and geometry words.
-// The reference samples its image with the address modes and filter `Sampler`.
+// Sample the reference image using Sampler's addressing and filter settings.
 struct Case {
     std::optional<uint32_t> Declaration; // None for a texture graph
     std::string Name;
@@ -300,18 +289,17 @@ struct Case {
     uint32_t Points;
 };
 
-// What the reference reads at each evaluation: the words of its vertex data and uniforms.
 struct ReferenceInput {
     enum class Kind : uint8_t { Attribute,
                                 Geometry,
                                 Literal,
                                 Constant };
     Kind Kind;
-    std::string Name; // The attribute name
+    std::string Name;
     uint32_t Index; // The first geometry probe word, or the literal
-    uint32_t Width; // Geometry probe words
-    std::vector<uint32_t> Words; // A constant's words
-    uint32_t Count; // Words, zero past its source's words
+    uint32_t Width;
+    std::vector<uint32_t> Words;
+    uint32_t Count; // Pad missing words with zeros
 };
 struct ReferenceShader {
     std::string Source, Error;
@@ -319,7 +307,6 @@ struct ReferenceShader {
     uint32_t InputWords{}, OutputWords{};
 };
 
-// The Metal expression of a value of the type from the words `w` at `offset`.
 std::string Load(const ref::Syntax &syntax, ref::TypeDesc type, uint32_t offset) {
     if (type.getBaseType() == ref::TypeDesc::BASETYPE_BOOLEAN) return std::format("(w[{}] != 0u)", offset);
     if (type.getBaseType() == ref::TypeDesc::BASETYPE_INTEGER) return std::format("as_type<int>(w[{}])", offset);
@@ -328,7 +315,7 @@ std::string Load(const ref::Syntax &syntax, ref::TypeDesc type, uint32_t offset)
     for (uint32_t c = 0; c < type.getSize(); ++c) components += std::format("{}as_type<float>(w[{}])", c ? ", " : "", offset + c);
     return std::format("{}({})", syntax.getTypeName(type), components);
 }
-// Statements writing the value's words to `oracle_out` from word `first`, matrices by column.
+// Write words from first in oracle_out, storing matrices by column.
 std::string Write(ref::TypeDesc type, const std::string &value, uint32_t first) {
     std::string code = std::format("{{ const auto oracle_value = {};\n", value);
     const auto size = uint32_t(type.getSize());
@@ -342,7 +329,6 @@ std::string Write(ref::TypeDesc type, const std::string &value, uint32_t first) 
     return code + "}\n";
 }
 
-// The probe word of each geometric field the reference reads, in the geometry probe's output order.
 std::optional<std::pair<uint32_t, uint32_t>> GeometryWords(std::string_view field) {
     if (field == "positionObject") return std::pair{0u, 3u};
     if (field == "normalObject") return std::pair{3u, 3u};
@@ -352,7 +338,7 @@ std::optional<std::pair<uint32_t, uint32_t>> GeometryWords(std::string_view fiel
     return {};
 }
 
-// A program writing the point fields its driver fills in the order GeometryWords gives, in outputs of the probe's types.
+// Match driver outputs to GeometryWords order and probe types.
 constexpr std::array GeometryProbeOutputs{mx::Type::Vector3, mx::Type::Vector3, mx::Type::Vector3, mx::Type::Vector4, mx::Type::Vector4, mx::Type::Vector4};
 std::string GeometryProbe() {
     return std::format(
@@ -374,11 +360,11 @@ std::string GeometryProbe() {
     );
 }
 
-// The generated pixel stage's directives up to its own definitions, which a library of several stages holds once.
+// Share generated pixel stage directives across stages in one library.
 constexpr std::string_view MetalPreamble{"#include <metal_stdlib>\n#include <simd/simd.h>\nusing namespace metal;\n"};
 
-// MaterialX's Metal shader for the test graph, as one node of a graph definition whose literals are interface inputs.
-// Its function `Evaluate` evaluates it at thread i from the reference input words at `InputWords * i`, and writes the outputs' words at `OutputWords * i`.
+// Expose test graph literals through MaterialX interface inputs.
+// Evaluate reads thread i at InputWords * i and writes at OutputWords * i.
 ReferenceShader GenerateReference(const mx::Library &lib, const TestGraph &t) {
     ReferenceShader result;
     const auto &library = ReferenceLibrary();
@@ -415,7 +401,6 @@ ReferenceShader GenerateReference(const mx::Library &lib, const TestGraph &t) {
                 }
                 input->setInterfaceName(image_name);
             } else if (const auto *literal = std::get_if<ops::Literal>(&source)) {
-                // A literal of words is a uniform integer.
                 const auto *words = std::get_if<std::vector<uint32_t>>(&literal->Value);
                 input->setValueString(words ? std::to_string(std::bit_cast<int32_t>(words->front())) : std::get<std::string>(literal->Value));
             } else {
@@ -425,7 +410,7 @@ ReferenceShader GenerateReference(const mx::Library &lib, const TestGraph &t) {
         }
         nodes.push_back(element);
     }
-    // The generator replaces a graph-defined node whose first output comes from a constant node with the node's first input, so each output passes through a dot node.
+    // Pass outputs through dot nodes to prevent the generator from replacing constant first outputs with the first input.
     for (size_t o = 0; o < graph.Outputs.size(); ++o) {
         const auto [n, output] = graph.Outputs[o];
         const auto type_name = std::string{mx::Name(output_type(graph.Outputs[o]))};
@@ -446,13 +431,13 @@ ReferenceShader GenerateReference(const mx::Library &lib, const TestGraph &t) {
         literal_indices.emplace("o/" + name, l);
     }
 
-    // The generator writes graph literals in fixed notation at the current precision, which keeps every float exact at 60 decimals.
+    // Use 60 decimal places for exact fixed-point float literals.
     const ref::ScopedFloatFormatting precision{ref::Value::FloatFormatFixed, 60};
     const auto generator = ref::MslShaderGenerator::create();
     ref::GenContext context{generator};
-    // MeshEditor's images have their first row at the top, so texture coordinates flip.
+    // Flip V to match MeshEditor's top-first image rows.
     context.getOptions().fileTextureVerticalFlip = true;
-    // The test graphs have no lighting, and the library's shading nodes would otherwise bring in environment lookups the generated stage leaves undefined.
+    // Exclude lighting nodes because the generated unlit stage lacks environment lookups.
     context.getOptions().hwSpecularEnvironmentMethod = ref::SPECULAR_ENVIRONMENT_NONE;
     context.registerSourceCodeSearchPath(ref::FilePath{MESHEDITOR_SOURCE_DIR "/lib/materialx"});
     context.registerSourceCodeSearchPath(ref::FilePath{MESHEDITOR_SOURCE_DIR});
@@ -507,7 +492,7 @@ ReferenceShader GenerateReference(const mx::Library &lib, const TestGraph &t) {
         } else if (const auto words = GeometryWords(field)) {
             add_input({.Kind = ReferenceInput::Kind::Geometry, .Index = words->first, .Width = words->second}, port->getType(), target);
         } else if (field.starts_with("color_")) {
-            // A mesh holds one color set, so points read zero for the others.
+            // Expect zero beyond the mesh's single color set.
             add_input({.Kind = ReferenceInput::Kind::Constant, .Words = std::vector<uint32_t>(port->getType().getSize(), 0u)}, port->getType(), target);
         } else {
             result.Error = std::format("reads vertex data {}", field);
@@ -516,12 +501,11 @@ ReferenceShader GenerateReference(const mx::Library &lib, const TestGraph &t) {
     }
     for (const auto &name : {ref::HW::PRIVATE_UNIFORMS, ref::HW::PUBLIC_UNIFORMS}) {
         const auto &block = stage.getUniformBlock(name);
-        // The generator declares a block's structure for its values, which leaves out its images.
+        // Generated value blocks omit images.
         if (std::ranges::any_of(std::views::iota(0uz, block.size()), [&](size_t i) { return block[i]->getType().getName() != "filename"; })) loads += std::format("    {} {};\n", block.getName(), block.getInstance());
         for (size_t i = 0; i < block.size(); ++i) {
             const auto *port = block[i];
             const auto target = std::format("{}.{}", block.getInstance(), port->getVariable());
-            // An image reads the test image.
             if (port->getType().getName() == "filename") {
                 loads += std::format("    texture2d<float> {0}_tex = oracle_texture;\n    sampler {0}_sampler = oracle_sampler;\n", port->getVariable());
                 continue;
@@ -545,7 +529,7 @@ ReferenceShader GenerateReference(const mx::Library &lib, const TestGraph &t) {
         result.Error = "unexpected pixel stage directives";
         return result;
     }
-    // A point has no neighbors, so the generator's screen-space derivatives are zero.
+    // Use zero screen derivatives for isolated points.
     for (const auto *derivative : {"dfdx(", "dfdy("}) {
         for (auto at = source.find(derivative); at != std::string::npos; at = source.find(derivative, at)) source.replace(at, 5, "oracle_zero(");
     }
@@ -569,7 +553,7 @@ const boost::ut::suite MaterialXOracle = [] {
         const auto &lib = mx::Libraries();
         const auto &library = ReferenceLibrary();
         auto names = lib.Declarations | std::views::transform(&mx::Declaration::Name) | std::ranges::to<std::vector>();
-        // MeshEditor leaves out the declarations that pass closures.
+        // Exclude declarations with closure parameters.
         const auto closure = [](const ref::NodeDefPtr &d) {
             return std::ranges::any_of(d->getActiveInputs(), [](const auto &p) { return p->getType() == "BSDF" || p->getType() == "EDF" || p->getType() == "VDF"; }) ||
                 std::ranges::any_of(d->getActiveOutputs(), [](const auto &p) { return p->getType() == "BSDF" || p->getType() == "EDF" || p->getType() == "VDF"; });
@@ -589,7 +573,7 @@ const boost::ut::suite MaterialXOracle = [] {
         auto doc = ref::createDocument();
         doc->setDataLibrary(ReferenceLibrary());
         const auto signatures = ConvertSignatures(lib);
-        // The reference definition of the node with the inputs, each through MeshEditor's conversion when it has one.
+        // Apply available MeshEditor conversions before resolving the reference declaration.
         const auto reference = [&](const mx::Declaration &d, std::span<const mx::TypedInput> inputs, const ops::Resolution &resolution) {
             const auto &resolved = lib.Declarations[resolution.Declaration];
             auto node = doc->addNode(d.Node, "n", std::string{OutputTypeName(resolved)});
@@ -612,13 +596,12 @@ const boost::ut::suite MaterialXOracle = [] {
         for (const auto &d : lib.Declarations) {
             const auto output = StoresOutput(lib, d) ? std::optional{d.Outputs.size() == 1 ? d.Outputs[0].Type : mx::Type::MultiOutput} : std::nullopt;
             const auto own = d.Inputs | std::views::transform([](const mx::Port &p) { return mx::TypedInput{p.Name, p.Type}; }) | std::ranges::to<std::vector>();
-            // MeshEditor's definition for the inputs, when the reference resolves them through MeshEditor's conversions to it.
             const auto resolve = [&](std::span<const mx::TypedInput> inputs) -> std::optional<std::string> {
                 const auto resolved = ops::Resolve(lib, d.Node, inputs, output);
                 if (!resolved || reference(d, inputs, *resolved) != lib.Declarations[resolved->Declaration].Name) return {};
                 return lib.Declarations[resolved->Declaration].Name;
             };
-            // A declaration of a node's other version than its default resolves to the default, as the reference's does.
+            // Resolve non-default versions to the default declaration on both sides.
             const auto reference = ReferenceLibrary()->getNodeDef(d.Name);
             if (!reference->getVersionString().empty() && !reference->getDefaultVersion()) continue;
             expect(resolve(own) == d.Name && std::ranges::none_of(ops::Resolve(lib, d.Node, own, output)->Conversions, [](const auto &c) { return c.has_value(); })) << d.Name;
@@ -635,10 +618,10 @@ const boost::ut::suite MaterialXOracle = [] {
 
     "every declaration MeshEditor compiles gives the reference generator's words, constant and varying"_test = [] {
         const auto &lib = mx::Libraries();
-        // Both sides compile with safe math, since the oracle compares expressions and fast math lets the compiler evaluate two equivalent sources differently.
+        // Disable fast math on both sides to prevent different rounding of equivalent expressions.
         OpsFixture f{OracleMesh(), MTL::MathModeSafe};
         mtl::ComputeChain chain{f.Buffers};
-        // The test image of random texels, in the programs' image tables and bound to the reference shaders with the sampler their default address modes and filter choose.
+        // Bind the same random image and default sampler settings to both implementations.
         const auto image = mtl::CreateTexture2D(f.Context, MTL::PixelFormatRGBA32Float, {ImageSize, ImageSize}, MTL::TextureUsageShaderRead);
         {
             std::mt19937 rng{3u};
@@ -658,7 +641,7 @@ const boost::ut::suite MaterialXOracle = [] {
             }
             return sampler.get();
         };
-        // A declaration's reference samples with the address modes and filter of the first image node its definition holds, as MaterialX's renderer does.
+        // Match MaterialX by using the first image node's address modes and filter.
         const auto declaration_sampler = [&](uint32_t declaration) {
             std::array<std::string, 3> modes{"periodic", "periodic", "linear"};
             const std::array<std::string_view, 3> slot{"uaddressmode", "vaddressmode", "filtertype"};
@@ -674,7 +657,6 @@ const boost::ut::suite MaterialXOracle = [] {
             return modes;
         };
 
-        // Named attributes of random words, by name, created on first use.
         std::map<std::string, std::vector<std::vector<uint32_t>>, std::less<>> attributes;
         std::mt19937 attribute_rng{11u};
         const auto attribute = [&](ops::Domain domain, AttributeType storage, uint32_t k) {
@@ -693,7 +675,7 @@ const boost::ut::suite MaterialXOracle = [] {
         for (uint32_t d = 0; d < lib.Declarations.size(); ++d) {
             if (!HasValues(lib.Declarations[d])) continue;
             std::mt19937 rng{d};
-            // Literals on the first domain they compile on, and varying inputs from geometry, or else from attributes alone.
+            // Use the first compilable domain for literals and supply varying inputs from geometry or named attributes.
             for (const auto &sources : {std::vector{Inputs::Literals}, std::vector{Inputs::Geometry, Inputs::Attributes}}) {
                 std::vector<std::pair<Inputs, ops::Domain>> attempts;
                 for (const auto source : sources) {
@@ -703,9 +685,9 @@ const boost::ut::suite MaterialXOracle = [] {
                 for (const auto [source, domain] : attempts) {
                     auto test = DeclarationGraph(lib, d, source, domain, [&](AttributeType storage, uint32_t k) { return attribute(domain, storage, k); });
                     auto program = ops::Compile(lib, test.Graph, domain);
-                    // A split source reads an attribute this harness does not evaluate, so its case is the first domain that holds the source.
+                    // Restrict split sources to a domain with the attribute because the harness cannot evaluate the conversion.
                     if (!program || std::ranges::any_of(program->Attributes, [](const ops::Attribute &a) { return a.Source.has_value(); })) continue;
-                    // The graph compiles to the same program each time, so a literal edit keeps its program.
+                    // Literal edits must reuse the compiled program.
                     const auto again = ops::Compile(lib, test.Graph, domain);
                     expect(again && again->Source == program->Source) << lib.Declarations[d].Name;
                     const auto sets = source == Inputs::Literals ? ValueSets : 1u;
@@ -718,7 +700,7 @@ const boost::ut::suite MaterialXOracle = [] {
                 }
             }
         }
-        // The samples a material record takes of a texture, at each coordinate set, with and without a texture transform, as each type and each channel, under several wraps.
+        // Cover both coordinate sets, texture transforms, channel selections, types and wrap modes.
         const std::array textures{TextureInfo{}, TextureInfo{.TexCoord = 1u}, TextureInfo{.TexCoord = 2u, .UvOffset = {.3f, -.2f}, .UvScale = {1.5f, .7f}, .UvRotation = .6f}, TextureInfo{.TexCoord = 3u, .UvRotation = -2.1f}};
         const std::array<std::pair<mx::Type, std::optional<uint32_t>>, 8> samples{{{mx::Type::Color3, {}}, {mx::Type::Color4, {}}, {mx::Type::Float, {}}, {mx::Type::Vector3, {}}, {mx::Type::Float, 0u}, {mx::Type::Float, 1u}, {mx::Type::Float, 2u}, {mx::Type::Float, 3u}}};
         const std::array<std::array<TextureWrap, 2>, 3> wraps{{{TextureWrap::Repeat, TextureWrap::Repeat}, {TextureWrap::ClampToEdge, TextureWrap::MirroredRepeat}, {TextureWrap::MirroredRepeat, TextureWrap::ClampToEdge}}};
@@ -739,7 +721,6 @@ const boost::ut::suite MaterialXOracle = [] {
             }
         }
 
-        // The point fields each mesh domain's driver fills, read by a program that writes them all.
         std::array<uint32_t, 5> needs{};
         for (uint32_t d = 0; d < lib.Declarations.size(); ++d) {
             if (!std::holds_alternative<mx::Native>(lib.Implementations[d]) || !HasValue(lib.Declarations[d].Outputs[0].Type)) continue;
@@ -758,7 +739,6 @@ const boost::ut::suite MaterialXOracle = [] {
             const ops::Program probe{.Source = probe_source, .Needs = needs[uint32_t(domain)], .Outputs = {GeometryProbeOutputs.begin(), GeometryProbeOutputs.end()}};
             probe_attributes[uint32_t(domain)] = f.RecordElements(chain, domain, probe, indices[0], SlotOffset{});
         }
-        // Each case's output words by value set, as point words or stored attributes.
         std::vector<std::vector<std::variant<Range, std::vector<uint32_t>>>> recorded(cases.size());
         for (size_t i = 0; i < cases.size(); ++i) {
             const auto &c = cases[i];
@@ -774,7 +754,6 @@ const boost::ut::suite MaterialXOracle = [] {
         chain.Submit();
         std::array<std::vector<std::vector<uint32_t>>, 5> geometry;
         for (const auto domain : MeshDomains) geometry[uint32_t(domain)] = f.ElementWords(probe_attributes[uint32_t(domain)], domain);
-        // Each case's output words at each evaluation, value set major.
         std::vector<std::vector<uint32_t>> mine(cases.size());
         for (size_t i = 0; i < cases.size(); ++i) {
             for (const auto &r : recorded[i]) {
@@ -789,7 +768,7 @@ const boost::ut::suite MaterialXOracle = [] {
         std::vector<ReferenceShader> shaders;
         for (const auto &c : cases) shaders.push_back(c.Declaration && IsSkipped(lib.Declarations[*c.Declaration].Node) ? ReferenceShader{.Error = "skipped"} : GenerateReference(lib, c.Test));
         const auto &ctx = f.Context;
-        // Consecutive shaders share a library, one per core, each shader in its own namespace, and the library's kernel evaluates the shader it is given.
+        // Group consecutive shaders into one library per core and isolate each shader in its own namespace.
         const auto library_count = std::min(uint32_t(cases.size()), std::max(std::thread::hardware_concurrency(), 1u));
         const auto first = [&](uint32_t l) { return uint32_t(uint64_t(l) * cases.size() / library_count); };
         std::vector<NS::SharedPtr<MTL::ComputePipelineState>> pipelines(library_count);

@@ -1,7 +1,6 @@
 #pragma once
 
-// The C interface of Stage.swift.
-// Prims, attributes and relationships are indices into tables their stage owns.
+// C interface to Stage.swift
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -10,8 +9,7 @@
 extern "C" {
 #endif
 
-// Storage types of USD values.
-// A token list is the token vector of list metadata such as `primOrder`, read and written as an array of tokens.
+// Treat token-list metadata such as primOrder as token arrays.
 typedef enum __attribute__((enum_extensibility(closed))) UsdStorage : int32_t {
     UsdStorageBool,
     UsdStorageUChar,
@@ -56,7 +54,7 @@ typedef enum __attribute__((enum_extensibility(closed))) UsdStorage : int32_t {
 #define USD_CONSTEXPR
 #endif
 
-// The element size in bytes of a storage type, or zero for a type sent one element at a time.
+// Return zero bytes for types sent one element at a time.
 static inline USD_CONSTEXPR int32_t UsdStorageSize(UsdStorage storage) {
     switch (storage) {
         case UsdStorageBool: return 1;
@@ -103,7 +101,7 @@ typedef enum __attribute__((enum_extensibility(closed))) UsdSpecifier : int32_t 
 } UsdSpecifier;
 
 typedef enum __attribute__((enum_extensibility(closed))) UsdValueEvent : int32_t {
-    // The `:` separated key path of the dictionary entry whose value follows.
+    // Colon-separated key path for the next dictionary value.
     UsdValueEventKey,
     // `count` elements of a flat storage type, or one time code, at `data`.
     UsdValueEventElements,
@@ -113,15 +111,13 @@ typedef enum __attribute__((enum_extensibility(closed))) UsdValueEvent : int32_t
     UsdValueEventResolved,
 } UsdValueEvent;
 
-// Receives one UTF-8 string of `count` bytes.
 typedef void (*UsdStringSink)(void *context, const char *data, int64_t count);
-// Receives `count` doubles.
 typedef void (*UsdDoublesSink)(void *context, const double *data, int64_t count);
-// Receives a value as a stream of events, each with the value's storage type and whether it is an array.
-// An array value of a flat type is one Elements event, an empty array of any type is one Elements event with a count of zero, and other arrays send one event per element.
+// Each event includes the storage type and array flag.
+// Send flat arrays and empty arrays as one Elements event with the count, otherwise one event per element.
 typedef void (*UsdValueSink)(void *context, UsdValueEvent event, UsdStorage storage, bool is_array, const void *data, int64_t count);
 
-// An array value held until `usd_array_release`, with `Count` elements at `Data`.
+// Data remains valid until usd_array_release.
 typedef struct UsdArrayView {
     void *Holder;
     const void *Data;
@@ -134,27 +130,24 @@ typedef struct UsdText {
     int64_t Count;
 } UsdText;
 
-// A stage is an opaque pointer that owns tables of prims, attributes and relationships.
-// Handles are indices into those tables, a negative handle marks absence, and the first prim is the pseudo-root.
-// Every function runs on the thread that holds the stage, except `usd_array_release`.
+// Use the stage thread for all calls except usd_array_release.
+// Handles index stage-owned tables with negative indices for absence and the pseudo-root as the first prim.
 
-// Opens a stage, or returns null.
-// Each selection is three texts, a prim path, a variant set and a variant, which a session layer authors before the stage composes, with an empty variant selecting none.
+// Return null on failure and apply session selections before composition as (prim path, set, variant) triples.
+// An empty variant clears the selection.
 void *usd_open(UsdText path, bool load_payloads, const UsdText *selections, int32_t selection_count);
-// Opens a stage whose root layer is a new in-memory layer with the stage's root layer as its one sublayer, or returns null.
-// The root layer holds an over at each of the stage's prims given, authored before the stage composes.
+// Open an in-memory root over the original root layer with overs at the specified prims before composition or return null.
 void *usd_open_over(void *stage, const int32_t *prims, int32_t count);
 void usd_release(void *stage);
 
 void usd_up_axis(void *stage, void *context, UsdStringSink sink);
 double usd_meters_per_unit(void *stage);
 double usd_time_codes_per_second(void *stage);
-// Writes the start and end time codes.
 void usd_time_code_range(void *stage, double *range);
 int32_t usd_default_prim(void *stage);
 
 int32_t usd_prim_at(void *stage, UsdText path);
-// Appends the prims to the prim table and returns their count after their first index.
+// Append table entries and return first index and count.
 int32_t usd_children(void *stage, int32_t prim, int32_t *first);
 // Appends every prim below `prim` in depth-first order.
 int32_t usd_descendants(void *stage, int32_t prim, int32_t *first);
@@ -162,7 +155,6 @@ void usd_prim_path(void *stage, int32_t prim, void *context, UsdStringSink sink)
 void usd_prim_type(void *stage, int32_t prim, void *context, UsdStringSink sink);
 UsdSpecifier usd_prim_specifier(void *stage, int32_t prim);
 bool usd_prim_active(void *stage, int32_t prim);
-// Returns the prototype of an instance.
 int32_t usd_prototype(void *stage, int32_t prim);
 void usd_geometry_source(void *stage, UsdText path, void *context, UsdStringSink sink);
 bool usd_is_schema(void *stage, int32_t prim, UsdText schema);
@@ -178,7 +170,6 @@ bool usd_variant_selection(void *stage, int32_t prim, UsdText set, void *context
 bool usd_local_transform(void *stage, int32_t prim, double time, bool at_default, void *matrix);
 bool usd_resets_transform_stack(void *stage, int32_t prim);
 
-// Sends the authored metadata keys in order.
 void usd_metadata_keys(void *stage, UsdObjectKind kind, int32_t object, void *context, UsdStringSink sink);
 // Sends an authored metadata value, or returns false when it is absent or has no storage type.
 bool usd_metadata(void *stage, UsdObjectKind kind, int32_t object, UsdText key, void *context, UsdValueSink sink);
@@ -194,14 +185,12 @@ void usd_targets(void *stage, int32_t relationship, void *context, UsdStringSink
 // Writes one element of a flat storage type, or returns false when the value is absent or of another type.
 bool usd_get_scalar(void *stage, int32_t attribute, UsdStorage storage, double time, bool at_default, void *out);
 bool usd_get_array(void *stage, int32_t attribute, UsdStorage storage, double time, bool at_default, UsdArrayView *out);
-// Releases a held array on any thread.
 void usd_array_release(void *holder);
-// Sends a value of a text type or a time code.
 bool usd_get_text(void *stage, int32_t attribute, UsdStorage storage, bool is_array, double time, bool at_default, void *context, UsdValueSink sink);
-// Sends an attribute's default asset path anchored to the layer that authors it, or returns false when it has none.
+// Resolve the default asset path against its authoring layer or return false when absent.
 bool usd_anchored_asset(void *stage, int32_t attribute, void *context, UsdStringSink sink);
 
-// Replaces the variant selections a stage from `usd_open_over` authors at the prim with the one given, or with none for an empty set, in one change.
+// Replace selections on an usd_open_over stage in one change or clear them with an empty set.
 bool usd_set_variant_selection(void *stage, int32_t prim, UsdText set, UsdText variant, const UsdText *blocked, int32_t blocked_count);
 bool usd_authored_variant_target(void *stage, UsdText owner, UsdText set, UsdText variant, UsdText target, UsdText relationship, void *context, UsdStringSink sink);
 

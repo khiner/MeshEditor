@@ -1,5 +1,4 @@
 #pragma once
-// The evaluation point and the reads every op program shares.
 #include "gpu/OpPoint.h"
 
 inline float OpLoad(float, device const uint *words, uint index) { return as_type<float>(words[index]); }
@@ -11,20 +10,19 @@ template<int N> inline vec<float, N> OpLoad(vec<float, N>, device const uint *wo
 inline int OpLoad(int, device const uint *words, uint index) { return as_type<int>(words[index]); }
 inline bool OpLoad(bool, device const uint *words, uint index) { return (words[index / 32u] >> (index % 32u)) & 1u; }
 
-// The value of the named attribute in the program's slot at an element, zero at InvalidOffset, or `fallback` when the mesh lacks it.
+// Return fallback for missing attributes and zero for InvalidOffset on an existing attribute.
 template<typename T> inline T OpElementAttribute(const thread OpPoint &p, uint slot, uint element, T fallback) {
     const OpAttributeRef a = p.Attributes[slot];
     if (a.Values.ValuesSlot == InvalidSlot) return fallback;
     return element == InvalidOffset ? T(0) : OpLoad(fallback, reinterpret_cast<device const uint *>(p.Buffers[a.Values.ValuesSlot]), a.Values.Offset + element);
 }
-// The element of the point a read of one value takes: its own element or its first corner, a corner's vertex or its first corner's vertex, or a corner's face, which is InvalidOffset for a wire corner's.
+// Read the element, first corner, corresponding vertex or corner face, with InvalidOffset for wire faces.
 inline uint OpFirstElement(const thread OpPoint &p, OpElement element) {
     if (element == OpElement::Face) return p.Face;
     return element == OpElement::Vertex || element == OpElement::Vertices ? p.Vertex : p.Elements[0];
 }
 
-// The named attribute in the program's slot at the point, or `fallback` when the mesh lacks it.
-// A read of a weighted point's corners or their vertices weights their values as the point weights its corners, and any other read takes one element's value.
+// Interpolate corner and vertex values for weighted points and use a single element otherwise.
 template<typename T> inline T OpAttribute(const thread OpPoint &p, uint slot, T fallback) {
     const OpAttributeRef a = p.Attributes[slot];
     if (a.Values.ValuesSlot == InvalidSlot) return fallback;
@@ -45,9 +43,8 @@ template<typename T> inline T OpLargestAttribute(const thread OpPoint &p, uint s
     return OpElementAttribute(p, slot, element == OpElement::Face ? p.Face : element == OpElement::Vertices ? p.Vertices[corner] : p.Elements[corner], fallback);
 }
 
-// Texture coordinate set `index`, and zero for a set the point lacks.
+// Missing texture coordinate and vertex color sets read zero.
 inline float2 OpTexcoord(const thread OpPoint &p, int index) { return index >= 0 && index < 4 ? p.Texcoords[index] : float2(0.0f); }
-// Vertex color set `index`, and zero for a set the point lacks.
 inline float4 OpColor(const thread OpPoint &p, int index) { return index == 0 ? p.Color : float4(0.0f); }
-// A surface point's coordinates in texture coordinate set `index` with V down, and their derivatives along x and y, all zero for a set the point lacks.
+// Return V-down coordinates and x and y derivatives or zero for missing sets.
 inline float2 OpSurfaceTexcoord(const thread OpPoint &p, int index, uint part) { return index >= 0 && index < 4 ? p.SurfaceTexcoords[part * 4u + uint(index)] : float2(0.0f); }

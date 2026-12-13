@@ -21,10 +21,8 @@ constexpr auto NoAllocation = [](auto &) -> Range * { return nullptr; };
 
 using Domain = MeshStore::ElementDomain;
 
-// The word at byte Offset of an arena's value holds a handle of the record's Target set, or InvalidOffset.
-// A run field holds the first of consecutive handles, with their count at byte RunCount, and a zero count is an empty run.
-// A payload run field holds an offset in the record's range of its Payload pool instead.
-// A field with neither holds the offset of the record's primitive material table.
+// Read a Target handle or InvalidOffset at byte Offset and the length of a consecutive run at byte RunCount.
+// Payload offsets are record-relative and fields without either target locate the primitive material table.
 struct RenderField {
     uint32_t Offset;
     std::optional<RenderSet> Target{};
@@ -62,22 +60,21 @@ constexpr std::array MeshletHandle{RenderField{0u, RenderSet::Meshlets}};
 constexpr std::array NodeHandle{RenderField{0u, RenderSet::Nodes}};
 constexpr std::array PrimitiveHandle{RenderField{0u, RenderSet::Primitives}};
 
-// A mirror arena shares its ranges with a master arena earlier in the roster and allocates nothing of its own.
-// Every word of a referencing arena's values is a handle of its References domain relative to the value's record, or InvalidOffset.
-// A span value's two words are the first handle and the end of a run of consecutive handles.
+// Mirrors share allocations with earlier masters.
+// Store record-relative References handles or InvalidOffset and use half-open handle ranges for spans.
 struct ArenaInfo {
     uint32_t Bits{};
     const char *Name{};
     bool Mirror{false};
     Domain Elements{Domain::None};
     bool BlockIndexed{false};
-    Domain Layer{Domain::None}; // The domain whose handles index an element layer's record ranges
-    std::optional<AttributeType> Named{}; // Named-attribute type, whose ranges the attribute table stores
+    Domain Layer{Domain::None}; // Record ranges indexed by this domain
+    std::optional<AttributeType> Named{}; // Attribute table range type
     Domain References{Domain::None};
     bool ReferenceSpan{false};
-    std::optional<RenderSet> Render{}; // The render collection keying the arena's values, or its blocks when BlockIndexed
+    std::optional<RenderSet> Render{}; // Key by render collection or its blocks for BlockIndexed
     std::span<const RenderField> Fields{};
-    bool RenderRange{false}; // A record range of render state, which only a clone of the render records copies
+    bool RenderRange{false}; // Copy only with render records
     bool Tracked() const { return Name != nullptr; }
 };
 
@@ -87,7 +84,7 @@ struct LayerInfo {
     const char *Name;
     bool Render{false};
 };
-// Calls f(layer, info, entries, range) for every layer, where entries(record) is zero for an absent layer and range(record) borrows its storage.
+// Visit (layer, info, entries, range) with zero entries for absent layers and borrowed ranges.
 void ForEachLayer(auto &b, auto &&f) {
     using R = MeshStore::Record;
     using enum MeshStore::ChangeBits;
@@ -111,8 +108,8 @@ void ForEachLayer(auto &b, auto &&f) {
     }
 }
 
-// The arena roster: calls f(arena, info, allocation) for every arena, where allocation(record) borrows its sole allocation, or returns null.
-// Tracked arenas come first in their history order, then the derived arenas and the mirrors, each after its master.
+// Visit tracked arenas in history order before derived arenas and mirrors after their masters.
+// Pass the borrowed allocation or null.
 void ForEachArena(auto &b, auto &&f) {
     using enum MeshStore::ChangeBits;
     f(b.Vertices, ArenaInfo{GeometryChanged, "Vertices", false, Domain::Vertex}, [](auto &e) { return &e.Vertices; });
@@ -154,7 +151,7 @@ void ForEachArena(auto &b, auto &&f) {
             f(values, ArenaInfo{.Bits = AttributesChanged, .Name = ValueNames[i], .Named = AttributeTypes[i]}, NoAllocation);
         });
     }
-    // A mirror of a render collection holds bytes only, sized by its collection's blocks.
+    // Size mirror bytes by render collection blocks.
     auto &render = b.Render;
     f(render.ExtrasFaces, ArenaInfo{0, "ExtrasFaces"}, NoAllocation);
     f(render.ExtrasEdges, ArenaInfo{0, "ExtrasEdges"}, NoAllocation);
@@ -174,7 +171,7 @@ void ForEachArena(auto &b, auto &&f) {
     f(render.LodMembers, ArenaInfo{.Name = "LodMembers", .Render = RenderSet::Members, .Fields = MeshletHandle}, NoAllocation);
     f(render.Primitives, ArenaInfo{.Name = "Primitives", .Render = RenderSet::Primitives, .Fields = PrimitiveFields}, NoAllocation);
     f(render.PrimitiveRoutes, ArenaInfo{.Name = "PrimitiveRoutes", .Fields = PrimitiveHandle, .RenderRange = true}, [](auto &e) { return &e.PrimitiveRoutes; });
-    // GPU mesh records contain runtime slots, which the restore rebuilds, so they have no history.
+    // Rebuild GPU runtime slots on restore and exclude them from history.
     f(render.MeshRecords, ArenaInfo{}, NoAllocation);
 }
 
@@ -248,7 +245,6 @@ void ClearVertexRoots(MeshArenas &a, ElementSetRef vertices) {
     });
 }
 
-// Gives `to` the render records of `from`.
 void CopyRender(MeshStore::Record &to, const MeshStore::Record &from) {
     for (const auto set : RenderSets) RenderSetOf(to, set) = RenderSetOf(from, set);
     to.Meshlets = from.Meshlets;
@@ -337,7 +333,7 @@ RenderRun RenderArenas::Insert(RenderSet which, ElementSetRef &set, uint32_t cou
 
 std::vector<uint32_t> RenderArenas::ListMembers(ElementSetRef &set, std::span<const uint32_t> clusters, std::span<const uint32_t> counts) {
     std::vector<uint32_t> handles(counts.size(), InvalidOffset);
-    // Each list is followed by half its count of free headroom.
+    // Reserve half the list length as spare capacity after each list.
     uint64_t slots = 0u;
     for (const auto count : counts) slots += count + count / 2u;
     const auto run = Insert(RenderSet::Members, set, uint32_t(std::min<uint64_t>(slots, InvalidOffset)));
@@ -425,11 +421,11 @@ struct MeshStore::HistoryState {
         AttributeType Type;
     };
     struct IndexedRecord {
-        std::vector<std::pair<uint32_t, uint32_t>> Sets; // Domain and set index.
-        std::vector<std::pair<mtl::Buffer *, uint64_t>> Extents; // Buffer and first byte.
+        std::vector<std::pair<uint32_t, uint32_t>> Sets;
+        std::vector<std::pair<mtl::Buffer *, uint64_t>> Extents;
     };
     store::Records Entries, Free, Attributes;
-    // Each non-domain arena's record extents, keyed by their disjoint first bytes.
+    // Index non-domain allocations by their disjoint starting byte offsets.
     std::unordered_map<mtl::Buffer *, std::map<uint64_t, Extent>> Ranges;
     std::array<std::unordered_map<uint32_t, uint32_t>, uint32_t(Domain::Triangle) + 1u> Owners;
     std::vector<DomainStream> Streams;
@@ -522,10 +518,9 @@ void MeshStore::Track(store::History &history) {
     Buffers.VertexFans.Items.Buffer.History()->Trie.CollectChanged = false;
     ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&) {
         if (!info.Tracked()) return;
-        // A mirror owns no allocator, so only its bytes carry history.
+        // Track only mirror bytes because mirrors share their master's allocator.
         if (info.Mirror) arena.Buffer.Track(history, std::string{"mesh."} + info.Name, mtl::HistoryPageBytes);
         else arena.Track(history, std::string{"mesh."} + info.Name, mtl::HistoryPageBytes);
-        // Changes map to records by byte extent rather than by page.
         arena.Buffer.History()->Trie.CollectChanged = false;
         if constexpr (requires { arena.Blocks; }) {
             arena.Blocks.Buffer.History()->Trie.CollectChanged = false;
@@ -576,7 +571,6 @@ std::vector<std::byte> PinnedSlot(auto &owner, const store::Version &v, uint64_t
     const auto bytes = owner.Read(slot);
     return {bytes.begin(), bytes.end()};
 }
-// The record at the index of a stored page, or none when the page does not hold it or does not decode.
 template<typename T> std::optional<T> PageRecord(std::span<const std::byte> page, uint32_t index) {
     std::optional<T> record;
     const bool decodes = store::ForEachRecord(page, [&](uint32_t slot, std::span<const std::byte> value) {
@@ -689,14 +683,12 @@ std::vector<uint64_t> DifferingSlots(auto &owner, const store::Version &v) {
     const auto live_hash = [&](uint64_t slot) {
         return slot < live_limit && slot < trie.SlotHashes.size() && trie.SlotHashes[slot].State == store::LiveTrie::SlotState::Value ? trie.SlotHashes[slot].H : store::Hash128{};
     };
-    // The live slots of the range past the version's length.
     const auto added = [&](uint64_t base, uint64_t end) {
         for (auto slot = std::max(base, limit); slot < std::min(end, live_limit); ++slot) {
             if (live_hash(slot) != store::Hash128{}) slots.push_back(slot);
         }
     };
-    // `present` is the node the live trie holds at the same position, or null where the live trie holds none.
-    // A node the live trie also holds there has only aliased leaves.
+    // A trie node shared at the same position implies identical leaves.
     const auto walk = [&](this auto &&self, const store::Node *n, const store::Node *present, uint32_t level, uint64_t base) -> void {
         const auto end = base + store::SlotSpan(level);
         if (base >= std::max(limit, live_limit)) return;
@@ -729,7 +721,7 @@ void ForEachDifferingExtent(std::span<const uint64_t> slots, uint64_t page_bytes
 }
 } // namespace
 
-// The stored bytes of mesh storage in one state, read from its own pin of the state's kept version or else the history's content logs.
+// Pin the cached version or read history content logs.
 struct MeshStore::StoredState {
     MeshStore &Meshes;
     std::optional<Version> Pinned{};
@@ -757,7 +749,7 @@ struct MeshStore::StoredState {
 
     size_t OwnerOf(const mtl::Buffer &buffer) const { return Meshes.OwnerOf.at(buffer.History()); }
     uint64_t PageBytes(size_t k) const { return Meshes.Owners[k].Pages->PageBytes; }
-    // The stored bytes of track k's slot, empty for an absent or default slot.
+    // Return empty bytes for absent or default slots.
     const std::vector<std::byte> &Slot(size_t k, uint64_t slot) {
         const auto [it, inserted] = Slots.try_emplace({k, slot});
         if (!inserted) return it->second;
@@ -782,7 +774,7 @@ struct MeshStore::StoredState {
         }
         return *differing;
     }
-    // The stored bytes of a tracked buffer, zero where its pages are absent.
+    // Read missing pages as zeros.
     void Read(const mtl::Buffer &buffer, uint64_t offset, std::span<std::byte> out) {
         const auto k = OwnerOf(buffer);
         const auto page_bytes = PageBytes(k);
@@ -803,8 +795,8 @@ struct MeshStore::StoredState {
         if (size) Read(buffer, from, buffer.GetMutableRange(to, size));
     }
 
-    // The attribute entries of each record in the stored state, and the live ones in the pages where it differs, ascending.
-    // Each record's index holds while only clones and restores of records it reads change the attribute table.
+    // Index stored entries and differing live pages by record in ascending order.
+    // Only clones and restores of indexed records may change the table while using this index.
     std::unordered_map<uint32_t, std::vector<uint32_t>> StoredAttributes, DifferingAttributes;
     bool AttributesIndexed{};
     void IndexAttributes() {
@@ -824,13 +816,12 @@ struct MeshStore::StoredState {
             }
         }
     }
-    // The record's stored attribute entries.
     std::span<const uint32_t> StoredAttributesOf(uint32_t id) {
         IndexAttributes();
         const auto found = StoredAttributes.find(id);
         return found != StoredAttributes.end() ? std::span<const uint32_t>{found->second} : std::span<const uint32_t>{};
     }
-    // The record's live attribute entries, which match its stored ones outside the pages where the stored state differs.
+    // Outside changed pages, live and stored entries coincide.
     std::vector<uint32_t> LiveAttributesOf(uint32_t id) {
         IndexAttributes();
         const auto differing = Differing(Meshes.OwnerOf.at(&Meshes.Tracked->Attributes));
@@ -842,7 +833,6 @@ struct MeshStore::StoredState {
         std::ranges::sort(live);
         return live;
     }
-    // The stored entry of an attribute the state holds.
     NamedAttribute StoredAttribute(uint32_t attribute) {
         return *PageRecord<NamedAttribute>(Slot(Meshes.OwnerOf.at(&Meshes.Tracked->Attributes), attribute / store::RecordsPerPage), attribute % store::RecordsPerPage);
     }
@@ -854,14 +844,14 @@ MeshStore::StateReaders &MeshStore::StateReaders::operator=(StateReaders &&) noe
 MeshStore::StateReaders::~StateReaders() = default;
 
 namespace {
-// The readers' reader of the state, with no failed read of an earlier record.
+// Discard readers with previous failures before reuse.
 MeshStore::StoredState &ReaderOf(MeshStore &meshes, MeshStore::StateReaders &readers, store::Hash128 state) {
     auto &held = readers.Held[state];
     if (!held) held = std::make_unique<MeshStore::StoredState>(meshes, state);
     held->Failed = false;
     return *held;
 }
-// Clears the render set's block-indexed masks at the blocks, which a released or cleared set leaves free.
+// Clear block masks before reusing released render storage.
 void ClearRenderMasks(MeshArenas &buffers, RenderSet set, std::span<const uint32_t> blocks) {
     ForEachArena(buffers, [&](auto &arena, const ArenaInfo &info, auto &&) {
         if constexpr (std::same_as<std::remove_cvref_t<decltype(arena)>, BufferArena<uint32_t>>) {
@@ -1047,7 +1037,7 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
             fn(arena.Buffer, info.Bits, block_bytes);
         });
     };
-    // Fan item copies from the stored state, each run `{from, to, count}` extended while its source and target continue.
+    // Coalesce fan copies when source and destination runs both continue.
     const auto append_items = [](std::vector<uvec3> &runs, uint32_t from, uint32_t to, uint32_t count) {
         if (!runs.empty() && runs.back().x + runs.back().z == from && runs.back().y + runs.back().z == to) runs.back().z += count;
         else runs.push_back({from, to, count});
@@ -1090,7 +1080,6 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         const auto header = reader.ReadAs<MeshElementSet>(arena.Sets.Buffer, sp.Index);
         std::vector<uint32_t> stored_table(header.BlockCount);
         reader.Read(arena.Table.Buffer, uint64_t(header.First) * sizeof(uint32_t), std::as_writable_bytes(std::span{stored_table}));
-        // Each moved stored block and the live block it restores into, and whether each local block receives one.
         std::vector<uvec2> moved;
         std::vector<bool> receives(stored_table.size());
         const auto move = [&](uint32_t local, uint32_t to) {
@@ -1128,7 +1117,7 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
                 if (bp != InvalidOffset && bc != bp && !receives[local]) move(local, bc);
             }
         }
-        // Consecutive moved blocks copy each stream and their metadata as one run.
+        // Copy metadata and each stream once per consecutive run of moved blocks.
         ForEachPairRun(moved, [&](uint32_t from, uint32_t to, uint32_t count) {
             for_each_stream(domain, render, [&](const mtl::Buffer &buffer, uint32_t bits, uint64_t block_bytes) {
                 reader.Copy(buffer, from * block_bytes, to * block_bytes, count * block_bytes);
@@ -1142,7 +1131,7 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         if (!moved.empty()) change.Bits |= TopologyChanged;
         for (const auto [_, to] : moved) changed_block(domain, to);
         if (domain == Domain::Vertex && !moved.empty()) {
-            // Block by block in move order, a moved block releases its live fans and takes its stored fans' items into one run.
+            // Replace each moved block's live fans with one contiguous run of stored items in move order.
             std::vector<uvec2> released;
             std::vector<uvec3> item_runs;
             for (const auto [from, to] : moved) {
@@ -1170,13 +1159,13 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         const auto kept_block = [&](uint32_t b) {
             return b < members.size() && members[b].Owner == sc.Index && members[b].Local < stored_table.size() && stored_table[members[b].Local] == b && !receives[members[b].Local];
         };
-        // The record's kept blocks, ascending, which the restore compares page by page where the stored state differs.
+        // Compare retained blocks in ascending order over changed pages only.
         std::vector<uint32_t> kept;
         for (const auto b : arena.Entries(sc)) {
             if (b != InvalidOffset && kept_block(b)) kept.push_back(b);
         }
         std::ranges::sort(kept);
-        // Calls `fn(lo, hi)` for each part of block `b`'s bytes that lies in a page where the stored state differs.
+        // Call `fn(lo, hi)` for the bytes of block `b` on each changed page.
         const auto for_each_differing = [&](const mtl::Buffer &buffer, uint32_t b, uint64_t block_bytes, auto &&fn) {
             const auto k = reader.OwnerOf(buffer);
             ForEachDifferingExtent(reader.Differing(k), reader.PageBytes(k), b * block_bytes, (b + 1u) * block_bytes, fn);
@@ -1204,7 +1193,7 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
             changed_block(domain, b);
         }
         auto live_header = arena.Set(sc);
-        // The set stays dense only where the live blocks holding its elements are consecutive in table order.
+        // Dense sets require consecutive live blocks in table order.
         const auto entries = arena.Table.Get({live_header.First, header.BlockCount});
         const auto flags = std::ranges::adjacent_find(entries, [](uint32_t a, uint32_t b) { return b != a + 1u; }) == entries.end() ? header.Flags : 0u;
         if (live_header.Count != header.Count || live_header.BlockCount != header.BlockCount || live_header.Flags != flags || (change.Bits & TopologyChanged)) {
@@ -1218,7 +1207,7 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         if (domain != Domain::Vertex) return;
         const auto corners = reader.OwnerOf(Buffers.VertexCorners.Buffer), items = reader.OwnerOf(Buffers.VertexFans.Items.Buffer);
         if (reader.Differing(corners).empty() && reader.Differing(items).empty()) return;
-        // Unchanged fans restore their items where the stored state differs, and each block's rewritten fans release together and take their stored items into one run.
+        // Restore unchanged fan items only on differing pages and replace rewritten fans in one run per block.
         std::vector<Range> unchanged;
         std::vector<uvec2> released;
         std::vector<uvec3> item_runs;
@@ -1260,7 +1249,6 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
     for (const auto domain : ElementDomains) {
         if (domain != Domain::Triangle) restore_domain(domain);
     }
-    // Whether the stored values of a primitive range differ from the live ones.
     const auto primitives_differ = [&](const auto &arena, Range from, Range to) {
         constexpr auto Stride = uint64_t(sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>));
         if (from.Offset != to.Offset || from.Count != to.Count) return true;
@@ -1269,7 +1257,7 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         ForEachDifferingExtent(reader.Differing(k), reader.PageBytes(k), from.Offset * Stride, uint64_t(from.Offset + from.Count) * Stride, [&](uint64_t lo, uint64_t hi) { differs = differs || stored_differs(arena.Buffer, lo, hi); });
         return differs;
     };
-    // The live triangles and render records stay where the stored record shares the live topology and everything its render records read but positions.
+    // Retain live triangulation and render data if only positions changed among render inputs.
     const bool live_render = refreshed && live.RenderTopologies != 0u && !(change.Bits & TopologyChanged) && stored->Classification == live.Classification && stored->CornerAttributes == live.CornerAttributes &&
         !primitives_differ(Buffers.FacePrimitives.Values, stored->FacePrimitives, live.FacePrimitives) && !primitives_differ(Buffers.VertexPrimitives.Values, stored->VertexPrimitives, live.VertexPrimitives) &&
         !primitives_differ(Buffers.PrimitiveMaterials, stored->PrimitiveMaterials, live.PrimitiveMaterials);
@@ -1401,13 +1389,12 @@ void CaptureElementSet(const auto &values, const auto &elements, ElementSetRef s
     ForEachBlockRun(elements, set, [&](Range run) { CaptureRange(values, run); });
 }
 void CaptureRange(const auto &arena, ElementSetRef set) { CaptureElementSet(arena, arena, set); }
-// Writes zero bytes over the range's values.
 void ZeroRange(auto &arena, Range range) {
     if (!range.Count) return;
     const auto values = arena.GetMutable(range);
     std::memset(static_cast<void *>(values.data()), 0, values.size_bytes());
 }
-// Writes zero over the values of those of the ascending blocks that are free, in every tracked arena of the domain.
+// Zero free blocks across all tracked domain arenas.
 void ZeroFreeBlocks(auto &buffers, MeshStore::ElementDomain domain, std::span<const uint32_t> blocks) {
     const auto free = WithDomain(buffers, domain, [&](const auto &arena) {
         return blocks | std::views::filter([&](uint32_t b) { return arena.Blocks.Get({b, 1u})[0].Owner == InvalidOffset; }) | std::ranges::to<std::vector>();
@@ -1492,9 +1479,9 @@ void MeshStore::IndexHistory() {
 
 std::vector<MeshStore::Change> MeshStore::TakeChanges() {
     if (!Tracked) return {};
-    // Fan item changes map to their mesh through its changed canonical roots, so the item track's extents only drain.
+    // Map fan item changes through canonical roots and discard redundant item extents.
     Buffers.VertexFans.Items.Buffer.History()->TakeChangedExtents();
-    // A table entry changes only with its set's header, which maps the change to its record.
+    // Table changes always include a header change identifying the record.
     for (const auto domain : ElementDomains) WithDomain(Buffers, domain, [](auto &arena) { arena.Table.Buffer.History()->TakeChangedExtents(); });
     for (const auto set : RenderSets) {
         WithRenderSet(Buffers.Render, set, [](auto &arena) {
@@ -1509,12 +1496,12 @@ std::vector<MeshStore::Change> MeshStore::TakeChanges() {
     struct ChangedRange {
         uint32_t Id, Bits;
         Range Vertices{};
-        uint32_t Domain{InvalidOffset}, Block{}; // A changed block in the order of Change::Blocks.
+        uint32_t Domain{InvalidOffset}, Block{};
     };
     std::vector<ChangedRange> changed;
     for (const auto id : Tracked->Entries.TakeChanged()) changed.push_back({id, EntryChanged});
     for (const auto &[buffer, ranges] : Tracked->Ranges) {
-        // Byte extents keep a record whose neighbor shares a page out of the changes.
+        // Use byte extents to exclude unchanged records sharing a page.
         for (const auto [begin, end] : buffer->History()->TakeChangedExtents()) {
             auto it = ranges.upper_bound(begin);
             if (it != ranges.begin() && std::prev(it)->second.End > begin) --it;
@@ -1579,7 +1566,7 @@ std::vector<MeshStore::Change> MeshStore::TakeChanges() {
         for (auto &blocks : change.Blocks) SortUnique(blocks);
         CoalesceRanges(change.VertexRanges);
     }
-    // A restore can return a set to an earlier revision with different membership, so each changed record's lists refill on their next read.
+    // Restoring a revision can change membership, so invalidate cached lists on changed records.
     std::vector<uint32_t> ids;
     ids.reserve(changes.size());
     for (const auto &change : changes) ids.push_back(change.StoreId);
@@ -1667,7 +1654,7 @@ ElementHandleRange MeshStore::InsertElements(uint32_t id, ElementDomain domain, 
             ForEachIndexRun(fresh, [&](size_t first, size_t n) { FillRange(values, covered, {fresh[first], uint32_t(n)}, filled); });
         });
     });
-    // The emitter writes the gained blocks and their mirrors, including holes sharing pages with surviving elements.
+    // Include mirror writes and holes sharing pages with live elements.
     ForEachArena(Buffers, [&](auto &values, const ArenaInfo &info, auto &&) {
         if (info.Elements != domain || (info.BlockIndexed && !info.Mirror)) return;
         ForEachIndexRun(blocks, [&](size_t first, size_t count) {
@@ -1729,10 +1716,10 @@ void MeshStore::FinishEraseElements(uint32_t id, ElementDomain domain, std::span
         const auto &summary = GetSelectionSummary(id);
         if (summary.Mode == element && summary.ActiveHandle != InvalidOffset && !arena.Contains(set, ElementHandle{summary.ActiveHandle})) WriteSelectionSummary(id).ActiveHandle = InvalidOffset;
     });
-    // Storage that leaves a record the step created is in no state, so it returns to zero.
+    // Zero released storage created this step because no saved state references it.
     const bool created = CreatedInStep(id);
     if (domain == Domain::Triangle) Records[id].TriangleCount = Buffers.Triangles.Count(Records[id].TriangleData);
-    // Posed sector normals key their blocks by corner address, so corner blocks leaving a record with sectors renew its pose layout.
+    // Invalidate pose layout on corner block removal because posed sector normals use corner addresses.
     if (domain == Domain::Halfedge && !left.empty() && Records[id].CornerSectors.Count) DerivedRecords.at(id).NormalRevision = ++NextNormalRevision;
     if (domain == Domain::Vertex) {
         std::vector<uvec2> released;
@@ -1980,7 +1967,6 @@ std::vector<Range> MeshStore::LiveVertexRanges(uint32_t id, std::span<const Rang
     std::vector<Range> live;
     for (const auto range : ranges) {
         const auto end = std::min(uint64_t(range.Offset) + range.Count, uint64_t(entries.size()) * MeshElementBlockSize);
-        // Each step covers the handles of one live word from h to the range's end.
         for (uint64_t h = range.Offset; h < end; h = (h / 32u + 1u) * 32u) {
             const auto entry = entries[h / MeshElementBlockSize];
             const auto count = uint32_t(std::min(end - h, 32u - h % 32u));
@@ -2110,7 +2096,7 @@ void MeshStore::AllocateConnectivity(uint32_t id, uint32_t halfedge_count, uint3
 void MeshStore::FinishConnectivity(uint32_t id, uint32_t edge_count, uint32_t open_edges) {
     auto &record = WriteRecord(id);
     auto &edges = Buffers.EdgeHalfedges;
-    // An edge's corners are its unpaired ones plus the two its first halfedge pairs unless it is open.
+    // Count two paired corners per closed edge plus unpaired corners.
     record.UnpairedCorners = Buffers.FaceCorners.Count(record.FaceCorners) + 2u * open_edges - 2u * edge_count;
     ElementHandleRange allocated{.First = 0u, .Count = edges.Count(record.EdgeData)};
     const auto blocks = edges.Shrink(record.EdgeData, allocated, {}, edge_count);
@@ -2289,7 +2275,6 @@ uint32_t MeshStore::CreateMeshSource(const MeshData &data) {
     WriteVertices(Buffers.Vertices.GetMutable(vertices), data.Positions);
     const auto id = AcquireId({.Vertices = vertices, .Alive = true});
     SyncMirrors();
-    // The connectivity build writes each vertex's outgoing halfedge.
     ClearVertexRoots(Buffers, vertices);
     // Both face corners and loose-edge endpoints must exist before GPU welding remaps them.
     AllocateConnectivity(id, data.HalfedgeCount(), data.FaceCount(), !data.FaceOffsets.empty(), data.FaceOffsets, data.Edges);
@@ -2349,7 +2334,7 @@ uint32_t MeshStore::AllocateVertexBuffer(std::span<const vec3> positions, std::s
     const auto id = AcquireId({.Vertices = vertices, .PointNormals = point_normals, .HasAuthoredNormals = !normals.empty(), .Alive = true});
     SyncMirrors();
     ClearVertexRoots(Buffers, vertices);
-    // No connectivity build runs for a vertex buffer, so its vertices take no outgoing halfedge here.
+    // Skip outgoing halfedges for vertex-only buffers without connectivity.
     Buffers.Vertices.ForEachBlock(vertices, [&](uint32_t block, const auto &) {
         const Range range{block * MeshElementBlockSize, MeshElementBlockSize};
         Buffers.OutgoingHalfedges.CaptureWrite(range);
@@ -2418,7 +2403,7 @@ uint64_t MeshStore::RecordWords(TopologyCounts counts) const {
 
 void MeshStore::CommitReserves() {
     ForEachArena(Buffers, [](auto &arena, const ArenaInfo &, auto &&) { arena.CommitPlanned(); });
-    // Each mirror grows once to its owner's reserved elements, so the allocations after it map no pages.
+    // Preallocate mirrors to the owner's reserved capacity to avoid mapping pages during allocation.
     ForEachArena(Buffers, [&](auto &arena, const ArenaInfo &info, auto &&) {
         if (!info.Mirror || info.Elements == Domain::None) return;
         WithDomain(Buffers, info.Elements, [&](const auto &owner) {
@@ -2433,7 +2418,6 @@ void MeshStore::CreateMesh(uint32_t id, const MeshData &data, const MeshAttribut
     Unshaded.push_back(id);
     const uint32_t face_count = data.FaceCount();
 
-    // Source creation and welding completed the vertex-domain arena ranges.
     auto &record = WriteRecord(id);
     record.HasAuthoredNormals = has_authored_normals || attrs.Normals.has_value();
     record.PointNormals = attrs.Normals ? Buffers.PointNormals.Allocate(std::span<const vec3>{attrs.Normals->Values}) : Range{};
@@ -2473,7 +2457,7 @@ void MeshStore::CreateMesh(uint32_t id, const MeshData &data, const MeshAttribut
         write_primitive_tables(primitive_count);
 
     } else if (!primitives.ElementPrimitiveIndices.empty()) {
-        // Primitive indices are source-wide, so the material table spans every primitive of the source mesh.
+        // Allocate the full source material table because primitive indices are source-wide.
         const auto primitive_count = primitives.MaterialIndices.empty() ? 1u : uint32_t(primitives.MaterialIndices.size());
         write_primitive_tables(primitive_count);
     }
@@ -2594,7 +2578,7 @@ std::vector<uint32_t> MeshStore::CloneMeshes(CloneCopies &copies, std::span<cons
     std::vector<BlockPairs> pairs;
     ids.reserve(source_ids.size());
     pairs.reserve(source_ids.size());
-    // The whole batch allocates before any copy encodes, since arena growth can move either side.
+    // Allocate the entire batch before encoding copies because arena growth can relocate either side.
     for (const auto src_id : source_ids) {
         Record copy{Records.at(src_id)};
         ResetRender(copy);
@@ -2680,7 +2664,6 @@ void MeshStore::SelectMasks(state::Registry &r, mtl::ComputeChain &chain, uint32
         const auto from = masks.Get(SelectionElements[s]);
         const auto selection = SelectionArena(Buffers, SelectionDomains[s]).Buffer.GetSpan<SelectionBlock>();
         const auto members = WithDomain(Buffers, SelectionDomains[s], [](const auto &arena) { return arena.Blocks.Buffer.template GetSpan<MeshElementBlock>(); });
-        // A selection marks live elements only.
         const auto mask = [&](uint32_t block) {
             auto words = from.Arena->Get({from.First + block, 1u})[0];
             for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) words[w] &= members[block].Live[w];
@@ -2695,7 +2678,7 @@ void MeshStore::SelectMasks(state::Registry &r, mtl::ComputeChain &chain, uint32
 }
 
 namespace {
-// ORs the first `bits` bits of `from` into `to` from bit `at`.
+// Copy `bits` by OR into `to` at bit `at`.
 void OrBits(std::span<uint32_t> to, uint64_t at, std::span<const uint32_t> from, uint32_t bits) {
     const auto shift = uint32_t(at % 32u);
     for (uint64_t i = 0u, word = at / 32u; i * 32u < bits; ++i, ++word) {
@@ -2705,7 +2688,7 @@ void OrBits(std::span<uint32_t> to, uint64_t at, std::span<const uint32_t> from,
         if (shift && value >> (32u - shift)) to[word + 1u] |= value >> (32u - shift);
     }
 }
-// The mask words `words_of(local, block)` of a set's local blocks below the bound, with zeros at a local block without a block.
+// Return mask words in local block order with zeros for absent blocks.
 std::vector<uint32_t> SetBits(std::span<const uint32_t> entries, uint32_t bound, auto &&words_of) {
     std::vector<uint32_t> bits(uint64_t(ElementArena<uint32_t>::BlockCount(bound)) * MeshElementBlockWords, 0u);
     for (uint32_t local = 0u; local * MeshElementBlockSize < bound; ++local) {
@@ -2713,7 +2696,6 @@ std::vector<uint32_t> SetBits(std::span<const uint32_t> entries, uint32_t bound,
     }
     return bits;
 }
-// A mask's words over the blocks of a dense set, as one bit per handle.
 std::span<uint32_t> BlockBits(auto &masks, Range blocks) {
     const auto words = masks.GetMutable(blocks);
     return {words.empty() ? nullptr : words[0].data(), words.size() * MeshElementBlockWords};
@@ -2722,7 +2704,7 @@ std::span<uint32_t> BlockBits(auto &masks, Range blocks) {
 
 std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeChain &chain, std::span<const std::vector<ConcatPart>> concatenations) {
     const profile::CpuScope scope{"Concatenate"};
-    // A part's live handle bound and the target handle of its first copy, by domain, with the primitive offset and step of its copies past the first part's first.
+    // Track handle bounds and first destination handles by domain, plus the primitive offset and stride between copies.
     struct Placed {
         std::array<uint32_t, 6> Bound{}, First{};
         uint32_t PrimitiveBase{}, PrimitiveStep{};
@@ -2753,7 +2735,6 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
         }
         Output output;
         std::array<bool, 6> present{};
-        // Each copy keeps its part's corner pairs.
         record.UnpairedCorners = 0u;
         for (const auto &part : parts) {
             record.UnpairedCorners += Records[part.StoreId].UnpairedCorners * part.Copies;
@@ -2770,7 +2751,7 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
             }
         }
         ForEachLayer(Buffers, [&](auto &, const LayerInfo &info, auto &&entries, auto &&) { output.Entries.push_back(info.Render ? 0u : entries(record)); });
-        // The primitive table joins each copy's table, a copy without one taking one primitive when the table exists.
+        // When concatenating primitive tables, reserve one primitive per copy lacking a table.
         std::vector<uint32_t> table{std::from_range, Buffers.PrimitiveMaterials.Get(first.PrimitiveMaterials)};
         for (uint32_t p = 0u; p < parts.size(); ++p) {
             const auto copies = parts[p].Copies - uint32_t(p == 0u);
@@ -2841,7 +2822,6 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
         const auto &first = Records[parts.front().StoreId];
         CaptureCopy(copies, Buffers.SelectionSummary.Buffer, sizeof(EditSelectionSummary), first.SelectionSummary.Offset, Records[id].SelectionSummary.Offset, Records[id].SelectionSummary.Count);
         CaptureCopy(copies, Buffers.PointNormals.Buffer, sizeof(vec3), first.PointNormals.Offset, Records[id].PointNormals.Offset, Records[id].PointNormals.Count);
-        // The first address of the record's handles in each domain, whose blocks are consecutive.
         std::array<uint32_t, 6> base{}, block_counts{};
         for (const auto domain : ElementDomains) {
             WithDomain(Buffers, domain, [&](const auto &arena) {
@@ -2921,7 +2901,7 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
                     }
                     if constexpr (std::same_as<T, uint32_t>) {
                         const auto values = uint64_t(to.Offset) * MeshElementBlockSize + placed.First[d];
-                        // Sector roots are halfedge handles, and primitive indices read past the primitives of the copies before them.
+                        // Remap sector roots as halfedge handles and offset primitive indices by preceding copies.
                         if (&target == &Buffers.CornerSectors) copies.Offset(target.Values.Buffer, {.ByteOffset = values * 4u, .Count = bound[d], .Shift = placed.First[d], .Copies = n, .Step = bound[d] * 4u, .ShiftStep = bound[d]});
                         const bool primitives = &target == &Buffers.FacePrimitives || &target == &Buffers.VertexPrimitives;
                         if (primitives && placed.Tabled) {
@@ -2955,7 +2935,7 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
                     }
                 });
             });
-            // Each copy's fan items follow those of the copy before in vertex order, and its roots are the first copy's shifted by the items before it.
+            // Append fan items in vertex order and shift roots by the preceding item count.
             constexpr auto V = uint32_t(Domain::Vertex), H = uint32_t(Domain::Halfedge), F = uint32_t(Domain::Face);
             if (bound[V]) {
                 const auto at = base[V] + placed.First[V];
@@ -3101,7 +3081,7 @@ struct RenderTables {
     const RenderTable &operator[](RenderSet set) const { return Sets[uint32_t(set)]; }
 };
 
-// Spatial nodes visit at the addresses of the finest triangle clusters.
+// Index spatial nodes by finest triangle cluster address.
 void ForEachRenderValue(const MeshArenas &b, const MeshStore::Record &r, const RenderTables &tables, auto &&fn) {
     const auto &render = b.Render;
     ForEachArena(b, [&](const auto &arena, const ArenaInfo &info, auto &&ranges) {
@@ -3291,7 +3271,7 @@ bool MeshStore::Audit(std::string &why) const {
             if (invalid.empty() && (node.ChildCount ? node.Members != InvalidOffset : node.MeshletCount && node.Members == InvalidOffset)) invalid = "node " + std::to_string(handle);
         });
         if (!invalid.empty()) return fail("has a malformed traversal " + invalid);
-        // An extras record's clusters draw the triangles of its extras index run by index and its corners by position in that run.
+        // Use extras indices for triangle vertices and their positions in the index run for corners.
         const auto extras = r.ExtrasFaces;
         const auto triangle_ids = render.MeshletTriangleIds.Get(r.MeshletTriangles.Values), vertex_corners = render.MeshletVertexCorners.Get(r.MeshletVertices.Values);
         members[RenderSet::Meshlets].ForEachLive([&](uint32_t m, uint32_t address) {
@@ -3306,7 +3286,7 @@ bool MeshStore::Audit(std::string &why) const {
                     if (!owned) invalid = "cluster " + std::to_string(m) + " element " + std::to_string(handle);
                 }
             }
-            // A coarse cluster of a stale group keeps the corners it was built from until the group rebuilds.
+            // Preserve original coarse cluster corners until the stale group rebuilds.
             if (meshlet.RefinedGroup != InvalidOffset && MaskHas(render.DirtyGroups, members[RenderSet::Groups].Address(ElementHandle{meshlet.RefinedGroup}))) return;
             const auto corner_domain = meshlet.Topology == 0u ? Domain::Halfedge : Domain::Vertex;
             for (uint32_t i = 0u; invalid.empty() && i < meshlet.VertexCount; ++i) {
@@ -3368,7 +3348,7 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
             }
         }
     }
-    // Each layer's entries at the record's live handles, so holes and capacity slack hash nothing, with the render records' layers among them.
+    // Hash only live handles across all layers including render data to exclude holes and spare capacity.
     const auto put_layers = [&](bool render) {
         ForEachLayer(Buffers, [&](const auto &layer, const LayerInfo &info, auto &&entries, auto &&range) {
             if (info.Render != render) return;
@@ -3456,7 +3436,7 @@ void MeshStore::Release(std::span<const uint32_t> requested) {
     for (const auto id : ids) {
         if (CreatedInStep(id)) temporary.push_back(id);
     }
-    // Each record created in this step leaves zeros in its storage, written arena by arena over the records' coalesced ranges.
+    // Zero coalesced ranges by arena for records created in this step.
     const auto zero_ranges = [](auto &arena, std::vector<Range> ranges) {
         CoalesceRanges(ranges);
         for (const auto range : ranges) ZeroRange(arena, range);
@@ -3486,7 +3466,7 @@ void MeshStore::Release(std::span<const uint32_t> requested) {
     zero_ranges(Buffers.VertexFans.Items, std::move(items));
     zero_ranges(Buffers.Render.ExtrasFaces, std::move(extras_faces_zero));
     zero_ranges(Buffers.Render.ExtrasEdges, std::move(extras_edges_zero));
-    // Render records release while their element domains still exist, since owner blocks are found through them.
+    // Release render records before element domains because owner lookup requires those domains.
     if (Tracked) ForEachIndexRun(ids, [&](size_t first, size_t count) { Tracked->Entries.Write(ids[first], count); });
     std::vector<Record *> records;
     std::vector<Range> extras_faces, extras_edges;

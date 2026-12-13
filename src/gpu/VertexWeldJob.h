@@ -2,23 +2,20 @@
 
 #include "gpu/SlotOffset.h"
 
-// Defines one dense mesh's vertex-weld inputs, outputs, and scratch layout, whose vertex handles are the ordinals of the positions.
+// Vertex handles equal position indices in dense weld jobs.
 // Flags contain one mark per vertex plus a terminator for exclusive-scan index generation.
 struct VertexWeldJob {
     // Position range used as the first weld-key channel and compacted output.
     SlotOffset Positions DEFAULT();
     // Corner array remapped to welded indices.
     SlotOffset Corners DEFAULT();
-    // Handle-addressed skin joints and weights, SkinGroups entries per vertex.
-    // InvalidSlot denotes no skin.
+    // Index skin joints and weights by handle with SkinGroups entries per vertex, or InvalidSlot without skin.
     SlotOffset Skin DEFAULT();
     uint32_t SkinGroups DEFAULT();
-    // Handle-addressed morph position and normal deltas.
-    // InvalidSlot denotes no morph targets.
+    // Index morph position and normal deltas by handle or use InvalidSlot without morph targets.
     SlotOffset Morph DEFAULT();
     uint32_t TargetCount DEFAULT();
-    // Target-major three-word morph tangent deltas staged in scratch.
-    // InvalidOffset denotes no authored tangents.
+    // Stage three-word morph tangent deltas by target or use InvalidOffset without authored tangents.
     uint32_t TangentOffset DEFAULT(InvalidOffset);
     uint32_t Count DEFAULT();
     uint32_t CornerCount DEFAULT();

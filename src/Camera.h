@@ -11,7 +11,7 @@ inline float AspectRatio(const CameraLens &camera) {
     return mag.x / mag.y;
 }
 
-// Convert projections so applying the inverse conversion at the same distance restores the original projection.
+// Preserve the projection across a round trip at the same distance.
 inline Perspective PerspectiveFromOrthographic(const Orthographic &orthographic, float distance) {
     return {
         .FieldOfViewRad = Clamp(2.f * std::atan(orthographic.Mag.y / distance), Radians(1.f), Radians(179.f)),

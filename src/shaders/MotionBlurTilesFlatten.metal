@@ -1,5 +1,4 @@
 #pragma once
-// Reduces each tile to its longest motion vector with one threadgroup per tile.
 #include "MotionBlurShared.metal"
 #include "VisibilityMotion.metal"
 
@@ -36,7 +35,7 @@ kernel void MotionBlurTilesFlattenKernel(
         atomic_store_explicit(&payload[MotionPrev], 0u, memory_order_relaxed);
         atomic_store_explicit(&payload[MotionNext], 0u, memory_order_relaxed);
         max_motion[MotionPrev] = max_motion[MotionNext] = float2(0.0f);
-        // Indirection entries zero before the ordered dilate pass so untouched entries do not reference tile (0, 0).
+        // Zero indirection entries before ordered dilation to avoid stale references to tile (0, 0).
         atomic_store_explicit(&indirections[MotionTileIndex(MotionPrev, group_id, tile_extent)], 0u, memory_order_relaxed);
         atomic_store_explicit(&indirections[MotionTileIndex(MotionNext, group_id, tile_extent)], 0u, memory_order_relaxed);
     }

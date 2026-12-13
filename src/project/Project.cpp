@@ -50,7 +50,7 @@ std::optional<SavedState> ReadSavedState(Project &project, const std::filesystem
     action::Fail(project.R, "Cannot read saved project position from '" + path.string() + "'.");
     return std::nullopt;
 }
-// Releases the state playback cooks on, which a restore or another document replaces.
+// Release playback state before restoring or replacing the document.
 void ReleasePlaybackBase(Project &project) {
     if (!project.PlaybackBase) return;
     project.History.Release(*project.PlaybackBase);
@@ -106,8 +106,7 @@ void Project::TrackStores() {
         .AfterTracks = [this] {
             const profile::CpuScope scope{"RestoreAfterTracks"};
             const auto removed = Entities.RemovedEntities();
-            // Instances release their slots before the mesh entities they reference, covering each removed instance and each one drawing in a removed mesh's range.
-            // A block's entity in such a range releases the slots of its whole block.
+            // Release instance slots before deleting referenced meshes, including all slots of any block using a removed mesh range.
             const auto &owners = R.Resources.get<const GpuBuffers>().Instances.Owners;
             for (const auto e : removed) {
                 R.remove<RenderInstance>(e);
@@ -297,7 +296,7 @@ void Project::ClearInteraction() {
 }
 void Project::ClearDocument() {
     WaitForRender(R);
-    // An event pass commits chains without waiting for them, and the reset frees what they reference.
+    // Wait for submitted event work before reset frees its resources.
     R.Resources.get<const mtl::Context>().WaitIdle();
     R.Resources.get<GpuBuffers>().Ctx.ReclaimRetiredBuffers(true);
     DiscardPostedSteps();
@@ -383,11 +382,11 @@ void Project::AfterRestore() {
                 if (armature.Entity == entity) R.remove<ArmaturePoseState>(object);
         } else if (type == state::Type<ArmatureObject>()) R.remove<ArmaturePoseState>(entity);
         const bool drawn_record = type == state::Type<MeshHandle>() || type == state::Type<EvaluatedMesh>() || type == state::Type<VertexStoreId>();
-        // A mesh that still draws reconciles a changed vertex store through its storage changes.
+        // Reconcile surviving meshes through vertex storage change events.
         if (drawn_record && R.valid(entity) && !R.all_of<graph::GraphNode>(entity) && (type != state::Type<VertexStoreId>() || !DrawsMesh(R, entity))) restored_meshes.push_back(entity);
         images_changed |= type == state::Type<Image>();
     }
-    // Restored image nodes hold their texture slots, and the image lights that read them decode again.
+    // Restored image nodes retain texture slots but dependent image lights require decoding again.
     if (images_changed) {
         ReserveImageSlots(R);
         ResetImportedEnvironments(R);
@@ -398,12 +397,11 @@ void Project::AfterRestore() {
         R.Resources.get<RenderChanges>().Materials.emplace(state::Document);
         R.Resources.get<graph::GraphChanges>().Pages.emplace(state::Document);
     }
-    // A geometry's node holds its record's material slots and the materials they index, so it derives again when the restore replaced either.
+    // Refresh geometry nodes after changes to either material indices or the referenced materials.
     const auto restored = ReconcileRestoredMeshes(R, std::move(restored_meshes));
     for (const auto mesh : R.view<const graph::GeometryGraph>()) {
         if (materials_changed || std::ranges::binary_search(restored, mesh)) R.Resources.get<graph::GraphChanges>().Nodes.emplace(mesh);
     }
-    // An object whose placement or morph weights the restore changed deforms its mesh again.
     for (const auto e : deformed) {
         if (const auto *geometry = R.valid(e) ? R.try_get<const ObjectGeometry>(e) : nullptr) R.emplace_or_replace<MeshLayoutDirty>(geometry->Entity);
     }

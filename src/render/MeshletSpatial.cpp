@@ -130,7 +130,7 @@ struct Tree {
         else throw std::logic_error("Spatial parent does not own its child.");
         Write(parent, node);
     }
-    // Raises the `Far` child of `id` into its place, with `id` becoming that child's `Near` child.
+    // Rotate the Far child above id with id as its new Near child.
     template<uint32_t Node::*Far, uint32_t Node::*Near> void Rotate(uint32_t id) {
         auto a = Read(id), b = Read(a.*Far);
         const auto raised = a.*Far, parent = a.Parent;
@@ -203,7 +203,6 @@ struct Tree {
 } // namespace
 
 namespace {
-// The owner's finest triangle meshlets, which its tree holds.
 std::vector<uint32_t> FinestMeshlets(const RenderArenas &gpu, const MeshStore::Record &owner) {
     std::vector<uint32_t> ids;
     ids.reserve(owner.Level0Count);
@@ -277,7 +276,7 @@ void BuildMeshletSpatial(state::Registry &r, std::span<MeshStore::Record *const>
         finest[i] = FinestMeshlets(gpu, owner);
         if (!finest[i].empty()) CaptureSpatialBlocks(gpu, gpu.Meshlets.Entries(owner.MeshletData));
     }
-    // Each owner writes only its own blocks, so the trees build concurrently after the serial history capture.
+    // Build trees concurrently in disjoint owner blocks after serial history capture.
     auto *all = reinterpret_cast<Node *>(gpu.MeshletSpatialNodes.Buffer.Contents().data());
     ParallelFor(uint32_t(owners.size()), [&](uint32_t i) {
         if (!finest[i].empty()) owners[i]->SpatialRoot = BuildTree(gpu, *owners[i], Source(r, *owners[i]), finest[i], all);
@@ -304,7 +303,7 @@ void ReplaceMeshletSpatial(state::Registry &r, const MeshStore::Record &owner, s
 }
 
 void RefitMeshletSpatial(state::Registry &r, const MeshStore::Record &owner, std::span<const uint32_t> changed) {
-    // Moving an eighth of the finest meshlets one at a time costs more than building the tree again, which a treap's unique shape makes the same tree.
+    // Rebuild the same deterministic treap when moving one eighth of its meshlets would cost more.
     if (changed.size() * 8u >= owner.Level0Count) {
         auto &meshes = r.Resources.get<MeshStore>();
         auto &gpu = meshes.Render();

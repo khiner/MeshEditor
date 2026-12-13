@@ -19,7 +19,6 @@
 
 namespace action::scene {
 namespace {
-// The distinct membership roots addressed by the action.
 std::vector<state::Entity> TargetRoots(const state::Registry &r, const Target &target) {
     std::vector<state::Entity> roots;
     ForEachTarget(target, [&] { return FindActiveEntity(r); }, [&](auto &&fn) { for (const auto e : SelectedIn(r)) fn(e); }, [&](state::Entity e) {
@@ -28,7 +27,7 @@ std::vector<state::Entity> TargetRoots(const state::Registry &r, const Target &t
     SortUnique(roots);
     return roots;
 }
-// An owner with neither bindings nor variant definitions needs no component.
+// Omit the component without bindings or variant definitions.
 void PatchMaterialVariants(state::Registry &r, state::Entity owner, auto &&patch) {
     const auto &materials = r.patch<ObjectMaterialVariants>(owner, patch);
     if (materials.Base.empty() && materials.Sets.empty()) r.remove<ObjectMaterialVariants>(owner);
@@ -45,7 +44,6 @@ void Apply(state::Registry &r, const Action &action) {
                 auto light = r.all_of<ImageLight>(a.Scene) ? r.get<const ImageLight>(a.Scene) : ImageLight{};
                 light.Source = EquirectangularImageLight{*image};
                 r.emplace_or_replace<ImageLight>(a.Scene, std::move(light));
-                // The active viewport shows the environment behind the scene under rendered lighting.
                 r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = 1.f;
             },
             [&](const SetEnvironmentColorSpace &a) {
@@ -123,11 +121,10 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const Remove &a) {
                 if (!r.all_of<Scene>(a.Scene)) return;
                 if (r.view<const Scene>().size() == 1) return Fail(r, "Cannot remove the only scene");
-                // A subgraph of the scene that an Instance or an Instance on Points node uses moves to the document with its items.
                 for (const auto subgraph : SortedEntities(r.view<const graph::SubgraphItems>())) {
                     if (graph::GraphRoot(r, subgraph) == a.Scene && SubgraphInstanced(r, subgraph)) UnplaceSubgraph(r, subgraph);
                 }
-                // A root in another scene leaves this one, and a root only in this one goes with its document descendants.
+                // Remove shared roots from this scene only and delete exclusive roots with their document descendants.
                 std::vector<state::Entity> destroyed;
                 const auto add_subtree = [&](this const auto &self, state::Entity e) -> void {
                     if (!r.all_of<SubElementOf>(e)) destroyed.push_back(e);
@@ -140,7 +137,7 @@ void Apply(state::Registry &r, const Action &action) {
                     else r.patch<SceneMembership>(root, [&](auto &m) { std::erase(m.Scenes, a.Scene); });
                 }
                 Destroy(r, destroyed);
-                // A viewport showing the scene shows the lowest-index scene that remains.
+                // Switch affected viewports to the remaining scene with the lowest index.
                 const auto remaining = *std::ranges::find_if(r.view<const Scene>(), [&](state::Entity e) { return e != a.Scene; });
                 for (const auto [viewport, shown] : r.view<const ViewportScene>().each()) {
                     if (shown.Scene == a.Scene) r.replace<ViewportScene>(viewport, remaining);

@@ -10,7 +10,6 @@
 #include <ranges>
 
 namespace npy {
-// Default to little endian when the compiler supplies no byte-order macro.
 #if defined(__BYTE_ORDER) && __BYTE_ORDER == __BIG_ENDIAN || defined(__BIG_ENDIAN__) || defined(__ARMEB__) || \
     defined(__THUMBEB__) || defined(__AARCH64EB__) || defined(_MIBSEB) || defined(__MIBSEB) || defined(__MIBSEB__)
 constexpr bool big_endian = true;
@@ -117,7 +116,6 @@ std::unordered_map<std::string_view, std::string_view> parse_dict(std::string_vi
     return map;
 }
 
-// Parse a Python boolean.
 constexpr bool parse_bool(std::string_view in) {
     if (in == "True") return true;
     if (in == "False") return false;
@@ -125,14 +123,12 @@ constexpr bool parse_bool(std::string_view in) {
     throw std::runtime_error("Invalid python boolan.");
 }
 
-// Parse a Python string.
 constexpr std::string_view parse_str(std::string_view in) {
     if (in.front() != '\'' || in.back() != '\'') throw std::runtime_error("Invalid python string.");
 
     return in.substr(1, in.length() - 2);
 }
 
-// Parse a Python tuple into its items.
 inline std::vector<std::string> parse_tuple(std::string_view in) {
     in = trim(in);
     if (in.front() != '(' || in.back() != ')') throw std::runtime_error("Invalid Python tuple.");
@@ -189,8 +185,7 @@ constexpr char endian_char = (big_endian ? big_endian_char : little_endian_char)
 template<typename T> constexpr bool is_complex_v = false;
 template<typename T> constexpr bool is_complex_v<std::complex<T>> = true;
 
-// numpy dtype for a C++ scalar, resolved at compile time (no RTTI).
-// `char` maps to signed 'i'.
+// Resolve NumPy dtypes at compile time without RTTI, mapping char to signed 'i'.
 template<typename T>
 constexpr dtype_t dtype_for() {
     constexpr char byteorder = sizeof(T) == 1 ? no_endian_char : endian_char;
@@ -200,7 +195,7 @@ constexpr dtype_t dtype_for() {
     else return {byteorder, 'u', sizeof(T)};
 }
 
-// Leave in positioned after the header.
+// Leave the stream immediately after the header.
 template<typename Scalar> inline header_t read_header(std::istream &in) {
     auto header = parse_header(read_header(in));
     if (const auto dtype = dtype_for<Scalar>(); header.dtype != dtype) throw std::runtime_error("Formatting error: typestrings do not match.");
@@ -208,7 +203,7 @@ template<typename Scalar> inline header_t read_header(std::istream &in) {
     return header;
 }
 
-// Read data after advancing from the current input position and leave in after the data.
+// Advance from the current stream position and leave the stream after the data.
 template<typename Scalar> inline npy_data<Scalar> read_npy(std::istream &in, const header_t &header, size_t advance = 0, size_t size = 0) {
     const auto &shape = header.shape;
     const size_t total_size = std::ranges::fold_left(shape, size_t(1), std::multiplies{});

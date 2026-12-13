@@ -27,16 +27,14 @@ struct MeshVertexChanges {
     state::Entity Entity;
     std::span<const Range> Ranges;
 };
-// Recomputes normals, polygon triangles and edit work for changed vertex ranges without mutating the vertices.
-// Submits the chain once after recording a stale footprint, since the normal capture and the retessellation read it on the host.
-// Returns the render repair of the faces whose triangles changed, which the caller runs after the chain's next submit, or nothing.
+// Refresh normals, triangulation and edit work for vertex ranges while preserving positions.
+// Submit once for stale footprints before normal capture and retessellation on the host.
+// Run the optional repair for changed triangles after the next submit.
 // History restoration already restores triangle pages and their render ownership.
 std::function<void()> RefreshEditedPositions(state::Registry &, mtl::ComputeChain &, std::span<const MeshVertexChanges>, bool retessellate = true);
-// Publishes the edits the chain records, updating selection and bounds and invalidating LODs.
-// Records the remaining GPU updates on the chain.
+// Update selection and bounds and invalidate LODs on publication.
 void PublishEditedPositions(state::Registry &, mtl::ComputeChain &, std::span<const state::Entity>);
 
-// A pixel rectangle on a render target.
 struct PixelRect {
     uvec2 Origin{}, Extent{};
 };
@@ -61,7 +59,7 @@ void RecordOverlayJobCull(
 );
 void DrawOverlayJobs(mtl::RenderEncoder, const GpuBuffers &, const MeshStore &);
 // Rasterize the current meshlet routes into the visibility/depth pair shared by shading and selection.
-// With `blended`, the blended surfaces follow the others, covering where their alpha is positive.
+// With blended enabled, draw positive-alpha surfaces last.
 void RecordMeshletVisibilityPass(
     mtl::PassChain &, const mtl::BindlessSet &, const Pipelines &, const Viewport &, GpuBuffers &,
     bool transmission, bool blended, uint32_t ubo_offset, std::optional<PixelRect> scissor
@@ -72,7 +70,7 @@ void DrawMeshlets(
     uint32_t required_instance_flags = 0, uint32_t mesh_threads = 160u,
     uint32_t edit_edge_corner = 0u
 );
-// Draws the instance record's live vertices of the mesh with the bound pipeline, per canonical vertex block of the mesh.
+// Draw live vertices by canonical vertex block with the bound pipeline.
 // A block culls against its static or posed bounds, the depth pyramid at `pyramid_slot`, and a minimum projected diameter.
 // Sound points draw only the selected vertices.
 void DrawVertexBlocks(
@@ -80,7 +78,6 @@ void DrawVertexBlocks(
     uint32_t pyramid_slot = InvalidSlot, float min_diameter_pixels = 0.0f
 );
 
-// Which parts of a frame one recording covers.
 enum class RenderPhase {
     Prepare,
     Full,
@@ -92,47 +89,43 @@ enum class RenderPhase {
 
 constexpr bool IsBlurAccumulate(RenderPhase p) { return p == RenderPhase::BlurAccumulateFirst || p == RenderPhase::BlurAccumulate; }
 
-// The view uniforms the viewport's frame reads at `view`, which prefiltering the viewport's studio environment on first use completes.
+// Prefilter the studio environment on first use to complete view uniforms.
 SceneViewUBO SceneViewOf(state::Registry &, state::Entity viewport, const RenderView &);
-// Writes the viewport's view uniforms at `view` into instance zero, and its workspace lights.
-// Decides how the viewport's frame, which `frame` draws, shades.
-// While the pipelines the viewport's display shades with compile in the background, the viewport keeps the display of its last frame, and a frame shades with the features of the last one.
+// Write view uniforms to instance zero alongside workspace lights.
+// Reuse the last display and feature mask during background pipeline compilation.
 void StepShading(state::Registry &, state::Entity viewport, const ViewportDisplay &frame);
 void WriteViewUniforms(state::Registry &, state::Entity viewport, const RenderView &);
 
-// Size the shared scratch buffers for the largest viewport that has an image.
-// Call before recording frames, since a frame in flight must not see a buffer grow.
+// Size shared scratch for the largest viewport with an image before recording to prevent growth during flight.
 void ReserveFrameScratch(state::Registry &);
 
-// Records the viewport's phase, whose prelude recomputes the bounds of the meshes MeshBoundsDirty marks, and consumes the marks.
-// Prelude work marks every viewport's occlusion stale, since it moves geometry each viewport's depth pyramid saw.
+// Consume MeshBoundsDirty marks while recomputing bounds in the prelude.
+// Invalidate occlusion in every viewport after prelude geometry changes.
 void RecordRenderCommandBuffer(state::Registry &, state::Entity viewport, mtl::Command &, RenderPhase = RenderPhase::Full);
 
 // Records every blur step and the resolve into one command using one view-UBO instance per step.
 void RecordBlurStepsCommandBuffer(state::Registry &, state::Entity viewport, mtl::Command &, std::span<const uint32_t> sample_weights);
 
-// Rebinds and refreshes the meshes whose storage a restore changed, and repoints the instances of `restored_meshes`, whose drawn records it replaced.
+// Rebind and refresh changed storage and redirect restored_meshes instances to replacement records.
 // Returns the meshes whose records or storage the restore changed, in order.
 std::vector<state::Entity> ReconcileRestoredMeshes(state::Registry &, std::vector<state::Entity> restored_meshes);
 
 // Resolves whether the listed mesh entities retain authored shading normals under morphing.
-// The CPU resolves targets with authored normal deltas.
-// Position-only targets derive their full-weight poses on the chain, which submits once for them.
-// The derived pose tests whether derivation moves the normals authored shading would pin.
+// Check authored normal delta targets on the CPU.
+// Derive full-weight poses for position-only targets in one chain submission.
+// Test whether derivation would move normals fixed by authored shading.
 // Call after the base derive has run, since the pin test compares against the base normal stores.
 void UpdateAuthoredMorphShading(state::Registry &, mtl::ComputeChain &, std::span<const state::Entity> mesh_entities);
 
-// Encodes the authored corner normals of each mesh entity holding them, resolves its authored-morph-shading gate, and drops the stored normals.
-// Call once its base normals derived and the host can read them.
+// Encode authored corner normals, determine whether to preserve them under morphing and release the originals.
+// Require host-readable derived base normals.
 void FinalizeAuthoredShading(state::Registry &, mtl::ComputeChain &);
-// Removes the mesh's edit work, if any, and rederives its display fields at the end of the settle pass.
+// Recompute display fields at the end of the update after removing edit work.
 void ReleaseMeshEditWork(state::Registry &, state::Entity mesh_entity);
-// The MeshEditWork destroy handler, which releases the work's geometry work ranges.
 void ReleaseMeshEditWorkRanges(state::Registry &, state::Entity mesh_entity);
 
 // Rebuild dirty mesh layouts and mark bounds and display fields for recomputation.
 void LayOutMeshes(state::Registry &);
-// The BoundsRun destroy handler, which queues the run's ranges for the settle pass to free and releases the mesh's pose namespaces.
+// Release pose namespaces on BoundsRun destruction and defer range release until the next update.
 void ReleaseMeshLayout(state::Registry &, state::Entity mesh_entity);
-// Rederives each MeshDisplayDirty mesh's record display fields from the scene and its pose layout.
 void RefreshMeshDisplays(state::Registry &);

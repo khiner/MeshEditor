@@ -9,10 +9,9 @@
 namespace mtl {
 RenderPipeline ImGuiPipeline(LibraryCache &, MTL::PixelFormat target);
 
-// Draws the current ImGui context's draw data into a render pass whose color target has the renderer's pixel format.
-// Owns the textures the context's atlas requests, which draw data references as MTL::Texture pointers.
+// Match the render pass color format to the renderer.
+// Atlas textures remain renderer-owned and draw data uses MTL::Texture pointers.
 struct ImGuiRenderer {
-    // The capabilities a context declares when this renderer draws its output.
     static constexpr ImGuiBackendFlags BackendFlags{ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasVtxOffset};
 
     ImGuiRenderer(LibraryCache &, MTL::PixelFormat target);
@@ -20,7 +19,6 @@ struct ImGuiRenderer {
     ImGuiRenderer(const ImGuiRenderer &) = delete;
     ImGuiRenderer &operator=(const ImGuiRenderer &) = delete;
 
-    // Uploads the draw data into the encoder's command and records its draws.
     void Render(ImDrawData *, RenderEncoder);
 
 private:

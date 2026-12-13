@@ -1,7 +1,6 @@
 #pragma once
 #include "gpu/Types.h"
 
-// Geometry bindings for one version of canonical topology data.
 struct MeshTopologyArenas {
     uint32_t VertexSlot DEFAULT(InvalidSlot);
     uint32_t CornerSlot DEFAULT(InvalidSlot);

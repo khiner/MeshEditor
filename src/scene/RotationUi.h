@@ -19,6 +19,6 @@ struct RotationAxisAngle {
 };
 using RotationUiVariant = std::variant<RotationQuat, RotationEuler, RotationAxisAngle>;
 
-// Single home for the conversion between `Transform.R` (the source of truth) and a UI representation.
+// Convert between canonical Transform.R and the UI representation.
 quat ToRotation(const RotationUiVariant &); // normalized
 RotationUiVariant ToUiVariant(quat, size_t mode); // `mode` = variant alternative

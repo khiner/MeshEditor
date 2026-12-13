@@ -1,6 +1,4 @@
 #pragma once
-// Runs one edit-mode topology operator from a source mesh and its selection into a new mesh.
-// Source elements produce output vertices, faces, and corners at scanned offsets, and index maps carry every attribute domain into the output.
 #include "MeshTopologyBevel.metal"
 #include "MeshTopologyLines.metal"
 #include "MeshTopologyLimited.metal"
@@ -14,7 +12,7 @@
 #include "SimplifyQuadric.metal"
 #include "gpu/Simplify.h"
 
-// A face's output vertices, faces and corners, and in `provenance` the pairs its outputs blend.
+// Return vertex, face and corner counts and write the number of provenance pairs to provenance.
 inline uint3 TopoFaceOutputs(TopoContext ctx, device const MeshTopologyJob &job, uint f, thread uint &provenance) {
     provenance = 0u;
     if (TopologyIsMerge(job.Op)) return TopoWeldCounts(ctx,job,f);
@@ -85,7 +83,7 @@ inline uint3 TopoFaceOutputs(TopoContext ctx, device const MeshTopologyJob &job,
             return length >= 3u ? uint3(0u, 1u, length) : uint3(0u);
         }
         default: {
-            // A merge's targets are final only after the marks, so a loop under three corners drops here.
+            // Discard loops below three corners after marking final merge targets.
             if (ctx.FlagFaces(job)[f] == 0u) return uint3(0u);
             const uint length = TopoMappedLoopLength(ctx, job, f);
             return length >= 3u ? uint3(0u, 1u, length) : uint3(0u);
@@ -93,7 +91,7 @@ inline uint3 TopoFaceOutputs(TopoContext ctx, device const MeshTopologyJob &job,
     }
 }
 
-// Writes compact per-element selection flags from the sparse selection, deriving edges and faces from vertices in vertex mode.
+// Derive compact edge and face selection from vertices in vertex mode.
 kernel void TopologySelection(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(i);
     device uint *selected=ctx.Scratch()+job.SelectionOffset;
@@ -188,11 +186,10 @@ inline void TopoMarkDissolvedEdge(TopoContext ctx, device const MeshTopologyJob 
 
 kernel void TopologyMarkHalfedges(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(hi);
-    // An edge bevel reads which of its edges lie between two faces from the edge parameters.
     if (job.Op == MeshTopologyOp::BevelEdges && hi < job.SrcEdgeCount) ctx.EdgeParams(job)[hi] = TopoEdgeTwoFaced(ctx, job, ctx.SrcEdgeHalfedge(job, hi)) ? 1u : 0u;
     const uint h = ctx.SrcHalfedgeDomain(job).Handle(hi);
     if (h == InvalidOffset) return;
-    // Each edge maps by its ends until the scatter maps a wire edge to its line, except under a deletion or a copy, whose counts read their edge classification from the map's run.
+    // Map edges by endpoints until wire scatter except for deletion and copy counts that use the map for classification.
     if (TopologyMapsWireEdges(job.Op) && !TopologyIsDelete(job.Op) && !TopologyCopiesSelection(job.Op) && hi<job.SrcEdgeCount) ctx.WireEdgeMap(job)[hi]=0u;
     if (job.Op==MeshTopologyOp::ExtrudeRegion && hi<job.SrcEdgeCount) {
         ctx.EdgeParams(job)[2u*hi]=0u;
@@ -293,7 +290,7 @@ kernel void TopologyMarkFaces(TOPOLOGY_ARGS) {
     const uint2 range = ctx.SrcFaceRange(job, f);
     device atomic_uint *flags = AtomicWord(ctx.FlagVertices(job));
     const auto corners = ctx.SrcCorners(job);
-    // A bevel's region is its beveled vertices alone, whatever faces the selection holds.
+    // Limit bevel regions to beveled vertices regardless of selected faces.
     const uint mark = (deleted ? TopoTagged : TopoKept) | (!TopologyIsBevel(job.Op) && ctx.SrcSelectedFace(job, f) ? TopoInRegion : 0u);
     for (uint h = range.x; h < range.y; ++h) atomic_fetch_or_explicit(&flags[corners[h]], mark, memory_order_relaxed);
     if (job.Op == MeshTopologyOp::Wireframe && ctx.SrcSelectedFace(job, f)) {
@@ -351,7 +348,7 @@ kernel void TopologyMarkRetainedEdges(TOPOLOGY_ARGS) {
     }
 }
 
-// Pulls both ends of each linking edge to the lower of their labels: a dissolved edge's two face labels, or a collapsing edge's two vertex targets.
+// Propagate lower face labels across dissolved edges and lower vertex targets across collapsed edges.
 kernel void TopologyLink(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(hi);
     const uint h = ctx.SrcHalfedgeDomain(job).Handle(hi);
@@ -362,7 +359,7 @@ kernel void TopologyLink(TOPOLOGY_ARGS) {
     const uint a = dissolve ? ctx.SrcFaceOf(job, h) : ctx.SrcFrom(job, h);
     const uint b = dissolve ? ctx.SrcFaceOf(job, ctx.SrcOpposite(job, h)) : corners[h];
     if (!dissolve && (!ctx.SrcSelectedVertex(job, a) || !ctx.SrcSelectedVertex(job, b))) return;
-    // A degenerate dissolve links the ends of each edge shorter than its distance, so every run of coincident vertices meets at one target.
+    // Join endpoints of short edges to merge each connected set of coincident vertices.
     if (degenerate && distance(ctx.SrcPosition(job, a), ctx.SrcPosition(job, b)) >= job.Param0) return;
     device uint *labels = dissolve ? ctx.FaceLabels(job) : ctx.VertexTargets(job);
     device atomic_uint *atomic_labels = AtomicWord(labels);
@@ -388,7 +385,7 @@ kernel void TopologyJump(TOPOLOGY_ARGS) {
     ctx.State(job)[1] = 1u;
 }
 
-// Ends the label rounds once one changes nothing: clears every job's changed flag and, when none was set, every domain's indirect dispatch arguments.
+// Clear job change flags each round and zero indirect dispatch arguments when no labels change.
 // The pass parameter packs the job count above the domain count.
 kernel void TopologyConverge(
     uint lane [[thread_index_in_threadgroup]],
@@ -433,7 +430,7 @@ kernel void TopologyDissolveWalk(TOPOLOGY_ARGS) {
     ctx.WalkLength(job)[f] = TopoWalkRegion(ctx, job, f, InvalidOffset, InvalidOffset);
 }
 
-// Restores the edges of every region whose boundary walk failed, so its faces come through unchanged.
+// Restore edges on failed boundary traversal to preserve original faces.
 kernel void TopologyDissolveRevert(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(hi);
     const uint h = ctx.SrcHalfedgeDomain(job).Handle(hi);
@@ -465,7 +462,7 @@ kernel void TopologyMergeInsert(TOPOLOGY_ARGS) {
     }
 }
 
-// Each selected vertex targets the lowest selected vertex within the merge distance, found among its neighboring cells.
+// Choose the lowest selected vertex within merge distance across neighboring cells.
 kernel void TopologyMergeQuery(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(v);
     if (job.Op != MeshTopologyOp::MergeByDistance || v >= job.SrcVertexCount || !ctx.SrcSelectedVertex(job, v)) return;
@@ -578,7 +575,7 @@ kernel void TopologyListFill(TOPOLOGY_ARGS) {
     if (edge < job.SrcEdgeCount) ctx.EdgeParams(job)[edge] = list[2u + 2u * i];
 }
 
-// Each unmatched selected triangle records its lowest-cost unmatched neighbor, by cost then by halfedge.
+// Prefer the cheapest unmatched neighbor and break ties by halfedge.
 kernel void TopologyJoinBest(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(f);
     if (job.Op != MeshTopologyOp::TrisToQuads || f >= job.SrcFaceCount) return;
@@ -620,7 +617,7 @@ kernel void TopologyZeroVertices(TOPOLOGY_ARGS) {
     *ctx.Inward(job, d, 1u) = packed_float3(0.f);
 }
 
-// A simplify's elected edges collapse their higher end onto the lower, which takes the elected position and its partner's quadric.
+// Collapse the higher endpoint onto the lower and combine quadrics at the elected position.
 kernel void TopologySimplifyTargets(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(v);
     if (job.Op != MeshTopologyOp::Decimate || v >= job.SrcVertexCount) return;
@@ -734,7 +731,7 @@ kernel void TopologyCountFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in_s
         ctx.WriteCounts(job, entry, outputs, 0u, provenance);
         return;
     }
-    // The list entry carries the vertices and faces a job appends from its list, and the terminator entry contains zeros.
+    // Count appended list elements in one entry followed by a zero terminator.
     uint3 listed = uint3(0u);
     uint wire_corners=0u;
     if (f == job.SrcFaceCount && job.Op == MeshTopologyOp::AddPrimitives && job.ListOffset != InvalidOffset) {
@@ -780,7 +777,7 @@ kernel void TopologyScanBlockSum(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
 kernel void TopologyScanBlockPrefix(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], threadgroup uint *sums [[threadgroup(0)]]) {
     const TopoContext ctx{bindless, pc};
     device const MeshTopologyJob &job = ctx.Jobs()[group_id];
-    // The count scan runs its quantities quantity-major over the count blocks.
+    // Scan one quantity at a time across count blocks.
     for (uint quantity = 0u; quantity < TopologyCountQuantities; ++quantity) {
         const TopoScan scan = TopoScanOf(ctx, job, quantity);
         ScanBlockPrefix(scan.Blocks, scan.BlockCount, lane, simd_lane, simd_group, sums);
@@ -804,8 +801,8 @@ inline float TopoCornerAngle(TopoContext ctx, device const MeshTopologyJob &job,
     return product > 0.f ? acos(clamp(dot(a, b) * rsqrt(product), -1.f, 1.f)) : 0.f;
 }
 
-// A solidify copy's displacement per unit thickness at `v`, along the average of the selected face normals there weighted by corner angle.
-// Its length is the angle weighted mean shell distance of those faces, so a planar region's copy lies one unit behind it.
+// Displace along selected face normals weighted by corner angle.
+// Use angle-weighted mean shell distance for a unit offset behind planar regions.
 inline float3 TopoSolidifyOffset(TopoContext ctx, device const MeshTopologyJob &job, uint v) {
     const uint2 fan = ctx.SrcFan(job, v);
     const auto face_normal = [&](uint h) { return TopoDirection(float3(ctx.SrcFaceNormals(job)[ctx.SrcFaceOf(job, h)])); };
@@ -886,13 +883,12 @@ kernel void TopologyScatterVertices(TOPOLOGY_ARGS) {
             previous_id = id; previous_source = source;
         });
         if (segments > 1u) quad(first_id, first_source, 0u, previous_id, previous_source);
-        // A beveled vertex's faces are the bevel's vertex faces.
         TopoEmitFace(ctx, job, fd + (segments - 1u) * length,
             base + 4u * (segments - 1u) * length, length, ctx.SrcFaceOf(job, boundary.FirstSource), true, 1u);
         return;
     }
     if (count == 0u) return;
-    // The vertex's own output comes first, then its copy, and only the copy of an extrusion is selected.
+    // Emit the original vertex before its copy and select only the copy on extrusion.
     const uint d = offsets[entry];
     const bool kept = TopoVertexKept(ctx, job, v);
     const uint first_copy = d + (kept ? 1u : 0u);
@@ -905,7 +901,7 @@ kernel void TopologyScatterVertices(TOPOLOGY_ARGS) {
         } else ctx.WriteVertexMap(job, d, v, v, 0.f);
         ctx.SelectDstVertex(job, d, TopoOriginalVertexSelected(ctx, job, v) && !(rip && count > 1u));
     }
-    // A copy is in the set of a node's first output: an extrusion's top or a duplicate's copies.
+    // Mark extrusion tops and duplicate copies in the first node output.
     for (uint copy = first_copy; copy < d + count; ++copy) {
         ctx.WriteVertexMap(job, copy, v, v, 0.f, 1u);
         if ((!rip || copy == d + 1u) && (job.Op!=MeshTopologyOp::ExtrudeRegion || copy==d+count-1u)) ctx.SelectDstVertex(job, copy);
@@ -928,7 +924,6 @@ kernel void TopologyScatterVertices(TOPOLOGY_ARGS) {
         }
         return;
     }
-    // The line from a vertex to its extruded copy is in the set of the extrusion's side.
     if (TopoLineCore(job) && !TopologyCopiesSelection(job.Op) && !TopologyExtrudesSides(job.Op) && first_copy < d + count) {
         const uint corner = ctx.SrcAnyCornerAt(job, v);
         TopoEmitLine(ctx, job, ctx.WireCornerOffset(job, entry), d, first_copy, corner, corner, InvalidOffset, false, 2u);
@@ -979,7 +974,7 @@ kernel void TopologyScatterHalfedges(TOPOLOGY_ARGS) {
         return;
     }
     if (TopologyCopiesSelection(job.Op)) {
-        // The counts read a copy's edge classification from the wire edge map's run, so its face edges map by their ends only here.
+        // Map face edges by endpoints after the copy count pass reuses wire map storage for classification.
         if (hi<job.SrcEdgeCount && ctx.Src(job).HalfedgeFace(ctx.SrcEdgeHalfedge(job,hi))!=InvalidOffset) ctx.WireEdgeMap(job)[hi]=0u;
         const uint count=ctx.Span(job, TopoCountWireCorners, entry);
         if (!count) return;
@@ -1001,7 +996,6 @@ kernel void TopologyScatterHalfedges(TOPOLOGY_ARGS) {
     if (TopoOwnLine(ctx, job, h)) {
         if (!ctx.SrcEdgeFirst(job, h)) return;
         TopoScatterLine(ctx, job, h, entry);
-        // A wire edge maps to its line, or to none where the operator drops or cuts it.
         if (TopologyMapsWireEdges(job.Op)) ctx.WireEdgeMap(job)[ctx.SrcEdge(job,h)]=ctx.Span(job, TopoCountWireCorners, entry)==0u || (job.Op==MeshTopologyOp::Subdivide && TopoEdgeCut(ctx,job,h)) ? InvalidOffset : ctx.WireEdgeCorner(job, entry);
         return;
     }
@@ -1024,7 +1018,7 @@ kernel void TopologyScatterHalfedges(TOPOLOGY_ARGS) {
         const uint segments = TopoBevelSegments(job);
         const float3 side_from_a = TopoBevelSideDirection(ctx, job, h, false), side_to_a = TopoBevelSideDirection(ctx, job, h, true);
         const float3 side_from_b = TopoBevelSideDirection(ctx, job, opposite, true), side_to_b = TopoBevelSideDirection(ctx, job, opposite, false);
-        // Each profile point is the quadratic Bezier of the side points around their end, whose middle control point is the end itself.
+        // Use the original endpoint as the middle quadratic Bezier control point between strip sides.
         for (uint j = 1u; j < segments; ++j) {
             const float t = float(j) / float(segments), a = (1.f - t) * (1.f - t), c = t * t;
             place(base + o.ProfileIndex(false, j - 1u, segments), u, side_from_a * a + side_from_b * c);
@@ -1039,7 +1033,7 @@ kernel void TopologyScatterHalfedges(TOPOLOGY_ARGS) {
         const uint corner_u_b = opposite, corner_v_b = ctx.SrcPrev(job, opposite);
         const auto row_u = [&](uint j) { return j == 0u ? side_u_a : j == segments ? side_u_b : base + o.ProfileIndex(false, j - 1u, segments); };
         const auto row_v = [&](uint j) { return j == 0u ? side_v_a : j == segments ? side_v_b : base + o.ProfileIndex(true, j - 1u, segments); };
-        // The strip's faces are the bevel's edge faces, its first and last rows its outer edges, and its middle row, rounded down, its mid edge.
+        // Assign bevel strip faces to edge faces, outer rows to outer edges and the rounded-down middle row to the mid edge.
         // Corner 1 ends the quad's lower row and corner 3 its upper row.
         const auto row_marks = [&](uint row) { return (row == 0u || row == segments ? 4u : 0u) | (row == segments / 2u ? 8u : 0u); };
         for (uint j = 0u; j < segments; ++j) {
@@ -1104,7 +1098,7 @@ kernel void TopologyScatterHalfedges(TOPOLOGY_ARGS) {
         *ctx.Inward(job, a_out + 1u, 1u) = packed_float3(inward);
     }
     // One quad per layer, from the layer below to the layer's copies, and only the last layer's top edge is selected.
-    // The quads are in the set of a node's second output, an extrusion's side or a rim, and the last top edge in the set of an edge extrusion's top.
+    // Assign quads to the second output for extrusion sides or rims and the final top edge to the edge extrusion top.
     const uint bottom = 1u, top = 3u;
     for (uint layer = 1u; layer <= job.Steps; ++layer) {
         const uint a_below = a_out + layer - 1u, b_below = b_out + layer - 1u, a_copy = a_out + layer, b_copy = b_out + layer;
@@ -1156,7 +1150,6 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
         TopoEmitWeld(ctx,job,f,fd,base);
         return;
     }
-    // `marks` holds the bits of the node outputs whose sets hold the face and its edges.
     const auto source_loop = [&](uint layer, bool reverse, bool select, bool keep_edge_selection, uint marks) {
         for (uint k = 0u; k < n; ++k) {
             const uint h = range.x + (reverse ? n - 1u - k : k), v = src_corners[h];
@@ -1173,7 +1166,6 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
         if (!selected || !ctx.DelOrig(job)) {
             source_loop(0u, selected, false, false, 0u);
         }
-        // The last layer is the extrusion's top.
         if (selected) {
             const uint first=TopoRegionHasSides(ctx,job) ? job.Steps : 1u;
             for (uint layer=first;layer<=job.Steps;++layer) {
@@ -1244,7 +1236,6 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
         const uint center = new_vertices;
         const uint h0 = range.x, h1 = range.x + (n >= 4u ? n / 4u : 1u), h2 = range.x + (n >= 4u ? n / 2u : 2u), h3 = range.x + (n >= 4u ? (3u * n) / 4u : 2u);
         const float t = n >= 4u ? 0.5f : 1.f / 3.f;
-        // The center vertex is the poke's center.
         ctx.WriteVertexMap4(job, center, uint4(src_corners[h0], src_corners[h1], src_corners[h2], src_corners[h3]), 0.5f, t, 1u);
         const float3 normal = float3(ctx.SrcFaceNormals(job)[f]);
         const float normal_length2 = dot(normal, normal);
@@ -1281,7 +1272,7 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
     if (f == job.SrcFaceCount) {
         if (job.Op != MeshTopologyOp::AddPrimitives || job.ListOffset == InvalidOffset) return;
         device const uint *list = ctx.Lists(job);
-        // New vertices inherit attributes from the list's attribute source vertex, so local emission depends on no unrelated source element.
+        // Inherit new vertex attributes only from the listed source vertex.
         const uint listed = list[0];
         const uint attribute_source = list[3];
         const uint span=list[2],boundary=list[1],rows=boundary/2u-span;
@@ -1334,7 +1325,6 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
                     ctx.WriteCorner4(job,base+k,new_vertices+i,grid_corners,float(x)/float(span),float(y)/float(rows),list[cursor+2u*k+1u],true);
                 }
             }
-            // A listed face is a fill's or a hull's face.
             TopoEmitFace(ctx, job, fd, base, length, source_face, true, 1u);
             ++fd;
             base += length;
@@ -1357,7 +1347,7 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
             }
             ctx.WriteCorner(job, base + k, copy, h, h, 0.f, h, true);
         }
-        // Each face's copy is its extrusion's top or its inset's inner face, and the quads around it are the side or the rim.
+        // The copied face forms the extrusion top or inset interior and surrounding quads form the sides or rim.
         TopoEmitFace(ctx, job, fd, base, n, f, true, 1u);
         ++fd;
         base += n;
@@ -1385,11 +1375,9 @@ kernel void TopologyScatterFaces(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in
         const bool listed_edge=job.Op==MeshTopologyOp::AddPrimitives && (ctx.FlagHalfedges(job)[h]&TopoListed);
         ctx.WriteCorner(job, base + emitted++, v_out, h, h, 0.f, h, listed_edge || ((edges_from_source || own_selected) && ctx.SrcSelectedEdge(job, ctx.SrcEdge(job, h))));
     }
-    // A region inset's selected faces are its inner faces.
     TopoEmitFace(ctx, job, fd, base, length, f, own_selected && selected, uint(selected && job.Op == MeshTopologyOp::InsetRegion));
     if (!duplicated) return;
     // Each layer's copies keep the original winding, and a solidify's copies wind against their faces.
-    // The copies are a duplicate's copies or a solidify's shell.
     ++fd;
     base += n;
     for (uint layer = 1u; layer <= job.Steps; ++layer) source_loop(layer, job.Op == MeshTopologyOp::Solidify, true, false, 1u);
@@ -1400,7 +1388,7 @@ kernel void TopologyFaceTables(TOPOLOGY_ARGS, uint simd_lane [[thread_index_in_s
     const bool active = fd < job.DstFaceCount;
     device uint *triangle_sources = job.DstTriangleSources.Slot != InvalidSlot ?
         BindlessBufferMutable(uint,bindless,job.DstTriangleSources.Slot) + job.DstTriangleSources.Offset : nullptr;
-    // Vertex gathering has finished, so its provenance scratch holds each polygon's ear links and then its projected corners and ear costs.
+    // Reuse provenance scratch after vertex gathering for ear links, projected corners and ear costs.
     device uint *scratch=ctx.VertexMap(job);
     const auto vertices=BindlessBuffer(Vertex,bindless,pc.Destination.VertexSlot);
     // Calls `visit` with face f's corner count, corner positions, scratch and triangle writer.
@@ -1464,7 +1452,6 @@ kernel void TopologyGatherVertices(TOPOLOGY_ARGS) {
     }
     ctx.Select({pc.Destination.VertexHiddenSlot,0u},ctx.DstAddress(job,0u,ctx.DstVertexDomain(job).Handle(d)),hidden);
     if (hidden) ctx.SelectDstVertex(job,d,false);
-    // A placing operator moves each displaced vertex from its base along up to two directions by their scalars.
     float3 first_direction = float3(0.f), second_direction = float3(0.f);
     bool displaced = false, moved = false;
     if (job.Op != MeshTopologyOp::MergeCollapse || !ctx.SrcSelectedVertex(job, first)) {
@@ -1489,7 +1476,7 @@ kernel void TopologyGatherVertices(TOPOLOGY_ARGS) {
             position=float3(*ctx.Inward(job,first,0u));
         } else if (TopologyPlaces(job.Op)) {
             first_direction = float3(*ctx.Inward(job, d, 0u));
-            // The directions' scalar is Param0, or one where a linked Param0 scales them.
+            // Use Param0 for displacement or one for directions already scaled by linked Param0.
             first_scalar = job.Param0Attribute.ValuesSlot == InvalidSlot ? job.Param0 : 1.f;
         } else if (TopologyDisplaces(job.Op, job.Flags)) {
             position += float3(*ctx.Inward(job, d, 0u));
@@ -1543,14 +1530,14 @@ kernel void TopologyGatherVertices(TOPOLOGY_ARGS) {
         const uint4 value = TopoBlendAttribute(attribute, sources, [&](uint v) { return TopoReadAttribute(ctx, attribute, v < source_count ? ctx.SrcVertexDomain(job).Handle(v) : InvalidOffset); });
         TopoWriteAttribute(ctx, attribute, ctx.DstVertexDomain(job).Handle(d), value);
     }
-    // A subdivision's vertex points come first, and each lowers its source's sharpness while new vertices are smooth.
+    // Emit vertex points first and decay their sharpness while keeping new vertices smooth.
     if (job.CreaseVertexAttribute != InvalidOffset) {
         const float sharpness = d < job.SrcVertexCount ? TopoChildSharpness(TopoCreaseAt(ctx, job, job.CreaseVertexAttribute, ctx.SrcVertexDomain(job).Handle(d))) : 0.f;
         TopoWriteAttribute(ctx, TopoAttribute(ctx, job, job.CreaseVertexAttribute), ctx.DstVertexDomain(job).Handle(d), uint4(as_type<uint>(sharpness), 0u, 0u, 0u));
     }
     if (job.VertexMarkOffset != InvalidOffset) TopoWriteOutputs(ctx, job, AttributeDomain::Vertex, ctx.DstVertexDomain(job).Handle(d), ctx.Scratch()[job.VertexMarkOffset + d]);
     if (job.PlacedOffset != InvalidOffset) ctx.Scratch()[job.PlacedOffset + d] = uint(moved);
-    // The placement attributes take their values after the carried attributes, which include them.
+    // Write placement attributes after transferring attributes to avoid overwriting them.
     if (job.PlacementMark.ValuesSlot != InvalidSlot) {
         const uint handle = ctx.DstVertexDomain(job).Handle(d);
         WriteNamedAttribute(bindless, job.PlacementFirst, AttributeType::Vec3, handle, as_type<uint4>(float4(first_direction, 0.f)));
@@ -1560,8 +1547,8 @@ kernel void TopologyGatherVertices(TOPOLOGY_ARGS) {
 }
 
 // Whether the face of output corner `h` keeps the tangents its corners blend from their sources.
-// A tangent follows the shape and texture coordinates of the face it was authored on, so a face keeps them where each corner's vertex lies at its source corner's vertex.
-// A face at a vertex its operator moved, a face of a smooth subdivision and an added face carry none, and the renderer derives theirs.
+// Preserve authored tangents only when each corner remains at its source vertex with the same texture coordinates.
+// Derive tangents at render time for moved, smoothly subdivided and new faces.
 inline bool TopoFaceKeepsTangents(TopoContext ctx, device const MeshTopologyJob &job, device const Vertex *vertices, uint h) {
     // A job with a second source keeps the tangents its corners blend.
     if (job.Src2Counts[0] != 0u) return true;
@@ -1573,7 +1560,7 @@ inline bool TopoFaceKeepsTangents(TopoContext ctx, device const MeshTopologyJob 
         device const uint *map = ctx.CornerMap(job) + TopoCornerMapWords * c;
         if (map[0] == InvalidOffset) return false;
         if (map[0] == TopoProvenanceMap) continue;
-        // A corner that takes one source corner whole moved where its vertex left that corner's vertex, and a corner between source corners lies on their face.
+        // Test movement only for exact source corners because interpolated corners remain on the source face.
         const float s = as_type<float>(map[4]), t = as_type<float>(map[5]);
         if ((s != 0.f && s != 1.f) || (t != 0.f && t != 1.f)) continue;
         const uint source = map[t == 0.f ? (s == 0.f ? 0u : 1u) : (s == 0.f ? 3u : 2u)];
@@ -1582,7 +1569,6 @@ inline bool TopoFaceKeepsTangents(TopoContext ctx, device const MeshTopologyJob 
     return true;
 }
 
-// Each canonical output corner interpolates its attribute payload once.
 kernel void TopologyGatherCorners(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(h);
     const uint2 corners = TopoAttributeRun(job, AttributeDomain::Corner);

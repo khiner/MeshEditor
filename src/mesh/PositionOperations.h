@@ -18,7 +18,7 @@ struct PositionOperationTarget {
     SelectionSource Selection, Excluded;
     Transform World{};
     uint32_t Reference{InvalidOffset};
-    // Every element of the record is selected, and Selection is unread.
+    // Ignore Selection and include all elements.
     bool Every{};
 };
 struct PositionWarp {
@@ -32,7 +32,7 @@ struct PositionBend {
     vec3 Center{};
     float OffsetAngle{}, Radius{1.f};
 };
-// A unit Mirror reflects across the plane through Pivot with that normal before Delta, and a zero Mirror reflects nothing.
+// Reflect through Pivot before Delta using the unit Mirror normal or zero to disable reflection.
 struct PositionTransform {
     Transform Delta{};
     vec3 Pivot{}, Mirror{};
@@ -55,14 +55,14 @@ struct PositionCurve {
 struct PositionCircle {
     float Radius{}, Angle{};
 };
-// A program an edit calls at each vertex through the driver, whose call reads the named attribute table and the image table the edit uploads from Attributes and Images.
+// Read uploaded Attributes and Images at each vertex.
 struct PositionProgram {
     const mtl::ComputeDriver *Driver;
     OpCall Call;
     std::vector<OpAttributeRef> Attributes;
     std::vector<OpImageTexture> Images;
 };
-// A Place edit's vec3 vertex attributes of each vertex's two directions, and the scalar of the second, where the edit's factor is the scalar of the first.
+// Scale First by the edit factor and Second by SecondFactor.
 struct PositionPlacement {
     NamedAttributeRef First, Second;
     float SecondFactor{};
@@ -79,28 +79,26 @@ struct PositionOperationOptions {
     std::optional<PositionCircle> Circle;
     std::optional<PositionTransform> Transform;
     std::optional<PositionPlacement> Placement;
-    // The per-vertex input from a vertex attribute or a program's first output: the vec3 positions of an Attribute edit, or the factor of a smooth, shrink/fatten or randomize, which reads `factor` without one.
+    // Use a vertex attribute or first program output for positions or for smoothing, shrink/fatten and randomization factors.
+    // Default to `factor` for scalar inputs.
     std::variant<std::monostate, NamedAttributeRef, PositionProgram> Input;
-    std::optional<float> SphereRadius{}; // The mean distance a sphere blend scales toward, or none for the mean distance of the selected vertices
+    std::optional<float> SphereRadius{}; // Default to the mean distance of selected vertices
 };
-// The vertices a position operation moves.
 struct PositionOperationChange {
-    std::vector<uint32_t> Vertices; // Their ascending handles, or none when Every lists them on the GPU
-    std::vector<Range> Ranges; // Their handle runs
-    bool Every{}; // Every live vertex of the record
+    std::vector<uint32_t> Vertices; // Ascending handles, empty for GPU enumeration with Every
+    std::vector<Range> Ranges;
+    bool Every{};
 };
-// Whether the operation plans its edit from the mesh on the host.
 bool PlansFromMesh(PositionEditOp, const PositionOperationOptions &);
-// The host plan of an edit planned from the mesh.
 struct PositionPlan;
-// Records the reads of the plan of an edit planned from the mesh on the chain, which gather with the other pending lanes' reads, and calls `then` with the plan after the submits that complete them.
+// Call `then` with the host plan after the mesh reads complete.
 void RecordPositionPlan(const MeshStore &, const MeshPipelines &, mtl::ComputeChain &, const PositionOperationTarget &, PositionEditOp, const PositionOperationOptions &, std::function<void(std::shared_ptr<const PositionPlan>)> then);
-// The caller submits the chain and refreshes canonical derived geometry before subsequent operations.
-// An edit planned from the mesh reads `plan`, or else reads its plan on a chain of its own.
+// Submit and refresh derived geometry before subsequent operations.
+// Supply `plan` to avoid a separate planning chain.
 std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &, MeshPipelines &, mtl::ComputeChain &, const PositionOperationTarget &, PositionEditOp, float factor, uint32_t repeat = 1u, const PositionOperationOptions & = {}, const PositionPlan *plan = nullptr);
 struct FaceAttributeOperationChange {
     ClosureSeed Faces;
 };
-// Submitting the chain completes the canonical UV or color permutation and the UV tangent invalidation.
-// Returned face work belongs to the caller's chain and needs no canonical refresh.
+// Submission completes UV or color permutation and UV tangent invalidation.
+// Returned face work belongs to the caller's chain and requires no further refresh.
 std::optional<FaceAttributeOperationChange> EncodeFaceAttributeOperation(MeshStore &, MeshPipelines &, mtl::ComputeChain &, const PositionOperationTarget &, bool colors, uint32_t uv_set, uint32_t operation);

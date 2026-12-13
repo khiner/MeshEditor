@@ -3,9 +3,9 @@
 #include "project/store/Pages.h"
 namespace state {
 struct Allocation {
-    // The generation of each document slot and the free document slots, which history versions.
+    // History tracks document slot generations and the free list.
     store::VersionedVector<uint32_t> Generations, Free;
-    // One byte for each Derived slot, its generation with the alive bit, and the free runs of Derived slots, which history does not version.
+    // Derived generations, alive bits and free ranges stay outside history.
     std::vector<uint8_t> DerivedGenerations;
     RangeAllocator DerivedFree;
 };

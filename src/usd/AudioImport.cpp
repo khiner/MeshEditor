@@ -13,7 +13,7 @@
 
 namespace usd {
 void ImportAudio(state::Registry &r, const Scene &scene, std::span<const state::Entity> objects, graph::MaterialImport &context) {
-    // A package member's bytes store as a document asset, and a file is an asset reference.
+    // Store package members by value and external files by reference.
     std::map<std::string, std::filesystem::path, std::less<>> references;
     const auto reference_of = [&](const std::string &file) -> std::filesystem::path {
         if (const auto found = references.find(file); found != references.end()) return found->second;

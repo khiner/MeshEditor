@@ -29,7 +29,6 @@ enum class Encoding : uint8_t {
     Serialized,
 };
 
-// An entity identity and its value's encoding.
 using WorkspaceRecord = std::pair<state::Entity, std::vector<std::byte>>;
 
 struct SnapshotEntry {
@@ -46,9 +45,8 @@ struct SnapshotEntry {
     const void *(*PageValue)(const store::Blob &, uint32_t slot){};
     void (*MovePageValue)(state::Registry &, state::Entity, store::Blob &, uint32_t slot){};
     bool (*Equal)(const void *, const void *){};
-    // Persistent only.
-    // Whether the values are equal with each entity reference of the first replaced by the reference at its place in the second, or else by the first reference of the second that `match` accepts it with, and `match` accepting each pair.
-    // Floats equal within a relative 1e-5, and quaternions within it up to sign.
+    // Compare Persistent values by matching references positionally, then using the first acceptable match in the second value.
+    // Require match for each pair and allow relative error 1e-5 with either quaternion sign.
     bool (*EqualThrough)(const void *, const void *, const std::function<bool(state::Entity, state::Entity)> &match){};
     // Workspace pages include retained values and full owner identities.
     store::Blob (*CopyWorkspacePage)(const state::Registry &, uint32_t){};
@@ -56,15 +54,13 @@ struct SnapshotEntry {
     void (*ReadWorkspacePage)(const state::Registry &, uint32_t, std::vector<std::byte> &){};
     void (*ApplyWorkspacePage)(state::Registry &, uint32_t, store::Blob &){};
     bool (*DecodesWorkspacePage)(std::span<const std::byte>){};
-    // Workspace only.
     void (*ClearRetained)(state::Registry &){};
     void (*Connect)(state::Registry &){}; // Retains each dying value under its identity.
-    void (*Return)(state::Registry &, state::Entity, bool emplace){}; // Takes the identity's retained value, emplacing or replacing it when asked.
-    void (*AppendRecords)(const state::Registry &, std::vector<WorkspaceRecord> &){}; // Appends live values in index order, then retained values in identity order.
-    void (*Place)(state::Registry &, state::Entity, std::span<const std::byte>){}; // Replaces the value its identity holds, or retains it for an identity without one.
+    void (*Return)(state::Registry &, state::Entity, bool emplace){}; // Recover the retained value for this identity and optionally install it.
+    void (*AppendRecords)(const state::Registry &, std::vector<WorkspaceRecord> &){}; // Live values by index, then retained values by identity
+    void (*Place)(state::Registry &, state::Entity, std::span<const std::byte>){}; // Replace live values and retain values for absent identities.
 };
 
-// Returns the serializer table for Persistent and Workspace components.
 using SnapshotEntries = std::array<SnapshotEntry, state::SchemaSize>;
 const SnapshotEntries &SnapshotTable();
 // Returns the role's types sorted by name.

@@ -1,7 +1,7 @@
 #include "ConnectivityRead.metal"
 #include "gpu/UnsubdivideJob.h"
 
-// A multiset hash with vertex `v` added, holding the count, the sum and the xor of the vertices' mixes.
+// Add vertex v to the multiset count, sum and XOR of vertex hashes.
 inline uint3 UnsubdivideHashed(uint3 hash, uint v) {
     const uint m = HashMix(v);
     return uint3(hash.x + 1u, hash.y + m, hash.z ^ m);
@@ -55,7 +55,7 @@ struct UnsubdivideContext {
         const uint2 key = Key(hash);
         Table().Claim(key, HashMix(key.x))[2] = id;
     }
-    // Whether an earlier claimant along the probe holds the same key and check word, once every claim has written them.
+    // Detect earlier matching key and check word pairs after all writes.
     bool Duplicated(uint3 hash, uint id) const {
         const uint2 key = Key(hash);
         return Table().Find(key, HashMix(key.x))[2] != id;
@@ -96,7 +96,7 @@ struct UnsubdivideContext {
     }
 };
 
-// A selected vertex is eligible with at most four edges, none a loop, every edge with one or two faces, and a fan of at most four corners.
+// Require at most four incident edges and four fan corners, no self-loops and one or two faces per edge on selected vertices.
 kernel void UnsubdivideEligible(JOB_TABLE_ARGS(UnsubdivideJob)) {
     JOB_THREAD(pc, i);
     if (i >= pc.SelectionCount) return;
@@ -135,7 +135,7 @@ kernel void UnsubdivideEligible(JOB_TABLE_ARGS(UnsubdivideJob)) {
     ctx.Runs.Run(pc.Eligible)[i] = 1u | (chain ? 2u : 0u);
 }
 
-// Each vertex of the removal wave plans the polygon its fan collapses to, chaining the far edges of its faces into a loop or a path closed across a boundary.
+// Chain opposite face edges into a replacement polygon and close open paths across boundaries.
 kernel void UnsubdividePolygon(JOB_TABLE_ARGS(UnsubdivideJob)) {
     JOB_THREAD(pc, i);
     if (i >= pc.SelectionCount) return;
@@ -273,7 +273,7 @@ kernel void UnsubdivideCount(JOB_TABLE_ARGS(UnsubdivideJob)) {
         if (item.y != InvalidOffset) atomic_fetch_or_explicit(AtomicWord(ctx.Runs.Run(pc.FaceWords) + item.y), 1u, memory_order_relaxed);
     }
 }
-// Each touched face sizes its record, which holds the face, its polygon count, then each polygon's corner count and corner and edge pairs.
+// Size each face record for the face, polygon count, corner counts and corner-edge pairs.
 kernel void UnsubdivideFaceWords(JOB_TABLE_ARGS(UnsubdivideJob)) {
     JOB_THREAD(pc, f);
     if (f >= pc.FaceBound) return;
@@ -304,8 +304,7 @@ kernel void UnsubdivideVerify(JOB_TABLE_ARGS(UnsubdivideJob)) {
     });
 }
 
-// The list holds the removed count and vertices, the touched face count and each face's record offset, then the records.
-// Parameter holds the touched face count.
+// Store removed count and vertices followed by touched face count, record offsets and records.
 kernel void UnsubdivideList(JOB_TABLE_ARGS(UnsubdivideJob)) {
     JOB_THREAD(pc, i);
     const UnsubdivideContext ctx{b, table, pc};

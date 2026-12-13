@@ -15,7 +15,7 @@ using namespace boost::ut;
 namespace {
 using ::test::Patchwork, ::test::PlanCase, ::test::Region, ::test::TopologyCase, ::test::TopologyCases;
 
-// Writes selections as mask blocks into an arena the test owns, one block run per domain with room for the blocks an edit inserts.
+// Reserve extra mask blocks per domain for elements inserted by the edit.
 struct MaskWriter {
     BufferArena<SelectionBlock> Blocks;
     explicit MaskWriter(mtl::BufferContext &buffers) : Blocks{buffers} {}
@@ -26,7 +26,7 @@ struct MaskWriter {
         for (const auto h : handles) blocks[h / MeshElementBlockSize][(h % MeshElementBlockSize) / 32u] |= 1u << (h % 32u);
         return {&Blocks, range.Offset};
     }
-    // Masks mirror arena blocks, so each handle of record `id` sets the bit at its arena address.
+    // Index selection bits by arena address.
     GeometryMasks Write(const MeshStore &meshes, uint32_t id, const GeometrySelection &selection) {
         const auto &a = meshes.Arenas();
         const auto addresses = [&](MeshStore::ElementDomain domain, std::span<const uint32_t> handles) {
@@ -39,9 +39,8 @@ struct MaskWriter {
     }
 };
 
-// An element's vertex handles with their positions, in edge halfedge or face cycle order.
+// Return vertex handles and positions in halfedge or face cycle order.
 using ElementCorners = std::vector<std::pair<uint32_t, std::array<float, 3>>>;
-// Each live element's corners by handle, for the vertex, edge and face domains.
 using ElementSnapshot = std::array<std::map<uint32_t, ElementCorners>, 3>;
 ElementSnapshot Snapshot(const Mesh &mesh) {
     const auto corner = [&mesh](Mesh::VH v) {
@@ -58,8 +57,7 @@ ElementSnapshot Snapshot(const Mesh &mesh) {
     return snapshot;
 }
 
-// Created holds the handles live after the edit and not before.
-// Retained holds the handles live before and after whose corners differ.
+// Created lists new handles and Retained lists surviving handles with changed corners.
 struct ElementDiff {
     GeometrySelection Created, Retained;
 };
@@ -82,7 +80,7 @@ std::pair<GeometryTopologyResult, ElementDiff> RunDiff(GeometryFixture &f, MeshT
     return {result, Diff(result.GeometryId == source ? before : ElementSnapshot{}, Snapshot(f.Get(result.GeometryId)))};
 }
 
-// Positions rounded so that results compare across meshes whose handles differ.
+// Round positions to compare meshes with different handles.
 using Point = std::array<int64_t, 3>;
 Point Key(vec3 p) { return {std::llround(p.x * 1e4f), std::llround(p.y * 1e4f), std::llround(p.z * 1e4f)}; }
 std::vector<Point> Points(const Mesh &mesh) {
@@ -105,15 +103,13 @@ std::vector<std::vector<Point>> Shapes(const Mesh &mesh, Element element, std::s
     std::ranges::sort(shapes);
     return shapes;
 }
-// A record's shape by handle: its vertices' positions and normals, its faces' triangles and normals, and the aggregates of its vertex and face blocks.
 struct ExactShape {
     std::vector<uint32_t> Vertices, Faces;
     std::vector<vec3> Positions, VertexNormals, FaceNormals;
     std::vector<uvec3> Triangles;
-    std::vector<vec4> Tangents; // Per corner in face order, and none without corner tangents
+    std::vector<vec4> Tangents; // In face order when corner tangents exist
     std::vector<SelectionAggregate> Aggregates;
 };
-// Whether two records hold the same vertices and faces at the same positions with the same triangles.
 bool SameMesh(const ExactShape &a, const ExactShape &b) { return a.Vertices == b.Vertices && a.Faces == b.Faces && a.Positions == b.Positions && a.Triangles == b.Triangles; }
 ExactShape ExactShapeOf(const MeshStore &meshes, uint32_t id) {
     const Mesh mesh{meshes, id};
@@ -138,7 +134,6 @@ ExactShape ExactShapeOf(const MeshStore &meshes, uint32_t id) {
     }
     return shape;
 }
-// The first index at which two runs differ in their bytes, or none.
 template<typename T> std::optional<size_t> FirstDifference(const std::vector<T> &a, const std::vector<T> &b) {
     for (size_t i = 0u; i < std::min(a.size(), b.size()); ++i)
         if (std::memcmp(&a[i], &b[i], sizeof(T)) != 0) return i;
@@ -146,7 +141,6 @@ template<typename T> std::optional<size_t> FirstDifference(const std::vector<T> 
     return std::nullopt;
 }
 
-// Whether every position of the mesh is finite.
 bool Finite(const Mesh &mesh) {
     for (const auto v : mesh.vertices()) {
         const auto p = test::Position(mesh, v);
@@ -155,17 +149,15 @@ bool Finite(const Mesh &mesh) {
     return true;
 }
 
-// A placing operator's task parameters and the scalar pairs a test places its vertices by.
 struct PlacingCase {
     std::string_view Name;
     MeshTopologyOp Op;
     uint32_t Flags{}, Steps{1u};
-    // A wireframe's offset is a fixed second parameter, and an inset's second parameter is its depth scalar.
+    // The second parameter is a fixed offset for Wireframe and a depth scalar for Inset.
     float Offset{};
     std::vector<std::array<float, 2>> Scalars;
 };
 bool IsInset(const PlacingCase &c) { return c.Op == MeshTopologyOp::InsetRegion || c.Op == MeshTopologyOp::InsetIndividual; }
-// The case's task on record `id` with the scalars, the second of which is an inset's depth.
 MeshTopologyTask TaskOf(const PlacingCase &c, uint32_t id, float first, float second, GeometrySelection selection) {
     return {.SourceId = id, .Op = c.Op, .Param0 = first, .Param1 = IsInset(c) ? second : c.Offset, .Flags = c.Flags, .Steps = c.Steps, .Selection = std::move(selection)};
 }
@@ -204,9 +196,8 @@ Outcome Describe(const MeshStore &meshes, uint32_t source, const std::pair<Geome
     return outcome;
 }
 
-// Named attributes of every type on every domain, each following a fixed identity channel.
-// Morph targets and skin hold vertex identity, UVs and the blue color channel hold corner identity, and primitives and sharpness hold face identity.
-// A sharp edge's identifier has 1000 added.
+// Track vertex identity through morphs and skin, corner identity through UVs and blue, and face identity through primitives and sharpness.
+// Add 1000 to sharp edge IDs.
 constexpr std::array AttributeDomains{AttributeDomain::Vertex, AttributeDomain::Edge, AttributeDomain::Face, AttributeDomain::Corner};
 constexpr std::array AttributeKinds{AttributeType::Float, AttributeType::Vec3, AttributeType::Int, AttributeType::Bool};
 constexpr std::array<std::array<std::string_view, 4>, 4> AttributeNames{{
@@ -234,7 +225,6 @@ template<AttributeScalar T> void Fill(MeshStore &meshes, uint32_t id, std::strin
     meshes.SetAttribute<T>(meshes.FindAttribute(id, name), 0u, std::span<const T>{values.get(), count});
 }
 
-// The shape with a morph target, skin, UVs, colors, a primitive per face and every third face and edge sharp, and the named attributes over them.
 std::pair<uint32_t, std::set<int32_t>> CreateAttributed(GeometryFixture &f, MeshData data) {
     const auto vertex_count = uint32_t(data.Positions.size()), face_count = data.FaceCount();
     MeshSource source{.Data = std::move(data)};
@@ -282,7 +272,7 @@ std::pair<uint32_t, std::set<int32_t>> CreateAttributed(GeometryFixture &f, Mesh
         for (uint32_t k = 0u; k < 4u; ++k) expect(fatal(meshes.AddAttribute(id, AttributeDomains[d], AttributeKinds[k], AttributeNames[d][k], defaults[d][k]).has_value()));
     const auto &a = meshes.Arenas();
     const auto &record = meshes.Get(id);
-    // A dense domain's addresses run from its range's offset while its handles run from zero.
+    // Dense handles start at zero and addresses at the domain offset.
     const auto vertices = a.Vertices.Dense(record.Vertices), edges = a.EdgeHalfedges.Dense(record.EdgeData), faces = a.FaceTriangles.Dense(record.FaceData), corners = a.FaceCorners.Dense(record.FaceCorners);
     Fill<float>(meshes, id, "vertex_float", vertices.Count, [&](uint32_t v) { return a.Morph.Get(record.Morph, v).NormalDelta.x; });
     Fill<vec3>(meshes, id, "vertex_vec3", vertices.Count, [&](uint32_t v) { return a.Morph.Get(record.Morph, v).PositionDelta; });
@@ -309,7 +299,7 @@ std::pair<uint32_t, std::set<int32_t>> CreateAttributed(GeometryFixture &f, Mesh
     return {id, std::move(edge_values)};
 }
 
-// A copied output renumbers its primitives, so its face integers only come from the source.
+// Check face integers against the source because copies renumber primitives.
 void CheckAttributed(const MeshStore &meshes, uint32_t id, const std::set<int32_t> &edge_values, uint32_t face_count, bool copied) {
     const auto &a = meshes.Arenas();
     const auto &record = meshes.Get(id);
@@ -442,7 +432,7 @@ void RegisterGeometryOperationsTests() {
                 CheckAttributed(f.Store(), result.GeometryId, edge_values, face_count, result.GeometryId != id);
             };
         };
-        // A convex hull's new faces take a source face's primitive while their named attributes take the defaults, so the hull does not follow the channels.
+        // New hull faces inherit a source primitive but use default attributes.
         for (const auto &c : TopologyCases)
             if (c.Task.Op != MeshTopologyOp::AddPrimitives) carry(c.Name, Patchwork(), [&](uint32_t id) { return PlanCase(c, f.Scene, f.Get(id)); });
         carry("Boolean", primitive::CreateMesh(primitive::Cube{}).Data, [&](uint32_t id) {
@@ -495,7 +485,7 @@ void RegisterGeometryOperationsTests() {
         GeometryFixture f;
         auto &meshes = f.Store();
         const auto &a = meshes.Arenas();
-        // Two morph targets and a skin whose values identify the shape, the target and the vertex.
+        // Encode shape, target and vertex identities in two morph targets and a skin.
         const auto deformed = [&](MeshData data, uint32_t shape) {
             const auto count = uint32_t(data.Positions.size());
             MeshSource source{.Data = std::move(data)};
@@ -515,7 +505,7 @@ void RegisterGeometryOperationsTests() {
             source.Morph = std::move(morph);
             return f.Create(std::move(source));
         };
-        // 762 vertices over three blocks, and 101 vertices whose third copy crosses a block boundary.
+        // Use 762 vertices across three blocks and 101 vertices whose third copy crosses a block boundary.
         const auto large = deformed(primitive::CreateMesh(primitive::UVSphere{.Slices = 40, .Stacks = 20}).Data, 1u);
         const auto small = deformed(primitive::CreateMesh(primitive::UVSphere{.Slices = 11, .Stacks = 10}).Data, 2u);
         // Power-of-two scales keep each placed position exact.
@@ -567,7 +557,7 @@ void RegisterGeometryOperationsTests() {
             {"ShrinkFatten", PositionEditOp::ShrinkFatten, .1f, {.Flags = PositionEditSelectedFaceNormals}},
             {"Warp", PositionEditOp::Warp, 1.f, {.Warp = PositionWarp{}}},
         }};
-        // Deleted vertices leave unused handles between the live ones of several blocks.
+        // Leave gaps in live handles across several blocks.
         const auto create = [&] {
             const auto id = f.Create(primitive::CreateMesh(primitive::UVSphere{.Slices = 40, .Stacks = 20}).Data);
             f.Run({.SourceId = id, .Op = MeshTopologyOp::DeleteVertices, .Selection = GeometrySelection{.Vertices = {5u, 6u, 300u, 301u, 302u, 700u}}});
@@ -598,7 +588,7 @@ void RegisterGeometryOperationsTests() {
     };
     "a placing operator's exported directions place its vertices exactly as the operator does"_test = [] {
         GeometryFixture f;
-        // A shape with tangents takes one at every corner, which both forms leave at zero on the faces at the vertices they move.
+        // Both forms clear corner tangents on faces incident to moved vertices.
         const auto with_tangents = [](MeshSource source) {
             source.Attrs.Tangents.emplace();
             for (uint32_t v = 0u; v < source.Data.Positions.size(); ++v) source.Attrs.Tangents->Values.push_back({float(v % 7u) - 3.f, float(v % 5u) - 2.f, 1.f, 1.f});
@@ -619,7 +609,6 @@ void RegisterGeometryOperationsTests() {
                         f.Run(task);
                         const auto a = ExactShapeOf(f.Store(), placed);
                         const auto exported = f.Create(source);
-                        // Scalars at zero place no vertex, and the emission of the others leaves the faces they move without tangents.
                         const bool moves = first != 0.f || (IsInset(c) && second != 0.f);
                         auto zero = TaskOf(c, exported, 0.f, 0.f, std::get<GeometrySelection>(task.Selection));
                         if (moves) zero.Flags |= TopologyFlagPlacedMove;
@@ -647,7 +636,7 @@ void RegisterGeometryOperationsTests() {
                         check("tangents", a.Tangents, b.Tangents);
                         check("tangents before the placement", a.Tangents, tangents_before_place);
                         if (a.Tangents.empty()) return;
-                        // Every face at a vertex the scalars moved carries zero tangents, and every other face keeps its own.
+                        // Only faces incident to moved vertices lose their tangents.
                         const Mesh mesh{f.Store(), placed};
                         bool placed_clear = true, others_kept = true;
                         size_t corner = 0u;
@@ -669,14 +658,14 @@ void RegisterGeometryOperationsTests() {
     };
     "a placing operator leaves every position finite on edges without length and faces without area"_test = [] {
         GeometryFixture f;
-        // A cube with the first `count` corners of its first face at one point, which leaves an edge without length and then a face without area.
+        // Coincident corners first create a zero-length edge and then a zero-area face.
         const auto collapsed = [](uint32_t count) {
             auto source = primitive::CreateMesh(primitive::Cube{});
             for (uint32_t k = 1u; k < count; ++k) source.Data.Positions[source.Data.FaceCorners[k]] = source.Data.Positions[source.Data.FaceCorners[0u]];
             return source;
         };
         const auto everything = [](const Mesh &mesh) { return test::SelectionWhere(mesh, [](he::VH) { return true; }); };
-        // A cube whose every face extruded in place holds each face's copy at its source and side faces without area.
+        // Extrusion in place creates zero-area side faces.
         const auto extruded = [&] {
             const auto id = f.Create(primitive::CreateMesh(primitive::Cube{}));
             f.Run({.SourceId = id, .Op = MeshTopologyOp::ExtrudeFacesIndividual, .Selection = everything(f.Get(id))});
@@ -712,7 +701,6 @@ void RegisterGeometryOperationsTests() {
             for (size_t k = 0u, count = 1u + below(4); valid && k < count; ++k) {
                 const auto &c = PlacingCases[below(PlacingCases.size())];
                 const float scalar = below(4) == 0u ? 0.f : .02f * float(1u + below(3));
-                // Every element, the elements at positive x, or the elements among two vertices in three.
                 const auto mode = below(3);
                 const auto mesh = f.Get(id);
                 const auto selection = test::SelectionWhere(mesh, [&](he::VH v) { return mode == 0u || (mode == 1u ? test::Position(mesh, v).x > 0.f : (*v % 3u) != 0u); });
@@ -742,7 +730,6 @@ void RegisterGeometryOperationsTests() {
         const std::array<std::pair<std::string_view, PrimitiveParameters>, 5> shapes{{{"Cube", primitive::Cube{}}, {"IcoSphere", primitive::IcoSphere{.Subdivisions = 1}}, {"UVSphere", primitive::UVSphere{.Slices = 12, .Stacks = 6}}, {"QuadSphere", primitive::QuadSphere{.Segments = 2}}, {"Torus", primitive::Torus{.MajorSegments = 12, .MinorSegments = 6}}}};
         for (const auto &[shape_name, shape] : shapes) {
             for (const uint32_t segments : {1u, 3u}) {
-                // The edges at positive x, the edges among two vertices in three, and each of the first edges alone.
                 for (uint32_t mode = 0u; mode < 10u; ++mode) {
                     boost::ut::test(std::format("{} {} segments selection {}", shape_name, segments, mode)) = [&] {
                         const auto id = f.Create(primitive::CreateMesh(shape));
@@ -774,7 +761,7 @@ void RegisterGeometryOperationsTests() {
             }
             return total;
         };
-        // A flat mesh keeps its outline, so the bevel of any of its edges covers the area it covered.
+        // A planar bevel preserves the outline and enclosed area.
         for (const auto &shape : {PrimitiveParameters{primitive::Plane{.Subdivisions = {2u, 2u}}}, PrimitiveParameters{primitive::Circle{.Segments = 8}}}) {
             for (const uint32_t segments : {1u, 3u}) {
                 for (const bool half : {false, true}) {
@@ -786,7 +773,7 @@ void RegisterGeometryOperationsTests() {
                 }
             }
         }
-        // Three quads around one edge, whose bevel changes nothing.
+        // Bevel must preserve the three quads sharing a nonmanifold edge.
         const auto book = f.Create(MeshData{{{0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {1.f, 0.f, 0.f}, {1.f, 1.f, 0.f}, {-1.f, 0.f, 1.f}, {-1.f, 1.f, 1.f}, {-1.f, 0.f, -1.f}, {-1.f, 1.f, -1.f}}, {{0u, 2u, 3u, 1u}, {0u, 1u, 5u, 4u}, {0u, 6u, 7u, 1u}}});
         const auto unbeveled = ExactShapeOf(f.Store(), book);
         const auto spine = test::SelectionWhere(f.Get(book), [](he::VH v) { return *v < 2u; });
@@ -796,7 +783,7 @@ void RegisterGeometryOperationsTests() {
     };
     "a bevel reads its own elements of a selection that holds other elements too"_test = [] {
         GeometryFixture f;
-        // A cube's element handles select other vertices, edges and faces of the cube subdivided twice.
+        // Reuse handles after two subdivisions to target different elements.
         const auto handles = [](uint32_t count) { return std::views::iota(0u, count) | std::ranges::to<std::vector>(); };
         const GeometrySelection every{.Vertices = handles(8u), .Edges = handles(12u), .Faces = handles(6u)};
         const auto beveled = [&](MeshTopologyOp op, const GeometrySelection &selection) {
@@ -811,7 +798,6 @@ void RegisterGeometryOperationsTests() {
     };
     "a face carries the tangents its texture coordinates give it after a topology operator, or none"_test = [] {
         GeometryFixture f;
-        // The patchwork flattened, with texture coordinates along x and y and a tangent along x at every corner.
         const auto flat = [] {
             MeshSource source{.Data = Patchwork()};
             source.Attrs.TexCoords0.emplace();
@@ -822,11 +808,9 @@ void RegisterGeometryOperationsTests() {
             source.Attrs.Tangents = SourceValues<vec4>{std::vector<vec4>(source.Data.Positions.size(), vec4{1.f, 0.f, 0.f, 1.f})};
             return source;
         };
-        // The operator table, then a Catmull-Clark level and a curved subdivision of every face.
         std::vector<TopologyCase> cases{TopologyCases.begin(), TopologyCases.end()};
         cases.push_back({"CatmullClark", {}, {.Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = TopologyFlagSelectAll | TopologyFlagFacePoints | uint32_t(FaceVaryingInterpolation::All) << TopologyFaceVaryingShift}});
         cases.push_back({"CurvedSubdivide", {}, {.Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = TopologyFlagSelectAll | TopologyFlagBezier}});
-        // Expects each tangent of the record to follow its face's texture direction.
         const auto expect_followed = [&](uint32_t result) {
             const auto &meshes = f.Store();
             const Mesh mesh{meshes, result};
@@ -838,8 +822,8 @@ void RegisterGeometryOperationsTests() {
             for (const auto face : mesh.faces()) {
                 const auto range = ranges[mesh.GetConnectivity().FaceAddress(*face).Value()];
                 const auto vertices = test::FaceVertices(mesh, face) | std::ranges::to<std::vector>();
-                // The direction texture coordinate u grows along the face, from the first corner triple that spans area in space and in texture coordinates.
-                // A face without area in space shows no tangent.
+                // Derive the U direction from the first corner triple with nonzero spatial and UV area.
+                // Expect no tangent on zero-area faces.
                 vec3 along{};
                 bool area = false;
                 for (uint32_t k = 1u; k + 1u < vertices.size() && Length(along) == 0.f; ++k) {
@@ -1010,7 +994,7 @@ void RegisterGeometryOperationsTests() {
         GeometryFixture f;
         MaskWriter masks{f.Buffers};
         auto &meshes = f.Store();
-        // The released sphere leaves free blocks below the second's, and the vertices a Poke inserts take them.
+        // Poke reuses blocks released below the second sphere's blocks.
         const auto released = f.Create(primitive::CreateMesh(primitive::UVSphere{.Slices = 64, .Stacks = 32}).Data);
         const auto id = f.Create(primitive::CreateMesh(primitive::UVSphere{.Slices = 40, .Stacks = 20}).Data);
         meshes.Release(released);

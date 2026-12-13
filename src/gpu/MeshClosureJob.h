@@ -3,7 +3,7 @@
 #include "gpu/ConnectivityRef.h"
 #include "gpu/ElementWork.h"
 
-// One mesh's job in a closure pass over its connectivity, reading finished input work by ordinal below InputBound.
+// Read completed input work by ordinal below InputBound.
 // Vertex input (domain 0) marks its fans, face input (domain 2) marks its loops, and edge input (domain 3) marks its endpoints.
 struct MeshClosureJob {
     ConnectivityRef Connectivity DEFAULT();
@@ -14,8 +14,8 @@ struct MeshClosureJob {
     SlotOffset Incidence DEFAULT(); // The word counting the input's fan corners, loop corners, or endpoint fan corners
 };
 
-// One mesh's job deriving the triangles of its finished faces, checked against the mesh's face and triangle ownership.
-// Its handles resolve through Tables, each below its domain's handle bound.
+// Check triangulation against face and triangle ownership.
+// Resolve handles below each domain bound through Tables.
 struct FaceTriangleJob {
     ElementWork Faces DEFAULT(), Triangles DEFAULT();
     SlotOffset Error DEFAULT(), Total DEFAULT();

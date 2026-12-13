@@ -1,4 +1,4 @@
-// Checks that the app loads each named shader's offline library and compiles none of them from source.
+// Require offline libraries for every named shader.
 #include "metal/MslSource.h"
 
 #include <print>

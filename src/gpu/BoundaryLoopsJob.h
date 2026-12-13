@@ -3,24 +3,25 @@
 #include "gpu/ConnectivityRef.h"
 #include "gpu/ElementWork.h"
 
-// A record's live halfedges, one thread per slot of its halfedge blocks, and the scratch runs that link its candidate boundary halfedges into loops.
-// A candidate has a face and no opposite, its edge is among the sorted Edges or any edge when EdgeCount is zero, and its face has a neighbor.
-// Each per-halfedge run holds one word per handle below HalfedgeBound, and a doubled run holds a round's input and output halves.
+// Link boundary halfedges with one thread per halfedge slot.
+// Candidates require a face with a neighbor, no opposite halfedge and membership in sorted Edges when EdgeCount is positive.
+// Allocate one word per handle below HalfedgeBound in per-halfedge arrays and double the length for separate input and output.
 struct BoundaryLoopsJob {
     ConnectivityRef Connectivity DEFAULT();
-    DomainBlocks Blocks DEFAULT(); // Halfedge blocks
+    DomainBlocks Blocks DEFAULT();
     uint32_t HalfedgeBound DEFAULT(), VertexBound DEFAULT();
-    // The runs below are word offsets in the scratch that holds the job.
+    // Use word offsets into job scratch storage.
     uint32_t Edges DEFAULT(), EdgeCount DEFAULT();
     uint32_t MaxSides DEFAULT(); // The longest loop kept, or zero for any length
-    // Per halfedge: whether it is a candidate, its successor in its sheet, and the candidate claiming it as that successor.
-    // Then per halfedge: the candidate winning it as a fallback and the candidate it links to.
+    // Record candidacy, the successor on the same sheet and the candidate that claims each halfedge as a successor.
+    // Record the fallback winner and final link per halfedge.
     uint32_t Candidate DEFAULT(), Natural DEFAULT(), Claim DEFAULT(), Fallback DEFAULT(), Next DEFAULT();
-    uint32_t Outgoing DEFAULT(); // Per vertex: its candidate starts, then per vertex the lowest of them
-    // Per halfedge, doubled: its loop label and jump, and its distance and successor along the loop, the latter two in the link runs once the labels have converged.
-    // The jump half the label rounds leave stale then holds whether each halfedge's links close into a loop.
+    uint32_t Outgoing DEFAULT(); // Candidate starts by vertex and the lowest start per vertex
+    // Double the loop labels and jumps, then reuse link storage for double-buffered distances and successors.
+    // Reuse the inactive jump buffer for loop closure flags.
     uint32_t Labels DEFAULT(), Jumps DEFAULT(), Distances DEFAULT(), Successors DEFAULT();
-    uint32_t Lengths DEFAULT(), Flags DEFAULT(); // Per halfedge then a terminator: its loop's length at its representative, and one at each representative, each scanned in place
-    uint32_t Parity DEFAULT(); // One word: the final round buffers' parity, which the count writes
-    uint32_t Records DEFAULT(), Output DEFAULT(); // Per loop: its first pair and its length, then per loop member its origin vertex and itself, in the link runs once the ranks have converged
+    uint32_t Lengths DEFAULT(), Flags DEFAULT(); // Scan lengths and counts at loop representatives in place with a trailing terminator.
+    uint32_t Parity DEFAULT(); // Final buffer parity from the count pass
+    // After ranking, reuse link storage for first pairs and lengths per loop and origins and halfedges per member.
+    uint32_t Records DEFAULT(), Output DEFAULT();
 };

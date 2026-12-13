@@ -1,4 +1,3 @@
-
 #include "PhysicsUi.h"
 #include "PhysicsSystem.h"
 #include "action/Nodes.h"
@@ -19,16 +18,14 @@
 using namespace ImGui;
 
 namespace {
-// Returns `name` if non-empty, else a bracketed fallback formatted from `fmt`/args (e.g., "<3>").
-// Brackets signal "no explicit name" and can't be confused with a user-typed value.
-// Uses vformat since consteval-checking of `fmt` is lost through the forwarded pack.
+// Brackets distinguish generated labels for unnamed entries.
+// Forwarded format arguments require runtime formatting.
 std::string DisplayName(std::string_view name, std::string_view fmt, auto &&...args) {
     if (!name.empty()) return std::string{name};
     return std::format("<{}>", std::vformat(fmt, std::make_format_args(args...)));
 }
 
-// Editable list of joint-def vec items, each a tree node with a delete button, plus an Add button.
-// `body(item, edit)` renders the fields, where edit(fn) copies the item, applies fn, and returns the Set action.
+// Pass edit(fn) to build a Set action from a modified copy of the item.
 template<typename T>
 void RenderJointVecList(state::Entity jd_entity, const std::vector<T> &items, const char *label, const char *add_label, auto &&body) {
     PushID(label);
@@ -48,7 +45,6 @@ void RenderJointVecList(state::Entity jd_entity, const std::vector<T> &items, co
     PopID();
 }
 
-// A row of radio buttons over every enumerator of E, true when one changes `value`.
 template<typename E> bool RadioRow(int &value) {
     bool changed = false;
     for (size_t i = 0; i < field::EnumCount<E>; ++i) {
@@ -128,21 +124,19 @@ void RenderCollisionFilterBody(state::Registry &r, state::Entity filter_e) {
     }
 }
 
-// Split each cell along the top-right to bottom-left diagonal.
-// The upper-left triangle shows row-to-column permission, and the lower-right shows column-to-row permission.
-// Green indicates mutual permission, red indicates a one-way permission, and an unpainted triangle indicates denial.
+// Upper-left indicates row-to-column permission and lower-right the reverse.
+// Green indicates mutual permission, red one-way and blank denial.
 void DrawMatrixCell(ImDrawList *dl, ImVec2 p_min, ImVec2 p_max, bool a_to_b, bool b_to_a) {
     const auto collide = IM_COL32(60, 200, 60, 220);
     const auto overridden = IM_COL32(200, 60, 60, 220);
     const auto fill = (a_to_b && b_to_a) ? collide : overridden;
     const auto TL = p_min, BR = p_max;
     const ImVec2 TR{p_max.x, p_min.y}, BL{p_min.x, p_max.y};
-    if (a_to_b) dl->AddTriangleFilled(TL, TR, BL, fill); // row→col
-    if (b_to_a) dl->AddTriangleFilled(TR, BR, BL, fill); // col→row
+    if (a_to_b) dl->AddTriangleFilled(TL, TR, BL, fill);
+    if (b_to_a) dl->AddTriangleFilled(TR, BR, BL, fill);
 }
 
-// Returns the edited shape iff the user changed something.
-// Auto-fit sets the box, sphere, capsule, and cylinder dimensions, and their fields are disabled while it is on.
+// Return changes only, disabling primitive dimensions during auto-fit.
 std::optional<PhysicsShape> RenderShapeEditor(const PhysicsShape &in, bool auto_fit) {
     static const char *const shape_names[]{"Box", "Sphere", "Capsule", "Cylinder", "Plane", "Convex Hull", "Triangle Mesh"};
     auto out = in;
@@ -296,8 +290,7 @@ void physics_ui::RenderEntityProperties(state::Registry &r, state::Entity entity
     const auto *motion = r.try_get<const PhysicsMotion>(entity);
     const auto *collider = r.try_get<const ColliderShape>(entity);
 
-    // No body, static collider, dynamic body, or kinematic body.
-    // Projects losslessly to/from {ColliderShape?, PhysicsMotion?, PhysicsMotion::IsKinematic}.
+    // Map body type to collider presence, motion presence and IsKinematic.
     using MType = action::physics::SetMotionType::Type;
     auto motion_type = int(MType::None);
     if (collider && !motion) motion_type = int(MType::Static);
@@ -309,7 +302,7 @@ void physics_ui::RenderEntityProperties(state::Registry &r, state::Entity entity
     SameLine();
     if (RadioRow<MType>(motion_type)) action::Emit(action::physics::SetMotionType{MType(motion_type), scope()});
 
-    if (collider) { // Collider shape editing
+    if (collider) {
         Spacing();
         SeparatorText("Collider");
 
@@ -338,7 +331,6 @@ void physics_ui::RenderEntityProperties(state::Registry &r, state::Entity entity
         if (r.try_get<const PhysicsVelocity>(entity)) ui::DrawFields<PhysicsVelocity>(fields);
         if (velocity_locked) EndDisabled();
 
-        // Kinematic bodies have no mass properties, gravity, or damping.
         if (!motion->IsKinematic) ui::DrawFields<PhysicsMotion, &PhysicsMotion::IsKinematic>(fields);
     }
 
@@ -381,9 +373,7 @@ void physics_ui::RenderEntityProperties(state::Registry &r, state::Entity entity
         fields.Draw<&PhysicsJoint::BreakForce>();
         fields.Draw<&PhysicsJoint::BreakTorque>();
 
-        // ConnectedNode picker.
-        // KHR joint.connectedNode is the second attachment frame.
-        // Mirrors Blender's rigid_body_constraint object1/object2 fields.
+        // KHR connectedNode specifies the second attachment frame as in Blender's paired constraint objects.
         const auto cn = joint->ConnectedNode;
         ui::ChoiceCombo(
             "Connected node", cn != state::Null && r.valid(cn) ? cn : state::Null,

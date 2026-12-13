@@ -19,7 +19,7 @@ struct ModalSolveJob {
 struct ModalSolveJobs {
     std::vector<std::shared_ptr<ModalSolveJob>> Jobs;
 };
-// Cancels every solve. Each result is discarded on arrival.
+// Cancel all solves and discard pending results.
 inline void Reset(ModalSolveJobs &jobs, state::Registry &) {
     for (const auto &job : jobs.Jobs) job->Work.RequestCancel();
 }
@@ -27,7 +27,7 @@ inline void Reset(ModalSolveJobs &jobs, state::Registry &) {
 struct SolveInputs {
     std::vector<vec3> Positions; // Mesh positions at the node's world scale (SI meters)
     std::vector<uint32_t> TriangleIndices;
-    std::vector<uint32_t> Vertices; // Excitation vertices
+    std::vector<uint32_t> Vertices;
     fastfem::SurfaceSolveConfig Config;
     fastfem::Discretization Discretization;
     vec3 NodeScale;

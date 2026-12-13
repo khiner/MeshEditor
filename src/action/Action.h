@@ -1,8 +1,7 @@
 #pragma once
 
-// The variant over every domain's actions.
-// A file that emits or posts actions includes the domain headers of those actions and action/Emit.h.
-// CMake defines MESHEDITOR_FULL_ACTION for project/ProjectActions.cpp, which receives, applies, records and encodes any action, for project/HistoryUi.cpp, which edits any recorded action, and for the tests.
+// Include action/Emit.h and the relevant domain headers to emit or post actions.
+// CMake enables MESHEDITOR_FULL_ACTION only for project/ProjectActions.cpp, project/HistoryUi.cpp and tests.
 #ifndef MESHEDITOR_FULL_ACTION
 #error "Include the action's domain header, not action/Action.h. See the comment above this check."
 #endif
@@ -49,7 +48,7 @@ template<> inline constexpr bool Recordable<io::SaveGltf> = false;
 template<> inline constexpr bool Recordable<io::SaveUsd> = false;
 template<> inline constexpr bool Recordable<io::SaveMaterialX> = false;
 template<> inline constexpr bool Recordable<view::LatchTransform> = false;
-// An action naming a viewport changes its view values, which belong to the workspace.
+// View values belong to the workspace.
 template<typename T>
     requires requires(const T &a) { a.Viewport; }
 inline constexpr bool Recordable<T> = false;
@@ -68,14 +67,13 @@ inline bool IsRecordable(const Action &a) {
     return VisitLeaf(a, []<typename L>(const L &) { return Recordable<L>; });
 }
 
-// Each later step of a preview's stage starts over from the stage base.
+// Restart each preview step at the stage base unless PatchesPreview permits reuse.
 inline bool IsPreview(const Action &a) {
     if (const auto *v = std::get_if<view::Action>(&a)) return std::holds_alternative<view::TransformElements>(*v);
     const auto *m = std::get_if<mesh::Action>(&a);
     return m && std::visit([](const auto &l) { return !mesh::Places(l); }, *m);
 }
-// Whether a later preview step of a stage edits the nodes the stage's first step appended instead of appending again from the stage base.
-// An identity transform appends nothing, so its step restores the stage base.
+// Reuse nodes appended by the first step except for identity transforms, which restore the stage base.
 inline bool PatchesPreview(const Action &a) {
     if (const auto *v = std::get_if<view::Action>(&a)) {
         const auto *transform = std::get_if<view::TransformElements>(v);

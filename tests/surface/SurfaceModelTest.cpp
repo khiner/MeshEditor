@@ -13,7 +13,7 @@ namespace {
 constexpr float MachinedCorrelation = 5e-5f, MachinedSlope = -2.4f, MachinedRoughness = 2e-6f;
 const double CeramicInvModulus = InvEffectiveModulus(materials::acoustic::Ceramic.Properties, materials::acoustic::Ceramic.Properties);
 
-// Two machined faces sharing `bound_area` under `load`, assembled exactly as ResolveContact assembles it.
+// Match ResolveContact for two machined faces sharing bound_area under load.
 struct BedCase {
     AsperityBed Bed;
     double GapRoughness{0}; // Both surfaces' heights in the one gap
@@ -28,7 +28,7 @@ BedCase MachinedBed(double load, double bound_area) {
     static const auto track = SynthesizeRoughness(MachinedCorrelation, MachinedSlope, float(cutoff), float(spacing), TrackSamples);
     const double gradient = Roughness * track.SlopeRms / spacing;
     const double curvature = Roughness * track.CurvatureRms / (spacing * spacing);
-    // Two identical surfaces, so every quantity of the gap is the single surface's times sqrt(2).
+    // Combine equal roughnesses in quadrature for a factor of sqrt(2).
     const double gap_gradient = std::numbers::sqrt2 * gradient;
     const double real_area = RealContactArea(load, bound_area, inv_modulus, gap_gradient);
     const double meso_gradient = std::numbers::sqrt2 * Waviness / WavinessLength;
@@ -36,7 +36,7 @@ BedCase MachinedBed(double load, double bound_area) {
     const double patch_width = 2 * std::sqrt(confined / std::numbers::pi);
     const double region_width = std::max(2 * std::sqrt(bound_area / std::numbers::pi), patch_width);
     const double peak_density = (curvature / gradient) / (2 * std::numbers::pi);
-    // The shipping cell window: the bearing share, floored at the half-variance width, capped at the cell's own population span.
+    // Bound the bearing window between the half-variance width and the cell's population span.
     const double cell_window = BedCellWindow(patch_width, region_width, peak_density, double(TrackHalfVarianceWidth(track)) * spacing);
     const auto bed = ResolveAsperityBed(
         load, patch_width, region_width, inv_modulus, peak_density, cell_window,
@@ -46,7 +46,7 @@ BedCase MachinedBed(double load, double bound_area) {
     return {bed, std::numbers::sqrt2 * Roughness, real_area};
 }
 
-// The separation Persson's law decays the conformal pressure over, which is the mean the bed must reproduce.
+// Match the mean pressure decay length in Persson's law.
 double MachinedConformalLength(double gap_roughness) {
     return gap_roughness / PerssonSeparationCoefficients(HurstExponent(MachinedSlope), RoughnessBandRatio).Alpha;
 }
@@ -73,7 +73,7 @@ std::vector<float> TransverseGap(uint32_t rows, double spacing, double curvature
     return gap;
 }
 
-// The field a contact bears on: the surface less the body's own gap.
+// Subtract the body gap from the surface profile.
 std::vector<float> FoldGap(const std::vector<float> &heights, uint32_t columns, uint32_t rows, const std::vector<float> &gap) {
     std::vector<float> folded(size_t(columns) * rows);
     for (uint32_t c = 0; c < columns; ++c) {
@@ -105,8 +105,7 @@ int main() {
         expect(Near(HurstExponent(-2.0), 0.5, 1e-12)); // cast
     };
 
-    // Persson 2007 Fig. 2 plots both against H for three band ratios.
-    // These are that figure at gamma = 1.
+    // Compare three band ratios across H at gamma = 1 as in Persson 2007 Fig. 2.
     "Persson's separation coefficients match the published figure"_test = [] {
         struct Row {
             double Hurst, BandRatio, Alpha, Beta;
@@ -117,14 +116,14 @@ int main() {
                  Row{0.8, 1e4, 0.940, 0.429},
                  Row{0.9, 1e3, 0.973, 0.396},
              }) {
-            const auto c = PerssonSeparationCoefficients(hurst, ratio, 1.0); // his figure is drawn at gamma = 1
+            const auto c = PerssonSeparationCoefficients(hurst, ratio, 1.0);
             expect(Near(c.Alpha, alpha, 1e-3));
             expect(Near(c.Beta, beta, 1e-3));
         }
     };
 
-    // Tiwari and Persson 2020 give the decay length as u0 = 0.4 * roughness, fitted against numerical solutions.
-    // Persson's own gamma = 1 puts it near the roughness itself, which is 2.5 times too soft.
+    // Tiwari and Persson (2020) fit u0 = 0.4 × roughness to numerical solutions.
+    // Using gamma = 1 gives u0 near the roughness and overestimates compliance by a factor of 2.5.
     "the default gamma reproduces the fitted decay length"_test = [] {
         const auto fitted = PerssonSeparationCoefficients(0.8, 1e4);
         expect(Near(1 / fitted.Alpha, 0.4, 0.05)); // u0 / roughness
@@ -132,7 +131,7 @@ int main() {
         expect(Near(fitted.Alpha / simplest.Alpha, 1 / SeparationGamma, 1e-9)); // Alpha scales as 1/gamma
     };
 
-    // The one expression has to reach both limits on its own, since nothing else selects between them.
+    // Check both limits of the same expression.
     "the real contact area is the load over the asperity pressure while it is small"_test = [] {
         constexpr double inv_modulus = 1 / 7.2e10, slope = 0.2;
         const double p = AsperityPressure(inv_modulus, slope);
@@ -260,7 +259,7 @@ int main() {
                 expect(track.SlopeWindowRms[i] < track.SlopeWindowRms[i - 1])
                     << "the gradient falls with width, at slope" << slope << "octave" << i;
             }
-            // Between the measured octaves the read interpolates, so a width of one octave up agrees.
+            // Check interpolation at a width between measured octaves.
             expect(Near(double(TrackSlopeAtWidth(track, 4.f)) / track.SlopeWindowRms[2], 1.0, 1e-5))
                 << "an exact power of two reads its own entry, at slope" << slope;
         }
@@ -284,11 +283,10 @@ int main() {
             const double statistical = CellForce(bed, engaged / bed.CellSpread, 0.0);
             const double hertz = bed.SpotWeight * bed.SpotStiffness * engaged * std::sqrt(engaged);
             expect(Near(statistical / hertz, 1.0, 1e-3)) << "at engagement" << engaged;
-            // The sub-population deviation falls as the spread over the engagement, so the draw goes silent as the spread vanishes.
+            // Fluctuations should vanish as the population spread approaches zero.
             const double deviation = CellForce(bed, engaged / bed.CellSpread, 1.0) - statistical;
             expect(deviation / hertz < 5.0 * bed.CellSpread / engaged) << "deviation share at engagement" << engaged;
         }
-        // Both branches produce zero force after separation.
         expect(CellForce(bed, -5e-7 / bed.CellSpread, 0.0) == 0.0);
     };
 
@@ -319,7 +317,7 @@ int main() {
                 const float f = BedLoadAt(e, spread);
                 expect(std::abs(du - f) <= 0.02f * f) << "dU vs load at lambda" << lambda << "spread" << spread << du << f;
             }
-            // Deep below the tail both the load and the potential's slope vanish together.
+            // Expect both load and potential slope to vanish far beyond contact.
             const float e = -12 * spread;
             const float h = spread / 128;
             const float du = (BedPotentialAt(e + h, spread) - BedPotentialAt(e - h, spread)) / (2 * h);
@@ -335,8 +333,7 @@ int main() {
     };
 
     "the bed's contact resonance is Persson's and does not depend on mass"_test = [] {
-        // ContactPitch asserts a resting body oscillates on its contact at sqrt(g/u0) whatever it weighs.
-        // That comes out of a stiffness linear in load, so the bed has to keep it.
+        // ContactPitch requires angular frequency sqrt(g/u0) independent of mass, which requires stiffness proportional to load.
         const auto machined = MachinedBed(4.905, 8.1e-3);
         const double u0 = MachinedConformalLength(machined.GapRoughness);
         std::array<double, 3> pitches{};
@@ -354,7 +351,7 @@ int main() {
     return RunSuites();
 }
 
-// Andersson and Kropp's element springs: each element's own bearing curve, counted from its own crest, with the potential the curve's exact integral.
+// Integrate each bearing curve from its own crest for the exact element potential in Andersson and Kropp's model.
 suite<"element springs"> _element_springs = [] {
     struct Field {
         std::vector<float> Heights;
@@ -365,7 +362,7 @@ suite<"element springs"> _element_springs = [] {
         Field f{.Heights = std::vector<float>(size_t(columns) * rows), .Gap = std::vector<float>(rows), .Columns = columns, .Rows = rows};
         std::mt19937 rng{12345};
         std::normal_distribution<float> draw{0.f, 1.f};
-        // A short two-axis moving average gives neighboring points correlated rather than independent populations.
+        // A short two-axis moving average correlates neighboring populations.
         std::vector<float> white(f.Heights.size());
         for (auto &v : white) v = draw(rng);
         for (uint32_t c = 0; c < columns; ++c) {
@@ -381,7 +378,6 @@ suite<"element springs"> _element_springs = [] {
                 f.Heights[size_t(c) * rows + r] = float(sigma) * sum / 5.f;
             }
         }
-        // The body's transverse gap, as a curved contact folds it in.
         f.Gap = TransverseGap(rows, 1e-5, curvature);
         return f;
     };
@@ -489,7 +485,7 @@ suite<"element springs"> _element_springs = [] {
                 softest = std::min(softest, force / ReadElementSpring(springs, e, z).Force);
             }
             expect(worst < 0.02) << "engagement fraction" << fraction << "worst relative error" << worst;
-            // A compliance in series can only soften the stack, never stiffen it.
+            // Adding compliance in series can only reduce stiffness.
             expect(softest < 0.98_d) << "engagement fraction" << fraction << "softest ratio to the bare stack" << softest;
         }
     };
@@ -538,7 +534,7 @@ suite<"roughness patch"> _roughness_patch = [] {
     };
 
     "a cut across the patch carries the same slope as a cut along it"_test = [&] {
-        // The spectrum is radial, so the surface has no preferred direction.
+        // The radial spectrum implies isotropy.
         const auto patch = SynthesizeRoughnessPatch(Correlation, Slope, Cutoff, Spacing, 512, 512, 0);
         const double along = PatchStepRms(patch, true), across = PatchStepRms(patch, false);
         expect(Near(across / along, 1.0, 0.05)) << "across over along" << across / along;
@@ -585,7 +581,6 @@ suite<"profile patch"> _profile_patch = [] {
         const double energy = std::accumulate(patch.Heights.begin(), patch.Heights.end(), 0.0, [](double a, float h) { return a + double(h) * double(h); });
         expect(Near(mean, 0.0, 1e-5)) << "mean" << mean;
         expect(Near(std::sqrt(energy / double(patch.Heights.size())), 1.0, 0.1)) << "root-mean-square";
-        // A cut in either direction is a trace of the same surface.
         const double along = PatchStepRms(patch, true), across = PatchStepRms(patch, false);
         expect(Near(across / along, 1.0, 0.05)) << "across over along" << across / along;
         expect(Near(along / double(trace.SlopeRms), 1.0, 0.05)) << "patch slope over trace slope" << along / double(trace.SlopeRms);
@@ -593,8 +588,8 @@ suite<"profile patch"> _profile_patch = [] {
 };
 
 suite<"crest envelope"> _crest_envelope = [] {
-    // The envelope is the highest crest a body's own gap lets it reach over its window, compared here against a direct walk of that window at every element.
-    // The gaps run from flat, where the envelope is a running maximum, to steep, where every element keeps its own crest.
+    // Compare the maximum crest after gap subtraction with a direct scan of every window.
+    // A flat gap gives a running maximum and a steep gap isolates each element's crest.
     std::mt19937 rng{20260814};
     std::normal_distribution<float> draw{0.f, 1e-4f};
     std::vector<float> crest(512);
@@ -625,9 +620,7 @@ suite<"crest envelope"> _crest_envelope = [] {
 };
 
 suite<"crest block skip"> _crest_block_skip = [] {
-    // The walks skip runs of elements whose tallest crest cannot reach the body.
-    // That is a way of reaching the same sums faster, never a different answer, so the datum it produces must equal the one a walk of every element produces.
-    // Emptying the block table forces that slow walk.
+    // Clear the block table to force a full scan and check that skipping unreachable crests preserves the exact result.
     constexpr float Correlation = 1e-3f, Slope = -3.f;
     constexpr float Cutoff = Correlation / PresetBandRatio, Spacing = Cutoff / SurfaceSamplesPerCutoff;
     constexpr uint32_t Columns = 4096, Rows = 64, ElementColumns = 16, Knots = 56;
@@ -685,11 +678,11 @@ suite<"crest block skip"> _crest_block_skip = [] {
 };
 
 suite<"sweep mode drives"> _sweep_mode_drives = [] {
-    // The sweep accumulation walks only the bearing forces, which must reach the same table as a walk of every window slot, term for term.
+    // Compare accumulated bearing forces term by term against a full window scan.
     constexpr uint32_t Count = 256, Modes = 3;
-    // Every seventeenth element bears, no element bears, and every element bears.
+    // Cover sparse contact at every seventeenth element, no contact and full contact.
     for (const uint32_t bearing_stride : {17u, 0u, 1u}) {
-        // A reach of half the count spans a window one slot longer than the array itself.
+        // Half the element count gives a window one slot longer than the array.
         for (const uint32_t reach : {0u, 5u, 100u, Count / 2}) {
             const uint32_t window = 2 * reach + 1;
             std::vector<float> field(Count, 0.f);
@@ -714,7 +707,7 @@ suite<"sweep mode drives"> _sweep_mode_drives = [] {
 suite<"element summit gather"> _element_summit_gather = [] {
     constexpr float Correlation = 1e-3f, Slope = -3.f;
     constexpr float Cutoff = Correlation / PresetBandRatio, Spacing = Cutoff / SurfaceSamplesPerCutoff;
-    // A column count that is not a multiple of the element width leaves trailing columns that neighbour the gathered ones without being gathered themselves.
+    // Include a partial final group to check neighboring columns outside the gathered range.
     constexpr uint32_t Columns = 1000, Rows = 48, ElementColumns = 16;
     const auto heights = RoughHeights(Correlation, Slope, Cutoff, Spacing, Columns, Rows, 11, 1e-4f);
     const auto gap = TransverseGap(Rows, Spacing, 400.0);
@@ -753,7 +746,7 @@ suite<"element summit gather"> _element_summit_gather = [] {
 };
 
 suite<"contact springs"> _contact_springs = [] {
-    // The cast finish of the corpus scenes, a half-kilogram sphere's curvature, and steel asperities.
+    // Combine the corpus cast finish, a half-kilogram sphere's curvature and steel asperities.
     constexpr float Correlation = 1e-3f, Slope = -3.f;
     constexpr float Cutoff = Correlation / PresetBandRatio, Spacing = Cutoff / SurfaceSamplesPerCutoff;
     constexpr float Roughness = 1e-4f;
@@ -787,7 +780,7 @@ suite<"contact springs"> _contact_springs = [] {
     };
 
     "the reach spans more than the engagement alone would suggest"_test = [&] {
-        // A crest is a maximum, so first touch is routinely many elements off the contact's centre.
+        // First contact can occur several elements from the center at the highest crest.
         expect(reach > 1_u) << "reach" << reach;
         expect(reach < springs.Count() / 2 + 1);
     };

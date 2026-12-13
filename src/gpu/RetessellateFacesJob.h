@@ -2,8 +2,8 @@
 #include "gpu/ElementTables.h"
 #include "gpu/ElementWork.h"
 
-// Sparse face handles and their offsets into reusable polygon scratch, with the record's tables resolving its handles.
-// A job without face handles covers every face of a dense record, writes its first-triangle table and the triangles of its faces of up to PolygonThreadCorners corners, and leaves larger polygons to a job with handles.
+// Sparse face handles index reusable polygon scratch offsets.
+// Dense jobs write the first-triangle table and triangulate faces up to PolygonThreadCorners, leaving larger faces for sparse jobs.
 // A job runs one thread per face.
 struct RetessellateFacesJob {
     ElementTables Tables DEFAULT();

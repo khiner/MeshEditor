@@ -29,7 +29,6 @@ struct VisibilityContext {
     }
 };
 
-// The source domain's visible selected elements hide, or its visible unselected ones.
 kernel void EditVisibilitySource(uint i [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant EditVisibilityPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
     const VisibilityContext ctx{b, pc};
     const uint handle = ctx.Handle(pc.Source, i);
@@ -42,7 +41,7 @@ kernel void EditVisibilityReveal(uint i [[thread_position_in_grid]], device cons
     if (handle == InvalidOffset || !ctx.Hidden(pc.Source, handle)) return;
     ctx.Mark(pc.Source, handle);
 }
-// Hiding faces hides each edge of a newly hidden face whose faces are all hidden.
+// Hide an incident edge only when every adjacent face is hidden.
 // Hiding the unselected faces of a mesh without faces hides its unselected edges.
 kernel void EditVisibilityEdges(uint i [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant EditVisibilityPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
     const VisibilityContext ctx{b, pc};
@@ -71,7 +70,7 @@ kernel void EditVisibilityFaces(uint i [[thread_position_in_grid]], device const
     for (uint h = range.x; h < range.y && !hide; ++h) hide = pc.Source == 0u ? ctx.Changed(0u, ctx.View.VertexOf(h)) : ctx.Changed(1u, ctx.View.Edge(h));
     if (hide) ctx.Hide(2u, f);
 }
-// A vertex of a newly hidden edge or face hides once every edge at it is hidden, as does an unselected vertex when hiding the unselected edges or faces.
+// Hide affected vertices once all incident edges are hidden, including unselected vertices when hiding unselected edges or faces.
 kernel void EditVisibilityVertices(uint i [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant EditVisibilityPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
     const VisibilityContext ctx{b, pc};
     const uint v = ctx.Handle(0u, i);

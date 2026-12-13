@@ -6,7 +6,7 @@
 
 double StrikerMass(const Striker &s) {
     const double r = s.TipRadius, l = s.Length;
-    return s.Material.Properties.Density * std::numbers::pi * (r * r * l + 4.0 / 3.0 * r * r * r); // cylinder + spherical caps
+    return s.Material.Properties.Density * std::numbers::pi * (r * r * l + 4.0 / 3.0 * r * r * r);
 }
 
 Impactor StrikerImpactor(const Striker &s) { return {.Material = s.Material.Properties, .Curvature = 1.0 / s.TipRadius, .InvMass = 1.0 / StrikerMass(s)}; }
@@ -22,8 +22,7 @@ mat3 InverseInertiaTensor(const MassProperties &mp) {
 double ReducedContactMass(const ContactDynamics &d, uint32_t i, vec3 impact_direction, const Impactor &impactor) {
     if (i >= d.ContactArm.size() || d.Mass <= 0) return 0;
 
-    // The object's translation and the rotational leverage of an off-center impulse, combined with the impactor.
-    // A light impactor dominates, so the reduced mass stays small even against a heavy object.
+    // Include translation and off-center rotation in the reduced mass, which approaches the impactor mass for heavy targets.
     const vec3 n = Normalize(impact_direction);
     const vec3 arm_cross_n = Cross(d.ContactArm[i], n);
     const double inv_effective_mass = 1.0 / d.Mass + Dot(arm_cross_n, d.InverseInertia * arm_cross_n) + impactor.InvMass;
@@ -82,8 +81,7 @@ double EstimateContactTime(const ContactDynamics &d, uint32_t i, vec3 impact_dir
     const double punch_stiffness = PunchStiffness(inv_effective_modulus, nominal_area);
     const double energy = 0.5 * effective_mass * speed * speed;
 
-    // How deep the contact presses, where the approach energy has all gone into it.
-    // A contact that fills its patch before then spends the rest of that energy against the constant stiffness, which solves a quadratic.
+    // After the patch fills, solve a quadratic for the extra compression that absorbs the remaining approach energy.
     const double sat_work = std::isfinite(sat_penetration) ? ContactWork(sat_penetration, hertz_stiffness, sat_penetration, punch_stiffness) : std::numeric_limits<double>::infinity();
     const double max_penetration = [&] {
         if (energy <= sat_work) return std::pow(energy / (0.4 * hertz_stiffness), 0.4);

@@ -3,14 +3,13 @@
 #include "CameraTypes.h"
 #include "state/Registry.h"
 
-// A camera object's lens component, Perspective or Orthographic.
 inline bool HasLens(const state::Registry &r, state::Entity e) { return r.any_of<Perspective, Orthographic>(e); }
 inline std::optional<CameraLens> LensOf(const state::Registry &r, state::Entity e) {
     if (const auto *perspective = r.try_get<const Perspective>(e)) return *perspective;
     if (const auto *orthographic = r.try_get<const Orthographic>(e)) return *orthographic;
     return {};
 }
-// Installs `lens` as the entity's one lens component.
+// Replace the existing lens to maintain one lens per camera.
 inline void SetLens(state::Registry &r, state::Entity e, const CameraLens &lens) {
     if (const auto *perspective = std::get_if<Perspective>(&lens)) {
         r.remove<Orthographic>(e);

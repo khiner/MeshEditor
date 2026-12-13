@@ -24,7 +24,7 @@ void ApplyVisibility(state::Registry &r, state::Entity e) {
     };
     const auto parent = ParentOrNull(r, e);
     const bool hidden = hidden_under(e, parent != state::Null && r.all_of<Hidden>(parent));
-    // A node keeping its effective visibility keeps its subtree's.
+    // Skip subtrees with unchanged effective visibility.
     if (hidden == r.all_of<Hidden>(e)) return;
     const auto apply = [&](this const auto &self, state::Entity node, bool node_hidden) -> void {
         if (node_hidden) Hide(r, node);
@@ -65,7 +65,6 @@ void SelectLoadedObjects(state::Registry &r, std::span<const state::Entity> obje
     for (const auto e : objects) r.emplace<Selected>(e);
 }
 
-// Creates an object of the type instancing `instanced`, placed by the mesh or object creation `info` in its scene and graph.
 state::Entity PlaceObject(state::Registry &r, ObjectType type, state::Entity instanced, const auto &info, std::string_view name) {
     const auto e = r.create();
     r.emplace<ObjectGeometry>(e, instanced);
@@ -115,7 +114,7 @@ std::pair<state::Entity, state::Entity> AddMeshPrimitive(state::Registry &r, con
 }
 
 state::Entity CreateExtrasObject(state::Registry &r, ObjectType type, const ObjectCreateInfo &info, std::string_view default_name) {
-    // The buffer starts empty and its wireframe is built later from the object's params.
+    // Defer wireframe construction until object parameters are available.
     const auto buffer_entity = r.create();
     r.emplace<ObjectExtrasTag>(buffer_entity);
     return PlaceObject(r, type, buffer_entity, info, info.Name.empty() ? default_name : info.Name);
@@ -201,7 +200,7 @@ state::Entity AddArmature(state::Registry &r, state::Entity data_entity, const O
 
 state::Entity AddLight(state::Registry &r, const ObjectCreateInfo &info, std::optional<SceneLight> props) {
     const auto entity = CreateExtrasObject(r, ObjectType::Light, info, "Light");
-    // SceneLight is the canonical per-light data, the GPU Lights buffer is registered from it later.
+    // Populate GPU Lights from canonical SceneLight components.
     r.emplace<SceneLight>(entity, props.value_or(Defaults::MakeLight(LightType::Point)));
     return entity;
 }

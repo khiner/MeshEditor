@@ -2,8 +2,8 @@
 #include "gpu/NamedAttributeRef.h"
 #include "gpu/SlotOffset.h"
 
-// Writes each live point of one points record's transform, at its rank among the points, from its position, rotation and scale, one tile per block.
-// Blocks holds the points' blocks in local order followed by their inclusive live prefixes.
+// Write point transforms by live rank with one tile per block.
+// Store blocks in local order followed by inclusive live prefixes.
 struct InstanceTransformsJob {
     SlotOffset Blocks DEFAULT(), Transforms DEFAULT();
     uint32_t BlockCount DEFAULT();
@@ -11,7 +11,7 @@ struct InstanceTransformsJob {
     NamedAttributeRef Rotations DEFAULT(), Scales DEFAULT();
 };
 
-// Moves the live vertices of Count consecutive arena addresses from First, where address First + i belongs to copy i / Bound, by that copy's transform, one thread per address.
+// Transform live vertices with one thread per address in [First, First + Count) using copy i / Bound for address First + i.
 struct PlaceCopiesJob {
     SlotOffset Transforms DEFAULT();
     uint32_t First DEFAULT(), Bound DEFAULT(), Count DEFAULT();

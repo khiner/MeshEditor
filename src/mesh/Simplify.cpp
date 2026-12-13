@@ -13,11 +13,9 @@
 #include <cstddef>
 
 namespace {
-// The Block and Elect pass pairs an election records before the host reads whether it converged.
-// The pairs after an Elect pass that elected nothing exit at once.
+// Exit remaining pass pairs immediately after an empty election.
 constexpr uint32_t ElectionPairs{16u};
 
-// One record's simplify: its job in the chain's scratch with the job's host fields, and the state of its rounds.
 struct Simplification {
     state::Registry &R;
     mtl::ComputeChain &Chain;
@@ -25,26 +23,21 @@ struct Simplification {
     float Tolerance, Ratio;
     std::function<void(const MeshTopologyTask &, std::function<void()>)> Decimate;
     std::function<void(bool)> Done;
-    // The selected vertices that survive the rounds.
     GeometrySelection Live;
     SlotOffset At{};
     SimplifyJob Job{};
     uint32_t EdgeCapacity{};
-    // The rounds raise the cost toward the target, after the tolerance's rounds.
     bool Reducing{};
     bool Changed{};
-    // The selection's triangles the rounds leave, and the count the ratio targets.
     uint32_t Triangles{}, Target{};
-    // The number of the election's last recorded pass.
     uint32_t Pass{};
 };
 using Run = std::shared_ptr<Simplification>;
 
 void Upload(Simplification &s) { s.Chain.Scratch.Buffer.Update(std::as_bytes(std::span{&s.Job, 1u}).first(offsetof(SimplifyJob, Threshold)), uint64_t(s.At.Offset) * sizeof(uint32_t)); }
-// The job word the passes wrote at `offset` bytes.
 uint32_t Written(const Simplification &s, size_t offset) { return s.Chain.Scratch.Get({s.At.Offset + uint32_t(offset / sizeof(uint32_t)), 1u})[0]; }
 
-// The record's blocks, references and edge runs, which each edit may move or grow.
+// Refresh block, reference and edge ranges after edits that can relocate them.
 void Renew(Simplification &s) {
     using Domain = MeshStore::ElementDomain;
     const auto &meshes = s.R.Resources.get<const MeshStore>();
@@ -63,7 +56,6 @@ void Renew(Simplification &s) {
     s.Job.Winners = scratch.Allocate(edges).Offset;
 }
 
-// Records the pass over `tiles` threadgroups of the job with `parameter`, with the jobs the other pending lanes gather for it at the same step.
 void Record(Simplification &s, MeshPass pass, uint32_t tiles, uint32_t parameter) {
     const SimplifyPass job{s.At, parameter};
     mtl::GatherPass(s.Chain, GetMeshPipelines(s.R)[pass], std::span{&job, 1u}, std::array{tiles}, JobTileThreads);
@@ -71,7 +63,6 @@ void Record(Simplification &s, MeshPass pass, uint32_t tiles, uint32_t parameter
 
 void Read(const Run &);
 
-// Records the election's next pass pairs, then the trim of its winners to the budget once it converged, and reads it after the chain completes them.
 void Elect(const Run &s) {
     s->Chain.Lane(s->Id, [&] {
         const auto edges = s->Job.Edges.Count;
@@ -90,8 +81,6 @@ void Elect(const Run &s) {
     s->Chain.AfterSubmit([s] { Read(s); });
 }
 
-// Records a round over the proposals costing below `max_cost`, electing them at up to 1.5 times the crossing, the least floored cost at which their reductions reach the budget.
-// The 1.5 factor bounds a pass as meshoptimizer does, since each winner blocks the proposals near it.
 void Round(const Run &s, float max_cost, float floor, uint32_t budget) {
     Renew(*s);
     s->Job.MaxCost = max_cost;
@@ -101,7 +90,9 @@ void Round(const Run &s, float max_cost, float floor, uint32_t budget) {
     s->Pass = 0u;
     s->Chain.Lane(s->Id, [&] {
         const auto edges = s->Job.Edges.Count;
+        // Prefer the endpoint with lower quadric error and exclude other collapses touching the same faces.
         Record(*s, MeshPass::SimplifyCandidates, edges, 0u);
+        // The crossing is the lowest floored cost whose cumulative reduction reaches the budget.
         for (uint32_t level = 0u; level < 3u; ++level) {
             Record(*s, MeshPass::SimplifyHistogram, edges, level);
             Record(*s, MeshPass::SimplifySelect, 1u, level);
@@ -111,14 +102,13 @@ void Round(const Run &s, float max_cost, float floor, uint32_t budget) {
     Elect(s);
 }
 
-// Starts the rounds that raise the cost from `floor` until the selection's triangles fall to the target, or ends the simplify.
+// Raise costs from `floor` until reaching the triangle target.
 void Reduce(const Run &s, float floor) {
     s->Reducing = true;
     if (s->Ratio < 1.f && s->Triangles > s->Target) Round(s, std::numeric_limits<float>::infinity(), floor, s->Triangles - s->Target);
     else s->Done(s->Changed);
 }
 
-// Continues after a round's Decimate removed `reduced` triangles.
 void Decimated(const Run &s, uint32_t reduced, float crossing) {
     const auto &meshes = s->R.Resources.get<const MeshStore>();
     const auto &vertices = meshes.Arenas().Vertices;
@@ -135,7 +125,7 @@ void Decimated(const Run &s, uint32_t reduced, float crossing) {
     else Round(s, s->Tolerance * s->Tolerance, 0.f, UINT32_MAX);
 }
 
-// Continues the election when it has not converged, and otherwise decimates the round's winners, or ends the round's phase when there are none.
+// Apply Decimate after convergence or end the phase if no candidates remain.
 void Read(const Run &s) {
     const auto counts = s->Chain.Scratch.Get({s->Job.Counts, SimplifyCountWords});
     if (counts[SimplifyElected + (s->Pass & 1u)]) return Elect(s);

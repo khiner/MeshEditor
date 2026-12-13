@@ -7,7 +7,7 @@
 constexpr auto serialize(auto &archive, const ViewCamera &v) { return archive(v.Data, v.Target, v.Distance, v.Orientation); }
 constexpr auto serialize(auto &archive, ViewCamera &v) { return archive(v.Data, v.Target, v.Distance, v.Orientation); }
 
-// The look-through camera encodes beside the active view, and a saved view as a presence flag and its camera, read into a copy of the active view.
+// Encode the look-through camera beside the active view and restore an optional saved camera into a copy of that view.
 template<typename S>
     requires std::same_as<std::remove_const_t<S>, ViewCameraState>
 constexpr zpp::bits::errc serialize(auto &archive, S &state) {

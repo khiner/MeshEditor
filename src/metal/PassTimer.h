@@ -7,7 +7,6 @@
 #include <string_view>
 
 namespace mtl {
-// Per-command GPU timing from timestamps written at each pass's start and end.
 struct PassTimer {
     struct Pass {
         std::string_view Name;
@@ -36,7 +35,7 @@ private:
     uint64_t TicksPerSecond;
     uint32_t MaxPasses;
     std::vector<std::string_view> Names;
-    // Reset only clears labels: unused entries can retain the preceding command's timestamps.
+    // Reset clears labels only and may retain old timestamps in unused entries.
     std::vector<uint64_t> LastTimestamps;
 };
 } // namespace mtl

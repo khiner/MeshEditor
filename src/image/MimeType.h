@@ -18,7 +18,6 @@ enum class MimeType : uint8_t {
     HDR,
 };
 
-// The media type string, empty for None.
 constexpr std::string_view MimeTypeString(MimeType m) {
     switch (m) {
         case MimeType::None: return "";
@@ -34,7 +33,6 @@ constexpr std::string_view MimeTypeString(MimeType m) {
     return "";
 }
 
-// Identifies an encoded image from its magic bytes.
 inline MimeType SniffMimeType(std::span<const std::byte> bytes) {
     const auto *u8 = reinterpret_cast<const uint8_t *>(bytes.data());
     const auto at = [&](size_t offset, std::string_view magic) { return bytes.size() >= offset + magic.size() && std::memcmp(bytes.data() + offset, magic.data(), magic.size()) == 0; };
@@ -45,7 +43,7 @@ inline MimeType SniffMimeType(std::span<const std::byte> bytes) {
     if (at(0, "DDS ")) return MimeType::DDS;
     if (at(0, "v/1\x01")) return MimeType::EXR;
     if (at(0, "#?RADIANCE") || at(0, "#?RGBE")) return MimeType::HDR;
-    // An ISO base media file whose major or compatible brands hold an AVIF image or image sequence.
+    // Check both major and compatible brands for AVIF images and sequences.
     if (at(4, "ftyp")) {
         const size_t box_end = std::min(bytes.size(), size_t(u8[0]) << 24 | size_t(u8[1]) << 16 | size_t(u8[2]) << 8 | size_t(u8[3]));
         for (size_t brand = 8; brand + 4 <= box_end; brand += brand == 8 ? 8 : 4) {

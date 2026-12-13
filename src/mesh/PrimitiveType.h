@@ -49,7 +49,7 @@ struct Torus {
     float MajorRadius{1}, MinorRadius{0.5};
     uint32_t MajorSegments{32}, MinorSegments{16};
 };
-// A top radius of its own makes a frustum, and zero a cone.
+// A zero top radius produces a cone.
 struct Cylinder {
     float Radius{1}, Height{2};
     std::optional<float> TopRadius{};

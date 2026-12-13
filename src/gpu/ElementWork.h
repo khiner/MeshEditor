@@ -16,8 +16,8 @@ struct ElementWork {
     uint32_t Capacity DEFAULT(); // Power-of-two hash slots, sized by affected blocks
 };
 
-// A record's ascending blocks in one element domain, followed by their inclusive live prefix, and the domain's block membership.
-// A dispatch over them runs one thread per slot of the Count blocks.
+// Store blocks in ascending order followed by inclusive live prefixes and block membership.
+// Dispatch one thread per slot in the Count blocks.
 struct DomainBlocks {
     SlotOffset Blocks DEFAULT();
     uint32_t Count DEFAULT(), MembershipSlot DEFAULT(InvalidSlot);

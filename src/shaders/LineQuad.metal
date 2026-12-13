@@ -19,7 +19,6 @@ inline bool ClipLineNear(thread float4 &a, thread float4 &b) {
     return a.w > 0.0f && b.w > 0.0f;
 }
 
-// Returns a quad corner offset `half_width` pixels from the center line.
 // Clips segments against the near plane and returns NaN for fully clipped segments.
 template<typename SetT>
 inline float4 line_quad_position(const thread SceneT<SetT> &scene, float4 clip0, float4 clip1, uint corner, float half_width) {
@@ -54,7 +53,7 @@ inline EdgeQuadVaryings StrokeQuadCorner(
     const float across = line_quad_side(corner) * half_width;
     float4 position = end ? b : a;
     position.xy += (tangent * along + normal * across) * 2.0f / extent * position.w;
-    // The caps continue the segment's depth, so depth along the center line stays that of the segment.
+    // Extend segment depth across caps to preserve centerline depth.
     const float depth_a = a.z / a.w, depth_b = b.z / b.w;
     if (len > 1e-6f) position.z = ((end ? depth_b : depth_a) + (depth_b - depth_a) / len * along) * position.w;
     return {.Position = position, .EdgeCoord = float2((end ? len : 0.0f) + along, across), .EdgeLength = len, .Color = color, .OuterColor = outer};

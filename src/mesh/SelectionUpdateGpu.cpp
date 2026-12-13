@@ -40,7 +40,6 @@ std::array<std::span<const SelectionAggregate>, 3> SelectionLeaves(const MeshAre
 
 void MeshStore::UpdateSelection(state::Registry &r, mtl::ComputeChain &chain, std::span<const SelectionUpdate> updates) {
     if (updates.empty()) return;
-    // The updates of the pending lanes record together.
     static constexpr char Updates{};
     chain.Gather(&Updates, std::vector(updates.begin(), updates.end()), 0u, [this, &r, &chain](std::vector<SelectionUpdate> gathered) { RecordSelectionUpdate(r, chain, gathered); });
 }
@@ -67,7 +66,7 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
         const uint64_t owned = (record.Vertices ? Buffers.Vertices.Set(record.Vertices).BlockCount : 0u) +
             uint64_t(record.EdgeData ? Buffers.EdgeHalfedges.Set(record.EdgeData).BlockCount : 0u) +
             (record.FaceData ? Buffers.FaceTriangles.Set(record.FaceData).BlockCount : 0u);
-        // A seed's own block may already have left the mesh.
+        // A seed block may already be outside the mesh.
         entry_bound += std::min(owned + update.Seeds.size(), MarkBound(*this, update)) + update.Blocks[0].size() + update.Blocks[1].size() + update.Blocks[2].size();
     }
     const auto dirty_words = std::bit_ceil(std::max(2ull, 2ull * entry_bound));
@@ -79,7 +78,7 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
     const Range seed_range{mesh_range.Offset + mesh_range.Count, uint32_t(seed_count * 3u)};
     const Range seed_updates{seed_range.Offset + seed_range.Count, uint32_t(seed_count)};
     const Range list_range{seed_updates.Offset + seed_updates.Count, uint32_t(3u + 2u * entry_bound)};
-    // Derived mask words are Persistent, so the GPU stages them and the host copies them into the masks, capturing their pages.
+    // Copy staged GPU masks on the host to capture Persistent pages.
     const bool derives = std::ranges::any_of(meshes, [](const SelectionMeshUpdate &mesh) { return mesh.Source != InvalidOffset; });
     const Range staged_range{list_range.Offset + list_range.Count, derives ? uint32_t(MeshElementBlockWords * entry_bound) : 0u};
     const auto work_words = uint64_t(staged_range.Offset + staged_range.Count);
@@ -97,7 +96,7 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
             seeds = std::ranges::copy(std::as_bytes(std::span{updates[u].Seeds}), seeds).out;
             owners = std::fill_n(owners, updates[u].Seeds.size(), u);
         }
-        // A block that several updates list takes the entry of the update whose mesh owns it, since the update kernels compute owned blocks only.
+        // Prefer the owning mesh's entry because kernels update only owned blocks.
         const auto members = SelectionMembers(Buffers);
         for (const bool owned : {true, false}) {
             for (uint32_t u = 0u; u < updates.size(); ++u) {
@@ -139,7 +138,7 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
     }
     const profile::CpuScope update_scope{"SelectionUpdateBlocks"};
     chain.Indirect(pipelines[MeshPass::UpdateSelectionBlocks], pc, *work, uint64_t(list_range.Offset) * sizeof(uint32_t));
-    // Each update's tree takes every block it lists, so a block that left a mesh leaves its tree.
+    // Include removed blocks to update their former trees.
     auto listed = updates | std::views::transform(&SelectionUpdate::Blocks) | std::ranges::to<std::vector>();
     chain.AfterSubmit([this, work, list_range, staged_range, meshes = std::move(meshes), ids = std::move(ids), listed = std::move(listed)] {
         const profile::CpuScope scope{"SelectionIndexUpdate"};
@@ -179,7 +178,7 @@ void MeshStore::RecordSelectionUpdate(state::Registry &r, mtl::ComputeChain &cha
 void MeshStore::DeriveSelectionMasks(state::Registry &r, mtl::ComputeChain &chain, uint32_t id, const GeometryMasks &masks, Element source) const {
     const auto &record = Records.at(id);
     const auto source_index = SelectionIndexOf(source);
-    // The update and its entries, each a domain in the top two bits and a block.
+    // Pack the domain in the upper two bits of each block entry.
     struct MeshEntries {
         SelectionMeshUpdate Mesh;
         std::vector<uint32_t> Entries;
@@ -197,9 +196,9 @@ void MeshStore::DeriveSelectionMasks(state::Registry &r, mtl::ComputeChain &chai
         }
     }
     if (derived.Entries.empty()) return;
-    // The meshes every lane derives at this step update together, one threadgroup per entry.
+    // Dispatch one threadgroup per entry across lanes.
     const auto &pipeline = GetMeshPipelines(r)[MeshPass::UpdateSelectionBlocks];
-    // The update takes its record and two words per entry, and the list its three leading words.
+    // Reserve three list header words plus a record and two words per entry for each update.
     const auto words = sizeof(SelectionMeshUpdate) / sizeof(uint32_t) + 2u * derived.Entries.size() + 3u;
     chain.Gather(&pipeline, std::vector{std::move(derived)}, words, [this, &chain, &pipeline](std::vector<MeshEntries> gathered) {
         std::vector<SelectionMeshUpdate> meshes;
@@ -236,7 +235,7 @@ void MeshStore::ReconcileSelection(state::Registry &r, mtl::ComputeChain &chain,
         }
         auto &update = updates.emplace_back(SelectionUpdate{.StoreId = id});
         std::ranges::copy(std::span{change.Blocks}.first(3u), update.Blocks.begin());
-        // A restored entry can hold other element sets, so where a tree's blocks differ from its set's blocks, both lists update.
+        // Update both block lists when restored membership differs from tree membership.
         if (change.Bits & EntryChanged) {
             for (uint32_t d = 0u; d < 3u; ++d) {
                 std::vector<uint32_t> held;
@@ -250,7 +249,7 @@ void MeshStore::ReconcileSelection(state::Registry &r, mtl::ComputeChain &chain,
                 SortUnique(update.Blocks[d]);
             }
         }
-        // Position writes reach incident face bounds, and edge sharpness and halfedge links reach neighboring flags.
+        // Propagate position changes to incident face bounds and sharpness or connectivity changes to neighboring flags.
         for (const auto d : {0u, 1u, SelectionHalfedgeDomain}) {
             for (const auto block : change.Blocks[d]) {
                 for (uint32_t w = 0u; w < MeshElementBlockWords; ++w) update.Seeds.push_back({d, block * MeshElementBlockWords + w, ~0u});

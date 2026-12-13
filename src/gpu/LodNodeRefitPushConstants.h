@@ -2,13 +2,13 @@
 #include "gpu/MeshElementSet.h"
 #include "gpu/SlotOffset.h"
 
-// One node to refit by handle, with its record's node, meshlet, group and member sets, which resolve its handles.
+// Resolve refit handles through the record's node, meshlet, group and member sets.
 struct LodNodeRefitJob {
     uint32_t Node DEFAULT();
     uint32_t NodeSet DEFAULT(InvalidOffset), MeshletSet DEFAULT(InvalidOffset), GroupSet DEFAULT(InvalidOffset), MemberSet DEFAULT(InvalidOffset);
 };
 
-// Jobs name `Count` nodes of every record at one depth.
+// Refit Count nodes across records at a single depth.
 struct LodNodeRefitPushConstants {
     SlotOffset Jobs DEFAULT();
     uint32_t Count DEFAULT();

@@ -8,7 +8,7 @@ inline uint EditVertexAddress(device const BindlessSet &b, constant VertexPositi
 inline float3 EditPosition(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return float3(BindlessBuffer(Vertex, b, pc.VertexSlot)[EditVertexAddress(b, pc, v)].Position); }
 inline float3 EditFaceNormal(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint f) { return float3(BindlessBuffer(packed_float3, b, pc.FaceNormalSlot)[HandleAddress<MeshElementBlockSize>(b, pc.Connectivity.Tables.Faces, f)]); }
 inline float3 EditVertexNormal(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return float3(BindlessBuffer(packed_float3, b, pc.VertexNormalSlot)[EditVertexAddress(b, pc, v)]); }
-// The per-vertex input from the Input attribute, or the factor where the edit has none.
+// Read the per-vertex Input attribute or use the constant factor when absent.
 inline float4 EditInput(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) {
     if (pc.Input.ValuesSlot == InvalidSlot) return float4(pc.Factor);
     return as_type<float4>(ReadNamedAttribute(b, pc.Input, pc.Operation == PositionEditOp::Attribute || pc.Operation == PositionEditOp::Place ? AttributeType::Vec3 : AttributeType::Float, v));
@@ -32,7 +32,7 @@ inline float3 SnapSymmetryPosition(uint i,uint v,float3 before,device const Bind
 }
 
 inline float3 SmoothPosition(uint v,float3 before,float factor,device const BindlessSet &b,constant VertexPositionEditPushConstants &pc) {
-    // Follows Blender's bmo_smooth_vert_exec, averaging every incident edge's other endpoint, unselected neighbors included, as read before any write.
+    // Match Blender bmo_smooth_vert_exec by averaging neighbors before any writes, including unselected endpoints.
     const ConnectivityView topology{b, pc.Connectivity};
     float3 sum = 0.f;
     uint count = 0u;
@@ -180,7 +180,7 @@ inline float3 PushPullPosition(float3 before,device const BindlessSet &b,constan
     return before + pc.Factor * NormalizeOrZero(float3(pc.Center) - before);
 }
 
-// The host transforms the world displacement vector and distance covector into each primary's local space, including nonuniform and reflected object scales.
+// Transform displacement vectors and distance covectors on the host to account for nonuniform or reflected object scales.
 inline float3 ShearPosition(float3 before,device const BindlessSet &b,constant VertexPositionEditPushConstants &pc) {
     const float distance = dot(before - float3(pc.Center), float3(pc.Gradient));
     return before + float3(pc.Direction) * (pc.Factor * distance);
@@ -329,7 +329,7 @@ inline float3 PlacePosition(uint v, float3 before, float3 first, device const Bi
     return PlaceVertex(before, first, pc.Factor, second, pc.SecondFactor);
 }
 
-// Gathers the moved position of each listed vertex, where `input(v)` is the per-vertex input of vertex v.
+// Gather moved positions for the listed vertices using input(v) at each vertex.
 template<typename Input> inline void GatherPosition(uint i, device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, Input input) {
     if (i>=pc.Count) return;
     const uint v=BindlessBuffer(uint,b,pc.Handles.Slot)[pc.Handles.Offset+i];
@@ -364,7 +364,7 @@ kernel void PositionVerticesGather(JOB_TABLE_ARGS(VertexPositionEditPushConstant
     GatherPosition(i, b, job, [&](uint v) { return EditInput(b, job, v); });
 }
 
-// The gather whose per-vertex input is the first output of the call's program at the vertex.
+// Use the program's first output at each vertex as the gather input.
 kernel void OpPositionsDriver(JOB_TABLE_ARGS(OpPositionsJob), OpPrograms programs [[buffer(BufferIndex_Programs)]]) {
     JOB_THREAD(job, i);
     GatherPosition(i, b, job.Edit, [&](uint v) {

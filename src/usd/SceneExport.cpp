@@ -62,16 +62,13 @@ namespace {
 Float3 ToFloat3(vec3 v) { return {v.x, v.y, v.z}; }
 Quatf ToQuatf(quat q) { return {{q.x, q.y, q.z}, q.w}; }
 
-// The UsdShade storage of each MaterialX type from Boolean to Filename, in mx::Type order.
 constexpr std::array ShadeStorages{UsdStorageBool, UsdStorageInt, UsdStorageFloat, UsdStorageFloat2, UsdStorageFloat3, UsdStorageFloat4, UsdStorageFloat3, UsdStorageFloat4, UsdStorageMatrix3d, UsdStorageMatrix4d, UsdStorageString, UsdStorageAsset};
 
-// The UsdShade type name of a MaterialX type.
 std::string_view ShadeTypeName(mx::Type type) {
     if (type == mx::Type::Color3 || type == mx::Type::Color4) return type == mx::Type::Color3 ? "color3f" : "color4f";
     return size_t(type) < ShadeStorages.size() ? StorageNames[ShadeStorages[size_t(type)]] : "token";
 }
 
-// A MaterialX literal as a UsdShade value of the type.
 std::optional<Value> ShadeValue(mx::Type type, const mx::Value &literal) {
     if (const auto *text = std::get_if<std::string>(&literal)) {
         if (type == mx::Type::Filename) return Value{.Type = UsdStorageAsset, .Texts = {*text}, .Resolved = {""}};
@@ -95,7 +92,7 @@ std::optional<Value> ShadeValue(mx::Type type, const mx::Value &literal) {
     return value;
 }
 
-// Multiplies the document's color, and its opacity where `opacity` holds, by the displayColor and displayOpacity primvars of default one, which hold a mesh's color set as MeshEditor multiplies it into every material.
+// Multiply material color and optional opacity by displayColor and displayOpacity with defaults of one.
 void MultiplyDisplayColor(mx::MaterialDocument &document, bool opacity) {
     const auto &lib = mx::Libraries();
     const auto &shader = lib.Declarations[lib.DeclarationsByName.at(document.Shader)];
@@ -110,7 +107,7 @@ void MultiplyDisplayColor(mx::MaterialDocument &document, bool opacity) {
         const auto reader = lib.DeclarationsByName.at(std::format("ND_geompropvalue_{}", suffix)), multiply = lib.DeclarationsByName.at(std::format("ND_multiply_{}", suffix));
         auto &nodes = document.Graph.Nodes;
         nodes.push_back({std::string{primvar}, reader, {{mx::PortOf(lib.Declarations[reader], "geomprop"), mx::Value{std::string{primvar}}}, {mx::PortOf(lib.Declarations[reader], "default"), mx::Value{std::vector<uint32_t>(mx::Words(type), std::bit_cast<uint32_t>(1.f))}}}});
-        // An input a graph output computes takes the product at that output, and a value takes a new output.
+        // Apply products to existing graph outputs and create outputs for literals.
         auto *output = std::get_if<uint32_t>(&surface->Source);
         const auto factor = output ? document.Graph.Outputs[*output] : mx::Source{std::get<mx::Value>(surface->Source)};
         nodes.push_back({std::format("{}_times_{}", input, primvar), multiply, {{mx::PortOf(lib.Declarations[multiply], "in1"), factor}, {mx::PortOf(lib.Declarations[multiply], "in2"), mx::NodeOutput{uint32_t(nodes.size() - 1u), 0u}}}});
@@ -125,11 +122,11 @@ void MultiplyDisplayColor(mx::MaterialDocument &document, bool opacity) {
     }
 }
 
-// The node kinds the export writes as a gprim when they end a graph, with their parameters at the tessellation a load gives USD's shapes.
+// Export terminal generators as intrinsic shapes only at the import tessellation.
 std::optional<std::string_view> GprimTypeOf(const state::Registry &r, state::Entity node) {
     const auto kind = r.get<const graph::GraphNode>(node).Kind;
     if (kind == graph::KindOf<primitive::Cube>) {
-        // A cube whose sides differ by float round-off is a cube.
+        // Tolerate floating-point differences in cube side lengths.
         const auto &h = r.get<const primitive::Cube>(node).HalfExtents;
         const auto near = [&](float a) { return std::abs(a - h.x) <= 1e-6f * std::abs(h.x); };
         return near(h.y) && near(h.z) ? std::optional{"Cube"} : std::nullopt;
@@ -152,7 +149,6 @@ std::optional<std::string_view> GprimTypeOf(const state::Registry &r, state::Ent
     return {};
 }
 
-// The axis token of a shape whose generator's Y axis the rotation turns onto an axis, as the load reads the axis.
 std::optional<std::string_view> AxisOf(quat rotation) {
     const mat3 m = ToMat3(rotation);
     const auto near = [](vec3 a, vec3 b) { return std::abs(a.x - b.x) < 1e-5f && std::abs(a.y - b.y) < 1e-5f && std::abs(a.z - b.z) < 1e-5f; };
@@ -162,7 +158,7 @@ std::optional<std::string_view> AxisOf(quat rotation) {
     return {};
 }
 
-// A gprim the graph's chain draws: the generator alone, or with a rotation onto an axis and the smooth shading the load adds.
+// Recognize generators with optional axis alignment and smooth shading from import.
 struct GprimShape {
     std::string_view Type;
     state::Entity Generator;
@@ -197,18 +193,16 @@ std::optional<GprimShape> ShapeOf(const state::Registry &r, state::Entity mesh_e
     return shape;
 }
 
-// The display Subdivision Surface node of the mesh's graph, or none when the graph ends otherwise.
 state::Entity SubdivisionOf(const state::Registry &r, state::Entity mesh_entity) {
     const auto *graph_info = r.try_get<const graph::GeometryGraph>(mesh_entity);
     if (!graph_info || !graph_info->DisplayPath.empty() || graph_info->DisplayNode == state::Null) return state::Null;
     return r.get<const graph::GraphNode>(graph_info->DisplayNode).Kind == graph::KindOf<graph::SubdivisionSurface> ? graph_info->DisplayNode : state::Null;
 }
-// The record a Subdivision Surface ending the graph refines, with its rules.
 struct Cage {
     uint32_t StoreId;
     const graph::SubdivisionSurface *Rules;
 };
-// The mesh's cage, which is its record for a Subdivision Surface of no levels and else the record `cages` holds of its input, or none where the graph ends otherwise or no record holds the input.
+// Return the terminal subdivision input from cages or the current record at level zero, if available.
 std::optional<Cage> CageOf(const state::Registry &r, state::Entity mesh_entity, const std::map<state::Entity, uint32_t> &cages) {
     const auto node = SubdivisionOf(r, mesh_entity);
     if (node == state::Null) return {};
@@ -220,7 +214,6 @@ std::optional<Cage> CageOf(const state::Registry &r, state::Entity mesh_entity, 
     return Cage{store_id, &rules};
 }
 
-// The image file name extension of the mime type.
 std::string_view ExtensionOf(MimeType type) {
     switch (type) {
         case MimeType::JPEG: return ".jpg";
@@ -234,36 +227,35 @@ std::string_view ExtensionOf(MimeType type) {
 struct Writer {
     const state::Registry &R;
     Layer &S;
-    std::filesystem::path Dir; // Where the stage's written image files go
+    std::filesystem::path Dir;
     bool Package;
     std::span<const graph::BakedMaterial> Baked;
-    std::vector<state::Entity> IndexedMaterials; // The material entity of each record index
-    std::vector<uint32_t> Order; // The scene order of each node, by entity index
-    std::map<state::Entity, uint32_t> Cages{}; // The record of the input of each mesh's refining Subdivision Surface
+    std::vector<state::Entity> IndexedMaterials; // Material entity by record index.
+    std::vector<uint32_t> Order; // Scene order by entity index.
+    std::map<state::Entity, uint32_t> Cages{};
     std::vector<std::string> Problems{};
     std::map<state::Entity, std::string> Paths{};
     std::set<std::string, std::less<>> Used{};
     std::map<state::Entity, std::string> MaterialPaths{};
-    std::vector<state::Entity> MaterialOrder{}; // The material entities in order, once a material is written
-    std::set<state::Entity> DisplayColored{}; // Materials a load generates from the display colors of the gprims that bind them
+    std::vector<state::Entity> MaterialOrder{};
+    std::set<state::Entity> DisplayColored{}; // Materials generated from unbound display colors
     std::set<std::string, std::less<>> MaterialScopes{};
-    std::map<std::string, uint32_t, std::less<>> NextScopes{}; // The first material scope that may not hold each prim name yet
-    std::string UnreadMaterial{}; // The Material prim without a surface, once a gprim binds it
-    std::set<state::Entity> ColoredMaterials{}; // The materials a mesh with a color set binds
-    std::map<std::string, std::string> Files{}; // The asset path written for each image file or embedded image
-    std::set<std::filesystem::path> Packaged{}; // The files a package holds beside the stage
-    std::map<std::string, bool> IdentifierOnly{}; // Whether only assetInfo identifiers hold each written asset, which name a source and which a package leaves out as OpenUSD's packager does
-    std::map<state::Entity, std::string> PrototypePaths{}; // Native prototype class prims by subgraph
-    std::map<std::string, std::vector<Token>> MaterialVariantSets{}; // The material variant sets of each prim by its path, which a load reads as material variants
-    std::map<std::string, std::string> ConvertedSounds{}; // The WAV file a package holds for each sound file of another format
-    double StartCode{0}, CodesPerSecond{24}; // The time code of zero seconds, and the time codes per second
+    std::map<std::string, uint32_t, std::less<>> NextScopes{}; // First candidate scope per prim name
+    std::string UnreadMaterial{}; // Shared surface-free Material prim
+    std::set<state::Entity> ColoredMaterials{};
+    std::map<std::string, std::string> Files{};
+    std::set<std::filesystem::path> Packaged{};
+    std::map<std::string, bool> IdentifierOnly{}; // Exclude assets used only as assetInfo source identifiers from packages, as in OpenUSD.
+    std::map<state::Entity, std::string> PrototypePaths{};
+    std::map<std::string, std::vector<Token>> MaterialVariantSets{};
+    std::map<std::string, std::string> ConvertedSounds{}; // WAV replacements for unsupported package formats
+    double StartCode{0}, CodesPerSecond{24}; // StartCode corresponds to zero seconds.
     std::optional<uint32_t> ActiveAnimation{};
 
     void Problem(std::string text) {
         if (!std::ranges::contains(Problems, text)) Problems.push_back(std::move(text));
     }
 
-    // A path below the parent that no prim of the export takes yet.
     std::string UniquePath(std::string_view parent, std::string_view name) {
         const auto base = std::format("{}/{}", parent, PrimName(name));
         auto path = base;
@@ -277,11 +269,10 @@ struct Writer {
     template<Element T> void PutArray(PrimSpec prim, std::string_view name, std::string_view type, std::span<const T> values, bool uniform = false) const { SetArray(Attr(prim, name, type, uniform), values); }
     template<Element T> void PutArray(PrimSpec prim, std::string_view name, std::string_view type, std::initializer_list<T> values, bool uniform = false) const { SetArray(Attr(prim, name, type, uniform), std::span<const T>{values.begin(), values.size()}); }
     void PutToken(PrimSpec prim, std::string_view name, std::string_view token, bool uniform = true) const { Put(prim, name, "token", Token{std::string{token}}, uniform); }
-    // A custom attribute in MeshEditor's namespace, which holds a value no schema has an attribute for.
+    // Use mesheditor: attributes for values outside USD schemas.
     AttributeSpec Custom(PrimSpec prim, std::string_view name, std::string_view type) const { return MakeAttribute(prim, std::format("{}{}", MeshEditorNamespace, name), type, true, false); }
     template<Element T> void PutCustom(PrimSpec prim, std::string_view name, std::string_view type, const T &value) const { Set(Custom(prim, name, type), value); }
     void Bind(PrimSpec prim, std::string_view relationship, std::span<const std::string> targets) const { SetTargets(MakeRelationship(prim, relationship, false), targets); }
-    // Adds the API schemas to the prim's applied schemas.
     void Apply(PrimSpec prim, std::span<const std::string> apis) const {
         auto applied = ApiSchemas(prim);
         for (const auto &api : apis) {
@@ -291,13 +282,12 @@ struct Writer {
     }
     void Apply(PrimSpec prim, std::string api) const { Apply(prim, std::array{std::move(api)}); }
 
-    // The time code of the time, a whole frame where that frame reads back as the same float seconds.
+    // Prefer an integer frame if conversion preserves float seconds.
     double CodeOf(float seconds) const {
         const auto code = StartCode + double(seconds) * CodesPerSecond, frame = std::round(code);
         return float((frame - StartCode) / CodesPerSecond) == seconds ? frame : code;
     }
 
-    // The active animation's channels of the entity.
     std::vector<const AnimationChannel *> ChannelsOf(state::Entity e) const {
         std::vector<const AnimationChannel *> channels;
         if (!ActiveAnimation) return channels;
@@ -313,7 +303,7 @@ struct Writer {
         }
         return nullptr;
     }
-    // The component's value at a time of the active animation, or its document value with no time: each animated field at its channel's value then, or at its rest value.
+    // Use document values without a time and animated or rest values otherwise.
     template<typename C> C At(state::Entity e, C value, std::optional<float> seconds = {}) const {
         for (const auto *channel : ChannelsOf(e)) {
             if (channel->Target.Component != animation::StoreOf<C>() || channel->Rest.size() != channel->Target.Count) continue;
@@ -328,10 +318,8 @@ struct Writer {
         }
         return value;
     }
-    // The times whose samples the stage interpolates linearly into each channel's value at every frame: the union of the channels' key times and the times each channel's interpolation adds.
-    // A step channel adds the float time just before each of its later keys, which holds the previous key's value.
-    // A cubic spline channel adds every frame between its first and last keys.
-    // A time sample holds one value, so of two keys at one time the later one is written.
+    // Merge key times for linear USD sampling and keep the last key at duplicate times.
+    // Sample each spline frame and insert the previous value immediately before each step at the preceding float.
     std::vector<float> TimesOf(std::span<const AnimationChannel *const> channels) {
         std::vector<float> times;
         for (const auto *channel : channels) {
@@ -348,12 +336,11 @@ struct Writer {
         times.erase(std::ranges::unique(times).begin(), times.end());
         return times;
     }
-    // Adds the time of each frame between the channel's first and last keys.
     void AddFrames(const AnimationChannel &channel, std::vector<float> &times) const {
         const double last = StartCode + double(channel.Times.back()) * CodesPerSecond;
         for (double code = std::floor(StartCode + double(channel.Times.front()) * CodesPerSecond) + 1; code < last; ++code) times.push_back(float((code - StartCode) / CodesPerSecond));
     }
-    // The channel's value at a time: the last key's own value at its time, which an interpolation of it can round, and the evaluation between keys.
+    // Preserve exact values at keys to avoid interpolation rounding.
     static std::vector<float> Evaluate(const AnimationChannel &channel, float seconds) {
         const auto n = channel.Target.Count;
         if (const auto after = std::ranges::upper_bound(channel.Times, seconds); after != channel.Times.begin() && *std::prev(after) == seconds) {
@@ -366,13 +353,12 @@ struct Writer {
         animation::EvaluateChannel(channel, seconds, out);
         return out;
     }
-    // Whether the channel's value at each of the times is its rest value.
     static bool AtRest(const AnimationChannel &channel, std::span<const float> times) {
         return std::ranges::all_of(times, [&](float t) { return std::ranges::equal(Evaluate(channel, t), channel.Rest); });
     }
     static constexpr std::array<std::string_view, 3> TransformFields{"translations", "rotations", "scales"};
 
-    // The asset path of a file the stage reads, writing the file beside the stage where it has no file of its own or the package holds it.
+    // Return an asset path and copy packaged or embedded files alongside the stage.
     std::string AssetOf(const std::string &file, bool identifier = false) {
         if (file.empty()) return file;
         const auto held = [&](const std::string &asset) {
@@ -384,7 +370,8 @@ struct Writer {
         std::string asset = file;
         const auto write = [&](std::string_view name, std::span<const std::byte> bytes) {
             auto target = Dir / std::filesystem::path{std::string{name}}.filename();
-            // A package holds layers, PNG, JPEG, OpenEXR and AVIF images and WAV, MP3 and M4A audio, so an image of another format is written as PNG.
+            // USDZ permits PNG, JPEG, OpenEXR, AVIF, WAV, MP3 and M4A assets.
+            // Convert other images to PNG.
             static constexpr std::array PackageExtensions{".usda", ".usdc", ".usd", ".usdz", ".png", ".jpg", ".jpeg", ".exr", ".avif", ".wav", ".mp3", ".m4a"};
             std::vector<std::byte> png;
             if (Package && !std::ranges::contains(PackageExtensions, target.extension().string())) {
@@ -397,7 +384,7 @@ struct Writer {
                 bytes = png;
                 target.replace_extension(".png");
             }
-            // An image takes a numbered name where a file beside the stage holds other bytes, and a file holding its bytes is its file.
+            // Reuse identical files and number conflicting names.
             const auto same = [&](const std::filesystem::path &path) {
                 const auto existing = File::Read(path);
                 return existing && std::ranges::equal(*existing, bytes);
@@ -415,7 +402,6 @@ struct Writer {
             Packaged.insert(target);
             return std::format("./{}", target.filename().string());
         };
-        // An embedded image's file is its name.
         const Image *embedded = nullptr;
         for (const auto [_, image] : R.view<const Image>().each()) {
             if (std::holds_alternative<std::vector<std::byte>>(image.Source) && image.Name == file) embedded = &image;
@@ -429,7 +415,7 @@ struct Writer {
         } else if (Package && std::filesystem::exists(file)) {
             if (const auto bytes = File::Read(file)) asset = write(std::filesystem::path{file}.filename().string(), std::as_bytes(std::span{*bytes}));
         } else if (const std::filesystem::path path{file}; !Package && path.is_absolute() && std::filesystem::exists(path)) {
-            // A file the stage reads in place is written relative to the stage where they share a directory below the root, and absolute otherwise.
+            // Write external paths relative to the stage when both share a directory below the filesystem root.
             const auto from = path.lexically_normal(), dir = std::filesystem::absolute(Dir).lexically_normal();
             const auto top = [](const std::filesystem::path &p) { return std::next(p.begin()) == p.end() ? std::filesystem::path{} : *std::next(p.begin()); };
             if (const auto relative = from.lexically_relative(dir); !relative.empty() && top(from) == top(dir)) {
@@ -440,21 +426,19 @@ struct Writer {
         return held(asset);
     }
 
-    // The float quaternion as a double orientation that composes as its components.
-    // A float real part holds a small turn's angle too coarsely, so such a turn takes the real part of the unit quaternion of its imaginary part.
+    // Recover the unit quaternion real part from imaginary components for small rotations beyond float angle precision.
     static Quatd ComposableRotation(quat q) {
         const Quatd components{{q.x, q.y, q.z}, q.w};
         if (ComposesAsComponents(components)) return components;
         const double imaginary = double(q.x) * q.x + double(q.y) * q.y + double(q.z) * q.z;
         return {{q.x, q.y, q.z}, double(q.w) * q.w >= imaginary ? std::copysign(std::sqrt(std::max(0.0, 1 - imaginary)), q.w) : double(q.w)};
     }
-    // Writes the transform as translate, orient and scale operations, sampled at the union of its channels' key times.
     void WriteTransform(PrimSpec prim, state::Entity e, const Transform &rest) {
         const auto targets = animation::TransformTargets(R, e);
         const std::array channels{ChannelOf(e, targets[0]), ChannelOf(e, targets[1]), ChannelOf(e, targets[2])};
         const auto times = TimesOf(channels);
         std::vector<Token> order, at_rest;
-        // An operation holds the rest value, and a sample at each time where a channel keys it.
+        // Use the rest value by default and sample keyed operations at merged key times.
         const auto op = [&](uint32_t k, bool identity, std::string_view name, std::string_view type, const auto &value, auto &&value_of) {
             if (identity && !channels[k]) return;
             const auto attribute = Attr(prim, name, type);
@@ -469,7 +453,7 @@ struct Writer {
         op(1, rest.R == quat{1, 0, 0, 0}, "xformOp:orient", "quatd", ComposableRotation(rest.R), [](const auto &v) { return ComposableRotation(quat{v[3], v[0], v[1], v[2]}); });
         op(2, rest.S == vec3{1}, "xformOp:scale", "float3", ToFloat3(rest.S), [](const auto &v) { return Float3{v[0], v[1], v[2]}; });
         if (!order.empty()) PutArray(prim, "xformOpOrder", "token[]", std::span<const Token>{order}, true);
-        // MeshEditor's attribute lists the fields keyed at their rest values, which a load reads as keyed.
+        // Preserve explicit keys at rest through a custom field list.
         if (!at_rest.empty()) SetArray(Custom(prim, "keyedAtRest", "token[]"), std::span<const Token>{at_rest});
     }
 
@@ -488,7 +472,7 @@ struct Writer {
         auto lens = *LensOf(R, e);
         std::visit([&](auto &l) { l = At(e, l); }, lens);
         PutToken(prim, "projection", std::holds_alternative<Orthographic>(lens) ? "orthographic" : "perspective", false);
-        // A far plane at infinity clips at a million meters, and MeshEditor's attribute holds the infinite far clipping distance.
+        // Use a million-meter far plane and preserve infinity in a custom attribute.
         const auto clipping = [](float near, float far) { return Float2{near, std::isfinite(far) ? far : float(CameraFarClip)}; };
         const auto infinite_far = [&](float far) {
             if (!std::isfinite(far)) PutCustom(prim, "farClip", "float", far);
@@ -510,8 +494,7 @@ struct Writer {
             return;
         }
         const auto &perspective = std::get<Perspective>(lens);
-        // The apertures and focal length the load reads back as the field of view and aspect ratio, with a width near the default's.
-        // Neighboring focal lengths can step over a field of view, so the width and height move by a few floats until one reads back exactly.
+        // Vary apertures near the defaults by a few float steps to recover exact field of view and aspect ratio when focal length alone skips values.
         const auto apertures = [&](float fov, float aspect) {
             const auto fov_of = [](float vertical, float f) { return float(2 * std::atan(double(vertical) / (2 * double(f)))); };
             std::array found{float(CameraHorizontalAperture), float(CameraVerticalAperture), float(CameraFocalLength)};
@@ -526,7 +509,7 @@ struct Writer {
             }
             return found;
         };
-        // A camera that takes the viewport's aspect ratio has the default aperture's, and MeshEditor's attribute holds its zero aspect ratio.
+        // Use the default aperture aspect for viewport cameras and record zero as a custom attribute.
         if (!perspective.HasAspectRatio()) PutCustom(prim, "aspectRatio", "float", 0.f);
         infinite_far(perspective.FarClip);
         const auto focal = Attr(prim, "focalLength", "float"), h = Attr(prim, "horizontalAperture", "float"), v = Attr(prim, "verticalAperture", "float"), clip = Attr(prim, "clippingRange", "float2");
@@ -547,7 +530,6 @@ struct Writer {
         }
     }
 
-    // UsdLux's type of the light, whose normalized intensity is its radiance.
     static std::string_view LightTypeOf(const SceneLight &light) {
         switch (light.Type) {
             case LightType::Directional: return "DistantLight";
@@ -556,14 +538,13 @@ struct Writer {
             default: return "SphereLight";
         }
     }
-    // The normalized UsdLux intensity, with sphere lights emitting one quarter of it through their projected disc.
+    // A sphere's projected disc contributes one quarter of normalized intensity.
     static float RadianceOf(const SceneLight &light) {
         if (IsAreaLight(light.Type)) {
             return Solve(double(light.Intensity) / std::numbers::pi, [&](float radiance) { return float(std::numbers::pi * radiance) == light.Intensity; });
         }
         return light.Type != LightType::Directional && light.Radius > 0.f ? light.Intensity * 4.f : light.Intensity;
     }
-    // A light's link collection, whose rules on the objects the stage holds are its includes and excludes.
     void WriteLink(PrimSpec prim, std::string_view name, const LinkCollection &link) {
         if (link == LinkCollection{}) return;
         std::vector<std::string> includes, excludes;
@@ -578,7 +559,7 @@ struct Writer {
         const auto *links = R.try_get<const LightLinks>(e);
         if (!links) return;
         WriteLink(prim, "lightLink", links->Light);
-        // A shadow link that excludes every object is written as shadows off.
+        // Disable shadows if the shadow link excludes all objects.
         if (links->Shadow == LinkCollection{.IncludeRoot = false}) {
             Apply(prim, "ShadowAPI");
             Put(prim, "inputs:shadow:enable", "bool", false);
@@ -594,7 +575,7 @@ struct Writer {
         SetMetadata(color, "colorSpace", ScalarValue(Token{"lin_rec709_scene"}));
         Set(color, ToFloat3(light.Color));
         Set(intensity, RadianceOf(light));
-        // UsdLux lights have no range, so MeshEditor's attribute holds it.
+        // Preserve range in a custom attribute because UsdLux lacks one.
         if (light.Range > 0) PutCustom(prim, "range", "float", light.Range);
         Put(prim, "inputs:normalize", "bool", true);
         if (IsAreaLight(light.Type)) {
@@ -619,7 +600,7 @@ struct Writer {
                 if (!distant) Set(intensity, RadianceOf(at), code);
             }
         }
-        // The cone angle in degrees and the softness that the load turns back into the outer and inner angles.
+        // Return cone degrees and softness corresponding to inner and outer angles.
         std::optional<std::array<AttributeSpec, 2>> cone;
         if (light.Type == LightType::Spot) cone = std::array{Attr(prim, "inputs:shaping:cone:angle", "float"), Attr(prim, "inputs:shaping:cone:softness", "float")};
         const auto write_cone = [&](const SceneLight &at, Time time = {}) {
@@ -644,7 +625,6 @@ struct Writer {
         }
     }
 
-    // The scene's image light as a dome, whose texture rotation inverts the load's.
     void WriteDome(state::Entity scene) {
         const auto *light = R.try_get<const ImageLight>(scene);
         if (!light) return;
@@ -658,7 +638,7 @@ struct Writer {
         Used.insert(path);
         const auto prim = DefinePrim(S, path, "DomeLight");
         WriteLinks(prim, scene);
-        // The load reads the texture at Ry(90°) R⁻¹ for a dome of world rotation R, so R is the light's rotation inverted, then turned by Ry(90°).
+        // Invert the light rotation and apply Ry(90°) to undo the import transform Ry(90°) R⁻¹.
         const mat3 environment = ToMat3(light->Rotation);
         const mat3 ry{{0, 0, -1}, {0, 1, 0}, {1, 0, 0}};
         const auto rotation = Normalize(ToQuat(Transpose(environment) * ry));
@@ -683,7 +663,7 @@ struct Writer {
         const auto *path = std::get_if<std::string>(&image->Source);
         return path ? project::ResolveAsset(R, *path).string() : image->Name;
     }
-    // Writes MeshEditor's attributes of the image of a file the prim reads: its name where the load's name of the file's asset differs, and its embedding where the document holds its bytes outside a package.
+    // Preserve distinct image names and embedding outside packages in custom attributes.
     void PutHeldImage(PrimSpec prim, const std::string &file, std::string_view prefix = {}) {
         const auto asset = AssetOf(file);
         if (ImagesByFile.empty()) {
@@ -695,9 +675,8 @@ struct Writer {
         if (image.Name != std::filesystem::path{std::string{InnermostPath(asset)}}.filename().string()) PutCustom(prim, std::format("{}imageName", prefix), "string", image.Name);
         if (!Package && std::holds_alternative<std::vector<std::byte>>(image.Source)) PutCustom(prim, std::format("{}imageEmbedded", prefix), "bool", true);
     }
-    std::map<std::string, state::Entity> ImagesByFile{}; // The image reading each file
+    std::map<std::string, state::Entity> ImagesByFile{};
 
-    // The display color of a material the load generates for a gprim with no binding, or none for another material.
     std::optional<vec4> DisplayColorOf(state::Entity material) const {
         if (NameStem(R.get<const Material>(material).Name) != "displayColor") return {};
         const auto &record = GetMaterials(R)[R.get<const Material>(material).Index];
@@ -706,12 +685,12 @@ struct Writer {
         return record.BaseColorFactor;
     }
 
-    // Writes the material as a UsdShade network of its MaterialX document, with a UsdPreviewSurface of its values and the texture that holds each baked input.
+    // Export a UsdShade MaterialX network and a UsdPreviewSurface using record values and baked textures.
     std::string MaterialPath(state::Entity material, state::Entity mesh) {
         const auto key = material;
         if (const auto found = MaterialPaths.find(key); found != MaterialPaths.end()) return found->second;
-        // A material that differs from its other side only in its sides is the same Material prim, which the gprims' doubleSided splits on load.
-        // The load makes a prim's single side and then its double side, so a material's other side is the material made next to it.
+        // Share one Material prim for sides differing only in doubleSided.
+        // Import creates adjacent materials in single- then double-sided order.
         const auto &m = R.get<const Material>(material);
         const auto &records = GetMaterials(R);
         const bool double_sided = records[m.Index].DoubleSided != 0u;
@@ -733,7 +712,7 @@ struct Writer {
                 return found->second;
             }
         }
-        // A material keeps its name as its prim name, in the first scope that does not hold that name yet.
+        // Choose the first scope with the material name available.
         std::string path;
         auto &n = NextScopes[PrimName(m.Name)];
         for (; path.empty() || Used.contains(path); ++n) {
@@ -750,10 +729,10 @@ struct Writer {
         const auto prim = DefinePrim(S, path, "Material");
         PutDisplayName(prim, path, m.Name);
         const auto *metadata = R.try_get<const KeptPrims>(material);
-        // The network holds the record's values where no channel drives it, and each value its channels key as time samples, from the network of the record at each key time.
+        // Sample changing inputs at key times and retain record values elsewhere.
         const auto channels = ChannelsOf(material) | std::views::filter([](const AnimationChannel *c) { return c->Target.Component == animation::StoreOf<PBRMaterial>() && c->Rest.size() == c->Target.Count; }) | std::ranges::to<std::vector>();
         const auto rest = At(material, records[m.Index]);
-        // A channel of a texture's rotation adds every frame between its first and last keys, since the network's texture transform and the preview's translation hold the rotation's sine and cosine.
+        // Sample every frame of texture rotations because network transforms and preview translations depend on sine and cosine.
         auto times = TimesOf(channels);
         ForEachTexture(rest, [&](const TextureInfo &texture) {
             const auto rotation = animation::TextureTransformTargets(rest, texture).back().Offset;
@@ -765,14 +744,14 @@ struct Writer {
         times.erase(std::ranges::unique(times).begin(), times.end());
         std::vector<std::pair<double, PBRMaterial>> keyed_records;
         for (const auto seconds : times) keyed_records.emplace_back(CodeOf(seconds), At(material, rest, seconds));
-        // The preview network alone is the material where it reads back as the record: a glTF record of no graph, source shader, color set or keys, which the preview's inputs and textures hold.
+        // Export only a preview for glTF records fully represented by preview inputs and textures without graphs, source shaders, color sets or keys.
         const bool preview_only = [&] {
             const auto &r = rest;
             const bool opaque = r.AlphaMode == MaterialAlphaMode::Opaque;
             if (r.Model != SurfaceModel::Gltf || r.Unlit || r.AlphaMode == MaterialAlphaMode::Blend || (!opaque && r.AlphaCutoff <= 0) || !channels.empty() || R.any_of<graph::MaterialGraph, MaterialSource>(material) || ColoredMaterials.contains(material) || (metadata && metadata->Prims.size() > metadata->Prims.count(""))) return false;
             bool black = false;
             const auto file = [&](const TextureInfo &t) { return t.Slot != InvalidSlot && !ImageFileOf(ImageAt(R, t.Slot)).empty(); };
-            // A UsdUVTexture reads with linear filtering, and its black border has an opaque alpha.
+            // UsdUVTexture uses linear filtering and an opaque black border.
             const auto read = [&](const TextureInfo &t, bool srgb) {
                 const auto s = UnpackSampling(t.Sampling);
                 black |= s.WrapS == TextureWrap::ClampToBlack || s.WrapT == TextureWrap::ClampToBlack;
@@ -811,7 +790,7 @@ struct Writer {
             p.Ior = r.Ior;
             p.Clearcoat.Factor = r.Clearcoat.Factor;
             p.Clearcoat.RoughnessFactor = r.Clearcoat.RoughnessFactor;
-            // Neither network reads the other fields of a texture without an image, so they compare as the record holds them.
+            // Compare raw fields for missing images because both networks ignore them.
             ForEachTexture(r, [&](const TextureInfo &t) {
                 auto &read_t = *reinterpret_cast<TextureInfo *>(reinterpret_cast<std::byte *>(&p) + (reinterpret_cast<const std::byte *>(&t) - reinterpret_cast<const std::byte *>(&r)));
                 if (t.Slot == InvalidSlot && read_t.Slot == InvalidSlot) read_t = t;
@@ -842,16 +821,14 @@ struct Writer {
         return path;
     }
 
-    // A Shader prim of the shader identifier.
     PrimSpec Shader(std::string_view path, std::string_view id) const {
         const auto prim = DefinePrim(S, path, "Shader");
         Put(prim, "info:id", "token", Token{std::string{id}}, true);
         return prim;
     }
 
-    // Writes the document's network, with each literal input that a keyed document holds at another value time sampled at each key.
-    // The nodes of a material without a graph read its record's textures, which a load reads back into the record, so their inputs at their defaults are left unset.
-    // A graph's op nodes write every input, since a load keeps each input an op sets.
+    // Sample varying literals at each key.
+    // Omit default texture inputs on graph-free records and write all graph inputs to preserve explicit settings.
     void WriteNetwork(PrimSpec material, const std::string &path, const mx::MaterialDocument &document, const MaterialSource *source, bool ops, std::span<const std::pair<double, mx::MaterialDocument>> keyed, std::span<const AnimationChannel *const> channels, const graph::MaterialXAuthoring &authoring, const KeptPrims *metadata) {
         const auto &lib = mx::Libraries();
         const auto &graph = document.Graph;
@@ -868,7 +845,7 @@ struct Writer {
             const auto &outputs = lib.Declarations[graph.Nodes[from.Node].Declaration].Outputs;
             return std::format("{}.outputs:{}", node_path(from.Node), outputs[from.Output].Name);
         };
-        // Standard filename inputs refer to exported assets. A texture node also owns its embedded image.
+        // Texture nodes also own embedded images.
         const auto literal = [&](mx::Type type, const mx::Value &source, std::optional<PrimSpec> image_owner = {}) {
             auto value = ShadeValue(type, source);
             if (value && type == mx::Type::Filename) {
@@ -928,7 +905,6 @@ struct Writer {
                     }
                 } else if (animated) write_keys(attribute, type, value_in);
             }
-            // An extension input is a custom attribute of the node in MeshEditor's namespace.
             for (const auto &[index, source, _] : node.Extensions) {
                 const auto &[name, type] = mx::ExtensionInputs(d.Node)[index];
                 if (const auto shade_value = ShadeValue(type, std::get<mx::Value>(source))) SetValue(Custom(prim, name, ShadeTypeName(type)), *shade_value);
@@ -946,7 +922,7 @@ struct Writer {
         WritePrimMetadata(surface, kept(SurfaceShaderKey));
         Attr(surface, "outputs:out", "token");
         const auto &surface_ports = std::ranges::find(lib.Declarations, document.Shader, &mx::Declaration::Name)->Inputs;
-        // Surface extensions are custom attributes and use the same graph outputs and sampled values as standard inputs.
+        // Use custom attributes for extension inputs with the same graph outputs and samples as standard inputs.
         for (const bool extension : {false, true}) {
             const auto inputs = extension ? &mx::MaterialDocument::Extensions : &mx::MaterialDocument::Surface;
             for (uint32_t i = 0; i < (document.*inputs).size(); ++i) {
@@ -955,7 +931,6 @@ struct Writer {
                 const auto *value = std::get_if<mx::Value>(&s.Source);
                 const bool animated = value && varies(*value, value_in);
                 if (!extension && value && !animated && s.Name != "iridescence_thickness") {
-                    // The glTF shader's default thickness differs from the record's maximum thickness.
                     const auto port = std::ranges::find(surface_ports, s.Name, &mx::Port::Name);
                     if (port != surface_ports.end() && *value == port->Default) continue;
                 }
@@ -969,7 +944,7 @@ struct Writer {
                 }
             }
         }
-        // A kept displacement reads a UsdPreviewSurface of default inputs at its shader's path, which displaces nothing as the material does.
+        // Preserve the displacement path with a default UsdPreviewSurface for zero displacement.
         if (const auto displacement = source ? std::ranges::find(source->Inputs, "displacement", &SourceInput::Name) : std::vector<SourceInput>::const_iterator{}; source && displacement != source->Inputs.end()) {
             const auto dot = displacement->Text.rfind('.');
             const auto shader_path = displacement->Text.starts_with('/') ? displacement->Text.substr(0, dot) : std::format("{}/{}", path, displacement->Text.substr(0, dot));
@@ -981,7 +956,7 @@ struct Writer {
                 Problem(std::format("The material {} exports without its displacement {}", document.Name, displacement->Text));
             }
         }
-        // The source shader's inputs the material does not compute keep their values, and lose their connections.
+        // Preserve uncomputed shader values without their connections.
         if (source && source->Shader == document.Shader) {
             for (const auto &kept : source->Inputs) {
                 if (kept.Name == "displacement") continue;
@@ -1003,8 +978,7 @@ struct Writer {
         SetConnections(Attr(material, "outputs:mtlx:surface", "token"), std::array{output});
     }
 
-    // A UsdPreviewSurface of the glTF values of the material's record, reading each texture through a UsdUVTexture, and each baked input's texture.
-    // The values the record takes at each keyed time are time samples of the texture transforms.
+    // Use UsdUVTexture for source and baked preview inputs and sample transforms at key times.
     void WritePreview(PrimSpec material, const std::string &path, state::Entity material_entity, state::Entity mesh, const PBRMaterial &rest, std::span<const std::pair<double, PBRMaterial>> keyed) {
         const auto model = GltfModelOf(rest);
         const auto &m = model.Record;
@@ -1013,7 +987,7 @@ struct Writer {
         const auto surface = Shader(surface_path, "UsdPreviewSurface");
         Attr(surface, "outputs:surface", "token");
         const auto &ports = std::ranges::find(mx::Libraries().Declarations, "ND_UsdPreviewSurface_surfaceshader", &mx::Declaration::Name)->Inputs;
-        // Writes a surface input that differs from its default, which a reader takes for an unset input.
+        // Omit inputs with schema defaults.
         const auto put = [&](std::string_view name, std::string_view type, const auto &value) {
             std::vector<uint32_t> words(sizeof value / sizeof(uint32_t));
             std::memcpy(words.data(), &value, sizeof value);
@@ -1036,8 +1010,7 @@ struct Writer {
                                                            wrap == TextureWrap::MirroredRepeat                                               ? "mirror" :
                                                                                                                                                "repeat"; };
         const auto identity = [](const TextureInfo &t) { return t.UvOffset == vec2{0} && t.UvScale == vec2{1} && t.UvRotation == 0; };
-        // The coordinates a texture reads: its coordinate set, through a UsdTransform2d of its texture transform where the transform is not the identity at some time.
-        // The transform takes the set's values, with V up, to the image's, as the MaterialX network's texture transform does.
+        // Use UsdTransform2d for any nonidentity sample and match the MaterialX V-up transform.
         uint32_t transforms = 0;
         const auto coordinates = [&](const TextureInfo &t) {
             const auto offset = size_t(reinterpret_cast<const std::byte *>(&t) - reinterpret_cast<const std::byte *>(&m));
@@ -1054,7 +1027,6 @@ struct Writer {
             const auto rotation = [](const TextureInfo &x) { return float(x.UvRotation * 180 / std::numbers::pi); };
             const auto scale = [](const TextureInfo &x) { return Float2{x.UvScale.x, x.UvScale.y}; };
             const auto translation = [](const TextureInfo &x) { return Float2{std::sin(x.UvRotation) * x.UvScale.y + x.UvOffset.x, 1.f - std::cos(x.UvRotation) * x.UvScale.y - x.UvOffset.y}; };
-            // Each input holds the rest value, and a time sample at each keyed time where some key holds another value.
             const auto write = [&](std::string_view name, std::string_view type, auto &&value_of) {
                 const auto attribute = Attr(prim, std::format("inputs:{}", name), type);
                 const auto value = value_of(t);
@@ -1067,7 +1039,6 @@ struct Writer {
             write("translation", "float2", translation);
             return std::format("{}.outputs:result", transform_path);
         };
-        // A texture of the file, read at the coordinates with the sampling's wraps and scaled and biased per channel.
         const auto texture = [&](const std::string &file, const std::string &st, TextureSampling sampling, bool srgb, Float4 scale, Float4 bias) {
             const auto texture_path = std::format("{}/Texture{}", path, textures++);
             const auto prim = Shader(texture_path, "UsdUVTexture");
@@ -1089,7 +1060,6 @@ struct Writer {
         const auto channel_name = [](ColorChannel c) { return c == ColorChannel::Red ? "r" : c == ColorChannel::Green ? "g" :
                                                            c == ColorChannel::Blue                                    ? "b" :
                                                                                                                         "a"; };
-        // The texture image of each baked input of the material for this mesh.
         const graph::BakedMaterial *baked = nullptr;
         for (const auto &b : Baked) {
             if (b.Material == material_entity && (b.Mesh == mesh || b.Mesh == state::Null)) baked = &b;
@@ -1118,7 +1088,7 @@ struct Writer {
             return {};
         };
         const auto color = m.BaseColorFactor;
-        // An unlit material's color is the surface's emission, over no diffuse or specular response.
+        // Represent unlit color as emission with zero diffuse and specular response.
         const auto *color_input = m.Unlit ? "emissiveColor" : "diffuseColor";
         if (const auto bake = baked_file(PbrInput::BaseColor)) {
             connect(color_input, "color3f", texture(bake->first, reader(0), {}, false, {1, 1, 1, 1}, {0, 0, 0, 0}), "rgb");
@@ -1166,11 +1136,10 @@ struct Writer {
         SetConnections(Attr(material, "outputs:surface", "token"), std::array{std::format("{}.outputs:surface", surface_path)});
     }
 
-    // Writes each material no gprim binds, and MeshEditor's relationship of the Material prims in the order of their records.
-    // MeshEditor's attribute of a Material prim holds the sides of its materials that no gprim binds.
+    // Preserve document material order through a relationship and unbound sides through a custom attribute.
     void WriteMaterials() {
         const auto materials = IndexedMaterials | std::views::filter([&](state::Entity e) { return e != state::Null && !DisplayColored.contains(e); }) | std::ranges::to<std::vector>();
-        std::map<std::string, std::pair<bool, bool>> unbound; // Whether a single-sided and a double-sided material
+        std::map<std::string, std::pair<bool, bool>> unbound;
         for (const auto material : materials) {
             if (MaterialPaths.contains(material)) continue;
             auto &[single, double_sided] = unbound[MaterialPath(material, state::Null)];
@@ -1185,14 +1154,12 @@ struct Writer {
         if (!order.empty()) Bind(*PrimAt(S, "/Materials"), "mesheditor:materials", order);
     }
 
-    // Binds the material, or writes the display color of a material the load generates for an unbound gprim.
     void BindMaterial(PrimSpec prim, state::Entity material, state::Entity mesh) {
         if (material == state::Null || !R.valid(material)) return;
         if (const auto color = DisplayColorOf(material)) {
             DisplayColored.insert(material);
             if (AttributeOf(prim, "primvars:displayColor")) {
-                // A mesh's color set is its display color.
-                // A display color held as a named attribute belongs to a gprim whose bound material did not load, which binds a Material without a surface.
+                // Use display color for the mesh color set and a surface-free Material when a failed binding left display color as a named attribute.
                 const auto *evaluated = R.try_get<const EvaluatedMesh>(mesh);
                 const auto &meshes = R.Resources.get<const MeshStore>();
                 if (evaluated && !meshes.Get(evaluated->StoreId).CornerColors.Count && !meshes.Get(evaluated->StoreId).VertexColors.Count) {
@@ -1205,7 +1172,7 @@ struct Writer {
                 }
                 return;
             }
-            // The display color a gprim without the primvar takes, as Hydra's fallback, needs no primvar.
+            // Omit display colors matching Hydra defaults.
             const bool blends = GetMaterials(R)[R.get<const Material>(material).Index].AlphaMode == MaterialAlphaMode::Blend;
             if (*color == DisplayColorFallback && !blends) return;
             PutArray<Float3>(prim, "primvars:displayColor", "color3f[]", {Float3{color->x, color->y, color->z}});
@@ -1247,7 +1214,6 @@ struct Writer {
         if (!VariantBound(mesh_entity, 0)) BindMaterial(prim, material, mesh_entity);
     }
     template<typename T> const T &r_get(state::Entity e) const { return R.get<const T>(e); }
-    // A round gprim's radius, or its bottom and top radii, its height and its axis.
     void PutRound(PrimSpec prim, float bottom, std::optional<float> top, float height, std::string_view axis) const {
         if (top) {
             Put(prim, "radiusBottom", "double", double(bottom));
@@ -1259,7 +1225,7 @@ struct Writer {
         PutToken(prim, "axis", axis);
     }
 
-    // An object's prim, which the second pass defines in entity order so that the stage lists siblings as the document created them.
+    // Define prims in entity order on the second pass to preserve sibling creation order.
     enum class Kind : uint8_t { Xform,
                                 Mesh,
                                 Shape,
@@ -1272,27 +1238,25 @@ struct Writer {
         state::Entity Entity;
         std::string Path;
         Kind Kind;
-        std::vector<state::Entity> Parts{}; // The point objects a point instancer combines
-        std::string Prototype{}; // An instance's prototype prim
-        std::vector<std::string> Prototypes{}; // A point instancer's prototype prims, one per part
-        std::string Type{}; // The prim type of an Xform job, or of a split gprim job's object prim
-        std::string Geometry{}; // The gprim's path, below an Xform at the object's path when the object holds child prims
+        std::vector<state::Entity> Parts{};
+        std::string Prototype{};
+        std::vector<std::string> Prototypes{};
+        std::string Type{};
+        std::string Geometry{}; // Nest the gprim under an Xform when the object has children.
     };
     std::vector<Job> Jobs{};
-    std::map<state::Entity, std::string> SkeletonPaths{}; // By armature object
+    std::map<state::Entity, std::string> SkeletonPaths{};
 
-    // Whether the object's graph places instances on its points.
     bool PlacesInstances(state::Entity object) const {
         const auto *geometry = R.try_get<const ObjectGeometry>(object);
         if (!geometry || !R.valid(geometry->Entity)) return false;
         const auto *graph_info = R.try_get<const graph::GeometryGraph>(geometry->Entity);
         return graph_info && graph_info->DisplayNode != state::Null && R.get<const graph::GraphNode>(graph_info->DisplayNode).Kind == graph::KindOf<graph::InstanceOnPoints>;
     }
-    // The name as the prim's display name where it differs from the prim's name, which a prim name cannot hold or a sibling's takes.
+    // Use displayName for names altered by USD syntax or sibling conflicts.
     void PutDisplayName(PrimSpec prim, std::string_view path, std::string_view name) const {
         if (path.substr(path.rfind('/') + 1u) != name) SetMetadata(prim, "displayName", ScalarValue(std::string{name}));
     }
-    // The kind of the prim of a mesh object's geometry.
     Kind GeometryKind(state::Entity object) const {
         if (PlacesInstances(object)) return Kind::Instancer;
         return ShapeOf(R, R.get<const ObjectGeometry>(object).Entity) ? Kind::Shape : Kind::Mesh;
@@ -1300,7 +1264,6 @@ struct Writer {
     bool Skipped(state::Entity e) const {
         return R.any_of<BoneIndex, BoneJoint>(e) || !R.all_of<ObjectKind>(e) || PhysicsFrames.contains(e);
     }
-    // The object's children that the export writes as prims of their own.
     std::vector<state::Entity> ChildrenOf(state::Entity e) const {
         std::vector<state::Entity> children;
         for (const auto child : ::Children{&R, e}) {
@@ -1316,7 +1279,7 @@ struct Writer {
         }
         return UniquePath(parent, path && !path->Value.starts_with('/') ? std::string_view{path->Value}.substr(path->Value.rfind('/') + 1u) : std::string_view{GetName(R, e)});
     }
-    // The kept entry of the object's own prim, which a native prototype's object holds by its path below the prototype.
+    // Use prototype-relative keys for native objects.
     const KeptPrim *OwnKept(state::Entity e, const std::string &path) const {
         const auto *kept = R.try_get<const KeptPrims>(e);
         if (!kept) return nullptr;
@@ -1327,8 +1290,7 @@ struct Writer {
         return nullptr;
     }
 
-    // The prim type of an object that loaded from a prim of the type, else Xform.
-    // A typeless prim stays typeless while it holds no transform.
+    // Preserve imported types or use Xform for new objects, keeping typeless prims without transforms.
     std::string KeptTypeOf(state::Entity e, const std::string &path) const {
         const auto *own = OwnKept(e, path);
         if (!own) return "Xform";
@@ -1344,7 +1306,7 @@ struct Writer {
         auto children = ChildrenOf(e);
         if (kind == ObjectType::Armature) {
             job.Kind = Kind::Skeleton;
-            // A skeleton's skinning applies below a SkelRoot: the nearest Empty above it, or a SkelRoot at its own path that holds it.
+            // Reuse the nearest Empty as SkelRoot or insert one at the skeleton path.
             Job *root = nullptr;
             for (auto parent = ParentOrNull(R, e); parent != state::Null && !root; parent = ParentOrNull(R, parent)) {
                 const auto found = std::ranges::find(Jobs, parent, &Job::Entity);
@@ -1353,7 +1315,7 @@ struct Writer {
                 else if (found->Kind != Kind::Xform) break;
             }
             if (root) root->Type = "SkelRoot";
-            // A Skeleton below a SkelRoot holds the armature's children, as the load reads the prims below a Skeleton.
+            // Import expects armature children below Skeleton.
             job.Type = root ? "Xform" : "SkelRoot";
             SkeletonPaths[e] = root ? path : UniquePath(path, "Skeleton");
         } else if (kind == ObjectType::Mesh) {
@@ -1368,15 +1330,14 @@ struct Writer {
             job.Type = KeptTypeOf(e, path);
             job.Prototype = PrototypePath(instance->SubgraphEntity);
         } else if (!children.empty() && std::ranges::all_of(children, [&](state::Entity child) { return PlacesInstances(child) && R.get<const Transform>(child) == Transform{} && ChildrenOf(child).empty(); })) {
-            // An Empty over point objects at its origin is one point instancer of their prototypes.
+            // Combine colocated point objects under an Empty into one instancer.
             job.Kind = Kind::Instancer;
             job.Parts = std::exchange(children, {});
         } else {
             job.Type = KeptTypeOf(e, path);
         }
-        // A gprim holds no prims, so a gprim object with children or guide colliders is an Xform over its gprim.
-        // A mesh's morph targets apply through a skeleton below a SkelRoot, so a mesh object with morph targets and no armature is a SkelRoot over its gprim.
-        // The gprim takes its mesh's name, or the object's for an unnamed mesh.
+        // Wrap geometry with children or guide colliders in an Xform and unrigged morph targets in a SkelRoot.
+        // Use the object name for unnamed mesh prims.
         const bool gprim = job.Kind == Kind::Mesh || job.Kind == Kind::Shape;
         const bool morph_root = job.Kind == Kind::Mesh && !R.all_of<ArmatureModifier>(e) && MorphTargetCount(R.get<const EvaluatedMesh>(R.get<const ObjectGeometry>(e).Entity).StoreId) > 0u;
         if (morph_root) job.Type = "SkelRoot";
@@ -1397,7 +1358,7 @@ struct Writer {
         for (const auto child : children) Plan(child, path);
         for (const auto &[root, root_path] : prototype_roots) Plan(root, "", root_path);
     }
-    // Plans the objects of each native prototype below its class prim, including the prototypes they instance.
+    // Plan nested prototype dependencies under class prims.
     void PlanPrototypes() {
         for (size_t i = 0; i < Prototypes.size(); ++i) {
             const auto subgraph = Prototypes[i];
@@ -1405,7 +1366,6 @@ struct Writer {
         }
     }
 
-    // The class prim of a scene subgraph that native instances reference, whose children are the subgraph's root objects.
     std::string PrototypePath(state::Entity subgraph) {
         if (const auto found = PrototypePaths.find(subgraph); found != PrototypePaths.end()) return found->second;
         const auto path = UniquePath("/Prototypes", GetName(R, subgraph));
@@ -1415,7 +1375,6 @@ struct Writer {
         return path;
     }
     std::vector<state::Entity> Prototypes{};
-    // The subgraph's objects whose parents it does not hold, in scene order.
     std::vector<state::Entity> RootsOf(state::Entity subgraph) const {
         const auto objects = SubgraphObjects(R, subgraph);
         std::vector<state::Entity> roots;
@@ -1430,7 +1389,7 @@ struct Writer {
         uint32_t Placements{};
         std::string Source;
         std::vector<state::Entity> Materials;
-        std::set<std::string, std::less<>> ElementSets; // The names of the kept GeomSubsets of the objects that draw it, whose Bool attributes are written as those subsets
+        std::set<std::string, std::less<>> ElementSets; // Retained GeomSubset names for exporting Bool attributes
     };
     std::map<state::Entity, GeometryPlan> Geometries;
 
@@ -1486,7 +1445,6 @@ struct Writer {
         const auto object_prim = DefinePrim(S, job.Path, !split ? type : job.Type.empty() ? "Xform" :
                                                                                             job.Type);
         if (const auto *name = R.try_get<const Name>(e)) PutDisplayName(object_prim, job.Path, name->Value);
-        // A skinned mesh takes its skeleton's transform.
         if (!R.all_of<ArmatureModifier>(e)) WriteTransform(object_prim, e, R.get<const Transform>(e));
         WriteVisibility(object_prim, e);
         const auto prim = split ? DefinePrim(S, job.Geometry, type) : object_prim;
@@ -1521,7 +1479,6 @@ struct Writer {
                 if (skeleton_path == job.Path) {
                     WriteSkeleton(prim, skeleton_path, e);
                 } else {
-                    // A Skeleton below the SkelRoot of its own armature object is part of that object.
                     const auto skeleton = DefinePrim(S, skeleton_path, "Skeleton");
                     PutCustom(skeleton, "partOfParent", "bool", true);
                     WriteSkeleton(skeleton, skeleton_path, e);
@@ -1547,7 +1504,7 @@ struct Writer {
             PutToken(*geometry, "interpolateBoundary", BoundaryTokens[uint32_t(rules.Boundary)], false);
             PutToken(*geometry, "faceVaryingLinearInterpolation", FaceVaryingTokens[uint32_t(rules.FaceVarying)], false);
             PutToken(*geometry, "triangleSubdivisionRule", TriangleSubdivisionTokens[uint32_t(rules.Triangles)], false);
-            // The stage's own refinement draws the cage, and MeshEditor's attribute holds the levels its Subdivision Surface refines by.
+            // Export the cage for native refinement and preserve refinement levels separately.
             if (rules.Levels > 0) PutCustom(*geometry, "subdivisionLevels", "int", int32_t(rules.Levels));
             WriteSubdivisionAttributes(*geometry, cage->StoreId);
         } else if (geometry) {
@@ -1558,7 +1515,6 @@ struct Writer {
         WriteSkin(prim, path, object, store_id);
     }
 
-    // The cage's edge creases, vertex corners and holes as the mesh's subdivision attributes.
     void WriteSubdivisionAttributes(PrimSpec prim, uint32_t store_id) {
         const auto &meshes = R.Resources.get<const MeshStore>();
         const Mesh mesh{meshes, store_id};
@@ -1607,7 +1563,7 @@ struct Writer {
         }
     }
 
-    // A point instancer of each point object's prototype, placed where the instances its graph generates stand, in point order.
+    // Preserve point order for each prototype's placements.
     void WriteInstancer(PrimSpec prim, const Job &job) {
         const auto &prototypes = job.Prototypes;
         std::vector<int32_t> indices;
@@ -1627,7 +1583,7 @@ struct Writer {
         Bind(prim, "prototypes", prototypes);
         PutArray(prim, "protoIndices", "int[]", std::span<const int32_t>{indices});
         PutArray(prim, "positions", "point3f[]", std::span<const Float3>{positions});
-        // Half orientations where each rotation is the load's normalization of some halves, as a stage of half orientations loads, and float orientations otherwise.
+        // Use half orientations only if normalization restores every rotation.
         std::vector<Quath> halves;
         for (const auto &q : rotations) {
             if (const auto h = HalfRotation(q)) halves.push_back(*h);
@@ -1640,7 +1596,7 @@ struct Writer {
         }
         PutArray(prim, "scales", "float3[]", std::span<const Float3>{scales});
     }
-    // A point instancer's prototype: the subgraph's one root object at its path below the instancer, or a prim holding its roots.
+    // Wrap multiple subgraph roots in a prototype prim.
     std::string InstancerPrototype(const std::string &instancer, state::Entity subgraph, std::vector<std::pair<state::Entity, std::string>> &roots_out) {
         const auto roots = RootsOf(subgraph);
         if (roots.size() == 1u) {
@@ -1655,7 +1611,6 @@ struct Writer {
         return prototype;
     }
 
-    // The vertex ordinals at the ends of the edge, from the start of its halfedge to its end.
     static std::array<uint32_t, 2> EdgeEnds(const Mesh &mesh, std::span<const uint32_t> corners, uint32_t edge) {
         const auto &c = mesh.GetConnectivity();
         const auto h = c.EdgeHalfedge(edge);
@@ -1663,7 +1618,7 @@ struct Writer {
         return {vertex(c.Previous(h)), vertex(h)};
     }
 
-    // The skeleton of the armature's bones in their order, with each skin's first bind transforms and the bones' channels as a SkelAnimation.
+    // Use bone order for joints and SkelAnimation for bone channels.
     void WriteSkeleton(PrimSpec prim, const std::string &path, state::Entity e) {
         const auto &object = R.get<const ArmatureObject>(e);
         const auto &armature = R.get<const Armature>(object.Entity);
@@ -1681,8 +1636,8 @@ struct Writer {
             return joint_paths[i] = std::move(candidate);
         };
         for (uint32_t i = 0; i < n; ++i) joints[i] = {joint_path(i)};
-        // Rest and bind transforms are double matrices whose decomposition and inverse on a load round back to the armature's floats.
-        // Bind transforms invert the first skin's inverse bind matrices, which are the identity where the skin holds none, and a bone in no skin binds at its rest pose.
+        // Use doubles for exact float recovery after decomposition and inversion.
+        // Invert the first skin's matrices, defaulting to identity for missing matrices and rest pose for unskinned bones.
         std::vector<Matrix4> rest(n), bind(n);
         for (uint32_t i = 0; i < n; ++i) {
             const auto parent = armature.Bones[i].ParentIndex;
@@ -1696,24 +1651,23 @@ struct Writer {
             }
         }
         Binds[e] = bind;
-        // Joints without a channel hold their bones' rest transforms, which the load reads from the matrices or MeshEditor's attributes.
+        // Unanimated joints use rest transforms.
         const auto rest_of = [&](uint32_t i) { return armature.Bones[i].RestLocal; };
         const auto rest_matrices = rest | std::views::transform([](const Matrix4 &m) { return std::bit_cast<Matrix4d>(m); }) | std::ranges::to<std::vector>();
         const auto bind_matrices = bind | std::views::transform([](const Matrix4 &m) { return std::bit_cast<Matrix4d>(m); }) | std::ranges::to<std::vector>();
         PutArray(prim, "joints", "token[]", std::span<const Token>{joints}, true);
-        // The bones' names where a joint's prim name differs from its bone's.
         if (std::ranges::any_of(std::views::iota(0u, n), [&](uint32_t i) { return joint_paths[i].substr(joint_paths[i].rfind('/') + 1u) != armature.Bones[i].Name; })) {
             PutArray(prim, "jointNames", "token[]", std::span<const Token>{armature.Bones | std::views::transform([](const ArmatureBone &bone) { return Token{bone.Name}; }) | std::ranges::to<std::vector>()}, true);
         }
         PutArray(prim, "restTransforms", "matrix4d[]", std::span<const Matrix4d>{rest_matrices}, true);
-        // MeshEditor's attributes hold the bones' rest transforms where one differs from its matrix's decomposition.
+        // Preserve bone rest transforms separately when decomposition changes them.
         if (std::ranges::any_of(std::views::iota(0u, n), [&](uint32_t i) { return Decompose(rest[i]) != armature.Bones[i].RestLocal; })) {
             SetArray(Custom(prim, "restTranslations", "float3[]"), std::span<const Float3>{armature.Bones | std::views::transform([](const ArmatureBone &bone) { return ToFloat3(bone.RestLocal.P); }) | std::ranges::to<std::vector>()});
             SetArray(Custom(prim, "restRotations", "quatf[]"), std::span<const Quatf>{armature.Bones | std::views::transform([](const ArmatureBone &bone) { return ToQuatf(bone.RestLocal.R); }) | std::ranges::to<std::vector>()});
             SetArray(Custom(prim, "restScales", "float3[]"), std::span<const Float3>{armature.Bones | std::views::transform([](const ArmatureBone &bone) { return ToFloat3(bone.RestLocal.S); }) | std::ranges::to<std::vector>()});
         }
         PutArray(prim, "bindTransforms", "matrix4d[]", std::span<const Matrix4d>{bind_matrices}, true);
-        // MeshEditor's attributes hold each bone's constraints in stack order, each with its joint, influence, target and a Child Of constraint's inverse matrix.
+        // Preserve constraints in stack order with inverse matrices for Child Of.
         uint32_t constraint_count = 0;
         for (uint32_t i = 0; i < n && i < object.BoneEntities.size(); ++i) {
             const auto *constraints = R.try_get<const BoneConstraints>(object.BoneEntities[i]);
@@ -1726,7 +1680,7 @@ struct Writer {
             }
         }
         SkeletonJoints[e] = std::move(joints);
-        // Each of the translations, rotations and scales samples its bones' channels at the union of their key times, or holds the rest values without channels.
+        // Sample each transform field at the union of its bone key times or use rest values when unanimated.
         std::vector<std::array<std::optional<AnimationChannel>, 3>> channels(n);
         std::vector<std::array<const AnimationChannel *, 3>> relative(n);
         std::array<std::vector<const AnimationChannel *>, 3> keyed;
@@ -1775,15 +1729,14 @@ struct Writer {
         write(2, sc, [&](uint32_t i, const auto &s) {
             const auto scale = s ? vec3{(*s)[0], (*s)[1], (*s)[2]} : rest_of(i).S;
             return Half3{Half(scale.x), Half(scale.y), Half(scale.z)}; }, scales);
-        // UsdSkel's values convert from the bones' rest-relative keys with rounding and hold scales at half precision.
-        // MeshEditor's attributes hold each keyed field's rest-relative values at full precision.
+        // Preserve full-precision rest-relative keys in custom attributes because UsdSkel conversion rounds values and uses half scales.
         if (!keyed[0].empty()) write(0, t, [](uint32_t, const auto &p) { return p ? Float3{(*p)[0], (*p)[1], (*p)[2]} : Float3{0, 0, 0}; }, Custom(animation, "translations", "float3[]"), true);
         if (!keyed[1].empty()) write(1, q, [](uint32_t, const auto &r) { return r ? Quatf{{(*r)[0], (*r)[1], (*r)[2]}, (*r)[3]} : Quatf{{0, 0, 0}, 1}; }, Custom(animation, "rotations", "quatf[]"), true);
         if (!keyed[2].empty()) {
             std::vector<Float3> full(n);
             write(2, full, [](uint32_t, const auto &s) { return s ? Float3{(*s)[0], (*s)[1], (*s)[2]} : Float3{1, 1, 1}; }, Custom(animation, "scales", "float3[]"), true);
         }
-        // MeshEditor's attributes list the joints of each field keyed at their rest values, which a load reads as keyed.
+        // Record explicit rest-value keys by joint and field.
         for (uint32_t k = 0; k < 3; ++k) {
             const auto times = TimesOf(keyed[k]);
             const auto at_rest = std::views::iota(0u, n) | std::views::filter([&](uint32_t i) { return relative[i][k] && AtRest(*relative[i][k], times); }) | std::views::transform([&](uint32_t i) { return SkeletonJoints[e][i]; }) | std::ranges::to<std::vector>();
@@ -1795,12 +1748,11 @@ struct Writer {
     std::map<state::Entity, std::vector<Token>> SkeletonJoints{};
     std::map<state::Entity, std::vector<Matrix4>> Binds{};
 
-    // A skinned mesh's joint influences on its skeleton's joints, with the bind transform of its skin.
     void WriteSkin(PrimSpec prim, const std::string &path, state::Entity object, uint32_t store_id) {
         const auto *modifier = R.try_get<const ArmatureModifier>(object);
         if (!modifier) {
             if (MorphTargetCount(store_id) == 0u) return;
-            // Blend shapes apply through a skeleton, so a mesh without an armature binds one beside it, of one joint at the origin, that carries the weights.
+            // For blend shapes without an armature, bind a sibling skeleton with one joint at the origin for weights.
             const auto skeleton_path = UniquePath(std::string_view{path}.substr(0, path.rfind('/')), "Skel");
             const auto skeleton = DefinePrim(S, skeleton_path, "Skeleton");
             const std::array joints{Token{"joint1"}};
@@ -1824,8 +1776,7 @@ struct Writer {
         if (!record.SkinGroups || modifier->SkinSlot >= armature.Skins.size()) return;
         const auto &skin = armature.Skins[modifier->SkinSlot];
         const auto bone_of = modifier->SkinSlot < armature.JointOrderToBoneIndex.size() ? armature.JointOrderToBoneIndex[modifier->SkinSlot] : std::vector<uint32_t>(skin.OrderedJointNodeIndices.size(), InvalidBoneIndex);
-        // The skin's geometry binds where the skeleton's bind transform meets its inverse bind matrix.
-        // The first skin's inverse bind matrices are the bind transforms, so its geometry binds at identity.
+        // The first skin defines skeleton bind transforms and therefore has identity geometry binding.
         const auto &bind = Binds.at(modifier->ArmatureObjectEntity);
         Matrix4 geom_bind{Identity4};
         const auto inverse_bind = [&](uint32_t k) { return k < skin.InverseBindMatrices.size() ? skin.InverseBindMatrices[k] : I4; };
@@ -1835,13 +1786,13 @@ struct Writer {
                 break;
             }
         }
-        // A skin whose joints are other than the skeleton's in order lists them, and its points index that list.
+        // Write an explicit joint list for nondefault order and index point influences into it.
         const bool listed = !std::ranges::equal(bone_of, std::views::iota(0u, uint32_t(bind.size())));
         if (listed) {
             const auto &tokens = SkeletonJoints.at(modifier->ArmatureObjectEntity);
             PutArray(prim, "skel:joints", "token[]", std::span<const Token>{bone_of | std::views::transform([&](uint32_t bone) { return bone < tokens.size() ? tokens[bone] : Token{}; }) | std::ranges::to<std::vector>()}, true);
         }
-        // MeshEditor's attribute holds the inverse bind matrix of each of the skin's joints where one differs from the inverse of its bind transform at the geometry's bind.
+        // Preserve explicit inverse bind matrices when recomputing from skeleton and geometry transforms changes values.
         std::vector<mat4> inverse_binds(bone_of.size());
         bool held_inverse_binds = false;
         for (uint32_t k = 0; k < bone_of.size(); ++k) {
@@ -1857,7 +1808,7 @@ struct Writer {
         const auto vertex_count = mesh.VertexCount();
         const auto joint_of = [&](uint32_t joint) { return joint < bone_of.size() ? int32_t(listed ? joint : bone_of[joint]) : 0; };
         const auto groups = record.SkinGroups;
-        // Each point writes the influences up to the last one of any point that is not an empty slot.
+        // Use a common influence count through the last occupied slot across all points.
         uint32_t influences = 1;
         for (const auto v : mesh.vertices()) {
             for (uint32_t g = 0; g < groups; ++g) {
@@ -1893,11 +1844,9 @@ struct Writer {
         WriteBlendShapes(prim, path, object, store_id, modifier->ArmatureObjectEntity);
     }
 
-    // Weights that the load's renormalization turns back into the point's weights.
-    // Weights summing to a float other than one take the nearest scale whose renormalization is exact.
+    // Choose the nearest scale yielding exact weights after import renormalization.
     static void LoadableWeights(std::span<vec4> w) {
         std::vector<vec4> x(w.size());
-        // The floats whose products with `inv` are the point's weights.
         const auto scaled = [&](float inv) {
             for (size_t g = 0; g < w.size(); ++g) {
                 for (uint32_t k = 0; k < 4; ++k) x[g][k] = Solve(double(w[g][k]) / inv, [&](float c) { return c * inv == w[g][k]; });
@@ -1918,12 +1867,11 @@ struct Writer {
         std::ranges::copy(x, w.begin());
     }
 
-    // The orientation as the load normalizes it.
     static std::array<float, 4> Normalized(std::array<float, 4> x) {
         const float length = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
         return length > 0 ? std::array{x[0] / length, x[1] / length, x[2] / length, x[3] / length} : std::array{0.f, 0.f, 0.f, 1.f};
     }
-    // The half orientation, among each component's nearest halves, that the load's normalization turns into the rotation.
+    // Search nearby half components for an exact rotation after normalization.
     static std::optional<Quath> HalfRotation(quat q) {
         const std::array target{q.x, q.y, q.z, q.w};
         std::array<std::array<Half, 3>, 4> near;
@@ -1937,7 +1885,6 @@ struct Writer {
         }
         return {};
     }
-    // An orientation that the load's normalization turns back into the unit rotation.
     static Quatf LoadableRotation(quat q) {
         const std::array target{q.x, q.y, q.z, q.w};
         const auto scaled = [&](float length) {
@@ -1953,7 +1900,6 @@ struct Writer {
         const auto &record = R.Resources.get<const MeshStore>().Get(store_id);
         return record.MorphBlocksReady ? record.MorphTargetCount : 0u;
     }
-    // The mesh's morph targets as BlendShape prims, with their weights on the skeleton's animation.
     void WriteBlendShapes(PrimSpec prim, const std::string &path, state::Entity object, uint32_t store_id, state::Entity armature_object) {
         const auto &meshes = R.Resources.get<const MeshStore>();
         const auto &record = meshes.Get(store_id);
@@ -1989,7 +1935,6 @@ struct Writer {
     };
     std::map<state::Entity, std::vector<ShapeWeights>> BlendShapes{};
 
-    // The blend shape weights of each skeleton's meshes on its animation, with their defaults and keys.
     void WriteShapeWeights() {
         for (const auto &[armature_object, shapes] : BlendShapes) {
             const auto &skeleton_path = SkeletonPaths.at(armature_object);
@@ -2030,7 +1975,7 @@ struct Writer {
         }
     }
 
-    // The float nearest the estimate that the load's computation reads back as the value it came from, where one lies within a few float steps.
+    // Search nearby floats for the closest estimate with an exact round trip.
     static float Solve(double estimate, auto &&reads_back, uint32_t steps = 16) {
         const float nearest = float(estimate);
         if (reads_back(nearest)) return nearest;
@@ -2041,24 +1986,23 @@ struct Writer {
         }
         return nearest;
     }
-    // The float that the load's multiplication by the unit turns back into the value.
     static float Unscaled(float value, float unit) {
         return Solve(double(value) / unit, [&](float x) { return x * unit == value; });
     }
     static constexpr float Radians = std::numbers::pi_v<float> / 180.f;
-    // Whether a value differs from the zero a load falls back to, as negative zero does.
+    // Distinguish negative zero from the default positive zero.
     static bool Authored(float value) { return value != 0.f || std::signbit(value); }
 
-    // The joint frames and rotated collider frames the load makes: Empties without children that the physics prims hold.
+    // Represent childless frame empties within physics prims.
     std::set<state::Entity> PhysicsFrames{};
-    std::map<state::Entity, int32_t> FramePlaces{}; // Each frame's place among its parent's children or the scene's roots, apart from the instances a graph generates
+    std::map<state::Entity, int32_t> FramePlaces{}; // Sibling or root index excluding graph-generated instances
     bool IsFrame(state::Entity e) const {
         if (e == state::Null || !R.valid(e) || !R.all_of<ObjectKind>(e) || R.get<const ObjectKind>(e).Value != ObjectType::Empty) return false;
         if (R.any_of<PhysicsMotion, Instance>(e)) return false;
         const ::Children children{&R, e};
         return children.begin() == children.end();
     }
-    // A collider frame is a frame where its object's gprim holds its collider, and else an Empty whose guide gprim holds it.
+    // Use the object's gprim or a guide below an Empty for collider frames.
     void FindPhysicsFrames() {
         for (const auto [e, joint] : R.view<const PhysicsJoint>().each()) {
             if (IsFrame(e)) PhysicsFrames.insert(e);
@@ -2083,7 +2027,6 @@ struct Writer {
         }
     }
 
-    // The collider shape the load reads from the gprim.
     std::optional<PhysicsShape> GprimCollider(const GprimShape &shape, bool double_sided) const {
         const auto height = [](float h) { return std::max(h, physics::MinShapeHeight); };
         if (shape.Type == "Cube") return physics::Box{vec3{r_get<primitive::Cube>(shape.Generator).HalfExtents.x * 2.f}};
@@ -2102,7 +2045,7 @@ struct Writer {
         }
         return {};
     }
-    // The bounding box or sphere approximation the load computes from the mesh's points, with its center.
+    // Match the importer's bounding box or sphere approximation and center.
     std::optional<std::string_view> BoundingApproximation(uint32_t store_id, const ColliderShape &collider) const {
         const auto &meshes = R.Resources.get<const MeshStore>();
         const auto &arenas = meshes.Arenas();
@@ -2122,9 +2065,9 @@ struct Writer {
     }
 
     std::map<state::Entity, std::string> PhysicsMaterialPaths{};
-    std::map<state::Entity, std::string> PhysicsPrimPaths{}; // The prim of each body, and else of each collider
-    std::vector<std::pair<state::Entity, std::string>> FilteredColliders{}; // The collision filter and prim of each collider with a filter
-    std::map<state::Entity, std::string> GroupPaths{}; // The collision group prim of each collision system or filter
+    std::map<state::Entity, std::string> PhysicsPrimPaths{};
+    std::vector<std::pair<state::Entity, std::string>> FilteredColliders{};
+    std::map<state::Entity, std::string> GroupPaths{};
     std::string PhysicsPath(std::string_view name) {
         if (!Used.contains("/Physics")) {
             DefinePrim(S, "/Physics", "Scope");
@@ -2142,15 +2085,15 @@ struct Writer {
         Put(prim, "physics:staticFriction", "float", m.StaticFriction);
         Put(prim, "physics:dynamicFriction", "float", m.DynamicFriction);
         Put(prim, "physics:restitution", "float", m.Restitution);
-        // UsdPhysics combines by the average, and MeshEditor's attributes hold the other modes.
+        // Use custom attributes for combine modes other than the UsdPhysics average.
         if (m.FrictionCombine != PhysicsCombineMode::Average) PutCustom(prim, "frictionCombine", "token", Token{std::string{CombineModeTokens[uint8_t(m.FrictionCombine)]}});
         if (m.RestitutionCombine != PhysicsCombineMode::Average) PutCustom(prim, "restitutionCombine", "token", Token{std::string{CombineModeTokens[uint8_t(m.RestitutionCombine)]}});
         PhysicsMaterialPaths.emplace(material, path);
         return path;
     }
 
-    // The mesh approximation of a collider that is the object's own gprim, empty for none, or nothing for a collider that takes a guide gprim of its own.
-    // A mesh collider in a frame below the object, a collider in a frame that moves or scales it, or a collider of a shape the gprim does not have takes a guide gprim.
+    // Return an approximation token (empty for none) or no value for a separate guide.
+    // Use guides for child mesh colliders, transformed shapes and shape mismatches.
     std::optional<std::string_view> OwnedCollider(state::Entity e, Kind kind, const ColliderShape &collider) const {
         const bool frame = PhysicsFrames.contains(e);
         const auto *geometry = R.try_get<const ObjectGeometry>(frame ? ParentOrNull(R, e) : e);
@@ -2168,7 +2111,6 @@ struct Writer {
         }
         return {};
     }
-    // Whether a collider of the object or of a frame below it takes a guide gprim below the object.
     bool HoldsGuide(state::Entity object, Kind kind) const {
         const auto guide = [&](state::Entity e) {
             const auto *collider = R.try_get<const ColliderShape>(e);
@@ -2178,7 +2120,6 @@ struct Writer {
         return std::ranges::any_of(::Children{&R, object}, [&](state::Entity child) { return PhysicsFrames.contains(child) && guide(child); });
     }
 
-    // A collider on the gprim it was read from, or on a guide gprim of its shape below its object.
     void WriteCollider(state::Entity e, const ColliderShape &collider) {
         const bool frame = PhysicsFrames.contains(e);
         const auto object = frame ? ParentOrNull(R, e) : e;
@@ -2207,7 +2148,7 @@ struct Writer {
             const auto prim = DefinePrim(S, path, type);
             PutToken(prim, "purpose", "guide");
             if (!frame) PutCustom(prim, "partOfParent", "bool", true);
-            // A mesh collider's guide is its mesh, with the hull or the triangles as its approximation.
+            // Use hull or triangle approximation on the guide mesh.
             if (IsMeshBackedShape(collider.Shape)) {
                 WriteMeshData(prim, collider.MeshEntity, mesh->StoreId, false);
                 WriteSubsets(prim, path, collider.MeshEntity, mesh->StoreId);
@@ -2215,7 +2156,7 @@ struct Writer {
                 Apply(prim, "PhysicsMeshCollisionAPI");
                 PutToken(prim, "physics:approximation", std::holds_alternative<physics::ConvexHull>(collider.Shape) ? "convexHull" : "none");
             }
-            // A collider in a frame takes the frame's transform, with its offset in the frame.
+            // Apply the collider offset in frame space.
             const auto in_frame = frame ? R.get<const Transform>(e) : Transform{};
             Transform transform{.P = in_frame.P + Rotate(in_frame.R, in_frame.S * collider.LocalOffset), .R = in_frame.R, .S = in_frame.S};
             if (const auto *box = std::get_if<physics::Box>(&collider.Shape)) {
@@ -2228,7 +2169,7 @@ struct Writer {
             } else if (const auto *cylinder = std::get_if<physics::Cylinder>(&collider.Shape)) {
                 PutRound(prim, cylinder->RadiusBottom, cylinder->RadiusTop == 0.f || cylinder->RadiusTop == cylinder->RadiusBottom ? std::nullopt : std::optional{cylinder->RadiusTop}, cylinder->Height, "Y");
             } else if (const auto *plane = std::get_if<physics::Plane>(&collider.Shape)) {
-                // An infinite side is a million meters long, and MeshEditor's attribute of the side holds its infinite length.
+                // Use a million meters for infinite sides and preserve infinity separately.
                 Put(prim, "width", "double", double(plane->SizeX.value_or(1e6f)));
                 Put(prim, "length", "double", double(plane->SizeZ.value_or(1e6f)));
                 if (!plane->SizeX) PutCustom(prim, "width", "double", double(INFINITY));
@@ -2267,7 +2208,7 @@ struct Writer {
         if (motion.StartsAsleep) Put(prim, "physics:startsAsleep", "bool", true, true);
         if (motion.Mass || motion.CenterOfMass || motion.InertiaDiagonal) {
             Apply(prim, "PhysicsMassAPI");
-            // A zero mass or inertia element is infinite, where UsdPhysics computes a zero one, so MeshEditor's attributes hold it with the inertia's axes.
+            // Store infinite mass and inertia with axes separately because UsdPhysics computes zero entries automatically.
             if (motion.Mass) {
                 if (*motion.Mass > 0) Put(prim, "physics:mass", "float", *motion.Mass);
                 else PutCustom(prim, "mass", "float", *motion.Mass);
@@ -2288,7 +2229,7 @@ struct Writer {
         if (motion.GravityFactor != Default.GravityFactor) PutCustom(prim, "gravityFactor", "float", motion.GravityFactor);
         if (motion.LinearDamping != Default.LinearDamping) PutCustom(prim, "linearDamping", "float", motion.LinearDamping);
         if (motion.AngularDamping != Default.AngularDamping) PutCustom(prim, "angularDamping", "float", motion.AngularDamping);
-        // Velocities are in the space of the body's parent, and angular velocities in degrees.
+        // Use parent space for velocities and degrees for angular speed.
         if (const auto *velocity = R.try_get<const PhysicsVelocity>(e); velocity && *velocity != PhysicsVelocity{}) {
             const auto rotation = R.get<const Transform>(e).R;
             const bool turned = rotation != quat{1, 0, 0, 0};
@@ -2299,7 +2240,6 @@ struct Writer {
         }
     }
 
-    // The prim of the body a joint frame is in, or none for the world, and the frame's place in it.
     struct JointSide {
         std::optional<std::string> Body;
         vec3 Position{0};
@@ -2312,7 +2252,7 @@ struct Writer {
         return {.Body = parent != state::Null && Paths.contains(parent) ? std::optional{Paths.at(parent)} : std::nullopt, .Position = transform.P, .Rotation = transform.R};
     }
 
-    std::map<state::Entity, uint32_t> DescriptionJoints{}, SharedDescriptions{}; // The joints of each description, and the index of each description several joints share
+    std::map<state::Entity, uint32_t> DescriptionJoints{}, SharedDescriptions{}; // Map each description to its joint count and each shared one to its index.
     void WriteJoint(state::Entity owner, const PhysicsJoint &joint) {
         const auto &description = R.get<const JointDescription>(joint.JointDescriptionEntity);
         const auto *kept = R.try_get<const KeptPrims>(owner);
@@ -2330,7 +2270,7 @@ struct Writer {
         } else {
             Used.insert(path);
         }
-        // The joint's limits fit its type's attributes in the order the load reads them, and the rest are limit API schemas.
+        // Write limits in import order using type attributes first and API schemas for the remainder.
         std::span<const PhysicsJointLimit> limits{description.Limits};
         const auto locks = [](const PhysicsJointLimit &l, bool linear, std::span<const uint8_t> axes) {
             return (linear ? l.AngularAxes.empty() && std::ranges::equal(l.LinearAxes, axes) : l.LinearAxes.empty() && std::ranges::equal(l.AngularAxes, axes)) && l.Min == 0.f && l.Max == 0.f && !l.Stiffness && l.Damping == 0.f;
@@ -2358,7 +2298,7 @@ struct Writer {
                     take(1);
                 }
             } else {
-                // Limits outside the type's form make a plain joint.
+                // Use a generic joint for unsupported limits.
                 type = "PhysicsJoint";
             }
         } else if (type == "PhysicsSphericalJoint" && !limits.empty() && locks(limits[0], true, All)) {
@@ -2388,17 +2328,17 @@ struct Writer {
         if (axis && (type != "PhysicsSphericalJoint" || *axis != 0)) PutToken(prim, "physics:axis", std::array{"X", "Y", "Z"}[*axis]);
         for (const auto &[attribute, value] : attributes) Put(prim, attribute, "float", value);
         PutDisplayName(prim, path, name);
-        // MeshEditor's attributes hold the description's name where it differs from the joint's, and the index of a description that several joints share.
+        // Preserve shared description indices and distinct names.
         if (description.Name != name) PutCustom(prim, "descriptionName", "string", description.Name);
         if (DescriptionJoints.empty()) {
             for (const auto [_, j] : R.view<const PhysicsJoint>().each()) ++DescriptionJoints[j.JointDescriptionEntity];
         }
         if (DescriptionJoints.at(joint.JointDescriptionEntity) > 1u) PutCustom(prim, "description", "int", int32_t(SharedDescriptions.try_emplace(joint.JointDescriptionEntity, uint32_t(SharedDescriptions.size())).first->second));
-        // The load makes a frame of each side, and MeshEditor's attribute holds the name of the connected one.
+        // Preserve the connected frame name separately.
         if (PhysicsFrames.contains(joint.ConnectedNode)) {
             if (const auto connected_name = GetName(R, joint.ConnectedNode); connected_name != std::format("{} connected", name)) PutCustom(prim, "connectedName", "string", connected_name);
         }
-        // MeshEditor's attribute holds the place of each frame among its siblings, which the load links the frame it makes at.
+        // Store frame sibling indices for insertion on import.
         const auto place = [&](state::Entity frame) {
             const auto found = FramePlaces.find(frame);
             return found != FramePlaces.end() ? found->second : -1;
@@ -2415,7 +2355,7 @@ struct Writer {
         if (joint.BreakTorque) Put(prim, "physics:breakTorque", "float", *joint.BreakTorque);
         std::vector<std::string> apis;
         for (const auto &l : limits) {
-            // A soft limit's spring is MeshEditor's attribute of its degree of freedom, with angular gains per degree as a drive's.
+            // Store soft springs per degree of freedom with angular gains per degree.
             const auto write = [&](std::string_view dof, float unit) {
                 apis.push_back(std::format("PhysicsLimitAPI:{}", dof));
                 if (l.Min) Put(prim, std::format("limit:{}:physics:low", dof), "float", Unscaled(*l.Min, unit));
@@ -2430,7 +2370,7 @@ struct Writer {
             }
             for (const auto a : l.LinearAxes) write(DofTokens[a], 1.f);
             for (const auto a : l.AngularAxes) write(DofTokens[3u + a], Radians);
-            // Each degree of freedom of a limit of several axes takes its range, and MeshEditor's attribute of the first lists them in order.
+            // Repeat shared ranges per axis and record axis order on the first.
             std::vector<Token> dofs;
             for (const auto a : l.LinearAxes) dofs.push_back({std::string{DofTokens[a]}});
             for (const auto a : l.AngularAxes) dofs.push_back({std::string{DofTokens[3u + a]}});
@@ -2438,7 +2378,6 @@ struct Writer {
         }
         for (const auto &drive : description.Drives) {
             const bool linear = drive.Type == PhysicsDriveType::Linear;
-            // A revolute or prismatic joint's drive along its axis is its angular or linear drive.
             const bool own_axis = axis && drive.Axis == *axis && ((type == "PhysicsRevoluteJoint" && !linear) || (type == "PhysicsPrismaticJoint" && linear));
             const auto dof = own_axis ? std::string{linear ? "linear" : "angular"} : std::string{DofTokens[(linear ? 0u : 3u) + drive.Axis]};
             apis.push_back(std::format("PhysicsDriveAPI:{}", dof));
@@ -2455,7 +2394,6 @@ struct Writer {
         if (!apis.empty()) Apply(prim, apis);
     }
 
-    // The scene's gravity on its physics scene, its colliders, bodies, joints and collision groups.
     void WritePhysics(state::Entity scene) {
         const auto colliders = R.view<const ColliderShape>();
         const auto bodies = R.view<const PhysicsMotion>();
@@ -2484,7 +2422,6 @@ struct Writer {
         for (const auto [e, exclusions] : R.view<const CollisionExclusions>().each()) WriteExclusions(e, exclusions);
     }
 
-    // A node's collision exclusions as filtered pairs of the prim of its body or collider.
     void WriteExclusions(state::Entity e, const CollisionExclusions &exclusions) {
         const auto found = PhysicsPrimPaths.find(e);
         if (found == PhysicsPrimPaths.end()) return Problem("Collision exclusions of nodes without body or collider prims are left out");
@@ -2499,7 +2436,7 @@ struct Writer {
         Bind(prim, "physics:filteredPairs", targets);
     }
 
-    // A compound trigger's nodes and filter, which MeshEditor's relationships hold on its object's prim.
+    // Use custom relationships for compound trigger nodes and filters.
     void WriteTriggerNodes(state::Entity e, const TriggerNodes &trigger) {
         const auto found = Paths.find(e);
         if (found == Paths.end()) return Problem("Compound triggers of objects without prims are left out");
@@ -2513,7 +2450,7 @@ struct Writer {
         if (const auto group = GroupPaths.find(trigger.CollisionFilterEntity); group != GroupPaths.end()) Bind(prim, "mesheditor:triggerFilter", std::array{group->second});
     }
 
-    // The asset path of a sound file, which a package holds as a WAV of the frames playback decodes where the package does not hold its format.
+    // Convert unsupported package audio to WAV from decoded playback frames.
     std::string SoundAssetOf(const std::string &file) {
         static constexpr std::array PackageAudio{".wav", ".mp3", ".m4a"};
         if (!Package || file.contains('[') || std::ranges::contains(PackageAudio, std::filesystem::path{file}.extension().string())) return AssetOf(file);
@@ -2530,7 +2467,7 @@ struct Writer {
         return AssetOf(converted->second);
     }
 
-    // Each object's audio components as custom attributes in MeshEditor's namespace, with vertex references as vertex ordinals of the mesh the object draws.
+    // Write custom audio attributes with mesh-local vertex ordinals.
     void WriteAudio() {
         for (const auto &[e, path] : Paths) {
             const auto *material = R.try_get<const AcousticMaterial>(e);
@@ -2574,7 +2511,6 @@ struct Writer {
                 put_array("modalModes:t60s", "float[]", std::span<const float>{modes->T60s});
                 const auto positions = modes->Positions | std::views::transform(ToFloat3) | std::ranges::to<std::vector>();
                 put_array("modalModes:positions", "point3f[]", std::span<const Float3>{positions});
-                // Shapes are point-major, element i M + m the shape of mode m at sample point i.
                 const auto shapes = modes->Shapes | std::views::join | std::views::transform(ToFloat3) | std::ranges::to<std::vector>();
                 put_array("modalModes:shapes", "vector3f[]", std::span<const Float3>{shapes});
                 const auto vertices = modes->Vertices | std::views::transform(ordinal) | std::ranges::to<std::vector>();
@@ -2583,7 +2519,7 @@ struct Writer {
                 put("modalModes:originalFundamentalFrequency", "float", modes->OriginalFundamentalFreq);
                 put("modalModes:bakedScale", "float3", ToFloat3(modes->BakedScale));
             }
-            // The mass is the one contact dynamics read, which scales the solved mass to the material's density.
+            // Match contact mass by scaling solved mass to material density.
             if (mass) {
                 const double ratio = ModalDensityRatio(R, e);
                 put("massProperties:mass", "double", mass->Mass * ratio);
@@ -2616,10 +2552,8 @@ struct Writer {
         }
     }
 
-    // Each collision system is a collision group of its colliders, which filters the groups of the systems its colliders' filters name.
-    // The load gives a collider the systems of its groups, colliding with the union of the groups they filter.
-    // Where that union differs from a collider's filter, each filter is a group of its colliders instead, which filters the groups of the filters it collides with.
-    // A filter group's MeshEditor attributes hold its filter, with systems by index into the physics scene's list of them.
+    // Group colliders by system when the union of system rules reproduces each filter.
+    // Otherwise group by filter and store explicit system indices into the physics scene.
     void WriteCollisionGroups(const KeptPrims *kept, const std::string &scene_path) {
         const auto filters = R.view<const CollisionFilter>();
         std::set<state::Entity> used_filters;
@@ -2645,14 +2579,13 @@ struct Writer {
                 }
                 if (mode.value_or(CollideMode::All) != filter.Mode || collide != std::set<state::Entity>(filter.CollideSystems.begin(), filter.CollideSystems.end())) return false;
             }
-            // The load makes a filter of each set of groups its colliders are in, which holds no filter name, filter without colliders, second filter of the same systems, or compound trigger's filter.
+            // System groups alone lose filter names, unused filters, duplicate memberships and compound trigger filters.
             std::set<std::set<state::Entity>> memberships;
             for (const auto [e, filter] : filters.each()) {
                 if (!filter.Name.empty() || !used_filters.contains(e) || !memberships.emplace(filter.Systems.begin(), filter.Systems.end()).second) return false;
             }
             return !std::ranges::any_of(R.view<const TriggerNodes>().each(), [](const auto &entry) { return std::get<1>(entry).CollisionFilterEntity != state::Null; });
         }();
-        // A group's entity is its collision system, or its filter where groups are filters.
         auto &group_paths = GroupPaths;
         std::map<state::Entity, std::vector<std::string>> group_colliders;
         for (const auto &[filter, path] : FilteredColliders) {
@@ -2707,7 +2640,7 @@ struct Writer {
                 SetArray(Custom(prim, "collideSystems", "int[]"), std::span<const int32_t>{indices(filter.CollideSystems)});
                 PutCustom(prim, "collideMode", "token", Token{std::string{CollideModeTokens[uint8_t(filter.Mode)]}});
             }
-            // A filter collides with each filter one of whose systems it collides with.
+            // Match a filter if any of its systems permits collision.
             for (const auto [e, filter] : filters.each()) {
                 if (filter.Mode == CollideMode::All) continue;
                 std::set<std::string> paths;
@@ -2719,9 +2652,9 @@ struct Writer {
         }
     }
 
-    // Writes back what the load kept of each prim, at the prim the export wrote for it or at a new prim of its type.
-    // The kept value with its asset paths written as image files are: relative to the stage, or in a package the files it holds, with each other emptied since a package holds only the files it resolves.
-    // `key` is the metadata key, and the dictionary path of an entry below it.
+    // Restore retained properties on the exported prim or create a prim of the preserved type.
+    // Use stage-relative asset paths and clear unresolved package references.
+    // Include nested dictionary paths in metadata keys.
     Value WrittenValue(Value value, std::string_view key = {}) {
         if (value.Type == UsdStorageAsset) {
             for (auto &text : value.Texts) {
@@ -2745,7 +2678,7 @@ struct Writer {
     }
 
     void WriteKept() {
-        std::map<state::Entity, std::string_view> prototype_of; // The class prim of each native prototype's object
+        std::map<state::Entity, std::string_view> prototype_of;
         for (const auto &[subgraph, prototype] : PrototypePaths) {
             for (const auto object : SubgraphObjects(R, subgraph)) prototype_of.emplace(object, prototype);
         }
@@ -2768,7 +2701,7 @@ struct Writer {
         for (const auto &[path, prototype, kept] : entries) {
             const auto rebased = [prototype](const std::string &t) { return Rebased(t, prototype); };
             if (path.empty()) continue;
-            // An entry below a prim the stage does not hold belongs to an object written elsewhere or not at all.
+            // Skip absent parent paths for omitted or relocated objects.
             if (const auto parent = path.substr(0, path.rfind('/')); !parent.empty() && !PrimAt(S, parent)) {
                 Problem(std::format("The kept prim {} has no parent prim and is left out", path));
                 continue;
@@ -2784,7 +2717,7 @@ struct Writer {
                     continue;
                 }
                 const auto attribute = MakeAttribute(prim, name, property.TypeName, property.Custom, property.Uniform);
-                // An attribute that read no value and connects to nothing held a block.
+                // An unconnected, valueless retained attribute represents a block.
                 if (property.Default) SetValue(attribute, WrittenValue(*property.Default));
                 else if (property.Samples.empty() && property.Targets.empty()) Block(attribute);
                 for (const auto &[time, value] : property.Samples) SetValue(attribute, WrittenValue(value), time);
@@ -2797,13 +2730,13 @@ struct Writer {
             }
         }
     }
-    // A kept path, with a path below a native prototype placed below the prototype's class prim.
+    // Resolve prototype-relative paths beneath the class prim.
     static std::string Rebased(const std::string &path, std::string_view prototype) {
         if (path.starts_with('/')) return path;
         return prototype.empty() ? std::string{} : std::format("{}/{}", prototype, path);
     }
 
-    // The variant a mesh selects: the active one, or else the one that binds the mesh's own materials.
+    // Prefer the active variant or the one matching the mesh's own materials.
     std::optional<uint32_t> SelectionOf(state::Entity mesh_entity) const {
         const auto *variants = R.try_get<const ::MaterialVariants>(state::Document);
         const auto *mappings = R.try_get<const MaterialVariantMappings>(mesh_entity);
@@ -2820,7 +2753,7 @@ struct Writer {
         }
         return {};
     }
-    // Whether the selected variant binds the primitive's material, which a binding outside the variant set would override.
+    // Avoid overriding the selected variant with an external binding.
     bool VariantBound(state::Entity mesh_entity, size_t primitive) const {
         const auto selection = SelectionOf(mesh_entity);
         if (!selection) return false;
@@ -2831,7 +2764,6 @@ struct Writer {
     static std::string SubsetName(size_t slot) { return std::format("subset_{}", slot); }
     static std::string BindingPath(const std::string &gprim, size_t slot) { return slot == 0u ? gprim : gprim + "/" + SubsetName(slot); }
 
-    // Characters that USD excludes from a variant name become underscores.
     static std::string VariantName(std::string_view name) {
         auto variant = std::string{name};
         for (auto &c : variant) {
@@ -2840,7 +2772,7 @@ struct Writer {
         return variant;
     }
 
-    // A glTF document-wide name takes the form "set/variant", with materialVariant as the default set.
+    // Interpret glTF names as set/variant with default set materialVariant.
     static std::pair<std::string, std::string> VariantOf(std::string_view name) {
         const auto slash = name.find('/');
         if (slash == std::string_view::npos) return {"materialVariant", VariantName(name)};
@@ -2850,7 +2782,6 @@ struct Writer {
     void WriteVariants() {
         const auto *variants = R.try_get<const ::MaterialVariants>(state::Document);
         if (!variants || variants->Names.empty()) return;
-        // A load names each variant "set/variant", in name order.
         if (!std::ranges::is_sorted(variants->Names) || std::ranges::any_of(variants->Names, [](const std::string &name) {
                 const auto [set, variant] = VariantOf(name);
                 return name != std::format("{}/{}", set, variant);
@@ -2863,7 +2794,7 @@ struct Writer {
             const auto *mappings = R.try_get<const MaterialVariantMappings>(mesh_entity);
             if (!mappings) continue;
             const auto prim = *PrimAt(S, job.Geometry);
-            // The prim each primitive's material binds on: the gprim for the first, and its subset for each other.
+            // Bind the first primitive on the gprim and others on subsets.
             std::vector<std::string> subsets(mappings->DefaultMaterials.size());
             for (size_t p = 0; p < subsets.size(); ++p) {
                 if (auto subset = BindingPath(job.Geometry, p); PrimAt(S, subset)) subsets[p] = std::move(subset);
@@ -2880,7 +2811,7 @@ struct Writer {
                 for (uint32_t p = 0; p < mappings->Mappings.size() && p < subsets.size(); ++p) {
                     if (v >= mappings->Mappings[p].size() || !mappings->Mappings[p][v] || subsets[p].empty()) continue;
                     const auto target = p == 0 ? in_variant : OverChild(in_variant, SubsetName(p));
-                    // A variant's display material is the gprim's own color, which a binding without targets selects.
+                    // Use an empty binding for the display color variant.
                     const auto material = *mappings->Mappings[p][v];
                     if (DisplayColorOf(material)) Bind(target, "material:binding", {});
                     else Bind(target, "material:binding", std::array{MaterialPath(material, mesh_entity)});
@@ -2989,7 +2920,7 @@ struct Writer {
         }
     }
 
-    // The record's vertex ordinal of each vertex handle, empty when the handles are the ordinals.
+    // Omit the handle map when vertex handles equal ordinals.
     static std::vector<uint32_t> OrdinalsOf(const Mesh &mesh, uint32_t bound) {
         if (bound == mesh.VertexCount()) return {};
         std::vector<uint32_t> ordinals(bound, InvalidOffset);
@@ -2998,7 +2929,6 @@ struct Writer {
         return ordinals;
     }
 
-    // Writes the record's points, faces, normals, coordinates, colors and attributes, each array filled in place in the stage.
     void WriteMeshData(PrimSpec prim, state::Entity mesh_entity, uint32_t store_id, bool cage) {
         const auto &meshes = R.Resources.get<const MeshStore>();
         const auto &arenas = meshes.Arenas();
@@ -3006,7 +2936,7 @@ struct Writer {
         const Mesh mesh{meshes, store_id};
         const auto &c = mesh.GetConnectivity();
         const auto vertex_count = mesh.VertexCount(), face_count = mesh.FaceCount();
-        // Points, with the record's bounds as the extent.
+        // Use record bounds for extent.
         vec3 lo{std::numeric_limits<float>::max()}, hi{-std::numeric_limits<float>::max()};
         const auto points = Attr(prim, "points", "point3f[]");
         FillArray<Float3>(points, vertex_count, [&](std::span<Float3> out) {
@@ -3022,12 +2952,10 @@ struct Writer {
         const auto handle_bound = arenas.Vertices.HandleBound(record.Vertices);
         const auto ordinals = OrdinalsOf(mesh, handle_bound);
         const auto ordinal = [&](uint32_t handle) { return ordinals.empty() ? handle : ordinals[handle]; };
-        // The vertex handle of each point the prim holds, in the order of its points.
         std::vector<uint32_t> point_vertices;
         point_vertices.reserve(vertex_count);
         for (const auto v : mesh.vertices()) point_vertices.push_back(*v);
         const auto corners = arenas.FaceCorners.Buffer.GetSpan<uint32_t>();
-        // The output corner of each face corner handle.
         const auto corner_bound = arenas.FaceCorners.HandleBound(record.FaceCorners);
         std::vector<uint32_t> corner_index(corner_bound, InvalidOffset);
         uint32_t corner_count = 0;
@@ -3035,7 +2963,6 @@ struct Writer {
             const auto range = c.FaceRange(*f);
             for (auto h = range.x; h < range.y; ++h) corner_index[h] = corner_count++;
         }
-        // Visits each face corner's output corner and handle, in face order.
         const auto each_corner = [&](auto &&visit) {
             for (const auto f : mesh.faces()) {
                 const auto range = c.FaceRange(*f);
@@ -3054,13 +2981,13 @@ struct Writer {
                 each_corner([&](uint32_t i, uint32_t h) { out[i] = int32_t(ordinal(corners[c.HalfedgeAddress(h).Value()])); });
             });
         } else if (mesh.EdgeCount()) {
-            // Loose edges export as linear curves, each a run of edges that continue from the last one's end.
+            // Group connected loose edges into linear curves.
             PutToken(prim, "type", "linear");
             std::vector<int32_t> counts;
             std::vector<uint32_t> curve_points;
             std::vector<std::array<uint32_t, 2>> ends;
             for (const auto e : mesh.edges()) ends.push_back(EdgeEnds(mesh, corners, *e));
-            // Edges run along their curves one way, which the most links between consecutive edges give.
+            // Choose the direction with the most consecutive links.
             uint32_t forward = 0, backward = 0;
             for (size_t k = 1; k < ends.size(); ++k) {
                 forward += ends[k - 1][1] == ends[k][0];
@@ -3077,7 +3004,7 @@ struct Writer {
                 ++counts.back();
                 curve_points.push_back(b);
             }
-            // Runs that each end where they start, past two other points, are closed curves, which periodic curves hold without the repeated point.
+            // Write closed runs with at least three points as periodic curves without the repeated endpoint.
             const auto run_starts = [&] {
                 std::vector<uint32_t> starts{0u};
                 for (const auto count : counts) starts.push_back(starts.back() + uint32_t(count));
@@ -3105,7 +3032,6 @@ struct Writer {
             }
         }
         const bool polygons = face_count > 0 && !cage;
-        // The authored normals of points and curves, at their points.
         if (const auto normals = arenas.PointNormals.Get(record.PointNormals); face_count == 0 && record.HasAuthoredNormals && normals.size() == vertex_count) {
             const auto attribute = Attr(prim, "normals", "normal3f[]");
             SetMetadata(attribute, "interpolation", ScalarValue(Token{"vertex"}));
@@ -3113,7 +3039,7 @@ struct Writer {
                 for (size_t i = 0; i < point_vertices.size(); ++i) out[i] = ToFloat3(normals[ordinal(point_vertices[i])]);
             });
         }
-        // Normals at the face corners, unless every face shades flat.
+        // Use corner normals unless all faces are flat.
         const auto sharpness = arenas.FaceSharpness.Buffer.GetSpan<uint8_t>();
         bool all_flat = polygons;
         for (const auto f : mesh.faces()) {
@@ -3128,7 +3054,7 @@ struct Writer {
             const auto triangle_corners = meshes.GetTriangleCorners(store_id);
             const auto normals_attribute = Attr(prim, "normals", "normal3f[]");
             SetMetadata(normals_attribute, "interpolation", ScalarValue(Token{"faceVarying"}));
-            // A source's authored normals write back as they were authored.
+            // Preserve authored source normals.
             if (pending) {
                 FillArray<Float3>(normals_attribute, corner_count, [&](std::span<Float3> out) { std::ranges::transform(authored->Corners, out.begin(), ToFloat3); });
             } else {
@@ -3137,8 +3063,8 @@ struct Writer {
                 });
             }
         }
-        // MeshEditor's attributes hold the record's shading, which the load takes in place of deriving it from the normals: its flat faces, the corners whose edges from their previous corners are sharp, its custom corner normals and whether its normals are authored.
-        // Authored normals the record has not encoded yet derive the same shading again.
+        // Custom attributes override normal-derived shading on import with flat faces, sharp incoming edges, corner normals and authored status.
+        // Pending authored normals reconstruct the same shading.
         if (polygons && !pending) {
             const auto edge_sharpness = arenas.EdgeSharpness.Buffer.GetSpan<uint8_t>();
             std::vector<int32_t> flat_faces, sharp_corners;
@@ -3155,7 +3081,7 @@ struct Writer {
                 SetArray(Custom(prim, "flatFaces", "int[]"), std::span<const int32_t>{flat_faces});
                 if (!sharp_corners.empty()) SetArray(Custom(prim, "sharpEdges", "int[]"), std::span<const int32_t>{sharp_corners});
                 if (!record.HasAuthoredNormals) PutCustom(prim, "authoredNormals", "bool", false);
-                // Custom corner normals a load holds until the base normals derive write as it holds them.
+                // Preserve custom corner normals pending base-normal derivation.
                 const auto held = authored ? std::span<const CustomNormal>{authored->Offsets} : std::span<const CustomNormal>{};
                 if (!held.empty() || record.CustomNormals.Count) {
                     const auto offsets = arenas.CustomNormals.View(record.CustomNormals);
@@ -3173,14 +3099,14 @@ struct Writer {
             SetMetadata(attribute, "interpolation", ScalarValue(Token{std::string{interpolation}}));
             return attribute;
         };
-        // Tangents at the face corners, with the bitangent's handedness as the fourth component.
+        // Store bitangent handedness in the fourth tangent component.
         if (polygons && record.CornerTangents.Count) {
             const auto view = arenas.CornerTangents.View(record.CornerTangents);
             FillArray<Float4>(primvar("tangents", "float4[]", "faceVarying"), corner_count, [&](std::span<Float4> out) {
                 each_corner([&](uint32_t i, uint32_t h) { out[i] = {view[h].x, view[h].y, view[h].z, view[h].w}; });
             });
         }
-        // Texture coordinate sets with V down, as primvars of the names the materials read.
+        // Name V-down primvars to match material reads.
         auto materials = MaterialsOf(mesh_entity, store_id);
         if (const auto plan = Geometries.find(mesh_entity); plan != Geometries.end()) materials.append_range(plan->second.Materials);
         for (uint32_t set = 0; set < MeshStore::MaxUvSets; ++set) {
@@ -3194,12 +3120,11 @@ struct Writer {
                     break;
                 }
             }
-            // Doubles hold 1 - v exactly, so the load's flip reads back each float.
+            // Compute 1 - v in double for exact float recovery on import.
             FillArray<Double2>(primvar(name, "texCoord2d[]", "faceVarying"), corner_count, [&](std::span<Double2> out) {
                 each_corner([&](uint32_t i, uint32_t h) { out[i] = {view[h].x, 1.0 - view[h].y}; });
             });
         }
-        // The first color set as the display color and opacity.
         if (record.CornerColors.Count || record.VertexColors.Count) {
             const bool corner = record.CornerColors.Count != 0;
             const auto view = corner ? arenas.CornerColors.View(record.CornerColors) : arenas.VertexColors.View(record.VertexColors);
@@ -3214,7 +3139,7 @@ struct Writer {
             FillArray<Float3>(primvar("displayColor", "color3f[]", corner ? "faceVarying" : "vertex"), count, [&](std::span<Float3> out) { fill([&](uint32_t i, vec4 color) { out[i] = {color.x, color.y, color.z}; }); });
             FillArray<float>(primvar("displayOpacity", "float[]", corner ? "faceVarying" : "vertex"), count, [&](std::span<float> out) { fill([&](uint32_t i, vec4 color) { out[i] = color.w; }); });
         }
-        // MeshEditor's attribute holds the point pairs of the edges of a mesh with faces that bound no face.
+        // Store loose edges as custom point pairs on meshes with faces.
         std::vector<uint32_t> loose_edges;
         if (face_count) {
             for (const auto e : mesh.edges()) {
@@ -3230,9 +3155,8 @@ struct Writer {
                 }
             });
         }
-        // Named attributes as primvars of their domain's interpolation, except a cage's crease and hole attributes, which its subdivision attributes hold, and element sets, which GeomSubsets hold.
-        // USD has no edge interpolation, so an edge attribute is a face-varying primvar holding at each corner the value of the edge to it from the previous corner, which MeshEditor's attribute lists.
-        // MeshEditor's attribute beside the loose edges holds an edge attribute's value at each loose edge.
+        // Write named attributes as primvars except for subdivision creases, holes and GeomSubsets.
+        // USD lacks edge interpolation, so store incoming edge values per corner and loose-edge values separately.
         std::vector<Token> edge_primvars;
         const auto plan = Geometries.find(mesh_entity);
         const auto *element_sets = plan != Geometries.end() ? &plan->second.ElementSets : nullptr;
@@ -3285,11 +3209,9 @@ struct Writer {
                         each_corner([&](uint32_t i, uint32_t h) { write(i, values[h]); });
                     }
                 };
-                // Writes the `n` values `each` visits to the attribute `at` makes of the values' type.
                 const auto put = [&](auto &&at, size_t n, auto &&each) {
                     if constexpr (std::same_as<T, float>) FillArray<float>(at("float[]"), n, [&](std::span<float> out) { each([&](uint32_t i, float v) { out[i] = v; }); });
                     else if constexpr (std::same_as<T, vec2>) FillArray<Float2>(at("float2[]"), n, [&](std::span<Float2> out) { each([&](uint32_t i, vec2 v) { out[i] = {v.x, v.y}; }); });
-                    // The display color primvar takes its schema's color type.
                     else if constexpr (std::same_as<T, vec3>) FillArray<Float3>(at(name == "displayColor" ? "color3f[]" : "float3[]"), n, [&](std::span<Float3> out) { each([&](uint32_t i, vec3 v) { out[i] = ToFloat3(v); }); });
                     else if constexpr (std::same_as<T, vec4>) FillArray<Float4>(at("float4[]"), n, [&](std::span<Float4> out) { each([&](uint32_t i, vec4 v) { out[i] = {v.x, v.y, v.z, v.w}; }); });
                     else if constexpr (std::same_as<T, int32_t>) FillArray<int32_t>(at("int[]"), n, [&](std::span<int32_t> out) { each([&](uint32_t i, int32_t v) { out[i] = v; }); });
@@ -3304,11 +3226,10 @@ struct Writer {
         });
         if (!edge_primvars.empty()) SetArray(Custom(prim, "edgePrimvars", "token[]"), std::span<const Token>{edge_primvars});
     }
-    // The material of each primitive of the record.
     std::vector<state::Entity> MaterialsOf(state::Entity mesh_entity, uint32_t store_id) const {
         const auto &meshes = R.Resources.get<const MeshStore>();
         auto indices = meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(store_id).PrimitiveMaterials);
-        // A cook that keeps no primitive table draws with its source's.
+        // Reuse source primitives when cooking omits the primitive table.
         if (const auto nodes = graph::NodesOf(R, mesh_entity); indices.empty() && !nodes.empty()) {
             if (const auto *source = R.try_get<const graph::SourceState>(nodes.front())) indices = meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(source->StoreId).PrimitiveMaterials);
         }
@@ -3320,7 +3241,6 @@ struct Writer {
         return materials;
     }
 
-    // Binds each primitive's material: the first on the mesh, and each other on a subset of its faces.
     void WriteSubsets(PrimSpec prim, const std::string &path, state::Entity mesh_entity, uint32_t store_id) {
         const auto materials = MaterialsOf(mesh_entity, store_id);
         if (materials.empty()) return;
@@ -3347,7 +3267,7 @@ struct Writer {
             PutToken(subset, "familyName", "materialBind");
             PutArray(subset, "indices", "int[]", std::span<const int32_t>{faces[p]});
             if (!VariantBound(mesh_entity, p)) BindMaterial(subset, materials[p], mesh_entity);
-            // A gprim holds one sidedness, so MeshEditor's attribute holds the sidedness of a subset whose material's differs from it.
+            // Preserve differing subset sidedness separately because each gprim has one doubleSided value.
             if (DoubleSided(materials[p]) != DoubleSided(materials.front())) PutCustom(subset, "doubleSided", "bool", DoubleSided(materials[p]));
         }
     }
@@ -3355,7 +3275,6 @@ struct Writer {
 
 std::expected<std::vector<std::string>, std::string> Save(const std::filesystem::path &path, const state::Registry &r, std::span<const graph::BakedMaterial> baked, std::map<state::Entity, uint32_t> cages) {
     const bool package = path.extension() == ".usdz";
-    // A package's stage and files go to a directory of their own, which the package then holds.
     std::error_code error;
     const auto dir = package ? std::filesystem::temp_directory_path() / std::format("MeshEditorUsdz{}", std::hash<std::string>{}(path.string())) : path.parent_path();
     if (package) {
@@ -3372,16 +3291,15 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     if (const auto *animations = r.try_get<const Animations>(state::Document); animations && animations->Names.size() > 1u) w.Problem("Animations other than the active one are left out");
     if (r.view<const ::Scene>().size() > 1u) w.Problem("Scenes other than the active one are left out");
     SetMetadata(root, "upAxis", ScalarValue(Token{"Y"}));
-    // A time code is a frame number, so the stage's range is the timeline's.
+    // Use frame numbers as time codes and the timeline as stage range.
     for (const auto &[key, value] : std::initializer_list<std::pair<std::string_view, double>>{{"metersPerUnit", 1}, {"kilogramsPerUnit", 1}, {"timeCodesPerSecond", range.Fps}, {"framesPerSecond", range.Fps}, {"startTimeCode", double(range.StartFrame)}, {"endTimeCode", double(range.EndFrame)}}) SetMetadata(root, key, ScalarValue(value));
-    // Objects plan parents first, in scene order, then the prototypes their instances reference.
     const auto scene = FrameScene(r);
     std::vector<state::Entity> roots;
     for (const auto e : ::Children{&r, state::Null}) {
         if (InScene(r, e, scene) && !w.Skipped(e)) roots.push_back(e);
     }
     w.FindPhysicsFrames();
-    // A mesh's color set multiplies into each material it binds, in every variant.
+    // Include the mesh color set in every material variant.
     for (const auto [e, evaluated] : r.view<const EvaluatedMesh>().each()) {
         const auto &record = r.Resources.get<const MeshStore>().Get(evaluated.StoreId);
         if (!record.CornerColors.Count && !record.VertexColors.Count) continue;
@@ -3394,12 +3312,11 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     for (const auto e : roots) w.Plan(e, "");
     w.PlanPrototypes();
     w.PlanGeometrySources();
-    // Sibling prims take their objects' scene order, which is the order a load links them in, though a skeleton writes before the meshes it skins.
-    // A load makes the prototypes' objects before the others, and meets them where their instances stand, so they define after the scene's objects.
+    // Preserve sibling order while defining skeletons before bound meshes.
+    // Define prototypes after scene objects because import encounters them through instances.
     std::vector<const Writer::Job *> ordered;
     for (const auto &job : w.Jobs) ordered.push_back(&job);
     std::ranges::stable_sort(ordered, {}, [&](const Writer::Job *job) { return !InScene(r, job->Entity, scene); });
-    // A skinned mesh writes after the skeletons it binds to.
     std::vector<const Writer::Job *> skinned;
     for (const auto *job : ordered) {
         DefinePrim(stage, job->Path, "");
@@ -3410,7 +3327,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
         else w.Write(*job);
     }
     for (const auto *job : skinned) w.Write(*job);
-    // Native prototypes are classes, which a load visits only through the instances that reference them.
+    // Native prototype classes import only through references.
     if (!w.PrototypePaths.empty()) SetSpecifier(*PrimAt(stage, "/Prototypes"), UsdSpecifierClass);
     for (const auto &[subgraph, prototype] : w.PrototypePaths) SetSpecifier(*PrimAt(stage, prototype), UsdSpecifierClass);
     w.WriteDome(scene);
@@ -3426,7 +3343,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     w.WriteKept();
     if (!roots.empty()) {
         SetMetadata(root, "defaultPrim", ScalarValue(Token{w.Paths.at(roots.front()).substr(1u)}));
-        // MeshEditor's attributes of the default prim hold the names of the scene and its active animation.
+        // Preserve scene and active animation names on the default prim.
         const auto default_prim = *PrimAt(stage, w.Paths.at(roots.front()));
         if (const auto *name = r.try_get<const Name>(scene)) w.PutCustom(default_prim, "scene", "string", name->Value);
         if (const auto *animations = r.try_get<const Animations>(state::Document); animations && animations->Active < animations->Names.size()) w.PutCustom(default_prim, "animation", "string", animations->Names[animations->Active]);
@@ -3449,7 +3366,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
 
 std::expected<std::vector<std::string>, std::string> SaveStage(const std::filesystem::path &path, state::Registry &r, std::span<const graph::BakedMaterial> baked) {
     const profile::CpuScope scope{"SaveStage"};
-    // A refining Subdivision Surface refines its input's record in place, so the stage reads its cage from the input's kept state.
+    // Recover the cage from retained input geometry because subdivision refines in place.
     std::vector<state::Entity> meshes, nodes;
     for (const auto [mesh_entity, _] : r.view<const graph::GeometryGraph>().each()) {
         if (const auto node = SubdivisionOf(r, mesh_entity); node != state::Null && r.get<const graph::SubdivisionSurface>(node).Levels > 0) meshes.push_back(mesh_entity);

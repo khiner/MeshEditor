@@ -89,7 +89,7 @@ kernel void RayReconstruct(
         if (g.z >= 4.0f) {
             const float3 v = view.ScreenPixelScale < 0.0f ? transpose(view.ViewRotation.Unpack()) * float3(0, 0, 1) : normalize(float3(view.CameraPosition) - world);
             if (TraceExtraLobes) {
-                // Each sample weighs by the sum of the ray's lobe values, and carries their color relative to the ray's weight.
+                // Weight samples by summed ray lobe values and normalize their color by the ray weight.
                 const float3 total = closure_weight.read(pixel).rgb;
                 const DeferredRay ray = DeferredLobes(view, pc.Lobe, pixel, g, v, closure_weight, closure_normal, coat_weight, coat_normal, diffuse_transmission_weight, sheen_weight);
                 constexpr float3 Average(1.0f / 3.0f);

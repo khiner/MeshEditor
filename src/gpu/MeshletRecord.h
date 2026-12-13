@@ -2,10 +2,9 @@
 
 #include "gpu/Types.h"
 
-// IDs reference triangles, edges, or vertices.
+// IDs reference triangles, edges or vertices.
 // Vertex references refer to corners for triangles and to vertices otherwise.
 // Procedural triangle soups use absolute index slots.
-// Primitive, GroupIndex, and RefinedGroup reference render sets.
 // Payload offsets are relative to owner ranges, and InvalidOffset denotes absence.
 // Coarse clusters omit source elements, and lines and points omit local triangles.
 struct MeshletRecord {

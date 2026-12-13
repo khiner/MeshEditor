@@ -90,8 +90,7 @@ namespace {
 using SteadyClock = std::chrono::steady_clock;
 double ElapsedMs(SteadyClock::time_point begin) { return std::chrono::duration<double, std::milli>(SteadyClock::now() - begin).count(); }
 
-// Skip a frame when every drawable is in flight.
-// Returns the serial of the presented frame, or zero.
+// Return the frame serial or zero if every drawable is in flight.
 uint64_t RenderAndPresentFrame(const mtl::Context &ctx, mtl::ImGuiRenderer &ui, CA::MetalLayer *layer, ImDrawData *draw_data) {
     const mtl::AutoreleaseScope native_scope;
     const profile::CpuScope scope{"ImGuiRenderSubmit"};
@@ -118,7 +117,7 @@ enum class FontFamily {
     Count
 };
 
-constexpr float FontAtlasScale = 2; // Supersample the font atlas for sharper text.
+constexpr float FontAtlasScale = 2;
 void AddFont(FontFamily family, const std::string_view font_file) {
     static const auto FontsPath = Paths::Res() / "fonts";
     static constexpr auto PixelsForFamily = [] {
@@ -154,7 +153,7 @@ std::set<std::string> ReadExtensionsUsed(const fs::path &path) {
     if (!f) return {};
     const std::string json = [&] {
         if (path.extension() != ".glb") return std::string{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-        // GLB: 12-byte container header, then 8-byte chunk header (length, type), then JSON bytes.
+        // GLB stores JSON after a 12-byte file header and an 8-byte chunk header containing length and type.
         char header[20];
         if (!f.read(header, sizeof(header)) || std::memcmp(header, "glTF", 4) != 0) return std::string{};
         uint32_t chunk_len{}, chunk_type{};
@@ -183,7 +182,7 @@ std::set<std::string> ReadExtensionsUsed(const fs::path &path) {
     return result;
 }
 
-// Collect every glTF and USD file under root, preserving files with duplicate stems in variant directories.
+// Preserve duplicate file stems across variant directories.
 std::vector<Sample> CollectSamples(const fs::path &root) {
     if (!fs::is_directory(root)) return {};
     std::vector<Sample> samples;
@@ -199,10 +198,8 @@ std::vector<Sample> CollectSamples(const fs::path &root) {
     return samples;
 }
 
-// Mirror root while collapsing redundant directory levels:
-// Merge an empty directory with its single child (AnimatedCube/glTF/ -> AnimatedCube/).
-// Flatten a directory with one file whose stem repeats the directory name (AnimatedCube/AnimatedCube.gltf -> AnimatedCube.gltf).
-// Preserve directories that contain multiple format variants.
+// Collapse single-child directories and single files named after their directory.
+// Preserve directories with multiple format variants.
 SampleTree BuildSampleTree(const fs::path &root) {
     SampleTree tree;
     for (auto &s : CollectSamples(root)) {
@@ -237,7 +234,7 @@ SampleTree BuildSampleTree(const fs::path &root) {
     return tree;
 }
 
-// The File menu's sample-asset trees, scanned once off-thread at startup.
+// Scan File menu samples once at startup on a worker thread.
 struct SampleTrees {
     SampleTree Examples, Benchmarks, SampleAssets, Physics, PhysicalAudio, UsdAssets, UsdMuseum, MaterialX;
     std::set<std::string> SampleAssetsExtensions;
@@ -277,13 +274,12 @@ std::future<SampleTrees> SampleTreesFuture;
 
 using project::Session;
 
-// Applies the action, whose settle takes a view setup it asks for before the next one reads or overrides the view.
+// Apply pending view changes before the next action reads or overrides them.
 void Perform(state::Registry &r, auto action) {
     action::Post(std::move(action));
     Session(r).ApplySteps();
 }
 
-// Finish GPU work and stop playback before modifying scene structure.
 void QuiesceScene(state::Registry &r) {
     WaitForRender(r);
     const auto &playback = r.get<const TimelinePlayback>(state::Document);
@@ -293,7 +289,7 @@ void QuiesceScene(state::Registry &r) {
 constexpr std::string_view ProjectExt{".project"}, ActionsExt{".actions"};
 fs::path HeadlessDirectory;
 #ifdef VALIDATE_ACTIONS
-// The headless engine's ImGui renderer, which draws the validation images.
+// Use the headless ImGui renderer for validation captures.
 mtl::ImGuiRenderer *HeadlessValidationRenderer{};
 #endif
 uint64_t RestoreGeneration{};
@@ -319,8 +315,7 @@ bool SaveWorkspace(state::Registry &r, bool force = true) {
 }
 
 bool UiGestureSettled(const ImGuiWindow *frame_focus) {
-    // Dock decorations can still show the old focus when menus or widgets change it during the frame.
-    // A closed menu leaves focus on its undrawn popup for one frame until ImGui refocuses under it.
+    // Dock decorations can lag focus changes by a frame, including when ImGui restores focus after a popup closes.
     const auto *focus = GImGui->NavWindow;
     if (focus != frame_focus || (focus && !focus->Active) || GImGui->ActiveId || GImGui->ActiveIdPreviousFrame || !GImGui->OpenPopupStack.empty() || GImGui->MovingWindow || GImGui->DragDropActive) return false;
     const auto &io = GetIO();
@@ -516,7 +511,7 @@ void DrawStylePanel(state::Registry &r, Panel &panel) {
     End();
 }
 
-// A whole number prints without decimals, any other value in its shortest form, and both carry the unit symbol.
+// Append the unit to the shortest representation, omitting decimals for whole numbers.
 void FormatBound(std::span<char> out, double value, FieldUnit unit) {
     snprintf(out.data(), out.size(), value == std::floor(value) ? "%.0f%s" : "%g%s", value, UnitSymbol(unit).data());
 }
@@ -534,7 +529,7 @@ void DrawFieldTypeLine(const char *type, const FieldSpec *spec) {
     Text("Type: %s | Range: %c%s, %s%c", type, spec->HasMin() ? '[' : '(', lo, hi, spec->HasMax() ? ']' : ')');
 }
 
-// Draws after every other panel, so it describes the item hovered in this frame.
+// Draw last to report the current frame's hovered item.
 void DrawInfoPanel(state::Registry &r, Panel &panel) {
     const auto info = std::exchange(ui::Hovered, {});
     if (!panel.Visible) return;
@@ -556,12 +551,12 @@ void DrawInfoPanel(state::Registry &r, Panel &panel) {
     End();
 }
 
-// The viewport's panel shows the viewport's name under an ImGui ID its entity keeps.
+// Keep the ImGui ID stable across viewport renames.
 std::string ViewportPanelName(const state::Registry &r, state::Entity viewport) {
     return std::format("{}###Viewport{}", GetName(r, viewport), state::Index(viewport));
 }
 
-// The viewport panel under the mouse becomes the active viewport while no gesture, button, or popup holds the input.
+// Activate the hovered viewport only when gestures, buttons and popups are idle.
 void FollowHoveredViewport(state::Registry &r) {
     const auto &frame = r.Resources.get<const FrameState>();
     if (frame.MeshDrag || frame.BoxDrag || r.get<const GizmoInteraction>(state::Document).IsUsing()) return;
@@ -577,7 +572,6 @@ void FollowHoveredViewport(state::Registry &r) {
     if (it != viewports.end()) r.replace_if_changed(state::Document, ActiveViewport{*it});
 }
 
-// A viewport panel open this frame, with its content size.
 struct OpenPanel {
     state::Entity Entity;
     uvec2 Extent;
@@ -591,7 +585,7 @@ void DrawPanel(const char *name, auto &&draw) {
     const profile::CpuScope scope{name};
     draw();
 }
-constexpr const char *ViewportPanels{"Viewports"}; // The scope every viewport panel is timed under
+constexpr const char *ViewportPanels{"Viewports"};
 
 EditorPanelsFrame BeginEditorPanels(
     state::Registry &r, const mtl::Context &ctx, CA::MetalLayer *layer,
@@ -650,11 +644,11 @@ EditorPanelsFrame BeginEditorPanels(
     const bool closable = viewports.size() > 1;
     EditorPanelsFrame frame;
     for (const auto viewport : viewports) DrawPanel(ViewportPanels, [&] {
-        // A panel in an unselected dock tab draws nothing, so its viewport does no work this frame.
+        // Skip rendering for hidden dock tabs.
         r.edit<Viewport>(viewport).Shown = false;
         if (!r.get<const ViewportPanel>(viewport).Open) return;
         const auto name = ViewportPanelName(r, viewport);
-        // A panel ImGui has never seen opens as a tab beside the active viewport's panel, or in the central dock node before that panel exists.
+        // Dock new panels beside the active viewport or in the central dock node if it has no panel yet.
         if (const auto id = ImHashStr(name.c_str()); !FindWindowByID(id) && !FindWindowSettingsByID(id)) {
             const auto *beside = viewport == active ? nullptr : FindWindowByName(ViewportPanelName(r, active).c_str());
             const auto *central = DockBuilderGetCentralNode(dockspace_id);
@@ -681,7 +675,7 @@ EditorPanelsFrame BeginEditorPanels(
     return frame;
 }
 
-// Inserts each open viewport panel's image beneath the overlay its panel drew, after the frame's renders are submitted.
+// Insert submitted viewport images beneath existing panel overlays.
 void DisplayViewportPanels(state::Registry &r, const EditorPanelsFrame &frame) {
     const auto active = FindActiveViewport(r);
     for (const auto &panel : frame.Viewports) DrawPanel(ViewportPanels, [&] {
@@ -695,7 +689,7 @@ void DisplayViewportPanels(state::Registry &r, const EditorPanelsFrame &frame) {
 
 #ifdef DEBUG_BUILD
 
-// A hash of every vertex, index and command the draw data holds, equal across frames whose UI is identical.
+// Include vertices, indices and draw commands when comparing UI frames.
 uint64_t DrawDataHash(const ImDrawData *draw_data) {
     uint64_t hash = 0;
     const auto mix = [&](const void *data, size_t bytes) { hash = hash * 0x9E3779B97F4A7C15ull + std::hash<std::string_view>{}({static_cast<const char *>(data), bytes}); };
@@ -727,7 +721,6 @@ fs::path WriteValidationImage(const mtl::Context &ctx, std::string_view name, co
     return out ? path : fs::path{};
 }
 
-// Renders the UI into the image and returns once the render completes.
 void RenderAppImage(const mtl::Context &ctx, mtl::ImGuiRenderer &ui, ImDrawData *draw_data, mtl::Texture &image) {
     const mtl::AutoreleaseScope native_scope;
     const mtl::Extent2D extent{
@@ -753,7 +746,7 @@ void RenderAppImage(const mtl::Context &ctx, mtl::ImGuiRenderer &ui, ImDrawData 
     }
 }
 
-// An ImGui context sharing the live context's font atlas, whose draw data the live renderer draws.
+// Share the live font atlas and renderer with the offscreen context.
 struct ValidationUi {
     ImGuiContext *LiveImGui{ImGui::GetCurrentContext()}, *Gui{};
     ImPlotContext *LiveImPlot{ImPlot::GetCurrentContext()}, *Plot{};
@@ -968,7 +961,7 @@ struct ValidationEngine {
 };
 
 } // namespace
-// One offscreen engine restores by replay and then cold from the stored state, each compared with the live session before the next.
+// Reuse one offscreen engine to compare replay and cold restore separately against the live session.
 struct ValidationSession {
     ValidationEngine Restored;
     mtl::Texture Live;
@@ -1054,7 +1047,6 @@ struct ValidationResult {
     RestoreTimings Timings;
 };
 
-// Restores the live history into the engine and draws its UI with the live context's renderer.
 ValidationResult RestoreForValidation(
     ValidationEngine &engine, const mtl::Context &ctx, mtl::ImGuiRenderer &ui, const ValidationInputs &inputs, const store::History &live, bool replay
 ) {
@@ -1097,7 +1089,7 @@ ValidationResult RestoreForValidation(
     ConvergeViewportImages(restored);
     timings.ResetMs += reset_ms;
     auto *draw_data = RenderValidationApp(restored, inputs);
-    // The restored UI drew its material preview, which a viewport submission renders.
+    // Submit a viewport frame to render the restored material preview.
     SubmitMaterialPreview(restored);
     WaitForRender(restored);
     RenderAppImage(ctx, ui, draw_data, engine.App);
@@ -1121,7 +1113,7 @@ void RequireEqual(const store::History &live, std::string_view what, std::span<c
     }
 }
 
-// Compares the restored engine's app and viewport images with the live ones, naming a divergence by `restore`.
+// Identify image differences by restore method for both the window and the viewport.
 void CompareValidationImages(state::Registry &r, ValidationSession &session, std::string_view restore) {
     const mtl::AutoreleaseScope native_scope;
     const auto &ctx = r.Resources.get<const mtl::Context>();
@@ -1171,7 +1163,7 @@ void CompareValidationImages(state::Registry &r, ValidationSession &session, std
     }
 }
 
-// State replay remains exact; images containing ray-traced viewports can have different temporal history.
+// Compare state exactly even when ray-traced images differ due to temporal history.
 void ValidateRoundTrip(
     state::Registry &r, CA::MetalLayer *layer,
     ImDrawData *draw_data, std::unique_ptr<ValidationSession> &session, mtl::ImGuiRenderer &ui, uint64_t presented_frame = 0u
@@ -1275,7 +1267,6 @@ bool FrameScene(state::Registry &r, state::Entity viewport, float aspect_ratio) 
     if (!persp) return true;
 
     const vec3 right = cam.Orientation * vec3{1, 0, 0}, up = cam.Orientation * vec3{0, 1, 0}, away = cam.Forward();
-    // Half the real frustum tangents, so a vertex reaching the (narrower) edge only fills the middle half of the true view.
     const float ty = 0.5f * std::tan(persp->FieldOfViewRad * 0.5f), tx = aspect_ratio * ty;
     constexpr float lowest = std::numeric_limits<float>::lowest();
     float top = lowest, bottom = lowest, rgt = lowest, lft = lowest;
@@ -1299,7 +1290,7 @@ bool FrameScene(state::Registry &r, state::Entity viewport, float aspect_ratio) 
             lft = std::max(lft, -a / tx + f);
         }
     };
-    // Mesh objects and the meshes of the objects' blocks frame the view where they draw shown, which waits for their GPU bounds.
+    // Include visible placements once their GPU bounds are available.
     for (const auto [e, ri, kind] : r.view<const RenderInstance, const ObjectKind>(state::Documents, state::Exclude<Hidden>).each()) {
         if (const auto *world = WorldTransformOf(r, e); kind.Value == ObjectType::Mesh && ri.BufferIndex != UINT32_MAX && world) frame(ri.BufferIndex, *world);
     }
@@ -1317,7 +1308,7 @@ bool FrameScene(state::Registry &r, state::Entity viewport, float aspect_ratio) 
     const float distance = std::max({top - cb / ty, bottom + cb / ty, rgt - ca / tx, lft + ca / tx}) - cf;
     if (distance <= 0.f) return true;
 
-    // The view keeps its orientation, so framing a framed view changes nothing.
+    // Preserve orientation so repeated framing gives the same view.
     r.patch<ViewCameraState>(viewport, [&](ViewCameraState &camera) {
         camera.Active.StopMoving();
         camera.Active.Target = center;
@@ -1402,23 +1393,23 @@ struct CaptureRequest {
     bool Play{false};
     float PlayDuration{0};
     int Fps{60};
-    bool RecordAudio{false}; // Mux master audio; disabled for the video-only render corpus.
+    bool RecordAudio{false}; // Include master audio except in video-only corpus captures
     fs::path RecordPath{}, ScreenshotPath{}, BenchCameras{}, BenchRecovery{};
     fs::path RenderBasename{};
     std::optional<MotionBlur> Blur{};
-    float TimelineEnd{0}; // Seconds. Positive: set the timeline's end frame, so a long play runs without looping.
+    float TimelineEnd{0}; // Positive seconds override the timeline end to prevent looping
     int BenchFrames{0}, BenchSettle{0}, BenchWarmup{0};
     BenchmarkAction BenchAction{BenchmarkAction::Steady};
     uint32_t BenchActionCount{64};
     std::string CameraName{};
     std::optional<ViewportShadingMode> Shading{};
-    std::optional<bool> Overlays{}; // Explicit override; otherwise preserve the capture or editor default.
-    std::optional<Element> EditMode{}; // Engaged: select mesh objects and enter this element edit mode.
+    std::optional<bool> Overlays{}; // Override the capture or editor default when set
+    std::optional<Element> EditMode{}; // Select mesh objects and enter this element mode when set
     bool XRay{false};
     bool SelectAll{false};
     RayTracingSettings Rays;
     std::optional<ShadowSettings> Shadows;
-    float LodErrorPixels{-1.f}; // Cluster LOD error override in pixels; negative uses the viewport setting.
+    float LodErrorPixels{-1.f}; // LOD error in pixels, negative for the viewport setting
     SelectionOverlays Selection{};
 };
 
@@ -1505,7 +1496,7 @@ struct BenchmarkDriver {
                 [[fallthrough]];
             case BenchAction::BoxSelect: {
                 if (extent == uvec2{}) break;
-                // The box alternates between two insets from the viewport edge so every frame changes the selection.
+                // Alternate box insets to change the selection every frame.
                 const float inset = Frame % 2 == 0 ? 4.f : 8.f;
                 const vec2 size{float(extent.x), float(extent.y)};
                 action::Emit(action::selection::ApplyBoxSelect{
@@ -1537,15 +1528,14 @@ bool SelectSceneCamera(state::Registry &r, std::string_view name) {
     return false;
 }
 
-// Ordered by severity so combined statuses preserve real failures.
+// Failures take priority over unsupported extensions.
 enum class SceneStatus {
     Ok,
     Unsupported,
     Failed
 };
 
-// Prints the pending reports to stderr and appends them to the session's reports, with a failure for each GPU command error.
-// A real failure takes precedence over unsupported extensions.
+// Log reports to stderr and the session, including one failure per GPU command error.
 SceneStatus ReportActionErrors(state::Registry &r) {
     if (const auto error = Session(r).History.TakeIntegrityError(); !error.empty()) action::FailDocument(r, "The project history is damaged: " + error);
     for (const auto &failure : r.Resources.get<const mtl::Context>().TakeFailures()) action::Fail(r, "A GPU command failed: " + failure);
@@ -1575,7 +1565,7 @@ SceneStatus SeedScene(state::Registry &r, const CaptureRequest &capture, const c
 }
 
 struct CaptureDriver {
-    // Fixed-step mode captures one timeline frame per GPU-paced tick; wall-clock mode samples at 1/Fps seconds.
+    // Fixed steps capture one timeline frame per GPU tick and wall-clock mode samples every 1/Fps seconds.
     CaptureDriver(state::Registry &r, const CaptureRequest &capture, bool play, bool fixed_step)
         : Play(play), PlayDuration(capture.PlayDuration),
           FixedStep(fixed_step || !capture.RenderBasename.empty()),
@@ -1592,8 +1582,8 @@ struct CaptureDriver {
         // Include audio in corpus videos only for scenes with sound objects.
         RecordAudio = capture.RecordAudio || (RenderMode() && !r.view<const ModalModes>().empty());
         if (RenderMode() && ScreenshotMode()) {
-            // A choice that every owner of its set already selects would capture the default image again.
-            std::map<std::pair<std::string, std::string>, bool> choices; // Whether some owner selects another variant.
+            // Skip choices already active for every owner because the default image covers them.
+            std::map<std::pair<std::string, std::string>, bool> choices;
             for (const auto &set : usd::ObjectVariantSets(r)) {
                 Originals.emplace(std::pair{set.PrimPath, set.Name}, set.Selection);
                 for (const auto &variant : set.Variants) choices[{set.Name, variant}] |= variant != set.Selection;
@@ -1604,8 +1594,8 @@ struct CaptureDriver {
         }
     }
 
-    // Selects the next material variant to capture and returns its name, or nothing after the last.
-    // An object variant choice selects its variant in each set of its name holding it, and the loaded selection in every other set, through SwitchTowardChoice.
+    // Return the next variant name or nullopt after the final capture.
+    // Apply an object choice to matching sets that contain it and restore loaded selections elsewhere.
     std::optional<std::string> SelectNextVariant(state::Registry &r) {
         if (const auto *mv = r.try_get<const MaterialVariants>(state::Document); mv && NextRenderVariant < mv->Names.size()) {
             const auto variant = NextRenderVariant++;
@@ -1617,9 +1607,8 @@ struct CaptureDriver {
         Switched.clear();
         return set + "/" + variant;
     }
-    // Emits one switch of an object variant set toward the current choice and returns whether it did.
-    // A switch can replace the objects below its prim, with their sets, or turn a USD set into a material variant set, so each frame reads the sets the objects hold then, outer prims first.
-    // Each set switches at most once a choice, so a switch that fails leaves its set as it is.
+    // Attempt one switch per set per choice, returning true if a switch was emitted.
+    // Read sets outermost first each frame because switching can replace descendant prims or convert USD sets to material sets.
     bool SwitchTowardChoice(state::Registry &r) {
         if (NextObjectVariant == 0) return false;
         const auto &[set, variant] = ObjectVariantChoices[NextObjectVariant - 1];
@@ -1639,7 +1628,6 @@ struct CaptureDriver {
     bool RenderMode() const { return !RenderBasename.empty(); }
     bool RecordingMode() const { return !RecordPath.empty(); }
     bool ScreenshotMode() const { return !ScreenshotPath.empty(); }
-    // Skip GPU frames after audio-only recording begins.
     bool AudioOnly() const { return RecordPath.extension() == ".wav" && !ScreenshotMode(); }
     bool Presenting() const { return Play || ScreenshotMode() || RecordingMode(); }
     bool Framed(bool settled) const { return settled && (ViewFramed || !Presenting()); }
@@ -1653,7 +1641,6 @@ struct CaptureDriver {
     // Emit capture actions before Project::Frame, after sizing the viewport.
     void EmitFrameActions(state::Registry &r, state::Entity viewport, bool settled, uvec2 extent) {
         if (!ViewFramed && Presenting() && extent != uvec2{}) {
-            // Wait for GPU bounds before framing the launch camera.
             const bool framed = !r.view<const Perspective>().empty() || !r.view<const Orthographic>().empty() ||
                 FrameScene(r, viewport, float(extent.x) / float(extent.y));
             ViewFramed = settled && framed;
@@ -1671,7 +1658,6 @@ struct CaptureDriver {
         bool done = false;
         if (ScreenshotMode() && !ScreenshotSaved && settled && !SwitchTowardChoice(r)) {
             ReportScreenshot(r, viewport, ScreenshotPath);
-            // Save the default image before each material variant.
             if (auto name = RenderMode() ? SelectNextVariant(r) : std::nullopt) {
                 std::ranges::replace(*name, '/', '-');
                 ScreenshotPath = fs::path{RenderBasename.string() + "." + *name + ".webp"};
@@ -1680,7 +1666,6 @@ struct CaptureDriver {
                 if (!RecordingMode() && PlayDuration <= 0) done = true;
             }
         }
-        // End the run if the single recording startup fails.
         const auto &live = r.get<const Viewport>(viewport);
         if (RecordingMode() && settled) {
             if (!RecordingStarted) {
@@ -1689,7 +1674,7 @@ struct CaptureDriver {
                 if (IsRecording(live)) NextCapture = SteadyClock::now();
             }
             if (!IsRecording(live)) {
-                // A recording that stops before the capture ends holds fewer frames than its timeline.
+                // Early termination truncates the recording relative to its timeline.
                 action::Fail(r, std::format("The recording to '{}' stopped after {} frames, before the capture ended.", RecordPath.string(), CapturedFrameCount(live)));
                 done = true;
             }
@@ -1727,12 +1712,12 @@ struct CaptureDriver {
     int RecordFps;
     bool RecordAudio;
     SteadyClock::time_point NextCapture;
-    float ElapsedPlayTime{0}; // Caller-accumulated sim seconds, for the play-duration cap.
-    uint32_t NextRenderClip{1}; // Next clip to capture once the current loop finishes.
-    uint32_t NextRenderVariant{0}; // Next material variant to capture once the default image saves.
+    float ElapsedPlayTime{0}; // Elapsed simulation time for the playback limit
+    uint32_t NextRenderClip{1};
+    uint32_t NextRenderVariant{0};
     std::vector<std::pair<std::string, std::string>> ObjectVariantChoices; // Each object variant set and variant, captured after the document variants.
-    std::map<std::pair<std::string, std::string>, std::string> Originals; // The loaded selection of each object variant set, by its prim's path and its name.
-    std::set<std::pair<std::string, std::string>> Switched; // The object variant sets switched toward the current choice, by prim path and name.
+    std::map<std::pair<std::string, std::string>, std::string> Originals; // Initial variant by prim path and set name
+    std::set<std::pair<std::string, std::string>> Switched; // Sets already switched for this choice, by prim path and name
     size_t NextObjectVariant{0};
     bool PlaybackStarted{false}, ScreenshotSaved{false}, ViewFramed{false}, RecordingStarted{false};
 };
@@ -1766,7 +1751,6 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
         }
     }
     if (capture.SelectAll) Perform(r, action::selection::SelectAll{});
-    // A render plays the active animation once.
     if (const auto *animations = !capture.RenderBasename.empty() ? r.try_get<const Animations>(state::Document) : nullptr; animations && !animations->Names.empty()) {
         Perform(r, action::animation::SelectAnimation{animations->Active});
     }
@@ -1775,13 +1759,11 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
         Perform(r, action::timeline::SetEndFrame{int(std::ceil(capture.TimelineEnd * fps))});
     }
     CaptureDriver driver{r, capture, capture.Play, fixed_step};
-    // A capture starts playback itself once it records, so a document opened playing returns to the frame it played from.
+    // Reset a playing document to its starting frame because capture starts playback after recording begins.
     if (driver.Presenting() && r.get<const TimelinePlayback>(state::Document).Playing) Perform(r, action::timeline::CancelPlay{});
     // Preserve the editor view for benchmark frames and screenshots.
     if (driver.Presenting() && capture.BenchFrames == 0) Perform(r, action::timeline::EnterPresentation{});
-    // Apply the explicit overlay override after enabling presentation mode.
     const auto viewport = FirstViewport(r);
-    // Sets each of `fields` in the viewport's display `group` to its value in `settings`.
     const auto apply = [&]<auto group, auto... fields>(const auto &settings) {
         (Perform(r, action::UpdateOf<group, fields>(viewport, settings.*fields)), ...);
     };
@@ -1796,7 +1778,7 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
         Perform(r, action::UpdateOf<&ViewportDisplay::LodErrorPixels>(viewport, capture.LodErrorPixels));
     }
     r.Resources.get<FrameState>().FixedFrameStep = driver.FixedStep;
-    // Recording supplies capture state; the viewport decides whether motion blur is compatible with its renderer.
+    // The viewport determines motion blur support for the active renderer.
     r.Resources.get<FrameState>().Capturing = driver.RecordingMode() && !driver.AudioOnly();
     if (capture.Blur) {
         Perform(r, action::UpdateOf<&ViewportDisplay::MotionBlur>(viewport, capture.Blur));
@@ -1819,14 +1801,14 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
     auto &r = engine->R;
     const auto &ctx = r.Resources.get<const mtl::Context>();
     InitViewportMedia(r);
-    // An interactive app draws on while pipelines compile, and a render or a benchmark draws each frame as asked.
+    // Continue interactive drawing during pipeline compilation and preserve every requested render or benchmark frame.
     const bool interactive = capture.RenderBasename.empty() && capture.BenchFrames == 0;
     GetPipelines(r).Main.Compiler.Background = interactive;
 
     auto *const layer = window.Layer();
     layer->setDevice(ctx.Device.get());
     layer->setPixelFormat(mtl::Format::Color);
-    // The layer's own residency set keeps its drawables resident, so the app holds no drawable past its frame.
+    // The layer manages drawable residency through the end of each frame.
     ctx.Queue->addResidencySet(layer->residencySet());
     // Disable present pacing for fixed-step rendering and throughput benchmarks.
     layer->setDisplaySyncEnabled(interactive);
@@ -1839,8 +1821,8 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
     io.IniFilename = nullptr;
     io.ConfigDebugIgnoreFocusLoss = true; // Keep input state across Cmd+Tab so in-flight gizmo drags survive focus loss.
-    io.ConfigDragClickToInputText = true; // A click-release without dragging turns a Drag field into a text input.
-    // Ctrl+Tab toggles pose mode, so ImGui's window cycling on the same chord is off.
+    io.ConfigDragClickToInputText = true;
+    // Reserve Ctrl+Tab for pose mode by disabling ImGui window cycling.
     GetCurrentContext()->ConfigNavWindowingKeyNext = GetCurrentContext()->ConfigNavWindowingKeyPrev = 0;
 
     ui::StyleColors();
@@ -1874,7 +1856,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
 #endif
     bool done{driver.SeedStatus != SceneStatus::Ok};
     uint8_t startup_frames_remaining{2};
-    uint64_t last_frame{}; // The presented frame's serial, for resize waits.
+    uint64_t last_frame{};
     auto &panels = r.Resources.get<PanelsState>();
     int bench_ticks{0};
     while (!done) {
@@ -1902,8 +1884,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
 
         mac_backend.NewFrame();
         driver.ElapsedPlayTime += io.DeltaTime;
-        // Scene-affecting code reads FrameState::DeltaTime.
-        // `io.DeltaTime` is wall-clock, UI-only.
+        // Use FrameState::DeltaTime for scene updates and wall-clock io.DeltaTime only for UI.
         r.Resources.get<FrameState>().DeltaTime = driver.FixedStep ? driver.RenderDt : io.DeltaTime;
         const auto *ui_focus = GImGui->NavWindow;
         NewFrame();
@@ -1914,8 +1895,8 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
         }
 
         const auto editor_frame = BeginEditorFrame(r, ctx, layer, panels, io, /*interactive=*/true);
-        // Resolve the viewports after the editor panels, since opening a project applies its workspace.
-        // Capture and benchmarks drive the first viewport.
+        // Resolve viewports after panels can load a new workspace.
+        // Capture and benchmarks use the first viewport.
         const auto first_viewport = FirstViewport(r);
         const auto first_panel = std::ranges::find(editor_frame.Viewports, first_viewport, &OpenPanel::Entity);
         const auto new_logical_extent = first_panel != editor_frame.Viewports.end() ? first_panel->Extent : uvec2{};
@@ -1934,7 +1915,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
                 frame_state.BoxDrag.reset();
             }
         }
-        // Actions can add and remove viewports, which ends every viewport reference taken above.
+        // Actions can invalidate all viewport references by adding or removing viewports.
         Session(r).Frame();
         ReportActionErrors(r);
         if (!frame_state.BoxDrag) {
@@ -1942,7 +1923,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
                 if (camera.Active.IsAnimating()) r.patch<ViewCameraState>(viewport, [](ViewCameraState &state) { state.Active.Tick(); });
             }
         }
-        // Apply the next raster mapping after actions against the displayed mapping finish.
+        // Finish actions against the displayed raster mapping before replacing it.
         frame_state.DisplayFramebufferScale = std::bit_cast<vec2>(io.DisplayFramebufferScale);
         for (const auto &panel : editor_frame.Viewports) {
             if (r.all_of<ViewportPanel>(panel.Entity) && panel.Extent != uvec2{} && panel.Extent != r.get<const ViewportPanel>(panel.Entity).Extent) {
@@ -1950,8 +1931,8 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
             }
         }
 
-        // Submit derived state and rendering before the later WaitForRender synchronizes image sampling.
-        // A viewport resized in its frame step waits for the previous UI frame to stop sampling its image.
+        // Submit updates and rendering before WaitForRender synchronizes image sampling.
+        // Before resizing, wait for the previous UI frame to finish sampling the viewport.
         SubmitViewports(r);
         r.Resources.get<ViewportConsumerFence>().Value = 0u;
         ui::DrawDocumentErrors(r);
@@ -1960,7 +1941,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
         auto *draw_data = GetDrawData();
         const bool ui_gesture_settled = UiGestureSettled(ui_focus);
         if (const bool is_minimized = (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f); !is_minimized) {
-            WaitForRender(r); // Synchronize before ImGui samples the final image.
+            WaitForRender(r);
             CompleteViewportImages(r);
             if (driver.CaptureFrame(r, FirstViewport(r), driver.Framed(viewport_settled))) done = true;
 
@@ -1971,11 +1952,11 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
 #else
             const bool validate = panels.History.ValidateRequested;
 #endif
-            // The restored UI draws until it settles, so the live frame compares only once it has settled too, which a frame identical to the one before it shows.
+            // Require two identical live UI frames to match the stability criterion for the restored UI.
             const auto ui_hash = validate && !ui_has_staged && ui_revision == scene_revision ? std::optional{DrawDataHash(draw_data)} : std::nullopt;
             const bool ui_matches_scene = ui_revision == scene_revision && ui_hash && ui_hash == previous_ui_hash;
             previous_ui_hash = ui_hash;
-            // Background progress is transient; compare only frames drawn after it disappears.
+            // Wait until transient progress indicators disappear before comparing frames.
             const bool validation_ready = validate && !Session(r).HasStaged() && ui_gesture_settled && !ui_has_pending_solves && !HasPendingModalSolves(r) && !AwaitingPipelines(r) && !ViewportsRefining(r);
             const bool present_frame = !validation_ready || ui_matches_scene;
 #else
@@ -2041,11 +2022,10 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
     frame_state.FixedFrameStep = false;
     const auto scene_start = std::chrono::steady_clock::now();
     auto driver = BeginCaptureSession(r, capture, initial_file, empty, /*fixed_step=*/true);
-    // Stop after reporting an initial scene-load failure.
     if (driver.SeedStatus != SceneStatus::Ok) {
         return driver.SeedStatus;
     }
-    // Resolve the viewport after the scene seeds, since opening a project applies its workspace, and a viewport without one takes the window size.
+    // Resolve the viewport after loading the project's workspace, defaulting to the window size.
     const auto viewport = FirstViewport(r);
     if (r.get<const ViewportPanel>(viewport).Extent == uvec2{}) r.patch<ViewportPanel>(viewport, [](ViewportPanel &panel) { panel.Extent = DefaultWindowSize; });
     if (capture.Selection.VertexNormals) Perform(r, action::UpdateOf<&ViewportDisplay::Selection, &SelectionOverlays::VertexNormals>(viewport, true));
@@ -2076,13 +2056,12 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
     auto &validation_session = r.Resources.get<std::unique_ptr<ValidationSession>>();
     std::optional<std::pair<uint64_t, uint64_t>> validated_revision;
 #endif
-    // Record readiness after the first submitted frame has complete meshlet data.
     std::chrono::steady_clock::time_point first_frame_at{};
     while (!done) {
         const auto frame_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         if (driver.DurationElapsed(r.get<const Viewport>(viewport))) break;
         const auto extent = r.get<const ViewportPanel>(viewport).Extent;
-        // Require this scene's first submit because queue workers preserve ready images across scenes.
+        // Require a submission for this scene because workers retain images between jobs.
         const bool settled = submitted && ViewportImageReady(r.get<const Viewport>(viewport));
         if (settled && !warmup_frames && !profile_cleared) {
             if (profile::Enabled) {
@@ -2101,12 +2080,12 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
             if (!warmup_frames && bench_frames > capture.BenchSettle && settled) benchmark.Apply(r, viewport, RenderExtentPx(r, viewport));
             driver.EmitFrameActions(r, viewport, settled, extent);
             Session(r).Frame();
-            // A failure ends the scene, since the frames after it can hold its wrong results.
+            // Stop on failure to prevent errors from affecting later frames.
             if (ReportActionErrors(r) == SceneStatus::Failed) return SceneStatus::Failed;
             // Continue event processing while audio-only capture suppresses GPU rendering after initial framing.
             if (!driver.AudioOnly() || !driver.RecordingStarted) SubmitViewports(r);
             WaitForRender(r);
-            // A benchmark measures each frame as it renders, and captures hold refined images.
+            // Measure each benchmark frame immediately and save captures after refinement.
             if (capture.BenchFrames > 0) CompleteViewportImages(r);
             else ConvergeViewportImages(r);
             if (!submitted) first_frame_at = std::chrono::steady_clock::now();
@@ -2129,7 +2108,6 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
                 .MousePos = {-FLT_MAX, -FLT_MAX},
             };
             auto *draw_data = RenderValidationApp(r, inputs);
-            // The UI drew its material preview, which a viewport submission renders.
             SubmitMaterialPreview(r);
             WaitForRender(r);
             ValidateRoundTrip(r, nullptr, draw_data, validation_session, *HeadlessValidationRenderer);
@@ -2166,7 +2144,6 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
                 camera_log << "}\n";
             }
             if (driver.RecordingMode() && driver.CaptureFrame(r, viewport, driver.Framed(settled))) done = true;
-            // Render every ready benchmark tick and stop after the requested count.
             if (settled && --bench_frames == 0) {
                 if (driver.ScreenshotMode() && !recovery.is_open()) {
                     ReportScreenshot(r, viewport, driver.ScreenshotPath);
@@ -2184,7 +2161,6 @@ SceneStatus RunHeadlessScene(state::Registry &r, const char *initial_file, bool 
     return !capture.RenderBasename.empty() || Session(r).Save() ? SceneStatus::Ok : SceneStatus::Failed;
 }
 
-// Run scenes offscreen on a fixed-step, GPU-paced clock.
 void RunHeadlessEngine(auto &&scenes) {
     MacPlatform::InitPaths();
     const File::TemporaryDirectory temporary{fs::temp_directory_path()};
@@ -2248,7 +2224,6 @@ struct LaunchOptions {
     CaptureRequest Capture;
 };
 
-// Queue jobs and direct launches interpret capture settings identically.
 std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string> args, CaptureRequest capture_defaults = {}) {
     const auto looks_numeric = [](std::string_view s) {
         return !s.empty() && std::isdigit(uint8_t(s[0]));
@@ -2256,7 +2231,6 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
 
     LaunchOptions options{.Capture = std::move(capture_defaults)};
     auto &[initial_file, empty, headless, render_queue, capture] = options;
-    // The shadow flags change the fields they name and keep the rest at the viewport defaults.
     const auto shadows = [&capture]() -> ShadowSettings & { return capture.Shadows ? *capture.Shadows : capture.Shadows.emplace(); };
     for (auto it = args.begin(); it != args.end(); ++it) {
         const std::string_view a{*it};
@@ -2450,8 +2424,8 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
     return options;
 }
 
-// Numbered .job files contain an output basename, then one command-line argument per line.
-// The queue prints a job's index with its status when it starts the job and when it ends it.
+// Each numbered .job file lists an output basename followed by one argument per line.
+// Report the job index and status at start and completion.
 struct RenderJob {
     size_t Index;
     fs::path OutBasename;
@@ -2482,8 +2456,7 @@ std::optional<RenderJob> ClaimRenderJob(const fs::path &spool) {
     return std::nullopt;
 }
 
-// Render queued jobs with one engine and write each scene's console output to its log.
-// A failed scene ends the queue, so no later scene renders on the state it left.
+// Reuse one engine with separate scene logs and stop on failure to prevent state from affecting subsequent jobs.
 bool RunHeadlessQueue(const fs::path &spool, const CaptureRequest &harness) {
     bool succeeded = true;
     RunHeadlessEngine([&](state::Registry &r) {
@@ -2544,6 +2517,5 @@ int main(int argc, char **argv) {
     if (!render_queue.empty()) headless_ok = RunHeadlessQueue(render_queue, capture);
     else if (headless) headless_ok = RunHeadless(initial_file, empty, capture);
     else run(initial_file, empty, capture);
-    // Report failed captures and headless scene loads through the process status.
     return !headless_ok || VideoRecorder::AnyFailed() ? 1 : 0;
 }

@@ -4,7 +4,6 @@
 #include <chrono>
 #include <vector>
 
-// The wall time `run` takes, in milliseconds.
 double Milliseconds(auto &&run) {
     const auto start = std::chrono::steady_clock::now();
     run();

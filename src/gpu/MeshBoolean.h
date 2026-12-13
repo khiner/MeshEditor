@@ -5,12 +5,11 @@
 #include "gpu/MeshTopologyOp.h"
 
 // Scratch word offsets for a boolean between meshes P and Q in one source record.
-// Vertices, faces, triangles and triangle halfedges number P's before Q's, and the halfedge of triangle t's corner i is 3t + i.
-// An intersection is a halfedge of one mesh crossing a triangle of the other, and P's halfedges' intersections precede Q's.
+// Number vertices, faces, triangles and triangle halfedges of P before Q, with halfedge 3t + i at triangle t's corner i.
+// List halfedge crossings of opposite mesh triangles in the same order.
 struct BooleanJob {
     BooleanOperation Operation DEFAULT();
     GpuArray<ElementWork, 2> VertexWork DEFAULT(), FaceWork DEFAULT();
-    // Per mesh: its vertices, faces and derived triangles.
     GpuArray<uint32_t, 2> Vertices DEFAULT(), Faces DEFAULT(), Triangles DEFAULT();
     uint32_t VertexSlot DEFAULT(InvalidSlot), TriangleSlot DEFAULT(InvalidSlot);
     uint32_t FaceTriangleStartSlot DEFAULT(InvalidSlot), VertexNormalSlot DEFAULT(InvalidSlot), FaceNormalSlot DEFAULT(InvalidSlot);
@@ -34,7 +33,7 @@ struct BooleanJob {
     GpuArray<ColliderRuns, 2> Colliders DEFAULT(); // Per mesh, over its triangles
     // Per halfedge then a terminator: its first intersection, and per intersection: halfedge, triangle, signed crossing, position.
     uint32_t IntersectionFirst DEFAULT(), IntersectionRecords DEFAULT();
-    // Per vertex: its component label and winding number, then whether the label rounds converged and whether the last round changed a label.
+    // Store component labels and winding numbers per vertex, followed by flags for convergence and changes in the last round.
     uint32_t Labels DEFAULT(), Windings DEFAULT(), LabelState DEFAULT();
     // Per vertex then per intersection: its signed output count.
     uint32_t Inclusion DEFAULT();
@@ -48,7 +47,7 @@ struct BooleanJob {
     // Edge position entries, four words each, of partial and new edges.
     uint32_t PartialEdges DEFAULT(), NewEdges DEFAULT();
     // Per polygon halfedge: four words of loop links, seven of ear-clipping links and six floats of ear-clipping values.
-    // The ear-clipping runs hold two nodes per halfedge for joined holes.
+    // Reserve two ear-clipping nodes per halfedge for joined holes.
     uint32_t LoopLinks DEFAULT(), LoopNodes DEFAULT(), LoopValues DEFAULT();
     // Two triangles per polygon halfedge, three corner references each, then the total triangle count.
     uint32_t PolygonTriangles DEFAULT(), TriangleTotal DEFAULT();

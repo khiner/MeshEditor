@@ -13,7 +13,7 @@ struct Builder {
     std::vector<std::array<uint32_t, 3>> Triangles;
 
     void Triangle(int32_t a, int32_t b, int32_t c) { Triangles.push_back({uint32_t(a), uint32_t(b), uint32_t(c)}); }
-    // Side 0 has added points while sides 1 and 2 do not, and the fan spreads from corner 2.
+    // Triangulate from corner 2 when only side 0 has added points.
     void Fan(std::array<int32_t, 3> corners, int32_t added, int32_t edge_offset) {
         int32_t last = corners[0];
         for (int32_t i = 0; i < added; ++i) {
@@ -103,6 +103,7 @@ struct Builder {
 } // namespace
 
 PartitionTable Partition(std::array<uint32_t, 4> n) {
+    // Follow Manifold's triangulation for subdivided triangles and quads.
     Builder b;
     const uint32_t corners = n[3] ? 4u : 3u;
     for (uint32_t i = 0u; i < corners; ++i) b.Weights.push_back({i == 0u, i == 1u, i == 2u, i == 3u});
@@ -124,7 +125,7 @@ PartitionTable Partition(std::array<uint32_t, 4> n) {
             b.Triangle(offsets[1] - 1, 1, offsets[1]);
             b.Quad({offsets[1] - 1, offsets[1], 2, 0}, {-1, offsets[1] + 1, offsets[2], offsets[0]}, {0, int32_t(n[1]) - 2, int32_t(n[2]) - 1, int32_t(n[0]) - 2}, {true, true, true, true});
         } else {
-            // An obtuse triangle splits into two acute parts along a height from corner 2 onto side 0.
+            // Split an obtuse triangle along the altitude from corner 2 to side 0.
             const int32_t ns = std::min(int32_t(n[0]) - 2, int32_t(std::round((f - double(n[1]) * n[1]) / (2.0 * n[0]))));
             const int32_t nh = std::max(1, int32_t(std::round(std::sqrt(double(n[2]) * n[2] - double(ns) * ns))));
             const int32_t h_offset = int32_t(b.Weights.size());

@@ -26,7 +26,7 @@ inline void AtomicAdd64(device atomic_uint *low, device atomic_uint *high, long 
 }
 inline long Read64(device const uint *words) { return long((ulong(words[1]) << 32u) | ulong(words[0])); }
 
-// Each halfedge records the face across its edge when exactly two faces share the edge, with the parity set where that face runs the same way.
+// For edges shared by two faces, record the opposite face and set parity for matching directions.
 kernel void RecalculateNormalNeighbors(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
     JOB_THREAD(pc, i);
     const NormalRecalcContext ctx{b, table, pc};
@@ -48,7 +48,7 @@ kernel void RecalculateNormalLabelInit(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
     if (face == InvalidOffset) return;
     ctx.Runs.Run(pc.Labels)[face] = face << 1u;
 }
-// Each label falls to the least of its own, its label's and its neighbors', carrying the parity along the path taken, until a round changes nothing.
+// Propagate minimum labels through parents and neighbors with path parity until unchanged.
 kernel void RecalculateNormalLink(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
     JOB_THREAD(pc, i);
     const NormalRecalcContext ctx{b, table, pc};
@@ -95,8 +95,8 @@ kernel void RecalculateNormalBounds(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
         atomic_fetch_max_explicit(AtomicWord(component + NormalComponentGreatest + axis), OrderedBits(greatest[axis]), memory_order_relaxed);
     }
 }
-// Each face of a marked component adds six times the signed volume of its fan triangles with the bounds center, wound as the component's lowest face.
-// The sum is fixed point in units of the bounds diagonal cubed, so it is exact in any order.
+// Add six times signed fan volume relative to the bounds center with winding aligned to the lowest face.
+// Use fixed-point volumes in cubed bounds-diagonal units for order-independent sums.
 kernel void RecalculateNormalVolumes(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
     JOB_THREAD(pc, i);
     const NormalRecalcContext ctx{b, table, pc};
@@ -129,7 +129,7 @@ kernel void RecalculateNormalVolumes(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
         }
     }
 }
-// Each selected face of a closed component flips where its parity disagrees with the sign of the component's volume, and a face of an open component stays.
+// Flip selected faces only in closed components when parity disagrees with signed volume.
 kernel void RecalculateNormalFlips(JOB_TABLE_ARGS(RecalculateNormalsJob)) {
     JOB_THREAD(pc, i);
     if (i >= pc.SelectionCount) return;

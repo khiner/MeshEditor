@@ -57,7 +57,7 @@ struct PrimitiveListReferences {
     std::vector<uint32_t> ExistingVertices;
     std::vector<uint32_t> Offsets;
     std::vector<uint32_t> EdgeCorners;
-    std::vector<uint32_t> Wires; // The edges of the corners in EdgeCorners that have no face
+    std::vector<uint32_t> Wires; // Edges with no incident face
     uint32_t PrimitiveCount{}, FaceCount{};
 };
 
@@ -96,7 +96,7 @@ constexpr std::array PreparePasses{
     TiledPass{MeshPass::TopologyMergeQuery, SrcVertices},
     TiledPass{MeshPass::TopologyListFill, ListEntries},
 };
-// The converge pass after each round zeroes the indirect arguments once a round changes nothing, so the rounds after it dispatch no threadgroups.
+// Zero indirect dispatch arguments after convergence to skip subsequent rounds.
 constexpr std::array LabelPasses{
     TiledPass{MeshPass::TopologyLink, SrcHalfedges, 0, true},
     TiledPass{MeshPass::TopologyJump, SrcFaces, 0, true},
@@ -104,7 +104,7 @@ constexpr std::array LabelPasses{
     TiledPass{MeshPass::TopologyJoinMatch, SrcFaces, 0, true},
     TiledPass{MeshPass::TopologyJump, SrcVertices, 1, true},
 };
-// Once vertex targets are final, newly coincident polygons drop before surviving faces take precedence over loose edges.
+// Remove coincident polygons after fixing vertex targets and prioritize surviving faces over loose edges.
 constexpr std::array WeldPasses{
     TiledPass{MeshPass::TopologyMarkFaces, SrcFaces, 1},
     TiledPass{MeshPass::TopologyMergeTable, TableEntries},
@@ -134,13 +134,12 @@ constexpr std::array OutputPasses{
     TiledPass{MeshPass::TopologyFaceTables, DstFaces},
     TiledPass{MeshPass::TopologyGatherCorners, DstHalfedges},
 };
-// A non-manifold subdivide gathers its corners with the non-manifold rules.
 constexpr auto NonmanifoldOutputPasses = [] {
     auto passes = OutputPasses;
     passes.back() = {MeshPass::TopologyGatherCornersNonmanifold, DstHalfedges};
     return passes;
 }();
-// A Bezier subdivide builds its tangents before emission and moves the gathered new vertices onto the patches.
+// Build Bezier tangents before emission and project new vertices onto the patches.
 constexpr std::array BezierOutputPasses{
     TiledPass{MeshPass::TopologyZeroVertices, DstVertices},
     TiledPass{MeshPass::TopologyTangents, SrcVertices},
@@ -154,7 +153,6 @@ constexpr std::array BezierOutputPasses{
     TiledPass{MeshPass::TopologyGatherCorners, DstHalfedges},
 };
 
-// Scans the boolean vertex, intersection and triangle counts once the intersection passes have sized them.
 constexpr std::array BooleanCountPasses{
     TiledPass{MeshPass::TopologyBooleanCount, SrcVertices},
     TiledPass{MeshPass::TopologyScanBlockSum, CountBlocks},
@@ -197,7 +195,6 @@ std::span<const TiledPass> TopologyEmissionPasses(const MeshTopologyJob &job) {
 }
 
 PrimitiveListReferences ParsePrimitiveListReferences(const MeshTopologyTask &task) {
-    // TopologyOutputBounds validates polygon lengths and the terminal cursor.
     (void)TopologyOutputBounds(task, {});
     const auto &list = task.List;
     const auto new_vertices = list[0];
@@ -234,7 +231,7 @@ PrimitiveListReferences ParsePrimitiveListReferences(const MeshTopologyTask &tas
 }
 
 constexpr std::array<std::string_view, 3> PlacementAttributeNames{".placement.first", ".placement.second", ".placement.mark"};
-// The domains of the node outputs the task writes, in four bits each.
+// Pack each output domain in four bits.
 uint32_t OutputDomainsOf(const MeshTopologyTask &task) {
     uint32_t domains = NoTopologyOutputs;
     for (uint32_t i = 0u; i < task.NodeOutputs.size(); ++i) {
@@ -391,14 +388,14 @@ enum TopologyRetirement : uint8_t { RetireNone,
                                     RetireVertices = 1u,
                                     RetireFaces = 2u,
                                     RetireBoth = 3u };
-// Lines marks an operator with a rule for the lines of a mesh without faces.
+// Lines denotes support for line geometry without faces.
 struct LocalPolicy {
     uint8_t Retirement;
     Element Seed;
     bool Lines{};
 };
 
-// The local edit path's one allowlist, with each operator's retirement and seed domain.
+// List operators eligible for local editing with retirement and seed domains.
 std::optional<LocalPolicy> TopologyPolicy(MeshTopologyOp op) {
     switch (op) {
         case MeshTopologyOp::DeleteLoose:
@@ -457,7 +454,7 @@ std::vector<uint32_t> Union(std::vector<uint32_t> a, std::span<const uint32_t> b
     return a;
 }
 
-// Each source attribute and the binding its values read through, which an in-place edit takes from the batch's clones before its insertions move any range.
+// Bind attributes from clones before insertions can relocate the source.
 std::vector<std::pair<uint32_t, NamedAttributeRef>> SourceAttributeRefs(const MeshStore &meshes, uint32_t source, const TopologyReadView *view) {
     std::vector<std::pair<uint32_t, NamedAttributeRef>> refs;
     meshes.ForEachNamedAttribute(source, [&](uint32_t attribute, const NamedAttribute &entry) {
@@ -509,33 +506,29 @@ std::vector<uint32_t> InsertedBlocks(ElementHandleRange handles, const mtl::Buff
 }
 } // namespace
 
-// The jobs of a construction's edits of one operator, identity policy and pass list, whose passes record together.
 struct MeshTopologyEdit::Group {
     Batch Jobs;
     MeshTopologyPushConstants Constants{};
     bool Iterates{};
-    // The upload of the batch's last count passes, whose job table the identity passes read.
+    // Retain the final count job table for identity passes.
     Batch::Upload Counted{};
 };
 
-// Every workspace of a prepared edit is a range of its chain's scratch.
 struct MeshTopologyEdit::Prepared {
     MeshStore::TopologyCounts Bounds;
     TopologyIdentityPolicy Identity;
     std::vector<uint32_t> OutputMaterials;
     MeshClosure Core, Neighborhood;
-    // The batch's source clones, which an in-place edit's recorded passes read until it completes.
+    // Retain source clones until in-place passes complete.
     std::shared_ptr<const TopologyReadView> SourceView;
     std::vector<std::pair<uint32_t, NamedAttributeRef>> SourceAttributes;
     MeshStore::TopologyCounts SourceCounts;
-    // The edit's job, which joins its group's batch at index Job.
     MeshTopologyJob Staged;
     std::shared_ptr<Group> Jobs;
     uint32_t Job{};
     MeshStore::TopologyCounts Counts{};
     ElementHandleRange NewVertices{}, NewFaces{}, NewEdges{};
-    uint32_t ProvenancePairs{}; // The provenance pairs the output blends, allocated at emission
-    // The connectivity batch of the publication's edits, and the edit's job there.
+    uint32_t ProvenancePairs{}; // Allocate blended provenance pairs during emission
     std::shared_ptr<ConnectivityBatch> Connectivity;
     uint32_t ConnectivityJob{};
     bool Iterates{};
@@ -543,9 +536,8 @@ struct MeshTopologyEdit::Prepared {
     MeshTopologyJob &JobOf() { return Jobs->Jobs.Jobs[Job]; }
 };
 
-// The closures an edit records before construction's first submit.
-// Listed marks a task whose seeds must be live.
-// A boolean's Second contains its second source's faces, and its intersection passes run between the closures and the counts.
+// Listed requires live seeds.
+// Boolean tasks use Second for the other mesh's faces and compute intersections between closure and counting.
 struct MeshTopologyEdit::Closures {
     std::optional<PrimitiveListReferences> FaceList;
     std::optional<MeshClosure> Around;
@@ -575,7 +567,6 @@ bool SelectsSpatialFaces(const MeshTopologyTask &task) {
     return task.Op == MeshTopologyOp::Subdivide && (task.Flags & (TopologyFlagPlaneCuts | TopologyFlagScreenCuts));
 }
 
-// The tasks with each level set's output counts, which one pass over every lattice measures, or none without a level set.
 std::vector<MeshTopologyTask> MeasureLevelSets(state::Registry &r, std::span<const MeshTopologyTask> tasks) {
     if (std::ranges::none_of(tasks, [](const MeshTopologyTask &task) { return task.Op == MeshTopologyOp::LevelSet; })) return {};
     const auto &meshes = r.Resources.get<const MeshStore>();
@@ -636,8 +627,7 @@ std::optional<MeshTopologyEdit::Closures> MeshTopologyEdit::RecordClosures(state
             around = EncodeVertexClosure(r, chain, StoreId, seed);
             if (lines && task.Op != MeshTopologyOp::AddPrimitives) edges = AroundVertices(r, StoreId, Element::Edge, around->Elements[3], seed);
             else faces = AroundVertices(r, StoreId, Element::Face, around->Elements[2], seed);
-            // A bevel and an edge split take the wire edges at their vertices.
-            // A wire edge at a vertex a bevel retires ends on that vertex's ring, and one at a vertex an edge split separates takes a vertex of its own.
+            // Move incident wire endpoints to the bevel ring or give them a separate vertex on edge splits.
             if ((fresh || TopologyIsMerge(task.Op) || TopologyIsDissolve(task.Op) || TopologyDeletesEdges(task.Op) || task.Op == MeshTopologyOp::DeleteVertices || task.Op == MeshTopologyOp::ExtrudeEdges || task.Op == MeshTopologyOp::Subdivide || TopologyIsBevel(task.Op) || task.Op == MeshTopologyOp::EdgeSplit) && !lines) {
                 edges = AroundVertices(r, StoreId, Element::Edge, around->Elements[3], seed);
             }
@@ -732,7 +722,7 @@ std::optional<MeshTopologyEdit::Closures> MeshTopologyEdit::RecordClosures(state
         if (task.List.front() != task.List.size() - 1u) throw std::invalid_argument("Flip Normals has an invalid face list.");
         faces = ListSeed(r, chain, StoreId, Element::Face, std::span{task.List}.subspan(1u));
     } else if (task.Op == MeshTopologyOp::Boolean) {
-        // The second mesh's faces follow the first's, from the handle past the first's last face.
+        // Offset the second mesh's faces past the first mesh's last handle.
         const auto &a = meshes.Arenas();
         const auto &other = meshes.Get(task.SecondSourceId);
         const auto entries = a.FaceTriangles.Entries(original.FaceData);
@@ -760,8 +750,8 @@ std::optional<MeshTopologyEdit::Closures> MeshTopologyEdit::RecordClosures(state
     }
     auto core = EncodePrimitiveClosure(r, chain, StoreId, faces, edges, retained, task.Op == MeshTopologyOp::DeleteLoose);
     if (faces.Count && !lines && (task.Op == MeshTopologyOp::DissolveFaces || task.Op == MeshTopologyOp::DissolveVertices || (task.Op == MeshTopologyOp::DissolveLimited && task.SelectionElement == Element::Face) || task.Op == MeshTopologyOp::Wireframe)) {
-        // A vertex can be retired only after every face incident to the selected face core has marked whether it still keeps that vertex.
-        // The core also takes the wire edges at those vertices, which a wireframe deletes with a vertex it retires.
+        // Check all incident faces for surviving references before retiring a vertex.
+        // Include incident wires for wireframe deletion.
         auto vertices = core.Seed(Element::Vertex);
         vertices.All = faces.All || edges.All || retained.All;
         if (!vertices.All) {
@@ -837,7 +827,7 @@ void MeshTopologyEdit::PrepareCounts(state::Registry &r, const MeshTopologyTask 
     const auto bounds = boolean ? MeshStore::TopologyCounts{boolean->OutputVertices, 3u * boolean->OutputTriangles, boolean->OutputTriangles} : TopologyOutputBounds(task, source_counts);
     auto initial_job = TopologyJob(meshes, task, core, list_range, collapse_count, collapse_vertices);
     if (boolean) {
-        // The source's layers and material table cover both meshes, and its second side's elements follow the first's in each source domain.
+        // Cover both meshes in the layer and material tables and append second-mesh elements per domain.
         initial_job.Src2Counts = second->Counts;
         initial_job.Src2Elements = second->Elements;
         const auto materials = meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(StoreId).PrimitiveMaterials);
@@ -859,7 +849,6 @@ void MeshTopologyEdit::PrepareCounts(state::Registry &r, const MeshTopologyTask 
     job.EdgeSelection = selection[1];
     job.FaceSelection = selection[2];
     if (task.Op == MeshTopologyOp::MergeAtTarget) {
-        // The local job indexes the selected face closure in handle order.
         const auto ordinal = ElementWorkRank(chain.Scratch.Get(WorkStorageRange(core.Elements[0])), core.Elements[0], task.TargetVertex);
         if (ordinal == InvalidOffset) throw std::invalid_argument("Merge target is outside the local source closure.");
         job.TargetVertex = ordinal;
@@ -885,7 +874,7 @@ void MeshTopologyEdit::ReadCounts() {
     job.DstFaceCount = counts.Faces;
     Output->Finish(Chain);
     if ((Op == MeshTopologyOp::InsetRegion || Op == MeshTopologyOp::SplitNonplanarFaces || Op == MeshTopologyOp::SplitConcaveFaces || TopologyIsBevel(Op)) && Output->NewCounts == std::array{0u, 0u}) {
-        // An edit without new elements leaves its record as it is, so its job takes no tile of the emission its group records for the other edits.
+        // Skip emission tiles for edits without new elements.
         for (const auto domain : {SrcVertices, SrcHalfedges, SrcFaces}) std::erase_if(plan.Jobs->Jobs.Tiles[domain], [&](uvec2 tile) { return tile.x == plan.Job; });
         job.DstVertexCount = job.DstHalfedgeCount = job.DstFaceCount = 0u;
         Output.reset();
@@ -902,7 +891,6 @@ void MeshTopologyEdit::ReadCounts() {
 std::vector<MeshTopologyEdit> MeshTopologyEdit::Construct(state::Registry &r, mtl::ComputeChain &chain, std::span<const MeshTopologyTask> requested) {
     const profile::CpuScope scope{"TopologyEditConstruct"};
     std::vector<MeshTopologyTask> tasks(requested.begin(), requested.end());
-    // A Boolean task edits its first source joined with its second.
     if (std::ranges::any_of(tasks, [](const auto &task) { return task.Op == MeshTopologyOp::Boolean; })) {
         auto &meshes = r.Resources.get<MeshStore>();
         std::vector<std::vector<ConcatPart>> sources;
@@ -917,7 +905,7 @@ std::vector<MeshTopologyEdit> MeshTopologyEdit::Construct(state::Registry &r, mt
             if (task.Op == MeshTopologyOp::Boolean) task.SourceId = *next++;
         }
     }
-    // A placing emission writes fresh placement attributes, so the vertices it leaves keep no earlier emission's values.
+    // Replace previous placement attributes on every placing emission.
     for (const auto &task : tasks) {
         if (!task.Places) continue;
         auto &meshes = r.Resources.get<MeshStore>();
@@ -947,7 +935,6 @@ std::vector<MeshTopologyEdit> MeshTopologyEdit::Construct(state::Registry &r, mt
             }
         }
         chain.Submit();
-        // The corners of every task's face list read in one submit.
         const auto corners = edge_corners.empty() ? std::vector<std::vector<CornerFacts>>{} : Corners(meshes, GetMeshPipelines(r), edge_corners);
         for (uint32_t i = 0u, k = 0u; i < tasks.size(); ++i) {
             if (!face_lists[i] || face_lists[i]->EdgeCorners.empty()) continue;
@@ -966,7 +953,6 @@ std::vector<MeshTopologyEdit> MeshTopologyEdit::Construct(state::Registry &r, mt
         auto &edit = edits.emplace_back(MeshTopologyEdit{chain, tasks[i]});
         edit.OwnsSource = tasks[i].Op == MeshTopologyOp::Boolean;
     }
-    // Each edit's closures record in its own lane, so the closure passes of every edit record together.
     closures.resize(tasks.size());
     for (uint32_t i = 0u; i < tasks.size(); ++i) chain.Lane([&] { closures[i] = edits[i].RecordClosures(r, tasks[i], std::move(face_lists[i]), spatial[i] ? &*spatial[i] : nullptr); });
     chain.Submit();
@@ -991,7 +977,7 @@ std::vector<MeshTopologyEdit> MeshTopologyEdit::Construct(state::Registry &r, mt
         if (closures[i]) counted.push_back(&edits[i]);
     }
     for (auto *edit : counted) chain.Lane([&] { edit->PrepareCounts(r, tasks[edit - edits.data()], *closures[edit - edits.data()], view); });
-    // Edits of one operator, identity policy and pass list share a batch, each job laid out in its own range of the batch's scratch.
+    // Batch matching operators, identity policies and passes with disjoint scratch ranges per job.
     std::vector<std::shared_ptr<Group>> groups;
     {
         const profile::CpuScope stage{"TopologyJobSetup"};
@@ -1027,10 +1013,10 @@ std::vector<MeshTopologyEdit> MeshTopologyEdit::Construct(state::Registry &r, mt
             }
         }
     }
-    // The groups whose label rounds have not converged record again from their prepare passes with twice the rounds.
+    // Double the label rounds and rerun preparation for unconverged groups.
     auto pending = groups;
     for (uint32_t rounds = LabelRounds; !pending.empty(); rounds *= 2u) {
-        // Indirect label passes bind the scratch storage directly, so every upload of this submit is reserved before any records.
+        // Reserve all uploads before binding scratch storage directly for indirect label passes.
         uint64_t upload_words = 0u;
         for (const auto &group : pending) upload_words += group->Jobs.UploadWords();
         chain.Scratch.ReserveAdditional(upload_words);
@@ -1047,12 +1033,11 @@ std::vector<MeshTopologyEdit> MeshTopologyEdit::Construct(state::Registry &r, mt
             edit->Output = std::make_unique<TopologyOutputHandles>(r, chain, edit->SourceId, plan.JobOf(), record, plan.Bounds, plan.Jobs->Jobs.ScratchBinding(), plan.Jobs->Constants.Source, plan.Identity);
         });
     }
-    // Identity planning reads the scanned counts on the GPU, so the host reads both after one submit.
+    // Plan identities from scanned GPU counts to read both after one submission.
     chain.Submit();
     for (auto &edit : edits) {
         if (edit.Output) edit.ReadCounts();
     }
-    // An owned source without output has no recorded reader left.
     for (auto &edit : edits) {
         if (!edit.Output && std::exchange(edit.OwnsSource, false)) r.Resources.get<MeshStore>().Release(edit.SourceId);
     }
@@ -1084,7 +1069,6 @@ std::vector<ExtrusionSource> MeshTopologyEdit::ExtrusionSources(state::Registry 
     std::vector<uint32_t> elements;
     ForEachWorkElement(Chain.Scratch, faces ? job.SrcFaceWork : job.SrcVertexWork, [&](uint32_t element) { elements.push_back(element); });
     const auto normals = faces ? FaceNormals(meshes, SourceId, elements) : VertexNormals(meshes, SourceId, elements);
-    // Face entries follow the vertex and halfedge entries.
     const uint32_t first = faces ? job.SrcVertexCount + job.SrcHalfedgeCount : 0u;
     for (uint32_t i = 0u; i < elements.size(); ++i) {
         for (auto v = counts[first + i]; v < counts[first + i + 1u]; ++v) {
@@ -1109,7 +1093,6 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
     const auto &pipelines = GetMeshPipelines(r);
     using D = MeshStore::ElementDomain;
 
-    // Every edit's output identities are inserted before any emission.
     for (auto *edit : edits) {
         const profile::CpuScope stage{"TopologyElementInsert"};
         auto &plan = *edit->Plan;
@@ -1128,13 +1111,12 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         plan.NewFaces = meshes.InsertElements(edit->StoreId, D::Face, edit->Output->NewCounts[1], &chain.Scratch);
         job.DstCornerOffset = meshes.InsertElements(edit->StoreId, D::Halfedge, counts.Halfedges, nullptr).First;
         job.DstTriangleOffset = edit->FirstTriangle = meshes.InsertElements(edit->StoreId, D::Triangle, edit->AddedTriangleCount, nullptr).First;
-        // Every new edge contains an emitted halfedge, and a line contains two.
+        // Each new edge requires an emitted halfedge and a line requires two.
         plan.NewEdges = meshes.InsertElements(edit->StoreId, D::Edge, counts.Faces ? counts.Halfedges : counts.Halfedges / 2u, &chain.Scratch);
         chain.Lane([&] { edit->Output->Assign(r, chain, {plan.NewVertices, plan.NewFaces}); });
     }
-    // New edges and fan items take bounds the host knows, then trim to the counts that submit reports.
+    // Reserve host bounds for edges and fan items and trim after submission.
     std::vector<Group *> groups;
-    // The blocks each edit's emission writes, of vertices, faces and corners.
     std::vector<std::array<std::vector<uint32_t>, 3>> written(edits.size());
     for (uint32_t i = 0u; auto *edit : edits) {
         const profile::CpuScope stage{"TopologyEmit"};
@@ -1160,7 +1142,7 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
             job.DstFaceBits = MaskBinding(output->Faces);
         }
         UploadTopologyAttributes(meshes, edit->SourceId, edit->StoreId, edit->BoundaryHoleAttribute, plan.SourceAttributes, chain.Scratch, job);
-        // The output gains each node output's attribute where it lacks it, false at every element until the job marks it, and else the job marks the values it carries.
+        // Initialize missing output masks to false and accumulate marks in existing masks.
         for (uint32_t o = 0u; o < edit->NodeOutputs.size(); ++o) {
             const auto &output = edit->NodeOutputs[o];
             if (!output) continue;
@@ -1179,7 +1161,6 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         corner_blocks = RunBlocks(corner_table, job.DstCornerOffset, counts.Halfedges);
         meshes.CaptureAttributeWrites(edit->StoreId, AttributeDomain::Corner, corner_blocks);
     }
-    // Each group's jobs emit together, sized by their exact counts.
     const auto tiles = [&](Group &group, uint32_t domain, auto &&count) {
         group.Jobs.SetDomainTiles(domain, group.Jobs.Jobs | std::views::transform([&](const MeshTopologyJob &job) { return TileCount(std::invoke(count, job), TileElements); }) | std::ranges::to<std::vector>());
     };
@@ -1202,7 +1183,7 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
             const auto &before = plan.Neighborhood;
             const std::array emitted{ElementHandleRange{.Handles = job.DstVertexHandles, .Count = counts.Vertices}, ElementHandleRange{.First = job.DstCornerOffset, .Count = counts.Halfedges}, ElementHandleRange{.Handles = job.DstFaceHandles, .Count = counts.Faces}};
             edit->Repair = std::make_unique<ConnectivityEditWork>(r, chain, edit->StoreId, before, std::array{plan.Core.Elements[1], plan.Core.Elements[2]}, emitted);
-            // Emission replaces the core's loops inside the neighborhood, so the repaired counts are known before the pass runs.
+            // Replacing core loops within the neighborhood determines repair counts before emission.
             const std::array<uint32_t, 3> repaired = fresh ? std::array{counts.Vertices, counts.Halfedges, counts.Faces} : std::array{before.Counts[0] + edit->Output->NewCounts[0], before.Counts[1] - plan.Core.Counts[1] + counts.Halfedges, before.Counts[2] - plan.Core.Counts[2] + counts.Faces};
             const auto &record = meshes.Get(edit->StoreId);
             edit->RetiredEdges = AllocateElementWork(chain.Scratch, a.EdgeHalfedges.HandleBound(record.EdgeData), before.Counts[3]);
@@ -1227,7 +1208,6 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         });
     }
     if (connectivity_words > UINT32_MAX) throw std::length_error("GPU connectivity scratch exceeds its address space.");
-    // The edits' connectivity repairs run as one batch.
     const auto rebuilt = std::make_shared<ConnectivityBatch>(chain.Scratch, uint32_t(connectivity_words));
     rebuilt->Begin();
     std::vector<uint32_t> fan_vertex_blocks;
@@ -1267,7 +1247,7 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         chain.Submit();
     }
 
-    // The edits' corner classes plan as one batch before one derive records the base normals the authored normals rebase on.
+    // Batch classification before deriving base normals for authored normal offsets.
     std::vector<LocalNormalWork> normals;
     normals.reserve(edits.size());
     for (auto *edit : edits) {
@@ -1280,7 +1260,7 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         }
         const auto state = rebuilt->ScratchSpan().subspan(connected.StateOffset, 4u);
         meshes.TrimInsertedElements(edit->StoreId, D::Edge, plan.NewEdges, chain.Scratch, state[0]);
-        // An edge's corners are its unpaired ones plus the two its first halfedge pairs unless it is open, so the unpaired corners change with the halfedges, edges and open edges.
+        // Each closed edge contributes two paired halfedges and each open edge contributes none.
         meshes.WriteRecord(edit->StoreId).UnpairedCorners += connected.HalfedgeCount - plan.Neighborhood.Counts[1] - 2u * (state[0] - state[1]) + 2u * (state[2] - state[3]);
         CheckElementWork(chain.Scratch, edit->RetiredEdges);
         normals.push_back({edit->StoreId, edit->Repair->Elements[0], edit->Repair->Counts[0], edit->Repair->Elements[2], edit->Repair->Counts[2]});
@@ -1300,7 +1280,6 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         }
         edit->Published = true;
     }
-    // The jobs with corner normals rebase their authored normals, one batch per group.
     for (auto *group : groups) {
         const auto normal = [](const MeshTopologyJob &job) { return (job.CornerAttributes & MeshAttributeBit_Normal) != 0u; };
         if (std::ranges::none_of(group->Jobs.Jobs, normal)) continue;
@@ -1347,10 +1326,9 @@ void MeshTopologyEdit::FinishAll(state::Registry &r, std::span<MeshTopologyEdit 
 }
 
 std::vector<GeometryTopologyResult> ExecuteGeometryTopology(state::Registry &r, std::span<const MeshTopologyTask> listed, const std::function<void(mtl::ComputeChain &, std::span<MeshTopologyEdit>, uint32_t first)> &finish, const std::function<void(std::span<const MeshTopologyEdit>, uint32_t first)> &constructed) {
-    // Level sets bound their outputs by their measured counts.
     const auto measured = MeasureLevelSets(r, listed);
     const auto tasks = measured.empty() ? listed : std::span<const MeshTopologyTask>{measured};
-    // A fresh copy emits before its source's one mutation overwrites the source's canonical values.
+    // Emit copies before overwriting canonical source values.
     std::set<uint32_t> mutated;
     for (const auto &task : tasks) {
         if (mutated.contains(task.SourceId)) {
@@ -1359,11 +1337,12 @@ std::vector<GeometryTopologyResult> ExecuteGeometryTopology(state::Registry &r, 
         if (!TopologyCreatesRecord(task.Op)) mutated.insert(task.SourceId);
     }
     const auto &meshes = r.Resources.get<MeshStore>();
-    // An edit records at most 11 closure jobs, 5 identity jobs, a connectivity edit job, 4 element repair jobs and 2 meshlet bounds jobs.
-    // Each job takes its record and its first tile in a job table, and each table its count.
+    // Budget 11 closure, 5 identity, 1 connectivity, 4 element repair and 2 meshlet bounds jobs per edit.
+    // Include the record and first tile per job and one count per table.
     constexpr auto JobWords = [](size_t bytes) { return uint32_t(bytes / sizeof(uint32_t)) + 2u; };
     constexpr uint32_t JobTableWords{11u * JobWords(sizeof(MeshClosureJob)) + 5u * JobWords(sizeof(TopologyIdentityJob)) + JobWords(sizeof(ConnectivityEditJob)) + 4u * JobWords(sizeof(ElementRepairJob)) + 2u * JobWords(sizeof(MeshletBoundsJob))};
-    // A task's scratch words, bounded before any GPU result: its fixed tables, its job tables, its job's layout at its output bounds with corner normals, its closures per source element, its publish per output element, and a Boolean's intersection work over the triangles of both sources with its job tables.
+    // Bound scratch before GPU results using fixed and job tables, maximum output with corner normals, closures and publication.
+    // Include Boolean intersections over both triangle sets and their job tables.
     const auto words = tasks | std::views::transform([&](const MeshTopologyTask &task) {
                            const Mesh first{meshes, task.SourceId};
                            const bool boolean = task.Op == MeshTopologyOp::Boolean;
@@ -1378,11 +1357,10 @@ std::vector<GeometryTopologyResult> ExecuteGeometryTopology(state::Registry &r, 
                            return clamped((3u << 10) + JobTableWords + layout + 16u * elements + 4u * emitted + (boolean ? 2u * vertices + 67u * triangles + BooleanTableWords : 0u));
                        }) |
         std::ranges::to<std::vector>();
-    // The tasks run in chunks whose scratch stays within the budget, in order.
     const auto split = ChunkByScratch(uint32_t(tasks.size()), ScratchWordBudget, [&](uint32_t i) { return words[i]; });
     std::vector<GeometryTopologyResult> results;
     results.reserve(tasks.size());
-    // The chunks run on one chain in turn, each after the scratch of the one before it is released.
+    // Reuse chain scratch after each chunk completes.
     mtl::ComputeChain chain{meshes.BufferContext(), TopologyScratchWords};
     for (const auto chunk : split.Chunks) {
         if (chunk.Offset) chain.ReleaseScratch();
@@ -1414,11 +1392,9 @@ ShortEdgesJob ShortEdgesOf(const MeshStore &meshes, uint32_t id, float distance)
         .Distance = distance,
     };
 }
-// Records `pass` over the halfedge blocks of every job.
 void RecordShortEdges(state::Registry &r, mtl::ComputeChain &chain, MeshPass pass, std::span<const ShortEdgesJob> jobs) {
     mtl::GatherPass(chain, GetMeshPipelines(r)[pass], jobs, [](const ShortEdgesJob &job) { return job.Blocks.Count * MeshElementBlockSize; });
 }
-// Whether each record has an edge shorter than its distance.
 std::vector<bool> HasShortEdges(state::Registry &r, std::span<const uint32_t> ids, std::span<const float> distances) {
     const auto &meshes = r.Resources.get<MeshStore>();
     mtl::ComputeChain chain{meshes.BufferContext()};
@@ -1433,7 +1409,7 @@ std::vector<bool> HasShortEdges(state::Registry &r, std::span<const uint32_t> id
     chain.Submit();
     return chain.Scratch.Get(flags) | std::views::transform([](uint32_t flag) { return flag != 0u; }) | std::ranges::to<std::vector>();
 }
-// Each record's edges with a vertex on their interior within its distance, each paired with that vertex, as a Subdivide junction list.
+// Return edge and interior vertex pairs within tolerance as Subdivide junctions.
 std::vector<std::vector<uint32_t>> Junctions(state::Registry &r, std::span<const uint32_t> ids, std::span<const float> distances) {
     const auto &meshes = r.Resources.get<MeshStore>();
     mtl::ComputeChain chain{meshes.BufferContext()};
@@ -1457,7 +1433,7 @@ std::vector<std::vector<uint32_t>> Junctions(state::Registry &r, std::span<const
            }) |
         std::ranges::to<std::vector>();
 }
-// The record's edges with more than two face sides, ascending.
+// Return sorted edges with more than two incident faces.
 std::vector<uint32_t> NonmanifoldEdges(const Mesh &mesh) {
     const auto &c = mesh.GetConnectivity();
     std::vector<uint32_t> edges;
@@ -1482,7 +1458,6 @@ std::vector<std::optional<uint32_t>> ExecuteGeometryBooleans(state::Registry &r,
     if (ids.empty()) return outputs;
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto tolerances = VertexExtents(meshes, GetMeshPipelines(r), ids) | std::views::transform([](float extent) { return RelativePrecision * extent; }) | std::ranges::to<std::vector>();
-    // Welds the records at the indices, each within its tolerance.
     const auto weld = [&](std::span<const uint32_t> indices) {
         std::vector<MeshTopologyTask> merges, loose;
         for (const auto i : indices) {
@@ -1511,7 +1486,7 @@ std::vector<std::optional<uint32_t>> ExecuteGeometryBooleans(state::Registry &r,
         weld(split);
         pending = std::move(split);
     }
-    // The weld joins surface sheets that touch along an edge, and an edge split there gives each sheet its own copy of the edge.
+    // Split edges shared by touching sheets after welding to restore separate edges.
     std::vector<MeshTopologyTask> separations;
     for (const auto id : ids) {
         if (const Mesh mesh{meshes, id}; !mesh.HasClosedSurface()) {

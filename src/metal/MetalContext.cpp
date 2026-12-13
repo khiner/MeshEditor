@@ -158,14 +158,14 @@ uint64_t Context::Commit(Command &&command) const {
     auto &slot = *Slots[command.Index];
     slot.Buffer->endCommandBuffer();
     command.Live = false;
-    // Encoding can allocate resources, so residency commits after it.
+    // Commit residency after encoding to include new allocations.
     CommitResidency();
     const auto serial = ++CommitSerial;
     const auto options = NS::TransferPtr(MTL4::CommitOptions::alloc()->init());
     options->addFeedbackHandler([ring = Feedbacks, serial](MTL4::CommitFeedback *feedback) {
         const AutoreleaseScope handler_pool;
         Feedback entry{serial, {feedback->GPUStartTime(), feedback->GPUEndTime(), {}}};
-        // A command queue error's own description holds only its code, and its underlying errors hold the cause.
+        // Read underlying errors for details beyond the command queue error code.
         for (const auto *error = feedback->error(); error; error = error->userInfo() ? error->userInfo()->object<NS::Error>(NS::UnderlyingErrorKey) : nullptr) {
             entry.Result.Error += std::format("{}{}", entry.Result.Error.empty() ? "" : ": ", error->localizedDescription()->utf8String());
         }
@@ -222,7 +222,7 @@ Context::TeardownScope::TeardownScope(const Context &ctx) : Ctx(ctx), Outer(std:
 Context::TeardownScope::~TeardownScope() { Ctx.TearingDown = Outer; }
 
 void Context::Await(MTL::SharedEvent &event, uint64_t value, const char *failure) const {
-    // The queue signals the event as each of its commands completes, so a timeout after the event advanced waits again.
+    // Retry a timed-out wait when the event has advanced.
     for (uint64_t reached = event.signaledValue(); !event.waitUntilSignaledValue(value, WaitTimeoutMs);) {
         if (const uint64_t now = event.signaledValue(); now != reached) {
             reached = now;
@@ -240,7 +240,7 @@ void Context::AddResident(MTL::Allocation *resource) const {
     if (!Residency || !resource) return;
     // An allocation added back before its pending removal commits stays in the set.
     if (PendingResidentRemovals.erase(resource)) return;
-    // A membership change recommits the whole set, so a resident allocation leaves it untouched.
+    // Skip redundant residency changes to avoid committing the full set.
     if (Residency->containsAllocation(resource)) return;
     Residency->addAllocation(resource);
     ResidencyDirty = true;
@@ -291,7 +291,7 @@ void Context::UpdatePendingMappings() const {
             offset += count;
         }
     }
-    // Unmaps follow the maps, so a retired address with a pending map ends unmapped.
+    // Apply unmaps last to retire addresses with pending maps.
     for (const auto &retired : PendingRetired) {
         if (retired.Mapped.empty()) continue;
         auto &command = commands.emplace_back(MappingCommand{retired.Addresses.get(), nullptr, {}});
@@ -313,7 +313,7 @@ void Context::UpdatePendingMappings() const {
 void Context::CommitResidency() const {
     const AutoreleaseScope pool;
     if (Residency && (ResidencyDirty || !PendingResidentRemovals.empty())) {
-        // A command in flight references the set, so every commit completes before the set changes and a removed allocation releases after the commit.
+        // Wait for all commands before changing the set and release removed allocations after commit.
         WaitIdle();
         for (const auto &[resource, held] : PendingResidentRemovals) Residency->removeAllocation(resource);
         Residency->commit();
@@ -333,7 +333,7 @@ void Context::TrimPageCache(uint64_t keep_bytes) const {
     const AutoreleaseScope pool;
     uint64_t retired_bytes = 0u;
     for (const auto &retired : PendingRetired) retired_bytes += retired.Pages.size() * PhysicalPageBytes;
-    // A pending unmap can refer to the pages of an empty slab, so the unmaps run before its heap releases.
+    // Unmap pages before releasing empty slab heaps.
     const bool trim = PagePool && PagePool->CachedBytes() > keep_bytes;
     if (trim || retired_bytes > keep_bytes) DrainMappings();
     if (!trim) return;

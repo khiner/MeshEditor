@@ -1,8 +1,6 @@
 <?xml version="1.0"?>
 <materialx version="1.39">
-  <!--
-    Implementations of MeshEditor's nodes whose precision a graph of standard nodes does not reach.
-  -->
+  <!-- Use GLSL where a graph of standard nodes lacks the required precision. -->
 
   <implementation name="IM_truncatedmodulo_float_genglsl" nodedef="ND_truncatedmodulo_float" target="genglsl" sourcecode="({{in2}} != 0.0) ? {{in1}} - {{in2}} * trunc({{in1}} / {{in2}}) : 0.0" />
   <implementation name="IM_sinh_float_genglsl" nodedef="ND_sinh_float" target="genglsl" sourcecode="sinh({{in}})" />

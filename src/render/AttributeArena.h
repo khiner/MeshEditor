@@ -1,7 +1,7 @@
 #pragma once
 #include "metal/BufferArena.h"
 
-// Sparse radix addressing shares allocation and pruning while each attribute retains its shader-visible node and payload layout.
+// Share sparse radix allocation and pruning across attributes while preserving each shader layout.
 // Zero denotes absence.
 template<typename Node, typename T, uint32_t PayloadCount, uint32_t RadixBits, uint32_t Levels>
 class AttributeArena {

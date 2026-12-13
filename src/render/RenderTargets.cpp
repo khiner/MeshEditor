@@ -12,10 +12,10 @@
 namespace Format = mtl::Format;
 
 namespace {
-// The most words of the largest workspace buffer that a word index reaches.
+// Maximum workspace size addressable by word index
 uint64_t MaxBufferWords(const mtl::Context &ctx) { return std::min<uint64_t>(std::bit_floor(uint64_t(ctx.Device->maxBufferLength())) / sizeof(uint32_t), std::numeric_limits<uint32_t>::max()); }
 
-// Reserves `words` words in the workspace buffer, which takes a new buffer when it is missing or more than twice as large, since a buffer only grows.
+// Allocate a new workspace if missing or above twice the requested size because buffers only grow.
 void ReserveWords(std::unique_ptr<mtl::Buffer> &buffer, mtl::BufferContext &buffers, uint64_t words) {
     const auto bytes = words * sizeof(uint32_t);
     if (buffer && bytes <= buffer->Contents().size() / 2u) buffer.reset();
@@ -37,11 +37,10 @@ RenderTargets::ScreenT::Pyramid MakePyramid(const mtl::Context &ctx, mtl::Extent
 }
 } // namespace
 
-// The targets of a viewport without overlays retain a single texel so their bindings stay valid.
 RenderTargets::ScreenT::ScreenT(const mtl::Context &ctx, mtl::Extent2D extent, mtl::BindlessSet &slots, bool overlays)
-    // Visibility depth remains paired with its IDs throughout shading and selection.
+    // Preserve the visibility and depth pair until shading and selection finish.
     : VisibilityDepth{mtl::CreateTexture2D(ctx, Format::Depth, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)},
-      // Scratch depth exists only inside a pass that clears it, so it holds no memory.
+      // Use memoryless scratch depth for passes that clear it.
       ScratchDepth{mtl::CreateTexture2D(ctx, Format::Depth, extent, MTL::TextureUsageRenderTarget, 1, MTL::StorageModeMemoryless)},
       VisibilityImage{mtl::CreateTexture2D(ctx, Format::Uint, extent, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)},
       SilhouetteImage{mtl::CreateTexture2D(ctx, Format::Float2, overlays ? extent : mtl::Extent2D{1, 1}, MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead)},
@@ -140,7 +139,7 @@ RenderTargets::FragmentFit RenderTargets::FitFragmentLists() {
     if (!Fragments) return FragmentFit::Held;
     Fragments->Overflowed = false;
     if (!std::exchange(Fragments->Listed, false)) return FragmentFit::Held;
-    // The list pass counts every fragment it lists in the header's first word, including those past the lists' end.
+    // Include fragments beyond capacity in the header count.
     const auto listed = Fragments->Words->GetSpan<uint32_t>({0u, 1u})[0];
     auto &capacity = Fragments->Capacity;
     if (listed <= capacity) {
@@ -149,7 +148,7 @@ RenderTargets::FragmentFit RenderTargets::FitFragmentLists() {
     }
     if (capacity == Fragments->Limit) return FragmentFit::Exhausted;
     capacity = uint32_t(std::min(std::bit_ceil(uint64_t(listed)), uint64_t(Fragments->Limit)));
-    // A frame that dropped fragments left their surfaces out of its samples, so accumulation starts again.
+    // Restart accumulation after fragment overflow to exclude incomplete samples.
     if (RayTracing) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
     if (Shadows) Shadows->Frames = 0u;
     Fragments->Overflowed = true;
@@ -165,7 +164,7 @@ bool RenderTargets::FitRayQueue() {
     const bool overflowed = RayTracing->Overflowed = sampled > capacity;
     const auto extent = RayTracing->Radiance.Extent;
     if (sampled > capacity || sampled < capacity / 4u) capacity = std::min(std::bit_ceil(std::max(sampled, 1u)), extent.Width * extent.Height);
-    // A frame that dropped samples leaves them out of its histories, so accumulation starts again.
+    // Restart accumulation after sample overflow to exclude incomplete history.
     if (overflowed) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
     return overflowed;
 }

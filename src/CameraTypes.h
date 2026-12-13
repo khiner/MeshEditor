@@ -13,7 +13,6 @@ using numeric::vec2;
 inline constexpr float DefaultAspectRatio{16.f / 9.f};
 inline constexpr float DefaultPerspectiveNearClip{0.1f}, DefaultPerspectiveFarClip{1000.f};
 inline constexpr float MinNearClip{1e-6f}, MaxNearClip{10.f}, MaxFarClip{DefaultPerspectiveFarClip}, MinNearFarDelta{0.01f};
-// The editor view's near plane.
 inline constexpr float ViewNearClip{1e-5f};
 
 // Each camera object has exactly one of these two lens components.
@@ -29,9 +28,9 @@ struct Orthographic {
 
 struct Perspective {
     float FieldOfViewRad;
-    float FarClip; // Infinity selects an infinite projection matrix.
+    float FarClip;
     float NearClip;
-    float AspectRatio{0}; // 0 uses the viewport aspect.
+    float AspectRatio{0};
 
     bool HasFarClip() const { return std::isfinite(FarClip); }
     bool HasAspectRatio() const { return AspectRatio > 0; }

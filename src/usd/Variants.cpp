@@ -7,7 +7,6 @@
 
 namespace usd {
 namespace {
-// A hash of the bytes of a prim subtree's composed contents, chained over each run of bytes.
 struct Hasher {
     uint64_t Hash{};
 
@@ -31,10 +30,8 @@ struct Hasher {
     }
 };
 
-// The hash of what the stage composes at each prim at and below the path, in walk order, apart from material bindings and the material networks they bind.
-// An instance hashes the contents of its prototype at their paths relative to the instance.
-// Without values it hashes the subtree's structure: its prims and the names, types and authored state of their properties.
-// The walk stops at the first prim whose hash differs from the reference's, when there is a reference.
+// Hash composed prims in traversal order excluding material bindings and bound networks, stopping at the first reference mismatch.
+// Use instance-relative prototype paths and include property names, types and authored status even when skipping values.
 std::vector<uint64_t> ContentHashes(const Stage &stage, const std::string &path, bool values, std::span<const uint64_t> reference) {
     std::vector<uint64_t> hashes;
     const auto root = PrimAt(stage, path);
@@ -105,7 +102,7 @@ struct BindingSite {
     std::array<bool, ShadingPurposes.size()> Varied{};
 };
 
-// The material binding sites of the nodes at and below the prim's node, and of its instance's prototype, at their paths below the prim's read path.
+// Include instance prototype bindings relative to the read path.
 std::vector<BindingSite> BindingSites(const Scene &scene, uint32_t owner, const std::string &path, const std::string &read_path) {
     std::vector<BindingSite> sites;
     const auto &node = scene.Nodes[owner];
@@ -135,8 +132,7 @@ std::vector<BindingSite> BindingSites(const Scene &scene, uint32_t owner, const 
     return sites;
 }
 
-// Records the variant's opinions at the site that differ from the site's base.
-// An opinion equal to the base still records where the variant authors it, since it masks another set's opinion when both are selected.
+// Record authored bindings even when equal to the base because they can override another selected set.
 void RecordBindings(const Stage &stage, std::string_view owner, std::string_view set, std::string_view variant, BindingSite &site, ShadingOpinions opinions, std::vector<SceneBinding> &out) {
     for (size_t purpose = 0; purpose < opinions.size(); ++purpose) {
         if (opinions[purpose] == site.Base[purpose] &&
@@ -145,7 +141,7 @@ void RecordBindings(const Stage &stage, std::string_view owner, std::string_view
         out.push_back({site.Node, site.Slot, ShadingPurposes[purpose], std::move(opinions[purpose])});
     }
 }
-// Gives the set the base binding of each site and purpose one of its variants binds.
+// Capture base bindings by site and purpose.
 void TakeBase(std::span<BindingSite> sites, SceneVariantSet &set) {
     for (auto &site : sites) {
         for (size_t p = 0; p < site.Base.size(); ++p) {
@@ -154,8 +150,8 @@ void TakeBase(std::span<BindingSite> sites, SceneVariantSet &set) {
     }
 }
 
-// Reads the prim's listed sets by selecting their variants on the over stage, which holds no selection of the prim before and after.
-// The listed sets of a prim hold only bindings, so their base reads once with all of them blocked when there are several.
+// Read the shared base once with all listed sets blocked.
+// Clear over-stage prim selections before and after enumeration.
 void ReadListedSets(const Stage &over, const VariantPrim &prim, std::span<const Token> listed, Scene &scene) {
     const auto &read_path = prim.ReadPath;
     auto sites = BindingSites(scene, prim.Node, Path(prim.P), read_path);
@@ -222,7 +218,6 @@ std::optional<SceneVariantSet> ReadMaterialVariantSet(const Scene &scene, uint32
         }
         opinions.emplace(variant, read(*other));
     }
-    // The base is the stage without a selection of the set, which is the stage itself when it selects none.
     std::optional<Stage> cleared;
     if (!selected.empty() && !(cleared = open(""))) return {};
     for (auto &site : sites) site.Base = MaterialOpinions(cleared ? *cleared : stage, site.Path);

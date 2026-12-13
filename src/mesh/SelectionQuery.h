@@ -3,10 +3,8 @@
 #include "gpu/ElementSelectQuery.h"
 #include "metal/Buffer.h"
 
-// Grow-only query masks address canonical elements.
-// Fresh backing is zero.
-// Every query consumes and clears its active words before reuse.
-// The append list needs no initialization beyond its scalar count.
+// Start new mask storage at zero and clear all active words before reuse.
+// Initialize only the count for append lists.
 struct SelectionQuery {
     explicit SelectionQuery(mtl::BufferContext &ctx)
         : Masks(ctx, 0), Words(ctx, 0), Count(ctx, 0) {}

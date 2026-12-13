@@ -10,10 +10,10 @@ import tempfile
 
 Revision = '9477fa4eb0b99a6a92c95899c32b51e31aead8b1'
 Source = 'release/datafiles/preview.blend'
-# Each exported file by the collection it holds the meshes of, which a preview shape's label is.
+# Collection names double as preview labels.
 Shapes = {collection: collection.replace(' ', '') for collection in ('Flat', 'Sphere', 'Cube', 'Shader Ball', 'Cloth', 'Fluid')}
 
-# Runs inside Blender: shows every collection, then exports each shape's meshes with their modifiers at viewport levels in Y-up meters.
+# Run in Blender with all collections visible and viewport modifiers applied, in Y-up meters.
 Export = '''
 import bpy, sys
 out, shapes = sys.argv[sys.argv.index("--") + 1], eval(sys.argv[sys.argv.index("--") + 2])
@@ -39,7 +39,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('blender', type=Path, help='Blender source checkout')
 parser.add_argument('--binary', type=Path, default=Path('/Applications/Blender.app/Contents/MacOS/Blender'), help='Blender executable')
 args = parser.parse_args()
-# The file is in git-lfs, which the filters resolve.
+# Resolve the Git LFS object with --filters.
 blend = subprocess.check_output(['git', '-C', str(args.blender), 'cat-file', '--filters', f'{Revision}:{Source}'])
 output = Path(__file__).resolve().parents[1] / 'res/preview'
 output.mkdir(exist_ok=True)
@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as scratch:
     subprocess.run([str(args.binary), '-b', str(source), '--python', str(script), '--', scratch, repr(Shapes)], check=True, stdout=subprocess.DEVNULL)
     for name in Shapes.values():
         (output / f'{name}.obj').write_text('\n'.join(line for line in (Path(scratch) / f'{name}.obj').read_text().splitlines() if not line.startswith('#')) + '\n')
-        # A material keeps its name and diffuse color alone, without the specular term the exporter gives every material.
+        # Keep names and diffuse colors to exclude Blender's default specular term.
         materials = [line for line in (Path(scratch) / f'{name}.mtl').read_text().splitlines() if line.startswith(('newmtl ', 'Kd '))]
         (output / f'{name}.mtl').write_text('\n'.join(line + '\nKs 0 0 0' if line.startswith('Kd ') else line for line in materials) + '\n')
 version = subprocess.check_output([str(args.binary), '--version'], text=True).splitlines()[0]

@@ -19,7 +19,7 @@ constexpr std::string_view LeafName(std::string_view name) {
 }
 template<typename T> consteval std::string_view LeafName() { return LeafName(TypeName<T>()); }
 
-// The type's name with every anonymous namespace removed, so a private type's name has the form of a public one's.
+// Omit anonymous namespaces for consistent private and public type names.
 template<typename T> inline constexpr auto CanonicalChars = [] {
     constexpr std::string_view anonymous = "(anonymous namespace)::", name = TypeName<T>();
     std::array<char, name.size()> chars{};
@@ -97,8 +97,7 @@ template<TypeId Base, TypeId Count, typename... Ts> struct Schema {
     }
 };
 template<typename T> inline constexpr TypeId Slot = SchemaSize;
-// Whether an entity with a base and no value of the type of its own shows its base's value.
-// Each domain sets it for its types in its <Domain>Schema.h header.
+// Mark types that entities inherit from their base in each domain's <Domain>Schema.h.
 template<typename T> inline constexpr bool Shown = false;
 template<typename T> consteval TypeId Type() {
     static_assert(Slot<std::remove_cv_t<T>> < SchemaSize, "list this type in its domain's Schema header");

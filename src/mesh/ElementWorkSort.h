@@ -7,7 +7,6 @@ namespace mtl {
 struct ComputeChain;
 } // namespace mtl
 
-// Records sorting occupied block keys and publishing compact prefixes, with temporaries in the chain's scratch.
+// Publish compact prefixes in sorted block order using chain scratch.
 void EncodeSortElementWork(state::Registry &, mtl::ComputeChain &, std::span<const ElementWork>);
-// The chain scratch words sorting one work domain of `capacity` slots takes.
 uint32_t SortElementWorkWords(uint32_t capacity);

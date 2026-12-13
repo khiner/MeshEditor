@@ -24,7 +24,7 @@ ImGuiRenderer::ImGuiRenderer(LibraryCache &libraries, MTL::PixelFormat target)
 
 ImGuiRenderer::~ImGuiRenderer() {
     const AutoreleaseScope pool;
-    // The platform backend's viewport data goes with the renderer, as ImGui's renderer backends do it.
+    // Keep platform viewport data with the renderer to match ImGui backends.
     ImGui::DestroyPlatformWindows();
     for (auto *texture : ImGui::GetPlatformIO().Textures) {
         if (texture->BackendUserData) {
@@ -113,7 +113,7 @@ void ImGuiRenderer::Render(ImDrawData *draw_data, RenderEncoder encoder) {
             if (const auto texture = cmd.GetTexID(); texture != ImTextureID_Invalid) command.SetTexture(reinterpret_cast<MTL::Texture *>(texture), ImageBinding);
             command.SetAddress(vertices + uint64_t(cmd.VtxOffset) * sizeof(ImDrawVert), VertexBinding);
             const auto index_offset = uint64_t(cmd.IdxOffset) * sizeof(ImDrawIdx);
-            // Metal bounds a draw's index reads from its address rounded down to four bytes, so the length runs from there.
+            // Measure index length from the address rounded down to four bytes for Metal bounds checks.
             encoder->drawIndexedPrimitives(
                 MTL::PrimitiveTypeTriangle, cmd.ElemCount, sizeof(ImDrawIdx) == 2 ? MTL::IndexTypeUInt16 : MTL::IndexTypeUInt32,
                 indices + index_offset, index_bytes - (index_offset & ~uint64_t{3})

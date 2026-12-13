@@ -175,7 +175,7 @@ void BoneMat3ToVecRoll(const mat3 &m, vec3 &direction, float &roll) {
     roll = 2.f * std::atan2(Dot(vec3{twist.x, twist.y, twist.z}, nor), twist.w);
 }
 
-// One deform buffer per skin is shared across mesh objects, so a skinned mesh moved off its armature shifts rigidly instead of stretching.
+// Sharing one deform buffer per skin keeps mesh offsets from the armature rigid.
 void ComputeDeformMatrices(
     const Armature &data, uint32_t skin_slot,
     std::span<const mat4> bone_pose_world, std::span<mat4> out_deform_matrices
@@ -196,9 +196,7 @@ void ComputeDeformMatrices(
 }
 
 namespace {
-// Blend `pre_local` toward the transform implied by `target_world` at `c.Influence`.
-// Performs calculations in armature-local space after `armature_world_inv` converts the target from world space.
-// Preserves scale from `pre_local`.
+// Blend toward target_world in armature space by c.Influence and preserve pre_local scale.
 Transform ApplyBoneConstraint(
     const BoneConstraint &c, const Transform &pre_local,
     const mat4 &parent_pose_world, const mat4 &armature_world_inv, const mat4 &target_world
@@ -227,14 +225,13 @@ Transform ApplyBoneConstraints(const state::Registry &r, const BoneConstraints &
 
 void SetRestLocals(Armature &armature, std::span<const std::pair<uint32_t, Transform>> edited) {
     auto &bones = armature.Bones;
-    // Each bone whose rest world transform changes.
     std::vector<bool> moved(bones.size());
     for (const auto &[i, local] : edited) {
         bones[i].RestLocal.P = local.P;
         bones[i].RestLocal.R = local.R;
         moved[i] = true;
     }
-    // A parent precedes its children, so its rest world transform is current when a child reads it.
+    // Parent-first traversal ensures each child reads the updated rest transform.
     for (uint32_t i = 0; i < bones.size(); ++i) {
         auto &bone = bones[i];
         const auto parent = bone.ParentIndex;
@@ -254,7 +251,7 @@ void SetRestLocals(Armature &armature, std::span<const std::pair<uint32_t, Trans
 std::vector<float> ComputeBoneDisplayScales(const Armature &armature) {
     static constexpr float MinBoneLength = 0.004f;
     const auto &bones = armature.Bones;
-    // Zero marks an unresolved bone, since every resolved scale is positive.
+    // Zero marks unresolved bones because resolved scales are positive.
     std::vector<float> scales(bones.size(), 0.f);
     const auto resolve = [&](this const auto &self, uint32_t i) -> float {
         if (scales[i] > 0.f) return scales[i];

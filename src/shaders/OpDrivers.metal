@@ -41,7 +41,7 @@ kernel void OpPointDriver(
     for (uint w = 0u; w < pc.Words; ++w) result[w] = out[w];
 }
 
-// A texel's point is its triangle's point under its center, or the triangle's nearest point within the margin, and its neighbors move its weights by one texel along each axis.
+// Use the texel center or nearest triangle point within the margin and offset weights by one texel along each axis for neighbors.
 // Inside the triangle, the baked set's texture coordinate is the texel's center.
 kernel void OpTexelsDriver(JOB_TABLE_ARGS(OpTexelsJob), OpPrograms programs [[buffer(BufferIndex_Programs)]]) {
     JOB_THREAD(job, i);
@@ -53,7 +53,6 @@ kernel void OpTexelsDriver(JOB_TABLE_ARGS(OpTexelsJob), OpPrograms programs [[bu
         const ConnectivityView conn{b, job.Call.Geometry.Connectivity};
         const uint3 corners = uint3(BindlessBuffer(packed_uint3, b, job.TrianglesSlot)[held - 1u]);
         const BakeTriangle t = BakeTriangleOf(b, job.Call.Geometry.Texcoords[job.UvSet], corners, job.Width, job.Height);
-        // Without a margin, every texel that holds a triangle is one the triangle covers.
         const bool inside = job.Margin == 0u || BakeCovers(t, center);
         const float3 w = inside ? BakeWeights(t, center) : BakeNearest(t, center);
         if (inside || distance(BakePosition(t, w), center) <= float(job.Margin)) {
@@ -78,7 +77,7 @@ kernel void OpTexelsDriver(JOB_TABLE_ARGS(OpTexelsJob), OpPrograms programs [[bu
 
 // The texture coordinates of a position on the grid, in texels from its top left.
 inline float2 OpGridCoordinates(constant OpGridPushConstants &pc, float2 at) { return float2(at.x / float(pc.Width), 1.0f - at.y / float(pc.Height)); }
-// A texel's point is at its center and holds its texture coordinates in every set, and its neighbors are the next texels' along each axis.
+// Use center coordinates in every set and sample neighboring texels along each axis.
 kernel void OpGridDriver(
     uint i [[thread_position_in_grid]],
     device const BindlessSet &b [[buffer(BufferIndex_Bindless)]],

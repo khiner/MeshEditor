@@ -10,9 +10,8 @@ std::optional<UvTransform> UvTransformOf(const std::array<float, 6> &m) {
     if (sx == 0.f) return {};
     const float rotation = std::atan2(m[3], m[0]), c = std::cos(rotation), s = std::sin(rotation);
     const float sy = c * m[4] - s * m[1];
-    // A shear has no record transform.
     if (std::abs(-s * sy - m[1]) > 1e-6f * std::max(1.f, std::abs(sy)) || std::abs(c * sy - m[4]) > 1e-6f * std::max(1.f, std::abs(sy))) return {};
-    // Each product rounds alone, so the offset is a difference of floats that the rows can hold exactly.
+    // Round each product separately to preserve the row offsets as exact float differences.
     const float shift = s * sy, lift = 1.f - c * sy;
     return UvTransform{.Offset = {m[2] - shift, lift - m[5]}, .Scale = {sx, sy}, .Rotation = rotation};
 }
@@ -34,7 +33,7 @@ std::tuple<TextureFilter, TextureFilter, MipFilter> FiltertypeFilters(std::strin
 
 Graph TextureGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type type, std::optional<uint32_t> channel, bool keyed, std::array<uint32_t, 3> *transform_nodes) {
     Graph graph;
-    std::vector<mx::Type> types; // By node, its output's type
+    std::vector<mx::Type> types;
     const auto type_of = [&](const Source &source) {
         return std::visit(overloaded{[](const Literal &l) { return l.Type; }, [](const Word &w) { return w.Type; }, [&](const Link &l) { return types[l.Node]; }, [](const Image &) { return mx::Type::Filename; }}, source);
     };
@@ -51,7 +50,7 @@ Graph TextureGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type 
         const auto binary = [&](std::string_view op, Source from, Source value) {
             return add(op, {{"in1", std::move(from)}, {"in2", std::move(value)}}, mx::Type::Vector2);
         };
-        // The texture transform operates in V-down coordinates, so flip V on both sides.
+        // Flip V on both sides of the V-down texture transform.
         const auto flip = [&](Source value) {
             return binary("add", binary("multiply", std::move(value), literal({1, -1})), literal({0, 1}));
         };
@@ -66,7 +65,7 @@ Graph TextureGraph(const mx::Library &lib, const TextureInfo &texture, mx::Type 
     }
     const auto sampling = UnpackSampling(texture.Sampling);
     std::vector<Input> inputs{{"file", Image{0u}}, {"texcoord", coordinates}, {"uaddressmode", Literal{mx::Type::String, std::string{AddressMode(sampling.WrapS)}}}, {"vaddressmode", Literal{mx::Type::String, std::string{AddressMode(sampling.WrapT)}}}};
-    // MaterialX's one filter type is closest where both filters are nearest, and linear otherwise.
+    // Select closest only when both filters use nearest sampling.
     if (sampling.MagFilter == TextureFilter::Nearest && sampling.MinFilter == TextureFilter::Nearest) inputs.push_back({"filtertype", Literal{mx::Type::String, std::string{"closest"}}});
     auto out = add("image", std::move(inputs), channel ? mx::Type::Color4 : type);
     if (channel) out = add("extract", {{"in", out}, {"index", Literal{mx::Type::Integer, words(int32_t(*channel))}}}, mx::Type::Float);

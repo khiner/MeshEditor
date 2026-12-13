@@ -6,7 +6,7 @@
 #include <numeric>
 
 namespace graph {
-// Check authored object reads before changing any target; a self read retains its existing missing-mesh behavior.
+// Check authored object reads before editing targets to preserve missing-mesh handling for self references.
 bool ObjectReferencesAcyclic(const state::Registry &r, std::span<const state::Entity> nodes, state::Entity object, state::Entity additional_reader, std::optional<std::pair<state::Entity, state::Entity>> binding) {
     const auto graphs = SortedEntities(r.view<const GeometryGraph>());
     const auto uses = SubgraphUses(r);
@@ -35,8 +35,7 @@ bool ObjectReferencesAcyclic(const state::Registry &r, std::span<const state::En
     return order.size() == graphs.size();
 }
 
-// Order nodes after their dependencies, preserving authoring order among ready nodes.
-// An edit whose slot is one past a node's last slot adds a slot.
+// Preserve authoring order among ready nodes and allow edits to append one slot.
 CookPlan Plan(const state::Registry &r, state::Entity graph, bool bypass, const SocketEdit *edit) {
     CookPlan plan{.InputFirst = {0u}, .SocketFirst = {0u}};
     const auto added = [&](const NodeRecord &node, size_t slots) { return !node.InBuiltinSubgraph && edit && edit->Node == node.Entity && edit->Socket == slots && node.Kind != KindOf<SubgraphNode>; };
@@ -64,7 +63,6 @@ CookPlan Plan(const state::Registry &r, state::Entity graph, bool bypass, const 
         path.push_back(node);
         return IndexOf(plan, path);
     };
-    // The subgraph nodes enclosing node `n`.
     const auto enclosing = [&](uint32_t n) {
         const auto path = PathOf(plan, n);
         return NodePath{path.begin(), path.end() - 1};
@@ -92,7 +90,7 @@ CookPlan Plan(const state::Registry &r, state::Entity graph, bool bypass, const 
             for (uint32_t i = plan.InputFirst[n]; i < plan.InputFirst[n + 1u]; ++i)
                 if (const auto link = plan.Inputs[i]; link.FromNode != NoNode) visit(link.FromNode, n);
     });
-    // Only an op node's sockets differ from its kind's, so a plan without op nodes reads its kinds' sockets.
+    // Reuse fixed kind sockets in plans without ops.
     if (std::ranges::any_of(plan.Nodes, [](const NodeRecord &node) { return node.Kind == KindOf<Op>; })) {
         plan.ViewSockets.resize(plan.SocketFirst.back());
         for (uint32_t n = 0; n < count; ++n) {
@@ -111,7 +109,6 @@ CookPlan Plan(const state::Registry &r, state::Entity graph, bool bypass, const 
         });
         for (auto s = plan.SocketFirst[n] + definition->Inputs; s < plan.SocketFirst[n + 1u]; ++s) plan.ViewSockets[s].Varies = varies;
     }
-    // A cycle through ports leaves no order.
     for (uint32_t n = 0; n < count && !plan.Order.empty(); ++n) {
         const auto &node = plan.Nodes[n];
         if (node.Kind != KindOf<SubgraphNode>) continue;
@@ -135,7 +132,6 @@ std::optional<uint16_t> BypassInput(uint16_t kind) {
     return {};
 }
 
-// A node's parent precedes it.
 void IndexNodes(CookPlan &plan) {
     plan.ByEntity.resize(plan.Nodes.size());
     std::iota(plan.ByEntity.begin(), plan.ByEntity.end(), 0u);
@@ -166,7 +162,6 @@ uint32_t IndexOf(const CookPlan &plan, std::span<const state::Entity> path) {
 }
 
 void BindDisplay(const state::Registry &r, const GeometryGraph &graph, CookPlan &plan) {
-    // The node's occurrence in the subgraph nodes of `enclosing`.
     const auto occurrence = [&](std::span<const state::Entity> enclosing, state::Entity node) {
         const auto parent = enclosing.empty() ? NoNode : IndexOf(plan, enclosing);
         return enclosing.empty() || parent != NoNode ? IndexOf(plan, parent, node) : NoNode;
@@ -223,7 +218,7 @@ std::optional<CookPlan> Revalued(const state::Registry &r, const CookPlan &plan,
         uses.push_back(held->first);
     }
     auto revalued = plan;
-    // An input that held no constant either reads a port holding no value or default, or belongs to a node whose inputs the compile cleared.
+    // Absent constants can indicate unbound ports or inputs cleared during compilation.
     for (const auto &read : plan.PortReads) {
         auto &constant = revalued.Inputs[read.Input].Constant;
         if (!constant || !std::ranges::contains(uses, read.Use)) continue;

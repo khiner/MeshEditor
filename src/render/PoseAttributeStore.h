@@ -34,7 +34,7 @@ public:
     };
     Prepared Prepare(state::Entity entity, uint32_t store, uint64_t revision, uint32_t count, std::span<const uint32_t> blocks, uint32_t domain = 0u) {
         auto &group = Groups[entity];
-        // A restored element set takes an earlier revision again, so its blocks also decide whether the group holds it.
+        // Check block membership as well as revision because restores can reuse earlier revision numbers.
         const bool held = blocks.size() == group.Blocks.size() && std::ranges::all_of(blocks, [&](uint32_t block) { return group.Blocks.contains(block); });
         if (group.Store == store && group.Domain == domain && group.Revision == revision && group.Roots.size() == count && held) {
             return {group.Roots, false, group.LayoutRevision};
@@ -70,7 +70,6 @@ public:
         group.Blocks = std::move(membership);
         return {group.Roots, true, group.LayoutRevision};
     }
-    // Releases the entity's roots, if it has any.
     void Release(state::Entity entity) {
         const auto it = Groups.find(entity);
         if (it == Groups.end()) return;
@@ -90,7 +89,7 @@ public:
         Values.Reset();
     }
 
-    // Publication supplies changed canonical block IDs, so unchanged groups adopt the revision without re-enumerating their surviving membership.
+    // Update revisions of unchanged groups without enumerating members using published block IDs.
     void UpdateBlocks(uint32_t store, uint64_t revision, std::span<const uint32_t> blocks, auto &&present, uint32_t domain = 0u) {
         const auto found = ByStore.find(store);
         if (found == ByStore.end()) return;

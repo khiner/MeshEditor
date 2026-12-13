@@ -2,7 +2,6 @@
 #pragma METAL fp math_mode(safe)
 #pragma METAL fp contract(off)
 
-// The fill of a plane arrangement.
 #include "BooleanCollider.metal"
 #include "BooleanShadows.metal"
 #include "ConnectivityRead.metal"
@@ -15,10 +14,9 @@
 constant float RegionParallelTolerance = 1e-6f;
 
 using RegionContext = TableJobContext<RegionJob>;
-// Declares a job table kernel's context, its tile's job and the thread's index `index` within the job.
 #define REGION_THREAD(index) JOB_THREAD(job_record, index); const RegionContext ctx{b, job_record}; const RegionJob job = ctx.Job()
 
-// The plane geometry at z zero, with the first operand's vertices moving an eighth further than the second's and shifted per axis.
+// Project to z = 0 with per-axis shifts and an eighth more displacement on the first operand.
 struct RegionGeometry {
     device const packed_float2 *Positions, *Moves;
     device const RegionSegment *Segments;
@@ -43,7 +41,7 @@ inline RegionGeometry Geometry(RegionContext ctx, RegionJob job) {
     }
     return {ctx.Run<packed_float2>(job.Positions), ctx.Run<packed_float2>(job.Moves), ctx.Run<RegionSegment>(job.SegmentRecords), job.Vertices[0], BoolTolerance(scale)};
 }
-// The winding a segment of direction d adds to a point below it that it shadows in x, when the ray from the point along y crosses it.
+// Count signed crossings along positive y from the point below the segment.
 inline int RayContribution(float2 d) { return d.x > 0.f ? -1 : d.x < 0.f ? 1 : 0; }
 inline float Cross2(float2 a, float2 b) { return a.x * b.y - a.y * b.x; }
 // Whether a point displaced from a vertex of segment L by u, then by far less along `tie`, lies below L.
@@ -84,7 +82,7 @@ inline float ParameterShift(RegionGeometry g, uint s, uint t, float lambda) {
     const float mu = Cross2(start - origin, u) / uv;
     return (Cross2(r - p, v) + mu * Cross2(dv, v) - lambda * Cross2(du, v)) / uv;
 }
-// Parameters farther apart than `tolerance` decide, then the parameters' moves, then the other segment.
+// Break parameter ties within tolerance by first-order displacement and then by segment.
 inline bool CrossingBefore(RegionCrossing a, RegionCrossing c, float tolerance) {
     if (abs(a.Parameter - c.Parameter) > tolerance) return a.Parameter < c.Parameter;
     if (a.Shift != c.Shift) return a.Shift < c.Shift;
@@ -99,7 +97,7 @@ inline float2 PlaneCoordinates(constant RegionSegmentsJob &pc, float3 d) { retur
 inline float2 PlanePosition(device const BindlessSet &b, constant RegionSegmentsJob &pc, ConnectivityView view, uint corner) {
     return PlaneCoordinates(pc, RecordPosition(b, pc, view, corner) - float3(pc.Point));
 }
-// Whether a live face's halfedge is selected, which is always unless the job takes cusps only.
+// Select all live face halfedges unless restricted to cusps.
 inline bool Selected(device const BindlessSet &b, constant RegionSegmentsJob &pc, ConnectivityView view, uint h) {
     if (!pc.Cusps) return true;
     const uint face = view.HalfedgeFace(h);
@@ -130,7 +128,7 @@ template<typename Visit> inline void ForEachFaceSegment(device const BindlessSet
     }
 }
 
-// Each selected halfedge projecting to a point merges its ends into the lower vertex, so the segments on either side meet at one arrangement vertex.
+// Merge endpoints projected to one point at the lower vertex to connect adjacent segments.
 kernel void RegionSegmentAlias(JOB_TABLE_ARGS(RegionSegmentsJob)) {
     JOB_THREAD(pc, f);
     if (f >= pc.FaceCount) return;
@@ -144,7 +142,6 @@ kernel void RegionSegmentAlias(JOB_TABLE_ARGS(RegionSegmentsJob)) {
         atomic_fetch_min_explicit(&aliases[max(from, to)], min(from, to), memory_order_relaxed);
     }
 }
-// Each live face counts its selected halfedges with two distinct ends and writes their ends' plane positions and the operand's bounds.
 kernel void RegionSegmentCount(JOB_TABLE_ARGS(RegionSegmentsJob)) {
     JOB_THREAD(pc, f);
     if (f > pc.FaceCount) return;
@@ -276,7 +273,7 @@ kernel void RegionRefit(JOB_TABLE_ARGS(SlotOffset)) {
     RefitClimb(ctx, runs, leaf, min(a, c), max(a, c));
 }
 
-// Visits each crossing of segment s with another segment, computed in the lower segment's role so both segments see one crossing.
+// Compute each crossing from the lower segment for consistent positions on both segments.
 template<typename Visit>
 inline uint SegmentCrossings(RegionContext ctx, RegionJob job, RegionGeometry g, uint s, Visit visit) {
     const RegionSegment segment = g.Segments[s];
@@ -321,7 +318,7 @@ kernel void RegionCrossingEmit(JOB_TABLE_ARGS(SlotOffset)) {
     InsertionSort(entries, count, [&](RegionCrossing a, RegionCrossing c) { return CrossingBefore(a, c, tolerance); });
 }
 
-// Each vertex with segments takes its operand windings in the moved configuration from the signed crossings of the other segments above it along y.
+// Compute displaced vertex winding from signed crossings along positive y.
 kernel void RegionWindings(JOB_TABLE_ARGS(SlotOffset)) {
     REGION_THREAD(v);
     if (v >= job.Vertices[0] + job.Vertices[1]) return;
@@ -340,7 +337,7 @@ kernel void RegionWindings(JOB_TABLE_ARGS(SlotOffset)) {
     ctx.Run<packed_int2>(job.Windings)[v] = packed_int2(winding);
 }
 
-// Each segment walks its pieces from the winding just right of its start, corrected for the segments meeting there, through each crossing's change.
+// Adjust starting winding for incident segments and update at each crossing.
 kernel void RegionPieces(JOB_TABLE_ARGS(SlotOffset)) {
     REGION_THREAD(s);
     const uint segments = job.Segments[0] + job.Segments[1];
@@ -396,7 +393,7 @@ inline RegionTravel TravelOf(RegionContext ctx, RegionJob job, uint p) {
     device const uint *first = ctx.Run<uint>(job.CrossingFirst);
     return {s, p - PieceFirst(ctx, job, s), first[s + 1u] - first[s], ctx.Run<uint>(job.PieceReversed)[p] != 0u};
 }
-// Of the candidate pieces leaving the point a kept piece arrives at, the turn keeps the one first clockwise from the arrival's reverse.
+// Choose the first clockwise departure from the reversed incoming direction.
 struct RegionTurn {
     float2 Back;
     float Best;
@@ -414,7 +411,6 @@ inline void Consider(RegionContext ctx, RegionJob job, RegionGeometry g, thread 
         turn.Piece = p;
     }
 }
-// Each kept piece links to the kept piece after it, and starts its loop label at its own index and its jump at its link.
 kernel void RegionNext(JOB_TABLE_ARGS(SlotOffset)) {
     REGION_THREAD(i);
     if (i >= job.KeptPieces) return;
@@ -450,7 +446,7 @@ kernel void RegionNext(JOB_TABLE_ARGS(SlotOffset)) {
             Consider(ctx, job, g, turn, t, kt, true);
         }
     }
-    // A piece with no continuation marks the arrangement degenerate and loops to itself, so the rank passes stay in bounds.
+    // Mark missing successors as degenerate and self-link for bounded ranking.
     if (turn.Piece == InvalidOffset) ctx.Run<uint>(job.Fault)[0] = 1u;
     const uint next = turn.Piece == InvalidOffset ? i : ctx.Run<uint>(job.PieceKept)[turn.Piece];
     ctx.Run<uint>(job.Next)[i] = next;
@@ -462,8 +458,8 @@ kernel void RegionLabel(JOB_TABLE_ARGS(SlotOffset)) {
     REGION_THREAD(i);
     if (i < job.KeptPieces) LabelRound(ctx.Run<uint>(job.Labels), ctx.Run<uint>(job.Jumps), job.KeptPieces, table.Parameter & 1u, i);
 }
-// Each loop breaks before its representative, the piece labeled with its own index.
-// List ranking counts the pieces from each to the break, so the representative holds the loop's length.
+// Break loops immediately before each self-labeled representative.
+// Rank by distance to the break to obtain loop length at the representative.
 kernel void RegionRankInit(JOB_TABLE_ARGS(SlotOffset)) {
     REGION_THREAD(i);
     if (i >= job.KeptPieces) return;
@@ -476,8 +472,8 @@ kernel void RegionRank(JOB_TABLE_ARGS(SlotOffset)) {
     REGION_THREAD(i);
     if (i < job.KeptPieces) RankRound(ctx.Run<uint>(job.Distances), ctx.Run<uint>(job.Successors), job.KeptPieces, table.Parameter & 1u, i);
 }
-// Each representative counts its loop and its length for the scans, with a zero terminator.
-// Parameter holds the final buffers' parity, which the terminator's thread keeps for the output.
+// Count lengths and loops at representatives with a zero terminator.
+// Save final buffer parity from Parameter at the terminator.
 kernel void RegionLoopCount(JOB_TABLE_ARGS(SlotOffset)) {
     REGION_THREAD(i);
     if (i > job.KeptPieces) return;

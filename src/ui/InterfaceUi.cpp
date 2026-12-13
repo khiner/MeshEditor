@@ -7,7 +7,7 @@
 using namespace ImGui;
 
 namespace ui {
-// Applies ImGui's dark style with the window, frame, table and docking colors it had before ImGui 1.93.
+// Preserve the dark theme's pre-1.93 window, frame, table and docking colors.
 void StyleColors() {
     StyleColorsDark();
     auto &colors = GetStyle().Colors;

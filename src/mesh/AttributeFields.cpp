@@ -25,11 +25,9 @@ struct Field {
     }
     SlotOffset Words(uint32_t count) { return {Chain.Scratch.Buffer.Slot, Chain.Scratch.Allocate(count).Offset}; }
 };
-// Records `pass` over `threads` threads of the job, with the jobs the other pending lanes gather for it at the same step.
 void RecordNeighborField(const MeshPipelines &pipelines, mtl::ComputeChain &chain, MeshPass pass, const NeighborFieldJob &job, uint32_t threads) {
     if (threads) mtl::GatherPass(chain, pipelines[pass], job, threads);
 }
-// The field writing `output` over the live elements of its domain.
 Field OutputField(const MeshStore &meshes, mtl::ComputeChain &chain, uint32_t output) {
     const auto &attribute = meshes.GetAttribute(output);
     Field field{meshes, chain, attribute.Record, attribute.Domain};
@@ -47,7 +45,6 @@ AttributeFieldJob OutputJob(const MeshStore &meshes, uint32_t output) {
         .Output = meshes.AttributeRef(output),
     };
 }
-// Records `pass` writing the job's output, a tile per block of its domain, with the jobs the other pending lanes gather for it at the same step.
 void RecordFieldJob(const MeshPipelines &pipelines, mtl::ComputeChain &chain, MeshPass pass, const auto &job) {
     if (job.Blocks.Count) mtl::GatherPass(chain, pipelines[pass], job, job.Blocks.Count * MeshElementBlockSize);
 }
@@ -150,7 +147,7 @@ void RecordComponentLabels(const MeshStore &meshes, const MeshPipelines &pipelin
         RecordNeighborField(pipelines, chain, MeshPass::FieldLabelInit, pc, field.Threads);
         RecordNeighborField(pipelines, chain, MeshPass::FieldMarkList, pc, pc.ListCount);
     });
-    // With parity, distance rounds follow the settled labels, and each label takes the parity of its distance.
+    // Compute distance parity after label convergence.
     const auto read = [&chain, pc, bound = field.HandleBound, handles = std::vector<uint32_t>{handles.begin(), handles.end()}, then = std::move(then)] {
         const auto labels = chain.Scratch.Get({pc.Labels.Offset, bound}), distances = chain.Scratch.Get({pc.Flags.Offset, bound});
         then(handles | std::views::transform([&](uint32_t handle) { return pc.Parity ? labels[handle] << 1u | (distances[handle] & 1u) : labels[handle]; }) | std::ranges::to<std::vector>());

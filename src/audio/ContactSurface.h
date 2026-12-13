@@ -15,38 +15,34 @@ struct SurfaceNormalTexture {
     bool operator==(const SurfaceNormalTexture &) const = default;
 };
 
-// The finish of a body's surface below the scale of its collision geometry, per mesh entity (KHR_audio_rigid_bodies acoustic surface).
-// Lengths are absolute and stay fixed when the node is scaled.
+// Node scaling preserves the absolute lengths of the mesh's KHR_audio_rigid_bodies finish.
 struct ContactSurface {
     std::string Name{};
     float Roughness{2e-6f}; // Root-mean-square asperity height sigma, m.
     float CorrelationLength{5e-5f}; // Lateral asperity spacing l, m.
-    float SpectralSlope{-2.4f}; // Exponent p of the one-dimensional roughness power spectrum, which varies as q^p.
-    float ShortWavelength{5e-5f / 16}; // Machined, matching the three parameters above.
-    float Waviness{2e-6f}; // Root-mean-square height of that departure, m.
-    float WavinessLength{2e-3f}; // Lateral scale it varies over, m.
-    std::vector<float> Profile{}; // Measured heights along a track, m. Empty synthesizes a track from the parameters above.
+    float SpectralSlope{-2.4f}; // 1D power spectrum q^p
+    float ShortWavelength{5e-5f / 16};
+    float Waviness{2e-6f}; // RMS deviation from flatness, m.
+    float WavinessLength{2e-3f}; // Lateral waviness scale, m.
+    std::vector<float> Profile{}; // Measured heights in meters or empty for synthesis.
     float SampleSpacing{0}; // Distance along the surface between consecutive Profile samples, m.
     std::optional<SurfaceNormalTexture> NormalTexture{};
 
-    // Whether the authored profile can supply the surface's height track in place of the parameters above.
     bool HasMeasuredProfile() const { return Profile.size() >= 2 && SampleSpacing > 0; }
 
     bool operator==(const ContactSurface &) const = default;
 };
 
-// Viewport-level sustained-contact controls, for two surfaces driving the same modes for as long as they touch.
-// Separate from ModalSoundControls, which the collision path owns.
+// Sustained-contact controls apply independently of the viewport's collision settings.
 struct SurfaceSoundControls {
-    uint32_t MaxVoices{16}; // Cap on simultaneous sustained-contact voices.
-    float SustainLevel{1.f}; // Level of the sustained-contact excitation.
-    float AccelNoiseGain{1.f}; // Rigid-recoil acceleration-noise gain; zero disables it.
-    float Coupling{1.f}; // How much of an object's own vibration modulates the contact separation.
-    float ContactDamping{1.f}; // Scale on the Hunt-Crossley dissipation the physics restitution implies.
-    // A persisting contact sounds only once its slip or either sweep speed (m/s) clears its floor.
+    uint32_t MaxVoices{16};
+    float SustainLevel{1.f};
+    float AccelNoiseGain{1.f}; // Set to zero to disable rigid recoil noise.
+    float Coupling{1.f}; // Fraction of vibration applied to contact separation.
+    float ContactDamping{1.f}; // Scale Hunt-Crossley dissipation from restitution.
+    // Slip or either sweep speed must exceed its threshold (m/s).
     float MinSlipSpeed{0.005f}, MinSweepSpeed{0.005f};
-    // Silence one modal drive row each, so a feedback loop through the modes can be attributed to a row.
-    // Keep the body input and other channels enabled.
+    // Mute individual modal inputs to isolate feedback while retaining body input.
     bool MuteGeometricDrive{false}, MuteFrictionDrive{false};
 };
 
@@ -54,7 +50,6 @@ struct SurfaceFinishKey {
     uint64_t Value{0};
 };
 
-// A named finish, for authoring by name rather than by measurement.
 struct ContactSurfacePreset {
     const char *Name;
     float Roughness, CorrelationLength, SpectralSlope;
@@ -73,7 +68,7 @@ constexpr std::array All{
 inline constexpr const auto &Default{All[1]}; // Machined, matching ContactSurface's own defaults.
 } // namespace surfaces::acoustic
 
-// The surface with a preset's three microscale parameters applied, keeping any authored profile and normal map.
+// Preserve the authored profile and normal map.
 inline ContactSurface WithPreset(ContactSurface out, const ContactSurfacePreset &p) {
     out.Name = p.Name;
     out.Roughness = p.Roughness;

@@ -5,8 +5,7 @@
 
 namespace mx {
 namespace {
-// Appends the nodes that `outputs` read, inlining graph definitions, and returns the outputs' sources in `flat`.
-// `interface` holds the sources that interface inputs refer to.
+// Inline dependencies in flat and resolve interface references against the supplied sources.
 std::vector<Source> Inline(const Library &lib, std::span<const GraphNode> nodes, std::span<const Source> outputs, std::span<const Source> interface, FlatGraph &flat) {
     const auto resolve = [&](const Source &source, const auto &expand) {
         return std::visit(

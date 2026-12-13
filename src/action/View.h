@@ -15,7 +15,6 @@ struct CycleInteractionMode {};
 struct SetEditMode {
     Element Mode;
 };
-// The view actions name the viewport entity they change.
 struct EnterLookThroughCamera {
     state::Entity Viewport;
 };
@@ -26,7 +25,6 @@ struct SetLookThroughCamera {
     state::Entity Viewport;
     state::Entity Entity;
 };
-// Shows `Scene` in the viewport.
 struct SetViewportScene {
     state::Entity Viewport;
     state::Entity Scene;
@@ -35,7 +33,7 @@ struct SetViewportShading {
     state::Entity Viewport;
     ViewportShadingMode Mode;
 };
-// Flips the X-ray flag of the current shading family.
+// Limit X-ray toggling to the current shading family.
 struct ToggleXRay {
     state::Entity Viewport;
 };
@@ -58,8 +56,7 @@ struct ResetPbrLighting {
     state::Entity Viewport;
     bool Rendered;
 };
-// Replaces the viewport's solid-mode lights.
-// Shared ownership bounds the action variant size.
+// Share solid-mode lights to limit the action variant size.
 struct SetWorkspaceLights {
     state::Entity Viewport;
     std::unique_ptr<WorkspaceLights> Value;
@@ -76,11 +73,10 @@ struct SetViewCameraTargetDirection {
     state::Entity Viewport;
     vec3 Direction;
 };
-// Applies a delta about the selection's pivot to the selected objects or bones.
 struct TransformSelection {
     Transform Delta;
 };
-// Stages a delta about the selection's pivot over the edit-mode elements, which move on commit.
+// Apply staged element motion around the selection pivot on commit.
 struct TransformElements {
     Transform Delta;
 };
@@ -98,22 +94,19 @@ struct SetActiveTool {
     Tool Value;
 };
 
-// Latches a transform type for the next drag and restores any active drag to its initial state.
-// This live-only action aborts the staged gesture and is excluded from recording.
+// Restore the starting state of active drags and set the next transform type without recording the change.
 struct LatchTransform {
     TransformGizmo::TransformType Value;
 };
 
-// Set the viewport's studio HDRI / image-based lighting environment.
-// Identified by source HDRI name (not the directory-scan index) so it stays stable across runs.
+// Identify studio lighting by HDRI name for stability across directory scans.
 struct SetStudioEnvironment {
     state::Entity Viewport;
     std::string Name;
 };
 
-// Opens a viewport showing the frame's scene.
 struct AddViewport {};
-// Closes the viewport, unless it is the only one.
+// Preserve the last viewport.
 struct RemoveViewport {
     state::Entity Viewport;
 };

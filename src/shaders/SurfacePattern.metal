@@ -1,10 +1,10 @@
-// Fast math that keeps Inf and NaN semantics, as the lit pass that reads the computed inputs decodes its surfaces.
+// Match lit-pass relaxed math for surface decoding while preserving Inf and NaN behavior.
 #pragma METAL fp math_mode(relaxed)
 #include "OpCall.metal"
 #include "SurfacePoint.metal"
 #include "gpu/FragmentList.h"
 
-// Lists each pixel whose surface's material computes inputs, one atomic reservation per SIMD group that lists any.
+// Reserve once per nonempty SIMD group for pixels with computed material inputs.
 kernel void SurfacePatternClassify(
     uint2 pixel [[thread_position_in_grid]],
     texture2d<uint, access::read> visibility [[texture(0)]],
@@ -34,7 +34,6 @@ kernel void SurfacePatternArguments(device uint *work [[buffer(BufferIndex_Patte
     work[2] = work[3] = 1u;
 }
 
-// Calls the program of the material of the triangle surface the visibility id names at the pixel, and writes its output words in order from `word`.
 inline void CallSurfacePattern(uint id, uint2 pixel, uint word, OpPrograms programs, device const BindlessSet &bindless, constant SceneViewUBO &view, constant ViewportThemeUbo &theme, constant WorkspaceLights &workspace, VisibilityShadingPushConstants pc) {
     const ResolvedVisibility resolved = ResolveVisibilityId(id, bindless, view, theme, workspace, pc);
     if (!resolved.Valid || MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle)) return;
@@ -48,7 +47,6 @@ inline void CallSurfacePattern(uint id, uint2 pixel, uint word, OpPrograms progr
     CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless, view.PatternWordSlot) + word);
 }
 
-// Calls the program of each listed pixel's material at the pixel's surface point, and writes its output words in order to the pixel's pattern words.
 kernel void SurfacePatternDriver(
     uint thread_id [[thread_position_in_grid]],
     texture2d<uint, access::read> visibility [[texture(0)]],
@@ -63,7 +61,7 @@ kernel void SurfacePatternDriver(
     CallSurfacePattern(visibility.read(pixel).r, pixel, PatternPixelWord(view, pixel), programs, bindless, view, theme, workspace, pc);
 }
 
-// Calls the program of each listed fragment's material at its triangle's surface under its pixel, and writes its output words in order to the entry's pattern words.
+// Write each fragment's material outputs in order at its entry using the triangle surface under its pixel.
 kernel void SurfacePatternFragmentDriver(
     uint entry [[thread_position_in_grid]],
     SCENE_ARGS,
@@ -76,7 +74,7 @@ kernel void SurfacePatternFragmentDriver(
     CallSurfacePattern(listed[0], FragmentPixel(view, listed[2]), PatternFragmentWord(view, entry), programs, bindless, view, theme, workspace, pc);
 }
 
-// At each pixel where a blended surface covers the visibility of the surfaces behind it, lists the surface behind when its material computes inputs, for the fragment driver to compute them.
+// List patterned surfaces behind blended pixels for fragment driver evaluation.
 kernel void SurfacePatternUnderList(
     uint2 pixel [[thread_position_in_grid]],
     texture2d<uint, access::read> visibility [[texture(0)]],
@@ -103,7 +101,7 @@ kernel void SurfacePatternHitArguments(device uint *hits [[buffer(BufferIndex_Pa
     hits[0] = 0u;
 }
 
-// Calls the program of each listed ray sample's first surface's material at the surface, and writes its output words in order to the sample's ring words.
+// Write first-hit material outputs in order to each sample's ring storage.
 kernel void SurfacePatternHitDriver(
     uint listed [[thread_position_in_grid]],
     SCENE_ARGS,

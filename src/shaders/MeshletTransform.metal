@@ -30,7 +30,6 @@ inline uint MeshletVisibilityId(uint visible_index, uint triangle) {
     MeshletVertexVaryings out;
     const bool coarse = MeshletCoarse(work.Meshlet);
     const uint local_triangle = thread_index / 3u;
-    // Coarse triangles have no source-triangle identity.
     const uint triangle = coarse ? 0u : work.Payloads.TriangleIds[work.Meshlet.TriangleOffset + local_triangle];
     const MeshletTriangleCorners corners = ResolveMeshletCorners(scene, work.Draw, work.Payloads, work.Meshlet, triangle, local_triangle);
     const uint vertex_index = corners.CornerIds[thread_index % 3u];

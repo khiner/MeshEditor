@@ -53,7 +53,7 @@ inline void RadixScatter(RadixSortView sort, uint lane, uint group, uint sl, uin
     (sort.Odd ? sort.Order : sort.Temporary)[base + rank] = source;
 }
 
-// Sorts `count` values in place, stably, by `before(a, c)`, which holds when a orders before c.
+// Sort in place and preserve the order of equal elements.
 template<typename T, typename Before> inline void InsertionSort(device T *values, uint count, Before before) {
     for (uint i = 1u; i < count; ++i) {
         const T value = values[i];

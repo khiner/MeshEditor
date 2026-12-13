@@ -6,7 +6,7 @@
 #include "gpu/RayFilmPushConstants.h"
 #include <cmath>
 
-// EEVEE sampling.cc Halton(2,3); phase shifted so the first render is pixel-centered.
+// Shift EEVEE sampling.cc Halton(2,3) phases to center the first render on a pixel.
 inline vec2 RayFilmJitter(uint32_t index) {
     const auto halton = [](uint32_t n, uint32_t base) {
         double value = 0, weight = 1;

@@ -1,4 +1,3 @@
-// Fast math that keeps Inf and NaN semantics.
 #pragma METAL fp math_mode(relaxed)
 /* SPDX-FileCopyrightText: 2023 Blender Authors
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -13,7 +12,7 @@ using namespace eevee_fast_gi;
 inline uint2 gi_pixel(uint2 p, constant FastGiPushConstants &pc, uint2 size) {
     return RayGridCenter(p, pc.Frame, pc.Step, size);
 }
-// The base reflection weight of a deferred surface, whose stored weight also holds the traced coat when its reflection ray carries one.
+// Remove traced coat contributions from stored reflection weights to recover base reflection.
 inline float3 gi_base_reflection(texture2d<float, access::read> reflection, texture2d<float, access::read> coat, uint2 pixel, float4 guide) {
     return reflection.read(pixel).rgb - (RayGuideSharedReflection(guide) ? coat.read(pixel).rgb : float3(0));
 }
@@ -109,7 +108,7 @@ inline float3 gi_base_reflection(texture2d<float, access::read> reflection, text
                 const uint bits = angles_to_bitmask((theta - normal_angle) * angle_bias);
                 const float weight = bitmask_to_visibility_uniform(bits & ~mask);
                 mask |= bits;
-                // Occluded sectors contribute no radiance or SH visibility. Keep the thickness update above.
+                // Update thickness even for occluded sectors with zero radiance and SH visibility.
                 if (weight == 0.f) continue;
                 const float lod_data = max(0.f, lod - log2(float(pc.Step)));
                 float3 light = radiance.sample(linear, sample_uv, level(lod_data)).rgb;

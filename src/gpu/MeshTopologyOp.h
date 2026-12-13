@@ -31,7 +31,6 @@ enum class MeshTopologyOp : uint32_t {
     // Inset the selected region by Param0 and lift it Param1 along the vertex normals.
     InsetRegion = 22,
     InsetIndividual = 23,
-    // Append the edges and faces described by the primitive list.
     AddPrimitives = 24,
     // Merge each selected vertex into the lowest selected vertex within Param0 of it.
     MergeByDistance = 25,
@@ -56,25 +55,25 @@ enum class MeshTopologyOp : uint32_t {
     ReplaceFaces = 37,
     Decimate = 39,
     ExtrudeVertices = 40,
-    // Combine the closed surfaces of the source and a second source by the BooleanOperation in Param0 into a new mesh.
+    // Apply BooleanOperation in Param0 to two closed surfaces.
     Boolean = 41,
-    // March the surface where the source's lattice points, holding a field in Param0Attribute, cross the level in Param1 into a new mesh.
+    // Extract the level set at Param1 from the lattice field in Param0Attribute.
     LevelSet = 42,
 };
-// The rules of uniform subdivision surfaces, as OpenSubdiv defines them.
+// OpenSubdiv uniform subdivision rules
 enum class SubdivisionScheme : uint32_t {
     CatmullClark,
     Bilinear,
 };
-// How subdivision treats the vertices on a boundary.
 // None drops the faces at boundary vertices, EdgeOnly creases the boundary edges, and EdgeAndCorner also keeps each corner of one face in place.
 enum class BoundaryInterpolation : uint32_t {
     None,
     EdgeOnly,
     EdgeAndCorner,
 };
-// Where corner values interpolate linearly, between the smoothing of None everywhere and the linear interpolation of All everywhere.
-// CornersOnly keeps the junctions of three or more value regions in place, CornersPlus1 also those of two regions and value boundaries, CornersPlus2 also darts, and Boundaries every value boundary.
+// None smooths all corner values and All interpolates all values linearly.
+// CornersOnly fixes junctions of three or more regions and CornersPlus1 adds two-region junctions and value boundaries.
+// CornersPlus2 adds darts and Boundaries fixes all value boundaries.
 enum class FaceVaryingInterpolation : uint32_t {
     None,
     CornersOnly,
@@ -83,7 +82,7 @@ enum class FaceVaryingInterpolation : uint32_t {
     Boundaries,
     All,
 };
-// The Catmull-Clark edge mask beside triangles: the general mask, or a mask that smooths triangles' shape.
+// Select the standard or triangle-smoothing Catmull-Clark mask beside triangles.
 enum class TriangleSubdivision : uint32_t {
     CatmullClark,
     Smooth,
@@ -98,34 +97,33 @@ enum class BooleanOperation : uint32_t {
 // The boundary handles, the primitive count and the loops of vertex and source corner pairs follow it.
 GPU_CONSTANT uint32_t TopologyPrimitiveHeaderWords = 4u;
 
-// The node outputs a task writes at most.
 GPU_CONSTANT uint32_t MaxTopologyOutputs = 4u;
 GPU_CONSTANT uint32_t TopologyFlagNewLoopsOnly = 1u; // Subdivide: select only the new loops
 GPU_CONSTANT uint32_t TopologyFlagPlaneCuts = 2u; // Subdivide: cut where edges cross the job's plane
 GPU_CONSTANT uint32_t TopologyFlagEvenOffset = 1u; // Inset: keep the inset width across corners
-GPU_CONSTANT uint32_t TopologyFlagPlacedMove = 4u; // A placing operator: the scalars its emission leaves at zero move its displaced vertices, so the faces at them take no tangents
+GPU_CONSTANT uint32_t TopologyFlagPlacedMove = 4u; // Skip face tangents at vertices that placement moves after zero-scalar emission.
 GPU_CONSTANT uint32_t TopologyFlagTransformCopies = 8u; // Extrude and duplicate: move the copies through the job's transform
 GPU_CONSTANT uint32_t TopologyFlagSelectCopies = 64u; // Edge split: select only the first copy at each split vertex
 GPU_CONSTANT uint32_t TopologyFlagKeepVertices = 128u; // Dissolve edges: leave the endpoints in place even with two edges left
 GPU_CONSTANT uint32_t TopologyFlagSelectAll = 256u;
-GPU_CONSTANT uint32_t TopologyFlagListSelects = 512u; // The job's list holds the selected vertices of a dissolve
+GPU_CONSTANT uint32_t TopologyFlagListSelects = 512u; // The dissolve list contains selected vertices.
 GPU_CONSTANT uint32_t TopologyFlagScreenCuts = 1024u; // Subdivide: cut where edges cross the knife segment in the job's screen space
 GPU_CONSTANT uint32_t TopologyFlagAllBoundaries = 32768u;
 GPU_CONSTANT uint32_t TopologyFlagDelimitMaterial = 65536u;
 GPU_CONSTANT uint32_t TopologyFlagDelimitSharp = 131072u;
 GPU_CONSTANT uint32_t TopologyFlagDelimitUV = 262144u;
-GPU_CONSTANT uint32_t TopologyFlagListCounts = 524288u; // Subdivide: the job's list holds each cut edge's cut count, then manifold's partition tables for the faces whose counts differ
-GPU_CONSTANT uint32_t TopologyFlagFacePoints = 1048576u; // Subdivide: every face splits into a quad per corner around a new face point, and the output follows Catmull-Clark's masks or the rules the flags below set
-GPU_CONSTANT uint32_t TopologyFlagBezier = 2097152u; // Subdivide: new vertices move onto manifold's cubic Bezier patches through the derived corner normals
-// Subdivide with face points: the rules of OpenSubdiv's uniform refinement beyond Catmull-Clark's with creased boundary edges and linear corner values.
-GPU_CONSTANT uint32_t TopologyFlagCreased = 4194304u; // The source holds crease sharpness attributes
-GPU_CONSTANT uint32_t TopologyFlagBilinear = 33554432u; // Every new vertex is its face's or edge's mean, and the source vertices stay in place
+GPU_CONSTANT uint32_t TopologyFlagListCounts = 524288u; // Store cut counts per edge followed by Manifold partition tables for faces with unequal counts.
+GPU_CONSTANT uint32_t TopologyFlagFacePoints = 1048576u; // Split into one quad per corner using Catmull-Clark masks with the overrides below.
+GPU_CONSTANT uint32_t TopologyFlagBezier = 2097152u; // Project new vertices onto Manifold cubic Bezier patches using derived corner normals.
+// OpenSubdiv overrides for face points default to creased boundaries and linear corner values.
+GPU_CONSTANT uint32_t TopologyFlagCreased = 4194304u; // Source crease attributes present
+GPU_CONSTANT uint32_t TopologyFlagBilinear = 33554432u; // Use face and edge means for new vertices and preserve source positions.
 GPU_CONSTANT uint32_t TopologyFlagSharpCorners = 67108864u; // A boundary vertex of one face is infinitely sharp
-GPU_CONSTANT uint32_t TopologyFlagBoundaryHoles = 134217728u; // The faces at a vertex with a boundary edge short of infinitely sharp become holes
+GPU_CONSTANT uint32_t TopologyFlagBoundaryHoles = 134217728u; // Mark faces as holes at vertices with a boundary edge below infinite sharpness.
 GPU_CONSTANT uint32_t TopologyFlagSmoothTriangles = 268435456u; // An edge beside a triangle takes the triangle-smoothing edge mask
-// The FaceVaryingInterpolation of the corner values, in the three bits from this shift.
+// Encode FaceVaryingInterpolation in three bits.
 GPU_CONSTANT uint32_t TopologyFaceVaryingShift = 29u;
-GPU_CONSTANT uint32_t TopologyFlagListJunctions = 8388608u; // Subdivide: the job's list pairs each edge with the vertex on its interior, which enters the faces on the edge in place of a new vertex
+GPU_CONSTANT uint32_t TopologyFlagListJunctions = 8388608u; // Insert the listed interior vertex into adjacent faces for each edge.
 GPU_CONSTANT uint32_t TopologyFlagDropFlaps = 16777216u; // Merge: coincident faces winding opposite ways drop in pairs
 GPU_CONSTANT uint32_t TopologyFlagFaceSelection = 16384u; // Limited dissolve: protects vertices and edges incident to unselected faces
 GPU_CONSTANT uint32_t TopologyFlagWireBoundary = 2048u;
@@ -158,7 +156,7 @@ inline bool TopologyIsBevel(MeshTopologyOp op) { return op == MeshTopologyOp::Be
 inline bool TopologyMapsWireEdges(MeshTopologyOp op) {
     return TopologyClassifiesEdges(op) || TopologyIsMerge(op) || TopologyIsDissolve(op) || op == MeshTopologyOp::ExtrudeEdges || op == MeshTopologyOp::Subdivide || TopologyIsBevel(op) || op == MeshTopologyOp::Wireframe || op == MeshTopologyOp::EdgeSplit;
 }
-// Operators whose output lines can join at the same endpoints, of which a line core keeps one.
+// Merge output lines with matching endpoints.
 inline bool TopologyJoinsLines(MeshTopologyOp op) {
     return TopologyIsMerge(op) || op == MeshTopologyOp::DissolveVertices || op == MeshTopologyOp::DissolveEdges || op == MeshTopologyOp::DissolveLimited;
 }
@@ -168,12 +166,11 @@ inline bool TopologyIterates(MeshTopologyOp op) {
 inline bool TopologyDisplaces(MeshTopologyOp op, uint32_t flags) {
     return op == MeshTopologyOp::Boolean || op == MeshTopologyOp::InsetRegion || op == MeshTopologyOp::InsetIndividual || op == MeshTopologyOp::Poke || op == MeshTopologyOp::Solidify || op == MeshTopologyOp::Wireframe || op == MeshTopologyOp::AddPrimitives || op == MeshTopologyOp::Decimate || TopologyIsBevel(op) || (flags & TopologyFlagTransformCopies) != 0u;
 }
-// Operators that place each new vertex at its base plus per-unit directions times their scalars, whose topology the scalars leave unchanged.
+// Placement scales vertex offsets without changing topology.
 inline bool TopologyPlaces(MeshTopologyOp op) {
     return op == MeshTopologyOp::InsetRegion || op == MeshTopologyOp::InsetIndividual || op == MeshTopologyOp::Poke || op == MeshTopologyOp::Solidify || op == MeshTopologyOp::Wireframe || TopologyIsBevel(op);
 }
 inline bool TopologyCreatesRecord(MeshTopologyOp op) { return op == MeshTopologyOp::KeepSelectedFaces || op == MeshTopologyOp::Boolean || op == MeshTopologyOp::LevelSet; }
-// The operator whose marks an operator reuses: an extrude for an inset, a duplicate for a solidify, and itself otherwise.
 inline MeshTopologyOp TopologyBaseOp(MeshTopologyOp op) {
     switch (op) {
         case MeshTopologyOp::InsetRegion: return MeshTopologyOp::ExtrudeRegion;

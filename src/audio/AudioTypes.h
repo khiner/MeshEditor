@@ -5,8 +5,7 @@
 
 #include <FastFEM/Surface2Modes.h>
 
-// Persistent audio output level.
-// Changing these applies without re-initializing the device.
+// Apply persistent levels without reopening the device.
 struct AudioOutputMix {
     bool On{true};
     bool Muted{false};
@@ -23,16 +22,14 @@ struct MonitorLimiter {
     float Envelope{0};
 };
 
-// Viewport-level modal synthesis controls.
 struct ModalSoundControls {
     uint32_t RenderThreads{4}; // Threads per block, including the audio callback.
-    uint32_t MaxImpacts{1024}; // Cap on simultaneous in-flight contact pulses.
-    float ModalLevel{0.5f}; // Gain on every modal object's resonator output.
+    uint32_t MaxImpacts{1024};
+    float ModalLevel{0.5f};
     float ClickGain{1.f}; // Level of the rigid-body acceleration-noise click.
-    float SampleGain{1.f}; // Level of impact-sample playback.
-    // A physics collision sounds only when the modal excitation it produces and its approach speed (m/s) clear these floors.
-    // The excitation floor sits below the amplitude the render culls a mode at, so it drops only strikes that would render as silence.
-    // The speed floor suppresses large support impulses from stationary loaded bodies.
+    float SampleGain{1.f};
+    // The excitation threshold excludes only strikes below the render cutoff.
+    // The speed threshold (m/s) excludes stationary support impulses.
     float MinContactExcitation{1e-7f}, MinContactSpeed{0.01f};
 };
 template<> inline constexpr field::SpecTable<ModalSoundControls> Specs<ModalSoundControls>{
@@ -52,8 +49,6 @@ enum class SoundVerticesModel {
     Modal,
 };
 
-// Modal solve inputs beyond the surface mesh and its acoustic material.
-// Per sound entity.
 struct ModalSolveSettings {
     fastfem::Discretization Discretization{fastfem::Discretization::Tet10};
     fastfem::SurfaceSolveConfig Solve{};

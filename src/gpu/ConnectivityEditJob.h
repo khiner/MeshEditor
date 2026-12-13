@@ -3,7 +3,7 @@
 #include "gpu/ElementHandleRange.h"
 #include "gpu/ElementWork.h"
 
-// One record's job in the pass that lists its writable vertices, halfedges and faces after an edit.
+// List writable vertices, halfedges and faces after editing.
 struct ConnectivityEditJob {
     GpuArray<ElementWork, 3> Before DEFAULT(); // V, H, F
     GpuArray<uint32_t, 3> Counts DEFAULT();

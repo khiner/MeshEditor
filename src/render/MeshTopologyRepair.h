@@ -10,26 +10,26 @@ namespace mtl {
 struct ComputeChain;
 } // namespace mtl
 
-// Publishes each entity's in-place topology edit through finest payload, simplification dependencies and traversal bounds, then retires its source identities.
-// The repairs share one fragment build on the edits' chain, which submits once for the host to read counts and records, and the chain's owner submits the rest.
-// Builds in `fresh` join the same build so their element owners publish together.
+// Publish finest payloads, simplification dependencies and traversal bounds before retiring source identities.
+// Submit the shared build once for host counts and records and leave remaining submissions to the chain owner.
+// Include fresh builds for joint publication of element owners.
 void RepairTopologyRender(state::Registry &, mtl::ComputeChain &, std::span<const std::pair<state::Entity, const MeshTopologyEdit *>>, std::span<MeshletBuildSource> fresh = {});
-// Whether the render owners of the triangles the published edit changed are every finest cluster of its record, read before the edit finishes.
+// Test whether changed triangles cover every finest cluster before the edit finishes.
 bool RetiresEveryCluster(state::Registry &, const MeshTopologyEdit &);
-// The triangle changes of successive in-place topology edits of one record, whose render records none of them repaired.
+// Accumulate successive in-place triangle edits pending render repair.
 struct AccumulatedTriangleEdits {
     IndexMarks Clusters;
     uint32_t ClusterCount{};
-    // Bit words by triangle handle, eight to a block, of the held triangles the edits removed and of the live triangles they emitted.
+    // Store eight mask words per block for removed and emitted triangle handles.
     std::vector<uint32_t> Removed, Emitted;
-    // Per emitted triangle handle, the cluster it inherits its render owner from, or InvalidOffset for its face's material route.
+    // Per emitted triangle, inherit the owner from this cluster or use the face material for InvalidOffset.
     std::vector<uint32_t> Sources;
 };
-// Adds a published edit's triangle changes before it finishes, while its held triangles keep their render owners.
+// Add changes before edit completion while original triangles retain render owners.
 void AccumulateTriangleEdits(state::Registry &, AccumulatedTriangleEdits &, const MeshTopologyEdit &);
-// Adds the finished work's triangles, whose shading or tessellation changed while they stayed live.
+// Include finished work on live triangles with changed shading or tessellation.
 void AccumulateChangedTriangles(state::Registry &, AccumulatedTriangleEdits &, uint32_t store_id, const BufferArena<uint32_t> &storage, ElementWork triangles);
-// Publishes the accumulated edits of each entity's record in one repair of the record the last edit leaves, every record in one build.
+// Repair the final state of each record in one shared build.
 void RepairTopologyRender(state::Registry &, mtl::ComputeChain &, std::span<const std::pair<state::Entity, const AccumulatedTriangleEdits *>>);
 // Batches finest-render repairs for changed shading or tessellation into one build and submission.
 void RepairFaceRender(state::Registry &, mtl::ComputeChain &, std::span<const std::pair<state::Entity, FaceTriangles>>);
@@ -39,5 +39,5 @@ struct ElementMeshletRepair {
     uint32_t Topology;
     std::vector<uint32_t> Added, Removed; // Ascending handles of unowned elements that start drawing and of owned elements that stop drawing
 };
-// Moves the affected vertices of each point record, or the affected edges of each line record, between its owner's clusters, which draw every live element.
+// Reassign affected point vertices or line edges across clusters to cover all live elements.
 void RepairElementMeshlets(state::Registry &, mtl::ComputeChain &, std::span<const ElementMeshletRepair>);

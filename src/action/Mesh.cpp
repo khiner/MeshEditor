@@ -28,7 +28,7 @@
 #include <format>
 
 namespace {
-// Copy each mesh's separated geometry into new meshes, and append a Delete node of the separated elements to the mesh.
+// Copy separated elements into new meshes and append a Delete node to each source.
 void SeparateSelected(state::Registry &r, const ::selection::PrimaryEditObjectMap &primaries, action::mesh::SeparateMode mode) {
     using namespace graph;
     const auto &meshes = r.Resources.get<const MeshStore>();
@@ -115,7 +115,7 @@ void CombineSelected(state::Registry &r, const action::mesh::Boolean &boolean) {
     nodes::Apply(r, nodes::SelectItems{graph, boolean_entity, {boolean_entity}});
 }
 
-// The world transform of the mesh's transformable primary object, which transformed position operators edit the mesh in.
+// Evaluate transformed position operators in the primary object's world space.
 std::optional<Transform> PrimaryFrame(const state::Registry &r, state::Entity mesh_entity) {
     const auto &primaries = r.get<const EditPrimaries>(state::Document).Transformable;
     const auto primary = primaries.find(mesh_entity);
@@ -123,13 +123,12 @@ std::optional<Transform> PrimaryFrame(const state::Registry &r, state::Entity me
     return *WorldTransformOf(r, primary->second);
 }
 
-// The parameters of the node an operator appends to the mesh, resolved from the editor state the operator runs in.
-// Return none for a mesh the operator leaves unedited.
+// Resolve node parameters from the editor state or return none for unaffected meshes.
 template<typename A>
     requires(graph::KindOf<A> < graph::KindCount)
 std::optional<A> NodeOf(const state::Registry &, state::Entity, const A &a) { return a; }
-// A sphere blend across several meshes takes the mean distance of all their selected vertices from the center, each in its mesh's local space.
-// A single mesh's node measures its own.
+// Average distances across selected vertices of all edited meshes in their respective local spaces.
+// A single mesh computes its own mean.
 std::optional<graph::ToSphere> NodeOf(const state::Registry &r, state::Entity mesh_entity, const action::mesh::ToSphere &a) {
     const auto center = EditSelectionCenter(r);
     const auto &primaries = r.get<const EditPrimaries>(state::Document).Transformable;
@@ -234,7 +233,7 @@ std::vector<state::Entity> SelectedEditMeshes(const state::Registry &r) {
     std::vector<state::Entity> result;
     const auto element = r.get<const EditMode>(state::Document).Value;
     const auto &meshes = r.Resources.get<const MeshStore>();
-    // A mesh that no selected object draws keeps the selection it remembers out of the edit.
+    // Preserve selections on meshes outside the object selection.
     for (const auto e : r.get<const SelectionFlags>(state::Document).Meshes) {
         if (!r.all_of<MeshElementSelection>(e) || !HasMesh(r, e)) continue;
         const auto &summary = meshes.GetSelectionSummary(*DrawnStoreId(r, e));
@@ -266,12 +265,10 @@ void Apply(state::Registry &r, const Action &action) {
                     auto parameters = NodeOf(r, e, a);
                     if (!parameters) continue;
                     using N = decltype(parameters)::value_type;
-                    // A later step of a stage replaces the parameters of the node its first step appended.
-                    // A preview step that restores its stage base finds none.
+                    // Update the initial node's parameters unless restoring the stage base removed it.
                     const auto staged = nodes::StagedResultNode(r, e, graph::KindOf<N>);
                     const auto node = staged != state::Null ? staged : nodes::AppendNode(r, e, graph::KindOf<N>);
                     if (node == state::Null) break;
-                    // The node keeps the reference vertex it captured.
                     if constexpr (requires { &N::Reference; }) parameters->Reference = r.get<const N>(node).Reference;
                     r.replace<N>(node, std::move(*parameters));
                     if (staged != state::Null) continue;

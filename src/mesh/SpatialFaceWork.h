@@ -10,12 +10,10 @@ namespace state {
 struct Registry;
 } // namespace state
 
-// Exact GPU face predicates over canonical candidate membership in UMA.
-// Geometry and attributes stay in the canonical arenas, independent of render caches.
+// Evaluate exact face predicates on canonical GPU data independently of render caches.
 struct SpatialFaceWork {
-    // Records candidate face membership.
     SpatialFaceWork(state::Registry &, mtl::ComputeChain &, const MeshTopologyTask &);
-    // Records the exact predicate and sorts its affected face work, with the works the other pending lanes record at the same step.
+    // Sort affected faces after exact testing and batch matching passes across lanes.
     void RecordFaces(state::Registry &, mtl::ComputeChain &);
 
     ElementWork Faces;

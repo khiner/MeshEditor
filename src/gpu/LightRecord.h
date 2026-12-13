@@ -3,7 +3,7 @@
 #include "gpu/LightType.h"
 #include "gpu/SlotOffset.h"
 
-// The GPU light record, uploaded from the SceneLight component with its spot cone angles as cosines.
+// Upload SceneLight spot cone angles as cosines.
 struct LightRecord {
     SlotOffset TransformSlotOffset DEFAULT();
     float Range DEFAULT();
@@ -13,7 +13,7 @@ struct LightRecord {
     float OuterConeCos DEFAULT();
     LightType Type DEFAULT();
     vec2 Size DEFAULT();
-    // The link cells the light's light link and shadow link exclude, as instance mask bits.
+    // Instance mask bits for excluded light and shadow cells
     uint32_t LightCells DEFAULT(), ShadowCells DEFAULT();
     float ShadowSize DEFAULT(); // The local sphere radius, or the directional emitter's angular radius in radians
 };

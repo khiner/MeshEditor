@@ -8,8 +8,7 @@ using namespace boost::ut;
 
 namespace {
 
-// A contact at rest must reproduce k * delta0^(3/2) == N exactly, with no rounding.
-// Powers of two give that: 2^-18 m under 2^31 N/m^(3/2) meets 16 N.
+// Use powers of two for exact equilibrium at 16 N with k = 2^31 N/m^(3/2) and compression 2^-18 m.
 constexpr float RestPenetration{0x1p-18f}, RestStiffness{0x1p31f}, RestLoad{0x1p4f};
 
 SustainedState MovingContact(int32_t slot) {
@@ -36,7 +35,7 @@ SustainedState RestingContact(int32_t slot) {
     return e;
 }
 
-// Spread of asperity heights about their own cell's local mean, m.
+// Asperity height spread around the local cell mean in meters.
 constexpr float RestCellSpread{0x1p-18f};
 
 SustainedState AsBed(SustainedState e, float cell_spread = RestCellSpread) {
@@ -62,7 +61,6 @@ void ExpectSettles(auto &&make_state) {
     expect(Peak(whole.last(quarter)) < Peak(whole.subspan(2 * quarter, quarter)) * 2.f);
 }
 
-// Verify a zero-load contact excites no modes.
 SustainedState SilentContact() {
     return {.Blend = {.Points = {0, 1, 0}, .Weights = {0.5f, 0.5f, 0.f}}, .N = {0.f, 1.f, 0.f}};
 }
@@ -122,8 +120,7 @@ int main() {
         ExpectSettles([](int32_t slot) { return AsBed(MovingContact(slot)); });
     };
 
-    // The coupling runs the contact force off the object's own vibration, closing a loop through the mode bank.
-    // With no surface travel driving it, that loop is all there is, so a strike's ring must decay away.
+    // With zero surface travel, vibration feedback through the contact force must decay after a strike.
     "the coupling loop decays rather than sustaining itself"_test = [] {
         constexpr float LongestT60{0.2f};
         Scene scene{1, 64, LongestT60, 1};
@@ -134,8 +131,8 @@ int main() {
         const std::span whole{signal};
         expect(AllFinite(whole));
         expect(Peak(whole) > 0.f);
-        // Five T60s put a mode's ring-down at 1e-15 of its peak, and the exchange's state flushes to a float dust floor near 1e-12 absolute.
-        // A loop feeding itself sits decades above either (a self-oscillation rails at 1e4 times the open loop), so the bound sits over the dust floor.
+        // Five T60 intervals reduce amplitude to 1e-15 of peak, below the absolute floating-point residual near 1e-12.
+        // Set the bound above this residual and below the observed self-oscillation at 1e4 times the uncoupled response.
         expect(Peak(whole.last(BlockSize)) < Peak(whole) * 1e-8f) << Peak(whole) << Peak(whole.last(BlockSize));
     };
 
@@ -162,8 +159,8 @@ int main() {
         };
         const auto without = render(false), with = render(true);
         expect(Peak(without) > 0.f);
-        // The radiation gains span the band's (ka) range, so the kernels' summation orders sit further apart than under a uniform per-mode scale.
-        // Measured 1.2e-4 of peak, identical with coupling off.
+        // Radiation gains across ka increase sensitivity to summation order.
+        // The measured difference was 1.2e-4 of peak even with coupling disabled.
         expect(MaxDifference(without, with) < Peak(without) * 5e-4f);
     };
 
@@ -215,8 +212,7 @@ int main() {
         expect(MaxDifference(a, b) > 0._f);
     };
 
-    // The contact resists the body rather than driving it, so the body stays near its equilibrium instead of drifting away from it.
-    // The bounded excitation keeps the audio finite either way, so only the body's own displacement separates a restoring contact from a runaway one.
+    // Check displacement because bounded excitation can keep audio finite even when the body diverges from equilibrium.
     "the body rides its contact rather than walking off it"_test = [] {
         Scene scene{1, 64, 0.2f, 1, RestInvMass};
         const auto moving = MovingContact(scene.Slot);
@@ -225,8 +221,8 @@ int main() {
         expect(travel < 10.f * RestPenetration) << travel;
     };
 
-    // A contact whose geometry changes under it reports an approach from far outside the regime either force law describes, and both grow without bound in it.
-    // Hertz's power law overflows there, and the render stays finite through it rather than turning the whole scene's audio to NaN.
+    // Geometry changes can cause extreme penetration beyond both force models' valid ranges.
+    // Require finite scene audio even when the Hertz power law overflows.
     "a contact driven far past its equilibrium stays finite"_test = [] {
         Scene scene{1, 64, 0.2f, 1, RestInvMass};
         auto wild = MovingContact(scene.Slot);
@@ -326,7 +322,7 @@ int main() {
 
     "the relaxation channel reproduces the loss it integrates"_test = [] {
         constexpr float Scale{1}, Amplitude{1e-8f};
-        // A 5 kHz mode at the render rate, and a fine sampling the closed form is exact at.
+        // Compare a 5 kHz mode at render rate with fine sampling that reproduces the closed form.
         for (const double per_cycle : {9.6, 96.0}) {
             const auto shed = [per_cycle](double phase, float approach_amp, float tangent_amp) {
                 return RelaxationPerCycle(Scale, approach_amp, tangent_amp, phase, per_cycle);
@@ -336,12 +332,12 @@ int main() {
                 return 16.0 / 3.0 * Scale * double(tangent_amp) * tangent_amp * std::abs(approach_amp) * s * s;
             };
             const double quadrature = shed(std::numbers::pi / 2, Amplitude, Amplitude);
-            // One shared phase releases nothing, at any sampling.
+            // A shared phase yields zero release at every sample rate.
             expect(shed(0, Amplitude, Amplitude) < 1e-6 * quadrature);
-            // The magnitude, which the coarse sampling of one cycle's turning points sets the floor of.
+            // Coarse sampling near the turning points limits magnitude accuracy.
             expect(quadrature > 0.85 * closed_form(std::numbers::pi / 2, Amplitude, Amplitude));
             expect(quadrature < 1.02 * closed_form(std::numbers::pi / 2, Amplitude, Amplitude));
-            // The phase law, and the amplitude law: the tangential amplitude squared, the normal once.
+            // Check phase dependence and quadratic tangential and linear normal amplitude scaling.
             for (const double phase : {0.1, 0.5, 1.0}) {
                 expect(Near(shed(phase, Amplitude, Amplitude) / quadrature, std::pow(std::sin(phase), 2), 0.01));
             }

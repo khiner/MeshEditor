@@ -42,7 +42,6 @@ struct CullInstance {
     bool Deformed, MaterialLodPinned;
 };
 
-// An instance without a mesh, like an empty's, and a hidden instance draw no meshlets.
 inline CullInstance ResolveCullInstance(const thread Scene &scene, MeshletCullPushConstants pc, uint instance_slot) {
     const InstanceRecord record = BindlessBuffer(InstanceRecord, scene.B, pc.InstanceSlot)[instance_slot];
     const uint state = uint(scene.InstanceStates(scene.View.InstanceStateSlot)[instance_slot]);
@@ -61,12 +60,11 @@ inline CullInstance ResolveCullInstance(const thread Scene &scene, MeshletCullPu
     };
 }
 
-// Edits, deformations and materials whose inputs the shared hierarchy lacks use original geometry.
+// Use original geometry for edits, deformation and material inputs missing from the shared hierarchy.
 inline bool InstancePinsFinest(const thread Scene &scene, CullInstance instance) {
     return (instance.Flags & scene.View.LodPinFlags) != 0u || instance.Deformed || instance.MaterialLodPinned;
 }
 
-// Nonpositive thresholds select original geometry.
 inline bool InstanceFinestOnly(const thread Scene &scene, MeshletCullPushConstants pc, CullInstance instance) {
     const uint edit_flags = uint(MeshletInstanceFlag::ElementSelection) | uint(MeshletInstanceFlag::EditOverlay);
     return scene.View.LodErrorPixels <= 0.0f || InstancePinsFinest(scene, instance) ||
@@ -85,7 +83,6 @@ inline float LodGroupErrorPixels(const thread Scene &scene, ClusterGroup group, 
     return error / (distance * scene.View.ScreenPixelScale);
 }
 
-// Selects the cluster when its group exceeds the error threshold and its refining group does not.
 inline bool LodClusterVisible(
     const thread Scene &scene, MeshletCullPushConstants pc, MeshletRecord meshlet, Transform world, bool finest_only, uint group_table
 ) {
@@ -118,7 +115,7 @@ inline bool MeshletConeVisible(
     const float cutoff = float(cone.w) / 127.0f;
     const float3 center = trs_transform_point(world, float3(meshlet.Center));
     const float3 camera_to_center = -TowardViewer(scene.View, center);
-    // An orthographic view sees every point of the meshlet along one direction.
+    // Orthographic projections share one direction across the meshlet.
     return dot(camera_to_center, axis) < cutoff * length(camera_to_center) + (scene.View.ScreenPixelScale < 0.0f ? 0.0f : meshlet.Radius * max_scale);
 }
 
@@ -184,8 +181,7 @@ inline float EditEdgeMarginPixels(const thread Scene &scene, MeshletCullPushCons
 }
 
 // Below one projected pixel, the original edges have no stable display footprint.
-// Keep selection culls exact.
-// This filter applies only to the visual edit route.
+// Preserve exact selection by limiting this filter to visual edit overlays.
 inline float MeshletDiameterPixels(const thread Scene &scene, MeshletBounds bounds) {
     if (!bounds.Valid) return INFINITY;
     return ProjectedDiameterPixels(scene, bounds.Center, bounds.Sphere ? bounds.Radius :
@@ -198,7 +194,6 @@ inline bool MeshletOccluded(
     return BoxPastPyramid(scene, pyramid_slot, center, ax, ay, az, edge_margin);
 }
 
-// Reject occluded instances before expanding their span trees.
 inline uint ClassifyInstanceRange(
     const thread Scene &scene, MeshletCullPushConstants pc, uint instance_slot, CullInstance instance
 ) {
@@ -335,7 +330,6 @@ inline bool CullEntryValid(device const BindlessSet &bindless, MeshletCullPushCo
     return SourceSurfaceRoute(bindless, pc, i) != CullRouteCount;
 }
 
-// Keeps an outlined surface entry in its route.
 // The silhouette seed resolves every opaque outline except where an unoutlined surface may lie in front.
 inline uint SilhouetteRoutes(
     const thread Scene &scene, MeshletCullPushConstants pc, VisibleMeshlet entry, uint instance_slot, CullInstance instance, uint i
@@ -374,7 +368,7 @@ inline device const MeshDisplay &WorkDisplay(const thread Scene &scene, MeshletC
     return scene.MeshRecords(scene.View.MeshRecordSlot)[BindlessBuffer(InstanceRecord, scene.B, pc.InstanceSlot)[instance_slot].Mesh].Display;
 }
 
-// Node error and bounds conservatively cover every record in the span, so pruning preserves classification results.
+// Conservative node error and bounds preserve classification under pruning.
 inline bool LodNodeVisible(const thread Scene &scene, LodNode node, Transform world) {
     // Infinite error disables span pruning because the associated bounds are undefined.
     if (isinf(node.Error)) return true;
@@ -399,7 +393,7 @@ inline LodWork ResolveLodSeed(const thread Scene &scene, MeshletCullPushConstant
     const uint visibility = ClassifyInstanceRange(scene, pc, instance_slot, instance);
     if (visibility == 0u) return {};
     // Membership contains only primitives with finest geometry.
-    // Each emits one root, so seeding needs no primitive traversal or record loads.
+    // Seed one root per entry without traversing primitives or loading records.
     return {{id, InvalidOffset}, instance.PrimitiveCount, 0u};
 }
 
@@ -543,7 +537,7 @@ kernel void LodFrontierEmit(
             work.Entry.Instance, InvalidOffset, SetTableOffset(scene, pc.Nodes, display.NodeSet),
             {SetTableOffset(scene, pc.Members, display.MemberSet), SetTableOffset(scene, pc.Meshlets, display.MeshletSet), header.First, SetTableOffset(scene, pc.Groups, display.GroupSet)},
         };
-        // Each live primitive of the record's set seeds its root, in handle order, up to the count the seed level reserved.
+        // Initialize live primitive roots in handle order up to the reserved count.
         const uint end = output + instance.PrimitiveCount;
         device const uint *node_table = BindlessBuffer(uint, bindless, pc.Nodes.Table) + seed.NodeTable;
         device const uint *table = BindlessBuffer(uint, bindless, pc.Primitives.Table) + header.First;
@@ -561,7 +555,6 @@ kernel void LodFrontierEmit(
         return;
     }
     const LodNode node = BindlessBuffer(LodNode, bindless, pc.LodNodeSlot)[work.Entry.NodeAddress];
-    // Repeat shallow leaves until the final level.
     if (node.ChildCount == 0u) {
         next[output] = work.Entry;
         return;

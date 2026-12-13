@@ -149,7 +149,7 @@ ClusterLodMesh MeshOf(const Fixture &fixture) {
     };
 }
 
-// Flattens every published field into words, independent of struct padding.
+// Compare published fields independently of struct padding.
 std::vector<uint32_t> LodWords(const ClusterLodBuild &build) {
     std::vector<uint32_t> words;
     const auto put = [&](auto... values) { (words.push_back(std::bit_cast<uint32_t>(values)), ...); };
@@ -175,7 +175,7 @@ const boost::ut::suite ClusterLod = [] {
     struct LodCase {
         std::string_view Name;
         Fixture Shape;
-        // The shape has a UV seam at x = 0.5.
+        // UV coordinates are discontinuous at x = 0.5.
         bool Seam;
     };
     for (const auto &c : {LodCase{"sphere", Sphere(48u, 96u), false}, LodCase{"seam grid", SeamGrid(48u), true}}) {

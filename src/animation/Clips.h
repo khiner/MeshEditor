@@ -7,13 +7,12 @@
 #include <utility>
 
 namespace animation {
-// The entity's clip in the scene's active animation.
 const AnimationClip *ActiveClip(const state::Registry &, const AnimationClips &);
 
-// Moves imported channels into their entities' clips, canonicalizing independent material writes.
+// Move imported channels into entity clips and normalize the order of independent material writes.
 void InstallImportedChannels(state::Registry &, uint32_t animation, std::span<std::pair<state::Entity, AnimationChannel>>);
 
-// Interpolates the channel at `seconds`, holding the first and last key outside the keyed range.
+// Interpolate at seconds and repeat the nearest endpoint outside the keyed range.
 void EvaluateChannel(const AnimationChannel &, float seconds, std::span<float> out);
 
 enum TransformComponentBit : uint8_t {
@@ -21,9 +20,9 @@ enum TransformComponentBit : uint8_t {
     RotationBit = 2,
     ScaleBit = 4,
 };
-// The transform components the active animation poses on `e`, as TransformComponentBits.
+// Return a TransformComponentBits mask of animated components.
 uint8_t PosedTransformComponents(const state::Registry &, state::Entity e);
 
-// The time of the last key in `animation`, or in every animation when none is given.
+// Return the last key time across all animations unless a specific animation is supplied.
 float LastKeySeconds(const state::Registry &, std::optional<uint32_t> animation = {});
 } // namespace animation

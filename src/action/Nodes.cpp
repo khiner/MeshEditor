@@ -39,7 +39,6 @@ InlineSelection MeshSelection(const state::Registry &r, state::Entity mesh_entit
     }
     return selection;
 }
-// A kind with a Reference captures the mesh's active vertex in Vertex mode, and no vertex otherwise.
 void CaptureSelection(state::Registry &r, state::Entity node, state::Entity mesh_entity) {
     r.emplace_or_replace<InlineSelection>(node, MeshSelection(r, mesh_entity));
     const auto *active = r.try_get<const MeshActiveElement>(mesh_entity);
@@ -49,7 +48,6 @@ void CaptureSelection(state::Registry &r, state::Entity node, state::Entity mesh
     });
 }
 
-// The subgraph node's selection port takes the drawn selection as its own selection.
 void CaptureUseSelection(state::Registry &r, state::Entity use, uint16_t port, state::Entity mesh_entity) {
     r.patch<SubgraphNode>(use, [&](SubgraphNode &s) {
         auto found = std::ranges::lower_bound(s.Ports, port, {}, &SubgraphNodePort::PortId);
@@ -58,7 +56,7 @@ void CaptureUseSelection(state::Registry &r, state::Entity use, uint16_t port, s
     });
 }
 
-// The registry and graph holding the node occurrences that the subgraph nodes of the path enclose in the mesh's graph, the mesh itself for an empty path, or none for a path that is not one.
+// Resolve the occurrence path to a registry and graph, returning the mesh for an empty path or none for an invalid path.
 std::optional<SubgraphRef> GraphAt(const state::Registry &r, state::Entity mesh_entity, std::span<const state::Entity> path) {
     SubgraphRef at{&r, mesh_entity};
     for (const auto use : path) {
@@ -68,13 +66,12 @@ std::optional<SubgraphRef> GraphAt(const state::Registry &r, state::Entity mesh_
     }
     return at;
 }
-// The graph GraphAt finds, or null for a path that is not one or that enters a built-in subgraph.
+// Return null for invalid paths and built-in subgraphs.
 state::Entity GraphAlong(const state::Registry &r, state::Entity mesh_entity, std::span<const state::Entity> path) {
     const auto at = GraphAt(r, mesh_entity, path);
     return at && at->Registry == &r ? at->Entity : state::Null;
 }
 
-// Whether the handle parameter of the node's occurrence in the subgraph nodes of `path` reads no link and no port value.
 bool HandleWritable(const state::Registry &r, std::span<const state::Entity> path, state::Entity node, HandleParameter parameter) {
     const auto *record = r.try_get<const GraphNode>(node);
     if (!record || r.all_of<NodeBypassed>(node) || uint8_t(parameter) >= HandleSpecs.size()) return false;
@@ -89,18 +86,15 @@ bool HandleWritable(const state::Registry &r, std::span<const state::Entity> pat
     return true;
 }
 
-// A copy's link to a node that is not copied is removed.
 const LinkMap Unlinked = [](SocketLink) { return SocketLink{}; };
 
-// A plan with a cycle orders fewer nodes than it holds.
 bool Cyclic(const CookPlan &plan) { return plan.Order.size() != plan.Nodes.size(); }
-// The plans an edit of the graph must keep acyclic: the graph's own and each mesh's that uses it.
+// Check cycle freedom in the edited graph and every mesh using it.
 std::vector<state::Entity> PlanOwners(const state::Registry &r, state::Entity graph) {
     auto planned = MeshesUsing(r, graph);
     if (!std::ranges::contains(planned, graph)) planned.push_back(graph);
     return planned;
 }
-// The socket a display of the node shows, its port or else its result socket, when it outputs geometry or instances.
 std::optional<uint16_t> DisplayedSocket(const state::Registry &r, state::Entity node, std::optional<uint16_t> port) {
     const auto socket = port ? port : ResultSocket(r, node);
     if (!socket) return {};
@@ -138,7 +132,7 @@ std::optional<uint16_t> PrimaryInput(uint16_t kind) {
     return {};
 }
 
-// The subgraph nodes at which the document's input socket lies on the displayed result's primary input path, which continues through the ports of subgraph nodes.
+// Follow the primary display input through nested ports to the document socket.
 std::optional<NodePath> OnDisplayPath(const state::Registry &r, const GeometryGraph &graph, state::Entity node, uint16_t socket) {
     auto path = graph.DisplayPath;
     auto display = DisplayLink(r, graph);
@@ -178,7 +172,7 @@ std::optional<NodePath> OnDisplayPath(const state::Registry &r, const GeometryGr
     return {};
 }
 
-// The display that follows a link of the displayed result into a new consumer: the end of the chain the consumer starts, shown through the output ports that pass it, in their subgraph nodes.
+// Follow the new consumer chain through output ports to its last displayed node.
 std::optional<std::pair<NodePath, SocketLink>> ExtendedDisplay(const state::Registry &r, const GeometryGraph &graph, const CookPlan &plan, const SocketEdit &edit) {
     const auto display = ResolveSocket(r, graph.DisplayPath, DisplayLink(r, graph), false);
     if (display.Source.FromNode == state::Null || OnDisplayPath(r, graph, edit.Node, edit.Socket)) return {};
@@ -198,7 +192,6 @@ std::optional<std::pair<NodePath, SocketLink>> ExtendedDisplay(const state::Regi
         auto &reader = next[link.FromNode];
         reader = reader == NoNode ? n : count;
         if (link.FromNode != shown || link.FromSocket != display.Source.FromSocket) continue;
-        // The consumer whose input the edit makes read the displayed result.
         NodePath path{std::from_range, PathOf(plan, n)};
         path.pop_back();
         const auto before = ResolveSocket(r, path, InputOf(Authored(r, plan.Nodes[n]), plan.Nodes[n].Entity, *input), false);
@@ -242,12 +235,11 @@ SetDisplay DisplayOf(state::Entity mesh_entity, const NodePath &path, SocketLink
 } // namespace
 
 void Apply(state::Registry &r, const Action &action) {
-    // The graph, or false after failing the action.
     const auto graph_of = [&](state::Entity graph) {
         if (!IsNodeGraph(r, graph)) Fail(r, "The graph is not a geometry graph, a subgraph or a material's graph");
         return IsNodeGraph(r, graph);
     };
-    // Whether the nodes include a material's Surface node, which stays in its graph, after failing the action with one.
+    // Reject removal of a material's Surface node.
     const auto holds_surface = [&](std::span<const state::Entity> nodes) {
         if (std::ranges::none_of(nodes, [&](state::Entity node) { return r.get<const GraphNode>(node).Kind == KindOf<Surface>; })) return false;
         Fail(r, "A material's graph keeps its Surface node");
@@ -258,7 +250,6 @@ void Apply(state::Registry &r, const Action &action) {
         overloaded{
             [&](const AddNode &a) {
                 if (!graph_of(a.Graph)) return;
-                // The added node, or null after failing the action.
                 const auto fail = [&](std::string message) {
                     Fail(r, std::move(message));
                     return state::Null;
@@ -295,7 +286,7 @@ void Apply(state::Registry &r, const Action &action) {
                         },
                         [&](const UserSubgraphNode &spec) {
                             if (!r.valid(spec.SubgraphEntity) || !r.all_of<Subgraph, GraphNodes>(spec.SubgraphEntity)) return fail("The subgraph does not exist");
-                            // A subgraph never contains itself, directly or through other subgraphs.
+                            // Reject direct and indirect recursive subgraphs.
                             if (Uses(r, spec.SubgraphEntity, a.Graph)) return fail("A subgraph cannot contain itself");
                             return CreateSubgraphNode(r, a.Graph, spec.SubgraphEntity);
                         },
@@ -311,12 +302,11 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const Link &a) {
                 if (!graph_of(a.Graph)) return;
-                // A subgraph's own ports are its input ports, which nodes read, and its output ports, which nodes link into.
                 const auto here = [&](state::Entity node) { return node == a.Graph ? r.all_of<Subgraph>(node) : IsNodeOf(r, a.Graph, node); };
                 if (!here(a.FromNode) || !here(a.ToNode)) return Fail(r, "Connect nodes of one graph through their ports");
                 if ((r.any_of<SubgraphNode, Subgraph>(a.FromNode) ? !PortOf(r, a.FromNode, a.FromSocket) : a.FromSocket >= SocketsOf(r, a.FromNode).size()) ||
                     (r.any_of<SubgraphNode, Subgraph>(a.ToNode) ? !PortOf(r, a.ToNode, a.ToSocket) : a.ToSocket >= InputCountOf(r, a.ToNode))) return Fail(r, "A link refers to a missing socket");
-                // A subgraph's port read inside its graph faces the other way.
+                // Reverse port direction inside the subgraph.
                 const auto facing = [&](state::Entity node, uint16_t socket) {
                     const auto *port = PortOf(r, node, socket);
                     if (!port || node != a.Graph) return SocketOf(r, node, socket);
@@ -325,17 +315,15 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto from = facing(a.FromNode, a.FromSocket);
                 const auto to = facing(a.ToNode, a.ToSocket);
                 if (from.Direction != SocketDirection::Out || to.Direction != SocketDirection::In || !Links(from, to)) return Fail(r, "Link compatible output and input sockets");
-                // A multi-input socket that already has this source moves that link to Index.
-                // Otherwise, a multi-input socket that has links gets the new link in a new slot.
                 const auto links = InputLinks(r, a.ToNode, a.ToSocket);
                 const SocketLink source{a.FromNode, a.FromSocket};
                 if (to.Multi && std::ranges::contains(links, source)) return InsertInput(r, a.ToNode, source, a.Index);
                 const SocketEdit edit{a.ToNode, to.Multi && !links.empty() ? uint16_t(r.get<const NodeInputs>(a.ToNode).Links.size()) : a.ToSocket, source};
-                // Each plan of the graph must stay acyclic, and each resolved link must admit its source.
+                // Validate resolved links and cycle freedom in every affected plan.
                 std::vector<std::pair<state::Entity, std::pair<NodePath, SocketLink>>> displays;
                 for (const auto owner : PlanOwners(r, a.Graph)) {
                     const auto plan = Plan(r, owner, false, &edit);
-                    // The bypasses in effect resolve other sources, which must stay acyclic too.
+                    // Check bypass connections for cycles separately.
                     if (Cyclic(plan) || Cyclic(Plan(r, owner, true, &edit))) return Fail(r, "A link cannot close a cycle");
                     for (uint32_t n = 0; n < plan.Nodes.size(); ++n) {
                         if (plan.Nodes[n].Kind == KindOf<SubgraphNode>) continue;
@@ -360,8 +348,7 @@ void Apply(state::Registry &r, const Action &action) {
                 if (a.Index > 0u && a.Index >= links) return Fail(r, "Link index is out of range for the input");
                 const auto slot = r.any_of<SubgraphNode, Subgraph>(a.ToNode) ? a.ToSocket : SlotOf(kind_of(a.ToNode), a.ToSocket, a.Index);
                 const auto source = InputOf(r, a.ToNode, slot);
-                // Move the display to the source only when this is the socket's last link.
-                // A subgraph's input port read passes the link into its subgraph node's port.
+                // Move the display to the source only when removing the last link.
                 std::vector<SetDisplay> displays;
                 for (const auto mesh : links == 1u ? MeshesUsing(r, a.Graph) : std::vector<state::Entity>{}) {
                     auto path = OnDisplayPath(r, r.get<const GeometryGraph>(mesh), a.ToNode, a.ToSocket);
@@ -437,7 +424,6 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto *object = r.try_get<const ObjectGeometry>(a.Object);
                 if (!node || !object || r.all_of<SelectionEditing>(state::Document)) return Fail(r, "Selection editing needs a node and its scene placement");
                 if (!r.all_of<GeometryGraph>(object->Entity) || node->Graph != GraphAlong(r, object->Entity, a.Path)) return Fail(r, "Selection editing needs the node's occurrence in the object's graph");
-                // The input slot whose geometry the selection is edited over, and the selection being edited.
                 std::optional<uint16_t> geometry;
                 std::optional<InlineSelection> current;
                 if (a.Port) {
@@ -524,7 +510,6 @@ void Apply(state::Registry &r, const Action &action) {
                 } else if (!BypassInput(node->Kind)) return Fail(r, "The node has no compatible bypass input");
                 const bool bypassed = r.all_of<NodeBypassed>(a.Node);
                 if (a.Enabled == bypassed) return;
-                // A bypass changes what the node's outputs read, which must leave every plan of its graph acyclic.
                 const auto set = [&](bool enabled) {
                     if (enabled) r.emplace<NodeBypassed>(a.Node);
                     else r.remove<NodeBypassed>(a.Node);
@@ -547,11 +532,11 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const FreezeGraph &a) {
                 const auto *evaluated = r.all_of<GeometryGraph>(a.MeshEntity) ? r.try_get<const EvaluatedMesh>(a.MeshEntity) : nullptr;
                 if (!evaluated) return;
-                // The new Source node takes the evaluated record's state where its history step ends, and the mesh keeps drawing it.
+                // Capture the displayed record as the new Source state at step end.
                 const auto record = evaluated->StoreId;
                 const auto nodes = NodesOf(r, a.MeshEntity);
-                // Each object drawing the mesh keeps its placements as objects of its own below it: an Empty with an Instance of the subgraph, or a mesh object drawing the instanced mesh.
-                // The owned instanced mesh detaches before the nodes destroy so the objects keep drawing it.
+                // Convert placements to child instances or mesh objects under every drawing object.
+                // Detach the owned mesh before deleting the nodes to preserve these objects' geometry.
                 if (const auto *placements = r.try_get<const GraphPlacements>(a.MeshEntity)) {
                     const auto kept = *placements;
                     r.remove<GraphPlacements>(a.MeshEntity);
@@ -586,7 +571,7 @@ void Apply(state::Registry &r, const Action &action) {
                 if (!graph_of(a.Graph)) return;
                 if (a.Nodes.empty() || !ListsNodes(r, a.Graph, a.Nodes)) return Fail(r, "A duplicate lists distinct nodes of the graph");
                 if (holds_surface(a.Nodes)) return;
-                // A copied Source node's state refers to the original's geometry, so a pending state is first kept as it stands.
+                // Capture pending Source geometry before copying its state reference.
                 FinishSourceStates(r);
                 std::vector<state::Entity> originals;
                 for (const auto node : NodesOf(r, a.Graph))
@@ -606,12 +591,11 @@ void Apply(state::Registry &r, const Action &action) {
                 auto removed_sorted = a.Nodes;
                 std::ranges::sort(removed_sorted);
                 const auto is_removed = [&](state::Entity node) { return std::ranges::binary_search(removed_sorted, node); };
-                // The socket of the value a link's source passes.
                 const auto carried = [&](SocketLink link) {
                     const auto *port = PortOf(r, link.FromNode, link.FromSocket);
                     return port ? PortSocket(r, link.FromNode, *port, SocketDirection::Out) : SocketOf(r, link.FromNode, link.FromSocket);
                 };
-                // A removed subgraph node passes the link into its bypass input, and any other removed node the one link into it whose value matches its output.
+                // Reconnect through a subgraph's bypass input or the sole compatible input on other nodes.
                 const auto through = [&](this const auto &self, SocketLink link) -> SocketLink {
                     if (link.FromNode == state::Null || !is_removed(link.FromNode)) return link;
                     if (r.all_of<SubgraphNode>(link.FromNode)) {
@@ -660,7 +644,7 @@ void Apply(state::Registry &r, const Action &action) {
                     for (const auto &port : ports)
                         if (port.Direction == SocketDirection::Out && is_removed(port.Source().FromNode)) SetInput(r, a.Graph, port.Id, through(port.Source()));
                 }
-                // A display whose occurrence holds a removed node moves to what passes through it, at the removed node's place.
+                // Redirect nested displays through removed nodes at the same path position.
                 for (const auto mesh : MeshesUsing(r, a.Graph)) {
                     const auto &graph = r.get<const GeometryGraph>(mesh);
                     const auto shown = DisplayedPath(graph);
@@ -676,7 +660,7 @@ void Apply(state::Registry &r, const Action &action) {
                         display = InputOf(RegistryAt(r, path), use, display.FromSocket);
                     }
                     if (display.FromNode == a.Graph) display = {};
-                    // A display that would show a value other than geometry or instances shows nothing.
+                    // Clear displays that resolve to neither geometry nor instances.
                     const auto &held = RegistryAt(r, path);
                     if (display.FromNode != state::Null && !DisplayedSocket(held, display.FromNode, held.all_of<SubgraphNode>(display.FromNode) ? std::optional{display.FromSocket} : std::nullopt)) display = {};
                     Apply(r, Action{DisplayOf(mesh, path, display, held)});
@@ -702,10 +686,9 @@ void Apply(state::Registry &r, const Action &action) {
                 if (!IsNodeOf(r, a.Graph, a.Node) || !(a.ToNode == a.Graph || IsNodeOf(r, a.Graph, a.ToNode))) return Fail(r, "An insert refers to a missing node or input");
                 const auto view = ProjectGraph(r, a.Graph, {});
                 const auto count = uint32_t(view.Nodes.size());
-                // A link into a subgraph's output port is a link into the page's output boundary.
                 const auto node = NodeOf(view, a.Node), to_node = a.ToNode == a.Graph && count > 0u && OutputBoundary(view, count - 1u) ? count - 1u : NodeOf(view, a.ToNode);
                 if (node == NoNode || to_node == NoNode) return Fail(r, "Insert within one graph");
-                // A subgraph node's or a boundary's slots are its input ports in page order, and any other node's slots are those of its NodeInputs.
+                // Use page port order for subgraph nodes and boundaries and NodeInputs order otherwise.
                 const auto slots = SlotsOf(view, to_node);
                 const auto slot = [&] {
                     if (r.any_of<SubgraphNode, Subgraph>(a.ToNode)) {
@@ -717,7 +700,7 @@ void Apply(state::Registry &r, const Action &action) {
                 }();
                 if (slot >= slots || !Inserts(view, node, to_node, slot)) return Fail(r, "Insert needs a node with unlinked geometry sockets that are compatible with the link, and must not create a cycle");
                 if (a.Shift) {
-                    // The reader and each node downstream of it, in an order that visits each node after the nodes it reads.
+                    // Visit the reader and all downstream nodes in dependency order.
                     std::vector<bool> moved(count);
                     moved[to_node] = true;
                     const auto edges = [&](auto visit) {
@@ -769,7 +752,7 @@ state::Entity CopyGraph(state::Registry &r, state::Entity from, uint32_t drawn) 
     r.emplace<GeometryGraph>(to);
     r.emplace<GraphNodes>(to);
     const auto copies = CopyInto(r, to, r, originals, Unlinked);
-    // The copy's occurrences are the originals' with their outermost node copied.
+    // Remap only the outermost node of each copied occurrence.
     const auto copied = [&](NodePath path) {
         if (!path.empty()) path.front() = copies(path.front());
         return path;
@@ -801,7 +784,6 @@ state::Entity CopyGraph(state::Registry &r, state::Entity from, uint32_t drawn) 
 }
 
 namespace {
-// The displayed geometry result and the graph that holds its node, or a null link after failing without one.
 struct Displayed {
     SocketLink Link;
     state::Entity Graph{state::Null};
@@ -819,7 +801,6 @@ Displayed DisplayedGeometry(state::Registry &r, state::Entity mesh_entity) {
     Fail(r, "Display a node with a geometry result to append to it");
     return {};
 }
-// The mesh's displayed node, when its graph is the mesh's or a user subgraph's, or null.
 state::Entity DisplayedNode(const state::Registry &r, state::Entity mesh_entity) {
     const auto &graph = r.get<const GeometryGraph>(mesh_entity);
     return graph.DisplayNode != state::Null && &RegistryAt(r, graph.DisplayPath) == &r ? graph.DisplayNode : state::Null;

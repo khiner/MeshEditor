@@ -5,9 +5,8 @@ inline float4 vp_row(float4x4 m, uint i) {
     return float4(m[0][i], m[1][i], m[2][i], m[3][i]);
 }
 
-// The six clip planes of `view_proj`, facing inward.
 struct FrustumPlanes {
-    float4 P[6];
+    float4 P[6]; // Inward-facing clip planes
 };
 inline FrustumPlanes frustum_planes(float4x4 view_proj) {
     const float4 r3 = vp_row(view_proj, 3);

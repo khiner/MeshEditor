@@ -10,8 +10,8 @@ constexpr uint32_t ElementStateSelected{1u << 0}, ElementStateActive{1u << 1};
 
 struct MeshElementSelection {};
 
-// Persistent on an object whose geometry's graph places instances: the selected placements by index, and the active one or InvalidOffset.
-// A selected placement leaves the object itself unselected.
+// Store selected placement indices and the active index or InvalidOffset on the object.
+// Placement selection leaves the object unselected.
 struct PlacementSelection {
     std::set<uint32_t> Placements;
     uint32_t Active{InvalidOffset};
@@ -22,7 +22,7 @@ struct ElementRange {
     uint32_t Count;
 };
 
-// The selection an additive box drag started from, recorded by the drag's first update and removed when its gesture ends.
+// Capture the initial additive box selection on the first update and discard it at gesture end.
 struct AdditiveBoxSelectBaseline {
     std::vector<state::Entity> SelectedEntities;
     std::map<state::Entity, std::set<uint32_t>> Placements;

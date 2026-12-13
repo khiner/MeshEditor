@@ -7,11 +7,11 @@
 #include "scene/SceneGraph.h"
 
 namespace {
-// A part belongs to the object above it: a sub-element, a bone or its joints.
+// Include sub-elements, bones and joints as parts.
 bool IsPart(const state::Registry &r, state::Entity e) {
     return !r.all_of<ObjectKind>(e) || r.any_of<SubElementOf, BoneSubPartOf, BoneJoint>(e);
 }
-// Appends what each document entity of the closure brings with it: its parts and its armature's joints, and with `descendants` every other child too.
+// Append parts and armature joints for each document entity and include all children with `descendants`.
 void Close(const state::Registry &r, std::vector<state::Entity> &closure, bool descendants) {
     for (size_t i = 0; i < closure.size(); ++i) {
         const auto e = closure[i];
@@ -108,7 +108,7 @@ std::vector<state::Entity> UsedSubgraphs(const state::Registry &r, state::Entity
 }
 
 namespace {
-// Calls `found(subgraph, closure)` for the subgraph and for each subgraph that the objects of its closure use, at any depth, until it returns true.
+// Visit nested subgraph uses as `found(subgraph, closure)` until true.
 bool AnyUsed(const state::Registry &r, state::Entity subgraph, auto &&found) {
     std::vector<state::Entity> pending{subgraph}, visited;
     while (!pending.empty()) {
@@ -148,17 +148,16 @@ const graph::GraphPlacements *PlacementsOf(const state::Registry &r, state::Enti
 }
 
 namespace {
-// Appends the nodes of a scene subgraph's objects, their parts and what they place, depth first.
+// Expand objects, parts and nested placements depth first.
 struct NodeWalk {
     const state::Registry &R;
     std::vector<PlacedNode> Out{};
-    std::vector<state::Entity> Walking{}; // The subgraphs the walk is inside, which it does not enter again
+    std::vector<state::Entity> Walking{}; // Exclude subgraphs already on the traversal path
 
     uint32_t Push(PlacedNode node) {
         Out.push_back(node);
         return uint32_t(Out.size() - 1u);
     }
-    // The subgraph's objects below the node that places them, each root object before its descendants.
     void Subgraph(state::Entity subgraph, uint32_t placer) {
         if (!R.valid(subgraph) || !R.all_of<graph::SubgraphItems>(subgraph) || std::ranges::contains(Walking, subgraph)) return;
         Walking.push_back(subgraph);
@@ -169,7 +168,6 @@ struct NodeWalk {
         }
         Walking.pop_back();
     }
-    // A node draws its object's or part's geometry, and its parts and its children are below it, each child object with what it places.
     uint32_t Part(state::Entity e, uint32_t parent, uint32_t placer, std::span<const state::Entity> objects) {
         const auto *geometry = R.try_get<const ObjectGeometry>(e);
         const auto node = Push({.Source = e, .MeshEntity = geometry ? geometry->Entity : state::Null, .Parent = parent, .Placer = placer});
@@ -177,7 +175,7 @@ struct NodeWalk {
             if (std::ranges::binary_search(objects, child)) Placements(child, Part(child, node, placer, objects), placer);
             else if (IsPart(R, child)) Part(child, node, placer, objects);
         }
-        // The joints of its armature or bone have no parent.
+        // Armature and bone joints have no parent.
         const auto *arm = R.try_get<const ArmatureObject>(e);
         const auto *joints = R.try_get<const BoneJointEntities>(e);
         for (const auto joint : {arm ? arm->JointEntity : state::Null, joints ? joints->Head : state::Null, joints ? joints->Tail : state::Null}) {
@@ -185,7 +183,7 @@ struct NodeWalk {
         }
         return node;
     }
-    // What the object places at the node: its Instance's subgraph's objects, and each placement of its geometry's graph at a node of its own, which draws the graph's bare mesh or places its subgraph.
+    // Use one node per geometry placement and include any Instance subgraph.
     void Placements(state::Entity e, uint32_t node, uint32_t placer) {
         if (const auto *instance = R.try_get<const Instance>(e)) Subgraph(instance->SubgraphEntity, node);
         const auto *placements = PlacementsOf(R, e);
@@ -208,7 +206,7 @@ std::pair<state::Entity, uint32_t> SelectionOwner(const state::Registry &r, stat
 bool ParentCycle(const state::Registry &r, state::Entity child, state::Entity parent) {
     for (auto e = parent; e != state::Null; e = ParentOrNull(r, e)) {
         if (e == child) return true;
-        // An object stays out from under an object whose Instance places it, where it would sit beside its own placed entity.
+        // Prevent an object from becoming a descendant of an instance that places it.
         if (const auto *instance = r.try_get<const Instance>(e); instance && SubgraphPlaces(r, instance->SubgraphEntity, child)) return true;
     }
     return false;

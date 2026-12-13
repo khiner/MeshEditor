@@ -98,9 +98,9 @@ std::optional<action::Target> FieldGesture(bool changed, bool selection, bool de
     if (!changed) return {};
     // An explicit-entity editor records its own target.
     if (!selection) return action::Target{action::OnActive{}};
-    // An item that was never activated reads the modifier at the change.
+    // Read modifiers at the time of change for items without activation.
     const auto target = ImGui::IsItemActive() || ImGui::IsItemDeactivated() ? GestureTarget : TargetFromAlt(delta_capable);
-    // Alt-typed values copy to the selection instead of offsetting it.
+    // Copy typed Alt edits to all selected entities as absolute values.
     return std::holds_alternative<action::OnSelectedDelta>(target) && GestureTyped ? action::Target{action::OnSelected{}} : target;
 }
 } // namespace detail

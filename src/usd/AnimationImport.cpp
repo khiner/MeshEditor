@@ -23,7 +23,7 @@
 
 namespace usd {
 namespace {
-// The skin slot of each of the scene's skins of the skeleton, one per distinct geomBindTransform, joint list and held inverse bind matrices, and the first skin of each slot.
+// Assign one slot per combination of geomBindTransform, joint list and inverse bind matrices, retaining its first skin.
 std::pair<std::vector<uint32_t>, std::vector<const SceneSkin *>> SkinSlots(const SceneAnimation &animation, uint32_t skeleton) {
     std::vector<uint32_t> slots(animation.Skins.size(), NoIndex);
     std::vector<const SceneSkin *> firsts;
@@ -37,7 +37,6 @@ std::pair<std::vector<uint32_t>, std::vector<const SceneSkin *>> SkinSlots(const
     return {std::move(slots), std::move(firsts)};
 }
 
-// The objects drawing each mesh of the scene.
 std::multimap<uint32_t, state::Entity> ObjectsByMesh(const Scene &scene, std::span<const state::Entity> objects) {
     std::multimap<uint32_t, state::Entity> by_mesh;
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
@@ -70,8 +69,7 @@ state::Entity AddSkeleton(state::Registry &r, const SceneAnimation &animation, u
         const auto parent = skeleton.Parents[j];
         bones.push_back(armature.AddBone(skeleton.Names[j], parent == NoIndex ? std::nullopt : std::optional{bones[parent]}, skeleton.Rest[j], j));
     }
-    // Skin vertex joints index the skin's joints, whose bind transforms each geomBindTransform follows.
-    // A skin's held inverse bind matrices take the place of the ones its bind transforms give.
+    // Apply geomBindTransform after the indexed skin bind transform unless explicit inverse bind matrices override it.
     const auto [_, firsts] = SkinSlots(animation, s);
     for (uint32_t b = 0; b < firsts.size(); ++b) {
         const auto &first = *firsts[b];
@@ -98,7 +96,7 @@ void SkinMeshes(state::Registry &r, const Scene &scene, std::span<const state::E
         if (!armature) continue;
         const auto data_entity = armature->Entity;
         const auto [slots, _] = SkinSlots(animation, s);
-        // A skinned mesh's points are in its skeleton's space.
+        // Skinned points use skeleton space.
         std::vector<state::Entity> skinned;
         for (uint32_t k = 0; k < animation.Skins.size(); ++k) {
             const auto object = objects[animation.Skins[k].Node];
@@ -110,7 +108,6 @@ void SkinMeshes(state::Registry &r, const Scene &scene, std::span<const state::E
         for (const auto object : skinned) {
             if (ParentOrNull(r, object) != armature_object) SetParent(r, object, armature_object);
         }
-        // Each constraint targets the object of its target prim.
         const auto &bones = r.get<const Armature>(data_entity).Bones;
         for (const auto &constraint : animation.Skeletons[s].Constraints) {
             const auto bone = std::ranges::find(bones, std::optional{constraint.Joint}, &ArmatureBone::JointNodeIndex);
@@ -165,7 +162,6 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
     for (auto &channel : animation.Channels) {
         if (const auto e = objects[channel.Owner]; e != state::Null) add(e, target_of(e, channel.Field), channel.Field, std::move(channel.Times), std::move(channel.Values), nullptr);
     }
-    // Joint channels key their bones' rest-relative pose.
     for (auto &skeleton : animation.Skeletons) {
         const auto armature_object = objects[skeleton.Node];
         const auto *object = armature_object == state::Null ? nullptr : r.try_get<const ArmatureObject>(armature_object);
@@ -183,7 +179,6 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
         }
     }
     const auto by_mesh = ObjectsByMesh(scene, objects);
-    // Objects sharing a mesh copy its weight channel, which the last of them takes.
     for (auto &shapes : animation.BlendShapes) {
         if (!shapes.Weights) continue;
         auto &weights = *shapes.Weights;
@@ -210,7 +205,7 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
         animation::InstallImportedChannels(r, index, resolved);
     }
     if (splice) return;
-    // Frame one shows the stage's start time code.
+    // Frame one corresponds to the stage start.
     const double seconds = time.End > time.Start ? (time.End - time.Start) / time.TimeCodesPerSecond : resolved.empty() ? 0.0 :
                                                                                                                           double(animation::LastKeySeconds(r));
     if (time.End > time.Start || !resolved.empty()) {

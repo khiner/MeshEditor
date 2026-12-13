@@ -1,5 +1,4 @@
 #pragma once
-// Corner indices for the 12 box edges.
 // Corner bits select min/max per axis: x=1, y=2, z=4.
 constant uint BoxEdgeCorners[24] = {
     0u, 1u, 1u, 3u, 3u, 2u, 2u, 0u,

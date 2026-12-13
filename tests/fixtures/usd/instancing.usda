@@ -76,7 +76,7 @@ def Xform "World"
     {
     }
 
-    # The stage instances the leaf before the branch that holds an instance of it.
+    # Place the direct leaf instance before the branch containing a second leaf instance.
     def "Leaf" (
         instanceable = true
         prepend references = </_Leaf>

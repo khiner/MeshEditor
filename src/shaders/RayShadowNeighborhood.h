@@ -1,15 +1,13 @@
 #pragma once
 #include "gpu/Types.h"
 
-// Visibility is binary per emitter. Keep the current pixel's LTC and material
-// evaluation, exchanging only shadow test results across coplanar receivers.
+// Share only binary shadow results across coplanar receivers and evaluate LTC and material per pixel.
 struct ShadowNeighborhood {
     uint Center, Axial, Diagonal;
 
     static ShadowNeighborhood make(uint triangle, uint2 pixel, uint lane) {
         const uint center = 1u << lane;
-        // Tile8 covers eight columns. Partial edge groups can have a different
-        // stride; only reuse a wave whose pixel coordinates confirm the layout.
+        // Verify eight-column Tile8 layout from pixel coordinates before sharing samples because partial groups can change stride.
         const uint2 first_tile = simd_broadcast_first(pixel / uint2(8, 4));
         if (!simd_all(all(pixel / uint2(8, 4) == first_tile) && (pixel.x % 8u + 8u * (pixel.y % 4u) == lane)))
             return {center, 0u, 0u};
@@ -17,7 +15,6 @@ struct ShadowNeighborhood {
         const uint axial = sides | (center >> 8u) | (center << 8u);
         const uint diagonal = (sides >> 8u) | (sides << 8u);
         // A visibility ID identifies one rasterized triangle in one instance.
-        // A wave on a large receiver usually has just one such ID.
         uint remaining = uint((simd_vote::vote_t)simd_ballot(true));
         uint surface = center;
         while (remaining) {

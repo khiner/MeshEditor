@@ -59,7 +59,7 @@ RenderPipeline CreateQuadPipeline(mtl::LibraryCache &libraries, const PassFormat
     return mtl::MakeRenderPipeline(libraries, {"TexQuad.metal", "TexQuadVertex"}, FunctionRef{fragment_file, fragment_name}, formats, {blend}, DepthOff);
 }
 
-// The element rasters share these formats: depth only, and no color, since ids reach the fragment stage as a varying.
+// Pass IDs as varyings to keep element raster targets depth-only.
 PassFormats SelectionFormats() { return {{}, Format::Depth}; }
 
 RenderPipeline MeshletElementRaster(mtl::LibraryCache &libraries, FunctionRef mesh, bool bitset_box, bool xray) {
@@ -69,7 +69,7 @@ RenderPipeline MeshletElementRaster(mtl::LibraryCache &libraries, FunctionRef me
     return CreateMeshPipeline(libraries, fragment, SelectionFormats(), {}, xray ? DepthOff : DepthTestNoWriteGreaterEqual, std::move(mesh));
 }
 PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats, PbrFeatureMask mask) {
-    // Raster fragments trace shadow rays in a frame without ray traced lighting, where a computed alpha is data the rays read.
+    // In raster shading, trace shadow rays with direct access to computed alpha.
     const bool raster_shadows = HasFeature(mask, PbrFeature::Shadows) && !HasFeature(mask, PbrFeature::RayTracing);
     const auto raster = mask & ~(FeatureBit(PbrFeature::TraceDiffuse) | PbrFeature::TraceReflections | (raster_shadows ? PbrFeatureMask{} : FeatureBit(PbrFeature::Shadows) | PbrFeature::TiledAlpha));
     const char *raster_library = raster_shadows && HasFeature(mask, PbrFeature::BoundedAreaShadows) ? "PbrBounded.metal" : "pbr.metal";
@@ -122,7 +122,7 @@ PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats,
 
 std::string VariantSet(PbrFeatureMask mask) { return std::format("Pbr{:016x}", mask); }
 
-// Writes the variant's archive, and returns false for a failed compile, which the variant's first use reports.
+// Return false on archive compilation failure and report the error at first use.
 bool CompileVariant(const mtl::LibraryCache &libraries, const PassFormats &formats, PbrFeatureMask mask) {
     try {
         return libraries.CompileSet(VariantSet(mask), [&](mtl::LibraryCache &cache) { MakeVariant(cache, formats, mask); });
@@ -145,7 +145,6 @@ const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask) {
     if (it == Variants.end()) {
         auto variant = Load(mask);
         if (!variant && !std::ranges::contains(Compiled, mask) && CompileVariant(Libraries, SceneFormats, mask)) variant = Load(mask);
-        // A variant its archive does not supply compiles here, which reports the error.
         it = Variants.insert(it, variant ? std::move(*variant) : MakeVariant(Libraries, SceneFormats, mask));
     }
     return *it;
@@ -161,7 +160,6 @@ bool PbrCompiler::Ready(PbrFeatureMask mask) {
         Variants.push_back(std::move(*variant));
         return true;
     }
-    // A variant whose archive a compile did not supply compiles on its first use.
     if (std::ranges::contains(Compiled, mask)) return true;
     Compile = std::async(std::launch::async, [&libraries = Libraries, formats = SceneFormats, mask] {
         CompileVariant(libraries, formats, mask);

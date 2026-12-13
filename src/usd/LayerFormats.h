@@ -2,9 +2,8 @@
 
 #include "usd/Layer.h"
 
-// The file formats of a layer.
 namespace usd {
-// A dictionary's leaves nested by the keys of their `:` separated paths.
+// Nest leaves by colon-separated key paths.
 struct DictionaryTree {
     std::map<std::string, DictionaryTree> Children{};
     const Value *Leaf{};
@@ -24,11 +23,11 @@ inline DictionaryTree TreeOf(const std::map<std::string, Value> &entries) {
     return root;
 }
 
-// The layer in crate 0.8.0, or the later version a value type needs: 0.9.0 for time codes and 0.10.0 for path expressions.
-// The bytes run in order over `buffer` and the layer's own arrays, and there are none where a compression fails.
+// Use crate 0.8.0, 0.9.0 for time codes or 0.10.0 for path expressions.
+// Return ordered spans over buffer and layer arrays or an empty result on compression failure.
 std::optional<std::vector<std::span<const std::byte>>> CrateRuns(const Layer &, std::vector<std::byte> &buffer);
 bool WriteUsdc(const Layer &, const std::filesystem::path &);
 bool WriteUsda(const Layer &, const std::filesystem::path &);
-// An uncompressed zip whose first member is the layer as a .usdc, followed by the files, each member's data 64-byte aligned.
+// Store USDC first in an uncompressed ZIP with all member data aligned to 64 bytes.
 bool WriteUsdz(const Layer &, const std::filesystem::path &, std::span<const std::filesystem::path> files);
 } // namespace usd

@@ -8,13 +8,12 @@
 
 // A name fits Blender's 64-byte attribute name with its terminator.
 using AttributeName = std::array<char, 64>;
-// The name in a zeroed AttributeName, which fits names shorter than its size.
 inline AttributeName AttributeNameOf(std::string_view name) {
     AttributeName n{};
     std::ranges::copy(name, n.begin());
     return n;
 }
-// The bits of a value's components, zero beyond them.
+// Zero unused component words.
 using AttributeValue = std::array<uint32_t, 4>;
 AttributeValue Words(auto value) {
     AttributeValue words{};
@@ -45,13 +44,13 @@ decltype(auto) WithAttributeScalar(AttributeType type, auto &&fn) {
 }
 template<AttributeScalar T> using AttributeBlock = std::conditional_t<std::same_as<T, bool>, SelectionBlock, std::array<T, MeshElementBlockSize>>;
 
-// A record's named attribute, whose id is its slot in the store's attribute table.
+// Use the store attribute table slot as the attribute ID.
 struct NamedAttribute {
     uint32_t Record{InvalidOffset};
     AttributeDomain Domain{};
     AttributeType Type{};
     AttributeName Name{};
-    Range Values{}; // The value blocks of the record's local blocks in its domain, in their order
+    Range Values{}; // Value blocks in local domain block order
     AttributeValue Default{};
     std::string_view NameView() const { return {Name.data(), strnlen(Name.data(), Name.size())}; }
 };

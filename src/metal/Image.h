@@ -21,7 +21,6 @@ inline constexpr auto Uint = MTL::PixelFormatR32Uint;
 struct Extent2D {
     uint32_t Width, Height;
     bool operator==(const Extent2D &) const = default;
-    // Number of blocks needed to cover the image with square blocks of this size.
     constexpr Extent2D Blocks(uint32_t size) const { return {(Width + size - 1u) / size, (Height + size - 1u) / size}; }
 };
 
@@ -63,8 +62,7 @@ struct SamplerDesc {
 NS::SharedPtr<MTL::SamplerState> CreateSampler(const Context &, const SamplerDesc &);
 NS::SharedPtr<MTL::SamplerState> CreateSampler(const Context &, MTL::SamplerMinMagFilter, MTL::SamplerMipFilter, MTL::SamplerAddressMode, float max_anisotropy = 1.f);
 
-// Synchronous copies from a private texture.
-// Return false on copy failure.
+// Return false if a synchronous private texture copy fails.
 bool CopyTextureRegion(const Context &, const Texture &source, uint32_t x, uint32_t y, Extent2D, const Texture &destination);
 bool CopyTextureRegion(const Context &, const Texture &source, uint32_t x, uint32_t y, Extent2D, MTL::Buffer *destination, uint32_t bytes_per_row);
 

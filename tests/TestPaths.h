@@ -26,7 +26,7 @@ struct TestDir {
     operator const std::filesystem::path &() const { return Path; }
 };
 
-// The fixture stages of the source tree at `root` that no other fixture stage references, in path order, then the corpus stages whose documents hold what no fixture stage holds.
+// List unreferenced fixture stages in path order before corpus stages with additional content.
 inline std::vector<std::filesystem::path> UsdDocumentStages(const std::filesystem::path &root) {
     std::map<std::filesystem::path, std::string> texts;
     for (const auto &entry : std::filesystem::directory_iterator{root / "tests/fixtures/usd"}) {

@@ -29,7 +29,6 @@ TopologyOutputHandles::TopologyOutputHandles(state::Registry &r, mtl::ComputeCha
         identity.ReplacedElements[0] = Replaced[0] = AllocateElementWork(chain.Scratch, a.FaceCorners.HandleBound(record.FaceCorners), job.SrcHalfedgeCount);
         identity.ReplacedElements[1] = Replaced[1] = AllocateElementWork(chain.Scratch, a.Triangles.HandleBound(record.TriangleData), job.SrcHalfedgeCount);
     }
-    // Each pass gathers the job with a thread per element of its widest domain, in `depth` layers.
     const auto gather = [&](MeshPass pass, uint32_t threads, uint32_t depth) {
         mtl::GatherPass(chain, GetMeshPipelines(r)[pass], identity, threads, TileElements, depth);
     };

@@ -2,7 +2,6 @@
 // Applies armature deformation in mesh-local space and returns the input when no deform data exists.
 #include "Bindless.metal"
 
-// The deform matrix of one group of four joint influences.
 inline float4x4 SkinGroupDeform(BoneDeformVertex bd, device const mat4 *matrices) {
     const float4 weights = float4(bd.Weights);
     const uint4 joints = uint4(bd.Joints);
@@ -23,7 +22,7 @@ inline float3 ApplyArmatureDeform(const thread SceneT<SetT> &scene, DrawData dra
     const float4x4 deform = SkinGroupDeform(skin[LayerEntryIndex(draw.Skin,vertex_index,0u,draw.SkinGroups)], matrices);
     float3 deformed_normal = float3x3(deform[0].xyz, deform[1].xyz, deform[2].xyz) * normal;
     float3 deformed = (deform * float4(position, 1.0f)).xyz;
-    // Each further group adds its own deform of the position and normal.
+    // Accumulate position and normal deformation across groups of four joint influences.
     for (uint g = 1u; g < draw.SkinGroups; ++g) {
         const float4x4 more = SkinGroupDeform(skin[LayerEntryIndex(draw.Skin,vertex_index,g,draw.SkinGroups)], matrices);
         deformed_normal += float3x3(more[0].xyz, more[1].xyz, more[2].xyz) * normal;

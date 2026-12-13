@@ -2,7 +2,7 @@
 
 #include "gpu/Types.h"
 
-// Defines deterministic compaction routes with separate fixed-function and discard-capable material visibility.
+// Separate fixed-function visibility from materials that can discard fragments.
 enum class MeshletRoute : uint32_t {
     OpaqueCullBack = 0,
     Blend = 1,
@@ -15,5 +15,4 @@ enum class MeshletRoute : uint32_t {
     Overlay = 8,
     Count = 9,
 };
-// The route mask that holds every route.
 constexpr uint32_t AllMeshletRoutes() { return (1u << uint32_t(MeshletRoute::Count)) - 1u; }

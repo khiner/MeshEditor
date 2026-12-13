@@ -15,7 +15,7 @@ void RecordPlanSymmetrySnap(const MeshStore &meshes, const MeshPipelines &pipeli
         for (uint32_t i = 0u; i < vertices.size(); ++i) {
             const auto v = vertices[i], partner = partners[i];
             if (used.contains(v) || partner == InvalidOffset || used.contains(partner) || (partner == v && !center)) continue;
-            // Ambiguous neighborhoods use the first canonical selected pair, so each destination is written once, including coincident or overlapping pairs.
+            // Use the first canonical selected pair in ambiguous neighborhoods to write each destination once.
             used.insert(v);
             used.insert(partner);
             output.push_back({v, partner});

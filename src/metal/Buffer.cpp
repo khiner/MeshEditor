@@ -42,12 +42,12 @@ ResidentBuffer BufferContext::AcquireWorkspace(uint64_t bytes, std::span<const s
         bin.pop_back();
         CachedWorkspaceBytes -= capacity;
     } else {
-        // A new Metal buffer starts zeroed.
+        // New Metal buffers start zeroed.
         workspace.Buffer = ResidentBuffer{Ctx, capacity};
     }
     auto *contents = workspace.Buffer.Contents().data();
     CopyBytes(contents, prefix.data(), prefix.size());
-    // A recycled workspace has no pending GPU users, so the host clears the bytes its last use wrote after the prefix.
+    // Clear recycled bytes beyond the prefix after GPU users finish.
     if (workspace.Used > prefix.size()) CopyBytes(contents + prefix.size(), nullptr, workspace.Used - prefix.size());
     return std::move(workspace.Buffer);
 }
@@ -70,8 +70,7 @@ void BufferContext::ReclaimRetiredBuffers(bool wait) {
     const AutoreleaseScope pool;
     bool released = false;
     if (!Retired.empty()) {
-        // Mapping work can still be pending after the last render submit.
-        // It commits before the fence over the storage and slots it references.
+        // Commit pending maps after the last render submission and before fencing referenced storage and slots.
         Ctx.CommitResidency();
         FenceRetiredBuffers(Ctx.LatestSerial());
     }
@@ -217,8 +216,7 @@ void Buffer::Reserve(uint64_t required_size) {
         const profile::CpuScope scope{"WorkspaceGrow"};
         const AutoreleaseScope pool;
         auto next = Ctx.AcquireWorkspace(required_size, Contents().first(UsedSize));
-        // An encoder may retain a direct binding made before this growth.
-        // Old allocations stay owned until the workspace's consumers retire.
+        // Retain old allocations until completion of any commands with direct bindings from before growth.
         if (Workspace) PreviousWorkspaces.push_back({std::move(Workspace), UsedSize});
         Workspace = std::move(next);
         UpdateSlot();
@@ -229,8 +227,7 @@ void Buffer::Reserve(uint64_t required_size) {
     try {
         Storage->Reserve(required_size);
     } catch (...) {
-        // Growth can replace the GPU address before a later page allocation fails.
-        // The slot update keeps the bindless entry valid for the resident data.
+        // Update the bindless entry even on allocation failure because growth may already have changed the GPU address.
         if (previous != **this) UpdateSlot();
         throw;
     }

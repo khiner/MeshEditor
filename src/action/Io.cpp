@@ -47,7 +47,7 @@ void LoadGltfFile(state::Registry &r, const std::filesystem::path &path) {
         return;
     }
 
-    // The face images of each prefiltered image light that no subgraph holds go in a document subgraph of the light's name.
+    // Group unassigned face images in a document subgraph named after their prefiltered light.
     for (const auto scene : SortedEntities(r.view<const ImageLight>())) {
         const auto *light = std::get_if<PrefilteredImageLight>(&r.get<const ImageLight>(scene).Source);
         if (!light) continue;
@@ -57,7 +57,7 @@ void LoadGltfFile(state::Registry &r, const std::filesystem::path &path) {
         const auto held = [&](state::Entity face) { return std::ranges::any_of(r.view<const graph::SubgraphItems>().each(), [&](const auto &entry) { return std::ranges::binary_search(std::get<1>(entry).Items, face); }); };
         if (!faces.empty() && std::ranges::none_of(faces, held)) graph::CreateSubgraphOfItems(r, state::Document, std::move(faces), {}, light->Name);
     }
-    // A live load looks through the first camera, which the active viewport takes in its next frame step.
+    // On live loads, switch the active viewport to the first camera next frame.
     if (result->FirstCameraObject != state::Null) r.get_or_emplace<PendingViewSetup>(state::Document).LookThroughEntity = result->FirstCameraObject;
     if (result->ImportedAnimation) {
         JumpToStartFrame(r);
@@ -68,7 +68,6 @@ void LoadUsdFile(state::Registry &r, const std::filesystem::path &path) {
     const profile::CpuScope scope{"LoadUsdFile"};
     const auto camera = usd::LoadStage(r, path);
     if (!camera) return Fail(r, std::format("Error loading USD file '{}': {}", path.string(), camera.error()));
-    // A live load looks through the first camera, which the active viewport takes in its next frame step.
     if (*camera != state::Null) r.get_or_emplace<PendingViewSetup>(state::Document).LookThroughEntity = *camera;
 }
 } // namespace
@@ -102,9 +101,7 @@ void Apply(state::Registry &r, const Action &action) {
                     return Fail(r, std::format("Error saving glTF file '{}': {}", a.Path.string(), save.error()));
                 }
                 if (!r.view<const ObjectMaterialVariants>().empty()) Warn(r, "glTF saves the mesh materials and document material variants. Object material bindings and variant sets require USD.");
-                // The save reports each graph material it exported with the material's values.
                 for (const auto &unbaked : bake.Unbaked) Fail(r, std::format("Saved glTF file '{}': {}", a.Path.string(), unbaked));
-                // The save reports each input of an OpenPbr material that glTF holds only approximately or not at all.
                 const auto records = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
                 for (const auto [_, material] : r.view<const Material>().each()) {
                     for (const auto &input : GltfModelOf(records[material.Index]).Lost) Fail(r, std::format("Saved glTF file '{}': material '{}' has input '{}', which glTF holds only approximately", a.Path.string(), material.Name, input));
@@ -132,14 +129,14 @@ void Apply(state::Registry &r, const Action &action) {
                 }
 
                 ClearMeshes(r);
-                // The dataset replaces the document's materials and textures along with its objects.
+                // Replace document materials and textures along with objects.
                 r.destroy(SortedEntities(r.view<const Material>()));
                 r.destroy(SortedEntities(r.view<const Image>()));
                 const auto imported = ImportMesh(
                     r,
                     source->Mesh,
                     MeshObjectCreateInfo{.Name = std::move(source->Name), .Transform = {.R = RealImpact::ObjectRotationToYUp}},
-                    true // Weld vertices
+                    true
                 );
 
                 if (!imported) {
@@ -148,7 +145,7 @@ void Apply(state::Registry &r, const Action &action) {
                 }
                 const auto [mesh_entity, object_entity] = *imported;
 
-                // The npy file's vertex indices use the source OBJ numbering, so look up by position instead.
+                // Match by position because npy indices use the original OBJ numbering.
                 const auto vertex_indices = NearestVertexOrdinals(r.Resources.get<const MeshStore>(), GetMeshPipelines(r), std::array{RecordPoints{GetMesh(r, mesh_entity).GetStoreId(), source->Positions}}).front();
 
                 const auto &listener_points = source->Listeners;

@@ -11,7 +11,7 @@
 #include <variant>
 #include <vector>
 
-// Punctual intensities use glTF units; area lights use luminous flux in lumens.
+// Use glTF units for punctual lights and lumens for area lights.
 // Range 0 is infinite, and cone angles are radians.
 struct SceneLight {
     float Range{0.f};
@@ -36,15 +36,13 @@ template<> inline constexpr field::SpecTable<SceneLight> Specs<SceneLight>{
     {&SceneLight::Type, {.Help = "Directional lights shine from infinitely far away, point lights in all directions, and spot lights in a cone; rectangles and ellipses emit from a finite surface"}},
 };
 
-// The objects a light's link collection holds.
-// An object is in the collection by the rule of the nearest of itself and its ancestors that has one, or by IncludeRoot when none has.
+// Use the nearest explicit rule on the object or its ancestors, defaulting to IncludeRoot.
 struct LinkCollection {
     bool IncludeRoot{true};
-    std::map<state::Entity, bool> Rules; // Whether each object and its descendants without a nearer rule are in the collection
+    std::map<state::Entity, bool> Rules;
 
     bool operator==(const LinkCollection &) const = default;
 };
-// The objects a light illuminates and the objects that cast its shadows.
 // It is on a light object, or on a scene entity for the scene's image light.
 struct LightLinks {
     LinkCollection Light, Shadow;
@@ -61,23 +59,20 @@ struct PrefilteredImageLight {
 
     bool operator==(const PrefilteredImageLight &) const = default;
 };
-// An equirectangular image node.
 struct EquirectangularImageLight {
     state::Entity ImageEntity;
     std::string ColorSpace{}; // Empty uses the image decoder's default interpretation
 
     bool operator==(const EquirectangularImageLight &) const = default;
 };
-// The environment of an image light: prefiltered cubemaps, an equirectangular image, or one linear color in every direction.
 using ImageLightSource = std::variant<PrefilteredImageLight, EquirectangularImageLight, vec3>;
 
-// A scene's image-based light, on the scene entity.
 // Rotation turns the environment, and Intensity and Tint scale it.
 struct ImageLight {
     quat Rotation{1, 0, 0, 0};
     float Intensity{1.f};
     ImageLightSource Source;
-    vec3 Tint{1, 1, 1}; // A linear color the environment's light is multiplied by
+    vec3 Tint{1, 1, 1};
 
     bool operator==(const ImageLight &) const = default;
 };

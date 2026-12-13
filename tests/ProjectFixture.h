@@ -36,15 +36,12 @@
 
 #include <numeric>
 
-// Compares rendered images, which --no-render skips.
 inline bool Render{true};
-// The first and last seed of the random history walks.
 inline std::array<uint32_t, 2> WalkSeeds{3u, 3u};
 
 inline const auto RiggedSimple = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/RiggedSimple/glTF/RiggedSimple.gltf";
 
 using Corner = std::array<float, 3>;
-// Each domain's elements as their sorted corner positions, sorted.
 struct Shape {
     std::vector<Corner> Vertices;
     std::vector<std::array<Corner, 2>> Edges;
@@ -76,9 +73,9 @@ inline Shape Describe(const MeshStore &meshes, uint32_t id, const GeometrySelect
 }
 inline Shape Describe(const MeshStore &meshes, uint32_t id) { return Describe(meshes, id, AllHandles(Mesh{meshes, id})); }
 
-// An engine whose scenarios each begin a project in a scratch directory, auditing the project after each action and commit.
+// Start each scenario in a scratch project and audit after every action and commit.
 struct Fixture : Engine {
-    // Runs after each action, commit and navigation, told whether the present node replays from its actions.
+    // Run after actions, commits and navigation with a flag indicating whether the current node supports action replay.
     std::function<void(bool replays)> Step;
     Fixture() : Engine{*TestGpu, true} {}
     void Begin(const std::filesystem::path &dir) {
@@ -95,7 +92,6 @@ struct Fixture : Engine {
         for (const auto &message : R.Resources.get<action::Errors>().Messages) std::println("error: {}", message);
         boost::ut::expect(R.Resources.get<action::Errors>().Messages.empty());
     }
-    // Replays the present node's actions from its parent's state, which must reach the node's state.
     void ValidateReplay() {
         const auto node = P->History.Present.value();
         const auto why = P->History.ValidateReplay();
@@ -108,14 +104,13 @@ struct Fixture : Engine {
         if (Step) Step(true);
         return node.value();
     }
-    // Commits direct scene writes as one history node, which no action replays.
+    // Direct scene writes produce a single history node without replay actions.
     void Commit(std::string label) {
         P->Settle();
         P->Commit(std::move(label));
         Audit();
         if (Step) Step(false);
     }
-    // Stages the actions, in order, as one frame's gesture.
     void Stage(auto... actions) {
         action::Emit(action::Phase::Stage, std::move(actions)...);
         P->Frame();
@@ -149,20 +144,17 @@ struct Fixture : Engine {
         return FindActiveEntity(R);
     }
     state::Entity AddCube() { return Add(action::object::AddMeshPrimitive{primitive::Cube{}, std::make_unique<MeshObjectCreateInfo>()}); }
-    // Adds an object of the source at the world transform, selected alone, and returns its mesh entity and the object.
     std::pair<state::Entity, state::Entity> AddSourced(MeshSource source, const Transform &world = {}) {
         const auto added = ::AddMesh(R, CreateMesh(R, std::move(source)).StoreId, MeshObjectCreateInfo{.Transform = world});
         Commit("Add mesh");
         return added;
     }
-    // Collapses the object and its descendants into a scene subgraph, and returns the subgraph.
     state::Entity CollapseHierarchy(state::Entity root) {
         auto items = graph::GraphItems(R, FrameScene(R));
         std::erase_if(items, [&, closure = ObjectClosure(R, root)](state::Entity e) { return !std::ranges::binary_search(closure, e); });
         Do(action::nodes::Collapse{FrameScene(R), std::move(items)});
         return FindActiveNode(R);
     }
-    // Adds an Empty with an Instance of a new scene subgraph of the object and its descendants.
     state::Entity Instantiate(state::Entity root) { return Add(action::object::Instantiate{CollapseHierarchy(root)}); }
     state::Entity AddEmpty(std::string name) {
         return Add(action::object::AddEmpty{std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Name = std::move(name)})});
@@ -170,7 +162,7 @@ struct Fixture : Engine {
     MeshStore &Store() { return R.Resources.get<MeshStore>(); }
     std::vector<std::byte> Image() {
         R.replace<ViewportPanel>(FirstViewport(R), ViewportPanel{.Extent = {64, 64}});
-        // A frame settles the events a restore or workspace apply left before it renders, as the app's loop does.
+        // Process pending restore and workspace changes before rendering as in the app.
         P->Settle();
         SubmitViewports(R);
         WaitForRender(R);
@@ -187,8 +179,7 @@ inline void SelectOrdinals(Fixture &f, state::Entity mesh, std::span<const uint3
 
 inline uint64_t Cooks(const state::Registry &r) { return r.Resources.get<const CookCount>().Value; }
 
-// Recomputes each mesh's layout from its record, the objects that draw it and the interaction mode.
-// The bounds runs share no storage, and the topology and sharp-edge tallies agree with a recount.
+// Recompute layouts from records, users and interaction mode and check disjoint bounds ranges and topology and sharp-edge counts.
 inline void CheckLayout(Fixture &f) {
     auto &r = f.R;
     const auto &buffers = r.Resources.get<const GpuBuffers>();
@@ -243,7 +234,7 @@ inline void CheckLayout(Fixture &f) {
             continue;
         }
         const auto &a = meshes.Arenas();
-        // A set's block table can hold released blocks' slots, which hold no block.
+        // Released block slots can remain in the table.
         const auto blocks_of = [](const auto &arena, ElementSetRef set) {
             uint32_t blocks = 0u;
             arena.ForEachBlock(set, [&](uint32_t, const auto &) { ++blocks; });
@@ -276,7 +267,7 @@ inline void CheckLayout(Fixture &f) {
     if (buffers.SharpEditMeshes != sharp_meshes) fail("sharp-edge tally");
 }
 
-// The sources the entities of the object's block show, with the entities, in block order.
+// Pair block entities with their sources in block order.
 inline std::vector<std::pair<state::Entity, state::Entity>> PlacedPairs(const state::Registry &r, state::Entity object) {
     std::vector<std::pair<state::Entity, state::Entity>> pairs;
     if (const auto *placed = r.try_get<const PlacedEntities>(object)) {
@@ -287,7 +278,6 @@ inline std::vector<std::pair<state::Entity, state::Entity>> PlacedPairs(const st
     }
     return pairs;
 }
-// The entities of every block, sorted.
 inline std::vector<state::Entity> AllPlaced(const state::Registry &r) {
     std::vector<state::Entity> placed;
     for (const auto &block : r.Blocks) {
@@ -299,10 +289,9 @@ inline std::vector<state::Entity> AllPlaced(const state::Registry &r) {
     return placed;
 }
 
-// What an object draws, expanded from the scene, the subgraphs and the graphs' placements alone: its mesh, each member of its Instance's subgraph at every depth, and each placement of its graph's subgraph or mesh.
-// A member shows the value of the entity of the object's block that stands for it below the nodes placing it, and composes under its parent member, or under the frame it is placed at.
-// A drawn mesh is hidden where its member or a placed entity standing for it is hidden, or where the object, member or placement that placed it draws hidden, and belongs to the object's placement it was placed at.
-// A member's parent member does not hide it.
+// Expand meshes, nested subgraphs and graph placements directly from the scene for an independent reference.
+// Use block values for overrides and compose under the parent member or the placement frame.
+// Visibility depends on the source, placement and instancer, independently of the member's parent.
 struct NaiveExpansion {
     struct Drawn {
         state::Entity Mesh, Source;
@@ -310,11 +299,11 @@ struct NaiveExpansion {
         bool Hidden;
         uint32_t Placement;
     };
-    // The scope of the object's block that holds the entities standing for a subgraph's members: the node placing the subgraph and the block's placement, or no block.
+    // Identify a subgraph occurrence by the enclosing block, placing node and placement.
     struct Scope {
         const PlacedEntities *Placed{};
         uint32_t Placement{0}, Node{InvalidOffset};
-        // The scope's node for the source at the graph's placement `at`, or InvalidOffset for the source itself, or no scope where the block has no such node.
+        // Use InvalidOffset for the source itself and no scope for missing block nodes.
         Scope Below(state::Entity source, uint32_t at = InvalidOffset) const {
             if (!Placed) return {};
             for (uint32_t k = 0; k < Placed->Nodes.size(); ++k) {
@@ -329,10 +318,8 @@ struct NaiveExpansion {
     std::vector<Drawn> Out{};
     std::vector<state::Entity> Walking{};
 
-    // Whether the entity or the source it shows is hidden.
     bool SourceHidden(state::Entity e) const { return R.all_of<::Hidden>(e) || (R.BaseOf(e) != state::Null && R.all_of<::Hidden>(R.BaseOf(e))); }
-    // The entity `e`, showing the values of `shown`, draws its mesh at the world matrix and places what its Instance and its graph place, each hidden where `e` draws hidden.
-    // `scope` is the scope of the node standing for `e`, whose Instance's members are below it.
+    // Apply the world transform and propagate hidden state through Instance and graph placements within scope.
     void Entity(state::Entity e, state::Entity shown, const Scope &scope, const mat4 &world, bool hidden, uint32_t placement) {
         if (const auto *geometry = R.try_get<const ObjectGeometry>(shown)) Out.push_back({geometry->Entity, e, world, hidden, placement});
         if (const auto *instance = R.try_get<const Instance>(e)) Subgraph(instance->SubgraphEntity, scope, world, hidden, placement);
@@ -345,8 +332,6 @@ struct NaiveExpansion {
             else Out.push_back({placements->MeshEntity, e, frame, hidden, at});
         }
     }
-    // The subgraph's objects with their parts, whose entities are in the scope.
-    // Each member is hidden where `placed_hidden`, the hidden state of what places the subgraph, is.
     void Subgraph(state::Entity subgraph, const Scope &scope, const mat4 &frame, bool placed_hidden, uint32_t placement) {
         if (!R.valid(subgraph) || !R.all_of<graph::SubgraphItems>(subgraph) || std::ranges::contains(Walking, subgraph)) return;
         Walking.push_back(subgraph);
@@ -369,14 +354,9 @@ struct NaiveExpansion {
     }
 };
 
-// Every document object that draws a mesh has a render instance of it, and every entity of a block whose node draws a mesh has one, in the mesh's instance range.
-// The slot names its entity and its record holds the ID of the object that draws it, which for an entity of a block is the block's object.
-// A drawing node's entities hold one run of slots in placement order, and each base of a block lists the block's nodes that show it.
-// The slots each object draws, its own and those of its block, hold the meshes, world transforms and states of its NaiveExpansion.
-// A state is hidden where the expansion is hidden or outside the object's scenes, and selected and active where the object or the placement it belongs to is.
-// The bone display writes the transforms and states of the slots of bones and their parts, whose hidden bits follow the expansion too.
-// Each mesh's instance count equals its slots, and no placed entity is selected or active.
-// The drawing order lists each live slot once: the slots of the blocks by descending object ID, then by descending placement and node, and then the document entities' slots by descending ID.
+// Compare slots with NaiveExpansion and verify ownership, contiguous placement order, reverse base references and per-mesh counts.
+// Selection and activity belong to objects or placement indices, never to placed entities.
+// Check one draw per slot in descending object, placement and node order for blocks, then descending ID for document entities.
 inline void CheckInstances(Fixture &f) {
     const auto &r = f.R;
     const auto &buffers = r.Resources.get<const GpuBuffers>();
@@ -393,7 +373,6 @@ inline void CheckInstances(Fixture &f) {
     for (const auto e : r.view<const Active>()) {
         if (state::IsDerived(e)) fail(e, "a placed entity is active");
     }
-    // Each drawing entity with the mesh it draws and the source it stands for.
     struct Drawer {
         state::Entity Entity, Mesh, Source;
     };
@@ -432,7 +411,7 @@ inline void CheckInstances(Fixture &f) {
     }
     if (listed_places != places) fail(state::Document, "the bases list places of no block");
     boost::ut::expect(r.view<const RenderInstance>().size() == drawers.size()) << "render instances";
-    // Each object's drawn slots and NaiveExpansion, with the slot's state in each shown scene, and only the hidden bit and no transform for a bone or bone part.
+    // Check only visibility for bones and their parts because the bone display pass sets their other states and transforms.
     struct Drawn {
         state::Entity Mesh;
         std::vector<uint8_t> States;
@@ -442,7 +421,7 @@ inline void CheckInstances(Fixture &f) {
     std::vector<state::Entity> scenes;
     for (const auto scene : r.view<const SceneBuffers>()) scenes.push_back(scene);
     const auto bone = [&](state::Entity source) { return r.any_of<BoneIndex, BoneSubPartOf>(source); };
-    // The object whose expansion draws the entity: the entity, or for a placed entity the object whose block holds it.
+    // Attribute placed slots to the block owner.
     const auto object_of = [&](state::Entity e) {
         const auto at = PlacedAtOf(r, e);
         return at ? at->Owner : e;
@@ -480,7 +459,7 @@ inline void CheckInstances(Fixture &f) {
             expected[e].push_back({drawn.Mesh, std::move(states), bone_part ? mat4{1.f} : drawn.World});
         }
     }
-    // Matches each drawn slot to an unmatched expansion entry of the same mesh and states at a world transform within rounding, scanning the entries near its x translation.
+    // Match unused entries by mesh and state within transform tolerance, narrowing the search by x translation.
     const auto near = [](float a, float b) { return std::abs(a - b) <= 1e-3f * std::max({1.f, std::abs(a), std::abs(b)}); };
     for (auto &[object, wanted] : expected) {
         auto &drawn = actual[object];
@@ -511,7 +490,6 @@ inline void CheckInstances(Fixture &f) {
     auto listed = order | std::ranges::to<std::vector>();
     std::ranges::sort(listed);
     std::ranges::sort(live);
-    // A slot's drawing key: whether a block holds it, its object's ID, then its placement and node in the object's block.
     const auto key = [&](uint32_t slot) {
         const auto at = PlacedAtOf(r, owners[slot]);
         return at ? std::tuple{1u, ObjectId(at->Owner), at->Placement, at->Node} : std::tuple{0u, ObjectId(owners[slot]), 0u, 0u};
@@ -519,12 +497,12 @@ inline void CheckInstances(Fixture &f) {
     boost::ut::expect(order.size() == count && listed == live && std::ranges::is_sorted(order, std::ranges::greater_equal{}, key) && std::ranges::adjacent_find(order, {}, key) == order.end()) << "drawing order";
 }
 
-// The live application at a node: the first viewport's image, the document, the workspace, and the record each mesh, owned mesh and Source node holds.
-// The document and the drawn records belong to the node, while the image and the workspace follow the view, which history leaves alone, so only the present compares them.
+// Compare document and mesh records at every node.
+// Compare workspace and viewport only at the current node because navigation preserves the view.
 struct Live {
     std::vector<std::byte> Image, Document, Workspace;
     std::map<state::Entity, Shape> Outputs;
-    // The image of a frame, which settles first, or no image under --no-render after the same settle.
+    // Process frame updates even under --no-render.
     static std::vector<std::byte> Frame(Fixture &f) {
         if (Render) return f.Image();
         f.P->Settle();
@@ -545,10 +523,8 @@ struct Live {
         for (const auto [e, id] : DrawnRecords(f)) shapes.emplace(e, Describe(f.Store(), id));
         return shapes;
     }
-    // Every drawn record's polygon tessellation agrees with its elements, and so do its render primitives once a frame has built them.
-    // The mesh layouts and the instance slots agree with a recount.
-    // After a frame outside edit mode, each vertex of each armature-deformed instance without morph targets is posed at the weighted sum of its joints' deform matrices applied to its rest position.
-    // The records of the meshes in edit mode also keep a selection index that agrees with their elements.
+    // Check tessellation, display layouts, instance slots and Edit mode selection against the mesh elements.
+    // After rendering outside Edit mode, compare skinning without morphs to weighted joint transforms of rest vertices.
     static void CheckRecords(Fixture &f, bool framed) {
         const auto &meshes = f.Store();
         const auto drawn = DrawnRecords(f) | std::views::values | std::ranges::to<std::set>();
@@ -607,9 +583,9 @@ struct Live {
     }
 };
 
-// Every recorded node restores without cooking, hot and then cold, and each one made by actions replays.
-// A history made by actions alone replays whole and reopens from an actions archive, and the present reopens from a saved project, each with the workspace applied.
-// The present's actions replay from its parent to the same document and cook count hot, after a cold open and after clearing the history.
+// Require cached and cold restores to reuse graph results.
+// Check replay and reopening of action archives and saved projects with the workspace applied.
+// Compare document and evaluation count after replay from the parent, cold open and history clearing.
 inline void CheckHistory(Fixture &f, Fixture &other, const std::map<uint32_t, Live> &nodes, const std::set<uint32_t> &direct, const TestDir &dir) {
     using boost::ut::expect;
     auto &p = *f.P;
@@ -678,7 +654,7 @@ inline void CheckHistory(Fixture &f, Fixture &other, const std::map<uint32_t, Li
     }
 }
 
-// Every page of the document, its scenes and their subgraphs as text: each node's item and title, its socket labels, and the socket each input is wired from.
+// Include item titles, socket labels and incoming connections for every document, scene and subgraph page.
 inline std::string GraphPages(const state::Registry &r) {
     std::vector<state::Entity> graphs{state::Document};
     graphs.append_range(SortedEntities(r.view<const Scene>()));
@@ -697,7 +673,7 @@ inline std::string GraphPages(const state::Registry &r) {
     return text;
 }
 
-// Runs `script` on a new project in `f`, recording each node it reaches after the check a fixture runs at each step, then checks the history it built through `other`.
+// Record each checked history node in f and validate the history independently in other.
 template<typename F> void Scenario(F &f, Fixture &other, std::string name, auto &&script) {
     boost::ut::test(name) = [&] {
         const TestDir dir{std::format("/tmp/mesheditor-scratch/{}", name).c_str()};
@@ -709,7 +685,7 @@ template<typename F> void Scenario(F &f, Fixture &other, std::string name, auto 
         uint64_t revision = 0;
         f.Step = [&](bool replays) {
             if constexpr (requires { f.CheckStep(); }) f.CheckStep();
-            // Each item's stored node is the one its entity derives, and a page that changed advanced the revision.
+            // Check stored nodes against their entities and require a revision increase on page changes.
             boost::ut::expect(graph::NodesSettled(f.R)) << name << "stores a stale node";
             boost::ut::expect(BlocksSettled(f.R)) << name << "has a block that differs from what its object places";
             const auto revised = f.R.Resources.template get<const graph::GraphChanges>().Revision;
@@ -719,7 +695,7 @@ template<typename F> void Scenario(F &f, Fixture &other, std::string name, auto 
             revision = revised;
             last = f.P->History.Present.value();
             nodes.insert_or_assign(last, Live{f});
-            // A direct commit leaves the store in a state no action reproduces, so the nodes after it do not replay either.
+            // Direct commits prevent full replay of subsequent nodes because they lack reproducing actions.
             if (!replays) direct.insert(last);
         };
         script(f);
@@ -727,7 +703,7 @@ template<typename F> void Scenario(F &f, Fixture &other, std::string name, auto 
         if constexpr (requires { f.CheckEnd(); }) {
             if (!f.EveryStep) f.CheckEnd();
         }
-        // A script may end on a node it did not record, such as a reference's release, which the checks leave for the last node it did.
+        // Return to the last checked node after unrecorded operations such as releasing a reference.
         f.P->Navigate(last);
         CheckHistory(f, other, nodes, direct, dir);
     };

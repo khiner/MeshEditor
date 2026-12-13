@@ -11,7 +11,7 @@ void ForEachEntity(auto &value, auto &&visit) {
     } else if constexpr (requires { value.data(); value.size(); }) {
         for (auto &v : value) ForEachEntity(v, visit);
     } else if constexpr (requires { value.extract(value.begin()); }) {
-        // An associative container's entries leave it to have their keys visited, and go back in the order of their visited keys.
+        // Reinsert associative entries in key order after visiting their keys.
         T visited;
         while (!value.empty()) {
             auto entry = value.extract(value.begin());

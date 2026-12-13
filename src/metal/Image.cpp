@@ -29,7 +29,7 @@ Texture Create(
     return {ctx, std::move(handle), extent, mip_levels};
 }
 
-// Runs the copy after every earlier command and returns once it completes.
+// Wait for earlier commands and the copy to finish.
 bool Copy(const Context &ctx, auto &&encode) {
     const AutoreleaseScope pool;
     auto command = ctx.Begin();

@@ -50,7 +50,7 @@ rbp::float3 Centroid(std::span<const Box> boxes) {
     }
     return sum / float(volume);
 }
-// The inertia tensor of the boxes about `center` in node axes, with `mass` shared by volume and each box's tensor posed and shifted by the parallel axis theorem.
+// Distribute mass by volume and apply the parallel-axis theorem to rotated box tensors about center.
 std::array<double, 9> ExpectedTensor(std::span<const Box> boxes, double mass, rbp::float3 center) {
     double volume = 0;
     for (const auto &box : boxes) volume += box.Volume();
@@ -112,7 +112,7 @@ const suite Bodies = [] {
                 shapes.push_back(world.AddShape(BoxShape(boxes.back().Half, boxes.back().Local)));
             }
             const double mass = uniform(1, 20);
-            // An authored center is in the node's scaled space, and authored inertia replaces the colliders' with locked axes.
+            // Use scaled node coordinates for the authored center and override collider inertia with the authored locked axes.
             const bool authored_center = trial % 3 == 1, authored_inertia = trial % 3 == 2;
             const Transform node{.P = {uniform(-5, 5), uniform(-5, 5), uniform(-5, 5)}, .R = numeric::AngleAxis(uniform(0, 3), direction()), .S = authored_center ? vec3{uniform(.5f, 3), uniform(.5f, 3), uniform(.5f, 3)} : vec3{1}};
             const vec3 center_authored{uniform(-1, 1), uniform(-1, 1), uniform(-1, 1)}, diagonal_authored{uniform(1, 5), uniform(1, 5), uniform(1, 5)};

@@ -2,7 +2,6 @@
 #include "ListRank.metal"
 #include "gpu/BoundaryLoopsJob.h"
 
-// Each candidate links to the next boundary halfedge of its sheet, and pointer jumping labels and ranks the loops.
 struct LoopContext {
     device const BindlessSet &B;
     constant BoundaryLoopsJob &Pc;
@@ -24,7 +23,7 @@ struct LoopContext {
         const uint opposite = View.Opposite(h);
         return opposite == InvalidOffset ? InvalidOffset : View.Next(opposite);
     }
-    // The next boundary halfedge of h's sheet, around the faces at h's end to the first halfedge without an opposite, or none when that fan closes.
+    // Return the first unpaired halfedge around the end of h or none for a closed fan.
     uint Successor(uint h) const {
         uint next = View.Next(h), fast = next;
         while (next != InvalidOffset && View.Opposite(next) != InvalidOffset) {
@@ -35,10 +34,8 @@ struct LoopContext {
         return next;
     }
 };
-// Declares a job table kernel's context, its job `pc` and the thread's index `i` within the job.
 #define LOOP_CONTEXT JOB_THREAD(pc, i); const LoopContext ctx{b, table, pc}
 
-// Each candidate marks itself and registers as a start at its origin vertex.
 kernel void BoundaryLoopStarts(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     LOOP_CONTEXT;
     const uint h = ctx.Handle(i);
@@ -56,7 +53,7 @@ kernel void BoundaryLoopStarts(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     atomic_fetch_min_explicit(AtomicWord(ctx.Runs.Run(pc.Outgoing) + pc.VertexBound + from), h, memory_order_relaxed);
 }
 
-// Each candidate finds its sheet's successor and claims it when it is a candidate.
+// Reserve eligible successors within each sheet.
 kernel void BoundaryLoopLink(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     LOOP_CONTEXT;
     const uint h = ctx.Handle(i);
@@ -66,8 +63,8 @@ kernel void BoundaryLoopLink(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     if (ctx.IsCandidate(next)) atomic_fetch_min_explicit(AtomicWord(ctx.Runs.Run(pc.Claim) + next), h, memory_order_relaxed);
 }
 
-// A candidate whose successor is not a candidate falls back to the sole candidate start at its end.
-// The fallback applies when no successor claims that start, and the lowest such candidate wins it.
+// Fall back to the unique candidate start at the endpoint if the successor is ineligible.
+// Assign unclaimed starts to the lowest eligible fallback candidate.
 kernel void BoundaryLoopFallback(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     LOOP_CONTEXT;
     const uint h = ctx.Handle(i);
@@ -77,7 +74,7 @@ kernel void BoundaryLoopFallback(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     atomic_fetch_min_explicit(AtomicWord(ctx.Runs.Run(pc.Fallback) + start), h, memory_order_relaxed);
 }
 
-// Each live halfedge links to its successor or its won fallback, or to nothing, and starts its label at itself and its jump at its link.
+// Initialize each label to its own handle and jump to the successor, assigned fallback or none.
 kernel void BoundaryLoopNext(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     LOOP_CONTEXT;
     const uint h = ctx.Handle(i);
@@ -103,8 +100,8 @@ kernel void BoundaryLoopLabel(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     if (h != InvalidOffset) LabelRound(ctx.Runs.Run(pc.Labels), ctx.Runs.Run(pc.Jumps), pc.HalfedgeBound, table.Parameter & 1u, h);
 }
 
-// A candidate whose jumps never ran out lies on a loop.
-// The loop breaks before its representative, its lowest halfedge, so list ranking counts each member's steps to the break.
+// A valid jump after all rounds identifies a loop member.
+// Break the loop before the lowest halfedge to rank members by distance to the break.
 kernel void BoundaryLoopRankInit(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     LOOP_CONTEXT;
     const uint h = ctx.Handle(i);
@@ -122,8 +119,8 @@ kernel void BoundaryLoopRank(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     if (h != InvalidOffset) RankRound(ctx.Runs.Run(pc.Distances), ctx.Runs.Run(pc.Successors), pc.HalfedgeBound, table.Parameter & 1u, h);
 }
 
-// Each representative of a loop of at least three halfedges within the side limit counts its loop and its length for the scans, with a zero terminator, which writes the parity.
-// Parameter holds the final buffers' parity, one thread per halfedge handle and one for the terminator.
+// Count lengths and representatives for loops within [3, side limit] and record parity at the zero terminator.
+// Parameter encodes final buffer parity for one thread per handle plus the terminator.
 kernel void BoundaryLoopCount(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     LOOP_CONTEXT;
     if (i > pc.HalfedgeBound) return;
@@ -141,7 +138,7 @@ kernel void BoundaryLoopCount(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     flags[i] = kept ? 1u : 0u;
 }
 
-// Each member of a kept loop writes its origin vertex and itself at its place in face winding order, which runs against the halfedges.
+// Output origins and halfedges in face winding order, opposite to the halfedge traversal.
 kernel void BoundaryLoopOutput(JOB_TABLE_ARGS(BoundaryLoopsJob)) {
     LOOP_CONTEXT;
     const uint h = ctx.Handle(i);

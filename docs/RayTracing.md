@@ -1,6 +1,14 @@
 # MeshEditor and Blender EEVEE
 
-Measured headlessly at 2560 × 1600 on a 32-core GPU Apple M5 Max running macOS 27.2.1. MeshEditor used its standard optimized editor build (`-O2`) with action validation off. Each timing in the motion table is the **median of 120-frame p95 measurements**, in milliseconds. Each entry uses three trials, except MeshEditor’s traced diffuse row, which includes both three-trial batches. A p95 of 16.67 ms is the 60 fps frame budget. The first two timing columns and both images have overlays off. The editor column includes MeshEditor overlays.
+The benchmarks ran headlessly at 2560 × 1600 on an Apple M5 Max with a 32-core GPU and macOS 27.2.1.
+MeshEditor used the standard optimized editor build (`-O2`) with action validation off.
+
+Each motion trial measures the 95th percentile (p95) of frame times over 120 frames.
+The table reports the **median p95** in milliseconds across three trials per entry, with one exception.
+Both MeshEditor columns for the traced diffuse studio combine two batches of three trials.
+The frame budget at 60 fps is 16.67 ms.
+The first two timing columns and both images in each pair use no overlays.
+The third timing column includes MeshEditor overlays.
 
 | Scene | MeshEditor (ms) | EEVEE (ms) | MeshEditor + overlays (ms) | Frame 32 · MeshEditor left / EEVEE right |
 |---|---:|---:|---:|---|
@@ -25,7 +33,14 @@ Measured headlessly at 2560 × 1600 on a 32-core GPU Apple M5 Max running macOS 
 
 ## Glass refinement after the camera stops
 
-Both viewports replay the first 32 frames of the blended and tinted glass orbit, then hold the last camera pose. The clock starts when the last moving frame finishes. Each target is the root-mean-square difference from that renderer’s own settled image, measured in 8-bit display RGB over the 427,414 pixels inside the three sphere silhouettes. A crossing counts when the error stays at or below the target for the rest of the run.
+Both viewports replay the first 32 frames of the blended and tinted glass orbit, then render 72 frames at the last camera pose.
+Timing starts at the end of the last moving frame.
+The comparison measures how quickly each renderer converges to its own final image.
+The renderers differ in how they model absorption and refraction.
+
+For each renderer, measure root-mean-square error against stationary frame 72 in 8-bit display RGB.
+Include only the 427,414 pixels inside the three sphere silhouettes.
+Report the first frame at which the error reaches or falls below the target and stays within it through frame 72.
 
 | Target error (levels out of 255) | MeshEditor | EEVEE |
 |---:|---:|---:|
@@ -33,30 +48,86 @@ Both viewports replay the first 32 frames of the blended and tinted glass orbit,
 | 2 | 79 ms · 6 frames | 192 ms · 10 frames |
 | 1 | 212 ms · 16 frames | 395 ms · 21 frames |
 
-Times are medians of three GPU-synchronized, unpaced headless trials with overlays off. Separate image runs use the same poses and viewport settings. The entire image settled after 63 stationary frames in MeshEditor (851 ms) and 64 in EEVEE (1,176 ms). Every subsequent capture through frame 72 matched its renderer’s settled RGB values exactly. This measures how quickly each viewport approaches its final appearance. The two renderers differ in their treatment of absorption and refraction. The EEVEE recovery sequence uses the identical camera log from the original comparison.
+Times are medians of three unpaced, GPU-synchronized headless trials without overlays.
+Separate image runs used the same poses and viewport settings as the timed runs.
+The EEVEE recovery runs used the same camera log as the original comparison.
+The full image reached its final RGB values after 63 stationary frames in MeshEditor (851 ms) and 64 in EEVEE (1,176 ms).
+All subsequent captures through frame 72 matched those values exactly.
 
-The top row shows the last moving frame and the bottom row shows the settled result. Click for the full-resolution crops. MeshEditor is on the left and EEVEE on the right.
+The top row shows the last moving frame and the bottom row shows the final image, with MeshEditor on the left and EEVEE on the right.
+Click the image for full-resolution crops.
 
 [![Three glass spheres at camera stop and after refinement in both renderers](ray-tracing/recovery-preview.webp)](ray-tracing/recovery.webp)
 
-Reproduce with `script/BenchmarkRayTracing OUTPUT --recovery --blender PATH_TO_BLENDER`. [Per-frame errors and elapsed times](ray-tracing/recovery.json)
+Reproduce with `script/BenchmarkRayTracing OUTPUT --recovery --blender PATH_TO_BLENDER`.
+See [per-frame errors and elapsed times](ray-tracing/recovery.json).
 
 ## Reading the comparison
 
-55 of 57 MeshEditor trials with overlays stayed within 16.67 ms at p95. The largest overlay p95 was 19.70 ms on the traced diffuse studio. Its slowest individual frame with overlays was 23.45 ms.
+With overlays, 55 of 57 MeshEditor trials stayed within 16.67 ms at p95.
+The traced diffuse studio had the highest overlay p95 at 19.70 ms.
+Its slowest individual frame with overlays took 23.45 ms.
 
-MeshEditor traces scene geometry. Blender 5.4.0 Alpha uses EEVEE Screen-Trace, light probes and shadow maps. Both use denoising and 64 warm-up frames. MeshEditor uses one indirect sample per pixel on its ray grid. The ray grid is half resolution except for the glass interior and armature scenes, which use quarter resolution. The glass sphere scenes use four area-shadow rays per light. The other scenes use one. EEVEE uses its default Fast GI routing above roughness 0.5 except in the traced diffuse studio row. There, disabling Fast GI extends Screen-Trace to all roughnesses, with light probes supplying misses. MeshEditor traces diffuse rays against scene geometry, including offscreen surfaces. The studio Fast GI row and Sponza atrium use a 10-unit Fast GI search radius in both renderers. The 64-light fixture splits a fixed total power among coincident emitters and sets EEVEE’s light cutoff to 100 scene units so every light reaches the receiver.
+### Render settings
 
-The alpha layers, vases, blended and tinted spheres, and moving object behind glass were remeasured after sharing the raster transparency pass. Alternating the previous and current executables over the same camera poses gave 8.15 → 1.89 ms for overlapping alpha and 15.43 → 13.75 ms for mixed glass, with overlays off. The table uses these paired trials. Mixed glass was more variable across batches: the first three current-build trials had a median p95 of 24.96 ms.
+Both renderers denoise and use 64 warm-up frames.
+MeshEditor uses one indirect sample per pixel on its ray grid.
+The grid runs at half resolution except for the glass interior and armature scenes, which use quarter resolution.
+The glass sphere scenes use four area-shadow rays per light and the others use one.
 
-The traced diffuse studio row uses separate denoising tile lists for reflection and diffuse lighting. Only 0.6% of active 8 × 8 tiles needed both. Across six paired trials, p95 went from 12.99 to 12.62 ms without overlays and from 13.58 to 13.43 ms with overlays. Overlay timings varied substantially in the second batch, reaching 19.70 ms with separate lists and 25.50 ms with shared lists. The frame 32 image matched the original pixel for pixel. The remaining motion rows retain the original timings.
+Blender 5.4.0 Alpha uses EEVEE Screen-Trace, light probes and shadow maps.
+EEVEE uses its default Fast GI above roughness 0.5 except in the traced diffuse studio.
+In that scene, disabling Fast GI extends Screen-Trace to all roughness values, with light probes supplying misses.
+MeshEditor traces diffuse rays against scene geometry, including offscreen surfaces.
+Both renderers use a 10-unit Fast GI search radius in the Fast GI studio and Sponza atrium.
+The 64-light scene splits fixed total power among coincident emitters.
+EEVEE's 100-unit cutoff lets all 64 lights illuminate the receiver.
 
-The timed sequences use camera or scene motion. Both engines replay the same camera matrices. MeshEditor times the headless frame through GPU completion. EEVEE times animation and viewport drawing through a synchronized one-pixel readback. Both exclude presentation and image export. The 64 characters share an animation, which lets MeshEditor reuse deformation data.
+### Timing and image differences
 
-The tinted sphere shows stronger absorption in MeshEditor. The engines also shade different exit surfaces inside single-sided glass. MeshEditor retains selected-face tint in the two edit-mode images.
+Both engines replay the same camera matrices during camera or scene motion.
+MeshEditor measures each headless frame through GPU completion.
+EEVEE measures animation and viewport drawing through a synchronized one-pixel readback.
+Both exclude presentation and image export.
+The 64 characters share an animation, allowing MeshEditor to reuse deformation data.
 
-Click any pair for the full-resolution lossless images, cropped to the same camera gate.
+Four scenes were remeasured after MeshEditor began sharing the raster transparency pass.
+They cover overlapping alpha layers, vases, blended and tinted glass, and a moving object behind glass.
+Paired trials alternated the previous and updated builds at identical camera poses with overlays off.
+Median p95 fell from 8.15 to 1.89 ms for overlapping alpha and from 15.43 to 13.75 ms for blended and tinted glass.
+The table uses the paired results for these two measurements.
+For blended and tinted glass, the first three trials of the updated build had a median p95 of 24.96 ms.
 
-Build with `PROFILE=1 script/Build` and `cmake --build build --target MeshEditorMslCompileTest`, then run `script/BenchmarkRayTracing OUTPUT --blender PATH_TO_BLENDER` using Blender revision `222853b0d7e4` with the offscreen viewport patch. The individual trials, build hashes and camera hashes are recorded alongside the images. [Timings](ray-tracing/timings.json) · [Benchmark](../script/BenchmarkRayTracing) · [Blender patch](../script/raytracing/blender-offscreen.patch)
+The traced diffuse studio row uses separate denoising tile lists for reflections and diffuse lighting.
+Only 0.6% of active 8 × 8 tiles needed both.
+Across six paired trials, switching from shared to separate lists reduced median p95 from 12.99 to 12.62 ms without overlays.
+With overlays, median p95 fell from 13.58 to 13.43 ms.
+In the second batch, overlay p95 reached 19.70 ms with separate lists and 25.50 ms with shared lists.
+Frame 32 matched the original pixel for pixel.
+The remaining motion rows use the original timings.
 
-The vase, foliage, Flight Helmet, Sponza and BrainStem scenes use Khronos glTF Sample Assets with added cameras, lighting or instances. Foliage materials by Eric Chadwick for Darmstadt Graphics Group, original asset by Rico Cilliers. [Asset credits and licenses](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/9429648735279342b4c32b8745f7904196607379/Models) · [Foliage license](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/9429648735279342b4c32b8745f7904196607379/Models/DiffuseTransmissionPlant/LICENSE.md)
+MeshEditor shows stronger absorption in the tinted sphere and preserves selected-face tint in both Edit mode images.
+The engines shade different exit surfaces inside single-sided glass.
+Click any pair for full-resolution lossless images cropped to the same camera gate.
+
+### Reproduction and credits
+
+Apply the [offscreen viewport patch](../script/raytracing/blender-offscreen.patch) to Blender revision `222853b0d7e4` and build Blender.
+Run the [benchmark](../script/BenchmarkRayTracing) from the MeshEditor repository root with that Blender executable.
+The benchmark uses `MeshEditorProjectTest` to generate scene documents.
+
+```sh
+PROFILE=1 script/Build
+cmake --build build --target MeshEditorMslCompileTest MeshEditorProjectTest
+script/BenchmarkRayTracing OUTPUT --blender PATH_TO_BLENDER
+```
+
+The [timing data](ray-tracing/timings.json) includes individual trials, build hashes and camera hashes.
+
+The vase, foliage, Flight Helmet, Sponza and BrainStem scenes use Khronos glTF Sample Assets with added cameras, lights or instances.
+Eric Chadwick created the foliage materials for Darmstadt Graphics Group using Rico Cilliers' original asset.
+
+[Asset credits and licenses][assets] · [Foliage license][plant]
+
+[assets]: https://github.com/KhronosGroup/glTF-Sample-Assets/tree/9429648735279342b4c32b8745f7904196607379/Models
+[plant]: https://github.com/KhronosGroup/glTF-Sample-Assets/blob/9429648735279342b4c32b8745f7904196607379/Models/DiffuseTransmissionPlant/LICENSE.md

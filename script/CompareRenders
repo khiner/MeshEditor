@@ -28,7 +28,6 @@ IMAGE_SUFFIXES = (".webp", ".png", ".jpg")
 VIDEO_SUFFIXES = (".mp4",)
 FFMPEG = "ffmpeg"
 
-# The metrics a scene reports, in report-column order.
 METRIC_KEYS = ("changedPixelPercent", "maxDelta", "p99Delta", "meanDelta")
 
 
@@ -187,7 +186,7 @@ def compare_videos(reference: Path, candidate: Path, name: str, sample: int) -> 
     if a != b:
         raise RuntimeError(f"{name}: video geometry differs ({a[0]}x{a[1]}, {a[2]} frames vs {b[0]}x{b[1]}, {b[2]} frames)")
     width, height, frames = a
-    # Equal files hold equal frames and audio, so every frame compares without a decode.
+    # Identical files allow comparison of all frames and audio without decoding.
     if filecmp.cmp(reference, candidate, shallow=False):
         delta = Delta()
         delta.pixels = width * height * frames
@@ -244,7 +243,7 @@ def compare_item(name: str, reference: Tree, candidate: Tree, sample: int, scrat
 
 
 def scene_of(name: str) -> str:
-    """Return the scene directory, which holds every material variant of the scene."""
+    """Return the directory shared by all material variants of the scene."""
     parent = str(Path(name).parent)
     return "" if parent == "." else parent
 

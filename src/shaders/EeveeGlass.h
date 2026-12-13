@@ -16,10 +16,9 @@ inline float4 lut3(texture2d_array<float> table, float2 uv, float roughness) {
     const float z = saturate(roughness) * 16.0f;
     return mix(lut2(table, uv, 2u + min(uint(z), 15u)), lut2(table, uv, 2u + min(uint(z) + 1u, 15u)), fract(z));
 }
-// The reflectance of a glass of the IOR at grazing incidence.
 inline float reflection_f90(float ior) { return ior >= 1.0f ? saturate(2.33f / 0.33f * (ior - 1.0f) / (ior + 1.0f)) : 1.0f; }
 inline void weights(texture2d_array<float> table, float nv, float roughness, float ior, float3 tint, float3 f0_color, float3 f90, thread float3 &reflection, thread float3 &transmission) {
-    // An interface without an IOR contrast refracts nothing and reflects only what a film on it reflects.
+    // With equal refractive indices only film reflection contributes and transmission preserves direction.
     if (ior == 1.0f) {
         const float2 terms = lut2(table, float2(roughness, sqrt(saturate(1.0f - nv))), 1u).xy;
         reflection = f0_color * terms.x + f90 * terms.y;

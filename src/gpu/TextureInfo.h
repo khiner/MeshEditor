@@ -2,16 +2,15 @@
 
 #include "gpu/Types.h"
 
-// TextureInfo::Sampling packs a read's sampling: bits 0-1 hold the wrap along S, bits 2-3 the wrap along T, bit 4 linear magnification, bit 5 linear minification, bits 6-7 the mip filter, and bit 8 sRGB decoding.
-// The sampler table holds the sampler of each value of the low eight bits below SamplerStates.
+// Pack S/T wrap in bits 0–1/2–3, linear magnification/minification in bits 4/5, mip filtering in bits 6–7 and sRGB decoding in bit 8.
+// Use the low eight bits as a sampler index below SamplerStates.
 GPU_CONSTANT uint32_t SamplerStates = 192;
 GPU_CONSTANT uint32_t SamplingSrgb = 1u << 8;
 // Repeat along both axes, filtered linearly within and across mip levels, without sRGB decoding.
 GPU_CONSTANT uint16_t DefaultSampling = 191;
-// The default sampling of a slot that holds color, which decodes its image from sRGB.
+// Decode color slots from sRGB by default.
 GPU_CONSTANT uint16_t DefaultColorSampling = DefaultSampling | SamplingSrgb;
 
-// A read of an image: its slot in the texture table, the coordinate set and transform it samples at, and its sampling.
 struct TextureInfo {
     uint32_t Slot DEFAULT(InvalidSlot);
     uint16_t TexCoord DEFAULT();
@@ -29,7 +28,6 @@ enum class ColorChannel : uint32_t {
     Blue,
     Alpha,
 };
-// The texture a scalar input reads, and the channel of its texels that holds the input.
 struct TextureChannel {
     TextureInfo Texture DEFAULT();
     ColorChannel Channel DEFAULT(ColorChannel::Red);
@@ -37,7 +35,6 @@ struct TextureChannel {
 #ifndef __METAL_VERSION__
 #include "Field.h"
 
-// How a sampler reads texture coordinates outside [0, 1].
 enum class TextureWrap : uint8_t {
     ClampToEdge,
     ClampToBlack, // Transparent black.
@@ -48,13 +45,11 @@ enum class TextureFilter : uint8_t {
     Nearest,
     Linear,
 };
-// Whether a read filters across mip levels: not at all, from the nearest level, or between the two nearest levels.
 enum class MipFilter : uint8_t {
     None,
     Nearest,
     Linear,
 };
-// The sampling that TextureInfo::Sampling packs.
 struct TextureSampling {
     TextureWrap WrapS{TextureWrap::Repeat}, WrapT{TextureWrap::Repeat};
     TextureFilter MagFilter{TextureFilter::Linear}, MinFilter{TextureFilter::Linear};

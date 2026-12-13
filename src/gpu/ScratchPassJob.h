@@ -2,7 +2,6 @@
 
 #include "gpu/Types.h"
 
-// A fill of Count words at Values in the scratch with Value.
 struct ScratchFillRun {
     uint32_t Values DEFAULT(), Count DEFAULT(), Value DEFAULT();
 };

@@ -116,15 +116,14 @@ void MonitorFrames(state::Registry &r, std::span<float> frames, MonitorLimiter &
 void ProcessAudio(state::Registry &r, float *output, uint32_t frame_count, bool monitor) {
     std::fill_n(output, frame_count, 0.f);
     auto &m = r.Resources.get<ModalAudio>();
-    // The mix is pressure at the view camera.
-    // The audio thread cannot read the registry, so the frame handler writes the device path's listener gains.
+    // The frame handler reads camera state and updates listener gains during device playback.
     if (!monitor) {
         if (const auto listener = ListenerPosition(r)) UpdateListenerGains(r, LiveBank(m), *listener);
     }
     RenderModal(m, output, frame_count);
 
     const auto *controls = r.try_get<const ModalSoundControls>(state::Document);
-    // Recorded samples are normalized, so they enter the pressure mix at the monitor calibration and a full-scale sample plays at full scale.
+    // Convert normalized recordings at monitor calibration to preserve full scale.
     const float sample_gain = (controls ? controls->SampleGain : ModalSoundControls{}.SampleGain) * FullScalePressure;
     for (const auto [entity, model] : r.view<const SoundVerticesModel>().each()) {
         if (model == SoundVerticesModel::Samples) {
@@ -154,6 +153,6 @@ void ProcessAudio(state::Registry &r, float *output, uint32_t frame_count, bool 
         capture->Written.store(written, std::memory_order_release);
     }
 
-    // Monitoring runs after the capture tap, so the capture holds pressure.
+    // Capture pressure before monitoring.
     if (monitor) MonitorFrames(r, {output, frame_count}, r.Resources.get<MonitorLimiter>());
 }

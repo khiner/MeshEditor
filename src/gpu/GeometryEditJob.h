@@ -5,8 +5,8 @@
 #include "gpu/GeometryEditMode.h"
 #include "gpu/MeshElementSet.h"
 
-// One mesh's job in a geometry edit pass, whose phase is the pass parameter.
-// Candidates holds the edited vertex handles, Faces and Normals the faces and vertices whose normals change, and MeshletAddresses the clusters they touch.
+// The pass parameter selects the phase.
+// Candidates lists edited vertices, Faces and Normals list affected faces and vertices, and MeshletAddresses lists touched clusters.
 struct GeometryEditJob {
     ElementWork Candidates DEFAULT();
     ElementWork ChangedVertices DEFAULT();
@@ -15,7 +15,7 @@ struct GeometryEditJob {
     ElementWork MeshletAddresses DEFAULT();
     ConnectivityRef Connectivity DEFAULT();
     uint32_t FaceTriangleStartSlot DEFAULT();
-    SlotOffset ElementMeshlets[3] DEFAULT(); // The record's element owner ranges, holding handles of its meshlet set
+    SlotOffset ElementMeshlets[3] DEFAULT(); // Meshlet handles by element
     SetArenaSlots MeshletSets DEFAULT();
     uint32_t MeshletSet DEFAULT(InvalidOffset);
     GeometryEditMode Mode DEFAULT();

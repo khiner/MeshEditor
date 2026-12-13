@@ -36,8 +36,8 @@
 #include "viewport/ViewportConsumerFence.h"
 
 namespace {
-// Whether the node's parent node places it: as a placement of the parent's geometry's graph, at a placement, or as a root object of the subgraph of the parent's Instance.
-// A child object's parent node places nothing of it.
+// A parent places a node through a geometry graph, a placement or an Instance subgraph root.
+// Exclude ordinary child relationships.
 bool ParentPlaces(const state::Registry &r, std::span<const PlacedNode> nodes, uint32_t n) {
     const auto &node = nodes[n];
     if (node.Parent == InvalidOffset) return false;
@@ -51,7 +51,7 @@ bool PlacedHidden(const state::Registry &r, state::Entity e) {
     const auto at = PlacedAtOf(r, e);
     if (!at) return false;
     if (PlacedHidden(r, at->Owner)) return true;
-    // The walk checks the source of each node that places the one below it, and passes over a child object's parent.
+    // Check sources along placement ancestry only.
     // A part without a parent node is below the node placing its scope.
     const auto nodes = std::span{at->Placed->Nodes};
     auto node = at->Node;
@@ -105,8 +105,8 @@ SlotStateWrites WriteSlotStates(state::Registry &r, std::span<const state::Entit
         }
         return false;
     };
-    // Writes the run of slots from the slot of `first`, a document entity or the entity of a block's node at the first placement, with one selection state for each.
-    // The bone pass writes a bone or joint slot, and a rescope sends the slot there only where its hidden bit is stale.
+    // Write consecutive selection states from first, either a document entity or the first placement of a block node.
+    // Delegate bone and joint slots to the bone pass on rescope only for stale hidden bits.
     std::vector<uint8_t> bases;
     const auto restate = [&](state::Entity first, const RenderInstance &ri, std::span<const uint8_t> selection) {
         if (const auto armature = armature_of(first); armature != state::Null) {
@@ -123,7 +123,7 @@ SlotStateWrites WriteSlotStates(state::Registry &r, std::span<const state::Entit
             retallied.push_back(ri.Entity);
         }
     };
-    // The entities of the object's block take the selection of the object or of their placement.
+    // Inherit object or placement selection within a block.
     std::vector<uint8_t> selection;
     const auto restate_block = [&](state::Entity object) {
         const auto *placed_entities = r.valid(object) ? r.try_get<const PlacedEntities>(object) : nullptr;
@@ -134,7 +134,7 @@ SlotStateWrites WriteSlotStates(state::Registry &r, std::span<const state::Entit
         for (uint32_t p = 0; p < block.Count; ++p) selection[p] = SelectionBits(r, {object, by_placement ? p : InvalidOffset});
         ForEachDrawingNode(r, block, [&](state::Entity first, const RenderInstance &ri) { restate(first, ri, selection); });
     };
-    // A selection or visibility change reaches the entity's own slot and its block, and a visibility change also each block holding a node of the entity.
+    // Update the entity slot and block on selection and also all referencing blocks on visibility changes.
     std::vector<state::Entity> owners{placed.begin(), placed.end()}, blocks{placed.begin(), placed.end()};
     for (const auto e : selected) {
         owners.push_back(e);
@@ -252,10 +252,10 @@ bool RefreshMaterialLodAttributes(state::Registry &r) {
 }
 
 namespace {
-// Textures when a material reads a texture coordinate set, UvSets when one reads a set other than the first, and TextureChannels when one reads its textures in a layout other than glTF's.
+// Use Textures for any coordinate set, UvSets beyond the first and TextureChannels for layouts differing from glTF.
 PbrFeatureMask TextureFeatures(const state::Registry &r) {
     constexpr uint32_t LaterSets = MeshAttributeBit_TexCoord1 | MeshAttributeBit_TexCoord2 | MeshAttributeBit_TexCoord3;
-    // A computed normal or anisotropy takes its tangent frame from the surface's tangent, or from the coordinates its normal texture would read.
+    // Derive normal and anisotropy frames from surface tangents or normal texture coordinates.
     constexpr uint32_t FrameInputs = (1u << uint32_t(PbrInput::Normal)) | (1u << uint32_t(PbrInput::ClearcoatNormal)) | (1u << uint32_t(PbrInput::AnisotropyStrength)) | (1u << uint32_t(PbrInput::AnisotropyRotation));
     const auto debug = r.Resources.get<const GpuSceneState>().Displays.DebugChannels;
     const auto patterns = PatternRecords(r.Resources.get<const MaterialPatterns>());
@@ -298,7 +298,7 @@ void SyncInstanceMaterials(state::Registry &r) {
         }
         if (!owner->Base.empty()) ordered.push_back(&owner->Base);
     };
-    // Each instance binds by the opinions about its entity and its entity's source: those of the objects on the way to the root first, then those of the sources each placed entity on the way stands for.
+    // Apply binding opinions along the object ancestry first, then those of the corresponding placement sources.
     std::vector<state::Entity> sources;
     for (const auto [object, placement] : r.view<const RenderInstance>().each()) {
         if (placement.BufferIndex == InvalidOffset) continue;
@@ -377,7 +377,7 @@ void RefreshClusterLodAttributes(state::Registry &r, mtl::ComputeChain &chain, s
     auto &render = meshes.Render();
     const auto debug = r.Resources.get<const GpuSceneState>().Displays.DebugChannels;
     std::unordered_map<state::Entity, std::unordered_map<uint32_t, uint32_t>> placement_attributes;
-    // Every selectable finish contributes inputs to the shared hierarchy, so switching does not change its cut.
+    // Include all selectable finishes in the shared hierarchy to preserve the cut across switches.
     for (const auto [_, overrides] : r.view<const ObjectMaterialVariants>().each()) {
         ForEachMaterialBinding(overrides, [&](const MaterialBindingSlot &slot, state::Entity material) {
             if (slot.Purpose == BindingPurpose::Preview || material == state::Null || !r.valid(slot.Object)) return;
@@ -518,7 +518,6 @@ bool SyncShownScenes(state::Registry &r) {
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto shown = ShownScenes(r);
     std::vector<state::Entity> held{std::from_range, r.view<const SceneBuffers>()};
-    // A destroyed scene took its buffers with it.
     bool changed = held.size() != std::exchange(buffers.ShownSceneCount, uint32_t(shown.size()));
     for (const auto scene : held) {
         if (!std::ranges::binary_search(shown, scene)) changed |= r.remove<SceneBuffers>(scene) != 0u;
@@ -545,13 +544,12 @@ void DeriveRenderInstances(state::Registry &r) {
 }
 
 namespace {
-// Points each owner of the slots at its slot.
 void RebaseSlots(state::Registry &r, Range slots) {
     const auto &owners = r.Resources.get<const GpuBuffers>().Instances.Owners;
     for (uint32_t slot = slots.Offset; slot < slots.Offset + slots.Count; ++slot) r.edit<RenderInstance>(owners[slot]).BufferIndex = slot;
 }
 
-// Lists every slot in drawing order: the slots of the blocks first, by the ID of the block's object, descending, then by placement and by node, descending, and then the slots of the document entities by ID, descending.
+// Draw blocks before document entities, both by descending object ID, with descending placement and node order within each block.
 void ListDrawingOrder(state::Registry &r) {
     std::vector<std::pair<uint32_t, uint32_t>> blocks, own;
     for (const auto &block : r.Blocks) blocks.emplace_back(ObjectId(block.Owner), block.First);
@@ -562,7 +560,6 @@ void ListDrawingOrder(state::Registry &r) {
     std::ranges::sort(own, std::ranges::greater{});
     std::vector<uint32_t> order, firsts;
     for (const auto [_, first] : blocks) {
-        // A drawing node's entities hold one run of slots in placement order.
         const auto &block = r.BlockAt(first);
         firsts.clear();
         ForEachDrawingNode(r, block, [&](state::Entity, const RenderInstance &ri) { firsts.push_back(ri.BufferIndex); });
@@ -602,7 +599,7 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
         std::ranges::sort(retired);
         auto &released = pending->Released;
         std::ranges::sort(released, {}, &Range::Offset);
-        // Each released run with the mesh whose instance range holds it, apart from the runs of retired meshes, whose ranges went with them.
+        // Skip released ranges of retired meshes.
         struct Removal {
             state::Entity Owner;
             Range Slots;
@@ -626,7 +623,7 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
         for (const auto group : removals | std::views::chunk_by([](const auto &a, const auto &b) { return a.Owner == b.Owner; })) {
             const auto owner = group.front().Owner;
             auto &mb = r.edit<ModelsBuffer>(owner);
-            // The survivors move to the front of the range, and the slots past them hold no instance.
+            // Compact surviving slots to the front and clear trailing slots.
             const Range active{mb.InstanceRange.Offset, mb.InstanceCount};
             erased.assign_range(group | std::views::transform(&Removal::Slots));
             ForEachSurvivorRun(active, erased, [&](uint32_t from, uint32_t to, uint32_t count) { CopyInstances(r, from, to, count); });
@@ -649,13 +646,12 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
         retired.clear();
     }
 
-    // Each instance awaiting slots, with the mesh it draws: each new render instance of a document entity, and each drawing node of a new block, whose entities take one run.
+    // Allocate one slot per document instance or one consecutive range per drawing node in new blocks.
     struct Placement {
         state::Entity MeshEntity, Entity;
         uint32_t Count;
     };
     std::vector<Placement> placements;
-    // The settle pass writes the new slots' transforms and states before submission.
     std::vector<state::Entity> newly_inserted;
     for (const auto entity : r.Resources.get<const RenderChanges>().InstanceCreated.Documents()) {
         if (!r.valid(entity)) continue;
@@ -719,7 +715,7 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
         const auto mesh_record = mesh_buffers && mesh_buffers->RenderTopologies != 0u ? mesh_buffers->StoreId : InvalidOffset;
         auto slot = base_index;
         for (const auto &placement : group) {
-            // A document entity takes one slot, and the entities of a block's node take consecutive slots and draw with the ID of the block's object.
+            // Use one slot per document entity and consecutive slots with the owner's object ID per drawing node.
             const auto *placed_block = r.BlockOf(placement.Entity);
             const auto first = state::EntitySlot(placement.Entity), run = slot;
             if (placed_block) r.EmplaceRun<RenderInstance>(first, placement.Count, [&](uint32_t p) { return RenderInstance{buffer_entity, run + p}; });
@@ -730,7 +726,7 @@ SyncResult SyncModelsBuffers(state::Registry &r) {
                 instance_records[slot - base_index] = {.Mesh = mesh_record, .ObjectId = id};
             }
         }
-        // Transform slots and states stay unwritten here, and the world-transform recompute, the slot state pass and the bone display pass write them before submit.
+        // Defer transforms and states to world-transform, slot-state and bone display passes before submission.
         buffers.Instances.RecordBuffer.Update(BytesOf(instance_records), uint64_t(base_index) * sizeof(InstanceRecord));
         std::ranges::fill(buffers.Instances.GetMutableBounds({base_index, n}), AABB{});
         mb.InstanceCount = new_total;

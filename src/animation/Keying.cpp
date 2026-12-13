@@ -33,11 +33,10 @@ void SetKey(AnimationChannel &channel, float seconds, std::span<const float> val
         channel.Times.insert(channel.Times.begin() + i, seconds);
         channel.Values.insert(channel.Values.begin() + i * stride, stride, 0.f);
     }
-    // Cubic keys take zero tangents around the value.
     std::ranges::copy(value, channel.Values.begin() + i * stride + (cubic ? n : 0));
 }
 
-// Returns each emptied channel's field to rest, drops empty channels and clips, publishes the update, and removes the component when no clip remains.
+// Reset empty channels to rest and remove empty channels, clips and components before publishing the update.
 void PublishClips(state::Registry &r, state::Entity entity) {
     for (const auto &clip : r.get<const AnimationClips>(entity).Clips) {
         for (const auto &channel : clip.Channels) {
@@ -51,8 +50,7 @@ void PublishClips(state::Registry &r, state::Entity entity) {
     if (r.get<const AnimationClips>(entity).Clips.empty()) r.remove<AnimationClips>(entity);
 }
 
-// Whether the field's value differs from its channel at `seconds`.
-// A field the entity lacks never differs.
+// Missing fields count as unchanged.
 bool FieldChanged(const state::Registry &r, state::Entity e, const AnimationChannel &channel, float seconds) {
     std::vector<float> current(channel.Target.Count), animated(channel.Target.Count);
     if (!ReadField(r, e, channel.Target, current)) return false;
@@ -60,8 +58,7 @@ bool FieldChanged(const state::Registry &r, state::Entity e, const AnimationChan
     return !SameValue(channel.Target, current, animated);
 }
 
-// Call `fn` for active channels whose field value differs from evaluation at `seconds`.
-// Stop when `fn` returns true.
+// Visit active channels that differ from their evaluated values at seconds until fn returns true.
 void ForEachChanged(const state::Registry &r, float seconds, auto &&fn) {
     for (const auto [entity, clips] : r.view<const AnimationClips>(state::Stored).each()) {
         const auto *clip = ActiveClip(r, clips);

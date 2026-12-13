@@ -13,47 +13,42 @@
 
 namespace Format = mtl::Format;
 
-// The PBR pipelines specialized to one viewport feature mask.
 struct PbrVariant {
     PbrFeatureMask Mask;
     std::optional<mtl::ComputePipeline> RayDirect, RayDirectFiltered, PreparePrimary, GlassWeights, Special, Generate, Shade, ShadeOpaque, OpaqueLayer, Reconstruct;
-    // With the patterns feature, the hit kernels that shade the samples whose first surface the hit driver evaluated.
+    // Resume shading after the hit driver computes first-surface inputs.
     std::optional<mtl::ComputePipeline> ShadeResume, ShadeOpaqueResume;
     mtl::RenderPipeline Visibility;
     std::optional<mtl::RenderPipeline> Prepass; // Present with the transmission feature.
-    // The kernel that shades the fragments the fragment lists hold, absent with ray traced lighting, whose rays shade the transparent surfaces.
+    // Omit fragment shading kernels when rays shade transparent surfaces.
     std::optional<mtl::ComputePipeline> TransparentShade;
-    // With filtered shadows, the background of the pass whose surfaces write their sized and area lights apart, and the filter that adds that light.
-    // The transparent layers resolve with their light the mean of the refinement frames' light.
+    // Filter and add separate contributions from sized and area lights.
+    // Resolve transparent layers with mean light over refinement frames.
     std::optional<mtl::RenderPipeline> FilteredBackground, TransparencyResolveMean;
     std::optional<mtl::ComputePipeline> ShadowFilter;
 };
 
 // Specializes PBR pipelines to the features each viewport shades with and to the output attachments.
-// Variants stay compiled, so a frame in flight keeps the pipelines it bound.
-// A variant loads from its own archive file, or compiles and writes it.
-// The files trade disk space for knowing at once whether a variant is compiled, which Metal's compile cache cannot report.
+// Retain compiled variants for frames in flight.
+// Load or compile a separate archive per variant to check availability independently of Metal's compile cache.
 struct PbrCompiler {
     PbrCompiler(mtl::LibraryCache &, mtl::PassFormats scene);
 
     // The variant for the mask, compiled on first use.
     const PbrVariant &Variant(PbrFeatureMask);
-    // Whether Variant returns the mask's variant without a long compile, which is always so without Background.
-    // A mask that would compile starts compiling in the background instead, one mask at a time, and is ready once that finishes.
+    // Return whether Variant can avoid a long compile, always true without Background.
+    // Compile missing masks one at a time in the background.
     bool Ready(PbrFeatureMask);
-    // Whether a background compile is running.
     bool Compiling() const;
 
-    // An interactive app compiles variants in the background and draws on meanwhile.
     bool Background{false};
 
 private:
     mtl::LibraryCache &Libraries;
     mtl::PassFormats SceneFormats;
     std::vector<PbrVariant> Variants;
-    // The compile of a mask's archive on a background thread, which returns the mask.
     std::future<PbrFeatureMask> Compile;
-    std::vector<PbrFeatureMask> Compiled; // The masks whose compiles ended.
+    std::vector<PbrFeatureMask> Compiled;
 
     // The variant from its archive, or empty when the archive does not supply every pipeline.
     std::optional<PbrVariant> Load(PbrFeatureMask);
@@ -72,7 +67,7 @@ struct MainPipeline {
     mtl::ComputePipeline MotionBlurTilesFlatten, MotionBlurTilesDilate;
     mtl::RenderPipeline WorkspaceVisibility, WorkspaceTransparent;
     mtl::RenderPipeline TransparencyInit, TransparencyResolve;
-    // The pass that lists the transparent fragments, the kernel that writes the dispatch arguments of the lists' entries, and the pass that stores the shaded fragments in their pixels' layers.
+    // List transparent fragments, compute dispatch arguments and store shaded fragments in pixel layers.
     mtl::RenderPipeline TransparentList;
     mtl::ComputePipeline FragmentListArguments;
     mtl::RenderPipeline TransparentComposite;
@@ -117,12 +112,9 @@ struct Pipelines {
     mtl::RenderPipeline SilhouetteSeed, Silhouette;
     SelectionFragmentPipeline SelectionFragment;
     mtl::ComputePipeline VisibilityObjectSelection, OutlineOccluderSeed, GeometryEdit, FinalizeElementWork;
-    // Materializes current-pose positions before bounds and normal derivation.
     mtl::ComputePipeline PosePrepass;
     mtl::ComputePipeline PosedMeshletBounds;
-    // Folds each entry's partial AABBs.
     mtl::ComputePipeline BoundsCombine;
-    // Accumulates per-class wire coverage into the screen buffer.
     mtl::ComputePipeline WireRaster;
     // Descends every span tree in lockstep, one count/prefix/emit level at a time.
     mtl::ComputePipeline LodFrontierCount, LodFrontierPrefix, LodFrontierEmit;
@@ -131,11 +123,8 @@ struct Pipelines {
     mtl::ComputePipeline DepthPyramidReduce;
     // The environment prefilter passes run once per loaded environment and bind their textures directly.
     mtl::ComputePipeline EquirectToCubemap, DiffuseIrradiance, SpecularPrefilter;
-    // Fills a texture's mip chain from its first level.
     mtl::ComputePipeline MipDownsample;
-    // Encodes the BC6H blocks of a half-float texture level.
     mtl::ComputePipeline Bc6hEncode;
-    // Converts a recording's captured region to the planes of its video frame.
     mtl::ComputePipeline VideoYuv;
 };
 

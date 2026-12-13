@@ -11,7 +11,6 @@ SelectedChainsJob ChainsJob(const MeshStore &meshes, uint32_t id) {
         .EdgeBound = meshes.Arenas().EdgeHalfedges.HandleBound(meshes.Get(id).EdgeData),
     };
 }
-// Takes the runs of the listed edges' facts, and returns the fill that zeroes their listed face counts.
 ScratchFillRun TakeFacts(mtl::ComputeChain &chain, SelectedChainsJob &job, std::span<const uint32_t> edges) {
     job.Edges = chain.Scratch.Allocate(edges).Offset;
     job.EdgeCount = uint32_t(edges.size());

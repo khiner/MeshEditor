@@ -38,7 +38,7 @@ const boost::ut::suite MetalBuffer = [] {
             });
         };
         add(3u);
-        // This committed write executes before the chain, whose command waits for every earlier commit.
+        // The chain waits for all previously committed writes.
         {
             auto write = ctx.Begin();
             {

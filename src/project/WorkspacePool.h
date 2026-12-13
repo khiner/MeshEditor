@@ -7,14 +7,14 @@ namespace state {
 struct PageMask;
 }
 namespace project {
-// The table page of the document page, since document entities hold the even pages.
+// Document pages map to even table pages.
 inline uint32_t TablePage(uint64_t page) { return uint32_t(page) * 2u; }
 // One trie over workspace component pages, including values retained for absent owners.
 struct WorkspacePool {
     WorkspacePool(state::Registry &, const snapshot::SnapshotEntries &);
     void Capture(state::TypeId, std::span<const state::PageMask>);
     void Settle();
-    // One past the highest present slot once settled.
+    // Exclusive upper bound on occupied slots after updates
     uint64_t Length() const { return Extent; }
     std::span<const std::byte> Read(uint64_t);
     std::span<const std::byte> Encode(const store::Blob &);

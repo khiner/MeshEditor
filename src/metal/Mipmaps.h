@@ -5,17 +5,16 @@
 #include "metal/Shader.h"
 
 namespace mtl {
-// Each level of a texture as a 2D array view, for downsampling on the GPU.
-// The texture needs shader write usage.
+// Use one 2D array view per mip on a texture with shader write usage.
 struct MipChain {
     std::vector<Texture> Levels;
 };
 
 MipChain CreateMipChain(const Texture &);
 
-// Fills level `mip` with a linear downsample of the level above.
+// Downsample linearly from the previous level.
 void RecordMipLevel(ComputeEncoder, const ComputePipeline &, const MipChain &, uint32_t mip);
-// Fills each level after the first with a linear downsample of the level above, and orders the encoder's later dispatches after the last.
-// The encoder's own mip generation does not keep each level's mean on HDR content, so every mip chain fills through this.
+// Generate lower levels by linear downsampling before subsequent dispatches.
+// Preserve HDR means lost by native encoder mip generation.
 void RecordMipmaps(ComputeEncoder, const ComputePipeline &, const MipChain &);
 } // namespace mtl

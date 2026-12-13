@@ -45,7 +45,6 @@ Summary Summarize(std::vector<float> sorted) {
     return {total, total / float(sorted.size()), percentile(0.5f), percentile(0.95f), percentile(0.99f), sorted.front(), sorted.back()};
 }
 
-// Return a scope index, preserving first-opened report order.
 uint32_t StatIndex(std::vector<Stat> &stats, std::string_view name, uint32_t parent) {
     const auto it = std::ranges::find_if(stats, [&](const Stat &stat) { return stat.Parent == parent && stat.Name == name; });
     if (it != stats.end()) return uint32_t(it - stats.begin());
@@ -66,7 +65,6 @@ void PrintSubtree(std::span<const Stat> stats, std::span<const std::vector<uint3
     if (print_gaps && !children[i].empty()) gap_row(stats[i].Depth + 1u, Total(stats[i].Ms) - claimed);
 }
 
-// Print unattributed parent time when child scopes are nested inside the parent.
 void ReportTable(std::string_view title, std::span<const Stat> stats, bool children_run_inside_parent) {
     if (stats.empty()) return;
     std::vector<uint32_t> roots;
@@ -155,7 +153,6 @@ void Deinit() {
 
 void BeginRecording() {
     if (!Enabled) return;
-    // Discard timer state from an interrupted recording.
     if (Timer) Timer->Reset();
     Recording = true;
 }
@@ -212,7 +209,7 @@ void ReportCpuPhase(std::string_view title) {
 }
 
 void Report() {
-    // GPU intervals can overlap siblings and parents, so report them independently.
+    // Report GPU intervals separately because siblings and parents can overlap.
     ReportTable("GPU pass timings (hardware timestamps)", GpuStats, false);
     ReportTable("CPU timings", CpuStats, true);
     ReportCounterTable(Counters);

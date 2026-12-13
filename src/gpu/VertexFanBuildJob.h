@@ -3,8 +3,7 @@
 #include "gpu/ElementWork.h"
 
 // Scratch contains references and allocation metadata, never copied geometry.
-// The fans fill the run of HalfedgeCount items at FirstItem from its start, in vertex work order.
-// The record's tables resolve its vertex and corner handles.
+// Write HalfedgeCount fan entries from FirstItem in vertex work order.
 struct VertexFanBuildJob {
     ElementWork Vertices DEFAULT(), Halfedges DEFAULT();
     ElementTables Tables DEFAULT();

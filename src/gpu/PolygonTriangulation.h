@@ -34,7 +34,7 @@ inline PolygonPoint PolygonUnit(PolygonPoint v) {
 inline PolygonVector PolygonCross(PolygonVector a, PolygonVector b) { return PolygonVector{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
 inline float PolygonDot3(PolygonVector a, PolygonVector b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
-// Manifold's CCW: the turn's sign at p0 from p1 to p2, or zero when the triangle's height over its longer side from p0 is within half of `tolerance`.
+// Match Manifold's CCW by returning zero for heights within half the tolerance over the longer edge from p0.
 inline int PolygonCCW(PolygonPoint p0, PolygonPoint p1, PolygonPoint p2, float tolerance) {
     const PolygonPoint v1 = p1 - p0, v2 = p2 - p0;
     const float area = PolygonDet(v1, v2);
@@ -48,30 +48,28 @@ struct PolygonCrossing {
     bool Valid;
 };
 
-// The corners each lane of a one-loop scan reads ahead of its tests.
+// Corners prefetched per lane for single-loop scans
 GPU_CONSTANT uint32_t PolygonScanBlock = 8u;
 
-// Corner `i` of `n`, or the last corner past the end, which a block reads and does not test.
+// Repeat the last corner for untested reads past the end.
 inline uint32_t PolygonCornerIn(uint32_t i, uint32_t n) { return i < n ? i : n - 1u; }
 
-// One lane clipping a polygon alone.
 struct PolygonLane {
     uint32_t Lane{0u}, Count{1u};
     float Max(float value) const { return value; }
     uint32_t Least(float, uint32_t, uint32_t corner) const { return corner; }
 };
 
-// Triangulates a polygon's loops as manifold's EarClip does, on projected corner points the caller writes with the loops' links.
-// Corner i's point is values[2i] and values[2i + 1], its next and previous corners are links[i] and links[capacity + i], and loop l's first corner is loops[l].
-// The caller owns 4 * capacity - n words of `links`, 3 * capacity floats of `values` and 2 * loop_count words of `loops`.
+// Triangulate projected loops and emit indexed counterclockwise triangles with duplicate corners mapped to originals.
+// Supply point i at values[2i..2i+1], next and previous at links[i] and links[capacity + i] and loop starts in loops.
+// Allocate 4 * capacity - n link words, 3 * capacity floats and 2 * loop_count loop words.
 // `capacity` covers the n corners and two more per hole.
-// Each triangle is emitted counterclockwise with its corners, where a copy stands for the corner it copies, and its index.
-// The lanes of `lanes` run the same clip and split the scans of a one-loop polygon, each lane writing every value the clip writes.
+// Split single-loop scans across lanes and replicate all writes in each lane.
 template<typename Links, typename Values, typename Loops, typename Emit, typename Lanes = PolygonLane>
 inline void TriangulateLoops(uint32_t n, uint32_t capacity, uint32_t loop_count, Links links, Values values, Loops loops, float epsilon, Emit emit, Lanes lanes = {}) {
     const auto point = [&](uint32_t i) { return PolygonPoint{values[2u * i], values[2u * i + 1u]}; };
-    // Each corner links to its live neighbors, and a clipped corner keeps the links it had when it was clipped.
-    // The third run holds the clip stack of the degenerate passes and then each queued ear's insertion order, and the fourth each copy's corner.
+    // Preserve neighbor links at removal as in Manifold's EarClip.
+    // Reuse the third region for the degenerate clip stack then ear insertion order and the fourth for original corner indices.
     const auto next = [&](uint32_t i) { return uint32_t(links[i]); };
     const auto prev = [&](uint32_t i) { return uint32_t(links[capacity + i]); };
     const auto link = [&](uint32_t l, uint32_t r) {
@@ -80,7 +78,7 @@ inline void TriangulateLoops(uint32_t n, uint32_t capacity, uint32_t loop_count,
     };
     const auto corner = [&](uint32_t i) { return i < n ? i : uint32_t(links[3u * capacity + i - n]); };
     const auto clipped = [&](uint32_t i) { return prev(next(i)) != i; };
-    // One loop's live corners are all on the cycle being clipped, so its scans run over the corner array without a chain of dependent link reads.
+    // Scan single loops directly to avoid dependent neighbor reads.
     const bool one_loop = loop_count == 1u;
     const auto is_short = [&](uint32_t i) {
         const PolygonPoint edge = point(next(i)) - point(i);
@@ -107,7 +105,7 @@ inline void TriangulateLoops(uint32_t n, uint32_t capacity, uint32_t loop_count,
             links[2u * capacity + top++] = l;
         }
     };
-    // Visits each live corner once from `first`, and returns a live corner, or capacity when two corners remain.
+    // Return a live corner after visiting each one from first, or capacity with two corners left.
     const auto loop = [&](uint32_t first, auto visit) {
         uint32_t i = first;
         do {
@@ -126,7 +124,7 @@ inline void TriangulateLoops(uint32_t n, uint32_t capacity, uint32_t loop_count,
         } while (i != first);
         return i;
     };
-    // Whether corner `self` lies inside the edge from `tail` to its next corner, walking past corners within epsilon until the side is certain.
+    // Skip corners within epsilon until the orientation determines the side of the edge.
     const auto inside_edge = [&](uint32_t self, uint32_t tail, bool to_left) {
         const float p2 = epsilon * epsilon;
         const uint32_t stop = to_left ? next(self) : prev(self);
@@ -173,11 +171,11 @@ inline void TriangulateLoops(uint32_t n, uint32_t capacity, uint32_t loop_count,
     for (uint32_t i = 0u; i < n; ++i) clip_degenerate(i);
     uint32_t copies = n;
 
-    // Each loop's state after its start is empty, simple, outer, a hole, joined, or a hole no outer loop holds.
+    // Classify a hole without an enclosing outer loop separately from a joined hole.
     // A hole's state also records whether its start lies on its box's top or bottom within epsilon.
     const uint32_t empty = 0u, simple = 1u, outer = 2u, hole = 3u, joined = 4u, unjoined = 5u;
     const auto kind = [&](uint32_t l) { return uint32_t(loops[loop_count + l]) & 15u; };
-    // A loop starts at its rightmost reflex corner, and is a hole when it has one and its area is below minus epsilon times its box's longer side.
+    // Start at the rightmost reflex corner and classify holes by signed area below -epsilon times the longer box side.
     for (uint32_t l = 0u; l < loop_count; ++l) {
         const uint32_t first = loops[l];
         const PolygonPoint origin = point(first);
@@ -214,7 +212,7 @@ inline void TriangulateLoops(uint32_t n, uint32_t capacity, uint32_t loop_count,
             loops[loop_count + l] = area > min_area ? outer : simple;
         }
     }
-    // The loop of a kind whose start lies furthest right, the first of equals, or loop_count when none is left.
+    // Select the rightmost start, breaking ties by loop order, or return loop_count.
     const auto rightmost = [&](uint32_t of_kind) {
         uint32_t best = loop_count;
         for (uint32_t l = 0u; l < loop_count; ++l) {
@@ -222,7 +220,7 @@ inline void TriangulateLoops(uint32_t n, uint32_t capacity, uint32_t loop_count,
         }
         return best;
     };
-    // The x at which the edge from `edge` to its next corner crosses the height of `s` upward, within epsilon.
+    // Return the x coordinate of the upward crossing at the height of s within epsilon.
     const auto crossing = [&](uint32_t edge, PolygonPoint s, int on_top) {
         const PolygonPoint p = point(edge), r = point(next(edge));
         if (PolygonAbs(p.y - s.y) <= epsilon) {
@@ -241,7 +239,7 @@ inline void TriangulateLoops(uint32_t n, uint32_t capacity, uint32_t loop_count,
             if (kind(l) == outer) loop(loops[l], visit);
         }
     };
-    // Holes join rightmost first, each from its start to the nearest outer edge it sees rightward along its height, or to a reflex corner closer to it.
+    // Join holes from right to left to the nearest visible outer edge at the same height or a closer reflex corner.
     for (uint32_t l = rightmost(hole); l != loop_count; l = rightmost(hole)) {
         const uint32_t start = loops[l];
         const int on_top = int(uint32_t(loops[loop_count + l]) >> 4u) - 1;
@@ -323,7 +321,7 @@ inline void TriangulateLoops(uint32_t n, uint32_t capacity, uint32_t loop_count,
             total = PolygonMax(total, cost);
         };
         if (one_loop) {
-            // Each block's points load before any is tested, so the reads overlap.
+            // Prefetch the block to overlap reads.
             for (uint32_t first = lanes.Lane; first < n; first += PolygonScanBlock * lanes.Count) {
                 PolygonPoint block[PolygonScanBlock];
                 for (uint32_t k = 0u; k < PolygonScanBlock; ++k) block[k] = point(PolygonCornerIn(first + k * lanes.Count, n));
@@ -356,7 +354,7 @@ inline void TriangulateLoops(uint32_t n, uint32_t capacity, uint32_t loop_count,
         }
     };
     const auto triangulate = [&](uint32_t start) {
-        // A clipped corner of the one loop holds no insertion order, so the queue scan reads only live ears.
+        // Skip clipped corners with undefined insertion order.
         if (one_loop) {
             for (uint32_t c = 0u; c < n; ++c) links[2u * capacity + c] = InvalidOffset;
         }
@@ -397,7 +395,7 @@ inline void TriangulateLoops(uint32_t n, uint32_t capacity, uint32_t loop_count,
                     c = next(c);
                 } while (c != i);
             }
-            // Without a queued ear the loop is invalid, and the corner after the last clip clips to keep the result manifold.
+            // For invalid loops without queued ears, clip the next corner to preserve manifold topology.
             if (ear != capacity) {
                 i = ear;
                 links[2u * capacity + i] = InvalidOffset;
@@ -418,12 +416,12 @@ inline void TriangulateLoops(uint32_t n, uint32_t capacity, uint32_t loop_count,
     }
 }
 
-// Words of `links`, and again floats of `values`, that TriangulatePolygon uses per corner.
+// Link words and value floats per corner
 GPU_CONSTANT uint32_t PolygonTriangulationWords = 3u;
-// The largest corner count a polygon triangulates with in thread memory, which needs no scratch.
+// Maximum polygon size in thread memory
 GPU_CONSTANT uint32_t PolygonThreadCorners = 8u;
 
-// Writes the projection of a polygon's corners onto the plane through its first corner normal to its vector area to `values`, and returns its epsilon.
+// Project corners onto the plane through the first corner perpendicular to the vector area and return epsilon.
 // The epsilon is RelativePrecision times the corners' largest coordinate magnitude.
 template<typename Position, typename Values>
 inline float ProjectPolygon(uint32_t n, Position position, Values values) {
@@ -451,20 +449,19 @@ inline float ProjectPolygon(uint32_t n, Position position, Values values) {
     return RelativePrecision * magnitude;
 }
 
-// Emits the triangles of a projected convex polygon, and returns whether it emitted them.
-// A corner is real when its next corner lies more than epsilon left of its previous edge's line, which makes its next edge longer than epsilon.
-// A corner is straight when it is not real, lies within epsilon of the line through its neighbors, turns by less than a right angle and its next edge is longer than epsilon.
-// A sliver is a triangle whose every corner lies within epsilon of the line through the other two.
-// A polygon of real corners takes the zigzag fan of its corners.
-// A corner at the point of its next corner turns as that corner does, so a polygon keeps its fan while corners that will separate share a point.
-// A polygon with fewer than three edges of any length has no area and takes the same fan.
-// A polygon of real and straight corners takes the zigzag fan of its corners that are real both ways, whose previous corner also lies more than epsilon left of their next edge's line.
-// Every other corner lies on the edge between the two such corners around it, and that edge's corners fan from the opposite corner of its zigzag triangle.
-// When a second or third edge of that triangle holds corners, they fan from the corner of the first fan beside them.
-// So the triangles use every corner, and they tile the polygon when each turns counterclockwise.
-// The zigzag starts where its first and last triangles hold the fewest such edges, since their fans join nearby corners.
-// It emits nothing when fewer than three corners are real both ways, a triangle is clockwise or a sliver, or corners share a point and a corner is straight.
-// The caller owns as many words of `links` as the polygon has corners.
+// Emit triangles on success and leave the output unchanged on failure.
+// A real corner has its next point more than epsilon left of the previous edge.
+// A straight corner lies within epsilon of the line between its neighbors, turns less than 90° and has a next edge longer than epsilon.
+// Every vertex of a sliver lies within epsilon of its opposite line.
+// Use the next nonzero edge for coincident corners to preserve triangulation as they separate.
+// Use the same fan for zero-area polygons with fewer than three nonzero edges.
+// Build a zigzag fan through corners that pass the real-corner test in both directions.
+// Fan intermediate edge points from the opposite triangle corner.
+// For additional subdivided edges, use the adjacent corner of the first fan.
+// The triangles cover every corner and tile the polygon if all wind counterclockwise.
+// Minimize subdivided edges on the end triangles to limit short fan connections.
+// Reject fewer than three bidirectionally real corners, clockwise triangles, slivers or coincident points with a straight corner.
+// Allocate one link word per corner.
 template<typename Links, typename Values, typename Emit>
 inline bool TriangulateConvexPolygon(uint32_t n, Links links, Values values, float epsilon, Emit emit) {
     const auto point = [&](uint32_t i) { return PolygonPoint{values[2u * i], values[2u * i + 1u]}; };
@@ -480,8 +477,8 @@ inline bool TriangulateConvexPolygon(uint32_t n, Links links, Values values, flo
         ++edge_count;
         final_edge = edge;
     }
-    // Calls `visit(i, real, straight, turn, edge)` with each corner in order until it returns false, and returns whether it never did.
-    // The corner's previous and next edges are the nearest edges with length before and after it, and the turn is their determinant.
+    // Stop and return false at the first rejected corner.
+    // Measure turns by the determinant of the nearest nonzero edges.
     const auto corners = [&](auto visit) {
         PolygonPoint last_edge = final_edge;
         for (uint32_t i = 0u; i < n; ++i) {
@@ -497,7 +494,6 @@ inline bool TriangulateConvexPolygon(uint32_t n, Links links, Values values, flo
         }
         return true;
     };
-    // Calls `visit(i, j, k)` with the zigzag fan of `count` corners.
     const auto zigzag = [](uint32_t count, auto visit) {
         uint32_t low = 0u, high = count - 1u;
         bool right = true;
@@ -528,7 +524,6 @@ inline bool TriangulateConvexPolygon(uint32_t n, Links links, Values values, flo
         return true;
     });
     if (real_count < 3u) return false;
-    // The number of edges holding corners among the two at zigzag corner `r`.
     const auto held = [&](uint32_t r) { return uint32_t(next(links[r]) != links[r + 1u < real_count ? r + 1u : 0u]); };
     const auto held_at = [&](uint32_t r) { return held(r ? r - 1u : real_count - 1u) + held(r); };
     uint32_t start = 0u, fewest = 5u;
@@ -536,11 +531,9 @@ inline bool TriangulateConvexPolygon(uint32_t n, Links links, Values values, flo
         const uint32_t at_ends = held_at(r) + held_at((r + real_count / 2u) % real_count);
         if (at_ends < fewest) start = r, fewest = at_ends;
     }
-    // Calls `visit(a, b, c)` with each triangle in emission order.
     const auto triangulate = [&](auto visit) {
         zigzag(real_count, [&](uint32_t i, uint32_t j, uint32_t k) {
             const uint32_t abc[3] = {links[(start + i) % real_count], links[(start + j) % real_count], links[(start + k) % real_count]};
-            // An edge between consecutive zigzag corners holds the corners after its first.
             const bool holds[3] = {j == i + 1u && next(abc[0]) != abc[1], k == j + 1u && next(abc[1]) != abc[2], i == 0u && k == real_count - 1u && next(abc[2]) != abc[0]};
             if (!holds[0] && !holds[1] && !holds[2]) {
                 visit(abc[0], abc[1], abc[2]);
@@ -574,7 +567,7 @@ inline bool TriangulateConvexPolygon(uint32_t n, Links links, Values values, flo
     return true;
 }
 
-// Clips the ears of a projected polygon as manifold's EarClip does, with `lanes` running the clip together.
+// Use all lanes for one EarClip operation.
 template<typename Links, typename Values, typename Emit, typename Lanes = PolygonLane>
 inline void ClipPolygon(uint32_t n, Links links, Values values, float epsilon, Emit emit, Lanes lanes = {}) {
     for (uint32_t i = 0u; i < n; ++i) {
@@ -585,8 +578,8 @@ inline void ClipPolygon(uint32_t n, Links links, Values values, float epsilon, E
     TriangulateLoops(n, n, 1u, links, values, loops, epsilon, emit, lanes);
 }
 
-// Triangulates a polygon of `n` corners as manifold::Triangulate does, on its projection, except for a convex polygon with a corner within epsilon of straight or at the point of the next corner.
-// The caller owns PolygonTriangulationWords * n words of `links` and as many floats of `values`, in host memory, thread memory, or GPU scratch.
+// Match manifold::Triangulate except for convex polygons with nearly straight or consecutive coincident corners.
+// Allocate PolygonTriangulationWords link words and value floats per corner on the host or in thread memory or GPU scratch.
 // Each triangle is emitted counterclockwise in the loop's winding with its index.
 template<typename Position, typename Links, typename Values, typename Emit>
 inline void TriangulatePolygon(uint32_t n, Position position, Links links, Values values, Emit emit) {
@@ -600,11 +593,11 @@ inline void TriangulatePolygon(uint32_t n, Position position, Links links, Value
 }
 
 #ifdef __METAL_VERSION__
-// The lanes of a simdgroup clipping one polygon together, each scanning every Count-th corner.
+// Scan every Count-th corner per lane.
 struct PolygonSimdgroup {
     uint32_t Lane, Count;
     float Max(float value) const { return simd_max(value); }
-    // The corner of the least cost, and of the least insertion order among equal costs, over the lanes' candidates.
+    // Choose the lowest cost across lanes and break ties by insertion order.
     uint32_t Least(float cost, uint32_t order, uint32_t corner) const {
         for (uint32_t offset = 1u; offset < Count; offset <<= 1u) {
             const float other_cost = simd_shuffle_xor(cost, ushort(offset));
@@ -619,14 +612,13 @@ struct PolygonSimdgroup {
     }
 };
 
-// The scan steps each lane of a shared clip spends per corner on the clip's serial work, where one lane clipping n corners alone takes about n squared steps.
+// Estimated scan steps per corner of serial work relative to approximately n² steps for one lane clipping n corners
 constant uint32_t PolygonSharedCornerSteps = 12u;
 
-// Triangulates the polygon of each lane where `active` as TriangulatePolygon does.
-// `polygon(index, visit)` returns `visit(n, position, links, values, emit)` for polygon `index`, with device scratch of PolygonTriangulationWords words of `links` and as many floats of `values` per corner.
-// Polygons up to PolygonThreadCorners corners triangulate in thread memory, and larger convex ones in their scratch.
-// The whole simdgroup clips the remaining polygons one at a time when the estimated steps end sooner than each lane clipping its own, and each of its lanes writes every value the clip writes.
-// Every lane of the simdgroup calls it.
+// Triangulate one polygon per active lane with all lanes participating.
+// For each index, return visit(n, position, links, values, emit) with device scratch sized as for TriangulatePolygon.
+// Use thread memory through PolygonThreadCorners and device scratch for larger convex polygons.
+// Share clipping across lanes when cheaper than independent clips and repeat each write in every lane.
 template<typename Polygon>
 inline void TriangulatePolygons(bool active, uint index, uint lane, uint count, Polygon polygon) {
     uint n = 0u;

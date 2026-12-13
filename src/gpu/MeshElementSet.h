@@ -10,7 +10,7 @@ struct MeshElementSet {
     uint32_t Count DEFAULT(), BlockCount DEFAULT(), Revision DEFAULT(), Flags DEFAULT();
 };
 
-// An arena's set headers, table runs and blocks, through which a set's index resolves its table run as the run moves.
+// Resolve a set by index even when its table moves.
 struct SetArenaSlots {
     uint32_t Sets DEFAULT(InvalidSlot), Table DEFAULT(InvalidSlot), Blocks DEFAULT(InvalidSlot);
 };

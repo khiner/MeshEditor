@@ -3,7 +3,6 @@
 #include "gpu/MeshletRecord.h"
 
 // Writes the owner entry of each element a published cluster's payload names, with one threadgroup per cluster.
-// The record's owner range covers every element handle.
 kernel void MeshletOwners(JOB_TABLE_ARGS(MeshletOwnersJob)) {
     JOB_TILE(job);
     const uint cluster = job.First+tile;

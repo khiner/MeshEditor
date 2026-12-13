@@ -234,7 +234,6 @@ def rate():
               f" {lvl:>12.4g} {rows[-1][5]:>12.4g}", flush=True)
     if len(rows) > 1:
         speeds = [r[0] for r in rows]
-        # Convert the amplitude exponent to a power exponent.
         rate_slope = 2 * exponent(speeds, [r[1] for r in rows])
         intensity_slope = 2 * exponent(speeds, [r[5] for r in rows])
         level_slope = 2 * exponent(speeds, [r[4] for r in rows])

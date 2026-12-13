@@ -3,7 +3,7 @@
 #include "gltf/SourceAssets.h"
 #include "gpu/PBRMaterial.h"
 
-// glTF's material texture slots (PBRMaterial accessor, whether glTF decodes the slot's image from sRGB, glTF label, glTF pointer path), ordered to match MaterialTextureSlot.
+// Follow MaterialTextureSlot order with accessor, sRGB decode flag, glTF label and pointer path per texture.
 // The metallic-roughness slot is the roughness texture, which glTF's packing shares with metalness.
 struct MaterialTextureSlotInfo {
     ::TextureInfo &(*Get)(PBRMaterial &);
@@ -33,12 +33,11 @@ constexpr std::array<MaterialTextureSlotInfo, MTS_Count> MaterialTextureSlots{{
     {[](PBRMaterial &m) -> ::TextureInfo & { return m.Iridescence.ThicknessTexture.Texture; }, false, "iridescenceThickness", "extensions/KHR_materials_iridescence/iridescenceThicknessTexture"},
 }};
 
-// Sets the slots glTF packs into another slot's texture: metallic from the roughness texture's blue channel, and opacity from the base color texture's alpha.
+// Pack metallic in roughness blue and opacity in base color alpha.
 inline void UnpackGltfSlots(PBRMaterial &m) {
     m.MetallicTexture = {m.RoughnessTexture.Texture, ColorChannel::Blue};
     m.OpacityTexture = {m.BaseColorTexture, ColorChannel::Alpha};
 }
-// Calls `f(texture)` for each texture the material reads.
 inline void ForEachTexture(const PBRMaterial &m, auto &&f) {
     const auto walk = [&](this const auto &self, const auto &value) -> void {
         using T = std::remove_cvref_t<decltype(value)>;
@@ -47,7 +46,7 @@ inline void ForEachTexture(const PBRMaterial &m, auto &&f) {
     };
     walk(m);
 }
-// Calls `f(texture, packed)` for each scalar texture of the material, with the channel glTF reads it from, which the default record holds.
+// Call f(texture, packed) per scalar texture with the channel from the default glTF record.
 inline void ForEachTextureChannel(const PBRMaterial &m, auto &&f) {
     const auto walk = [&](this const auto &self, const auto &ours, const auto &gltf) -> void {
         using T = std::remove_cvref_t<decltype(ours)>;
@@ -59,8 +58,7 @@ inline void ForEachTextureChannel(const PBRMaterial &m, auto &&f) {
     };
     walk(m, PBRMaterial{});
 }
-// Whether the material reads its textures as glTF packs them.
-// Metallic and roughness read one texture or none, an opacity that applies reads the base color texture or none, and each scalar texture reads glTF's channel.
+// Require glTF scalar channels, metallic and roughness in one texture and applicable opacity in base color when textured.
 inline bool PacksLikeGltf(const PBRMaterial &m) {
     const auto shares = [](const ::TextureInfo &a, const ::TextureInfo &b) { return a.Slot == InvalidSlot ? b.Slot == InvalidSlot : a == b; };
     const bool opaque = m.AlphaMode == MaterialAlphaMode::Opaque;

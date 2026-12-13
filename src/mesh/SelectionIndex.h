@@ -32,14 +32,13 @@ struct SelectionIndexView {
     }
 };
 
-// Derived block ownership and partial aggregates over the canonical block aggregates the GPU writes.
+// Derive block ownership and partial aggregates from canonical GPU aggregates.
 struct SelectionIndex {
     explicit SelectionIndex(mtl::BufferContext &ctx) : Aggregates{ctx} {}
     SelectionIndexView Read(uint32_t root, std::span<const SelectionAggregate> leaves) const {
         return {Nodes, leaves, root < Roots.size() ? Roots[root] : InvalidOffset};
     }
-    // Visits each live leaf block whose bounds and ancestors' bounds pass `overlap`.
-    // Returns the nodes visited, or zero without a root.
+    // Visit leaves passing `overlap` at every ancestor and return the number of visited nodes or zero for an empty tree.
     uint32_t VisitBounds(uint32_t root, std::span<const SelectionAggregate> leaves, auto &&overlap, auto &&visit) const {
         if (root >= Roots.size() || Roots[root] == InvalidOffset) return 0u;
         uint32_t visited = 0u;
@@ -57,7 +56,6 @@ struct SelectionIndex {
         walk(walk, Roots[root], SelectionIndexLevels - 1u);
         return visited;
     }
-    // Visits each block the root's tree holds.
     void ForEachBlock(uint32_t root, auto &&visit) const {
         if (root >= Roots.size() || Roots[root] == InvalidOffset) return;
         const auto walk = [&](auto &&self, uint32_t id, uint32_t level) -> void {
@@ -92,7 +90,7 @@ struct SelectionIndex {
     BufferArena<SelectionAggregate> Aggregates;
     std::vector<SelectionIndexNode> Nodes;
     std::vector<uint32_t> Roots;
-    // The owner at the last completed update, which lets restore retire a block from its former tree after canonical membership loses its owner.
+    // Retain the previous owner to remove blocks from their former trees after restore.
     std::array<std::unordered_map<uint32_t, uint32_t>, 3> Owners;
 };
 

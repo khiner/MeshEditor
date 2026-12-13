@@ -4,7 +4,7 @@
 #include "state/Entity.h"
 #include "viewport/ViewportSchema.h"
 
-// The viewport's active editor view, the scene camera it looks through or null, and the view it saved on entering look-through.
+// Preserve the active view on entry to camera mode.
 struct ViewCameraState {
     ViewCamera Active{Defaults::ViewCamera};
     state::Entity LookThrough{state::Null};
@@ -13,15 +13,13 @@ struct ViewCameraState {
     bool operator==(const ViewCameraState &) const = default;
 };
 
-// Makes `target` the look-through camera and keeps the saved view across switches.
-// Does nothing when `target` is not a camera.
+// Preserve the saved view across camera switches and ignore noncamera targets.
 void SetLookThrough(const state::Registry &, ViewCameraState &, state::Entity target);
-// Exits look-through and restores the saved view.
 void ClearLookThrough(ViewCameraState &);
 void LeaveLookThrough(ViewCameraState &, const ViewCamera &shown);
-// The camera the viewport looks through, or null while that camera is absent from the viewport's scene.
+// Return null for a camera absent from this scene.
 state::Entity LookThroughCamera(const state::Registry &, state::Entity viewport);
-// The look-through camera's lens, with its aperture expanded to the aspect a recording started with.
+// Expand the lens aperture to the aspect ratio at recording start.
 CameraLens LookThroughLens(const state::Registry &, state::Entity viewport, state::Entity camera);
-// A viewport looking through a camera views from the camera's pose through its lens widened to the viewport's aspect, once its transition into the camera ends.
+// After the transition use the camera pose and expand the lens to the viewport aspect.
 ViewCamera ViewCameraOf(const state::Registry &, state::Entity viewport);

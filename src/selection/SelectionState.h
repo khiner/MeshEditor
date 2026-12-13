@@ -6,29 +6,26 @@
 
 #include <unordered_set>
 
-// The interaction mode, whether the active object is an armature, and whether the selection the mode transforms is bones, bone rest poses, or mesh elements.
 struct ModeScope {
     InteractionMode Mode;
     bool Armature, BoneEdit, Bone, MeshEdit;
 };
 ModeScope ScopeOf(const state::Registry &);
 
-// Derived viewport aggregates of the selection in the frame's scene, each recomputed in the settle pass when its own inputs change.
-// Per-frame readers take them in O(1).
+// Refresh changed selection aggregates during Settle for constant-time access each frame.
 
 // Each edited mesh's primary object, in Edit mode only.
 struct EditPrimaries {
     selection::PrimaryEditObjectMap All, Transformable;
 };
 
-// One selected visible object per mesh, preferring the active object, then the lowest entity ID.
-// Transformable chooses among the objects that are not scale-locked.
+// Choose one visible selected object per mesh, preferring the active object and then the lowest ID.
+// Transformable excludes scale-locked objects.
 EditPrimaries ComputeEditPrimaries(const state::Registry &);
 
-// The selected entities a transform moves, and the pivot it turns and scales about.
 struct TransformRoots {
-    // Selected bones in pose and bone edit modes, else selected objects, each without a selected ancestor.
-    // Every selected bone in bone edit mode is a root, since rest-pose edits do not propagate during a drag.
+    // Use selected bones or objects without selected ancestors.
+    // In bone Edit mode include every selected bone because rest-pose edits do not propagate during drags.
     std::vector<state::Entity> Roots;
     // The roots' mean world position, with a selected tip contributing in bone edit mode.
     vec3 PivotPosition{};
@@ -39,18 +36,17 @@ struct TransformRoots {
 struct SelectionFlags {
     std::vector<state::Entity> Meshes; // The meshes that selected objects draw, sorted.
     bool AllMeshes{true}; // Every selected object is a mesh object.
-    bool Transformable{true}; // The selection transforms, which a mesh that a scale-locked object draws blocks in Edit mode.
-    bool Scalable{true}; // It also scales, which a scale-locked selected entity blocks.
-    bool HasTransformTarget{false}; // The gizmo has something to move.
+    bool Transformable{true}; // A scale-locked user of an edited mesh prevents transforms in Edit mode.
+    bool Scalable{true}; // A selected scale-locked entity prevents scaling.
+    bool HasTransformTarget{false};
 };
 
-// Timeline frames holding a key on any channel of the selected objects' active clips or of the active mesh's displayed material.
-// Sorted ascending without duplicates.
+// Sorted unique keyframes from selected objects' active clips and the active mesh's displayed material.
 struct SelectedKeyframes {
     std::vector<float> Frames;
 };
 
-// The outliner's rows in draw order: the scene's roots, each followed by its open subtree, with each level in scene order or by name.
+// List open subtrees depth first in scene or name order at each level.
 struct OutlinerRows {
     enum class SortKind : uint8_t {
         SceneOrder,
@@ -63,18 +59,15 @@ struct OutlinerRows {
     };
     std::vector<Row> Rows;
     std::vector<uint32_t> RowOf; // Row index by entity index, UINT32_MAX for an entity without a row.
-    std::unordered_set<state::Entity> Open; // Entities whose children show.
-    std::unordered_set<state::Entity> SelectedAncestors; // Ancestors of selected objects and bones.
-    state::Entity Scene{state::Null}; // The scene the rows were built for.
+    std::unordered_set<state::Entity> Open;
+    std::unordered_set<state::Entity> SelectedAncestors;
+    state::Entity Scene{state::Null};
     SortKind Sort{SortKind::SceneOrder};
 
-    // The entity's row, or nothing when it has none.
     std::optional<uint32_t> Find(state::Entity) const;
 };
 
-// Rebuilds the rows of the frame's scene's roots from the scene graph and the open set.
 void BuildOutlinerRows(const state::Registry &, OutlinerRows &);
 
-// Recomputes the aggregates whose inputs changed this settle, and returns the meshes whose primary edit object changed.
-// Runs after the world transforms are current.
+// After updating world transforms, refresh changed aggregates and return meshes whose primary edit object changed.
 std::vector<state::Entity> UpdateSelectionState(state::Registry &);

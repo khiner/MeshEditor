@@ -12,10 +12,9 @@
 
 namespace ops {
 namespace {
-// A native node that reads the point or a stored field.
-// Stored holds the domains that store what it reads, and Held the domains whose points hold it: texels and surface points as the weighted values at their triangle's corners, and UV texels as their own texture coordinates.
-// A node that reads only fields of the point has the OpNeeds bits of the fields and the code of its value at the point `{}`.
-// A native node absent here evaluates on no domain.
+// Stored lists storage domains and Held lists domains with the value available at the evaluation point.
+// For point-only sources, specify OpNeeds and substitute the point for {}.
+// Unlisted native nodes have no supported domain.
 struct NativeSource {
     std::string_view Node;
     Domains Stored, Held{};
@@ -29,7 +28,7 @@ constexpr std::array<NativeSource, 18> NativeSources{{
     {"normal", DomainBit(Domain::Vertex) | DomainBit(Domain::Face) | DomainBit(Domain::Corner), WeightedDomains, OpNeedsNormal, "normalize({}.Normal)"},
     {"tangent", DomainBit(Domain::Corner), WeightedDomains, OpNeedsTangent, "normalize({}.Tangent)"},
     {"texcoord", DomainBit(Domain::Corner), WeightedDomains | DomainBit(Domain::Uv)},
-    {"geomcolor", DomainBit(Domain::Vertex) | DomainBit(Domain::Corner), WeightedDomains}, // A record holds its colors on one of them
+    {"geomcolor", DomainBit(Domain::Vertex) | DomainBit(Domain::Corner), WeightedDomains}, // Color storage domain varies by record
     {"geompropvalue", MeshDomains, WeightedDomains},
     {"frame", AllDomains, {}, 0u, "{}.Frame"},
     {"time", AllDomains, {}, 0u, "{}.Time"},
@@ -48,10 +47,8 @@ const NativeSource *SourceOf(std::string_view node) {
     return it == NativeSources.end() ? nullptr : &*it;
 }
 
-// The text of a shader file under an include guard.
 std::string Guarded(std::string_view file, std::string_view guard) { return std::format("#ifndef {0}\n#define {0}\n{1}#endif\n", guard, msl::Load(Paths::Shaders(), file).Text); }
-// What every program reads, and what a program that samples images reads before the MaterialX functions it calls.
-// Each loads on first use, so a process that compiles no program of its kind never reads its file.
+// Load each shader include on first use and place sampling support before MaterialX functions.
 const std::string &Prelude() {
     static const std::string prelude = Guarded("OpProgram.metal", "OP_PROGRAM");
     return prelude;
@@ -64,7 +61,7 @@ const std::string &ImagePrelude() {
 uint32_t Columns(mx::Type type) { return type == mx::Type::Matrix33 ? 3u : type == mx::Type::Matrix44 ? 4u :
                                                                                                         1u; }
 
-// A Metal value of the type built from the expressions of its words, where matrix words fill consecutive columns.
+// Assemble matrices in column order.
 std::string ValueCode(mx::Type type, auto &&word) {
     const auto component = [&](uint32_t i) {
         if (type == mx::Type::Boolean) return std::format("({} != 0u)", word(i));
@@ -84,7 +81,7 @@ std::string ValueCode(mx::Type type, auto &&word) {
     return code + ')';
 }
 
-// Statements writing the value's words to `out` from word `first`, in the order ValueCode reads them.
+// Store words from `first` in ValueCode order.
 std::string WriteCode(mx::Type type, const std::string &value, uint32_t first) {
     const auto words = mx::Words(type);
     if (type == mx::Type::Boolean) return std::format("    out[{}] = uint({});\n", first, value);
@@ -99,7 +96,7 @@ std::string WriteCode(mx::Type type, const std::string &value, uint32_t first) {
     return code;
 }
 
-// An argument of an op: the Metal expression of a value, the text of a string, or the image table slot of an image, and the recipe that computes it.
+// Keep the source expression, string or image slot with the operations needed to reproduce it.
 struct Arg {
     std::string Code, Text;
     std::optional<uint32_t> Image{};
@@ -113,7 +110,7 @@ Arg LiteralArg(mx::Type type, const mx::Value &value) {
     return {.Code = ValueCode(type, [&](uint32_t i) { return std::format("0x{:08x}u", words[i]); }), .Recipe = Literal{type, value}};
 }
 
-// Each input's conversion to its port's type, or none when the declaration lacks an input or no conversion reaches its port.
+// Reject missing ports and unsupported conversions.
 std::optional<std::vector<std::optional<uint32_t>>> Conversions(const mx::Library &lib, uint32_t declaration, std::span<const mx::TypedInput> inputs) {
     const auto &ports = lib.Declarations[declaration].Inputs;
     std::vector<std::optional<uint32_t>> conversions;
@@ -127,26 +124,24 @@ std::optional<std::vector<std::optional<uint32_t>>> Conversions(const mx::Librar
     return conversions;
 }
 
-// The program text a graph emits, and what it reads.
-// The recipe holds each value the program computes as a declaration node of a graph that computes it alone, which a native source the domain lacks splits off with what it reads.
-// On a domain with differentials, a filtered lookup or a derivative emits the recipe of what it differentiates again at the point's neighbors.
+// Retain each value's dependency graph to evaluate unavailable native sources on another domain.
+// Regenerate point-dependent expressions at neighboring samples for filtering and derivatives.
 struct Emitter {
     const mx::Library &Lib;
     ops::Domain Domain, Colors;
     std::string Body{};
-    std::vector<uint32_t> Definitions{}; // The library definitions the program uses
+    std::vector<uint32_t> Definitions{};
     std::vector<Attribute> Attributes{};
     uint32_t Needs{}, Temporaries{};
     std::optional<Fault> Failed{};
     Graph Recipe{};
-    std::vector<uint32_t> RecipeNodes{}; // By recipe node, the graph node whose emission made it
-    std::vector<std::vector<std::string>> RecipeCodes{}; // By recipe node, the code of each output at the point
-    std::vector<bool> RecipeVaries{}; // By recipe node, whether it reads the point
-    std::array<std::map<uint32_t, std::vector<std::string>>, 2> Neighbors{}; // By axis, the code of each output of each recipe node emitted at the neighbor along it
-    std::string Point{"p"}; // The point the emission reads
-    uint32_t Node{}; // The graph node being emitted
+    std::vector<uint32_t> RecipeNodes{}; // Originating graph node per recipe node
+    std::vector<std::vector<std::string>> RecipeCodes{}; // Output expressions at the current point
+    std::vector<bool> RecipeVaries{}; // Point dependencies by recipe node
+    std::array<std::map<uint32_t, std::vector<std::string>>, 2> Neighbors{}; // Neighbor outputs by axis and recipe node
+    std::string Point{"p"};
+    uint32_t Node{};
 };
-// Adds the recipe node and returns its first output.
 Link AddRecipe(Emitter &e, Node node) {
     e.Recipe.Nodes.push_back(std::move(node));
     e.RecipeNodes.push_back(e.Node);
@@ -154,7 +149,7 @@ Link AddRecipe(Emitter &e, Node node) {
     e.RecipeVaries.push_back(false);
     return {uint32_t(e.Recipe.Nodes.size() - 1u), 0u};
 }
-// The recipe's subgraph that recipe node `root` reads, with `root` as its output.
+// Extract all dependencies of `root` with `root` as the output.
 Split SplitOf(const Emitter &e, uint32_t root, Domain domain) {
     std::vector<bool> kept(root + 1u);
     kept[root] = true;
@@ -178,12 +173,10 @@ Split SplitOf(const Emitter &e, uint32_t root, Domain domain) {
     return split;
 }
 
-// The value of a 4-component sample with the type's components.
 std::string_view Channels(mx::Type type) {
     const auto words = mx::Words(type);
     return words >= 1u && words <= 3u ? std::string_view{".xyz"}.substr(0u, words + 1u) : std::string_view{};
 }
-// Declares a temporary for each of the declaration's outputs, and returns their names.
 std::vector<std::string> DeclareResults(Emitter &e, const mx::Declaration &d) {
     std::vector<std::string> results;
     for (const auto &output : d.Outputs) {
@@ -194,7 +187,7 @@ std::vector<std::string> DeclareResults(Emitter &e, const mx::Declaration &d) {
 }
 
 void EmitDeclaration(Emitter &, uint32_t declaration, uint32_t recipe, std::span<const Arg> in, std::span<const std::string> results);
-// The code of each output of recipe node `n` at the point's neighbor along `axis`, emitted again there when it reads the point.
+// Recompute point-dependent outputs at the neighboring sample along `axis`.
 std::vector<std::string> NeighborCodes(Emitter &e, uint32_t n, uint32_t axis) {
     if (!e.RecipeVaries[n]) return e.RecipeCodes[n];
     if (const auto found = e.Neighbors[axis].find(n); found != e.Neighbors[axis].end()) return found->second;
@@ -204,7 +197,7 @@ std::vector<std::string> NeighborCodes(Emitter &e, uint32_t n, uint32_t axis) {
     for (const auto &input : e.Recipe.Nodes[n].Inputs) {
         in.push_back(std::visit(overloaded{
                                     [&](const Literal &literal) { return LiteralArg(literal.Type, literal.Value); },
-                                    [](Word) -> Arg { std::unreachable(); }, // A word reaches the recipe through its dot node, which reads no point
+                                    [](Word) -> Arg { std::unreachable(); }, // Access words through point-independent dot nodes
                                     [&](Link link) { return Arg{.Code = NeighborCodes(e, link.Node, axis)[link.Output], .Recipe = link}; },
                                     [](ops::Image image) { return Arg{.Image = image.Slot, .Recipe = image}; },
                                 },
@@ -216,9 +209,8 @@ std::vector<std::string> NeighborCodes(Emitter &e, uint32_t n, uint32_t axis) {
     e.Point = point;
     return e.Neighbors[axis].emplace(n, std::move(results)).first->second;
 }
-// The codes of the argument's values at the point's neighbors along x and y.
-// On a domain with differentials, a value that reads the point is emitted again at each neighbor, and at a neighbor it is its value there plus its difference toward each neighbor at the point.
-// On any other domain both are the argument's own code, so its differences are zero.
+// Without differentials, reuse the original expression for zero differences.
+// At a neighbor, add the original point's directional differences to the local value.
 std::array<std::string, 2> NeighborArgs(Emitter &e, const Arg &arg) {
     const auto *link = std::get_if<Link>(&arg.Recipe);
     if (!Differentiable(e.Domain) || !link || !e.RecipeVaries[link->Node]) return {arg.Code, arg.Code};
@@ -230,8 +222,7 @@ std::array<std::string, 2> NeighborArgs(Emitter &e, const Arg &arg) {
     return at;
 }
 
-// Declares the sampler of an image argument with the address modes and filter MaterialX names, where a constant address mode clamps.
-// Returns the name of its OpImageSampler, which holds no image without one.
+// Clamp constant addressing and return the sampler name even for missing images.
 std::string ImageSampler(Emitter &e, const Arg &file, std::string_view u, std::string_view v, std::string_view filter) {
     e.Needs |= OpNeedsImages;
     const auto t = e.Temporaries++;
@@ -245,7 +236,7 @@ std::string ImageSampler(Emitter &e, const Arg &file, std::string_view u, std::s
     return std::format("img{}", t);
 }
 void AddFunction(Emitter &e, uint32_t declaration) { e.Definitions.append_range(std::get<mx::Native>(e.Lib.Implementations[declaration]).Definitions); }
-// The code of the index of a surface point's texture coordinate set that the argument reads directly, or none for an argument other than a texture coordinate node's two-component output.
+// Return a UV set index only for direct two-component texture coordinate outputs.
 std::optional<std::string> SurfaceTexcoordSet(const Emitter &e, const Arg &arg) {
     const auto *link = std::get_if<Link>(&arg.Recipe);
     if (e.Domain != Domain::Surface || e.Point != "p" || !link) return {};
@@ -257,9 +248,8 @@ std::optional<std::string> SurfaceTexcoordSet(const Emitter &e, const Arg &arg) 
     const auto &literal = std::get<Literal>(index);
     return LiteralArg(literal.Type, literal.Value).Code;
 }
-// Emits an image node's lookup into `result`: the default without an image, and else the sample at its coordinates, filtered over their differences toward the point's neighbors.
-// Coordinates have V up, and the image's first row is its top.
-// A lookup at a surface point's own texture coordinates samples them with V down and filters over their derivatives, as a material's texture does.
+// Convert V-up coordinates to top-first image rows and filter using neighbor differences.
+// Use V-down coordinates and derivatives directly for surface UVs and default values for missing images.
 void EmitImage(Emitter &e, uint32_t declaration, auto &&input, const std::string &result) {
     AddFunction(e, declaration);
     const auto &d = e.Lib.Declarations[declaration];
@@ -283,8 +273,8 @@ void EmitImage(Emitter &e, uint32_t declaration, auto &&input, const std::string
     if (text("vaddressmode") == "constant") present += std::format(" && {0}.y >= 0.0f && {0}.y <= 1.0f", uv);
     e.Body += std::format("    {} = {} ? {}{} : {};\n", result, present, lookup, Channels(d.Outputs[0].Type), input("default")->Code);
 }
-// Emits a native node's MaterialX function into `result`, called on each value input followed by its values at the point's neighbors, and on each image input's sampler.
-// A node with an image gives its default without one.
+// Pass each input with its neighbor values and each image with its sampler.
+// Use the default for missing images.
 void EmitFunction(Emitter &e, uint32_t declaration, std::span<const Arg> in, auto &&input, const std::string &result) {
     AddFunction(e, declaration);
     const auto &d = e.Lib.Declarations[declaration];
@@ -304,9 +294,8 @@ void EmitFunction(Emitter &e, uint32_t declaration, std::span<const Arg> in, aut
     e.Body += present.empty() ? std::format("    {};\n", call) : std::format("    if ({}) {};\n    else {} = {};\n", present, call, result, input("default")->Code);
 }
 
-// The statement assigning a native declaration's output, whose recipe node is `recipe`, which fails when no domain stores what it reads.
-// A source the domain lacks reads its split, evaluated on the domain that stores it, through an attribute.
-// No domain has world space, since a mesh has no single world transform.
+// Read unavailable native values through a split attribute on the storage domain or fail without one.
+// Meshes lack a unique world transform, excluding world space.
 void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<const Arg> in, const std::string &result) {
     const auto &d = e.Lib.Declarations[declaration];
     const auto input = [&](std::string_view name) -> const Arg * {
@@ -323,7 +312,7 @@ void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<con
     }
     const auto type = d.Outputs[0].Type;
     const auto &p = e.Point;
-    // A texel reads an integer or boolean field at the corner of its largest weight.
+    // Read integer and Boolean fields from the corner of greatest weight.
     const auto read = e.Domain == Domain::Texel && (type == mx::Type::Integer || type == mx::Type::Boolean) ? "OpLargestAttribute" : "OpAttribute";
     if (!(Availability(e.Lib, declaration, e.Colors) & DomainBit(e.Domain))) {
         const auto stored = StoredDomains(e.Lib, declaration, e.Colors);
@@ -370,8 +359,7 @@ void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<con
     e.Body += std::format("    {} = {};\n", result, value);
 }
 
-// Emits the statements assigning a declaration's outputs to `results` from its arguments, whose recipe node is `recipe`.
-// The recipe node reads the point when the native node does or an input it reads does.
+// Propagate point dependencies from native nodes and their inputs.
 void EmitDeclaration(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<const Arg> in, std::span<const std::string> results) {
     const auto &d = e.Lib.Declarations[declaration];
     for (const auto &arg : in) {
@@ -382,8 +370,8 @@ void EmitDeclaration(Emitter &e, uint32_t declaration, uint32_t recipe, std::spa
     std::visit(
         overloaded{
             [&](const mx::Native &) { EmitNative(e, declaration, recipe, in, results.front()); },
-            [](const mx::Graph &) { std::unreachable(); }, // Flattening inlines every graph
-            [&](const auto &call) { // An inline expression or a function call
+            [](const mx::Graph &) { std::unreachable(); }, // All graphs are already inline
+            [&](const auto &call) {
                 e.Definitions.append_range(call.Definitions);
                 e.Body += std::format("    {}\n", mx::Call(d, call, codes, results));
             },
@@ -392,7 +380,6 @@ void EmitDeclaration(Emitter &e, uint32_t declaration, uint32_t recipe, std::spa
     );
 }
 
-// Emits the declaration's flattened definition on arguments in its input order, and returns its outputs.
 std::vector<Arg> Instantiate(Emitter &e, uint32_t declaration, std::span<const Arg> args) {
     const auto flat = mx::Flatten(e.Lib, declaration);
     std::vector<std::vector<Arg>> outputs(flat.Nodes.size());
@@ -427,7 +414,6 @@ std::vector<Arg> Instantiate(Emitter &e, uint32_t declaration, std::span<const A
     return result;
 }
 
-// The value of the geometric property an unset input reads.
 Arg GeomProp(Emitter &e, const mx::GraphNode &property) {
     const auto &ports = e.Lib.Declarations[property.Declaration].Inputs;
     std::vector<Arg> args;
@@ -441,7 +427,6 @@ Arg GeomProp(Emitter &e, const mx::GraphNode &property) {
 std::optional<AttributeType> StorageOf(mx::Type type) {
     if (type == mx::Type::Boolean) return AttributeType::Bool;
     if (type == mx::Type::Integer) return AttributeType::Int;
-    // A float value of one to four components.
     constexpr std::array FloatTypes{AttributeType::Float, AttributeType::Vec2, AttributeType::Vec3, AttributeType::Vec4};
     const auto words = mx::Words(type);
     return words >= 1u && words <= 4u ? std::optional{FloatTypes[words - 1u]} : std::nullopt;
@@ -487,14 +472,14 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
     Emitter e{lib, domain, graph.Colors};
     Program program{};
     std::vector<NodeFault> faults;
-    // Each node's outputs, and none for a node that faulted or reads one that did.
+    // Omit outputs for faulted nodes and their dependents.
     std::vector<std::optional<std::vector<Arg>>> node_outputs(graph.Nodes.size());
     std::vector<std::vector<mx::Type>> output_types(graph.Nodes.size());
-    uint32_t reads = 0; // The word inputs read so far, which number their names
+    uint32_t reads = 0; // Number word names in read order
     const auto read_word = [&](Word word) {
         const auto name = std::format("s{}", reads++);
         e.Body += std::format("    const {} {} = {};\n", mx::MetalType(word.Type), name, ValueCode(word.Type, [&](uint32_t i) { return std::format("v[{}]", word.Offset + i); }));
-        // The split of a source reads the word as a dot node of it.
+        // Represent split source words with dot nodes.
         const auto recipe = AddRecipe(e, {.Op = std::string{"dot"}, .Inputs = {{"in", word}}});
         e.RecipeCodes[recipe.Node] = {name};
         return Arg{.Code = name, .Recipe = recipe};
@@ -511,7 +496,7 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
                     [](Word word) { return word.Type; },
                     [&](Link link) {
                         reads_fault |= !node_outputs[link.Node];
-                        // An output the source's resolved declaration lacks has no type, which leaves the reading node unresolved.
+                        // Missing declaration outputs prevent resolution of dependent nodes.
                         return !reads_fault && link.Output < output_types[link.Node].size() ? output_types[link.Node][link.Output] : mx::Type::MultiOutput;
                     },
                     [](Image) { return mx::Type::Filename; },
@@ -540,7 +525,7 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
             faults.push_back({n, Fault::NoValue});
             continue;
         }
-        // The given input at each declaration input, so the program reads its words in declaration input order.
+        // Read words in declaration order.
         std::vector<std::optional<size_t>> given(d.Inputs.size());
         for (size_t k = 0; k < node.Inputs.size(); ++k) given[mx::PortOf(d, node.Inputs[k].Name)] = k;
         std::vector<Arg> args;
@@ -576,7 +561,6 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
     std::string writes;
     for (const auto [node, output] : graph.Outputs) {
         if (!node_outputs[node]) continue;
-        // An output the node's resolved declaration lacks leaves the node unresolved.
         if (output >= output_types[node].size()) {
             faults.push_back({node, Fault::Unresolved});
             continue;

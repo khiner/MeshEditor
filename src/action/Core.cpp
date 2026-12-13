@@ -24,7 +24,6 @@
 
 namespace action {
 namespace {
-// The operations an Update runs on one updatable component type.
 struct UpdateEntry {
     state::TypeKey Key;
     state::TypeId Type;
@@ -38,8 +37,7 @@ struct UpdateEntry {
     void (*Store)(state::Registry &, state::Entity, state::Entity base, uint16_t offset, const void *src, size_t size);
     const FieldSpec &(*Bounds)(const state::Registry &, state::Entity, uint16_t offset);
     std::optional<Core> (*ReadUpdate)(const state::Registry &, state::Entity, uint16_t offset);
-    // Returns whether the entity value can be assigned, and fails when it cannot.
-    // Null for a component that accepts any entity.
+    // Null permits any entity assignment.
     bool (*AcceptsReference)(state::Registry &, const UpdateEntry &, const Update<state::Entity> &);
 };
 
@@ -119,13 +117,11 @@ template<typename C> constexpr UpdateEntry EntryFor() {
 }
 constexpr auto Entries = []<typename... Cs>(TypeList<Cs...>) { return std::array{EntryFor<Cs>()...}; }(UpdatableComponents{});
 
-// The entry of the updatable component with `key`, or null for a key outside the list.
 const UpdateEntry *EntryOf(state::TypeKey key) {
     const auto found = std::ranges::find(Entries, key, &UpdateEntry::Key);
     return found == Entries.end() ? nullptr : &*found;
 }
 
-// Writes the field of the component on each entity the target resolves to.
 template<typename Field>
 void ApplyUpdate(state::Registry &r, const Update<Field> &a) {
     const auto *entry = EntryOf(a.ComponentType);
@@ -139,7 +135,6 @@ void ApplyUpdate(state::Registry &r, const Update<Field> &a) {
     };
     if constexpr (DeltaField<Field>) {
         if (std::holds_alternative<OnSelectedDelta>(a.Target)) {
-            // Offset each selected target by the active target's change from its drag start.
             const auto active = entry->Active(r);
             if (active == state::Null) return;
             const auto start = [&](state::Entity e) {
@@ -150,7 +145,7 @@ void ApplyUpdate(state::Registry &r, const Update<Field> &a) {
                 if (e == active) {
                     write(e, a.Value);
                 } else if constexpr (std::integral<Field>) {
-                    // Accumulate in a wider signed type so an unsigned field can't wrap on a downward delta.
+                    // Use wider signed arithmetic to prevent unsigned wrap on negative deltas.
                     const auto value = int64_t(start(e)) + int64_t(a.Value) - int64_t(active_start);
                     write(e, Field(std::clamp<int64_t>(value, std::numeric_limits<Field>::min(), std::numeric_limits<Field>::max())));
                 } else if constexpr (std::integral<Limit<Field>>) {
@@ -161,7 +156,6 @@ void ApplyUpdate(state::Registry &r, const Update<Field> &a) {
                     }
                     write(e, value);
                 } else if constexpr (RotationField<Field>) {
-                    // Rotate each target by the active target's rotation since the drag start.
                     write(e, Normalize(a.Value * Conjugate(active_start) * start(e)));
                 } else {
                     write(e, start(e) + (a.Value - active_start));

@@ -25,7 +25,7 @@
 using boost::ut::expect;
 
 void TestRayTracing();
-// Writes the native documents of script/BenchmarkRayTracing to `dir`.
+// Generate native documents for script/BenchmarkRayTracing.
 void WriteRayTracingBenchmarks(const std::filesystem::path &dir);
 
 namespace {
@@ -118,7 +118,6 @@ void UnkeyedPoseAuthoring(Fixture &f) {
     expect(f.Image() == combined_image);
 }
 
-// Hiding and showing an object keeps its slot, through undo and redo, and a duplicate of a hidden object is hidden.
 void RenderInstanceDerivation(Fixture &f) {
     auto &r = f.R;
     const auto entity = f.AddCube();
@@ -197,7 +196,7 @@ void ExtrudedClosedRegionVisibility(Fixture &f) {
     f.Do(action::view::SetInteractionMode{InteractionMode::Object});
 }
 
-// A reopened document creates each of its viewports, whose targets take sampler slots, before its textures take theirs again.
+// Reopening allocates sampler slots for viewport targets before textures.
 void TexturesReopenWithTwoViewports(Fixture &f) {
     auto &r = f.R;
     f.Do(action::io::LoadGltf{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "external/glTF-Sample-Assets/Models/BoxTextured/glTF/BoxTextured.gltf"});
@@ -208,13 +207,13 @@ void TexturesReopenWithTwoViewports(Fixture &f) {
     f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::MaterialPreview});
 }
 
-// Each scene draws with the world of its own image light, and a scene without one with the empty world.
+// Use each scene's image light or the empty world for scenes without one.
 void SceneImageLights(Fixture &f, std::string_view fixture, std::array<std::string_view, 2> worlds) {
     auto &r = f.R;
     f.Do(action::io::LoadGltf{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures" / fixture / std::format("{}.gltf", fixture)});
     const auto viewport = FirstViewport(r);
     f.Do(action::view::SetViewportShading{viewport, ViewportShadingMode::Rendered});
-    // The floor fills the frame, so each image shows the light its scene's world casts.
+    // Fill the frame with the floor to isolate each scene's lighting.
     f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
     r.patch<ViewCameraState>(viewport, [](auto &v) { v.Active = ViewCamera{vec3{0, 1, .5f}, vec3{}, v.Active.Data}; });
     std::array<std::vector<std::byte>, 2> images;
@@ -227,14 +226,12 @@ void SceneImageLights(Fixture &f, std::string_view fixture, std::array<std::stri
     expect(images[0] != images[1]) << fixture;
 }
 
-// Each format of one picture uploads its size and texels, and an equirectangular OpenEXR image lights its scene as the scene's image light.
 void ImageFormats(Fixture &f) {
     auto &r = f.R;
     const auto dir = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/ImageFormats";
-    // A material's normal map reads each image, which uploads it.
+    // Reference each image as a normal map to trigger upload.
     f.Do(action::object::AddMaterial{});
     const auto material = FindActiveNode(r);
-    // The uploaded texture's size and each texel component as a fraction of its range.
     const auto uploaded = [&](state::Entity image) {
         f.Do(action::object::UpdateMaterial<uint32_t>{material, uint16_t(offsetof(PBRMaterial, NormalTexture) + offsetof(TextureInfo, Slot)), r.get<const Image>(image).Slot});
         auto *texture = TextureOf(r.Resources.get<const TextureStore>(), {image});
@@ -258,7 +255,7 @@ void ImageFormats(Fixture &f) {
         const auto [extent, texels] = uploaded(FindActiveNode(r));
         if (!png) png.emplace(extent, texels);
         expect(extent == png->first) << file;
-        // A Radiance picture holds no alpha, which reads as one, and eight truncated bits of each color under a shared exponent.
+        // Radiance uses a shared exponent with eight truncated bits per color and implicit alpha one.
         const bool radiance = std::string_view{file} == "Picture.hdr";
         expect(texels.size() == png->second.size()) << file;
         for (size_t i = 0; i < texels.size() && i < png->second.size(); ++i) {
@@ -320,11 +317,10 @@ void ObjectHierarchy(Fixture &f) {
     expect(std::abs(WorldTransformOf(r, a)->P.x - 1.f) < 1e-4f);
     expect(std::abs(WorldTransformOf(r, c)->P.x - 1.f) < 1e-4f);
 }
-// A load lists the file's objects in the outliner in the file's order, and an object added, duplicated, parented or unparented lists last among its new siblings.
-// Sorting by name orders each level of the rows by Blender's name rule and leaves the document as it is.
+// Preserve file order on load and append new and reparented objects after existing siblings.
+// Name sorting applies Blender order per level without changing the document.
 void SceneOrderRows(Fixture &f, const std::filesystem::path &file) {
     auto &r = f.R;
-    // The rows with every subtree open.
     const auto rows = [&] {
         auto &outliner = r.edit<OutlinerRows>(state::Document);
         for (const auto e : r.view<const SceneChildren>()) outliner.Open.insert(e);
@@ -339,7 +335,6 @@ void SceneOrderRows(Fixture &f, const std::filesystem::path &file) {
         return state::Null;
     };
     const auto zed = named("Zed"), group = named("Group"), item10 = named("item10"), item2 = named("Item2");
-    // The loaded objects below each parent in order, with the loaded roots below null.
     std::map<state::Entity, std::vector<state::Entity>> below{{state::Null, {zed, group}}, {group, {item10, item2}}};
     const auto expect_rows = [&] {
         auto expected = before;
@@ -377,7 +372,6 @@ void SceneOrderRows(Fixture &f, const std::filesystem::path &file) {
     expect_rows();
 }
 
-// A linked duplicate shares its source's mesh, and hiding one object or deleting the other, each undone, renders the scene as before.
 void InstanceLifecycleRendersBack(Fixture &f) {
     auto &r = f.R;
     const auto first = f.AddCube();
@@ -396,7 +390,7 @@ void InstanceLifecycleRendersBack(Fixture &f) {
     renders_back(linked, action::object::Delete{});
 }
 
-// An unlinked duplicate copies its source's drawn record onto storage of its own, which hashes equal to its source's, and keeps its source's Source states.
+// Require separate storage with equal hashes and shared Source states for unlinked duplicates.
 void DuplicateDrawsAsItsSource(Fixture &f) {
     auto &r = f.R;
     const auto &meshes = r.Resources.get<const MeshStore>();
@@ -442,7 +436,7 @@ void DuplicateDrawsAsItsSource(Fixture &f) {
     fragment(line_source, std::array{255u, 300u});
     expect(render_owner(duplicate(line_source)).RenderTopologies == 2u);
 
-    // Enough triangles to take a cluster hierarchy, with 128-face fans at the poles.
+    // Use 128-face polar fans and enough triangles for a cluster hierarchy.
     const auto source = f.Add(action::object::AddMeshPrimitive{primitive::UVSphere{.Slices = 128u, .Stacks = 64u}, std::make_unique<MeshObjectCreateInfo>()});
     expect(meshes.ClusterGroupCount(render_owner(source)) > 0u);
     f.EnterEdit(Element::Face);
@@ -472,7 +466,6 @@ void DuplicateDrawsAsItsSource(Fixture &f) {
     expect(r.view<const graph::GeometryGraph>().size() == mesh_count + 3u);
 }
 
-// Mesh layouts follow scene load, linked skinned duplicates, history, edit-mode drags, separation and shading, which the per-step layout check verifies.
 void IncrementalLayout(Fixture &f) {
     auto &r = f.R;
     f.Do(action::io::LoadGltf{RiggedSimple});
@@ -504,7 +497,6 @@ void IncrementalLayout(Fixture &f) {
     f.Do(action::view::SetViewportShading{FirstViewport(f.R), ViewportShadingMode::Wireframe});
 }
 
-// A new armature draws every bone added to it, and the timeline shows the keys of the bones the mode selects.
 void ArmatureAuthoring(Fixture &f) {
     auto &r = f.R;
     const auto armature = f.Add(action::object::AddArmature{std::make_unique<ObjectCreateInfo>()});
@@ -551,8 +543,8 @@ void ArmatureAuthoring(Fixture &f) {
     expect(keys() == std::vector{4.f, 9.f, 15.f});
 }
 
-// Each failing action reports its failures as errors and each warning action its warnings, which stay unread until the next committed action.
-// A failing action leaves the document and the history as they were.
+// Reports remain unread until the next committed action.
+// Failed actions must preserve the document and history.
 void ActionReports(Fixture &f) {
     const auto &reports = f.R.Resources.get<const action::Reports>();
     const auto &errors = f.R.Resources.get<const action::Errors>();
@@ -589,7 +581,7 @@ void ActionReports(Fixture &f) {
     }
 }
 
-// The entity drawing for the object: the first entity of its block whose node draws a mesh, or else the object.
+// Prefer the first mesh-drawing block entity over the object itself.
 state::Entity Drawer(const state::Registry &r, state::Entity object) {
     if (const auto *placed = r.try_get<const PlacedEntities>(object)) {
         const auto &block = r.BlockAt(placed->First);
@@ -600,7 +592,6 @@ state::Entity Drawer(const state::Registry &r, state::Entity object) {
     return object;
 }
 
-// The record of the slot of the object's drawer.
 const InstanceRecord &PlacedInstance(const Fixture &f, state::Entity object) {
     const auto &gpu = f.R.Resources.get<const GpuBuffers>();
     return gpu.Instances.RecordBuffer.GetSpan<InstanceRecord>()[f.R.get<const RenderInstance>(Drawer(f.R, object)).BufferIndex];
@@ -624,7 +615,7 @@ void CheckMaterialOwnership(Fixture &f) {
     };
     const auto first_owner = named("ChairA"), second_owner = named("ChairB"), third_owner = named("ChairC");
     if (!expect(first_owner != state::Null && second_owner != state::Null && third_owner != state::Null)) return;
-    // A chair's seat is its own child that draws a mesh, or else the chair, whose Instance places the seat in its block, since an action names no entity of a block.
+    // Target the seat child or the instancing chair because actions must reference document entities.
     const auto seat = [&](state::Entity owner) {
         const Children children{&f.R, owner};
         const auto found = std::ranges::find_if(children, [&](auto child) { return !state::IsDerived(child) && f.R.all_of<ObjectGeometry>(child); });
@@ -669,7 +660,7 @@ void CheckMaterialOwnership(Fixture &f) {
         if (!kept || found == kept->Prims.end() || !found->second.VariantSets.contains(set)) return {};
         return found->second.VariantSets.at(set).Selection;
     };
-    // A set's first switch makes a set whose variants differ only in material bindings a material variant set of its prim's object, which stays.
+    // The first switch converts binding-only sets into material variants while retaining the prim's object.
     expect(kept_selection(first_owner, "/World/ChairA", "finish") == "Red");
     switch_set(first_owner, "/World/ChairA", "finish", "Blue");
     expect(f.R.valid(first_owner) && f.R.valid(a) && !kept_selection(first_owner, "/World/ChairA", "finish"));
@@ -703,7 +694,7 @@ void CheckMaterialOwnership(Fixture &f) {
     expect(geometry(a) == geometry(b) && geometry(a) != geometry(c));
     expect(material(a) == blue && material(b) == blue);
 
-    // Deleting a set between two others preserves their strength, even when name order disagrees.
+    // Preserve strength order across deletion even when lexical order differs.
     for (const auto *set : {"discarded", "alternate"}) {
         f.Do(action::scene::DefineMaterialVariant{first_owner, std::make_unique<action::scene::MaterialVariantName>(set, "Red")});
     }
@@ -713,8 +704,7 @@ void CheckMaterialOwnership(Fixture &f) {
     expect(material(a) == blue);
     f.Do(action::scene::DefineMaterialVariant{first_owner, std::make_unique<action::scene::MaterialVariantName>("unbound", "Plain")});
 
-    // An instance's prims belong to the prototype its instances share, so a switch on an instance reads it again in place of its objects.
-    // The object of the active object's prim stays the only active object.
+    // Rebuild instances from their shared prototype and retain a single active object at the original prim path.
     f.Do(action::selection::Select{second_owner});
     switch_set(second_owner, "/World/ChairB", "finish", "Red");
     const auto switched_chair = named("ChairB");
@@ -725,14 +715,14 @@ void CheckMaterialOwnership(Fixture &f) {
     expect(f.R.valid(second_owner) && material(b) == blue);
     f.Redo();
 
-    // A geometry variant's switch reads the prim's objects again, and a nested prim keeps its selection through its parent's switch.
+    // Preserve nested variant selections when switching parent geometry.
     const auto prop = named("Prop");
     const auto box_size = [&] { return f.R.get<const Transform>(named("Prop")).S.x; };
     expect(box_size() == .5f);
     const auto box = [&] { return named("Box"); };
     switch_set(box(), "/World/Prop/Box", "shape", "tall");
     expect(f.R.valid(prop) && kept_selection(box(), "/World/Prop/Box", "shape") == "tall");
-    // A viewport looking through a camera the switch reads again looks through the camera of the same prim.
+    // Rebind the viewport camera by prim path after a switch.
     const auto viewport = FirstViewport(f.R);
     f.Do(action::view::SetLookThroughCamera{viewport, named("View")});
     switch_set(prop, "/World/Prop", "size", "large");
@@ -793,7 +783,7 @@ void CheckLoadedLighting(Fixture &f) {
     expect(spot().Radius == .3f);
 }
 
-// The package outlives the scenario, so replay and cold restore can read it.
+// Retain the package for replay and cold restore.
 void LoadedDocuments(Fixture &f, const std::filesystem::path &package, bool material_ownership = false) {
     const std::filesystem::path source{MESHEDITOR_SOURCE_DIR};
     if (material_ownership) {
@@ -808,13 +798,12 @@ void LoadedDocuments(Fixture &f, const std::filesystem::path &package, bool mate
         f.Do(action::io::Load{source / "external/glTF-Sample-Assets/Models/RecursiveSkeletons/glTF/RecursiveSkeletons.gltf"});
     }
     std::filesystem::create_directories(package.parent_path());
-    // The save reports no error, and its report of approximate content is cleared before the next action's audit.
+    // Clear approximation reports before the next audit and require an error-free save.
     (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = package}));
     auto &errors = f.R.Resources.get<action::Errors>().Messages;
     expect(std::ranges::none_of(errors, [](const std::string &e) { return e.starts_with("Error"); }));
     errors.clear();
     if (material_ownership) {
-        // The save lists every material variant set, which a load reads as one.
         std::vector<std::vector<usd::Token>> listed;
         if (const auto stage = usd::Open(package); expect(stage.has_value())) {
             for (const auto prim : usd::Descendants(usd::Root(*stage))) {
@@ -831,7 +820,7 @@ void LoadedDocuments(Fixture &f, const std::filesystem::path &package, bool mate
             const auto &sets = materials.Sets;
             if (sets.size() != 3u || sets[0].Name != "finish" || sets[1].Name != "alternate" || sets[2].Name != "unbound") continue;
             expect(sets[0].Selection == "Blue" && sets[1].Selection == "Red" && sets[2].Selection.empty());
-            // A set none of whose variants binds a material loads from its listing in mesheditor:materialVariantSets.
+            // Use mesheditor:materialVariantSets to reload sets without any material bindings.
             const auto plain = sets[2].Variants.find("Plain");
             expect(plain != sets[2].Variants.end() && plain->second.empty());
             const auto variant = sets[1].Variants.find("Red");
@@ -875,7 +864,8 @@ void TestProject() {
         expect(path == gltf && path.is_absolute());
         expect(max_x() == 1.f);
         expect(!std::filesystem::exists(f.P->History.Dir / project::Assets::DirectoryName));
-        // Replay reads the buffer's current contents, so a changed buffer makes the replay differ and a missing one fails it, each leaving the document.
+        // Replay reads the external buffer again.
+        // Changes must produce a mismatch and missing data must fail without replacing the document.
         const auto document = f.P->History.MaterializeLive();
         auto &errors = f.R.Resources.get<action::Errors>().Messages;
         for (const bool missing : {false, true}) {
@@ -900,7 +890,7 @@ void TestProject() {
         Scenario(f, other, "image light on the default scene", [](Fixture &f) { SceneImageLights(f, "ImageLightDefaultScene", {"Warm", "EmptySceneWorld"}); });
         Scenario(f, other, "image light per scene", [](Fixture &f) { SceneImageLights(f, "ImageLightPerScene", {"Warm", "Cool"}); });
         Scenario(f, other, "image formats", ImageFormats);
-        // An OpenEXR file's header holds its extent and holds alpha where its pixels do, and its first stored level decodes as ImageIO decodes the file.
+        // Compare the first stored OpenEXR level with ImageIO and check header dimensions and alpha.
         boost::ut::test("openexr header and stored level") = [] {
             const auto root = std::filesystem::path{MESHEDITOR_SOURCE_DIR};
             uint32_t files = 0;
@@ -927,7 +917,7 @@ void TestProject() {
     }
     Scenario(f, other, "object hierarchy", ObjectHierarchy);
     {
-        // Two files of the same objects in an order that is neither their names' nor, in the glTF file, their nodes'.
+        // Use object order distinct from both name order and glTF node order.
         const TestDir order{"/tmp/mesheditor-scratch/scene-order-source"};
         WriteFile(order.Path / "Order.gltf", R"({
   "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [2, 1]}],

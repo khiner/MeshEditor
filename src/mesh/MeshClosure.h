@@ -14,9 +14,9 @@ struct Registry;
 } // namespace state
 template<typename T> struct BufferArena;
 
-// Bound closure elements by Count and their corner incidence by Incidence.
-// LoopFans bounds fan corners of face-seed vertices.
-// Host seeds list unique ascending vertices; All and closure-level seeds omit the list.
+// Count bounds elements and Incidence bounds their corner references.
+// LoopFans bounds fan corners for face seeds.
+// Use sorted unique handles for host seeds and omit lists for All or closure levels.
 struct ClosureSeed {
     ElementWork Work{};
     uint32_t Count{}, Incidence{}, LoopFans{};
@@ -24,18 +24,16 @@ struct ClosureSeed {
     bool All{};
 };
 
-// Store sparse closure sets in chain scratch.
-// Primitive levels include face loops, wire pairs, and retained vertices.
-// Vertex levels include incident corners, faces, edges, and next corners or wire partners.
-// Host bounds allow dependent vertex levels to record before submission.
-// Read counts and derived seeds after submission.
+// Primitive levels include face loops, wire pairs and retained vertices.
+// Vertex levels include incident corners, faces, edges and next corners or wire partners.
+// Use host bounds to record dependent levels before submission and read actual counts and seeds afterward.
 struct MeshClosure {
     std::array<ElementWork, 4> Elements{}; // Vertices, halfedges, faces, edges.
     std::array<uint32_t, 4> Counts{};
-    std::array<uint32_t, 4> Bounds{}; // Host bounds on the counts, which size dispatches before the counts are read.
-    uint32_t VertexFans{}; // A face or edge level's host bound on the fan corners of its vertices.
+    std::array<uint32_t, 4> Bounds{}; // Dispatch bounds before reading counts
+    uint32_t VertexFans{}; // Fan corner bound for vertices of a face or edge level
 
-    // Records the loop corners of the level's faces or the fan corners of its edges' endpoints, which size the next level.
+    // Size the next level from face loop lengths or edge endpoint fan sizes.
     void EncodeIncidence(state::Registry &, mtl::ComputeChain &, uint32_t id, Element);
     void Finish(const mtl::ComputeChain &);
     ClosureSeed Seed(Element) const;
@@ -45,29 +43,24 @@ private:
     std::array<uint32_t, 2> Incidences{};
 };
 
-// Edge seeds contribute only loose wires; face-owned edges arrive through the face seeds.
+// Take loose wires from edge seeds and face-owned edges from face seeds.
 MeshClosure EncodePrimitiveClosure(state::Registry &, mtl::ComputeChain &, uint32_t id, const ClosureSeed &faces, const ClosureSeed &wires = {}, const ClosureSeed &retained = {}, bool retain_isolated_only = false);
 MeshClosure EncodeVertexClosure(state::Registry &, mtl::ComputeChain &, uint32_t id, const ClosureSeed &vertices);
-// The endpoints of seed edges, as a vertex seed.
 ClosureSeed EncodeEdgeVertices(state::Registry &, mtl::ComputeChain &, uint32_t id, const ClosureSeed &edges);
-// All live elements of a domain, bounded by the record's counts.
 ClosureSeed EncodeAllSeed(state::Registry &, mtl::ComputeChain &, uint32_t id, Element);
-// Listed live handles of a domain, finished on the host.
+// Finish listed live handles on the host.
 ClosureSeed ListSeed(state::Registry &, mtl::ComputeChain &, uint32_t id, Element, std::span<const uint32_t> handles);
-// Finished face work, with its incidences read on the host.
+// Read face incidences on the host.
 ClosureSeed FaceSeed(const state::Registry &, uint32_t id, const BufferArena<uint32_t> &, ElementWork faces);
-// The faces or edges around the host vertices of a seed read on the host, as `work`, that domain's work of a vertex level over that seed.
-// Its bounds and vertices are read on the host, so the face or edge level over it records before the chain submits.
+// Use host bounds and vertices to record the incident face or edge level before submission.
 ClosureSeed AroundVertices(const state::Registry &, uint32_t id, Element, ElementWork work, const ClosureSeed &vertices);
-// Bit words by handle over each domain's block bound.
 struct VertexNeighborhood {
     std::vector<uint32_t> Listed, Vertices, Faces;
 };
-// The listed vertices, the faces around them, and the vertices of those faces with the listed vertices, marked on the host.
+// Mark listed vertices, incident faces and all vertices of those faces on the host.
 VertexNeighborhood MarkVertexNeighborhood(const state::Registry &, uint32_t id, std::span<const uint32_t> vertices);
 
-// The derived triangles of finished faces, checked against the mesh's face and triangle ownership.
-// Count is valid once the chain has submitted.
+// Validate ownership of faces and their derived triangles and read Count after submission.
 struct FaceTriangles {
     ElementWork Triangles{};
     uint32_t Count{};

@@ -59,7 +59,7 @@ quat ViewCamera::OrientationFromAway(vec3 away) {
     away = Normalize(away);
     auto right = Cross(WorldUp, away);
     const float right_len = Length(right);
-    // Near the poles (away ~ ±WorldUp) the horizontal axis is ambiguous; pick a default azimuth.
+    // Use a default azimuth near ±WorldUp where the horizontal axis is ambiguous.
     right = right_len > 1e-4f ? right / right_len : vec3{1, 0, 0};
     return ToQuat(mat3{right, Cross(away, right), away});
 }
@@ -149,7 +149,7 @@ void RenderView::ApplyTo(SceneViewUBO &view) const {
     view.CameraNear = Camera.NearClip();
     view.CameraFar = Camera.FarClip();
     view.TargetDepth = std::holds_alternative<Orthographic>(Camera.Data) ? (Camera.FarClip() - Camera.Distance) / (Camera.FarClip() - Camera.NearClip()) : 0.f;
-    // Positive scales with perspective depth; negative is an absolute orthographic pixel size.
+    // Positive values scale with perspective depth and negative values give absolute orthographic pixel sizes.
     view.ScreenPixelScale = ScreenPixelScale(Camera.Data, std::max(Extent.y, 1.f));
     view.ViewportSize = Extent;
     // `projection[2][2]` is the stored depth per unit of view distance.

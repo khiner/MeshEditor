@@ -8,7 +8,7 @@ inline float3 apply_edit_transform(float3 world_pos, float3 pivot, Transform del
     return pivot + offset + float3(delta.P);
 }
 
-// The unit `mirror` reflects across the plane through the pivot with that normal before the delta, and a zero one reflects nothing.
+// Reflect across the pivot plane with unit normal mirror before applying the delta or use zero to skip reflection.
 inline float3 apply_geometry_edit_transform(float3 local, Transform frame, float3 pivot, float3 mirror, Transform delta) {
     const float3 p = trs_transform_point(frame, local);
     return trs_inverse_transform_point(frame, apply_edit_transform(p - 2.f * dot(p - pivot, mirror) * mirror, pivot, delta));

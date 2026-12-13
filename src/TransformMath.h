@@ -13,8 +13,8 @@ inline Transform ToTransform(const mat4 &m) {
     const vec3 translation{m[3]};
     vec3 col0{m[0]}, col1{m[1]}, col2{m[2]};
     vec3 scale{Length(col0), Length(col1), Length(col2)};
-    // Store a reflection in scale.x to keep the rotation determinant positive.
-    // Dividing column zero by negative scale.x supplies the reflection without another sign change.
+    // Use negative scale.x for reflections to keep the rotation determinant positive.
+    // Division by scale.x already reverses the first column.
     if (Determinant(mat3{col0, col1, col2}) < 0) scale.x = -scale.x;
     // Use per-axis thresholds because determinant thresholds reject quantized per-axis scales near 3.6e-6.
     constexpr float Eps = 1e-30f;
@@ -29,7 +29,6 @@ inline Transform ComposeLocalTransforms(const Transform &parent, const Transform
     return {parent.R * (parent.S * child.P) + parent.P, parent.R * child.R, parent.S * child.S};
 }
 
-// Reduce a possibly non-uniform or mirrored scale to one positive number.
 inline float MeanScale(vec3 s) {
     const auto a = Abs(s);
     return (a.x + a.y + a.z) / 3;

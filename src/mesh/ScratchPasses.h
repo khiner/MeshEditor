@@ -5,11 +5,10 @@
 #include "mesh/ScratchChunks.h"
 #include "metal/Dispatch.h"
 
-// A run of `words` in the chain's scratch, which the GPU addresses with 32-bit offsets.
+// Use 32-bit GPU offsets into chain scratch.
 Range TakeScratch(mtl::ComputeChain &, uint64_t words);
-// Fills each run of the chain's scratch with its value.
 void FillScratch(mtl::ComputeChain &, const MeshPipelines &, std::span<const ScratchFillRun>);
-// Scans each run of values in the chain's scratch in place, leaving its sum in the terminator that ends it.
+// Scan each range in place and write the sum to its terminator.
 void ScanScratch(mtl::ComputeChain &, const MeshPipelines &, std::span<const Range> runs);
 template<typename T> std::vector<T> ReadScratch(const mtl::ComputeChain &chain, uint32_t offset, size_t count) {
     const auto words = chain.Scratch.Get({offset, uint32_t(count * sizeof(T) / sizeof(uint32_t))});
@@ -17,7 +16,7 @@ template<typename T> std::vector<T> ReadScratch(const mtl::ComputeChain &chain, 
     std::memcpy(values.data(), words.data(), sizeof(T) * count);
     return values;
 }
-// Records rounds of `record()` in the lane of `key`, each after clearing the word at `changed` in the chain's scratch, and calls `then` once the chain completed a round that leaves the word zero.
+// Clear `changed` before each round in lane `key` and call `then` after a round leaves it zero.
 inline void RecordUntilUnchanged(mtl::ComputeChain &chain, uint32_t key, uint32_t changed, std::function<void()> record, std::function<void()> then) {
     chain.Scratch.GetMutable({changed, 1u})[0] = 0u;
     chain.Lane(key, record);
@@ -42,21 +41,19 @@ ColliderRuns AllocateCollider(auto &&alloc, uint32_t leaves) {
         .Counters = alloc(internal),
     };
 }
-// A collider over Leaves boxes whose runs lie at word Runs of the chain's scratch.
+// Runs is the first scratch word for Leaves boxes.
 struct ColliderBuild {
     uint32_t Runs, Leaves;
 };
-// Records the key sort and the tree build of the colliders.
 void RecordColliderBuild(mtl::ComputeChain &, const MeshPipelines &, std::span<const ColliderBuild>);
 
-// A job's lists for its loop ranks: their element count, and its runs of lengths and flags, each a word per element then a terminator.
+// Append a terminator to the length and flag arrays after one word per element.
 struct LoopList {
     uint32_t Length, Lengths, Flags;
 };
-// Records the loop ranks of `job` and the jobs the other pending lanes gather for `passes` at the same step, or of `job` at once outside a lane.
-// The label rounds, rank start and rank rounds take each job's `tiles` threadgroups, with a pointer-jumping round per doubling of the longest list.
-// The count then takes one thread per element of its list and one for the terminator, with the final buffers' parity, and the in-place scans of the lengths and flags follow.
-// `list(job)` gives a job's LoopList.
+// Batch matching lane jobs or execute immediately outside a lane.
+// Use `tiles` threadgroups per job and one pointer-jumping round per doubling of the longest list.
+// Include the terminator when counting `list(job)` elements before scanning lengths and flags in place.
 template<typename Job> void GatherLoopRanks(mtl::ComputeChain &chain, const MeshPipelines &pipelines, std::array<MeshPass, 4> passes, const Job &job, uint32_t tiles, auto list) {
     mtl::GatherJobs(chain, &pipelines[passes[0]], std::span{&job, 1u}, std::array{tiles}, [&chain, &pipelines, passes, list](const mtl::JobTable &blocks, std::span<const Job> jobs) {
         uint32_t longest = 0u;

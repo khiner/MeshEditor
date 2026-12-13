@@ -9,14 +9,13 @@
 
 namespace animation {
 namespace {
-// The left endpoint of the keyframe interval containing `t`.
 uint32_t FindKeyframe(std::span<const float> times, float t) {
     if (times.size() <= 1 || t <= times.front()) return 0;
     if (t >= times.back()) return times.size() - 2;
     return std::distance(times.begin(), std::ranges::upper_bound(times, t)) - 1;
 }
 
-// Orders independent material fields and merges only repeated identical writes, preserving overlapping writes.
+// Sort independent material writes and merge identical repeats while preserving overlapping writes.
 void CanonicalizeImportedMaterialChannels(AnimationClip &clip) {
     auto &channels = clip.Channels;
     if (std::ranges::any_of(channels, [](const auto &channel) {
@@ -79,7 +78,6 @@ void EvaluateChannel(const AnimationChannel &channel, float seconds, std::span<f
         for (uint32_t i = 0; i < n; ++i) out[i] = v0[i] + (v1[i] - v0[i]) * alpha;
         return;
     }
-    // Cubic keys store the in tangent, value, and out tangent per component.
     const float a2 = alpha * alpha, a3 = a2 * alpha;
     const float h00 = 2 * a3 - 3 * a2 + 1, h10 = (a3 - 2 * a2 + alpha) * dt, h01 = -2 * a3 + 3 * a2, h11 = (a3 - a2) * dt;
     const float *kf0 = channel.Values.data() + k * 3 * n, *kf1 = channel.Values.data() + k1 * 3 * n;

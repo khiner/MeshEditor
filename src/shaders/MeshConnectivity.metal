@@ -1,6 +1,6 @@
 #pragma once
 // Builds vertex-outgoing halfedges, opposites, each halfedge's edge, and each edge's first halfedge for one mesh.
-// Face halfedges hash by endpoint pair into an open-addressed table whose slot contains the lowest halfedge of each undirected edge.
+// Hash endpoint pairs by open addressing and store the lowest halfedge per undirected edge.
 // Each edge links its lowest forward halfedge to its lowest reverse halfedge and leaves every other incidence unlinked.
 // Edge ranks follow compact work order.
 // An explicit map preserves caller-owned edge handles.
@@ -57,15 +57,13 @@ struct ConnContext {
 
     uint2 Tile(uint group_id) const { return Tiles()[Pc.FirstTile + group_id]; }
 };
-// A connectivity kernel's lane and threadgroup, the bindless set and the push constants, and the context of its tile's job.
 #define CONNECTIVITY_ARGS uint lane [[thread_index_in_threadgroup]], uint group_id [[threadgroup_position_in_grid]], device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]], constant TiledJobPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 #define CONNECTIVITY_CONTEXT const ConnContext ctx{bindless, pc}; const uint2 tile = ctx.Tile(group_id); const MeshConnectivityJob job = ctx.Jobs()[tile.x]
-// Declares the context of a connectivity kernel's job and the thread's index `index` within the job.
 #define CONNECTIVITY_THREAD(index) CONNECTIVITY_CONTEXT; const uint index = tile.y * ScanTileSize + lane
 
 inline uint2 ConnEndpoints(ConnContext ctx, MeshConnectivityJob job, ElementValues<const uint> corners, uint h) { return uint2(corners[ctx.Prev(job, h)], corners[h]); }
 
-// Face halfedges key by endpoints alone, and each wire pair keys apart, so coincident lines stay distinct.
+// Distinguish coincident wire pairs but key face halfedges by endpoints alone.
 inline uint3 ConnEdgeKey(uint2 ends, uint wire_pair = 0u) { return uint3(min(ends.x, ends.y), max(ends.x, ends.y), wire_pair); }
 inline uint3 ConnKey(ConnContext ctx, MeshConnectivityJob job, ElementValues<const uint> corners, uint h) {
     const uint pair = ctx.Owners(job)[h] == InvalidOffset ? min(h, ctx.Opposites(job)[h]) + 1u : 0u;
@@ -120,7 +118,7 @@ kernel void MeshConnectivityInsert(CONNECTIVITY_ARGS) {
     const auto corners = ctx.Corners(job);
     const uint2 ends = ConnEndpoints(ctx, job, corners, h);
     const uint3 key = ConnKey(ctx, job, corners, h);
-    // Only vertices in the writable domain take an outgoing halfedge, so a closure's outside vertices keep theirs.
+    // Update outgoing halfedges only on writable vertices.
     if (ctx.Vertices(job).Index(ends.x) != InvalidOffset) atomic_fetch_min_explicit(&ctx.AtomicOutgoing(job)[ends.x], h, memory_order_relaxed);
     device atomic_uint *table = ctx.AtomicScratch() + job.TableOffset;
     // Equal keys share a probe sequence, and atomic min selects their lowest halfedge.
@@ -138,7 +136,7 @@ kernel void MeshConnectivityInsert(CONNECTIVITY_ARGS) {
     ctx.Rep(job)[i] = slot;
 }
 
-// Each source edge finds its new representative halfedge by key and offers its handle for retention.
+// Match source edge handles by endpoint key for reuse.
 // The source connectivity may read page clones while the destination corners and owners are live.
 // The fourth state word counts the source edges whose first halfedge has no opposite.
 kernel void MeshConnectivityMatchEdges(CONNECTIVITY_ARGS, uint simd_lane [[thread_index_in_simdgroup]]) {
@@ -172,7 +170,7 @@ kernel void MeshConnectivityMatchEdges(CONNECTIVITY_ARGS, uint simd_lane [[threa
                 break;
             }
         }
-        // The retired-edge run holds each source edge's match until MeshConnectivityRetiredEdges overwrites it.
+        // Reuse retired-edge storage for source edge matches until MeshConnectivityRetiredEdges.
         ctx.Scratch()[job.RetiredEdgesOffset+i]=match;
     }
     const uint opens = popcount(uint((simd_vote::vote_t)simd_ballot(open)));
@@ -223,7 +221,7 @@ kernel void MeshConnectivityLink(CONNECTIVITY_ARGS, uint simd_lane [[thread_inde
         first = representative == h && ctx.RetainedEdge(job, i) == InvalidOffset;
         open = representative == h && opposite == ConnNullHalfedge;
     }
-    // Every lane votes, so the ballot is the mark word of this simdgroup's 32 consecutive halfedges.
+    // Use all lanes to form a 32-halfedge mask with one ballot.
     const uint bits = uint((simd_vote::vote_t)simd_ballot(first));
     const uint word = tile.y * ScanSimdGroups + simd_group;
     if (simd_lane == 0u && word < job.WordCount) {

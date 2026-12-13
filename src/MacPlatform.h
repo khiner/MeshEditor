@@ -14,8 +14,8 @@ struct Events {
     bool Quit{false};
     float ScrollX{0};
     float ScrollY{0};
-    bool PreciseScrolling{false}; // The scroll came from a trackpad, at a tenth of its points
-    float Magnification{0}; // The pinch's summed magnification
+    bool PreciseScrolling{false}; // Trackpad deltas scaled by 0.1
+    float Magnification{0}; // Accumulated pinch magnification
     std::vector<std::filesystem::path> DroppedFiles;
 };
 

@@ -45,7 +45,6 @@ struct Extrude {
 struct Duplicate {};
 struct Split {};
 using SeparateMode = GeometrySeparateMode;
-// Splits selected geometry, connected components, or face material groups into objects.
 struct Separate {
     SeparateMode Mode{SeparateMode::Selected};
 };
@@ -82,8 +81,7 @@ struct SplitFaces {
 struct Unsubdivide {
     uint32_t Iterations{2};
 };
-// Collapse every selected edge whose surviving vertex stays within Tolerance of each face plane it touches, keeping a subset of the vertices.
-// Then raise the tolerance until the region's triangle count falls to Ratio of it.
+// Collapse edges within Tolerance of every incident face plane before raising tolerance toward the target triangle Ratio.
 struct Simplify {
     float Tolerance{};
     float Ratio{1.f};
@@ -104,12 +102,12 @@ struct Inset {
     bool Individual{false};
     bool Even{true};
 };
-// Creates an edge from two vertices, fills selected loops of at most Sides edges or every loop when Sides is zero, or forms a face from selected points.
+// Create an edge from two vertices, fill selected loops up to Sides edges (zero for unlimited), or connect points into a face.
 struct Fill {
     uint32_t Sides{};
 };
 
-// Appends an Extrude node of Steps steps, each rotating Angle over Steps about Axis through Center and sliding Offset over Steps along Axis.
+// Divide Angle and axial Offset equally across the Extrude steps.
 struct Revolve {
     uint32_t Steps{9};
     float Angle{std::numbers::pi_v<float> / 2};
@@ -129,8 +127,7 @@ struct Bisect {
 enum class SnapSymmetryAxis : uint8_t { X,
                                         Y,
                                         Z };
-// Match reflected mesh-local positions within Threshold.
-// Negative selects the negative side at factor zero.
+// Match mirrored local positions within Threshold and use the negative side at zero factor when Negative is set.
 struct SnapSymmetry {
     SnapSymmetryAxis Axis{SnapSymmetryAxis::X};
     float Threshold{0.05f}, Factor{0.5f};
@@ -144,19 +141,18 @@ struct Wireframe {
     float Offset{0.f};
     bool Replace{true}, Boundary{true}, Even{true}, Relative{false};
 };
-// Splits faces along chords between their consecutive selected vertices.
 struct ConnectVertices {};
-// Cuts every edge crossing the screen segment from Start to End, in viewport pixels.
+// Use viewport pixels for both segment endpoints.
 struct Knife {
     vec2 Start, End;
 };
 
 struct BridgeEdgeLoops {};
-// Fills one closed loop of selected boundary or loose edges with a grid of quads, Span edges along its first side.
+// Fill one closed boundary or wire loop with quads and Span edges along the first side.
 struct GridFill {
     uint32_t Span{0};
 };
-// Replaces the selection with the convex hull of the selected vertices, keeping the selected edges and vertices that unselected geometry uses.
+// Preserve vertices and edges shared with unselected geometry when replacing the selection with its convex hull.
 struct ConvexHull {};
 struct EdgeRotate {};
 struct Bevel {
@@ -192,7 +188,7 @@ struct Circularize {
 enum class CurveElevation : uint8_t { None,
                                       Raise,
                                       Lower };
-// Interpolate unselected loop vertices through selected control points.
+// Interpolate unselected vertices through control points.
 // Extend includes the remaining loop, preserving open endpoints and limiting sparse closed selections.
 struct CurveBetweenSelected {
     EdgeLoopInterpolation Interpolation{EdgeLoopInterpolation::Cubic};
@@ -211,8 +207,8 @@ struct ToSphere {
 struct PushPull {
     float Distance{0.1f};
 };
-// Axis is the shear plane's normal and AxisOrtho the displacement direction.
-// Local uses the active object orientation around the shared selection center.
+// Use Axis as the shear plane normal and AxisOrtho as displacement direction.
+// Local uses the active object's orientation about the shared selection center.
 enum class ShearAxis : uint8_t { X,
                                  Y,
                                  Z };
@@ -228,8 +224,8 @@ struct Warp {
     bool AutoRange{true};
     float Min{-1.f}, Max{1.f};
 };
-// Bend along the rolled view X axis from Center over Radius world units.
-// Clamp fixes the start side and rigidly rotates the end side.
+// Bend along the rolled view X axis over Radius world units.
+// Clamp fixes the start and rotates the end rigidly.
 struct Bend {
     float Angle{0.78539816f}, Radius{1.f}, OffsetAngle{0.f};
     vec3 Center{};
@@ -240,17 +236,15 @@ struct Randomize {
     float Amount{0.1f}, Uniform{0.f}, Normal{0.f};
     uint32_t Seed{0u};
 };
-// Both append a node whose Reference vertex is the mesh's active vertex in Vertex mode.
-// Choose the incident edge nearest Direction in world space.
-// Even uses the edge length of the Reference vertex, or else of the first selected vertex.
+// Both slide operators use the active vertex in Vertex mode and otherwise default to the first selected vertex.
+// Choose the edge nearest Direction in world space and use the reference edge length for Even.
 struct VertexSlide {
     float Factor{0.5f};
     vec3 Direction{1, 0, 0};
     bool Even{false}, Flipped{false}, Clamp{true};
     bool ViewSpace{false};
 };
-// Direction selects the world-space positive side at the Reference vertex, or else at the first selected vertex.
-// Even uses the rail length at that vertex.
+// Choose the side from world-space Direction at the reference vertex and use its rail length for Even.
 struct EdgeSlide {
     float Factor{0.5f};
     vec3 Direction{1, 0, 0};
@@ -264,7 +258,6 @@ struct MakePlanarFaces {
 enum class FlattenMethod : uint8_t { LeastSquares,
                                      FaceNormals,
                                      View };
-// Flatten face regions and remaining edge components independently.
 struct Flatten {
     FlattenMethod Method{FlattenMethod::LeastSquares};
     float Factor{1.f};
@@ -288,7 +281,7 @@ struct Boolean {
 using Action = std::variant<
     Delete, Merge, Extrude, Duplicate, Split, Separate, Dissolve, Subdivide, SplitFaces, TrisToQuads, Poke, FlipNormals, EdgeSplit, Inset, Fill,
     Revolve, Bisect, Solidify, ConnectVertices, Knife, BridgeEdgeLoops, GridFill, ConvexHull, EdgeRotate, Bevel, SmoothVertices, SpaceEvenly, RelaxEdgeLoops, CurveBetweenSelected, Circularize, MakePlanarFaces, Flatten, Wireframe, CycleCornerAttribute, ShrinkFatten, ToSphere, PushPull, RecalculateNormals, BeautifyFaces, Shear, Warp, Bend, Randomize, VertexSlide, EdgeSlide, Unsubdivide, SnapSymmetry, Hide, Reveal, Simplify, Boolean>;
-// Placement-drag operators latch a translate for the drag that follows and manage their own previews.
+// Placement operators manage their own previews and start translation on the next drag.
 constexpr bool Places(const auto &a) {
     using A = std::decay_t<decltype(a)>;
     if constexpr (std::same_as<A, EdgeSplit>) return a.SelectCopies;
@@ -296,9 +289,8 @@ constexpr bool Places(const auto &a) {
 }
 
 void Apply(state::Registry &, const Action &);
-// Whether a later step of a stage of the action edits the nodes its first step appended, since only the action sets their parameters.
+// Allow later steps to reuse appended nodes only when this action sets all parameters.
 bool Patches(const Action &);
-// The edit-mode meshes with a selection in the viewport's edit element domain, which the operators edit.
 std::vector<state::Entity> SelectedEditMeshes(const state::Registry &);
 } // namespace action::mesh
 namespace action {

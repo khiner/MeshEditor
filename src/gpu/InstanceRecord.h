@@ -2,7 +2,6 @@
 
 #include "gpu/Types.h"
 
-// One instance's own draw state.
 struct InstanceRecord {
     uint32_t Mesh DEFAULT(InvalidOffset);
     uint32_t ObjectId DEFAULT();

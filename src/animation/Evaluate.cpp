@@ -27,7 +27,7 @@ void EvaluatePoses(state::Registry &r, float seconds, std::span<const state::Ent
         const auto *clips = r.try_get<const AnimationClips>(entity);
         const auto *clip = clips ? ActiveClip(r, *clips) : nullptr;
         if (!clip) continue;
-        // The node's pose, seeded from its Transform so unanimated components follow edits to it.
+        // Start from Transform to preserve edits to unanimated components.
         std::optional<Transform> pose;
         for (const auto &channel : clip->Channels) {
             if (channel.Target.Component != state::Key<PosedLocal>()) continue;
@@ -40,7 +40,6 @@ void EvaluatePoses(state::Registry &r, float seconds, std::span<const state::Ent
             EvaluateChannel(channel, seconds, value);
             std::memcpy(reinterpret_cast<std::byte *>(&*pose) + channel.Target.Offset, value.data(), value.size() * sizeof(float));
         }
-        // Publish pose writes only on changes.
         if (!pose) continue;
         if (const auto *edited = r.try_get<const UnkeyedPose>(entity)) {
             if (edited->Components & TranslationBit) pose->P = edited->Value.P;

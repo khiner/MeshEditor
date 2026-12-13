@@ -80,7 +80,6 @@
 #include "viewport/ViewportInteractionState.h"
 
 namespace {
-// A pass's own depth, cleared at its start and discarded at its end.
 mtl::DepthAttachment ScratchDepth(const RenderTargets::ScreenT &screen) {
     return {*screen.ScratchDepth, MTL::LoadActionClear, MTL::StoreActionDontCare};
 }
@@ -156,8 +155,8 @@ ExtrasLine ExtrasGizmoParams(const state::Registry &r, state::Entity object, Obj
 void BuildOverlayJobs(const state::Registry &r, GpuBuffers &buffers, bool bounding_boxes) {
     constexpr uint32_t LinesPerJob{uint32_t(OverlayDispatch::LineGroupLines)};
     const auto &owners = buffers.Instances.Owners;
-    // The jobs follow the instances' drawing order, so coplanar lines resolve the same way across loads.
-    // A placed entity draws its source's extras, which it shows.
+    // Follow instance draw order for reproducible coplanar lines across loads.
+    // Inherit extras from the placement source.
     const auto for_each_job = [&](auto &&emit) {
         for (const auto slot : buffers.GpuInstanceSlots.GetSpan<uint32_t>()) {
             const auto object = owners[slot];
@@ -241,7 +240,7 @@ struct MeshDeform {
     uint32_t SkinGroups{0}, ArmatureDeformOffset{InvalidOffset}, MorphDeformOffset{InvalidOffset};
     uint32_t MorphTargetCount{0};
     std::vector<state::Entity> Armatures;
-    // By instance in slot order, InvalidOffset for an instance without that deformation, and empty when no instance has it.
+    // Index by instance slot with InvalidOffset for missing deformations and an empty table when all are absent.
     std::vector<uint32_t> ArmatureOffsets, WeightOffsets;
     bool PerInstance() const { return !ArmatureOffsets.empty() || !WeightOffsets.empty(); }
 };
@@ -456,7 +455,7 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
         }
         const auto job_words = take(2u * run.MeshletJobs);
         if (job_words.empty()) return;
-        // Every instance sharing an entry's pose shares its bounds namespace, so a job poses its entry's first instance.
+        // Pose only the first instance per shared pose and bounds namespace.
         const auto &record = RecordOf(r, mesh_entity);
         for (const auto &entry : entries.subspan(run.Entries.Offset, run.Entries.Count)) {
             for (uint32_t j = 0u; j < job_words.size(); j += 2u) {
@@ -1026,8 +1025,8 @@ void RecordFastGi(mtl::PassChain &chain, const MainPipeline &main, const RenderT
                                                                                                            });
 }
 
-// The hashes of what a frame shades with apart from its camera and sample, and of its lights.
-// The first covers the view, `settings`, materials, theme, workspace lights, instance states and links, textures, sampler anisotropy, primitive materials and pattern values.
+// Hash lighting separately and exclude camera and sample from shading inputs.
+// Include settings, materials, theme, workspace lights, instance states and links, textures, anisotropy and primitive assignments.
 std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r, const Viewport &viewport, const GpuBuffers &buffers, const MeshStore &meshes, const SceneViewUBO &view, std::span<const PBRMaterial> materials, std::span<const std::byte> settings) {
     auto signature_view = view;
     signature_view.ViewProj = mat4{1};
@@ -1039,7 +1038,7 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     signature_view.PendingTranslation = {};
     signature_view.PendingRotation = quat{1, 0, 0, 0};
     signature_view.PendingScale = vec3{1};
-    // The pattern words' and fragment lists' buffers, where the listed fragments' words start and how many fragments the lists hold follow the ray queue's capacity and the listed count, which change nothing a frame shades.
+    // Exclude transient pattern offsets, queue and list capacities and buffer addresses because resizing preserves shading inputs.
     signature_view.PatternWordSlot = signature_view.PatternFragmentWords = signature_view.FragmentListSlot = signature_view.FragmentEntries = signature_view.FragmentCapacity = 0u;
     std::vector<std::byte> shading;
     const auto append = [&](const auto &value) { shading.append_range(BytesOf(value)); };
@@ -1057,7 +1056,7 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     }
     append(r.Resources.get<const ActiveSamplerAnisotropy>().Value);
     append(meshes.Arenas().PrimitiveMaterials.Buffer.GetSpan<std::byte>());
-    // A pattern's values are its inputs, as a material's record is its own.
+    // Hash pattern values alongside material records.
     for (const auto values : r.Resources.get<const MaterialPatterns>().Values) append(ShadingRegistry(r).Resources.get<const GpuBuffers>().OpValues.Get(values));
     const auto shading_hash = store::HashBytes(shading);
     shading.clear();
@@ -1105,7 +1104,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     auto &canonical = view_at(ubo_offset);
     const auto materials = MaterialsFor(r, canonical);
     const bool ray_tracing = HasFeature(pbr_features, PbrFeature::RayTracing);
-    // A frame traces rays for its ray traced lighting or for the shadows of its scene lights.
     const bool traces = ray_tracing || HasFeature(pbr_features, PbrFeature::Shadows);
     if (!settings.RayTracing.Enabled) targets.RayTracing.reset();
     if (!traces) {
@@ -1136,7 +1134,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool transmission_active = real_transmission && targets.Transmission;
     const bool meshlet_fill = buffers.MeshletInstanceCount > 0;
 
-    // Posed positions and bounds run before culling, over the entries whose inputs changed, and every posed entry in each blur sample.
+    // Update changed poses and bounds before culling and all poses at every blur sample.
     const bool prelude_work = !prelude.Empty();
     if (prelude_work) {
         const auto compute = chain.BeginCompute("Prelude", MTL::StageVertex | MTL::StageFragment | MTL::StageDispatch);
@@ -1157,32 +1155,31 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     if (!ray_tracing && targets.RayTracing) targets.RayTracing->Frames = 0;
     const auto step = uint32_t(settings.RayTracing.Resolution);
     const uint32_t ray_lobes = RayLightingLobeCount(ray_glass, traced_diffuse);
-    // The reflection ray carries the coat, the diffuse ray carries diffuse transmission, and sheen takes the diffuse ray or else the reflection ray.
+    // Trace coat with reflection, diffuse transmission with diffuse and sheen with diffuse when available or reflection otherwise.
     const bool trace_coat = HasFeature(pbr_features, PbrFeature::Clearcoat) && settings.RayTracing.Reflections;
     const bool trace_diffuse_transmission = HasFeature(pbr_features, PbrFeature::DiffuseTrans) && traced_diffuse;
     const bool trace_sheen = HasFeature(pbr_features, PbrFeature::Sheen) && (settings.RayTracing.Reflections || traced_diffuse);
     const bool trace_surface = ray_tracing && draw_scene && meshlet_fill;
-    // Surface shading reads prepared area lights and light tiles in a frame that traces rays from the surfaces it draws.
+    // Prepare area lights and light tiles for surface ray tracing.
     const bool trace_lights = traces && draw_scene && meshlet_fill;
-    // Raster fragments trace the shadow rays of a frame without ray traced lighting.
+    // Raster fragments trace shadow rays without ray-traced lighting.
     const bool raster_shadows = !ray_tracing && hit_instances != 0u && HasFeature(pbr_features, PbrFeature::Shadows);
-    // The scene pass's surfaces write the light of their sized and area lights apart, which a filter adds, refined over stationary frames.
+    // Filter sized and area light separately across stationary frames.
     const bool filter_shadows = raster_shadows && HasFeature(pbr_features, PbrFeature::FilteredShadows) && draw_scene && meshlet_fill && show_fill && show_rendered;
     if (!filter_shadows && phase != RenderPhase::BlurResolve) targets.Shadows.reset();
-    // The transmission prepass draws the opaque surfaces a frame shows, other than filtered ones, which only the scene pass draws.
+    // Draw filtered opaque surfaces only in the scene pass.
     const bool composite_transmission = transmission_active && phase == RenderPhase::Full && !is_edit_mode && settings.DebugChannel == DebugChannel::None && !filter_shadows;
     auto *const ray_targets = trace_surface ? &targets.EnsureRayTracingResources(chain.Cmd.Ctx, step, ray_lobes, ray_view.RayFastGI != 0u, ray_glass, trace_coat, trace_diffuse_transmission, trace_sheen) : nullptr;
     auto &patterns = r.Resources.get<MaterialPatterns>();
     const auto main_extent = targets.Screen->SceneColorImage.Extent;
     const bool xray_fill = xray && show_fill && meshlet_fill;
     const bool transparent = xray_fill || (!ray_tracing && show_rendered && (real_transmission || std::ranges::any_of(r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>(), [](const auto &m) { return m.AlphaMode == MaterialAlphaMode::Blend; })));
-    // Rendered transparent surfaces list their fragments, which kernels shade before the transparent pass stores them in their pixels' layers.
     const bool shade_transparent = transparent && show_fill && meshlet_fill && draw_scene && show_rendered;
     const bool patterned = HasFeature(pbr_features, PbrFeature::Patterns) && patterns.Words != 0u;
-    // Under rays, the walks behind blended camera surfaces get the inputs that the patterns of the surfaces they pass compute.
-    // The blended fragments in front of the other surfaces list them, and so does the surface a blended surface covers.
+    // Supply pattern inputs for ray hits behind blended surfaces.
+    // List both the front blended fragments and the covered surface.
     const bool ray_lists = ray_tracing && usage.Coverage && patterned && show_rendered && show_fill && meshlet_fill;
-    // The motion blur resolve keeps the lists the frame's other phases fill.
+    // Retain fragment lists through motion blur resolve.
     auto *const lists = targets.EnsureFragmentLists(r.Resources.get<const mtl::Context>(), buffers.Ctx, shade_transparent || ray_lists || (phase == RenderPhase::BlurResolve && targets.Fragments));
     // The ray kernels list at most one sample for each entry of the ray queue.
     auto *const pattern_targets = targets.EnsurePatternResources(r.Resources.get<const mtl::Context>(), buffers.Ctx, patterned ? patterns.Words : 0u, ray_targets ? ray_targets->RayCapacity * ray_lobes : 0u);
@@ -1216,11 +1213,10 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
     const auto *pbr = show_rendered ? &pipelines.Main.Compiler.Variant(pbr_features) : nullptr;
     const auto &main = pipelines.Main;
-    // Previous completed medium state schedules the cache; current GPU state still gates every lookup.
+    // Schedule caching from the previous medium state and validate each lookup against current GPU state.
     const bool opaque_layer = pbr && pbr->OpaqueLayer && viewport.Rays->PreviousCameraInsideMedium();
     mtl::RenderEncoder encoder;
     const auto draw_quad = [&] { encoder->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, NS::UInteger(0), NS::UInteger(4)); };
-    // The transparent fragments in front of the opaque surfaces join their pixels' lists, by their triangles' keys.
     const auto list_transparent_fragments = [&] {
         lists->Listed = true;
         auto *words = **lists->Words;
@@ -1234,8 +1230,8 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Blend));
     };
     const auto listed_arguments = [&] { return (**lists->Words)->gpuAddress() + sizeof(uint32_t); };
-    // Writes the dispatch arguments of the listed fragments, whose patterned materials' programs then compute their inputs.
-    // The encoder holds the scene's bindings and the visibility decoding push constants.
+    // Generate fragment dispatch arguments before evaluating pattern inputs.
+    // Require scene bindings and visibility decode push constants.
     const auto compute_listed_patterns = [&](mtl::ComputeEncoder compute) {
         main.FragmentListArguments.Bind(compute);
         compute->dispatchThreads({1, 1, 1}, {1, 1, 1});
@@ -1296,16 +1292,15 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             shadow.Transparent.emplace(mtl::CreateTexture2D(chain.Cmd.Ctx, mtl::Format::HdrColor, main_extent, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite));
             shadow.Frames = 0;
         }
-        // The frames after the means hold every refinement frame's sample add none.
+        // Stop averaging after the final refinement sample.
         const uint32_t frame = std::min(shadow.Frames, frames);
         shadow_restart = frame == 0u;
         ray_view.RayFrame = std::min(frame, frames - 1u);
         ray_view.ShadowSampleWeight = frame < frames ? 1.f / float(frame + 1u) : 0.f;
-        // The filter narrows as the mean's samples grow, so each frame's noise and blur are less than the last one's.
+        // Narrow the filter as sample count increases to reduce blur.
         shadow_radius = 2.f / std::sqrt(float(ray_view.RayFrame + 1u));
         shadow.Frames = frame + 1u;
-        // The refinement ends after its last frame.
-        // A motion blurred frame's samples are its blur steps, so it refines nothing.
+        // Use blur steps as samples and skip refinement.
         shadow.Refining = phase == RenderPhase::Full && shadow.Frames < frames;
     }
 
@@ -1330,7 +1325,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const auto prepare = chain.BeginCompute("LightPrepare", MTL::StageAll);
         encode::BindCompute(prepare, main.LightPrepare, slots, buffers, viewport, ubo_offset);
         prepare.Cmd->SetBuffer(**prepared, 0, 1);
-        // A frame that shades with the features of its last one may have no light.
+        // A reused feature mask may enable lighting in an unlit frame.
         if (ray_view.LightCount) prepare->dispatchThreads({ray_view.LightCount, 1, 1}, {32, 1, 1});
         if (HasFeature(pbr_features, PbrFeature::BoundedAreaShadows)) {
             const auto *pose = buffers.RenderPoseFor(ray_view);
@@ -1396,7 +1391,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const uint32_t pyramid = !opaque_layer && !film_layer && show_fill && !xray && phase == RenderPhase::Full && targets.Screen->DepthPyramidValid && !disocclusion_possible ? samplers.DepthPyramid : InvalidSlot;
         record_cull(pyramid);
     }
-    // Under rays the nearest blended surface draws into visibility after the opaque surfaces.
+    // Write the nearest blended surface to visibility after opaque geometry during ray tracing.
     const bool ray_blends = ray_tracing && usage.Coverage;
     // Overlay depth needs a cleared visibility depth even without meshlets.
     if (need_visibility || overlay_scene_depth || phase == RenderPhase::BlurFast) {
@@ -1408,8 +1403,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         chain.BeginBlit(MTL::StageFragment)->copyFromTexture(*targets.Screen->VisibilityImage, 0, 0, MTL::Origin(0, 0, 0), MTL::Size(main_extent.Width, main_extent.Height, 1), *behind, 0, 0, MTL::Origin(0, 0, 0));
         list_transparent_fragments();
         {
-            // The blended surfaces draw over the visibility of the others, covering where their alpha is positive.
-            // The pass writes the visibility depth, so it waits for the passes before it that test against that depth.
+            // Wait for earlier depth tests before writing visibility depth.
             const auto &screen = *targets.Screen;
             const std::array colors{mtl::LoadColor(*screen.VisibilityImage)};
             const auto pass = mtl::MakePassDescriptor(colors, mtl::LoadDepth(*screen.VisibilityDepth));
@@ -1427,7 +1421,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         mtl::ComputeBarrier(compute);
         compute_listed_patterns(compute);
     }
-    // The programs of the patterned materials write their pixels' pattern words before the passes that shade the visibility image read them.
+    // Evaluate pattern words before shading the visibility image.
     if (pattern_targets && need_visibility) {
         const auto &passes = gpu.get<const PatternPasses>();
         const auto &work = pattern_targets->Work;
@@ -1454,7 +1448,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             samplers.SceneDepth, targets.Screen->VisibilityDepth.Extent, false, ubo_offset
         );
     };
-    // A jittered depth makes no pyramid, since the next frame's jitter differs and the overlays read the unjittered depth.
+    // Skip jittered depth pyramids because frame jitter varies and overlays require unjittered depth.
     if (build_pyramid && film_jitter == vec2{}) {
         targets.Screen->DepthPyramidViewProj = current_view_proj;
         record_pyramid();
@@ -1477,7 +1471,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         if (targets.Transmission->Image.MipLevels > 1) mtl::RecordMipmaps(chain.BeginCompute("TransmissionMips", MTL::StageFragment), pipelines.MipDownsample, targets.Transmission->Mips);
     }
 
-    // The programs of the listed transparent fragments' patterned materials compute their inputs, and a kernel shades each fragment, before the transparent pass stores the fragments in their pixels' layers.
+    // Compute patterned inputs and per-fragment shading before storing transparent layers.
     if (shade_transparent) {
         list_transparent_fragments();
         const auto compute = chain.BeginCompute("TransparentShade", MTL::StageFragment | MTL::StageDispatch | MTL::StageAccelerationStructure);
@@ -1489,9 +1483,8 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         compute->dispatchThreadgroups(listed_arguments(), {FragmentThreadgroup, 1, 1});
     }
 
-    // With filtered shadows, the transparent surfaces blend over the filtered opaque surfaces in a pass after the filter.
+    // Blend transparent surfaces after filtering opaque shadows.
     auto *const shadow = filter_shadows ? targets.Shadows.get() : nullptr;
-    // Draws the transparent surfaces of the shaded scene into its pixels' transparency layers and resolves them over the opaque surfaces.
     const auto draw_transparent = [&] {
         main.TransparencyInit.Bind(encoder);
         draw_quad();
@@ -1642,7 +1635,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const uint32_t lobes = ray_lobes + uint32_t(ray_glass && glass_direct);
         const auto tiles = RayTileOffset(main_extent.Width, main_extent.Height);
         const auto diffuse_tiles = !ray_glass && ray_lobes == 2u ? RayTileEnd(main_extent.Width, main_extent.Height) : 0u;
-        // The queue also holds a deformed surface per pixel between a sample's shading and its accumulation.
+        // Reuse queue storage for one deformed surface per pixel between shading and accumulation.
         const auto queue_bytes = std::max(uint64_t(rt.RayCapacity) * ray_lobes * sizeof(RayLightingSample), viewport.Rays->HasDeformationHistory() ? uint64_t(main_extent.Width) * main_extent.Height * sizeof(RayDeformedSurface) : 0u);
         if (!rt.RayQueue || rt.RayQueue.Length() != queue_bytes) rt.RayQueue = mtl::ResidentBuffer{chain.Cmd.Ctx, queue_bytes};
         rt.Sampled = true;
@@ -1725,7 +1718,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 staged_pc.StagedSample = staged_sample;
                 const auto generate = staged_sample == 0u && !pbr->Special ? indirect : chain.BeginCompute("RayGenerate", MTL::StageDispatch);
                 generate.Cmd->SetBytes(staged_pc, BufferIndex_PushConstants);
-                // Generation reads the direct pass's closure, with the diffuse ray's weight at the radiance image's slot, which shading binds back.
+                // Read diffuse ray weight from the radiance slot during generation and restore the binding during shading.
                 BindTextures(chain.Cmd, 2, {*rt.TransmissionWeight, *rt.ReflectionWeight});
                 chain.Cmd.SetTexture(*rt.ClosureNormal, 21);
                 bind_extra_lobes(9, 11, 20);
@@ -1740,7 +1733,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 }
                 (opaque_layer ? pbr->ShadeOpaque : pbr->Shade)->Bind(shade);
                 shade->dispatchThreadgroups(rt.Work.Address() + sizeof(uint32_t), {64, ray_lobes, 1});
-                // The samples whose first surface computes inputs wait for the hit driver to write its words, and the resuming kernel shades them.
+                // Resume first-hit shading after the hit driver writes computed inputs.
                 if (pattern_targets) {
                     const auto &passes = gpu.get<const PatternPasses>();
                     const auto hits_arguments = pattern_targets->Hits->Address() + sizeof(uint32_t);
@@ -1756,7 +1749,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 }
             }
             if (sample == 0 && history_valid && object_motion && viewport.Rays->HasDeformationHistory()) {
-                // The tracing queue is dead until the next sample starts generating rays.
+                // Reuse the queue until ray generation for the next sample.
                 const auto deformation = chain.BeginCompute("RayDeformation", MTL::StageDispatch);
                 main.RayDeformation.Bind(deformation);
                 deformation.Cmd->SetBytes(visibility_pc, 1);
@@ -1764,7 +1757,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 deformation->dispatchThreads({main_extent.Width, main_extent.Height, 1}, ThreadgroupSize::Tile8);
             }
             rt.HistoryIndex ^= 1u;
-            // With one lobe the traced radiance is dead once reconstructed, so the filtered radiance takes its texture, and the first history holds the previous one.
+            // For a single lobe reuse the traced texture for filtered radiance after reconstruction and the first history for prior radiance.
             const bool reuse_radiance = ray_lobes == 1u;
             const auto &previous_radiance = reuse_radiance ? rt.History[0].Radiance : previous.Radiance;
             const auto &filtered_radiance = reuse_radiance ? rt.Radiance : next.Radiance;
@@ -1836,7 +1829,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 const auto accumulate = chain.BeginCompute("RayAccumulate", MTL::StageDispatch | MTL::StageBlit | MTL::StageFragment);
                 const bool reproject_film = sample == 0 && history_valid && scene_changed;
                 (reproject_film ? (film_layer ? main.RayFilmReprojectLayer : main.RayFilmReproject) : main.RayAccumulate).Bind(accumulate);
-                // The frame's guide is dead once reprojection reads its own pixel, so the next film takes its texture.
+                // Overwrite each guide pixel with film after reprojection reads it.
                 BindTextures(chain.Cmd, 0, {*targets.Screen->SceneColorImage, *rt.Film, *rt.Spatial, *rt.Guide});
                 const auto film = RayFilmFilter(film_jitter, rt.FilmWeight);
                 if (reproject_film) {
@@ -1875,12 +1868,12 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     if (ubo_offset != canonical_ubo_offset) {
         ubo_offset = canonical_ubo_offset;
         if (film_jitter != vec2{}) {
-            // The overlays and the fast motion blur read the scene's visibility and depth at the unjittered view, which the rays' jittered view replaced.
+            // Restore unjittered visibility and depth for overlays and fast motion blur after jittered ray tracing.
             if ((draw_overlays && overlay_pass_needed) || phase == RenderPhase::BlurFast) {
                 if (cull_scene_meshlets) record_cull(InvalidSlot);
                 if (need_visibility || overlay_scene_depth) RecordMeshletVisibilityPass(chain, slots, pipelines, viewport, buffers, real_transmission, ray_blends, ubo_offset, {});
                 if (has_silhouette) RecordSilhouetteDepthPass(chain, slots, pipelines, viewport, buffers, ubo_offset);
-                // The edit overlay cull and the vertex overlays test against the pyramid of the unjittered depth.
+                // Cull edit and vertex overlays against the unjittered depth pyramid.
                 if (build_pyramid && !overlays_through && !xray && (meshlet_edit_overlay_drawn || vertex_overlays)) record_pyramid();
             }
             targets.Screen->DepthPyramidValid = false;
@@ -1908,7 +1901,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             const auto blit = chain.BeginBlit(MTL::StageDispatch);
             blit->fillBuffer(*buffers.WireCoverageBuffer, NS::Range::Make(0, buffers.WireCoverageBuffer.UsedSize), 0);
         }
-        // Canonical meshlet edge owners accumulate with atomics, so threadgroups need no ordering.
+        // Atomic accumulation by canonical edge owners allows unordered threadgroups.
         const auto wire = chain.BeginCompute("WireRaster", MTL::StageBlit | MTL::StageFragment);
         encode::BindCompute(wire, pipelines.WireRaster, slots, buffers, viewport, ubo_offset);
         WireRasterPushConstants wire_pc{
@@ -1928,7 +1921,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         }
     }
     if (overlay_jobs) RecordOverlayJobCull(chain, slots, pipelines, buffers, viewport, false, ubo_offset);
-    // Edit edges and vertex overlays cull against the scene depth when it hides them.
     const uint32_t overlay_pyramid = show_fill && !overlays_through && !xray &&
             phase == RenderPhase::Full && cull_scene_meshlets ?
         samplers.DepthPyramid :
@@ -1951,7 +1943,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         const std::array overlay_colors{
             has_silhouette ? mtl::DiscardColor(*targets.Screen->OverlayColorImage) : mtl::ClearColor(*targets.Screen->OverlayColorImage),
         };
-        // The pass's depth is the scene and the selection outline, which reject hidden overlay fragments early, and each overlay tests the scene depth itself in its shader.
+        // Reject hidden overlays early against scene and outline depth before testing scene depth in each overlay shader.
         const auto overlay_depth = has_silhouette ? mtl::DepthAttachment{*targets.Screen->ScratchDepth, MTL::LoadActionDontCare, MTL::StoreActionDontCare} :
             overlays_through                      ? ScratchDepth(*targets.Screen) :
                                                     mtl::LoadDepth(*targets.Screen->VisibilityDepth);
@@ -2129,8 +2121,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
 }
 
-// The most visible entries a scene cull emits.
-// A meshlet takes one entry per material route, one more on a wire instance, and one more for each overlay flag of its instance.
+// Allow one entry per material path plus one for wire and one per overlay flag.
 uint64_t SceneCullVisibleBound(const GpuBuffers &buffers, uint64_t meshlets, bool transmission) {
     uint64_t bound = meshlets * (1u + transmission);
     for (const auto flag : {MeshletInstanceFlag::Wire, MeshletInstanceFlag::Bone, MeshletInstanceFlag::BoneJoint, MeshletInstanceFlag::FaceNormal, MeshletInstanceFlag::EdgeOverlay}) {
@@ -2186,7 +2177,7 @@ void DrawOverlayJobs(
     encoder->drawMeshThreadgroups((*buffers.OverlayJobDispatchArgs)->gpuAddress(), MTL::Size(1, 1, 1), MTL::Size(uint32_t(OverlayDispatch::LineGroupLines) * 2u, 1, 1));
 }
 
-// Clears the visibility and its depth, so it waits for the fragment work before it that reads them.
+// Wait for earlier fragment reads before clearing visibility and depth.
 void RecordMeshletVisibilityPass(
     mtl::PassChain &chain, const mtl::BindlessSet &slots, const Pipelines &pipelines, const Viewport &viewport,
     GpuBuffers &buffers, bool transmission, bool blended, uint32_t ubo_offset, std::optional<PixelRect> scissor
@@ -2223,7 +2214,7 @@ void RecordMeshletCull(
 ) {
     auto &output = config.EditOutput ? buffers.EditCull : buffers.SceneCull;
     if (!config.EditOutput) ++buffers.MeshletVisibleGeneration;
-    // The cull reads the instance bounds and posed geometry that earlier dispatches in the command write.
+    // Read instance bounds and posed geometry after their compute writes.
     const auto encoder = chain.BeginCompute("MeshletCull", MTL::StageDispatch | MTL::StageMesh | MTL::StageFragment);
     const bool transmission = config.Mode == MeshletRouteMode::Transmission;
     const auto primary = config.RequiredInstanceFlags == 0u ?
@@ -2471,7 +2462,7 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .EnvIntensity = env_intensity,
         .Exposure = std::exp2(active_lighting.ExposureEV),
         .EnvRotation = env_rotation,
-        // The background blurs only a studio environment, so the scene's world shows as its rays see it.
+        // Blur only studio backgrounds to match the world sampled by rays.
         .BackgroundBlur = use_scene_world ? 0.f : active_lighting.BackgroundBlur,
         .WorldOpacity = is_pbr_mode ? active_lighting.WorldOpacity : 0.f,
         .Ibl = ibl,
@@ -2530,7 +2521,6 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
 namespace {
 bool AsksRays(const ViewportDisplay &display) { return !WorkbenchShading(display.ViewportShading) && display.RayTracing.Enabled && display.DebugChannel == DebugChannel::None; }
 
-// How a frame `display` draws shades the scene as it is.
 FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, const ViewportDisplay &display) {
     const auto &buffers = r.Resources.get<const GpuBuffers>();
     const auto &meshes = r.Resources.get<const MeshStore>();
@@ -2544,23 +2534,20 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     FrameShading shading{.Display = display, .Features = r.Resources.get<const GpuSceneState>().TextureFeatures};
     auto &features = shading.Features;
     auto &usage = shading.Usage;
-    // The lobes of the materials in view are live, and the points a drawn material with computed inputs shades read them from the pattern words.
+    // Enable visible material lobes and read computed inputs from pattern words.
     if (show_rendered) features |= scene_buffers.MaterialFeatures;
     if (lighting.UseSceneLights) features |= PbrFeature::SceneLights;
     if (std::ranges::any_of(lights, [](const auto &light) { return IsAreaLight(light.Type); })) features |= PbrFeature::AreaLights;
     if (std::ranges::any_of(lights, [](const auto &light) { return light.LightCells != 0u || light.ShadowCells != 0u; })) features |= PbrFeature::LightLinks;
     if (buffers.DrawsNonTriangles()) features |= PbrFeature::NonTriangleTopology;
-    // Scene lights cast shadows in raster and ray traced shading alike.
     const bool shadows = show_rendered && display.Shadows.Enabled && display.DebugChannel == DebugChannel::None && !lights.empty();
     const bool ray_tracing = AsksRays(display);
     const bool sized_lights = std::ranges::any_of(lights, [](const auto &light) { return IsAreaLight(light.Type) || light.ShadowSize > 0.f; });
-    // A sized light takes many rays per surface sample with many shadow samples.
     const bool many_shadow_samples = display.Shadows.Samples > 1;
     if (ray_tracing || shadows) {
         const bool classify = !is_edit_mode && !r.all_of<PendingTransform>(state::Document) && shadows && many_shadow_samples;
         usage = RayTracingMaterialUsage(meshes, buffers, materials, instance_states, classify);
     }
-    // Rays trace once the scene has an instance to hit.
     if (usage.Traceable) {
         const bool blended = usage.Coverage || usage.BlendedTransmission;
         if (ray_tracing) {
@@ -2580,7 +2567,7 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
                 features |= PbrFeature::OpaqueShadows;
                 if (usage.OpaqueSingleSided) features |= PbrFeature::CullShadowBackfaces;
             }
-            // Raster shading filters the soft shadows of sized and area lights, and refines them over stationary frames.
+            // Refine filtered raster shadows of sized and area lights over stationary frames.
             if (!ray_tracing && sized_lights && display.Shadows.RefinementFrames > 1u) features |= PbrFeature::FilteredShadows;
             if (many_shadow_samples && sized_lights) {
                 features |= PbrFeature::MultipleShadowSamples;
@@ -2597,7 +2584,7 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
 
 void StepShading(state::Registry &r, state::Entity viewport_entity, const ViewportDisplay &frame) {
     auto &compiler = GetPipelines(r).Main.Compiler;
-    // A viewport whose pipelines compile asks again once the compile ends.
+    // Request another viewport frame after compilation.
     if (const auto &live = r.get<const Viewport>(viewport_entity); !live.RenderRequested && (!live.Compiling || compiler.Compiling())) return;
     const auto &asked = r.get<const ViewportDisplay>(viewport_entity);
     auto shading = ShadingOf(r, viewport_entity, asked);
@@ -2605,7 +2592,7 @@ void StepShading(state::Registry &r, state::Entity viewport_entity, const Viewpo
     auto &viewport = r.edit<Viewport>(viewport_entity);
     if (viewport.Compiling && ready) RequestFrame(r, viewport_entity);
     viewport.Compiling = !ready;
-    // A frame other than the one the viewport's display asks for shades with the display and features of the last that was.
+    // Reuse the last matching display and features until the requested display is available.
     if (!ready || frame != asked) {
         if (frame != asked) shading = ShadingOf(r, viewport_entity, frame);
         shading.Display = viewport.Shading.Display;
@@ -2625,8 +2612,8 @@ void WriteViewUniforms(state::Registry &r, state::Entity viewport_entity, const 
 namespace {
 bool PositionsOnly(const MeshStore::Change &change) { return (change.Bits & ~(MeshStore::SelectionChanged | MeshStore::EntryChanged)) == MeshStore::GeometryChanged; }
 
-// A change to the positions alone of a record that a mesh of `deferred`, sorted, draws is left to that mesh's next refresh.
-// Returns the meshes whose records the changes or a restore replaced, in order.
+// Defer position-only changes for meshes in the sorted `deferred` list until the next refresh.
+// Return meshes with replaced records in order.
 std::vector<state::Entity> ReconcileChanges(state::Registry &r, mtl::ComputeChain &chain, std::span<const MeshStore::Change> changes, std::vector<state::Entity> restored_meshes, std::span<const state::Entity> deferred) {
     const profile::CpuScope scope{"ReconcileChanges"};
     auto &meshes = r.Resources.get<MeshStore>();
@@ -2680,7 +2667,7 @@ std::vector<state::Entity> ReconcileChanges(state::Registry &r, mtl::ComputeChai
 } // namespace
 
 std::vector<state::Entity> ReconcileRestoredMeshes(state::Registry &r, std::vector<state::Entity> restored_meshes) {
-    // An identity a restore brings back as another kind draws no mesh overlays.
+    // Skip overlays for identities restored as a different entity kind.
     for (const auto entity : r.view<const MeshVertexOverlays>() | std::ranges::to<std::vector>()) {
         if (!DrawsMesh(r, entity)) r.remove<MeshVertexOverlays>(entity);
     }
@@ -2802,7 +2789,7 @@ void FinalizeAuthoredShading(state::Registry &r, mtl::ComputeChain &chain) {
 }
 
 namespace {
-// Records one pass that finishes each work's block list and its compact prefix, one threadgroup per work.
+// Finalize block lists and prefixes in one pass with one threadgroup per work item.
 void FinalizeWork(state::Registry &r, mtl::ComputeChain &chain, std::span<const ElementWork> work) {
     if (work.empty()) return;
     const auto &pipeline = GetPipelines(r).FinalizeElementWork;
@@ -2851,7 +2838,7 @@ void ReleaseMeshEditWorkRanges(state::Registry &r, state::Entity entity) {
 namespace {
 using GeometryEditJobs = std::vector<std::pair<state::Entity, GeometryEditJob>>;
 
-// Records each job's reusable topological footprint before any geometry writes.
+// Record reusable topology footprints before geometry writes.
 void PrepareGeometryFootprints(state::Registry &r, mtl::ComputeChain &chain, GeometryEditJobs &jobs) {
     struct Footprint {
         MeshEditWork *Work;
@@ -2884,12 +2871,12 @@ void PrepareGeometryFootprints(state::Registry &r, mtl::ComputeChain &chain, Geo
     FinalizeWork(r, chain, seeded);
     const auto &a = meshes.Arenas();
     std::vector<GeometryEditJob> footprint_jobs;
-    // A phase's tiles bound the occupied blocks of the work it reads: the candidates, or the faces their fans reach.
+    // Bound phase tiles by occupied candidate blocks or incident face blocks.
     std::array<std::vector<uint32_t>, 2> tiles;
     for (auto &footprint : footprints) {
         auto &work = *footprint.Work;
         for (const auto item : {work.Faces, work.Normals, work.Meshlets}) ClearElementWork(buffers.GeometryWork, item);
-        // A table's distinct blocks are at most the blocks its domain spans: the candidates' blocks, the mesh's face and vertex sets, and its meshlet set.
+        // Bound distinct block counts by candidate blocks or the mesh face, vertex or meshlet sets.
         const auto &record = meshes.Get(work.StoreId);
         const uint64_t face_blocks = record.FaceData ? a.FaceTriangles.Set(record.FaceData).BlockCount : 0u;
         const uint64_t vertex_blocks = a.Vertices.Set(record.Vertices).BlockCount;
@@ -2960,7 +2947,7 @@ GeometryEditJob PrepareGeometryEdit(state::Registry &r, state::Entity entity, st
     };
 }
 
-// Records each pass of the edit once for all jobs, sized by the footprint counts a completed submit holds.
+// Size batched edit passes from completed footprint counts.
 void RecordGeometryEditBatch(state::Registry &r, mtl::ComputeChain &chain, const GeometryEditJobs &commits) {
     const auto &work = r.Resources.get<const GpuBuffers>().GeometryWork;
     const auto &pipelines = GetPipelines(r);
@@ -2972,7 +2959,7 @@ void RecordGeometryEditBatch(state::Registry &r, mtl::ComputeChain &chain, const
         jobs.push_back(job);
         tiles.push_back(WorkBlockCount(work, job.Candidates));
         changed.push_back(job.ChangedVertices);
-        // The derive covers the changed faces and the vertices around them.
+        // Include changed faces and incident vertices in normal derivation.
         normals.push_back({
             .StoreId = r.get<const MeshEditWork>(entity).StoreId,
             .Vertices = job.Normals,
@@ -2988,7 +2975,7 @@ void RecordGeometryEditBatch(state::Registry &r, mtl::ComputeChain &chain, const
     FinalizeWork(r, chain, changed);
     EncodeDeriveMeshNormals(r, chain, work, normals);
 }
-// Returns the repair, which reads the changed triangles the chain's next submit reports and records on the chain again, or nothing for jobs without polygons.
+// Return an optional polygon repair to record after the next submit reports changed triangles.
 std::function<void()> RetessellateGeometry(state::Registry &r, mtl::ComputeChain &chain, const GeometryEditJobs &geometry) {
     const auto &work = r.Resources.get<const GpuBuffers>().GeometryWork;
     std::vector<MeshRetessellation> inputs;
@@ -3031,7 +3018,7 @@ std::function<void()> RefreshEditedPositions(state::Registry &r, mtl::ComputeCha
     for (const auto &[entity, ranges] : changes) jobs.emplace_back(entity, PrepareGeometryEdit(r, entity, ranges));
     const bool footprints_pending = std::ranges::any_of(jobs, [&](const auto &job) { return !r.get<const MeshEditWork>(job.first).FootprintReady; });
     PrepareGeometryFootprints(r, chain, jobs);
-    // The normal capture and the retessellation read the footprint tables on the host, so a footprint recorded now completes first.
+    // Complete new footprints before host reads for normal capture and retessellation.
     if (footprints_pending) chain.Submit();
     RecordGeometryEditBatch(r, chain, jobs);
     auto repair = retessellate ? RetessellateGeometry(r, chain, jobs) : std::function<void()>{};

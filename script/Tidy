@@ -1,11 +1,8 @@
 #!/bin/bash
 
-# Runs clang-tidy with the repository configuration over src/ or one supplied path.
-#   script/Tidy
-#   script/Tidy src/physics/PhysicsSystem.cpp
-#   script/Tidy --fix [path]
-# --fix applies the fixes and reformats the changed lines first, then reports what remains.
-# Returns nonzero when findings remain.
+# Run script/Tidy [--fix] [path] with the repository clang-tidy configuration on src/ or the supplied path.
+# With --fix, apply fixes and reformat changed lines before reporting remaining findings.
+# Exit nonzero if findings remain.
 
 set -uo pipefail
 
@@ -26,7 +23,6 @@ if [[ "${Fix}" == true ]]; then
     # loop-convert names the variable after the container and spells out reference types.
     run-clang-tidy -p "${ProjectRootDir}/build" -quiet -checks=-modernize-loop-convert -export-fixes "${FixesDir}/fixes.yaml" "${Target}" >/dev/null 2>&1
     if [[ -f "${FixesDir}/fixes.yaml" ]]; then
-        # Drop include insertions from the run-clang-tidy YAML.
         python3 - "${FixesDir}/fixes.yaml" <<'EOF'
 import sys, yaml
 path = sys.argv[1]

@@ -2,17 +2,14 @@
 
 #include "SourceAssets.h"
 
-// The glTF material extensions MeshEditor keeps, each as the fields it carries in PBRMaterial and in fastgltf under their glTF keys.
-// Import, export, the extension tally, and the animation pointer rows derive from this one description.
+// Import, export, extension counts and animation pointers share this mapping between glTF keys, PBRMaterial and fastgltf.
 namespace gltf::detail {
-// A shared value, color, or texture field.
 template<typename O, typename T, typename OF, typename TF>
 struct MaterialField {
     OF O::*Ours;
     TF T::*Theirs;
     std::string_view Key;
 };
-// A normal texture whose scale PBRMaterial keeps beside the texture.
 template<typename O, typename T>
 struct MaterialNormalField {
     TextureInfo O::*Texture;
@@ -27,7 +24,6 @@ struct MaterialDistanceField {
     fastgltf::num T::*Theirs;
     std::string_view Key;
 };
-// An extension block, present on a material when its source had it.
 template<typename O, typename T, typename FieldTuple>
 struct MaterialExtension {
     std::string_view Name;
@@ -36,7 +32,7 @@ struct MaterialExtension {
     fastgltf::boxed_optional<T> fastgltf::Material::*Theirs;
     FieldTuple Fields;
 };
-// An extension holding one number, written when its source had it or the value left its default.
+// Emit single-number extensions if present in the source or changed from default.
 struct MaterialScalarExtension {
     std::string_view Name, Key;
     uint16_t Bit;
@@ -106,7 +102,6 @@ inline constexpr auto MaterialExtensions = std::tuple{
 void ForEachMaterialExtension(auto &&fn) {
     std::apply([&](const auto &...extension) { (fn(extension), ...); }, MaterialExtensions);
 }
-// Calls `fn` with each field of `extension`.
 void ForEachMaterialField(const auto &extension, auto &&fn) {
     std::apply([&](const auto &...field) { (fn(field), ...); }, extension.Fields);
 }

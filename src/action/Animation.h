@@ -5,8 +5,8 @@
 #include "animation/AnimationData.h"
 
 namespace action::animation {
-// Selected targets are bones in Pose mode and objects otherwise.
-// An absent target inserts transform keys or deletes keys from every channel.
+// Target bones in Pose mode and objects otherwise.
+// Omitting the target inserts transform keys or deletes keys across all channels.
 struct KeyScope {
     Target Target{OnActive{}};
     std::optional<ChannelTarget> Channel{};
@@ -17,7 +17,6 @@ struct InsertKey {
 struct DeleteKey {
     KeyScope Keys;
 };
-// Keys every animated field whose value differs from its channel at the current frame.
 struct RecordChanged {};
 struct AddAnimation {
     std::string Name;
@@ -26,8 +25,7 @@ struct RenameAnimation {
     uint32_t Index;
     std::string Name;
 };
-// Activate the animation at its start frame and set the timeline end to its last key.
-// Reset fields animated only by the previous animation to rest.
+// Activate at the start frame, end at the last key and restore fields unique to the previous animation to rest.
 struct SelectAnimation {
     uint32_t Index;
 };

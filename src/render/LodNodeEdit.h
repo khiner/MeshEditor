@@ -16,16 +16,14 @@ struct LodClusterRun {
     bool Finest{};
 };
 
-// One owner's node bounds refit: each node's depth and job, deepest first.
 struct LodNodeRefit {
     std::vector<std::pair<uint32_t, LodNodeRefitJob>> Nodes{};
 };
 
 // Update removed and added cluster memberships and return ancestor refits for RecordLodNodeRefits.
-// Added clusters must belong to the owner and name their intended leaves; GPU records may still be pending.
+// Require added clusters to belong to the owner and specify destination leaves even with GPU records pending.
 // Retain removed clusters and reverse links until this returns.
-// Touched clusters preserve membership; coarse geometry and group errors remain unchanged.
+// Preserve touched memberships, coarse geometry and group errors.
 [[nodiscard]] LodNodeRefit EditLodNodes(state::Registry &, MeshStore::Record &, std::span<const uint32_t> removed, std::span<const LodClusterRun> added, std::span<const uint32_t> touched);
-// Records the refits depth by depth, deepest first, with every owner's nodes at a depth in one dispatch.
-// A node at a depth reads only its children's bounds, which the deeper dispatches write first.
+// Refit deepest levels first in one dispatch per depth across owners.
 void RecordLodNodeRefits(state::Registry &, mtl::ComputeChain &, std::span<const LodNodeRefit>);

@@ -26,19 +26,19 @@ constexpr std::array Passes{
     TiledPass{MeshPass::WeldBlockPrefix, PerJob},
     TiledPass{MeshPass::WeldScan, Blocks},
     TiledPass{MeshPass::WeldEmit, Vertices},
-    // The corners rewrite before the compaction moves the positions they no longer point at.
+    // Remap corners before compacting positions.
     TiledPass{MeshPass::WeldRemapCorners, Corners},
     TiledPass{MeshPass::WeldCompact, Vertices},
     TiledPass{MeshPass::WeldWriteBack, Vertices},
 };
 
-// Words each key channel takes per vertex, matching the arena element the weld reads it from.
+// Match key width per vertex to the channel's arena element.
 constexpr uint32_t PositionWords{sizeof(vec3) / sizeof(uint32_t)};
 constexpr uint32_t DeformWords{sizeof(BoneDeformVertex) / sizeof(uint32_t)};
 constexpr uint32_t MorphWords{sizeof(MorphTargetVertex) / sizeof(uint32_t)};
 constexpr uint32_t TangentWords{sizeof(vec3) / sizeof(uint32_t)};
 
-// Probing stays short at a load factor below three quarters.
+// Keep load below three quarters to limit probes.
 uint32_t TableSize(uint32_t count) { return std::bit_ceil(count + count / 2u + 1u); }
 
 struct WeldChannels {
@@ -81,7 +81,6 @@ void SubmitChunk(state::Registry &r, std::span<const WeldTarget> chunk, mtl::Com
         const uint32_t count = vertices.Count;
         const uint32_t table_size = TableSize(count), marks = count + 1;
         const uint32_t block_count = TileCount(marks, BlockElements);
-        // The scratch runs follow the order ScratchWords sizes them in.
         const uint32_t table_offset = batch.AllocateScratch(ScratchWords(count, channels));
         const uint32_t slot_offset = table_offset + table_size;
         const uint32_t flags_offset = slot_offset + count;
@@ -130,7 +129,7 @@ void SubmitChunk(state::Registry &r, std::span<const WeldTarget> chunk, mtl::Com
     for (uint32_t i = 0; i < chunk.size(); ++i) {
         const auto &job = batch.Jobs[i];
         const uint32_t welded = scratch[job.FlagsOffset + job.Count];
-        // The compacted tangent deltas go back to the host channel a glTF export reads them from.
+        // Return compacted tangent deltas to the host for glTF export.
         if (job.TangentOffset != InvalidOffset) {
             auto &deltas = *chunk[i].MorphTangentDeltas;
             deltas.resize(size_t(job.TargetCount) * welded);
@@ -154,7 +153,7 @@ void WeldMeshesNow(state::Registry &r, std::span<const WeldTarget> targets) {
     const auto split = ChunkByScratch(uint32_t(work.size()), ScratchWordBudget, [&](uint32_t i) {
         return ScratchWords(meshes.Arenas().Vertices.Count(meshes.Get(work[i].StoreId).Vertices), Channels(meshes, work[i]));
     });
-    // Every chunk writes over the same scratch, so a many-mesh batch takes no fresh allocation per submit.
+    // Reuse scratch across chunks to avoid allocation per submission.
     mtl::ComputeChain chain{meshes.BufferContext()};
     Batch batch{chain.Scratch, split.WidestWords};
     for (const auto chunk : split.Chunks) SubmitChunk(r, std::span{work}.subspan(chunk.Offset, chunk.Count), chain, batch);

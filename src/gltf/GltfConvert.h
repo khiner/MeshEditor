@@ -11,8 +11,8 @@ using ExtrasMap = std::map<uint64_t, std::string>;
 
 inline uint64_t ExtrasKey(uint32_t category, size_t idx) { return (uint64_t(category) << 32) | uint64_t(idx); }
 
-// MeshEditor's vertex attributes of a triangle mesh's shading, which a load takes in place of deriving it from the normals.
-// Sharpness holds at each corner whether its face is flat and whether the edge to it from the previous corner is sharp, and the offset holds its custom normal.
+// Import explicit shading attributes before deriving shading from normals.
+// Each corner records face flatness, incoming edge sharpness and a custom normal offset.
 inline constexpr std::string_view HeldSharpnessAttribute{"_MESHEDITOR_SHARPNESS"}, HeldNormalOffsetAttribute{"_MESHEDITOR_NORMAL_OFFSET"};
 
 inline MimeType ToMimeType(fastgltf::MimeType m) {
@@ -25,7 +25,7 @@ inline MimeType ToMimeType(fastgltf::MimeType m) {
         default: return MimeType::None;
     }
 }
-// None for a type glTF does not hold.
+// Return an empty result for unsupported glTF types.
 inline fastgltf::MimeType FromMimeType(MimeType m) {
     switch (m) {
         case MimeType::JPEG: return fastgltf::MimeType::JPEG;
@@ -46,7 +46,7 @@ inline MaterialAlphaMode ToAlphaMode(fastgltf::AlphaMode m) { return MaterialAlp
 inline fastgltf::AlphaMode FromAlphaMode(MaterialAlphaMode m) { return fastgltf::AlphaMode(uint8_t(m)); }
 
 static_assert(uint8_t(fastgltf::CombineMode::Average) == uint8_t(PhysicsCombineMode::Average) && uint8_t(fastgltf::CombineMode::Minimum) == uint8_t(PhysicsCombineMode::Minimum) && uint8_t(fastgltf::CombineMode::Maximum) == uint8_t(PhysicsCombineMode::Maximum) && uint8_t(fastgltf::CombineMode::Multiply) == uint8_t(PhysicsCombineMode::Multiply));
-// fastgltf parses an unrecognized combine string as Invalid, which reads as the spec default.
+// Treat fastgltf's Invalid combine mode as the spec default.
 inline PhysicsCombineMode ToCombineMode(fastgltf::CombineMode m) { return m == fastgltf::CombineMode::Invalid ? PhysicsCombineMode::Average : PhysicsCombineMode(uint8_t(m)); }
 inline fastgltf::CombineMode FromCombineMode(PhysicsCombineMode m) { return fastgltf::CombineMode(uint8_t(m)); }
 
@@ -92,7 +92,7 @@ inline TextureWrap ToWrap(fastgltf::Wrap w) {
         case fastgltf::Wrap::Repeat: return TextureWrap::Repeat;
     }
 }
-// glTF has no clamp to black, so it becomes clamp to edge.
+// Approximate clamp to black with glTF clamp to edge.
 inline fastgltf::Wrap FromWrap(TextureWrap w) {
     switch (w) {
         case TextureWrap::ClampToEdge:

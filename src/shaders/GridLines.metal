@@ -39,7 +39,6 @@ fragment OverlayTargets GridLinesFragment(
     SCENE_ARGS
 ) {
     const Scene scene{bindless, view, theme, workspace};
-    // The pixels the scene surface hides skip the grid pattern.
     const float opacity = OverlayOpacity(scene, in.Position.xy, OverlayDepth(scene, in.Position.z));
     if (opacity <= 0.0f) discard_fragment();
     constant DerivedThemeColors &derived = scene.Theme.Derived;

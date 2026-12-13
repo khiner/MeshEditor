@@ -15,8 +15,7 @@ const boost::ut::suite State = [] {
         static_assert(state::Shown<Name> && !state::Shown<Selected>);
         state::Registry r;
         std::mt19937 rng{173};
-        // Each live entity's own name, its base, and whether it is selected.
-        // An entity with a base is an entity of a block, and the blocks list each block's first slot.
+        // Model each live entity's own name, base and selection and identify blocks by first slot.
         struct Held {
             std::optional<std::string> Name;
             state::Entity Base{state::Null};
@@ -25,14 +24,14 @@ const boost::ut::suite State = [] {
         std::map<state::Entity, Held> model;
         std::vector<state::Entity> dead;
         std::vector<uint32_t> blocks;
-        // The name an entity holds: its own, or else the one its base holds.
+        // Prefer a local name over the base name.
         const auto shown = [&](state::Entity e) -> std::optional<std::string> {
             for (auto at = model.find(e); at != model.end(); at = model.find(at->second.Base)) {
                 if (at->second.Name) return at->second.Name;
             }
             return {};
         };
-        // The name each entity holds according to the events it received, checked as each arrives.
+        // Verify the effective name after each event.
         static std::map<state::Entity, std::string> notified;
         static bool consistent, ordered;
         notified.clear();
@@ -40,7 +39,7 @@ const boost::ut::suite State = [] {
         r.on_construct<Name, [](state::Registry &r, state::Entity e) {
             const auto *name = r.try_get<Name>(e);
             consistent &= name && !notified.contains(e);
-            // An entity is notified of a value it shows after its base.
+            // Notify the base before entities inheriting its value.
             if (const auto base = r.BaseOf(e); base != state::Null && !r.stores<Name>(e)) ordered &= notified.contains(base);
             if (name) notified[e] = name->Value;
         }>(state::Observes::Shown);
@@ -55,12 +54,10 @@ const boost::ut::suite State = [] {
             notified.erase(e);
         }>(state::Observes::Shown);
         const auto pick = [&] { return std::next(model.begin(), rng() % model.size())->first; };
-        // A document entity, or null for none.
         const auto pick_document = [&] {
             const auto e = pick();
             return state::IsDerived(e) ? state::Null : e;
         };
-        // The block's entities leave the model and its slots die.
         const auto destroy_block = [&](uint32_t first) {
             const auto &block = r.BlockAt(first);
             for (uint32_t k = 0; k < block.Bases.size(); ++k) {
@@ -101,7 +98,6 @@ const boost::ut::suite State = [] {
                     r.remove<Selected>(e);
                     break;
                 case 4: {
-                    // A block of up to three document bases or none, repeated up to three times.
                     if (model.size() >= 48) break;
                     std::vector<state::Entity> bases;
                     for (auto n = 1 + rng() % 3; n--;) bases.push_back(rng() % 4 ? pick_document() : state::Null);
@@ -121,7 +117,6 @@ const boost::ut::suite State = [] {
                     break;
                 }
                 case 6: {
-                    // A new document entity stores the values a document entity stores.
                     if (state::IsDerived(e) || model.size() >= 48) break;
                     const auto stored = r.create();
                     r.StoreShownValues(stored, e);
@@ -148,8 +143,7 @@ const boost::ut::suite State = [] {
                     }
                     break;
                 case 11: {
-                    // A base that dies leaves the entities of its blocks showing nothing through its index, which a new entity may take.
-                    // The base can die with another document entity in one batch.
+                    // Deleting a base must prevent inheritance through a reused index, including during batch removal.
                     const auto base = held.Base;
                     if (!model.contains(base) || rng() % 2) break;
                     std::vector doomed{base};
@@ -162,7 +156,7 @@ const boost::ut::suite State = [] {
                     break;
                 }
                 case 12:
-                    // The document entity loses every value, and keeps the entities showing its values.
+                    // Removing all values must preserve the base relationship.
                     if (rng() % 2 || state::IsDerived(e)) break;
                     held = {};
                     r.RemoveComponents(std::span{&e, 1u});
@@ -170,7 +164,7 @@ const boost::ut::suite State = [] {
             }
             if (step % 40) continue;
             expect(consistent && ordered);
-            // The entities showing the entity's values, which a base that died lists no more.
+            // Drop reverse references when the base dies.
             const auto showing_listed = [&](state::Entity e) {
                 std::vector<state::Entity> showing, expected;
                 r.ForEachShowing(e, [&](uint32_t page, uint32_t mask) {
@@ -208,7 +202,7 @@ const boost::ut::suite State = [] {
                 expect(showing_listed(e));
             }
             expect(seen.size() == holding && stored.size() == storing);
-            // A Derived id names a live entity of a block again once its slot's generations wrap.
+            // A Derived ID can identify another block entity after generation wrap.
             for (const auto e : dead) {
                 if (!state::IsDerived(e) || !model.contains(e)) expect(!r.valid(e) && !r.try_get<Name>(e) && !notified.contains(e) && showing_listed(e));
             }
@@ -276,7 +270,7 @@ const boost::ut::suite State = [] {
             expect(!r.get<Name>(e).Value.empty());
             r.remove<Selected>(e);
         }>();
-        // A value whose table was first used later observes the values of earlier tables.
+        // Later-bound tables can still observe earlier tables' values during removal.
         r.on_destroy<Active, [](state::Registry &r, state::Entity e) { expect(r.all_of<Name, Selected>(e)); }>();
         for (uint32_t i = 0; i < entities.size(); ++i) {
             if (i < 96u || i % 3u == 0u) {

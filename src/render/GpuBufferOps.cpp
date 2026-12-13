@@ -212,7 +212,7 @@ void GpuBuffers::EnsureMeshletVisibilityCapacity(
     const auto instance_count = GpuInstanceSlots.Count<uint32_t>();
     // Classification also covers the visible entries a silhouette cull filters.
     const auto block_count = (visible_count + MeshletCullBlockSize - 1u) / MeshletCullBlockSize;
-    // A traversal level contains each drawing instance's live nodes at most once, and the final level emits at most one work range per entry.
+    // Count each instance's live nodes at most once per level and emit at most one range per final entry.
     const auto frontier_count = std::max<uint64_t>(work_node_count, instance_count);
     const auto frontier_block_count = (frontier_count + MeshletCullBlockSize - 1u) / MeshletCullBlockSize;
     MeshletWorkRanges.SetCount<MeshletWorkRange>(work_node_count);

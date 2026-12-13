@@ -43,7 +43,7 @@ enum class PositionEditOp : uint32_t {
     RelaxEdgeLoops,
     Transform,
     Attribute,
-    // Places each vertex from its position along the Input direction by Factor and the SecondInput direction by SecondFactor.
+    // Displace vertices by Input × Factor + SecondInput × SecondFactor.
     Place,
 };
 
@@ -62,23 +62,23 @@ struct VertexPositionEditPushConstants {
     SlotOffset Parameters;
     uint32_t ChainCount DEFAULT();
     PositionEditOp Operation DEFAULT(PositionEditOp::Copy);
-    NamedAttributeRef Input DEFAULT(); // A vertex attribute of the per-vertex input, a vec3 for Attribute and Place and a float factor otherwise, or none to read Factor
-    NamedAttributeRef SecondInput DEFAULT(); // A Place edit's vec3 vertex attribute of its second direction
+    NamedAttributeRef Input DEFAULT(); // Read vec3 for Attribute and Place, a float for other modes or Factor without an attribute.
+    NamedAttributeRef SecondInput DEFAULT();
     float SecondFactor DEFAULT();
 };
 
-// One record's edited vertices: the listing pass writes every live vertex of Blocks into Handles, and the write pass stores each handle's position from Positions.
+// List live handles from Blocks before updating their positions from Positions.
 struct EditedVerticesJob {
     DomainBlocks Blocks DEFAULT();
     SlotOffset Handles DEFAULT(), Positions DEFAULT();
-    SlotOffset VertexTable DEFAULT(); // The record's vertex table run
+    SlotOffset VertexTable DEFAULT();
     uint32_t Count DEFAULT();
     uint32_t VertexSlot DEFAULT(InvalidSlot);
 };
-// Each tile of the listing pass is one vertex block of a job, and each tile of the write pass EditedVerticesTile of its handles.
+// Allocate one tile per vertex block for listing and per EditedVerticesTile handles for writing.
 GPU_CONSTANT uint32_t EditedVerticesTile = 256u;
 
-// A gather whose per-vertex input is the first output of the call's program at each vertex, one thread per listed vertex in tiles of JobTileThreads.
+// Use the first program output per listed vertex with one thread per vertex.
 struct OpPositionsJob {
     VertexPositionEditPushConstants Edit;
     OpCall Call DEFAULT();

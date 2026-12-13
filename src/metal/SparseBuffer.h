@@ -11,14 +11,12 @@ class CommandBuffer;
 
 namespace mtl {
 // CPU and GPU virtual ranges map the same placement-heap pages.
-// The CPU range covers the device's buffer length limit, and the GPU range covers at least FirstGpuAddressBytes.
-// Growing past the GPU range replaces it once with one as large as the CPU range, which maps the same pages.
-// The replaced address unmaps in the next mapping update, after its committed readers complete.
+// Reserve the device limit on the CPU and at least FirstGpuAddressBytes on the GPU.
+// On overflow, remap the same pages into a GPU range as large as the CPU range.
 inline constexpr uint64_t FirstGpuAddressBytes = 1ull << 30;
 struct SparseBuffer {
     SparseBuffer(const Context &, uint64_t virtual_bytes);
-    // A read-only clone of `source` spans its resident pages, maps each page at its increasing logical index and has no CPU view.
-    // Its other pages stay unmapped.
+    // Map read-only clone pages at increasing logical indices without a CPU view and leave other pages unmapped.
     SparseBuffer(const std::shared_ptr<SparseBuffer> &source, std::span<const uint32_t> indices, std::span<const PhysicalPageRef> pages);
     ~SparseBuffer();
     SparseBuffer(const SparseBuffer &) = delete;
@@ -31,7 +29,7 @@ struct SparseBuffer {
     const Context &Ctx;
     NS::SharedPtr<MTL::Buffer> Gpu;
     uint64_t VirtualBytes{}, CpuAddress{}, ResidentBytes{}, CpuVirtualBytes{};
-    // The unmapped addresses of this buffer's released clones, which its next clones take.
+    // Retain unmapped addresses for reuse by future clones.
     std::vector<NS::SharedPtr<MTL::Buffer>> CloneAddresses;
 
 private:

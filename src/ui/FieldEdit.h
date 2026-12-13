@@ -1,11 +1,8 @@
 #pragma once
 
-// Wrap ImGui field controls in one action gesture per edit.
-// Edit{R} targets the active entity and applies Alt-modified edits to the selection.
-// Edit{R, E} targets E explicitly.
-// PatchEdit{value} patches edits onto the active entity.
-// ValueEdit{value} edits the supplied value in place.
-// DrawFields<C>(editor) draws every field of C through an editor from its Specs table.
+// Record one gesture per field edit.
+// Edit{R} targets the active entity or the selection with Alt, and Edit{R, E} targets E.
+// PatchEdit{value} patches the active entity and ValueEdit{value} edits in place.
 
 #include "Variant.h"
 #include "action/Build.h"
@@ -40,32 +37,30 @@ inline bool DragFloat4(const char *label, float *v, float speed = 1.f, float lo 
 // Apply Alt-modified drags as per-entity deltas and other Alt-modified edits as copied values.
 action::Target TargetFromAlt(bool delta_capable = false);
 
-// Keying state of a field on its entity, or nothing for a field channels cannot animate there.
+// Return no keying state for fields unavailable to animation on this entity.
 std::optional<animation::ChannelState> QueryKey(const state::Registry &, state::Entity, const ChannelTarget &);
 
-// The hovered field or item. Every pointer refers to static storage.
+// Pointers to hovered item details have static lifetime.
 struct FieldInfo {
     const char *Label{}, *Path{}, *Type{}, *Help{}, *Status{};
     const FieldSpec *Spec{};
     bool Selection{}; // Alt applies the edit to every selected entity
     std::optional<animation::ChannelState> Key{};
 };
-inline FieldInfo Hovered{}; // The field or described item under the mouse
+inline FieldInfo Hovered{};
 inline void Describe(const char *label, const char *help) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) Hovered = {.Label = label, .Help = help};
 }
 
 namespace detail {
 inline bool CompositeGestureOpen{false};
-// The keying state and selection scope of the field being run.
 inline std::optional<animation::ChannelState> RunKey{};
 inline bool RunSelection{false};
 
-// Commits, cancels, or continues the gesture of the last item, returning the target to stage a change with.
-// Returns nothing when the change is not staged.
+// Continue, cancel or commit the last item's gesture and return a target only for staged changes.
 std::optional<action::Target> FieldGesture(bool changed, bool selection, bool delta_capable);
 
-// The channel target of the field Ms... walks to, or a zero-count target for a field channels cannot animate.
+// Return a zero-count target for fields unavailable to animation.
 template<auto... Ms>
 ChannelTarget Channel() {
     if constexpr (animation::KeyableField<action::detail::last_field<Ms...>>) {
@@ -75,15 +70,15 @@ ChannelTarget Channel() {
 }
 } // namespace detail
 
-// Tints the widgets drawn while alive by the field's channel state: green animated, yellow keyed on this frame, orange changed.
+// Tint animated fields green, current keys yellow and changed values orange within this scope.
 struct KeyTint {
     explicit KeyTint(const std::optional<animation::ChannelState> &);
     ~KeyTint();
     int Pushed{0};
 };
 
-// Draws the keying decorator beside the last item: a dot for no channel, a diamond for a channel, filled for a key on this frame.
-// Clicking keys or unkeys the field at the current frame, on the active entity as OnActive and on any other entity by identity.
+// Show a dot for no channel, a diamond for a channel and a filled diamond for a key at this frame.
+// Click to toggle a key using OnActive for the active entity or the specific identity otherwise.
 void KeyDecorator(const state::Registry &, state::Entity, const ChannelTarget &, const animation::ChannelState &);
 inline void KeyDecorator(const state::Registry &r, state::Entity entity, const ChannelTarget &target) {
     if (const auto state = QueryKey(r, entity, target)) KeyDecorator(r, entity, target, *state);
@@ -92,8 +87,7 @@ inline void KeyDecorator(const state::Registry &r, state::Entity entity, const C
 void FieldPromotionMenu(const state::Registry &, const graph::PromotedField &);
 
 namespace detail {
-// Runs `widget` over `v` and stages its change in the item's gesture through `emit(scope, v)`.
-// A field with a channel target is tinted by its keying state on `entity` and followed by its keying decorator.
+// Stage widget changes through emit(scope, v) and apply keying colors and controls to animated targets.
 bool RunField(state::Registry &r, state::Entity entity, const ChannelTarget &channel, auto v, auto widget, bool selection, bool delta_capable, auto emit, const graph::PromotedField *promoted = nullptr) {
     const auto state = channel.Count ? QueryKey(r, entity, channel) : std::nullopt;
     RunKey = state;
@@ -109,7 +103,6 @@ bool RunField(state::Registry &r, state::Entity entity, const ChannelTarget &cha
 }
 } // namespace detail
 
-// Records the last item's gesture: a drag finishes on release, and a widget that changes without staying active finishes at once.
 inline void NoteGesture(bool edited, bool &changed, bool &finished) {
     changed |= edited;
     finished |= ImGui::IsItemDeactivatedAfterEdit() || (edited && !ImGui::IsItemActive());
@@ -148,7 +141,7 @@ consteval ImGuiDataType ImGuiDt() {
     else static_assert(false, "ImGuiDt: unsupported scalar type");
 }
 
-// The number conversion, from the spec's Format or its Digits, followed by its unit symbol, so a 3-digit meter value prints as "%.3f m".
+// Append the unit symbol to Format or the conversion derived from Digits, such as "%.3f m".
 template<typename C> std::array<char, 24> NumberFormat(const FieldSpec &spec) {
     std::array<char, 24> out{};
     const auto *symbol = UnitSymbol(spec.Unit).data();
@@ -181,7 +174,7 @@ template<typename F>
 inline constexpr bool DrawableField = std::is_arithmetic_v<F> || std::is_enum_v<F> || action::VectorField<F> || std::same_as<F, quat>;
 template<typename T> inline constexpr bool DrawableField<std::optional<T>> = DrawableField<T>;
 
-// Edits a rotation in the representation the widget last showed: a quaternion, XYZ Euler degrees, or an axis and angle.
+// Preserve the last rotation representation (quaternion, XYZ Euler degrees or axis-angle).
 inline bool RotationWidget(const char *label, quat &rotation) {
     using namespace ImGui;
     auto *storage = GetStateStorage();
@@ -193,7 +186,7 @@ inline bool RotationWidget(const char *label, quat &rotation) {
     SameLine();
     TextUnformatted(label);
     auto ui = ToUiVariant(rotation, size_t(mode));
-    // A drag keeps editing the stored numbers, keyed by index, rather than the round trip through the rotation.
+    // Retain indexed input values during a drag to avoid rotation conversion errors.
     const auto numbers = [&](auto &&f) {
         std::visit([&](auto &v) {
             for (int i = 0; i < int(sizeof(v.Value) / sizeof(float)); ++i) f(value_key + ImGuiID(i), v.Value[i]);
@@ -228,7 +221,7 @@ inline bool RotationWidget(const char *label, quat &rotation) {
     return changed;
 }
 
-// Draws a combo over an enumerated field's labels for a value held as its unsigned integer.
+// Display enum labels for an unsigned integer value.
 template<std::unsigned_integral V>
 bool DrawChoice(const char *label, V &v, std::span<const uint32_t> values, std::span<const char *const> labels) {
     auto i = int(std::ranges::find(values, uint32_t(v)) - values.begin());
@@ -237,7 +230,7 @@ bool DrawChoice(const char *label, V &v, std::span<const uint32_t> values, std::
     return true;
 }
 
-// An enum without enumerators edits as its underlying integer, a radian field in degrees, and an optional field behind a presence checkbox.
+// Edit empty enums as integers, radians in degrees and optional values with a presence checkbox.
 template<typename F>
 bool DrawField(const char *label, F &v, const FieldSpec &spec) {
     if constexpr (OptionalTraits<F>::Is) {
@@ -275,7 +268,6 @@ bool DrawField(const char *label, F &v, const FieldSpec &spec) {
         ImGui::EndGroup();
         return changed;
     } else if constexpr (std::same_as<F, mat3> || std::same_as<F, mat4>) {
-        // A matrix edits one row per line, labeled on its first.
         constexpr int N = std::same_as<F, mat3> ? 3 : 4;
         ImGui::PushID(label);
         ImGui::BeginGroup();
@@ -315,7 +307,7 @@ bool DrawField(const char *label, F &v, const FieldSpec &spec) {
         const char *format = number_format.data();
         const bool slider = spec.Widget == FieldWidget::Slider || (spec.Widget == FieldWidget::Auto && spec.HasMin() && spec.HasMax());
         const ImGuiSliderFlags scale = spec.Scale == FieldScale::Logarithmic ? ImGuiSliderFlags_Logarithmic : ImGuiSliderFlags_None;
-        // A soft range spans the slider, and a typed value outside it is clamped to the hard range.
+        // Sliders use soft bounds and typed values use hard bounds.
         if (spec.HasSoftRange() && spec.Widget == FieldWidget::Auto && !radians) {
             const auto soft_lo = C(spec.SoftMin), soft_hi = C(spec.SoftMax);
             if (!ImGui::SliderScalarN(label, ImGuiDt<C>(), &v, action::Components<F>, &soft_lo, &soft_hi, format, scale)) return false;
@@ -349,7 +341,7 @@ void ActionField(const char *label, T value, auto make_action, const FieldSpec &
     if (interactive && detail::FieldGesture(changed, false, false)) action::Emit(make_action(value), action::Phase::Stage);
 }
 
-// Widgets over an editor's Run<Ms...>(widget, delta_capable), which reads the field, runs the widget, and stages a change.
+// Provide Run<Ms...>(widget, delta_capable) to read a field and stage widget changes.
 template<auto... Prefix>
 struct FieldWidgets {
     template<auto... Ms> using Field = action::detail::last_field<Prefix..., Ms...>;
@@ -407,7 +399,6 @@ struct Edit : FieldWidgets<Prefix...> {
     state::Registry &R;
     std::optional<state::Entity> E;
 
-    // Return an editor with additional nested field members.
     template<auto... More>
     Edit<Prefix..., More...> Sub() const { return {R, E}; }
 
@@ -415,7 +406,7 @@ struct Edit : FieldWidgets<Prefix...> {
         static_assert(action::Updatable<C>);
         return E ? *E : action::ActiveUpdateTarget(R, state::Key<C>());
     }
-    // The target an edit records: the gesture's target for an active-entity editor, otherwise the entity.
+    // Record the gesture target for active-entity edits and the specified entity otherwise.
     action::Target Recorded(action::Target gesture) const {
         return E ? action::Target{*E} : gesture;
     }
@@ -426,7 +417,6 @@ struct Edit : FieldWidgets<Prefix...> {
         return ReadChain<Prefix..., Ms...>(R.template get<const C>(ReadFrom<C>()));
     }
 
-    // Run a widget over the field and stage its change in the item's gesture.
     template<auto... Ms>
     bool Run(auto widget, bool delta_capable = false) {
         using Field = action::detail::last_field<Prefix..., Ms...>;
@@ -440,7 +430,6 @@ struct Edit : FieldWidgets<Prefix...> {
         );
     }
 
-    // Write a value the caller has already produced (e.g. from a bitmask widget, optional toggle).
     template<auto... Ms>
     void Set(action::detail::last_field<Prefix..., Ms...> value) const {
         action::Emit(action::UpdateOf<Prefix..., Ms...>(Recorded(TargetFromAlt(false)), std::move(value)));
@@ -480,7 +469,7 @@ struct PatchEdit : FieldWidgets<Prefix...> {
     void Set(action::detail::last_field<Prefix..., Ms...> value) const { action::Emit(Action<Ms...>(std::move(value))); }
 };
 
-// Edits fields of `Value` in place, accumulating whether any changed, and whether a gesture finished when `finished` is given.
+// Report any in-place change and optionally whether a gesture finished.
 template<typename T, auto... Prefix>
 struct ValueEdit : FieldWidgets<Prefix...> {
     ValueEdit(T &value, bool &changed, bool *finished = nullptr) : Value{value}, Changed{changed}, Finished{finished} {}
@@ -511,11 +500,11 @@ struct ValueEdit : FieldWidgets<Prefix...> {
 };
 template<typename T> ValueEdit(T &, bool &, bool * = nullptr) -> ValueEdit<T>;
 
-// A type with its own editor draws through `DrawEditor(editor, std::type_identity<T>{})`, declared in the type's namespace.
+// Declare DrawEditor(editor, std::type_identity<T>{}) in T's namespace to customize editing.
 template<typename T>
 concept HasEditor = requires(ValueEdit<T> &e) { DrawEditor(e, std::type_identity<T>{}); };
 
-// Draws every field of C except the Skip members through the editor, in declaration order.
+// Draw fields from Specs in declaration order except for Skip members.
 template<typename C, auto... Skip> void DrawFields(auto &&e);
 
 namespace detail {

@@ -1,4 +1,3 @@
-# Each production source has one owner, shared by the app and tests.
 add_library(mesheditor_headers INTERFACE)
 target_include_directories(mesheditor_headers INTERFACE "${CMAKE_SOURCE_DIR}/src")
 target_include_directories(mesheditor_headers SYSTEM INTERFACE
@@ -16,7 +15,7 @@ target_include_directories(mesheditor_serialization SYSTEM INTERFACE "${CMAKE_SO
 target_compile_definitions(mesheditor_serialization INTERFACE ZPP_BITS_AUTODETECT_MEMBERS_MODE=1)
 
 function(mesheditor_compile_policy target)
-    # metal-cpp releases an empty NS::SharedPtr through a null pointer, and without -fno-delete-null-pointer-checks the compiler drops code beside one.
+    # Keep -fno-delete-null-pointer-checks to prevent LLVM from deleting code around metal-cpp's release of a null NS::SharedPtr.
     target_compile_options(${target} PRIVATE
         -Wall -Wextra -Wno-missing-field-initializers -Wno-missing-designated-field-initializers -Wno-elaborated-enum-base -fno-rtti -fno-delete-null-pointer-checks -O2)
     set_target_properties(${target} PROPERTIES CXX_STANDARD 26 OBJCXX_STANDARD 26)
@@ -44,8 +43,8 @@ mesheditor_library(mesheditor_support src/File.cpp src/Paths.cpp src/Compress.cp
 target_include_directories(mesheditor_support SYSTEM PRIVATE lib/basis_universal/zstd)
 target_link_libraries(mesheditor_support PRIVATE basisu_transcoder)
 
-# Stage.swift is the one Swift source, reached from C++ through the C functions of StageApi.h.
-# Executables load its dylib, with USDKit and the Swift runtime, at the first call into it.
+# C++ calls Stage.swift through StageApi.h.
+# The first call loads the dylib, USDKit and the Swift runtime.
 add_library(MeshEditorUsdSwift SHARED src/usd/Stage.swift)
 target_compile_options(MeshEditorUsdSwift PRIVATE -O -parse-as-library -disable-bridging-pch -import-objc-header "${CMAKE_SOURCE_DIR}/src/usd/StageApi.h")
 set_target_properties(MeshEditorUsdSwift PROPERTIES Swift_LANGUAGE_VERSION 5)
@@ -207,7 +206,7 @@ mesheditor_library(MeshEditorPhysics
     src/physics/RbpShape.cpp
 )
 
-# The same LLVM vector-growth miscompile worked around by RBP affects collider cooking.
+# Collider cooking triggers the same LLVM miscompile during vector growth as RigidBodyPhysics.
 set_source_files_properties(src/physics/PhysicsSystem.cpp src/physics/RbpShape.cpp PROPERTIES COMPILE_OPTIONS -O1)
 
 mesheditor_library(MeshEditorAudio
@@ -346,8 +345,7 @@ target_link_libraries(MeshEditorEditor PRIVATE "-framework AVFoundation" "-frame
 target_link_libraries(MeshEditorPlatform PUBLIC MeshEditorMetal PRIVATE "-framework AppKit" "-framework UniformTypeIdentifiers" "-framework GameController")
 target_link_libraries(MeshEditorUi PUBLIC MeshEditorEditor MeshEditorPlatform mesheditor_implot PRIVATE lunasvg)
 target_include_directories(MeshEditorUi SYSTEM PUBLIC lib/imspinner)
-# Only these sources include action/Action.h, the variant over every domain's actions.
+# Limit recompilation of the full action variant in action/Action.h to these files.
 set_source_files_properties(src/project/ProjectActions.cpp src/project/HistoryUi.cpp PROPERTIES COMPILE_DEFINITIONS MESHEDITOR_FULL_ACTION)
 set_source_files_properties(src/FileDialog.mm src/MacPlatform.mm src/VideoRecorder.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 set_property(SOURCE src/project/Sessions.cpp APPEND PROPERTY COMPILE_DEFINITIONS RESTORE_SESSION_RETAIN=${RESTORE_SESSION_RETAIN})
-

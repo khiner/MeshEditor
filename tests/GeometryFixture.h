@@ -10,7 +10,6 @@
 #include <boost/ut.hpp>
 #include <print>
 
-// A registry with a mesh store on a Metal context and no editor, for headless geometry operations.
 struct GeometryFixture {
     NS::SharedPtr<NS::AutoreleasePool> Pool{NS::TransferPtr(NS::AutoreleasePool::alloc()->init())};
     mtl::Gpu Gpu;

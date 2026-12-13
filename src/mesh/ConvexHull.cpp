@@ -24,7 +24,6 @@ std::vector<std::vector<std::vector<uint32_t>>> ConvexHulls(state::Registry &r, 
         scratch.Buffer.Update(std::as_bytes(std::span{set_records}), uint64_t(job.SetRecords) * sizeof(uint32_t));
         std::ranges::fill(scratch.GetMutable({job.PointFace, points}), HullPointUnassigned);
     }
-    // Each pass takes the job as it stands when the pass records.
     const auto propose = [&] {
         scratch.GetMutable({job.Proposals, 1u})[0] = 0u;
         chain.Threads(pipelines[MeshPass::HullPropose], job, points);
@@ -77,7 +76,7 @@ std::vector<std::vector<std::vector<uint32_t>>> ConvexHulls(state::Registry &r, 
     profile::RecordCounter("HullRounds", rounds);
     const auto set_records = ReadScratch<HullSet>(chain, job.SetRecords, sets);
     const auto hull_faces = ReadScratch<HullFace>(chain, job.Current, job.Faces);
-    // A planar set's lateral faces hold its apex, and their other two vertices in order are the plane hull's edges, which chain into its polygon.
+    // Remove the apex from each lateral face to recover oriented edges of the planar hull.
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> edges(sets);
     for (uint32_t f = 0u; f < job.Faces; ++f) {
         const auto &face = hull_faces[f];

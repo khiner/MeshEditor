@@ -8,7 +8,7 @@
 #include <vector>
 
 namespace action::selection {
-// An action with a placement acts on that placement of the graph of the geometry the object draws, in place of the object.
+// Target the specified placement instead of its object.
 struct Select {
     state::Entity Entity;
     uint32_t Placement{InvalidOffset};
@@ -17,7 +17,7 @@ struct ToggleSelected {
     state::Entity Entity;
     uint32_t Placement{InvalidOffset};
 };
-// `Part`/`Additive` describe an optional sub-part merged after the selection state is established.
+// Merge optional subparts after establishing selection.
 struct SelectBone {
     state::Entity Entity;
     std::optional<BoneSel> Part{};
@@ -65,7 +65,7 @@ struct ApplyTreeSelection {
     }
 };
 
-// The selection that replaces the current one with the nodes, bones through their bone tags, and makes `active` the active one, or keeps the active one for null.
+// Use bone tags for bones and preserve the active node for null `active`.
 ApplyTreeSelection SelectNodes(const state::Registry &, std::vector<state::Entity> nodes, state::Entity active);
 
 using Action = std::variant<

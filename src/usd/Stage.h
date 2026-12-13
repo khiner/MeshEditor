@@ -1,8 +1,6 @@
 #pragma once
 
-// A view of any USD stage with no schema knowledge.
-// Handles borrow their stage and are used on the stage's thread.
-// A fetched `Array` is readable on any thread.
+// Use borrowed handles only on the stage thread and fetched arrays on any thread.
 
 #include "usd/StageApi.h"
 
@@ -20,7 +18,7 @@
 namespace usd {
 using Storage = UsdStorage;
 using Specifier = UsdSpecifier;
-// A time code, with no value for the default time.
+// Empty denotes default time.
 using Time = std::optional<double>;
 
 // Element types in OpenUSD's layout.
@@ -102,7 +100,6 @@ USD_ELEMENT(AssetPath, Asset)
 USD_ELEMENT(PathExpression, PathExpression)
 #undef USD_ELEMENT
 
-// The usda type name of each storage type, indexed by the storage type.
 inline constexpr std::array<std::string_view, UsdStorageUnsupported + 1> StorageNames{
     "bool", "uchar", "int", "uint", "int64", "uint64", "half", "float", "double", "timecode",
     "int2", "int3", "int4", "half2", "half3", "half4", "float2", "float3", "float4", "double2", "double3", "double4",
@@ -110,10 +107,8 @@ inline constexpr std::array<std::string_view, UsdStorageUnsupported + 1> Storage
     "string", "token", "token", "asset", "pathExpression", "dictionary", ""
 };
 
-// Element types read as bytes in their storage layout.
 template<typename T>
 concept Flat = UsdStorageSize(StorageOf<T>) == sizeof(T) && sizeof(T) > 0;
-// Element types read one element at a time.
 template<typename T>
 concept Text = StorageOf<T> == UsdStorageString || StorageOf<T> == UsdStorageToken || StorageOf<T> == UsdStorageAsset || StorageOf<T> == UsdStoragePathExpression;
 template<typename T>
@@ -125,14 +120,12 @@ static_assert(Flat<Float2> && Flat<Float3> && Flat<Float4> && Flat<Double2> && F
 static_assert(Flat<Quath> && Flat<Quatf> && Flat<Quatd> && Flat<Matrix2d> && Flat<Matrix3d> && Flat<Matrix4d>);
 static_assert(Text<std::string> && Text<Token> && Text<AssetPath> && Text<PathExpression>);
 
-// The storage type of a value type name such as `point3f[]`.
 struct ValueType {
     Storage Type{UsdStorageUnsupported};
     bool IsArray{false};
 };
 ValueType TypeOfName(std::string_view);
 
-// A value of any storage type.
 struct Value {
     Storage Type{UsdStorageUnsupported};
     bool IsArray{false};
@@ -140,14 +133,13 @@ struct Value {
     std::vector<std::byte> Bytes{};
     // Strings, tokens, path expressions and authored asset paths.
     std::vector<std::string> Texts{};
-    // Resolved asset paths, empty where unresolved.
+    // Use empty strings for unresolved asset paths.
     std::vector<std::string> Resolved{};
-    // The leaves of a dictionary, keyed by `:` separated paths.
+    // Dictionary leaves by colon-separated key paths.
     std::map<std::string, Value> Entries{};
     bool operator==(const Value &) const = default;
 };
 
-// Calls the function given on a held pointer.
 template<auto Free> struct Releaser {
     void operator()(void *handle) const { Free(handle); }
 };
@@ -166,25 +158,24 @@ using Prim = Object<UsdObjectKindPrim>;
 using Attribute = Object<UsdObjectKindAttribute>;
 using Relationship = Object<UsdObjectKindRelationship>;
 
-// An array value fetched from a stage, with its elements valid while it is held.
+// Array elements remain valid for the lifetime of the fetched array.
 template<Flat T> struct Array {
     std::unique_ptr<void, Releaser<usd_array_release>> Holder;
     std::span<const T> Elements;
     explicit Array(UsdArrayView view) : Holder{view.Holder}, Elements{static_cast<const T *>(view.Data), size_t(view.Count)} {}
 };
 
-// A variant set's selection at a prim, with an empty variant selecting none.
+// Empty clears the selection.
 struct VariantChoice {
     std::string Prim, Set, Variant;
     bool operator==(const VariantChoice &) const = default;
 };
-// Opens the stage with the selections in its session layer, which are stronger than every opinion of its layers.
+// Session-layer selections override all stage layers.
 std::optional<Stage> Open(const std::filesystem::path &, bool load_payloads = true, std::span<const VariantChoice> selections = {});
-// A stage over the stage's root layer, whose variant selections go into a new in-memory root layer and leave the stage's layers unchanged.
-// The root layer holds an over at each prim given, so a selection at one recomposes the stage once.
+// Open an in-memory root over the original layers with one over per supplied prim to limit each selection to one recomposition.
 std::optional<Stage> OpenOver(const Stage &, std::span<const Prim>);
 
-// Stage metadata with its fallbacks, written as metadata of the pseudo-root.
+// Include metadata fallbacks on the pseudo-root.
 std::string UpAxis(const Stage &);
 double MetersPerUnit(const Stage &);
 double KilogramsPerUnit(const Stage &);
@@ -192,34 +183,29 @@ double TimeCodesPerSecond(const Stage &);
 std::array<double, 2> TimeCodeRange(const Stage &);
 std::optional<Prim> DefaultPrim(const Stage &stage [[clang::lifetimebound]]);
 
-// The pseudo-root, whose metadata is the stage's.
 inline Prim Root(const Stage &stage [[clang::lifetimebound]]) { return {&stage, 0}; }
 std::optional<Prim> PrimAt(const Stage &stage [[clang::lifetimebound]], std::string_view path);
 
-// The prims a C function appends to the prim table for the prim.
 inline auto PrimRange(Prim prim, auto append) {
     int32_t first{0};
     const auto count = append(prim.Owner->Handle.get(), prim.Index, &first);
     return std::views::iota(first, first + count) | std::views::transform([owner = prim.Owner](int32_t index) { return Prim{owner, index}; });
 }
-// Every child, including inactive, abstract and undefined prims.
+// Include inactive, abstract and undefined children.
 inline auto Children(Prim prim) { return PrimRange(prim, usd_children); }
-// Every prim below, in depth-first order.
 inline auto Descendants(Prim prim) { return PrimRange(prim, usd_descendants); }
 
 std::string Path(Prim);
-// Whether the path is the prefix or a prim or property path below it.
 bool HasPrefix(std::string_view path, std::string_view prefix);
 std::string PrimIdentifier(Prim);
 std::string TypeName(Prim);
 Specifier SpecifierOf(Prim);
 bool IsActive(Prim);
-// The prototype of an instance.
 std::optional<Prim> Prototype(Prim);
 std::string GeometrySource(const Stage &, std::string_view path);
 bool IsSchema(Prim, std::string_view schema);
 bool HasApiSchema(Prim, std::string_view schema);
-// The API schemas of the prim's composed `apiSchemas` metadata, without those its type includes.
+// Return composed apiSchemas excluding built-in type schemas.
 std::vector<std::string> ApiSchemas(Prim);
 std::vector<std::string> PropertyNames(Prim);
 std::optional<Attribute> AttributeOf(Prim, std::string_view name);
@@ -227,10 +213,9 @@ std::optional<Relationship> RelationshipOf(Prim, std::string_view name);
 std::vector<std::string> VariantSets(Prim);
 std::vector<std::string> Variants(Prim, std::string_view set);
 std::optional<std::string> VariantSelection(Prim, std::string_view set);
-// The transform of a prim's transform operations, for a prim of any type with an `xformOpOrder` property.
+// Apply xformOpOrder for any prim type.
 std::optional<Matrix4d> LocalTransform(Prim, Time = {});
-// Whether OpenUSD composes the orientation as the turn its components give.
-// OpenUSD takes the angle from the real part, which a unit orientation holds finely enough unless the turn is small.
+// Check whether quaternion components match OpenUSD composition despite limited real-part precision at small angles.
 bool ComposesAsComponents(const Quatd &);
 bool ResetsTransformStack(Prim);
 
@@ -239,29 +224,25 @@ std::vector<std::string> MetadataKeys(const Stage *, UsdObjectKind, int32_t);
 std::optional<Value> Metadata(const Stage *, UsdObjectKind, int32_t, std::string_view key);
 } // namespace detail
 
-// Authored metadata keys in order.
 std::vector<std::string> MetadataKeys(const auto &object) { return detail::MetadataKeys(object.Owner, object.Kind, object.Index); }
-// An authored metadata value, absent when it has no storage type.
 std::optional<Value> Metadata(const auto &object, std::string_view key) { return detail::Metadata(object.Owner, object.Kind, object.Index, key); }
-// The first text of an authored metadata value.
 std::optional<std::string> MetadataToken(const auto &object, std::string_view key) {
     const auto value = Metadata(object, key);
     if (!value || value->Texts.empty()) return {};
     return value->Texts.front();
 }
-// The prim's `displayName` metadata, or else its name.
+// Fall back to the prim name.
 std::string DisplayName(Prim);
 
 std::string TypeName(Attribute);
 inline ValueType TypeOf(Attribute attribute) { return TypeOfName(TypeName(attribute)); }
 bool IsUniform(Attribute);
 bool IsCustom(const auto &property) { return usd_property_custom(property.Owner->Handle.get(), property.Kind, property.Index); }
-// Whether any layer holds an opinion for the property.
 bool IsAuthored(const auto &property) { return usd_property_authored(property.Owner->Handle.get(), property.Kind, property.Index); }
-// Sample times in ascending order, including the times of value clips.
+// Include clip times in ascending order.
 std::vector<double> TimeSamples(Attribute);
 std::vector<std::string> Connections(Attribute);
-// The attribute's default asset path anchored to the layer that authors it, or none.
+// Resolve the default asset path relative to its authoring layer.
 std::optional<std::string> AnchoredAssetPath(Attribute);
 std::vector<std::string> Targets(Relationship);
 
@@ -274,7 +255,7 @@ template<Text T> T TextElement(const Value &value, size_t i) {
 }
 } // namespace detail
 
-// The value at a time, absent when the attribute has no value or a value of another type.
+// Return no value for missing or mistyped attributes.
 template<Element T> std::optional<T> Get(Attribute attribute, Time time = {}) {
     if constexpr (Flat<T>) {
         T value;
@@ -303,23 +284,20 @@ template<Text T> std::optional<std::vector<T>> GetArray(Attribute attribute, Tim
     return elements;
 }
 
-// The value of the prim's attribute of the name at a time, absent when the prim has no such attribute or it has no value of the type.
 template<Element T> std::optional<T> Get(Prim prim, std::string_view name, Time time = {}) {
     const auto attribute = AttributeOf(prim, name);
     return attribute ? Get<T>(*attribute, time) : std::nullopt;
 }
-// The array of the prim's attribute of the name at a time, absent when the prim has no such attribute or it has no array of the type.
 template<Element T> auto GetArray(Prim prim, std::string_view name, Time time = {}) {
     const auto attribute = AttributeOf(prim, name);
     return attribute ? GetArray<T>(*attribute, time) : std::nullopt;
 }
 
-// The value at a time in any storage type.
 std::optional<Value> GetValue(Attribute, Time = {});
 bool ValuesEqual(Attribute, Attribute, Time = {});
 
-// Replaces the variant selections a stage from `OpenOver` authors at the prim with the one given, or with none for an empty set.
+// Replace selections on an OpenOver stage or clear them with an empty set.
 bool SetVariantSelection(Prim, std::string_view set, std::string_view variant, std::span<const Token> blocked = {});
-// A direct authored target at a variant spec. An empty target denotes an explicit empty relationship.
+// An empty variant target denotes an explicit empty relationship.
 std::optional<std::string> AuthoredVariantTarget(const Stage &, std::string_view owner, std::string_view set, std::string_view variant, std::string_view target, std::string_view relationship);
 } // namespace usd

@@ -6,6 +6,7 @@ uint32_t Lattice::Count() const {
     return uint32_t(Size[0]) * uint32_t(Size[1]) * uint32_t(Size[2]) + uint32_t(Size[0] + 1) * uint32_t(Size[1] + 1) * uint32_t(Size[2] + 1);
 }
 std::vector<vec3> Lattice::Points() const {
+    // Match Manifold's body-centered lattice order for marching tetrahedra.
     std::vector<vec3> points;
     points.reserve(Count());
     for (const int32_t w : {1, 0}) {

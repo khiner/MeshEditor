@@ -24,7 +24,7 @@
 using std::ranges::find;
 
 namespace {
-// The drag's pivot, recorded from the selection on its first update.
+// Capture the selection pivot on the first drag update.
 const StartPivot &StartPivotOf(state::Registry &r) {
     if (const auto *pivot = r.try_get<const StartPivot>(state::Document)) return *pivot;
     return r.emplace<StartPivot>(state::Document, TransformPivot(r));
@@ -33,7 +33,7 @@ const StartPivot &StartPivotOf(state::Registry &r) {
 template<typename C> void PatchView(state::Registry &r, state::Entity viewport, auto &&fn) {
     if (r.all_of<C>(viewport)) r.patch<C>(viewport, fn);
 }
-// Patches the viewport's active view camera, first leaving look-through from the shown view so the edit continues from the camera's pose.
+// Leave camera view before patching to continue from the camera's pose.
 void PatchCamera(state::Registry &r, state::Entity viewport, auto &&fn) {
     if (!r.all_of<ViewCameraState>(viewport)) return;
     const auto shown = ViewCameraOf(r, viewport);
@@ -125,7 +125,7 @@ void Apply(state::Registry &r, const Action &action) {
                     Transform local{.P = Conjugate(pd.R) * ((world.P - pd.P) / pd.S), .R = Conjugate(pd.R) * world.R, .S = r.all_of<ScaleLocked>(e) ? ComposedLocal(r, e)->S : world.S / pd.S};
                     locals.emplace_back(e, local);
                 };
-                // Until the first drag frame records StartTransform, the current world transform is the start.
+                // Use the current world transform until the first drag frame records StartTransform.
                 const auto get_start = [&](state::Entity e) -> std::pair<Transform, Transform> {
                     if (const auto *st = r.try_get<const StartTransform>(e)) return {st->T, st->ParentDelta};
                     return {*WorldTransformOf(r, e), ToTransform(GetParentDelta(r, e))};
@@ -141,7 +141,7 @@ void Apply(state::Registry &r, const Action &action) {
                     const auto [ts_e, start_pd] = get_start(e);
 
                     if (bone_edit_mode) {
-                        // The parent's current world transform maps to local, since this loop may already have moved the parent.
+                        // Convert to local coordinates with the current parent transform because earlier iterations may have moved it.
                         const auto pd = ToTransform(GetParentDelta(r, e));
                         const auto sbl = get_start_bone_length(e);
                         const auto *parts = r.try_get<BoneSelection>(e);
@@ -175,7 +175,7 @@ void Apply(state::Registry &r, const Action &action) {
                     make_local(e, pending.ApplyTo(ts_e, frozen), start_pd);
                 }
 
-                // Every start transform is recorded before any patch, so no patch perturbs a later start.
+                // Capture all start transforms before patching any target.
                 for (const auto &[e, _] : locals) {
                     if (r.all_of<StartTransform>(e)) continue;
                     r.emplace<StartTransform>(e, *WorldTransformOf(r, e), ToTransform(GetParentDelta(r, e)));
@@ -195,7 +195,6 @@ void Apply(state::Registry &r, const Action &action) {
                         r.emplace<StartTransform>(object_entity, *WorldTransformOf(r, object_entity), ToTransform(GetParentDelta(r, object_entity)));
                     }
                 }
-                // An identity delta appends none.
                 const auto &pivot = StartPivotOf(r);
                 const auto &primaries = r.get<const EditPrimaries>(state::Document).Transformable;
                 if (a.Delta != Transform{}) {
@@ -238,7 +237,7 @@ void Apply(state::Registry &r, const Action &action) {
                 }
             },
             [&](const LatchTransform &a) {
-                // StartTransform and StartBoneLength stay for the next drag under the new latched type.
+                // Preserve StartTransform and StartBoneLength across latched transform changes.
                 r.remove<PendingTransform>(state::Document);
                 std::vector<std::pair<state::Entity, Transform>> starts;
                 for (const auto [e, st] : r.view<const StartTransform>().each()) {

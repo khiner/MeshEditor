@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 
-# Renders every glTF_PhysicalAudio sample to lossless WAV and reports exit status, finiteness, silence, RMS, and peak.
-# Usage: script/AudioCorpus [outdir]
-# The output defaults to build/audio-corpus and includes one WAV and stderr log per scene.
-# JOBS defaults to eight, and environment flags pass through to every render.
-# Returns nonzero for render failures, non-finite samples, or silent output.
+# script/AudioCorpus [outdir] writes a lossless WAV and stderr log per glTF_PhysicalAudio scene under build/audio-corpus by default.
+# Each of the eight workers (override with JOBS) inherits the render flags from the environment.
+# Report exit status, finiteness, silence, RMS and peak.
+# Exit nonzero on render failure, non-finite samples or silence.
 
 import os
 import struct

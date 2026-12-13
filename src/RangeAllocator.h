@@ -11,9 +11,7 @@ struct History;
 struct Records;
 } // namespace store
 
-// Store coalesced free ranges in address order.
-// Cache subtree maximum lengths for first-fit lookup in at most 32 branches.
-// History versions each node and the root.
+// Store coalesced free ranges in address order with subtree maxima for first-fit lookup in at most 32 branches.
 struct RangeAllocator {
     static constexpr uint32_t Null = std::numeric_limits<uint32_t>::max();
 
@@ -27,9 +25,8 @@ struct RangeAllocator {
         uint32_t Root{Null}, Free{Null}, End{};
     };
 
-    // Record changed allocator nodes.
     // Abandoning a transaction restores ownership without allocation.
-    // Nested operations retain before-images in the enclosing transaction.
+    // Nested operations retain prior values in the enclosing transaction.
     class Transaction {
     public:
         explicit Transaction(RangeAllocator &owner)
@@ -58,15 +55,13 @@ struct RangeAllocator {
         bool Committed{};
     };
 
-    // Versions each node and the root in the history under `name` while the returned records live.
-    // A tracked allocator stays at its address.
+    // Keep the allocator at a fixed address while the returned records track each node and the root under name.
     using TrackedRecords = std::unique_ptr<store::Records, void (*)(store::Records *)>;
     friend TrackedRecords TrackRecords(RangeAllocator &, store::History &, std::string name);
 
     Range Allocate(uint32_t count);
     void Free(Range range);
 
-    // Free each contiguous run once, preserving the other live allocations.
     void Free(std::vector<Range>);
 
     // Failed fixed-address reservations do not dirty history.
@@ -87,7 +82,7 @@ private:
     // Retain before-images in mutation order.
     // Rollback discards nodes created after the enclosing transaction began.
     std::vector<Change> Journal;
-    // Node addresses remain stable as the pool grows; freed nodes are reused.
+    // Pool growth preserves node addresses and freed nodes are reusable.
     std::deque<Node> Nodes;
     store::Records *History{};
 

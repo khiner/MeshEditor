@@ -9,8 +9,8 @@ struct Barrier {
     MTL::Stages After, Before;
 };
 
-// Callers declare cross-pass dependencies, since Metal 4 tracks no resource hazards.
-// The first pass of a command waits for every earlier command on the queue, and each later pass for the stages its barriers declare.
+// Declare cross-pass dependencies explicitly under Metal 4.
+// Wait for all earlier commands on the first pass and only the declared stages afterward.
 // Opening a pass closes the previous encoder, and destruction closes the final encoder.
 // Borrows the command and encoders inside the containing operation's AutoreleaseScope.
 struct PassChain {
@@ -21,10 +21,9 @@ struct PassChain {
     PassChain &operator=(const PassChain &) = delete;
 
     RenderEncoder BeginRender(const MTL4::RenderPassDescriptor *, std::string_view name, std::initializer_list<Barrier> = {});
-    // Dispatches encode without ordering between them, so dependent dispatches need a ComputeBarrier.
+    // Insert ComputeBarrier between dependent dispatches.
     ComputeEncoder BeginCompute(std::string_view name, MTL::Stages after = {});
-    // A compute encoder for copies and fills, which run in the blit stage.
-    // The pass is untimed, since a compute encoder's timestamps wait for dispatches only.
+    // Copies and fills run in the blit stage outside compute dispatch timestamp coverage.
     ComputeEncoder BeginBlit(MTL::Stages after = {});
 
     ComputeEncoder BeginAccelerationStructure(MTL::Stages after);

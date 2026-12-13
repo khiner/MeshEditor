@@ -5,7 +5,7 @@
 
 // Present a native macOS file dialog and run its completion callback asynchronously on the main thread.
 namespace FileDialog {
-// Receive the chosen path; cancellation invokes no callback.
+// Only a confirmed selection invokes the callback.
 using OnPick = std::function<void(const std::filesystem::path &)>;
 
 // Separate extensions with semicolons and omit dots, for example "gltf;glb".

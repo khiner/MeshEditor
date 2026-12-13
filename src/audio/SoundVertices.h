@@ -5,11 +5,8 @@
 
 #include <ranges>
 
-// Derived state, do not mutate directly.
-// In Samples mode, mirrors keys of VertexSamples::PathByVertex.
-// In Modal mode, mirrors ModalModes::Vertices.
-// Rebuilt by a reactive handler in AudioSystem when any of those primary sources changes.
-// The handles live in the mesh store's sound-vertex arena, which is the only copy.
+// AudioSystem derives the mesh store's only copy from VertexSamples::PathByVertex keys or ModalModes::Vertices.
+// Edit the source components and let AudioSystem rebuild this range.
 struct SoundVertices {
     Range Vertices{};
 };
@@ -21,9 +18,8 @@ inline std::optional<uint32_t> FindSoundVertexIndex(std::span<const uint32_t> ve
     return {};
 }
 
-// Force `Force` is being applied to this entity's mesh at `Vertex`.
 struct VertexForce {
     uint32_t Vertex;
     float Force;
-    float ContactSpeed{1.f}; // Normal impact speed in m/s for Hertz duration; set per collision strike.
+    float ContactSpeed{1.f}; // Normal impact speed in m/s for Hertz duration per collision.
 };

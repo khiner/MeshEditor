@@ -4,8 +4,8 @@
 #include <print>
 #include <stdexcept>
 
-// The caller supplies a fresh shader directory and archive to exercise writing, reading and concurrent processes.
-// Mode "write" writes the archive, "read" reads it, and "unwind" leaves a write-mode cache by an exception.
+// Supply a fresh shader directory and archive per scenario.
+// The unwind mode exits a write-mode cache through an exception.
 int main(int argc, char **argv) {
     if (argc != 4) return 2;
     const std::string_view mode{argv[3]};

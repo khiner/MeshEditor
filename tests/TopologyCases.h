@@ -7,11 +7,10 @@
 #include "mesh/TopologyOperations.h"
 #include "state/Registry.h"
 
-// The topology operator table over a patchwork region.
 namespace test {
-// A 4x4 grid with a nonplanar cell, a concave cell, a triangulated cell and a short edge, then an isolated vertex 25 and a loose edge 26-27.
-// Wire edges touch the grid's inner vertices: one from vertex 7 out to vertex 28, one between vertices 6 and 18, which share no edge, and a chain from vertex 16 through vertex 29, which holds exactly two wire edges and no face, to vertex 30.
-// A created mesh's wire halfedges follow all of its face corners, so no fan here lists a wire corner first at a vertex with faces.
+// Include nonplanar, concave and triangulated cells and a short edge on a 4 × 4 grid.
+// Vertex 25 is isolated, 26–27 is loose and wires connect 7–28, 6–18 and 16–29–30.
+// Wire halfedges follow face corners, so vertices on faces begin traversal at a face corner.
 inline MeshData Patchwork() {
     MeshData data;
     for (uint32_t y = 0u; y < 5u; ++y)
@@ -31,7 +30,7 @@ inline MeshData Patchwork() {
     data.Edges.insert(data.Edges.end(), {{26u, 27u}, {7u, 28u}, {6u, 18u}, {16u, 29u}, {29u, 30u}});
     return data;
 }
-// The vertices `inside` accepts, and the edges and faces whose vertices it all accepts.
+// Include an edge or face only if inside accepts all its vertices.
 inline GeometrySelection SelectionWhere(const Mesh &mesh, auto &&inside) {
     GeometrySelection selection;
     for (const auto v : mesh.vertices())
@@ -42,7 +41,7 @@ inline GeometrySelection SelectionWhere(const Mesh &mesh, auto &&inside) {
         if (std::ranges::all_of(FaceVertices(mesh, face), inside)) selection.Faces.push_back(*face);
     return selection;
 }
-// The inner 3x3 grid vertices and every vertex after the grid, with every edge and face among them, so the isolated vertex, the loose edge and every wire edge.
+// Include the inner 3 × 3 vertices and every additional vertex to cover all isolated and wire elements.
 inline GeometrySelection Region(const Mesh &mesh) {
     const auto inside = [&](he::VH v) {
         const auto i = mesh.VertexOrdinal(v);
@@ -53,7 +52,7 @@ inline GeometrySelection Region(const Mesh &mesh) {
     return result;
 }
 
-// The faces whose vertices all lie between y_min and y_max each have no vertex on both sides of the plane at x.
+// Faces entirely within the y range must lie on one side of x.
 inline bool Uncrossed(const Mesh &mesh, float x, float y_min, float y_max) {
     for (const auto face : mesh.faces()) {
         float lo = 1e30f, hi = -1e30f, y_lo = 1e30f, y_hi = -1e30f;
@@ -69,8 +68,7 @@ inline bool Uncrossed(const Mesh &mesh, float x, float y_min, float y_max) {
     return true;
 }
 
-// A topology operator over the region: a task taking the region selection, or the planner that makes it from the region.
-// Kind is the node kind whose cook plans the task, or none for an operator without such a node.
+// Use a fixed task or a planner over the region and specify Kind only for operations with a matching node.
 struct TopologyCase {
     std::string_view Name;
     std::optional<uint16_t> Kind;
@@ -100,7 +98,7 @@ inline const std::array<TopologyCase, 42> TopologyCases = [] {
         {"DeleteFaces", KindOf<m::Delete>, Op(DeleteFaces)},
         {"DeleteOnlyEdgesFaces", KindOf<m::Delete>, Op(DeleteOnlyEdgesFaces)},
         {"DeleteOnlyFaces", KindOf<m::Delete>, Op(DeleteOnlyFaces)},
-        // Hidden vertices stay operands of a headless edit, so every loose element goes.
+        // Headless edits include hidden vertices and remove all loose elements.
         {"DeleteLoose", KindOf<m::Delete>, {.Op = DeleteLoose}, [](state::Registry &r, const Mesh &mesh, const GeometrySelection &selection) {
              auto &meshes = r.Resources.get<MeshStore>();
              meshes.EditHiddenBlocks(Element::Vertex, meshes.Arenas().Vertices.Entries(meshes.Get(mesh.GetStoreId()).Vertices), [](uint32_t, auto &words) { std::ranges::fill(words, ~0u); });
@@ -115,7 +113,7 @@ inline const std::array<TopologyCase, 42> TopologyCases = [] {
         {"DissolveEdges", KindOf<m::Dissolve>, Op(DissolveEdges)},
         {"DissolveFaces", KindOf<m::Dissolve>, Op(DissolveFaces)},
         {"DissolveLimited", KindOf<m::Dissolve>, Op(DissolveLimited, .3f)},
-        // Moving vertex 7 onto vertex 8 makes a run of short edges from 7 through 8 to 13, which one pass merges into one vertex.
+        // Moving 7 onto 8 connects the short edges 7–8 and 8–13 for a single merge pass.
         {"DissolveDegenerate", KindOf<m::Dissolve>, {.Op = DissolveDegenerate}, [](state::Registry &r, const Mesh &mesh, const GeometrySelection &selection) {
              const PositionOperationTarget moving{.StoreId = mesh.GetStoreId(), .Selection = GeometrySelection{.Vertices = {*mesh.VertexAt(7u)}}};
              ExecuteGeometryPositions(r, moving, PositionEditOp::Transform, 1.f, 1u, {.Transform = PositionTransform{.Delta = {.P = {1.f, 0.f, 0.f}}}});
@@ -125,7 +123,7 @@ inline const std::array<TopologyCase, 42> TopologyCases = [] {
                  if (Length(Position(mesh, from) - Position(mesh, to)) < .1f) return false;
              }
              return true; }},
-        // A merge at a target merges onto the selection's first vertex at its center, as the Center mode does.
+        // Use the first selected vertex at the center to match Center mode.
         {"MergeAtTarget", KindOf<m::Merge>, {.Op = MergeAtTarget}, [](state::Registry &r, const Mesh &mesh, const GeometrySelection &selection) { return MergeTask(r, mesh, selection, GeometryMergeMode::Center, 0.f, selection.Vertices.front()); }},
         {"MergeByDistance", KindOf<m::Merge>, {.Op = MergeByDistance}, [](state::Registry &r, const Mesh &mesh, const GeometrySelection &selection) { return MergeTask(r, mesh, selection, GeometryMergeMode::ByDistance, .1f, InvalidOffset); }},
         {"MergeCollapse", KindOf<m::Merge>, {.Op = MergeCollapse}, [](state::Registry &r, const Mesh &mesh, const GeometrySelection &selection) { return MergeTask(r, mesh, selection, GeometryMergeMode::Collapse, 0.f, InvalidOffset); }},
@@ -138,7 +136,6 @@ inline const std::array<TopologyCase, 42> TopologyCases = [] {
              if (interior.Edges.empty()) return std::optional<MeshTopologyTask>{};
              return std::optional{MeshTopologyTask{.Op = MeshTopologyOp::RotateEdges, .SelectionElement = Element::Edge, .Selection = std::move(interior)}};
          }},
-        // A face replacement is the area beautify that plans it.
         {"ReplaceFaces", KindOf<m::BeautifyFaces>, {.Op = ReplaceFaces}, [](state::Registry &r, const Mesh &mesh, const GeometrySelection &selection) { return BeautifyFaceTask(r, mesh, selection); }, [](const Mesh &mesh) { return Delaunay(mesh, AllHandles(mesh).Faces); }},
         {"AddPrimitives", KindOf<m::ConvexHull>, {.Op = AddPrimitives}, [](state::Registry &r, const Mesh &mesh, const GeometrySelection &selection) {
              auto tasks = ConvexHullTasks(r, mesh, selection);
@@ -159,13 +156,13 @@ inline const std::array<TopologyCase, 42> TopologyCases = [] {
         {"ExtrudeRegion", KindOf<graph::Extrude>, Op(ExtrudeRegion)},
         {"ExtrudeFacesIndividual", KindOf<graph::Extrude>, Op(ExtrudeFacesIndividual)},
         {"Subdivide", KindOf<m::Subdivide>, Op(Subdivide, 1.f)},
-        // Clip space spans the 4 by 4 grid, so the screen line 37.5 pixels into a 100 pixel extent cuts its faces at x = 1.5.
+        // A screen coordinate of 37.5 in 100 pixels maps to x = 1.5 on the four-unit grid.
         {"Knife", {}, {.Op = Subdivide}, [](state::Registry &, const Mesh &mesh, const GeometrySelection &) {
              const mat4 grid_to_clip{vec4{.5f, 0.f, 0.f, 0.f}, vec4{0.f, .5f, 0.f, 0.f}, vec4{0.f, 0.f, 1.f, 0.f}, vec4{-1.f, -1.f, 0.f, 1.f}};
              return std::optional{KnifeTask(mesh, grid_to_clip, {100.f, 100.f}, {37.5f, 0.f}, {37.5f, 100.f})}; }, [](const Mesh &mesh) { return Uncrossed(mesh, 1.5f, 1.f, 3.f); }},
         // The plane through the grid's x = 2 column crosses faces at their vertices and through their interiors.
         {"PlaneCut", {}, {.Op = Subdivide}, [](state::Registry &, const Mesh &mesh, const GeometrySelection &) { return std::optional{PlaneCutTask(mesh, {2.f, 0.f, 0.f}, {1.f, 0.f, 0.f})}; }, [](const Mesh &mesh) { return Uncrossed(mesh, 2.f, -1e30f, 1e30f); }},
-        // The region holds every wire edge, and Blender's vertex separation gives each wire edge at a split vertex a vertex of its own, so each end of a wire edge holds no other edge.
+        // Match Blender's vertex separation by giving each selected wire edge independent endpoints.
         {"EdgeSplit", KindOf<m::EdgeSplit>, Op(EdgeSplit, 0.f, TopologyFlagSelectCopies), {}, [](const Mesh &mesh) {
              const auto &c = mesh.GetConnectivity();
              for (const auto e : mesh.edges())

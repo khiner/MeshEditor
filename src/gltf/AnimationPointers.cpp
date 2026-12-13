@@ -83,8 +83,7 @@ std::vector<PointerRow> BuildRows() {
     return rows;
 }
 
-// Whether two targets name the same field, ignoring the material index and a weights target's offset.
-// A one-weight target is the single-weight row.
+// Match fields independently of material index and weight offset, with a separate row for single weights.
 bool SameField(const ChannelTarget &a, const ChannelTarget &b) {
     const auto pose = [](state::TypeKey key) { return key == state::Key<BoneDelta>() ? state::Key<PosedLocal>() : key; };
     if (pose(a.Component) != pose(b.Component)) return false;
@@ -92,7 +91,6 @@ bool SameField(const ChannelTarget &a, const ChannelTarget &b) {
     return a.Offset == b.Offset && a.Count == b.Count;
 }
 
-// Reads the indices at each "{}" of `tmpl` from `pointer`, matching the literal text between them.
 bool MatchTemplate(std::string_view pointer, std::string_view tmpl, std::vector<uint32_t> &indices) {
     indices.clear();
     while (true) {

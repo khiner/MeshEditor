@@ -22,8 +22,7 @@ inline bool IsModalSounding(const state::Registry &r, state::Entity e) {
     return r.valid(e) && r.all_of<ModalModes>(e) && r.all_of<SoundVertices, SoundVerticesModel>(e) && r.get<SoundVerticesModel>(e) == SoundVerticesModel::Modal;
 }
 
-// Mean surface curvature in 1/m where a contact touches a node, read from that node's own mesh at `world_point`.
-// Empty when the node has no mesh.
+// Return mesh mean curvature in m⁻¹ at `world_point` or an empty result for nodes without a mesh.
 inline std::optional<double> SurfaceCurvature(const state::Registry &r, state::Entity node, vec3 world_point) {
     if (!r.valid(node)) return std::nullopt;
     const auto *inst = r.try_get<const ObjectGeometry>(node);
@@ -61,7 +60,6 @@ inline std::optional<double> SurfaceCurvature(const state::Registry &r, state::E
         }
         local += double(hit.Weights[i]) * (sharp || !count ? 0.0 : sum / count);
     }
-    // Curvature is an inverse length, so dividing by the node's world scale converts it to 1/m.
     const float scale = MeanScale(wt.S);
     return scale > 0 ? local / scale : 0.0;
 }
@@ -111,8 +109,7 @@ inline uint32_t NearestSamplePoint(std::span<const vec3> positions, vec3 local_p
     return uint32_t(std::ranges::distance(positions.begin(), std::ranges::min_element(positions, {}, dist2)));
 }
 
-// The largest |phi_n . j| over the modes for an impulse `j` at sample point `p`.
-// Mode shapes are mass normalized, so the result accounts for body mass and strike position.
+// Return the maximum |phi_n . j| for impulse j at p over mass-normalized modes.
 inline float PeakModalDrive(const ModalModes &modes, uint32_t p, vec3 j) {
     if (p >= modes.Shapes.size()) return 0;
     float peak = 0;

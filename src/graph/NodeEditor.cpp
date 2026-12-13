@@ -40,8 +40,8 @@ using numeric::vec2;
 namespace {
 constexpr float WireStraightening{3.5f};
 constexpr float MinZoom{.25f}, MaxZoom{3.f};
-constexpr float TrackpadPoints{10.f}; // The platform reports a trackpad's scroll at a tenth of its points.
-constexpr float ZoomStep{1.1f}, TrackpadStepPoints{100.f}; // A zoom step is one mouse wheel notch, or 100 points of trackpad scroll.
+constexpr float TrackpadPoints{10.f}; // Trackpad points per scroll unit
+constexpr float ZoomStep{1.1f}, TrackpadStepPoints{100.f}; // One wheel notch or 100 trackpad points per step.
 
 constexpr const char *GroupNames[]{"Sources", "Operators", "Combine", "Attributes", "Math", "Generators", "Instances"};
 using C = NodeThemeColors;
@@ -70,7 +70,6 @@ constexpr const char *FaultTexts[]{
     "No attribute of this name and type. The node outputs its default.",
 };
 static_assert(std::size(FaultTexts) == field::EnumCount<NodeFault>);
-// The fault's text, which names the attribute a geompropvalue op does not find.
 std::string FaultText(const state::Registry &a, state::Entity node, NodeFault fault) {
     if (fault != NodeFault::NotFound) return FaultTexts[uint8_t(fault)];
     const auto &texts = a.get<const Op>(node).Texts;
@@ -90,7 +89,7 @@ constexpr vec4 C::*TypeColors[]{&C::FloatSocket, &C::MixedSocket, &C::VectorSock
 static_assert(std::size(TypeColors) == field::EnumCount<DataType>);
 vec4 SocketColor(const C &colors, DataTypes types) { return std::has_single_bit(types) ? colors.*TypeColors[std::countr_zero(types)] : colors.MixedSocket; }
 
-// A MaterialX name as the editor shows it: its words split at underscores and capitalized, with a trailing dimension such as "3d" written " 3D".
+// Split MaterialX names at underscores, capitalize words and format dimensions as 3D.
 std::string Presented(std::string_view name) {
     const auto digit = [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; };
     std::string text;
@@ -110,7 +109,6 @@ std::string Presented(std::string_view name) {
     }
     return text;
 }
-// A MaterialX type as the editor shows it, such as "Vector3".
 const char *TypeTitle(mx::Type type) {
     static const auto titles = [] {
         std::array<std::string, size_t(mx::Type::MultiOutput) + 1u> titles;
@@ -120,7 +118,7 @@ const char *TypeTitle(mx::Type type) {
     return titles[size_t(type)].c_str();
 }
 
-// The title of each MaterialX node whose name presented as a title does not read as one, in node name order.
+// Title overrides in MaterialX name order.
 constexpr std::pair<std::string_view, std::string_view> OpTitles[]{
     {"absval", "Absolute"},
     {"acescg_to_lin_rec709", "ACEScg to Linear Rec. 709"},
@@ -237,24 +235,21 @@ constexpr std::pair<std::string_view, std::string_view> OpTitles[]{
 };
 static_assert(std::ranges::is_sorted(OpTitles, {}, &std::pair<std::string_view, std::string_view>::first));
 
-// A MaterialX node with a value output as the editor shows it.
 struct OpEntry {
     std::string_view Node;
-    std::string Title; // The node's OpTitles entry, or else its name presented as a title
-    std::vector<std::string> Labels; // By socket of the node's subgraph
-    std::vector<std::string> TextLabels; // By text input of the node's subgraph
-    uint32_t Group{NoNode}; // The group that offers it, or NoNode for a node no geometry graph evaluates
+    std::string Title; // Prefer explicit OpTitles entries
+    std::vector<std::string> Labels;
+    std::vector<std::string> TextLabels;
+    uint32_t Group{NoNode}; // NoNode excludes the op from geometry graphs
 };
 struct OpGroup {
     std::string Title;
     std::vector<uint32_t> Ops; // In title order
 };
-// The ops a geometry graph offers, collapsed by MaterialX node group.
 struct OpCatalog {
     std::vector<OpEntry> Ops; // In node name order
     std::vector<OpGroup> Groups; // In title order
 };
-// The declaration's input or output of the name, or null.
 const mx::Port *FindPort(const mx::Declaration &declaration, std::string_view name, bool input) {
     const auto &ports = input ? declaration.Inputs : declaration.Outputs;
     const auto port = std::ranges::find(ports, name, &mx::Port::Name);
@@ -263,7 +258,7 @@ const mx::Port *FindPort(const mx::Declaration &declaration, std::string_view na
 const OpCatalog &Ops() {
     static const auto catalog = [] {
         const auto &lib = mx::Libraries();
-        // The label of the input or output of a declaration of the node: its first UI name, or else its name.
+        // Prefer the first UI name to the declaration name.
         const auto label = [&](std::span<const uint32_t> declarations, std::string_view name, bool input) {
             for (const auto d : declarations) {
                 if (const auto *port = FindPort(lib.Declarations[d], name, input); port && !port->UiName.empty()) return port->UiName;
@@ -277,7 +272,7 @@ const OpCatalog &Ops() {
             const auto titled = std::ranges::lower_bound(OpTitles, std::string_view{node}, {}, &std::pair<std::string_view, std::string_view>::first);
             OpEntry entry{.Node = node, .Title = titled != std::ranges::end(OpTitles) && titled->first == node ? std::string{titled->second} : Presented(node)};
             for (uint16_t s = 0; s < definition->Sockets.size(); ++s) {
-                // An image input takes an image where MaterialX takes a file name.
+                // Present MaterialX filenames as image inputs.
                 auto text = label(declarations, definition->Sockets[s].Name, s < definition->Inputs);
                 entry.Labels.push_back(definition->Sockets[s].Types == TypeBit(DataType::Image) && text == "Filename" ? std::string{"Image"} : std::move(text));
             }
@@ -305,7 +300,7 @@ const OpEntry *FindOp(std::string_view node) {
     const auto found = std::ranges::lower_bound(ops, node, {}, &OpEntry::Node);
     return found != ops.end() && found->Node == node ? &*found : nullptr;
 }
-// The input or output of the resolved declaration, or else of the node's first declaration that has it.
+// Prefer the resolved declaration and fall back to the first declaration containing the port.
 const mx::Port *DeclaredPort(std::string_view node, std::optional<uint32_t> declaration, std::string_view name, bool input) {
     const auto &lib = mx::Libraries();
     if (const auto *port = declaration ? FindPort(lib.Declarations[*declaration], name, input) : nullptr) return port;
@@ -313,7 +308,7 @@ const mx::Port *DeclaredPort(std::string_view node, std::optional<uint32_t> decl
         if (const auto *port = FindPort(lib.Declarations[d], name, input)) return port;
     return nullptr;
 }
-// The doc text of the resolved declaration, or else of the node's first declaration that has one, or null.
+// Use the first available documentation if the resolved declaration lacks it.
 const char *OpDoc(std::string_view node, std::optional<uint32_t> declaration) {
     const auto &lib = mx::Libraries();
     if (declaration && !lib.Declarations[*declaration].Doc.empty()) return lib.Declarations[*declaration].Doc.c_str();
@@ -323,7 +318,6 @@ const char *OpDoc(std::string_view node, std::optional<uint32_t> declaration) {
 }
 
 std::array<std::string, 2u << field::EnumCount<DataType>> SocketTypeTexts;
-// A socket's direction and data types, such as "Input, Float or Vector", built once per direction and types mask.
 const char *SocketTypeText(Socket socket) {
     const bool input = socket.Direction == SocketDirection::In;
     auto &text = SocketTypeTexts[(input ? 0u : 1u << field::EnumCount<DataType>)+socket.Types];
@@ -341,14 +335,12 @@ const char *SocketTypeText(Socket socket) {
     return text.c_str();
 }
 
-// The help of the parameter field behind each socket of kind K, or null for a fixed socket.
 template<typename K> constexpr const char *FieldHelp(Socket socket) {
     const char *help{};
     K value{};
     VisitSocketParameter(value, socket, [&](auto &, const FieldSpec &spec) { help = spec.Help; });
     return help;
 }
-// Each socket's help, in Sockets order.
 constexpr auto SocketHelps{[]<typename... Ks>(TypeList<Ks...>) {
     std::array<const char *, Sockets.size()> helps{};
     (std::ranges::transform(detail::SocketsOf<Ks>(), helps.begin() + SocketFirst[KindOf<Ks>], FieldHelp<Ks>), ...);
@@ -375,18 +367,15 @@ void DrawSocket(ImDrawList &draw, const NodeTheme &theme, ImVec2 at, float radiu
     draw.AddCircle(at, radius, outline, 0, theme.Sizes.OutlineWidth);
 }
 
-// A node shows inputs down its left column and outputs down its right, one per cell row under a one-cell title.
-// Each socket is at the center of its own port cell, and the labels are in the columns between the two port columns.
-// Tray sockets share one row, marked by a chevron, while the tray is closed.
-// Each tray socket has its own row while the tray is open.
-constexpr float MultiHalf{.38f}, MultiSpacing{.22f}; // A multi-input socket's half height and the maximum spacing between its links, in cells.
-constexpr float CanvasMargin{.5f}; // The empty space left of and above cell zero, in cells.
+// Center input and output sockets in the left and right cells below the title.
+// Collapsed tray sockets share a row and expanded sockets use separate rows.
+constexpr float MultiHalf{.38f}, MultiSpacing{.22f}; // Multi-input half height and maximum link spacing in cells.
+constexpr float CanvasMargin{.5f}; // Margin before cell zero on both axes.
 
 // A grid cell's side in canvas points.
 float CellOf(const NodeTheme &theme) { return theme.Sizes.Cell.FollowFrameHeight ? GetFrameHeight() : theme.Sizes.Cell.Points; }
 uint32_t CellsOf(float cell, float points) { return std::max(1u, uint32_t(std::ceil(points / cell))); }
 
-// An op node is titled by its MaterialX node, and a node with an operation by its kind and the operation.
 const char *OperationTitle(const state::Registry &r, state::Entity node, uint16_t kind) {
     if (kind == KindOf<Op>) return FindOp(r.get<const Op>(node).Node)->Title.c_str();
     const char *title = KindTitles[kind];
@@ -405,7 +394,7 @@ const char *OperationTitle(const state::Registry &r, state::Entity node, uint16_
     return title;
 }
 const char *LabelOf(const NodeView &view, uint32_t node, uint16_t socket) { return view.Labels[view.SocketFirst[node] + socket].c_str(); }
-// Resolves each op node of the geometry page against `source`, the plan of the page's root graph, where `path` leads from the root graph to the page, and sets the data types each socket shows.
+// Resolve socket types against the occurrence at `path` in the root plan.
 void ResolveOps(const state::Registry &r, NodeView &view, std::span<const state::Entity> path, const CookPlan &source) {
     const auto &a = AuthoredOf(r, view);
     view.Declarations.assign(view.Nodes.size(), std::nullopt);
@@ -426,7 +415,6 @@ void ResolveOps(const state::Registry &r, NodeView &view, std::span<const state:
         for (uint16_t s = 0; s < sockets.size(); ++s) {
             const std::string_view name{sockets[s].Name};
             const bool input = sockets[s].Direction == SocketDirection::In;
-            // The resolved declaration's type for the socket, or else the type of its literal.
             const auto type = [&]() -> std::optional<mx::Type> {
                 if (const auto *port = declaration ? FindPort(lib.Declarations[*declaration], name, input) : nullptr) return port->Type;
                 const auto literal = input ? op.Literals.find(name) : op.Literals.end();
@@ -436,13 +424,11 @@ void ResolveOps(const state::Registry &r, NodeView &view, std::span<const state:
         }
     }
 }
-// The geometry page of the root graph, or of the subgraph of the last subgraph node of `path`, whose subgraph nodes lead from the root graph to it.
-// A subgraph node is titled by its subgraph's name and, when the subgraph has several, its uses.
-// An op node resolves against the plan of the root graph, which is its occurrence's graph for a geometry graph.
+// Resolve ops in the root graph and include usage counts for shared subgraphs.
 NodeView GeometryPage(const state::Registry &r, const UseCounts &uses, state::Entity root, std::span<const state::Entity> path) {
     const auto &a = RegistryAt(r, path);
     const auto *graph = r.try_get<const GeometryGraph>(root);
-    // The display shows on this page's node that is or encloses the displayed occurrence.
+    // Mark the displayed occurrence or its enclosing node.
     const auto shown = graph ? DisplayedPath(*graph) : NodePath{};
     const bool below = shown.size() > path.size() && std::ranges::equal(path, std::span{shown}.first(path.size()));
     auto view = ProjectGraph(a, path.empty() ? root : SubgraphOf(r, path.back()).Entity, below ? std::span{shown}.subspan(path.size()) : std::span<const state::Entity>{});
@@ -465,18 +451,17 @@ NodeView GeometryPage(const state::Registry &r, const UseCounts &uses, state::En
 }
 uint32_t ActiveIndex(const state::Registry &r, const NodeView &view) {
     if (view.Authored) return NodeOf(view, ActiveNodeOf(*view.Authored, view.Graph));
-    // A bone page shows the active bone, and every other page the active node.
+    // Bone pages use the active bone.
     if (const auto bone = NodeOf(view, FindActiveBone(r)); bone != NoNode) return bone;
     return NodeOf(view, FindActiveNode(r));
 }
-// A geometry node is selected in its graph's selection, and any other node by its entity's selection tag.
+// Use graph selection for geometry and entity tags elsewhere.
 bool Selected(const state::Registry &r, const NodeView &view, uint32_t node) {
     const auto entity = view.Nodes[node].Item;
     if (!view.Authored) return r.any_of<::Selected, BoneSelection>(entity);
     const auto *selection = view.Authored->try_get<const GraphActive>(view.Graph);
     return selection && selection->Contains(entity);
 }
-// The distinct items of the nodes, sorted.
 std::vector<state::Entity> ItemsOf(const NodeView &view, std::span<const uint32_t> indices) {
     std::vector<state::Entity> items;
     items.reserve(indices.size());
@@ -495,8 +480,8 @@ std::vector<Socket> LinkedParameters(const NodeView &view, uint32_t node) {
     return linked;
 }
 
-constexpr const char *UnlinkedTray{"Parameters"}; // The label of a closed tray with no linked socket
-// The labels of the node's linked tray sockets, which its closed tray shows.
+constexpr const char *UnlinkedTray{"Parameters"};
+// Show linked socket labels on the closed tray.
 std::string TrayLinks(const NodeView &view, uint32_t node) {
     std::string label;
     for (uint16_t s = 0u; s < InputsOf(view, node); ++s) {
@@ -505,8 +490,7 @@ std::string TrayLinks(const NodeView &view, uint32_t node) {
     return label;
 }
 
-// The row of each input socket below the node's title, with the tray closed and with it open.
-// With the tray closed, every tray socket is on row Shown, the row after the other inputs.
+// Shown is the shared row after regular inputs when the tray is closed.
 struct InputRows {
     std::vector<uint16_t> Closed, Open;
     uint16_t Shown{}, Tray{};
@@ -526,20 +510,15 @@ InputRows RowsOf(uint16_t inputs, auto &&in_tray) {
     return rows;
 }
 
-// A node's cells: its top left and size, and whether its left column holds input ports and its right column output ports.
 struct Box {
     uint32_t X, Y;
     uint16_t W, H;
     bool In, Out;
 };
-// The node's box with its tray closed, which shows `tray` on its row.
-// Its width also fits the labels of the open tray.
-// `label(s)` returns the label of socket s.
-// A label is at most MaxLabelCells wide and ends in an ellipsis when it is longer.
+// Size closed boxes for expanded labels and truncate labels beyond MaxLabelCells with an ellipsis.
 Box BoxOf(const NodeTheme &theme, float cell, const char *title, std::span<const Socket> sockets, const InputRows &rows, const char *tray, auto &&label) {
     const auto inputs = uint16_t(rows.Closed.size());
     const uint32_t outputs = uint32_t(sockets.size()) - inputs;
-    // A label's cells hold it with the node's margin on both sides, which a row with one label needs.
     const auto text_cells = [&](const char *text, float indent) {
         return std::min(CellsOf(cell, (theme.Sizes.Margin + theme.Sizes.LabelSpacing) * 2.f + indent + CalcTextSize(text).x), uint32_t(theme.Sizes.MaxLabelCells));
     };
@@ -553,17 +532,15 @@ Box BoxOf(const NodeTheme &theme, float cell, const char *title, std::span<const
     return {0, 0, uint16_t(width), uint16_t(1u + std::max({uint32_t(rows.ClosedCount()), outputs, 1u})), in, out};
 }
 bool Overlap(const Box &a, const Box &b) { return a.X < b.X + b.W && b.X < a.X + a.W && a.Y < b.Y + b.H && b.Y < a.Y + a.H; }
-// Finds the spans of rows that meet a range of rows.
-// Level l has cells of RowCell << l rows.
-// A span is filed once, by its first row, in the lowest level whose cells are at least as long as the span, so it starts in a cell it meets or in the cell before.
+// Index spans by first row in the smallest level with cells at least as tall as the span.
+// A query needs only overlapping cells and their immediate predecessor.
 constexpr uint32_t RowCell{8u};
 struct RowIndex {
-    // A filed span has its first row at or above its last, and links to the other spans of its cell.
     struct Span {
         uint32_t Top{1u}, Bottom{0u}, Next{NoNode}, Prev{NoNode};
     };
     std::vector<Span> Spans; // By id
-    std::unordered_map<uint64_t, uint32_t> First; // The first span of each cell that holds one, by CellOf
+    std::unordered_map<uint64_t, uint32_t> First; // First span per occupied cell
     uint32_t Levels{};
 };
 uint32_t LevelOf(uint32_t top, uint32_t bottom) { return uint32_t(std::bit_width((bottom - top) / RowCell)); }
@@ -576,7 +553,6 @@ void RemoveRows(RowIndex &index, uint32_t id) {
     else if (span.Next != NoNode) index.First[CellOf(LevelOf(span.Top, span.Bottom), span.Top)] = span.Next;
     else index.First.erase(CellOf(LevelOf(span.Top, span.Bottom), span.Top));
 }
-// Files the id under the rows from top to bottom, in place of the rows it was filed under.
 void SetRows(RowIndex &index, uint32_t id, uint32_t top, uint32_t bottom) {
     RemoveRows(index, id);
     const auto level = LevelOf(top, bottom);
@@ -588,7 +564,7 @@ void SetRows(RowIndex &index, uint32_t id, uint32_t top, uint32_t bottom) {
     index.Spans[id] = {top, bottom, next, NoNode};
 }
 void SetRows(RowIndex &index, uint32_t node, const Box &box) { SetRows(index, node, box.Y, box.Y + box.H - 1u); }
-// Calls `f(id)` once for each span that meets the rows from top to bottom.
+// Visit each intersecting span once.
 void ForEachIn(const RowIndex &index, uint32_t top, uint32_t bottom, auto &&f) {
     for (uint32_t level = 0u; level < index.Levels; ++level) {
         const auto first = CellOf(level, top), last = CellOf(level, bottom);
@@ -601,7 +577,6 @@ void ForEachIn(const RowIndex &index, uint32_t top, uint32_t bottom, auto &&f) {
     }
 }
 
-// Whether every box of the group, moved by the offset, stays on the canvas and overlaps no indexed box that counts.
 bool Fits(std::span<const Box> boxes, const RowIndex &index, std::span<const uint32_t> group, int64_t dx, int64_t dy, auto &&counts) {
     for (const auto m : group) {
         auto box = boxes[m];
@@ -615,9 +590,8 @@ bool Fits(std::span<const Box> boxes, const RowIndex &index, std::span<const uin
     }
     return true;
 }
-constexpr int64_t PlaceReach{64}; // The number of rings of cells Place searches around the wanted offset.
-// The offset nearest the wanted one where the group fits, searching outward one ring of cells at a time.
-// If nothing fits within PlaceReach, the group goes to the right of every box that counts.
+constexpr int64_t PlaceReach{64}; // Maximum search radius in cells
+// Use the nearest free offset within PlaceReach or place the group to the right of all relevant boxes.
 std::pair<int64_t, int64_t> Place(std::span<const Box> boxes, const RowIndex &index, std::span<const uint32_t> group, int64_t dx, int64_t dy, auto &&counts) {
     for (int64_t ring = 0; ring <= PlaceReach; ++ring) {
         for (int64_t i = -ring; i <= ring; ++i) {
@@ -636,22 +610,18 @@ std::pair<int64_t, int64_t> Place(std::span<const Box> boxes, const RowIndex &in
     }
     return {right - left, std::max(dy, -top)};
 }
-// The lanes of an automatic layout, the lanes each wire slot's link crosses from left to right, and the way back of each link that reads leftward.
 struct LaneLayout {
     struct Return {
-        uint32_t After{NoNode}, Row{NoNode}; // The free column right of the source's column and the free row below the island, or NoNode for a link that reads rightward
+        uint32_t After{NoNode}, Row{NoNode}; // Free column and row for a leftward link, or NoNode
     };
-    std::vector<Box> Cells; // Each lane's cell row, as wide as its column
-    std::vector<uint32_t> SlotFirst, Crossed; // The lanes of slot s are Crossed[SlotFirst[s]] up to Crossed[SlotFirst[s + 1]]
+    std::vector<Box> Cells; // Lane row spanning the column
+    std::vector<uint32_t> SlotFirst, Crossed; // Half-open range in Crossed given by consecutive SlotFirst offsets
     std::vector<Return> Returns; // By slot
 };
-// Lays out every box from the view's links alone, with a lane in each column a link passes.
-// Connected nodes form an island, and the islands stack top to bottom in node order.
-// An island's columns follow its connections left to right: each node sits one column left of its leftmost reader, then each node with inputs sits one column right of its rightmost input.
-// A link from column a to column b > a + 1 has a lane in each column between, which it shares with the other links from its socket that pass that column.
-// A column stacks its nodes and lanes in the order a walk reaches them, from the island's last node back through each node's inputs in slot order, where a lane comes with the first link that reaches it.
-// One free column separates adjacent columns, the nodes and lanes of a column touch, and one free row separates the islands.
-// A link that closes a cycle returns leftward along the free row below its island, from the free column right of its source's column.
+// Stack connected components in node order with one free row between them.
+// Place nodes left of their first reader and then right of their rightmost input, leaving a column between stacks.
+// Traverse inputs in slot order from the last node and share each output's lane across links in the same column.
+// Reserve the row below each component for links that close cycles.
 LaneLayout AutoLayout(const NodeView &view, std::span<Box> boxes) {
     const auto count = uint32_t(boxes.size());
     const auto &wires = view.Wires;
@@ -673,8 +643,7 @@ LaneLayout AutoLayout(const NodeView &view, std::span<Box> boxes) {
     for (uint32_t n = 0u; n < count; ++n) {
         for (auto slot = slot_first[n]; slot < slot_first[n + 1u]; ++slot) connect(wires[slot].FromNode, n);
     }
-    // Finish each node after its readers.
-    // A link into a node that is still open closes a cycle, and the columns skip it.
+    // Ignore back edges to open nodes when assigning columns.
     constexpr uint32_t Open{NoNode - 1u};
     std::vector<uint32_t> order, finished(count, NoNode);
     std::vector<int32_t> column(count);
@@ -696,7 +665,7 @@ LaneLayout AutoLayout(const NodeView &view, std::span<Box> boxes) {
         }
         if (right != INT32_MIN) column[n] = right + 1;
     }
-    // A subgraph's input boundary takes the column before every other node of its island, and its output boundary the column after.
+    // Place input and output boundaries outside the component's other columns.
     const auto boundary = [&](uint32_t n) { return view.Authored && view.Nodes[n].Item == view.Graph; };
     std::vector<int32_t> first(count, INT32_MAX), last(count, INT32_MIN);
     for (uint32_t n = 0u; n < count; ++n) {
@@ -707,7 +676,7 @@ LaneLayout AutoLayout(const NodeView &view, std::span<Box> boxes) {
     for (uint32_t n = 0u; n < count; ++n) {
         if (boundary(n) && first[island_of(n)] <= last[island_of(n)]) column[n] = OutputBoundary(view, n) ? last[island_of(n)] + 1 : first[island_of(n)] - 1;
     }
-    // A link reads forward when its reader finishes first, and every forward link reads from a column left of its reader's.
+    // Forward links finish at their reader first.
     LaneLayout lanes;
     lanes.SlotFirst.assign(wires.size() + 1u, 0u);
     for (uint32_t n = 0u; n < count; ++n) {
@@ -718,7 +687,6 @@ LaneLayout AutoLayout(const NodeView &view, std::span<Box> boxes) {
     }
     for (uint32_t slot = 0u; slot < wires.size(); ++slot) lanes.SlotFirst[slot + 1u] += lanes.SlotFirst[slot];
     lanes.Crossed.resize(lanes.SlotFirst.back());
-    // Each lane's island, column and walk order, and the lane of each output socket in each column it passes.
     std::vector<std::tuple<uint32_t, int32_t, uint32_t>> lane_places;
     std::map<std::tuple<uint32_t, uint16_t, int32_t>, uint32_t> lane_of;
     std::vector<uint32_t> walked(count, NoNode);
@@ -741,13 +709,12 @@ LaneLayout AutoLayout(const NodeView &view, std::span<Box> boxes) {
     };
     for (const auto n : order) walk(n);
     lanes.Cells.assign(lane_places.size(), {0u, 0u, 0u, 1u, false, false});
-    // The nodes, then the lanes at count and after.
+    // Lane indices follow node indices.
     std::vector<uint32_t> sorted(count + lane_places.size());
     std::ranges::iota(sorted, 0u);
     const auto place = [&](uint32_t i) { return i < count ? std::tuple{island_of(i), column[i], walked[i]} : lane_places[i - count]; };
     std::ranges::sort(sorted, {}, place);
     const auto box = [&](uint32_t i) -> Box & { return i < count ? boxes[i] : lanes.Cells[i - count]; };
-    // Each node's column's right edge, and each island's bottom.
     std::vector<uint32_t> right(count), below(count);
     uint32_t top = 0u;
     for (const auto items : sorted | std::views::chunk_by([&](uint32_t a, uint32_t b) { return std::get<0>(place(a)) == std::get<0>(place(b)); })) {
@@ -799,39 +766,37 @@ std::vector<SocketTitle> SocketTitles(const state::Registry &r, state::Entity no
     return titles;
 }
 
-// The displayed page, kept between frames.
-// Its view is built again when the history epoch, the canvas page or a graph revision the view reads changes.
-// Its content is the view, each node's rows and box, and the automatic layout, measured again when the view or the node theme changes.
-// Its arrangement is the layout with the graph's placed cells applied and the row indexes, rebuilt when the content or a placed cell changes.
+// Rebuild views on epoch, page or graph revision changes and remeasure on view or theme changes.
+// Reindex boxes and wires after measurement or manual placement changes.
 struct NodePage {
     uint64_t Epoch{};
-    state::Entity Root{state::Null}; // The graph whose page the view shows, or that holds the first subgraph node of Path
-    std::vector<state::Entity> Path; // The subgraph nodes from the root graph to a subgraph's page, outermost first
-    state::Entity Mesh{state::Null}; // The mesh whose graph holds the page's occurrence, or null for a page with no occurrence
-    uint64_t Revision{UINT64_MAX}, GraphRevision{UINT64_MAX}; // The graph revisions the view was built at
+    state::Entity Root{state::Null}; // Root graph of Path
+    std::vector<state::Entity> Path; // Enclosing subgraph nodes, outermost first
+    state::Entity Mesh{state::Null}; // Null without a mesh occurrence
+    uint64_t Revision{UINT64_MAX}, GraphRevision{UINT64_MAX};
     NodeView View;
-    bool Rebuilt{}; // The view changed after the canvas last measured it
+    bool Rebuilt{};
     std::vector<InputRows> Rows;
     struct Measured {
         state::Entity Item;
         uint64_t Text;
         Box Size;
     };
-    std::vector<Measured> Sizes; // Each node's text and the box measured for it, in item order
+    std::vector<Measured> Sizes;
     NodeThemeSizes Theme;
     float Cell{}, Font{};
-    uint64_t Content{}; // The texts and wires the automatic layout was computed for
-    std::vector<Box> Auto; // Each node's box at its automatic cell
-    LaneLayout Lanes; // The lanes of the automatic layout
-    std::vector<uint32_t> OutFirst, Out; // The wire slots that leave each node
-    uint64_t Cells{UINT64_MAX}; // The cells revision the boxes were arranged at
-    std::vector<Box> Boxes; // Each node's box where the editor shows it
-    std::vector<uint32_t> Moved; // The nodes away from their automatic cells, in order
-    RowIndex Nodes, Wires; // The boxes and the wires, by the rows they span
+    uint64_t Content{};
+    std::vector<Box> Auto;
+    LaneLayout Lanes;
+    std::vector<uint32_t> OutFirst, Out;
+    uint64_t Cells{UINT64_MAX};
+    std::vector<Box> Boxes;
+    std::vector<uint32_t> Moved; // Sorted nodes displaced from their automatic positions
+    RowIndex Nodes, Wires;
 };
 
 namespace {
-// The page the canvas shows, whose view, when built again equal to the shown one, keeps the shown one with its layout.
+// Reuse layout when the rebuilt view is identical.
 NodePage &PageOf(const state::Registry &r, NodesPanel &panel) {
     if (!panel.Page || panel.Page->Epoch != r.Epoch) panel.Page = std::make_shared<NodePage>(NodePage{.Epoch = r.Epoch});
     auto &page = *panel.Page;
@@ -840,7 +805,6 @@ NodePage &PageOf(const state::Registry &r, NodesPanel &panel) {
     const auto root = canvas.Path.empty() ? shown : canvas.Root;
     const bool geometry = !canvas.Path.empty() || r.all_of<GraphNodes>(root);
     const auto &changes = r.Resources.get<const GraphChanges>();
-    // A scene page reads no geometry graph.
     const auto graph = geometry ? changes.GraphRevision : 0u;
     if (page.Root == root && page.Path == canvas.Path && page.Revision == changes.Revision && page.GraphRevision == graph) return page;
     page.Root = root;
@@ -854,7 +818,7 @@ NodePage &PageOf(const state::Registry &r, NodesPanel &panel) {
     }
     return page;
 }
-// The fault the page's occurrence of the node holds in its mesh's cook, or null for a page with no occurrence.
+// Return no fault for pages without mesh occurrences.
 const NodeFault *FaultOf(const state::Registry &r, const NodePage &page, state::Entity node) {
     if (page.Mesh == state::Null) return nullptr;
     auto path = page.Path;
@@ -866,9 +830,8 @@ const NodeFault *FaultOf(const state::Registry &r, const NodePage &page, state::
 uint64_t Mix(uint64_t hash, uint64_t value) { return hash ^ (value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u)); }
 uint64_t Mix(uint64_t hash, std::string_view text) { return Mix(hash, std::hash<std::string_view>{}(text)); }
 
-// Brings the page's rows, boxes and automatic layout up to date with its view and the theme.
-// A node whose text is unchanged keeps its box, and unchanged texts and wires keep the layout.
-// Returns whether the layout changed.
+// Reuse boxes for unchanged text and layout for unchanged text and wires.
+// Return whether layout changed.
 bool Measure(NodePage &page, const NodeTheme &theme, float cell, bool restyled) {
     const auto &view = page.View;
     const auto count = uint32_t(view.Nodes.size());
@@ -916,19 +879,17 @@ bool Measure(NodePage &page, const NodeTheme &theme, float cell, bool restyled) 
     return true;
 }
 
-// The node whose input the wire slot is.
 uint32_t ReaderOf(const NodeView &view, uint32_t slot) { return uint32_t(std::ranges::upper_bound(view.InputFirst, slot) - view.InputFirst.begin()) - 1u; }
-// Whether the link from node `from` into node `to` runs through the lanes or the return row of the automatic layout, which holds while both nodes are at their automatic cells.
+// Use automatic lanes only while both endpoints remain at automatic positions.
 bool Routed(const NodePage &page, uint32_t from, uint32_t to) {
     const auto automatic = [&](uint32_t n) { return page.Boxes[n].X == page.Auto[n].X && page.Boxes[n].Y == page.Auto[n].Y; };
     return automatic(from) && automatic(to);
 }
-// The lanes the wire slot's link crosses, from left to right.
 std::span<const uint32_t> CrossedBy(const NodePage &page, uint32_t slot) {
     const auto &lanes = page.Lanes;
     return std::span{lanes.Crossed}.subspan(lanes.SlotFirst[slot], lanes.SlotFirst[slot + 1u] - lanes.SlotFirst[slot]);
 }
-// Files the wire in the reader's slot under the rows the boxes of its two nodes and the lanes it runs through span.
+// Index the wire over both endpoint boxes and all intermediate lane rows.
 void FileWire(NodePage &page, uint32_t slot, uint32_t reader) {
     const auto from = page.View.Wires[slot].FromNode;
     const auto routed = Routed(page, from, reader);
@@ -940,7 +901,6 @@ void FileWire(NodePage &page, uint32_t slot, uint32_t reader) {
     if (const auto row = page.Lanes.Returns[slot].Row; routed && row != NoNode) bottom = std::max(bottom, row + 1u);
     SetRows(page.Wires, slot, top, bottom - 1u);
 }
-// Files each wire that touches the node.
 void FileWires(NodePage &page, uint32_t n) {
     const auto &view = page.View;
     for (auto slot = view.InputFirst[n]; slot < view.InputFirst[n + 1u]; ++slot) {
@@ -949,16 +909,13 @@ void FileWires(NodePage &page, uint32_t n) {
     for (const auto slot : std::span{page.Out}.subspan(page.OutFirst[n], page.OutFirst[n + 1u] - page.OutFirst[n])) FileWire(page, slot, ReaderOf(view, slot));
 }
 
-// Arranges the page's boxes: each at its automatic cell, then each placed one at its cell.
-// A placed box takes the cell nearest its own where it overlaps no placed box before it, and an automatic box a placed one overlaps moves to the nearest free cell.
-// Every node position the editor uses comes from here, so nodes never overlap.
-// Without a new layout, only the boxes away from their automatic cells are arranged again.
+// Resolve collisions in placement order, moving automatic boxes to the nearest free cells.
+// For unchanged layouts, reconsider only displaced boxes.
 void Arrange(const state::Registry &r, NodePage &page, bool relaid) {
     const auto &view = page.View;
     const auto count = uint32_t(view.Nodes.size());
     const auto &wires = view.Wires;
     auto &boxes = page.Boxes;
-    // The nodes that were away from their automatic cells before this pass.
     auto changed = std::move(page.Moved);
     if (relaid) {
         boxes = page.Auto;
@@ -1020,7 +977,7 @@ void Arrange(const state::Registry &r, NodePage &page, bool relaid) {
     }
 }
 
-// The screen layout of the graph, with cell c at Origin + c * Step.
+// Map cell c to Origin + c * Step.
 struct PageScreen {
     const NodeTheme &Theme;
     ImVec2 Origin;
@@ -1028,19 +985,17 @@ struct PageScreen {
     float Zoom;
     uint32_t Expanded;
     NodePage &Page;
-    std::vector<uint32_t> Shown, ShownWires; // The nodes and wire slots whose rows meet the canvas, in order
-    uint32_t DetachNode{NoNode}; // The node whose input link in DetachSlot a wire drag has picked up
+    std::vector<uint32_t> Shown, ShownWires; // Visible nodes and wire slots in order
+    uint32_t DetachNode{NoNode}; // Node whose input link is being dragged
     uint16_t DetachSlot{};
-    uint32_t DropNode{NoNode}; // The node whose multi-input socket DropSocket leaves a gap at DropIndex for the held wire
+    uint32_t DropNode{NoNode}; // Reserve DropIndex for the dragged wire
     uint16_t DropSocket{}, DropIndex{};
 };
 uint32_t RowAt(const PageScreen &graph, float y) { return uint32_t(std::max(0.f, std::floor((y - graph.Origin.y) / graph.Step))); }
-// The node's rows, which for the expanded node fit its open tray.
 uint32_t HeightOf(const PageScreen &graph, uint32_t node) {
     const uint32_t outputs = uint32_t(NodeSockets(graph.Page.View, node).size()) - InputsOf(graph.Page.View, node);
     return node == graph.Expanded ? 1u + std::max({uint32_t(graph.Page.Rows[node].OpenCount()), outputs, 1u}) : graph.Page.Boxes[node].H;
 }
-// The node's rectangle, which the theme's margin separates from the edges of its cells.
 ImRect RectOf(const PageScreen &graph, uint32_t node) {
     const auto &box = graph.Page.Boxes[node];
     const float margin = graph.Theme.Sizes.Margin * graph.Zoom;
@@ -1050,7 +1005,7 @@ ImVec2 RowAt(const PageScreen &graph, uint32_t node, bool input, uint32_t row) {
     const auto &box = graph.Page.Boxes[node];
     return graph.Origin + ImVec2{float(box.X) + (input ? .5f : float(box.W) - .5f), float(box.Y) + 1.5f + float(row)} * graph.Step;
 }
-// The sockets of a closed tray are all at the tray's chevron.
+// Anchor collapsed tray sockets at the chevron.
 ImVec2 SocketAt(const PageScreen &graph, uint32_t node, uint16_t socket) {
     const auto inputs = InputsOf(graph.Page.View, node);
     if (socket >= inputs) return RowAt(graph, node, false, socket - inputs);
@@ -1063,21 +1018,17 @@ ImRect TrayRect(const PageScreen &graph, uint32_t node) {
     const auto at = TrayAt(graph, node);
     return {{at.x - reach, at.y - row * .5f}, {at.x + reach, at.y + (float(graph.Page.Rows[node].Tray) - .5f) * row}};
 }
-// The end point of link `position` of `total` on a multi-input socket.
-// The links are evenly spaced and centered on the socket.
+// Center evenly spaced links on the socket.
 ImVec2 MultiAt(const PageScreen &graph, ImVec2 socket, uint32_t position, uint32_t total) {
     const float spacing = std::min(MultiSpacing, MultiHalf * 2.f / float(std::max(total, 1u))) * graph.Step;
     return {socket.x, socket.y + (float(position) - float(total - 1u) * .5f) * spacing};
 }
-// The index, among the socket's links, of the link a wire drag has picked up, or none.
 std::optional<uint16_t> DetachedIndex(const PageScreen &graph, uint32_t node, uint16_t socket) {
     if (graph.DetachNode != node || SlotSocket(graph.Page.View, node, graph.DetachSlot) != socket) return {};
     return SlotIndex(graph.Page.View, node, graph.DetachSlot);
 }
-// The number of links drawn into the socket, which leaves out a picked-up link.
 uint32_t ShownLinks(const PageScreen &graph, uint32_t node, uint16_t socket) { return LinksInto(graph.Page.View, node, socket) - uint32_t(DetachedIndex(graph, node, socket).has_value()); }
-// Where the slot's wire ends.
-// On a multi-input socket, the links skip a picked-up link and leave a gap where the held wire would drop.
+// Skip the detached link and reserve a gap for the new insertion.
 ImVec2 SlotAt(const PageScreen &graph, uint32_t node, uint16_t slot) {
     const auto &view = graph.Page.View;
     const auto socket = SlotSocket(view, node, slot);
@@ -1092,10 +1043,9 @@ ImVec2 SlotAt(const PageScreen &graph, uint32_t node, uint16_t slot) {
     return MultiAt(graph, at, position, total);
 }
 
-// A wire's drawn path: its start, then the two control points and the end of each cubic segment.
-// A straight segment's control points are its ends.
+// Store the start followed by two controls and an endpoint per cubic.
+// Straight segments use their endpoints as controls.
 using Wire = std::span<const ImVec2>;
-// Extends the path with a curve that leaves its end and reaches `to` level, with handles that shorten as the curve flattens.
 void CurveTo(std::vector<ImVec2> &path, ImVec2 to, float curving) {
     const auto from = path.back();
     const float dx = std::abs(to.x - from.x), dy = std::abs(to.y - from.y);
@@ -1111,7 +1061,7 @@ ImVec2 NearestOnWire(Wire w, ImVec2 p) {
     }
     return nearest;
 }
-// Whether the wire crosses the rectangle, testing each of its segments as straight pieces.
+// Approximate curves with line segments for intersection tests.
 bool Crosses(Wire w, const ImRect &rect) {
     constexpr int Pieces{24};
     for (size_t i = 1u; i < w.size(); i += 3u) {
@@ -1140,10 +1090,9 @@ void DrawWire(ImDrawList &draw, Wire w, ImU32 color, float thickness) {
     }
     draw.PathStroke(color, ImDrawFlags_None, thickness);
 }
-// Calls `f(wire, link, node, slot)` for each drawn link.
-// A routed link runs level from its socket to the free column after its node's column, curves across each free column to the next lane or to its reader's column, and runs along the middle of each lane.
-// A routed link that returns leaves into the free column right of its source's column, runs left along the free row below the island, and rises in the free column left of its reader.
-// Any other link is one curve from socket to socket.
+// Visit each visible link as `f(wire, link, node, slot)`.
+// Route through lane centers and free columns, using the row below the component for backward links.
+// Connect manually placed nodes with a single curve.
 void ForEachWire(const PageScreen &graph, auto &&f) {
     const auto &view = graph.Page.View;
     const auto &page = graph.Page;
@@ -1183,7 +1132,7 @@ void ForEachWire(const PageScreen &graph, auto &&f) {
 
 enum class HitType : uint8_t { None,
                                Socket,
-                               Parameters, // A node's closed tray
+                               Parameters,
                                Node };
 struct Hit {
     HitType Type{HitType::None};
@@ -1191,7 +1140,7 @@ struct Hit {
     uint16_t Socket{};
     uint16_t Index{}; // On a multi-input socket, the index of the link nearest the mouse
 };
-// Tests the expanded node first, then sockets before node bodies, with later-drawn nodes first.
+// Test expanded nodes first, sockets before bodies and other nodes in reverse draw order.
 Hit HitTest(const PageScreen &graph, ImVec2 mouse) {
     const auto &view = graph.Page.View;
     const float reach = std::max(graph.Theme.Sizes.SocketRadius * graph.Zoom, 4.f) + 3.f;
@@ -1244,8 +1193,7 @@ bool Accepts(const state::Registry &r, const NodeView &view, uint32_t held_node,
     const auto *input = std::get_if<SceneReference>(&a);
     return input ? ReferenceAccepts(r, *input, std::get<state::Entity>(b)) : ReferenceAccepts(r, std::get<SceneReference>(b), std::get<state::Entity>(a));
 }
-// The node's visible sockets that the held wire can link with.
-// With `tray`, only its tray sockets.
+// Limit compatible targets to tray sockets when `tray` is set.
 std::vector<uint16_t> LinkingSockets(const state::Registry &r, const PageScreen &graph, uint32_t held_node, uint16_t held_socket, uint32_t node, bool tray) {
     const auto &view = graph.Page.View;
     const auto inputs = InputsOf(view, node);
@@ -1267,15 +1215,14 @@ action::nodes::Unlink UnlinkOf(const NodeView &view, uint32_t node, uint16_t slo
 action::nodes::InsertNode InsertOf(const NodeView &view, uint32_t node, uint32_t to_node, uint16_t to_slot, uint32_t shift = 0u) {
     return {view.Graph, view.Nodes[node].Item, view.Nodes[to_node].Item, SocketId(view, to_node, SlotSocket(view, to_node, to_slot)), shift, SlotIndex(view, to_node, to_slot)};
 }
-// The assignment that links a scene page's reference socket with an item socket, given in either order.
+// Accept reference and item sockets in either order.
 action::nodes::AssignReference AssignOf(const NodeView &view, uint32_t a_node, uint16_t a_socket, uint32_t b_node, uint16_t b_socket) {
     const auto &a = BindingOf(view, a_node, a_socket), &b = BindingOf(view, b_node, b_socket);
     const auto *input = std::get_if<SceneReference>(&a);
     return input ? action::nodes::AssignReference{*input, std::get<state::Entity>(b)} : action::nodes::AssignReference{std::get<SceneReference>(b), std::get<state::Entity>(a)};
 }
-// Links the held wire to the socket, at `index` among a multi-input socket's links.
-// A wire picked up from an input is unlinked from that input in the same undo step.
-// Dropping it back on that input changes nothing, or reorders it on a multi-input socket.
+// Disconnect and reconnect in one undo step.
+// Dropping on the same multi-input socket can reorder links.
 void Connect(const state::Registry &r, NodesPanel &panel, const NodeView &view, uint32_t node, uint16_t socket, uint16_t index = UINT16_MAX) {
     const bool detached = panel.DetachNode != NoNode;
     const auto left_node = panel.DetachNode;
@@ -1288,7 +1235,7 @@ void Connect(const state::Registry &r, NodesPanel &panel, const NodeView &view, 
         action::AddToGesture(LinkOf(view, panel.DragNode, panel.DragSocket, node, socket, index));
         if (detached && !returns) action::AddToGesture(UnlinkOf(view, left_node, left_slot));
     } else {
-        // The reference the wire left clears first, so a list entry dropped back on its own list is added again.
+        // Clear the old reference before reinserting an entry into its original list.
         if (const auto *left = detached && !returns ? std::get_if<SceneReference>(&BindingOf(view, left_node, left_slot)) : nullptr; left && ReferenceAccepts(r, *left, state::Null)) {
             action::AddToGesture(action::nodes::AssignReference{*left, state::Null});
         }
@@ -1299,9 +1246,7 @@ void Disconnect(const state::Registry &r, const NodeView &view, uint32_t node, u
     if (view.Authored) action::Emit(UnlinkOf(view, node, slot));
     else if (const auto *reference = std::get_if<SceneReference>(&BindingOf(view, node, slot)); reference && ReferenceAccepts(r, *reference, state::Null)) action::Emit(action::nodes::AssignReference{*reference, state::Null});
 }
-// Drops the held wire on a node.
-// With one socket that can take it, links to that socket, and with several, opens the port picker.
-// Returns whether the picker opened.
+// Connect the sole compatible socket or return true if several targets opened the picker.
 bool DropOnNode(const state::Registry &r, NodesPanel &panel, const PageScreen &graph, uint32_t node, bool tray) {
     const auto sockets = LinkingSockets(r, graph, panel.DragNode, panel.DragSocket, node, tray);
     if (sockets.size() == 1u) Connect(r, panel, graph.Page.View, node, sockets.front());
@@ -1312,7 +1257,7 @@ bool DropOnNode(const state::Registry &r, NodesPanel &panel, const PageScreen &g
     return true;
 }
 
-// Begin moving the selected nodes after the node count exceeds `after`, with the active node starting from the cell.
+// Begin dragging above the `after` count with the active node at the given cell.
 void Grab(NodesPanel &panel, uint32_t after, uvec2 start) {
     panel.Drag = NodeDrag::Grab;
     panel.DragNode = NoNode;
@@ -1326,7 +1271,6 @@ std::vector<uint32_t> SelectedNodes(const state::Registry &r, const NodeView &vi
     std::vector<uint32_t> selected;
     if (view.Nodes.empty()) return selected;
     if (!view.Authored) {
-        // The selected entities are few beside a page's nodes, so each one looks its node up.
         const auto add = [&](state::Entity e) {
             if (const auto n = NodeOf(view, e); n != NoNode) selected.push_back(n);
         };
@@ -1345,8 +1289,8 @@ std::vector<uint32_t> SelectedNodes(const state::Registry &r, const NodeView &vi
     return selected;
 }
 
-// Connect adjacent selected nodes in horizontal order, using the first compatible input.
-// Skip cycles and occupied inputs unless `replace` is set.
+// Connect adjacent selections left to right at the first compatible input.
+// Avoid cycles and preserve occupied inputs unless `replace` is set.
 std::vector<action::nodes::Link> MakeLinks(const NodePage &page, std::vector<uint32_t> nodes, bool replace) {
     const auto &view = page.View;
     if (!view.Authored) return {};
@@ -1362,7 +1306,7 @@ std::vector<action::nodes::Link> MakeLinks(const NodePage &page, std::vector<uin
         const auto first_link = [&](bool linked) -> std::optional<action::nodes::Link> {
             for (uint16_t input = 0u; input < InputsOf(view, to); ++input) {
                 const auto current = wires[input_first[to] + input];
-                // An input this command already linked keeps its new link.
+                // Preserve links made earlier in this command.
                 if ((current.FromNode != NoNode) != linked || current != view.Wires[input_first[to] + input]) continue;
                 for (uint16_t output = InputsOf(view, from); output < from_sockets.size(); ++output) {
                     if (Links(from_sockets[output], to_sockets[input]) && (current.FromNode != from || current.FromSocket != output)) return action::nodes::Link{view.Graph, view.Nodes[from].Item, output, view.Nodes[to].Item, input};
@@ -1381,13 +1325,12 @@ std::vector<action::nodes::Link> MakeLinks(const NodePage &page, std::vector<uin
     return links;
 }
 
-// The link a dragged node would be inserted into, and the cells that link's reader moves right to make room.
 struct Insert {
     uint32_t ToNode;
     uint16_t ToSlot;
     uint32_t Shift;
 };
-// Of the links that cross the node's box and that it can be inserted into, the one passing nearest its main input socket.
+// Choose the compatible crossing nearest the main input.
 std::optional<Insert> InsertTarget(const PageScreen &graph, uint32_t node) {
     const auto &view = graph.Page.View;
     const auto input = view.Authored ? MainSocket(view.Nodes[node].Kind, SocketDirection::In) : std::nullopt;
@@ -1408,19 +1351,16 @@ std::optional<Insert> InsertTarget(const PageScreen &graph, uint32_t node) {
     return insert;
 }
 
-// The links a held node makes when it is dropped with the mouse over another node's port column.
 struct Dock {
-    uint32_t Node{NoNode}; // The node whose port column is under the mouse
-    std::vector<std::pair<uint16_t, uint16_t>> Links; // Each socket of Node with the held node's socket it links with
+    uint32_t Node{NoNode};
+    std::vector<std::pair<uint16_t, uint16_t>> Links;
 };
-// On the port cell of a socket the held node can link with, the dock links that socket.
-// Anywhere else on the column, it links each output with the first input that is unlinked, or whose link the held node can be inserted into.
+// Target a compatible socket under the pointer or match outputs to the first free or insertable inputs.
 Dock DockOf(const state::Registry &r, const PageScreen &graph, uint32_t held, ImVec2 mouse) {
     const auto &view = graph.Page.View;
     const auto cell = (mouse - graph.Origin) / graph.Step;
     if (cell.x < 0.f || cell.y < 0.f) return {};
     const auto x = uint32_t(cell.x), y = uint32_t(cell.y);
-    // Whether the cell is in the node's input column, in its output column, or in neither.
     const auto column = [&](uint32_t n) -> std::optional<bool> {
         const auto &box = graph.Page.Boxes[n];
         if (n == held || y < box.Y || y >= box.Y + HeightOf(graph, n)) return {};
@@ -1428,7 +1368,7 @@ Dock DockOf(const state::Registry &r, const PageScreen &graph, uint32_t held, Im
         if (box.Out && x + 1u == box.X + box.W) return false;
         return {};
     };
-    // The expanded node's open tray covers the nodes under it.
+    // The expanded tray obscures underlying nodes.
     Dock dock;
     for (const auto n : graph.Shown) {
         if (column(n) && (dock.Node == NoNode || n == graph.Expanded)) dock.Node = n;
@@ -1436,11 +1376,10 @@ Dock DockOf(const state::Registry &r, const PageScreen &graph, uint32_t held, Im
     const auto node = dock.Node;
     if (node == NoNode) return dock;
     const bool input = *column(node);
-    // The links run from the outputs of `from` to the inputs of `to`.
     const auto from = input ? held : node, to = input ? node : held;
     if (view.Authored && Upstream(view.InputFirst, std::span{view.Wires}, from, [](uint32_t) { return true; })[to]) return dock;
     const auto inputs = InputsOf(view, node);
-    std::optional<uint16_t> under; // The socket whose port cell is under the mouse
+    std::optional<uint16_t> under;
     for (uint16_t s = input ? 0u : inputs; s < (input ? inputs : uint16_t(NodeSockets(view, node).size())); ++s) {
         const bool in_closed_tray = input && node != graph.Expanded && InTray(view, node, s);
         if (!in_closed_tray && RowAt(graph, SocketAt(graph, node, s).y) == y) under = s;
@@ -1448,7 +1387,7 @@ Dock DockOf(const state::Registry &r, const PageScreen &graph, uint32_t held, Im
     const auto takes = [&](uint16_t i) {
         return LinksInto(view, to, i) == 0u || NodeSockets(view, to)[i].Multi || (input && view.Authored && Inserts(view, held, node, i));
     };
-    // Pairs each output with the first input that takes it, or with `only`, that socket of the node alone, where a linked input also counts.
+    // Restrict matching to `only` when specified, including occupied sockets.
     const auto pair_up = [&](std::optional<uint16_t> only) {
         std::vector<bool> paired(InputsOf(view, to));
         for (auto o = InputsOf(view, from); o < uint16_t(NodeSockets(view, from).size()); ++o) {
@@ -1465,9 +1404,8 @@ Dock DockOf(const state::Registry &r, const PageScreen &graph, uint32_t held, Im
     if (dock.Links.empty()) pair_up({});
     return dock;
 }
-// Links the held node as the dock pairs its sockets, in place of the staged move.
-// The held node loses its placed cell, so the page lays it out from its connections.
-// It is inserted into each link that takes it at the node's socket: the link into an input that is not a multi-input, or every link from an output.
+// Replace the staged move with connections and remove manual placement.
+// Insert into a single incoming link or all compatible outgoing links.
 void DropOnPorts(const PageScreen &graph, uint32_t held, const Dock &dock) {
     const auto &view = graph.Page.View;
     action::Cancel();
@@ -1478,14 +1416,14 @@ void DropOnPorts(const PageScreen &graph, uint32_t held, const Dock &dock) {
             action::AddToGesture(AssignOf(view, held, held_socket, dock.Node, socket));
             continue;
         }
-        // The first insert links both of the held node's main sockets, and each later one moves the reader's link to its main output.
+        // Connect both main sockets on the first insertion and redirect later readers to the same output.
         bool inserted = false;
         const auto insert = [&](uint32_t reader, uint16_t slot) {
             if (!Inserts(view, held, reader, slot)) return;
             if (!std::exchange(inserted, true)) return action::AddToGesture(InsertOf(view, held, reader, slot));
             const auto to = SlotSocket(view, reader, slot);
             action::AddToGesture(LinkOf(view, held, *MainSocket(view.Nodes[held].Kind, SocketDirection::Out), reader, to, SlotIndex(view, reader, slot)));
-            // A multi-input socket gets the new link before the one it replaces.
+            // Insert the new link before removing the old one to preserve order.
             if (!NodeSockets(view, reader)[to].Multi) return;
             auto unlink = UnlinkOf(view, reader, slot);
             ++unlink.Index;
@@ -1509,7 +1447,7 @@ void Interact(const state::Registry &r, NodesPanel &panel, PageScreen &graph, co
     const auto active_node = ActiveIndex(r, view);
     const auto mouse = io.MousePos;
     const bool mouse_moved = io.MouseDelta.x != 0.f || io.MouseDelta.y != 0.f;
-    // A scene or document page selects its nodes' entities, and no active node keeps the active one.
+    // Preserve the active entity when the page supplies no active node.
     const auto select = [&](const std::vector<uint32_t> &selection, uint32_t active) {
         const auto active_item = active == NoNode ? state::Null : nodes[active].Item;
         if (view.Authored) action::Emit(action::nodes::SelectItems{view.Graph, active_item, ItemsOf(view, selection)});
@@ -1521,8 +1459,7 @@ void Interact(const state::Registry &r, NodesPanel &panel, PageScreen &graph, co
         panel.Linking = linking;
         OpenPopup("##AddNode");
     };
-    // Moves the selected nodes together to the cells nearest the mouse where they fit among the other nodes.
-    // The graph takes the staged cells, so this frame draws them.
+    // Stage the nearest free group placement for display in this frame.
     const auto follow = [&](bool first) {
         const auto &held = graph.Page.Boxes[panel.DragNode];
         const int64_t wanted_x = int64_t(panel.MoveStart.x) + std::lround((mouse.x - panel.Press.x) / graph.Step), wanted_y = int64_t(panel.MoveStart.y) + std::lround((mouse.y - panel.Press.y) / graph.Step);
@@ -1572,7 +1509,6 @@ void Interact(const state::Registry &r, NodesPanel &panel, PageScreen &graph, co
         if (IsMouseClicked(ImGuiMouseButton_Left)) {
             panel.Press = vec2{mouse};
             if (hit.Type == HitType::Socket) {
-                // Dragging from a linked input picks up that link, and the drag then holds the link's output end.
                 panel.Drag = NodeDrag::Wire;
                 if (hit.Socket < InputsOf(view, hit.Node) && LinksInto(view, hit.Node, hit.Socket) > 0u) {
                     const auto slot = SlotOf(view, hit.Node, hit.Socket, hit.Index);
@@ -1624,22 +1560,20 @@ void Interact(const state::Registry &r, NodesPanel &panel, PageScreen &graph, co
             open_add(false);
         } else if (Shortcut(ImGuiKey_X, Key) || Shortcut(ImGuiKey_Delete, Key) || Shortcut(ImGuiKey_Backspace, Key)) {
             auto items = ItemsOf(view, selected);
-            // A subgraph's boundaries stay.
             if (view.Authored) std::erase(items, view.Graph);
             if (items.empty()) {
             } else if (view.Authored) action::Emit(action::nodes::DeleteNodes{view.Graph, items});
             else if (!r.all_of<BoneIndex>(items.front())) {
-                // A subgraph a subgraph node uses stays, and its refused delete is a step of its own, which reports it.
+                // Report failure to delete an in-use subgraph in a separate step.
                 std::vector<state::Entity> deleted, used;
                 for (const auto item : items) (item != state::Document && r.all_of<Subgraph, GraphNodes>(item) && SubgraphUsed(UsesOf(r, panel), item) ? used : deleted).push_back(item);
                 if (!deleted.empty()) action::Emit(action::nodes::DeleteItems{std::move(deleted)});
                 for (const auto subgraph : used) action::Post(action::nodes::DeleteSubgraph{subgraph});
             }
-            // Bones are deleted the way the viewport deletes them, in the armature's Edit mode.
+            // Delete bones in armature Edit mode as in the viewport.
             else if (IsBoneEditMode(r))
                 action::Emit(action::bone::DeleteSelected{});
         } else if (const bool replace = Shortcut(ImGuiMod_Shift | ImGuiKey_J, Key); replace || Shortcut(ImGuiKey_J, Key)) {
-            // The links go into one undo step.
             if (auto links = MakeLinks(graph.Page, selected, replace); !links.empty() && action::Begin(action::Phase::Record)) {
                 for (auto &link : links) action::AddToGesture(std::move(link));
             }
@@ -1647,7 +1581,7 @@ void Interact(const state::Registry &r, NodesPanel &panel, PageScreen &graph, co
             auto copied = ItemsOf(view, selected);
             std::erase(copied, view.Graph);
             if (view.Authored && !copied.empty()) {
-                // The grab starts the copies from the cell of the node whose copy becomes active.
+                // Use the original cell of the active copy as the drag origin.
                 const auto &held = graph.Page.Boxes[std::ranges::binary_search(selected, active_node) ? active_node : selected.back()];
                 action::Emit(action::nodes::DuplicateNodes{view.Graph, std::move(copied)});
                 Grab(panel, uint32_t(nodes.size()), {held.X, held.Y});
@@ -1719,15 +1653,14 @@ void Interact(const state::Registry &r, NodesPanel &panel, PageScreen &graph, co
 char Lower(char c) { return char(std::tolower(static_cast<unsigned char>(c))); }
 bool Matches(std::string_view label, std::string_view text) { return text.empty() || !std::ranges::search(label, text, {}, Lower, Lower).empty(); }
 bool StartsWith(std::string_view label, std::string_view text) { return std::ranges::starts_with(label, text, {}, Lower, Lower); }
-// A definition the Add menu and search offer: the node it adds, its title, the menu it is filed under, and the menus the search shows before it, such as "Operators > Boolean >".
-// An operation of a kind is found by search, and its kind's entry stands for it in the menu.
+// Index individual operations for search and group them by kind in the menu.
 struct AddEntry {
     action::nodes::NodeSpec Node;
     std::string Title, Group, Groups;
     bool Operation{};
 };
 bool IsOp(const AddEntry &entry) { return std::holds_alternative<action::nodes::OpNode>(entry.Node); }
-// The definitions every document offers, in menu order: each kind group with its kinds, each followed by its operations, then its built-in subgraphs, then the ops of the MaterialX group of its title, and then each other group of ops.
+// Order definitions by group, with operations after each kind and built-ins before MaterialX nodes.
 const std::vector<AddEntry> &FixedEntries() {
     static const auto entries = [] {
         std::vector<AddEntry> entries;
@@ -1757,8 +1690,7 @@ const std::vector<AddEntry> &FixedEntries() {
     }();
     return entries;
 }
-// The definitions the graph's Add menu and search offer, in menu order: the fixed ones, then under Subgraphs each of the document's subgraphs that does not contain the graph, which `own` holds.
-// A material's graph, and a null graph, offer only the ops.
+// Exclude recursive subgraph choices and restrict material or null graphs to ops.
 std::vector<const AddEntry *> AddableEntries(const state::Registry &r, state::Entity graph, std::vector<AddEntry> &own) {
     const bool ops = graph == state::Null || r.all_of<MaterialGraph>(graph);
     std::vector<const AddEntry *> entries;
@@ -1771,7 +1703,7 @@ std::vector<const AddEntry *> AddableEntries(const state::Registry &r, state::En
     for (const auto &entry : own) entries.push_back(&entry);
     return entries;
 }
-// The entries whose title has the text, or for an op its MaterialX node name, case-insensitively, with prefix matches first.
+// Match titles and MaterialX names case-insensitively and rank prefix matches first.
 std::vector<const AddEntry *> SearchEntries(std::span<const AddEntry *const> entries, std::string_view text) {
     const auto node_of = [](const AddEntry &entry) { return IsOp(entry) ? std::string_view{std::get<action::nodes::OpNode>(entry.Node).Node} : std::string_view{}; };
     std::vector<const AddEntry *> found;
@@ -1785,13 +1717,11 @@ int MoveHighlight(ImGuiInputTextCallbackData *data) {
     *static_cast<int *>(data->UserData) += data->EventKey == ImGuiKey_DownArrow ? 1 : -1;
     return 0;
 }
-// A menu's search text, the result highlighted before this frame's keys, and whether Enter was pressed in the field.
 struct Search {
     std::string_view Text;
     int Previous;
     bool Enter;
 };
-// Draws a menu's search field, which takes the keyboard as the menu appears.
 Search SearchField(NodesPanel &panel) {
     if (IsWindowAppearing()) {
         panel.Search = {};
@@ -1805,17 +1735,15 @@ Search SearchField(NodesPanel &panel) {
     return {panel.Search.data(), previous, enter};
 }
 
-// A socket of the node an Add menu entry adds, which the Add menu offers to link a dropped wire through.
-// Socket is the socket's index, or for a subgraph node the port's id.
+// Use port IDs for subgraphs and socket indices otherwise.
 struct LinkingEntry {
     action::nodes::NodeSpec Node;
     uint16_t Socket;
-    graph::Socket Shown; // The socket as a new node has it
+    graph::Socket Shown;
     std::string Groups;
     const char *SocketName;
     std::string Label;
 };
-// Appends the sockets of the node the entry adds.
 void AppendSockets(const state::Registry &r, const AddEntry &entry, std::vector<LinkingEntry> &sockets) {
     const auto add = [&](uint16_t socket, graph::Socket shown, const char *name) { sockets.push_back({entry.Node, socket, shown, entry.Title + " >", name, entry.Title + " " + name}); };
     const auto add_ports = [&](SubgraphRef subgraph) {
@@ -1843,7 +1771,6 @@ void AppendSockets(const state::Registry &r, const AddEntry &entry, std::vector<
         entry.Node
     );
 }
-// The sockets of the node each fixed entry adds.
 const std::vector<LinkingEntry> &FixedSockets() {
     static const auto sockets = [] {
         std::vector<LinkingEntry> sockets;
@@ -1854,8 +1781,7 @@ const std::vector<LinkingEntry> &FixedSockets() {
     return sockets;
 }
 constexpr int ResultRows{10};
-// Draws each row's groups before its label, which texts(i) returns.
-// Returns the clicked row, or the highlighted row on Enter, and closes the popup.
+// Return the clicked row or the highlighted row on Enter and close the popup.
 std::optional<int> DrawResults(int count, float width, int &highlight, int previous, bool enter, auto &&texts) {
     highlight = std::max(0, std::min(highlight, count - 1));
     const float rows = float(std::min(count, ResultRows));
@@ -1878,7 +1804,7 @@ std::optional<int> DrawResults(int count, float width, int &highlight, int previ
     if (picked) CloseCurrentPopup();
     return picked;
 }
-// Draws a menu for each group of the entries, in order, with the ops of a group after its other entries, and returns the entry clicked.
+// List ops last within each group.
 const AddEntry *DrawEntryMenus(std::span<const AddEntry *const> entries) {
     const AddEntry *picked = nullptr;
     for (size_t first = 0u; first < entries.size();) {
@@ -1901,8 +1827,6 @@ const AddEntry *DrawEntryMenus(std::span<const AddEntry *const> entries) {
     }
     return picked;
 }
-// A search field over a menu for each group of the entries, or over the entries matching its text.
-// Returns the entry picked.
 const AddEntry *DrawEntryChoice(std::span<const AddEntry *const> entries, NodesPanel &panel) {
     const auto search = SearchField(panel);
     if (search.Text.empty()) return DrawEntryMenus(entries);
@@ -1935,7 +1859,7 @@ void DrawAddMenu(const state::Registry &r, NodesPanel &panel, const NodeView &vi
         if (picked && interactive) {
             const auto &socket = *sockets[*picked];
             action::Emit(action::nodes::AddNode{graph, socket.Node}, action::Phase::Stage);
-            // The added node becomes the graph's active node, which the next frame links through the entry's socket.
+            // Connect the newly active node on the next frame.
             const auto item = view.Nodes[panel.DragNode].Item;
             const auto held_id = SocketId(view, panel.DragNode, panel.DragSocket);
             panel.LinkingAdd = held.Direction == SocketDirection::Out ? action::nodes::Link{graph, item, held_id, state::Null, socket.Socket} : action::nodes::Link{graph, state::Null, socket.Socket, item, held_id};
@@ -1953,7 +1877,7 @@ void DrawPortPicker(const state::Registry &r, NodesPanel &panel, const PageScree
     if (panel.PickNode == NoNode) return;
     const auto &view = graph.Page.View;
     if (!BeginPopup("##PickPort")) {
-        // Closing the picker without a choice leaves a picked-up link where it was.
+        // Preserve the original link on cancellation.
         panel.PickNode = NoNode;
         if (panel.Drag != NodeDrag::Wire) panel.DetachNode = NoNode;
         return;
@@ -1983,7 +1907,6 @@ void RecordHover(const state::Registry &r, const NodesPanel &panel, const NodePa
         const auto *error = view.Authored ? FaultOf(r, page, entity) : nullptr;
         static std::string status;
         if (error) status = FaultText(*view.Authored, entity, *error);
-        // A node's help is its definition's: an op's document, a built-in subgraph's, or else its kind's.
         const auto *use = view.Authored ? view.Authored->try_get<const SubgraphNode>(entity) : nullptr;
         const auto *builtin_subgraph = use ? std::get_if<BuiltinSubgraphId>(&use->SubgraphId) : nullptr;
         const auto *help = op ? OpDoc(op->Node, declaration) : builtin_subgraph ? BuiltinSubgraphs[size_t(*builtin_subgraph)].Help :
@@ -2004,7 +1927,7 @@ void RecordHover(const state::Registry &r, const NodesPanel &panel, const NodePa
             .Label = view.Authored || *label ? label : "Reference",
             .Path = type,
             .Type = SocketTypeText(socket),
-            // A linked input's parameter value is unused, so its help says how to move the link.
+            // Show link controls instead of help for an overridden parameter.
             .Help = !view.Authored ? "Reference to a document item" : socket.Multi ? "Accepts any number of links. They apply in order from top to bottom. Drag a link along the socket to reorder it." :
                 linked                                                             ? "Drag to move this link to another input. Drop it on empty canvas to unlink." :
                 kind == KindOf<SubgraphNode>                                       ? "Named subgraph interface port" :
@@ -2052,27 +1975,25 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
             else panel.Drag = NodeDrag::None;
         }
     }
-    // Clamp the offset so nothing left of or above the margin shows.
     canvas.Offset = {std::min(canvas.Offset.x, 0.f), std::min(canvas.Offset.y, 0.f)};
     const float cell = CellOf(theme);
     const float margin = CanvasMargin * cell * canvas.Zoom;
     const bool restyled = page.Theme != theme.Sizes || page.Cell != cell || page.Font != GetFontSize();
     const bool rebuilt = std::exchange(page.Rebuilt, false);
     const bool relaid = (rebuilt || restyled) && Measure(page, theme, cell, restyled);
-    // A rebuilt view can show another graph with the same texts and wires, whose own placed cells the boxes take.
+    // Identical text and wires can belong to different graphs with different manual positions.
     if (const auto cells = r.Resources.get<const GraphChanges>().CellsRevision; relaid || rebuilt || page.Cells != cells) {
         Arrange(r, page, relaid);
         page.Cells = cells;
     }
     PageScreen graph{theme, origin + Im(canvas.Offset) + ImVec2{margin, margin}, cell * canvas.Zoom, canvas.Zoom, NoNode, page};
     if (panel.Expanded < nodes.size() && page.Rows[panel.Expanded].Tray > 0u) graph.Expanded = panel.Expanded;
-    // The frame draws and tests the nodes and wires whose rows meet the canvas, and the expanded node.
     const auto top = RowAt(graph, origin.y), bottom = RowAt(graph, end.y);
     ForEachIn(page.Nodes, top, bottom, [&](uint32_t n) { graph.Shown.push_back(n); });
     if (graph.Expanded != NoNode) graph.Shown.push_back(graph.Expanded);
     SortUnique(graph.Shown);
     ForEachIn(page.Wires, top, bottom, [&](uint32_t slot) { graph.ShownWires.push_back(slot); });
-    // The expanded node's open tray reaches below its box, so the wires into it show with it.
+    // Include wires to the expanded tray even below the measured box.
     if (graph.Expanded != NoNode) {
         for (auto slot = view.InputFirst[graph.Expanded]; slot < view.InputFirst[graph.Expanded + 1u]; ++slot) {
             if (view.Wires[slot].FromNode != NoNode) graph.ShownWires.push_back(slot);
@@ -2085,7 +2006,6 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
         graph.DetachSlot = panel.DetachSlot;
     }
     const auto hit = panel.Hovered ? HitTest(graph, mouse) : Hit{};
-    // While the held wire is over a multi-input socket it can link with, the mouse height sets the index it would be inserted at.
     std::optional<ImVec2> drop_at;
     if (wiring && hit.Type == HitType::Socket && NodeSockets(view, hit.Node)[hit.Socket].Multi && Accepts(r, view, panel.DragNode, panel.DragSocket, hit.Node, hit.Socket)) {
         const auto at = SocketAt(graph, hit.Node, hit.Socket);
@@ -2096,7 +2016,7 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
         drop_at = MultiAt(graph, at, graph.DropIndex, shown + 1u);
     }
     if (panel.Drag == NodeDrag::None || wiring) RecordHover(r, panel, page, hit);
-    // A built-in subgraph's page is read-only, and selects only the node the panel inspects.
+    // Limit selection on read-only built-in pages to panel inspection.
     const bool editable = &AuthoredOf(r, view) == &r;
     const auto inspected = editable ? NoNode : NodeOf(view, panel.Canvas.Inspected);
     const auto selected = [&] {
@@ -2107,12 +2027,10 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
         return nodes_of;
     }();
     const bool holding = (panel.Drag == NodeDrag::Move && panel.Moved) || (panel.Drag == NodeDrag::Grab && panel.DragNode != NoNode);
-    // A held node dropped over a port column links with that node, and one dropped anywhere else is inserted into a link that crosses it.
     const bool holds_one = holding && selected == std::vector{panel.DragNode};
     const auto dock = holds_one && panel.Hovered ? DockOf(r, graph, panel.DragNode, mouse) : Dock{};
     const auto insert = holds_one && dock.Links.empty() ? InsertTarget(graph, panel.DragNode) : std::nullopt;
     if (interactive && editable) Interact(r, panel, graph, selected, hit, insert, dock);
-    // A click on a read-only page inspects the node under the mouse, which is panel state.
     if (interactive && !editable && panel.Hovered && IsMouseClicked(ImGuiMouseButton_Left)) panel.Canvas.Inspected = hit.Type == HitType::Node || hit.Type == HitType::Parameters ? nodes[hit.Node].Item : state::Null;
     const bool stays_open = graph.Expanded != NoNode && (TrayRect(graph, graph.Expanded).Contains(mouse) || (wiring && panel.DragNode == graph.Expanded) || panel.PickNode == graph.Expanded);
     if (hit.Type == HitType::Parameters) panel.Expanded = hit.Node;
@@ -2153,13 +2071,11 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
         const auto entity = node.Item;
         const auto kind = node.Kind;
         const auto [min, max] = RectOf(graph, n);
-        // The labels span the columns between the port columns.
         const float labels_min = min.x + (graph.Page.Boxes[n].In ? graph.Step : 0.f), labels_max = max.x - (graph.Page.Boxes[n].Out ? graph.Step : 0.f);
         const auto &rows = graph.Page.Rows[n];
         const bool expanded = n == graph.Expanded;
         const float rounding = theme.Sizes.Rounding * zoom, pad = theme.Sizes.TitlePadding * zoom;
         draw.AddRectFilled(min, max, U32(expanded ? vec4{colors.Node.x, colors.Node.y, colors.Node.z, 1.f} : colors.Node), rounding);
-        // The title ends where the node's first cell row does.
         const float title_end = min.y + graph.Step - theme.Sizes.Margin * zoom;
         draw.AddRectFilled(min, {max.x, title_end}, U32(n == view.DisplayNode ? colors.DisplayedTitle : colors.*GroupColors[view.Authored ? uint8_t(KindGroups[kind]) : uint8_t(KindGroup::Sources)]), rounding, ImDrawFlags_RoundTop);
         draw_label({min.x + pad, (min.y + title_end - font_size) * .5f}, {max.x - pad, (min.y + title_end + font_size) * .5f}, node.Title.c_str(), colors.Title, false);
@@ -2167,7 +2083,6 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
         const auto inputs = InputsOf(view, n);
         const auto *fault = view.Authored ? FaultOf(r, page, entity) : nullptr;
         const bool erring = fault != nullptr;
-        // The active node shows its outline only while it is selected.
         const bool is_selected = std::ranges::binary_search(selected, n), active = is_selected && active_node != NoNode && entity == nodes[active_node].Item;
         const auto fault_color = fault && *fault == NodeFault::NotFound ? colors.Warning : colors.Error;
         const auto border = active ? colors.Active : is_selected ? colors.Selected :
@@ -2215,8 +2130,8 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
     }
     if (graph.Expanded != NoNode) draw_node(graph.Expanded);
     PopFont();
-    // The ports are inside the nodes, so the wires draw over them.
-    // Highlight a wire when a dragged node would be inserted into it, when a drag from the hovered input would pick it up, or when it starts at the hovered output.
+    // Draw wires above nodes because ports lie inside their bounds.
+    // Highlight insertion targets, detachable links and links from the hovered output.
     const bool over_input = idle && hit.Type == HitType::Socket && hit.Socket < InputsOf(view, hit.Node);
     const bool over_output = idle && hit.Type == HitType::Socket && !over_input;
     const auto hovered_slot = over_input ? SlotOf(view, hit.Node, hit.Socket, hit.Index) : uint16_t{};
@@ -2225,7 +2140,6 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
         const auto color = lit ? colors.WireHighlight : SocketColor(colors, shown_types(link.FromNode, link.FromSocket));
         DrawWire(draw, wire, U32(color), lit ? thickness * 1.5f : thickness);
     });
-    // The port cells a held node would link at.
     for (const auto &link : dock.Links) {
         if (panel.Drag == NodeDrag::None) break;
         const ImVec2 at = SocketAt(graph, dock.Node, link.first), half{graph.Step * .5f, graph.Step * .5f};
@@ -2287,7 +2201,7 @@ bool ObjectChoice(const state::Registry &r, const char *label, state::Entity &va
     return changed;
 }
 
-// The panel holds the text of the one active field, and `emit(text)` runs when an edit of it finishes.
+// Commit the active text field on edit completion.
 void TextField(NodesPanel &panel, const char *label, std::string_view text, auto &&emit) {
     const auto id = GetID(label);
     if (panel.NameEditId != id) {
@@ -2313,7 +2227,6 @@ bool ReadsLink(std::span<const Socket> linked) {
 template<typename F>
 concept LeafParameter = std::same_as<F, AttributeName> || std::same_as<F, state::Entity> || std::same_as<F, mat4>;
 
-// Edits a node's parameter fields through Update actions at their byte offsets in the node component.
 template<typename K, auto... Prefix>
 struct ParameterEdit : ui::FieldWidgets<Prefix...> {
     state::Registry &R;
@@ -2386,7 +2299,6 @@ state::Entity ViewportObject(const state::Registry &r, state::Entity mesh) {
     return state::Null;
 }
 
-// The elements a selection holds, as counts by domain.
 std::string SelectionText(const InlineSelection *selection) {
     if (!selection || selection->All) return "All elements";
     if (selection->Published) return "Published by the input";
@@ -2395,8 +2307,7 @@ std::string SelectionText(const InlineSelection *selection) {
     return std::format("{} vertices, {} edges, {} faces", counts[0], counts[1], counts[2]);
 }
 
-// Draws Done and Cancel while the selection task edits the selection of `edit`, or else the button that starts that edit, enabled when its object exists and `ready()` holds.
-// Returns whether it drew the button.
+// Show Done and Cancel during selection edits and return whether the start button appeared otherwise.
 bool DrawSelectionTask(const state::Registry &r, action::nodes::EditSelection edit, auto &&ready, bool interactive) {
     const auto *task = r.try_get<const SelectionEditing>(state::Document);
     if (task && task->Node == edit.Node && task->Port == edit.Port) {
@@ -2412,7 +2323,6 @@ bool DrawSelectionTask(const state::Registry &r, action::nodes::EditSelection ed
     SameLine();
     return true;
 }
-// A built-in subgraph's node, which the registry of built-in subgraphs holds, shows its selection read-only.
 void DrawInlineSelection(const state::Registry &r, const NodePage &page, uint32_t node, bool interactive) {
     const auto &view = page.View;
     if (view.Nodes[node].Kind == KindOf<SubgraphNode>) return;
@@ -2446,8 +2356,7 @@ void DrawInlineSelection(const state::Registry &r, const NodePage &page, uint32_
     ui::Describe("All", "Set the node's selection to all elements");
 }
 
-// The literal of type `to` nearest a literal of type `from`.
-// One component fills every component, a vector keeps its leading components, a matrix converts through its diagonal, and two matrices share their overlap.
+// Broadcast scalars, keep leading vector components and convert matrices through their diagonals or overlapping entries.
 std::vector<uint32_t> ConvertLiteral(mx::Type from, std::span<const uint32_t> words, mx::Type to) {
     const auto columns = [](mx::Type type) {
         if (type == mx::Type::Matrix33) return 3u;
@@ -2467,7 +2376,7 @@ std::vector<uint32_t> ConvertLiteral(mx::Type from, std::span<const uint32_t> wo
     const auto n = columns(from), m = columns(to);
     std::vector<double> components;
     for (uint32_t i = 0; i < (n ? n : uint32_t(words.size())); ++i) components.push_back(read(n ? i * n + i : i));
-    // A missing component is zero, except the alpha of a color and a matrix diagonal, which are one.
+    // Default missing components to zero except alpha and diagonal entries, which default to one.
     const auto component = [&](uint32_t i) {
         if (components.size() == 1u) return components[0];
         if (i < components.size()) return components[i];
@@ -2488,8 +2397,7 @@ std::vector<uint32_t> ConvertLiteral(mx::Type from, std::span<const uint32_t> wo
     return converted;
 }
 
-// Draws the widget for an op literal's type over its words and returns whether they changed.
-// A color takes the color widget, a matrix edits one row per line, and the port's enum names make a combo.
+// Return whether editing changed the literal's words.
 bool DrawLiteral(const char *label, mx::Type type, std::span<uint32_t> words, const mx::Port &port) {
     const bool described = port.Type == type;
     if (described && !port.EnumNames.empty()) {
@@ -2530,7 +2438,7 @@ bool DrawLiteral(const char *label, mx::Type type, std::span<uint32_t> words, co
         std::memcpy(words.data(), &value, sizeof(T));
         return true;
     };
-    // Matrix words are in row order.
+    // Store matrices in row order.
     const auto edit_matrix = [&]<typename M, uint32_t N> {
         M value;
         for (uint32_t row = 0; row < N; ++row)
@@ -2558,10 +2466,9 @@ bool DrawLiteral(const char *label, mx::Type type, std::span<uint32_t> words, co
         case mx::Type::Matrix44: return edit_matrix.template operator()<mat4, 4u>();
         default: break;
     }
-    std::unreachable(); // Only numeric and matrix inputs hold literals
+    std::unreachable(); // Numeric and matrix literals only
 }
 
-// Draws the op node's MaterialX node, its doc text, its stored output type, each input's link, literal or geometric property, and each text input, where the registry `r` holds the node.
 void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, uint32_t node, bool interactive) {
     using namespace action::nodes;
     const auto &lib = mx::Libraries();
@@ -2588,14 +2495,13 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
     }
     for (uint16_t s = 0; s < definition.Inputs; ++s) {
         const auto &socket = definition.Sockets[s];
-        // The selection section shows a selection input.
         if (socket.Selection) continue;
         const std::string_view name{socket.Name};
         const auto *label = entry.Labels[s].c_str();
         const auto &port = *DeclaredPort(op.Node, declaration, name, true);
         const auto literal = op.Literals.find(name);
         const auto type = literal != op.Literals.end() ? literal->second : port.Type;
-        // An input that takes an image or values reads an image while it holds one.
+        // Prefer images to values on mixed inputs with assigned images.
         const bool image = socket.Types == TypeBit(DataType::Image) || op.Images.contains(name);
         const auto hovered = [&](const char *status) {
             if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = label, .Path = entry.Title.c_str(), .Type = image ? "Image" : TypeTitle(type), .Help = port.Doc.empty() ? nullptr : port.Doc.c_str(), .Status = status};
@@ -2630,7 +2536,6 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
             } else if (const auto *value = std::get_if<std::vector<uint32_t>>(&port.Default); value && value->size() == words.size()) {
                 words = *value;
             }
-            // An input that takes several types shows its literal's type before its value.
             const auto types = DataTypes(socket.Types & (NumericTypes | MatrixTypes));
             const bool typed = !std::has_single_bit(types);
             if (typed) {
@@ -2683,7 +2588,6 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
 }
 
 constexpr const char *BuiltinSubgraphText{"Built-in subgraph. Make unique to edit a copy."};
-// Draws a numeric port value's components and returns whether they changed.
 bool DrawPortValue(const char *label, NumericValue &value) {
     if (value.Type == DataType::Bool) {
         bool checked = value.Words[0] != 0u;
@@ -2693,7 +2597,7 @@ bool DrawPortValue(const char *label, NumericValue &value) {
     }
     return InputScalarN(label, value.Type == DataType::Int ? ImGuiDataType_U32 : ImGuiDataType_Float, value.Words.data(), int(AttributeComponents(StorageOf(value.Type))));
 }
-// The value an unlinked input port of a subgraph passes without a default: the parameter of the first socket of the subgraph that reads it, or zero.
+// Default to the first reader's parameter or zero for unlinked ports without defaults.
 NumericValue ExposedValue(const state::Registry &a, state::Entity subgraph, const SubgraphPort &port) {
     const SocketLink read{subgraph, port.Id};
     for (const auto node : NodesOf(a, subgraph)) {
@@ -2712,7 +2616,6 @@ NumericValue ExposedValue(const state::Registry &a, state::Entity subgraph, cons
     }
     return {{}, DataType(std::countr_zero(DataTypes(port.Types & NumericTypes)))};
 }
-// Draws a subgraph node's uses of its subgraph and its own state of each port: what each unlinked input port reads, and the display of each output port.
 void DrawSubgraphNode(state::Registry &r, NodesPanel &panel, const NodePage &page, state::Entity use, bool interactive) {
     using namespace action::nodes;
     const auto &node = r.get<const SubgraphNode>(use);
@@ -2769,7 +2672,6 @@ void DrawSubgraphNode(state::Registry &r, NodesPanel &panel, const NodePage &pag
     }
 }
 
-// Draws the fault the page's occurrence of the node holds, if any, where the registry `a` holds the node.
 void DrawFault(const state::Registry &r, const state::Registry &a, const NodePage &page, state::Entity node) {
     const auto *error = FaultOf(r, page, node);
     if (!error) return;
@@ -2779,9 +2681,7 @@ void DrawFault(const state::Registry &r, const state::Registry &a, const NodePag
     TextWrapped("%s", FaultText(a, node, *error).c_str());
     PopStyleColor();
 }
-// Draws the image the page's mesh holds for the occurrence of the Bake node or filter, filling the panel's width, or else the status.
-// The width the window's content has while its vertical scrollbar shows.
-// An item whose height follows this width leaves the scrollbar's presence as it is, where one that follows the present width shows and hides it on alternate frames.
+// Reserve scrollbar width even when hidden to prevent alternating frames from toggling it.
 float ScrolledContentWidth() { return GetContentRegionAvail().x - (GetCurrentWindowRead()->ScrollbarY ? 0.f : GetStyle().ScrollbarSize); }
 
 void DrawNodeImage(state::Registry &r, NodesPanel &panel, const NodePage &page, state::Entity node, const char *status) {
@@ -2797,7 +2697,6 @@ void DrawNodeImage(state::Registry &r, NodesPanel &panel, const NodePage &page, 
     const float width = ScrolledContentWidth();
     ImGui::Image(ImTextureRef{mtl::ImGuiTextureId(image->Shown)}, {width, width * float(image->Height) / float(image->Width)});
 }
-// Draws the node's parameters, op inputs and inline selection, and a built-in subgraph's node shows them read-only.
 void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page, uint32_t node, bool interactive) {
     const auto &view = page.View;
     const auto &a = AuthoredOf(r, view);
@@ -2851,7 +2750,6 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
     if (kind == KindOf<Op>) DrawOp(a, panel, view, node, interactive && editable);
     if (editable && kind == KindOf<Bake>) DrawNodeImage(r, panel, page, active, "The image appears once the geometry and value bake.");
     if (editable && kind == KindOf<Op> && DefinitionOf(r.get<const Op>(active).Node)->Filter && page.Mesh != state::Null) DrawNodeImage(r, panel, page, active, "The image appears once the node blurs an image, or a field that varies, by a size above zero.");
-    // A material's graph previews the material at its Surface node and each op's output at the op.
     if (editable && r.all_of<MaterialGraph>(page.Root) && (kind == KindOf<Surface> || kind == KindOf<Op>)) {
         auto path = page.Path;
         if (kind == KindOf<Op>) path.push_back(active);
@@ -2862,8 +2760,7 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
     DrawFault(r, a, page, active);
     PopID();
 }
-// Turns a page whose subgraph nodes no longer lead to it to the page of the nearest enclosing subgraph node that still does, or else to its root graph's page.
-// Each subgraph node of the canvas path is in the graph of its predecessor's user subgraph, and the first in the root graph.
+// Recover the innermost valid page after path changes, defaulting to the root.
 void SettleCanvas(const state::Registry &r, NodesPanel &panel) {
     auto &canvas = panel.Canvas;
     if (canvas.Path.empty()) return;
@@ -2891,7 +2788,6 @@ void DrawMaterialPreview(state::Registry &r, state::Entity material, std::span<c
     if (const auto *image = ShowMaterialPreview(r, material, path, uvec2{uint32_t(width)})) {
         ImGui::Image(ImTextureRef{mtl::ImGuiTextureId(**image)}, {width, width});
     } else {
-        // The pipelines the preview shades with are compiling.
         const auto corner = GetCursorScreenPos();
         const float radius = GetTextLineHeight();
         SetCursorScreenPos(corner + ImVec2{width * .5f - radius, width * .5f - radius});
@@ -2899,14 +2795,14 @@ void DrawMaterialPreview(state::Registry &r, state::Entity material, std::span<c
         SetCursorScreenPos(corner);
         Dummy({width, width});
     }
-    // A node's value draws unlit, so the world does not reach it.
+    // Unlit previews ignore world lighting.
     if (path.empty()) ui::DrawFields<MaterialPreview>(ui::Edit{r, material});
     else ui::DrawFields<MaterialPreview, &MaterialPreview::World>(ui::Edit{r, material});
 }
 void HoldShownImage(const state::Registry &r, NodesPanel::ShownImage &shown, std::shared_ptr<const void> hold) {
     shown.Frame = GetFrameCount();
     if (shown.Hold == hold) return;
-    // The UI frame before this one may draw the held textures.
+    // Retain textures until the previous UI frame finishes.
     (void)r.Resources.get<const mtl::Context>().Wait(r.Resources.get<const ViewportConsumerFence>().Value);
     shown.Hold = std::move(hold);
 }
@@ -2937,7 +2833,6 @@ void DrawSubgraphInterface(state::Registry &r, SubgraphRef subgraph, bool intera
         PushID(int(port.Id));
         auto name = port.Name;
         ui::Gesture(InputText(port.Direction == SocketDirection::In ? "Input" : "Output", &name) && interactive && editable && !name.empty(), [&] { return RenamePort{subgraph.Entity, port.Id, name}; });
-        // The neighbouring ports of the same direction, which a move passes.
         const auto neighbour = [&](bool before) -> const SubgraphPort * {
             for (auto at = int(i) + (before ? -1 : 1); at >= 0 && at < int(ports.size()); at += before ? -1 : 1) {
                 if (ports[size_t(at)].Direction == port.Direction) return &ports[size_t(at)];
@@ -2980,7 +2875,6 @@ void DrawNodesPanel(state::Registry &r, NodesPanel &panel, bool interactive) {
     }
     SettleCanvas(r, panel);
     FollowActiveNode(r, panel);
-    // A linking add links the node it staged, which is its graph's active node once the add applies.
     if (interactive && panel.LinkingAdd) {
         auto link = *std::exchange(panel.LinkingAdd, std::nullopt);
         if (const auto added = ActiveNodeOf(r, link.Graph); added != panel.LinkingActive) {
@@ -3001,7 +2895,6 @@ void DrawNodesPanel(state::Registry &r, NodesPanel &panel, bool interactive) {
         if (Button("Auto-layout") && interactive) action::Emit(action::nodes::AutoLayout{view.Graph});
         EndDisabled();
         ui::Describe("Auto-layout", "Lay out every node on this page from its connections, removing the cells that nodes were placed at. Press L over the canvas to do the same.");
-        // A subgraph's page states its uses, and offers its subgraph node a copy of its own when it shares the subgraph or the subgraph is built in.
         if (view.Authored && a.all_of<Subgraph>(view.Graph)) {
             const auto use = page.Path.empty() ? state::Null : page.Path.back();
             const auto uses = &a == &r ? UseCount(UsesOf(r, panel), view.Graph) : 0u;
@@ -3059,9 +2952,8 @@ state::Entity DrawNodeParameters(state::Registry &r, NodesPanel &panel, bool int
     const bool editable = &a == &r;
     const auto node = editable ? ActiveIndex(r, view) : NodeOf(view, panel.Canvas.Inspected);
     if (editable && node == NoNode) TextWrapped("Right click or press Shift+A to add a node.");
-    // A selected boundary stands for the subgraph, whose interface the page's Properties already shows.
+    // Both boundary nodes use the subgraph interface already visible in Properties.
     else if (node != NoNode && view.Nodes[node].Item != owner && (editable || view.Nodes[node].Kind != KindOf<SubgraphNode>)) DrawParameters(r, panel, page, node, interactive);
-    // A built-in subgraph's page is reached through a subgraph node.
     return editable ? owner : page.Path.back();
 }
 void DrawEditor(auto &e, std::type_identity<CellSize>) {

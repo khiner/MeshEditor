@@ -12,7 +12,7 @@ struct ArmatureObject {
     state::Entity JointEntity{state::Null};
 };
 
-// On the shared joint sphere entity (excluded from silhouette and normal mesh iteration), naming the armature object whose joints it draws.
+// Identify the armature for a shared joint sphere excluded from silhouette and normal mesh iteration.
 struct BoneJoint {
     state::Entity ArmatureObjectEntity;
 };
@@ -38,7 +38,7 @@ struct BoneIndex {
     uint32_t Index;
 };
 
-// Separates display length from unit ECS scale so parent scaling cannot displace FK child positions.
+// Separate display length from unit scale to preserve child positions during forward kinematics.
 struct BoneDisplayScale {
     float Value;
 };
@@ -49,8 +49,7 @@ struct BoneAttachment {
     BoneId Bone;
 };
 
-// A bone entity's persisted pose relative to its rest pose.
-// Identity is at rest.
+// Identity represents the rest pose.
 struct BoneDelta {
     Transform Value;
 };

@@ -9,33 +9,25 @@ enum class Phase {
     Cancel, // Cancel the open gesture, then apply without recording.
 };
 
-// Where Append puts an action.
 enum class Destination {
-    Gesture, // The frame's gesture, which Begin opened.
-    Step, // The queue of actions the project applies and commits one at a time.
+    Gesture, // Gesture opened by Begin
+    Step, // Commit queued actions individually
 };
-// Each domain's action header declares `void Append(Destination, Action)` for its domain variant.
-// A leaf action converts to its domain variant, so Append takes leaves too.
-// project/ProjectActions.cpp holds the gesture and the queue, and defines Begin, Append, Commit and Cancel.
+// Append accepts leaf actions through conversion to the corresponding domain variant.
+// ProjectActions.cpp owns the gesture and action queue.
 
-// Opens the frame's gesture and returns whether it did.
-// Project::Frame accepts one gesture per frame, so a frame's later gestures are dropped.
+// Return false after the first gesture in a frame.
 bool Begin(Phase);
-// Adds an action to the gesture Begin opened.
 template<typename A> void AddToGesture(A action) { Append(Destination::Gesture, std::move(action)); }
-// Emits one action as the frame's gesture.
 template<typename A> void Emit(A action, Phase phase = Phase::Record) {
     if (Begin(phase)) AddToGesture(std::move(action));
 }
-// Emits the actions, in order, as the frame's gesture.
 template<typename... As> void Emit(Phase phase, As... actions) {
     if (Begin(phase)) (AddToGesture(std::move(actions)), ...);
 }
-// Queues the action as its own history step.
-// The project applies queued steps at the end of a frame with no open gesture, or when Project::ApplySteps runs.
+// Queue one history step for Project::ApplySteps or the next frame end without an open gesture.
 template<typename A> void Post(A action) { Append(Destination::Step, std::move(action)); }
-// Commits an open gesture without emitting another action.
 void Commit();
-// Discards an open gesture, restoring the state it started from.
+// Restore the gesture's initial state.
 void Cancel();
 } // namespace action

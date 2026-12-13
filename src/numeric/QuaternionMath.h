@@ -34,7 +34,7 @@ inline quat Normalize(quat q) {
     if (length <= 0.f) return {};
     return {q.w / length, q.x / length, q.y / length, q.z / length};
 }
-// The rotation itself where its length is one within float rounding, and normalized otherwise.
+// Preserve quaternions already normalized within float rounding.
 inline quat UnitRotation(quat q) { return std::abs(Dot(q, q) - 1.f) <= 1e-6f ? q : Normalize(q); }
 constexpr quat Conjugate(quat q) { return {q.w, -q.x, -q.y, -q.z}; }
 inline quat Inverse(quat q) {

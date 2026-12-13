@@ -4,7 +4,7 @@
 #include "gpu/EditSharpnessOperation.h"
 #include "gpu/ElementWork.h"
 
-// A sharpness edit of one record, one thread per selected element or per edge and face.
+// Use one thread per selected element or per edge and face.
 struct EditSharpnessJob {
     ElementWork VertexSelection DEFAULT();
     uint32_t FaceSharpnessSlot DEFAULT(InvalidSlot);

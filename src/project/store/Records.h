@@ -7,14 +7,12 @@
 #include <zpp_bits.h>
 
 namespace store {
-// Versioned pages of serialized records over externally owned storage.
-// Write before mutating a record and Settle after writes complete.
+// Call Write before changing externally owned records and Settle after all writes.
 struct Records {
-    // Plain functions over the owner's storage, chosen once at construction.
     struct Codec {
         uint64_t (*Count)(const void *);
         void (*Resize)(void *, uint64_t);
-        // Replace out's contents; the scratch storage is reused between records.
+        // Replace out on every call because records share scratch storage.
         void (*Encode)(const void *, uint64_t index, std::vector<std::byte> &out);
         void (*Decode)(void *, uint64_t index, std::span<const std::byte>);
         // Whether the bytes decode as the record at the index.
@@ -46,14 +44,12 @@ struct Records {
 
     uint64_t Length() const { return C->Count(Values); }
     bool Present(uint64_t page) const { return page * RecordsPerPage < Length(); }
-    // Read an encoded page.
-    // The span remains valid until the next Read.
+    // The encoded span remains valid until the next Read.
     std::span<const std::byte> Read(uint64_t page);
     std::span<const std::byte> Encode(const Blob &value) const { return value.View(); }
-    // Whether the bytes decode as the page, whose values are contiguous from its first slot.
+    // Require contiguous records starting at the page's first slot.
     bool Decodes(uint64_t page, std::span<const std::byte>) const;
 
-    // Capture [first, first + count) before mutation.
     void Write(uint64_t first, uint64_t count);
 
     void Settle();
@@ -76,15 +72,14 @@ struct Records {
     std::vector<std::byte> Scratch, PageScratch;
     LiveTrie Trie;
 
-    // Whether restores and loads collect the records they change.
     bool CollectChanged{};
-    // The records whose bytes or presence a restore or load changed, sorted.
+    // Sorted record indices with changed bytes or presence after restore or load.
     std::vector<uint32_t> Changed() const;
     std::vector<uint32_t> TakeChanged();
 
 private:
     std::vector<uint32_t> ChangedRecords;
-    // Collects the records of the page at `first` whose bytes or presence differ between the two encoded pages.
+    // Compare encoded pages for changes in record data or presence starting at first.
     void NoteChanged(uint64_t first, std::span<const std::byte> old, std::span<const std::byte> incoming);
     void Apply(RestorePlan &plan);
 };

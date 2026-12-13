@@ -10,7 +10,7 @@ constexpr float SampleRate{48'000};
 constexpr uint32_t BlockSize{512};
 constexpr uint32_t SamplePoints{4};
 
-// Lay the sample points out as a strip of alternating depth, so consecutive point triples form triangles with area, and index them.
+// Alternate depth to keep consecutive sample triples noncollinear.
 inline void SampleStrip(ModalModes &modes) {
     modes.Shapes.resize(SamplePoints);
     modes.Positions.resize(SamplePoints);
@@ -38,7 +38,6 @@ inline ModalEvent ImpactEvent(uint32_t object, float impulse, uint32_t ex_pos = 
     return {.Object = object, .ExPos = ex_pos, .Jx = impulse, .Jy = 0.5f * impulse, .PulseStep = pulse_step};
 }
 
-// A bank of identical objects, ready to render.
 struct ModalScene {
     ModalAudio Audio;
     std::vector<uint32_t> Objects;
@@ -46,7 +45,6 @@ struct ModalScene {
     ModalScene(uint32_t object_count, uint32_t mode_count, float longest_t60, uint32_t renderers, float rigid_inv_mass = 0.f, float sample_rate = SampleRate, float shape_scale = 1.f)
         : ModalScene(MakeModes(mode_count, longest_t60, shape_scale), object_count, renderers, rigid_inv_mass, sample_rate) {}
 
-    // One bank of whatever modes a case needs to press, for a bench that needs its own frequency.
     ModalScene(const ModalModes &modes, uint32_t object_count, uint32_t renderers, float rigid_inv_mass = 0.f, float sample_rate = SampleRate) {
         Audio.RenderPool.SetSize(renderers);
         ModalBank next{.SampleRate = sample_rate};
@@ -57,8 +55,7 @@ struct ModalScene {
             next.RigidInvMass[Objects.back()] = rigid_inv_mass;
         }
         InstallModalBank(Audio, next);
-        // Installing a bank flags queued events as addressing the old slot layout, which the next render clears.
-        // One silent block does it, before anything is queued against the new bank.
+        // Render one silent block to discard events for the previous slot layout before queuing new events.
         std::vector<float> discard(BlockSize, 0.f);
         RenderModal(Audio, discard.data(), BlockSize);
     }
@@ -80,7 +77,6 @@ inline float Peak(std::span<const float> signal) {
     return peak;
 }
 
-// The largest sample-for-sample gap between two renders.
 inline float MaxDifference(std::span<const float> a, std::span<const float> b) {
     float worst = 0;
     for (size_t i = 0; i < a.size(); ++i) worst = std::max(worst, std::abs(a[i] - b[i]));

@@ -3,7 +3,6 @@
 
 #include <ranges>
 
-// A record's layer values by handle, empty for a record without the layer.
 template<typename T>
 struct ElementAttributeView {
     std::span<const T> Values; // From the record's handle 0
@@ -12,13 +11,12 @@ struct ElementAttributeView {
     const T &operator[](uint32_t handle) const { return Values[handle]; }
 };
 
-// Derived triangles name their polygon corners explicitly, by record-relative handle.
-// Tessellation and allocation order do not affect the corner handles.
+// Record-relative corner handles remain stable across tessellation and allocation order.
 struct TriangleCorners {
     ElementView<uvec3> Values;
-    std::span<const uint32_t> Handles; // Borrowed triangle handles; TriangleTable maps them into Values.Values.
+    std::span<const uint32_t> Handles; // Map borrowed triangle handles to Values.Values through TriangleTable
     std::span<const uint32_t> TriangleTable;
-    std::span<const uint32_t> CornerTable; // Resolves corner handles to arena addresses, and empty for packed corners whose handles are their addresses.
+    std::span<const uint32_t> CornerTable; // Empty for packed corners whose handles equal their addresses
     size_t size() const { return Handles.empty() ? Values.size() : Handles.size(); }
     uvec3 Triangle(uint32_t triangle) const { return Handles.empty() ? Values[triangle] : Values.Values[Resolve<MeshElementBlockSize>(TriangleTable, ElementHandle{Handles[triangle]}).Value()]; }
     uint32_t operator[](uint32_t corner) const { return Triangle(corner / 3u)[corner % 3u]; }
@@ -28,11 +26,9 @@ struct TriangleCorners {
     }
 };
 
-// Borrow corners and their vertex handles.
-// External triangle soups may supply their packed indices directly.
-// Both inputs use the same geometry algorithms.
+// External triangle soups may supply packed indices directly.
 struct TriangleVertexView {
-    std::span<const uint32_t> Vertices; // The corners' vertex handles by corner address, or the packed indices
+    std::span<const uint32_t> Vertices; // Vertex handles by corner address or packed indices
     TriangleCorners Corners;
     size_t First{}, Count{size_t(-1)};
     TriangleVertexView() = default;
@@ -51,7 +47,6 @@ struct TriangleVertexView {
         assert(first % 3u == 0u);
         return {Vertices[Corners.Address(uint32_t(first))], Vertices[Corners.Address(uint32_t(first + 1u))], Vertices[Corners.Address(uint32_t(first + 2u))]};
     }
-    // The vertex handles of the triangle at a triangle handle, or of the packed triangle at that index.
     std::array<uint32_t, 3> TriangleAtHandle(uint32_t handle) const {
         if (Corners.Values.empty()) {
             const size_t first = size_t(handle) * 3u;
@@ -69,16 +64,14 @@ struct TriangleVertexView {
     }
 };
 
-// Face ownership follows the first corner.
-// No owner mirror is stored.
+// Derive face ownership from the first corner.
 struct TriangleFaceView {
     TriangleCorners Corners;
     std::span<const uint32_t> HalfedgeFaces; // By corner address
     uint32_t operator[](uint32_t triangle) const { return HalfedgeFaces[Corners.Address(triangle * 3u)]; }
 };
 
-// CPU consumers that operate on draw triangles borrow attributes, which their corners' handles index.
-// No expanded fan-order payload is materialized.
+// Index borrowed attributes by corner handle to avoid expanding them in fan order.
 template<typename T>
 struct CornerAttributeView {
     ElementAttributeView<T> Attribute;

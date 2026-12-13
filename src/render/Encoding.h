@@ -9,7 +9,6 @@
 #include <print>
 
 namespace encode {
-// Decode primitive IDs against the current meshlet list.
 inline VisibilityShadingPushConstants MeshletDecodePc(const GpuBuffers &buffers) {
     return {
         .PrimitiveSlot = buffers.Render->Primitives.Buffer.Slot,
@@ -37,7 +36,7 @@ inline VisibilityShadingPushConstants VisibilityDecodePc(const GpuBuffers &buffe
     return MeshletDecodePc(buffers);
 }
 
-// Binds the bindless table, the document's theme, and the viewport's view uniforms at `view_offset` and workspace lights, for every stage of the command's encoders.
+// Bind the table, document theme, view uniforms at view_offset and workspace lights on all encoder stages.
 template<typename E> void BindScene(mtl::Encoder<E> encoder, const mtl::BindlessSet &slots, const GpuBuffers &buffers, const Viewport &viewport, uint32_t view_offset = 0) {
     auto &command = *encoder.Cmd;
     command.SetBuffer(slots.Table(), 0, BufferIndex_Bindless);

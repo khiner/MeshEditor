@@ -68,8 +68,7 @@ void Apply(state::Registry &, const Action &);
 namespace action {
 void Append(Destination, bone::Action);
 
-// Writes each edited local transform of a node or bone to the node or bone it stands for.
-// A bone's edit sets its armature's rest in Edit mode and its delta in any other mode, and any other node's edit goes through CommitEditedLocal.
-// A drag reads its start values from the edited entity.
+// In Edit mode write bone rests and in other modes write deltas.
+// Use CommitEditedLocal for other nodes and read drag starts from the edited entity.
 void CommitEditedLocals(state::Registry &, std::span<const std::pair<state::Entity, Transform>>);
 } // namespace action

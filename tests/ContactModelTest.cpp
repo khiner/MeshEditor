@@ -12,7 +12,7 @@ using numeric::quat;
 using namespace boost::ut;
 
 namespace {
-// Models an infinitely heavy, rigid, flat striker to isolate the object's Hertz contribution.
+// Isolate the object's Hertz contribution with a rigid, flat striker of infinite mass.
 constexpr Striker NullStriker{
     .Material = {.Name = "null", .Properties = {.Density = 1e6, .YoungModulus = 1e30, .PoissonRatio = 0, .Alpha = 0, .Beta = 0}},
     .TipRadius = 1e6f,
@@ -21,7 +21,7 @@ constexpr Striker NullStriker{
 
 constexpr AcousticMaterialProperties Polymer{.Density = 1000, .YoungModulus = 1e9, .PoissonRatio = 0.3, .Alpha = 0, .Beta = 0};
 constexpr AcousticMaterialProperties Ceramic{.Density = 2700, .YoungModulus = 7.2e10, .PoissonRatio = 0.19, .Alpha = 0, .Beta = 0};
-// The polymer's (1 - nu^2) / E, which the null striker's own compliance is 1e-30 of.
+// The null striker's compliance is 1e-30 times the polymer's (1 - nu^2) / E.
 constexpr double InvModulus = 0.91 / 1e9;
 
 ContactDynamics Body(double mass, mat3 inverse_inertia = mat3{0.f}, vec3 arm = {0}) { return {.Mass = mass, .InverseInertia = inverse_inertia, .ContactArm = {arm}}; }
@@ -29,9 +29,9 @@ ContactDynamics Body(double mass, mat3 inverse_inertia = mat3{0.f}, vec3 arm = {
 double ContactTime(const ContactDynamics &d, const AcousticMaterialProperties &material, double curvature, double area = 0, double speed = 1, double scale = 1, const Striker &striker = NullStriker) {
     return EstimateContactTime(d, 0, vec3{0, 0, 1}, speed, material, curvature, area, StrikerImpactor(striker), scale);
 }
-// Hertz's contact time for a patch that grows for the whole collision: 2.868 (m^2 / (E*^2 R v))^(1/5).
+// Hertz contact time for continuous patch growth is 2.868 (m^2 / (E*^2 R v))^(1/5).
 double Hertz(double mass, double curvature, double speed) { return 2.868 * std::pow(mass * mass * InvModulus * InvModulus * curvature / speed, 0.2); }
-// The flat punch's contact time for a patch that fills its polygon at once: pi sqrt(m / (2 E* a)).
+// Flat-punch contact time for immediate polygon coverage is pi sqrt(m / (2 E* a)).
 double Punch(double mass, double area) { return std::numbers::pi * std::sqrt(mass * InvModulus / (2 * std::sqrt(area / std::numbers::pi))); }
 } // namespace
 const boost::ut::suite ContactModel = [] {
@@ -48,7 +48,7 @@ const boost::ut::suite ContactModel = [] {
         }
     };
 
-    // The collision integral reaches Hertz's closed form wherever the patch never fills a polygon, scaled linearly by size and clamped to the contact time range.
+    // Before polygon saturation, expect the Hertz solution scaled by size and clamped to the contact time range.
     "the contact time is Hertz's over reduced mass, curvature, speed and scale"_test = [] {
         for (const double mass : {0.1, 1.0, 10.0})
             for (const double curvature : {1.0, 10.0, 100.0})
@@ -75,7 +75,7 @@ const boost::ut::suite ContactModel = [] {
                 }
     };
 
-    // A patch that fills its polygon partway through the collision is in neither limit, and its contact time exceeds both.
+    // Partial saturation during collision gives a contact time above both limits.
     "filling the patch stops the contact stiffening"_test = [] {
         const auto d = Body(0.5);
         constexpr double Curvature = 10; // 1/m, a 10 cm radius

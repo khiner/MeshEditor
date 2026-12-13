@@ -2,8 +2,7 @@
 
 #include "metal/BufferArena.h"
 
-// Packed (canonical corner, canonical face) incidence in runs.
-// A vertex root (first, count) owns the run of items it names.
+// Store canonical (corner, face) pairs in runs owned by vertex roots (first, count).
 struct VertexFanStore {
     explicit VertexFanStore(mtl::BufferContext &ctx) : Items{ctx} {}
 

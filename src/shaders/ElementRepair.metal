@@ -2,7 +2,6 @@
 #include "ElementWorkShared.metal"
 #include "gpu/ElementRepairJob.h"
 
-// A live element that starts drawing without an owner is added, and an owned element that stopped drawing is removed.
 kernel void ElementRepairMark(JOB_TABLE_ARGS(ElementRepairJob)) {
     JOB_TILE_THREAD(job, slot, MeshElementBlockSize);
     uint handle = WorkElement(b, job.Work, slot);

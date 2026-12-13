@@ -2,7 +2,6 @@
 #include "ElementWorkShared.metal"
 #include "gpu/CornerClassificationPushConstants.h"
 
-// A lane's job and the vertex it classifies, InvalidOffset when the lane has none.
 struct CornerClassificationContext {
     device const BindlessSet &B;
     constant CornerClassificationPushConstants &Pc;
@@ -93,7 +92,7 @@ kernel void CornerClassificationWrite(
     for (uint n = 0u; n < fan.y; ++n) ctx.Write(ctx.Conn.FanCorner(fan.x+n),InvalidOffset);
     if (!(ctx.Flags(fan)&5u)) return;
     // This vertex's lane is the only writer of its corners.
-    // Incoming lists are sorted, so the first unlabelled smooth corner is its sector's lowest corner.
+    // Sorted incoming lists put the lowest unlabeled smooth corner first in each sector.
     for (uint n = 0u; n < fan.y; ++n) {
         const uint h = ctx.Conn.FanCorner(fan.x+n);
         if (ctx.Conn.HalfedgeFace(h)!=InvalidOffset && !ctx.Flat(h) && ctx.Root(h) == InvalidOffset) ctx.Sector(h,fan.y);

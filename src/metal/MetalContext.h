@@ -43,8 +43,7 @@ struct Context;
 struct Command;
 NS::SharedPtr<NS::String> Str(std::string_view);
 
-// A resource in the queue's residency set for its lifetime.
-// A memoryless resource holds no memory and stays outside the set, as Metal requires.
+// Exclude memoryless resources from residency as Metal requires.
 template<typename T> struct Resident {
     Resident();
     Resident(const Context &, NS::SharedPtr<T>);
@@ -72,24 +71,21 @@ struct ResidentBuffer : Resident<MTL::Buffer> {
     std::span<std::byte> Contents() const;
 };
 
-// What Metal reported once a committed command completed.
 struct Completion {
     double GpuStartTime{}, GpuEndTime{};
     std::string Error; // Empty when the command ran without a GPU error
 };
 
-// The graphics memory the process uses, including what the driver allocates for it.
+// Include driver allocations in process graphics memory.
 uint64_t GraphicsFootprintBytes();
 
-// One queue runs every command.
-// A second queue, which holds no residency set, runs every sparse mapping update.
-// A mapping update therefore wires no memory, and the system applies it when it has none to wire.
-// Each commit signals a serial on the queue after its command, and the queue signals serials in commit order.
-// A completed serial therefore implies every earlier commit completed.
-// A page mapping update or a residency set commit runs after every committed command completes.
-// A mapping update completes before the call that published it returns.
-// A retired address unmaps in the next mapping update, and the update after that releases it, so a command that declared it has completed first.
-// A retired address's pages return to the pool when its unmap has run, so no page is mapped in two addresses at once.
+// Run commands on one queue and sparse mappings on a second queue without a residency set.
+// Sparse updates can proceed without wiring additional memory.
+// Signal serials in commit order to guarantee completion of earlier commits.
+// Wait for all committed commands before updating mappings or residency.
+// Publish mapping updates synchronously.
+// Unmap retired addresses on the next update and release them on the following update after any declared uses.
+// Return pages only after unmapping to prevent simultaneous mappings at two addresses.
 struct Context {
     Context();
     ~Context();
@@ -99,19 +95,18 @@ struct Context {
     Context &operator=(Context &&) = delete;
 
     Command Begin() const;
-    // Commits residency, then the command, and returns the serial the queue signals once the command completes.
+    // Commit residency before the command and return its completion serial.
     uint64_t Commit(Command &&) const;
     Completion Run(Command &&) const;
-    // The serial of the latest commit, which completes after every earlier one.
     uint64_t LatestSerial() const { return CommitSerial; }
     bool Completed(uint64_t serial) const;
     // Returns once the queue completes the serial, with Metal's feedback for the commit it identifies.
     Completion Wait(uint64_t serial) const;
     void WaitIdle() const;
-    // Returns the errors of the commands that completed with one since the last call, with a run of equal errors once.
+    // Return command errors since the last call and collapse consecutive duplicates.
     std::vector<std::string> TakeFailures() const;
     // A command or mapping wait throws once its queue has completed nothing for `WaitTimeoutMs`.
-    // Within a teardown scope it reports the stall and keeps waiting, since teardown releases the resources the GPU work uses.
+    // During teardown, report stalls and continue waiting to protect resources still in use.
     struct TeardownScope {
         explicit TeardownScope(const Context &);
         ~TeardownScope();
@@ -124,19 +119,17 @@ struct Context {
 
     void AddResident(MTL::Allocation *) const;
     void RemoveResident(MTL::Allocation *) const;
-    // Commits residency changes, and with pending maps runs one mapping update with them and every pending unmap.
+    // Commit residency changes and apply all unmaps together with pending maps.
     void CommitResidency() const;
     void DrainMappings() const;
-    // Frame boundary: runs the pending unmaps once the pages they hold exceed keep_bytes, and runs them all before it releases the empty slabs beyond keep_bytes.
+    // At frame boundaries, apply unmaps above keep_bytes and before trimming excess empty slabs.
     void TrimPageCache(uint64_t keep_bytes = 32u << 20) const;
-    // Each reservation is a new address object, released by the mapping update after the one that unmaps it.
     NS::SharedPtr<MTL::Buffer> ReserveSparseAddresses(uint64_t bytes) const;
-    // Unmaps the (first page, page count) runs of the addresses in the next mapping update, after which the pages return to the pool.
-    // The mapping update after that releases the addresses, except a page clone's that still span the resident pages of `clone_of`, which takes them for its next clone.
+    // Unmap (first page, page count) ranges on the next update and reclaim pages afterward.
+    // On the following update release addresses except reusable clone addresses spanning clone_of's resident pages.
     void RetireSparseAddresses(NS::SharedPtr<MTL::Buffer>, std::vector<std::pair<uint64_t, uint64_t>> mapped, std::vector<std::shared_ptr<PhysicalPage>> pages, std::weak_ptr<SparseBuffer> clone_of = {}) const;
     PhysicalPagePool &Pages() const;
-    // Arguments are physical pages.
-    // CommitResidency maps them after every committed command completes.
+    // Map physical pages on the next CommitResidency after outstanding commands complete.
     void MapBufferPages(MTL::Buffer *, MTL::Heap *, uint64_t first, uint64_t count, uint64_t heap_first) const;
 
     NS::SharedPtr<MTL::Device> Device;
@@ -147,7 +140,7 @@ struct Context {
 private:
     friend struct Command;
     struct MappingCommand;
-    // The allocator, command buffer, argument tables and upload storage one recording uses, reused once its commit completes.
+    // Reuse command resources only after completion.
     struct CommandSlot {
         NS::SharedPtr<MTL4::CommandAllocator> Allocator;
         NS::SharedPtr<MTL4::CommandBuffer> Buffer;
@@ -161,9 +154,7 @@ private:
         std::vector<std::shared_ptr<const void>> Kept;
     };
     void UpdateMappings(const std::vector<MappingCommand> &) const;
-    // Runs one mapping update with every pending map and unmap, then returns the retired pages to the pool and holds the retired addresses until the next update.
     void UpdatePendingMappings() const;
-    // Returns once the event reaches the value, throwing `failure` past the timeout outside a teardown scope.
     void Await(MTL::SharedEvent &, uint64_t value, const char *failure) const;
     mutable bool TearingDown{false};
     mutable std::shared_ptr<PhysicalPagePool> PagePool;
@@ -176,7 +167,6 @@ private:
         NS::SharedPtr<MTL::Heap> Heap;
         uint64_t First{}, Count{}, HeapFirst{};
     };
-    // Retired addresses with the page runs they map, and the pages behind those runs until the unmap runs.
     struct Retired {
         NS::SharedPtr<MTL::Buffer> Addresses;
         std::vector<std::pair<uint64_t, uint64_t>> Mapped;
@@ -185,13 +175,13 @@ private:
     };
     mutable std::vector<Mapping> PendingMappings;
     mutable std::vector<Retired> PendingRetired;
-    // Unmapped addresses that a command encoded before their unmap can still declare, released once every command committed since has completed.
+    // Retain unmapped addresses through completion of commands encoded before unmapping.
     mutable std::vector<NS::SharedPtr<MTL::Buffer>> UnmappedAddresses;
     mutable uint64_t MappingSerial{}, CommitSerial{};
     mutable std::vector<std::unique_ptr<CommandSlot>> Slots;
     mutable std::vector<uint32_t> FreeSlots, InFlightSlots;
-    // Metal reports each commit's completion on its own thread, into the ring entry of the commit's serial and, with an error, into the failures.
-    // The handlers share the ring's ownership, so a report arriving after the context's destruction stays valid.
+    // Metal completion threads update the serial's ring entry and append errors to failures.
+    // Handlers share ring ownership for reports after context destruction.
     static constexpr uint32_t FeedbackRing{256u};
     struct Feedback {
         uint64_t Serial{};

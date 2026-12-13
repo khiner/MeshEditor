@@ -1,8 +1,8 @@
 #pragma once
 #include "MeshTopologyContext.metal"
 
-// Planning pushes each source corner once, and a repeated target vertex pops a simple loop off the stack.
-// The hash table keeps stale stack indices and checks them against the current stack, so a pop needs no tombstones or table scan.
+// Push each source corner once and extract a simple loop at repeated targets.
+// Validate stale hash indices against the stack to avoid tombstones and scans on pop.
 struct TopoWeldLoops {
     device uint *Keys, *Indices;
     device packed_uint2 *Stack, *Corners; // Attribute corner, incoming edge corner.
@@ -43,7 +43,7 @@ inline void TopoPlanWeld(TopoContext ctx, device const MeshTopologyJob &job, uin
                 }
             }
             top=previous+1u;
-            // The remainder keeps its incoming edge and takes the attributes of the corner whose outgoing edge it now follows.
+            // Preserve the incoming edge but use attributes from the new outgoing corner.
             plan.Stack[previous].x=h;
         } else {
             plan.Keys[slot]=v; plan.Indices[slot]=top;
@@ -53,7 +53,7 @@ inline void TopoPlanWeld(TopoContext ctx, device const MeshTopologyJob &job, uin
     ctx.FlagFaces(job)[f]=faces;
 }
 
-// After planning, Stack holds each polygon's lowest corner and hash, and Keys holds its changed, selected and keep flags.
+// Store each polygon's lowest corner and hash in Stack and its changed, selected and keep flags in Keys.
 struct TopoWeldPolygon {
     TopoWeldLoops Plan;
     uint Index, Size;
@@ -70,7 +70,7 @@ inline uint TopoWeldVertex(TopoContext ctx, device const MeshTopologyJob &job, T
     return ctx.VertexTargets(job)[ctx.SrcCorners(job)[p.Plan.Corners[p.Plan.Starts[p.Index]+k].x]];
 }
 
-// Whether the polygon winds forward from its lowest vertex, which coincident polygons share when they wind the same way.
+// Compare winding from the lowest vertex shared by coincident faces.
 inline bool TopoWeldForward(TopoContext ctx, device const MeshTopologyJob &job, TopoWeldPolygon p) {
     const uint n=p.Plan.Lengths[p.Index],first=p.Plan.Stack[p.Index].x;
     return TopoWeldVertex(ctx,job,p,(first+1u)%n)<TopoWeldVertex(ctx,job,p,(first+n-1u)%n);
@@ -146,7 +146,7 @@ inline void TopoWeldDeduplicate(TopoContext ctx, device const MeshTopologyJob &j
             if (occupant==InvalidOffset) break;
             const auto other=TopoWeldPolygonAt(ctx,job,occupant);
             if (!TopoWeldEqual(ctx,job,p,other)) continue;
-            // Coincident faces winding opposite ways are flaps that drop in pairs when the job drops flaps.
+            // Remove opposite coincident faces in pairs when enabled.
             if (occupant!=hi && (job.Flags & TopologyFlagDropFlaps) && TopoWeldForward(ctx,job,p)!=TopoWeldForward(ctx,job,other)) {
                 plan.Keys[2u*p.Size+i]=0u;
                 atomic_store_explicit(AtomicWord(other.Plan.Keys+2u*other.Size+other.Index),0u,memory_order_relaxed);
@@ -160,7 +160,7 @@ inline void TopoWeldDeduplicate(TopoContext ctx, device const MeshTopologyJob &j
     }
 }
 
-// A polygon that survives deduplication marks its edges as surface edges, in a pass after every coincident polygon has dropped.
+// Mark surface edges only after polygon deduplication.
 inline void TopoWeldSurfaceEdges(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
     const auto plan=TopoWeldPlan(ctx,job,f);
     const uint2 range=ctx.SrcFaceRange(job,f);

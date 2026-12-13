@@ -8,23 +8,20 @@
 
 namespace project {
 struct Project;
-// The recorded actions and the edit draft, which only ProjectActions.cpp can complete because they hold the full action type.
+// Keep the full action type for recordings and drafts in ProjectActions.cpp.
 struct OpenStep;
 std::unique_ptr<OpenStep, void (*)(OpenStep *)> NewOpenStep();
 
-// These take actions in the encoded form that history nodes store.
-// Applies the encoded actions with their recorded workspaces restored from `source`.
+// Apply encoded actions with their recorded workspaces from source.
 std::expected<void, std::string> RunEncoded(Project &, store::History &source, std::span<const std::byte> actions, std::span<const uint32_t> workspaces);
-// Whether any of the encoded actions has a value to edit, or why they do not decode.
+// Return whether any action has editable parameters or report the decoding error.
 std::expected<bool, std::string> EditableEncoded(std::span<const std::byte> actions);
-// Empties the queue of posted steps.
 void DiscardPostedSteps();
 
-// A project archive contains the working directory; an actions archive contains actions, their workspace pages, and their assets.
-// Both archive forms save one final workspace snapshot.
+// Project archives include the working directory and actions archives include actions, workspace pages and assets.
+// Both include a final workspace snapshot.
 enum class ArchiveForm : uint8_t { Project,
                                    Actions };
-// Write the actions, their workspace pages and assets, and the final workspace, or return why it cannot.
 std::expected<void, std::string> WriteActionsArchive(const store::History &, const std::filesystem::path &path, std::span<const std::byte> workspace);
 
 // Construct before engine initialization so all document entities use the versioned allocator.
@@ -45,9 +42,9 @@ struct Project {
     bool ClearHistory();
     bool Close();
 
-    // Applies the frame's emitted gesture and requests, then the posted steps when no gesture is open.
+    // Apply frame requests and gestures before posted steps, deferring those steps until the gesture ends.
     void Frame();
-    // Applies the posted steps now, each as its own history step, after finishing any open gesture.
+    // Finish the gesture and commit each posted step separately.
     void ApplySteps();
     bool HasStaged() const { return GestureBase.has_value(); }
     void CancelGesture();
@@ -71,46 +68,43 @@ struct Project {
     std::vector<uint32_t> RecordedWorkspaces;
     std::optional<size_t> StageFirst;
     std::optional<store::Snapshot> GestureBase;
-    std::optional<store::Snapshot> StageBase; // The state before the current stage's first step, which each of its previews reapplies from
-    std::optional<store::Snapshot> PlaybackBase; // The state the last recorded action left, while playback cooks graphs that read the frame on it
-    bool Returning{}; // A restore returns to the playback base, which leaves the inputs of modal solves, posted steps and interaction in place
+    std::optional<store::Snapshot> StageBase; // Restore this initial state before each stage preview
+    std::optional<store::Snapshot> PlaybackBase; // State after the last recorded action, before frame-dependent graph evaluation
+    bool Returning{}; // Preserve solve inputs, posted steps and interaction when restoring PlaybackBase
     size_t GestureStart{};
-    bool Replaced{}; // A step of the open gesture replaced the recorded actions of the step before it
+    bool Replaced{}; // The current gesture step replaced the previous step's actions
     std::optional<uint32_t> Navigation;
     std::optional<uint32_t> Editing; // The node the open gesture replaces on commit
 
     bool RestageRequested{false};
-    // Re-runs the draft on its node's parent at frame end.
-    // The commit that follows replaces a leaf node and forks a node with children.
+    // Replay the draft on its parent at frame end and commit by replacing a leaf or adding a sibling.
     void RequestRestage() { RestageRequested = true; }
 
     void ResizeRecorded(size_t);
-    // Records the actions as a new node, replacing `replace` when it has no children and adding a sibling otherwise.
-    // Marks every report the session holds read.
+    // With replace set, overwrite a leaf or add a sibling to a node with children.
+    // Mark all session reports as read.
     uint32_t Commit(std::string label, std::optional<uint32_t> replace = {});
     void FinishGesture(EventPass, bool keep_selection = false);
-    // Removes the drag-start records a gesture's updates made.
+    // Clear drag-start records created by gesture updates.
     void EndGesture(EventPass);
-    // Moves to `node`'s parent so the open gesture replaces the node on commit.
+    // Start editing from the parent to replace the node on commit.
     bool EditNode(uint32_t node);
     void RestageDraft();
-    // Keys changed animated properties before a user commit while recording.
+    // Key changed animated properties before committing a recorded edit.
     void RecordKeys();
     void ReleaseGesture();
     void ClearInteraction();
-    // Replaces the document with the empty scene.
     void ClearDocument();
     void AfterRestore();
     state::Registry &R;
 
 private:
-    // The document left for another, pinned, with the workspace it had.
     struct LeftDocument {
         store::Snapshot Pin;
         store::Version Workspace;
     };
     LeftDocument LeaveDocument();
-    // Restores the left document after a failed switch.
+    // Restore the pinned document and workspace after a failed switch.
     void ReturnToLeft(const LeftDocument &);
 };
 

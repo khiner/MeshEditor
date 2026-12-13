@@ -4,7 +4,6 @@
 #include "state/Resources.h"
 
 namespace mtl {
-// The process's device-lifetime resources: the context and its queue, the shader libraries, and the pipelines and programs compiled from them.
-// Each is created on first use by any registry, and every registry of the process borrows it, so they share a queue and each pipeline compiles once.
+// Share device resources across registries for one process-wide queue and one compilation per pipeline on first use.
 struct Gpu : state::Resources {};
 } // namespace mtl

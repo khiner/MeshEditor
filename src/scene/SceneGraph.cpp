@@ -12,7 +12,7 @@
 #include "scene/SceneChanges.h"
 
 namespace {
-// The entity holding the head of the parent's children: the parent, or the document for the roots.
+// The document stores the root list head.
 state::Entity ListHolder(state::Entity parent) { return parent == state::Null ? state::Document : parent; }
 
 state::Entity FirstChildOf(const state::Registry &r, state::Entity parent) {
@@ -30,7 +30,7 @@ void PatchLinks(state::Registry &r, state::Entity e, auto &&fn) {
     }
 }
 
-// Links the node, which is in no sibling list, last among the parent's children, or last among the roots for a null parent.
+// Append an unlinked node under its parent or to the roots for null.
 void LinkLast(state::Registry &r, state::Entity node, state::Entity parent) {
     const auto holder = ListHolder(parent);
     const auto first = FirstChildOf(r, holder);
@@ -46,8 +46,8 @@ void LinkLast(state::Registry &r, state::Entity node, state::Entity parent) {
     if (parent != state::Null) r.emplace<SceneParent>(node, parent);
 }
 
-// Return the node's transform slot, or UINT32_MAX when WorldTransform stores it.
-// An armature part's slot contains its display transform.
+// Return UINT32_MAX for WorldTransform storage.
+// Armature slots store display transforms.
 uint32_t WorldSlot(const state::Registry &r, state::Entity e) {
     const auto *render = r.try_get<const RenderInstance>(e);
     return render && !r.all_of<SubElementOf>(e) ? render->BufferIndex : UINT32_MAX;
@@ -61,7 +61,7 @@ const Transform *WorldTransformAt(const state::Registry &r, state::Entity e, uin
 void SetWorldTransformAt(state::Registry &r, state::Entity e, uint32_t slot, const Transform &world) {
     if (slot != UINT32_MAX) {
         r.Resources.get<GpuBuffers>().Instances.TransformBuffer.GetMutableSpan<Transform>({slot, 1u})[0] = world;
-        // A node with a slot keeps no WorldTransform, so a node whose world moves back to WorldTransform composes it afresh.
+        // Recompose WorldTransform when releasing a slot because only one copy exists.
         r.remove<WorldTransform>(e);
     } else {
         r.emplace_or_replace<WorldTransform>(e, world);
@@ -81,7 +81,6 @@ mat4 GetParentDelta(const state::Registry &r, state::Entity e) {
 }
 
 namespace {
-// The entity of the node at the placement of the object's block, or null for InvalidOffset.
 state::Entity NodeEntity(const state::Registry &r, const PlacedEntities &placed, uint32_t placement, uint32_t node) {
     if (node == InvalidOffset) return state::Null;
     const auto &block = r.BlockAt(placed.First);
@@ -91,7 +90,6 @@ state::Entity NodeEntity(const state::Registry &r, const PlacedEntities &placed,
 
 ChildrenIterator &ChildrenIterator::operator++() {
     if (Current == state::Null) return *this;
-    // A block's entity's next sibling is the next child of its parent node.
     if (const auto at = PlacedAtOf(*R, Current)) {
         Current = NodeEntity(*R, *at->Placed, at->Placement, at->Placed->NextSibling[at->Node]);
         return *this;
@@ -121,7 +119,7 @@ std::vector<uint32_t> SceneOrder(const state::Registry &r) {
 
 state::Entity ParentOrNull(const state::Registry &r, state::Entity e) {
     if (const auto at = PlacedAtOf(r, e)) {
-        // A block's entity hangs below its parent node's entity, a root below the block's object, and a part without a parent node below none.
+        // Attach placed children to the corresponding parent entity, roots to the block owner and unparented parts to no entity.
         const auto &node = at->Placed->Nodes[at->Node];
         if (node.Parent != InvalidOffset) return NodeEntity(r, *at->Placed, at->Placement, node.Parent);
         return UnderObject(r, node) ? at->Owner : state::Null;
@@ -151,7 +149,6 @@ bool InScene(const state::Registry &r, state::Entity node, state::Entity scene) 
 }
 
 const Transform *ComposedLocal(const state::Registry &r, state::Entity e) {
-    // A block's node for a graph's placement composes by the placement's transform.
     if (const auto at = state::IsDerived(e) ? PlacedAtOf(r, e) : std::nullopt; at && at->Placed->Nodes[at->Node].At != InvalidOffset) {
         const auto &node = at->Placed->Nodes[at->Node];
         return &PlacementsOf(r, node.Source)->Transforms[node.At == OwnPlacement ? at->Placement : node.At];
@@ -196,11 +193,9 @@ Transform ComposeTransform(const state::Registry &r, state::Entity e, state::Ent
 }
 
 namespace {
-// Recomposes the worlds of the entities of the object's block at the nodes `dirty` marks and below them, at each placement.
-// The nodes compose in order at each placement, so each parent composes before its children, and a node above a marked one composes for them from its stored world or else its local transform.
-// A node's entities share their source's local transform or pose where none stores a transform or pose of its own.
-// An entity with an instance slot holds its world there, and any other entity holds it in WorldTransform.
-// An owned entity keeps its world, and the entities below it keep theirs.
+// Compose marked nodes and descendants in parent order for each placement and preserve owned subtrees.
+// Reuse source transforms and poses in the absence of local overrides.
+// Read unchanged ancestors from stored world transforms or reconstruct them from local values.
 void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t> dirty, std::span<const state::Entity> owned) {
     const auto &placed = r.get<const PlacedEntities>(object);
     const auto &block = r.BlockAt(placed.First);
@@ -213,7 +208,6 @@ void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t>
     for (uint32_t k = n; k-- > 0;) {
         if ((dirty[k] || above[k]) && nodes[k].Parent != InvalidOffset && !dirty[nodes[k].Parent]) above[nodes[k].Parent] = 1u;
     }
-    // Each node's shared context: its placements or its source's local transform, its first slot, and whether an entity of it stores a local transform, is owned, or composes under the object.
     struct Context {
         const std::vector<Transform> *Placements{};
         const Transform *Local{};
@@ -235,7 +229,7 @@ void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t>
         at.Owned = held != owned.end() && state::Index(*held) <= state::Index(r.BlockEntity(block, k, block.Count - 1u));
         if (const auto *ri = instances.at<const RenderInstance>(first); ri && !r.all_of<SubElementOf>(first)) at.Slot = ri->BufferIndex;
         at.UnderObject = UnderObject(r, node);
-        // A node whose entities can differ in whether they compose marks each one it writes.
+        // Mark individual writes when composition differs across placements.
         at.Exact = at.OwnLocal || at.Owned || (node.Parent != InvalidOffset && context[node.Parent].Exact);
     }
     const auto *object_world = WorldTransformOf(r, object);
@@ -284,7 +278,7 @@ void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t>
 } // namespace
 
 void RecomputeWorldTransforms(state::Registry &r, std::span<const state::Entity> roots, std::span<const state::Entity> owned, std::span<const state::Entity> held, const state::DirtySet *placed_roots) {
-    // A placed bone walks entity by entity after the blocks compose, and each other placed root marks its node in its block, which composes after the document entities.
+    // Compose document entities before placement blocks and update placed bones individually afterward.
     std::map<state::Entity, std::vector<uint8_t>> blocks;
     const auto mark = [&](const state::Block &block, uint32_t node) {
         auto &dirty = blocks[block.Owner];
@@ -298,7 +292,7 @@ void RecomputeWorldTransforms(state::Registry &r, std::span<const state::Entity>
         else if (const auto *block = r.valid(root) ? r.BlockOf(root) : nullptr) mark(*block, (state::EntitySlot(root) - block->First) / block->Count);
     }
     if (placed_roots) {
-        // The marks fall in a block's nodes by the runs the page holds.
+        // Convert page marks to block node indices using contiguous ranges.
         state::ForEachMarkedBlock(r, *placed_roots, [&](const state::Block &block, uint32_t page, uint32_t mask) {
             const auto first = state::KindSlot(page * state::IndexPage), from = first + uint32_t(std::countr_zero(mask)) - block.First, to = first + state::IndexPage - uint32_t(std::countl_zero(mask)) - block.First;
             for (auto node = from / block.Count; node * block.Count < to; ++node) {
@@ -307,12 +301,11 @@ void RecomputeWorldTransforms(state::Registry &r, std::span<const state::Entity>
             }
         });
     }
-    // Roots in ascending depth, so every parent is current before a dirty descendant composes under it.
+    // Process shallower roots first so parents are current for dirty descendants.
     struct Root {
         uint32_t Depth;
         state::Entity Entity;
     };
-    // Each pending node with the index of its parent's world matrix, or NoParent at a root without a parent.
     static constexpr uint32_t NoParent{UINT32_MAX};
     struct Pending {
         state::Entity Entity;
@@ -322,7 +315,7 @@ void RecomputeWorldTransforms(state::Registry &r, std::span<const state::Entity>
     std::vector<mat4> matrices;
     std::vector<Root> ordered;
     const auto &placed = r.Resources.get<const RenderChanges>().InstanceCreated;
-    // Walks the roots entity by entity, and an object whose world changed recomposes its block whole.
+    // Recompose the whole block when its owner moves.
     const auto walk = [&](std::span<const state::Entity> walked) {
         ordered.clear();
         for (const auto root : walked) {
@@ -346,7 +339,7 @@ void RecomputeWorldTransforms(state::Registry &r, std::span<const state::Entity>
                 const auto *local = ComposedLocal(r, e);
                 if (!local) continue;
                 const auto world = ComposeUnder(parent_matrix == NoParent ? nullptr : &matrices[parent_matrix], *local);
-                // An unchanged subtree is skipped, and a newly placed entity always writes its world.
+                // Skip unchanged subtrees but always initialize new placements.
                 const auto slot = WorldSlot(r, e);
                 if (const auto *current = placed.contains(e) ? nullptr : WorldTransformAt(r, e, slot); current && *current == world) continue;
                 SetWorldTransformAt(r, e, slot, world);
@@ -386,7 +379,7 @@ void Unlink(state::Registry &r, state::Entity node) {
 }
 
 void SetParent(state::Registry &r, state::Entity child, state::Entity parent) {
-    // A new root keeps the scenes of the root it leaves.
+    // Inherit the former root's scenes when detaching a node.
     const auto *membership = parent == state::Null && r.all_of<SceneParent>(child) ? RootMembership(r, child) : nullptr;
     auto scenes = membership ? std::optional{*membership} : std::nullopt;
     Unlink(r, child);

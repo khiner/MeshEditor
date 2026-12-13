@@ -24,17 +24,14 @@ struct SceneVariantSet {
 };
 using SceneVariants = std::vector<SceneVariantSet>;
 
-// A prim with variant sets and its scene node.
 struct VariantPrim {
     Prim P;
     uint32_t Node;
     std::string ReadPath;
 };
-// Reads the sets MeshEditor's attribute lists as material variant sets into the scene's variants, by selecting each variant on a stage over the stage's layers.
-// Every other variant set keeps its selection and the names of its variants on its node.
+// Read listed material sets into scene variants and keep other variant names and selections on the node.
 void ReadVariants(const Stage &, std::span<const VariantPrim>, Scene &);
-// Reads the set of the prim at the path, whose node is the scene's node given, as a material variant set when its variants differ only in material bindings.
-// The stage composes the set with `selected`, and `open` gives a stage composing it with another variant, or with none for an empty variant.
-// The check reads each other variant in turn and stops at the first whose contents differ beyond bindings.
+// Import a material set only if variants differ exclusively in bindings.
+// Supply a stage with selected active and an open callback for alternate selections, including an empty variant for none.
 std::optional<SceneVariantSet> ReadMaterialVariantSet(const Scene &, uint32_t node, const std::string &path, uint32_t order, const std::string &set, std::span<const std::string> variants, const std::string &selected, const Stage &, const std::function<std::optional<Stage>(const std::string &variant)> &open);
 } // namespace usd

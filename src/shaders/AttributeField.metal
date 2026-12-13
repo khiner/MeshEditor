@@ -81,7 +81,7 @@ kernel void AttributeFieldBoundary(JOB_TABLE_ARGS(AttributeFieldJob)) {
     FieldWriteBool(b, job.Output, handle, boundary);
 }
 
-// Plane Side: vertices on the side, or edges and faces whose vertices all are.
+// Select edges and faces only when all vertices lie on the selected side of the plane.
 inline bool FieldVertexOnSide(device const BindlessSet &b, constant AttributeFieldJob &job, ConnectivityView conn, uint v) {
     const float3 p = FieldPosition(b, job.VertexSlot, conn, v);
     return job.Side == PlaneSideOf(dot(float3(job.PlaneNormal), p) - job.PlaneOffset, p, job.Tolerance);
@@ -103,7 +103,7 @@ kernel void AttributeFieldPlaneSide(JOB_TABLE_ARGS(AttributeFieldJob)) {
     FieldWriteBool(b, job.Output, handle, selected);
 }
 
-// Declares the directly bound field job `pc` and the handle `handle` of the thread's slot of the job's blocks, or InvalidOffset at an empty slot.
+// Empty field slots return InvalidOffset.
 #define FIELD_HANDLE(handle) JOB_THREAD(pc, i); const uint handle = BlockHandle(i, b, pc.Blocks)
 kernel void AttributeFieldLabelInit(JOB_TABLE_ARGS(NeighborFieldJob)) {
     FIELD_HANDLE(handle);
@@ -117,7 +117,7 @@ kernel void AttributeFieldMarkList(JOB_TABLE_ARGS(NeighborFieldJob)) {
     if (i >= pc.ListCount) return;
     FieldWords(b, pc.Restrict)[FieldWords(b, pc.List)[i]] = 1u;
 }
-// Each label falls to the least of its own, its neighbors' and its label's label, until a round changes nothing.
+// Propagate minimum labels from neighbors and parent labels until unchanged.
 kernel void AttributeFieldLink(JOB_TABLE_ARGS(NeighborFieldJob)) {
     FIELD_HANDLE(handle);
     if (handle == InvalidOffset || !FieldTakes(b, pc, handle)) return;
@@ -131,8 +131,8 @@ kernel void AttributeFieldLink(JOB_TABLE_ARGS(NeighborFieldJob)) {
         FieldWords(b, pc.Changed)[0] = 1u;
     }
 }
-// Each distance falls to zero at its component's root and otherwise to one past the least of its neighbors', until a round changes nothing.
-// A distance only falls and always bounds a walk to the root, so the rounds end at the shortest path lengths in any thread order.
+// Relax distances from zero at each root to one plus the minimum neighbor distance.
+// Decreasing path length bounds converge to shortest distances in any thread order.
 kernel void AttributeFieldDistance(JOB_TABLE_ARGS(NeighborFieldJob)) {
     FIELD_HANDLE(handle);
     if (handle == InvalidOffset || !FieldTakes(b, pc, handle)) return;
@@ -157,13 +157,13 @@ kernel void AttributeFieldComponents(JOB_TABLE_ARGS(NeighborFieldJob)) {
     FieldWriteBool(b, pc.Output, handle, FieldWords(b, pc.Flags)[FieldWords(b, pc.Labels)[handle]] != 0u);
 }
 
-// Each element starts from its seed, or its complement when shrinking.
+// Initialize with seed bits for growth or their complement for shrinking.
 kernel void AttributeFieldGrowInit(JOB_TABLE_ARGS(NeighborFieldJob)) {
     FIELD_HANDLE(handle);
     if (handle == InvalidOffset) return;
     FieldWords(b, pc.Labels)[handle] = FieldSeed(b, pc, handle) != (pc.Complement != 0u) ? 1u : 0u;
 }
-// Each element writes the union of its own and its neighbors' flags from the previous round.
+// Combine previous flags across neighbors each round.
 kernel void AttributeFieldGrow(JOB_TABLE_ARGS(NeighborFieldJob)) {
     FIELD_HANDLE(handle);
     if (handle == InvalidOffset) return;
@@ -193,7 +193,7 @@ inline float3 FieldTriangleNormal(device const BindlessSet &b, constant Neighbor
     const float3 p0 = FieldPosition(b, pc.VertexSlot, conn, conn.VertexOf(triangle.x)), p1 = FieldPosition(b, pc.VertexSlot, conn, conn.VertexOf(triangle.y)), p2 = FieldPosition(b, pc.VertexSlot, conn, conn.VertexOf(triangle.z));
     return normalize(cross(p1 - p0, p2 - p0));
 }
-// Writes the normal of the triangle across the edge from corner `a` to corner `c` of face `f`, and returns false at a boundary.
+// Return false at boundaries and otherwise write the triangle normal across edge a–c of face f.
 inline bool FieldNeighborNormal(device const BindlessSet &b, constant NeighborFieldJob &pc, ConnectivityView conn, uint f, uint3 triangle, uint a, uint c, thread float3 &normal) {
     uint face = f, first = a, second = c;
     if (conn.Next(a, f) == c || conn.Next(c, f) == a) {
@@ -308,7 +308,6 @@ template<typename Visit> inline void ForEachRelated(ConnectivityView conn, Attri
     }
 }
 
-// The reduction of the values a conversion visits, as the words of a value of its type.
 struct DomainReducer {
     AttributeType Type;
     DomainReduction Reduction;

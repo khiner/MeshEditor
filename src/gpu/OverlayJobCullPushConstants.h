@@ -2,7 +2,6 @@
 
 #include "gpu/Types.h"
 
-// Configures deterministic compaction of enabled persistent procedural-line jobs.
 struct OverlayJobCullPushConstants {
     uint32_t JobsSlot DEFAULT();
     uint32_t JobCount DEFAULT();

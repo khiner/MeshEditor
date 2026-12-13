@@ -15,10 +15,9 @@ uint32_t Read32(std::span<const std::byte> bytes, size_t offset) { return Read16
 constexpr uint32_t EndSignature{0x06054b50}, CentralSignature{0x02014b50}, LocalSignature{0x04034b50};
 constexpr size_t EndSize{22}, CentralSize{46}, LocalSize{30};
 
-// The stored member named `name` of the ZIP archive in `zip`.
 std::optional<std::span<const std::byte>> FindMember(std::span<const std::byte> zip, std::string_view name) {
     if (zip.size() < EndSize) return {};
-    // The end record is the last one with its signature, followed by a comment no longer than its length field allows.
+    // Use the last matching signature within the maximum comment length.
     const auto lowest = zip.size() > EndSize + 0xffff ? zip.size() - EndSize - 0xffff : 0;
     auto end = zip.size() - EndSize;
     while (Read32(zip, end) != EndSignature) {
@@ -60,7 +59,6 @@ std::optional<PackageMember> MapPackageMember(std::string_view resolved_path) {
     close(fd);
     if (mapping == MAP_FAILED) return {};
     PackageMember member{{mapping, {size_t(status.st_size)}}, {static_cast<const std::byte *>(mapping), size_t(status.st_size)}};
-    // Each `[` opens a member path inside the package before it.
     auto inner = resolved_path.substr(open_bracket + 1, resolved_path.size() - open_bracket - 2);
     while (true) {
         const auto nested = inner.find('[');

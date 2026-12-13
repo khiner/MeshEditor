@@ -55,7 +55,7 @@ EncodeImageWebpRgba8(std::span<const std::byte> rgba8, uint32_t width, uint32_t 
         return std::unexpected{std::format("Failed to initialize WebP encoder for image '{}'.", name)};
     }
     config.exact = 1; // Preserve RGB values in fully-transparent pixels.
-    // Lossless at the fastest method, which trades file size for encode time.
+    // Favor encoding speed over file size in lossless mode.
     config.lossless = 1;
     config.method = 0;
 

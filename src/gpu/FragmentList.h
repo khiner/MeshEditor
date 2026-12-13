@@ -6,25 +6,19 @@
 #include "gpu/SceneViewUBO.h"
 #endif
 
-// The fragment lists hold each pixel's transparent fragments in front of its opaque surface.
-// The buffer's first words are a header: the count of listed fragments, including those past the lists' capacity, then the threadgroup dispatch arguments of the kernels that run once per held entry.
-// Each pixel's first entry follows the header, then the entries.
-// An entry holds its triangle's key, its next entry, and its pixel as y times the width plus x.
-// The shading kernel replaces the pixel and the word after it with the fragment's color.
+// List transparent fragments in front of each pixel's opaque surface.
+// The header contains the total count including overflow and the dispatch arguments for stored entries.
+// Store pixel heads after the header, followed by entries of triangle key, next index and linear pixel index.
+// Shading replaces the pixel index and following word with color.
 GPU_CONSTANT uint32_t FragmentListHeader = 4u, FragmentEntryWords = 4u;
-// No fragment follows a list's last entry.
 GPU_CONSTANT uint32_t FragmentListEnd = ~0u;
-// The threadgroup width of the kernels that run once per held entry.
 GPU_CONSTANT uint32_t FragmentThreadgroup = 64u;
 
 #ifdef __METAL_VERSION__
-// The word of the pixel's first entry.
 inline uint FragmentHead(constant SceneViewUBO &view, uint2 pixel) { return FragmentListHeader + pixel.y * view.PixelWidth + pixel.x; }
-// The first word of the entry.
 inline uint FragmentEntryWord(constant SceneViewUBO &view, uint entry) { return view.FragmentEntries + entry * FragmentEntryWords; }
-// The pixel of an entry's pixel word.
 inline uint2 FragmentPixel(constant SceneViewUBO &view, uint at) { return uint2(at % view.PixelWidth, at / view.PixelWidth); }
-// Adds an entry with the key to the front of the pixel's list, unless the lists are full.
+// Count every fragment and prepend its entry only if capacity permits.
 inline void ListFragment(device uint *words, constant SceneViewUBO &view, uint2 pixel, uint key) {
     const uint entry = atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(words), 1u, memory_order_relaxed);
     if (entry >= view.FragmentCapacity) return;

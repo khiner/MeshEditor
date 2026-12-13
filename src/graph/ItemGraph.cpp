@@ -26,14 +26,12 @@ state::Entity GraphRoot(const state::Registry &r, state::Entity graph) {
     return graph;
 }
 namespace {
-// The kinds of entity the document page shows beside the document itself: the scenes, the items their objects share, and the subgraphs that subgraph nodes use.
-// A scene subgraph the document keeps for its instances shows there too, with the objects it holds.
+// Include scenes, shared items, referenced subgraphs and the objects of retained scene subgraphs on the document page.
 using DocumentKinds = TypeList<Scene, Material, Image, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription>;
-// Whether the document or the scene holds the item.
 bool IsLeaf(const state::Registry &r, state::Entity root, state::Entity e) {
     if (root == state::Document && (e == state::Document || (r.valid(e) && ([]<typename... Ks>(const state::Registry &r, state::Entity e, TypeList<Ks...>) { return r.any_of<Ks...>(e); }(r, e, DocumentKinds{}) || r.all_of<Subgraph, GraphNodes>(e))))) return true;
     if (!r.valid(e) || state::IsDerived(e) || !r.all_of<ObjectKind>(e) || r.any_of<SubElementOf, BoneSubPartOf, BoneJoint>(e)) return false;
-    // An object in no scene is an item of a subgraph the document keeps.
+    // Objects outside scenes belong to retained subgraphs.
     if (root == state::Document) return !RootMembership(r, e) && SubgraphHolding(r, e) != state::Null;
     return InScene(r, e, root);
 }
@@ -78,7 +76,7 @@ bool ShowsItem(const state::Registry &r, state::Entity graph, state::Entity item
         return r.valid(item) && (item == graph ? r.all_of<Subgraph>(graph) : r.all_of<GraphNode>(item) && GraphOf(r, item) == graph);
     }
     const auto root = GraphRoot(r, graph);
-    // The document and a scene hold too many items to list for one check, so they answer per item.
+    // Test membership directly to avoid enumerating large scenes and documents.
     if (root != state::Document && !r.all_of<Scene>(root)) return std::ranges::binary_search(GraphItems(r, graph), item);
     if (r.valid(item) && r.all_of<SubgraphItems>(item)) return r.get<const SubgraphItems>(item).ParentEntity == graph;
     if (!IsLeaf(r, root, item)) return false;
@@ -153,12 +151,11 @@ bool ValidGraph(const state::Registry &r, state::Entity graph) {
     const auto root = GraphRoot(r, graph);
     return root == state::Document || (r.any_of<Scene, ArmatureObject>(root) && !state::IsDerived(root));
 }
-// An item that leaves a graph's page leaves its cell there.
 void EraseItems(state::Registry &r, state::Entity graph, std::span<const state::Entity> items) {
     if (r.all_of<SubgraphItems>(graph)) r.patch<SubgraphItems>(graph, [&](auto &subgraph) { std::erase_if(subgraph.Items, [&](auto item) { return std::ranges::contains(items, item); }); });
     for (const auto item : items) ClearGraphPosition(r, graph, item);
 }
-// Replaces the selection with the items and makes the last one active.
+// Make the last selected item active.
 void SelectNodes(state::Registry &r, std::span<const state::Entity> items) {
     selection::Apply(r, selection::SelectNodes(r, {items.begin(), items.end()}, items.empty() ? state::Null : items.back()));
 }
@@ -168,22 +165,21 @@ void InsertItems(state::Registry &r, state::Entity graph, std::span<const state:
         if (r.all_of<SubgraphItems>(item)) r.patch<SubgraphItems>(item, [&](auto &subgraph) { subgraph.ParentEntity = graph; });
     }
 }
-// Points every mesh slot that holds the material record at the default record.
-// Every other reference to the material holds its entity, which reads as no material once the entity is gone.
+// Reset mesh slots to the default material because they reference records directly.
+// Other references resolve deleted entities as absent.
 void ReleaseMaterial(state::Registry &r, uint32_t index) {
     auto &meshes = r.Resources.get<MeshStore>();
     for (const auto mesh : SortedEntities(r.view<const GeometryGraph>())) {
         const auto id = DrawnStoreId(r, mesh);
         if (!id || !std::ranges::contains(meshes.Arenas().PrimitiveMaterials.Get(meshes.Get(*id).PrimitiveMaterials), index)) continue;
         std::ranges::replace(meshes.EditPrimitiveMaterials(*id), index, 0u);
-        // The event pass refreshes what derives from the mesh's materials.
         r.Resources.get<MeshChanges>().Material.emplace(mesh);
     }
 }
 } // namespace
 void Apply(state::Registry &r, const DeleteItems &a) {
     auto items = a.Items;
-    // A subgraph goes with every item inside it, except a scene subgraph that an Instance or an Instance on Points node uses, which moves to the document with its items.
+    // Keep instanced scene subgraphs and their contents in the document when deleting the parent.
     for (size_t i = 0; i < items.size(); ++i) {
         if (!r.valid(items[i]) || !r.all_of<SubgraphItems>(items[i])) continue;
         if (IsSceneSubgraph(r, items[i]) && SubgraphInstanced(r, items[i])) {
@@ -192,7 +188,7 @@ void Apply(state::Registry &r, const DeleteItems &a) {
         } else items.append_range(GraphItems(r, items[i]));
     }
     SortUnique(items);
-    // Objects stay in Pose mode, as they do for the viewport's delete.
+    // Preserve Pose mode as in viewport deletion.
     const bool pose = r.get<const Interaction>(state::Document).Mode == InteractionMode::Pose;
     std::vector<state::Entity> objects, destroyed;
     for (const auto e : items) {
@@ -208,12 +204,10 @@ void Apply(state::Registry &r, const DeleteItems &a) {
             if (r.all_of<MaterialGraph>(e)) destroyed.append_range(NodesOf(r, e));
             if (r.all_of<Image>(e)) {
                 for (const auto &user : ReferencesTo(r, e)) Apply(r, AssignReference{user, state::Null});
-                // An op's image input that read the image reads none.
                 for (const auto op : SortedEntities(r.view<const Op>())) {
                     const auto reads = [&](const auto &image) { return image.second.ImageEntity == e; };
                     if (std::ranges::any_of(r.get<const Op>(op).Images, reads)) r.patch<Op>(op, [&](Op &edited) { std::erase_if(edited.Images, reads); });
                 }
-                // An image light or a contact surface normal map that read the image reads none.
                 for (const auto scene : SortedEntities(r.view<const ImageLight>())) {
                     auto light = r.get<const ImageLight>(scene);
                     if (auto *prefiltered = std::get_if<PrefilteredImageLight>(&light.Source)) {
@@ -247,8 +241,8 @@ void CollapseItems(state::Registry &r, const Collapse &a) {
     SelectNodes(r, std::array{entity});
 }
 namespace {
-// Replaces the subgraph with its items, or the object's Instance with copies of its subgraph's items below the object, and appends what replaced it.
-// It reports a failure and returns false for a subgraph an Instance uses, or an object that has no Instance or is not placed in a scene.
+// Expand a subgraph in place or copy its contents under an instancing object and append the replacements.
+// Reject instanced subgraphs and objects without an instance or scene.
 bool ExpandItem(state::Registry &r, state::Entity node, bool all_levels, std::vector<state::Entity> &expanded) {
     const bool instance = r.all_of<Instance>(node);
     if (!instance && SubgraphInstanced(r, node)) {
@@ -263,7 +257,6 @@ bool ExpandItem(state::Registry &r, state::Entity node, bool all_levels, std::ve
     EraseItems(r, parent, std::array{subgraph});
     InsertItems(r, parent, items);
     r.destroy(subgraph);
-    // An object with an Instance among a graph's items is placed in a scene.
     for (const auto item : items) {
         if (all_levels && r.all_of<Instance>(item)) ExpandItem(r, item, true, expanded);
         else expanded.push_back(item);
@@ -309,8 +302,7 @@ void Apply(state::Registry &r, const RenameItem &a) {
         return true;
     };
     if ([&]<typename... Ts>(TypeList<Ts...>) { return (renamed.template operator()<Ts>() || ...); }(TypeList<Material, Image, PhysicsMaterial, CollisionSystem, CollisionFilter, JointDescription>{})) return;
-    // Every other item has a unique name.
-    // A subgraph node takes its name from its user subgraph.
+    // Use the source subgraph name for its nodes and unique names for other items.
     if (const auto *subgraph = r.all_of<GraphNode>(e) ? r.try_get<const SubgraphNode>(e) : nullptr) {
         if (UserSubgraph(subgraph->SubgraphId) == state::Null) return Fail(r, "A built-in subgraph's name does not change");
         e = UserSubgraph(subgraph->SubgraphId);

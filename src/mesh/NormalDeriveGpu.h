@@ -10,22 +10,17 @@ namespace mtl {
 struct ComputeChain;
 } // namespace mtl
 
-// Captures the base normal pages the work of record `id`'s entry writes.
-// These are its vertex and face normals and the sector normals around its vertices.
+// Capture vertex, face and incident sector normal pages for record `id`.
 void CaptureNormalWrites(state::Registry &, uint32_t id, const NormalDeriveEntry &, const BufferArena<uint32_t> &work);
 
-// The record's geometry and connectivity.
-// Callers choose base or posed destinations.
 std::optional<NormalDeriveEntry> MakeDeriveEntryInputs(const MeshStore &, uint32_t store_id);
 
-// Records the same two-phase kernel as frame derivation, with each entry from the record of `ids` at its index.
-// Only job metadata is uploaded, and geometry and normal values stay in their GPU arenas.
+// Match entries to `ids` by index and upload only job metadata.
+// Choose base or posed destinations.
 void EncodeDeriveNormals(state::Registry &, mtl::ComputeChain &, std::span<const uint32_t> ids, std::span<const NormalDeriveEntry>, NormalDerivePushConstants);
-// Records the base normals of every vertex and face of the meshes with faces, which the derive reads from their element blocks.
-// The derive reads each record's corner classification as it stands when this records.
+// Derive all base normals for meshes with faces using the corner classification at recording time.
 void EncodeDeriveRecordNormals(state::Registry &, mtl::ComputeChain &, std::span<const uint32_t> store_ids);
-// One mesh's local normal change.
-// Faces cover the changed face normals, and vertices cover every affected normal fan.
+// Include changed faces and all vertices of affected fans.
 struct LocalNormalWork {
     uint32_t StoreId;
     ElementWork Vertices;
@@ -33,6 +28,5 @@ struct LocalNormalWork {
     ElementWork Faces;
     uint32_t FaceCount;
 };
-// Records base normals after local changes to the meshes, in one derive.
-// Every change's vertices and faces are finished handle membership in `work`.
+// Require complete vertex and face membership in `work` before batching local updates.
 void EncodeDeriveMeshNormals(state::Registry &, mtl::ComputeChain &, const BufferArena<uint32_t> &work, std::span<const LocalNormalWork>);

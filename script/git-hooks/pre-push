@@ -1,10 +1,9 @@
 #!/bin/bash
 
-# Synchronizes the committed render corpus with the published site during each push.
-# Render changes are amended into HEAD and pushed recursively before the original push aborts.
-# Only image/video changes trigger a second render or publication through deploy_render_data.sh.
-# RENDER_PREPUSH_INNER is media or metadata for the recursive push.
-# Install after a fresh clone: cp script/git-hooks/pre-push-dispatch .git/hooks/pre-push
+# Amend render changes into HEAD and push recursively before aborting the original push.
+# Set RENDER_PREPUSH_INNER to media or metadata for the recursive push.
+# Only media changes trigger another render or site publication via deploy_render_data.sh.
+# Install with cp script/git-hooks/pre-push-dispatch .git/hooks/pre-push
 
 set -uo pipefail
 
@@ -18,7 +17,6 @@ MediaPaths=(':(glob,icase)render/**/*.webp' ':(glob,icase)render/**/*.png'
             ':(glob,icase)render/**/*.jpg' ':(glob,icase)render/**/*.jpeg'
             ':(glob,icase)render/**/*.mp4')
 
-# Read outgoing refs as local ref, local SHA, remote ref, and remote SHA.
 RefLines=()
 while IFS= read -r line; do
     [ -n "${line}" ] && RefLines+=("${line}")
@@ -26,7 +24,6 @@ done
 # macOS Bash requires an explicit nonempty-array check under set -u.
 [ "${#RefLines[@]}" -gt 0 ] || exit 0
 
-# Skip deleted refs because they contain no outgoing commits.
 outgoing=0
 for line in "${RefLines[@]}"; do
     read -r _ local_sha _ _ <<<"${line}"
@@ -70,7 +67,7 @@ if [ -n "$(git status --porcelain -- render/)" ]; then
     exit 1
 fi
 
-# New remote refs compare against an empty tree, so only refs containing media publish.
+# Compare new refs with the empty tree to publish only refs containing media.
 publish=0
 for line in "${RefLines[@]}"; do
     read -r _ local_sha _ remote_sha <<<"${line}"

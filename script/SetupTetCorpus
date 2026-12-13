@@ -77,7 +77,6 @@ def read_csv(path):
 
 
 def read_stl(data):
-    # Binary STL size is 84 bytes plus 50 bytes per triangle.
     if len(data) >= 84:
         count = struct.unpack_from("<I", data, 80)[0]
         if len(data) == 84 + count * 50:

@@ -8,7 +8,7 @@
 #include <format>
 #include <ostream>
 
-// The package format of the AOUSD Core Specification 1.0.1, section 16.4: an uncompressed zip without ZIP64, with each member's data 64-byte aligned.
+// Use uncompressed ZIP with 64-byte member alignment and no ZIP64 per AOUSD Core 1.0.1 §16.4.
 namespace usd {
 namespace {
 uint32_t Crc32(uint32_t crc, std::span<const std::byte> bytes) {
@@ -24,7 +24,7 @@ uint32_t Crc32(uint32_t crc, std::span<const std::byte> bytes) {
 }
 
 constexpr size_t DataAlignment = 64;
-// The extra field that pads a member's data to the alignment: an unreserved header ID, the padding size, then zeros.
+// Align member data with an unreserved extra field ID, padding size and zero bytes.
 constexpr uint16_t PaddingId = 0x1986, PaddingHeaderSize = 4;
 
 struct Member {
@@ -45,7 +45,7 @@ bool WriteUsdz(const Layer &layer, const std::filesystem::path &path, std::span<
         contents.push_back(std::move(*bytes));
     }
 
-    // A package past the format's 4 GiB or 65,535 members fails and leaves the file at the path as it was.
+    // Preserve the destination on exceeding 4 GiB or 65,535 members.
     return bool(File::WriteAtomic(path, [&](std::ostream &out) {
         bool ok = files.size() < UINT16_MAX;
         uint64_t offset = 0;
@@ -54,7 +54,6 @@ bool WriteUsdz(const Layer &layer, const std::filesystem::path &path, std::span<
             offset += size;
         };
         const auto put = [&](auto v) { write(&v, sizeof v); };
-        // Modification times are the save's local time in MS-DOS form.
         const auto now = std::time(nullptr);
         std::tm local{};
         localtime_r(&now, &local);
@@ -69,7 +68,7 @@ bool WriteUsdz(const Layer &layer, const std::filesystem::path &path, std::span<
             std::memcpy(extra.data() + 2, &padding_size, 2);
             write(extra.data(), size);
         };
-        // The fields a local header and a central directory entry share, from the version needed to extract to the extra field's length.
+        // Share fields from extraction version through extra length across local and central headers.
         const auto fields = [&](const Member &m) {
             put(uint16_t{10}); // Version needed to extract
             put(uint16_t{0}); // Flags

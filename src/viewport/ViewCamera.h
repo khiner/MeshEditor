@@ -2,7 +2,7 @@
 
 #include "viewport/CameraView.h"
 
-// Uses the viewport aspect ratio rather than the source camera's aspect ratio.
+// Use the viewport aspect ratio.
 struct ViewCamera : CameraView {
     ViewCamera(vec3 position, vec3 target, CameraLens data)
         : CameraView{data, target, Length(position - target), OrientationFromAway(position - target)} {}

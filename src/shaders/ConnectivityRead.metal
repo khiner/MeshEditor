@@ -16,7 +16,7 @@ struct ConnectivityFan {
     Iterator end() const { return {Items,First+Count}; }
 };
 
-// The live element at thread i over a domain's blocks, each block's slots one thread each, or InvalidOffset.
+// Return InvalidOffset for an empty element slot.
 inline uint BlockHandle(uint i, device const BindlessSet &b, DomainBlocks blocks) {
     const uint k = i / MeshElementBlockSize, lane = i % MeshElementBlockSize;
     if (k >= blocks.Count) return InvalidOffset;
@@ -84,14 +84,14 @@ struct ConnectivityView {
         return EdgeHalfedge(e) == next ? e : InvalidOffset;
     }
     uint BoundaryOutgoingEdge(uint h) const { return BoundaryOutgoingEdge(h, HalfedgeFace(h)); }
-    // The halfedge of a fan item's face along the edge from the fan's vertex to c, running either way, or InvalidOffset when the item has no face or no such side.
+    // Return the fan face halfedge between the vertex and c in either direction or InvalidOffset for a missing face or edge.
     uint FanSide(uint2 item, uint c) const {
         if (item.y == InvalidOffset) return InvalidOffset;
         const uint next = Next(item.x, item.y);
         if (VertexOf(next) == c) return next;
         return VertexOf(Previous(item.x)) == c ? item.x : InvalidOffset;
     }
-    // The face sides between a and c, counted at the corners of a.
+    // Count shared face sides at the corners of a.
     uint FaceSides(uint a, uint c) const {
         uint sides = 0u;
         for (const auto item : Fan(a)) sides += FanSide(item, c) != InvalidOffset ? 1u : 0u;
@@ -101,7 +101,6 @@ struct ConnectivityView {
         const uint h = EdgeHalfedge(e);
         return uint2(From(h), VertexOf(h));
     }
-    // The end of halfedge h's edge other than v, or v when both ends are v.
     uint OtherEnd(uint h, uint v) const {
         const uint a = From(h);
         return a == v ? VertexOf(h) : a;
@@ -125,12 +124,11 @@ struct ConnectivityView {
         const uint2 range = FaceHalfedges(f);
         return range.y - range.x;
     }
-    // The face sides along an edge, counted at the origin of its first halfedge.
     uint EdgeSides(uint e) const {
         const uint2 ends = EdgeEnds(e);
         return FaceSides(ends.x, ends.y);
     }
-    // The halfedge of a face other than `face` along the edge of corner h, running either way, or InvalidOffset.
+    // Return an incident halfedge from another face in either direction or InvalidOffset.
     uint OtherSide(uint h, uint face) const {
         const uint c = VertexOf(h);
         for (const auto item : Fan(From(h))) {

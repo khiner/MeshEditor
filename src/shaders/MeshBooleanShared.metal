@@ -8,13 +8,13 @@ inline uint BoolVertexCount(device const BooleanJob &job) { return job.Vertices[
 inline uint BoolFaceCount(device const BooleanJob &job) { return job.Faces[0] + job.Faces[1]; }
 inline uint BoolTriangleCount(device const BooleanJob &job) { return job.Triangles[0] + job.Triangles[1]; }
 
-constant uint BoolRealOut = 0x80000000u; // A polygon triangle corner whose side to the next corner is its halfedge
+constant uint BoolRealOut = 0x80000000u;
 
 // P's vertices shift by a different amount per axis so a slope of one cannot cancel their move.
 constant float3 BoolShiftP = float3(1.f / 61.f, 1.f / 89.f, 1.f / 113.f);
 
 // P's vertices move along their displacements by ScaleP plus BoolShiftP, and Q's along their displacements.
-// A move is the first-order change of a position, kept apart from it so ties compare moves at full precision.
+// Retain first-order displacements separately for full precision in tie comparisons.
 struct BoolGeometry {
     device const packed_float3 *Positions, *Displacements;
     device const packed_uint3 *Triangles;
@@ -42,7 +42,7 @@ inline BoolGeometry Geometry(JobRuns ctx, device const BooleanJob &job) {
         scale = min(scale, largest);
     }
     const float tol = BoolTolerance(scale);
-    // P moves an eighth further than Q, so where faces of P and Q coincide P's is the outer one.
+    // Displace P an eighth farther than Q to place P outside coincident Q faces.
     return {ctx.Run<packed_float3>(job.Positions), ctx.Run<packed_float3>(job.Displacements), ctx.Run<packed_uint3>(job.TriangleVertices), ctx.Run<uint>(job.Pairs),
         job.Vertices[0], tol, job.Operation == BooleanOperation::Union ? 1.125f : -1.125f};
 }

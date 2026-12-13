@@ -17,7 +17,6 @@ using namespace store;
 
 using Model = std::map<uint64_t, std::vector<std::byte>>;
 
-// Absent slots and variable-size values over a map, driving the trie directly.
 struct MapOwner {
     Model Values;
     uint64_t Len{};
@@ -83,7 +82,7 @@ std::vector<std::byte> RandomBytes(std::mt19937 &rng, size_t n) {
     return b;
 }
 
-// The manifest root rebuilt from the live bytes, independent of the cached hashes.
+// Rebuild the manifest root directly from live bytes to check cached hashes independently.
 Hash128 RebuiltManifest(auto &owner) {
     std::map<uint64_t, Hash128> hashes;
     for (uint64_t s = 0, n = owner.Trie.SlotsFor(owner.Length()); s < n; ++s) {
@@ -148,7 +147,6 @@ void TestPoolTrieAgainstModel() {
     for (int step = 0; step < 400; ++step) {
         const int op = rng() % 10;
         if (op < 6) {
-            // Most writes land in the first 200 slots, which pinned versions share.
             const int n = 1 + rng() % 4;
             for (int i = 0; i < n; ++i) {
                 const uint64_t slot = (rng() % 3 == 0) ? rng() % 4096 : rng() % 200;
@@ -179,7 +177,7 @@ void TestPoolTrieAgainstModel() {
     expect(trie.Stats().OwnedSlots == 0);
 }
 
-// A slot captured alone skips recapture until a pin or a restore shares the present again.
+// A single-slot capture remains valid until a pin or restore shares the root again.
 void TestCaptureEpoch() {
     MapOwner live{.Len = 64};
     auto &trie = live.Trie;
@@ -240,7 +238,7 @@ void TestBufferAgainstModel() {
             const uint64_t off = rng() % buf.Length(), len = std::min<uint64_t>(1 + rng() % 200, buf.Length() - off);
             const std::vector<std::byte> held(buf.Data() + off, buf.Data() + off + len);
             for (auto &b : buf.Mutable(off, len)) b = std::byte(rng());
-            // A write that puts its bytes back returns its captured pages to the present.
+            // Restoring original bytes should restore aliases to live pages.
             if (op == 8) std::ranges::copy(held, buf.Mutable(off, len).begin());
         } else if (op == 4) {
             const uint64_t len = rng() % 3000;
@@ -268,7 +266,7 @@ void TestBufferAgainstModel() {
     expect(buf.Trie.Stats().OwnedBytes == 0);
 }
 
-// An application whose recorded action is a seed that reproduces its buffer and record writes.
+// Use a recorded seed to reproduce buffer and record writes.
 struct ToyApp {
     using Values = std::vector<std::vector<std::byte>>;
     Pages Buf{64, 3};
@@ -310,7 +308,7 @@ struct ToyApp {
         uint32_t seed;
         std::memcpy(&seed, action.data(), 4);
         if (seed & 0x80000000u) {
-            // A constant fill can return the buffer to an earlier state, which exercises inverse edits.
+            // Use constant fills to exercise inverse edits.
             Buf.Resize(std::max<uint64_t>(64, Buf.Length()));
             for (auto &b : Buf.Mutable(0, 64)) b = std::byte(seed & 0xff);
             return;
@@ -342,8 +340,8 @@ void ExpectAudit(History &h) {
     expect(h.Audit(why)) << why;
 }
 
-// Each node matches its full copy after cached restoration, cold restoration, reopening and replay.
-// A commit adds a node exactly when no node adjacent to the present holds its state.
+// Compare each node with a full copy after cached restore, cold restore, reopening and replay.
+// Expect reuse of matching adjacent states on commit.
 void TestHistoryAgainstModel() {
     const TestDir dir{"projectstore_model"};
     ToyApp app;
@@ -409,7 +407,7 @@ void TestHistoryAgainstModel() {
     expect(app.H.Audit(why));
 }
 
-// A commit whose state an adjacent cold node holds moves to that node without replaying, before and after reopening.
+// Matching adjacent cold states must allow navigation without replay even after reopening.
 void TestCommitIdentity() {
     const TestDir dir{"projectstore_identity"};
     ToyApp app;
@@ -441,7 +439,6 @@ void TestCommitIdentity() {
     app.H.Close();
 }
 
-// A replaced node keeps its identity and drops its descendants, in memory and after reopening.
 void TestReplace() {
     const TestDir dir{"projectstore_replace"};
     ToyApp app;
@@ -481,7 +478,7 @@ void TestReplace() {
     ExpectAudit(app.H);
 }
 
-// A Begin that fails to open its logs or to write the new root leaves the open history in place.
+// Preserve the current history if Begin cannot open the logs or write the root.
 void TestFailedBegin() {
     const TestDir current{"projectstore_current"}, unwritable{"projectstore_unwritable"}, failed_write{"projectstore_failed_root"};
     std::filesystem::create_directories(unwritable.Path / "leaves.log");
@@ -495,7 +492,6 @@ void TestFailedBegin() {
     expect(!h.Begin(unwritable));
     expect(h.Present == 0 && h.MaterializeLive() == before);
     expect(!h.TakeIntegrityError().empty());
-    // The streams open and the candidate root fails to write.
     rlimit original{};
     expect(getrlimit(RLIMIT_FSIZE, &original) == 0);
     const auto handler = std::signal(SIGXFSZ, SIG_IGN);
@@ -527,9 +523,9 @@ void ReplaceWithDirectory(const std::filesystem::path &log) {
     std::filesystem::create_directory(log);
 }
 
-// A damage to one log of a saved history, and the count of trailing nodes it destroys.
-// A cold damage applies after Open to the records a cold load reads, and applying it again repairs them.
-// A damage that keeps Open from reading the history leaves the open history in place.
+// Count trailing nodes lost to log corruption.
+// For cold loads, inject damage after Open and repeat the operation to repair it.
+// A failed Open must preserve the current history.
 struct Damage {
     std::string_view Log;
     void (*Apply)(const std::filesystem::path &);
@@ -537,7 +533,7 @@ struct Damage {
     bool Cold{false}, Opens{true};
 };
 
-// Every node a damage leaves intact navigates to its recorded state, and repeating the last step restores its state across a reopen.
+// Check navigation to intact states and recovery of the final step across reopening.
 void TestDamagedStores() {
     constexpr std::array<Damage, 8> Damages{{
         {"leaves.log", AppendGarbage},
@@ -545,9 +541,9 @@ void TestDamagedStores() {
         {"tree.log", AppendGarbage},
         {"leaves.log", DropLastByte, 1u},
         {"nodes.log", DropLastByte, 1u},
-        // The last record is the saved navigation, so every node survives.
+        // Losing only the saved navigation record preserves every node.
         {"tree.log", DropLastByte},
-        // The last node's leaf fails to load while the pool track it shares with its parent loads, and neither track changes.
+        // Failure to load the last leaf must leave both tracks unchanged even when the shared pool loads successfully.
         {"leaves.log", FlipLastByte, 0u, true},
         {"leaves.log", ReplaceWithDirectory, 0u, false, false},
     }};
@@ -565,11 +561,11 @@ void TestDamagedStores() {
             expected[*app.H.Present] = app.State();
         }
         parent = *app.H.Present;
-        // Unique data makes the final leaf and manifest records exclusive to the last node.
+        // Use unique content to isolate the last node's leaf and manifest records.
         app.Step(UniqueStep);
         last = *app.H.Present;
         expected[last] = app.State();
-        // Saving at the root leaves the last node cold after Open.
+        // Save at the root to force a cold load of the last node.
         app.H.Navigate(0);
         expect(app.H.Save());
         expect(app.H.Close());
@@ -607,7 +603,6 @@ void TestDamagedStores() {
         std::string why;
         expect(app.H.Audit(why)) << "damage" << i << why;
         if (damage.Cold) damage.Apply(dir / damage.Log);
-        // Repeating the last step rewrites the records the damage lost.
         app.H.Navigate(parent);
         app.Step(UniqueStep);
         expect(app.H.Present == last && app.H.Nodes.size() == expected.size()) << "damage" << i;

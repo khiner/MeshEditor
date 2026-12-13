@@ -7,7 +7,7 @@ void RecordFaceFlips(const MeshStore &meshes, const MeshPipelines &pipelines, mt
     const auto &a = meshes.Arenas();
     const auto &record = meshes.Get(id);
     const uint32_t faces = a.FaceTriangles.HandleBound(record.FaceData), halfedges = a.FaceCorners.HandleBound(record.FaceCorners);
-    // The planner's scratch is reserved once: the neighbor, label and component runs, then the selection and its flips.
+    // Reserve scratch once for neighbors, labels and components followed by selection and flips.
     chain.Scratch.ReserveAdditional(uint64_t(halfedges) + uint64_t(1u + NormalComponentWords) * faces + 2ull * selection.Faces.size() + 16u);
     auto &scratch = chain.Scratch;
     const RecalculateNormalsJob pc{
@@ -24,7 +24,6 @@ void RecordFaceFlips(const MeshStore &meshes, const MeshPipelines &pipelines, mt
         .Flips = TakeScratch(chain, selection.Faces.size()).Offset,
     };
     const uint32_t face_threads = pc.Blocks.Count * MeshElementBlockSize, halfedge_threads = pc.HalfedgeBlocks.Count * MeshElementBlockSize;
-    // Each pass gathers with the pending lanes' planners through the same pipeline.
     const auto pass = [&pipelines, &chain, pc](MeshPass pipeline, uint32_t threads) { mtl::GatherPass(chain, pipelines[pipeline], pc, threads); };
     chain.Lane(id, [&] {
         FillScratch(chain, pipelines, std::array{ScratchFillRun{pc.Components, NormalComponentWords * faces, 0u}});

@@ -254,7 +254,6 @@ void RepairTriangleRender(state::Registry &r, mtl::ComputeChain &chain, std::spa
         refits.push_back(EditLodNodes(r, *owners[i].Owner, clusters, built[i].Runs, stale[i]));
     }
     RecordLodNodeRefits(r, chain, refits);
-    // The host reads the fragments' records once the build has emitted them.
     chain.Submit();
     for (uint32_t i = 0u; i < patches.size(); ++i) {
         auto &owner = *owners[i].Owner;
@@ -273,7 +272,7 @@ void RepairTopologyRender(state::Registry &r, mtl::ComputeChain &chain, std::spa
     std::vector<Range> added(edits.size());
     for (uint32_t i = 0u; const auto &[entity, topology] : edits) {
         const auto &record = meshes.Get(topology->StoreId);
-        // Unchanged uniform keys can retain their meshlets unless their vertex representative was a corner retired by this topology edit.
+        // Retain meshlets with unchanged uniform keys unless the edit retired a representative corner.
         const bool stable_keys = topology->Op == MeshTopologyOp::ExtrudeVertices || topology->Op == MeshTopologyOp::DeleteLoose ||
             (topology->Op == MeshTopologyOp::AddPrimitives && !topology->AddedTriangleCount) ||
             ((topology->Op == MeshTopologyOp::InsetRegion || topology->Op == MeshTopologyOp::InsetIndividual || TopologyClassifiesEdges(topology->Op)) &&
@@ -307,7 +306,7 @@ bool RetiresEveryCluster(state::Registry &r, const MeshTopologyEdit &edit) {
 void AccumulateTriangleEdits(state::Registry &r, AccumulatedTriangleEdits &edits, const MeshTopologyEdit &edit) {
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto &storage = edit.Chain.Scratch;
-    // The edit's held triangles keep their render owners until it finishes.
+    // Retain render owners of existing triangles until edit completion and assign new owners during repair.
     const auto owners = meshes.Render().ElementMeshlets[0].View(meshes.Get(edit.StoreId).ElementMeshlets[0]);
     const auto first = edit.FirstTriangle, end = first + edit.AddedTriangleCount;
     const auto grow = [](std::vector<uint32_t> &words, uint32_t bound) {
@@ -344,7 +343,6 @@ void AccumulateChangedTriangles(state::Registry &r, AccumulatedTriangleEdits &ed
     if (triangles.Storage.Slot == InvalidSlot) return;
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto owners = meshes.Render().ElementMeshlets[0].View(meshes.Get(store_id).ElementMeshlets[0]);
-    // A triangle the edits emitted takes its owner from the repair.
     ForEachWorkElement(storage, triangles, [&](uint32_t triangle) {
         if (triangle / 32u < edits.Emitted.size() && (edits.Emitted[triangle / 32u] >> (triangle % 32u) & 1u)) return;
         edits.ClusterCount += edits.Clusters.Mark(owners[triangle]);

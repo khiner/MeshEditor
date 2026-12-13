@@ -2,7 +2,7 @@
 
 #include "gpu/RenderTableRuns.h"
 
-// Associates a work instance with one span-tree node at its arena address in the traversal frontier, with the table runs of the instance's record.
+// Pair a work instance and its table ranges with a span-tree node at its arena address.
 struct LodFrontierEntry {
     uint32_t Instance DEFAULT();
     uint32_t NodeAddress DEFAULT();

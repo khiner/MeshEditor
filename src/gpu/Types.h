@@ -1,6 +1,6 @@
 #pragma once
 
-// GPU records use matching C++ numeric and native packed Metal storage.
+// Match C++ numeric types to packed Metal storage.
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 using namespace metal;
@@ -15,7 +15,7 @@ using uvec4 = metal::packed_uint4;
 using quat = metal::packed_float4;
 
 // Packed columns preserve the C++ matrix buffer layout.
-// Unpack is a template, which keeps sources that unpack no matrix fast to compile.
+// Template Unpack to skip compilation in sources without matrix unpacking.
 struct mat3 {
     vec3 Columns[3];
     template<typename M = metal::float3x3> M Unpack() const constant { return M(metal::float3(Columns[0]), metal::float3(Columns[1]), metal::float3(Columns[2])); }

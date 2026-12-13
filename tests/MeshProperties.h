@@ -6,9 +6,8 @@
 #include <span>
 #include <vector>
 
-// Geometric properties of a mesh record that hold whatever order an operator builds it in.
 namespace test {
-// The signed volume each closed component of faces joined across their edges encloses, in the order of their lowest faces.
+// Return signed volumes of edge-connected closed components ordered by lowest face.
 inline std::vector<double> ClosedComponentVolumes(const Mesh &mesh) {
     std::vector<double> volumes;
     std::vector<bool> visited(mesh.FaceCount());
@@ -41,13 +40,12 @@ inline std::vector<double> ClosedComponentVolumes(const Mesh &mesh) {
     }
     return volumes;
 }
-// Whether every closed component encloses positive signed volume.
 inline bool ClosedComponentsOutward(const Mesh &mesh) {
     return std::ranges::all_of(ClosedComponentVolumes(mesh), [](double volume) { return volume > 0.0; });
 }
 
-// Whether each edge between two of the triangles passes the empty-circle test in the plane normal to their summed area vectors, as Beautify projects it.
-// An edge whose rotation folds the quad or collapses a triangle in that plane has no alternative and passes, and a collapsed triangle beside a valid rotation fails.
+// Check empty circumcircles in Beautify's projection normal to the sum of both area vectors.
+// Accept edges with no valid rotation and reject degenerate triangles when rotation can repair them.
 inline bool Delaunay(const Mesh &mesh, std::span<const uint32_t> faces) {
     const std::set<uint32_t> selected{faces.begin(), faces.end()};
     const auto triangle = [&](Mesh::FH face) { return face && selected.contains(*face) && Valence(mesh, face) == 3u; };
@@ -87,10 +85,10 @@ inline bool Delaunay(const Mesh &mesh, std::span<const uint32_t> faces) {
     return true;
 }
 
-// Whether the mesh has at most `faces` faces and every vertex of each surface lies within `tolerance` of the other surface's render triangles.
+// Limit face count to faces and check vertex distance to the opposite triangulation in both directions.
 inline bool SimplifiedWithin(const Mesh &mesh, const Mesh &before, uint32_t faces, float tolerance) {
     if (mesh.FaceCount() > faces) return false;
-    // The nearest point on a triangle comes from Ericson's closest point regions.
+    // Use Ericson's closest-point regions.
     const auto within = [tolerance](const Mesh &from, const Mesh &to) {
         std::vector<std::array<numeric::dvec3, 3>> triangles;
         for (const auto corners : to.DerivedTriangles()) {
@@ -126,7 +124,6 @@ inline bool SimplifiedWithin(const Mesh &mesh, const Mesh &before, uint32_t face
     };
     return within(mesh, before) && within(before, mesh);
 }
-// The volume a closed manifold surface encloses, from the signed tetrahedra its triangles span with the origin.
 inline std::optional<double> EnclosedVolume(const Mesh &mesh) {
     if (!mesh.HasClosedSurface()) return std::nullopt;
     double volume = 0.0;
@@ -136,7 +133,6 @@ inline std::optional<double> EnclosedVolume(const Mesh &mesh) {
     }
     return std::abs(volume);
 }
-// The diagonal length of the points' bounding box, or zero without points.
 inline double Extent(std::span<const numeric::dvec3> points) {
     numeric::dvec3 lo{1e300, 1e300, 1e300}, hi = -lo;
     for (const auto p : points) {

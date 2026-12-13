@@ -16,7 +16,7 @@ using boost::ut::expect;
 
 namespace {
 struct HistoryFixture : GraphFixture {
-    // The fixture's images size the first viewport's panel, so a first viewport's panel is left out under rendering.
+    // Exclude the first viewport panel during rendering because the fixture controls its image size.
     state::Entity AddViewport() {
         const auto before = R.view<const ViewportScene>() | std::ranges::to<std::vector>();
         Do(action::view::AddViewport{});
@@ -32,7 +32,6 @@ struct HistoryFixture : GraphFixture {
     ViewCameraState Camera(state::Entity viewport) const { return R.get<const ViewCameraState>(viewport); }
 };
 
-// The walk vocabulary, in groups: objects and views, scene and document items, nodes, gestures and the node editor's commands.
 enum class WalkStep {
     AddPrimitive,
     AddEmpty,
@@ -103,10 +102,9 @@ constexpr std::array<std::string_view, size_t(WalkStep::Count)> WalkStepNames{
     "stage parameter", "extrude drag", "link output", "add capture", "inset drag", "poke drag", "bevel drag", "solidify drag", "wireframe drag", "viewport operator", "edit selection", "make links", "add search", "linking add"
 };
 
-// The rules a walk reaches at least once, each counted at a step that exercises it.
 constexpr std::array WalkRules{"index reuse", "fresh identity", "kind change", "name collision", "loop in parents", "viewport removal", "look through", "rejected", "cancelled", "nested port value"};
 
-// The MaterialX nodes a geometry graph offers, in name order.
+// List available MaterialX geometry ops by name.
 const std::vector<std::string_view> &GeometryOps() {
     static const auto nodes = [] {
         std::vector<std::string_view> found;
@@ -119,7 +117,7 @@ const std::vector<std::string_view> &GeometryOps() {
     return nodes;
 }
 
-// The geometry ops that read texture coordinates: texcoord, and each op with an input that defaults to them.
+// Include texcoord and ops whose inputs default to texture coordinates.
 const std::vector<std::string_view> &TexcoordOps() {
     static const auto nodes = [] {
         const auto &lib = mx::Libraries();
@@ -134,17 +132,16 @@ const std::vector<std::string_view> &TexcoordOps() {
     return nodes;
 }
 
-// A socket of a node on a graph's page by the id a link names it with.
 struct PageSocket {
     state::Entity Node;
     uint16_t Id;
     graph::Socket Socket;
 };
-// The sockets of the node facing the direction on the graph's page: a subgraph node's ports, the subgraph's own ports at its boundary, or another node's sockets.
+// Include subgraph ports on both nodes and graph boundaries.
 std::vector<PageSocket> SocketsFacing(const state::Registry &r, state::Entity graph, state::Entity node, graph::SocketDirection direction) {
     std::vector<PageSocket> sockets;
     if (node == graph || r.all_of<graph::SubgraphNode>(node)) {
-        // A boundary's input ports pass values into the graph, and its output ports take them.
+        // Reverse port directions at the graph boundary.
         const bool boundary = node == graph;
         for (const auto &port : graph::InterfaceOf(r, node)->Ports) {
             if ((port.Direction == direction) != boundary) sockets.push_back({node, port.Id, graph::PortSocket(r, node, port, direction)});
@@ -157,7 +154,7 @@ std::vector<PageSocket> SocketsFacing(const state::Registry &r, state::Entity gr
     }
     return sockets;
 }
-// Each linked input of the graph's nodes and of its boundary, as the node, its socket and the link's index among the socket's links.
+// Enumerate linked inputs including boundary ports by node, socket and per-socket link index.
 std::vector<std::tuple<state::Entity, uint16_t, uint16_t>> LinkedInputs(const state::Registry &r, state::Entity graph) {
     std::vector<std::tuple<state::Entity, uint16_t, uint16_t>> linked;
     std::map<std::pair<state::Entity, uint16_t>, uint16_t> counts;
@@ -168,7 +165,6 @@ std::vector<std::tuple<state::Entity, uint16_t, uint16_t>> LinkedInputs(const st
     });
     return linked;
 }
-// The nodes holding C of each graph, in graph order.
 template<typename C> std::vector<state::Entity> NodesWith(const state::Registry &r, const std::vector<state::Entity> &graphs) {
     std::vector<state::Entity> found;
     for (const auto graph : graphs) {
@@ -177,24 +173,17 @@ template<typename C> std::vector<state::Entity> NodesWith(const state::Registry 
     }
     return found;
 }
-// The screen point of a position in cells on the page the Nodes panel last drew, at the canvas's first offset and zoom.
+// Convert cells to screen coordinates at the initial canvas offset and zoom.
 ImVec2 CanvasPoint(numeric::vec2 cells) {
     const auto *canvas = *std::ranges::find_if(GImGui->Windows, [](const ImGuiWindow *window) { return std::string_view{window->Name}.starts_with("Nodes/Canvas"); });
     const float cell = ImGui::GetFrameHeight();
     return canvas->Pos + ImVec2{(cells.x + .5f) * cell, (cells.y + .5f) * cell};
 }
 
-// Takes `steps` steps drawn from the walk vocabulary, or from undo, redo and navigation, checking after each action and navigation that:
-// * An index freed along the present's path returns only at a higher generation.
-// * Sibling names are unique, and an empty's taken name takes the suffix past every live one.
-// * An identity carries only its kind's components, object or viewport.
-// * A viewport added again after its add is undone takes the same identity and starts from defaults.
-// * No node is its own ancestor, and parenting an object to its descendant reports the loop and leaves the hierarchy unchanged.
-// * A removed viewport is invalid, every other viewport keeps its camera, and a view change records no node.
-// * A viewport keeps looking through a camera whose creation is undone, and resolves it again on redo.
-// * An action that reports an error, and a cancelled gesture, leave the document and the history unchanged.
-// Each node action draws its graph, nodes, sockets and values from the live document.
-// The step checks of the fixture judge every state the walk reaches.
+// Check document and workspace invariants after every random edit and history navigation.
+// Use live nodes and sockets and track generation reuse per branch.
+// Check sibling suffixes, hierarchy cycles, component ownership and viewport defaults on identity reuse.
+// Verify camera references across undo and redo and require failed actions and cancelled gestures to preserve history.
 void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
     f.EveryStep = true;
     using action::nodes::AddNode, action::nodes::AssignReference, action::nodes::AutoLayout, action::nodes::ChangeOp, action::nodes::ClearPortValue, action::nodes::FreezeGraph, action::nodes::UserSubgraphNode, action::nodes::DeleteItems, action::nodes::DeleteNodes, action::nodes::DuplicateNodes;
@@ -208,7 +197,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
     uint32_t step = 0;
     const auto at = [&] { return std::format("seed {} step {}", seed, step); };
     std::map<std::string_view, uint32_t> reached;
-    // Per node, its live entities and the lowest generation each index freed along its path may return at, or zero.
+    // Track live entities and minimum reusable generations per index and history node.
     std::map<uint32_t, std::vector<state::Entity>> live;
     std::map<uint32_t, std::vector<uint32_t>> fresh_generation;
     std::map<state::Entity, bool> viewport_kind;
@@ -220,7 +209,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         }
         if (!fresh_generation.contains(node)) {
             std::vector<uint32_t> generations;
-            // A node editor command can record several nodes, of which the walk checks the last, so the nearest checked ancestor stands in for the parent.
+            // Use the nearest checked ancestor because an editor command can record multiple nodes between checks.
             auto parent = f.P->History.Nodes[node].Parent;
             while (parent && !fresh_generation.contains(*parent)) parent = f.P->History.Nodes[*parent].Parent;
             if (parent) {
@@ -236,7 +225,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         }
         const auto &generations = fresh_generation.at(node);
         for (const auto e : alive) {
-            // A Derived entity's generation wraps, so only a document index returns at a later generation.
+            // Require increasing generations only for document IDs because Derived generations wrap.
             if (!state::IsDerived(e) && state::Index(e) < generations.size() && generations[state::Index(e)] != 0u) {
                 expect(state::Generation(e) >= generations[state::Index(e)]) << at() << "index" << state::Index(e);
                 ++reached["index reuse"];
@@ -263,14 +252,12 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
     };
     check();
     auto &messages = r.Resources.get<action::Errors>().Messages;
-    // Captures the document and the history, and returns a check that expects them as captured.
     const auto unchanged_since = [&] {
         return [&, document = f.P->History.MaterializeLive(), present = f.P->History.Present, nodes = f.P->History.Nodes.size()] {
             expect(f.P->History.MaterializeLive() == document && f.P->History.Present == present && f.P->History.Nodes.size() == nodes && !f.P->HasStaged()) << at() << "a rejected step changed the document";
         };
     };
-    // Ends a rejected action or a cancelled gesture, which leaves the document and the history unchanged, counts the rule and returns false.
-    // The refused step's inputs stay in the workspace, which the present's record follows.
+    // Rejected steps preserve the document and history but retain workspace inputs at the current node.
     const auto refused = [&](const auto &unchanged, std::string_view rule) {
         messages.clear();
         unchanged();
@@ -278,7 +265,6 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         f.Step(true);
         return false;
     };
-    // Does the action and returns whether it succeeded, where a rejected action leaves the document and the history unchanged.
     const auto attempt = [&](auto a) {
         const auto unchanged = unchanged_since();
         project::Do(*f.P, action::MakeAction(std::move(a)));
@@ -287,8 +273,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         f.Step(true);
         return true;
     };
-    // Stages each action `steps` passes to its argument as one gesture's step, then commits the gesture or cancels it.
-    // A rejected step cancels the gesture, and a cancelled gesture leaves the document and the history unchanged.
+    // Cancel the entire gesture if any staged step fails.
     const auto gesture = [&](bool commit, auto &&steps) {
         const auto unchanged = unchanged_since();
         bool rejected = false;
@@ -310,12 +295,11 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         return true;
     };
     const auto pick = [&](const auto &entities) { return entities.empty() ? state::Null : entities[below(entities.size())]; };
-    // The document objects, since an action names no placed entity.
+    // Restrict action targets to document objects.
     const auto objects = [&] { return SortedEntities(r.view<const ObjectKind>(state::Documents)); };
     const auto viewports = [&] { return SortedEntities(r.view<const ViewportScene>()); };
-    // The meshes whose graphs the walk edits, and the graphs it edits: theirs and the user subgraphs'.
+    // Include user subgraphs alongside the selected mesh graphs.
     const auto meshes = [&] { return SortedEntities(r.view<const graph::GeometryGraph>()); };
-    // Selects a random object drawing a mesh the walk edits, and returns the mesh.
     const auto select_mesh = [&] {
         const auto edited = meshes();
         std::vector<state::Entity> drawn;
@@ -326,12 +310,12 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         if (object == state::Null || !attempt(action::selection::Select{object})) return state::Null;
         return r.get<const ObjectGeometry>(object).Entity;
     };
-    // One of the nodes that is no subgraph node and has a result, or null.
+    // Exclude subgraph nodes and nodes without results.
     const auto result_node = [&](std::vector<state::Entity> nodes) {
         std::erase_if(nodes, [&](state::Entity node) { return r.all_of<graph::SubgraphNode>(node) || !graph::ResultSocket(r, node); });
         return pick(nodes);
     };
-    // Runs the gesture `steps` stage over every element of the selected mesh in Edit mode on `element`, which it commits or cancels, and returns to Object mode.
+    // Apply one gesture to every element in the domain and return to Object mode even on cancellation.
     const auto edit_gesture = [&](Element element, auto &&steps) {
         f.EnterEdit(element);
         f.Do(action::selection::SelectAll{});
@@ -339,9 +323,8 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         f.Do(action::view::SetInteractionMode{InteractionMode::Object});
         return done;
     };
-    // Drags an operator over every element of a new primitive in Edit mode, staging the operator `at` makes of each step's scalar.
-    // A primitive is an input the operators place well-formed geometry on, which the meshes the walk degenerates are not.
-    // The step starts in Object mode, so Edit mode holds the new primitive alone where a history step returned to a state in Edit mode.
+    // Use a fresh primitive to avoid degenerate inputs from earlier edits.
+    // Start in Object mode to isolate the primitive after navigation to an Edit mode state.
     const auto placing_drag = [&](Element element, auto &&at) {
         const std::array<PrimitiveParameters, 2> primitives{primitive::Cube{}, primitive::UVSphere{.Slices = 12, .Stacks = 6}};
         const auto shape = primitives[below(primitives.size())];
@@ -370,7 +353,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         entities.resize(std::min(entities.size(), 1u + below(most)));
         return entities;
     };
-    // A random scene subgraph, which is a new one of some items of the frame's scene when the document has none.
+    // Create a subgraph from the current scene if none exists.
     const auto some_scene_subgraph = [&] {
         if (scene_subgraphs().empty()) {
             const auto items = graph::GraphItems(r, FrameScene(r));
@@ -378,13 +361,12 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         }
         return pick(scene_subgraphs());
     };
-    // Exposes the position of a random object the scene subgraph holds as a port.
     const auto expose_position = [&](state::Entity subgraph) {
         auto items = graph::GraphItems(r, subgraph);
         std::erase_if(items, [&](state::Entity e) { return !r.all_of<Transform>(e); });
         return !items.empty() && attempt(ExposePort{subgraph, graph::PromotedField{pick(items), state::Key<Transform>(), uint16_t(offsetof(Transform, P))}, std::make_unique<std::string>("Position")});
     };
-    // A random object with an Instance, placed in a scene, which is a new one when the document has none.
+    // Create an instance if the scene lacks one.
     const auto some_instance = [&] {
         auto instances = SortedEntities(r.view<const Instance>());
         std::erase_if(instances, [&](state::Entity e) { return !RootMembership(r, e) || ParentOrNull(r, e) != state::Null; });
@@ -392,7 +374,6 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         const auto subgraph = some_scene_subgraph();
         return subgraph != state::Null && attempt(action::object::Instantiate{subgraph}) ? FindActiveEntity(r) : state::Null;
     };
-    // Each output of `from` and input of a node of `tos` that link on the graph's page.
     const auto linkable = [&](state::Entity graph, state::Entity from, std::span<const state::Entity> tos) {
         std::vector<std::pair<PageSocket, PageSocket>> pairs;
         for (const auto &output : SocketsFacing(r, graph, from, SocketDirection::Out)) {
@@ -403,13 +384,12 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         }
         return pairs;
     };
-    // Links a random one of the output and input pairs, if there are any.
     const auto link_any = [&](state::Entity graph, const std::vector<std::pair<PageSocket, PageSocket>> &pairs) {
         if (pairs.empty()) return false;
         const auto &[from, to] = pairs[below(pairs.size())];
         return attempt(Link{graph, from.Node, from.Id, to.Node, to.Id});
     };
-    // Links a random output into an input it links with on the graph's page, one of them the node's when given.
+    // Restrict compatible links to those touching the supplied node when specified.
     const auto link_in = [&](state::Entity graph, state::Entity node) {
         if (graph == state::Null) return false;
         auto nodes = nodes_of(graph);
@@ -421,7 +401,6 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         }
         return link_any(graph, pairs);
     };
-    // Calls `use` with an update of a random field of the node's parameters, if its kind has any.
     const auto parameter_update = [&](state::Entity node, auto &&use) {
         graph::VisitKind(r.get<const graph::GraphNode>(node).Kind, [&]<typename K> {
             if constexpr (!std::is_empty_v<K> && action::Updatable<K>) {
@@ -451,7 +430,6 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
             }
         });
     };
-    // A literal of a type the op input takes, or a choice of a text input.
     const auto op_input = [&](state::Entity node) -> std::optional<SetOpInput> {
         const auto &op = r.get<const graph::Op>(node);
         const auto &definition = *graph::DefinitionOf(op.Node);
@@ -478,12 +456,11 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                                                                                                                      std::bit_cast<uint32_t>(float(int32_t(below(9)) - 4) * .25f);
         return OpInputOf(node, socket.Name, action::nodes::OpLiteral{type, std::move(words)});
     };
-    // Adds a node of the spec to the graph and returns it, or null on a rejection.
+    // Return Null on rejection.
     const auto add_node = [&](state::Entity graph, action::nodes::NodeSpec spec) { return attempt(AddNode{graph, std::move(spec)}) ? graph::NodesOf(r, graph).back() : state::Null; };
     auto &panels = *f.Panels;
     ImGui::SetCurrentContext(panels.Context);
     auto &io = ImGui::GetIO();
-    // Draws an interactive frame of the panels and runs the app's frame after it.
     const auto ui_frame = [&] {
         DrawPanels(f, panels, true);
         f.P->Frame();
@@ -494,30 +471,27 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         io.AddKeyEvent(key, false);
         ui_frame();
     };
-    // Shows a random geometry graph's page under the mouse, settled.
     const auto canvas_on = [&](state::Entity graph) {
         graph::EnterGraph(panels.Nodes, graph);
         io.AddMousePosEvent(500.f, 500.f);
         for (int i = 0; i < 2; ++i) ui_frame();
     };
-    // Ends a node editor command, whose actions are recorded as the editor emits them, and returns whether it recorded a node.
+    // Return whether the editor command recorded a history node.
     const auto finish_command = [&](size_t nodes) {
         io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
         ui_frame();
         messages.clear();
         f.Audit();
-        // A command that records nothing can still change the workspace, which the present's record follows.
+        // Workspace changes can update the current node even without a new history entry.
         f.Step(true);
         return f.P->History.Nodes.size() != nodes;
     };
-    // A search text of a random kind's or op's name.
     const auto search_text = [&] {
         std::string text;
         if (below(2)) graph::VisitKind(uint16_t(below(graph::KindCount)), [&]<typename K> { text = field::TypeLabel<K>.c_str(); });
         else text = std::string{GeometryOps()[below(GeometryOps().size())]};
         return text;
     };
-    // A request known to be a loop is rejected.
     const auto parent_to_active = [&](bool loop) {
         const auto unchanged = unchanged_since();
         project::Do(*f.P, action::MakeAction(action::object::ParentToActive{}));
@@ -531,7 +505,6 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
         return refused(unchanged, "loop in parents");
     };
     for (; step < steps; ++step) {
-        // A quarter of the steps move through the history.
         if (below(4) == 0u) {
             boost::ut::log << std::format("{} history", at());
             if (const auto choice = below(3); choice == 0u) f.Undo();
@@ -539,13 +512,12 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
             else f.Navigate(uint32_t(below(f.P->History.Nodes.size())));
             continue;
         }
-        // The node entries take twice the weight of the others.
         constexpr auto first_node = size_t(WalkStep::AddNode), node_entries = size_t(WalkStep::Count) - first_node;
         const auto draw = below(first_node + 2u * node_entries);
         const auto entry = WalkStep(draw < first_node ? draw : first_node + (draw - first_node) / 2u);
-        // Each step names itself, so a failure of a check it runs follows its seed and step.
+        // Report the seed and step before each check for reproducible failures.
         boost::ut::log << std::format("{} {}", at(), WalkStepNames[size_t(entry)]);
-        // Collapsing into a subgraph, expanding, making unique, exposing a socket, freezing a graph and entering a page leave the shape of every mesh drawn before and after unchanged.
+        // Verify unchanged geometry across grouping, expansion, Make Unique, port exposure, freezing and page navigation.
         bool keeps_shapes = entry == WalkStep::CollapseNodes || entry == WalkStep::ExpandNodes || entry == WalkStep::MakeUnique || entry == WalkStep::ExposeSocket || entry == WalkStep::FreezeGraph || entry == WalkStep::EnterPage;
         const auto shapes = keeps_shapes ? Live::DrawnShapes(f) : std::map<state::Entity, Shape>{};
         const bool done = [&] {
@@ -554,7 +526,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     const std::array<PrimitiveParameters, 8> primitives{primitive::Plane{.Subdivisions = {2u, 2u}}, primitive::Circle{.Segments = 8}, primitive::Cube{}, primitive::IcoSphere{.Subdivisions = 1}, primitive::UVSphere{.Slices = 12, .Stacks = 6}, primitive::QuadSphere{.Segments = 2}, primitive::Torus{.MajorSegments = 12, .MinorSegments = 6}, primitive::Cylinder{.Slices = 8}};
                     const auto shape = primitives[below(primitives.size())];
                     if (!attempt(action::object::AddMeshPrimitive{shape, std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Transform = {.P = {coordinate(), 0.f, coordinate()}}})})) return false;
-                    // Half the meshes start from a Source node holding the primitive's record.
+                    // Start half the meshes with frozen Source records.
                     return below(2) || attempt(FreezeGraph{r.get<const ObjectGeometry>(FindActiveEntity(r)).Entity});
                 }
                 case WalkStep::AddEmpty: {
@@ -574,7 +546,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                 case WalkStep::AddViewport: {
                     const auto viewport = f.AddViewport();
                     if (below(2)) return true;
-                    // The camera move records no node, so the undo removes the viewport.
+                    // Undo removes the viewport because camera motion adds no history node.
                     f.MoveCamera(viewport, {coordinate(), coordinate(), 1.f});
                     f.Undo();
                     expect(!r.valid(viewport) && f.AddViewport() == viewport) << at();
@@ -654,7 +626,6 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     return subgraph != state::Null && attempt(action::object::Instantiate{subgraph});
                 }
                 case WalkStep::MakeInstanceUnique: {
-                    // An instance takes objects of its own by make unique, by expand, or by expand of all levels.
                     const auto e = some_instance();
                     if (e == state::Null) return false;
                     const auto way = below(3);
@@ -679,21 +650,20 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     const auto mesh = pick(generated);
                     if (mesh == state::Null) return false;
                     const auto op = OpNode{std::string{TexcoordOps()[below(TexcoordOps().size())]}};
-                    // A Store Named Attribute stores the op's field on a generator's output and shows it, or a material the mesh draws computes an input from the op.
+                    // Exercise the field through Store Named Attribute or a material input.
                     if (below(2)) {
                         const auto generator = pick(generators_of(mesh));
                         const auto store = add_node(mesh, KindNode{graph::KindOf<graph::StoreNamedAttribute>});
                         if (store == state::Null) return false;
                         const auto read = add_node(mesh, op);
                         if (read == state::Null) return false;
-                        // Links the first output of `from` that links into an input of `to`.
                         const auto link = [&](state::Entity from, state::Entity to) {
                             const auto pairs = linkable(mesh, from, std::array{to});
                             return !pairs.empty() && attempt(Link{mesh, from, pairs[0].first.Id, to, pairs[0].second.Id});
                         };
                         return link(generator, store) && link(read, store) && attempt(SetDisplay{mesh, store});
                     }
-                    // The material the mesh's first primitive draws, or null for the default.
+                    // Use null for the default material.
                     const auto drawn = [&] {
                         const auto &store = f.Store();
                         const auto id = DrawnStoreId(r, mesh);
@@ -718,7 +688,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     return attempt(AssignReference{reference, pick(candidates)});
                 }
                 case WalkStep::DeleteItems: {
-                    // An item of the document's page, or a scene subgraph, which stays in the document while an instance uses it.
+                    // Keep referenced subgraphs available while instances use them.
                     const auto item = pick(below(4) ? graph::GraphItems(r, state::Document) : scene_subgraphs());
                     return item != state::Null && attempt(DeleteItems{{item}});
                 }
@@ -735,8 +705,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     return subgraph != state::Null && expose_position(subgraph);
                 }
                 case WalkStep::InstancePortValue: {
-                    // An instance's own value of a port, set at the port, or cleared, on an instance in a scene or on one a scene subgraph holds, whose value reaches the blocks placing that subgraph.
-                    // A nested instance is made where none is, by collapsing an instance into a subgraph that a new instance places.
+                    // Exercise port overrides directly and through nested instances, creating a nested case when necessary.
                     const auto some_nested = [&] {
                         auto nested = SortedEntities(r.view<const Instance>(state::Documents));
                         std::erase_if(nested, [&](state::Entity e) { return !IsSceneSubgraph(r, SubgraphHolding(r, e)); });
@@ -748,14 +717,13 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     const bool nests = below(2) == 0u;
                     const auto instance = nests ? some_nested() : some_instance();
                     if (instance == state::Null) return false;
-                    // An instance whose subgraph has no port takes one for the position of an object the subgraph holds.
                     const auto subgraph = r.get<const Instance>(instance).SubgraphEntity;
                     if (r.get<const graph::SubgraphInterface>(subgraph).Ports.empty() && !expose_position(subgraph)) return false;
                     const auto &ports = r.get<const graph::SubgraphInterface>(subgraph).Ports;
                     const auto port = ports[below(ports.size())].Id;
                     const vec3 position{coordinate(), coordinate(), coordinate()};
-                    // The member a port value sets is an entity of the instance's block, so its entity is read after the value is set.
-                    // A nested instance has no block, and the copies check covers the blocks of the instances placing it.
+                    // Read the member after setting the port because publication can replace its entity.
+                    // Check nested instances through their enclosing blocks.
                     const auto member = std::get<graph::PromotedField>(graph::PortOf(r, instance, port)->Binding).Entity;
                     const auto held = [&] { return !r.all_of<PlacedEntities>(instance) || r.get<const Transform>(PlacedFor(r, instance, member)).P == position; };
                     const bool done = below(3) == 0u ? attempt(ClearPortValue{instance, port}) : [&] {
@@ -784,7 +752,6 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                         }
                     }();
                     const auto node = add_node(graph, spec);
-                    // Most added nodes join the graph through a link.
                     if (node != state::Null && below(4)) link_in(graph, node);
                     return node != state::Null;
                 }
@@ -802,7 +769,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     if (graph == state::Null) return false;
                     const auto linked = LinkedInputs(r, graph);
                     if (linked.empty()) return false;
-                    // An insert takes a node no link touches into a geometry link.
+                    // Insert only unlinked nodes into geometry links.
                     std::set<state::Entity> touched;
                     graph::ForEachGraphInput(r, graph, [&](state::Entity node, uint16_t, graph::SocketLink link) {
                         if (link.FromNode != state::Null) touched.insert({node, link.FromNode});
@@ -817,7 +784,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                         if (found != sockets.end() && (found->Socket.Types & graph::TypeBit(graph::DataType::Geometry))) geometry.push_back(input);
                     }
                     if (geometry.empty()) return false;
-                    // Without a node no link touches, the insert takes a new Subdivide node.
+                    // Create Subdivide if every available node is linked.
                     const auto node = free.empty() ? add_node(graph, KindNode{graph::KindOf<action::mesh::Subdivide>}) : pick(free);
                     if (node == state::Null) return false;
                     const auto [to, socket, index] = geometry[below(geometry.size())];
@@ -854,7 +821,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     sockets.append_range(SocketsFacing(r, subgraph, node, SocketDirection::Out));
                     if (sockets.empty()) return false;
                     const auto &socket = sockets[below(sockets.size())];
-                    // A port that replaces an input's link changes what the node reads.
+                    // Replacing a linked input with a port changes the input value.
                     if (socket.Socket.Direction == SocketDirection::In && !socket.Socket.Multi && graph::InputOf(r, node, socket.Id).FromNode != state::Null) keeps_shapes = false;
                     return attempt(ExposeSocket{subgraph, node, socket.Id, {}});
                 }
@@ -888,7 +855,6 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     return attempt(std::move(displays[below(displays.size())]));
                 }
                 case WalkStep::SetBypass: {
-                    // A bypass passes a node's input through, so it takes a node that has one.
                     auto bypassed = nodes_of(pick(graphs()));
                     std::erase_if(bypassed, [&](state::Entity node) { return !r.all_of<graph::SubgraphNode>(node) && !graph::BypassInput(r.get<const graph::GraphNode>(node).Kind); });
                     const auto node = pick(bypassed);
@@ -915,8 +881,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     return attempt(ChangeOp{node, std::string{GeometryOps()[below(GeometryOps().size())]}});
                 }
                 case WalkStep::MaterialPage: {
-                    // A new op of a random material's page, then a literal of the op, a link from the op into an input of the page's Surface node, or a group of the page's nodes.
-                    // A document without a graph first gives one to a random material, and a document without a material first adds one to a random mesh.
+                    // Create a material and graph if necessary before editing an op literal, linking to Surface or grouping nodes.
                     if (materials().empty()) {
                         if (r.view<const Material>().empty() && (meshes().empty() || !attempt(action::object::AddMaterial{0u, pick(meshes())}))) return false;
                         if (!attempt(action::nodes::AddMaterialGraph{pick(SortedEntities(r.view<const Material>()))})) return false;
@@ -946,7 +911,6 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     return mesh != state::Null && attempt(FreezeGraph{mesh});
                 }
                 case WalkStep::EnterPage: {
-                    // The pages the node editor shows: the document's, each scene's, each graph's, each subgraph node's, each scene or document subgraph's and each instance's.
                     auto pages = graphs();
                     pages.push_back(state::Document);
                     pages.append_range(SortedEntities(r.view<const Scene>()));
@@ -975,7 +939,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     });
                 }
                 case WalkStep::LinkOutput: {
-                    // Links an operator's created elements into the selection of a node after it on a mesh's graph, or else appends an operator and a Delete after a node, links them and displays the Delete.
+                    // Use a downstream selection input for newly created elements or append an operator and Delete to exercise the link.
                     const auto mesh = pick(meshes());
                     const auto nodes = nodes_of(mesh);
                     const auto created = [&](state::Entity node) {
@@ -991,7 +955,6 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     for (const auto reader : nodes) {
                         const auto sockets = r.all_of<graph::SubgraphNode>(reader) ? std::span<const graph::Socket>{} : graph::SocketsOf(r, reader);
                         if (std::ranges::none_of(sockets, &graph::Socket::Selection)) continue;
-                        // The nodes the reader's geometry comes from.
                         for (auto from = graph::InputOf(r, reader, 0u).FromNode; from != state::Null && r.all_of<graph::NodeInputs>(from) && !r.all_of<graph::SubgraphNode>(from); from = graph::InputOf(r, from, 0u).FromNode) {
                             if (!created(from).empty()) pairs.emplace_back(from, reader);
                             if (graph::InputCountOf(r, from) == 0u) break;
@@ -1014,7 +977,6 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                         attempt(Link{mesh, producer, outputs[below(outputs.size())], reader, 1u}) && attempt(SetDisplay{mesh, reader, graph::ResultSocket(r, reader)});
                 }
                 case WalkStep::AddCapture: {
-                    // Appends a Capture of the positions after a node of a mesh's graph, and a Store Named Attribute after it of the held positions, which the mesh displays.
                     const auto mesh = pick(meshes());
                     const auto from = result_node(nodes_of(mesh));
                     if (from == state::Null) return false;
@@ -1083,7 +1045,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     const auto graph = pick(meshes());
                     auto nodes = nodes_of(graph);
                     if (nodes.size() < 2u) return false;
-                    // Make Links chains the selected nodes, so the selection favors geometry nodes whose inputs are free.
+                    // Favor free geometry inputs for Make Links.
                     const auto linked = LinkedInputs(r, graph);
                     auto free = nodes;
                     std::erase_if(free, [&](state::Entity node) {
@@ -1102,10 +1064,10 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     if (replace) io.AddKeyEvent(ImGuiMod_Shift, true);
                     press(ImGuiKey_J);
                     io.AddKeyEvent(ImGuiMod_Shift, false);
-                    // A link the graph refuses, such as a field reaching a single-value input inside a subgraph, refuses the whole command.
+                    // Reject the entire command for any invalid link, including fields connected to single-value subgraph inputs.
                     const bool rejected = !messages.empty();
                     const bool completed = finish_command(count);
-                    // Make Links records one node holding each link it plans, or returns to a node of the history that holds the state it reaches, and each linked input reads its new source.
+                    // Check all new sources whether Make Links commits one node or reuses a matching state.
                     if (planned.empty() || rejected) {
                         expect(f.P->History.Nodes.size() == count) << at() << "make links recorded a node without a link to make";
                         if (rejected) ++reached["rejected"];
@@ -1134,7 +1096,6 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     io.AddInputCharactersUTF8(search_text().c_str());
                     ui_frame();
                     press(ImGuiKey_Enter);
-                    // The grab of the added node ends without moving it.
                     press(ImGuiKey_Escape);
                     return finish_command(count);
                 }
@@ -1145,7 +1106,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     canvas_on(graph);
                     const auto boxes = graph::DrawnGeometry(r, panels.Nodes).Nodes;
                     if (boxes.empty()) return finish_command(count);
-                    // A wire dropped from a node's first output row on empty canvas opens the linking add.
+                    // Drop the wire on empty canvas to open Add with compatible inputs.
                     const auto box = boxes[below(boxes.size())];
                     const auto output = CanvasPoint({box.Max.x - .5f, box.Min.y + 1.5f}), empty = CanvasPoint({box.Max.x + 12.f, box.Max.y + 12.f});
                     io.AddMousePosEvent(output.x, output.y);
@@ -1177,7 +1138,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
     for (const auto name : WalkStepNames) expect(reached[name] > 0u) << "seed" << seed << "never completed" << name;
 }
 
-// Switching documents starts every workspace value from defaults and keeps the output device setting.
+// Preserve the output device across document switches while resetting workspace values.
 void TestDocumentSwitch(HistoryFixture &f, HistoryFixture &other) {
     const TestDir dir{"/tmp/mesheditor-scratch/history-switch"}, other_dir{"/tmp/mesheditor-scratch/history-switch-other"}, archives{"/tmp/mesheditor-scratch/history-switch-archive"}, opened{"/tmp/mesheditor-scratch/history-switch-opened"}, next{"/tmp/mesheditor-scratch/history-switch-next"};
     const auto archive = archives.Path / "Scene.actions";
@@ -1216,8 +1177,8 @@ void TestDocumentSwitch(HistoryFixture &f, HistoryFixture &other) {
     expect(snapshot::SerializeWorkspace(f.R) == other_workspace);
     f.Audit();
 
-    // A project with four bytes overwritten at any of several offsets of any stored file fails to open with a message and leaves the open document in place, or opens a history that passes the audit.
-    // The forms are a saved project, an exported actions log and a log whose actions do not decode.
+    // Overwrite four bytes at several offsets in project and action archives, including undecodable logs.
+    // Require either a successful audit or a diagnostic with the current document intact.
     const TestDir saved{"/tmp/mesheditor-scratch/history-switch-saved"}, exported{"/tmp/mesheditor-scratch/history-switch-exported"}, undecodable_source{"/tmp/mesheditor-scratch/history-switch-undecodable-source"}, undecodable{"/tmp/mesheditor-scratch/history-switch-undecodable"}, damaged{"/tmp/mesheditor-scratch/history-switch-damaged"};
     other.AddCube();
     expect(other.P->SaveArchive(archives.Path / "Cube.actions", project::ArchiveForm::Actions, other_workspace));
@@ -1230,12 +1191,11 @@ void TestDocumentSwitch(HistoryFixture &f, HistoryFixture &other) {
     auto &messages = f.R.Resources.get<action::Errors>().Messages;
     constexpr uint64_t Offsets{8};
     uint32_t copies{};
-    // Each form's root, and its project directory and saved file relative to it.
     using Form = std::tuple<std::filesystem::path, std::filesystem::path, std::filesystem::path>;
     for (const auto &[root, working, saved_file] : std::array<Form, 3>{{{saved.Path, "working", "Saved.project"}, {exported.Path, {}, {}}, {undecodable.Path, {}, {}}}}) {
         for (const auto &file : std::filesystem::recursive_directory_iterator{root}) {
             if (!file.is_regular_file()) continue;
-            // The first words hold headers and the first record's lengths.
+            // Include header words and first-record lengths.
             for (uint64_t i = 0; i < 2 * Offsets; ++i) {
                 const auto offset = i < Offsets ? 4 * i : file.file_size() * (i - Offsets) / Offsets;
                 if (offset >= file.file_size() && offset) continue;
@@ -1258,7 +1218,7 @@ void TestDocumentSwitch(HistoryFixture &f, HistoryFixture &other) {
     }
 }
 
-// The exported action log, then each node's stamps and manifest roots, of the history `script` records in a new project.
+// Compare exported actions followed by per-node stamps and manifest roots.
 std::vector<std::byte> RecordedHistory(HistoryFixture &f, auto &&script) {
     const TestDir dir{"/tmp/mesheditor-scratch/history-reset"}, exported{"/tmp/mesheditor-scratch/history-reset-export"};
     f.Begin(dir.Path);
@@ -1276,7 +1236,6 @@ std::vector<std::byte> RecordedHistory(HistoryFixture &f, auto &&script) {
     return bytes;
 }
 
-// A document begun after a reset records the same history as one begun in a fresh engine.
 void TestResetRecordsFresh(HistoryFixture &f) {
     const auto script = [](HistoryFixture &h) {
         h.AddCube();
@@ -1413,7 +1372,6 @@ void TestHistory() {
             for (const float scale : {1.f, 0x1p-10f, 0x1p10f}) {
                 f.Do(action::view::ZoomViewCamera{viewport, scale / zoom});
                 zoom = scale;
-                // The second cube overlaps the first and shares its face planes.
                 for (const float x : {0.f, 1.f}) {
                     f.Add(action::object::AddMeshPrimitive{primitive::Cube{}, std::make_unique<MeshObjectCreateInfo>(MeshObjectCreateInfo{.Transform = {.P = vec3{x, 0, x} * scale, .S = vec3{scale}}})});
                 }
@@ -1427,9 +1385,8 @@ void TestHistory() {
             }
         });
     }
-    // A node reached by another path draws as it did when made.
-    // Two linked cameras with crossing lines are placed in another order when the first reuses a freed index at a later generation.
-    // An empty of one branch holds the identity of a bone of another, with the bone's mesh as its geometry.
+    // Compare rendering across navigation paths that reuse camera indices and change draw order.
+    // Also reuse an identity for an Empty and a bone on different branches with the bone mesh as geometry.
     Scenario(f, other, "paths to one node", [](HistoryFixture &f) {
         auto &r = f.R;
         const auto add_camera = [&] { return f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>(), {}}); };
@@ -1453,7 +1410,6 @@ void TestHistory() {
         const auto branch = *f.P->History.Present;
         for (const auto node : {rig, branch, rig}) f.Navigate(node);
     });
-    // The default seed's walk reaches every rule and completes every vocabulary entry.
     for (auto seed = WalkSeeds[0]; seed <= WalkSeeds[1]; ++seed) {
         Scenario(f, other, std::format("random history walk {}", seed), [seed](HistoryFixture &f) { RandomHistoryWalk(f, seed, 1200u); });
     }

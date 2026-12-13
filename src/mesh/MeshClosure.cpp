@@ -35,7 +35,7 @@ struct HostIncidence {
     uint32_t CornerVertex(he::HH h) const { return CornerVertices[C.HalfedgeAddress(*h).Value()]; }
     uint32_t Fan(uint32_t v) const { return C.HasVertexBlock(v) ? C.Incoming(he::VH{v}).y : 0u; }
     uint32_t Clamped(uint64_t corners) const { return uint32_t(std::min<uint64_t>(corners, Corners)); }
-    // Visits the faces, or the edges, incident to vertex `v`, each as often as the vertex's fan holds it.
+    // Visit incident elements once per occurrence in the vertex fan.
     void ForEachAround(Element element, uint32_t v, auto &&visit) const {
         if (!C.HasVertexBlock(v)) return;
         const auto run = C.Incoming(he::VH{v});
@@ -52,7 +52,7 @@ struct HostIncidence {
         for (const auto v : vertices) sum += Fan(v);
         return Clamped(sum);
     }
-    // Visits the element's vertices and returns the corners it adds: a face's loop length, or the fans of its vertices.
+    // Return the number of added corners from the face loop or incident vertex fans.
     uint32_t Visit(Element element, uint32_t handle, auto &&visit) const {
         if (element == Element::Face) {
             const auto range = C.FaceRange(handle);
@@ -106,7 +106,7 @@ MeshClosure EncodeClosure(state::Registry &r, mtl::ComputeChain &chain, uint32_t
     closure.Bounds = bounds;
     closure.Elements[domain] = input.Work;
     if (!input.Count && !retained.Count && !wires.Count) return closure;
-    // The input domain's work stays unset, so the passes mark only the other domains.
+    // Leave input work unset to mark only other domains.
     GpuArray<ElementWork, 4> work{};
     std::vector<ElementWork> sorted;
     for (uint32_t d = 0u; d < 4u; ++d) {
@@ -115,7 +115,7 @@ MeshClosure EncodeClosure(state::Registry &r, mtl::ComputeChain &chain, uint32_t
         sorted.push_back(work[d]);
     }
     const auto connectivity = meshes.GetConnectivityRef(id);
-    // Wires expand as a second job over the same work.
+    // Expand wires in a separate job over the same work.
     const std::array jobs{
         MeshClosureJob{.Connectivity = connectivity, .Work = work, .Input = input.Work, .Retained = retained.Work, .InputDomain = domain, .InputBound = input.Count, .RetainedBound = retained.Count, .RetainIsolatedOnly = retain_isolated_only},
         MeshClosureJob{.Connectivity = connectivity, .Work = work, .Input = wires.Work, .InputDomain = 3u, .InputBound = wires.Count},
@@ -252,7 +252,6 @@ ClosureSeed AroundVertices(const state::Registry &r, uint32_t id, Element elemen
         seed.Incidence = seed.LoopFans = incidence.Corners;
         return seed;
     }
-    // Each element around the vertices, and each vertex of those elements, marks its bit once.
     std::vector<uint32_t> around((DomainBound(a, record, element == Element::Face ? 2u : 3u) + 31u) / 32u), loops((incidence.VertexBound() + 31u) / 32u);
     for (const auto v : vertices.Vertices) incidence.ForEachAround(element, v, [&](uint32_t handle) { Mark(around, handle); });
     uint64_t corners = 0u;
@@ -273,13 +272,13 @@ VertexNeighborhood MarkVertexNeighborhood(const state::Registry &r, uint32_t id,
     const HostIncidence incidence{meshes, id};
     VertexNeighborhood marks{.Listed = std::vector<uint32_t>(DomainBound(a, record, 0u) / 32u), .Faces = std::vector<uint32_t>(DomainBound(a, record, 2u) / 32u)};
     if (std::ranges::any_of(vertices, [&](uint32_t v) { return v / 32u >= marks.Listed.size(); })) throw std::out_of_range("Element work handle exceeds its domain.");
-    // A mark skips the atomic write when its bit is already set, as it is for most corners of a dense neighborhood.
+    // Skip redundant atomic writes for already marked corners in dense neighborhoods.
     const auto mark = [](std::vector<uint32_t> &bits, uint32_t handle) {
         const std::atomic_ref word{bits[handle / 32u]};
         const auto bit = 1u << (handle % 32u);
         if (!(word.load(std::memory_order_relaxed) & bit)) word.fetch_or(bit, std::memory_order_relaxed);
     };
-    // Chunks of listed vertices, and then as many chunks of face words, mark concurrently.
+    // Process face words with the same number of parallel chunks as the vertex pass.
     constexpr size_t VertexChunk = 8192u;
     const auto chunks = uint32_t((vertices.size() + VertexChunk - 1u) / VertexChunk);
     ParallelFor(chunks, [&](uint32_t chunk) {
@@ -302,7 +301,6 @@ FaceTriangles EncodeFaceTriangles(state::Registry &r, mtl::ComputeChain &chain, 
     const auto [meshes, a, record] = RecordAt(r, id);
     FaceTriangles result;
     result.TotalWord = IncidenceWord(chain);
-    // A face with n loop corners derives n - 2 triangles.
     const auto bound = faces.Incidence;
     result.Triangles = AllocateElementWork(chain.Scratch, a.Triangles.HandleBound(record.TriangleData), std::min(bound, record.TriangleData ? a.Triangles.Set(record.TriangleData).BlockCount : 0u));
     if (!faces.Count) return result;
@@ -324,7 +322,6 @@ FaceTriangles EncodeFaceTriangles(state::Registry &r, mtl::ComputeChain &chain, 
         .TriangleHandles = a.Triangles.HandleBound(record.TriangleData),
         .CornerHandles = a.FaceCorners.HandleBound(record.FaceCorners),
     };
-    // One threadgroup of 32 threads per face.
     mtl::GatherPass(chain, GetMeshPipelines(r)[MeshPass::MeshClosureTriangles], std::span{&job, 1u}, std::array{job.FaceBound}, 32u);
     EncodeSortElementWork(r, chain, std::span{&result.Triangles, 1u});
     return result;

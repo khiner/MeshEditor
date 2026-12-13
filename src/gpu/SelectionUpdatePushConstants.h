@@ -6,12 +6,12 @@
 // Seeds and marks also address the halfedge domain.
 GPU_CONSTANT uint32_t SelectionHalfedgeDomain = 3u;
 
-// A changed mask word at an arena word: its elements' blocks and their incident blocks become dirty.
+// Invalidate changed element blocks and all incident blocks.
 struct SelectionSeed {
     uint32_t Domain DEFAULT(), Word DEFAULT(), Bits DEFAULT();
 };
 
-// A valid Source domain rewrites the other two domains' words in each of the mesh's entries from it.
+// Derive the other two domains from Source when valid.
 // Masks[d].Offset + a / 32 contains the bit for arena address a.
 struct SelectionMeshUpdate {
     ConnectivityRef Connectivity DEFAULT();
@@ -24,10 +24,10 @@ struct SelectionMeshUpdate {
 // Batch record offsets are words in the work slot.
 // InvalidSlot Leaves disables aggregate writes.
 // InvalidSlot Hidden treats all elements as visible.
-// The first DirtyMask+1 words store the dirty-block hash table, open-addressed from each key's HashMix, with zero for an empty slot and entry+1 as the key.
+// Use DirtyMask+1 words for open addressing from HashMix(key), with key = entry+1 and zero for empty slots.
 // SeedUpdates maps Seeds to mesh updates.
 // The dirty list contains count, two dispatch dimensions, then (domain << 30 | block, update) pairs.
-// A valid Staged offset receives each derived entry's mask words, eight per dirty list entry in list order, in place of its mesh's Masks.
+// A valid Staged offset redirects derived masks to eight words per dirty entry in list order.
 struct SelectionUpdatePushConstants {
     uint32_t VerticesSlot DEFAULT(InvalidSlot);
     uint32_t EdgeSharpnessSlot DEFAULT(InvalidSlot), FaceSharpnessSlot DEFAULT(InvalidSlot);
@@ -40,8 +40,7 @@ struct SelectionUpdatePushConstants {
     uint32_t Staged DEFAULT(InvalidOffset);
 };
 
-// Scatters the selected elements' handles of listed (arena block, first output index) word pairs, which list blocks in ascending local order.
-// BlocksSlot contains the domain's block metadata.
+// Scatter selected handles from (arena block, first output index) pairs in ascending local block order.
 struct SelectionGatherPushConstants {
     SlotOffset Blocks DEFAULT();
     SlotOffset Output DEFAULT();

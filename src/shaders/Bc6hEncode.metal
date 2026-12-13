@@ -2,19 +2,17 @@
 using namespace metal;
 
 // Encodes BC6H blocks with the real-time fit of Krzysztof Narkowicz's GPURealTimeBC6H, which he placed in the public domain.
-// Each block takes the single-partition mode with the widest endpoints, and one interpolation index per texel.
-// The endpoints span the block's color bounds, inset in log space, then refit by least squares in the space of half-float bits.
+// Encode single-partition blocks with the widest endpoints and one index per texel.
+// Inset color bounds in log space before least-squares fitting in half-float bit space.
 
 constant float HalfMax = 65504.0f;
-// The bits of the largest finite half.
 constant float HalfMaxBits = 31743.0f;
 
-// The bits of the value's half-float magnitude with the value's sign, which order like the values.
+// Preserve value order with signed half-float magnitude bits.
 float HalfBits(float x) { return copysign(float(as_type<ushort>(half(min(abs(x), HalfMax)))), x); }
 float3 HalfBits(float3 x) { return float3(HalfBits(x.x), HalfBits(x.y), HalfBits(x.z)); }
 float FromHalfBits(float bits) { return copysign(float(as_type<half>(ushort(min(abs(bits), HalfMaxBits)))), bits); }
 float3 FromHalfBits(float3 bits) { return float3(FromHalfBits(bits.x), FromHalfBits(bits.y), FromHalfBits(bits.z)); }
-// A log scale of the value's magnitude with the value's sign.
 float3 LogScale(float3 x) { return sign(x) * log2(abs(x) + 1.0f); }
 float3 FromLogScale(float3 l) { return sign(l) * (exp2(abs(l)) - 1.0f); }
 
@@ -24,20 +22,18 @@ float3 Axis(float3 low, float3 high) {
     const float sum = d.x + d.y + d.z;
     return sum != 0.0f ? d / sum : float3(0.0f);
 }
-// The index of the palette entry nearest a position between the endpoints' positions.
 uint Index(float position, float first, float last) {
     if (first == last) return 0u;
     const float r = (position - first) / (last - first);
     return uint(clamp(r * 14.93333f + 0.03333f + 0.5f, 0.0f, 15.0f));
 }
 // The endpoint's code, whose unquantized value is the center of the half-float bits the code covers.
-// A signed code holds the sign in its top bit and the magnitude in the rest.
+// Store the sign in the high bit and magnitude below it.
 int3 Quantize(float3 x, bool is_signed) {
     const float3 bits = HalfBits(x);
     return is_signed ? int3(sign(bits) * min(floor(abs(bits) / 62.0f), 511.0f)) : int3(min(floor(bits / 31.0f), 1023.0f));
 }
 
-// Writes the BC6H block of each four by four texels of the source level, in rows of blocks.
 // The blocks of a level's edge repeat its last row and column.
 kernel void Bc6hEncodeKernel(
     uint2 id [[thread_position_in_grid]],
@@ -63,7 +59,7 @@ kernel void Bc6hEncodeKernel(
     }
     const float3 bound_low = low, bound_high = high;
 
-    // Each bound moves inward toward the nearest other texel value, by up to a thirty-second of the bounds' log extent.
+    // Limit each log-space inset toward the next texel to 1/32 of the extent.
     float3 inner_low = high, inner_high = low;
     for (uint i = 0; i < 16u; ++i) {
         inner_low = min(inner_low, select(texels[i], inner_low, texels[i] == low));
@@ -76,7 +72,6 @@ kernel void Bc6hEncodeKernel(
     low = FromLogScale(log_low);
     high = FromLogScale(log_high);
 
-    // The endpoints that best fit the texels at their indices by least squares, within the color bounds.
     float3 axis = Axis(low, high);
     float first = HalfBits(dot(low, axis)), last = HalfBits(dot(high, axis));
     float3 sum_a(0.0f), sum_b(0.0f);
@@ -100,7 +95,7 @@ kernel void Bc6hEncodeKernel(
     first = HalfBits(dot(low, axis));
     last = HalfBits(dot(high, axis));
     int3 code_first = Quantize(low, is_signed), code_last = Quantize(high, is_signed);
-    // The first texel's index has no top bit, so the endpoints swap where it falls nearer the last.
+    // Swap endpoints when the first texel favors the last endpoint because its index lacks the high bit.
     if (Index(HalfBits(dot(texels[0], axis)), first, last) > 7u) {
         const float position = first;
         first = last;

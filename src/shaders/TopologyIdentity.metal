@@ -5,14 +5,13 @@ inline device uint *IdentityOutput(device const BindlessSet &b, SlotOffset map) 
 // The identity passes read the batch storage their jobs locate, with every other topology constant at its default.
 constant MeshTopologyPushConstants IdentityTopology{};
 
-// The operator's scanned output count of a quantity, which the host reads only after this submit.
+// The host can read the scanned output count only after submission.
 inline uint IdentityOutputCount(TopoContext ctx, device const MeshTopologyJob &job, uint quantity) {
     return ctx.Counts(job, quantity)[job.CountEntries - 1u];
 }
 inline device const MeshTopologyJob &IdentityTopologyJob(TopoContext ctx, constant TopologyIdentityJob &identity) {
     return *reinterpret_cast<device const MeshTopologyJob *>(ctx.Storage()+identity.Job);
 }
-// Declares the identity job of the kernel's threadgroup, its operator's context and job, and the thread's index `i` within the job.
 #define IDENTITY_THREAD() JOB_THREAD(identity, i); const TopoContext ctx{b, IdentityTopology, identity.Scratch}; device const auto &job = IdentityTopologyJob(ctx, identity)
 
 kernel void TopologyIdentityInit(JOB_TABLE_ARGS(TopologyIdentityJob)) {

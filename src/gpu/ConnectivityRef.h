@@ -2,7 +2,7 @@
 
 #include "gpu/ElementTables.h"
 
-// Each stream contains its domain's values at arena addresses, and every stored reference is a record-relative handle.
+// Store domain values at arena addresses and references as record-relative handles.
 struct ConnectivityRef {
     ElementTables Tables DEFAULT();
     uint32_t CornersSlot DEFAULT(InvalidSlot); // Each corner's vertex handle, in the index buffers

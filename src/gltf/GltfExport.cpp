@@ -42,7 +42,6 @@
 namespace gltf {
 using namespace detail;
 namespace {
-// The extras of the source document's items, and the source index of each written scene, texture and node, and the extras of each written image.
 struct ExportExtras {
     const ExtrasMap &Source;
     std::span<const std::optional<uint32_t>> SceneSources, TextureSources, NodeSources;
@@ -188,7 +187,6 @@ std::array<float, 4> AttributeFloats(const MeshStore &meshes, uint32_t attribute
     });
 }
 
-// An 8-bit channel of a value in [0, 1], encoded with the sRGB transfer function for a color texture.
 uint8_t ChannelByte(float value, bool srgb) {
     const float v = std::clamp(value, 0.f, 1.f);
     const float encoded = !srgb ? v : v <= 0.0031308f ? 12.92f * v :
@@ -196,14 +194,12 @@ uint8_t ChannelByte(float value, bool srgb) {
     return uint8_t(std::lround(encoded * 255.f));
 }
 
-// How a computed input's values map to its texture's channels: as they are, divided by their largest value when it exceeds one, divided by their largest value, as a normal mapped from [-1, 1], or as the direction at an angle mapped from [-1, 1].
 enum class BakedMap { Unit,
                       Bounded,
                       Range,
                       Normal,
                       Direction };
-// Where a computed input packs into a material's glTF textures: the slot and its first channel, the map of its values, and the extension that holds the texture.
-// `Factors` sets the factors the texture scales, from the values' largest value and the divisor of their channels.
+// Factors depend on the input maximum and the channel divisor.
 struct BakedTarget {
     uint32_t Slot, Channel;
     BakedMap Map;
@@ -255,7 +251,7 @@ BakedTarget BakedTargetOf(PbrInput input) {
             return {MTS_VolumeThickness, 1u, BakedMap::Range, Meta::ExtVolume, [](PBRMaterial &m, float largest, float) { m.Volume.ThicknessFactor = largest; }};
         case PbrInput::AnisotropyStrength:
             return {MTS_Anisotropy, 2u, BakedMap::Unit, Meta::ExtAnisotropy, [](PBRMaterial &m, float, float) { m.Anisotropy.Strength = 1; }};
-        // The texture holds the rotation of the direction in place of the factor's.
+        // Bake direction rotation into the texture.
         case PbrInput::AnisotropyRotation:
             return {MTS_Anisotropy, 0u, BakedMap::Direction, Meta::ExtAnisotropy, [](PBRMaterial &m, float, float) { m.Anisotropy.Rotation = 0; }};
         case PbrInput::SubsurfaceWeight:
@@ -266,15 +262,13 @@ BakedTarget BakedTargetOf(PbrInput input) {
     }
 }
 
-// A glTF texture's image and the baked inputs it holds, in the order the material lists them.
 struct PackedImage {
     std::vector<uint8_t> Rgba;
     uint32_t Width, Height;
     std::vector<const graph::BakedInput *> Inputs;
 };
-// Packs the baked inputs into the material's glTF textures by MaterialTextureSlot, setting the factors and extensions the textures scale.
-// A computed input replaces its factor and texture, and an input sharing its texture keeps its factor with the texture's channel at one.
-// A value the glTF factor bounds to [0, 1] scales by its largest value when that exceeds one, and a thickness maps from zero to its largest value.
+// Replace computed factors and textures together and preserve other factors by setting shared channels to one.
+// Divide bounded inputs by maxima above one and thickness by its full range.
 std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const graph::BakedMaterial &baked, PBRMaterial &pbr, MaterialSourceMeta &meta) {
     std::vector<std::pair<uint32_t, PackedImage>> images;
     const auto computes = [&](PbrInput input) { return std::ranges::contains(baked.Inputs, input, [](const auto &baked_input) { return baked_input->Input; }); };
@@ -285,7 +279,7 @@ std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const graph::BakedMateri
         if (it == images.end()) it = images.insert(images.end(), {target.Slot, PackedImage{std::vector<uint8_t>(size_t(input.Width) * input.Height * 4u, 255u), input.Width, input.Height, {}}});
         it->second.Inputs.push_back(&input);
         auto &rgba = it->second.Rgba;
-        // A color texture's alpha channel holds linear values.
+        // Alpha stays linear even for sRGB textures.
         const bool srgb = MaterialTextureSlots[target.Slot].Srgb;
         const float largest = std::ranges::max(input.Texels);
         const float divisor = target.Map == BakedMap::Bounded ? std::max(largest, 1.f) : target.Map == BakedMap::Range && largest > 0.f ? largest :
@@ -306,7 +300,7 @@ std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const graph::BakedMateri
         target.Factors(pbr, largest, divisor);
         meta.ExtensionPresence |= target.Extension;
     }
-    // An anisotropy texture whose rotation no input computes holds the unrotated direction.
+    // Default anisotropy direction corresponds to zero rotation.
     if (computes(PbrInput::AnisotropyStrength) && !computes(PbrInput::AnisotropyRotation)) {
         auto &rgba = std::ranges::find(images, uint32_t(MTS_Anisotropy), &std::pair<uint32_t, PackedImage>::first)->second.Rgba;
         for (size_t t = 0; t < rgba.size(); t += 4u) rgba[t + 1u] = ChannelByte(.5f, false);
@@ -314,19 +308,16 @@ std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const graph::BakedMateri
     return images;
 }
 
-// A channel of a texture the material reads.
 struct TexelChannel {
     ::TextureInfo Texture;
     uint32_t Channel;
 };
-// A glTF texture slot whose texture none of the material's textures holds as glTF reads it, with the texture channel each of its channels reads, or none for a channel at one.
-// Each channel's values scale about their middle by its turn.
+// Missing source channels default to one and turn scales values about the midpoint.
 struct RepackedSlot {
     uint32_t Slot;
     std::array<std::optional<TexelChannel>, 4> Channels{};
     std::array<float, 4> Turns{1, 1, 1, 1};
 };
-// The material's glTF texture slots that need a texture composed from its own textures.
 std::vector<RepackedSlot> RepackedSlots(PBRMaterial &m) {
     std::vector<RepackedSlot> slots;
     const auto read = [](const TextureChannel &t) { return t.Texture.Slot == InvalidSlot ? std::nullopt : std::optional{TexelChannel{t.Texture, uint32_t(t.Channel)}}; };
@@ -347,7 +338,7 @@ std::vector<RepackedSlot> RepackedSlots(PBRMaterial &m) {
         const auto slot = uint32_t(std::ranges::find_if(MaterialTextureSlots, [&](const auto &info) { return &info.Get(m) == &t.Texture; }) - MaterialTextureSlots.begin());
         slots.emplace_back(RepackedSlot{slot}).Channels[uint32_t(channel)] = read(t);
     });
-    // A normal texture scaled differently along X and Y holds the scales' ratios to the larger, which glTF's one scale holds.
+    // Use the larger normal scale for both axes and bake their ratios into the texture.
     for (const auto &[slot, texture, scale] : {std::tuple{uint32_t(MTS_Normal), &m.NormalTexture, &m.NormalScale}, {uint32_t(MTS_ClearcoatNormal), &m.Clearcoat.NormalTexture, &m.Clearcoat.NormalScale}}) {
         if (texture->Slot == InvalidSlot || scale->x == scale->y) continue;
         const float larger = std::max(std::abs(scale->x), std::abs(scale->y));
@@ -363,7 +354,6 @@ std::optional<std::string> BakeConflict(const state::Registry &r, state::Entity 
     auto pbr = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[record.Index];
     const auto computes = [&](PbrInput input) { return std::ranges::contains(computed, input); };
     const auto textured = [&](uint32_t slot) { return MaterialTextureSlots[slot].Get(pbr).Slot != InvalidSlot; };
-    // A shared texture's other input keeps its value only without a texture of its own.
     const auto shares = [&](uint32_t slot, PbrInput a, PbrInput b) { return computes(a) != computes(b) && textured(slot); };
     if (shares(MTS_MetallicRoughness, PbrInput::Metallic, PbrInput::Roughness)) return std::format("Material '{}' computes one of metallic and roughness and holds a texture for the other", record.Name);
     if (shares(MTS_Anisotropy, PbrInput::AnisotropyStrength, PbrInput::AnisotropyRotation)) return std::format("Material '{}' computes one of anisotropy strength and rotation and holds a texture for the other", record.Name);
@@ -434,7 +424,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     for (const auto e : r.view<const Perspective>()) camera_entities.emplace_back(e);
     for (const auto e : r.view<const Orthographic>()) camera_entities.emplace_back(e);
     const auto camera_entities_ordered = ordered_by_source(camera_entities, node_of(&GltfNode::Camera));
-    // KHR_lights_punctual holds directional, point and spot lights, so the node of an area light exports without a light.
+    // Export area light nodes without lights because KHR_lights_punctual supports only directional, point and spot lights.
     std::vector<state::Entity> light_entities;
     for (const auto [e, light] : r.view<const SceneLight>().each()) {
         if (!IsAreaLight(light.Type)) light_entities.emplace_back(e);
@@ -446,15 +436,14 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     for (uint32_t i = 0; i < light_entities_ordered.size(); ++i) light_entity_to_index[light_entities_ordered[i]] = i;
 
     struct ExportNode {
-        // The entity whose transform, name, physics, and audio represent the node: the lowest entity id among those sharing its source index.
+        // Use the lowest entity ID per source index for transform, name, physics and audio.
         state::Entity Entity{state::Null};
         std::vector<state::Entity> Instances;
         std::optional<uint32_t> Parent;
-        // Dense child indices: the children of each parent entity in scene order, those runs merged by source sibling place, and offset-collider children last.
+        // Merge each parent's scene-ordered children by source sibling order and append offset colliders last.
         std::vector<uint32_t> Children;
         std::optional<uint32_t> OffsetChild;
         state::Entity OffsetOwner{state::Null};
-        // A placement node's node in its object's block.
         const PlacedNode *Placed{};
         bool Hidden{};
     };
@@ -495,8 +484,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             node_index_of[bone] = uint32_t(nodes.size());
             nodes.emplace_back().Entity = bone;
         }
-        // Each entity of an object's block is a node below the object's node, or below the node of the entity it composes under, by placement and then by node.
-        // A placement node exports its placement's transform, and draws its geometry or else stands for the placement as a frame.
+        // Export block entities in placement and node order under the owner or composed parent.
+        // Preserve the placement transform even for empty geometry.
         const auto entity_nodes = uint32_t(nodes.size());
         for (const auto owner : SortedEntities(r.view<const PlacedEntities>())) {
             const auto owner_node = node_index_of.find(owner);
@@ -523,7 +512,6 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             }
         }
         const auto placed_nodes = uint32_t(nodes.size());
-        // A node's child with its entity's parent and scene order, and its source sibling place.
         struct Child {
             state::Entity Parent;
             uint32_t Order, Sibling, Node;
@@ -559,7 +547,6 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         for (uint32_t ni = 0; ni < children.size(); ++ni) {
             auto &listed = children[ni];
             std::ranges::sort(listed, {}, [](const Child &c) { return std::tuple{state::Integral(c.Parent), c.Order, c.Sibling}; });
-            // Each run's next child in turn, the one of least source sibling place first.
             std::vector<std::pair<size_t, size_t>> runs;
             for (size_t begin = 0; begin < listed.size();) {
                 auto end = begin + 1u;
@@ -584,7 +571,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         OverlayRest(r, scene, state::Key<ImageLight>(), std::as_writable_bytes(std::span{&light, 1}));
         return light;
     };
-    // Scenes whose image lights are equal at rest and in animation share one exported light, which the first of them writes.
+    // Share image lights only when rest state and animation match.
     std::vector<state::Entity> image_light_scenes;
     std::unordered_map<state::Entity, size_t> image_light_of;
     for (const auto scene : scenes_ordered) {
@@ -635,7 +622,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         }
     }
 
-    // The asset is constructed before the allocator-bound collision filters.
+    // Construct the asset before filters that use its allocator.
     fastgltf::Asset asset;
 
     std::unordered_map<state::Entity, uint32_t> physics_material_to_index, joint_description_to_index, collision_filter_to_index;
@@ -826,7 +813,6 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     asset.samplers.reserve(sa.Samplers.size());
     for (const auto &sampler : sa.Samplers) write_sampler(sampler);
 
-    // The document's image nodes, in slot order.
     auto image_entities = std::ranges::to<std::vector<state::Entity>>(r.view<const Image>());
     std::ranges::sort(image_entities, {}, [&](state::Entity e) { return r.get<const Image>(e).Slot; });
     std::unordered_map<state::Entity, uint32_t> image_index_of;
@@ -835,7 +821,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         image_index_of.emplace(image_entities[i], i);
         image_at_slot.emplace(r.get<const Image>(image_entities[i]).Slot, image_entities[i]);
     }
-    // A floating-point image quantizes to 8 bits, sRGB-encoded when a material reads it as color.
+    // Quantize floating-point images to eight bits with sRGB encoding for color.
     const auto png_from_source = [&](const Image &image) -> std::expected<std::vector<std::byte>, std::string> {
         std::vector<std::byte> storage;
         const auto bytes = EncodedImageBytes(r, image, storage);
@@ -904,7 +890,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         }
     }
 
-    // Each image takes the texture's source of its format: an extension source for KTX2, DDS and WebP, and the core source otherwise.
+    // Use extension sources for KTX2, DDS and WebP and the core source otherwise.
     const auto set_source = [&](fastgltf::Texture &texture, state::Entity image) {
         const auto mime = r.get<const Image>(image).MimeType;
         auto &index = mime == MimeType::KTX2 ? texture.basisuImageIndex : mime == MimeType::DDS ? texture.ddsImageIndex :
@@ -912,7 +898,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                                                                                                   texture.imageIndex;
         if (!index) index = image_index_of.at(image);
     };
-    // The source textures whose images all remain, at their written index, and each written texture's source texture.
+    // Remap retained textures in both directions when all their images survive.
     const auto present = [&](state::Entity image) { return image_index_of.contains(image); };
     std::vector<uint32_t> written_texture(sa.Textures.size(), InvalidSlot);
     std::vector<std::optional<uint32_t>> texture_sources;
@@ -924,8 +910,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         auto &texture = asset.textures.emplace_back(fastgltf::Texture{.samplerIndex = ToFgOpt<size_t>(source.Sampler), .name = source.Name});
         for (const auto image : source.Images) set_source(texture, image);
     }
-    // The glTF sampler of a sampling: none for glTF's default, the first source sampler with the sampling, and else a sampler the export adds.
-    std::map<uint16_t, size_t> added_samplers; // By packed sampling without sRGB decoding
+    // Use the implicit default or reuse the first matching source sampler before adding a sampler.
+    std::map<uint16_t, size_t> added_samplers;
     const auto sampler_of = [&](const TextureSampling &sampling) -> fastgltf::optional<size_t> {
         if (sampling == SamplingOf(nullptr, sampling.Srgb)) return {};
         if (const auto sampler = std::ranges::find_if(sa.Samplers, [&](const SourceSampler &s) { return SamplingOf(&s, sampling.Srgb) == sampling; }); sampler != sa.Samplers.end()) {
@@ -941,9 +927,9 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         }
         return sampler->second;
     };
-    // The glTF texture of a read: its slot's source texture while that holds the read's image and sampling, then the first texture that does, and else a texture the export adds.
-    // glTF decodes a slot's image from sRGB by the slot alone, so the read's own decoding exports as the slot's.
-    std::map<std::pair<state::Entity, uint16_t>, uint32_t> added_textures; // By image and packed sampling
+    // Prefer the original texture, then any with matching image and sampling, then create one.
+    // The glTF slot alone determines sRGB decoding.
+    std::map<std::pair<state::Entity, uint16_t>, uint32_t> added_textures;
     const auto texture_of = [&](const ::TextureInfo &read, uint32_t source, bool srgb) -> uint32_t {
         const auto image = image_at_slot.find(read.Slot);
         if (image == image_at_slot.end()) return InvalidSlot;
@@ -967,11 +953,10 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     asset.materials.reserve(material_count);
     bool uses_texture_transform = false;
     static const MaterialSourceMeta DefaultMeta{};
-    // Composed and baked textures hold a slot's written texture, by MaterialTextureSlot.
     using WrittenSlots = std::array<uint32_t, MTS_Count>;
     static constexpr auto NoWrittenSlots = [] { WrittenSlots slots; slots.fill(InvalidSlot); return slots; }();
     const auto material_of = [&](PBRMaterial pbr, const MaterialSourceMeta &meta, const WrittenSlots &written, std::string name) {
-        // Each extension the source held, and each whose values differ from its defaults, is written.
+        // Preserve source extensions and emit new ones for nondefault values.
         auto bits = meta.ExtensionPresence;
         ForEachMaterialExtension([&](const auto &extension) {
             const std::remove_cvref_t<decltype(pbr.*extension.Ours)> defaults{};
@@ -1009,9 +994,9 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         });
         return out;
     };
-    // A material that reads its textures in a layout other than glTF's exports textures composed in glTF's layout from its own, at the size of the largest.
-    // Each composed texture takes the coordinates and sampler of the first texture it reads, and materials share the texture of the same channels.
-    std::map<std::vector<std::tuple<uint32_t, uint32_t, uint32_t, float>>, uint32_t> composed_textures; // By (channel, texture slot, texture channel, turn), then the first read's sampling
+    // Compose glTF channels at the largest input size using the first input's coordinates and sampler.
+    // Share matching channel layouts across materials.
+    std::map<std::vector<std::tuple<uint32_t, uint32_t, uint32_t, float>>, uint32_t> composed_textures;
     const auto repack = [&](PBRMaterial &pbr, MaterialSourceMeta &meta, WrittenSlots &written, std::string_view name) -> std::expected<void, std::string> {
         for (const auto &[slot, channels, turns] : RepackedSlots(pbr)) {
             const auto &label = MaterialTextureSlots[slot].Label;
@@ -1041,7 +1026,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     height = std::max(height, decoded->Height);
                     images.emplace(channel->Texture.Slot, std::move(*decoded));
                 }
-                // A channel converts between the source's and the slot's encoding: sRGB in a color texture's color channels, and linear otherwise.
+                // Convert color RGB channels to sRGB and all others to linear.
                 std::vector<uint8_t> rgba(size_t(width) * height * 4u, 255u);
                 for (uint32_t c = 0; c < 4u; ++c) {
                     if (!channels[c]) continue;
@@ -1078,7 +1063,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         }
         return {};
     };
-    // The material record at the index as its source holds it, with its animated values at rest, in glTF's model.
+    // Use the source record with rest values for animated properties.
     const auto rest_record = [&](uint32_t i) {
         auto pbr = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[i];
         OverlayRest(r, material_entities[i], state::Key<Material>(), std::as_writable_bytes(std::span{&pbr, 1}));
@@ -1088,7 +1073,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         const auto *source_meta = r.try_get<const MaterialSourceMeta>(entity);
         return source_meta ? *source_meta : DefaultMeta;
     };
-    // A baked material exports its original where a primitive draws it without a bake or a variant maps a primitive to it.
+    // Retain original materials for unbaked primitives and variant bindings.
     const auto &arenas = meshes.Arenas();
     std::vector<bool> exported(material_count, true);
     for (const auto &baked : options.Baked) exported[r.get<const Material>(baked.Material).Index] = false;
@@ -1126,8 +1111,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         material_indices[i] = asset.materials.size();
         asset.materials.emplace_back(material_of(pbr, packed_meta, written, meta.NameWasEmpty ? std::string{} : r.get<const Material>(entity).Name));
     }
-    // A mesh's primitives drawing a baked material export a copy of it whose textures hold the baked inputs, by mesh entity and material index.
-    // The copies of the same inputs are one material, and the textures of the same inputs one texture.
+    // Deduplicate mesh-specific material copies and textures by baked inputs.
     std::map<std::pair<state::Entity, uint32_t>, size_t> baked_indices;
     std::map<std::vector<const graph::BakedInput *>, size_t> baked_materials;
     std::map<std::vector<const graph::BakedInput *>, uint32_t> baked_textures;
@@ -1142,7 +1126,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         auto written = NoWrittenSlots;
         const auto &name = r.get<const Material>(baked.Material).Name;
         if (auto repacked = repack(pbr, meta, written, name); !repacked) return std::unexpected{std::move(repacked.error())};
-        // A material or texture whose inputs depend on no mesh is named for the bake, and another for its mesh.
+        // Name mesh-independent results after the bake and others after the mesh.
         const auto suffix_of = [&](std::span<const graph::BakedInput *const> of) {
             return std::ranges::all_of(of, [](const graph::BakedInput *input) { return input->Mesh == state::Null; }) ? std::string{"baked"} : GetName(r, baked.Mesh);
         };
@@ -1240,7 +1224,6 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                             if (const auto it = light_entity_to_index.find(entity); it != light_entity_to_index.end()) target = pointer_channel(*row, it->second);
                             break;
                         case gltf::PointerSpace::ImageLight:
-                            // The first scene of a shared light writes its channels.
                             if (const auto it = std::ranges::find(image_light_scenes, entity); it != image_light_scenes.end()) target = pointer_channel(*row, size_t(it - image_light_scenes.begin()));
                             break;
                     }
@@ -1255,8 +1238,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
 
     asset.meshes.reserve(mesh_groups.size());
 
-    // Every exported mesh's GPU reads, gathered before emission in submits that do not grow with the mesh count.
-    // A triangle mesh reads its faces' valences and primitives and its triangles, and a line or point mesh its positions, edge ends and authored normals.
+    // Batch GPU reads to keep submission count independent of mesh count.
     std::unordered_map<state::Entity, uint32_t> read_of;
     std::vector<uint32_t> triangle_ids, loose_ids;
     std::vector<std::vector<uint32_t>> triangle_faces, loose_edges, loose_vertices;
@@ -1355,12 +1337,12 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 return meshes.GetAttribute(attribute).Domain == AttributeDomain::Vertex ? vertex_handles[ref.Vertex] : triangle_corners[ref.Corner];
             };
             const auto read = read_of.at(entity);
-            // A mesh of triangles holds its record's shading, and authored normals the record has not encoded yet derive the same shading again.
+            // Preserve stored triangle shading and derive any missing shading from authored normals.
             const auto &connectivity = mesh.GetConnectivity();
             const auto *authored = r.try_get<const AuthoredCornerNormals>(entity);
             const bool pending = authored && authored->Corners.size() == mesh.HalfEdgeCount() && graph::NodesOf(r, entity).size() == 1u;
             const bool held = !pending && std::ranges::all_of(face_valences[read], [](uint32_t valence) { return valence == 3u; });
-            // Custom corner normals a load holds until the base normals derive write as it holds them.
+            // Preserve pending custom normals until base normals are available.
             const auto held_offsets = authored ? std::span<const CustomNormal>{authored->Offsets} : std::span<const CustomNormal>{};
             const auto offsets = arenas.CustomNormals.View(record.CustomNormals);
             const bool with_offsets = held && (!held_offsets.empty() || record.CustomNormals.Count);
@@ -1408,7 +1390,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
 
             const uint32_t skin_groups = total_vcount > 0 ? record.SkinGroups : 0u;
             const uint32_t target_count = record.MorphBlocksReady && total_vcount > 0 ? record.MorphTargetCount : 0u;
-            // CreateMesh writes 0 when source lacked normal deltas, so any non-zero means source had them.
+            // A nonzero delta implies source data because CreateMesh zero-fills missing normal deltas.
             bool has_normal_deltas = false;
             for (uint32_t t = 0; t < target_count && !has_normal_deltas; ++t) {
                 for (uint32_t i = 0; i < total_vcount && !has_normal_deltas; ++i) {
@@ -1465,7 +1447,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     std::unordered_map<std::string_view, uint32_t> dot_index;
                     dot_index.reserve(prim_corners.size());
                     const auto key_of = [&](size_t i) { return std::string_view{reinterpret_cast<const char *>(keys.data() + i * stride), stride}; };
-                    // Exported vertices take their mesh vertices' order, so a load welds them back in that order.
+                    // Preserve mesh vertex order through welding on reload.
                     auto by_vertex = std::views::iota(size_t{0}, prim_corners.size()) | std::ranges::to<std::vector>();
                     std::ranges::stable_sort(by_vertex, {}, [&](size_t i) { return prim_corners[i].Vertex; });
                     for (const auto i : by_vertex) {
@@ -1612,8 +1594,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 std::vector<fastgltf::Attribute> attrs;
                 attrs.emplace_back(fastgltf::Attribute{"POSITION", AddPositionAccessor(positions)});
                 emit_non_triangle_attrs(attrs, mesh, loose_normals[read]);
-                // A line or point mesh writes a primitive of each source primitive its elements draw, which holds that primitive's material and reads the mesh's vertex accessors.
-                // A point primitive of the whole mesh reads every vertex without indices.
+                // Emit one primitive per source material assignment using shared vertex accessors.
+                // Whole-mesh point primitives use implicit indices.
                 const auto materials = arenas.PrimitiveMaterials.Get(meshes.Get(mesh.GetStoreId()).PrimitiveMaterials);
                 for (const auto &[primitive, indices] : by_primitive) {
                     fastgltf::optional<size_t> material;
@@ -1648,8 +1630,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             for (uint32_t slot = 0; slot < arm.Skins.size(); ++slot) bindings.push_back({arm.Skins[slot].SkinIndex, object, slot});
         }
         std::ranges::sort(bindings, {}, [](const auto &b) { return std::tuple{b.SourceIndex, b.Object, b.Slot}; });
-        // A load names an armature by its first named skin, or by the file's name and the armature's index.
-        // So the first skin of an armature object whose skins are unnamed holds the object's name where it differs from that form.
+        // Import names armatures after the first named skin or the file and index.
+        // Store an edited armature name on the first skin if all skins are unnamed.
         std::set<state::Entity> named;
         const auto named_by_load = [prefix = std::format("{}_Armature", path.stem().string())](std::string_view name) {
             return name.starts_with(prefix) && name.size() > prefix.size() && std::ranges::all_of(name.substr(prefix.size()), [](char c) { return std::isdigit(uint8_t(c)) != 0; });
@@ -1819,7 +1801,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         mirror.emplace_back(*value);
         return index;
     };
-    // A node's name is the name of its entity's source: the source document's name of the node it loaded from, none where that was empty, or else its Name.
+    // Preserve original node names including absent names and use Name for new nodes.
     const auto node_name = [&](state::Entity e) {
         const auto source = PlacedSource(r, e);
         const auto *gltf_node = r.try_get<const GltfNode>(source);
@@ -1828,7 +1810,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         const auto *name = r.try_get<const Name>(source);
         return name ? name->Value : std::string{};
     };
-    // A node is visible unless it is hidden below a parent that is not, and the rest Visibility of the object it stands for decides where it has one.
+    // Prefer rest Visibility and use parent-relative hiding otherwise.
     const auto visible_of = [&](const ExportNode &export_node, state::Entity object) {
         bool visible = !export_node.Hidden || (export_node.Parent && nodes[*export_node.Parent].Hidden);
         if (const auto *visibility = object != state::Null ? r.try_get<const Visibility>(object) : nullptr) {
@@ -1894,7 +1876,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             if (export_node.Parent) {
                 const auto src_parent = nodes[*export_node.Parent].Entity;
                 const auto parent = ParentOrNull(r, entity);
-                // A root joint below the object its armature stands at the origin of rests at its own rest transform, as a load reads it.
+                // Preserve root joint rest transforms below an armature at the object's origin.
                 const bool at_armature_origin = rest != bone_rest.end() && r.all_of<ArmatureObject>(parent) && ParentOrNull(r, parent) == src_parent && r.get<const Transform>(parent) == Transform{};
                 if (src_parent != state::Null && parent != src_parent && !at_armature_origin) return ToTransform(Inverse(rest_world_of(src_parent)) * rest_world_of(entity));
             }
@@ -2035,7 +2017,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 out.profile = AddDataAccessor(std::span<const float>(contact_surface->Profile));
                 out.sampleSpacing = contact_surface->SampleSpacing;
             }
-            // The normal map reads its image without a sampler, so its texture is the first that holds the image.
+            // Reuse the first texture for the image because the normal map ignores sampling.
             const auto *normal_image = contact_surface->NormalTexture && r.valid(contact_surface->NormalTexture->ImageEntity) ? r.try_get<const Image>(contact_surface->NormalTexture->ImageEntity) : nullptr;
             if (const auto &nt = contact_surface->NormalTexture; normal_image) {
                 uint32_t texture = InvalidSlot;
@@ -2056,7 +2038,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             std::vector<float> decay_rates(n_modes);
             for (uint32_t m = 0; m < n_modes; ++m) decay_rates[m] = modes->T60s[m] > 0 ? float(Ln1000 / modes->T60s[m]) : 0.f;
 
-            // shapes are mode-major on the wire: element m*P + i is mode m at sample point i.
+            // Store shapes in mode-major order with mode m at sample i in element m*P + i.
             std::vector<vec3> shapes(n_modes * n_points);
             for (uint32_t m = 0; m < n_modes; ++m) {
                 for (uint32_t i = 0; i < n_points; ++i) shapes[m * n_points + i] = modes->Shapes[i][m];
@@ -2177,7 +2159,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
 
     fastgltf::FileExporter exporter;
     const auto scene_sources = scenes_ordered | std::views::transform(source_index) | std::ranges::to<std::vector>();
-    // A node takes the extras of the source node its entity loaded from, and a node an object places takes none.
+    // Only source nodes inherit extras.
     const auto node_sources = nodes | std::views::transform([&](const ExportNode &node) {
                                   const auto *gltf_node = node.Entity != state::Null ? r.try_get<const GltfNode>(node.Entity) : nullptr;
                                   return gltf_node ? gltf_node->Index : std::nullopt;

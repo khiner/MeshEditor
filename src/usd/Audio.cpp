@@ -96,7 +96,7 @@ void ReadAudio(const Stage &stage, const Conversion &C, std::span<const SoundPri
             if (!valid) {
                 problem("Modal modes whose arrays do not match are left out");
             } else {
-                // Shapes are point-major, element i M + m the shape of mode m at sample point i.
+                // Point-major index i M + m for sample i and mode m.
                 modes.Shapes.assign(n_points, std::vector<vec3>(n_modes));
                 for (size_t i = 0; i < n_points; ++i) {
                     for (size_t m = 0; m < n_modes; ++m) modes.Shapes[i][m] = C.Direction(shapes[i * n_modes + m]);

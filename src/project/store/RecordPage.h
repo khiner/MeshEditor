@@ -6,8 +6,8 @@
 namespace store {
 inline constexpr uint32_t RecordsPerPage = 32;
 
-// A presence mask followed by length-prefixed encoded values in slot order.
-// Retain scratch storage; length names the initialized prefix of the current page.
+// Encode a presence mask followed by length-prefixed values in slot order.
+// Only the first length bytes of reusable storage are initialized.
 void RecordMask(std::vector<std::byte> &, uint32_t mask);
 void AppendRecord(std::vector<std::byte> &, size_t &length, std::span<const std::byte>);
 inline std::span<const std::byte> EncodeRecordPage(uint32_t mask, std::vector<std::byte> &out, auto &&value) {
@@ -18,8 +18,8 @@ inline std::span<const std::byte> EncodeRecordPage(uint32_t mask, std::vector<st
 }
 uint32_t RecordMask(std::span<const std::byte> &);
 std::span<const std::byte> TakeRecord(std::span<const std::byte> &);
-// Calls record(slot, bytes) on each value of an encoded page in slot order while it returns true.
-// Returns whether every call returned true and the page holds exactly its mask's values.
+// Visit values in slot order until record(slot, bytes) returns false.
+// Return true only if all calls succeed and the values exactly match the mask.
 inline bool ForEachRecord(std::span<const std::byte> page, auto &&record) {
     uint32_t mask;
     if (page.size() < sizeof(mask)) return false;

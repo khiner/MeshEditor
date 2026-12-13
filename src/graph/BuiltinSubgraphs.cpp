@@ -17,7 +17,6 @@ uint16_t Expose(state::Registry &r, state::Entity subgraph, state::Entity node, 
     action::nodes::Apply(r, Action{ExposeSocket{subgraph, node, socket, name}});
     return r.get<const SubgraphInterface>(subgraph).Ports.back().Id;
 }
-// An op node of the MaterialX node, with its texts and literals set by input name.
 state::Entity InnerOp(state::Registry &r, state::Entity subgraph, std::string node, std::initializer_list<std::pair<std::string_view, std::string_view>> texts = {}, std::initializer_list<std::pair<std::string_view, int32_t>> integers = {}) {
     action::nodes::Apply(r, Action{AddNode{subgraph, action::nodes::OpNode{std::move(node)}}});
     const auto op = r.get<const GraphNodes>(subgraph).Last;
@@ -48,7 +47,7 @@ void HullOfObjects(state::Registry &r, state::Entity subgraph) {
     Expose(r, subgraph, join, 0u, "Mesh 2");
     Expose(r, subgraph, hull, Out(r, hull), "Hull");
 }
-// A subdivide cutting the edge rings through the selected edges Cuts times and selecting the new loops, with the subgraph's Mesh, Edges and Cuts ports.
+// Cut each selected edge ring Cuts times and select the new loops.
 state::Entity CutRings(state::Registry &r, state::Entity subgraph) {
     const auto selected = InnerOp(r, subgraph, "selection");
     const auto ring = InnerOp(r, subgraph, "edgering");
@@ -86,12 +85,11 @@ void FillHoles(state::Registry &r, state::Entity subgraph) {
     Expose(r, subgraph, fill, ParameterSocket<&action::mesh::Fill::Sides>, "Sides");
     Expose(r, subgraph, fill, Out(r, fill), "Mesh");
 }
-// A bisect feeding a fill of its output's boundary edges on the plane, with the subgraph's Mesh, Point and Normal ports.
+// Cap the cut by filling boundary edges on the bisect plane.
 struct Capped {
     state::Entity Bisect, Fill;
     uint16_t Point, Normal;
 };
-// Links the subgraph's Point and Normal ports into the Plane Side op's plane.
 void LinkPlane(state::Registry &r, state::Entity subgraph, const Capped &capped, state::Entity side) {
     const auto &declared = *DefinitionOf(r.get<const Op>(side).Node);
     action::nodes::Apply(r, Action{Link{subgraph, subgraph, capped.Point, side, *InputSocket(declared, "point")}});
@@ -100,14 +98,13 @@ void LinkPlane(state::Registry &r, state::Entity subgraph, const Capped &capped,
 Capped CappedBisect(state::Registry &r, state::Entity subgraph, const Bisect &parameters) {
     const auto bisect = Inner(r, subgraph, KindOf<Bisect>);
     const auto on = InnerOp(r, subgraph, "planeside");
-    // An edge lies on the plane when both of its vertices do.
+    // Both endpoints must lie on the plane.
     const auto edges = InnerOp(r, subgraph, "convertdomain", {{"source", "vertex"}, {"target", "edge"}, {"mode", "all"}});
     const auto boundary = InnerOp(r, subgraph, "boundary");
     const auto both = InnerOp(r, subgraph, "and");
     const auto fill = Inner(r, subgraph, KindOf<action::mesh::Fill>);
     r.replace<Bisect>(bisect, parameters);
     Wire(r, subgraph, bisect, fill, 0u);
-    // The and op's inputs are its first two sockets.
     Wire(r, subgraph, on, edges, 0u);
     Wire(r, subgraph, edges, both, 0u);
     Wire(r, subgraph, boundary, both, 1u);
@@ -124,7 +121,7 @@ void BisectFill(state::Registry &r, state::Entity subgraph) {
     Expose(r, subgraph, capped.Fill, Out(r, capped.Fill), "Mesh");
     Expose(r, subgraph, capped.Fill, Out(r, capped.Fill) + 1u, "Fill");
 }
-// The region where the plane crosses the mesh: the side behind it capped on the plane, then its vertices behind the plane deleted.
+// Cap the back half before deleting its off-plane vertices.
 void CrossSection(state::Registry &r, state::Entity subgraph) {
     const auto capped = CappedBisect(r, subgraph, Bisect{.Normal = {0, 0, 1}, .ClearOuter = true});
     // Side 1 is behind the plane.
@@ -135,7 +132,7 @@ void CrossSection(state::Registry &r, state::Entity subgraph) {
     Wire(r, subgraph, behind, clear, 1u);
     Expose(r, subgraph, clear, Out(r, clear), "Section");
 }
-// The side behind the plane cleared, then joined to its reflection with reversed winding and welded where the halves meet on the plane.
+// Reflect the front half, reverse the winding and weld the halves on the plane.
 void Symmetrize(state::Registry &r, state::Entity subgraph) {
     const auto bisect = Inner(r, subgraph, KindOf<Bisect>);
     const auto mirror = Inner(r, subgraph, KindOf<TransformElements>);
@@ -144,7 +141,7 @@ void Symmetrize(state::Registry &r, state::Entity subgraph) {
     const auto weld = Inner(r, subgraph, KindOf<action::mesh::Merge>);
     r.replace<Bisect>(bisect, Bisect{.ClearInner = true});
     r.replace<TransformElements>(mirror, TransformElements{.Mirror = {1, 0, 0}});
-    // The cut snaps the vertices it keeps on the plane onto it, so each meets its reflection within rounding.
+    // Snap cut vertices to the plane to align them with their reflections within rounding error.
     r.replace<action::mesh::Merge>(weld, action::mesh::Merge{.Mode = action::mesh::MergeMode::ByDistance, .Distance = 1e-5f});
     Wire(r, subgraph, bisect, join, 0u);
     Wire(r, subgraph, bisect, mirror, 0u);
@@ -174,7 +171,7 @@ struct Built {
     std::unique_ptr<state::Registry> Registry;
     std::array<state::Entity, BuiltinSubgraphCount> Subgraphs;
 };
-// Each built-in subgraph is built once, in BuiltinSubgraphs order, so its node entities are the same in every session.
+// Keep construction order fixed to reproduce node IDs across sessions.
 const Built &BuiltSubgraphs() {
     static const Built built = [] {
         Built b{std::make_unique<state::Registry>(), {}};
@@ -188,7 +185,6 @@ const Built &BuiltSubgraphs() {
             r.emplace<Name>(subgraph, BuiltinSubgraphs[i].Name);
             BuiltinSubgraphs[i].Define(r, subgraph);
         }
-        // A built-in subgraph's page selects nothing.
         r.clear<GraphActive>();
         return b;
     }();

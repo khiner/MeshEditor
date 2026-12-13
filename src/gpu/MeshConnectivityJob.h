@@ -9,7 +9,7 @@ struct MeshConnectivityJob {
     // Sparse work contains handles, and an implicit range is the first handles of its domain.
     ElementWork Vertices DEFAULT(), Halfedges DEFAULT(), Faces DEFAULT();
     ElementHandleRange EdgeHandles DEFAULT(); // Handle per new-edge ordinal, from a run or a list
-    // The old affected edges read source clones when current data is overwritten.
+    // Read source clones for old edges after overwriting their current data.
     // Matching face endpoint pairs or explicit wire pairs keep their handles.
     ConnectivityRef SourceConnectivity DEFAULT();
     ElementWork SourceEdges DEFAULT();
@@ -21,12 +21,12 @@ struct MeshConnectivityJob {
     uint32_t VertexCount DEFAULT();
     uint32_t HalfedgeCount DEFAULT();
     uint32_t FaceCount DEFAULT();
-    // Nonzero when the run stores each face's first halfedge, which a mesh whose faces are not all triangles needs.
+    // Supply first halfedges per face for meshes containing nontriangular faces.
     uint32_t FaceStarts DEFAULT();
     uint32_t WordCount DEFAULT();
     uint32_t SourceWordCount DEFAULT();
     uint32_t ScanWordCount DEFAULT(); // New-edge words + terminator + retired-edge words + terminator
-    // Open-addressed table keyed by endpoint pair, each slot holding the lowest halfedge of its undirected edge.
+    // Map each undirected endpoint pair to its lowest halfedge by open addressing.
     uint32_t TableOffset DEFAULT();
     uint32_t TableMask DEFAULT();
     // Each halfedge's table slot during insertion, then the lowest halfedge of its edge.
@@ -42,7 +42,7 @@ struct MeshConnectivityJob {
     uint32_t RanksOffset DEFAULT();
     uint32_t RetainedEdgesOffset DEFAULT(InvalidOffset); // Per compact destination representative: an old edge or InvalidOffset
     uint32_t RetiredEdgesOffset DEFAULT(); // Dense retirement handles, in source-work order
-    // Four counts: newly required edges, retired source edges, rebuilt edges whose first halfedge has no opposite, and source edges whose first halfedge had none.
+    // Count required new edges, retired source edges and edges without an opposite on the first halfedge in rebuilt and source data.
     uint32_t StateOffset DEFAULT();
     ElementWork RetiredEdgeWork DEFAULT(); // Optional retirement set, emitted with the dense scratch list
 };

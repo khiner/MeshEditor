@@ -2,8 +2,7 @@
 #include "gpu/SelectionAggregate.h"
 #include "gpu/SelectionUpdatePushConstants.h"
 
-// Masks, blocks, seeds and the dirty list address arena elements, and connectivity reads the mesh's record-relative handles.
-// One mesh update of the batch, reading its record and connectivity once per thread from the work slot and writing its dirty marks there.
+// Use arena addresses for masks, blocks, seeds and the dirty list and record-relative handles for connectivity.
 struct SelectionContext {
     device const BindlessSet &B;
     constant SelectionUpdatePushConstants &Pc;
@@ -156,7 +155,7 @@ inline SelectionAggregate ReduceSelectionAggregate(
 }
 
 // One 256-lane group runs per dirty list entry, and each SIMD group owns one mask word.
-// Lane partials fold in a fixed order, so a block's aggregate depends only on its contents.
+// Reduce partials in fixed lane order for reproducible aggregates.
 kernel void UpdateSelectionBlocks(
     uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]],

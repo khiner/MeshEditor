@@ -25,7 +25,7 @@ struct SelectionView {
         const auto address = Resolve<MeshElementBlockSize>(Table, ElementHandle{handle}).Value();
         return address / 32u < Bits.size() && (Bits[address / 32u] & (1u << (address % 32u))) != 0u;
     }
-    // Visits each block holding a marked element in ascending local order, with the number of marked elements before it, and returns their total.
+    // Visit marked blocks in local order with their exclusive marked counts and return the total.
     uint32_t ForEachBlock(auto &&visit) const {
         uint32_t before = 0u;
         if (!Selected) return before;

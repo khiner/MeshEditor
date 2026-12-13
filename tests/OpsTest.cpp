@@ -39,7 +39,7 @@ const boost::ut::suite Ops = [] {
         mtl::ComputeChain chain{f.Buffers};
         for (uint32_t d = 0; d < lib.Declarations.size(); ++d) {
             const auto &declaration = lib.Declarations[d];
-            // A native node whose unset inputs read geometric properties, an image node, evaluates where they do.
+            // Exercise default geometric inputs on an image node.
             if (!std::holds_alternative<mx::Native>(lib.Implementations[d]) || !HasValues(declaration) || std::ranges::any_of(declaration.Inputs, [](const mx::Port &port) { return port.DefaultGeomProp.has_value(); })) continue;
             const auto available = ops::Availability(lib, d), stored = ops::StoredDomains(lib, d);
             for (const auto domain : AllDomains) {
@@ -52,7 +52,7 @@ const boost::ut::suite Ops = [] {
                     expect(compiled.error().size() == 1u && compiled.error()[0].Fault == (split ? ops::Fault::Ambiguous : ops::Fault::Unavailable)) << declaration.Name;
                     continue;
                 }
-                // A split source reads its one attribute, which the record lacks, so it reads zero.
+                // Expect zero for the missing split-source attribute.
                 expect(!split || (compiled->Attributes.size() == 1u && compiled->Attributes[0].Source)) << declaration.Name;
                 const auto index = f.Index(*compiled);
                 if (domain == ops::Domain::Point) ops::RecordPoint(chain, f.Drivers, {*compiled, index}, {}, {}, Frame, Time);

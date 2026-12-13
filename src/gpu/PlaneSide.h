@@ -2,13 +2,12 @@
 
 #include "gpu/Types.h"
 
-// A vertex lies on a plane within a tolerance times the larger of one and its distance from the origin, else in front of it or behind it.
+// Scale plane tolerance by max(1, distance from the origin).
 enum class PlaneSideKind : uint32_t {
     Positive,
     Negative,
     On,
 };
-// The tolerance the plane cut classifies vertices by.
 GPU_CONSTANT float PlaneSideTolerance = 1e-4f;
 
 #ifdef __METAL_VERSION__

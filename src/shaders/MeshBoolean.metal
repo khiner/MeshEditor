@@ -8,12 +8,11 @@
 #include "gpu/PolygonTriangulation.h"
 #include "MeshBooleanShared.metal"
 
-// Face planes whose normals agree within this count as one plane for a vertex's displacement.
+// Treat face normals within this tolerance as one plane for vertex displacement.
 constant float BoolPlaneTolerance = 1e-6f;
 constant uint BoolNoCollision = 0xffffffffu;
 
 using BooleanContext = TableJobContext<BooleanJob>;
-// Declares a job table kernel's context, its tile's job and the thread's index `index` within the job.
 #define BOOLEAN_THREAD(index) JOB_THREAD(job_record, index); const BooleanContext ctx{b, job_record}; device const BooleanJob &job = ctx.Job()
 
 // Whether a P edge and a Q edge cross in the xy projection, with the crossing's (x, y) and each edge's z there.
@@ -172,7 +171,7 @@ kernel void BooleanVertices(JOB_TABLE_ARGS(SlotOffset)) {
         n = normals * n;
     }
     n = dot(n, n) > 0.f ? normalize(n) : float3(0.f);
-    // The displacement that moves every face plane at the vertex by one unit: the normal of one plane, the offset of two, or the apex of three.
+    // Offset incident planes by one unit using the single normal, two-plane offset or three-plane apex.
     // A vertex on more planes, or on no face, moves along its normal.
     float3 planes[3];
     int count = 0;
@@ -330,7 +329,7 @@ inline uint BoolEdgeHits(BooleanContext ctx, device const BooleanJob &job, BoolG
     if (!g.Forward(h)) return 0u;
     const bool p_edge = h < 3u * job.Triangles[0];
     const float3 a = g.Position(g.Start(h)), c = g.Position(g.End(h));
-    // The box widens by the tie tolerance, since the predicates tie values within it.
+    // Expand bounds by the predicate tie tolerance.
     const float3 low = min(a, c) - g.Tol, high = max(a, c) + g.Tol;
     uint count = 0u;
     BoolTraverse(TreeOf(ctx, job.Colliders[p_edge ? 1u : 0u], p_edge ? job.Triangles[0] : 0u), [&](device const float *box) { return BoxOverlaps(box, low, high); }, [&](uint t) {
@@ -366,7 +365,7 @@ kernel void BooleanIntersectEmit(JOB_TABLE_ARGS(SlotOffset)) {
     });
 }
 
-// Whether a halfedge crosses the other record, which disconnects its edge component.
+// A crossing into the other record separates edge components.
 inline bool BoolBroken(BooleanContext ctx, device const BooleanJob &job, uint h) {
     device const uint *first = ctx.Run<uint>(job.IntersectionFirst);
     return first[h + 1u] != first[h];
@@ -419,7 +418,7 @@ kernel void BooleanConverge(
     state[1] = 0u;
 }
 
-// Each component root's winding number in the other record: the signed crossings of the other's triangles above it along z.
+// Compute winding in the other record by counting signed triangle crossings above each component root along z.
 kernel void BooleanWinding(JOB_TABLE_ARGS(SlotOffset)) {
     BOOLEAN_THREAD(v);
     if (v >= BoolVertexCount(job) || ctx.Run<uint>(job.Labels)[v] != v) return;
@@ -451,7 +450,7 @@ kernel void BooleanInclusion(JOB_TABLE_ARGS(SlotOffset)) {
     ctx.Run<int>(job.Inclusion)[e] = inclusion;
 }
 
-// Visits each member of the new edge group of P triangle p and Q triangle q: an intersection of an edge of one with the other, and its side.
+// Visit edge intersections and their sides for the new edge shared by triangles p and q.
 // Side zero is the member's own halfedge's triangle, and side one its pair's.
 template<typename Visit>
 inline void BoolGroupMembers(BooleanContext ctx, device const BooleanJob &job, BoolGeometry g, uint p, uint q, Visit visit) {
@@ -540,7 +539,7 @@ inline void BoolAppendEdge(BooleanContext ctx, device const BooleanJob &job, uin
     BoolAppend(ctx, job, pair / 3u, to, from, sources[pair]);
 }
 
-// Each unbroken forward edge's copies join both its triangles' polygons, reversed where its start's inclusion is negative.
+// Reverse copies of unbroken forward edges in both triangle polygons for negative starting inclusion.
 kernel void BooleanWholeEdges(JOB_TABLE_ARGS(SlotOffset)) {
     BOOLEAN_THREAD(h);
     if (h >= 3u * BoolTriangleCount(job)) return;
@@ -578,7 +577,7 @@ inline void BoolPairUp(BooleanContext ctx, device BoolEdgePos *entries, uint cou
     for (uint i = 0u; i < starts; ++i) emit(entries[i].Vertex, entries[starts + i].Vertex);
 }
 
-// Each broken forward edge keeps the stretches between its crossings and kept ends, ordered along it, in both its triangles' polygons.
+// Keep ordered intervals between crossings and retained endpoints in both incident triangle polygons.
 kernel void BooleanPartialEdges(JOB_TABLE_ARGS(SlotOffset)) {
     BOOLEAN_THREAD(h);
     if (h >= 3u * BoolTriangleCount(job)) return;
@@ -641,7 +640,7 @@ inline float2 BoolProject(float3 normal, float3 p) {
     return float2(normal.x < 0.f ? -p.y : p.y, p.z);
 }
 
-// A triangle emits itself, and a quad the counterclockwise pair of triangles across its shorter diagonal.
+// Split quads on the shorter diagonal with counterclockwise winding.
 // Any other polygon ear-clips with its holes joined.
 kernel void BooleanFaces(JOB_TABLE_ARGS(SlotOffset)) {
     BOOLEAN_THREAD(t);
@@ -683,8 +682,8 @@ kernel void BooleanFaces(JOB_TABLE_ARGS(SlotOffset)) {
         } while (i != head);
         loops[loop_count++] = head;
     }
-    // Nodes list each loop's halfedges from its head, projected along the polygon's normal, with room for two copies per joined hole.
-    // Q's triangles face inward in a difference, so their polygons project against their normals.
+    // Project each loop along the polygon normal from its first halfedge and reserve two copies per joined hole.
+    // Reverse projection for inward-facing Q triangles in a difference.
     const bool inverted = job.Operation == BooleanOperation::Difference && t >= job.Triangles[0];
     const float3 normal = float3(ctx.Run<packed_float3>(job.TriangleNormals)[t]) * (inverted ? -1.f : 1.f);
     const uint capacity = 2u * n;

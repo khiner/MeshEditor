@@ -60,11 +60,9 @@ void ComponentPool::Settle() {
     Trie.ReturnCaptured(Trie.SlotHashes.size());
 }
 
-// Values move to the entity now at their index.
-// A changed entity generation never counts as unchanged.
-// Each value the restore removes goes before any value is written, so a destroy observes its value from before the restore.
+// Treat generation changes as replacements even at the same index.
+// Remove old values before any writes so destroy handlers see pre-restore state.
 void ComponentPool::Apply(store::RestorePlan &plan, bool compare) {
-    // The incoming page's presence mask, and for an encoded page its values after the mask.
     const auto incoming = [](const store::SlotChange &c) {
         const bool native = c.Incoming.Destroy != nullptr;
         auto bytes = native ? std::span<const std::byte>{} : c.Incoming.View();
@@ -122,8 +120,8 @@ void ComponentPool::Apply(store::RestorePlan &plan, bool compare) {
     }
 }
 
-// Values whose index now holds another entity move to that entity, and a value at an index no entity holds goes.
-// A restore compares page contents alone, so an unchanged page can hold values of an index whose entity changed.
+// Reconcile ownership even on byte-identical pages because generations can change independently.
+// Reassign values by index and drop values without an owner.
 void ComponentPool::RebindIdentities() {
     S.ForEachIdentityChangeRun([&](uint32_t first, uint32_t last) {
         for (auto page = first / state::Table::PageCount; page * state::Table::PageCount < last; ++page) {

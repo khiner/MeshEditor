@@ -19,7 +19,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCENES = ROOT / "res" / "benchmarks"
 DEFAULT_EXE = ROOT / "build" / "MeshEditor"
-# Headline metrics use full profile paths because scope names can repeat.
+# Use full paths to distinguish repeated scope names.
 METRICS = (
     ("cpuMs", "Frame/ProcessEvents", "CPU update", 1.0),
     ("cpuMs", "Frame/SubmitViewports/RecordRenderCommandBuffer", "CPU record", 1.0),
@@ -337,7 +337,6 @@ def metric_entries(case: dict, section: str, path: str) -> list[dict]:
     return [entry for repetition in case["repetitions"] if (entry := stat_entry(repetition, section, path)) is not None]
 
 
-# Measure within-run spread as the p95 distance above the median.
 def sample_spread(entries: list[dict]) -> float:
     return max((100 * (entry["p95"] - entry["median"]) / entry["median"] if entry["median"] else 0.0) for entry in entries)
 
@@ -349,9 +348,8 @@ def metric_change(before: dict, after: dict, section: str, path: str) -> tuple[f
     am, bm = statistics.median([entry["median"] for entry in a]), statistics.median([entry["median"] for entry in b])
     change = 100 * (bm - am) / am if am else 0.0
 
-    # Use the larger within-run spread with a fixed floor; this excludes between-run variation.
+    # The threshold accounts only for variation within each run.
     threshold = max(MIN_THRESHOLD_PERCENT, 2 * max(sample_spread(a), sample_spread(b)))
-    # Require time changes to exceed the absolute frame-budget threshold.
     material = abs(bm - am) >= MATERIAL_MS or not section.endswith("Ms")
     status = "inconclusive" if not material or abs(change) <= threshold else "better" if change < 0 else "worse"
     return am, bm, change, status

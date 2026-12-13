@@ -2,8 +2,7 @@
 #include "render/MeshletBuild.h"
 #include "state/Registry.h"
 
-// The mesh's shared arena locations and table runs.
-// An extras record draws its bone or joint faces with the instance transforms, naming its vertex handles through its vertex table.
+// Draw bone and joint faces of extras records with instance transforms and resolve handles through the vertex table.
 MeshRecord BuildMeshRecord(const GpuBuffers &buffers, const MeshStore &meshes, uint32_t store_id) {
     const auto &record = meshes.Get(store_id);
     const auto &arenas = meshes.Arenas();
@@ -172,7 +171,7 @@ RenderRun PublishClusterLodStorage(MeshStore &meshes, MeshStore::Record &owner, 
     uint64_t count = build.GroupClusters.size();
     for (const auto &link : links) count += link.ProxyCount;
     if (count > UINT32_MAX) throw std::length_error("Cluster group links exceed the canonical address domain.");
-    // One appended run and history capture cover every group's member/proxy run.
+    // Combine all member and proxy ranges into one append and history capture.
     const auto runs = meshes.AppendPayload(owner, RenderPayload::GroupClusters, uint32_t(count));
     const auto ids = buffers.GroupClusterIds.GetMutable({owner.GroupClusters.Values.Offset + runs, uint32_t(count)});
     // An empty run sits at offset zero, inside every used range.
@@ -222,8 +221,7 @@ void CommitClusterLods(state::Registry &r, std::span<MeshStore::Record *const> o
         const auto &build = builds[i];
         if (build.Groups.empty()) continue;
         assert(meshes.ClusterGroupCount(mb) == 0u);
-        // Retain finest member runs and record identities.
-        // Only newly constructed coarse records and traversal nodes receive new handles.
+        // Retain finest member ranges and identities and allocate handles only for new coarse records and traversal nodes.
         std::vector<uint32_t> primitive_ids, retired_nodes;
         std::vector<LodNode> finest;
         meshes.ForEachPrimitive(mb, [&](ElementHandle id, const PrimitiveRecord &primitive) {
@@ -235,8 +233,7 @@ void CommitClusterLods(state::Registry &r, std::span<MeshStore::Record *const> o
         assert(build.PrimitiveRanges.size() == primitive_ids.size());
         std::vector<std::vector<uint32_t>> fine_ids(primitive_ids.size());
         for (uint32_t p = 0u; p < primitive_ids.size(); ++p) meshes.ForEachLodMember(mb, finest[p], [&](uint32_t id) { fine_ids[p].push_back(id); });
-        // Replace only triangle leaves, retaining their member runs.
-        // Line and point primitives keep their existing leaves and descriptors.
+        // Replace only triangle leaves and preserve memberships, line and point leaves and their descriptors.
         std::ranges::sort(retired_nodes);
         buffers.LodNodes.Erase(mb.NodeData, retired_nodes);
         const auto node_run = buffers.Insert(RenderSet::Nodes, mb.NodeData, uint32_t(build.Nodes.size()));
@@ -266,7 +263,7 @@ void CommitClusterLods(state::Registry &r, std::span<MeshStore::Record *const> o
         auto nodes = buffers.LodNodes.GetMutable({node_run.Address.Value(), node_run.Count});
         auto parents = buffers.LodParents.GetMutable({node_run.Address.Value(), node_run.Count});
         uint32_t fine_index = 0u, first_virtual = 0u;
-        // The leaves' member lists insert together after the traversal.
+        // Insert leaf member lists together after traversal.
         std::vector<uint32_t> leaves, leaf_counts, leaf_members;
         for (uint32_t p = 0u; p < primitive_ids.size(); ++p) {
             auto &primitive = buffers.Primitives.GetMutable({buffers.Primitives.Address(mb.PrimitiveData, ElementHandle{primitive_ids[p]}).Value(), 1u})[0];

@@ -1,5 +1,5 @@
 #pragma once
-// A symmetric plane quadric about an origin near its planes, where its cost stays precise in float, as the quadric of a vertex's faces about the vertex.
+// Center symmetric plane quadrics near their planes for single-precision accuracy.
 #include "Bindless.metal"
 
 struct SimplifyQuadric {

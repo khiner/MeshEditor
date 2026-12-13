@@ -12,7 +12,6 @@
 
 namespace graph {
 namespace {
-// Each data type a MaterialX value has, with its MaterialX type.
 using TypePair = std::pair<DataType, mx::Type>;
 constexpr TypePair ValueTypes[]{
     {DataType::Bool, mx::Type::Boolean},
@@ -37,20 +36,17 @@ constexpr std::array StoredOps{
     StoredOp{"edgeloop", StoredDomainRule::Edge, StoredJob::Components, FieldAdjacency::EdgeLoop},
     StoredOp{"edgering", StoredDomainRule::Edge, StoredJob::Components, FieldAdjacency::EdgeRing},
 };
-// Hashes a name by its characters, so a lookup takes any string view.
 struct NameHash {
     using is_transparent = void;
     size_t operator()(std::string_view name) const { return std::hash<std::string_view>{}(name); }
 };
-// Whether the declaration's output types all have Metal values.
 bool HasValues(const mx::Declaration &d) {
     return !d.Outputs.empty() && std::ranges::none_of(d.Outputs, [](const mx::Port &port) { return mx::MetalType(port.Type).empty(); });
 }
-// Whether each of the declaration's outputs is a value or an image.
 bool HasResults(const mx::Declaration &d) {
     return !d.Outputs.empty() && std::ranges::all_of(d.Outputs, [](const mx::Port &port) { return !mx::MetalType(port.Type).empty() || port.Type == mx::Type::Filename; });
 }
-// Adds what the native nodes with values in the declaration's definition read to the definition, and returns the domains every one evaluates on.
+// Return the intersection of supported domains and include native dependencies.
 ops::Domains AddNativeReads(const mx::Library &lib, uint32_t declaration, OpDefinition &definition) {
     ops::Domains domains = ops::AllDomains;
     for (const auto &node : mx::Flatten(lib, declaration).Nodes) {
@@ -66,8 +62,8 @@ std::optional<OpDefinition> Define(std::string_view node) {
     const auto &lib = mx::Libraries();
     const auto declarations = mx::NodeDeclarations(lib, node);
     if (declarations.empty()) return {};
-    // An input takes a single value where every declaration's input of its name is a stored-field op's uniform input, an image, or a filter's input after its first.
-    // Selection's first input is a selection socket, which reads the node's selection while unlinked, which MaterialX has no way to declare.
+    // Treat an input as uniform only when all declarations require a scalar, image or secondary filter parameter.
+    // Selection defaults to the node's selection outside MaterialX.
     struct Port {
         const char *Name;
         DataTypes Types;
@@ -84,7 +80,6 @@ std::optional<OpDefinition> Define(std::string_view node) {
     OpDefinition definition{.Stored = stored, .Filter = filter};
     for (const auto d : declarations) {
         const auto &declaration = lib.Declarations[d];
-        // Only a filter gives an image.
         if (!filter && std::ranges::contains(declaration.Outputs, mx::Type::Filename, &mx::Port::Type)) continue;
         for (const auto &port : declaration.Inputs) {
             if (const auto type = DataTypeOf(port.Type)) {
@@ -125,14 +120,13 @@ std::optional<mx::Type> TextType(const OpDefinition &definition, std::string_vie
     const auto found = std::ranges::find(definition.Texts, name, &std::pair<std::string_view, mx::Type>::first);
     return found == definition.Texts.end() ? std::nullopt : std::optional{found->second};
 }
-// The default of a read of a field of the type.
 std::vector<uint32_t> ReadDefault(mx::Type type) {
     const auto &lib = mx::Libraries();
     const std::array inputs{mx::TypedInput{"geomprop", mx::Type::String}};
     const auto &ports = lib.Declarations[*mx::FindDeclaration(lib, "geompropvalue", inputs, type)].Inputs;
     return std::get<std::vector<uint32_t>>(std::ranges::find(ports, "default", &mx::Port::Name)->Default);
 }
-// Gives the owner a new block of `words` words laid out as the slots, where each literal slot the held block has keeps its value, and every other slot `i` holds the words of `initial(i)`.
+// Preserve existing literals by slot and fill other slots from `initial(i)`.
 void Reblock(state::Registry &r, state::Entity owner, const OpValueBlock *held, std::vector<OpSlot> slots, uint32_t words, auto &&initial) {
     auto &store = r.Resources.get<GpuBuffers>().OpValues;
     std::vector<uint32_t> values(words);
@@ -187,7 +181,6 @@ std::optional<mx::Type> OutputType(const state::Registry &r, const CookPlan &pla
         if (!resolved.Declaration || resolved.Ports[output] == NoNode) return {};
         return resolved.Outputs[output];
     }
-    // A Capture's value output holds the type its value input reads.
     if (kind == KindOf<Capture> && socket == FieldOutput(kind)) {
         const auto &link = plan.Inputs[plan.InputFirst[node] + 1u];
         if (link.FromNode != NoNode) return OutputType(r, plan, layout, link.FromNode, link.FromSocket);
@@ -218,7 +211,7 @@ const OpDefinition *DefinitionOf(std::string_view node) {
 
 bool OpVaries(const state::Registry &r, state::Entity node) {
     std::vector<state::Entity> visited;
-    // A node visited again returned false, since a varying one ends the walk.
+    // Revisiting a node implies a uniform result because varying inputs end traversal.
     const auto varies = [&](this const auto &self, const state::Registry &at, state::Entity n) -> bool {
         if (std::ranges::contains(visited, n)) return false;
         visited.push_back(n);
@@ -239,7 +232,6 @@ bool OpVaries(const state::Registry &r, state::Entity node) {
 OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
     const auto &lib = mx::Libraries();
     OpLayout layout{.Nodes = std::vector<OpLayout::Node>(plan.Nodes.size())};
-    // Each op node's given inputs, which resolve its declaration.
     std::vector<std::vector<mx::TypedInput>> given(plan.Nodes.size());
     for (const auto n : plan.Order) {
         if (!IsOp(plan, n)) continue;
@@ -252,7 +244,7 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
             const std::string_view name{definition->Sockets[s].Name};
             std::optional<mx::Type> type;
             if (link.FromNode != NoNode && definition->Sockets[s].Types == TypeBit(DataType::Image)) {
-                type = mx::Type::Filename; // An image input reads the image table, which holds no image for a link without one
+                type = mx::Type::Filename; // Unconnected images can occupy empty image table slots
             } else if (link.FromNode != NoNode) {
                 type = OutputType(r, plan, layout, link.FromNode, link.FromSocket);
                 reads_fault |= !type;
@@ -285,13 +277,13 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
         layout.Initial.push_back(std::move(initial));
         layout.Words += mx::Words(type);
     };
-    // A literal of a top-level op lives in this block, and a definition's op occurrence holds a copy of its definition's literal.
+    // Copy subgraph literals per occurrence and store top-level literals directly.
     const auto literal = [&](uint32_t n, std::string_view input, mx::Type type) {
         const auto &node = plan.Nodes[n];
         if (node.Parent == NoNode) return std::pair{OpSlotKind::Literal, std::vector<uint32_t>{}};
         return std::pair{OpSlotKind::Copy, std::vector<uint32_t>{std::from_range, LiteralWords(Authored(r, node), node.Entity, input, type)}};
     };
-    // Each node's slots follow the order the op compiler gives them, then its field reads' defaults, then the default of each read of a native source's output in its place, then its literals no program reads.
+    // Follow compiler slot order, then append field defaults, native defaults and unused literals.
     for (uint32_t n = 0; n < plan.Nodes.size(); ++n) {
         if (!IsOp(plan, n)) continue;
         const auto &op = Authored(r, plan.Nodes[n]).get<const Op>(plan.Nodes[n].Entity);
@@ -308,7 +300,7 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
                     if (!port.DefaultGeomProp && value && !value->empty()) add(n, port.Name, port.Type, OpSlotKind::Default, *value);
                     continue;
                 }
-                if (!socket || in->Type == mx::Type::Filename) continue; // A text compiles into the program, and an image reads the image table
+                if (!socket || in->Type == mx::Type::Filename) continue; // Embed text in programs and resolve images through the table
                 const auto &link = plan.Inputs[plan.InputFirst[n] + *socket];
                 if (link.FromNode == NoNode && link.Constant) {
                     add(n, port.Name, in->Type, OpSlotKind::Constant, {link.Constant->Words.begin(), link.Constant->Words.end()});
@@ -420,20 +412,18 @@ void WriteLiterals(state::Registry &r, state::Entity node, const OpLiteralWords 
     }
 }
 
-// Whether programs read the plan node as an image: a filter of a field that varies, unless it is in `unheld`.
+// Sample only varying filters with a cached image.
 bool ReadsAsImage(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, uint32_t node, std::span<const uint32_t> unheld) {
     const auto &resolved = layout.Nodes[node];
     if (!resolved.Declaration || resolved.Outputs.front() == mx::Type::Filename) return false;
     const auto &definition = *DefinitionOf(OpOf(r, plan, node).Node);
     return definition.Filter && NodeSockets(plan, node)[definition.Inputs].Varies && !std::ranges::contains(unheld, node);
 }
-// The first texture coordinate node in plan order that `read` marks, or none.
 uint32_t FirstTexcoord(const state::Registry &r, const CookPlan &plan, const std::vector<bool> &read) {
     const auto texcoord = std::ranges::find_if(plan.Order, [&](uint32_t n) { return read[n] && IsOp(plan, n) && OpOf(r, plan, n).Node == "texcoord"; });
     return texcoord == plan.Order.end() ? NoNode : *texcoord;
 }
-// Marks the op nodes the outputs read in `read`, through every input but an image input.
-// A filter that programs read as an image reads only the first texture coordinate node its input reads, at which programs read the image.
+// Trace required outputs through non-image inputs and include only the first UV node for a sampled filter.
 void MarkRead(const state::Registry &r, const CookPlan &plan, const OpLayout &layout, std::span<const uint32_t> outputs, std::vector<bool> &read, std::span<const uint32_t> unheld) {
     for (std::vector<uint32_t> stack{std::from_range, outputs}; !stack.empty();) {
         const auto n = stack.back();
@@ -470,7 +460,7 @@ bool ReadsOneCoordinateSet(const state::Registry &r, const CookPlan &plan, const
         };
         if (op.Node == "texcoord") {
             const auto &link = plan.Inputs[plan.InputFirst[n] + *InputSocket(definition, "index")];
-            // An index an op gives is known only to the cook.
+            // Linked indices resolve at cook time.
             if (link.FromNode != NoNode) return false;
             const auto index = link.Constant ? link.Constant->Words[0] : unset("index") ? 0u :
                                                                                           LiteralWords(Authored(r, plan.Nodes[n]), plan.Nodes[n].Entity, "index", mx::Type::Integer)[0];
@@ -496,8 +486,7 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
         ops::Node node{.Output = op.Output};
         if (resolved.Declaration) node.Op = *resolved.Declaration;
         else node.Op = op.Node;
-        // A filter that holds an image of a field that varies reads it at the coordinates of the first texture coordinate node its input reads.
-        // A filter of a single value, and one in `unheld`, passes its input.
+        // Sample at the first input UV node or pass through uniform and `unheld` inputs.
         const auto output_type = resolved.Outputs.empty() ? mx::Type::MultiOutput : resolved.Outputs.front();
         const bool filter = definition->Filter && resolved.Declaration && output_type != mx::Type::Filename;
         const bool image = ReadsAsImage(r, plan, layout, n, unheld);
@@ -510,10 +499,9 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
         } else if (filter) {
             node.Op = std::string{"dot"};
         }
-        // The node's slots, which start at its first word.
         const auto first = std::ranges::lower_bound(layout.Slots, resolved.Values, {}, &OpLayout::Slot::Offset);
         const auto slots = std::ranges::subrange{first, std::ranges::find_if(first, layout.Slots.end(), [&](const OpLayout::Slot &slot) { return slot.Node != n; })};
-        // The node's slot of the input: its read's default when `read`, and else its value.
+        // Use `read` for the default slot instead of the value.
         const auto slot_of = [&](std::string_view input, bool read) {
             const auto slot = std::ranges::find_if(slots, [&](const OpLayout::Slot &slot) { return slot.Input == input && (slot.Kind == OpSlotKind::Read) == read; });
             return slot == slots.end() ? nullptr : &*slot;
@@ -523,7 +511,6 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
              ++s) {
             const auto &link = plan.Inputs[plan.InputFirst[n] + s];
             const std::string name{filter ? "in" : definition->Sockets[s].Name};
-            // Every image input reads a slot of the image table, which holds an image output, the input's texture, or none.
             if (definition->Sockets[s].Types == TypeBit(DataType::Image)) {
                 node.Inputs.push_back({name, ops::Image{uint32_t(graph.Images.size())}});
                 const auto read = op.Images.find(name);
@@ -539,7 +526,7 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
                 }
                 const auto type = OutputType(r, plan, layout, link.FromNode, link.FromSocket);
                 if (!type) continue;
-                // A read of a stored field, whose default is the node's Read slot of the input.
+                // The Read slot supplies a stored field's default.
                 node.Inputs.push_back({name, ops::Link{uint32_t(graph.Graph.Nodes.size()), 0u}});
                 graph.Reads.push_back({uint32_t(graph.Graph.Nodes.size()), link.FromNode, link.FromSocket});
                 auto &read = graph.Graph.Nodes.emplace_back(ops::Node{.Op = std::string{"geompropvalue"}, .Output = *type, .Inputs = {{"geomprop", ops::Literal{mx::Type::String, std::string{}}}}});
@@ -548,16 +535,15 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
             } else if (const auto literal = op.Literals.find(name); link.Constant || literal != op.Literals.end()) {
                 const auto type = link.Constant ? ValueTypeOf(link.Constant->Type) : literal->second;
                 const auto *slot = slot_of(name, false);
-                // A node the layout does not resolve has no slot of a constant, and its program faults.
+                // Unresolved nodes lack constant slots and produce a program fault.
                 node.Inputs.push_back({name, slot ? ops::Source{ops::Word{type, slot->Offset}} : ops::Literal{type, std::vector<uint32_t>(mx::Words(type))}});
             }
         }
-        // Each input the node leaves out reads its default from the node's slot of it.
         if (!image && !filter) {
             for (const auto &slot : slots)
                 if (slot.Kind == OpSlotKind::Default) node.Inputs.push_back({slot.Input, ops::Word{slot.Type, slot.Offset}});
         }
-        // A filter's reader takes none of its texts.
+        // Ignore filter text when sampling its output.
         if (!filter) {
             for (const auto &[name, text] : op.Texts)
                 if (const auto type = TextType(*definition, name)) node.Inputs.push_back({name, ops::Literal{*type, text}});
@@ -631,7 +617,7 @@ void WriteOpLiteral(state::Registry &r, state::Entity node, std::string_view inp
     auto &store = r.Resources.get<GpuBuffers>().OpValues;
     Range range{block->Block.Offset + slot->Offset, uint32_t(words.size())};
     store.Update(range, words);
-    // Each mesh whose plan uses the subgraph, and each material graph, holds a copy of the literal for each occurrence of the node.
+    // Replicate literals in each mesh and material occurrence.
     if (definition) {
         const auto update_copies = [&](const OpValueBlock *held_block) {
             for (const auto &copy : held_block ? std::span{held_block->Slots} : std::span<const OpSlot>{}) {
@@ -651,15 +637,12 @@ void WriteOpLiteral(state::Registry &r, state::Entity node, std::string_view inp
 namespace action::nodes {
 using namespace graph;
 namespace {
-// Unlinks each authored link that passes an op output to an input that cannot take it, since the output varies.
-// The link is the one in the innermost graph holding both the output's occurrence and the input's occurrence.
-// A link of a user definition is unlinked only when it fails in each of its occurrences, and an occurrence it fails alone faults when it cooks.
-// The plans of the meshes that use the graph decide, or the graph's own plan when no mesh uses it.
+// Disconnect incompatible varying outputs at the innermost common graph only when every occurrence fails.
+// Report isolated failures per occurrence and use the definition's plan for unused subgraphs.
 void DropFieldLinks(state::Registry &r, state::Entity graph) {
     auto owners = MeshesUsing(r, graph);
     if (owners.empty()) owners.push_back(graph);
     const auto plans = owners | std::views::transform([&](state::Entity owner) { return Plan(r, owner); }) | std::ranges::to<std::vector>();
-    // Each failing link by its node and slot, with the plan and node occurrence it fails in.
     std::vector<std::tuple<state::Entity, uint16_t, size_t, uint32_t>> failing;
     for (size_t p = 0; p < plans.size(); ++p) {
         const auto &plan = plans[p];
@@ -674,7 +657,6 @@ void DropFieldLinks(state::Registry &r, state::Entity graph) {
                 const auto link = plan.Inputs[plan.InputFirst[n] + slot];
                 if (link.FromNode == NoNode || plan.Nodes[link.FromNode].Kind != KindOf<Op>) continue;
                 if (Links(NodeSockets(plan, link.FromNode)[link.FromSocket], NodeSockets(plan, n)[SlotSocket(plan.Nodes[n].Kind, slot)])) continue;
-                // The innermost subgraph node occurrence enclosing both ends, whose graph holds the link.
                 const auto source = ancestors(link.FromNode);
                 auto enclosing = NoNode;
                 for (const auto a : ancestors(n)) {
@@ -683,7 +665,6 @@ void DropFieldLinks(state::Registry &r, state::Entity graph) {
                         break;
                     }
                 }
-                // Each graph inside it reads the link through its definition's input port.
                 auto node = n;
                 auto held = slot;
                 while (plan.Nodes[node].Parent != enclosing) {
@@ -705,7 +686,7 @@ void DropFieldLinks(state::Registry &r, state::Entity graph) {
         if (size_t(end - at) == occurrences) dropped.emplace_back(entity, slot);
         at = end;
     }
-    // A multi-input socket's later slots move down when an earlier one unlinks.
+    // Remove links in reverse order to preserve earlier slot indices.
     for (const auto &[entity, slot] : dropped | std::views::reverse) SetInput(r, entity, slot, {});
 }
 } // namespace
@@ -720,13 +701,12 @@ void Apply(state::Registry &r, const SetOpInput &a) {
             [&](const OpLiteral &literal) {
                 const auto type = DataTypeOf(literal.Type);
                 if (!socket || !type || !mx::Words(literal.Type) || !(definition.Sockets[*socket].Types & TypeBit(*type)) || literal.Words.size() != mx::Words(literal.Type)) return Fail(r, "Set the input to a literal of a type it takes");
-                // An input that holds a texture reads its literal in place of the texture.
+                // Replace assigned textures with literals.
                 if (op->Images.contains(a.Input)) r.patch<Op>(a.Node, [&](Op &edited) { edited.Images.erase(a.Input); });
                 WriteOpLiteral(r, a.Node, a.Input, literal.Type, literal.Words);
             },
             [&](const std::string &text) {
                 if (!TextType(definition, a.Input)) return Fail(r, "The op has no string or filename input of this name");
-                // An input with choices takes one that a declaration of the node lists.
                 const auto &lib = mx::Libraries();
                 bool chooses = false, listed = false;
                 for (const auto d : mx::NodeDeclarations(lib, op->Node)) {
@@ -786,7 +766,7 @@ void Apply(state::Registry &r, const ChangeOp &a) {
         const auto link = before ? prior_links[*before] : SocketLink{};
         if (link.FromNode != state::Null && Links(SocketOf(r, link.FromNode, link.FromSocket), definition->Sockets[s])) links[s] = link;
     }
-    // Each link from an output moves to the changed op's output of the same name, or is removed.
+    // Match outputs by name and drop unmatched links.
     const auto moved = [&](SocketLink link) -> std::optional<SocketLink> {
         if (link.FromNode != a.Node) return {};
         const std::string_view name{prior->Sockets[link.FromSocket].Name};

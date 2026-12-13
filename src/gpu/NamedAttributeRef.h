@@ -1,7 +1,7 @@
 #pragma once
 #include "gpu/Types.h"
 
-// Value types of named attributes, each stored in its own value arena.
+// Store each attribute type in a separate arena.
 enum class AttributeType : uint32_t {
     Float,
     Vec2,
@@ -11,7 +11,6 @@ enum class AttributeType : uint32_t {
     Bool,
 };
 GPU_CONSTANT uint32_t AttributeTypeCount = 6u;
-// The 32-bit words of one value, where a bool takes one bit of its block's mask words.
 inline uint32_t AttributeComponents(AttributeType type) {
     switch (type) {
         case AttributeType::Vec2: return 2u;
@@ -31,15 +30,13 @@ enum class AttributeDomain : uint32_t {
     Corner,
 };
 
-// A named attribute's values at its record's handles in its domain: its value arena's slot and the index of handle 0, a bit index for a bool.
+// Index values from handle zero in words for numeric attributes and bits for booleans.
 struct NamedAttributeRef {
     uint32_t ValuesSlot DEFAULT(InvalidSlot);
     uint32_t Offset DEFAULT();
 };
 
-// One named attribute a topology job carries from its source elements to its output elements, in its domain's run of the job's records.
-// A source without the attribute has no values slot.
-// Default contains the value bits of output elements without a source value.
+// Use an absent slot for missing attributes and Default bits for output elements without a source value.
 struct TopologyAttribute {
     AttributeType Type DEFAULT();
     NamedAttributeRef Source DEFAULT(), Destination DEFAULT();

@@ -17,27 +17,26 @@ namespace state {
 struct Registry;
 } // namespace state
 
-// An mtl::Gpu resource, created by the first frame that draws a patterned material: the pattern pass's pipelines, the ray hit driver's, the kernel that lists the surfaces blended surfaces cover, and the driver of the listed fragments.
+// Create pattern, ray hit, covered surface and fragment pipelines on first use of a patterned material.
 struct PatternPasses {
     mtl::ComputePipeline Classify, Arguments, HitArguments, UnderList;
     mtl::ComputeDriver &Driver, &HitDriver, &FragmentDriver;
 };
 
-// Derived: the pattern of each of the Count materials by record index, then the tables they read, while some material's graph computes inputs.
+// Follow Count material patterns in record order with their lookup tables.
 struct MaterialPatterns {
     std::unique_ptr<mtl::Buffer> Records;
     uint32_t Count{};
-    std::vector<Range> Values; // Each pattern's words of the op value store
-    uint32_t Words{}; // The most words a pattern writes
+    std::vector<Range> Values;
+    uint32_t Words{};
 };
 void Reset(MaterialPatterns &, state::Registry &);
-// The pattern of each material by record index, or none while no material's graph computes inputs.
+// Omit patterns when all material inputs are static.
 std::span<const MaterialPattern> PatternRecords(const MaterialPatterns &);
-// Patterns and the bits of the lobes that the computed inputs, a mask by PbrInput, make live.
+// Derive active lobes from the PbrInput mask of computed inputs.
 PbrFeatureMask PatternFeatures(uint32_t inputs);
-// The mesh attributes the pattern reads, which coarse clusters keep, where a mesh with `authored_tangents` keeps its tangents.
+// Preserve pattern attributes in coarse clusters, including tangents with authored_tangents.
 uint32_t PatternLodAttributes(const MaterialPattern &, bool authored_tangents);
 
-// The lobes that the materials a scene's shown instances draw make live, by their records and their computed inputs.
-// Patterns is among the features when any drawn material computes inputs.
+// Include lobes from both records and computed inputs on visible instances and enable Patterns for computed inputs.
 PbrFeatureMask DrawnMaterialFeatures(const MaterialPatterns &, const MeshStore &, const GpuBuffers &, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states);

@@ -10,7 +10,6 @@
 namespace {
 using FanBatch = TiledJobBatch<VertexFanBuildJob, 3>;
 
-// `store_ids` holds the record of each of the batch's jobs.
 void ReleaseFormerFans(MeshStore &meshes, const FanBatch &batch, std::span<const uint32_t> store_ids) {
     const profile::CpuScope scope{"VertexFanRelease"};
     const auto scratch = batch.ScratchSpan();
@@ -22,7 +21,7 @@ void ReleaseFormerFans(MeshStore &meshes, const FanBatch &batch, std::span<const
         if (used < job.HalfedgeCount) released.emplace_back(job.FirstItem + used, job.HalfedgeCount - used);
         if (job.Fresh) continue;
         const bool created = meshes.CreatedInStep(store_ids[k]);
-        // Only a vertex that owned a run before the rebuild contributes one to free.
+        // Release only previously owned runs.
         for (uint32_t i = 0u; i < job.VertexCount; ++i) {
             const uvec2 former{scratch[job.Metadata + 4u * i + 2u], scratch[job.Metadata + 4u * i + 3u]};
             if (!former.y) continue;
@@ -63,7 +62,7 @@ void EncodeVertexFans(state::Registry &r, mtl::ComputeChain &chain, std::span<co
         VertexFanBuildJob job{.Vertices = source.Vertices, .Halfedges = source.Halfedges, .Tables = source.Connectivity.Tables, .CornersSlot = source.Connectivity.CornersSlot, .RootsSlot = source.Connectivity.VertexCornersSlot, .ItemsSlot = fans.Items.Buffer.Slot, .FaceOwnersSlot = source.Connectivity.HalfedgeFacesSlot, .FaceCount = source.FaceCount, .VertexCount = source.VertexCount, .HalfedgeCount = source.HalfedgeCount, .Fresh = fresh ? 1u : 0u};
         if (job.Vertices.Storage.Slot == InvalidSlot) job.Vertices.Count = job.VertexCount;
         if (job.Halfedges.Storage.Slot == InvalidSlot) job.Halfedges.Count = job.HalfedgeCount;
-        // Truncating InvalidOffset to this many radix bits still leaves it above every valid vertex rank, including power-of-two domains.
+        // Keep InvalidOffset above valid ranks after radix truncation, including power-of-two domains.
         job.VertexKeyPasses = std::max(1u, (std::bit_width(job.VertexCount) + 3u) / 4u);
         const uint64_t h = job.HalfedgeCount, v = job.VertexCount, blocks = TileCount(h, TileElements);
         if (fresh && (job.Vertices.Storage.Slot != InvalidSlot || job.Halfedges.Storage.Slot != InvalidSlot)) {
@@ -76,7 +75,7 @@ void EncodeVertexFans(state::Registry &r, mtl::ComputeChain &chain, std::span<co
         job.Histogram = job.Temporary + uint32_t(h);
         job.Totals = job.Histogram + uint32_t(16u * blocks);
         job.TileData = job.Totals + 16u;
-        // Every corner joins at most one fan, so the supplied incidence bounds the run.
+        // Bound fan items by incidence because each corner belongs to at most one fan.
         if (h) {
             job.FirstItem = fans.Items.Allocate(uint32_t(h)).Offset;
             runs.push_back({job.FirstItem, uint32_t(h)});
@@ -88,7 +87,7 @@ void EncodeVertexFans(state::Registry &r, mtl::ComputeChain &chain, std::span<co
     roots.Add(meshes.Arenas().VertexCorners.Buffer, vertex_blocks, BlockBytes<uvec2>);
     roots.CaptureWrites();
     std::vector<TiledPass> passes{{MeshPass::VertexFanInit, 0u}, {MeshPass::VertexFanKeys, 1u}, {MeshPass::VertexFanTileScan, 0u}, {MeshPass::VertexFanTilePrefix, PerJob}};
-    // Dense runs and finished sparse work enumerate corners in handle order, which the stable vertex-rank sort preserves inside each fan.
+    // Preserve ascending corner handles within fans by sorting vertex ranks stably.
     const uint32_t key_passes = std::ranges::max(batch->Jobs, {}, &VertexFanBuildJob::VertexKeyPasses).VertexKeyPasses;
     for (uint32_t pass = 0u; pass < key_passes; ++pass) {
         passes.push_back({MeshPass::VertexFanHistogram, 1u, pass});

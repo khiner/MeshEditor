@@ -3,7 +3,7 @@
 #include "gpu/ElementTables.h"
 #include "gpu/ElementWork.h"
 
-// One record's candidate faces, one thread per candidate, whose tables resolve its handles, each below its domain's bound.
+// Use one thread per candidate face and resolve handles below each domain bound through the record tables.
 struct SpatialFaceQueryJob {
     ElementWork Candidates DEFAULT(), Faces DEFAULT();
     ElementTables Tables DEFAULT();

@@ -11,7 +11,6 @@ static constexpr float CircleRad = .095f, HoverCircleRad = .5f;
 
 constexpr vec3 SignedAxis(const mat3 &m, uint32_t i) { return i < 3 ? m[i] : -m[i - 3]; }
 
-// The gizmo's placement and axes for one camera.
 struct Layout {
     vec2 Center;
     float Size;
@@ -107,7 +106,6 @@ std::optional<Interaction> Interact(vec2 pos, float size, const ViewCamera &came
     return {};
 }
 
-// Draws the layout, highlighting the gizmo while it is hovered or dragged and its hovered axis.
 void Render(const Layout &view, const colors::AxesArray &Axes, bool highlighted = false, std::optional<size_t> hovered_axis = {}) {
     auto &dl = *ImGui::GetWindowDrawList();
     const auto center = view.Center;

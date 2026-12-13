@@ -15,7 +15,7 @@ constexpr AudioObjectPropertyAddress DeviceNameAddress{kAudioObjectPropertyName,
 constexpr AudioObjectPropertyAddress DevicesAddress{kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
 constexpr AudioObjectPropertyAddress DefaultOutputAddress{kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
 constexpr AudioObjectPropertyAddress OutputStreamsAddress{kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
-// The nominal rate is a global property, and the device notifies its listeners only under this scope.
+// Only global scope receives nominal rate changes.
 constexpr AudioObjectPropertyAddress SampleRateAddress{kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
 constexpr AudioObjectPropertyAddress SampleRatesAddress{kAudioDevicePropertyAvailableNominalSampleRates, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
 
@@ -77,8 +77,7 @@ AudioDeviceID RefreshDevices(std::vector<std::string> &names, std::string_view r
 
 std::vector<uint32_t> SampleRates(AudioDeviceID device, uint32_t current_rate) {
     const auto ranges = GetPropertyVector<AudioValueRange>(device, SampleRatesAddress, "reading device sample rates");
-    // Discrete devices publish one zero-width range per rate.
-    // For continuous ranges, expose valid conventional rates and the endpoints.
+    // Expose conventional rates and endpoints for continuous ranges and each zero-width range for discrete rates.
     constexpr std::array<uint32_t, 16> ConventionalRates{
         8'000, 11'025, 16'000, 22'050, 24'000, 32'000, 44'100, 48'000,
         64'000, 88'200, 96'000, 128'000, 176'400, 192'000, 352'800, 384'000
@@ -101,8 +100,7 @@ std::vector<uint32_t> SampleRates(AudioDeviceID device, uint32_t current_rate) {
     return result;
 }
 
-// The scheduling group the device's IO thread belongs to, which threads rendering alongside it join.
-// Null when the device publishes none.
+// Return the device I/O thread's scheduling group for render threads to join, or null if unavailable.
 void *DeviceWorkgroup(uint32_t device_object_id) {
     os_workgroup_t workgroup{nullptr};
     UInt32 size = sizeof(workgroup);
@@ -111,7 +109,6 @@ void *DeviceWorkgroup(uint32_t device_object_id) {
     return static_cast<void *>(workgroup);
 }
 
-// Release the caller's DeviceWorkgroup reference.
 void ReleaseWorkgroup(void *workgroup) {
     if (workgroup) os_release(static_cast<os_workgroup_t>(workgroup));
 }
@@ -145,7 +142,6 @@ OSStatus DataCallback(
     return noErr;
 }
 
-// The device reports its nominal rate from a CoreAudio thread, and the main thread follows it.
 OSStatus ReportSampleRate(AudioObjectID device, UInt32, const AudioObjectPropertyAddress *, void *context) noexcept {
     Float64 rate{};
     UInt32 size = sizeof(rate);
@@ -174,7 +170,7 @@ void CloseDevice(AudioDeviceResource &res) {
     res.RenderWorkgroup = nullptr;
 }
 
-// The unit renders at the device's rate, and its stream format is fixed while it is initialized.
+// The initialized unit requires a fixed stream format at the device rate.
 void OpenUnit(AudioDeviceResource &res, AudioDeviceInfo &info, uint32_t sample_rate) {
     const AudioDeviceID device = res.Device;
     const AudioComponentDescription description{kAudioUnitType_Output, kAudioUnitSubType_HALOutput, kAudioUnitManufacturer_Apple, 0, 0};

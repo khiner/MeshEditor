@@ -11,7 +11,7 @@ void RecordBoundaryLoops(const MeshStore &meshes, const MeshPipelines &pipelines
     if (!blocks.Count) return then({});
     auto &scratch = chain.Scratch;
     const uint32_t halfedges = a.FaceCorners.HandleBound(record.FaceCorners), vertices = a.Vertices.HandleBound(record.Vertices);
-    // The four link runs hold the links, then the doubled rank distances and successors once the labels converge, then the output pairs once the ranks do.
+    // Reuse the four link ranges for rank distances and successors after labeling, then output pairs after ranking.
     const auto links = TakeScratch(chain, 4ull * halfedges).Offset;
     auto job = BoundaryLoopsJob{
         .Connectivity = meshes.GetConnectivityRef(id),

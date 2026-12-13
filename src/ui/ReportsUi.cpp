@@ -22,9 +22,8 @@ ImVec4 ColorOf(action::Severity severity) {
 
 constexpr const char *ListId{"##Reports"};
 
-// Draws the newest unread report above and right of `lower_left`, at most `width` wide, and returns whether the mouse is over it.
-// Document errors show in their modal instead.
-// Clicking it marks every report read and opens the list.
+// Return hover state for the newest unread report within width, excluding modal document errors.
+// Click to mark all reports read and open the list.
 bool DrawLine(action::Reports &reports, ImVec2 lower_left, float width) {
     const auto unread = std::span{reports.Log}.subspan(reports.Read) | std::views::reverse;
     const auto found = std::ranges::find_if(unread, [](const auto &report) { return report.Severity != action::Severity::DocumentError; });
@@ -53,7 +52,6 @@ bool DrawLine(action::Reports &reports, ImVec2 lower_left, float width) {
     return hovered;
 }
 
-// Lists every report, newest first, above and right of `lower_left` within `extent`.
 void DrawList(const action::Reports &reports, ImVec2 lower_left, ImVec2 extent) {
     SetNextWindowPos(lower_left, ImGuiCond_Appearing, {0, 1});
     SetNextWindowSizeConstraints({0, 0}, extent);

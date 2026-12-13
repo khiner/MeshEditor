@@ -11,13 +11,12 @@ namespace mtl {
 namespace {
 std::string ErrorText(const NS::Error *error) { return error ? error->localizedDescription()->utf8String() : "unknown"; }
 
-// Returns the binary function of each source, in order.
-// Consecutive sources share one of at most one library per core, and the libraries compile concurrently.
+// Compile consecutive sources concurrently in at most one library per core.
 std::vector<NS::SharedPtr<MTL4::BinaryFunction>> CompilePrograms(const ProgramRegistry &registry, std::span<const std::string *const> sources) {
     const AutoreleaseScope pool;
     const auto count = uint32_t(sources.size());
     const auto library_count = std::min(count, std::max(std::thread::hardware_concurrency(), 1u));
-    // Library l holds sources [first(l), first(l + 1)), and source i defines function `Program{i - first(l)}`.
+    // Library l contains sources [first(l), first(l + 1)) with function `Program{i - first(l)}` for source i.
     const auto first = [&](uint32_t l) { return uint32_t(uint64_t(l) * count / library_count); };
     std::vector<NS::SharedPtr<MTL::Library>> libraries(library_count);
     std::vector<std::string> library_errors(library_count);
@@ -76,7 +75,6 @@ NS::SharedPtr<MTL::VisibleFunctionTable> NewTable(MTL::RenderPipelineState *stat
     return NS::TransferPtr(state->newVisibleFunctionTable(descriptor, MTL::RenderStageFragment));
 }
 
-// Creates the driver's pipeline with every program linked, and its table.
 template<typename P> void Link(const ProgramRegistry &registry, Driver<P> &driver) {
     const AutoreleaseScope pool;
     const auto count = uint32_t(registry.Functions.size());

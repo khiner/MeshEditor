@@ -34,7 +34,7 @@ struct SvgResource::Impl {
     mtl::Texture Image;
 
 private:
-    static constexpr float Scale{1.5}; // Scale factor for rendering SVG to bitmap
+    static constexpr float Scale{1.5};
 };
 
 SvgResource::SvgResource(const mtl::Context &ctx, const std::filesystem::path &path)

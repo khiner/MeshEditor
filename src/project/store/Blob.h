@@ -5,7 +5,7 @@
 #include <span>
 
 namespace store {
-// Byte or native value ownership; release with FreeBlob.
+// Call FreeBlob for both byte and native payloads.
 struct Blob {
     std::byte *Data{};
     uint32_t Size{};

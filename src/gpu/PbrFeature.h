@@ -22,31 +22,30 @@ enum class PbrFeature : uint32_t {
     TraceDiffuse,
     TraceReflections,
     PreparePrimary,
-    // A material in view computes inputs, which the points it shades read from the pattern words.
-    // A hit kernel with PatternResume shades the samples whose first surface the hit driver evaluated.
+    // Read computed material inputs from pattern words.
+    // Resume shading samples after the hit driver evaluates the first surface.
     Patterns,
     PatternResume,
-    // A material samples a texture, and one samples a texture coordinate set other than the first.
-    // A surface decode reads only those sets.
+    // Decode only the texture coordinate sets in use.
     Textures,
     UvSets,
-    // A material reads its textures in a layout other than glTF's: metallic and roughness from different textures, coverage from other than the base color texture's alpha, or another channel than glTF reads.
+    // Enable custom channels for separate metallic and roughness maps, nonstandard coverage sources or channel remapping.
     TextureChannels,
-    // A material holds the OpenPbr model, whose fields read as open_pbr_surface's inputs: the coat's IOR, color and darkening, the base weight, the specular weight and color over the dielectric Fresnel, subsurface light and the transmission color.
+    // Use OpenPbr coat IOR, color and darkening, base weight, specular weight and color over dielectric Fresnel, subsurface light and transmission color.
     OpenPbr,
-    // An OpenPbr material's diffuse lobe has roughness, which the energy-compensated Oren-Nayar lobe shades.
+    // Use energy-compensated Oren-Nayar shading for rough diffuse.
     DiffuseRoughness,
-    // An OpenPbr material's metal has an edge tint, which the F82-tint Fresnel shades.
+    // Use F82-tint Fresnel for tinted metal edges.
     MetalTint,
-    // An OpenPbr material has fuzz, which the Zeltner sheen lobe shades.
+    // Use Zeltner sheen for fuzz.
     Fuzz,
-    // A material's pattern computes its alpha as a read of UDIM tiles, which a ray reads as data.
+    // Read computed UDIM alpha directly during ray tracing.
     TiledAlpha,
-    // A light's light link or shadow link excludes a link cell, which the light loop tests and the light's shadow rays mask.
+    // Exclude link cells in both light evaluation and shadow ray masks.
     LightLinks,
-    // Scene lights cast shadows, which raster shading traces rays for.
+    // Trace scene light shadows in raster shading.
     Shadows,
-    // Raster shading writes the light of sized and area lights with and without shadows apart, for a filter to combine.
+    // Separate shadowed and unshadowed contributions from sized and area lights for filtering.
     FilteredShadows,
     // These two select pipelines on the CPU.
     BoundedAreaShadows,

@@ -41,5 +41,5 @@ inline float3 trs_transform_normal(Transform t, float3 normal) {
     return quat_rotate(float4(t.R), normal / float3(t.S));
 }
 
-// The cofactor matrix of m, which carries normals through m.
+// Transform normals with the cofactor matrix of m.
 inline float3x3 NormalTransform(float3x3 m) { return float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])); }

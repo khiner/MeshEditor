@@ -11,7 +11,6 @@
 #include "state/Registry.h"
 
 namespace {
-// A job over a record's faces, reading its loops and positions and writing its triangles.
 RetessellateFacesJob RecordJob(const MeshStore &meshes, uint32_t id) {
     const auto &a = meshes.Arenas();
     return {
@@ -51,7 +50,7 @@ std::vector<ElementWork> EncodeRetessellation(state::Registry &r, mtl::ComputeCh
         const auto firsts = a.FaceTriangles.Buffer.GetSpan<uint32_t>();
         job.Gpu.ChangedVertices = input.ChangedVertices;
         job.Gpu.Tangents = tangents;
-        // The address runs of the triangles the job rewrites, each run extending the one before it when it continues it.
+        // Coalesce consecutive triangle address ranges.
         std::vector<Range> triangle_ranges;
         const auto add = [&](uint32_t face, uint32_t address) {
             const auto loop = loops[address];
@@ -107,7 +106,7 @@ NewTriangles PlanNewTriangles(const MeshStore &meshes, uint32_t id) {
     const auto &record = meshes.Get(id);
     const auto &a = meshes.Arenas();
     NewTriangles plan{.StoreId = id};
-    // A record without face starts holds only triangles.
+    // Missing face starts imply triangles only.
     if (!record.ConnectivityFaceStarts) return plan;
     const auto loops = a.FaceRanges.Get(a.FaceTriangles.Dense(record.FaceData));
     for (uint32_t face = 0u; face < loops.size(); ++face) {
@@ -139,7 +138,7 @@ void EncodeNewTriangles(state::Registry &r, mtl::ComputeChain &chain, std::span<
         job.Count = uint32_t(plan.Polygons.size());
         polygons.push_back(job);
     }
-    // The polygon jobs read the first-triangle tables the face jobs write.
+    // Populate first-triangle tables before running polygon jobs.
     if (!faces.empty()) RecordJobs(r, chain, faces);
     if (!polygons.empty()) RecordJobs(r, chain, polygons);
 }
@@ -150,7 +149,7 @@ std::vector<ElementWork> EncodeRecordRefresh(state::Registry &r, mtl::ComputeCha
     std::vector<MeshRetessellation> tessellations;
     std::vector<MeshStore::SelectionUpdate> bounds;
     for (const auto id : ids) {
-        // Work without storage covers every vertex handle.
+        // Absent storage covers all vertex handles.
         tessellations.push_back({.StoreId = id, .ChangedVertices = {.Count = meshes.Arenas().Vertices.HandleBound(meshes.Get(id).Vertices)}});
         auto &update = bounds.emplace_back(MeshStore::SelectionUpdate{.StoreId = id});
         update.Blocks[0].assign_range(meshes.GetBlockList(id, Domain::Vertex).Blocks);
@@ -168,7 +167,7 @@ std::vector<ElementWork> EncodePositionRefresh(state::Registry &r, mtl::ComputeC
     std::vector<ElementWork> results(refreshes.size());
     std::vector<uint32_t> every;
     std::vector<size_t> every_at, listed_at;
-    // A record moved over listed vertices refreshes around them, with the neighborhood the host marks.
+    // Mark partial refresh neighborhoods on the host.
     std::vector<MeshRetessellation> tessellations;
     std::vector<LocalNormalWork> normals;
     std::vector<MeshStore::SelectionUpdate> bounds;

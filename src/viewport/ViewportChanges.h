@@ -5,5 +5,5 @@ struct ViewportChanges {
     state::DirtySet InteractionMode, EditMode;
     state::DirtySet TransformPending, TransformEnd;
     state::DirtySet Theme;
-    state::DirtySet View; // The viewports whose workspace values changed.
+    state::DirtySet View;
 };

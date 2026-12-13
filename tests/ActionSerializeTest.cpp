@@ -78,9 +78,9 @@ concept Map = requires { typename T::key_type; typename T::mapped_type; };
 template<class T>
 concept Set = requires { typename T::key_type; } && !Map<T>;
 
-// Writes a distinct value into every member of a payload, so a round trip that drops or defaults a member shows.
-// A variant takes its last alternative and a null owning pointer takes a filled value, since zpp::bits serializes neither a null pointer nor an empty choice.
-// A map nested in MaxMapDepth filled maps stays empty, so a type that holds a map of itself ends.
+// Use distinct member values to detect fields dropped or reset during serialization.
+// Use the last variant alternative and fill owning pointers because zpp::bits requires nonempty choices and non-null pointers.
+// Limit map nesting to MaxMapDepth for recursive types.
 struct Filler {
     static constexpr uint32_t MaxMapDepth{6};
     uint32_t Next{1}, MapDepth{0};
@@ -142,7 +142,7 @@ struct Filler {
     }
 };
 
-// A type inside its own members is fillable when the enclosing evaluation finds it so.
+// Defer recursive member checks to the enclosing type.
 template<class T, class... Outer> constexpr bool FillableIn = [] {
     if constexpr ((std::same_as<T, Outer> || ...)) return true;
     else if constexpr (!requires { sizeof(T); }) return false;
@@ -158,7 +158,7 @@ template<class T, class... Outer> constexpr bool FillableIn = [] {
 }();
 template<class T> constexpr bool Fillable = FillableIn<T>;
 
-// Restores the references a decode follows, which a generic fill leaves dangling.
+// Repair dangling references after generic initialization and before decoding.
 void Repair(Armature &armature) {
     armature.Bones[0].ParentBoneId = InvalidBoneId;
     armature.Bones[1].ParentBoneId = armature.Bones[0].Id;
@@ -190,7 +190,7 @@ const boost::ut::suite ActionSerialize = [] {
         }
     };
 
-    // Each record also appends after a prefix within reserved capacity, leaving the prefix and capacity as they were.
+    // Verify that appending within reserved capacity preserves the prefix and capacity.
     "every recorded component round-trips through its snapshot entry with every member filled"_test = [] {
         constexpr size_t PrefixSize = 1024;
         constexpr auto PrefixByte = std::byte{42};

@@ -2,11 +2,11 @@
 #include "gpu/RayReconstructPushConstants.h"
 #include <metal_stdlib>
 using namespace metal;
-// z: roughness + 2 for glass, + 4 for deferred opaque, + 6 for deferred opaque whose reflection ray also carries its coat or sheen. Negative means inactive.
+// Encode z as roughness plus 2 for glass, 4 for deferred opaque or 6 with coat or sheen on the reflection ray.
+// Negative z marks inactive pixels.
 inline bool RayGuideGlass(float4 guide) { return guide.z >= 2.0f && guide.z < 4.0f; }
 inline bool RayGuideDeferred(float4 guide) { return guide.z >= 2.0f; }
 inline bool RayGuideSharedReflection(float4 guide) { return guide.z >= 6.0f; }
-// The base reflection's roughness of a deferred opaque surface.
 inline float RayGuideBaseRoughness(float4 guide) { return guide.z - (RayGuideSharedReflection(guide) ? 6.0f : 4.0f); }
 inline float RayGuideRoughness(float4 guide) { return guide.z >= 4.0f ? guide.z - 4.0f : RayGuideGlass(guide) ? guide.z - 2.0f :
                                                                                                                 guide.z; }
@@ -16,7 +16,7 @@ inline float RayReflectionWeight(float roughness, float maximum) {
                                                       1.0f - smoothstep(max(0.0f, maximum - 0.1f), maximum, roughness);
 }
 
-// The part of a deferred surface's base reflection that its reflection ray carries under Fast GI, which stores the whole base reflection.
+// Extract the traced part of the full base reflection stored by Fast GI.
 inline float RayFastGiTraced(float roughness, bool reflections, float maximum) { return reflections ? RayReflectionWeight(roughness, maximum) : 0.0f; }
 inline bool RayGuideActive(float4 guide, bool fast_gi, bool reflections, float maximum) {
     return guide.z >= 0.f && (!fast_gi || guide.z < 4.f || (reflections && (RayGuideSharedReflection(guide) || RayReflectionWeight(guide.z - 4.f, maximum) > 0.f)));

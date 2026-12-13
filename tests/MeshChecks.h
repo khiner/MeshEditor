@@ -8,14 +8,13 @@
 
 #include <map>
 
-// Whole-record invariants over a mesh's selection index, render primitives and polygon tessellation.
 namespace test {
 inline std::string Describe(std::span<const vec3> points) {
     std::string text;
     for (const auto p : points) text += std::format("({:g} {:g} {:g}) ", p.x, p.y, p.z);
     return text;
 }
-// The selection roots, hidden sets and bounds of a record agree with a recount over its live elements.
+// Recount live elements to verify selection roots, hidden sets and bounds.
 inline void ExpectSelectionIndex(const MeshStore &meshes, uint32_t id) {
     if (!meshes.Get(id).SelectionSummary.Count) return;
     const Mesh mesh{meshes, id};
@@ -75,7 +74,7 @@ inline void ExpectSelectionIndex(const MeshStore &meshes, uint32_t id) {
     }
 }
 
-// The rendered wires and points match the mesh's loose edges and isolated vertices, and so do the triangles of a record without coarser cluster levels.
+// Compare wires and points with loose edges and isolated vertices and check triangles at the finest level.
 inline void ExpectRenderedGeometry(const MeshStore &meshes, const Mesh &mesh) {
     std::array<uint32_t, 3> expected{mesh.TriangleIndexCount() / 3u, 0u, 0u};
     for (const auto edge : mesh.edges()) expected[1] += !mesh.GetConnectivity().FaceOf(test::Halfedge(mesh, edge));
@@ -89,7 +88,7 @@ inline void ExpectRenderedGeometry(const MeshStore &meshes, const Mesh &mesh) {
     boost::ut::expect(actual == expected) << "rendered" << actual[0] << actual[1] << actual[2] << "elements" << expected[0] << expected[1] << expected[2];
 }
 
-// The face's first `count` render triangles, whose corners are halfedge handles.
+// Triangle corners are halfedge handles.
 inline std::vector<uvec3> RenderTriangles(const MeshStore &meshes, const Mesh &mesh, he::FH face, uint32_t count) {
     const auto &a = meshes.Arenas();
     const auto first = a.FaceTriangles.Get({test::Address(mesh, face), 1u})[0];
@@ -97,7 +96,6 @@ inline std::vector<uvec3> RenderTriangles(const MeshStore &meshes, const Mesh &m
     a.Triangles.ForEachAddressRun(meshes.Get(mesh.GetStoreId()).TriangleData, ElementHandle{first}, count, [&](Range run) { triangles.append_range(a.Triangles.Get(run)); });
     return triangles;
 }
-// Whether the planar loop neither revisits a vertex nor crosses itself.
 inline bool Simple(std::span<const vec3> points, vec3 normal, float extent) {
     const auto n = points.size();
     for (size_t i = 0u; i < n; ++i)
@@ -114,9 +112,8 @@ inline bool Simple(std::span<const vec3> points, vec3 normal, float extent) {
         }
     return true;
 }
-// Every triangle corner is a corner of the face and the triangles' directed edges cancel against the face loop.
-// The triangles of a planar simple face also wind with the face and cover its area exactly once.
-// A face narrower than the triangulation's epsilon is exempt, since each of its triangles is a sliver within that epsilon.
+// Require directed triangle edges to cancel against the face loop and simple planar faces to have consistent winding and single coverage.
+// Exclude faces narrower than the triangulation epsilon because every possible triangle is within that tolerance.
 inline void ExpectPolygonTessellation(const MeshStore &meshes, const Mesh &mesh) {
     for (const auto face : mesh.faces()) {
         std::vector<vec3> points;
@@ -134,7 +131,7 @@ inline void ExpectPolygonTessellation(const MeshStore &meshes, const Mesh &mesh)
             magnitude = std::max({magnitude, std::abs(p.x), std::abs(p.y), std::abs(p.z)});
         }
         const bool planar = length > RelativePrecision * magnitude * extent && height <= 1e-5f * extent && Simple(points, normal, extent);
-        // Areas sum in double, since float rounding of a sliver's cross products exceeds the tolerance of its own area.
+        // Accumulate area in double because float error in thin triangles can exceed the area tolerance.
         const numeric::dvec3 double_normal{normal};
         const auto signed_area = [&](vec3 a, vec3 b, vec3 c) { return Dot(Cross(numeric::dvec3{b} - numeric::dvec3{a}, numeric::dvec3{c} - numeric::dvec3{a}), double_normal); };
         double polygon_area = 0.0;

@@ -17,7 +17,7 @@ CornerClassBatch MeshStore::EncodeCornerClassification(state::Registry &r, mtl::
     CornerClassBatch batch{.Jobs = {chain.Scratch, 2u * uint32_t(requests.size())}};
     auto &jobs = batch.Jobs;
     jobs.Begin();
-    // Dirty and needed block sets index the corner arena's blocks.
+    // Index dirty and required blocks by corner arena block.
     const auto corner_blocks = Buffers.FaceCorners.Capacity() / MeshElementBlockSize;
     for (const auto &request : requests) {
         const auto id = request.StoreId;
@@ -74,7 +74,7 @@ void MeshStore::PlanCornerClassification(state::Registry &r, mtl::ComputeChain &
                                                                                                       uint32_t(CornerClassMode::Mixed);
         record.Classification = complete || uniform == record.Classification ? uniform : uint32_t(CornerClassMode::Mixed);
         DerivedRecords.at(id).NormalRevision = ++NextNormalRevision;
-        // Only a mixed mesh holds sector storage, and a cleared sector resolves its corners to vertex normals.
+        // Only mixed meshes require sectors and cleared sectors use vertex normals.
         if (record.Classification != uint32_t(CornerClassMode::Mixed)) {
             Buffers.CornerSectors.Release(record.CornerSectors);
             Buffers.NormalSectors.Release(record.NormalSectors);

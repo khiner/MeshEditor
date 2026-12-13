@@ -16,7 +16,7 @@ struct GatherContext {
     Scene S;
     constant MotionBlurGatherPushConstants &Pc;
 
-    // View-space depth, negative in front of the camera, so a smaller value is farther away.
+    // View-space depth decreases with distance in front of the camera.
     float LinearDepth(float ndc_depth) const {
         const float4 u = Pc.DepthUnproject;
         return (ndc_depth * u.x + u.y) / max(ndc_depth * u.z + u.w, 1e-8f);

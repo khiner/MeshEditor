@@ -58,8 +58,8 @@ bool SetInteractionMode(state::Registry &r, InteractionMode mode) {
 
     std::vector<state::Entity> converting;
     if (mode == InteractionMode::Edit && !active_is_armature) {
-        // Take bits only for selected meshes without them.
-        // A mesh that has them keeps its remembered selection, converted to the element mode it was stored in otherwise.
+        // Initialize only selected meshes without saved selection.
+        // Preserve existing selections across element mode conversion.
         if (const auto edit_element = r.get<const EditMode>(state::Document).Value; edit_element != Element::None) {
             std::vector<state::Entity> taking;
             for (const auto mesh_entity : flags.Meshes) {

@@ -82,7 +82,6 @@ void UpdateSurfaceRelief(state::Registry &r, state::Entity node_entity, state::E
     const auto *existing = r.try_get<const SurfaceRelief>(node_entity);
     if (!geometry_changed && existing && existing->SourceKey == source_key) return;
 
-    // Lengths stay mesh-local, so one track serves every node instancing it, each sizing it by its own world scale.
     const auto mesh = TryGetMesh(r, mesh_entity);
     const float length_per_uv = mesh ? UvLengthScale(r.Resources.get<const MeshStore>(), GetMeshPipelines(r), *mesh, normal_map->TexCoord) : 0.f;
     const auto key = HashParams(0x2545f4914f6cdd1dull, state::Integral(normal_map->ImageEntity), length_per_uv, normal_map->Scale.x, normal_map->Scale.y);
@@ -93,8 +92,8 @@ void UpdateSurfaceRelief(state::Registry &r, state::Entity node_entity, state::E
         return;
     }
 
-    // The direction is irrational in texel space, so the path covers the map rather than repeating a row.
-    constexpr float Slope = std::numbers::phi_v<float> - 1; // 1/phi, the least well approximated by a ratio of texel counts
+    // An irrational slope in texel space avoids repeating rows.
+    constexpr float Slope = std::numbers::phi_v<float> - 1; // 1/φ minimizes close rational approximations.
     const float dir_x = 1.f / std::sqrt(1 + Slope * Slope), dir_y = Slope * dir_x;
     const vec2 step_uv{dir_x / float(image->Width), dir_y / float(image->Height)};
     const float step_uv_length = Length(step_uv);
@@ -119,7 +118,6 @@ void UpdateSurfaceRelief(state::Registry &r, state::Entity node_entity, state::E
 }
 
 namespace {
-// Sample spacing in m of the track synthesized from a surface's roughness parameters, which is the surface's shortest wavelength.
 float SynthesizedFinishSpacing(const ContactSurface &s) { return FinishTrackSpacing(s.ShortWavelength); }
 
 uint64_t FinishTrackKey(const ContactSurface &s) {
@@ -194,7 +192,7 @@ SideTracks ResolveSideTracks(const state::Registry &r, ModalAudio &m, const Sust
     const uint64_t finish_key = authored ? (memo ? memo->Value : FinishTrackKey(*authored)) : default_key;
     const auto *node_transform = WorldTransformOf(r, node);
     const float node_scale = node_transform ? MeanScale(node_transform->S) : 0.f;
-    // Both tracks are read at the sweep speed, so a sample advances the same surface distance whatever their spacings are.
+    // Both tracks advance the same distance per sample at a given sweep speed.
     const float step = Length(side.SweepVelocity) / sample_rate;
 
     SideTracks out;
@@ -217,7 +215,7 @@ SideTracks ResolveSideTracks(const state::Registry &r, ModalAudio &m, const Sust
                 measured ? MakeProfileTrack(s.Profile, s.SampleSpacing) : SynthesizeRoughness(s.CorrelationLength, s.SpectralSlope, s.ShortWavelength, SynthesizedFinishSpacing(s), TrackSamples)
             );
         });
-        // Unit-height synthesized tracks scale by roughness, and measured profiles keep their height.
+        // Scale only synthesized heights by roughness.
         if (index >= 0) out.Finish = make_track(index, measured ? PooledTrack(surface, index)->Rms : s.Roughness, 1.f);
     }
 
@@ -232,12 +230,11 @@ struct FinishSpec {
     float Correlation{0}, Slope{0}, Sigma{0}, Cutoff{0};
     std::shared_ptr<const RoughnessTrack> Profile;
     float Spacing{0};
-    uint64_t Key{0}; // Content key of that trace, which its numbers do not identify.
+    uint64_t Key{0};
     uint32_t Side{0};
 };
 
-// Slot side*2 holds the finish and slot side*2+1 the mesoscale relief.
-// A zero sigma marks an absent slot.
+// Use slot 2*side for finish and the next for relief with sigma zero for absent slots.
 using FinishSpecs = std::array<FinishSpec, 4>;
 
 SubCutoffRoughness CompositeSubCutoff(const FinishSpecs &specs, float spacing) {
@@ -252,7 +249,7 @@ SubCutoffRoughness CompositeSubCutoff(const FinishSpecs &specs, float spacing) {
         bands[band_count++] = {band.Amplitude, band.Hurst};
         read_width = read_width > 0 ? std::min(read_width, band.MaxWidth) : band.MaxWidth;
     }
-    // Two finishes bear inside one contact, so their bands add in variance there.
+    // Add variances of independent roughness bands.
     double variance = 0, weighted = 0;
     for (uint32_t i = 0; i < band_count; ++i) {
         const auto [amplitude, hurst] = bands[i];
@@ -266,53 +263,50 @@ SubCutoffRoughness CompositeSubCutoff(const FinishSpecs &specs, float spacing) {
 }
 
 struct ResolvedContact {
-    // The contact in this body's own frame, the frame its mode shapes are defined in.
+    // Express contact data in the local frame of the mode shapes.
     struct Side {
-        // Null when the side has nothing to excite.
+        // Use null for a side with no sound model.
         state::Entity ModelEntity{state::Null};
         SamplePointBlend Blend{};
-        vec3 Normal{0}; // Unit contact normal, directed into this body.
-        vec3 SlipDir{0}; // Unit slip direction, which the frictional force acts along.
-        // Direction each surface's geometric force drives this body, one per contact side, signed so the two bodies oppose.
+        vec3 Normal{0};
+        vec3 SlipDir{0};
         std::array<vec3, 2> SweepDir{};
         double Stiffness{0};
         float SpotStiffness{0};
         float StaticPenetration{0};
         float SpringScale{1};
         std::array<SamplePointBlend, MaxSpringBins> SpringBinBlend{};
-        int32_t SweepIndex{-1}; // Moving-load sweep pool slot, negative when disabled.
-        float NoiseRms{0}; // Root of the footprint's slip-turnover force variance at the anchor, N, before the side's spring scale.
-        float NoiseStiffness{0}; // The footprint's bearing stiffness at the same anchor, N/m after the side's scale.
-        // Sweep half-extent in m and inverse pitch inertia in kg^-1 m^-2.
-        // Zero inertia leaves the face flat.
+        int32_t SweepIndex{-1}; // Moving load slot, negative when disabled.
+        float NoiseRms{0};
+        float NoiseStiffness{0};
+        // Inverse pitch inertia (kg⁻¹ m⁻²) of zero prevents tilt.
         float SpringHalfExtent{0};
         float InverseAngularInertia{0};
     };
     std::array<Side, 2> Sides;
     std::array<SideTracks, 2> Tracks;
     ContactTrack Turnover{};
-    double Stiffness{0}; // k in N/m^(3/2), zero for a contact bearing on a bed of asperities.
+    double Stiffness{0}; // N/m^(3/2), zero for a bed of asperities.
     float StaticPenetration{0};
-    float ConformalLength{0}; // u0 = h_rms/Alpha, m. Positive for a contact two faces fix the area of.
-    float DampingFactor{0}; // Hunt-Crossley dissipation per unit approach speed, dimensionless.
-    uint32_t SpotCount{0}; // Asperity cells along the track, and a positive count selects the bed.
+    float ConformalLength{0}; // u0 = h_rms/Alpha (m), positive for face-to-face contact.
+    float DampingFactor{0};
+    uint32_t SpotCount{0};
     float SpotWeight{0};
-    float SpotStiffness{0}; // k of one asperity, N/m^(3/2).
-    float CellSpread{0}; // Spread of asperity heights about their cell's local mean, m.
-    float SurfaceCompliance{1}; // Share of a surface excursion the bed takes, the bulk having taken the rest.
-    float ShearStiffness{0}; // N/m, the patch shear spring the frictional force acts through.
-    float FlankStiffness{0}; // N/m, the oblique-flank micro-slip spring the normal channel acts through.
-    // Zero bins run the single element.
+    float SpotStiffness{0};
+    float CellSpread{0};
+    float SurfaceCompliance{1};
+    float ShearStiffness{0};
+    float FlankStiffness{0}; // Oblique-flank microslip stiffness on the normal channel, N/m.
+    // Use a single element for zero bins.
     uint32_t FlankBins{0};
     std::array<FlankJunctionBin, MaxFlankBins> FlankBin{};
-    float RelaxScale{0}; // N/m^2, the relaxation channel's coefficient, from the contact's second force derivative.
-    // Negative leaves the bed path.
+    float RelaxScale{0}; // From the second derivative of contact force, N/m².
     int32_t SpringIndex{-1};
-    float SpringRate{0}; // Elements the contact advances per output sample.
-    float SlipRate{0}; // Elements the slower surface falls behind the array per output sample.
-    uint32_t SlowSide{0}; // Which surface that is.
-    uint32_t SpringBins{0}; // Distributed-excitation bins across the footprint, zero disabling the channel.
-    // The turnover shot process's geometry, all m.
+    float SpringRate{0};
+    float SlipRate{0};
+    uint32_t SlowSide{0};
+    uint32_t SpringBins{0}; // Zero disables distributed excitation.
+    // All turnover dimensions in meters.
     float JunctionSpacing{0};
     float JunctionTransit{0};
     float FootprintLength{0};
@@ -327,7 +321,7 @@ void ReadTurnoverNoise(ResolvedContact::Side &side, const SurfaceAudioState &s, 
 }
 
 constexpr double MinContactSamples{6};
-// The expected maximum closing rate the stiffness cap is sized at, their simulation value, m/s.
+// Expected maximum closing speed (m/s) for the stiffness cap.
 constexpr double MaxImpactSpeed{0.5};
 
 ResolvedContact ResolveContact(const state::Registry &r, ModalAudio &m, const SustainedContact &c, const std::array<ContactNodes, 2> &nodes, const SurfaceSoundControls &controls) {
@@ -426,7 +420,7 @@ ResolvedContact ResolveContact(const state::Registry &r, ModalAudio &m, const Su
             m4 += curvature * curvature;
         }
         const double peak_density = m2 > 0 ? std::sqrt(m4 / m2) / (2 * std::numbers::pi) : 0.0;
-        // Both surfaces contribute to the gap independently, so their curvatures and heights add in quadrature.
+        // Combine heights and curvatures in quadrature for independent surfaces.
         const auto over_finishes = [&](auto &&per_track) {
             double total = 0;
             for (const auto &tracks : out.Tracks) {
@@ -525,7 +519,6 @@ ResolvedContact ResolveContact(const state::Registry &r, ModalAudio &m, const Su
                     if (i % 2 == 0) min_correlation = std::min(min_correlation, specs[i].Correlation);
                     sigma2 += double(specs[i].Sigma) * specs[i].Sigma;
                 }
-                // Elements of a quarter correlation length.
                 const auto element_columns = std::max(uint32_t(std::round(min_correlation / (4 * spacing))), 1u);
                 const double engagement_max = 6 * std::sqrt(sigma2);
                 const auto sub_cutoff = CompositeSubCutoff(specs, spacing);
@@ -545,7 +538,7 @@ ResolvedContact ResolveContact(const state::Registry &r, ModalAudio &m, const Su
                     specs[1].Correlation, specs[1].Slope, specs[1].Sigma, specs[1].Cutoff,
                     specs[2].Correlation, specs[2].Slope, specs[2].Sigma, specs[2].Cutoff,
                     specs[3].Correlation, specs[3].Slope, specs[3].Sigma, specs[3].Cutoff, spacing,
-                    // A trace's numbers are read off it and do not identify it, so its content key joins them.
+                    // Include the content key to distinguish traces with identical statistics.
                     specs[0].Key, specs[1].Key, specs[2].Key, specs[3].Key,
                     inv_modulus, curv_bucket, reach_width, rows, columns, strip_realizations
                 );
@@ -662,7 +655,7 @@ ResolvedContact ResolveContact(const state::Registry &r, ModalAudio &m, const Su
                         }
                         std::vector<ElementSummits> gathered(workers);
                         std::vector<std::vector<float>> crest_gather(workers);
-                        // Each side's crests gather before the fields compose, and merge in worker order.
+                        // Gather each side's crests before combining fields.
                         std::vector<std::array<std::vector<float>, 2>> side_crests(workers);
                         const auto run_gather = [&](bool crests_only) {
                             const auto gather = [&, crests_only](uint32_t w, std::span<const float> field) {
@@ -679,7 +672,7 @@ ResolvedContact ResolveContact(const state::Registry &r, ModalAudio &m, const Su
                                     for (uint32_t rep = next++; rep < strip_realizations; rep = next++) {
                                         if (direct) {
                                             auto patch = SynthesizeRoughnessPatch(drawn[only].Correlation, drawn[only].Slope, drawn[only].Cutoff, spacing, columns, rows, rep);
-                                            // One addition to zero per sample matches the summed path's signed zeros.
+                                            // Add to zero to match signed zeros after summation.
                                             for (float &h : patch.Heights) h = 0.f + drawn[only].Sigma * h;
                                             gather(w, patch.Heights);
                                             continue;
@@ -922,8 +915,7 @@ ResolvedContact ResolveContact(const state::Registry &r, ModalAudio &m, const Su
         const float anchor = out.Sides.front().StaticPenetration;
         const uint32_t stride = std::max(set.Springs.Count() / 512, 1u);
         const auto [moments, sampled] = SpringFlankSum(set, anchor, stride);
-        // Whole-contact moments scale by the ribbon strip count.
-        // The width they divide into does not, being their ratio over the same sampled elements.
+        // The strip count scales total moments and cancels in their ratio for width.
         const double modulus = sampled > 0 ? strips * moments.Modulus / sampled : 0;
         const double bearing_stiffness = sampled > 0 ? strips * moments.Stiffness / sampled : 0;
         if (bearing_stiffness > 0 && bound_area > 0 && inv_modulus > 0) {
@@ -1060,7 +1052,7 @@ ResolvedContact ResolveContact(const state::Registry &r, ModalAudio &m, const Su
                         table->NoiseStiffness = float(anchored.Stiffness * window / count);
                         return table;
                     });
-                    // The rowless table is built at unit scale, so the side applies its own.
+                    // Apply each side's scale to the unit-scale table.
                     ReadTurnoverNoise(side, surface, index, side.SpringScale);
                 }
             }
@@ -1115,8 +1107,7 @@ std::optional<VoiceSet::Voice> BuildContactVoice(ModalAudio &m, const SustainedC
             .JunctionSpacing = resolved.JunctionSpacing,
             .JunctionTransit = resolved.JunctionTransit,
             .FootprintLength = resolved.FootprintLength,
-            // Slots 0 and 1 hold microscale finish, and slots 2 and 3 hold mesoscale relief.
-            // Both voices list them in the same order, so the two read one surface at one position.
+            // Use identical track indices for both voices to sample each surface at the same position.
             .Tracks = {
                 resolved.Tracks[0].Finish,
                 resolved.Tracks[1].Finish,
@@ -1171,13 +1162,13 @@ void SurfaceUpdateContacts(state::Registry &r) {
             const auto mesh_e = r.get<const ObjectGeometry>(node).Entity;
             const bool geometry_changed = mesh_edits.contains(mesh_e);
             if (!geometry_changed && !surface_edits.contains(node) && !material_edits.contains(mesh_e)) continue;
-            // Direct write outside Apply, derived from the node's surface and its mesh's coordinates.
+            // Derived from the surface and mesh coordinates.
             UpdateSurfaceRelief(r, node, mesh_e, geometry_changed);
         }
     }
     for (const auto node : surface_edits) {
         if (!r.valid(node)) continue;
-        // Direct write outside Apply of a memo derived from the surface.
+        // Derived from the surface.
         if (const auto *s = r.try_get<const ContactSurface>(node)) r.emplace_or_replace<SurfaceFinishKey>(node, FinishTrackKey(*s));
         else r.remove<SurfaceFinishKey>(node);
     }

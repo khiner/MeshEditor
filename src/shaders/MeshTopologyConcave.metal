@@ -84,7 +84,7 @@ struct ConcaveFace {
         for (uint i = 0u; i < 4u; ++i) if (edges[i] != InvalidOffset) Set(edges[i], Beauty(edges[i], true), true);
     }
     uint Root(uint face) {
-        // Length holds union-find parents until the final loop count.
+        // Reuse Length for union-find parents until the final count.
         while (Plan.Length[face] != face) {
             Plan.Length[face] = Plan.Length[Plan.Length[face]];
             face = Plan.Length[face];
@@ -115,9 +115,8 @@ inline ConcaveFace TopoConcaveFace(FaceSplitPolygons plan, uint n, float3 normal
 }
 
 // Whether face f splits: a selected face of over three corners with a concave corner about a nonzero normal.
-// Writes its plan and its concave corners.
 inline bool TopoConcaveSplits(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
-    // Blender's connect_verts_concave: triangulate, beautify, then join long diagonals first, leaving diagonals between original concave corners last.
+    // Match Blender connect_verts_concave by triangulating, beautifying and joining longest diagonals first, with concave pairs last.
     const uint2 range = ctx.SrcFaceRange(job, f);
     const uint n = range.y - range.x;
     if (!ctx.SrcSelectedFace(job, f) || n <= 3u) return false;
@@ -146,7 +145,6 @@ inline auto TopoConcaveTriangles(TopoContext ctx, device const MeshTopologyJob &
     };
 }
 
-// The faces and corners of a triangulated split face after beautifying and joining its triangles.
 inline uint3 TopoConcaveCount(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
     const uint2 range = ctx.SrcFaceRange(job, f);
     const uint n = range.y - range.x;

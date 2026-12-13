@@ -17,9 +17,9 @@
 #include "viewport/Viewport.h"
 
 namespace {
-// The frame's gesture, which is open while it has no actions.
+// An empty action list indicates an open gesture.
 std::optional<std::pair<std::vector<action::Action>, action::Phase>> Emitted;
-// The posted actions, each applied and committed as its own history step.
+// Commit each posted action separately.
 std::vector<action::Action> Steps;
 bool CommitRequested = false, CancelRequested = false;
 
@@ -54,7 +54,7 @@ void Cancel() { CancelRequested = true; }
 
 namespace project {
 struct OpenStep {
-    std::vector<action::Action> Actions; // The actions the open gesture has recorded
+    std::vector<action::Action> Actions;
     std::optional<EditDraft> Draft;
 };
 
@@ -62,7 +62,7 @@ namespace {
 auto Kind(const action::Action &a) {
     return std::pair{a.index(), std::visit([](const auto &domain) { return domain.index(); }, a)};
 }
-// Whether a staged action continues the previous step's action: the same kind, and for an update the same field of the same target.
+// Continuations require the same action kind and, for updates, the same target and field.
 bool Continues(const action::Action &a, const action::Action &previous) {
     if (Kind(a) != Kind(previous)) return false;
     return std::visit([&](const auto &domain) {
@@ -94,14 +94,13 @@ bool ContinuesSelection(const action::Action &a) {
         Is<action::selection::ApplyBoxSelect>(a) || Is<action::selection::SelectAll>(a) || Is<action::selection::DeselectAll>(a) || Is<action::view::SetEditMode>(a);
 }
 
-// Whether the action names a Derived entity.
 bool NamesDerived(action::Action &a) {
     bool derived = false;
     state::ForEachEntity(a, [&](state::Entity e) { derived |= e != state::Null && state::IsDerived(e); });
     return derived;
 }
 
-// The output archive takes a mutable reference, since zpp aggregate reflection mis-encodes a const aggregate.
+// Pass a mutable reference to avoid incorrect zpp encoding of const aggregates.
 std::vector<std::byte> Encode(std::vector<action::Action> &recorded_actions) {
     std::vector<std::byte> bytes;
     if (!recorded_actions.empty()) zpp::bits::out{bytes}(recorded_actions).or_throw();
@@ -141,7 +140,7 @@ std::expected<std::vector<std::string>, std::string> ReferencedAssets(const stor
     return std::vector<std::string>{found.begin(), found.end()};
 }
 
-// Moves the current frame to `frame` and settles it there, then sets the playback frame, as an action's recorded inputs set them before it applies.
+// Evaluate the recorded frame before setting the playback frame to match action input order.
 void SettleRecordedFrame(Project &session, int frame, float playback_frame) {
     auto &r = session.R;
     if (r.get<const TimelinePlayback>(state::Document).CurrentFrame != frame) {
@@ -184,7 +183,7 @@ std::expected<void, std::string> RunRecorded(Project &session, store::History &s
         }
         frame.DeltaTime = inputs.DeltaTime;
         frame.FixedFrameStep = inputs.FixedFrameStep;
-        // An unstaged action after staged ones applies once their gesture has ended, as it did when recorded.
+        // Finish the staged gesture before replaying an unstaged action.
         if (staged && !inputs.Staged) session.EndGesture(EventPass::Settle);
         staged = inputs.Staged;
         frame.GestureOpen = staged;
@@ -200,8 +199,8 @@ std::expected<void, std::string> RunRecorded(Project &session, store::History &s
     if (messages.size() != errors) return std::unexpected{messages[errors]};
     return {};
 }
-// Returns the live state to the state the last recorded action left, which playback cooked graphs on without recording, and settles the current frame on it as a replay settles an action's frame.
-// Playback changed only the cooks of the graphs, so the modal solves, the posted steps and the interaction state stay.
+// Restore the last recorded state and reevaluate the current frame as in replay.
+// Only graph outputs changed during playback, so preserve modal solves, posted steps and interaction state.
 void ReturnToRecorded(Project &session) {
     auto &r = session.R;
     auto base = *std::exchange(session.PlaybackBase, std::nullopt);
@@ -215,14 +214,13 @@ void ReturnToRecorded(Project &session) {
     KeepModalSolves(r, epoch);
     SettleRecordedFrame(session, frame, playback_frame);
 }
-// Playback cooks graphs that read the frame without recording, on the state the last recorded action left, which the next recorded action returns to.
+// Evaluate frame-dependent graphs during playback without recording changes to the base state.
 void PinPlaybackBase(Project &session) {
     if (!session.PlaybackBase && session.R.get<const TimelinePlayback>(state::Document).Playing && !session.R.view<const graph::TimeReads>().empty()) session.PlaybackBase = session.History.Pin();
 }
-// Captures the workspace before each recorded action, then applies it.
 bool Record(Project &session, std::span<action::Action> actions, EventPass pass, bool staged = false) {
     auto recordable = actions | std::views::filter([](const auto &a) { return action::IsRecordable(a); });
-    // Actions the history does not record apply on the playback base as playback does.
+    // Apply unrecorded actions against the playback base.
     if (recordable.empty()) PinPlaybackBase(session);
     else if (session.PlaybackBase) ReturnToRecorded(session);
     if (staged && !session.GestureBase && !recordable.empty()) {
@@ -231,11 +229,11 @@ bool Record(Project &session, std::span<action::Action> actions, EventPass pass,
     }
     const bool same_kind = staged && session.StageFirst && std::ranges::equal(recordable, std::span{session.Recorded->Actions}.subspan(*session.StageFirst), Continues);
     const bool single = actions.size() == 1;
-    // A replacing step that applies again from the gesture's base reaches the state its recorded actions reach.
-    // Any other replacing step leaves a state they alone may not reach, which the commit replaces with the state they reach.
+    // Repeating from the gesture base reproduces the recorded state.
+    // Reevaluate other replacements at commit to remove dependencies on superseded actions.
     const bool reapplies = same_kind && (!single || (action::IsPreview(actions.front()) && !action::PatchesPreview(actions.front())));
     const bool replaces = same_kind && !(reapplies && *session.StageFirst == session.GestureStart);
-    // The live state before the first such step is the state the recorded actions reach, so only the cooks from that step on can depend on replaced cooks.
+    // Only subsequent evaluations can depend on the first replaced result.
     if (replaces && !session.Replaced) ClearCookDependence(session.R);
     session.Replaced |= replaces;
     if (same_kind && (!single || action::IsPreview(actions.front()))) {
@@ -276,7 +274,7 @@ bool Record(Project &session, std::span<action::Action> actions, EventPass pass,
             break;
         }
         if (!keep) continue;
-        // A recorded action names no Derived entity, since a replay starts from a document that holds none.
+        // Replay starts without Derived entities, so recorded actions must use document identities.
         assert(!NamesDerived(a));
         if (!recorded) {
             session.ResizeRecorded(first);
@@ -291,9 +289,8 @@ bool Record(Project &session, std::span<action::Action> actions, EventPass pass,
     return recorded;
 }
 bool Record(Project &session, action::Action a, EventPass pass, bool staged = false) { return Record(session, std::span{&a, 1}, pass, staged); }
-// Applies the actions and commits them as one history step, after finishing any open gesture.
-// `keys` also keys the animated properties the step changed, as a user's commit does.
-// Returns the committed node, or the present node when nothing was recorded or a selection edit stays open.
+// Finish the open gesture and commit these actions together, optionally keying changed properties.
+// Return the current node if nothing was recorded or a selection edit remains open.
 std::optional<uint32_t> Step(Project &session, std::span<action::Action> actions, EventPass pass, std::string label, bool keys) {
     auto &r = session.R;
     if (r.all_of<graph::SelectionEditing>(state::Document) && std::ranges::any_of(actions, [](const auto &a) { return !ContinuesSelection(a); })) session.FinishGesture(EventPass::Settle);
@@ -306,7 +303,6 @@ std::optional<uint32_t> Step(Project &session, std::span<action::Action> actions
     session.ReleaseGesture();
     return committed;
 }
-// Applies the posted steps and returns whether there were any.
 bool ApplyPosted(Project &session, EventPass pass) {
     auto steps = std::exchange(Steps, {});
     for (auto &a : steps) {
@@ -366,7 +362,7 @@ bool Project::Begin(const std::filesystem::path &dir) {
     FinishSourceStates(R);
     EndCookStep(R);
     const bool editable = Editable(Recorded->Actions);
-    // Every state the document refers to resolves in the new history.
+    // Ensure all referenced states resolve in the new history.
     const auto states = DocumentStates(R);
     const bool begun = History.Begin(dir, Encode(Recorded->Actions), std::exchange(RecordedWorkspaces, {}), states);
     ResizeRecorded(0);
@@ -447,7 +443,7 @@ void Project::RecordKeys() {
 }
 uint32_t Project::Commit(std::string label, std::optional<uint32_t> replace) {
     if (!Recorded->Actions.empty() && Is<action::nodes::EditSelection>(Recorded->Actions.front())) label = "Edit selection";
-    // The step's new Source nodes take the state it ends with, which the node it commits records.
+    // New Source nodes reference the state recorded at the end of this step.
     FinishSourceStates(R);
     EndCookStep(R);
     R.Resources.get<MeshStore>().IndexHistory();
@@ -487,7 +483,7 @@ void Project::FinishGesture(EventPass pass, bool keep_selection) {
         std::string label;
         for (const auto &name : names) label += (label.empty() ? "" : ", ") + name;
         StageFirst.reset();
-        // A gesture whose steps replaced earlier steps, and whose cooks since then depended on the cooks before them, commits what its recorded actions reach from its base, as a replay does.
+        // Replay from the gesture base if evaluation depended on a replaced step.
         if (Replaced && CooksDependOnEarlierCooks(R) && History.Restore(*GestureBase)) {
             const auto actions = Decode(Encode(Recorded->Actions)).value();
             (void)RunRecorded(*this, History, std::span{actions}.subspan(GestureStart), std::span{RecordedWorkspaces}.subspan(GestureStart));
@@ -514,7 +510,7 @@ void Project::RestageDraft() {
         GestureStart = Recorded->Actions.size();
     }
     ResizeRecorded(GestureStart);
-    // The run takes a copy so the draft keeps its values for the next change.
+    // Copy actions to preserve draft values across edits.
     auto recorded_actions = Decode(Encode(Recorded->Draft->RecordedActions)).value();
     const auto workspaces = History.WorkspacesOf(History.Nodes[Recorded->Draft->Node]);
     if (!RunRecorded(*this, History, recorded_actions, workspaces)) {

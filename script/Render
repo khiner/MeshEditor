@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-# Regenerates the committed render corpus from Empty, Default, examples, MaterialX sample stages, audio samples, external glTF samples, and USD stages.
-# Persistent headless workers consume a shared --render-queue and clear the scene between jobs.
-# A scene fails when the app reports a failure, its worker exits nonzero or times out on it, its log holds a recorder failure, or it writes no image or video.
-# Use --out for a separate result tree, --app-args for additional application flags, and JOBS for worker count.
+# Regenerate the committed corpus with persistent headless workers that clear the scene between jobs on a shared --render-queue.
+# App or recorder errors, worker failures, timeouts and missing images or videos count as failures.
+# Use --out for a separate directory, --app-args for application flags and JOBS for the worker count.
 from __future__ import annotations
 
 import argparse
@@ -22,12 +21,11 @@ import time
 ScriptDir = Path(__file__).resolve().parent
 CorpusDir = Path("render")
 Exe = "./build/MeshEditor"
-SceneTimeoutSecs = 120  # Catches hangs. Renders are GPU-paced, not real-time, and parallel renders contend for the GPU.
+SceneTimeoutSecs = 120  # Allow for GPU contention between workers when detecting hangs.
 GltfRoots = [Path("external/glTF-Sample-Assets"), Path("external/glTF_Physics")]
 # Exclude glTF_Physics conformance tests and duplicate binary or embedded variants.
 ExcludedDirs = ("/glTF_Physics/tests/", "/glTF-Binary/", "/glTF-Embedded/")
-# USD stages that render as OpenUSD's Storm renders them under the same lights, each with the flags it loads with.
-# A stage whose timeline runs long ends its capture after a few seconds.
+# Use stages that match OpenUSD Storm under the same lighting and limit long animations to a few seconds.
 UsdStages = [
     (Path("external/usd-assets/full_assets/OpenChessSet/chess_set.usda"), []),
     (Path("external/usd-assets/full_assets/UsdCookie/UsdCookie.usdz"), []),
@@ -45,7 +43,7 @@ UsdStages = [
     (Path("external/usd-museum/tour.usda"), ["--timeline-end", "3"]),
 ]
 
-# A scene's output base, the arguments that load it, and the flags that capture it, or none for its corpus artifacts.
+# Output base, scene arguments and optional capture flags for the corpus.
 Scene = tuple[Path, list[str], list[str]]
 
 
@@ -80,10 +78,9 @@ def discover_scenes() -> list[tuple[Path, list[str]]]:
     for root in GltfRoots:
         if found := scene_files(root): files += found
         else: print(f"WARNING: '{root}' has no glTF samples (run: git submodule update --init {root}). Skipping it.", file=sys.stderr)
-    # Render one variant when a directory contains both glTF and GLB files.
     by_out = {}
     for p in sorted(files): by_out.setdefault(p.with_suffix(""), p)
-    # Each stage renders into a directory of its own, since several stages can share a directory.
+    # Give each stage its own output directory because stages can share a source directory.
     return scenes + [(out, [str(p)]) for out, p in by_out.items()] + [(p.with_suffix("") / p.stem, [str(p), *flags]) for p, flags in UsdStages if p.is_file()]
 
 
@@ -184,7 +181,6 @@ def main() -> None:
     scenes = overlay_scenes(render_dir)
     if not args.overlays_only:
         scenes += [(render_dir / out, scene_args, []) for out, scene_args in discover_scenes()]
-    # Schedule measured expensive scenes first.
     scenes.sort(key=lambda s: committed_bytes(render_dir, s[0]), reverse=True)
     for out, scene_args, flags in scenes: prepare_leaf(out, scene_args, [*flags, *extra_args])
     print(f"Rendering corpus into {render_dir}/ ({len(scenes)} cases, {jobs} headless workers)...")

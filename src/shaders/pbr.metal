@@ -1,4 +1,3 @@
-// Fast math that keeps Inf and NaN semantics.
 #pragma METAL fp math_mode(relaxed)
 #include "PbrLighting.h"
 #include "gpu/FragmentList.h"
@@ -9,24 +8,24 @@ struct PbrSampledLight {
 };
 
 // Scene lights with their shadows, and image-based lighting of a rasterized surface, in a fragment or at a listed fragment.
-// A filtered surface under filtered shadows leaves its sized and area lights out of its color, and sets `sampled` to their light.
+// Write sized and area light separately to sampled for shadow filtering.
 template<bool Filtered, bool Fragment>
 inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread RayScene &rays, uint topology, float2 point_coord, thread PbrSampledLight &sampled) {
     sampled = {};
     float4 base_color, unlit;
     if (ShadeUnlit<Fragment, true>(scene, view, ctx, topology, point_coord, base_color, unlit)) return unlit;
-    // A listed fragment without coverage adds nothing to its pixel's layers, so it shades no light.
+    // Skip lighting for fragments with zero coverage.
     if constexpr (!Fragment)
         if (base_color.a <= 0.0f && scene.Materials(view.MaterialSlot)[ctx.In.MaterialIndex].AlphaMode != MaterialAlphaMode::Mask) return float4(0.0f);
     const PbrClosure cl = EvaluatePbrMaterial<Fragment>(scene, view, ctx, base_color, ctx.LightLut);
     const PbrAreaTerms area = AreaTerms(view, cl, ctx.LightLut);
     const bool filter = Filtered && FilterShadows;
     // A frame binds an acceleration structure only for a scene with an instance to hit.
-    // A helper thread's light feeds no derivative, so it traces no shadow ray.
+    // Skip helper shadow rays because derivatives exclude their lighting.
     bool helper = false;
     if constexpr (Fragment) helper = simd_is_helper_thread();
     const bool shadows = EnableShadows && view.RayInstanceCount != 0u && !helper;
-    // Once the mean holds every refinement frame's shadowed light, a filtered surface traces no sized or area light.
+    // Stop tracing sized and area lights after the final refinement sample.
     const bool sample = !filter || view.ShadowSampleWeight > 0.0f;
     float2 shadow_noise{};
     if (shadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(view)) shadow_noise = ctx.LightLut.read(uint2(ctx.In.Position.xy) % 64u, 0u).xy;
@@ -52,15 +51,14 @@ inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view
     return color;
 }
 
-// The arguments shadow rays trace a raster fragment's scene with, which a frame binds when its scene lights cast shadows.
+// Bind raster shadow-ray arguments for frames with shadow-casting scene lights.
 #define RASTER_RAY_ARGS instance_acceleration_structure acceleration [[buffer(5), function_constant(EnableShadows)]], device const RayTracingInstance *instances [[buffer(6), function_constant(EnableShadows)]], RayIntersections intersections [[buffer(BufferIndex_Intersections), function_constant(EnableShadows)]], texture2d_array<float> light_lut [[texture(15)]]
 #define RASTER_RAYS \
     RayScene { acceleration, instances, intersections, nullptr, light_lut }
 
-// The arguments of a fragment that shades the surface the visibility image holds at its pixel.
 #define VISIBILITY_FRAGMENT_ARGS QuadVaryings quad [[stage_in]], texture2d<uint, access::read> visibility [[texture(0)]], SCENE_ARGS, constant VisibilityShadingPushConstants &pc [[buffer(BufferIndex_PushConstants)]], RASTER_RAY_ARGS
 
-// Shades a decoded surface whose pattern's words start at `pattern_word`, and sets `normal` to its geometric normal.
+// Shade the surface at pattern_word and return its geometric normal through normal.
 template<bool Filtered, bool Fragment>
 inline float4 ShadeDecoded(const thread Scene &scene, const thread DecodedSurface &decoded, uint pattern_word, const thread RayScene &rays, thread PbrSampledLight &sampled, thread float3 &normal) {
     PbrContext ctx{scene, decoded.V};
@@ -72,7 +70,7 @@ inline float4 ShadeDecoded(const thread Scene &scene, const thread DecodedSurfac
     return ShadeRaster<Filtered, Fragment>(scene, scene.View, ctx, rays, topology, decoded.PointCoord, sampled);
 }
 
-// Shades the surface the visibility image holds at the pixel, and sets `normal` to its geometric normal.
+// Set normal to the geometric normal.
 template<bool Filtered>
 inline float4 ShadeVisibility(float2 pixel, texture2d<uint, access::read> visibility, const thread Scene &scene, constant VisibilityShadingPushConstants &pc, const thread RayScene &rays, thread PbrSampledLight &sampled, thread float3 &normal) {
     constant SceneViewUBO &view = scene.View;
@@ -87,8 +85,8 @@ fragment float4 PbrVisibilityFragment(VISIBILITY_FRAGMENT_ARGS) {
     return ShadeVisibility<false>(quad.Position.xy, visibility, Scene{bindless, view, theme, workspace}, pc, RASTER_RAYS, sampled, normal);
 }
 
-// A surface whose sized and area lights the shadow filter combines: its color without them, the mean of their shadowed light over the refinement frames, and their unshadowed light.
-// The two lights' alphas hold the octahedral coordinates of the surface's geometric normal.
+// Separate surface color from sized and area light and store mean shadowed and current unshadowed contributions.
+// Pack octahedral geometric normals into the two light alpha channels.
 struct FilteredSurface {
     float4 Color [[color(0)]];
     float4 Shadowed [[color(1)]];
@@ -105,7 +103,7 @@ fragment FilteredSurface PbrVisibilityFilteredFragment(VISIBILITY_FRAGMENT_ARGS,
     return {color, float4(mean, encoded.x), float4(sampled.Unshadowed, encoded.y)};
 }
 
-// Shades each fragment the lists hold at its triangle's surface under its pixel, and replaces its entry's pixel with its color premultiplied by its alpha.
+// Replace listed fragment pixel indices with premultiplied colors at the triangle surface under the pixel.
 // A fragment without coverage stores a negative alpha.
 kernel void PbrTransparentShade(uint entry [[thread_position_in_grid]], SCENE_ARGS, constant VisibilityShadingPushConstants &pc [[buffer(BufferIndex_PushConstants)]], RASTER_RAY_ARGS) {
     device uint *words = BindlessBufferMutable(uint, bindless, view.FragmentListSlot);

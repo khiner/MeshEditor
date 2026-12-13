@@ -7,7 +7,7 @@
 #include "mesh/ElementAttributeView.h"
 #include "mesh/Mesh.h"
 
-// Borrows current base shading sources, indexed by arena address, and the record's layers, indexed by its handles, and resolves the record's polygon corners.
+// Borrow base shading by arena address and layer data by record handle.
 struct CornerNormalView {
     uint32_t ClassMode{uint32_t(CornerClassMode::UniformVertex)};
     std::span<const uint32_t> CornerVertices;
@@ -19,8 +19,7 @@ struct CornerNormalView {
     ElementAttributeView<NormalSector> NormalSectors;
     ElementAttributeView<CustomNormal> CustomNormals;
 
-    // The normal of one of the record's corners, whose handles the connectivity resolves to the spans' arena addresses.
-    // A packed soup without connectivity indexes its uniform vertex normals by handle.
+    // Resolve corner handles through connectivity and use packed vertex handles directly for soups.
     vec3 operator[](uint32_t corner) const {
         const bool mixed = ClassMode == uint32_t(CornerClassMode::Mixed);
         const bool uniform_face = ClassMode == uint32_t(CornerClassMode::UniformFace);
@@ -35,7 +34,7 @@ struct CornerNormalView {
         if (offset.x >= 0.f) normal = DecodeNormalOffset(offset, Frame(corner, normal));
         return normal;
     }
-    // The frame of one of the record's polygon corners about its derived normal, which its custom normal offset is relative to.
+    // Return the frame for custom offsets around the derived corner normal.
     CornerNormalFrame Frame(uint32_t corner, vec3 normal) const {
         const Mesh::HH h{corner};
         const auto position = [&](Mesh::HH at) { return Vertices[Connectivity.VertexAddress(CornerVertices[Connectivity.HalfedgeAddress(*at).Value()]).Value()].Position; };

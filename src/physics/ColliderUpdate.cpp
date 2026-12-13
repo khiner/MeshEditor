@@ -126,7 +126,7 @@ std::optional<ColliderShape> DeriveColliderShape(const state::Registry &r, state
 void RederiveColliders(state::Registry &r, std::span<const state::Entity> entities) {
     const auto &meshes = r.Resources.get<const MeshStore>();
     for (const auto e : entities) {
-        // An entity with a base takes its collider from its base through publication.
+        // Publication propagates a base collider to its instances.
         const auto *cs = r.BaseOf(e) == state::Null ? r.try_get<const ColliderShape>(e) : nullptr;
         if (!cs) continue;
         const auto mesh = TryGetMesh(r, ColliderMesh(r, e, *cs));

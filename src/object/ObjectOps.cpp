@@ -23,7 +23,6 @@
 #include "viewport/ViewportEvents.h"
 
 namespace {
-// Unlinks each node and its armature's bones, and makes their children roots.
 void ClearRelationships(state::Registry &r, std::span<const state::Entity> entities) {
     const auto unlink = [&](state::Entity e) {
         for (const auto child : Children{&r, e} | std::ranges::to<std::vector>()) SetParent(r, child, state::Null);
@@ -105,7 +104,7 @@ void ProcessObjectRemovals(state::Registry &r) {
         std::erase_if(removed, [&](state::Entity e) { return !r.valid(e); });
         r.destroy(removed);
     }
-    // A destroyed pose state leaves the meshes skinned to its armature undeformed.
+    // Removing pose state restores undeformed meshes for that armature.
     if (!pending->DeformRanges.empty()) {
         for (const auto [_, geometry, modifier] : r.view<const ObjectGeometry, const ArmatureModifier>().each()) {
             if (!r.valid(modifier.ArmatureObjectEntity) || !r.all_of<ArmaturePoseState>(modifier.ArmatureObjectEntity)) r.emplace_or_replace<MeshLayoutDirty>(geometry.Entity);

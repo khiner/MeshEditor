@@ -4,7 +4,6 @@
 
 #include <filesystem>
 
-// Profiling is compiled in when the build defines PROFILE_BUILD.
 namespace profile {
 #ifdef PROFILE_BUILD
 inline bool Enabled{false};
@@ -22,14 +21,12 @@ void BeginCpu(std::string_view name);
 void EndCpu();
 void RecordCounter(std::string_view name, double value);
 
-// Resolve timing from a completed command's feedback.
 void Resolve(const mtl::Completion &);
 // Clear samples while no scope or recording is active.
 void ClearStats();
 void ReportCpuPhase(std::string_view title);
 void Report();
 
-// Time CPU work and GPU waits for this scope.
 struct CpuScope {
     CpuScope(std::string_view name) { BeginCpu(name); }
     ~CpuScope() { EndCpu(); }

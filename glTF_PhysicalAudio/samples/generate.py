@@ -28,16 +28,14 @@ def selected(name):
     return not Only or any(o in name for o in Only)
 
 
-# Ceramic matches the specification example; steel provides ultrasonic modes and distinct Rayleigh damping.
+# Ceramic matches the specification example and steel adds ultrasonic modes with distinct Rayleigh damping.
 CERAMIC = {"name": "Ceramic", "density": 2700, "youngsModulus": 7.2e10, "poissonRatio": 0.19, "alpha": 6, "beta": 1e-7}
 STEEL = {"name": "Steel", "density": 7850, "youngsModulus": 2.0e11, "poissonRatio": 0.29, "alpha": 5, "beta": 3e-8}
-# Low-loss glass isolates contact damping from free decay.
-# Its loss factor is approximately 4e-4 at 5 kHz, within the measured range for glass.
+# Glass with a measured-range loss factor near 4e-4 at 5 kHz isolates contact damping from free decay.
 GLASS = {"name": "Glass", "density": 2500, "youngsModulus": 7.0e10, "poissonRatio": 0.22, "alpha": 3, "beta": 1e-8}
 ACOUSTIC_MATERIALS = [CERAMIC, STEEL]
 
-# These representative finishes match the Authoring Notes table.
-# Their process-specific waviness satisfies the required scale ordering.
+# The finishes follow the Authoring Notes table and the required ordering of waviness scales.
 FINISHES = {
     "Polished": {"roughness": 1e-7, "correlationLength": 1e-5, "spectralSlope": -2.8,
                  "waviness": 2e-7, "wavinessLength": 5e-3},
@@ -49,8 +47,7 @@ FINISHES = {
 FinishIndex = {name: i for i, name in enumerate(FINISHES)}
 
 
-# Sliding maintains continuous excitation at one operating point while satisfying silence at rest.
-# Dang 2013's middle speed produces a 2 kHz event rate over the Machined finish's 50 um correlation length.
+# Dang's middle speed (2013) gives continuous excitation at 2 kHz over the machined finish's 50 µm spacing.
 # Frictionless, inelastic lanes preserve speed and suppress bounce.
 Frictionless = {"staticFriction": 0.0, "dynamicFriction": 0.0, "restitution": 0.0}
 SlideSpeed = 0.1  # m/s
@@ -58,12 +55,11 @@ StartX = -0.45
 LaneZ = (-0.4, 0.0, 0.4, 0.8)
 
 
-# The reference bar's first ceramic bending mode is near 1.8 kHz.
-# Comparison bodies share geometry, modal data, and sample points.
-# Node scale follows mass = BarMass * scale^3; frequency and mode-shape amplitude scale by 1/scale and scale^(-3/2).
+# The common bar geometry and sample points give ceramic a first bending mode near 1.8 kHz.
+# Scale mass by scale^3, frequency by scale^-1 and mode-shape amplitude by scale^(-3/2).
 BarHalf = (0.12, 0.03, 0.01)
-SphereR = 0.045  # Bodies whose scene needs a point contact stay spheres at this radius.
-GroundHalf = (0.6, 0.04, 0.12)  # A lane long enough for the whole skid.
+SphereR = 0.045  # Point contact
+GroundHalf = (0.6, 0.04, 0.12)
 LongLane = {"lane_half": (4.0, 0.04, 0.12), "start_x": -3.6}
 
 
@@ -245,8 +241,7 @@ def _solve_obj(obj_path, material, modes, min_freq, max_freq):
             "--density", str(material["density"]), "--young", str(material["youngsModulus"]),
             "--poisson", str(material["poissonRatio"]), "--alpha", str(material["alpha"]), "--beta", str(material["beta"]),
             "--min-freq", str(min_freq), "--max-freq", str(max_freq), "--modes", str(modes)]
-    # Use one Accelerate thread for bit-identical mode shapes across runs.
-    # Parallel summation rotated near-degenerate mode pairs by up to 1.3% despite bit-identical frequencies.
+    # Use one Accelerate thread because parallel sums rotate near-degenerate mode pairs by up to 1.3% at identical frequencies.
     env = dict(os.environ, VECLIB_MAXIMUM_THREADS="1")
     out = subprocess.run(args, capture_output=True, text=True, env=env)
     if out.returncode != 0:
@@ -373,7 +368,6 @@ def _modal_model(buf, label, solved, material=0):
         "shapes": buf.vecs(solved["shapes"]),
         "indices": buf.ushorts(solved["indices"]),
         "material": material,
-        # Record the solve mass for node scaling by mass = solved mass * scale^3.
         "massProperties": {
             "mass": solved["mass"],
             "centerOfMass": solved["centerOfMass"],
@@ -501,8 +495,7 @@ def scene(name, description, bodies, grounds, *, lane_half=None, start_x=None, s
             "motion": motion,
             "collider": {"geometry": {"shape": body_shape[geom]}, "physicsMaterial": b["physics_material"]},
         }
-        # Constrain rotation and drive lane-relative velocity while leaving the remaining axes free.
-        # KHR joint-space convention requires target -v for body velocity +v relative to the lane.
+        # KHR joint-space target -v drives the body at +v relative to the lane with rotation constrained.
         if b["driven"]:
             physics_joints.append({
                 "limits": [{"angularAxes": [0, 1, 2], "min": 0.0, "max": 0.0}],
@@ -654,7 +647,7 @@ def pile():
     def add_mesh(*args):
         return _add_mesh(buf, meshes, *args)
 
-    # Use each body's solved geometry and mass; include ultrasonic modes for audibility-gate coverage.
+    # Include ultrasonic modes to test the audibility threshold.
     bodies = [
         ("Cube", solved_modes(cube_half, CERAMIC, spacing=0.01, max_freq=60000.0), 0, 2,
          add_mesh(*box(*cube_half)), box_shape(cube_half),
@@ -743,8 +736,7 @@ def _surfaces():
 def main():
     pile()
 
-    # Sibling scenes use identical framing for cross-file level comparison.
-
+    # Use the same framing to compare levels across scenes.
     # Contact stiffness and mass scale together, producing a shared oscillation rate.
     for tag, label, mass in (("a_Light5g", "Light 5 g", 0.005),
                              ("b_Middling500g", "Middling 500 g", 0.5),
@@ -765,7 +757,7 @@ def main():
         grounds=[finish_ground("Machined", probe=solved_modes(GroundHalf, CERAMIC, spacing=0.04))],
     )
 
-    # Vary only finish roughness; predicted rate scales as roughness^(-1/2).
+    # Predicted rate scales as roughness^(-1/2).
     for tag, finish in (("a_Polished", "Polished"), ("b_Machined", "Machined"), ("c_Cast", "Cast")):
         surface_scene(
             f"FinishLadder/{tag}",
@@ -774,8 +766,7 @@ def main():
             grounds=[finish_ground(finish)],
         )
 
-    # Keep speed and surface gradient constant while correlation length sets rates of 100, 500, and 2000 shocks per second.
-    # This isolates discrete shocks from overlapping hiss.
+    # Compare isolated and overlapping shocks at 100, 500 and 2000 Hz by varying correlation length at fixed speed and gradient.
     for tag, label, lc in (("a_100PerSecond", "100 shocks/s", 1e-3),
                            ("b_500PerSecond", "500 shocks/s", 2e-4),
                            ("c_2000PerSecond", "2000 shocks/s", 5e-5)):
@@ -790,8 +781,7 @@ def main():
             lane_half=(2.5, 0.04, 0.12), start_x=-2.3,
         )
 
-    # Vary only friction to isolate Coulomb traction during the shared sliding interval.
-    # Bodies decelerate at different rates, so compare levels over the first half second.
+    # Compare Coulomb traction over the first half second before friction changes the speeds substantially.
     for tag, label, static, dynamic in (("a_Frictionless", "Frictionless", 0.0, 0.0),
                                         ("b_LightGrip", "Light grip", 0.055, 0.05),
                                         ("c_FullGrip", "Full grip", 0.16, 0.15)):
@@ -830,8 +820,7 @@ def main():
             **LongLane,
         )
 
-    # Compare rolling and motor-driven sliding at equal speed, finish, and friction.
-    # Rolling has zero slip but retains surface traversal.
+    # Compare rolling with motor-driven sliding at equal speed, finish and friction to isolate traversal at zero slip.
     sphere_friction = [{"staticFriction": 0.4, "dynamicFriction": 0.3, "restitution": 0.0}]
     surface_scene(
         "RollingVsSliding/a_Rolling",
@@ -849,8 +838,7 @@ def main():
         physics_materials=sphere_friction,
         **LongLane,
     )
-    # A large radius reduces the sweep-rate mismatch caused by contact penetration.
-    # Retain physical friction to sustain rolling.
+    # Use a large radius to reduce penetration-induced sweep mismatch and retain friction for rolling.
     surface_scene(
         "RollingVsSliding/c_Locked",
         "A large sphere rolling, the limit where both surfaces are traversed at one rate. Its two sweeps hold together where a smaller sphere's part.",
@@ -919,8 +907,7 @@ def main():
             physics_materials=[{"staticFriction": 0.0, "dynamicFriction": 0.0, "restitution": restitution}],
         )
 
-    # Ultrasonic modes trigger Nyquist culling and isolate rigid-body acceleration noise.
-    # Use an impact because acceleration noise is impulsive.
+    # Nyquist culling removes the ultrasonic modes to isolate rigid-body acceleration noise on impact.
     test_scene(
         "AccelerationNoise/a_SteelBead",
         "A small steel body whose modes are all ultrasonic, dropped. Every mode is culled, so what remains is the rigid-body recoil alone.",
@@ -942,9 +929,8 @@ def main():
             speed=0.0,
         )
 
-    # Vary support friction to isolate contact-dependent damping of a resting low-loss glass body.
-    # Drop a silent, inelastic striker onto the seated body to avoid repeated free bounces.
-    # Keep the striker junction frictionless so only support friction changes.
+    # Vary support friction to isolate contact damping in low-loss glass.
+    # Use a silent, frictionless, inelastic striker to prevent repeated bounces.
     for tag, label, friction in (("a_NoGrip", "No grip", 0.0), ("b_Grip", "Grip", 0.3), ("c_FullGrip", "Full grip", 0.9)):
         surface_scene(
             f"PressedRing/{tag}",
@@ -960,8 +946,7 @@ def main():
             speed=0.0,
         )
 
-    # Strike one of three modal-model instances to verify independent resonator state.
-    # Retain the two stationary instances as silence checks.
+    # Check that only the struck instance sounds among three instances of one model.
     test_scene(
         "StrikeOne/a_ThreeInstances",
         "Three instances of one model, one dropped and two already at rest. Only the struck instance rings.",
@@ -985,8 +970,7 @@ def main():
             speed=0.0,
         )
 
-    # Compare speed-dependent Hertz point contact with fixed-stiffness face contact.
-    # Use drop heights differing by 100x, or speeds differing by 10x.
+    # Use a 100× drop height ratio (10× speed) to compare Hertz point contact with fixed-stiffness face contact.
     for tag, label, shape, drop in (("a_SphereLight", "Sphere, light landing", "sphere", 0.005),
                                     ("b_SphereHard", "Sphere, hard landing", "sphere", 0.5),
                                     ("c_BoxLight", "Box, light landing", "box", 0.005),

@@ -14,7 +14,6 @@ uint32_t PbrFeaturesOf(const PBRMaterial &mat) {
     if (mat.Clearcoat.Factor > 0.f || mat.Clearcoat.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::Clearcoat;
     if (mat.Model == SurfaceModel::OpenPbr) {
         mask |= PbrFeature::OpenPbr;
-        // A thin wall transmits the diffuse light of its subsurface.
         if (mat.OpenPbr.SubsurfaceWeight > 0.f && mat.Volume.ThicknessFactor == 0.f) mask |= PbrFeature::DiffuseTrans;
         if (mat.OpenPbr.DiffuseRoughness > 0.f) mask |= PbrFeature::DiffuseRoughness;
         // The metal's edge tint is the specular color times the specular weight.
@@ -42,7 +41,7 @@ GltfModel GltfModelOf(const PBRMaterial &m) {
     g.OpenPbr = {};
     // The base weight scales the base color of the diffuse and metal lobes, as glTF's base color does.
     for (uint32_t c = 0; c < 3; ++c) g.BaseColorFactor[c] = m.BaseColorFactor[c] * o.BaseWeight;
-    // The coat roughens the specular lobe beneath it, which glTF leaves as it is.
+    // Account for coat roughening of the underlying specular lobe absent in glTF.
     if (m.Clearcoat.Factor > 0.f) {
         const float r2 = m.RoughnessFactor * m.RoughnessFactor, c2 = m.Clearcoat.RoughnessFactor * m.Clearcoat.RoughnessFactor;
         g.RoughnessFactor = std::lerp(m.RoughnessFactor, std::sqrt(std::sqrt(std::min(1.f, 2.f * c2 * c2 + r2 * r2))), m.Clearcoat.Factor);
@@ -53,10 +52,10 @@ GltfModel GltfModelOf(const PBRMaterial &m) {
     lost(m.Specular.ColorFactor != vec3{1.f} || m.Specular.ColorTexture.Slot != InvalidSlot, "specular_color");
     lost(m.Specular.Factor != 1.f && m.MetallicFactor > 0.f, "specular_weight");
     lost(m.Anisotropy.Strength > 0.f, "specular_roughness_anisotropy");
-    // A transmission color with a depth is glTF's attenuation, and one without tints the surface, which glTF's base color does.
+    // Map transmission color to glTF attenuation with depth or base color without depth.
     lost(m.Volume.AttenuationDistance <= 0.f && m.Volume.AttenuationColor != vec3{1.f} && m.Transmission.Factor > 0.f, "transmission_color");
     lost(o.TransmissionScatter != vec3{0.f} && m.Transmission.Factor > 0.f, "transmission_scatter");
-    // glTF's dispersion is twenty over the Abbe number, which the shader holds to at least 1e-6.
+    // Compute glTF dispersion as twenty divided by the Abbe number clamped to at least 1e-6.
     g.Dispersion = 20.f * m.Dispersion / std::max(o.DispersionAbbe, 1e-6f);
     // A thin wall's subsurface light is diffuse transmission.
     if (o.SubsurfaceWeight > 0.f && m.Volume.ThicknessFactor == 0.f) {
@@ -100,8 +99,8 @@ uint32_t MaterialIndexOf(const state::Registry &r, state::Entity material) {
 std::string UvSetName(uint32_t index) { return index == 0u ? "st" : std::format("st{}", index); }
 
 state::Entity AddMaterial(state::Registry &r, const PBRMaterial &value, std::string name) {
-    // A texture without an image samples nothing, so it holds the default record's sampling there and materials that read the same images hold equal records.
-    // Its coordinate set and transform stay, since a program reads the frame of its coordinates from them.
+    // Reset sampling on missing images for equal records with identical reads.
+    // Preserve the coordinate set and transform for programs using their frame.
     auto record = value;
     const PBRMaterial defaults{};
     ForEachTexture(defaults, [&](const TextureInfo &d) {

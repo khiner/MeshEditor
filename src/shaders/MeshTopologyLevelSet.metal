@@ -1,5 +1,5 @@
 #pragma once
-// Manifold's level set as a topology operator: the source vertices are the lattice points in lattice order, each holding its field value in the job's first parameter attribute.
+// Use Manifold lattice order for source vertices with field values in the first parameter attribute.
 #include "Lattice.metal"
 #include "MeshTopologyContext.metal"
 

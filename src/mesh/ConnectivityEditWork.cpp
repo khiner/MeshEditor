@@ -39,7 +39,6 @@ ConnectivityEditWork::ConnectivityEditWork(state::Registry &r, mtl::ComputeChain
     for (uint32_t d = 0u; d < 3u; ++d) {
         job.After[d] = Elements[d] = AllocateElementWork(chain.Scratch, capacities[d], uint64_t(before.Counts[d]) + emitted[d].Count);
     }
-    // A domain's threads cover its neighborhood and then its emitted handles, one layer per domain.
     mtl::GatherPass(chain, GetMeshPipelines(r)[MeshPass::ConnectivityEditWork], job, count, TileElements, 3u);
     EncodeSortElementWork(r, chain, Elements);
 }

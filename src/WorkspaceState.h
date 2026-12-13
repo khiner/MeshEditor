@@ -8,7 +8,7 @@ namespace workspace {
 inline constexpr std::string_view FileName{"workspace.state"};
 
 struct State {
-    std::vector<std::byte> Components; // The Workspace components of live and dead identities, encoded by snapshot::SerializeWorkspace.
+    std::vector<std::byte> Components; // Serialized workspace for live and destroyed identities
     PanelVisibility Panels;
     NodeCanvas NodesCanvas;
     std::string ImGuiIni;
@@ -17,7 +17,7 @@ struct State {
 };
 
 State Capture(const state::Registry &, const PanelsState &);
-// Places the stored Workspace components on their live identities, or into retention for identities that are dead.
+// Restore live components and retain the rest until their identities return.
 void Apply(state::Registry &, PanelsState &, const State &);
 // Apply pending layout and widget state after ImGui::Render().
 void ApplyPending(PanelsState &);

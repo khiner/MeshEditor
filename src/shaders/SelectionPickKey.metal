@@ -4,7 +4,7 @@
 
 // A depth's rank among the view's depths in 19 bits, lower for nearer.
 // A perspective depth ranks by its float bits, which fall with distance at a constant relative step.
-// An orthographic depth ranks by its distance from the view target's plane, on a scale that is linear near the plane and logarithmic far from it.
+// Rank orthographic depth by distance to the view target plane with linear scaling nearby and logarithmic scaling farther away.
 inline uint DepthRank(constant SceneViewUBO &view, float depth) {
     depth = metal::clamp(depth, 0.0f, 1.0f);
     if (view.ScreenPixelScale >= 0.0f) return (as_type<uint>(1.0f) - as_type<uint>(depth)) >> 13u;
@@ -15,7 +15,6 @@ inline uint DepthRank(constant SceneViewUBO &view, float depth) {
     return metal::min(uint((bent + nearest) / (nearest + farthest) * 0x1p19f), (1u << 19u) - 1u);
 }
 
-// Orders candidates by radial distance, depth rank, and then ID through atomic minimum operations.
 inline uint PackElementPickKey(uint distance_sq, uint depth_rank) { return (distance_sq << 19) | depth_rank; }
 
 // Reduces the first pass to a key and the second pass to the lowest ID with that key.

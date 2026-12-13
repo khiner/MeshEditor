@@ -9,7 +9,7 @@
 #endif
 
 namespace {
-// An object whose gain-weighted state energy falls below this (with no active impacts) is zeroed and skipped.
+// Skip and clear unforced objects below this gain-weighted energy.
 constexpr float SilentEnergy{1e-12f};
 
 void RemoveImpact(ModalBank &b, uint32_t i) {
@@ -44,7 +44,6 @@ void SilenceObject(ModalAudio &m, ModalBank &b, uint32_t o) {
     std::fill_n(b.StateRe.begin() + k0, count, 0.f);
     std::fill_n(b.StateIm.begin() + k0, count, 0.f);
     b.Ringing[o] = 0;
-    // Restore the full tuned-mode prefix for the next impact.
     b.LiveModeCount[o] = b.TunedModeCount[o];
     for (auto i = uint32_t(b.Impacts.size()); i-- > 0;) {
         if (b.Impacts[i].Object == o) RemoveImpact(b, i);
@@ -70,11 +69,9 @@ void DrainEvents(ModalAudio &m, ModalBank &b) {
     m.EventRead.store(read, std::memory_order_release);
 }
 
-// Modes advance in `Lanes`-wide chunks with all state in locals, so the per-sample loop is branchless and vectorizes across the chunk.
-// Excitation gains hoist out of the sample loop, which a coupled voice cannot do.
+// Vectorize across modes by keeping lane state local and computing excitation gains once outside the uncoupled sample loop.
 void RenderObjectFast(ModalAudio &m, ModalRenderScratch &w, ModalBank &b, uint32_t o, std::span<const uint32_t> impacts, float *out, uint32_t frame_count) {
-    // A shape row is `stride` wide, and only the leading `count` of it still sounds.
-    // An impact restores all tuned modes.
+    // Impacts restore the full tuned count without changing the shape stride.
     const auto k0 = b.ModeOffset[o], stride = b.ModeCount[o];
     const auto count = impacts.empty() ? b.LiveModeCount[o] : b.TunedModeCount[o];
     const auto shape0 = b.ShapeOffset[o];
@@ -83,7 +80,6 @@ void RenderObjectFast(ModalAudio &m, ModalRenderScratch &w, ModalBank &b, uint32
     const auto mix_gain = out_gain * std::atomic_ref{b.ListenerGain[o]}.load(std::memory_order_relaxed);
     w.Gains.resize(impacts.size() * Lanes);
     float energy = 0.f;
-    // Track the end of the final audible chunk.
     uint32_t live = 0;
     for (uint32_t k = 0; k < count; k += Lanes) {
         const auto width = std::min(Lanes, count - k);
@@ -148,7 +144,6 @@ void ReleaseWorkgroup([[maybe_unused]] void *workgroup) {
 #endif
 }
 
-// Associates a render thread with the host scheduling group for the worker lifetime.
 struct WorkgroupMembership {
     explicit WorkgroupMembership([[maybe_unused]] void *workgroup) {
 #ifdef __APPLE__
@@ -185,17 +180,16 @@ ModalRenderPool::~ModalRenderPool() {
 void ModalRenderPool::StopWorkers(size_t keep) {
     if (Threads.size() <= keep) return;
     for (auto i = keep; i < Threads.size(); ++i) Threads[i].request_stop();
-    // A parked worker is waiting on the ticket, so it takes a bump to observe the request.
-    // Dispatching to nobody keeps the workers that stay from rendering the previous block's context on this wake.
+    // Advance the ticket to wake waiting workers with zero dispatch to prevent reuse of the previous context.
     Dispatch = 0;
     Ticket.fetch_add(1, std::memory_order_release);
     Ticket.notify_all();
-    Threads.resize(keep); // jthread's destructor joins each one it drops.
+    Threads.resize(keep);
 }
 
 void ModalRenderPool::ApplyLocked(uint32_t size, void *workgroup) {
     if (size == Active && workgroup == Workgroup) return;
-    // A worker reads the workgroup once, when it starts, so a new group is only picked up by a new worker.
+    // Workers join a group only at startup.
     if (workgroup != Workgroup) {
         StopWorkers(0);
         // Retain the scheduling-group reference while workers may start.
@@ -225,7 +219,6 @@ void ModalRenderPool::ApplyLocked(uint32_t size, void *workgroup) {
 }
 
 void ModalRenderPool::SetSize(uint32_t count) {
-    // More renderers than cores only trade one for another, so the core count is the ceiling.
     const auto cores = std::max(1u, std::thread::hardware_concurrency());
     const std::scoped_lock lock{ResizeMutex};
     ApplyLocked(std::clamp(count, 1u, cores), Workgroup);
@@ -255,7 +248,7 @@ void ModalRenderPool::Session::Run(void (*render)(void *, uint32_t), void *conte
     Pool.Ticket.fetch_add(1, std::memory_order_release);
     Pool.Ticket.notify_all();
     render(context, 0);
-    // The workers finish within the block, so spin for a bounded while before giving the core up.
+    // Spin briefly before yielding because workers finish within the block.
     for (uint32_t spin = 0; const auto left = Pool.Remaining.load(std::memory_order_acquire); ++spin) {
         if (spin >= 1024) Pool.Remaining.wait(left, std::memory_order_acquire);
     }
@@ -266,13 +259,12 @@ ModalAudio::ModalAudio() : Live{std::make_unique<ModalBank>()}, Published{Live.g
 void InstallModalBank(ModalAudio &m, ModalBank &next) {
     const auto old = std::move(m.Live);
     m.Live = std::make_unique<ModalBank>(std::move(next));
-    m.FlushEvents.store(true, std::memory_order_relaxed); // Before Published so the adopting callback observes it.
+    m.FlushEvents.store(true, std::memory_order_relaxed); // Store before Published for visibility in the next callback.
     m.Published.store(m.Live.get(), std::memory_order_seq_cst);
-    // Wait out a callback still rendering the old bank, so `old` is freed here on the main thread.
+    // Wait for the last callback before releasing the old bank on the main thread.
     if (const auto seq = m.ReaderSeq.load(std::memory_order_seq_cst); seq & 1) {
         while (m.ReaderSeq.load(std::memory_order_seq_cst) == seq) std::this_thread::yield();
     }
-    // The new bank has no sustained contacts after callbacks finish reading the old pools.
     m.ActiveVoices.store(0, std::memory_order_relaxed);
     SurfaceInstallBank(m);
 }
@@ -293,7 +285,6 @@ uint32_t AddModalObject(ModalBank &b, state::Entity e, const ModalModes &modes) 
     b.ShapeOffset.push_back(uint32_t(b.ShapeX.size()));
     b.Ringing.push_back(0);
     b.RigidVel.emplace_back(0.f);
-    // Allocate columns from each object's untuned mode count.
     for (auto *col : {&b.OutGain, &b.RigidInvMass, &b.RadiatorB0, &b.AirB0, &b.AirB1, &b.AirB2, &b.RecoilA1, &b.RecoilA2, &b.RadiatorZ1, &b.RadiatorZ2, &b.AirZ1, &b.AirZ2}) col->push_back(0.f);
     for (auto *col : {&b.ListenerGain, &b.DeflectionScale, &b.RetunedWorldScale}) col->push_back(1.f);
     for (auto *col : {&b.CoeffRe, &b.CoeffIm, &b.StateRe, &b.StateIm, &b.RadiationGain, &b.DeflectionGain, &b.QuadCompliance, &b.QuadDriveScale}) col->resize(col->size() + count, 0.f);
@@ -306,9 +297,8 @@ uint32_t AddModalObject(ModalBank &b, state::Entity e, const ModalModes &modes) 
             b.ShapeZ.push_back(shape.z);
         }
     }
-    // Each mode's radiating strength is the surface integral of its squared normal shape, taken by centroid quadrature over the sample surface.
-    // The square makes the winding irrelevant.
-    // A model without a sample surface has no radiating area, and its modes stay silent.
+    // Centroid quadrature of the squared normal mode shape gives winding-independent radiation strength.
+    // Models without a sample surface remain silent.
     const auto area_offset = b.RadiationGain.size() - count;
     float total_area = 0.f;
     b.RadiationArea.resize(area_offset + count, 0.f);
@@ -335,7 +325,7 @@ void TuneModalObject(ModalBank &b, uint32_t object, std::span<const float> freqs
     const auto count = std::min(b.ModeCount[object], uint32_t(std::min(freqs.size(), t60s.size())));
     const float sr = b.SampleRate;
     const float radius = b.RadiantRadius[object] * radius_scale;
-    // The bank's shapes stay at the baked size, so the deflection loop sizes its two shape factors here.
+    // Scale both deflection factors because bank shapes retain their baked size.
     b.DeflectionScale[object] = 1.f / (radius_scale * radius_scale * radius_scale);
     for (uint32_t k = 0; k < count; ++k) {
         const float freq = freqs[k], t60 = t60s[k];
@@ -371,12 +361,11 @@ void TuneModalObject(ModalBank &b, uint32_t object, std::span<const float> freqs
         b.QuadCompliance[k0 + k] = central;
         b.QuadDriveScale[k0 + k] = central * omega_si / (decay * std::sin(omega));
     }
-    // Publish the length after initializing its coefficients.
-    // Only the trailing muted block is dropped, since a muted mode in the middle still has live modes behind it.
+    // Publish the length after coefficient initialization and trim only trailing muted modes.
     uint32_t live = b.ModeCount[object];
     while (live > 0 && b.CoeffRe[k0 + live - 1] == 0.f && b.CoeffIm[k0 + live - 1] == 0.f) --live;
     b.TunedModeCount[object] = live;
-    // A retuning moves every mode's decay, so the previous audible prefix no longer applies.
+    // Retuning changes decay and invalidates the audible prefix.
     b.LiveModeCount[object] = live;
 }
 
@@ -413,8 +402,7 @@ void EnqueueModalEvent(ModalAudio &m, const ModalEvent &e) {
 }
 
 namespace {
-// Assign ringing objects by descending cost to the least-loaded renderer.
-// The bank state determines a stable assignment for each block.
+// Assign the most expensive objects first to the least loaded renderer.
 void DealObjects(ModalAudio &m, const ModalBank &b, uint32_t count) {
     m.Renderers.resize(count);
     for (auto &renderer : m.Renderers) renderer.Objects.clear();
@@ -423,14 +411,11 @@ void DealObjects(ModalAudio &m, const ModalBank &b, uint32_t count) {
     auto &order = m.RenderOrderScratch;
     order.clear();
     for (uint32_t o = 0; o < uint32_t(b.Entities.size()); ++o) {
-        // Only a ringing object has state, an impact, or a sustained contact to render.
         if (!b.Ringing[o]) continue;
         const uint64_t voices = SurfaceVoiceCount(m, o);
-        // An excited object renders its whole tuned set rather than the audible prefix.
         const bool excited = voices > 0 || std::ranges::contains(b.Impacts, o, &ModalBank::ActiveImpact::Object);
         order.emplace_back(uint64_t(excited ? b.TunedModeCount[o] : b.LiveModeCount[o]) * (1 + voices), o);
     }
-    // A single renderer processes objects in bank order.
     if (count == 1) {
         for (const auto &[cost, o] : order) m.Renderers.front().Objects.push_back(o);
         return;
@@ -444,7 +429,6 @@ void DealObjects(ModalAudio &m, const ModalBank &b, uint32_t count) {
         load[least] += cost;
         m.Renderers[least].Objects.push_back(o);
     }
-    // Render assigned objects in bank order.
     for (auto &renderer : m.Renderers) std::ranges::sort(renderer.Objects);
 }
 
@@ -472,8 +456,7 @@ void RenderModal(ModalAudio &m, float *out, uint32_t frame_count) {
     if (frame_count == 0) return;
 
     const auto render_start = std::chrono::steady_clock::now();
-    // Mark the callback generation before loading the live bank.
-    // The main thread delays bank reclamation until this generation advances.
+    // Mark the generation before loading the bank to defer reclamation through this callback.
     const auto seq = m.ReaderSeq.load(std::memory_order_relaxed);
     m.ReaderSeq.store(seq + 1, std::memory_order_seq_cst);
     ModalBank &b = *m.Published.load(std::memory_order_seq_cst);
@@ -528,7 +511,6 @@ void RenderModal(ModalAudio &m, float *out, uint32_t frame_count) {
         im.ClickZ2 = z2;
     }
 
-    // Fix the renderer count for assignment and dispatch across the block.
     ModalRenderPool::Session session{m.RenderPool};
     DealObjects(m, b, session.Width());
     for (auto &renderer : m.Renderers) renderer.Out.assign(frame_count, 0.f);
@@ -540,21 +522,19 @@ void RenderModal(ModalAudio &m, float *out, uint32_t frame_count) {
         },
         &job
     );
-    // Each renderer's share is summed in renderer order, so the mix does not depend on which of them reached an object first.
+    // Sum in renderer order for deterministic mixing.
     for (const auto &renderer : m.Renderers) {
         for (uint32_t s = 0; s < frame_count; ++s) out[s] += renderer.Out[s];
     }
 
     for (auto i = uint32_t(b.Impacts.size()); i-- > 0;) {
-        // A finished pulse keeps its impact until the click's filter drains, so the click ends without a step.
+        // Preserve each impact through the click filter's decay to avoid a discontinuity.
         const auto &im = b.Impacts[i];
         if (im.SamplesLeft == 0 && std::abs(im.ClickZ1) + std::abs(im.ClickZ2) < 1e-12f) RemoveImpact(b, i);
     }
-    // Convert pressure-domain mode state through radiation gain to estimate mechanical energy.
-    // A peak that climbs with nothing striking means a channel is feeding the modes rather than damping them.
+    // Recover mechanical energy from pressure via radiation gain to detect unintended excitation between strikes.
     double energy = 0;
     for (size_t o = 0; o < b.Entities.size(); ++o) {
-        // A silenced object's state was zeroed with its ringing flag, so it contributes nothing here.
         if (!b.Ringing[o]) continue;
         const auto k0 = b.ModeOffset[o], count = b.TunedModeCount[o];
         for (uint32_t k = 0; k < count; ++k) {

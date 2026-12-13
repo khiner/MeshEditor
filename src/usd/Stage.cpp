@@ -7,7 +7,7 @@
 
 namespace usd {
 namespace {
-// Creates a log for the process before its first stage, since USDKit's signposts crash in a process that has created none.
+// Initialize logging before opening the first stage to prevent a USDKit signpost crash.
 void CreateLog() { static const auto log [[maybe_unused]] = os_log_create("MeshEditor", "usd"); }
 
 UsdText ToText(std::string_view text) { return {text.data(), int64_t(text.size())}; }
@@ -31,10 +31,8 @@ std::vector<std::string> ReadStrings(auto fn, auto... args) {
     return texts;
 }
 
-// The bytes of one element sent in an Elements event.
 size_t EventElementSize(Storage storage) { return storage == UsdStorageTimeCode ? sizeof(double) : size_t(UsdStorageSize(storage)); }
 
-// Builds a value from the events of a UsdValueSink.
 struct ValueBuilder {
     Value Root{};
     Value *Current{&Root};
@@ -69,7 +67,6 @@ std::optional<Value> ReadValue(auto fn, auto... args) {
     return std::move(builder.Root);
 }
 
-// The object at a table index, absent for a negative index.
 template<typename T> std::optional<T> Found(const Stage *owner, int32_t index) { return index < 0 ? std::nullopt : std::optional<T>{T{owner, index}}; }
 } // namespace
 

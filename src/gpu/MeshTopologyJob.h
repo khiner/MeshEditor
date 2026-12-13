@@ -7,11 +7,10 @@
 #include "gpu/NamedAttributeRef.h"
 
 GPU_CONSTANT uint32_t TopologyCountQuantities = 5u;
-// A job holds each node output it writes in four bits of its OutputDomains, which hold NoTopologyOutput for an output it does not write.
 GPU_CONSTANT uint32_t NoTopologyOutput = 15u;
 GPU_CONSTANT uint32_t NoTopologyOutputs = 0xffffu;
 
-// The output fields are filled after the count scan, once the host has allocated the output at its exact counts.
+// Populate outputs after the count scan and exact allocation on the host.
 // Arena offsets index the arenas the push constants identify by slot.
 struct MeshTopologyJob {
     MeshTopologyOp Op DEFAULT();
@@ -19,7 +18,7 @@ struct MeshTopologyJob {
     uint32_t Steps DEFAULT(1); // Extrude region: layers of copies, each moved through the transform once more
     float Param0 DEFAULT();
     float Param1 DEFAULT();
-    // Float attributes of the source holding each parameter per element of the domain the operator reads it in, or none to read the parameter.
+    // Override parameters with optional float attributes indexed by element in the operator's input domain.
     NamedAttributeRef Param0Attribute DEFAULT();
     NamedAttributeRef Param1Attribute DEFAULT();
     uint32_t TargetVertex DEFAULT(InvalidOffset);
@@ -29,12 +28,12 @@ struct MeshTopologyJob {
     // A plane as its unit normal and offset, positive on the normal's side.
     vec3 PlaneNormal DEFAULT();
     float PlaneOffset DEFAULT();
-    // A knife: the mesh-to-clip transform, the target extent in pixels, and the segment in those pixels.
+    // Specify knife segments in pixels of the target after the mesh-to-clip transform.
     mat4 ScreenTransform DEFAULT();
     vec2 Extent DEFAULT();
     vec2 KnifeStart DEFAULT();
     vec2 KnifeEnd DEFAULT();
-    // A level set's lattice as grid points per axis, whose source vertices are the lattice points in order, grid points before body centers.
+    // List level set lattice points in vertex order with grid points before body centers.
     GpuArray<uint32_t, 3> LatticeSize DEFAULT();
     ConnectivityRef SrcConnectivity DEFAULT();
     uint32_t SrcVertexCount DEFAULT();
@@ -45,12 +44,12 @@ struct MeshTopologyJob {
     // Boolean second-source elements follow first-source elements in each compact domain.
     GpuArray<uint32_t, 4> Src2Counts DEFAULT();
     GpuArray<ElementWork, 4> Src2Elements DEFAULT();
-    // The source's corner layers, with its vertex layers above bit 16.
-    // CornerAttributes and VertexAttributes are the output's.
+    // SourceLayers stores corner flags in the low 16 bits and vertex flags in the high 16 bits.
+    // CornerAttributes and VertexAttributes describe outputs.
     uint32_t SourceLayers DEFAULT();
-    ElementLayers SrcLayers DEFAULT(), DstLayers DEFAULT(); // The source record's and the output record's element layers
-    SlotOffset Boolean DEFAULT(); // A boolean's BooleanJob record
-    SlotOffset Simplify DEFAULT(); // A simplify's SimplifyJob record, whose elected edges a Decimate collapses
+    ElementLayers SrcLayers DEFAULT(), DstLayers DEFAULT();
+    SlotOffset Boolean DEFAULT(); // BooleanJob in scratch storage
+    SlotOffset Simplify DEFAULT(); // Decimate collapses edges elected by SimplifyJob.
     Element SelectionElement DEFAULT();
     ElementWork VertexSelection DEFAULT(), EdgeSelection DEFAULT(), FaceSelection DEFAULT();
     uint32_t SelectionOffset DEFAULT();
@@ -63,7 +62,7 @@ struct MeshTopologyJob {
     uint32_t ListOffset DEFAULT(InvalidOffset);
     uint32_t MorphTargetCount DEFAULT();
     uint32_t CollapseCount DEFAULT();
-    SlotOffset CollapseVertices DEFAULT(); // The selected vertex handles a collapse ranks, or none when it collapses every source vertex
+    SlotOffset CollapseVertices DEFAULT(); // Rank selected handles or all source vertices if absent.
     uint32_t DstCornerOffset DEFAULT();
     ConnectivityRef DstConnectivity DEFAULT();
     uint32_t DstVertexCount DEFAULT();
@@ -77,7 +76,7 @@ struct MeshTopologyJob {
     SlotOffset DstFaceBits DEFAULT();
     uint32_t DstTriangleOffset DEFAULT();
     // Scratch layout, in words.
-    uint32_t StateOffset DEFAULT(); // Two words: whether an extruded region borders unselected faces, then whether a label pass changed a value this round
+    uint32_t StateOffset DEFAULT(); // Two words for a border with unselected faces and a label change this round
     uint32_t FlagVertexOffset DEFAULT(); // Per source vertex: tagged, kept, region, and copy bits
     uint32_t VertexTargetOffset DEFAULT(); // Per source vertex: the source vertex its corners map to
     uint32_t FlagHalfedgeOffset DEFAULT(); // Per source halfedge
@@ -96,8 +95,8 @@ struct MeshTopologyJob {
     uint32_t CornerMapOffset DEFAULT();
     uint32_t FaceMapOffset DEFAULT(); // Per output face: source face or InvalidOffset
     uint32_t CornerProvenanceOffset DEFAULT(); // Custom normals or tangents only: compact output vertex and face per corner
-    // Iterating operators: per source face, its label, its region's boundary halfedge count and lowest boundary halfedge, and its walked loop length.
-    // Then per source vertex, its edge count and its dissolved edge count.
+    // For iterative passes, store each face's label, region boundary halfedge count and minimum index, and loop length.
+    // Follow with edge and dissolved edge counts by source vertex.
     uint32_t LabelOffset DEFAULT();
     // Per source halfedge: an edge split's sector representative, or a triangulated face's ear links and values, six words per halfedge.
     // Per source edge: a subdivide's listed cut count or junction vertex, a screen cut's parameter as float bits, or InvalidOffset.
@@ -112,37 +111,38 @@ struct MeshTopologyJob {
     uint32_t TableMask DEFAULT();
     // Collapse: selected keys/order, radix histograms, and tiled segmented sums.
     uint32_t CollapseOffset DEFAULT();
-    // Per output vertex: two inward vectors, or one displacement and a zero, that the gather adds to its position.
-    // A placing operator's vectors are per-unit directions of its scalars, unless a per-element parameter scales them.
+    // Add two inward vectors or one displacement and a zero vector to each output position during gathering.
+    // Store placement directions per unit scalar unless scaled by per-element parameters.
     uint32_t VertexInwardOffset DEFAULT();
-    // A placing operator's vertex attributes, which take each output vertex's two directions and whether it is displaced, with every vertex left at its base, or none.
+    // Optional placement attributes store two directions and a displacement flag per vertex at its base position.
     NamedAttributeRef PlacementFirst DEFAULT(), PlacementSecond DEFAULT(), PlacementMark DEFAULT();
-    // Per output vertex whether a placing operator moves it by a scalar that is not zero, for a job with corner tangents, or InvalidOffset.
-    // The corner gather leaves the faces at those vertices without tangents, which the renderer then derives from their shape.
+    // For jobs with corner tangents, mark vertices with nonzero placement displacements or use InvalidOffset if absent.
+    // Recompute tangents from geometry at render time for faces incident to these vertices.
     uint32_t PlacedOffset DEFAULT(InvalidOffset);
     // Retained neighborhood corners whose authored normals need rebasing after their derived frames change.
     ElementWork RetainedNormalCorners DEFAULT();
     uint32_t RetainedNormalCornerCount DEFAULT();
     // Optional emitted-triangle ordinal -> original triangle, for local render ownership.
     SlotOffset DstTriangleSources DEFAULT();
-    // Pairs of a source element and its weight's bits, which the output vertices and corners whose maps hold a provenance run blend, sized by the count scan.
+    // The count scan sizes source element and weight pairs for blending output vertices and corners with provenance.
     SlotOffset Provenance DEFAULT();
     uint32_t TangentOffset DEFAULT(); // Bezier: per source halfedge its tangent's four floats, then per source halfedge whether it is fixed
-    // The words of the named attributes the gathers carry, as TopologyAttribute records ordered by domain.
-    // AttributeEnds contains the end of each AttributeDomain's run, which starts at the previous domain's end.
+    // Store transferred attributes as TopologyAttribute records in domain order.
+    // AttributeEnds gives exclusive ends by domain.
     SlotOffset Attributes DEFAULT();
     GpuArray<uint32_t, 4> AttributeEnds DEFAULT();
-    // A subdivision's carried crease sharpness attributes, and the hole attribute it marks boundary faces in, as indices of its carried attributes, or InvalidOffset.
+    // Subdivision uses indices of transferred crease and boundary hole attributes or InvalidOffset.
     uint32_t CreaseEdgeAttribute DEFAULT(InvalidOffset);
     uint32_t CreaseVertexAttribute DEFAULT(InvalidOffset);
     uint32_t HoleAttribute DEFAULT(InvalidOffset);
-    // A non-manifold subdivision's base vertex count, below which each level's vertices are the base vertices' descendants, whose non-manifold topology sharpens them, and zero for any other job.
+    // For non-manifold subdivision, sharpen descendants below the base vertex count according to base topology.
+    // Use zero for other jobs.
     uint32_t BaseVertexCount DEFAULT();
-    // The output's Bool attributes of the node outputs the job writes, by output index, true at each output element of the output's set.
-    // OutputDomains holds each output's AttributeDomain in four bits, or NoTopologyOutput for none.
+    // Each output index identifies a boolean attribute marking set membership.
+    // Pack one four-bit AttributeDomain per output or NoTopologyOutput if absent.
     GpuArray<NamedAttributeRef, MaxTopologyOutputs> Outputs DEFAULT();
     uint32_t OutputDomains DEFAULT(NoTopologyOutputs);
-    // Per output vertex and per output face, the bits of the outputs whose sets hold it, or InvalidOffset for a job without outputs.
+    // Store membership bits per output vertex and face or InvalidOffset without outputs.
     uint32_t VertexMarkOffset DEFAULT(InvalidOffset);
     uint32_t FaceMarkOffset DEFAULT(InvalidOffset);
 };

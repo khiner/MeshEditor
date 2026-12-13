@@ -4,7 +4,6 @@
 #include "gpu/DerivedThemeColors.h"
 #include "gpu/ViewportThemeColors.h"
 
-// The viewport theme's GPU record, with its derived colors.
 struct ViewportThemeUbo {
     ViewportThemeColors Colors DEFAULT();
     DerivedThemeColors Derived DEFAULT();

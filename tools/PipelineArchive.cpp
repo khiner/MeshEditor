@@ -11,14 +11,14 @@ void CreateBuiltinPipelines(mtl::LibraryCache &cache) {
     for (uint32_t i = 0; i < uint32_t(MeshPass::Count); ++i)
         (void)mesh[MeshPass(i)];
     Pipelines render{cache};
-    // The variants that shade a scene without features under the studio environment, and under scene lights without and with the shadows of opaque single-sided meshes.
+    // Use featureless studio and scene lighting variants including opaque single-sided shadows for scene lights.
     const auto scene_lights = FeatureBit(PbrFeature::SceneLights);
     for (const auto mask : {PbrFeatureMask{}, scene_lights, scene_lights | PbrFeature::Shadows | PbrFeature::OpaqueShadows | PbrFeature::CullShadowBackfaces}) (void)render.Main.Compiler.Variant(mask);
     (void)mtl::ImGuiPipeline(cache, mtl::Format::Color);
 }
 } // namespace
 
-// Writes one archive of every built-in pipeline, reusing the binaries of the archive it replaces.
+// Build one archive for all built-in pipelines and reuse existing binaries.
 int main(int argc, char **argv) {
     if (argc != 4) {
         std::println(stderr, "usage: MeshEditorPipelineArchive <shaders-dir> <output.mtl4a> <stamp>");
@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
     try {
         const auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         mtl::Context context;
-        // An archive that already holds every built-in pipeline stays as it is.
+        // Leave complete archives unchanged.
         const bool complete = std::filesystem::exists(output) && [&] {
             mtl::LibraryCache cache{context, shaders, output};
             CreateBuiltinPipelines(cache);

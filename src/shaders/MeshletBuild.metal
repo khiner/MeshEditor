@@ -45,7 +45,6 @@ struct MeshletBuilder {
     uint VertexIndex(uint corner) const {
         if (J.Topology == 2u) return Element(corner);
         if (J.Topology == 0u) return TriangleVertex(Element(corner/3u),corner%3u);
-        // A line element's first endpoint starts its first halfedge, and its second ends it.
         const uint h = Conn().EdgeHalfedge(Element(corner/2u));
         return Conn().VertexOf(corner%2u == 0u ? Conn().Opposite(h) : h);
     }
@@ -257,7 +256,6 @@ inline void BuildClusterBarrier(uint simd_size, mem_flags flags) {
 }
 
 // Two 16-bit tile-local entries share one atomic word.
-// Every corner index fits in 11 bits.
 // The value 0xffff marks an empty hash or incidence slot.
 inline ushort ClusterTableLoad(threadgroup atomic_uint *table, uint slot) {
     return ushort(atomic_load_explicit(table + (slot >> 1u), memory_order_relaxed) >> ((slot & 1u) * 16u));
@@ -328,7 +326,7 @@ kernel void MeshletBuildClusters(uint lane [[thread_index_in_threadgroup]], uint
     // Triangle state bits: 1 flat, 2 chosen, 4 candidate, and 8 << c a physical boundary after corner c.
     threadgroup uchar vertex_map[MeshletBuildTileElements*3u], state[MeshletBuildTileElements];
     threadgroup uint scores[BuildClusterThreads/32u];
-    // Radix keys are dead after tile construction; retain centers in that device workspace.
+    // Reuse radix key storage for triangle centers after tile construction.
     device packed_float3 *centers = reinterpret_cast<device packed_float3 *>(b.S() + j.KeysOffset) + first;
     threadgroup float3 bound_positions[64];
     threadgroup uint chosen, vertex_count, triangle_count, total_vertices, total_triangles, record_count, candidate_count;

@@ -22,12 +22,11 @@
 #include "gpu/ViewportTheme.h"
 #include "gpu/WorkspaceLights.h"
 
-// The bindings of a shader that reads the scene: the bindless set, the view, the theme and the workspace lights.
 #define SCENE_ARGS device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]], constant SceneViewUBO &view [[buffer(BufferIndex_SceneView)]], constant ViewportThemeUbo &theme [[buffer(BufferIndex_ViewportTheme)]], constant WorkspaceLights &workspace [[buffer(BufferIndex_WorkspaceLights)]]
 
 constant uint STATE_SELECTED = 1u << 0;
 constant uint STATE_ACTIVE = 1u << 1;
-// A hidden instance keeps its slot, and every draw, pick and overlay pass skips it.
+// Preserve hidden instance slots across visibility changes.
 constant uint STATE_HIDDEN = 1u << 2;
 
 inline device atomic_uint *AtomicWord(device uint *word) { return reinterpret_cast<device atomic_uint *>(word); }
@@ -39,7 +38,7 @@ inline void WriteMaskBit(device uint *words, uint i, bool value) {
     if (value) atomic_fetch_or_explicit(word, mask, memory_order_relaxed);
     else atomic_fetch_and_explicit(word, ~mask, memory_order_relaxed);
 }
-// The first of `count` indices where `before` fails, for a `before` holding on a prefix of them, or `count` when it holds on all.
+// Return the first failing index for a predicate true on a prefix or count if all pass.
 template<typename Before> inline uint PartitionPoint(uint count, Before before) {
     uint low = 0u, high = count;
     while (low < high) {
@@ -49,7 +48,7 @@ template<typename Before> inline uint PartitionPoint(uint count, Before before) 
     }
     return low;
 }
-// An open-addressed key table over a power of two of slots, a free slot holding InvalidOffset in its first word.
+// Open-address a power-of-two table with InvalidOffset in the first word of free slots.
 struct KeyTable {
     device uint *Slots;
     uint Mask;
@@ -65,7 +64,7 @@ struct KeyTable {
             }
         }
     }
-    // The first slot along the probe from `start` holding the key, or null at a free slot, once every claim has written its key.
+    // After all key writes, probe from start to the first match or return null at the first free slot.
     device uint *Find(uint2 key, uint start) const {
         for (uint s = start & Mask;; s = (s + 1u) & Mask) {
             device uint *slot = Slot(s);
@@ -75,22 +74,18 @@ struct KeyTable {
     }
 };
 
-// A job's scratch storage, whose runs sit at word offsets and whose first word is the chain's error word.
+// Use scratch word offsets and reserve word zero for chain errors.
 struct JobRuns {
     device uint *Words;
     template<typename T = uint> device T *Run(uint offset) const { return reinterpret_cast<device T *>(Words + offset); }
     // Marks the chain's error word, which fails its submit.
     void Fail() const { atomic_store_explicit(AtomicWord(Words), 1u, memory_order_relaxed); }
 };
-// The scratch of a job table pass, which holds its jobs.
 inline JobRuns ScratchOf(device const BindlessSet &b, constant JobTablePushConstants &table) { return {BindlessBufferMutable(uint, b, table.Jobs.Slot)}; }
-// The job of threadgroup `group` in a job table pass, with `tile` set to the group's tile within the job.
 template<typename Job> inline constant Job &TileJobOf(constant Job *jobs, device const BindlessSet &b, constant JobTablePushConstants &pc, uint group, thread uint &tile) {
     return jobs[TileJob(BindlessBuffer(uint, b, pc.Tiles.Slot) + pc.Tiles.Offset, group, tile)];
 }
-// A layered pass's tile is its threadgroup's x position.
 template<typename Job> inline constant Job &TileJobOf(constant Job *jobs, device const BindlessSet &b, constant JobTablePushConstants &pc, uint3 group, thread uint &tile) { return TileJobOf(jobs, b, pc, group.x, tile); }
-// The record at a job table pass's job, which is the record's location.
 template<typename Record> struct TableJobContext {
     JobRuns Storage;
     uint Offset;
@@ -101,11 +96,10 @@ template<typename Record> struct TableJobContext {
     operator JobRuns() const { return Storage; }
 };
 
-// The arena address of a record-relative handle of a domain with `BlockSize`-slot blocks, through the record's table run.
 template<uint BlockSize, typename SetT> inline uint HandleAddress(device const SetT &b, SlotOffset table, uint handle) {
     return Resolve<BlockSize>(BindlessBuffer(uint, b, table.Slot) + table.Offset, handle);
 }
-// The first table entry of the arena's set at index `set`, through which the set's handles resolve, or null for an absent set.
+// Return the first table entry or null for a missing set.
 template<typename SetT> inline device const uint *SetTable(device const SetT &b, SetArenaSlots arena, uint set) {
     return set == InvalidOffset ? nullptr : BindlessBuffer(uint, b, arena.Table) + BindlessBuffer(MeshElementSet, b, arena.Sets)[set].First;
 }
@@ -122,7 +116,7 @@ template<typename T> inline ElementValues<T> WriteElements(device const Bindless
     return {BindlessBufferMutable(T, b, values_slot), BindlessBuffer(uint, b, table.Slot) + table.Offset};
 }
 
-// The value index of a layer's entry at a handle, where each handle block's entries are consecutive blocks of the record's range.
+// Resolve handles through consecutive layer entries per block.
 inline uint LayerEntryIndex(SlotOffset layer, uint handle, uint entry, uint entries) {
     return layer.Offset + (handle / MeshElementBlockSize * entries + entry) * MeshElementBlockSize + handle % MeshElementBlockSize;
 }
@@ -146,7 +140,7 @@ inline void WriteNamedAttribute(device const BindlessSet &b, NamedAttributeRef a
     for (uint c = 0u; c < n; ++c) words[index * n + c] = value[c];
 }
 
-// The index of the posed value at arena address `record` in the pose's two-level radix tree at `root`, or InvalidOffset when the pose has none.
+// Return the posed value index at record in the two-level radix tree or InvalidOffset.
 inline uint PoseAttributeIndex(device const BindlessSet &b, uint nodes_slot, uint root, uint record) {
     if (root == InvalidOffset) return InvalidOffset;
     device const PoseAttributeNode *nodes = BindlessBuffer(PoseAttributeNode, b, nodes_slot);
@@ -156,7 +150,7 @@ inline uint PoseAttributeIndex(device const BindlessSet &b, uint nodes_slot, uin
     return value ? (value - 1u) * 256u + (record & 255u) : InvalidOffset;
 }
 
-// The sector root handle of a corner handle, or InvalidOffset for a corner without one or a record without sector roots.
+// Return InvalidOffset for a missing sector root or root table.
 inline uint CornerSectorRoot(device const BindlessSet &b, SlotOffset sectors, uint h) {
     return sectors.Slot != InvalidSlot ? BindlessBuffer(uint, b, sectors.Slot)[sectors.Offset + h] : InvalidOffset;
 }
@@ -169,12 +163,12 @@ inline uint TriangleFaceHandle(device const BindlessSet &b, ConnectivityRef conn
     return BindlessBuffer(uint, b, connectivity.HalfedgeFacesSlot)[HandleAddress<MeshElementBlockSize>(b, connectivity.Tables.Halfedges, h)];
 }
 
-// The pose namespace an instance draws with: its own under per-instance deformation, else its mesh's shared one.
+// Prefer per-instance deformation over the mesh's shared pose.
 inline uint PoseNamespace(uint instance_namespace, uint mesh_namespace) {
     return instance_namespace != InvalidOffset ? instance_namespace : mesh_namespace;
 }
 
-// The flags an instance draws with: its mesh's, without the primary-only flags on other instances, plus Silhouette from its selection state.
+// Combine mesh flags and selection-based Silhouette, restricting primary-only flags to the primary instance.
 inline uint InstanceFlags(uint mesh_flags, uint primary_edit_instance, uint instance_slot, uint instance_state) {
     const uint primary_only = uint(MeshletInstanceFlag::ElementSelection) | uint(MeshletInstanceFlag::EditOverlay);
     const bool primary = primary_edit_instance == instance_slot;
@@ -229,7 +223,6 @@ inline DrawData ComposeDraw(MeshRecord mesh, InstanceRecord instance, uint insta
 }
 
 // Provides resources outside an entry point's explicit parameters because MSL has no global resource bindings.
-// The table uses device address space because it exceeds constant-space limits and contains device addresses.
 template<typename SetT>
 struct SceneT {
     device const SetT &B;
@@ -286,7 +279,6 @@ struct SceneT {
 
     float4 SampleTex(uint slot, float2 uv) const { return B.Sampler[slot].Texture.sample(B.Sampler[slot].Sampler, uv); }
     float4 SampleTexLod(uint slot, float2 uv, float lod) const { return B.Sampler[slot].Texture.sample(B.Sampler[slot].Sampler, uv, level(lod)); }
-    // A material's read of an image: the image's view in the read's decoding, sampled with the sampler of the read's sampling state.
     texture2d<float> ImageView(TextureInfo tex) const { return B.Texture[tex.Slot].Views[(uint(tex.Sampling) & SamplingSrgb) != 0u ? 1 : 0]; }
     sampler ImageSampler(TextureInfo tex) const { return B.Samplers[uint(tex.Sampling) & 0xffu]; }
     float4 SampleImage(TextureInfo tex, float2 uv) const { return ImageView(tex).sample(ImageSampler(tex), uv); }
@@ -299,7 +291,7 @@ struct SceneT {
 
     device const InstanceRecord *InstanceRecords(uint slot) const { return BindlessBuffer(InstanceRecord, B, slot); }
 
-    // The draw context of a bounds entry: its first instance's mesh and deform state with the mesh's edit selection.
+    // Use the first instance's mesh and pose with the mesh's edit selection.
     DrawData BoundsDraw(BoundsEntry entry) const {
         const InstanceRecord instance = InstanceRecords(View.InstanceRecordSlot)[entry.FirstInstance];
         DrawData draw = ComposeDraw(MeshRecords(View.MeshRecordSlot)[instance.Mesh], instance, entry.FirstInstance);
@@ -351,6 +343,5 @@ inline float3 NormalizeOrZero(float3 n) {
     const float len = length(n);
     return len > 0.0f ? n / len : float3(0.0f);
 }
-// A displaced vertex's position: its base moved along each direction by that direction's scalar.
-// Each component rounds once per direction, so every kernel places a vertex to the same bits.
+// Round each component once per direction for bitwise consistency across kernels.
 inline float3 PlaceVertex(float3 base, float3 first, float a, float3 second, float b) { return fma(second, float3(b), fma(first, float3(a), base)); }

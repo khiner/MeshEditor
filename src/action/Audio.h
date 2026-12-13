@@ -37,8 +37,7 @@ struct ApplyModalModel {
     state::Entity SoundEntity;
     std::filesystem::path Path;
 };
-// Retain selected vertices across the asynchronous file dialog.
-// Load frames during Apply.
+// Retain selected vertices through the asynchronous dialog and load frames during Apply.
 struct AssignVertexSamples {
     std::unique_ptr<std::vector<uint32_t>> MeshVertices;
     std::filesystem::path Path;
@@ -52,7 +51,7 @@ struct RemoveVertexSamples {
     std::vector<uint32_t> MeshVertices;
     state::Entity Entity{state::Null};
 };
-// An impact on the sound object, or on the entity of the object's block at the node and placement, since an action names no placed entity.
+// Identify placed sounds by owner, node and placement because action payloads exclude placed entities.
 struct ApplyExciteImpact {
     state::Entity InstanceEntity;
     uint32_t VertexIndex;
@@ -73,7 +72,7 @@ struct SetSurfacePreset {
     std::string Name;
     state::Entity Entity{state::Null};
 };
-// Selects the output device, at the device default rate when SampleRate is zero.
+// Zero SampleRate selects the device default.
 struct SetOutputDevice {
     std::string DeviceName;
     uint32_t SampleRate{0};

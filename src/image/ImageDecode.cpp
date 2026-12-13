@@ -30,7 +30,7 @@ std::expected<DecodedImage, std::string> DecodeWebpRgba8(std::span<const std::by
     return decoded;
 }
 
-// The first level of a KTX2 image, transcoded to RGBA.
+// Transcode only the first KTX2 level to RGBA.
 std::expected<DecodedImage, std::string> DecodeKtx2Rgba8(std::span<const std::byte> encoded, std::string_view image_name) {
     // The transcoder's global tables initialize once, before any thread transcodes.
     [[maybe_unused]] static const bool transcoder_ready = (basist::basisu_transcoder_init(), true);
@@ -60,9 +60,8 @@ struct CFReleaser {
 };
 template<typename T> using CFOwned = std::unique_ptr<std::remove_pointer_t<T>, CFReleaser>;
 
-// Converts an image into RGBA rows of Pixel components with unassociated alpha.
-// Color values stay in the image's own RGB color space.
-// An image of another color model converts to sRGB, or to extended linear sRGB for float components.
+// Return straight-alpha RGBA rows in the source RGB space.
+// Convert other color models to sRGB or, for float components, extended linear sRGB.
 template<typename Result, typename Pixel>
 std::expected<Result, std::string> ConvertImage(const CFOwned<CGImageRef> &image, std::string_view image_name) {
     constexpr bool float_components = !std::same_as<Pixel, std::byte>;
@@ -86,7 +85,6 @@ std::expected<Result, std::string> ConvertImage(const CFOwned<CGImageRef> &image
     return decoded;
 }
 
-// Decodes the first image straight into RGBA rows of Pixel components, as `ConvertImage` converts it.
 template<typename Result, typename Pixel>
 std::expected<Result, std::string> DecodeImageIO(std::span<const std::byte> encoded, std::string_view image_name) {
     const CFOwned<CFDataRef> data{CFDataCreateWithBytesNoCopy(nullptr, reinterpret_cast<const UInt8 *>(encoded.data()), CFIndex(encoded.size()), kCFAllocatorNull)};
@@ -117,8 +115,8 @@ std::expected<Result, std::string> DecodeStb(std::span<const std::byte> encoded,
     else std::transform(pixels.get(), pixels.get() + decoded.Pixels.size(), decoded.Pixels.begin(), convert);
     return decoded;
 }
-// The extent of an OpenEXR header's data window, and whether a channel's name past its layer prefix is alpha.
-// The header's attributes each hold a name, a type name, a byte size and a value, and a channel list holds each channel's name and its fixed-size fields.
+// Read the data window and detect alpha after stripping layer prefixes.
+// Each OpenEXR attribute contains a name, type, byte count and value.
 std::optional<ImageHeader> ExrHeader(std::span<const std::byte> header) {
     if (SniffMimeType(header) != MimeType::EXR) return {};
     const auto text = [&](size_t at) { return std::string_view{reinterpret_cast<const char *>(header.data()) + at, std::min(header.size() - at, size_t(256))}; };
@@ -140,7 +138,6 @@ std::optional<ImageHeader> ExrHeader(std::span<const std::byte> header) {
             if (box[2] < box[0] || box[3] < box[1]) return {};
             found = ImageHeader{uint32_t(box[2] - box[0]) + 1u, uint32_t(box[3] - box[1]) + 1u};
         } else if (name == "channels" && type == "chlist") {
-            // Each channel's name is followed by its sample type, linearity, reserved bytes and sampling rates.
             constexpr size_t ChannelFields = 16;
             for (size_t channel = value_at; channel < value_at + size_t(size) && header[channel] != std::byte{0};) {
                 const auto channel_name = text(channel).substr(0, text(channel).find('\0'));
@@ -155,7 +152,6 @@ std::optional<ImageHeader> ExrHeader(std::span<const std::byte> header) {
     return found;
 }
 
-// The extent of a KTX2 header, whose pixel width and height follow its identifier, format and type size.
 std::optional<ImageHeader> Ktx2Header(std::span<const std::byte> header) {
     if (header.size() < 28 || SniffMimeType(header) != MimeType::KTX2) return {};
     ImageHeader read;
@@ -187,7 +183,7 @@ std::expected<ImageHeader, std::string> ReadImageHeader(std::span<const std::byt
 }
 
 std::expected<ImageHeader, std::string> ReadImageFileHeader(const std::filesystem::path &path, std::string_view image_name) {
-    // A header past its first pages reads through ImageIO.
+    // Use ImageIO for headers larger than the initial read.
     std::vector<std::byte> header(64u << 10);
     std::ifstream file{path, std::ios::binary};
     file.read(reinterpret_cast<char *>(header.data()), std::streamsize(header.size()));
@@ -205,7 +201,6 @@ std::expected<DecodedImage, std::string> DecodeImageRgba8(std::span<const std::b
     const auto mime = SniffMimeType(encoded);
     if (mime == MimeType::WEBP) return DecodeWebpRgba8(encoded, image_name);
     if (mime == MimeType::KTX2) return DecodeKtx2Rgba8(encoded, image_name);
-    // OpenEXR and AVIF decode through ImageIO.
     if (mime == MimeType::EXR || mime == MimeType::AVIF) return DecodeImageIO<DecodedImage, std::byte>(encoded, image_name);
     return DecodeStb<DecodedImage>(encoded, image_name, stbi_load_from_memory);
 }
@@ -221,7 +216,7 @@ std::optional<DecodedImageF16> DecodeExrLevelRgba16f(std::span<const std::byte> 
     const OsOwned<axr_data_t> data{axr_data_create(encoded.data(), encoded.size(), &error, axr_flags_default, nullptr)};
     if (!data || level >= axr_data_get_level_count(data.get(), 0)) return {};
     const auto size = axr_data_get_level_size(data.get(), 0, level);
-    // RGB, luminance and chroma channels read as RGBA, and a lone channel reads as gray, as ImageIO reads them.
+    // Match ImageIO by mapping RGB and luminance/chroma to RGBA and single channels to gray.
     OsOwned<axr_decoder_t> decoder{axr_decoder_create_rgba(data.get(), nullptr, 0, level, axr_flags_default)};
     const uint32_t channels = decoder ? 4u : 1u;
     if (!decoder) {
@@ -229,7 +224,6 @@ std::optional<DecodedImageF16> DecodeExrLevelRgba16f(std::span<const std::byte> 
         decoder.reset(axr_decoder_create(data.get(), 0, level, axr_flags_default));
         if (axr_decoder_clear_channel_list(decoder.get()) != axr_error_success || axr_decoder_append_channel(decoder.get(), 0, axr_flags_default) != axr_error_success) return {};
     }
-    // Half and float samples convert as ImageIO converts them.
     const auto type = axr_decoder_get_channel_info(decoder.get(), 0).sampleType;
     if (type != axr_type_half && type != axr_type_float) return {};
     const size_t sample_bytes = axr_type_get_size(type), row_bytes = size_t(size.width) * channels * sample_bytes;
@@ -254,8 +248,7 @@ std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(std::span<const s
     if (samples == FloatImageSamples::Automatic || mime == MimeType::HDR) {
         return DecodeStb<DecodedImageF32>(encoded, image_name, stbi_loadf_from_memory);
     }
-    // stb's float loader applies a gamma to integer images.
-    // An explicit source color space needs the stored samples before any transfer function.
+    // Read stored samples before applying an explicit color transfer because stb's float loader applies gamma to integer images.
     if (mime == MimeType::PNG && stbi_is_16_bit_from_memory(data, encoded.size())) {
         return DecodeStb<DecodedImageF32>(encoded, image_name, stbi_load_16_from_memory, [](stbi_us sample) { return float(sample) / 65535.f; });
     }

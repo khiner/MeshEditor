@@ -7,9 +7,7 @@
 #include <print>
 
 namespace {
-// In-place iterative radix-2 FFT.
-// A direct Goertzel per bin is O(N^2), and the scores only need the power spectrum, so the whole transform is cheaper than the bins read off it.
-// `buf.size()` is a power of two.
+// Transform in place with a power-of-two buffer size.
 void Fft(std::vector<std::complex<double>> &buf) {
     const auto n = buf.size();
     for (size_t i = 1, j = 0; i < n; ++i) {
@@ -36,20 +34,19 @@ constexpr double Mass = 0.5, Grav = 9.81, Load = Mass * Grav;
 constexpr double Correlation = 1e-3;
 constexpr float Cutoff = float(Correlation) / PresetBandRatio;
 constexpr float Spacing = Cutoff / SurfaceSamplesPerCutoff;
-// The pair's roughness, and the compliance its asperities bear through.
-// Each summit takes the Hertz constant its own curvature gives it, so both arms read the field rather than a shared spot.
+// Compute each summit's Hertz constant from local curvature in both models.
 const double SigmaPair = 100e-6 * std::sqrt(1 + (2e-6 / 100e-6) * (2e-6 / 100e-6));
 constexpr double InvModulus = 9.1e-12; // A steel pair's 1/E*
-constexpr double CellStiffness = 1.51458e8; // The cell's resting stiffness, which the rig damping is set about
+constexpr double CellStiffness = 1.51458e8; // Reference stiffness for rig damping
 const double SphereRadius = std::cbrt(3 * Mass / (4 * std::numbers::pi * 7850.0));
 constexpr uint32_t Nx = 8192, Ny = 512, ElementColumns = 16, Knots = 56;
 
-// The scaled field without the transverse gap, so the exact arm applies both gaps itself.
+// Leave both gap terms to the direct calculation.
 std::vector<float> Field;
 std::vector<float> GapY; // The body's transverse gap at each row, m.
-std::vector<uint8_t> Summit; // Summits of the transverse-folded field: the asperities both arms bear on.
-std::vector<float> Folded; // That field, which each summit's own curvature is read from.
-std::vector<float> ColTop; // Per column: max over rows of height less transverse gap.
+std::vector<uint8_t> Summit; // Summits after subtracting the transverse gap
+std::vector<float> Folded; // Field for local summit curvature
+std::vector<float> ColTop; // Maximum height minus transverse gap across each column
 double ColTopMax = 0;
 
 ElementSprings Springs;
@@ -57,7 +54,7 @@ std::vector<float> Envelope;
 uint32_t Reach = 0;
 double Curvature = 0;
 
-// The direct per-summit sum at body surface height y under the sphere centred at xc: truth for both arms.
+// Use the direct sum over summits at body height y and sphere center xc as the reference.
 double ExactForce(double xc, double y) {
     const double dmax = ColTopMax - y;
     if (dmax <= 0) return 0;
@@ -83,7 +80,7 @@ double ExactForce(double xc, double y) {
     return sum;
 }
 
-// The engine arm: the stack read at the position under the sphere, engagement measured from the envelope there, exactly as StepVoiceQuad reads it.
+// Measure engagement from the local envelope as in StepVoiceQuad.
 double EngineForce(double xc, double y) {
     const double pos = std::fmod(xc / (double(Spacing) * ElementColumns), double(Springs.Count()));
     return ReadContactSprings(Springs, Envelope, pos, float(double(EnvelopeAt(Envelope, pos)) - y), Curvature, Reach).Force;
@@ -132,8 +129,7 @@ RideStats Ride(bool engine, double v, double seconds, double xc0) {
     const auto m = s.size();
     double band = 0;
     {
-        // Hann-windowed DFT power over the band, coarse in frequency: the band sum over a full rfft.
-        // Radix-2 needs a power of two, so zero-pad up.
+        // Zero-pad to a power of two and sum Hann-windowed spectral power over the band.
         size_t pow2 = 1;
         while (pow2 < m) pow2 <<= 1;
         std::vector<std::complex<double>> buf(pow2);
@@ -157,7 +153,7 @@ struct LandStats {
 
 LandStats Land(bool engine, double v0, double xc0) {
     constexpr double sr = 6'144'000, dt = 1 / sr;
-    // First touch: the envelope under the sphere at xc0, which both arms share by construction.
+    // Both models use the same initial envelope height at xc0.
     double y;
     if (engine) {
         y = EnvelopeAt(Envelope, std::fmod(xc0 / (double(Spacing) * ElementColumns), double(Springs.Count())));
@@ -194,7 +190,7 @@ LandStats Land(bool engine, double v0, double xc0) {
         }
     }
     const double ms = first <= last ? double(last - first + 1) * dt * 1e3 : 0.0;
-    // The 90 percent energy corner over a fixed 128k transform.
+    // Frequency below which 90 percent of energy falls on a fixed 128k transform.
     constexpr size_t N = 1 << 17;
     std::vector<double> spec(N / 2 + 1, 0.0);
     {
@@ -217,8 +213,7 @@ LandStats Land(bool engine, double v0, double xc0) {
 }
 } // namespace
 int main() {
-    // The engine's own patch, cuts one power steeper than the radial spectrum by construction.
-    // A radial q^-3 field with Hurst exponent 0.5 has one-dimensional slope -2.
+    // A radial q^-3 spectrum with Hurst exponent 0.5 gives a one-dimensional slope of -2.
     auto patch = SynthesizeRoughnessPatch(float(Correlation), -2.f, Cutoff, Spacing, Nx, Ny, 0);
     Field.resize(patch.Heights.size());
     for (size_t i = 0; i < Field.size(); ++i) Field[i] = float(SigmaPair) * patch.Heights[i];
@@ -275,7 +270,7 @@ int main() {
         }
     }
     for (const bool engine : {false, true}) {
-        // Least-squares slope of log band power on log speed, halved to the amplitude exponent.
+        // Halve the fitted log power versus log speed slope to obtain the amplitude exponent.
         const double lx[] = {std::log(speeds[0]), std::log(speeds[1]), std::log(speeds[2])};
         const double mx = (lx[0] + lx[1] + lx[2]) / 3, my = (band_log[engine][0] + band_log[engine][1] + band_log[engine][2]) / 3;
         double num = 0, den = 0;

@@ -7,7 +7,6 @@
 #include "state/Registry.h"
 
 namespace {
-// An Unsubdivide plan between its submits.
 struct UnsubdivideWork {
     uint32_t StoreId;
     GeometrySelection Selection;
@@ -17,7 +16,7 @@ struct UnsubdivideWork {
     uint32_t Rounds{};
     std::function<void(std::optional<MeshTopologyTask>)> Then;
 };
-// Records the round of the decide pass, and the counts and the list once a round changes nothing.
+// Emit counts and the list only after a round without changes.
 void RecordDecide(const MeshPipelines &pipelines, mtl::ComputeChain &chain, std::shared_ptr<UnsubdivideWork> work) {
     auto &pc = work->Pc;
     chain.Scratch.GetMutable({pc.Changed, 1u})[0] = 0u;
@@ -71,7 +70,7 @@ void RecordUnsubdivideTask(state::Registry &r, mtl::ComputeChain &chain, const M
     const auto &record = meshes.Get(id);
     const uint32_t selected = uint32_t(selection.Vertices.size()), vertices = a.Vertices.HandleBound(record.Vertices), faces = a.FaceTriangles.HandleBound(record.FaceData);
     const uint32_t slots = std::bit_ceil(16u * selected);
-    // The planner's scratch is reserved once for everything but the list, whose length the scans decide.
+    // Reserve scratch once except for the list sized by scans.
     chain.Scratch.ReserveAdditional(uint64_t(UnsubdividePolygonWords + 4u) * selected + 2ull * vertices + 2ull * (uint64_t(faces) + 1u) + 3ull * slots + 3ull * TileCount(std::max(selected, faces) + 1u, BlockElements) + 8u);
     auto &scratch = chain.Scratch;
     auto work = std::make_shared<UnsubdivideWork>(UnsubdivideWork{

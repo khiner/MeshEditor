@@ -18,7 +18,7 @@ inline float MeanIncidentEdgeLength(const thread Scene &scene, DrawData draw, ui
         total += length(scene.GetLocalPosition(draw, scene.CornerVertex(draw, corner)) - position);
         ++count;
     };
-    // Each fan corner ends at the vertex, so its incoming edge starts at its opposite's corner, or at its previous corner on a boundary.
+    // Read the start of each incoming edge at the opposite corner or the previous corner on boundaries.
     for (const auto item : conn.Fan(vertex_id)) {
         const uint h = item.x;
         if (conn.IncomingEdge(h) != InvalidOffset) {

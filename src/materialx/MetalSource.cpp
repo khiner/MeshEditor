@@ -4,7 +4,7 @@
 
 namespace mx {
 std::string MetalSource(const Library &lib, std::span<const uint32_t> definitions, std::string_view declarations) {
-    // A definition uses only earlier ones, so one pass from the last definition marks every definition reached.
+    // Earlier-only dependencies allow a single reverse pass.
     std::vector<bool> used(lib.Definitions.size());
     for (const auto d : definitions) used[d] = true;
     for (auto d = uint32_t(used.size()); d-- > 0u;) {

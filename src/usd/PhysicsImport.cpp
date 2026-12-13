@@ -34,7 +34,7 @@ std::vector<state::Entity> ImportPhysics(state::Registry &r, const Scene &scene,
         filters.push_back(r.create());
         r.emplace<CollisionFilter>(filters.back(), CollisionFilter{.Systems = systems_of(filter.Systems), .Mode = filter.Mode, .CollideSystems = systems_of(filter.CollideSystems), .Name = filter.Name});
     }
-    std::map<uint32_t, state::Entity> physics_entities; // The entity of each body node, and else of each collider node's collider
+    std::map<uint32_t, state::Entity> physics_entities;
     for (const auto &body : physics.Bodies) {
         const auto e = objects[body.Node];
         r.emplace<PhysicsMotion>(e, body.Motion);
@@ -47,7 +47,7 @@ std::vector<state::Entity> ImportPhysics(state::Registry &r, const Scene &scene,
         const auto mesh_entity = !IsMeshBackedShape(collider.Shape) ? state::Null : collider.Mesh ? meshes[*collider.Mesh] :
             geometry                                                                              ? geometry->Entity :
                                                                                                     state::Null;
-        // A shape along other axes than its node's takes a frame of its own, rotated onto the shape's axes.
+        // Create a rotated child frame for shapes misaligned with the node.
         if (collider.Rotation) {
             const auto frame = AddEmpty(r, {.Name = std::format("{} collider", scene.Nodes[collider.Node].Name), .Transform = {.R = *collider.Rotation}, .Select = MeshObjectCreateInfo::SelectBehavior::None, .BeginTranslate = false});
             SetParent(r, frame, e);
@@ -81,9 +81,9 @@ std::vector<state::Entity> ImportPhysics(state::Registry &r, const Scene &scene,
         }
         if (e != state::Null && !nodes.empty()) r.emplace<CollisionExclusions>(e, std::move(nodes));
     }
-    // Each joint is a frame below its owner body's prim and a frame below its connected body's prim, or at the scene root for the world.
-    std::map<uint32_t, state::Entity> shared; // The description of each shared index
-    std::map<state::Entity, std::vector<std::pair<uint32_t, state::Entity>>> placed; // The frames with places, with them, by parent
+    // Parent joint frames to their bodies or to the scene root for world attachments.
+    std::map<uint32_t, state::Entity> shared; // Description entity per shared index.
+    std::map<state::Entity, std::vector<std::pair<uint32_t, state::Entity>>> placed;
     for (const auto &joint : physics.Joints) {
         const auto frame = [&](const JointFrame &f, std::string name) {
             const auto e = AddEmpty(r, {.Name = std::move(name), .Transform = {.P = f.Position, .R = f.Rotation}, .Select = MeshObjectCreateInfo::SelectBehavior::None, .BeginTranslate = false});
@@ -104,7 +104,7 @@ std::vector<state::Entity> ImportPhysics(state::Registry &r, const Scene &scene,
         r.emplace<PhysicsJoint>(owner, PhysicsJoint{.ConnectedNode = connected, .JointDescriptionEntity = description, .EnableCollision = joint.EnableCollision, .BreakForce = joint.BreakForce, .BreakTorque = joint.BreakTorque});
         r.emplace<KeptPrims>(owner, KeptPrims{{{joint.Path, joint.Kept}}});
     }
-    // Each frame with a place links at it among its parent's children, or among the roots of the acting scene this load makes.
+    // Insert frames at saved sibling positions under their parent or among the new scene roots.
     const auto acting = FrameScene(r);
     auto loaded = std::vector<state::Entity>{objects.begin(), objects.end()};
     loaded.append_range(frames);

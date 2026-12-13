@@ -77,8 +77,7 @@ vec4 ToVec4(const fastgltf::math::nvec4 &v) { return std::bit_cast<vec4>(v); }
 quat ToQuat(const fastgltf::math::fquat &q) { return std::bit_cast<quat>(q); }
 Transform TrsToTransform(const fastgltf::TRS &trs) { return {.P = ToVec3(trs.translation), .R = UnitRotation(ToQuat(trs.rotation)), .S = ToVec3(trs.scale)}; }
 
-// Slot holds a glTF texture index until import maps it to the slot of the texture's image.
-// A coordinate set past the record's range saturates, which import clamps to the last set it reads.
+// Import clamps out-of-range coordinate sets to the last available set.
 ::TextureInfo ToTextureIndex(const auto &opt, const fastgltf::Asset &asset, TextureTransformMeta *meta = nullptr) {
     if (!opt) return {};
     const auto texture_index = ToIndex(opt->textureIndex, asset.textures.size());
@@ -116,14 +115,13 @@ void ReadField(O &ours, const T &theirs, const MaterialDistanceField<O, T> &fiel
     ours.*field.Ours = std::isinf(distance) || distance <= 0.f ? 0.f : distance;
 }
 
-// A glTF image read before any entity write: its source, MIME type and name, and how the document stored its bytes.
 struct SourceImage {
     std::variant<std::string, std::vector<std::byte>> Source;
     MimeType MimeType;
     std::string Name;
     ImageSourceMeta Meta;
 };
-// A file image holds its asset reference, and its MIME type sniffed from the file when the document declares none.
+// Infer missing MIME types from image files.
 std::expected<SourceImage, std::string> ReadImage(const state::Registry &r, const fastgltf::Asset &asset, uint32_t image_index, const std::filesystem::path &base_dir) {
     const auto &image = asset.images[image_index];
     SourceImage out{.MimeType = MimeType::None, .Name = std::string{image.name}};
@@ -388,7 +386,7 @@ std::expected<void, std::string> AppendPrimitive(
     }
 
     if (has_joints || mesh_has_skin) {
-        // A primitive with more influence sets than the mesh's earlier primitives widens every vertex to its sets.
+        // Widen all prior vertices when a primitive introduces more influence sets.
         if (const auto groups = uint32_t(influence_accessors.size()); groups > deform->Groups) {
             ArmatureDeformData wide{.Groups = groups, .Joints = std::vector(size_t(base_vertex) * groups, uvec4{0}), .Weights = std::vector(size_t(base_vertex) * groups, vec4{0})};
             for (size_t v = 0; v < base_vertex; ++v) {
@@ -413,7 +411,7 @@ std::expected<void, std::string> AppendPrimitive(
         }
     }
 
-    // Morph deltas are target-major over the whole mesh, so each primitive writes its vertex range of every target in place.
+    // Each primitive owns a vertex range in every mesh-wide morph target.
     if (!primitive.targets.empty()) {
         const uint32_t target_count = primitive.targets.size();
         if (!morph) {
@@ -487,7 +485,7 @@ std::expected<void, std::string> AppendPrimitive(
     return {};
 }
 
-// Meshopt compressed data is referenced by buffer index, not bufferView.
+// Meshopt compressed data uses buffer indices.
 std::optional<std::span<const std::byte>> BufferBytes(const fastgltf::Buffer &buffer) {
     return std::visit(
         fastgltf::visitor{
@@ -543,7 +541,7 @@ std::expected<void, std::string> DecodeMeshoptCompression(fastgltf::Asset &asset
     return {};
 }
 
-// A bare filename has an empty parent, which the parser rejects as the resource directory, so a relative scene path resolves against the working directory.
+// Resolve bare filenames against the working directory because the parser rejects empty resource paths.
 std::filesystem::path AbsoluteScenePath(const std::filesystem::path &p) {
     return p.is_absolute() ? p : std::filesystem::absolute(p);
 }
@@ -563,13 +561,12 @@ std::expected<fastgltf::Asset, LoadError> ParseAsset(const std::filesystem::path
         parser.setExtrasParseCallback(CollectExtras);
     }
     using fastgltf::Options;
-    // LoadExternalImages stays off so ReadImage keeps the URI for round trips.
-    // GenerateMeshIndices stays off so non-indexed primitives round-trip, with iota indices synthesized locally.
+    // Keep LoadExternalImages and GenerateMeshIndices off to preserve URIs and implicit indices through export.
     static constexpr auto ParseOptions = Options::AllowDouble | Options::LoadExternalBuffers;
     auto parsed = parser.loadGltf(gltf_file.get(), path.parent_path(), ParseOptions);
     if (parsed.error() != fastgltf::Error::None) {
         if (parsed.error() == fastgltf::Error::MissingExtensions) {
-            // A reparse with every extension recovers extensionsRequired after fastgltf aborts the first pass.
+            // Reparse with every extension to recover extensionsRequired after fastgltf aborts.
             gltf_file.get().reset();
             fastgltf::Parser probe{fastgltf::Extensions(~0ULL)};
             if (auto probed = probe.loadGltf(gltf_file.get(), path.parent_path(), Options::AllowDouble);
@@ -598,13 +595,12 @@ std::expected<fastgltf::Asset, LoadError> ParseAsset(const std::filesystem::path
 struct SourceMesh {
     std::optional<MeshSource> Triangles, Lines, Points;
     MeshSourceLayout Layout;
-    // Each primitive's source material, and its source material per variant, which ImportMeshes turns into the layout's material entities.
     std::vector<uint32_t> Materials;
     std::vector<std::vector<std::optional<uint32_t>>> Variants;
     bool HasParts() const { return Triangles || Lines || Points; }
 };
 
-// Materials index the source materials plus the trailing implicit default.
+// Material indices include a trailing implicit default after all source materials.
 std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &asset, uint32_t source_mesh_index) {
     const auto &source_mesh = asset.meshes[source_mesh_index];
     const auto primitive_count = uint32_t(source_mesh.primitives.size());
@@ -618,7 +614,7 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
     };
     std::vector<uint32_t> materials(primitive_count, material_count - 1u);
     std::vector<std::vector<std::optional<uint32_t>>> variants(primitive_count);
-    // Morph deltas are written target-major, so the triangle vertex total is fixed before the first primitive appends.
+    // Determine the vertex total before writing target-major morph deltas.
     uint32_t triangle_vertex_count = 0;
     for (const auto &primitive : source_mesh.primitives) {
         if (!IsTriangleType(primitive.type)) continue;
@@ -666,7 +662,7 @@ std::expected<SourceMesh, std::string> ReadSourceMesh(const fastgltf::Asset &ass
     };
     SourceMesh out;
     if (!triangles.Positions.empty() && triangles.FaceCount() > 0) {
-        // MeshEditor's attributes hold the mesh's shading, which the mesh takes in place of deriving it from the normals.
+        // Explicit shading attributes override normal-based reconstruction.
         const auto take = [&](std::string_view name) -> std::optional<std::vector<uint32_t>> {
             const auto found = std::ranges::find_if(triangle_attrs.Custom, [&](const CustomAttribute &a) { return a.Type == AttributeType::Vec2 && std::string_view{a.Name.data()} == name; });
             if (found == triangle_attrs.Custom.end()) return {};
@@ -791,7 +787,7 @@ std::expected<Transform, std::string> ComputeJointRestLocal(
     const std::vector<std::optional<mat4>> &source_matrices
 ) {
     const auto rebased_parent_node_index = parent_joint_node_index ? parent_joint_node_index : anchor_node_index;
-    // A joint directly below its rebased parent whose node holds translation, rotation and scale rests at those values.
+    // Use authored TRS for joints directly below their rebased parent.
     if (!rebased_parent_node_index || (parents[joint_node_index] == rebased_parent_node_index && !source_matrices[joint_node_index])) return local_transforms[joint_node_index];
 
     mat4 rebased_local{I4};
@@ -981,7 +977,6 @@ std::expected<std::vector<SourceImage>, std::string> ReadImages(const state::Reg
     }
     return images;
 }
-// The document's samplers and textures, with each texture's images as the image nodes of the document's images.
 void ReadTextures(const fastgltf::Asset &asset, std::span<const state::Entity> images, SourceAssets &sa) {
     sa.Samplers.reserve(asset.samplers.size());
     for (const auto &sampler : asset.samplers) {
@@ -1035,7 +1030,7 @@ SourceMaterials ReadMaterials(const fastgltf::Asset &asset) {
             .DoubleSided = material.doubleSided ? 1u : 0u,
             .Unlit = material.unlit ? 1u : 0u,
         };
-        // A scalar texture keeps the channel glTF reads it from, which the record's default holds.
+        // Default scalar channels match glTF.
         pbr.RoughnessTexture.Texture = ToTextureIndex(material.pbrData.metallicRoughnessTexture, asset, &meta.BaseSlotMeta[1]);
         pbr.OcclusionTexture.Texture = ToTextureIndex(material.occlusionTexture, asset, &meta.BaseSlotMeta[3]);
         for (const auto &scalar : MaterialScalarExtensions) {
@@ -1061,14 +1056,12 @@ SourceMaterials ReadMaterials(const fastgltf::Asset &asset) {
 
 struct NodePlan {
     std::vector<std::optional<uint32_t>> Parents;
-    // Each child's position in its parent's bounds-filtered children list.
     std::vector<std::optional<uint32_t>> Siblings;
     std::vector<Transform> LocalTransforms;
     std::vector<std::optional<mat4>> SourceMatrices;
-    // Merged over every scene with the default scene first, so a node shared between scenes keeps the default scene's placement.
+    // Visit the default scene first to preserve its placement of shared nodes.
     std::vector<bool> InScene;
     std::vector<mat4> WorldTransforms;
-    // Per source scene, whether its traversal reaches each node.
     std::vector<std::vector<bool>> SceneReach;
     std::vector<bool> UsedSkin, IsBone;
     std::vector<bool> IsObjectEmitted;
@@ -1265,8 +1258,6 @@ std::expected<std::vector<ArmaturePlan>, std::string> PlanArmatures(const fastgl
     return groups;
 }
 
-// Everything below runs after validation and cannot fail.
-
 struct PhysicsResources {
     std::vector<state::Entity> Materials, JointDescriptions;
 };
@@ -1296,7 +1287,7 @@ PhysicsResources ImportPhysicsResources(state::Registry &r, const fastgltf::Asse
             });
         }
         for (const auto &drv : src.drives) {
-            // fastgltf zero-initializes maxForce when absent, and the KHR default is FLT_MAX.
+            // The KHR maxForce default is FLT_MAX despite fastgltf's zero initialization.
             def.Drives.emplace_back(PhysicsJointDrive{
                 .Type = drv.type == fastgltf::DriveType::Angular ? PhysicsDriveType::Angular : PhysicsDriveType::Linear,
                 .Mode = drv.mode == fastgltf::DriveMode::Acceleration ? PhysicsDriveMode::Acceleration : PhysicsDriveMode::Force,
@@ -1317,14 +1308,13 @@ PhysicsResources ImportPhysicsResources(state::Registry &r, const fastgltf::Asse
 }
 
 struct ImportedMaterials {
-    // GPU material index and material entity per source material, the trailing entry being the implicit default.
+    // Append the implicit default after all source materials.
     std::vector<uint32_t> IndexByGltfMaterial;
     std::vector<state::Entity> EntityByGltfMaterial;
 };
 
 ImportedMaterials ImportMaterials(state::Registry &r, const fastgltf::Asset &asset, const SourceAssets &sa, std::span<const PBRMaterial> source_materials, std::span<const MaterialSourceMeta> metas) {
     ImportedMaterials out;
-    // A slot reads the first image of its texture with the texture's sampler, decoding sRGB where the slot holds color.
     const auto read_texture = [&](::TextureInfo &read, bool srgb) {
         const auto texture = read.Slot;
         read.Slot = InvalidSlot;
@@ -1360,11 +1350,10 @@ ImportedMaterials ImportMaterials(state::Registry &r, const fastgltf::Asset &ass
     return out;
 }
 
-// Triangle, line, and point mesh entities per source mesh, indexed by MeshKind.
+// Index each source mesh by MeshKind to select triangle, line or point entities.
 using MeshEntities = std::vector<std::array<state::Entity, 3>>;
 
 MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshes, const ImportedMaterials &imported) {
-    // A source material past the list is the trailing implicit default.
     const auto source = [&](uint32_t i) { return std::min(size_t(i), imported.IndexByGltfMaterial.size() - 1u); };
     struct Part {
         uint32_t Mesh;
@@ -1383,12 +1372,10 @@ MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshe
             records.push_back(imported.IndexByGltfMaterial[source(material)]);
             mappings.DefaultMaterials.push_back(imported.EntityByGltfMaterial[source(material)]);
         }
-        // Applying a KHR_materials_variants variant writes each mapped material's record into the mesh's primitive materials.
         for (const auto &variants : source_mesh.Variants) {
             auto &mapped = mappings.Mappings.emplace_back();
             for (const auto &m : variants) mapped.emplace_back(m ? std::optional{imported.EntityByGltfMaterial[source(*m)]} : std::nullopt);
         }
-        // The last part takes the shared layout by move after earlier parts copy it.
         const auto last_kind = source_mesh.Points ? MeshKind::Points : source_mesh.Lines ? MeshKind::Lines :
                                                                                            MeshKind::Triangles;
         const auto add_part = [&](std::optional<MeshSource> &source, MeshKind kind) {
@@ -1411,7 +1398,7 @@ MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshe
     MeshEntities entities(source_meshes.size(), {state::Null, state::Null, state::Null});
     for (uint32_t part = 0; part < parts.size(); ++part) {
         auto &layout = layouts[part];
-        // Welding compacts the tangent deltas, so they come from the created mesh.
+        // Read tangent deltas after welding compacts the mesh.
         layout.MorphTangentDeltas = std::move(created[part].MorphTangentDeltas);
         const auto e = AddMeshData(r, created[part].StoreId);
         if (!created[part].AuthoredCornerNormals.empty() || sources[part].Attrs.Shading) r.emplace<AuthoredCornerNormals>(e, std::move(created[part].AuthoredCornerNormals), std::move(created[part].HeldCornerNormals));
@@ -1425,7 +1412,7 @@ MeshEntities ImportMeshes(state::Registry &r, std::span<SourceMesh> source_meshe
 }
 
 struct ImportedObjects {
-    // Object entities with their source nodes in node order, one per EXT_mesh_gpu_instancing instance and otherwise one.
+    // Use node order with one object per EXT_mesh_gpu_instancing instance.
     std::vector<NodeEntity> Entities;
     std::vector<NodeEntity> Stubs;
     state::Entity FirstCamera{state::Null};
@@ -1496,7 +1483,7 @@ ImportedObjects ImportObjects(state::Registry &r, const fastgltf::Asset &asset, 
         }
     }
 
-    // Objects link in file order: each scene's nodes in scene order, skipping those an earlier scene holds, each followed by its children in order.
+    // Link each node once in scene and child order at its first occurrence.
     std::vector<bool> linked(asset.nodes.size(), false);
     const auto link = [&](this const auto &self, uint32_t node_index) -> void {
         if (linked[node_index]) return;
@@ -1575,7 +1562,7 @@ void ImportNodePhysics(state::Registry &r, const fastgltf::Asset &asset, const I
     filter_entities.reserve(asset.collisionFilters.size());
     for (uint32_t i = 0; i < asset.collisionFilters.size(); ++i) {
         const auto &src = asset.collisionFilters[i];
-        // The KHR schema forbids both collideWith and notCollideWith, and the allowlist wins when both appear.
+        // Prefer collideWith when both mutually exclusive lists appear.
         auto [mode, collide_systems] = [&]() -> std::pair<CollideMode, std::vector<state::Entity>> {
             if (!src.collideWithSystems.empty()) return {CollideMode::Allowlist, resolve_systems(src.collideWithSystems)};
             if (!src.notCollideWithSystems.empty()) return {CollideMode::Blocklist, resolve_systems(src.notCollideWithSystems)};
@@ -1720,7 +1707,7 @@ void ImportAudio(state::Registry &r, const fastgltf::Asset &asset, const Importe
 
         modes.T60s.resize(n_modes);
         for (uint32_t k = 0; k < n_modes; ++k) modes.T60s[k] = decay_rates[k] > 0 ? float(Ln1000 / decay_rates[k]) : 0.f;
-        // Shapes arrive mode-major, element m*P + i, and are stored position-major as Shapes[point][mode].
+        // Convert mode-major shapes at m*P + i to Shapes[i][m].
         modes.Shapes.assign(n_points, std::vector<vec3>(n_modes));
         for (uint32_t mode = 0; mode < n_modes; ++mode) {
             for (uint32_t i = 0; i < n_points; ++i) modes.Shapes[i][mode] = shapes_flat[mode * n_points + i];
@@ -1732,7 +1719,7 @@ void ImportAudio(state::Registry &r, const fastgltf::Asset &asset, const Importe
         }
         return modes;
     };
-    // An empty entry keeps the array's indices aligned with the document's while attaching nothing.
+    // Empty entries preserve source indices.
     std::vector<ModalModes> models;
     models.reserve(asset.modalModels.size());
     for (const auto &m : asset.modalModels) {
@@ -1775,7 +1762,7 @@ void ImportAudio(state::Registry &r, const fastgltf::Asset &asset, const Importe
         const auto *geometry = r.try_get<const ObjectGeometry>(entity);
         return geometry && HasMesh(r, geometry->Entity) ? geometry->Entity : state::Null;
     };
-    // Each modal model's sample points map to the nearest vertices of each mesh that an object with the model draws, in one lookup.
+    // Map each model's samples to the nearest vertices once per mesh.
     std::map<std::pair<uint32_t, state::Entity>, std::vector<uint32_t>> vertices_by_model_mesh;
     {
         std::vector<std::pair<uint32_t, state::Entity>> keys;
@@ -1826,7 +1813,7 @@ void ImportAudio(state::Registry &r, const fastgltf::Asset &asset, const Importe
                                                   .InertiaDiagonal = ToVec3(mp->inertiaDiagonal),
                                                   .InertiaOrientation = std::bit_cast<quat>(q),
                                               });
-            // The node's scale sizes the model, so the mass it implies at this size is the solved mass times scale cubed.
+            // Scale solved mass by the cube of node scale.
             if (const auto *motion = r.try_get<const PhysicsMotion>(entity); motion && IsAuthoritativeDynamicBody(*motion)) {
                 const auto *trs = std::get_if<fastgltf::TRS>(&source_node.transform);
                 const float node_scale = trs ? MeanScale(std::bit_cast<vec3>(trs->scale)) : 1.f;
@@ -1876,7 +1863,6 @@ ImportedArmatures ImportArmatures(state::Registry &r, const fastgltf::Asset &ass
         bone_id_by_node.reserve(group.BoneNodes.size());
         for (uint32_t k = 0; k < group.BoneNodes.size(); ++k) {
             const auto node = group.BoneNodes[k];
-            // Parents precede children, so the parent's bone id is always mapped.
             const auto parent_bone_id = group.BoneParents[k] ? std::optional{bone_id_by_node.at(*group.BoneParents[k])} : std::nullopt;
             const auto bone_id = armature.AddBone(MakeNodeName(asset, node), parent_bone_id, group.RestLocals[k], node);
             bone_id_by_node.emplace(node, bone_id);
@@ -1886,7 +1872,7 @@ ImportedArmatures ImportArmatures(state::Registry &r, const fastgltf::Asset &ass
             }
         }
 
-        // Joints stay in source order, so palette slot j pairs with skin.joints[j] and inverseBindMatrices[j], the pairing vertex JOINTS_n attributes index.
+        // Preserve source joint order to align JOINTS_n indices with skin.joints and inverseBindMatrices.
         for (const auto skin_index : group.SkinIndices) {
             const auto &skin = asset.skins[skin_index];
             ArmatureImportedSkin imported_skin{
@@ -1919,7 +1905,7 @@ ImportedArmatures ImportArmatures(state::Registry &r, const fastgltf::Asset &ass
         r.emplace<GltfNode>(armature_entity, std::move(armature_node));
 
         if (arma_node) {
-            // An armature whose anchor node is an object stands at its origin, and one below another ancestor keeps the anchor's world transform.
+            // Place the armature at its anchor object's origin or preserve the anchor's world transform under other ancestors.
             if (const auto anchor = objects.Of(*arma_node); anchor != state::Null) {
                 r.replace<Transform>(armature_entity, Transform{});
                 SetParent(r, armature_entity, anchor);
@@ -1939,7 +1925,6 @@ ImportedArmatures ImportArmatures(state::Registry &r, const fastgltf::Asset &ass
                 }
             }
         }
-        // The bones link first below the armature, ahead of its skinned meshes.
         ::CreateBoneEntities(r, meshes, armature_entity, armature_data_entity);
         for (const auto mesh_object_entity : skinned) SetParent(r, mesh_object_entity, armature_entity);
         const auto &bone_entities = r.get<const ArmatureObject>(armature_entity).BoneEntities;
@@ -2083,7 +2068,7 @@ bool ImportAnimations(state::Registry &r, const fastgltf::Asset &asset, const Im
             case gltf::PointerSpace::Material: {
                 if (index >= material_by_source.size()) break;
                 targets.emplace_back(material_by_source[index], row->Target);
-                // The slots glTF packs into another slot's texture take that texture's transform.
+                // Packed channels share their texture's transform.
                 const auto mirror = [&](size_t from, size_t to) {
                     if (row->Target.Offset < from || row->Target.Offset >= from + sizeof(::TextureInfo)) return;
                     auto target = row->Target;
@@ -2136,8 +2121,7 @@ bool ImportAnimations(state::Registry &r, const fastgltf::Asset &asset, const Im
             const auto interp = targets.front().Target.Kind == ValueKind::Bool ? AnimationInterpolation::Step : ToInterp(sampler.interpolation);
             const uint32_t n = targets.front().Target.Count;
             const auto keys_expected = interp == AnimationInterpolation::CubicSpline ? input_accessor.count * 3 : input_accessor.count;
-            // Weights channels pack every target into scalar elements.
-            // Other channels store one element per key.
+            // Weights use one scalar per target and other channels one element per key.
             const bool packed = targets.front().Target.Component == state::Key<MorphWeightRange>();
             if (n == 0 || (packed ? output_accessor.count != keys_expected * n : fastgltf::getNumComponents(output_accessor.type) != n || output_accessor.count != keys_expected)) continue;
             std::vector<float> times(input_accessor.count);
@@ -2147,7 +2131,6 @@ bool ImportAnimations(state::Registry &r, const fastgltf::Asset &asset, const Im
             else if (n == 2) fastgltf::copyFromAccessor<vec2>(asset, output_accessor, reinterpret_cast<vec2 *>(values.data()));
             else if (n == 3) fastgltf::copyFromAccessor<vec3>(asset, output_accessor, reinterpret_cast<vec3 *>(values.data()));
             else fastgltf::copyFromAccessor<vec4>(asset, output_accessor, reinterpret_cast<vec4 *>(values.data()));
-            // Rotation keys between which the channel interpolates are unit quaternions, as a node's rotation is.
             if (interp != AnimationInterpolation::CubicSpline && targets.front().Target.Kind == ValueKind::Quaternion && n == 4) {
                 for (size_t i = 0; i < values.size(); i += 4) {
                     const auto key = std::span{values}.subspan(i, 4);
@@ -2198,7 +2181,7 @@ std::expected<fastgltf::Asset, LoadError> ParseGltfAsset(const std::filesystem::
 std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &source_path, state::Registry &r) {
     const profile::CpuScope scope{"LoadGltf"};
 
-    // Everything that can fail parses and validates before the first entity or store write.
+    // Complete validation before modifying the registry.
     ExtrasMap extras;
     const auto stored_path = project::ResolveAsset(r, source_path);
     auto parsed_asset = ParseAsset(stored_path, &extras);
@@ -2284,7 +2267,7 @@ std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &sourc
     }
     const bool imported_animation = ImportAnimations(r, asset, objects, armatures.Objects, materials.EntityByGltfMaterial, scene_entities);
 
-    // The environments of the replaced source assets release, and each shown scene's image light loads its new source.
+    // Reload visible scene lights after releasing replaced environments.
     ResetImportedEnvironments(r);
     r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = r.all_of<ImageLight>(acting) ? 1.f : 0.f;
 

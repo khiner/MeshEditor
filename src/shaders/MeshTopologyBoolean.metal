@@ -1,5 +1,5 @@
 #pragma once
-// Count entries are its vertices, then its intersections, then its triangles, so the vertex scan matches the polygons' output vertices.
+// Count vertices before intersections and triangles to match polygon output indices.
 #include "MeshBooleanShared.metal"
 #include "MeshTopologyContext.metal"
 
@@ -48,9 +48,7 @@ kernel void TopologyBooleanCount(TOPOLOGY_ARGS) {
     } else ctx.WriteCounts(job, e, uint3(0u));
 }
 
-// A vertex copies its source vertex, displaced to its position in the first source's space.
-// An intersection interpolates its halfedge's ends, displaced to the crossing.
-// A triangle's polygon triangles take the source triangle's corners, weighted by each corner's position in it.
+// Interpolate each polygon triangle corner using weights in the source triangle.
 kernel void TopologyBooleanScatter(TOPOLOGY_ARGS) {
     TOPOLOGY_THREAD(e);
     const JobRuns runs = TopoBooleanStorage(ctx, job);
@@ -97,7 +95,7 @@ kernel void TopologyBooleanScatter(TOPOLOGY_ARGS) {
             const uint source = (arriving & BoolRealOut) ? uint3(polygon[arriving & ~BoolRealOut]).z : InvalidOffset;
             const float3 w = entry == source_vertices.x ? float3(1.f, 0.f, 0.f) : entry == source_vertices.y ? float3(0.f, 1.f, 0.f) :
                 entry == source_vertices.z ? float3(0.f, 0.f, 1.f) : TopoBarycentric(BoolEntryPosition(runs, boolean, entry), corner_a, corner_b, corner_c);
-            // A corner of the second operand's face marks it, which the edge attributes compare across each edge.
+            // Mark second-operand faces for detecting intersection edges.
             ctx.WriteCorner4(job, base + k, output_vertex, uint4(corners.x, corners.y, corners.z, corners.z), w.x + w.y > 0.f ? w.y / (w.x + w.y) : 0.f, w.z, source, false, uint(ctx.SecondFace(job, face)));
         }
         TopoEmitFace(ctx, job, fd, base, 3u, face, false, uint(ctx.SecondFace(job, face)) << 1u);

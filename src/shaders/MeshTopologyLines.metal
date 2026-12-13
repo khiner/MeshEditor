@@ -1,5 +1,5 @@
 #pragma once
-// Each output line is two adjacent output corners, the first at the line's end and the second at its start, as a line source writes them.
+// Store adjacent line corners in end-then-start order to match the source.
 // A joining operator keeps one line per pair of ends.
 #include "MeshTopologyBevel.metal"
 #include "MeshTopologySubdivide.metal"
@@ -86,7 +86,7 @@ inline TopoLine TopoLineOutput(TopoContext ctx, device const MeshTopologyJob &jo
     }
     switch (job.Op) {
         case MeshTopologyOp::KeepSelectedFaces: return {a,b,ctx.SrcSelectedEdge(job,ctx.SrcEdge(job,h))};
-        // A wireframe keeps a wire edge only where it keeps both its ends, since Blender's wireframe deletes a vertex it replaces with its edges.
+        // Preserve a wire edge only if both ends survive, as in Blender wireframe.
         case MeshTopologyOp::Wireframe: return {a, b, TopoVertexKept(ctx, job, a) && TopoVertexKept(ctx, job, b)};
         case MeshTopologyOp::MergeAtTarget:
         case MeshTopologyOp::MergeByDistance:
@@ -143,7 +143,7 @@ inline bool TopoLineFirst(TopoContext ctx, device const MeshTopologyJob &job, To
 }
 
 // Whether halfedge h's edge comes out as a line of its own, from its first halfedge.
-// A wire edge does under a subdivision, a face keep, a bevel, an edge split and a wireframe, and under an extrusion where it extrudes no side.
+// Preserve wire edges for subdivision, face keep, bevel, edge split, wireframe and extrusion without a side.
 // Every edge of a core without faces does outside an extrusion.
 inline bool TopoOwnLine(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     if (TopologyExtrudesSides(job.Op)) return ctx.Src(job).HalfedgeFace(h) == InvalidOffset && !TopoHalfedgeMakesSide(ctx, job, h);
@@ -196,7 +196,7 @@ __attribute__((noinline)) void TopoScatterLine(TopoContext ctx, device const Mes
         }
         return;
     }
-    // A bevel's wire edge ends on the ring of a vertex it retires, an edge split's on the sector of its corner, and any other line on each end's own output.
+    // Attach wire endpoints to bevel rings, split sectors or the original vertex output.
     const auto end = [&](uint corner, uint v, uint far) {
         if (TopologyIsBevel(job.Op)) return TopoBevelWireVertex(ctx, job, v, far);
         return job.Op == MeshTopologyOp::EdgeSplit ? TopoSectorVertex(ctx, job, corner) : vertex_offsets[v];

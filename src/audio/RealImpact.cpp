@@ -13,7 +13,7 @@ using std::ranges::max_element, std::ranges::iota_view, std::ranges::to;
 using std::views::transform;
 
 namespace {
-// Infer material from object names and images; '*' marks an uncertain assignment.
+// Materials inferred from names and images with uncertain assignments marked '*'.
 const std::unordered_map<std::string_view, std::string_view> MaterialNameForObject{
     {"CeramicKoiBowl", "Ceramic"},
     {"CeramicBowlFish", "Ceramic"},
@@ -86,7 +86,6 @@ std::expected<std::string, std::string> ValidateDirectory(const fs::path &direct
 }
 
 namespace {
-// Return the dataset in `directory` with mesh and recording paths relative to `reference`.
 std::expected<Source, std::string> ReadDirectory(const fs::path &directory, const fs::path &reference) {
     auto name = ValidateDirectory(directory);
     if (!name) return std::unexpected{name.error()};
@@ -104,15 +103,13 @@ std::expected<Source, std::string> LoadSource(const state::Registry &r, const fs
     return ReadDirectory(project::ResolveAsset(r, path), path);
 }
 
-// Ascend up ancestor directories until we find the RealImpact object name directory.
 std::optional<std::string> FindObjectName(const fs::path &start_path) {
-    static const std::regex pattern("^\\d+_.*"); // Integer followed by an underscore and any characters
+    static const std::regex pattern("^\\d+_.*");
     for (auto path = start_path; path != path.root_path(); path = path.parent_path()) {
         if (const auto dirname = path.filename().string(); std::regex_search(dirname, pattern)) {
-            // Extract the object name part after the underscore.
             if (const auto underscore_pos = dirname.find('_');
                 underscore_pos != std::string::npos && underscore_pos + 1 < dirname.length()) {
-                return dirname.substr(underscore_pos + 1); // Extract the object name.
+                return dirname.substr(underscore_pos + 1);
             }
         }
     }
@@ -139,8 +136,6 @@ std::vector<ListenerPoint> LoadListenerPoints(const fs::path &directory) {
 
 std::array<vec3, NumImpactVertices> LoadPositions(const fs::path &directory) {
     std::array<vec3, NumImpactVertices> impact_positions;
-    // const auto vertex_ids = npy::read_npy<long>(directory / "vertexID.npy").data;
-    // for (uint32_t i = 0; i < NumImpactVertices; ++i) VertexIndices[i] = vertex_ids[i * NumListenerPoints];
     const auto vertex_xyzs = npy::read_npy<double>(directory / "vertexXYZ.npy").data;
     for (uint32_t i = 0; i < NumImpactVertices; ++i) {
         const size_t vi = i * 3 * NumListenerPoints;
@@ -174,13 +169,11 @@ std::expected<std::array<LoadedSample, NumImpactVertices>, std::string> LoadSamp
         std::array<LoadedSample, NumImpactVertices> all_samples;
         float max_sample = 0;
         for (uint32_t i = 0; i < NumImpactVertices; ++i) {
-            // All listener points are recorded before the vertex moves.
-            // The offset is calculated relative to the current stream read position.
+            // Recordings group all listeners per vertex with offsets relative to the current stream position.
             const size_t advance_frames = (i == 0 ? listener_point_index : (NumListenerPoints - 1)) * frames_per_impact;
             auto frames = npy::read_npy<float>(stream, header, advance_frames, frames_per_impact).data;
             if (!stream) return std::unexpected(std::format("Failed to read RealImpact audio file: {}", file.string()));
             max_sample = std::max(max_sample, std::abs(*max_element(frames, [](auto a, auto b) { return std::abs(a) < std::abs(b); })));
-            // Synthetic key, unique per (sample file, listener, impact).
             auto key = fs::path{std::format("realimpact://{}/li{}_impact{}", source.string(), listener_point_index, i)};
             all_samples[i] = {std::move(key), std::move(frames)};
         }
@@ -195,8 +188,7 @@ std::expected<std::array<LoadedSample, NumImpactVertices>, std::string> LoadSamp
     }
 }
 
-// Adapt get_mic_world_space to Y-up coordinates.
-// https://github.com/samuel-clarke/RealImpact/blob/main/preprocess_measurements.py
+// Convert get_mic_world_space to Y-up (https://github.com/samuel-clarke/RealImpact/blob/main/preprocess_measurements.py).
 vec3 ListenerPoint::GetPosition(vec3 world_up, bool mic_center) const {
     const float angle = Radians(float(AngleDeg)), dist = float(DistanceMm);
     const vec3 pos{

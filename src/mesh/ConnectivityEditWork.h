@@ -9,13 +9,10 @@ struct ComputeChain;
 } // namespace mtl
 struct MeshClosure;
 
-// Assembles the incidence for local repair: the old neighborhood minus the replaced core halfedges and faces, plus the emitted handles.
-// Old writable vertices remain in the work even when deleted, so repair clears their incidence before retirement.
-// Before includes every existing vertex whose incidence emission changes, and emitted vertices can also name newly reserved slots.
-// Emission and this pass precede handle retirement.
-// Counts are valid once the chain has submitted.
+// Replace core halfedges and faces with emitted handles before retirement.
+// Include every changed vertex in Before, even deleted vertices whose incidence needs clearing.
+// Emitted vertices may use reserved slots and counts become valid after submission.
 struct ConnectivityEditWork {
-    // Work entries use handles from record id.
     ConnectivityEditWork(state::Registry &, mtl::ComputeChain &, uint32_t id, const MeshClosure &before, const std::array<ElementWork, 2> &replaced, const std::array<ElementHandleRange, 3> &emitted);
     void Finish(const mtl::ComputeChain &);
 

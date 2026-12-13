@@ -28,7 +28,7 @@ inline void TopoTriangulateFaces(TopoContext ctx, device const MeshTopologyJob &
     });
 }
 
-// The join cost of the quad a triangle would form with its neighbor across halfedge `h`, or a negative value when the pair does not join.
+// Return a negative cost for an ineligible triangle pair.
 inline float TopoJoinCost(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     // Follows Blender's error: normal difference across both diagonals plus each corner's deviation from a right angle.
     const uint opposite = ctx.SrcOpposite(job, h);
@@ -56,7 +56,7 @@ inline float TopoJoinCost(TopoContext ctx, device const MeshTopologyJob &job, ui
     return normal_error + shape_error;
 }
 
-// The lowest halfedge arriving at corner `h`'s vertex reachable without crossing a selected edge or a boundary: its edge-split sector.
+// Select the lowest incoming halfedge reachable without crossing selected edges or boundaries.
 // A wire corner is a sector of its own.
 inline uint TopoSectorRep(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     if (ctx.Src(job).HalfedgeFace(h) == InvalidOffset) return h;
@@ -84,7 +84,7 @@ inline uint TopoSectorRep(TopoContext ctx, device const MeshTopologyJob &job, ui
     return rep;
 }
 
-// The output vertex of corner `h` after an edge split: the vertex's own output plus its sector's rank among the sectors at the vertex.
+// Add the corner's sector rank to the vertex output index.
 inline uint TopoSectorVertex(TopoContext ctx, device const MeshTopologyJob &job, uint h) {
     const uint v = ctx.SrcCorners(job)[h];
     if (!(ctx.FlagVertices(job)[v] & TopoTagged)) return ctx.Counts(job, TopoCountVertices)[v];
@@ -111,7 +111,6 @@ inline uint TopoSectorCount(TopoContext ctx, device const MeshTopologyJob &job, 
     return sectors;
 }
 
-// The inset displacement at a corner between edges arriving from `a` and leaving to `b`, inside a face with normal `n`.
 inline float3 TopoInsetCorner(float3 a, float3 p, float3 b, float3 n, float thickness, float depth, bool even) {
     const float3 in_prev = TopoDirection(cross(n, p - a)), in_next = TopoDirection(cross(n, b - p));
     const float3 sum = in_prev + in_next;

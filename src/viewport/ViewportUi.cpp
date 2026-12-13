@@ -76,7 +76,7 @@ std::optional<std::pair<vec2, vec2>> ComputeBoxSelect(vec2 start, vec2 end, vec2
 
 void WrapMousePos(const ImRect &wrap_rect, vec2 &accumulated_wrap_mouse_delta) {
     const auto &g = *GImGui;
-    // After a wrap, re-wrapping waits for 2 non-boundary frames to guard against failed OS cursor warps.
+    // Require two interior frames before another cursor wrap in case the OS fails to move the pointer.
     static uint32_t wrap_guard[2]{};
     ImVec2 mouse_delta{0, 0};
     for (uint32_t axis = 0; axis < 2; ++axis) {
@@ -145,11 +145,11 @@ void BeginMeshDrag(state::Registry &r, FrameState &frame, MeshOperatorDrag::Op o
 action::nodes::AppendSubgraphNode LoopSlide(float factor, vec3 positive, uint32_t reference) {
     return {graph::BuiltinSubgraphId::LoopCutAndSlide, {Words(1u), Words(factor), Words(positive), Words(reference)}};
 }
-// The drawn mesh's selected vertex at the picked edge's midpoint, which the cut inserted, or InvalidOffset before the cut cooks.
+// Return the selected vertex inserted at the picked edge midpoint or InvalidOffset before evaluating the cut.
 uint32_t CutVertex(const state::Registry &r, const MeshOperatorDrag &drag) {
     const auto mesh = GetMesh(r, drag.MeshEntity);
     const auto vertices = mesh.VertexValues();
-    // The cut places the vertex at the midpoint within rounding, and no vertex of the uncut mesh lies there.
+    // Allow rounding at the midpoint and require no original vertex there.
     float nearest = 1e-6f * Dot(drag.Positive, drag.Positive);
     uint32_t found = InvalidOffset;
     r.Resources.get<const MeshStore>().GetSelectedElements(mesh.GetStoreId(), Element::Vertex).ForEach([&](uint32_t vertex) {
@@ -209,7 +209,7 @@ void UpdateMeshDrag(state::Registry &r, FrameState &frame) {
         frame.MeshDrag.reset();
         return;
     }
-    // Every viewport modal ends on the button release, so the pick never sees an edge a modal consumed.
+    // Finish modal operations on release before picking unused edges.
     if (IsMouseReleased(ImGuiMouseButton_Left)) {
         if (drag.Staged) action::Commit();
         frame.MeshDrag.reset();
@@ -224,7 +224,7 @@ void UpdateMeshDrag(state::Registry &r, FrameState &frame) {
         return;
     }
     if (drag.Value == Op::LoopSlide) {
-        // The slide orients each new loop's sides at the cut's vertex on the picked edge, so it waits for the cut to cook.
+        // Wait for cut evaluation to orient slide sides at the new vertex on the picked edge.
         if (drag.Reference == InvalidOffset) drag.Reference = CutVertex(r, drag);
         if (drag.Reference == InvalidOffset) return;
         const float length = Dot(drag.RailPx, drag.RailPx);
@@ -245,7 +245,6 @@ void UpdateMeshDrag(state::Registry &r, FrameState &frame) {
     drag.Staged = value;
 }
 
-// A menu opened this frame from the header opens at `anchor`.
 void DrawMeshOperatorMenus(state::Registry &r, std::optional<ImVec2> anchor) {
     using namespace action::mesh;
     const auto op = [](const char *label, auto a, action::Phase phase = action::Phase::Record) {
@@ -397,7 +396,6 @@ void DrawMeshOperatorMenus(state::Registry &r, std::optional<ImVec2> anchor) {
         items();
         EndPopup();
     };
-    // A menu of the header drops from its name there, so it has no title of its own.
     const auto header_menu = [&](const char *id, auto items) {
         if (anchor) SetNextWindowPos(*anchor);
         if (!BeginPopup(id)) return;
@@ -600,7 +598,7 @@ void Interact(state::Registry &r, FrameState &frame) {
         } else if (key(ImGuiMod_Alt | ImGuiKey_Z)) {
             action::Emit(action::view::ToggleXRay{viewport});
         }
-        // Tab uses the default RouteFocused route so widget tabbing in panels keeps working.
+        // Keep the default RouteFocused for Tab to preserve widget navigation in panels.
         const bool tab_no_mods = key(ImGuiKey_Tab, ImGuiInputFlags_None);
         const bool tab_ctrl = ctrl_key(ImGuiMod_Ctrl | ImGuiKey_Tab, ImGuiInputFlags_None);
         if (tab_no_mods || tab_ctrl) {
@@ -798,10 +796,9 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
     const float rounding = interface_theme.IconButtonRounding;
     const auto tool_button_size = std::bit_cast<ImVec2>(interface_theme.ToolButtonSize), header_button_size = std::bit_cast<ImVec2>(interface_theme.HeaderButtonSize);
     const float overlay_corner_gap = GetTextLineHeightWithSpacing() / 2.f;
-    // The guard holds through release because IsSingleClicked fires on release.
+    // Guard through release because IsSingleClicked fires on release.
     if (active && !IsMouseDown(ImGuiMouseButton_Left)) frame.OverlayControlsHovered = false;
     const bool any_popup_open = IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
-    // The header bar lies over the top of the viewport, in the color of Blender's.
     const float header_padding = overlay_corner_gap * 0.5f;
     const auto header_min = std::bit_cast<ImVec2>(viewport_rect.pos) + GetWindowContentRegionMin();
     const ImVec2 header_max{viewport_rect.pos.x + GetWindowContentRegionMax().x, header_min.y + header_button_size.y + overlay_corner_gap};
@@ -821,7 +818,6 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         const auto gesture = r.get<const BoxSelectState>(state::Document).Gesture;
         static constexpr float gap{4};
 
-        // The interaction mode, with the modes the active object takes.
         const auto mode_icon = [&](InteractionMode mode) {
             const auto &m = icons.Mode;
             return (mode == InteractionMode::Object ? m.Object : mode == InteractionMode::Edit ? m.Edit :
@@ -832,7 +828,6 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         const auto mode_label = [](InteractionMode mode) { return std::string{field::EnumLabel(mode)} + " Mode"; };
         const float mode_icon_size = header_button_size.y * ui::IconScale, mode_padding = (header_button_size.y - mode_icon_size) * 0.5f;
         const auto mode_width = [&](InteractionMode mode) { return mode_icon_size + mode_padding * 3.f + CalcTextSize(mode_label(mode).c_str()).x; };
-        // Draws the mode's icon and label in a row of the header's height from `min`.
         const auto draw_mode = [&](ImVec2 min, InteractionMode mode) {
             const vec2 corner{min.x + mode_padding, min.y + mode_padding};
             mode_icon(mode)->DrawIcon(corner, corner + vec2{mode_icon_size});
@@ -866,7 +861,6 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         }
         PopStyleVar();
 
-        // A menu of the header, which opens below its name and lists what `items` draws.
         const auto header_menu = [&](const char *name, auto items) {
             SetCursorScreenPos({mode_right + gap * 2.f, mode_min.y});
             PushStyleColor(ImGuiCol_Button, 0);
@@ -892,7 +886,6 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                 EndMenu();
             });
         }
-        // The element Edit mode selects.
         if (scope.MeshEdit) {
             const auto edit_mode = r.get<const EditMode>(state::Document).Value;
             const auto element_button = [&](const char *id, const SvgResource *icon, Element element) {
@@ -905,7 +898,6 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
             element_button("##Face", icons.Element.Face.get(), Element::Face);
             ui::EndIconButtonGroup();
             if (IsItemHovered()) frame.OverlayControlsHovered = true;
-            // The menus of each element's operators.
             if (!r.all_of<graph::SelectionEditing>(state::Document)) {
                 SetCursorScreenPos({GetItemRectMax().x + gap * 2.f, mode_min.y});
                 PushStyleColor(ImGuiCol_Button, 0);
@@ -1188,8 +1180,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
 
     const auto *task = r.try_get<const graph::SelectionEditing>(state::Document);
     if (active && scope.MeshEdit && !task) DrawMeshOperatorMenus(r, menu_anchor);
-    // Text as far right of the tool buttons as below the header, where the top of its capitals is.
-    // Text draws at whole pixels, so its line starts at the nearest one.
+    // Align capital tops below the header with the same inset used beside the tool buttons.
     const float text_indent = tool_button_size.x + overlay_corner_gap * 2.f;
     SetCursorScreenPos({header_min.x, std::round(below_header - GetFontBaked()->FindGlyph('H')->Y0)});
     Indent(text_indent);
@@ -1276,7 +1267,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         if (interact_result) gizmo.RenderTransform->P = interact_result->Start.P + interact_result->Delta.P;
     }
 
-    // The latch is a handoff from the operator's Apply to this overlay, consumed here rather than through an action.
+    // Consume the operator Apply flag directly in the overlay.
     r.remove<StartScreenTransform>(state::Document);
 }
 

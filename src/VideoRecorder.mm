@@ -20,7 +20,6 @@ namespace {
 // Preserve recording failures until the process reports its exit status.
 bool RecordingFailed{false};
 
-// Records a recording failure and prints it after the prefix that marks every recording failure in a log.
 template<typename... Args> void Fail(std::format_string<Args...> format, Args &&...args) {
     RecordingFailed = true;
     std::println(stderr, "VideoRecorder failed: {}", std::format(format, std::forward<Args>(args)...));
@@ -32,7 +31,7 @@ uint64_t BigEndian(const uint8_t *bytes, uint32_t count) {
     return value;
 }
 
-// The encoded frame without its SEI messages, one of which differs between encoder sessions.
+// Remove SEI messages because one varies between encoder sessions.
 CMSampleBufferRef WithoutSei(CMSampleBufferRef sample) {
     auto *block = CMSampleBufferGetDataBuffer(sample);
     std::vector<uint8_t> in(CMBlockBufferGetDataLength(block)), out;
@@ -52,7 +51,6 @@ CMSampleBufferRef WithoutSei(CMSampleBufferRef sample) {
     CMSampleBufferRef result = nullptr;
     CMSampleBufferCreateReady(nullptr, stripped, CMSampleBufferGetFormatDescription(sample), 1, 1, &timing, 1, &size, &result);
     CFRelease(stripped);
-    // The attachments mark frames other than keyframes.
     auto *from = CMSampleBufferGetSampleAttachmentsArray(sample, false);
     auto *to = CMSampleBufferGetSampleAttachmentsArray(result, true);
     if (from && CFArrayGetCount(from)) {
@@ -61,7 +59,7 @@ CMSampleBufferRef WithoutSei(CMSampleBufferRef sample) {
     return result;
 }
 
-// Zeroes the creation and modification times of the movie, track and media headers, which the writer sets to the time of writing.
+// Clear writer timestamps in movie, track and media headers for reproducible files.
 void ZeroMovieTimes(std::fstream &file, uint64_t begin, uint64_t end) {
     for (uint64_t at = begin; at + 8u <= end;) {
         std::array<uint8_t, 16> head{};
@@ -80,7 +78,7 @@ void ZeroMovieTimes(std::fstream &file, uint64_t begin, uint64_t end) {
         if (type == "moov" || type == "trak" || type == "mdia") {
             ZeroMovieTimes(file, at + header, at + size);
         } else if (type == "mvhd" || type == "tkhd" || type == "mdhd") {
-            // A version 1 header holds 64-bit times after its version and flags.
+            // Version 1 uses 64-bit timestamps after the version and flags.
             const std::array<char, 16> zeros{};
             file.seekp(int64_t(at + 12u));
             file.write(zeros.data(), head[8] == 1u ? 16 : 8);
@@ -90,7 +88,7 @@ void ZeroMovieTimes(std::fstream &file, uint64_t begin, uint64_t end) {
 }
 } // namespace
 
-// The encoder session and the MP4 writer, which takes the encoded frames and the audio once the first frame sets the video format.
+// The MP4 writer requires the first encoded frame to determine the video format before accepting video or audio.
 struct VideoRecorder::Encoder {
     VTCompressionSessionRef Session{};
     AVAssetWriter *File{};
@@ -100,11 +98,9 @@ struct VideoRecorder::Encoder {
     int Fps{};
     uint32_t SampleRate{};
     uint64_t AudioFrames{};
-    // The encoded frames the writer has not taken, which the session's callbacks append.
     std::mutex Lock;
     std::deque<CMSampleBufferRef> Frames;
     std::string EncodeError;
-    // The audio the writer has not taken.
     std::deque<CMSampleBufferRef> Sounds;
 
     ~Encoder() {
@@ -136,13 +132,13 @@ struct VideoRecorder::Encoder {
         if (const auto status = VTCompressionSessionCreate(nullptr, int32_t(extent.Width), int32_t(extent.Height), kCMVideoCodecType_HEVC, nullptr, (__bridge CFDictionaryRef)source, nullptr, output, this, &Session); status != noErr) {
             return std::format("VTCompressionSessionCreate returned {}", status);
         }
-        // Quality 0.75 at the faster encoder speed matches the error of x264's full-chroma CRF 10 at a fraction of its size.
-        // Without lookahead, the encoder's choices depend on the frames alone and not on when they arrive.
+        // At the faster preset, quality 0.75 matches full-chroma x264 CRF 10 error with smaller files.
+        // Disable lookahead to make encoding independent of frame arrival times.
         VTSessionSetProperty(Session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main42210_AutoLevel);
         VTSessionSetProperty(Session, kVTCompressionPropertyKey_Quality, (__bridge CFNumberRef) @0.75);
         VTSessionSetProperty(Session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
         VTSessionSetProperty(Session, kVTCompressionPropertyKey_SuggestedLookAheadFrameCount, (__bridge CFNumberRef) @0);
-        // The only key frame is the first, since the encoder otherwise places one every 30 frames.
+        // Use only the initial keyframe to avoid the default 30-frame interval.
         VTSessionSetProperty(Session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef) @(INT32_MAX));
         VTSessionSetProperty(Session, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
         VTSessionSetProperty(Session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
@@ -157,7 +153,6 @@ struct VideoRecorder::Encoder {
         return {};
     }
 
-    // Starts the file with the first encoded frame's format.
     std::string Start(CMFormatDescriptionRef video) {
         NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:Path.c_str()]];
         [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
@@ -181,7 +176,6 @@ struct VideoRecorder::Encoder {
         return {};
     }
 
-    // Appends the mono frames as one sample after the audio before it.
     void AddAudio(std::span<const float> frames) {
         if (!AudioFormat || frames.empty()) return;
         const auto bytes = frames.size_bytes();
@@ -195,8 +189,7 @@ struct VideoRecorder::Encoder {
         AudioFrames += frames.size();
     }
 
-    // Appends the samples each input is ready for.
-    // With `finishing`, marks each input finished and clears it once it took every sample, and returns once both did.
+    // Append available samples and, when finishing, wait for both inputs to drain before returning.
     std::string Drain(bool finishing) {
         const std::scoped_lock lock{Lock};
         if (!EncodeError.empty()) return EncodeError;
@@ -315,7 +308,7 @@ void VideoRecorder::CaptureFrame(const mtl::Texture &texture) {
     if (const auto status = CVPixelBufferPoolCreatePixelBuffer(nullptr, VTCompressionSessionGetPixelBufferPool(Video->Session), &pixels); status != kCVReturnSuccess) {
         return stop(std::format("no pixel buffer for a frame ({})", status));
     }
-    // The planes' textures write the pixel buffer's memory.
+    // Plane textures share storage with the pixel buffer.
     const auto plane = [&](MTL::PixelFormat format, uint32_t width, uint32_t index) {
         auto *descriptor = MTL::TextureDescriptor::texture2DDescriptor(format, width, Ex.Height, false);
         descriptor->setUsage(MTL::TextureUsageShaderWrite);

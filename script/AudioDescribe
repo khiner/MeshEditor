@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 
-# Reports measurable perceptual descriptors for one or more WAV files.
-# Usage: script/AudioDescribe a.wav [b.wav ...]
-# Reports activity, onset rate, decay, spectral flatness, tonal peaks, kurtosis, crest factor, modulation, centroid, and rolloff.
+# script/AudioDescribe a.wav [b.wav ...]
+# Report activity, onset rate, decay, spectral flatness, tonal peaks, kurtosis, crest factor, modulation, centroid and rolloff.
 
 import math
 import subprocess

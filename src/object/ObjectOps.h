@@ -4,7 +4,7 @@
 #include "mesh/PrimitiveType.h"
 #include "object/ObjectCreateInfo.h"
 #include "render/LightComponents.h"
-#include "scene/Entity.h" // ObjectType
+#include "scene/Entity.h"
 
 #include <expected>
 #include <filesystem>
@@ -15,20 +15,21 @@ struct MeshStore;
 // These operations are idempotent.
 void Show(state::Registry &, state::Entity);
 void Hide(state::Registry &, state::Entity);
-// Hides or shows the node and its descendants from their Visibility flags and the parent's Hidden state.
-// Runs only when the node's own effective visibility changed.
+// Propagate effective visibility changes through descendants using Visibility and the parent's Hidden state.
 void ApplyVisibility(state::Registry &, state::Entity);
 
 void ApplySelectBehavior(state::Registry &, state::Entity, MeshObjectCreateInfo::SelectBehavior);
-// Selects the loaded objects alone, and makes active the first camera of them in scene order, else the first mesh, armature, root empty or other object.
+// Select only loaded objects and activate the first in scene order by priority (camera, mesh, armature, root empty, other).
 void SelectLoadedObjects(state::Registry &, std::span<const state::Entity> objects);
 
-// Creates a mesh entity drawing the store record, whose graph's Source node takes the record's state as its history step ends.
+// Return the mesh for this store record.
+// Its Source node captures the record at the end of the history step.
 state::Entity AddMeshData(state::Registry &, uint32_t store_id);
 // Objects created without a parent join the frame's scene.
 // Callers apply SelectBehavior after entity creation.
 std::pair<state::Entity, state::Entity> AddMesh(state::Registry &, uint32_t store_id, const MeshObjectCreateInfo &);
-// Adds a mesh whose graph roots at the primitive's generator node, named after the primitive when the info has no name, and returns the mesh entity and the object that draws it.
+// Return the mesh and object with the primitive generator at the graph root.
+// Default to the primitive name.
 std::pair<state::Entity, state::Entity> AddMeshPrimitive(state::Registry &, const PrimitiveParameters &, const MeshObjectCreateInfo &);
 state::Entity AddMeshObject(state::Registry &, state::Entity mesh_entity, const MeshObjectCreateInfo &);
 
@@ -37,7 +38,7 @@ state::Entity CreateExtrasObject(state::Registry &, ObjectType, const ObjectCrea
 state::Entity AddEmpty(state::Registry &, const ObjectCreateInfo &);
 state::Entity AddCamera(state::Registry &, const ObjectCreateInfo &, std::optional<CameraLens> = {});
 state::Entity AddLight(state::Registry &, const ObjectCreateInfo &, std::optional<SceneLight> = {});
-// An armature object drawing the armature data entity, or fresh armature data when it is null.
+// Use new armature data for a null data_entity.
 state::Entity AddArmature(state::Registry &, state::Entity data_entity, const ObjectCreateInfo &);
 
 std::expected<std::pair<state::Entity, state::Entity>, std::string> ImportMesh(state::Registry &, const std::filesystem::path &, const MeshObjectCreateInfo &, bool deduplicate = false);

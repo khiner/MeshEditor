@@ -56,7 +56,7 @@ kernel void VertexFanKeys(device const BindlessSet &b [[buffer(BufferIndex_Bindl
     else { ctx.Scratch()[job.Keys+2u*i]=h; ctx.Scratch()[job.Keys+2u*i+1u]=at; }
     if (at != InvalidOffset) atomic_fetch_add_explicit(AtomicWord(ctx.Scratch()+ctx.CountWord(job,at)),1u,memory_order_relaxed);
 }
-// Each vertex tile's corner count, then the exclusive prefix of the tiles, whose last word is the job's total.
+// Replace per-tile corner counts with exclusive prefixes and store the job total in the last word.
 kernel void VertexFanTileScan(device const BindlessSet &b [[buffer(BufferIndex_Bindless)]],
     constant VertexFanBuildPushConstants &pc [[buffer(BufferIndex_PushConstants)]],
     uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]],
@@ -110,7 +110,7 @@ kernel void VertexFanScatter(device const BindlessSet &b [[buffer(BufferIndex_Bi
     threadgroup uint groups[128];
     RadixScatter(ctx.Sort(job),lane,tile.y,sl,sg,groups);
 }
-// Corners sorted by vertex rank fill the run in order, so each vertex's root starts at its rank's prefix.
+// Sort corners by vertex rank to place each root at its prefix.
 kernel void VertexFanEmit(device const BindlessSet &b [[buffer(BufferIndex_Bindless)]],
     constant VertexFanBuildPushConstants &pc [[buffer(BufferIndex_PushConstants)]],
     uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]],

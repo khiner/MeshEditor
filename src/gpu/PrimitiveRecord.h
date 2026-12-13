@@ -2,7 +2,6 @@
 
 #include "gpu/Types.h"
 
-// One primitive's meshlet range and LOD roots.
 struct PrimitiveRecord {
     uint32_t PrimitiveIndex DEFAULT();
     uint32_t Topology DEFAULT(); // Triangle, line or point, and one material can have all three
@@ -15,8 +14,7 @@ struct PrimitiveRecord {
     // The full-run span root and the leaf covering the original-geometry prefix.
     uint32_t LodRootNode DEFAULT(InvalidOffset);
     uint32_t LodFinestNode DEFAULT(InvalidOffset);
-    // The whole-primitive simplification scale that every rebuild of one of its LOD groups reuses.
+    // Reuse one primitive-wide simplification scale across LOD rebuilds.
     float SimplifyScale DEFAULT();
-    // Channels the current hierarchy preserves for material and debug shading.
     uint32_t LodAttributes DEFAULT(~0u);
 };

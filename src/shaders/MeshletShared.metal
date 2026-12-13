@@ -29,7 +29,7 @@ inline uint MeshletPrimitiveMaterialIndex(const thread Scene &scene, PrimitiveRe
 }
 
 
-// A cluster vertex is a corner handle for triangles and a vertex handle otherwise.
+// Use corner handles for triangle vertices and vertex handles elsewhere.
 inline uint MeshletVertexId(
     const thread Scene &scene, DrawData draw, uint topology, uint source_vertex
 ) {

@@ -13,7 +13,8 @@
 namespace snapshot::detail {
 
 void RegisterMesh(Tables &tables) {
-    // Restore graph outputs, the result states and Boolean placements of the node occurrences they cooked and owned entities directly, and rederive only plans.
+    // Restore graph outputs, occurrence results, Boolean placements and owned entities directly.
+    // Recompute only plans.
     Classify(
         tables,
         Concat(

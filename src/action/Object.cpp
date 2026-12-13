@@ -32,14 +32,13 @@
 #include <format>
 
 namespace {
-// A duplicated mesh entity, the index of its drawn record's clone, and its copy once the first duplicate creates it.
 struct MeshCopy {
     state::Entity Mesh;
     uint32_t Clone;
     state::Entity Copy{state::Null};
 };
 
-// A graph mesh's copy holds a copy of its graph and draws the clone, and an owned mesh's copy is a mesh whose Source node holds the clone.
+// Duplicate graph meshes with their graphs and convert owned mesh clones to Source nodes.
 state::Entity DuplicateOne(state::Registry &r, state::Entity e, MeshCopy *copy, std::span<const uint32_t> clones) {
     const ObjectCreateInfo create_info{
         .Name = std::string{NameStem(GetName(r, e))},
@@ -58,9 +57,9 @@ state::Entity DuplicateOne(state::Registry &r, state::Entity e, MeshCopy *copy, 
         return ::AddEmpty(r, create_info);
     }
 
-    // Bone sub-entities, the head and tail joints and bone entities, duplicate only with their bone.
+    // Duplicate joints and bone entities only with their bone.
 
-    // Camera, Empty and Light objects have an ObjectGeometry but create their own wireframe mesh.
+    // Camera, Empty and Light objects generate independent wireframes despite sharing ObjectGeometry.
     if (r.all_of<ObjectExtrasTag>(r.get<ObjectGeometry>(e).Entity)) {
         if (const auto lens = LensOf(r, e)) return ::AddCamera(r, create_info, *lens);
         if (const auto *light = r.try_get<const SceneLight>(e)) return ::AddLight(r, create_info, *light);
@@ -79,7 +78,7 @@ state::Entity DuplicateOne(state::Registry &r, state::Entity e, MeshCopy *copy, 
     return duplicate;
 }
 
-// Copies the clones' store records and render records together, in one submit after their entities exist.
+// Batch store and render copies after creating entities.
 void FinishClones(state::Registry &r, CloneCopies &copies, std::span<const uint32_t> clones) {
     if (clones.empty()) return;
     auto &meshes = r.Resources.get<MeshStore>();
@@ -145,17 +144,15 @@ void Apply(state::Registry &r, const Action &action) {
         if (!(linked ? CanDuplicateLinked(r) : CanDuplicate(r))) return;
         const profile::CpuScope scope{linked ? "DuplicateLinked" : "Duplicate"};
         auto entities = SelectedIn(r);
-        // A part duplicates with its object.
         std::erase_if(entities, [&](state::Entity e) { return r.all_of<SubElementOf>(e); });
         if (entities.empty()) return;
         const auto has_instance = [&](state::Entity e) { return r.all_of<Instance>(e); };
-        // A selected object below a selected parent duplicates in its parent's group, where its duplicate hangs below the parent's duplicate.
-        // An object with an Instance heads no group, since it duplicates alone with an Instance of the same subgraph.
+        // Duplicate selected descendants under their copied parents.
+        // Duplicate instances individually with the same subgraph.
         const auto joins_parent = [&](state::Entity e) {
             const auto parent = ParentOrNull(r, e);
             return parent != state::Null && !has_instance(parent) && std::ranges::contains(entities, parent);
         };
-        // Each group's root, then the selected objects below it.
         std::vector<std::vector<state::Entity>> groups;
         for (const auto e : entities)
             if (!joins_parent(e)) groups.push_back({e});
@@ -165,7 +162,6 @@ void Apply(state::Registry &r, const Action &action) {
             while (joins_parent(root)) root = ParentOrNull(r, root);
             std::ranges::find(groups, root, [](const auto &group) { return group.front(); })->push_back(e);
         }
-        // A group of several objects, or an object of a kind other than a mesh, duplicates through its copies.
         const auto copied = [&](const std::vector<state::Entity> &group) {
             const auto root = group.front();
             if (has_instance(root)) return false;
@@ -195,7 +191,7 @@ void Apply(state::Registry &r, const Action &action) {
         }
         CloneCopies copies;
         const auto clones = meshes.CloneMeshes(copies, sources, true);
-        // Each lone mesh object's duplicate, then the duplicates of the other groups together.
+        // Duplicate individual mesh objects before batching other groups.
         std::vector<std::vector<state::Entity>> duplicates(groups.size()), together;
         for (uint32_t i = 0u; i < groups.size(); ++i) {
             const auto src = groups[i].front();
@@ -211,7 +207,7 @@ void Apply(state::Registry &r, const Action &action) {
             if (copied(groups[i])) duplicates[i] = std::move(*next++);
             for (size_t m = 0; m < groups[i].size(); ++m) {
                 const auto src = groups[i][m], duplicate = duplicates[i][m];
-                // A duplicate takes its source's place: below the source's parent at the source's local transform, and in the subgraph that holds the source.
+                // Preserve parent, local transform and containing subgraph.
                 if (const auto parent = ParentOrNull(r, src); m == 0u && parent != state::Null) {
                     ::SetParent(r, duplicate, parent);
                     r.replace<Transform>(duplicate, r.get<const Transform>(src));
@@ -228,7 +224,6 @@ void Apply(state::Registry &r, const Action &action) {
         FinishClones(r, copies, clones);
         begin_translate();
     };
-    // Mesh-data components live on the object's mesh entity.
     auto for_each_mesh_target = [&](const Target &target, auto &&fn) {
         ForEachTarget(
             target,
@@ -326,11 +321,10 @@ void Apply(state::Registry &r, const Action &action) {
                 if (!material) return Fail(r, "The material does not exist");
                 r.Resources.get<MaterialRecords>().Update(std::as_bytes(std::span{&a.Value, 1}), uint64_t(material->Index) * sizeof(PBRMaterial) + a.Offset);
                 r.Resources.get<RenderChanges>().Materials.emplace(a.Material);
-                // A texture slot is an unsigned field, and the document page shows it as a reference.
+                // Present unsigned texture slot fields as references on the document page.
                 if constexpr (std::same_as<T, uint32_t>) r.Resources.get<graph::GraphChanges>().Pages.emplace(state::Document);
             },
             [&](const AddMaterial &a) {
-                // A new material starts as a copy of the default record.
                 const auto entity = ::AddMaterial(r, PBRMaterial{GetMaterials(r)[0]}, std::format("Material {}", r.view<const Material>().size() + 1u));
                 r.Resources.get<RenderChanges>().Materials.emplace(entity);
                 if (!a.PrimitiveIndex) return ::Select(r, entity);
@@ -352,7 +346,7 @@ void Apply(state::Registry &r, const Action &action) {
                     if (!HasLens(r, e)) return;
                     const float distance = std::max(Length(WorldTransformOf(r, e)->P), 1.f);
                     if (const auto *perspective = r.try_get<const Perspective>(e); perspective && a.Orthographic) {
-                        // A camera object's orthographic far plane is finite.
+                        // Use a finite orthographic far plane for camera objects.
                         auto orthographic = OrthographicFromPerspective(*perspective, distance);
                         orthographic.FarClip = perspective->HasFarClip() ? perspective->FarClip : std::max(perspective->NearClip + MinNearFarDelta, DefaultPerspectiveFarClip);
                         SetLens(r, e, orthographic);

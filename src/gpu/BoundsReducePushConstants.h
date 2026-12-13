@@ -2,7 +2,6 @@
 
 #include "gpu/Types.h"
 
-// Push constants shared by pose and bounds passes.
 // Posed-buffer slots are in SceneViewUBO.
 struct BoundsReducePushConstants {
     uint32_t BoundsEntrySlot DEFAULT();

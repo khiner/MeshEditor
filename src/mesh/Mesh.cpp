@@ -6,7 +6,7 @@
 
 #include "state/Registry.h"
 
-// Ericson's region test, where a pair of dot products decides each vertex, edge or interior region.
+// Ericson's region test uses two dot products per region.
 TrianglePoint ClosestPointOnTriangle(vec3 p, vec3 a, vec3 b, vec3 c) {
     const vec3 ab = b - a, ac = c - a;
     const vec3 ap = p - a, bp = p - b, cp = p - c;
@@ -19,8 +19,7 @@ TrianglePoint ClosestPointOnTriangle(vec3 p, vec3 a, vec3 b, vec3 c) {
     if (d6 >= 0 && d5 <= d6) return {c, {0, 0, 1}};
 
     const float va = d3 * d6 - d5 * d4, vb = d5 * d2 - d1 * d6, vc = d1 * d4 - d3 * d2;
-    // Zero-length edges defer to a nonzero edge.
-    // A point-degenerate triangle reaches the fallback below.
+    // Use a nonzero edge when possible and the point fallback for coincident vertices.
     const float ab_len2 = d1 - d3, ac_len2 = d2 - d6, bc_len2 = (d4 - d3) + (d5 - d6);
     if (vc <= 0 && d1 >= 0 && d3 <= 0 && ab_len2 > 0) {
         const float v = d1 / ab_len2;

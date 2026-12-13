@@ -18,12 +18,12 @@ struct NameHash {
 template<typename V> using NameMap = std::unordered_map<std::string, V, NameHash, std::equal_to<>>;
 } // namespace
 
-// Counts rather than set membership keep the derived index correct when loading source data with duplicate names.
+// Count duplicate imported names separately to keep the index correct after removal.
 struct EntityNameCounts {
     NameMap<size_t> Counts;
-    // Per stem, the N of each live "{stem}_{N}" name, once per name using it.
+    // Count live numeric suffixes per stem.
     NameMap<std::multiset<uint64_t>> Suffixes;
-    bool Stale{}; // A name changed in place, which the counts reflect once rebuilt
+    bool Stale{}; // Rebuild counts after in-place renaming
 };
 void Reset(EntityNameCounts &names, state::Registry &) { names = {}; }
 
@@ -32,7 +32,7 @@ struct StemSuffix {
     std::string_view Stem;
     uint64_t Suffix;
 };
-// The stem and numeric suffix of a "{stem}_{N}" name whose N fits in 64 bits.
+// Parse a trailing underscore and unsigned 64-bit suffix.
 std::optional<StemSuffix> ParseSuffix(std::string_view name) {
     const auto stem = NameStem(name);
     if (stem.size() == name.size()) return {};
@@ -50,7 +50,7 @@ void Track(EntityNameCounts &names, std::string_view name) {
     else names.Suffixes.emplace(parsed->Stem, std::multiset{parsed->Suffix});
 }
 
-// The counts hold stored names, which the handlers observe, since a shown name equals its base's.
+// Index stored names only because inherited names equal the base name.
 void TrackName(state::Registry &r, state::Entity e) {
     if (auto *names = r.Resources.find<EntityNameCounts>()) Track(*names, r.get<const Name>(e).Value);
 }

@@ -12,20 +12,15 @@ inline constexpr uint32_t ClusterLodMaxVertices{uint32_t(MeshletLimit::MaxVertic
 inline constexpr uint32_t ClusterLodMaxTriangles{uint32_t(MeshletLimit::MaxTriangles)};
 // Merge clusters below this triangle count into a neighbor.
 inline constexpr uint32_t ClusterLodMinTriangles{16};
-// Maximum clusters per DAG group.
-// A mesh at or below this count has no coarser level.
 inline constexpr uint32_t ClusterLodPartitionSize{16};
 // A face mesh with more level-zero clusters than one partition carries a coarser level.
 constexpr bool ClusterLodApplies(bool face_topology, uint32_t level0_count) { return face_topology && level0_count > ClusterLodPartitionSize; }
-// Render records one span-tree leaf covers.
 inline constexpr uint32_t ClusterLodSpanLeafRecords{64};
-// Children one span-tree node covers.
 // A wider tree reduces depth while increasing the granularity of pruned record runs.
 inline constexpr uint32_t ClusterLodSpanNodeWidth{64};
 inline constexpr uint32_t ClusterLodInvalid{~0u};
 
 struct meshopt_Bounds;
-// Pack a meshopt cone axis and cutoff into the record's ConeAxisCutoff field.
 uint32_t PackCone(const meshopt_Bounds &, bool cone_cull_safe);
 
 struct ClusterLodPrimitive {
@@ -46,7 +41,6 @@ struct ClusterLodSourceCluster {
     bool ConeCullSafe{};
 };
 
-// Provides mesh geometry to the DAG build.
 // Every span is borrowed for the duration of the call.
 struct ClusterLodMesh {
     TriangleVertexView CornerVertices;
@@ -69,7 +63,7 @@ struct ClusterLodMesh {
 };
 
 // Contains build-local offsets that integration rebases into mesh arenas.
-// A coarse cluster names representative corners of its own group's members only, so every corner it references lies in a finest cluster its group refines.
+// Select coarse representative corners only from group members to preserve membership in finest descendants.
 struct ClusterLodCluster {
     uint32_t VertexOffset{}, VertexCount{};
     uint32_t LocalTriangleOffset{}, TriangleCount{};
@@ -81,7 +75,6 @@ struct ClusterLodCluster {
     uint32_t RefinedGroup{};
 };
 
-// A DAG group: the merged bounds of its members and the error its simplification introduces.
 // A terminal group, which no coarser level replaces, carries error FLT_MAX.
 struct ClusterLodGroup {
     vec3 Center{};
@@ -91,27 +84,24 @@ struct ClusterLodGroup {
     uint32_t Primitive{};
 };
 
-// Describes one primitive's part of the build.
 // Coarse clusters and groups for a primitive are contiguous.
 struct ClusterLodPrimitiveRange {
     uint32_t FirstCluster{}, ClusterCount{};
     uint32_t FirstGroup{}, GroupCount{};
-    // RootNode covers the full record run.
-    // FinestNode covers the original-geometry prefix.
+    // RootNode covers all records and FinestNode covers the original geometry prefix.
     uint32_t RootNode{}, FinestNode{};
     // Converts normalized attribute weights to mesh units for every simplification of the primitive.
     float SimplifyScale{};
 };
 
-// Cluster IDs below Level0Count identify inputs.
-// Higher IDs index Clusters after subtracting Level0Count.
+// IDs below Level0Count identify inputs and higher IDs index Clusters after subtracting Level0Count.
 struct ClusterLodBuild {
     std::vector<ClusterLodCluster> Clusters;
     std::vector<uint32_t> VertexCorners;
     std::vector<uint8_t> LocalTriangles;
     std::vector<ClusterLodGroup> Groups;
     std::vector<uint32_t> GroupClusters;
-    // Stores one primitive-ordered span tree per primitive with contiguous record ranges and conservative bounds and error.
+    // Use one span tree per primitive with contiguous record ranges and conservative bounds and error.
     // A zero child count marks a leaf.
     std::vector<LodNode> Nodes;
     std::vector<uint32_t> Level0Groups;
@@ -125,7 +115,7 @@ struct ClusterLodBuild {
 // `serial` uses the reference remap and processes groups sequentially while preserving parallel-run output bytes.
 ClusterLodBuild BuildClusterLod(const ClusterLodMesh &, bool serial = false);
 
-// Rebuilds the DAG above existing clusters with BuildClusterLod's level loop and the whole build's weights, limits and error scaling.
+// Rebuild above existing clusters using BuildClusterLod weights, limits and error scaling.
 // The mesh's single primitive lists every cluster's local triangles in cluster order.
 // `levels` contains each cluster's level, and a cluster joins the pending pool at its level.
 // Preserve unshared boundary vertices to match untouched neighbors.

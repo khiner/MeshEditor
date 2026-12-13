@@ -46,9 +46,7 @@ if(NOT EXISTS ${MATERIALX_LIBRARIES_DEST})
     file(CREATE_LINK "${CMAKE_SOURCE_DIR}/lib/materialx/libraries" ${MATERIALX_LIBRARIES_DEST} SYMBOLIC)
 endif()
 
-# Put editable shader sources, compiled libraries, and shared GPU headers under one runtime path.
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/shaders")
-# Prune links whose source shader was deleted.
 file(GLOB SHADER_LINKS "${CMAKE_BINARY_DIR}/shaders/*")
 foreach(dst IN LISTS SHADER_LINKS)
     if(IS_SYMLINK "${dst}" AND NOT EXISTS "${dst}")
@@ -88,8 +86,8 @@ if(NOT EXISTS ${GPU_HEADERS_LINK})
     file(CREATE_LINK "${CMAKE_SOURCE_DIR}/src/gpu" ${GPU_HEADERS_LINK} SYMBOLIC)
 endif()
 
-# Enable sustained-contact audio with `SURFACE_AUDIO=1` or the cache variable.
-# The default links the modal-impact entry points in src/audio/SurfaceContactAbsent.cpp.
+# Enable sustained contact with SURFACE_AUDIO=1 in the environment or CMake cache.
+# The default build links the modal impact functions in src/audio/SurfaceContactAbsent.cpp.
 option(MESHEDITOR_SURFACE_AUDIO "Build the surface-contact audio model" $ENV{SURFACE_AUDIO})
 
 option(MESHEDITOR_APP "Build the MeshEditor app" ON)
@@ -133,7 +131,7 @@ if(MESHEDITOR_APP)
         USD_MUSEUM_DIR="${CMAKE_SOURCE_DIR}/external/usd-museum"
         $<$<BOOL:${MESHEDITOR_VALIDATE_ACTIONS}>:VALIDATE_ACTIONS>)
     set_target_properties(MeshEditor PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
-    # The embedded Info.plist gives the bare executable a bundle identifier, under which macOS keeps the app's own file dialog state.
+    # macOS uses the bundle ID in the embedded Info.plist to isolate file dialog settings for the bare executable.
     target_link_options(MeshEditor PRIVATE "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_SOURCE_DIR}/src/Info.plist")
     set_property(TARGET MeshEditor APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/src/Info.plist")
 endif()

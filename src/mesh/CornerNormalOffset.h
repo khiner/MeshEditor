@@ -4,8 +4,8 @@
 
 #include <cmath>
 
-// Its axes are the derived normal, the corner's first non-degenerate polygon edge projected off it, and their cross product.
-// Degenerate inputs take fixed fallback axes, so encode and decode rebuild the same frame.
+// Construct the frame from the derived normal, first nondegenerate projected edge and cross product.
+// Use fixed fallback axes to match encoding and decoding.
 struct CornerNormalFrame {
     vec3 Normal, Ref, Ortho;
 };
@@ -25,8 +25,8 @@ inline CornerNormalFrame ComputeCornerFrame(vec3 normal, vec3 p0, vec3 next, vec
     return {n, ref, Cross(n, ref)};
 }
 
-// A custom normal as (polar, azimuth) angles in the corner frame.
-// The polar angle is the atan2 of the tangent-plane part's length and the normal part, which holds small angles that an acos of the dot loses.
+// Encode polar and azimuth angles in the corner frame.
+// Use atan2 of tangent length and normal projection to preserve small angles.
 inline vec2 EncodeNormalOffset(vec3 custom, const CornerNormalFrame &frame) {
     const auto x = Dot(custom, frame.Ref), y = Dot(custom, frame.Ortho);
     const auto polar = std::atan2(std::sqrt(x * x + y * y), Dot(custom, frame.Normal));

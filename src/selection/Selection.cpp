@@ -58,7 +58,7 @@ vec3 EditSelectionCenter(const state::Registry &r) {
 
 StartPivot TransformPivot(const state::Registry &r) {
     const auto &roots = r.get<const TransformRoots>(state::Document);
-    // Selection, position edits and history restore publish the persistent element aggregates the edit center reads.
+    // Selection, position edits and history restores update the persistent aggregates used for the edit center.
     const bool mesh_edit = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit && !IsBoneEditMode(r);
     return {mesh_edit ? EditSelectionCenter(r) : roots.PivotPosition, roots.PivotRotation};
 }
@@ -116,7 +116,7 @@ std::vector<SelectionHit> ResolveHits(state::Registry &r, std::span<const state:
     const auto merge = [&](state::Entity target) {
         if (merge_parts) std::get<BoneHit>(*find(hits, target, HitEntity)).Part = BoneSel::Body;
     };
-    // A hit on a bone of a placed rig is a hit on the source's bone, which holds its selection.
+    // Select placed bones on the source rig.
     for (const auto e : raw) {
         if (bone_mode && r.all_of<BoneIndex>(e)) {
             const auto bone = PlacedSource(r, e);

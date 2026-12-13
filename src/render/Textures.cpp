@@ -57,7 +57,6 @@ MTL::SamplerMipFilter ToMipFilter(MipFilter filter) {
     std::unreachable();
 }
 
-// The pixel format of the other encoding of a format that has an sRGB form.
 std::optional<MTL::PixelFormat> OtherEncoding(MTL::PixelFormat format) {
     switch (format) {
         case MTL::PixelFormatRGBA8Unorm: return MTL::PixelFormatRGBA8Unorm_sRGB;
@@ -120,7 +119,6 @@ CubemapMipFacesF32 BuildDiffuseCubemapFromIrradiance(const std::array<vec3, 9> &
     return mip;
 }
 
-// Binds the cube at a new cube sampler slot.
 CubemapEntry BindCube(const mtl::Context &ctx, mtl::BindlessSet &slots, mtl::Texture image) {
     auto sampler = MakeLinearSampler(ctx, MTL::SamplerAddressModeClampToEdge);
     const auto slot = slots.Allocate(SlotType::CubeSampler);
@@ -132,7 +130,7 @@ CubemapEntry CreateCubemapEntryFromMipFacesF32(const mtl::Context &ctx, mtl::Bin
     const uint32_t base_size = mip_faces.front()[0].Width;
     auto image = mtl::CreateTextureCube(ctx, MTL::PixelFormatRGBA16Float, base_size, MTL::TextureUsageShaderRead, uint32_t(mip_faces.size()));
 
-    // The cube holds half floats, so each value clamps to the largest finite half.
+    // Clamp cubemap values to the largest finite half.
     std::vector<_Float16> halves;
     for (uint32_t mip = 0; mip < mip_faces.size(); ++mip) {
         const uint32_t size = std::max(1u, base_size >> mip);
@@ -168,35 +166,33 @@ KtxFormatPair SelectKtx2Format(const mtl::Context &ctx, bool srgb) {
     return {srgb ? MTL::PixelFormatRGBA8Unorm_sRGB : MTL::PixelFormatRGBA8Unorm, basist::transcoder_texture_format::cTFRGBA32};
 }
 
-// The textures take the GPU's working set over this divisor.
-// A large ray-traced scene holds a third of the working set outside its textures, which the other half holds one and a half times over.
+// Reserve half the GPU working set for textures.
+// Allow 1.5 times the observed nontexture usage of one third in large ray-traced scenes.
 constexpr uint64_t TextureBudgetDivisor = 2;
-// The bytes of the compressed textures' sources and blocks a materialization pass gathers before it commits them.
 constexpr uint64_t StagedBytesPerSubmit = 256u << 20;
 
 // The bytes of a level's BC6H blocks, one per four by four texels.
 uint64_t BlockBytes(uint32_t width, uint32_t height) { return uint64_t((width + 3u) / 4u) * ((height + 3u) / 4u) * 16u; }
 
-// The mip chain of a texture that a materialization pass fills from its first level, and the texture whose BC6H blocks it encodes from the chain, if any.
+// Keep source mip chains and optional BC6H destinations together.
 struct PendingTexture {
     mtl::Texture Source;
     mtl::MipChain Chain;
     MTL::Texture *Compressed{};
     mtl::ResidentBuffer Blocks;
 };
-// The textures of a materialization pass that fill on the GPU, which each command fills a level at a time across them.
-// The textures of the running command stay held until it completes.
+// Fill one mip level at a time across textures in each command.
+// Retain textures until their command completes.
 struct TextureUploadBatch {
     const mtl::Context &Ctx;
     const mtl::ComputePipeline &Downsample, &Encode;
     std::vector<PendingTexture> Pending, Running;
     uint64_t RunningSerial{0};
-    // The bytes of the pending sources and blocks of compressed textures.
     uint64_t StagedBytes{0};
 };
 
-// Commits a command that fills the pending mip chains, then encodes and copies the blocks of the compressed textures.
-// Returns once the command committed before it completes, so the batch holds the textures of two commands at most.
+// Generate mip levels before encoding and copying compressed blocks.
+// Wait for the preceding command to limit retained textures to two batches.
 void SubmitTextureUploadBatch(TextureUploadBatch &batch) {
     if (batch.Pending.empty()) return;
     const mtl::AutoreleaseScope native_scope;
@@ -322,7 +318,7 @@ struct MipUpload {
     size_t Offset, Bytes;
     uint32_t BytesPerRow;
 };
-// The host pixels of a pending upload: rows of the first level, or every transcoded KTX2 level located in `Data` by its MipUpload.
+// Use rows of level zero or MipUpload offsets into Data for every transcoded KTX2 level.
 struct DecodedTexture {
     std::variant<std::vector<std::byte>, std::vector<_Float16>> Data;
     std::vector<MipUpload> Mips;
@@ -369,8 +365,8 @@ std::expected<DecodedTexture, std::string> TranscodeKtx2(const mtl::Context &ctx
     return DecodedTexture{.Data = std::move(data), .Mips = std::move(mips), .Format = texture_format, .Width = width, .Height = height, .BytesPerPixel = 0};
 }
 
-// Halves the extent of decoded RGBA rows by averaging each two by two block, clamped at the last row and column.
-// Values average in linear light where the texture decodes from sRGB, as a generated mip chain averages them.
+// Average 2×2 blocks and clamp at the last row and column.
+// Average sRGB in linear light to match generated mip levels.
 void HalveTexture(DecodedTexture &decoded) {
     const uint32_t width = std::max(1u, decoded.Width / 2u), height = std::max(1u, decoded.Height / 2u);
     const auto block = [&](uint32_t x, uint32_t y, uint32_t c, auto &&read) {
@@ -420,8 +416,8 @@ void HalveTexture(DecodedTexture &decoded) {
     decoded.Height = height;
 }
 
-// Reads, decodes or transcodes the image on the calling thread, without the mip levels the texture budget drops.
-// A floating-point image keeps its linear values in half floats, and any other decodes to 8-bit RGBA, stored as sRGB when a read decodes it from sRGB.
+// Decode or transcode retained levels on the calling thread.
+// Preserve linear values in half floats for floating-point inputs and use RGBA8 with sRGB storage for sRGB reads otherwise.
 std::expected<DecodedTexture, std::string> DecodeTextureSource(const state::Registry &r, const Image &source, ImageUse use, uint32_t drop) {
     std::vector<std::byte> storage;
     const auto bytes = EncodedImageBytes(r, source, storage);
@@ -441,14 +437,13 @@ std::expected<DecodedTexture, std::string> DecodeTextureSource(const state::Regi
     return decoded;
 }
 
-// The bits of each texel of the texture an image's encoded format uploads to.
 uint32_t TexelBits(const mtl::Context &ctx, MimeType mime) {
     if (mime == MimeType::EXR || mime == MimeType::HDR) return 64u;
     if (mime == MimeType::KTX2) return SelectKtx2Format(ctx, false).Format == MTL::PixelFormatBC7_RGBAUnorm ? 8u : 32u;
     return 32u;
 }
 
-// The bytes of an image's textures for its reads after dropping mip levels from its extent, in BC6H blocks or in texels of the image's format.
+// Account for retained levels in BC6H blocks or native texels per encoding.
 // An 8-bit image read in both encodings across mip levels generates a mip chain in each.
 uint64_t TextureBytes(mtl::Extent2D extent, uint32_t texel_bits, ImageUse use, uint32_t drop, bool compressed) {
     uint64_t bytes = 0;
@@ -460,23 +455,21 @@ uint64_t TextureBytes(mtl::Extent2D extent, uint32_t texel_bits, ImageUse use, u
     return copies * bytes;
 }
 
-// The mip levels to drop from an extent so that its larger side is no larger than the limit.
 uint32_t DropFor(mtl::Extent2D extent, uint32_t limit) {
     uint32_t drop = 0;
     while (std::max(extent.Width, extent.Height) >> drop > limit) ++drop;
     return drop;
 }
 
-// Whether the budget can store the image's texture in BC6H blocks, which hold color without alpha: the image decodes to half floats, and no read takes its alpha or it holds none.
+// Use BC6H only for half-float sources with no required alpha channel.
 bool Compressible(const TextureEntry &t) { return t.TexelBits == 64u && !(t.Use.Alpha && t.Alpha); }
 
-// The power-of-two size limit of the read textures, whether they compress, and the bytes they take whole and uncompressed.
 struct TextureBudget {
     uint32_t Limit;
     bool Compress;
     uint64_t WholeBytes;
 };
-// Textures load whole and uncompressed if they fit the budget, else compressed where they can be, whole if that fits and else no wider than the largest power-of-two size under which they fit.
+// Try full uncompressed textures, then full resolution with eligible compression, then the largest power-of-two size that fits.
 TextureBudget BudgetTextures(std::span<const TextureEntry> held, std::span<const TextureEntry> pending, uint64_t budget) {
     const auto all = std::array{held, pending} | std::views::join;
     uint32_t largest = 1;
@@ -494,9 +487,9 @@ TextureBudget BudgetTextures(std::span<const TextureEntry> held, std::span<const
     }
 }
 
-// Uploads the decoded pixels, generates the mip chain of an image a read filters across mip levels and that has no transcoded levels, and binds the texture and its views at the image's slot.
-// A generated mip chain averages in linear light where the texture decodes from sRGB, and averages the stored values otherwise.
-// An image read both with and without sRGB decoding has a view in the other encoding, or a texture of its own where it generates its mip chain.
+// Generate missing mip chains on demand before binding texture views.
+// Average sRGB in linear light and other data as stored.
+// Use separate textures for generated mip chains in different encodings and shared views otherwise.
 TextureEntry MaterializeTextureEntry(const mtl::Context &ctx, TextureUploadBatch &batch, mtl::BindlessSet &slots, state::Entity entity, uint32_t slot, ImageUse use, const DecodedTexture &decoded) {
     const mtl::AutoreleaseScope native_scope;
     const auto data = std::visit([](const auto &pixels) { return std::as_bytes(std::span{pixels}); }, decoded.Data);
@@ -519,14 +512,13 @@ TextureEntry MaterializeTextureEntry(const mtl::Context &ctx, TextureUploadBatch
     mtl::Texture view;
     if (other && generated) view = upload(*other, MTL::TextureUsage(0));
     else if (other) view = {ctx, NS::TransferPtr((*texture)->newTextureView(*other)), texture.Extent, texture.MipLevels};
-    // A read in an encoding the image has no texture of reads the texture.
+    // Use the existing texture when the requested encoding has no separate texture.
     auto *const encoded = view ? *view : *texture;
     const bool srgb_storage = decoded.Format == MTL::PixelFormatRGBA8Unorm_sRGB || decoded.Format == MTL::PixelFormatBC7_RGBAUnorm_sRGB;
     slots.SetTextureViews(slot, srgb_storage ? encoded : *texture, srgb_storage ? *texture : encoded);
     return {.ImageEntity = entity, .Slot = slot, .Use = use, .Texture = std::move(texture), .View = std::move(view)};
 }
 
-// Prefilters an equirectangular image into the diffuse and specular cubemaps of an environment.
 EnvironmentPrefiltered PrefilterEquirectangular(const mtl::Context &ctx, mtl::BindlessSet &slots, const Pipelines &pipelines, const DecodedImageF32 &decoded, std::string name) {
     const mtl::AutoreleaseScope native_scope;
     constexpr auto rgba32f = MTL::PixelFormatRGBA32Float;
@@ -587,7 +579,6 @@ EnvironmentPrefiltered PrefilterEquirectangular(const mtl::Context &ctx, mtl::Bi
     return {.DiffuseEnv = BindCube(ctx, slots, std::move(diff_cube)), .SpecularEnv = BindCube(ctx, slots, std::move(spec_cube)), .Name = std::move(name)};
 }
 
-// The image node's decoded floating-point pixels.
 std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(const state::Registry &r, state::Entity entity, FloatImageSamples samples = FloatImageSamples::Automatic) {
     const auto *image = r.valid(entity) ? r.try_get<const Image>(entity) : nullptr;
     if (!image) return std::unexpected{std::string{"The image does not exist."}};
@@ -603,7 +594,7 @@ std::expected<CubemapMipFacesF32, std::string> DecodeCubeFaces(const state::Regi
         auto decoded = DecodeImageRgba32f(r, images[face]);
         if (!decoded) return std::unexpected{std::move(decoded.error())};
         if (decoded->Width != decoded->Height) return std::unexpected{std::format("Face {} must be square (got {}x{}).", face, decoded->Width, decoded->Height)};
-        // A face image holds its rows in the opposite order of the cubemap face.
+        // Reverse image rows for cubemap faces.
         const size_t row_floats = size_t(decoded->Width) * 4u;
         for (uint32_t y = 0; y < decoded->Height / 2u; ++y) {
             auto *row0 = decoded->Pixels.data() + size_t(y) * row_floats;
@@ -670,7 +661,7 @@ TextureSync SyncTextures(state::Registry &r, std::span<const ImageRead> op_reads
 
     auto &textures = r.Resources.get<TextureStore>();
     TextureSync sync;
-    // A texture whose image is gone, has another slot or has other reads uploads again or goes.
+    // Revalidate textures after image, slot or read changes.
     std::erase_if(textures.Textures, [&](const TextureEntry &entry) {
         const auto *image = r.valid(entry.ImageEntity) ? r.try_get<const Image>(entry.ImageEntity) : nullptr;
         const auto use = uses.find(entry.Slot);
@@ -678,7 +669,7 @@ TextureSync SyncTextures(state::Registry &r, std::span<const ImageRead> op_reads
         if (changed) sync.Changed.push_back(entry.ImageEntity);
         return changed;
     });
-    // The read slots that no texture holds upload, at the extents and with the alpha their headers hold.
+    // Use header dimensions and alpha for pending uploads.
     for (const auto &entry : textures.Textures) uses.erase(entry.Slot);
     const auto &ctx = r.Resources.get<const mtl::Context>();
     std::vector<TextureEntry> uploads;
@@ -700,7 +691,7 @@ TextureSync SyncTextures(state::Registry &r, std::span<const ImageRead> op_reads
         uploads[i].Extent = {header->Width, header->Height};
         uploads[i].Alpha = header->Alpha;
     });
-    // A texture that the budget's limit drops other levels from or compresses otherwise uploads again.
+    // Reupload when the budget changes mip selection or compression.
     const uint64_t budget_bytes = ctx.Device->recommendedMaxWorkingSetSize() / TextureBudgetDivisor;
     const auto budget = BudgetTextures(textures.Textures, uploads, budget_bytes);
     const auto compress = [&](const TextureEntry &t) { return budget.Compress && Compressible(t); };
@@ -742,8 +733,7 @@ TextureSync SyncTextures(state::Registry &r, std::span<const ImageRead> op_reads
                 results[i] = MaterializeTextureEntry(ctx, batch, slots, upload.ImageEntity, upload.Slot, upload.Use, *decoded);
                 return;
             }
-            // The texture loads BC6H compressed from a half-float source, whose mip chain a read across mip levels fills.
-            // The blocks are signed where a color channel holds a negative value, and else unsigned, which have twice the precision.
+            // Use signed blocks for negative colors and unsigned blocks otherwise for twice the precision.
             const auto &pixels = std::get<std::vector<_Float16>>(decoded->Data);
             bool negative = false;
             for (size_t p = 0; p < pixels.size() && !negative; p += 4u) negative = pixels[p] < 0 || pixels[p + 1] < 0 || pixels[p + 2] < 0;
@@ -751,7 +741,7 @@ TextureSync SyncTextures(state::Registry &r, std::span<const ImageRead> op_reads
             const uint32_t mip_levels = upload.Use.Mips ? mtl::MipLevelCount(extent.Width, extent.Height) : 1u;
             PendingTexture pending;
             mtl::Texture texture;
-            { // The source takes the pixels outside the lock, before the batch holds it.
+            { // Transfer pixels to the source outside the lock before batching.
                 const std::lock_guard lock{upload_mutex};
                 const mtl::AutoreleaseScope native_scope;
                 pending.Source = mtl::CreateTexture2D(ctx, MTL::PixelFormatRGBA16Float, extent, mip_levels > 1 ? MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite : MTL::TextureUsageShaderRead, mip_levels, MTL::StorageModeShared);
@@ -767,7 +757,7 @@ TextureSync SyncTextures(state::Registry &r, std::span<const ImageRead> op_reads
             batch.Pending.push_back(std::move(pending));
             slots.SetTextureViews(upload.Slot, *texture, *texture);
             results[i] = TextureEntry{.ImageEntity = upload.ImageEntity, .Slot = upload.Slot, .Use = upload.Use, .Texture = std::move(texture)};
-            // The sources and blocks of the compressed textures release once their fill completes, which bounds their memory.
+            // Release compression sources and blocks after GPU completion.
             if (batch.StagedBytes >= StagedBytesPerSubmit) SubmitTextureUploadBatch(batch);
         });
         FinishTextureUploadBatch(batch);
@@ -782,7 +772,7 @@ TextureSync SyncTextures(state::Registry &r, std::span<const ImageRead> op_reads
             entry.Drop = uploads[i].Drop;
             entry.Compressed = uploads[i].Compressed;
         } else {
-            // An image that fails to load keeps an entry without a texture, which loads again once its reads change, and its slot reads no texture.
+            // Keep a null slot after load failure and retry when reads change.
             textures.Textures.push_back({.ImageEntity = uploads[i].ImageEntity, .Slot = uploads[i].Slot, .Use = uploads[i].Use});
             slots.SetTextureViews(uploads[i].Slot, nullptr, nullptr);
             sync.Failures.emplace_back(std::format("Cannot load image '{}': {}", r.get<const Image>(uploads[i].ImageEntity).Name, results[i].error()));
@@ -861,7 +851,7 @@ IblSamplers MakeIblSamplers(const EnvironmentPrefiltered &pre) {
 std::vector<std::byte> ReadbackImageRgba8(const mtl::Context &ctx, const mtl::Texture &texture, uint32_t x, uint32_t y, mtl::Extent2D extent) {
     const size_t byte_size = size_t(extent.Width) * extent.Height * 4u;
     std::vector<std::byte> out(byte_size);
-    // A private attachment cannot be read directly, so it blits into a shared texture first.
+    // Blit private attachments to shared textures before readback.
     if (texture.Handle->storageMode() == MTL::StorageModePrivate) {
         const auto staging = mtl::CreateTexture2D(ctx, texture.Handle->pixelFormat(), extent, MTL::TextureUsageShaderRead);
         if (!mtl::CopyTextureRegion(ctx, texture, x, y, extent, staging)) {

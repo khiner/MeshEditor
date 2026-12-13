@@ -8,7 +8,7 @@
 #include <unordered_set>
 
 namespace {
-// Rewrites chain inputs as ranks into Outputs and orders the chains into batches by their read and write dependencies.
+// Remap inputs to output ranks and batch chains by read and write dependencies.
 void ScheduleEdgeChains(EdgeChainPlan &plan, bool move_all) {
     struct Access {
         uint32_t Rank, Read{}, Write{};
@@ -261,7 +261,6 @@ void RecordPlanCircularize(const MeshStore &meshes, const MeshPipelines &pipelin
             if (std::ranges::binary_search(excluded_edges, e) || a == b || selected_faces > 1u) continue;
             graphs[wire].push_back(e);
         }
-        // The surface chains and then the wire chains, once both completed.
         struct Joined {
             std::array<SelectedChains, 2> Chains;
             uint32_t Remaining{2u};

@@ -3,10 +3,8 @@
 #include <algorithm>
 #include <cassert>
 
-// Borrow a domain's live values without packing them for CPU consumers, in ascending handle order.
-// A packed soup or a dense set resolves an ordinal by offset.
-// A sparse set resolves an ordinal through its blocks in local order and the inclusive live-count prefix over them.
-// Index Values by arena address.
+// Visit live elements in handle order and index Values by arena address.
+// Use direct ordinal offsets for dense inputs and prefix counts in local block order for sparse sets.
 template<typename T> struct ElementView {
     std::span<const T> Values;
     std::span<const MeshElementBlock> Blocks;
@@ -19,7 +17,6 @@ template<typename T> struct ElementView {
         : Values(values), Blocks(blocks), Order(order), Prefix(prefix), Count(count) {}
     uint32_t size() const { return Count; }
     bool empty() const { return !Count; }
-    // The block list position and slot of a sparse ordinal.
     std::pair<uint32_t, uint32_t> Locate(uint32_t ordinal) const {
         assert(ordinal < Count);
         const auto at = uint32_t(std::ranges::upper_bound(Prefix, ordinal) - Prefix.begin());
@@ -38,7 +35,6 @@ template<typename T> struct ElementView {
         }
         throw std::logic_error("Live element count disagrees with membership.");
     }
-    // The handle of the element at an ordinal.
     uint32_t Handle(uint32_t ordinal) const {
         if (Order.empty()) return ordinal;
         const auto [at, slot] = Locate(ordinal);
@@ -94,7 +90,6 @@ template<typename T> struct ElementView {
     Iterator end() const { return {this, 0u, 0u, 0u, Count}; }
 };
 
-// An element domain's arena values read at one record's handles through its table entries.
 template<typename T> struct HandleValues {
     std::span<const T> Values;
     std::span<const uint32_t> Table;

@@ -10,8 +10,8 @@ struct ObjectOriginVaryings {
 
 constant float2 OriginCorners[4] = {float2(-1, -1), float2(1, -1), float2(-1, 1), float2(1, 1)};
 
-// A screen-aligned quad around each visible selected or active object's origin, and a point outside the clip volume for every other slot.
-// The dots draw in the instances' drawing order, so overlapping dots cover each other the same way for any slot layout.
+// Clip unselected and inactive origin dots.
+// Use instance draw order to resolve overlaps independently of slot layout.
 vertex ObjectOriginVaryings ObjectOriginVertex(
     uint vertex_id [[vertex_id]],
     uint order [[instance_id]],

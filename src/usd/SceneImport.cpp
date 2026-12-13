@@ -64,20 +64,18 @@ void WriteEdgeCreases(MeshStore &meshes, uint32_t store_id, const Subdivision &s
 }
 
 namespace {
-// A named attribute of the float components, in the domain.
 CustomAttribute FloatAttribute(std::string_view name, AttributeType type, std::span<const float> values, SourceDomain domain = SourceDomain::Vertex) {
     CustomAttribute a{.Name = AttributeNameOf(name), .Type = type, .Words = std::vector<uint32_t>(values.size()), .Domain = domain};
     std::memcpy(a.Words.data(), values.data(), values.size_bytes());
     return a;
 }
 
-// A material of the load: a Material prim's for one side, or a gprim's generated display material.
 struct LoadedMaterial {
     state::Entity Entity{state::Null};
-    std::vector<std::string> Primvars; // The primvar of each texture coordinate set it reads
+    std::vector<std::string> Primvars;
 };
 
-// The primvar of each texture coordinate set a document material reads: its held names, or else each set's own name up to the last set its record reads.
+// Use retained UV names or set names through the material's last referenced set.
 std::vector<std::string> PrimvarsOf(const state::Registry &r, state::Entity material) {
     if (const auto *sets = r.try_get<const MaterialUvSets>(material)) return sets->Names;
     const auto &record = GetMaterials(r)[r.get<const Material>(material).Index];
@@ -92,8 +90,8 @@ struct Loader {
     state::Registry &R;
     const Stage &S;
     const Scene &In;
-    const std::filesystem::path &File; // The stage's file
-    bool Splice{false}; // A read below a root takes the document's materials of the file's Material prims and of the display colors it reads
+    const std::filesystem::path &File;
+    bool Splice{false}; // Reuse document materials for bound prims and display colors in subtree reads.
     graph::MaterialImport Context{};
     struct MaterialPrim {
         std::optional<Prim> Handle;
@@ -102,14 +100,14 @@ struct Loader {
     };
     std::map<std::string, MaterialPrim> Materials{};
     std::map<std::tuple<std::array<float, 4>, bool, bool>, LoadedMaterial> DisplayMaterials{}; // By color, double-sidedness and translucency
-    std::vector<std::pair<state::Entity, AnimationChannel>> Channels{}; // Keys of the materials' records
+    std::vector<std::pair<state::Entity, AnimationChannel>> Channels{};
 
     using PrimvarReads = std::vector<std::span<const std::string>>;
 
-    // Builds the bound Material prims for each side in use and returns additional UV reads by mesh.
+    // Build materials for each bound side and return additional UV requirements per mesh.
     std::vector<PrimvarReads> LoadMaterials() {
-        // MeshEditor's relationship holds the document's Material prims in its order, and each one's attribute the sides that no gprim binds.
-        // Other materials build in the order of their first binding, since a prototype's path differs between opens of a stage.
+        // Respect recorded material order and unbound sides.
+        // Build remaining materials in first-binding order because prototype paths vary across stage opens.
         std::vector<decltype(Materials)::value_type *> ordered;
         const auto find = [&](const std::string &path) -> MaterialPrim * {
             if (path.empty()) return nullptr;
@@ -191,7 +189,7 @@ struct Loader {
             auto &[path, material] = *entry;
             for (const bool double_sided : {false, true}) {
                 if (!builds(material, double_sided)) continue;
-                // The builder gives the material it built for the prim already, so a second side builds anew.
+                // Rebuild the second side to avoid reusing the cached first side.
                 Context.Materials.erase(path);
                 auto imported = graph::ImportMaterial(R, *material.Handle, Context);
                 if (!imported) {
@@ -200,7 +198,7 @@ struct Loader {
                 }
                 if (!double_sided) action::object::Apply(R, action::object::Action{action::object::UpdateMaterial<uint32_t>{imported->Material, uint16_t(offsetof(PBRMaterial, DoubleSided)), 0u}});
                 for (auto &channel : imported->Channels) Channels.emplace_back(imported->Material, std::move(channel));
-                // A material keeps its prim and file, which a later read below a root reuses it by, except in a native prototype, whose path changes between opens of a stage.
+                // Reuse materials by prim and file except inside native prototypes with unstable paths.
                 if (!path.starts_with("/__Prototype")) {
                     R.emplace<PrimPath>(imported->Material, path);
                     R.emplace<::Path>(imported->Material, File);
@@ -221,7 +219,6 @@ struct Loader {
         return placement_reads;
     }
 
-    // The slot's Material prim for its side, or its generated display material.
     const LoadedMaterial &MaterialOf(const MaterialSlot &slot, const std::string &path) {
         if (!path.empty()) {
             if (const auto found = Materials.find(path); found != Materials.end()) {
@@ -251,8 +248,8 @@ struct Loader {
         return MaterialOf(slot, path).Entity;
     }
 
-    // Moves the texture coordinate sets the mesh's materials read into its four sets, with v flipped.
-    // Other primvars typed as texture coordinates take the free sets in name order, and the rest stay named attributes.
+    // Fill the four V-flipped UV slots with material inputs first, then typed UV sets in name order.
+    // Preserve remaining primvars as named attributes.
     void AssignTexcoords(SceneMesh &mesh, MeshSource &source, const PrimvarReads &reads) {
         std::array<std::string, MeshStore::MaxUvSets> names;
         for (const auto primvars : reads) {
@@ -279,7 +276,6 @@ struct Loader {
         }
     }
 
-    // Appends a node of the kind to the mesh's graph, linked from the displayed node, and displays it.
     state::Entity AppendNode(state::Entity mesh_entity, uint16_t kind) {
         const auto from = R.get<const graph::GeometryGraph>(mesh_entity).DisplayNode;
         action::nodes::Apply(R, action::nodes::Action{action::nodes::AddNode{mesh_entity, action::nodes::KindNode{kind}}});
@@ -288,7 +284,6 @@ struct Loader {
         action::nodes::Apply(R, action::nodes::Action{action::nodes::SetDisplay{mesh_entity, node}});
         return node;
     }
-    // A geompropvalue op node reading the named attribute of the type, linked into the node's input.
     void LinkAttribute(state::Entity mesh_entity, state::Entity to, std::string_view input, std::string_view attribute, mx::Type type, std::vector<uint32_t> fallback) {
         action::nodes::Apply(R, action::nodes::Action{action::nodes::AddNode{mesh_entity, action::nodes::OpNode{"geompropvalue"}}});
         const auto op = graph::NodesOf(R, mesh_entity).back();
@@ -344,20 +339,19 @@ std::vector<ObjectVariantSet> ObjectVariantSets(const state::Registry &r) {
 
 namespace {
 
-// MeshEditor's attribute of the default prim holding a name of the saved scene.
 std::optional<std::string> HeldName(const Stage &stage, std::string_view name) {
     const auto prim = DefaultPrim(stage);
     return prim ? Get<std::string>(*prim, name) : std::nullopt;
 }
 
-// What a read below a root replaces in the document.
+// Replacement context for a subtree import.
 struct Splice {
-    state::Entity Parent; // The replaced root's parent, or Null
-    std::vector<state::Entity> Scenes; // The scenes of a replaced root without a parent
-    std::map<std::string, state::Entity> Prototypes; // The subgraph of each prototype an instance outside the root uses, by the prototype's path
+    state::Entity Parent;
+    std::vector<state::Entity> Scenes;
+    std::map<std::string, state::Entity> Prototypes; // Preserve prototype subgraphs referenced outside the replaced subtree.
 };
 
-// The slot of the bound node's geometry source, which gives the geometry's default binding.
+// Geometry source slot for the default binding.
 MaterialSlot *SourceSlot(Scene &scene, const SceneBinding &binding) {
     auto &node = scene.Nodes[binding.Node];
     if (const auto *mesh = std::get_if<uint32_t>(&node.Content); mesh && node.SharedSlots.empty()) return &scene.Meshes[*mesh].Slots[binding.Slot];
@@ -365,8 +359,8 @@ MaterialSlot *SourceSlot(Scene &scene, const SceneBinding &binding) {
     return nullptr;
 }
 
-// Adds each of the scene's material variant sets to its owner object's material variants, and moves the base bindings each set replaces from the bound objects' to the owner's.
-// With `cleared_sources`, a geometry source's default binding is its base, which leaves its object without a base binding of its own.
+// Move overridden base bindings to the variant owner.
+// With cleared_sources, use source defaults as bases and omit per-object base bindings.
 void AddVariantSets(state::Registry &r, Scene &scene, std::span<const state::Entity> objects, Loader &loader, bool cleared_sources, std::map<state::Entity, ObjectMaterialVariants> &object_materials) {
     for (const auto &definition : scene.Variants) {
         const auto owner = objects[definition.Owner];
@@ -394,12 +388,11 @@ void AddVariantSets(state::Registry &r, Scene &scene, std::span<const state::Ent
     }
 }
 
-// Adds the scene of the stage at the path to the document, or with a splice, in place of the splice's root.
-// Returns each node's object and the first camera object outside prototypes.
+// Add a scene or replace the splice root and return node objects and the first camera outside prototypes.
 std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, const Stage &stage, Scene &scene, const std::filesystem::path &path, const Splice *splice) {
     for (auto &problem : scene.Problems) action::Warn(r, std::move(problem));
 
-    // A geometry's default binding is the one its source placement takes with its variant set cleared.
+    // Use the source placement's binding with its variant set cleared.
     for (const auto &set : scene.Variants) {
         for (const auto &binding : set.Base) {
             if (binding.Purpose != MaterialPurpose::All || binding.Material) continue;
@@ -410,7 +403,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     Loader loader{.R = r, .S = stage, .In = scene, .File = path, .Splice = splice != nullptr};
     const auto placement_reads = loader.LoadMaterials();
 
-    // Meshes are created in one batch, the gprims' and then each point instancer's points per prototype.
+    // Batch gprims before instancer points grouped by prototype.
     std::vector<MeshSource> sources;
     std::vector<uint32_t> mesh_of_source;
     for (uint32_t m = 0; m < scene.Meshes.size(); ++m) {
@@ -423,7 +416,6 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             records.push_back(MaterialIndexOf(r, material.Entity));
             if (!material.Primvars.empty()) reads.push_back(material.Primvars);
         }
-        // The points of a mesh without faces take its one slot's material.
         auto element_slots = mesh.Data.FaceCount() == 0 ? std::vector<uint32_t>(mesh.Data.Positions.size(), 0u) : std::move(mesh.FaceSlots);
         MeshSource source{.Data = std::move(mesh.Data), .Attrs = std::move(mesh.Attrs), .Primitives = {.ElementPrimitiveIndices = std::move(element_slots), .MaterialIndices = std::move(records)}, .FlatShaded = mesh.Faceted};
         reads.append_range(placement_reads[m]);
@@ -459,7 +451,6 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         }
         const auto m = mesh_of_source[i];
         mesh_entities[m] = e;
-        // A subdivided mesh appends a Subdivision Surface at its levels with its rules.
         if (const auto &subdivision = scene.Meshes[m].Subdivision) {
             WriteEdgeCreases(r.Resources.get<MeshStore>(), created[i].StoreId, *subdivision);
             const auto node = loader.AppendNode(e, graph::KindOf<graph::SubdivisionSurface>);
@@ -468,7 +459,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         }
     }
 
-    // Each prototype's objects form a scene subgraph the document keeps for its instances, inner prototypes first.
+    // Build nested prototype subgraphs before their instances.
     ReserveEntityNames(r, scene.Nodes.size());
     std::vector<state::Entity> objects(scene.Nodes.size(), state::Null), subgraphs(scene.Prototypes.size(), state::Null);
     state::Entity first_camera = state::Null;
@@ -493,7 +484,6 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
                     const mat3 rotation{o[0], o[1], o[2]};
                     r.patch<graph::TransformElements>(node_entity, [&](auto &t) { t.Delta.R = Normalize(ToQuat(rotation)); });
                 }
-                // A curved shape shades smooth, with the edges of its flat caps sharp.
                 if (shape->Type != ShapeType::Cube && shape->Type != ShapeType::Plane) {
                     const auto shade = loader.AppendNode(mesh_entity, graph::KindOf<graph::Shade>);
                     r.patch<graph::Shade>(shade, [](auto &s) { s.Mode = graph::ShadeMode::ByAngle; });
@@ -521,7 +511,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             r.emplace<KeptPrims>(e, node.Kept);
             return;
         }
-        // A native prototype's path changes between opens of a stage, so its objects keep paths below it.
+        // Retain native prototype paths relative to their unstable root.
         const auto below = [prefix = scene.Prototypes[node.Prototype].Path + "/"](const std::string &path) { return path.starts_with(prefix) ? path.substr(prefix.size()) : path; };
         KeptPrims kept;
         for (const auto &[path, prim] : node.Kept.Prims) {
@@ -534,7 +524,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         if (const auto p = scene.Nodes[n].Prototype; p != NoIndex) prototype_nodes[p].push_back(n);
     }
-    // A splice takes the subgraph of each prototype an instance outside its root uses, and makes only the prototypes its prims instance through the others.
+    // Reuse externally referenced subgraphs during splices and build only new dependencies.
     std::vector<bool> ordered(scene.Prototypes.size(), false);
     if (splice) {
         std::vector<bool> used(scene.Prototypes.size(), false);
@@ -555,7 +545,6 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         }
         for (uint32_t p = 0; p < scene.Prototypes.size(); ++p) ordered[p] = !used[p];
     }
-    // Prototypes make their subgraphs in the order the read meets them, each after those of the prototypes it instances.
     std::vector<uint32_t> prototype_order;
     const auto order_prototype = [&](this auto &&self, uint32_t p) -> void {
         if (ordered[p]) return;
@@ -579,20 +568,17 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         if (scene.Nodes[n].Prototype == NoIndex) create(n);
     }
-    // A splice's root takes the replaced root's place.
     for (uint32_t n = 0; splice && n < scene.Nodes.size(); ++n) {
         const auto parent = scene.Nodes[n].Parent;
         if (objects[n] == state::Null || scene.Nodes[n].Prototype != NoIndex || (parent != NoIndex && !scene.Nodes[parent].Dropped)) continue;
         SetParent(r, objects[n], splice->Parent);
         if (splice->Parent == state::Null) r.replace<SceneMembership>(objects[n], splice->Scenes);
     }
-    // A light's links hold the objects of the nodes their rules are on.
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         const auto *light = std::get_if<Light>(&scene.Nodes[n].Content);
         if (!light || objects[n] == state::Null || (light->LightLink == Link{} && light->ShadowLink == Link{})) continue;
         r.emplace<LightLinks>(objects[n], ToLinkCollection(light->LightLink, objects), ToLinkCollection(light->ShadowLink, objects));
     }
-    // A point instancer places each prototype's subgraph at its points, with the points' orientations and scales.
     std::vector<state::Entity> instancer_objects;
     for (uint32_t i = 0; i < instancer_parts.size(); ++i) {
         const auto [n, p] = instancer_parts[i];
@@ -602,15 +588,15 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         r.patch<graph::InstanceOnPoints>(node, [&](auto &instances) { instances.Subgraph = subgraphs[points.Prototype]; });
         loader.LinkAttribute(mesh_entity, node, "Rotation", "orientations", mx::Type::Vector4, {0u, 0u, 0u, std::bit_cast<uint32_t>(1.f)});
         loader.LinkAttribute(mesh_entity, node, "Scale", "scales", mx::Type::Vector3, {std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f)});
-        // The object takes the prim names of the instancer and the prototype.
+        // Preserve both instancer and prototype prim names.
         const auto &path = scene.Nodes[n].Path;
         const auto object = AddMeshObject(r, mesh_entity, {.Name = std::format("{} {}", path.substr(path.rfind('/') + 1u), scene.Prototypes[points.Prototype].Name), .Select = MeshObjectCreateInfo::SelectBehavior::None, .BeginTranslate = false});
         SetParent(r, object, objects[n]);
         instancer_objects.push_back(object);
     }
     SkinMeshes(r, scene, objects);
-    // An object keeps its prim's path when its parent's path and its name give another, parents first.
-    std::vector<std::pair<uint32_t, uint32_t>> depths; // Of each object outside the native prototypes, with its node
+    // Save paths that differ from parent path plus object name, processing parents first.
+    std::vector<std::pair<uint32_t, uint32_t>> depths;
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         if (objects[n] == state::Null || scene.Nodes[n].Path.starts_with("/__Prototype")) continue;
         uint32_t depth = 0;
@@ -621,13 +607,11 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     for (const auto [_, n] : depths) {
         if (PrimPathOf(r, objects[n]) != scene.Nodes[n].Path) r.emplace<PrimPath>(objects[n], scene.Nodes[n].Path);
     }
-    // A native prototype's object keeps its prim's path below the prototype where its name gives another prim name.
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         const auto &path = scene.Nodes[n].Path;
         if (objects[n] == state::Null || !path.starts_with("/__Prototype")) continue;
         if (path.substr(path.rfind('/') + 1u) != PrimName(GetName(r, objects[n]))) r.emplace<PrimPath>(objects[n], path.substr(path.find('/', 1u) + 1u));
     }
-    // An invisible prim hides its descendants.
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         if (!scene.Nodes[n].Invisible || objects[n] == state::Null) continue;
         r.emplace<Visibility>(objects[n], 0u);
@@ -635,7 +619,6 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     }
     const auto frames = ImportPhysics(r, scene, objects, mesh_entities);
     if (!splice) {
-        // Objects by prim, then the instancers' point objects and the physics frames.
         const auto acting = FrameScene(r);
         auto loaded = objects;
         loaded.append_range(instancer_objects);
@@ -675,14 +658,14 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     }
     for (auto &[object, materials] : object_materials) {
         if (materials.Base.empty() && materials.Sets.empty()) continue;
-        // More than one USD prim can share an editor owner. As before, equal authored ranks take name order.
+        // Multiple prims can share one owner, with ties in authored rank resolved by name.
         std::ranges::sort(materials.Sets, {}, [&](const MaterialVariantSet &set) {
             return std::pair{ranks.at({object, set.Name}), std::string_view{set.Name}};
         });
         r.emplace<ObjectMaterialVariants>(object, std::move(materials));
     }
 
-    // The dome, physics scenes and collision groups keep their prims on the scene.
+    // Store retained dome, physics scene and collision group prims on the scene.
     std::map<std::string, KeptPrim> scene_kept(scene.Physics.Kept.begin(), scene.Physics.Kept.end());
     if (scene.DomeLight) {
         const auto &dome = *scene.DomeLight;
@@ -707,8 +690,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         r.emplace_or_replace<KeptPrims>(acting, KeptPrims{std::move(scene_kept)});
     }
     KeyChannels(r, scene, objects, std::move(loader.Channels), HeldName(stage, "mesheditor:animation").value_or(path.stem().string()), splice != nullptr);
-    // An object holding variant sets keeps its stage's file, which a variant switch reads.
-    // The sets of a native prototype's prims belong to every instance of it.
+    // Keep the stage file for variant switching and share prototype sets across instances.
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         if (objects[n] == state::Null || scene.Nodes[n].Path.starts_with("/__Prototype")) continue;
         if (r.all_of<ObjectMaterialVariants>(objects[n]) || std::ranges::any_of(scene.Nodes[n].Kept.Prims, [](const auto &entry) { return !entry.second.VariantSets.empty() && !entry.first.starts_with("/__Prototype"); })) r.emplace<::Path>(objects[n], path);
@@ -723,13 +705,13 @@ std::expected<state::Entity, std::string> LoadStage(state::Registry &r, const st
     if (!stage) return std::unexpected{std::string{"the stage does not open"}};
     auto read = ReadScene(*stage);
     if (!read) return std::unexpected{std::move(read.error())};
-    // A document without a scene loads the stage into a new one, which holds what the stage keeps beyond its prims.
+    // Create a scene for a document without one and store stage-level data there.
     if (FrameScene(r) == state::Null) {
         const auto created = r.create();
         r.emplace<::Scene>(created);
         r.emplace<Name>(created, path.stem().string());
     }
-    // A scene holding no objects takes the saved scene's name.
+    // Apply the saved name to empty scenes.
     if (const auto scene_name = HeldName(*stage, "mesheditor:scene")) {
         const auto acting = FrameScene(r);
         if (std::ranges::none_of(r.view<const SceneMembership>(), [&](state::Entity root) { return InScene(r, root, acting); })) {
@@ -740,7 +722,6 @@ std::expected<state::Entity, std::string> LoadStage(state::Registry &r, const st
 }
 
 namespace {
-// Makes the components' references to the moved entities refer to their replacements.
 template<typename... C> void Repoint(state::Registry &r, const std::map<state::Entity, state::Entity> &moved) {
     (
         [&] {
@@ -770,8 +751,7 @@ std::expected<void, std::string> SelectVariant(state::Registry &r, state::Entity
     if (kept->Selection == variant) return {};
     const auto file = source->Value;
 
-    // The stage composes with the document's selections of its sets, and the switched set's new one.
-    // A native prototype's prims compose their instances' selections.
+    // Apply existing selections with the new variant and use instance selections for native prototypes.
     std::vector<VariantChoice> selections;
     for (const auto &held : ObjectVariantSets(r)) {
         if (const auto *held_file = r.try_get<const ::Path>(held.Owner); held_file && held_file->Value == file) selections.push_back({held.PrimPath, held.Name, held.Selection});
@@ -785,7 +765,7 @@ std::expected<void, std::string> SelectVariant(state::Registry &r, state::Entity
     const auto stage = selecting(variant);
     if (!stage) return std::unexpected{std::string{"the stage does not open"}};
 
-    // The switch reads the owner's prims, or those of the outermost object above it whose prim is a SkelRoot, since skinning binds within one.
+    // Reread the outermost enclosing SkelRoot to preserve skin bindings.
     auto root = owner;
     for (auto e = owner; e != state::Null; e = ParentOrNull(r, e)) {
         if (const auto at = PrimAt(*stage, PrimPathOf(r, e)); at && IsSchema(*at, "SkelRoot")) root = e;
@@ -794,7 +774,6 @@ std::expected<void, std::string> SelectVariant(state::Registry &r, state::Entity
     auto read = ReadScene(*stage, root_path);
     if (!read) return std::unexpected{std::move(read.error())};
     auto &scene = *read;
-    // The document's objects of the root's prims, by path.
     std::map<std::string, state::Entity> placed;
     const auto collect = [&](this const auto &self, state::Entity e) -> void {
         if (r.any_of<SubElementOf>(e)) return;
@@ -803,8 +782,7 @@ std::expected<void, std::string> SelectVariant(state::Registry &r, state::Entity
     };
     collect(root);
 
-    // A set whose variants differ only in material bindings becomes a material variant set of its prim's object, and the objects stay.
-    // An instance's prims belong to the prototype its instances share, so a switch on an instance reads them again.
+    // Update binding-only variants in place except on instances that require rereading shared prototype prims.
     const auto owner_node = std::ranges::find_if(scene.Nodes, [&](const SceneNode &node) {
         const auto found = node.Kept.Prims.find(prim);
         return found != node.Kept.Prims.end() && found->second.VariantSets.contains(set);
@@ -828,7 +806,7 @@ std::expected<void, std::string> SelectVariant(state::Registry &r, state::Entity
             Loader loader{.R = r, .S = *stage, .In = scene, .File = file, .Splice = true};
             loader.LoadMaterials();
             AddVariantSets(r, scene, objects, loader, false, object_materials);
-            // The set takes its place among the owner's sets by its prim's order of variant sets.
+            // Preserve authored set order.
             auto &owner_sets = object_materials.at(owner).Sets;
             const auto later = std::ranges::find_if(owner_sets.begin(), owner_sets.end() - 1, [&](const MaterialVariantSet &other) {
                 const auto rank = uint32_t(std::ranges::find(sets, other.Name) - sets.begin());
@@ -844,22 +822,21 @@ std::expected<void, std::string> SelectVariant(state::Registry &r, state::Entity
                 entry->second.VariantSets.erase(set);
                 if (!HoldsData(entry->second)) kept_prims.Prims.erase(entry);
             });
-            // The objects keep their animation, and the materials the set adds key theirs.
+            // Retain object animation and key newly added materials.
             scene.Animation = {};
             KeyChannels(r, scene, objects, std::move(loader.Channels), HeldName(*stage, "mesheditor:animation").value_or(file.stem().string()), true);
             return {};
         }
     }
 
-    // Otherwise the read replaces the root's objects, which keep their selection by prim.
     if (!scene.Physics.Bodies.empty() || !scene.Physics.Colliders.empty() || !scene.Physics.Joints.empty()) return std::unexpected{std::format("the prims below {} hold UsdPhysics prims, which a variant switch leaves as they are", root_path)};
     if (std::ranges::none_of(scene.Nodes, [&](const SceneNode &node) { return node.Path == root_path; })) return std::unexpected{std::format("the stage holds no prim at {} with the selection", root_path)};
-    std::map<std::string, std::pair<bool, bool>> selected; // Whether each replaced object is selected and active, by its prim's path
+    std::map<std::string, std::pair<bool, bool>> selected;
     for (const auto &[path, e] : placed) selected.emplace(path, std::pair{r.all_of<Selected>(e), r.all_of<Active>(e)});
     Splice splice{.Parent = ParentOrNull(r, root)};
     if (splice.Parent == state::Null) splice.Scenes = r.get<const SceneMembership>(root).Scenes;
     Destroy(r, placed | std::views::values | std::ranges::to<std::vector>());
-    // The replaced objects' meshes go now, and with them the prototypes only they instanced, so the read's objects and prototypes take their names.
+    // Remove replaced meshes and unshared prototypes first to free their names.
     ProcessObjectRemovals(r);
     CollectUnplacedSubgraphs(r);
     for (const auto [e, instance] : r.view<const ::Instance>().each()) {
@@ -869,7 +846,7 @@ std::expected<void, std::string> SelectVariant(state::Registry &r, state::Entity
     }
     const auto objects = Import(r, *stage, scene, file, &splice).first;
 
-    // References to the replaced objects from elsewhere move to the objects of the same prims.
+    // Redirect external references by prim path.
     std::map<state::Entity, state::Entity> moved;
     for (uint32_t n = 0; n < objects.size(); ++n) {
         const auto found = placed.find(scene.Nodes[n].Path);
@@ -877,7 +854,6 @@ std::expected<void, std::string> SelectVariant(state::Registry &r, state::Entity
         moved.emplace(found->second, objects[n]);
         const auto [is_selected, is_active] = selected.at(found->first);
         if (is_selected) r.emplace<Selected>(objects[n]);
-        // The import makes its first object active when it replaced the active one.
         if (is_active) {
             r.clear<Active>();
             r.emplace<Active>(objects[n]);

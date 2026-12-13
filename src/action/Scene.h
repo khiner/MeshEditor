@@ -10,26 +10,24 @@
 enum class BindingPurpose : uint8_t;
 
 namespace action::scene {
-// Creates an empty scene, unless the document holds MaxScenes.
+// Limit scenes to MaxScenes.
 struct Add {
     std::string Name;
 };
-// Removes the scene and the objects in no other scene, unless it is the only scene.
+// Preserve the last scene and objects shared with other scenes.
 struct Remove {
     state::Entity Scene;
 };
-// Adds the scene to the scenes of each selected node's root.
 struct LinkSelected {
     state::Entity Scene;
     Target Target{OnSelected{}};
 };
-// Removes the scene from the scenes of each selected node's root that is in another scene.
+// Preserve membership in at least one scene per selected root.
 struct UnlinkSelected {
     state::Entity Scene;
     Target Target{OnSelected{}};
 };
 
-// Lights the scene with a new image node of the equirectangular image file.
 struct SetEnvironmentImage {
     state::Entity Scene;
     std::filesystem::path Path;
@@ -47,7 +45,7 @@ struct DefineMaterialVariant {
     std::unique_ptr<MaterialVariantName> Name;
     bool Remove{};
 };
-// A variant of a set, or none for an empty variant: a material variant set of the owner for an empty prim, and else a set of the prim the owner keeps.
+// Use an empty prim for owner material variants and an empty variant for none.
 struct VariantName {
     std::string Prim, Set, Variant;
 };

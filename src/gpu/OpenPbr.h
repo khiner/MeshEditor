@@ -2,8 +2,7 @@
 
 #include "gpu/Types.h"
 
-// The parameterization a material's record holds.
-// An OpenPbr record's shared fields hold the open_pbr_surface inputs of the same meaning as their values: specular weight and color, thin film thickness in micrometers, the dispersion scale, and the transmission color and depth.
+// OpenPbr shares specular weight and color, thin film thickness (µm), dispersion scale, and transmission color and depth.
 enum class SurfaceModel : uint32_t {
     Gltf,
     OpenPbr,

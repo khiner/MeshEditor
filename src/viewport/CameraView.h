@@ -17,7 +17,6 @@ struct CameraView {
     float Distance;
     quat Orientation;
 
-    // Distances from the eye to the clip planes.
     // An infinite perspective far plane returns a finite fallback.
     float NearClip() const;
     float FarClip() const;

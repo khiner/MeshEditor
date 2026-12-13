@@ -61,7 +61,6 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
 
     const auto bar_origin = GetCursorScreenPos();
     {
-        // Pause spans the reverse and forward play slots while playing.
         constexpr float RecordSlots{1}, TransportSlots{6}, DeltaSlots{3};
         const float bar_w = h * (RecordSlots + TransportSlots + DeltaSlots) + ui::IconButtonSeam * (TransportSlots - 1 + DeltaSlots - 1) + spacing.x * 2;
         const auto record_p = bar_origin + ImVec2{(w - bar_w) * 0.5f, 0.f};
@@ -218,7 +217,6 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
                 emit(action::timeline::SetFrame{frame});
             }
         }
-        // Vertical scrolling zooms and horizontal scrolling pans.
         if (io.MouseWheel != 0.0f) {
             const float mouse_frame = x_to_frame(io.MousePos.x);
             const float mouse_frac = (io.MousePos.x - p0.x) / area.x - 0.5f;

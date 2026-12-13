@@ -32,7 +32,7 @@ kernel void MeshClosureExpand(JOB_TABLE_ARGS(MeshClosureJob)) {
             MarkWork(b, job.Work[1], h);
             MarkWork(b, job.Work[2], face);
             MarkWork(b, job.Work[3], conn.Edge(h));
-            // A line corner's pair takes the place of the next corner, so a line's two corners stay together.
+            // Use the paired line corner as successor to preserve line adjacency.
             const uint next = face == InvalidOffset ? conn.Previous(h) : conn.Next(h);
             if (next != InvalidOffset) {
                 MarkWork(b, job.Work[1], next);

@@ -1,5 +1,4 @@
 #pragma once
-// Writes posed positions at vertex arena addresses and reduces their vertex-block bounds.
 #include "MorphDeform.metal"
 #include "ArmatureDeform.metal"
 #include "TransformUtils.metal"

@@ -41,7 +41,7 @@ SparseBuffer::SparseBuffer(const Context &ctx, uint64_t virtual_bytes) : Ctx(ctx
 }
 
 namespace {
-// Addresses that span the source's resident pages, from one of its released clones when they still do.
+// Reuse released clone addresses when they still span the resident source pages.
 NS::SharedPtr<MTL::Buffer> TakeCloneAddresses(SparseBuffer &source) {
     const auto bytes = std::bit_ceil(source.ResidentBytes);
     while (!source.CloneAddresses.empty()) {
@@ -76,8 +76,8 @@ void SparseBuffer::ReserveAddresses(uint64_t bytes) {
     const auto size = Gpu ? CpuVirtualBytes : std::min(CpuVirtualBytes, std::max(std::bit_ceil(bytes), FirstGpuAddressBytes));
     auto next = Ctx.ReserveSparseAddresses(size);
     if (Gpu) {
-        // Committed commands can still read the old address, and the mapping update that unmaps it waits for them to complete.
-        // Later writes and history restores use the new address through the updated bindless slot.
+        // Wait for committed readers before unmapping the old address.
+        // Apply subsequent writes and history restores through the updated bindless slot.
         std::vector<std::pair<uint64_t, uint64_t>> mapped;
         if (ResidentBytes) mapped.emplace_back(0u, ResidentBytes / PhysicalPageBytes);
         Ctx.RetireSparseAddresses(std::move(Gpu), std::move(mapped), {});

@@ -9,7 +9,7 @@
 #include "gpu/MeshTopologyPushConstants.h"
 #include "gpu/PlaneSide.h"
 
-// A pipeline specialized for manifold sources leaves out OpenSubdiv's non-manifold rules.
+// Skip OpenSubdiv non-manifold handling in manifold-specialized pipelines.
 constant bool ManifoldConstant [[function_constant(uint(MeshTopologyConstant::Manifold))]];
 constant bool Manifold = is_function_constant_defined(ManifoldConstant) && ManifoldConstant;
 
@@ -17,7 +17,7 @@ constant uint TopoTagged = 1u;
 constant uint TopoKept = 2u;
 constant uint TopoInRegion = 4u;
 constant uint TopoNeedsCopy = 8u; // A vertex the operation must copy, including a split vertex with unselected users
-constant uint TopoRegionEdge = 32u; // A region vertex used by a selected edge
+constant uint TopoRegionEdge = 32u;
 constant uint TopoRegionSides = 2u; // State bit: a selected edge creates side faces
 constant uint TopoRegionUnselected = 0x80000000u; // Edge classification: at least one unselected face user
 constant uint TopoOnBoundary = 16u; // A vertex on a selected face's open edge
@@ -26,7 +26,7 @@ constant uint TopoListed = 64u;
 constant uint TopoLimitedQueued = 256u;
 constant uint TopoLabelsConverged = 4u;
 constant uint TopoSurfaceVertex = 128u; // A dissolve source vertex with at least one face user
-constant uint TopoDissolved = 4u; // A halfedge whose edge a dissolve removes
+constant uint TopoDissolved = 4u;
 constant uint TopoWireRemoved = 8u; // A loose edge attached to a dissolved surface vertex
 constant uint TopoSurfaceEdge = 16u; // A mapped halfedge belongs to a surviving simple face loop
 constant uint TopoSide = 1u; // A halfedge that extrudes a side quad
@@ -38,12 +38,12 @@ constant uint TopoCountFaces = 1u;
 constant uint TopoCountCorners = 2u;
 constant uint TopoCountWireCorners = 3u;
 constant uint TopoCountProvenance = 4u; // Pairs of the entry's output vertices and corners that blend a provenance run
-// A vertex or corner map whose first word is this blends the provenance run its next words hold: the first pair, the pair count and the source face.
+// This tag selects provenance blending from the following first pair, pair count and source face.
 constant uint TopoProvenanceMap = 0xfffffffeu;
 constant uint TopoVertexMapWords = 6u;
 constant uint TopoCornerMapWords = 8u;
 
-// A source domain's compact elements: the first source's, then a second source's from Split on.
+// Compact indices for the second source start at Split.
 struct TopoSourceDomain {
     ElementWorkDomain First, Second;
     uint Split;
@@ -103,8 +103,8 @@ inline void TopoWriteMap(device uint *map, uint4 sources, float s, float t) {
     map[5] = as_type<uint>(t);
 }
 
-// The face corners of a fan in fan order, which leave out its wire corners, as a range that is its own iterator.
-// A wire corner has no next corner, so a walk over the faces at a vertex takes this range.
+// Iterate face corners in fan order without wire corners.
+// Restrict face traversal to corners with successors.
 struct TopoFaceCorners {
     device const packed_uint2 *Items;
     uint Index, End;
@@ -121,7 +121,6 @@ struct TopoFaceCorners {
 struct TopoContext {
     device const BindlessSet &B;
     constant MeshTopologyPushConstants &Pc;
-    // The batch storage's slot and the first word of its scratch.
     SlotOffset Batch = {Pc.StorageSlot, Pc.ScratchOffset};
 
     device uint *Storage() const { return BindlessBufferMutable(uint, B, Batch.Slot); }
@@ -207,7 +206,7 @@ struct TopoContext {
         const TopoFaceCorners first = SrcFaceCorners(job, v).begin();
         return first.Index < first.End ? *first : InvalidOffset;
     }
-    // A corner at `v` to read corner attributes from: its first face corner, else its first wire corner, else the source's first halfedge.
+    // Prefer the first face corner, then first wire corner, then first source halfedge for attributes.
     uint SrcAnyCornerAt(device const MeshTopologyJob &job, uint v) const {
         const uint face = SrcFaceCornerAt(job, v);
         const uint2 fan = SrcFan(job, v);
@@ -292,7 +291,7 @@ struct TopoContext {
     TopoOutputRun<uint> DstOpposites(device const MeshTopologyJob &job) const { return {BindlessBufferMutable(uint, B, job.DstConnectivity.OppositesSlot), DstTable(job, 1u), job.DstCornerOffset}; }
     uint2 DstFaceRange(device const MeshTopologyJob &job, uint f) const { return Dst(job).FaceHalfedges(DstFaceDomain(job).Handle(f)) - job.DstCornerOffset; }
     // An output element interpolates four sources bilinearly: lerp(lerp(a, b, s), lerp(d, c, s), t).
-    // `marks` holds the bits of the node outputs whose sets hold an output vertex, face or corner's edge.
+    // Use marks bits for output membership of vertices, faces and corner edges.
     void WriteVertexMap4(device const MeshTopologyJob &job, uint d, uint4 sources, float s, float t, uint marks = 0u) const {
         TopoWriteMap(VertexMap(job) + TopoVertexMapWords * d, sources, s, t);
         if (job.VertexMarkOffset != InvalidOffset) Scratch()[job.VertexMarkOffset + d] = marks;
@@ -320,19 +319,17 @@ struct TopoContext {
         WriteCorner4(job, d, v_out, uint4(TopoProvenanceMap, first, count, 0u), 0.f, 0.f, edge_source, selected);
     }
 };
-// The unit vector along `v`, or zero for a vector without length, as the edge between two vertices at one point and the normal of a face without area are.
+// Return zero for zero-length vectors, including coincident endpoints and zero-area face normals.
 inline float3 TopoDirection(float3 v) { return dot(v, v) > 0.f ? normalize(v) : float3(0.f); }
-// A topology kernel's lane and threadgroup, the bindless set and the push constants, and the context of its tile's job.
 #define TOPOLOGY_ARGS uint lane [[thread_index_in_threadgroup]], uint group_id [[threadgroup_position_in_grid]], device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]], constant MeshTopologyPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 #define TOPOLOGY_CONTEXT const TopoContext ctx{bindless, pc}; const uint2 tile = ctx.Tile(group_id); device const MeshTopologyJob &job = ctx.Jobs()[tile.x]
-// Declares the context of a topology kernel's job and the thread's index `index` within the job.
 #define TOPOLOGY_THREAD(index) TOPOLOGY_CONTEXT; const uint index = tile.y * ScanTileSize + lane
 
 // The source elements an output element blends with their weights: a map's four bilinear sources, or its provenance run.
 struct TopoSources {
     uint Count;
     bool Blended; // More than one source carries weight
-    uint NearestIndex; // The source a discrete value follows
+    uint NearestIndex;
     uint4 Four;
     float4 Weights;
     device const packed_uint2 *Pairs;
@@ -389,7 +386,7 @@ inline float TopoUnit0Edge(TopoContext ctx, device const MeshTopologyJob &job, u
 inline void TopoWriteAttribute(TopoContext ctx, TopologyAttribute attribute, uint handle, uint4 value) {
     WriteNamedAttribute(ctx.B, attribute.Destination, attribute.Type, handle, value);
 }
-// Sets each node output of the domain true at the output element where the element's marks hold the output's bit, after the carried value the element took.
+// Set output membership from marks after copying attributes.
 inline void TopoWriteOutputs(TopoContext ctx, device const MeshTopologyJob &job, AttributeDomain domain, uint handle, uint marks) {
     for (uint i = 0u; i < MaxTopologyOutputs; ++i) {
         if (((marks >> i) & 1u) && ((job.OutputDomains >> (4u * i)) & 15u) == uint(domain)) WriteNamedAttribute(ctx.B, job.Outputs[i], AttributeType::Bool, handle, uint4(1u, 0u, 0u, 0u));
@@ -411,8 +408,7 @@ inline uint4 TopoBlendAttribute(TopologyAttribute attribute, TopoSources sources
 
 inline bool TopoTransformsCopies(device const MeshTopologyJob &job) { return (job.Flags & TopologyFlagTransformCopies) != 0u; }
 
-// An extruded region that borders unselected faces moves onto copied vertices.
-// A region that borders nothing duplicates.
+// Move extruded regions onto copied vertices at unselected neighbors and duplicate isolated regions.
 inline bool TopoRegionMoves(TopoContext ctx, device const MeshTopologyJob &job) { return TopologyBaseOp(job.Op) == MeshTopologyOp::ExtrudeRegion && ctx.DelOrig(job); }
 inline bool TopoRegionDuplicates(TopoContext ctx, device const MeshTopologyJob &job) {
     return TopologyBaseOp(job.Op) == MeshTopologyOp::DuplicateGeometry || (TopologyBaseOp(job.Op) == MeshTopologyOp::ExtrudeRegion && !ctx.DelOrig(job));
@@ -442,7 +438,7 @@ inline bool TopoEdgeDissolved(TopoContext ctx, device const MeshTopologyJob &job
 inline bool TopoLineCore(device const MeshTopologyJob &job) { return job.SrcFaceCount == 0u; }
 
 inline uint TopoRemainingEdges(TopoContext ctx, device const MeshTopologyJob &job, uint v) { return ctx.VertexEdgeTotal(job)[v] - ctx.VertexEdgeDissolved(job)[v]; }
-// A dissolve removes a face vertex left without edges, a dissolvable vertex left with two, and under vertex dissolve a dissolvable isolated point.
+// Remove isolated face vertices and dissolvable degree-two vertices, plus dissolvable isolated points in vertex mode.
 inline bool TopoVertexRemoved(TopoContext ctx, device const MeshTopologyJob &job, uint v) {
     if (!TopologyIsDissolve(job.Op)) return false;
     const uint flags=ctx.FlagVertices(job)[v];
@@ -451,7 +447,7 @@ inline bool TopoVertexRemoved(TopoContext ctx, device const MeshTopologyJob &job
     return remaining == 2u && (flags & TopoDissolvable) != 0u;
 }
 
-// The corner count of a face loop after its corners map through the vertex targets, with repeated targets and removed vertices dropped.
+// Count mapped corners after removing repeated targets and deleted vertices.
 inline uint TopoMappedLoopLength(TopoContext ctx, device const MeshTopologyJob &job, uint f) {
     const uint2 range = ctx.SrcFaceRange(job, f);
     if (!TopologyIsMerge(job.Op) && !TopologyIsDissolve(job.Op)) return range.y - range.x;
@@ -639,7 +635,7 @@ inline void TopoEmitFace(TopoContext ctx, device const MeshTopologyJob &job, uin
     ctx.SelectDstFace(job, fd, selected && !hidden);
 }
 
-// A corner's derived normal: its face normal on a sharp face, its sector normal on a seam, and its vertex normal otherwise.
+// Use face normals on sharp faces, sector normals at discontinuities and vertex normals elsewhere.
 // New corners interpolate these normals, never their polar and azimuth angles.
 inline float3 TopoDerivedCornerNormal(TopoContext ctx, constant MeshTopologyArenas &arenas, ElementLayers layers, ConnectivityView conn, uint h) {
     const uint face = conn.FaceAddress(conn.HalfedgeFace(h));

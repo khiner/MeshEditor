@@ -11,7 +11,7 @@ using numeric::vec3;
 
 struct MeshData;
 
-// MorphTangentDeltas points at the host-owned target-major tangent deltas, compacted in place with the vertices.
+// Compact host-owned target-major MorphTangentDeltas in place with the vertices.
 struct WeldTarget {
     uint32_t StoreId;
     MeshData *Data;

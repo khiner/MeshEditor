@@ -1,16 +1,17 @@
-"""Writes the canonical text dump of USD stages as OpenUSD reads them.
+"""Dump USD and MaterialX stages as OpenUSD reads them.
 
 Usage: UsdOracle.py <repo_root> <corpus directory> <output directory>
        UsdOracle.py --stdout <stage path>
 
-The stages are the USD and MaterialX files under the corpus directory, relative to `repo_root`.
-Each stage gets the file `<relative path>.<status>` in the output directory, which replaces what it held for the corpus.
-The status is `ok` for a stage whose file holds its dump, `unopened` when OpenUSD cannot open the stage, `error` when the dump raises, `crash` when OpenUSD crashes on it, or `excluded` for a stage that composes other stages of the corpus and holds nothing they do not.
-Lines starting with `~` hold what OpenUSD's schema classes compute.
-The stage layer reads none of them except the material surfaces and shader input sources, which its shading reads compute.
-Zeros print and hash without their sign, which the crate format drops from integral values.
-An asset path that resolves into a package shows the hash of the member's bytes.
-Run it with an OpenUSD Python build, with `-I` since the corpora are downloaded data.
+Use an OpenUSD Python build with -I to isolate downloaded corpora.
+Each run replaces the corpus output directory with one <repo-relative path>.<status> file per stage.
+An ok file contains the dump and unopened marks an OpenUSD open failure.
+Dump exceptions produce error files and process crashes produce crash files.
+Excluded stages only compose other corpus stages.
+Lines starting with ~ contain computed schema results.
+The stage reader computes only material surfaces and shader input sources from this group.
+Normalize signed zeros for text and hashing because crate drops the sign from integral values.
+Identify packaged assets by the hash of the member bytes.
 """
 
 import concurrent.futures
@@ -50,13 +51,13 @@ for width in "234":
     DTYPE["double" + width] = np.float64
 DTYPE.update({"quath": np.float16, "quatf": np.float32, "quatd": np.float64, "matrix2d": np.float64, "matrix3d": np.float64, "matrix4d": np.float64})
 
-# Python classes of scalar values whose type names carry none.
+# Map scalar types to Python classes when the values lack type information.
 SCALAR_CLASS = {
     "bool": bool, "uchar": int, "int": int, "uint": int, "int64": int, "uint64": int, "half": float, "float": float, "double": float,
     "timecode": Sdf.TimeCode, "string": str, "token": str, "asset": Sdf.AssetPath, "pathExpression": Sdf.PathExpression,
 }
 
-# Fields the dump shows in their own lines, and composition fields whose results it shows.
+# Omit metadata already printed separately or represented by composition results.
 PRIM_FIELDS = {
     "specifier", "typeName", "apiSchemas", "references", "payload", "inherits", "specializes", "variantSetNames", "variantSelection",
     "clips", "clipSets", "subLayers", "subLayerOffsets",
@@ -64,13 +65,13 @@ PRIM_FIELDS = {
 PROPERTY_FIELDS = {"typeName", "custom", "variability", "default", "timeSamples", "connectionPaths", "targetPaths", "spline"}
 CORPUS_EXTENSIONS = (".usd", ".usda", ".usdc", ".usdz", ".mtlx")
 MUSEUM_WINGS = ("animation", "cameras", "composition", "foundations", "geometry", "instancing", "lights", "materials", "physics", "rigging", "stage")
-# The museum's tours and wings, which reference its exhibits, and a thumbnail that references its asset.
+# Skip museum tours, wings and a thumbnail that only reference other corpus assets.
 EXCLUDED = {"external/usd-museum/tour.usda", "external/usd-museum/museum.usda", "external/usd-assets/full_assets/ElephantWithMonochord/SoC-ElephantWithMonochord_thumbnail.usda"}
 EXCLUDED.update("external/usd-museum/%s/%s.usda" % (wing, name) for wing in MUSEUM_WINGS for name in ("tour", wing))
-# Array elements dumped in full up to this count, and from each end beyond it.
+# Print both ends of arrays longer than FULL_COUNT.
 FULL_COUNT = 16
 END_COUNT = 3
-# Time samples dumped in full up to this count, and beyond it as their count, the hash of their lines, and the first and last.
+# For longer sequences, print the sample count, hash of all lines and first and last samples.
 FULL_SAMPLES = 4
 
 
@@ -79,7 +80,6 @@ def number(x):
         return "1" if x else "0"
     if isinstance(x, int):
         return str(x)
-    # Adding zero clears the sign of a zero.
     x = float(x) + 0.0
     return "nan" if math.isnan(x) else "%.17g" % x
 
@@ -190,7 +190,7 @@ class Dumper:
     def value(self, storage, is_array, value):
         return self.array(storage, value) if is_array else self.element(storage, value)
 
-    # Metadata values carry no declared type, so they are formatted from the Python value.
+    # Format untyped metadata by Python type.
     def loose(self, v):
         name = type(v).__name__
         if isinstance(v, (bool, int, float)):
@@ -204,7 +204,7 @@ class Dumper:
         if isinstance(v, Sdf.TimeCode):
             return number(float(v))
         if isinstance(v, Sdf.Int64ListOp):
-            # The items the list op's operations apply, as a point instancer reads its `inactiveIds`.
+            # Apply list operations in the same order as a point instancer reads inactiveIds.
             return self.loose(v.ApplyOperations([]))
         if name.startswith(("Vec", "Quat", "Matrix")):
             return self.element(("int" if name.endswith("i") else "float") + name[3] if name.startswith("Vec") else name.lower(), v)
@@ -251,7 +251,7 @@ class Dumper:
         uniform = attr.GetVariability() == Sdf.VariabilityUniform
         self.lines.append("  attr %s %s %s custom=%d authored=%d" % (attr.GetName(), type_name, "uniform" if uniform else "varying", attr.IsCustom(), attr.IsAuthored()))
         self.metadata("    ", attr, PROPERTY_FIELDS)
-        # A value stored with a type other than the declared one reads as absent.
+        # Treat values with the wrong storage type as absent.
         declared = attr.GetTypeName().type.pythonClass or SCALAR_CLASS.get(storage)
         def typed(v):
             return v if v is not None and storage and (declared is None or isinstance(v, declared)) else None
@@ -287,7 +287,7 @@ class Dumper:
             self.lines.append("  variant %s [%s] = %s" % (name, " ".join(variant_set.GetVariantNames()), variant_set.GetVariantSelection() or "-"))
         if prim.IsInstance():
             self.lines.append("  instance " + self.map_path(prim.GetPrototype().GetPath()))
-        # A transform is read from the transform operations of any prim with an `xformOpOrder` property, whatever its type.
+        # Read transforms from any prim with xformOpOrder.
         if prim.HasAttribute("xformOpOrder"):
             xformable = UsdGeom.Xformable(prim)
             if xformable.GetResetXformStack():
@@ -316,7 +316,7 @@ class Dumper:
         if prim.IsA(UsdGeom.Gprim):
             for primvar in sorted(UsdGeom.PrimvarsAPI(prim).FindPrimvarsWithInheritance(), key=lambda p: p.GetPrimvarName()):
                 self.lines.append("~ primvar %s %s %s" % (primvar.GetPrimvarName(), primvar.GetInterpolation(), self.map_path(primvar.GetAttr().GetPrim().GetPath())))
-        # A point instancer's instance transforms at the default time, or `-` where OpenUSD rejects its arrays.
+        # Return default instance transforms or '-' for invalid arrays.
         if prim.IsA(UsdGeom.PointInstancer):
             instancer = UsdGeom.PointInstancer(prim)
             time = Usd.TimeCode.Default()
@@ -324,11 +324,11 @@ class Dumper:
             unmasked = instancer.ComputeInstanceTransformsAtTime(time, time, UsdGeom.PointInstancer.IncludeProtoXform, UsdGeom.PointInstancer.IgnoreMask)
             transforms = instancer.ComputeInstanceTransformsAtTime(time, time)
             self.lines.append("~ instances default %s" % (self.array("matrix4d", Vt.Matrix4dArray(transforms)) if len(unmasked) == len(indices) else "-"))
-        # A material's surface is the shader output its `mtlx` render context reads, else its universal one.
+        # Prefer the mtlx surface output over the universal output.
         if prim.IsA(UsdShade.Material):
             shader, name, _ = UsdShade.Material(prim).ComputeSurfaceSource("mtlx")
             self.lines.append("~ surface %s %s" % (self.map_path(prim.GetPath()), self.map_path(shader.GetPath()) + ".outputs:" + name if shader else "-"))
-        # Each shader input's value comes from the shader outputs or authored inputs its connections reach.
+        # Follow connections to shader outputs or authored inputs.
         if prim.IsA(UsdShade.Shader):
             for shader_input in sorted(UsdShade.Shader(prim).GetInputs(), key=lambda i: i.GetFullName()):
                 sources = UsdShade.Utils.GetValueProducingAttributes(shader_input, shaderOutputsOnly=False)
@@ -352,7 +352,7 @@ class Dumper:
                         self.array("token", order) if order is not None else "-"))
                     self.influences(target, query.GetJointOrder())
 
-    # A skeleton's bind transforms, rest transforms, and joint local transforms at each time its animation samples, in full to nine digits.
+    # Print bind, rest and sampled joint-local transforms in full with nine digits.
     def pose(self, skeleton, query):
         path = self.map_path(skeleton.GetPrim().GetPath())
         def line(label, matrices):
@@ -365,8 +365,8 @@ class Dumper:
             for t in animation.GetJointTransformTimeSamples():
                 line(number(t), query.ComputeJointLocalTransforms(Usd.TimeCode(t)))
 
-    # A skinned mesh's joint influences per point, as the count per point and the hashes of the indices and weights.
-    # Each index is of the skeleton's joint order, mapped through the mesh's own joint order where it has one, and -1 for a joint the skeleton lacks.
+    # Report the influence count per point and hashes of indices and weights.
+    # Map mesh joint indices to skeleton order with -1 for missing joints.
     def influences(self, target, skeleton_order):
         points = UsdGeom.PointBased(target.GetPrim()).GetPointsAttr().Get()
         if points is None or not target.HasJointInfluences():
@@ -405,9 +405,9 @@ class Dumper:
 
 
 def physics_lines(stage):
-    """The `~ physics` lines of each prim the UsdPhysics parser reads, by path, in the stage's units and frame.
-    A joint's frames are the world positions of its local positions in the space of their relationship targets.
-    A prim's filtered pairs, which the parser gives each of its body, collider and articulation, appear once."""
+    """Return UsdPhysics lines by prim path in stage units and coordinates.
+    Convert each local joint position to world space through its relationship target.
+    List filtered pairs once per prim across bodies, colliders and articulations."""
     lines = {}
     paths = lambda targets: " ".join(sorted(str(p) for p in targets)) or "-"
     vector = lambda v: " ".join(number(x) for x in v)
@@ -457,7 +457,7 @@ def physics_lines(stage):
 
 
 def dump_file(path):
-    """Dumps one stage in its own process, since OpenUSD crashes on some files."""
+    """Isolate each stage in a subprocess to contain OpenUSD crashes."""
     result = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "--stdout", path], capture_output=True, text=True)
     status = {0: "ok", 1: "error", 2: "unopened"}.get(result.returncode, "crash")
     return status, result.stdout if status == "ok" else None, result.stderr

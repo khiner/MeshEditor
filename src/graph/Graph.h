@@ -28,21 +28,20 @@ namespace graph {
 struct Source {};
 struct Join {};
 
-// Combine Mesh 1 with each Mesh 2, in link order, into Mesh 1's space, which Space's world transform places.
-// The inputs are closed meshes or regions on one plane.
-// The world transform of the object a Mesh 2 came from places it, and a Mesh 2 from this graph's mesh stays in place relative to Mesh 1.
+// Combine closed meshes or coplanar regions in link order in Mesh 1's space.
+// Use Space and each source object's world transform for placement except for local Mesh 2 inputs.
 struct Boolean {
     BooleanOperation Operation{BooleanOperation::Difference};
     state::Entity Space{state::Null};
 };
 
-// Both inputs are closed surfaces in this graph's mesh space, or regions on parallel planes with Mesh 2's through the origin.
+// Use closed surfaces in graph space or regions on parallel planes with Mesh 2's plane through the origin.
 struct Minkowski {
     MinkowskiOperation Operation{MinkowskiOperation::Sum};
 };
 
-// Emit the surface where the Value field, positive inside, crosses Level, marched over the box from Min to Max.
-// Value evaluates on a body-centered lattice spaced at most EdgeLength apart, and the surface closes at the box.
+// Extract the positive-inside Value field at Level and close the surface at the box boundary.
+// EdgeLength sets the target spacing of the body-centered lattice.
 struct LevelSet {
     vec3 Min{-1, -1, -1}, Max{1, 1, 1};
     float EdgeLength{.1f};
@@ -53,24 +52,22 @@ using Generators = TypeList<primitive::Plane, primitive::Circle, primitive::Cube
 template<typename K>
 concept Generator = InTypeList<K, Generators>;
 
-// Replace the named attribute with the value evaluated on Domain.
 struct StoreNamedAttribute {
     AttributeName Name{};
     AttributeDomain Domain{AttributeDomain::Vertex};
 };
 
-// Hold the Value field evaluated on Domain of the input geometry, which the Value output gives at the elements the geometry passes on to the nodes after it.
+// Evaluate Value on the input domain and pass the captured field along with the geometry.
 struct Capture {
     AttributeDomain Domain{AttributeDomain::Vertex};
 };
 
-// Replace the named Bool attribute with the selection, in a linked attribute's domain or else the edit domain of the inline selection.
+// Store a Boolean mask on the linked attribute's domain or the inline selection's edit domain.
 struct StoreSelection {
     AttributeName Name{};
 };
 
-// Store the Value field over the geometry's layout in UV set UvSet on a Width by Height texel grid.
-// A texel holds the field at the point of a triangle covering its center, or else at the nearest point of the nearest triangle within Margin texels, and zero beyond.
+// Sample UvSet at texel centers and extend the nearest triangle by Margin texels, with zero beyond.
 struct Bake {
     uint32_t UvSet{0};
     uint32_t Width{1024}, Height{1024};
@@ -81,8 +78,8 @@ struct SetPosition {
     bool Offset{true};
 };
 
-// Move the selected vertices, all by default, by Delta around Pivot, in the space Frame maps positions into.
-// A nonzero Mirror first reflects them across the plane through Pivot with that normal.
+// Apply Delta about Pivot in Frame space to selected vertices or all vertices by default.
+// A nonzero Mirror specifies a plane normal for reflection through Pivot before Delta.
 struct TransformElements {
     Transform Delta{};
     vec3 Pivot{};
@@ -90,9 +87,9 @@ struct TransformElements {
     vec3 Mirror{};
 };
 
-// These position operators apply in the space Frame maps mesh-local positions into.
+// Frame maps mesh-local positions into the coordinate space for these operations.
 
-// Blend the selected vertices toward Radius from Center, or toward their mean distance from Center for a zero radius.
+// A zero radius uses the mean distance from selected vertices to Center.
 struct ToSphere {
     float Factor{1.f};
     vec3 Center{};
@@ -110,8 +107,8 @@ struct Shear {
     vec3 Center{}, Direction{1, 0, 0}, Normal{0, 0, 1};
     Transform Frame{};
 };
-// Extrude the selection Steps times, each step rotating Angle over Steps about Axis through Center and moving the displacement over Steps.
-// The displacement is Offset Scale along the region's normal or each element's normal, or Offset times Offset Scale.
+// Divide Angle and displacement evenly across Steps about Axis through Center.
+// Scale the region normal, each element normal or Offset by OffsetScale.
 struct Extrude {
     action::mesh::ExtrudeMode Mode{};
     vec3 Offset{};
@@ -132,11 +129,12 @@ struct SubdivisionSurface {
     FaceVaryingInterpolation FaceVarying{FaceVaryingInterpolation::Boundaries};
     TriangleSubdivision Triangles{TriangleSubdivision::CatmullClark};
 };
-// Refine the closed mesh with Cuts new vertices per edge onto smooth patches through its shading normals, creased where faces shade flat or edges are sharp.
+// Add Cuts vertices per edge on patches interpolating shading normals, with creases at flat faces and sharp edges.
+// Requires a closed mesh.
 struct SmoothSurface {
     uint32_t Cuts{2};
 };
-// Emit the outline of the mesh seen along Normal as a region on the plane through Point, one face per loop, in place of the mesh.
+// Project along Normal onto the plane through Point and emit one face per outline loop.
 struct Project {
     vec3 Point{}, Normal{0, 0, 1};
 };
@@ -158,8 +156,8 @@ struct Bend {
     quat Orientation{};
     Transform Frame{};
 };
-// Slide each selected vertex along its incident edge nearest Direction.
-// Even uses the edge length of the selected Reference vertex, or else the first selected vertex.
+// Slide along the incident edge nearest Direction.
+// Even uses the selected Reference edge length or that of the first selected vertex.
 struct VertexSlide {
     float Factor{0.5f};
     vec3 Direction{1, 0, 0};
@@ -167,8 +165,8 @@ struct VertexSlide {
     bool Even{false}, Flipped{false}, Clamp{true};
     Transform Frame{};
 };
-// Slide selected edge chains along adjacent faces toward the side Direction selects at the reference vertex.
-// The reference vertex is the selected Reference, or else the first selected vertex, and Even uses its rail length.
+// Slide chains across adjacent faces toward Direction at the selected Reference or first selected vertex.
+// Even uses the reference rail length.
 struct EdgeSlide {
     float Factor{0.5f};
     vec3 Direction{1, 0, 0};
@@ -176,8 +174,7 @@ struct EdgeSlide {
     bool Even{false}, Flipped{false}, Clamp{true};
     Transform Frame{};
 };
-// Flatten face regions and remaining edge components independently.
-// View flattens along ViewNormal, and X, Y and Z constrain local coordinates.
+// Flatten face regions and remaining edge components independently in view or local coordinates.
 struct Flatten {
     action::mesh::FlattenMethod Method{action::mesh::FlattenMethod::LeastSquares};
     float Factor{1.f};
@@ -186,22 +183,20 @@ struct Flatten {
     Transform Frame{};
 };
 
-// Set the sharpness of the selected elements by the edit domain their selection was captured in.
-// Faces take Sharp as their flat shading, edges as their mark, and vertices mark every edge touching them.
+// Sharp sets flat shading on faces, marks edges directly or marks all edges incident to selected vertices.
 struct MarkSharp {
     bool Sharp{true};
 };
 
-// Cut every edge whose projection crosses the segment from Start to End, in pixels of a view Extent pixels wide and high.
-// ViewProjection maps Frame space into the view's clip space.
-// Each cut divides its edge at the crossing's fraction along the projected edge.
+// Split crossing edges at the projected fractional distance in Extent pixels.
+// ViewProjection maps Frame space to clip space.
 struct Knife {
     vec2 Start{}, End{}, Extent{1, 1};
     mat4 ViewProjection{1.f};
     Transform Frame{};
 };
 
-// How every face shades: flat, smooth with no sharp marks, or smooth with each edge marked sharp whose faces' normals differ by more than Angle.
+// Smooth shading clears sharp marks unless angle-based shading marks edges above the face normal threshold.
 enum class ShadeMode : uint8_t { Flat,
                                  Smooth,
                                  ByAngle };
@@ -228,8 +223,8 @@ struct ObjectInfo {
     state::Entity Object{state::Null};
 };
 
-// The sink of a material's node graph, whose inputs are the gltf_pbr inputs a graph computes at each surface point, in PbrInput order.
-// An unlinked input reads its material's value, and a linked one replaces the value the material's factor and texture give.
+// Surface inputs follow gltf_pbr in PbrInput order.
+// Links replace the material's combined factor and texture at each surface point.
 struct Surface {};
 
 template<typename K> inline constexpr auto ObjectInput = nullptr;
@@ -237,15 +232,12 @@ template<> inline constexpr auto ObjectInput<ObjectInfo> = &ObjectInfo::Object;
 template<> inline constexpr auto ObjectInput<Boolean> = &Boolean::Space;
 template<> inline constexpr auto ObjectInput<InstanceOnPoints> = &InstanceOnPoints::Subgraph;
 
-// A set of data types, one TypeBit each.
 using DataTypes = uint16_t;
 constexpr DataTypes TypeBit(DataType type) { return DataTypes(1u << uint32_t(type)); }
 inline constexpr DataTypes NumericTypes = TypeBit(DataType::Float) | TypeBit(DataType::Vec2) | TypeBit(DataType::Vec3) | TypeBit(DataType::Vec4) | TypeBit(DataType::Color3) | TypeBit(DataType::Color4) | TypeBit(DataType::Int) | TypeBit(DataType::Bool);
 inline constexpr DataTypes MatrixTypes = TypeBit(DataType::Matrix33) | TypeBit(DataType::Matrix44);
-// The data types a mesh draws as a displayed node's result.
 inline constexpr DataTypes ResultTypes = TypeBit(DataType::Geometry) | TypeBit(DataType::Instances);
 
-// The attribute type that stores values of a numeric data type.
 constexpr AttributeType StorageOf(DataType type) {
     switch (type) {
         case DataType::Float: return AttributeType::Float;
@@ -265,7 +257,6 @@ constexpr AttributeType StorageOf(DataType type) {
     }
     std::unreachable();
 }
-// The data type of stored attribute values.
 constexpr DataType DataTypeOf(AttributeType type) {
     switch (type) {
         case AttributeType::Float: return DataType::Float;
@@ -278,31 +269,27 @@ constexpr DataType DataTypeOf(AttributeType type) {
     std::unreachable();
 }
 
-// A subgraph node's own state for a port of its subgraph: the link into an input port, and what an unlinked input port reads in place of its default.
+// Input port overrides apply only to this subgraph instance.
 struct SubgraphNodePort {
     uint16_t PortId{};
     SocketLink Source{};
     std::optional<NumericValue> Value{};
-    // The selection an unlinked selection port passes in place of each reader's inline selection.
+    // An unlinked selection port overrides each reader's inline selection.
     std::optional<InlineSelection> Selection{};
 };
-// Persistent on a node of a geometry or material graph: the subgraph it evaluates, and its own state of each port that has any, sorted by port id.
-// The subgraph holds a chain of nodes.
+// Persist only ports with local state, sorted by ID.
 struct SubgraphNode {
     SubgraphId SubgraphId{state::Null};
     std::vector<SubgraphNodePort> Ports;
 };
-// The user subgraph the id identifies, or null for a built-in subgraph.
 inline state::Entity UserSubgraph(const SubgraphId &id) {
     const auto *entity = std::get_if<state::Entity>(&id);
     return entity ? *entity : state::Null;
 }
 
-// Evaluates the MaterialX node `Node` with the declaration its input types resolve to.
-// Output is the stored output type of a node whose input types do not determine it.
-// Literals holds the type of each value input set to a literal, whose value is in its graph's op value block.
-// Texts holds each string input that is set.
-// Images holds the read of a document image of each unlinked image input, by input name.
+// Resolve MaterialX declarations from input types and use Output for ambiguous results.
+// Literals stores types only, with values in the graph's op value block.
+// Index document images by unlinked input name.
 struct Op {
     std::string Node;
     std::optional<mx::Type> Output;
@@ -337,16 +324,15 @@ inline constexpr size_t MaxParameterFields = 16u;
 struct Socket {
     DataTypes Types;
     SocketDirection Direction;
-    // The value differs across a domain, one per element.
-    // An output with it produces such a value, and an input with it accepts one.
+    // Varying sockets produce or accept one value per element.
     bool Varies{};
-    bool Reads{}; // The node reads this geometry input without editing it
-    const char *Name{}; // The editor label, or a label from the socket's types when null
+    bool Reads{};
+    const char *Name{}; // Null derives the label from socket types
     uint8_t Field{NoField};
     uint8_t Member{NoField};
-    bool Multi{}; // The input accepts any number of links, kept in order
-    bool Selection{}; // The input is a boolean field whose unlinked value is the node's inline selection
-    bool Called{}; // The node's position edit evaluates the program a varying input reads at each vertex it moves
+    bool Multi{}; // Ordered links
+    bool Selection{}; // Default to the inline selection
+    bool Called{}; // Evaluate the program at each moved vertex
     constexpr bool Carries(uint8_t field, uint8_t member) const { return Field == field && Member == member; }
     bool operator==(const Socket &) const = default;
 };
@@ -357,7 +343,6 @@ inline constexpr bool Single{false}, Varying{true};
 
 inline constexpr DataTypes Bool{TypeBit(DataType::Bool)}, Int{TypeBit(DataType::Int)}, Float{TypeBit(DataType::Float)}, Vec3{TypeBit(DataType::Vec3)}, Vec4{TypeBit(DataType::Vec4)};
 inline constexpr DataTypes Geometry{TypeBit(DataType::Geometry)}, Instances{TypeBit(DataType::Instances)}, Image{TypeBit(DataType::Image)};
-// The types an image holds, which image nodes read.
 inline constexpr DataTypes ImageValues = Float | TypeBit(DataType::Vec2) | Vec3 | Vec4 | TypeBit(DataType::Color3) | TypeBit(DataType::Color4);
 
 constexpr Socket Many(Socket socket) {
@@ -371,7 +356,7 @@ inline constexpr Socket JoinSockets[]{Many({Geometry, In, Single, true}), {Geome
 inline constexpr Socket BooleanSockets[]{{Geometry, In, Single, true, "Mesh 1"}, Many({Geometry, In, Single, true, "Mesh 2"}), {Geometry, Out}, {Bool, Out, Varying, false, "Intersection"}, {Bool, Out, Varying, false, "Mesh 2"}};
 inline constexpr Socket MinkowskiSockets[]{{Geometry, In, Single, true, "Mesh 1"}, {Geometry, In, Single, true, "Mesh 2"}, {Geometry, Out}};
 inline constexpr Socket OperatorSockets[]{{Geometry, In}, SelectionSocket, {Geometry, Out}};
-// An operator's Bool outputs, each true on the elements of one set it creates.
+// Each Boolean output marks one set of created elements.
 constexpr Socket Created(const char *name) { return {Bool, Out, Varying, false, name}; }
 inline constexpr Socket ExtrudeSockets[]{{Geometry, In}, SelectionSocket, {Geometry, Out}, Created("Top"), Created("Side")};
 inline constexpr Socket InsetSockets[]{{Geometry, In}, SelectionSocket, {Geometry, Out}, Created("Inner"), Created("Rim")};
@@ -393,7 +378,7 @@ inline constexpr Socket PointsSockets[]{{Geometry, In}, {Geometry, Out, Single, 
 inline constexpr Socket WholeSockets[]{{Geometry, In}, {Geometry, Out}};
 inline constexpr Socket InstanceSockets[]{{Geometry, In, Single, false, "Points"}, {Geometry, In, Single, true, "Instance"}, {Instances, Out}};
 inline constexpr Socket RealizeSockets[]{{Instances, In, Single, true}, {Geometry, Out}};
-// A color takes a single number for each component, and a normal takes a color's components.
+// Broadcast a scalar to all color components and copy color components to normals.
 inline constexpr DataTypes Color3{Float | Vec3 | TypeBit(DataType::Color3)}, Normal3{Vec3 | TypeBit(DataType::Color3)};
 inline constexpr Socket SurfaceSockets[]{
     {Color3, In, Varying, false, "base_color"},
@@ -423,7 +408,6 @@ inline constexpr Socket SurfaceSockets[]{
 
 } // namespace detail
 
-// The groups the editor files node kinds under.
 enum class KindGroup : uint8_t { Sources,
                                  Operators,
                                  Combine,
@@ -431,8 +415,7 @@ enum class KindGroup : uint8_t { Sources,
                                  Math,
                                  Generators,
                                  Instances };
-// What a node kind is apart from its parameters: its fixed sockets, the group the editor files it under, the elements its operator acts on, whether a node is added by its kind, and its help.
-// The elements an operator acts on are the domain its linked selection evaluates on without a selection of its own.
+// Evaluate linked selections on the operator's domain.
 struct KindSpec {
     std::span<const Socket> Sockets{detail::OperatorSockets};
     KindGroup Group{KindGroup::Operators};
@@ -516,7 +499,7 @@ template<> inline constexpr KindSpec Kind<MeshToPoints>{.Sockets = detail::Point
 template<> inline constexpr KindSpec Kind<InstanceOnPoints>{.Sockets = detail::InstanceSockets, .Group = KindGroup::Instances, .Help = "Places an instance of the second input at each point of the first"};
 template<> inline constexpr KindSpec Kind<RealizeInstances>{.Sockets = detail::RealizeSockets, .Group = KindGroup::Instances, .Help = "Emits a copy of the instance geometry for each instance, placed by its transform"};
 template<> inline constexpr KindSpec Kind<ObjectInfo>{.Sockets = detail::SourceSockets, .Group = KindGroup::Sources, .Help = "Emits another object's mesh in that mesh's local space"};
-// A subgraph node's and an op node's sockets come from their subgraphs.
+// Subgraphs define the sockets of op and subgraph nodes.
 template<> inline constexpr KindSpec Kind<SubgraphNode>{.Sockets = {}, .Help = "Uses a subgraph, whose ports are its inputs and outputs"};
 template<> inline constexpr KindSpec Kind<Op>{.Sockets = {}, .Group = KindGroup::Math, .Added = false, .Help = "Evaluates a MaterialX node on its inputs"};
 template<> inline constexpr KindSpec Kind<Surface>{.Sockets = detail::SurfaceSockets, .Added = false, .Help = "Computes the material's linked inputs at each surface point, and the material's own values set the rest. Transmission, and alpha in alpha masks and shadows, always take the material's values, since they decide visibility before the graph runs."};
@@ -545,7 +528,6 @@ template<size_t A, size_t B> consteval auto Spaced(field::fixed_string<A> a, fie
 }
 template<typename K, size_t I, typename F, size_t J> inline constexpr auto NestedLabel = Spaced(field::Label<K, I>, MemberLabel<F, J>);
 
-// Per-element parameters have varying sockets, and other numeric parameters do not vary.
 template<typename K> inline constexpr field::Table<K, DataTypes> PerElement{};
 template<> inline constexpr field::Table<Extrude, DataTypes> PerElement<Extrude>{
     {&Extrude::Offset, Vec3},
@@ -562,7 +544,7 @@ template<> inline constexpr field::Table<action::mesh::Inset, DataTypes> PerElem
 template<> inline constexpr field::Table<action::mesh::ShrinkFatten, DataTypes> PerElement<action::mesh::ShrinkFatten>{{&action::mesh::ShrinkFatten::Distance, Float}};
 template<> inline constexpr field::Table<action::mesh::SmoothVertices, DataTypes> PerElement<action::mesh::SmoothVertices>{{&action::mesh::SmoothVertices::Factor, Float}};
 template<> inline constexpr field::Table<action::mesh::Randomize, DataTypes> PerElement<action::mesh::Randomize>{{&action::mesh::Randomize::Amount, Float}};
-// The kinds whose run is a position edit, which evaluates a program a per-element parameter reads at each vertex it moves.
+// Position edits can evaluate varying inputs directly at moved vertices.
 template<typename K> inline constexpr bool EditsPositions{false};
 template<> inline constexpr bool EditsPositions<action::mesh::ShrinkFatten>{true};
 template<> inline constexpr bool EditsPositions<action::mesh::SmoothVertices>{true};
@@ -618,7 +600,6 @@ inline constexpr auto GeneratorKind = detail::PerKind(NodeKinds{}, []<typename K
 inline constexpr uint16_t KindCount = uint16_t(SocketCount.size());
 inline constexpr size_t MaxInputs = std::ranges::max(InputCount);
 
-// Each kind's multi-input socket, or NoSocket.
 inline constexpr uint16_t NoSocket = UINT16_MAX;
 inline constexpr auto MultiInput = detail::PerKind(NodeKinds{}, []<typename K> {
     constexpr auto sockets = detail::SocketsOf<K>();
@@ -626,10 +607,7 @@ inline constexpr auto MultiInput = detail::PerKind(NodeKinds{}, []<typename K> {
     const auto found = std::ranges::find(sockets, true, &Socket::Multi);
     return found == sockets.end() ? NoSocket : uint16_t(found - sockets.begin());
 });
-// A node has one input slot per input socket, then one slot per extra link of its multi-input socket, in order.
-// The first link of a multi-input socket is in the socket's own slot.
-// A node whose sockets come from its subgraph has one slot per input socket.
-// The kind's output socket `i` after its result.
+// Reserve one slot per input and append extra links in order after these slots.
 constexpr uint16_t FieldOutput(uint16_t kind, uint32_t i = 0u) { return uint16_t(InputCount[kind] + 1u + i); }
 constexpr uint16_t SlotSocket(uint16_t kind, uint16_t slot) { return MultiInput[kind] != NoSocket && slot >= InputCount[kind] ? MultiInput[kind] : slot; }
 constexpr uint16_t SlotOf(uint16_t kind, uint16_t socket, uint16_t index) { return index == 0u ? socket : uint16_t(InputCount[kind] + index - 1u); }
@@ -651,7 +629,7 @@ inline constexpr auto Sockets = []<typename... Ks>(TypeList<Ks...>) {
 
 constexpr std::span<const Socket> KindSockets(uint16_t kind) { return std::span{Sockets}.subspan(SocketFirst[kind], SocketCount[kind]); }
 
-// Visits the socket's parameter as (value, spec), where a nested member without bounds or help takes its field's.
+// Visit (value, spec) and inherit missing bounds or help from the enclosing field.
 constexpr void VisitSocketParameter(auto &parameters, Socket socket, auto &&visit) {
     using P = std::remove_cvref_t<decltype(parameters)>;
     if constexpr (field::Walkable<P>) {
@@ -679,7 +657,7 @@ constexpr void VisitSocketParameter(auto &parameters, Socket socket, auto &&visi
         });
     }
 }
-// The words hold the socket's value, an unsigned field's as a signed MaterialX integer, and the field's range clamps it as a direct edit's.
+// Interpret unsigned fields as signed MaterialX integers and clamp to the field range.
 void AssignSocketParameter(auto &parameters, Socket socket, const AttributeValue &words) {
     VisitSocketParameter(parameters, socket, [&]<typename F>(F &value, const FieldSpec &spec) {
         if constexpr (std::same_as<F, uint32_t>) {
@@ -695,9 +673,7 @@ constexpr std::pair<uint16_t, uint16_t> ParameterRange(uint16_t kind) {
     return {uint16_t(std::ranges::count(KindSockets(kind).first(InputCount[kind]), NoField, &Socket::Field)), InputCount[kind]};
 }
 
-// Whether the editor puts the input socket in the node's tray.
-// Parameters that do not vary go in the tray when the kind has more than one.
-// Varying parameters, and a kind's only parameter that does not vary, get their own rows.
+// Group uniform parameters in a tray only when there are several.
 constexpr bool InTray(uint16_t kind, uint16_t socket) {
     const auto sockets = KindSockets(kind).first(InputCount[kind]);
     const auto setting = [](Socket s) { return s.Field != NoField && !s.Varies; };
@@ -709,7 +685,6 @@ template<typename K> inline constexpr uint16_t KindOf = []<typename... Ks>(TypeL
     ((found = std::same_as<K, Ks> ? index : found, ++index), ...);
     return found;
 }(NodeKinds{});
-// The input socket carrying the parameter field M of its node kind, or the member of M the nested pointer selects.
 template<auto M, auto... Nested> inline constexpr uint16_t ParameterSocket = [] {
     constexpr uint8_t member = [] { if constexpr (sizeof...(Nested) == 0u) return NoField; else return uint8_t(field::IndexOf<Nested...[0]>); }();
     constexpr auto sockets = KindSockets(KindOf<field::Owner<M>>);
@@ -735,8 +710,8 @@ inline constexpr std::array HandleSpecs{
     HandleSpec{KindOf<action::mesh::Inset>, "Depth", HandleFields<&action::mesh::Inset::Depth>},
 };
 
-// Accept an output whose data types intersect the input's, where a varying output needs an input that accepts a varying value.
-// A selection port read inside its subgraph links only to selection inputs, since its unlinked value is each reader's inline selection.
+// Require a common type and support for variation on varying connections.
+// Inside subgraphs, selection ports can link only to selection inputs because each reader supplies its own default.
 constexpr bool Links(Socket from, Socket to) { return (from.Types & to.Types) && (!from.Varies || to.Varies) && (!from.Selection || to.Selection); }
 
 void VisitKind(uint16_t kind, auto &&f) {
@@ -746,12 +721,11 @@ void VisitKind(uint16_t kind, auto &&f) {
     }(NodeKinds{});
 }
 
-// Cooks the handle support of the node's occurrence in the subgraph nodes of `path` of the mesh's graph, and returns whether it has one.
+// Evaluate the occurrence at `path` and report whether it supports a handle.
 bool PrepareOperationHandle(state::Registry &, state::Entity mesh_entity, std::span<const state::Entity> path, state::Entity node);
-// A new record holding the geometry an input slot of the node's occurrence in the subgraph nodes of `path` of the mesh's graph reads.
+// Return a new record containing the input geometry for this occurrence.
 uint32_t SelectionInput(state::Registry &, state::Entity mesh_entity, std::span<const state::Entity> path, state::Entity node, uint16_t slot);
 void SetMeshSelection(state::Registry &, state::Entity mesh, const InlineSelection *);
-// The elements the node's operator acts on, which its linked selection evaluates on without a selection of its own.
 Element NaturalDomainOf(const state::Registry &, state::Entity node);
 
 void ForEachKind(auto &&f) {
@@ -760,8 +734,8 @@ void ForEachKind(auto &&f) {
 
 inline constexpr uint32_t NoNode = UINT32_MAX;
 
-// Parent is the subgraph node whose subgraph holds the node, or NoNode for a node of the planned graph.
-// InBuiltinSubgraph is set for a node of a built-in subgraph, whose entity is in the registry of built-in subgraphs.
+// NoNode denotes a top-level parent.
+// Resolve built-in node IDs in the built-in registry.
 struct NodeRecord {
     state::Entity Entity;
     uint16_t Kind;
@@ -770,19 +744,17 @@ struct NodeRecord {
     bool operator==(const NodeRecord &) const = default;
 };
 
-// Next is the node after this one in authoring order, or null for the last.
-// Graph is the mesh entity of the geometry graph or the entity of the subgraph whose graph holds the node.
+// Next follows authoring order within the mesh or subgraph identified by Graph.
 struct GraphNode {
     state::Entity Graph{state::Null};
     state::Entity Next{state::Null};
     uint16_t Kind{};
 };
-// A node occurrence in a mesh's cook: the subgraph nodes enclosing it, outermost first, then the node.
+// List enclosing subgraph nodes outermost first, followed by the node itself.
 using NodePath = std::vector<state::Entity>;
 
-// A port has the data types and the selection property of the socket it was made from.
-// A geometry subgraph's output port has the source inside its graph, and its input port has none.
-// An input port without a default reads what the unlinked socket it exposes reads.
+// Inherit types and selection behavior from the exposed socket.
+// Only output ports have internal sources and inputs without defaults use the exposed socket's unlinked value.
 struct SubgraphPort {
     uint16_t Id{};
     std::string Name;
@@ -794,77 +766,61 @@ struct SubgraphPort {
     SocketLink &Source() { return std::get<SocketLink>(Binding); }
     const SocketLink &Source() const { return std::get<SocketLink>(Binding); }
 };
-// Whether the port is a numeric input other than a selection, which reads a value while unlinked.
 inline bool ReadsDefault(const SubgraphPort &port) { return port.Direction == SocketDirection::In && (port.Types & NumericTypes) && !port.Selection; }
 struct SubgraphInterface {
     uint32_t NextId{};
     std::vector<SubgraphPort> Ports;
 };
-// Persistent on a node graph: a geometry graph's mesh entity, a subgraph's entity or a material whose inputs a node graph computes.
-// The first and last node of the graph in authoring order.
+// Persist authoring order on the mesh, subgraph or material entity.
 struct GraphNodes {
     state::Entity First{state::Null}, Last{state::Null};
     bool operator==(const GraphNodes &) const = default;
 };
-// Persistent on every subgraph's entity, which also holds its SubgraphInterface and Name.
-// A subgraph of a geometry or material graph holds its nodes as a chain in GraphNodes.
-// A subgraph of a scene's or the document's graph holds its items in SubgraphItems.
+// Store geometry and material nodes in GraphNodes and scene and document items in SubgraphItems.
 struct Subgraph {};
-// Persistent on a material entity whose inputs a node graph computes, which also holds its GraphNodes.
-// The graph holds one Surface node.
+// A material graph requires exactly one Surface node.
 struct MaterialGraph {};
-// The registry holding a subgraph and its entity there.
 struct SubgraphRef {
     const state::Registry *Registry{};
     state::Entity Entity{state::Null};
 };
-// The built-in subgraphs, which a registry of their own holds once per session.
+// Share one built-in registry per session.
 const state::Registry &BuiltinSubgraphRegistry();
 SubgraphRef BuiltinSubgraph(BuiltinSubgraphId);
-// The subgraph the subgraph node evaluates.
 SubgraphRef SubgraphOf(const state::Registry &, state::Entity node);
-// The registry holding the graph at the end of the path of subgraph nodes, which is the registry of built-in subgraphs once a subgraph node of the path uses one.
+// Use the built-in registry for the remainder of a path after entering a built-in subgraph.
 const state::Registry &RegistryAt(const state::Registry &, std::span<const state::Entity> path);
-// The first node of a geometry graph or a subgraph.
 state::Entity FirstNode(const state::Registry &, state::Entity graph);
 std::vector<state::Entity> NodesOf(const state::Registry &, state::Entity graph);
-// Whether the graph is the user subgraph or uses it, at any depth.
+// Include direct matches and nested uses.
 bool Uses(const state::Registry &, state::Entity graph, state::Entity subgraph);
-// Each user subgraph with each mesh whose graph uses it at any depth, ordered by subgraph.
+// Return transitive (subgraph, mesh) pairs in subgraph order.
 std::vector<std::pair<state::Entity, state::Entity>> SubgraphUses(const state::Registry &);
-// The meshes whose graphs hold the graph: a geometry graph's mesh itself, or each mesh that uses the subgraph among `uses`.
+// Return the mesh itself or all meshes that use the subgraph.
 std::vector<state::Entity> MeshesUsing(const state::Registry &, std::span<const std::pair<state::Entity, state::Entity>> uses, state::Entity graph);
-// The meshes whose graphs hold the graph, which for a user subgraph are those SubgraphUses gives.
 std::vector<state::Entity> MeshesUsing(const state::Registry &, state::Entity graph);
-// The subgraph node's own state of the port, or null.
 const SubgraphNodePort *NodePortOf(const state::Registry &, state::Entity node, uint16_t port);
-// The subgraph node's name, which is its subgraph's.
 std::string SubgraphNodeName(const state::Registry &, state::Entity node);
-// Appends the node to the graph's authoring order with the input links.
 void AddToGraph(state::Registry &, state::Entity graph, NodeRecord, std::vector<SocketLink> links);
-// Makes the nodes the graph's nodes in this authoring order.
 void OrderGraph(state::Registry &, state::Entity graph, std::span<const state::Entity> nodes);
 // A new empty user subgraph with a unique name.
 state::Entity CreateSubgraph(state::Registry &, std::string_view name);
 state::Entity CreateSubgraphNode(state::Registry &, state::Entity graph, SubgraphId);
-// Whether the entity is a geometry graph or a material whose inputs a node graph computes, whose graph node actions edit.
 bool IsNodeGraph(const state::Registry &, state::Entity);
 state::Entity SurfaceNodeOf(const state::Registry &, state::Entity material);
-// Each source node and its copy, by source.
 struct NodeCopies {
     std::vector<std::pair<state::Entity, state::Entity>> Items;
     state::Entity operator()(state::Entity source) const;
 };
-// Maps a link of a copied node to a node that is not copied.
 using LinkMap = std::function<SocketLink(SocketLink)>;
-// Creates a copy of each node of `from` with each of its components but its place in a graph and its input links.
-// A copied subgraph node's port links read the copies, or else what `link` maps them to.
+// Copy components except graph position and input links.
+// Redirect port links to copies and use `link` for external targets.
 NodeCopies CopyNodes(state::Registry &, const state::Registry &from, std::span<const state::Entity> originals, const LinkMap &link);
-// The input links of the node of `from` that its copy reads: the copies, or else what `link` maps them to.
+// Redirect input links to copies and map external targets through `link`.
 std::vector<SocketLink> CopiedInputs(const state::Registry &from, state::Entity node, const NodeCopies &, const LinkMap &link);
-// Appends a copy of each node of `from` to the graph in order, as CopyNodes copies them, and lays out the graph's values with each copied op's literals.
+// Append copies in authoring order and include their op literals in the value layout.
 NodeCopies CopyInto(state::Registry &, state::Entity graph, const state::Registry &from, std::span<const state::Entity> originals, const LinkMap &link);
-// Rewrites each node occurrence every mesh holds: the occurrences its cooks kept, its record's tip and its displayed node.
+// Rewrite cached occurrences, record tips and display paths across all meshes.
 void RewritePaths(state::Registry &, const std::function<void(NodePath &)> &);
 
 struct SocketEdit {
@@ -872,8 +828,8 @@ struct SocketEdit {
     uint16_t Socket;
     SocketLink Source;
 };
-// A link resolved to the output socket that produces its value, in the node occurrence Path, held by Registry.
-// An unlinked numeric input port gives a constant, and an unlinked selection port of a subgraph node with a selection of its own gives that subgraph node and port.
+// Resolve links to the producing socket and occurrence.
+// Unlinked numeric ports supply constants and selection overrides identify their subgraph node and port.
 struct ResolvedSocket {
     NodePath Path;
     const state::Registry *Registry{};
@@ -882,44 +838,40 @@ struct ResolvedSocket {
     state::Entity SelectionUse{state::Null};
     uint16_t SelectionPort{};
     bool Cycle{};
-    // The subgraph node whose unlinked input port's value or default Constant is, under Path, and the port.
+    // Identify the subgraph occurrence and port supplying Constant.
     state::Entity ValueUse{state::Null};
     uint16_t ValuePort{};
 };
-// The graph whose page shows the node.
 state::Entity GraphOf(const state::Registry &, state::Entity node);
-// The port of a subgraph node's subgraph, a subgraph's own port, or a scene subgraph's port.
 const SubgraphPort *PortOf(const state::Registry &, state::Entity use, uint16_t port);
 const SubgraphInterface *InterfaceOf(const state::Registry &, state::Entity use);
-// The port as a socket facing the direction: facing out, it passes its resolved source's value, and facing in, it accepts any value.
-// A subgraph's input port read inside its graph passes a single value, and each link into a subgraph node's input port is checked against the inputs it reaches.
+// Outward sockets expose resolved sources and inward sockets accept any value.
+// Validate links against downstream inputs and treat internal input ports as scalar sources.
 Socket PortSocket(const state::Registry &, state::Entity use, const SubgraphPort &, SocketDirection facing);
 Socket SocketOf(const state::Registry &, state::Entity node, uint16_t socket);
-// The sockets of a node other than a subgraph: its kind's, or an op node's from its subgraph, where no output varies.
+// Use fixed sockets for ordinary nodes and uniform subgraph outputs for op nodes.
 std::span<const Socket> SocketsOf(const state::Registry &, state::Entity node);
 uint16_t InputCountOf(const state::Registry &, state::Entity node);
-// The socket of a node's input slot, which for a slot past its input sockets is its multi-input socket, and for a subgraph node is the port of the slot's id.
+// Map extra slots to the multi-input socket and subgraph slots to port IDs.
 uint16_t SlotSocketOf(const state::Registry &, state::Entity node, uint16_t slot);
-// Calls `f(slot, link)` for each input link the node holds when the call starts, so `f` may set the node's inputs: a subgraph node's port links by port id, or another node's links by slot.
+// Visit a snapshot of links as `f(slot, link)` to allow input changes during traversal.
+// Use port IDs for subgraph nodes.
 void ForEachInput(const state::Registry &, state::Entity node, const std::function<void(uint16_t slot, SocketLink)> &f);
-// Calls `f(node, slot, link)` for each input link of each node of the graph, then for the source of each output port of a subgraph.
+// Visit input links as `f(node, slot, link)` before subgraph output sources.
 void ForEachGraphInput(const state::Registry &, state::Entity graph, const std::function<void(state::Entity node, uint16_t slot, SocketLink)> &f);
-// The link in a node's input slot, a subgraph node's input port's link, or a subgraph's output port's source.
 SocketLink InputOf(const state::Registry &, state::Entity node, uint16_t slot);
 // A null link in a multi-input socket's slot removes that link from the socket's list.
 void SetInput(state::Registry &, state::Entity node, uint16_t slot, SocketLink);
-// Inserts the link at `index` among the links of the node's multi-input socket, or at the end.
-// If the socket already has the source, that link moves to `index`.
+// Insert at `index` or append, moving any existing link from the same source.
 void InsertInput(state::Registry &, state::Entity node, SocketLink, uint16_t index);
 std::vector<SocketLink> InputLinks(const state::Registry &, state::Entity node, uint16_t socket);
-// Resolves a link read in the graph of the last subgraph node of `path`, or of the graph that holds the link's node for an empty path.
+// Resolve within the innermost subgraph or the source node's graph for an empty path.
 ResolvedSocket ResolveSocket(const state::Registry &, NodePath path, SocketLink, bool bypass = false, const SocketEdit * = nullptr);
 inline ResolvedSocket ResolveSocket(const state::Registry &r, SocketLink link, bool bypass = false, const SocketEdit *edit = nullptr) { return ResolveSocket(r, NodePath{}, link, bypass, edit); }
 std::optional<uint16_t> SubgraphBypassInput(const state::Registry &, state::Entity, uint16_t output);
 std::optional<NumericValue> ParameterDefault(const state::Registry &, state::Entity node, uint16_t socket);
 
-// One link per input slot.
-// The links of a multi-input socket are distinct, and none is null unless the socket has no links.
+// Require distinct non-null multi-input links unless the socket is empty.
 struct NodeInputs {
     std::vector<SocketLink> Links;
 };
@@ -934,8 +886,7 @@ constexpr std::optional<uint16_t> ResultSocket(uint16_t kind) {
     return {};
 }
 
-// Persistent on a mesh entity with a node graph, which also holds its GraphNodes.
-// DisplayNode is in the graph of the last subgraph node of DisplayPath, whose first subgraph node is in the graph, or in the graph for an empty path.
+// DisplayPath runs from the mesh graph to the subgraph containing DisplayNode.
 struct GeometryGraph {
     state::Entity DisplayNode{state::Null};
     std::optional<uint16_t> DisplayPort;
@@ -945,7 +896,6 @@ struct GeometryGraph {
 
 std::optional<uint16_t> ResultSocket(const state::Registry &, state::Entity);
 SocketLink DisplayLink(const state::Registry &, const GeometryGraph &);
-// The displayed node's occurrence.
 NodePath DisplayedPath(const GeometryGraph &);
 
 struct NodeBypassed {};
@@ -956,7 +906,7 @@ struct NodeLink {
     uint16_t FromSocket{};
     bool operator==(const NodeLink &) const = default;
 };
-// A link that reads an unlinked selection port of a subgraph node with a selection of its own has that subgraph node as SelectionUse.
+// SelectionUse identifies the subgraph node overriding an unlinked selection port.
 struct PlanLink {
     uint32_t FromNode{NoNode};
     uint16_t FromSocket{};
@@ -965,7 +915,7 @@ struct PlanLink {
     uint16_t SelectionPort{};
     bool operator==(const PlanLink &) const = default;
 };
-// What a plan reads of a subgraph node of its own graph other than its port values: its place, its bypass, its subgraph, and its ports' links and which of them hold a value or a selection.
+// Plan reuse requires unchanged position, bypass, subgraph, links and presence of port values and selections.
 struct SubgraphShape {
     state::Entity Graph, Next;
     SubgraphId SubgraphId;
@@ -973,52 +923,48 @@ struct SubgraphShape {
     std::vector<std::tuple<uint16_t, SocketLink, bool, bool>> Ports;
     bool operator==(const SubgraphShape &) const = default;
 };
-// An input of a plan that reads the value or default of an unlinked input port of the subgraph node occurrence Use.
+// Use identifies the occurrence supplying an unlinked port's override or default.
 struct PortRead {
     uint32_t Input, Use;
     uint16_t Port;
 };
-// A graph's nodes with each subgraph node followed by the nodes of its subgraph, at any depth.
-// A subgraph node has no sockets in a compiled plan, and inputs resolve through its ports.
+// Expand subgraphs immediately after their nodes and resolve inputs through ports without allocating subgraph sockets.
 struct CookPlan {
     uint64_t Revision{};
-    std::vector<Socket> ViewSockets; // Each node's sockets from its SocketFirst, where an op output varies as its links make it
+    std::vector<Socket> ViewSockets; // Op output variation depends on links
     std::vector<NodeRecord> Nodes; // In authoring order
     std::vector<uint32_t> ByEntity; // Node indices by parent, then entity
-    std::vector<state::Entity> Paths; // Each node's occurrence from its PathFirst
+    std::vector<state::Entity> Paths; // Occurrences indexed by PathFirst
     std::vector<uint32_t> PathFirst;
-    std::vector<PlanLink> Inputs; // Resolved execution inputs
+    std::vector<PlanLink> Inputs;
     uint32_t DisplayNode{NoNode}, ResultNode{NoNode};
-    std::vector<uint32_t> Order; // Every node after the nodes it reads
-    std::vector<uint32_t> InputFirst, SocketFirst; // Each node's first input and first socket slot, then the totals
+    std::vector<uint32_t> Order; // Dependency order
+    std::vector<uint32_t> InputFirst, SocketFirst; // Input and socket offsets with terminal totals
     std::vector<uint32_t> Consumers; // The inputs reading each socket slot
-    std::vector<bool> Demanded; // Resolved ancestors of the displayed result
-    std::vector<state::Entity> Subgraphs; // The user subgraphs the plan's subgraph nodes use, at any depth, sorted
+    std::vector<bool> Demanded;
+    std::vector<state::Entity> Subgraphs; // Sorted transitive dependencies
     std::vector<PortRead> PortReads;
-    std::vector<std::pair<uint32_t, SubgraphShape>> SubgraphNodes; // Each subgraph node of the plan's own graph and its shape
+    std::vector<std::pair<uint32_t, SubgraphShape>> SubgraphNodes; // Top-level subgraph nodes and their shapes
 };
-// The plan nodes of the demanded op occurrences that read the timeline's frame, and those that read its time, on the mesh entity of a graph with any.
+// Store required frame and time readers by plan index on the mesh.
 struct TimeReads {
     std::vector<uint32_t> Frame, Time;
 };
-// The generator occurrences that write texture coordinate set 0, on the mesh entity of a graph whose plan has a generator.
-// Every one writes them where All holds, which a material the mesh draws that reads the set or another graph that reads the mesh makes hold.
-// Otherwise each one in Occurrences writes them, which a demanded node after it reads the set through.
+// Write UV set 0 for all generators when a material reads it or another graph reads the mesh.
+// Otherwise write only for generators with required downstream UV readers.
 struct TexcoordWriters {
     bool All;
     std::vector<NodePath> Occurrences;
 };
-// The registry holding the plan node's entity.
 inline const state::Registry &Authored(const state::Registry &r, const NodeRecord &node) { return node.InBuiltinSubgraph ? BuiltinSubgraphRegistry() : r; }
-// Plans a geometry graph, or a subgraph whose input ports read nothing.
-// The plan's display and result nodes stay unbound, which Compile binds.
+// Plan with unconnected subgraph inputs and leave display and result binding to Compile.
 CookPlan Plan(const state::Registry &, state::Entity graph, bool bypass = false, const SocketEdit * = nullptr);
 CookPlan Compile(const state::Registry &, state::Entity graph);
-// The compiled plan with the port values the `changed` subgraph nodes of its own graph now hold, or none when any of them changed what else the plan read of it.
+// Return the plan with updated port values or none if other plan inputs changed.
 std::optional<CookPlan> Revalued(const state::Registry &, const CookPlan &, std::span<const state::Entity> changed);
 bool ObjectReferencesAcyclic(const state::Registry &, std::span<const state::Entity> nodes, state::Entity object, state::Entity additional_reader = state::Null, std::optional<std::pair<state::Entity, state::Entity>> binding = {});
 void BindDisplay(const state::Registry &, const GeometryGraph &, CookPlan &);
-// Demands the nodes and the nodes they read, and counts the demanded readers of each socket.
+// Mark transitive dependencies and count required readers per socket.
 void Demand(CookPlan &, std::span<const uint32_t> nodes);
 inline uint16_t InputsOf(const CookPlan &plan, uint32_t node) { return uint16_t(plan.InputFirst[node + 1] - plan.InputFirst[node]); }
 inline std::span<const Socket> NodeSockets(const CookPlan &plan, uint32_t node) {
@@ -1026,20 +972,17 @@ inline std::span<const Socket> NodeSockets(const CookPlan &plan, uint32_t node) 
 }
 inline std::span<const PlanLink> NodeLinks(const CookPlan &plan, uint32_t node) { return std::span{plan.Inputs}.subspan(plan.InputFirst[node], InputsOf(plan, node)); }
 std::optional<uint16_t> BypassInput(uint16_t kind);
-// The active node of a geometry graph or a subgraph.
 state::Entity ActiveNodeOf(const state::Registry &, state::Entity graph);
 // Orders the nodes by parent, entity and index, and lists each node's occurrence.
 void IndexNodes(CookPlan &);
-// The node's index among the nodes of `parent`'s subgraph, or of the planned graph for NoNode, or NoNode.
-// An entity a page shows twice, a subgraph's boundaries, gives its first node.
+// Use NoNode for top-level lookup or a missing node and return the first match for duplicate boundary entities.
 uint32_t IndexOf(const CookPlan &, uint32_t parent, state::Entity);
 inline uint32_t IndexOf(const CookPlan &plan, state::Entity node) { return IndexOf(plan, NoNode, node); }
-// The index of the node occurrence, or NoNode.
 uint32_t IndexOf(const CookPlan &, std::span<const state::Entity> path);
 inline std::span<const state::Entity> PathOf(const CookPlan &plan, uint32_t node) { return std::span{plan.Paths}.subspan(plan.PathFirst[node], plan.PathFirst[node + 1] - plan.PathFirst[node]); }
 
-// Orders nodes after their sources, calling edges(visit) twice to visit each (source, reader) edge.
-// Nodes in a cycle and their dependents are omitted, and ready nodes keep input order.
+// Visit each (source, reader) edge twice and preserve input order among ready nodes.
+// Omit cycles and their dependents.
 std::vector<uint32_t> DependencyOrder(uint32_t count, auto &&edges) {
     std::vector<uint32_t> pending(count), first(count + 1u);
     edges([&](uint32_t source, uint32_t reader) { ++pending[reader]; ++first[source + 1u]; });
@@ -1074,7 +1017,7 @@ std::vector<bool> Upstream(std::span<const uint32_t> first, auto inputs, uint32_
     return marked;
 }
 inline std::vector<bool> Upstream(const CookPlan &plan, uint32_t node, auto &&follows) { return Upstream(plan.InputFirst, std::span{plan.Inputs}, node, follows); }
-// The marked nodes and each node that reads one through any input.
+// Include all downstream readers.
 inline std::vector<bool> Downstream(const CookPlan &plan, std::vector<bool> marked) {
     for (const auto n : plan.Order) {
         for (const auto &link : NodeLinks(plan, n)) marked[n] = marked[n] || (link.FromNode != NoNode && marked[link.FromNode]);
@@ -1082,7 +1025,6 @@ inline std::vector<bool> Downstream(const CookPlan &plan, std::vector<bool> mark
     return marked;
 }
 
-// The first geometry socket in the direction, or none.
 inline std::optional<uint16_t> MainSocket(uint16_t kind, SocketDirection direction) {
     const auto sockets = KindSockets(kind);
     for (uint16_t s = 0u; s < uint16_t(sockets.size()); ++s) {
@@ -1091,23 +1033,23 @@ inline std::optional<uint16_t> MainSocket(uint16_t kind, SocketDirection directi
     return {};
 }
 
-// Persistent on a mesh entity whose graph places instances: the scene subgraph each placement shows, or else the mesh each draws, and each placement's transform.
-// Each object that draws the mesh places them relative to itself.
+// Persist placements on the mesh relative to each object that draws it.
 struct GraphPlacements {
     state::Entity Subgraph{state::Null}, MeshEntity{state::Null};
     std::vector<Transform> Transforms;
     bool operator==(const GraphPlacements &) const = default;
 };
 
-// The mesh entity has no object, transform or name, and is destroyed when the graph stops instancing its geometry or is removed.
+// Destroy the unnamed mesh when instancing stops or the graph disappears.
+// It has no separate object or transform.
 struct GraphOwnedMesh {
     state::Entity MeshEntity;
 };
 
-struct PublishSelection {}; // Persistent on a node a viewport operator added, which selects its output as the operator does.
+struct PublishSelection {}; // Select the operator's output for viewport edits
 
 state::Entity CreateNode(state::Registry &, uint16_t kind);
-// Sets the mesh entity's graph to the root node of the kind alone, displayed, active and selected.
+// Replace the graph with one displayed, active and selected root.
 void RootGraph(state::Registry &, state::Entity mesh_entity, state::Entity root, uint16_t kind);
 
 // Faulted nodes pass through their input, as do unchanged nodes and nodes without geometry.
@@ -1119,29 +1061,27 @@ enum class NodeFault : uint8_t {
     NotCoplanar, // A region input's face edges leave the first region's plane
     Empty,
     NoMesh, // An Object Info node refers to no mesh it can read, or an Instance input is unlinked
-    Unresolved, // No declaration of an op node takes its input types
+    Unresolved, // No matching declaration for these input types
     NoValue, // An op node's output is a string, filename, shader or material
-    Unavailable, // An op node reads what its consumer's domain lacks
+    Unavailable, // Unavailable data on the consumer domain
     Coordinates, // A filter's input field reads more than one set of texture coordinates
-    Ambiguous, // A native source reads what several domains store and its consumer's domain lacks
-    Unstored, // An op output has no attribute type to store it on its consumer's domain
-    OutputLimit, // A consumer reads more op outputs than one evaluation writes
-    Mismatch, // An input of a node other than an op reads an op output of a type it does not take, or one that varies where it takes a single value
-    NotFound, // A geompropvalue op finds no attribute of its name and type, and reads its default
+    Ambiguous, // Ambiguous source across multiple domains
+    Unstored, // Missing attribute storage type on the consumer domain
+    OutputLimit, // Too many outputs for one evaluation
+    Mismatch, // Incompatible type or varying output connected to a scalar input
+    NotFound, // Use the default for a missing or mistyped geompropvalue attribute
 };
 
-// Persistent on a Source node: the mesh storage state, identified by its hash, in which record StoreId holds the node's geometry.
-// A pending state is zero, and its record holds the geometry until the node's history step ends.
-// A state without a record is empty geometry.
+// A zero hash indicates pending geometry in StoreId until step end.
+// A missing record denotes empty geometry.
 struct SourceState {
     store::Hash128 State{};
     uint32_t StoreId{InvalidOffset};
     bool operator==(const SourceState &) const = default;
 };
-// What the chained display path's cook keeps for each of its nodes.
-// Input is the path node whose result this node ran on, or empty for the root.
-// The path's last node holds a pending zero state, and the record holds that node's result as it stands.
-// Outputs identifies the hidden attributes of node outputs the record holds in State, and is zero for none.
+// Input identifies the preceding result or is empty at the root.
+// The last node uses the live record with a pending zero state.
+// Outputs hashes hidden attributes or is zero for none.
 struct NodeResult {
     NodePath Input{};
     store::Hash128 State{};
@@ -1149,9 +1089,8 @@ struct NodeResult {
     store::Hash128 Outputs{};
     bool operator==(const NodeResult &) const = default;
 };
-// What the chained display path's cook keeps of the topology an Extrude or placing node leaves before its scalars move any vertex.
-// State is the mesh storage state of that topology, or zero, Selection and Topology are the hashes of the node's selection and of the other parameters its topology reads, and Outputs is the hash of the node outputs the state's record holds.
-// An Extrude node keeps its region normal and each vertex it extruded, and a placing node the vertices its scalars place.
+// Cache topology before applying scalar offsets and key it by selection, other topology parameters and hidden outputs.
+// Preserve placed vertex handles and the region normal for extrusion.
 struct NodeTopology {
     store::Hash128 State{}, Selection{}, Topology{}, Outputs{};
     vec3 RegionNormal{};
@@ -1163,8 +1102,8 @@ struct NodeHandle {
     vec3 Center{}, Normal{};
     bool operator==(const NodeHandle &) const = default;
 };
-// Graph is the mesh entity whose graph holds the edited node's occurrence, and Mesh the mesh entity of the edited input.
-// Port is the selection port of the subgraph node Node whose own selection is edited, or none for Node's inline selection.
+// Graph identifies the occurrence's mesh and Mesh the edited input.
+// Omit Port for inline selections.
 struct SelectionEditing {
     state::Entity Node, Graph, Mesh, Placement;
     InteractionMode PriorMode;
@@ -1172,15 +1111,14 @@ struct SelectionEditing {
     std::optional<InlineSelection> PriorSelection;
     std::optional<uint16_t> Port;
 };
-// Path holds the subgraph nodes enclosing the node's occurrence in the graph of Object's mesh.
+// Path lists enclosing subgraph nodes in the object's mesh graph.
 struct OperationHandle {
     state::Entity Node{state::Null}, Object{state::Null};
     HandleParameter Parameter{};
     NodePath Path{};
 };
-// The transform from each Mesh 2's space into Mesh 1's that a Boolean node's result was cooked with.
-// Operand is the object whose transform placed that Mesh 2, or null for a Mesh 2 in this graph's mesh space.
-// A graph whose placing objects only moved cooks when this transform changed.
+// Reevaluate a moving Boolean operand only when its transform relative to Mesh 1 changes.
+// A null operand uses graph space.
 struct OperandPlacement {
     state::Entity Operand{state::Null};
     mat4 ToFirst{1.f};
@@ -1190,19 +1128,16 @@ struct BooleanPlacement {
     std::vector<OperandPlacement> Operands; // One per Mesh 2 link, in link order
     bool operator==(const BooleanPlacement &) const = default;
 };
-// What a mesh's cooks kept for a node occurrence they evaluated.
-// Results and extrusions hold for the nodes of the chained display path, an error for a node that faulted, a handle for a node with a viewport handle, and a placement for each Boolean node a cook evaluated.
-// Persistent on the node of an occurrence in the mesh's own graph.
+// Persist results and extrusion data for chained nodes, faults and handles per occurrence and placements per Boolean.
 struct NodeError {
     NodeFault Fault;
     bool operator==(const NodeError &) const = default;
 };
-// Orders occurrence paths, and finds one by any span of entities.
 struct PathOrder {
     using is_transparent = void;
     bool operator()(std::span<const state::Entity> a, std::span<const state::Entity> b) const { return std::ranges::lexicographical_compare(a, b); }
 };
-// Persistent on a subgraph node of a mesh's own graph: what the mesh's cooks kept for the occurrences inside it, by the path after the subgraph node.
+// Index nested occurrences by the path relative to this subgraph node.
 struct NodeErrors {
     std::map<NodePath, NodeError, PathOrder> Values;
 };
@@ -1236,7 +1171,6 @@ template<> struct InnerOf<BooleanPlacement> {
 };
 template<typename T> using Inner = typename InnerOf<T>::Type;
 using OccurrenceStates = TypeList<NodeError, NodeResult, NodeTopology, NodeHandle, BooleanPlacement>;
-// The value the mesh's cooks kept for the occurrence, or null.
 template<typename T> const T *CookedOf(const auto &r, std::span<const state::Entity> path) {
     if (path.size() == 1u) return r.template try_get<const T>(path.front());
     const auto *held = r.template try_get<const Inner<T>>(path.front());
@@ -1244,8 +1178,7 @@ template<typename T> const T *CookedOf(const auto &r, std::span<const state::Ent
     const auto found = held->Values.find(path.subspan(1u));
     return found != held->Values.end() ? &found->second : nullptr;
 }
-// Keeps the value for the occurrence, writing it only when it differs.
-// The cook writes what it keeps outside an action's Apply, as engine write-back.
+// Write changed values only as engine updates outside Apply.
 template<typename T> void Keep(auto &r, std::span<const state::Entity> path, T value) {
     if (const auto *held = CookedOf<T>(r, path); held && *held == value) return;
     if (path.size() == 1u) return void(r.template emplace_or_replace<T>(path.front(), std::move(value)));
@@ -1261,10 +1194,9 @@ template<typename... T> void Drop(auto &r, std::span<const state::Entity> path) 
     };
     (drop.template operator()<T>(), ...);
 }
-struct StagedNode {}; // Derived on a node a preview step appended, which the stage's later steps edit.
+struct StagedNode {}; // Preview node editable by subsequent steps
 
-// What a word range of an op value block holds: a literal an op input of the block's graph is set to, a declaration's default, a constant an op input's link holds, a literal of an op of a subgraph, which its subgraph's block holds, or the default of a read of a field from a node other than an op.
-// A constant is a subgraph port's value or default an op input reads.
+// Word ranges distinguish op literals, declaration defaults, port constants, nested literals and field defaults.
 enum class OpSlotKind : uint8_t { Literal,
                                   Default,
                                   Constant,
@@ -1278,14 +1210,12 @@ struct OpSlot {
     uint32_t Offset; // In words from the block's start
     bool operator==(const OpSlot &) const = default;
 };
-// Persistent on a geometry graph's mesh entity with op nodes: its block of the op value store, which holds the values of each op occurrence of its plan in plan order.
-// Persistent on a subgraph entity with op literals: its block, which holds them by node.
+// Store op values in plan order on meshes and group literals by node on subgraphs.
 struct OpValueBlock {
     Range Block;
-    std::vector<OpSlot> Slots; // By offset
+    std::vector<OpSlot> Slots;
 };
-// The value store of the registry of built-in subgraphs: the words of each literal of a built-in subgraph's op, by node and input.
-// A document's blocks copy them for each occurrence.
+// Copy built-in literals by node and input into each occurrence's value block.
 struct BuiltinSubgraphLiterals {
     std::map<std::pair<state::Entity, std::string>, std::vector<uint32_t>> Words;
 };

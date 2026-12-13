@@ -5,12 +5,11 @@
 
 #include <ranges>
 
-// Halfedge traversal and geometry reads over a mesh record's connectivity, for test inspection.
 namespace test {
 inline Mesh::VH ToVertex(const Mesh &mesh, Mesh::HH h) {
     return Mesh::VH{mesh.GetStore().Arenas().FaceCorners.Buffer.GetSpan<uint32_t>()[mesh.GetConnectivity().HalfedgeAddress(*h).Value()]};
 }
-// A boundary halfedge has no opposite, so its origin comes from the previous halfedge in the face loop.
+// Use the preceding halfedge to locate the origin on boundaries without an opposite.
 inline Mesh::VH FromVertex(const Mesh &mesh, Mesh::HH h) {
     const auto &c = mesh.GetConnectivity();
     if (const auto opposite = c.Opposite(h)) return ToVertex(mesh, opposite);
@@ -18,21 +17,18 @@ inline Mesh::VH FromVertex(const Mesh &mesh, Mesh::HH h) {
     return previous ? ToVertex(mesh, previous) : Mesh::VH{};
 }
 inline Mesh::HH Halfedge(const Mesh &mesh, Mesh::EH e) { return mesh.GetConnectivity().EdgeHalfedge(*e); }
-// The edge's endpoints, from and to along its halfedge.
 inline std::array<Mesh::VH, 2> EdgeVertices(const Mesh &mesh, Mesh::EH e) {
     const auto h = Halfedge(mesh, e);
     return {FromVertex(mesh, h), ToVertex(mesh, h)};
 }
 inline Mesh::HH Opposite(const Mesh &mesh, Mesh::HH h) { return mesh.GetConnectivity().Opposite(h); }
 inline Mesh::FH Face(const Mesh &mesh, Mesh::HH h) { return mesh.GetConnectivity().FaceOf(h); }
-// The arena address of a mesh's element, which indexes its arena values.
 inline uint32_t Address(const Mesh &mesh, Mesh::EH e) { return mesh.GetConnectivity().EdgeAddress(*e).Value(); }
 inline uint32_t Address(const Mesh &mesh, Mesh::FH f) { return mesh.GetConnectivity().FaceAddress(*f).Value(); }
-// The words of the attribute's value at the handle, zero beyond its components.
+// Zero-fill words beyond the attribute width.
 inline AttributeValue AttributeWords(const MeshStore &meshes, uint32_t attribute, uint32_t handle) {
     return WithAttributeScalar(meshes.GetAttribute(attribute).Type, [&]<AttributeScalar T>() { return Words(meshes.AttributeView<T>(attribute)[handle]); });
 }
-// Sets the attribute's value at the handle to the value the words hold.
 inline void SetAttributeWords(MeshStore &meshes, uint32_t attribute, uint32_t handle, std::span<const uint32_t> words) {
     WithAttributeScalar(meshes.GetAttribute(attribute).Type, [&]<AttributeScalar T>() {
         T value{};
@@ -51,7 +47,7 @@ inline std::array<vec3, 3> TrianglePositions(const Mesh &mesh, uvec3 corners) {
     return {at(corners.x), at(corners.y), at(corners.z)};
 }
 
-// Halfedges from a start, each the step from the one before, until the start returns or the step runs out.
+// Stop on returning to the first halfedge or reaching a missing neighbor.
 struct Circulation {
     using Step = Mesh::HH (*)(const Mesh &, Mesh::HH);
     struct Iterator {
@@ -94,7 +90,6 @@ inline vec3 Centroid(const Mesh &mesh, Mesh::FH f) {
     }
     return centroid / float(count);
 }
-// The face polygon's vector area, half the sum of its consecutive corners' cross products.
 inline vec3 AreaVector(const Mesh &mesh, Mesh::FH f) {
     std::vector<vec3> corners;
     for (const auto v : FaceVertices(mesh, f)) corners.push_back(Position(mesh, v));

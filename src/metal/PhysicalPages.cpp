@@ -95,9 +95,7 @@ std::vector<PhysicalPageRef> PhysicalPagePool::Allocate(uint32_t count, bool zer
     pages.reserve(count);
     std::vector<PhysicalPage *> clear;
     for (uint32_t i = 0; i < count; ++i) {
-        // All arenas share these slabs.
-        // Reserve enough physical pages to amortize small arena growth and history captures across one heap.
-        // Sizing a slab to each request degenerates into one heap per 64 KiB.
+        // Share slabs across arenas to avoid one heap per 64 KiB for small allocations and history capture.
         const auto slab = Available ? Available->shared_from_this() :
                                       std::make_shared<PhysicalPageSlab>(shared_from_this());
         if (!Available) AddAvailable(*slab);
@@ -124,7 +122,7 @@ std::vector<PhysicalPageRef> PhysicalPagePool::Allocate(uint32_t count, bool zer
         slab->HighWater = std::max(slab->HighWater, index + 1u);
         pages.push_back(std::move(page));
     }
-    // A recycled page has no pending GPU readers or writers, so the CPU clears it through its unified-memory view.
+    // Clear recycled pages through unified memory after GPU readers and writers finish.
     ParallelFor(uint32_t(clear.size()), [&](uint32_t i) { std::ranges::fill(clear[i]->Contents(), std::byte{}); });
     return pages;
 }

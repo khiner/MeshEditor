@@ -1,9 +1,6 @@
 <?xml version="1.0"?>
 <materialx version="1.39">
-  <!--
-    Declarations of MeshEditor's nodes, and of standard nodes on images.
-    Each one has no standard declaration with the same semantics.
-  -->
+  <!-- Declare MeshEditor nodes and image operations without equivalent standard definitions. -->
 
   <nodedef name="ND_safedivide_float" node="safedivide" nodegroup="math" doc="Divide in1 by in2, or zero when in2 is zero.">
     <input name="in1" type="float" value="0.0" />

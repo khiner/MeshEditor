@@ -1,8 +1,8 @@
 #pragma once
 #include "MeshTopologyContext.metal"
 
-// Geometry follows Blender's bmesh_wireframe.cc, with two normal-offset copies per vertex, one inset per selected corner, and an outward inset at open boundaries.
-// The wire edge scratch holds each source edge's selected-face count and one selected corner.
+// Follow Blender bmesh_wireframe.cc with two normal offsets per vertex, an inset per selected corner and an outward inset at open boundaries.
+// Store the selected face count and one selected corner per edge in wire scratch.
 inline device uint *TopoWireEdges(TopoContext ctx, device const MeshTopologyJob &job) {
     return ctx.Scratch() + job.HalfedgeAuxOffset;
 }

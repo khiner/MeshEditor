@@ -11,8 +11,7 @@ struct PageMask;
 namespace project {
 struct EntityStore;
 
-// Versioned component pages of one type, using the scene table's occupancy mask.
-// Values stay in the scene table; history copies one native page before its first write.
+// Share the scene table's occupancy mask and copy the native page into history before its first write.
 struct ComponentPool {
     ComponentPool(EntityStore &, state::TypeId, const snapshot::SnapshotEntry &);
 

@@ -20,7 +20,6 @@ struct TimelineIcons {
     std::unique_ptr<SvgResource> Play, PlayReverse, Pause, JumpStart, JumpEnd, FramePrev, FrameNext, PrevKeyframe, NextKeyframe;
 };
 
-// Loaded once by LoadViewportIcons after the GPU context is ready.
 struct ViewportIcons {
     ViewportIconsTransform Transform;
     ViewportIconsShading Shading;
@@ -30,5 +29,5 @@ struct ViewportIcons {
     TimelineIcons Timeline;
 };
 
-// Uploads each SVG into its bitmap texture as the mtl::Gpu's ViewportIcons, once per process, and borrows them into the registry.
+// Upload SVG bitmaps once per process and share mtl::Gpu icons across registries.
 void LoadViewportIcons(state::Registry &);

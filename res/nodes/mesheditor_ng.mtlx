@@ -1,8 +1,5 @@
 <?xml version="1.0"?>
 <materialx version="1.39">
-  <!--
-    Graph definitions of MeshEditor's nodes in terms of standard nodes.
-  -->
 
   <nodegraph name="NG_safedivide_float" nodedef="ND_safedivide_float">
     <divide name="quotient" type="float">

@@ -40,13 +40,13 @@ struct PanelVisibility {
 
 struct Panel {
     const char *Name;
-    bool PanelVisibility::*Flag; // The panel's flag in the workspace's PanelVisibility
+    bool PanelVisibility::*Flag;
     bool Visible{true};
 };
 
 struct HistoryRow {
     uint32_t Node;
-    uint32_t Depth; // The original continuation stays inline; later branches nest.
+    uint32_t Depth; // Only later branches add indentation.
     uint32_t Rails{}; // Ancestor forks with another branch below this row.
 };
 struct HistoryPanel : Panel {
@@ -54,7 +54,7 @@ struct HistoryPanel : Panel {
     uint64_t TreeRevision{UINT64_MAX};
     std::vector<HistoryRow> Rows{};
     std::vector<std::optional<uint32_t>> RowByNode{};
-    std::optional<uint32_t> EditorNode; // The node whose editor the open state belongs to.
+    std::optional<uint32_t> EditorNode; // Node with saved editor state
     bool EditorOpen{true};
 };
 
@@ -63,17 +63,16 @@ struct GraphCanvas {
     numeric::vec2 Offset{};
     float Zoom{1};
 };
-// The page shows Root's graph, or the subgraph of the last subgraph node of Path.
 struct NodeCanvas {
     numeric::vec2 Offset{}; // <= 0
     float Zoom{1};
     state::Entity Root{state::Null};
     state::Entity Object{state::Null};
-    std::vector<state::Entity> Path; // The subgraph nodes from one in Root's graph to the one whose subgraph's page shows, outermost first
-    state::Entity Inspected{state::Null}; // The node of a built-in subgraph's page whose parameters Properties shows read-only
+    std::vector<state::Entity> Path; // Subgraph nodes from Root to the displayed page, outermost first
+    state::Entity Inspected{state::Null}; // Node with read-only properties on a built-in subgraph page
     std::vector<GraphCanvas> Locations;
 };
-// The entity whose page the canvas shows: its root graph, or the last subgraph node of its path.
+// Return the last subgraph node in the path or Root for an empty path.
 inline state::Entity PageGraph(const NodeCanvas &canvas) { return canvas.Path.empty() ? canvas.Root : canvas.Path.back(); }
 enum class NodeDrag : uint8_t { None,
                                 Pan,
@@ -86,44 +85,44 @@ struct UseCounts;
 struct NodePage;
 } // namespace graph
 struct NodesPanel : Panel {
-    std::shared_ptr<graph::NodePage> Page; // The displayed page with its layout, kept between frames
+    std::shared_ptr<graph::NodePage> Page; // Page and layout retained across frames
     NodeCanvas Canvas{};
     uint64_t Epoch{};
     NodeDrag Drag{NodeDrag::None};
-    numeric::vec2 Press{}; // The drag's start on the screen
-    numeric::uvec2 MoveStart{}; // The held node's cell when a move started
-    numeric::uvec2 AddAt{}; // The cell the Add menu opened at, where the grab of its new node starts
+    numeric::vec2 Press{};
+    numeric::uvec2 MoveStart{}; // Node cell at the start of the move
+    numeric::uvec2 AddAt{}; // Add menu cell and starting position for the new node
     uint32_t ContextNode{UINT32_MAX};
     uint16_t ContextSocket{UINT16_MAX};
     uint32_t DragNode{UINT32_MAX}; // Node index for the active move, grab, or wire gesture
     uint32_t GrabAfter{}; // Start dragging the new active node after the count exceeds this value
-    std::optional<action::nodes::Link> LinkingAdd; // The link a staged linking add makes next frame, whose null end is the node it added
-    state::Entity LinkingActive{state::Null}; // The active node of LinkingAdd's graph before the add, which the added node replaces
-    uint32_t Expanded{UINT32_MAX}; // The node whose tray is open, or none
-    uint32_t PickNode{UINT32_MAX}; // The node whose sockets the port picker lists for the held wire, or none
-    uint32_t DetachNode{UINT32_MAX}; // The node whose input link the wire drag picked up, or none
-    uint16_t DetachSlot{}; // The input slot of DetachNode that the picked-up link is in
-    bool PickTray{false}; // The port picker lists only the node's tray sockets
-    uint16_t DragSocket{}; // Socket index for the active wire gesture
-    bool Moved{false}; // A move passed the drag threshold and staged its first step
-    bool Hovered{false}; // The canvas is under the mouse this frame, which routes the editing shortcuts to it
-    bool Linking{false}; // The Add menu lists the sockets that link with the socket a dropped wire held, and links its node through the picked one
-    std::array<char, 64> Search{}; // The Add menu's search text
-    int SearchHighlight{}; // The search result Enter adds
-    std::optional<state::Entity> Followed; // The active node the editor last saw, or none before its first frame
-    state::Entity UsersOf{state::Null}; // The item whose users the Properties panel lists
-    uint64_t UsersRevision{UINT64_MAX}; // The graph revision Users was read at
-    std::vector<graph::SceneReference> Users; // The references that hold UsersOf
-    uint64_t UsesRevision{UINT64_MAX}; // The graph revision Uses was counted at
-    std::shared_ptr<graph::UseCounts> Uses; // The subgraph nodes that use each subgraph
-    std::array<char, 64> NameEdit{}; // The text the active text field edits
-    uint32_t NameEditId{}; // The text field editing NameEdit, or zero
-    // The textures of an image Properties drew, kept until the UI frame that drew them completes, and the ImGui frame that last drew it.
+    std::optional<action::nodes::Link> LinkingAdd; // Apply next frame with the new node at the null endpoint
+    state::Entity LinkingActive{state::Null}; // Active node before insertion, replaced by the new node
+    uint32_t Expanded{UINT32_MAX};
+    uint32_t PickNode{UINT32_MAX}; // Node with selectable sockets for the current wire
+    uint32_t DetachNode{UINT32_MAX}; // Original destination of the dragged link
+    uint16_t DetachSlot{};
+    bool PickTray{false}; // Limit the picker to tray sockets
+    uint16_t DragSocket{};
+    bool Moved{false}; // The first move step passed the drag threshold.
+    bool Hovered{false}; // Enable canvas shortcuts while the pointer is over the canvas
+    bool Linking{false}; // Limit Add to compatible sockets and connect the dropped wire to the selected socket
+    std::array<char, 64> Search{};
+    int SearchHighlight{}; // Enter adds this search result
+    std::optional<state::Entity> Followed; // Last active node, empty before the first frame
+    state::Entity UsersOf{state::Null}; // Item whose users appear in Properties
+    uint64_t UsersRevision{UINT64_MAX};
+    std::vector<graph::SceneReference> Users;
+    uint64_t UsesRevision{UINT64_MAX};
+    std::shared_ptr<graph::UseCounts> Uses; // Subgraph nodes per referenced subgraph
+    std::array<char, 64> NameEdit{};
+    uint32_t NameEditId{}; // Active name field ID or zero
+    // Retain textures through the last ImGui frame that drew them in Properties.
     struct ShownImage {
         std::shared_ptr<const void> Hold;
         int Frame{};
     };
-    ShownImage NodeImage; // A node's image
+    ShownImage NodeImage;
 };
 
 struct PanelsState {
@@ -143,10 +142,10 @@ struct PanelsState {
     std::vector<TabSelection> PendingTabs;
     std::vector<PendingPanelState> PendingPanels;
     bool LayoutLoaded{false};
-    bool IniApplied{false}; // The ini loaded at the last frame end, so the windows it places appear this frame.
+    bool IniApplied{false}; // Layout loaded at the end of the previous frame
 };
 
-// Every panel in the order the Panels menu lists them.
+// Use Panels menu order.
 template<typename Panels> auto AllPanels(Panels &panels) {
     using P = std::conditional_t<std::is_const_v<Panels>, const Panel *, Panel *>;
     return std::to_array<P>({&panels.History, &panels.Nodes, &panels.Info, &panels.Style, &panels.Debug, &panels.ImGuiDemo, &panels.ImSpinnerDemo, &panels.ImPlotDemo, &panels.SceneControls, &panels.Properties, &panels.Timeline});

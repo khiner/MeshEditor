@@ -7,8 +7,7 @@ namespace mtl {
 struct ComputeChain;
 } // namespace mtl
 
-// Lists the blocks whose live elements seed `work` with their handles, masked by a selection when one is named.
-// Only block IDs are uploaded, and live and selected membership stays on the GPU.
+// Upload only block IDs and evaluate live membership and optional selection on the GPU.
 template<typename T>
 ElementWorkSeedJob PrepareBlockMembershipWork(BufferArena<uint32_t> &storage, const ElementArena<T> &arena, ElementSetRef set, std::span<const uint32_t> blocks, ElementWork work, uint32_t mask_slot = InvalidSlot) {
     const auto ids = storage.Allocate(uint32_t(blocks.size()));
@@ -23,5 +22,4 @@ ElementWorkSeedJob PrepareElementMembershipWork(BufferArena<uint32_t> &storage, 
     return PrepareBlockMembershipWork(storage, arena, set, blocks, AllocateElementWork(storage, arena.HandleBound(set), blocks.size()));
 }
 
-// Records membership gathering before the shared compact work sorter.
 void EncodeElementMembershipWork(state::Registry &, mtl::ComputeChain &, std::span<const ElementWorkSeedJob>);

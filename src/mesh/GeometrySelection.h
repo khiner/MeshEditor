@@ -23,9 +23,8 @@ struct GeometrySelection {
 using SelectionBlock = std::array<uint32_t, MeshElementBlockWords>;
 template<typename T> struct BufferArena;
 
-// Arena block First + b holds the mask of canonical block b.
-// Callers allocate and initialize a mask for every owned mesh block before reading.
-// Bits outside the mesh's owned elements select nothing.
+// Allocate and initialize mask block First + b for each owned block b.
+// Ignore bits outside owned elements.
 struct SelectionMasks {
     const BufferArena<SelectionBlock> *Arena;
     uint32_t First{};
@@ -48,11 +47,9 @@ struct MeshStore;
 GeometrySelection AllHandles(const Mesh &);
 // The mask words of canonical handle h start at word Offset + h / 32 of the binding.
 SlotOffset MaskBinding(SelectionMasks);
-// The live handles of a mesh domain its masks select, ascending.
 std::vector<uint32_t> ReadMasks(const MeshStore &, uint32_t id, Element, SelectionMasks);
-// The live handles of each mesh domain its masks select, ascending.
 GeometrySelection ReadMasks(const MeshStore &, uint32_t id, const GeometryMasks &);
-// The handles a source selects: its own lists, or the masked live handles read on construction.
+// Snapshot the live masked handles at construction or use explicit lists.
 class SelectedHandles {
 public:
     SelectedHandles(const MeshStore &, uint32_t id, const SelectionSource &);

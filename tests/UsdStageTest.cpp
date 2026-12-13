@@ -40,10 +40,10 @@ using namespace boost::ut;
 
 namespace {
 const std::filesystem::path SourceDir{MESHEDITOR_SOURCE_DIR};
-// The oracle's file of each corpus stage, which the build writes as `<path>.<status>`.
+// The build writes one <path>.<status> file per corpus stage.
 const std::filesystem::path OracleDir{MESHEDITOR_USD_ORACLE_DIR};
 
-// Fields the dump shows in their own lines, and composition fields whose results it shows.
+// Skip metadata printed separately or represented by composition results.
 const std::set<std::string, std::less<>> PrimFields{
     "specifier",
     "typeName",
@@ -60,12 +60,12 @@ const std::set<std::string, std::less<>> PrimFields{
     "subLayerOffsets",
 };
 const std::set<std::string, std::less<>> PropertyFields{"typeName", "custom", "variability", "default", "timeSamples", "connectionPaths", "targetPaths", "spline"};
-// Array elements dumped in full up to this count, and from each end beyond it.
+// Print only the ends of arrays longer than FullCount.
 constexpr size_t FullCount{16}, EndCount{3};
-// Time samples dumped in full up to this count, and beyond it as their count, the hash of their lines, and the first and last.
+// Summarize longer sequences by count, hash and endpoint samples.
 constexpr size_t FullSamples{4};
 
-// Adding zero clears the sign of a zero, which the crate format drops from integral values.
+// Normalize signed zero because crate drops the sign for integral values.
 std::string Number(double x) { return std::isnan(x) ? "nan" : std::format("{:.17g}", x + 0.0); }
 
 std::string Quote(std::string_view text) {
@@ -79,7 +79,6 @@ std::string Quote(std::string_view text) {
     return out + "\"";
 }
 
-// The first bytes of the digest in hex, as the oracle hashes.
 std::string Hash(std::span<const std::byte> bytes) {
     std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest;
     CC_SHA256(bytes.data(), CC_LONG(bytes.size()), digest.data());
@@ -88,7 +87,7 @@ std::string Hash(std::span<const std::byte> bytes) {
     return hex;
 }
 
-// Calls `f` with the component type of the storage type, which is double for every type of no other component.
+// Use double for storage types without a more specific component type.
 decltype(auto) WithComponent(usd::Storage storage, auto &&f) {
     switch (storage) {
         case UsdStorageBool: return f.template operator()<bool>();
@@ -120,7 +119,7 @@ template<typename T> T Load(const std::byte *data) {
     return value;
 }
 
-// The canonical text of a stage, in the form script/UsdOracle.py writes.
+// Match the canonical text format of script/UsdOracle.py.
 struct Dumper {
     std::filesystem::path RootDir;
     std::vector<usd::Prim> Chain{};
@@ -184,7 +183,6 @@ struct Dumper {
         }
     }
 
-    // Floating components hash with the sign of their zeros cleared.
     std::string ArrayHash(const usd::Value &value) const {
         if (value.Texts.empty() || value.Type == UsdStorageTimeCode) {
             auto bytes = value.Bytes;
@@ -203,7 +201,6 @@ struct Dumper {
         return Hash(std::as_bytes(std::span{bytes}));
     }
 
-    // A value with a declared type, with arrays as their count, hash and end elements.
     std::string Typed(const usd::Value &value) const {
         if (!value.IsArray) return Element(value, 0);
         const auto count = Count(value);
@@ -219,7 +216,6 @@ struct Dumper {
         return text;
     }
 
-    // A metadata value, with arrays in full.
     std::string Loose(const usd::Value &value) const {
         if (value.Type == UsdStorageUnsupported) return "?";
         if (!value.IsArray) return Element(value, 0);
@@ -289,7 +285,6 @@ struct Dumper {
 
     std::string Tokens(std::span<const std::string> tokens) const { return Typed(usd::Value{.Type = UsdStorageToken, .IsArray = true, .Texts = {tokens.begin(), tokens.end()}}); }
 
-    // The lines of the schema rules MeshEditor computes for the last prim of the chain.
     void ComputedLines(usd::Prim prim) {
         if (usd::IsSchema(prim, "Gprim") || usd::IsSchema(prim, "GeomSubset")) {
             const auto bound = usd::BoundMaterial(Chain, usd::MaterialPurpose::Full);
@@ -378,7 +373,6 @@ std::vector<std::string_view> Split(std::string_view text, char separator) {
     return parts;
 }
 
-// The dump without the lines of computed schema results.
 std::string WithoutComputed(std::string_view text) {
     std::string out;
     for (const auto view : Split(text, '\n')) {
@@ -387,14 +381,13 @@ std::string WithoutComputed(std::string_view text) {
     return out;
 }
 
-// The computed lines of the schema rules MeshEditor writes, each after the line of its prim.
-// It leaves out the lines of prim types only USDKit's schemas define.
+// Append computed fields after each prim and omit lines for types defined only by USDKit.
 std::vector<std::string> SchemaLines(std::string_view dump) {
     constexpr std::array Computed{"~ material ", "~ primvar ", "~ skeleton ", "~ skinned "};
     std::vector<std::string> lines;
     std::string_view prim, attribute;
     bool kit_only{false};
-    // The prim's own primvars the stage reads no value of, which the stage cannot tell a value of another type from a block.
+    // Unreadable primvars can be blocked or have an unexpected type.
     std::vector<std::string_view> unread;
     for (const auto line : Split(dump, '\n')) {
         if (line.starts_with("prim ")) {
@@ -414,8 +407,8 @@ std::vector<std::string> SchemaLines(std::string_view dump) {
     }
     return lines;
 }
-// Equal lines, or lines whose words are equal or numbers within `tolerance` of the larger of their magnitudes and `floor`.
-// With `hashes`, any two array hashes are alike.
+// Scale numeric tolerance by the larger magnitude or floor, whichever is greater.
+// Enable hashes to accept any pair of array hashes.
 bool SameNumbers(std::string_view expected, std::string_view actual, double tolerance, double floor, bool hashes) {
     auto expected_words = std::views::split(expected, ' '), actual_words = std::views::split(actual, ' ');
     auto a = expected_words.begin(), b = actual_words.begin();
@@ -428,26 +421,24 @@ bool SameNumbers(std::string_view expected, std::string_view actual, double tole
     }
     return a == expected_words.end() && b == actual_words.end();
 }
-// The first lines where two runs of lines differ by `same`, empty when they agree.
 std::string FirstDifference(const auto &expected, const auto &actual, auto &&same) {
     const auto [at_expected, at_actual] = std::ranges::mismatch(expected, actual, same);
     if (at_expected == expected.end() && at_actual == actual.end()) return {};
     return std::format("\n  {}\n  {}", at_expected == expected.end() ? "<end>" : *at_expected, at_actual == actual.end() ? "<end>" : *at_actual);
 }
 
-// The dump's lines of material surfaces and shader input sources outside prototypes, sorted.
+// Sort material surfaces and shader input sources outside prototypes.
 std::vector<std::string> ReadShading(std::string_view dump) {
     std::vector<std::string> lines;
     for (const auto view : Split(dump, '\n')) {
         if ((!view.starts_with("~ surface ") && !view.starts_with("~ source ")) || view.contains("<proto#")) continue;
-        // An input of several sources takes the first.
+        // Use the first source of a multi-source input.
         const auto first = view.find(' ', view.find(' ', 10u) + 1u);
         lines.emplace_back(view.substr(0, first));
     }
     std::ranges::sort(lines);
     return lines;
 }
-// The shading lines of a stage as the oracle writes them: each material's surface, and the sources of each shader input.
 std::vector<std::string> StageShading(const usd::Stage &stage) {
     const auto source_text = [](const usd::InputSource &source) -> std::string {
         if (const auto *property = std::get_if<usd::Property>(&source)) return std::format("{}.{}", usd::Path(property->Owner), property->Name);
@@ -469,14 +460,12 @@ std::vector<std::string> StageShading(const usd::Stage &stage) {
     return lines;
 }
 
-// A corpus stage with the status of its oracle file, which is empty for a stage the oracle has not dumped.
-// A stage of status `ok` has a dump and one of status `unopened` is one OpenUSD cannot open.
-// Stages the oracle excludes, crashed on or failed to dump have no reference and are left out.
+// Compare dumps for ok and require an open failure for unopened.
+// Skip excluded stages and failed or crashed dumps without a reference.
 struct Entry {
     std::string Path, Status;
 };
 
-// The stages of the corpus directories in path order.
 std::vector<Entry> Manifest() {
     std::vector<Entry> entries;
     for (const auto *corpus : {"tests/fixtures/usd", "external/usd-assets", "external/usd-museum"}) {
@@ -492,8 +481,7 @@ std::vector<Entry> Manifest() {
     return entries;
 }
 
-// The oracle's OpenUSD is newer than the one inside USDKit, and the read comparison leaves out what differs between the two builds.
-// Stages that compose array edits, which only the oracle reads, and a stage with a negative time code rate, which the two map to layer times differently.
+// Exclude array edits unsupported by USDKit's older OpenUSD and negative time rates with different layer time mappings.
 constexpr std::array<std::string_view, 3> VersionSkippedStages{
     "external/usd-museum/composition/edits/arrays/",
     "external/usd-museum/composition/edits/timed/",
@@ -502,9 +490,7 @@ constexpr std::array<std::string_view, 3> VersionSkippedStages{
 // Prim types only the oracle's schemas define.
 const std::set<std::string, std::less<>> OracleOnlyTypes{"IrFkController", "IrSwitchController"};
 
-// The dump lines both builds read alike.
-// Unauthored properties of one build's schemas are left out, and the custom and variability flags of USDKit's own schemas.
-// The MaterialX file format of USDKit authors stage metadata, which is left out of MaterialX stages.
+// Omit version-specific unauthored properties, USDKit schema flags for custom and variability, and USDKit-generated MaterialX stage metadata.
 std::vector<std::string> Comparable(std::string_view dump, bool materialx) {
     std::vector<std::string> lines;
     std::string type;
@@ -540,8 +526,7 @@ std::vector<std::string> Comparable(std::string_view dump, bool materialx) {
     return lines;
 }
 
-// Equal lines, or time-varying lines whose numbers agree to rounding.
-// The two builds map a time through a layer offset with different rounding.
+// Allow rounding in time-varying lines because OpenUSD versions apply layer offsets differently.
 bool SameRead(std::string_view expected, std::string_view actual) {
     if (expected == actual) return true;
     const auto timed = [](std::string_view line) {
@@ -551,13 +536,12 @@ bool SameRead(std::string_view expected, std::string_view actual) {
     return timed(expected) && timed(actual) && SameNumbers(expected, actual, 1e-12, 0.0, false);
 }
 
-// The work of reading a stage, estimated from its oracle dump as its size plus the array elements of every value.
+// Estimate read cost from dump size plus array element counts.
 size_t ReadCost(const Entry &entry) {
     if (entry.Status != "ok") return 0;
     const auto dump = WithoutComputed(File::ReadAsString(OracleDir / (entry.Path + ".ok")).value_or(""));
     size_t cost{dump.size()}, samples{1};
     for (const auto line : Split(dump, '\n')) {
-        // A summarized run of samples shows its first and last.
         if (line.starts_with("    samples ")) {
             std::from_chars(line.data() + 12, line.data() + line.size(), samples);
             samples = std::max<size_t>(samples / 2, 1);
@@ -573,7 +557,6 @@ size_t ReadCost(const Entry &entry) {
     return cost;
 }
 
-// A prim of a dump: its type, local transform, attribute default values and first sample values, and computed lines.
 struct DumpPrim {
     std::string Type, Xform, Instance, DisplayName;
     bool Reset{false};
@@ -614,8 +597,7 @@ std::map<std::string, DumpPrim, std::less<>> DumpPrims(std::string_view dump) {
     }
     return prims;
 }
-// The dump path of a prim, which for a prim below an instance is the path of its prototype's prim.
-// A prototype's path takes the dump's label of the prototype of an instance outside prototypes.
+// Map instance descendants to prototype prim paths using the dump's prototype label from an instance outside prototypes.
 std::string DumpPath(const std::map<std::string, DumpPrim, std::less<>> &prims, const usd::Stage &stage, std::string path) {
     if (path.starts_with("/__Prototype_")) {
         const auto end = std::min(path.find('/', 1u), path.size());
@@ -635,7 +617,6 @@ std::string DumpPath(const std::map<std::string, DumpPrim, std::less<>> &prims, 
     }
     return path;
 }
-// The count of an array default `[count] #hash ...`, and its hash.
 std::pair<size_t, std::string_view> CountAndHash(std::string_view text) {
     if (!text.starts_with('[')) return {0u, {}};
     size_t count = 0;
@@ -644,7 +625,6 @@ std::pair<size_t, std::string_view> CountAndHash(std::string_view text) {
     return {count, hash == std::string_view::npos ? std::string_view{} : text.substr(hash + 1u, 16u)};
 }
 
-// The row-vector matrices of a run of numbers, sixteen each.
 std::vector<std::array<double, 16>> ParseMatrices(std::string_view text) {
     std::vector<std::array<double, 16>> matrices;
     size_t k = 0;
@@ -655,8 +635,8 @@ std::vector<std::array<double, 16>> ParseMatrices(std::string_view text) {
     }
     return matrices;
 }
-// How the matrix differs from a dump's row-vector matrix converted to MeshEditor's frame, empty when they agree within the tolerance relative to the larger of 1 and each element.
-// The conversion is C M C⁻¹ with C = s A, column-major as the row-vector matrix's rows.
+// Compare after frame conversion C M C⁻¹ with C = s A, interpreting row-vector rows as columns.
+// Scale tolerance per element by the larger of one and its magnitude.
 std::string MatrixDifference(const numeric::mat4 &actual, std::span<const std::array<double, 16>> dump, bool z_up, double scale, double tolerance = 1e-4) {
     if (dump.size() != 1) return std::format("holds {} matrices where one is expected", dump.size());
     const auto &m = dump.front();
@@ -674,7 +654,7 @@ std::string MatrixDifference(const numeric::mat4 &actual, std::span<const std::a
     }
     return {};
 }
-// A channel's value at the time, interpolated linearly, with rotations spherically, and held past its ends.
+// Interpolate rotations spherically and other channels linearly, repeating endpoint values outside the keyed interval.
 std::vector<float> Evaluate(const usd::Channel &channel, float seconds) {
     const auto n = channel.Values.size() / channel.Times.size();
     const auto key = [&](size_t k) { return std::span{channel.Values}.subspan(k * n, n); };
@@ -691,7 +671,7 @@ std::vector<float> Evaluate(const usd::Channel &channel, float seconds) {
     for (size_t i = 0; i < n; ++i) value[i] = a[i] + (b[i] - a[i]) * t;
     return value;
 }
-// The transform at the time of a joint or node's translation, rotation and scale channels, each of which holds its rest value when absent.
+// Use rest values for absent transform channels.
 numeric::mat4 TransformAt(const Transform &rest, std::span<const usd::Channel *const, 3> channels, float seconds) {
     auto transform = rest;
     if (channels[0]) {
@@ -709,11 +689,9 @@ numeric::mat4 TransformAt(const Transform &rest, std::span<const usd::Channel *c
     return ToMatrix(transform);
 }
 
-// How the scene's skeletons, skins and transform channels differ from the dump's joint poses and influences and the stage's local transforms, empty when they agree.
-// Each skeleton of the dump is read, and its joint order equals the dump's, and its bind transforms, rest transforms and joint local transforms at each time its animation samples equal the dump's converted.
-// Each skin's stage joint indices and weights, with constant ones repeated at every point and each index through the read's remap to the skeleton's joints, hash as the dump's influences.
-// Each skin holds every one of those influences on the skeleton's joints at each point in order, normalized, and each skinned mesh of the dump is a skin or reported by its path.
-// Each node's transform at each time its transform operations sample equals the stage's local transform at that time converted.
+// Compare joint order, bind and rest transforms, sampled joint poses and node transforms in the converted frame.
+// Expand constant influences per point and remap skin indices into skeleton order before hashing.
+// Require normalized influences in source order or a path-specific diagnostic for each skinned mesh.
 std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, const usd::Scene &scene, auto &&dump_path) {
     const bool z_up = usd::UpAxis(stage) == "Z";
     const double scale = usd::MetersPerUnit(stage);
@@ -737,7 +715,7 @@ std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, 
         auto found = map.find(path);
         return found != map.end() ? found : map.find(dump_path(path));
     };
-    // A skeleton outside the dump binds no mesh, so the oracle computes nothing of it.
+    // The oracle omits skeletons without bound meshes.
     for (const auto &[path, _] : joints) {
         if (!path.starts_with('<') && !std::ranges::contains(animation.Skeletons, path, &usd::SceneSkeleton::Path)) return std::format("skeleton {} of the dump is not read", path);
     }
@@ -834,7 +812,7 @@ std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, 
         const auto found = node_channels.find(n);
         const std::array<const usd::Channel *, 3> channels = found == node_channels.end() ? std::array<const usd::Channel *, 3>{} : found->second;
         for (size_t k = 0; k < times.size(); ++k) {
-            // A jump keys its two sides at the same seconds, and the later key holds from them.
+            // At coincident keys representing a jump, use the later value from that time onward.
             const auto t = times[k];
             if (k + 1u < times.size() && animation.Time.Seconds(times[k + 1u]) == animation.Time.Seconds(t)) continue;
             const auto local = usd::LocalTransform(*prim, t);
@@ -856,8 +834,7 @@ double Num(std::string_view word) {
 bool Near(double expected, double actual) { return expected == actual || std::abs(expected - actual) <= 1e-4 * std::max({std::abs(expected), std::abs(actual), 1.0}); }
 std::string_view LastName(std::string_view path) { return path.substr(path.rfind('/') + 1u); }
 
-// How the scene's physics differs from the `~ physics` lines of the oracle's UsdPhysics parse, empty when they agree.
-// Positions compare in the stage's frame and units, limits and drive targets in the owner frame of the stage's body0 frame, and shape sizes where the parse's sizes hold no scale.
+// Compare UsdPhysics positions in stage units and space, limits and drive targets in the body0 owner frame and shape sizes before scaling.
 std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>> &prims, const usd::Scene &scene, const usd::Stage &stage) {
     const auto &physics = scene.Physics;
     const double scale = usd::MetersPerUnit(stage), kilograms = usd::KilogramsPerUnit(stage);
@@ -879,7 +856,7 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
         }
         return "-";
     };
-    // A joint's body is the body of its frame's node, else the node as a static collider, as UsdPhysics resolves it.
+    // Resolve each frame node to its body or use the node as a static collider.
     const auto joint_body_path = [&](uint32_t node) {
         const auto body = body_path(node);
         return body == "-" && std::ranges::contains(physics.Colliders, node, &usd::PhysicsCollider::Node) ? scene.Nodes[node].Path : body;
@@ -892,16 +869,14 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
         }
         return {};
     };
-    // A collision group's name is its display name.
     const auto group_name = [&](std::string_view group) -> std::string_view {
         const auto found = prims.find(group);
         return found == prims.end() || found->second.DisplayName.empty() ? LastName(group) : std::string_view{found->second.DisplayName};
     };
-    // A scene that holds MeshEditor's collision systems gives each collider the filter of one of its groups, named as the group.
+    // Match each collider's filter to a named group in the MeshEditor collision system.
     const bool held = std::ranges::any_of(prims, [](const auto &entry) { return entry.second.Defaults.contains("mesheditor:collisionSystems"); });
     bool scene_seen{false};
-    // The nodes each body, collider and articulation prim stands for in filtered pairs, and the filtered pairs of each prim.
-    // A prim's body or collider node is the one the scene reads for it, and an articulation's are its bodies' nodes.
+    // Expand filtered articulation pairs to body nodes and use the imported node for each body or collider.
     std::map<std::string_view, std::set<uint32_t>, std::less<>> pair_nodes;
     std::map<std::string_view, std::vector<std::string_view>, std::less<>> filtered;
     for (const auto &[path, prim] : prims) {
@@ -935,7 +910,7 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
                 if (kind == "SphereShape") same_kind = std::holds_alternative<physics::Sphere>(shape) && (!unscaled || Near(Num(w[4]) * scale, std::get<physics::Sphere>(shape).Radius));
                 else if (kind == "CubeShape") {
                     same_kind = std::holds_alternative<physics::Box>(shape);
-                    // The parse's half extents carry the world scale, and the box's size is in its node's frame.
+                    // Convert world-scaled half extents to node-local box size.
                     const auto half = convert({Num(w[4]) / local_scale[0], Num(w[5]) / local_scale[1], Num(w[6]) / local_scale[2]});
                     if (same_kind) {
                         const auto size = std::get<physics::Box>(shape).Size;
@@ -946,7 +921,6 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
                     const auto check = [&](const auto &s, double top) { return !unscaled || (Near(radius, s.RadiusBottom) && Near(top, s.RadiusTop) && Near(height, s.Height)); };
                     if (kind == "CapsuleShape") same_kind = std::holds_alternative<physics::Capsule>(shape) && check(std::get<physics::Capsule>(shape), radius);
                     else same_kind = std::holds_alternative<physics::Cylinder>(shape) && check(std::get<physics::Cylinder>(shape), kind == "ConeShape" ? 0.0 : radius);
-                    // The shape's axis is its frame's Y.
                     const auto axis = w[4] == "X" ? std::array<double, 3>{1, 0, 0} : w[4] == "Y" ? std::array<double, 3>{0, 1, 0} :
                                                                                                    std::array<double, 3>{0, 0, 1};
                     const auto expected = convert(axis);
@@ -989,7 +963,7 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
                 if ((joint != physics.Joints.end()) != expected) return fail("joint presence differs");
                 if (joint == physics.Joints.end()) continue;
                 if (joint->EnableCollision != (w[at("collision") + 1u] == "1")) return fail("collision differs");
-                // A break force carries mass, and a break torque a lever arm.
+                // Scale break force by mass and break torque by the additional lever arm.
                 const auto same_limit = [&](uint32_t k, double unit, std::optional<float> actual) {
                     const double value = Num(w[at("break") + k]);
                     return std::isfinite(value) ? actual && Near(value * unit, *actual) : !actual;
@@ -1071,7 +1045,6 @@ std::string PhysicsDifference(const std::map<std::string, DumpPrim, std::less<>>
     return {};
 }
 
-// What the scene keeps of the prim at the path, if it keeps an entry for it.
 const usd::KeptPrim *KeptOf(const usd::Scene &scene, std::string_view path) {
     for (const auto &node : scene.Nodes) {
         if (const auto found = node.Kept.Prims.find(std::string{path}); found != node.Kept.Prims.end()) return &found->second;
@@ -1088,12 +1061,10 @@ const usd::KeptPrim *KeptOf(const usd::Scene &scene, std::string_view path) {
     return nullptr;
 }
 
-// The first prim or authored property the scene neither maps, keeps nor reports, empty when there is none.
-// A prim is mapped by a node or a kept entry of its path, by the material networks, by the gprims of its subsets and by the parents MeshEditor's attribute folds it into, and by holding nothing to keep as a scope or a prim of no type.
-// A SkelAnimation or BlendShape prim is mapped when a skeleton or mesh binding reads it, and is otherwise reported by its type and path, which a read one never is.
-// A prototype's prim that the load reads at its first instance's path is mapped at that path.
-// It is reported by a problem naming its type or path, which leaves out its descendants with it.
-// A property is mapped by the load's declared table `usd::Mapped`, whose complement the prim's kept entry holds, or reported by a problem naming it or its first namespace.
+// Report the first unmapped prim or property without preservation or a diagnostic.
+// Include material networks, subsets, merged children and first-instance prototype paths in coverage and allow empty scopes and untyped prims.
+// Require a binding or type and path diagnostic for SkelAnimation and BlendShape prims.
+// Diagnostics by type or path cover descendants and properties require usd::Mapped, preservation or a name or namespace diagnostic.
 std::string CoverageDifference(const usd::Stage &stage, const usd::Scene &scene) {
     std::set<std::string, std::less<>> node_paths;
     for (const auto &node : scene.Nodes) node_paths.insert(node.Path);
@@ -1103,7 +1074,7 @@ std::string CoverageDifference(const usd::Stage &stage, const usd::Scene &scene)
         return std::ranges::any_of(scene.Problems, [&](const std::string &problem) { return (!type.empty() && problem.contains(type)) || problem.contains(path); });
     };
     std::string failure;
-    // The prototype path and the instance path its prims read at, empty outside prototypes.
+    // Map prototype paths to the first instance path.
     using Proxy = std::pair<std::string, std::string>;
     const auto visit = [&](this const auto &self, usd::Prim prim, bool parent_mapped, const Proxy &proxy) -> void {
         if (!failure.empty() || !usd::IsActive(prim) || usd::SpecifierOf(prim) != UsdSpecifierDef) return;
@@ -1159,11 +1130,9 @@ std::string CoverageDifference(const usd::Stage &stage, const usd::Scene &scene)
     return failure;
 }
 
-// How the scene a stage reads into differs from the oracle's dump, empty when they agree.
-// Each node outside prototypes is a prim of the dump, whose local transform it holds in MeshEditor's frame.
-// A mesh's point, face and face vertex counts and its face vertex index hash match the dump, and its point hash too where the conversion is exact.
-// A gprim's slot holds its bound material, its node's visibility is the prim's computed visibility, and each of its primvars is in the mesh or a reported problem.
-// Each prototype is placed by a native instance or a point instancer.
+// Compare local transforms, mesh counts and index hashes with the dump, including point hashes for exact conversions.
+// Check material bindings and computed visibility and require imported primvars or diagnostics.
+// Account for every prototype through native or point instances.
 std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
     auto scene = usd::ReadScene(stage);
     if (!scene) return {};
@@ -1178,7 +1147,6 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
     const auto prims = DumpPrims(dump);
     const double scale = usd::MetersPerUnit(stage);
     const bool z_up = usd::UpAxis(stage) == "Z";
-    // The point in USD's frame.
     const auto unconvert = [&](numeric::vec3 p) { return z_up ? std::array{p.x, -p.z, p.y} : std::array{p.x, p.y, p.z}; };
     std::vector<bool> hidden(scene->Nodes.size());
     for (uint32_t n = 0; n < scene->Nodes.size(); ++n) {
@@ -1192,7 +1160,7 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
         if (!prim.Xform.empty() && !prim.Reset) {
             if (auto difference = MatrixDifference(node.Transform, ParseMatrices(prim.Xform), z_up, scale); !difference.empty()) return fail("transform " + difference);
         }
-        // A collider of a purpose the load leaves out loads hidden, and a skeleton loads whatever its purpose.
+        // Preserve skeletons regardless of purpose and hide colliders with excluded purposes.
         const bool skeleton = std::holds_alternative<usd::Skeleton>(node.Content);
         const bool invisible = std::ranges::any_of(prim.Computed, [&](const std::string &line) { return line.starts_with("~ visibility invisible") || (!skeleton && (line.ends_with(" purpose guide") || line.ends_with(" purpose proxy"))); });
         if ((invisible || (node.Parent != usd::NoIndex && hidden[node.Parent])) != hidden[n]) return fail(std::format("is {} where the dump computes it {}", hidden[n] ? "hidden" : "shown", invisible ? "invisible" : "visible"));
@@ -1209,10 +1177,9 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
         if (std::holds_alternative<usd::Shape>(node.Content) && (prim.FirstSamples.contains("radiusTop") || prim.FirstSamples.contains("radiusBottom"))) {
             if (std::ranges::none_of(scene->Problems, [&](const std::string &problem) { return problem.contains(node.Path) && problem.contains("Time-varying shape"); })) return fail("loads sampled radii without reporting their default-time approximation");
         }
-        // A point instancer places as many instances as the dump computes at the default time, and each transform the dump lists is a distinct instance's.
-        // An instance's transform is its prototype root's, placed by the instance's position, rotation and scale.
-        // OpenUSD composes a half orientation as if it were unit length, which holds the transform to 2e-3 of the unit orientation's.
-        // The dump holds no transforms for an instancer whose arrays OpenUSD rejects.
+        // Match each default-time transform to a distinct instance after placing the prototype root.
+        // Allow 2e-3 because OpenUSD treats half-precision orientations as unit quaternions.
+        // Invalid arrays produce no reference transforms.
         if (const auto *instancer = std::get_if<usd::PointInstancer>(&node.Content)) {
             std::vector<numeric::mat4> placed;
             for (const auto &points : instancer->Points) {
@@ -1245,7 +1212,7 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
         const auto &mesh = scene->Meshes[*mesh_index];
         const auto &material = usd::FullMaterialPath(usd::MaterialSlotsOf(*scene, node).front());
         if (bound != "<none>" && DumpPath(prims, stage, material) != bound) return fail(std::format("binds {} where the dump binds {}", material, bound));
-        // A mesh whose points are time-sampled reads its arrays at their first samples.
+        // Use the first sample of each mesh array for animated points.
         const bool sampled = prim.FirstSamples.contains("points");
         const auto defaults = [&](std::string_view name) {
             if (const auto f = prim.FirstSamples.find(name); sampled && f != prim.FirstSamples.end()) return std::string_view{f->second};
@@ -1278,7 +1245,7 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
             if (name == "normals" || name == "displayColor" || name == "displayOpacity" || name.starts_with("skel:")) continue;
             const bool held = std::ranges::any_of(mesh.Attrs.Custom, [&](const CustomAttribute &a) { return std::string_view{a.Name.data()} == name; }) || std::ranges::contains(mesh.Texcoords, name, &usd::Texcoords::Name) || (name == "tangents" && mesh.Attrs.Tangents);
             const bool reported = std::ranges::any_of(scene->Problems, [&](const std::string &problem) { return problem.contains(node.Path) || problem.starts_with("Primvars of type"); });
-            // A string or token primvar is kept on the prim that authors it.
+            // Preserve string and token primvars on their authoring prims.
             const auto owner = line.substr(line.rfind(' ') + 1u);
             const auto *kept = KeptOf(*scene, owner);
             const bool kept_primvar = kept && kept->Properties.contains("primvars:" + std::string{name});
@@ -1290,7 +1257,6 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
     return AnimationDifference(dump, stage, *scene, [&](const std::string &path) { return DumpPath(prims, stage, path); });
 }
 
-// How a stage's reads differ from its oracle dump, empty when they read alike.
 std::string ReadFailure(const Entry &entry) {
     if (entry.Status.empty()) return "has no dump";
     if (entry.Status != "ok" && entry.Status != "unopened") return {};
@@ -1309,11 +1275,10 @@ std::string ReadFailure(const Entry &entry) {
     return FirstDifference(ReadShading(expected), StageShading(*stage), std::ranges::equal_to{});
 }
 
-// Reads stages until none are left, and writes each stage's failure to the file `dir/<task>`.
-// The file `dir/tasks` holds the counter of the next task, which workers share through a mapping, followed by the manifest index of each stage in task order.
+// Share the next task counter and ordered manifest indices through the mapped dir/tasks file.
+// Write failures to dir/<task>.
 [[noreturn]] void RunWorker(const std::filesystem::path &dir) {
     const auto manifest = Manifest();
-    // A worker that cannot map the tasks exits with a failure status.
     const auto file = open((dir / "tasks").c_str(), O_RDWR);
     if (file < 0) std::_Exit(1);
     auto *mapped = mmap(nullptr, (manifest.size() + 1) * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
@@ -1324,12 +1289,11 @@ std::string ReadFailure(const Entry &entry) {
         const auto failure = ReadFailure(manifest[tasks[1 + i]]);
         (void)File::WriteAtomic(dir / std::to_string(i), std::as_bytes(std::span{failure}));
     }
-    // Exiting skips the suites, which the test runner otherwise runs at exit.
+    // Bypass suite execution at process exit.
     std::_Exit(0);
 }
 } // namespace
 
-// Runs the suites, filtered by the test name pattern given as the first argument, or with `--usd-worker <dir>` the tasks of one worker process.
 int main(int argc, const char **argv) {
     if (argc > 1) {
         const std::string_view first{argv[1]};
@@ -1361,14 +1325,13 @@ suite<"UsdStage"> usd_stage_tests = [] {
         const TestDir dir{"UsdStageTest"};
         std::filesystem::create_directories(dir.Path);
         const auto manifest = Manifest();
-        // Stages run in order of their estimated cost, so that the longest tasks start first.
         std::vector<std::pair<size_t, uint32_t>> costs(manifest.size());
         ParallelFor(uint32_t(manifest.size()), [&](uint32_t i) { costs[i] = {ReadCost(manifest[i]), i}; });
         std::ranges::sort(costs, std::greater{});
         std::vector<uint32_t> tasks{0};
         for (const auto &[cost, i] : costs) tasks.push_back(i);
         expect(File::WriteAtomic(dir.Path / "tasks", std::as_bytes(std::span{tasks})).has_value());
-        // Stages run in worker processes, since OpenUSD's notice registry crashes when stages close on several threads at once.
+        // Use worker processes because closing stages on multiple threads can crash OpenUSD's notice registry.
         std::array<char, PATH_MAX> executable;
         uint32_t executable_size{executable.size()};
         _NSGetExecutablePath(executable.data(), &executable_size);

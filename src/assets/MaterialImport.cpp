@@ -31,7 +31,7 @@ std::expected<std::vector<uint32_t>, std::string> ImportObjPlyMaterials(state::R
         if (const auto checked = check_texture(source.AlphaTexturePath, source.Name, "alpha"); !checked) return std::unexpected{checked.error()};
     }
 
-    // Each texture file is one image node, which a slot reads repeating and filtered linearly across mip levels.
+    // Use one image node per file with repeat wrapping and linear mip filtering.
     std::map<std::filesystem::path, uint32_t> image_slots;
     const auto read_image = [&](const std::optional<std::filesystem::path> &source_texture_path, bool srgb) -> ::TextureInfo {
         if (!source_texture_path) return {};
@@ -56,7 +56,6 @@ std::expected<std::vector<uint32_t>, std::string> ImportObjPlyMaterials(state::R
             .AlphaMode = (source.BaseColorFactor.w < 1.f || alpha_texture.Slot != InvalidSlot) ? MaterialAlphaMode::Blend : MaterialAlphaMode::Opaque,
         };
         UnpackGltfSlots(material);
-        // An alpha texture's alpha channel is the coverage.
         if (alpha_texture.Slot != InvalidSlot) material.OpacityTexture = {.Texture = alpha_texture, .Channel = ColorChannel::Alpha};
         const auto entity = AddMaterial(r, material, material_name);
         scene_material_indices[material_index] = r.get<const Material>(entity).Index;

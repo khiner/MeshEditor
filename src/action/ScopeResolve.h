@@ -7,8 +7,7 @@
 #include "state/Registry.h"
 
 namespace action {
-// Visits the entities a target resolves to.
-// `active()` returns the active target or null, and `selected(fn)` visits the selection for both selection targets.
+// `active()` may return null and `selected(fn)` visits both selection targets.
 void ForEachTarget(const Target &target, auto &&active, auto &&selected, auto &&fn) {
     std::visit(
         overloaded{
@@ -31,11 +30,9 @@ template<typename T> void ForEachSelectedWith(const state::Registry &r, auto &&f
         if (r.all_of<T>(e)) fn(e);
     }
 }
-// Visits each object the target resolves to.
 void ForEachObjectTarget(const state::Registry &r, const Target &target, auto &&fn) {
     ForEachTarget(target, [&] { return FindActiveEntity(r); }, [&](auto &&f) { for (const auto e : SelectedIn(r)) f(e); }, fn);
 }
-// Visits each entity holding T that the target resolves to.
 template<typename T, typename F>
 void ForEachComponentTarget(state::Registry &r, const Target &target, F &&fn) {
     ForEachTarget(target, [&] { return ActiveWith<T>(r); }, [&](auto &&f) { ForEachSelectedWith<T>(r, f); }, fn);

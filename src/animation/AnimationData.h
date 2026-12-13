@@ -6,9 +6,9 @@
 #include <algorithm>
 #include <vector>
 
-// How a channel's floats interpolate: Float lerps, Quaternion slerps, and Bool steps between 0 and 1.
 using numeric::quat;
 
+// Linear mode uses slerp for quaternions and booleans always change in discrete steps.
 enum class ValueKind : uint8_t {
     Float,
     Quaternion,
@@ -21,9 +21,8 @@ enum class AnimationInterpolation : uint8_t {
     CubicSpline
 };
 
-// Address Count floats at byte Offset in the store selected by Component.
-// Stores are the clip entity's component, its material's record in the material buffer, or its morph weights.
-// Values use the field's native units and layout.
+// Address Count floats at byte Offset in the clip entity's component, material buffer record or morph weights.
+// Use each field's native units and byte layout, including quaternion storage.
 struct ChannelTarget {
     state::TypeKey Component;
     uint16_t Offset{0};
@@ -33,7 +32,6 @@ struct ChannelTarget {
     bool operator==(const ChannelTarget &) const = default;
 };
 
-// A quaternion channel value is quat's own bytes.
 static_assert(std::is_trivially_copyable_v<quat>);
 inline quat LoadQuat(const float *v) {
     quat q;
@@ -42,8 +40,8 @@ inline quat LoadQuat(const float *v) {
 }
 inline void StoreQuat(float *v, quat q) { std::memcpy(v, &q, sizeof q); }
 
-// Keys in seconds with Count values per key, or in tangent, value, and out tangent per key for cubic channels.
-// Rest is the field's value from before the channel animated it, written back when the channel stops driving the field.
+// Store key times in seconds and Count values per key, with incoming and outgoing tangents around each cubic value.
+// Restore the initial field value when animation stops driving it.
 struct AnimationChannel {
     ChannelTarget Target;
     AnimationInterpolation Interp{AnimationInterpolation::Linear};
@@ -54,7 +52,6 @@ struct AnimationChannel {
     bool operator==(const AnimationChannel &) const = default;
 };
 
-// An entity's channels in one scene animation.
 struct AnimationClip {
     uint32_t Animation;
     std::vector<AnimationChannel> Channels;
@@ -65,16 +62,14 @@ struct AnimationClip {
 struct AnimationClips {
     std::vector<AnimationClip> Clips;
 
-    // The clip in scene animation `animation`, or null.
     auto *Find(this auto &self, uint32_t animation) {
         const auto it = std::ranges::find(self.Clips, animation, &AnimationClip::Animation);
         return it != self.Clips.end() ? &*it : nullptr;
     }
 };
 
-// The scene's animations.
-// Active selects the animation every clip evaluates and records into.
-// Record keys each changed animated property when a user edit commits.
+// Active selects the animation for evaluation and recording.
+// With Record enabled, commit a key for each changed animated property.
 struct Animations {
     std::vector<std::string> Names;
     uint32_t Active{0};

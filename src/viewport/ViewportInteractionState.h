@@ -3,7 +3,7 @@
 #include "gizmo/TransformGizmoTypes.h"
 #include "viewport/ViewportSchema.h"
 
-// The pivot a transform drag rotates and scales about, recorded by the drag's first update from the selection it started on.
+// Capture the starting selection's rotation and scale pivot on the first drag update.
 struct StartPivot {
     vec3 P{};
     quat R{1, 0, 0, 0};
@@ -14,7 +14,6 @@ struct PendingTransform {
     quat PivotR{1, 0, 0, 0};
     Transform Delta{};
 
-    // Apply the resolved gizmo delta to an object in world space.
     Transform ApplyTo(const Transform &start, bool scale_locked) const {
         const auto inverse = Conjugate(PivotR);
         const auto offset = start.P - Pivot;

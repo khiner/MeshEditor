@@ -1,7 +1,6 @@
 #include "ConnectivityRead.metal"
 #include "gpu/NeighborhoodPushConstants.h"
 
-// Listed element i's record.
 inline NeighborhoodRecord RecordOf(device const BindlessSet &b, constant NeighborhoodPushConstants &pc, uint i) {
     if (pc.Records == InvalidOffset) return {pc.Connectivity.Tables, pc.FacePrimitives};
     device const uint *scratch = BindlessBuffer(uint, b, pc.ScratchSlot);
@@ -50,7 +49,6 @@ kernel void NeighborhoodFaceFill(uint i [[thread_position_in_grid]], device cons
     }
 }
 
-// Each listed corner records its vertex, origin, edge, face, the corners after and before it, and its opposite.
 kernel void NeighborhoodCorners(uint i [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant NeighborhoodPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
     if (i >= pc.ElementCount) return;
     const GatherContext ctx{b, pc, i};
@@ -65,7 +63,7 @@ kernel void NeighborhoodCorners(uint i [[thread_position_in_grid]], device const
     items[6] = ctx.View.Opposite(h);
 }
 
-// Nonnegative floats order as their bits, so each simdgroup raises the extent word to its largest magnitude.
+// Reduce positive float magnitudes as unsigned bits within each SIMD group.
 kernel void NeighborhoodExtent(JOB_TABLE_ARGS(VertexExtentJob)) {
     JOB_THREAD(job, i);
     const ConnectivityView view{b, job.Connectivity};
@@ -92,7 +90,6 @@ kernel void NeighborhoodFaceNormals(uint i [[thread_position_in_grid]], device c
     device const packed_float3 *normals = BindlessBuffer(packed_float3, b, pc.FaceNormalSlot);
     reinterpret_cast<device packed_float3 *>(ctx.Run(pc.Positions))[i] = normals[ctx.View.FaceAddress(ctx.Element(i))];
 }
-// Each listed edge's ends, from its first halfedge's origin to its vertex.
 kernel void NeighborhoodEdgeEnds(uint i [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant NeighborhoodPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
     if (i >= pc.ElementCount) return;
     const GatherContext ctx{b, pc, i};
@@ -149,7 +146,7 @@ kernel void NeighborhoodPositions(uint i [[thread_position_in_grid]], device con
     reinterpret_cast<device packed_float3 *>(ctx.Run(pc.Positions))[i] = vertices[ctx.View.VertexAddress(ctx.Element(i))].Position;
 }
 
-// The nearest live vertex to each query point among its candidate blocks, the lowest handle on ties, reduced in one threadgroup per point.
+// Find the nearest live vertex per query in one threadgroup and break ties by lowest handle.
 kernel void NeighborhoodNearest(uint point [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant NeighborhoodPushConstants &pc [[buffer(BufferIndex_PushConstants)]]) {
     const GatherContext ctx{b, pc};
     device const Vertex *vertices = BindlessBuffer(Vertex, b, pc.VertexSlot);

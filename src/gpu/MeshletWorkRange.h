@@ -2,8 +2,8 @@
 
 #include "gpu/RenderTableRuns.h"
 
-// Defines a producer-independent meshlet range with deterministic flattened WorkOffset ordering.
-// Members names the leaf's first member handle, and the table runs resolve its record's handles.
+// Flatten ranges in WorkOffset order regardless of producer.
+// Members indexes the first leaf member handle.
 struct MeshletWorkRange {
     uint32_t Instance DEFAULT();
     uint32_t Members DEFAULT();

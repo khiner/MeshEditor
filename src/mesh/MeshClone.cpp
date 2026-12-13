@@ -7,11 +7,11 @@
 #include "state/Registry.h"
 
 namespace {
-// Records one dispatch per buffer over its jobs, each job taking `tiles_of(job)` tiles of CloneRunThreads threads.
+// Use one dispatch per buffer and `tiles_of(job)` tiles of CloneRunThreads threads per job.
 template<typename Job>
 void EncodeRuns(mtl::ComputeChain &chain, const mtl::ComputePipeline &pipeline, const CloneCopies::Runs<Job> &runs, auto &&tiles_of) {
     if (runs.Buffers.empty()) return;
-    // The tables live on the chain's scratch, which the dispatches bind directly, so copies take no slot.
+    // Bind scratch tables directly to avoid allocating copy slots.
     const auto tables = runs.Jobs | std::views::transform([&](const std::vector<Job> &jobs) { return mtl::UploadJobTable(chain, std::span{jobs}, jobs | std::views::transform(tiles_of) | std::ranges::to<std::vector>()); }) | std::ranges::to<std::vector>();
     chain.Encode([&](mtl::ComputeEncoder encoder) {
         pipeline.Bind(encoder);
@@ -28,19 +28,17 @@ void EncodeRuns(mtl::ComputeChain &chain, const mtl::ComputePipeline &pipeline, 
     });
 }
 
-// A clone pass's job and the buffer it copies within.
 template<typename Job> struct BufferJob {
     mtl::Buffer *Buffer;
     Job Run;
 };
-// Records the runs with those the other pending lanes gather for the pipeline at the same step, or at once outside a lane.
+// Batch matching pipeline steps across lanes or record immediately outside a lane.
 template<typename Job>
 void GatherRuns(mtl::ComputeChain &chain, const mtl::ComputePipeline &pipeline, const CloneCopies::Runs<Job> &runs, auto tiles_of) {
     std::vector<BufferJob<Job>> entries;
     for (uint32_t b = 0u; b < runs.Buffers.size(); ++b) {
         for (const auto &job : runs.Jobs[b]) entries.push_back({runs.Buffers[b], job});
     }
-    // The jobs and a first tile per job, and per buffer a job count and the alignment of its jobs.
     const auto words = entries.size() * (sizeof(Job) / sizeof(uint32_t) + 1u) + runs.Buffers.size() * alignof(Job) / sizeof(uint32_t);
     chain.Gather(&pipeline, std::move(entries), words, [&chain, &pipeline, tiles_of](std::vector<BufferJob<Job>> gathered) {
         CloneCopies::Runs<Job> merged;

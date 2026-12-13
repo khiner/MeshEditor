@@ -54,24 +54,23 @@ Transform ComposeWithDelta(const Transform &rest, const Transform &delta);
 
 Transform AbsoluteToDelta(const Transform &rest, const Transform &absolute);
 
-// Converts a bone channel between an absolute joint transform and the rest-relative delta.
-// Cubic tangents take the linear part of the conversion.
+// Convert between absolute joint transforms and rest-relative deltas using only the linear part for cubic tangents.
 void ConvertBoneChannel(AnimationChannel &, const Transform &rest, bool to_delta);
 
-// For each joint j of skin `skin_slot`: out[j] = bone_pose_world[bone_for_j] * inverse_bind[j], or I4 if the joint maps to no bone.
+// Write bone_pose_world[bone_for_j] * inverse_bind[j] per joint j of skin_slot, or I4 for unmapped joints.
 void ComputeDeformMatrices(const Armature &, uint32_t skin_slot, std::span<const mat4> bone_pose_world, std::span<mat4> out);
 
-// Applies each constraint of the stack with a target that has a world transform, in order, to `local`, a bone's unconstrained local transform.
-// Performs calculations in armature-local space after `armature_world_inv` converts each target from world space, and preserves the scale of `local`.
+// Apply constraints in order in armature space while preserving local scale.
+// Skip targets without world transforms.
 Transform ApplyBoneConstraints(const state::Registry &, const BoneConstraints &, Transform local, const mat4 &parent_pose_world, const mat4 &armature_world_inv);
 
-// Sets the rest position and rotation of each indexed bone, keeping the rest world transform of every other bone.
+// Update indexed rest positions and rotations while preserving other bones' world rest transforms.
 void SetRestLocals(Armature &, std::span<const std::pair<uint32_t, Transform>>);
 
-// Returns each bone's display scale, in bone order.
-// A non-leaf bone's scale is the minimum nonzero distance to a child, and a leaf bone takes its parent's scale or 1.0.
+// Return scales in bone order using the shortest nonzero distance to a child.
+// Leaves inherit the parent's scale or default to 1.
 std::vector<float> ComputeBoneDisplayScales(const Armature &);
 
-// Returns a basis whose Y axis follows `direction` with `roll` radians of axial rotation.
+// Return a basis with Y along direction and axial roll in radians.
 mat3 BoneVecRollToMat3(vec3 direction, float roll);
 void BoneMat3ToVecRoll(const mat3 &m, vec3 &direction, float &roll);

@@ -7,7 +7,7 @@
 #include "state/Registry.h"
 
 namespace {
-// Each pass runs the kernel named after it, in its family's shader file, with the family's prefix and suffix around the name.
+// Derive kernel names from the pass name and the family's prefix and suffix.
 struct PassFamily {
     MeshPass First, Last;
     const char *File;
@@ -68,7 +68,6 @@ constexpr std::array Families{
     PassFamily{MeshPass::CloneCopyByteRuns, MeshPass::CloneOffsetHandles, "MeshClone.metal"},
     PassFamily{MeshPass::InstanceTransforms, MeshPass::PlaceCopies, "Instances.metal"},
 };
-// Every pass belongs to one family, which this fails to compile without.
 constexpr const PassFamily &FamilyOf(MeshPass pass) {
     for (const auto &family : Families) {
         if (pass >= family.First && pass <= family.Last) return family;
@@ -91,7 +90,7 @@ constexpr auto PassFunctions = []<size_t... Is>(std::index_sequence<Is...>) {
 } // namespace
 
 mtl::FunctionRef PassFunction(MeshPass pass) {
-    // The corner gather of a non-manifold subdivision applies OpenSubdiv's non-manifold rules, which every other corner gather's pipeline leaves out.
+    // Apply OpenSubdiv non-manifold rules only for non-manifold subdivision.
     if (pass == MeshPass::TopologyGatherCornersNonmanifold) return {.Path = "MeshTopology.metal", .Name = "TopologyGatherCorners"};
     const auto &[file, name] = PassFunctions[size_t(pass)];
     mtl::FunctionRef function{.Path = file, .Name = name, .BinaryLinking = FamilyOf(pass).BinaryLinking};
@@ -116,11 +115,11 @@ void MeshPipelines::PrewarmAsync() {
                     const std::scoped_lock lock{Mutex};
                     if (pipeline.PipelineState && !Pipelines[i]) Pipelines[i].emplace(std::move(pipeline));
                 } catch (...) {
-                    // A failed pass compiles again on foreground use, which reports its error.
+                    // Retry failed compilation on foreground use for diagnostics.
                 }
             }
         } catch (...) {
-            // A missing archive leaves every pass to compile on foreground use.
+            // Compile on demand without a pipeline archive.
         }
     });
 }

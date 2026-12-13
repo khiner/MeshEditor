@@ -54,7 +54,6 @@ void WorkspacePool::Apply(store::RestorePlan &plan) {
     for (auto &change : plan.Changes) {
         change.Old = Copy(change.Slot);
         change.WasPresent = change.Old.Data != nullptr;
-        // An erase of a page that holds no values leaves it as it is.
         if (change.Erase && !change.WasPresent) {
             change.Unchanged = true;
             continue;

@@ -2,5 +2,5 @@
 
 #include "metal/Gpu.h"
 
-// The mtl::Gpu every engine fixture of the test process borrows, which the test's main owns.
+// All engine fixtures borrow the test process's GPU from main.
 inline mtl::Gpu *TestGpu{};

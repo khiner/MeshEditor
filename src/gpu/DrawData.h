@@ -3,7 +3,7 @@
 
 #include "gpu/EditSelectionStorage.h"
 
-// Stored references are record-relative handles, which the connectivity's tables resolve, and do not depend on primitive ranges.
+// Resolve record-relative handles through connectivity tables independently of primitive ranges.
 struct DrawData {
     uint32_t VertexSlot DEFAULT(InvalidSlot);
     SlotOffset IndexSlotOffset DEFAULT(); // Corner vertex handles, or an extras record's bone and joint index run
@@ -11,7 +11,7 @@ struct DrawData {
     uint32_t FirstInstance DEFAULT();
     uint32_t TriangleSlot DEFAULT(InvalidSlot);
     uint32_t CornerClassMode DEFAULT(InvalidOffset);
-    // The mesh's layers the draw reads at its handles, each without a slot where the draw's topology has none.
+    // Omit layer slots absent from the draw topology.
     SlotOffset CustomNormals DEFAULT();
     SlotOffset CornerTangent DEFAULT();
     SlotOffset CornerColor DEFAULT();
@@ -19,7 +19,7 @@ struct DrawData {
     ConnectivityRef Connectivity DEFAULT();
     uint32_t FaceCount DEFAULT();
     EditSelectionStorage Selection DEFAULT();
-    uint32_t SkinGroups DEFAULT(); // Groups of four joint influences per vertex that deform the draw, zero when no armature deforms it
+    uint32_t SkinGroups DEFAULT(); // Groups of four joint influences per vertex, zero without an armature
     uint32_t ArmatureDeformOffset DEFAULT(InvalidOffset);
     uint32_t MorphDeformOffset DEFAULT(InvalidOffset);
     uint32_t MorphWeightsOffset DEFAULT(InvalidOffset);

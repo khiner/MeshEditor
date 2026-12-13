@@ -1,15 +1,12 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// An image a program samples, and no texture for none.
 struct OpImageTexture {
     texture2d<float> Texture;
 };
-// Whether the image table holds a texture at the slot.
 inline bool OpImagePresent(device const OpImageTexture *images, uint slot) { return reinterpret_cast<device const ulong *>(images)[slot] != 0ul; }
 
-// The image an image node samples, null for none, with the sampler its inputs choose, and whether the node has an image.
-// The image stays in its table, which keeps sources that sample fast to compile.
+// Keep textures in the image table to reduce compile time.
 struct OpImageSampler {
     device const OpImageTexture *Image;
     sampler Sampler;

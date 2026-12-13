@@ -20,30 +20,26 @@ struct ActiveSamplerAnisotropy {
     float Value{1.f};
 };
 
-// How the reads of an image sample it: across mip levels, decoding from sRGB, without decoding, and whether any takes its alpha.
 struct ImageUse {
     bool Mips, Srgb, Linear, Alpha;
     bool operator==(const ImageUse &) const = default;
 };
-// The GPU texture of an image node that some read samples, at the image's slot, or none for an image that failed to load.
-// An image read both with and without sRGB decoding has a view of its texture in the other encoding, or a texture of its own there where its mip chain is generated.
+// Missing textures indicate load failure.
+// Share views across encodings except when generating distinct mip chains.
 struct TextureEntry {
     state::Entity ImageEntity;
     uint32_t Slot;
     ImageUse Use;
     mtl::Texture Texture, View;
-    // The image's own extent, whether it holds alpha, and the bits of each texel its uncompressed texture stores.
     mtl::Extent2D Extent{};
     bool Alpha{false};
     uint32_t TexelBits{0};
-    // The mip levels the texture budget drops from the image, and whether its texture holds BC6H blocks.
     uint32_t Drop{0};
     bool Compressed{false};
 };
 
 struct TextureStore {
     std::vector<TextureEntry> Textures;
-    // The sampler of each sampling state, at its index in the bindless sampler table.
     std::vector<NS::SharedPtr<MTL::SamplerState>> Samplers;
 
     TextureStore() = default;
@@ -73,7 +69,7 @@ struct HdriEntry {
 
 struct EnvironmentStore {
     std::vector<HdriEntry> Hdris;
-    // The environment of each image light source a shown scene has drawn with, or none for a source that failed to load.
+    // Cache each environment used by a shown scene or none on load failure.
     std::vector<std::pair<ImageLightSource, std::optional<EnvironmentPrefiltered>>> Imported;
     EnvironmentPrefiltered EmptySceneWorld; // 1x1 flat-color cubemap, the world of a scene without an image light.
 
@@ -86,46 +82,43 @@ struct EnvironmentStore {
 
 // Clamp a requested anisotropy to the device limit (1 when unsupported).
 float ClampMaxAnisotropy(float requested);
-// Creates the sampler of each sampling state at the max anisotropy, which applies to the states that filter across mip levels.
+// Apply maximum anisotropy only to samplers filtering across mip levels.
 void BuildSamplers(const mtl::Context &, mtl::BindlessSet &, TextureStore &, float max_anisotropy);
 void ReleaseEnvironmentSamplerSlots(mtl::BindlessSet &, const EnvironmentStore &);
 
 // Synchronous mip-0 readback in the image's native RGBA8/BGRA8 order.
 std::vector<std::byte> ReadbackImageRgba8(const mtl::Context &, const mtl::Texture &, uint32_t x, uint32_t y, mtl::Extent2D);
 
-// The texture of the image node in the encoding the read decodes, or null for an image no material or op read samples.
+// Return null for images unused by materials and ops.
 MTL::Texture *TextureOf(const TextureStore &, const ImageRead &);
-// The images whose textures a sync uploaded or released, the reason of each upload that failed, and how the texture budget reduced the uploads.
 struct TextureSync {
     std::vector<state::Entity> Changed;
     std::vector<std::string> Failures;
     std::optional<std::string> Reduction;
 };
-// Uploads each image that a read of a material record or of `op_reads` samples, once, in the encodings and with the mip levels its reads take.
-// A record's read takes the image's alpha, and an op's read takes it where `alpha_images` holds the image.
-// Releases the texture of each image no read samples.
-// The read images' textures fit half of the GPU's working set: whole and uncompressed if they fit, else BC6H compressed where the image is half-float and no read takes an alpha it holds, whole if that fits and else no wider than one power-of-two size.
+// Upload each sampled image once in the encodings and mip levels required by materials and op_reads.
+// Preserve alpha for material reads and op reads listed in alpha_images.
+// Release textures for images without readers.
+// Prefer BC6H on eligible half-float images before dropping mip levels to fit half the GPU working set.
 TextureSync SyncTextures(state::Registry &, std::span<const ImageRead> op_reads, std::span<const state::Entity> alpha_images);
-// Holds the texture slot of each image node and releases every other one, and releases each texture whose image no longer holds its slot.
+// Release unused texture slots and textures whose image lost its slot.
 void ReserveImageSlots(state::Registry &);
 // Decodes and prefilters the image light's source into cubemaps at two new cube sampler slots.
 std::expected<EnvironmentPrefiltered, std::string> MaterializeImageLight(state::Registry &, const ImageLightSource &);
-// Releases every imported environment, so each shown scene's image light loads its source again.
+// Release imported environments to reload sources on next use.
 void ResetImportedEnvironments(state::Registry &);
-// Releases the environment of each source no image light holds.
+// Release environments no longer referenced by image lights.
 void ReleaseOrphanEnvironments(state::Registry &);
-// The world a scene with the image light draws: its source's environment once loaded, and else the empty world.
+// Return the loaded environment or the empty world.
 const EnvironmentPrefiltered &SceneWorld(const EnvironmentStore &, const ImageLight *);
-// Releases the imported and pending scene worlds and selects the empty one.
 void Reset(EnvironmentStore &, state::Registry &);
-// Releases the image textures and every texture slot.
 void Reset(TextureStore &, state::Registry &);
 // Allocate a 1x1x6 cubemap (1 mip) of the given linear color.
 EnvironmentPrefiltered BuildFlatColorEnvironment(const mtl::Context &, mtl::BindlessSet &, vec3 color, std::string name);
 IblSamplers MakeIblSamplers(const EnvironmentPrefiltered &);
 
-// The samplers of the named studio HDRI, or of the first HDRI when none has the name, prefiltering it on first use.
-// Without studio HDRIs, the scene world's samplers.
+// Prefilter the named studio HDRI on first use and fall back to the first HDRI.
+// Use scene world samplers when no studio HDRIs exist.
 IblSamplers StudioIbl(state::Registry &, std::string_view name);
-// Releases every prefiltered studio HDRI, which the next frame that shows one prefilters again.
+// Release studio HDRIs for prefiltering on next use.
 void RebuildStudioEnvironments(state::Registry &);

@@ -1,9 +1,8 @@
 #pragma once
 #include "gpu/AreaShadowBounds.h"
 
-// An axis-aligned box swept along the receiver-to-emitter segment contains every
-// sampled connection. The slab and cross-product separating axes also work for
-// parallel segments and flat boxes, without reciprocal directions.
+// Sweep an axis-aligned box from receiver to emitter to bound all samples.
+// Slab and cross-product tests handle parallel segments and flat boxes without reciprocals.
 inline bool AreaConnectionClear(float3 position, float3 to_light, float3 emitter_extent, const thread AreaShadowBounds &bounds) {
     if (!bounds.Valid) return false;
     const float3 lo = bounds.Box.Min, hi = bounds.Box.Max;

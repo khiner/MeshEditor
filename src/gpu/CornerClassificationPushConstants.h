@@ -3,7 +3,7 @@
 #include "gpu/ConnectivityRef.h"
 #include "gpu/ElementWork.h"
 
-// Sparse vertex work tiles its compact order, and a job without work tiles the arena blocks of its live vertices.
+// Tile the compact order for sparse vertex work and live arena blocks otherwise.
 struct CornerClassificationJob {
     ConnectivityRef Connectivity DEFAULT();
     ElementWork Vertices DEFAULT();

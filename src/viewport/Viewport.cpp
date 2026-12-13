@@ -371,7 +371,7 @@ void SubmitViewports(state::Registry &r) {
     std::vector<std::pair<state::Entity, RenderView>> displayed;
     for (const auto viewport : r.view<const Viewport>()) {
         if (!Displayed(r, viewport)) continue;
-        // A change of the display the viewport's frames draw with waits for the next frame, whose scene state follows it.
+        // Apply display changes on the next frame together with scene state updates.
         if (const auto view = StepViewport(r, viewport); view.Display == FrameDisplay(r, viewport)) displayed.emplace_back(viewport, view);
     }
 
@@ -397,7 +397,7 @@ void SubmitViewports(state::Registry &r) {
         }
         for (const auto &[viewport, requested, stale] : requests) {
             auto &live = r.edit<Viewport>(viewport);
-            // The blurred frames draw what their viewports asked for, and a completion that found a viewport overflowed asks again.
+            // Render blur using the requested display and resubmit on overflow.
             const bool blurred = std::ranges::contains(blurring, viewport);
             live.RenderRequested = (!blurred && requested) || ViewportOverflowed(live);
             live.OcclusionStale = !blurred && stale;
@@ -434,7 +434,7 @@ bool RayTracingActive(const Viewport &viewport) {
 }
 
 void InitEngine(state::Registry &r, state::Registry *shading_owner) {
-    // The registry borrows what the mtl::Gpu holds for the whole process, and reaches what the mtl::Gpu recompiles through it.
+    // Borrow process-wide resources through mtl::Gpu to access recompiled versions across documents.
     auto &gpu = r.Resources.get<mtl::Gpu>();
     const auto &ctx = r.Resources.borrow(gpu.get<mtl::Context>());
     r.Resources.borrow(gpu.emplace<mtl::LibraryCache>(ctx, Paths::Shaders(), Paths::Base() / "cache" / "Pipelines.mtl4a", mtl::ArchiveMode::Read, Paths::UserData() / "cache" / "pipelines"));
@@ -461,7 +461,6 @@ void InitEngine(state::Registry &r, state::Registry *shading_owner) {
     buffers.Render = &meshes.Render();
     r.Resources.emplace<action::Errors>();
     r.Resources.emplace<action::Reports>();
-    // These engine resources outlive documents.
     const auto &sel_slots = r.Resources.emplace<SelectionSlots>(slots);
     slots.SetBuffer(sel_slots.ObjectPickKey, *buffers.ObjectPickKeys);
     slots.SetBuffer(sel_slots.ElementPickKey, *buffers.ElementPickKey);
@@ -473,7 +472,7 @@ void InitEngine(state::Registry &r, state::Registry *shading_owner) {
     r.Resources.emplace<ViewportRenderResources>();
     r.Resources.emplace<PanelsState>();
 
-    // A borrowed environment store holds its owner's empty world and studio environments.
+    // Share the owner's empty world and studio environments.
     if (shading_owner) return;
     auto &environments = r.Resources.get<EnvironmentStore>();
     const auto images_dir = Paths::Res() / "images";
@@ -517,7 +516,7 @@ void AddDefaultSceneContent(state::Registry &r) {
     // Blender Z-up to MeshEditor Y-up is a -90° rotation about +X, mapping (x, y, z) to (x, z, -y).
     const auto to_y_up_pos = [](vec3 v) { return vec3{v.x, v.z, -v.y}; };
     const quat to_y_up_rot = AngleAxis(-std::numbers::pi_v<float> / 2.f, vec3{1, 0, 0});
-    // Matches the Blender glTF exporter's yvof_blender_to_gltf, which fits horizontally since the render aspect exceeds the sensor aspect.
+    // Match Blender glTF yvof_blender_to_gltf with horizontal fit when render aspect exceeds sensor aspect.
     const float hfov = 2 * std::atan(SensorX / (2 * Lens));
     const float yfov = 2 * std::atan(std::tan(hfov * 0.5) * RenderH / RenderW);
 
@@ -526,7 +525,7 @@ void AddDefaultSceneContent(state::Registry &r) {
 }
 
 void DeinitViewport(state::Registry &r) {
-    // The preview registry draws with this registry's shading, so it goes first.
+    // Destroy the preview registry first because it borrows this registry's shading resources.
     r.Resources.erase<MaterialPreviewScene>();
     r.Resources.erase<ViewportRenderResources>();
     r.Resources.erase<SelectionSlots>();
@@ -537,7 +536,7 @@ void DeinitViewport(state::Registry &r) {
     physics::Deinit(r);
     if (r.valid(state::Document)) r.destroy(state::Document);
     r.Resources.erase<snapshot::Retention>();
-    // The store releases every mesh in one batch, and MeshHandle destruction still needs it present.
+    // Keep the mesh store through MeshHandle destruction for batch release.
     Reset(r.Resources.get<MeshStore>(), r);
     r.clear<MeshHandle>();
     DeinitTextureStores(r);

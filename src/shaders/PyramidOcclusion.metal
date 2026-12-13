@@ -8,7 +8,7 @@ inline float ProjectedDiameterPixels(const thread Scene &scene, float3 center, f
     return 2.0f * radius / (distance * scene.View.ScreenPixelScale);
 }
 
-// Whether a world-space box whose raster footprint grows by `margin` pixels lies wholly behind the depth pyramid.
+// Check full occlusion of the projected world-space box after expanding it by margin pixels.
 // With `nearest`, whether it lies wholly in front of a nearest-depth pyramid.
 inline bool BoxPastPyramid(
     const thread Scene &scene, uint pyramid_slot, float3 center, float3 ax, float3 ay, float3 az, float margin, bool nearest = false

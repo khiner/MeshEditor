@@ -10,8 +10,8 @@ using PartitionSides = uint4;
 using PartitionSides = std::array<uint32_t, 4>;
 #endif
 
-// Manifold's sort of a face's divisions: descending for a triangle, and for a quad rotated to its least side, breaking ties by the side after it.
-// Order holds the input side at each sorted position.
+// Match Manifold by sorting triangle sides in descending order and rotating quads to the shortest side, breaking ties by the next side.
+// Order maps sorted indices to input sides.
 struct SortedDivisions {
     PartitionSides Sorted, Order;
 };

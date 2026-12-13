@@ -27,20 +27,17 @@
 #include "state/EntityReferences.h"
 
 namespace {
-// The types whose entity references publication maps to the entities of the same placement.
-// A placed entity stores each of the first types, and a collider shape only where the mapping changes its source's value.
-// A placed bone or joint part shows its source's geometry, so it draws in the instance range of its source's armature object or joint.
+// Remap references within each placement and store collider shapes only when their references change.
+// Placed bones and joint parts share display geometry and instance ranges with their source.
 using References = TypeList<ArmatureObject, BoneJoint, BoneSubPartOf, BoneJointEntities, SubElementOf, ArmatureModifier, BoneConstraints, TriggerNodes, PhysicsJoint, CollisionExclusions, RealImpactActiveMicrophone>;
 using MappedShown = TypeList<ColliderShape>;
 using Mapped = decltype(Concat(References{}, MappedShown{}));
-// A duplicate also maps a bone's geometry, which is its armature object, to the duplicate armature object, which holds display geometry of its own.
+// Map duplicated bone geometry to the duplicate armature's display geometry.
 using DuplicatedShown = TypeList<ObjectGeometry, ColliderShape>;
 static_assert([]<typename... Ts>(TypeList<Ts...>) { return !(state::Shown<Ts> || ...); }(References{}));
 static_assert([]<typename... Ts>(TypeList<Ts...>) { return (state::Shown<Ts> && ...); }(DuplicatedShown{}));
 
-// Whether the list holds the type.
 template<typename... Ts> bool Lists(TypeList<Ts...>, state::TypeId type) { return ((type == state::Type<Ts>()) || ...); }
-// Maps each entity reference of the value by `map`, and returns whether one changed.
 bool Remap(auto &value, auto &&map) {
     bool changed = false;
     state::ForEachEntity(value, [&](auto &reference) {
@@ -50,8 +47,7 @@ bool Remap(auto &value, auto &&map) {
     });
     return changed;
 }
-// Writes the source's value with each entity reference mapped by `map` to the entity, or removes the entity's value where the source has none.
-// A shown type's value that the mapping leaves unchanged stays shown.
+// Remove missing components and inherit unchanged shown values after remapping references.
 template<typename T> void Copy(state::Registry &r, state::Entity source, state::Entity e, auto &&map) {
     const auto *value = r.try_get<const T>(source);
     if (!value) return void(r.remove<T>(e));
@@ -68,7 +64,7 @@ template<typename T> void Copy(state::Registry &r, state::Entity source, state::
     }
 }
 
-// Gives the duplicate of an armature object or joint display geometry of its own.
+// Allocate separate display geometry for duplicated armatures and joints.
 void CopyHelperGeometry(state::Registry &r, state::Entity source, state::Entity e) {
     if (!r.all_of<VertexStoreId>(source)) return;
     auto &meshes = r.Resources.get<MeshStore>();
@@ -81,7 +77,7 @@ void CopyHelperGeometry(state::Registry &r, state::Entity source, state::Entity 
     }
 }
 
-// Calls `fn` with each port value the Instance holds whose port promotes a field of an updatable component, the field, and the field's component type.
+// Visit instance overrides that promote updatable fields with the field and component type.
 void ForEachPorted(const state::Registry &r, const Instance &instance, auto &&fn) {
     const auto *interface = instance.PortValues.empty() ? nullptr : r.try_get<const graph::SubgraphInterface>(instance.SubgraphEntity);
     if (!interface) return;
@@ -92,28 +88,26 @@ void ForEachPorted(const state::Registry &r, const Instance &instance, auto &&fn
     }
 }
 
-// A source entity and the document entity duplicating it.
 struct SourceCopy {
     state::Entity SourceEntity, CopyEntity;
 };
-// The duplicate among the pairs, sorted by source, or the source itself when it has none.
+// Require pairs sorted by source and use the original source when no duplicate exists.
 state::Entity CopyFor(std::span<const SourceCopy> copies, state::Entity source) {
     const auto at = std::ranges::lower_bound(copies, source, {}, &SourceCopy::SourceEntity);
     return at != copies.end() && at->SourceEntity == source ? at->CopyEntity : source;
 }
 
-// The Instance of the node that places a scope's nodes, or null for an At node's scope.
+// At scopes have no placing Instance.
 const Instance *ScopeInstance(const state::Registry &r, std::span<const PlacedNode> nodes, uint32_t placer) {
     return nodes[placer].At == InvalidOffset ? r.try_get<const Instance>(nodes[placer].Source) : nullptr;
 }
 
-// What an object's block holds: its nodes and how many placements repeat them.
 struct BlockShape {
     std::vector<PlacedNode> Nodes;
     uint32_t Count{0};
 };
 
-// The node lists of the scene subgraphs one publication reads, each derived once.
+// Generate each referenced node list once per publication.
 struct NodeCache {
     const state::Registry &R;
     std::unordered_map<state::Entity, std::vector<PlacedNode>> Derived{};
@@ -124,12 +118,12 @@ struct NodeCache {
     }
 };
 
-// The nodes of what the document object places: the nodes of its Instance's subgraph, or a node for its own placement, which draws its graph's bare mesh or composes the nodes of its graph's subgraph.
+// Expand Instance subgraphs or use a placement node to draw bare geometry or place a subgraph.
 BlockShape ShapeOf(const state::Registry &r, state::Entity object, NodeCache &cache) {
     if (const auto *instance = r.try_get<const Instance>(object)) return {cache(instance->SubgraphEntity), 1u};
     const auto *placements = PlacementsOf(r, object);
     if (!placements || placements->Transforms.empty()) return {};
-    // A graph's placements of a subgraph draw no mesh, and a subgraph of a null entity places no node.
+    // Subgraph placements draw no mesh directly and null subgraphs contribute no nodes.
     const auto &placed = cache(placements->Subgraph);
     std::vector<PlacedNode> nodes;
     nodes.reserve(placed.size() + 1u);
@@ -143,7 +137,6 @@ BlockShape ShapeOf(const state::Registry &r, state::Entity object, NodeCache &ca
     return {std::move(nodes), uint32_t(placements->Transforms.size())};
 }
 
-// Each node's first child and next sibling, by the nodes' parents.
 void LinkNodes(PlacedEntities &placed) {
     const auto count = uint32_t(placed.Nodes.size());
     placed.FirstChild.assign(count, InvalidOffset);
@@ -158,9 +151,8 @@ void LinkNodes(PlacedEntities &placed) {
     }
 }
 
-// The entity node of each source in each scope of the block's nodes.
 struct ScopeIndex {
-    std::vector<std::tuple<uint32_t, state::Entity, uint32_t>> Entries; // Each entity node's placer and source, and the node, sorted
+    std::vector<std::tuple<uint32_t, state::Entity, uint32_t>> Entries; // Sort by placer and source
 
     explicit ScopeIndex(std::span<const PlacedNode> nodes) {
         for (uint32_t n = 0; n < nodes.size(); ++n) {
@@ -172,7 +164,7 @@ struct ScopeIndex {
         const auto at = std::ranges::lower_bound(Entries, std::tuple{placer, source, 0u});
         return at != Entries.end() && std::get<0>(*at) == placer && std::get<1>(*at) == source ? std::get<2>(*at) : InvalidOffset;
     }
-    // The entity a reference from the entity of the node at the placement maps to: the target's entity in the node's scope, or else in the nearest scope placing it, or the target itself for none.
+    // Resolve references in the current scope, then the nearest enclosing placement and finally the original target.
     state::Entity Map(const state::Registry &r, const state::Block &block, std::span<const PlacedNode> nodes, uint32_t node, uint32_t placement, state::Entity target) const {
         for (auto placer = nodes[node].Placer;; placer = nodes[placer].Placer) {
             if (const auto found = Find(placer, target); found != InvalidOffset) return r.BlockEntity(block, found, placement);
@@ -181,7 +173,7 @@ struct ScopeIndex {
     }
 };
 
-// Calls `fn(node, own, field, type)` with each port value of the Instances placing the object's scopes whose field's entity has a node in the scope, in the order they set their fields.
+// Visit applicable overrides in assignment order as `fn(node, own, field, type)`.
 void ForEachScopePort(const state::Registry &r, state::Entity object, std::span<const PlacedNode> nodes, const ScopeIndex &index, auto &&fn) {
     const auto scope = [&](const Instance &instance, uint32_t placer) {
         ForEachPorted(r, instance, [&](const graph::PortValue &own, const graph::PromotedField &field, state::TypeId type) {
@@ -194,14 +186,12 @@ void ForEachScopePort(const state::Registry &r, state::Entity object, std::span<
     }
 }
 
-// How a publication writes the entities of a node: not at all, with their source's mapped values and port values again, or also dropping the other shown values they store.
+// Skip unchanged nodes, remap references and ports or also remove obsolete overrides.
 enum class Write : uint8_t { None,
                              Copy,
                              Revalue };
 
-// Writes the values of the entities of the object's block at the nodes `write` marks, at each placement.
-// An entity stores each mapped value whose references map to the entities of its placement, and each value a port value of the Instance placing its scope sets.
-// Intentional direct mutation outside Apply: the block is the publication of what the object places.
+// Write marked nodes across all placements outside Apply because these blocks are derived.
 void WriteValues(state::Registry &r, state::Entity object, std::span<const Write> write) {
     const auto &placed = r.get<const PlacedEntities>(object);
     const auto &block = r.BlockAt(placed.First);
@@ -218,7 +208,7 @@ void WriteValues(state::Registry &r, state::Entity object, std::span<const Write
         };
         [&]<typename... Ts>(TypeList<Ts...>) { (copy.template operator()<Ts>(), ...); }(Mapped{});
     }
-    // Each scope's Instance sets its port values on the entities of its scope, and the first port value of a type at a node starts from the source's value.
+    // Initialize each component from its source before applying the first override in scope.
     std::vector<std::pair<uint32_t, state::TypeId>> ported;
     ForEachScopePort(r, object, nodes, index, [&](uint32_t node, const graph::PortValue &own, const graph::PromotedField &field, state::TypeId type) {
         if (write[node] == Write::None) return;
@@ -240,15 +230,13 @@ void WriteValues(state::Registry &r, state::Entity object, std::span<const Write
     }
 }
 
-// Releases the block's instance slots, then destroys it.
 void DestroyPlacedBlock(state::Registry &r, uint32_t first) {
     ReleaseBlockSlots(r, r.BlockAt(first));
     r.DestroyBlock(first);
 }
 
-// Brings the document object's block up to date with what it places and returns whether it made a new one.
-// A kept block's entities take their values again where their source changed, or each where `revalued` holds.
-// A changed node's Instance sets its port values again on its scope, whose entities drop the values its port values no longer set.
+// Return whether the block was recreated.
+// Refresh changed sources or every source for `revalued` and remove overrides no longer supplied by the Instance.
 bool Publish(state::Registry &r, state::Entity object, NodeCache &cache, std::span<const state::Entity> changed, bool revalued) {
     auto shape = ShapeOf(r, object, cache);
     const auto *current = r.try_get<const PlacedEntities>(object);
@@ -277,7 +265,7 @@ bool Publish(state::Registry &r, state::Entity object, NodeCache &cache, std::sp
     return true;
 }
 
-// The document objects that place one of the sorted subgraphs: by an Instance, or by their geometry's graph.
+// Include direct and geometry graph uses of the sorted subgraphs.
 std::vector<state::Entity> PlacingObjects(const state::Registry &r, std::span<const state::Entity> subgraphs) {
     std::vector<state::Entity> objects, meshes;
     if (subgraphs.empty()) return objects;
@@ -292,13 +280,11 @@ std::vector<state::Entity> PlacingObjects(const state::Registry &r, std::span<co
     SortUnique(objects);
     return objects;
 }
-// Whether the document object places entities, by an Instance or by the placements of its geometry's graph, or holds a block to update.
 bool PlacesEntities(const state::Registry &r, state::Entity object) {
     if (r.any_of<Instance, PlacedEntities>(object)) return true;
     const auto *placements = PlacementsOf(r, object);
     return placements && !placements->Transforms.empty();
 }
-// Every document object that places entities or holds a block, sorted.
 std::vector<state::Entity> EveryPlacingObject(const state::Registry &r) {
     std::vector<state::Entity> objects{std::from_range, r.view<const Instance>()};
     for (const auto object : r.view<const ObjectGeometry>(state::Documents)) {
@@ -309,7 +295,6 @@ std::vector<state::Entity> EveryPlacingObject(const state::Registry &r) {
     return objects;
 }
 
-// Tracks the types the port values of the Instances set.
 void TrackPorted(state::Registry &r, InstanceChanges &changes) {
     std::vector<state::TypeId> types;
     for (const auto [_, instance] : r.view<const Instance>().each()) {
@@ -370,14 +355,13 @@ void PublishSubgraphInstances(state::Registry &r, bool all) {
     auto &changes = r.Resources.get<InstanceChanges>();
     if (!all && !state::AnyChanged(changes.Structure, changes.Subgraphs, changes.Ported, changes.Placements)) return;
     NodeCache cache{r};
-    // The changed entities, the objects to publish, and those whose Instance, placements or subgraph changed, which set all values again.
+    // Reapply all values after Instance, placement or subgraph changes.
     std::vector<state::Entity> changed, reached, revalued;
     if (all) {
         reached = EveryPlacingObject(r);
         revalued = reached;
     } else {
-        // A change reaches each object whose block holds a node of the entity, and the object itself where it places.
-        // A changed entity's parent reaches the same objects, since its children are below the parent's nodes.
+        // Include the entity's parent when propagating changes because children appear under the parent's nodes.
         const auto reach = [&](state::Entity e) {
             if (const auto *held = r.Places.at<const std::vector<state::Place>>(e)) {
                 for (const auto &place : *held) reached.push_back(r.BlockAt(place.First).Owner);
@@ -398,7 +382,7 @@ void PublishSubgraphInstances(state::Registry &r, bool all) {
         }
         SortUnique(parents);
         for (const auto parent : parents) reach(parent);
-        // A changed subgraph changes each object placing it or a subgraph that holds it, which reaches the objects whose blocks hold its nodes.
+        // Propagate subgraph changes through containing subgraphs and their placing objects.
         std::vector<state::Entity> holding;
         for (auto subgraph : changes.Subgraphs.Documents()) {
             for (; r.valid(subgraph) && r.all_of<graph::SubgraphItems>(subgraph); subgraph = r.get<const graph::SubgraphItems>(subgraph).ParentEntity) holding.push_back(subgraph);
@@ -410,14 +394,14 @@ void PublishSubgraphInstances(state::Registry &r, bool all) {
             revalued.push_back(object);
             reach(object);
         }
-        // A change of a mesh's placements reaches the objects that draw it and the objects whose blocks hold their nodes.
+        // Invalidate drawing objects and enclosing placements after mesh placement changes.
         std::vector<state::Entity> placed{std::from_range, changes.Placements.Documents()};
         SortUnique(placed);
         for (const auto object : ObjectsDrawing(r, placed)) {
             reached.push_back(object);
             reach(object);
         }
-        // A base that died left its places, so the objects whose blocks keep it as a base publish.
+        // Republish blocks referencing destroyed bases.
         if (std::ranges::any_of(changed, [&](state::Entity e) { return !r.valid(e); })) {
             for (const auto &block : r.Blocks) {
                 if (std::ranges::any_of(block.Bases, [&](state::Entity base) { return base != state::Null && !r.valid(base); })) reached.push_back(block.Owner);
@@ -428,7 +412,6 @@ void PublishSubgraphInstances(state::Registry &r, bool all) {
         SortUnique(revalued);
     }
     for (auto *set : {&changes.Structure, &changes.Subgraphs, &changes.Ported, &changes.Placements}) set->clear();
-    // A block whose object is gone or no longer places goes, and each placing object's block publishes.
     std::vector<uint32_t> orphaned;
     for (const auto &block : r.Blocks) {
         if (!r.valid(block.Owner) || !r.all_of<PlacedEntities>(block.Owner) || r.get<const PlacedEntities>(block.Owner).First != block.First) orphaned.push_back(block.First);
@@ -440,7 +423,7 @@ void PublishSubgraphInstances(state::Registry &r, bool all) {
         const bool made = Publish(r, object, cache, changed, std::ranges::binary_search(revalued, object));
         const auto *placed = r.try_get<const PlacedEntities>(object);
         if (!placed) continue;
-        // A new block's entities compose their world transforms and poses, and a kept block's placement nodes move with its graph's placements.
+        // Compose poses and world transforms for new blocks and update placement transforms on retained blocks.
         const auto &block = r.BlockAt(placed->First);
         if (made) changes.Made.push_back(object);
         for (uint32_t k = 0; k < placed->Nodes.size(); ++k) {
@@ -458,8 +441,7 @@ void PublishSubgraphInstances(state::Registry &r, bool all) {
 void UnplaceSubgraph(state::Registry &r, state::Entity subgraph) {
     const auto closure = SubgraphClosure(r, subgraph);
     const auto held = [&](state::Entity e) { return std::ranges::binary_search(closure, e); };
-    // An item leaves the parent it has outside the subgraph, and an object of its own leaves its parent inside.
-    // The entities of a block follow their block's nodes and stay.
+    // Detach document objects across the subgraph boundary while retaining block-defined parentage.
     std::vector<state::Entity> detached;
     for (const auto e : closure) {
         if (const auto parent = ParentOrNull(r, e); parent != state::Null && !held(parent)) detached.push_back(e);
@@ -488,7 +470,6 @@ void CollectUnplacedSubgraphs(state::Registry &r) {
             subgraphs.push_back(subgraph);
         }
         if (subgraphs.empty()) break;
-        // A subgraph goes with each subgraph inside it.
         for (size_t i = 0; i < subgraphs.size(); ++i) {
             for (const auto item : r.get<const graph::SubgraphItems>(subgraphs[i]).Items)
                 if (r.valid(item) && r.all_of<graph::SubgraphItems>(item)) subgraphs.push_back(item);
@@ -516,7 +497,6 @@ void RegisterInstances(state::Registry &r) {
 }
 
 bool BlocksSettled(const state::Registry &r) {
-    // Each object that places entities holds the block it places now.
     NodeCache cache{r};
     for (const auto object : EveryPlacingObject(r)) {
         const auto shape = ShapeOf(r, object, cache);
@@ -526,7 +506,7 @@ bool BlocksSettled(const state::Registry &r) {
         const auto &block = r.BlockAt(placed->First);
         if (placed->Nodes != shape.Nodes || block.Count != shape.Count || block.Owner != object) return false;
         const auto nodes = std::span{placed->Nodes};
-        // A node's entities store no Persistent or Workspace value beyond the mapped values and the shown values of a node with a source, and a node with no source stores none.
+        // Restrict stored Persistent and Workspace values to mapped or overridden source values.
         for (uint32_t k = 0; k < nodes.size(); ++k) {
             for (const auto role : {snapshot::Role::Persistent, snapshot::Role::Workspace}) {
                 for (const auto type : snapshot::TypesOf(role)) {
@@ -536,7 +516,6 @@ bool BlocksSettled(const state::Registry &r) {
             }
         }
         const ScopeIndex index{nodes};
-        // The port values of each scope's Instance at each node, in the order they set their fields.
         struct Ported {
             uint32_t Node;
             state::TypeId Type;
@@ -556,13 +535,13 @@ bool BlocksSettled(const state::Registry &r) {
                 const auto e = r.BlockEntity(block, k, p);
                 if (!r.valid(e) || r.BaseOf(e) != (node.At == InvalidOffset ? node.Source : state::Null)) return false;
                 if (node.At != InvalidOffset) continue;
-                // An entity stores a shown value exactly where a port value sets it or the mapping changes it, and shows its source's otherwise.
+                // Store inherited values only when remapping changes them or a port overrides them.
                 for (const auto type : r.ShownTypes) {
                     if (Lists(MappedShown{}, type)) continue;
                     if (r.Tables[type].contains(e) != std::ranges::any_of(ports, [&](const Ported *port) { return port->Type == type; })) return false;
                     if (!r.Tables[type].contains(e) && r.Tables[type].contains(node.Source) && state::ShownBase(r, type, e) != node.Source) return false;
                 }
-                // Each field a port value sets holds the value of the last port value that sets it.
+                // Apply the last override targeting each field.
                 for (size_t i = 0; i < ports.size(); ++i) {
                     const auto &port = *ports[i];
                     if (std::ranges::any_of(ports | std::views::drop(i + 1u), [&](const Ported *other) { return other->Field.Component == port.Field.Component && other->Field.Offset == port.Field.Offset; })) continue;
@@ -592,12 +571,10 @@ bool BlocksSettled(const state::Registry &r) {
 }
 
 namespace {
-// The record a graph's mesh draws, or InvalidOffset for another mesh.
 uint32_t GraphRecord(const state::Registry &r, state::Entity mesh) {
     const auto drawn = DrawnStoreId(r, mesh);
     return drawn && r.all_of<graph::GeometryGraph>(mesh) ? *drawn : InvalidOffset;
 }
-// The records of the graphs the copies draw, once per graph.
 void AppendGraphRecords(const state::Registry &r, std::span<const SourceCopy> copies, std::vector<uint32_t> &records) {
     std::vector<state::Entity> copied;
     for (const auto &pair : copies) {
@@ -609,7 +586,7 @@ void AppendGraphRecords(const state::Registry &r, std::span<const SourceCopy> co
         }
     }
 }
-// Whether a node of the geometry graph, or of a subgraph it uses at any depth, refers to an object that `map` changes.
+// Include object references in all nested subgraphs.
 bool MapsReference(const state::Registry &r, state::Entity graph, auto &&map) {
     for (const auto node : graph::NodesOf(r, graph)) {
         bool maps = false;
@@ -626,8 +603,7 @@ bool MapsReference(const state::Registry &r, state::Entity graph, auto &&map) {
     }
     return false;
 }
-// Makes the graph refer to what `map` gives for each object it refers to.
-// A subgraph node whose subgraph refers to a changed object uses its own copy of that subgraph.
+// Duplicate only subgraphs with remapped object references.
 void MapReferences(state::Registry &r, state::Entity graph, auto &&map) {
     for (const auto node : graph::NodesOf(r, graph)) {
         graph::VisitKind(r.get<const graph::GraphNode>(node).Kind, [&]<typename K> {
@@ -642,10 +618,8 @@ void MapReferences(state::Registry &r, state::Entity graph, auto &&map) {
         });
     }
 }
-// Creates a document entity for each of the sorted sources, and returns the pairs.
-// Each stores each shown value of its source, each mapped value with its references mapped to the new entities, and its helper geometry.
-// The new entity for an object with an Instance has an Instance of the same subgraph with the same port values.
-// A new entity whose source's parent has one hangs below it in the source's sibling order, and each other new object hangs below `top`, or has no parent for none.
+// Duplicate sorted sources with stored inherited values, remapped references and separate helper geometry.
+// Preserve nested Instance definitions and port values and attach unmatched roots under `top` when specified.
 std::vector<SourceCopy> CopyObjects(state::Registry &r, std::span<const state::Entity> sources, state::Entity top) {
     std::vector<SourceCopy> copies;
     copies.reserve(sources.size());
@@ -667,7 +641,7 @@ std::vector<SourceCopy> CopyObjects(state::Registry &r, std::span<const state::E
         CopyHelperGeometry(r, source, copy);
         if (const auto *instance = r.try_get<const Instance>(source)) r.emplace<Instance>(copy, instance->SubgraphEntity, instance->PortValues);
     }
-    // A copy links below a copied parent in its source's sibling order, and below `top` in its source's entity order.
+    // Preserve sibling order under copied parents and source entity order under `top`.
     struct Link {
         uint32_t Place, Pair;
         state::Entity Parent;
@@ -687,8 +661,7 @@ std::vector<SourceCopy> CopyObjects(state::Registry &r, std::span<const state::E
     for (const auto &link : links) SetParent(r, copies[link.Pair].CopyEntity, link.Parent);
     return copies;
 }
-// Gives the new objects their own copy of the resources they shared with their sources, taking each graph's record copy from `clone` in the order of AppendGraphRecords.
-// A linked duplicate keeps its source's geometry and armature.
+// Consume cloned records in AppendGraphRecords order and retain shared geometry and armatures for linked copies.
 void OwnResources(state::Registry &r, std::span<const SourceCopy> copies, std::vector<uint32_t>::const_iterator &clone, bool linked) {
     const auto copy_resource = [&](std::vector<SourceCopy> &resources, state::Entity source, auto create) {
         const auto at = std::ranges::lower_bound(resources, source, {}, &SourceCopy::SourceEntity);
@@ -723,7 +696,6 @@ void OwnResources(state::Registry &r, std::span<const SourceCopy> copies, std::v
     for (const auto &pair : copies) {
         if (const auto *collider = r.try_get<const ColliderShape>(pair.CopyEntity); collider && CopyFor(geometries, collider->MeshEntity) != collider->MeshEntity) r.patch<ColliderShape>(pair.CopyEntity, [&](auto &v) { v.MeshEntity = CopyFor(geometries, v.MeshEntity); });
     }
-    // A copied graph refers to the copy of each object it referred to.
     for (const auto &[_, copied] : geometries) {
         if (r.all_of<graph::GeometryGraph>(copied)) MapReferences(r, copied, map);
     }
@@ -737,7 +709,7 @@ void OwnResources(state::Registry &r, std::span<const SourceCopy> copies, std::v
         }
     }
 }
-// The graph whose page shows the object: the subgraph that holds it, or else the scene of its root.
+// Return the containing subgraph or the root's scene.
 state::Entity GraphShowing(const state::Registry &r, state::Entity object) {
     if (const auto holder = SubgraphHolding(r, object); holder != state::Null) return holder;
     const auto *membership = RootMembership(r, object);
@@ -751,7 +723,7 @@ state::Entity MakeInstanceUnique(state::Registry &r, state::Entity instance) {
         return state::Null;
     }
     const auto source = r.get<const Instance>(instance).SubgraphEntity;
-    // Each object of the subgraph and each part of one becomes an object of the Instance's own, which takes the value of each port that promotes its source's field.
+    // Apply promoted field overrides when copying objects and parts.
     const auto copies = CopyObjects(r, SubgraphClosure(r, source), instance);
     ForEachPorted(r, r.get<const Instance>(instance), [&](const graph::PortValue &own, const graph::PromotedField &field, state::TypeId) {
         if (const auto copy = CopyFor(copies, field.Entity); copy != field.Entity) action::StoreField(r, copy, copy, field.Component, field.Offset, own.Value.Words);
@@ -765,7 +737,7 @@ state::Entity MakeInstanceUnique(state::Registry &r, state::Entity instance) {
         state::ForEachEntity(materials, [&](auto &entity) { entity = CopyFor(copies, entity); });
     });
     r.remove<Instance>(instance);
-    // The copies of the subgraph's objects are the items of a new subgraph, whose ports promote the copies' fields.
+    // Promote the copied fields on a new subgraph.
     const auto objects = SubgraphObjects(r, source);
     std::vector<state::Entity> items;
     for (const auto &pair : copies) {
@@ -795,7 +767,6 @@ std::vector<std::vector<state::Entity>> DuplicateObjects(state::Registry &r, std
     for (size_t i = 0; i < groups.size(); ++i) {
         const auto &copies = held[i];
         OwnResources(r, copies, clone, linked);
-        // The root's duplicate takes the root's place in the world.
         const auto root = groups[i].front();
         const auto duplicate = CopyFor(copies, root);
         r.replace<Transform>(duplicate, *WorldTransformOf(r, root));

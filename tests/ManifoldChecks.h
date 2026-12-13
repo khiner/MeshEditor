@@ -8,17 +8,16 @@
 #include <numbers>
 #include <numeric>
 
-// Agreement of a mesh record with manifold on the same input, for test targets that link manifold.
 namespace test {
 using Triangles = std::vector<std::array<uint32_t, 3>>;
 
-// The triangle starting at its least corner, keeping its winding.
+// Rotate the triangle to its smallest corner without changing winding.
 inline std::array<uint32_t, 3> Canonical(std::array<uint32_t, 3> triangle) {
     std::ranges::rotate(triangle, std::ranges::min_element(triangle));
     return triangle;
 }
 
-// manifold::Triangulate's sorted canonical triangles of a loop, projected into the plane through its first corner normal to its vector area.
+// Project onto the plane through the first corner normal to vector area before comparing sorted canonical triangles.
 inline Triangles ManifoldTriangles(std::span<const vec3> loop) {
     float magnitude = 0.f;
     std::vector<numeric::dvec3> points;
@@ -29,7 +28,7 @@ inline Triangles ManifoldTriangles(std::span<const vec3> loop) {
     numeric::dvec3 area{};
     for (size_t i = 0; i < points.size(); ++i) area += Cross(points[i], points[(i + 1) % points.size()]);
     const auto normal = Normalize(area);
-    // A right-handed frame keeps the loop's winding about the normal, which manifold reads as counterclockwise.
+    // Use a right-handed frame to preserve Manifold's counterclockwise winding convention.
     const auto u = Normalize(Cross(std::abs(normal.x) < .5 ? numeric::dvec3{1, 0, 0} : numeric::dvec3{0, 1, 0}, normal)), v = Cross(normal, u);
     manifold::SimplePolygon polygon;
     for (const auto p : points) polygon.emplace_back(Dot(p - points[0], u), Dot(p - points[0], v));
@@ -39,7 +38,6 @@ inline Triangles ManifoldTriangles(std::span<const vec3> loop) {
     return triangles;
 }
 
-// Whether the face's render triangles are manifold's triangles of its loop from the same first corner.
 inline bool TriangulatesLikeManifold(const Mesh &mesh, Mesh::FH face) {
     std::vector<Mesh::HH> corners;
     std::vector<vec3> loop;
@@ -54,7 +52,6 @@ inline bool TriangulatesLikeManifold(const Mesh &mesh, Mesh::FH face) {
     return actual == ManifoldTriangles(loop);
 }
 
-// One-face meshes whose triangulations rows compare with manifold's.
 inline std::vector<MeshData> TriangulationPolygons() {
     const auto face = [](std::vector<vec3> positions) {
         std::vector<uint32_t> loop(positions.size());
@@ -72,7 +69,7 @@ inline std::vector<MeshData> TriangulationPolygons() {
         tilted({{0.f, 0.f}, {3.f, 0.f}, {3.f, 1.f}, {1.7f, 1.2f}, {2.6f, 2.1f}, {2.9f, 3.2f}, {.4f, 3.f}, {1.2f, 1.6f}}),
         face({{0.f, 0.f, 0.f}, {1.f, 0.f, .3f}, {1.1f, 1.f, 0.f}, {0.f, .9f, .4f}}),
         face({{0.f, 0.f, 0.f}, {2.f, .5f, .2f}, {0.f, 1.f, .5f}, {.6f, .5f, -.3f}}),
-        // A concave star with enough corners that a simdgroup clips it together.
+        // Use enough corners for cooperative clipping by one SIMD group.
         tilted([] {
             std::vector<vec2> loop;
             for (uint32_t i = 0; i < 40u; ++i) {

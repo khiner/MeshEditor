@@ -28,9 +28,8 @@ enum class FixtureScene { Studio,
                           Features,
                           NormalTangent };
 constexpr auto StudioPath = "res/examples/RayTracing/RayTracing.gltf", GlassPath = "res/examples/RayTracingGlass/RayTracingGlass.gltf", AreaPath = "tests/fixtures/RayTracingArea.gltf";
-// The views a scene row checks after its first image, in this order.
 struct Then {
-    // The first image again, from its first sample, with fragment lists that start holding one fragment.
+    // Restart sampling with initial list capacity of one fragment.
     bool OneFragment{};
     bool Diffuse{}, Raster{}, MoveGlass{}, Pose{};
 };
@@ -38,24 +37,21 @@ struct SceneRow {
     FixtureScene Scene;
     const char *Path, *Image;
     Then Next{};
-    // The material that computes its base color, if any.
     const char *Computed{};
 };
 constexpr SceneRow Scenes[]{
-    // The copper surface is blended at full coverage, which lights it as the same material marked opaque.
+    // Full-coverage blended copper should match opaque lighting.
     {FixtureScene::Studio, StudioPath, "studio", {.Diffuse = true}},
     {FixtureScene::Vase, "tests/fixtures/ray-tracing/vase.gltf", "vase"},
-    // The blended glass shows the orange squares of the checker, whose base color a pattern computes, while it reads its data inputs.
+    // Check computed orange checker colors through glass with stored glass inputs.
     {FixtureScene::MixedGlass, GlassPath, "glass", {.OneFragment = true, .MoveGlass = true}, "Material3"},
     {FixtureScene::Skin, "tests/fixtures/ray-tracing/MovingReflection.gltf", "skin", {.Pose = true}},
-    // Every light's shadow links exclude the left cube, so it shadows no surface, and the lamp's light link excludes the right cube, which only the sun and the sky light.
-    // Two planes whose opacity a UDIM texture computes cast the sun's shadow through it: the blended one by its opacity, the masked one where it passes the cutoff.
-    // A quad emits its texture at texture coordinates from -0.5 to 1.5, which read transparent black outside the unit square, since the texture clamps to black.
+    // Exclude the left cube from all shadows and light the right cube only with sun and sky.
+    // Check continuous and masked UDIM opacity in sunlight and transparent black outside [0, 1] on the emitter spanning [-0.5, 1.5].
     {FixtureScene::Features, "tests/fixtures/usd/ray_features.usda", "ray-features", {.Diffuse = true, .Raster = true}},
-    // The model's normal maps shade in the frames its texture coordinates give, since its meshes hold no tangents, rasterized.
+    // Use UV-derived tangent frames for raster normal maps on meshes without tangents.
     {FixtureScene::NormalTangent, "external/glTF-Sample-Assets/Models/NormalTangentTest/glTF/NormalTangentTest.gltf", "normal-tangent"},
 };
-// The native documents of script/BenchmarkRayTracing, by case name.
 constexpr std::tuple<FixtureScene, const char *, const char *> BenchmarkScenes[]{
     {FixtureScene::Glass, GlassPath, "glass"},
     {FixtureScene::MixedGlass, GlassPath, "mixed"},
@@ -109,18 +105,16 @@ void Load(Fixture &f, FixtureScene scene, const char *path, mtl::Extent2D extent
             SetBlend(f, glass, MaterialAlphaMode::Blend, {.6f, .9f, 1.f, .4f});
         }
     } else if (scene == FixtureScene::Lights64 || scene == FixtureScene::Blocker || scene == FixtureScene::Emitter) {
-        // One square area light, with the studio environment off.
         const auto light = *f.R.view<const SceneLight>().begin();
         f.Do(action::object::SetLightType{LightType::Rectangle, light});
         f.Do(action::UpdateOf<&SceneLight::Size>(light, vec2{2.f, 2.f}));
         f.Do(action::UpdateOf<&RenderedLighting::Value, &PBRViewportLighting::EnvIntensity>(viewport, 0.f));
         if (scene == FixtureScene::Lights64) {
-            // 64 coincident copies split the light's power.
+            // Divide the original power among 64 coincident lights.
             f.Do(action::UpdateOf<&SceneLight::Intensity>(light, 100.f / 64));
             f.Do(action::selection::Select{light});
             for (int i = 1; i < 64; ++i) f.Do(action::object::Duplicate{});
         } else {
-            // The blocker or the emitter moves 2.4 units along x over frames 1 to 49.
             const auto target = scene == FixtureScene::Blocker ? Node(f, 1) : light;
             const auto p = f.R.get<const Transform>(target).P;
             f.Do(action::animation::AddAnimation{scene == FixtureScene::Blocker ? "Blocker translation" : "Emitter translation"});
@@ -135,21 +129,19 @@ void Load(Fixture &f, FixtureScene scene, const char *path, mtl::Extent2D extent
         f.Do(action::animation::SelectAnimation{0});
         f.Do(action::timeline::SetFrame{1});
     } else if (scene == FixtureScene::NormalTangent) {
-        // The rasterized view faces the model's front from near.
         f.Do(action::view::OrbitViewCamera{viewport, {1.15f, -.46f}});
         f.Do(action::view::ZoomViewCamera{viewport, .2f});
         f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, false));
     }
 }
 
-// Gives the material a graph that computes its base color from the surface position.
 void ComputeBaseColor(GraphFixture &f, state::Entity material) {
     f.Do(action::nodes::AddMaterialGraph{material});
     const auto scaled = f.Append(material, "multiply", {From("in1", f.Append(material, "position")), Literal("in2", .25f)});
     const auto color = f.Append(material, "add", {From("in1", scaled), Literal("in2", .5f)});
     f.Do(action::nodes::Link{material, color, f.Out(color), graph::SurfaceNodeOf(f.R, material), uint16_t(PbrInput::BaseColor)});
 }
-// Computes every material's base color, so the surfaces in view and the ones their rays hit read computed inputs.
+// Evaluate graph inputs at visible surfaces and secondary hits.
 void ComputeBaseColors(GraphFixture &f) {
     for (const auto material : SortedEntities(f.R.view<const Material>())) ComputeBaseColor(f, material);
 }
@@ -233,7 +225,7 @@ void TestRayTracing() {
             CheckImage(f, row.Image);
             const auto viewport = FirstViewport(f.R);
             if (row.Next.OneFragment) {
-                // The frame that overflows the lists adds no samples, so 65 frames accumulate as many as the first image's 64.
+                // List overflow discards one frame, leaving 64 accumulated samples after 65 frames.
                 auto &targets = f.R.edit<Viewport>(viewport).Targets;
                 targets.Fragments->Capacity = 1u;
                 auto &rays = *targets.RayTracing;
@@ -263,7 +255,6 @@ void TestRayTracing() {
                     for (size_t i = 0; i < soft.size(); i += 4) {
                         if (std::abs(int(soft[i]) - int(hard[i])) > 3) ++changed;
                     }
-                    // A light with shadows off has no shadows to soften.
                     const auto *links = f.R.try_get<const LightLinks>(e);
                     if (links && links->Shadow == LinkCollection{.IncludeRoot = false}) boost::ut::expect(changed == 0u) << GetName(f.R, e) << "changed shadow pixels" << changed;
                     else boost::ut::expect(changed > 20u) << GetName(f.R, e) << "changed shadow pixels" << changed;
@@ -283,7 +274,7 @@ void TestRayTracing() {
             boost::ut::expect(f.P->Close());
         }
     };
-    // Two viewports trace the bottom-level structures one cache holds, and after an edit moves a cube's vertices each shows the shadows the other shows.
+    // Check shared bottom-level acceleration structures by comparing viewport shadows after moving cube vertices.
     boost::ut::test("ray tracing shared geometry") = [] {
         GraphFixture f;
         const TestDir dir{"ray-shared"};

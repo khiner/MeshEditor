@@ -18,7 +18,7 @@ done
 
 surface_audio="${SURFACE_AUDIO:-OFF}"
 [ "$surface_audio" = "1" ] && surface_audio=ON
-# VALIDATE_ACTIONS=1 enables replay and snapshot validation; unset or 0 disables it.
+# Set VALIDATE_ACTIONS=1 to validate replay and snapshots.
 validate_actions=OFF
 [ "${VALIDATE_ACTIONS:-0}" = "1" ] && validate_actions=ON
 # PROFILE=1 includes the profiler.
@@ -27,7 +27,7 @@ profile=OFF
 
 echo "Building $target in $build_type mode..."
 BuildDir="${ProjectRootDir}/build"
-# Reconfigure for changed options; Ninja handles CMake file changes.
+# Reconfigure for option changes only because Ninja tracks CMake files.
 if [ ! -f "${BuildDir}/build.ninja" ] ||
     ! grep -qx "CMAKE_BUILD_TYPE:STRING=${build_type}" "${BuildDir}/CMakeCache.txt" ||
     ! grep -qx "MESHEDITOR_SURFACE_AUDIO:BOOL=${surface_audio}" "${BuildDir}/CMakeCache.txt" ||

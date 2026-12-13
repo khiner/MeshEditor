@@ -49,7 +49,7 @@ void ReleaseNode(LiveTrie &trie, Node *n) {
     delete n;
 }
 
-// Retain adopt children or allocate aliased children, preserving the value for every referencing version.
+// Preserve shared versions by retaining the supplied children or allocating aliases to live data.
 void ToInterior(LiveTrie &trie, Node *n, Node *const *adopt = nullptr) {
     assert(n->Kind == NodeKind::Aliased);
     --trie.S.AliasedNodes;
@@ -121,8 +121,8 @@ void ReleaseCaptured(LiveTrie &trie) {
     trie.Captured.clear();
 }
 
-// Returns a captured leaf whose content the present holds again to the present, which then aliases it.
-// The present's path to the slot is uniquely owned within the epoch of the capture.
+// Reuse live data when a captured value matches it again.
+// The current epoch guarantees unique ownership of the path to the slot.
 void Uncapture(LiveTrie &trie, uint64_t slot, Node *n) {
     Node *parent = trie.Root;
     for (uint32_t level = trie.Levels; level > 1u; --level) parent = parent->Children[(slot / SlotSpan(level - 1)) % Fanout];
@@ -139,7 +139,6 @@ void Uncapture(LiveTrie &trie, uint64_t slot, Node *n) {
     ReleaseNode(trie, leaf);
     leaf = n;
     ++n->Refs;
-    // The next write of the slot captures it again.
     trie.SlotHashes[slot].Epoch = 0u;
 }
 
@@ -397,9 +396,7 @@ void LiveTrie::Rehash(uint64_t slot, std::optional<std::span<const std::byte>> b
 }
 
 void LiveTrie::SettleFlat(std::span<const std::byte> contents) {
-    // Hash independent dirty pages concurrently, then publish their terms and manifest dirtiness in the original slot order.
-    // The latter mutates the trie and remains serial.
-    // Unchanged pages are never read.
+    // Hash only dirty pages in parallel and publish terms and manifest changes serially in slot order.
     struct Result {
         Hash128 Hash;
         bool Default;
@@ -431,7 +428,6 @@ void LiveTrie::SettleFlat(std::span<const std::byte> contents) {
 }
 
 void LiveTrie::ReturnCaptured(uint64_t slots) {
-    // A capture no version holds any more needs no comparison.
     for (const auto &[slot, n] : Captured) {
         if (n->Refs == 1u || slot >= SlotHashes.size() || slot >= slots) continue;
         const auto &live = SlotHashes[slot];

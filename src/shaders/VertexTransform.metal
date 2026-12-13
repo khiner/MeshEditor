@@ -8,7 +8,7 @@
 #include "TransformUtils.metal"
 #include "EditSelection.metal"
 
-// Decodes the offset in the corner frame of the current local positions, so offsets follow deformation.
+// Decode in the deformed corner frame to follow current local geometry.
 inline float3 ApplyNormalOffset(const thread Scene &scene, DrawData draw, uint vertex_id, float3 normal, float2 offset) {
     const uint h = vertex_id;
     const ConnectivityView conn{scene.B, draw.Connectivity};
@@ -47,7 +47,7 @@ inline float3 CornerNormal(
     return normal;
 }
 
-// `vertex_id` and `vertex_index` hold a face draw's corner and another draw's vertex, and `idx` holds the vertex.
+// Use vertex_id and vertex_index for face corners or other draw vertices and idx for the resolved vertex.
 // `uv_sets` is the number of texture coordinate sets it reads, and it reads the tangent with any.
 inline MeshVaryings TransformVertex(
     const thread Scene &scene, DrawData draw, uint vertex_id, uint vertex_index, uint idx,

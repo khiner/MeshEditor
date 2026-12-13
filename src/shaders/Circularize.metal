@@ -2,7 +2,7 @@
 #include "gpu/VertexPositionEditPushConstants.h"
 
 // One invocation per independent boundary chain.
-// Fitting reads shared GPU scratch; dependency batches preserve order where boundaries meet.
+// Preserve batch order at shared boundaries because fitting reads shared GPU scratch.
 kernel void Circularize(
     uint i [[thread_position_in_grid]],
     device const BindlessSet &b [[buffer(BufferIndex_Bindless)]],

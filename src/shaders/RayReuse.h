@@ -6,7 +6,6 @@
 #include "EeveeDenoise.h"
 #include "RayGuide.h"
 
-// Streams the spatial samples through one prepared material evaluation.
 struct RaySpatialReuse {
     texture2d<float, access::read> Guide, Samples, Incident, Validity;
     depth2d<float, access::read> Depth;

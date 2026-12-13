@@ -56,10 +56,9 @@ void DrawGraphNavigation(const state::Registry &r, NodesPanel &panel) {
     const auto graph = EditorGraph(r, panel);
     const auto &subgraphs = panel.Canvas.Path;
     const bool holds_items = r.all_of<SubgraphItems>(graph);
-    // The graph whose page this is, or that holds the first subgraph node of the canvas path.
     const auto root = subgraphs.empty() ? graph : panel.Canvas.Root;
     if (Button("Document")) EnterGraph(panel, state::Document);
-    // A user subgraph and a material are document items, so a page of their graph follows the document.
+    // User subgraphs and materials follow the document page.
     if (!r.all_of<MaterialGraph>(root) && !r.all_of<Subgraph, GraphNodes>(root)) {
         SameLine();
         if (Button(SceneLabel(r, FrameScene(r)).c_str())) EnterGraph(panel, state::Null);
@@ -73,9 +72,7 @@ void DrawGraphNavigation(const state::Registry &r, NodesPanel &panel) {
             if (Button(label.c_str())) EnterGraph(panel, entered, object, std::move(path));
             PopID();
         };
-        // A material holds its name in its record.
         if (!holds_items || (owner != state::Document && owner != FrameScene(r))) button(owner, r.all_of<MaterialGraph>(owner) ? ItemName(r, owner) : GetName(r, object != state::Null ? object : owner), owner, {});
-        // A subgraph node's page is reached through the subgraph nodes of the canvas path, from the page of the graph that holds the first.
         for (size_t i = 0; i < subgraphs.size(); ++i) button(subgraphs[i], SubgraphNodeName(r, subgraphs[i]), owner, {subgraphs.begin(), subgraphs.begin() + i + 1});
         if (holds_items) {
             std::vector<state::Entity> path;
@@ -105,7 +102,6 @@ const char *ItemLabel(const state::Registry &r, state::Entity entity) {
 }
 
 namespace {
-// The graph whose page shows the item's node.
 state::Entity ItemGraph(const state::Registry &r, state::Entity target) {
     if (const auto *subgraph = r.try_get<const SubgraphItems>(target)) return subgraph->ParentEntity;
     auto graph = state::Document;
@@ -128,7 +124,6 @@ state::Entity ItemGraph(const state::Registry &r, state::Entity target) {
     }
     return graph;
 }
-// Selects the item and shows its page, or opens a geometry's graph.
 void Reveal(const state::Registry &r, NodesPanel &panel, state::Entity target) {
     if (r.all_of<GeometryGraph>(target)) return EnterGraph(panel, target);
     const bool bone = r.all_of<BoneIndex>(target);
@@ -140,11 +135,10 @@ void Reveal(const state::Registry &r, NodesPanel &panel, state::Entity target) {
 
 void FollowActiveNode(const state::Registry &r, NodesPanel &panel) {
     const auto active = FindActiveNode(r);
-    // The first frame keeps the page the workspace restored.
+    // Preserve the restored workspace page on the first frame.
     const auto followed = std::exchange(panel.Followed, active);
     if (!followed || active == *followed || active == state::Null) return;
     const auto shown = EditorGraph(r, panel);
-    // A geometry page turns to the newly active object's geometry.
     if (!panel.Canvas.Path.empty() || r.all_of<GeometryGraph>(shown)) {
         const auto mesh = GetMeshEntity(r, active);
         if (mesh == (panel.Canvas.Path.empty() ? shown : panel.Canvas.Root)) {
@@ -153,14 +147,12 @@ void FollowActiveNode(const state::Registry &r, NodesPanel &panel) {
         }
         if (r.all_of<GeometryGraph>(mesh)) return EnterGraph(panel, mesh, active);
     }
-    // The page already shows the node, or the node owns the page.
     if (shown == active || ShowsItem(r, shown, active)) return;
     EnterGraph(panel, ItemGraph(r, active));
 }
 
 namespace {
-// Draws the editor of the field a port promotes, as the entity holds it: the subgraph's item, or the entity of an instance's block that stands for it, or the item itself.
-// An edit sets the instance's own value of the port where an instance is given, and else the entity's field.
+// Edit instance port overrides on placed entities and underlying fields on the subgraph itself.
 void DrawPromotedField(const state::Registry &r, const SubgraphPort &port, state::Entity entity, bool interactive, state::Entity instance = state::Null) {
     const auto &field = std::get<PromotedField>(port.Binding);
     auto update = action::ReadUpdate(r, entity, field.Component, field.Offset);
@@ -185,7 +177,6 @@ void DrawPromotedField(const state::Registry &r, const SubgraphPort &port, state
     },
                *update);
 }
-// Draws a scene subgraph's ports.
 void DrawSubgraphOfItems(state::Registry &r, state::Entity subgraph, bool interactive) {
     const auto parent = r.get<const SubgraphItems>(subgraph).ParentEntity;
     if (Button("Expand") && interactive) action::Emit(action::nodes::Expand{subgraph});
@@ -225,7 +216,6 @@ UseCounts CountSubgraphUses(const state::Registry &r) {
         if (const auto *builtin = std::get_if<BuiltinSubgraphId>(&node.SubgraphId)) ++uses.ByBuiltinSubgraph[size_t(*builtin)];
         else if (const auto subgraph = UserSubgraph(node.SubgraphId); subgraph != state::Null) users.push_back(subgraph);
     }
-    // An instance uses its scene subgraph.
     for (const auto [_, instance] : r.view<const Instance>().each()) users.push_back(instance.SubgraphEntity);
     uses.Used = users;
     std::erase(uses.Used, state::Null);
@@ -262,7 +252,6 @@ void DrawAnimationTargets(const state::Registry &r, NodesPanel &panel, uint32_t 
 }
 
 namespace {
-// Lists the references that hold the item, each as a button that reveals its owner.
 void DrawUsers(const state::Registry &r, NodesPanel &panel, state::Entity item) {
     if (panel.UsersOf != item || panel.UsersRevision != r.Resources.get<const GraphChanges>().Revision) {
         panel.UsersOf = item;
@@ -280,8 +269,8 @@ void DrawUsers(const state::Registry &r, NodesPanel &panel, state::Entity item) 
     }
 }
 
-// Draws an instance's subgraph, and the field each port promotes as the instance shows it: on the entity of its block that stands for the field's entity, or on the subgraph's item where its block has none.
-// An edit of such a field sets the instance's own value of the port.
+// Display the subgraph item's field when the instance lacks a corresponding placed entity.
+// Edits always set the instance override.
 void DrawInstance(state::Registry &r, NodesPanel &panel, state::Entity instance) {
     const auto &held = r.get<const Instance>(instance);
     const auto subgraph = held.SubgraphEntity;
@@ -307,7 +296,6 @@ void DrawInstance(state::Registry &r, NodesPanel &panel, state::Entity instance)
     }
 }
 
-// Draws the node's sections, which its components decide.
 void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity entity) {
     if (entity == state::Document) {
         RenderDocumentControls(r);
@@ -329,8 +317,7 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
         ui::Describe("Export MaterialX", "Write the material, its textures and its node graph as a MaterialX document.");
         DrawMaterialPreview(r, entity, {});
         auto edit = ui::MaterialEdit{r, entity};
-        // A material keeps the model its source gave it, since the shared fields hold each model's own values and units.
-        // Only the OpenPbr model reads the OpenPbr fields.
+        // Preserve the source model because shared fields use model-specific values and units.
         if (edit.Read<&PBRMaterial::Model>() == SurfaceModel::OpenPbr) ui::DrawFields<PBRMaterial, &PBRMaterial::Model>(edit);
         else ui::DrawFields<PBRMaterial, &PBRMaterial::Model, &PBRMaterial::OpenPbr>(edit);
         DrawUsers(r, panel, entity);
@@ -377,7 +364,6 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
             ui::Edit{r, entity}.Draw<&ImageLight::Tint>();
         }
     } else {
-        // An instance draws its subgraph and ports before the object's sections.
         if (r.all_of<Instance>(entity)) DrawInstance(r, panel, entity);
         RenderEntityControls(r, entity);
     }
@@ -385,7 +371,6 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
 } // namespace
 
 namespace {
-// The active placement of the graph of an object's geometry: its object, index, what it places and its transform, with buttons to select the object and to open the subgraph it places.
 void DrawActivePlacement(const state::Registry &r, NodesPanel &nodes) {
     for (const auto [object, selection] : r.view<const PlacementSelection>().each()) {
         const auto *placements = PlacementsOf(r, object);
@@ -409,7 +394,7 @@ void DrawActivePlacement(const state::Registry &r, NodesPanel &nodes) {
 } // namespace
 
 void DrawPropertiesPanel(state::Registry &r, NodesPanel &nodes, Panel &panel, bool interactive) {
-    // Properties releases an image it drew before the last frame and has not drawn since.
+    // Release unused image references after the last frame completes.
     if (auto &shown = nodes.NodeImage; shown.Hold && shown.Frame + 1 < GetFrameCount()) HoldShownImage(r, shown, {});
     if (!panel.Visible) return;
     if (Begin(panel.Name, &panel.Visible)) {
@@ -433,7 +418,6 @@ NodeView ProjectItemGraph(const state::Registry &r, state::Entity graph) {
     const auto drawers = DrawersOf(r);
     const auto count = uint32_t(items.size());
     const auto is_subgraph = [&](state::Entity item) { return item != state::Document && r.all_of<SubgraphItems>(item); };
-    // Each leaf the page shows, as its own node or folded into the node of the subgraph that holds it.
     std::vector<std::pair<state::Entity, uint32_t>> leaves;
     for (uint32_t n = 0; n < count; ++n) {
         if (!is_subgraph(items[n])) leaves.emplace_back(items[n], n);
@@ -455,8 +439,7 @@ NodeView ProjectItemGraph(const state::Registry &r, state::Entity graph) {
         const auto at = std::ranges::lower_bound(leaves, item, {}, &decltype(leaves)::value_type::first);
         return at != leaves.end() && at->first == item ? at->second : NoNode;
     };
-    // A leaf node shows each of its references.
-    // A subgraph node shows a reference of an item it holds only when the other end is another node of this page, as an input for the item's reference or an output for the item.
+    // Show all leaf references and only references crossing between visible nodes for subgraphs.
     struct Input {
         SceneReference Reference;
         state::Entity Value;
@@ -482,7 +465,6 @@ NodeView ProjectItemGraph(const state::Registry &r, state::Entity graph) {
         view.ShownTypes.push_back(TypeBit(DataType::Reference));
         view.Bindings.push_back(std::move(binding));
     };
-    // A subgraph's node shows its uses.
     const auto uses = graph == state::Document ? CountSubgraphUses(r) : UseCounts{};
     for (uint32_t n = 0; n < count; ++n) {
         const auto *stored = items[n] != state::Document ? r.try_get<const ItemNode>(items[n]) : nullptr;
@@ -495,20 +477,18 @@ NodeView ProjectItemGraph(const state::Registry &r, state::Entity graph) {
         for (const auto &input : inputs[n]) {
             auto label = ReferenceLabel(r, input.Reference);
             if (input.Reference.Owner != items[n]) label = ItemName(r, input.Reference.Owner) + ": " + label;
-            // A reference to an item on another page reads as the item's name.
+            // Use item names for off-page references.
             if (input.From == NoNode && input.Value != state::Null) label += ": " + ItemName(r, input.Value);
             socket(std::move(label), SocketDirection::In, input.Reference);
-            // A wire leaves a leaf's one output, or the output of a subgraph that stands for the value.
             if (input.From == NoNode) view.Wires.push_back({});
             else view.Wires.push_back({input.From, uint16_t(inputs[input.From].size() + (std::ranges::find(outputs[input.From], input.Value) - outputs[input.From].begin()))});
         }
         view.InputFirst.push_back(view.InputFirst.back() + uint32_t(inputs[n].size()));
-        // A leaf's one output stands for the item and has no label.
+        // Leave the leaf's single item output unlabeled.
         if (!is_subgraph(items[n])) socket({}, SocketDirection::Out, items[n]);
         for (const auto item : outputs[n]) socket(ItemName(r, item), SocketDirection::Out, item);
         view.SocketFirst.push_back(uint32_t(view.Sockets.size()));
     }
-    // The nodes are in item order.
     view.ByItem.resize(count);
     std::ranges::iota(view.ByItem, 0u);
     return view;
@@ -566,7 +546,6 @@ bool EnterNode(const state::Registry &r, NodesPanel &panel, state::Entity item) 
 
 void DrawSceneNodeMenu(const state::Registry &r, NodesPanel &panel, state::Entity entity) {
     const auto graph = EditorGraph(r, panel);
-    // The page's selected nodes, sorted.
     auto selection = GraphItems(r, graph);
     std::erase_if(selection, [&](auto e) { return !r.any_of<Selected, BoneSelection>(e); });
     if (entity != state::Document && r.all_of<SubgraphItems>(entity)) {

@@ -13,12 +13,10 @@
 #include <ranges>
 
 namespace {
-// The corner classification that the edits gathering at one lane step share, planned once.
 struct SharedClasses {
     CornerClassBatch Batch;
     bool Planned{};
 };
-// A sharpness edit's work between its submits.
 struct SharpnessWork {
     uint32_t StoreId;
     EditSharpnessOperation Operation;
@@ -31,21 +29,19 @@ struct SharpnessWork {
     std::shared_ptr<SharedClasses> Classes{};
     std::function<void(std::optional<SharpnessOperationChange>)> Then;
 };
-// A lane's request in the classification that the edits gathering at one lane step share.
 struct ClassifyEntry {
     MeshStore::CornerClassRequest Request;
     SharpnessWork *Work;
 };
-// Records the classification of the work's vertices with those of the other pending lanes' edits at the same step, in one batch every gathered work shares.
 void GatherClassification(state::Registry &r, mtl::ComputeChain &chain, SharpnessWork &work, const MeshStore::CornerClassRequest &request) {
-    // The job's block sets take a word per corner block it reaches at most.
+    // Reserve up to one word per affected corner block.
     chain.Gather(&GetMeshPipelines(r)[MeshPass::CornerClassificationCount], std::vector{ClassifyEntry{request, &work}}, 2u * uint64_t(request.Incoming) + 64u, [&r, &chain](std::vector<ClassifyEntry> entries) {
         const auto requests = entries | std::views::transform(&ClassifyEntry::Request) | std::ranges::to<std::vector>();
         const auto batch = std::make_shared<SharedClasses>(r.Resources.get<MeshStore>().EncodeCornerClassification(r, chain, requests));
         for (const auto &gathered : entries) gathered.Work->Classes = batch;
     });
 }
-// Records the derive of the edited vertices' corner classification, triangles and normals once their face neighborhood completes, then the bounds, and calls the work's `Then` once those complete.
+// Derive corner classification, triangles and normals after neighborhood expansion and call `Then` after bounds.
 void RecordFaceNeighborhood(state::Registry &r, mtl::ComputeChain &chain, std::shared_ptr<SharpnessWork> work, ClosureSeed vertices) {
     chain.Lane(work->StoreId, [&] {
         work->Neighborhood = EncodeVertexClosure(r, chain, work->StoreId, vertices);
@@ -63,7 +59,7 @@ void RecordFaceNeighborhood(state::Registry &r, mtl::ComputeChain &chain, std::s
         chain.AfterSubmit([&r, &chain, work] {
             const auto id = work->StoreId;
             const auto &neighborhood = work->Neighborhood;
-            // The first gathered edit to continue plans the shared classification, before any of them records the normals that read it.
+            // Plan classification once before any participating edit derives normals.
             if (!std::exchange(work->Classes->Planned, true)) r.Resources.get<MeshStore>().PlanCornerClassification(r, chain, work->Classes->Batch);
             chain.Lane(id, [&] {
                 work->Change.Triangles.Finish(chain);
@@ -82,7 +78,6 @@ void RecordFaceNeighborhood(state::Registry &r, mtl::ComputeChain &chain, std::s
         });
     });
 }
-// Records the edit of the record's selection from the source element domain, where a vertex edit sets `vertex_edges`.
 void RecordSharpnessEdit(state::Registry &r, mtl::ComputeChain &chain, uint32_t id, EditSharpnessOperation operation, Element source, bool value, float angle, const GeometrySelection *selection, std::span<const uint32_t> vertex_edges, std::function<void(std::optional<SharpnessOperationChange>)> then) {
     auto &meshes = r.Resources.get<MeshStore>();
     const auto &pipelines = GetMeshPipelines(r);
@@ -130,7 +125,7 @@ void RecordSharpnessEdit(state::Registry &r, mtl::ComputeChain &chain, uint32_t 
         const auto id = work->StoreId;
         const auto source = work->Source;
         const auto &selection = work->Selection;
-        // The closures record after the sharpness writes, and the next submit commits both.
+        // Submit sharpness writes and closures together.
         const uint32_t count = source != Element::None             ? pc.SelectedCount :
             work->Operation == EditSharpnessOperation::SetAllFaces ? pc.FaceCount :
                                                                      std::max(pc.EdgeCount, pc.FaceCount);
@@ -170,7 +165,6 @@ void RecordSharpness(state::Registry &r, mtl::ComputeChain &chain, const Sharpne
     const SelectedHandles selection{meshes, id, target.Selection};
     if (!Mesh{meshes, id}.FaceCount() || (source != Element::None && selection->Get(source).empty())) return then({});
     if (operation != EditSharpnessOperation::SetVertexEdges) return RecordSharpnessEdit(r, chain, id, operation, source, value, angle, &*selection, {}, std::move(then));
-    // A vertex edit sets the edges at its vertices, which read on the chain.
     RecordVertexEdges(meshes, GetMeshPipelines(r), chain, id, selection->Vertices, [&r, &chain, id, operation, source, value, angle, selected = *selection, then = std::move(then)](Gathered<VertexEdge> edges) mutable {
         std::vector<uint32_t> vertex_edges;
         for (const auto &edge : edges.Items) vertex_edges.push_back(edge.Edge);

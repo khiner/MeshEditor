@@ -17,20 +17,18 @@
 #include <expected>
 #include <variant>
 
-// A USD stage read into the meters and Y up of MeshEditor's scene, before any document write.
-// With C the stage's scale (`metersPerUnit`) times its up-axis rotation, each local transform M is C M C⁻¹ and each point is C p.
+// For meter scale and Y-up rotation combined as C, import transforms as C M C⁻¹ and points as C p.
 namespace usd {
 using numeric::vec2, numeric::vec3, numeric::vec4;
 
 inline constexpr uint32_t NoIndex{~0u};
 
-// The material slot of a mesh's faces or a shape: the bound Material prim, none for an unbound gprim, and its sides.
 struct MaterialSlot {
     ShadingOpinions Opinions;
     bool DoubleSided;
-    // The constant displayColor and displayOpacity of an unbound gprim, which its generated material takes, or the primvar fallback.
+    // Use constant displayColor and displayOpacity or fallback values for generated materials.
     vec4 DisplayColor{DisplayColorFallback};
-    bool Translucent{false}; // An unbound gprim's vertex opacity is below one somewhere
+    bool Translucent{false}; // At least one vertex of an unbound gprim has opacity below one.
 };
 
 inline const std::string &AllMaterialPath(const MaterialSlot &slot) {
@@ -42,7 +40,7 @@ inline const std::string &FullMaterialPath(const MaterialSlot &slot) {
     return full && !full->empty() ? *full : AllMaterialPath(slot);
 }
 
-// A two-component primvar a bound material can read as a texture coordinate set, in its domain, with v unflipped.
+// Preserve each two-component primvar's domain and original V.
 struct Texcoords {
     std::string Name;
     bool Role{false}; // Typed as texture coordinates
@@ -57,19 +55,18 @@ enum class MeshKind : uint8_t {
 };
 struct Subdivision {
     SubdivisionRules Rules;
-    std::vector<std::array<uint32_t, 2>> CreaseEdges; // Vertex pairs
-    std::vector<float> CreaseSharpness; // By crease edge
-    uint32_t Levels{}; // The levels the mesh's Subdivision Surface refines by
+    std::vector<std::array<uint32_t, 2>> CreaseEdges;
+    std::vector<float> CreaseSharpness;
+    uint32_t Levels{};
 };
-// A Mesh, BasisCurves or Points gprim converted to MeshEditor's frame, winding and domains.
 struct SceneMesh {
-    std::string Path; // The gprim's
+    std::string Path;
     MeshData Data;
-    MeshAttributes Attrs; // Normals, Colors0 and named attributes, with texture coordinate sets in Texcoords
+    MeshAttributes Attrs;
     std::vector<Texcoords> Texcoords;
     std::vector<uint32_t> FaceSlots; // Slot by face, empty with one slot
     std::vector<MaterialSlot> Slots;
-    std::vector<std::string> SubsetNames; // Binding sites after slot zero, which is the gprim itself
+    std::vector<std::string> SubsetNames; // Subset bindings follow slot zero for the gprim.
     std::optional<Subdivision> Subdivision;
     uint32_t Skin{NoIndex}, BlendShapes{NoIndex}; // In the scene's animation
     MeshKind Kind{MeshKind::Polygons};
@@ -84,42 +81,38 @@ enum class ShapeType : uint8_t {
     Capsule,
     Plane,
 };
-// A UsdGeom intrinsic shape, along the axis of its prim.
 struct Shape {
     ShapeType Type;
     float Size{}, Radius{}, Height{}, Width{}, Length{}; // In meters
     std::optional<float> TopRadius{}; // A Cylinder_1 or Capsule_1 radius at the axis's positive end, in meters
-    // The prim-space direction of the generator's X, Y and Z axes, whose Y is the shape's axis.
+    // Generator basis in prim space with Y along the shape axis.
     std::array<vec3, 3> Orientation{vec3{1, 0, 0}, vec3{0, 1, 0}, vec3{0, 0, 1}};
     MaterialSlot Slot;
 };
 
-// A light's link collection over the scene's nodes.
-// A node is in it by the rule of the nearest of itself and its ancestors that has one, or by IncludeRoot when none has.
+// Use the nearest node or ancestor rule for light links and IncludeRoot otherwise.
 struct Link {
     bool IncludeRoot{true};
-    std::vector<std::pair<uint32_t, bool>> Rules; // By node, whether the node and its descendants without a nearer rule are in the collection
+    std::vector<std::pair<uint32_t, bool>> Rules;
 
     bool operator==(const Link &) const = default;
 };
-// A UsdLux light in MeshEditor's units, with its link collections.
 struct Light {
     SceneLight Value;
-    Link LightLink, ShadowLink; // The nodes it illuminates and the nodes that cast its shadows
+    Link LightLink, ShadowLink;
 };
-// A DomeLight: its latlong texture file, else a constant color, scaled by its intensity.
+// Use the dome's latlong texture or constant color scaled by intensity.
 struct Dome {
     std::string File; // Resolved
     std::string ColorSpace; // The texture's source encoding
     HeldImage Image;
     vec3 Color;
     float Intensity;
-    mat3 Environment; // Takes a world direction to the direction MeshEditor's equirectangular lookup reads the texture at
-    Link ShadowLink; // The nodes that block its light
+    mat3 Environment; // World to equirectangular lookup direction
+    Link ShadowLink;
     KeptPrims Kept;
 };
 
-// A native instance of a prototype.
 struct Instance {
     uint32_t Prototype;
 };
@@ -133,30 +126,28 @@ struct PointInstancer {
     std::vector<InstancerPoints> Points; // By prototype with any visible instance
 };
 
-// A Skeleton prim.
 struct Skeleton {
     uint32_t Index; // In the scene animation's skeletons
 };
 
 using NodeContent = std::variant<std::monostate, uint32_t /*SceneMesh index*/, Shape, CameraLens, Light, Instance, PointInstancer, Skeleton>;
 
-// A prim the scene holds.
 struct SceneNode {
     std::string Path, Name;
     uint32_t Parent{NoIndex};
-    uint32_t Prototype{NoIndex}; // The prototype it belongs to, or none in the scene
+    uint32_t Prototype{NoIndex}; // NoIndex outside prototypes
     mat4 Transform; // Local, in its parent's space
-    std::optional<::Transform> Ops; // The local transform read from its operations' values, which the object takes in place of the matrix's decomposition
-    bool Invisible{false}; // Authored invisible, which hides its descendants too
-    bool Dropped{false}; // A skeleton that only carries blend shape weights, or an ancestor of a read's root, which loads as no object
+    std::optional<::Transform> Ops; // Prefer explicit local operations to matrix decomposition.
+    bool Invisible{false}; // Hide descendants too.
+    bool Dropped{false}; // Skip imported ancestors and weight-only skeletons during object creation.
     NodeContent Content;
     std::string GprimPath; // A mesh prim path when a mesh is part of its parent node
     std::vector<MaterialSlot> SharedSlots;
     std::string GeometrySource;
-    KeptPrims Kept{}; // Of the prim and the prims its node holds
+    KeptPrims Kept{}; // Unmapped data for all prims on this node
 };
 
-// The prims a native instance or a point instancer copies, whose nodes are the roots of one scene subgraph.
+// Prototype roots form one scene subgraph for native and point instances.
 struct ScenePrototype {
     std::string Path, Name, InstancePath;
     std::vector<uint32_t> Roots;
@@ -171,7 +162,7 @@ struct Scene {
     ScenePhysics Physics;
     std::vector<SceneSound> Sounds;
     SceneVariants Variants;
-    std::vector<std::string> Problems; // What the import leaves out or changes, one line each
+    std::vector<std::string> Problems; // One entry per omission or conversion
 };
 
 inline std::span<const MaterialSlot> MaterialSlotsOf(const Scene &scene, const SceneNode &node) {
@@ -181,8 +172,7 @@ inline std::span<const MaterialSlot> MaterialSlotsOf(const Scene &scene, const S
     return {};
 }
 
-// The scene of a stage, reading arrays on the calling thread, the stage's, and converting them on workers.
-// A read below a root reads the prims at and below it, with each ancestor a dropped node that parents the root's node.
-// Fails when the stage holds nothing to import.
+// Call on the stage thread to import a subtree with ancestor nodes marked dropped.
+// Fail if the stage contains nothing to import.
 std::expected<Scene, std::string> ReadScene(const Stage &, std::string_view root = {});
 } // namespace usd

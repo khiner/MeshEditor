@@ -12,37 +12,32 @@ class SamplerState;
 } // namespace MTL
 
 namespace mtl {
-// Tier-2 argument buffer mirroring the shader BindlessSet.
-// Every resource it references is resident on the queue.
-// The texture table maps pages as slots past its end are allocated, at an address that stays fixed.
+// Tier-2 argument buffer matching shader BindlessSet with all references resident on the queue.
+// Map new texture table pages at a fixed base address as slots grow.
 struct BindlessSet {
     explicit BindlessSet(const Context &);
     ~BindlessSet();
     BindlessSet(const BindlessSet &);
     BindlessSet(BindlessSet &&) noexcept;
 
-    // The lowest free slot of the type.
     uint32_t Allocate(SlotType);
     uint32_t TryAllocate(SlotType); // InvalidSlot on capacity exhaustion, and no reservation remains.
-    // Re-acquires a slot that restored state holds, or returns false for one already held.
+    // Restore a slot or return false if already allocated.
     bool Reserve(TypedSlot);
     void Release(TypedSlot);
-    // Releases every slot of the type.
     void Clear(SlotType);
 
     void SetBuffer(uint32_t slot, MTL::Buffer *, uint64_t offset = 0);
     void SetTexture(uint32_t slot, MTL::Texture *);
-    // Sets the texture slot's views without and with sRGB decoding, where a null view reads no texture.
+    // Bind raw and sRGB views or null for a missing texture.
     void SetTextureViews(uint32_t slot, MTL::Texture *linear, MTL::Texture *srgb);
     void SetSampler(TypedSlot, MTL::Texture *, MTL::SamplerState *);
-    // Sets the sampler of the packed sampling state.
     void SetSamplerState(uint32_t sampling, MTL::SamplerState *);
 
     MTL::Buffer *Table() const { return ArgumentBuffer.get(); }
 
 private:
     ::BindlessSet &Entries() const;
-    // Maps the texture table's pages through the slot.
     void Cover(TypedSlot);
 
     const Context &Ctx;
@@ -51,8 +46,7 @@ private:
     std::array<RangeAllocator, SlotTypeCount> Allocators;
 };
 
-// Slots allocated from one set and released together when the owner goes away.
-// A move hands the slots to the destination.
+// Release slots together on destruction and transfer ownership on move.
 struct SlotOwner {
     explicit SlotOwner(BindlessSet &slots) : Slots(&slots) {}
     SlotOwner(SlotOwner &&other) noexcept : Slots(other.Slots), Owned(std::exchange(other.Owned, {})) {}

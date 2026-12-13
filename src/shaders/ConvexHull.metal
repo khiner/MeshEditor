@@ -3,17 +3,15 @@
 #pragma METAL fp contract(off)
 
 // Quickhull over point sets in rounds.
-// The lowest proposing apex of each set always inserts, so every open set grows each round.
+// Insert at least the lowest proposing apex per open set each round.
 #include "ConnectivityRead.metal"
 #include "OrderedFloat.metal"
 #include "gpu/ConvexHull.h"
 
-// A hull kernel's thread `index`, the bindless set and the job.
 #define HULL_ARGS(index) uint index [[thread_position_in_grid]], device const BindlessSet &b [[buffer(BufferIndex_Bindless)]], constant HullJob &job [[buffer(BufferIndex_PushConstants)]]
-// Declares a hull kernel's scratch runs.
 #define HULL_CONTEXT const JobRuns ctx{BindlessBufferMutable(uint, b, job.Scratch)}
 
-// The set holding point p among sets ordered by first point.
+// Locate p in sets sorted by first point.
 template<typename Sets> inline uint SetContaining(Sets sets, uint count, uint p) {
     return PartitionPoint(count, [&](uint k) { return sets[k].First <= p; }) - 1u;
 }
@@ -35,7 +33,7 @@ inline float Height(HullFace face, float3 p) {
     return dot(plane.xyz, p) - plane.w;
 }
 inline bool Outside(HullFace face, float3 p) { return Height(face, p) > face.Tolerance; }
-// A face that p lies on within tolerance also counts as seen, so nearly coplanar neighbors cannot pinch the horizon.
+// Include faces within tolerance of p to prevent nearly coplanar faces from splitting the horizon.
 inline bool Sees(HullFace face, float3 p) { return Height(face, p) > -face.Tolerance; }
 inline void ClearRound(thread HullFace &face) {
     face.ApexHeight = 0u;
@@ -70,7 +68,7 @@ kernel void HullGather(JOB_TABLE_ARGS(HullPointsJob)) {
     HullPositions(b, pc)[i] = packed_float3(VertexPosition(b, pc, pc.First, handle));
 }
 
-// Each set's pairwise sums of its first record's listed vertices with its second record's, in the first's space.
+// Form pairwise vertex sums in the first record's space.
 kernel void HullSums(JOB_TABLE_ARGS(HullPointsJob)) {
     JOB_THREAD(pc, p);
     if (p >= pc.Count) return;
@@ -82,7 +80,7 @@ kernel void HullSums(JOB_TABLE_ARGS(HullPointsJob)) {
     HullPositions(b, pc)[p] = packed_float3(VertexPosition(b, pc, pc.First, a) + pc.SecondSign * VertexPosition(b, pc, pc.Second, c) + float3(pc.SecondOffset));
 }
 
-// A point's distance in a seed stage: squared from its set's first point, from the line through the first two seeds, or from the plane through three.
+// Measure squared distance to the first point, two-seed line or three-seed plane by stage.
 inline float SeedDistance(HullPoints points, HullSet set, uint stage, float3 p) {
     const float3 a = points.Position(set.First);
     if (stage == 0u) return distance_squared(p, a);
@@ -101,7 +99,7 @@ kernel void HullSeedMax(HULL_ARGS(p)) {
     atomic_fetch_max_explicit(AtomicWord(&points.Sets[s].Best[job.Stage]), OrderedBits(SeedDistance(points, set, job.Stage, points.Position(p))), memory_order_relaxed);
 }
 
-// The lowest point at each set's farthest distance becomes the stage's seed.
+// Break distance ties by lowest point index.
 kernel void HullSeedElect(HULL_ARGS(p)) {
     HULL_CONTEXT;
     if (p >= job.Points) return;
@@ -112,9 +110,8 @@ kernel void HullSeedElect(HULL_ARGS(p)) {
     atomic_fetch_min_explicit(AtomicWord(&points.Sets[s].Seed[job.Stage]), p, memory_order_relaxed);
 }
 
-// A set whose points lie within the flat tolerance of the seed plane is planar.
-// A planar set lifts an apex over its first point by its extent as the fourth seed, or is flat when its seeds lie on a line.
-// A set without a hull writes degenerate faces its first round compacts away.
+// For planar sets, lift the fourth seed by the set extent above the first point unless the seeds are collinear.
+// Emit degenerate faces for empty hulls and compact them out in round one.
 kernel void HullSeedFaces(HULL_ARGS(s)) {
     HULL_CONTEXT;
     if (s >= job.Sets) return;
@@ -174,7 +171,7 @@ kernel void HullPropose(HULL_ARGS(p)) {
     atomic_fetch_max_explicit(AtomicWord(&faces[f].ApexHeight), OrderedBits(Height(faces[f], points.Position(p))), memory_order_relaxed);
 }
 
-// The lowest point at its face's farthest height becomes the face's apex, and each set records its lowest proposing face.
+// Break height ties by lowest point index and track the lowest proposing face per set.
 kernel void HullElect(HULL_ARGS(p)) {
     HULL_CONTEXT;
     if (p >= job.Points) return;
@@ -187,7 +184,7 @@ kernel void HullElect(HULL_ARGS(p)) {
     atomic_fetch_min_explicit(AtomicWord(&points.Sets[faces[f].Set].Lowest), f, memory_order_relaxed);
 }
 
-// The most faces a proposing face other than its set's lowest claims.
+// Maximum claimed faces per proposal except the lowest in each set
 constant uint HullClaimCapacity = 64u;
 
 inline bool Holds(thread const uint *faces, uint count, uint f) {
@@ -197,10 +194,9 @@ inline bool Holds(thread const uint *faces, uint count, uint f) {
     return false;
 }
 
-// Each proposing face claims the region of faces its apex sees connected to it, and each face keeps its lowest claim.
-// The lowest proposing face of each set holds every face it claims, so it links its worklist through them and claims its whole region.
-// Every other proposing face claims its region in breadth-first order, and stops unaccepted at the face of a lower proposal or past the capacity.
-// Each claimed region, and so each face's lowest claim, follows from the round's faces and apexes alone.
+// Assign each face to the lowest proposal with a connected region visible from its apex.
+// Use face links for the lowest proposal's worklist because its claims are permanent.
+// Search other regions breadth-first and reject on a lower proposal or capacity overflow.
 kernel void HullClaim(HULL_ARGS(f)) {
     HULL_CONTEXT;
     if (f >= job.Faces) return;
@@ -245,8 +241,8 @@ kernel void HullClaim(HULL_ARGS(f)) {
     faces[f].Accepted = 1u;
 }
 
-// An apex is accepted when it claimed its whole region, holds its own face, and no face it holds neighbors a lower claim.
-// Accepted regions are then exact and share no edge, so their cones match sequential insertions.
+// Accept a complete region owning its proposing face only if no adjacent face has a lower claim.
+// Edge-disjoint accepted regions produce the same cones as sequential insertions.
 kernel void HullAccept(HULL_ARGS(g)) {
     HULL_CONTEXT;
     if (g >= job.Faces) return;
@@ -266,7 +262,7 @@ kernel void HullAccept(HULL_ARGS(g)) {
 
 inline uint SlotOf(uint3 values, uint value) { return values.x == value ? 0u : values.y == value ? 1u : 2u; }
 
-// The number of horizon edges of apex k's region leaving vertex v, rotating around v from edge m of region face c.
+// Count outgoing horizon edges around v from edge m of region face c.
 inline uint Exits(device const HullFace *faces, uint k, uint v, uint c, uint m, uint cap) {
     const uint start = c;
     uint exits = 0u;
@@ -280,8 +276,8 @@ inline uint Exits(device const HullFace *faces, uint k, uint v, uint c, uint m, 
     return exits;
 }
 
-// Each face held by an accepted apex dies and emits a new face per horizon edge, and every other face of an open set survives.
-// A horizon that leaves one of its vertices twice is not one simple loop, and its set is abandoned.
+// Replace faces in accepted regions with one new face per horizon edge.
+// Reject the set if a horizon visits any vertex twice.
 kernel void HullHorizons(HULL_ARGS(g)) {
     HULL_CONTEXT;
     if (g > job.Faces) return;
@@ -310,7 +306,7 @@ kernel void HullHorizons(HULL_ARGS(g)) {
     new_count[g] = count;
 }
 
-// The next index of the new face over horizon edge m of dying face c: after the survivors, at its face's first new face plus the horizon edges before it.
+// After surviving faces, index new faces by the first new index for c plus earlier horizon edges.
 inline uint NewFaceOf(device const HullFace *faces, device const uint *new_first, uint survivors, uint c, uint m) {
     const uint k = faces[c].Claim;
     const uint3 across = uint3(faces[c].Across);
@@ -318,7 +314,7 @@ inline uint NewFaceOf(device const HullFace *faces, device const uint *new_first
     for (uint j = 0u; j < m; ++j) ordinal += faces[across[j]].Claim != k ? 1u : 0u;
     return survivors + new_first[c] + ordinal;
 }
-// The next index of the new face over the horizon edge of apex k's region leaving vertex v, or arriving at v when `arriving`.
+// Use arriving to select the incoming horizon edge at v in place of the outgoing edge.
 inline uint Fan(device const HullFace *faces, device const uint *new_first, uint survivors, uint k, uint v, uint c, uint m, uint cap, bool arriving) {
     for (uint n = 0u; n <= cap; ++n) {
         const uint a = uint3(faces[c].Across)[m];
@@ -329,7 +325,7 @@ inline uint Fan(device const HullFace *faces, device const uint *new_first, uint
     return InvalidOffset;
 }
 
-// Each surviving face moves to its compact next index, with a neighbor that dies replaced by the new face over their shared edge, and its round state cleared.
+// Compact surviving faces, reset round state and redirect links across horizon edges to new neighbors.
 kernel void HullScatter(HULL_ARGS(f)) {
     HULL_CONTEXT;
     if (f >= job.Faces) return;
@@ -351,7 +347,7 @@ kernel void HullScatter(HULL_ARGS(f)) {
     ctx.Run<HullFace>(job.Next)[survivor[f]] = face;
 }
 
-// Each dying face emits a new face from each of its horizon edges to its apex, linked to the survivor across the edge and to the cone faces on either side.
+// Join each horizon edge to its apex and link the survivor and adjacent cone faces.
 kernel void HullEmit(HULL_ARGS(g)) {
     HULL_CONTEXT;
     if (g >= job.Faces) return;
@@ -376,8 +372,8 @@ kernel void HullEmit(HULL_ARGS(g)) {
     }
 }
 
-// A point of a flat or abandoned set is inside, and a point on a surviving face moves with it to its compact index.
-// A point whose face died joins the first cone face of its apex that it lies outside of, or is inside.
+// Treat flat or abandoned sets as interior and update surviving face indices after compaction.
+// Reassign points from replaced faces to the first excluding cone face or mark them inside.
 // In the first round every point joins the first seed face it lies outside of.
 kernel void HullAssign(HULL_ARGS(p)) {
     HULL_CONTEXT;

@@ -16,7 +16,7 @@ void PrepareMeshletOwners(state::Registry &r, MeshStore::Record &owner, uint32_t
         }
         return uint32_t(entries.size());
     });
-    // The record's first owners start every element without one, and a block gains its first owner unless an entry there already names a cluster.
+    // Initialize elements without owners and count each block on its first cluster assignment.
     const bool fresh = !layer.Count;
     if (fresh) {
         owners.Cover(layer, bound);
@@ -82,7 +82,7 @@ void RetireMeshletOwners(state::Registry &r, MeshStore::Record &owner, std::span
                 i = end;
                 continue;
             }
-            // Only entries still naming a retired cluster clear, so replacement owners stay intact, and a block left without an owner leaves the count.
+            // Clear only entries still referencing retired clusters and stop counting a block on its last removal.
             const auto values = owners.Edit(range, {block * MeshElementBlockSize, MeshElementBlockSize});
             const auto owned = [&] { return std::ranges::any_of(values, [](uint32_t value) { return value != InvalidOffset; }); };
             const bool held = owned();

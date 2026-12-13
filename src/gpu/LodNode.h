@@ -3,9 +3,9 @@
 #include "gpu/Types.h"
 
 // Conservative bounds and maximum group error over a subtree.
-// A leaf lists its MeshletCount clusters as the run of member handles from Members, and InvalidOffset lists none.
-// An internal node names its children as the run of node handles from ChildOffset.
-// FirstMeshlet is construction metadata, not the live draw address mapping.
+// Leaves list MeshletCount consecutive handles from Members, or InvalidOffset for an empty list.
+// Internal nodes list child handles from ChildOffset.
+// Use FirstMeshlet only during construction.
 struct LodNode {
     vec3 Center DEFAULT();
     float Radius DEFAULT();
