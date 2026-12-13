@@ -986,20 +986,6 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                     PopStyleVar();
                 }
 
-                if (!WorkbenchShading(current_mode)) {
-                    SeparatorText("Shadows");
-                    auto shadow_edit = ui::Edit{r, viewport}.Sub<&ViewportDisplay::Shadows>();
-                    ui::DrawFields<ShadowSettings>(shadow_edit);
-                    SeparatorText("Ray tracing");
-                    auto ray_edit = ui::Edit{r, viewport}.Sub<&ViewportDisplay::RayTracing>();
-                    ui::DrawFields<RayTracingSettings, &RayTracingSettings::FastGiDistance, &RayTracingSettings::FastGiThickness, &RayTracingSettings::FastGiResolution, &RayTracingSettings::RefinementFrames>(ray_edit);
-                    if (settings.RayTracing.Denoise) ray_edit.Draw<&RayTracingSettings::RefinementFrames>();
-                    if (settings.RayTracing.Diffuse == DiffuseLighting::FastGI) {
-                        ray_edit.Draw<&RayTracingSettings::FastGiResolution>();
-                        ray_edit.Draw<&RayTracingSettings::FastGiDistance>();
-                        ray_edit.Draw<&RayTracingSettings::FastGiThickness>();
-                    }
-                }
                 if (current_mode == ViewportShadingMode::MaterialPreview) {
                     SeparatorText("Material Preview lighting");
                     render_pbr_controls.template operator()<MaterialPreviewLighting>("MatPreviewLighting");
@@ -1168,7 +1154,12 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                 frame.OverlayControlsHovered = true;
                 TextUnformatted("Viewport overlays");
                 Separator();
-                ui::DrawFields<ViewportOverlays>(ui::Edit{r, viewport}.Sub<&ViewportDisplay::Overlays>());
+                ui::Edit edit{r, viewport};
+                ui::DrawFields<ViewportOverlays>(edit.Sub<&ViewportDisplay::Overlays>());
+                if (!SelectedIn(r).empty()) {
+                    edit.Section<&ViewportDisplay::Selection>();
+                    ui::DrawFields<SelectionOverlays>(edit.Sub<&ViewportDisplay::Selection>());
+                }
                 EndPopup();
             }
             PopStyleVar();

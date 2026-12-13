@@ -31,7 +31,6 @@
 #include "ui/GoTo.h"
 #include "ui/ItemList.h"
 #include "usd/Kept.h"
-#include "viewport/FrameState.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/RenderExtent.h"
 #include "viewport/ViewCameraOps.h"
@@ -705,23 +704,43 @@ void RenderControls(state::Registry &r) {
             const auto viewport = FindActiveViewport(r);
             ui::Edit f{r, viewport};
             const auto &settings = r.get<const ViewportDisplay>(viewport);
-            if (CollapsingHeader("Motion blur")) {
-                if (bool enabled = settings.MotionBlur.has_value(); Checkbox("Enabled", &enabled)) {
-                    f.Set<&ViewportDisplay::MotionBlur>(enabled ? std::optional{MotionBlur{}} : std::optional<MotionBlur>{});
-                }
-                if (settings.MotionBlur) {
-                    MotionBlur mb = *settings.MotionBlur;
-                    bool changed = false;
-                    ui::DrawFields<MotionBlur>(ui::ValueEdit{mb, changed});
-                    if (changed) f.Set<&ViewportDisplay::MotionBlur>(std::optional{mb});
-                }
-            }
-            // Update engine-only flags outside Apply because replay excludes them.
-            if (Button("Recompile shaders")) r.Resources.get<FrameState>().RecompileShaders = true;
+            if (r.view<const Viewport>().size() > 1) Text("Active viewport: %s", GetName(r, viewport).c_str());
+            if (WorkbenchShading(settings.ViewportShading)) TextWrapped("Use Material Preview or Rendered shading to see ray tracing and shadows.");
 
-            if (!SelectedIn(r).empty()) {
-                f.Section<&ViewportDisplay::Selection>();
-                ui::DrawFields<SelectionOverlays>(f.Sub<&ViewportDisplay::Selection>());
+            auto rays = f.Sub<&ViewportDisplay::RayTracing>();
+            rays.Draw<&RayTracingSettings::Enabled>("##RayTracing");
+            SameLine();
+            if (TreeNodeEx("Ray tracing", ImGuiTreeNodeFlags_Framed)) {
+                ui::DrawFields<RayTracingSettings, &RayTracingSettings::Enabled, &RayTracingSettings::FastGiDistance, &RayTracingSettings::FastGiThickness, &RayTracingSettings::FastGiResolution, &RayTracingSettings::RefinementFrames>(rays);
+                if (settings.RayTracing.Denoise) rays.Draw<&RayTracingSettings::RefinementFrames>();
+                if (settings.RayTracing.Diffuse == DiffuseLighting::FastGI) {
+                    rays.Draw<&RayTracingSettings::FastGiResolution>();
+                    rays.Draw<&RayTracingSettings::FastGiDistance>();
+                    rays.Draw<&RayTracingSettings::FastGiThickness>();
+                }
+                TreePop();
+            }
+
+            auto shadows = f.Sub<&ViewportDisplay::Shadows>();
+            shadows.Draw<&ShadowSettings::Enabled>("##Shadows");
+            SameLine();
+            if (TreeNodeEx("Shadows", ImGuiTreeNodeFlags_Framed)) {
+                ui::DrawFields<ShadowSettings, &ShadowSettings::Enabled>(shadows);
+                TreePop();
+            }
+
+            if (bool enabled = settings.MotionBlur.has_value(); Checkbox("##MotionBlur", &enabled)) {
+                f.Set<&ViewportDisplay::MotionBlur>(enabled ? std::optional{MotionBlur{}} : std::optional<MotionBlur>{});
+            }
+            SameLine();
+            if (TreeNodeEx("Motion blur", ImGuiTreeNodeFlags_Framed)) {
+                BeginDisabled(!settings.MotionBlur);
+                auto mb = settings.MotionBlur.value_or(MotionBlur{});
+                bool changed = false;
+                ui::DrawFields<MotionBlur>(ui::ValueEdit{mb, changed});
+                if (changed) f.Set<&ViewportDisplay::MotionBlur>(std::optional{mb});
+                EndDisabled();
+                TreePop();
             }
             EndTabItem();
         }

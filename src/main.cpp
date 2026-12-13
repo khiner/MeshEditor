@@ -473,6 +473,8 @@ void RenderDebugPanel(state::Registry &r, const mtl::Context &ctx, CA::MetalLaye
                 EndTabItem();
             }
             if (BeginTabItem("Engine")) {
+                // Update engine-only flags outside Apply because replay excludes them.
+                if (Button("Recompile shaders")) r.Resources.get<FrameState>().RecompileShaders = true;
                 SeparatorText("Buffer memory");
                 TextUnformatted(DebugBufferHeapUsage(r).c_str());
                 EndTabItem();
