@@ -861,11 +861,13 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         }
         PopStyleVar();
 
+        float menu_x = mode_right + gap * 2.f;
         const auto header_menu = [&](const char *name, auto items) {
-            SetCursorScreenPos({mode_right + gap * 2.f, mode_min.y});
+            SetCursorScreenPos({menu_x, mode_min.y});
             PushStyleColor(ImGuiCol_Button, 0);
             if (Button(name, {0, header_button_size.y})) OpenPopup(name);
             PopStyleColor();
+            menu_x = GetItemRectMax().x;
             SetNextWindowPos({GetItemRectMin().x, header_max.y});
             PushStyleVar(ImGuiStyleVar_WindowPadding, {8, 8});
             if (BeginPopup(name)) {
@@ -875,7 +877,22 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
             }
             PopStyleVar();
         };
-        if (scope.Mode == InteractionMode::Object) header_menu("Object", [&] { DrawObjectMenu(r); });
+        if (scope.Mode == InteractionMode::Object) {
+            header_menu("Add", [] {
+                if (BeginMenu("Mesh")) {
+                    for (const auto &[label, parameters] : primitive::Presets) {
+                        if (MenuItem(label)) action::Emit(action::object::AddMeshPrimitive{parameters, std::make_unique<MeshObjectCreateInfo>()});
+                    }
+                    EndMenu();
+                }
+                Separator();
+                if (MenuItem("Empty")) action::Emit(action::object::AddEmpty{std::make_unique<ObjectCreateInfo>()});
+                if (MenuItem("Armature")) action::Emit(action::object::AddArmature{std::make_unique<ObjectCreateInfo>()});
+                if (MenuItem("Camera")) action::Emit(action::object::AddCamera{.Info = std::make_unique<ObjectCreateInfo>()});
+                if (MenuItem("Light")) action::Emit(action::object::AddLight{std::make_unique<ObjectCreateInfo>()});
+            });
+            header_menu("Object", [&] { DrawObjectMenu(r); });
+        }
         if (scope.Mode == InteractionMode::Pose) {
             header_menu("Pose", [&] {
                 if (!BeginMenu("Clear Transform", !r.view<const BoneSelection>().empty())) return;

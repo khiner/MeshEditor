@@ -681,22 +681,6 @@ void RenderControls(state::Registry &r) {
                 ui::ChoiceCombo("Scene", FrameScene(r), scenes, [&](state::Entity e) { return SceneLabel(r, e); }, [viewport](state::Entity e) { action::Emit(action::view::SetViewportScene{viewport, e}); });
             }
             if (CollapsingHeader("Object tree", ImGuiTreeNodeFlags_DefaultOpen)) RenderObjectTree(r);
-            SeparatorText("");
-            if (CollapsingHeader("Add object")) {
-                for (uint32_t i = 0; i < primitive::Presets.size(); ++i) {
-                    if (i % 4 != 0) SameLine();
-                    const auto &[label, parameters] = primitive::Presets[i];
-                    if (Button(label)) action::Emit(action::object::AddMeshPrimitive{parameters, std::make_unique<MeshObjectCreateInfo>()});
-                }
-                Spacing();
-                if (Button("Empty")) action::Emit(action::object::AddEmpty{std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Select = MeshObjectCreateInfo::SelectBehavior::Exclusive})});
-                SameLine();
-                if (Button("Armature")) action::Emit(action::object::AddArmature{std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Select = MeshObjectCreateInfo::SelectBehavior::Exclusive})});
-                SameLine();
-                if (Button("Camera")) action::Emit(action::object::AddCamera{.Info = std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Select = MeshObjectCreateInfo::SelectBehavior::Exclusive})});
-                SameLine();
-                if (Button("Light")) action::Emit(action::object::AddLight{std::make_unique<ObjectCreateInfo>(ObjectCreateInfo{.Select = MeshObjectCreateInfo::SelectBehavior::Exclusive})});
-            }
             EndTabItem();
         }
 
