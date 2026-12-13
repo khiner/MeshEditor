@@ -146,7 +146,7 @@ state::Entity StoredValue(const state::Registry &r, SceneReference reference) {
     if (const auto *list = ReferenceList(r, reference)) return index < list->size() ? (*list)[index] : state::Null;
     using enum ReferenceKind;
     switch (reference.Kind) {
-        case InstanceSubgraph: return r.get<const Instance>(e).SubgraphEntity;
+        case InstanceSubgraph: return r.get<const Instance>(e).Primary().Subgraph;
         case Parent: return ParentOrNull(r, e);
         case Geometry: return DrawnGeometry(r, e);
         case Skin: return r.get<const ArmatureModifier>(e).ArmatureObjectEntity;
@@ -352,7 +352,9 @@ void Apply(state::Registry &r, const AssignReference &a) {
     switch (a.Reference.Kind) {
         case InstanceSubgraph:
             if (source == state::Null) MakeInstanceUnique(r, e);
-            else if (r.get<const Instance>(e).SubgraphEntity != source) r.replace<Instance>(e, source);
+            else if (r.get<const Instance>(e).Primary().Subgraph != source) {
+                r.patch<Instance>(e, [&](Instance &instance) { instance.Primary() = {source}; });
+            }
             return;
         case Parent:
             if (source == state::Null) object::Apply(r, object::ClearParent{e});

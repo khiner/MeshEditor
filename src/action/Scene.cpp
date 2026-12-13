@@ -12,6 +12,7 @@
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "usd/SceneImport.h"
+#include "usd/Kept.h"
 #include "viewport/ViewportEvents.h"
 #include "viewport/ViewportScene.h"
 
@@ -31,6 +32,21 @@ std::vector<state::Entity> TargetRoots(const state::Registry &r, const Target &t
 void PatchMaterialVariants(state::Registry &r, state::Entity owner, auto &&patch) {
     const auto &materials = r.patch<ObjectMaterialVariants>(owner, patch);
     if (materials.Base.empty() && materials.Sets.empty()) r.remove<ObjectMaterialVariants>(owner);
+}
+
+// Use the same lookup for instance branches and material bindings.
+std::optional<size_t> SetIndex(const auto *data, const std::string &name) {
+    if (!data) return {};
+    const auto it = std::ranges::find_if(data->Sets, [&](const auto &set) { return set.Name == name; });
+    if (it == data->Sets.end()) return {};
+    return it - data->Sets.begin();
+}
+
+state::Entity SelectSource(state::Registry &r, state::Entity owner, const std::string &prim, const std::string &set, const std::string &variant) {
+    const auto selected = usd::SelectVariant(r, owner, prim, set, variant);
+    if (selected) return *selected;
+    Fail(r, std::format("Cannot select variant '{}' of set '{}': {}", variant, set, selected.error()));
+    return state::Null;
 }
 } // namespace
 
@@ -54,60 +70,120 @@ void Apply(state::Registry &r, const Action &action) {
                 if (!image || image->ColorSpace == space || !std::ranges::contains(mx::LinearRec709Spaces(), space)) return;
                 r.patch<ImageLight>(a.Scene, [&](ImageLight &changed) { std::get<EquirectangularImageLight>(changed.Source).ColorSpace = space; });
             },
-            [&](const DefineMaterialVariant &a) {
-                if (!a.Name || !r.all_of<ObjectKind>(a.Owner) || a.Name->Set.empty() || a.Name->Variant.empty()) return;
-                if (!r.all_of<ObjectMaterialVariants>(a.Owner)) {
-                    if (a.Remove) return;
-                    r.emplace<ObjectMaterialVariants>(a.Owner);
+            [&](const DefineVariant &a) {
+                if (!a.Name || !r.all_of<ObjectKind>(a.Owner)) return;
+                const auto &[name, choice, graph] = *a.Name;
+                if (name.empty() || choice.empty()) return;
+                const auto *instance = r.try_get<const Instance>(a.Owner);
+                const auto branch = SetIndex(instance, name), material = SetIndex(r.try_get<const ObjectMaterialVariants>(a.Owner), name);
+                const auto *held = r.try_get<const usd::KeptPrims>(a.Owner);
+                if ((graph == state::Null ? branch : material) || (held && std::ranges::any_of(held->Prims, [&](const auto &p) { return p.second.VariantSets.contains(name); })))
+                    return Fail(r, "This object already has a variant set with that name.");
+                const auto add = [&](auto &sets, auto index, auto value) {
+                    auto &set = index ? sets[*index] : sets.emplace_back(name, graph == state::Null ? "" : choice);
+                    if (!set.Variants.emplace(choice, std::move(value)).second) Fail(r, "This variant name is already in use.");
+                };
+                if (graph == state::Null) {
+                    r.get_or_emplace<ObjectMaterialVariants>(a.Owner);
+                    r.patch<ObjectMaterialVariants>(a.Owner, [&](auto &data) { add(data.Sets, material, MaterialBindings{}); });
+                    return;
                 }
-                PatchMaterialVariants(r, a.Owner, [&](auto &materials) {
-                    auto &sets = materials.Sets;
-                    const auto set = std::ranges::find(sets, a.Name->Set, &MaterialVariantSet::Name);
-                    if (set == sets.end()) {
-                        if (!a.Remove) sets.push_back({.Name = a.Name->Set, .Variants = {{a.Name->Variant, {}}}});
+                if (!instance || (instance->Sets.empty() && graph != instance->Base.Subgraph)) return;
+                if (graph != instance->Primary().Subgraph && !graph::ReferenceAccepts(r, {a.Owner, graph::ReferenceKind::InstanceSubgraph}, graph)) return Fail(r, "Choose a scene subgraph that does not contain this instance.");
+                r.patch<Instance>(a.Owner, [&](Instance &i) { add(i.Sets, branch, i.Sets.empty() ? std::exchange(i.Base, {}) : InstanceBranch{graph}); });
+            },
+            [&](const EditVariant &a) {
+                auto owner = a.Owner;
+                if (!a.Edit || !r.valid(owner)) return;
+                const auto &[path, name, old, rename, replacement] = *a.Edit;
+                const auto valid = [&](const auto &set) {
+                    if (!set.Variants.contains(old)) return false;
+                    if (!rename.empty()) return !set.Variants.contains(rename);
+                    return set.Selection != old || replacement.empty() || (replacement != old && set.Variants.contains(replacement));
+                };
+                const auto edit = [&](auto &set) {
+                    auto entry = set.Variants.extract(old);
+                    if (!rename.empty()) {
+                        entry.key() = rename;
+                        set.Variants.insert(std::move(entry));
+                    }
+                    if (set.Selection == old) set.Selection = rename.empty() ? replacement : rename;
+                    return set.Variants.empty();
+                };
+                if (!path.empty()) {
+                    const auto lookup = [&] {
+                        const auto *data = r.try_get<const usd::KeptPrims>(owner);
+                        return data ? data->FindSet(path, name) : nullptr;
+                    };
+                    const auto *set = lookup();
+                    if (!set || !valid(*set)) return;
+                    if (rename.empty() && set->Selection == old) {
+                        owner = SelectSource(r, owner, path, name, replacement);
+                        if (!r.valid(owner)) return;
+                        set = lookup(); // Switching can replace the object or convert a binding-only set.
+                    }
+                    if (set) {
+                        r.patch<usd::KeptPrims>(owner, [&](auto &data) {
+                            auto &sets = data.Prims.at(path).VariantSets;
+                            auto &held = sets.at(name);
+                            if (rename.empty()) held.Inactive.erase(held.Source(old));
+                            if (edit(held)) sets.erase(name);
+                        });
                         return;
                     }
-                    if (!a.Remove) {
-                        set->Variants.try_emplace(a.Name->Variant);
-                        return;
-                    }
-                    set->Variants.erase(a.Name->Variant);
-                    if (set->Selection == a.Name->Variant) set->Selection.clear();
-                    if (set->Variants.empty()) sets.erase(set);
-                });
+                }
+                const auto *instance = r.try_get<const Instance>(owner);
+                if (const auto i = SetIndex(instance, name)) {
+                    const auto &set = instance->Sets[*i];
+                    if (!valid(set)) return;
+                    const bool removing = rename.empty() && set.Selection == old;
+                    if (removing && set.Variants.size() > 1 && replacement.empty()) return;
+                    const bool restore_base = removing && set.Variants.size() == 1 && *i == 0;
+                    if (restore_base && instance->Sets.size() > 1) return Fail(r, "Remove the additional sets first.");
+                    r.patch<Instance>(owner, [&](Instance &data) {
+                        if (restore_base) data.Base = std::move(data.Sets.front().Selected());
+                        if (edit(data.Sets[*i])) data.Sets.erase(data.Sets.begin() + *i);
+                    });
+                } else {
+                    const auto *materials = r.try_get<const ObjectMaterialVariants>(owner);
+                    const auto index = SetIndex(materials, name);
+                    if (!index || !valid(materials->Sets[*index])) return;
+                    PatchMaterialVariants(r, owner, [&](auto &data) {
+                        if (edit(data.Sets[*index])) data.Sets.erase(data.Sets.begin() + *index);
+                    });
+                }
             },
             [&](const SelectVariant &a) {
                 if (!a.Name || !r.valid(a.Owner)) return;
-                if (!a.Name->Prim.empty()) {
-                    if (const auto selected = usd::SelectVariant(r, a.Owner, a.Name->Prim, a.Name->Set, a.Name->Variant); !selected) Fail(r, std::format("Cannot select variant '{}' of set '{}': {}", a.Name->Variant, a.Name->Set, selected.error()));
+                const auto &[prim, name, variant] = *a.Name;
+                if (!prim.empty()) {
+                    SelectSource(r, a.Owner, prim, name, variant);
                     return;
                 }
-                const auto *materials = r.try_get<const ObjectMaterialVariants>(a.Owner);
-                if (!materials) return;
-                const auto set = std::ranges::find(materials->Sets, a.Name->Set, &MaterialVariantSet::Name);
-                if (set == materials->Sets.end() || (!a.Name->Variant.empty() && !set->Variants.contains(a.Name->Variant))) return;
-                if (set->Selection == a.Name->Variant) return;
-                const auto index = set - materials->Sets.begin();
-                r.patch<ObjectMaterialVariants>(a.Owner, [&](auto &m) { m.Sets[index].Selection = a.Name->Variant; });
+                const auto select = [&]<class T>(const T *data, bool clearable) {
+                    const auto i = SetIndex(data, name);
+                    if (!i) return false;
+                    const auto &set = data->Sets[*i];
+                    if (set.Selection != variant && (variant.empty() ? clearable : set.Variants.contains(variant)))
+                        r.patch<T>(a.Owner, [&](auto &edited) { edited.Sets[*i].Selection = variant; });
+                    return true;
+                };
+                if (!select(r.try_get<const Instance>(a.Owner), false)) select(r.try_get<const ObjectMaterialVariants>(a.Owner), true);
             },
             [&](const BindVariantMaterial &a) {
                 if (!a.Set || !r.all_of<ObjectKind>(a.Owner) || !r.all_of<ObjectGeometry>(a.Object)) return;
                 if (a.Material && *a.Material != state::Null && !r.all_of<Material>(*a.Material)) return;
                 const auto *materials = r.try_get<const ObjectMaterialVariants>(a.Owner);
-                std::optional<size_t> set_index;
-                if (!a.Set->empty()) {
-                    if (!materials) return;
-                    const auto set = std::ranges::find(materials->Sets, *a.Set, &MaterialVariantSet::Name);
-                    if (set == materials->Sets.end() || set->Selection.empty()) return;
-                    set_index = set - materials->Sets.begin();
-                }
+                const auto set_index = SetIndex(materials, *a.Set);
+                if (!a.Set->empty() && (!set_index || materials->Sets[*set_index].Selection.empty())) return;
                 const auto *instance = r.try_get<const Instance>(a.Owner);
-                const bool included = std::ranges::contains(ObjectClosure(r, a.Owner), a.Object) || (instance && SubgraphPlaces(r, instance->SubgraphEntity, a.Object));
+                bool included = std::ranges::contains(ObjectClosure(r, a.Owner), a.Object);
+                if (instance) instance->ForEachPlacement([&](auto graph) { included |= SubgraphPlaces(r, graph, a.Object); });
                 if (!included) return;
                 if (!materials) r.emplace<ObjectMaterialVariants>(a.Owner);
                 PatchMaterialVariants(r, a.Owner, [&](auto &m) {
                     const MaterialBindingSlot slot{a.Object, a.Slot, a.Purpose};
-                    auto &bindings = set_index ? m.Sets[*set_index].Variants.at(m.Sets[*set_index].Selection) : m.Base;
+                    auto &bindings = set_index ? m.Sets[*set_index].Selected() : m.Base;
                     if (a.Material) bindings.insert_or_assign(slot, *a.Material);
                     else bindings.erase(slot);
                 });

@@ -1,5 +1,4 @@
 #include "usd/Variants.h"
-#include "project/store/Hash.h"
 #include "usd/Scene.h"
 
 #include <algorithm>
@@ -7,92 +6,26 @@
 
 namespace usd {
 namespace {
-struct Hasher {
-    uint64_t Hash{};
-
-    void Bytes(const void *data, size_t size) {
-        const auto run = store::HashBytes({static_cast<const std::byte *>(data), size});
-        Hash = store::Mix64(Hash ^ run.A) ^ run.B;
-    }
-    void Text(std::string_view text) {
-        Bytes(text.data(), text.size());
-        Bytes("", 1);
-    }
-    void Add(const Value &value) {
-        Bytes(&value.Type, sizeof value.Type);
-        Bytes(&value.IsArray, sizeof value.IsArray);
-        Bytes(value.Bytes.data(), value.Bytes.size());
-        for (const auto &text : value.Texts) Text(text);
-        for (const auto &[key, entry] : value.Entries) {
-            Text(key);
-            Add(entry);
-        }
-    }
-};
-
-// Hash composed prims in traversal order excluding material bindings and bound networks, stopping at the first reference mismatch.
-// Use instance-relative prototype paths and include property names, types and authored status even when skipping values.
-std::vector<uint64_t> ContentHashes(const Stage &stage, const std::string &path, bool values, std::span<const uint64_t> reference) {
-    std::vector<uint64_t> hashes;
-    const auto root = PrimAt(stage, path);
-    if (!root) return hashes;
-    const auto add = [&](this const auto &self, Prim prim, std::string_view prefix, const std::string &placement, std::string &network) -> bool {
-        const auto normalize = [&](const std::string &path) {
-            return !prefix.empty() && path.starts_with(prefix) ? placement + path.substr(prefix.size()) : path;
-        };
-        const auto prim_path = normalize(Path(prim));
-        if (!network.empty() && prim_path.starts_with(network)) return true;
-        const auto type = TypeName(prim);
-        if (type == "Material" || type == "Shader" || type == "NodeGraph") {
-            network = prim_path + "/";
-            return true;
-        }
-        Hasher hasher;
-        hasher.Text(prim_path);
-        hasher.Text(type);
-        const bool active = IsActive(prim);
-        const auto specifier = SpecifierOf(prim);
-        hasher.Bytes(&active, sizeof active);
-        hasher.Bytes(&specifier, sizeof specifier);
-        for (const auto &api : ApiSchemas(prim)) {
-            if (api != "MaterialBindingAPI") hasher.Text(api);
-        }
-        for (const auto &name : PropertyNames(prim)) {
-            if (name.starts_with("material:binding")) continue;
-            hasher.Text(name);
-            if (const auto attribute = AttributeOf(prim, name)) {
-                const bool authored = IsAuthored(*attribute);
-                hasher.Bytes(&authored, sizeof authored);
-                if (!authored) continue;
-                hasher.Text(TypeName(*attribute));
-                if (!values) continue;
-                if (const auto value = GetValue(*attribute)) hasher.Add(*value);
-                for (const auto time : TimeSamples(*attribute)) {
-                    hasher.Bytes(&time, sizeof time);
-                    if (const auto value = GetValue(*attribute, time)) hasher.Add(*value);
-                }
-                for (const auto &source : Connections(*attribute)) hasher.Text(normalize(source));
-            } else if (const auto relationship = values ? RelationshipOf(prim, name) : std::nullopt) {
-                for (const auto &target : Targets(*relationship)) hasher.Text(normalize(target));
-            }
-        }
-        hashes.push_back(hasher.Hash);
-        if (!reference.empty() && (hashes.size() > reference.size() || reference[hashes.size() - 1u] != hasher.Hash)) return false;
-        if (const auto prototype = Prototype(prim)) {
-            const auto prototype_path = Path(*prototype);
-            std::string child_network;
-            for (const auto child : Descendants(*prototype)) {
-                if (!self(child, prototype_path, prim_path, child_network)) return false;
-            }
-        }
-        return true;
+// Binding changes leave the placed hierarchy intact. Compare composed values directly,
+// ignoring shading networks and the stage-specific names of native prototypes.
+bool SameExceptBindings(Prim a, Prim b) {
+    if (PrimIdentifier(a) != PrimIdentifier(b) || IsActive(a) != IsActive(b) || SpecifierOf(a) != SpecifierOf(b)) return false;
+    const auto content = [](Prim prim) {
+        auto data = ComposedPrim(prim);
+        const auto path = Path(prim);
+        if (path.starts_with("/__Prototype")) data.MakeTargetsRelative(path.substr(0, path.find('/', 1) + 1));
+        std::erase(data.ApiSchemas, "MaterialBindingAPI");
+        std::erase_if(data.Properties, [](const auto &p) { return p.first.starts_with("material:binding"); });
+        return data;
     };
-    std::string network;
-    if (!add(*root, {}, {}, network)) return hashes;
-    for (const auto prim : Descendants(*root)) {
-        if (!add(prim, {}, {}, network)) break;
-    }
-    return hashes;
+    if (content(a) != content(b)) return false;
+    const auto objects = [](Prim prim) {
+        return Children(Prototype(prim).value_or(prim)) | std::views::filter([](Prim child) {
+            const auto type = TypeName(child);
+            return type != "Material" && type != "Shader" && type != "NodeGraph";
+        });
+    };
+    return std::ranges::equal(objects(a), objects(b), SameExceptBindings);
 }
 
 struct BindingSite {
@@ -107,17 +40,24 @@ std::vector<BindingSite> BindingSites(const Scene &scene, uint32_t owner, const 
     std::vector<BindingSite> sites;
     const auto &node = scene.Nodes[owner];
     const auto *instance = std::get_if<Instance>(&node.Content);
-    const auto prototype = instance ? scene.Prototypes[instance->Prototype].Path : std::string{};
+    std::map<uint32_t, std::string> placements;
+    if (instance) {
+        if (instance->Sets.size() > 1) {
+            for (const auto &set : instance->Sets) placements.emplace(set.Selected(), read_path + "/" + set.Name);
+        } else placements.emplace(instance->Prototype, read_path);
+    }
     const auto descendants_prefix = path + "/";
-    const auto prototype_prefix = prototype + "/";
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         const auto &candidate = scene.Nodes[n];
         const bool descendants = candidate.Prototype == node.Prototype && (candidate.Path == path || candidate.Path.starts_with(descendants_prefix));
-        const bool in_instance = instance && candidate.Prototype == instance->Prototype && candidate.Path.starts_with(prototype_prefix);
-        if (!descendants && !in_instance) continue;
+        const auto placement = placements.find(candidate.Prototype);
+        if (!descendants && placement == placements.end()) continue;
         const auto add_slot = [&](uint32_t slot, std::string slot_path) {
-            if (in_instance) slot_path.replace(0, prototype.size(), read_path);
-            else if (slot_path.starts_with(path)) slot_path.replace(0, path.size(), read_path);
+            if (placement != placements.end()) {
+                const auto &prefix = scene.Prototypes[candidate.Prototype].Path;
+                if (!slot_path.starts_with(prefix + "/")) return;
+                slot_path.replace(0, prefix.size(), placement->second);
+            } else if (slot_path.starts_with(path)) slot_path.replace(0, path.size(), read_path);
             sites.emplace_back(n, slot, std::move(slot_path));
         };
         if (const auto *mesh = std::get_if<uint32_t>(&candidate.Content)) {
@@ -189,10 +129,38 @@ void ReadVariants(const Stage &stage, std::span<const VariantPrim> prims, Scene 
         auto &prims_kept = scene.Nodes[prim.Node].Kept.Prims;
         const auto [entry, inserted] = prims_kept.try_emplace(Path(prim.P), KeptPrim{.Type = TypeName(prim.P)});
         for (const auto &set : VariantSets(prim.P)) {
-            if (!std::ranges::contains(material, set, &Token::Text)) entry->second.VariantSets.emplace(set, KeptVariantSet{.Selection = VariantSelection(prim.P, set).value_or(""), .Variants = Variants(prim.P, set)});
+            if (const auto *instance = std::get_if<Instance>(&scene.Nodes[prim.Node].Content); instance && std::ranges::contains(instance->Sets, set, &InstanceSet::Name)) continue;
+            if (std::ranges::contains(material, set, &Token::Text)) continue;
+            auto &held = entry->second.VariantSets[set];
+            held.Selection = VariantSelection(prim.P, set).value_or("");
+            for (const auto &name : Variants(prim.P, set)) held.Variants.emplace(name, name);
         }
         if (inserted && !HoldsData(entry->second)) prims_kept.erase(entry);
         if (!material.empty()) listed.emplace_back(&prim, std::move(material));
+    }
+    // Surface prototype choices at each instance path. Never expose stage-assigned prototype names to actions.
+    std::map<uint32_t, std::vector<uint32_t>> descendants;
+    for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
+        const auto &node = scene.Nodes[n];
+        if (node.Prototype != NoIndex && (!node.Kept.Prims.empty() || std::holds_alternative<Instance>(node.Content)))
+            descendants[node.Prototype].push_back(n);
+    }
+    for (auto &node : scene.Nodes) {
+        if (node.Prototype != NoIndex || node.Dropped) continue;
+        const auto expose = [&](this auto &&self, const SceneNode &source, const std::string &at) -> void {
+            const auto *instance = std::get_if<Instance>(&source.Content);
+            if (!instance || !instance->Sets.empty()) return;
+            const auto p = instance->Prototype;
+            const auto &prefix = scene.Prototypes[p].Path;
+            for (const auto index : descendants[p]) {
+                const auto &child = scene.Nodes[index];
+                for (const auto &[path, data] : child.Kept.Prims)
+                    if (!data.VariantSets.empty() && path.starts_with(prefix + "/"))
+                        node.Kept.Prims[at + path.substr(prefix.size())].VariantSets = data.VariantSets;
+                if (child.Path.starts_with(prefix + "/")) self(child, at + child.Path.substr(prefix.size()));
+            }
+        };
+        expose(node, node.Path);
     }
     if (listed.empty()) return;
     const auto over = OpenOver(stage, listed | std::views::transform([&](const auto &entry) { return PrimAt(stage, entry.first->ReadPath).value_or(entry.first->P); }) | std::ranges::to<std::vector>());
@@ -202,30 +170,21 @@ void ReadVariants(const Stage &stage, std::span<const VariantPrim> prims, Scene 
 
 std::optional<SceneVariantSet> ReadMaterialVariantSet(const Scene &scene, uint32_t node, const std::string &path, uint32_t order, const std::string &set, std::span<const std::string> variants, const std::string &selected, const Stage &stage, const std::function<std::optional<Stage>(const std::string &variant)> &open) {
     auto sites = BindingSites(scene, node, path, path);
-    const auto read = [&](const Stage &composed) {
-        return sites | std::views::transform([&](const BindingSite &site) { return MaterialOpinions(composed, site.Path); }) | std::ranges::to<std::vector>();
-    };
-    std::array<std::optional<std::vector<uint64_t>>, 2> reference;
-    std::map<std::string, std::vector<ShadingOpinions>> opinions;
-    opinions.emplace(selected, read(stage));
-    for (const auto &variant : variants) {
-        if (variant == selected) continue;
-        const auto other = open(variant);
-        if (!other) return {};
-        for (const bool values : {false, true}) {
-            if (!reference[values]) reference[values] = ContentHashes(stage, path, values, {});
-            if (ContentHashes(*other, path, values, *reference[values]) != *reference[values]) return {};
-        }
-        opinions.emplace(variant, read(*other));
-    }
-    std::optional<Stage> cleared;
-    if (!selected.empty() && !(cleared = open(""))) return {};
-    for (auto &site : sites) site.Base = MaterialOpinions(cleared ? *cleared : stage, site.Path);
+    const auto cleared = selected.empty() ? std::nullopt : open("");
+    if (!selected.empty() && !cleared) return {};
+    const auto &base = cleared ? *cleared : stage;
+    const auto root = PrimAt(base, path);
+    if (!root) return {};
+    for (auto &site : sites) site.Base = MaterialOpinions(base, site.Path);
     SceneVariantSet out{.Owner = node, .Order = order, .Name = set, .Selection = selected};
     for (const auto &variant : variants) {
+        const auto other = variant == selected ? std::nullopt : open(variant);
+        if (variant != selected && !other) return {};
+        const auto &composed = other ? *other : stage;
+        const auto at = PrimAt(composed, path);
+        if (!at || !SameExceptBindings(*root, *at)) return {};
         auto &bindings = out.Variants[variant];
-        auto &read_opinions = opinions.at(variant);
-        for (size_t i = 0; i < sites.size(); ++i) RecordBindings(stage, path, set, variant, sites[i], std::move(read_opinions[i]), bindings);
+        for (auto &site : sites) RecordBindings(stage, path, set, variant, site, MaterialOpinions(composed, site.Path), bindings);
     }
     TakeBase(sites, out);
     return out;

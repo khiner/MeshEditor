@@ -17,6 +17,7 @@
 #include "gltf/GltfScene.h"
 #include "gpu/PbrFeature.h"
 #include "graph/Graph.h"
+#include "graph/ItemGraph.h"
 #include "physics/PhysicsUi.h"
 #include "render/GpuBufferOps.h"
 #include "render/Image.h"
@@ -30,7 +31,7 @@
 #include "ui/ChoiceCombo.h"
 #include "ui/GoTo.h"
 #include "ui/ItemList.h"
-#include "usd/Kept.h"
+#include "usd/SceneImport.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/RenderExtent.h"
 #include "viewport/ViewCameraOps.h"
@@ -153,40 +154,19 @@ void MetaTable(const char *id, std::initializer_list<const char *> cols, size_t 
     }
     EndTable();
 }
-// Reload prims to switch source variants and share prototype variant sets across instances.
-void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool edits_materials) {
-    const auto *kept = r.all_of<Path>(owner) ? r.try_get<const usd::KeptPrims>(owner) : nullptr;
-    const auto switchable = [](const auto &entry) { return !entry.second.VariantSets.empty() && !entry.first.starts_with("/__Prototype"); };
-    const auto held = kept ? std::ranges::count_if(kept->Prims, switchable) : 0;
-    if ((!edits_materials && held == 0) || !CollapsingHeader("Variants")) return;
-    PushID(int(state::Index(owner)));
-    const auto none = [](const std::string &variant) { return variant.empty() ? std::string{"None"} : variant; };
-    if (held > 0) {
-        for (const auto &[prim, kept_prim] : kept->Prims | std::views::filter(switchable)) {
-            for (const auto &[set, kept_set] : kept_prim.VariantSets) {
-                const auto label = held > 1 ? std::format("{} ({})", set, prim.substr(prim.rfind('/') + 1u)) : set;
-                std::vector<std::string> choices{""};
-                choices.append_range(kept_set.Variants);
-                PushID(prim.c_str());
-                ui::ChoiceCombo(label.c_str(), kept_set.Selection, choices, none, [&](const std::string &variant) { action::Emit(action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>(prim, set, variant)}); });
-                PopID();
-            }
-        }
-    }
-    if (!edits_materials) {
-        PopID();
-        return;
-    }
-    const auto *data = r.try_get<const ObjectMaterialVariants>(owner);
+void RenderBindings(const state::Registry &r, state::Entity owner, const std::string &set, const MaterialBindings *bindings) {
+    const auto *instance = r.try_get<const Instance>(owner);
     std::vector<state::Entity> targets = ObjectClosure(r, owner);
-    if (const auto *instance = r.try_get<const Instance>(owner)) targets.append_range(SubgraphClosure(r, instance->SubgraphEntity));
+    if (instance) instance->ForEachPlacement([&](auto graph) { targets.append_range(SubgraphClosure(r, graph)); });
     SortUnique(targets);
     std::erase_if(targets, [&](state::Entity e) {
         const auto *geometry = r.try_get<const ObjectGeometry>(e);
         return !geometry || !HasMesh(r, geometry->Entity);
     });
     const auto &mesh_store = r.Resources.get<const MeshStore>();
-    std::vector<std::optional<state::Entity>> choices;
+    std::vector<std::optional<state::Entity>> choices{std::nullopt, state::Null};
+    for (const auto material : MaterialsByIndex(r))
+        if (material != state::Null) choices.emplace_back(material);
     const auto label = [&](std::optional<state::Entity> material) {
         if (!material) return std::string{"Inherit"};
         if (*material == state::Null) return std::string{"Unbound"};
@@ -201,65 +181,160 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
         {BindingPurpose::Full, "Full", "Binding the viewport uses. Inherit removes this opinion. Unbound uses the all-purpose fallback."},
         {BindingPurpose::Preview, "Preview", "Binding exported for USD preview-purpose consumers. Inherit removes this opinion. Unbound uses the all-purpose fallback."},
     };
-    const auto edit_bindings = [&](const std::string &set, const MaterialBindings *bindings) {
-        if (choices.empty()) {
-            choices = {std::nullopt, state::Null};
-            for (const auto material : MaterialsByIndex(r)) {
-                if (material != state::Null) choices.emplace_back(material);
-            }
-        }
-        for (const auto object : targets) {
-            PushID(int(state::Index(object)));
-            if (TreeNode(GetName(r, object).c_str())) {
-                const auto mesh = GetMesh(r, r.get<const ObjectGeometry>(object).Entity).GetStoreId();
-                const auto slots = mesh_store.Get(mesh).PrimitiveMaterials.Count;
-                for (uint32_t slot = 0; slot < slots; ++slot) {
-                    PushID(int(slot));
-                    Text("Slot %u", slot);
-                    for (const auto &[purpose, purpose_name, help] : controls) {
-                        std::optional<state::Entity> current;
-                        if (bindings) {
-                            if (const auto found = bindings->find({object, slot, purpose}); found != bindings->end()) current = found->second;
-                        }
-                        ui::ChoiceCombo(purpose_name, current, choices, label, [&](std::optional<state::Entity> material) {
-                            action::Emit(action::scene::BindVariantMaterial{owner, object, std::make_unique<std::string>(set), slot, purpose, material});
-                        });
-                        ui::Describe(purpose_name, help);
+    for (const auto object : targets) {
+        PushID(int(state::Index(object)));
+        if (TreeNode(GetName(r, object).c_str())) {
+            const auto mesh = GetMesh(r, r.get<const ObjectGeometry>(object).Entity).GetStoreId();
+            const auto slots = mesh_store.Get(mesh).PrimitiveMaterials.Count;
+            for (uint32_t slot = 0; slot < slots; ++slot) {
+                PushID(int(slot));
+                Text("Slot %u", slot);
+                for (const auto &[purpose, purpose_name, help] : controls) {
+                    std::optional<state::Entity> current;
+                    if (bindings) {
+                        if (const auto found = bindings->find({object, slot, purpose}); found != bindings->end()) current = found->second;
                     }
-                    PopID();
+                    ui::ChoiceCombo(purpose_name, current, choices, label, [&](std::optional<state::Entity> material) {
+                        action::Emit(action::scene::BindVariantMaterial{owner, object, std::make_unique<std::string>(set), slot, purpose, material});
+                    });
+                    ui::Describe(purpose_name, help);
                 }
-                TreePop();
-            }
-            PopID();
-        }
-    };
-    if (TreeNode("Base bindings")) {
-        edit_bindings("", data ? &data->Base : nullptr);
-        TreePop();
-    }
-    if (data) {
-        auto sets = data->Sets | std::views::transform([](const auto &set) { return &set; }) | std::ranges::to<std::vector>();
-        std::ranges::sort(sets, {}, [](const auto *set) -> const std::string & { return set->Name; });
-        for (const auto *item : sets) {
-            const auto &set = *item;
-            const auto &name = set.Name;
-            if (!TreeNode(name.c_str())) continue;
-            std::vector<std::string> selections{""};
-            for (const auto &[variant, _] : set.Variants) selections.push_back(variant);
-            ui::ChoiceCombo("Selection", set.Selection, selections, none, [&](const std::string &variant) { action::Emit(action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>("", name, variant)}); });
-            if (!set.Selection.empty()) {
-                if (Button("Remove selected variant")) action::Emit(action::scene::DefineMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>(name, set.Selection), true});
-                if (const auto selected = set.Variants.find(set.Selection); selected != set.Variants.end()) edit_bindings(name, &selected->second);
+                PopID();
             }
             TreePop();
         }
+        PopID();
     }
-    static std::string set_name, variant_name;
-    InputText("Set name", &set_name);
-    InputText("Variant name", &variant_name);
-    BeginDisabled(set_name.empty() || variant_name.empty());
-    if (Button("Add variant")) action::Emit(action::scene::DefineMaterialVariant{owner, std::make_unique<action::scene::MaterialVariantName>(set_name, variant_name)});
-    EndDisabled();
+}
+void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool edits_materials) {
+    const auto *instance = r.try_get<const Instance>(owner);
+    const auto *data = r.try_get<const ObjectMaterialVariants>(owner);
+    auto sets = usd::ObjectVariantSets(r, owner);
+    if ((!edits_materials && sets.empty()) || !CollapsingHeader("Variants")) return;
+    PushID(int(state::Index(owner)));
+    const auto define = [&](const std::string &set, const std::string &choice, state::Entity source = state::Null) {
+        action::scene::DefineVariant add{owner, std::make_unique<action::scene::NewVariant>(set, choice, source)};
+        if (source != state::Null) action::Emit(std::move(add));
+        else action::Emit(action::Phase::Record, std::move(add), action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>("", set, choice)});
+    };
+    const auto subgraph = [&](const char *label) {
+        auto selected = state::Null;
+        if (!BeginMenu(label)) return selected;
+        for (const auto source : graph::ReferenceCandidates(r, {owner, graph::ReferenceKind::InstanceSubgraph})) {
+            PushID(int(state::Index(source)));
+            if (MenuItem(GetName(r, source).c_str())) selected = source;
+            PopID();
+        }
+        EndMenu();
+        return selected;
+    };
+    const auto add_set = [&](const char *title, const char *first_label, auto &&create) {
+        if (!TreeNode(title)) return;
+        static std::string set, first;
+        InputText("Set name", &set);
+        InputText(first_label, &first);
+        const bool taken = std::ranges::contains(sets, set, &usd::ObjectVariantSet::Name);
+        if (taken) TextDisabled("This set name is already in use.");
+        BeginDisabled(set.empty() || first.empty() || taken);
+        if (create(set, first)) {
+            set.clear();
+            first.clear();
+        }
+        EndDisabled();
+        TreePop();
+    };
+    // Keep the selector in the same place when a set becomes editable as material bindings.
+    const auto owner_path = usd::PrimPathOf(r, owner);
+    std::ranges::stable_sort(sets, {}, &usd::ObjectVariantSet::Name);
+    for (auto &set : sets) {
+        PushID(set.PrimPath.c_str());
+        PushID(set.Name.c_str());
+        const bool branch = set.Kind == usd::VariantKind::Subgraph;
+        auto &choices = set.Variants;
+        if (!branch) choices.insert(choices.begin(), "");
+        const auto label = set.PrimPath == owner_path ? set.Name : std::format("{} ({})", set.Name, set.PrimPath.substr(set.PrimPath.rfind('/') + 1u));
+        ui::ChoiceCombo(label.c_str(), set.Selection, choices,
+                        [](const std::string &v) { return v.empty() ? std::string{"None"} : v; },
+                        [&](const std::string &v) { action::Emit(action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>(set.Prim, set.Name, v)}); });
+        if (TreeNode("Edit variants")) {
+            const auto edit = [&](const std::string &variant, const std::string &rename = {}, const std::string &replacement = {}) {
+                action::Emit(action::scene::EditVariant{owner, std::make_unique<action::scene::VariantEdit>(set.Prim, set.Name, variant, rename, replacement)});
+            };
+            const bool material = edits_materials && set.Kind == usd::VariantKind::Material;
+            const auto name_popup = [&](const char *title, bool rename) {
+                if (Button(title)) OpenPopup(title);
+                if (!BeginPopup(title)) return;
+                static std::string name;
+                if (IsWindowAppearing()) {
+                    name = rename ? set.Selection : "";
+                    SetKeyboardFocusHere();
+                }
+                InputText("Variant name", &name, ImGuiInputTextFlags_AutoSelectAll);
+                BeginDisabled(name.empty() || std::ranges::contains(choices, name));
+                if (branch && !rename) {
+                    if (const auto source = subgraph("Add from subgraph"); source != state::Null) define(set.Name, name, source);
+                } else if (Button(rename ? "Rename" : "Add material variant")) {
+                    if (rename) edit(set.Selection, name);
+                    else define(set.Name, name);
+                    CloseCurrentPopup();
+                }
+                EndDisabled();
+                EndPopup();
+            };
+            if (!set.Selection.empty()) name_popup("Rename selected...", true);
+            if (branch || material) name_popup(branch ? "Add branch..." : "Add material variant...", false);
+            if (branch && choices.size() == 1) {
+                if (Button("Remove branch set")) edit(set.Selection);
+            } else if (BeginMenu("Remove variant")) {
+                for (const auto &v : choices) {
+                    if (v.empty()) continue;
+                    if (v != set.Selection) {
+                        if (MenuItem(v.c_str())) edit(v);
+                    } else if (BeginMenu(v.c_str())) {
+                        TextDisabled("After removal");
+                        for (const auto &next : choices) {
+                            if (next == v) continue;
+                            if (MenuItem(next.empty() ? "Clear selection" : std::format("Switch to {}", next).c_str())) edit(v, {}, next);
+                        }
+                        EndMenu();
+                    }
+                }
+                EndMenu();
+            }
+            if (material && !set.Selection.empty()) {
+                const auto it = std::ranges::find(data->Sets, set.Name, &MaterialVariantSet::Name);
+                if (const auto selected = it->Variants.find(set.Selection); selected != it->Variants.end()) RenderBindings(r, owner, set.Name, &selected->second);
+            }
+            TreePop();
+        }
+        PopID();
+        PopID();
+    }
+    if (instance) {
+        const bool current = instance->Sets.empty();
+        add_set("Add scene set", current ? "Current branch" : "First branch", [&](const auto &set, const auto &first) {
+            if (current && !Button("Name current branch")) return false;
+            const auto source = current ? instance->Base.Subgraph : subgraph("Place from subgraph");
+            if (source != state::Null) define(set, first, source);
+            return source != state::Null;
+        });
+    }
+    if (!edits_materials) {
+        PopID();
+        return;
+    }
+    SeparatorText("Material variants");
+    PushID("materials");
+    if (TreeNode("Base bindings")) {
+        RenderBindings(r, owner, "", data ? &data->Base : nullptr);
+        TreePop();
+    }
+    add_set("Add material set", "First variant", [&](const auto &set, const auto &first) {
+        if (!Button("Create material set")) return false;
+        define(set, first);
+        return true;
+    });
+    PopID();
     PopID();
 }
 } // namespace

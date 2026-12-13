@@ -603,6 +603,39 @@ uint32_t PlacedMaterial(Fixture &f, state::Entity object) {
     return InstancePrimitiveMaterials(f.Store(), gpu, f.Store().Get(record.Mesh).PrimitiveMaterials, record.MaterialOffset).front();
 }
 
+void SceneBranches(Fixture &f, const std::filesystem::path &file) {
+    const auto chair = f.Instantiate(f.AddCube());
+    const auto part = [&](float height) {
+        const auto cube = f.AddCube();
+        f.Do(action::view::TransformSelection{Transform{.P = {0, height, 0}}});
+        return f.CollapseHierarchy(cube);
+    };
+    f.DefineVariant(chair, "style", "short", f.R.get<const Instance>(chair).Primary().Subgraph);
+    f.DefineVariant(chair, "style", "tall", part(3));
+    f.DefineVariant(chair, "back", "flat", part(1));
+    f.DefineVariant(chair, "back", "curved", part(2));
+    f.SelectVariant(chair, "style", "tall");
+
+    (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = file}));
+    f.Audit();
+    f.Do(action::io::Load{file});
+    auto copy = state::Null;
+    for (const auto [e, instance] : f.R.view<const Instance>().each())
+        if (e != chair && instance.Sets.size() == 2) copy = e;
+    if (!expect(copy != state::Null)) return;
+
+    const auto heights = [&](state::Entity e) {
+        const auto &nodes = f.R.get<const PlacedEntities>(e).Nodes;
+        return vec2{f.R.get<const Transform>(nodes.at(0).Source).P.y, f.R.get<const Transform>(nodes.at(1).Source).P.y};
+    };
+    f.SelectVariant(copy, "back", "curved");
+    expect(heights(copy) == vec2{3, 2} && heights(chair) == vec2{3, 1});
+    f.Do(action::scene::EditVariant{copy, std::make_unique<action::scene::VariantEdit>("", "style", "tall", "", "short")});
+    expect(heights(copy) == vec2{0, 2});
+    f.Undo();
+    expect(heights(copy) == vec2{3, 2});
+}
+
 void CheckMaterialOwnership(Fixture &f) {
     const auto objects = f.R.view<const Name, const ObjectKind>();
     const auto named = [&](std::string_view name) {
@@ -650,37 +683,22 @@ void CheckMaterialOwnership(Fixture &f) {
     const auto red_chair_image = Render ? f.Image() : std::vector<std::byte>{};
     const auto red = material(a), blue = material(b);
     expect(red != 0u && blue != 0u && red != blue);
-    const auto switch_set = [&](state::Entity owner, std::string prim, std::string set, std::string variant) {
-        f.Do(action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>(std::move(prim), std::move(set), std::move(variant))});
-    };
-    const auto select = [&](state::Entity owner, std::string selection, std::string set = "finish") { switch_set(owner, "", std::move(set), std::move(selection)); };
-    const auto kept_selection = [&](state::Entity owner, const std::string &prim, const std::string &set) -> std::optional<std::string> {
-        const auto *kept = f.R.try_get<const usd::KeptPrims>(owner);
-        const auto found = kept ? kept->Prims.find(prim) : decltype(kept->Prims.end()){};
-        if (!kept || found == kept->Prims.end() || !found->second.VariantSets.contains(set)) return {};
-        return found->second.VariantSets.at(set).Selection;
-    };
-    // The first switch converts binding-only sets into material variants while retaining the prim's object.
-    expect(kept_selection(first_owner, "/World/ChairA", "finish") == "Red");
-    switch_set(first_owner, "/World/ChairA", "finish", "Blue");
-    expect(f.R.valid(first_owner) && f.R.valid(a) && !kept_selection(first_owner, "/World/ChairA", "finish"));
-    const auto *converted = f.R.try_get<const ObjectMaterialVariants>(first_owner);
-    expect(converted && converted->Sets.size() == 1u && converted->Sets[0].Name == "finish" && converted->Sets[0].Selection == "Blue");
+    f.SelectVariant(first_owner, "finish", "Blue", "/World/ChairA");
     expect(PlacedInstance(f, a).MaterialLodPinned == 0u);
     expect(material(a) == blue && material(b) == blue);
     if (Render) expect(f.Image() != red_chair_image);
-    select(first_owner, "Red");
+    f.SelectVariant(first_owner, "finish", "Red");
     expect(material(a) == red && material(b) == blue);
     f.Undo();
     expect(material(a) == blue && material(b) == blue);
     f.Redo();
     expect(material(a) == red && material(b) == blue);
 
-    f.Do(action::scene::DefineMaterialVariant{first_owner, std::make_unique<action::scene::MaterialVariantName>("finish", "Custom")});
-    select(first_owner, "Custom");
+    f.DefineVariant(first_owner, "finish", "Custom");
+    f.SelectVariant(first_owner, "finish", "Custom");
     bind(first_owner, a, BindingPurpose::Full, red, "finish");
     expect(material(a) == red && material(b) == blue);
-    select(first_owner, "Blue");
+    f.SelectVariant(first_owner, "finish", "Blue");
     bind(a, a, BindingPurpose::Full, red);
     expect(material(a) == red);
     bind(a, a, BindingPurpose::Full, std::nullopt);
@@ -695,41 +713,42 @@ void CheckMaterialOwnership(Fixture &f) {
     expect(material(a) == blue && material(b) == blue);
 
     // Preserve strength order across deletion even when lexical order differs.
-    for (const auto *set : {"discarded", "alternate"}) {
-        f.Do(action::scene::DefineMaterialVariant{first_owner, std::make_unique<action::scene::MaterialVariantName>(set, "Red")});
-    }
-    select(first_owner, "Red", "alternate");
+    for (const auto *set : {"discarded", "alternate"}) f.DefineVariant(first_owner, set, "Red");
+    f.SelectVariant(first_owner, "alternate", "Red");
     bind(first_owner, a, BindingPurpose::Full, red, "alternate");
-    f.Do(action::scene::DefineMaterialVariant{first_owner, std::make_unique<action::scene::MaterialVariantName>("discarded", "Red"), true});
+    f.Do(action::scene::EditVariant{first_owner, std::make_unique<action::scene::VariantEdit>("", "discarded", "Red")});
     expect(material(a) == blue);
-    f.Do(action::scene::DefineMaterialVariant{first_owner, std::make_unique<action::scene::MaterialVariantName>("unbound", "Plain")});
+    f.DefineVariant(first_owner, "unbound", "Plain");
 
-    // Rebuild instances from their shared prototype and retain a single active object at the original prim path.
+    // Keep the selected instance when exchanging its shared prototype.
     f.Do(action::selection::Select{second_owner});
-    switch_set(second_owner, "/World/ChairB", "finish", "Red");
-    const auto switched_chair = named("ChairB");
-    expect(!f.R.valid(second_owner) && switched_chair != state::Null && kept_selection(switched_chair, "/World/ChairB", "finish") == "Red");
-    expect(f.R.all_of<Active>(switched_chair) && f.R.view<const Active>().size() == 1u);
-    expect(switched_chair != state::Null && material(seat(switched_chair)) == red);
+    f.SelectVariant(second_owner, "finish", "Red", "/World/ChairB");
+    expect(f.R.all_of<Active>(second_owner) && f.R.view<const Active>().size() == 1u);
+    expect(material(seat(second_owner)) == red);
     f.Undo();
-    expect(f.R.valid(second_owner) && material(b) == blue);
+    expect(material(b) == blue);
     f.Redo();
 
-    // Preserve nested variant selections when switching parent geometry.
-    const auto prop = named("Prop");
-    const auto box_size = [&] { return f.R.get<const Transform>(named("Prop")).S.x; };
-    expect(box_size() == .5f);
-    const auto box = [&] { return named("Box"); };
-    switch_set(box(), "/World/Prop/Box", "shape", "tall");
-    expect(f.R.valid(prop) && kept_selection(box(), "/World/Prop/Box", "shape") == "tall");
-    // Rebind the viewport camera by prim path after a switch.
-    const auto viewport = FirstViewport(f.R);
+    // An inherited color change recomposes the branch while its mesh stays shared.
+    const auto piece = named("Piece"), body = geometry(seat(piece));
+    f.SelectVariant(piece, "shadingVariant", "Blue", "/World/Piece");
+    expect(geometry(seat(piece)) == body);
+    expect(material(seat(piece)) == blue);
+    f.Undo();
+
+    // Keep the child choice and camera while switching away from an edited parent variant.
+    const auto prop = named("Prop"), viewport = FirstViewport(f.R);
+    f.SelectVariant(named("Box"), "shape", "tall", "/World/Prop/Box");
     f.Do(action::view::SetLookThroughCamera{viewport, named("View")});
-    switch_set(prop, "/World/Prop", "size", "large");
-    expect(!f.R.valid(prop) && box_size() == 2.f && kept_selection(box(), "/World/Prop/Box", "shape") == "tall");
+    f.Do(action::UpdateOf<&Transform::P>(prop, vec3{5, 0, 0}));
+    f.Do(action::scene::EditVariant{prop, std::make_unique<action::scene::VariantEdit>("/World/Prop", "size", "small", "compact")});
+    f.SelectVariant(prop, "size", "large", "/World/Prop");
+    const auto &large = f.R.get<const Transform>(prop);
+    expect(large.S.x == 2.f && large.P.x == 0.f);
+    expect(f.R.get<const Transform>(named("Box")).S.y == 3.f);
     expect(named("View") != state::Null && LookThroughCamera(f.R, viewport) == named("View"));
     f.Undo();
-    expect(f.R.valid(prop) && box_size() == .5f);
+    expect(f.R.get<const Transform>(prop).P.x == 5.f);
     f.Redo();
 }
 
@@ -797,7 +816,6 @@ void LoadedDocuments(Fixture &f, const std::filesystem::path &package, bool mate
         f.Do(action::io::Load{source / "external/glTF_Physics/samples/Robot_skinned/Robot_skinned.gltf"});
         f.Do(action::io::Load{source / "external/glTF-Sample-Assets/Models/RecursiveSkeletons/glTF/RecursiveSkeletons.gltf"});
     }
-    std::filesystem::create_directories(package.parent_path());
     // Clear approximation reports before the next audit and require an error-free save.
     (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = package}));
     auto &errors = f.R.Resources.get<action::Errors>().Messages;
@@ -805,7 +823,12 @@ void LoadedDocuments(Fixture &f, const std::filesystem::path &package, bool mate
     errors.clear();
     if (material_ownership) {
         std::vector<std::vector<usd::Token>> listed;
-        if (const auto stage = usd::Open(package); expect(stage.has_value())) {
+        const std::array choices{usd::VariantChoice{"/World/Prop", "size", "compact"}};
+        if (const auto stage = usd::Open(package, true, choices); expect(stage.has_value())) {
+            if (const auto prop = usd::PrimAt(*stage, "/World/Prop"); expect(prop.has_value())) {
+                const auto pose = usd::LocalTransform(*prop);
+                expect(pose && pose->Rows[12] == 5. && pose->Rows[5] == .5);
+            }
             for (const auto prim : usd::Descendants(usd::Root(*stage))) {
                 if (auto sets = usd::GetArray<usd::Token>(prim, "mesheditor:materialVariantSets")) listed.push_back(std::move(*sets));
             }
@@ -831,7 +854,7 @@ void LoadedDocuments(Fixture &f, const std::filesystem::path &package, bool mate
             const auto blue_index = MaterialIndexOf(f.R, stronger->second.at(slot)), red_index = MaterialIndexOf(f.R, red);
             expect(blue_index != 0u && red_index != 0u && blue_index != red_index);
             expect(PlacedMaterial(f, slot.Object) == blue_index);
-            f.Do(action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>("", "finish", "")});
+            f.SelectVariant(owner, "finish", "");
             expect(PlacedMaterial(f, slot.Object) == red_index);
             return;
         }
@@ -934,6 +957,8 @@ def Xform "Group" {
     }
     {
         const TestDir package{"/tmp/mesheditor-scratch/loaded-documents"};
+        std::filesystem::create_directories(package.Path);
+        Scenario(f, other, "independent scene variants", [&](Fixture &f) { SceneBranches(f, package.Path / "branches.usdz"); });
         Scenario(f, other, "loaded documents", [&](Fixture &f) { LoadedDocuments(f, package.Path / "scene.usdz"); });
         Scenario(f, other, "loaded documents material ownership", [&](Fixture &f) { LoadedDocuments(f, package.Path / "finish.usdz", true); });
     }

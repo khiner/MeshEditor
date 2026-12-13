@@ -6,11 +6,12 @@
 
 #include "Path.h"
 #include "Profile.h"
+#include "SortUnique.h"
 #include "TransformMath.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
 #include "action/Object.h"
-#include "armature/ArmatureSchema.h"
+#include "armature/ArmatureComponents.h"
 #include "armature/BoneConstraint.h"
 #include "gpu/PBRMaterial.h"
 #include "graph/Graph.h"
@@ -22,6 +23,7 @@
 #include "mesh/MeshStore.h"
 #include "object/ObjectOps.h"
 #include "physics/PhysicsTypes.h"
+#include "project/store/Hash.h"
 #include "render/GpuBufferOps.h"
 #include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
@@ -38,8 +40,11 @@
 #include "viewport/ViewCameraOps.h"
 #include "viewport/ViewportEvents.h"
 
+#include <zpp_bits.h>
+
 #include <format>
 #include <map>
+#include <set>
 
 namespace usd {
 void WriteEdgeCreases(MeshStore &meshes, uint32_t store_id, const Subdivision &subdivision) {
@@ -86,6 +91,20 @@ std::vector<std::string> PrimvarsOf(const state::Registry &r, state::Entity mate
     return std::views::iota(0u, count) | std::views::transform(UvSetName) | std::ranges::to<std::vector>();
 }
 
+// Distinguish shader edits at the same instance-relative material path.
+uint64_t PrototypeMaterialHash(Prim material, const std::string &prototype) {
+    std::vector<std::byte> bytes;
+    zpp::bits::out archive{bytes};
+    const auto add = [&](Prim prim) {
+        auto data = ComposedPrim(prim);
+        data.MakeTargetsRelative(prototype + "/");
+        archive(Path(prim).substr(prototype.size()), data.Type, data.Properties).or_throw();
+    };
+    add(material);
+    for (const auto child : Descendants(material)) add(child);
+    return store::HashBytes(bytes).A;
+}
+
 struct Loader {
     state::Registry &R;
     const Stage &S;
@@ -95,6 +114,7 @@ struct Loader {
     graph::MaterialImport Context{};
     struct MaterialPrim {
         std::optional<Prim> Handle;
+        PrimPath Source{};
         std::array<bool, 2> Sides{};
         std::array<std::optional<LoadedMaterial>, 2> Loaded;
     };
@@ -113,7 +133,17 @@ struct Loader {
             if (path.empty()) return nullptr;
             auto [entry, added] = Materials.try_emplace(path);
             auto &value = entry->second;
-            if (added && (value.Handle = PrimAt(S, path))) ordered.push_back(&*entry);
+            if (added && (value.Handle = PrimAt(S, path))) {
+                ordered.push_back(&*entry);
+                value.Source.Value = path;
+                if (path.starts_with("/__Prototype")) {
+                    for (const auto &prototype : In.Prototypes) {
+                        if (prototype.InstancePath.empty() || !path.starts_with(prototype.Path + "/")) continue;
+                        value.Source = {prototype.InstancePath + path.substr(prototype.Path.size()), PrototypeMaterialHash(*value.Handle, prototype.Path)};
+                        break;
+                    }
+                }
+            }
             return value.Handle ? &value : nullptr;
         };
         const auto scope = Splice ? std::nullopt : PrimAt(S, "/Materials");
@@ -176,11 +206,17 @@ struct Loader {
         }
         if (Splice) {
             const auto records = GetMaterials(R);
+            std::map<std::pair<std::string, uint64_t>, MaterialPrim *> sources;
+            for (auto *entry : ordered) {
+                auto &material = entry->second;
+                sources.emplace(std::pair{material.Source.Value, material.Source.PrototypeMaterialHash}, &material);
+            }
             for (const auto [e, material, path, file] : R.view<const Material, const PrimPath, const ::Path>().each()) {
-                const auto found = Materials.find(path.Value);
-                if (file.Value != File || found == Materials.end() || !found->second.Handle) continue;
+                if (file.Value != File) continue;
+                const auto found = sources.find({path.Value, path.PrototypeMaterialHash});
+                if (found == sources.end()) continue;
                 const bool double_sided = records[material.Index].DoubleSided != 0u;
-                if (auto &loaded = found->second.Loaded[double_sided]; found->second.Sides[double_sided] && !loaded) loaded.emplace(e, PrimvarsOf(R, e));
+                if (auto &loaded = found->second->Loaded[double_sided]; found->second->Sides[double_sided] && !loaded) loaded.emplace(e, PrimvarsOf(R, e));
             }
         }
         const auto builds = [](const MaterialPrim &material, bool double_sided) { return material.Sides[double_sided] && !material.Loaded[double_sided]; };
@@ -198,9 +234,8 @@ struct Loader {
                 }
                 if (!double_sided) action::object::Apply(R, action::object::Action{action::object::UpdateMaterial<uint32_t>{imported->Material, uint16_t(offsetof(PBRMaterial, DoubleSided)), 0u}});
                 for (auto &channel : imported->Channels) Channels.emplace_back(imported->Material, std::move(channel));
-                // Reuse materials by prim and file except inside native prototypes with unstable paths.
-                if (!path.starts_with("/__Prototype")) {
-                    R.emplace<PrimPath>(imported->Material, path);
+                if (!material.Source.Value.starts_with("/__Prototype")) {
+                    R.emplace<PrimPath>(imported->Material, material.Source);
                     R.emplace<::Path>(imported->Material, File);
                 }
                 material.Loaded[double_sided].emplace(imported->Material, std::move(imported->Primvars));
@@ -323,18 +358,56 @@ std::string PrimPathOf(const state::Registry &r, state::Entity object) {
     return std::format("{}/{}", parent == state::Null ? std::string{} : PrimPathOf(r, parent), PrimName(name));
 }
 
-std::vector<ObjectVariantSet> ObjectVariantSets(const state::Registry &r) {
+std::vector<ObjectVariantSet> ObjectVariantSets(const state::Registry &r, state::Entity owner) {
     std::vector<ObjectVariantSet> sets;
-    for (const auto [owner, materials] : r.view<const ObjectMaterialVariants>().each()) {
-        for (const auto &set : materials.Sets) sets.push_back({owner, "", PrimPathOf(r, owner), set.Name, set.Selection, set.Variants | std::views::keys | std::ranges::to<std::vector>()});
-    }
-    for (const auto [owner, _, kept] : r.view<const ::Path, const KeptPrims>().each()) {
-        for (const auto &[prim, held] : kept.Prims) {
-            if (prim.starts_with("/__Prototype")) continue;
-            for (const auto &[name, set] : held.VariantSets) sets.push_back({owner, prim, prim, name, set.Selection, set.Variants});
+    const auto append = [&](const auto &data, VariantKind kind) {
+        if (!data || data->Sets.empty()) return;
+        const auto path = PrimPathOf(r, owner);
+        for (const auto &set : data->Sets) sets.push_back({owner, "", path, set.Name, set.Selection, set.Variants | std::views::keys | std::ranges::to<std::vector>(), kind});
+    };
+    append(r.try_get<const ::Instance>(owner), VariantKind::Subgraph);
+    append(r.try_get<const ObjectMaterialVariants>(owner), VariantKind::Material);
+    if (const auto *kept = r.try_get<const KeptPrims>(owner); kept && r.all_of<::Path>(owner)) {
+        const auto path = PrimPathOf(r, owner);
+        for (const auto &[prim, held] : kept->Prims) {
+            const auto instance = r.all_of<::Instance>(owner) && prim.starts_with(path + "/") ? path : std::string{};
+            for (const auto &[name, set] : held.VariantSets) sets.push_back({owner, prim, prim, name, set.Selection, set.Variants | std::views::keys | std::ranges::to<std::vector>(), VariantKind::Composed, set.Source(set.Selection), instance});
         }
     }
     return sets;
+}
+
+std::vector<ObjectVariantSet> ObjectVariantSets(const state::Registry &r) {
+    std::vector<state::Entity> owners;
+    for (const auto [e, instance] : r.view<const ::Instance>().each())
+        if (!instance.Sets.empty()) owners.push_back(e);
+    for (const auto [e, materials] : r.view<const ObjectMaterialVariants>().each())
+        if (!materials.Sets.empty()) owners.push_back(e);
+    std::set<state::Entity> inactive;
+    for (const auto [e, _, saved] : r.view<const ::Path, const KeptPrims>().each()) {
+        if (std::ranges::any_of(saved.Prims, [](const auto &p) { return !p.second.VariantSets.empty(); })) owners.push_back(e);
+        saved.ForEachBranch([&](const auto &, const VariantBranch &branch) {
+            for (const auto &[at, graph] : branch.Subgraphs)
+                if (r.valid(graph)) inactive.insert_range(SubgraphObjects(r, graph));
+        });
+    }
+    SortUnique(owners);
+    std::vector<ObjectVariantSet> sets;
+    for (const auto e : owners)
+        if (!inactive.contains(e)) sets.append_range(ObjectVariantSets(r, e));
+    return sets;
+}
+
+std::vector<VariantChoice> SourceSelections(const state::Registry &r, std::span<const ObjectVariantSet> sets, const ObjectVariantSet &target) {
+    const auto &file = r.get<const ::Path>(target.Owner).Value;
+    std::vector<VariantChoice> choices;
+    for (const auto &set : sets) {
+        if (&set == &target) continue;
+        const auto *source = r.try_get<const ::Path>(set.Owner);
+        if (source && source->Value == file) choices.push_back({set.PrimPath, set.Name, set.Prim.empty() ? set.Selection : set.SourceSelection, set.Instance});
+    }
+    choices.push_back({target.Prim, target.Name, "", target.Instance});
+    return choices;
 }
 
 namespace {
@@ -347,7 +420,10 @@ std::optional<std::string> HeldName(const Stage &stage, std::string_view name) {
 // Replacement context for a subtree import.
 struct Splice {
     state::Entity Parent;
+    state::Entity Existing{state::Null};
+    uint32_t Root{NoIndex};
     std::vector<state::Entity> Scenes;
+    std::map<uint32_t, state::Entity> Meshes, Shapes;
     std::map<std::string, state::Entity> Prototypes; // Preserve prototype subgraphs referenced outside the replaced subtree.
 };
 
@@ -408,7 +484,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     std::vector<uint32_t> mesh_of_source;
     for (uint32_t m = 0; m < scene.Meshes.size(); ++m) {
         auto &mesh = scene.Meshes[m];
-        if (mesh.Data.Positions.empty()) continue;
+        if (mesh.Data.Positions.empty() || (splice && splice->Meshes.contains(m))) continue;
         Loader::PrimvarReads reads;
         std::vector<uint32_t> records;
         for (const auto &slot : mesh.Slots) {
@@ -442,6 +518,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     }
     auto created = CreateMeshes(r, sources);
     std::vector<state::Entity> mesh_entities(scene.Meshes.size(), state::Null), instancer_meshes;
+    if (splice) for (const auto &[index, mesh] : splice->Meshes) mesh_entities[index] = mesh;
     for (uint32_t i = 0; i < created.size(); ++i) {
         const auto e = AddMeshData(r, created[i].StoreId);
         if (!created[i].AuthoredCornerNormals.empty() || sources[i].Attrs.Shading) r.emplace<AuthoredCornerNormals>(e, std::move(created[i].AuthoredCornerNormals), std::move(created[i].HeldCornerNormals));
@@ -467,13 +544,24 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     const auto create = [&](uint32_t n) {
         const auto &node = scene.Nodes[n];
         if (node.Dropped) return;
+        if (splice && n == splice->Root) {
+            const auto e = objects[n] = splice->Existing;
+            r.replace<KeptPrims>(e, node.Kept);
+            if (const auto *instance = std::get_if<Instance>(&node.Content))
+                r.patch<::Instance>(e, [&](auto &held) { held.Primary().Subgraph = subgraphs[instance->Prototype]; });
+            r.replace<Transform>(e, node.Ops.value_or(ToTransform(node.Transform)));
+            return;
+        }
         const ObjectCreateInfo info{.Name = node.Name, .Transform = node.Ops.value_or(ToTransform(node.Transform)), .Select = MeshObjectCreateInfo::SelectBehavior::None, .BeginTranslate = false};
         const MeshObjectCreateInfo mesh_info{.Name = node.Name, .Transform = info.Transform, .Select = MeshObjectCreateInfo::SelectBehavior::None, .BeginTranslate = false};
         state::Entity e = state::Null;
         if (const auto *mesh = std::get_if<uint32_t>(&node.Content); mesh && mesh_entities[*mesh] != state::Null) {
             e = AddMeshObject(r, mesh_entities[*mesh], mesh_info);
         } else if (const auto *shape = std::get_if<Shape>(&node.Content)) {
-            if (const auto source = shape_sources.find(node.GeometrySource); source != shape_sources.end()) {
+            if (splice && splice->Shapes.contains(n)) {
+                e = AddMeshObject(r, splice->Shapes.at(n), mesh_info);
+                if (!node.GeometrySource.empty()) shape_sources.try_emplace(node.GeometrySource, splice->Shapes.at(n), n);
+            } else if (const auto source = shape_sources.find(node.GeometrySource); source != shape_sources.end()) {
                 e = AddMeshObject(r, source->second.first, mesh_info);
             } else {
                 const auto [mesh_entity, object] = AddMeshPrimitive(r, ParametersOf(*shape), mesh_info);
@@ -498,7 +586,13 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         } else if (const auto *light = std::get_if<Light>(&node.Content)) {
             e = AddLight(r, info, light->Value);
         } else if (const auto *instance = std::get_if<Instance>(&node.Content)) {
-            e = AddInstance(r, subgraphs[instance->Prototype], info);
+            ::Instance held;
+            if (instance->Sets.empty()) held.Base.Subgraph = subgraphs[instance->Prototype];
+            for (const auto &set : instance->Sets) {
+                auto &entry = held.Sets.emplace_back(set.Name, set.Selection);
+                for (const auto &[name, p] : set.Variants) entry.Variants.emplace(name, InstanceBranch{subgraphs[p]});
+            }
+            e = AddInstance(r, std::move(held), info);
         } else if (const auto *skeleton = std::get_if<Skeleton>(&node.Content)) {
             e = AddSkeleton(r, scene.Animation, skeleton->Index, info, std::string_view{node.Path}.substr(node.Path.rfind('/') + 1u));
         } else {
@@ -507,16 +601,16 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         objects[n] = e;
         if (node.Parent != NoIndex) SetParent(r, e, objects[node.Parent]);
         if (node.Kept.Prims.empty()) return;
-        if (node.Prototype == NoIndex || !scene.Prototypes[node.Prototype].Path.starts_with("/__Prototype")) {
+        if (node.Prototype == NoIndex || scene.Prototypes[node.Prototype].InstancePath.empty()) {
             r.emplace<KeptPrims>(e, node.Kept);
             return;
         }
         // Retain native prototype paths relative to their unstable root.
-        const auto below = [prefix = scene.Prototypes[node.Prototype].Path + "/"](const std::string &path) { return path.starts_with(prefix) ? path.substr(prefix.size()) : path; };
+        const auto prefix = scene.Prototypes[node.Prototype].Path + "/";
         KeptPrims kept;
         for (const auto &[path, prim] : node.Kept.Prims) {
-            auto &relative = kept.Prims[below(path)] = prim;
-            for (auto &[_, property] : relative.Properties) std::ranges::transform(property.Targets, property.Targets.begin(), below);
+            auto &relative = kept.Prims[path.starts_with(prefix) ? path.substr(prefix.size()) : path] = prim;
+            relative.MakeTargetsRelative(prefix);
         }
         r.emplace<KeptPrims>(e, std::move(kept));
     };
@@ -524,37 +618,36 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         if (const auto p = scene.Nodes[n].Prototype; p != NoIndex) prototype_nodes[p].push_back(n);
     }
-    // Reuse externally referenced subgraphs during splices and build only new dependencies.
-    std::vector<bool> ordered(scene.Prototypes.size(), false);
-    if (splice) {
-        std::vector<bool> used(scene.Prototypes.size(), false);
-        const auto use = [&](this auto &&self, uint32_t n) -> void {
-            std::vector<uint32_t> instanced;
-            if (const auto *instance = std::get_if<Instance>(&scene.Nodes[n].Content)) instanced.push_back(instance->Prototype);
-            if (const auto *instancer = std::get_if<PointInstancer>(&scene.Nodes[n].Content)) instanced.append_range(instancer->Points | std::views::transform(&InstancerPoints::Prototype));
-            for (const auto p : instanced) {
-                if (const auto found = splice->Prototypes.find(scene.Prototypes[p].Path); found != splice->Prototypes.end()) subgraphs[p] = found->second;
-                else if (!used[p]) {
-                    used[p] = true;
-                    std::ranges::for_each(prototype_nodes[p], self);
-                }
-            }
-        };
-        for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
-            if (scene.Nodes[n].Prototype == NoIndex && !scene.Nodes[n].Dropped) use(n);
+    // Visit each dependency once. A splice only needs reachable prototypes that are not already placed.
+    const auto dependencies = [](const SceneNode &node, auto &&visit) {
+        if (const auto *instance = std::get_if<Instance>(&node.Content)) {
+            if (instance->Sets.empty()) visit(instance->Prototype);
+            for (const auto &set : instance->Sets)
+                for (const auto &[_, branch] : set.Variants) visit(branch);
+        } else if (const auto *instancer = std::get_if<PointInstancer>(&node.Content)) {
+            for (const auto &points : instancer->Points) visit(points.Prototype);
         }
-        for (uint32_t p = 0; p < scene.Prototypes.size(); ++p) ordered[p] = !used[p];
-    }
+    };
     std::vector<uint32_t> prototype_order;
-    const auto order_prototype = [&](this auto &&self, uint32_t p) -> void {
+    std::vector<bool> ordered(scene.Prototypes.size(), false);
+    const auto order = [&](this auto &&self, uint32_t p) -> void {
         if (ordered[p]) return;
         ordered[p] = true;
-        for (const auto n : prototype_nodes[p]) {
-            if (const auto *instance = std::get_if<Instance>(&scene.Nodes[n].Content)) self(instance->Prototype);
+        if (splice) {
+            if (const auto found = splice->Prototypes.find(scene.Prototypes[p].Path); found != splice->Prototypes.end()) {
+                subgraphs[p] = found->second;
+                return;
+            }
         }
+        for (const auto n : prototype_nodes[p]) dependencies(scene.Nodes[n], self);
         prototype_order.push_back(p);
     };
-    for (uint32_t p = 0; p < scene.Prototypes.size(); ++p) order_prototype(p);
+    if (splice) {
+        for (const auto &node : scene.Nodes)
+            if (node.Prototype == NoIndex && !node.Dropped) dependencies(node, order);
+    } else {
+        for (uint32_t p = 0; p < scene.Prototypes.size(); ++p) order(p);
+    }
     for (const auto p : prototype_order) {
         std::vector<state::Entity> items;
         for (const auto n : prototype_nodes[p]) {
@@ -569,6 +662,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         if (scene.Nodes[n].Prototype == NoIndex) create(n);
     }
     for (uint32_t n = 0; splice && n < scene.Nodes.size(); ++n) {
+        if (n == splice->Root) continue;
         const auto parent = scene.Nodes[n].Parent;
         if (objects[n] == state::Null || scene.Nodes[n].Prototype != NoIndex || (parent != NoIndex && !scene.Nodes[parent].Dropped)) continue;
         SetParent(r, objects[n], splice->Parent);
@@ -596,9 +690,10 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     }
     SkinMeshes(r, scene, objects);
     // Save paths that differ from parent path plus object name, processing parents first.
+    const auto native = [&](const SceneNode &node) { return node.Prototype != NoIndex && !scene.Prototypes[node.Prototype].InstancePath.empty(); };
     std::vector<std::pair<uint32_t, uint32_t>> depths;
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
-        if (objects[n] == state::Null || scene.Nodes[n].Path.starts_with("/__Prototype")) continue;
+        if (objects[n] == state::Null || native(scene.Nodes[n])) continue;
         uint32_t depth = 0;
         for (auto e = ParentOrNull(r, objects[n]); e != state::Null; e = ParentOrNull(r, e)) ++depth;
         depths.emplace_back(depth, n);
@@ -609,13 +704,16 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     }
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         const auto &path = scene.Nodes[n].Path;
-        if (objects[n] == state::Null || !path.starts_with("/__Prototype")) continue;
-        if (path.substr(path.rfind('/') + 1u) != PrimName(GetName(r, objects[n]))) r.emplace<PrimPath>(objects[n], path.substr(path.find('/', 1u) + 1u));
+        if (objects[n] == state::Null || !native(scene.Nodes[n])) continue;
+        if (path.substr(path.rfind('/') + 1u) != PrimName(GetName(r, objects[n]))) r.emplace<PrimPath>(objects[n], path.substr(scene.Prototypes[scene.Nodes[n].Prototype].Path.size() + 1u));
     }
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
-        if (!scene.Nodes[n].Invisible || objects[n] == state::Null) continue;
-        r.emplace<Visibility>(objects[n], 0u);
-        ApplyVisibility(r, objects[n]);
+        const auto e = objects[n];
+        if (e == state::Null) continue;
+        if (scene.Nodes[n].Invisible) r.emplace_or_replace<Visibility>(e, 0u);
+        else if (splice && n == splice->Root && r.all_of<Visibility>(e)) r.remove<Visibility>(e);
+        else continue;
+        ApplyVisibility(r, e);
     }
     const auto frames = ImportPhysics(r, scene, objects, mesh_entities);
     if (!splice) {
@@ -638,13 +736,25 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         if (const auto *mesh = std::get_if<uint32_t>(&node.Content)) defaults = scene.Meshes[*mesh].Slots;
         else if (const auto source = shape_sources.find(node.GeometrySource); source != shape_sources.end()) defaults = MaterialSlotsOf(scene, scene.Nodes[source->second.second]);
 
+        // A retained mesh still carries the previous choice's materials.
+        // Compare the new bindings with the live slots before overriding them on this object.
+        std::span<const uint32_t> retained;
+        if (splice) {
+            const auto *mesh = std::get_if<uint32_t>(&node.Content);
+            if (mesh ? splice->Meshes.contains(*mesh) : splice->Shapes.contains(n)) {
+                const auto &store = r.Resources.get<const MeshStore>();
+                if (const auto id = DrawnStoreId(r, r.get<const ObjectGeometry>(object).Entity))
+                    retained = store.Arenas().PrimitiveMaterials.Get(store.Get(*id).PrimitiveMaterials);
+            }
+        }
         for (uint32_t s = 0; s < slots.size(); ++s) {
             const auto &slot = slots[s], &base = defaults[s];
             const auto add = [&](MaterialPurpose purpose, const std::string &path) {
                 object_materials[object].Base.emplace(MaterialBindingSlot{object, s, BindingPurpose(purpose)}, loader.BindingMaterial(slot, purpose, path));
             };
             const auto &all = AllMaterialPath(slot);
-            if (all != AllMaterialPath(base) || slot.DoubleSided != base.DoubleSided || slot.DisplayColor != base.DisplayColor ||
+            if ((s < retained.size() && retained[s] != MaterialIndexOf(r, loader.MaterialOf(slot, all).Entity)) ||
+                all != AllMaterialPath(base) || slot.DoubleSided != base.DoubleSided || slot.DisplayColor != base.DisplayColor ||
                 slot.Translucent != base.Translucent || (slot.Opinions[0] && all.empty())) add(MaterialPurpose::All, all);
             for (size_t p = 1u; p < ShadingPurposes.size(); ++p) {
                 if (const auto &path = slot.Opinions[p]) add(ShadingPurposes[p], *path);
@@ -690,10 +800,10 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         r.emplace_or_replace<KeptPrims>(acting, KeptPrims{std::move(scene_kept)});
     }
     KeyChannels(r, scene, objects, std::move(loader.Channels), HeldName(stage, "mesheditor:animation").value_or(path.stem().string()), splice != nullptr);
-    // Keep the stage file for variant switching and share prototype sets across instances.
+    // Resolve source choices at the owning instance or object path.
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
-        if (objects[n] == state::Null || scene.Nodes[n].Path.starts_with("/__Prototype")) continue;
-        if (r.all_of<ObjectMaterialVariants>(objects[n]) || std::ranges::any_of(scene.Nodes[n].Kept.Prims, [](const auto &entry) { return !entry.second.VariantSets.empty() && !entry.first.starts_with("/__Prototype"); })) r.emplace<::Path>(objects[n], path);
+        if (objects[n] == state::Null || native(scene.Nodes[n]) || (splice && n == splice->Root)) continue;
+        if (r.all_of<ObjectMaterialVariants>(objects[n]) || std::ranges::any_of(scene.Nodes[n].Kept.Prims, [](const auto &entry) { return !entry.second.VariantSets.empty(); })) r.emplace<::Path>(objects[n], path);
     }
     return {std::move(objects), first_camera};
 }
@@ -731,6 +841,9 @@ template<typename... C> void Repoint(state::Registry &r, const std::map<state::E
                 state::ForEachEntity(value, [&](state::Entity &reference) {
                     if (const auto found = moved.find(reference); found != moved.end()) reference = found->second, changed = true;
                 });
+                if constexpr (std::same_as<C, CollisionExclusions> || std::same_as<C, TriggerNodes>) {
+                    changed |= std::erase_if(value.Nodes, [&](auto node) { return !r.valid(node); }) != 0;
+                }
                 if (changed) r.replace<C>(e, std::move(value));
             }
         }(),
@@ -738,29 +851,23 @@ template<typename... C> void Repoint(state::Registry &r, const std::map<state::E
 }
 } // namespace
 
-std::expected<void, std::string> SelectVariant(state::Registry &r, state::Entity owner, const std::string &prim, const std::string &set, const std::string &variant) {
+std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, state::Entity owner, const std::string &prim, const std::string &set, const std::string &variant) {
     const profile::CpuScope scope{"SelectVariant"};
     const auto *source = r.try_get<const ::Path>(owner);
-    const KeptVariantSet *kept = nullptr;
-    if (const auto *held = r.try_get<const KeptPrims>(owner)) {
-        if (const auto found = held->Prims.find(prim); found != held->Prims.end() && found->second.VariantSets.contains(set)) kept = &found->second.VariantSets.at(set);
-    }
+    const auto *held = r.try_get<const KeptPrims>(owner);
+    const auto *kept = held ? held->FindSet(prim, set) : nullptr;
     if (!source || !kept) return std::unexpected{std::string{"the object holds no such variant set"}};
-    if (prim.starts_with("/__Prototype")) return std::unexpected{std::string{"the prim belongs to a prototype every instance of it shares"}};
-    if (!variant.empty() && !std::ranges::contains(kept->Variants, variant)) return std::unexpected{std::format("the set has no variant {}", variant)};
-    if (kept->Selection == variant) return {};
+    if (!variant.empty() && !kept->Variants.contains(variant)) return std::unexpected{std::format("the set has no variant {}", variant)};
+    if (kept->Selection == variant) return owner;
     const auto file = source->Value;
 
-    // Apply existing selections with the new variant and use instance selections for native prototypes.
-    std::vector<VariantChoice> selections;
-    for (const auto &held : ObjectVariantSets(r)) {
-        if (const auto *held_file = r.try_get<const ::Path>(held.Owner); held_file && held_file->Value == file) selections.push_back({held.PrimPath, held.Name, held.Selection});
-    }
-    const auto switched = std::ranges::find(selections, VariantChoice{prim, set, kept->Selection}) - selections.begin();
+    const auto all = ObjectVariantSets(r);
+    const auto target = std::ranges::find_if(all, [&](const auto &s) { return s.Owner == owner && s.Prim == prim && s.Name == set; });
+    if (target == all.end()) return std::unexpected{std::string{"the variant set has no source selection"}};
+    auto selections = SourceSelections(r, all, *target);
     const auto selecting = [&](const std::string &choice) {
-        auto changed = selections;
-        changed[switched].Variant = choice;
-        return Open(file, true, changed);
+        selections.back().Variant = kept->Source(choice);
+        return Open(file, true, selections);
     };
     const auto stage = selecting(variant);
     if (!stage) return std::unexpected{std::string{"the stage does not open"}};
@@ -782,30 +889,31 @@ std::expected<void, std::string> SelectVariant(state::Registry &r, state::Entity
     };
     collect(root);
 
+    // Match document objects once. Prototype nodes belong to a separate subgraph.
+    std::vector<state::Entity> existing(scene.Nodes.size(), state::Null);
+    for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
+        const auto &node = scene.Nodes[n];
+        if (node.Dropped || node.Prototype != NoIndex) continue;
+        if (const auto found = placed.find(node.Path); found != placed.end()) existing[n] = found->second;
+    }
+
     // Update binding-only variants in place except on instances that require rereading shared prototype prims.
-    const auto owner_node = std::ranges::find_if(scene.Nodes, [&](const SceneNode &node) {
-        const auto found = node.Kept.Prims.find(prim);
-        return found != node.Kept.Prims.end() && found->second.VariantSets.contains(set);
-    });
+    const auto owner_node = std::ranges::find_if(scene.Nodes, [&](const SceneNode &node) { return node.Kept.FindSet(prim, set); });
     if (owner_node != scene.Nodes.end() && !std::holds_alternative<Instance>(owner_node->Content)) {
         const auto at = PrimAt(*stage, prim);
         const auto sets = at ? VariantSets(*at) : std::vector<std::string>{};
         const auto order = uint32_t(std::ranges::find(sets, set) - sets.begin());
-        if (auto material = ReadMaterialVariantSet(scene, uint32_t(owner_node - scene.Nodes.begin()), prim, order, set, kept->Variants, variant, *stage, selecting)) {
-            std::vector<state::Entity> objects(scene.Nodes.size(), state::Null);
-            for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
-                if (const auto found = placed.find(scene.Nodes[n].Path); found != placed.end() && scene.Nodes[n].Prototype == NoIndex) objects[n] = found->second;
-            }
+        if (auto material = ReadMaterialVariantSet(scene, uint32_t(owner_node - scene.Nodes.begin()), prim, order, set, target->Variants, variant, *stage, selecting)) {
             std::map<state::Entity, ObjectMaterialVariants> object_materials;
             const auto hold = [&](state::Entity e) {
                 if (const auto *materials = r.try_get<const ObjectMaterialVariants>(e)) object_materials.emplace(e, *materials);
             };
             hold(owner);
-            for (const auto &binding : material->Base) hold(objects[binding.Node]);
+            for (const auto &binding : material->Base) hold(existing[binding.Node]);
             scene.Variants = {std::move(*material)};
             Loader loader{.R = r, .S = *stage, .In = scene, .File = file, .Splice = true};
             loader.LoadMaterials();
-            AddVariantSets(r, scene, objects, loader, false, object_materials);
+            AddVariantSets(r, scene, existing, loader, false, object_materials);
             // Preserve authored set order.
             auto &owner_sets = object_materials.at(owner).Sets;
             const auto later = std::ranges::find_if(owner_sets.begin(), owner_sets.end() - 1, [&](const MaterialVariantSet &other) {
@@ -824,42 +932,268 @@ std::expected<void, std::string> SelectVariant(state::Registry &r, state::Entity
             });
             // Retain object animation and key newly added materials.
             scene.Animation = {};
-            KeyChannels(r, scene, objects, std::move(loader.Channels), HeldName(*stage, "mesheditor:animation").value_or(file.stem().string()), true);
-            return {};
+            KeyChannels(r, scene, existing, std::move(loader.Channels), HeldName(*stage, "mesheditor:animation").value_or(file.stem().string()), true);
+            return owner;
         }
     }
 
-    if (!scene.Physics.Bodies.empty() || !scene.Physics.Colliders.empty() || !scene.Physics.Joints.empty()) return std::unexpected{std::format("the prims below {} hold UsdPhysics prims, which a variant switch leaves as they are", root_path)};
-    if (std::ranges::none_of(scene.Nodes, [&](const SceneNode &node) { return node.Path == root_path; })) return std::unexpected{std::format("the stage holds no prim at {} with the selection", root_path)};
-    std::map<std::string, std::pair<bool, bool>> selected;
-    for (const auto &[path, e] : placed) selected.emplace(path, std::pair{r.all_of<Selected>(e), r.all_of<Active>(e)});
+    if (!std::ranges::contains(scene.Nodes, root_path, &SceneNode::Path)) return std::unexpected{std::format("the stage holds no prim at {} with the selection", root_path)};
+    const auto previous = selecting(kept->Selection);
+    if (!previous) return std::unexpected{std::string{"the previous selection does not open"}};
+    // Preserve entity identities, graphs and local edits when only static placement or visibility changes.
+    const auto before = PrimAt(*previous, root_path);
+    const auto after = PrimAt(*stage, root_path);
+    const auto pose_only = [&] {
+        if (r.all_of<::Instance>(owner) || !before || !after || Prototype(*before) || Prototype(*after)) return false;
+        const auto same = [&](Prim a, Prim b) {
+            if (Path(a) != Path(b) || IsActive(a) != IsActive(b) || Prototype(a) || Prototype(b) || VariantSets(a) != VariantSets(b)) return false;
+            auto left = ComposedPrim(a), right = ComposedPrim(b);
+            const auto pose = [](const auto &entry) { return entry.second.Samples.empty() && (entry.first.starts_with("xformOp") || entry.first == "visibility"); };
+            if (placed.contains(Path(a))) {
+                std::erase_if(left.Properties, pose);
+                std::erase_if(right.Properties, pose);
+            }
+            return left == right;
+        };
+        return same(*before, *after) && std::ranges::equal(Descendants(*before), Descendants(*after), same);
+    };
+    const bool in_place = pose_only();
+    const bool same_root = root == owner && owner_node != scene.Nodes.end() && owner_node->Path == root_path;
+    const auto *instance = same_root ? std::get_if<Instance>(&owner_node->Content) : nullptr;
+    const bool swap_prototype = instance && r.all_of<::Instance>(owner);
     Splice splice{.Parent = ParentOrNull(r, root)};
     if (splice.Parent == state::Null) splice.Scenes = r.get<const SceneMembership>(root).Scenes;
-    Destroy(r, placed | std::views::values | std::ranges::to<std::vector>());
-    // Remove replaced meshes and unshared prototypes first to free their names.
-    ProcessObjectRemovals(r);
-    CollectUnplacedSubgraphs(r);
+
+    // Carry edits with their choice. Properties shared across choices keep their current document value.
+    auto updated = *kept;
+    const auto original = std::exchange(updated.Selection, variant);
+    auto &outgoing = updated.Inactive[kept->Source(original)];
+    VariantBranch incoming;
+    if (auto found = updated.Inactive.extract(kept->Source(variant))) incoming = std::move(found.mapped());
+    // Keep each edited graph with its choice when the same path resolves to different geometry.
+    std::map<std::string, state::Entity> varying;
+    const auto geometry_of = [](Prim prim) {
+        auto data = ComposedPrim(prim);
+        std::erase_if(data.Properties, [](const auto &p) { return !GeometryProperty(p.first); });
+        return data;
+    };
+    struct Prior {
+        bool Selected, Active, ExplicitlyVisible;
+    };
+    std::vector<Prior> prior(scene.Nodes.size());
+    for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
+        auto &node = scene.Nodes[n];
+        const auto e = existing[n];
+        if (e == state::Null) continue;
+        if (const auto *data = r.try_get<const KeptPrims>(e); !in_place && data) {
+            for (auto &[path, held] : node.Kept.Prims)
+                for (auto &[name, choice] : held.VariantSets)
+                    if (const auto *saved = data->FindSet(path, name); saved && saved != kept) choice = *saved;
+        }
+        const auto *v = r.try_get<const Visibility>(e);
+        prior[n] = {r.all_of<Selected>(e), r.all_of<Active>(e), v && v->Visible};
+        const auto old = PrimAt(*previous, node.Path), next = PrimAt(*stage, node.Path);
+        if (!old || !next) continue;
+        const auto &transform = r.get<const Transform>(e);
+        const bool moved = LocalTransform(*old) != LocalTransform(*next);
+        const bool toggled = Get<Token>(*old, "visibility") != Get<Token>(*next, "visibility");
+        if (moved) {
+            outgoing.Transforms.emplace(node.Path, transform);
+            if (const auto t = incoming.Transforms.find(node.Path); t != incoming.Transforms.end()) node.Ops = t->second;
+        } else node.Ops = transform;
+        if (toggled) {
+            outgoing.Visibility.emplace(node.Path, !v || v->Visible);
+            if (const auto vis = incoming.Visibility.find(node.Path); vis != incoming.Visibility.end()) node.Invisible = !vis->second;
+            prior[n].ExplicitlyVisible = false;
+        } else node.Invisible = v && !v->Visible;
+        if (in_place) {
+            if (moved) r.replace<Transform>(e, node.Ops.value_or(ToTransform(node.Transform)));
+            if (toggled) {
+                if (node.Invisible) r.emplace_or_replace<Visibility>(e, 0u);
+                else r.remove<Visibility>(e);
+                ApplyVisibility(r, e);
+            }
+            continue;
+        }
+        if (swap_prototype || !node.GprimPath.empty()) continue;
+        const auto *geometry = r.try_get<const ObjectGeometry>(e);
+        if (!geometry || r.any_of<ArmatureModifier>(e)) continue;
+        const auto mesh = std::get_if<uint32_t>(&node.Content);
+        if (!mesh && !std::holds_alternative<Shape>(node.Content)) continue;
+        if (mesh && (scene.Meshes[*mesh].Skin != NoIndex || scene.Meshes[*mesh].BlendShapes != NoIndex)) continue;
+        if (!Children(*old).empty() || !Children(*next).empty()) continue;
+        auto source = geometry->Entity;
+        if (geometry_of(*old) != geometry_of(*next)) {
+            varying.emplace(node.Path, source);
+            const auto saved = incoming.Subgraphs.find(node.Path);
+            if (saved == incoming.Subgraphs.end()) continue;
+            const auto parked = SubgraphObjects(r, saved->second);
+            if (parked.size() != 1 || !r.all_of<ObjectGeometry>(parked.front())) continue;
+            source = r.get<const ObjectGeometry>(parked.front()).Entity;
+            incoming.Subgraphs.erase(saved);
+        }
+        if (mesh) splice.Meshes.try_emplace(*mesh, source);
+        else splice.Shapes.emplace(n, source);
+    }
+    if (in_place) {
+        r.patch<KeptPrims>(owner, [&](auto &data) { data.Prims.at(prim).VariantSets.at(set) = std::move(updated); });
+        return owner;
+    }
+    // Preserve the owning object when only its prototype or children change.
+    const bool assembly = same_root && std::holds_alternative<std::monostate>(owner_node->Content) && r.get<const ObjectKind>(owner).Value == ObjectType::Empty &&
+                          !r.any_of<::Instance, PhysicsMotion, ColliderShape, PhysicsJoint, TriggerNodes, ObjectMaterialVariants>(owner);
+    if (swap_prototype || assembly) {
+        splice.Root = uint32_t(owner_node - scene.Nodes.begin());
+        splice.Existing = owner;
+    }
+    const auto carry = [&] { owner_node->Kept.Prims.at(prim).VariantSets.at(set) = std::move(updated); };
+    if (swap_prototype) {
+        outgoing.Prototype = r.get<const ::Instance>(owner).Primary().Subgraph;
+        if (r.valid(incoming.Prototype)) splice.Prototypes.emplace(scene.Prototypes[instance->Prototype].Path, incoming.Prototype);
+        carry();
+        Import(r, *stage, scene, file, &splice);
+        if (prior[splice.Root].ExplicitlyVisible) r.emplace_or_replace<Visibility>(owner, 1u);
+        return owner;
+    }
+    const auto sibling = r.get<const SceneChildren>(root).NextSibling;
+    auto removed = placed | std::views::values | std::ranges::to<std::vector>();
+    // A joint can own a scene-root frame at the world end. Recreate both frames
+    // for joints in this branch. Keep external joints attached to surviving bodies.
+    std::vector<std::pair<state::Entity, state::Entity>> retained;
+    std::set<state::Entity> descriptions;
+    for (const auto [frame, joint] : r.view<const PhysicsJoint>().each()) {
+        const auto *data = r.try_get<const KeptPrims>(frame);
+        const bool local = data && std::ranges::any_of(data->Prims, [&](const auto &p) { return HasPrefix(p.first, root_path); });
+        if (local && (std::ranges::contains(removed, frame) || std::ranges::contains(removed, joint.ConnectedNode))) {
+            removed.push_back(frame);
+            removed.push_back(joint.ConnectedNode);
+            descriptions.insert(joint.JointDescriptionEntity);
+        } else {
+            for (const auto end : {frame, joint.ConnectedNode}) {
+                if (!r.valid(end) || !std::ranges::contains(removed, end)) continue;
+                const auto parent = ParentOrNull(r, end);
+                if (parent == state::Null || !std::ranges::any_of(scene.Nodes, [&](const SceneNode &node) { return !node.Dropped && node.Prototype == NoIndex && node.Path == PrimPathOf(r, parent); }))
+                    return std::unexpected{std::string{"the selection removes a body used by an external joint"}};
+                retained.emplace_back(end, parent);
+                std::erase(removed, end);
+            }
+        }
+    }
+    if (splice.Existing != state::Null) std::erase(removed, splice.Existing);
+    // Park objects exclusive to the outgoing choice in an unplaced subgraph. Keep locally
+    // added children attached to their surviving parent, even when it is reimported.
+    std::map<std::string, state::Entity> reattach;
+    std::set<state::Entity> parked;
+    const auto park = [&](const std::string &path, std::vector<state::Entity> items) {
+        const auto graph = graph::CreateSubgraphOfItems(r, state::Document, std::move(items), {}, original);
+        UnplaceSubgraph(r, graph);
+        outgoing.Subgraphs.emplace(path, graph);
+    };
+    for (const auto &[path, e] : placed) {
+        if (e == root || parked.contains(e)) continue;
+        const auto parent = ParentOrNull(r, e);
+        if (parent == state::Null || r.any_of<PhysicsJoint>(e)) continue;
+        const auto old = PrimAt(*previous, path), next = PrimAt(*stage, path);
+        if (next && IsActive(*next)) continue;
+        const auto closure = ObjectClosure(r, e);
+        if (std::ranges::any_of(closure, [&](auto child) { return r.any_of<PhysicsJoint>(child); })) continue;
+        parked.insert_range(closure);
+        if (!old) {
+            reattach.emplace(path, e);
+            SetParent(r, e, state::Null);
+            continue;
+        }
+        park(path, closure);
+    }
+    for (const auto &[path, mesh] : varying) {
+        if (parked.contains(placed.at(path))) continue;
+        const auto held = AddMeshObject(r, mesh, {.Name = path.substr(path.rfind('/') + 1u), .Select = MeshObjectCreateInfo::SelectBehavior::None, .BeginTranslate = false});
+        park(path, {held});
+    }
+    std::erase_if(removed, [&](auto e) { return parked.contains(e); });
+    if (owner_node != scene.Nodes.end()) carry();
+    SortUnique(removed);
+    std::set<state::Entity> materials, filters, systems;
+    for (const auto e : removed) {
+        if (const auto *binding = r.try_get<const ColliderMaterial>(e)) {
+            materials.insert(binding->PhysicsMaterialEntity);
+            filters.insert(binding->CollisionFilterEntity);
+        }
+        if (const auto *trigger = r.try_get<const TriggerNodes>(e)) filters.insert(trigger->CollisionFilterEntity);
+    }
+    Destroy(r, removed);
+    // Retire only resources the replaced objects owned exclusively.
+    for (const auto [_, binding] : r.view<const ColliderMaterial>().each()) {
+        materials.erase(binding.PhysicsMaterialEntity);
+        filters.erase(binding.CollisionFilterEntity);
+    }
+    for (const auto [_, trigger] : r.view<const TriggerNodes>().each()) filters.erase(trigger.CollisionFilterEntity);
+    for (const auto e : materials) if (r.valid(e)) r.destroy(e);
+    for (const auto e : filters) {
+        if (!r.valid(e)) continue;
+        const auto &filter = r.get<const CollisionFilter>(e);
+        systems.insert_range(filter.Systems);
+        systems.insert_range(filter.CollideSystems);
+        r.destroy(e);
+    }
+    for (const auto [_, filter] : r.view<const CollisionFilter>().each()) {
+        for (const auto system : filter.Systems) systems.erase(system);
+        for (const auto system : filter.CollideSystems) systems.erase(system);
+    }
+    for (const auto e : systems) if (r.valid(e)) r.destroy(e);
+    for (const auto [_, joint] : r.view<const PhysicsJoint>().each()) descriptions.erase(joint.JointDescriptionEntity);
+    for (const auto e : descriptions) if (r.valid(e)) r.destroy(e);
+    const bool reuses_geometry = !splice.Meshes.empty() || !splice.Shapes.empty();
+    if (!reuses_geometry) ProcessObjectRemovals(r);
+    // Collect unused subgraphs after the replacement owns its retained branches.
     for (const auto [e, instance] : r.view<const ::Instance>().each()) {
         if (MembershipRoot(r, e) == state::Null) continue;
         const auto at = PrimAt(*stage, PrimPathOf(r, e));
-        if (const auto prototype = at ? Prototype(*at) : std::nullopt) splice.Prototypes.try_emplace(Path(*prototype), instance.SubgraphEntity);
+        if (const auto prototype = at ? Prototype(*at) : std::nullopt) splice.Prototypes.try_emplace(Path(*prototype), instance.Primary().Subgraph);
     }
     const auto objects = Import(r, *stage, scene, file, &splice).first;
+    std::map<std::string, state::Entity> imported;
+    for (uint32_t n = 0; n < objects.size(); ++n)
+        if (objects[n] != state::Null && scene.Nodes[n].Prototype == NoIndex) imported.emplace(scene.Nodes[n].Path, objects[n]);
+    for (const auto &[path, graph] : incoming.Subgraphs) {
+        if (!r.valid(graph)) continue;
+        const auto roots = SubgraphObjects(r, graph);
+        const auto top = std::ranges::find_if(roots, [&](auto e) { return ParentOrNull(r, e) == state::Null; });
+        if (top == roots.end()) continue;
+        reattach.emplace(path, *top);
+        r.destroy(graph);
+    }
+    for (const auto &[path, e] : reattach) {
+        const auto parent = imported.find(path.substr(0, path.rfind('/')));
+        if (parent == imported.end()) continue;
+        SetParent(r, e, parent->second);
+        if (const auto fresh = imported.find(path); fresh != imported.end()) {
+            MoveBefore(r, e, fresh->second);
+            Destroy(r, ObjectClosure(r, fresh->second));
+        }
+    }
+    if (reuses_geometry) ProcessObjectRemovals(r);
 
     // Redirect external references by prim path.
     std::map<state::Entity, state::Entity> moved;
     for (uint32_t n = 0; n < objects.size(); ++n) {
-        const auto found = placed.find(scene.Nodes[n].Path);
-        if (objects[n] == state::Null || scene.Nodes[n].Prototype != NoIndex || found == placed.end()) continue;
-        moved.emplace(found->second, objects[n]);
-        const auto [is_selected, is_active] = selected.at(found->first);
+        if (!r.valid(objects[n]) || existing[n] == state::Null) continue;
+        moved.emplace(existing[n], objects[n]);
+        if (existing[n] == root && n != splice.Root && r.valid(sibling)) MoveBefore(r, objects[n], sibling);
+        const auto [is_selected, is_active, visible] = prior[n];
+        if (visible) r.emplace_or_replace<Visibility>(objects[n], 1u);
+        if (n == splice.Root) continue;
         if (is_selected) r.emplace<Selected>(objects[n]);
         if (is_active) {
             r.clear<Active>();
             r.emplace<Active>(objects[n]);
         }
     }
-    Repoint<LightLinks, ObjectMaterialVariants, BoneConstraints, TriggerNodes, ViewCameraState>(r, moved);
-    return {};
+    for (const auto &[frame, parent] : retained) {
+        if (const auto to = moved.find(parent); to != moved.end()) SetParent(r, frame, to->second);
+    }
+    Repoint<LightLinks, ObjectMaterialVariants, BoneConstraints, TriggerNodes, CollisionExclusions, PhysicsJoint, ViewCameraState>(r, moved);
+    const auto current = moved.find(owner);
+    return current == moved.end() ? state::Null : current->second;
 }
 } // namespace usd

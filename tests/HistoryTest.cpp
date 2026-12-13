@@ -717,7 +717,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                     const bool nests = below(2) == 0u;
                     const auto instance = nests ? some_nested() : some_instance();
                     if (instance == state::Null) return false;
-                    const auto subgraph = r.get<const Instance>(instance).SubgraphEntity;
+                    const auto subgraph = r.get<const Instance>(instance).Primary().Subgraph;
                     if (r.get<const graph::SubgraphInterface>(subgraph).Ports.empty() && !expose_position(subgraph)) return false;
                     const auto &ports = r.get<const graph::SubgraphInterface>(subgraph).Ports;
                     const auto port = ports[below(ports.size())].Id;

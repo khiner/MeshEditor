@@ -5,6 +5,7 @@
 #include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
+#include "usd/Kept.h"
 
 namespace {
 // Include sub-elements, bones and joints as parts.
@@ -31,14 +32,16 @@ void Close(const state::Registry &r, std::vector<state::Entity> &closure, bool d
 } // namespace
 
 const graph::NumericValue *PortValueOf(const Instance &instance, uint16_t port_id) {
-    const auto found = std::ranges::find(instance.PortValues, port_id, &graph::PortValue::PortId);
-    return found == instance.PortValues.end() ? nullptr : &found->Value;
+    const auto &values = instance.Primary().PortValues;
+    const auto found = std::ranges::find(values, port_id, &graph::PortValue::PortId);
+    return found == values.end() ? nullptr : &found->Value;
 }
 
 void SetInstancePortValue(state::Registry &r, state::Entity object, uint16_t port_id, graph::NumericValue value) {
     r.patch<Instance>(object, [&](Instance &held) {
-        const auto found = std::ranges::lower_bound(held.PortValues, port_id, {}, &graph::PortValue::PortId);
-        if (found == held.PortValues.end() || found->PortId != port_id) held.PortValues.insert(found, {port_id, value});
+        auto &values = held.Primary().PortValues;
+        const auto found = std::ranges::lower_bound(values, port_id, {}, &graph::PortValue::PortId);
+        if (found == values.end() || found->PortId != port_id) values.insert(found, {port_id, value});
         else found->Value = value;
     });
 }
@@ -98,7 +101,7 @@ state::Entity SubgraphHolding(const state::Registry &r, state::Entity item) {
 
 std::vector<state::Entity> UsedSubgraphs(const state::Registry &r, state::Entity object) {
     std::vector<state::Entity> used;
-    if (const auto *instance = r.try_get<const Instance>(object)) used.push_back(instance->SubgraphEntity);
+    if (const auto *instance = r.try_get<const Instance>(object)) instance->ForEachBranch([&](const auto &branch) { used.push_back(branch.Subgraph); });
     const auto *drawn = r.try_get<const ObjectGeometry>(object);
     const auto *nodes = drawn ? r.try_get<const graph::GraphNodes>(drawn->Entity) : nullptr;
     for (auto node = nodes ? nodes->First : state::Null; node != state::Null; node = r.get<const graph::GraphNode>(node).Next) {
@@ -135,8 +138,15 @@ bool SubgraphPlaces(const state::Registry &r, state::Entity subgraph, state::Ent
 }
 
 bool SubgraphInstanced(const state::Registry &r, state::Entity subgraph) {
-    for (const auto [_, instance] : r.view<const Instance>().each())
-        if (instance.SubgraphEntity == subgraph) return true;
+    bool used = false;
+    for (const auto [_, instance] : r.view<const Instance>().each()) {
+        instance.ForEachBranch([&](const auto &branch) { used |= branch.Subgraph == subgraph; });
+        if (used) return true;
+    }
+    for (const auto [_, kept] : r.view<const usd::KeptPrims>().each()) {
+        kept.ForEachBranch([&](const auto &, const auto &branch) { used |= branch.Prototype == subgraph || std::ranges::contains(branch.Subgraphs | std::views::values, subgraph); });
+        if (used) return true;
+    }
     for (const auto [_, points] : r.view<const graph::InstanceOnPoints>().each())
         if (points.Subgraph == subgraph) return true;
     return false;
@@ -185,7 +195,7 @@ struct NodeWalk {
     }
     // Use one node per geometry placement and include any Instance subgraph.
     void Placements(state::Entity e, uint32_t node, uint32_t placer) {
-        if (const auto *instance = R.try_get<const Instance>(e)) Subgraph(instance->SubgraphEntity, node);
+        if (const auto *instance = R.try_get<const Instance>(e)) instance->ForEachPlacement([&](auto graph) { Subgraph(graph, node); });
         const auto *placements = PlacementsOf(R, e);
         for (uint32_t i = 0; placements && i < placements->Transforms.size(); ++i) Subgraph(placements->Subgraph, Push({.Source = e, .MeshEntity = placements->MeshEntity, .Parent = node, .At = i, .Placer = placer}));
     }
@@ -207,7 +217,8 @@ bool ParentCycle(const state::Registry &r, state::Entity child, state::Entity pa
     for (auto e = parent; e != state::Null; e = ParentOrNull(r, e)) {
         if (e == child) return true;
         // Prevent an object from becoming a descendant of an instance that places it.
-        if (const auto *instance = r.try_get<const Instance>(e); instance && SubgraphPlaces(r, instance->SubgraphEntity, child)) return true;
+        for (const auto graph : UsedSubgraphs(r, e))
+            if (SubgraphPlaces(r, graph, child)) return true;
     }
     return false;
 }

@@ -1203,7 +1203,7 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
             const auto source = build(f);
             const auto inner = f.Instantiate(source);
             const auto first = f.Instantiate(inner);
-            const auto inner_subgraph = r.get<const Instance>(inner).SubgraphEntity, outer_subgraph = r.get<const Instance>(first).SubgraphEntity;
+            const auto inner_subgraph = r.get<const Instance>(inner).Primary().Subgraph, outer_subgraph = r.get<const Instance>(first).Primary().Subgraph;
             const std::array roots{first, f.Add(action::object::Instantiate{outer_subgraph}), f.Add(action::object::Instantiate{outer_subgraph})};
             for (size_t i = 0; i < roots.size(); ++i) f.Do(UpdateOf<&Transform::P>(roots[i], vec3{2.f * float(i + 1u), 0, 0}));
             std::array<std::vector<std::pair<state::Entity, state::Entity>>, 3> shown;
@@ -1261,7 +1261,7 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
             f.Do(action::nodes::MakeUnique{roots[0]});
             const auto nested = instance_below(roots[0]);
             expect(fatal(nested != state::Null));
-            expect(!r.all_of<Instance>(roots[0]) && r.valid(original) && r.get<const Instance>(nested).SubgraphEntity == inner_subgraph);
+            expect(!r.all_of<Instance>(roots[0]) && r.valid(original) && r.get<const Instance>(nested).Primary().Subgraph == inner_subgraph);
             for (const auto &[source, e] : PlacedPairs(r, nested)) {
                 if (const auto *object = r.try_get<const ObjectGeometry>(source); object && r.all_of<graph::GeometryGraph>(object->Entity)) expect(r.get<const ObjectGeometry>(e).Entity == object->Entity);
             }
@@ -1332,6 +1332,13 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
         f.Undo();
         f.Do(action::nodes::SetPortValue{instances[0], port, words});
         expect(held(placed(0u, b)) == own && held(placed(1u, b)) == vec3{3, 0, 0} && held(b) == vec3{3, 0, 0});
+        // Two choices can place the same subgraph with independent port values.
+        f.DefineVariant(instances[0], "position", "custom", subgraph);
+        f.DefineVariant(instances[0], "position", "default", subgraph);
+        f.SelectVariant(instances[0], "position", "default");
+        expect(held(placed(0u, b)) == held(b));
+        f.SelectVariant(instances[0], "position", "custom");
+        expect(held(placed(0u, b)) == own);
         f.Do(action::selection::Select{instances[0]});
         DrawPanels(f, *f.Panels);
         // Duplicate only selected descendants and preserve parentage, local transforms, subgraph membership and instance port values.
@@ -1356,7 +1363,7 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
             const auto duplicate = duplicated();
             const auto below = *Children{&r, duplicate}.begin();
             expect(fatal(r.all_of<Instance>(below)));
-            expect(r.get<const Instance>(below).SubgraphEntity == subgraph && held(PlacedFor(r, below, b)) == own);
+            expect(r.get<const Instance>(below).Primary().Subgraph == subgraph && held(PlacedFor(r, below, b)) == own);
             f.Do(action::selection::Select{below});
             f.Do(action::object::Delete{});
         }

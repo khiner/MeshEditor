@@ -196,7 +196,7 @@ void Apply(state::Registry &r, const Action &action) {
         for (uint32_t i = 0u; i < groups.size(); ++i) {
             const auto src = groups[i].front();
             if (has_instance(src)) {
-                duplicates[i] = {AddInstance(r, r.get<const Instance>(src).SubgraphEntity, {.Name = std::string{NameStem(GetName(r, src))}, .Transform = *WorldTransformOf(r, src), .Select = MeshObjectCreateInfo::SelectBehavior::None}, r.get<const Instance>(src).PortValues)};
+                duplicates[i] = {AddInstance(r, r.get<const Instance>(src), {.Name = std::string{NameStem(GetName(r, src))}, .Transform = *WorldTransformOf(r, src), .Select = MeshObjectCreateInfo::SelectBehavior::None})};
             } else if (copied(groups[i])) together.push_back(groups[i]);
             else duplicates[i] = {linked ? DuplicateLinkedOne(r, src) : DuplicateOne(r, src, copy_of[i] == InvalidOffset ? nullptr : &copies_of[copy_of[i]], clones)};
         }
@@ -262,7 +262,7 @@ void Apply(state::Registry &r, const Action &action) {
             [&](DuplicateLinked) { duplicate(true); },
             [&](const Instantiate &a) {
                 if (!IsSceneSubgraph(r, a.Subgraph)) return Fail(r, "Choose a scene subgraph to instance");
-                AddInstance(r, a.Subgraph, {.Name = std::string{NameStem(GetName(r, a.Subgraph))}});
+                AddInstance(r, {.Base = {a.Subgraph}}, {.Name = std::string{NameStem(GetName(r, a.Subgraph))}});
             },
             [&](ToggleHidden) {
                 for (const auto e : SelectedIn(r)) {

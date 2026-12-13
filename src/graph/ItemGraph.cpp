@@ -285,7 +285,8 @@ void Apply(state::Registry &r, const MoveItems &a) {
             for (const auto used : UsedSubgraphs(r, object))
                 if (UseRecurses(r, used, a.Destination)) return Fail(r, "A subgraph cannot hold an instance of itself");
             for (auto above = ParentOrNull(r, object); above != state::Null; above = ParentOrNull(r, above))
-                if (r.all_of<Instance>(above) && UseRecurses(r, r.get<const Instance>(above).SubgraphEntity, a.Destination)) return Fail(r, "A subgraph cannot hold an item below an object with an Instance of that subgraph");
+                for (const auto used : UsedSubgraphs(r, above))
+                    if (UseRecurses(r, used, a.Destination)) return Fail(r, "A subgraph cannot hold an item below an object with an Instance of that subgraph");
         }
     }
     EraseItems(r, a.Graph, items);

@@ -7,6 +7,7 @@
 #include "mesh/MeshData.h"
 #include "mesh/Subdivision.h"
 #include "render/LightComponents.h"
+#include "scene/VariantSet.h"
 #include "usd/Audio.h"
 #include "usd/Geom.h"
 #include "usd/Kept.h"
@@ -113,8 +114,10 @@ struct Dome {
     KeptPrims Kept;
 };
 
+using InstanceSet = VariantSet<uint32_t>;
 struct Instance {
     uint32_t Prototype;
+    std::vector<InstanceSet> Sets{};
 };
 // A point instancer's placements of one prototype, in the instancer's space.
 struct InstancerPoints {

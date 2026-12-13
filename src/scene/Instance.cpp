@@ -25,6 +25,7 @@
 #include "selection/SelectionComponents.h"
 #include "snapshot/SnapshotRoles.h"
 #include "state/EntityReferences.h"
+#include "usd/Kept.h"
 
 namespace {
 // Remap references within each placement and store collider shapes only when their references change.
@@ -79,9 +80,10 @@ void CopyHelperGeometry(state::Registry &r, state::Entity source, state::Entity 
 
 // Visit instance overrides that promote updatable fields with the field and component type.
 void ForEachPorted(const state::Registry &r, const Instance &instance, auto &&fn) {
-    const auto *interface = instance.PortValues.empty() ? nullptr : r.try_get<const graph::SubgraphInterface>(instance.SubgraphEntity);
+    const auto &branch = instance.Primary();
+    const auto *interface = branch.PortValues.empty() ? nullptr : r.try_get<const graph::SubgraphInterface>(branch.Subgraph);
     if (!interface) return;
-    for (const auto &own : instance.PortValues) {
+    for (const auto &own : branch.PortValues) {
         const auto port = std::ranges::find(interface->Ports, own.PortId, &graph::SubgraphPort::Id);
         const auto *field = port != interface->Ports.end() ? std::get_if<graph::PromotedField>(&port->Binding) : nullptr;
         if (const auto type = field ? action::UpdatedType(field->Component) : std::nullopt) fn(own, *field, *type);
@@ -120,20 +122,29 @@ struct NodeCache {
 
 // Expand Instance subgraphs or use a placement node to draw bare geometry or place a subgraph.
 BlockShape ShapeOf(const state::Registry &r, state::Entity object, NodeCache &cache) {
-    if (const auto *instance = r.try_get<const Instance>(object)) return {cache(instance->SubgraphEntity), 1u};
+    const auto *instance = r.try_get<const Instance>(object);
+    if (instance && instance->Sets.size() < 2) return {cache(instance->Primary().Subgraph), 1u};
+    std::vector<PlacedNode> nodes;
+    const auto append = [&](const std::vector<PlacedNode> &placed) {
+        const auto offset = uint32_t(nodes.size());
+        for (auto node : placed) {
+            if (node.Parent != InvalidOffset) node.Parent += offset;
+            else if (!instance && UnderObject(r, node)) node.Parent = 0u;
+            if (node.Placer != InvalidOffset) node.Placer += offset;
+            else if (!instance) node.Placer = 0u;
+            nodes.push_back(node);
+        }
+    };
+    if (instance) {
+        instance->ForEachPlacement([&](auto graph) { append(cache(graph)); });
+        return {std::move(nodes), 1u};
+    }
     const auto *placements = PlacementsOf(r, object);
     if (!placements || placements->Transforms.empty()) return {};
-    // Subgraph placements draw no mesh directly and null subgraphs contribute no nodes.
     const auto &placed = cache(placements->Subgraph);
-    std::vector<PlacedNode> nodes;
     nodes.reserve(placed.size() + 1u);
     nodes.push_back({.Source = object, .MeshEntity = placements->MeshEntity, .At = OwnPlacement});
-    for (auto node : placed) {
-        if (node.Parent != InvalidOffset) ++node.Parent;
-        else if (UnderObject(r, node)) node.Parent = 0u;
-        node.Placer = node.Placer == InvalidOffset ? 0u : node.Placer + 1u;
-        nodes.push_back(node);
-    }
+    append(placed);
     return {std::move(nodes), uint32_t(placements->Transforms.size())};
 }
 
@@ -270,7 +281,7 @@ std::vector<state::Entity> PlacingObjects(const state::Registry &r, std::span<co
     std::vector<state::Entity> objects, meshes;
     if (subgraphs.empty()) return objects;
     for (const auto [object, instance] : r.view<const Instance>().each()) {
-        if (std::ranges::binary_search(subgraphs, instance.SubgraphEntity)) objects.push_back(object);
+        instance.ForEachPlacement([&](auto graph) { if (std::ranges::binary_search(subgraphs, graph)) objects.push_back(object); });
     }
     for (const auto [mesh, placements] : r.view<const graph::GraphPlacements>().each()) {
         if (std::ranges::binary_search(subgraphs, placements.Subgraph)) meshes.push_back(mesh);
@@ -327,9 +338,9 @@ bool IsSceneSubgraph(const state::Registry &r, state::Entity e) {
     return r.valid(root) && (r.all_of<Scene>(root) || (root == state::Document && !SubgraphObjects(r, e).empty()));
 }
 
-state::Entity AddInstance(state::Registry &r, state::Entity subgraph, const ObjectCreateInfo &info, std::vector<graph::PortValue> values) {
+state::Entity AddInstance(state::Registry &r, Instance instance, const ObjectCreateInfo &info) {
     const auto object = AddEmpty(r, info);
-    r.emplace<Instance>(object, subgraph, std::move(values));
+    r.emplace<Instance>(object, std::move(instance));
     return object;
 }
 
@@ -434,7 +445,7 @@ void PublishSubgraphInstances(state::Registry &r, bool all) {
             });
         }
     }
-    const auto holds_ports = [&](state::Entity object) { return r.valid(object) && r.all_of<Instance>(object) && !r.get<const Instance>(object).PortValues.empty(); };
+    const auto holds_ports = [&](state::Entity object) { return r.valid(object) && r.all_of<Instance>(object) && !r.get<const Instance>(object).Primary().PortValues.empty(); };
     if (all || (!revalued.empty() && (!changes.PortedTypes.empty() || std::ranges::any_of(revalued, holds_ports)))) TrackPorted(r, changes);
 }
 
@@ -493,7 +504,7 @@ void RegisterInstances(state::Registry &r) {
         (r.on_construct<Ts, &Used>(), ...);
         (r.on_update<Ts, &Used>(), ...);
         (r.on_destroy<Ts, &Used>(), ...);
-    }(TypeList<Instance, graph::InstanceOnPoints>{});
+    }(TypeList<Instance, graph::InstanceOnPoints, usd::KeptPrims>{});
 }
 
 bool BlocksSettled(const state::Registry &r) {
@@ -639,7 +650,7 @@ std::vector<SourceCopy> CopyObjects(state::Registry &r, std::span<const state::E
              ...);
         }(DuplicatedShown{});
         CopyHelperGeometry(r, source, copy);
-        if (const auto *instance = r.try_get<const Instance>(source)) r.emplace<Instance>(copy, instance->SubgraphEntity, instance->PortValues);
+        if (const auto *instance = r.try_get<const Instance>(source)) r.emplace<Instance>(copy, *instance);
     }
     // Preserve sibling order under copied parents and source entity order under `top`.
     struct Link {
@@ -722,9 +733,12 @@ state::Entity MakeInstanceUnique(state::Registry &r, state::Entity instance) {
         action::Fail(r, "Choose an object with an Instance, placed in a scene");
         return state::Null;
     }
-    const auto source = r.get<const Instance>(instance).SubgraphEntity;
+    const auto source = r.get<const Instance>(instance).Primary().Subgraph;
     // Apply promoted field overrides when copying objects and parts.
-    const auto copies = CopyObjects(r, SubgraphClosure(r, source), instance);
+    std::vector<state::Entity> objects;
+    r.get<const Instance>(instance).ForEachPlacement([&](auto graph) { objects.append_range(SubgraphObjects(r, graph)); });
+    SortUnique(objects);
+    const auto copies = CopyObjects(r, ObjectsWithParts(r, objects), instance);
     ForEachPorted(r, r.get<const Instance>(instance), [&](const graph::PortValue &own, const graph::PromotedField &field, state::TypeId) {
         if (const auto copy = CopyFor(copies, field.Entity); copy != field.Entity) action::StoreField(r, copy, copy, field.Component, field.Offset, own.Value.Words);
     });
@@ -738,7 +752,6 @@ state::Entity MakeInstanceUnique(state::Registry &r, state::Entity instance) {
     });
     r.remove<Instance>(instance);
     // Promote the copied fields on a new subgraph.
-    const auto objects = SubgraphObjects(r, source);
     std::vector<state::Entity> items;
     for (const auto &pair : copies) {
         if (std::ranges::binary_search(objects, pair.SourceEntity)) items.push_back(pair.CopyEntity);

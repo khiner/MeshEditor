@@ -76,7 +76,21 @@ final class StageBox {
                     if let cached = geometrySpecs[key] {
                         references = cached
                     } else {
-                        references = authored.prim(at: at)?.references ?? []
+                        var arcs = authored.prim(at: at)?.references ?? []
+                        // A selected branch can supply the prototype reference.
+                        // Follow it through to the same geometry as direct placements.
+                        if stack.identifier == root.identifier {
+                            let ownerPrim = stage.prim(at: at)
+                            if ownerPrim.isValid {
+                                let sets = ownerPrim.variantSets
+                                for set in sets.names {
+                                    guard let choice = sets[set]?.selection else { continue }
+                                    let branch = at.appending(variantSet: USDToken(set), variant: USDToken(choice))
+                                    arcs += authored.prim(at: branch)?.references ?? []
+                                }
+                            }
+                        }
+                        references = arcs
                         geometrySpecs[key] = references
                     }
                     for reference in references where reference.layerOffset == USDLayer.TimeOffset() {
@@ -406,8 +420,17 @@ public func usd_open(_ path: UsdText, _ loadPayloads: Bool, _ selections: Unsafe
     if selectionCount > 0 {
         guard let layer = try? USDLayer() else { return nil }
         for i in 0..<Int(selectionCount) {
-            guard let path = USDLayer.Path(validating: string(selections![3 * i])), let spec = overSpec(layer, path) else { continue }
-            let set = USDToken(string(selections![3 * i + 1])), variant = string(selections![3 * i + 2])
+            guard let path = USDLayer.Path(validating: string(selections![4 * i])), let spec = overSpec(layer, path) else { continue }
+            let set = USDToken(string(selections![4 * i + 1])), variant = string(selections![4 * i + 2])
+            // Instance proxies cannot own overrides. Expand just the ancestors of this choice in the temporary layer.
+            let instance = string(selections![4 * i + 3])
+            if !instance.isEmpty {
+                var parent = path.parent
+                while let at = parent, at.description == instance || at.description.hasPrefix(instance + "/") {
+                    layer.setField(at: at, name: USDToken("instanceable"), value: USDValue(false))
+                    parent = at.parent
+                }
+            }
             if variant.isEmpty { spec.blockVariantSelection(for: set) } else { spec.setVariantSelection(for: set, to: USDToken(variant)) }
         }
         session = layer
@@ -763,6 +786,25 @@ public func usd_set_variant_selection(_ stage: UnsafeMutableRawPointer, _ prim: 
     }
     b.stage.rootLayer.setField(at: spec.path, name: VariantSelection, value: b.scratchLayer.field(at: ScratchPath, name: VariantSelection) ?? USDValue())
     return true
+}
+
+@_cdecl("usd_variant_reference")
+public func usd_variant_reference(_ stage: UnsafeMutableRawPointer, _ ownerText: UsdText, _ set: UsdText, _ variant: UsdText, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) -> Bool {
+    let b = box(stage)
+    guard let owner = USDLayer.Path(validating: string(ownerText)) else { return false }
+    let site = owner.appending(variantSet: USDToken(string(set)), variant: USDToken(string(variant)))
+    for layer in b.layers(of: b.authoredLayer) {
+        guard let arcs = layer.prim(at: site)?.references, !arcs.isEmpty else { continue }
+        guard arcs.count == 1, arcs[0].isInternal, let path = arcs[0].primPath else { return false }
+        let child = path.appending(child: USDToken(string(set)))
+        if let inner = layer.prim(at: child)?.references, inner.count == 1, inner[0].isInternal, let source = inner[0].primPath {
+            send(source.description, context, sink)
+        } else {
+            send(path.description, context, sink)
+        }
+        return true
+    }
+    return false
 }
 
 @_cdecl("usd_authored_variant_target")

@@ -1454,7 +1454,7 @@ int main(int argc, const char **argv) {
             auto items = graph::GraphItems(source.R, FrameScene(source.R));
             std::erase_if(items, [&, closure = ObjectClosure(source.R, root)](state::Entity e) { return !std::ranges::binary_search(closure, e); });
             action::nodes::Apply(source.R, action::nodes::Action{action::nodes::Collapse{FrameScene(source.R), std::move(items)}});
-            AddInstance(source.R, *source.R.view<const graph::SubgraphItems>().begin(), {.Transform = {.P = {5, 0, 0}}});
+            AddInstance(source.R, {.Base = {*source.R.view<const graph::SubgraphItems>().begin()}}, {.Transform = {.P = {5, 0, 0}}});
             ProcessComponentEvents(source.R);
             expect(source.R.view<const ArmatureModifier>().size() == original_skins * 2);
         });

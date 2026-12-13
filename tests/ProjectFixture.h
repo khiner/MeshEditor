@@ -9,6 +9,7 @@
 #include "WorkspaceState.h"
 #include "action/Build.h"
 #include "action/Errors.h"
+#include "action/Scene.h"
 #include "animation/MorphWeights.h"
 #include "armature/ArmatureComponents.h"
 #include "editor/Engine.h"
@@ -103,6 +104,12 @@ struct Fixture : Engine {
         Audit();
         if (Step) Step(true);
         return node.value();
+    }
+    void DefineVariant(state::Entity owner, const std::string &set, const std::string &choice, state::Entity graph = state::Null) {
+        Do(action::scene::DefineVariant{owner, std::make_unique<action::scene::NewVariant>(set, choice, graph)});
+    }
+    void SelectVariant(state::Entity owner, const std::string &set, const std::string &choice, const std::string &prim = {}) {
+        Do(action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>(prim, set, choice)});
     }
     // Direct scene writes produce a single history node without replay actions.
     void Commit(std::string label) {
@@ -322,7 +329,7 @@ struct NaiveExpansion {
     // Apply the world transform and propagate hidden state through Instance and graph placements within scope.
     void Entity(state::Entity e, state::Entity shown, const Scope &scope, const mat4 &world, bool hidden, uint32_t placement) {
         if (const auto *geometry = R.try_get<const ObjectGeometry>(shown)) Out.push_back({geometry->Entity, e, world, hidden, placement});
-        if (const auto *instance = R.try_get<const Instance>(e)) Subgraph(instance->SubgraphEntity, scope, world, hidden, placement);
+        if (const auto *instance = R.try_get<const Instance>(e)) instance->ForEachPlacement([&](auto graph) { Subgraph(graph, scope, world, hidden, placement); });
         const auto *placements = PlacementsOf(R, shown);
         for (uint32_t i = 0; placements && i < placements->Transforms.size(); ++i) {
             const auto frame = ToMatrix(ComposeUnder(&world, placements->Transforms[i]));

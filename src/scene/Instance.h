@@ -1,6 +1,8 @@
 #pragma once
+#include <algorithm>
 #include <optional>
 #include <span>
+#include <string>
 
 #include "Range.h"
 #include "gpu/Transform.h"
@@ -8,15 +10,31 @@
 #include "graph/NumericValue.h"
 #include "object/ObjectCreateInfo.h"
 #include "scene/Entity.h"
+#include "scene/VariantSet.h"
 #include "state/DirtySet.h"
 #include "state/Registry.h"
 
-// Persist Instance on Empty objects and place subgraph objects as Derived entities relative to the Empty.
-// Inherit source values except remapped references, port overrides and derived state.
-// Share source geometry, materials and armature.
+struct InstanceBranch {
+    state::Entity Subgraph{state::Null};
+    std::vector<graph::PortValue> PortValues{}; // Local overrides sorted by port ID
+};
+using InstanceVariantSet = VariantSet<InstanceBranch>;
+
+// An Empty places either its base subgraph or one branch per set. The first placement exposes the instance ports.
 struct Instance {
-    state::Entity SubgraphEntity{state::Null};
-    std::vector<graph::PortValue> PortValues; // Local overrides sorted by port ID
+    InstanceBranch Base{};
+    std::vector<InstanceVariantSet> Sets{};
+
+    auto &Primary(this auto &self) { return self.Sets.empty() ? self.Base : self.Sets.front().Selected(); }
+    void ForEachPlacement(auto &&visit) const {
+        if (Sets.empty()) visit(Base.Subgraph);
+        for (const auto &set : Sets) visit(set.Selected().Subgraph);
+    }
+    void ForEachBranch(this auto &self, auto &&visit) {
+        if (self.Sets.empty()) visit(self.Base);
+        for (auto &set : self.Sets)
+            for (auto &[_, branch] : set.Variants) visit(branch);
+    }
 };
 
 // Include nested objects, parts and graph placements.
@@ -103,7 +121,7 @@ state::Entity PlacedFor(const state::Registry &, state::Entity object, state::En
 // Detect self-parenting and cycles through descendants or instancing ancestors.
 bool ParentCycle(const state::Registry &, state::Entity child, state::Entity parent);
 
-state::Entity AddInstance(state::Registry &, state::Entity subgraph, const ObjectCreateInfo &, std::vector<graph::PortValue> = {});
+state::Entity AddInstance(state::Registry &, Instance, const ObjectCreateInfo &);
 // Replace an in-scene Instance with a subgraph of independent copies with overrides applied.
 // Preserve nested instances and their port values and report failure with null for invalid targets.
 state::Entity MakeInstanceUnique(state::Registry &, state::Entity object);

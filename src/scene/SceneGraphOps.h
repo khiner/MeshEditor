@@ -1,6 +1,8 @@
 #pragma once
 
 void Unlink(state::Registry &, state::Entity node);
+// Move a linked node before another child of the same parent.
+void MoveBefore(state::Registry &, state::Entity node, state::Entity sibling);
 
 // Append under the new parent or to the root list while preserving local Transform.
 // Detached roots inherit previous scenes and parented roots give up their membership.

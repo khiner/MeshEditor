@@ -550,7 +550,7 @@ void Apply(state::Registry &r, const Action &action) {
                                 EmplaceObject(r, e, ObjectType::Empty);
                                 r.emplace<Visibility>(e);
                                 EmplaceUniqueName(r, e, NameStem(GetName(r, kept.Subgraph)));
-                                r.emplace<Instance>(e, kept.Subgraph);
+                                r.emplace<Instance>(e, InstanceBranch{kept.Subgraph});
                             } else {
                                 r.emplace<ObjectGeometry>(e, kept.MeshEntity);
                                 EmplaceObject(r, e, ObjectType::Mesh);

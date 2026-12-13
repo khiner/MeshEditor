@@ -102,7 +102,7 @@ const SubgraphInterface *InterfaceOf(const state::Registry &r, state::Entity use
         const auto subgraph = SubgraphOf(r, use);
         return subgraph.Entity == state::Null ? nullptr : subgraph.Registry->try_get<const SubgraphInterface>(subgraph.Entity);
     }
-    if (const auto *instance = r.try_get<const Instance>(use)) return r.try_get<const SubgraphInterface>(instance->SubgraphEntity);
+    if (const auto *instance = r.try_get<const Instance>(use)) return r.try_get<const SubgraphInterface>(instance->Primary().Subgraph);
     return r.try_get<const SubgraphInterface>(use);
 }
 const SubgraphPort *PortOf(const state::Registry &r, state::Entity use, uint16_t port) {
@@ -343,7 +343,13 @@ void DropUsePorts(state::Registry &r, state::Entity subgraph) {
     }
     for (const auto instance : SortedEntities(r.view<const Instance>())) {
         const auto &held = r.get<const Instance>(instance);
-        if (held.SubgraphEntity == subgraph && std::ranges::any_of(held.PortValues, gone)) r.patch<Instance>(instance, [&](Instance &edited) { std::erase_if(edited.PortValues, gone); });
+        bool stale = false;
+        held.ForEachBranch([&](const auto &branch) { stale |= branch.Subgraph == subgraph && std::ranges::any_of(branch.PortValues, gone); });
+        if (stale) r.patch<Instance>(instance, [&](Instance &edited) {
+            edited.ForEachBranch([&](auto &branch) {
+                if (branch.Subgraph == subgraph) std::erase_if(branch.PortValues, gone);
+            });
+        });
     }
 }
 void SetParameterDefault(state::Registry &r, state::Entity node, uint16_t socket, NumericValue value) {
@@ -763,7 +769,7 @@ void Apply(state::Registry &r, const ClearPortValue &a) {
     const auto *port = r.any_of<SubgraphNode, Instance>(a.Owner) || r.all_of<Subgraph, GraphNodes>(a.Owner) ? PortOf(r, a.Owner, a.Port) : nullptr;
     if (!port || !(ReadsDefault(*port) || (port->Selection && port->Direction == SocketDirection::In) || (std::holds_alternative<PromotedField>(port->Binding) && r.all_of<Instance>(a.Owner)))) return Fail(r, "Clear the value of an input port of a subgraph node, an instance or a subgraph");
     if (const auto *instance = r.try_get<const Instance>(a.Owner)) {
-        if (PortValueOf(*instance, a.Port)) r.patch<Instance>(a.Owner, [&](Instance &held) { std::erase_if(held.PortValues, [&](const PortValue &own) { return own.PortId == a.Port; }); });
+        if (PortValueOf(*instance, a.Port)) r.patch<Instance>(a.Owner, [&](Instance &held) { std::erase_if(held.Primary().PortValues, [&](const PortValue &own) { return own.PortId == a.Port; }); });
     } else if (r.all_of<SubgraphNode>(a.Owner)) {
         const auto *own = NodePortOf(r, a.Owner, a.Port);
         if (!own || (!own->Value && !own->Selection)) return;

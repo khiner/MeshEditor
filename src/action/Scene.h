@@ -37,21 +37,30 @@ struct SetEnvironmentColorSpace {
     std::string ColorSpace;
 };
 
-struct MaterialVariantName {
+struct NewVariant {
     std::string Set, Variant;
+    state::Entity Subgraph{state::Null}; // Material choices have no subgraph.
 };
-struct DefineMaterialVariant {
+struct DefineVariant {
     state::Entity Owner;
-    std::unique_ptr<MaterialVariantName> Name;
-    bool Remove{};
+    std::unique_ptr<NewVariant> Name;
 };
-// Use an empty prim for owner material variants and an empty variant for none.
+// Use an empty prim for editable material and instance sets. An empty variant clears the selection when supported.
 struct VariantName {
     std::string Prim, Set, Variant;
 };
 struct SelectVariant {
     state::Entity Owner;
     std::unique_ptr<VariantName> Name;
+};
+struct VariantEdit {
+    std::string Prim, Set, Variant;
+    std::string Rename{}; // Empty to remove.
+    std::string Replacement{}; // Select before removing the current variant.
+};
+struct EditVariant {
+    state::Entity Owner;
+    std::unique_ptr<VariantEdit> Edit;
 };
 struct BindVariantMaterial {
     state::Entity Owner, Object;
@@ -61,7 +70,7 @@ struct BindVariantMaterial {
     std::optional<state::Entity> Material;
 };
 
-using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, SetEnvironmentImage, SetEnvironmentColorSpace, DefineMaterialVariant, SelectVariant, BindVariantMaterial>;
+using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, SetEnvironmentImage, SetEnvironmentColorSpace, DefineVariant, SelectVariant, BindVariantMaterial, EditVariant>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::scene

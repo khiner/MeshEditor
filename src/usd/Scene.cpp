@@ -1026,6 +1026,29 @@ struct Reader {
         }
     }
 
+    // An authored branch set names subgraphs directly. Read each distinct
+    // prototype once, without composing a stage for every choice.
+    Instance ReadInstance(Prim prim, Prim prototype) {
+        if (const auto names = GetArray<Token>(prim, "mesheditor:instanceVariantSets"); names && !names->empty()) {
+            std::vector<InstanceSet> sets;
+            for (const auto &name : *names) {
+                const auto &set = name.Text;
+                const auto choices = Variants(prim, set);
+                InstanceSet held{set, VariantSelection(prim, set).value_or(""), {}};
+                for (const auto &choice : choices) {
+                    const auto path = VariantReference(S, Path(prim), set, choice);
+                    const auto source = path ? PrimAt(S, *path) : std::nullopt;
+                    if (!source || SpecifierOf(*source) != UsdSpecifierClass) break;
+                    held.Variants.emplace(choice, PrototypeOf(*source, false, *path));
+                }
+                if (!held.Variants.contains(held.Selection) || held.Variants.size() != choices.size()) break;
+                sets.push_back(std::move(held));
+            }
+            if (sets.size() == names->size()) return Instance{sets.front().Selected(), std::move(sets)};
+        }
+        return Instance{PrototypeOf(prototype, false, Path(prim))};
+    }
+
     void Visit(Prim prim, bool prototype_root) {
         if (!IsActive(prim) || SpecifierOf(prim) != UsdSpecifierDef) return;
         const auto type = TypeName(prim);
@@ -1084,7 +1107,13 @@ struct Reader {
         // Preserve geometry properties on skipped gprims.
         bool unread = false;
         const auto prototype = Prototype(prim);
-        if (prototype && ReadsAsPrims(*prototype)) {
+        if (CurrentPrototype == NoIndex && !S.ExpandedInstances.empty() && std::ranges::contains(S.ExpandedInstances, Path(prim))) {
+            node_here();
+            const auto node = Stack.back().Node;
+            const auto index = PrototypeOf(prim, false, Path(prim));
+            Out.Nodes[node].Content = Instance{index};
+            visit_children = false;
+        } else if (prototype && ReadsAsPrims(*prototype)) {
             node_here();
             Proxies.emplace_back(Path(*prototype), ProxyPath(Path(prim)));
             for (const auto child : Children(*prototype)) Visit(child, false);
@@ -1093,8 +1122,8 @@ struct Reader {
         } else if (prototype) {
             node_here();
             const auto node_index = Stack.back().Node;
-            const auto index = PrototypeOf(*prototype, false, Path(prim));
-            Out.Nodes[node_index].Content = Instance{index};
+            auto instance = ReadInstance(prim, *prototype);
+            Out.Nodes[node_index].Content = std::move(instance);
             visit_children = false;
         } else if (type == "Mesh") {
             unread = !ReadMesh(prim, node_here(), MeshKind::Polygons);

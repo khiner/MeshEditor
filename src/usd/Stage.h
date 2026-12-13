@@ -146,6 +146,7 @@ template<auto Free> struct Releaser {
 
 struct Stage {
     std::unique_ptr<void, Releaser<usd_release>> Handle;
+    std::vector<std::string> ExpandedInstances{};
     explicit Stage(void *handle) : Handle{handle} {}
 };
 
@@ -168,6 +169,7 @@ template<Flat T> struct Array {
 // Empty clears the selection.
 struct VariantChoice {
     std::string Prim, Set, Variant;
+    std::string Instance{}; // Compose descendant selections through this instance in the session layer.
     bool operator==(const VariantChoice &) const = default;
 };
 // Session-layer selections override all stage layers.
@@ -298,6 +300,8 @@ bool ValuesEqual(Attribute, Attribute, Time = {});
 
 // Replace selections on an OpenOver stage or clear them with an empty set.
 bool SetVariantSelection(Prim, std::string_view set, std::string_view variant, std::span<const Token> blocked = {});
+// Return the single internal reference authored on a variant.
+std::optional<std::string> VariantReference(const Stage &, std::string_view owner, std::string_view set, std::string_view variant);
 // An empty variant target denotes an explicit empty relationship.
 std::optional<std::string> AuthoredVariantTarget(const Stage &, std::string_view owner, std::string_view set, std::string_view variant, std::string_view target, std::string_view relationship);
 } // namespace usd

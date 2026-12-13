@@ -9,6 +9,7 @@
 #include "usd/SceneImport.h"
 
 #include "File.h"
+#include "Path.h"
 #include "Profile.h"
 #include "SortUnique.h"
 #include "TransformMath.h"
@@ -247,6 +248,7 @@ struct Writer {
     std::set<std::filesystem::path> Packaged{};
     std::map<std::string, bool> IdentifierOnly{}; // Exclude assets used only as assetInfo source identifiers from packages, as in OpenUSD.
     std::map<state::Entity, std::string> PrototypePaths{};
+    std::map<state::Entity, std::string> DormantPaths{};
     std::map<std::string, std::vector<Token>> MaterialVariantSets{};
     std::map<std::string, std::string> ConvertedSounds{}; // WAV replacements for unsupported package formats
     double StartCode{0}, CodesPerSecond{24}; // StartCode corresponds to zero seconds.
@@ -1272,6 +1274,7 @@ struct Writer {
         return children;
     }
     std::string PathFor(state::Entity e, std::string_view parent) {
+        if (const auto found = DormantPaths.find(e); found != DormantPaths.end()) return found->second;
         const auto *path = R.try_get<const PrimPath>(e);
         if (path && path->Value.starts_with('/') && !Used.contains(path->Value)) {
             Used.insert(path->Value);
@@ -1328,7 +1331,8 @@ struct Writer {
         } else if (const auto *instance = R.try_get<const Instance>(e)) {
             job.Kind = Kind::Instance;
             job.Type = KeptTypeOf(e, path);
-            job.Prototype = PrototypePath(instance->SubgraphEntity);
+            job.Prototype = PrototypePath(instance->Primary().Subgraph);
+            for (const auto &set : instance->Sets) Branches(set, [&](const auto &, auto graph) { PrototypePath(graph); });
         } else if (!children.empty() && std::ranges::all_of(children, [&](state::Entity child) { return PlacesInstances(child) && R.get<const Transform>(child) == Transform{} && ChildrenOf(child).empty(); })) {
             // Combine colocated point objects under an Empty into one instancer.
             job.Kind = Kind::Instancer;
@@ -1358,8 +1362,33 @@ struct Writer {
         for (const auto child : children) Plan(child, path);
         for (const auto &[root, root_path] : prototype_roots) Plan(root, "", root_path);
     }
+    // Reserve paths and write references in the same order, with the selected choice first.
+    static void Branches(const InstanceVariantSet &set, auto &&visit) {
+        visit(set.Selection, set.Selected().Subgraph);
+        for (const auto &[name, branch] : set.Variants)
+            if (name != set.Selection) visit(name, branch.Subgraph);
+    }
+
     // Plan nested prototype dependencies under class prims.
     void PlanPrototypes() {
+        // Export unplaced alternatives with the same geometry, materials and graph evaluation as live objects.
+        for (const auto &[e, kept] : R.view<const KeptPrims>().each()) {
+            if (!Paths.contains(e)) continue;
+            kept.ForEachBranch([&](const auto &path, const VariantBranch &branch) {
+                if (R.valid(branch.Prototype) && path == PrimPathOf(R, e)) PrototypePath(branch.Prototype);
+                for (const auto &[source, graph] : branch.Subgraphs) {
+                    const auto base = PrototypePath(graph) + source.substr(source.rfind('/'));
+                    const auto record = [&](this auto &&self, state::Entity object, const std::string &at) -> void {
+                        DormantPaths.emplace(object, at);
+                        for (const auto child : ChildrenOf(object)) {
+                            const auto original = PrimPathOf(R, child);
+                            self(child, at + original.substr(original.rfind('/')));
+                        }
+                    };
+                    for (const auto root : RootsOf(graph)) record(root, base);
+                }
+            });
+        }
         for (size_t i = 0; i < Prototypes.size(); ++i) {
             const auto subgraph = Prototypes[i];
             for (const auto root : RootsOf(subgraph)) Plan(root, PrototypePaths.at(subgraph));
@@ -1471,7 +1500,26 @@ struct Writer {
             case Kind::Light: WriteLight(prim, e); break;
             case Kind::Instance:
                 SetMetadata(prim, "instanceable", ScalarValue(true));
-                AddReference(prim, "", job.Prototype);
+                if (const auto &instance = R.get<const Instance>(e); !instance.Sets.empty()) {
+                    std::vector<Token> names;
+                    for (const auto &entry : instance.Sets) {
+                        const auto set = PrimName(entry.Name);
+                        names.push_back(Token{set});
+                        Branches(entry, [&](const auto &choice, auto graph) {
+                            auto target = PrototypePaths.at(graph);
+                            // Give each contribution its own namespace so like-named children do not merge.
+                            if (instance.Sets.size() > 1) {
+                                const auto wrapper = UniquePath("/Prototypes", set);
+                                SetSpecifier(DefinePrim(S, wrapper, "Xform"), UsdSpecifierClass);
+                                AddReference(DefinePrim(S, wrapper + "/" + set, "Xform"), "", target);
+                                target = wrapper;
+                            }
+                            AddReference(AddVariant(prim, set, VariantName(choice)), "", target);
+                        });
+                        SetVariantSelection(prim, set, VariantName(entry.Selection));
+                    }
+                    SetArray(Custom(prim, "instanceVariantSets", "token[]"), std::span<const Token>{names});
+                } else AddReference(prim, "", job.Prototype);
                 break;
             case Kind::Instancer: WriteInstancer(prim, job); break;
             case Kind::Skeleton: {
@@ -2677,6 +2725,268 @@ struct Writer {
         for (const auto &[key, value] : kept->Metadata) SetMetadata(prim, key, WrittenValue(value, key));
     }
 
+    void WriteProperty(PrimSpec prim, const std::string &name, const KeptProperty &property, auto rebased) {
+        if (property.TypeName.empty()) {
+            const auto relationship = MakeRelationship(prim, name, property.Custom);
+            SetTargets(relationship, property.Targets | std::views::transform(rebased) | std::ranges::to<std::vector>());
+            for (const auto &[key, value] : property.Metadata) SetMetadata(relationship, key, WrittenValue(value, key));
+            return;
+        }
+        const auto attribute = MakeAttribute(prim, name, property.TypeName, property.Custom, property.Uniform);
+        // An unconnected, valueless retained attribute represents a block.
+        if (property.Default) SetValue(attribute, WrittenValue(*property.Default));
+        else if (property.Samples.empty() && property.Targets.empty()) Block(attribute);
+        for (const auto &[time, value] : property.Samples) SetValue(attribute, WrittenValue(value), time);
+        if (!property.Targets.empty()) SetConnections(attribute, property.Targets | std::views::transform(rebased) | std::ranges::to<std::vector>());
+        for (const auto &[key, value] : property.Metadata) SetMetadata(attribute, key, WrittenValue(value, key));
+    }
+
+    // Variant opinions are weaker than properties authored directly on a prim.
+    // Move edited values into the selected choice and author only differences from
+    // the unselected composition for the other choices.
+    static PrimSpec Below(PrimSpec root, std::string_view suffix) {
+        for (const auto part : suffix | std::views::split('/'))
+            if (!part.empty()) root = OverChild(root, std::string_view{part});
+        return root;
+    }
+
+    static void ConvertBranchPrim(Prim prim, KeptPrim &data, const Conversion &conversion) {
+        if (data.Properties.contains("xformOpOrder")) {
+            std::set<double> times;
+            std::erase_if(data.Properties, [&](const auto &entry) {
+                if (!entry.first.starts_with("xformOp:")) return false;
+                for (const auto &[time, _] : entry.second.Samples) times.insert(time);
+                return true;
+            });
+            const auto matrix = [&](Time t) {
+                const auto local = LocalTransform(prim, t);
+                return ScalarValue(Matrix4d{conversion.Transform(local ? local->Rows : Identity4)});
+            };
+            auto &op = data.Properties["xformOp:transform"];
+            op.TypeName = "matrix4d";
+            op.Default = matrix({});
+            for (const auto t : times) op.Samples.emplace(t, matrix(t));
+            data.Properties["xformOpOrder"].Default = Value{.Type = UsdStorageToken, .IsArray = true, .Texts = {"xformOp:transform"}};
+        }
+        for (auto &[name, property] : data.Properties) {
+            if (name != "points" && name != "normals" && name != "positions" && name != "primvars:normals") continue;
+            const auto convert = [&](Value &v) {
+                if (v.Type != StorageOf<Float3>) return;
+                for (size_t i = 0; i + sizeof(Float3) <= v.Bytes.size(); i += sizeof(Float3)) {
+                    Float3 p;
+                    std::memcpy(&p, v.Bytes.data() + i, sizeof p);
+                    p = ToFloat3(name.ends_with("normals") ? conversion.Direction(p) : conversion.Point(p));
+                    std::memcpy(v.Bytes.data() + i, &p, sizeof p);
+                }
+            };
+            if (property.Default) convert(*property.Default);
+            for (auto &[_, value] : property.Samples) convert(value);
+        }
+    }
+
+    using Branch = std::map<std::string, KeptPrim>;
+    static Branch ReadBranch(Prim root) {
+        Branch branch;
+        const Conversion conversion{MetersPerUnit(*root.Owner), UpAxis(*root.Owner) == "Z"};
+        const auto visit = [&](this auto &&self, Prim prim, const std::string &suffix) -> void {
+            auto &data = branch.emplace(suffix, ComposedPrim(prim)).first->second;
+            if (!IsActive(prim)) data.Metadata["active"] = ScalarValue(false);
+            if (conversion.Scale != 1 || conversion.ZUp) ConvertBranchPrim(prim, data, conversion);
+            for (const auto child : Children(Prototype(prim).value_or(prim))) self(child, suffix + "/" + PrimIdentifier(child));
+        };
+        visit(root, "");
+        return branch;
+    }
+
+    // A transform stack varies as a unit, including operations shared with the base.
+    static std::string_view PropertyGroup(std::string_view name) { return name.starts_with("xformOp") ? "xformOp" : name; }
+    using ChangedProperties = std::map<std::string, std::set<std::string, std::less<>>>;
+    void WriteBranchEdits(PrimSpec variant, const std::string &path, const std::string &target_path, const VariantBranch &edits, const Branch &base, ChangedProperties &changed) {
+        for (const auto &[child, graph] : edits.Subgraphs) {
+            if (!HasPrefix(child, path)) continue;
+            const auto suffix = child.substr(path.size());
+            const auto &graph_path = PrototypePaths.at(graph);
+            if (!base.contains(suffix)) {
+                AddReference(Below(variant, suffix.substr(0, suffix.rfind('/'))), "", graph_path);
+                continue;
+            }
+            // A common prim can have a different cooked mesh for each selection.
+            AddReference(Below(variant, suffix), "", graph_path + child.substr(child.rfind('/')));
+            if (const auto current = PrimAt(S, target_path + suffix)) {
+                const auto &live = S.Specs[current->Index];
+                for (const auto index : live.Properties) {
+                    const auto &name = S.Specs[index].Name;
+                    if (GeometryProperty(name)) changed[suffix].insert(name);
+                }
+            }
+        }
+        for (const auto &[at, transform] : edits.Transforms) {
+            if (!HasPrefix(at, path)) continue;
+            const auto suffix = at.substr(path.size());
+            changed[suffix].insert("xformOp");
+            const auto site = Below(variant, suffix);
+            WriteTransform(site, state::Null, transform);
+            if (transform == Transform{}) PutArray<Token>(site, "xformOpOrder", "token[]", {}, true);
+        }
+        for (const auto &[at, visible] : edits.Visibility) {
+            if (!HasPrefix(at, path)) continue;
+            const auto suffix = at.substr(path.size());
+            changed[suffix].insert("visibility");
+            PutToken(Below(variant, suffix), "visibility", visible ? "inherited" : "invisible", false);
+        }
+    }
+
+    std::expected<void, std::string> WriteSourceVariants() {
+        auto sets = ObjectVariantSets(R);
+        std::erase_if(sets, [](const auto &set) { return set.Kind != VariantKind::Composed; });
+        std::set<std::pair<std::string, std::string>> written;
+        // Finish nested sets before moving any child into a parent variant.
+        std::ranges::stable_sort(sets, std::greater{}, [](const auto &v) { return v.Prim.size(); });
+        for (const auto &item : sets) {
+            if (!Paths.contains(item.Owner)) continue;
+            const auto &file = R.get<const ::Path>(item.Owner).Value;
+            const auto &path = item.Prim;
+            const auto target_path = item.Instance.empty() ? path : PrototypePaths.at(R.get<const Instance>(item.Owner).Primary().Subgraph) + path.substr(item.Instance.size());
+            if (!written.emplace(target_path, item.Name).second) continue;
+            const auto &definition = *R.get<const KeptPrims>(item.Owner).FindSet(path, item.Name);
+            const auto owner = PrimAt(S, target_path);
+            if (!owner) return std::unexpected{std::format("Cannot locate variant owner {} in the export", target_path)};
+            auto selections = SourceSelections(R, sets, item);
+            const auto source = Open(file, true, selections);
+            const auto root = source ? PrimAt(*source, path) : std::nullopt;
+            if (!root || !std::ranges::contains(VariantSets(*root), item.Name))
+                return std::unexpected{std::format("Cannot export {} on {} without its source {}", item.Name, path, file.string())};
+            const auto base = ReadBranch(*root);
+            std::map<std::string, std::string> materials;
+            for (const auto &[e, target] : MaterialPaths) {
+                const auto *from = R.try_get<const ::Path>(e);
+                if (from && from->Value == file && R.all_of<PrimPath>(e)) materials.emplace(R.get<const PrimPath>(e).Value, target);
+            }
+            const auto remap = [&](const std::string &target) {
+                const auto found = materials.find(target);
+                return found == materials.end() ? target : found->second;
+            };
+            const auto include_material = [&](const Stage &stage, const std::string &target) {
+                if (target.empty() || materials.contains(target) || PrimAt(S, target)) return;
+                const auto material = PrimAt(stage, target);
+                if (!material || TypeName(*material) != "Material") return;
+                for (const auto &[suffix, data] : ReadBranch(*material)) {
+                    const auto dest = DefinePrim(S, target + suffix, data.Type);
+                    WritePrimMetadata(dest, &data);
+                    for (const auto &[name, value] : data.Properties) WriteProperty(dest, name, value, remap);
+                }
+            };
+            const auto write = [&](PrimSpec site, const std::string &name, const KeptProperty &property, const Stage &stage) {
+                if (name.starts_with("material:binding")) {
+                    for (const auto &target : property.Targets) include_material(stage, target);
+                }
+                WriteProperty(site, name, property, remap);
+            };
+            auto &spec = S.Specs[owner->Index];
+            const bool instance = item.Instance.empty() && R.all_of<Instance>(item.Owner) && !spec.References.empty();
+            const auto prototype = instance ? spec.References.front().PrimPath : std::string{};
+            if (instance && !item.Selection.empty()) spec.References.clear();
+            const auto exported = [&](const std::string &name) { return definition.Source(name) != name ? VariantName(name) : name; };
+            const auto active = item.Selection.empty() ? *owner : AddVariant(*owner, item.Name, exported(item.Selection));
+            if (!item.Selection.empty()) SetVariantSelection(*owner, item.Name, exported(item.Selection));
+            ChangedProperties changed;
+            std::set<std::string> added;
+            const VariantBranch empty;
+            for (const auto &[choice, original_name] : definition.Variants) {
+                selections.back().Variant = original_name;
+                const auto stage = Open(file, true, selections);
+                const auto at = stage ? PrimAt(*stage, path) : std::nullopt;
+                if (!at || VariantSelection(*at, item.Name) != selections.back().Variant)
+                    return std::unexpected{std::format("Cannot compose {} = {} on {}", item.Name, choice, path)};
+                const bool selected = choice == item.Selection;
+                const auto variant = selected ? active : AddVariant(*owner, item.Name, exported(choice));
+                const auto saved = definition.Inactive.find(original_name);
+                const auto &edits = saved == definition.Inactive.end() ? empty : saved->second;
+                WriteBranchEdits(variant, path, target_path, edits, base, changed);
+                const bool stored = instance && R.valid(edits.Prototype);
+                std::string branch_path;
+                if (instance) {
+                    branch_path = stored ? PrototypePaths.at(edits.Prototype) : selected ? prototype : UniquePath("/Prototypes", choice);
+                    if (!selected && !stored) SetSpecifier(DefinePrim(S, branch_path, "Xform"), UsdSpecifierClass);
+                    AddReference(variant, "", branch_path);
+                }
+                for (const auto &[suffix, data] : ReadBranch(*at)) {
+                    const bool proxy = instance && !suffix.empty();
+                    if (proxy && stored) continue;
+                    const auto child_path = path + suffix;
+                    const auto original = base.find(suffix);
+                    const bool fresh = proxy || original == base.end();
+                    const bool cached_geometry = !fresh && edits.Subgraphs.contains(child_path);
+                    if (!cached_geometry && std::ranges::any_of(edits.Subgraphs, [&](const auto &entry) { return HasPrefix(child_path, entry.first); })) continue;
+                    if (fresh && selected) {
+                        if (!proxy) added.insert(suffix);
+                        continue;
+                    }
+                    const auto dest = [&] { return proxy ? DefinePrim(S, branch_path + suffix, data.Type) : Below(variant, suffix); };
+                    if (fresh) {
+                        const auto child = dest();
+                        SetSpecifier(child, UsdSpecifierDef);
+                        S.Specs[child.Index].TypeName = data.Type;
+                        WritePrimMetadata(child, &data);
+                    }
+                    const auto differs = [&](const auto &entry) {
+                        const auto &props = original->second.Properties;
+                        const auto same = props.find(entry.first);
+                        return same == props.end() || same->second != entry.second;
+                    };
+                    const bool stack = !fresh && std::ranges::any_of(data.Properties, [&](const auto &p) { return p.first.starts_with("xformOp") && differs(p); });
+                    for (const auto &entry : data.Properties) {
+                        const auto &[name, property] = entry;
+                        if (cached_geometry && GeometryProperty(name)) continue;
+                        const auto group = PropertyGroup(name);
+                        if (group == "xformOp" && edits.Transforms.contains(child_path)) continue;
+                        if (group == "visibility" && edits.Visibility.contains(child_path)) continue;
+                        if (!fresh) {
+                            if (!(group == "xformOp" ? stack : differs(entry))) continue;
+                            changed[suffix].emplace(group);
+                            if (selected) continue;
+                        }
+                        const auto site = dest();
+                        if (name.starts_with("material:binding")) Apply(site, "MaterialBindingAPI");
+                        write(site, name, property, *stage);
+                    }
+                }
+            }
+            for (const auto &suffix : added) {
+                const auto child = PrimAt(S, target_path + suffix);
+                if (!child) continue;
+                const auto parent = suffix.substr(0, suffix.rfind('/'));
+                if (const auto from = PrimAt(S, target_path + parent)) MoveSpec(*from, Below(active, parent), child->Index);
+            }
+            for (const auto &[suffix, names] : changed) {
+                const auto from = PrimAt(S, target_path + suffix);
+                if (!from) continue;
+                // Keep defaults weaker than variants so blocking a selection restores the base.
+                std::optional<PrimSpec> defaults;
+                const auto fallback = [&] {
+                    if (!defaults) {
+                        const auto weak = UniquePath("", "VariantDefaults");
+                        defaults = DefinePrim(S, weak, "");
+                        SetSpecifier(*defaults, UsdSpecifierClass);
+                        AddReference(*from, "", weak);
+                    }
+                    return *defaults;
+                };
+                const auto varied = [&](const std::string &name) { return names.contains(PropertyGroup(name)); };
+                if (const auto original = base.find(suffix); !item.Selection.empty() && original != base.end()) {
+                    for (const auto &[name, property] : original->second.Properties)
+                        if (varied(name)) write(fallback(), name, property, *source);
+                }
+                const auto properties = S.Specs[from->Index].Properties;
+                for (const auto index : properties) {
+                    const auto &name = S.Specs[index].Name;
+                    if (varied(name)) MoveSpec(*from, item.Selection.empty() ? fallback() : Below(active, suffix), index);
+                }
+            }
+        }
+        return {};
+    }
+
     void WriteKept() {
         std::map<state::Entity, std::string_view> prototype_of;
         for (const auto &[subgraph, prototype] : PrototypePaths) {
@@ -2695,7 +3005,12 @@ struct Writer {
             }
             const auto found = prototype_of.find(entity);
             const auto prototype = found == prototype_of.end() ? std::string_view{} : found->second;
-            for (const auto &[path, prim] : kept.Prims) entries.push_back({Rebased(path, prototype), prototype, &prim});
+            for (const auto &[path, prim] : kept.Prims) {
+                if (R.all_of<Instance>(entity) && path.starts_with(PrimPathOf(R, entity) + "/")) continue;
+                if (const auto held = DormantPaths.find(entity); held != DormantPaths.end()) {
+                    entries.push_back({held->second, prototype, &prim});
+                } else entries.push_back({Rebased(path, prototype), prototype, &prim});
+            }
         }
         std::ranges::sort(entries, {}, [](const Entry &entry) { return std::string_view{entry.Path}; });
         for (const auto &[path, prototype, kept] : entries) {
@@ -2709,25 +3024,7 @@ struct Writer {
             const auto found = PrimAt(S, path);
             const auto prim = found && !TypeName(*found).empty() ? *found : DefinePrim(S, path, kept->Type);
             WritePrimMetadata(prim, kept);
-            for (const auto &[name, property] : kept->Properties) {
-                if (property.TypeName.empty()) {
-                    const auto relationship = MakeRelationship(prim, name, property.Custom);
-                    SetTargets(relationship, property.Targets | std::views::transform(rebased) | std::ranges::to<std::vector>());
-                    for (const auto &[key, value] : property.Metadata) SetMetadata(relationship, key, WrittenValue(value, key));
-                    continue;
-                }
-                const auto attribute = MakeAttribute(prim, name, property.TypeName, property.Custom, property.Uniform);
-                // An unconnected, valueless retained attribute represents a block.
-                if (property.Default) SetValue(attribute, WrittenValue(*property.Default));
-                else if (property.Samples.empty() && property.Targets.empty()) Block(attribute);
-                for (const auto &[time, value] : property.Samples) SetValue(attribute, WrittenValue(value), time);
-                if (!property.Targets.empty()) SetConnections(attribute, property.Targets | std::views::transform(rebased) | std::ranges::to<std::vector>());
-                for (const auto &[key, value] : property.Metadata) SetMetadata(attribute, key, WrittenValue(value, key));
-            }
-            for (const auto &[set, variants] : kept->VariantSets) {
-                for (const auto &variant : variants.Variants) AddVariant(prim, set, variant);
-                if (!variants.Selection.empty()) SetVariantSelection(prim, set, variants.Selection);
-            }
+            for (const auto &[name, property] : kept->Properties) WriteProperty(prim, name, property, rebased);
         }
     }
     // Resolve prototype-relative paths beneath the class prim.
@@ -2842,19 +3139,21 @@ struct Writer {
                 auto path = BindingPath(target->Geometry, slot.Slot);
                 if (!PrimAt(S, path)) continue;
                 if (path == owner.Path || path.starts_with(owner.Path + "/")) return Site{std::move(path), geometry->Entity};
+                if (owner.Kind == Kind::Instance) {
+                    const auto &instance = R.get<const Instance>(owner.Entity);
+                    if (instance.Sets.size() > 1) {
+                        for (const auto &set : instance.Sets) {
+                            const auto &prefix = PrototypePaths.at(set.Selected().Subgraph);
+                            if (path.starts_with(prefix + "/")) return Site{owner.Path + "/" + PrimName(set.Name) + path.substr(prefix.size()), geometry->Entity};
+                        }
+                        continue;
+                    }
+                }
                 if (!owner.Prototype.empty() && path.starts_with(owner.Prototype + "/")) {
                     return Site{owner.Path + path.substr(owner.Prototype.size()), geometry->Entity};
                 }
             }
             return {};
-        };
-        const auto at = [&](PrimSpec base, std::string_view path) {
-            for (size_t begin = 1; begin < path.size();) {
-                const auto end = std::min(path.find('/', begin), path.size());
-                base = OverChild(base, path.substr(begin, end - begin));
-                begin = end + 1u;
-            }
-            return base;
         };
         struct BindingSite {
             std::optional<std::vector<std::string>> Base;
@@ -2882,7 +3181,7 @@ struct Writer {
                         if (!target) continue;
                         const auto relationship = MaterialRelationships[uint8_t(key.Purpose)];
                         sites[{target->Path, relationship}].Varied = true;
-                        const auto spec = at(variant, std::string_view{target->Path}.substr(owner.Path.size()));
+                        const auto spec = Below(variant, std::string_view{target->Path}.substr(owner.Path.size()));
                         Apply(spec, "MaterialBindingAPI");
                         Bind(spec, relationship, paths(material, target->Mesh, key.Purpose));
                     }
@@ -2904,7 +3203,7 @@ struct Writer {
                 }
             }
             if (!binding.Base) continue;
-            const auto local = existing ? *existing : at(Root(S), path);
+            const auto local = existing ? *existing : Below(Root(S), path);
             auto destination = local;
             if (binding.Varied) {
                 if (fallback_scope.empty()) {
@@ -3341,10 +3640,16 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     }
     w.WriteMaterials();
     w.WriteKept();
+    if (const auto result = w.WriteSourceVariants(); !result) {
+        if (package) std::filesystem::remove_all(dir, error);
+        return std::unexpected{result.error()};
+    }
     if (!roots.empty()) {
-        SetMetadata(root, "defaultPrim", ScalarValue(Token{w.Paths.at(roots.front()).substr(1u)}));
+        // A scene root can also appear in a prototype planned later.
+        const auto &root_path = w.Jobs.front().Path;
+        SetMetadata(root, "defaultPrim", ScalarValue(Token{root_path.substr(1u)}));
         // Preserve scene and active animation names on the default prim.
-        const auto default_prim = *PrimAt(stage, w.Paths.at(roots.front()));
+        const auto default_prim = *PrimAt(stage, root_path);
         if (const auto *name = r.try_get<const Name>(scene)) w.PutCustom(default_prim, "scene", "string", name->Value);
         if (const auto *animations = r.try_get<const Animations>(state::Document); animations && animations->Active < animations->Names.size()) w.PutCustom(default_prim, "animation", "string", animations->Names[animations->Active]);
     }

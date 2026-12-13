@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gpu/Transform.h"
+#include "state/Entity.h"
 #include "usd/Stage.h"
 #include "usd/UsdSchema.h"
 
@@ -20,10 +22,22 @@ struct KeptProperty {
     std::map<std::string, Value> Metadata{};
     bool operator==(const KeptProperty &) const = default;
 };
-// Preserve variant names and selection only.
+// Dormant branches keep document objects out of the active scene. Common paths retain only varying fields.
+struct VariantBranch {
+    std::map<std::string, Transform> Transforms{};
+    std::map<std::string, bool> Visibility{};
+    std::map<std::string, state::Entity> Subgraphs{};
+    state::Entity Prototype{state::Null};
+    bool operator==(const VariantBranch &) const = default;
+};
 struct KeptVariantSet {
     std::string Selection;
-    std::vector<std::string> Variants;
+    std::map<std::string, std::string, std::less<>> Variants; // Editable name to source name.
+    std::map<std::string, VariantBranch> Inactive{}; // Key edits by source name so renaming only changes the label.
+    const std::string &Source(const std::string &choice) const {
+        const auto found = Variants.find(choice);
+        return found == Variants.end() ? choice : found->second;
+    }
     bool operator==(const KeptVariantSet &) const = default;
 };
 // Preserve type, unmapped schemas, metadata, properties and retained variant sets outside composition.
@@ -33,11 +47,27 @@ struct KeptPrim {
     std::map<std::string, Value> Metadata{};
     std::map<std::string, KeptProperty> Properties{};
     std::map<std::string, KeptVariantSet> VariantSets{};
+    void MakeTargetsRelative(std::string_view prefix) {
+        for (auto &[_, property] : Properties)
+            for (auto &target : property.Targets)
+                if (target.starts_with(prefix)) target.erase(0, prefix.size());
+    }
     bool operator==(const KeptPrim &) const = default;
 };
 // Key by source path and use relative paths for prims and targets inside native prototypes.
 struct KeptPrims {
     std::map<std::string, KeptPrim> Prims;
+    const KeptVariantSet *FindSet(const std::string &path, const std::string &name) const {
+        const auto prim = Prims.find(path);
+        if (prim == Prims.end()) return nullptr;
+        const auto set = prim->second.VariantSets.find(name);
+        return set == prim->second.VariantSets.end() ? nullptr : &set->second;
+    }
+    void ForEachBranch(auto &&visit) const {
+        for (const auto &[path, prim] : Prims)
+            for (const auto &[_, set] : prim.VariantSets)
+                for (const auto &[_, branch] : set.Inactive) visit(path, branch);
+    }
     bool operator==(const KeptPrims &) const = default;
 };
 
@@ -45,6 +75,7 @@ struct KeptPrims {
 // Use relative paths inside native prototypes.
 struct PrimPath {
     std::string Value;
+    uint64_t PrototypeMaterialHash{}; // A variant can change a network at the same instance-relative path.
     bool operator==(const PrimPath &) const = default;
 };
 // Substitute underscores for invalid prim-name characters.
@@ -61,4 +92,10 @@ bool Mapped(Prim, std::string_view property);
 // Pass property names from this prim.
 KeptPrim Keep(Prim, std::span<const std::string> property_names, bool unread = false);
 bool HoldsData(const KeptPrim &);
+// Separate geometry from placement and physics opinions when a branch retains an edited mesh.
+inline bool GeometryProperty(std::string_view name) {
+    return !name.starts_with("xformOp") && name != "visibility" && !name.starts_with("physics:");
+}
+// Include mapped properties when comparing alternate compositions on export.
+KeptPrim ComposedPrim(Prim);
 } // namespace usd

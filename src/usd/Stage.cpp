@@ -95,10 +95,15 @@ ValueType TypeOfName(std::string_view name) {
 std::optional<Stage> Open(const std::filesystem::path &path, bool load_payloads, std::span<const VariantChoice> selections) {
     CreateLog();
     std::vector<UsdText> texts;
-    texts.reserve(selections.size() * 3u);
-    for (const auto &[prim, set, variant] : selections) texts.insert(texts.end(), {ToText(prim), ToText(set), ToText(variant)});
+    texts.reserve(selections.size() * 4u);
+    for (const auto &[prim, set, variant, instance] : selections)
+        texts.insert(texts.end(), {ToText(prim), ToText(set), ToText(variant), ToText(instance)});
     auto *handle = usd_open(ToText(path.native()), load_payloads, texts.data(), int32_t(selections.size()));
-    return handle ? std::optional<Stage>{std::in_place, handle} : std::nullopt;
+    if (!handle) return {};
+    Stage stage{handle};
+    for (const auto &choice : selections)
+        if (!choice.Instance.empty()) stage.ExpandedInstances.push_back(choice.Instance);
+    return stage;
 }
 std::optional<Stage> OpenOver(const Stage &stage, std::span<const Prim> prims) {
     const auto indices = prims | std::views::transform(&Prim::Index) | std::ranges::to<std::vector>();
@@ -214,6 +219,10 @@ bool ValuesEqual(Attribute a, Attribute b, Time time) {
 bool SetVariantSelection(Prim prim, std::string_view set, std::string_view variant, std::span<const Token> blocked) {
     const auto names = blocked | std::views::transform([](const Token &name) { return ToText(name.Text); }) | std::ranges::to<std::vector>();
     return usd_set_variant_selection(prim.Owner->Handle.get(), prim.Index, ToText(set), ToText(variant), names.data(), int32_t(names.size()));
+}
+
+std::optional<std::string> VariantReference(const Stage &stage, std::string_view owner, std::string_view set, std::string_view variant) {
+    return ReadOptionalString(usd_variant_reference, stage.Handle.get(), ToText(owner), ToText(set), ToText(variant));
 }
 
 std::optional<std::string> AuthoredVariantTarget(const Stage &stage, std::string_view owner, std::string_view set, std::string_view variant, std::string_view target, std::string_view relationship) {

@@ -216,7 +216,7 @@ UseCounts CountSubgraphUses(const state::Registry &r) {
         if (const auto *builtin = std::get_if<BuiltinSubgraphId>(&node.SubgraphId)) ++uses.ByBuiltinSubgraph[size_t(*builtin)];
         else if (const auto subgraph = UserSubgraph(node.SubgraphId); subgraph != state::Null) users.push_back(subgraph);
     }
-    for (const auto [_, instance] : r.view<const Instance>().each()) users.push_back(instance.SubgraphEntity);
+    for (const auto e : r.view<const Instance>()) users.append_range(UsedSubgraphs(r, e));
     uses.Used = users;
     std::erase(uses.Used, state::Null);
     SortUnique(uses.Used);
@@ -273,8 +273,15 @@ void DrawUsers(const state::Registry &r, NodesPanel &panel, state::Entity item) 
 // Edits always set the instance override.
 void DrawInstance(state::Registry &r, NodesPanel &panel, state::Entity instance) {
     const auto &held = r.get<const Instance>(instance);
-    const auto subgraph = held.SubgraphEntity;
+    const auto subgraph = held.Primary().Subgraph;
     Text("Instance of %s", GetName(r, subgraph).c_str());
+    for (const auto &set : held.Sets | std::views::drop(1)) {
+        PushID(set.Name.c_str());
+        if (Button("Reveal")) Reveal(r, panel, set.Selected().Subgraph);
+        SameLine();
+        Text("%s / %s", set.Name.c_str(), set.Selection.c_str());
+        PopID();
+    }
     if (Button("Reveal subgraph")) Reveal(r, panel, subgraph);
     SameLine();
     if (Button("Make unique")) action::Emit(action::nodes::MakeUnique{instance});
@@ -535,7 +542,7 @@ bool EnterNode(const state::Registry &r, NodesPanel &panel, state::Entity item) 
         path.push_back(item);
         EnterGraph(panel, panel.Canvas.Path.empty() ? GraphOf(r, item) : panel.Canvas.Root, panel.Canvas.Object, std::move(path));
     } else if (const auto *instance = r.try_get<const Instance>(item)) {
-        EnterGraph(panel, instance->SubgraphEntity, state::Null);
+        EnterGraph(panel, instance->Primary().Subgraph, state::Null);
     } else if (r.all_of<GraphNodes>(item) || r.any_of<Scene, ArmatureObject, SubgraphItems>(item)) {
         EnterGraph(panel, item, state::Null);
     } else if (const auto mesh = GetMeshEntity(r, item); r.all_of<GeometryGraph>(mesh)) {
@@ -557,7 +564,9 @@ void DrawSceneNodeMenu(const state::Registry &r, NodesPanel &panel, state::Entit
         if (MenuItem("Instance", nullptr, false, IsSceneSubgraph(r, entity))) action::Emit(action::object::Instantiate{entity});
     }
     if (const auto *instance = entity != state::Document ? r.try_get<const Instance>(entity) : nullptr) {
-        if (MenuItem("Enter")) EnterGraph(panel, instance->SubgraphEntity);
+        if (MenuItem("Enter")) EnterGraph(panel, instance->Primary().Subgraph);
+        for (const auto &set : instance->Sets | std::views::drop(1))
+            if (MenuItem(("Enter " + set.Name).c_str())) EnterGraph(panel, set.Selected().Subgraph);
         if (MenuItem("Make unique")) action::Emit(action::nodes::MakeUnique{entity});
         if (MenuItem("Expand")) action::Emit(action::nodes::Expand{entity});
         if (MenuItem("Expand all levels")) action::Emit(action::nodes::Expand{entity, true});

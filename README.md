@@ -161,9 +161,15 @@ It reads them with [USDKit](https://developer.apple.com/documentation/usdkit), A
 | UsdSkel | Armatures, skins, blend shapes and skeletal animation |
 | Time samples | Transform, visibility, joint, material, camera and light keys, including texture transforms and light size |
 | UsdPhysics | Rigid bodies, colliders, joints, physics materials and collision groups |
-| Variant sets | Objects can select their own material variant and share geometry with objects that have a different selection. Other variant sets load their authored selection |
+| Variant sets | Switch scene branches independently and give objects different finishes on shared geometry |
 
-In the scene node editor, open an object's **Material variants** section to create a finish, select it, or change its material slots. The viewport uses the **Full** binding, falling back to **All purposes**. USD export also preserves the **Preview** binding.
+Select an object and open **Variants**. Each set has a menu. Choose a variant, edit it in the scene, and switch back to it to see your edits. **Edit variants** lets you rename the selection or remove a variant. When removing the current variant, choose what to show in its place. To change a choice inside a shared prototype, select the instance. Other instances keep their selections.
+
+On an instance, open **Add scene set**, name the set (for example, `legs`) and its current branch, then click **Name current branch**. Under **Edit variants**, click **Add branch**, enter a name and choose **Add from subgraph**. Use **Add scene set** again to place a second subgraph, such as a backrest. Each menu switches one part independently. Edits to a subgraph appear wherever that branch is used.
+
+Under **Material variants**, open **Add material set** and name the set and its first variant. Open **Edit variants** below its menu to change the selected variant's material slots or choose **Add material variant**. The viewport uses the **Full** binding, falling back to **All purposes**. USD export also preserves the **Preview** binding.
+
+Keep external USD files available. MeshEditor reads source alternatives on demand when switching and exporting.
 
 A save writes one layer holding the whole document, including prims MeshEditor does not use, with MeshEditor-only data in `mesheditor:` attributes.
 MeshEditor does not yet load displacement, volumes, cubic and NURBS curves, time-sampled points or surfaces built from BSDF nodes, and renders OpenPBR volume scattering as diffuse transmission.

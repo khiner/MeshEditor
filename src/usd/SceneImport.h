@@ -6,6 +6,7 @@
 #include <array>
 #include <expected>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,16 +35,24 @@ inline constexpr std::array<std::string_view, 4> StageExtensions{".usd", ".usda"
 std::expected<state::Entity, std::string> LoadStage(state::Registry &, const std::filesystem::path &);
 // Prefer retained prim paths over names derived from the parent path and object name.
 std::string PrimPathOf(const state::Registry &, state::Entity object);
-// Pass the source prim to SelectVariant or omit it for editable sets.
+enum class VariantKind { Subgraph, Material, Composed };
+// Prim identifies a set on the source stage. PrimPath identifies the target in the editor.
 struct ObjectVariantSet {
     state::Entity Owner;
-    std::string Prim, PrimPath, Name, Selection; // Use the owner path for material variants.
+    std::string Prim, PrimPath, Name, Selection;
     std::vector<std::string> Variants;
+    VariantKind Kind;
+    std::string SourceSelection{};
+    std::string Instance{}; // Enclosing native instance path for choices on a proxy.
 };
-// Include editable instance and material variants and imported USD sets outside native prototypes.
+// Use the same choices for the inspector, capture and stage composition.
+std::vector<ObjectVariantSet> ObjectVariantSets(const state::Registry &, state::Entity owner);
 std::vector<ObjectVariantSet> ObjectVariantSets(const state::Registry &);
+// Return the other selections from this file followed by the choice to vary.
+struct VariantChoice;
+std::vector<VariantChoice> SourceSelections(const state::Registry &, std::span<const ObjectVariantSet>, const ObjectVariantSet &target);
 // Reopen the stage with current selections and the requested variant, clearing the set for an empty variant.
-// Convert binding-only sets in place except on instances.
+// Return the resulting owner or Null when the selection removed it. Convert binding-only sets in place except on instances.
 // Otherwise replace the subtree at the object or outermost enclosing SkelRoot and remap external references by prim path.
-std::expected<void, std::string> SelectVariant(state::Registry &, state::Entity object, const std::string &prim, const std::string &set, const std::string &variant);
+std::expected<state::Entity, std::string> SelectVariant(state::Registry &, state::Entity object, const std::string &prim, const std::string &set, const std::string &variant);
 } // namespace usd

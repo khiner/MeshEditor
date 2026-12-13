@@ -133,7 +133,7 @@ typedef struct UsdText {
 // Use the stage thread for all calls except usd_array_release.
 // Handles index stage-owned tables with negative indices for absence and the pseudo-root as the first prim.
 
-// Return null on failure and apply session selections before composition as (prim path, set, variant) triples.
+// Return null on failure and apply session selections before composition as (prim path, set, variant, enclosing instance) records.
 // An empty variant clears the selection.
 void *usd_open(UsdText path, bool load_payloads, const UsdText *selections, int32_t selection_count);
 // Open an in-memory root over the original root layer with overs at the specified prims before composition or return null.
@@ -192,6 +192,7 @@ bool usd_anchored_asset(void *stage, int32_t attribute, void *context, UsdString
 
 // Replace selections on an usd_open_over stage in one change or clear them with an empty set.
 bool usd_set_variant_selection(void *stage, int32_t prim, UsdText set, UsdText variant, const UsdText *blocked, int32_t blocked_count);
+bool usd_variant_reference(void *stage, UsdText owner, UsdText set, UsdText variant, void *context, UsdStringSink sink);
 bool usd_authored_variant_target(void *stage, UsdText owner, UsdText set, UsdText variant, UsdText target, UsdText relationship, void *context, UsdStringSink sink);
 
 #ifdef __cplusplus

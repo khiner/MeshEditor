@@ -30,19 +30,19 @@ void PatchLinks(state::Registry &r, state::Entity e, auto &&fn) {
     }
 }
 
-// Append an unlinked node under its parent or to the roots for null.
-void LinkLast(state::Registry &r, state::Entity node, state::Entity parent) {
+// The first sibling stores the tail in PrevSibling. A null successor appends.
+void LinkBefore(state::Registry &r, state::Entity node, state::Entity parent, state::Entity next) {
     const auto holder = ListHolder(parent);
     const auto first = FirstChildOf(r, holder);
-    if (first == state::Null) {
-        PatchLinks(r, holder, [node](auto &c) { c.FirstChild = node; });
-        PatchLinks(r, node, [node](auto &c) { c.PrevSibling = node; });
-    } else {
-        const auto last = r.get<const SceneChildren>(first).PrevSibling;
-        r.patch<SceneChildren>(last, [node](auto &c) { c.NextSibling = node; });
-        r.patch<SceneChildren>(first, [node](auto &c) { c.PrevSibling = node; });
-        PatchLinks(r, node, [last](auto &c) { c.PrevSibling = last; });
-    }
+    const auto after = next == state::Null ? first : next;
+    const auto prev = after == state::Null ? node : r.get<const SceneChildren>(after).PrevSibling;
+    if (next == first) PatchLinks(r, holder, [node](auto &c) { c.FirstChild = node; });
+    else r.patch<SceneChildren>(prev, [node](auto &c) { c.NextSibling = node; });
+    if (after != state::Null) r.patch<SceneChildren>(after, [node](auto &c) { c.PrevSibling = node; });
+    PatchLinks(r, node, [&](auto &c) {
+        c.PrevSibling = prev;
+        c.NextSibling = next;
+    });
     if (parent != state::Null) r.emplace<SceneParent>(node, parent);
 }
 
@@ -378,12 +378,19 @@ void Unlink(state::Registry &r, state::Entity node) {
     r.remove<SceneParent>(node);
 }
 
+void MoveBefore(state::Registry &r, state::Entity node, state::Entity sibling) {
+    const auto parent = ParentOrNull(r, node);
+    if (node == sibling || parent != ParentOrNull(r, sibling)) return;
+    Unlink(r, node);
+    LinkBefore(r, node, parent, sibling);
+}
+
 void SetParent(state::Registry &r, state::Entity child, state::Entity parent) {
     // Inherit the former root's scenes when detaching a node.
     const auto *membership = parent == state::Null && r.all_of<SceneParent>(child) ? RootMembership(r, child) : nullptr;
     auto scenes = membership ? std::optional{*membership} : std::nullopt;
     Unlink(r, child);
-    LinkLast(r, child, parent);
+    LinkBefore(r, child, parent, state::Null);
     if (scenes) r.emplace<SceneMembership>(child, std::move(*scenes));
     else if (parent != state::Null) r.remove<SceneMembership>(child);
 }

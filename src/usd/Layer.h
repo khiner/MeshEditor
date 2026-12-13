@@ -98,6 +98,8 @@ RelationshipSpec MakeRelationship(PrimSpec, std::string_view name, bool custom);
 void SetConnections(AttributeSpec, std::span<const std::string> paths);
 void SetTargets(RelationshipSpec, std::span<const std::string> paths);
 void EraseRelationship(PrimSpec, std::string_view name);
+// Transfer an authored property or child into a variant without copying array storage.
+void MoveSpec(PrimSpec from, PrimSpec to, uint32_t index);
 // Use an empty asset for this layer and an empty prim_path for the asset's default prim.
 void AddReference(PrimSpec, std::string_view asset, std::string_view prim_path);
 // Create the variant set and spec as needed.

@@ -120,6 +120,16 @@ void EraseRelationship(PrimSpec prim, std::string_view name) {
     std::erase(layer.Named.at(KeyOf(prim.Index, name)), *relationship);
 }
 
+void MoveSpec(PrimSpec from, PrimSpec to, uint32_t index) {
+    auto &layer = *from.Owner;
+    const auto &spec = layer.Specs[index];
+    const auto members = spec.Type == SpecType::Prim ? &Spec::Prims : &Spec::Properties;
+    std::erase(layer.Specs[from.Index].*members, index);
+    std::erase(layer.Named.at(KeyOf(from.Index, spec.Name)), index);
+    (layer.Specs[to.Index].*members).push_back(index);
+    layer.Named[KeyOf(to.Index, spec.Name)].push_back(index);
+}
+
 void AddReference(PrimSpec prim, std::string_view asset, std::string_view prim_path) { prim.Owner->Specs[prim.Index].References.push_back({std::string{asset}, std::string{prim_path}}); }
 PrimSpec AddVariant(PrimSpec prim, std::string_view set, std::string_view variant) {
     auto &layer = *prim.Owner;

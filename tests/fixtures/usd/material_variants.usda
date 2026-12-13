@@ -40,6 +40,7 @@ def Xform "World" (
     }
 
     def Xform "Piece" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
         variants = {
             string shadingVariant = "Red"
         }
@@ -62,20 +63,11 @@ def Xform "World" (
         }
         variantSet "shadingVariant" = {
             "Blue" {
-                over "Body" (
-                    prepend apiSchemas = ["MaterialBindingAPI"]
-                )
-                {
-                    rel material:binding = </World/Looks/Blue>
-                }
+                color3f[] primvars:displayColor = [(0.1, 0.1, 0.8)]
+                rel material:binding = </World/Looks/Blue>
             }
             "Red" {
-                over "Body" (
-                    prepend apiSchemas = ["MaterialBindingAPI"]
-                )
-                {
-                    rel material:binding = </World/Looks/Red>
-                }
+                rel material:binding = </World/Looks/Red>
             }
         }
     }

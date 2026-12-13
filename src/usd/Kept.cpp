@@ -128,26 +128,9 @@ std::map<std::string, Value> MetadataOf(const auto &object, std::span<const std:
     }
     return metadata;
 }
-} // namespace
-
-bool Mapped(Prim prim, std::string_view property) { return MappingOf(prim).Maps(property); }
-
-KeptPrim Keep(Prim prim, std::span<const std::string> property_names, bool unread) {
-    auto mapping = MappingOf(prim);
-    if (unread) {
-        mapping.Primvars = false;
-        std::erase_if(mapping.Lists, [](Names names) { return names.data() == GprimNames || names.data() == MeshNames || names.data() == CurveNames || names.data() == PointNames || names.data() == InstancerNames; });
-    }
-    KeptPrim kept{.Type = mapping.Type};
-    for (const auto &api : mapping.Apis) {
-        const bool interpreted = std::ranges::contains(InterpretedApis, api) || api.starts_with("PhysicsLimitAPI:") || api.starts_with("PhysicsDriveAPI:");
-        if (!interpreted) kept.ApiSchemas.push_back(api);
-    }
-    kept.Metadata = MetadataOf(prim, MappedPrimFields);
-    // Skip instances listed in inactiveIds.
-    if (mapping.Type == "PointInstancer") kept.Metadata.erase("inactiveIds");
+void ReadProperties(Prim prim, std::span<const std::string> property_names, KeptPrim &kept, auto skip) {
     for (const auto &name : property_names) {
-        if (mapping.Maps(name)) continue;
+        if (skip(name)) continue;
         if (const auto attribute = AttributeOf(prim, name)) {
             if (!IsAuthored(*attribute)) continue;
             KeptProperty property{.TypeName = TypeName(*attribute), .Custom = IsCustom(*attribute), .Uniform = IsUniform(*attribute)};
@@ -165,6 +148,32 @@ KeptPrim Keep(Prim prim, std::span<const std::string> property_names, bool unrea
             kept.Properties.emplace(name, std::move(property));
         }
     }
+}
+} // namespace
+
+KeptPrim ComposedPrim(Prim prim) {
+    KeptPrim kept{.Type = TypeName(prim), .ApiSchemas = ApiSchemas(prim), .Metadata = MetadataOf(prim, MappedPrimFields)};
+    ReadProperties(prim, PropertyNames(prim), kept, [](const auto &) { return false; });
+    return kept;
+}
+
+bool Mapped(Prim prim, std::string_view property) { return MappingOf(prim).Maps(property); }
+
+KeptPrim Keep(Prim prim, std::span<const std::string> property_names, bool unread) {
+    auto mapping = MappingOf(prim);
+    if (unread) {
+        mapping.Primvars = false;
+        std::erase_if(mapping.Lists, [](Names names) { return names.data() == GprimNames || names.data() == MeshNames || names.data() == CurveNames || names.data() == PointNames || names.data() == InstancerNames; });
+    }
+    KeptPrim kept{.Type = mapping.Type};
+    for (const auto &api : mapping.Apis) {
+        const bool interpreted = std::ranges::contains(InterpretedApis, api) || api.starts_with("PhysicsLimitAPI:") || api.starts_with("PhysicsDriveAPI:");
+        if (!interpreted) kept.ApiSchemas.push_back(api);
+    }
+    kept.Metadata = MetadataOf(prim, MappedPrimFields);
+    // Skip instances listed in inactiveIds.
+    if (mapping.Type == "PointInstancer") kept.Metadata.erase("inactiveIds");
+    ReadProperties(prim, property_names, kept, [&](const std::string &name) { return mapping.Maps(name); });
     return kept;
 }
 

@@ -2,6 +2,7 @@
 
 #include "Field.h"
 #include "render/RenderSchema.h"
+#include "scene/VariantSet.h"
 #include "state/Entity.h"
 
 #include <map>
@@ -101,10 +102,7 @@ struct MaterialBindingSlot {
 };
 using MaterialBindings = std::map<MaterialBindingSlot, state::Entity>;
 
-struct MaterialVariantSet {
-    std::string Name, Selection;
-    std::map<std::string, MaterialBindings, std::less<>> Variants;
-};
+using MaterialVariantSet = VariantSet<MaterialBindings>;
 // A placed object owns its base binding overrides and independently selected sets.
 struct ObjectMaterialVariants {
     MaterialBindings Base;
