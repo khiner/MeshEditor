@@ -1579,6 +1579,10 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 const auto read = read_of.at(entity);
                 const auto &positions = loose_positions[read];
                 if (positions.empty() || (lines && mesh.EdgeCount() == 0)) continue;
+                if (const auto shape = meshes.Points(mesh.GetStoreId())) {
+                    if (shape->Curves) std::println(stderr, "Warning: glTF exports curve controls as points. Use Curve to Mesh to export the surface.");
+                    else if (shape->Radius.Offset || shape->Ids) std::println(stderr, "Warning: glTF points omit physical widths and particle IDs.");
+                }
                 const auto primitive_of = arenas.VertexPrimitives.View(meshes.Get(mesh.GetStoreId()).VertexPrimitives);
                 std::map<uint32_t, std::vector<uint32_t>> by_primitive;
                 if (lines) {

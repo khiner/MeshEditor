@@ -63,7 +63,7 @@ struct MainPipeline {
     mtl::RenderPipeline ViewportComposite;
     mtl::RenderPipeline MotionBlurAccumulate, MotionBlurGather;
     mtl::ComputePipeline FastGiDepth, FastGiDepthReduce, FastGiSetup, FastGiReduce, FastGiScan, FastGiDenoise, FastGiResolve;
-    mtl::ComputePipeline RayCameraMedia, RayDeformation, RayTemporal, LightCull, LightPrepare, RayShadowBounds, RayBilateral, RayAccumulate, RayFilmReproject, RayFilmReprojectLayer, RayEnvironmentRows, RayEnvironmentMarginal, RayClassify, RayDispatch, RayReset;
+    mtl::ComputePipeline RayCameraMedia, RayDeformation, RayTemporal, LightCull, LightPrepare, RayShadowBounds, RayBilateral, RayAccumulate, RayFilmReproject, RayFilmReprojectLayer, RayPointBounds, RayEnvironmentRows, RayEnvironmentMarginal, RayClassify, RayDispatch, RayReset;
     mtl::ComputePipeline MotionBlurTilesFlatten, MotionBlurTilesDilate;
     mtl::RenderPipeline WorkspaceVisibility, WorkspaceTransparent;
     mtl::RenderPipeline TransparencyInit, TransparencyResolve;

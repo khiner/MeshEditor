@@ -13,6 +13,7 @@ struct InstanceTransformsJob {
 
 // Transform live vertices with one thread per address in [First, First + Count) using copy i / Bound for address First + i.
 struct PlaceCopiesJob {
+    SlotOffset PointData DEFAULT();
     SlotOffset Transforms DEFAULT();
     uint32_t First DEFAULT(), Bound DEFAULT(), Count DEFAULT();
     uint32_t VertexSlot DEFAULT(), MembershipSlot DEFAULT();

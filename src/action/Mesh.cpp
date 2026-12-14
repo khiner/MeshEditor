@@ -276,6 +276,8 @@ void Apply(state::Registry &r, const Action &action) {
                     r.remove<MeshActiveElement>(e);
                 }
                 if (Places(a)) r.emplace_or_replace<StartScreenTransform>(state::Document, TransformGizmo::TransformType::Translate);
+            } else if constexpr (std::same_as<A, SelectStrands>) {
+                SelectWholeStrands(r, SelectedEditMeshes(r));
             } else if constexpr (std::same_as<A, Boolean>) {
                 CombineSelected(r, a);
             } else if constexpr (std::same_as<A, Hide>) {

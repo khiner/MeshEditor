@@ -1,7 +1,8 @@
 #pragma once
-#include "gpu/AABB.h"
 #include "BoundsShared.metal"
 #include "MeshletShared.metal"
+#include "PointSpan.metal"
+#include "gpu/AABB.h"
 #include "gpu/PosedMeshletBoundsPushConstants.h"
 
 kernel void PosedMeshletBoundsKernel(
@@ -30,6 +31,14 @@ kernel void PosedMeshletBoundsKernel(
         const uint source_vertex = BindlessBuffer(uint, bindless, pc.MeshletVertexSlot)[mesh.Display.Payloads.VertexCorners + meshlet.VertexOffset + v];
         const uint topology = meshlet.Topology;
         const uint vertex_id = MeshletVertexId(scene, draw, topology, source_vertex);
+        if (draw.PointData.Slot != InvalidSlot) {
+            const auto span = ReadSpan(bindless, draw.PointData, vertex_id, [&](uint v) { return scene.GetLocalPosition(draw, v); });
+            if (!span.Stencil.Valid) continue;
+            const auto box = span.Bounds();
+            lo = min(lo, float3(box.Min));
+            hi = max(hi, float3(box.Max));
+            continue;
+        }
         const float3 position = scene.GetLocalPosition(draw, vertex_id);
         lo = min(lo, position);
         hi = max(hi, position);

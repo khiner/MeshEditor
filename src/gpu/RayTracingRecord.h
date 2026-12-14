@@ -1,5 +1,9 @@
 #pragma once
 #include "gpu/Types.h"
+struct RayPointJob {
+    uint32_t Slot, First, Count;
+};
+
 struct RayTracingInstance {
     // The handles of its mesh's triangles, by primitive index.
 #ifdef __METAL_VERSION__

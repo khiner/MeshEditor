@@ -1,5 +1,6 @@
 #pragma once
 #include "Varyings.metal"
+#include "VisibilityDecode.metal"
 #include "gpu/BindlessBindings.h"
 #include "gpu/FragmentList.h"
 
@@ -93,21 +94,36 @@ kernel void FragmentListArguments(device const BindlessSet &bindless [[buffer(Bu
 
 // Resolve each triangle key in its pixel list and store the shaded color in the corresponding transparency layer.
 // A negative alpha marks a fragment without coverage, and a fragment the lists left out stores nothing.
-fragment TransparencyStore TransparentCompositeFragment(
+struct TransparentLayer {
+    TransparencyValues Values [[imageblock_data]];
+    float Depth [[depth(any)]];
+};
+fragment TransparentLayer TransparentCompositeFragment(
     float4 position [[position]],
     uint key [[primitive_id]],
     TransparencyValues values [[imageblock_data]],
-    device const BindlessSet &bindless [[buffer(BufferIndex_Bindless)]],
-    constant SceneViewUBO &view [[buffer(BufferIndex_SceneView)]]
+    SCENE_ARGS,
+    constant VisibilityShadingPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
     device const uint *words = BindlessBuffer(uint, bindless, view.FragmentListSlot);
     for (uint entry = words[FragmentHead(view, uint2(position.xy))]; entry != FragmentListEnd; entry = words[FragmentEntryWord(view, entry) + 1u]) {
         device const uint *listed = words + FragmentEntryWord(view, entry);
         if (listed[0] != key) continue;
         const half4 color = as_type<half4>(uint2(listed[2], listed[3]));
-        return color.a < 0.0h ? TransparencyStore{values} : StoreTransparencyLayer(values, color, position.z);
+        if (color.a < 0.0h) break;
+        // A point proxy is projected onto the near plane. Use the surface depth for both testing and sorting.
+        if (position.z == 1.f) {
+            const auto resolved = ResolveVisibilityPrimitive(key, bindless, view, pc);
+            if (resolved.Draw.PointData.Slot != InvalidSlot) {
+                const uint v = resolved.Payloads.TriangleIds[resolved.Meshlet.TriangleOffset + resolved.LocalTriangle / 2u];
+                const auto hit = TracePoint(Scene{bindless, view, theme, workspace}, resolved.Draw, v, position.xy);
+                if (!hit.Valid) break;
+                position.z = hit.Depth;
+            }
+        }
+        return {StoreTransparencyLayer(values, color, position.z).Values, position.z};
     }
-    return {values};
+    return {values, position.z};
 }
 
 fragment half4 TransparencyResolveFragment(

@@ -15,6 +15,12 @@
 #include <set>
 
 namespace {
+const MeshStore::Record *TraceableRecord(const MeshStore &meshes, uint32_t id) {
+    const auto *record = meshes.TryGet(id);
+    if (record && (record->TriangleCount || (record->PointData.Count && meshes.Arenas().Vertices.Count(record->Vertices)))) return record;
+    return nullptr;
+}
+
 struct Structure {
     mtl::Resident<MTL::AccelerationStructure> Handle;
     mtl::ResidentBuffer Scratch;
@@ -81,7 +87,7 @@ struct RayTracingScene::Storage {
     std::vector<uint32_t> PositionBlocks;
     bool PositionLayoutDirty{};
     std::unique_ptr<Structure> Top;
-    mtl::ResidentBuffer Instances, HitInstances, Environment, Motion;
+    mtl::ResidentBuffer Instances, HitInstances, Environment, Motion, PointBoxes, PointJobs;
 };
 RayTracingScene::RayTracingScene(const mtl::Context &ctx, std::shared_ptr<RayGeometryCache> cache) : Data(std::make_unique<Storage>(ctx, std::move(cache))) {}
 RayTracingScene::~RayTracingScene() = default;
@@ -109,12 +115,9 @@ void RayTracingScene::CapturePositions(mtl::PassChain &chain, const GpuBuffers &
         out.PositionLayoutDirty = false;
     }
     const auto copy = chain.BeginBlit(MTL::StageDispatch | MTL::StageAccelerationStructure);
-    for (size_t first = 0; first < out.PositionBlocks.size();) {
-        size_t end = first + 1;
-        while (end < out.PositionBlocks.size() && out.PositionBlocks[end] == out.PositionBlocks[end - 1] + 1u) ++end;
-        copy->copyFromBuffer(*source, size_t(out.PositionBlocks[first]) * block_bytes, *out.PreviousPositions, payload + first * block_bytes, (end - first) * block_bytes);
-        first = end;
-    }
+    ForEachIndexRun(out.PositionBlocks, [&](size_t first, size_t count) {
+        copy->copyFromBuffer(*source, size_t(out.PositionBlocks[first]) * block_bytes, *out.PreviousPositions, payload + first * block_bytes, count * block_bytes);
+    });
     out.PoseSnapshotValid = true;
     out.CapturePose = false;
     profile::RecordCounter("RayPreviousPositionBytes", bytes);
@@ -144,9 +147,10 @@ RayTracingMaterials RayTracingMaterialUsage(const MeshStore &meshes, const GpuBu
             if (entry->second == Casters::Complex) usage.ComplexCasterSlots.push_back(slot);
             continue;
         }
-        const auto *record = meshes.TryGet(mesh);
-        if (!record || !record->TriangleCount) continue;
+        const auto *record = TraceableRecord(meshes, mesh);
+        if (!record) continue;
         usage.Traceable = true;
+        if (record->PointData.Count) usage.OpaqueSingleSided = usage.OpaqueDoubleSided = false;
         ForEachTriangleMaterial(meshes, buffers, *record, override_offset, [&](uint32_t index) {
             const auto &material = materials[index];
             if (material.AlphaMode == MaterialAlphaMode::Blend) {
@@ -158,8 +162,8 @@ RayTracingMaterials RayTracingMaterialUsage(const MeshStore &meshes, const GpuBu
             const bool opaque = material.AlphaMode == MaterialAlphaMode::Opaque && (material.Unlit || material.Transmission.Factor == 0.f);
             usage.Opaque |= opaque;
             if (classify_casters) {
-                const auto kind = !opaque ? Casters::Complex : material.DoubleSided ? Casters::DoubleSided :
-                                                                                      Casters::SingleSided;
+                const auto kind = !opaque || record->PointData.Count ? Casters::Complex : material.DoubleSided ? Casters::DoubleSided :
+                                                                                                                 Casters::SingleSided;
                 entry->second = entry->second == Casters::None || entry->second == kind ? kind : Casters::Complex;
             }
         });
@@ -234,6 +238,15 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     // For opaque instances match RayHitAccepted with hardware back-face culling.
     std::map<std::pair<uint32_t, uint32_t>, MTL::AccelerationStructureInstanceOptions> instance_options;
     uint64_t ray_triangles{};
+    struct PendingBuild {
+        Structure *Target;
+        NS::SharedPtr<MTL4::PrimitiveAccelerationStructureDescriptor> Descriptor;
+        NS::SharedPtr<MTL4::AccelerationStructureBoundingBoxGeometryDescriptor> Boxes;
+        bool Refit;
+    };
+    std::vector<PendingBuild> pending_builds;
+    std::vector<RayPointJob> point_jobs;
+    uint32_t point_count{};
     mtl::ComputeEncoder encoder{};
     const auto acceleration = [&] {
         if (!encoder.Pass) encoder = chain.BeginAccelerationStructure(MTL::StageDispatch | MTL::StageFragment);
@@ -242,8 +255,8 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     for (const auto slot : slots) {
         const auto &instance = instances[slot];
         if (instance.Mesh == InvalidOffset || (states[slot] & InstanceStateHidden)) continue;
-        const auto *record = meshes.TryGet(instance.Mesh);
-        if (!record || !record->TriangleCount) continue;
+        const auto *record = TraceableRecord(meshes, instance.Mesh);
+        if (!record) continue;
         const auto root = instance.PositionNamespace != InvalidOffset ? instance.PositionNamespace : meshRecords[instance.Mesh].Display.PositionNamespace;
         uint32_t geometry_root = root;
         if (root != InvalidOffset) {
@@ -265,6 +278,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
                     position_blocks.push_back(positions.Index(block * 256u) / 256u);
             }
         }
+        const auto points = record->PointData.Count ? meshes.Arenas().Vertices.Count(record->Vertices) : 0u;
         const auto key = std::pair{instance.Mesh, geometry_root};
         auto &cached = cache.Entries[key];
         if (const auto [used, first_use] = used_geometry.try_emplace(key); first_use) {
@@ -276,7 +290,13 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
             has_pose |= !pose.empty();
             history_invalid |= !pose.empty() && !out.PoseSnapshotValid;
             bool same_indices = true;
-            if (!same_geometry) {
+            if (!same_geometry && points) {
+                same_indices = cached.VertexCount == points && !cached.Triangles;
+                cached.VertexCount = points;
+                cached.Indices = {};
+                cached.Triangles = {};
+                cached.Revision = revision;
+            } else if (!same_geometry) {
                 const TriangleVertexView triangles{meshes.GetTriangleCorners(instance.Mesh), meshes.Arenas().FaceCorners.Buffer.GetSpan<uint32_t>()};
                 std::vector<uint32_t> indices, handles;
                 meshes.Arenas().Triangles.ForEach(record->TriangleData, [&](ElementHandle h, ElementAddress) {
@@ -313,24 +333,37 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
             ray_triangles += record->TriangleCount;
             const bool canonical_refit = cached.CanonicalRevision != cache.CanonicalRevision;
             if (!same_geometry || canonical_refit || (!pose.empty() && cached.PositionRevision != cache.PositionRevision)) {
-                const auto geometry = NS::TransferPtr(MTL4::AccelerationStructureTriangleGeometryDescriptor::alloc()->init());
-                geometry->setVertexBuffer({(*vertices)->gpuAddress() + size_t(cached.VertexBase) * sizeof(vec3), size_t(cached.VertexCount) * sizeof(vec3)});
-                geometry->setVertexStride(sizeof(vec3));
-                geometry->setVertexFormat(MTL::AttributeFormatFloat3);
-                geometry->setIndexBuffer({cached.Indices.Address(), cached.Indices.Length()});
-                geometry->setIndexType(cached.IndexType);
-                geometry->setTriangleCount(record->TriangleCount);
-                geometry->setOpaque(true);
-                // Invoke the intersection function once per triangle per ray to avoid multiplying blended shadows twice.
-                geometry->setAllowDuplicateIntersectionFunctionInvocation(false);
+                NS::SharedPtr<MTL4::AccelerationStructureBoundingBoxGeometryDescriptor> boxes;
+                NS::SharedPtr<MTL4::AccelerationStructureTriangleGeometryDescriptor> geometry;
+                if (points) {
+                    boxes = NS::TransferPtr(MTL4::AccelerationStructureBoundingBoxGeometryDescriptor::alloc()->init());
+                    boxes->setBoundingBoxStride(sizeof(AABB));
+                    boxes->setBoundingBoxCount(points);
+                    boxes->setIntersectionFunctionTableOffset(1);
+                    boxes->setAllowDuplicateIntersectionFunctionInvocation(false);
+                    point_jobs.push_back({slot, point_count, points});
+                    point_count += points;
+                } else {
+                    geometry = NS::TransferPtr(MTL4::AccelerationStructureTriangleGeometryDescriptor::alloc()->init());
+                    geometry->setVertexBuffer({(*vertices)->gpuAddress() + size_t(cached.VertexBase) * sizeof(vec3), size_t(cached.VertexCount) * sizeof(vec3)});
+                    geometry->setVertexStride(sizeof(vec3));
+                    geometry->setVertexFormat(MTL::AttributeFormatFloat3);
+                    geometry->setIndexBuffer({cached.Indices.Address(), cached.Indices.Length()});
+                    geometry->setIndexType(cached.IndexType);
+                    geometry->setTriangleCount(record->TriangleCount);
+                    geometry->setOpaque(true);
+                    // Invoke the intersection function once per triangle per ray to avoid multiplying blended shadows twice.
+                    geometry->setAllowDuplicateIntersectionFunctionInvocation(false);
+                }
                 const auto desc = NS::TransferPtr(MTL4::PrimitiveAccelerationStructureDescriptor::alloc()->init());
-                const NS::Object *objects[]{geometry.get()};
+                const NS::Object *objects[]{boxes ? static_cast<const NS::Object *>(boxes.get()) : geometry.get()};
                 const auto array = NS::TransferPtr(NS::Array::alloc()->init(objects, 1));
                 desc->setGeometryDescriptors(array.get());
                 desc->setUsage(MTL::AccelerationStructureUsageRefit);
                 const bool refit = same_indices && cached.Acceleration && cached.VertexBuffer == vertex_buffer;
                 if (!refit) cached.Acceleration = std::make_unique<Structure>(ctx, desc.get());
-                cached.Acceleration->Build(acceleration(), desc.get(), refit);
+                if (points) pending_builds.push_back({cached.Acceleration.get(), desc, boxes, refit});
+                else cached.Acceleration->Build(acceleration(), desc.get(), refit);
                 if (refit) ++refits;
                 else ++builds;
                 cached.VertexBuffer = vertex_buffer;
@@ -372,7 +405,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         if (first_options) {
             // Edit-mode hidden faces need `RayHitAccepted` to reject them.
             // Opaque instances require uniform sidedness for hardware culling.
-            bool opaque = view.InteractionMode != InteractionMode::Edit, cull = true, double_sided = true;
+            bool opaque = !points && view.InteractionMode != InteractionMode::Edit, cull = !points, double_sided = true;
             ForEachTriangleMaterial(meshes, buffers, *record, instance.MaterialOffset, [&](uint32_t index) {
                 const auto &material = materials[index];
                 const bool transmissive = !material.Unlit && material.Transmission.Factor > 0.f;
@@ -386,7 +419,28 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         descriptor.options = options->second;
         descriptor.accelerationStructureID = cached.Acceleration->Handle->gpuResourceID();
         native.push_back(descriptor);
-        mappings.push_back({cached.Triangles.Address(), slot, volume_material});
+        mappings.push_back({points ? 0u : cached.Triangles.Address(), slot, volume_material});
+    }
+    if (point_count) {
+        const auto bytes = std::as_bytes(std::span{point_jobs});
+        if (!out.PointJobs || out.PointJobs.Length() < bytes.size()) out.PointJobs = {ctx, bytes.size()};
+        if (!out.PointBoxes || out.PointBoxes.Length() < point_count * sizeof(AABB)) out.PointBoxes = {ctx, point_count * sizeof(AABB)};
+        std::memcpy(out.PointJobs.Contents().data(), bytes.data(), bytes.size());
+        const auto compute = chain.BeginCompute("RayPointBounds", MTL::StageDispatch | MTL::StageAccelerationStructure);
+        pipelines.RayPointBounds.Bind(compute);
+        chain.Cmd.SetBuffer(buffers.Ctx.Slots.Table(), 0, 0);
+        chain.Cmd.SetBytes(uint32_t(point_jobs.size()), 1);
+        chain.Cmd.SetBytes(view, 2);
+        chain.Cmd.SetBuffer(*out.PointJobs, 0, 3);
+        chain.Cmd.SetBuffer(*out.PointBoxes, 0, 4);
+        compute->dispatchThreads({point_count, 1, 1}, {128, 1, 1});
+        encoder = chain.BeginAccelerationStructure(MTL::StageDispatch | MTL::StageAccelerationStructure);
+        for (size_t i = 0; i < point_jobs.size(); ++i) {
+            const auto &build = pending_builds[i];
+            const auto &job = point_jobs[i];
+            build.Boxes->setBoundingBoxBuffer({out.PointBoxes.Address() + job.First * sizeof(AABB), job.Count * sizeof(AABB)});
+            build.Target->Build(encoder, build.Descriptor.get(), build.Refit);
+        }
     }
     for (const auto &[key, _] : out.Versions) {
         if (used_geometry.contains(key)) continue;

@@ -67,6 +67,7 @@ struct InlineSelection {
     Element Domain{Element::Vertex};
     bool All{}, Published{};
     uint64_t CacheDomain{};
+    std::vector<int64_t> PointIds{};
 };
 inline InlineSelection SelectionOf(const GeometrySelection &handles, Element domain) {
     return {.Vertices = SelectionOf(handles.Vertices), .Edges = SelectionOf(handles.Edges), .Faces = SelectionOf(handles.Faces), .Domain = domain};

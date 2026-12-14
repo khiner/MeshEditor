@@ -768,6 +768,7 @@ MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_
         set(MeshletInstanceFlag::EditOverlay);
         draw(VertexOverlay::EditPoints);
     }
+    if (meshlets && mb.PointData.Count && displays.Wireframe) set(MeshletInstanceFlag::Wire);
     if (meshlets && !armature && !joint && !r.all_of<ObjectExtrasTag>(mesh_entity) && mesh_record && edges > 0u &&
         (faces == 0u || displays.Wireframe) && !shaded_face_less) {
         set(MeshletInstanceFlag::Wire);
@@ -794,7 +795,7 @@ MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_
         if (edges > 0u) set(MeshletInstanceFlag::EdgeOverlay);
         if (meshlets) draw(VertexOverlay::SoundPoints);
     }
-    if (mesh_record && faces == 0u && edges == 0u && !has_primary && !shaded_face_less) draw(VertexOverlay::Points);
+    if (mesh_record && !mb.PointData.Count && faces == 0u && edges == 0u && !has_primary && !shaded_face_less) draw(VertexOverlay::Points);
     d.Flags = flags;
     return {d, vertex_overlays};
 }
@@ -1490,8 +1491,8 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         draw_quad();
         main.TransparentComposite.Bind(encoder);
         SetCullMode(encoder, MTL::CullModeNone);
-        if (real_transmission) DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Transmission));
-        DrawMeshlets(encoder, buffers, uint32_t(MeshletRoute::Blend));
+        if (real_transmission) DrawMeshletList(encoder, buffers, uint32_t(MeshletRoute::Transmission), 0u, false, true);
+        DrawMeshletList(encoder, buffers, uint32_t(MeshletRoute::Blend), 0u, false, true);
         if (shadow) {
             pbr->TransparencyResolveMean->Bind(encoder);
             encoder.Cmd->SetTexture(**shadow->Transparent, 0u);
@@ -1546,7 +1547,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 main.WorkspaceTransparent.Bind(encoder);
                 for (const auto [route, cull] : VisibilityRoutes) {
                     SetCullMode(encoder, cull);
-                    DrawMeshlets(encoder, buffers, uint32_t(route));
+                    DrawMeshletList(encoder, buffers, uint32_t(route), 0u, false, true);
                 }
                 main.TransparencyResolve.Bind(encoder);
                 draw_quad();

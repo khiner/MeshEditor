@@ -18,7 +18,7 @@ inline uint WireClassOf(const thread Scene &scene, DrawData draw, uint edit_sele
     }
     if (edit_selection_color == 0u || draw.Selection.Summary.Slot == InvalidSlot) return uint(WireCoverage::Base);
 
-    const uint element_state = EditEdgeEndpointState(scene, draw, edge, vertex_id);
+    const uint element_state = edge == InvalidOffset ? EditVertexState(scene, draw, vertex_id) : EditEdgeEndpointState(scene, draw, edge, vertex_id);
     if ((element_state & STATE_ACTIVE) != 0u) return uint(WireCoverage::Active);
     if ((element_state & STATE_SELECTED) == 0u) return uint(WireCoverage::Base);
     return scene.View.InteractionMode == InteractionMode::Edit && scene.View.EditElement == Element::Edge ?
@@ -63,57 +63,88 @@ kernel void WireRasterKernel(
     const MeshletWork work = ResolveMeshletWork(scene, pc.Meshlet, threadgroup_position.x);
     if (!work.Valid) return;
     const uint topology = MeshletPrimitiveTopology(work.Meshlet);
+    const auto raster = [&](MeshletEditEdgeGeometry geometry) {
+        float4 clip0 = geometry.Clip0;
+        float4 clip1 = geometry.Clip1;
+        const float half_width = max(theme.EdgeWidth, 1.0f) * 0.5f;
+        const float reach = half_width + WireDiscRadius;
+        if (!WireClip(clip0, clip1, 1.0f + 2.0f * reach / float2(scene.View.ViewportSize))) return;
+
+        const float2 viewport = float2(scene.View.ViewportSize);
+        const uint2 extent = uint2(scene.View.ViewportSize);
+        device atomic_uint *coverage_words = BindlessBufferMutable(atomic_uint, bindless, pc.CoverageSlot);
+        const float2 p0 = ndc_to_uv(clip0.xy / clip0.w) * viewport;
+        const float2 p1 = ndc_to_uv(clip1.xy / clip1.w) * viewport;
+
+        const uint edit_selection_color = topology == uint(MeshPrimitiveTopology::Line) ||
+                scene.View.InteractionMode == InteractionMode::Edit ?
+            1u :
+            0u;
+        const uint class0 = WireClassOf(
+            scene, work.Draw, edit_selection_color, geometry.Edge, geometry.Vertex0
+        );
+        const uint class1 = WireClassOf(
+            scene, work.Draw, edit_selection_color, geometry.Edge, geometry.Vertex1
+        );
+
+        const float2 delta = p1 - p0;
+        const float length_px = length(delta);
+        const float2 direction = length_px > 0.0f ? delta / length_px : float2(1.0f, 0.0f);
+
+        const bool x_major = abs(delta.x) >= abs(delta.y);
+        const float major0 = x_major ? p0.x : p0.y, major1 = x_major ? p1.x : p1.y;
+        const int begin = max(0, int(floor(min(major0, major1) - reach)));
+        const int end = min(int(x_major ? extent.x : extent.y) - 1, int(ceil(max(major0, major1) + reach)));
+        const int spread = int(ceil(reach));
+        for (int step = begin; step <= end; ++step) {
+            const float t = major0 != major1 ? saturate((float(step) + 0.5f - major0) / (major1 - major0)) : 0.0f;
+            const float2 at = mix(p0, p1, t);
+            const float opacity = OverlayOpacity(scene, at, mix(clip0.z / clip0.w, clip1.z / clip1.w, t));
+            if (opacity <= 0.0f) continue;
+            const int2 center = x_major ? int2(step, int(floor(at.y))) : int2(int(floor(at.x)), step);
+            for (int offset = -spread; offset <= spread; ++offset) {
+                const int2 pixel = x_major ? int2(center.x, center.y + offset) : int2(center.x + offset, center.y);
+                const float2 sample_point = float2(pixel) + 0.5f;
+                const float along = clamp(dot(sample_point - p0, direction), 0.0f, length_px);
+                const float2 closest = p0 + direction * along;
+                const float distance = length(sample_point - closest);
+                const float coverage = opacity * smoothstep(half_width + WireDiscRadius, half_width - WireDiscRadius, distance);
+                if (coverage <= 0.0f) continue;
+                const float u = length_px > 0.0f ? along / length_px : 0.0f;
+                WireAccumulate(coverage_words, extent, pixel, u < 0.5f ? class0 : class1, coverage);
+            }
+        }
+    };
+    if (work.Draw.PointData.Slot != InvalidSlot) {
+        if (thread_index >= work.Meshlet.VertexCount) return;
+        const uint v = MeshletSourceVertex(work.Payloads, work.Meshlet, thread_index);
+        const auto span = ReadPoint(scene, work.Draw, v);
+        if (!span.Stencil.Valid || EditElementHidden(scene, work.Draw, Element::Vertex, v)) return;
+        const auto world = MeshletWorld(scene, work.Draw);
+        const auto project = [&](float3 p) {
+            return scene.ViewProj() * float4(apply_object_pending_transform(scene, work.Draw, trs_transform_point(world, p)), 1);
+        };
+        const auto h = span.Position;
+        float4 a = project(h.A);
+        if (span.Basis == PointBasis::Points) {
+            const float2 delta = 2.f * a.w / float2(view.ViewportSize);
+            raster({a - float4(delta.x, 0, 0, 0), a + float4(delta.x, 0, 0, 0), InvalidOffset, v, v});
+            raster({a - float4(0, delta.y, 0, 0), a + float4(0, delta.y, 0, 0), InvalidOffset, v, v});
+            return;
+        }
+        const uint next = span.Basis == PointBasis::Bezier ? span.Stencil.D : span.Stencil.C;
+        const auto scale = abs(float3(world.S));
+        const uint steps = SpanSteps(span, max(1.e-8f, abs(view.ScreenPixelScale) * a.w * .2f / max(scale.x, max(scale.y, scale.z))));
+        for (uint i = 1; i <= steps; ++i) {
+            const float4 b = project(EvaluateHull(h, float(i) / steps));
+            raster({a, b, InvalidOffset, v, next});
+            a = b;
+        }
+        return;
+    }
     MeshletEditEdgeGeometry geometry;
     const bool triangles = topology == uint(MeshPrimitiveTopology::Triangle);
-    if (!ResolveMeshletEditEdgeCandidate(scene, work, bindless,
-        triangles ? thread_index / 3u : thread_index, triangles ? thread_index % 3u : 0u, geometry)) return;
+    if (!ResolveMeshletEditEdgeCandidate(scene, work, bindless, triangles ? thread_index / 3u : thread_index, triangles ? thread_index % 3u : 0u, geometry)) return;
 
-    float4 clip0 = geometry.Clip0;
-    float4 clip1 = geometry.Clip1;
-    const float half_width = max(theme.EdgeWidth, 1.0f) * 0.5f;
-    const float reach = half_width + WireDiscRadius;
-    if (!WireClip(clip0, clip1, 1.0f + 2.0f * reach / float2(scene.View.ViewportSize))) return;
-
-    const float2 viewport = float2(scene.View.ViewportSize);
-    const uint2 extent = uint2(scene.View.ViewportSize);
-    device atomic_uint *coverage_words = BindlessBufferMutable(atomic_uint, bindless, pc.CoverageSlot);
-    const float2 p0 = ndc_to_uv(clip0.xy / clip0.w) * viewport;
-    const float2 p1 = ndc_to_uv(clip1.xy / clip1.w) * viewport;
-
-    const uint edit_selection_color = topology == uint(MeshPrimitiveTopology::Line) ||
-        scene.View.InteractionMode == InteractionMode::Edit ? 1u : 0u;
-    const uint class0 = WireClassOf(
-        scene, work.Draw, edit_selection_color, geometry.Edge, geometry.Vertex0
-    );
-    const uint class1 = WireClassOf(
-        scene, work.Draw, edit_selection_color, geometry.Edge, geometry.Vertex1
-    );
-
-    const float2 delta = p1 - p0;
-    const float length_px = length(delta);
-    const float2 direction = length_px > 0.0f ? delta / length_px : float2(1.0f, 0.0f);
-
-    const bool x_major = abs(delta.x) >= abs(delta.y);
-    const float major0 = x_major ? p0.x : p0.y, major1 = x_major ? p1.x : p1.y;
-    const int begin = max(0, int(floor(min(major0, major1) - reach)));
-    const int end = min(int(x_major ? extent.x : extent.y) - 1, int(ceil(max(major0, major1) + reach)));
-    const int spread = int(ceil(reach));
-    for (int step = begin; step <= end; ++step) {
-        const float t = major0 != major1 ? saturate((float(step) + 0.5f - major0) / (major1 - major0)) : 0.0f;
-        const float2 at = mix(p0, p1, t);
-        const float opacity = OverlayOpacity(scene, at, mix(clip0.z / clip0.w, clip1.z / clip1.w, t));
-        if (opacity <= 0.0f) continue;
-        const int2 center = x_major ? int2(step, int(floor(at.y))) : int2(int(floor(at.x)), step);
-        for (int offset = -spread; offset <= spread; ++offset) {
-            const int2 pixel = x_major ? int2(center.x, center.y + offset) : int2(center.x + offset, center.y);
-            const float2 sample_point = float2(pixel) + 0.5f;
-            const float along = clamp(dot(sample_point - p0, direction), 0.0f, length_px);
-            const float2 closest = p0 + direction * along;
-            const float distance = length(sample_point - closest);
-            const float coverage = opacity * smoothstep(half_width + WireDiscRadius, half_width - WireDiscRadius, distance);
-            if (coverage <= 0.0f) continue;
-            const float u = length_px > 0.0f ? along / length_px : 0.0f;
-            WireAccumulate(coverage_words, extent, pixel, u < 0.5f ? class0 : class1, coverage);
-        }
-    }
+    raster(geometry);
 }

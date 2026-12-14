@@ -1,5 +1,6 @@
 #pragma once
 #include "ElementOverlay.metal"
+#include "PointSurface.metal"
 #include "VertexBlocks.metal"
 
 using VertexBlockPointOutput = metal::mesh<PointVaryings, void, VertexBlockLanes, VertexBlockLanes, metal::topology::point>;
@@ -21,7 +22,7 @@ using VertexBlockSelectOutput = metal::mesh<ElementIdVaryings, void, VertexBlock
     if (!present) return;
 
     PointVaryings out = ElementPointSprite(
-        scene, work.Draw, MeshletPosition(scene, work.Draw, MeshletWorld(scene, work.Draw), work.VertexId), work.VertexId
+        scene, work.Draw, ControlClip(scene, work.Draw, work.VertexId), work.VertexId
     );
     if (pc.SoundPoints != 0u) {
         constant ViewportThemeColors &colors = scene.Theme.Colors;
@@ -49,7 +50,7 @@ using VertexBlockSelectOutput = metal::mesh<ElementIdVaryings, void, VertexBlock
     if (!present) return;
 
     ElementIdVaryings out{
-        .Position = MeshletPosition(scene, work.Draw, MeshletWorld(scene, work.Draw), work.VertexId),
+        .Position = ControlClip(scene, work.Draw, work.VertexId),
         .PointSize = PointSize,
         .ElementId = pc.SoundPoints != 0u ? work.VertexId + 1u : scene.ElementPickId(work.Draw, false, work.VertexId),
     };

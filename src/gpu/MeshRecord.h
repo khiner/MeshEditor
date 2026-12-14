@@ -16,6 +16,7 @@ struct MeshRecord {
     uint32_t MorphShadingAuthored DEFAULT();
     uint32_t PrimitiveMaterialOffset DEFAULT(InvalidOffset);
     ElementLayers Layers DEFAULT();
+    SlotOffset PointData DEFAULT();
     // Align each record's display fields to a cache line.
-    GpuArray<uint32_t, 6> Padding DEFAULT();
+    GpuArray<uint32_t, 4> Padding DEFAULT();
 };

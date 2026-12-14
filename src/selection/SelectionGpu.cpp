@@ -10,9 +10,11 @@
 #include "audio/SoundVertices.h"
 #include "gpu/ObjectSelectionPushConstants.h"
 #include "gpu/OverlayDispatch.h"
+#include "gpu/PointEdit.h"
 #include "gpu/SelectionElementPushConstants.h"
 #include "gpu/VisibilitySelectionPushConstants.h"
 #include "mesh/MeshComponents.h"
+#include "mesh/MeshPipelines.h"
 #include "mesh/MeshStore.h"
 #include "metal/Dispatch.h"
 #include "metal/PassChain.h"
@@ -682,6 +684,43 @@ std::optional<ElementHit> ApplyEditElementPick(state::Registry &r, std::span<con
     }
     ApplySelection(r, SelectionRequests(ranges, toggle ? EditSelectionOperation::PickToggle : EditSelectionOperation::PickReplace), element, picked);
     return picked ? hit : std::nullopt;
+}
+
+void SelectWholeStrands(state::Registry &r, std::span<const state::Entity> entities) {
+    auto &store = r.Resources.get<MeshStore>();
+    const auto &a = store.Arenas();
+    mtl::ComputeChain chain{store.BufferContext()};
+    std::vector<PointEdit> jobs;
+    std::vector<MeshStore::SelectionUpdate> updates;
+    for (auto e : entities) {
+        const auto id = *DrawnStoreId(r, e);
+        const auto view = store.Points(id);
+        if (!view || !view->Curves) continue;
+        const auto &record = store.Get(id);
+        const auto v = a.Vertices.Dense(record.Vertices);
+        auto &job = jobs.emplace_back();
+        job.Op = PointOp::SelectStrands;
+        job.Src = store.PointBinding(record);
+        job.Mask = {a.VertexSelection.Buffer.Slot, v.Offset / 32};
+        job.First = v.Offset;
+        job.Hidden = a.VertexHidden.Buffer.Slot;
+        job.Count = v.Count;
+        job.Prefix = chain.Scratch.Allocate(view->Curves).Offset;
+        job.Scratch = {chain.Scratch.Buffer.Slot, 0};
+        const auto blocks = store.GetBlockList(id, SelectionDomains[0]).Blocks;
+        a.VertexSelection.Buffer.CaptureWriteElements(blocks, sizeof(SelectionBlock));
+        auto &update = updates.emplace_back(MeshStore::SelectionUpdate{.StoreId = id, .Source = Element::Vertex});
+        update.Blocks[0].assign(blocks.begin(), blocks.end());
+        store.WriteSelectionSummary(id).ActiveHandle = InvalidOffset;
+    }
+    if (jobs.empty()) return;
+    const auto &pipelines = GetMeshPipelines(r);
+    mtl::GatherPass(chain, pipelines[MeshPass::PointClassify], std::span{jobs}, &PointEdit::Count);
+    mtl::GatherPass(chain, pipelines[MeshPass::PointSelectStrands], std::span{jobs}, &PointEdit::Count);
+    store.UpdateSelection(r, chain, updates);
+    chain.Submit();
+    for (auto &update : updates) store.PublishSelectionSummary(update.StoreId);
+    r.Resources.get<GpuSceneState>().EditSelectionDirty = true;
 }
 
 void ApplyEditSelectionCommand(

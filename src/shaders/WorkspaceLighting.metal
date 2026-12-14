@@ -99,49 +99,13 @@ inline float4 ShadeWorkspace(MeshVaryings in, const thread Scene &scene, constan
     return float4(color, in.Color.a);
 }
 
-inline MeshVaryings DecodeWorkspaceTriangle(
-    const thread Scene &scene, const thread ResolvedVisibility &resolved,
-    float2 pixel
-) {
-    const DrawData draw = resolved.Draw;
-    const MeshletRecord meshlet = resolved.Meshlet;
-    const bool coarse = MeshletCoarse(meshlet);
-    const uint triangle = coarse ? 0u : resolved.Payloads.TriangleIds[meshlet.TriangleOffset + resolved.LocalTriangle];
-    const uchar packed_first = resolved.Payloads.LocalTriangles[meshlet.LocalTriangleOffset + resolved.LocalTriangle][0];
-    const bool flat_face = (packed_first & uint(MeshletGeometryEncoding::FlatTriangleBit)) != 0u;
-    const MeshletTriangleCorners corners = ResolveMeshletCorners(scene, draw, resolved.Payloads, meshlet, triangle, resolved.LocalTriangle);
-    const Transform world = MeshletWorld(scene, draw);
-    float4 clip[3];
-    float3 world_positions[3];
-    float3 world_normals[3]{};
-    for (uint corner = 0u; corner < 3u; ++corner) {
-        const uint handle = corners.CornerIds[corner];
-        const uint vertex_id = corners.VertexIds[corner];
-        const float3 position = apply_object_pending_transform(
-            scene, draw, trs_transform_point(world, scene.GetLocalPosition(draw, vertex_id))
-        );
-        world_positions[corner] = position;
-        clip[corner] = scene.ViewProj() * float4(position, 1.0f);
-        if (!flat_face) {
-            const uint face = coarse ? InvalidOffset : scene.CornerFace(draw, handle);
-            world_normals[corner] = trs_transform_normal(
-                world, CornerNormal(scene, draw, handle, vertex_id, face, coarse, corners.CoarseNormal)
-            );
-        }
-    }
-    const float3 weights = TriangleWeights(
-        pixel, clip[0], clip[1], clip[2], float2(scene.View.ViewportSize)
-    ).Value;
-    const MeshletFaceValues face = coarse ? MeshletCoarseFace(scene, resolved.Primitive, resolved.Instance, draw, world) :
-        MeshletFace(scene, draw, resolved.Instance, world, triangle, flat_face);
-    return {
-        .WorldNormal = flat_face ? float3(0.0f) :
-            PerspectiveValue(weights, world_normals[0], world_normals[1], world_normals[2]),
-        .FlatWorldNormal = face.FlatWorldNormal,
-        .WorldPosition = PerspectiveValue(weights, world_positions[0], world_positions[1], world_positions[2]),
-        .Color = float4(0.8f, 0.8f, 0.8f, 1.0f),
-        .FaceOverlayFlags = face.FaceOverlayFlags,
-    };
+inline MeshVaryings WorkspaceSurface(const thread Scene &scene, uint id, float4 position, VisibilityShadingPushConstants pc) {
+    const auto resolved = ResolveVisibilityId(id, scene.B, scene.View, scene.Theme, scene.Workspace, pc);
+    auto decoded = DecodeVisibilityResolved(scene, resolved, position.xy, false);
+    if (!decoded.Valid) discard_fragment();
+    if (resolved.Draw.PointData.Slot != InvalidSlot) decoded.V.Color = float4(0.8f, 0.8f, 0.8f, 1.0f);
+    else if (decoded.Topology == uint(MeshPrimitiveTopology::Triangle)) decoded.V.Position = position;
+    return decoded.V;
 }
 
 fragment float4 WorkspaceVisibilityFragment(
@@ -153,26 +117,19 @@ fragment float4 WorkspaceVisibilityFragment(
     const uint id = visibility.read(uint2(quad.Position.xy)).r;
     if (id == VisibilityBackground) discard_fragment();
     const Scene scene{bindless, view, theme, workspace};
-    const ResolvedVisibility resolved = ResolveVisibilityPrimitive(id, bindless, view, pc);
-    if (MeshletPrimitiveTopology(resolved.Meshlet) == uint(MeshPrimitiveTopology::Triangle) &&
-        resolved.Draw.TriangleSlot != InvalidSlot) {
-        return ShadeWorkspace(DecodeWorkspaceTriangle(scene, resolved, quad.Position.xy), scene, view);
-    }
-    const ResolvedVisibility complete = ResolveVisibilityElement(resolved, bindless, view, theme, workspace, pc);
-    const DecodedSurface decoded = DecodeVisibilityResolved(scene, complete, quad.Position.xy, false);
-    return ShadeWorkspace(decoded.V, scene, view);
+    return ShadeWorkspace(WorkspaceSurface(scene, id, quad.Position, pc), scene, view);
 }
 
 fragment TransparencyStore WorkspaceTransparentFragment(
-    MeshletVertexVaryings meshlet_in [[stage_in]],
-    bool front_facing [[front_facing]],
+    float4 position [[position]],
+    uint id [[primitive_id]],
     TransparencyValues values [[imageblock_data]],
-    SCENE_ARGS
+    SCENE_ARGS,
+    constant VisibilityShadingPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    if (FaceCulled(meshlet_in.Facing, front_facing)) discard_fragment();
-    const MeshVaryings in = FromMeshletVaryings(meshlet_in);
     const Scene scene{bindless, view, theme, workspace};
-    float4 shaded = ShadeWorkspace(in, scene, view);
+    const auto surface = WorkspaceSurface(scene, id, position, pc);
+    float4 shaded = ShadeWorkspace(surface, scene, view);
     shaded.a *= view.XRayAlpha;
-    return StoreTransparency(values, shaded, in.Position.z);
+    return StoreTransparency(values, shaded, surface.Position.z);
 }

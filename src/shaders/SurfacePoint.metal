@@ -89,12 +89,33 @@ inline void WeightedSurfacePoint(const thread SurfaceCorners &corners, const thr
     }
 }
 
+inline void ParticleFields(const thread Scene &scene, DrawData draw, uint v, float t, float3 position, float3 normal, float4 color, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors) {
+    const auto world = MeshletWorld(scene, draw);
+    p.Position = trs_inverse_transform_point(world, position);
+    p.Normal = normalize(quat_rotate(quat_conjugate(float4(world.R)), normal) * float3(world.S));
+    p.Color = color;
+    const auto span = ReadPoint(scene, draw, v);
+    const auto h = span.Position;
+    const float u = 1.f - t;
+    p.Tangent = (h.B - h.A) * (u * u) + (h.C - h.B) * (2.f * t * u) + (h.D - h.C) * (t * t);
+    if (attributes) {
+        const uint a = span.Basis == PointBasis::Bezier ? span.Stencil.D : span.Stencil.C;
+        SurfaceElements(p, scene.B, attributes, uint3(InvalidOffset), uint3(v, a, v), InvalidOffset, float3(u, t, 0));
+    }
+    if (neighbors) neighbors[0] = neighbors[1] = p;
+}
+
 // Populate visible fields selected by needs and the next pixel along each axis.
 // Use decoded V-down coordinates followed by x and y derivatives.
 // Include weighted corners for named attribute reads.
 inline void PixelSurfacePoint(const thread Scene &scene, const thread ResolvedVisibility &resolved, float2 pixel, uint needs, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
     if (!(needs & (OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsColor | OpNeedsTexcoords)) && !attributes) return;
     const DrawData draw = resolved.Draw;
+    if (draw.PointData.Slot != InvalidSlot) {
+        const auto hit = TracePoint(scene, draw, resolved.Triangle, pixel);
+        ParticleFields(scene, draw, resolved.Triangle, hit.Parameter, hit.Position, hit.Normal, hit.Color, attributes, p, neighbors);
+        return;
+    }
     const MeshletRecord meshlet = resolved.Meshlet;
     const bool coarse = MeshletCoarse(meshlet);
     const MeshletTriangleCorners triangle = ResolveMeshletCorners(scene, draw, resolved.Payloads, meshlet, resolved.Triangle, resolved.LocalTriangle);
@@ -127,6 +148,11 @@ inline void HitSurfacePoint(const thread Scene &scene, const thread RayGeometry 
     const RayTriangle triangle = ResolveRayTriangle(scene, geometry, hit.x, hit.y);
     const DrawData draw = triangle.Draw;
     const float2 barycentric = as_type<float2>(hit.zw);
+    if (draw.PointData.Slot != InvalidSlot) {
+        const auto surface = RayPointSurface(scene, triangle, barycentric);
+        ParticleFields(scene, draw, triangle.Triangle, barycentric.x, surface.V.WorldPosition, surface.V.WorldNormal, surface.V.VertexColor, attributes, p, neighbors);
+        return;
+    }
     SurfaceCorners corners;
     uint3 corner_ids, vertex_ids;
     for (uint c = 0u; c < 3u; ++c) {

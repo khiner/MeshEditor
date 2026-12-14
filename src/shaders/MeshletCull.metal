@@ -39,7 +39,7 @@ inline MeshletRoute OpaqueVisibilityRoute(bool cull_backfaces, Transform world) 
 
 struct CullInstance {
     uint Mesh, Flags, PrimitiveCount, MeshletBoundsNamespace, MaterialOffset;
-    bool Deformed, MaterialLodPinned;
+    bool Deformed, MaterialLodPinned, PointSurface;
 };
 
 inline CullInstance ResolveCullInstance(const thread Scene &scene, MeshletCullPushConstants pc, uint instance_slot) {
@@ -57,6 +57,7 @@ inline CullInstance ResolveCullInstance(const thread Scene &scene, MeshletCullPu
         record.MaterialOffset,
         deformed,
         record.MaterialLodPinned != 0u,
+        scene.MeshRecords(scene.View.MeshRecordSlot)[record.Mesh].PointData.Slot != InvalidSlot,
     };
 }
 
@@ -199,7 +200,8 @@ inline uint ClassifyInstanceRange(
 ) {
     if (instance.PrimitiveCount == 0u || (instance.Flags & pc.RequiredInstanceFlags) != pc.RequiredInstanceFlags) return 0u;
     // Posed meshlet bounds supersede the instance AABB, which may represent another motion-blur step.
-    if (instance.MeshletBoundsNamespace != InvalidOffset) return 1u;
+    // The aggregate vertex box omits physical radii. Use the span bounds on each meshlet.
+    if (instance.PointSurface || instance.MeshletBoundsNamespace != InvalidOffset) return 1u;
     const OrientedBounds bounds = InstanceBounds(scene, pc, instance_slot);
     if (!bounds.Valid) return 1u;
     if (!in_frustum(scene.ViewProj(), bounds.Center, bounds.Ax, bounds.Ay, bounds.Az)) return 0u;
@@ -241,7 +243,7 @@ inline RoutedMeshlet ClassifyMeshlet(
 
     if (overlay_only && (pc.RequiredInstanceFlags & uint(MeshletInstanceFlag::ElementSelection)) == 0u) {
         result.Routes = 0u;
-    } else if (mode == MeshletRouteMode::Visibility && !triangle_topology) {
+    } else if (mode == MeshletRouteMode::Visibility && !triangle_topology && !instance.PointSurface) {
         result.Routes = 0u;
     } else if (mode == MeshletRouteMode::Single) {
         result.Routes = RouteBit(MeshletRoute::OpaqueCullBack);

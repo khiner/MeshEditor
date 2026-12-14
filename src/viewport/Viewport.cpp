@@ -289,10 +289,10 @@ BlurSchedule ScheduleOf(const state::Registry &r, state::Entity viewport) {
 // Shutter poses borrow the settled draw topology. A point must still belong to
 // the same face loop before its position can participate in a motion vector.
 struct ShutterGeometry {
-    mtl::Buffer Records, Vertices;
+    mtl::Buffer Records, Vertices, PointData;
     bool Compatible{};
     ShutterGeometry(state::Registry &r, std::span<const state::Entity> meshes, double frame, std::span<Transform> output)
-        : Records(r.Resources.get<GpuBuffers>().Ctx, 0), Vertices(Records.Ctx, 0) {
+        : Records(r.Resources.get<GpuBuffers>().Ctx, 0), Vertices(Records.Ctx, 0), PointData(Records.Ctx, 0) {
         const auto &store = r.Resources.get<const MeshStore>();
         const auto &arena = store.Arenas().Vertices;
         const auto &records = store.Arenas().Render.MeshRecords.Buffer;
@@ -301,28 +301,57 @@ struct ShutterGeometry {
         ShutterSample shutter{.BaseFrame = double(r.get<const TimelinePlayback>(state::Document).CurrentFrame)};
         ReadAtFrame(r, meshes, frame, [&](std::span<const uint32_t> samples) {
             auto captured = Records.GetMutableSpan<MeshRecord>();
+            std::vector<uint32_t> placed;
+            std::unordered_map<const graph::GraphPlacements *, size_t> indices;
+            std::vector<std::pair<uint32_t, Range>> fields;
+            size_t shape_words = 0;
             auto vertices = Vertices.GetMutableSpan<Vertex>();
             for (size_t i = 0; i < meshes.size(); ++i) {
                 if (samples[i] == InvalidOffset) return;
                 if (const auto *live = r.try_get<const graph::GraphPlacements>(meshes[i])) {
                     if (shutter.Ids[meshes[i]] != live->SourceIds) return;
-                    const auto parts = ReadPlacements(r, samples.subspan(i, 1));
-                    if (parts.front().size() != live->Transforms.size()) return;
-                    for (const auto object : r.view<const PlacedEntities>())
-                        if (PlacementsOf(r, object) == live) ComposePlacementPose(r, object, parts.front(), output);
+                    if (arena.Count(store.Get(samples[i]).Vertices) != live->Transforms.size()) return;
+                    indices.emplace(live, placed.size());
+                    placed.push_back(samples[i]);
                     continue;
                 }
                 const auto *live = r.try_get<const EvaluatedMesh>(meshes[i]);
-                if (!live || live->StoreId >= captured.size()) return;
+                if (!live) return;
                 const auto id = live->StoreId;
                 const auto target = store.Get(id).Vertices, source = store.Get(samples[i]).Vertices;
-                if (!target || !source || !(arena.Set(target).Flags & 1u) || !(arena.Set(source).Flags & 1u) ||
+                // Empty on both sides of the shutter means no visible surface needs a vector.
+                if ((!target || !arena.Count(target)) && (!source || !arena.Count(source))) continue;
+                if (id >= captured.size() || !target || !source || !(arena.Set(target).Flags & 1u) || !(arena.Set(source).Flags & 1u) ||
                     arena.Set(target).Count != arena.Set(source).Count ||
                     graph::CacheDomainHash(store, id, Element::Face) != graph::CacheDomainHash(store, samples[i], Element::Face)) return;
                 const auto dst = arena.Dense(target);
                 if (dst.Offset + dst.Count > vertices.size()) return;
-                std::ranges::copy(arena.Get(source), vertices.begin() + dst.Offset);
-                captured[id].VertexSlot = Vertices.Slot;
+                if (!store.Get(id).PointData.Count || !std::ranges::equal(arena.Get(source), arena.Get(target), {}, &Vertex::Position, &Vertex::Position)) {
+                    std::ranges::copy(arena.Get(source), vertices.begin() + dst.Offset);
+                    captured[id].VertexSlot = Vertices.Slot;
+                }
+                if (const auto data = store.Get(samples[i]).PointData; data.Count) {
+                    const auto &words = store.Arenas().PointData;
+                    const auto sampled = words.Get(data);
+                    if (!std::ranges::equal(sampled, words.Get(store.Get(id).PointData))) {
+                        fields.emplace_back(id, data);
+                        shape_words += data.Count;
+                    }
+                }
+            }
+            if (!placed.empty()) {
+                const auto parts = ReadPlacements(r, placed);
+                for (const auto object : r.view<const PlacedEntities>()) {
+                    const auto index = indices.find(PlacementsOf(r, object));
+                    if (index != indices.end()) ComposePlacementPose(r, object, parts[index->second], output);
+                }
+            }
+            PointData.SetUsedSize(shape_words * sizeof(uint32_t));
+            uint32_t offset = 0;
+            for (const auto &[id, data] : fields) {
+                std::ranges::copy(store.Arenas().PointData.Get(data), PointData.GetMutableSpan<uint32_t>().begin() + offset);
+                captured[id].PointData = {PointData.Slot, offset};
+                offset += data.Count;
             }
             Compatible = true; }, {}, &shutter);
     }

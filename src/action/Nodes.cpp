@@ -28,6 +28,18 @@ InlineSelection MeshSelection(const state::Registry &r, state::Entity mesh_entit
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto id = *DrawnStoreId(r, mesh_entity);
     InlineSelection selection{.Domain = r.get<const EditMode>(state::Document).Value};
+    const auto *plan = r.try_get<const CookPlan>(mesh_entity);
+    const auto *reads = r.try_get<const TimeReads>(mesh_entity);
+    if (plan && reads && !CacheNodes(*reads, *plan).empty()) {
+        const auto shape = meshes.Points(id);
+        if (shape && shape->Ids && selection.Domain == Element::Vertex) {
+            const auto ids = shape.Ids();
+            meshes.GetSelectedElements(id, Element::Vertex).ForEach([&](uint32_t v) { selection.PointIds.push_back(std::bit_cast<int64_t>(ids[v])); });
+            std::ranges::sort(selection.PointIds);
+            return selection;
+        }
+        selection.CacheDomain = CacheDomainHash(meshes, id, selection.Domain);
+    }
     for (const auto [element, captured] : {std::pair{Element::Vertex, &selection.Vertices}, std::pair{Element::Edge, &selection.Edges}, std::pair{Element::Face, &selection.Faces}}) {
         const auto selected = meshes.GetSelectedElements(id, element);
         std::vector<SelectedBlock> blocks;
@@ -38,9 +50,6 @@ InlineSelection MeshSelection(const state::Registry &r, state::Entity mesh_entit
         });
         *captured = CompactSelection(std::move(blocks));
     }
-    const auto caches = r.view<const CacheLink, const GraphNode>();
-    if (std::ranges::any_of(caches, [&](auto node) { return r.get<const GraphNode>(node).Graph == mesh_entity; }))
-        selection.CacheDomain = CacheDomainHash(meshes, id, selection.Domain);
     return selection;
 }
 void CaptureSelection(state::Registry &r, state::Entity node, state::Entity mesh_entity) {

@@ -20,6 +20,20 @@ enum class QuadSphereMethod : uint8_t { EvenArea,
                                         EvenAngle };
 
 // A grid of quads in the XZ plane facing +Y, centered at the origin.
+struct Points {
+    uint32_t Count{8};
+    float Spacing{.25f}, Radius{.075f};
+};
+enum class CurveType : uint8_t { Linear,
+                                 Bezier,
+                                 BSpline,
+                                 CatmullRom,
+                                 Hermite };
+struct Curve {
+    CurveType Basis{CurveType::Bezier};
+    float Length{2}, Radius{.035f};
+    bool Cyclic{};
+};
 struct Plane {
     vec2 HalfExtents{1, 1};
     uvec2 Subdivisions{1, 1};
@@ -63,14 +77,14 @@ struct Capsule {
 };
 } // namespace primitive
 
-using PrimitiveParameters = std::variant<primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule>;
+using PrimitiveParameters = std::variant<primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve>;
 
 namespace primitive {
 struct Preset {
     const char *Label;
     PrimitiveParameters Parameters;
 };
-inline const std::array<Preset, 10> Presets{{
+inline const std::array<Preset, 12> Presets{{
     {"Plane", Plane{}},
     {"Circle", Circle{}},
     {"Cube", Cube{}},
@@ -81,12 +95,25 @@ inline const std::array<Preset, 10> Presets{{
     {"Cylinder", Cylinder{}},
     {"Cone", Cylinder{.TopRadius = 0.f}},
     {"Capsule", Capsule{}},
+    {"Points", Points{}},
+    {"Curve", Curve{}},
 }};
 
 constexpr FieldSpec SizeSpec(const char *help) { return {.Min = MinSize, .Max = MaxSize, .Speed = 0.01f, .Unit = FieldUnit::Meters, .Widget = FieldWidget::Drag, .Help = help}; }
 constexpr FieldSpec HalfExtentsSpec(const char *help) { return {.Min = MinSize / 2, .Max = MaxSize / 2, .Speed = 0.01f, .Unit = FieldUnit::Meters, .Widget = FieldWidget::Drag, .Label = "Half extents", .Help = help}; }
 } // namespace primitive
 
+template<> inline constexpr field::SpecTable<primitive::Points> Specs<primitive::Points>{
+    {&primitive::Points::Count, {.Min = 1, .Max = 1000000, .Help = "Number of particles along X"}},
+    {&primitive::Points::Spacing, primitive::SizeSpec("Distance between successive centers")},
+    {&primitive::Points::Radius, primitive::SizeSpec("Radius of every particle")},
+};
+template<> inline constexpr field::SpecTable<primitive::Curve> Specs<primitive::Curve>{
+    {&primitive::Curve::Basis, {.Help = "Interpolation between controls"}},
+    {&primitive::Curve::Length, primitive::SizeSpec("Width of the initial curve along X")},
+    {&primitive::Curve::Radius, primitive::SizeSpec("Radius along the strand")},
+    {&primitive::Curve::Cyclic, {.Help = "Close the strand across its seam, except for Hermite curves"}},
+};
 template<> inline constexpr field::SpecTable<primitive::Plane> Specs<primitive::Plane>{
     {&primitive::Plane::HalfExtents, primitive::HalfExtentsSpec("Distance from the center to each edge along X and Z.")},
     {&primitive::Plane::Subdivisions, {.Min = 1, .Max = 256, .Help = "Number of faces along X and Z"}},

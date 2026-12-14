@@ -219,6 +219,7 @@ inline DrawData ComposeDraw(MeshRecord mesh, InstanceRecord instance, uint insta
         .Morph = layers.Morph,
         .CornerSectors = layers.CornerSectors,
         .NormalSectors = layers.NormalSectors,
+        .PointData = mesh.PointData,
     };
 }
 

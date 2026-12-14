@@ -1,4 +1,5 @@
 #include "mesh/Primitives.h"
+#include "mesh/PointGeometry.h"
 #include "numeric/VectorMath.h"
 #include <numbers>
 #include <ranges>
@@ -15,6 +16,40 @@ std::optional<SourceValues<vec2>> CornerUvs(std::vector<vec2> uvs) {
 }
 
 constexpr std::array<std::array<uint32_t, 2>, 4> CellCorners{{{0u, 0u}, {1u, 0u}, {1u, 1u}, {0u, 1u}}};
+
+MeshSource PointSource(std::vector<vec3> positions, float radius, PointBasis basis, bool cyclic) {
+    PointBuilder builder;
+    const auto count = int32_t(positions.size());
+    builder.Topology(basis, cyclic ? CurveWrap::Periodic : CurveWrap::Open, count, std::span{&count, 1u}).value();
+    if (basis == PointBasis::Hermite) {
+        builder.Geometry.Tangents = builder.Allocate<vec3>(count);
+        auto *tangents = builder.At<vec3>(builder.Geometry.Tangents);
+        for (int i = 0; i < count; ++i) tangents[i] = (positions[std::min(i + 1, count - 1)] - positions[std::max(0, i - 1)]) * (i && i + 1 < count ? .5f : 1.f);
+    }
+    MeshSource source;
+    source.Data.Positions = std::move(positions);
+    builder.Geometry.Radius = {PointDomain::Constant, builder.Append<float>({&radius, 1u}), 1};
+    source.Attrs.PointData = builder.Finish();
+    return source;
+}
+
+MeshSource Generate(const Points &p, bool) {
+    std::vector<vec3> positions(p.Count);
+    for (uint32_t i = 0; i < p.Count; ++i) positions[i] = vec3{(float(i) - .5f * float(p.Count - 1)) * p.Spacing, 0, 0};
+    return PointSource(std::move(positions), p.Radius, PointBasis::Points, false);
+}
+
+MeshSource Generate(const Curve &p, bool) {
+    const auto basis = PointBasis(uint32_t(p.Basis) + 1);
+    const bool cyclic = p.Cyclic && basis != PointBasis::Hermite;
+    const float w = p.Length * .5f;
+    std::vector<vec3> positions{{-w, 0, 0}, {-w * .5f, w, 0}, {w * .5f, -w, 0}, {w, 0, 0}};
+    if (cyclic) {
+        if (basis == PointBasis::Bezier) positions = {{-w, 0, 0}, {-w, w, 0}, {w, w, 0}, {w, 0, 0}, {w, -w, 0}, {-w, -w, 0}};
+        else positions = {{-w, 0, 0}, {0, w, 0}, {w, 0, 0}, {0, -w, 0}};
+    }
+    return PointSource(std::move(positions), p.Radius, basis, cyclic);
+}
 
 MeshSource Generate(const Plane &p, bool texcoords) {
     const auto [half, n] = p;

@@ -31,7 +31,7 @@ CreatedMesh CreateMesh(state::Registry &, MeshSource);
 
 // Reuse dense source records only when the ordered face loops match.
 struct SourceRefresh {
-    bool Moved, RenderChanged;
+    bool Moved, RenderChanged, BoundsOnly{};
 };
 std::optional<SourceRefresh> RefreshMeshSource(state::Registry &, uint32_t id, MeshSource &);
 

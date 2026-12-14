@@ -1,4 +1,5 @@
 #include "mesh/ScratchPasses.h"
+#include "gpu/PointEdit.h"
 
 #include <ranges>
 
@@ -43,4 +44,24 @@ void ScanScratch(mtl::ComputeChain &chain, const MeshPipelines &pipelines, std::
     mtl::GatherPass(chain, pipelines[MeshPass::ScratchScanSum], std::span{scans}, block_tiles, JobTileThreads);
     mtl::GatherPass(chain, pipelines[MeshPass::ScratchScanPrefix], std::span{scans}, run_tiles, JobTileThreads);
     mtl::GatherPass(chain, pipelines[MeshPass::ScratchScanOffsets], std::span{scans}, block_tiles, JobTileThreads);
+}
+
+void SortPoints(mtl::ComputeChain &chain, const MeshPipelines &pipes, std::span<const PointEdit> jobs) {
+    for (uint key = 0; key < 2; ++key) {
+        std::vector<uint32_t> tiles, digits;
+        for (auto &j : jobs) {
+            const bool active = (j.Op == PointOp::Join || (key ? j.Group : j.Weight).ValuesSlot != InvalidSlot) && j.Count;
+            tiles.push_back(active ? TileCount(j.Count, TileElements) : 0);
+            digits.push_back(active ? 16 : 0);
+        }
+        auto leaves = mtl::UploadJobTable(chain, jobs, tiles);
+        if (!leaves.Groups) continue;
+        auto sums = mtl::UploadJobTable(chain, jobs, digits);
+        for (uint32_t pass = 32 * key; pass < 32 * (key + 1); pass += 4) {
+            sums.Constants.Parameter = leaves.Constants.Parameter = pass;
+            chain.Jobs(pipes[MeshPass::PointSortHistogram], leaves, TileElements);
+            chain.Jobs(pipes[MeshPass::PointSortPrefix], sums, TileElements);
+            chain.Jobs(pipes[MeshPass::PointSortScatter], leaves, TileElements);
+        }
+    }
 }

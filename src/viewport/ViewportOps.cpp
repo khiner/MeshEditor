@@ -65,6 +65,9 @@ bool SetInteractionMode(state::Registry &r, InteractionMode mode) {
 
     std::vector<state::Entity> converting;
     if (mode == InteractionMode::Edit && !active_is_armature) {
+        const auto active = GetActiveMeshEntity(r);
+        if (const auto id = DrawnStoreId(r, active); id && meshes.Get(*id).PointData.Count && r.get<const EditMode>(state::Document).Value != Element::Vertex)
+            r.patch<EditMode>(state::Document, [](auto &edit) { edit.Value = Element::Vertex; });
         // Initialize only selected meshes without saved selection.
         // Preserve existing selections across element mode conversion.
         if (const auto edit_element = r.get<const EditMode>(state::Document).Value; edit_element != Element::None) {

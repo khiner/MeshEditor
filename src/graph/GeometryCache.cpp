@@ -92,20 +92,29 @@ std::expected<void, std::string> CheckCache(state::Registry &r, const CacheLink 
 }
 
 std::expected<CacheReaders::Reader *, std::string> OpenReader(state::Registry &r, const CacheLink &link, CacheInterpolation mode) {
-    if (auto status = CheckCache(r, link); !status) return std::unexpected{status.error()};
-    const auto file = project::ResolveAsset(r, link.File);
-    const auto &revision = link.Revision;
-    auto &readers = r.Resources.get<CacheReaders>().Open;
-    auto it = std::ranges::find_if(readers, [&](const auto &item) { return item.Path == file && item.Choices == link.Choices && item.Revision == revision; });
+    auto &cache = r.Resources.get<CacheReaders>();
+    auto &readers = cache.Open;
+    const auto matches = [&](const auto &item) { return item.Choices == link.Choices && item.Revision == link.Revision; };
+    auto it = std::ranges::find_if(readers, [&](const auto &item) { return item.Held && item.Asset == link.File && matches(item); });
     if (it == readers.end()) {
-        std::erase_if(readers, [&](const auto &item) { return item.Path == file && item.Revision != revision; });
-        if (readers.size() >= 8) readers.erase(readers.begin());
-        auto stage = usd::Open(file, true, link.Choices);
-        if (!stage) return std::unexpected{std::format("Cannot open {}", file.string())};
-        readers.push_back({file.string(), link.Choices, revision, std::move(*stage)});
-        it = std::prev(readers.end());
+        if (auto status = CheckCache(r, link); !status) return std::unexpected{status.error()};
+        const auto file = project::ResolveAsset(r, link.File);
+        it = std::ranges::find_if(readers, [&](const auto &item) { return item.Path == file && matches(item); });
+        if (it == readers.end()) {
+            std::erase_if(readers, [&](const auto &item) { return item.Path == file && item.Revision != link.Revision; });
+            if (readers.size() >= 8) readers.erase(readers.begin());
+            auto stage = usd::Open(file, true, link.Choices);
+            if (!stage) return std::unexpected{std::format("Cannot open {}", file.string())};
+            readers.push_back({file.string(), link.Choices, link.Revision, std::move(*stage)});
+            it = std::prev(readers.end());
+        }
+        it->Asset = link.File;
     }
-    usd_begin_sample(it->Stage.Handle.get(), mode == CacheInterpolation::Held);
+    const bool held = mode == CacheInterpolation::Held;
+    if (!cache.Reading || it->Held != held) {
+        usd_begin_sample(it->Stage.Handle.get(), held);
+        if (cache.Reading) it->Held = held;
+    }
     return &*it;
 }
 
@@ -163,6 +172,12 @@ std::vector<uint32_t> PlacementRows(const MeshStore &store, uint32_t record) {
 uint64_t CacheDomainHash(const MeshStore &store, uint32_t id, Element domain) {
     const Mesh mesh{store, id};
     uint64_t hash = store::Mix64(uint64_t(mesh.VertexCount()) + 1);
+    if (const auto points = store.Points(id)) {
+        hash = store::Mix64(hash ^ uint64_t(points->Basis) ^ (uint64_t(points->Wrap) << 32));
+        for (const auto &s : points.Strands()) hash = store::Mix64(hash ^ s.Count);
+        for (const auto v : points.Ids()) hash = store::Mix64(hash ^ std::bit_cast<uint64_t>(v));
+        return hash;
+    }
     if (domain != Element::Vertex) {
         const auto &connectivity = mesh.GetConnectivity();
         const auto corners = store.Arenas().FaceCorners.Buffer.GetSpan<uint32_t>();
@@ -201,7 +216,21 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
     if (live != InvalidOffset) {
         const auto set = store.Get(live).Vertices;
         if (!set || !(arena.Set(set).Flags & 1u)) live = InvalidOffset;
-        else if (!baseFrame && link.PointsOnly && usd::SamplePoints((*reader)->Stage, link.Prim, time, motion, arena.Buffer.GetMutableSpan<Vertex>(arena.Dense(set)))) {
+        else if (link.WidthsOnly && store.Get(live).PointData.Count) {
+            const auto &data = store.Arenas().PointData;
+            const auto range = store.Get(live).PointData;
+            const auto field = store.Points(live)->Radius;
+            const auto prim = usd::PrimAt((*reader)->Stage, link.Prim);
+            const auto widths = prim ? usd::GetArray<float>(*prim, "widths", time) : std::nullopt;
+            if (widths && field.Offset && widths->Elements.size() == field.Count) {
+                const double factor = usd::MetersPerUnit((*reader)->Stage) * .5;
+                if (std::ranges::any_of(widths->Elements, [&](float w) { return w < 0 || !std::isfinite(float(w * factor)); })) return std::unexpected{"Invalid widths"};
+                auto words = data.Buffer.GetMutableSpan<uint32_t>({range.Offset + field.Offset, field.Count});
+                std::ranges::transform(widths->Elements, words.begin(), [&](float w) { return std::bit_cast<uint32_t>(float(w * factor)); });
+                sample.Refreshed = SourceRefresh{.BoundsOnly = true};
+                return sample;
+            }
+        } else if (!baseFrame && link.PointsOnly && usd::SamplePoints((*reader)->Stage, link.Prim, time, motion, arena.Buffer.GetMutableSpan<Vertex>(arena.Dense(set)))) {
             sample.Refreshed = SourceRefresh{true, false};
             return sample;
         }
@@ -249,6 +278,7 @@ void Apply(state::Registry &r, const EditCache &action) {
     using Op = CacheChange::Operation;
     if (!action.Change || !r.all_of<GeometryCache>(action.Node)) return Fail(r, "Select a Geometry Cache node");
     const auto &edit = *action.Change;
+    CacheReadBatch batch{r.Resources.get<CacheReaders>()};
     const auto node = CacheController(r, action.Node);
     const auto *old = r.try_get<const CacheLink>(node);
     if (!old && edit.Op != Op::Link) return Fail(r, "Link a USD mesh first");
@@ -367,6 +397,7 @@ void Apply(state::Registry &r, const EditCache &action) {
         if (!samples) return Fail(r, std::format("No compatible geometry at {} in {}", link.Prim, link.File));
         link.Times = samples->Times;
         link.PointsOnly = samples->PointsOnly;
+        link.WidthsOnly = samples->WidthsOnly;
         link.Origin = scene->Animation.Time.Start;
         link.Rate = scene->Animation.Time.TimeCodesPerSecond;
         if (auto status = CheckCache(r, link); !status) return Fail(r, status.error());

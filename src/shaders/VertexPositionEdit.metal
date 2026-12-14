@@ -1,8 +1,9 @@
 #include "ConnectivityRead.metal"
+#include "EditTransform.metal"
 #include "ElementWorkShared.metal"
 #include "OpCall.metal"
+#include "gpu/PointGeometry.h"
 #include "gpu/VertexPositionEditPushConstants.h"
-#include "EditTransform.metal"
 
 inline uint EditVertexAddress(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return HandleAddress<MeshElementBlockSize>(b, pc.Connectivity.Tables.Vertices, v); }
 inline float3 EditPosition(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return float3(BindlessBuffer(Vertex, b, pc.VertexSlot)[EditVertexAddress(b, pc, v)].Position); }
@@ -309,9 +310,34 @@ inline float3 EdgeSlidePosition(uint i,float3 before,device const BindlessSet &b
     return before+delta;
 }
 
-inline float3 TransformPosition(float3 before, device const BindlessSet &b, constant VertexPositionEditPushConstants &pc) {
+inline float3 TransformPosition(uint v, float3 before, device const BindlessSet &b, constant VertexPositionEditPushConstants &pc) {
     const auto parameters = reinterpret_cast<device const TransformPositionParameters *>(BindlessBuffer(uint, b, pc.Parameters.Slot) + pc.Parameters.Offset);
-    float3 position = mix(before, apply_geometry_edit_transform(before, parameters->Frame, float3(parameters->Pivot), float3(parameters->Mirror), parameters->Delta), pc.Factor);
+    const auto moved = [&](float3 p) {
+        return mix(p, apply_geometry_edit_transform(p, parameters->Frame, float3(parameters->Pivot), float3(parameters->Mirror), parameters->Delta), pc.Factor);
+    };
+    if (parameters->Mask.Slot != InvalidSlot) {
+        auto bits = BindlessBuffer(uint, b, parameters->Mask.Slot) + parameters->Mask.Offset;
+        if (!MaskBit(bits, v)) {
+            auto words = BindlessBuffer(uint, b, parameters->PointData.Slot) + parameters->PointData.Offset;
+            device const auto &g = *reinterpret_cast<device const PointGeometry *>(words);
+            if (g.Basis != PointBasis::Bezier) return before;
+            const Strand s = StrandAt(words, g, words[g.Owners + v]);
+            const uint side = (v - s.First) % 3;
+            if (!side) return before;
+            const uint end = s.First + s.Count;
+            const uint anchor = side == 1 ? v - 1 : (v + 1 == end ? s.First : v + 1);
+            if (!MaskBit(bits, anchor)) {
+                if (!parameters->Align) return before;
+                if (g.Wrap != CurveWrap::Periodic && (anchor == s.First || anchor + 1 == end)) return before;
+                const uint partner = side == 1 ? (anchor == s.First ? end - 1 : anchor - 1) : anchor + 1;
+                if (!MaskBit(bits, partner)) return before;
+                const auto center = EditPosition(b, pc, anchor);
+                const auto d = center - moved(EditPosition(b, pc, partner));
+                return dot(d, d) > 0.f ? center + normalize(d) * length(before - center) : before;
+            }
+        }
+    }
+    float3 position = moved(before);
     for (uint axis = 0u; axis < 3u; ++axis)
         if (!(pc.Axes & (1u << axis))) position[axis] = before[axis];
     return position;
@@ -332,13 +358,19 @@ inline float3 PlacePosition(uint v, float3 before, float3 first, device const Bi
 // Gather moved positions for the listed vertices using input(v) at each vertex.
 template<typename Input> inline void GatherPosition(uint i, device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, Input input) {
     if (i>=pc.Count) return;
-    const uint v=BindlessBuffer(uint,b,pc.Handles.Slot)[pc.Handles.Offset+i];
+    const auto transform = pc.Operation == PositionEditOp::Transform ? reinterpret_cast<device const TransformPositionParameters *>(BindlessBuffer(uint, b, pc.Parameters.Slot) + pc.Parameters.Offset) : nullptr;
+    uint v;
+    if (transform && transform->Blocks.Slot != InvalidSlot) {
+        const auto block = BindlessBuffer(uint, b, transform->Blocks.Slot)[transform->Blocks.Offset + i / MeshElementBlockSize];
+        v = block * MeshElementBlockSize + i % MeshElementBlockSize;
+        BindlessBufferMutable(uint, b, pc.Handles.Slot)[pc.Handles.Offset + i] = v;
+    } else v = BindlessBuffer(uint, b, pc.Handles.Slot)[pc.Handles.Offset + i];
     const float3 before=EditPosition(b,pc,v);
     const bool reads_input=pc.Operation==PositionEditOp::Attribute || pc.Operation==PositionEditOp::Place || pc.Operation==PositionEditOp::Smooth || pc.Operation==PositionEditOp::ShrinkFatten || pc.Operation==PositionEditOp::Randomize;
     const float4 value=reads_input ? input(v) : float4(0.f);
     float3 position=before;
     switch (pc.Operation) {
-        case PositionEditOp::Transform: position=TransformPosition(before,b,pc); break;
+        case PositionEditOp::Transform: position = TransformPosition(v, before, b, pc); break;
         case PositionEditOp::Attribute: position=AttributePosition(before,value.xyz,pc); break;
         case PositionEditOp::Place: position=PlacePosition(v,before,value.xyz,b,pc); break;
         case PositionEditOp::SnapSymmetry: position=SnapSymmetryPosition(i,v,before,b,pc); break;

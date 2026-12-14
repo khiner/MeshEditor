@@ -2,6 +2,7 @@
 #include "TRSUtils.metal"
 #include "gpu/InstanceJob.h"
 #include "gpu/MeshElementBlock.h"
+#include "gpu/PointGeometry.h"
 #include "gpu/Vertex.h"
 
 kernel void InstanceTransforms(JOB_TABLE_ARGS(InstanceTransformsJob)) {
@@ -32,4 +33,21 @@ kernel void PlaceCopies(JOB_TABLE_ARGS(PlaceCopiesJob)) {
     const Transform transform = reinterpret_cast<device const Transform *>(BindlessBuffer(uint, b, pc.Transforms.Slot) + pc.Transforms.Offset)[i / pc.Bound];
     device Vertex &placed = BindlessBufferMutable(Vertex, b, pc.VertexSlot)[address];
     placed.Position = packed_float3(trs_transform_point(transform, float3(placed.Position)));
+    if (pc.PointData.Slot == InvalidSlot) return;
+    device uint *words = BindlessBufferMutable(uint, b, pc.PointData.Slot) + pc.PointData.Offset;
+    const PointGeometry g = *reinterpret_cast<device PointGeometry *>(words);
+    const uint copies = pc.Count / pc.Bound;
+    const auto index = [&](PointField f) { return i / pc.Bound * (f.Count / copies) + i % pc.Bound; };
+    if (g.Tangents) {
+        device packed_float3 &t = reinterpret_cast<device packed_float3 *>(words + g.Tangents)[i];
+        t = quat_rotate(float4(transform.R), float3(transform.S) * float3(t));
+    }
+    if (g.Orientation.Offset && i % pc.Bound < g.Orientation.Count / copies) {
+        device packed_float3 &n = reinterpret_cast<device packed_float3 *>(words + g.Orientation.Offset)[index(g.Orientation)];
+        n = trs_transform_normal(transform, float3(n));
+    }
+    if (g.Radius.Offset && i % pc.Bound < g.Radius.Count / copies) {
+        const float3 scale = abs(float3(transform.S));
+        reinterpret_cast<device float *>(words + g.Radius.Offset)[index(g.Radius)] *= (scale.x + scale.y + scale.z) / 3.f;
+    }
 }

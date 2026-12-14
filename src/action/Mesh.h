@@ -9,6 +9,17 @@
 #include <numbers>
 
 namespace action::mesh {
+struct SetRadius {
+    float Radius{.05f};
+};
+struct SetCurveTangent {
+    numeric::vec3 Tangent{1, 0, 0};
+};
+struct ReverseCurves {};
+struct SubdivideCurve {
+    float Factor{.5f};
+};
+struct SelectStrands {};
 struct Hide {
     bool Unselected{false};
 };
@@ -279,7 +290,7 @@ struct Boolean {
 };
 
 using Action = std::variant<
-    Delete, Merge, Extrude, Duplicate, Split, Separate, Dissolve, Subdivide, SplitFaces, TrisToQuads, Poke, FlipNormals, EdgeSplit, Inset, Fill,
+    SelectStrands, SetRadius, SetCurveTangent, ReverseCurves, SubdivideCurve, Delete, Merge, Extrude, Duplicate, Split, Separate, Dissolve, Subdivide, SplitFaces, TrisToQuads, Poke, FlipNormals, EdgeSplit, Inset, Fill,
     Revolve, Bisect, Solidify, ConnectVertices, Knife, BridgeEdgeLoops, GridFill, ConvexHull, EdgeRotate, Bevel, SmoothVertices, SpaceEvenly, RelaxEdgeLoops, CurveBetweenSelected, Circularize, MakePlanarFaces, Flatten, Wireframe, CycleCornerAttribute, ShrinkFatten, ToSphere, PushPull, RecalculateNormals, BeautifyFaces, Shear, Warp, Bend, Randomize, VertexSlide, EdgeSlide, Unsubdivide, SnapSymmetry, Hide, Reveal, Simplify, Boolean>;
 // Placement operators manage their own previews and start translation on the next drag.
 constexpr bool Places(const auto &a) {

@@ -45,6 +45,7 @@ std::optional<uint32_t> RunSoundVerticesVertexPick(state::Registry &, state::Ent
 std::optional<ElementHit> RunEditElementPick(state::Registry &, state::Entity viewport, Element, uvec2 mouse_px);
 std::optional<ElementHit> ApplyEditElementPick(state::Registry &, std::span<const ElementRange>, Element, std::optional<ElementHit>, bool toggle);
 
+void SelectWholeStrands(state::Registry &, std::span<const state::Entity>);
 void ApplyEditSelectionCommand(state::Registry &, std::span<const ElementRange>, Element, EditSelectionOperation);
 // Replace selections with elements indexed from each domain's first block.
 void ApplyEditSelectionLists(state::Registry &, std::span<const std::pair<state::Entity, std::span<const uint32_t>>>, Element);

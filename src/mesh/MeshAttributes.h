@@ -39,6 +39,7 @@ struct HeldShading {
 
 // Use vertex channels for meshes without faces and GPU defaults for absent channels.
 struct MeshAttributes {
+    std::vector<uint32_t> PointData{};
     std::optional<SourceValues<vec3>> Normals{};
     std::optional<SourceValues<vec4>> Tangents{}, Colors0{};
     std::optional<SourceValues<vec2>> TexCoords0{}, TexCoords1{}, TexCoords2{}, TexCoords3{};

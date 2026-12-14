@@ -512,7 +512,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     std::vector<std::array<std::string, MeshStore::MaxUvSets>> uv_names(scene.Meshes.size());
     for (uint32_t m = 0; m < scene.Meshes.size(); ++m) {
         auto &mesh = scene.Meshes[m];
-        if ((mesh.Data.Positions.empty() && mesh.Samples.Times.empty()) || (splice && splice->Meshes.contains(m))) continue;
+        if ((mesh.Kind == MeshKind::Polygons && mesh.Data.Positions.empty() && mesh.Samples.Times.empty()) || (splice && splice->Meshes.contains(m))) continue;
         Loader::PrimvarReads reads;
         std::vector<uint32_t> records;
         for (const auto &slot : mesh.Slots) {
@@ -556,7 +556,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         graph::RootGraph(r, e, node, graph::KindOf<graph::GeometryCache>);
         r.emplace<EvaluatedMesh>(e, created[i].StoreId, std::vector{node});
         if (revision.empty()) revision = graph::CacheRevision(r, stage, path);
-        graph::CacheLink link{.File = project::AssetReference(r, path).string(), .Prim = samples.Prim, .Choices = {choices.begin(), choices.end()}, .Origin = scene.Animation.Time.Start, .Rate = scene.Animation.Time.TimeCodesPerSecond, .Times = samples.Times, .PointsOnly = samples.PointsOnly, .Revision = revision};
+        graph::CacheLink link{.File = project::AssetReference(r, path).string(), .Prim = samples.Prim, .Choices = {choices.begin(), choices.end()}, .Origin = scene.Animation.Time.Start, .Rate = scene.Animation.Time.TimeCodesPerSecond, .Times = samples.Times, .PointsOnly = samples.PointsOnly, .WidthsOnly = samples.WidthsOnly, .Revision = revision};
         if (instancer) {
             link.Slot = instancer->Points[part.Points].Slot;
             link.PrototypePath = scene.Prototypes[instancer->Points[part.Points].Prototype].Path;

@@ -73,6 +73,7 @@ constexpr const char *FaultTexts[]{
     "The output has no attribute type on its consumer's domain.",
     "The consumer reads more outputs than one evaluation writes.",
     "A consumer input does not take the output's type.",
+    "This operation requires a polygon mesh. Use Curve to Mesh first.",
     "No attribute of this name and type. The node outputs its default.",
 };
 static_assert(std::size(FaultTexts) == field::EnumCount<NodeFault>);
@@ -2308,7 +2309,7 @@ state::Entity ViewportObject(const state::Registry &r, state::Entity mesh) {
 std::string SelectionText(const InlineSelection *selection) {
     if (!selection || selection->All) return "All elements";
     if (selection->Published) return "Published by the input";
-    const std::array counts{SelectedCount(selection->Vertices), SelectedCount(selection->Edges), SelectedCount(selection->Faces)};
+    const std::array counts{selection->PointIds.empty() ? SelectedCount(selection->Vertices) : uint32_t(selection->PointIds.size()), SelectedCount(selection->Edges), SelectedCount(selection->Faces)};
     if (counts == std::array<uint32_t, 3>{}) return "No elements";
     return std::format("{} vertices, {} edges, {} faces", counts[0], counts[1], counts[2]);
 }
@@ -2848,6 +2849,14 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
     VisitKind(kind, [&]<typename K> {
         if constexpr (std::same_as<K, GeometryCache>) {
             if (editable) DrawCache(r, panel, active, page.Mesh, interactive);
+        } else if constexpr (std::same_as<K, TransformElements>) {
+            ParameterEdit<K> edit{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr};
+            ui::DrawFields<K, &K::Delta, &K::Pivot, &K::Frame, &K::Mirror>(edit);
+            if (const auto id = DrawnStoreId(r, page.Mesh)) {
+                const auto &store = r.Resources.get<const MeshStore>();
+                const auto shape = store.Points(*id);
+                if (shape && shape->Basis == PointBasis::Bezier) ui::DrawFields<K, &K::AlignHandles>(edit);
+            }
         } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr});
     });
     if (kind == KindOf<Op>) DrawOp(a, panel, view, node, interactive && editable);

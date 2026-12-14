@@ -13,7 +13,7 @@ template<class Visit>
 void ForEachTriangleMaterial(const MeshStore &meshes, const GpuBuffers &buffers, const MeshStore::Record &mesh, uint32_t override_offset, Visit visit) {
     const auto assignments = InstancePrimitiveMaterials(meshes, buffers, mesh.PrimitiveMaterials, override_offset);
     meshes.ForEachPrimitive(mesh, [&](ElementHandle, const PrimitiveRecord &primitive) {
-        if (primitive.Topology == 0u && primitive.TriangleCount) {
+        if ((primitive.Topology == 0u || mesh.PointData.Count) && primitive.TriangleCount) {
             visit(primitive.PrimitiveIndex < assignments.size() ? assignments[primitive.PrimitiveIndex] : 0u);
         }
     });

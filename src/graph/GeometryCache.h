@@ -17,7 +17,7 @@ struct CacheLink {
     std::string PrototypePath;
     state::Entity Controller{state::Null};
     std::vector<PlacementEdit> Edits;
-    bool PointsOnly{}, Deformed{};
+    bool PointsOnly{}, WidthsOnly{}, Deformed{};
     std::map<std::string, store::Hash128> Revision;
     double FrameAt(const GeometryCache &p, double t, double fps) const {
         return p.StartFrame + (t - Origin - p.SourceOffset) * fps / (Rate * p.Speed);
@@ -49,6 +49,8 @@ struct CacheReaders {
             usd::PointInstancer Data;
         };
         std::optional<InstanceSample> Instances;
+        std::string Asset;
+        std::optional<bool> Held;
     };
     struct File {
         uint64_t Inode{}, Size{};
@@ -57,7 +59,18 @@ struct CacheReaders {
     };
     std::map<std::string, File> Files;
     std::vector<Reader> Open;
+    uint32_t Reading{};
     std::map<state::Entity, std::string> Errors;
+};
+// A cook samples each open stage once per interpolation setting. Controls and files
+// can change between cooks, so invalidate the validation and stage cursor on exit.
+struct CacheReadBatch {
+    CacheReaders &Readers;
+    explicit CacheReadBatch(CacheReaders &readers) : Readers{readers} { ++Readers.Reading; }
+    ~CacheReadBatch() {
+        if (--Readers.Reading) return;
+        for (auto &reader : Readers.Open) reader.Held.reset();
+    }
 };
 inline void Reset(CacheReaders &readers, state::Registry &) { readers = {}; }
 std::expected<void, std::string> CheckCache(state::Registry &, const CacheLink &);

@@ -12,8 +12,8 @@ constexpr std::string_view PropertyFields[]{"typeName", "custom", "variability",
 using Names = std::span<const std::string_view>;
 constexpr std::string_view GprimNames[]{"doubleSided", "orientation", "extent", "primvars:displayColor", "primvars:displayColor:indices", "primvars:displayOpacity", "primvars:displayOpacity:indices"};
 constexpr std::string_view MeshNames[]{"points", "normals", "faceVertexCounts", "faceVertexIndices", "subdivisionScheme", "interpolateBoundary", "faceVaryingLinearInterpolation", "triangleSubdivisionRule", "holeIndices", "cornerIndices", "cornerSharpnesses", "creaseIndices", "creaseLengths", "creaseSharpnesses", "subsetFamily:materialBind:familyType"};
-constexpr std::string_view CurveNames[]{"points", "normals", "curveVertexCounts", "type", "wrap", "basis"};
-constexpr std::string_view PointNames[]{"points", "normals"};
+constexpr std::string_view CurveNames[]{"points", "widths", "tangents", "normals", "curveVertexCounts", "type", "wrap", "basis"};
+constexpr std::string_view PointNames[]{"points", "widths", "ids", "normals"};
 constexpr std::string_view CubeNames[]{"size"};
 constexpr std::string_view SphereNames[]{"radius"};
 constexpr std::string_view AxialNames[]{"radius", "height", "axis"};
@@ -42,7 +42,7 @@ constexpr std::string_view SkeletonNames[]{"joints", "bindTransforms", "restTran
 constexpr std::string_view SkelAnimationNames[]{"joints", "translations", "rotations", "scales", "blendShapes", "blendShapeWeights"};
 constexpr std::string_view BlendShapeNames[]{"offsets", "normalOffsets", "pointIndices"};
 constexpr std::string_view SkelBindingNames[]{"skel:skeleton", "skel:animationSource", "skel:joints", "skel:blendShapes", "skel:blendShapeTargets", "primvars:skel:jointIndices", "primvars:skel:jointWeights", "primvars:skel:geomBindTransform", "primvars:skel:skinningMethod"};
-constexpr std::pair<std::string_view, Names> TypeNames[]{{"Mesh", MeshNames}, {"BasisCurves", CurveNames}, {"Points", PointNames}, {"Cube", CubeNames}, {"Sphere", SphereNames}, {"Cylinder", AxialNames}, {"Cone", AxialNames}, {"Capsule", AxialNames}, {"Cylinder_1", TwoRadiiNames}, {"Capsule_1", TwoRadiiNames}, {"Plane", PlaneNames}, {"Camera", CameraNames}, {"DistantLight", DistantNames}, {"SphereLight", SphereLightNames}, {"RectLight", RectNames}, {"DiskLight", DiskNames}, {"CylinderLight", CylinderLightNames}, {"DomeLight", DomeNames}, {"DomeLight_1", DomeNames}, {"PointInstancer", InstancerNames}, {"Skeleton", SkeletonNames}, {"SkelAnimation", SkelAnimationNames}, {"BlendShape", BlendShapeNames}, {"PhysicsScene", PhysicsSceneNames}, {"PhysicsCollisionGroup", GroupNames}};
+constexpr std::pair<std::string_view, Names> TypeNames[]{{"Mesh", MeshNames}, {"BasisCurves", CurveNames}, {"HermiteCurves", CurveNames}, {"Points", PointNames}, {"Cube", CubeNames}, {"Sphere", SphereNames}, {"Cylinder", AxialNames}, {"Cone", AxialNames}, {"Capsule", AxialNames}, {"Cylinder_1", TwoRadiiNames}, {"Capsule_1", TwoRadiiNames}, {"Plane", PlaneNames}, {"Camera", CameraNames}, {"DistantLight", DistantNames}, {"SphereLight", SphereLightNames}, {"RectLight", RectNames}, {"DiskLight", DiskNames}, {"CylinderLight", CylinderLightNames}, {"DomeLight", DomeNames}, {"DomeLight_1", DomeNames}, {"PointInstancer", InstancerNames}, {"Skeleton", SkeletonNames}, {"SkelAnimation", SkelAnimationNames}, {"BlendShape", BlendShapeNames}, {"PhysicsScene", PhysicsSceneNames}, {"PhysicsCollisionGroup", GroupNames}};
 constexpr std::string_view InterpretedApis[]{"MaterialBindingAPI", "ShapingAPI", "SkelBindingAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "PhysicsFilteredPairsAPI"};
 
 struct Mapping {
@@ -55,7 +55,7 @@ struct Mapping {
     bool Has(std::string_view api) const { return std::ranges::contains(Apis, api); }
     bool Maps(std::string_view name) const {
         if (All || name.starts_with("material:binding") || name.starts_with(MeshEditorNamespace)) return true;
-        if ((Type == "Mesh" || Type == "PointInstancer") && (name == "velocities" || name == "accelerations" || name == "angularVelocities")) {
+        if ((Type == "Mesh" || Type == "Points" || Type == "BasisCurves" || Type == "HermiteCurves" || Type == "PointInstancer") && (name == "velocities" || name == "accelerations" || name == "angularVelocities")) {
             for (const auto stream : {"points", "positions", "velocities", "accelerations", "angularVelocities"})
                 if (const auto a = AttributeOf(Owner, stream); a && !TimeSamples(*a).empty()) return true;
         }

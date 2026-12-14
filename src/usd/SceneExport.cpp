@@ -1,4 +1,5 @@
 #include "usd/SceneExport.h"
+#include "mesh/PointGeometry.h"
 #include "usd/Animation.h"
 #include "usd/Conversion.h"
 #include "usd/Geom.h"
@@ -1179,10 +1180,11 @@ struct Writer {
         if (material == state::Null || !R.valid(material)) return;
         if (const auto color = DisplayColorOf(material)) {
             DisplayColored.insert(material);
-            if (AttributeOf(prim, "primvars:displayColor")) {
+            if (AttributeOf(prim, "primvars:displayColor") || AttributeOf(prim, "primvars:displayOpacity")) {
                 // Use display color for the mesh color set and a surface-free Material when a failed binding left display color as a named attribute.
                 const auto *evaluated = R.try_get<const EvaluatedMesh>(mesh);
                 const auto &meshes = R.Resources.get<const MeshStore>();
+                if (evaluated && meshes.Get(evaluated->StoreId).PointData.Count) return;
                 if (evaluated && !meshes.Get(evaluated->StoreId).CornerColors.Count && !meshes.Get(evaluated->StoreId).VertexColors.Count) {
                     if (UnreadMaterial.empty()) {
                         UnreadMaterial = UniquePath("", "UnreadMaterial");
@@ -1520,6 +1522,11 @@ struct Writer {
                     const auto mesh_entity = R.get<const ObjectGeometry>(e).Entity;
                     const auto cage = CageOf(R, mesh_entity, Cages);
                     const Mesh mesh{R.Resources.get<const MeshStore>(), cage ? cage->StoreId : R.get<const EvaluatedMesh>(mesh_entity).StoreId};
+                    const auto &store = R.Resources.get<const MeshStore>();
+                    if (const auto shape = store.Points(mesh.GetStoreId())) {
+                        if (shape->Basis == PointBasis::Points) return "Points";
+                        return shape->Basis == PointBasis::Hermite ? "HermiteCurves" : "BasisCurves";
+                    }
                     return mesh.FaceCount() || Caches.contains(mesh_entity) ? "Mesh" : mesh.EdgeCount() ? "BasisCurves" :
                                                                                                           "Points";
                 }
@@ -1606,7 +1613,17 @@ struct Writer {
             if (Timed.contains(mesh_entity)) AnimatedMeshes.emplace(mesh_entity, *geometry);
             else WriteMeshData(*geometry, mesh_entity, store_id, cage.has_value());
         }
-        if (!Mesh{R.Resources.get<const MeshStore>(), store_id}.FaceCount() && !Caches.contains(mesh_entity)) {
+        const auto &store = R.Resources.get<const MeshStore>();
+        const auto shape = store.Points(store_id);
+        if (shape && geometry && shape->Basis != PointBasis::Points && shape->Basis != PointBasis::Hermite) {
+            const auto basis = shape->Basis;
+            PutToken(*geometry, "type", basis == PointBasis::Linear ? "linear" : "cubic");
+            if (basis != PointBasis::Linear) PutToken(*geometry, "basis", basis == PointBasis::Bezier ? "bezier" : basis == PointBasis::BSpline ? "bspline" :
+                                                                                                                                                  "catmullRom");
+            PutToken(*geometry, "wrap", shape->Wrap == CurveWrap::Periodic ? "periodic" : shape->Wrap == CurveWrap::Pinned ? "pinned" :
+                                                                                                                             "nonperiodic");
+        }
+        if (shape || (!Mesh{store, store_id}.FaceCount() && !Caches.contains(mesh_entity))) {
             const auto materials = MaterialsOf(mesh_entity, store_id);
             BindMaterial(prim, materials.empty() ? state::Null : materials.front(), mesh_entity);
             return;
@@ -3302,6 +3319,45 @@ struct Writer {
         }
     }
 
+    void WritePointData(PrimSpec prim, PointView view, auto position, vec3 &lo, vec3 &hi) {
+        if (view->Basis != PointBasis::Points) WriteArray(Attr(prim, "curveVertexCounts", "int[]"), view.Strands(), [](Strand s) { return int32_t(s.Count); });
+        if (view->Ids) WriteArray(Attr(prim, "ids", "int64[]"), view.Ids(), [](uvec2 id) { return std::bit_cast<int64_t>(id); });
+        if (view->Tangents) WriteArray(Attr(prim, "tangents", "vector3f[]"), view.Tangents(), [](vec3 v) { return ToFloat3(v); });
+        const auto field = [&](PointField f, std::string name, std::string_view type) {
+            if (f.Indices || name.starts_with("display")) name = "primvars:" + name;
+            if (f.Indices) {
+                PutArray(prim, name + ":indices", "int[]", view.Indices(f));
+            }
+            const auto attr = Attr(prim, name, type);
+            static constexpr const char *domains[]{"constant", "uniform", "vertex", "varying"};
+            SetMetadata(attr, "interpolation", ScalarValue(Token{domains[uint32_t(f.Domain)]}));
+            return attr;
+        };
+        if (auto f = view->Color; f.Offset) WriteArray(field(f, "displayColor", "color3f[]"), view.Get<vec3>(f.Offset, f.Count), [](vec3 value) { return ToFloat3(value); });
+        if (auto f = view->Opacity; f.Offset) WriteArray(field(f, "displayOpacity", "float[]"), view.Get<float>(f.Offset, f.Count), [](float x) { return x; });
+        const auto r = view->Radius, n = view->Orientation;
+        if (r.Offset) WriteArray(field(r, "widths", "float[]"), view.Get<float>(r.Offset, r.Count), [](float radius) { return 2.f * radius; });
+        if (n.Offset) WriteArray(field(n, "normals", "normal3f[]"), view.Get<vec3>(n.Offset, n.Count), [](vec3 v) { return ToFloat3(v); });
+        const auto include = [&](vec3 p, float radius) {
+            const vec3 pad{std::max(radius, 0.f)};
+            lo = Min(lo, p - pad);
+            hi = Max(hi, p + pad);
+        };
+        lo = vec3{std::numeric_limits<float>::max()};
+        hi = -lo;
+        for (uint32_t i = 0; i < view->Controls; ++i) {
+            const auto s = view.Span(i);
+            if (!s.Valid) continue;
+            const auto radius = view.Hull(r, i, s, DefaultPointRadius);
+            const auto h = PositionHull(*view, s, position, [&](uint32_t v) { return view.Tangents()[v]; });
+            include(h.A, radius.A);
+            if (!view->Curves) continue;
+            include(h.B, radius.B);
+            include(h.C, radius.C);
+            include(h.D, radius.D);
+        }
+    }
+
     void WriteMeshData(PrimSpec prim, state::Entity mesh_entity, uint32_t store_id, bool cage) {
         const auto &meshes = R.Resources.get<const MeshStore>();
         const auto &arenas = meshes.Arenas();
@@ -3337,8 +3393,11 @@ struct Writer {
             hi = Max(hi, p);
             return ToFloat3(p);
         });
+        const auto shape = meshes.Points(store_id);
+        if (shape) WritePointData(prim, shape, [&](uint32_t i) { return vertices[point_vertices[i]].Position; }, lo, hi);
         if (vertex_count) PutArray<Float3>(prim, "extent", "float3[]", {ToFloat3(lo), ToFloat3(hi)});
-        if (face_count || Caches.contains(mesh_entity)) {
+        else if (shape) PutArray<Float3>(prim, "extent", "float3[]", {});
+        if (face_count || (!shape && Caches.contains(mesh_entity))) {
             WriteArray(Attr(prim, "faceVertexCounts", "int[]"), faces, [&](uint32_t f) {
                 const auto range = c.FaceRange(f);
                 return int32_t(range.y - range.x);
@@ -3391,10 +3450,11 @@ struct Writer {
             }
         }
         const bool polygons = face_count > 0 && !cage;
-        if (const auto normals = arenas.PointNormals.Get(record.PointNormals); face_count == 0 && record.HasAuthoredNormals && normals.size() == vertex_count) {
+        if (!face_count && record.HasAuthoredNormals && record.PointNormalCount == vertex_count) {
+            const auto normals = arenas.BaseVertexNormals.Buffer.GetSpan<vec3>();
             const auto attribute = Attr(prim, "normals", "normal3f[]");
             SetMetadata(attribute, "interpolation", ScalarValue(Token{"vertex"}));
-            WriteArray(attribute, point_vertices, [&](uint32_t v) { return ToFloat3(normals[ordinal(v)]); });
+            WriteArray(attribute, point_vertices, [&](uint32_t v) { return ToFloat3(normals[c.VertexAddress(v).Value()]); });
         }
         const auto sharpness = arenas.FaceSharpness.Buffer.GetSpan<uint8_t>();
         const auto flat = [&](uint32_t f) { return sharpness[c.FaceAddress(f).Value()] != 0; };
@@ -3555,6 +3615,15 @@ struct Writer {
         const Mesh mesh{meshes, store_id};
         const auto primitives = meshes.Arenas().FacePrimitives.View(record.FacePrimitives);
         std::vector<std::vector<int32_t>> faces(count);
+        if (const PointView shape{meshes.Arenas().PointData.Get(record.PointData)}) {
+            const auto slots = meshes.Arenas().VertexPrimitives.View(record.VertexPrimitives);
+            const bool curves = shape->Basis != PointBasis::Points;
+            for (uint32_t i = 0; i < (curves ? shape->Curves : shape->Controls); ++i) {
+                const auto p = slots.GetOr(curves ? shape.Strands()[i].First : i, 0u);
+                if (p && p < faces.size()) faces[p].push_back(int32_t(i));
+            }
+            return faces;
+        }
         int32_t f = 0;
         for (const auto face : mesh.faces()) {
             const auto p = primitives.GetOr(*face, 0u);
@@ -3577,7 +3646,10 @@ struct Writer {
             if (faces[p].empty() && !animated) continue;
             const auto subset_path = UniquePath(path, SubsetName(p));
             const auto subset = DefinePrim(S, subset_path, "GeomSubset");
-            PutToken(subset, "elementType", "face");
+            const auto &store = R.Resources.get<const MeshStore>();
+            const auto shape = store.Points(store_id);
+            PutToken(subset, "elementType", !shape ? "face" : shape->Basis == PointBasis::Points ? "point" :
+                                                                                                   "curve");
             PutToken(subset, "familyName", "materialBind");
             if (animated) AnimatedSubsets[mesh_entity].emplace_back(subset, p);
             PutArray(subset, "indices", "int[]", std::span<const int32_t>{faces[p]});
@@ -3796,9 +3868,11 @@ std::expected<void, std::string> Writer::WriteAnimationGeometry(state::Registry 
                     }
                 }
             }
+            const auto first_instance = cursor;
+            const auto placements = ReadPlacements(r, records.subspan(first_instance));
             for (auto &[destination, job, node, preserve] : AnimatedInstancers) {
                 const auto size = job.Parts.size();
-                const auto transforms = ReadPlacements(r, records.subspan(cursor, size));
+                const auto transforms = std::span{placements}.subspan(cursor - first_instance, size);
                 const PointInstancer *source = nullptr;
                 if (node != state::Null) {
                     const auto data = graph::ReadInstances(r, node, frame);
@@ -3910,7 +3984,8 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     // Include the mesh color set in every material variant.
     for (const auto [e, evaluated] : r.view<const EvaluatedMesh>().each()) {
         const auto &record = r.Resources.get<const MeshStore>().Get(evaluated.StoreId);
-        if (!record.CornerColors.Count && !record.VertexColors.Count) continue;
+        const PointView shape{r.Resources.get<const MeshStore>().Arenas().PointData.Get(record.PointData)};
+        if (!record.CornerColors.Count && !record.VertexColors.Count && !(shape && (shape->Color.Offset || shape->Opacity.Offset))) continue;
         w.ColoredMaterials.insert_range(w.MaterialsOf(e, evaluated.StoreId));
         if (const auto *mappings = r.try_get<const MaterialVariantMappings>(e)) {
             for (const auto &primitive : mappings->Mappings) w.ColoredMaterials.insert_range(primitive | std::views::filter([](const auto &m) { return m.has_value(); }) | std::views::transform([](const auto &m) { return *m; }));

@@ -57,7 +57,29 @@ using MeshletSelectFaceOutput = metal::mesh<FaceIdFragmentVaryings, void, uint(M
         return;
     }
     MeshletEditEdgeGeometry geometry;
-    const auto present = ResolveMeshletEditEdgeCandidate(scene, work, bindless, thread_index, pc.EditEdgeCorner, geometry);
+    const auto present = [&] {
+        if (work.Draw.PointData.Slot == InvalidSlot) return ResolveMeshletEditEdgeCandidate(scene, work, bindless, thread_index, pc.EditEdgeCorner, geometry);
+        if (thread_index >= work.Meshlet.VertexCount) return false;
+        const auto v = MeshletSourceVertex(work.Payloads, work.Meshlet, thread_index);
+        const auto span = ReadPoint(scene, work.Draw, v);
+        device const auto &shape = span.Shape();
+        if (!shape.Curves || EditElementHidden(scene, work.Draw, Element::Vertex, v)) return false;
+        if (pc.EditEdgeCorner) {
+            if (!shape.Tangents) return false;
+            const float3 tangent = reinterpret_cast<device const packed_float3 *>(span.Words + shape.Tangents)[v];
+            const float3 tip = scene.GetLocalPosition(work.Draw, v) + tangent * (pc.EditEdgeCorner == 1u ? 1.f / 3.f : -1.f / 3.f);
+            const float4 clip = scene.ViewProj() * float4(trs_transform_point(MeshletWorld(scene, work.Draw), tip), 1);
+            geometry = {ControlClip(scene, work.Draw, v), clip, InvalidOffset, v, v};
+            return true;
+        }
+        const auto strand = StrandAt(span.Words, shape, span.Owner);
+        const bool last = v + 1 == strand.First + strand.Count;
+        if (last && shape.Wrap != CurveWrap::Periodic) return false;
+        const auto next = last ? strand.First : v + 1;
+        if (EditElementHidden(scene, work.Draw, Element::Vertex, next)) return false;
+        geometry = {ControlClip(scene, work.Draw, v), ControlClip(scene, work.Draw, next), InvalidOffset, v, next};
+        return true;
+    }();
     const uint2 compact = CompactPresent(present, thread_index, lane, simd_counts, MeshletEditSimdGroups);
     if (thread_index == 0u) output.set_primitive_count(compact.y * 2u);
     if (!present) return;
@@ -65,11 +87,15 @@ using MeshletSelectFaceOutput = metal::mesh<FaceIdFragmentVaryings, void, uint(M
     const uint vertex_base = compact.x * 4u;
     const bool edit_edge = scene.View.EditElement == Element::Edge;
     const auto color = [&](uint vertex_id) {
+        if (geometry.Edge == InvalidOffset) return EditEdgeColor(scene, EditVertexState(scene, work.Draw, vertex_id), false);
         return EditEdgeColor(scene, EditEdgeEndpointState(scene, work.Draw, geometry.Edge, vertex_id), edit_edge);
     };
     const EditEdgeOverlay edge{
-        geometry.Clip0, geometry.Clip1, color(geometry.Vertex0), color(geometry.Vertex1),
-        pc.EdgeSharpnessSlot != InvalidSlot &&
+        geometry.Clip0,
+        geometry.Clip1,
+        color(geometry.Vertex0),
+        color(geometry.Vertex1),
+        geometry.Edge != InvalidOffset && pc.EdgeSharpnessSlot != InvalidSlot &&
             uint(scene.Bytes(pc.EdgeSharpnessSlot)[scene.EdgeAddress(work.Draw, geometry.Edge)]) != 0u,
     };
     for (uint corner = 0u; corner < 4u; ++corner) {

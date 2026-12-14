@@ -41,6 +41,8 @@ UsdStages = [
     (Path("external/usd-assets/test_assets/NormalsTextureBiasAndScale/NormalsTextureBiasAndScale.usda"), []),
     (Path("external/usd-museum/museum.usda"), ["--timeline-end", "3"]),
     (Path("external/usd-museum/tour.usda"), ["--timeline-end", "3"]),
+    (Path("external/usd-museum/geometry/curves/curves/curves.usda"), []),
+    (Path("external/usd-museum/animation/motion/motion/motion.usda"), ["--timeline-end", "3"]),
 ]
 
 # Output base, scene arguments and optional capture flags for the corpus.

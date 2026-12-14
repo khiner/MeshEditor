@@ -37,4 +37,5 @@ struct DrawData {
     SlotOffset ElementPrimitives DEFAULT();
     SlotOffset Skin DEFAULT(), Morph DEFAULT();
     SlotOffset CornerSectors DEFAULT(), NormalSectors DEFAULT();
+    SlotOffset PointData DEFAULT();
 };

@@ -83,20 +83,22 @@ struct RayHitFilter {
     uint Depth;
     // The instance and primitive of a triangle the ray passes through, or invalid for none.
     uint2 Passed;
+    float2 PointCoordinates;
 };
 #pragma clang diagnostic pop
 
 struct RayTriangle {
     DrawData Draw;
     uint Triangle, ObjectId;
-    uint Face(const thread Scene &scene) const { return scene.TriangleFace(Draw, Triangle); }
+    uint Face(const thread Scene &scene) const { return Draw.PointData.Slot != InvalidSlot ? Triangle : scene.TriangleFace(Draw, Triangle); }
     uint Material(const thread Scene &scene) const { return MeshletFaceMaterialIndex(scene, Draw, Face(scene)); }
 };
 inline RayTriangle ResolveRayTriangle(const thread Scene &scene, const thread RayGeometry &rt, uint instance_id, uint primitive_id) {
     const RayTracingInstance mapping = rt.Instances[instance_id];
     const InstanceRecord instance = scene.InstanceRecords(scene.View.InstanceRecordSlot)[mapping.InstanceSlot];
     const MeshRecord mesh = scene.MeshRecords(scene.View.MeshRecordSlot)[instance.Mesh];
-    return {ComposeDraw(mesh, instance, mapping.InstanceSlot, uint(MeshPrimitiveTopology::Triangle)), mapping.Triangles[primitive_id], instance.ObjectId};
+    const bool point = mesh.PointData.Slot != InvalidSlot;
+    return {ComposeDraw(mesh, instance, mapping.InstanceSlot, uint(point ? MeshPrimitiveTopology::Point : MeshPrimitiveTopology::Triangle)), point ? primitive_id : mapping.Triangles[primitive_id], instance.ObjectId};
 }
 // Return the computed alpha word index or zero for no direct alpha.
 inline uint RayTiledAlphaWord(const thread Scene &scene, uint material) { return EnableTiledAlpha ? TiledAlphaWord(scene, material) : 0u; }
@@ -117,7 +119,7 @@ inline float RayTiledAlpha(const thread Scene &scene, const thread RayTriangle &
 }
 // Match raster visibility without rebuilding the acceleration structure for hide/reveal.
 inline bool RayElementHidden(const thread Scene &scene, const thread RayTriangle &hit) {
-    return scene.View.InteractionMode == InteractionMode::Edit && EditElementHidden(scene, hit.Draw, Element::Face, hit.Face(scene));
+    return scene.View.InteractionMode == InteractionMode::Edit && EditElementHidden(scene, hit.Draw, hit.Draw.PointData.Slot != InvalidSlot ? Element::Vertex : Element::Face, hit.Face(scene));
 }
 inline float3 RayGeometricNormal(const thread Scene &scene, DrawData draw, float3 edge1, float3 edge2) {
     const float3 normal = normalize(cross(edge1, edge2));
@@ -129,13 +131,39 @@ inline float3 RayGeometricNormal(const thread Scene &scene, DrawData draw, float
     }
     return determinant_sign < 0.0f ? -normal : normal;
 }
+// A point hit carries a span parameter and an octahedral normal in the two
+// words used for barycentrics by the deferred material and ray queues.
+inline float2 PointCoordinates(PointHit hit) {
+    return float2(hit.Parameter, as_type<float>(half2(EncodeRayNormal(hit.Normal))));
+}
+inline DecodedSurface RayPointSurface(const thread Scene &scene, RayTriangle hit, float2 coords) {
+    const auto draw = hit.Draw;
+    const auto span = ReadPoint(scene, draw, hit.Triangle);
+    const float3 normal = DecodeRayNormal(float2(as_type<half2>(coords.y)));
+    const auto world = MeshletWorld(scene, draw);
+    const float3 center = EvaluateHull(span.Position, coords.x);
+    const float3 p = center + normal * max(0.f, EvaluateHull(span.Radius, coords.x));
+    DecodedSurface result{};
+    result.Valid = true;
+    result.ObjectId = hit.ObjectId;
+    result.InstanceSlot = draw.FirstInstance;
+    result.V.WorldPosition = apply_object_pending_transform(scene, draw, trs_transform_point(world, p));
+    result.GeometricNormal = normalize(trs_transform_normal(world, normal));
+    result.V.WorldNormal = normalize(trs_transform_normal(world, PointNormal(span, normal)));
+    result.V.WorldTangent = float4(0, 0, 0, 1);
+    result.V.WorldScale = dot(abs(float3(world.S)), float3(1.f / 3.f));
+    result.V.VertexColor = PointColor(scene, draw, span, coords.x);
+    result.V.MaterialIndex = hit.Material(scene);
+    return result;
+}
 // Inlining attribute decoding into traversal loops produced intermittent glass speckles.
 __attribute__((noinline)) DecodedSurface DecodeRaySurface(const thread Scene &scene, const thread RayGeometry &rt, uint instance_id, uint primitive_id, float2 bary) {
     const auto hit = ResolveRayTriangle(scene, rt, instance_id, primitive_id);
+    if (hit.Draw.PointData.Slot != InvalidSlot) return RayPointSurface(scene, hit, bary);
     const thread DrawData &draw = hit.Draw;
     const auto varyings = [&](uint i) {
         const uint corner = TriangleCornerHandle(scene.B, draw.TriangleSlot, draw.Connectivity, hit.Triangle, i);
-        return TransformVertex(scene, draw, corner, corner, scene.CornerVertex(draw, corner), true, true, false, float3(0.0f), ShadedUvSets);
+        return TransformCorner(scene, draw, corner, scene.CornerVertex(draw, corner), ShadedUvSets);
     };
     // Use constant corner indices for faster execution and repeatable ray results.
     const MeshVaryings corners[3] = {varyings(0u), varyings(1u), varyings(2u)};
@@ -144,22 +172,15 @@ __attribute__((noinline)) DecodedSurface DecodeRaySurface(const thread Scene &sc
     result.Valid = true;
     result.ObjectId = hit.ObjectId;
     result.InstanceSlot = draw.FirstInstance;
-    result.V = corners[0];
-    result.V.WorldPosition = PerspectiveValue(weights, corners[0].WorldPosition, corners[1].WorldPosition, corners[2].WorldPosition);
-    result.V.WorldNormal = PerspectiveValue(weights, corners[0].WorldNormal, corners[1].WorldNormal, corners[2].WorldNormal);
-    result.V.WorldTangent = PerspectiveValue(weights, corners[0].WorldTangent, corners[1].WorldTangent, corners[2].WorldTangent);
-    result.V.VertexColor = draw.CornerColor.Slot != InvalidSlot ?
-        PerspectiveValue(weights, corners[0].VertexColor, corners[1].VertexColor, corners[2].VertexColor) :
-        float4(1.0f);
-    result.V.FaceOverlayFlags = 0u;
+    result.V.Position = corners[0].Position;
+    result.V.Color = float4(0.8f, 0.8f, 0.8f, 1.f);
+    result.V.MaterialIndex = hit.Material(scene);
+    const float3 scale = abs(float3(MeshletWorld(scene, draw).S));
+    result.V.WorldScale = (scale.x + scale.y + scale.z) / 3.f;
+    InterpolateTriangle(result, corners, {weights, float3(-1, 1, 0), float3(-1, 0, 1)}, draw, ShadedUvSets);
     result.PositionDx = corners[1].WorldPosition - corners[0].WorldPosition;
     result.PositionDy = corners[2].WorldPosition - corners[0].WorldPosition;
     result.GeometricNormal = RayGeometricNormal(scene, draw, result.PositionDx, result.PositionDy);
-    const PerspectiveWeights uv_weights{weights, float3(-1, 1, 0), float3(-1, 0, 1)};
-    if (ShadedUvSets > 0u) DecodeUv(result.V.TexCoord0, result.UvDx[0], result.UvDy[0], uv_weights, corners[0].TexCoord0, corners[1].TexCoord0, corners[2].TexCoord0);
-    if (ShadedUvSets > 1u) DecodeUv(result.V.TexCoord1, result.UvDx[1], result.UvDy[1], uv_weights, corners[0].TexCoord1, corners[1].TexCoord1, corners[2].TexCoord1);
-    if (ShadedUvSets > 2u) DecodeUv(result.V.TexCoord2, result.UvDx[2], result.UvDy[2], uv_weights, corners[0].TexCoord2, corners[1].TexCoord2, corners[2].TexCoord2);
-    if (ShadedUvSets > 3u) DecodeUv(result.V.TexCoord3, result.UvDx[3], result.UvDy[3], uv_weights, corners[0].TexCoord3, corners[1].TexCoord3, corners[2].TexCoord3);
     return result;
 }
 inline float2 RayUv(const thread MeshVaryings &v, uint set) {
@@ -206,7 +227,7 @@ __attribute__((noinline)) float RayOcclusionAlpha(const thread Scene &scene, con
     return RaySurfaceAlpha(scene, surface, material);
 }
 inline RayHitFilter MakeRayHitFilter(const thread Scene &scene, const thread RayGeometry &rt, RayHitMode mode = RayHitMode::Nearest) {
-    return {&scene.B, &scene.View, &scene.Theme, &scene.Workspace, rt, mode, 0u, uint2(InvalidOffset)};
+    return {&scene.B, &scene.View, &scene.Theme, &scene.Workspace, rt, mode, 0u, uint2(InvalidOffset), float2(0)};
 }
 constant float RayDepthUnit = 1.0f / 65536.0f;
 // Treat remaining light at or below 2⁻²⁴ as zero.
@@ -215,7 +236,7 @@ inline float RayGatheredTransmittance(const thread RayHitFilter &filter) { retur
 // The alpha of a layer a ray crosses, from the material's pattern data, its factor alone, or else the decoded surface.
 inline float RayLayerAlpha(const thread Scene &scene, const thread RayGeometry &rt, const thread RayTriangle &triangle, uint instance, uint primitive, float2 barycentric, uint material_index, device const PBRMaterial &material) {
     const uint tiled = RayTiledAlphaWord(scene, material_index);
-    if (tiled) return RayTiledAlpha(scene, triangle, barycentric, material_index, tiled);
+    if (tiled && triangle.Draw.PointData.Slot == InvalidSlot) return RayTiledAlpha(scene, triangle, barycentric, material_index, tiled);
     if (triangle.Draw.CornerColor.Slot == InvalidSlot && material.OpacityTexture.Texture.Slot == InvalidSlot) return material.BaseColorFactor.a;
     return RayOcclusionAlpha(scene, rt, instance, primitive, barycentric, material);
 }
@@ -252,12 +273,41 @@ bool RayHitAccepted(uint instance [[instance_id]], uint primitive [[primitive_id
     }
     return material.AlphaMode != MaterialAlphaMode::Mask || RayLayerAlpha(scene, geometry, triangle, instance, primitive, barycentric, material_index, material) >= material.AlphaCutoff;
 }
+struct PointIntersection {
+    bool Accepted [[accept_intersection]];
+    float Distance [[distance]];
+};
+[[intersection(bounding_box, triangle_data, instancing)]]
+PointIntersection RayPointAccepted(uint instance [[instance_id]], uint primitive [[primitive_id]], float3 origin [[origin]], float3 direction [[direction]], float minimum [[min_distance]], float maximum [[max_distance]], ray_data RayHitFilter &filter [[payload]]) {
+    if (all(filter.Passed == uint2(instance, primitive))) return {};
+    const Scene scene{*filter.B, *filter.View, *filter.Theme, *filter.Workspace};
+    const RayGeometry geometry = filter.Geometry;
+    const auto surface = ResolveRayTriangle(scene, geometry, instance, primitive);
+    if (RayElementHidden(scene, surface)) return {};
+    const auto span = ReadPoint(scene, surface.Draw, primitive);
+    const float scale = length(direction);
+    const float tolerance = max(1.e-8f, .02f * max(max(span.Radius.A, span.Radius.B), max(span.Radius.C, span.Radius.D)));
+    const auto hit = IntersectPoint({origin, direction / scale, minimum * scale, maximum * scale}, span, tolerance);
+    if (!hit.Valid) return {};
+    const uint index = surface.Material(scene);
+    device const auto &material = scene.Materials(scene.View.MaterialSlot)[index];
+    const bool transmissive = !material.Unlit && material.Transmission.Factor > 0.f;
+    if (filter.Mode == RayHitMode::SkipTransmission && transmissive) return {};
+    const auto coordinates = PointCoordinates(hit);
+    if (filter.Mode >= RayHitMode::Gather) {
+        uint depth = filter.Depth;
+        const bool accept = RayGatherLayer(scene, geometry, surface, instance, primitive, coordinates, index, material, transmissive, filter.Mode, depth);
+        filter.Depth = depth;
+        if (!accept) return {};
+    } else if (material.AlphaMode == MaterialAlphaMode::Mask && RayLayerAlpha(scene, geometry, surface, instance, primitive, coordinates, index, material) < material.AlphaCutoff) return {};
+    filter.PointCoordinates = coordinates;
+    return {true, hit.Distance / scale};
+}
 // The nearest triangle along a ray that `RayHitAccepted` accepts, or the first one found when `any`.
 // A triangle's front is the side the meshes wind it from.
 // Use hardware acceptance and back-face culling for opaque instances except during glass traversal, which tests every triangle.
 inline auto RayAcceptedHit(ray r, thread RayHitFilter &filter, bool any = false) {
     intersector<triangle_data, instancing> query;
-    query.assume_geometry_type(geometry_type::triangle);
     query.force_opacity(filter.Mode == RayHitMode::Glass ? forced_opacity::non_opaque : forced_opacity::none);
     query.set_triangle_front_facing_winding(winding::clockwise);
     query.set_triangle_cull_mode(triangle_cull_mode::back);
@@ -269,6 +319,12 @@ inline RayHit TraceRayHit(const thread Scene &scene, const thread RayScene &rt, 
     RayHitFilter filter = MakeRayHitFilter(scene, geometry, skip_transmission ? RayHitMode::SkipTransmission : RayHitMode::Nearest);
     const auto hit = RayAcceptedHit(ray{origin, direction, 0.0f, INFINITY}, filter);
     if (hit.type == intersection_type::none) return {};
+    if (hit.type == intersection_type::bounding_box) {
+        const float2 coords = filter.PointCoordinates;
+        auto decoded = RayPointSurface(scene, ResolveRayTriangle(scene, geometry, hit.instance_id, hit.primitive_id), coords);
+        decoded.V.WorldPosition = origin + hit.distance * direction;
+        return {decoded, uint4(hit.instance_id, hit.primitive_id, as_type<uint2>(coords))};
+    }
     if (cached_light) {
         const uint material_index = ResolveRayTriangle(scene, geometry, hit.instance_id, hit.primitive_id).Material(scene);
         device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[material_index];
@@ -409,10 +465,8 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
         // Skip shading normals, tangents and UV derivatives on this path.
         const uint tiled = material.AlphaMode == MaterialAlphaMode::Opaque ? 0u : RayTiledAlphaWord(scene, material_index);
         DecodedSurface surface{};
-        if ((tiled && !(glass && transmit_glass)) ||
-            (draw.CornerColor.Slot == InvalidSlot && material.BaseColorTexture.Slot == InvalidSlot && (!ReadsChannels || material.OpacityTexture.Texture.Slot == InvalidSlot) &&
-             (!glass || (material.MetallicTexture.Texture.Slot == InvalidSlot && material.Transmission.Texture.Texture.Slot == InvalidSlot &&
-                            (!EnableIridescence || (material.Iridescence.Texture.Texture.Slot == InvalidSlot && material.Iridescence.ThicknessTexture.Texture.Slot == InvalidSlot)))))) {
+        if (hit.type == intersection_type::bounding_box) surface = RayPointSurface(scene, triangle, filter.PointCoordinates);
+        else if ((tiled && !(glass && transmit_glass)) || (draw.CornerColor.Slot == InvalidSlot && material.BaseColorTexture.Slot == InvalidSlot && (!ReadsChannels || material.OpacityTexture.Texture.Slot == InvalidSlot) && (!glass || (material.MetallicTexture.Texture.Slot == InvalidSlot && material.Transmission.Texture.Texture.Slot == InvalidSlot && (!EnableIridescence || (material.Iridescence.Texture.Texture.Slot == InvalidSlot && material.Iridescence.ThicknessTexture.Texture.Slot == InvalidSlot)))))) {
             surface.V.MaterialIndex = material_index;
             surface.V.VertexColor = float4(1.0f);
             surface.ObjectId = triangle.ObjectId;
@@ -428,7 +482,7 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
             }
         } else surface = DecodeRaySurface(scene, rt, hit.instance_id, hit.primitive_id, hit.triangle_barycentric_coord);
         const float alpha = material.AlphaMode == MaterialAlphaMode::Opaque ? 1.0f :
-            clamp(tiled ? RayTiledAlpha(scene, triangle, hit.triangle_barycentric_coord, material_index, tiled) : RaySurfaceAlpha(scene, surface, material), 0.0f, 1.0f);
+                                                                              clamp(tiled && draw.PointData.Slot == InvalidSlot ? RayTiledAlpha(scene, triangle, hit.triangle_barycentric_coord, material_index, tiled) : RaySurfaceAlpha(scene, surface, material), 0.0f, 1.0f);
         if (blend && alpha == 0.0f) continue;
         const float segment = hit.distance - previous;
         if constexpr (Glass) weight *= RayMediumAttenuation(scene, media, segment);

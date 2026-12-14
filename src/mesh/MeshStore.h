@@ -4,6 +4,7 @@
 #include "MeshAttributes.h"
 #include "MeshData.h"
 #include "MorphTargetData.h"
+#include "PointGeometry.h"
 #include "TetBuffers.h"
 #include "gpu/BoneDeformVertex.h"
 #include "gpu/ClusterGroup.h"
@@ -191,7 +192,7 @@ struct MeshArenas {
     BufferArena<EditSelectionSummary> SelectionSummary;
     BufferArena<uint8_t> EdgeSharpness; // One for a sharp edge
     ElementAttribute<CustomNormal> CustomNormals; // Optional angular offsets of polygon corners
-    BufferArena<vec3> PointNormals; // Authored normals in vertex order for meshes without faces
+    BufferArena<uint32_t> PointData;
     ElementAttribute<vec4> CornerTangents, CornerColors, VertexColors;
     std::array<ElementAttribute<vec2>, 4> CornerUvs;
     ElementAttribute<uint32_t> FacePrimitives, VertexPrimitives;
@@ -267,7 +268,8 @@ struct MeshStore {
         uint32_t UnpairedCorners{0}; // Unpaired face corners at last build or repair
         Range SelectionSummary{};
         bool ConnectivityFaceStarts{false}; // Explicit polygon ranges instead of implicit triangles
-        Range PointNormals{};
+        Range PointData{};
+        uint32_t PointNormalCount{};
         uint32_t SkinGroups{0}; // Groups of four joint influences per vertex, zero without skin
         bool MorphBlocksReady{false};
         uint32_t MorphTargetCount{0};
@@ -381,6 +383,15 @@ struct MeshStore {
 
     // Call CommitReserves after all PlanCreate and PlanClone calls and before creation or cloning.
     void PlanCreate(const MeshData &, const MeshPrimitives & = {}, uint32_t skin_groups = 0, uint32_t morph_target_count = 0, const MeshAttributes & = {});
+    struct GeneratedMesh {
+        uint32_t Vertices{}, Faces{}, Materials{};
+        bool Colors{};
+        PointLayout Points{.Words = 0};
+    };
+    void PlanGenerated(uint32_t source, const GeneratedMesh &, bool copies);
+    uint32_t CreateGenerated(uint32_t source, const GeneratedMesh &, std::vector<TopologyAttribute> &);
+    Range AllocatePointData(uint32_t id, const PointLayout &);
+    void ReleasePointData(std::vector<Range> ranges) { Buffers.PointData.Release(std::move(ranges)); }
     void PlanClone(const Mesh &);
     void CommitReserves();
 
@@ -423,6 +434,10 @@ struct MeshStore {
     // Return concatenated records in part and copy order using current GPU inputs.
     // Shift handles and references by preceding live bounds and adjust primitive indices.
     // Use the first part's deformation channels and defaults for missing layers and attributes.
+    SlotOffset PointBinding(const Record &record) const { return record.PointData.Count ? SlotOffset{Buffers.PointData.Buffer.Slot, record.PointData.Offset} : SlotOffset{}; }
+    PointView Points(uint32_t id) const { return {Buffers.PointData.Get(Get(id).PointData)}; }
+    void ReplacePointData(uint32_t id, std::span<const uint32_t> data) { Buffers.PointData.Update(WriteRecord(id).PointData, data); }
+    // An incompatible set of parts returns InvalidOffset in the corresponding result slot.
     std::vector<uint32_t> Concatenate(state::Registry &, mtl::ComputeChain &, std::span<const std::vector<ConcatPart>>);
     // Supply one normal per position or none and free the vertex-only record with Release.
     uint32_t AllocateVertexBuffer(std::span<const vec3> positions, std::span<const vec3> normals);
@@ -620,6 +635,7 @@ struct MeshStore {
     void UpdateCornerClassification(state::Registry &, mtl::ComputeChain &, std::span<const uint32_t> ids);
 
 private:
+    void PlanGeometry(uint32_t vertices, uint32_t faces, uint32_t corners, uint32_t triangles, uint32_t words, uint32_t materials, bool colors);
     void RecordSelectionUpdate(state::Registry &, mtl::ComputeChain &, std::span<const SelectionUpdate>);
     MeshArenas Buffers;
     MeshSlots SlotTable;
@@ -673,9 +689,6 @@ private:
     void TrimKept();
 
     // Pairs of source and destination arena blocks, indexed by ElementDomain.
-    using BlockPairs = std::array<std::vector<uvec2>, 6>;
-    BlockPairs PairBlocks(uint32_t source, uint32_t destination) const;
-
     // RefreshMeshBinding updates cloned GPU records afterward.
     void CloneRenderRecords(CloneCopies &, std::span<const uint32_t> source_ids, std::span<const uint32_t> clone_ids);
     void ReleaseBlockLists(uint32_t id);
@@ -685,7 +698,7 @@ private:
     uint32_t AcquireId(Record &&);
     void SyncMirrors();
     // Copy point normals and clear triangle mesh normals before derivation.
-    void FillBaseVertexNormalMirror(ElementSetRef vertices, Range point_normals);
+    void InitializeVertexNormals(ElementSetRef, std::span<const vec3>);
 
     template<AttributeScalar T> const NamedAttribute &TypedAttribute(uint32_t attribute) const {
         const auto &entry = NamedAttributes.at(attribute);
@@ -695,7 +708,6 @@ private:
     NamedAttribute &WriteAttribute(uint32_t attribute);
     uint32_t AcquireAttribute(NamedAttribute &&);
     void IndexAttribute(uint32_t attribute);
-    void CopyBlocks(CloneCopies &, uint32_t destination, uint32_t source, const BlockPairs &pairs);
 };
 
 decltype(auto) WithDomain(auto &arenas, MeshStore::ElementDomain domain, auto &&fn) {

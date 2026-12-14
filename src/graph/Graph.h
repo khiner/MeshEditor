@@ -56,7 +56,7 @@ struct LevelSet {
     float Level{};
 };
 
-using Generators = TypeList<primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule>;
+using Generators = TypeList<primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve>;
 template<typename K>
 concept Generator = InTypeList<K, Generators>;
 
@@ -93,6 +93,7 @@ struct TransformElements {
     vec3 Pivot{};
     Transform Frame{};
     vec3 Mirror{};
+    bool AlignHandles{};
 };
 
 // Frame maps mesh-local positions into the coordinate space for these operations.
@@ -216,6 +217,19 @@ struct Shade {
 // Instances use face-less point records with per-point rotation and scale attributes.
 inline constexpr std::string_view InstanceRotation = ".instance.rotation", InstanceScale = ".instance.scale";
 
+using action::mesh::ReverseCurves;
+using action::mesh::SetCurveTangent;
+using action::mesh::SetRadius;
+using action::mesh::SubdivideCurve;
+struct CurveToPoints {
+    uint32_t Resolution{8};
+};
+struct CurveToMesh {
+    uint32_t Resolution{8}, Sides{8};
+};
+struct PointsToCurves {
+    bool Cyclic{};
+};
 struct MeshToPoints {};
 
 struct InstanceOnPoints {
@@ -309,7 +323,7 @@ struct Op {
 // A node's kind is its parameter component's index in this list.
 using NodeKinds = TypeList<
     Source, GeometryCache, Join, Boolean, Minkowski,
-    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, LevelSet,
+    primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, primitive::Points, primitive::Curve, LevelSet,
     action::mesh::Delete, action::mesh::Merge, Extrude, action::mesh::Duplicate, action::mesh::Split, action::mesh::Dissolve,
     action::mesh::Subdivide, SubdivisionSurface, SmoothSurface, action::mesh::SplitFaces, action::mesh::TrisToQuads, action::mesh::Poke, action::mesh::FlipNormals, action::mesh::EdgeSplit,
     action::mesh::Inset, action::mesh::Solidify, action::mesh::Wireframe, action::mesh::Bevel, action::mesh::SmoothVertices, action::mesh::ShrinkFatten,
@@ -319,7 +333,7 @@ using NodeKinds = TypeList<
     action::mesh::ConvexHull, action::mesh::Simplify, action::mesh::RecalculateNormals, action::mesh::ConnectVertices, action::mesh::Fill, action::mesh::BridgeEdgeLoops, action::mesh::GridFill,
     action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements,
     StoreNamedAttribute, Capture, StoreSelection, Bake, SetPosition,
-    MeshToPoints, InstanceOnPoints, RealizeInstances, ObjectInfo, SubgraphNode, Op, Surface>;
+    SetRadius, ReverseCurves, SubdivideCurve, CurveToPoints, CurveToMesh, PointsToCurves, SetCurveTangent, MeshToPoints, InstanceOnPoints, RealizeInstances, ObjectInfo, SubgraphNode, Op, Surface>;
 template<typename K>
 concept Operated = requires { requires std::is_enum_v<decltype(K::Operation)>; };
 
@@ -382,6 +396,7 @@ inline constexpr Socket StoreSockets[]{{Geometry, In}, {NumericTypes, In, Varyin
 inline constexpr Socket CaptureSockets[]{{Geometry, In}, {NumericTypes, In, Varying, false, "Value"}, {Geometry, Out}, {NumericTypes, Out, Varying, false, "Value"}};
 inline constexpr Socket BakeSockets[]{{Geometry, In, Single, true}, {ImageValues, In, Varying, false, "Value"}, {Image, Out}};
 inline constexpr Socket SetPositionSockets[]{{Geometry, In}, {.Types = Vec3, .Direction = In, .Varies = Varying, .Name = "Position", .Called = true}, SelectionSocket, {Geometry, Out}};
+inline constexpr Socket StrandSockets[]{{Geometry, In}, {Int, In, Varying, false, "Group ID"}, {Float, In, Varying, false, "Weight"}, {Geometry, Out}};
 inline constexpr Socket PointsSockets[]{{Geometry, In}, {Geometry, Out, Single, false, "Points"}};
 inline constexpr Socket WholeSockets[]{{Geometry, In}, {Geometry, Out}};
 inline constexpr Socket InstanceSockets[]{{Geometry, In, Single, false, "Points"}, {Geometry, In, Single, true, "Instance"}, {Instances, Out}};
@@ -437,6 +452,8 @@ template<> inline constexpr KindSpec Kind<GeometryCache>{.Sockets = detail::Sour
 template<> inline constexpr KindSpec Kind<Join>{.Sockets = detail::JoinSockets, .Group = KindGroup::Combine, .Help = "Joins every linked geometry into one mesh, in link order"};
 template<> inline constexpr KindSpec Kind<Boolean>{.Sockets = detail::BooleanSockets, .Group = KindGroup::Combine, .Help = "Combines Mesh 1 with each Mesh 2 in turn by union, difference, or intersection. The inputs are closed meshes or regions on one plane."};
 template<> inline constexpr KindSpec Kind<Minkowski>{.Sockets = detail::MinkowskiSockets, .Group = KindGroup::Combine, .Help = "Sweeps one closed mesh or region by another, dilating or eroding it"};
+template<> inline constexpr KindSpec Kind<primitive::Points>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates a row of particles"};
+template<> inline constexpr KindSpec Kind<primitive::Curve>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates an editable strand"};
 template<> inline constexpr KindSpec Kind<primitive::Plane>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates a grid of quads in the XZ plane, facing +Y"};
 template<> inline constexpr KindSpec Kind<primitive::Circle>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates a circle in the XZ plane, facing +Y"};
 template<> inline constexpr KindSpec Kind<primitive::Cube>{.Sockets = detail::SourceSockets, .Group = KindGroup::Generators, .Help = "Generates a box centered on the origin"};
@@ -504,6 +521,13 @@ template<> inline constexpr KindSpec Kind<Capture>{.Sockets = detail::CaptureSoc
 template<> inline constexpr KindSpec Kind<StoreSelection>{.Group = KindGroup::Attributes, .Help = "Writes the selection to the named Boolean attribute of the geometry"};
 template<> inline constexpr KindSpec Kind<Bake>{.Sockets = detail::BakeSockets, .Group = KindGroup::Attributes, .Help = "Stores the Value field over the geometry's UV layout in an image"};
 template<> inline constexpr KindSpec Kind<SetPosition>{.Sockets = detail::SetPositionSockets, .Group = KindGroup::Attributes, .Help = "Sets or offsets the selected vertices' positions from a vector attribute"};
+template<> inline constexpr KindSpec Kind<SetRadius>{.Help = "Sets the radius of selected points or controls"};
+template<> inline constexpr KindSpec Kind<SetCurveTangent>{.Help = "Sets the tangent at each selected Hermite control"};
+template<> inline constexpr KindSpec Kind<ReverseCurves>{.Help = "Reverses strands containing selected controls"};
+template<> inline constexpr KindSpec Kind<SubdivideCurve>{.Help = "Splits each selected linear or Bezier span at Factor, retaining the shape"};
+template<> inline constexpr KindSpec Kind<CurveToPoints>{.Sockets = detail::PointsSockets, .Help = "Samples points along each strand"};
+template<> inline constexpr KindSpec Kind<CurveToMesh>{.Sockets = detail::WholeSockets, .Help = "Sweeps a polygon profile along each strand"};
+template<> inline constexpr KindSpec Kind<PointsToCurves>{.Sockets = detail::StrandSockets, .Help = "Connects each group of two or more points in ascending weight order. Ties keep their input order."};
 template<> inline constexpr KindSpec Kind<MeshToPoints>{.Sockets = detail::PointsSockets, .Group = KindGroup::Instances, .Help = "Emits the input's vertices as points"};
 template<> inline constexpr KindSpec Kind<InstanceOnPoints>{.Sockets = detail::InstanceSockets, .Group = KindGroup::Instances, .Help = "Places an instance of the second input at each point of the first"};
 template<> inline constexpr KindSpec Kind<RealizeInstances>{.Sockets = detail::RealizeSockets, .Group = KindGroup::Instances, .Help = "Emits a copy of the instance geometry for each instance, placed by its transform"};
@@ -1079,6 +1103,7 @@ enum class NodeFault : uint8_t {
     Unstored, // Missing attribute storage type on the consumer domain
     OutputLimit, // Too many outputs for one evaluation
     Mismatch, // Incompatible type or varying output connected to a scalar input
+    NeedsMesh,
     NotFound, // Use the default for a missing or mistyped geompropvalue attribute
 };
 
@@ -1254,12 +1279,22 @@ template<> inline constexpr field::SpecTable<graph::Bake> Specs<graph::Bake>{
     {&graph::Bake::Height, {.Min = 1, .Max = 16384, .Help = "Texels along V"}},
     {&graph::Bake::Margin, {.Min = 0, .Max = 4096, .SoftMin = 0, .SoftMax = 64, .Help = "Distance in texels past the layout's edges over which texels extend the field from the nearest point of the nearest triangle, so filtered lookups near seams read no empty texels"}},
 };
+template<> inline constexpr field::SpecTable<graph::SetRadius> Specs<graph::SetRadius>{{&graph::SetRadius::Radius, {.Min = 0, .Max = 100, .Speed = .001f, .Unit = FieldUnit::Meters, .Help = "Distance from the center to the surface"}}};
+template<> inline constexpr field::SpecTable<graph::SetCurveTangent> Specs<graph::SetCurveTangent>{{&graph::SetCurveTangent::Tangent, {.Help = "Derivative at each selected Hermite control"}}};
+template<> inline constexpr field::SpecTable<graph::SubdivideCurve> Specs<graph::SubdivideCurve>{{&graph::SubdivideCurve::Factor, {.Min = .001f, .Max = .999f, .Help = "Parameter of the split within each span"}}};
+template<> inline constexpr field::SpecTable<graph::CurveToPoints> Specs<graph::CurveToPoints>{{&graph::CurveToPoints::Resolution, {.Min = 1, .Max = 256, .Help = "Intervals per span"}}};
+template<> inline constexpr field::SpecTable<graph::CurveToMesh> Specs<graph::CurveToMesh>{
+    {&graph::CurveToMesh::Resolution, {.Min = 1, .Max = 256, .Help = "Intervals per span"}},
+    {&graph::CurveToMesh::Sides, {.Min = 3, .Max = 128, .Help = "Sides of the circular profile"}},
+};
+template<> inline constexpr field::SpecTable<graph::PointsToCurves> Specs<graph::PointsToCurves>{{&graph::PointsToCurves::Cyclic, {.Help = "Close the strand by connecting its last point to its first"}}};
 template<> inline constexpr field::SpecTable<graph::SetPosition> Specs<graph::SetPosition>{{&graph::SetPosition::Offset, {.Help = "Offset each selected vertex by the Position input instead of replacing its position"}}};
 template<> inline constexpr field::SpecTable<graph::TransformElements> Specs<graph::TransformElements>{
     {&graph::TransformElements::Delta, {.Help = "Translation, rotation, and scale applied to the selected vertices, all by default, around Pivot"}},
     {&graph::TransformElements::Pivot, {.Help = "Center of rotation and scale in Frame space, in local units"}},
     {&graph::TransformElements::Frame, {.Help = "Transform from mesh-local positions into the space Delta applies in"}},
     {&graph::TransformElements::Mirror, {.Speed = 0.01f, .Help = "Normal of the plane through Pivot the selected vertices reflect across before Delta, in Frame space. A zero normal reflects nothing."}},
+    {&graph::TransformElements::AlignHandles, {.Help = "Keep an opposite Bezier handle aligned while preserving its length"}},
 };
 template<> inline constexpr field::SpecTable<graph::ToSphere> Specs<graph::ToSphere>{
     {&graph::ToSphere::Factor, {.Min = 0, .Max = 1, .Speed = 0.01f}},

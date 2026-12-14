@@ -80,3 +80,6 @@ template<typename Job> void GatherLoopRanks(mtl::ComputeChain &chain, const Mesh
         });
     });
 }
+
+struct PointEdit;
+void SortPoints(mtl::ComputeChain &, const MeshPipelines &, std::span<const PointEdit>);

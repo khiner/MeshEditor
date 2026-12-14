@@ -18,11 +18,12 @@ inline float4 VisibilitySampleTexture(
 // With `blend_coverage`, require positive alpha on blended surfaces.
 inline uint CoveredMeshletSlot(
     const thread Scene &scene, VisibilityShadingPushConstants pc, uint primitive_id,
-    float2 pixel, bool front_facing, bool transmission, bool opaque_layer = false, bool motion_layer = false, bool blend_coverage = false
+    thread float4 &position, bool front_facing, bool transmission, bool opaque_layer = false, bool motion_layer = false, bool blend_coverage = false
 ) {
+    const float2 pixel = position.xy;
     device const BindlessSet &bindless = scene.B;
     constant SceneViewUBO &view = scene.View;
-    ResolvedVisibility resolved = ResolveVisibilityPrimitive(primitive_id, bindless, view, pc);
+    const auto resolved = ResolveVisibilityId(primitive_id, bindless, view, scene.Theme, scene.Workspace, pc);
     const uint topology = MeshletPrimitiveTopology(resolved.Meshlet);
     const uint material_index = MeshletPrimitiveMaterialIndex(scene, resolved.Primitive, resolved.Draw.InstanceMaterialOffset);
     device const PBRMaterial &material = scene.Materials(view.MaterialSlot)[material_index];
@@ -45,15 +46,11 @@ inline uint CoveredMeshletSlot(
         return resolved.Draw.FirstInstance;
     }
 
-    if (!MeshletCoarse(resolved.Meshlet)) {
-        const uint logical_element = topology == uint(MeshPrimitiveTopology::Triangle) ?
-            resolved.LocalTriangle :
-            resolved.LocalTriangle / 2u;
-        resolved.Triangle = resolved.Payloads.TriangleIds[resolved.Meshlet.TriangleOffset + logical_element];
-    }
     const VisibilityCoverageValues coverage = DecodeVisibilityCoverage(scene, resolved, pixel, view);
-    if (topology != uint(MeshPrimitiveTopology::Triangle) && cull_backfaces &&
-        !IsFrontFacing(scene, coverage.WorldNormal, coverage.WorldPosition)) discard_fragment();
+    if (resolved.Draw.PointData.Slot != InvalidSlot) {
+        if (coverage.Depth < 0.f) discard_fragment();
+        position.z = coverage.Depth;
+    } else if (topology != uint(MeshPrimitiveTopology::Triangle) && cull_backfaces && !IsFrontFacing(scene, coverage.WorldNormal, coverage.WorldPosition)) discard_fragment();
     if (topology == uint(MeshPrimitiveTopology::Point) &&
         length(coverage.PointCoord - float2(0.5f)) > 0.5f) discard_fragment();
     if (alpha_mask) {

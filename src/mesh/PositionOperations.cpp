@@ -152,7 +152,9 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     // Use a GPU handle list for all-vertex edits without host planning.
     const bool listed = !target.Every || slide || edge_slide || symmetry || planar || edge_chains || operation == PositionEditOp::Copy;
     const SelectionSource every{target.Every && listed ? AllHandles(Mesh{meshes, id}) : GeometrySelection{}};
-    const SelectedHandles selection{meshes, id, target.Every ? every : target.Selection}, excluded{meshes, id, target.Excluded};
+    const auto shape = meshes.Points(id);
+    const bool point_transform = transform && listed && shape;
+    const SelectedHandles selection{meshes, id, target.Every || point_transform ? every : target.Selection}, excluded{meshes, id, target.Excluded};
     const auto &vertex_arena = meshes.Arenas().Vertices;
     const auto vertex_set = meshes.Get(id).Vertices;
     if (slide && !(flags & PositionEditSlideUnclamped)) factor = std::clamp(factor, 0.f, 1.f);
@@ -181,7 +183,30 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
         }
     }
     const bool statistics = (sphere && !sphere_radius) || (warp && warp->AutoRange);
-    const uint64_t selected_count = listed ? selection->Vertices.size() : vertex_arena.Count(vertex_set);
+
+    // Work on selected blocks and the two-control halo needed by Bezier partners.
+    // The gather pass resolves exact handle ownership from the original mask.
+    std::vector<uint32_t> blocks;
+    SlotOffset point_mask;
+    uint64_t selected_count = listed ? selection->Vertices.size() : vertex_arena.Count(vertex_set);
+    if (point_transform) {
+        std::span<const SelectionBlock> masks;
+        if (auto geometry = std::get_if<GeometryMasks>(&target.Selection)) {
+            const auto m = geometry->Vertices;
+            const auto start = m.First + vertex_arena.Dense(vertex_set).Offset / MeshElementBlockSize;
+            masks = m.Arena->Get({start, TileCount(shape->Controls, MeshElementBlockSize)});
+            point_mask = {m.Arena->Buffer.Slot, start * MeshElementBlockWords};
+        } else {
+            auto run = chain.Scratch.Allocate(TileCount(shape->Controls, MeshElementBlockSize) * MeshElementBlockWords);
+            auto bits = chain.Scratch.GetMutable(run);
+            for (auto v : std::get<GeometrySelection>(target.Selection).Vertices) bits[v / 32] |= 1u << (v % 32);
+            masks = {reinterpret_cast<const SelectionBlock *>(bits.data()), run.Count / MeshElementBlockWords};
+            point_mask = {chain.Scratch.Buffer.Slot, run.Offset};
+        }
+        SelectedPointBlocks(blocks, shape, masks, shape->Basis == PointBasis::Bezier);
+        if (blocks.empty()) return {};
+        selected_count = (blocks.size() - 1) * MeshElementBlockSize + std::min(MeshElementBlockSize, shape->Controls - blocks.back() * MeshElementBlockSize);
+    }
     const uint32_t reduction_blocks = statistics ? TileCount(selected_count, TileElements) : 0u;
     if (!planar) {
         // Symmetry can also move an unselected partner for each selected vertex.
@@ -192,7 +217,7 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
             edge_slide                                                                                                     ? 1u :
                                                                                                                              0u;
         const uint64_t table_words = program ? (program->Attributes.size() * sizeof(OpAttributeRef) + program->Images.size() * sizeof(OpImageTexture)) / sizeof(uint32_t) + alignof(OpImageTexture) / sizeof(uint32_t) : 0u;
-        chain.Scratch.ReserveAdditional(vertex_words * selected_count + 4ull * reduction_blocks + 1u + parameter_words + table_words);
+        chain.Scratch.ReserveAdditional(vertex_words * selected_count + blocks.size() + 4ull * reduction_blocks + 1u + parameter_words + table_words);
     }
     const auto partials = chain.Scratch.Allocate(2u * reduction_blocks);
     const Mesh mesh{meshes, id};
@@ -237,13 +262,6 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
         const PositionPlane plane{(inverse * plane_x) * world.S, (inverse * plane_y) * world.S, local_direction(plane_x), local_direction(plane_y), {Dot(world.P - plane_center, plane_x), Dot(world.P - plane_center, plane_y)}};
         if (warp) pc.Parameters = chain.Upload(BytesOf(WarpParameters{plane, std::min(warp->Min, warp->Max), std::max(warp->Min, warp->Max)}));
         else pc.Parameters = chain.Upload(BytesOf(BendParameters{plane, bend->Radius, bend_pivot}));
-    }
-    if (transform) {
-        auto frame = target.World;
-        auto delta = transform->Delta;
-        frame.R = Normalize(frame.R);
-        delta.R = Normalize(delta.R);
-        pc.Parameters = chain.Upload(BytesOf(TransformPositionParameters{frame, delta, transform->Pivot, transform->Mirror}));
     }
     if (randomize) pc.Parameters = chain.Upload(BytesOf(RandomizeParameters{std::clamp(randomize->Uniform, 0.f, 1.f), std::clamp(randomize->Normal, 0.f, 1.f), randomize->Seed}));
     if (slide || edge_slide) {
@@ -318,10 +336,30 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     } else if (listed) {
         vertices = selection->Vertices;
     }
-    pc.Count = uint32_t(listed ? vertices.size() : selected_count);
+    if (transform) {
+        auto frame = target.World;
+        auto delta = transform->Delta;
+        frame.R = Normalize(frame.R);
+        delta.R = Normalize(delta.R);
+        TransformPositionParameters parameters{frame, delta, transform->Pivot, transform->Mirror};
+        if (point_transform) {
+            parameters.PointData = meshes.PointBinding(meshes.Get(id));
+            parameters.Mask = point_mask;
+            parameters.Blocks = chain.Upload(BytesOf(blocks));
+            parameters.Align = transform->AlignHandles;
+        }
+        pc.Parameters = chain.Upload(BytesOf(parameters));
+    }
+    pc.Count = uint32_t(listed && !point_transform ? vertices.size() : selected_count);
     if (!pc.Count) return {};
     std::vector<Range> runs;
-    if (listed) {
+    if (point_transform) {
+        pc.Handles = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(pc.Count).Offset};
+        ForEachIndexRun(blocks, [&](size_t i, size_t n) {
+            auto first = blocks[i] * MeshElementBlockSize;
+            runs.push_back({first, uint32_t(std::min<size_t>(n * MeshElementBlockSize, shape->Controls - first))});
+        });
+    } else if (listed) {
         pc.Handles = chain.Upload(BytesOf(vertices));
         // Sort handles only for history capture to preserve fitting order.
         if (edge_chains || ordered_chains) std::ranges::sort(vertices);
@@ -335,7 +373,7 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     if (statistics) pc.ReductionBlocks = {chain.Scratch.Buffer.Slot, partials.Offset};
     pc.Positions = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(3u * pc.Count).Offset};
     for (const auto run : runs) vertex_arena.ForEachAddressRun(vertex_set, ElementHandle{run.Offset}, run.Count, [&](Range addresses) { vertex_arena.Buffer.CaptureWrite(uint64_t(addresses.Offset) * sizeof(Vertex), uint64_t(addresses.Count) * sizeof(Vertex)); });
-    PositionOperationChange change{std::move(vertices), std::move(runs), !listed};
+    PositionOperationChange change{std::move(vertices), std::move(runs), !listed || point_transform};
     profile::RecordCounter("PositionEditVertices", pc.Count);
     profile::RecordCounter("PositionEditPlanes", pc.PlaneCount);
     profile::RecordCounter("CurveEditChains", ordered_chains && !batches.empty() ? pc.ChainCount : 0u);

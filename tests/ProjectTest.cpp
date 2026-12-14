@@ -616,6 +616,31 @@ float FlagCornerX(Fixture &f, state::Entity mesh) {
     return VertexPositions(f.Store(), f.R.get<const EvaluatedMesh>(mesh).StoreId, std::array{2u}).front().x;
 }
 
+void Strands(Fixture &f, const std::filesystem::path &file) {
+    f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/strands.usda"});
+    f.Do(action::timeline::SetFrame{2});
+    for (auto mesh : f.R.view<const graph::GeometryGraph>()) {
+        const auto source = f.R.get<const graph::GeometryGraph>(mesh).DisplayNode;
+        if (!f.R.all_of<graph::Source>(source)) continue;
+        f.Do(action::nodes::AddNode{mesh, action::nodes::KindNode{graph::KindOf<graph::SubdivideCurve>}});
+        const auto split = graph::NodesOf(f.R, mesh).back();
+        f.Do(action::nodes::Link{mesh, source, 0, split, 0});
+        f.Do(action::nodes::SetDisplay{mesh, split});
+        f.Undo();
+        f.Redo();
+        break;
+    }
+    const auto saved = SaveAndOpenUsd(f, file);
+    if (!expect(saved.has_value())) return;
+    const auto cable = usd::PrimAt(*saved, "/Cable"), drops = usd::PrimAt(*saved, "/Drops"), ribbon = usd::PrimAt(*saved, "/Ribbon");
+    if (!expect(cable && drops && ribbon)) return;
+    expect(usd::GetArray<int32_t>(*cable, "curveVertexCounts")->Elements[0] == 7);
+    expect(usd::GetArray<float>(*cable, "widths")->Elements.size() == 3u);
+    expect(usd::GetArray<int64_t>(*drops, "ids", 2)->Elements[1] == 4294967297);
+    expect(usd::GetArray<usd::Float3>(*ribbon, "points", 1)->Elements.empty());
+    expect(usd::GetArray<usd::Float3>(*ribbon, "points", 2)->Elements.size() == 2u);
+}
+
 void AnimatedGeometry(Fixture &f, const std::filesystem::path &file) {
     f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/animated_geometry.usda"});
     state::Entity source = state::Null;
@@ -1117,6 +1142,7 @@ def Xform "Group" {
     {
         const TestDir package{"/tmp/mesheditor-scratch/loaded-documents"};
         std::filesystem::create_directories(package.Path);
+        Scenario(f, other, "strands", [&](Fixture &f) { Strands(f, package.Path / "strands.usdc"); });
         Scenario(f, other, "animated geometry", [&](Fixture &f) { AnimatedGeometry(f, package.Path / "animated.usdc"); });
         Scenario(f, other, "animated clip", [&](Fixture &f) { AnimatedClip(f, package.Path / "clip.usdz"); });
         Scenario(f, other, "animated topology", [&](Fixture &f) { AnimatedTopology(f, package.Path / "topology.usda"); });

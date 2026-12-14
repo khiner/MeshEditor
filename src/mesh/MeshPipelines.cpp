@@ -66,6 +66,7 @@ constexpr std::array Families{
     PassFamily{MeshPass::MeshletOwners, MeshPass::MeshletOwners, "MeshletOwners.metal"},
     PassFamily{MeshPass::MeshletBuildElements, MeshPass::MeshletBuildPrimitives, "MeshletBuild.metal"},
     PassFamily{MeshPass::CloneCopyByteRuns, MeshPass::CloneOffsetHandles, "MeshClone.metal"},
+    PassFamily{MeshPass::PointClassify, MeshPass::PointSweep, "PointEdit.metal"},
     PassFamily{MeshPass::InstanceTransforms, MeshPass::PlaceCopies, "Instances.metal"},
 };
 constexpr const PassFamily &FamilyOf(MeshPass pass) {

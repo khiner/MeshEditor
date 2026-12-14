@@ -161,11 +161,11 @@ inline uint LayerPatternWord(const thread Scene &scene, const thread RayScene &r
     constant SceneViewUBO &view = scene.View;
     if (!EnablePatterns || view.FragmentCapacity == 0u || BindlessBuffer(MaterialPattern, scene.B, view.PatternSlot)[material].Program.Index == InvalidOffset) return 0u;
     const RayTracingInstance mapping = rt.Instances[identity.x];
-    const uint triangle = mapping.Triangles[identity.y];
+    const uint triangle = mapping.Triangles ? mapping.Triangles[identity.y] : identity.y;
     device const uint *words = BindlessBuffer(uint, scene.B, view.FragmentListSlot);
     for (uint entry = words[FragmentHead(view, camera.Pixel)]; entry != FragmentListEnd; entry = words[FragmentEntryWord(view, entry) + 1u]) {
         const ResolvedVisibility listed = ResolveVisibilityPrimitive(words[FragmentEntryWord(view, entry)], scene.B, view, camera.Visibility);
-        if (listed.Valid && !MeshletCoarse(listed.Meshlet) && listed.Draw.FirstInstance == mapping.InstanceSlot && listed.Payloads.TriangleIds[listed.Meshlet.TriangleOffset + listed.LocalTriangle] == triangle) {
+        if (listed.Valid && !MeshletCoarse(listed.Meshlet) && listed.Draw.FirstInstance == mapping.InstanceSlot && listed.Payloads.TriangleIds[listed.Meshlet.TriangleOffset + (mapping.Triangles ? listed.LocalTriangle : listed.LocalTriangle / 2u)] == triangle) {
             return PatternFragmentWord(view, entry);
         }
     }

@@ -6,7 +6,12 @@ fragment uint MeshletVisibilityOpaqueFragment(uint primitive_id [[primitive_id]]
     return primitive_id;
 }
 
-fragment uint MeshletVisibilityPrimitiveFragment(
+struct SurfaceVisibility {
+    uint Id [[color(0)]];
+    float Depth [[depth(any)]];
+};
+
+fragment SurfaceVisibility MeshletVisibilityPrimitiveFragment(
     float4 position [[position]],
     uint primitive_id [[primitive_id]],
     bool front_facing [[front_facing]],
@@ -23,11 +28,11 @@ fragment uint MeshletVisibilityPrimitiveFragment(
         .VisibleMeshletSlot = draw_pc.VisibleMeshletSlot,
     };
     const Scene scene{bindless, view, theme, workspace};
-    CoveredMeshletSlot(scene, pc, primitive_id, position.xy, front_facing, draw_pc.VisibilityTransmission != 0u, false, false, true);
-    return primitive_id;
+    CoveredMeshletSlot(scene, pc, primitive_id, position, front_facing, draw_pc.VisibilityTransmission != 0u, false, false, true);
+    return {primitive_id, position.z};
 }
 
-fragment uint MeshletVisibilityLayerFragment(
+fragment SurfaceVisibility MeshletVisibilityLayerFragment(
     float4 position [[position]],
     uint primitive_id [[primitive_id]],
     bool front_facing [[front_facing]],
@@ -43,6 +48,6 @@ fragment uint MeshletVisibilityLayerFragment(
         .VisibleMeshletSlot = draw_pc.VisibleMeshletSlot,
     };
     const Scene scene{bindless, view, theme, workspace};
-    CoveredMeshletSlot(scene, pc, primitive_id, position.xy, front_facing, false, true, MotionLayer);
-    return primitive_id;
+    CoveredMeshletSlot(scene, pc, primitive_id, position, front_facing, false, true, MotionLayer);
+    return {primitive_id, position.z};
 }

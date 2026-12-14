@@ -6,12 +6,16 @@ inline bool SameTransform(Transform a, Transform b) {
     return all(float3(a.P) == float3(b.P)) && all(float4(a.R) == float4(b.R)) && all(float3(a.S) == float3(b.S));
 }
 
-inline float3 ShutterPosition(const thread Scene &scene, DrawData draw, uint vertex_id) {
+inline float3 ShutterLocalPosition(const thread Scene &scene, DrawData draw, uint vertex_id) {
     float3 position = float3(scene.Vertices(draw.VertexSlot)[scene.VertexAddress(draw, vertex_id)].Position);
     ApplyMorphDeform(scene, draw, position, vertex_id, scene.View.MorphWeightsSlot);
     float3 normal = float3(0.0f);
     position = ApplyArmatureDeform(scene, draw, position, vertex_id, normal);
-    return apply_object_pending_transform(scene, draw, trs_transform_point(MeshletWorld(scene, draw), position));
+    return position;
+}
+
+inline float3 ShutterPosition(const thread Scene &scene, DrawData draw, uint vertex_id) {
+    return apply_object_pending_transform(scene, draw, trs_transform_point(MeshletWorld(scene, draw), ShutterLocalPosition(scene, draw, vertex_id)));
 }
 
 // A shutter endpoint behind the camera gives zero motion instead of an unbounded or NaN streak.
@@ -36,22 +40,41 @@ inline float4 VisibilityMotion(
         const Transform current = MeshletWorld(scene, draw);
         const Transform prev = MeshletWorld(previous, draw), after = MeshletWorld(next, draw);
         DrawData before_draw = draw, after_draw = draw;
-        if (previous.View.MeshRecordSlot != scene.View.MeshRecordSlot)
-            before_draw.VertexSlot = previous.MeshRecords(previous.View.MeshRecordSlot)[resolved.Instance.Mesh].VertexSlot;
-        if (next.View.MeshRecordSlot != scene.View.MeshRecordSlot)
-            after_draw.VertexSlot = next.MeshRecords(next.View.MeshRecordSlot)[resolved.Instance.Mesh].VertexSlot;
+        const auto sample_draw = [&](const thread Scene &sample, thread DrawData &out) {
+            if (sample.View.MeshRecordSlot == scene.View.MeshRecordSlot) return;
+            const auto mesh = sample.MeshRecords(sample.View.MeshRecordSlot)[resolved.Instance.Mesh];
+            out.VertexSlot = mesh.VertexSlot;
+            out.PointData = mesh.PointData;
+        };
+        sample_draw(previous, before_draw);
+        sample_draw(next, after_draw);
         const bool deformed = draw.SkinGroups != 0u || draw.MorphDeformOffset != InvalidOffset ||
-            before_draw.VertexSlot != draw.VertexSlot || after_draw.VertexSlot != draw.VertexSlot;
+            before_draw.VertexSlot != draw.VertexSlot || after_draw.VertexSlot != draw.VertexSlot ||
+            before_draw.PointData.Slot != draw.PointData.Slot || after_draw.PointData.Slot != draw.PointData.Slot;
         if (!deformed && SameTransform(current, prev) && SameTransform(current, after)) {
             if (pc.CameraMotion == 0u) return float4(0.0f);
         } else if (!deformed && scene.View.IsTransforming == 0u && all(abs(float3(current.S)) > 1e-20f)) {
             const float3 local = trs_inverse_transform_point(current, world);
             prev_world = float4(trs_transform_point(prev, local), 1.0f);
             next_world = float4(trs_transform_point(after, local), 1.0f);
+        } else if (draw.PointData.Slot != InvalidSlot) {
+            const auto hit = TracePoint(scene, draw, resolved.Triangle, uv * float2(scene.View.ViewportSize));
+            const auto span = ReadPoint(scene, draw, resolved.Triangle);
+            const auto center = EvaluateHull(span.Position, hit.Parameter);
+            const float radius = EvaluateHull(span.Radius, hit.Parameter);
+            const auto local = trs_inverse_transform_point(current, world);
+            const float3 offset = radius > 0.f ? (local - center) / radius : float3(0);
+            const auto at = [&](const thread Scene &sample, DrawData d) {
+                const auto other = ReadSpan(sample.B, d.PointData, resolved.Triangle, [&](uint v) { return ShutterLocalPosition(sample, d, v); });
+                const auto p = EvaluateHull(other.Position, hit.Parameter) + offset * max(0.f, EvaluateHull(other.Radius, hit.Parameter));
+                return float4(trs_transform_point(MeshletWorld(sample, d), p), 1);
+            };
+            prev_world = at(previous, before_draw);
+            next_world = at(next, after_draw);
         } else {
             const uint topology = MeshletPrimitiveTopology(resolved.Meshlet);
             const bool triangle = topology == uint(MeshPrimitiveTopology::Triangle);
-            const uint3 corners = MeshletCornerIds(scene.B, resolved.Payloads, resolved.Meshlet, resolved.Draw, resolved.Triangle, resolved.LocalTriangle);
+            const uint3 corners = triangle ? MeshletCornerIds(scene.B, resolved.Payloads, resolved.Meshlet, resolved.Draw, resolved.Triangle, resolved.LocalTriangle) : uint3(0);
             float4 clip[3];
             float3 prev_position[3], next_position[3];
             for (uint i = 0; i < 3; ++i) {

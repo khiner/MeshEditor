@@ -1,0 +1,28 @@
+#usda 1.0
+(
+    metersPerUnit = 0.01
+    startTimeCode = 1
+    endTimeCode = 3
+)
+
+def BasisCurves "Cable" {
+    uniform token type = "cubic"
+    uniform token basis = "bezier"
+    int[] curveVertexCounts = [4]
+    point3f[] points = [(-100,0,0), (-50,110,0), (50,-110,0), (100,0,0)]
+    float[] widths = [24,4] (interpolation = "varying")
+}
+
+def Points "Drops" {
+    point3f[] points = [(-75,-50,0), (75,50,0)]
+    int64[] ids = [-9,4294967297]
+    float[] widths.timeSamples = { 1: [40,20], 3: [10,40] }
+}
+
+def BasisCurves "Ribbon" {
+    uniform token type = "linear"
+    int[] curveVertexCounts.timeSamples = { 1: [], 2: [2] }
+    point3f[] points.timeSamples = { 1: [], 2: [(-100,-90,0),(100,-90,0)] }
+    normal3f[] normals = [(0,0,1)] (interpolation = "constant")
+    float[] widths = [16] (interpolation = "constant")
+}

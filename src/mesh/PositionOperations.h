@@ -36,6 +36,7 @@ struct PositionBend {
 struct PositionTransform {
     Transform Delta{};
     vec3 Pivot{}, Mirror{};
+    bool AlignHandles{};
 };
 struct PositionRandomize {
     float Uniform{}, Normal{};

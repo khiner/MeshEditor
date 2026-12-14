@@ -1,4 +1,5 @@
 #include "viewport/ViewportUi.h"
+#include "mesh/PointGeometry.h"
 
 #include "Camera.h"
 #include "Panel.h"
@@ -245,6 +246,14 @@ void UpdateMeshDrag(state::Registry &r, FrameState &frame) {
     drag.Staged = value;
 }
 
+PointView ActivePoints(const state::Registry &r) {
+    const auto entity = GetActiveMeshEntity(r);
+    if (entity == state::Null) return {};
+    const auto &store = r.Resources.get<const MeshStore>();
+    const auto id = DrawnStoreId(r, entity);
+    return id ? store.Points(*id) : PointView{};
+}
+
 void DrawMeshOperatorMenus(state::Registry &r, std::optional<ImVec2> anchor) {
     using namespace action::mesh;
     const auto op = [](const char *label, auto a, action::Phase phase = action::Phase::Record) {
@@ -263,7 +272,12 @@ void DrawMeshOperatorMenus(state::Registry &r, std::optional<ImVec2> anchor) {
         op("By Loose Parts", Separate{SeparateMode::LooseParts});
         op("By Material", Separate{SeparateMode::Material});
     };
+    const auto points = ActivePoints(r);
     const auto delete_items = [&] {
+        if (points) {
+            op(points->Curves ? "Delete Controls" : "Delete Points", action::mesh::Delete{});
+            return;
+        }
         for (size_t i = 0; i < 5; ++i) op(field::EnumLabels<DeleteMode>[i], action::mesh::Delete { field::EnumValues<DeleteMode>[i] });
         Separator();
         op("Dissolve Vertices", Dissolve{DissolveMode::Vertices});
@@ -275,6 +289,18 @@ void DrawMeshOperatorMenus(state::Registry &r, std::optional<ImVec2> anchor) {
         op("Edge Loops", Dissolve{DissolveMode::Edges});
     };
     const auto vertex_items = [&] {
+        if (points) {
+            if (points->Curves) {
+                op("Select Whole Strands", SelectStrands{});
+                op("Reverse Strands", ReverseCurves{});
+                if (points->Basis == PointBasis::Linear || points->Basis == PointBasis::Bezier) op("Split Spans", SubdivideCurve{});
+                if (points->Basis == PointBasis::Hermite) op("Set Tangent", SetCurveTangent{});
+            }
+            op("Set Radius", SetRadius{});
+            op("Duplicate", action::mesh::Duplicate{}, action::Phase::Stage);
+            delete_items();
+            return;
+        }
         op("Extrude Vertices", Extrude{ExtrudeMode::Vertices}, action::Phase::Stage);
         op("Smooth Vertices", SmoothVertices{});
         op("Curve Between Selected", CurveBetweenSelected{});
@@ -365,6 +391,13 @@ void DrawMeshOperatorMenus(state::Registry &r, std::optional<ImVec2> anchor) {
         op("Fill Holes", action::nodes::AppendSubgraphNode{graph::BuiltinSubgraphId::FillHoles});
     };
     const auto mesh_items = [&] {
+        if (points) {
+            vertex_items();
+            Separator();
+            op("Hide Selected", action::mesh::Hide{});
+            op("Reveal", action::mesh::Reveal{});
+            return;
+        }
         const auto center = EditSelectionCenter(r);
         op("Duplicate", action::mesh::Duplicate{}, action::Phase::Stage);
         op("Extrude Region", Extrude{}, action::Phase::Stage);
@@ -909,17 +942,19 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                 if (ui::IconButton(id, icon, edit_mode == element)) action::Emit(action::view::SetEditMode{.Mode = element});
             };
             SetCursorScreenPos({mode_right + gap, mode_min.y});
-            ui::BeginIconButtonGroup(ImGuiAxis_X, header_button_size, 3, rounding);
+            const auto points = ActivePoints(r);
+            ui::BeginIconButtonGroup(ImGuiAxis_X, header_button_size, points ? 1 : 3, rounding);
             element_button("##Vertex", icons.Element.Vertex.get(), Element::Vertex);
-            element_button("##Edge", icons.Element.Edge.get(), Element::Edge);
-            element_button("##Face", icons.Element.Face.get(), Element::Face);
+            if (!points) element_button("##Edge", icons.Element.Edge.get(), Element::Edge);
+            if (!points) element_button("##Face", icons.Element.Face.get(), Element::Face);
             ui::EndIconButtonGroup();
             if (IsItemHovered()) frame.OverlayControlsHovered = true;
             if (!r.all_of<graph::SelectionEditing>(state::Document)) {
                 SetCursorScreenPos({GetItemRectMax().x + gap * 2.f, mode_min.y});
                 PushStyleColor(ImGuiCol_Button, 0);
                 for (const auto &[name, id] : {std::pair{"Vertex", "##HeaderVertex"}, std::pair{"Edge", "##HeaderEdge"}, std::pair{"Face", "##HeaderFace"}}) {
-                    if (Button(name, {0, header_button_size.y})) {
+                    if (points && std::string_view{name} != "Vertex") continue;
+                    if (Button(points ? (points->Curves ? "Curve" : "Point") : name, {0, header_button_size.y})) {
                         OpenPopup(id);
                         menu_anchor = ImVec2{GetItemRectMin().x, header_max.y};
                     }

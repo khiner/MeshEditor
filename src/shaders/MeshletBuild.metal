@@ -1,15 +1,16 @@
 #pragma once
-#include "CornerRenderKey.metal"
-#include "RadixSort.metal"
-#include "ElementWorkShared.metal"
-#include "ElementMembershipRead.metal"
-#include "EnclosingSphere.metal"
 #include "ConnectivityRead.metal"
+#include "CornerRenderKey.metal"
+#include "ElementMembershipRead.metal"
+#include "ElementWorkShared.metal"
+#include "EnclosingSphere.metal"
 #include "OrderedFloat.metal"
+#include "PointSpan.metal"
+#include "RadixSort.metal"
+#include "gpu/LodNode.h"
 #include "gpu/MeshletBuildJob.h"
 #include "gpu/MeshletBuildPushConstants.h"
 #include "gpu/PrimitiveRecord.h"
-#include "gpu/LodNode.h"
 
 constant uint BuildHashSlots = 2048u;
 constant uint BuildClusterThreads = MeshletBuildClusterThreads;
@@ -311,7 +312,8 @@ kernel void MeshletBuildClusters(uint lane [[thread_index_in_threadgroup]], uint
                 const uint n = min(16u, count - m * 16u);
                 MeshletRecord record{.TriangleOffset = first + m * 16u, .TriangleCount = n, .VertexOffset = vertex_base + m * 16u * endpoints, .VertexCount = n * endpoints, .LocalTriangleOffset = InvalidOffset, .Primitive = primitive, .GroupIndex = InvalidOffset, .RefinedGroup = InvalidOffset, .Topology = j.Topology};
                 device const uint *vertices = b.S() + j.VertexScratchOffset + record.VertexOffset;
-                FitClusterBounds(record, local, [&](uint i) { return BuildVertexPosition(b, vertices[i]); });
+                if (j.Mesh.PointData.Slot != InvalidSlot) FitPointBounds(record, bindless, j.Mesh.PointData, vertices, [&](uint v) { return b.Position(v); });
+                else FitClusterBounds(record, local, [&](uint i) { return BuildVertexPosition(b, vertices[i]); });
                 b.Records()[tile[3] + m] = record;
             }
             b.Counts(tile_id)[0] = records; b.Counts(tile_id)[1] = count * endpoints;

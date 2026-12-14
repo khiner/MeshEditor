@@ -108,7 +108,11 @@ NS::SharedPtr<MTL4::StaticLinkingDescriptor> MakeIntersectionLinking(LibraryCach
     auto function = ref;
     function.Name = ref.Intersection;
     auto linking = NS::TransferPtr(MTL4::StaticLinkingDescriptor::alloc()->init());
-    linking->setFunctionDescriptors(NS::Array::array(MakeFunctionDescriptor(cache, function).get()));
+    const auto triangles = MakeFunctionDescriptor(cache, function);
+    function.Name = "RayPointAccepted";
+    const auto points = MakeFunctionDescriptor(cache, function);
+    const NS::Object *descriptors[]{triangles.get(), points.get()};
+    linking->setFunctionDescriptors(NS::TransferPtr(NS::Array::alloc()->init(descriptors, 2)).get());
     return linking;
 }
 
@@ -116,9 +120,10 @@ NS::SharedPtr<MTL4::StaticLinkingDescriptor> MakeIntersectionLinking(LibraryCach
 std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> MakeIntersectionTable(const LibraryCache &cache, const FunctionRef &ref, auto *state, auto... stage) {
     if (ref.Intersection.empty() || !cache.BindsPipelines()) return {};
     const auto descriptor = NS::TransferPtr(MTL::IntersectionFunctionTableDescriptor::alloc()->init());
-    descriptor->setFunctionCount(1);
+    descriptor->setFunctionCount(2);
     auto table = NS::TransferPtr(state->newIntersectionFunctionTable(descriptor.get(), stage...));
     table->setFunction(state->functionHandle(Str(ref.Intersection).get(), stage...), 0);
+    table->setFunction(state->functionHandle(Str("RayPointAccepted").get(), stage...), 1);
     return std::make_shared<const Resident<MTL::IntersectionFunctionTable>>(cache.Ctx, std::move(table));
 }
 

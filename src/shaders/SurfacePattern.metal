@@ -17,7 +17,7 @@ kernel void SurfacePatternClassify(
     if (all(pixel < extent)) {
         const ResolvedVisibility resolved = ResolveVisibilityId(visibility.read(pixel).r, bindless, view, theme, workspace, pc);
         const Scene scene{bindless, view, theme, workspace};
-        listed = resolved.Valid && MeshletPrimitiveTopology(resolved.Meshlet) == uint(MeshPrimitiveTopology::Triangle) &&
+        listed = resolved.Valid && (resolved.Draw.PointData.Slot != InvalidSlot || MeshletPrimitiveTopology(resolved.Meshlet) == uint(MeshPrimitiveTopology::Triangle)) &&
             BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[SurfaceMaterialIndex(scene, resolved)].Program.Index != InvalidOffset;
     }
     const uint rank = simd_prefix_exclusive_sum(uint(listed));
@@ -36,7 +36,7 @@ kernel void SurfacePatternArguments(device uint *work [[buffer(BufferIndex_Patte
 
 inline void CallSurfacePattern(uint id, uint2 pixel, uint word, OpPrograms programs, device const BindlessSet &bindless, constant SceneViewUBO &view, constant ViewportThemeUbo &theme, constant WorkspaceLights &workspace, VisibilityShadingPushConstants pc) {
     const ResolvedVisibility resolved = ResolveVisibilityId(id, bindless, view, theme, workspace, pc);
-    if (!resolved.Valid || MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle)) return;
+    if (!resolved.Valid || (resolved.Draw.PointData.Slot == InvalidSlot && MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle))) return;
     const Scene scene{bindless, view, theme, workspace};
     const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[SurfaceMaterialIndex(scene, resolved)];
     if (pattern.Program.Index == InvalidOffset) return;
@@ -86,7 +86,7 @@ kernel void SurfacePatternUnderList(
     const uint id = behind.read(pixel).r;
     if (id == visibility.read(pixel).r) return;
     const ResolvedVisibility resolved = ResolveVisibilityId(id, bindless, view, theme, workspace, pc);
-    if (!resolved.Valid || MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle)) return;
+    if (!resolved.Valid || (resolved.Draw.PointData.Slot == InvalidSlot && MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle))) return;
     const Scene scene{bindless, view, theme, workspace};
     if (BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[SurfaceMaterialIndex(scene, resolved)].Program.Index == InvalidOffset) return;
     ListFragment(BindlessBufferMutable(uint, bindless, view.FragmentListSlot), view, pixel, id);

@@ -52,7 +52,7 @@ struct Texcoords {
 
 enum class MeshKind : uint8_t {
     Polygons,
-    Lines,
+    Curves,
     Points,
 };
 struct Subdivision {
@@ -64,7 +64,7 @@ struct Subdivision {
 struct GeometrySamples {
     std::string Prim;
     std::vector<double> Times;
-    bool PointsOnly{true};
+    bool PointsOnly{true}, WidthsOnly{true};
 };
 struct SceneMesh {
     GeometrySamples Samples{};

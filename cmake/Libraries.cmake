@@ -264,6 +264,7 @@ mesheditor_library(MeshEditorEditor
     src/editor/Timeline.cpp
     src/object/ObjectOps.cpp
     src/graph/Cook.cpp
+    src/graph/PointOperations.cpp
     src/graph/GeometryCache.cpp
     src/graph/Plan.cpp
     src/graph/Subgraph.cpp

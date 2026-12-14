@@ -54,15 +54,15 @@ fragment VisibilitySilhouetteTarget SilhouetteSeedFragment(
     return {{z, float(object_id)}, z};
 }
 
-fragment float2 MeshletSilhouetteFragment(
+fragment VisibilitySilhouetteTarget MeshletSilhouetteFragment(
     float4 position [[position]],
     uint primitive_id [[primitive_id]],
     bool front_facing [[front_facing]],
     SCENE_ARGS,
     constant VisibilityShadingPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    const uint slot = CoveredMeshletSlot(Scene{bindless, view, theme, workspace}, pc, primitive_id, position.xy, front_facing, false);
-    return {position.z, float(BindlessBuffer(InstanceRecord, bindless, pc.InstanceSlot)[slot].ObjectId)};
+    const uint slot = CoveredMeshletSlot(Scene{bindless, view, theme, workspace}, pc, primitive_id, position, front_facing, false);
+    return {{position.z, float(BindlessBuffer(InstanceRecord, bindless, pc.InstanceSlot)[slot].ObjectId)}, position.z};
 }
 
 // Decodes visibility IDs only within the host-provided pick or box rectangle.
@@ -76,10 +76,8 @@ kernel void VisibilityObjectSelectionKernel(
     if (any(gid >= pc.Extent)) return;
     const uint2 pixel = pc.Origin + gid;
     const uint sample = visibility.read(pixel).r;
-    const VisibilityMetadata decoded = DecodeVisibilityMetadata(
-        sample, bindless, view, theme, workspace, pc.Visibility
-    );
-    if (decoded.Valid) WriteObjectSelect(bindless, pc.Object, pixel, DepthRank(view, depth.read(pixel).r), decoded.PickId);
+    const auto resolved = ResolveVisibilityPrimitive(sample, bindless, view, pc.Visibility);
+    if (resolved.Valid) WriteObjectSelect(bindless, pc.Object, pixel, DepthRank(view, depth.read(pixel).r), resolved.Draw.FirstInstance + 1u);
 }
 
 // Depth testing is disabled: each overlapping object contributes its nearest raster hit.
@@ -91,7 +89,7 @@ fragment void MeshletObjectPickFragment(
     constant VisibilitySelectionPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
     const uint slot = CoveredMeshletSlot(
-        Scene{bindless, view, theme, workspace}, pc.Visibility, primitive_id, position.xy, front_facing, false
+        Scene{bindless, view, theme, workspace}, pc.Visibility, primitive_id, position, front_facing, false
     );
     WriteObjectSelect(bindless, pc.Object, uint2(position.xy), DepthRank(view, position.z), slot + 1u);
 }

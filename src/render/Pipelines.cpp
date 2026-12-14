@@ -20,12 +20,11 @@ constexpr DepthState DepthTestNoWriteGreaterEqual{.Write = false, .Compare = MTL
 constexpr mtl::FunctionConstant BoolConstant(auto index, bool value) {
     return {uint32_t(index), MTL::DataTypeBool, value ? 1u : 0u};
 }
-FunctionRef MeshletVertex() { return {"MeshletTransform.metal", "MeshletForwardMesh"}; }
 FunctionRef MeshletVisibilityVertex() { return {"MeshletTransform.metal", "MeshletVisibilityMesh"}; }
 
 RenderPipeline CreateMeshPipeline(
     mtl::LibraryCache &libraries, std::optional<FunctionRef> fragment, const PassFormats &formats,
-    const std::vector<BlendState> &blends = {}, std::optional<DepthState> depth = {}, FunctionRef mesh = MeshletVertex()
+    const std::vector<BlendState> &blends = {}, std::optional<DepthState> depth = {}, FunctionRef mesh = MeshletVisibilityVertex()
 ) {
     return mtl::MakeMeshPipeline(libraries, std::move(mesh), std::move(fragment), formats, blends, depth);
 }
@@ -197,6 +196,7 @@ MainPipeline::MainPipeline(mtl::LibraryCache &libraries)
       RayAccumulate{libraries, {"RayTemporal.metal", "RayAccumulate"}},
       RayFilmReproject{libraries, {"RayTemporal.metal", "RayFilmReproject", {BoolConstant(RayTemporalConstant::FilmLayer, false)}}},
       RayFilmReprojectLayer{libraries, {"RayTemporal.metal", "RayFilmReproject", {BoolConstant(RayTemporalConstant::FilmLayer, true)}}},
+      RayPointBounds{libraries, {"RayPointBounds.metal", "RayPointBoundsKernel"}},
       RayEnvironmentRows{libraries, {"RayEnvironment.metal", "RayEnvironmentRowsKernel"}},
       RayEnvironmentMarginal{libraries, {"RayEnvironment.metal", "RayEnvironmentMarginalKernel"}},
       RayClassify{libraries, {"RayClassify.metal", "RayClassify"}},
@@ -233,8 +233,8 @@ SelectionFragmentPipeline::SelectionFragmentPipeline(mtl::LibraryCache &librarie
     : MeshletFaces{
           CreateMeshPipeline(libraries, FunctionRef{"SelectionElementPick.metal", "SelectionFacePickFragment"}, SelectionFormats(), {}, DepthTestNoWriteGreaterEqual, {"MeshletEditOverlay.metal", "MeshletSelectFaceMesh"}),
           CreateMeshPipeline(libraries, FunctionRef{"SelectionElementBitsetBox.metal", "SelectionFaceBitsetBoxFragment"}, SelectionFormats(), {}, DepthTestNoWriteGreaterEqual, {"MeshletEditOverlay.metal", "MeshletSelectFaceMesh"}),
-          CreateMeshPipeline(libraries, FunctionRef{"SelectionElementPick.metal", "SelectionElementPickFragment"}, SelectionFormats(), {}, DepthOff),
-          CreateMeshPipeline(libraries, FunctionRef{"SelectionElementBitsetBox.metal", "SelectionElementBitsetBoxFragment"}, SelectionFormats(), {}, DepthOff),
+          MeshletElementRaster(libraries, {"MeshletEditOverlay.metal", "MeshletSelectFaceMesh"}, false, true),
+          MeshletElementRaster(libraries, {"MeshletEditOverlay.metal", "MeshletSelectFaceMesh"}, true, true),
       },
       VertexBlocks{
           MeshletElementRaster(libraries, {"VertexBlockOverlay.metal", "VertexBlockSelectMesh"}, false, false),

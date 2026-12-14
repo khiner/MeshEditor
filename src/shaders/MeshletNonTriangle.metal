@@ -1,6 +1,7 @@
 #pragma once
 #include "LineQuad.metal"
 #include "MeshletResolve.metal"
+#include "PointSurface.metal"
 #include "SceneUBO.metal"
 
 inline float2 PointQuadCorner(uint corner) {
@@ -24,6 +25,7 @@ inline float4 NonTrianglePosition(
 ) {
     const Transform world = MeshletWorld(scene, draw);
     const uint source_vertex = NonTriangleVertexId(payloads, meshlet, topology, element, corner);
+    if (draw.PointData.Slot != InvalidSlot) return PointProxy(scene, draw, world, source_vertex, PointQuadCorner(corner));
     const float4 clip = MeshletPosition(scene, draw, world, source_vertex);
     if (topology == uint(MeshPrimitiveTopology::Point)) return PointQuadPosition(scene, clip, corner);
     const uint other = NonTriangleVertexId(payloads, meshlet, topology, element, corner ^ 2u);

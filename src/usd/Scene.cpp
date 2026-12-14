@@ -1,4 +1,5 @@
 #include "usd/Scene.h"
+#include "mesh/PointGeometry.h"
 #include "usd/Conversion.h"
 #include "usd/Geom.h"
 
@@ -95,6 +96,7 @@ struct FetchedPrimvar {
     uint32_t ElementSize;
     FetchedValues Values;
     std::optional<Array<int32_t>> Indices;
+    bool Varying{};
 };
 
 // Fetch geometry arrays on the stage thread for worker conversion.
@@ -156,19 +158,21 @@ std::optional<Array<Float3>> MeshPoints(Prim prim, Time &time, bool motion, Time
 
 GeometrySamples SamplesOf(Prim prim, std::span<const Primvar> primvars = {}) {
     GeometrySamples result;
-    const auto add = [&](std::optional<Attribute> attr, bool points = false) {
+    const auto add = [&](std::optional<Attribute> attr, bool points = false, bool widths = false) {
         if (!attr) return;
         auto times = TimeSamples(*attr);
         if (times.empty()) return;
         result.Times.append_range(times);
-        if (!points) result.PointsOnly = false;
+        result.PointsOnly &= points;
+        result.WidthsOnly &= widths;
     };
     for (const auto &name : PropertyNames(prim)) {
-        static constexpr std::string_view streams[]{"points", "faceVertexCounts", "faceVertexIndices", "normals", "holeIndices", "creaseIndices", "creaseLengths", "creaseSharpnesses", "cornerIndices", "cornerSharpnesses", "velocities", "accelerations", "positions", "orientations", "orientationsf", "scales", "angularVelocities", "ids", "protoIndices", "invisibleIds"};
+        static constexpr std::string_view streams[]{"points", "curveVertexCounts", "tangents", "widths", "faceVertexCounts", "faceVertexIndices", "normals", "holeIndices", "creaseIndices", "creaseLengths", "creaseSharpnesses", "cornerIndices", "cornerSharpnesses", "velocities", "accelerations", "positions", "orientations", "orientationsf", "scales", "angularVelocities", "ids", "protoIndices", "invisibleIds"};
         if (!std::ranges::contains(streams, name) && !name.starts_with("mesheditor:")) continue;
-        add(AttributeOf(prim, name), name == "points" || name == "velocities" || name == "accelerations");
+        add(AttributeOf(prim, name), name == "points" || name == "velocities" || name == "accelerations", name == "widths");
     }
     for (const auto &pv : primvars) {
+        if (pv.Name == "widths") result.WidthsOnly = false;
         add(pv.Value);
         add(pv.Indices);
     }
@@ -184,8 +188,12 @@ struct MeshJob {
     Array<Float3> Points;
     Motion Movement{};
     std::optional<Array<int32_t>> Counts, Indices;
-    bool LeftHanded{false}, Periodic{false};
-    std::optional<FetchedPrimvar> Normals;
+    bool LeftHanded{false};
+    PointBasis Basis{};
+    CurveWrap Wrap{};
+    std::optional<FetchedPrimvar> Normals, Widths;
+    std::optional<Array<int64_t>> Ids;
+    std::optional<Array<Float3>> Tangents;
     std::vector<FetchedPrimvar> Primvars;
     std::optional<Array<int32_t>> CreaseIndices, CreaseLengths, CornerIndices, Holes;
     std::optional<Array<float>> CreaseSharpness, CornerSharpness;
@@ -371,6 +379,7 @@ struct Reader {
         auto values = Fetch(primvar.Value, time);
         if (!values) return {};
         FetchedPrimvar fetched{.Name = primvar.Name, .TexcoordRole = TypeName(primvar.Value).starts_with("texCoord"), .Interpolation = InterpolationOf(primvar.Interpolation), .ElementSize = std::max(primvar.ElementSize, 1u), .Values = std::move(*values)};
+        fetched.Varying = primvar.Interpolation == "varying";
         if (primvar.Indices && IsAuthored(*primvar.Indices)) fetched.Indices = GetArray<int32_t>(*primvar.Indices, time);
         return fetched;
     }
@@ -441,7 +450,7 @@ struct Reader {
         const auto a = source.back(), b = target.back();
         if (TypeName(a) != TypeName(b)) return false;
         constexpr std::array attributes{
-            "points", "normals", "orientation", "faceVertexCounts", "faceVertexIndices", "curveVertexCounts", "type", "wrap", "subdivisionScheme",
+            "points", "normals", "orientation", "faceVertexCounts", "faceVertexIndices", "curveVertexCounts", "type", "basis", "wrap", "tangents", "ids", "widths", "subdivisionScheme",
             "interpolateBoundary", "faceVaryingLinearInterpolation", "triangleSubdivisionRule", "creaseIndices", "creaseLengths", "creaseSharpnesses",
             "cornerIndices", "cornerSharpnesses", "holeIndices", "size", "radius", "radiusBottom", "radiusTop", "height", "width", "length", "axis",
             "mesheditor:looseEdges", "mesheditor:edgePrimvars", "mesheditor:flatFaces", "mesheditor:sharpEdges", "mesheditor:normalOffsets",
@@ -490,7 +499,7 @@ struct Reader {
         const auto node_index = uint32_t(&node - Out.Nodes.data());
         if (path != node.Path) node.GprimPath = path;
         const auto primvars = PrimvarsOf(Chain, NamesOf(Chain));
-        auto samples = !Sample && kind == MeshKind::Polygons ? SamplesOf(prim, primvars) : GeometrySamples{};
+        auto samples = !Sample ? SamplesOf(prim, primvars) : GeometrySamples{};
         if (!samples.Times.empty()) samples.Prim = PrototypeInstancePath(path);
         const auto source = Sample || !samples.Times.empty() ? path : GeometryKey(path);
         auto &placements = MeshBySource[source];
@@ -517,13 +526,11 @@ struct Reader {
         }
         Time time = Sample;
         if (!time && !samples.Times.empty()) time = Timing.HasRange ? Timing.Start : samples.Times.front();
-        if (!time && kind != MeshKind::Polygons) {
-            if (const auto attr = AttributeOf(prim, "points"))
-                if (const auto times = TimeSamples(*attr); !times.empty()) time = times.front();
-        }
         Motion movement;
-        auto points = MeshPoints(prim, time, UseMotion && kind == MeshKind::Polygons, Base, movement);
-        if (!points || (points->Elements.empty() && samples.Times.empty() && !Sample)) {
+        auto anchor = time;
+        auto points = MeshPoints(prim, anchor, UseMotion, Base, movement);
+        if (kind == MeshKind::Polygons) time = anchor;
+        if (!points || (kind == MeshKind::Polygons && points->Elements.empty() && samples.Times.empty() && !Sample)) {
             Problem(std::format("{} prims without points are left out", TypeName(prim)));
             return false;
         }
@@ -537,15 +544,14 @@ struct Reader {
         job.LeftHanded = AuthoredToken(prim, "orientation") == "leftHanded";
         const bool double_sided = Read<bool>(prim, "doubleSided", false);
         mesh.Slots.push_back(SlotOf(Chain, double_sided));
-        // Primvar normals override attribute normals.
-        const auto read_normals = [&] {
-            if (const auto found = std::ranges::find(primvars, std::string_view{"normals"}, &Primvar::Name); found != primvars.end()) {
-                job.Normals = FetchPrimvar(*found, time);
-            } else if (const auto normals = AttributeOf(prim, "normals"); normals && IsAuthored(*normals)) {
-                if (auto values = Fetch(*normals, time)) {
-                    job.Normals = FetchedPrimvar{.Name = "normals", .Interpolation = InterpolationOf(MetadataToken(*normals, "interpolation").value_or("vertex")), .ElementSize = 1u, .Values = std::move(*values)};
-                }
-            }
+        const auto field = [&](std::string_view name) -> std::optional<FetchedPrimvar> {
+            if (const auto found = std::ranges::find(primvars, name, &Primvar::Name); found != primvars.end()) return FetchPrimvar(*found, time);
+            const auto attr = AttributeOf(prim, name);
+            if (!attr || !IsAuthored(*attr)) return {};
+            auto values = Fetch(*attr, time);
+            if (!values) return {};
+            const auto domain = MetadataToken(*attr, "interpolation").value_or("vertex");
+            return FetchedPrimvar{.Name = std::string{name}, .Interpolation = InterpolationOf(domain), .ElementSize = 1u, .Values = std::move(*values), .Varying = domain == "varying"};
         };
         if (kind == MeshKind::Polygons) {
             job.Counts = GetArray<int32_t>(prim, "faceVertexCounts", time);
@@ -586,43 +592,63 @@ struct Reader {
                     job.NormalOffsets = GetArray<Float2>(prim, "mesheditor:normalOffsets", time);
                     job.AuthoredNormals = Read<bool>(prim, "mesheditor:authoredNormals", true);
                 } else {
-                    read_normals();
+                    job.Normals = field("normals");
                     mesh.Faceted = !job.Normals;
                 }
             }
-            // Assign one slot per materialBind subset to preserve face order and independent bindings.
-            ReadSubsets(prim, node, [&](Prim child) {
-                if (IsElementSet(child)) {
-                    const auto element = TokenOf(child, "elementType", "face");
-                    if (auto values = GetArray<int32_t>(child, "indices", time)) {
-                        job.ElementSets.push_back({PrimIdentifier(child), element == "point" ? SourceDomain::Vertex : element == "edge" ? SourceDomain::Edge :
-                                                                                                                                          SourceDomain::Face,
-                                                   std::move(*values)});
-                    }
-                    return;
-                }
-                if (TokenOf(child, "elementType", "face") != "face" || TokenOf(child, "familyName") != "materialBind") return;
-                auto faces = GetArray<int32_t>(child, "indices", time);
-                if (!faces) return;
-                mesh.Slots.push_back(ReadSubsetSlot(child, double_sided));
-                mesh.SubsetNames.push_back(PrimIdentifier(child));
-                job.SubsetFaces.emplace_back(uint32_t(mesh.Slots.size() - 1u), std::move(*faces));
-            });
         } else {
-            read_normals();
-            job.Counts = GetArray<int32_t>(prim, "curveVertexCounts", time);
-            if (kind == MeshKind::Lines) {
-                job.Periodic = TokenOf(prim, "wrap", "nonperiodic") == "periodic";
-                if (!job.Counts) {
+            job.Normals = field("normals");
+            job.Widths = field("widths");
+            if (kind == MeshKind::Points) job.Ids = GetArray<int64_t>(prim, "ids", time);
+            else {
+                job.Counts = GetArray<int32_t>(prim, "curveVertexCounts", time);
+                if (TypeName(prim) == "HermiteCurves") {
+                    job.Basis = PointBasis::Hermite;
+                    job.Tangents = GetArray<Float3>(prim, "tangents", time);
+                } else {
+                    const auto wrap = TokenOf(prim, "wrap", "nonperiodic");
+                    job.Wrap = wrap == "periodic" ? CurveWrap::Periodic : wrap == "pinned" ? CurveWrap::Pinned :
+                                                                                             CurveWrap::Open;
+                    const auto type = TokenOf(prim, "type", "cubic");
+                    const auto basis = TokenOf(prim, "basis", "bezier");
+                    if (type == "linear") job.Basis = PointBasis::Linear;
+                    else if (type == "cubic") {
+                        if (basis == "bezier") job.Basis = PointBasis::Bezier;
+                        if (basis == "bspline") job.Basis = PointBasis::BSpline;
+                        if (basis == "catmullRom") job.Basis = PointBasis::CatmullRom;
+                    }
+                    if (wrap != "nonperiodic" && wrap != "periodic" && wrap != "pinned") job.Basis = PointBasis::Points;
+                }
+                if (!job.Counts || job.Basis == PointBasis::Points) {
                     Out.Meshes.pop_back();
-                    Problem("BasisCurves without curveVertexCounts are left out");
+                    Problem(std::format("{} has missing curve counts or an unsupported curve type, basis or wrap", path));
                     return false;
                 }
             }
         }
+        // Assign one slot per materialBind subset to preserve element order and independent bindings.
+        ReadSubsets(prim, node, [&](Prim child) {
+            if (IsElementSet(child)) {
+                const auto element = TokenOf(child, "elementType", "face");
+                if (auto values = GetArray<int32_t>(child, "indices", time)) {
+                    job.ElementSets.push_back({PrimIdentifier(child), element == "point" ? SourceDomain::Vertex : element == "edge" ? SourceDomain::Edge :
+                                                                                                                                      SourceDomain::Face,
+                                               std::move(*values)});
+                }
+                return;
+            }
+            if (TokenOf(child, "elementType", "face") != (kind == MeshKind::Polygons ? "face" : kind == MeshKind::Points ? "point" :
+                                                                                                                           "curve") ||
+                TokenOf(child, "familyName") != "materialBind") return;
+            auto faces = GetArray<int32_t>(child, "indices", time);
+            if (!faces) return;
+            mesh.Slots.push_back(ReadSubsetSlot(child, double_sided));
+            mesh.SubsetNames.push_back(PrimIdentifier(child));
+            job.SubsetFaces.emplace_back(uint32_t(mesh.Slots.size() - 1u), std::move(*faces));
+        });
         ReadGprimColors(job, primvars, mesh.Slots, time);
         for (const auto &primvar : primvars) {
-            if (primvar.Name == "normals" || primvar.Name == "displayColor" || primvar.Name == "displayOpacity") continue;
+            if ((kind != MeshKind::Polygons && primvar.Name == "widths") || primvar.Name == "normals" || primvar.Name == "displayColor" || primvar.Name == "displayOpacity") continue;
             if (primvar.Name.starts_with("skel:")) continue;
             if (auto fetched = FetchPrimvar(primvar, time)) job.Primvars.push_back(std::move(*fetched));
             else if (const auto storage = TypeOf(primvar.Value).Type; storage != UsdStorageString && storage != UsdStorageToken) Problem(std::format("Primvars of type {} are left out", TypeName(primvar.Value)));
@@ -1004,12 +1030,6 @@ struct Reader {
                     const auto attribute = AttributeOf(prim, name);
                     return attribute && HasTimeSamplesOrSpline(*attribute, Timing);
                 })) Problem(std::format("Time-varying shape parameters on {} import at their default values", Path(prim)));
-        } else if (type != "Mesh" && std::holds_alternative<uint32_t>(content)) {
-            const auto cached = [&](std::string_view name) {
-                const auto attribute = AttributeOf(prim, name);
-                return attribute && TimeSamples(*attribute).size() > 1u;
-            };
-            if (cached("points") || cached("normals") || cached("primvars:normals")) Problem("Time-sampled points and normals import at the first time the points are sampled, or else at the default time");
         }
         if (resampled) Problem("Spline-valued attributes are resampled at each frame of the stage's range");
     }
@@ -1050,7 +1070,7 @@ struct Reader {
         auto kept = Keep(prim, names, unread);
         // Keep material order on the materials scope outside the object hierarchy.
         if (std::ranges::any_of(names, [](std::string_view name) { return name.starts_with(MeshEditorNamespace) && name != "mesheditor:materials"; })) SoundPrims.push_back({prim, (node_here(), Stack.back().Node)});
-        const bool typed_content = type == "Xform" || type == "Skeleton" || type == "Mesh" || type == "BasisCurves" || type == "Points" || type == "Camera" || type == "PointInstancer" || std::ranges::contains(ShapeTypes, type) || std::ranges::contains(LightTypes, type);
+        const bool typed_content = type == "Xform" || type == "Skeleton" || type == "Mesh" || type == "BasisCurves" || type == "HermiteCurves" || type == "Points" || type == "Camera" || type == "PointInstancer" || std::ranges::contains(ShapeTypes, type) || std::ranges::contains(LightTypes, type);
         if (!VariantSets(prim).empty()) {
             auto path = PrototypeInstancePath(ProxyPath(Path(prim)));
             node_here();
@@ -1171,9 +1191,8 @@ struct Reader {
             visit_children = false;
         } else if (type == "Mesh") {
             unread = !ReadMesh(prim, node_here(), MeshKind::Polygons);
-        } else if (type == "BasisCurves") {
-            if (TokenOf(prim, "type", "cubic") == "linear") unread = !ReadMesh(prim, node_here(), MeshKind::Lines);
-            else Problem("Cubic BasisCurves are left out"), hold_kept = false;
+        } else if (type == "BasisCurves" || type == "HermiteCurves") {
+            unread = !ReadMesh(prim, node_here(), MeshKind::Curves);
         } else if (type == "Points") {
             unread = !ReadMesh(prim, node_here(), MeshKind::Points);
         } else if (std::ranges::contains(ShapeTypes, type)) {
@@ -1310,14 +1329,61 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
             if (ends.size() % 2u || std::ranges::any_of(ends, [&](int32_t v) { return v < 0 || uint32_t(v) >= point_count; })) return std::unexpected{"has a loose edge past its points"};
             for (size_t k = 0; k < ends.size(); k += 2u) data.Edges.push_back({uint32_t(ends[k]), uint32_t(ends[k + 1u])});
         }
-    } else if (mesh.Kind == MeshKind::Lines) {
-        uint32_t first = 0;
-        for (const auto count : job.Counts->Elements) {
-            if (count < 0 || first + uint32_t(count) > point_count) return std::unexpected{"has curveVertexCounts past its points"};
-            for (uint32_t k = 1; k < uint32_t(count); ++k) data.Edges.push_back({first + k - 1u, first + k});
-            if (job.Periodic && count > 2) data.Edges.push_back({first + uint32_t(count) - 1u, first});
-            first += uint32_t(count);
+    } else {
+        PointBuilder builder;
+        auto &g = builder.Geometry;
+        if (auto made = builder.Topology(job.Basis, job.Wrap, point_count, job.Counts ? job.Counts->Elements : std::span<const int32_t>{}); !made) return made;
+        if (job.Ids) {
+            if (job.Ids->Elements.size() != point_count) return std::unexpected{"requires one id per point"};
+            g.Ids = builder.Allocate<uvec2>(point_count);
+            std::ranges::transform(job.Ids->Elements, builder.At<uvec2>(g.Ids), [](auto id) { return std::bit_cast<uvec2>(id); });
         }
+        if (g.Basis == PointBasis::Hermite) {
+            if (!job.Tangents || job.Tangents->Elements.size() != point_count) return std::unexpected{"requires one Hermite tangent per control"};
+            g.Tangents = builder.Allocate<vec3>(point_count);
+            std::ranges::transform(job.Tangents->Elements, builder.At<vec3>(g.Tangents), [&](auto t) { return C.Point(t); });
+        }
+        const auto read = [&](const auto &value, PointField &field, auto convert) -> std::expected<void, std::string> {
+            if (!value) return {};
+            using T = decltype(convert(*value, 0));
+            const auto &p = *value;
+            if (p.Interpolation == Interpolation::FaceVarying || p.ElementSize != 1 || p.Values.Components != sizeof(T) / 4) return std::unexpected{"has invalid layout for " + p.Name};
+            field.Domain = p.Varying ? PointDomain::Varying : PointDomain(p.Interpolation);
+            const auto expected = PointFieldSize(field.Domain, g);
+            const auto count = p.Values.Count();
+            if ((p.Indices ? p.Indices->Elements.size() : count) != expected) return std::unexpected{std::format("requires {} entries for {}", expected, p.Name)};
+            if (p.Indices) {
+                if (std::ranges::any_of(p.Indices->Elements, [count](int32_t i) { return i < 0 || size_t(i) >= count; })) return std::unexpected{"has invalid indices for " + p.Name};
+                field.Indices = builder.Append<int32_t>(p.Indices->Elements);
+            }
+            field.Offset = builder.Allocate<T>(count);
+            field.Count = uint32_t(count);
+            auto dst = builder.At<T>(field.Offset);
+            for (uint32_t i = 0; i < count; ++i) {
+                dst[i] = convert(p, i);
+                if constexpr (std::is_same_v<T, float>) {
+                    if (!std::isfinite(dst[i]) || dst[i] < 0) return std::unexpected{"has invalid " + p.Name};
+                }
+            }
+            return {};
+        };
+        if (auto ok = read(job.Normals, g.Orientation, [&](const auto &p, auto i) { return C.Direction(Float3{Component(p, i, 0), Component(p, i, 1), Component(p, i, 2)}); }); !ok) return ok;
+        if (job.DisplayVertexColors) {
+            for (const auto &p : job.Primvars) {
+                if (p.Name == "displayColor") {
+                    if (auto ok = read(&p, g.Color, [](const auto &p, auto i) { return vec3{float(Component(p, i, 0)), float(Component(p, i, 1)), float(Component(p, i, 2))}; }); !ok) return ok;
+                }
+                if (p.Name == "displayOpacity") {
+                    if (auto ok = read(&p, g.Opacity, [](const auto &p, auto i) { return float(Component(p, i, 0)); }); !ok) return ok;
+                    if (std::ranges::any_of(std::span{builder.At<float>(g.Opacity.Offset), g.Opacity.Count}, [](float a) { return a < 1; }))
+                        for (auto &slot : mesh.Slots) slot.Translucent = true;
+                }
+            }
+            std::erase_if(job.Primvars, [](const auto &p) { return p.Name == "displayColor" || p.Name == "displayOpacity"; });
+            job.DisplayVertexColors = false;
+        }
+        if (auto ok = read(job.Widths, g.Radius, [&](const auto &p, auto i) { return float(Component(p, i, 0) * C.Scale * .5); }); !ok) return ok;
+        mesh.Attrs.PointData = builder.Finish();
     }
     const auto source_corner = [&](uint32_t f, uint32_t k) {
         const auto n = face_starts[f + 1] - face_starts[f];
@@ -1382,7 +1448,7 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
         mesh.Attrs.Shading = std::move(shading);
     }
     const auto direction = [&](const FetchedPrimvar &p, size_t v) { return C.Direction(Float3{Component(p, v, 0), Component(p, v, 1), Component(p, v, 2)}); };
-    if (job.Normals && components(*job.Normals) == 3u) {
+    if (polygons && job.Normals && components(*job.Normals) == 3u) {
         if (const auto layout = valid_layout(*job.Normals)) {
             auto &normals = mesh.Attrs.Normals.emplace(std::vector<vec3>(layout->Count), layout->Domain);
             expand(*job.Normals, *layout, [&](uint32_t e, size_t v) {
@@ -1546,10 +1612,16 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
     }
 
     if (!job.SubsetFaces.empty()) {
-        mesh.FaceSlots.assign(face_count, 0u);
+        const PointView shape{mesh.Attrs.PointData};
+        mesh.FaceSlots.assign(polygons ? face_count : point_count, 0u);
         for (const auto &[slot, faces] : job.SubsetFaces) {
             for (const auto face : faces.Elements) {
-                if (face >= 0 && uint32_t(face) < face_count) mesh.FaceSlots[face] = slot;
+                if (face < 0) continue;
+                if (shape && shape->Basis != PointBasis::Points) {
+                    if (uint32_t(face) >= shape->Curves) continue;
+                    const auto s = shape.Strands()[face];
+                    std::fill_n(mesh.FaceSlots.begin() + s.First, s.Count, slot);
+                } else if (size_t(face) < mesh.FaceSlots.size()) mesh.FaceSlots[face] = slot;
             }
         }
     }
@@ -1664,7 +1736,11 @@ std::expected<SceneMesh, std::string> SampleMesh(const Stage &stage, std::string
         ++end;
     }
     reader.Out.Nodes.emplace_back();
-    if (reader.Chain.empty() || TypeName(reader.Chain.back()) != "Mesh" || !reader.ReadMesh(reader.Chain.back(), reader.Out.Nodes.front(), MeshKind::Polygons)) return std::unexpected{"Expected a mesh with points"};
+    if (reader.Chain.empty()) return std::unexpected{"Missing geometry prim"};
+    const auto type = TypeName(reader.Chain.back());
+    const auto kind = type == "Mesh" ? MeshKind::Polygons : type == "Points" ? MeshKind::Points :
+                                                                               MeshKind::Curves;
+    if ((kind == MeshKind::Curves && type != "BasisCurves" && type != "HermiteCurves") || !reader.ReadMesh(reader.Chain.back(), reader.Out.Nodes.front(), kind)) return std::unexpected{"Expected a point-based prim"};
     auto &mesh = reader.Out.Meshes.front();
     if (auto ok = Convert(reader.Jobs.front(), mesh, reader.C); !ok && !ok.error().starts_with("leaves out")) return std::unexpected{ok.error()};
     return std::move(mesh);

@@ -27,6 +27,7 @@ MeshRecord BuildMeshRecord(const GpuBuffers &buffers, const MeshStore &meshes, u
         .MorphShadingAuthored = record.MorphShadingAuthored ? 1u : 0u,
         .PrimitiveMaterialOffset = OffsetOrInvalid(record.PrimitiveMaterials),
         .Layers = meshes.Layers(store_id),
+        .PointData = meshes.PointBinding(record),
     };
 }
 

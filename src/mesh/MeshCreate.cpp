@@ -313,6 +313,18 @@ std::optional<SourceRefresh> RefreshMeshSource(state::Registry &r, uint32_t id, 
     const auto &record = store.Get(id);
     const auto &a = store.Arenas();
     auto &data = source.Data;
+    const auto refresh_positions = [&] {
+        if (std::ranges::equal(a.Vertices.Get(record.Vertices), data.Positions, {}, &Vertex::Position)) return false;
+        const auto dst = a.Vertices.Buffer.GetMutableSpan<Vertex>(a.Vertices.Dense(record.Vertices));
+        for (size_t i = 0; i < dst.size(); ++i) dst[i].Position = data.Positions[i];
+        return true;
+    };
+    if (record.PointData.Count && record.PrimitiveMaterials.Count <= 1 && source.Primitives.MaterialIndices.size() <= 1 && source.Attrs.PointData.size() == record.PointData.Count && data.Positions.size() == mesh.VertexCount() &&
+        source.Attrs.Custom.empty() && !source.Attrs.Colors0 && !record.VertexColors.Count) {
+        const bool changed = !std::ranges::equal(a.PointData.Get(record.PointData), source.Attrs.PointData);
+        if (changed) std::ranges::copy(source.Attrs.PointData, a.PointData.Buffer.GetMutableSpan<uint32_t>(record.PointData).begin());
+        return SourceRefresh{refresh_positions() || changed, false};
+    }
     if (!data.FaceCount() || source.Weld || !data.Edges.empty() || !record.FacePrimitivesReady ||
         data.FaceCount() != mesh.FaceCount() || data.Positions.size() != mesh.VertexCount() ||
         data.FaceCorners.size() != mesh.HalfEdgeCount() || !(a.FaceCorners.Set(record.FaceCorners).Flags & 1u) ||
@@ -324,12 +336,7 @@ std::optional<SourceRefresh> RefreshMeshSource(state::Registry &r, uint32_t id, 
     for (uint32_t f = 0; f < data.FaceCount(); ++f)
         if (connectivity.FaceRange(f).x != data.FaceStart(f)) return {};
 
-    const auto vertices = a.Vertices.Get(record.Vertices);
-    const bool moved = !std::ranges::equal(vertices, data.Positions, {}, &Vertex::Position);
-    if (moved) {
-        const auto dst = a.Vertices.Buffer.GetMutableSpan<Vertex>(a.Vertices.Dense(record.Vertices));
-        for (size_t i = 0; i < dst.size(); ++i) dst[i].Position = data.Positions[i];
-    }
+    const bool moved = refresh_positions();
     auto prepared = PrepareMeshSources(data, source.Attrs);
     std::vector<uint32_t> removed;
     store.ForEachNamedAttribute(id, [&](uint32_t i, const NamedAttribute &attr) {
