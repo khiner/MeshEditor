@@ -13,6 +13,15 @@
 #include "selection/SelectionState.h"
 #include "viewport/InteractionComponents.h"
 
+bool CanEnterInteractionMode(const state::Registry &r, InteractionMode mode, bool active_is_armature) {
+    switch (mode) {
+        case InteractionMode::Object: return true;
+        case InteractionMode::Edit: return active_is_armature || r.get<const SelectionFlags>(state::Document).AllMeshes;
+        case InteractionMode::Excite: return !r.view<const SoundVertices>().empty();
+        case InteractionMode::Pose: return active_is_armature;
+    }
+}
+
 bool SetInteractionMode(state::Registry &r, InteractionMode mode) {
     const auto current_mode = r.get<const Interaction>(state::Document).Mode;
     if (current_mode == mode) return false;
@@ -20,9 +29,7 @@ bool SetInteractionMode(state::Registry &r, InteractionMode mode) {
     const auto active_entity = FindActiveEntity(r);
     const auto active_arm = active_entity != state::Null ? FindArmatureObject(r, active_entity) : state::Null;
     const bool active_is_armature = active_arm != state::Null;
-    const auto &flags = r.get<const SelectionFlags>(state::Document);
-    if (mode == InteractionMode::Edit && !flags.AllMeshes && !active_is_armature) return false;
-    if (mode == InteractionMode::Pose && !active_is_armature) return false;
+    if (!CanEnterInteractionMode(r, mode, active_is_armature)) return false;
 
     r.clear<VertexForce>();
     auto &meshes = r.Resources.get<MeshStore>();
@@ -62,7 +69,7 @@ bool SetInteractionMode(state::Registry &r, InteractionMode mode) {
         // Preserve existing selections across element mode conversion.
         if (const auto edit_element = r.get<const EditMode>(state::Document).Value; edit_element != Element::None) {
             std::vector<state::Entity> taking;
-            for (const auto mesh_entity : flags.Meshes) {
+            for (const auto mesh_entity : r.get<const SelectionFlags>(state::Document).Meshes) {
                 if (r.all_of<MeshElementSelection>(mesh_entity)) {
                     const auto id = *DrawnStoreId(r, mesh_entity);
                     if (meshes.Get(id).SelectionSummary.Count && meshes.GetSelectionSummary(id).Mode != edit_element) converting.push_back(mesh_entity);

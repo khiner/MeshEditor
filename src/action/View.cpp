@@ -1,4 +1,5 @@
 #include "action/View.h"
+#include "Field.h"
 #include "TransformMath.h"
 #include "Variant.h"
 #include "action/Bone.h"
@@ -57,10 +58,10 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const SetInteractionMode &a) { ::SetInteractionMode(r, a.Mode); },
             [&](CycleInteractionMode) {
                 const auto interaction_mode = r.get<const Interaction>(state::Document).Mode;
-                const auto &enabled_modes = r.get<const EnabledInteractionModes>(state::Document).Value;
-                auto it = find(enabled_modes, interaction_mode);
-                for (size_t i = 0; i < enabled_modes.size(); ++i) {
-                    if (++it == enabled_modes.end()) it = enabled_modes.begin();
+                constexpr auto &modes = field::EnumValues<InteractionMode>;
+                auto it = find(modes, interaction_mode);
+                for (size_t i = 0; i < modes.size(); ++i) {
+                    if (++it == modes.end()) it = modes.begin();
                     if (::SetInteractionMode(r, *it)) break;
                 }
             },

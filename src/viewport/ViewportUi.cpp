@@ -848,10 +848,10 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
         PushStyleVar(ImGuiStyleVar_WindowPadding, {8, 8});
         if (BeginPopup("##InteractionModes")) {
             frame.OverlayControlsHovered = true;
-            const auto &modes = r.get<const EnabledInteractionModes>(state::Document).Value;
+            constexpr auto &modes = field::EnumValues<InteractionMode>;
             const float row_width = std::ranges::max(modes | std::views::transform(mode_width));
             for (const auto mode : modes) {
-                if ((mode == InteractionMode::Edit && !flags.AllMeshes && !scope.Armature) || (mode == InteractionMode::Pose && !scope.Armature)) continue;
+                if (!CanEnterInteractionMode(r, mode, scope.Armature)) continue;
                 PushID(int(mode));
                 if (Selectable("##Mode", mode == scope.Mode, 0, {row_width, header_button_size.y}) && mode != scope.Mode) action::Emit(action::view::SetInteractionMode{.Mode = mode});
                 draw_mode(GetItemRectMin(), mode);

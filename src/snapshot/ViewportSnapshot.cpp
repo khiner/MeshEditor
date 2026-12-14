@@ -27,7 +27,7 @@ void RegisterViewport(Tables &tables) {
         TypeList<ViewportTheme, InterfaceTheme, Interaction, EditMode, AnisotropicFilter, TransformGizmoState, ViewportScene, PlacementSelection>{},
         Concat(TypeList<ActiveViewport, ActionInputs>{}, ViewValues{}),
         TypeList<
-            Viewport, EnabledInteractionModes, AdditiveBoxSelectBaseline, ExciteSelectionBaseline,
+            Viewport, AdditiveBoxSelectBaseline, ExciteSelectionBaseline,
             PendingBoxSelect, PendingViewSetup, BoxSelectState,
             GizmoInteraction, PendingTransform, StartPivot, StartScreenTransform, StartTransform, StartBoneLength, StartBoneDelta, action::DragFieldStart,
             TransformRoots, EditPrimaries, SelectionFlags, SelectedKeyframes, OutlinerRows>{}

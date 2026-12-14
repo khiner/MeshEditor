@@ -65,7 +65,6 @@
 #include "viewport/ViewportChanges.h"
 #include "viewport/ViewportComponents.h"
 #include "viewport/ViewportEvents.h"
-#include "viewport/ViewportOps.h"
 
 #include <format>
 
@@ -774,26 +773,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         ApplyCompletedModalSolves(r, pass);
     }
 
-    { // Selection can change the interaction mode.
-        const auto interaction_mode = r.get<const Interaction>(state::Document).Mode;
-        auto &enabled_modes = r.edit<EnabledInteractionModes>(state::Document).Value;
-        if (r.view<const SoundVertices>().empty()) {
-            if (interaction_mode == InteractionMode::Excite) SetInteractionMode(r, *enabled_modes.begin());
-            enabled_modes.erase(InteractionMode::Excite);
-        } else if (!sound_vertex_changes.Vertices.empty()) {
-            enabled_modes.insert(InteractionMode::Excite);
-            if (interaction_mode == InteractionMode::Excite) {
-                for (const auto e : sound_vertex_changes.Vertices) {
-                    if (const auto *geometry = r.valid(e) ? r.try_get<const ObjectGeometry>(e) : nullptr) dirty_sound_selection_meshes.insert(geometry->Entity);
-                }
-                request();
-            } else if (!r.DocumentReadOnly) {
-                // Show new sound vertices in Excite mode and preserve the previous mode on restore.
-                SetInteractionMode(r, InteractionMode::Excite);
-            }
-        }
-    }
-
     {
         const auto &selected_tracker = selection_changes.Selected;
         const auto &active_tracker = selection_changes.ActiveObject;
@@ -877,9 +856,9 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         }
         if (const auto *ev = r.try_get<VertexForce>(object_entity)) orbit_to_active(object_entity, Element::Vertex, ev->Vertex, false);
     }
-    for (const auto object_entity : sound_vertex_changes.Updated) {
-        if (interaction_mode == InteractionMode::Excite) {
-            if (const auto *inst = r.try_get<const ObjectGeometry>(object_entity)) dirty_sound_selection_meshes.insert(inst->Entity);
+    if (interaction_mode == InteractionMode::Excite) {
+        for (const auto e : sound_vertex_changes.Vertices) {
+            if (const auto *geometry = r.try_get<const ObjectGeometry>(e)) dirty_sound_selection_meshes.insert(geometry->Entity);
         }
     }
     if (!render_changes.CameraLens.empty()) {
@@ -1291,8 +1270,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     mesh.TetMesh.bind(r).on<TetBuffers>(On::Create | On::Update | On::Destroy);
     mesh.NewBufferEntity.bind(r).on<EvaluatedMesh>(On::Create).on<VertexStoreId>(On::Create);
     auto &sound_vertices = r.Resources.emplace<SoundVertexChanges>();
-    sound_vertices.Vertices.bind(r).on<SoundVertices>(On::Create | On::Destroy);
-    sound_vertices.Updated.bind(r).on<SoundVertices>(On::Update);
+    sound_vertices.Vertices.bind(r).on<SoundVertices>(On::Create | On::Update | On::Destroy);
     sound_vertices.VertexForce.bind(r).on<VertexForce>(On::Create | On::Destroy);
     auto &render = r.Resources.emplace<RenderChanges>();
     render.InstanceVisibility.bind(r).on<ObjectGeometry>(On::Create | On::Update | On::Destroy).on<Hidden>(On::Create | On::Destroy);

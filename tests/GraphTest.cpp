@@ -1177,15 +1177,13 @@ state::Entity Mechanism(GraphFixture &f) {
     modes.Shapes = {{{1, 0, 0}}};
     modes.Positions = {{-1, -1, -1}};
     modes.Vertices = {0};
-    // New sound vertices enter Excite mode on first assignment and receive marks on subsequent assignments.
     for (const auto object : {a, b}) {
         f.R.emplace<ModalModes>(object, modes);
         f.R.emplace<SoundVerticesModel>(object, SoundVerticesModel::Modal);
         f.R.emplace<ModalGain>(object);
-        f.Commit("Bind mechanism domains");
-        expect(f.R.get<const Interaction>(state::Document).Mode == InteractionMode::Excite);
-        expect(f.Store().GetSelectedElements(f.Output(f.R.get<const ObjectGeometry>(object).Entity), Element::Vertex).Count() == 1u);
     }
+    f.Commit("Bind mechanism domains");
+    f.Do(action::view::SetInteractionMode{InteractionMode::Excite});
     return root;
 }
 state::Entity ImportedRig(GraphFixture &f) {
