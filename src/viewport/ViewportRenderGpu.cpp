@@ -1527,7 +1527,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         }
         if (phase == RenderPhase::BlurResolve) {
             main.MotionBlurResolve.Bind(encoder);
-            const MotionBlurResolvePushConstants resolve_pc{.AccumSamplerSlot = samplers.MotionBlurOutput, .InvSteps = 1.f / float(MotionBlurSteps(settings))};
+            const MotionBlurResolvePushConstants resolve_pc{.AccumSamplerSlot = samplers.MotionBlurOutput, .InvSteps = 1.f / float(EffectiveMotionBlur(settings).Method == MotionBlurMethod::Fast ? 2u : MotionBlurSteps(settings))};
             encode::SetPushConstants(encoder, resolve_pc);
             draw_quad();
         }
@@ -2373,11 +2373,11 @@ void DrawVertexBlocks(
     }
 }
 
-void RecordRenderCommandBuffer(state::Registry &r, state::Entity viewport, mtl::Command &command, RenderPhase phase) {
+void RecordRenderCommandBuffer(state::Registry &r, state::Entity viewport, mtl::Command &command, RenderPhase phase, uint32_t sample) {
     const mtl::AutoreleaseScope native_scope;
     profile::BeginRecording();
     mtl::PassChain chain{command, profile::RecordingTimer()};
-    RecordPhase(r, viewport, chain, GatherPrelude(r, phase == RenderPhase::BlurFast), phase, 0);
+    RecordPhase(r, viewport, chain, GatherPrelude(r, phase == RenderPhase::BlurFast), phase, GpuBuffers::SceneViewUboOffset(sample));
     profile::EndRecording();
 }
 
@@ -2780,9 +2780,7 @@ void FinalizeAuthoredShading(state::Registry &r, mtl::ComputeChain &chain) {
     const auto authored = r.view<const AuthoredCornerNormals>() | std::ranges::to<std::vector>();
     for (const auto entity : authored) {
         const auto &pending = r.get<const AuthoredCornerNormals>(entity);
-        const auto mesh = GetMesh(r, entity);
-        if (!pending.Offsets.empty()) meshes.SetCustomCornerNormals(mesh.GetStoreId(), pending.Offsets);
-        else EncodeAuthoredCornerNormals(meshes, mesh, pending.Corners);
+        ApplyCornerNormals(meshes, GetMesh(r, entity), pending.Corners, pending.Offsets);
     }
     UpdateAuthoredMorphShading(r, chain, authored);
     for (const auto entity : authored) r.remove<AuthoredCornerNormals>(entity);

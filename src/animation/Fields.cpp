@@ -2,6 +2,7 @@
 #include "action/Dispatch.h"
 
 #include "animation/MorphWeights.h"
+#include "graph/Graph.h"
 #include "object/ObjectOps.h"
 #include "render/GpuBufferOps.h"
 #include "render/GpuBuffers.h"
@@ -11,7 +12,7 @@
 
 namespace animation {
 namespace {
-using ChannelComponents = TypeList<PosedLocal, BoneDelta, Perspective, Orthographic, SceneLight, ImageLight, Visibility>;
+using ChannelComponents = TypeList<PosedLocal, BoneDelta, Perspective, Orthographic, SceneLight, ImageLight, Visibility, graph::GeometryCache>;
 
 bool ForChannelComponent(state::TypeKey key, auto &&f) {
     return [&]<typename... Cs>(TypeList<Cs...>) {
@@ -54,6 +55,7 @@ std::string FieldLabel(const ChannelTarget &target) {
 
 bool ReadField(const state::Registry &r, state::Entity e, const ChannelTarget &target, std::span<float> out) {
     if (out.size() != target.Count) return false;
+    if (target.Component == state::Key<graph::GeometryCache>() && target.Offset != offsetof(graph::GeometryCache, SourceTime)) return false;
     const auto bytes = target.Count * sizeof(float);
     if (target.Component == state::Key<Material>()) {
         const auto *material = r.try_get<const Material>(e);

@@ -16,57 +16,25 @@
 namespace usd {
 namespace {
 enum class Crate : uint8_t {
-    Bool = 1,
-    UChar,
-    Int,
-    UInt,
-    Int64,
-    UInt64,
-    Half,
-    Float,
-    Double,
-    String,
-    Token,
-    AssetPath,
-    Matrix2d,
-    Matrix3d,
-    Matrix4d,
-    Quatd,
-    Quatf,
-    Quath,
-    Vec2d,
-    Vec2f,
-    Vec2h,
-    Vec2i,
-    Vec3d,
-    Vec3f,
-    Vec3h,
-    Vec3i,
-    Vec4d,
-    Vec4f,
-    Vec4h,
-    Vec4i,
-    Dictionary,
-    TokenListOp,
+#define USD_CRATE_TYPE(tag, name, code, ...) tag = code,
+    USD_STORAGE_TYPES(USD_CRATE_TYPE, USD_CRATE_TYPE)
+#undef USD_CRATE_TYPE
+        TokenListOp = 32,
     StringListOp,
     PathListOp,
     ReferenceListOp,
-    TokenVector = 41,
-    Specifier,
+    Int64ListOp = 37,
+    Specifier = 42,
     Variability = 44,
     VariantSelectionMap,
     TimeSamples,
     DoubleVector = 48,
-    ValueBlock = 51,
-    TimeCode = 56,
-    PathExpression,
 };
 
 constexpr std::array<Crate, UsdStorageUnsupported + 1> Crates{
-    Crate::Bool, Crate::UChar, Crate::Int, Crate::UInt, Crate::Int64, Crate::UInt64, Crate::Half, Crate::Float, Crate::Double, Crate::TimeCode,
-    Crate::Vec2i, Crate::Vec3i, Crate::Vec4i, Crate::Vec2h, Crate::Vec3h, Crate::Vec4h, Crate::Vec2f, Crate::Vec3f, Crate::Vec4f, Crate::Vec2d, Crate::Vec3d, Crate::Vec4d,
-    Crate::Quath, Crate::Quatf, Crate::Quatd, Crate::Matrix2d, Crate::Matrix3d, Crate::Matrix4d,
-    Crate::String, Crate::Token, Crate::TokenVector, Crate::AssetPath, Crate::PathExpression, Crate::Dictionary, Crate::ValueBlock
+#define USD_CRATE(tag, ...) Crate::tag,
+    USD_STORAGE_TYPES(USD_CRATE, USD_CRATE)
+#undef USD_CRATE
 };
 
 constexpr uint64_t ArrayBit = 1ull << 63u, InlinedBit = 1ull << 62u, CompressedBit = 1ull << 61u;
@@ -248,13 +216,13 @@ struct Writer {
         const auto at = Out.Tell();
         Out.Put(uint64_t(texts.size()));
         for (const auto &t : texts) Out.Put(Token(t));
-        return Rep(Crate::TokenVector, at);
+        return Rep(Crate::TokenList, at);
     }
     uint64_t TokenVector(std::span<const uint32_t> specs) {
         const auto at = Out.Tell();
         Out.Put(uint64_t(specs.size()));
         for (const auto s : specs) Out.Put(Token(L.Specs[s].Name));
-        return Rep(Crate::TokenVector, at);
+        return Rep(Crate::TokenList, at);
     }
     void ListHeader(bool explicit_items, bool any) { Out.Put(uint8_t((explicit_items ? 1u : 0u) | (any ? (explicit_items ? 2u : 32u) : 0u))); }
     uint64_t PathListOp(std::span<const std::string> paths) {
@@ -297,22 +265,22 @@ struct Writer {
         candidates.emplace_back(kind, bytes, rep);
         return rep;
     }
-    uint64_t Elements(Storage type, size_t count, std::span<const std::byte> bytes) {
-        if ((type != UsdStorageInt && type != UsdStorageUInt) || count < MinCompressedCount || count > MaxCompressedCount) {
+    uint64_t Elements(Storage type, size_t count, std::span<const std::byte> bytes, bool spooled) {
+        if (spooled || (type != UsdStorageInt && type != UsdStorageUInt) || count < MinCompressedCount || count > MaxCompressedCount) {
             Out.Array(bytes);
             return 0;
         }
         Out.Sized(CompressInts({reinterpret_cast<const int32_t *>(bytes.data()), count}));
         return CompressedBit;
     }
-    uint64_t FlatArray(Storage storage, size_t count, std::span<const std::byte> bytes) {
+    uint64_t FlatArray(Storage storage, size_t count, std::span<const std::byte> bytes, bool spooled = false) {
         const auto type = Crates[storage];
         if (count == 0) return Rep(type, 0, false, true);
         return Once(Rep(type, 0, false, true), bytes, [&] {
             Out.Align(8);
             const auto at = Out.Tell();
             Out.Put(uint64_t(count));
-            return Rep(type, at, false, true) | Elements(storage, count, bytes);
+            return Rep(type, at, false, true) | Elements(storage, count, bytes, spooled);
         });
     }
     uint64_t Pack(const Value &v) {
@@ -322,12 +290,12 @@ struct Writer {
             return Dictionary(v.Entries);
         }
         if (v.Type == UsdStorageTokenList) return TokenVector(v.Texts);
-        if (v.Type == UsdStorageUnsupported) return Rep(Crate::ValueBlock, 0, true);
+        if (v.Type == UsdStorageUnsupported) return Rep(type, 0, true);
         if (v.Type == UsdStorageTimeCode) Minor = std::max<uint8_t>(Minor, 9);
         if (v.Type == UsdStoragePathExpression) Minor = std::max<uint8_t>(Minor, 10);
-        const bool text = v.Type == UsdStorageString || v.Type == UsdStorageToken || v.Type == UsdStorageAsset || v.Type == UsdStoragePathExpression;
+        const auto size = ElementSize(v.Type);
         if (v.IsArray) {
-            if (!text) return FlatArray(v.Type, v.Bytes.size() / size_t(v.Type == UsdStorageTimeCode ? 8 : UsdStorageSize(v.Type)), v.Bytes);
+            if (size) return FlatArray(v.Type, v.Bytes.size() / size, v.Bytes);
             if (v.Texts.empty()) return Rep(type, 0, false, true);
             Out.Align(8);
             const auto at = Out.Tell();
@@ -336,7 +304,7 @@ struct Writer {
             for (const auto &t : v.Texts) Out.Put(v.Type == UsdStorageToken ? Token(t) : String(t));
             return Rep(type, at, false, true);
         }
-        if (text) {
+        if (!size) {
             if (v.Type == UsdStorageString) return Rep(type, String(v.Texts.front()), true);
             if (v.Type == UsdStoragePathExpression) {
                 const auto at = Out.Tell();
@@ -357,7 +325,7 @@ struct Writer {
             return Rep(type, at);
         });
     }
-    uint64_t Pack(const ArrayValue &a) { return FlatArray(a.Type, a.Count, {a.Bytes.get(), a.Count * size_t(UsdStorageSize(a.Type))}); }
+    uint64_t Pack(const ArrayValue &a) { return FlatArray(a.Type, a.Count, {a.Bytes.get(), a.Count * size_t(UsdStorageSize(a.Type))}, a.Spooled); }
     uint64_t Pack(const Datum &d) {
         return std::visit([&](const auto &v) { return Pack(v); }, d);
     }
@@ -461,6 +429,13 @@ struct Writer {
             ListHeader(false, !spec.ApiSchemas->empty());
             if (!spec.ApiSchemas->empty()) TokenVector(*spec.ApiSchemas);
             Field("apiSchemas", Rep(Crate::TokenListOp, at));
+        }
+        if (!spec.InactiveIds.empty()) {
+            const auto at = Out.Tell();
+            ListHeader(true, true);
+            Out.Put(uint64_t(spec.InactiveIds.size()));
+            for (auto id : spec.InactiveIds) Out.Put(id);
+            Field("inactiveIds", Rep(Crate::Int64ListOp, at));
         }
         if (!spec.References.empty()) Field("references", ReferenceListOp(spec.References));
         if (!spec.VariantSets.empty()) {

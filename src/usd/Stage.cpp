@@ -31,7 +31,6 @@ std::vector<std::string> ReadStrings(auto fn, auto... args) {
     return texts;
 }
 
-size_t EventElementSize(Storage storage) { return storage == UsdStorageTimeCode ? sizeof(double) : size_t(UsdStorageSize(storage)); }
 
 struct ValueBuilder {
     Value Root{};
@@ -52,7 +51,7 @@ void ReceiveValue(void *context, UsdValueEvent event, UsdStorage storage, bool i
     value.IsArray = is_array;
     if (event == UsdValueEventElements) {
         const auto *bytes = static_cast<const std::byte *>(data);
-        if (bytes) value.Bytes.insert(value.Bytes.end(), bytes, bytes + size_t(count) * EventElementSize(storage));
+        if (bytes) value.Bytes.insert(value.Bytes.end(), bytes, bytes + size_t(count) * ElementSize(storage));
     } else {
         auto &texts = event == UsdValueEventString ? value.Texts : value.Resolved;
         texts.emplace_back(static_cast<const char *>(data), size_t(count));

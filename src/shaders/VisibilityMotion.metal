@@ -35,7 +35,13 @@ inline float4 VisibilityMotion(
         const DrawData draw = resolved.Draw;
         const Transform current = MeshletWorld(scene, draw);
         const Transform prev = MeshletWorld(previous, draw), after = MeshletWorld(next, draw);
-        const bool deformed = draw.SkinGroups != 0u || draw.MorphDeformOffset != InvalidOffset;
+        DrawData before_draw = draw, after_draw = draw;
+        if (previous.View.MeshRecordSlot != scene.View.MeshRecordSlot)
+            before_draw.VertexSlot = previous.MeshRecords(previous.View.MeshRecordSlot)[resolved.Instance.Mesh].VertexSlot;
+        if (next.View.MeshRecordSlot != scene.View.MeshRecordSlot)
+            after_draw.VertexSlot = next.MeshRecords(next.View.MeshRecordSlot)[resolved.Instance.Mesh].VertexSlot;
+        const bool deformed = draw.SkinGroups != 0u || draw.MorphDeformOffset != InvalidOffset ||
+            before_draw.VertexSlot != draw.VertexSlot || after_draw.VertexSlot != draw.VertexSlot;
         if (!deformed && SameTransform(current, prev) && SameTransform(current, after)) {
             if (pc.CameraMotion == 0u) return float4(0.0f);
         } else if (!deformed && scene.View.IsTransforming == 0u && all(abs(float3(current.S)) > 1e-20f)) {
@@ -54,8 +60,8 @@ inline float4 VisibilityMotion(
                     NonTriangleVertexId(resolved.Payloads, resolved.Meshlet, topology, resolved.LocalTriangle / 2u, quad_corner);
                 clip[i] = triangle ? MeshletPosition(scene, draw, current, vertex_id) :
                     NonTrianglePosition(scene, resolved.Payloads, draw, resolved.Meshlet, topology, resolved.LocalTriangle / 2u, quad_corner);
-                prev_position[i] = ShutterPosition(previous, draw, vertex_id);
-                next_position[i] = ShutterPosition(next, draw, vertex_id);
+                prev_position[i] = ShutterPosition(previous, before_draw, vertex_id);
+                next_position[i] = ShutterPosition(next, after_draw, vertex_id);
             }
             const float3 weights = TriangleWeights(uv * float2(scene.View.ViewportSize), clip[0], clip[1], clip[2], float2(scene.View.ViewportSize)).Value;
             prev_world = float4(PerspectiveValue(weights, prev_position[0], prev_position[1], prev_position[2]), 1.0f);

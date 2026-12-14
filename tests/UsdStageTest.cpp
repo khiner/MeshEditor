@@ -87,32 +87,6 @@ std::string Hash(std::span<const std::byte> bytes) {
     return hex;
 }
 
-// Use double for storage types without a more specific component type.
-decltype(auto) WithComponent(usd::Storage storage, auto &&f) {
-    switch (storage) {
-        case UsdStorageBool: return f.template operator()<bool>();
-        case UsdStorageUChar: return f.template operator()<uint8_t>();
-        case UsdStorageInt:
-        case UsdStorageInt2:
-        case UsdStorageInt3:
-        case UsdStorageInt4: return f.template operator()<int32_t>();
-        case UsdStorageUInt: return f.template operator()<uint32_t>();
-        case UsdStorageInt64: return f.template operator()<int64_t>();
-        case UsdStorageUInt64: return f.template operator()<uint64_t>();
-        case UsdStorageHalf:
-        case UsdStorageHalf2:
-        case UsdStorageHalf3:
-        case UsdStorageHalf4:
-        case UsdStorageQuath: return f.template operator()<usd::Half>();
-        case UsdStorageFloat:
-        case UsdStorageFloat2:
-        case UsdStorageFloat3:
-        case UsdStorageFloat4:
-        case UsdStorageQuatf: return f.template operator()<float>();
-        default: return f.template operator()<double>();
-    }
-}
-
 template<typename T> T Load(const std::byte *data) {
     T value;
     std::memcpy(&value, data, sizeof(T));
@@ -149,8 +123,7 @@ struct Dumper {
     }
 
     size_t Count(const usd::Value &value) const {
-        if (const auto size = UsdStorageSize(value.Type); size > 0) return value.Bytes.size() / size_t(size);
-        if (value.Type == UsdStorageTimeCode) return value.Bytes.size() / sizeof(double);
+        if (const auto size = usd::ElementSize(value.Type)) return value.Bytes.size() / size;
         return value.Texts.size();
     }
 
@@ -168,8 +141,8 @@ struct Dumper {
                 }
                 return resolved.empty() ? std::format("@{}@", value.Texts[i]) : std::format("@{}@ {}", value.Texts[i], resolved);
             }
-            default: return WithComponent(value.Type, [&]<typename T>() {
-                const size_t n = value.Type == UsdStorageTimeCode ? 1u : size_t(UsdStorageSize(value.Type)) / sizeof(T);
+            default: return usd::WithComponent(value.Type, [&]<typename T>() {
+                const size_t n = usd::ElementSize(value.Type) / sizeof(T);
                 std::string text;
                 for (size_t c = 0; c < n; ++c) {
                     if (c > 0) text += ' ';
@@ -186,7 +159,7 @@ struct Dumper {
     std::string ArrayHash(const usd::Value &value) const {
         if (value.Texts.empty() || value.Type == UsdStorageTimeCode) {
             auto bytes = value.Bytes;
-            WithComponent(value.Type, [&]<typename T>() {
+            usd::WithComponent(value.Type, [&]<typename T>() {
                 if constexpr (!std::integral<T>) {
                     for (size_t at = 0; at + sizeof(T) <= bytes.size(); at += sizeof(T)) {
                         const T x = Load<T>(bytes.data() + at) + T(0);
@@ -481,10 +454,8 @@ std::vector<Entry> Manifest() {
     return entries;
 }
 
-// Exclude array edits unsupported by USDKit's older OpenUSD and negative time rates with different layer time mappings.
-constexpr std::array<std::string_view, 3> VersionSkippedStages{
-    "external/usd-museum/composition/edits/arrays/",
-    "external/usd-museum/composition/edits/timed/",
+// Negative time rates have different layer time mappings.
+constexpr std::array<std::string_view, 1> VersionSkippedStages{
     "external/usd-assets/test_assets/foundation/stage_configuration/timeCodesPerSecond/timeCodesPerSecond_-1.usda",
 };
 // Prim types only the oracle's schemas define.
@@ -1157,6 +1128,29 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
         if (found == prims.end()) return std::format("node {} is no prim of the dump", node.Path);
         const auto &prim = found->second;
         const auto fail = [&](std::string_view what) { return std::format("{} {}", node.Path, what); };
+        for (std::string_view line : prim.Computed) {
+            if (!line.starts_with("~ geom ")) continue;
+            double t{};
+            const auto [end, error] = std::from_chars(line.data() + 7, line.data() + line.size(), t);
+            if (error != std::errc{} || end == line.data() + line.size()) return fail("invalid reference pose");
+            const std::string_view data{end + 1, line.data() + line.size()};
+            if (std::holds_alternative<usd::PointInstancer>(node.Content)) {
+                const auto sample = usd::SampleInstances(stage, node.Path, t, true);
+                const auto matrices = ParseMatrices(data);
+                if (!sample || matrices.size() != sample->Placements.size()) return fail("wrong placement count");
+                for (size_t i = 0; i < matrices.size(); ++i) {
+                    const auto matrix = ToMatrix(sample->Placements[i].Pose);
+                    if (auto diff = MatrixDifference(matrix, std::span{&matrices[i], 1}, z_up, scale); !diff.empty()) return fail(std::format("placement {} at {} {}", i, t, diff));
+                }
+            } else {
+                const auto sample = usd::SampleMesh(stage, node.Path, t, true);
+                if (!sample) return fail(sample.error());
+                std::vector<float> points;
+                for (const auto p : sample->Data.Positions)
+                    for (const auto x : unconvert(p)) points.push_back(x + 0.f);
+                if (Hash(std::as_bytes(std::span{points})) != CountAndHash(data).second) return fail(std::format("points differ at {}", t));
+            }
+        }
         if (!prim.Xform.empty() && !prim.Reset) {
             if (auto difference = MatrixDifference(node.Transform, ParseMatrices(prim.Xform), z_up, scale); !difference.empty()) return fail("transform " + difference);
         }
@@ -1186,12 +1180,9 @@ std::string SceneDifference(std::string_view dump, const usd::Stage &stage) {
                 const auto &prototype = scene->Prototypes[points.Prototype];
                 const auto root = std::ranges::find(prototype.Roots, prototype.Path, [&](uint32_t r) { return scene->Nodes[r].Path; });
                 const auto base = root == prototype.Roots.end() ? numeric::mat4{1.f} : scene->Nodes[*root].Transform;
-                for (size_t i = 0; i < points.Positions.size(); ++i) {
-                    const auto &q = points.Rotations[i];
-                    placed.push_back(ToMatrix(Transform{.P = points.Positions[i], .R = numeric::quat{q.w, q.x, q.y, q.z}, .S = points.Scales[i]}) * base);
-                }
+                for (auto row : points.Rows) placed.push_back(ToMatrix(instancer->Placements[row].Pose) * base);
             }
-            const auto line = std::ranges::find_if(prim.Computed, [](const std::string &l) { return l.starts_with("~ instances default "); });
+            const auto line = std::ranges::find_if(prim.Computed, [](const std::string &l) { return l.starts_with("~ instances initial ") || l.starts_with("~ instances default "); });
             const std::string_view text = line == prim.Computed.end() ? std::string_view{"[0]"} : std::string_view{*line}.substr(20u);
             if (text == "-") continue;
             if (const auto count = CountAndHash(text).first; count != placed.size()) return fail(std::format("places {} instances where the dump places {}", placed.size(), count));

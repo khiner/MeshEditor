@@ -14,8 +14,11 @@
 #include "audio/SurfaceContact.h"
 #include "gizmo/GizmoInteraction.h"
 #include "graph/Cook.h"
+#include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/NodeTheme.h"
+#include "mesh/Mesh.h"
+#include "mesh/MeshComponents.h"
 #include "mesh/MeshCreate.h"
 #include "mesh/MeshStores.h"
 #include "object/ObjectOps.h"
@@ -23,11 +26,14 @@
 #include "physics/PhysicsStores.h"
 #include "physics/PhysicsSystem.h"
 #include "physics/PhysicsTypes.h"
+#include "project/Project.h"
 #include "render/GpuSceneState.h"
 #include "render/Pipelines.h"
 #include "render/RenderStores.h"
 #include "render/SceneUpdates.h"
 #include "render/Textures.h"
+#include "scene/Instance.h"
+#include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionGpu.h"
 #include "selection/SelectionState.h"
@@ -280,6 +286,48 @@ BlurSchedule ScheduleOf(const state::Registry &r, state::Entity viewport) {
     };
 }
 
+// Shutter poses borrow the settled draw topology. A point must still belong to
+// the same face loop before its position can participate in a motion vector.
+struct ShutterGeometry {
+    mtl::Buffer Records, Vertices;
+    bool Compatible{};
+    ShutterGeometry(state::Registry &r, std::span<const state::Entity> meshes, double frame, std::span<Transform> output)
+        : Records(r.Resources.get<GpuBuffers>().Ctx, 0), Vertices(Records.Ctx, 0) {
+        const auto &store = r.Resources.get<const MeshStore>();
+        const auto &arena = store.Arenas().Vertices;
+        const auto &records = store.Arenas().Render.MeshRecords.Buffer;
+        Records.Update(records.GetSpan<std::byte>());
+        Vertices.SetUsedSize(arena.Buffer.GetSpan<std::byte>().size());
+        ShutterSample shutter{.BaseFrame = double(r.get<const TimelinePlayback>(state::Document).CurrentFrame)};
+        ReadAtFrame(r, meshes, frame, [&](std::span<const uint32_t> samples) {
+            auto captured = Records.GetMutableSpan<MeshRecord>();
+            auto vertices = Vertices.GetMutableSpan<Vertex>();
+            for (size_t i = 0; i < meshes.size(); ++i) {
+                if (samples[i] == InvalidOffset) return;
+                if (const auto *live = r.try_get<const graph::GraphPlacements>(meshes[i])) {
+                    if (shutter.Ids[meshes[i]] != live->SourceIds) return;
+                    const auto parts = ReadPlacements(r, samples.subspan(i, 1));
+                    if (parts.front().size() != live->Transforms.size()) return;
+                    for (const auto object : r.view<const PlacedEntities>())
+                        if (PlacementsOf(r, object) == live) ComposePlacementPose(r, object, parts.front(), output);
+                    continue;
+                }
+                const auto *live = r.try_get<const EvaluatedMesh>(meshes[i]);
+                if (!live || live->StoreId >= captured.size()) return;
+                const auto id = live->StoreId;
+                const auto target = store.Get(id).Vertices, source = store.Get(samples[i]).Vertices;
+                if (!target || !source || !(arena.Set(target).Flags & 1u) || !(arena.Set(source).Flags & 1u) ||
+                    arena.Set(target).Count != arena.Set(source).Count ||
+                    graph::CacheDomainHash(store, id, Element::Face) != graph::CacheDomainHash(store, samples[i], Element::Face)) return;
+                const auto dst = arena.Dense(target);
+                if (dst.Offset + dst.Count > vertices.size()) return;
+                std::ranges::copy(arena.Get(source), vertices.begin() + dst.Offset);
+                captured[id].VertexSlot = Vertices.Slot;
+            }
+            Compatible = true; }, {}, &shutter);
+    }
+};
+
 void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::span<const state::Entity> group) {
     const mtl::AutoreleaseScope native_scope;
     const auto &ctx = r.Resources.get<const mtl::Context>();
@@ -312,14 +360,61 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         ProcessComponentEvents(r, pass);
     };
 
+    const auto sample_time = [&](uint32_t i) { return fast ? (i == 0 ? lo : hi) : lo + (hi - lo) * (float(i) + 0.5f) / float(count); };
+    const auto restore_frame = [&] {
+        evaluate_at(float(current_frame), EventPass::Render);
+        r.edit<PlaybackFrame>(state::Document).Value = settled_pf;
+    };
     std::vector<uint32_t> sample_weights;
+    const auto render = [&](RenderPhase phase, uint32_t sample = 0) {
+        ReserveFrameScratch(r);
+        for (const auto viewport : group) {
+            const auto view = CurrentRenderView(r, viewport);
+            WriteViewUniforms(r, viewport, view);
+            auto command = ctx.Begin();
+            if (sample) {
+                const auto scene = SceneViewOf(r, viewport, view);
+                r.edit<Viewport>(viewport).SceneViewUBO.Update(BytesOf(scene), GpuBuffers::SceneViewUboOffset(sample));
+            }
+            if (sample_weights.empty() || fast) RecordRenderCommandBuffer(r, viewport, command, phase, sample);
+            else RecordBlurStepsCommandBuffer(r, viewport, command, sample_weights);
+            SubmitRecordedFrame(r, viewport, std::move(command), fast ? RenderPhase::BlurFast : RenderPhase::BlurAccumulate);
+        }
+        WaitForRender(r);
+    };
+
+    auto timed = TimeDependentMeshes(r);
+    std::erase_if(timed, [&](state::Entity e) { return !r.any_of<EvaluatedMesh, graph::GraphPlacements>(e); });
+    // A shutter sample may have its own connectivity, shading streams and placement blocks.
+    // Publish one pose at a time, then restore the settled document before resolving overlays.
+    if (!fast && !timed.empty()) {
+        auto &session = project::Session(r);
+        auto pin = session.History.Pin();
+        auto workspace = session.Entities.Workspace.Pin();
+        auto playback = std::exchange(session.PlaybackBase, std::nullopt);
+        for (uint32_t i = 0; i < count; ++i) {
+            evaluate_at(sample_time(i), EventPass::SampleGeometry);
+            render(i ? RenderPhase::BlurAccumulate : RenderPhase::BlurAccumulateFirst, i + 1);
+        }
+        const bool returning = std::exchange(session.Returning, true);
+        if (auto result = session.History.Restore(pin); !result) action::Fail(r, result.error());
+        session.Returning = returning;
+        session.History.Release(pin);
+        (void)session.Entities.Workspace.Restore(workspace);
+        session.Entities.Workspace.Trie.Release(workspace);
+        session.PlaybackBase = std::move(playback);
+        restore_frame();
+        return render(RenderPhase::BlurResolve);
+    }
+    std::vector<ShutterGeometry> geometry;
+    geometry.reserve(count);
     sample_weights.reserve(count);
     buffers.BlurPoses.reserve(count);
     const auto same_buffer = [](const mtl::Buffer &a, const mtl::Buffer &b) {
         return a.UsedSize == b.UsedSize && (a.UsedSize == 0 || std::memcmp(a.Contents().data(), b.Contents().data(), a.UsedSize) == 0);
     };
     for (uint32_t i = 0; i < count; ++i) {
-        const float time = fast ? (i == 0 ? lo : hi) : lo + (hi - lo) * (float(i) + 0.5f) / float(count);
+        const auto time = sample_time(i);
         evaluate_at(time, EventPass::Sample);
         if (!fast && !sample_weights.empty()) {
             const auto &previous = buffers.BlurPoses[sample_weights.size() - 1];
@@ -344,25 +439,23 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         if (buffers.BlurPoses.size() < instance) buffers.BlurPoses.emplace_back(buffers.Ctx);
         auto &pose = buffers.BlurPoses[instance - 1u];
         CaptureRenderPose(r, pose, instance > 1u ? &buffers.BlurPoses[instance - 2u] : nullptr);
+        if (!timed.empty() && !geometry.emplace_back(r, timed, time, pose.Transforms.GetMutableSpan<Transform>()).Compatible) {
+            geometry.clear();
+            restore_frame();
+            schedule.Fast = false;
+            return RenderMotionBlurredFrames(r, schedule, group);
+        }
         for (const auto viewport : group) {
             auto view = SceneViewOf(r, viewport, CurrentRenderView(r, viewport));
             pose.ApplyTo(view, SceneOf(r, viewport));
+            if (!geometry.empty()) view.MeshRecordSlot = geometry.back().Records.Slot;
             r.edit<Viewport>(viewport).SceneViewUBO.Update(BytesOf(view), GpuBuffers::SceneViewUboOffset(instance));
         }
         sample_weights.push_back(1u);
     }
-    evaluate_at(float(current_frame), EventPass::Render);
+    restore_frame();
     buffers.BlurPoses.erase(buffers.BlurPoses.begin() + sample_weights.size(), buffers.BlurPoses.end());
-    r.edit<PlaybackFrame>(state::Document).Value = settled_pf;
-    ReserveFrameScratch(r);
-    for (const auto viewport : group) {
-        WriteViewUniforms(r, viewport, CurrentRenderView(r, viewport));
-        auto command = ctx.Begin();
-        if (fast) RecordRenderCommandBuffer(r, viewport, command, RenderPhase::BlurFast);
-        else RecordBlurStepsCommandBuffer(r, viewport, command, sample_weights);
-        SubmitRecordedFrame(r, viewport, std::move(command), fast ? RenderPhase::BlurFast : RenderPhase::BlurAccumulate);
-    }
-    WaitForRender(r);
+    render(fast ? RenderPhase::BlurFast : RenderPhase::BlurAccumulate);
 }
 } // namespace
 

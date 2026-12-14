@@ -44,4 +44,15 @@ void ShowPickFolder(OnPick callback) {
     panel.canChooseDirectories = YES;
     Show(panel, std::move(callback));
 }
+
+bool ConfirmReplace(const std::filesystem::path &path, std::span<const std::string> problems) {
+    auto *alert = [NSAlert new];
+    alert.messageText = [NSString stringWithFormat:@"Replace “%@” with this export?", [NSString stringWithUTF8String:path.filename().c_str()]];
+    auto *details = [NSMutableString string];
+    for (const auto &problem : problems) [details appendFormat:@"• %s\n", problem.c_str()];
+    alert.informativeText = details;
+    [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\r";
+    [alert addButtonWithTitle:@"Replace"].hasDestructiveAction = YES;
+    return [alert runModal] == NSAlertSecondButtonReturn;
+}
 } // namespace FileDialog

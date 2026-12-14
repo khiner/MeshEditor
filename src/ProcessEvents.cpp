@@ -381,7 +381,8 @@ void RequestRender(state::Registry &r, bool disoccludes) {
 }
 
 void ProcessComponentEvents(state::Registry &r, EventPass pass) {
-    const bool rendering = pass == EventPass::Sample || pass == EventPass::Render;
+    const bool sampling = pass == EventPass::Sample || pass == EventPass::SampleGeometry;
+    const bool rendering = sampling || pass == EventPass::Render;
     // Defer coarse LOD updates until the gesture or playback ends.
     const bool deferred = r.Resources.get<const FrameState>().GestureOpen || r.get<const TimelinePlayback>(state::Document).Playing;
     const auto &ctx = r.Resources.get<const mtl::Context>();
@@ -445,7 +446,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const bool restore_poses = pass == EventPass::Restore && (playback.CurrentFrame != evaluated_from || AnyChanged(animation_changes.Edited, scene_changes.TransformDirty));
     if (anim_advanced || pass == EventPass::Restore) r.edit<LastEvaluatedFrame>(state::Document).Value = playback.CurrentFrame;
     // Display frames start at one and motion blur uses fractional frames.
-    const float eval_seconds = pass == EventPass::Sample ? std::max(0.f, pf - 1.f) / r.get<const TimelineRange>(state::Document).Fps : animation::FrameSeconds(r, playback.CurrentFrame);
+    const float eval_seconds = sampling ? std::max(0.f, pf - 1.f) / r.get<const TimelineRange>(state::Document).Fps : animation::FrameSeconds(r, playback.CurrentFrame);
     // Only the shading owner updates textures, environments and sampler anisotropy.
     const bool owns_shading = OwnsShading(r);
     // Upload textures after compilation identifies the sampled channels and before geometry evaluation samples them.

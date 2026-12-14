@@ -1,10 +1,13 @@
 #include "graph/Cook.h"
 #include "ProcessEvents.h"
+#include "animation/AnimationData.h"
 #include "animation/Keying.h"
+#include "graph/GeometryCache.h"
 #include "graph/OccurrenceImages.h"
 #include "graph/OpNodes.h"
 #include "scene/Instance.h"
 #include "timeline/Timeline.h"
+#include "usd/SceneImport.h"
 #include "viewport/InteractionComponents.h"
 
 #include "SortUnique.h"
@@ -82,7 +85,7 @@ void ListExact(state::Registry &r, state::Entity mesh, const ExactState &kept) {
 // Replacing or dropping cached topology can change later restore decisions.
 void ReplaceKeptTopology(state::Registry &r) { r.Resources.get<CookPass>().DependsOnEarlierCooks = true; }
 struct CookTime {
-    int Frame{};
+    double Frame{};
     float Fps{};
 };
 void Reset(CookTime &time, state::Registry &) { time = {}; }
@@ -502,11 +505,11 @@ bool RefreshPending(const DrawnEdits &drawn) {
 
 // Retessellate around restored positions when retaining live render records.
 // Repair changed triangles when `current` is set.
-void RefreshDrawn(state::Registry &r, std::span<const DrawnRecord> drawn, bool current) {
+void RefreshDrawn(state::Registry &r, std::span<const DrawnRecord> drawn, bool current, bool moved = false) {
     const auto pending = drawn | std::views::filter([](const DrawnRecord &record) { return RefreshPending(*record.Edits); }) | std::ranges::to<std::vector>();
     if (pending.empty()) return;
     mtl::ComputeChain chain{r.Resources.get<MeshStore>().BufferContext()};
-    const bool retessellate = std::ranges::any_of(pending, [](const DrawnRecord &record) { return record.Edits->Restored.LiveRender; });
+    const bool retessellate = moved || std::ranges::any_of(pending, [](const DrawnRecord &record) { return record.Edits->Restored.LiveRender; });
     if (auto repair = RecordDrawnRefresh(r, chain, pending, retessellate); repair && current) chain.AfterSubmit(std::move(repair));
     chain.Submit();
 }
@@ -1786,6 +1789,8 @@ uint64_t HashOf(const PlanShape &shape) {
 }
 // Compile once per plan shape across meshes using the same subgraph.
 struct OpPass {
+    ShutterSample *Shutter{};
+    std::map<state::Entity, CacheSample> Samples;
     std::vector<PlanShape> Shapes;
     std::unordered_multimap<uint64_t, uint32_t> ShapesByHash;
     std::deque<OpLayout> Layouts;
@@ -1794,11 +1799,14 @@ struct OpPass {
     std::map<std::pair<uint32_t, std::string>, OpProgram> Splits; // Split program by shape and temporary name
     std::set<std::pair<uint32_t, std::vector<bool>>> Prepared; // Compiled shapes and required nodes
     std::map<state::Entity, std::vector<bool>> Reset; // Nodes with reset faults by mesh
-    float Frame, Time;
+    double Frame;
+    float Time;
     std::map<state::Entity, uint32_t> Records; // Object Info uses these records instead of drawn records at other frames
     std::optional<MaskArenas> Masks;
 };
-OpPass PassAt(const state::Registry &r, int frame) { return {.Frame = float(frame), .Time = animation::FrameSeconds(r, frame)}; }
+OpPass PassAt(const state::Registry &r, double frame) {
+    return {.Frame = frame, .Time = float(std::max(0., frame - 1)) / r.get<const TimelineRange>(state::Document).Fps};
+}
 // Published and display evaluations cache images per occurrence at the cook frame.
 // Unheld lists filters without images in evaluation order for direct reads of their inputs.
 struct OpCook {
@@ -2528,7 +2536,9 @@ std::optional<Evaluation> EvaluateInputs(state::Registry &r, const CookPlan &pla
     evaluation.Selection = ResolveSelection(r, plan, values, evaluation.Attributes, node);
     const auto &field = evaluation.Selection.Field;
     if (!field) {
-        evaluation.In = UploadSelection(r, cook.Pass.Masks, id, evaluation.Selection.Literal, ChainOf(round));
+        const auto *literal = evaluation.Selection.Literal;
+        if (literal && literal->CacheDomain && literal->CacheDomain != graph::CacheDomainHash(meshes, id, literal->Domain)) evaluation.Failed = true;
+        else evaluation.In = UploadSelection(r, cook.Pass.Masks, id, literal, ChainOf(round));
     } else if (masked) {
         evaluation.In = ZeroedMasks(meshes, cook.Pass.Masks, id, [](uint32_t, std::span<SelectionBlock>) {});
     } else if (field->Constant) {
@@ -2626,7 +2636,7 @@ struct ImageHolder {
     bool Keeps, Reuses;
 };
 ImageHolder HolderOf(const state::Registry &r, const CookPlan &plan, uint32_t node, const OpCook &cook) {
-    const bool current = cook.Pass.Frame == float(r.Resources.get<const CookTime>().Frame) && cook.Pass.Records.empty();
+    const bool current = cook.Pass.Frame == r.Resources.get<const CookTime>().Frame && cook.Pass.Records.empty();
     return {{cook.Mesh, NodePath{std::from_range, PathOf(plan, node)}}, current && cook.Keeps, current};
 }
 std::optional<ImageValue> HeldImage(state::Registry &r, const ImageHolder &holder) {
@@ -3016,7 +3026,13 @@ void WriteGeneratedOutputs(state::Registry &r, const CookPlan &plan, std::span<c
 std::vector<uint32_t> CreateUnshaded(state::Registry &r, CookRound &round, std::vector<MeshSource> sources) {
     if (sources.empty()) return {};
     round.Unshaded = true;
-    return CreateMeshes(r, sources) | std::views::transform(&CreatedMesh::StoreId) | std::ranges::to<std::vector>();
+    auto created = CreateMeshes(r, sources);
+    if (std::ranges::any_of(created, [](const auto &m) { return !m.AuthoredCornerNormals.empty() || !m.HeldCornerNormals.empty(); })) {
+        SubmitRound(r, round);
+        auto &store = r.Resources.get<MeshStore>();
+        for (const auto &m : created) ApplyCornerNormals(store, Mesh{store, m.StoreId}, m.AuthoredCornerNormals, m.HeldCornerNormals);
+    }
+    return created | std::views::transform(&CreatedMesh::StoreId) | std::ranges::to<std::vector>();
 }
 
 // Convert operand coordinates to Space using published physics poses.
@@ -3104,11 +3120,11 @@ std::vector<std::optional<uint32_t>> Realize(state::Registry &r, std::span<const
 
 // Publish scene or geometry placements and trim selection indices to the new count.
 // Selection changes here occur outside Apply because cooking can remove placements.
-void PublishPlacements(state::Registry &r, state::Entity mesh_entity, state::Entity instanced, std::span<const Transform> transforms, state::Entity subgraph = state::Null) {
+void PublishPlacements(state::Registry &r, state::Entity mesh_entity, state::Entity instanced, std::span<const Transform> transforms, state::Entity subgraph = state::Null, std::vector<int64_t> ids = {}) {
     const auto *current = r.try_get<const GraphPlacements>(mesh_entity);
     if (transforms.empty()) {
         if (current) r.remove<GraphPlacements>(mesh_entity);
-    } else if (GraphPlacements placements{subgraph, subgraph == state::Null ? instanced : state::Null, {transforms.begin(), transforms.end()}}; !current || *current != placements) {
+    } else if (GraphPlacements placements{subgraph, subgraph == state::Null ? instanced : state::Null, {transforms.begin(), transforms.end()}, ids.size() == transforms.size() ? std::move(ids) : std::vector<int64_t>{}}; !current || *current != placements) {
         r.emplace_or_replace<GraphPlacements>(mesh_entity, std::move(placements));
     }
     const auto count = uint32_t(transforms.size());
@@ -3740,6 +3756,7 @@ struct GraphCook {
     std::vector<Single> Later;
     std::vector<uint32_t> Created;
     std::vector<OccurrenceImage> Transient;
+    std::vector<int64_t> SourceIds;
     bool Stopped{}; // Handle evaluation stopped at the displayed node
     bool Root{}; // Supply the chain with a result and images without publishing
 };
@@ -3948,6 +3965,7 @@ struct GeneratedNode {
     GraphCook *Cook;
     uint32_t Node;
     MeshSource Source;
+    std::optional<usd::Subdivision> Subdivision{};
 };
 
 struct LevelSetNode {
@@ -4006,7 +4024,8 @@ void RunRealizes(state::Registry &r, CookRound &round, std::vector<RealizingNode
 void RunGenerated(state::Registry &r, CookRound &round, std::vector<GeneratedNode> &generated) {
     const auto created = CreateUnshaded(r, round, generated | std::views::transform([](GeneratedNode &node) { return std::move(node.Source); }) | std::ranges::to<std::vector>());
     for (size_t i = 0u; i < created.size(); ++i) {
-        auto &[cook, node, _] = generated[i];
+        auto &[cook, node, _, subdivision] = generated[i];
+        if (subdivision) usd::WriteEdgeCreases(r.Resources.get<MeshStore>(), created[i], *subdivision);
         cook->Values[cook->Plan->SocketFirst[node] + InputCount[cook->Plan->Nodes[node].Kind]].Record = cook->Created.emplace_back(created[i]);
         WriteGeneratedOutputs(r, *cook->Plan, cook->Values, node, created[i]);
     }
@@ -4069,6 +4088,18 @@ void RunGraphNode(state::Registry &r, GraphCook &cook, uint32_t node, CookRound 
         if (in.Record == InvalidOffset) return;
         if (const auto image = BakeNode(r, plan, values, node, in.Record, cook.Ops, round, cook.Transient)) output.Image = *image;
         else fail(image.error());
+        return;
+    }
+    if (kind == KindOf<GeometryCache>) {
+        if (!r.all_of<CacheLink>(entity)) return fail(NodeFault::NoMesh);
+        auto &pass = cook.Ops.Pass;
+        auto prepared = pass.Samples.extract(entity);
+        auto result = prepared ? std::expected<CacheSample, std::string>{std::move(prepared.mapped())} :
+                                 ReadCache(r, entity, pass.Frame, pass.Shutter ? std::optional{pass.Shutter->BaseFrame} : std::nullopt);
+        if (!result) return fail(NodeFault::NoMesh);
+        auto &sample = *result;
+        cook.SourceIds = std::move(sample.Ids);
+        step.Generated.push_back({&cook, node, std::move(sample.Source), std::move(sample.Subdivision)});
         return;
     }
     if (kind == KindOf<Source>) {
@@ -4226,13 +4257,13 @@ std::vector<uint32_t> FinishGraphs(state::Registry &r, std::span<GraphCook> cook
     }
     meshes.Release(released);
     for (uint32_t i = 0u; i < cooks.size(); ++i) {
-        const auto &cook = cooks[i];
+        auto &cook = cooks[i];
         const auto &[result, published] = results[i];
         if (!publishes(cook)) continue;
         const auto owned = OwnMesh(r, cook.Mesh, owns[i] ? published->Instance : InvalidOffset);
         PublishPlacements(r, cook.Mesh, owns[i] ? owned : published ? published->MeshEntity :
                                                                       state::Null,
-                          transforms[i], published ? published->Subgraph : state::Null);
+                          transforms[i], published ? published->Subgraph : state::Null, std::move(cook.SourceIds));
         PublishCooked(r, cook.Mesh, result, {}, false, true);
     }
     return results | std::views::transform(&GraphResult::Record) | std::ranges::to<std::vector>();
@@ -4279,7 +4310,16 @@ std::vector<uint32_t> CookGraphs(state::Registry &r, CookRound &round, std::span
     // Read transforms before deleting all point vertices in one topology call.
     std::vector<uint32_t> placing, points;
     for (uint32_t i = 0u; i < cooks.size(); ++i) {
-        if (cooks[i].Mode != RunMode::Publish || !results[i].Published || results[i].Record == InvalidOffset) continue;
+        auto &cook = cooks[i];
+        if (results[i].Record == InvalidOffset) continue;
+        if (auto *shutter = cook.Ops.Pass.Shutter; !cook.SourceIds.empty() && (shutter || results[i].Published)) {
+            const auto rows = PlacementRows(r.Resources.get<const MeshStore>(), results[i].Record);
+            auto source = std::exchange(cook.SourceIds, {});
+            auto &ids = shutter ? shutter->Ids[cook.Mesh] : cook.SourceIds;
+            if (std::ranges::all_of(rows, [&](auto row) { return row < source.size(); }))
+                for (auto row : rows) ids.push_back(source[row]);
+        }
+        if (cook.Mode != RunMode::Publish || !results[i].Published) continue;
         placing.push_back(i);
         points.push_back(results[i].Record);
     }
@@ -4528,6 +4568,7 @@ void RootGraph(state::Registry &r, state::Entity mesh_entity, state::Entity root
 void RegisterGraphHandlers(state::Registry &r) {
     using namespace graph;
     r.Resources.emplace<CookCount>();
+    r.Resources.emplace<CacheReaders>();
     auto &changes = r.Resources.emplace<CookChanges>();
     changes.Graph.bind(r).on<InstanceOnPoints>(On::Update).on<Op>(On::Update).on<GeometryGraph>(On::Create | On::Update | On::Destroy).on<GraphNode>(On::Create | On::Update).on<NodeInputs>(On::Update).on<NodeBypassed>(On::Create | On::Destroy).on<SubgraphInterface>(On::Create | On::Update | On::Destroy).on<SubgraphNode>(On::Create | On::Update | On::Destroy).on<GraphNodes>(On::Create | On::Update);
     changes.HandleInputs.bind(r).on<InlineSelection>(On::Create | On::Update | On::Destroy);
@@ -4553,6 +4594,7 @@ void RegisterGraphHandlers(state::Registry &r) {
     [&]<typename... Ts>(TypeList<Ts...>) { (changes.States.bind(r, state::Clearing::Explicit).on<Ts>(On::Create | On::Update), ...); }(StateHolders{});
     auto &inputs = changes.Inputs.bind(r);
     inputs.on<MeshGeometryDirty>(On::Create).on<MeshPositionsChanged>(On::Create);
+    inputs.on<CacheLink>(On::Create | On::Update | On::Destroy);
     inputs.on<InlineSelection>(On::Create | On::Update | On::Destroy);
     inputs.on<ObjectGeometry>(On::Create | On::Update).on<SceneParent>(On::Destroy);
     changes.Moved.bind(r, state::Clearing::Explicit).on<Transform>(On::Update).on<PosedLocal>(On::Create | On::Update | On::Destroy).on<SceneParent>(On::Create | On::Destroy);
@@ -4630,14 +4672,22 @@ void DropReaderImages(state::Registry &r, state::Entity mesh, const std::vector<
 void SetTimeReads(state::Registry &r, state::Entity mesh) {
     const auto &plan = r.get<const CookPlan>(mesh);
     TimeReads reads;
-    for (uint32_t n = 0; n < plan.Nodes.size(); ++n) {
-        if (plan.Nodes[n].Kind != KindOf<Op> || !plan.Demanded[n]) continue;
+    for (const auto n : plan.Order) {
+        if (!plan.Demanded[n]) continue;
+        if (plan.Nodes[n].Kind == KindOf<GeometryCache>) reads.Time.push_back(n);
+        if (plan.Nodes[n].Kind != KindOf<Op>) continue;
         const auto *definition = DefinitionOf(Authored(r, plan.Nodes[n]).get<const Op>(plan.Nodes[n].Entity).Node);
         if (definition && definition->ReadsFrame) reads.Frame.push_back(n);
         if (definition && definition->ReadsTime) reads.Time.push_back(n);
     }
     if (reads.Frame.empty() && reads.Time.empty()) r.remove<TimeReads>(mesh);
     else r.emplace_or_replace<TimeReads>(mesh, std::move(reads));
+}
+auto ActiveTimeReads(const state::Registry &r, const CookPlan &plan, const TimeReads &reads) {
+    return reads.Time | std::views::filter([&](uint32_t n) {
+               const auto &node = plan.Nodes[n];
+               return node.Kind != KindOf<GeometryCache> || CacheReadsTime(r, node.Entity);
+           });
 }
 std::vector<state::Entity> ReadOrder(std::span<const state::Entity> meshes, std::span<const std::pair<state::Entity, state::Entity>> readers) {
     const auto index_of = [&](state::Entity entity) {
@@ -4652,24 +4702,34 @@ std::vector<state::Entity> ReadOrder(std::span<const state::Entity> meshes, std:
     });
     return order | std::views::transform([&](uint32_t n) { return meshes[n]; }) | std::ranges::to<std::vector>();
 }
-// Evaluate in dependency order without publishing and restore mesh storage after `read`.
-void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Entity, const CookPlan *>> plans, int frame, RunMode mode, auto &&read) {
-    auto &store = r.Resources.get<MeshStore>();
-    WaitForRender(r);
-    auto pin = store.Pin();
-    // Evaluation and restore changes cancel before the next cook.
-    auto &inputs = r.Resources.get<CookChanges>().Inputs;
-    const auto changed = inputs.Masks;
+// Transient reads may allocate records or edit their inputs. Undo both before the next cook.
+struct TransientMeshes {
+    state::Registry &R;
+    MeshStore &Store{R.Resources.get<MeshStore>()};
+    state::DirtySet &Inputs{R.Resources.get<CookChanges>().Inputs};
+    decltype(Inputs.Masks) Changed{Inputs.Masks};
+    MeshStore::Version Pin;
+    explicit TransientMeshes(state::Registry &r) : R(r) {
+        WaitForRender(R);
+        Pin = Store.Pin();
+    }
+    ~TransientMeshes() {
+        WaitForRender(R);
+        Store.Restore(Pin);
+        Store.Release(Pin);
+        ReconcileRestoredStore(R, state::Null);
+        for (uint32_t page = 0; page < Inputs.Masks.size(); ++page) Inputs.Unmark(page, page < Changed.size() ? ~Changed[page] : ~0u);
+    }
+};
+
+void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Entity, const CookPlan *>> plans, double frame, RunMode mode, auto &&read, ShutterSample *shutter = nullptr) {
+    TransientMeshes guard{r};
     auto pass = PassAt(r, frame);
+    pass.Shutter = shutter;
     for (const auto [mesh, plan] : plans) PrepareOpPrograms(r, pass, mesh, *plan);
     if (!pass.Programs.empty()) ops::LinkCompiled(r, ops::GetDrivers(r));
     for (const auto [mesh, plan] : plans) pass.Records.emplace(mesh, Evaluate(r, mesh, *plan, pass, {}, mode));
     read(std::as_const(pass.Records));
-    WaitForRender(r);
-    store.Restore(pin);
-    store.Release(pin);
-    ReconcileRestoredStore(r, state::Null);
-    for (uint32_t page = 0; page < inputs.Masks.size(); ++page) inputs.Unmark(page, page < changed.size() ? ~changed[page] : ~0u);
 }
 } // namespace
 } // namespace graph
@@ -4677,7 +4737,8 @@ void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Ent
 namespace {
 void SettleChanges(state::Registry &r, EventPass pass) {
     using namespace graph;
-    const bool cook = pass == EventPass::Frame || pass == EventPass::Settle;
+    const bool sampling = pass == EventPass::SampleGeometry;
+    const bool cook = sampling || pass == EventPass::Frame || pass == EventPass::Settle;
     auto &changes = r.Resources.get<CookChanges>();
     r.Resources.get<TimeCooks>().Meshes.clear();
     const auto graph_of = [&](state::Entity e) {
@@ -4834,7 +4895,8 @@ void SettleChanges(state::Registry &r, EventPass pass) {
         }
     }
     auto &cooked_time = r.Resources.get<CookTime>();
-    const CookTime now{r.get<const TimelinePlayback>(state::Document).CurrentFrame, r.get<const TimelineRange>(state::Document).Fps};
+    const double displayed = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+    const CookTime now{sampling ? r.get<const PlaybackFrame>(state::Document).Value : displayed, r.get<const TimelineRange>(state::Document).Fps};
     auto ops = PassAt(r, now.Frame);
     // Recompute derived UV writers outside Apply on restore, replan or changes to graph reads or materials.
     // Rerun generators whose UV output changed.
@@ -4877,18 +4939,19 @@ void SettleChanges(state::Registry &r, EventPass pass) {
     if (now.Frame != cooked_time.Frame || now.Fps != cooked_time.Fps) {
         const bool frame = now.Frame != cooked_time.Frame;
         cooked_time = now;
-        for (const auto [mesh, reads] : std::as_const(r).view<const TimeReads>().each()) {
-            if (!frame && reads.Time.empty()) continue;
-            std::vector<bool> nodes(r.get<const CookPlan>(mesh).Nodes.size());
-            for (const auto n : reads.Time) nodes[n] = true;
-            if (frame) {
+        for (const auto [mesh, reads, plan] : r.view<const TimeReads, const CookPlan>().each()) {
+            std::vector<bool> nodes(plan.Nodes.size());
+            for (const auto n : ActiveTimeReads(r, plan, reads)) nodes[n] = true;
+            if (frame)
                 for (const auto n : reads.Frame) nodes[n] = true;
-            }
-            timed.emplace(mesh, std::move(nodes));
+            if (std::ranges::contains(nodes, true)) timed.emplace(mesh, std::move(nodes));
         }
     }
     std::vector<state::Entity> affected = planned, inputs;
     subgraphs.clear();
+    for (const auto [node, link] : r.view<const CacheLink>().each()) {
+        if (link.Controller != state::Null && changes.Inputs.contains(link.Controller)) changes.Inputs.emplace(node);
+    }
     for (const auto e : changes.Inputs) {
         const auto graph = graph_of(e);
         if (r.valid(graph) && r.all_of<GeometryGraph>(graph)) affected.push_back(graph);
@@ -5022,14 +5085,113 @@ void SettleChanges(state::Registry &r, EventPass pass) {
     ShadeNewMeshes(r);
     for (const auto e : order) PrepareOpPrograms(r, ops, e, r.get<const CookPlan>(e));
     if (!ops.Programs.empty()) ops::LinkCompiled(r, ops::GetDrivers(r));
-    ChainBatch batch{r.Resources.get<MeshStore>().BufferContext()};
+    auto &store = r.Resources.get<MeshStore>();
+    auto &errors = r.Resources.get<CacheReaders>().Errors;
+    std::vector<DrawnEdits> edits;
+    std::vector<DrawnRecord> moved_meshes;
+    std::vector<std::pair<state::Entity, bool>> refreshed;
+    edits.reserve(timed.size());
+    std::set<state::Entity> skip;
+    std::map<state::Entity, state::Entity> groups;
+    const bool selecting = !r.view<const PlacementSelection>().empty();
+    // Only a time change on an unmodified source may reuse the live connectivity.
+    // Submit all refreshed bounds and normals before a dependent graph reads the mesh.
     for (const auto e : order) {
+        const auto &plan = r.get<const CookPlan>(e);
+        const auto *reads = r.try_get<const TimeReads>(e);
+        if (!reads) continue;
+        for (const auto node : CacheNodes(*reads, plan)) {
+            const auto *link = r.try_get<const CacheLink>(node);
+            if (!link) continue;
+            const auto *live = r.try_get<const EvaluatedMesh>(e);
+            const bool update = plan.Nodes.size() == 1 && timed.contains(e) && !std::ranges::binary_search(authored, e) && live && store.TryGet(live->StoreId);
+            // Decode before publishing. A failed sample must leave the last pose intact.
+            auto sample = ReadCache(r, node, now.Frame, sampling ? std::optional{displayed} : std::nullopt, update ? live->StoreId : InvalidOffset);
+            if (!sample) {
+                errors[node] = std::format("{} {} at frame {}: {}. Showing the last pose.", link->File, link->Prim, now.Frame, sample.error());
+                skip.insert(e);
+                break;
+            }
+            errors.erase(node);
+            if (selecting && link->Slot != UINT32_MAX) groups[e] = CacheController(r, node);
+            if (!sample->Refreshed) {
+                ops.Samples.emplace(node, std::move(*sample));
+                continue;
+            }
+            skip.insert(e);
+            refreshed.emplace_back(e, !sample->Refreshed->RenderChanged);
+            if (sample->Refreshed->Moved) {
+                auto &edit = edits.emplace_back();
+                edit.Entity = e;
+                edit.Moved.push_back({0, Mesh{store, live->StoreId}.VertexCount()});
+                moved_meshes.push_back({live->StoreId, &edit});
+            }
+        }
+    }
+    RefreshDrawn(r, moved_meshes, true, true);
+    for (const auto &[e, rendered] : refreshed) {
+        const auto &live = r.get<const EvaluatedMesh>(e);
+        PublishCooked(r, e, live.StoreId, live.Tip, rendered, false);
+    }
+    // Prototype groups can exchange rows. Capture selected source IDs before the
+    // first group publishes, then translate them into the new visible ordering.
+    struct SelectedRow {
+        bool Selected{}, Active{};
+        state::Entity Mesh{state::Null};
+        uint32_t Index{InvalidOffset};
+    };
+    std::map<state::Entity, std::map<int64_t, SelectedRow>> selected;
+    for (const auto [object, selection, geometry] : r.view<const PlacementSelection, const ObjectGeometry>().each()) {
+        const auto group = groups.find(geometry.Entity);
+        const auto *old = r.try_get<const GraphPlacements>(geometry.Entity);
+        if (group == groups.end() || !old || old->SourceIds.empty()) continue;
+        auto &rows = selected[group->second];
+        for (auto i : selection.Placements)
+            if (i < old->SourceIds.size()) rows[old->SourceIds[i]].Selected = true;
+        if (selection.Active < old->SourceIds.size()) rows[old->SourceIds[selection.Active]].Active = true;
+    }
+    ChainBatch batch{store.BufferContext()};
+    for (const auto e : order) {
+        if (skip.contains(e)) continue;
         static const std::vector<bool> unchanged;
         const auto at = changed.find(e);
         const auto &own = at != changed.end() ? at->second : unchanged;
         Evaluate(r, e, r.get<const CookPlan>(e), ops, own, RunMode::Publish, &batch);
     }
     CookBatch(r, batch);
+    if (!selected.empty()) {
+        for (const auto &[mesh, owner] : groups) {
+            const auto *placed = r.try_get<const GraphPlacements>(mesh);
+            if (!placed || !selected.contains(owner)) continue;
+            auto &rows = selected.at(owner);
+            for (uint32_t i = 0; i < placed->SourceIds.size(); ++i) {
+                const auto it = rows.find(placed->SourceIds[i]);
+                if (it == rows.end()) continue;
+                auto &row = it->second;
+                // Duplicate IDs cannot identify a unique destination.
+                row.Index = row.Mesh == state::Null ? i : InvalidOffset;
+                row.Mesh = mesh;
+            }
+        }
+        std::map<state::Entity, PlacementSelection> remapped;
+        for (const auto &[owner, rows] : selected) {
+            for (const auto &[id, row] : rows) {
+                if (row.Index == InvalidOffset) continue;
+                if (row.Selected) remapped[row.Mesh].Placements.insert(row.Index);
+                if (row.Active) {
+                    auto &active = remapped[row.Mesh].Active;
+                    if (active == InvalidOffset || active < row.Index) active = row.Index;
+                }
+            }
+        }
+        for (const auto [object, geometry] : r.view<const ObjectGeometry>().each()) {
+            const auto group = groups.find(geometry.Entity);
+            if (group == groups.end() || !selected.contains(group->second)) continue;
+            const auto &selection = remapped[geometry.Entity];
+            if (selection.Placements.empty() && selection.Active == InvalidOffset) r.remove<PlacementSelection>(object);
+            else r.emplace_or_replace<PlacementSelection>(object, selection);
+        }
+    }
     r.Resources.get<CookCount>().Value += order.size();
     handle();
 }
@@ -5045,7 +5207,9 @@ void SettleGeometryGraphs(state::Registry &r, EventPass pass) {
 std::vector<state::Entity> TimeDependentMeshes(const state::Registry &r) {
     using namespace graph;
     std::vector<state::Entity> meshes;
-    for (const auto mesh : r.view<const TimeReads>()) meshes.push_back(mesh);
+    for (const auto [mesh, reads, plan] : r.view<const TimeReads, const CookPlan>().each()) {
+        if (!reads.Frame.empty() || !ActiveTimeReads(r, plan, reads).empty()) meshes.push_back(mesh);
+    }
     const auto &readers = r.Resources.get<const CookChanges>().Readers;
     for (size_t i = 0; i < meshes.size(); ++i) {
         const auto [first, last] = std::ranges::equal_range(readers, meshes[i], {}, &std::pair<state::Entity, state::Entity>::first);
@@ -5057,7 +5221,10 @@ std::vector<state::Entity> TimeDependentMeshes(const state::Registry &r) {
     return meshes;
 }
 
-void ReadAtFrame(state::Registry &r, std::span<const state::Entity> meshes, int frame, const std::function<void(std::span<const uint32_t>)> &read) {
+std::vector<std::vector<Transform>> ReadPlacements(state::Registry &r, std::span<const uint32_t> records) {
+    return graph::InstanceTransforms(r, records);
+}
+void ReadAtFrame(state::Registry &r, std::span<const state::Entity> meshes, double frame, const std::function<void(std::span<const uint32_t>)> &read, std::span<const state::Entity> cages, ShutterSample *shutter) {
     using namespace graph;
     const auto dependent = TimeDependentMeshes(r);
     const auto &readers = r.Resources.get<const CookChanges>().Readers;
@@ -5068,8 +5235,22 @@ void ReadAtFrame(state::Registry &r, std::span<const state::Entity> meshes, int 
         }
     }
     SortUnique(evaluated);
-    const auto plans = ReadOrder(evaluated, readers) | std::views::transform([&](state::Entity e) { return std::pair{e, &r.get<const CookPlan>(e)}; }) | std::ranges::to<std::vector>();
-    EvaluateAndRestore(r, plans, frame, RunMode::Transient, [&](const auto &records) { read(meshes | std::views::transform([&](state::Entity e) { return records.at(e); }) | std::ranges::to<std::vector>()); });
+    std::map<state::Entity, CookPlan> targets;
+    for (auto e : cages) {
+        auto display = r.get<const GeometryGraph>(e);
+        const auto input = InputOf(r, display.DisplayNode, 0);
+        if (input.FromNode == state::Null) continue;
+        display.DisplayNode = input.FromNode;
+        display.DisplayPort = input.FromSocket;
+        auto &plan = targets.emplace(e, Compile(r, e)).first->second;
+        BindDisplay(r, display, plan);
+    }
+    const auto plans = ReadOrder(evaluated, readers) | std::views::transform([&](state::Entity e) {
+                           const CookPlan *plan = targets.contains(e) ? &targets.at(e) : &r.get<const CookPlan>(e);
+                           return std::pair{e, plan};
+                       }) |
+        std::ranges::to<std::vector>();
+    EvaluateAndRestore(r, plans, frame, RunMode::Transient, [&](const auto &records) { read(meshes | std::views::transform([&](state::Entity e) { return records.at(e); }) | std::ranges::to<std::vector>()); }, shutter);
 }
 
 void ReadNodeInputs(state::Registry &r, std::span<const state::Entity> nodes, const std::function<void(std::span<const uint32_t>)> &read) {
@@ -5084,19 +5265,12 @@ void ReadNodeInputs(state::Registry &r, std::span<const state::Entity> nodes, co
     }
     auto records = results | std::views::values | std::ranges::to<std::vector>();
     if (std::ranges::all_of(results, [](const auto &result) { return result.first == store::Hash128{}; })) return read(records);
-    auto &store = r.Resources.get<MeshStore>();
-    WaitForRender(r);
-    auto pin = store.Pin();
-    {
-        MeshStore::StateReaders readers;
-        for (size_t i = 0; i < results.size(); ++i) {
-            if (const auto [state, id] = results[i]; state != store::Hash128{}) records[i] = store.CloneStored(state, id, readers).value_or(InvalidOffset);
-        }
-        read(records);
+    TransientMeshes guard{r};
+    MeshStore::StateReaders readers;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (const auto [state, id] = results[i]; state != store::Hash128{}) records[i] = guard.Store.CloneStored(state, id, readers).value_or(InvalidOffset);
     }
-    store.Restore(pin);
-    store.Release(pin);
-    ReconcileRestoredStore(r, state::Null);
+    read(records);
 }
 
 void RecordWorldTransformChanges(state::Registry &r) {

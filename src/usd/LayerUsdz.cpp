@@ -38,13 +38,6 @@ bool WriteUsdz(const Layer &layer, const std::filesystem::path &path, std::span<
     std::vector<std::byte> buffer;
     const auto layer_runs = CrateRuns(layer, buffer);
     if (!layer_runs) return false;
-    std::vector<std::vector<std::byte>> contents;
-    for (const auto &file : files) {
-        auto bytes = File::Read(file);
-        if (!bytes) return false;
-        contents.push_back(std::move(*bytes));
-    }
-
     // Preserve the destination on exceeding 4 GiB or 65,535 members.
     return bool(File::WriteAtomic(path, [&](std::ostream &out) {
         bool ok = files.size() < UINT16_MAX;
@@ -99,7 +92,11 @@ bool WriteUsdz(const Layer &layer, const std::filesystem::path &path, std::span<
             for (const auto run : runs) write(run.data(), run.size());
         };
         member(std::format("{}.usdc", path.stem().string()), *layer_runs);
-        for (size_t i = 0; i < files.size(); ++i) member(files[i].filename().string(), std::array{std::span<const std::byte>{contents[i]}});
+        for (const auto &file : files) {
+            const auto bytes = File::Read(file);
+            if (!bytes || !ok) return false;
+            member(file.filename().string(), std::array{std::span<const std::byte>{*bytes}});
+        }
 
         const auto directory = offset;
         for (const auto &m : members) {

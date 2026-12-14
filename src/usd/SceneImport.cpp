@@ -14,6 +14,7 @@
 #include "armature/ArmatureComponents.h"
 #include "armature/BoneConstraint.h"
 #include "gpu/PBRMaterial.h"
+#include "graph/GeometryCache.h"
 #include "graph/Graph.h"
 #include "graph/MaterialImport.h"
 #include "materialx/Library.h"
@@ -23,6 +24,7 @@
 #include "mesh/MeshStore.h"
 #include "object/ObjectOps.h"
 #include "physics/PhysicsTypes.h"
+#include "project/Assets.h"
 #include "project/store/Hash.h"
 #include "render/GpuBufferOps.h"
 #include "render/LightComponents.h"
@@ -42,11 +44,57 @@
 
 #include <zpp_bits.h>
 
+#include <bit>
+#include <cstring>
 #include <format>
 #include <map>
 #include <set>
 
 namespace usd {
+void AssignUVs(const SceneMesh &mesh, std::span<std::string, 4> names) {
+    for (const auto &texcoords : mesh.Texcoords) {
+        if (!texcoords.Role || std::ranges::contains(names, texcoords.Name)) continue;
+        if (const auto free = std::ranges::find(names, std::string{}); free != names.end()) *free = texcoords.Name;
+    }
+}
+
+MeshSource TakeMeshSource(SceneMesh &mesh, std::span<std::string, 4> names) {
+    AssignUVs(mesh, names);
+    MeshSource source{.Data = std::move(mesh.Data), .Attrs = std::move(mesh.Attrs), .Primitives = {.ElementPrimitiveIndices = std::move(mesh.FaceSlots)}, .FlatShaded = mesh.Faceted};
+    if (!source.Data.FaceCount()) source.Primitives.ElementPrimitiveIndices.resize(source.Data.Positions.size());
+    const std::array sets{&source.Attrs.TexCoords0, &source.Attrs.TexCoords1, &source.Attrs.TexCoords2, &source.Attrs.TexCoords3};
+    for (auto &texcoords : mesh.Texcoords) {
+        const auto set = std::ranges::find(names, texcoords.Name);
+        if (set == names.end()) {
+            const auto bytes = std::as_bytes(std::span{texcoords.Values.Values});
+            auto &attr = source.Attrs.Custom.emplace_back(AttributeNameOf(texcoords.Name), AttributeType::Vec2, std::vector<uint32_t>(bytes.size() / 4), texcoords.Values.Domain);
+            if (!bytes.empty()) std::memcpy(attr.Words.data(), bytes.data(), bytes.size());
+            continue;
+        }
+        for (size_t i = 0; i < texcoords.Values.Values.size(); ++i) texcoords.Values.Values[i].y = texcoords.FlippedV[i];
+        *sets[set - names.begin()] = std::move(texcoords.Values);
+    }
+    return source;
+}
+
+MeshSource InstanceSource(const PointInstancer &data, const InstancerPoints &part) {
+    MeshSource source;
+    const auto count = part.Rows.size();
+    source.Data.Positions.reserve(count);
+    CustomAttribute rotations{AttributeNameOf("orientations"), AttributeType::Vec4}, scales{AttributeNameOf("scales"), AttributeType::Vec3};
+    rotations.Words.reserve(count * 4);
+    scales.Words.reserve(count * 3);
+    for (auto row : part.Rows) {
+        const auto &[p, q, s] = data.Placements[row].Pose;
+        source.Data.Positions.push_back(p);
+        rotations.Words.append_range(Words(vec4{q.x, q.y, q.z, q.w}));
+        scales.Words.append_range(std::bit_cast<std::array<uint32_t, 3>>(s));
+    }
+    source.Attrs.Custom.push_back(std::move(rotations));
+    source.Attrs.Custom.push_back(std::move(scales));
+    return source;
+}
+
 void WriteEdgeCreases(MeshStore &meshes, uint32_t store_id, const Subdivision &subdivision) {
     if (subdivision.CreaseEdges.empty()) return;
     std::map<std::pair<uint32_t, uint32_t>, float> sharpness;
@@ -69,12 +117,6 @@ void WriteEdgeCreases(MeshStore &meshes, uint32_t store_id, const Subdivision &s
 }
 
 namespace {
-CustomAttribute FloatAttribute(std::string_view name, AttributeType type, std::span<const float> values, SourceDomain domain = SourceDomain::Vertex) {
-    CustomAttribute a{.Name = AttributeNameOf(name), .Type = type, .Words = std::vector<uint32_t>(values.size()), .Domain = domain};
-    std::memcpy(a.Words.data(), values.data(), values.size_bytes());
-    return a;
-}
-
 struct LoadedMaterial {
     state::Entity Entity{state::Null};
     std::vector<std::string> Primvars;
@@ -285,8 +327,7 @@ struct Loader {
 
     // Fill the four V-flipped UV slots with material inputs first, then typed UV sets in name order.
     // Preserve remaining primvars as named attributes.
-    void AssignTexcoords(SceneMesh &mesh, MeshSource &source, const PrimvarReads &reads) {
-        std::array<std::string, MeshStore::MaxUvSets> names;
+    void AssignTexcoords(const SceneMesh &mesh, const PrimvarReads &reads, std::array<std::string, MeshStore::MaxUvSets> &names) {
         for (const auto primvars : reads) {
             for (uint32_t set = 0; set < std::min<size_t>(primvars.size(), MeshStore::MaxUvSets); ++set) {
                 const auto &name = primvars[set];
@@ -294,20 +335,6 @@ struct Loader {
                 if (names[set].empty()) names[set] = name;
                 else if (names[set] != name) action::Warn(R, std::format("The materials of the mesh {} read texture coordinate set {} from both {} and {}, and the set takes {}", mesh.Path, set, names[set], name, names[set]));
             }
-        }
-        for (const auto &texcoords : mesh.Texcoords) {
-            if (!texcoords.Role || std::ranges::contains(names, texcoords.Name)) continue;
-            if (const auto free = std::ranges::find(names, std::string{}); free != names.end()) *free = texcoords.Name;
-        }
-        const std::array sets{&source.Attrs.TexCoords0, &source.Attrs.TexCoords1, &source.Attrs.TexCoords2, &source.Attrs.TexCoords3};
-        for (auto &texcoords : mesh.Texcoords) {
-            const auto set = std::ranges::find(names, texcoords.Name);
-            if (set == names.end()) {
-                source.Attrs.Custom.push_back(FloatAttribute(texcoords.Name, AttributeType::Vec2, std::span{reinterpret_cast<const float *>(texcoords.Values.Values.data()), texcoords.Values.Values.size() * 2u}, texcoords.Values.Domain));
-                continue;
-            }
-            for (size_t i = 0; i < texcoords.Values.Values.size(); ++i) texcoords.Values.Values[i].y = texcoords.FlippedV[i];
-            *sets[set - names.begin()] = std::move(texcoords.Values);
         }
     }
 
@@ -465,7 +492,7 @@ void AddVariantSets(state::Registry &r, Scene &scene, std::span<const state::Ent
 }
 
 // Add a scene or replace the splice root and return node objects and the first camera outside prototypes.
-std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, const Stage &stage, Scene &scene, const std::filesystem::path &path, const Splice *splice) {
+std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, const Stage &stage, Scene &scene, const std::filesystem::path &path, const Splice *splice, std::span<const VariantChoice> choices = {}) {
     for (auto &problem : scene.Problems) action::Warn(r, std::move(problem));
 
     // Use the source placement's binding with its variant set cleared.
@@ -482,9 +509,10 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     // Batch gprims before instancer points grouped by prototype.
     std::vector<MeshSource> sources;
     std::vector<uint32_t> mesh_of_source;
+    std::vector<std::array<std::string, MeshStore::MaxUvSets>> uv_names(scene.Meshes.size());
     for (uint32_t m = 0; m < scene.Meshes.size(); ++m) {
         auto &mesh = scene.Meshes[m];
-        if (mesh.Data.Positions.empty() || (splice && splice->Meshes.contains(m))) continue;
+        if ((mesh.Data.Positions.empty() && mesh.Samples.Times.empty()) || (splice && splice->Meshes.contains(m))) continue;
         Loader::PrimvarReads reads;
         std::vector<uint32_t> records;
         for (const auto &slot : mesh.Slots) {
@@ -492,10 +520,10 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             records.push_back(MaterialIndexOf(r, material.Entity));
             if (!material.Primvars.empty()) reads.push_back(material.Primvars);
         }
-        auto element_slots = mesh.Data.FaceCount() == 0 ? std::vector<uint32_t>(mesh.Data.Positions.size(), 0u) : std::move(mesh.FaceSlots);
-        MeshSource source{.Data = std::move(mesh.Data), .Attrs = std::move(mesh.Attrs), .Primitives = {.ElementPrimitiveIndices = std::move(element_slots), .MaterialIndices = std::move(records)}, .FlatShaded = mesh.Faceted};
         reads.append_range(placement_reads[m]);
-        loader.AssignTexcoords(mesh, source, reads);
+        loader.AssignTexcoords(mesh, reads, uv_names[m]);
+        auto source = TakeMeshSource(mesh, uv_names[m]);
+        source.Primitives.MaterialIndices = std::move(records);
         AttachDeform(scene, m, source);
         sources.push_back(std::move(source));
         mesh_of_source.push_back(m);
@@ -508,19 +536,42 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         auto *instancer = std::get_if<PointInstancer>(&scene.Nodes[n].Content);
         if (!instancer) continue;
         for (uint32_t p = 0; p < instancer->Points.size(); ++p) {
-            auto &points = instancer->Points[p];
-            MeshSource source{.Data = MeshData{std::move(points.Positions)}};
-            source.Attrs.Custom.push_back(FloatAttribute("orientations", AttributeType::Vec4, std::span{reinterpret_cast<const float *>(points.Rotations.data()), points.Rotations.size() * 4u}));
-            source.Attrs.Custom.push_back(FloatAttribute("scales", AttributeType::Vec3, std::span{reinterpret_cast<const float *>(points.Scales.data()), points.Scales.size() * 3u}));
-            sources.push_back(std::move(source));
+            sources.push_back(InstanceSource(*instancer, instancer->Points[p]));
             instancer_parts.push_back({n, p});
         }
     }
     auto created = CreateMeshes(r, sources);
     std::vector<state::Entity> mesh_entities(scene.Meshes.size(), state::Null), instancer_meshes;
     if (splice) for (const auto &[index, mesh] : splice->Meshes) mesh_entities[index] = mesh;
+    std::map<uint32_t, state::Entity> controllers;
+    std::map<std::string, store::Hash128> revision;
+    const auto add_source = [&](uint32_t i) {
+        const bool instancing = i >= mesh_of_source.size();
+        const auto part = instancing ? instancer_parts[i - mesh_of_source.size()] : InstancerPart{};
+        const auto *instancer = instancing ? &std::get<PointInstancer>(scene.Nodes[part.Node].Content) : nullptr;
+        const auto &samples = instancer ? instancer->Samples : scene.Meshes[mesh_of_source[i]].Samples;
+        if (samples.Times.empty()) return AddMeshData(r, created[i].StoreId);
+        const auto node = graph::CreateNode(r, graph::KindOf<graph::GeometryCache>);
+        const auto e = r.create();
+        graph::RootGraph(r, e, node, graph::KindOf<graph::GeometryCache>);
+        r.emplace<EvaluatedMesh>(e, created[i].StoreId, std::vector{node});
+        if (revision.empty()) revision = graph::CacheRevision(r, stage, path);
+        graph::CacheLink link{.File = project::AssetReference(r, path).string(), .Prim = samples.Prim, .Choices = {choices.begin(), choices.end()}, .Origin = scene.Animation.Time.Start, .Rate = scene.Animation.Time.TimeCodesPerSecond, .Times = samples.Times, .PointsOnly = samples.PointsOnly, .Revision = revision};
+        if (instancer) {
+            link.Slot = instancer->Points[part.Points].Slot;
+            link.PrototypePath = scene.Prototypes[instancer->Points[part.Points].Prototype].Path;
+            const auto [it, first] = controllers.try_emplace(part.Node, node);
+            if (!first) link.Controller = it->second;
+        } else {
+            const auto &mesh = scene.Meshes[mesh_of_source[i]];
+            link.Deformed = mesh.Skin != NoIndex || mesh.BlendShapes != NoIndex;
+            link.Texcoords = std::move(uv_names[mesh_of_source[i]]);
+        }
+        r.emplace<graph::CacheLink>(node, std::move(link));
+        return e;
+    };
     for (uint32_t i = 0; i < created.size(); ++i) {
-        const auto e = AddMeshData(r, created[i].StoreId);
+        const auto e = add_source(i);
         if (!created[i].AuthoredCornerNormals.empty() || sources[i].Attrs.Shading) r.emplace<AuthoredCornerNormals>(e, std::move(created[i].AuthoredCornerNormals), std::move(created[i].HeldCornerNormals));
         if (i >= mesh_of_source.size()) {
             instancer_meshes.push_back(e);
@@ -865,11 +916,13 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
     const auto target = std::ranges::find_if(all, [&](const auto &s) { return s.Owner == owner && s.Prim == prim && s.Name == set; });
     if (target == all.end()) return std::unexpected{std::string{"the variant set has no source selection"}};
     auto selections = SourceSelections(r, all, *target);
+    selections.back().Variant = kept->Source(variant);
     const auto selecting = [&](const std::string &choice) {
-        selections.back().Variant = kept->Source(choice);
-        return Open(file, true, selections);
+        auto alternate = selections;
+        alternate.back().Variant = kept->Source(choice);
+        return Open(file, true, alternate);
     };
-    const auto stage = selecting(variant);
+    const auto stage = Open(file, true, selections);
     if (!stage) return std::unexpected{std::string{"the stage does not open"}};
 
     // Reread the outermost enclosing SkelRoot to preserve skin bindings.
@@ -1051,7 +1104,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         outgoing.Prototype = r.get<const ::Instance>(owner).Primary().Subgraph;
         if (r.valid(incoming.Prototype)) splice.Prototypes.emplace(scene.Prototypes[instance->Prototype].Path, incoming.Prototype);
         carry();
-        Import(r, *stage, scene, file, &splice);
+        Import(r, *stage, scene, file, &splice, selections);
         if (prior[splice.Root].ExplicitlyVisible) r.emplace_or_replace<Visibility>(owner, 1u);
         return owner;
     }
@@ -1151,7 +1204,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         const auto at = PrimAt(*stage, PrimPathOf(r, e));
         if (const auto prototype = at ? Prototype(*at) : std::nullopt) splice.Prototypes.try_emplace(Path(*prototype), instance.Primary().Subgraph);
     }
-    const auto objects = Import(r, *stage, scene, file, &splice).first;
+    const auto objects = Import(r, *stage, scene, file, &splice, selections).first;
     std::map<std::string, state::Entity> imported;
     for (uint32_t n = 0; n < objects.size(); ++n)
         if (objects[n] != state::Null && scene.Nodes[n].Prototype == NoIndex) imported.emplace(scene.Nodes[n].Path, objects[n]);

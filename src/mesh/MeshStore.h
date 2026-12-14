@@ -413,7 +413,10 @@ struct MeshStore {
     TriangleCorners GetTriangleCorners(uint32_t id) const;
     ElementView<uvec3> TriangleView(uint32_t id) const;
     // TakeUnshaded lists completed records awaiting shading.
-    void CreateMesh(uint32_t id, const MeshData &, const MeshAttributes &, const MeshPrimitives &, const CornerLayers &, bool has_authored_normals);
+    struct LayerChanges {
+        bool Shade, Render;
+    };
+    LayerChanges SetMeshLayers(uint32_t id, const MeshData &, const MeshAttributes &, const MeshPrimitives &, const CornerLayers &, bool has_authored_normals);
     // Return clone IDs in source order with original handles in new blocks and optional render sets.
     // Submit queued copies before reading cloned ranges.
     std::vector<uint32_t> CloneMeshes(CloneCopies &, std::span<const uint32_t> source_ids, bool render);

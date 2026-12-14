@@ -98,9 +98,91 @@ struct FetchedPrimvar {
 };
 
 // Fetch geometry arrays on the stage thread for worker conversion.
+struct Bracket {
+    double Lower, Upper;
+    bool operator==(const Bracket &) const = default;
+};
+std::optional<Bracket> Brackets(Prim prim, std::string_view name, Time time) {
+    const auto attr = AttributeOf(prim, name);
+    if (!time || !attr) return {};
+    Bracket range{};
+    if (!usd_brackets(prim.Owner->Handle.get(), attr->Index, *time, &range.Lower, &range.Upper)) return {};
+    return range;
+}
+
+struct Motion {
+    std::optional<Array<Float3>> Velocity, Acceleration;
+    float Seconds{};
+    vec3 Point(const Conversion &c, const Float3 &p, size_t i) const {
+        auto value = c.Point(p);
+        if (Velocity) {
+            auto v = c.Point(Velocity->Elements[i]);
+            if (Acceleration) v += c.Point(Acceleration->Elements[i]) * (.5f * Seconds);
+            value += v * Seconds;
+        }
+        return value;
+    }
+};
+// UsdGeom motion is evaluated from aligned lower samples, separately from ordinary attribute resolution.
+Motion MotionAt(Prim prim, std::string_view property, Time time, size_t count, bool angular = false) {
+    const auto velocity = angular ? "angularVelocities" : "velocities";
+    if (!time || !count || !AttributeOf(prim, velocity)) return {};
+    const auto range = Brackets(prim, property, time);
+    if (!range || range != Brackets(prim, velocity, time)) return {};
+    auto v = GetArray<Float3>(prim, velocity, range->Lower);
+    if (!v || v->Elements.size() != count) return {};
+    Motion motion{.Velocity = std::move(v), .Seconds = float((*time - range->Lower) / TimeCodesPerSecond(*prim.Owner))};
+    if (!angular && range == Brackets(prim, "accelerations", time)) {
+        auto a = GetArray<Float3>(prim, "accelerations", range->Lower);
+        if (a && a->Elements.size() == count) motion.Acceleration = std::move(a);
+    }
+    return motion;
+}
+
+// Both the fast position refresh and a full mesh read use the same motion bracket.
+std::optional<Array<Float3>> MeshPoints(Prim prim, Time &time, bool motion, Time base, Motion &movement) {
+    auto points = GetArray<Float3>(prim, "points", time);
+    if (!motion || !time || !points) return points;
+    const auto anchor = base.value_or(*time);
+    const auto count = points->Elements.size();
+    movement = MotionAt(prim, "points", anchor, count);
+    if (!movement.Velocity) return points;
+    movement.Seconds += float((*time - anchor) / TimeCodesPerSecond(*prim.Owner));
+    time = anchor;
+    auto lower = GetArray<Float3>(prim, "points", Brackets(prim, "points", anchor)->Lower);
+    if (!lower || lower->Elements.size() != count) return {};
+    return lower;
+}
+
+GeometrySamples SamplesOf(Prim prim, std::span<const Primvar> primvars = {}) {
+    GeometrySamples result;
+    const auto add = [&](std::optional<Attribute> attr, bool points = false) {
+        if (!attr) return;
+        auto times = TimeSamples(*attr);
+        if (times.empty()) return;
+        result.Times.append_range(times);
+        if (!points) result.PointsOnly = false;
+    };
+    for (const auto &name : PropertyNames(prim)) {
+        static constexpr std::string_view streams[]{"points", "faceVertexCounts", "faceVertexIndices", "normals", "holeIndices", "creaseIndices", "creaseLengths", "creaseSharpnesses", "cornerIndices", "cornerSharpnesses", "velocities", "accelerations", "positions", "orientations", "orientationsf", "scales", "angularVelocities", "ids", "protoIndices", "invisibleIds"};
+        if (!std::ranges::contains(streams, name) && !name.starts_with("mesheditor:")) continue;
+        add(AttributeOf(prim, name), name == "points" || name == "velocities" || name == "accelerations");
+    }
+    for (const auto &pv : primvars) {
+        add(pv.Value);
+        add(pv.Indices);
+    }
+    for (const auto child : Children(prim))
+        if (IsSchema(child, "GeomSubset")) add(AttributeOf(child, "indices"));
+    std::ranges::sort(result.Times);
+    result.Times.erase(std::unique(result.Times.begin(), result.Times.end()), result.Times.end());
+    return result;
+}
+
 struct MeshJob {
     uint32_t Mesh;
     Array<Float3> Points;
+    Motion Movement{};
     std::optional<Array<int32_t>> Counts, Indices;
     bool LeftHanded{false}, Periodic{false};
     std::optional<FetchedPrimvar> Normals;
@@ -144,6 +226,8 @@ struct Reader {
     std::vector<Prim> Chain;
     std::unordered_map<int32_t, std::vector<std::string>> Names; // Property names by prim index.
     StageTime Timing;
+    Time Sample{}, Base{};
+    bool UseMotion{true};
     bool Sampling{false}; // Sample reads repeat default-time diagnostics.
     // Expand instances under or containing a SkelRoot at instance paths for skinning.
     std::vector<SkeletonBinding> Bindings;
@@ -317,7 +401,8 @@ struct Reader {
         const auto single = [](const std::optional<FetchedPrimvar> &p) { return p && p->Interpolation == Interpolation::Constant && p->Values.Count() >= 1u; };
         // Use the mesh color set when all bound materials multiply by displayColor.
         const bool multiplied = !unbound && (fetched_color || fetched_opacity) && std::ranges::all_of(slots, [&](const MaterialSlot &slot) { return MultipliesDisplayColor(FullMaterialPath(slot)); });
-        if (multiplied || (unbound && ((fetched_color && !single(fetched_color)) || (fetched_opacity && !single(fetched_opacity))))) {
+        const auto animated = [&](const auto &it) { return it != primvars.end() && !TimeSamples(it->Value).empty(); };
+        if (multiplied || (unbound && (animated(color) || animated(opacity) || (fetched_color && !single(fetched_color)) || (fetched_opacity && !single(fetched_opacity))))) {
             job.DisplayVertexColors = true;
             for (auto &slot : slots) slot.DisplayColor = {1, 1, 1, 1};
         } else if (unbound) {
@@ -404,7 +489,10 @@ struct Reader {
         const auto path = ProxyPath(Path(prim));
         const auto node_index = uint32_t(&node - Out.Nodes.data());
         if (path != node.Path) node.GprimPath = path;
-        const auto source = GeometryKey(path);
+        const auto primvars = PrimvarsOf(Chain, NamesOf(Chain));
+        auto samples = !Sample && kind == MeshKind::Polygons ? SamplesOf(prim, primvars) : GeometrySamples{};
+        if (!samples.Times.empty()) samples.Prim = PrototypeInstancePath(path);
+        const auto source = Sample || !samples.Times.empty() ? path : GeometryKey(path);
         auto &placements = MeshBySource[source];
         for (const auto &[mesh_index, chain] : placements) {
             if (SameGeometry(chain, Chain)) {
@@ -427,24 +515,28 @@ struct Reader {
                 return true;
             }
         }
-        // Read topology and primvars at the first point sample to match element counts.
-        const auto points_attribute = AttributeOf(prim, "points");
-        const auto point_times = points_attribute ? TimeSamples(*points_attribute) : std::vector<double>{};
-        const Time time = point_times.empty() ? Time{} : Time{point_times.front()};
-        auto points = GetArray<Float3>(prim, "points", time);
-        if (!points || points->Elements.empty()) {
+        Time time = Sample;
+        if (!time && !samples.Times.empty()) time = Timing.HasRange ? Timing.Start : samples.Times.front();
+        if (!time && kind != MeshKind::Polygons) {
+            if (const auto attr = AttributeOf(prim, "points"))
+                if (const auto times = TimeSamples(*attr); !times.empty()) time = times.front();
+        }
+        Motion movement;
+        auto points = MeshPoints(prim, time, UseMotion && kind == MeshKind::Polygons, Base, movement);
+        if (!points || (points->Elements.empty() && samples.Times.empty() && !Sample)) {
             Problem(std::format("{} prims without points are left out", TypeName(prim)));
             return false;
         }
         const auto mesh_index = uint32_t(Out.Meshes.size());
         auto &mesh = Out.Meshes.emplace_back();
         mesh.Path = path;
+        mesh.Samples = std::move(samples);
         mesh.Kind = kind;
-        MeshJob job{.Mesh = mesh_index, .Points = std::move(*points)};
+        MeshJob job{.Mesh = mesh_index, .Points = std::move(*points), .Movement = std::move(movement)};
+        if (const auto attr = AttributeOf(prim, "normals"); (attr && IsAuthored(*attr)) || std::ranges::contains(primvars, std::string_view{"normals"}, &Primvar::Name)) mesh.Samples.PointsOnly = false;
         job.LeftHanded = AuthoredToken(prim, "orientation") == "leftHanded";
         const bool double_sided = Read<bool>(prim, "doubleSided", false);
         mesh.Slots.push_back(SlotOf(Chain, double_sided));
-        const auto primvars = PrimvarsOf(Chain, NamesOf(Chain));
         // Primvar normals override attribute normals.
         const auto read_normals = [&] {
             if (const auto found = std::ranges::find(primvars, std::string_view{"normals"}, &Primvar::Name); found != primvars.end()) {
@@ -502,8 +594,6 @@ struct Reader {
             ReadSubsets(prim, node, [&](Prim child) {
                 if (IsElementSet(child)) {
                     const auto element = TokenOf(child, "elementType", "face");
-                    const auto indices = AttributeOf(child, "indices");
-                    if (indices && !TimeSamples(*indices).empty()) Problem(std::format("Time-varying indices of the GeomSubset {} import at one time", Path(child)));
                     if (auto values = GetArray<int32_t>(child, "indices", time)) {
                         job.ElementSets.push_back({PrimIdentifier(child), element == "point" ? SourceDomain::Vertex : element == "edge" ? SourceDomain::Edge :
                                                                                                                                           SourceDomain::Face,
@@ -775,69 +865,23 @@ struct Reader {
     }
 
     void ReadPointInstancer(Prim prim, uint32_t node) {
-        std::vector<Prim> prototypes;
-        if (const auto relationship = RelationshipOf(prim, "prototypes")) {
-            for (const auto &target : Targets(*relationship)) {
-                if (const auto prototype = PrimAt(*prim.Owner, target)) prototypes.push_back(*prototype);
-            }
+        auto samples = SamplesOf(prim);
+        const auto path = PrototypeInstancePath(ProxyPath(Path(prim)));
+        const double time = Timing.HasRange || samples.Times.empty() ? Timing.Start : samples.Times.front();
+        auto data = SampleInstances(S, path, time, true);
+        if (!data) return Problem(std::format("{} {}", path, data.error()));
+        PartitionInstances(*data);
+        if (!samples.Times.empty()) samples.Prim = path;
+        data->Samples = std::move(samples);
+        const auto relationship = RelationshipOf(prim, "prototypes");
+        const auto targets = relationship ? Targets(*relationship) : std::vector<std::string>{};
+        for (uint32_t i = 0; i < targets.size(); ++i) {
+            auto &part = data->Points[i];
+            if (const auto target = PrimAt(S, targets[i])) part.Prototype = PrototypeOf(*target, true, targets[i]);
+            else Problem(std::format("Missing prototype {} on {}", targets[i], path));
         }
-        auto indices = GetArray<int32_t>(prim, "protoIndices");
-        auto positions = GetArray<Float3>(prim, "positions");
-        const auto count = indices ? indices->Elements.size() : 0u;
-        if (count != (positions ? positions->Elements.size() : 0u)) return Problem("Point instancers without matching protoIndices and positions are left out");
-        if (count == 0) {
-            Out.Nodes[node].Content = PointInstancer{};
-            return;
-        }
-        auto scales = GetArray<Float3>(prim, "scales");
-        auto orientations = GetArray<Quath>(prim, "orientations");
-        auto orientations_f = GetArray<Quatf>(prim, "orientationsf");
-        auto ids = GetArray<int64_t>(prim, "ids");
-        // Omit both invisibleIds and inactiveIds after list operations.
-        std::vector<int64_t> left_out;
-        if (const auto invisible = GetArray<int64_t>(prim, "invisibleIds")) left_out.assign(invisible->Elements.begin(), invisible->Elements.end());
-        if (const auto inactive = Metadata(prim, "inactiveIds"); inactive && inactive->Type == UsdStorageInt64) {
-            const auto *first = reinterpret_cast<const int64_t *>(inactive->Bytes.data());
-            left_out.insert(left_out.end(), first, first + inactive->Bytes.size() / sizeof(int64_t));
-        }
-        std::ranges::sort(left_out);
-        if (scales && scales->Elements.size() != count) scales.reset();
-        if (orientations && orientations->Elements.size() != count) orientations.reset();
-        if (orientations_f && orientations_f->Elements.size() != count) orientations_f.reset();
-        if (ids && ids->Elements.size() != count) ids.reset();
-        // Ignore invalid prototype indices as in Hydra.
-        const auto past = [&](int32_t p) { return p < 0 || size_t(p) >= prototypes.size(); };
-        if (std::ranges::any_of(indices->Elements, past)) Problem("Point instances with a prototype index past their instancer's prototypes are left out");
-        PointInstancer instancer;
-        std::vector<uint32_t> prototype_index(prototypes.size(), NoIndex);
-        for (size_t i = 0; i < count; ++i) {
-            const auto p = indices->Elements[i];
-            if (past(p)) continue;
-            const auto id = ids ? ids->Elements[i] : int64_t(i);
-            if (std::ranges::binary_search(left_out, id)) continue;
-            if (prototype_index[p] == NoIndex) {
-                prototype_index[p] = uint32_t(instancer.Points.size());
-                instancer.Points.push_back({.Prototype = PrototypeOf(prototypes[p], true, Path(prototypes[p]))});
-            }
-            auto &points = instancer.Points[prototype_index[p]];
-            points.Positions.push_back(C.Point(positions->Elements[i]));
-            // Conjugate rotation and permute scale by the up-axis rotation.
-            const auto scale = scales ? C.Rotate(scales->Elements[i]) : Float3{1, 1, 1};
-            points.Scales.push_back(vec3{std::abs(scale[0]), std::abs(scale[1]), std::abs(scale[2])});
-            std::array<float, 4> q{0, 0, 0, 1};
-            // Prefer float orientations over half as in OpenUSD.
-            if (orientations_f) {
-                const auto &o = orientations_f->Elements[i];
-                q = {o.Imaginary[0], o.Imaginary[1], o.Imaginary[2], o.Real};
-            } else if (orientations) {
-                const auto &o = orientations->Elements[i];
-                q = {float(o.Imaginary[0]), float(o.Imaginary[1]), float(o.Imaginary[2]), float(o.Real)};
-            }
-            const auto axis = C.Rotate(Float3{q[0], q[1], q[2]});
-            const float length = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2] + q[3] * q[3]);
-            points.Rotations.push_back(length > 0 ? vec4{axis[0] / length, axis[1] / length, axis[2] / length, q[3] / length} : vec4{0, 0, 0, 1});
-        }
-        Out.Nodes[node].Content = std::move(instancer);
+        std::erase_if(data->Points, [](const auto &part) { return part.Prototype == NoIndex; });
+        Out.Nodes[node].Content = std::move(*data);
     }
 
     // Sample transform, visibility, camera and light channels at their attribute times.
@@ -960,7 +1004,7 @@ struct Reader {
                     const auto attribute = AttributeOf(prim, name);
                     return attribute && HasTimeSamplesOrSpline(*attribute, Timing);
                 })) Problem(std::format("Time-varying shape parameters on {} import at their default values", Path(prim)));
-        } else if (std::holds_alternative<uint32_t>(content)) {
+        } else if (type != "Mesh" && std::holds_alternative<uint32_t>(content)) {
             const auto cached = [&](std::string_view name) {
                 const auto attribute = AttributeOf(prim, name);
                 return attribute && TimeSamples(*attribute).size() > 1u;
@@ -1222,10 +1266,11 @@ double Exact(const FetchedPrimvar &p, size_t v, uint32_t f) { return p.Values.At
 float Component(const FetchedPrimvar &p, size_t v, uint32_t f) { return float(Exact(p, v, f)); }
 
 std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Conversion &C) {
+    if (job.Points.Elements.size() > UINT32_MAX) return std::unexpected{"has too many points"};
     const auto point_count = uint32_t(job.Points.Elements.size());
     auto &data = mesh.Data;
     data.Positions.resize(point_count);
-    for (uint32_t i = 0; i < point_count; ++i) data.Positions[i] = C.Point(job.Points.Elements[i]);
+    for (uint32_t i = 0; i < point_count; ++i) data.Positions[i] = job.Movement.Point(C, job.Points.Elements[i], i);
 
     std::vector<uint32_t> face_starts;
     uint32_t face_count = 0, corner_count = 0;
@@ -1238,6 +1283,7 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
         for (const auto count : counts) {
             if (count < 3) return std::unexpected{"has a face of fewer than three vertices"};
             face_starts.push_back(corner_count);
+            if (uint32_t(count) > UINT32_MAX - corner_count) return std::unexpected{"has too many corners"};
             corner_count += uint32_t(count);
         }
         face_starts.push_back(corner_count);
@@ -1286,39 +1332,38 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
     };
     const auto layout_of = [&](Interpolation interpolation) -> std::optional<Layout> {
         switch (interpolation) {
-            case Interpolation::Constant: return Layout{1u, polygons ? SourceDomain::Face : SourceDomain::Vertex};
+            case Interpolation::Constant: return Layout{polygons ? face_count : point_count, polygons ? SourceDomain::Face : SourceDomain::Vertex};
             case Interpolation::Uniform: return polygons ? std::optional{Layout{face_count, SourceDomain::Face}} : std::nullopt;
             case Interpolation::Vertex: return Layout{point_count, SourceDomain::Vertex};
             case Interpolation::FaceVarying: return polygons ? std::optional{Layout{corner_count, SourceDomain::Corner}} : std::nullopt;
         }
         return {};
     };
-    // Expand indices and constants before calling write(output, source).
-    const auto expand = [&](const FetchedPrimvar &p, auto &&write) -> std::optional<SourceDomain> {
+    const auto valid_layout = [&](const FetchedPrimvar &p) -> std::optional<Layout> {
         const auto layout = layout_of(p.Interpolation);
         if (!layout) return {};
-        const auto value_count = p.Values.Count();
-        const auto element_size = p.ElementSize;
-        const auto source_count = p.Indices ? p.Indices->Elements.size() : value_count / element_size;
-        if (source_count < layout->Count || (!p.Indices && value_count % element_size)) return {};
-        const auto value_of = [&](size_t source) -> std::optional<size_t> {
-            if (!p.Indices) return source;
-            const auto index = p.Indices->Elements[source];
-            if (index < 0 || size_t(index) * element_size >= value_count) return {};
-            return size_t(index);
-        };
-        const uint32_t out_count = p.Interpolation == Interpolation::Constant ? (polygons ? face_count : point_count) : layout->Count;
-        for (uint32_t e = 0; e < out_count; ++e) {
-            uint32_t source = p.Interpolation == Interpolation::Constant ? 0u : e;
-            if (p.Interpolation == Interpolation::FaceVarying) {
-                const auto f = uint32_t(std::upper_bound(face_starts.begin(), face_starts.end(), e) - face_starts.begin()) - 1u;
-                source = source_corner(f, e - face_starts[f]);
-            }
-            const auto value = value_of(source);
-            if (!value) return {};
-            write(e, *value * element_size);
+        const auto required = p.Interpolation == Interpolation::Constant ? 1u : layout->Count;
+        const auto count = p.Values.Count() / p.ElementSize;
+        if (p.Indices) {
+            const auto indices = p.Indices->Elements;
+            if (indices.size() < required || std::ranges::any_of(indices.first(required), [count](int32_t i) { return i < 0 || size_t(i) >= count; })) return {};
+        } else if (count < required || p.Values.Count() % p.ElementSize) return {};
+        return layout;
+    };
+    // Expand indexed primvars directly into their destination, including mixed color and opacity domains.
+    const auto expand = [&](const FetchedPrimvar &p, Layout target, auto write) {
+        const auto emit = [&](uint32_t e, uint32_t i) { write(e, size_t(p.Indices ? p.Indices->Elements[i] : i) * p.ElementSize); };
+        if (p.Interpolation == Interpolation::Constant || target.Domain != SourceDomain::Corner || (p.Interpolation == Interpolation::FaceVarying && !job.LeftHanded)) {
+            for (uint32_t e = 0; e < target.Count; ++e) emit(e, p.Interpolation == Interpolation::Constant ? 0u : e);
+            return;
         }
-        return layout->Domain;
+        for (uint32_t f = 0; f < face_count; ++f) {
+            for (uint32_t e = face_starts[f]; e < face_starts[f + 1]; ++e) {
+                if (p.Interpolation == Interpolation::Uniform) emit(e, f);
+                else if (p.Interpolation == Interpolation::Vertex) emit(e, data.FaceCorners[e]);
+                else emit(e, source_corner(f, e - face_starts[f]));
+            }
+        }
     };
     const auto components = [](const FetchedPrimvar &p) { return p.Values.Components * p.ElementSize; };
 
@@ -1336,66 +1381,44 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
         }
         mesh.Attrs.Shading = std::move(shading);
     }
+    const auto direction = [&](const FetchedPrimvar &p, size_t v) { return C.Direction(Float3{Component(p, v, 0), Component(p, v, 1), Component(p, v, 2)}); };
     if (job.Normals && components(*job.Normals) == 3u) {
-        SourceValues<vec3> normals;
-        if (const auto domain = expand(*job.Normals, [&](uint32_t e, size_t v) {
-                if (normals.Values.size() <= e) normals.Values.resize(e + 1u);
-                const auto n = C.Direction(Float3{Component(*job.Normals, v, 0), Component(*job.Normals, v, 1), Component(*job.Normals, v, 2)});
+        if (const auto layout = valid_layout(*job.Normals)) {
+            auto &normals = mesh.Attrs.Normals.emplace(std::vector<vec3>(layout->Count), layout->Domain);
+            expand(*job.Normals, *layout, [&](uint32_t e, size_t v) {
+                const auto n = direction(*job.Normals, v);
                 const float length = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
                 normals.Values[e] = length > 0 ? n / length : vec3{0, 0, 1};
-            })) {
-            normals.Domain = *domain;
-            mesh.Attrs.Normals = std::move(normals);
-        } else {
-            mesh.Faceted = true;
-        }
+            });
+        } else mesh.Faceted = true;
     }
-    if (const auto tangents = std::ranges::find(job.Primvars, std::string_view{"tangents"}, &FetchedPrimvar::Name); polygons && tangents != job.Primvars.end() && components(*tangents) == 4u) {
-        SourceValues<vec4> values;
-        if (const auto domain = expand(*tangents, [&](uint32_t e, size_t v) {
-                if (values.Values.size() <= e) values.Values.resize(e + 1u);
-                values.Values[e] = vec4{C.Direction(Float3{Component(*tangents, v, 0), Component(*tangents, v, 1), Component(*tangents, v, 2)}), Component(*tangents, v, 3)};
-            })) {
-            values.Domain = *domain;
-            mesh.Attrs.Tangents = std::move(values);
-            job.Primvars.erase(tangents);
+    const auto find_primvar = [&](std::string_view name) { return std::ranges::find(job.Primvars, name, &FetchedPrimvar::Name); };
+    if (const auto p = find_primvar("tangents"); polygons && p != job.Primvars.end() && components(*p) == 4u) {
+        if (const auto layout = valid_layout(*p)) {
+            auto &tangents = mesh.Attrs.Tangents.emplace(std::vector<vec4>(layout->Count), layout->Domain);
+            expand(*p, *layout, [&](uint32_t e, size_t v) { tangents.Values[e] = vec4{direction(*p, v), Component(*p, v, 3)}; });
+            job.Primvars.erase(p);
         }
     }
 
     // Combine displayColor and displayOpacity in the finer domain.
     if (job.DisplayVertexColors) {
-        const auto color = std::ranges::find(job.Primvars, std::string_view{"displayColor"}, &FetchedPrimvar::Name);
-        const auto opacity = std::ranges::find(job.Primvars, std::string_view{"displayOpacity"}, &FetchedPrimvar::Name);
-        const auto rank = [](Interpolation i) { return i == Interpolation::FaceVarying ? 3 : i == Interpolation::Vertex ? 2 :
-                                                    i == Interpolation::Uniform                                         ? 1 :
-                                                                                                                          0; };
-        auto target = Interpolation::Constant;
-        if (color != job.Primvars.end()) target = color->Interpolation;
-        if (opacity != job.Primvars.end() && rank(opacity->Interpolation) > rank(target)) target = opacity->Interpolation;
-        // Use corners for mixed uniform and vertex data.
-        if (color != job.Primvars.end() && opacity != job.Primvars.end() && color->Interpolation != opacity->Interpolation && rank(color->Interpolation) > 0 && rank(opacity->Interpolation) > 0 && polygons) target = Interpolation::FaceVarying;
-        if (const auto layout = layout_of(target)) {
-            const auto count = target == Interpolation::Constant ? (polygons ? face_count : point_count) : layout->Count;
-            SourceValues<vec4> colors{.Values = std::vector<vec4>(count, vec4{1, 1, 1, 1}), .Domain = layout->Domain};
+        const auto color = find_primvar("displayColor"), opacity = find_primvar("displayOpacity");
+        const auto rgb = color == job.Primvars.end() ? Interpolation::Constant : color->Interpolation;
+        const auto alpha = opacity == job.Primvars.end() ? Interpolation::Constant : opacity->Interpolation;
+        const bool mixed = polygons && rgb != alpha && rgb != Interpolation::Constant && alpha != Interpolation::Constant;
+        if (const auto layout = layout_of(mixed ? Interpolation::FaceVarying : std::max(rgb, alpha))) {
+            auto &colors = mesh.Attrs.Colors0.emplace(std::vector<vec4>(layout->Count, vec4{1, 1, 1, 1}), layout->Domain);
             const auto fill = [&](const FetchedPrimvar &p, uint32_t first, uint32_t n) {
-                const auto own = layout_of(p.Interpolation);
-                const auto own_count = p.Interpolation == Interpolation::Constant ? (polygons ? face_count : point_count) : own ? own->Count :
-                                                                                                                                  0u;
-                std::vector<float> values(size_t(own_count) * n);
-                if (!expand(p, [&](uint32_t e, size_t v) { for (uint32_t c = 0; c < n; ++c) values[size_t(e) * n + c] = Component(p, v, c); })) return;
-                for (uint32_t e = 0; e < count; ++e) {
-                    uint32_t at = p.Interpolation == target ? e : 0u;
-                    if (target == Interpolation::FaceVarying && p.Interpolation != Interpolation::FaceVarying) {
-                        at = p.Interpolation == Interpolation::Vertex ? data.FaceCorners[e] : uint32_t(std::upper_bound(face_starts.begin(), face_starts.end(), e) - face_starts.begin()) - 1u;
-                    }
-                    for (uint32_t c = 0; c < n; ++c) colors.Values[e][first + c] = values[size_t(at) * n + c];
-                }
+                if (!valid_layout(p)) return;
+                expand(p, *layout, [&](uint32_t e, size_t v) {
+                    for (uint32_t c = 0; c < n; ++c) colors.Values[e][first + c] = Component(p, v, c);
+                });
             };
             if (color != job.Primvars.end() && color->Values.Components >= 3u) fill(*color, 0u, 3u);
             if (opacity != job.Primvars.end()) fill(*opacity, 3u, 1u);
-            mesh.Attrs.Colors0 = std::move(colors);
             mesh.Attrs.Colors0ComponentCount = opacity != job.Primvars.end() ? 4u : 3u;
-            if (opacity != job.Primvars.end() && std::ranges::any_of(mesh.Attrs.Colors0->Values, [](const vec4 &c) { return c.w < 1.f; })) {
+            if (opacity != job.Primvars.end() && std::ranges::any_of(colors.Values, [](const vec4 &c) { return c.w < 1.f; })) {
                 for (auto &slot : mesh.Slots) slot.Translucent = true;
             }
         }
@@ -1441,21 +1464,18 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
             left_out.push_back(std::format("the primvar {}, whose name the mesh's subdivision attributes give an attribute", p.Name));
             continue;
         }
+        const auto layout = valid_layout(p);
+        if (!layout) {
+            left_out.push_back(std::format("the primvar {}, whose element count does not match its interpolation", p.Name));
+            continue;
+        }
         if (n == 2u && !integral) {
-            Texcoords texcoords{.Name = p.Name, .Role = p.TexcoordRole};
-            if (const auto domain = expand(p, [&](uint32_t e, size_t v) {
-                    if (texcoords.Values.Values.size() <= e) {
-                        texcoords.Values.Values.resize(e + 1u);
-                        texcoords.FlippedV.resize(e + 1u);
-                    }
-                    texcoords.Values.Values[e] = vec2{Component(p, v, 0), Component(p, v, 1)};
-                    texcoords.FlippedV[e] = float(1 - Exact(p, v, 1));
-                })) {
-                texcoords.Values.Domain = *domain;
-                mesh.Texcoords.push_back(std::move(texcoords));
-            } else {
-                left_out.push_back(std::format("the primvar {}, whose element count does not match its interpolation", p.Name));
-            }
+            Texcoords texcoords{.Name = p.Name, .Role = p.TexcoordRole, .Values = {std::vector<vec2>(layout->Count), layout->Domain}, .FlippedV = std::vector<float>(layout->Count)};
+            expand(p, *layout, [&](uint32_t e, size_t v) {
+                texcoords.Values.Values[e] = vec2{Component(p, v, 0), Component(p, v, 1)};
+                texcoords.FlippedV[e] = float(1 - Exact(p, v, 1));
+            });
+            mesh.Texcoords.push_back(std::move(texcoords));
             continue;
         }
         if (n > 4u || (integral && n != 1u)) {
@@ -1465,16 +1485,11 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
         const auto type = integral ? p.Values.Type : std::array{AttributeType::Float, AttributeType::Vec2, AttributeType::Vec3, AttributeType::Vec4}[n - 1u];
         const auto word = [type](double value) { return type == AttributeType::Int ? uint32_t(int32_t(value)) : type == AttributeType::Bool ? uint32_t(value != 0) :
                                                                                                                                               std::bit_cast<uint32_t>(float(value)); };
-        CustomAttribute attribute{.Name = AttributeNameOf(p.Name), .Type = type};
-        const auto domain = expand(p, [&](uint32_t e, size_t v) {
-            if (attribute.Words.size() < size_t(e + 1u) * n) attribute.Words.resize(size_t(e + 1u) * n);
+        CustomAttribute attribute{.Name = AttributeNameOf(p.Name), .Type = type, .Words = std::vector<uint32_t>(size_t(layout->Count) * n), .Domain = layout->Domain};
+        expand(p, *layout, [&](uint32_t e, size_t v) {
             for (uint32_t c = 0; c < n; ++c) attribute.Words[size_t(e) * n + c] = word(Component(p, v, c));
         });
-        if (!domain) {
-            left_out.push_back(std::format("the primvar {}, whose element count does not match its interpolation", p.Name));
-            continue;
-        }
-        attribute.Domain = *domain == SourceDomain::Corner && std::ranges::contains(job.EdgePrimvars, p.Name, &Token::Text) ? SourceDomain::Edge : *domain;
+        if (attribute.Domain == SourceDomain::Corner && std::ranges::contains(job.EdgePrimvars, p.Name, &Token::Text)) attribute.Domain = SourceDomain::Edge;
         // Append loose-edge values after corners with zero for missing entries.
         if (attribute.Domain == SourceDomain::Edge && polygons && !data.Edges.empty()) {
             const auto loose = std::ranges::find(job.LooseEdgeValues, p.Name, &std::pair<std::string, FetchedValues>::first);
@@ -1547,6 +1562,114 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
 }
 } // namespace
 
+void PartitionInstances(PointInstancer &data) {
+    for (auto &part : data.Points) part.Rows.clear();
+    std::set<int64_t> hidden(data.Inactive.begin(), data.Inactive.end());
+    hidden.insert_range(data.Invisible);
+    for (uint32_t i = 0; i < data.Placements.size(); ++i) {
+        const auto &row = data.Placements[i];
+        if (uint32_t(row.Slot) < data.Points.size() && !hidden.contains(row.Id)) data.Points[row.Slot].Rows.push_back(i);
+    }
+}
+
+bool UsesOrientationsf(Prim prim) {
+    const auto attr = AttributeOf(prim, "orientationsf");
+    if (!attr) return false;
+    const auto times = TimeSamples(*attr);
+    const auto first = GetArray<Quatf>(*attr, times.empty() ? Time{} : Time{times.front()});
+    return first && !first->Elements.empty();
+}
+
+std::expected<PointInstancer, std::string> SampleInstances(const Stage &stage, std::string_view path, double time, bool motion, Time base) {
+    const auto at = PrimAt(stage, path);
+    if (!at || TypeName(*at) != "PointInstancer") return std::unexpected{"is not a PointInstancer"};
+    const auto prim = *at;
+    const Conversion c{.Scale = MetersPerUnit(stage), .ZUp = UpAxis(stage) == "Z"};
+    PointInstancer data;
+    if (const auto rel = RelationshipOf(prim, "prototypes")) {
+        for (size_t i = 0, count = Targets(*rel).size(); i < count; ++i)
+            data.Points.push_back({.Slot = uint32_t(i), .Prototype = NoIndex});
+    }
+    const auto indices = GetArray<int32_t>(prim, "protoIndices", time);
+    const size_t count = indices ? indices->Elements.size() : 0;
+    const auto ids = GetArray<int64_t>(prim, "ids", time);
+    data.HasIds = ids && !ids->Elements.empty();
+    if (data.HasIds && ids->Elements.size() != count) return std::unexpected{"has mismatched ids"};
+    if (auto hidden = GetArray<int64_t>(prim, "invisibleIds", time)) data.Invisible.assign_range(hidden->Elements);
+    if (auto inactive = Metadata(prim, "inactiveIds"); inactive && inactive->Type == UsdStorageInt64) {
+        data.Inactive.resize(inactive->Bytes.size() / sizeof(int64_t));
+        if (!data.Inactive.empty()) std::memcpy(data.Inactive.data(), inactive->Bytes.data(), inactive->Bytes.size());
+    }
+    const bool full = UsesOrientationsf(prim);
+    const auto rotation = full ? "orientationsf" : "orientations";
+    const double anchor = base.value_or(time);
+    auto linear = motion ? MotionAt(prim, "positions", anchor, count) : Motion{};
+    auto angular = motion ? MotionAt(prim, rotation, anchor, count, true) : Motion{};
+    const auto dt = float((time - anchor) / TimeCodesPerSecond(stage));
+    linear.Seconds += dt;
+    angular.Seconds += dt;
+    // The OpenUSD transform helper uses all three lower samples when either derivative is valid.
+    const auto sample = [&](std::string_view name) {
+        if (linear.Velocity || angular.Velocity)
+            if (const auto range = Brackets(prim, name, anchor)) return range->Lower;
+        return time;
+    };
+    const auto positions = GetArray<Float3>(prim, "positions", sample("positions"));
+    if (!indices || !positions || positions->Elements.size() != count || count > UINT32_MAX)
+        return std::unexpected{std::format("at code {} needs matching protoIndices and positions. USDKit resolved {} indices and {} positions. Check the arrays at that time code.", time, indices ? std::to_string(count) : "no", positions ? std::to_string(positions->Elements.size()) : "no")};
+    const auto scales = GetArray<Float3>(prim, "scales", sample("scales"));
+    const auto qf = full ? GetArray<Quatf>(prim, rotation, sample(rotation)) : std::nullopt;
+    const auto qh = !full ? GetArray<Quath>(prim, rotation, sample(rotation)) : std::nullopt;
+    const auto valid = [count](const auto &a) { return a && a->Elements.size() == count; };
+    data.Placements.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        quat q{1, 0, 0, 0};
+        if (valid(qf)) q = c.Rotation(qf->Elements[i]);
+        else if (valid(qh)) {
+            const auto &h = qh->Elements[i];
+            q = c.Rotation({{float(h.Imaginary[0]), float(h.Imaginary[1]), float(h.Imaginary[2])}, float(h.Real)});
+        }
+        if (angular.Velocity) {
+            const auto axis = c.Rotate(angular.Velocity->Elements[i]);
+            const vec3 v{axis[0], axis[1], axis[2]};
+            const auto speed = Length(v);
+            if (speed > 0) q = numeric::AngleAxis(speed * angular.Seconds * std::numbers::pi_v<float> / 180, v / speed) * q;
+        }
+        q = Dot(q, q) > 0 ? Normalize(q) : quat{1, 0, 0, 0};
+        const ::Transform pose{linear.Point(c, positions->Elements[i], i), q, valid(scales) ? c.ScaleFactors(scales->Elements[i]) : vec3{1}};
+        data.Placements.push_back({pose, indices->Elements[i], data.HasIds ? ids->Elements[i] : int64_t(i)});
+    }
+    return data;
+}
+
+bool SamplePoints(const Stage &stage, std::string_view path, Time time, bool motion, std::span<Vertex> vertices) {
+    const auto prim = PrimAt(stage, path);
+    if (!prim) return false;
+    Motion movement;
+    const auto points = MeshPoints(*prim, time, motion, {}, movement);
+    if (!points || points->Elements.size() != vertices.size()) return false;
+    const Conversion c{.Scale = MetersPerUnit(stage), .ZUp = UpAxis(stage) == "Z"};
+    for (size_t i = 0; i < vertices.size(); ++i) vertices[i].Position = movement.Point(c, points->Elements[i], i);
+    return true;
+}
+
+std::expected<SceneMesh, std::string> SampleMesh(const Stage &stage, std::string_view path, double time, bool motion, Time base) {
+    Reader reader{.S = stage, .C = {.Scale = MetersPerUnit(stage), .ZUp = UpAxis(stage) == "Z"}, .Timing = {}, .Sample = time, .Base = base, .UseMotion = motion};
+    for (size_t end = 1; end < path.size();) {
+        end = path.find('/', end);
+        const auto p = PrimAt(stage, path.substr(0, end));
+        if (!p) return std::unexpected{"Missing prim"};
+        reader.Chain.push_back(*p);
+        if (end == path.npos) break;
+        ++end;
+    }
+    reader.Out.Nodes.emplace_back();
+    if (reader.Chain.empty() || TypeName(reader.Chain.back()) != "Mesh" || !reader.ReadMesh(reader.Chain.back(), reader.Out.Nodes.front(), MeshKind::Polygons)) return std::unexpected{"Expected a mesh with points"};
+    auto &mesh = reader.Out.Meshes.front();
+    if (auto ok = Convert(reader.Jobs.front(), mesh, reader.C); !ok && !ok.error().starts_with("leaves out")) return std::unexpected{ok.error()};
+    return std::move(mesh);
+}
+
 std::expected<Scene, std::string> ReadScene(const Stage &stage, std::string_view root) {
     Reader reader{.S = stage, .C = {.Scale = MetersPerUnit(stage), .ZUp = UpAxis(stage) == "Z"}, .Timing = TimeOf(stage), .Root = std::string{root}};
     reader.Out.Animation.Time = reader.Timing;
@@ -1556,7 +1679,6 @@ std::expected<Scene, std::string> ReadScene(const Stage &stage, std::string_view
     }
     if (reader.Out.Nodes.empty() && !reader.Out.DomeLight) return std::unexpected{std::string{"the stage holds nothing to import"}};
     reader.ReadLinks();
-
     // Convert arrays on workers and release them on the stage thread.
     std::vector<std::expected<void, std::string>> converted(reader.Jobs.size());
     ParallelFor(uint32_t(reader.Jobs.size()), [&](uint32_t i) { converted[i] = Convert(reader.Jobs[i], reader.Out.Meshes[reader.Jobs[i].Mesh], reader.C); });

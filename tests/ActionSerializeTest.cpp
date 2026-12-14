@@ -8,6 +8,7 @@
 #include "audio/ModalEigenSummary.h"
 #include "audio/ModalModes.h"
 #include "gltf/GltfScene.h"
+#include "graph/GeometryCache.h"
 #include "graph/Graph.h"
 #include "graph/NodeTheme.h"
 #include "mesh/MeshComponents.h"

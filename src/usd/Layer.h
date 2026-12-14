@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdio>
+
 // Store layer specs independently of schema interpretation and composition.
 
 #include "usd/Stage.h"
@@ -30,7 +32,9 @@ enum class SpecType : uint8_t {
 struct ArrayValue {
     Storage Type;
     size_t Count;
-    std::unique_ptr<std::byte[]> Bytes;
+    std::shared_ptr<std::byte[]> Bytes;
+    bool Spooled{};
+    bool operator==(const ArrayValue &) const;
 };
 // An attribute value without a storage type denotes a block.
 using Datum = std::variant<Value, ArrayValue>;
@@ -51,6 +55,7 @@ struct Spec {
     bool Custom{false}, Uniform{false};
     std::optional<std::vector<std::string>> ApiSchemas{};
     std::vector<ArcTarget> References{};
+    std::vector<int64_t> InactiveIds{};
     std::map<std::string, std::string> VariantSelections{};
     std::optional<Datum> Default{};
     std::map<double, Datum> Samples{};
@@ -69,10 +74,12 @@ struct Layer {
     Layer &operator=(const Layer &) = delete;
 };
 
-// Handles are spec indices.
+struct SparseArrays;
+// A sampling handle collects flat arrays for the current frame, including on child prims.
 template<UsdObjectKind> struct SpecHandle {
     Layer *Owner;
     uint32_t Index;
+    SparseArrays *Sampling{};
 };
 using PrimSpec = SpecHandle<UsdObjectKindPrim>;
 using AttributeSpec = SpecHandle<UsdObjectKindAttribute>;
@@ -136,7 +143,7 @@ void SetValue(AttributeSpec, const Value &, Time = {});
 template<Element T> void Set(AttributeSpec attribute, const T &value, Time time = {}) { SetValue(attribute, ScalarValue(value), time); }
 // Call fill once on a span of layer storage.
 template<Flat T> void FillArray(AttributeSpec attribute, size_t count, auto &&fill, Time time = {}) {
-    ArrayValue array{StorageOf<T>, count, std::make_unique_for_overwrite<std::byte[]>(count * sizeof(T))};
+    ArrayValue array{StorageOf<T>, count, std::make_shared_for_overwrite<std::byte[]>(count * sizeof(T))};
     fill(std::span<T>{reinterpret_cast<T *>(array.Bytes.get()), count});
     detail::Put(attribute, std::move(array), time);
 }
@@ -145,6 +152,18 @@ template<Element T> void SetArray(AttributeSpec attribute, std::span<const T> va
     else SetValue(attribute, detail::ValueOf(values, true), time);
 }
 void Block(AttributeSpec);
+
+// Accumulate arrays in increasing time order. A constant stream costs one default.
+// Retain the end of each run before the next change to preserve interpolation.
+struct SparseArrays {
+    Time Previous;
+    std::map<Spec *, ArrayValue> Pending;
+    std::shared_ptr<std::FILE> Spool;
+    bool Failed{};
+    void Store(ArrayValue &, const Datum *prior);
+    PrimSpec At(PrimSpec prim) { return {prim.Owner, prim.Index, this}; }
+    void FinishFrame(double time);
+};
 
 // Choose the format by extension and package USDZ as a USDC layer with files by basename.
 bool Export(const Layer &, const std::filesystem::path &, std::span<const std::filesystem::path> files = {});

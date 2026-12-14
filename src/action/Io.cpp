@@ -109,9 +109,8 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const SaveUsd &a) {
                 const auto bake = graph::BakeMaterialInputs(r, a.BakeSize, "UsdPreviewSurface", "its preview surface exports");
-                const auto save = usd::SaveStage(a.Path, r, bake.Materials);
+                const auto save = usd::SaveStage(a.Path, r, bake, a.SamplesPerFrame);
                 if (!save) return Fail(r, std::format("Error saving USD file '{}': {}", a.Path.string(), save.error()));
-                for (const auto &unbaked : bake.Unbaked) Fail(r, std::format("Saved USD file '{}': {}", a.Path.string(), unbaked));
                 for (const auto &problem : *save) Fail(r, std::format("Saved USD file '{}': {}", a.Path.string(), problem));
             },
             [&](const SaveMaterialX &a) {

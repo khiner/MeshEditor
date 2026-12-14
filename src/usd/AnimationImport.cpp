@@ -206,9 +206,9 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
     }
     if (splice) return;
     // Frame one corresponds to the stage start.
-    const double seconds = time.End > time.Start ? (time.End - time.Start) / time.TimeCodesPerSecond : resolved.empty() ? 0.0 :
-                                                                                                                          double(animation::LastKeySeconds(r));
-    if (time.End > time.Start || !resolved.empty()) {
+    const double seconds = time.HasRange ? (time.End - time.Start) / time.TimeCodesPerSecond : resolved.empty() ? 0.0 :
+                                                                                                                  double(animation::LastKeySeconds(r));
+    if (time.HasRange || !resolved.empty()) {
         r.patch<TimelineRange>(state::Document, [&](TimelineRange &range) {
             range.StartFrame = 1;
             range.EndFrame = 1 + int(std::ceil(seconds * time.FramesPerSecond - 1e-6));

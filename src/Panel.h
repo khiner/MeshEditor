@@ -85,6 +85,7 @@ struct UseCounts;
 struct NodePage;
 } // namespace graph
 struct NodesPanel : Panel {
+    action::nodes::CacheChange CacheDraft{};
     std::shared_ptr<graph::NodePage> Page; // Page and layout retained across frames
     NodeCanvas Canvas{};
     uint64_t Epoch{};

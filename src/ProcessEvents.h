@@ -15,5 +15,6 @@ enum class EventPass { Frame,
                        Settle,
                        Restore,
                        Sample,
+                       SampleGeometry,
                        Render };
 void ProcessComponentEvents(state::Registry &, EventPass = EventPass::Frame);

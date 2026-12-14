@@ -22,6 +22,7 @@ struct SaveGltf {
 // Choose USD format by extension, bake graph inputs as in SaveGltf and report approximated or omitted values.
 struct SaveUsd {
     std::filesystem::path Path;
+    uint32_t SamplesPerFrame{1};
     uint32_t BakeSize{1024};
 };
 struct SaveMaterialX {

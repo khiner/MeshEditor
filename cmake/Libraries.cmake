@@ -45,7 +45,7 @@ target_link_libraries(mesheditor_support PRIVATE basisu_transcoder)
 
 # C++ calls Stage.swift through StageApi.h.
 # The first call loads the dylib, USDKit and the Swift runtime.
-add_library(MeshEditorUsdSwift SHARED src/usd/Stage.swift)
+add_library(MeshEditorUsdSwift SHARED src/usd/Stage.swift src/usd/ArrayEdits.swift)
 target_compile_options(MeshEditorUsdSwift PRIVATE -O -parse-as-library -disable-bridging-pch -import-objc-header "${CMAKE_SOURCE_DIR}/src/usd/StageApi.h")
 set_target_properties(MeshEditorUsdSwift PROPERTIES Swift_LANGUAGE_VERSION 5)
 mesheditor_library(MeshEditorUsd src/usd/Layer.cpp src/usd/LayerUsda.cpp src/usd/LayerUsdc.cpp src/usd/LayerUsdz.cpp src/usd/Stage.cpp src/usd/Package.cpp src/usd/Geom.cpp src/usd/Scene.cpp src/usd/Animation.cpp src/usd/Skel.cpp src/usd/Kept.cpp src/usd/Physics.cpp src/usd/Audio.cpp src/usd/Variants.cpp)
@@ -264,6 +264,7 @@ mesheditor_library(MeshEditorEditor
     src/editor/Timeline.cpp
     src/object/ObjectOps.cpp
     src/graph/Cook.cpp
+    src/graph/GeometryCache.cpp
     src/graph/Plan.cpp
     src/graph/Subgraph.cpp
     src/graph/BuiltinSubgraphs.cpp

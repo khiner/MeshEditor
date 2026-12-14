@@ -3,6 +3,7 @@
 #include "CameraTypes.h"
 #include "gpu/Transform.h"
 #include "gpu/Types.h"
+#include "gpu/Vertex.h"
 #include "mesh/MeshAttributes.h"
 #include "mesh/MeshData.h"
 #include "mesh/Subdivision.h"
@@ -60,7 +61,13 @@ struct Subdivision {
     std::vector<float> CreaseSharpness;
     uint32_t Levels{};
 };
+struct GeometrySamples {
+    std::string Prim;
+    std::vector<double> Times;
+    bool PointsOnly{true};
+};
 struct SceneMesh {
+    GeometrySamples Samples{};
     std::string Path;
     MeshData Data;
     MeshAttributes Attrs;
@@ -121,12 +128,21 @@ struct Instance {
 };
 // A point instancer's placements of one prototype, in the instancer's space.
 struct InstancerPoints {
+    uint32_t Slot{};
+    std::vector<uint32_t> Rows{};
     uint32_t Prototype;
-    std::vector<vec3> Positions, Scales;
-    std::vector<vec4> Rotations; // Unit quaternions as x, y, z, w
 };
 struct PointInstancer {
-    std::vector<InstancerPoints> Points; // By prototype with any visible instance
+    GeometrySamples Samples{};
+    struct Placement {
+        ::Transform Pose;
+        int32_t Slot;
+        int64_t Id{}; // Source row number when the instancer has no authored IDs
+    };
+    std::vector<Placement> Placements;
+    bool HasIds{};
+    std::vector<int64_t> Invisible, Inactive;
+    std::vector<InstancerPoints> Points; // One group per prototype, including empty groups
 };
 
 struct Skeleton {
@@ -175,6 +191,11 @@ inline std::span<const MaterialSlot> MaterialSlotsOf(const Scene &scene, const S
     return {};
 }
 
+bool SamplePoints(const Stage &, std::string_view path, Time, bool motion, std::span<Vertex>);
+std::expected<SceneMesh, std::string> SampleMesh(const Stage &, std::string_view path, double time, bool motion, Time base = {});
+bool UsesOrientationsf(Prim);
+void PartitionInstances(PointInstancer &);
+std::expected<PointInstancer, std::string> SampleInstances(const Stage &, std::string_view path, double time, bool motion, Time base = {});
 // Call on the stage thread to import a subtree with ancestor nodes marked dropped.
 // Fail if the stage contains nothing to import.
 std::expected<Scene, std::string> ReadScene(const Stage &, std::string_view root = {});

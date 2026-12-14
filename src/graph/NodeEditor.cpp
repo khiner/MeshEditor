@@ -5,10 +5,14 @@
 #include "scene/SceneGraph.h"
 
 #include "action/Bone.h"
+#include "action/Build.h"
 #include "action/Selection.h"
+#include "action/Timeline.h"
 #include "action/View.h"
+#include "animation/AnimationData.h"
 #include "armature/ArmatureComponents.h"
 #include "graph/Cook.h"
+#include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/NodeTheme.h"
 #include "graph/NodeView.h"
@@ -17,6 +21,8 @@
 #include "metal/ImGuiTexture.h"
 #include "metal/MetalContext.h"
 #include "render/ObjectGeometry.h"
+#include "selection/SelectionComponents.h"
+#include "timeline/Timeline.h"
 #include "ui/ChoiceCombo.h"
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceUi.h"
@@ -2697,6 +2703,101 @@ void DrawNodeImage(state::Registry &r, NodesPanel &panel, const NodePage &page, 
     const float width = ScrolledContentWidth();
     ImGui::Image(ImTextureRef{mtl::ImGuiTextureId(image->Shown)}, {width, width * float(image->Height) / float(image->Width)});
 }
+void DrawCache(state::Registry &r, NodesPanel &panel, state::Entity active, state::Entity mesh, bool interactive) {
+    using Change = action::nodes::CacheChange;
+    using Op = Change::Operation;
+    const auto node = CacheController(r, active);
+    const auto *link = r.try_get<const CacheLink>(node);
+    const auto send = [&](Change change) {
+        if (interactive) action::Emit(action::nodes::EditCache{node, std::make_unique<Change>(std::move(change))});
+    };
+    auto &draft = panel.CacheDraft;
+    if (link) {
+        TextWrapped("%s", link->File.c_str());
+        TextUnformatted(link->Prim.c_str());
+    }
+    if (Button(link ? "Relink" : "Link USD mesh")) {
+        draft = {.File = link ? link->File : "", .Prim = link ? link->Prim : ""};
+        OpenPopup("USD source");
+    }
+    if (BeginPopup("USD source")) {
+        InputText("File", &draft.File);
+        InputTextWithHint("Prim", "First mesh", &draft.Prim);
+        if (Button("Link") && !draft.File.empty()) {
+            send(draft);
+            CloseCurrentPopup();
+        }
+        EndPopup();
+    }
+    if (!link) return;
+    SameLine();
+    if (Button("Reload")) send({Op::Reload});
+    const auto &errors = r.Resources.get<const CacheReaders>().Errors;
+    if (const auto status = CheckCache(r, *link); !status) TextWrapped("%s Showing the last pose.", status.error().c_str());
+    else if (const auto it = errors.find(active); it != errors.end()) TextWrapped("%s", it->second.c_str());
+    const auto frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+    const auto &p = r.get<const GeometryCache>(node);
+    const double code = CodeAt(r, node, *link, frame);
+    if (!link->Times.empty()) Text("%g to %g at %g codes/s", link->Times.front(), link->Times.back(), link->Rate);
+    Text("Current code %.9g", code);
+    if (!p.UseSourceTime && p.Speed != 0 && !link->Times.empty()) {
+        SameLine();
+        if (Button("Fit Timeline") && interactive) {
+            const double fps = r.get<const TimelineRange>(state::Document).Fps;
+            const auto frame_of = [&](double t) { return std::clamp(link->FrameAt(p, t, fps), 1., double(INT_MAX)); };
+            const double a = frame_of(link->Times.front()), b = frame_of(link->Times.back());
+            action::Emit(action::Phase::Record, action::timeline::SetStartFrame{int(std::floor(std::min(a, b)))}, action::timeline::SetEndFrame{int(std::ceil(std::max(a, b)))});
+        }
+    }
+    SeparatorText("Playback");
+    bool manual = p.UseSourceTime;
+    if (Checkbox("Use Source Time", &manual) && interactive) {
+        const auto toggle = action::UpdateOf<&GeometryCache::UseSourceTime>(node, manual);
+        if (manual && !r.all_of<AnimationClips>(node))
+            action::Emit(action::Phase::Record, action::UpdateOf<&GeometryCache::SourceTime>(node, float((code - link->Origin) / link->Rate)), toggle);
+        else action::Emit(toggle);
+    }
+    auto fields = ui::Edit{r, node};
+    if (p.UseSourceTime) ui::DrawFields<GeometryCache, &GeometryCache::UseSourceTime, &GeometryCache::StartFrame, &GeometryCache::Speed, &GeometryCache::SourceOffset>(fields);
+    else ui::DrawFields<GeometryCache, &GeometryCache::UseSourceTime, &GeometryCache::SourceTime>(fields);
+    if (Button("Freeze")) send({Op::Freeze});
+    SameLine();
+    if (Button("Make Static")) send({Op::MakeStatic});
+    if (link->Slot == UINT32_MAX) return;
+    if (Button("Edit placement")) {
+        draft = {.Op = Op::EditPlacement};
+        const auto object = ViewportObject(r, mesh);
+        if (const auto *selected = r.try_get<const PlacementSelection>(object)) {
+            if (const auto *placements = r.try_get<const GraphPlacements>(mesh); placements && selected->Active < placements->SourceIds.size())
+                draft.Placement.Id = placements->SourceIds[selected->Active];
+        }
+        OpenPopup("Placement");
+    }
+    if (BeginPopup("Placement")) {
+        if (InputScalar("ID", ImGuiDataType_S64, &draft.Placement.Id) || IsWindowAppearing()) {
+            const auto it = std::ranges::find(link->Edits, draft.Placement.Id, &PlacementEdit::Id);
+            draft.Placement = it == link->Edits.end() ? PlacementEdit{draft.Placement.Id} : *it;
+        }
+        auto &delta = draft.Placement.Delta;
+        DragFloat3("Offset", &delta.P.x, .01f);
+        ui::RotationWidget("Rotation", delta.R);
+        DragFloat3("Scale", &delta.S.x, .01f);
+        InputInt("Prototype", &draft.Placement.Prototype);
+        TextDisabled("-1 keeps the source prototype");
+        int visible = int(draft.Placement.Visible);
+        if (Combo("Visibility", &visible, "Original\0Hidden\0Shown\0Deleted\0")) draft.Placement.Visible = PlacementEdit::Visibility(visible);
+        if (Button("Apply")) {
+            send(draft);
+            CloseCurrentPopup();
+        }
+        SameLine();
+        if (Button("Reset")) {
+            send({.Op = Op::ResetPlacement, .Placement = draft.Placement});
+            CloseCurrentPopup();
+        }
+        EndPopup();
+    }
+}
 void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page, uint32_t node, bool interactive) {
     const auto &view = page.View;
     const auto &a = AuthoredOf(r, view);
@@ -2745,7 +2846,9 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
         }
     }
     VisitKind(kind, [&]<typename K> {
-        if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr});
+        if constexpr (std::same_as<K, GeometryCache>) {
+            if (editable) DrawCache(r, panel, active, page.Mesh, interactive);
+        } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr});
     });
     if (kind == KindOf<Op>) DrawOp(a, panel, view, node, interactive && editable);
     if (editable && kind == KindOf<Bake>) DrawNodeImage(r, panel, page, active, "The image appears once the geometry and value bake.");

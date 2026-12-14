@@ -55,6 +55,10 @@ struct Mapping {
     bool Has(std::string_view api) const { return std::ranges::contains(Apis, api); }
     bool Maps(std::string_view name) const {
         if (All || name.starts_with("material:binding") || name.starts_with(MeshEditorNamespace)) return true;
+        if ((Type == "Mesh" || Type == "PointInstancer") && (name == "velocities" || name == "accelerations" || name == "angularVelocities")) {
+            for (const auto stream : {"points", "positions", "velocities", "accelerations", "angularVelocities"})
+                if (const auto a = AttributeOf(Owner, stream); a && !TimeSamples(*a).empty()) return true;
+        }
         if (Imageable && (name == "visibility" || name == "extentsHint")) return true;
         if (name == "xformOpOrder" || std::ranges::contains(Ops, name)) return true;
         if (std::ranges::any_of(Lists, [&](Names names) { return std::ranges::contains(names, name); })) return true;
@@ -173,7 +177,10 @@ KeptPrim Keep(Prim prim, std::span<const std::string> property_names, bool unrea
     kept.Metadata = MetadataOf(prim, MappedPrimFields);
     // Skip instances listed in inactiveIds.
     if (mapping.Type == "PointInstancer") kept.Metadata.erase("inactiveIds");
-    ReadProperties(prim, property_names, kept, [&](const std::string &name) { return mapping.Maps(name); });
+    ReadProperties(prim, property_names, kept, [&](const std::string &name) {
+        if (unread && (name == "velocities" || name == "accelerations" || name == "angularVelocities")) return false;
+        return mapping.Maps(name);
+    });
     return kept;
 }
 

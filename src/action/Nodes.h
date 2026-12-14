@@ -5,6 +5,7 @@
 #include "graph/BuiltinSubgraphs.h"
 #include "graph/InlineSelection.h"
 #include "graph/ItemGraph.h"
+#include "graph/PlacementEdit.h"
 #include "render/Image.h"
 #include "state/Entity.h"
 
@@ -215,6 +216,23 @@ struct SetExtrudeOffset {
     vec3 Value;
 };
 
+struct CacheChange {
+    enum class Operation : uint8_t { Link,
+                                     Reload,
+                                     Freeze,
+                                     MakeStatic,
+                                     EditPlacement,
+                                     ResetPlacement };
+    Operation Op{};
+    std::string File, Prim;
+    graph::PlacementEdit Placement;
+};
+struct EditCache {
+    state::Entity Node;
+    std::unique_ptr<CacheChange> Change;
+};
+void Apply(state::Registry &, const EditCache &);
+
 // Names starting with a period are reserved for internal attributes.
 struct SetAttributeName {
     state::Entity Node;
@@ -282,7 +300,7 @@ void Apply(state::Registry &, const SetOpInput &);
 void Apply(state::Registry &, const SetOpOutputType &);
 void Apply(state::Registry &, const ChangeOp &);
 
-using Action = std::variant<AddNode, AppendSubgraphNode, Link, Unlink, SetDisplay, SetBypass, EditSelection, FinishSelection, SetOperationHandle, SetExtrudeOffset, MoveNodes, AutoLayout, UnplaceNode, SelectItems, DeleteItems, MoveItems, RenameItem, ExposePort, AssignReference, Collapse, Expand, ExposeSocket, SetPortValue, RenamePort, RemovePort, MovePort, SetAttributeName, SetInlineSelection, FreezeGraph, DuplicateNodes, DeleteNodes, InsertNode, SetOpInput, SetOpOutputType, ChangeOp, MakeUnique, DeleteSubgraph, ClearPortValue, AddMaterialGraph>;
+using Action = std::variant<AddNode, AppendSubgraphNode, Link, Unlink, SetDisplay, SetBypass, EditSelection, FinishSelection, SetOperationHandle, SetExtrudeOffset, MoveNodes, AutoLayout, UnplaceNode, SelectItems, DeleteItems, MoveItems, RenameItem, ExposePort, AssignReference, Collapse, Expand, ExposeSocket, SetPortValue, RenamePort, RemovePort, MovePort, SetAttributeName, SetInlineSelection, FreezeGraph, DuplicateNodes, DeleteNodes, InsertNode, SetOpInput, SetOpOutputType, ChangeOp, MakeUnique, DeleteSubgraph, ClearPortValue, AddMaterialGraph, EditCache>;
 
 void Apply(state::Registry &, const Action &);
 

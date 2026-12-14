@@ -34,11 +34,9 @@ struct Channel {
     bool RestRelative{false}; // Joint values relative to rest transform.
 };
 
-// Use the start time code for a positive duration and zero otherwise.
-constexpr double ZeroSecondsCode(double start, double end) { return end > start ? start : 0; }
-
 struct StageTime {
     double Start, End, TimeCodesPerSecond, FramesPerSecond;
+    bool HasRange{}; // Includes an explicitly authored single frame.
 
     float Seconds(double time) const { return float((time - Start) / TimeCodesPerSecond); }
 };

@@ -257,8 +257,11 @@ bool Record(Project &session, std::span<action::Action> actions, EventPass pass,
         auto &frame = session.R.Resources.get<FrameState>();
         frame.Scene = ActingScene(session.R);
         const ActionInputs inputs{frame.Scene, frame.DeltaTime, session.R.get<const PlaybackFrame>(state::Document).Value, session.R.get<const TimelinePlayback>(state::Document).CurrentFrame, frame.FixedFrameStep, pass, frame.DisplayFramebufferScale, staged};
-        if (session.R.all_of<ActionInputs>(state::Document)) session.R.replace_if_changed(state::Document, inputs);
-        else session.R.emplace<ActionInputs>(state::Document, inputs);
+        // A read-only export must leave the last recorded action's workspace intact.
+        if (keep) {
+            if (session.R.all_of<ActionInputs>(state::Document)) session.R.replace_if_changed(state::Document, inputs);
+            else session.R.emplace<ActionInputs>(state::Document, inputs);
+        }
         const auto workspace = keep ? std::optional{session.History.CaptureWorkspace()} : std::nullopt;
         frame.GestureOpen |= staged;
         if (session.R.Resources.get<action::Errors>().Messages.size() == errors) Tick(session, a, pass);

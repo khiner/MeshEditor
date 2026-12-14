@@ -74,7 +74,7 @@ void PermuteFaces(const MeshData &data, std::span<const uint32_t> faces, SourceD
     values = std::move(sorted);
 }
 
-PreparedMesh PrepareMeshSources(MeshData &data, MeshAttributes &attrs, MeshPrimitives &primitives) {
+void OrderFaces(MeshData &data, MeshAttributes &attrs, MeshPrimitives &primitives) {
     const uint32_t face_count = data.FaceCount();
     const auto for_each_channel = [&](auto &&fn) {
         if (attrs.Normals) fn(*attrs.Normals);
@@ -115,7 +115,10 @@ PreparedMesh PrepareMeshSources(MeshData &data, MeshAttributes &attrs, MeshPrimi
         data.FaceCorners = std::move(sorted_corners);
         indices = std::move(sorted_indices);
     }
+}
 
+PreparedMesh PrepareMeshSources(MeshData &data, MeshAttributes &attrs) {
+    const auto face_count = data.FaceCount();
     // Tangents, colors and UVs attach to polygon corners before welding rewrites vertex indices.
     PreparedMesh prepared;
     if (face_count > 0) {
@@ -189,12 +192,25 @@ void CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const Cust
         const auto count = domain == AttributeDomain::Vertex ? vertices.Count : domain == AttributeDomain::Face ? faces.Count :
             domain == AttributeDomain::Edge                                                                     ? uint32_t(element_words.size() / n) :
                                                                                                                   corners.Count;
-        const auto attribute = meshes.AddAttribute(id, domain, custom.Type, {custom.Name.data(), strnlen(custom.Name.data(), custom.Name.size())}).value();
+        const std::string_view name{custom.Name.data(), strnlen(custom.Name.data(), custom.Name.size())};
+        auto attribute = meshes.FindAttribute(id, name);
+        if (attribute != InvalidOffset && (meshes.GetAttribute(attribute).Domain != domain || meshes.GetAttribute(attribute).Type != custom.Type)) {
+            meshes.ReleaseAttribute(attribute);
+            attribute = InvalidOffset;
+        }
+        const bool fresh = attribute == InvalidOffset;
+        if (fresh) attribute = meshes.AddAttribute(id, domain, custom.Type, name).value();
         WithAttributeScalar(custom.Type, [&]<AttributeScalar T>() {
             const auto values = std::make_unique<T[]>(count);
             for (uint32_t i = 0u; i < std::min(count, uint32_t(words.size() / n)); ++i) {
                 if constexpr (std::same_as<T, bool>) values[i] = words[i] != 0u;
                 else std::memcpy(&values[i], &words[size_t(i) * n], sizeof(T));
+            }
+            if (!fresh) {
+                const auto previous = meshes.AttributeView<T>(attribute);
+                uint32_t i = 0;
+                while (i < count && previous[i] == values[i]) ++i;
+                if (i == count) return;
             }
             meshes.SetAttribute<T>(attribute, 0u, std::span<const T>{values.get(), count});
         });
@@ -278,7 +294,59 @@ void ApplyHeldSharpness(MeshStore &meshes, const Mesh &mesh, const HeldShading &
         if (held.SharpEdges[h]) sharp_edges[*c.Edge(he::HH{h})] = 1;
     }
 }
+
+MeshStore::LayerChanges ApplySourceLayers(MeshStore &store, const Mesh &mesh, const MeshSource &source, const PreparedMesh &prepared) {
+    const auto id = mesh.GetStoreId();
+    const auto &held = source.Attrs.Shading;
+    const bool authored = !prepared.AuthoredCornerNormals.empty() || (held && held->AuthoredNormals);
+    const auto changes = store.SetMeshLayers(id, source.Data, source.Attrs, source.Primitives, prepared.Layers, authored);
+    CreateCustomAttributes(store, id, source.Attrs.Custom);
+    if (held) ApplyHeldSharpness(store, mesh, *held);
+    else if (changes.Shade) InitializeSharpness(store, mesh, source.Primitives, source.FlatShaded);
+    return changes;
+}
 } // namespace
+
+std::optional<SourceRefresh> RefreshMeshSource(state::Registry &r, uint32_t id, MeshSource &source) {
+    auto &store = r.Resources.get<MeshStore>();
+    const Mesh mesh{store, id};
+    const auto &record = store.Get(id);
+    const auto &a = store.Arenas();
+    auto &data = source.Data;
+    if (!data.FaceCount() || source.Weld || !data.Edges.empty() || !record.FacePrimitivesReady ||
+        data.FaceCount() != mesh.FaceCount() || data.Positions.size() != mesh.VertexCount() ||
+        data.FaceCorners.size() != mesh.HalfEdgeCount() || !(a.FaceCorners.Set(record.FaceCorners).Flags & 1u) ||
+        !(a.FaceTriangles.Set(record.FaceData).Flags & 1u) || record.PrimitiveMaterials.Count != std::max<size_t>(1, source.Primitives.MaterialIndices.size())) return {};
+
+    OrderFaces(data, source.Attrs, source.Primitives);
+    if (!std::ranges::equal(data.FaceCorners, a.FaceCorners.Get(record.FaceCorners))) return {};
+    const auto &connectivity = mesh.GetConnectivity();
+    for (uint32_t f = 0; f < data.FaceCount(); ++f)
+        if (connectivity.FaceRange(f).x != data.FaceStart(f)) return {};
+
+    const auto vertices = a.Vertices.Get(record.Vertices);
+    const bool moved = !std::ranges::equal(vertices, data.Positions, {}, &Vertex::Position);
+    if (moved) {
+        const auto dst = a.Vertices.Buffer.GetMutableSpan<Vertex>(a.Vertices.Dense(record.Vertices));
+        for (size_t i = 0; i < dst.size(); ++i) dst[i].Position = data.Positions[i];
+    }
+    auto prepared = PrepareMeshSources(data, source.Attrs);
+    std::vector<uint32_t> removed;
+    store.ForEachNamedAttribute(id, [&](uint32_t i, const NamedAttribute &attr) {
+        if (!std::ranges::contains(source.Attrs.Custom, attr.Name, &CustomAttribute::Name)) removed.push_back(i);
+    });
+    for (auto i : removed) store.ReleaseAttribute(i);
+    const auto changes = ApplySourceLayers(store, mesh, source, prepared);
+    if (changes.Shade) {
+        if (!prepared.AuthoredCornerNormals.empty()) VisitFaceLoops(store, GetMeshPipelines(r), std::span{&id, 1u}, [&](uint32_t, FaceLoops &&loops) {
+            SharpenAuthored(store, mesh, data, prepared.AuthoredCornerNormals, loops);
+        });
+        ShadeNewMeshes(r);
+        const auto &held = source.Attrs.Shading;
+        ApplyCornerNormals(store, mesh, prepared.AuthoredCornerNormals, held ? std::span{held->CornerNormals} : std::span<CustomNormal>{});
+    }
+    return SourceRefresh{moved, changes.Render};
+}
 
 std::vector<CreatedMesh> CreateMeshes(state::Registry &r, std::span<MeshSource> sources) {
     auto &meshes = r.Resources.get<MeshStore>();
@@ -291,7 +359,8 @@ std::vector<CreatedMesh> CreateMeshes(state::Registry &r, std::span<MeshSource> 
     {
         const profile::CpuScope scope{"PrepareMeshes"};
         ParallelFor(uint32_t(sources.size()), [&](uint32_t i) {
-            prepared[i] = PrepareMeshSources(sources[i].Data, sources[i].Attrs, sources[i].Primitives);
+            OrderFaces(sources[i].Data, sources[i].Attrs, sources[i].Primitives);
+            prepared[i] = PrepareMeshSources(sources[i].Data, sources[i].Attrs);
         });
     }
     // Release host copies before the in-place GPU weld.
@@ -323,14 +392,9 @@ std::vector<CreatedMesh> CreateMeshes(state::Registry &r, std::span<MeshSource> 
 
     std::vector<uint32_t> authored_ids, authored_sources;
     for (uint32_t i = 0; i < sources.size(); ++i) {
-        auto &source = sources[i];
-        const bool authored = !prepared[i].AuthoredCornerNormals.empty();
-        meshes.CreateMesh(ids[i], source.Data, source.Attrs, source.Primitives, prepared[i].Layers, authored || (source.Attrs.Shading && source.Attrs.Shading->AuthoredNormals));
-        CreateCustomAttributes(meshes, ids[i], source.Attrs.Custom);
         const Mesh mesh{meshes, ids[i]};
-        if (source.Attrs.Shading) ApplyHeldSharpness(meshes, mesh, *source.Attrs.Shading);
-        else InitializeSharpness(meshes, mesh, source.Primitives, source.FlatShaded);
-        if (authored && mesh.FaceCount() > 0) {
+        ApplySourceLayers(meshes, mesh, sources[i], prepared[i]);
+        if (!prepared[i].AuthoredCornerNormals.empty() && mesh.FaceCount() > 0) {
             authored_ids.push_back(ids[i]);
             authored_sources.push_back(i);
         }
@@ -391,8 +455,9 @@ uint32_t CreateShadedMesh(state::Registry &r, MeshSource source) {
     return id;
 }
 
-void EncodeAuthoredCornerNormals(MeshStore &meshes, const Mesh &mesh, std::span<const vec3> authored) {
+void ApplyCornerNormals(MeshStore &meshes, const Mesh &mesh, std::span<const vec3> authored, std::span<const CustomNormal> held) {
     const auto id = mesh.GetStoreId();
+    if (!held.empty()) return meshes.SetCustomCornerNormals(id, held);
     const auto &record = meshes.Get(id);
     if (authored.empty() || record.TriangleCount == 0) return;
     const auto derived = meshes.GetCornerNormalView(id);

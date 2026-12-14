@@ -1,0 +1,35 @@
+#usda 1.0
+(
+    metersPerUnit = 1
+    startTimeCode = 1
+    endTimeCode = 5
+)
+def Mesh "Flag" (
+    variants = { string take = "wind" }
+    prepend variantSets = "take"
+) {
+    uniform token subdivisionScheme = "none"
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices.timeSamples = { 1: [0,1,2], 4: [1,2,0] }
+    texCoord2f[] primvars:st = [(0,0),(1,0),(0,1)] (
+        interpolation = "faceVarying"
+    )
+    int[] primvars:st:indices.timeSamples = { 1: [0,1,2], 4: [1,2,0] }
+    variantSet "take" = {
+        "wind" (
+            clips = {
+                dictionary default = {
+                    asset[] assetPaths = [@animated_geometry.usda@, @animated_return.usda@]
+                    double2[] active = [(1,0), (3,1)]
+                    double2[] times = [(1,1001), (3,1005), (5,1009)]
+                    string primPath = "/Flag"
+                }
+            }
+        ) {
+            point3f[] points
+        }
+        "still" {
+            point3f[] points = [(-1,-1,0), (1,-1,0), (0,1,0)]
+        }
+    }
+}

@@ -28,6 +28,7 @@
 #include "editor/Engine.h"
 #include "gizmo/GizmoInteraction.h"
 #include "gltf/GltfScene.h"
+#include "graph/Cook.h"
 #include "graph/NodeEditor.h"
 #include "image/ImageEncode.h"
 #include "mesh/Mesh.h"
@@ -62,6 +63,7 @@
 #include "ui/InterfaceUi.h"
 #include "ui/MacBackend.h"
 #include "ui/ReportsUi.h"
+#include "usd/SceneExport.h"
 #include "usd/SceneImport.h"
 #include "viewport/FrameState.h"
 #include "viewport/MaterialPreview.h"
@@ -888,8 +890,19 @@ void DrawMainMenuBar(state::Registry &r, PanelsState &panels) {
             if (MenuItem("Save glTF", nullptr)) {
                 FileDialog::ShowSave("gltf;glb", "scene.gltf", [](const fs::path &path) { action::Emit(action::io::SaveGltf{.Path = path}); });
             }
-            if (MenuItem("Save USD", nullptr)) {
-                FileDialog::ShowSave("usda;usdc;usdz", "scene.usdc", [](const fs::path &path) { action::Emit(action::io::SaveUsd{.Path = path}); });
+            const auto save_usd = [](uint32_t samples) {
+                FileDialog::ShowSave("usda;usdc;usdz", "scene.usdc", [samples](const fs::path &path) { action::Emit(action::io::SaveUsd{.Path = path, .SamplesPerFrame = samples}); });
+            };
+            if (TimeDependentMeshes(r).empty()) {
+                if (MenuItem("Save USD", nullptr)) save_usd(1);
+            } else if (BeginMenu("Save USD")) {
+                const auto &range = r.get<const TimelineRange>(state::Document);
+                Text("Frames %d to %d at %g fps", range.StartFrame, range.EndFrame, range.Fps);
+                TextDisabled("Baked motion can differ between samples.");
+                SeparatorText("Geometry samples per frame");
+                for (const auto count : {1u, 2u, 4u, 8u})
+                    if (MenuItem(std::format("{}  ({} samples/s)", count, count * range.Fps).c_str())) save_usd(count);
+                EndMenu();
             }
             EndMenu();
         }
@@ -1303,7 +1316,7 @@ bool FrameScene(state::Registry &r, state::Entity viewport, float aspect_ratio) 
             for (uint32_t p = 0; p < block.Count; ++p) frame(ri.BufferIndex + p, worlds[ri.BufferIndex + p]);
         });
     }
-    if (scene.Min.x > scene.Max.x || scene.Min.y > scene.Max.y || scene.Min.z > scene.Max.z) return !any_bounded_instance;
+    if (scene.Min.x > scene.Max.x || scene.Min.y > scene.Max.y || scene.Min.z > scene.Max.z) return !any_bounded_instance || !TimeDependentMeshes(r).empty();
 
     const auto center = (scene.Min + scene.Max) * 0.5f;
     const float ca = Dot(center, right), cb = Dot(center, up), cf = Dot(center, away);
@@ -1805,6 +1818,7 @@ void run(const char *initial_file, bool empty, const CaptureRequest &capture) {
     InitViewportMedia(r);
     // Continue interactive drawing during pipeline compilation and preserve every requested render or benchmark frame.
     const bool interactive = capture.RenderBasename.empty() && capture.BenchFrames == 0;
+    if (interactive) r.Resources.emplace<usd::ExportReview>(FileDialog::ConfirmReplace);
     GetPipelines(r).Main.Compiler.Background = interactive;
 
     auto *const layer = window.Layer();

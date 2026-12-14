@@ -26,6 +26,7 @@
 #include "audio/RealImpact.h"
 #include "audio/WavWriter.h"
 #include "graph/Cook.h"
+#include "graph/GeometryCache.h"
 #include "graph/Graph.h"
 #include "graph/ItemGraph.h"
 #include "graph/MaterialGraphs.h"
@@ -251,6 +252,7 @@ struct Writer {
     std::map<state::Entity, std::string> DormantPaths{};
     std::map<std::string, std::vector<Token>> MaterialVariantSets{};
     std::map<std::string, std::string> ConvertedSounds{}; // WAV replacements for unsupported package formats
+    uint32_t SamplesPerFrame{1};
     double StartCode{0}, CodesPerSecond{24}; // StartCode corresponds to zero seconds.
     std::optional<uint32_t> ActiveAnimation{};
 
@@ -264,6 +266,11 @@ struct Writer {
         for (uint32_t n = 1; Used.contains(path); ++n) path = std::format("{}_{}", base, n);
         Used.insert(path);
         return path;
+    }
+
+    static void WriteArray(AttributeSpec attr, const auto &range, auto project, Time time = {}) {
+        using T = std::remove_cvref_t<std::invoke_result_t<decltype(project), std::ranges::range_reference_t<decltype(range)>>>;
+        FillArray<T>(attr, range.size(), [&](auto out) { std::ranges::transform(range, out.begin(), project); }, time);
     }
 
     AttributeSpec Attr(PrimSpec prim, std::string_view name, std::string_view type, bool uniform = false) const { return MakeAttribute(prim, name, type, false, uniform); }
@@ -360,6 +367,49 @@ struct Writer {
     }
     static constexpr std::array<std::string_view, 3> TransformFields{"translations", "rotations", "scales"};
 
+    // Only remove new files from an abandoned export. Reused files belong to the user.
+    std::vector<std::filesystem::path> Created{};
+    ~Writer() {
+        std::error_code error;
+        for (const auto &file : Created) std::filesystem::remove(file, error);
+    }
+
+    std::string WriteAsset(std::string_view name, std::span<const std::byte> bytes) {
+        auto target = Dir / std::filesystem::path{std::string{name}}.filename();
+        // USDZ permits PNG, JPEG, OpenEXR, AVIF, WAV, MP3 and M4A assets.
+        // Convert other images to PNG.
+        static constexpr std::array PackageExtensions{".usda", ".usdc", ".usd", ".usdz", ".png", ".jpg", ".jpeg", ".exr", ".avif", ".wav", ".mp3", ".m4a"};
+        std::vector<std::byte> png;
+        if (Package && !std::ranges::contains(PackageExtensions, target.extension().string())) {
+            auto encoded = DecodeImageRgba8(bytes, name).and_then([&](const DecodedImage &image) { return EncodeImagePngRgba8(image.Pixels, image.Width, image.Height, name); });
+            if (!encoded) {
+                Problem(std::format("The image {} is not written: {}", name, encoded.error()));
+                return std::string{};
+            }
+            png = std::move(*encoded);
+            bytes = png;
+            target.replace_extension(".png");
+        }
+        // Reuse identical files and number conflicting names.
+        const auto same = [&](const std::filesystem::path &path) {
+            const auto existing = File::Read(path);
+            return existing && std::ranges::equal(*existing, bytes);
+        };
+        const auto stem = target.stem().string(), extension = target.extension().string();
+        for (uint32_t n = 1; Packaged.contains(target) || (!Package && std::filesystem::exists(target) && !same(target)); ++n) target = Dir / std::format("{}_{}{}", stem, n, extension);
+        if (!Package && std::filesystem::exists(target)) {
+            Packaged.insert(target);
+            return std::format("./{}", target.filename().string());
+        }
+        if (const auto written = File::WriteAtomic(target, bytes); !written) {
+            Problem(std::format("The image {} is not written: {}", name, written.error()));
+            return std::string{};
+        }
+        if (!Package) Created.push_back(target);
+        Packaged.insert(target);
+        return std::format("./{}", target.filename().string());
+    }
+
     // Return an asset path and copy packaged or embedded files alongside the stage.
     std::string AssetOf(const std::string &file, bool identifier = false) {
         if (file.empty()) return file;
@@ -370,40 +420,6 @@ struct Writer {
         };
         if (const auto found = Files.find(file); found != Files.end()) return held(found->second);
         std::string asset = file;
-        const auto write = [&](std::string_view name, std::span<const std::byte> bytes) {
-            auto target = Dir / std::filesystem::path{std::string{name}}.filename();
-            // USDZ permits PNG, JPEG, OpenEXR, AVIF, WAV, MP3 and M4A assets.
-            // Convert other images to PNG.
-            static constexpr std::array PackageExtensions{".usda", ".usdc", ".usd", ".usdz", ".png", ".jpg", ".jpeg", ".exr", ".avif", ".wav", ".mp3", ".m4a"};
-            std::vector<std::byte> png;
-            if (Package && !std::ranges::contains(PackageExtensions, target.extension().string())) {
-                auto encoded = DecodeImageRgba8(bytes, name).and_then([&](const DecodedImage &image) { return EncodeImagePngRgba8(image.Pixels, image.Width, image.Height, name); });
-                if (!encoded) {
-                    Problem(std::format("The image {} is not written: {}", name, encoded.error()));
-                    return std::string{};
-                }
-                png = std::move(*encoded);
-                bytes = png;
-                target.replace_extension(".png");
-            }
-            // Reuse identical files and number conflicting names.
-            const auto same = [&](const std::filesystem::path &path) {
-                const auto existing = File::Read(path);
-                return existing && std::ranges::equal(*existing, bytes);
-            };
-            const auto stem = target.stem().string(), extension = target.extension().string();
-            for (uint32_t n = 1; Packaged.contains(target) || (!Package && std::filesystem::exists(target) && !same(target)); ++n) target = Dir / std::format("{}_{}{}", stem, n, extension);
-            if (!Package && std::filesystem::exists(target)) {
-                Packaged.insert(target);
-                return std::format("./{}", target.filename().string());
-            }
-            if (const auto written = File::WriteAtomic(target, bytes); !written) {
-                Problem(std::format("The image {} is not written: {}", name, written.error()));
-                return std::string{};
-            }
-            Packaged.insert(target);
-            return std::format("./{}", target.filename().string());
-        };
         const Image *embedded = nullptr;
         for (const auto [_, image] : R.view<const Image>().each()) {
             if (std::holds_alternative<std::vector<std::byte>>(image.Source) && image.Name == file) embedded = &image;
@@ -411,11 +427,11 @@ struct Writer {
         if (embedded) {
             auto name = std::filesystem::path{std::string{InnermostPath(embedded->Name)}}.filename().string();
             if (std::filesystem::path{name}.extension().empty()) name += ExtensionOf(embedded->MimeType);
-            asset = write(name, std::get<std::vector<std::byte>>(embedded->Source));
+            asset = WriteAsset(name, std::get<std::vector<std::byte>>(embedded->Source));
         } else if (const auto member = file.contains('[') ? MapPackageMember(file) : std::nullopt) {
-            asset = write(InnermostPath(file), member->Bytes);
+            asset = WriteAsset(InnermostPath(file), member->Bytes);
         } else if (Package && std::filesystem::exists(file)) {
-            if (const auto bytes = File::Read(file)) asset = write(std::filesystem::path{file}.filename().string(), std::as_bytes(std::span{*bytes}));
+            if (const auto bytes = File::Read(file)) asset = WriteAsset(std::filesystem::path{file}.filename().string(), std::as_bytes(std::span{*bytes}));
         } else if (const std::filesystem::path path{file}; !Package && path.is_absolute() && std::filesystem::exists(path)) {
             // Write external paths relative to the stage when both share a directory below the filesystem root.
             const auto from = path.lexically_normal(), dir = std::filesystem::absolute(Dir).lexically_normal();
@@ -1079,12 +1095,15 @@ struct Writer {
                     }
                 }
                 const auto png = EncodeImagePngRgba8(rgba, held->Width, held->Height, "baked input");
-                if (!png) return {};
+                if (!png) {
+                    Problem(png.error());
+                    return {};
+                }
                 const auto name = std::format("{}_{}.png", PrimName(R.get<const Material>(material_entity).Name), uint32_t(input));
-                const auto file = (Dir / name).string();
-                if (!File::WriteAtomic(file, *png)) return {};
-                Packaged.insert(file);
-                Files.emplace(file, std::format("./{}", name));
+                const auto asset = WriteAsset(name, *png);
+                if (asset.empty()) return {};
+                const auto file = (Dir / asset).lexically_normal().string();
+                Files.emplace(file, asset);
                 return std::pair{file, held->Components};
             }
             return {};
@@ -1247,6 +1266,45 @@ struct Writer {
         std::string Geometry{}; // Nest the gprim under an Xform when the object has children.
     };
     std::vector<Job> Jobs{};
+    std::map<state::Entity, PrimSpec> AnimatedMeshes;
+    struct AnimatedInstancer {
+        PrimSpec Prim;
+        const Job &Plan;
+        state::Entity Source;
+        bool Preserve{true};
+    };
+    std::vector<AnimatedInstancer> AnimatedInstancers;
+    std::map<state::Entity, std::vector<std::pair<PrimSpec, uint32_t>>> AnimatedSubsets;
+    std::set<state::Entity> Timed;
+    std::set<state::Entity> &Unmapped;
+
+    struct Cache {
+        state::Entity Node{state::Null};
+        uint32_t Slot{UINT32_MAX};
+    };
+    std::map<state::Entity, Cache> Caches;
+
+    Cache CacheOf(state::Entity mesh) const {
+        const auto it = Caches.find(mesh);
+        return it == Caches.end() ? Cache{} : it->second;
+    }
+
+    bool SharedRows(std::span<const state::Entity> parts) const {
+        std::set<uint32_t> slots;
+        state::Entity owner = state::Null;
+        for (auto part : parts) {
+            if (Unmapped.contains(part)) return false;
+            const auto mesh = R.get<const ObjectGeometry>(part).Entity;
+            const auto [node, slot] = CacheOf(mesh);
+            if (slot == UINT32_MAX) continue;
+            const auto controller = graph::CacheController(R, node);
+            if (owner != state::Null && owner != controller) return false;
+            owner = controller;
+            if (!slots.insert(slot).second) return false;
+        }
+        return slots.empty() || slots.size() == parts.size();
+    }
+
     std::map<state::Entity, std::string> SkeletonPaths{};
 
     bool PlacesInstances(state::Entity object) const {
@@ -1328,15 +1386,19 @@ struct Writer {
             job.Kind = Kind::Camera;
         } else if (kind == ObjectType::Light) {
             job.Kind = Kind::Light;
-        } else if (const auto *instance = R.try_get<const Instance>(e)) {
+        } else if (const auto *instance = R.try_get<const ::Instance>(e)) {
             job.Kind = Kind::Instance;
             job.Type = KeptTypeOf(e, path);
             job.Prototype = PrototypePath(instance->Primary().Subgraph);
             for (const auto &set : instance->Sets) Branches(set, [&](const auto &, auto graph) { PrototypePath(graph); });
         } else if (!children.empty() && std::ranges::all_of(children, [&](state::Entity child) { return PlacesInstances(child) && R.get<const Transform>(child) == Transform{} && ChildrenOf(child).empty(); })) {
-            // Combine colocated point objects under an Empty into one instancer.
-            job.Kind = Kind::Instancer;
-            job.Parts = std::exchange(children, {});
+            if (SharedRows(children)) {
+                job.Kind = Kind::Instancer;
+                job.Parts = std::exchange(children, {});
+            } else {
+                job.Type = "Xform";
+                Problem(std::format("Exported {} as separate instancers because its point branches no longer share source rows", path));
+            }
         } else {
             job.Type = KeptTypeOf(e, path);
         }
@@ -1458,8 +1520,8 @@ struct Writer {
                     const auto mesh_entity = R.get<const ObjectGeometry>(e).Entity;
                     const auto cage = CageOf(R, mesh_entity, Cages);
                     const Mesh mesh{R.Resources.get<const MeshStore>(), cage ? cage->StoreId : R.get<const EvaluatedMesh>(mesh_entity).StoreId};
-                    return mesh.FaceCount() ? "Mesh" : mesh.EdgeCount() ? "BasisCurves" :
-                                                                          "Points";
+                    return mesh.FaceCount() || Caches.contains(mesh_entity) ? "Mesh" : mesh.EdgeCount() ? "BasisCurves" :
+                                                                                                          "Points";
                 }
                 case Kind::Shape: return std::string{ShapeOf(R, R.get<const ObjectGeometry>(e).Entity)->Type};
                 case Kind::Camera: return "Camera";
@@ -1500,7 +1562,7 @@ struct Writer {
             case Kind::Light: WriteLight(prim, e); break;
             case Kind::Instance:
                 SetMetadata(prim, "instanceable", ScalarValue(true));
-                if (const auto &instance = R.get<const Instance>(e); !instance.Sets.empty()) {
+                if (const auto &instance = R.get<const ::Instance>(e); !instance.Sets.empty()) {
                     std::vector<Token> names;
                     for (const auto &entry : instance.Sets) {
                         const auto set = PrimName(entry.Name);
@@ -1540,8 +1602,11 @@ struct Writer {
         const auto mesh_entity = R.get<const ObjectGeometry>(object).Entity;
         const auto cage = CageOf(R, mesh_entity, Cages);
         const auto store_id = cage ? cage->StoreId : R.get<const EvaluatedMesh>(mesh_entity).StoreId;
-        if (geometry) WriteMeshData(*geometry, mesh_entity, store_id, cage.has_value());
-        if (!Mesh{R.Resources.get<const MeshStore>(), store_id}.FaceCount()) {
+        if (geometry) {
+            if (Timed.contains(mesh_entity)) AnimatedMeshes.emplace(mesh_entity, *geometry);
+            else WriteMeshData(*geometry, mesh_entity, store_id, cage.has_value());
+        }
+        if (!Mesh{R.Resources.get<const MeshStore>(), store_id}.FaceCount() && !Caches.contains(mesh_entity)) {
             const auto materials = MaterialsOf(mesh_entity, store_id);
             BindMaterial(prim, materials.empty() ? state::Null : materials.front(), mesh_entity);
             return;
@@ -1612,37 +1677,47 @@ struct Writer {
     }
 
     // Preserve point order for each prototype's placements.
+    std::expected<void, std::string> WriteAnimationGeometry(state::Registry &r);
+    bool WriteSourceMotion(state::Registry &, PrimSpec, state::Entity, SparseArrays &);
     void WriteInstancer(PrimSpec prim, const Job &job) {
-        const auto &prototypes = job.Prototypes;
-        std::vector<int32_t> indices;
-        std::vector<Float3> positions, scales;
-        std::vector<quat> rotations;
-        for (int32_t index = 0; index < int32_t(job.Parts.size()); ++index) {
-            const auto part = job.Parts[index];
-            const auto *placements = PlacementsOf(R, part);
-            if (!placements) continue;
-            for (const auto &placement : placements->Transforms) {
-                indices.push_back(index);
-                positions.push_back(ToFloat3(placement.P));
-                rotations.push_back(placement.R);
-                scales.push_back(ToFloat3(placement.S));
+        Bind(prim, "prototypes", job.Prototypes);
+        if (std::ranges::any_of(job.Parts, [&](auto e) { return Timed.contains(R.get<const ObjectGeometry>(e).Entity); })) {
+            const auto first = job.Parts.front();
+            const auto [node, slot] = CacheOf(R.get<const ObjectGeometry>(first).Entity);
+            const auto source = slot == UINT32_MAX || Unmapped.contains(first) ? state::Null : graph::CacheController(R, node);
+            AnimatedInstancers.emplace_back(prim, job, source);
+            return;
+        }
+        std::vector<PointInstancer::Placement> rows;
+        for (uint32_t i = 0; i < job.Parts.size(); ++i)
+            if (const auto *part = PlacementsOf(R, job.Parts[i]))
+                for (const auto &pose : part->Transforms) rows.emplace_back(pose, int32_t(i));
+        WritePlacements(prim, rows);
+    }
+
+    void WritePlacements(PrimSpec prim, std::span<const PointInstancer::Placement> rows, const PointInstancer *source = nullptr) {
+        using Row = PointInstancer::Placement;
+        const auto write = [&](std::string_view name, std::string_view type, auto get) { WriteArray(Attr(prim, name, type), rows, get); };
+        write("protoIndices", "int[]", &Row::Slot);
+        write("positions", "point3f[]", [](const Row &row) { return ToFloat3(row.Pose.P); });
+        // Animated orientations need one type for the entire sequence.
+        std::vector<Quath> halves;
+        if (!prim.Sampling) {
+            for (const auto &row : rows) {
+                const auto h = HalfRotation(row.Pose.R);
+                if (!h) break;
+                halves.push_back(*h);
             }
         }
-        Bind(prim, "prototypes", prototypes);
-        PutArray(prim, "protoIndices", "int[]", std::span<const int32_t>{indices});
-        PutArray(prim, "positions", "point3f[]", std::span<const Float3>{positions});
-        // Use half orientations only if normalization restores every rotation.
-        std::vector<Quath> halves;
-        for (const auto &q : rotations) {
-            if (const auto h = HalfRotation(q)) halves.push_back(*h);
-            else break;
+        if (!prim.Sampling && halves.size() == rows.size()) PutArray(prim, "orientations", "quath[]", std::span<const Quath>{halves});
+        else write("orientationsf", "quatf[]", [](const Row &row) { return LoadableRotation(row.Pose.R); });
+        write("scales", "float3[]", [](const Row &row) { return ToFloat3(row.Pose.S); });
+        if (prim.Sampling) {
+            if (source && source->HasIds) write("ids", "int64[]", &Row::Id);
+            else PutArray<int64_t>(prim, "ids", "int64[]", {});
+            PutArray(prim, "invisibleIds", "int64[]", source ? std::span{source->Invisible} : std::span<const int64_t>{});
+            if (source) prim.Owner->Specs[prim.Index].InactiveIds = source->Inactive;
         }
-        if (halves.size() == rotations.size()) {
-            PutArray(prim, "orientations", "quath[]", std::span<const Quath>{halves});
-        } else {
-            PutArray(prim, "orientationsf", "quatf[]", std::span<const Quatf>{rotations | std::views::transform(LoadableRotation) | std::ranges::to<std::vector>()});
-        }
-        PutArray(prim, "scales", "float3[]", std::span<const Float3>{scales});
     }
     // Wrap multiple subgraph roots in a prototype prim.
     std::string InstancerPrototype(const std::string &instancer, state::Entity subgraph, std::vector<std::pair<state::Entity, std::string>> &roots_out) {
@@ -2046,7 +2121,7 @@ struct Writer {
     std::map<state::Entity, int32_t> FramePlaces{}; // Sibling or root index excluding graph-generated instances
     bool IsFrame(state::Entity e) const {
         if (e == state::Null || !R.valid(e) || !R.all_of<ObjectKind>(e) || R.get<const ObjectKind>(e).Value != ObjectType::Empty) return false;
-        if (R.any_of<PhysicsMotion, Instance>(e)) return false;
+        if (R.any_of<PhysicsMotion, ::Instance>(e)) return false;
         const ::Children children{&R, e};
         return children.begin() == children.end();
     }
@@ -2769,13 +2844,15 @@ struct Writer {
             data.Properties["xformOpOrder"].Default = Value{.Type = UsdStorageToken, .IsArray = true, .Texts = {"xformOp:transform"}};
         }
         for (auto &[name, property] : data.Properties) {
-            if (name != "points" && name != "normals" && name != "positions" && name != "primvars:normals") continue;
+            if (name != "points" && name != "normals" && name != "positions" && name != "primvars:normals" &&
+                name != "velocities" && name != "accelerations" && name != "angularVelocities" && name != "scales") continue;
             const auto convert = [&](Value &v) {
                 if (v.Type != StorageOf<Float3>) return;
                 for (size_t i = 0; i + sizeof(Float3) <= v.Bytes.size(); i += sizeof(Float3)) {
                     Float3 p;
                     std::memcpy(&p, v.Bytes.data() + i, sizeof p);
-                    p = ToFloat3(name.ends_with("normals") ? conversion.Direction(p) : conversion.Point(p));
+                    p = ToFloat3(name == "scales" ? conversion.ScaleFactors(p) : name.ends_with("normals") || name == "angularVelocities" ? conversion.Direction(p) :
+                                                                                                                                            conversion.Point(p));
                     std::memcpy(v.Bytes.data() + i, &p, sizeof p);
                 }
             };
@@ -2785,13 +2862,19 @@ struct Writer {
     }
 
     using Branch = std::map<std::string, KeptPrim>;
-    static Branch ReadBranch(Prim root) {
+    Branch ReadBranch(Prim root) const {
+        const auto time = TimeOf(*root.Owner);
         Branch branch;
         const Conversion conversion{MetersPerUnit(*root.Owner), UpAxis(*root.Owner) == "Z"};
         const auto visit = [&](this auto &&self, Prim prim, const std::string &suffix) -> void {
             auto &data = branch.emplace(suffix, ComposedPrim(prim)).first->second;
             if (!IsActive(prim)) data.Metadata["active"] = ScalarValue(false);
             if (conversion.Scale != 1 || conversion.ZUp) ConvertBranchPrim(prim, data, conversion);
+            for (auto &[name, property] : data.Properties) {
+                if (property.Samples.empty()) continue;
+                for (auto &[code, value] : std::exchange(property.Samples, {}))
+                    property.Samples.emplace(StartCode + (code - time.Start) * CodesPerSecond / time.TimeCodesPerSecond, std::move(value));
+            }
             for (const auto child : Children(Prototype(prim).value_or(prim))) self(child, suffix + "/" + PrimIdentifier(child));
         };
         visit(root, "");
@@ -2846,7 +2929,7 @@ struct Writer {
             if (!Paths.contains(item.Owner)) continue;
             const auto &file = R.get<const ::Path>(item.Owner).Value;
             const auto &path = item.Prim;
-            const auto target_path = item.Instance.empty() ? path : PrototypePaths.at(R.get<const Instance>(item.Owner).Primary().Subgraph) + path.substr(item.Instance.size());
+            const auto target_path = item.Instance.empty() ? path : PrototypePaths.at(R.get<const ::Instance>(item.Owner).Primary().Subgraph) + path.substr(item.Instance.size());
             if (!written.emplace(target_path, item.Name).second) continue;
             const auto &definition = *R.get<const KeptPrims>(item.Owner).FindSet(path, item.Name);
             const auto owner = PrimAt(S, target_path);
@@ -2883,7 +2966,7 @@ struct Writer {
                 WriteProperty(site, name, property, remap);
             };
             auto &spec = S.Specs[owner->Index];
-            const bool instance = item.Instance.empty() && R.all_of<Instance>(item.Owner) && !spec.References.empty();
+            const bool instance = item.Instance.empty() && R.all_of<::Instance>(item.Owner) && !spec.References.empty();
             const auto prototype = instance ? spec.References.front().PrimPath : std::string{};
             if (instance && !item.Selection.empty()) spec.References.clear();
             const auto exported = [&](const std::string &name) { return definition.Source(name) != name ? VariantName(name) : name; };
@@ -3006,7 +3089,7 @@ struct Writer {
             const auto found = prototype_of.find(entity);
             const auto prototype = found == prototype_of.end() ? std::string_view{} : found->second;
             for (const auto &[path, prim] : kept.Prims) {
-                if (R.all_of<Instance>(entity) && path.starts_with(PrimPathOf(R, entity) + "/")) continue;
+                if (R.all_of<::Instance>(entity) && path.starts_with(PrimPathOf(R, entity) + "/")) continue;
                 if (const auto held = DormantPaths.find(entity); held != DormantPaths.end()) {
                     entries.push_back({held->second, prototype, &prim});
                 } else entries.push_back({Rebased(path, prototype), prototype, &prim});
@@ -3140,7 +3223,7 @@ struct Writer {
                 if (!PrimAt(S, path)) continue;
                 if (path == owner.Path || path.starts_with(owner.Path + "/")) return Site{std::move(path), geometry->Entity};
                 if (owner.Kind == Kind::Instance) {
-                    const auto &instance = R.get<const Instance>(owner.Entity);
+                    const auto &instance = R.get<const ::Instance>(owner.Entity);
                     if (instance.Sets.size() > 1) {
                         for (const auto &set : instance.Sets) {
                             const auto &prefix = PrototypePaths.at(set.Selected().Subgraph);
@@ -3219,15 +3302,6 @@ struct Writer {
         }
     }
 
-    // Omit the handle map when vertex handles equal ordinals.
-    static std::vector<uint32_t> OrdinalsOf(const Mesh &mesh, uint32_t bound) {
-        if (bound == mesh.VertexCount()) return {};
-        std::vector<uint32_t> ordinals(bound, InvalidOffset);
-        uint32_t o = 0;
-        for (const auto v : mesh.vertices()) ordinals[*v] = o++;
-        return ordinals;
-    }
-
     void WriteMeshData(PrimSpec prim, state::Entity mesh_entity, uint32_t store_id, bool cage) {
         const auto &meshes = R.Resources.get<const MeshStore>();
         const auto &arenas = meshes.Arenas();
@@ -3235,50 +3309,41 @@ struct Writer {
         const Mesh mesh{meshes, store_id};
         const auto &c = mesh.GetConnectivity();
         const auto vertex_count = mesh.VertexCount(), face_count = mesh.FaceCount();
-        // Use record bounds for extent.
+        // Build the USD domain order once. Reuse it for topology, shading and named attributes.
+        std::vector<uint32_t> point_vertices, faces, halfedges;
+        point_vertices.reserve(vertex_count);
+        faces.reserve(face_count);
+        halfedges.reserve(mesh.HalfEdgeCount());
+        for (const auto v : mesh.vertices()) point_vertices.push_back(*v);
+        for (const auto f : mesh.faces()) {
+            faces.push_back(*f);
+            const auto range = c.FaceRange(*f);
+            for (auto h = range.x; h < range.y; ++h) halfedges.push_back(h);
+        }
+        const auto bounds = arenas.Vertices.HandleBound(record.Vertices);
+        std::vector<uint32_t> ordinals;
+        if (bounds != vertex_count) {
+            ordinals.resize(bounds, InvalidOffset);
+            for (uint32_t i = 0; i < vertex_count; ++i) ordinals[point_vertices[i]] = i;
+        }
+        const auto ordinal = [&](uint32_t h) { return ordinals.empty() ? h : ordinals[h]; };
+        const auto vertices = mesh.VertexValues();
+        const auto corners = arenas.FaceCorners.Buffer.GetSpan<uint32_t>();
         vec3 lo{std::numeric_limits<float>::max()}, hi{-std::numeric_limits<float>::max()};
         const auto points = Attr(prim, "points", "point3f[]");
-        FillArray<Float3>(points, vertex_count, [&](std::span<Float3> out) {
-            uint32_t i = 0;
-            arenas.Vertices.ForEach(record.Vertices, [&](ElementHandle, ElementAddress address) {
-                const auto p = arenas.Vertices.Get({address.Value(), 1u})[0].Position;
-                lo = Min(lo, p);
-                hi = Max(hi, p);
-                out[i++] = ToFloat3(p);
-            });
+        WriteArray(points, point_vertices, [&](uint32_t v) {
+            const auto p = vertices[v].Position;
+            lo = Min(lo, p);
+            hi = Max(hi, p);
+            return ToFloat3(p);
         });
         if (vertex_count) PutArray<Float3>(prim, "extent", "float3[]", {ToFloat3(lo), ToFloat3(hi)});
-        const auto handle_bound = arenas.Vertices.HandleBound(record.Vertices);
-        const auto ordinals = OrdinalsOf(mesh, handle_bound);
-        const auto ordinal = [&](uint32_t handle) { return ordinals.empty() ? handle : ordinals[handle]; };
-        std::vector<uint32_t> point_vertices;
-        point_vertices.reserve(vertex_count);
-        for (const auto v : mesh.vertices()) point_vertices.push_back(*v);
-        const auto corners = arenas.FaceCorners.Buffer.GetSpan<uint32_t>();
-        const auto corner_bound = arenas.FaceCorners.HandleBound(record.FaceCorners);
-        std::vector<uint32_t> corner_index(corner_bound, InvalidOffset);
-        uint32_t corner_count = 0;
-        for (const auto f : mesh.faces()) {
-            const auto range = c.FaceRange(*f);
-            for (auto h = range.x; h < range.y; ++h) corner_index[h] = corner_count++;
-        }
-        const auto each_corner = [&](auto &&visit) {
-            for (const auto f : mesh.faces()) {
-                const auto range = c.FaceRange(*f);
-                for (auto h = range.x; h < range.y; ++h) visit(corner_index[h], h);
-            }
-        };
-        if (face_count) {
-            FillArray<int32_t>(Attr(prim, "faceVertexCounts", "int[]"), face_count, [&](std::span<int32_t> out) {
-                uint32_t i = 0;
-                for (const auto f : mesh.faces()) {
-                    const auto range = c.FaceRange(*f);
-                    out[i++] = int32_t(range.y - range.x);
-                }
+        if (face_count || Caches.contains(mesh_entity)) {
+            WriteArray(Attr(prim, "faceVertexCounts", "int[]"), faces, [&](uint32_t f) {
+                const auto range = c.FaceRange(f);
+                return int32_t(range.y - range.x);
             });
-            FillArray<int32_t>(Attr(prim, "faceVertexIndices", "int[]"), corner_count, [&](std::span<int32_t> out) {
-                each_corner([&](uint32_t i, uint32_t h) { out[i] = int32_t(ordinal(corners[c.HalfedgeAddress(h).Value()])); });
-            });
+            WriteArray(Attr(prim, "faceVertexIndices", "int[]"), halfedges, [&](uint32_t h) { return int32_t(ordinal(corners[c.HalfedgeAddress(h).Value()])); });
         } else if (mesh.EdgeCount()) {
             // Group connected loose edges into linear curves.
             PutToken(prim, "type", "linear");
@@ -3320,75 +3385,53 @@ struct Writer {
             PutArray(prim, "curveVertexCounts", "int[]", std::span<const int32_t>{counts});
             if (curve_points.size() != vertex_count || !std::ranges::equal(curve_points, std::views::iota(0u, vertex_count))) {
                 Problem("Loose edges that do not run through their vertices once in order export as curves of their own points, which load as other vertices");
-                std::vector<Float3> positions(vertex_count);
-                uint32_t i = 0;
-                arenas.Vertices.ForEach(record.Vertices, [&](ElementHandle, ElementAddress address) { positions[i++] = ToFloat3(arenas.Vertices.Get({address.Value(), 1u})[0].Position); });
-                FillArray<Float3>(points, curve_points.size(), [&](std::span<Float3> out) {
-                    for (size_t k = 0; k < curve_points.size(); ++k) out[k] = positions[curve_points[k]];
-                });
                 const auto handles = std::exchange(point_vertices, {});
                 for (const auto k : curve_points) point_vertices.push_back(handles[k]);
+                WriteArray(points, point_vertices, [&](uint32_t v) { return ToFloat3(vertices[v].Position); });
             }
         }
         const bool polygons = face_count > 0 && !cage;
         if (const auto normals = arenas.PointNormals.Get(record.PointNormals); face_count == 0 && record.HasAuthoredNormals && normals.size() == vertex_count) {
             const auto attribute = Attr(prim, "normals", "normal3f[]");
             SetMetadata(attribute, "interpolation", ScalarValue(Token{"vertex"}));
-            FillArray<Float3>(attribute, point_vertices.size(), [&](std::span<Float3> out) {
-                for (size_t i = 0; i < point_vertices.size(); ++i) out[i] = ToFloat3(normals[ordinal(point_vertices[i])]);
-            });
+            WriteArray(attribute, point_vertices, [&](uint32_t v) { return ToFloat3(normals[ordinal(v)]); });
         }
-        // Use corner normals unless all faces are flat.
         const auto sharpness = arenas.FaceSharpness.Buffer.GetSpan<uint8_t>();
-        bool all_flat = polygons;
-        for (const auto f : mesh.faces()) {
-            if (!all_flat) break;
-            all_flat = sharpness[c.FaceAddress(*f).Value()] != 0u;
-        }
-        const bool with_normals = polygons && (record.HasAuthoredNormals || !all_flat || record.CustomNormals.Count);
+        const auto flat = [&](uint32_t f) { return sharpness[c.FaceAddress(f).Value()] != 0; };
+        const bool with_normals = polygons && (record.HasAuthoredNormals || record.CustomNormals.Count || !std::ranges::all_of(faces, flat));
         const auto *authored = R.try_get<const AuthoredCornerNormals>(mesh_entity);
-        const bool pending = authored && authored->Corners.size() == corner_count && graph::NodesOf(R, mesh_entity).size() == 1u;
+        const bool pending = !prim.Sampling && authored && authored->Corners.size() == halfedges.size() && graph::NodesOf(R, mesh_entity).size() == 1u;
         if (with_normals) {
-            const auto normals = meshes.GetCornerNormals(mesh);
-            const auto triangle_corners = meshes.GetTriangleCorners(store_id);
-            const auto normals_attribute = Attr(prim, "normals", "normal3f[]");
-            SetMetadata(normals_attribute, "interpolation", ScalarValue(Token{"faceVarying"}));
-            // Preserve authored source normals.
-            if (pending) {
-                FillArray<Float3>(normals_attribute, corner_count, [&](std::span<Float3> out) { std::ranges::transform(authored->Corners, out.begin(), ToFloat3); });
-            } else {
-                FillArray<Float3>(normals_attribute, corner_count, [&](std::span<Float3> out) {
-                    for (uint32_t t = 0; t < normals.size(); ++t) out[corner_index[triangle_corners[t]]] = ToFloat3(normals[t]);
-                });
+            const auto attr = Attr(prim, "normals", "normal3f[]");
+            SetMetadata(attr, "interpolation", ScalarValue(Token{"faceVarying"}));
+            if (pending) WriteArray(attr, authored->Corners, ToFloat3);
+            else {
+                const auto normals = meshes.GetCornerNormalView(store_id);
+                WriteArray(attr, halfedges, [&](uint32_t h) { return ToFloat3(normals[h]); });
             }
         }
+        const auto matching = [](const auto &handles, auto test) {
+            std::vector<int32_t> indices;
+            for (uint32_t i = 0; i < handles.size(); ++i)
+                if (test(handles[i])) indices.push_back(int32_t(i));
+            return indices;
+        };
         // Custom attributes override normal-derived shading on import with flat faces, sharp incoming edges, corner normals and authored status.
         // Pending authored normals reconstruct the same shading.
-        if (polygons && !pending) {
+        if (polygons && !pending && !prim.Sampling) {
             const auto edge_sharpness = arenas.EdgeSharpness.Buffer.GetSpan<uint8_t>();
-            std::vector<int32_t> flat_faces, sharp_corners;
-            int32_t face = 0;
-            for (const auto f : mesh.faces()) {
-                if (sharpness[c.FaceAddress(*f).Value()]) flat_faces.push_back(face);
-                ++face;
-                const auto range = c.FaceRange(*f);
-                for (auto h = range.x; h < range.y; ++h) {
-                    if (edge_sharpness[c.EdgeAddress(*c.Edge(he::HH{h})).Value()]) sharp_corners.push_back(int32_t(corner_index[h]));
-                }
-            }
+            const auto sharp_corners = matching(halfedges, [&](uint32_t h) { return edge_sharpness[c.EdgeAddress(*c.Edge(he::HH{h})).Value()]; });
             if (with_normals || !sharp_corners.empty()) {
-                SetArray(Custom(prim, "flatFaces", "int[]"), std::span<const int32_t>{flat_faces});
+                SetArray(Custom(prim, "flatFaces", "int[]"), std::span<const int32_t>{matching(faces, flat)});
                 if (!sharp_corners.empty()) SetArray(Custom(prim, "sharpEdges", "int[]"), std::span<const int32_t>{sharp_corners});
                 if (!record.HasAuthoredNormals) PutCustom(prim, "authoredNormals", "bool", false);
                 // Preserve custom corner normals pending base-normal derivation.
                 const auto held = authored ? std::span<const CustomNormal>{authored->Offsets} : std::span<const CustomNormal>{};
                 if (!held.empty() || record.CustomNormals.Count) {
                     const auto offsets = arenas.CustomNormals.View(record.CustomNormals);
-                    FillArray<Float2>(Custom(prim, "normalOffsets", "float2[]"), corner_count, [&](std::span<Float2> out) {
-                        each_corner([&](uint32_t i, uint32_t h) {
-                            const auto offset = held.empty() ? offsets[h].Offset : held[h].Offset;
-                            out[i] = {offset.x, offset.y};
-                        });
+                    WriteArray(Custom(prim, "normalOffsets", "float2[]"), halfedges, [&](uint32_t h) {
+                        const auto offset = held.empty() ? offsets[h].Offset : held[h].Offset;
+                        return Float2{offset.x, offset.y};
                     });
                 }
             }
@@ -3401,9 +3444,7 @@ struct Writer {
         // Store bitangent handedness in the fourth tangent component.
         if (polygons && record.CornerTangents.Count) {
             const auto view = arenas.CornerTangents.View(record.CornerTangents);
-            FillArray<Float4>(primvar("tangents", "float4[]", "faceVarying"), corner_count, [&](std::span<Float4> out) {
-                each_corner([&](uint32_t i, uint32_t h) { out[i] = {view[h].x, view[h].y, view[h].z, view[h].w}; });
-            });
+            WriteArray(primvar("tangents", "float4[]", "faceVarying"), halfedges, [&](uint32_t h) { return std::bit_cast<Float4>(view[h]); });
         }
         // Name V-down primvars to match material reads.
         auto materials = MaterialsOf(mesh_entity, store_id);
@@ -3420,23 +3461,15 @@ struct Writer {
                 }
             }
             // Compute 1 - v in double for exact float recovery on import.
-            FillArray<Double2>(primvar(name, "texCoord2d[]", "faceVarying"), corner_count, [&](std::span<Double2> out) {
-                each_corner([&](uint32_t i, uint32_t h) { out[i] = {view[h].x, 1.0 - view[h].y}; });
-            });
+            WriteArray(primvar(name, "texCoord2d[]", "faceVarying"), halfedges, [&](uint32_t h) { return Double2{view[h].x, 1.0 - view[h].y}; });
         }
         if (record.CornerColors.Count || record.VertexColors.Count) {
             const bool corner = record.CornerColors.Count != 0;
             const auto view = corner ? arenas.CornerColors.View(record.CornerColors) : arenas.VertexColors.View(record.VertexColors);
-            const auto count = corner ? corner_count : uint32_t(point_vertices.size());
-            const auto fill = [&](auto &&write) {
-                if (corner) {
-                    each_corner([&](uint32_t i, uint32_t h) { write(i, view[h]); });
-                } else {
-                    for (uint32_t i = 0; i < point_vertices.size(); ++i) write(i, view[point_vertices[i]]);
-                }
-            };
-            FillArray<Float3>(primvar("displayColor", "color3f[]", corner ? "faceVarying" : "vertex"), count, [&](std::span<Float3> out) { fill([&](uint32_t i, vec4 color) { out[i] = {color.x, color.y, color.z}; }); });
-            FillArray<float>(primvar("displayOpacity", "float[]", corner ? "faceVarying" : "vertex"), count, [&](std::span<float> out) { fill([&](uint32_t i, vec4 color) { out[i] = color.w; }); });
+            const auto &handles = corner ? halfedges : point_vertices;
+            const auto domain = corner ? "faceVarying" : "vertex";
+            WriteArray(primvar("displayColor", "color3f[]", domain), handles, [&](uint32_t h) { return Float3{view[h].x, view[h].y, view[h].z}; });
+            WriteArray(primvar("displayOpacity", "float[]", domain), handles, [&](uint32_t h) { return view[h].w; });
         }
         // Store loose edges as custom point pairs on meshes with faces.
         std::vector<uint32_t> loose_edges;
@@ -3463,64 +3496,40 @@ struct Writer {
             const auto name = entry.NameView();
             if (name.starts_with('.') || (cage && IsSubdivisionAttribute(entry))) return;
             if (entry.Domain == AttributeDomain::Edge && face_count == 0) return Problem("Edge attributes of meshes without faces are left out");
+            const bool edge = entry.Domain == AttributeDomain::Edge, vertex = entry.Domain == AttributeDomain::Vertex, face = entry.Domain == AttributeDomain::Face;
+            const auto &handles = vertex ? point_vertices : face ? faces :
+                                                                   halfedges;
             if (entry.Type == AttributeType::Bool && entry.Domain != AttributeDomain::Corner && element_sets && element_sets->contains(name)) {
                 const auto values = meshes.AttributeView<bool>(attribute);
                 std::vector<int32_t> indices;
-                if (entry.Domain == AttributeDomain::Vertex) {
-                    for (uint32_t i = 0; i < point_vertices.size(); ++i) {
-                        if (values[point_vertices[i]]) indices.push_back(int32_t(i));
-                    }
-                } else if (entry.Domain == AttributeDomain::Face) {
-                    int32_t i = 0;
-                    for (const auto f : mesh.faces()) {
-                        if (values[*f]) indices.push_back(i);
-                        ++i;
-                    }
-                } else {
+                if (!edge) indices = matching(handles, [&](uint32_t h) { return values[h]; });
+                else
                     for (const auto e : mesh.edges()) {
                         if (!values[*e]) continue;
                         const auto [a, b] = EdgeEnds(mesh, corners, *e);
                         indices.append_range(std::array{int32_t(a), int32_t(b)});
                     }
-                }
                 const auto subset = OverChild(prim, name);
-                PutToken(subset, "elementType", entry.Domain == AttributeDomain::Vertex ? "point" : entry.Domain == AttributeDomain::Face ? "face" :
-                                                                                                                                            "edge");
+                PutToken(subset, "elementType", vertex ? "point" : face ? "face" :
+                                                                          "edge");
                 PutArray(subset, "indices", "int[]", std::span<const int32_t>{indices});
                 return;
             }
-            if (entry.Domain == AttributeDomain::Edge) edge_primvars.push_back({std::string{name}});
-            const auto interpolation = entry.Domain == AttributeDomain::Vertex ? "vertex" : entry.Domain == AttributeDomain::Face ? "uniform" :
-                                                                                                                                    "faceVarying";
-            const auto count = entry.Domain == AttributeDomain::Vertex ? uint32_t(point_vertices.size()) : entry.Domain == AttributeDomain::Face ? face_count :
-                                                                                                                                                   corner_count;
+            if (edge) edge_primvars.push_back({std::string{name}});
             WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
                 const auto values = meshes.AttributeView<T>(attribute);
-                const auto fill = [&](auto &&write) {
-                    if (entry.Domain == AttributeDomain::Vertex) {
-                        for (uint32_t i = 0; i < point_vertices.size(); ++i) write(i, values[point_vertices[i]]);
-                    } else if (entry.Domain == AttributeDomain::Face) {
-                        uint32_t i = 0;
-                        for (const auto f : mesh.faces()) write(i++, values[*f]);
-                    } else if (entry.Domain == AttributeDomain::Edge) {
-                        each_corner([&](uint32_t i, uint32_t h) { write(i, values[*c.Edge(he::HH{h})]); });
-                    } else {
-                        each_corner([&](uint32_t i, uint32_t h) { write(i, values[h]); });
-                    }
+                const auto get = [&](uint32_t h) {
+                    if constexpr (std::same_as<T, vec2>) return std::bit_cast<Float2>(values[h]);
+                    else if constexpr (std::same_as<T, vec3>) return ToFloat3(values[h]);
+                    else if constexpr (std::same_as<T, vec4>) return std::bit_cast<Float4>(values[h]);
+                    else return T(values[h]);
                 };
-                const auto put = [&](auto &&at, size_t n, auto &&each) {
-                    if constexpr (std::same_as<T, float>) FillArray<float>(at("float[]"), n, [&](std::span<float> out) { each([&](uint32_t i, float v) { out[i] = v; }); });
-                    else if constexpr (std::same_as<T, vec2>) FillArray<Float2>(at("float2[]"), n, [&](std::span<Float2> out) { each([&](uint32_t i, vec2 v) { out[i] = {v.x, v.y}; }); });
-                    else if constexpr (std::same_as<T, vec3>) FillArray<Float3>(at(name == "displayColor" ? "color3f[]" : "float3[]"), n, [&](std::span<Float3> out) { each([&](uint32_t i, vec3 v) { out[i] = ToFloat3(v); }); });
-                    else if constexpr (std::same_as<T, vec4>) FillArray<Float4>(at("float4[]"), n, [&](std::span<Float4> out) { each([&](uint32_t i, vec4 v) { out[i] = {v.x, v.y, v.z, v.w}; }); });
-                    else if constexpr (std::same_as<T, int32_t>) FillArray<int32_t>(at("int[]"), n, [&](std::span<int32_t> out) { each([&](uint32_t i, int32_t v) { out[i] = v; }); });
-                    else FillArray<bool>(at("bool[]"), n, [&](std::span<bool> out) { each([&](uint32_t i, bool v) { out[i] = v; }); });
-                };
-                put([&](std::string_view type) { return primvar(name, type, interpolation); }, count, fill);
-                if (entry.Domain == AttributeDomain::Edge && !loose_edges.empty()) {
-                    put([&](std::string_view type) { return Custom(prim, std::format("looseEdges:{}", name), type); }, loose_edges.size(), [&](auto &&write) {
-                        for (uint32_t k = 0; k < loose_edges.size(); ++k) write(k, values[loose_edges[k]]); });
-                }
+                constexpr auto storage = StorageOf<decltype(get(0))>;
+                const auto type = storage == UsdStorageFloat3 && name == "displayColor" ? "color3f[]" : std::format("{}[]", StorageNames[storage]);
+                const auto attr = primvar(name, type, vertex ? "vertex" : face ? "uniform" :
+                                                                                 "faceVarying");
+                WriteArray(attr, handles, [&](uint32_t h) { return get(edge ? *c.Edge(he::HH{h}) : h); });
+                if (edge && !loose_edges.empty()) WriteArray(Custom(prim, std::format("looseEdges:{}", name), type), loose_edges, get);
             });
         });
         if (!edge_primvars.empty()) SetArray(Custom(prim, "edgePrimvars", "token[]"), std::span<const Token>{edge_primvars});
@@ -3540,30 +3549,37 @@ struct Writer {
         return materials;
     }
 
-    void WriteSubsets(PrimSpec prim, const std::string &path, state::Entity mesh_entity, uint32_t store_id) {
-        const auto materials = MaterialsOf(mesh_entity, store_id);
-        if (materials.empty()) return;
-        WriteSidedness(prim, materials.front());
-        if (!VariantBound(mesh_entity, 0)) BindMaterial(prim, materials.front(), mesh_entity);
-        if (materials.size() == 1u) return;
+    std::vector<std::vector<int32_t>> SubsetFaces(uint32_t store_id, size_t count) const {
         const auto &meshes = R.Resources.get<const MeshStore>();
         const auto &record = meshes.Get(store_id);
         const Mesh mesh{meshes, store_id};
         const auto primitives = meshes.Arenas().FacePrimitives.View(record.FacePrimitives);
-        std::vector<std::vector<int32_t>> faces(materials.size());
+        std::vector<std::vector<int32_t>> faces(count);
         int32_t f = 0;
         for (const auto face : mesh.faces()) {
             const auto p = primitives.GetOr(*face, 0u);
             if (p > 0 && p < faces.size()) faces[p].push_back(f);
             ++f;
         }
+        return faces;
+    }
+
+    void WriteSubsets(PrimSpec prim, const std::string &path, state::Entity mesh_entity, uint32_t store_id) {
+        const auto materials = MaterialsOf(mesh_entity, store_id);
+        if (materials.empty()) return;
+        WriteSidedness(prim, materials.front());
+        if (!VariantBound(mesh_entity, 0)) BindMaterial(prim, materials.front(), mesh_entity);
+        if (materials.size() == 1u) return;
+        const auto faces = SubsetFaces(store_id, materials.size());
+        const bool animated = Timed.contains(mesh_entity);
         PutToken(prim, "subsetFamily:materialBind:familyType", "nonOverlapping");
         for (uint32_t p = 1; p < materials.size(); ++p) {
-            if (faces[p].empty()) continue;
+            if (faces[p].empty() && !animated) continue;
             const auto subset_path = UniquePath(path, SubsetName(p));
             const auto subset = DefinePrim(S, subset_path, "GeomSubset");
             PutToken(subset, "elementType", "face");
             PutToken(subset, "familyName", "materialBind");
+            if (animated) AnimatedSubsets[mesh_entity].emplace_back(subset, p);
             PutArray(subset, "indices", "int[]", std::span<const int32_t>{faces[p]});
             if (!VariantBound(mesh_entity, p)) BindMaterial(subset, materials[p], mesh_entity);
             // Preserve differing subset sidedness separately because each gprim has one doubleSided value.
@@ -3572,19 +3588,312 @@ struct Writer {
     }
 };
 
-std::expected<std::vector<std::string>, std::string> Save(const std::filesystem::path &path, const state::Registry &r, std::span<const graph::BakedMaterial> baked, std::map<state::Entity, uint32_t> cages) {
-    const bool package = path.extension() == ".usdz";
-    std::error_code error;
-    const auto dir = package ? std::filesystem::temp_directory_path() / std::format("MeshEditorUsdz{}", std::hash<std::string>{}(path.string())) : path.parent_path();
-    if (package) {
-        std::filesystem::remove_all(dir, error);
-        std::filesystem::create_directories(dir, error);
+// Keep the original schedules together. Independently reducing a velocity array
+// would change the brackets used to compute poses between keys.
+bool Writer::WriteSourceMotion(state::Registry &r, PrimSpec destination, state::Entity node, SparseArrays &arrays) {
+    if (node == state::Null) return true;
+    const auto &link = R.get<const graph::CacheLink>(node);
+    const auto &p = R.get<const graph::GeometryCache>(node);
+    if (p.UseSourceTime || p.Speed <= 0 || p.Interpolation != graph::CacheInterpolation::Source || !link.Edits.empty()) return true;
+    auto reader = graph::OpenReader(r, link, p.Interpolation);
+    if (!reader) return false;
+    const auto &stage = (*reader)->Stage;
+    const auto prim = PrimAt(stage, link.Prim);
+    if (!prim) return false;
+    const Conversion c{.Scale = MetersPerUnit(stage), .ZUp = UpAxis(stage) == "Z"};
+    const auto copy = [&]<class T>(std::string_view name, std::string_view output, std::string_view type, auto convert) {
+        const auto input = AttributeOf(*prim, name);
+        if (!input || !IsAuthored(*input)) return;
+        const auto times = TimeSamples(*input);
+        const auto value = GetArray<T>(*input);
+        if (!value && times.empty()) return;
+        const auto attr = Attr(destination, output, type);
+        auto &spec = destination.Owner->Specs[attr.Index];
+        spec.TypeName = type;
+        if (const auto interpolation = MetadataToken(*input, "interpolation")) SetMetadata(attr, "interpolation", ScalarValue(Token{*interpolation}));
+        // Native schedules can reuse arrays already spooled by the graph evaluation.
+        auto previous = std::exchange(spec.Samples, {});
+        auto fallback = std::exchange(spec.Default, {});
+        const auto write = [&](const auto &data, Time time) {
+            if (!data) {
+                detail::Put(attr, Value{}, time);
+                return;
+            }
+            WriteArray(attr, data->Elements, convert, time);
+            auto &array = std::get<ArrayValue>(time ? spec.Samples.at(*time) : *spec.Default);
+            const auto it = time ? previous.find(*time) : previous.end();
+            arrays.Store(array, it != previous.end() ? &it->second : fallback ? &*fallback :
+                                                                                nullptr);
+        };
+        if (value) write(value, {});
+        for (const auto t : times) {
+            const auto frame = link.FrameAt(p, t, CodesPerSecond);
+            write(GetArray<T>(*input, t), frame);
+            if (arrays.Failed) break;
+        }
+    };
+    const bool instances = link.Slot != UINT32_MAX;
+    if (!instances && !link.PointsOnly) {
+        // A face-varying stream is only equivalent while its original corner order survives conversion.
+        if (AuthoredToken(*prim, "orientation") == "leftHanded") return true;
+        const auto counts = AttributeOf(*prim, "faceVertexCounts");
+        if (counts && !TimeSamples(*counts).empty()) return true;
+        const auto copy_indices = [&](std::string name) {
+            copy.operator()<int32_t>(name, name, "int[]", [](int32_t x) { return x; });
+        };
+        copy_indices("faceVertexIndices");
+        for (const auto &uv : link.Texcoords) {
+            if (uv.empty()) continue;
+            const auto name = "primvars:" + uv;
+            const auto a = AttributeOf(*prim, name);
+            if (!a || !AttributeOf(destination, name)) continue;
+            if (TypeName(*a) == "texCoord2f[]") copy.operator()<Float2>(name, name, "texCoord2f[]", [](Float2 v) { return v; });
+            else if (TypeName(*a) == "texCoord2d[]") copy.operator()<Double2>(name, name, "texCoord2d[]", [](Double2 v) { return v; });
+            else continue;
+            copy_indices(name + ":indices");
+        }
+        if (const auto normal = AttributeOf(*prim, "primvars:normals"); normal && IsAuthored(*normal)) {
+            if (TypeName(*normal) == "normal3f[]") {
+                copy.operator()<Float3>("primvars:normals", "primvars:normals", "normal3f[]", [&](Float3 v) { return c.Rotate(v); });
+                copy_indices("primvars:normals:indices");
+            }
+        } else if (AttributeOf(destination, "normals")) {
+            copy.operator()<Float3>("normals", "normals", "normal3f[]", [&](Float3 v) { return c.Rotate(v); });
+            auto &metadata = destination.Owner->Specs[AttributeOf(destination, "normals")->Index].Metadata;
+            if (const auto a = AttributeOf(*prim, "normals"); a && IsAuthored(*a) && !MetadataToken(*a, "interpolation")) metadata.erase("interpolation");
+        }
     }
+    const auto points = instances ? "positions" : "points";
+    copy.operator()<Float3>(points, points, "point3f[]", [&](Float3 v) { return ToFloat3(c.Point(v)); });
+    copy.operator()<Float3>("velocities", "velocities", "vector3f[]", [&](Float3 v) { return ToFloat3(c.Point(v) * p.Speed); });
+    copy.operator()<Float3>("accelerations", "accelerations", "vector3f[]", [&](Float3 v) { return ToFloat3(c.Point(v) * (p.Speed * p.Speed)); });
+    if (instances) {
+        copy.operator()<Float3>("angularVelocities", "angularVelocities", "vector3f[]", [&](Float3 v) { return ToFloat3(c.Direction(v) * p.Speed); });
+        copy.operator()<Float3>("scales", "scales", "float3[]", [&](Float3 v) { return ToFloat3(c.ScaleFactors(v)); });
+        if (UsesOrientationsf(*prim)) copy.operator()<Quatf>("orientationsf", "orientationsf", "quatf[]", [&](Quatf v) { return Quatf{c.Rotate(v.Imaginary), v.Real}; });
+        else copy.operator()<Quath>("orientations", "orientationsf", "quatf[]", [&](Quath v) {
+            return Quatf{c.Rotate(Float3{float(v.Imaginary[0]), float(v.Imaginary[1]), float(v.Imaginary[2])}), float(v.Real)};
+        });
+        copy.operator()<int32_t>("protoIndices", "protoIndices", "int[]", [](int32_t v) { return v; });
+        copy.operator()<int64_t>("ids", "ids", "int64[]", [](int64_t v) { return v; });
+    }
+    return !arrays.Failed;
+}
+
+// Split cubic Source Time segments at extrema before finding every forward
+// and reverse crossing of a source key. Tangents use seconds, as in EvaluateChannel.
+void ScheduleRetime(const AnimationChannel &channel, const graph::CacheLink &link, double fps, auto &&emit) {
+    const bool cubic = channel.Interp == AnimationInterpolation::CubicSpline;
+    for (size_t i = 1; i < channel.Times.size(); ++i) {
+        const double start = channel.Times[i - 1], duration = double(channel.Times[i]) - start;
+        if (duration <= 0 || channel.Interp == AnimationInterpolation::Step) continue;
+        const auto key = [&](size_t k) { return double(channel.Values[cubic ? 3 * k + 1 : k]); };
+        const double base = key(i - 1), delta = key(i) - base;
+        const double c = cubic ? duration * channel.Values[3 * i - 1] : delta;
+        const double end = cubic ? duration * channel.Values[3 * i] : delta;
+        const double a = c + end - 2 * delta, b = 3 * delta - 2 * c - end;
+        const auto code = [&](double u) { return link.Origin + link.Rate * (base + u * (c + u * (b + u * a))); };
+        const auto frame = [&](double u) { return 1 + fps * (start + duration * u); };
+        std::vector<double> split{0, 1};
+        const auto add = [&](double u) {
+            if (u > 0 && u < 1) {
+                split.push_back(u);
+                emit(frame(u), false);
+            }
+        };
+        const double d = b * b - 3 * a * c;
+        if (a != 0 && d >= 0) {
+            add((-b + std::sqrt(d)) / (3 * a));
+            add((-b - std::sqrt(d)) / (3 * a));
+        } else if (b != 0) add(-c / (2 * b));
+        std::ranges::sort(split);
+        for (size_t j = 1; j < split.size(); ++j) {
+            const double from = code(split[j - 1]), to = code(split[j]);
+            if (from == to) continue;
+            auto it = std::ranges::lower_bound(link.Times, std::min(from, to));
+            for (; it != link.Times.end() && *it <= std::max(from, to); ++it) {
+                double lo = split[j - 1], hi = split[j];
+                for (int k = 0; k < 52; ++k) {
+                    const auto mid = (lo + hi) * .5;
+                    if ((code(mid) < *it) == (to > from)) lo = mid;
+                    else hi = mid;
+                }
+                emit(frame(hi), to < from);
+            }
+        }
+    }
+}
+
+std::expected<void, std::string> Writer::WriteAnimationGeometry(state::Registry &r) {
+    if (AnimatedMeshes.empty() && AnimatedInstancers.empty()) return {};
+    const auto range = R.get<const TimelineRange>(state::Document);
+    std::vector<state::Entity> meshes, cages;
+    for (const auto &[mesh, prim] : AnimatedMeshes) {
+        meshes.push_back(mesh);
+        if (CageOf(R, mesh, Cages)) cages.push_back(mesh);
+    }
+    for (const auto &job : AnimatedInstancers)
+        for (auto e : job.Plan.Parts) meshes.push_back(R.get<const ObjectGeometry>(e).Entity);
+    std::set<double> times;
+    for (int64_t f = range.StartFrame; f < range.EndFrame; ++f)
+        for (uint32_t i = 0; i < SamplesPerFrame; ++i) times.insert(double(f) + double(i) / SamplesPerFrame);
+    times.insert(range.EndFrame);
+    for (auto e : meshes) {
+        const auto node = CacheOf(e).Node;
+        if (node == state::Null) continue;
+        const auto &link = R.get<const graph::CacheLink>(node);
+        const auto owner = graph::CacheController(R, node);
+        const auto &p = R.get<const graph::GeometryCache>(owner);
+        const auto insert = [&](double frame) {
+            if (frame >= range.StartFrame && frame <= range.EndFrame) times.insert(frame);
+        };
+        const auto knot = [&](double frame, bool reverse) {
+            insert(frame);
+            if (p.Interpolation == graph::CacheInterpolation::Held || reverse) {
+                const float seconds = float((frame - 1) / range.Fps);
+                const double step = p.UseSourceTime ? std::max(1.e-5, std::abs(double(seconds)) * 4.e-7 * range.Fps) : 1.e-6;
+                insert(frame + (reverse ? step : -step));
+            }
+        };
+        if (p.UseSourceTime) {
+            const auto channels = ChannelsOf(owner);
+            for (const auto t : TimesOf(channels)) insert(CodeOf(t));
+            for (const auto *channel : channels) {
+                if (channel->Target.Component == state::Key<graph::GeometryCache>()) ScheduleRetime(*channel, link, range.Fps, knot);
+            }
+        } else if (p.Speed != 0) {
+            for (const double t : link.Times)
+                knot(link.FrameAt(p, t, range.Fps), p.Speed < 0);
+        }
+    }
+    SparseArrays arrays;
+    std::string failure;
+    const auto &store = R.Resources.get<const MeshStore>();
+    const auto &errors = R.Resources.get<const graph::CacheReaders>().Errors;
+    for (const auto frame : times) {
+        ReadAtFrame(r, meshes, frame, [&](std::span<const uint32_t> records) {
+            for (size_t i = 0; i < records.size(); ++i) {
+                if (auto it = errors.find(CacheOf(meshes[i]).Node); it != errors.end()) {
+                    failure = it->second;
+                    return;
+                }
+                if (records[i] == InvalidOffset) {
+                    failure = std::format("Geometry evaluation failed at frame {}", frame);
+                    return;
+                }
+            }
+            size_t cursor = 0;
+            for (const auto &[e, destination] : AnimatedMeshes) {
+                const auto sample = arrays.At(destination);
+                const auto id = records[cursor++];
+                const bool cage = std::ranges::contains(cages, e);
+                WriteMeshData(sample, e, id, cage);
+                if (cage) WriteSubdivisionAttributes(sample, id);
+                if (const auto it = AnimatedSubsets.find(e); it != AnimatedSubsets.end()) {
+                    const auto faces = SubsetFaces(id, it->second.size() + 1);
+                    for (auto [subset, slot] : it->second) {
+                        PutArray(arrays.At(subset), "indices", "int[]", std::span<const int32_t>{faces[slot]});
+                    }
+                }
+            }
+            for (auto &[destination, job, node, preserve] : AnimatedInstancers) {
+                const auto size = job.Parts.size();
+                const auto transforms = ReadPlacements(r, records.subspan(cursor, size));
+                const PointInstancer *source = nullptr;
+                if (node != state::Null) {
+                    const auto data = graph::ReadInstances(r, node, frame);
+                    if (!data) { failure = data.error(); return; }
+                    source = *data;
+                }
+                using Row = PointInstancer::Placement;
+                std::vector<Row> rows;
+                std::vector<int32_t> slots;
+                if (source) {
+                    rows = source->Placements;
+                    slots.resize(source->Points.size(), -1);
+                    if (slots.size() != size) preserve = false;
+                }
+                std::set<int64_t> used;
+                int64_t next = 0;
+                for (uint32_t p = 0; p < size; ++p, ++cursor) {
+                    if (!source) {
+                        for (const auto &pose : transforms[p]) rows.emplace_back(pose, int32_t(p));
+                        continue;
+                    }
+                    const auto slot = Caches.at(meshes[cursor]).Slot;
+                    const auto keys = graph::PlacementRows(store, records[cursor]);
+                    if (slot >= slots.size() || transforms[p].size() != keys.size()) {
+                        Unmapped.insert(job.Parts[p]);
+                        failure = "Point edits removed the placement row mapping";
+                        return;
+                    }
+                    slots[slot] = int32_t(p);
+                    const auto &visible = source->Points[slot].Rows;
+                    // Mark visible rows as removed until claimed. Masked rows retain their original order.
+                    for (auto i : visible) rows[i].Slot = -1;
+                    if (slot != p || visible.size() != keys.size()) preserve = false;
+                    for (size_t k = 0; k < keys.size(); ++k) {
+                        const auto &pose = transforms[p][k];
+                        if (keys[k] >= visible.size() || rows[visible[keys[k]]].Slot >= 0) {
+                            if (source->HasIds && used.empty()) used.insert_range(source->Placements | std::views::transform(&Row::Id));
+                            while (used.contains(next)) ++next;
+                            rows.emplace_back(pose, int32_t(slot), next++);
+                            preserve = false;
+                            continue;
+                        }
+                        auto &row = rows[visible[keys[k]]];
+                        if (row.Pose.P != pose.P || row.Pose.S != pose.S || std::abs(Dot(row.Pose.R, pose.R)) < 1.f - 1e-6f) preserve = false;
+                        row.Slot = int32_t(slot);
+                        row.Pose = pose;
+                    }
+                }
+                if (source) {
+                    for (auto &row : rows) row.Slot = uint32_t(row.Slot) < slots.size() ? slots[row.Slot] : -1;
+                    std::erase_if(rows, [](const Row &row) { return row.Slot < 0; });
+                }
+                WritePlacements(arrays.At(destination), rows, source);
+            }
+            arrays.FinishFrame(frame); }, cages);
+        if (arrays.Failed) return std::unexpected{"Unable to spool animated USD arrays. Check temporary disk space."};
+        if (!failure.empty()) return std::unexpected{failure};
+    }
+    for (const auto &[mesh, prim] : AnimatedMeshes) {
+        const auto node = CacheOf(mesh).Node;
+        if (node == state::Null) continue;
+        // A native subdivision surface exports its input cage, so the cache can still supply the original keys.
+        const auto &graph = R.get<const graph::GeometryGraph>(mesh);
+        const auto output = std::ranges::contains(cages, mesh) ? graph::InputOf(R, graph.DisplayNode, 0).FromNode : graph.DisplayNode;
+        if (graph.DisplayPath.empty() && output == node && !WriteSourceMotion(r, prim, node, arrays)) return std::unexpected{"Cannot export source motion"};
+    }
+    for (const auto &[prim, job, node, preserve] : AnimatedInstancers) {
+        if (preserve && !WriteSourceMotion(r, prim, node, arrays)) return std::unexpected{"Cannot export instancer motion"};
+    }
+    return {};
+}
+
+std::expected<std::vector<std::string>, std::string> Save(const std::filesystem::path &path, state::Registry &r, const graph::MaterialBake &bake, std::map<state::Entity, uint32_t> cages, uint32_t samples_per_frame, std::set<state::Entity> &unmapped) {
+    const bool package = path.extension() == ".usdz";
+    std::optional<File::TemporaryDirectory> staging;
+    if (package && staging.emplace(std::filesystem::temp_directory_path()).Path.empty()) return std::unexpected{"Cannot create USDZ staging directory"};
+    const auto dir = package ? staging->Path : path.parent_path();
     Layer stage;
-    Writer w{.R = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Package = package, .Baked = baked, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = std::move(cages)};
+    Writer w{.R = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Package = package, .Baked = bake.Materials, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = std::move(cages), .Problems = bake.Unbaked, .Unmapped = unmapped};
+    for (const auto part : unmapped) w.Problem(std::format("Baked placements for {} because its point edits removed source row keys", GetName(r, part)));
     const auto root = Root(stage);
     const auto range = r.get<const TimelineRange>(state::Document);
-    w.StartCode = ZeroSecondsCode(range.StartFrame, range.EndFrame);
+    w.Timed.insert_range(TimeDependentMeshes(r));
+    // Frozen instancers still need their complete source rows, including masks and IDs.
+    for (const auto [mesh, reads, plan] : r.view<const graph::TimeReads, const graph::CookPlan>().each()) {
+        for (const auto node : graph::CacheNodes(reads, plan)) {
+            if (!r.all_of<graph::CacheLink>(node)) continue;
+            const auto &link = r.get<const graph::CacheLink>(node);
+            if (auto status = graph::CheckCache(r, link); !status) return std::unexpected{std::format("{}: {}", link.Prim, status.error())};
+            w.Caches.try_emplace(mesh, node, link.Slot);
+            if (link.Slot != UINT32_MAX) w.Timed.insert(mesh);
+        }
+    }
+    w.SamplesPerFrame = std::max(1u, samples_per_frame);
+    w.StartCode = 1;
     w.CodesPerSecond = range.Fps;
     if (const auto *animations = r.try_get<const Animations>(state::Document); animations && !animations->Names.empty()) w.ActiveAnimation = animations->Active;
     if (const auto *animations = r.try_get<const Animations>(state::Document); animations && animations->Names.size() > 1u) w.Problem("Animations other than the active one are left out");
@@ -3626,6 +3935,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
         else w.Write(*job);
     }
     for (const auto *job : skinned) w.Write(*job);
+    if (auto result = w.WriteAnimationGeometry(r); !result) return std::unexpected{result.error()};
     // Native prototype classes import only through references.
     if (!w.PrototypePaths.empty()) SetSpecifier(*PrimAt(stage, "/Prototypes"), UsdSpecifierClass);
     for (const auto &[subgraph, prototype] : w.PrototypePaths) SetSpecifier(*PrimAt(stage, prototype), UsdSpecifierClass);
@@ -3640,10 +3950,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     }
     w.WriteMaterials();
     w.WriteKept();
-    if (const auto result = w.WriteSourceVariants(); !result) {
-        if (package) std::filesystem::remove_all(dir, error);
-        return std::unexpected{result.error()};
-    }
+    if (const auto result = w.WriteSourceVariants(); !result) return std::unexpected{result.error()};
     if (!roots.empty()) {
         // A scene root can also appear in a prototype planned later.
         const auto &root_path = w.Jobs.front().Path;
@@ -3653,8 +3960,11 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
         if (const auto *name = r.try_get<const Name>(scene)) w.PutCustom(default_prim, "scene", "string", name->Value);
         if (const auto *animations = r.try_get<const Animations>(state::Document); animations && animations->Active < animations->Names.size()) w.PutCustom(default_prim, "animation", "string", animations->Names[animations->Active]);
     }
+    if (const auto *review = r.Resources.find<const ExportReview>(); review && !w.Problems.empty() && std::filesystem::exists(path) && !review->Confirm(path, w.Problems))
+        return std::vector<std::string>{};
     if (!package) {
         if (!Export(stage, path)) return std::unexpected{std::format("The stage is not written to {}", path.string())};
+        w.Created.clear();
         return std::move(w.Problems);
     }
     const auto files = w.Packaged | std::views::filter([&](const auto &file) {
@@ -3663,14 +3973,18 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
                        }) |
         std::ranges::to<std::vector>();
     const bool written = Export(stage, path, files);
-    std::filesystem::remove_all(dir, error);
     if (!written) return std::unexpected{std::format("The package is not written to {}", path.string())};
     return std::move(w.Problems);
 }
 } // namespace
 
-std::expected<std::vector<std::string>, std::string> SaveStage(const std::filesystem::path &path, state::Registry &r, std::span<const graph::BakedMaterial> baked) {
+std::expected<std::vector<std::string>, std::string> SaveStage(const std::filesystem::path &path, state::Registry &r, const graph::MaterialBake &bake, uint32_t samples_per_frame) {
     const profile::CpuScope scope{"SaveStage"};
+    for (const auto [node, link] : r.view<const graph::CacheLink>().each()) {
+        std::error_code ec;
+        for (const auto &[asset, hash] : link.Revision)
+            if (std::filesystem::equivalent(path, project::ResolveAsset(r, asset), ec)) return std::unexpected{"This file supplies live geometry. Save to another file or make the geometry static."};
+    }
     // Recover the cage from retained input geometry because subdivision refines in place.
     std::vector<state::Entity> meshes, nodes;
     for (const auto [mesh_entity, _] : r.view<const graph::GeometryGraph>().each()) {
@@ -3682,7 +3996,12 @@ std::expected<std::vector<std::string>, std::string> SaveStage(const std::filesy
     ReadNodeInputs(r, nodes, [&](std::span<const uint32_t> records) {
         std::map<state::Entity, uint32_t> cages;
         for (size_t i = 0; i < meshes.size(); ++i) cages.emplace(meshes[i], records[i]);
-        saved = Save(path, r, baked, std::move(cages));
+        std::set<state::Entity> unmapped;
+        for (;;) {
+            const auto before = unmapped.size();
+            saved = Save(path, r, bake, cages, samples_per_frame, unmapped);
+            if (saved || unmapped.size() == before) break;
+        }
     });
     return saved;
 }

@@ -1021,6 +1021,7 @@ const std::map<std::string_view, std::string_view> NotCompared{
     {"gltf::ImageSourceMeta", "import provenance: how a glTF document stored an image"},
     {"gltf::MaterialSourceMeta", "import provenance: a glTF material's source data"},
     {"gltf::SourceAssets", "import provenance: a glTF document's asset, samplers and textures"},
+    {"graph::CacheLink", "external source file, composition and sample schedule change when baking USD"},
     {"usd::KeptPrims", "import provenance: a stage's prims and properties"},
     {"usd::PrimPath", "import provenance: a stage's prim path"},
 };
@@ -1194,7 +1195,7 @@ void ExpectSameDocument(const fs::path &file, std::string_view format, const fs:
     using namespace boost::ut;
     fs::create_directories(dir);
     // Preserve the filename because it determines the animation name on stage import.
-    const auto out = dir / fs::path{file.stem()}.replace_extension(format);
+    auto out = dir / fs::path{file.stem()}.replace_extension(format);
     // Return whether saving reported approximate content.
     const auto save = [&](SceneFixture &f) {
         auto &messages = f.R.Resources.get<action::Errors>().Messages;
@@ -1212,6 +1213,9 @@ void ExpectSameDocument(const fs::path &file, std::string_view format, const fs:
     expect(fatal(LoadFile(*loaded, out, project()))) << file.string() << format;
     const auto stage = file.extension() == ".gltf" ? std::nullopt : usd::Open(file, false);
     if (approximate || (stage && (usd::UpAxis(*stage) != "Y" || usd::MetersPerUnit(*stage) != 1.0 || usd::KilogramsPerUnit(*stage) != 1.0))) {
+        // The first export can now be the live source of an animation.
+        out = dir / "resaved" / out.filename();
+        fs::create_directories(out.parent_path());
         save(*loaded);
         std::swap(source, loaded);
         expect(fatal(LoadFile(*loaded, out, project()))) << file.string() << format;

@@ -2,6 +2,8 @@
 #include "action/Core.h"
 #include "action/Errors.h"
 #include "action/Nodes.h"
+#include "animation/AnimationData.h"
+#include "graph/GeometryCache.h"
 #include "graph/NodeView.h"
 #include "graph/OpNodes.h"
 #include "mesh/MeshComponents.h"
@@ -437,10 +439,11 @@ NodeCopies CopyNodes(state::Registry &r, const state::Registry &from, std::span<
             if constexpr (std::same_as<T, SubgraphNode>) {
                 for (auto &port : copied.Ports) port.Source = mapped(port.Source);
             }
+            if constexpr (std::same_as<T, CacheLink>) copied.Controller = copies(copied.Controller);
             r.emplace<T>(copy, std::move(copied));
         };
         VisitKind(from.get<const GraphNode>(node).Kind, copy_component);
-        [&]<typename... T>(TypeList<T...>) { (copy_component.template operator()<T>(), ...); }(TypeList<SourceState, InlineSelection, NodeBypassed, PublishSelection>{});
+        [&]<typename... T>(TypeList<T...>) { (copy_component.template operator()<T>(), ...); }(TypeList<SourceState, CacheLink, AnimationClips, InlineSelection, NodeBypassed, PublishSelection>{});
     }
     return copies;
 }

@@ -196,7 +196,7 @@ namespace {
 // Compose marked nodes and descendants in parent order for each placement and preserve owned subtrees.
 // Reuse source transforms and poses in the absence of local overrides.
 // Read unchanged ancestors from stored world transforms or reconstruct them from local values.
-void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t> dirty, std::span<const state::Entity> owned) {
+void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t> dirty, std::span<const state::Entity> owned, std::span<const Transform> sampled = {}, std::span<Transform> output = {}) {
     const auto &placed = r.get<const PlacedEntities>(object);
     const auto &block = r.BlockAt(placed.First);
     const auto nodes = std::span{placed.Nodes};
@@ -209,7 +209,7 @@ void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t>
         if ((dirty[k] || above[k]) && nodes[k].Parent != InvalidOffset && !dirty[nodes[k].Parent]) above[nodes[k].Parent] = 1u;
     }
     struct Context {
-        const std::vector<Transform> *Placements{};
+        std::span<const Transform> Placements{};
         const Transform *Local{};
         uint32_t Slot{InvalidOffset};
         bool OwnLocal{}, Owned{}, UnderObject{}, Exact{};
@@ -222,7 +222,7 @@ void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t>
         auto &at = context[k];
         const auto first = r.BlockEntity(block, k, 0);
         const auto run = block.First + block.Offset(k, 0);
-        if (node.At != InvalidOffset) at.Placements = &PlacementsOf(r, node.Source)->Transforms;
+        if (node.At != InvalidOffset) at.Placements = node.At == OwnPlacement && !sampled.empty() ? sampled : std::span<const Transform>{PlacementsOf(r, node.Source)->Transforms};
         else at.Local = ComposedLocal(r, node.Source);
         at.OwnLocal = node.At == InvalidOffset && (state::RunStores(posed, run, block.Count) || state::RunStores(locals, run, block.Count));
         const auto held = std::ranges::lower_bound(owned, state::Index(first), {}, state::Index);
@@ -234,7 +234,7 @@ void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t>
     }
     const auto *object_world = WorldTransformOf(r, object);
     const auto object_matrix = ToMatrix(object_world ? *object_world : ComposeTransform(r, object, state::Null, owned));
-    const auto transforms = r.Resources.get<GpuBuffers>().Instances.GetMutableTransforms();
+    const auto transforms = output.empty() ? r.Resources.get<GpuBuffers>().Instances.GetMutableTransforms() : output;
     auto &worlds = r.storage<WorldTransform>();
     auto &moved = r.Resources.get<SceneChanges>().WorldTransform;
     std::vector<mat4> matrices(n);
@@ -249,8 +249,8 @@ void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t>
             const auto e = r.BlockEntity(block, k, p);
             const mat4 *parent = node.Parent != InvalidOffset ? &matrices[node.Parent] : at.UnderObject ? &object_matrix :
                                                                                                           nullptr;
-            const auto *local = at.Placements ? &(*at.Placements)[node.At == OwnPlacement ? p : node.At] : at.OwnLocal ? ComposedLocal(r, e) :
-                                                                                                                         at.Local;
+            const auto *local = !at.Placements.empty() ? &at.Placements[node.At == OwnPlacement ? p : node.At] : at.OwnLocal ? ComposedLocal(r, e) :
+                                                                                                                               at.Local;
             if (!dirty[k]) {
                 const auto *stored = at.Slot != InvalidOffset ? &transforms[at.Slot + p] : static_cast<const Transform *>(worlds.at<const WorldTransform>(e));
                 if (stored) matrices[k] = ToMatrix(*stored);
@@ -265,8 +265,11 @@ void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t>
             const auto world = ComposeUnder(parent, *local);
             matrices[k] = ToMatrix(world);
             if (at.Slot != InvalidOffset) transforms[at.Slot + p] = world;
-            else if (auto *stored = worlds.at<WorldTransform>(e)) *stored = world;
-            else ::new (worlds.insert(e)) WorldTransform{world};
+            if (!output.empty()) continue;
+            if (at.Slot == InvalidOffset) {
+                if (auto *stored = worlds.at<WorldTransform>(e)) *stored = world;
+                else ::new (worlds.insert(e)) WorldTransform{world};
+            }
             if (at.Exact) moved.emplace(e);
             else written[k] = 1u;
         }
@@ -276,6 +279,12 @@ void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t>
     }
 }
 } // namespace
+
+void ComposePlacementPose(state::Registry &r, state::Entity object, std::span<const Transform> placements, std::span<Transform> output) {
+    const auto &placed = r.get<const PlacedEntities>(object);
+    if (placements.empty() || output.empty() || r.BlockAt(placed.First).Count != placements.size()) return;
+    ComposeBlock(r, object, std::vector<uint8_t>(placed.Nodes.size(), 1), {}, placements, output);
+}
 
 void RecomputeWorldTransforms(state::Registry &r, std::span<const state::Entity> roots, std::span<const state::Entity> owned, std::span<const state::Entity> held, const state::DirtySet *placed_roots) {
     // Compose document entities before placement blocks and update placed bones individually afterward.

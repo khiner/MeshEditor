@@ -316,14 +316,27 @@ class Dumper:
         if prim.IsA(UsdGeom.Gprim):
             for primvar in sorted(UsdGeom.PrimvarsAPI(prim).FindPrimvarsWithInheritance(), key=lambda p: p.GetPrimvarName()):
                 self.lines.append("~ primvar %s %s %s" % (primvar.GetPrimvarName(), primvar.GetInterpolation(), self.map_path(primvar.GetAttr().GetPrim().GetPath())))
-        # Return default instance transforms or '-' for invalid arrays.
+        # Exercise fractional poses separately from raw attribute reads on the small cache fixtures.
+        if os.path.basename(self.stage.GetRootLayer().identifier).startswith("animated_") and self.stage.HasAuthoredTimeCodeRange():
+            for offset in (0.5, 1, 2, 3):
+                t = self.stage.GetStartTimeCode() + offset
+                if prim.IsA(UsdGeom.Mesh):
+                    points = UsdGeom.Mesh(prim).ComputePointsAtTime(t, t)
+                    self.lines.append("~ geom %s %s" % (t, self.array("float3", points)))
+                elif prim.IsA(UsdGeom.PointInstancer):
+                    pi = UsdGeom.PointInstancer(prim)
+                    transforms = pi.ComputeInstanceTransformsAtTime(t, t, pi.ExcludeProtoXform, pi.IgnoreMask)
+                    self.lines.append("~ geom %s %s" % (t, " ".join(self.element("matrix4d", m) for m in transforms)))
+        # Match the editor's initial numeric pose for animated arrays.
         if prim.IsA(UsdGeom.PointInstancer):
             instancer = UsdGeom.PointInstancer(prim)
-            time = Usd.TimeCode.Default()
-            indices = instancer.GetProtoIndicesAttr().Get() or []
+            samples = sorted({t for a in prim.GetAttributes() for t in a.GetTimeSamples()})
+            start = self.stage.GetStartTimeCode() if self.stage.HasAuthoredTimeCodeRange() else (samples[0] if samples else 0)
+            time = Usd.TimeCode(start) if samples else Usd.TimeCode.Default()
+            indices = instancer.GetProtoIndicesAttr().Get(time) or []
             unmasked = instancer.ComputeInstanceTransformsAtTime(time, time, UsdGeom.PointInstancer.IncludeProtoXform, UsdGeom.PointInstancer.IgnoreMask)
             transforms = instancer.ComputeInstanceTransformsAtTime(time, time)
-            self.lines.append("~ instances default %s" % (self.array("matrix4d", Vt.Matrix4dArray(transforms)) if len(unmasked) == len(indices) else "-"))
+            self.lines.append("~ instances initial %s" % (self.array("matrix4d", Vt.Matrix4dArray(transforms)) if len(unmasked) == len(indices) else "-"))
         # Prefer the mtlx surface output over the universal output.
         if prim.IsA(UsdShade.Material):
             shader, name, _ = UsdShade.Material(prim).ComputeSurfaceSource("mtlx")

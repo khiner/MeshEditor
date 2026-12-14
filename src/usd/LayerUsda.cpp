@@ -5,12 +5,19 @@
 #include <charconv>
 #include <cmath>
 #include <format>
+#include <ostream>
 
 // Write shortest round-trip numerals per AOUSD Core 1.0.1 §16.2.
 namespace usd {
 namespace {
 struct Printer {
+    std::ostream &Stream;
     std::string Out{};
+    bool InMetadata{};
+    void Flush() {
+        Stream.write(Out.data(), std::streamsize(Out.size()));
+        Out.clear();
+    }
     int Depth{0};
 
     void Indent() { Out.append(size_t(Depth) * 4u, ' '); }
@@ -55,70 +62,44 @@ struct Printer {
         for (size_t i = 0; i < count; ++i) {
             if (i) Out.append(", ");
             each(i);
+            if (!InMetadata && Out.size() >= 256 * 1024) Flush();
         }
         Out.push_back(close);
     }
 
-    // Write quaternion real components first.
-    void Element(Storage type, const std::byte *e) {
-        const auto read = [&]<typename T>(size_t i) {
-            T v;
-            std::memcpy(&v, e + i * sizeof(T), sizeof v);
-            return v;
-        };
-        const auto tuple = [&]<typename T>(size_t n, auto &&put, size_t first = 0) { List('(', ')', n, [&](size_t i) { put(read.template operator()<T>((first + i) % n)); }); };
-        const auto number = [&](auto v) { Number(v); };
-        const auto half = [&](Half v) { Number(float(v)); };
-        const auto matrix = [&](size_t n) { List('(', ')', n, [&](size_t r) { List('(', ')', n, [&](size_t c) { Number(read.template operator()<double>(r * n + c)); }); }); };
-        switch (type) {
-            case UsdStorageBool: return Out.append(read.template operator()<bool>(0) ? "1" : "0"), void();
-            case UsdStorageUChar: return Number(uint32_t(read.template operator()<uint8_t>(0)));
-            case UsdStorageInt: return Number(read.template operator()<int32_t>(0));
-            case UsdStorageUInt: return Number(read.template operator()<uint32_t>(0));
-            case UsdStorageInt64: return Number(read.template operator()<int64_t>(0));
-            case UsdStorageUInt64: return Number(read.template operator()<uint64_t>(0));
-            case UsdStorageHalf: return half(read.template operator()<Half>(0));
-            case UsdStorageFloat: return Number(read.template operator()<float>(0));
-            case UsdStorageDouble:
-            case UsdStorageTimeCode: return Number(read.template operator()<double>(0));
-            case UsdStorageInt2: return tuple.template operator()<int32_t>(2, number);
-            case UsdStorageInt3: return tuple.template operator()<int32_t>(3, number);
-            case UsdStorageInt4: return tuple.template operator()<int32_t>(4, number);
-            case UsdStorageHalf2: return tuple.template operator()<Half>(2, half);
-            case UsdStorageHalf3: return tuple.template operator()<Half>(3, half);
-            case UsdStorageHalf4: return tuple.template operator()<Half>(4, half);
-            case UsdStorageFloat2: return tuple.template operator()<float>(2, number);
-            case UsdStorageFloat3: return tuple.template operator()<float>(3, number);
-            case UsdStorageFloat4: return tuple.template operator()<float>(4, number);
-            case UsdStorageDouble2: return tuple.template operator()<double>(2, number);
-            case UsdStorageDouble3: return tuple.template operator()<double>(3, number);
-            case UsdStorageDouble4: return tuple.template operator()<double>(4, number);
-            case UsdStorageQuath: return tuple.template operator()<Half>(4, half, 3);
-            case UsdStorageQuatf: return tuple.template operator()<float>(4, number, 3);
-            case UsdStorageQuatd: return tuple.template operator()<double>(4, number, 3);
-            case UsdStorageMatrix2d: return matrix(2);
-            case UsdStorageMatrix3d: return matrix(3);
-            case UsdStorageMatrix4d: return matrix(4);
-            default: return;
-        }
-    }
     void TextElement(Storage type, std::string_view s) {
         if (type == UsdStorageAsset) Asset(s);
         else Quoted(s);
     }
     void Flat(Storage type, const std::byte *bytes, size_t count, bool array) {
-        const auto size = size_t(type == UsdStorageTimeCode ? 8 : UsdStorageSize(type));
-        if (!array) return Element(type, bytes);
-        List('[', ']', count, [&](size_t i) { Element(type, bytes + i * size); });
+        WithComponent(type, [&]<class T>() {
+            const auto n = ElementSize(type) / sizeof(T);
+            const auto number = [&](size_t i) {
+                T v;
+                std::memcpy(&v, bytes + i * sizeof(T), sizeof v);
+                if constexpr (std::same_as<T, Half>) Number(float(v));
+                else if constexpr (std::same_as<T, bool> || std::same_as<T, uint8_t>) Number(uint32_t(v));
+                else Number(v);
+            };
+            const auto element = [&](size_t i) {
+                const auto start = i * n;
+                if (n == 1) return number(start);
+                if (type >= UsdStorageMatrix2d && type <= UsdStorageMatrix4d) {
+                    const size_t width = type - UsdStorageMatrix2d + 2;
+                    return List('(', ')', width, [&](size_t r) { List('(', ')', width, [&](size_t c) { number(start + r * width + c); }); });
+                }
+                // Quaternion real components come first in the text format.
+                const bool quat = type >= UsdStorageQuath && type <= UsdStorageQuatd;
+                List('(', ')', n, [&](size_t k) { number(start + (quat ? (k + 3) % 4 : k)); });
+            };
+            if (array) List('[', ']', count, element);
+            else element(0);
+        });
     }
     void Print(const Value &v) {
         if (v.Type == UsdStorageDictionary) return Dictionary(v.Entries);
         if (v.Type == UsdStorageUnsupported) return Out.append("None"), void();
-        const bool text = v.Type == UsdStorageString || v.Type == UsdStorageToken || v.Type == UsdStorageTokenList || v.Type == UsdStorageAsset || v.Type == UsdStoragePathExpression;
-        if (!text) {
-            const auto size = size_t(v.Type == UsdStorageTimeCode ? 8 : UsdStorageSize(v.Type));
-            return Flat(v.Type, v.Bytes.data(), v.Bytes.size() / size, v.IsArray);
-        }
+        if (const auto size = ElementSize(v.Type)) return Flat(v.Type, v.Bytes.data(), v.Bytes.size() / size, v.IsArray);
         if (!v.IsArray && v.Type != UsdStorageTokenList) return TextElement(v.Type, v.Texts.front());
         List('[', ']', v.Texts.size(), [&](size_t i) { TextElement(v.Type, v.Texts[i]); });
     }
@@ -178,7 +159,9 @@ struct Printer {
         std::string body;
         std::swap(body, Out);
         ++Depth;
+        InMetadata = true;
         lines();
+        InMetadata = false;
         --Depth;
         std::swap(body, Out);
         if (body.empty()) return;
@@ -216,6 +199,9 @@ struct Printer {
     }
     void PrimMetadata(const Layer &layer, const Spec &spec) {
         if (spec.ApiSchemas && !spec.ApiSchemas->empty()) Line("prepend apiSchemas", [&] { Strings(*spec.ApiSchemas); });
+        if (!spec.InactiveIds.empty()) Line("inactiveIds", [&] {
+            List('[', ']', spec.InactiveIds.size(), [&](size_t i) { Number(spec.InactiveIds[i]); });
+        });
         if (!spec.References.empty()) Line("prepend references", [&] { Arcs(spec.References); });
         if (!spec.VariantSelections.empty()) {
             Line("variants", [&] {
@@ -338,17 +324,20 @@ struct Printer {
 } // namespace
 
 bool WriteUsda(const Layer &layer, const std::filesystem::path &path) {
-    Printer t;
-    // Keep the header on a separate line before metadata.
-    t.Out.append("#usda 1.0\n");
-    const auto &root = layer.Specs.front();
-    t.MetadataBlock([&] { t.Metadata(root.Metadata); });
-    t.Out.push_back('\n');
-    t.Reorders(root, "rootPrims");
-    for (const auto index : root.Prims) {
+    return bool(File::WriteAtomic(path, [&](std::ostream &stream) {
+        Printer t{stream};
+        // Keep the header on a separate line before metadata.
+        t.Out.append("#usda 1.0\n");
+        const auto &root = layer.Specs.front();
+        t.MetadataBlock([&] { t.Metadata(root.Metadata); });
         t.Out.push_back('\n');
-        t.Prim(layer, layer.Specs[index]);
-    }
-    return bool(File::WriteAtomic(path, std::as_bytes(std::span{t.Out})));
+        t.Reorders(root, "rootPrims");
+        for (const auto index : root.Prims) {
+            t.Out.push_back('\n');
+            t.Prim(layer, layer.Specs[index]);
+        }
+        t.Flush();
+        return bool(stream);
+    }));
 }
 } // namespace usd

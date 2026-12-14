@@ -26,6 +26,14 @@ enum class Type : uint8_t;
 
 namespace graph {
 struct Source {};
+enum class CacheInterpolation : uint8_t { Source,
+                                          Linear,
+                                          Held };
+struct GeometryCache {
+    float StartFrame{1}, Speed{1}, SourceOffset{}, SourceTime{};
+    CacheInterpolation Interpolation{};
+    bool UseSourceTime{};
+};
 struct Join {};
 
 // Combine closed meshes or coplanar regions in link order in Mesh 1's space.
@@ -300,7 +308,7 @@ struct Op {
 
 // A node's kind is its parameter component's index in this list.
 using NodeKinds = TypeList<
-    Source, Join, Boolean, Minkowski,
+    Source, GeometryCache, Join, Boolean, Minkowski,
     primitive::Plane, primitive::Circle, primitive::Cube, primitive::IcoSphere, primitive::UVSphere, primitive::QuadSphere, primitive::Torus, primitive::Cylinder, primitive::Capsule, LevelSet,
     action::mesh::Delete, action::mesh::Merge, Extrude, action::mesh::Duplicate, action::mesh::Split, action::mesh::Dissolve,
     action::mesh::Subdivide, SubdivisionSurface, SmoothSurface, action::mesh::SplitFaces, action::mesh::TrisToQuads, action::mesh::Poke, action::mesh::FlipNormals, action::mesh::EdgeSplit,
@@ -425,6 +433,7 @@ struct KindSpec {
 };
 template<typename K> inline constexpr KindSpec Kind{};
 template<> inline constexpr KindSpec Kind<Source>{.Sockets = detail::SourceSockets, .Group = KindGroup::Sources, .Help = "Emits the mesh's source geometry"};
+template<> inline constexpr KindSpec Kind<GeometryCache>{.Sockets = detail::SourceSockets, .Group = KindGroup::Sources, .Help = "Reads animated geometry from an external USD prim"};
 template<> inline constexpr KindSpec Kind<Join>{.Sockets = detail::JoinSockets, .Group = KindGroup::Combine, .Help = "Joins every linked geometry into one mesh, in link order"};
 template<> inline constexpr KindSpec Kind<Boolean>{.Sockets = detail::BooleanSockets, .Group = KindGroup::Combine, .Help = "Combines Mesh 1 with each Mesh 2 in turn by union, difference, or intersection. The inputs are closed meshes or regions on one plane."};
 template<> inline constexpr KindSpec Kind<Minkowski>{.Sockets = detail::MinkowskiSockets, .Group = KindGroup::Combine, .Help = "Sweeps one closed mesh or region by another, dilating or eroding it"};
@@ -561,7 +570,7 @@ template<typename K> inline constexpr auto KindSocketTable = [] {
     for (const auto &socket : fixed) {
         if (socket.Direction == In) all[n++] = socket;
     }
-    if constexpr (field::Walkable<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) {
+    if constexpr (field::Walkable<K> && !std::same_as<K, GeometryCache> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) {
         K value{};
         field::ForEach(value, [&]<size_t I>(auto &member, std::integral_constant<size_t, I>) {
             using F = std::remove_cvref_t<decltype(member)>;
@@ -1037,6 +1046,7 @@ inline std::optional<uint16_t> MainSocket(uint16_t kind, SocketDirection directi
 struct GraphPlacements {
     state::Entity Subgraph{state::Null}, MeshEntity{state::Null};
     std::vector<Transform> Transforms;
+    std::vector<int64_t> SourceIds{};
     bool operator==(const GraphPlacements &) const = default;
 };
 

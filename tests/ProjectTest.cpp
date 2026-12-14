@@ -4,9 +4,11 @@
 #include "animation/Clips.h"
 #include "animation/Fields.h"
 #include "gltf/GltfScene.h"
+#include "graph/GeometryCache.h"
 #include "graph/Graph.h"
 #include "image/ImageDecode.h"
 #include "materialx/Library.h"
+#include "mesh/Neighborhood.h"
 #include "project/Assets.h"
 #include "render/GpuBufferOps.h"
 #include "render/Image.h"
@@ -17,6 +19,7 @@
 
 #include "selection/SelectionState.h"
 #include "usd/Kept.h"
+#include "usd/SceneExport.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
 
@@ -603,6 +606,162 @@ uint32_t PlacedMaterial(Fixture &f, state::Entity object) {
     return InstancePrimitiveMaterials(f.Store(), gpu, f.Store().Get(record.Mesh).PrimitiveMaterials, record.MaterialOffset).front();
 }
 
+auto SaveAndOpenUsd(Fixture &f, const std::filesystem::path &file) {
+    (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = file}));
+    f.Audit();
+    return usd::Open(file);
+}
+
+float FlagCornerX(Fixture &f, state::Entity mesh) {
+    return VertexPositions(f.Store(), f.R.get<const EvaluatedMesh>(mesh).StoreId, std::array{2u}).front().x;
+}
+
+void AnimatedGeometry(Fixture &f, const std::filesystem::path &file) {
+    f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/animated_geometry.usda"});
+    state::Entity source = state::Null;
+    for (const auto [node, link] : f.R.view<const graph::CacheLink>().each())
+        if (link.Prim == "/Flag") source = node;
+    if (!expect(source != state::Null)) return;
+    const auto mesh = f.R.get<const graph::GraphNode>(source).Graph;
+    const auto corner = [&] { return FlagCornerX(f, mesh); };
+    const auto visible = [&] {
+        size_t count = 0;
+        for (const auto [_, group] : f.R.view<const graph::GraphPlacements>().each()) count += group.Transforms.size();
+        return count;
+    };
+    const auto record = f.R.get<const EvaluatedMesh>(mesh).StoreId;
+    expect(corner() == -1 && visible() == 2u);
+    f.Do(action::timeline::SetFrame{2});
+    expect(corner() == 0 && visible() == 1u);
+    expect(f.R.get<const EvaluatedMesh>(mesh).StoreId == record);
+    f.Do(action::timeline::SetFrame{3});
+    expect(corner() == 1 && visible() == 2u);
+    f.Do(action::UpdateOf<&graph::GeometryCache::Speed>(source, .5f));
+    expect(corner() == 0);
+    using Change = action::nodes::CacheChange;
+    const auto apply = [&](state::Entity node, Change change) {
+        f.Do(action::nodes::EditCache{node, std::make_unique<Change>(std::move(change))});
+    };
+    for (const auto [node, link] : f.R.view<const graph::CacheLink>().each())
+        if (link.Slot == 0) {
+            apply(node, {.Op = Change::Operation::EditPlacement, .Placement = {.Id = 4294967297, .Delta = {.P = {1, 0, 0}}}});
+            break;
+        }
+    const auto saved = SaveAndOpenUsd(f, file);
+    if (!expect(saved.has_value())) return;
+    const auto flag = usd::PrimAt(*saved, "/Flag"), crowd = usd::PrimAt(*saved, "/Crowd");
+    if (!expect(flag && crowd)) return;
+    expect(usd::GetArray<usd::Float3>(*flag, "points", 2)->Elements[2][0] == -.5f);
+    expect(usd::TimeSamples(*usd::AttributeOf(*flag, "faceVertexIndices")).empty());
+    expect(usd::GetArray<int32_t>(*crowd, "protoIndices", 3)->Elements[0] == 1);
+    expect(usd::GetArray<int64_t>(*crowd, "ids", 2)->Elements[1] == 4294967297);
+    expect(usd::GetArray<usd::Float3>(*crowd, "positions", 2)->Elements[1][0] == 3);
+    apply(source, {Change::Operation::Freeze});
+    f.Do(action::timeline::SetFrame{1});
+    expect(corner() == 0);
+    const auto key = [&] { f.Do(action::animation::InsertKey{{source, animation::Target<&graph::GeometryCache::SourceTime>()}}); };
+    key();
+    f.Do(action::timeline::SetFrame{3});
+    f.Do(action::UpdateOf<&graph::GeometryCache::SourceTime>(source, 0.f));
+    key();
+    f.Do(action::timeline::SetFrame{2});
+    expect(corner() == -.5f);
+    f.Do(action::nodes::AddNode{mesh, action::nodes::KindNode{graph::KindOf<graph::TransformElements>}});
+    const auto transform = graph::NodesOf(f.R, mesh).back();
+    f.Do(action::nodes::Link{mesh, source, 0, transform, 0});
+    f.Do(action::nodes::SetDisplay{mesh, transform});
+    f.Do(action::UpdateOf<&graph::TransformElements::Delta, &Transform::P>(transform, vec3{1, 0, 0}));
+    expect(corner() == .5f);
+    apply(source, {Change::Operation::MakeStatic});
+    expect(f.R.all_of<graph::Source>(source) && corner() == .5f);
+
+    // Replace one branch with generated points. The other still follows the cache.
+    const auto part = f.R.get<const graph::GraphNode>(*f.R.view<const graph::CacheLink>().begin()).Graph;
+    const auto place = f.R.get<const graph::GeometryGraph>(part).DisplayNode;
+    f.Do(action::nodes::AddNode{part, action::nodes::KindNode{graph::KindOf<primitive::Plane>}});
+    f.Do(action::nodes::Link{part, graph::NodesOf(f.R, part).back(), 0, place, 0});
+    const auto split = file.parent_path() / "split.usda";
+    (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = split}));
+    auto &messages = f.R.Resources.get<action::Errors>().Messages;
+    expect(messages.size() == 1 && messages.front().contains("separate instancers"));
+    messages.clear();
+    const auto stamp = std::filesystem::last_write_time(split);
+    f.R.Resources.emplace<usd::ExportReview>(+[](const std::filesystem::path &, std::span<const std::string> losses) {
+        expect(losses.front().contains("separate instancers"));
+        return false;
+    });
+    (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = split}));
+    f.R.Resources.erase<usd::ExportReview>();
+    expect(messages.empty() && std::filesystem::last_write_time(split) == stamp);
+    const auto reopened = usd::Open(split);
+    if (!expect(reopened.has_value())) return;
+    const auto parent = usd::PrimAt(*reopened, "/Crowd");
+    if (expect(parent.has_value())) expect(std::ranges::count(usd::Children(*parent), "PointInstancer", [](auto child) { return usd::TypeName(child); }) == 2);
+}
+
+void AnimatedClip(Fixture &f, const std::filesystem::path &file) {
+    const auto folder = std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd";
+    f.Do(action::io::Load{folder / "animated_clip.usda"});
+    const auto sources = f.R.view<const graph::CacheLink>();
+    if (!expect(!sources.empty())) return;
+    expect(f.R.get<const graph::CacheLink>(*sources.begin()).Revision.size() == 3u);
+    const auto flag = [&] { return *f.R.view<const ObjectGeometry, const usd::KeptPrims>().begin(); };
+    const auto mesh = [&] { return f.R.get<const ObjectGeometry>(flag()).Entity; };
+    const auto corner = [&] { return FlagCornerX(f, mesh()); };
+    const auto original = f.R.get<const EvaluatedMesh>(mesh()).StoreId;
+    f.Do(action::timeline::SetFrame{2});
+    expect(corner() == .5f && f.R.get<const EvaluatedMesh>(mesh()).StoreId == original);
+    f.Do(action::timeline::SetFrame{3});
+    expect(corner() == 2);
+    f.SelectVariant(flag(), "take", "still", "/Flag");
+    expect(corner() == 0);
+    f.SelectVariant(flag(), "take", "wind", "/Flag");
+    expect(corner() == 2);
+    using Change = action::nodes::CacheChange;
+    const auto node = graph::NodesOf(f.R, mesh()).front();
+    f.Do(action::nodes::EditCache{node, std::make_unique<Change>(Change{Change::Operation::Link, (folder / "animated_geometry.usda").string(), "/Flag"})});
+    expect(corner() == 1);
+    f.Undo();
+    expect(corner() == 2);
+    const auto saved = SaveAndOpenUsd(f, file);
+    if (!expect(saved.has_value())) return;
+    const auto prim = usd::PrimAt(*saved, "/Flag");
+    if (!expect(prim.has_value())) return;
+    expect(usd::GetArray<usd::Float3>(*prim, "points", 3)->Elements[2][0] == 2);
+    expect(usd::GetArray<int32_t>(*prim, "primvars:st:indices", 4)->Elements[0] == 1);
+}
+
+void AnimatedTopology(Fixture &f, const std::filesystem::path &file) {
+    const auto source = file.parent_path() / "source.usda";
+    std::filesystem::copy_file(std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/animated_topology.usda", source, std::filesystem::copy_options::overwrite_existing);
+    f.Do(action::io::Load{source});
+    const auto sources = f.R.view<const graph::CacheLink>();
+    if (!expect(!sources.empty())) return;
+    const auto mesh = f.R.get<const graph::GraphNode>(*sources.begin()).Graph;
+    for (int frame : {4, 7, 6, 2}) {
+        f.Do(action::timeline::SetFrame{frame});
+        const auto record = f.R.get<const EvaluatedMesh>(mesh).StoreId;
+        expect(Mesh{f.Store(), record}.FaceCount() == uint32_t(frame >= 4 && frame < 7));
+    }
+    const auto saved = SaveAndOpenUsd(f, file);
+    if (!expect(saved.has_value())) return;
+    const auto sheet = usd::PrimAt(*saved, "/Sheet");
+    if (!expect(sheet.has_value())) return;
+    for (const auto name : {"points", "faceVertexCounts", "faceVertexIndices", "normals"}) {
+        const auto attr = usd::AttributeOf(*sheet, name);
+        if (expect(attr.has_value())) expect(usd::TimeSamples(*attr) == std::vector<double>{3, 4, 6, 7});
+    }
+    const auto stamp = std::filesystem::last_write_time(file);
+    std::filesystem::rename(source, source.string() + ".offline");
+    (void)project::Do(*f.P, action::MakeAction(action::io::SaveUsd{.Path = file}));
+    std::filesystem::rename(source.string() + ".offline", source);
+    auto &errors = f.R.Resources.get<action::Errors>().Messages;
+    expect(!errors.empty() && errors.front().contains("Missing cache"));
+    errors.clear();
+    expect(std::filesystem::last_write_time(file) == stamp);
+    f.Audit();
+}
+
 void SceneBranches(Fixture &f, const std::filesystem::path &file) {
     const auto chair = f.Instantiate(f.AddCube());
     const auto part = [&](float height) {
@@ -958,6 +1117,9 @@ def Xform "Group" {
     {
         const TestDir package{"/tmp/mesheditor-scratch/loaded-documents"};
         std::filesystem::create_directories(package.Path);
+        Scenario(f, other, "animated geometry", [&](Fixture &f) { AnimatedGeometry(f, package.Path / "animated.usdc"); });
+        Scenario(f, other, "animated clip", [&](Fixture &f) { AnimatedClip(f, package.Path / "clip.usdz"); });
+        Scenario(f, other, "animated topology", [&](Fixture &f) { AnimatedTopology(f, package.Path / "topology.usda"); });
         Scenario(f, other, "independent scene variants", [&](Fixture &f) { SceneBranches(f, package.Path / "branches.usdz"); });
         Scenario(f, other, "loaded documents", [&](Fixture &f) { LoadedDocuments(f, package.Path / "scene.usdz"); });
         Scenario(f, other, "loaded documents material ownership", [&](Fixture &f) { LoadedDocuments(f, package.Path / "finish.usdz", true); });

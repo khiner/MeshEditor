@@ -22,12 +22,13 @@ bool SplineValued(Attribute attribute, const StageTime &time) {
 } // namespace
 
 StageTime TimeOf(const Stage &stage) {
-    const auto [start, end] = TimeCodeRange(stage);
+    double range[2]{};
+    const bool has_range = usd_time_bounds(stage.Handle.get(), range);
     const auto tcps = TimeCodesPerSecond(stage);
     double fps = 24;
     if (const auto value = Metadata(Root(stage), "framesPerSecond"); value && value->Type == UsdStorageDouble && value->Bytes.size() == sizeof(double)) std::memcpy(&fps, value->Bytes.data(), sizeof fps);
     // A stage with no time range starts at time code zero.
-    return {.Start = ZeroSecondsCode(start, end), .End = end > start ? end : 0, .TimeCodesPerSecond = tcps > 0 ? tcps : 24, .FramesPerSecond = fps > 0 ? fps : 24};
+    return {.Start = range[0], .End = range[1], .TimeCodesPerSecond = tcps > 0 ? tcps : 24, .FramesPerSecond = fps > 0 ? fps : 24, .HasRange = has_range};
 }
 
 bool HasTimeSamplesOrSpline(Attribute attribute, const StageTime &time) {

@@ -3,6 +3,7 @@
 #include "action/Errors.h"
 #include "graph/BuiltinSubgraphs.h"
 #include "graph/Cook.h"
+#include "graph/GeometryCache.h"
 #include "graph/NodeView.h"
 #include "graph/OpNodes.h"
 #include "mesh/MeshComponents.h"
@@ -37,6 +38,9 @@ InlineSelection MeshSelection(const state::Registry &r, state::Entity mesh_entit
         });
         *captured = CompactSelection(std::move(blocks));
     }
+    const auto caches = r.view<const CacheLink, const GraphNode>();
+    if (std::ranges::any_of(caches, [&](auto node) { return r.get<const GraphNode>(node).Graph == mesh_entity; }))
+        selection.CacheDomain = CacheDomainHash(meshes, id, selection.Domain);
     return selection;
 }
 void CaptureSelection(state::Registry &r, state::Entity node, state::Entity mesh_entity) {
@@ -520,6 +524,7 @@ void Apply(state::Registry &r, const Action &action) {
                     return Fail(r, "The bypass would close a cycle");
                 }
             },
+            [&](const EditCache &a) { Apply(r, a); },
             [&](const SetAttributeName &a) {
                 if (a.Name.empty() || a.Name.size() >= AttributeName{}.size() || a.Name.front() == '.') return Fail(r, "An attribute name needs 1 to 63 characters and no leading '.'");
                 if (!Rename<StoreNamedAttribute>(r, a.Node, a.Name) && !Rename<StoreSelection>(r, a.Node, a.Name)) Fail(r, "Only attribute name nodes take a name");

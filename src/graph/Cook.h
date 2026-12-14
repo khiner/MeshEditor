@@ -1,10 +1,12 @@
 #pragma once
 
 #include "action/ActionSchema.h"
+#include "gpu/Transform.h"
 #include "graph/GraphSchema.h"
 #include "mesh/GeometrySelection.h"
 
 #include <functional>
+#include <map>
 #include <optional>
 
 namespace state {
@@ -38,9 +40,15 @@ void RegisterGraphHandlers(state::Registry &);
 void SettleGeometryGraphs(state::Registry &, EventPass);
 // Return sorted meshes with direct or transitive timeline dependencies.
 std::vector<state::Entity> TimeDependentMeshes(const state::Registry &);
+struct ShutterSample {
+    double BaseFrame;
+    std::map<state::Entity, std::vector<int64_t>> Ids;
+};
 // Evaluate time-dependent meshes and their dependencies at the specified frame without publishing.
 // Pass records to `read` in request order and restore mesh storage afterward.
-void ReadAtFrame(state::Registry &, std::span<const state::Entity> meshes, int frame, const std::function<void(std::span<const uint32_t>)> &read);
+void ReadAtFrame(state::Registry &, std::span<const state::Entity> meshes, double frame, const std::function<void(std::span<const uint32_t>)> &read, std::span<const state::Entity> cages = {}, ShutterSample *shutter = nullptr);
+// Extract placements from the point records in a transient evaluation.
+std::vector<std::vector<Transform>> ReadPlacements(state::Registry &, std::span<const uint32_t>);
 // Pass first-input records to `read` in request order with InvalidOffset for unavailable results.
 // Use copies for cached inputs subject to later in-place edits and restore mesh storage afterward.
 void ReadNodeInputs(state::Registry &, std::span<const state::Entity> nodes, const std::function<void(std::span<const uint32_t>)> &read);

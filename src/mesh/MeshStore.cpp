@@ -2413,21 +2413,38 @@ void MeshStore::CommitReserves() {
     });
 }
 
-void MeshStore::CreateMesh(uint32_t id, const MeshData &data, const MeshAttributes &attrs, const MeshPrimitives &primitives, const CornerLayers &layers, bool has_authored_normals) {
+MeshStore::LayerChanges MeshStore::SetMeshLayers(uint32_t id, const MeshData &data, const MeshAttributes &attrs, const MeshPrimitives &primitives, const CornerLayers &layers, bool has_authored_normals) {
     const profile::CpuScope scope{"CreateMesh"};
-    Unshaded.push_back(id);
     const uint32_t face_count = data.FaceCount();
 
     auto &record = WriteRecord(id);
+    const bool refresh = record.FacePrimitivesReady;
+    const bool shade = !refresh || record.HasAuthoredNormals || has_authored_normals || attrs.Shading.has_value();
+    bool changed = shade;
+    if (shade) Unshaded.push_back(id);
+    if (refresh && record.CustomNormals.Count) {
+        Buffers.CustomNormals.Release(record.CustomNormals);
+        record.CornerAttributes &= ~MeshAttributeBit_Normal;
+    }
     record.HasAuthoredNormals = has_authored_normals || attrs.Normals.has_value();
     record.PointNormals = attrs.Normals ? Buffers.PointNormals.Allocate(std::span<const vec3>{attrs.Normals->Values}) : Range{};
-    FillBaseVertexNormalMirror(record.Vertices, record.PointNormals);
+    if (!refresh) FillBaseVertexNormalMirror(record.Vertices, record.PointNormals);
 
     const auto write_primitive_tables = [&](uint32_t primitive_count) {
         record.FacePrimitivesReady = face_count != 0u;
         record.VertexPrimitivesReady = face_count == 0u;
         auto &attributes = face_count ? Buffers.FacePrimitives : Buffers.VertexPrimitives;
-        attributes.Initialize(face_count ? record.FacePrimitives : record.VertexPrimitives, face_count ? face_count : Buffers.Vertices.Count(record.Vertices), primitives.ElementPrimitiveIndices);
+        auto &range = face_count ? record.FacePrimitives : record.VertexPrimitives;
+        const auto &indices = primitives.ElementPrimitiveIndices;
+        if (refresh) {
+            const auto previous = attributes.View(range).Values.first(face_count);
+            if (indices.empty() ? std::ranges::any_of(previous, [](auto i) { return i != 0; }) : !std::ranges::equal(previous, indices)) {
+                changed = true;
+                attributes.Initialize(range, face_count, indices);
+            }
+            return;
+        }
+        attributes.Initialize(range, face_count ? face_count : Buffers.Vertices.Count(record.Vertices), indices);
 
         record.PrimitiveMaterials = Buffers.PrimitiveMaterials.Allocate(primitive_count);
         const auto pm_span = Buffers.PrimitiveMaterials.GetMutable(record.PrimitiveMaterials);
@@ -2437,38 +2454,40 @@ void MeshStore::CreateMesh(uint32_t id, const MeshData &data, const MeshAttribut
 
     if (face_count > 0) {
         const auto corners = Buffers.FaceCorners.Count(record.FaceCorners);
-        if (!layers.Tangents.empty()) {
-            record.CornerAttributes |= MeshAttributeBit_Tangent;
-            Buffers.CornerTangents.Initialize(record.CornerTangents, corners, layers.Tangents);
-        }
-        if (!layers.Colors.empty()) {
-            record.CornerAttributes |= MeshAttributeBit_Color0;
-            Buffers.CornerColors.Initialize(record.CornerColors, corners, layers.Colors);
-        }
-        for (uint32_t set = 0; set < layers.Uvs.size(); ++set) {
-            if (layers.Uvs[set].empty()) continue;
-            record.CornerAttributes |= MeshAttributeBit_TexCoord0 << set;
-            Buffers.CornerUvs[set].Initialize(record.CornerUvs[set], corners, layers.Uvs[set]);
-        }
-
-        const auto primitive_count = !primitives.MaterialIndices.empty() ?
-            (primitives.ElementPrimitiveIndices.empty() ? 1u : *std::ranges::max_element(primitives.ElementPrimitiveIndices) + 1u) :
-            1u;
-        write_primitive_tables(primitive_count);
-
-    } else if (!primitives.ElementPrimitiveIndices.empty()) {
-        // Allocate the full source material table because primitive indices are source-wide.
-        const auto primitive_count = primitives.MaterialIndices.empty() ? 1u : uint32_t(primitives.MaterialIndices.size());
-        write_primitive_tables(primitive_count);
+        const auto update = [&](auto &arena, Range &range, const auto &values, uint32_t bit) {
+            if (values.empty()) {
+                if (range.Count) {
+                    changed = true;
+                    arena.Release(range);
+                }
+                record.CornerAttributes &= ~bit;
+            } else {
+                record.CornerAttributes |= bit;
+                if (!range.Count || !std::ranges::equal(arena.View(range).Values.first(corners), values)) {
+                    changed = true;
+                    arena.Initialize(range, corners, values);
+                }
+            }
+        };
+        update(Buffers.CornerTangents, record.CornerTangents, layers.Tangents, MeshAttributeBit_Tangent);
+        update(Buffers.CornerColors, record.CornerColors, layers.Colors, MeshAttributeBit_Color0);
+        for (uint32_t set = 0; set < layers.Uvs.size(); ++set)
+            update(Buffers.CornerUvs[set], record.CornerUvs[set], layers.Uvs[set], MeshAttributeBit_TexCoord0 << set);
     }
+    // Keep unoccupied material slots for later animation samples.
+    if (face_count || !primitives.ElementPrimitiveIndices.empty() || !primitives.MaterialIndices.empty())
+        write_primitive_tables(std::max(1u, uint32_t(primitives.MaterialIndices.size())));
 
     if (face_count == 0 && attrs.Colors0) {
         record.VertexAttributes |= MeshAttributeBit_Color0;
         Buffers.VertexColors.Initialize(record.VertexColors, Buffers.Vertices.Count(record.Vertices), attrs.Colors0->Values);
     }
 
-    std::ranges::fill(Buffers.FaceSharpness.GetMutable(Buffers.FaceTriangles.Dense(record.FaceData)), uint8_t{0});
-    std::ranges::fill(Buffers.EdgeSharpness.GetMutable(Buffers.EdgeHalfedges.Dense(record.EdgeData)), uint8_t{0});
+    if (shade) {
+        std::ranges::fill(Buffers.FaceSharpness.GetMutable(Buffers.FaceTriangles.Dense(record.FaceData)), uint8_t{0});
+        std::ranges::fill(Buffers.EdgeSharpness.GetMutable(Buffers.EdgeHalfedges.Dense(record.EdgeData)), uint8_t{0});
+    }
+    return {shade, changed};
 }
 
 uint32_t MeshStore::BeginTopologyOutput(uint32_t source, std::span<const uint32_t> materials) {

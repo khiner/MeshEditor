@@ -65,47 +65,33 @@ using Matrix3d = Matrix<3>;
 using Matrix4d = Matrix<4>;
 
 template<typename T> constexpr Storage StorageOf = UsdStorageUnsupported;
-#define USD_ELEMENT(type, storage) \
-    template<> inline constexpr Storage StorageOf<type> = UsdStorage##storage;
-USD_ELEMENT(bool, Bool)
-USD_ELEMENT(uint8_t, UChar)
-USD_ELEMENT(int32_t, Int)
-USD_ELEMENT(uint32_t, UInt)
-USD_ELEMENT(int64_t, Int64)
-USD_ELEMENT(uint64_t, UInt64)
-USD_ELEMENT(Half, Half)
-USD_ELEMENT(float, Float)
-USD_ELEMENT(double, Double)
-USD_ELEMENT(Int2, Int2)
-USD_ELEMENT(Int3, Int3)
-USD_ELEMENT(Int4, Int4)
-USD_ELEMENT(Half2, Half2)
-USD_ELEMENT(Half3, Half3)
-USD_ELEMENT(Half4, Half4)
-USD_ELEMENT(Float2, Float2)
-USD_ELEMENT(Float3, Float3)
-USD_ELEMENT(Float4, Float4)
-USD_ELEMENT(Double2, Double2)
-USD_ELEMENT(Double3, Double3)
-USD_ELEMENT(Double4, Double4)
-USD_ELEMENT(Quath, Quath)
-USD_ELEMENT(Quatf, Quatf)
-USD_ELEMENT(Quatd, Quatd)
-USD_ELEMENT(Matrix2d, Matrix2d)
-USD_ELEMENT(Matrix3d, Matrix3d)
-USD_ELEMENT(Matrix4d, Matrix4d)
-USD_ELEMENT(std::string, String)
-USD_ELEMENT(Token, Token)
-USD_ELEMENT(AssetPath, Asset)
-USD_ELEMENT(PathExpression, PathExpression)
+#define USD_ELEMENT(tag, name, crate, type, ...)                           \
+    template<> inline constexpr Storage StorageOf<type> = UsdStorage##tag; \
+    static_assert(UsdStorageSize(UsdStorage##tag) == sizeof(type));
+USD_STORAGE_TYPES(USD_ELEMENT, USD_SKIP_STORAGE)
 #undef USD_ELEMENT
+template<> inline constexpr Storage StorageOf<std::string> = UsdStorageString;
+template<> inline constexpr Storage StorageOf<Token> = UsdStorageToken;
+template<> inline constexpr Storage StorageOf<AssetPath> = UsdStorageAsset;
+template<> inline constexpr Storage StorageOf<PathExpression> = UsdStoragePathExpression;
 
 inline constexpr std::array<std::string_view, UsdStorageUnsupported + 1> StorageNames{
-    "bool", "uchar", "int", "uint", "int64", "uint64", "half", "float", "double", "timecode",
-    "int2", "int3", "int4", "half2", "half3", "half4", "float2", "float3", "float4", "double2", "double3", "double4",
-    "quath", "quatf", "quatd", "matrix2d", "matrix3d", "matrix4d",
-    "string", "token", "token", "asset", "pathExpression", "dictionary", ""
+#define USD_NAME(tag, name, ...) name,
+    USD_STORAGE_TYPES(USD_NAME, USD_NAME)
+#undef USD_NAME
 };
+
+// Time codes use double on the wire.
+constexpr size_t ElementSize(Storage type) { return type == UsdStorageTimeCode ? sizeof(double) : size_t(UsdStorageSize(type)); }
+decltype(auto) WithComponent(Storage type, auto &&f) {
+    switch (type) {
+#define USD_COMPONENT(tag, name, crate, element, scalar, count) \
+    case UsdStorage##tag: return f.template operator()<scalar>();
+        USD_STORAGE_TYPES(USD_COMPONENT, USD_SKIP_STORAGE)
+#undef USD_COMPONENT
+        default: return f.template operator()<double>();
+    }
+}
 
 template<typename T>
 concept Flat = UsdStorageSize(StorageOf<T>) == sizeof(T) && sizeof(T) > 0;
@@ -113,12 +99,6 @@ template<typename T>
 concept Text = StorageOf<T> == UsdStorageString || StorageOf<T> == UsdStorageToken || StorageOf<T> == UsdStorageAsset || StorageOf<T> == UsdStoragePathExpression;
 template<typename T>
 concept Element = Flat<T> || Text<T>;
-
-static_assert(Flat<bool> && Flat<uint8_t> && Flat<int32_t> && Flat<uint32_t> && Flat<int64_t> && Flat<uint64_t> && Flat<Half> && Flat<float> && Flat<double>);
-static_assert(Flat<Int2> && Flat<Int3> && Flat<Int4> && Flat<Half2> && Flat<Half3> && Flat<Half4>);
-static_assert(Flat<Float2> && Flat<Float3> && Flat<Float4> && Flat<Double2> && Flat<Double3> && Flat<Double4>);
-static_assert(Flat<Quath> && Flat<Quatf> && Flat<Quatd> && Flat<Matrix2d> && Flat<Matrix3d> && Flat<Matrix4d>);
-static_assert(Text<std::string> && Text<Token> && Text<AssetPath> && Text<PathExpression>);
 
 struct ValueType {
     Storage Type{UsdStorageUnsupported};

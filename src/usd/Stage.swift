@@ -4,9 +4,49 @@ import Foundation
 import System
 import USDKit
 
+extension Array where Element == Double {
+    func bracket(_ time: Double) -> (Double, Double)? {
+        guard !self.isEmpty else { return nil }
+        var lo = 0, hi = self.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if self[mid] <= time { lo = mid + 1 } else { hi = mid }
+        }
+        return (self[Swift.max(0, lo - 1)], self[Swift.min(lo, count - 1)])
+    }
+}
+
 final class StageBox {
     let stage: USDStage
     let authoredLayer: USDLayer
+    var held = false
+    var sampling = false
+    var schedules: [USDPrim.Attribute: [Double]] = [:]
+    var edits: [USDPrim.Attribute: ArrayOpinions?] = [:]
+    var arrays: [USDPrim.Attribute: (time: Double?, value: Any, bytes: Int)] = [:]
+    var bytes = 0
+    func clearSamples() {
+        geometrySpecs.removeAll()
+        schedules.removeAll()
+        edits.removeAll()
+        arrays.removeAll()
+        bytes = 0
+    }
+
+    func times(_ attribute: USDPrim.Attribute) -> [Double] {
+        if let times = schedules[attribute] { return times }
+        var times = attribute.timeSamples.compactMap(\.value).sorted()
+        if !times.isEmpty && attribute.typeName.description.hasSuffix("[]"), let source = arrayEdits(attribute) { times = source.times }
+        schedules[attribute] = times
+        return times
+    }
+
+    func brackets(_ index: Int32, _ time: Double) -> (Double, Double)? {
+        let attribute = attributes[Int(index)]
+        // USDKit offers interval queries on transform operations only. Keep the
+        // composed schedule for each geometry attribute across sample reads.
+        return times(attribute).bracket(time)
+    }
     var prims: [USDPrim]
     var attributes: [USDPrim.Attribute] = []
     var relationships: [USDPrim.Relationship] = []
@@ -22,7 +62,7 @@ final class StageBox {
     // First instance per prototype path
     var prototypeInstances: [String: USDLayer.Path] = [:]
 
-    private struct Site: Hashable {
+    struct Site: Hashable {
         let layer: String
         let path: USDLayer.Path
     }
@@ -61,60 +101,68 @@ final class StageBox {
         return result
     }
 
+    private func geometryReferences(in stack: USDLayer, layer: USDLayer, at path: USDLayer.Path) -> [USDPrim.Reference] {
+        let key = Site(layer: layer.identifier, path: path)
+        if let cached = geometrySpecs[key] { return cached }
+        var arcs = layer.prim(at: path)?.references ?? []
+        if stack.identifier == stage.rootLayer.identifier, case let prim = stage.prim(at: path), prim.isValid {
+            let sets = prim.variantSets
+            for set in sets.names {
+                guard let choice = sets[set]?.selection else { continue }
+                let branch = path.appending(variantSet: USDToken(set), variant: USDToken(choice))
+                arcs += layer.prim(at: branch)?.references ?? []
+            }
+        }
+        let result = arcs.filter { $0.layerOffset == USDLayer.TimeOffset() }
+        geometrySpecs[key] = result
+        return result
+    }
+
+    // Geometry sharing requires unretimed references, including the selected variant.
+    // Array edits compose over weaker references and payloads on the property owner.
+    func firstSource(_ stack: USDLayer, _ path: USDLayer.Path, forGeometry: Bool,
+                     matching accept: (USDLayer, USDLayer.Path) -> Bool) -> (USDLayer, USDLayer.Path)? {
+        let layers = layers(of: stack)
+        var owner = forGeometry ? path : path.parent
+        while let at = owner, at != .absoluteRoot {
+            for authored in layers {
+                func resolve(_ asset: String?, _ target: USDLayer.Path?) -> (USDLayer, USDLayer.Path)? {
+                    guard let child = asset.map({ layer($0, relativeTo: authored) }) ?? stack,
+                          let dest = target ?? child.defaultPrim.map({ USDLayer.Path($0.string.hasPrefix("/") ? $0.string : "/" + $0.string) }),
+                          dest.description.hasPrefix("/") else { return nil }
+                    let source = at == path ? dest : path.relative(to: at).absolute(at: dest)
+                    return accept(child, source) ? (child, source) : nil
+                }
+                let spec = forGeometry ? nil : authored.prim(at: at)
+                let references = forGeometry ? geometryReferences(in: stack, layer: authored, at: at) : spec?.references ?? []
+                for ref in references {
+                    if let result = resolve(ref.isInternal ? nil : ref.assetPath, ref.primPath) { return result }
+                }
+                for ref in spec?.payloads ?? [] {
+                    if let result = resolve(ref.assetPath, ref.primPath) { return result }
+                }
+            }
+            owner = at.parent
+        }
+        return nil
+    }
+
     func geometrySource(of path: USDLayer.Path) -> String? {
         let placement = stage.prim(at: path)
         guard placement.isValid else { return nil }
         let type: USDToken? = placement.metadata(TypeName)
         let root = stage.rootLayer
-
-        func referencedSource(_ stack: USDLayer, _ candidate: USDLayer.Path) -> (USDLayer, USDLayer.Path)? {
-            var owner: USDLayer.Path? = candidate
-            while let at = owner, at != .absoluteRoot {
-                for authored in layers(of: stack) {
-                    let key = Site(layer: authored.identifier, path: at)
-                    let references: [USDPrim.Reference]
-                    if let cached = geometrySpecs[key] {
-                        references = cached
-                    } else {
-                        var arcs = authored.prim(at: at)?.references ?? []
-                        // A selected branch can supply the prototype reference.
-                        // Follow it through to the same geometry as direct placements.
-                        if stack.identifier == root.identifier {
-                            let ownerPrim = stage.prim(at: at)
-                            if ownerPrim.isValid {
-                                let sets = ownerPrim.variantSets
-                                for set in sets.names {
-                                    guard let choice = sets[set]?.selection else { continue }
-                                    let branch = at.appending(variantSet: USDToken(set), variant: USDToken(choice))
-                                    arcs += authored.prim(at: branch)?.references ?? []
-                                }
-                            }
-                        }
-                        references = arcs
-                        geometrySpecs[key] = references
-                    }
-                    for reference in references where reference.layerOffset == USDLayer.TimeOffset() {
-                        let asset: USDLayer? = reference.isInternal ? stack : reference.assetPath.flatMap { layer($0, relativeTo: authored) }
-                        guard let asset, let target = reference.primPath ?? asset.defaultPrim.map({ USDLayer.Path("/" + $0.string) }) else { continue }
-                        let source = at == candidate ? target : candidate.relative(to: at).absolute(at: target)
-                        if asset.identifier == root.identifier {
-                            let prim = stage.prim(at: source)
-                            guard prim.isValid, let sourceType: USDToken = prim.metadata(TypeName), sourceType == type else { continue }
-                        } else {
-                            guard layers(of: asset).contains(where: { $0.prim(at: source) != nil }) else { continue }
-                        }
-                        return (asset, source)
-                    }
-                }
-                owner = at.parent
-            }
-            return nil
+        func matches(_ asset: USDLayer, _ source: USDLayer.Path) -> Bool {
+            if asset.identifier != root.identifier { return layers(of: asset).contains { $0.prim(at: source) != nil } }
+            let prim = stage.prim(at: source)
+            guard prim.isValid, let sourceType: USDToken = prim.metadata(TypeName) else { return false }
+            return sourceType == type
         }
-
         var stack = root
         var source = path
         var visited: Set<Site> = [Site(layer: root.identifier, path: path)]
-        while let (layer, next) = referencedSource(stack, source), visited.insert(Site(layer: layer.identifier, path: next)).inserted {
+        while let (layer, next) = firstSource(stack, source, forGeometry: true, matching: matches),
+              visited.insert(Site(layer: layer.identifier, path: next)).inserted {
             stack = layer
             source = next
         }
@@ -203,34 +251,7 @@ func convert<T: USDPrim.Attribute.Value>(_ b: StageBox, _ value: USDValue) -> T?
 
 // MARK: Flat values
 
-protocol FlatValue: USDPrim.Attribute.Value, USDValueProtocol {}
-extension Bool: FlatValue {}
-extension UInt8: FlatValue {}
-extension Int32: FlatValue {}
-extension UInt32: FlatValue {}
-extension Int64: FlatValue {}
-extension UInt64: FlatValue {}
-extension Float16: FlatValue {}
-extension Float: FlatValue {}
-extension Double: FlatValue {}
-extension USDValue.Vec2i: FlatValue {}
-extension USDValue.Vec3i: FlatValue {}
-extension USDValue.Vec4i: FlatValue {}
-extension USDValue.Vec2h: FlatValue {}
-extension USDValue.Vec3h: FlatValue {}
-extension USDValue.Vec4h: FlatValue {}
-extension USDValue.Vec2f: FlatValue {}
-extension USDValue.Vec3f: FlatValue {}
-extension USDValue.Vec4f: FlatValue {}
-extension USDValue.Vec2d: FlatValue {}
-extension USDValue.Vec3d: FlatValue {}
-extension USDValue.Vec4d: FlatValue {}
-extension USDValue.Quath: FlatValue {}
-extension USDValue.Quatf: FlatValue {}
-extension USDValue.Quatd: FlatValue {}
-extension USDValue.Matrix2d: FlatValue {}
-extension USDValue.Matrix3d: FlatValue {}
-extension USDValue.Matrix4d: FlatValue {}
+typealias FlatValue = USDPrim.Attribute.Value & USDValueProtocol
 
 let FlatTypes: [UsdStorage: any FlatValue.Type] = [
     .bool: Bool.self, .uChar: UInt8.self, .int: Int32.self, .uInt: UInt32.self, .int64: Int64.self, .uInt64: UInt64.self,
@@ -243,36 +264,31 @@ let FlatTypes: [UsdStorage: any FlatValue.Type] = [
     .matrix2d: USDValue.Matrix2d.self, .matrix3d: USDValue.Matrix3d.self, .matrix4d: USDValue.Matrix4d.self,
 ]
 
-extension FlatValue {
-    static var size: Int { MemoryLayout<Self>.size }
-    static var stride: Int { MemoryLayout<Self>.stride }
-}
-
 // USDArray follows VtArray layout with count in the first word and data address in the last.
 func storageAddress<T>(_ array: USDArray<T>) -> UnsafeRawPointer? {
     withUnsafeBytes(of: array) { $0.load(fromByteOffset: 32, as: UnsafeRawPointer?.self) }
 }
 
-func checkAddressPath<T: FlatValue>(_: T.Type) -> Bool {
+func checkAddressPath<T: FlatValue>(_: T.Type, _ storage: UsdStorage) -> Bool {
+    precondition(MemoryLayout<T>.size == Int(UsdStorageSize(storage)) && MemoryLayout<T>.stride == MemoryLayout<T>.size, "USD element size mismatch")
     let count = 7
-    let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: count * T.stride, alignment: 16)
+    let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: count * MemoryLayout<T>.stride, alignment: 16)
     defer { bytes.deallocate() }
     // Use valid Bool bytes for patterns valid across all element types.
-    for i in 0 ..< bytes.count { bytes[i] = UInt8((i / 3 + i / T.stride) & 1) }
+    for i in 0 ..< bytes.count { bytes[i] = UInt8((i / 3 + i / MemoryLayout<T>.stride) & 1) }
     let source = UnsafeRawPointer(bytes.baseAddress!)
     var built = USDArray<T>()
     T._reserveCapacity(count, in: &built)
-    for i in 0 ..< count { built.append(source.loadUnaligned(fromByteOffset: i * T.stride, as: T.self)) }
+    for i in 0 ..< count { built.append(source.loadUnaligned(fromByteOffset: i * MemoryLayout<T>.stride, as: T.self)) }
     guard withUnsafeBytes(of: built, { $0.load(as: Int.self) }) == count, let data = storageAddress(built) else { return false }
-    return memcmp(data, source, count * T.stride) == 0
+    return memcmp(data, source, count * MemoryLayout<T>.stride) == 0
 }
 
 // Check Swift sizes against StageApi.h and verify array storage addresses once before crossing the interface.
 let AddressPathWorks: Bool = {
-    for (storage, type) in FlatTypes {
-        precondition(type.size == Int(UsdStorageSize(storage)) && type.stride == type.size, "USD element size mismatch")
-    }
-    return MemoryLayout<USDArray<Float>>.size == 40 && FlatTypes.values.allSatisfy { checkAddressPath($0) }
+    guard MemoryLayout<USDArray<Float>>.size == 40 else { return false }
+    for (storage, type) in FlatTypes where !checkAddressPath(type, storage) { return false }
+    return true
 }()
 
 // Retain an array copy to keep element addresses valid.
@@ -300,8 +316,26 @@ func getFlat<T: FlatValue>(_: T.Type, _ attribute: USDPrim.Attribute, _ time: US
     return true
 }
 
-func getFlatArray<T: FlatValue>(_: T.Type, _ attribute: USDPrim.Attribute, _ time: USDStage.TimeCode, _ out: UnsafeMutablePointer<UsdArrayView>) -> Bool {
-    guard let array: USDArray<T> = attribute.value(at: time) else { return false }
+func getFlatArray<T: FlatValue>(_: T.Type, _ b: StageBox, _ attribute: USDPrim.Attribute, _ time: USDStage.TimeCode, _ key: Double?, _ out: UnsafeMutablePointer<UsdArrayView>) -> Bool {
+    let cache = b.sampling && time.value != nil
+    if cache, let entry = b.arrays[attribute], entry.time == key, let array = entry.value as? USDArray<T> {
+        out.pointee = view(array)
+        return true
+    }
+    let resolved: USDArray<T>?
+    if let edits = b.arrayEdits(attribute) {
+        resolved = try? edits.sample(b, time.value, T.self)
+    } else {
+        resolved = attribute.value(at: time)
+    }
+    guard let array = resolved else { return false }
+    let size = array.count * MemoryLayout<T>.stride, budget = 64 << 20
+    if cache && size <= budget {
+        b.bytes -= b.arrays[attribute]?.bytes ?? 0
+        if b.bytes + size > budget { b.arrays.removeAll(keepingCapacity: true); b.bytes = 0 }
+        b.arrays[attribute] = (key, array, size)
+        b.bytes += size
+    }
     out.pointee = view(array)
     return true
 }
@@ -470,6 +504,35 @@ public func usd_meters_per_unit(_ stage: UnsafeMutableRawPointer) -> Double { bo
 
 @_cdecl("usd_time_codes_per_second")
 public func usd_time_codes_per_second(_ stage: UnsafeMutableRawPointer) -> Double { box(stage).stage.timeCodesPerSecond }
+
+@_cdecl("usd_time_bounds")
+public func usd_time_bounds(_ stage: UnsafeMutableRawPointer, _ range: UnsafeMutablePointer<Double>) -> Bool {
+    let b = box(stage)
+    let layer = b.stage.rootLayer
+    var lo = layer.startTimeCode?.value
+    var hi = layer.endTimeCode?.value
+    // Layer-local samples omit composed clips and use the wrong clock for offset references.
+    if lo == nil || hi == nil {
+        var first = Double.infinity, last = -Double.infinity
+        for prim in b.prims[0].allDescendants {
+            for attribute in prim.authoredAttributes {
+                for key in attribute.timeSamples {
+                    guard let t = key.value else { continue }
+                    first = min(first, t)
+                    last = max(last, t)
+                }
+            }
+        }
+        if first <= last {
+            lo = lo ?? first
+            hi = hi ?? last
+        }
+    }
+    guard let start = lo, let end = hi, end >= start else { return false }
+    range[0] = start
+    range[1] = end
+    return true
+}
 
 @_cdecl("usd_time_code_range")
 public func usd_time_code_range(_ stage: UnsafeMutableRawPointer, _ range: UnsafeMutablePointer<Double>) {
@@ -667,7 +730,7 @@ public func usd_property_authored(_ stage: UnsafeMutableRawPointer, _ kind: UsdO
 @_cdecl("usd_time_samples")
 public func usd_time_samples(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ context: UnsafeMutableRawPointer?, _ sink: UsdDoublesSink) {
     // Negative layer scales reverse USDKit sample order.
-    let times = box(stage).attributes[Int(attribute)].timeSamples.compactMap(\.value).sorted()
+    let times = box(stage).times(box(stage).attributes[Int(attribute)])
     times.withUnsafeBufferPointer { sink(context, $0.baseAddress, Int64($0.count)) }
 }
 
@@ -681,16 +744,94 @@ public func usd_targets(_ stage: UnsafeMutableRawPointer, _ relationship: Int32,
     for path in box(stage).relationships[Int(relationship)].targets { send(path.description, context, sink) }
 }
 
+@_cdecl("usd_cache_layers")
+public func usd_cache_layers(_ stage: UnsafeMutableRawPointer, _ context: UnsafeMutableRawPointer?, _ sink: UsdStringSink) {
+    let b = box(stage)
+    var seen: Set<String> = []
+    func visit(_ layer: USDLayer) {
+        guard seen.insert(layer.identifier).inserted else { return }
+        if let path = layer.resolvedPath?.string { send(path, context, sink) }
+        var paths = layer.subLayerPaths.map { $0.resolvedPath ?? $0.authoredPath }
+        func clips(_ value: USDValue) {
+            if value.typeName == "VtDictionary" {
+                b.scratchLayer.setField(at: ScratchPath, name: CustomData, value: value)
+                let entries = b.scratchLayer.prim(at: ScratchPath)?.customData ?? [:]
+                for entry in entries.values { clips(entry) }
+            } else if value.typeName == "SdfAssetPath", let asset = value.value(as: USDLayer.AssetPath.self) {
+                paths.append(asset.authoredPath)
+            } else if value.typeName == "VtArray<SdfAssetPath>", let assets: USDArray<USDLayer.AssetPath> = convert(b, value) {
+                for asset in assets { paths.append(asset.authoredPath) }
+            }
+        }
+        layer.traverse(at: .absoluteRoot) { path in
+            guard let prim = layer.prim(at: path) else { return }
+            for ref in prim.references ?? [] { if let asset = ref.assetPath { paths.append(asset) } }
+            for payload in prim.payloads ?? [] { if let asset = payload.assetPath { paths.append(asset) } }
+            if let value = layer.field(at: path, name: USDToken("clips")) { clips(value) }
+        }
+        for path in Set(paths) where !path.isEmpty {
+            if let child = b.layer(path, relativeTo: layer) { visit(child) }
+        }
+    }
+    visit(b.stage.rootLayer)
+}
+
+@_cdecl("usd_reload")
+public func usd_reload(_ stage: UnsafeMutableRawPointer) -> Bool {
+    let b = box(stage)
+    b.clearSamples()
+    do { try b.stage.reload(); return true } catch { return false }
+}
+
+@_cdecl("usd_brackets")
+public func usd_brackets(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ time: Double,
+                         _ lower: UnsafeMutablePointer<Double>, _ upper: UnsafeMutablePointer<Double>) -> Bool {
+    guard let pair = box(stage).brackets(attribute, time) else { return false }
+    lower.pointee = pair.0
+    upper.pointee = pair.1
+    return true
+}
+
+// A playback reader owns no borrowed handles between requests.
+@_cdecl("usd_begin_sample")
+public func usd_begin_sample(_ stage: UnsafeMutableRawPointer, _ held: Bool) {
+    let b = box(stage)
+    b.attributes.removeAll(keepingCapacity: true)
+    b.relationships.removeAll(keepingCapacity: true)
+    b.prims.removeLast(b.prims.count - 1)
+    b.sampling = true
+    b.held = held
+}
+
+private func sampleTime(_ b: StageBox, _ attribute: Int32, _ time: Double, _ atDefault: Bool) -> USDStage.TimeCode {
+    if b.held && !atDefault, let pair = b.brackets(attribute, time) { return USDStage.TimeCode(pair.0) }
+    return timeCode(time, atDefault)
+}
+
 @_cdecl("usd_get_scalar")
 public func usd_get_scalar(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ storage: UsdStorage, _ time: Double, _ atDefault: Bool, _ out: UnsafeMutableRawPointer) -> Bool {
     guard let type = FlatTypes[storage] else { return false }
-    return getFlat(type, box(stage).attributes[Int(attribute)], timeCode(time, atDefault), out)
+    return getFlat(type, box(stage).attributes[Int(attribute)], sampleTime(box(stage), attribute, time, atDefault), out)
 }
 
 @_cdecl("usd_get_array")
 public func usd_get_array(_ stage: UnsafeMutableRawPointer, _ attribute: Int32, _ storage: UsdStorage, _ time: Double, _ atDefault: Bool, _ out: UnsafeMutablePointer<UsdArrayView>) -> Bool {
     guard let type = FlatTypes[storage] else { return false }
-    return getFlatArray(type, box(stage).attributes[Int(attribute)], timeCode(time, atDefault), out)
+    let b = box(stage)
+    let a = b.attributes[Int(attribute)]
+    let code = sampleTime(b, attribute, time, atDefault)
+    if !b.sampling || atDefault { return getFlatArray(type, b, a, code, nil, out) }
+    // Value and index arrays have independent schedules. Retain one value per
+    // stream, so an animated index table can borrow its static UVs on every frame.
+    let key: Double?
+    switch storage {
+    case .bool, .uChar, .int, .uInt, .int64, .uInt64, .int2, .int3, .int4:
+        key = b.brackets(attribute, time)?.0
+    default:
+        let times = b.times(a)
+        key = times.count < 2 ? times.first : code.value
+    }
+    return getFlatArray(type, b, a, code, key, out)
 }
 
 @_cdecl("usd_array_release")
@@ -784,6 +925,7 @@ public func usd_set_variant_selection(_ stage: UnsafeMutableRawPointer, _ prim: 
         if variant.Count == 0 { scratch.blockVariantSelection(for: USDToken(string(set))) }
         else { scratch.setVariantSelection(for: USDToken(string(set)), to: USDToken(string(variant))) }
     }
+    b.clearSamples()
     b.stage.rootLayer.setField(at: spec.path, name: VariantSelection, value: b.scratchLayer.field(at: ScratchPath, name: VariantSelection) ?? USDValue())
     return true
 }

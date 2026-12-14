@@ -5,6 +5,9 @@
 
 struct SceneMembership;
 
+// Compose a sampled placement block directly into a render pose, leaving live transforms untouched.
+void ComposePlacementPose(state::Registry &, state::Entity object, std::span<const Transform> placements, std::span<Transform> output);
+
 struct SceneParent {
     state::Entity Parent;
 };

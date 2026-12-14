@@ -9,84 +9,71 @@
 extern "C" {
 #endif
 
-// Treat token-list metadata such as primOrder as token arrays.
+// Each row specifies the storage tag, USD type name and crate type code (AOUSD Core §16.3).
+// Flat arrays also specify the C++ element, scalar component and component count.
+// Time codes and text cross the Swift interface as individual values.
+// clang-format off
+#define USD_STORAGE_TYPES(Flat, Other)                   \
+    Flat(Bool, "bool", 1, bool, bool, 1)                 \
+    Flat(UChar, "uchar", 2, uint8_t, uint8_t, 1)         \
+    Flat(Int, "int", 3, int32_t, int32_t, 1)             \
+    Flat(UInt, "uint", 4, uint32_t, uint32_t, 1)         \
+    Flat(Int64, "int64", 5, int64_t, int64_t, 1)         \
+    Flat(UInt64, "uint64", 6, uint64_t, uint64_t, 1)     \
+    Flat(Half, "half", 7, Half, _Float16, 1)             \
+    Flat(Float, "float", 8, float, float, 1)             \
+    Flat(Double, "double", 9, double, double, 1)         \
+    Other(TimeCode, "timecode", 56)                      \
+    Flat(Int2, "int2", 22, Int2, int32_t, 2)             \
+    Flat(Int3, "int3", 26, Int3, int32_t, 3)             \
+    Flat(Int4, "int4", 30, Int4, int32_t, 4)             \
+    Flat(Half2, "half2", 21, Half2, _Float16, 2)         \
+    Flat(Half3, "half3", 25, Half3, _Float16, 3)         \
+    Flat(Half4, "half4", 29, Half4, _Float16, 4)         \
+    Flat(Float2, "float2", 20, Float2, float, 2)         \
+    Flat(Float3, "float3", 24, Float3, float, 3)         \
+    Flat(Float4, "float4", 28, Float4, float, 4)         \
+    Flat(Double2, "double2", 19, Double2, double, 2)     \
+    Flat(Double3, "double3", 23, Double3, double, 3)     \
+    Flat(Double4, "double4", 27, Double4, double, 4)     \
+    Flat(Quath, "quath", 18, Quath, _Float16, 4)         \
+    Flat(Quatf, "quatf", 17, Quatf, float, 4)            \
+    Flat(Quatd, "quatd", 16, Quatd, double, 4)           \
+    Flat(Matrix2d, "matrix2d", 13, Matrix2d, double, 4)  \
+    Flat(Matrix3d, "matrix3d", 14, Matrix3d, double, 9)  \
+    Flat(Matrix4d, "matrix4d", 15, Matrix4d, double, 16) \
+    Other(String, "string", 10)                          \
+    Other(Token, "token", 11)                            \
+    Other(TokenList, "token", 41)                        \
+    Other(Asset, "asset", 12)                            \
+    Other(PathExpression, "pathExpression", 57)          \
+    Other(Dictionary, "dictionary", 31)                  \
+    Other(Unsupported, "", 51)
+// clang-format on
+
 typedef enum __attribute__((enum_extensibility(closed))) UsdStorage : int32_t {
-    UsdStorageBool,
-    UsdStorageUChar,
-    UsdStorageInt,
-    UsdStorageUInt,
-    UsdStorageInt64,
-    UsdStorageUInt64,
-    UsdStorageHalf,
-    UsdStorageFloat,
-    UsdStorageDouble,
-    UsdStorageTimeCode,
-    UsdStorageInt2,
-    UsdStorageInt3,
-    UsdStorageInt4,
-    UsdStorageHalf2,
-    UsdStorageHalf3,
-    UsdStorageHalf4,
-    UsdStorageFloat2,
-    UsdStorageFloat3,
-    UsdStorageFloat4,
-    UsdStorageDouble2,
-    UsdStorageDouble3,
-    UsdStorageDouble4,
-    UsdStorageQuath,
-    UsdStorageQuatf,
-    UsdStorageQuatd,
-    UsdStorageMatrix2d,
-    UsdStorageMatrix3d,
-    UsdStorageMatrix4d,
-    UsdStorageString,
-    UsdStorageToken,
-    UsdStorageTokenList,
-    UsdStorageAsset,
-    UsdStoragePathExpression,
-    UsdStorageDictionary,
-    UsdStorageUnsupported,
+#define USD_TAG(tag, ...) UsdStorage##tag,
+    USD_STORAGE_TYPES(USD_TAG, USD_TAG)
+#undef USD_TAG
 } UsdStorage;
 
+#define USD_SKIP_STORAGE(...)
+// Types passed one element at a time have no flat storage size.
 #ifdef __cplusplus
 #define USD_CONSTEXPR constexpr
 #else
 #define USD_CONSTEXPR
 #endif
-
-// Return zero bytes for types sent one element at a time.
 static inline USD_CONSTEXPR int32_t UsdStorageSize(UsdStorage storage) {
     switch (storage) {
-        case UsdStorageBool: return 1;
-        case UsdStorageUChar: return 1;
-        case UsdStorageInt: return 4;
-        case UsdStorageUInt: return 4;
-        case UsdStorageInt64: return 8;
-        case UsdStorageUInt64: return 8;
-        case UsdStorageHalf: return 2;
-        case UsdStorageFloat: return 4;
-        case UsdStorageDouble: return 8;
-        case UsdStorageInt2: return 8;
-        case UsdStorageInt3: return 12;
-        case UsdStorageInt4: return 16;
-        case UsdStorageHalf2: return 4;
-        case UsdStorageHalf3: return 6;
-        case UsdStorageHalf4: return 8;
-        case UsdStorageFloat2: return 8;
-        case UsdStorageFloat3: return 12;
-        case UsdStorageFloat4: return 16;
-        case UsdStorageDouble2: return 16;
-        case UsdStorageDouble3: return 24;
-        case UsdStorageDouble4: return 32;
-        case UsdStorageQuath: return 8;
-        case UsdStorageQuatf: return 16;
-        case UsdStorageQuatd: return 32;
-        case UsdStorageMatrix2d: return 32;
-        case UsdStorageMatrix3d: return 72;
-        case UsdStorageMatrix4d: return 128;
+#define USD_SIZE(tag, name, crate, type, scalar, count) \
+    case UsdStorage##tag: return sizeof(scalar) * count;
+        USD_STORAGE_TYPES(USD_SIZE, USD_SKIP_STORAGE)
+#undef USD_SIZE
         default: return 0;
     }
 }
+#undef USD_CONSTEXPR
 
 typedef enum __attribute__((enum_extensibility(closed))) UsdObjectKind : int32_t {
     UsdObjectKindPrim,
@@ -143,6 +130,7 @@ void usd_release(void *stage);
 void usd_up_axis(void *stage, void *context, UsdStringSink sink);
 double usd_meters_per_unit(void *stage);
 double usd_time_codes_per_second(void *stage);
+bool usd_time_bounds(void *stage, double *range);
 void usd_time_code_range(void *stage, double *range);
 int32_t usd_default_prim(void *stage);
 
@@ -178,6 +166,10 @@ void usd_attribute_type(void *stage, int32_t attribute, void *context, UsdString
 bool usd_attribute_uniform(void *stage, int32_t attribute);
 bool usd_property_custom(void *stage, UsdObjectKind kind, int32_t property);
 bool usd_property_authored(void *stage, UsdObjectKind kind, int32_t property);
+void usd_cache_layers(void *stage, void *context, UsdStringSink sink);
+bool usd_reload(void *stage);
+void usd_begin_sample(void *stage, bool held);
+bool usd_brackets(void *stage, int32_t attribute, double time, double *lower, double *upper);
 void usd_time_samples(void *stage, int32_t attribute, void *context, UsdDoublesSink sink);
 void usd_connections(void *stage, int32_t attribute, void *context, UsdStringSink sink);
 void usd_targets(void *stage, int32_t relationship, void *context, UsdStringSink sink);

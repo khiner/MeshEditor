@@ -101,7 +101,7 @@ void ReserveFrameScratch(state::Registry &);
 
 // Consume MeshBoundsDirty marks while recomputing bounds in the prelude.
 // Invalidate occlusion in every viewport after prelude geometry changes.
-void RecordRenderCommandBuffer(state::Registry &, state::Entity viewport, mtl::Command &, RenderPhase = RenderPhase::Full);
+void RecordRenderCommandBuffer(state::Registry &, state::Entity viewport, mtl::Command &, RenderPhase = RenderPhase::Full, uint32_t sample = 0);
 
 // Records every blur step and the resolve into one command using one view-UBO instance per step.
 void RecordBlurStepsCommandBuffer(state::Registry &, state::Entity viewport, mtl::Command &, std::span<const uint32_t> sample_weights);

@@ -2,6 +2,8 @@
 #include "usd/LayerFormats.h"
 
 #include <functional>
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace usd {
 namespace {
@@ -104,7 +106,7 @@ void SetSpecifier(PrimSpec prim, Specifier specifier) { prim.Owner->Specs[prim.I
 void SetApiSchemas(PrimSpec prim, std::span<const std::string> schemas) { prim.Owner->Specs[prim.Index].ApiSchemas.emplace(schemas.begin(), schemas.end()); }
 
 AttributeSpec MakeAttribute(PrimSpec prim, std::string_view name, std::string_view type_name, bool custom, bool uniform) {
-    return {prim.Owner, PropertyChild(*prim.Owner, prim.Index, name, SpecType::Attribute, type_name, custom, uniform)};
+    return {prim.Owner, PropertyChild(*prim.Owner, prim.Index, name, SpecType::Attribute, type_name, custom, uniform), prim.Sampling};
 }
 RelationshipSpec MakeRelationship(PrimSpec prim, std::string_view name, bool custom) {
     return {prim.Owner, PropertyChild(*prim.Owner, prim.Index, name, SpecType::Relationship, {}, custom, false)};
@@ -138,11 +140,79 @@ PrimSpec AddVariant(PrimSpec prim, std::string_view set, std::string_view varian
     if (const auto variant_index = Find(layer, owner, variant, SpecType::Variant)) return {&layer, *variant_index};
     return {&layer, Add(layer, owner, variant, SpecType::Variant)};
 }
-PrimSpec OverChild(PrimSpec parent, std::string_view name) { return {parent.Owner, PrimChild(*parent.Owner, parent.Index, name, UsdSpecifierOver)}; }
+PrimSpec OverChild(PrimSpec parent, std::string_view name) { return {parent.Owner, PrimChild(*parent.Owner, parent.Index, name, UsdSpecifierOver), parent.Sampling}; }
 void SetVariantSelection(PrimSpec prim, std::string_view set, std::string_view variant) { prim.Owner->Specs[prim.Index].VariantSelections.insert_or_assign(std::string{set}, std::string{variant}); }
+
+bool ArrayValue::operator==(const ArrayValue &other) const {
+    return Type == other.Type && Count == other.Count && (!Count || Bytes == other.Bytes || !std::memcmp(Bytes.get(), other.Bytes.get(), Count * UsdStorageSize(Type)));
+}
+
+// Crate segments and ASCII output borrow these bytes until the layer is written.
+// Leave large samples file-backed so clean pages can be evicted between passes.
+void SparseArrays::Store(ArrayValue &array, const Datum *prior) {
+    if (const auto *last = prior ? std::get_if<ArrayValue>(prior) : nullptr; last && *last == array) {
+        array = *last;
+        return;
+    }
+    const size_t size = array.Count * UsdStorageSize(array.Type);
+    if (size < 16384 || Failed) return;
+    if (!Spool) {
+        if (auto *file = std::tmpfile()) Spool.reset(file, std::fclose);
+        else {
+            Failed = true;
+            return;
+        }
+    }
+    const auto page = getpagesize();
+    auto *file = Spool.get();
+    const auto offset = ftello(file);
+    if (offset < 0 || std::fwrite(array.Bytes.get(), 1, size, file) != size || std::fflush(file)) {
+        Failed = true;
+        return;
+    }
+    const auto prefix = offset % page;
+    void *ptr = mmap(nullptr, size + prefix, PROT_READ, MAP_PRIVATE, fileno(file), offset - prefix);
+    if (ptr == MAP_FAILED) {
+        Failed = true;
+        return;
+    }
+    array.Spooled = true;
+    array.Bytes.reset(static_cast<std::byte *>(ptr) + prefix, [ptr, length = size + prefix](auto *) { munmap(ptr, length); });
+}
+
+static const Datum &LastSample(const Spec &spec) { return spec.Samples.empty() ? *spec.Default : spec.Samples.rbegin()->second; }
+
+void SparseArrays::FinishFrame(double time) {
+    for (auto &[spec, pending] : Pending) {
+        // A missing array on the next frame must not extend the last nonempty sample.
+        auto value = std::exchange(pending, ArrayValue{pending.Type, 0, {}});
+        if (!Previous) {
+            spec->Default = std::move(value);
+            continue;
+        }
+        const auto &last = LastSample(*spec);
+        // Store shares equal buffers. An absent attribute has no buffer.
+        const auto &prior = std::get<ArrayValue>(last);
+        if (prior.Bytes == value.Bytes || (!prior.Count && !value.Count)) continue;
+        spec->Samples.try_emplace(*Previous, last);
+        spec->Samples.emplace(time, std::move(value));
+        spec->Default.reset();
+    }
+    Previous = time;
+}
 
 void detail::Put(AttributeSpec attribute, Datum datum, Time time) {
     auto &spec = attribute.Owner->Specs[attribute.Index];
+    if (auto *batch = attribute.Sampling; batch && !time && std::holds_alternative<ArrayValue>(datum)) {
+        auto &value = std::get<ArrayValue>(datum);
+        const auto [it, first] = batch->Pending.insert_or_assign(&spec, std::move(value));
+        if (first) {
+            spec.Samples.clear();
+            spec.Default = ArrayValue{it->second.Type, 0, {}};
+        }
+        batch->Store(it->second, &LastSample(spec));
+        return;
+    }
     // Normalize negative zero in sample time keys.
     if (time) spec.Samples.insert_or_assign(*time + 0.0, std::move(datum));
     else spec.Default.emplace(std::move(datum));

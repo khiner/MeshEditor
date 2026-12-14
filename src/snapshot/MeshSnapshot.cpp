@@ -1,3 +1,4 @@
+#include "graph/GeometryCache.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
 #include "graph/NodeTheme.h"
@@ -21,7 +22,7 @@ void RegisterMesh(Tables &tables) {
             TypeList<
                 MeshActiveElement, MeshHandle, EvaluatedMesh, VertexStoreId, MeshElementSelection, MeshMaterialAssignment,
                 MeshMaterialSlotSelection, TetBuffers,
-                graph::GraphNode, graph::NodeInputs, graph::GeometryGraph, graph::GraphNodes, graph::GraphActive, graph::NodeBypassed, graph::GraphLayout, graph::SubgraphItems, graph::SubgraphInterface, graph::Subgraph, graph::NodeError, graph::NodeErrors, graph::SourceState, graph::NodeResult, graph::NodeResults, graph::NodeTopology, graph::NodeTopologies, graph::NodeHandle, graph::NodeHandles, graph::OperationHandle, graph::SelectionEditing, graph::BooleanPlacement, graph::BooleanPlacements, graph::GraphPlacements, graph::GraphOwnedMesh, graph::NodeTheme, graph::InlineSelection, graph::PublishSelection, graph::OpValueBlock, graph::MaterialGraph>{},
+                graph::GraphNode, graph::NodeInputs, graph::GeometryGraph, graph::GraphNodes, graph::GraphActive, graph::NodeBypassed, graph::GraphLayout, graph::SubgraphItems, graph::SubgraphInterface, graph::Subgraph, graph::NodeError, graph::NodeErrors, graph::CacheLink, graph::SourceState, graph::NodeResult, graph::NodeResults, graph::NodeTopology, graph::NodeTopologies, graph::NodeHandle, graph::NodeHandles, graph::OperationHandle, graph::SelectionEditing, graph::BooleanPlacement, graph::BooleanPlacements, graph::GraphPlacements, graph::GraphOwnedMesh, graph::NodeTheme, graph::InlineSelection, graph::PublishSelection, graph::OpValueBlock, graph::MaterialGraph>{},
             graph::NodeKinds{}
         ),
         TypeList<>{},

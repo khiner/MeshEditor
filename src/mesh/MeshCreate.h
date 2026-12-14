@@ -29,6 +29,12 @@ struct CreatedMesh {
 std::vector<CreatedMesh> CreateMeshes(state::Registry &, std::span<MeshSource>);
 CreatedMesh CreateMesh(state::Registry &, MeshSource);
 
+// Reuse dense source records only when the ordered face loops match.
+struct SourceRefresh {
+    bool Moved, RenderChanged;
+};
+std::optional<SourceRefresh> RefreshMeshSource(state::Registry &, uint32_t id, MeshSource &);
+
 struct NewMeshShading {
     std::vector<uint32_t> Ids;
     CornerClassBatch Classes;
@@ -39,8 +45,8 @@ void DeriveNewMeshShading(state::Registry &, mtl::ComputeChain &, NewMeshShading
 void ShadeNewMeshes(state::Registry &);
 uint32_t CreateShadedMesh(state::Registry &, MeshSource);
 
-// Encode deviations from derived base normals into an initially empty custom layer.
-void EncodeAuthoredCornerNormals(MeshStore &, const Mesh &, std::span<const vec3> authored);
+// Use explicit offsets when available or encode deviations from derived base normals.
+void ApplyCornerNormals(MeshStore &, const Mesh &, std::span<const vec3> authored, std::span<const CustomNormal> held);
 
 // Require derived base normals and preserve shading for normal deltas or full-weight poses that change corner normals.
 void UpdateMorphShadingAuthored(MeshStore &, const Mesh &, std::span<const CornerNormalSources> poses);
