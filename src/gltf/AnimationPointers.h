@@ -33,5 +33,5 @@ struct ParsedPointer {
 std::optional<ParsedPointer> ParsePointer(std::string_view pointer);
 
 // Match bone pose deltas as node poses.
-const PointerRow *RowOf(const ChannelTarget &);
+const PointerRow *RowOf(const ChannelTarget &, bool parallel = false);
 } // namespace gltf

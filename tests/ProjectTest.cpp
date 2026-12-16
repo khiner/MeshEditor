@@ -619,6 +619,65 @@ float FlagCornerX(Fixture &f, state::Entity mesh) {
     return VertexPositions(f.Store(), f.R.get<const EvaluatedMesh>(mesh).StoreId, std::array{2u}).front().x;
 }
 
+void CameraShot(Fixture &f, const std::filesystem::path &dir) {
+    WriteFile(dir / "shot.usda", R"(#usda 1.0
+(
+    renderSettingsPrimPath = "/Shot"
+    metersPerUnit = 0.01
+    timeCodesPerSecond = 24
+    framesPerSecond = 24
+    startTimeCode = 10
+    endTimeCode = 12
+)
+def Xform "Subject" {
+    double3 xformOp:translate.timeSamples = { 10: (0, 0, -200), 12: (100, 0, -600) }
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+def Camera "Lens" {
+    token projection.timeSamples = { 10: "perspective", 12: "orthographic" }
+    float focalLength.timeSamples = { 10: 24, 12: 96 }
+    double shutter:open.timeSamples = { 10: -0.123456789, 12: 0 }
+    float horizontalApertureOffset = 3
+}
+def RenderSettings "Shot" {
+    rel camera = </Lens>
+    rel products = </Crop>
+    uniform bool disableMotionBlur = true
+    uniform int2 resolution = (320, 180)
+}
+def RenderProduct "Crop" {
+    uniform bool disableMotionBlur = false
+    uniform float4 dataWindowNDC = (0.25, 0, 0.75, 1)
+}
+)");
+    f.Do(action::io::Load{dir / "shot.usda"});
+    const auto image = ResolveOutput(f.R, {"/Shot", "/Crop"});
+    const auto e = image.Fields.Camera;
+    if (!expect(image.Valid && e != state::Null)) return;
+    expect(image.Extent == uvec2{160, 180} && image.Fields.Shutter == ShutterMode::Camera);
+    f.Do(action::timeline::SetFrame{2});
+    for (auto [subject, name] : f.R.view<const Name>().each())
+        if (name.Value == "Subject") f.Do(action::UpdateOf<&CameraOptics::FocusTarget>(e, subject));
+    const auto &lens = f.R.get<const CameraOptics>(e);
+    expect(!lens.Parallel && std::abs(lens.FocalLength() - .06f) < 1e-6f && std::abs(FocusDepth(f.R, e, lens) - 4.f) < 1.e-5f);
+    f.Do(action::view::SetLookThroughCamera{FirstViewport(f.R), e, std::make_unique<OutputChoice>("/Shot", "/Crop", true)});
+    expect(ExactOutput(f.R, FirstViewport(f.R)));
+    f.Do(action::animation::InsertKey{{e, animation::Target<&CameraOptics::Open>()}});
+    f.Do(action::object::EditPlanes{e, action::object::EditPlanes::Add});
+    f.Do(action::object::EditPlanes{e, action::object::EditPlanes::ToggleKey});
+    f.Do(action::UpdateOf<&CameraOptics::ShiftX>(e, .004f));
+    f.Undo();
+    f.Redo();
+    const auto saved = SaveAndOpenUsd(f, dir / "camera.usdc");
+    if (!expect(saved.has_value())) return;
+    const auto camera = usd::PrimAt(*saved, "/Lens");
+    if (!expect(camera.has_value())) return;
+    expect(std::abs(usd::Get<float>(*camera, "focusDistance", 2).value_or(0) - 4.f) < 1e-5f);
+    expect(std::abs(usd::Get<float>(*camera, "horizontalApertureOffset").value_or(0) - .04f) < 1e-6f);
+    expect(std::abs(usd::Get<double>(*camera, "shutter:open", 1).value_or(0) + .123456789) < 1e-10);
+    expect(usd::MetadataToken(usd::Root(*saved), "renderSettingsPrimPath") == "/Shot");
+}
+
 void Strands(Fixture &f, const std::filesystem::path &file) {
     f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/strands.usda"});
     f.Do(action::timeline::SetFrame{2});
@@ -1205,6 +1264,7 @@ def Xform "Group" {
     {
         const TestDir package{"/tmp/mesheditor-scratch/loaded-documents"};
         std::filesystem::create_directories(package.Path);
+        Scenario(f, other, "camera shot", [&](Fixture &f) { CameraShot(f, package.Path); });
         Scenario(f, other, "strands", [&](Fixture &f) { Strands(f, package.Path / "strands.usdc"); });
         Scenario(f, other, "transform operations", [&](Fixture &f) { TransformOperations(f, package.Path / "operations.usdc"); });
         Scenario(f, other, "animated geometry", [&](Fixture &f) { AnimatedGeometry(f, package.Path / "animated.usdc"); });

@@ -18,7 +18,7 @@ struct VideoRecorder {
     VideoRecorder(
         const mtl::Context &, const mtl::ComputePipeline &yuv,
         const std::filesystem::path &output_path, uint32_t x, uint32_t y, mtl::Extent2D extent, int fps,
-        uint32_t audio_sample_rate = 0
+        uint32_t audio_sample_rate = 0, float pixel_aspect = 1
     );
     ~VideoRecorder();
 

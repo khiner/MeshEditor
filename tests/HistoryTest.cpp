@@ -606,8 +606,7 @@ void RandomHistoryWalk(HistoryFixture &f, uint32_t seed, uint32_t steps) {
                 case WalkStep::Duplicate: return below(2) ? attempt(action::object::Duplicate{}) : attempt(action::object::DuplicateLinked{});
                 case WalkStep::LookThroughCamera: {
                     const auto viewport = pick(viewports());
-                    const CameraLens lens{Perspective{.FieldOfViewRad = .9f, .FarClip = 1000.f, .NearClip = .1f}};
-                    const auto camera = f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>(), lens});
+                    const auto camera = f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>()});
                     f.Do(action::view::SetLookThroughCamera{viewport, camera});
                     expect(LookThroughCamera(r, viewport) == camera) << at();
                     f.Undo();
@@ -1389,7 +1388,7 @@ void TestHistory() {
     // Also reuse an identity for an Empty and a bone on different branches with the bone mesh as geometry.
     Scenario(f, other, "paths to one node", [](HistoryFixture &f) {
         auto &r = f.R;
-        const auto add_camera = [&] { return f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>(), {}}); };
+        const auto add_camera = [&] { return f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>()}); };
         add_camera();
         f.Do(action::object::Delete{});
         const auto camera = add_camera();

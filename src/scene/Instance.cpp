@@ -1,4 +1,5 @@
 #include "scene/Instance.h"
+#include "CameraTypes.h"
 #include "TransformMath.h"
 
 #include "SortUnique.h"
@@ -35,7 +36,7 @@ using References = TypeList<ArmatureObject, BoneJoint, BoneSubPartOf, BoneJointE
 using MappedShown = TypeList<ColliderShape>;
 using Mapped = decltype(Concat(References{}, MappedShown{}));
 // Map duplicated bone geometry to the duplicate armature's display geometry.
-using DuplicatedShown = TypeList<ObjectGeometry, ColliderShape>;
+using DuplicatedShown = TypeList<ObjectGeometry, ColliderShape, CameraOptics>;
 static_assert([]<typename... Ts>(TypeList<Ts...>) { return !(state::Shown<Ts> || ...); }(References{}));
 static_assert([]<typename... Ts>(TypeList<Ts...>) { return (state::Shown<Ts> && ...); }(DuplicatedShown{}));
 

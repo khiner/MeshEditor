@@ -1,10 +1,16 @@
 #include "viewport/RenderExtent.h"
+#include "viewport/ViewCameraOps.h"
 
 #include "state/Registry.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewportComponents.h"
 
 uvec2 RenderExtentPx(const state::Registry &r, state::Entity viewport) {
+    return RenderExtentPx(r, viewport, OutputOf(r, viewport));
+}
+
+uvec2 RenderExtentPx(const state::Registry &r, state::Entity viewport, const OutputFrame &output) {
+    if (output.Exact) return output.Extent;
     const auto logical_extent = r.get<const ViewportPanel>(viewport).Extent;
     const auto scale = r.Resources.get<const FrameState>().DisplayFramebufferScale;
     const auto scaled = [](uint32_t l, float s) -> uint32_t {

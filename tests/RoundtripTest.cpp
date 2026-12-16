@@ -17,6 +17,7 @@
 #ifdef SURFACE_AUDIO
 #include "audio/surface/SurfaceAudio.h"
 #endif
+#include "CameraTypes.h"
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
 #include "audio/AudioSamples.h"
@@ -1137,6 +1138,17 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(const state:
                         return by_vertex;
                     };
                     return frames(a, a.get<const VertexSamples>(ea)) == frames(b, b.get<const VertexSamples>(eb));
+                }
+                if (name == "CameraOptics") {
+                    // USD encodes a physical aperture even for cameras authored in angular units.
+                    auto camera = a.get<const CameraOptics>(ea);
+                    const auto &other = b.get<const CameraOptics>(eb);
+                    if (camera.Angular && !other.Angular) {
+                        camera.Lens = camera.FocalLength();
+                        camera.Horizontal *= camera.HalfHeight;
+                        camera.Angular = false;
+                    }
+                    return table[id].EqualThrough(&camera, &other, agrees);
                 }
                 if (name == "Armature") return near(ArmatureValues(a.get<const Armature>(ea)), ArmatureValues(b.get<const Armature>(eb)));
                 if (name == "graph::SourceState") return near(ContentOf(a, a.get<const graph::SourceState>(ea).StoreId), ContentOf(b, b.get<const graph::SourceState>(eb).StoreId));

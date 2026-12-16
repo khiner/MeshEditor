@@ -2,6 +2,7 @@
 
 #include "MeshletShared.metal"
 #include "PointSpan.metal"
+#include "SceneUBO.metal"
 #include "TransformUtils.metal"
 
 inline PointSpan ReadPoint(const thread Scene &scene, DrawData draw, uint control_id) {
@@ -44,7 +45,7 @@ inline float4 ControlClip(const thread Scene &scene, DrawData draw, uint v) {
     }
     const float r = PointValue(words, field, i, DefaultPointRadius);
     const auto p = TransformPoint(world, scene.GetLocalPosition(draw, v));
-    const float3 eye = scene.View.ScreenPixelScale < 0.f ? transpose(scene.View.ViewRotation.Unpack())[2] : normalize(float3(scene.View.CameraPosition) - p);
+    const float3 eye = normalize(TowardViewer(scene.View, p));
     const float distance = r / length(InverseVector(world, eye));
     const float4 front = clip + scene.ViewProj() * float4(eye * distance, 0.f);
     if (front.w > 0.f) clip.z = min(clip.w, front.z * clip.w / front.w);
@@ -183,8 +184,9 @@ inline PointSurface TracePoint(const thread Scene &scene, DrawData draw, uint co
     const bool ortho = scene.View.ScreenPixelScale < 0.f;
     const float2 xy = (ndc * at_unit.w - at_unit.xy) / scale;
     const float3 offset = axes[0] * xy.x + axes[1] * xy.y;
-    const float3 origin = ortho ? camera + offset : camera;
-    const float3 direction = ortho ? -axes[2] : offset - axes[2];
+    const float3 tilt = axes[0] * scene.View.CameraSlope.x + axes[1] * scene.View.CameraSlope.y;
+    const float3 origin = ortho ? camera + offset - tilt : camera;
+    const float3 direction = ortho ? tilt - axes[2] : offset - axes[2];
     const auto local = [&](float3 p) { return InverseTransformPoint(world, p); };
     const float3 o = local(origin), d = local(origin + direction) - o;
     const float clip_w = (vp * float4(TransformPoint(world, span.Position.A), 1)).w;

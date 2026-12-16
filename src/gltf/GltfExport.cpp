@@ -7,11 +7,14 @@
 #include "scene/Instance.h"
 #include "timeline/Timeline.h"
 
+#include "Camera.h"
 #include "Profile.h"
 #include "TransformMath.h"
 #include "Variant.h"
 #include "animation/Clips.h"
+#include "animation/Fields.h"
 #include "animation/MorphWeights.h"
+#include "animation/Refine.h"
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
 #include "audio/AudioSystem.h"
@@ -33,7 +36,6 @@
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "render/SceneUpdates.h"
-#include "scene/CameraLens.h"
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
 #include "selection/Selection.h"
@@ -122,39 +124,25 @@ void WriteField(T &theirs, const O &ours, const MaterialDistanceField<O, T> &fie
     theirs.*field.Theirs = distance > 0.f ? distance : std::numeric_limits<fastgltf::num>::infinity();
 }
 
-fastgltf::Camera ConvertCameraToFg(const CameraLens &cam, std::string_view name) {
-    auto camera = std::visit(
-        [](const auto &proj) -> std::variant<fastgltf::Camera::Perspective, fastgltf::Camera::Orthographic> {
-            using P = std::decay_t<decltype(proj)>;
-            if constexpr (std::same_as<P, Perspective>) {
-                return fastgltf::Camera::Perspective{
-                    .aspectRatio = proj.HasAspectRatio() ? fastgltf::optional<fastgltf::num>{proj.AspectRatio} : fastgltf::optional<fastgltf::num>{},
-                    .yfov = proj.FieldOfViewRad,
-                    .zfar = proj.HasFarClip() ? fastgltf::optional<fastgltf::num>{proj.FarClip} : fastgltf::optional<fastgltf::num>{},
-                    .znear = proj.NearClip,
-                };
-            } else {
-                return fastgltf::Camera::Orthographic{
-                    .xmag = proj.Mag.x,
-                    .ymag = proj.Mag.y,
-                    .zfar = proj.FarClip,
-                    .znear = proj.NearClip,
-                };
-            }
-        },
-        cam
-    );
-    return {.camera = std::move(camera), .name = std::string{name}};
+fastgltf::Camera ConvertCameraToFg(const CameraOptics &optics, std::string_view name) {
+    const auto lens = ViewLens(optics);
+    fastgltf::Camera camera{.name = std::string{name}};
+    if (const auto *p = std::get_if<Perspective>(&lens)) {
+        fastgltf::Camera::Perspective projection{.yfov = p->FieldOfViewRad, .znear = p->NearClip};
+        if (p->HasAspectRatio()) projection.aspectRatio = p->AspectRatio;
+        if (p->HasFarClip()) projection.zfar = p->FarClip;
+        camera.camera = projection;
+    } else {
+        const auto &o = std::get<Orthographic>(lens);
+        camera.camera = fastgltf::Camera::Orthographic{.xmag = o.Mag.x, .ymag = o.Mag.y, .zfar = o.FarClip, .znear = o.NearClip};
+    }
+    return camera;
 }
 
-void OverlayRest(const state::Registry &r, state::Entity e, state::TypeKey component, std::span<std::byte> record) {
-    const auto *clips = r.try_get<const AnimationClips>(e);
-    if (!clips) return;
-    for (const auto &clip : clips->Clips) {
-        for (const auto &channel : clip.Channels) {
-            if (channel.Target.Component == component) std::memcpy(record.data() + channel.Target.Offset, channel.Rest.data(), channel.Rest.size() * sizeof(float));
-        }
-    }
+void OverlayRest(const state::Registry &r, state::Entity e, auto &record) {
+    if (const auto *clips = r.try_get<const AnimationClips>(e))
+        for (const auto &clip : clips->Clips)
+            for (const auto &channel : clip.Channels) animation::ApplyChannel(record, channel);
 }
 
 fastgltf::Light ConvertLightToFg(const SceneLight &pl, std::string_view name) {
@@ -427,8 +415,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         return [&, member](state::Entity e) { const auto *node = r.try_get<const GltfNode>(e); return node ? node->*member : std::nullopt; };
     };
     std::vector<state::Entity> camera_entities;
-    for (const auto e : r.view<const Perspective>()) camera_entities.emplace_back(e);
-    for (const auto e : r.view<const Orthographic>()) camera_entities.emplace_back(e);
+    for (const auto e : r.view<const CameraOptics>()) camera_entities.emplace_back(e);
     const auto camera_entities_ordered = ordered_by_source(camera_entities, node_of(&GltfNode::Camera));
     // Export area light nodes without lights because KHR_lights_punctual supports only directional, point and spot lights.
     std::vector<state::Entity> light_entities;
@@ -588,7 +575,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     const auto acting_scene = FrameScene(r);
     const auto rest_image_light = [&](state::Entity scene) {
         auto light = r.get<const ImageLight>(scene);
-        OverlayRest(r, scene, state::Key<ImageLight>(), std::as_writable_bytes(std::span{&light, 1}));
+        OverlayRest(r, scene, light);
         return light;
     };
     // Share image lights only when rest state and animation match.
@@ -1066,7 +1053,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     // Use the source record with rest values for animated properties.
     const auto rest_record = [&](uint32_t i) {
         auto pbr = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[i];
-        OverlayRest(r, material_entities[i], state::Key<Material>(), std::as_writable_bytes(std::span{&pbr, 1}));
+        OverlayRest(r, material_entities[i], pbr);
         return GltfModelOf(pbr).Record;
     };
     const auto meta_of = [&](state::Entity entity) -> const MaterialSourceMeta & {
@@ -1195,9 +1182,53 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         for (const auto entity : SortedEntities(r.view<const AnimationClips>())) {
             for (const auto &clip : r.get<const AnimationClips>(entity).Clips) {
                 if (clip.Animation >= animation_names.size()) continue;
+                const auto *camera = r.try_get<const CameraOptics>(entity);
+                auto optics = camera ? *camera : CameraOptics{};
+                if (camera) {
+                    for (auto &ch : clip.Channels) animation::ApplyChannel(optics, ch, {});
+                    const auto emit = [&](ChannelTarget target, auto evaluate, ChannelTarget other) {
+                        const auto it = camera_entity_to_index.find(entity);
+                        const auto *row = gltf::RowOf(target, optics.Parallel);
+                        if (!row || it == camera_entity_to_index.end()) return;
+                        const std::array drivers{clip.Find(target), clip.Find(other)};
+                        std::vector<float> keys;
+                        for (auto *ch : drivers)
+                            if (ch) animation::AppendTimes(keys, *ch);
+                        if (keys.empty()) return;
+                        const auto sample = [&](float time) {
+                            auto value = optics;
+                            for (auto *ch : drivers)
+                                if (ch) animation::ApplyChannel(value, *ch, time);
+                            return evaluate(value);
+                        };
+                        AnimationChannel converted{.Target = target};
+                        animation::Refine(keys, sample, [&](float t, float v) {
+                            converted.Times.push_back(t);
+                            converted.Values.push_back(v);
+                        });
+                        uses_animation_pointer = true;
+                        push_channel(clip.Animation, pointer_channel(*row, it->second), converted);
+                    };
+                    using C = CameraOptics;
+                    const auto lens = animation::Target<&C::Lens>(), height = animation::Target<&C::HalfHeight>(), width = animation::Target<&C::Horizontal>();
+                    if (!optics.Angular && !optics.Parallel) {
+                        emit(lens, [](auto &v) { return v.Angle(); }, height);
+                        if (optics.Horizontal) emit(width, [](auto &v) { return v.Horizontal / v.HalfHeight; }, height);
+                    } else if (optics.Angular && optics.Parallel) {
+                        emit(width, [](auto &v) { return v.HalfWidth(); }, height);
+                    }
+                    if (clip.Find(animation::ProjectionTarget())) std::println(stderr, "Warning: glTF uses the default projection of '{}' throughout the animation.", GetName(r, entity));
+                    if (optics.Angular == bool(optics.Parallel) && (clip.Find(lens) || clip.Find(width) || clip.Find(height)))
+                        std::println(stderr, "Warning: sampled camera framing on '{}' for glTF.", GetName(r, entity));
+                }
                 for (const auto &source : clip.Channels) {
+                    if (source.Target.Component == state::Key<CameraOptics>()) {
+                        const auto offset = source.Target.Offset;
+                        if (offset == offsetof(CameraOptics, Lens) && (optics.Parallel || !optics.Angular)) continue;
+                        if (offset == offsetof(CameraOptics, Horizontal) && optics.Angular == bool(optics.Parallel)) continue;
+                    }
                     if (StackChannel(source.Target) || source.Times.empty() || source.Target.Count == 0) continue;
-                    const auto *row = gltf::RowOf(source.Target);
+                    const auto *row = gltf::RowOf(source.Target, optics.Parallel);
                     if (!row) continue;
                     std::optional<AnimationChannel> bone;
                     std::optional<fastgltf::AnimationChannel> target;
@@ -1676,18 +1707,21 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         }
     }
 
+    if (r.all_of<RenderOutputs>(state::Document)) std::println(stderr, "Warning: glTF omits render settings and products.");
     asset.cameras.reserve(camera_entities_ordered.size());
     for (const auto entity : camera_entities_ordered) {
         const auto *node = r.try_get<const GltfNode>(entity);
-        auto lens = *LensOf(r, entity);
-        std::visit([&](auto &l) { OverlayRest(r, entity, state::Key<std::remove_reference_t<decltype(l)>>(), std::as_writable_bytes(std::span{&l, 1})); }, lens);
-        asset.cameras.emplace_back(ConvertCameraToFg(lens, node ? node->CameraName : std::string_view{}));
+        auto optics = r.get<const CameraOptics>(entity);
+        OverlayRest(r, entity, optics);
+        if (optics.ShiftX || optics.ShiftY || optics.FStop || optics.Open || optics.Close || optics.Gain() != 1 || r.all_of<CameraPlanes>(entity))
+            std::println(stderr, "Warning: glTF omits lens shift, extra clipping planes, focus blur, exposure and shutter on camera '{}'.", GetName(r, entity));
+        asset.cameras.emplace_back(ConvertCameraToFg(optics, node ? node->CameraName : std::string_view{}));
     }
     asset.lights.reserve(light_entities_ordered.size());
     for (const auto entity : light_entities_ordered) {
         const auto *node = r.try_get<const GltfNode>(entity);
         auto pl = r.get<const SceneLight>(entity);
-        OverlayRest(r, entity, state::Key<SceneLight>(), std::as_writable_bytes(std::span{&pl, 1}));
+        OverlayRest(r, entity, pl);
         if (pl.Radius > 0.f || pl.AngularDiameter > 0.f) std::println(stderr, "Warning: light '{}' exports with zero size because glTF punctual lights have no size.", GetName(r, entity));
         asset.lights.emplace_back(ConvertLightToFg(pl, node ? node->LightName : std::string_view{}));
     }
@@ -1824,7 +1858,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         bool visible = !export_node.Hidden || (export_node.Parent && nodes[*export_node.Parent].Hidden);
         if (const auto *visibility = object != state::Null ? r.try_get<const Visibility>(object) : nullptr) {
             auto flag = *visibility;
-            OverlayRest(r, object, state::Key<Visibility>(), std::as_writable_bytes(std::span{&flag, 1}));
+            OverlayRest(r, object, flag);
             visible = flag.Visible != 0;
         }
         return visible;

@@ -48,14 +48,14 @@ std::vector<PointerRow> BuildRows() {
         {"/materials/{}/alphaCutoff", Material, Target<&PBRMaterial::AlphaCutoff>()},
         {"/materials/{}/normalTexture/scale", Material, Target<&PBRMaterial::NormalScale, &vec2::x>()},
         {"/materials/{}/occlusionTexture/strength", Material, Target<&PBRMaterial::OcclusionStrength>()},
-        {"/cameras/{}/perspective/aspectRatio", Camera, Target<&Perspective::AspectRatio>()},
-        {"/cameras/{}/perspective/yfov", Camera, Target<&Perspective::FieldOfViewRad>()},
-        {"/cameras/{}/perspective/znear", Camera, Target<&Perspective::NearClip>()},
-        {"/cameras/{}/perspective/zfar", Camera, Target<&Perspective::FarClip>()},
-        {"/cameras/{}/orthographic/xmag", Camera, Target<&Orthographic::Mag, &vec2::x>()},
-        {"/cameras/{}/orthographic/ymag", Camera, Target<&Orthographic::Mag, &vec2::y>()},
-        {"/cameras/{}/orthographic/znear", Camera, Target<&Orthographic::NearClip>()},
-        {"/cameras/{}/orthographic/zfar", Camera, Target<&Orthographic::FarClip>()},
+        {"/cameras/{}/perspective/aspectRatio", Camera, Target<&CameraOptics::Horizontal>()},
+        {"/cameras/{}/perspective/yfov", Camera, Target<&CameraOptics::Lens>()},
+        {"/cameras/{}/perspective/znear", Camera, Target<&CameraOptics::NearClip>()},
+        {"/cameras/{}/perspective/zfar", Camera, Target<&CameraOptics::FarClip>()},
+        {"/cameras/{}/orthographic/xmag", Camera, Target<&CameraOptics::Horizontal>()},
+        {"/cameras/{}/orthographic/ymag", Camera, Target<&CameraOptics::HalfHeight>()},
+        {"/cameras/{}/orthographic/znear", Camera, Target<&CameraOptics::NearClip>()},
+        {"/cameras/{}/orthographic/zfar", Camera, Target<&CameraOptics::FarClip>()},
         {"/extensions/KHR_lights_punctual/lights/{}/color", Light, Target<&SceneLight::Color>()},
         {"/extensions/KHR_lights_punctual/lights/{}/intensity", Light, Target<&SceneLight::Intensity>()},
         {"/extensions/KHR_lights_punctual/lights/{}/range", Light, Target<&SceneLight::Range>()},
@@ -128,8 +128,9 @@ std::optional<ParsedPointer> ParsePointer(std::string_view pointer) {
     return {};
 }
 
-const PointerRow *RowOf(const ChannelTarget &target) {
+const PointerRow *RowOf(const ChannelTarget &target, bool parallel) {
     for (const auto &row : PointerRows()) {
+        if (row.Space == PointerSpace::Camera && parallel != row.Template.contains("/orthographic/")) continue;
         if (SameField(row.Target, target)) return &row;
     }
     return nullptr;

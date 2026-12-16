@@ -16,6 +16,8 @@ struct CameraView {
     vec3 Target;
     float Distance;
     quat Orientation;
+    float PixelAspect{1};
+    vec2 Tilt{};
 
     // An infinite perspective far plane returns a finite fallback.
     float NearClip() const;

@@ -5,7 +5,6 @@
 #include "image/ImageDecode.h"
 #include "image/ImageEncode.h"
 #include "render/MaterialComponents.h"
-#include "scene/CameraLens.h"
 
 #include <cmath>
 
@@ -85,7 +84,7 @@ void Load(Fixture &f, FixtureScene scene, const char *path, mtl::Extent2D extent
     for (const auto [entity, node] : f.R.view<const GltfNode>().each())
         if (node.CameraName == "Camera") f.Do(action::view::SetLookThroughCamera{viewport, entity});
     for (const auto [entity, name] : f.R.view<const Name>().each())
-        if (name.Value == "Camera" && HasLens(f.R, entity) && !f.R.all_of<GltfNode>(entity)) f.Do(action::view::SetLookThroughCamera{viewport, entity});
+        if (name.Value == "Camera" && f.R.all_of<CameraOptics>(entity) && !f.R.all_of<GltfNode>(entity)) f.Do(action::view::SetLookThroughCamera{viewport, entity});
     f.Do(action::view::SetViewportShading{viewport, scene == FixtureScene::Vase || scene == FixtureScene::Studio || scene == FixtureScene::NormalTangent ? ViewportShadingMode::MaterialPreview : ViewportShadingMode::Rendered});
     f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, false));
     f.Do(action::UpdateOf<&ViewportDisplay::RayTracing, &RayTracingSettings::Enabled>(viewport, true));
@@ -287,7 +286,7 @@ void TestRayTracing() {
         const auto second = *std::ranges::find_if(viewports, [&](state::Entity e) { return e != first; });
         f.R.replace<ViewportPanel>(second, ViewportPanel{.Extent = {Preview.Width, Preview.Height}});
         for (const auto [entity, name] : f.R.view<const Name>().each())
-            if (name.Value == "Camera" && HasLens(f.R, entity)) f.Do(action::view::SetLookThroughCamera{second, entity});
+            if (name.Value == "Camera" && f.R.all_of<CameraOptics>(entity)) f.Do(action::view::SetLookThroughCamera{second, entity});
         f.Do(action::view::SetViewportShading{second, ViewportShadingMode::Rendered});
         f.Do(action::UpdateOf<&ViewportDisplay::ShowOverlays>(second, false));
         f.Do(action::UpdateOf<&RenderedLighting::Value, &PBRViewportLighting::WorldOpacity>(second, f.R.get<const RenderedLighting>(first).Value.WorldOpacity));

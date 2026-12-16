@@ -76,6 +76,10 @@ kernel void VisibilityObjectSelectionKernel(
     if (any(gid >= pc.Extent)) return;
     const uint2 pixel = pc.Origin + gid;
     const uint sample = visibility.read(pixel).r;
+    if (pc.Object.MaxId == 0u) {
+        BindlessBufferMutable(float, bindless, pc.Object.BestKeySlot)[0] = sample == VisibilityBackground ? -1.f : depth.read(pixel).r;
+        return;
+    }
     const auto resolved = ResolveVisibilityPrimitive(sample, bindless, view, pc.Visibility);
     if (resolved.Valid) WriteObjectSelect(bindless, pc.Object, pixel, DepthRank(view, depth.read(pixel).r), resolved.Draw.FirstInstance + 1u);
 }

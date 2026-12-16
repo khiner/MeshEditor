@@ -19,6 +19,7 @@ struct GpuBuffers;
 struct MeshStore;
 struct Pipelines;
 struct RenderView;
+struct CameraOptics;
 struct SceneViewUBO;
 struct Viewport;
 struct ViewportDisplay;
@@ -90,7 +91,7 @@ enum class RenderPhase {
 constexpr bool IsBlurAccumulate(RenderPhase p) { return p == RenderPhase::BlurAccumulateFirst || p == RenderPhase::BlurAccumulate; }
 
 // Prefilter the studio environment on first use to complete view uniforms.
-SceneViewUBO SceneViewOf(state::Registry &, state::Entity viewport, const RenderView &);
+SceneViewUBO SceneViewOf(state::Registry &, state::Entity viewport, const RenderView &, uint32_t sample = 0, const CameraOptics *optics = nullptr, double seconds = 0);
 // Write view uniforms to instance zero alongside workspace lights.
 // Reuse the last display and feature mask during background pipeline compilation.
 void StepShading(state::Registry &, state::Entity viewport, const ViewportDisplay &frame);
@@ -104,7 +105,7 @@ void ReserveFrameScratch(state::Registry &);
 void RecordRenderCommandBuffer(state::Registry &, state::Entity viewport, mtl::Command &, RenderPhase = RenderPhase::Full, uint32_t sample = 0);
 
 // Records every blur step and the resolve into one command using one view-UBO instance per step.
-void RecordBlurStepsCommandBuffer(state::Registry &, state::Entity viewport, mtl::Command &, std::span<const uint32_t> sample_weights);
+void RecordBlurStepsCommandBuffer(state::Registry &, state::Entity viewport, mtl::Command &, std::span<const uint32_t> sample_weights, bool resolve);
 
 // Rebind and refresh changed storage and redirect restored_meshes instances to replacement records.
 // Returns the meshes whose records or storage the restore changed, in order.

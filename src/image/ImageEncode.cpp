@@ -1,5 +1,6 @@
 #include "image/ImageEncode.h"
 
+#include <cmath>
 #include <format>
 
 #define STB_IMAGE_WRITE_STATIC
@@ -34,13 +35,24 @@ std::expected<void, std::string> ValidateInput(std::span<const std::byte> rgba8,
 } // namespace
 
 std::expected<std::vector<std::byte>, std::string>
-EncodeImagePngRgba8(std::span<const std::byte> rgba8, uint32_t width, uint32_t height, std::string_view name) {
+EncodeImagePngRgba8(std::span<const std::byte> rgba8, uint32_t width, uint32_t height, std::string_view name, float pixel_aspect) {
     if (auto valid = ValidateInput(rgba8, width, height, name); !valid) return std::unexpected{std::move(valid.error())};
 
     std::vector<std::byte> out;
     out.reserve(width * height);
     if (!stbi_write_png_to_func(&AppendToVector, &out, width, height, 4, rgba8.data(), width * 4)) {
         return std::unexpected{std::format("Failed to PNG-encode image '{}'.", name)};
+    }
+    // PNG pHYs with unknown units stores inverse pixel dimensions immediately after IHDR.
+    if (std::abs(pixel_aspect - 1) > 1.e-6f) {
+        unsigned char chunk[21]{0, 0, 0, 9, 'p', 'H', 'Y', 's'};
+        const double scale = 1.e9 / std::max(1.f, pixel_aspect);
+        const auto put = [&](int at, uint32_t v) {for(int i=0;i<4;++i) chunk[at+i]=uint8_t(v>>(24-i*8)); };
+        put(8, uint32_t(std::round(scale)));
+        put(12, uint32_t(std::round(scale * pixel_aspect)));
+        put(17, stbiw__crc32(chunk + 4, 13));
+        const auto *data = reinterpret_cast<const std::byte *>(chunk);
+        out.insert(out.begin() + 33, data, data + sizeof(chunk));
     }
     return out;
 }

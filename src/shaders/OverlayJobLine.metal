@@ -111,16 +111,22 @@ inline ExtrasLineVertex ExtrasLineVertexAt(OverlayJob job, uint line, uint end, 
             float3(-half_w, -half_h, -depth), float3(half_w, -half_h, -depth),
             float3(half_w, half_h, -depth), float3(-half_w, half_h, -depth)
         };
-        if (line < 4u) return {frame[(line + end) % 4u], VCLASS_NONE};
+        const float3 shift = float3(float2(job.LocalOffset.xy), 0);
+        const bool parallel = job.LocalOffset.z > 0.f;
+        if (line >= 11u) {
+            const float2 xy = (frame[(line - 11u + end) % 4u] + shift).xy;
+            return {float3(xy * (parallel ? 1.f : params.w / depth), -params.w), VCLASS_NONE};
+        }
+        if (line < 4u) return {frame[(line + end) % 4u] + shift, VCLASS_NONE};
         if (line < 8u) {
-            const uint corner = line - 4u;
-            if (end == 0u) return {frame[corner], VCLASS_NONE};
-            return {look_through ? frame[corner] : float3(0), VCLASS_NONE};
+            const float3 corner = frame[line - 4u] + shift;
+            if (end == 0u || look_through) return {corner, VCLASS_NONE};
+            return {parallel ? float3(corner.xy, 0) : float3(0), VCLASS_NONE};
         }
         const float3 tria[3] = {
             float3(-tria_size, tria_y, -depth), float3(tria_size, tria_y, -depth), float3(0, tria_y + tria_size, -depth)
         };
-        return {look_through ? frame[0] : tria[(line - 8u + end) % 3u], VCLASS_NONE};
+        return {(look_through ? frame[0] : tria[(line - 8u + end) % 3u]) + shift, VCLASS_NONE};
     }
 
     const float range = params.x, outer_radius = params.y, inner_radius = params.z;

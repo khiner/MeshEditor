@@ -34,11 +34,13 @@ struct Viewport {
     RenderSamplerSlots Samplers;
     // The live view at instance zero and one aligned instance per motion-blur step.
     mtl::Buffer SceneViewUBO;
+    std::optional<mtl::Buffer> ClipPlanes;
     mtl::Buffer WorkspaceLightsUBO;
     // Count coarse clusters selected during classification in the last cull.
     mtl::Buffer MeshletCoarseCount;
     RenderView FrameView{}; // Instance zero of SceneViewUBO
     FrameShading Shading;
+    uint32_t IntegrationWeight{1};
     RenderPhase RecordedPhase{RenderPhase::Full}; // Preserve the last submitted phase across pick preparation.
     bool RenderRequested{true};
     // A change since the last submitted frame can reveal geometry the depth pyramid occludes.

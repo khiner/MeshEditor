@@ -52,7 +52,7 @@ kernel void RayReconstruct(
     const int step = roughness <= 0.08f && !RayGuideDeferred(g) ? 1 : int(pc.Step);
     const int2 offset = int2(RayGridOffset(pc.Frame, uint(step)));
     const float2 grid = (float2(pixel) - float2(offset)) / float(step);
-    const float2 random = fract(lut.read(pixel % 64u, 0u).zw + RaySampleOffset(pc.Frame));
+    const float2 random = fract(lut.read(NoisePixel(view, pixel), 0u).zw + RaySampleOffset(pc.Frame));
     const int2 center = min(clamp(int2(floor(grid)) + int2(fract(grid) > random), int2(0), (extent - 1) / step) * step + offset, extent - 1);
     const float3 world = RayWorldPoint(float2(pixel), depth.read(pixel), float2(extent), pc.ClipToWorld.Unpack());
     const float3 normal = DecodeRayNormal(g.xy);
@@ -87,7 +87,7 @@ kernel void RayReconstruct(
         reuse.ClipToWorld = pc.ClipToWorld.Unpack();
         reuse.Closest = 1e10f;
         if (g.z >= 4.0f) {
-            const float3 v = view.ScreenPixelScale < 0.0f ? transpose(view.ViewRotation.Unpack()) * float3(0, 0, 1) : normalize(float3(view.CameraPosition) - world);
+            const float3 v = normalize(TowardViewer(view, world));
             if (TraceExtraLobes) {
                 // Weight samples by summed ray lobe values and normalize their color by the ray weight.
                 const float3 total = closure_weight.read(pixel).rgb;
@@ -114,7 +114,7 @@ kernel void RayReconstruct(
             const float4 shape = glass_shape.read(pixel);
             eevee_glass::Closure cl{};
             cl.N = DecodeRayNormal(shape.xy);
-            cl.V = view.ScreenPixelScale < 0.0f ? transpose(view.ViewRotation.Unpack()) * float3(0, 0, 1) : normalize(float3(view.CameraPosition) - world);
+            cl.V = normalize(TowardViewer(view, world));
             cl.Position = world;
             cl.Roughness = shape.z;
             cl.Thickness = shape.w;

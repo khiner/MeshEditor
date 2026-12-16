@@ -440,7 +440,7 @@ inline float4 ShadeDirect(const thread Scene &scene, const thread PbrContext &ct
     const float reflection_weight = TracedReflection(roughness, view);
     const PbrAreaTerms area = AreaTerms(view, cl, rt.Lut);
     float2 shadow_blue_noise{};
-    if (EnableShadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(view) && !ctx.Secondary) shadow_blue_noise = rt.Lut.read(uint2(ctx.In.Position.xy) % 64u, 0u).xy;
+    if (EnableShadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(view) && !ctx.Secondary) shadow_blue_noise = rt.Lut.read(NoisePixel(view, uint2(ctx.In.Position.xy)), 0u).xy;
     uint rng = RaySeed(scene, ctx);
     float3 direct(0);
     ForEachLight(scene, scene.View, ctx, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
@@ -634,7 +634,7 @@ kernel void PbrOpaqueLayer(
     PbrContext ctx{scene, decoded.V};
     ctx.SetSurface(decoded, 0u);
     ctx.Secondary = ctx.Opaque = true;
-    ctx.Outgoing = view.ScreenPixelScale < 0.0f ? transpose(view.ViewRotation.Unpack()) * float3(0, 0, 1) : normalize(float3(view.CameraPosition) - decoded.V.WorldPosition);
+    ctx.Outgoing = normalize(TowardViewer(view, decoded.V.WorldPosition));
     ctx.Footprint = float(visibility.get_width()) / float(primary_visibility.get_width());
     // Clamp radiance to the largest finite half.
     radiance.write(min(ShadeSecondary(scene, ctx, uint(MeshPrimitiveTopology::Triangle), float2(0), rays), 65504.0f), pixel);
@@ -858,7 +858,7 @@ kernel void PbrRayGenerate(
     // Match the pre-split sample coordinates, including projection rounding.
     const float4 clip = view.ViewProj.Unpack() * float4(decoded.V.WorldPosition, 1);
     const uint2 sample_pixel = uint2(ndc_to_uv(clip.xy / clip.w) * view.ViewportSize);
-    const float4 blue = lut.read(sample_pixel % 64u, 0u);
+    const float4 blue = lut.read(NoisePixel(view, sample_pixel), 0u);
     const uint frame = view.RayFrame + pc.SampleOffset + pc.StagedSample;
     const float footprint = max(length(decoded.PositionDx), length(decoded.PositionDy));
     RayLightingSample samples[2]{};

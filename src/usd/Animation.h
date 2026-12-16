@@ -12,11 +12,6 @@ enum class ChannelField : uint8_t {
     Rotation, // 4, a unit quaternion as x, y, z, w
     Scale, // 3
     Visible, // 1, held between keys
-    FieldOfView, // 1, vertical, in radians
-    AspectRatio, // 1
-    NearClip, // 1, in meters
-    FarClip, // 1, in meters
-    Magnification, // 2, an orthographic camera's half extents in meters
     Color, // 3
     Intensity, // 1
     InnerConeAngle, // 1, in radians

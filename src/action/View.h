@@ -25,6 +25,7 @@ struct ExitLookThroughCamera {
 struct SetLookThroughCamera {
     state::Entity Viewport;
     state::Entity Entity;
+    std::unique_ptr<OutputChoice> Output{};
 };
 struct SetViewportScene {
     state::Entity Viewport;

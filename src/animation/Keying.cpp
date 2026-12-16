@@ -53,6 +53,10 @@ bool FieldChanged(const state::Registry &r, state::Entity e, const AnimationChan
         const auto *op = r.get<const TransformStack>(e).Find(edit->Id);
         return !std::ranges::equal(op->Sample(channel, seconds, sample), edit->Value);
     }
+    if (channel.Target.Kind == ValueKind::Double) {
+        const auto *field = FieldData(r, e, channel.Target);
+        return field && SampleDouble(channel, seconds) != *reinterpret_cast<const double *>(field);
+    }
     scratch.resize(2 * channel.Target.Count);
     const auto current = std::span{scratch}.first(channel.Target.Count), animated = std::span{scratch}.last(channel.Target.Count);
     if (!ReadField(r, e, channel.Target, current)) return false;
@@ -98,6 +102,10 @@ void InsertKeys(state::Registry &r, std::span<const KeyTarget> keys, double seco
             if (!op || OpTarget(*op) != key.Target) continue;
             sample = OpValue(r, key.Entity, *op, seconds);
             if (sample.empty()) continue;
+        } else if (key.Target.Kind == ValueKind::Double) {
+            const auto *field = FieldData(r, key.Entity, key.Target);
+            if (!field) continue;
+            sample = {*reinterpret_cast<const double *>(field)};
         } else {
             value.resize(key.Target.Count);
             if (value.empty() || !ReadField(r, key.Entity, key.Target, value)) continue;
@@ -115,12 +123,12 @@ void InsertKeys(state::Registry &r, std::span<const KeyTarget> keys, double seco
         auto *channel = clip->Find(key.Target);
         if (!channel) {
             channel = &clip->Channels.emplace_back(AnimationChannel{.Target = key.Target});
-            if (key.Target.Component != state::Key<PosedLocal>()) channel->Rest = value;
+            if (key.Target.Kind == ValueKind::Double) channel->WideRest = sample[0];
+            else if (key.Target.Component != state::Key<PosedLocal>()) channel->Rest = value;
         }
-        if (op) {
-            if (op->Precision == OpPrecision::Double) SetKey(*channel, seconds, sample, channel->Wide);
-            else SetKey(*channel, seconds, sample, channel->Values);
-        } else SetKey(*channel, seconds, value, channel->Values);
+        if (key.Target.Kind == ValueKind::Double || (op && op->Precision == OpPrecision::Double)) SetKey(*channel, seconds, sample, channel->Wide);
+        else if (op) SetKey(*channel, seconds, sample, channel->Values);
+        else SetKey(*channel, seconds, value, channel->Values);
         if (key.Target.Component == state::Key<PosedLocal>()) ClearOpEdit(r, key.Entity, key.Target.Offset);
     }
     if (owner != state::Null) r.patch<AnimationClips>(owner);
@@ -146,7 +154,7 @@ void DeleteKeys(state::Registry &r, state::Entity entity, const std::optional<Ch
             if (k > i) --k;
         ch.Times.erase(ch.Times.begin() + i);
         if (ch.Target.Component == state::Key<PosedLocal>()) ClearOpEdit(r, entity, ch.Target.Offset);
-        if (ch.Times.empty()) WriteField(r, entity, ch.Target, ch.Rest);
+        if (ch.Times.empty()) WriteField(r, entity, ch);
         changed = true;
     }
     if (changed) EraseChannels(r, entity, *clips, [](const auto &ch) { return ch.Times.empty(); });
@@ -169,7 +177,7 @@ void RestoreRest(state::Registry &r, uint32_t from, uint32_t to) {
         if (!leaving) continue;
         const auto *entering = clips.Find(to);
         for (const auto &channel : leaving->Channels) {
-            if (!entering || !entering->Find(channel.Target)) WriteField(r, entity, channel.Target, channel.Rest);
+            if (!entering || !entering->Find(channel.Target)) WriteField(r, entity, channel);
         }
     }
 }

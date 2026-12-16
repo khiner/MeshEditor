@@ -8,7 +8,10 @@
 #include "Profile.h"
 #include "SortUnique.h"
 #include "action/Errors.h"
+#include "animation/AnimationChanges.h"
 #include "animation/AnimationData.h"
+#include "animation/Clips.h"
+#include "animation/Fields.h"
 #include "audio/AudioStores.h"
 #include "audio/ContactModel.h"
 #include "audio/SurfaceContact.h"
@@ -53,6 +56,8 @@
 #include "viewport/ViewportEvents.h"
 #include "viewport/ViewportInteractionState.h"
 #include "viewport/ViewportScene.h"
+#include <map>
+#include <numbers>
 
 #include "render/GpuBufferOps.h"
 #include "render/GpuBuffers.h"
@@ -213,7 +218,8 @@ const ViewportDisplay &FrameDisplay(const state::Registry &r, state::Entity view
 }
 
 RenderView CurrentRenderView(const state::Registry &r, state::Entity viewport) {
-    return {ViewCameraOf(r, viewport), RenderExtentPx(r, viewport), FrameDisplay(r, viewport)};
+    const auto output = OutputOf(r, viewport);
+    return {ViewCameraOf(r, viewport, output), RenderExtentPx(r, viewport, output), FrameDisplay(r, viewport), output};
 }
 
 void ReconcileWorkspace(state::Registry &r) {
@@ -253,37 +259,79 @@ void SubmitFrame(state::Registry &r, state::Entity viewport, const RenderView &v
     RecordAndSubmitFrame(r, viewport);
 }
 
-bool MotionBlurActive(const state::Registry &r, state::Entity viewport) {
-    const auto &display = FrameDisplay(r, viewport);
-    if (display.ViewportShading != ViewportShadingMode::MaterialPreview && display.ViewportShading != ViewportShadingMode::Rendered) return false;
-    const auto &frame_state = r.Resources.get<const FrameState>();
-    if (!display.MotionBlur && !frame_state.Capturing) return false;
-    if (EffectiveMotionBlur(display).Shutter <= 0.f) return false;
-    return r.get<const TimelinePlayback>(state::Document).Playing || frame_state.Scrubbing || frame_state.Capturing;
-}
-
 constexpr bool BlurredPhase(RenderPhase phase) { return phase == RenderPhase::BlurFast || phase == RenderPhase::BlurAccumulate; }
 
 struct BlurSchedule {
-    bool Fast;
-    uint32_t Count;
-    double Lo, Hi;
-    bool operator==(const BlurSchedule &) const = default;
+    bool Fast{};
+    uint32_t Count{};
+    double Lo{}, Hi{};
+    auto operator<=>(const BlurSchedule &) const = default;
 };
 
-BlurSchedule ScheduleOf(const state::Registry &r, state::Entity viewport) {
-    const auto &display = FrameDisplay(r, viewport);
-    const auto mb = EffectiveMotionBlur(display);
-    const bool fast = mb.Method == MotionBlurMethod::Fast;
+BlurSchedule ScheduleOf(const state::Registry &r, const RenderView &view) {
+    const auto &display = view.Display;
+    const auto &out = view.Output;
+    if (WorkbenchShading(display.ViewportShading)) return {};
+    const auto &frame = r.Resources.get<const FrameState>();
     const auto &range = r.get<const TimelineRange>(state::Document);
-    const int current_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
-    const double half = mb.Shutter * 0.5;
-    return {
-        .Fast = fast,
-        .Count = fast ? 2u : MotionBlurSteps(display),
-        .Lo = std::max(double(range.StartFrame), double(current_frame) - half),
-        .Hi = std::min(double(range.EndFrame), double(current_frame) + half),
-    };
+    const auto &playback = r.get<const TimelinePlayback>(state::Document);
+    const double time = playback.CurrentFrame;
+    const auto mb = EffectiveMotionBlur(display);
+    if (const auto camera = out.Fields.Camera; camera != state::Null) {
+        const auto &c = r.get<const CameraOptics>(camera);
+        const auto mode = mb.Shutter <= 0 ? ShutterMode::Current : out.Fields.Shutter.value_or(ShutterMode::Camera);
+        const bool lens = !out.Fields.DisableDof.value_or(false) && c.FStop > 0 && FocusDepth(r, camera, c) > 0;
+        const bool shot = out.Valid || lens || c.Open != 0 || c.Close != 0;
+        if (shot) {
+            if (!display.SampleCamera && !out.Exact) return {};
+            const double lo = time + (mode == ShutterMode::Current ? 0 : c.Open) * range.Fps;
+            const double hi = mode == ShutterMode::Camera ? time + c.Close * range.Fps : lo;
+            if (!std::isfinite(lo) || !std::isfinite(hi) || hi < lo || (hi == time && lo == time && !lens)) return {};
+            return {false, lo == hi && !lens ? 1u : MotionBlurSteps(display), lo, hi};
+        }
+    }
+    if ((!display.MotionBlur && !frame.Capturing) || mb.Shutter <= 0 || !(playback.Playing || frame.Scrubbing || frame.Capturing)) return {};
+    const bool fast = mb.Method == MotionBlurMethod::Fast;
+    const double half = mb.Shutter * .5;
+    return {fast, fast ? 2u : MotionBlurSteps(display), std::max(double(range.StartFrame), time - half), std::min(double(range.EndFrame), time + half)};
+}
+
+struct ViewRequest {
+    state::Entity Viewport;
+    RenderView View;
+    std::vector<uint32_t> Weights;
+};
+
+// The sampled eye and an oblique projection intersect the same point at the focus distance.
+SceneViewUBO SampleView(state::Registry &r, const ViewRequest &request, uint32_t i, uint32_t count, double time, bool sample_lens = false) {
+    const auto viewport = request.Viewport;
+    auto view = request.View;
+    const auto e = view.Output.Fields.Camera;
+    CameraOptics sampled;
+    const auto *cptr = e != state::Null ? &r.get<const CameraOptics>(e) : nullptr;
+    if (cptr && sample_lens) {
+        sampled = *cptr;
+        for (const auto &ch : ChannelsOf(animation::ActiveClip(r, e))) animation::ApplyChannel(sampled, ch, time);
+        cptr = &sampled;
+    }
+    if (cptr) view.Camera = ViewCameraOf(r, viewport, view.Output, cptr);
+    if (cptr && count > 1) {
+        const auto &c = *cptr;
+        const float focus = FocusDepth(r, e, c);
+        if (c.FStop > 0 && focus > 0 && !view.Output.Fields.DisableDof.value_or(false)) {
+            // Permute radial strata independently of shutter order.
+            const uint32_t ring = i % 2 ? count - 1 - i / 2 : i / 2;
+            const float radius = c.FocalLength() / (2 * c.FStop) * std::sqrt((float(ring) + .5f) / count);
+            const float angle = float(i) * 2.39996323f;
+            const vec2 d{radius * std::cos(angle), radius * std::sin(angle)};
+            auto &camera = view.Camera;
+            camera.Target += camera.Orientation * vec3{d.x, d.y, 0};
+            const vec2 slope{-d.x / focus, -d.y / focus};
+            if (auto *p = std::get_if<Perspective>(&camera.Data)) p->Offset += slope;
+            else camera.Tilt = slope;
+        }
+    }
+    return SceneViewOf(r, viewport, view, i + 1, cptr, time);
 }
 
 // Shutter poses borrow the settled draw topology. A point must still belong to
@@ -357,7 +405,7 @@ struct ShutterGeometry {
     }
 };
 
-void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::span<const state::Entity> group) {
+void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::span<ViewRequest> group) {
     const mtl::AutoreleaseScope native_scope;
     const auto &ctx = r.Resources.get<const mtl::Context>();
     const auto [fast, count, lo, hi] = schedule;
@@ -366,13 +414,16 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     const double settled_pf = r.get<const PlaybackFrame>(state::Document).Value;
 
     const double last_sample = fast ? hi : lo + (hi - lo) * (1. - .5 / count);
-    physics::BakeThrough(r, int(std::ceil(last_sample)), range.Fps);
+    const bool settled = lo == current_frame && hi == current_frame;
+    if (!settled && last_sample <= range.EndFrame) physics::BakeThrough(r, int(std::ceil(last_sample)), range.Fps);
 
     auto &buffers = r.Resources.get<GpuBuffers>();
     auto &slots = r.Resources.get<mtl::BindlessSet>();
-    for (const auto viewport : group) {
-        auto &live = r.edit<Viewport>(viewport);
+    for (auto &request : group) {
+        request.Weights.clear();
+        auto &live = r.edit<Viewport>(request.Viewport);
         auto &targets = live.Targets;
+        live.IntegrationWeight = count;
         if (!targets.EnsureMotionBlurResources(ctx, fast)) continue;
         const auto sampled = targets.MotionBlurOutputSampler();
         slots.SetSampler({SlotType::Sampler, live.Samplers.MotionBlurOutput}, sampled.Texture, sampled.Sampler);
@@ -390,30 +441,61 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     };
 
     const auto sample_time = [&](uint32_t i) { return fast ? (i == 0 ? lo : hi) : lo + (hi - lo) * (double(i) + 0.5) / count; };
+    const auto seconds = [&](uint32_t i) { return (sample_time(i) - 1) / range.Fps; };
     const auto restore_frame = [&] {
         evaluate_at(double(current_frame), EventPass::Render);
         r.edit<PlaybackFrame>(state::Document).Value = settled_pf;
     };
-    std::vector<uint32_t> sample_weights;
     const auto render = [&](RenderPhase phase, uint32_t sample = 0) {
         ReserveFrameScratch(r);
-        for (const auto viewport : group) {
-            const auto view = CurrentRenderView(r, viewport);
+        for (const auto &request : group) {
+            const auto &[viewport, view, weights] = request;
             WriteViewUniforms(r, viewport, view);
             auto command = ctx.Begin();
             if (sample) {
-                const auto scene = SceneViewOf(r, viewport, view);
+                const auto scene = SampleView(r, request, sample - 1, count, seconds(sample - 1));
                 r.edit<Viewport>(viewport).SceneViewUBO.Update(BytesOf(scene), GpuBuffers::SceneViewUboOffset(sample));
             }
-            if (sample_weights.empty() || fast) RecordRenderCommandBuffer(r, viewport, command, phase, sample);
-            else RecordBlurStepsCommandBuffer(r, viewport, command, sample_weights);
+            if (weights.empty() || fast || phase == RenderPhase::BlurResolve) RecordRenderCommandBuffer(r, viewport, command, phase, sample);
+            else RecordBlurStepsCommandBuffer(r, viewport, command, weights, phase != RenderPhase::BlurAccumulateFirst);
             SubmitRecordedFrame(r, viewport, std::move(command), fast ? RenderPhase::BlurFast : RenderPhase::BlurAccumulate);
         }
         WaitForRender(r);
     };
 
-    auto timed = TimeDependentMeshes(r);
+    auto timed = settled ? std::vector<state::Entity>{} : TimeDependentMeshes(r);
     std::erase_if(timed, [&](state::Entity e) { return !r.any_of<EvaluatedMesh, graph::GraphPlacements>(e); });
+    // Bind the live scene throughout an aperture sweep. Only the small view records vary.
+    const bool stationary = settled || (timed.empty() && r.view<const PhysicsBodyHandle>().empty() && !r.Resources.get<const AnimationChanges>().SceneAnimated);
+    // Each output coalesces identical views independently. Distinct aperture positions can share a pose.
+    const auto append = [&](uint32_t i, const GpuBuffers::RenderPose *pose, bool same_pose, const ShutterGeometry *geometry = nullptr) {
+        for (auto &request : group) {
+            auto &[viewport, view, weights] = request;
+            auto sample = SampleView(r, request, i, count, seconds(i), stationary && !settled && !fast);
+            if (pose) pose->ApplyTo(sample, SceneOf(r, viewport));
+            if (geometry) sample.MeshRecordSlot = geometry->Records.Slot;
+            auto &ubo = r.edit<Viewport>(viewport).SceneViewUBO;
+            const auto previous = GpuBuffers::SceneViewUboOffset(weights.size());
+            if (same_pose && !weights.empty()) {
+                const auto &last = *reinterpret_cast<const SceneViewUBO *>(ubo.Contents().data() + previous);
+                if (stationary ? last.ViewProj == sample.ViewProj && last.CameraSlope == sample.CameraSlope && last.ClipPlaneOffset == sample.ClipPlaneOffset && last.ClipPlaneCount == sample.ClipPlaneCount :
+                                 std::ranges::equal(BytesOf(last), BytesOf(sample))) {
+                    const auto n = ++weights.back();
+                    if (last.Exposure != sample.Exposure) {
+                        const float gain = std::lerp(last.Exposure, sample.Exposure, 1.f / n);
+                        ubo.Update(BytesOf(gain), previous + offsetof(SceneViewUBO, Exposure));
+                    }
+                    continue;
+                }
+            }
+            weights.push_back(1);
+            ubo.Update(BytesOf(sample), GpuBuffers::SceneViewUboOffset(weights.size()));
+        }
+    };
+    if (!fast && stationary) {
+        for (uint32_t i = 0; i < count; ++i) append(i, nullptr, true);
+        return render(RenderPhase::BlurAccumulate);
+    }
     // A shutter sample may have its own connectivity, shading streams and placement blocks.
     // Publish one pose at a time, then restore the settled document before resolving overlays.
     if (!fast && !timed.empty()) {
@@ -421,10 +503,15 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         auto pin = session.History.Pin();
         auto workspace = session.Entities.Workspace.Pin();
         auto playback = std::exchange(session.PlaybackBase, std::nullopt);
-        for (uint32_t i = 0; i < count; ++i) {
-            evaluate_at(sample_time(i), EventPass::SampleGeometry);
-            render(i ? RenderPhase::BlurAccumulate : RenderPhase::BlurAccumulateFirst, i + 1);
-        }
+        if (lo == hi) {
+            evaluate_at(lo, EventPass::SampleGeometry);
+            for (uint32_t i = 0; i < count; ++i) append(i, nullptr, true);
+            render(RenderPhase::BlurAccumulateFirst);
+        } else
+            for (uint32_t i = 0; i < count; ++i) {
+                evaluate_at(sample_time(i), EventPass::SampleGeometry);
+                render(i ? RenderPhase::BlurAccumulate : RenderPhase::BlurAccumulateFirst, i + 1);
+            }
         const bool returning = std::exchange(session.Returning, true);
         if (auto result = session.History.Restore(pin); !result) action::Fail(r, result.error());
         session.Returning = returning;
@@ -436,101 +523,80 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         return render(RenderPhase::BlurResolve);
     }
     std::vector<ShutterGeometry> geometry;
-    geometry.reserve(count);
-    sample_weights.reserve(count);
-    buffers.BlurPoses.reserve(count);
+    const auto poses = !fast && lo == hi ? 1u : count;
+    buffers.BlurPoses.reserve(poses);
     const auto same_buffer = [](const mtl::Buffer &a, const mtl::Buffer &b) {
-        return a.UsedSize == b.UsedSize && (a.UsedSize == 0 || std::memcmp(a.Contents().data(), b.Contents().data(), a.UsedSize) == 0);
+        return std::ranges::equal(a.GetSpan<std::byte>(), b.GetSpan<std::byte>());
     };
-    for (uint32_t i = 0; i < count; ++i) {
+    const auto unchanged = [&](const GpuBuffers::RenderPose &pose) {
+        return same_buffer(pose.Transforms, buffers.Instances.TransformBuffer) &&
+            same_buffer(pose.ArmatureDeform, buffers.ArmatureDeformBuffer.Buffer) &&
+            same_buffer(pose.MorphWeights, buffers.MorphWeightBuffer.Buffer) &&
+            same_buffer(*pose.Materials, r.Resources.get<const MaterialRecords>()) &&
+            std::ranges::all_of(pose.Lights, [&](const auto &lights) { return same_buffer(lights.second, r.get<const SceneBuffers>(lights.first).Lights); });
+    };
+    size_t captured = 0;
+    for (uint32_t i = 0; i < poses; ++i) {
         const auto time = sample_time(i);
         evaluate_at(time, EventPass::Sample);
-        if (!fast && !sample_weights.empty()) {
-            const auto &previous = buffers.BlurPoses[sample_weights.size() - 1];
-            const auto previous_offset = GpuBuffers::SceneViewUboOffset(sample_weights.size());
-            const bool same_views = std::ranges::all_of(group, [&](state::Entity viewport) {
-                auto current_view = SceneViewOf(r, viewport, CurrentRenderView(r, viewport));
-                previous.ApplyTo(current_view, SceneOf(r, viewport));
-                const auto &previous_view = *reinterpret_cast<const SceneViewUBO *>(r.get<const Viewport>(viewport).SceneViewUBO.Contents().data() + previous_offset);
-                return std::memcmp(&previous_view, &current_view, sizeof(current_view)) == 0; // NOLINT(bugprone-suspicious-memory-comparison)
-            });
-            if (same_views &&
-                same_buffer(previous.Transforms, buffers.Instances.TransformBuffer) &&
-                same_buffer(previous.ArmatureDeform, buffers.ArmatureDeformBuffer.Buffer) &&
-                same_buffer(previous.MorphWeights, buffers.MorphWeightBuffer.Buffer) &&
-                same_buffer(*previous.Materials, r.Resources.get<const MaterialRecords>()) &&
-                std::ranges::all_of(previous.Lights, [&](const auto &lights) { return same_buffer(lights.second, r.get<const SceneBuffers>(lights.first).Lights); })) {
-                ++sample_weights.back();
-                continue;
-            }
+        const auto *previous = captured ? &buffers.BlurPoses[captured - 1] : nullptr;
+        if (!fast && previous && unchanged(*previous)) {
+            append(i, previous, true);
+            continue;
         }
-        const uint32_t instance = uint32_t(sample_weights.size()) + 1u;
-        if (buffers.BlurPoses.size() < instance) buffers.BlurPoses.emplace_back(buffers.Ctx);
-        auto &pose = buffers.BlurPoses[instance - 1u];
-        CaptureRenderPose(r, pose, instance > 1u ? &buffers.BlurPoses[instance - 2u] : nullptr);
+        if (captured == buffers.BlurPoses.size()) buffers.BlurPoses.emplace_back(buffers.Ctx);
+        auto &pose = buffers.BlurPoses[captured++];
+        CaptureRenderPose(r, pose, previous);
         if (!timed.empty() && !geometry.emplace_back(r, timed, time, pose.Transforms.GetMutableSpan<Affine>()).Compatible) {
             geometry.clear();
             restore_frame();
             schedule.Fast = false;
+            schedule.Count = MotionBlurSteps(group.front().View.Display);
             return RenderMotionBlurredFrames(r, schedule, group);
         }
-        for (const auto viewport : group) {
-            auto view = SceneViewOf(r, viewport, CurrentRenderView(r, viewport));
-            pose.ApplyTo(view, SceneOf(r, viewport));
-            if (!geometry.empty()) view.MeshRecordSlot = geometry.back().Records.Slot;
-            r.edit<Viewport>(viewport).SceneViewUBO.Update(BytesOf(view), GpuBuffers::SceneViewUboOffset(instance));
-        }
-        sample_weights.push_back(1u);
+        append(i, &pose, false, geometry.empty() ? nullptr : &geometry.back());
     }
+    // A zero-width shutter can still need multiple lens positions.
+    for (uint32_t i = poses; i < count; ++i) append(i, &buffers.BlurPoses.front(), true);
     restore_frame();
-    buffers.BlurPoses.erase(buffers.BlurPoses.begin() + sample_weights.size(), buffers.BlurPoses.end());
+    buffers.BlurPoses.erase(buffers.BlurPoses.begin() + captured, buffers.BlurPoses.end());
     render(fast ? RenderPhase::BlurFast : RenderPhase::BlurAccumulate);
 }
 } // namespace
 
 void SubmitViewports(state::Registry &r) {
     const profile::CpuScope scope{"SubmitViewports"};
-    std::vector<std::pair<state::Entity, RenderView>> displayed;
+    std::vector<std::pair<state::Entity, RenderView>> sharp;
+    std::map<BlurSchedule, std::vector<ViewRequest>> groups;
     for (const auto viewport : r.view<const Viewport>()) {
         if (!Displayed(r, viewport)) continue;
-        // Apply display changes on the next frame together with scene state updates.
-        if (const auto view = StepViewport(r, viewport); view.Display == FrameDisplay(r, viewport)) displayed.emplace_back(viewport, view);
-    }
-
-    std::vector<state::Entity> blurring;
-    for (const auto &[viewport, _] : displayed) {
-        auto &live = r.edit<Viewport>(viewport);
-        if (!ViewportImageReady(live)) continue;
-        if (MotionBlurActive(r, viewport)) {
-            if (live.RenderRequested) blurring.push_back(viewport);
-        } else if (BlurredPhase(live.RecordedPhase)) {
-            live.RenderRequested = true;
+        const auto view = StepViewport(r, viewport);
+        const auto &live = r.get<const Viewport>(viewport);
+        if (view.Display != FrameDisplay(r, viewport) || !ViewportImageReady(live)) continue;
+        if (const auto schedule = ScheduleOf(r, view); schedule.Count) {
+            if (live.RenderRequested) groups[schedule].push_back({viewport, view});
+            continue;
         }
+        const auto &ray = view.Display.RayTracing;
+        const bool accumulating = (ray.Enabled && ray.Denoise && live.Targets.RayTracing && live.Targets.RayTracing->Frames > 0 && live.Targets.RayTracing->Frames < std::clamp<uint32_t>(ray.RefinementFrames, 1, 4096)) ||
+            (live.Targets.Shadows && live.Targets.Shadows->Refining);
+        if (live.RenderRequested || BlurredPhase(live.RecordedPhase) || accumulating) sharp.push_back({viewport, view});
     }
-    if (!blurring.empty()) {
+    if (!groups.empty()) {
+        // Preserve pending requests on other views across temporary shutter evaluations.
         std::vector<std::tuple<state::Entity, bool, bool>> requests;
         for (const auto [viewport, live] : r.view<const Viewport>().each()) requests.emplace_back(viewport, live.RenderRequested, live.OcclusionStale);
-        for (auto remaining = blurring; !remaining.empty();) {
-            const auto schedule = ScheduleOf(r, remaining.front());
-            const auto shared = std::ranges::partition(remaining, [&](state::Entity viewport) { return ScheduleOf(r, viewport) != schedule; });
-            const std::vector<state::Entity> group{shared.begin(), shared.end()};
-            remaining.erase(shared.begin(), shared.end());
-            RenderMotionBlurredFrames(r, schedule, group);
-        }
+        for (auto &[schedule, group] : groups) RenderMotionBlurredFrames(r, schedule, group);
         for (const auto &[viewport, requested, stale] : requests) {
             auto &live = r.edit<Viewport>(viewport);
-            // Render blur using the requested display and resubmit on overflow.
-            const bool blurred = std::ranges::contains(blurring, viewport);
-            live.RenderRequested = (!blurred && requested) || ViewportOverflowed(live);
-            live.OcclusionStale = !blurred && stale;
+            live.RenderRequested = requested || ViewportOverflowed(live);
+            live.OcclusionStale = stale;
         }
-    }
-    std::vector<std::pair<state::Entity, RenderView>> sharp;
-    for (const auto &[viewport, view] : displayed) {
-        const auto &live = r.get<const Viewport>(viewport);
-        const bool accumulating = (view.Display.RayTracing.Enabled && view.Display.RayTracing.Denoise && live.Targets.RayTracing && live.Targets.RayTracing->Frames > 0 && live.Targets.RayTracing->Frames < std::clamp<uint32_t>(view.Display.RayTracing.RefinementFrames, 1, 4096)) ||
-            (live.Targets.Shadows && live.Targets.Shadows->Refining);
-        if ((live.RenderRequested || accumulating) && ViewportImageReady(live) && !MotionBlurActive(r, viewport)) sharp.emplace_back(viewport, view);
+        for (const auto &request : groups | std::views::values | std::views::join) {
+            auto &live = r.edit<Viewport>(request.Viewport);
+            live.RenderRequested = ViewportOverflowed(live);
+            live.OcclusionStale = false;
+        }
     }
     ReserveFrameScratch(r);
     for (const auto &[viewport, view] : sharp) SubmitFrame(r, viewport, view);
@@ -540,7 +606,7 @@ void SubmitViewports(state::Registry &r) {
 bool ViewportsRefining(const state::Registry &r) {
     return std::ranges::any_of(r.view<const Viewport>(), [&](state::Entity viewport) {
         const auto &live = r.get<const Viewport>(viewport);
-        return Displayed(r, viewport) && ViewportImageReady(live) && !MotionBlurActive(r, viewport) && live.Targets.Shadows && live.Targets.Shadows->Refining;
+        return Displayed(r, viewport) && ViewportImageReady(live) && live.Targets.Shadows && live.Targets.Shadows->Refining && !ScheduleOf(r, CurrentRenderView(r, viewport)).Count;
     });
 }
 
@@ -638,12 +704,8 @@ void AddDefaultSceneContent(state::Registry &r) {
     // Blender Z-up to MeshEditor Y-up is a -90° rotation about +X, mapping (x, y, z) to (x, z, -y).
     const auto to_y_up_pos = [](vec3 v) { return vec3{v.x, v.z, -v.y}; };
     const quat to_y_up_rot = AngleAxis(-std::numbers::pi_v<float> / 2.f, vec3{1, 0, 0});
-    // Match Blender glTF yvof_blender_to_gltf with horizontal fit when render aspect exceeds sensor aspect.
-    const float hfov = 2 * std::atan(SensorX / (2 * Lens));
-    const float yfov = 2 * std::atan(std::tan(hfov * 0.5) * RenderH / RenderW);
-
     ::AddLight(r, {.Name = "Light", .Transform = {.P = to_y_up_pos(LightLoc)}, .Select = MeshObjectCreateInfo::SelectBehavior::None});
-    ::AddCamera(r, {.Name = "Camera", .Transform = {.P = to_y_up_pos(CameraLoc), .R = to_y_up_rot * FromEulerAngles(CameraEulerXYZ)}, .Select = MeshObjectCreateInfo::SelectBehavior::None}, Perspective{.FieldOfViewRad = yfov, .FarClip = 1000, .NearClip = DefaultPerspectiveNearClip});
+    ::AddCamera(r, {.Name = "Camera", .Transform = {.P = to_y_up_pos(CameraLoc), .R = to_y_up_rot * FromEulerAngles(CameraEulerXYZ)}, .Select = MeshObjectCreateInfo::SelectBehavior::None}, CameraOptics{.Lens = Lens * .001f, .Horizontal = 0, .HalfHeight = SensorX * .0005f * RenderH / RenderW});
 }
 
 void DeinitViewport(state::Registry &r) {
@@ -671,9 +733,9 @@ void PresentViewport(state::Registry &r, state::Entity viewport) {
     ProcessComponentEvents(r, EventPass::Settle);
     const auto view = StepViewport(r, viewport);
     if (!ViewportImageReady(r.get<const Viewport>(viewport))) return;
-    if (MotionBlurActive(r, viewport)) {
-        const state::Entity group[]{viewport};
-        RenderMotionBlurredFrames(r, ScheduleOf(r, viewport), group);
+    if (const auto schedule = ScheduleOf(r, view); schedule.Count) {
+        ViewRequest group[]{{viewport, view}};
+        RenderMotionBlurredFrames(r, schedule, group);
     } else {
         SubmitFrame(r, viewport, view);
         WaitForRender(r);

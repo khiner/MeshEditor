@@ -31,6 +31,26 @@ struct SetProjection {
     bool Orthographic;
     Target Target{OnActive{}};
 };
+struct EditPlanes {
+    state::Entity Camera;
+    enum Kind : uint8_t { Set,
+                          Add,
+                          Remove,
+                          ToggleKey } Operation;
+    uint32_t Index{};
+    numeric::vec4 Value{};
+};
+struct AddOutput {
+    std::string Parent; // Empty for settings, otherwise link a new product to these settings.
+};
+struct EditOutput {
+    std::string Path;
+    bool Product;
+    std::unique_ptr<OutputDefinition> Value;
+};
+struct SetActiveOutput {
+    std::string Path;
+};
 struct Delete {};
 struct Duplicate {};
 struct DuplicateLinked {};
@@ -68,7 +88,6 @@ struct AddArmature {
 };
 struct AddCamera {
     std::unique_ptr<ObjectCreateInfo> Info;
-    std::optional<CameraLens> Props;
 };
 struct AddLight {
     std::unique_ptr<ObjectCreateInfo> Info;
@@ -119,7 +138,7 @@ using Action = std::variant<
     SetMaterialSlotSelection, SetMaterialAssignment,
     AddMaterial, AddImage,
     UpdateMaterial<float>, UpdateMaterial<vec2>, UpdateMaterial<vec3>, UpdateMaterial<vec4>, UpdateMaterial<uint16_t>, UpdateMaterial<uint32_t>, UpdateMaterial<MaterialAlphaMode>, UpdateMaterial<ThicknessShape>, UpdateMaterial<SurfaceModel>, UpdateMaterial<ColorChannel>,
-    SetLightType, SetSpotCone, SetProjection>;
+    SetLightType, SetSpotCone, SetProjection, EditPlanes, AddOutput, EditOutput, SetActiveOutput>;
 
 void Apply(state::Registry &, const Action &);
 // Copy both geometry graph and drawn record.

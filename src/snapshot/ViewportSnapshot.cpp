@@ -15,6 +15,9 @@
 #include "viewport/ViewportScene.h"
 
 namespace snapshot::detail {
+template<> struct NativeAllocation<ViewCameraState> {
+    static uint64_t Extra(const ViewCameraState &s) { return NativeExtra(s.Output); }
+};
 template<> ViewCameraState CopyNative(const ViewCameraState &source) {
     auto value = source;
     value.Active.StopMoving();

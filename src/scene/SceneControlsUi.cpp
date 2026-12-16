@@ -24,7 +24,6 @@
 #include "render/Image.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
-#include "scene/CameraLens.h"
 #include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
@@ -96,18 +95,120 @@ bool RenderCameraLensEditor(CameraLens &camera, float distance, float viewport_a
 }
 
 void RenderCameraLensFields(state::Registry &r, state::Entity entity, bool explicit_target) {
-    const auto *perspective = r.try_get<const Perspective>(entity);
-    int proj_i = perspective ? 0 : 1;
-    const char *const proj_names[]{"Perspective", "Orthographic"};
-    if (Combo("Projection", &proj_i, proj_names, IM_ARRAYSIZE(proj_names))) action::Emit(action::object::SetProjection{proj_i == 1, explicit_target ? action::Target{entity} : ui::TargetFromAlt()});
-    ui::Edit fields{r, entity};
-    if (perspective) {
-        RenderPerspectiveFields(fields, *perspective);
-        bool viewport_aspect = !perspective->HasAspectRatio();
-        if (Checkbox("Viewport aspect ratio", &viewport_aspect)) fields.Set<&Perspective::AspectRatio>(viewport_aspect ? 0.f : DefaultAspectRatio);
-        if (perspective->HasAspectRatio()) fields.Draw<&Perspective::AspectRatio>();
+    using C = CameraOptics;
+    const auto &camera = r.get<const C>(entity);
+    const auto projection = animation::ProjectionTarget();
+    {
+        ui::KeyTint tint{ui::QueryKey(r, entity, projection)};
+        int mode = int(camera.Parallel);
+        if (Combo("Projection", &mode, "Perspective\0Orthographic\0"))
+            action::Emit(action::object::SetProjection{mode == 1, explicit_target ? action::Target{entity} : ui::TargetFromAlt()});
+        ui::Describe("Projection", "Use perspective or parallel viewing rays. A projection key changes the projection without resizing the gate.");
+    }
+    ui::KeyDecorator(r, entity, projection);
+    ui::Edit fields{r, explicit_target ? std::optional{entity} : std::nullopt};
+    const auto scaled = [](const char *name, float factor, const char *format, float min = 0.f) {
+        return [=](const char *, float &v) {
+            float displayed = v * factor;
+            if (!DragFloat(name, &displayed, .05f, min, FLT_MAX, format, ImGuiSliderFlags_AlwaysClamp)) return false;
+            v = displayed / factor;
+            return true;
+        };
+    };
+    if (camera.Parallel) {
+        if (camera.Angular) fields.Draw<&C::Horizontal>("Aspect ratio");
+        else fields.Draw<&C::Horizontal>(scaled("X Mag", 1, "%.5g m", 1.e-8f));
+        fields.Draw<&C::HalfHeight>(scaled("Y Mag", 1, "%.5g m", 1.e-8f));
     } else {
-        RenderOrthographicFields(fields, r.get<const Orthographic>(entity));
+        fields.Draw<&C::Lens>([&](const char *, float &v) {
+            auto degrees = Degrees(camera.Angle());
+            if (!DragFloat("Field of view", &degrees, .1f, .001f, 179.999f, "%.3f°", ImGuiSliderFlags_AlwaysClamp)) return false;
+            v = camera.Angular ? Radians(degrees) : camera.HalfHeight / std::tan(Radians(degrees) * .5f);
+            return true;
+        });
+        bool automatic = !camera.Horizontal;
+        if (Checkbox("Viewport aspect ratio", &automatic)) fields.Set<&C::Horizontal>(automatic ? 0.f : camera.Angular ? DefaultAspectRatio :
+                                                                                                                         camera.HalfHeight * DefaultAspectRatio);
+        if (!automatic && camera.Angular) fields.Draw<&C::Horizontal>("Aspect ratio");
+    }
+    if (TreeNode("Lens")) {
+        fields.Draw<&C::Lens>([&](const char *, float &v) {
+            float f = camera.FocalLength();
+            if (!scaled("Focal length", 1000, "%.5g mm", .001f)("", f)) return false;
+            v = camera.Angular ? 2.f * std::atan(camera.HalfHeight / f) : f;
+            return true;
+        });
+        if (!camera.Parallel) {
+            if (camera.Horizontal) fields.Draw<&C::Horizontal>(scaled("Gate width", camera.Angular ? 2000 * camera.HalfHeight : 2000, "%.5g mm", .001f));
+            fields.Draw<&C::HalfHeight>(scaled("Gate height", 2000, "%.5g mm", .001f));
+        }
+        fields.Draw<&C::ShiftX>(scaled("Horizontal offset", 1000, "%.5g mm", -FLT_MAX));
+        fields.Draw<&C::ShiftY>(scaled("Vertical offset", 1000, "%.5g mm", -FLT_MAX));
+        TreePop();
+    }
+    if (TreeNode("Clipping")) {
+        fields.Draw<&C::NearClip>();
+        bool infinite = !std::isfinite(camera.FarClip);
+        if (Checkbox("Infinite far clip", &infinite)) fields.Set<&C::FarClip>(infinite ? std::numeric_limits<float>::infinity() : MaxFarClip);
+        if (!infinite) fields.Draw<&C::FarClip>();
+        const auto *planes = r.try_get<const CameraPlanes>(entity);
+        const double time = animation::CurrentSeconds(r);
+        using Edit = action::object::EditPlanes;
+        if (planes) {
+            const auto sample = planes->At(time);
+            for (uint32_t i = 0; i < sample.A.size(); ++i) {
+                PushID(int(i));
+                auto plane = sample[i];
+                ui::Gesture(DragFloat4("##plane", &plane.x, .01f), [&] { return Edit{entity, Edit::Set, i, plane}; });
+                ui::Describe("Clipping plane", "Camera-space normal X, Y, Z and distance in meters. Points on the negative side are clipped.");
+                SameLine();
+                if (ui::RemoveButton("Remove plane", "Remove this camera clipping plane.")) action::Emit(Edit{entity, Edit::Remove, i});
+                PopID();
+            }
+        }
+        if (Button("Add plane")) action::Emit(Edit{entity, Edit::Add});
+        if (planes) {
+            SameLine();
+            if (Button(planes->Keys.contains(time) ? "Remove plane key" : "Key planes")) action::Emit(Edit{entity, Edit::ToggleKey});
+        }
+        TreePop();
+    }
+    if (TreeNode("Focus")) {
+        fields.Draw<&C::FStop>();
+        fields.Draw<&C::FocusDistance>();
+        TextDisabled("Shift + Option + click in camera view to set focus.");
+        const auto targets = [&] {
+            std::vector<state::Entity> v{state::Null};
+            for (auto e : r.view<const ObjectKind>(state::Stored))
+                if (e != entity && !r.any_of<SubElementOf>(e)) v.push_back(e);
+            for (auto bone : r.view<const BoneIndex>(state::Stored)) v.push_back(bone);
+            return v;
+        };
+        const auto label = [&](auto e) {
+            if (e == state::Null) return std::string{"None"};
+            return r.valid(e) ? GetName(r, e) : std::string{"Missing"};
+        };
+        ui::ChoiceCombo("Focus target", camera.FocusTarget, targets, label, [&](auto e) { fields.Set<&C::FocusTarget>(e); });
+        ui::Describe("Focus target", "Track the depth of an object or bone. The distance above is used when the target is unavailable.");
+        auto target = camera;
+        target.FocusDistance = 0;
+        if (camera.FocusTarget != state::Null && FocusDepth(r, entity, target) <= 0) TextDisabled("Target missing or behind camera. Using focus distance.");
+        if (camera.FStop > 0 && FocusDepth(r, entity, camera) <= 0) TextDisabled("Set a positive focus distance to enable blur.");
+        TreePop();
+    }
+    if (TreeNode("Exposure")) {
+        fields.Draw<&C::Exposure>();
+        fields.Draw<&C::ISO>();
+        fields.Draw<&C::ExposureTime>();
+        fields.Draw<&C::ExposureFStop>();
+        fields.Draw<&C::Responsivity>();
+        TreePop();
+    }
+    if (TreeNode("Shutter")) {
+        fields.Draw<&C::Open>();
+        fields.Draw<&C::Close>();
+        if (camera.Close < camera.Open) TextDisabled("Shutter closes before opening. The image is black.");
+        TreePop();
     }
 }
 
@@ -728,12 +829,12 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
         }
     }
     RenderObjectVariants(r, active_entity, is_mesh_object || object_type == ObjectType::Empty);
-    if (HasLens(r, active_entity)) {
+    if (r.all_of<CameraOptics>(active_entity)) {
         if (CollapsingHeader("Camera")) {
             RenderCameraLensFields(r, active_entity, explicit_target);
             Separator();
             const auto viewport = FindActiveViewport(r);
-            if (r.get<const ViewCameraState>(viewport).LookThrough == active_entity) {
+            if (LookThroughCamera(r, viewport) == active_entity) {
                 if (Button("Exit camera view")) action::Emit(action::view::ExitLookThroughCamera{viewport});
             } else {
                 if (Button("Look through")) action::Emit(action::view::EnterLookThroughCamera{viewport});
@@ -890,6 +991,118 @@ void DrawObjectMenu(state::Registry &r) {
     if (item("Delete", CanDelete(r))) Delete(r);
 }
 
+namespace {
+void RenderOutputControls(state::Registry &r, state::Entity viewport) {
+    if (!CollapsingHeader("Camera outputs")) return;
+    if (Button("Add settings")) action::Emit(action::object::AddOutput{});
+    const auto *outputs = r.try_get<const RenderOutputs>(state::Document);
+    if (!outputs) return;
+    const auto &shown = r.get<const ViewCameraState>(viewport).Output;
+    if (!shown.Settings.empty()) {
+        SameLine();
+        if (Button("Exit output")) action::Emit(action::view::ExitLookThroughCamera{viewport});
+    }
+    const auto edit = [](const std::string &path, bool product, const OutputDefinition &def, auto change, action::Phase phase = action::Phase::Record) {
+        auto next = std::make_unique<OutputDefinition>(def);
+        change(*next);
+        action::Emit(action::object::EditOutput{path, product, std::move(next)}, phase);
+    };
+    const auto editor = [&](const OutputChoice &choice, const OutputDefinition &def) {
+        const bool product = !choice.Product.empty();
+        const auto resolved = ResolveOutput(r, choice);
+        const auto &f = def.Fields;
+        const auto update = [&](auto change, action::Phase phase = action::Phase::Record) {
+            edit(product ? choice.Product : choice.Settings, product, def, change, phase);
+        };
+        const auto camera = resolved.Fields.Camera;
+        const bool valid = resolved.Valid && camera != state::Null && r.all_of<CameraOptics>(camera);
+        BeginDisabled(!valid);
+        const bool preview = Button("Preview");
+        SameLine();
+        const bool exact = Button("Output size");
+        if (preview || exact) action::Emit(action::view::SetLookThroughCamera{viewport, camera, std::make_unique<OutputChoice>(choice.Settings, choice.Product, exact)});
+        ui::Describe("Output size", "Use this output's pixel dimensions for stills and recording. Exit output to resume viewport framing.");
+        EndDisabled();
+        if (!valid) TextDisabled("Choose a valid camera, resolution and window.");
+        else TextDisabled("%u × %u px", resolved.Extent.x, resolved.Extent.y);
+        const auto cameras = [&] {
+            std::vector<state::Entity> values{state::Null};
+            for (auto e : r.view<const CameraOptics>(state::Stored)) values.push_back(e);
+            return values;
+        };
+        const auto label = [&](auto e) {
+            if (e == state::Null) return std::string{product ? "Inherit" : "None"};
+            return r.valid(e) ? GetName(r, e) : std::string{"Missing"};
+        };
+        const auto set_camera = [&](auto e) {
+            update([&](auto &entry) {
+                entry.Fields.Camera = e;
+                entry.CameraPath.clear();
+                entry.ForwardedCamera.clear();
+            });
+        };
+        ui::ChoiceCombo("Camera", f.Camera, cameras, label, set_camera);
+        ui::Describe("Camera", "Products inherit the settings camera unless they select their own.");
+        const auto field = [&](auto member, const char *key, auto fallback, const char *help, auto draw) {
+            PushID(key);
+            auto value = (resolved.Fields.*member).value_or(fallback);
+            if (draw(value)) {
+                const auto assign = [&](auto &entry) {
+                    entry.Fields.*member = value;
+                    std::erase_if(entry.Blocks, [&](const auto &block) { return block.Name == key || (std::same_as<decltype(value), ShutterMode> && block.Name == "instantaneousShutter"); });
+                };
+                update(assign, IsItemActive() ? action::Phase::Stage : action::Phase::Record);
+            }
+            ui::Describe(key, help);
+            if (IsItemDeactivatedAfterEdit()) action::Commit();
+            if (f.*member) {
+                SameLine();
+                if (ui::RemoveButton("Clear override", "Resume the inherited setting or schema default.")) update([&](auto &entry) { (entry.Fields.*member).reset(); });
+            }
+            PopID();
+        };
+        field(&OutputFields::Resolution, "resolution", std::array{2048, 1080}, "Full frame in pixels before cropping or overscan.", [](auto &s) { return InputInt2("Resolution", s.data()); });
+        field(&OutputFields::PixelAspect, "pixelAspectRatio", 1.f, "Width of each pixel divided by its height.", [](float &v) { return DragFloat("Pixel aspect", &v, .01f, .001f, 100.f); });
+        field(&OutputFields::Policy, "aspectRatioConformPolicy", Conform::Expand, "Fit the camera gate to the output by adjusting its width, height or pixel aspect.", [](auto &v) {
+            int k = int(v);
+            if (!Combo("Conform", &k, "Expand\0Crop\0Adjust width\0Adjust height\0Adjust pixel aspect\0")) return false;
+            v = Conform(k);
+            return true;
+        });
+        field(&OutputFields::Window, "dataWindowNDC", vec4{0, 0, 1, 1}, "Left, bottom, right and top in full-frame coordinates. Values outside zero to one include overscan.", [](vec4 &w) { return DragFloat4("Data window", &w.x, .005f); });
+        field(&OutputFields::Shutter, "disableMotionBlur", ShutterMode::Camera, "Integrate the camera interval or capture one instant at the current frame or shutter opening.", [](auto &v) {
+            int k = int(v);
+            if (!Combo("Shutter", &k, "Camera\0Current frame\0At open\0")) return false;
+            v = ShutterMode(k);
+            return true;
+        });
+        field(&OutputFields::DisableDof, "disableDepthOfField", false, "Keep the entire shot sharp without changing the camera aperture.", [](bool &v) { return Checkbox("Disable depth of field", &v); });
+    };
+    for (const auto &[name, settings] : outputs->Settings) {
+        if (!TreeNode(name.c_str())) continue;
+        bool active = outputs->Active == name;
+        if (Checkbox("Active on export", &active)) action::Emit(action::object::SetActiveOutput{active ? name : ""});
+        editor({name}, settings);
+        for (const auto &path : settings.Products) {
+            if (!TreeNode(path.c_str())) continue;
+            if (auto it = outputs->Products.find(path); it != outputs->Products.end()) editor({name, path}, it->second);
+            else TextDisabled("Missing product %s", path.c_str());
+            if (Button("Unlink product")) edit(name, false, settings, [&](auto &s) { std::erase(s.Products, path); });
+            TreePop();
+        }
+        if (Button("Add product")) action::Emit(action::object::AddOutput{name});
+        SameLine();
+        if (BeginCombo("##link", "Link product")) {
+            for (const auto &path : outputs->Products | std::views::keys)
+                if (!std::ranges::contains(settings.Products, path) && Selectable(path.c_str()))
+                    edit(name, false, settings, [&](auto &s) { s.Products.push_back(path); });
+            EndCombo();
+        }
+        TreePop();
+    }
+}
+} // namespace
+
 void RenderControls(state::Registry &r) {
     if (BeginTabBar("Scene controls")) {
         if (BeginTabItem("Scene")) {
@@ -908,6 +1121,7 @@ void RenderControls(state::Registry &r) {
             if (r.view<const Viewport>().size() > 1) Text("Active viewport: %s", GetName(r, viewport).c_str());
             if (WorkbenchShading(settings.ViewportShading)) TextWrapped("Use Material Preview or Rendered shading to see ray tracing and shadows.");
 
+            RenderOutputControls(r, viewport);
             auto rays = f.Sub<&ViewportDisplay::RayTracing>();
             rays.Draw<&RayTracingSettings::Enabled>("##RayTracing");
             SameLine();
@@ -930,6 +1144,7 @@ void RenderControls(state::Registry &r) {
                 TreePop();
             }
 
+            f.Draw<&ViewportDisplay::SampleCamera>();
             if (bool enabled = settings.MotionBlur.has_value(); Checkbox("##MotionBlur", &enabled)) {
                 f.Set<&ViewportDisplay::MotionBlur>(enabled ? std::optional{MotionBlur{}} : std::optional<MotionBlur>{});
             }

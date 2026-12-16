@@ -28,7 +28,7 @@ inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view
     // Stop tracing sized and area lights after the final refinement sample.
     const bool sample = !filter || view.ShadowSampleWeight > 0.0f;
     float2 shadow_noise{};
-    if (shadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(view)) shadow_noise = ctx.LightLut.read(uint2(ctx.In.Position.xy) % 64u, 0u).xy;
+    if (shadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(view)) shadow_noise = ctx.LightLut.read(NoisePixel(view, uint2(ctx.In.Position.xy)), 0u).xy;
     uint rng = 0u;
     float3 direct(0), shadowed(0), unshadowed(0);
     ForEachLight(scene, view, ctx, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
@@ -112,7 +112,7 @@ kernel void PbrTransparentShade(uint entry [[thread_position_in_grid]], SCENE_AR
     const float2 pixel = float2(FragmentPixel(view, listed[2])) + 0.5f;
     const DecodedSurface decoded = DecodeVisibilityId(listed[0], pixel, bindless, view, theme, workspace, pc, true, ShadedUvSets);
     float4 color(0.0f);
-    if (decoded.Valid) {
+    if (decoded.Valid && !CameraClipped(Scene{bindless, view, theme, workspace}, decoded.V.WorldPosition)) {
         PbrSampledLight sampled;
         float3 normal;
         const uint pattern_word = EnablePatterns && decoded.Topology == uint(MeshPrimitiveTopology::Triangle) ? PatternFragmentWord(view, entry) : 0u;

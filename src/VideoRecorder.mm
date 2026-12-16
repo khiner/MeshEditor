@@ -10,6 +10,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 
+#include <cmath>
 #include <deque>
 #include <fstream>
 #include <mutex>
@@ -114,7 +115,7 @@ struct VideoRecorder::Encoder {
         if (AudioFormat) CFRelease(AudioFormat);
     }
 
-    std::string Open(mtl::Extent2D extent) {
+    std::string Open(mtl::Extent2D extent, float pixel_aspect) {
         NSDictionary *source = @{
             (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange),
             (id)kCVPixelBufferWidthKey : @(extent.Width),
@@ -131,6 +132,14 @@ struct VideoRecorder::Encoder {
         };
         if (const auto status = VTCompressionSessionCreate(nullptr, int32_t(extent.Width), int32_t(extent.Height), kCMVideoCodecType_HEVC, nullptr, (__bridge CFDictionaryRef)source, nullptr, output, this, &Session); status != noErr) {
             return std::format("VTCompressionSessionCreate returned {}", status);
+        }
+        if (std::abs(pixel_aspect - 1) > 1e-6f) {
+            const int y = int(60000 / std::max(1.f, pixel_aspect));
+            const int x = int(std::round(y * pixel_aspect));
+            NSDictionary *ratio = @{(id)kCMFormatDescriptionKey_PixelAspectRatioHorizontalSpacing : @(x),
+                                    (id)kCMFormatDescriptionKey_PixelAspectRatioVerticalSpacing : @(y)};
+            if (!x || !y || VTSessionSetProperty(Session, kVTCompressionPropertyKey_PixelAspectRatio, (__bridge CFDictionaryRef)ratio) != noErr)
+                return "the encoder cannot store the requested pixel aspect ratio";
         }
         // At the faster preset, quality 0.75 matches full-chroma x264 CRF 10 error with smaller files.
         // Disable lookahead to make encoding independent of frame arrival times.
@@ -236,7 +245,7 @@ struct VideoRecorder::Encoder {
 VideoRecorder::VideoRecorder(
     const mtl::Context &ctx, const mtl::ComputePipeline &yuv,
     const std::filesystem::path &output_path, uint32_t x, uint32_t y, mtl::Extent2D extent, int fps,
-    uint32_t audio_sample_rate
+    uint32_t audio_sample_rate, float pixel_aspect
 ) : Ctx{&ctx}, Yuv{&yuv}, OffsetX{x}, OffsetY{y}, Ex{extent.Width & ~1u, extent.Height}, FinalPath{output_path} {
     if (output_path.extension() == ".wav") {
         if (audio_sample_rate == 0) {
@@ -262,7 +271,7 @@ VideoRecorder::VideoRecorder(
     Video->Path = output_path;
     Video->Fps = fps;
     Video->SampleRate = audio_sample_rate;
-    if (const auto error = Video->Open(Ex); !error.empty()) {
+    if (const auto error = Video->Open(Ex, pixel_aspect); !error.empty()) {
         Fail("could not open the encoder for {}: {}", output_path.string(), error);
         Video.reset();
     }

@@ -1,4 +1,5 @@
 #pragma once
+#include "SceneUBO.metal"
 #include "TiledAlpha.h"
 #include "VisibilityDecode.metal"
 
@@ -38,15 +39,16 @@ inline uint CoveredMeshletSlot(
     const bool transmission_mask = transmission && material.Unlit == 0u &&
         material.Transmission.Factor > 0.0f;
     const bool point_coverage = topology == uint(MeshPrimitiveTopology::Point);
-    if (!alpha_mask && !transmission_mask && !point_coverage) return resolved.Draw.FirstInstance;
+    if (!view.ClipPlaneCount && !alpha_mask && !transmission_mask && !point_coverage) return resolved.Draw.FirstInstance;
     // A blended triangle without an opacity texture or corner colors has its material's alpha everywhere.
-    if (material.AlphaMode == MaterialAlphaMode::Blend && alpha_mask && !transmission_mask && topology == uint(MeshPrimitiveTopology::Triangle) &&
+    if (!view.ClipPlaneCount && material.AlphaMode == MaterialAlphaMode::Blend && alpha_mask && !transmission_mask && topology == uint(MeshPrimitiveTopology::Triangle) &&
         material.OpacityTexture.Texture.Slot == InvalidSlot && resolved.Draw.CornerColor.Slot == InvalidSlot) {
         if (material.BaseColorFactor.a <= 0.0f) discard_fragment();
         return resolved.Draw.FirstInstance;
     }
 
     const VisibilityCoverageValues coverage = DecodeVisibilityCoverage(scene, resolved, pixel, view);
+    if (CameraClipped(scene, coverage.WorldPosition)) discard_fragment();
     if (resolved.Draw.PointData.Slot != InvalidSlot) {
         if (coverage.Depth < 0.f) discard_fragment();
         position.z = coverage.Depth;

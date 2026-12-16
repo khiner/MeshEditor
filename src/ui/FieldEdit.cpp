@@ -24,8 +24,7 @@ void FieldPromotionMenu(const state::Registry &r, const graph::PromotedField &fi
 
 std::optional<animation::ChannelState> QueryKey(const state::Registry &r, state::Entity entity, const ChannelTarget &target) {
     if (!r.all_of<Animations>(state::Document) || entity == state::Null) return {};
-    std::vector<float> value(target.Count);
-    if (value.empty() || !animation::ReadField(r, entity, target, value)) return {};
+    if (!animation::FieldData(r, entity, target)) return {};
     return animation::QueryChannel(r, {entity, target}, animation::CurrentSeconds(r));
 }
 

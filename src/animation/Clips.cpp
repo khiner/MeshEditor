@@ -106,8 +106,8 @@ bool Sample(const AnimationChannel &ch, double time, const std::vector<T> &data,
 }
 } // namespace
 void EvaluateChannel(const AnimationChannel &ch, double seconds, std::span<float> out) {
-    if (ch.Wide.empty()) Sample(ch, seconds, ch.Values, out);
-    else Sample(ch, seconds, ch.Wide, out);
+    const bool valid = ch.Wide.empty() ? Sample(ch, seconds, ch.Values, out) : Sample(ch, seconds, ch.Wide, out);
+    if (!valid && ch.Rest.size() == out.size()) std::ranges::copy(ch.Rest, out.begin());
 }
 bool SampleOperation(const AnimationChannel &ch, double seconds, std::span<double> out) {
     return ch.Wide.empty() ? Sample(ch, seconds, ch.Values, out) : Sample(ch, seconds, ch.Wide, out);

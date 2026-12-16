@@ -60,14 +60,31 @@ using numeric::Min;
 
 using namespace ImGui;
 
+rect ViewportImageRect(const state::Registry &r, state::Entity viewport) {
+    const auto extent = r.get<const ViewportPanel>(viewport).Extent;
+    const vec2 full{float(extent.x), float(extent.y)};
+    auto size = full;
+    if (const auto output = OutputOf(r, viewport); output.Exact) {
+        const float aspect = AspectRatio(LookThroughLens(r, viewport, output));
+        size = {std::min(full.x, full.y * aspect), std::min(full.y, full.x / aspect)};
+    }
+    return {std::bit_cast<vec2>(GetCursorScreenPos()) + (full - size) * .5f, size};
+}
+
 namespace {
+// The image rectangle already accounts for non-square output pixels.
+ViewCamera DisplayCamera(const state::Registry &r, state::Entity viewport) {
+    auto camera = ViewCameraOf(r, viewport);
+    camera.PixelAspect = 1;
+    return camera;
+}
 constexpr vec2 ToVec2(ImVec2 v) { return std::bit_cast<vec2>(v); }
 constexpr float WheelOrbitRadPerUnit{0.05f}, WheelZoomStep{1.04f};
 
-std::optional<std::pair<vec2, vec2>> ComputeBoxSelect(vec2 start, vec2 end, vec2 window_pos, uvec2 logical_extent) {
+std::optional<std::pair<vec2, vec2>> ComputeBoxSelect(vec2 start, vec2 end, rect image) {
     static constexpr float DragThresholdSq{2 * 2};
     if (Distance2(start, end) <= DragThresholdSq) return {};
-    const vec2 logical_size{float(logical_extent.x), float(logical_extent.y)};
+    const auto [window_pos, logical_size] = image;
     const auto local_min = Max(Min(start, end) - window_pos, vec2{0});
     const auto local_max = Min(Max(start, end) - window_pos, logical_size);
     if (local_min.x > local_max.x || local_min.y > local_max.y) return {};
@@ -119,21 +136,19 @@ vec2 ScreenPx(const mat4 &vp, const rect &viewport_rect, vec3 p) {
 }
 
 vec2 ToViewFraction(const state::Registry &r, vec2 screen_px) {
-    const auto logical = r.get<const ViewportPanel>(FindActiveViewport(r)).Extent;
-    const auto local = screen_px - ToVec2(GetCursorScreenPos());
-    return Clamp(vec2{local.x / float(std::max(logical.x, 1u)), local.y / float(std::max(logical.y, 1u))}, vec2{0}, vec2{1});
+    const auto image = ViewportImageRect(r, FindActiveViewport(r));
+    return Clamp((screen_px - image.pos) / Max(image.size, vec2{1}), vec2{0}, vec2{1});
 }
 vec2 ToRenderPx(const state::Registry &r, vec2 screen_px) {
     const auto viewport = FindActiveViewport(r);
-    const auto logical = r.get<const ViewportPanel>(viewport).Extent;
-    const auto render_extent = RenderExtentPx(r, viewport);
-    const vec2 scale{logical.x > 0u ? float(render_extent.x) / float(logical.x) : 1.f, logical.y > 0u ? float(render_extent.y) / float(logical.y) : 1.f};
-    return (screen_px - ToVec2(GetCursorScreenPos())) * scale;
+    const auto image = ViewportImageRect(r, viewport);
+    const auto extent = RenderExtentPx(r, viewport);
+    return (screen_px - image.pos) * vec2{float(extent.x), float(extent.y)} / Max(image.size, vec2{1});
 }
 
 void BeginMeshDrag(state::Registry &r, FrameState &frame, MeshOperatorDrag::Op op) {
-    const rect viewport_rect{ToVec2(GetWindowPos()), ToVec2(GetContentRegionAvail())};
-    const auto camera = ViewCameraOf(r, FindActiveViewport(r));
+    const auto viewport_rect = ViewportImageRect(r, FindActiveViewport(r));
+    const auto camera = DisplayCamera(r, FindActiveViewport(r));
     const auto vp = camera.Projection(viewport_rect.size.x / viewport_rect.size.y) * camera.View();
     const auto center = EditSelectionCenter(r);
     const auto center_px = ScreenPx(vp, viewport_rect, center);
@@ -172,8 +187,8 @@ void BeginLoopSlide(state::Registry &r, FrameState &frame, ElementHit hit) {
     const auto ends = SelectedEdgeFacts(meshes, pipelines, id, edge, {}).front();
     const auto ends_at = VertexPositions(meshes, id, std::array{ends.From, ends.To});
     const auto from = ends_at[0], to = ends_at[1];
-    const rect viewport_rect{ToVec2(GetWindowPos()), ToVec2(GetContentRegionAvail())};
-    const auto camera = ViewCameraOf(r, FindActiveViewport(r));
+    const auto viewport_rect = ViewportImageRect(r, FindActiveViewport(r));
+    const auto camera = DisplayCamera(r, FindActiveViewport(r));
     const auto vp = camera.Projection(viewport_rect.size.x / viewport_rect.size.y) * camera.View();
     const auto &world = *WorldTransformOf(r, primary->second);
     const auto rail = .5f * (ScreenPx(vp, viewport_rect, TransformPoint(world, to)) - ScreenPx(vp, viewport_rect, TransformPoint(world, from)));
@@ -770,7 +785,7 @@ void Interact(state::Registry &r, FrameState &frame) {
             frame.BoxDrag = BoxSelectDrag{ToVec2(GetMousePos()), ToVec2(GetMousePos()), IsKeyDown(ImGuiMod_Shift), {}};
         } else if (IsMouseDown(ImGuiMouseButton_Left) && frame.BoxDrag) {
             frame.BoxDrag->End = ToVec2(GetMousePos());
-            if (const auto box = ComputeBoxSelect(frame.BoxDrag->Start, frame.BoxDrag->End, ToVec2(GetCursorScreenPos()), logical_extent);
+            if (const auto box = ComputeBoxSelect(frame.BoxDrag->Start, frame.BoxDrag->End, ViewportImageRect(r, viewport));
                 box && frame.BoxDrag->Emitted != std::pair{*box, selection_view}) {
                 frame.BoxDrag->Emitted = {*box, selection_view};
                 action::Emit(action::selection::ApplyBoxSelect{.Box = *box, .Additive = frame.BoxDrag->Additive}, action::Phase::Stage);
@@ -783,12 +798,23 @@ void Interact(state::Registry &r, FrameState &frame) {
     }
 
     const auto mouse_pos_render = ToRenderPx(r, ToVec2(GetMousePos()));
+    if (ExactOutput(r, viewport) && (mouse_pos_render.x < 0 || mouse_pos_render.y < 0 || mouse_pos_render.x >= render_extent.x || mouse_pos_render.y >= render_extent.y)) return;
     const float max_x = float(std::max(render_extent.x, 1u) - 1u);
     const float max_y = float(std::max(render_extent.y, 1u) - 1u);
     // ImGui's origin and the picking pass's pixel rows both start at the top left.
     const uvec2 mouse_px{Clamp(mouse_pos_render.x, 0.0f, max_x), Clamp(mouse_pos_render.y, 0.0f, max_y)};
     const auto mouse = ToViewFraction(r, ToVec2(GetMousePos()));
     const auto pick_px = SelectionPixel(selection_view.Extent, mouse);
+    if (io.KeyShift && io.KeyAlt && IsMouseClicked(ImGuiMouseButton_Left)) {
+        if (auto e = LookThroughCamera(r, viewport); e != state::Null && !state::IsDerived(e)) {
+            PrepareSelectionViewport(r, viewport);
+            if (auto depth = PickFocus(r, viewport, pick_px)) {
+                action::Emit(action::UpdateOf<&CameraOptics::FocusDistance>(e, *depth));
+                if (r.get<const CameraOptics>(e).FocusTarget != state::Null) action::Emit(action::UpdateOf<&CameraOptics::FocusTarget>(e, state::Null));
+            }
+            return;
+        }
+    }
 
     if (interaction_mode == InteractionMode::Excite) {
         if (IsMouseClicked(ImGuiMouseButton_Left)) {
@@ -824,7 +850,7 @@ void Interact(state::Registry &r, FrameState &frame) {
 
 void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewport, bool active) {
     const auto &icons = r.Resources.get<const ViewportIcons>();
-    const rect viewport_rect{ToVec2(GetWindowPos()), ToVec2(GetContentRegionAvail())};
+    const auto viewport_rect = ViewportImageRect(r, viewport);
     const bool active_transform = r.get<const GizmoInteraction>(state::Document).IsUsing();
     static constexpr float OrientationGizmoSize{84};
     const auto &interface_theme = r.get<const InterfaceTheme>(state::Document);
@@ -835,8 +861,8 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
     if (active && !IsMouseDown(ImGuiMouseButton_Left)) frame.OverlayControlsHovered = false;
     const bool any_popup_open = IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
     const float header_padding = overlay_corner_gap * 0.5f;
-    const auto header_min = std::bit_cast<ImVec2>(viewport_rect.pos) + GetWindowContentRegionMin();
-    const ImVec2 header_max{viewport_rect.pos.x + GetWindowContentRegionMax().x, header_min.y + header_button_size.y + overlay_corner_gap};
+    const auto header_min = GetWindowPos() + GetWindowContentRegionMin();
+    const ImVec2 header_max{GetWindowPos().x + GetWindowContentRegionMax().x, header_min.y + header_button_size.y + overlay_corner_gap};
     const float below_header = header_max.y + overlay_corner_gap;
     const auto scope = ScopeOf(r);
     GetWindowDrawList()->AddRectFilled(header_min, header_max, IM_COL32(0x30, 0x30, 0x30, 0xb3));
@@ -1246,7 +1272,7 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
     }
     Unindent(text_indent);
     SetCursorScreenPos(saved_cursor);
-    const auto camera = ViewCameraOf(r, viewport);
+    const auto camera = DisplayCamera(r, viewport);
     {
         const vec2 pos{header_max.x - OrientationGizmoSize - overlay_corner_gap, below_header};
         const auto axes = colors::MakeAxes(r.get<const ViewportTheme>(state::Document).AxisColors);
@@ -1317,8 +1343,8 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
 }
 
 void DrawOverlay(state::Registry &r, FrameState &frame, state::Entity viewport, bool active) {
-    const rect viewport_rect{ToVec2(GetWindowPos()), ToVec2(GetContentRegionAvail())};
-    const auto camera = ViewCameraOf(r, viewport);
+    const auto viewport_rect = ViewportImageRect(r, viewport);
+    const auto camera = DisplayCamera(r, viewport);
 
     {
         const auto axes = colors::MakeAxes(r.get<const ViewportTheme>(state::Document).AxisColors);
@@ -1350,8 +1376,8 @@ void DrawOverlay(state::Registry &r, FrameState &frame, state::Entity viewport, 
         }
     }
 
-    if (const auto look_through_entity = LookThroughCamera(r, viewport); look_through_entity != state::Null && !camera.IsAnimating()) {
-        const float cam_aspect = AspectRatio(LookThroughLens(r, viewport, look_through_entity));
+    if (const auto output = OutputOf(r, viewport); output.Fields.Camera != state::Null && !output.Exact && !camera.IsAnimating()) {
+        const float cam_aspect = AspectRatio(LookThroughLens(r, viewport, output));
         const auto frame_size = vec2{viewport_rect.size.y * cam_aspect, viewport_rect.size.y} * LookThroughFrameRatio(cam_aspect, viewport_rect.size.x / viewport_rect.size.y);
         const vec2 vp_center = viewport_rect.pos + viewport_rect.size * 0.5f;
         const vec2 fmin = vp_center - frame_size * 0.5f, fmax = vp_center + frame_size * 0.5f;

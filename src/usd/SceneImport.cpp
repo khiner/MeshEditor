@@ -34,7 +34,6 @@
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"
 #include "render/Textures.h"
-#include "scene/CameraLens.h"
 #include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
@@ -594,8 +593,9 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     std::vector<state::Entity> objects(scene.Nodes.size(), state::Null), subgraphs(scene.Prototypes.size(), state::Null);
     state::Entity first_camera = state::Null;
     std::map<std::string, std::pair<state::Entity, uint32_t>> shape_sources;
+    std::map<std::string_view, state::Entity> cameras;
     const auto create = [&](uint32_t n) {
-        const auto &node = scene.Nodes[n];
+        auto &node = scene.Nodes[n];
         if (node.Dropped) return;
         if (splice && n == splice->Root) {
             const auto e = objects[n] = splice->Existing;
@@ -634,8 +634,10 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
                 r.emplace_or_replace<MeshMaterialAssignment>(mesh_entity, 0u, material);
                 if (!node.GeometrySource.empty()) shape_sources.emplace(node.GeometrySource, std::pair{mesh_entity, n});
             }
-        } else if (const auto *camera = std::get_if<CameraLens>(&node.Content)) {
-            e = AddCamera(r, info, *camera);
+        } else if (auto *camera = std::get_if<SceneCamera>(&node.Content)) {
+            e = AddCamera(r, info, camera->Optics);
+            if (!splice) cameras.emplace(node.Path, e);
+            if (camera->Planes) r.store<CameraPlanes>(e, std::move(*camera->Planes));
             if (first_camera == state::Null && node.Prototype == NoIndex) first_camera = e;
         } else if (const auto *light = std::get_if<Light>(&node.Content)) {
             e = AddLight(r, info, light->Value);
@@ -779,6 +781,77 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         SelectLoadedObjects(r, loaded);
     }
     ImportAudio(r, scene, objects, loader.Context);
+    if (!splice) {
+        RenderOutputs outputs;
+        outputs.Active = MetadataToken(Root(stage), "renderSettingsPrimPath").value_or("");
+        for (size_t i = 0; i < objects.size(); ++i) {
+            if (objects[i] == state::Null) continue;
+            auto *saved = r.try_get<const KeptPrims>(objects[i]);
+            if (!saved) continue;
+            for (const auto &[path, kept] : saved->Prims) {
+                const bool settings = kept.Type == "RenderSettings";
+                if (!settings && kept.Type != "RenderProduct") continue;
+                auto p = PrimAt(stage, path);
+                if (!p) continue;
+                auto &out = (settings ? outputs.Settings : outputs.Products)[path];
+                auto &fields = out.Fields;
+                auto &properties = r.edit<KeptPrims>(objects[i]).Prims.at(path).Properties;
+                const auto read = [&]<class T>(const char *key) -> std::optional<T> {
+                    auto a = AttributeOf(*p, key);
+                    if (!a || !usd_has_default(a->Owner->Handle.get(), a->Index)) return {};
+                    auto value = Get<T>(*a);
+                    if (!value) out.Blocks.emplace_back(key, TypeName(*a));
+                    properties.erase(key);
+                    return value;
+                };
+                fields.Resolution = read.template operator()<Int2>("resolution");
+                fields.PixelAspect = read.template operator()<float>("pixelAspectRatio");
+                if (auto window = read.template operator()<Float4>("dataWindowNDC")) fields.Window = vec4{(*window)[0], (*window)[1], (*window)[2], (*window)[3]};
+                if (auto policy = read.template operator()<Token>("aspectRatioConformPolicy")) {
+                    for (size_t k = 0; k < ConformNames.size(); ++k)
+                        if (ConformNames[k] == policy->Text) fields.Policy = Conform(k);
+                }
+                fields.DisableDof = read.template operator()<bool>("disableDepthOfField");
+                auto motion = read.template operator()<bool>("disableMotionBlur");
+                auto instant = read.template operator()<bool>("instantaneousShutter");
+                if (motion) fields.Shutter = *motion ? ShutterMode::Current : ShutterMode::Camera;
+                else if (instant) fields.Shutter = *instant ? ShutterMode::Open : ShutterMode::Camera;
+                const auto targets = [&](const char *name) {
+                    std::vector<std::string> paths;
+                    std::set<std::string> visiting;
+                    const auto append = [&](this auto &&self, const std::string &target) -> void {
+                        const auto dot = target.find('.');
+                        if (dot == std::string::npos) {
+                            if (!std::ranges::contains(paths, target)) paths.push_back(target);
+                            return;
+                        }
+                        if (!visiting.insert(target).second) return;
+                        if (auto parent = PrimAt(stage, target.substr(0, dot)))
+                            if (auto rel = RelationshipOf(*parent, target.substr(dot + 1)))
+                                for (const auto &next : Targets(*rel)) self(next);
+                        visiting.erase(target);
+                    };
+                    if (auto rel = RelationshipOf(*p, name)) {
+                        auto direct = Targets(*rel);
+                        for (const auto &target : direct) append(target);
+                        if (std::string_view(name) == "products") {
+                            if (direct != paths) out.ForwardedProducts = std::move(direct);
+                        } else if (!direct.empty()) {
+                            out.CameraPath = paths.size() == 1 ? paths.front() : direct.front();
+                            if (direct != paths) out.ForwardedCamera = direct.front();
+                        }
+                    }
+                    properties.erase(name);
+                    return paths;
+                };
+                if (settings) out.Products = targets("products");
+                if (auto paths = targets("camera"); paths.size() == 1) {
+                    if (auto c = cameras.find(paths.front()); c != cameras.end()) fields.Camera = c->second;
+                }
+            }
+        }
+        if (!outputs.Settings.empty() || !outputs.Products.empty() || !outputs.Active.empty()) r.emplace_or_replace<RenderOutputs>(state::Document, std::move(outputs));
+    }
     std::map<state::Entity, ObjectMaterialVariants> object_materials;
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         const auto &node = scene.Nodes[n];
@@ -1290,7 +1363,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
     for (const auto &[frame, parent] : retained) {
         if (const auto to = moved.find(parent); to != moved.end()) SetParent(r, frame, to->second);
     }
-    Repoint<LightLinks, ObjectMaterialVariants, BoneConstraints, TriggerNodes, CollisionExclusions, PhysicsJoint, ViewCameraState>(r, moved);
+    Repoint<CameraOptics, RenderOutputs, LightLinks, ObjectMaterialVariants, BoneConstraints, TriggerNodes, CollisionExclusions, PhysicsJoint, ViewCameraState>(r, moved);
     const auto current = moved.find(owner);
     return current == moved.end() ? state::Null : current->second;
 }

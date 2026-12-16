@@ -31,12 +31,7 @@ void EvaluateOwners(state::Registry &r, double seconds, bool all, bool fields) {
         const auto *pending = r.try_get<const UnkeyedPose>(entity);
         const auto pose = EvaluatePose(transform, channels, seconds, pending);
         if (fields && !state::IsDerived(entity))
-            for (const auto &channel : channels) {
-                if (channel.Target.Component == state::Key<PosedLocal>()) continue;
-                value.resize(channel.Target.Count);
-                EvaluateChannel(channel, seconds, value);
-                WriteField(r, entity, channel.Target, value);
-            }
+            for (const auto &channel : channels) WriteField(r, entity, channel, seconds, &value);
         if (auto *stack = state::IsDerived(entity) ? nullptr : r.try_get<const TransformStack>(entity))
             r.replace_if_changed(entity, EvaluateStack(*stack, channels, seconds, pending));
         else r.remove<StackPose>(entity);

@@ -138,17 +138,11 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
     };
     const auto target_of = [&](state::Entity e, ChannelField field) -> ChannelTarget {
         using animation::Target;
-        const bool orthographic = r.all_of<Orthographic>(e);
         switch (field) {
             case ChannelField::Translation: return animation::TransformTargets(r, e)[0];
             case ChannelField::Rotation: return animation::TransformTargets(r, e)[1];
             case ChannelField::Scale: return animation::TransformTargets(r, e)[2];
             case ChannelField::Visible: return {state::Key<Visibility>(), offsetof(Visibility, Visible), 1, ValueKind::Bool};
-            case ChannelField::FieldOfView: return Target<&Perspective::FieldOfViewRad>();
-            case ChannelField::AspectRatio: return Target<&Perspective::AspectRatio>();
-            case ChannelField::NearClip: return orthographic ? Target<&Orthographic::NearClip>() : Target<&Perspective::NearClip>();
-            case ChannelField::FarClip: return orthographic ? Target<&Orthographic::FarClip>() : Target<&Perspective::FarClip>();
-            case ChannelField::Magnification: return Target<&Orthographic::Mag>();
             case ChannelField::Color: return Target<&SceneLight::Color>();
             case ChannelField::Intensity: return Target<&SceneLight::Intensity>();
             case ChannelField::InnerConeAngle: return Target<&SceneLight::InnerConeAngle>();

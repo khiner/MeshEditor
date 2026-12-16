@@ -1,4 +1,5 @@
 #include "action/View.h"
+#include "Camera.h"
 #include "Field.h"
 #include "MoveTo.h"
 #include "TransformMath.h"
@@ -12,7 +13,6 @@
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
 #include "graph/NodeTheme.h"
-#include "scene/CameraLens.h"
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
@@ -101,7 +101,7 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const SetEditMode &a) { r.emplace_or_replace<PendingSetEditMode>(state::Document, a.Mode); },
             [&](const EnterLookThroughCamera &a) {
                 const auto e = FindActiveEntity(r);
-                if (e == state::Null || !HasLens(r, e)) return;
+                if (e == state::Null || !r.all_of<CameraOptics>(e)) return;
                 const auto wt = ToTransform(*WorldTransformOf(r, e));
                 PatchView<ViewCameraState>(r, a.Viewport, [&](ViewCameraState &s) {
                     SetLookThrough(r, s, e);
@@ -110,11 +110,12 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const ExitLookThroughCamera &a) { PatchView<ViewCameraState>(r, a.Viewport, [](ViewCameraState &s) { ClearLookThrough(s); }); },
             [&](const SetLookThroughCamera &a) {
-                if (!HasLens(r, a.Entity) || !WorldTransformOf(r, a.Entity)) return;
-                const auto wt = ToTransform(*WorldTransformOf(r, a.Entity));
+                const auto *world = WorldTransformOf(r, a.Entity);
+                if (!world || !r.all_of<CameraOptics>(a.Entity)) return;
                 PatchView<ViewCameraState>(r, a.Viewport, [&](ViewCameraState &s) {
                     SetLookThrough(r, s, a.Entity);
-                    s.Active = ViewCamera{wt.P, wt.R, *LensOf(r, a.Entity)};
+                    if (a.Output) s.Output = *a.Output;
+                    s.Active = ViewCamera{world->P, RotationOf(*world), ViewLens(r.get<const CameraOptics>(a.Entity))};
                 });
             },
             [&](const SetViewportScene &a) {

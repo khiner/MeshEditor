@@ -5,6 +5,7 @@
 #include "TransformMath.h"
 #include "action/Dispatch.h"
 #include "action/Errors.h"
+#include "animation/Keying.h"
 #include "animation/MorphWeights.h"
 #include "armature/Armature.h"
 #include "graph/Graph.h"
@@ -22,7 +23,6 @@
 #include "render/MeshletBuildGpu.h"
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"
-#include "scene/CameraLens.h"
 #include "scene/Defaults.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
@@ -62,7 +62,11 @@ state::Entity DuplicateOne(state::Registry &r, state::Entity e, MeshCopy *copy, 
 
     // Camera, Empty and Light objects generate independent wireframes despite sharing ObjectGeometry.
     if (r.all_of<ObjectExtrasTag>(r.get<ObjectGeometry>(e).Entity)) {
-        if (const auto lens = LensOf(r, e)) return ::AddCamera(r, create_info, *lens);
+        if (r.all_of<CameraOptics>(e)) {
+            const auto copy = ::AddCamera(r, create_info, r.get<const CameraOptics>(e));
+            if (auto *planes = r.try_get<const CameraPlanes>(e)) r.store<CameraPlanes>(copy, *planes);
+            return copy;
+        }
         if (const auto *light = r.try_get<const SceneLight>(e)) return ::AddLight(r, create_info, *light);
         return ::AddEmpty(r, create_info);
     }
@@ -317,7 +321,7 @@ void Apply(state::Registry &r, const Action &action) {
                 graph::PlaceInGraph(r, a.Info->Graph, entity);
                 if (a.Info->BeginTranslate) begin_translate();
             },
-            [&](const AddCamera &a) { ::AddCamera(r, *a.Info, a.Props); if (a.Info->BeginTranslate) begin_translate(); },
+            [&](const AddCamera &a) { ::AddCamera(r, *a.Info, Defaults::Camera); if (a.Info->BeginTranslate) begin_translate(); },
             [&](const AddLight &a) { ::AddLight(r, *a.Info); if (a.Info->BeginTranslate) begin_translate(); },
             [&](const AddMeshPrimitive &a) {
                 ::AddMeshPrimitive(r, a.Parameters, *a.Info);
@@ -349,16 +353,72 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const SetMaterialAssignment &a) {
                 for_each_mesh_target(a.Target, [&](state::Entity e) { r.emplace_or_replace<MeshMaterialAssignment>(e, a.PrimitiveIndex, a.Material); });
             },
+            [&](const EditPlanes &a) {
+                const auto time = animation::CurrentSeconds(r);
+                const auto *current = r.try_get<const CameraPlanes>(a.Camera);
+                if ((a.Operation == EditPlanes::Set || a.Operation == EditPlanes::Remove) && (!current || a.Index >= current->At(time).A.size())) return;
+                auto *local = r.try_edit<CameraPlanes>(a.Camera);
+                auto &planes = local ? *local : r.store<CameraPlanes>(a.Camera, current ? *current : CameraPlanes{});
+                if (a.Operation == EditPlanes::ToggleKey) {
+                    if (auto key = planes.Keys.find(time); key != planes.Keys.end()) {
+                        if (planes.Keys.size() == 1) planes.Default = std::move(key->second);
+                        planes.Keys.erase(key);
+                    } else planes.Key(time);
+                } else {
+                    auto &list = planes.Keys.empty() ? planes.Default : planes.Key(time);
+                    if (a.Operation == EditPlanes::Add) list.push_back({0, 1, 0, 0});
+                    else if (a.Operation == EditPlanes::Remove) list.erase(list.begin() + a.Index);
+                    else list[a.Index] = a.Value;
+                }
+                if (planes.Default.empty() && planes.Keys.empty() && r.BaseOf(a.Camera) == state::Null) r.remove<CameraPlanes>(a.Camera);
+                else if (local) r.patch<CameraPlanes>(a.Camera);
+            },
+            [&](const AddOutput &a) {
+                auto &outputs = r.get_or_emplace<RenderOutputs>(state::Document);
+                const bool settings = a.Parent.empty();
+                for (int i = 1;; ++i) {
+                    auto path = std::format("/{}{}", settings ? "Settings" : "Product", i);
+                    if (outputs.Settings.contains(path) || outputs.Products.contains(path)) continue;
+                    (settings ? outputs.Settings : outputs.Products).try_emplace(path);
+                    if (!settings) {
+                        auto &owner = outputs.Settings.at(a.Parent);
+                        owner.Products.push_back(path);
+                        owner.ForwardedProducts.clear();
+                    }
+                    break;
+                }
+                r.patch<RenderOutputs>(state::Document);
+            },
+            [&](const EditOutput &a) {
+                r.patch<RenderOutputs>(state::Document, [&](auto &outputs) {
+                    auto &entry = (a.Product ? outputs.Products : outputs.Settings).at(a.Path);
+                    const bool relink = entry.Products != a.Value->Products;
+                    entry = *a.Value;
+                    if (relink) entry.ForwardedProducts.clear();
+                });
+            },
+            [&](const SetActiveOutput &a) { r.patch<RenderOutputs>(state::Document, [&](auto &outputs) { outputs.Active = a.Path; }); },
             [&](const SetProjection &a) {
                 ForEachObjectTarget(r, a.Target, [&](state::Entity e) {
-                    if (!HasLens(r, e)) return;
-                    const float distance = std::max(Length(WorldTransformOf(r, e)->P), 1.f);
-                    if (const auto *perspective = r.try_get<const Perspective>(e); perspective && a.Orthographic) {
-                        // Use a finite orthographic far plane for camera objects.
-                        auto orthographic = OrthographicFromPerspective(*perspective, distance);
-                        orthographic.FarClip = perspective->HasFarClip() ? perspective->FarClip : std::max(perspective->NearClip + MinNearFarDelta, DefaultPerspectiveFarClip);
-                        SetLens(r, e, orthographic);
-                    } else if (const auto *orthographic = r.try_get<const Orthographic>(e); orthographic && !a.Orthographic) SetLens(r, e, PerspectiveFromOrthographic(*orthographic, distance));
+                    if (!r.all_of<CameraOptics>(e)) return;
+                    auto c = r.get<const CameraOptics>(e);
+                    if (bool(c.Parallel) == a.Orthographic) return;
+                    const auto *clips = r.try_get<const AnimationClips>(e);
+                    const bool keyed = clips && std::ranges::any_of(clips->Clips, [](const auto &clip) {
+                                           return std::ranges::any_of(clip.Channels, [](const auto &ch) { return ch.Target.Component == state::Key<CameraOptics>() && ch.Target.Offset < offsetof(CameraOptics, NearClip); });
+                                       });
+                    if (!keyed && !r.get<const Animations>(state::Document).Record) {
+                        const float distance = std::max(Length(WorldTransformOf(r, e)->P), 1.f);
+                        const float f = std::max(c.FocalLength(), 1.e-8f);
+                        const float factor = a.Orthographic ? distance / f : f / distance;
+                        c.HalfHeight *= factor;
+                        if (c.Angular) c.Lens = 2.f * std::atan(c.HalfHeight / f);
+                        else c.Horizontal *= factor;
+                        c.ShiftX *= factor;
+                        c.ShiftY *= factor;
+                    }
+                    c.Parallel = a.Orthographic;
+                    r.store<CameraOptics>(e, c);
                 });
             },
             [&](const SetLightType &a) {

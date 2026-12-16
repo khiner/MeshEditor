@@ -137,6 +137,7 @@ struct ViewportDisplay {
     float LodErrorPixels{1.f};
     DebugChannel DebugChannel{DebugChannel::None};
     std::optional<MotionBlur> MotionBlur;
+    bool SampleCamera{true};
     RayTracingSettings RayTracing;
     ShadowSettings Shadows;
     bool XRaySolid{false}, XRayWireframe{true};
@@ -152,6 +153,7 @@ template<> inline constexpr field::SpecTable<ViewportDisplay> Specs<ViewportDisp
     {&ViewportDisplay::Selection, {.Label = "Selection overlays", .Help = "Overlays drawn on selected objects"}},
     {&ViewportDisplay::LodErrorPixels, {.Unit = FieldUnit::Pixels, .Label = "LOD error", .Help = "Largest screen-space level-of-detail error. Zero renders the original geometry."}},
     {&ViewportDisplay::DebugChannel, {.Help = "Material or geometry channel shown in place of the shaded color"}},
+    {&ViewportDisplay::SampleCamera, {.Label = "Sample camera", .Help = "Preview the camera shutter and aperture. Turn off for a sharp view while editing."}},
     {&ViewportDisplay::MotionBlur, {.Help = "Blur of moving objects across the shutter interval. Absent disables it."}},
     {&ViewportDisplay::RayTracing, {.Label = "Ray tracing"}},
     {&ViewportDisplay::Shadows, {.Help = "Shadows of scene lights in Material Preview and Rendered shading"}},

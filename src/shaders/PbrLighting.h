@@ -225,7 +225,7 @@ __attribute__((always_inline)) inline bool LightVisibility(
     if (light.Area || sized) {
         // EEVEE combines a per-pixel blue-noise tile with a temporal sequence.
         const float2 rotation = light.Area ? light.Emitter.NoiseRotation : float2(0);
-        noise = ctx.Secondary ? float2(RayRandom(rng), RayRandom(rng)) : fract(((!light.Area || !primary || MultipleShadowSamples || EnableTransmission || EnableAlphaBlend) ? rt.Lut.read(uint2(in.Position.xy) % 64u, 0u).xy : primary_noise) + rotation + RaySampleOffset(view.RayFrame + ctx.SampleOffset));
+        noise = ctx.Secondary ? float2(RayRandom(rng), RayRandom(rng)) : fract(((!light.Area || !primary || MultipleShadowSamples || EnableTransmission || EnableAlphaBlend) ? rt.Lut.read(NoisePixel(view, uint2(in.Position.xy)), 0u).xy : primary_noise) + rotation + RaySampleOffset(view.RayFrame + ctx.SampleOffset));
     }
     const uint shadow_mask = EnableLightLinks ? ~record.ShadowCells : ~0u;
     if (shadow_mask == 0u) return true;

@@ -14,6 +14,7 @@ enum class ValueKind : uint8_t {
     Float,
     Quaternion,
     Bool,
+    Double,
 };
 
 enum class AnimationInterpolation : uint8_t {
@@ -23,7 +24,7 @@ enum class AnimationInterpolation : uint8_t {
 };
 
 // PosedLocal targets use an object-local operation ID. The fixed translation, orientation and scale IDs are their Transform offsets.
-// Other targets address Count floats at a byte offset in the component, material buffer or morph weights.
+// Other targets address Count values at a byte offset in the component, material buffer or morph weights.
 // Use each field's native units and byte layout, including quaternion storage.
 struct ChannelTarget {
     state::TypeKey Component;
@@ -50,9 +51,10 @@ struct AnimationChannel {
     std::vector<double> Times;
     std::vector<float> Values;
     std::vector<float> Rest;
-    // Double operations use Wide instead of Values. Blocks holds the indices of keys without resolved values.
+    // Double fields and operations use Wide instead of Values. Blocks holds the indices of keys without resolved values.
     std::vector<double> Wide;
     std::vector<uint32_t> Blocks;
+    double WideRest{};
 
     bool Blocked(size_t i) const { return std::ranges::binary_search(Blocks, uint32_t(i)); }
     size_t ValueOffset(size_t i) const { return (Interp == AnimationInterpolation::CubicSpline ? 3 * i + 1 : i) * Target.Count; }

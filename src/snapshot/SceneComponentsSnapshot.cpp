@@ -21,7 +21,7 @@ void RegisterScene(Tables &tables) {
         tables,
         TypeList<
             Instance, Transform, SceneLight, LightLinks, Name, Selected, Active, ObjectKind, Scene, SceneMembership, SubElementOf,
-            ScaleLocked, ObjectGeometry, Hidden, SceneParent, SceneChildren, ObjectExtrasTag, Path, Perspective, Orthographic, TimelineRange,
+            ScaleLocked, ObjectGeometry, Hidden, SceneParent, SceneChildren, ObjectExtrasTag, Path, CameraOptics, CameraPlanes, RenderOutputs, TimelineRange,
             TimelinePlayback, TimelineNavigation, TimelineView, TimelineTheme, AnimationClips, Animations, MorphWeightRange, ImageLight, Visibility, UnkeyedPose, TransformStack, ResetTransform>{},
         TypeList<>{},
         TypeList<

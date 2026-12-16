@@ -12,6 +12,10 @@ struct SceneViewUBO {
     vec3 CameraPosition DEFAULT();
     float CameraNear DEFAULT();
     float CameraFar DEFAULT();
+    vec2 CameraSlope DEFAULT(); // Camera-space direction at the center of the frame, with Z equal to -1.
+    uvec2 NoiseOrigin DEFAULT(); // Full-frame top-left coordinates modulo the blue-noise tile size.
+    uint32_t ClipPlaneSlot DEFAULT(InvalidSlot), ClipPlaneOffset DEFAULT(), ClipPlaneCount DEFAULT();
+    vec3 ClipOrigin DEFAULT();
     float RayMaxRoughness DEFAULT(0.5f);
     uint32_t RaySamples DEFAULT(1u);
     uint32_t RayStep DEFAULT(2u);

@@ -6,6 +6,7 @@
 #include "EeveeDenoise.h"
 #include "EeveeFastGI.h"
 #include "RayHistory.h"
+#include "SceneUBO.metal"
 #include "gpu/FastGiPushConstants.h"
 #include "ibl.metal"
 using namespace eevee_fast_gi;
@@ -68,7 +69,7 @@ inline float3 gi_base_reflection(texture2d<float, access::read> reflection, text
     const float4x4 inverse = pc.InverseProjection.Unpack(), projection = pc.Projection.Unpack();
     const float3 P = view_point(uv, depth.sample(nearest, uv, level(0)).r, inverse), N = normals.read(p).xyz;
     const float3 V = is_perspective(projection) ? normalize(-P) : float3(0, 0, 1);
-    const float4 noise = fract(lut.read(p % 64u, 0u) + float4(pc.Frame) * float4(.754877666f, .569840296f, .438579f, .754877666f));
+    const float4 noise = fract(lut.read(NoisePixel(view, p), 0u) + float4(pc.Frame) * float4(.754877666f, .569840296f, .438579f, .754877666f));
     const float phi = noise.x * M_PI_F * .5f;
     float2 direction(cos(phi), sin(phi));
     float weight_sum = 0;

@@ -49,7 +49,6 @@
 #include "render/RenderStores.h"
 #include "render/SceneUpdates.h"
 #include "render/Textures.h"
-#include "scene/CameraLens.h"
 #include "scene/Entity.h"
 #include "scene/SceneControlsUi.h"
 #include "scene/WorldTransform.h"
@@ -1259,8 +1258,10 @@ std::expected<fs::path, std::string> SaveScreenshot(state::Registry &r, state::E
     std::ranges::transform(ext, ext.begin(), [](unsigned char c) { return std::tolower(c); });
     auto out_path = ext.empty() ? fs::path{path}.replace_extension(".webp") : path;
     const auto name = out_path.filename().string();
+    const float pixel_aspect = ExactOutput(r, viewport) ? ViewCameraOf(r, viewport).PixelAspect : 1.f;
+    if (ext != ".png" && std::abs(pixel_aspect - 1) > 1.e-6f) std::println(stderr, "Warning: {} cannot record pixel aspect {}. Use PNG to keep it.", name, pixel_aspect);
     const auto encoded = ext == ".jpg" || ext == ".jpeg" ? EncodeImageJpegRgba8(image->Pixels, image->Width, image->Height, 95, name) :
-        ext == ".png"                                    ? EncodeImagePngRgba8(image->Pixels, image->Width, image->Height, name) :
+        ext == ".png"                                    ? EncodeImagePngRgba8(image->Pixels, image->Width, image->Height, name, pixel_aspect) :
                                                            EncodeImageWebpRgba8(image->Pixels, image->Width, image->Height, name);
     if (!encoded) return std::unexpected{std::move(encoded.error())};
 
@@ -1342,6 +1343,8 @@ Loads a scene file, project directory, or .project/.actions archive, or the defa
 Scene:
   --empty                     Start with an empty scene
   --camera NAME               Frame the named camera
+  --render-settings PATH      Render at the output extent (use active for the stage selection)
+  --render-product PATH       Select a product of those settings
   --shading MODE              wireframe | solid | preview | rendered
   --ray-tracing N             Enable hardware ray tracing with 1-64 indirect samples
   --ray-roughness N           Reflection roughness cutoff (default .5; 1 traces all)
@@ -1416,7 +1419,7 @@ struct CaptureRequest {
     int BenchFrames{0}, BenchSettle{0}, BenchWarmup{0};
     BenchmarkAction BenchAction{BenchmarkAction::Steady};
     uint32_t BenchActionCount{64};
-    std::string CameraName{};
+    std::string CameraName{}, SettingsPath{}, ProductPath{};
     std::optional<ViewportShadingMode> Shading{};
     std::optional<bool> Overlays{}; // Override the capture or editor default when set
     std::optional<Element> EditMode{}; // Select mesh objects and enter this element mode when set
@@ -1535,7 +1538,7 @@ bool SelectSceneCamera(state::Registry &r, std::string_view name) {
     if (name.empty()) return true;
     for (const auto [entity, object_name] : r.view<const Name>(state::Documents).each()) {
         const auto *node = r.try_get<const GltfNode>(entity);
-        if ((object_name.Value != name && !(node && node->CameraName == name)) || !HasLens(r, entity)) continue;
+        if ((object_name.Value != name && !(node && node->CameraName == name)) || !r.all_of<CameraOptics>(entity)) continue;
         Perform(r, action::view::SetLookThroughCamera{FirstViewport(r), entity});
         return true;
     }
@@ -1576,7 +1579,26 @@ SceneStatus SeedScene(state::Registry &r, const CaptureRequest &capture, const c
             if (const auto status = ReportActionErrors(r); status != SceneStatus::Ok) return status;
         }
     }
-    return loaded && SelectSceneCamera(r, capture.CameraName) ? SceneStatus::Ok : SceneStatus::Failed;
+    if (!loaded || !SelectSceneCamera(r, capture.CameraName)) return SceneStatus::Failed;
+    if (!capture.SettingsPath.empty() || !capture.ProductPath.empty()) {
+        const auto *outputs = r.try_get<const RenderOutputs>(state::Document);
+        const auto settings = (capture.SettingsPath == "active" || capture.SettingsPath.empty()) && outputs ? outputs->Active : capture.SettingsPath;
+        OutputChoice choice{settings, capture.ProductPath, true, !capture.CameraName.empty()};
+        const auto image = ResolveOutput(r, choice);
+        const auto viewport = FirstViewport(r);
+        const auto camera = capture.CameraName.empty() ? image.Fields.Camera : LookThroughCamera(r, viewport);
+        if (!image.Valid || camera == state::Null || !r.all_of<CameraOptics>(camera)) {
+            std::println(stderr, "Cannot resolve output '{}' / '{}' and its camera.", settings, capture.ProductPath);
+            return SceneStatus::Failed;
+        }
+        if (!capture.RecordPath.empty() && capture.RecordPath.extension() != ".wav" && (image.Extent.x & 1)) {
+            std::println(stderr, "Video recording requires an even output width.");
+            return SceneStatus::Failed;
+        }
+        Perform(r, action::view::SetLookThroughCamera{viewport, camera, std::make_unique<OutputChoice>(choice)});
+        if (!ExactOutput(r, viewport)) return SceneStatus::Failed;
+    }
+    return SceneStatus::Ok;
 }
 
 struct CaptureDriver {
@@ -1656,7 +1678,7 @@ struct CaptureDriver {
     // Emit capture actions before Project::Frame, after sizing the viewport.
     void EmitFrameActions(state::Registry &r, state::Entity viewport, bool settled, uvec2 extent) {
         if (!ViewFramed && Presenting() && extent != uvec2{}) {
-            const bool framed = !r.view<const Perspective>().empty() || !r.view<const Orthographic>().empty() ||
+            const bool framed = !r.view<const CameraOptics>().empty() ||
                 FrameScene(r, viewport, float(extent.x) / float(extent.y));
             ViewFramed = settled && framed;
         }
@@ -1788,7 +1810,7 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
         apply.operator()<&ViewportDisplay::RayTracing, &Ray::Enabled, &Ray::Samples, &Ray::Resolution, &Ray::FastGiResolution, &Ray::RefinementFrames, &Ray::MaxRoughness, &Ray::Diffuse, &Ray::FastGiDistance, &Ray::FastGiThickness, &Ray::Denoise>(capture.Rays);
     }
     if (capture.Shadows) apply.operator()<&ViewportDisplay::Shadows, &ShadowSettings::Enabled, &ShadowSettings::Samples, &ShadowSettings::RefinementFrames, &ShadowSettings::Transmission>(*capture.Shadows);
-    if (capture.Overlays) Perform(r, action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, *capture.Overlays));
+    if (capture.Overlays || ExactOutput(r, viewport)) Perform(r, action::UpdateOf<&ViewportDisplay::ShowOverlays>(viewport, capture.Overlays.value_or(false)));
     if (capture.LodErrorPixels >= 0.f) {
         Perform(r, action::UpdateOf<&ViewportDisplay::LodErrorPixels>(viewport, capture.LodErrorPixels));
     }
@@ -1798,8 +1820,8 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
     if (capture.Blur) {
         Perform(r, action::UpdateOf<&ViewportDisplay::MotionBlur>(viewport, capture.Blur));
     }
-    if (capture.Shading) {
-        Perform(r, action::view::SetViewportShading{viewport, *capture.Shading});
+    if (capture.Shading || ExactOutput(r, viewport)) {
+        Perform(r, action::view::SetViewportShading{viewport, capture.Shading.value_or(ViewportShadingMode::Rendered)});
     }
     if (capture.XRay && !XRayFlag(r.get<const ViewportDisplay>(viewport))) Perform(r, action::view::ToggleXRay{viewport});
     return driver;
@@ -2339,6 +2361,10 @@ std::expected<LaunchOptions, int> ParseLaunchOptions(std::span<const std::string
             }
         } else if (a == "--bench-action-count" && std::next(it) != args.end()) {
             capture.BenchActionCount = uint32_t(std::max(1, std::atoi((++it)->c_str())));
+        } else if (a == "--render-settings" && std::next(it) != args.end()) {
+            capture.SettingsPath = *++it;
+        } else if (a == "--render-product" && std::next(it) != args.end()) {
+            capture.ProductPath = *++it;
         } else if (a == "--camera" && std::next(it) != args.end()) {
             capture.CameraName = *++it;
         } else if (a == "--shading" && std::next(it) != args.end()) {

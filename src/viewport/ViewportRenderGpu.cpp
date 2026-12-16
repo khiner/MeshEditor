@@ -68,8 +68,8 @@
 #include "render/RenderStores.h"
 #include "render/SceneUpdates.h"
 #include "render/Textures.h"
-#include "scene/CameraLens.h"
 #include "scene/Entity.h"
+#include "scene/WorldTransform.h"
 #include "selection/SelectionGpu.h"
 #include "selection/SelectionState.h"
 #include "timeline/Timeline.h"
@@ -88,6 +88,7 @@ struct ExtrasLine {
     ExtrasLineKind Kind{};
     vec4 Params{};
     uint32_t LineCount{0};
+    vec3 Offset{};
 };
 
 ExtrasLine ColliderWireParams(const PhysicsShape &shape) {
@@ -111,19 +112,12 @@ ExtrasLine ExtrasGizmoParams(const state::Registry &r, state::Entity object, Obj
     constexpr auto SpotSegments = uint32_t(OverlayDispatch::SpotConeSegments);
     if (type == ObjectType::Empty) return {ExtrasLineKind::Empty, {}, 3};
     if (type == ObjectType::Camera) {
-        constexpr float HalfExtent{0.5f};
-        const auto camera = *LensOf(r, object);
-        float depth{1.f}, half_w{HalfExtent}, half_h{HalfExtent};
-        if (const auto *perspective = std::get_if<Perspective>(&camera)) {
-            const float aspect = AspectRatio(camera);
-            half_w = aspect >= 1.f ? HalfExtent : HalfExtent * aspect;
-            half_h = aspect >= 1.f ? HalfExtent / aspect : HalfExtent;
-            depth = half_h / std::tan(perspective->FieldOfViewRad * 0.5f);
-        } else if (const auto *orthographic = std::get_if<Orthographic>(&camera)) {
-            half_w = orthographic->Mag.x;
-            half_h = orthographic->Mag.y;
-        }
-        return {ExtrasLineKind::Camera, vec4{half_w, half_h, depth, 0.f}, 11};
+        const auto &c = r.get<const CameraOptics>(object);
+        const float factor = c.Parallel ? 1.f : .5f / std::max({c.HalfWidth(), c.HalfHeight, 1.e-10f});
+        const float half_w = c.HalfWidth() * factor, half_h = c.HalfHeight * factor;
+        const float depth = c.Parallel ? 1.f : c.FocalLength() * factor;
+        const float focus = r.all_of<Selected>(object) && c.FStop > 0 ? FocusDepth(r, object, c) : 0;
+        return {ExtrasLineKind::Camera, vec4{half_w, half_h, depth, focus}, focus > 0 ? 15u : 11u, {c.ShiftX * factor, c.ShiftY * factor, float(c.Parallel)}};
     }
 
     if (type != ObjectType::Light) return {};
@@ -163,7 +157,7 @@ void BuildOverlayJobs(const state::Registry &r, GpuBuffers &buffers, bool boundi
             const auto buffer_entity = r.get<const RenderInstance>(object).Entity;
             if (r.all_of<ObjectExtrasTag>(buffer_entity)) {
                 const auto gizmo = ExtrasGizmoParams(r, object, r.get<const ObjectKind>(object).Value);
-                emit(OverlayJob{.Kind = OverlayJobKind::Extras, .InstanceIndex = slot, .ExtrasKind = gizmo.Kind, .LocalOffset = vec3{0}, .Params = gizmo.Params}, gizmo.LineCount);
+                emit(OverlayJob{.Kind = OverlayJobKind::Extras, .InstanceIndex = slot, .ExtrasKind = gizmo.Kind, .LocalOffset = gizmo.Offset, .Params = gizmo.Params}, gizmo.LineCount);
             }
             if (const auto *shape = r.try_get<const ColliderShape>(object)) {
                 const auto wire = ColliderWireParams(shape->Shape);
@@ -1066,7 +1060,7 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     return {shading_hash, store::HashBytes(shading)};
 }
 
-void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassChain &chain, const PreludeSource &prelude, RenderPhase phase, uint32_t ubo_offset, uint32_t sample_weight = 1u) {
+void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassChain &chain, const PreludeSource &prelude, RenderPhase phase, uint32_t ubo_offset, uint32_t sample_weight = 1u, uint32_t sequence = 0) {
     const profile::CpuScope scope{"RecordRenderCommandBuffer"};
     const bool draw_scene = phase != RenderPhase::BlurResolve;
     const bool draw_overlays = !IsBlurAccumulate(phase);
@@ -1263,9 +1257,9 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         if (rt.Frames == 0) rt.FilmWeight = 0.f;
         ray_view.RayFrame = 0;
         if (denoise) {
-            ray_view.RayFrame = rt.SampleIndex + (IsBlurAccumulate(phase) ? (canonical_view_index - 1u) * samples : 0u);
+            ray_view.RayFrame = rt.SampleIndex + (IsBlurAccumulate(phase) ? sequence * samples : 0u);
             rt.SampleIndex += samples;
-            film_jitter = RayFilmJitter(IsBlurAccumulate(phase) ? canonical_view_index - 1u : rt.JitterIndex++);
+            film_jitter = RayFilmJitter(IsBlurAccumulate(phase) ? sequence : rt.JitterIndex++);
             for (uint32_t column = 0; column < 4; ++column) {
                 ray_view.ViewProj[column].x += 2.f * film_jitter.x / float(main_extent.Width) * camera_view_proj[column].w;
                 ray_view.ViewProj[column].y -= 2.f * film_jitter.y / float(main_extent.Height) * camera_view_proj[column].w;
@@ -1524,7 +1518,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         }
         if (phase == RenderPhase::BlurResolve) {
             main.MotionBlurResolve.Bind(encoder);
-            const MotionBlurResolvePushConstants resolve_pc{.AccumSamplerSlot = samplers.MotionBlurOutput, .InvSteps = 1.f / float(EffectiveMotionBlur(settings).Method == MotionBlurMethod::Fast ? 2u : MotionBlurSteps(settings))};
+            const MotionBlurResolvePushConstants resolve_pc{.AccumSamplerSlot = samplers.MotionBlurOutput, .InvSteps = 1.f / float(viewport.IntegrationWeight)};
             encode::SetPushConstants(encoder, resolve_pc);
             draw_quad();
         }
@@ -1815,7 +1809,8 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 const auto gi_extent = main_extent.Blocks(gi_step);
                 if (!rt.FastGI || rt.FastGI->Radiance.Extent != gi_extent)
                     rt.FastGI = std::make_unique<RenderTargets::RayTracingResourcesT::FastGiT>(chain.Cmd.Ctx, main_extent, gi_step);
-                const mat4 world_to_view = viewport.FrameView.Camera.View();
+                auto world_to_view = numeric::ToMat4(ray_view.ViewRotation);
+                world_to_view[3] = vec4{-(ray_view.ViewRotation * ray_view.CameraPosition), 1};
                 const mat4 projection = current_view_proj * Inverse(world_to_view);
                 const float radius = Length(vec2{2.f / (projection[0].x * main_extent.Width), 2.f / (projection[1].y * main_extent.Height)});
                 const FastGiPushConstants gi_pc{clip_to_world, previous_view_proj, ray_pc.PreviousClipToWorld, projection, Inverse(projection), world_to_view, gi_step, ray_view.RayFrame + sample, ray_pc.HistoryValid, ray_pc.ApplyMotion, radius};
@@ -2192,7 +2187,8 @@ void RecordMeshletVisibilityPass(
     if (scissor) encoder->setScissorRect({scissor->Origin.x, scissor->Origin.y, scissor->Extent.x, scissor->Extent.y});
     if (buffers.MeshletInstanceCount > 0) {
         for (const auto [route, cull] : VisibilityRoutes) {
-            (route == MeshletRoute::Coverage ? main.MeshletVisibilityCoverage : main.MeshletVisibilityOpaque).Bind(encoder);
+            const bool clip = reinterpret_cast<const SceneViewUBO *>(viewport.SceneViewUBO.Contents().data() + ubo_offset)->ClipPlaneCount != 0;
+            (clip || route == MeshletRoute::Coverage ? main.MeshletVisibilityCoverage : main.MeshletVisibilityOpaque).Bind(encoder);
             SetCullMode(encoder, cull);
             DrawMeshletList(encoder, buffers, uint32_t(route), 0u, transmission, true);
         }
@@ -2374,19 +2370,22 @@ void RecordRenderCommandBuffer(state::Registry &r, state::Entity viewport, mtl::
     const mtl::AutoreleaseScope native_scope;
     profile::BeginRecording();
     mtl::PassChain chain{command, profile::RecordingTimer()};
-    RecordPhase(r, viewport, chain, GatherPrelude(r, phase == RenderPhase::BlurFast), phase, GpuBuffers::SceneViewUboOffset(sample));
+    RecordPhase(r, viewport, chain, GatherPrelude(r, phase == RenderPhase::BlurFast), phase, GpuBuffers::SceneViewUboOffset(sample), 1, sample ? sample - 1 : 0);
     profile::EndRecording();
 }
 
-void RecordBlurStepsCommandBuffer(state::Registry &r, state::Entity viewport, mtl::Command &command, std::span<const uint32_t> sample_weights) {
+void RecordBlurStepsCommandBuffer(state::Registry &r, state::Entity viewport, mtl::Command &command, std::span<const uint32_t> sample_weights, bool resolve) {
     const mtl::AutoreleaseScope native_scope;
     profile::BeginRecording();
     mtl::PassChain chain{command, profile::RecordingTimer()};
     const auto prelude = GatherPrelude(r, true);
+    uint32_t sequence = 0;
     for (uint32_t i = 0; i < sample_weights.size(); ++i) {
-        RecordPhase(r, viewport, chain, prelude, i == 0 ? RenderPhase::BlurAccumulateFirst : RenderPhase::BlurAccumulate, GpuBuffers::SceneViewUboOffset(i + 1), sample_weights[i]);
+        RecordPhase(r, viewport, chain, prelude, i == 0 ? RenderPhase::BlurAccumulateFirst : RenderPhase::BlurAccumulate, GpuBuffers::SceneViewUboOffset(i + 1), sample_weights[i], sequence);
+        sequence += sample_weights[i];
     }
-    RecordPhase(r, viewport, chain, prelude, RenderPhase::BlurResolve, 0);
+    r.edit<Viewport>(viewport).IntegrationWeight = sequence;
+    if (resolve) RecordPhase(r, viewport, chain, prelude, RenderPhase::BlurResolve, 0);
     profile::EndRecording();
 }
 
@@ -2411,14 +2410,15 @@ void ReserveFrameScratch(state::Registry &r) {
     buffers.EnsureMeshletVisibilityCapacity(buffers.EditCull, edit.Meshlets, edit.Nodes, edit.Meshlets);
 }
 
-SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, const RenderView &render_view) {
+SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, const RenderView &render_view, uint32_t sample, const CameraOptics *optics, double seconds) {
     const auto &buffers = r.Resources.get<const GpuBuffers>();
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto &render = meshes.Render();
     const auto &environments = r.Resources.get<const EnvironmentStore>();
     const auto &viewport = r.get<const Viewport>(viewport_entity);
     const auto &settings = render_view.Display;
-    const auto look_through = LookThroughCamera(r, viewport_entity);
+    const auto &output = render_view.Output;
+    const auto look_through = output.Fields.Camera;
     const auto &targets = viewport.Targets;
     const auto interaction_mode = r.get<const Interaction>(state::Document).Mode;
     const bool is_pbr_mode = !WorkbenchShading(settings.ViewportShading);
@@ -2506,6 +2506,40 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .RayShadowSamples = std::clamp(uint32_t(settings.Shadows.Samples), 1u, 64u),
         .PatternSlot = patterns.Records ? patterns.Records->Slot : InvalidSlot,
     };
+    if (look_through != state::Null && is_pbr_mode) {
+        const auto &c = r.get<const CameraOptics>(look_through);
+        if (output.Valid) {
+            const auto y = int64_t((*output.Fields.Resolution)[1]) - int64_t(output.Origin.y) - output.Extent.y;
+            view.NoiseOrigin = {uint32_t(int64_t(output.Origin.x)) % 64u, uint32_t(y) % 64u};
+        }
+        const bool black = !sample && c.Close < c.Open && EffectiveMotionBlur(settings).Shutter > 0 && output.Fields.Shutter.value_or(ShutterMode::Camera) == ShutterMode::Camera;
+        const float gain = optics ? optics->Gain() : c.Gain();
+        view.Exposure = (output.Exact ? 1.f : view.Exposure) * (black ? 0.f : std::isfinite(gain) ? std::max(gain, 0.f) :
+                                                                                                    1.f);
+    }
+    if (look_through != state::Null)
+        if (const auto *clip = r.try_get<const CameraPlanes>(look_through)) {
+            const double now = animation::CurrentSeconds(r);
+            const auto planes = clip->At(sample ? seconds : now);
+            auto &storage = r.edit<Viewport>(viewport_entity).ClipPlanes;
+            // Keep the sharp slice at zero and append only the planes active at each sampled time.
+            if (sample == 1 && storage) storage->SetUsedSize(0);
+            if (!planes.A.empty()) {
+                if (!storage) storage.emplace(buffers.Ctx, 0, mtl::BufferLifetime::Workspace);
+                uint32_t offset = 0;
+                if (sample && clip->Keys.size() > 1) {
+                    offset = storage->Count<vec4>();
+                    if (!offset) offset = uint32_t(clip->At(now).A.size());
+                }
+                const auto n = uint32_t(planes.A.size());
+                auto target = storage->SetCount<vec4>(std::max(storage->Count<vec4>(), offset + n)).subspan(offset, n);
+                for (uint32_t i = 0; i < n; ++i) target[i] = planes[i];
+                view.ClipPlaneSlot = storage->Slot;
+                view.ClipPlaneOffset = offset;
+                view.ClipPlaneCount = n;
+                view.ClipOrigin = WorldTransformOf(r, look_through)->P;
+            }
+        }
     render_view.ApplyTo(view);
     return view;
 }

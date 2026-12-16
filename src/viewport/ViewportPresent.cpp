@@ -6,7 +6,7 @@
 #include "render/GpuBuffers.h"
 #include "render/Pipelines.h"
 #include "render/Textures.h"
-#include "scene/CameraLens.h"
+#include "state/Registry.h"
 #include "ui/ReportsUi.h"
 #include "viewport/FrameState.h"
 #include "viewport/ViewCameraOps.h"
@@ -20,13 +20,14 @@ namespace {
 
 std::pair<uvec2, mtl::Extent2D> GetCaptureRegion(const state::Registry &r, state::Entity viewport) {
     const auto full = r.get<const Viewport>(viewport).Targets.Screen->FinalColorImage.Extent;
-    const auto camera = LookThroughCamera(r, viewport);
-    if (camera == state::Null) return {{0, 0}, full};
+    const auto output = OutputOf(r, viewport);
+    if (output.Fields.Camera == state::Null || output.Exact) return {{0, 0}, full};
 
-    const auto cam_aspect = AspectRatio(LookThroughLens(r, viewport, camera));
+    const auto cam_aspect = AspectRatio(LookThroughLens(r, viewport, output));
     const auto ratio = LookThroughFrameRatio(cam_aspect, float(full.Width) / float(full.Height));
     // yuv420p requires even width and height.
-    const auto w = uint32_t(float(full.Height) * cam_aspect * ratio) & ~1u;
+    // An aperture ratio rounded down by one ulp must not remove a column from both sides.
+    const auto w = uint32_t(std::nextafter(float(full.Height) * cam_aspect * ratio, INFINITY)) & ~1u;
     const auto h = uint32_t(float(full.Height) * ratio) & ~1u;
     return {{(full.Width - w) / 2, (full.Height - h) / 2}, {w, h}};
 }
@@ -42,7 +43,8 @@ void DisplayViewport(state::Registry &r, state::Entity viewport, bool active) {
     const auto p = ImGui::GetCursorScreenPos();
     const auto extent = r.get<const ViewportPanel>(viewport).Extent;
     if (const auto &targets = r.get<const Viewport>(viewport).Targets; targets.Screen) {
-        dl.AddImage(mtl::ImGuiTextureId(*targets.Screen->FinalColorImage), p, p + ImVec2{float(extent.x), float(extent.y)});
+        const auto image = ViewportImageRect(r, viewport);
+        dl.AddImage(mtl::ImGuiTextureId(*targets.Screen->FinalColorImage), std::bit_cast<ImVec2>(image.pos), std::bit_cast<ImVec2>(image.max()));
     }
 
     dl.ChannelsSetCurrent(1);
@@ -70,8 +72,12 @@ void StartRecording(state::Registry &r, state::Entity viewport, const std::files
         return;
     }
     const auto region = GetCaptureRegion(r, viewport);
+    if (ExactOutput(r, viewport) && path.extension() != ".wav" && (region.second.Width & 1u)) {
+        std::println(stderr, "Video recording requires an even output width.");
+        return;
+    }
     const auto camera = LookThroughCamera(r, viewport);
-    const float camera_aspect = camera != state::Null ? AspectRatio(*LensOf(r, camera)) : 0.f;
+    const float camera_aspect = camera != state::Null ? AspectRatio(ViewLens(r.get<const CameraOptics>(camera))) : 0.f;
     const auto &ctx = r.Resources.get<const mtl::Context>();
     // Zero selects video-only encoding.
     // Render one audio frame per captured video frame when live device capture is unavailable.
@@ -81,7 +87,7 @@ void StartRecording(state::Registry &r, state::Entity viewport, const std::files
     const auto audio_rate = device_rate ? device_rate : offline_rate;
     // Use device units for video playback and pascals for WAV measurements.
     const bool monitor = with_audio && path.extension() != ".wav";
-    live.Recording.emplace(VideoRecording{.Recorder = std::make_unique<VideoRecorder>(ctx, GetPipelines(r).VideoYuv, path, region.first.x, region.first.y, region.second, fps, audio_rate), .Region = region, .CameraAspect = camera_aspect, .Monitor = monitor, .OfflineRate = offline_rate, .Fps = fps});
+    live.Recording.emplace(VideoRecording{.Recorder = std::make_unique<VideoRecorder>(ctx, GetPipelines(r).VideoYuv, path, region.first.x, region.first.y, region.second, fps, audio_rate, ExactOutput(r, viewport) ? ViewCameraOf(r, viewport).PixelAspect : 1.f), .Region = region, .CameraAspect = camera_aspect, .Monitor = monitor, .OfflineRate = offline_rate, .Fps = fps});
 }
 
 uint64_t CapturedFrameCount(const Viewport &viewport) {

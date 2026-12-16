@@ -150,7 +150,11 @@ struct Skeleton {
     uint32_t Index; // In the scene animation's skeletons
 };
 
-using NodeContent = std::variant<std::monostate, uint32_t /*SceneMesh index*/, Shape, CameraLens, Light, Instance, PointInstancer, Skeleton>;
+struct SceneCamera {
+    CameraOptics Optics;
+    std::optional<CameraPlanes> Planes;
+};
+using NodeContent = std::variant<std::monostate, uint32_t /*SceneMesh index*/, Shape, SceneCamera, Light, Instance, PointInstancer, Skeleton>;
 
 struct SceneNode {
     std::string Path, Name;

@@ -14,7 +14,7 @@ struct Defaults {
     static ViewCamera ViewCamera;
     static WorkspaceLights WorkspaceLights;
     static ViewportTheme ViewportTheme;
-    static Perspective PerspectiveCamera;
+    static CameraOptics Camera;
 
     static constexpr float SpotOuterAngle{Pi / 4}, SpotBlend{0.15}, LightIntensity{100};
     static SceneLight MakeLight(LightType type) {

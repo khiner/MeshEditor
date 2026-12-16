@@ -209,7 +209,7 @@ inline float3 RayOrigin(float3 p, float3 n, float3 direction) {
 }
 inline bool RayOpaqueFeedback(const thread Scene &scene, const thread RayScene &rt, float3 position, float3 direction, uint instance, uint primitive, uint material, thread float3 &light, thread float3 &normal) {
     const RayTracingInstance mapping = rt.Instances[instance];
-    const float3 outgoing = scene.View.ScreenPixelScale < 0.0f ? transpose(scene.View.ViewRotation.Unpack()) * float3(0, 0, 1) : float3(scene.View.CameraPosition) - position;
+    const float3 outgoing = scene.View.ScreenPixelScale < 0.0f ? normalize(transpose(scene.View.ViewRotation.Unpack()) * float3(-float2(scene.View.CameraSlope), 1)) : float3(scene.View.CameraPosition) - position;
     return RayOpaqueFeedback(rt.OpaqueRadiance, rt.OpaqueGeometry, rt.OpaqueNormal, rt.OpaqueIdentity, scene.View.ViewProj.Unpack(), rt.ClipToWorld, outgoing, position, direction, mapping.InstanceSlot, mapping.Triangles[primitive], material, light, normal);
 }
 // Cached surfaces omit instance, primitive and barycentric inputs to DecodeRaySurface.

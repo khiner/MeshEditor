@@ -1294,7 +1294,7 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
         auto &r = f.R;
         const auto a = f.AddCube(), b = f.AddCube();
         f.Do(UpdateOf<&Transform::P>(b, vec3{3, 0, 0}));
-        const auto camera = f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>(), {}});
+        const auto camera = f.Add(action::object::AddCamera{std::make_unique<ObjectCreateInfo>()});
         const auto objects = r.view<const ObjectKind>().size();
         f.Do(action::nodes::Collapse{FrameScene(r), {a, b, camera}});
         const auto subgraph = FindActiveNode(r);
@@ -1306,7 +1306,7 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
         for (size_t i = 0; i < 2u; ++i) expect(fatal(placed(i, a) != a && placed(i, b) != b && placed(i, camera) != camera));
         f.Do(UpdateOf<&Transform::P>(a, vec3{2, 0, 0}));
         f.Do(action::object::SetProjection{true, camera});
-        expect(r.all_of<Orthographic>(placed(0u, camera)) && r.all_of<Orthographic>(placed(1u, camera)));
+        expect(r.get<const CameraOptics>(placed(0u, camera)).Parallel && r.get<const CameraOptics>(placed(1u, camera)).Parallel);
         // Picking a placed entity selects its owning Instance.
         for (size_t i = 0; i < 2u; ++i) {
             const auto hits = ResolveHits(r, std::array{placed(i, a), placed(i, camera)}, false);

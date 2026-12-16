@@ -1,5 +1,6 @@
 #include "usd/Scene.h"
 #include "mesh/PointGeometry.h"
+#include "usd/CameraFields.h"
 #include "usd/Conversion.h"
 #include "usd/Geom.h"
 #include "usd/TransformOps.h"
@@ -761,13 +762,52 @@ struct Reader {
         return shape;
     }
 
-    CameraLens ReadCamera(Prim prim, Time time = {}) {
-        const auto focal = ReadNumber(prim, "focalLength", CameraFocalLength, time), horizontal = ReadNumber(prim, "horizontalAperture", CameraHorizontalAperture, time), vertical = ReadNumber(prim, "verticalAperture", CameraVerticalAperture, time);
-        const auto clipping = Read<Float2>(prim, "clippingRange", Float2{1, float(CameraFarClip)}, time);
-        // Preserve infinite far clipping and viewport-relative aspect ratio (zero) in custom attributes.
-        const float near = float(clipping[0] * C.Scale), far = float(Read<float>(prim, "mesheditor:farClip", clipping[1], time) * C.Scale);
-        if (TokenOf(prim, "projection", "perspective") == "orthographic") return Orthographic{.Mag = {float(horizontal / OrthographicAperturePerUnit * C.Scale), float(vertical / OrthographicAperturePerUnit * C.Scale)}, .FarClip = far, .NearClip = near};
-        return Perspective{.FieldOfViewRad = float(2 * std::atan(vertical / (2 * focal))), .FarClip = far, .NearClip = near, .AspectRatio = Read<float>(prim, "mesheditor:aspectRatio", float(horizontal / vertical), time)};
+    void ReadCamera(Prim prim, SceneNode &node, bool &resampled) {
+        auto &shot = std::get<SceneCamera>(node.Content);
+        auto &camera = shot.Optics;
+        auto read = [&]<class T>(std::string_view name, ChannelTarget target, auto &field, auto convert, T fallback) {
+            auto attr = AttributeOf(prim, name);
+            const auto get = [&](Time t) { return attr ? Get<T>(*attr, t) : std::nullopt; };
+            field = convert(get({}).value_or(fallback));
+            if (!attr) return;
+            const auto times = SampleTimes(std::array{attr}, Timing, resampled);
+            if (times.empty()) return;
+            AnimationChannel ch{.Target = target};
+            if constexpr (std::same_as<T, double>) ch.WideRest = field;
+            else ch.Rest.push_back(float(field));
+            for (double t : times) {
+                auto v = get(t);
+                if (!v) ch.Blocks.push_back(uint32_t(ch.Times.size()));
+                ch.Times.push_back(Timing.Seconds(t));
+                const auto sample = convert(v.value_or(fallback));
+                if constexpr (std::same_as<T, double>) ch.Wide.push_back(sample);
+                else ch.Values.push_back(float(sample));
+            }
+            node.Tracks.push_back(std::move(ch));
+        };
+        read("projection", animation::ProjectionTarget(), camera.Parallel, [](const Token &v) { return v.Text == "orthographic"; }, Token{"perspective"});
+        CameraScalars(C.Scale, Timing.TimeCodesPerSecond, [&]<auto M>(std::string_view name, double scale, auto fallback) {
+            read(name, animation::Target<M>(), camera.*M, [=](auto v) { return v * scale; }, fallback);
+        });
+        const Float2 clipping{1, float(CameraFarClip)};
+        read("clippingRange", animation::Target<&CameraOptics::NearClip>(), camera.NearClip, [&](auto v) { return v[0] * C.Scale; }, clipping);
+        read("clippingRange", animation::Target<&CameraOptics::FarClip>(), camera.FarClip, [&](auto v) { return v[1] * C.Scale; }, clipping);
+        if (const auto far = Get<float>(prim, "mesheditor:farClip")) camera.FarClip = *far * C.Scale;
+        if (const auto aspect = Get<float>(prim, "mesheditor:aspectRatio"); aspect && *aspect == 0 && !camera.Parallel) {
+            camera.Horizontal = 0;
+        }
+        if (auto a = AttributeOf(prim, "clippingPlanes")) {
+            auto planes = [&](Time time) {
+                CameraPlanes::List result;
+                if (auto array = GetArray<Float4>(*a, time))
+                    for (const auto &p : array->Elements) result.push_back({p[0], p[1], p[2], float(p[3] * C.Scale)});
+                return result;
+            };
+            auto times = SampleTimes(std::array{a}, Timing, resampled);
+            CameraPlanes data{.Default = planes({})};
+            for (double t : times) data.Keys.emplace(Timing.Seconds(t), planes(t));
+            if (!times.empty() || !data.Default.empty()) shot.Planes = std::move(data);
+        }
     }
 
     // Convert to linear Rec. 709 and apply the optional temperature tint.
@@ -991,34 +1031,8 @@ struct Reader {
             return times;
         };
         const auto &content = Out.Nodes[node].Content;
-        if (const auto *camera = std::get_if<CameraLens>(&content)) {
-            std::vector<float> lens, aspect, near, far;
-            // Use the default projection for each sampled lens.
-            const auto times = sample({"focalLength", "horizontalAperture", "verticalAperture", "clippingRange"}, [&](double t) {
-                std::visit(
-                    [&](const auto &c) {
-                        if constexpr (std::same_as<std::decay_t<decltype(c)>, Orthographic>) lens.append_range(std::array{c.Mag.x, c.Mag.y});
-                        else lens.push_back(c.FieldOfViewRad), aspect.push_back(c.AspectRatio);
-                        near.push_back(c.NearClip);
-                        far.push_back(c.FarClip);
-                    },
-                    ReadCamera(prim, t)
-                );
-            });
-            std::visit(
-                [&](const auto &rest) {
-                    if constexpr (std::same_as<std::decay_t<decltype(rest)>, Orthographic>) {
-                        add(ChannelField::Magnification, times, std::move(lens), std::array{rest.Mag.x, rest.Mag.y});
-                    } else {
-                        add(ChannelField::FieldOfView, times, std::move(lens), std::array{rest.FieldOfViewRad});
-                        add(ChannelField::AspectRatio, times, std::move(aspect), std::array{rest.AspectRatio});
-                    }
-                    add(ChannelField::NearClip, times, std::move(near), std::array{rest.NearClip});
-                    add(ChannelField::FarClip, times, std::move(far), std::array{rest.FarClip});
-                },
-                *camera
-            );
-        } else if (const auto *light = std::get_if<Light>(&content)) {
+        if (std::holds_alternative<SceneCamera>(content)) ReadCamera(prim, Out.Nodes[node], resampled);
+        else if (const auto *light = std::get_if<Light>(&content)) {
             const auto rest = light->Value;
             std::vector<std::optional<Attribute>> shape_transforms;
             const auto normalization = type == "SphereLight" ? AttributeOf(prim, "inputs:normalize") : std::nullopt;
@@ -1240,7 +1254,7 @@ struct Reader {
             if (same == placements.end()) placements.push_back({owner, Chain});
             node.GeometrySource = Out.Nodes[owner].Path;
         } else if (type == "Camera") {
-            node_here().Content = ReadCamera(prim);
+            node_here().Content = SceneCamera{};
         } else if (std::ranges::contains(LightTypes, type)) {
             if (auto light = ReadLight(prim, type)) {
                 node_here().Content = Light{.Value = *light};
@@ -1303,7 +1317,7 @@ struct Reader {
         } else if (type == "Xform" || (type != "Scope" && !type.empty())) {
             // Import bare Xforms and unsupported prims as empties while preserving data.
             node_here();
-            if (type != "Xform" && type != "SkelRoot") Problem(std::format("{} prims import as Empties", type));
+            if (type != "Xform" && type != "SkelRoot" && type != "RenderSettings" && type != "RenderProduct") Problem(std::format("{} prims import as Empties", type));
         }
         if (hold_kept) HoldKept(prim, type, node_here, unread);
         if (visit_children) {

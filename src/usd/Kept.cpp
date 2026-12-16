@@ -19,7 +19,7 @@ constexpr std::string_view SphereNames[]{"radius"};
 constexpr std::string_view AxialNames[]{"radius", "height", "axis"};
 constexpr std::string_view TwoRadiiNames[]{"radiusTop", "radiusBottom", "height", "axis"};
 constexpr std::string_view PlaneNames[]{"width", "length", "axis"};
-constexpr std::string_view CameraNames[]{"projection", "focalLength", "horizontalAperture", "verticalAperture", "clippingRange"};
+constexpr std::string_view CameraNames[]{"projection", "focalLength", "horizontalAperture", "verticalAperture", "clippingRange", "clippingPlanes", "horizontalApertureOffset", "verticalApertureOffset", "fStop", "focusDistance", "shutter:open", "shutter:close", "exposure", "exposure:iso", "exposure:time", "exposure:fStop", "exposure:responsivity"};
 constexpr std::string_view LightNames[]{"inputs:intensity", "inputs:exposure", "inputs:color", "inputs:enableColorTemperature", "inputs:colorTemperature", "inputs:normalize", "inputs:shadow:enable"};
 constexpr std::string_view DistantNames[]{"inputs:angle"};
 constexpr std::string_view SphereLightNames[]{"inputs:radius", "treatAsPoint", "inputs:shaping:cone:angle", "inputs:shaping:cone:softness"};

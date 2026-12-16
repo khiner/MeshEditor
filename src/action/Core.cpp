@@ -1,4 +1,5 @@
 #include "action/Core.h"
+#include "CameraTypes.h"
 #include "action/Dispatch.h"
 #include "action/Errors.h"
 #include "animation/AnimationData.h"
@@ -13,7 +14,6 @@
 #include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
-#include "scene/CameraLens.h"
 #include "scene/Instance.h"
 #include "snapshot/SnapshotRoles.h"
 #include "timeline/Timeline.h"

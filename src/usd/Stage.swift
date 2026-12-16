@@ -727,6 +727,11 @@ public func usd_property_authored(_ stage: UnsafeMutableRawPointer, _ kind: UsdO
     property(box(stage), kind, index).isAuthored
 }
 
+@_cdecl("usd_has_default")
+public func usd_has_default(_ stage: UnsafeMutableRawPointer, _ attribute: Int32) -> Bool {
+    box(stage).attributes[Int(attribute)].hasAuthoredMetadata(DefaultField)
+}
+
 // Spline data is omitted from allAuthoredMetadata and timeSamples.
 @_cdecl("usd_has_spline")
 public func usd_has_spline(_ stage: UnsafeMutableRawPointer, _ attribute: Int32) -> Bool {

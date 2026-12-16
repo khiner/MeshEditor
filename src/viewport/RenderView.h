@@ -9,6 +9,7 @@ struct RenderView {
     CameraView Camera;
     vec2 Extent;
     ViewportDisplay Display;
+    OutputFrame Output{};
 
     bool operator==(const RenderView &) const = default;
 

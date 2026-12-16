@@ -6,7 +6,6 @@
 #include "mesh/Primitives.h"
 #include "object/ObjectOps.h"
 #include "render/ObjectGeometry.h"
-#include "scene/CameraLens.h"
 #include "scene/Defaults.h"
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
@@ -124,9 +123,9 @@ state::Entity AddEmpty(state::Registry &r, const ObjectCreateInfo &info) {
     return CreateExtrasObject(r, ObjectType::Empty, info, "Empty");
 }
 
-state::Entity AddCamera(state::Registry &r, const ObjectCreateInfo &info, std::optional<CameraLens> props) {
+state::Entity AddCamera(state::Registry &r, const ObjectCreateInfo &info, const CameraOptics &props) {
     const auto entity = CreateExtrasObject(r, ObjectType::Camera, info, "Camera");
-    SetLens(r, entity, props.value_or(CameraLens{Defaults::PerspectiveCamera}));
+    r.emplace<CameraOptics>(entity, props);
     return entity;
 }
 

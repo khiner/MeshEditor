@@ -169,6 +169,7 @@ inline MeshletBounds ResolveMeshletBounds(
 }
 
 inline bool MeshletBoundsInFrustum(const thread Scene &scene, MeshletBounds bounds) {
+    if (scene.View.ClipPlaneCount && CameraClipped(scene, bounds.Center, bounds.Sphere ? bounds.Radius : length(bounds.Ax) + length(bounds.Ay) + length(bounds.Az))) return false;
     return bounds.Sphere ?
         sphere_in_frustum(scene.ViewProj(), bounds.Center, bounds.Radius) :
         in_frustum(scene.ViewProj(), bounds.Center, bounds.Ax, bounds.Ay, bounds.Az);

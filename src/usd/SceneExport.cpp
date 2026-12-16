@@ -16,7 +16,9 @@
 #include "SortUnique.h"
 #include "TransformMath.h"
 #include "animation/Clips.h"
+#include "animation/Evaluate.h"
 #include "animation/Fields.h"
+#include "animation/Refine.h"
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
 #include "audio/AcousticMaterial.h"
@@ -49,11 +51,11 @@
 #include "render/MaterialComponents.h"
 #include "render/MaterialTextureSchema.h"
 #include "render/ObjectGeometry.h"
-#include "scene/CameraLens.h"
 #include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "timeline/Timeline.h"
+#include "usd/CameraFields.h"
 
 #include <cmath>
 #include <format>
@@ -311,19 +313,8 @@ struct Writer {
         const auto *clip = ClipOf(e);
         return clip ? clip->Find(target) : nullptr;
     }
-    // Use document values without a time and animated or rest values otherwise.
-    template<typename C> C At(state::Entity e, C value, std::optional<float> seconds = {}) const {
-        for (const auto *channel : ChannelsOf(e)) {
-            if (channel->Target.Component != animation::StoreOf<C>() || channel->Rest.size() != channel->Target.Count) continue;
-            const auto values = seconds ? Evaluate(*channel, *seconds) : channel->Rest;
-            auto *field = reinterpret_cast<std::byte *>(&value) + channel->Target.Offset;
-            if (channel->Target.Kind == ValueKind::Bool) {
-                const uint32_t flag = values[0] != 0.f;
-                std::memcpy(field, &flag, sizeof flag);
-            } else {
-                std::memcpy(field, values.data(), values.size() * sizeof(float));
-            }
-        }
+    template<typename C> C At(state::Entity e, C value, std::optional<double> seconds = {}) const {
+        for (const auto &channel : ::ChannelsOf(ClipOf(e))) animation::ApplyChannel(value, channel, seconds);
         return value;
     }
     // Merge key times for linear USD sampling and keep the last key at duplicate times.
@@ -333,15 +324,10 @@ struct Writer {
         for (const auto *channel : channels) {
             if (!channel || channel->Times.empty()) continue;
             if (std::ranges::adjacent_find(channel->Times) != channel->Times.end()) Problem("Channel keys at the time of their next key are left out");
-            times.append_range(channel->Times);
-            if (channel->Interp == AnimationInterpolation::Step) {
-                for (const auto t : channel->Times | std::views::drop(1)) times.push_back(std::nextafter(t, -std::numeric_limits<float>::infinity()));
-            } else if (channel->Interp == AnimationInterpolation::CubicSpline) {
-                AddFrames(*channel, times);
-            }
+            animation::AppendTimes(times, *channel);
+            if (channel->Interp == AnimationInterpolation::CubicSpline) AddFrames(*channel, times);
         }
-        std::ranges::sort(times);
-        times.erase(std::ranges::unique(times).begin(), times.end());
+        SortUnique(times);
         return times;
     }
     void AddFrames(const AnimationChannel &channel, std::vector<float> &times) const {
@@ -505,65 +491,110 @@ struct Writer {
         for (size_t k = 0; k < channel->Times.size(); ++k) Set(attribute, Token{channel->Values[k] == 0.f ? "invisible" : "inherited"}, CodeOf(channel->Times[k]));
     }
 
-    void WriteCamera(PrimSpec prim, state::Entity e) {
-        auto lens = *LensOf(R, e);
-        std::visit([&](auto &l) { l = At(e, l); }, lens);
-        PutToken(prim, "projection", std::holds_alternative<Orthographic>(lens) ? "orthographic" : "perspective", false);
-        // Use a million-meter far plane and preserve infinity in a custom attribute.
-        const auto clipping = [](float near, float far) { return Float2{near, std::isfinite(far) ? far : float(CameraFarClip)}; };
-        const auto infinite_far = [&](float far) {
-            if (!std::isfinite(far)) PutCustom(prim, "farClip", "float", far);
-        };
-        const auto aperture = [](float mag) { return Solve(double(mag) * OrthographicAperturePerUnit, [&](float a) { return float(double(a) / OrthographicAperturePerUnit) == mag; }); };
-        if (const auto *ortho = std::get_if<Orthographic>(&lens)) {
-            const auto h = Attr(prim, "horizontalAperture", "float"), v = Attr(prim, "verticalAperture", "float"), clip = Attr(prim, "clippingRange", "float2");
-            Set(h, aperture(ortho->Mag.x));
-            Set(v, aperture(ortho->Mag.y));
-            Set(clip, clipping(ortho->NearClip, ortho->FarClip));
-            infinite_far(ortho->FarClip);
-            const auto mag = ChannelOf(e, animation::Target<&Orthographic::Mag>()), near = ChannelOf(e, animation::Target<&Orthographic::NearClip>()), far = ChannelOf(e, animation::Target<&Orthographic::FarClip>());
-            for (const auto t : TimesOf(std::array{mag, near, far})) {
-                const auto at = At(e, *ortho, t);
-                Set(h, aperture(at.Mag.x), CodeOf(t));
-                Set(v, aperture(at.Mag.y), CodeOf(t));
-                Set(clip, clipping(at.NearClip, at.FarClip), CodeOf(t));
-            }
-            return;
-        }
-        const auto &perspective = std::get<Perspective>(lens);
-        // Vary apertures near the defaults by a few float steps to recover exact field of view and aspect ratio when focal length alone skips values.
-        const auto apertures = [&](float fov, float aspect) {
-            const auto fov_of = [](float vertical, float f) { return float(2 * std::atan(double(vertical) / (2 * double(f)))); };
-            std::array found{float(CameraHorizontalAperture), float(CameraVerticalAperture), float(CameraFocalLength)};
-            for (float below = float(CameraHorizontalAperture), above = below; const auto i : std::views::iota(0, 8)) {
-                for (const float horizontal : {below, above}) {
-                    const float vertical = aspect > 0 ? Solve(double(horizontal) / aspect, [&](float v) { return float(double(horizontal) / v) == aspect; }) : float(CameraVerticalAperture);
-                    const float focal = Solve(vertical / (2 * std::tan(double(fov) / 2)), [&](float f) { return fov_of(vertical, f) == fov; });
-                    if (i == 0) found = {horizontal, vertical, focal};
-                    if (fov_of(vertical, focal) == fov && (aspect <= 0 || float(double(horizontal) / vertical) == aspect)) return std::array{horizontal, vertical, focal};
+    // USD has a focus distance but no target. Evaluate just the two ancestor chains at export.
+    void WriteFocus(PrimSpec prim, state::Entity camera, const CameraOptics &base) {
+        const auto *fallback = ChannelOf(camera, animation::Target<&CameraOptics::FocusDistance>());
+        std::vector<double> times;
+        for (auto root : {camera, base.FocusTarget})
+            for (auto e = root; e != state::Null; e = TransformParent(R, e))
+                for (auto ch : ChannelsOf(e)) {
+                    auto key = ch->Target.Component;
+                    if (ch != fallback && key != state::Key<PosedLocal>() && key != state::Key<BoneDelta>()) continue;
+                    animation::AppendTimes(times, *ch);
                 }
-                below = std::nextafter(below, 0.f), above = std::nextafter(above, INFINITY);
+        const auto world = [&](state::Entity e, std::optional<double> time) {
+            Affine result;
+            for (; e != state::Null; e = TransformParent(R, e)) {
+                const auto channels = ::ChannelsOf(time ? ClipOf(e) : nullptr);
+                Transform local;
+                if (const auto *index = R.try_get<const BoneIndex>(e)) {
+                    const auto &object = R.get<const ArmatureObject>(R.get<const SubElementOf>(e).Parent);
+                    const auto &bone = R.get<const Armature>(object.Entity).Bones[index->Index];
+                    const auto delta = At(e, R.get<const BoneDelta>(e), time);
+                    local = ComposeWithDelta(bone.RestLocal, delta.Value);
+                } else if (const auto *rest = ComposedLocal(R, e, LocalPose::Authored)) {
+                    local = animation::EvaluatePose(rest, channels, time.value_or(0)).value_or(*rest);
+                }
+                result = ToAffine(local) * result;
+                if (const auto *stack = R.try_get<const TransformStack>(e)) result = EvaluateStack(*stack, channels, time.value_or(0)).Value * result;
             }
-            return found;
+            return result;
         };
-        // Use the default aperture aspect for viewport cameras and record zero as a custom attribute.
-        if (!perspective.HasAspectRatio()) PutCustom(prim, "aspectRatio", "float", 0.f);
-        infinite_far(perspective.FarClip);
-        const auto focal = Attr(prim, "focalLength", "float"), h = Attr(prim, "horizontalAperture", "float"), v = Attr(prim, "verticalAperture", "float"), clip = Attr(prim, "clippingRange", "float2");
-        const auto [horizontal, vertical, focal_length] = apertures(perspective.FieldOfViewRad, perspective.AspectRatio);
-        Set(focal, focal_length);
-        Set(h, horizontal);
-        Set(v, vertical);
-        Set(clip, clipping(perspective.NearClip, perspective.FarClip));
-        const auto fov = ChannelOf(e, animation::Target<&Perspective::FieldOfViewRad>()), aspect = ChannelOf(e, animation::Target<&Perspective::AspectRatio>());
-        const auto near = ChannelOf(e, animation::Target<&Perspective::NearClip>()), far = ChannelOf(e, animation::Target<&Perspective::FarClip>());
-        for (const auto t : TimesOf(std::array{fov, aspect, near, far})) {
-            const auto at = At(e, perspective, t);
-            const auto [ht, vt, ft] = apertures(at.FieldOfViewRad, at.AspectRatio);
-            Set(focal, ft, CodeOf(t));
-            Set(h, ht, CodeOf(t));
-            Set(v, vt, CodeOf(t));
-            Set(clip, clipping(at.NearClip, at.FarClip), CodeOf(t));
+        const auto focus = [&](std::optional<double> time) {
+            const auto eye = world(camera, time);
+            const float distance = Dot(world(base.FocusTarget, time).P - eye.P, RotationOf(eye) * vec3{0, 0, -1});
+            if (distance > 0) return distance;
+            auto c = base;
+            if (fallback) animation::ApplyChannel(c, *fallback, time);
+            return c.FocusDistance;
+        };
+        const auto attr = Attr(prim, "focusDistance", "float");
+        Set(attr, focus({}));
+        if (animation::Refine(times, focus, [&](double t, float d) { Set(attr, d, CodeOf(t)); }))
+            Problem("Sampled nonlinear target focus for USD interpolation");
+    }
+
+    void WriteCamera(PrimSpec prim, state::Entity e) {
+        using C = CameraOptics;
+        const auto base = At(e, R.get<const C>(e));
+        if (!base.Horizontal) PutCustom(prim, "aspectRatio", "float", 0.f);
+        if (!std::isfinite(base.FarClip)) PutCustom(prim, "farClip", "float", base.FarClip);
+
+        const auto write = [&](std::string_view name, std::string_view type, const AnimationChannel *a, const AnimationChannel *b, auto value) {
+            auto attr = Attr(prim, name, type);
+            Set(attr, value(base));
+            if (!a && !b) return;
+            std::vector<double> times;
+            for (const auto *ch : {a, b})
+                if (ch) animation::AppendTimes(times, *ch);
+            const auto sample = [&](double time) {
+                auto c = base;
+                if (a) animation::ApplyChannel(c, *a, time);
+                if (b) animation::ApplyChannel(c, *b, time);
+                return value(c);
+            };
+            const auto blocked = [&](const AnimationChannel *ch, double t) {
+                if (!ch || ch->Blocks.empty()) return false;
+                const auto i = std::ranges::upper_bound(ch->Times, t) - ch->Times.begin();
+                return ch->Blocked(i ? i - 1 : 0);
+            };
+            if constexpr (std::same_as<decltype(value(base)), float>) {
+                if ((b || base.Angular || (a && a->Interp == AnimationInterpolation::CubicSpline)) && (!a || a->Blocks.empty()) && (!b || b->Blocks.empty())) {
+                    if (animation::Refine(times, sample, [&](double t, float v) { Set(attr, v, CodeOf(t)); }))
+                        Problem(std::format("Sampled nonlinear camera {} for USD interpolation", name));
+                    return;
+                }
+            }
+            SortUnique(times);
+            for (double t : times) {
+                if (blocked(a, t) || blocked(b, t)) Block(attr, CodeOf(t));
+                else Set(attr, sample(t), CodeOf(t));
+            }
+        };
+        write("projection", "token", ChannelOf(e, animation::ProjectionTarget()), nullptr, [](const C &c) { return Token{c.Parallel ? "orthographic" : "perspective"}; });
+        write("clippingRange", "float2", ChannelOf(e, animation::Target<&C::NearClip>()), ChannelOf(e, animation::Target<&C::FarClip>()), [](const C &c) {
+            return Float2{c.NearClip, std::isfinite(c.FarClip) ? c.FarClip : float(CameraFarClip)};
+        });
+        CameraScalars(1, CodesPerSecond, [&]<auto M>(std::string_view name, double scale, auto fallback) {
+            if (name == "focusDistance" && base.FocusTarget != state::Null && R.valid(base.FocusTarget)) return WriteFocus(prim, e, base);
+            using T = decltype(fallback);
+            const auto *key = ChannelOf(e, animation::Target<M>());
+            const auto *height = base.Angular && (name == "focalLength" || name == "horizontalAperture") ? ChannelOf(e, animation::Target<&C::HalfHeight>()) : nullptr;
+            write(name, std::same_as<T, double> ? "double" : "float", key, height, [&](const C &c) {
+                const double v = name == "focalLength" ? c.FocalLength() : name == "horizontalAperture" ? c.HalfWidth() :
+                                                                                                          c.*M;
+                return T(v / scale);
+            });
+        });
+        if (const auto *planes = R.try_get<const CameraPlanes>(e)) {
+            auto attr = Attr(prim, "clippingPlanes", "float4[]");
+            const auto put = [&](const auto &list, Time t) {
+                std::vector<Float4> values;
+                for (const auto &p : list) values.push_back({p.x, p.y, p.z, p.w});
+                SetArray(attr, std::span<const Float4>{values}, t);
+            };
+            put(planes->Default, {});
+            for (const auto &[time, list] : planes->Keys) put(list, CodeOf(time));
         }
     }
 
@@ -3125,6 +3156,32 @@ struct Writer {
         return {};
     }
 
+    void WriteOutputs() {
+        auto *outputs = R.try_get<const RenderOutputs>(state::Document);
+        if (!outputs) return;
+        if (!outputs->Active.empty()) SetMetadata(Root(S), "renderSettingsPrimPath", ScalarValue(outputs->Active));
+        const auto write = [&](const auto &entry, bool settings) {
+            const auto &[name, out] = entry;
+            auto prim = DefinePrim(S, name, settings ? "RenderSettings" : "RenderProduct");
+            const auto &f = out.Fields;
+            if (auto it = Paths.find(f.Camera); it != Paths.end()) {
+                const auto &path = !out.ForwardedCamera.empty() && it->second == out.CameraPath ? out.ForwardedCamera : it->second;
+                Bind(prim, "camera", std::array{path});
+            } else if (f.Camera != state::Null) Problem(std::format("Camera for {} was removed", name));
+            else if (!out.CameraPath.empty()) Bind(prim, "camera", std::array{out.CameraPath});
+            if (settings && (!out.Products.empty() || !out.ForwardedProducts.empty())) Bind(prim, "products", out.ForwardedProducts.empty() ? out.Products : out.ForwardedProducts);
+            if (f.Resolution) Put(prim, "resolution", "int2", *f.Resolution, true);
+            if (f.PixelAspect) Put(prim, "pixelAspectRatio", "float", *f.PixelAspect, true);
+            if (f.Policy) PutToken(prim, "aspectRatioConformPolicy", ConformNames[size_t(*f.Policy)]);
+            if (auto w = f.Window) Put(prim, "dataWindowNDC", "float4", Float4{w->x, w->y, w->z, w->w}, true);
+            if (f.DisableDof) Put(prim, "disableDepthOfField", "bool", *f.DisableDof, true);
+            if (f.Shutter == ShutterMode::Open) Put(prim, "instantaneousShutter", "bool", true, true);
+            else if (f.Shutter) Put(prim, "disableMotionBlur", "bool", f.Shutter == ShutterMode::Current, true);
+            for (const auto &[key, type] : out.Blocks) Block(Attr(prim, key, type, true), {});
+        };
+        for (auto &out : outputs->Settings) write(out, true);
+        for (auto &out : outputs->Products) write(out, false);
+    }
     void WriteKept() {
         std::map<state::Entity, std::string_view> prototype_of;
         for (const auto &[subgraph, prototype] : PrototypePaths) {
@@ -4063,6 +4120,7 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     }
     w.WriteMaterials();
     w.WriteKept();
+    w.WriteOutputs();
     if (const auto result = w.WriteSourceVariants(); !result) return std::unexpected{result.error()};
     if (!roots.empty()) {
         // A scene root can also appear in a prototype planned later.

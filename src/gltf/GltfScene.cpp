@@ -30,7 +30,6 @@
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "render/Textures.h"
-#include "scene/CameraLens.h"
 #include "scene/SceneGraph.h"
 #include "scene/SceneGraphOps.h"
 #include "timeline/Timeline.h"
@@ -892,18 +891,11 @@ std::vector<Transform> ReadInstanceTransforms(const fastgltf::Asset &asset, cons
     return transforms;
 }
 
-CameraLens ConvertCamera(const fastgltf::Camera &cam) {
-    return std::visit(
-        [](const auto &source) -> CameraLens {
-            using P = std::decay_t<decltype(source)>;
-            if constexpr (std::same_as<P, fastgltf::Camera::Perspective>) {
-                return Perspective{.FieldOfViewRad = source.yfov, .FarClip = source.zfar.value_or(std::numeric_limits<float>::infinity()), .NearClip = source.znear, .AspectRatio = source.aspectRatio.value_or(0.f)};
-            } else {
-                return Orthographic{.Mag = {source.xmag, source.ymag}, .FarClip = source.zfar, .NearClip = source.znear};
-            }
-        },
-        cam.camera
-    );
+CameraOptics ConvertCamera(const fastgltf::Camera &cam) {
+    if (const auto *p = std::get_if<fastgltf::Camera::Perspective>(&cam.camera))
+        return {.Angular = true, .Lens = p->yfov, .Horizontal = p->aspectRatio.value_or(0.f), .NearClip = p->znear, .FarClip = p->zfar.value_or(INFINITY)};
+    const auto &o = std::get<fastgltf::Camera::Orthographic>(cam.camera);
+    return {.Parallel = 1, .Horizontal = o.xmag, .HalfHeight = o.ymag, .NearClip = o.znear, .FarClip = o.zfar};
 }
 
 SceneLight ConvertLight(const fastgltf::Light &light) {
@@ -1463,8 +1455,7 @@ ImportedObjects ImportObjects(state::Registry &r, const fastgltf::Asset &asset, 
                 }
             } else if (!mesh_index && camera_index) {
                 const auto &cam = asset.cameras[*camera_index];
-                e = ::AddCamera(r, {.Name = std::move(name), .Transform = transform, .Select = MeshObjectCreateInfo::SelectBehavior::None});
-                SetLens(r, e, ConvertCamera(cam));
+                e = ::AddCamera(r, {.Name = std::move(name), .Transform = transform, .Select = MeshObjectCreateInfo::SelectBehavior::None}, ConvertCamera(cam));
                 node.Camera = *camera_index;
                 node.CameraName = cam.name;
                 if (objects.FirstCamera == state::Null && plan.SceneReach[scene_index][node_index]) objects.FirstCamera = e;

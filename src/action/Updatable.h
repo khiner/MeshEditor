@@ -19,8 +19,7 @@ struct Animations;
 struct ImageLight;
 struct BoneDelta;
 struct OrbitToActive;
-struct Orthographic;
-struct Perspective;
+struct CameraOptics;
 struct PhysicsJoint;
 struct PhysicsMaterial;
 struct PhysicsMotion;
@@ -41,7 +40,7 @@ namespace action {
 using UpdatableComponents = TypeList<
     Transform, PosedLocal, BoneDelta, TransformGizmoState, OrbitToActive,
     ViewportDisplay, AnisotropicFilter, ViewportTheme, InterfaceTheme, TimelineTheme, TimelineNavigation, MaterialPreviewLighting, RenderedLighting,
-    SceneLight, ImageLight, Perspective, Orthographic, MaterialVariants, MaterialPreview,
+    SceneLight, ImageLight, CameraOptics, MaterialVariants, MaterialPreview,
     Animations,
     PhysicsSimulationSettings, PhysicsMaterial, PhysicsMotion, PhysicsVelocity, ColliderPolicy, CollisionFilter, PhysicsJoint, ColliderMaterial, TriggerNodes,
     ModalGain, ModalTuning, ModalSoundControls, Striker, SurfaceSoundControls, AudioOutputMix,

@@ -385,7 +385,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const auto &viewport_changes = r.Resources.get<const ViewportChanges>();
     const auto &scene_changes = r.Resources.get<const SceneChanges>();
     auto &armature_changes = r.Resources.get<ArmatureChanges>();
-    const auto &animation_changes = r.Resources.get<const AnimationChanges>();
+    auto &animation_changes = r.Resources.get<AnimationChanges>();
     const auto &mesh_changes = r.Resources.get<const MeshChanges>();
     const auto &render_changes = r.Resources.get<const RenderChanges>();
     const auto &sound_vertex_changes = r.Resources.get<const SoundVertexChanges>();
@@ -436,7 +436,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const bool advance = playback.CurrentFrame != evaluated_from || last.Animation != active;
     if (!rendering) last = {playback.CurrentFrame, active};
     // Display frames start at one and motion blur uses fractional frames.
-    const double eval_seconds = sampling ? std::max(0., pf - 1.) / r.get<const TimelineRange>(state::Document).Fps : animation::FrameSeconds(r, playback.CurrentFrame);
+    const double eval_seconds = sampling ? (pf - 1.) / r.get<const TimelineRange>(state::Document).Fps : animation::FrameSeconds(r, playback.CurrentFrame);
     // Only the shading owner updates textures, environments and sampler anisotropy.
     const bool owns_shading = OwnsShading(r);
     // Upload textures after compilation identifies the sampled channels and before geometry evaluation samples them.
@@ -502,6 +502,11 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     // Geometry evaluation requires current animated fields, bone deltas and poses.
     if (advance && !rendering && pass != EventPass::Restore) {
         r.clear<UnkeyedPose>();
+    }
+    if (!rendering && (pass == EventPass::Restore || !animation_changes.Edited.empty())) {
+        animation_changes.SceneAnimated = std::ranges::any_of(r.view<const AnimationClips>(state::Stored), [&](state::Entity e) {
+            return std::ranges::any_of(ChannelsOf(animation::ActiveClip(r, e)), [](const auto &ch) { return ch.Target.Component != state::Key<CameraOptics>(); });
+        });
     }
     animation::EvaluateOwners(r, eval_seconds, advance || rendering, pass != EventPass::Restore && (advance || rendering || !animation_changes.Edited.empty()));
     if (advance || !animation_changes.Edited.empty()) redraw();
@@ -852,9 +857,18 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             if (const auto *geometry = r.try_get<const ObjectGeometry>(e)) dirty_sound_selection_meshes.insert(geometry->Entity);
         }
     }
-    if (!render_changes.CameraLens.empty()) {
+    const auto &lenses = render_changes.CameraLens;
+    if (!lenses.empty()) {
         scene_state.OverlayJobsDirty = true;
-        request();
+        for (const auto [viewport, view, display] : r.view<const ViewCameraState, const ViewportDisplay>().each()) {
+            if (!view.Output.Settings.empty() && lenses.contains(state::Document)) {
+                RequestFrame(r, viewport);
+                continue;
+            }
+            const auto camera = LookThroughCamera(r, viewport);
+            if (lenses.contains(camera) || (state::IsDerived(camera) && camera != state::Null && lenses.contains(r.BaseOf(camera)))) RequestFrame(r, viewport);
+            else if (display.ShowOverlays && display.Overlays.Extras) r.edit<Viewport>(viewport).RenderRequested = true;
+        }
     }
     std::vector<state::Entity> material_meshes;
     // Check pending assignments and slots referencing deleted materials.
@@ -1274,7 +1288,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     render.SceneLight.bind(r).on<SceneLight>(On::Create | On::Update).on<LightLinks>(On::Create | On::Update | On::Destroy).on<RenderInstance>(On::Create).on<Hidden>(On::Destroy);
     render.MorphWeights.bind(r);
     render.SceneLighting.bind(r).on<ImageLight>(On::Create | On::Update);
-    render.CameraLens.bind(r).on<Perspective>(On::Create | On::Update).on<Orthographic>(On::Create | On::Update);
+    render.CameraLens.bind(r).on<CameraOptics>(On::Create | On::Update).on<CameraPlanes>(On::Create | On::Update | On::Destroy).on<RenderOutputs>(On::Create | On::Update | On::Destroy);
     auto &view = r.Resources.emplace<ViewportChanges>();
     view.InteractionMode.bind(r).on<Interaction>(On::Create | On::Update);
     view.EditMode.bind(r).on<EditMode>(On::Create | On::Update);

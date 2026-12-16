@@ -25,6 +25,7 @@ struct SelectionSlots {
 
 // Use targets, uniforms and display settings from the viewport's current frame.
 
+std::optional<float> PickFocus(state::Registry &, state::Entity viewport, uvec2 pixel);
 // Return slot owners in slot order, including occluded objects in X-ray mode.
 std::vector<state::Entity> RunBoxSelect(state::Registry &, state::Entity viewport, std::pair<uvec2, uvec2> box_px);
 
@@ -36,6 +37,7 @@ bool SelectionThrough(const state::Registry &, state::Entity viewport);
 uvec2 SelectionPixel(vec2 extent, vec2 fraction);
 std::optional<SelectionHit> PickObject(state::Registry &, state::Entity viewport, uvec2 mouse_px, bool cycle = false);
 
+std::optional<float> PickFocus(state::Registry &, state::Entity viewport, uvec2 pixel);
 // Return slot owners in distance, depth and slot order and advance the 8-bit epoch.
 std::vector<state::Entity> RunObjectPick(state::Registry &, state::Entity viewport, uvec2 mouse_px, uint32_t radius_px = 0);
 

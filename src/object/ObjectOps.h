@@ -36,7 +36,7 @@ state::Entity AddMeshObject(state::Registry &, state::Entity mesh_entity, const 
 state::Entity CreateExtrasObject(state::Registry &, ObjectType, const ObjectCreateInfo &, std::string_view default_name);
 
 state::Entity AddEmpty(state::Registry &, const ObjectCreateInfo &);
-state::Entity AddCamera(state::Registry &, const ObjectCreateInfo &, std::optional<CameraLens> = {});
+state::Entity AddCamera(state::Registry &, const ObjectCreateInfo &, const CameraOptics &);
 state::Entity AddLight(state::Registry &, const ObjectCreateInfo &, std::optional<SceneLight> = {});
 // Use new armature data for a null data_entity.
 state::Entity AddArmature(state::Registry &, state::Entity data_entity, const ObjectCreateInfo &);

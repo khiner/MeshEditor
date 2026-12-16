@@ -5,6 +5,16 @@
 
 using numeric::Clamp, numeric::Radians;
 
+inline CameraLens ViewLens(const CameraOptics &c) {
+    const float near = c.Parallel ? c.NearClip : std::max(c.NearClip, 1.e-10f);
+    const float far = c.FarClip > near ? c.FarClip : near + std::max(1.f, std::abs(near));
+    const vec2 shift{c.ShiftX, c.ShiftY};
+    const float height = std::max(c.HalfHeight, 1.e-10f);
+    if (c.Parallel) return Orthographic{{std::max(c.HalfWidth(), 1.e-10f), height}, far, near, shift};
+    const float aspect = c.Angular ? c.Horizontal : c.Horizontal / height;
+    return Perspective{std::clamp(c.Angle(), 1.e-8f, 3.1415925f), far, near, aspect, shift / std::max(c.FocalLength(), 1.e-10f)};
+}
+
 inline float AspectRatio(const CameraLens &camera) {
     if (const auto *persp = std::get_if<Perspective>(&camera)) return persp->HasAspectRatio() ? persp->AspectRatio : DefaultAspectRatio;
     const auto &mag = std::get<Orthographic>(camera).Mag;
@@ -32,56 +42,32 @@ inline Orthographic OrthographicFromPerspective(const Perspective &perspective, 
 }
 
 // Grow the aperture's short side to match `aspect`, as UsdRender's `expandAperture` conform policy does.
-inline CameraLens ExpandAperture(const CameraLens &camera, float aspect) {
-    const float camera_aspect = AspectRatio(camera);
-    if (camera_aspect == aspect) return camera;
-    return std::visit(
-        [camera_aspect, aspect](const auto &projection) -> CameraLens {
-            using Projection = std::decay_t<decltype(projection)>;
-            auto expanded = projection;
-            if constexpr (std::same_as<Projection, Perspective>) {
-                if (aspect < camera_aspect) expanded.FieldOfViewRad = std::min(2.f * std::atan(std::tan(projection.FieldOfViewRad * 0.5f) * camera_aspect / aspect), Radians(179.f));
-                expanded.AspectRatio = aspect;
-            } else {
-                if (aspect < camera_aspect) expanded.Mag.y = projection.Mag.x / aspect;
-                else expanded.Mag.x = projection.Mag.y * aspect;
-            }
-            return expanded;
-        },
-        camera
-    );
+inline CameraLens ExpandAperture(CameraLens camera, float aspect) {
+    const float current = AspectRatio(camera);
+    if (current == aspect) return camera;
+    if (auto *p = std::get_if<Perspective>(&camera)) {
+        if (aspect < current) p->FieldOfViewRad = std::min(2.f * std::atan(std::tan(p->FieldOfViewRad * .5f) * current / aspect), Radians(179.f));
+        p->AspectRatio = aspect;
+    } else {
+        auto &mag = std::get<Orthographic>(camera).Mag;
+        if (aspect < current) mag.y = mag.x / aspect;
+        else mag.x = mag.y * aspect;
+    }
+    return camera;
 }
 
 inline float LookThroughFrameRatio(float camera_aspect, float viewport_aspect, float pad_ratio = 0.9f) {
     return camera_aspect > viewport_aspect ? viewport_aspect * pad_ratio / camera_aspect : pad_ratio;
 }
 
-inline CameraLens WidenForLookThrough(const CameraLens &camera, float viewport_aspect, float pad_ratio = 0.9f) {
+inline CameraLens WidenForLookThrough(CameraLens camera, float viewport_aspect, float pad_ratio = 0.9f) {
     const float zoom = 1.f / LookThroughFrameRatio(AspectRatio(camera), viewport_aspect, pad_ratio);
-    return std::visit(
-        [zoom](const auto &projection) -> CameraLens {
-            using Projection = std::decay_t<decltype(projection)>;
-            if constexpr (std::same_as<Projection, Perspective>) {
-                auto widened = projection;
-                widened.FieldOfViewRad = std::min(2.f * std::atan(std::tan(projection.FieldOfViewRad * 0.5f) * zoom), Radians(179.f));
-                return widened;
-            } else {
-                auto widened = projection;
-                widened.Mag *= zoom;
-                return widened;
-            }
-        },
-        camera
-    );
+    if (auto *p = std::get_if<Perspective>(&camera)) p->FieldOfViewRad = std::min(2.f * std::atan(std::tan(p->FieldOfViewRad * .5f) * zoom), Radians(179.f));
+    else std::get<Orthographic>(camera).Mag *= zoom;
+    return camera;
 }
 
 inline float ScreenPixelScale(const CameraLens &camera, float viewport_height) {
-    return std::visit(
-        [viewport_height](const auto &projection) -> float {
-            using Projection = std::decay_t<decltype(projection)>;
-            if constexpr (std::same_as<Projection, Perspective>) return 2.f * std::tan(projection.FieldOfViewRad * 0.5f) / viewport_height;
-            else return -(2.f * projection.Mag.y / viewport_height);
-        },
-        camera
-    );
+    if (const auto *p = std::get_if<Perspective>(&camera)) return 2.f * std::tan(p->FieldOfViewRad * .5f) / viewport_height;
+    return -(2.f * std::get<Orthographic>(camera).Mag.y / viewport_height);
 }

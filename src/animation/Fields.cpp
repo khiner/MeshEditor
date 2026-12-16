@@ -1,5 +1,6 @@
 #include "animation/Fields.h"
 #include "action/Dispatch.h"
+#include "animation/Clips.h"
 
 #include "animation/MorphWeights.h"
 #include "graph/Graph.h"
@@ -12,7 +13,7 @@
 
 namespace animation {
 namespace {
-using ChannelComponents = TypeList<PosedLocal, BoneDelta, Perspective, Orthographic, SceneLight, ImageLight, Visibility, graph::GeometryCache>;
+using ChannelComponents = TypeList<PosedLocal, BoneDelta, CameraOptics, SceneLight, ImageLight, Visibility, graph::GeometryCache>;
 
 bool ForChannelComponent(state::TypeKey key, auto &&f) {
     return [&]<typename... Cs>(TypeList<Cs...>) {
@@ -56,89 +57,100 @@ std::string FieldLabel(const ChannelTarget &target) {
     return label;
 }
 
-bool ReadField(const state::Registry &r, state::Entity e, const ChannelTarget &target, std::span<float> out) {
-    if (out.size() != target.Count) return false;
-    if (target.Component == state::Key<graph::GeometryCache>() && target.Offset != offsetof(graph::GeometryCache, SourceTime)) return false;
-    const auto bytes = target.Count * sizeof(float);
+const std::byte *FieldData(const state::Registry &r, state::Entity e, const ChannelTarget &target) {
+    if (!target.Count) return nullptr;
+    const void *record = nullptr;
     if (target.Component == state::Key<Material>()) {
-        const auto *material = r.try_get<const Material>(e);
-        if (!material) return false;
-        std::memcpy(out.data(), reinterpret_cast<const std::byte *>(&GetMaterials(r)[material->Index]) + target.Offset, bytes);
-        return true;
-    }
-    if (target.Component == state::Key<MorphWeightRange>()) {
+        if (const auto *m = r.try_get<const Material>(e)) record = &GetMaterials(r)[m->Index];
+    } else if (target.Component == state::Key<MorphWeightRange>()) {
         const auto *weights = r.try_get<const MorphWeightRange>(e);
-        const auto first = target.Offset / sizeof(float);
-        if (!weights || first + target.Count > weights->Weights.Count) return false;
-        std::ranges::copy(r.Resources.get<const GpuBuffers>().MorphWeightBuffer.Get(weights->Weights).subspan(first, target.Count), out.begin());
-        return true;
-    }
-    bool found = false;
-    ForChannelComponent(target.Component, [&]<typename C> {
-        const void *record = r.try_get<const C>(e);
-        if constexpr (std::same_as<C, PosedLocal>) {
+        if (weights && target.Offset / sizeof(float) + target.Count <= weights->Weights.Count)
+            record = r.Resources.get<const GpuBuffers>().MorphWeightBuffer.Get(weights->Weights).data();
+    } else ForChannelComponent(target.Component, [&]<class C> {
+        if constexpr (std::same_as<C, graph::GeometryCache>)
+            if (target.Offset != offsetof(C, SourceTime)) return;
+        record = r.try_get<const C>(e);
+        if constexpr (std::same_as<C, PosedLocal>)
             if (!record) record = r.try_get<const Transform>(e);
-        }
-        // A node without a Visibility flag reads its Hidden state.
         if constexpr (std::same_as<C, Visibility>) {
-            if (!record) {
-                out[0] = r.all_of<Hidden>(e) ? 0.f : 1.f;
-                found = true;
-                return;
-            }
+            static constexpr uint32_t visible[]{1, 0};
+            if (!record) record = &visible[r.all_of<Hidden>(e)];
         }
-        if (!record) return;
-        const auto *field = static_cast<const std::byte *>(record) + target.Offset;
-        if (target.Kind == ValueKind::Bool) {
-            uint32_t flag;
-            std::memcpy(&flag, field, sizeof flag);
-            out[0] = flag ? 1.f : 0.f;
-        } else {
-            std::memcpy(out.data(), field, bytes);
-        }
-        found = true;
     });
-    return found;
+    return record ? static_cast<const std::byte *>(record) + target.Offset : nullptr;
 }
 
-void WriteField(state::Registry &r, state::Entity e, const ChannelTarget &target, std::span<const float> in) {
-    if (in.size() != target.Count) return;
-    const auto source = std::as_bytes(in);
-    if (target.Component == state::Key<Material>()) {
-        const auto *material = r.try_get<const Material>(e);
-        if (!material) return;
-        auto &materials = r.Resources.get<MaterialRecords>();
-        const auto offset = uint64_t(material->Index) * sizeof(PBRMaterial) + target.Offset;
-        if (std::ranges::equal(materials.Contents().subspan(offset, source.size()), source)) return;
-        materials.Update(source, offset);
-        r.Resources.get<RenderChanges>().Materials.emplace(e);
-        return;
-    }
-    if (target.Component == state::Key<MorphWeightRange>()) {
-        const auto *weights = r.try_get<const MorphWeightRange>(e);
-        const auto first = target.Offset / sizeof(float);
-        if (!weights || first + target.Count > weights->Weights.Count) return;
-        auto &buffer = r.Resources.get<GpuBuffers>().MorphWeightBuffer;
-        if (std::ranges::equal(std::as_bytes(buffer.Get(weights->Weights).subspan(first, target.Count)), source)) return;
-        std::ranges::copy(in, buffer.GetMutable(weights->Weights).begin() + first);
-        r.Resources.get<RenderChanges>().MorphWeights.emplace(e);
-        return;
-    }
-    ForChannelComponent(target.Component, [&]<typename C> {
-        if constexpr (std::same_as<C, PosedLocal>) return;
-        const uint32_t flag = in[0] != 0.f;
-        const auto written = target.Kind == ValueKind::Bool ? std::as_bytes(std::span{&flag, 1u}) : source;
-        const auto *record = r.try_get<const C>(e);
-        if constexpr (std::same_as<C, Visibility>) {
-            // A node without a Visibility flag is visible.
-            if (!record) {
-                if (flag) return;
-                record = &r.emplace<C>(e);
-            }
+bool ReadField(const state::Registry &r, state::Entity e, const ChannelTarget &target, std::span<float> out) {
+    if (target.Kind == ValueKind::Double || out.size() != target.Count) return false;
+    const auto *field = FieldData(r, e, target);
+    if (!field) return false;
+    if (target.Kind == ValueKind::Bool) out.front() = *reinterpret_cast<const uint32_t *>(field) != 0;
+    else std::memcpy(out.data(), field, out.size_bytes());
+    return true;
+}
+
+double SampleDouble(const AnimationChannel &ch, std::optional<double> seconds) {
+    double value = ch.WideRest;
+    if (seconds) SampleOperation(ch, *seconds, std::span{&value, 1});
+    return value;
+}
+
+namespace {
+// Share native field conversion between playback, restore, shutter samples and both exporters.
+struct FieldSample {
+    double Scalar;
+    uint32_t Flag;
+    float Local[4];
+
+    std::span<const std::byte> Get(const AnimationChannel &ch, std::optional<double> seconds, std::vector<float> &scratch) {
+        if (ch.Target.Kind == ValueKind::Double) {
+            Scalar = SampleDouble(ch, seconds);
+            return std::as_bytes(std::span{&Scalar, 1});
         }
-        if (!record) return;
-        if (std::ranges::equal(std::span{reinterpret_cast<const std::byte *>(record) + target.Offset, written.size()}, written)) return;
-        r.patch<C>(e, [&](C &patched) { std::memcpy(reinterpret_cast<std::byte *>(&patched) + target.Offset, written.data(), written.size()); });
+        std::span<const float> value = ch.Rest;
+        if (seconds) {
+            const auto n = ch.Target.Count;
+            if (n > std::size(Local)) scratch.resize(n);
+            std::span<float> sample{n > std::size(Local) ? scratch.data() : Local, n};
+            EvaluateChannel(ch, *seconds, sample);
+            value = sample;
+        }
+        if (value.size() != ch.Target.Count) return {};
+        if (ch.Target.Kind != ValueKind::Bool) return std::as_bytes(value);
+        Flag = value.front() != 0;
+        return std::as_bytes(std::span{&Flag, 1});
+    }
+};
+} // namespace
+
+void ApplyField(std::byte *record, const AnimationChannel &ch, std::optional<double> seconds) {
+    FieldSample sample;
+    std::vector<float> scratch;
+    const auto data = sample.Get(ch, seconds, scratch);
+    std::ranges::copy(data, record + ch.Target.Offset);
+}
+
+void WriteField(state::Registry &r, state::Entity e, const AnimationChannel &ch, std::optional<double> seconds, std::vector<float> *scratch) {
+    const auto &target = ch.Target;
+    if (target.Component == state::Key<PosedLocal>()) return;
+    FieldSample sample;
+    std::vector<float> local;
+    const auto data = sample.Get(ch, seconds, scratch ? *scratch : local);
+    if (data.empty()) return;
+    const auto *field = FieldData(r, e, target);
+    if (!field || std::memcmp(field, data.data(), data.size()) == 0) return;
+    if (target.Component == state::Key<Material>()) {
+        const auto offset = uint64_t(r.get<const Material>(e).Index) * sizeof(PBRMaterial) + target.Offset;
+        r.Resources.get<MaterialRecords>().Update(data, offset);
+        r.Resources.get<RenderChanges>().Materials.emplace(e);
+    } else if (target.Component == state::Key<MorphWeightRange>()) {
+        auto &buffer = r.Resources.get<GpuBuffers>().MorphWeightBuffer;
+        const auto weights = r.get<const MorphWeightRange>(e).Weights;
+        std::ranges::copy(data, std::as_writable_bytes(buffer.GetMutable(weights)).begin() + target.Offset);
+        r.Resources.get<RenderChanges>().MorphWeights.emplace(e);
+    } else ForChannelComponent(target.Component, [&]<class C> {
+        if constexpr (std::same_as<C, Visibility>) r.get_or_emplace<C>(e);
+        r.patch<C>(e, [&](C &patched) { std::ranges::copy(data, reinterpret_cast<std::byte *>(&patched) + target.Offset); });
         if constexpr (std::same_as<C, Visibility>) ApplyVisibility(r, e);
     });
 }

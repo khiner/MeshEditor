@@ -41,18 +41,18 @@ ray CameraView::PixelToWorldRay(vec2 mouse_px, rect viewport) const {
     const auto rel = (mouse_px - viewport.pos) / viewport.size;
     const auto ndc = UvToNdc(rel);
     if (const auto *perspective = std::get_if<Perspective>(&Data)) {
-        const auto aspect = viewport.size.x / viewport.size.y;
+        const auto aspect = PixelAspect * (viewport.size.x / viewport.size.y);
         const auto t = std::tan(perspective->FieldOfViewRad * 0.5f);
         // Convert a view-space direction to world space with +Z along the camera view direction.
-        return {Position(), Basis() * Normalize(vec3{ndc.x * aspect * t, ndc.y * t, 1.f})};
+        return {Position(), Basis() * Normalize(vec3{ndc.x * aspect * t + perspective->Offset.x, ndc.y * t + perspective->Offset.y, 1.f})};
     }
 
     const auto &orthographic = std::get<Orthographic>(Data);
     const auto basis = Basis();
-    const auto view_dir = -Forward();
-    const auto aspect = viewport.size.x / viewport.size.y;
+    const auto view_dir = Tilt == vec2{} ? -Forward() : Normalize(basis * vec3{Tilt.x, Tilt.y, 1});
+    const auto aspect = PixelAspect * (viewport.size.x / viewport.size.y);
     const vec2 mag{orthographic.Mag.y * aspect, orthographic.Mag.y};
-    return {Position() + basis[0] * (ndc.x * mag.x) + basis[1] * (ndc.y * mag.y), view_dir};
+    return {Position() + basis[0] * (ndc.x * mag.x + orthographic.Offset.x) + basis[1] * (ndc.y * mag.y + orthographic.Offset.y), view_dir};
 }
 
 quat ViewCamera::OrientationFromAway(vec3 away) {
@@ -66,14 +66,21 @@ quat ViewCamera::OrientationFromAway(vec3 away) {
 
 mat4 CameraView::View() const { return LookAt(Position(), Target, Up()); }
 mat4 CameraView::Projection(float aspect_ratio) const {
-    // Clamp far in front of near, since the fields edit independently.
-    if (const auto *perspective = std::get_if<Perspective>(&Data)) {
-        return PerspectiveRh(perspective->FieldOfViewRad, aspect_ratio, perspective->NearClip, std::max(perspective->FarClip, perspective->NearClip + MinNearFarDelta));
+    aspect_ratio *= PixelAspect;
+    if (const auto *p = std::get_if<Perspective>(&Data)) {
+        auto m = PerspectiveRh(p->FieldOfViewRad, aspect_ratio, p->NearClip, p->FarClip > p->NearClip ? p->FarClip : p->NearClip + MinNearFarDelta);
+        m[2].x = p->Offset.x * m[0].x;
+        m[2].y = p->Offset.y * m[1].y;
+        return m;
     }
-
-    const auto &orthographic = std::get<Orthographic>(Data);
-    const vec2 mag{orthographic.Mag.y * aspect_ratio, orthographic.Mag.y};
-    return OrthoRh(-mag.x, mag.x, -mag.y, mag.y, NearClip(), std::max(FarClip(), NearClip() + MinNearFarDelta));
+    const auto &o = std::get<Orthographic>(Data);
+    const vec2 mag{o.Mag.y * aspect_ratio, o.Mag.y};
+    auto m = OrthoRh(-mag.x, mag.x, -mag.y, mag.y, NearClip(), FarClip() > NearClip() ? FarClip() : NearClip() + MinNearFarDelta);
+    m[3].x = -o.Offset.x * m[0].x;
+    m[3].y = -o.Offset.y * m[1].y;
+    m[2].x = Tilt.x * m[0].x;
+    m[2].y = Tilt.y * m[1].y;
+    return m;
 }
 mat3 CameraView::Basis() const {
     const auto m = ToMat3(Orientation); // {Right, Up, Away}
@@ -147,6 +154,8 @@ void RenderView::ApplyTo(SceneViewUBO &view) const {
     view.ViewRotation = ToMat3(camera_view);
     view.CameraPosition = Camera.Position();
     view.CameraNear = Camera.NearClip();
+    const auto *perspective = std::get_if<Perspective>(&Camera.Data);
+    view.CameraSlope = perspective ? perspective->Offset : Camera.Tilt;
     view.CameraFar = Camera.FarClip();
     view.TargetDepth = std::holds_alternative<Orthographic>(Camera.Data) ? (Camera.FarClip() - Camera.Distance) / (Camera.FarClip() - Camera.NearClip()) : 0.f;
     // Positive values scale with perspective depth and negative values give absolute orthographic pixel sizes.

@@ -464,6 +464,23 @@ void ForEachHitSlot(const state::Registry &r, std::span<const uint32_t> bits, ui
 }
 } // namespace
 
+std::optional<float> PickFocus(state::Registry &r, state::Entity viewport, uvec2 pixel) {
+    const auto &v = r.get<const Viewport>(viewport);
+    if (!v.Targets.Screen) return {};
+    const auto &slots = r.Resources.get<const SelectionSlots>();
+    auto &scratch = r.Resources.get<GpuBuffers>().ElementPickId;
+    scratch.SetCount<float>(1)[0] = -1;
+    SubmitSelectionPasses(r, [&](mtl::PassChain &chain) {
+        RecordVisibilityObjectSelection(r, v, chain, {.TargetPx = pixel, .BestKeySlot = slots.ElementPickId});
+    });
+    const float z = scratch.GetSpan<float>()[0];
+    if (z < 0) return {};
+    const auto &view = v.FrameView;
+    const auto p = view.Camera.Projection(view.Extent.x / view.Extent.y);
+    const auto depth = (p[3].z - z * p[3].w) / (p[2].z - z * p[2].w);
+    return depth > 0 && std::isfinite(depth) ? std::optional{depth} : std::nullopt;
+}
+
 std::vector<state::Entity> RunObjectPick(state::Registry &r, state::Entity viewport, uvec2 mouse_px, uint32_t radius_px) {
     const uint32_t max_slots = PrepareObjectQuery(r);
     if (max_slots == 0) return {};

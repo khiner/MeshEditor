@@ -30,8 +30,7 @@ ViewCamera Defaults::ViewCamera{
     {Perspective{.FieldOfViewRad = 2.f * std::atan(0.72f * 9.f / 16.f), .FarClip = std::numeric_limits<float>::infinity(), .NearClip = ViewNearClip}},
 };
 
-constexpr float DefaultPerspectiveFieldOfViewRad{Radians(60.f)};
-Perspective Defaults::PerspectiveCamera = {.FieldOfViewRad = DefaultPerspectiveFieldOfViewRad, .FarClip = DefaultPerspectiveFarClip, .NearClip = DefaultPerspectiveNearClip};
+CameraOptics Defaults::Camera{.Lens = .012f / std::tan(Radians(30.f)), .Horizontal = 0};
 
 // Match Blender's BKE_studiolight_default values in studiolight.cc.
 WorkspaceLights Defaults::WorkspaceLights{
