@@ -29,7 +29,7 @@ void UpdatePosedMeshletBlocks(state::Registry &r, const MeshStore::Record &owner
 namespace {
 void ForEachInstanceBuffer(state::Registry &r, auto &&fn) {
     auto &instances = r.Resources.get<GpuBuffers>().Instances;
-    fn(instances.TransformBuffer, sizeof(Transform));
+    fn(instances.TransformBuffer, sizeof(Affine));
     fn(instances.BoundsBuffer, sizeof(AABB));
     fn(instances.RecordBuffer, sizeof(InstanceRecord));
     for (const auto scene : r.view<const SceneBuffers>()) fn(r.edit<SceneBuffers>(scene).States, sizeof(uint8_t));

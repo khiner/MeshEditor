@@ -24,6 +24,7 @@
 #include "selection/SelectionComponents.h"
 #include "state/Registry.h"
 #include "viewport/FrameState.h"
+#include "viewport/GizmoDrag.h"
 #include "viewport/Viewport.h"
 
 namespace project {
@@ -259,7 +260,7 @@ bool Project::RevertSaved() {
 }
 bool Project::ClearHistory() {
     WaitForRender(R);
-    FinishGesture(EventPass::Settle);
+    FinishGesture();
     Settle(EventPass::Settle);
     std::optional<SavedState> saved;
     if (!SavedPath.empty()) {
@@ -288,7 +289,7 @@ void Project::Settle(EventPass pass) {
     History.SettleHashes();
 }
 void Project::ClearInteraction() {
-    R.clear<StartTransform, StartBoneLength, StartBoneDelta, StartPivot, StartScreenTransform, PendingTransform, action::DragFieldStart, AdditiveBoxSelectBaseline, PendingViewSetup>();
+    R.clear<StartLocal, StartBone, StartPivot, StartScreenTransform, PendingTransform, action::DragFieldStart, AdditiveBoxSelectBaseline, PendingViewSetup>();
     if (auto *gizmo = R.try_edit<GizmoInteraction>(state::Document)) *gizmo = {};
     auto &frame = R.Resources.get<FrameState>();
     frame.BoxDrag.reset();
@@ -332,7 +333,7 @@ void Project::Navigate(uint32_t node) {
     ++Revision;
 }
 bool Project::Replay() {
-    FinishGesture(EventPass::Settle);
+    FinishGesture();
     ResizeRecorded(0);
     if (const auto diff = History.Replay(); !diff.empty()) {
         action::FailDocument(R, "Action replay differs in " + diff + ". The document is unchanged.");

@@ -2,6 +2,7 @@
 #include "mesh/PointGeometry.h"
 #include "usd/Conversion.h"
 #include "usd/Geom.h"
+#include "usd/TransformOps.h"
 
 #include "Parallel.h"
 #include "TransformMath.h"
@@ -287,59 +288,116 @@ struct Reader {
         return it->second;
     }
 
-    // Read optional translate, orient and scale directly only when unrepeated and in that order.
-    // Preserve unit quaternion components when they reproduce OpenUSD's angle from the real part and axis from the imaginary part.
-    std::optional<Transform> OpTransform(Prim prim, Time time) const {
-        constexpr std::array<std::string_view, 3> Form{"xformOp:translate", "xformOp:orient", "xformOp:scale"};
+    // Read each ordered attribute once. A paired inverse shares the same value and schedule.
+    void ReadTransform(Prim prim, SceneNode &node) {
         const auto order = GetArray<Token>(prim, "xformOpOrder");
-        if (!order) return {};
-        const auto vector = [&](Attribute attribute) -> std::optional<Double3> {
-            if (const auto d = Get<Double3>(attribute, time)) return d;
-            if (const auto f = Get<Float3>(attribute, time)) return Double3{(*f)[0], (*f)[1], (*f)[2]};
-            return {};
-        };
-        const auto rotation = [&](Attribute attribute) -> std::optional<Quatd> {
-            if (const auto d = Get<Quatd>(attribute, time)) return d;
-            if (const auto f = Get<Quatf>(attribute, time)) return Quatd{{f->Imaginary[0], f->Imaginary[1], f->Imaginary[2]}, f->Real};
-            return {};
-        };
-        Transform t{};
-        size_t next = 0;
-        for (const auto &op : *order) {
-            while (next < Form.size() && Form[next] != op.Text) ++next;
-            const auto attribute = next < Form.size() ? AttributeOf(prim, op.Text) : std::nullopt;
-            if (!attribute) return {};
-            if (next == 0) {
-                const auto p = vector(*attribute);
-                if (!p) return {};
-                const auto r = C.Rotate(*p);
-                t.P = vec3{float(r[0] * C.Scale), float(r[1] * C.Scale), float(r[2] * C.Scale)};
-            } else if (next == 1) {
-                auto q = rotation(*attribute);
-                if (!q) return {};
-                const auto &[x, y, z] = q->Imaginary;
-                const double imaginary = x * x + y * y + z * z, w = std::clamp(q->Real, -1.0, 1.0);
-                if (!ComposesAsComponents(*q)) {
-                    const double s = imaginary > 0 ? std::sqrt((1 - w * w) / imaginary) : 0.0;
-                    q = Quatd{{x * s, y * s, z * s}, imaginary > 0 ? w : std::copysign(1.0, w)};
-                }
-                const auto axis = C.Rotate(q->Imaginary);
-                t.R = quat{float(q->Real), float(axis[0]), float(axis[1]), float(axis[2])};
-            } else {
-                const auto s = vector(*attribute);
-                if (!s) return {};
-                t.S = C.ScaleFactors(Float3{float((*s)[0]), float((*s)[1]), float((*s)[2])});
+        if (!order) return;
+        TransformStack stack;
+        const auto ops = EffectiveOrder(*order);
+        node.Local.Reset = ops.size() != order->size();
+        std::vector<std::string_view> names;
+        bool compact = !ops.empty();
+        Transform trs;
+        int prior = -1;
+        for (const auto &token : ops) {
+            const auto name = OpProperty(token);
+            const bool inv = name.size() != token.Text.size();
+            if (auto seen = std::ranges::find(names, name); seen != names.end()) {
+                stack.Order.push_back({uint32_t(seen - names.begin()), inv});
+                compact = false;
+                continue;
             }
-            ++next;
+            auto attr = AttributeOf(prim, name);
+            if (!attr) {
+                Problem(std::format("Missing transform operation {} on {}", name, node.Path));
+                continue;
+            }
+            auto source = ConvertedOp::From(C, name, TypeName(*attr));
+            if (!source) {
+                Problem(std::format("Unsupported transform operation {} of type {} on {}", name, TypeName(*attr), node.Path));
+                continue;
+            }
+            using enum OpKind;
+            auto op = source->Op;
+            op.Id = stack.NextId++;
+            const auto k = op.Kind;
+            const auto width = k == Matrix ? 16 : op.Width();
+            if (k <= TranslateZ && C.Scale != 1) op.Precision = OpPrecision::Double;
+            source->Read(C, *attr, {}, op.Default);
+            bool sampled = false;
+            const auto times = SampleTimes(std::array{attr}, Timing, sampled);
+            if (sampled) Problem("Sampled a transform spline at the display rate on " + node.Path);
+            AnimationChannel ch{};
+            ch.Times.reserve(times.size());
+            if (op.Precision == OpPrecision::Double) ch.Wide.reserve(times.size() * width);
+            else ch.Values.reserve(times.size() * width);
+            std::vector<double> v;
+            auto projective = [](const auto &a) { return a.size() == 16 && (a[3] != 0 || a[7] != 0 || a[11] != 0 || a[15] != 1); };
+            op.Projective = projective(op.Default);
+
+            for (double t : times) {
+                source->Read(C, *attr, t, v);
+                const auto seconds = Timing.Seconds(t);
+                if (!ch.Times.empty() && seconds <= ch.Times.back()) {
+                    Problem("Transform key times collide on " + node.Path);
+                    continue;
+                }
+                if (v.empty()) {
+                    ch.Blocks.push_back(uint32_t(ch.Times.size()));
+                    v.resize(width);
+                } else op.Projective |= projective(v);
+                ch.Times.push_back(seconds);
+                if (op.Precision == OpPrecision::Double) ch.Wide.append_range(v);
+                else ch.Values.append_range(v);
+            }
+            if (op.Projective) Problem("Projective transform retained with affine display on " + node.Path);
+            else if (k == Matrix) {
+                const auto pack = [](auto &values) {
+                    size_t n = 0;
+                    for (size_t j = 0; j < values.size(); ++j)
+                        if (j % 4 != 3) values[n++] = values[j];
+                    values.resize(n);
+                };
+                pack(op.Default);
+                pack(ch.Wide);
+                ch.Wide.shrink_to_fit();
+            }
+            // Keep explicit identity operations, nonstandard precisions and any non-TRS ordering editable.
+            const int slot = CompactOffset(k);
+            compact = compact && !inv && slot > prior && op.Suffix.empty() && !op.Default.empty() && ch.Blocks.empty() &&
+                op.Precision == CompactPrecision(k) && (!ch.Times.empty() || op.Default != IdentityValue(k)) &&
+                FitsCompact(k, op.Default) && FitsCompact(k, ch.Wide);
+            prior = slot;
+            if (compact) {
+                const auto &a = op.Default;
+                if (k == Orient) trs.R = quat{float(a[3]), float(a[0]), float(a[1]), float(a[2])};
+                else (k == Translate ? trs.P : trs.S) = vec3{float(a[0]), float(a[1]), float(a[2])};
+            }
+            names.push_back(name);
+            stack.Order.push_back({uint32_t(stack.Values.size()), inv});
+            if (!ch.Times.empty()) {
+                ch.Target = OpTarget(op);
+                node.Tracks.push_back(std::move(ch));
+            }
+            stack.Values.push_back(std::move(op));
         }
-        return t;
+        if (compact) {
+            node.Local.Base = trs;
+            for (auto &ch : node.Tracks) {
+                ch.Target.Offset = CompactOffset(stack.Find(ch.Target.Offset)->Kind);
+                if (!ch.Wide.empty()) {
+                    ch.Values.assign(ch.Wide.begin(), ch.Wide.end());
+                    ch.Wide = std::vector<double>{};
+                }
+            }
+        } else node.Local.Stack = std::move(stack);
     }
 
     // Defer node creation until a descendant requires it.
     struct Pending {
         Prim P;
         Matrix4 Local, World; // World coordinates relative to prototype or stage
-        std::optional<Transform> Ops;
+
         uint32_t Node{NoIndex};
         bool Invisible;
         bool Excluded{false}; // Hidden collider from excluded purpose
@@ -349,7 +407,8 @@ struct Reader {
 
     void AddNode(Pending &pending, uint32_t parent) {
         pending.Node = uint32_t(Out.Nodes.size());
-        Out.Nodes.push_back({.Path = ProxyPath(Path(pending.P)), .Name = DisplayName(pending.P), .Parent = parent, .Prototype = CurrentPrototype, .Transform = ToMat4(C.Transform(pending.Local)), .Ops = pending.Ops, .Invisible = pending.Invisible});
+        Out.Nodes.push_back({.Path = ProxyPath(Path(pending.P)), .Name = DisplayName(pending.P), .Parent = parent, .Prototype = CurrentPrototype, .Transform = ToMat4(C.Transform(pending.Local)), .Invisible = pending.Invisible});
+        ReadTransform(pending.P, Out.Nodes.back());
     }
     uint32_t Ensure(size_t depth) {
         uint32_t parent = NoIndex;
@@ -911,35 +970,12 @@ struct Reader {
     }
 
     // Sample transform, visibility, camera and light channels at their attribute times.
-    // For reset transform stacks use the parent's default-time world transform.
-    void ReadChannels(Prim prim, std::string_view type, uint32_t node, std::optional<Matrix4> reset_parent) {
+    void ReadChannels(Prim prim, std::string_view type, uint32_t node) {
         auto &channels = Out.Animation.Channels;
         bool resampled = false;
         const auto add = [&](ChannelField field, std::span<const double> times, std::vector<float> values, std::span<const float> rest, bool keep = false) {
             if (auto channel = MakeChannel(node, field, times, Timing, std::move(values), rest, keep)) channels.push_back(std::move(*channel));
         };
-        // Retain explicit keys at rest values.
-        const auto at_rest = GetArray<Token>(prim, "mesheditor:keyedAtRest").value_or(std::vector<Token>{});
-        const auto kept = [&](std::string_view field) { return std::ranges::contains(at_rest, field, &Token::Text); };
-        if (const auto times = SampleTimes(TransformAttributes(prim), Timing, resampled); !times.empty()) {
-            std::vector<float> translations, rotations, scales;
-            for (const auto t : times) {
-                const auto x = [&] {
-                    if (const auto ops = reset_parent ? std::nullopt : OpTransform(prim, t)) return *ops;
-                    const auto local = LocalTransform(prim, t);
-                    auto m = local ? std::bit_cast<Matrix4>(local->Rows) : Identity4;
-                    if (reset_parent) m = Multiply(InverseAffine(*reset_parent), m);
-                    return ToTransform(ToMat4(C.Transform(m)));
-                }();
-                translations.append_range(std::array{x.P.x, x.P.y, x.P.z});
-                rotations.append_range(std::array{x.R.x, x.R.y, x.R.z, x.R.w});
-                scales.append_range(std::array{x.S.x, x.S.y, x.S.z});
-            }
-            const auto rest = Out.Nodes[node].Ops.value_or(ToTransform(Out.Nodes[node].Transform));
-            add(ChannelField::Translation, times, std::move(translations), std::array{rest.P.x, rest.P.y, rest.P.z}, kept("translations"));
-            add(ChannelField::Rotation, times, std::move(rotations), std::array{rest.R.x, rest.R.y, rest.R.z, rest.R.w}, kept("rotations"));
-            add(ChannelField::Scale, times, std::move(scales), std::array{rest.S.x, rest.S.y, rest.S.z}, kept("scales"));
-        }
         if (const auto visibility = IsSchema(prim, "Imageable") ? AttributeOf(prim, "visibility") : std::nullopt) {
             const auto times = TimeSamples(*visibility);
             std::vector<float> visible;
@@ -1028,7 +1064,7 @@ struct Reader {
             constexpr std::array names{"size", "radius", "radiusTop", "radiusBottom", "height", "width", "length", "axis"};
             if (std::ranges::any_of(names, [&](const char *name) {
                     const auto attribute = AttributeOf(prim, name);
-                    return attribute && HasTimeSamplesOrSpline(*attribute, Timing);
+                    return attribute && HasTimeSamplesOrSpline(*attribute);
                 })) Problem(std::format("Time-varying shape parameters on {} import at their default values", Path(prim)));
         }
         if (resampled) Problem("Spline-valued attributes are resampled at each frame of the stage's range");
@@ -1149,9 +1185,8 @@ struct Reader {
         const bool resets = xformable && ResetsTransformStack(prim) && !prototype_root;
         if (resets) {
             world = local;
-            local = Multiply(InverseAffine(parent_world), local);
         }
-        Stack.push_back({.P = prim, .Local = local, .World = world, .Ops = resets ? std::nullopt : OpTransform(prim, {}), .Invisible = excluded || (IsSchema(prim, "Imageable") && AuthoredToken(prim, "visibility") == "invisible"), .Excluded = excluded});
+        Stack.push_back({.P = prim, .Local = local, .World = world, .Invisible = excluded || (IsSchema(prim, "Imageable") && AuthoredToken(prim, "visibility") == "invisible"), .Excluded = excluded});
         if (ancestor) {
             VisitToward(prim);
             Stack.pop_back();
@@ -1275,7 +1310,7 @@ struct Reader {
             for (const auto child : Children(prim)) Visit(child, false);
         }
         if (skel_root) --SkelRootDepth;
-        if (const auto node = Stack.back().Node; node != NoIndex && !part_of_parent) ReadChannels(prim, type, node, resets ? std::optional{parent_world} : std::nullopt);
+        if (const auto node = Stack.back().Node; node != NoIndex && !part_of_parent) ReadChannels(prim, type, node);
         Stack.pop_back();
         Chain.pop_back();
     }

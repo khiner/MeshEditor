@@ -1,9 +1,11 @@
 #include "GltfConvert.h"
 #include "GltfScene.h"
 #include "MaterialTable.h"
+#include "TransformExport.h"
 #include "project/Assets.h"
 #include "render/LightComponents.h"
 #include "scene/Instance.h"
+#include "timeline/Timeline.h"
 
 #include "Profile.h"
 #include "TransformMath.h"
@@ -363,6 +365,10 @@ std::optional<std::string> BakeConflict(const state::Registry &r, state::Entity 
 
 std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, const state::Registry &r, SaveOptions options) {
     const profile::CpuScope scope{"SaveGltf"};
+    const auto authored = [&](state::Entity e) {
+        if (r.all_of<TransformStack>(e)) return ToTransform(*LocalAffine(r, e, LocalPose::Authored));
+        return r.get<const Transform>(e);
+    };
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto &pipelines = GetMeshPipelines(r);
 
@@ -446,6 +452,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         state::Entity OffsetOwner{state::Null};
         const PlacedNode *Placed{};
         bool Hidden{};
+        size_t Root{}; // Outermost glTF node after expanding the local transform
     };
     std::vector<ExportNode> nodes;
     std::unordered_map<state::Entity, uint32_t> node_index_of;
@@ -468,7 +475,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 if (kind && kind->Value != ObjectType::Armature && r.all_of<Transform>(e)) node.Instances.emplace_back(e);
             }
         }
-        for (const auto [e, _t, kind] : r.view<const Transform, const ObjectKind>(state::Documents).each()) {
+        for (const auto [e, kind] : r.view<const ObjectKind>(state::Documents).each()) {
+            if (!r.all_of<Transform>(e)) continue;
             if (node_index_of.contains(e)) continue;
             if (kind.Value == ObjectType::Armature) {
                 const auto &arm = r.get<const ArmatureObject>(e);
@@ -502,7 +510,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     if (parent == InvalidOffset) continue;
                     if (node.At != InvalidOffset) {
                         nodes.push_back({.Entity = e, .Parent = parent, .Placed = &node});
-                    } else if (r.all_of<BoneIndex>(e) || (r.all_of<Transform, ObjectKind>(e) && !r.all_of<SubElementOf>(e))) {
+                    } else if (r.all_of<BoneIndex>(e) || (r.all_of<ObjectKind>(e) && r.all_of<Transform>(e) && !r.all_of<SubElementOf>(e))) {
                         nodes.push_back({.Entity = e, .Instances = {e}, .Parent = parent});
                     } else {
                         continue;
@@ -522,6 +530,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             return Child{ParentOrNull(r, e), scene_order[state::Index(e)], sibling.value_or(UINT32_MAX), ni};
         };
         for (uint32_t ni = 0; ni < entity_nodes; ++ni) {
+            if (r.all_of<ResetTransform>(nodes[ni].Entity)) continue;
             const auto *node = r.try_get<const GltfNode>(nodes[ni].Entity);
             if (node && node->Parent) {
                 const auto pit = source_to_dense.find(*node->Parent);
@@ -564,6 +573,17 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         for (uint32_t ni = entity_nodes; ni < placed_nodes; ++ni) nodes[*nodes[ni].Parent].Children.emplace_back(ni);
     }
 
+    fastgltf::Asset asset;
+    asset.defaultScene = 0;
+    const auto mark_hidden = [&](this const auto &self, uint32_t ni) -> bool {
+        auto &node = nodes[ni];
+        bool hidden = node.Placed ? node.Placed->MeshEntity == state::Null || PlacedHidden(r, node.Entity) : node.Entity != state::Null && (!r.all_of<ObjectGeometry>(node.Entity) || PlacedHidden(r, node.Entity));
+        for (const auto child : node.Children) {
+            if (!self(child)) hidden = false;
+        }
+        node.Hidden = hidden;
+        return hidden;
+    };
     const auto scenes_ordered = OrderedScenes(r);
     const auto acting_scene = FrameScene(r);
     const auto rest_image_light = [&](state::Entity scene) {
@@ -573,8 +593,17 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     };
     // Share image lights only when rest state and animation match.
     std::vector<state::Entity> image_light_scenes;
-    std::unordered_map<state::Entity, size_t> image_light_of;
     for (const auto scene : scenes_ordered) {
+        if (scene == acting_scene) asset.defaultScene = asset.scenes.size();
+        auto &out = asset.scenes.emplace_back(fastgltf::Scene{.name = r.get<const Name>(scene).Value});
+        for (uint32_t ni = 0; ni < nodes.size(); ++ni) {
+            const auto entity = nodes[ni].Entity;
+            if (entity == state::Null || nodes[ni].Parent || !InScene(r, entity, scene)) continue;
+            out.nodeIndices.emplace_back(ni);
+            mark_hidden(ni);
+        }
+        std::ranges::sort(out.nodeIndices, {}, [&](size_t ni) { return scene_order[state::Index(nodes[ni].Entity)]; });
+
         const auto *light = r.try_get<const ImageLight>(scene);
         if (!light) continue;
         const auto *prefiltered = std::get_if<PrefilteredImageLight>(&light->Source);
@@ -592,38 +621,9 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             const auto *other_clips = r.try_get<const AnimationClips>(other);
             return rest_image_light(other) == rest && (clips && other_clips ? clips->Clips == other_clips->Clips : clips == other_clips);
         });
-        image_light_of.emplace(scene, size_t(first - image_light_scenes.begin()));
+        out.imageBasedLightIndex = size_t(first - image_light_scenes.begin());
         if (first == image_light_scenes.end()) image_light_scenes.emplace_back(scene);
     }
-
-    const auto compute_roots = [&](state::Entity scene) {
-        std::vector<size_t> roots;
-        for (uint32_t ni = 0; ni < nodes.size(); ++ni) {
-            const auto entity = nodes[ni].Entity;
-            if (entity == state::Null || nodes[ni].Parent || !InScene(r, entity, scene)) continue;
-            roots.emplace_back(ni);
-        }
-        std::ranges::sort(roots, {}, [&](size_t ni) { return scene_order[state::Index(nodes[ni].Entity)]; });
-        return roots;
-    };
-
-    {
-        const auto dfs = [&](this const auto &self, uint32_t ni) -> bool {
-            auto &node = nodes[ni];
-            bool hidden = node.Placed ? node.Placed->MeshEntity == state::Null || PlacedHidden(r, node.Entity) : node.Entity != state::Null && (!r.all_of<ObjectGeometry>(node.Entity) || PlacedHidden(r, node.Entity));
-            for (const auto child : node.Children) {
-                if (!self(child)) hidden = false;
-            }
-            node.Hidden = hidden;
-            return hidden;
-        };
-        for (const auto se : scenes_ordered) {
-            for (const auto ni : compute_roots(se)) dfs(uint32_t(ni));
-        }
-    }
-
-    // Construct the asset before filters that use its allocator.
-    fastgltf::Asset asset;
 
     std::unordered_map<state::Entity, uint32_t> physics_material_to_index, joint_description_to_index, collision_filter_to_index;
     {
@@ -1149,38 +1149,46 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         asset.materials.emplace_back(material_of(pbr, meta, written, std::format("{}_{}", name, suffix_of(inputs))));
     }
 
+    TransformExport transforms{nodes.size()};
     bool uses_animation_pointer = false;
     {
         const auto *animations = r.try_get<const Animations>(state::Document);
         const auto animation_names = animations ? std::span<const std::string>{animations->Names} : std::span<const std::string>{};
         asset.animations.reserve(animation_names.size());
         for (const auto &name : animation_names) asset.animations.emplace_back(fastgltf::Animation{.name = name});
-        const auto push_channel = [&](size_t animation, fastgltf::AnimationChannel target, const AnimationChannel &channel) {
-            const auto &times = channel.Times;
-            const auto [t_min, t_max] = std::ranges::minmax_element(times);
-            const uint32_t t_acc = AddDataAccessor(std::span{times});
-            accessors[t_acc].min = MakeBounds({double(*t_min)});
-            accessors[t_acc].max = MakeBounds({double(*t_max)});
+        std::vector<float> times;
+        const TransformExport::Write push_channel = [&](size_t animation, fastgltf::AnimationChannel target, const AnimationChannel &channel) {
+            times.assign_range(channel.Times);
+            const uint32_t t_acc = AddDataAccessor(std::span<const float>{times});
+            accessors[t_acc].min = MakeBounds({double(times.front())});
+            accessors[t_acc].max = MakeBounds({double(times.back())});
             // Weights channels pack every target into scalar elements, and bool channels are unsigned bytes.
-            const uint32_t components = channel.Target.Count;
-            const bool packed = channel.Target.Component == state::Key<MorphWeightRange>();
-            const auto v_type = packed || components == 1 ? fastgltf::AccessorType::Scalar : components == 2 ? fastgltf::AccessorType::Vec2 :
-                components == 3                                                                              ? fastgltf::AccessorType::Vec3 :
-                                                                                                               fastgltf::AccessorType::Vec4;
-            const uint32_t v_count = packed ? channel.Values.size() : channel.Values.size() / components;
+            const auto width = channel.Target.Component == state::Key<MorphWeightRange>() ? 1 : channel.Target.Count;
+            using enum fastgltf::AccessorType;
+            constexpr std::array types{Scalar, Vec2, Vec3, Vec4};
+            const auto values = [&](auto &data, fastgltf::ComponentType type) {
+                return AddAccessor(std::as_bytes(std::span{data}), {.count = data.size() / width, .type = types[width - 1], .componentType = type});
+            };
             uint32_t v_acc;
             if (channel.Target.Kind == ValueKind::Bool) {
-                std::vector<uint8_t> flags(channel.Values.size());
-                for (size_t i = 0; i < flags.size(); ++i) flags[i] = channel.Values[i] != 0.f;
-                v_acc = AddAccessor(std::as_bytes(std::span{flags}), {.count = v_count, .type = v_type, .componentType = fastgltf::ComponentType::UnsignedByte});
-            } else {
-                v_acc = AddAccessor(std::as_bytes(std::span{channel.Values}), {.count = v_count, .type = v_type, .componentType = fastgltf::ComponentType::Float});
-            }
+                std::vector<uint8_t> flags;
+                flags.reserve(channel.Values.size());
+                for (auto v : channel.Values) flags.push_back(v != 0.f);
+                v_acc = values(flags, fastgltf::ComponentType::UnsignedByte);
+            } else v_acc = values(channel.Values, fastgltf::ComponentType::Float);
             auto &anim = asset.animations[animation];
             anim.samplers.emplace_back(fastgltf::AnimationSampler{.inputAccessor = t_acc, .outputAccessor = v_acc, .interpolation = FromInterp(channel.Interp)});
             target.samplerIndex = anim.samplers.size() - 1;
             anim.channels.emplace_back(std::move(target));
         };
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            nodes[i].Root = i;
+            const auto e = nodes[i].Entity;
+            if (e == state::Null || nodes[i].Placed || r.all_of<ArmatureModifier>(e)) continue;
+            if (auto *s = r.try_get<const TransformStack>(e)) {
+                nodes[i].Root = transforms.Add(i, r.get<const Transform>(e), *s, r.try_get<const AnimationClips>(e), r.get<const TimelineRange>(state::Document).Fps, push_channel);
+            }
+        }
         const auto pointer_channel = [](const gltf::PointerRow &row, size_t index, size_t element = 0) {
             return fastgltf::AnimationChannel{.samplerIndex = 0, .path = fastgltf::AnimationPath::Pointer, .pointer = std::vformat(row.Template, std::make_format_args(index, element))};
         };
@@ -1188,30 +1196,27 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             for (const auto &clip : r.get<const AnimationClips>(entity).Clips) {
                 if (clip.Animation >= animation_names.size()) continue;
                 for (const auto &source : clip.Channels) {
-                    if (source.Times.empty() || source.Target.Count == 0) continue;
+                    if (StackChannel(source.Target) || source.Times.empty() || source.Target.Count == 0) continue;
                     const auto *row = gltf::RowOf(source.Target);
                     if (!row) continue;
-                    auto channel = source;
+                    std::optional<AnimationChannel> bone;
                     std::optional<fastgltf::AnimationChannel> target;
                     switch (row->Space) {
                         case gltf::PointerSpace::Node: {
-                            std::optional<uint32_t> node;
+                            const auto it = node_index_of.find(entity);
+                            if (it == node_index_of.end()) break;
+                            const auto node = it->second;
                             if (source.Target.Component == state::Key<BoneDelta>()) {
                                 const auto arm_obj = FindArmatureObject(r, entity);
                                 const auto *arm = arm_obj != state::Null ? r.try_get<const Armature>(r.get<const ArmatureObject>(arm_obj).Entity) : nullptr;
                                 const auto index = r.get<const BoneIndex>(entity).Index;
-                                if (arm && index < arm->Bones.size()) {
-                                    if (const auto it = node_index_of.find(entity); it != node_index_of.end()) node = it->second;
-                                    ConvertBoneChannel(channel, arm->Bones[index].RestLocal, false);
-                                }
-                            } else if (const auto it = node_index_of.find(entity); it != node_index_of.end()) {
-                                node = it->second;
+                                if (!arm || index >= arm->Bones.size()) break;
+                                ConvertBoneChannel(bone.emplace(source), arm->Bones[index].RestLocal, false);
                             }
-                            if (!node) break;
                             const bool weights = source.Target.Component == state::Key<MorphWeightRange>();
-                            if (source.Target.Component == state::Key<Visibility>()) target = pointer_channel(*row, *node);
-                            else if (weights && source.Target.Count == 1 && r.get<const MorphWeightRange>(entity).Weights.Count > 1) target = pointer_channel(*row, *node, source.Target.Offset / sizeof(float));
-                            else target = fastgltf::AnimationChannel{.samplerIndex = 0, .nodeIndex = *node, .path = weights ? fastgltf::AnimationPath::Weights : gltf::NodePath(*row)};
+                            if (source.Target.Component == state::Key<Visibility>()) target = pointer_channel(*row, node);
+                            else if (weights && source.Target.Count == 1 && r.get<const MorphWeightRange>(entity).Weights.Count > 1) target = pointer_channel(*row, node, source.Target.Offset / sizeof(float));
+                            else target = fastgltf::AnimationChannel{.samplerIndex = 0, .nodeIndex = node, .path = weights ? fastgltf::AnimationPath::Weights : gltf::NodePath(*row)};
                             break;
                         }
                         case gltf::PointerSpace::Material:
@@ -1229,7 +1234,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     }
                     if (!target) continue;
                     uses_animation_pointer |= target->path == fastgltf::AnimationPath::Pointer;
-                    push_channel(clip.Animation, std::move(*target), channel);
+                    push_channel(clip.Animation, std::move(*target), bone ? *bone : source);
                 }
             }
         }
@@ -1785,14 +1790,14 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     const auto rest_world_of = [&](this const auto &self, state::Entity e) -> mat4 {
         if (const auto it = rest_world.find(e); it != rest_world.end()) return it->second;
         const auto bit = bone_rest.find(e);
-        const mat4 local = ToMatrix(bit != bone_rest.end() ? bit->second : r.get<const Transform>(e));
-        const auto parent = ParentOrNull(r, e);
+        const mat4 local = bit != bone_rest.end() ? ToMatrix(bit->second) : ToMatrix(*LocalAffine(r, e, LocalPose::Authored));
+        const auto parent = TransformParent(r, e);
         const mat4 world = parent != state::Null ? self(parent) * local : local;
         rest_world.emplace(e, world);
         return world;
     };
 
-    asset.nodes.reserve(nodes.size());
+    asset.nodes.reserve(nodes.size() + transforms.Parents.size());
     bool uses_gpu_instancing = false;
     bool uses_physics_rigid_bodies = false;
     std::vector<AcousticMaterial> audio_rigid_body_materials;
@@ -1829,7 +1834,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
 
         std::vector<size_t> children;
         children.reserve(export_node.Children.size());
-        for (const auto child : export_node.Children) children.emplace_back(child);
+        for (const auto child : export_node.Children) children.emplace_back(nodes[child].Root);
 
         if (const auto *placed = export_node.Placed) {
             const auto mesh = mesh_entity_to_index.find(placed->MeshEntity);
@@ -1837,11 +1842,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             asset.nodes.emplace_back(fastgltf::Node{
                 .meshIndex = mesh != mesh_entity_to_index.end() ? fastgltf::optional<size_t>{mesh->second} : fastgltf::optional<size_t>{},
                 .children = std::move(children),
-                .transform = fastgltf::TRS{
-                    .translation = std::bit_cast<fastgltf::math::fvec3>(local.P),
-                    .rotation = std::bit_cast<fastgltf::math::fquat>(local.R),
-                    .scale = std::bit_cast<fastgltf::math::fvec3>(local.S),
-                },
+                .transform = Trs(local),
                 .visible = visible_of(export_node, state::Null),
                 .name = node_name(placed->Source),
             });
@@ -1881,15 +1882,15 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 const auto src_parent = nodes[*export_node.Parent].Entity;
                 const auto parent = ParentOrNull(r, entity);
                 // Preserve root joint rest transforms below an armature at the object's origin.
-                const bool at_armature_origin = rest != bone_rest.end() && r.all_of<ArmatureObject>(parent) && ParentOrNull(r, parent) == src_parent && r.get<const Transform>(parent) == Transform{};
+                const bool at_armature_origin = rest != bone_rest.end() && r.all_of<ArmatureObject>(parent) && ParentOrNull(r, parent) == src_parent && authored(parent) == Transform{};
                 if (src_parent != state::Null && parent != src_parent && !at_armature_origin) return ToTransform(Inverse(rest_world_of(src_parent)) * rest_world_of(entity));
             }
             if (rest != bone_rest.end()) return rest->second;
-            return r.get<const Transform>(entity);
+            return export_node.Root >= nodes.size() ? r.get<const Transform>(entity) : authored(entity);
         }();
 
         // EXT_mesh_gpu_instancing per-instance TRS is node.WorldTransform^-1 * instance.WorldTransform.
-        std::vector<Transform> instance_worlds;
+        std::vector<Affine> instance_worlds;
         instance_worlds.reserve(export_node.Instances.size());
         for (const auto instance : export_node.Instances) instance_worlds.emplace_back(*WorldTransformOf(r, instance));
         const bool needs_instancing = mesh_index.has_value() && instance_worlds.size() > 1;
@@ -1977,14 +1978,10 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             }
         }
 
-        const auto source_matrix = gltf_node ? gltf_node->Matrix : std::nullopt;
+        const auto source_matrix = gltf_node && !r.all_of<TransformStack>(entity) ? gltf_node->Matrix : std::nullopt;
         const auto fg_transform = [&]() -> std::variant<fastgltf::TRS, fastgltf::math::fmat4x4> {
             if (source_matrix) return std::bit_cast<fastgltf::math::fmat4x4>(*source_matrix);
-            return fastgltf::TRS{
-                .translation = std::bit_cast<fastgltf::math::fvec3>(local_transform.P),
-                .rotation = std::bit_cast<fastgltf::math::fquat>(local_transform.R),
-                .scale = std::bit_cast<fastgltf::math::fvec3>(local_transform.S),
-            };
+            return Trs(local_transform);
         }();
 
         fastgltf::optional<fastgltf::AudioRigidBody> audio_rigid_body;
@@ -2113,13 +2110,13 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         }
     }
 
-    std::optional<size_t> acting_emitted;
-    for (const auto se : scenes_ordered) {
-        if (se == acting_scene) acting_emitted = asset.scenes.size();
-        auto &scene = asset.scenes.emplace_back(fastgltf::Scene{.nodeIndices = compute_roots(se), .name = r.get<const Name>(se).Value});
-        if (const auto it = image_light_of.find(se); it != image_light_of.end()) scene.imageBasedLightIndex = it->second;
+    for (auto &scene : asset.scenes)
+        for (auto &i : scene.nodeIndices) i = nodes[i].Root;
+    asset.nodes.append_range(transforms.Parents | std::views::as_rvalue);
+    if (options.Warnings) {
+        if (transforms.Sampled) options.Warnings->emplace_back("glTF samples complex transform animation. Motion between samples may differ.");
+        if (transforms.Projective) options.Warnings->emplace_back("glTF saves only the affine part of projective transforms.");
     }
-    asset.defaultScene = acting_emitted.value_or(0);
 
     asset.extensionsRequired.reserve(sa.ExtensionsRequired.size());
     for (const auto &e : sa.ExtensionsRequired) asset.extensionsRequired.emplace_back(e);

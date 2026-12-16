@@ -2,6 +2,8 @@
 
 #include "animation/AnimationData.h"
 #include "state/Entity.h"
+#include <optional>
+#include <span>
 
 namespace animation {
 struct KeyTarget {
@@ -10,23 +12,24 @@ struct KeyTarget {
 };
 
 // Convert a frame to seconds at the viewport frame rate.
-float FrameSeconds(const state::Registry &, int frame);
+double CurrentSeconds(const state::Registry &);
+double FrameSeconds(const state::Registry &, int frame);
 
 struct ChannelState {
     bool HasChannel{}, KeyAtFrame{}, Changed{};
 };
-ChannelState QueryChannel(const state::Registry &, const KeyTarget &, float seconds);
+ChannelState QueryChannel(const state::Registry &, const KeyTarget &, double seconds);
 
-// Key the current value and create the active clip and channel as needed.
-void InsertKey(state::Registry &, const KeyTarget &, float seconds);
-// Remove the key and any resulting empty channel, clip or component.
-bool DeleteKey(state::Registry &, const KeyTarget &, float seconds);
-// Delete keys at this time across all channels of the entity's active clip.
-bool DeleteKeys(state::Registry &, state::Entity, float seconds);
+// Publish once per owner, including edits to multiple operations on one object.
+void InsertKeys(state::Registry &, std::span<const KeyTarget>, double seconds);
+void DeleteKeys(state::Registry &, state::Entity, const std::optional<ChannelTarget> &, double seconds);
+
+// Drop one operation or the entire local transform across all clips.
+void RemoveTransformChannels(state::Registry &, state::Entity, std::optional<uint32_t> id = {});
 
 // Compare current field values with the active channels evaluated at seconds.
-bool AnyChanged(const state::Registry &, float seconds);
-void RecordChanged(state::Registry &, float seconds);
+bool AnyChanged(const state::Registry &, double seconds);
+void RecordChanged(state::Registry &, double seconds);
 
 // Restore rest values for fields animated only by the outgoing animation.
 void RestoreRest(state::Registry &, uint32_t from, uint32_t to);

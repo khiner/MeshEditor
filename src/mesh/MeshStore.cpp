@@ -2725,7 +2725,8 @@ std::vector<uint32_t> MeshStore::CloneMeshes(CloneCopies &copies, std::span<cons
             std::vector<uvec2> released;
             ForEachPairRun(vertices, [&](uint32_t, uint32_t to, uint32_t count) {
                 auto written = Buffers.VertexCorners.GetMutable({to * MeshElementBlockSize, count * MeshElementBlockSize});
-                for (const auto root : written) if (root.y) released.push_back(root);
+                for (const auto root : written)
+                    if (root.y) released.push_back(root);
                 std::ranges::fill(written, uvec2{InvalidOffset, 0u});
             });
             Buffers.VertexFans.Release(released);
@@ -3051,9 +3052,10 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
                         copies.Copy(arena.Buffer, {.Source = uint64_t(from) * MeshElementBlockSize * Size, .Destination = uint64_t(to + offset) * Size, .Bytes = slots * Size, .Step = bound[d] * Size, .Copies = n});
                     };
                     if (src.PointData.Count) emit(entries.front(), 0u, bound[d]);
-                    else for (uint32_t local = 0u; local * MeshElementBlockSize < bound[d]; ++local) {
-                        if (entries[local] != InvalidOffset) emit(entries[local], local * MeshElementBlockSize, std::min(MeshElementBlockSize, bound[d] - local * MeshElementBlockSize));
-                    }
+                    else
+                        for (uint32_t local = 0u; local * MeshElementBlockSize < bound[d]; ++local) {
+                            if (entries[local] != InvalidOffset) emit(entries[local], local * MeshElementBlockSize, std::min(MeshElementBlockSize, bound[d] - local * MeshElementBlockSize));
+                        }
                     if (info.References == Domain::None) return;
                     const auto reference = uint32_t(info.References);
                     copies.Offset(arena.Buffer, {.ByteOffset = to * Size, .Count = uint32_t(bound[d] * (Size / sizeof(uint32_t))), .Shift = placed.First[reference], .Copies = n, .Step = bound[d] * Size, .ShiftStep = bound[reference]});

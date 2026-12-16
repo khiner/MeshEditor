@@ -1,10 +1,10 @@
 #pragma once
+#include "EditSelection.metal"
+#include "MeshletShared.metal"
+#include "TransformUtils.metal"
 #include "gpu/MeshletDrawPushConstants.h"
 #include "gpu/MeshletRouteState.h"
-#include "MeshletShared.metal"
 #include "gpu/VisibleMeshlet.h"
-#include "TransformUtils.metal"
-#include "EditSelection.metal"
 
 struct MeshletWork {
     InstanceRecord Instance;
@@ -57,13 +57,12 @@ struct MeshletFaceValues {
 inline bool MeshletCoarse(MeshletRecord meshlet) { return meshlet.RefinedGroup != InvalidOffset; }
 
 // Apply edit visibility masks only to finest elements.
-inline bool MeshletElementHidden(const thread Scene &scene,const thread MeshletWork &work,
-    constant MeshletDrawPushConstants &pc,uint element) {
-    if (scene.View.InteractionMode!=InteractionMode::Edit || MeshletCoarse(work.Meshlet)) return false;
-    const uint handle=work.Payloads.TriangleIds[work.Meshlet.TriangleOffset+element];
-    const uint topology=MeshletPrimitiveTopology(work.Meshlet);
-    if (topology==uint(MeshPrimitiveTopology::Triangle)) return EditElementHidden(scene,work.Draw,Element::Face,scene.TriangleFace(work.Draw,handle));
-    return EditElementHidden(scene,work.Draw,topology==uint(MeshPrimitiveTopology::Line) ? Element::Edge : Element::Vertex,handle);
+inline bool MeshletElementHidden(const thread Scene &scene, const thread MeshletWork &work, constant MeshletDrawPushConstants &pc, uint element) {
+    if (scene.View.InteractionMode != InteractionMode::Edit || MeshletCoarse(work.Meshlet)) return false;
+    const uint handle = work.Payloads.TriangleIds[work.Meshlet.TriangleOffset + element];
+    const uint topology = MeshletPrimitiveTopology(work.Meshlet);
+    if (topology == uint(MeshPrimitiveTopology::Triangle)) return EditElementHidden(scene, work.Draw, Element::Face, scene.TriangleFace(work.Draw, handle));
+    return EditElementHidden(scene, work.Draw, topology == uint(MeshPrimitiveTopology::Line) ? Element::Edge : Element::Vertex, handle);
 }
 
 inline uint3 MeshletCornerIds(
@@ -105,9 +104,9 @@ inline MeshletTriangleCorners ResolveMeshletCorners(
 }
 
 inline MeshletFaceValues MeshletCoarseFace(
-    const thread Scene &scene, PrimitiveRecord primitive, InstanceRecord instance, DrawData draw, Transform world
+    const thread Scene &scene, PrimitiveRecord primitive, InstanceRecord instance, DrawData draw, Affine world
 ) {
-    const float3 scale = float3(world.S);
+    const float3 scale = AxisScale(world);
     return {
         float3(0.0f),
         0u,
@@ -127,15 +126,16 @@ inline uint MeshletFaceMaterialIndex(
 
 inline MeshletFaceValues MeshletFace(
     const thread Scene &scene, DrawData draw, InstanceRecord instance,
-    Transform world, uint triangle, bool flat_face
+    Affine world, uint triangle, bool flat_face
 ) {
     const uint face_id = scene.TriangleFace(draw, triangle);
     const uint element_state = scene.View.InteractionMode == InteractionMode::Edit && face_id != InvalidOffset ?
-        EditFaceState(scene, draw, face_id) : 0u;
+        EditFaceState(scene, draw, face_id) :
+        0u;
     const uint material_index = MeshletFaceMaterialIndex(scene, draw, face_id);
     float3 flat_world_normal = float3(0.0f);
-    if (flat_face) flat_world_normal = trs_transform_normal(world, scene.GetFaceNormal(draw, face_id));
-    const float3 scale = float3(world.S);
+    if (flat_face) flat_world_normal = TransformNormal(world, scene.GetFaceNormal(draw, face_id));
+    const float3 scale = AxisScale(world);
     return {
         flat_world_normal,
         ((element_state & STATE_SELECTED) != 0u ? 1u : 0u) |

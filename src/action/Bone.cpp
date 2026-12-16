@@ -37,10 +37,10 @@ void CommitBonePose(state::Registry &r, state::Entity bone, const Transform &edi
     const auto &delta = r.get<const BoneDelta>(bone).Value;
     const auto edited_delta = AbsoluteToDelta(rest, {edited.P, edited.R, rest.S});
     const auto next = [&] {
-        if (const auto *start = r.try_get<const StartTransform>(bone)) {
-            const auto &pd = start->ParentDelta;
-            const auto grab = AbsoluteToDelta(rest, {.P = Conjugate(pd.R) * ((start->T.P - pd.P) / pd.S), .R = Conjugate(pd.R) * start->T.R, .S = start->T.S / pd.S});
-            return AbsoluteToDelta(rest, ComposeWithDelta(rest, ComposeWithDelta(r.get<const StartBoneDelta>(bone).Value, AbsoluteToDelta(grab, edited_delta))));
+        if (const auto *start = r.try_get<const StartBone>(bone)) {
+            const auto &pd = start->Parent;
+            const auto grab = AbsoluteToDelta(rest, {.P = Conjugate(pd.R) * ((start->World.P - pd.P) / pd.S), .R = Conjugate(pd.R) * start->World.R, .S = start->World.S / pd.S});
+            return AbsoluteToDelta(rest, ComposeWithDelta(rest, ComposeWithDelta(start->Delta, AbsoluteToDelta(grab, edited_delta))));
         }
         const auto &shown = r.get<const PosedLocal>(bone).Value;
         return Transform{.P = edited.P != shown.P ? edited_delta.P : delta.P, .R = edited.R != shown.R ? edited_delta.R : delta.R};
@@ -123,7 +123,7 @@ void Apply(state::Registry &r, const Action &action) {
 
                 auto &armature = r.edit<Armature>(r.get<ArmatureObject>(arm_obj_entity).Entity);
                 const auto &arm_wt = *WorldTransformOf(r, arm_obj_entity);
-                const auto new_id = armature.AddBone("Bone", {}, {.P = (Conjugate(Normalize(arm_wt.R)) * -arm_wt.P) / arm_wt.S});
+                const auto new_id = armature.AddBone("Bone", {}, {.P = InverseTransformPoint(arm_wt, {})});
                 RebuildBoneStructure(r, r.get<ArmatureObject>(arm_obj_entity).Entity);
 
                 const auto added = AddBoneEntity(r, arm_obj_entity, new_id, ComputeBoneDisplayScales(armature));

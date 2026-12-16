@@ -1,4 +1,5 @@
 #include "selection/Selection.h"
+#include "TransformMath.h"
 
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
@@ -50,7 +51,7 @@ vec3 EditSelectionCenter(const state::Registry &r) {
         const auto *stats = GetElementSelectionSummary(r, mesh_entity, element);
         if (!stats || stats->SelectedVertexCount == 0) continue;
         const auto &world = *WorldTransformOf(r, object_entity);
-        center += float(stats->SelectedVertexCount) * world.P + Rotate(world.R, world.S * stats->PositionSum);
+        center += float(stats->SelectedVertexCount) * world.P + world.Linear * stats->PositionSum;
         vertex_count += stats->SelectedVertexCount;
     }
     return vertex_count > 0 ? center / float(vertex_count) : center;

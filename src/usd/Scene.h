@@ -8,6 +8,7 @@
 #include "mesh/MeshData.h"
 #include "mesh/Subdivision.h"
 #include "render/LightComponents.h"
+#include "scene/TransformStack.h"
 #include "scene/VariantSet.h"
 #include "usd/Audio.h"
 #include "usd/Geom.h"
@@ -156,10 +157,11 @@ struct SceneNode {
     uint32_t Parent{NoIndex};
     uint32_t Prototype{NoIndex}; // NoIndex outside prototypes
     mat4 Transform; // Local, in its parent's space
-    std::optional<::Transform> Ops; // Prefer explicit local operations to matrix decomposition.
     bool Invisible{false}; // Hide descendants too.
     bool Dropped{false}; // Skip imported ancestors and weight-only skeletons during object creation.
     NodeContent Content;
+    LocalTransformData Local;
+    std::vector<AnimationChannel> Tracks;
     std::string GprimPath; // A mesh prim path when a mesh is part of its parent node
     std::vector<MaterialSlot> SharedSlots;
     std::string GeometrySource;

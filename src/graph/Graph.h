@@ -91,7 +91,7 @@ struct SetPosition {
 struct TransformElements {
     Transform Delta{};
     vec3 Pivot{};
-    Transform Frame{};
+    Affine Frame{};
     vec3 Mirror{};
     bool AlignHandles{};
 };
@@ -103,18 +103,18 @@ struct ToSphere {
     float Factor{1.f};
     vec3 Center{};
     float Radius{0.f};
-    Transform Frame{};
+    Affine Frame{};
 };
 struct PushPull {
     float Distance{0.1f};
     vec3 Center{};
-    Transform Frame{};
+    Affine Frame{};
 };
 // Move the selected vertices along Direction by tan(Angle) times their offset from Center along Cross(Direction, Normal).
 struct Shear {
     float Angle{0.2f};
     vec3 Center{}, Direction{1, 0, 0}, Normal{0, 0, 1};
-    Transform Frame{};
+    Affine Frame{};
 };
 // Divide Angle and displacement evenly across Steps about Axis through Center.
 // Scale the region normal, each element normal or Offset by OffsetScale.
@@ -154,7 +154,7 @@ struct Warp {
     bool AutoRange{true};
     float Min{-1.f}, Max{1.f};
     quat Orientation{};
-    Transform Frame{};
+    Affine Frame{};
 };
 // Bend along the rolled X axis of Orientation from Center over Radius units.
 // Clamp fixes the start side and rigidly rotates the end side.
@@ -163,7 +163,7 @@ struct Bend {
     vec3 Center{};
     bool Clamp{true};
     quat Orientation{};
-    Transform Frame{};
+    Affine Frame{};
 };
 // Slide along the incident edge nearest Direction.
 // Even uses the selected Reference edge length or that of the first selected vertex.
@@ -172,7 +172,7 @@ struct VertexSlide {
     vec3 Direction{1, 0, 0};
     uint32_t Reference{InvalidOffset};
     bool Even{false}, Flipped{false}, Clamp{true};
-    Transform Frame{};
+    Affine Frame{};
 };
 // Slide chains across adjacent faces toward Direction at the selected Reference or first selected vertex.
 // Even uses the reference rail length.
@@ -181,7 +181,7 @@ struct EdgeSlide {
     vec3 Direction{1, 0, 0};
     uint32_t Reference{InvalidOffset};
     bool Even{false}, Flipped{false}, Clamp{true};
-    Transform Frame{};
+    Affine Frame{};
 };
 // Flatten face regions and remaining edge components independently in view or local coordinates.
 struct Flatten {
@@ -189,7 +189,7 @@ struct Flatten {
     float Factor{1.f};
     vec3 ViewNormal{0, 0, 1};
     bool X{true}, Y{true}, Z{true};
-    Transform Frame{};
+    Affine Frame{};
 };
 
 // Sharp sets flat shading on faces, marks edges directly or marks all edges incident to selected vertices.
@@ -202,7 +202,7 @@ struct MarkSharp {
 struct Knife {
     vec2 Start{}, End{}, Extent{1, 1};
     mat4 ViewProjection{1.f};
-    Transform Frame{};
+    Affine Frame{};
 };
 
 // Smooth shading clears sharp marks unless angle-based shading marks edges above the face normal threshold.

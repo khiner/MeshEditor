@@ -30,12 +30,12 @@ inline float getSpotAttenuation(float3 point_to_light, float3 spot_direction, fl
     return 0.0f;
 }
 
-inline float3 getLightEmissionDirection(Transform wt) {
-    const float3 local_plus_z = quat_rotate(float4(wt.R), float3(0.0f, 0.0f, 1.0f));
+inline float3 getLightEmissionDirection(Affine wt) {
+    const float3 local_plus_z = safeNormalize(wt.Linear.Unpack()[2], float3(0, 0, 1));
     return -safeNormalize(local_plus_z, float3(0.0f, 0.0f, 1.0f));
 }
 
-inline float3 getPointToLight(LightRecord light, Transform wt, float3 world_position, float3 emission_direction) {
+inline float3 getPointToLight(LightRecord light, Affine wt, float3 world_position, float3 emission_direction) {
     if (light.Type == LightType::Directional) return -emission_direction;
     return float3(wt.P) - world_position;
 }
@@ -46,7 +46,7 @@ inline float3 getLightIntensity(
     thread float3 &L, thread float3 &point_to_light
 ) {
     const uint model_slot = scene.View.ModelSlotOverride != InvalidSlot ? scene.View.ModelSlotOverride : light.TransformSlotOffset.Slot;
-    const Transform wt = scene.Models(model_slot)[light.TransformSlotOffset.Offset];
+    const Affine wt = scene.Models(model_slot)[light.TransformSlotOffset.Offset];
     const float3 emission_direction = getLightEmissionDirection(wt);
     point_to_light = getPointToLight(light, wt, worldPosition, emission_direction);
 
@@ -62,4 +62,3 @@ inline float3 getLightIntensity(
     }
     return range_attenuation * spot_attenuation * light.Intensity * float3(light.Color);
 }
-

@@ -92,7 +92,7 @@ void SetModalOutGain(const state::Registry &r, ModalBank &b, uint32_t slot, stat
 
 float WorldMeanScale(const state::Registry &r, state::Entity e) {
     const auto *world = WorldTransformOf(r, e);
-    return world ? MeanScale(world->S) : 1.f;
+    return world ? MeanScale(AxisScale(*world)) : 1.f;
 }
 
 // The displaced air volume in m^3 for the recoil-filter corner.
@@ -447,7 +447,7 @@ std::vector<uint32_t> RelabelSampleTriangles(std::span<const uint32_t> triangles
 SolveInputs BuildSolveInputs(const state::Registry &r, state::Entity e, state::Entity mesh_entity, const ModalSolveSettings &settings) {
     const auto &mesh = GetMesh(r, mesh_entity);
     const uint32_t num_vertices = mesh.VertexCount();
-    const vec3 node_scale = WorldTransformOf(r, e)->S;
+    const vec3 node_scale = AxisScale(*WorldTransformOf(r, e));
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto &pipelines = GetMeshPipelines(r);
     auto positions = OrdinalPositions(meshes, pipelines, std::array{mesh.GetStoreId()}).front();

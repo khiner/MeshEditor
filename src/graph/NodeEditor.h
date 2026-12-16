@@ -8,6 +8,7 @@ struct Registry;
 
 namespace graph {
 struct SubgraphRef;
+struct SubgraphPort;
 state::Entity EditorGraph(const state::Registry &, const NodesPanel &);
 // Follow `path` from the root graph to the innermost page.
 void EnterGraph(NodesPanel &, state::Entity graph, state::Entity object = state::Null, std::vector<state::Entity> path = {});
@@ -21,6 +22,7 @@ void HoldShownImage(const state::Registry &, NodesPanel::ShownImage &, std::shar
 void DrawMaterialPreview(state::Registry &, state::Entity material, std::span<const state::Entity> path);
 // Refresh subgraph usage counts on graph revision changes.
 const UseCounts &UsesOf(const state::Registry &, NodesPanel &);
+void DrawPromotedField(const state::Registry &, const SubgraphPort &, state::Entity entity, bool interactive, state::Entity instance = state::Null);
 // Show built-in subgraph ports read-only.
 void DrawSubgraphInterface(state::Registry &, SubgraphRef, bool interactive);
 void DrawAnimationTargets(const state::Registry &, NodesPanel &, uint32_t animation);

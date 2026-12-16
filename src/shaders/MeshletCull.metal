@@ -1,8 +1,9 @@
-#include "TransformUtils.metal"
-#include "SceneUBO.metal"
-#include "gpu/ClusterGroup.h"
 #include "Frustum.metal"
-#include "gpu/MeshletRouteMode.h"
+#include "MeshletShared.metal"
+#include "PyramidOcclusion.metal"
+#include "SceneUBO.metal"
+#include "TransformUtils.metal"
+#include "gpu/ClusterGroup.h"
 #include "gpu/LodFrontierBlockState.h"
 #include "gpu/LodFrontierEntry.h"
 #include "gpu/LodFrontierState.h"
@@ -11,11 +12,10 @@
 #include "gpu/MeshletClassification.h"
 #include "gpu/MeshletCullBlockState.h"
 #include "gpu/MeshletCullPushConstants.h"
-#include "MeshletShared.metal"
+#include "gpu/MeshletRouteMode.h"
 #include "gpu/MeshletRouteState.h"
 #include "gpu/MeshletWorkRange.h"
 #include "gpu/MeshletWorkState.h"
-#include "PyramidOcclusion.metal"
 
 constant uint CullBlockSize = 1024u;
 constant uint CullRouteCount = uint(MeshletRoute::Count);
@@ -31,10 +31,9 @@ struct RoutedMeshlet {
 
 inline uint RouteBit(MeshletRoute route) { return 1u << uint(route); }
 
-inline MeshletRoute OpaqueVisibilityRoute(bool cull_backfaces, Transform world) {
+inline MeshletRoute OpaqueVisibilityRoute(bool cull_backfaces, Affine world) {
     if (!cull_backfaces) return MeshletRoute::OpaqueDoubleSided;
-    const float3 scale = float3(world.S);
-    return scale.x * scale.y * scale.z < 0.0f ? MeshletRoute::OpaqueCullFront : MeshletRoute::OpaqueCullBack;
+    return determinant(world.Linear.Unpack()) < 0.0f ? MeshletRoute::OpaqueCullFront : MeshletRoute::OpaqueCullBack;
 }
 
 struct CullInstance {
@@ -72,12 +71,11 @@ inline bool InstanceFinestOnly(const thread Scene &scene, MeshletCullPushConstan
         (pc.ExactEditGeometry != 0u && (instance.Flags & edit_flags) != 0u);
 }
 
-inline float LodGroupErrorPixels(const thread Scene &scene, ClusterGroup group, Transform world) {
-    const float3 scale = abs(float3(world.S));
-    const float max_scale = max(scale.x, max(scale.y, scale.z));
+inline float LodGroupErrorPixels(const thread Scene &scene, ClusterGroup group, Affine world) {
+    const float max_scale = MaxStretch(world);
     const float error = group.Error * max_scale;
     if (scene.View.ScreenPixelScale <= 0.0f) return error / -scene.View.ScreenPixelScale;
-    const float3 center = trs_transform_point(world, float3(group.Center));
+    const float3 center = TransformPoint(world, float3(group.Center));
     const float distance = max(
         length(center - float3(scene.View.CameraPosition)) - group.Radius * max_scale, scene.View.CameraNear
     );
@@ -85,7 +83,7 @@ inline float LodGroupErrorPixels(const thread Scene &scene, ClusterGroup group, 
 }
 
 inline bool LodClusterVisible(
-    const thread Scene &scene, MeshletCullPushConstants pc, MeshletRecord meshlet, Transform world, bool finest_only, uint group_table
+    const thread Scene &scene, MeshletCullPushConstants pc, MeshletRecord meshlet, Affine world, bool finest_only, uint group_table
 ) {
     if (meshlet.GroupIndex == InvalidOffset) return true;
     if (finest_only) return meshlet.RefinedGroup == InvalidOffset;
@@ -97,13 +95,14 @@ inline bool LodClusterVisible(
 }
 
 inline bool MeshletConeVisible(
-    const thread Scene &scene, MeshletRecord meshlet, Transform world, bool deformed
+    const thread Scene &scene, MeshletRecord meshlet, Affine world, bool deformed
 ) {
-    const float3 scale = float3(world.S);
-    if (meshlet.TriangleCount < ConeCullMinTriangles || deformed || any(scale < 0.0f)) return true;
-    const float max_scale = max(scale.x, max(scale.y, scale.z));
+    const auto matrix = world.Linear.Unpack();
+    const float3 scale = AxisScale(world);
+    if (meshlet.TriangleCount < ConeCullMinTriangles || deformed || any(scale <= 0.0f) || any(abs(GramOffDiagonal(matrix)) > 1e-6f * dot(scale, scale))) return true;
+    const float max_scale = MaxStretch(world);
     const float min_scale = min(scale.x, min(scale.y, scale.z));
-    if (max_scale - min_scale > 1e-5f * max(max_scale, 1.0f)) return true;
+    if (max_scale - min_scale > 1e-5f * max_scale) return true;
 
     const int4 cone = int4(
         int(char(meshlet.ConeAxisCutoff & 0xffu)),
@@ -112,9 +111,9 @@ inline bool MeshletConeVisible(
         int(char(meshlet.ConeAxisCutoff >> 24u))
     );
     if (cone.w >= 127) return true;
-    const float3 axis = quat_rotate(float4(world.R), float3(cone.xyz) / 127.0f);
+    const float3 axis = matrix * float3(cone.xyz) / (127.0f * max_scale);
     const float cutoff = float(cone.w) / 127.0f;
-    const float3 center = trs_transform_point(world, float3(meshlet.Center));
+    const float3 center = TransformPoint(world, float3(meshlet.Center));
     const float3 camera_to_center = -TowardViewer(scene.View, center);
     // Orthographic projections share one direction across the meshlet.
     return dot(camera_to_center, axis) < cutoff * length(camera_to_center) + (scene.View.ScreenPixelScale < 0.0f ? 0.0f : meshlet.Radius * max_scale);
@@ -128,12 +127,12 @@ inline OrientedBounds InstanceBounds(const thread Scene &scene, MeshletCullPushC
 // Each pose stores bounds at stable canonical cluster keys.
 inline OrientedBounds DeformedMeshletBounds(
     const thread Scene &scene, MeshletCullPushConstants pc, VisibleMeshlet candidate,
-    CullInstance instance, Transform world
+    CullInstance instance, Affine world
 ) {
     if (instance.MeshletBoundsNamespace == InvalidOffset || pc.PosedMeshletBoundsSlot == InvalidSlot) return {};
-    const uint index = PoseAttributeIndex(scene.B,pc.PosedMeshletBoundsNodesSlot,instance.MeshletBoundsNamespace,candidate.MeshletAddress);
+    const uint index = PoseAttributeIndex(scene.B, pc.PosedMeshletBoundsNodesSlot, instance.MeshletBoundsNamespace, candidate.MeshletAddress);
     if (index == InvalidOffset) return {};
-    const AABB bounds = BindlessBuffer(AABB,scene.B,pc.PosedMeshletBoundsSlot)[index];
+    const AABB bounds = BindlessBuffer(AABB, scene.B, pc.PosedMeshletBoundsSlot)[index];
     return TransformBounds(bounds, world);
 }
 
@@ -149,7 +148,7 @@ struct MeshletBounds {
 
 inline MeshletBounds ResolveMeshletBounds(
     const thread Scene &scene, MeshletCullPushConstants pc, VisibleMeshlet candidate,
-    uint instance_slot, CullInstance instance, MeshletRecord meshlet, Transform world
+    uint instance_slot, CullInstance instance, MeshletRecord meshlet, Affine world
 ) {
     if (instance.Deformed) {
         OrientedBounds bounds = DeformedMeshletBounds(scene, pc, candidate, instance, world);
@@ -157,12 +156,15 @@ inline MeshletBounds ResolveMeshletBounds(
         if (!bounds.Valid) return {};
         return {bounds.Center, bounds.Ax, bounds.Ay, bounds.Az, 0.0f, false, true};
     }
-    const float3 scale = abs(float3(world.S));
-    const float radius = meshlet.Radius * max(scale.x, max(scale.y, scale.z));
+    const float radius = meshlet.Radius * MaxStretch(world);
     return {
-        trs_transform_point(world, float3(meshlet.Center)),
-        float3(radius, 0, 0), float3(0, radius, 0), float3(0, 0, radius),
-        radius, true, true,
+        TransformPoint(world, float3(meshlet.Center)),
+        float3(radius, 0, 0),
+        float3(0, radius, 0),
+        float3(0, 0, radius),
+        radius,
+        true,
+        true,
     };
 }
 
@@ -185,8 +187,7 @@ inline float EditEdgeMarginPixels(const thread Scene &scene, MeshletCullPushCons
 // Preserve exact selection by limiting this filter to visual edit overlays.
 inline float MeshletDiameterPixels(const thread Scene &scene, MeshletBounds bounds) {
     if (!bounds.Valid) return INFINITY;
-    return ProjectedDiameterPixels(scene, bounds.Center, bounds.Sphere ? bounds.Radius :
-        length(bounds.Ax) + length(bounds.Ay) + length(bounds.Az));
+    return ProjectedDiameterPixels(scene, bounds.Center, bounds.Sphere ? bounds.Radius : length(bounds.Ax) + length(bounds.Ay) + length(bounds.Az));
 }
 
 inline bool MeshletOccluded(
@@ -207,8 +208,7 @@ inline uint ClassifyInstanceRange(
     if (!in_frustum(scene.ViewProj(), bounds.Center, bounds.Ax, bounds.Ay, bounds.Az)) return 0u;
     if ((instance.Flags & uint(MeshletInstanceFlag::OverlayOnly)) != 0u) return 1u;
     if (pc.PyramidSamplerSlot == InvalidSlot ||
-        !MeshletOccluded(scene, pc.PyramidSamplerSlot, bounds.Center, bounds.Ax, bounds.Ay, bounds.Az,
-                         EditEdgeMarginPixels(scene, pc))) return 1u;
+        !MeshletOccluded(scene, pc.PyramidSamplerSlot, bounds.Center, bounds.Ax, bounds.Ay, bounds.Az, EditEdgeMarginPixels(scene, pc))) return 1u;
     return 0u;
 }
 
@@ -218,7 +218,7 @@ inline RoutedMeshlet ClassifyMeshlet(
 ) {
     RoutedMeshlet result{0u, false};
     const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, scene.B, pc.MeshletSlot)[candidate.MeshletAddress];
-    const Transform world = scene.Models(pc.ModelSlot)[instance_slot];
+    const Affine world = scene.Models(pc.ModelSlot)[instance_slot];
     if (!LodClusterVisible(scene, pc, meshlet, world, InstanceFinestOnly(scene, pc, instance), group_table)) return result;
     result.Coarse = meshlet.RefinedGroup != InvalidOffset;
     const MeshletBounds bounds = ResolveMeshletBounds(scene, pc, candidate, instance_slot, instance, meshlet, world);
@@ -238,8 +238,7 @@ inline RoutedMeshlet ClassifyMeshlet(
     const bool cone_visible = mode == MeshletRouteMode::Single || !cull_backfaces ||
         MeshletConeVisible(scene, meshlet, world, instance.Deformed);
     const bool occluded = !overlay_only && can_occlude && pc.PyramidSamplerSlot != InvalidSlot &&
-        MeshletOccluded(scene, pc.PyramidSamplerSlot, world_center, bounds.Ax, bounds.Ay, bounds.Az,
-                        EditEdgeMarginPixels(scene, pc));
+        MeshletOccluded(scene, pc.PyramidSamplerSlot, world_center, bounds.Ax, bounds.Ay, bounds.Az, EditEdgeMarginPixels(scene, pc));
 
     if (overlay_only && (pc.RequiredInstanceFlags & uint(MeshletInstanceFlag::ElementSelection)) == 0u) {
         result.Routes = 0u;
@@ -269,8 +268,7 @@ inline RoutedMeshlet ClassifyMeshlet(
     if (!cone_visible) result.Routes = 0u;
     if (edit_overlay && MeshletDiameterPixels(scene, bounds) >= pc.MinEditOverlayDiameterPixels) result.Routes |= RouteBit(MeshletRoute::EditOverlay);
     if ((instance.Flags & uint(MeshletInstanceFlag::Wire)) != 0u) result.Routes |= RouteBit(MeshletRoute::Wire);
-    if ((instance.Flags & (uint(MeshletInstanceFlag::Bone) | uint(MeshletInstanceFlag::BoneJoint) |
-        uint(MeshletInstanceFlag::FaceNormal) | uint(MeshletInstanceFlag::EdgeOverlay))) != 0u) {
+    if ((instance.Flags & (uint(MeshletInstanceFlag::Bone) | uint(MeshletInstanceFlag::BoneJoint) | uint(MeshletInstanceFlag::FaceNormal) | uint(MeshletInstanceFlag::EdgeOverlay))) != 0u) {
         result.Routes |= RouteBit(MeshletRoute::Overlay);
     }
     result.Routes &= pc.RouteMask;
@@ -308,8 +306,12 @@ inline CullCandidate ResolveMeshlet(
 }
 
 constant MeshletRoute SurfaceRoutes[]{
-    MeshletRoute::OpaqueCullBack, MeshletRoute::Blend, MeshletRoute::Transmission,
-    MeshletRoute::OpaqueCullFront, MeshletRoute::OpaqueDoubleSided, MeshletRoute::Coverage,
+    MeshletRoute::OpaqueCullBack,
+    MeshletRoute::Blend,
+    MeshletRoute::Transmission,
+    MeshletRoute::OpaqueCullFront,
+    MeshletRoute::OpaqueDoubleSided,
+    MeshletRoute::Coverage,
 };
 
 // Return the source-cull surface route containing entry `i`, or CullRouteCount.
@@ -371,14 +373,13 @@ inline device const MeshDisplay &WorkDisplay(const thread Scene &scene, MeshletC
 }
 
 // Conservative node error and bounds preserve classification under pruning.
-inline bool LodNodeVisible(const thread Scene &scene, LodNode node, Transform world) {
+inline bool LodNodeVisible(const thread Scene &scene, LodNode node, Affine world) {
     // Infinite error disables span pruning because the associated bounds are undefined.
     if (isinf(node.Error)) return true;
     const ClusterGroup bound{node.Center, node.Radius, node.Error};
     if (LodGroupErrorPixels(scene, bound, world) <= scene.View.LodErrorPixels) return false;
-    const float3 scale = abs(float3(world.S));
-    const float radius = node.Radius * max(scale.x, max(scale.y, scale.z));
-    return sphere_in_frustum(scene.ViewProj(), trs_transform_point(world, float3(node.Center)), radius);
+    const float radius = node.Radius * MaxStretch(world);
+    return sphere_in_frustum(scene.ViewProj(), TransformPoint(world, float3(node.Center)), radius);
 }
 
 struct LodWork {
@@ -536,7 +537,9 @@ kernel void LodFrontierEmit(
         device const MeshDisplay &display = WorkDisplay(scene, pc, work.Entry.Instance);
         const MeshElementSet header = BindlessBuffer(MeshElementSet, bindless, pc.Primitives.Sets)[display.PrimitiveSet];
         LodFrontierEntry seed{
-            work.Entry.Instance, InvalidOffset, SetTableOffset(scene, pc.Nodes, display.NodeSet),
+            work.Entry.Instance,
+            InvalidOffset,
+            SetTableOffset(scene, pc.Nodes, display.NodeSet),
             {SetTableOffset(scene, pc.Members, display.MemberSet), SetTableOffset(scene, pc.Meshlets, display.MeshletSet), header.First, SetTableOffset(scene, pc.Groups, display.GroupSet)},
         };
         // Initialize live primitive roots in handle order up to the reserved count.
@@ -588,7 +591,7 @@ kernel void MeshletCullBlockCount(
             const CullInstance instance = ResolveCullInstance(scene, pc, instance_slot);
             mesh = instance.Mesh;
             const RoutedMeshlet routed = pc.SourceVisibleSlot == InvalidSlot ? ClassifyMeshlet(scene, pc, work, candidate.GroupTable, instance_slot, instance) :
-                                                                              RoutedMeshlet{SilhouetteRoutes(scene, pc, work, instance_slot, instance, i), false};
+                                                                               RoutedMeshlet{SilhouetteRoutes(scene, pc, work, instance_slot, instance, i), false};
             routes = routed.Routes;
             coarse = routed.Routes != 0u && routed.Coarse ? 1u : 0u;
         }

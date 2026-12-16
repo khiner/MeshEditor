@@ -97,9 +97,11 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const SaveGltf &a) {
                 const auto bake = graph::BakeMaterialInputs(r, a.BakeSize, "glTF", "it exports");
-                if (auto save = gltf::SaveGltf(a.Path, r, {.Baked = bake.Materials}); !save) {
+                std::vector<std::string> warnings;
+                if (auto save = gltf::SaveGltf(a.Path, r, {.Baked = bake.Materials, .Warnings = &warnings}); !save) {
                     return Fail(r, std::format("Error saving glTF file '{}': {}", a.Path.string(), save.error()));
                 }
+                for (auto &warning : warnings) Warn(r, std::move(warning));
                 if (!r.view<const ObjectMaterialVariants>().empty()) Warn(r, "glTF saves the mesh materials and document material variants. Object material bindings and variant sets require USD.");
                 for (const auto &unbaked : bake.Unbaked) Fail(r, std::format("Saved glTF file '{}': {}", a.Path.string(), unbaked));
                 const auto records = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();

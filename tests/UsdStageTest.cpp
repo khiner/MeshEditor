@@ -3,6 +3,7 @@
 #include "RunSuites.h"
 #include "TestPaths.h"
 #include "TransformMath.h"
+#include "animation/Evaluate.h"
 #include "numeric/MatrixMath.h"
 #include "numeric/QuaternionMath.h"
 #include "usd/Animation.h"
@@ -769,19 +770,15 @@ std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, 
         if (skinned.contains(path) || !prim || usd::TypeName(*prim) != "Mesh") continue;
         if (!std::ranges::any_of(scene.Problems, [&](const std::string &problem) { return problem.contains(path); })) return std::format("skinned mesh {} of the dump is neither skinned nor reported", path);
     }
-    std::map<uint32_t, std::array<const usd::Channel *, 3>> node_channels;
-    for (const auto &channel : animation.Channels) {
-        if (channel.Field <= usd::ChannelField::Scale) node_channels[channel.Owner][uint32_t(channel.Field)] = &channel;
-    }
     for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
         const auto &node = scene.Nodes[n];
         const auto *mesh = std::get_if<uint32_t>(&node.Content);
         const auto prim = usd::PrimAt(stage, node.Path);
-        if (!prim || usd::ResetsTransformStack(*prim) || (mesh && scene.Meshes[*mesh].Skin != usd::NoIndex)) continue;
+        if (!prim || (mesh && scene.Meshes[*mesh].Skin != usd::NoIndex)) continue;
         bool resampled = false;
         const auto times = usd::SampleTimes(usd::TransformAttributes(*prim), animation.Time, resampled);
-        const auto found = node_channels.find(n);
-        const std::array<const usd::Channel *, 3> channels = found == node_channels.end() ? std::array<const usd::Channel *, 3>{} : found->second;
+        if (times.empty()) continue;
+        const auto &rest = node.Local.Base;
         for (size_t k = 0; k < times.size(); ++k) {
             // At coincident keys representing a jump, use the later value from that time onward.
             const auto t = times[k];
@@ -789,7 +786,10 @@ std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, 
             const auto local = usd::LocalTransform(*prim, t);
             if (!local) continue;
             const auto expected = std::bit_cast<std::array<double, 16>>(local->Rows);
-            if (auto difference = MatrixDifference(TransformAt(ToTransform(node.Transform), channels, animation.Time.Seconds(t)), std::span{&expected, 1}, z_up, scale); !difference.empty()) return std::format("{} transform at {} {}", node.Path, t, difference);
+            const auto seconds = animation.Time.Seconds(t);
+            const auto native = animation::EvaluatePose(&rest, node.Tracks, seconds).value_or(rest);
+            const auto evaluated = node.Local.Stack ? EvaluateStack(*node.Local.Stack, node.Tracks, seconds).Value * ToAffine(native) : ToAffine(native);
+            if (auto difference = MatrixDifference(ToMatrix(evaluated), std::span{&expected, 1}, z_up, scale); !difference.empty()) return std::format("{} transform at {} {}", node.Path, t, difference);
         }
     }
     return {};

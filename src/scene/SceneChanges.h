@@ -1,4 +1,5 @@
 #pragma once
+#include "state/DirtySet.h"
 
 struct SceneChanges {
     state::DirtySet WorldTransform; // A world transform or a bone's display scale changed.

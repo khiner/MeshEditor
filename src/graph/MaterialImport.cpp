@@ -1860,7 +1860,7 @@ std::vector<AnimationChannel> KeyInputs(state::Registry &r, MaterialImport &cont
     ForEachTexture(base, [&](const TextureInfo &t) { rotations.insert(animation::TextureTransformTargets(base, t).back().Offset); });
     ForEachKeyableField(base, base, [&](const ChannelTarget &target) {
         if (has_uv_channel(target) || !std::ranges::any_of(records, [&](const PBRMaterial &m) { return differs(m, target, base); })) return;
-        AnimationChannel channel{.Target = target, .Times = seconds};
+        AnimationChannel channel{.Target = target, .Times = {seconds.begin(), seconds.end()}};
         for (const auto &m : records)
             for (uint16_t c = 0; c < target.Count; ++c) channel.Values.push_back(FloatAt(m, target.Offset + c * sizeof(float)));
         if (rotations.contains(target.Offset)) {
@@ -1936,7 +1936,7 @@ std::expected<ImportedMaterial, std::string> ImportMaterial(state::Registry &r, 
 }
 
 std::expected<std::vector<ImportedMaterial>, std::string> ImportMaterialX(state::Registry &r, const std::filesystem::path &path) {
-    const auto stage = usd::Open(path);
+    const auto stage = usd::Open(project::ResolveAsset(r, path));
     if (!stage) return std::unexpected{std::string{"the document does not open"}};
     const auto materials = usd::Descendants(usd::Root(*stage)) | std::views::filter([](usd::Prim prim) { return usd::IsSchema(prim, "Material"); }) | std::ranges::to<std::vector>();
     if (materials.empty()) return std::unexpected{std::string{"the document holds no material"}};

@@ -1,4 +1,5 @@
 #include "action/Nodes.h"
+#include "TransformMath.h"
 #include "action/Dispatch.h"
 #include "action/Errors.h"
 #include "graph/BuiltinSubgraphs.h"
@@ -467,7 +468,7 @@ void Apply(state::Registry &r, const Action &action) {
                 r.emplace<MeshGeometryDirty>(mesh, EditSelectionAfter::Keep);
                 r.emplace<MeshElementSelection>(mesh);
                 r.emplace<SceneMembership>(placement, *membership);
-                r.emplace<Transform>(placement, *world);
+                r.emplace<Transform>(placement, ToTransform(*world));
                 r.emplace<ObjectGeometry>(placement, mesh);
                 std::optional<InlineSelection> prior;
                 if (r.all_of<MeshElementSelection>(object->Entity)) {

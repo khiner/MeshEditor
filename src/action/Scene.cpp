@@ -11,8 +11,8 @@
 #include "render/ObjectGeometry.h"
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
-#include "usd/SceneImport.h"
 #include "usd/Kept.h"
+#include "usd/SceneImport.h"
 #include "viewport/ViewportEvents.h"
 #include "viewport/ViewportScene.h"
 

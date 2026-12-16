@@ -9,7 +9,7 @@ inline BoneSphereVaryings BoneSphereMeshVertexAt(
 ) {
     const uint idx = scene.ExtrasVertex(draw, vertex_id);
     const Vertex vert = scene.Vertices(draw.VertexSlot)[scene.VertexAddress(draw, idx)];
-    const Transform world = scene.Models(draw.ModelSlot)[draw.FirstInstance];
+    const Affine world = scene.Models(draw.ModelSlot)[draw.FirstInstance];
 
     const bool is_object_mode = scene.View.InteractionMode == InteractionMode::Object;
     const float3 bone_solid = float3(scene.Theme.Colors.BoneSolid);

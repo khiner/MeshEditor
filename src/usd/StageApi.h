@@ -170,6 +170,7 @@ void usd_cache_layers(void *stage, void *context, UsdStringSink sink);
 bool usd_reload(void *stage);
 void usd_begin_sample(void *stage, bool held);
 bool usd_brackets(void *stage, int32_t attribute, double time, double *lower, double *upper);
+bool usd_has_spline(void *stage, int32_t attribute);
 void usd_time_samples(void *stage, int32_t attribute, void *context, UsdDoublesSink sink);
 void usd_connections(void *stage, int32_t attribute, void *context, UsdStringSink sink);
 void usd_targets(void *stage, int32_t relationship, void *context, UsdStringSink sink);

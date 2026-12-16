@@ -2,7 +2,6 @@
 #include "Panel.h"
 #include "action/Animation.h"
 #include "action/Dispatch.h"
-#include "timeline/Timeline.h"
 #include <imgui_internal.h>
 
 namespace ui {
@@ -27,7 +26,7 @@ std::optional<animation::ChannelState> QueryKey(const state::Registry &r, state:
     if (!r.all_of<Animations>(state::Document) || entity == state::Null) return {};
     std::vector<float> value(target.Count);
     if (value.empty() || !animation::ReadField(r, entity, target, value)) return {};
-    return animation::QueryChannel(r, {entity, target}, animation::FrameSeconds(r, r.get<const TimelinePlayback>(state::Document).CurrentFrame));
+    return animation::QueryChannel(r, {entity, target}, animation::CurrentSeconds(r));
 }
 
 KeyTint::KeyTint(const std::optional<animation::ChannelState> &state) {

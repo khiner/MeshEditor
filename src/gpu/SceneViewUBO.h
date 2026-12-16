@@ -39,11 +39,7 @@ struct SceneViewUBO {
     IblSamplers Ibl DEFAULT();
     InteractionMode InteractionMode DEFAULT();
     Element EditElement DEFAULT();
-    uint32_t IsTransforming DEFAULT();
-    vec3 PendingPivot DEFAULT();
-    vec3 PendingTranslation DEFAULT();
-    quat PendingRotation DEFAULT(1, 0, 0, 0);
-    vec3 PendingScale DEFAULT();
+    uint32_t EditingPositions DEFAULT();
     float ScreenPixelScale DEFAULT();
     vec2 ViewportSize DEFAULT();
     // Cluster LOD error threshold in pixels, with zero for original geometry

@@ -22,6 +22,8 @@ struct IndexSet {
     uint32_t mask(uint32_t page) const { return page < Masks.size() ? Masks[page] : 0u; }
     uint64_t occupied(uint32_t word) const { return word < Occupied.size() ? Occupied[word] : 0u; }
     bool contains_index(uint32_t index) const { return mask(index / IndexPage) >> (index % IndexPage) & 1u; }
+    void emplace(Entity e) { Mark(Index(e) / IndexPage, 1u << (Index(e) % IndexPage)); }
+    void erase(Entity e) { Unmark(Index(e) / IndexPage, 1u << (Index(e) % IndexPage)); }
     void Mark(uint32_t page, uint32_t mask) {
         if (!mask) return;
         if (page >= Masks.size()) {

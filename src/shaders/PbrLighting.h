@@ -215,7 +215,7 @@ __attribute__((always_inline)) inline bool LightVisibility(
     float radius = record.ShadowSize;
     if (!light.Area && !distant && radius > 0.0f) {
         const uint model_slot = view.ModelSlotOverride != InvalidSlot ? view.ModelSlotOverride : record.TransformSlotOffset.Slot;
-        const float3 scale = abs(float3(scene.Models(model_slot)[record.TransformSlotOffset.Offset].S));
+        const float3 scale = abs(AxisScale(scene.Models(model_slot)[record.TransformSlotOffset.Offset]));
         radius *= max3(scale.x, scale.y, scale.z);
     }
     const bool sized = !light.Area && radius > 0.0f;

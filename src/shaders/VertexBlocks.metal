@@ -1,4 +1,5 @@
 #pragma once
+#include "EditSelection.metal"
 #include "Frustum.metal"
 #include "MeshletShared.metal"
 #include "PyramidOcclusion.metal"
@@ -6,7 +7,6 @@
 #include "VertexBounds.metal"
 #include "gpu/SelectionAggregate.h"
 #include "gpu/VertexBlockPushConstants.h"
-#include "EditSelection.metal"
 
 constant uint VertexBlockLanes = MeshElementBlockSize / VertexBlockGroups;
 constant uint VertexBlockSimdGroups = VertexBlockLanes / 32u;
@@ -20,9 +20,9 @@ struct VertexBlockLane {
 };
 
 // Whether the block's live positions, placed by the instance, can reach the view.
-// A block without known bounds, or any instance during an object transform, stays visible.
+// A block without known bounds stays visible.
 inline bool VertexBlockVisible(
-    const thread Scene &scene, constant VertexBlockPushConstants &pc, uint block, Transform world, float margin
+    const thread Scene &scene, constant VertexBlockPushConstants &pc, uint block, Affine world, float margin
 ) {
     AABB bounds;
     if (pc.LeafSlot != InvalidSlot) bounds = BindlessBuffer(SelectionAggregate, scene.B, pc.LeafSlot)[block].Bounds;
@@ -31,7 +31,6 @@ inline bool VertexBlockVisible(
         if (at == InvalidOffset) return true;
         bounds = BindlessBuffer(AABB, scene.B, pc.BoundsValuesSlot)[at];
     }
-    if (scene.View.IsTransforming != 0u && scene.View.InteractionMode != InteractionMode::Edit) return true;
     const OrientedBounds box = TransformBounds(bounds, world);
     if (!box.Valid) return true;
     if (!in_frustum(scene.ViewProj(), box.Center, box.Ax, box.Ay, box.Az)) return false;
@@ -57,6 +56,6 @@ inline VertexBlockLane ResolveVertexBlockLane(
     const MeshElementBlock members = BindlessBuffer(MeshElementBlock, scene.B, pc.MembershipSlot)[block];
     const uint handle = members.Local * MeshElementBlockSize + slot;
     const bool present = visible != 0u && SlotLive(members, slot) &&
-        !EditElementHidden(scene,draw,Element::Vertex,handle);
+        !EditElementHidden(scene, draw, Element::Vertex, handle);
     return {instance, draw, mesh.Display.ActiveVertex, present ? handle : InvalidOffset};
 }

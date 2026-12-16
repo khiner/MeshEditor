@@ -19,11 +19,13 @@ inline MeshletEditEdgeGeometry ResolveMeshletLineEdge(const thread Scene &scene,
     const uint edge = work.Payloads.TriangleIds[work.Meshlet.TriangleOffset + element];
     const uint vertex0 = NonTriangleVertexId(work.Payloads, work.Meshlet, uint(MeshPrimitiveTopology::Line), element, 0u);
     const uint vertex1 = NonTriangleVertexId(work.Payloads, work.Meshlet, uint(MeshPrimitiveTopology::Line), element, 2u);
-    const Transform world = MeshletWorld(scene, work.Draw);
+    const Affine world = MeshletWorld(scene, work.Draw);
     return {
         MeshletPosition(scene, work.Draw, world, vertex0),
         MeshletPosition(scene, work.Draw, world, vertex1),
-        edge, vertex0, vertex1,
+        edge,
+        vertex0,
+        vertex1,
     };
 }
 
@@ -35,7 +37,7 @@ inline MeshletEditEdgeGeometry ResolveMeshletEditEdge(const thread Scene &scene,
     const uint source1 = MeshletSourceVertex(work.Payloads, work.Meshlet, local1);
     const uint vertex0 = MeshletVertexId(scene, work.Draw, uint(MeshPrimitiveTopology::Triangle), source0);
     const uint vertex1 = MeshletVertexId(scene, work.Draw, uint(MeshPrimitiveTopology::Triangle), source1);
-    const Transform world = MeshletWorld(scene, work.Draw);
+    const Affine world = MeshletWorld(scene, work.Draw);
     return {
         MeshletPosition(scene, work.Draw, world, vertex0),
         MeshletPosition(scene, work.Draw, world, vertex1),
@@ -53,11 +55,11 @@ inline bool ResolveMeshletEditEdgeCandidate(
     const uint topology = MeshletPrimitiveTopology(work.Meshlet);
     if (topology == uint(MeshPrimitiveTopology::Line) && edge_corner == 0u) {
         geometry = ResolveMeshletLineEdge(scene, work, element);
-        return !EditElementHidden(scene,work.Draw,Element::Edge,geometry.Edge);
+        return !EditElementHidden(scene, work.Draw, Element::Edge, geometry.Edge);
     }
     if (topology != uint(MeshPrimitiveTopology::Triangle)) return false;
     const uint edge = MeshletEditEdge(bindless, work, element, edge_corner);
-    if (edge == InvalidOffset || EditElementHidden(scene,work.Draw,Element::Edge,edge)) return false;
+    if (edge == InvalidOffset || EditElementHidden(scene, work.Draw, Element::Edge, edge)) return false;
     geometry = ResolveMeshletEditEdge(scene, work, element, edge_corner, edge);
     return true;
 }

@@ -49,7 +49,10 @@ std::string FieldLabel(const ChannelTarget &target) {
     if (target.Component == state::Key<Material>()) return "Material: " + action::FieldAt<PBRMaterial>(target.Offset).Path;
     if (target.Component == state::Key<MorphWeightRange>()) return "Morph weights";
     std::string label;
-    ForChannelComponent(target.Component, [&]<typename C> { label = action::FieldAt<C>(target.Offset).Path; });
+    ForChannelComponent(target.Component, [&]<typename C> {
+        const auto &field = action::FieldAt<C>(target.Offset);
+        label = field.Spec.Label ? field.Spec.Label : field.Path;
+    });
     return label;
 }
 

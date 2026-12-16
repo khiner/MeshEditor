@@ -151,7 +151,7 @@ template<Element T> void SetArray(AttributeSpec attribute, std::span<const T> va
     if constexpr (Flat<T>) FillArray<T>(attribute, values.size(), [&](std::span<T> out) { if (!values.empty()) std::memcpy(out.data(), values.data(), values.size_bytes()); }, time);
     else SetValue(attribute, detail::ValueOf(values, true), time);
 }
-void Block(AttributeSpec);
+void Block(AttributeSpec, Time = {});
 
 // Accumulate arrays in increasing time order. A constant stream costs one default.
 // Retain the end of each run before the next change to preserve interpolation.

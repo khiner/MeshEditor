@@ -100,7 +100,6 @@ struct DirtySet : IndexSet {
     PageIterator<Marked> end() const { return Marked{this, ~uint64_t{0}}.end(); }
     Marked Documents() const { return {this, DocumentPages}; }
     bool contains(Entity e) const { return e != Null && contains_index(Index(e)) && IdentityAt(*Owner, Index(e)) == e; }
-    void emplace(Entity e) { Mark(Index(e) / IndexPage, 1u << (Index(e) % IndexPage)); }
     // Clear registered sets on registry reset.
     DirtySet &bind(Registry &, Clearing = Clearing::Managed);
     void Track(TypeId, Event);

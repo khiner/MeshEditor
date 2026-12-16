@@ -56,7 +56,7 @@ void SeparateSelected(state::Registry &r, const ::selection::PrimaryEditObjectMa
         const auto object = primaries.at(copied[i]);
         const MeshObjectCreateInfo create{
             .Name = std::string{NameStem(GetName(r, object))},
-            .Transform = *WorldTransformOf(r, object),
+            .Transform = ToTransform(*WorldTransformOf(r, object)),
             .Select = MeshObjectCreateInfo::SelectBehavior::None,
         };
         created.push_back(::AddMesh(r, results[i].GeometryId, create).first);
@@ -116,7 +116,7 @@ void CombineSelected(state::Registry &r, const action::mesh::Boolean &boolean) {
 }
 
 // Evaluate transformed position operators in the primary object's world space.
-std::optional<Transform> PrimaryFrame(const state::Registry &r, state::Entity mesh_entity) {
+std::optional<Affine> PrimaryFrame(const state::Registry &r, state::Entity mesh_entity) {
     const auto &primaries = r.get<const EditPrimaries>(state::Document).Transformable;
     const auto primary = primaries.find(mesh_entity);
     if (primary == primaries.end()) return {};
@@ -142,8 +142,7 @@ std::optional<graph::ToSphere> NodeOf(const state::Registry &r, state::Entity me
             const auto id = *DrawnStoreId(r, e);
             const Mesh mesh{meshes, id};
             const auto &world = *WorldTransformOf(r, primaries.at(e));
-            auto local = Rotate(Conjugate(world.R), center - world.P);
-            for (uint32_t axis = 0u; axis < 3u; ++axis) local[axis] = world.S[axis] != 0.f ? local[axis] / world.S[axis] : 0.f;
+            auto local = InverseTransformPoint(world, center);
             for (const auto &position : VertexPositions(meshes, id, EditorGeometrySelection(meshes, id).Vertices)) {
                 distance += Length(position - local);
                 ++count;
@@ -151,10 +150,10 @@ std::optional<graph::ToSphere> NodeOf(const state::Registry &r, state::Entity me
         }
         radius = count ? float(distance / double(count)) : 0.f;
     }
-    return PrimaryFrame(r, mesh_entity).transform([&](const Transform &frame) { return graph::ToSphere{a.Factor, center, radius, frame}; });
+    return PrimaryFrame(r, mesh_entity).transform([&](const Affine &frame) { return graph::ToSphere{a.Factor, center, radius, frame}; });
 }
 std::optional<graph::PushPull> NodeOf(const state::Registry &r, state::Entity mesh_entity, const action::mesh::PushPull &a) {
-    return PrimaryFrame(r, mesh_entity).transform([&](const Transform &frame) { return graph::PushPull{a.Distance, EditSelectionCenter(r), frame}; });
+    return PrimaryFrame(r, mesh_entity).transform([&](const Affine &frame) { return graph::PushPull{a.Distance, EditSelectionCenter(r), frame}; });
 }
 bool HasCornerLayer(const state::Registry &r, state::Entity mesh_entity, bool colors, uint32_t uv_set) {
     if (!colors && uv_set >= MeshStore::MaxUvSets) return false;
@@ -172,17 +171,17 @@ std::optional<graph::Shear> NodeOf(const state::Registry &r, state::Entity mesh_
     if (a.Local) {
         const auto active = PrimaryFrame(r, GetActiveMeshEntity(r));
         if (!active) return {};
-        normal = active->R * normal * (active->S[axis] < 0.f ? -1.f : 1.f);
-        direction = active->R * direction * (active->S[ortho] < 0.f ? -1.f : 1.f);
+        normal = Normalize(Transpose(Inverse(active->Linear)) * normal);
+        direction = Normalize(active->Linear * direction);
     }
-    return PrimaryFrame(r, mesh_entity).transform([&](const Transform &frame) { return graph::Shear{a.Angle, EditSelectionCenter(r), direction, normal, frame}; });
+    return PrimaryFrame(r, mesh_entity).transform([&](const Affine &frame) { return graph::Shear{a.Angle, EditSelectionCenter(r), direction, normal, frame}; });
 }
 ViewCamera ActionCamera(const state::Registry &r) { return ViewCameraOf(r, FindActiveViewport(r)); }
 std::optional<graph::Warp> NodeOf(const state::Registry &r, state::Entity mesh_entity, const action::mesh::Warp &a) {
-    return PrimaryFrame(r, mesh_entity).transform([&](const Transform &frame) { return graph::Warp{a.Angle, a.OffsetAngle, a.Center, a.AutoRange, a.Min, a.Max, ActionCamera(r).Orientation, frame}; });
+    return PrimaryFrame(r, mesh_entity).transform([&](const Affine &frame) { return graph::Warp{a.Angle, a.OffsetAngle, a.Center, a.AutoRange, a.Min, a.Max, ActionCamera(r).Orientation, frame}; });
 }
 std::optional<graph::Bend> NodeOf(const state::Registry &r, state::Entity mesh_entity, const action::mesh::Bend &a) {
-    return PrimaryFrame(r, mesh_entity).transform([&](const Transform &frame) { return graph::Bend{a.Angle, a.Radius, a.OffsetAngle, a.Center, a.Clamp, ActionCamera(r).Orientation, frame}; });
+    return PrimaryFrame(r, mesh_entity).transform([&](const Affine &frame) { return graph::Bend{a.Angle, a.Radius, a.OffsetAngle, a.Center, a.Clamp, ActionCamera(r).Orientation, frame}; });
 }
 vec3 ActionDirection(const state::Registry &r, vec3 value, bool view_space) {
     return view_space ? ActionCamera(r).Orientation * value : value;
@@ -198,15 +197,15 @@ std::optional<graph::Bisect> NodeOf(const state::Registry &r, state::Entity, con
     return graph::Bisect{a.Point, ActionDirection(r, a.Normal, a.ViewSpace), a.ClearInner, a.ClearOuter};
 }
 std::optional<graph::VertexSlide> NodeOf(const state::Registry &r, state::Entity mesh_entity, const action::mesh::VertexSlide &a) {
-    return PrimaryFrame(r, mesh_entity).transform([&](const Transform &frame) { return graph::VertexSlide{.Factor = a.Factor, .Direction = ActionDirection(r, a.Direction, a.ViewSpace), .Even = a.Even, .Flipped = a.Flipped, .Clamp = a.Clamp, .Frame = frame}; });
+    return PrimaryFrame(r, mesh_entity).transform([&](const Affine &frame) { return graph::VertexSlide{.Factor = a.Factor, .Direction = ActionDirection(r, a.Direction, a.ViewSpace), .Even = a.Even, .Flipped = a.Flipped, .Clamp = a.Clamp, .Frame = frame}; });
 }
 std::optional<graph::EdgeSlide> NodeOf(const state::Registry &r, state::Entity mesh_entity, const action::mesh::EdgeSlide &a) {
-    return PrimaryFrame(r, mesh_entity).transform([&](const Transform &frame) { return graph::EdgeSlide{.Factor = a.Factor, .Direction = ActionDirection(r, a.Direction, a.ViewSpace), .Even = a.Even, .Flipped = a.Flipped, .Clamp = a.Clamp, .Frame = frame}; });
+    return PrimaryFrame(r, mesh_entity).transform([&](const Affine &frame) { return graph::EdgeSlide{.Factor = a.Factor, .Direction = ActionDirection(r, a.Direction, a.ViewSpace), .Even = a.Even, .Flipped = a.Flipped, .Clamp = a.Clamp, .Frame = frame}; });
 }
 std::optional<graph::Flatten> NodeOf(const state::Registry &r, state::Entity mesh_entity, const action::mesh::Flatten &a) {
     const auto frame = PrimaryFrame(r, mesh_entity);
     if (!frame && a.Method == action::mesh::FlattenMethod::View) return {};
-    return graph::Flatten{a.Method, a.Factor, a.Method == action::mesh::FlattenMethod::View ? ActionCamera(r).Forward() : vec3{0, 0, 1}, a.X, a.Y, a.Z, frame.value_or(Transform{})};
+    return graph::Flatten{a.Method, a.Factor, a.Method == action::mesh::FlattenMethod::View ? ActionCamera(r).Forward() : vec3{0, 0, 1}, a.X, a.Y, a.Z, frame.value_or(Affine{})};
 }
 std::optional<graph::Knife> NodeOf(const state::Registry &r, state::Entity mesh_entity, const action::mesh::Knife &a) {
     const auto &primaries = r.get<const EditPrimaries>(state::Document).All;

@@ -239,7 +239,7 @@ void ShowAtPlaces(Registry &r, TypeId type, Entity base) {
 void Unshow(Registry &r, TypeId type, Entity e) {
     if (ShownBase(r, type, e) == Null) return;
     Notify(r, type, Event::Destroy, e, true);
-    r.Tables[type].Showing.Unmark(Index(e) / IndexPage, 1u << (Index(e) % IndexPage));
+    r.Tables[type].Showing.erase(e);
 }
 void FinishRestore(Registry &r, std::span<const Change> changes) {
     r.RestoringEvents = true;
@@ -410,7 +410,7 @@ bool Registry::remove(TypeId type, Entity e) {
     t.erase(e);
     if (t.Shows && !Blocks.empty()) {
         if (const auto base = BaseOf(e); base != Null && t.contains(base)) {
-            t.Showing.Mark(Index(e) / IndexPage, 1u << (Index(e) % IndexPage));
+            t.Showing.emplace(e);
             Notify(*this, type, Event::Create, e, true);
         } else {
             HideAtPlaces(*this, type, e);

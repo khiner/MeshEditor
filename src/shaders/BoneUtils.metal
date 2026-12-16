@@ -41,9 +41,9 @@ struct BoneBillboard {
 };
 
 template<typename SetT>
-inline BoneBillboard bone_sphere_billboard(const thread SceneT<SetT> &scene, Transform world, float3 vert_pos) {
+inline BoneBillboard bone_sphere_billboard(const thread SceneT<SetT> &scene, Affine world, float3 vert_pos) {
     const float3 center = float3(world.P);
-    const float radius = world.S[0];
+    const float radius = length(world.Linear.Unpack()[0]);
 
     const float3 to_cam = TowardViewer(scene.View, center);
     const float dist = length(to_cam);

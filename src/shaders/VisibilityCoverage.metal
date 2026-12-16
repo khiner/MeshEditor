@@ -30,7 +30,7 @@ inline uint CoveredMeshletSlot(
     if (opaque_layer && ((material.AlphaMode != MaterialAlphaMode::Opaque && !(motion_layer && material.AlphaMode == MaterialAlphaMode::Mask)) || (!material.Unlit && material.Transmission.Factor > 0.0f))) discard_fragment();
     const bool cull_backfaces = CullBackfaces(view, VisibilityDoubleSided(view, material));
     if (topology == uint(MeshPrimitiveTopology::Triangle)) {
-        const float3 scale = float3(MeshletWorld(scene, resolved.Draw).S);
+        const float3 scale = AxisScale(MeshletWorld(scene, resolved.Draw));
         const bool authored_front_facing = scale.x * scale.y * scale.z < 0.0f ? !front_facing : front_facing;
         if (cull_backfaces && !authored_front_facing) discard_fragment();
     }

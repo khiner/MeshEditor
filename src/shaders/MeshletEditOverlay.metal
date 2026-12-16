@@ -28,16 +28,17 @@ using MeshletSelectFaceOutput = metal::mesh<FaceIdFragmentVaryings, void, uint(M
     const auto corners = ResolveMeshletCorners(scene, work.Draw, work.Payloads, work.Meshlet, triangle, thread_index);
     const uint face = scene.TriangleFace(work.Draw, triangle);
     const bool hidden = EditElementHidden(scene, work.Draw, Element::Face, face);
-    const Transform world = MeshletWorld(scene, work.Draw);
-    const float3 scale = float3(world.S);
+    const Affine world = MeshletWorld(scene, work.Draw);
+    const float3 scale = AxisScale(world);
     const uint material = MeshletFaceMaterialIndex(scene, work.Draw, face);
     const int facing = BackfaceCullFacing(view, scene.Materials(view.MaterialSlot)[material].DoubleSided, scale);
     for (uint corner = 0u; corner < 3u; ++corner) {
         const uint index = thread_index * 3u + corner;
         output.set_vertex(index, FaceIdFragmentVaryings{
-            hidden ? float4(0.0f) : MeshletPosition(scene, work.Draw, world, corners.VertexIds[corner]),
-            scene.FacePickId(work.Draw, face), facing,
-        });
+                                     hidden ? float4(0.0f) : MeshletPosition(scene, work.Draw, world, corners.VertexIds[corner]),
+                                     scene.FacePickId(work.Draw, face),
+                                     facing,
+                                 });
         output.set_index(index, index);
     }
 }
@@ -68,7 +69,7 @@ using MeshletSelectFaceOutput = metal::mesh<FaceIdFragmentVaryings, void, uint(M
             if (!shape.Tangents) return false;
             const float3 tangent = reinterpret_cast<device const packed_float3 *>(span.Words + shape.Tangents)[v];
             const float3 tip = scene.GetLocalPosition(work.Draw, v) + tangent * (pc.EditEdgeCorner == 1u ? 1.f / 3.f : -1.f / 3.f);
-            const float4 clip = scene.ViewProj() * float4(trs_transform_point(MeshletWorld(scene, work.Draw), tip), 1);
+            const float4 clip = scene.ViewProj() * float4(TransformPoint(MeshletWorld(scene, work.Draw), tip), 1);
             geometry = {ControlClip(scene, work.Draw, v), clip, InvalidOffset, v, v};
             return true;
         }
@@ -175,10 +176,14 @@ using MeshletSelectFaceOutput = metal::mesh<FaceIdFragmentVaryings, void, uint(M
     const uint source_triangle = work.Payloads.TriangleIds[work.Meshlet.TriangleOffset + thread_index];
     const MeshletTriangleCorners corners = ResolveMeshletCorners(scene, work.Draw, work.Payloads, work.Meshlet, source_triangle, thread_index);
     const uint face_id = scene.TriangleFace(work.Draw, source_triangle);
-    const Transform world = MeshletWorld(scene, work.Draw);
+    const Affine world = MeshletWorld(scene, work.Draw);
     for (uint corner = 0u; corner < 3u; ++corner) {
         ElementIdVaryings out{.Position = MeshletPosition(scene, work.Draw, world, corners.VertexIds[corner]), .PointSize = 1.0f, .ElementId = scene.FacePickId(work.Draw, face_id)};
-        if (EditElementHidden(scene,work.Draw,Element::Face,face_id)) { out.Position=float4(0.f); out.PointSize=0.f; out.ElementId=0u; }
+        if (EditElementHidden(scene, work.Draw, Element::Face, face_id)) {
+            out.Position = float4(0.f);
+            out.PointSize = 0.f;
+            out.ElementId = 0u;
+        }
         const uint output_index = thread_index * 3u + corner;
         output.set_vertex(output_index, out);
         output.set_index(output_index, output_index);

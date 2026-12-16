@@ -9,6 +9,5 @@ void MoveBefore(state::Registry &, state::Entity node, state::Entity sibling);
 void SetParent(state::Registry &, state::Entity child, state::Entity parent);
 
 // Preserve world poses using inverse(parent_world) * old_world with published transforms for owned nodes.
-// Nonuniform scale can cause decomposition loss.
-// Leave the parent and its ancestors in place and return whether children included an ancestor.
+// Report a cycle or a required parent inverse that does not exist.
 bool SetParentKeepWorld(state::Registry &, std::span<const state::Entity> children, state::Entity parent, std::span<const state::Entity> owned);

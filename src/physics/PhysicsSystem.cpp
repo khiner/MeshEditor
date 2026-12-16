@@ -113,8 +113,12 @@ void Reset(PhysicsState &, state::Registry &);
 namespace {
 
 rbp::Pose PoseOf(const Transform &t) { return rbp::At(ToRbp(t.P), ToRbp(Normalize(t.R))); }
+state::Entity BodyAncestor(const state::Registry &r, state::Entity e, auto &&matches) {
+    while (e != state::Null && !matches(e)) e = TransformParent(r, e);
+    return e;
+}
 state::Entity MotionOwner(const state::Registry &r, state::Entity e) {
-    return FindAncestorIf(r, e, [&](auto node) { return r.all_of<PhysicsMotion>(node); });
+    return BodyAncestor(r, e, [&](auto node) { return r.all_of<PhysicsMotion>(node); });
 }
 
 void UpdateMasks(PhysicsState &s, const state::Registry &r) {
@@ -149,24 +153,11 @@ uint64_t SceneWord(const PhysicsState &s, const state::Registry &r, state::Entit
     return word;
 }
 
-Transform ComposeAuthored(const Transform &parent, Transform result) {
-    // Preserve exact uniform scale by avoiding quaternion column length measurements.
-    if (parent.S.x == parent.S.y && parent.S.y == parent.S.z) {
-        result.P *= parent.S;
-        result.S *= parent.S;
-    } else {
-        result = ToTransform(ToMatrix(Transform{.S = parent.S}) * ToMatrix(result));
-    }
-    result.P = parent.P + Rotate(parent.R, result.P);
-    result.R = Normalize(parent.R * result.R);
-    return result;
-}
-
+// Simulation starts from authored defaults. A sampled pose must not move the reference frame or invalidate a bake.
 Transform AuthoredWorld(const state::Registry &r, state::Entity e) {
-    const auto *local = r.try_get<const Transform>(e);
-    if (!local) return {};
-    const auto parent = ParentOrNull(r, e);
-    return parent != state::Null ? ComposeAuthored(AuthoredWorld(r, parent), *local) : *local;
+    if (TransformParent(r, e) == state::Null && !r.all_of<TransformStack>(e))
+        if (auto *local = r.try_get<const Transform>(e)) return *local;
+    return ToTransform(ComposeTransform(r, e, state::Null, {}, LocalPose::Authored));
 }
 
 std::optional<BodyInput> ReadBody(const PhysicsState &s, const state::Registry &r, state::Entity entity, std::vector<ColliderInput> &leaves) {
@@ -175,7 +166,7 @@ std::optional<BodyInput> ReadBody(const PhysicsState &s, const state::Registry &
     const auto *motion = r.try_get<const PhysicsMotion>(entity);
     const bool sensor = r.all_of<TriggerTag, ColliderShape>(entity);
     if (!motion && !(r.all_of<ColliderShape>(entity) && (sensor || MotionOwner(r, entity) == state::Null))) return {};
-    BodyInput body{.Node = AuthoredWorld(r, entity), .Parent = ParentOrNull(r, entity), .Sensor = sensor};
+    BodyInput body{.Node = AuthoredWorld(r, entity), .Parent = TransformParent(r, entity), .Sensor = sensor};
     if (motion) {
         body.Motion = *motion;
         if (const auto *velocity = r.try_get<const PhysicsVelocity>(entity)) body.Velocity = *velocity;
@@ -184,7 +175,7 @@ std::optional<BodyInput> ReadBody(const PhysicsState &s, const state::Registry &
     if (motion && !sensor) {
         const auto gather = [&](this const auto &self, state::Entity node) -> void {
             const auto visit = [&](state::Entity child) {
-                if (r.all_of<PhysicsMotion>(child)) return;
+                if (r.any_of<PhysicsMotion, ResetTransform>(child)) return;
                 if (r.all_of<ColliderShape>(child) && !r.all_of<TriggerTag>(child)) body.Colliders.push_back(child);
                 self(child);
             };
@@ -193,9 +184,9 @@ std::optional<BodyInput> ReadBody(const PhysicsState &s, const state::Registry &
         };
         gather(entity);
     }
-    const auto local_transform = [&](this const auto &self, state::Entity node) -> Transform {
-        if (node == entity) return {.S = body.Node.S};
-        return ComposeAuthored(self(ParentOrNull(r, node)), r.get<const Transform>(node));
+    const auto local_transform = [&](state::Entity node) {
+        if (node == entity) return Transform{.S = body.Node.S};
+        return ToTransform(ToAffine(Transform{.S = body.Node.S}) * ComposeTransform(r, node, entity, {}, LocalPose::Authored));
     };
     body.Scenes = SceneWord(s, r, entity);
     leaves.reserve(body.Colliders.size());
@@ -214,7 +205,7 @@ std::optional<BodyInput> ReadBody(const PhysicsState &s, const state::Registry &
 }
 
 JointInput ReadJoint(const PhysicsState &s, const state::Registry &r, state::Entity entity, const PhysicsJoint &joint) {
-    const auto owner = [&](state::Entity node) { return FindAncestorIf(r, node, [&](auto ancestor) { return s.Bodies.contains(ancestor); }); };
+    const auto owner = [&](state::Entity node) { return BodyAncestor(r, node, [&](auto ancestor) { return s.Bodies.contains(ancestor); }); };
     JointInput input{
         .Joint = joint,
         .Owner = owner(entity),
@@ -1174,8 +1165,9 @@ void SamplePosesAtFrame(state::Registry &r, float frame) {
         const auto rotation = Slerp(a.R, b.R, t);
         const auto &world = *WorldTransformOf(r, entity);
         const auto scale = s.Bodies.at(entity).Input.Node.S;
-        if (world.P == position && world.R == rotation && world.S == scale) continue;
-        SetWorldTransform(r, entity, {position, rotation, scale});
+        const auto next = ToAffine(Transform{position, rotation, scale});
+        if (world == next) continue;
+        SetWorldTransform(r, entity, next);
         moved_children.append_range(Children{&r, entity});
         ForEachPlacedRoot(r, entity, [&](state::Entity root) { moved_children.push_back(root); });
     }
@@ -1205,7 +1197,7 @@ void Init(state::Registry &r) {
         .on<TriggerTag>(On::Create | On::Destroy)
         .on<PhysicsJoint>(On::Create | On::Update | On::Destroy)
         .on<::JointDescription>(On::Create | On::Update | On::Destroy);
-    changes.Transform.bind(r).on<Transform>(On::Update);
+    changes.Transform.bind(r).on<Transform>(On::Update).on<TransformStack>(On::Create | On::Update | On::Destroy).on<ResetTransform>(On::Create | On::Destroy);
     changes.Geometry.bind(r).on<MeshGeometryDirty>(On::Create | On::Update).on<MeshPositionsChanged>(On::Create | On::Update);
     changes.ColliderPolicy.bind(r).on<::ColliderPolicy>(On::Create | On::Update);
     changes.Colliders.bind(r).on<ColliderShape>(On::Create | On::Update | On::Destroy);

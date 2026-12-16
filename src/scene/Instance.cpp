@@ -1,4 +1,5 @@
 #include "scene/Instance.h"
+#include "TransformMath.h"
 
 #include "SortUnique.h"
 #include "action/Core.h"
@@ -441,7 +442,6 @@ void PublishSubgraphInstances(state::Registry &r, bool all) {
             if (!made && placed->Nodes[k].At == InvalidOffset) continue;
             state::ForEachRunPage(block.First + block.Offset(k, 0), block.Count, [&](uint32_t page, uint32_t mask) {
                 scene.TransformDirty.Mark(page, mask);
-                if (made) scene.PoseInputs.Mark(page, mask);
             });
         }
     }
@@ -782,7 +782,7 @@ std::vector<std::vector<state::Entity>> DuplicateObjects(state::Registry &r, std
         OwnResources(r, copies, clone, linked);
         const auto root = groups[i].front();
         const auto duplicate = CopyFor(copies, root);
-        r.replace<Transform>(duplicate, *WorldTransformOf(r, root));
+
         r.emplace<SceneMembership>(duplicate, std::vector{FrameScene(r)});
         duplicates.push_back(groups[i] | std::views::transform([&](state::Entity e) { return CopyFor(copies, e); }) | std::ranges::to<std::vector>());
     }

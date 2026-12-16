@@ -16,6 +16,8 @@ std::string_view ToString(const GizmoInteraction &);
 struct Result {
     Transform Start; // Transform at interaction start
     Transform Delta; // Delta transform since interaction start
+    vec3 Axis{};
+    float Angle{};
 };
 
 // Return the transform delta during a drag.

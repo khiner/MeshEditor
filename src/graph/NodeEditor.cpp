@@ -2232,7 +2232,7 @@ bool ReadsLink(std::span<const Socket> linked) {
 }
 
 template<typename F>
-concept LeafParameter = std::same_as<F, AttributeName> || std::same_as<F, state::Entity> || std::same_as<F, mat4>;
+concept LeafParameter = std::same_as<F, AttributeName> || std::same_as<F, state::Entity> || std::same_as<F, mat3> || std::same_as<F, mat4>;
 
 template<typename K, auto... Prefix>
 struct ParameterEdit : ui::FieldWidgets<Prefix...> {
@@ -2273,6 +2273,12 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
             TextField(Panel, label, ui::ReadChain<Prefix..., M>(Value).data(), [&](std::string name) {
                 if (Interactive) action::Emit(action::nodes::SetAttributeName{Node, std::move(name)});
             });
+        } else if constexpr (std::same_as<F, mat3>) {
+            for (unsigned i = 0; i < 3; ++i) {
+                PushID(i);
+                ui::detail::RunField(R, Node, ChannelTarget{}, Read<M>()[i], [&](vec3 &v) { return DragFloat3(i ? "##axis" : label, &v.x, .01f); }, false, false, [&](action::Target, const vec3 &v) { action::Emit(action::Update<vec3>{Node, state::Key<K>(), uint16_t(action::detail::FieldOffset<Prefix..., M>() + i * sizeof(vec3)), v}, action::Phase::Stage); });
+                PopID();
+            }
         } else if constexpr (std::same_as<F, mat4>) {
             Status = nullptr;
             const auto &m = ui::ReadChain<Prefix..., M>(Value);
@@ -2937,44 +2943,48 @@ void DrawSubgraphInterface(state::Registry &r, SubgraphRef subgraph, bool intera
     const auto &a = *subgraph.Registry;
     const bool editable = &a == &r;
     const auto &ports = a.get<const SubgraphInterface>(subgraph.Entity).Ports;
-    SeparatorText("Interface");
-    if (ports.empty()) TextWrapped("Expose a socket of a node inside to add a port.");
+    const auto *items = a.try_get<const SubgraphItems>(subgraph.Entity);
+    if (ports.empty() && !items) TextWrapped("Expose a socket of a node inside to add a port.");
+    PushID(int(state::Integral(subgraph.Entity)));
     BeginDisabled(!editable);
-    for (size_t i = 0; i < ports.size(); ++i) {
-        const auto &port = ports[i];
-        PushID(int(port.Id));
-        auto name = port.Name;
-        ui::Gesture(InputText(port.Direction == SocketDirection::In ? "Input" : "Output", &name) && interactive && editable && !name.empty(), [&] { return RenamePort{subgraph.Entity, port.Id, name}; });
-        const auto neighbour = [&](bool before) -> const SubgraphPort * {
-            for (auto at = int(i) + (before ? -1 : 1); at >= 0 && at < int(ports.size()); at += before ? -1 : 1) {
-                if (ports[size_t(at)].Direction == port.Direction) return &ports[size_t(at)];
+    for (auto direction : {SocketDirection::In, SocketDirection::Out}) {
+        bool first = true;
+        for (uint32_t i = 0; i < ports.size(); ++i) {
+            const auto &port = ports[i];
+            if (port.Direction != direction) continue;
+            const bool input = direction == SocketDirection::In;
+            if (std::exchange(first, false)) SeparatorText(input ? "Inputs" : "Outputs");
+            PushID(int(port.Id));
+            const auto *field = std::get_if<PromotedField>(&port.Binding);
+            const bool numeric = !field && ReadsDefault(port);
+            ui::ItemRow row{subgraph.Entity, input ? "InputPort" : "OutputPort", i};
+            row.Begin(port.Name.c_str(), field || numeric);
+            if (field) DrawPromotedField(r, port, field->Entity, interactive);
+            else if (numeric) {
+                auto value = port.Default ? *port.Default : ExposedValue(a, subgraph.Entity, port);
+                ui::Gesture(DrawPortValue("##value", value) && interactive && editable, [&] { return SetPortValue{subgraph.Entity, port.Id, value.Words}; });
+                ui::Describe("Default", port.Default ? "Used when this input is unlinked. Clear the default in port settings to use the exposed socket's value." : "Using the exposed socket's value. Edit to set a default for unlinked inputs.");
             }
-            return nullptr;
-        };
-        const auto *previous = neighbour(true), *next = neighbour(false);
-        BeginDisabled(!previous);
-        if (Button("Move up") && interactive) action::Emit(MovePort{subgraph.Entity, port.Id, previous->Id});
-        EndDisabled();
-        SameLine();
-        BeginDisabled(!next);
-        if (Button("Move down") && interactive) action::Emit(MovePort{subgraph.Entity, next->Id, port.Id});
-        EndDisabled();
-        SameLine();
-        if (Button("Remove") && interactive) action::Emit(RemovePort{subgraph.Entity, port.Id});
-        ui::Describe("Remove", "Remove the port. Each node that reads it keeps its value.");
-        if (ReadsDefault(port)) {
-            auto value = port.Default ? *port.Default : ExposedValue(a, subgraph.Entity, port);
-            ui::Gesture(DrawPortValue("Default", value) && interactive && editable, [&] { return SetPortValue{subgraph.Entity, port.Id, value.Words}; });
-            SameLine();
-            BeginDisabled(!port.Default);
-            if (Button("Clear") && interactive) action::Emit(ClearPortValue{subgraph.Entity, port.Id});
-            EndDisabled();
-            ui::Describe("Clear", "Read the value of the exposed socket while a subgraph node leaves this port unlinked.");
-            if (!port.Default) TextDisabled("Value of the exposed socket");
+            row.Buttons();
+            if (ui::BeginEditPopup(r, "Edit port", "Edit this port on the shared subgraph.")) {
+                auto name = port.Name;
+                ui::Gesture(InputText("Name", &name, ImGuiInputTextFlags_AutoSelectAll) && interactive && !name.empty(), [&] { return RenamePort{subgraph.Entity, port.Id, name}; });
+                if (field && items && a.all_of<SubgraphItems>(items->ParentEntity) && MenuItem("Expose on parent") && interactive)
+                    action::Emit(ExposePort{items->ParentEntity, *field, std::make_unique<std::string>(port.Name)});
+                if (numeric) {
+                    if (MenuItem("Clear default", nullptr, false, port.Default.has_value()) && interactive) action::Emit(ClearPortValue{subgraph.Entity, port.Id});
+                    ui::Describe("Clear default", "Use the exposed socket's value for unlinked inputs.");
+                }
+                EndPopup();
+            }
+            SameLine(0, GetStyle().ItemInnerSpacing.x);
+            if (ui::RemoveButton("Remove port", "Remove this port from the subgraph and all its uses.") && interactive && editable) action::Emit(RemovePort{subgraph.Entity, port.Id});
+            if (auto from = row.End(); from && *from < ports.size() && interactive && editable) action::Emit(MovePort{subgraph.Entity, ports[*from].Id, port.Id});
+            PopID();
         }
-        PopID();
     }
     EndDisabled();
+    PopID();
 }
 
 void DrawNodesPanel(state::Registry &r, NodesPanel &panel, bool interactive) {

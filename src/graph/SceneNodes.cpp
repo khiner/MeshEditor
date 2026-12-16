@@ -151,9 +151,9 @@ void FollowActiveNode(const state::Registry &r, NodesPanel &panel) {
     EnterGraph(panel, ItemGraph(r, active));
 }
 
-namespace {
 // Edit instance port overrides on placed entities and underlying fields on the subgraph itself.
-void DrawPromotedField(const state::Registry &r, const SubgraphPort &port, state::Entity entity, bool interactive, state::Entity instance = state::Null) {
+void DrawPromotedField(const state::Registry &r, const SubgraphPort &port, state::Entity entity, bool interactive, state::Entity instance) {
+    const char *label = instance == state::Null ? "##value" : port.Name.c_str();
     const auto &field = std::get<PromotedField>(port.Binding);
     auto update = action::ReadUpdate(r, entity, field.Component, field.Offset);
     if (!update) return TextDisabled("%s (missing field)", port.Name.c_str());
@@ -170,15 +170,15 @@ void DrawPromotedField(const state::Registry &r, const SubgraphPort &port, state
                 });
             };
             if constexpr (std::unsigned_integral<decltype(value.Value)>) {
-                if (!range.Labels.empty()) return gesture(ui::DrawChoice(port.Name.c_str(), value.Value, range.Values, range.Labels) && interactive);
+                if (!range.Labels.empty()) return gesture(ui::DrawChoice(label, value.Value, range.Values, range.Labels) && interactive);
             }
-            if constexpr (ui::DrawableField<decltype(value.Value)>) gesture(ui::DrawField(port.Name.c_str(), value.Value, range.Spec) && interactive);
+            if constexpr (ui::DrawableField<decltype(value.Value)>) gesture(ui::DrawField(label, value.Value, range.Spec) && interactive);
         }
     },
                *update);
 }
+namespace {
 void DrawSubgraphOfItems(state::Registry &r, state::Entity subgraph, bool interactive) {
-    const auto parent = r.get<const SubgraphItems>(subgraph).ParentEntity;
     if (Button("Expand") && interactive) action::Emit(action::nodes::Expand{subgraph});
     ui::Describe("Expand", "Replace this subgraph with its items.");
     SameLine();
@@ -189,23 +189,7 @@ void DrawSubgraphOfItems(state::Registry &r, state::Entity subgraph, bool intera
         if (Button("Instance") && interactive) action::Emit(action::object::Instantiate{subgraph});
         ui::Describe("Instance", "Add an object that shows a copy of this subgraph at its own transform.");
     }
-    std::optional<uint16_t> previous;
-    for (const auto &port : r.get<const SubgraphInterface>(subgraph).Ports) {
-        PushID(int(port.Id));
-        SeparatorText("Input");
-        auto name = port.Name;
-        ui::Gesture(InputText("Port name", &name) && interactive, [&] { return action::nodes::RenamePort{subgraph, port.Id, name}; });
-        const auto &field = std::get<PromotedField>(port.Binding);
-        DrawPromotedField(r, port, field.Entity, interactive);
-        if (r.all_of<SubgraphItems>(parent) && Button("Expose on parent") && interactive) action::Emit(action::nodes::ExposePort{parent, field, std::make_unique<std::string>(port.Name)});
-        if (previous) {
-            if (Button("Move up") && interactive) action::Emit(action::nodes::MovePort{subgraph, port.Id, *previous});
-            SameLine();
-        }
-        previous = port.Id;
-        if (Button("Remove port") && interactive) action::Emit(action::nodes::RemovePort{subgraph, port.Id});
-        PopID();
-    }
+    DrawSubgraphInterface(r, {&r, subgraph}, interactive);
 }
 } // namespace
 
@@ -244,7 +228,9 @@ void DrawAnimationTargets(const state::Registry &r, NodesPanel &panel, uint32_t 
         for (size_t i = 0; i < clip->Channels.size(); ++i) {
             const auto &channel = clip->Channels[i];
             PushID(int(i));
-            Text("%s (%zu keys)", animation::FieldLabel(channel.Target).c_str(), channel.Times.size());
+            const auto *stack = channel.Target.Component == state::Key<PosedLocal>() ? r.try_get<const TransformStack>(entity) : nullptr;
+            const auto *op = stack ? stack->Find(channel.Target.Offset) : nullptr;
+            Text("%s (%zu keys)", (op ? op->Name() : animation::FieldLabel(channel.Target)).c_str(), channel.Times.size());
             PopID();
         }
         PopID();

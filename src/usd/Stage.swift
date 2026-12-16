@@ -679,7 +679,7 @@ public func usd_local_transform(_ stage: UnsafeMutableRawPointer, _ prim: Int32,
 @_cdecl("usd_resets_transform_stack")
 public func usd_resets_transform_stack(_ stage: UnsafeMutableRawPointer, _ prim: Int32) -> Bool {
     let order: USDArray<USDToken>? = box(stage).prims[Int(prim)].attribute(named: TransformOrder).value()
-    return order.map { !$0.isEmpty && $0[0] == ResetTransformStack } ?? false
+    return order.map { $0.contains(ResetTransformStack) } ?? false
 }
 
 // MARK: Metadata
@@ -725,6 +725,12 @@ public func usd_property_custom(_ stage: UnsafeMutableRawPointer, _ kind: UsdObj
 @_cdecl("usd_property_authored")
 public func usd_property_authored(_ stage: UnsafeMutableRawPointer, _ kind: UsdObjectKind, _ index: Int32) -> Bool {
     property(box(stage), kind, index).isAuthored
+}
+
+// Spline data is omitted from allAuthoredMetadata and timeSamples.
+@_cdecl("usd_has_spline")
+public func usd_has_spline(_ stage: UnsafeMutableRawPointer, _ attribute: Int32) -> Bool {
+    box(stage).attributes[Int(attribute)].hasAuthoredMetadata(USDToken("spline"))
 }
 
 @_cdecl("usd_time_samples")

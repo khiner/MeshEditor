@@ -1,12 +1,12 @@
 #pragma once
 #include "BoneUtils.metal"
-#include "MeshletResolve.metal"
 #include "LineQuad.metal"
+#include "MeshletResolve.metal"
 
 inline float4 BoneSphereWirePosition(const thread Scene &scene, DrawData draw, uint vertex_id) {
     const uint idx = scene.ExtrasVertex(draw, vertex_id);
     const Vertex vert = scene.Vertices(draw.VertexSlot)[scene.VertexAddress(draw, idx)];
-    const Transform world = scene.Models(draw.ModelSlot)[draw.FirstInstance];
+    const Affine world = scene.Models(draw.ModelSlot)[draw.FirstInstance];
 
     const BoneBillboard bb = bone_sphere_billboard(scene, world, float3(vert.Position));
     const float4x4 view_proj = scene.ViewProj();

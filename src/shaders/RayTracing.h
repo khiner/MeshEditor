@@ -123,12 +123,7 @@ inline bool RayElementHidden(const thread Scene &scene, const thread RayTriangle
 }
 inline float3 RayGeometricNormal(const thread Scene &scene, DrawData draw, float3 edge1, float3 edge2) {
     const float3 normal = normalize(cross(edge1, edge2));
-    const float3 scale = float3(MeshletWorld(scene, draw).S);
-    float determinant_sign = scale.x * scale.y * scale.z;
-    if (scene.View.IsTransforming != 0u && scene.View.InteractionMode != InteractionMode::Edit && (scene.InstanceState(draw) & STATE_SELECTED) != 0u) {
-        const float3 pending_scale = float3(scene.View.PendingScale);
-        determinant_sign *= pending_scale.x * pending_scale.y * pending_scale.z;
-    }
+    const float determinant_sign = determinant(MeshletWorld(scene, draw).Linear.Unpack());
     return determinant_sign < 0.0f ? -normal : normal;
 }
 // A point hit carries a span parameter and an octahedral normal in the two
@@ -147,11 +142,11 @@ inline DecodedSurface RayPointSurface(const thread Scene &scene, RayTriangle hit
     result.Valid = true;
     result.ObjectId = hit.ObjectId;
     result.InstanceSlot = draw.FirstInstance;
-    result.V.WorldPosition = apply_object_pending_transform(scene, draw, trs_transform_point(world, p));
-    result.GeometricNormal = normalize(trs_transform_normal(world, normal));
-    result.V.WorldNormal = normalize(trs_transform_normal(world, PointNormal(span, normal)));
+    result.V.WorldPosition = TransformPoint(world, p);
+    result.GeometricNormal = normalize(TransformNormal(world, normal));
+    result.V.WorldNormal = normalize(TransformNormal(world, PointNormal(span, normal)));
     result.V.WorldTangent = float4(0, 0, 0, 1);
-    result.V.WorldScale = dot(abs(float3(world.S)), float3(1.f / 3.f));
+    result.V.WorldScale = dot(abs(AxisScale(world)), float3(1.f / 3.f));
     result.V.VertexColor = PointColor(scene, draw, span, coords.x);
     result.V.MaterialIndex = hit.Material(scene);
     return result;
@@ -175,7 +170,7 @@ __attribute__((noinline)) DecodedSurface DecodeRaySurface(const thread Scene &sc
     result.V.Position = corners[0].Position;
     result.V.Color = float4(0.8f, 0.8f, 0.8f, 1.f);
     result.V.MaterialIndex = hit.Material(scene);
-    const float3 scale = abs(float3(MeshletWorld(scene, draw).S));
+    const float3 scale = abs(AxisScale(MeshletWorld(scene, draw)));
     result.V.WorldScale = (scale.x + scale.y + scale.z) / 3.f;
     InterpolateTriangle(result, corners, {weights, float3(-1, 1, 0), float3(-1, 0, 1)}, draw, ShadedUvSets);
     result.PositionDx = corners[1].WorldPosition - corners[0].WorldPosition;
@@ -471,12 +466,12 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
             surface.V.VertexColor = float4(1.0f);
             surface.ObjectId = triangle.ObjectId;
             if (glass && transmit_glass) {
-                const Transform world = MeshletWorld(scene, draw);
+                const Affine world = MeshletWorld(scene, draw);
                 float3 positions[3];
                 for (uint i = 0; i < 3; ++i) {
                     const uint corner = TriangleCornerHandle(scene.B, draw.TriangleSlot, draw.Connectivity, triangle.Triangle, i);
                     const float3 local = scene.GetLocalPosition(draw, scene.CornerVertex(draw, corner));
-                    positions[i] = apply_object_pending_transform(scene, draw, trs_transform_point(world, local));
+                    positions[i] = TransformPoint(world, local);
                 }
                 surface.GeometricNormal = RayGeometricNormal(scene, draw, positions[1] - positions[0], positions[2] - positions[0]);
             }

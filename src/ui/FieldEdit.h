@@ -183,8 +183,10 @@ inline bool RotationWidget(const char *label, quat &rotation) {
     int mode = storage->GetInt(mode_key, 0);
     static constexpr const char *Modes[]{"Quaternion (XYZW)", "XYZ Euler (deg)", "Axis Angle (deg)"};
     if (Combo("##mode", &mode, Modes, IM_ARRAYSIZE(Modes))) storage->SetInt(mode_key, mode);
-    SameLine();
-    TextUnformatted(label);
+    if (!std::string_view{label}.starts_with("##")) {
+        SameLine();
+        TextUnformatted(label);
+    }
     auto ui = ToUiVariant(rotation, size_t(mode));
     // Retain indexed input values during a drag to avoid rotation conversion errors.
     const auto numbers = [&](auto &&f) {
@@ -243,7 +245,7 @@ bool DrawField(const char *label, F &v, const FieldSpec &spec) {
         }
         ImGui::SameLine();
         if (v) changed |= DrawField(label, *v, spec);
-        else ImGui::TextUnformatted(label);
+        else if (!std::string_view{label}.starts_with("##")) ImGui::TextUnformatted(label);
         ImGui::PopID();
         return changed;
     } else if constexpr (std::same_as<F, bool>) {

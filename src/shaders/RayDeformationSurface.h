@@ -10,7 +10,7 @@ inline RayDeformedSurface RayPreviousVisibleSurface(
     const auto draw = resolved.Draw;
     if (MeshletCoarse(resolved.Meshlet)) return {};
     const Scene scene{bindless, view, theme, workspace};
-    const Transform world = MeshletWorld(scene, draw);
+    const Affine world = MeshletWorld(scene, draw);
     const uint3 corners = MeshletCornerIds(bindless, resolved.Payloads, resolved.Meshlet, draw, resolved.Triangle, resolved.LocalTriangle);
     float4 clips[3];
     float3 old[3];
@@ -19,11 +19,11 @@ inline RayDeformedSurface RayPreviousVisibleSurface(
         const uint address = scene.VertexAddress(draw, vertex_id);
         const uint posed = PoseAttributeIndex(bindless, view.PosedPositionNodesSlot, draw.PositionNamespace, address);
         if (posed == InvalidOffset) return {};
-        const float3 current = apply_object_pending_transform(scene, draw, trs_transform_point(world, scene.GetLocalPosition(draw, vertex_id)));
+        const float3 current = TransformPoint(world, scene.GetLocalPosition(draw, vertex_id));
         clips[i] = scene.ViewProj() * float4(current, 1);
         const uint previous_block = reinterpret_cast<device const uint *>(previous_positions)[posed >> 8u];
         if (previous_block == InvalidOffset) return {};
-        const float3 p = apply_object_pending_transform(scene, draw, trs_transform_point(world, float3(previous_positions[previous_block + (posed & 255u)])));
+        const float3 p = TransformPoint(world, float3(previous_positions[previous_block + (posed & 255u)]));
         old[i] = (transform.CurrentToPrevious.Unpack() * float4(p, 1)).xyz;
     }
     const float3 weights = TriangleWeights(float2(pixel) + .5f, clips[0], clips[1], clips[2], float2(view.ViewportSize)).Value;

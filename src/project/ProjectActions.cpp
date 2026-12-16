@@ -14,6 +14,7 @@
 #include "project/Assets.h"
 #include "state/EntityReferences.h"
 #include "viewport/FrameState.h"
+#include "viewport/GizmoDrag.h"
 #include "viewport/Viewport.h"
 
 namespace {
@@ -141,11 +142,11 @@ std::expected<std::vector<std::string>, std::string> ReferencedAssets(const stor
 }
 
 // Evaluate the recorded frame before setting the playback frame to match action input order.
-void SettleRecordedFrame(Project &session, int frame, float playback_frame) {
+void SettleRecordedFrame(Project &session, int frame, double playback_frame) {
     auto &r = session.R;
     if (r.get<const TimelinePlayback>(state::Document).CurrentFrame != frame) {
         r.patch<TimelinePlayback>(state::Document, [&](auto &p) { p.CurrentFrame = frame; });
-        r.edit<PlaybackFrame>(state::Document).Value = float(frame);
+        r.edit<PlaybackFrame>(state::Document).Value = frame;
         session.Settle(EventPass::Settle);
     }
     r.edit<PlaybackFrame>(state::Document).Value = playback_frame;
@@ -184,13 +185,14 @@ std::expected<void, std::string> RunRecorded(Project &session, store::History &s
         frame.DeltaTime = inputs.DeltaTime;
         frame.FixedFrameStep = inputs.FixedFrameStep;
         // Finish the staged gesture before replaying an unstaged action.
-        if (staged && !inputs.Staged) session.EndGesture(EventPass::Settle);
+        if (staged && !inputs.Staged) session.EndGesture();
         staged = inputs.Staged;
         frame.GestureOpen = staged;
+        if (inputs.Pivot) session.R.emplace_or_replace<StartPivot>(state::Document, *inputs.Pivot);
         Tick(session, actions[i], inputs.Pass);
         if (session.R.Resources.get<action::Errors>().Messages.size() != errors) break;
     }
-    session.EndGesture(EventPass::Settle);
+    session.EndGesture();
     if (!session.Entities.Workspace.Restore(live)) action::Fail(session.R, "Live workspace restore mismatch");
     session.Entities.Workspace.Trie.Release(live);
     ReconcileWorkspace(session.R);
@@ -199,20 +201,23 @@ std::expected<void, std::string> RunRecorded(Project &session, store::History &s
     if (messages.size() != errors) return std::unexpected{messages[errors]};
     return {};
 }
-// Restore the last recorded state and reevaluate the current frame as in replay.
+// Replacing a preview or discarding playback results must keep the live playhead, including subframes.
+void RestoreAtPlayhead(Project &session, const store::Snapshot &base) {
+    auto &r = session.R;
+    const auto playback = r.get<const TimelinePlayback>(state::Document);
+    const auto playback_frame = r.get<const PlaybackFrame>(state::Document).Value;
+    if (session.History.Restore(base) && playback.Playing) SettleRecordedFrame(session, playback.CurrentFrame, playback_frame);
+}
 // Only graph outputs changed during playback, so preserve modal solves, posted steps and interaction state.
 void ReturnToRecorded(Project &session) {
     auto &r = session.R;
     auto base = *std::exchange(session.PlaybackBase, std::nullopt);
-    const auto frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
-    const auto playback_frame = r.get<const PlaybackFrame>(state::Document).Value;
     const auto epoch = r.Epoch;
     session.Returning = true;
-    (void)session.History.Restore(base);
+    RestoreAtPlayhead(session, base);
     session.Returning = false;
     session.History.Release(base);
     KeepModalSolves(r, epoch);
-    SettleRecordedFrame(session, frame, playback_frame);
 }
 // Evaluate frame-dependent graphs during playback without recording changes to the base state.
 void PinPlaybackBase(Project &session) {
@@ -231,14 +236,14 @@ bool Record(Project &session, std::span<action::Action> actions, EventPass pass,
     const bool single = actions.size() == 1;
     // Repeating from the gesture base reproduces the recorded state.
     // Reevaluate other replacements at commit to remove dependencies on superseded actions.
-    const bool reapplies = same_kind && (!single || (action::IsPreview(actions.front()) && !action::PatchesPreview(actions.front())));
+    const bool preview = !single || action::IsPreview(actions.front());
+    const bool reapplies = same_kind && preview && (!single || !action::PatchesPreview(actions.front()));
     const bool replaces = same_kind && !(reapplies && *session.StageFirst == session.GestureStart);
     // Only subsequent evaluations can depend on the first replaced result.
     if (replaces && !session.Replaced) ClearCookDependence(session.R);
     session.Replaced |= replaces;
-    if (same_kind && (!single || action::IsPreview(actions.front()))) {
-        if (reapplies) (void)session.History.Restore(*session.StageBase);
-    } else if (staged && !recordable.empty()) {
+    if (reapplies) RestoreAtPlayhead(session, *session.StageBase);
+    else if (!same_kind && preview && staged && !recordable.empty()) {
         if (session.StageBase) session.History.Release(*session.StageBase);
         session.StageBase = session.History.Pin();
     }
@@ -256,7 +261,9 @@ bool Record(Project &session, std::span<action::Action> actions, EventPass pass,
         const bool keep = action::IsRecordable(a);
         auto &frame = session.R.Resources.get<FrameState>();
         frame.Scene = ActingScene(session.R);
-        const ActionInputs inputs{frame.Scene, frame.DeltaTime, session.R.get<const PlaybackFrame>(state::Document).Value, session.R.get<const TimelinePlayback>(state::Document).CurrentFrame, frame.FixedFrameStep, pass, frame.DisplayFramebufferScale, staged};
+        ActionInputs inputs{frame.Scene, frame.DeltaTime, session.R.get<const PlaybackFrame>(state::Document).Value, session.R.get<const TimelinePlayback>(state::Document).CurrentFrame, frame.FixedFrameStep, pass, frame.DisplayFramebufferScale, staged};
+        if (staged && session.R.get<const TimelinePlayback>(state::Document).Playing)
+            if (auto *pivot = session.R.try_get<const StartPivot>(state::Document)) inputs.Pivot = *pivot;
         // A read-only export must leave the last recorded action's workspace intact.
         if (keep) {
             if (session.R.all_of<ActionInputs>(state::Document)) session.R.replace_if_changed(state::Document, inputs);
@@ -296,11 +303,13 @@ bool Record(Project &session, action::Action a, EventPass pass, bool staged = fa
 // Return the current node if nothing was recorded or a selection edit remains open.
 std::optional<uint32_t> Step(Project &session, std::span<action::Action> actions, EventPass pass, std::string label, bool keys) {
     auto &r = session.R;
-    if (r.all_of<graph::SelectionEditing>(state::Document) && std::ranges::any_of(actions, [](const auto &a) { return !ContinuesSelection(a); })) session.FinishGesture(EventPass::Settle);
-    session.FinishGesture(EventPass::Settle, true);
+    if (r.all_of<graph::SelectionEditing>(state::Document) && std::ranges::any_of(actions, [](const auto &a) { return !ContinuesSelection(a); })) session.FinishGesture();
+    session.FinishGesture(true);
     if (label.empty()) label = Label(actions.back());
     const bool recorded = Record(session, actions, pass, Is<action::nodes::EditSelection>(actions.front()));
     if (!recorded || r.all_of<graph::SelectionEditing>(state::Document)) return session.History.Present;
+    // Standalone transforms finish here, without a later drag release.
+    if (r.all_of<StartPivot>(state::Document)) session.EndGesture();
     if (keys) session.RecordKeys();
     const auto committed = session.Commit(std::move(label));
     session.ReleaseGesture();
@@ -402,7 +411,7 @@ bool Project::New(const std::filesystem::path &dir, bool empty) {
 bool Project::Save() {
     if (!History.Present) return true;
     WaitForRender(R);
-    FinishGesture(EventPass::Settle);
+    FinishGesture();
     Record(*this, action::MakeAction(action::timeline::SetFrame{R.get<const TimelinePlayback>(state::Document).CurrentFrame}), EventPass::Settle);
     Commit("Playback position");
     return History.Save();
@@ -441,7 +450,7 @@ void Project::ResizeRecorded(size_t count) {
 }
 void Project::RecordKeys() {
     if (!R.get<const Animations>(state::Document).Record) return;
-    const auto seconds = animation::FrameSeconds(R, R.get<const TimelinePlayback>(state::Document).CurrentFrame);
+    const auto seconds = animation::CurrentSeconds(R);
     if (animation::AnyChanged(R, seconds)) Record(*this, action::MakeAction(action::animation::RecordChanged{}), EventPass::Settle);
 }
 uint32_t Project::Commit(std::string label, std::optional<uint32_t> replace) {
@@ -464,19 +473,19 @@ uint32_t Project::Commit(std::string label, std::optional<uint32_t> replace) {
     reports.Read = reports.Log.size();
     return node;
 }
-void Project::FinishGesture(EventPass pass, bool keep_selection) {
+void Project::FinishGesture(bool keep_selection) {
     if (!HasStaged()) return;
     if (keep_selection && R.all_of<graph::SelectionEditing>(state::Document)) {
-        EndGesture(pass);
+        EndGesture();
         if (StageBase) History.Release(*StageBase);
         StageBase.reset();
         StageFirst.reset();
         return;
     }
-    if (R.all_of<graph::SelectionEditing>(state::Document)) Record(*this, action::MakeAction(action::nodes::FinishSelection{}), pass);
+    if (R.all_of<graph::SelectionEditing>(state::Document)) Record(*this, action::MakeAction(action::nodes::FinishSelection{}), EventPass::Settle);
     if (Editing) {
         R.Resources.get<FrameState>().GestureOpen = false;
-        Settle(pass);
+        Settle(EventPass::Settle);
         Commit(History.Nodes[*Editing].Label, Editing);
     } else {
         std::vector<std::string> names;
@@ -491,17 +500,17 @@ void Project::FinishGesture(EventPass pass, bool keep_selection) {
             const auto actions = Decode(Encode(Recorded->Actions)).value();
             (void)RunRecorded(*this, History, std::span{actions}.subspan(GestureStart), std::span{RecordedWorkspaces}.subspan(GestureStart));
         }
-        EndGesture(pass);
+        EndGesture();
         RecordKeys();
         Commit(label);
     }
     ReleaseGesture();
 }
-void Project::EndGesture(EventPass pass) {
-    R.clear<StartTransform, StartBoneLength, StartBoneDelta, StartPivot, action::DragFieldStart, AdditiveBoxSelectBaseline>();
+void Project::EndGesture() {
+    R.clear<StartLocal, StartBone, StartPivot, action::DragFieldStart, AdditiveBoxSelectBaseline>();
     R.remove<StartScreenTransform>(state::Document);
     R.Resources.get<FrameState>().GestureOpen = false;
-    Settle(pass);
+    Settle(EventPass::Settle);
 }
 void Project::RestageDraft() {
     if (!Recorded->Draft) return;
@@ -541,7 +550,7 @@ void Project::CancelGesture() {
     if (!GestureBase) return;
     ResizeRecorded(0);
     ClearInteraction();
-    (void)History.Restore(*GestureBase);
+    RestoreAtPlayhead(*this, *GestureBase);
     ReleaseGesture();
     if (const auto node = std::exchange(Editing, std::nullopt)) History.Navigate(*node);
     Recorded->Draft.reset();
@@ -586,15 +595,16 @@ void Project::Frame() {
             Step(*this, actions, pass, {}, true);
         } else {
             if (R.all_of<graph::SelectionEditing>(state::Document) && std::ranges::any_of(actions, [](const auto &a) { return !ContinuesSelection(a); })) {
-                FinishGesture(EventPass::Settle);
+                FinishGesture();
             }
             Record(*this, actions, pass, true);
         }
         pass = EventPass::Settle;
     }
     if (commit_requested && HasStaged()) {
-        FinishGesture(pass, true);
-        pass = EventPass::Settle;
+        // Commit at the last action's frame. Playback on release belongs to the next frame.
+        FinishGesture(true);
+        if (!R.get<const TimelinePlayback>(state::Document).Playing) pass = EventPass::Settle;
     }
     if (!HasStaged() && ApplyPosted(*this, pass)) pass = EventPass::Settle;
     if (pass == EventPass::Frame) {

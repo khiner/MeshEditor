@@ -88,7 +88,7 @@ void ListExact(state::Registry &r, state::Entity mesh, const ExactState &kept) {
 void ReplaceKeptTopology(state::Registry &r) { r.Resources.get<CookPass>().DependsOnEarlierCooks = true; }
 struct CookTime {
     double Frame{};
-    float Fps{};
+    double Fps{};
 };
 void Reset(CookTime &time, state::Registry &) { time = {}; }
 // Index only changed Source nodes at each finish to avoid scanning every source.
@@ -848,7 +848,7 @@ void DeleteVertices(state::Registry &r, std::span<const uint32_t> ids) {
     if (!tasks.empty()) ExecuteGeometryTopology(r, tasks);
 }
 // Measure from `reference` or the first selected vertex.
-Outcome Reposition(state::Registry &r, uint32_t id, const Masks &masks, PositionEditOp op, float factor, uint32_t repeat, const PositionOperationOptions &options = {}, const Transform &world = {}, uint32_t reference = InvalidOffset) {
+Outcome Reposition(state::Registry &r, uint32_t id, const Masks &masks, PositionEditOp op, float factor, uint32_t repeat, const PositionOperationOptions &options = {}, const Affine &world = {}, uint32_t reference = InvalidOffset) {
     const PositionOperationTarget target{.StoreId = id, .Selection = masks.In ? SelectionSource{*masks.In} : SelectionSource{}, .World = world, .Reference = reference, .Every = !masks.In};
     EditPositions(r, masks, target, op, factor, repeat, options);
     return id;
@@ -1843,7 +1843,7 @@ struct OpPass {
     std::optional<MaskArenas> Masks;
 };
 OpPass PassAt(const state::Registry &r, double frame) {
-    return {.Frame = frame, .Time = float(std::max(0., frame - 1)) / r.get<const TimelineRange>(state::Document).Fps};
+    return {.Frame = frame, .Time = float(std::max(0., frame - 1) / r.get<const TimelineRange>(state::Document).Fps)};
 }
 // Published and display evaluations cache images per occurrence at the cook frame.
 // Unheld lists filters without images in evaluation order for direct reads of their inputs.
@@ -3119,14 +3119,14 @@ std::vector<uint32_t> CreateUnshaded(state::Registry &r, CookRound &round, std::
 }
 
 // Convert operand coordinates to Space using published physics poses.
-// Compose from a common ancestor with positive uniform scale and no intervening bodies to preserve bit identity when it moves.
+// Compose from an invertible common ancestor and no intervening bodies to preserve bit identity when it moves.
 // Null operands use Space coordinates and deleted objects use identity.
 mat4 ToFirst(const state::Registry &r, state::Entity space, state::Entity operand) {
     if (operand == state::Null) return I4;
     const auto owned = r.view<const BodyPoseCache>() | std::ranges::to<std::vector>();
     const auto lineage = [&](state::Entity e) {
         std::vector<state::Entity> entities;
-        for (e = r.valid(e) ? e : state::Null; e != state::Null; e = ParentOrNull(r, e)) entities.push_back(e);
+        for (e = r.valid(e) ? e : state::Null; e != state::Null; e = TransformParent(r, e)) entities.push_back(e);
         return entities;
     };
     const auto spaces = lineage(space), operands = lineage(operand);
@@ -3136,8 +3136,7 @@ mat4 ToFirst(const state::Registry &r, state::Entity space, state::Entity operan
         const auto bodies_below = [&](const std::vector<state::Entity> &entities) {
             return std::ranges::any_of(entities | std::views::take_while([&](state::Entity e) { return e != *common; }), [&](state::Entity e) { return ContainsInIndexOrder(owned, e); });
         };
-        const auto scale = ComposeTransform(r, *common, state::Null, owned).S;
-        return !bodies_below(spaces) && !bodies_below(operands) && scale.x > 0.f && scale.x == scale.y && scale.x == scale.z ? *common : state::Null;
+        return !bodies_below(spaces) && !bodies_below(operands) && Invertible(ComposeTransform(r, *common, state::Null, owned)) ? *common : state::Null;
     }();
     const auto placed = [&](const std::vector<state::Entity> &entities) { return entities.empty() ? I4 : ToMatrix(ComposeTransform(r, entities.front(), frame, owned)); };
     return Inverse(placed(spaces)) * placed(operands);
@@ -4698,7 +4697,7 @@ void RegisterGraphHandlers(state::Registry &r) {
     inputs.on<CacheLink>(On::Create | On::Update | On::Destroy);
     inputs.on<InlineSelection>(On::Create | On::Update | On::Destroy);
     inputs.on<ObjectGeometry>(On::Create | On::Update).on<SceneParent>(On::Destroy);
-    changes.Moved.bind(r, state::Clearing::Explicit).on<Transform>(On::Update).on<PosedLocal>(On::Create | On::Update | On::Destroy).on<SceneParent>(On::Create | On::Destroy);
+    changes.Moved.bind(r, state::Clearing::Explicit).on<Transform>(On::Update).on<StackPose>(On::Create | On::Update | On::Destroy).on<ResetTransform>(On::Create | On::Destroy).on<PosedLocal>(On::Create | On::Update | On::Destroy).on<SceneParent>(On::Create | On::Destroy);
     ForEachKind([&]<typename K> { inputs.on<K>(On::Update); });
 }
 

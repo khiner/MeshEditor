@@ -29,7 +29,7 @@ void RegisterViewport(Tables &tables) {
         TypeList<
             Viewport, AdditiveBoxSelectBaseline, ExciteSelectionBaseline,
             PendingBoxSelect, PendingViewSetup, BoxSelectState,
-            GizmoInteraction, PendingTransform, StartPivot, StartScreenTransform, StartTransform, StartBoneLength, StartBoneDelta, action::DragFieldStart,
+            GizmoInteraction, PendingTransform, StartPivot, StartScreenTransform, StartLocal, StartBone, action::DragFieldStart,
             TransformRoots, EditPrimaries, SelectionFlags, SelectedKeyframes, OutlinerRows>{}
     );
 }

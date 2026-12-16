@@ -5,8 +5,8 @@
 #include "mesh/GeometrySelection.h"
 
 #include <algorithm>
-#include <ranges>
 #include <expected>
+#include <ranges>
 #include <span>
 #include <string>
 #include <utility>
@@ -20,7 +20,9 @@ struct PointView {
     template<class T> std::span<const T> Get(uint32_t offset, uint32_t count) const {
         return offset ? std::span{reinterpret_cast<const T *>(Words.data() + offset), count} : std::span<const T>{};
     }
-    auto Strands() const { return std::views::iota(0u, (*this)->Curves) | std::views::transform([view = *this](uint32_t c) { return StrandAt(view.Words, *view, c); }); }
+    auto Strands() const {
+        return std::views::iota(0u, (*this)->Curves) | std::views::transform([view = *this](uint32_t c) { return StrandAt(view.Words, *view, c); });
+    }
     auto Ids() const { return Get<uvec2>((*this)->Ids, (*this)->Controls); }
     auto Tangents() const { return Get<vec3>((*this)->Tangents, (*this)->Controls); }
     uint32_t Size(PointDomain domain) const { return PointFieldSize(domain, **this); }

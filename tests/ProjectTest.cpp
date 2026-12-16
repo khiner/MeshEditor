@@ -54,7 +54,12 @@ void UnkeyedPoseAuthoring(Fixture &f) {
     f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::P>(cube, vec3{2, 0, 0}));
     expect(WorldTransformOf(r, cube)->P == vec3{2, 0, 0});
     expect(r.get<const Transform>(cube).P == vec3{});
-    expect(r.get<const UnkeyedPose>(cube).Components == animation::TranslationBit);
+    using Edit = action::view::EditOp;
+    const auto original = f.P->History.Present;
+    f.Do(Edit{cube, 0, Edit::Pivot});
+    expect(r.all_of<Transform, TransformStack, UnkeyedPose>(cube));
+    f.Do(Edit{cube, 0, Edit::RemovePair});
+    expect(f.P->History.Present == original);
     const auto edited_image = f.Image();
     for (const auto method : {MotionBlurMethod::Fast, MotionBlurMethod::FullSampling}) {
         f.Do(action::UpdateOf<&ViewportDisplay::MotionBlur>(viewport, std::optional{MotionBlur{.Shutter = 2.f, .Steps = 4, .Method = method}}));
@@ -104,20 +109,18 @@ void UnkeyedPoseAuthoring(Fixture &f) {
         r.edit<PlaybackFrame>(state::Document).Value = frame;
         ProcessComponentEvents(r, EventPass::Sample);
         expect(WorldTransformOf(r, cube)->P == vec3{1.5f, 0, 0});
-        expect(std::abs(WorldTransformOf(r, cube)->S.x - (1.f + (frame - 1.f) / 12.f)) < 1e-5f);
-        expect(r.get<const UnkeyedPose>(cube).Components == animation::TranslationBit);
+        expect(std::abs(AxisScale(*WorldTransformOf(r, cube)).x - (1.f + (frame - 1.f) / 12.f)) < 1e-5f);
         expect(f.P->History.MaterializeLive() == document);
     }
     ProcessComponentEvents(r, EventPass::Render);
-    expect(std::abs(WorldTransformOf(r, cube)->S.x - 2.f) < 1e-5f);
+    expect(std::abs(AxisScale(*WorldTransformOf(r, cube)).x - 2.f) < 1e-5f);
     f.Do(action::UpdateOf<&PosedLocal::Value, &Transform::S>(cube, vec3{2.5f}));
-    expect(r.get<const UnkeyedPose>(cube).Components == (animation::TranslationBit | animation::ScaleBit));
     const auto combined_image = f.Image();
     f.Do(action::object::Delete{});
     expect(!r.valid(cube));
     f.Undo();
     expect(WorldTransformOf(r, cube)->P == vec3{1.5f, 0, 0});
-    expect(WorldTransformOf(r, cube)->S == vec3{2.5f});
+    expect(AxisScale(*WorldTransformOf(r, cube)) == vec3{2.5f});
     expect(f.Image() == combined_image);
 }
 
@@ -641,6 +644,65 @@ void Strands(Fixture &f, const std::filesystem::path &file) {
     expect(usd::GetArray<usd::Float3>(*ribbon, "points", 2)->Elements.size() == 2u);
 }
 
+void TransformOperations(Fixture &f, const std::filesystem::path &file) {
+    const auto source = file.parent_path() / "motion.usda";
+    WriteFile(source, R"(#usda 1.0
+(
+    metersPerUnit = 1
+    startTimeCode = 1
+    endTimeCode = 5
+    timeCodesPerSecond = 24
+)
+def Xform "Base" {
+    double xformOp:translateX.timeSamples = {1: 3, 5: 7}
+    uniform token[] xformOpOrder = ["xformOp:translateX"]
+    def Cube "Lever" {
+        double3 xformOp:translate:pivot = (1, 0, 0)
+        double xformOp:rotateZ:hinge.timeSamples = {1: 0, 5: 360}
+        uniform token[] xformOpOrder = ["!resetXformStack!", "xformOp:translate:pivot", "xformOp:rotateZ:hinge", "!invert!xformOp:translate:pivot"]
+    }
+    def Cube "Rotor" {
+        double3 xformOp:rotateXYZ = (20, 0, 45)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+    def Cube "Skew" {
+        matrix4d xformOp:transform = ((1,0,0,0),(0.5,1,0,0),(0,0,1,0),(0,0,0,1))
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }
+}
+)");
+    auto &r = f.R;
+    const auto find = [&](std::string_view name) {
+        for (auto e : r.view<const ObjectKind>())
+            if (GetName(r, e) == name) return e;
+        return state::Null;
+    };
+    f.Do(action::io::Load{source});
+    f.Do(action::timeline::SetFrame{2});
+    const auto lever = find("Lever"), skew = find("Skew");
+    if (!expect(lever != state::Null && skew != state::Null)) return;
+    expect(Length(WorldTransformOf(r, lever)->P - vec3{1, -1, 0}) < 1.e-6f);
+    expect(WorldTransformOf(r, skew)->P.x == 4 && WorldTransformOf(r, skew)->Linear[1].x == .5f);
+    const auto rotor = find("Rotor");
+    f.Do(action::selection::Select{rotor});
+    f.Do(action::view::RotateSelection{{0, 0, 1}, -4.f * std::numbers::pi_v<float>});
+    expect(std::abs(r.get<const TransformStack>(rotor).Values.front().Default[2] + 675.) < 1.e-4);
+    auto op = r.get<const TransformStack>(lever).Values[1];
+    f.Do(action::selection::Select{lever});
+    f.Do(action::view::RotateSelection{{0, 0, 1}, 2.5f * std::numbers::pi_v<float>});
+    expect(Length(WorldTransformOf(r, lever)->P - vec3{2, 0, 0}) < 1.e-5f);
+    f.Do(action::animation::InsertKey{{lever, OpTarget(op)}});
+    f.Do(action::view::RenameOp{lever, 1, "wheel"});
+    const auto saved = SaveAndOpenUsd(f, file);
+    if (!expect(saved.has_value())) return;
+    const auto prim = usd::PrimAt(*saved, "/Base/Lever");
+    if (!expect(prim && usd::ResetsTransformStack(*prim))) return;
+    expect(std::abs(usd::Get<double>(*prim, "xformOp:rotateZ:wheel", 2).value_or(0.) - 540.) < 1.e-4);
+    f.Do(action::io::Load{file});
+    f.Do(action::timeline::SetFrame{2});
+    expect(Length(WorldTransformOf(r, find("Lever"))->P - vec3{2, 0, 0}) < 1.e-6f);
+}
+
 void AnimatedGeometry(Fixture &f, const std::filesystem::path &file) {
     f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/animated_geometry.usda"});
     state::Entity source = state::Null;
@@ -924,15 +986,16 @@ void CheckMaterialOwnership(Fixture &f) {
     const auto prop = named("Prop"), viewport = FirstViewport(f.R);
     f.SelectVariant(named("Box"), "shape", "tall", "/World/Prop/Box");
     f.Do(action::view::SetLookThroughCamera{viewport, named("View")});
-    f.Do(action::UpdateOf<&Transform::P>(prop, vec3{5, 0, 0}));
+    f.Do(action::selection::Select{prop});
+    f.Do(action::view::TransformSelection{Transform{.P = {5, 0, 0}}});
     f.Do(action::scene::EditVariant{prop, std::make_unique<action::scene::VariantEdit>("/World/Prop", "size", "small", "compact")});
     f.SelectVariant(prop, "size", "large", "/World/Prop");
-    const auto &large = f.R.get<const Transform>(prop);
-    expect(large.S.x == 2.f && large.P.x == 0.f);
-    expect(f.R.get<const Transform>(named("Box")).S.y == 3.f);
+    const auto large = LocalAffine(f.R, prop).value();
+    expect(large.Linear[0].x == 2.f && large.P.x == 0.f);
+    expect(LocalAffine(f.R, named("Box"))->Linear[1].y == 3.f);
     expect(named("View") != state::Null && LookThroughCamera(f.R, viewport) == named("View"));
     f.Undo();
-    expect(f.R.get<const Transform>(prop).P.x == 5.f);
+    expect(LocalAffine(f.R, prop)->P.x == 5.f);
     f.Redo();
 }
 
@@ -1143,6 +1206,7 @@ def Xform "Group" {
         const TestDir package{"/tmp/mesheditor-scratch/loaded-documents"};
         std::filesystem::create_directories(package.Path);
         Scenario(f, other, "strands", [&](Fixture &f) { Strands(f, package.Path / "strands.usdc"); });
+        Scenario(f, other, "transform operations", [&](Fixture &f) { TransformOperations(f, package.Path / "operations.usdc"); });
         Scenario(f, other, "animated geometry", [&](Fixture &f) { AnimatedGeometry(f, package.Path / "animated.usdc"); });
         Scenario(f, other, "animated clip", [&](Fixture &f) { AnimatedClip(f, package.Path / "clip.usdz"); });
         Scenario(f, other, "animated topology", [&](Fixture &f) { AnimatedTopology(f, package.Path / "topology.usda"); });

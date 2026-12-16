@@ -2,6 +2,7 @@
 
 #include "TransformMath.h"
 #include "animation/Clips.h"
+#include "animation/Fields.h"
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
 #include "mesh/MeshComponents.h"
@@ -53,31 +54,28 @@ uint32_t WorldSlot(const state::Registry &r, state::Entity e) {
     return render && !r.all_of<SubElementOf>(e) ? render->BufferIndex : UINT32_MAX;
 }
 
-const Transform *WorldTransformAt(const state::Registry &r, state::Entity e, uint32_t slot) {
-    if (slot != UINT32_MAX) return r.Resources.get<const GpuBuffers>().Instances.TransformBuffer.GetSpan<Transform>({slot, 1u}).data();
+const Affine *WorldTransformAt(const state::Registry &r, state::Entity e, uint32_t slot) {
+    if (slot != UINT32_MAX) return r.Resources.get<const GpuBuffers>().Instances.TransformBuffer.GetSpan<Affine>({slot, 1u}).data();
     return r.try_get<const WorldTransform>(e);
 }
 
-void SetWorldTransformAt(state::Registry &r, state::Entity e, uint32_t slot, const Transform &world) {
-    if (slot != UINT32_MAX) {
-        r.Resources.get<GpuBuffers>().Instances.TransformBuffer.GetMutableSpan<Transform>({slot, 1u})[0] = world;
-        // Recompose WorldTransform when releasing a slot because only one copy exists.
-        r.remove<WorldTransform>(e);
-    } else {
-        r.emplace_or_replace<WorldTransform>(e, world);
-    }
+const Affine *SetWorldTransformAt(state::Registry &r, state::Entity e, uint32_t slot, const Affine &world) {
     r.Resources.get<SceneChanges>().WorldTransform.emplace(e);
+    if (slot == UINT32_MAX) return &r.emplace_or_replace<WorldTransform>(e, world);
+    // Recompose WorldTransform when releasing a slot because only one copy exists.
+    r.remove<WorldTransform>(e);
+    auto *stored = r.Resources.get<GpuBuffers>().Instances.TransformBuffer.GetMutableSpan<Affine>({slot, 1u}).data();
+    *stored = world;
+    return stored;
 }
 } // namespace
 
-Transform ComposeUnder(const mat4 *parent_world, const Transform &local) { return parent_world ? ToTransform(*parent_world * ToMatrix(local)) : local; }
+const Affine *WorldTransformOf(const state::Registry &r, state::Entity e) { return WorldTransformAt(r, e, WorldSlot(r, e)); }
+void SetWorldTransform(state::Registry &r, state::Entity e, const Affine &world) { SetWorldTransformAt(r, e, WorldSlot(r, e), world); }
 
-const Transform *WorldTransformOf(const state::Registry &r, state::Entity e) { return WorldTransformAt(r, e, WorldSlot(r, e)); }
-void SetWorldTransform(state::Registry &r, state::Entity e, const Transform &world) { SetWorldTransformAt(r, e, WorldSlot(r, e), world); }
-
-mat4 GetParentDelta(const state::Registry &r, state::Entity e) {
-    const auto parent = ParentOrNull(r, e);
-    return parent != state::Null ? ToMatrix(*WorldTransformOf(r, parent)) : I4;
+Affine ParentWorld(const state::Registry &r, state::Entity e) {
+    const auto parent = TransformParent(r, e);
+    return parent != state::Null ? *WorldTransformOf(r, parent) : Affine{};
 }
 
 namespace {
@@ -148,13 +146,49 @@ bool InScene(const state::Registry &r, state::Entity node, state::Entity scene) 
     return membership && std::ranges::contains(membership->Scenes, scene);
 }
 
-const Transform *ComposedLocal(const state::Registry &r, state::Entity e) {
+const Transform *ComposedLocal(const state::Registry &r, state::Entity e, LocalPose mode) {
     if (const auto at = state::IsDerived(e) ? PlacedAtOf(r, e) : std::nullopt; at && at->Placed->Nodes[at->Node].At != InvalidOffset) {
         const auto &node = at->Placed->Nodes[at->Node];
         return &PlacementsOf(r, node.Source)->Transforms[node.At == OwnPlacement ? at->Placement : node.At];
     }
-    if (const auto *posed = r.try_get<const PosedLocal>(e)) return &posed->Value;
+    if (mode == LocalPose::Evaluated) {
+        auto source = e;
+        if (state::IsDerived(e) && !r.stores<Transform>(e)) {
+            if (r.all_of<BoneIndex>(e))
+                if (auto *pose = r.try_get<const PosedLocal>(e)) return &pose->Value;
+            source = r.BaseOf(e);
+        }
+        if (source != state::Null)
+            if (auto *pose = r.try_get<const PosedLocal>(source)) return &pose->Value;
+    }
     return r.try_get<const Transform>(e);
+}
+
+// A reset cuts namespace ancestry inside the prototype. A point placement still supplies its external frame.
+static uint32_t PlacementFrame(std::span<const PlacedNode> nodes, const PlacedNode &node) {
+    for (auto k = node.Placer; k != InvalidOffset; k = nodes[k].Placer)
+        if (nodes[k].At != InvalidOffset) return k;
+    return InvalidOffset;
+}
+state::Entity TransformParent(const state::Registry &r, state::Entity e) {
+    if (!r.all_of<ResetTransform>(e)) return ParentOrNull(r, e);
+    if (const auto at = PlacedAtOf(r, e)) {
+        const auto &nodes = at->Placed->Nodes;
+        if (nodes[at->Node].At != InvalidOffset) return ParentOrNull(r, e);
+        const auto k = PlacementFrame(nodes, nodes[at->Node]);
+        if (k != InvalidOffset) return NodeEntity(r, *at->Placed, at->Placement, k);
+    }
+    return state::Null;
+}
+std::optional<Affine> LocalAffine(const state::Registry &r, state::Entity e, LocalPose mode) {
+    const auto *local = ComposedLocal(r, e, mode);
+    if (!local) return {};
+    const auto trs = ToAffine(*local);
+    const auto *stack = r.try_get<const TransformStack>(e);
+    if (!stack) return trs;
+    if (mode == LocalPose::Evaluated)
+        if (auto *pose = r.try_get<const StackPose>(state::IsDerived(e) ? r.BaseOf(e) : e)) return pose->Value * trs;
+    return EvaluateStack(*stack).Value * trs;
 }
 
 void CommitEditedLocal(state::Registry &r, state::Entity e, const Transform &edited) {
@@ -164,106 +198,106 @@ void CommitEditedLocal(state::Registry &r, state::Entity e, const Transform &edi
         r.replace<Transform>(e, edited);
         return;
     }
-    const auto previous = pose->Value;
-    const auto posed = animation::PosedTransformComponents(r, e);
-    uint32_t changed = 0;
-    if (previous.P != edited.P) changed |= animation::TranslationBit;
-    if (previous.R != edited.R) changed |= animation::RotationBit;
-    if (previous.S != edited.S) changed |= animation::ScaleBit;
-    changed &= posed;
-    if (changed) {
-        if (const auto *pending = r.try_get<const UnkeyedPose>(e)) changed |= pending->Components;
-        r.emplace_or_replace<UnkeyedPose>(e, UnkeyedPose{edited, changed});
-    }
-    r.patch<Transform>(e, [&](Transform &t) {
-        if (!(posed & animation::TranslationBit)) t.P = edited.P;
-        if (!(posed & animation::RotationBit)) t.R = edited.R;
-        if (!(posed & animation::ScaleBit)) t.S = edited.S;
-    });
+    const auto *clip = animation::ActiveClip(r, e);
+    auto &rest = r.edit<Transform>(e);
+    const auto update = [&]<auto M>() {
+        if (pose->Value.*M == edited.*M) return;
+        const auto target = animation::Target<M>();
+        if (clip && clip->Find(target)) {
+            double values[4];
+            for (unsigned i = 0; i < target.Count; ++i) values[i] = (edited.*M)[i];
+            SetUnkeyed(r, e, target.Offset, std::span{values}.first(target.Count));
+        } else rest.*M = edited.*M;
+    };
+    update.template operator()<&Transform::P>();
+    update.template operator()<&Transform::R>();
+    update.template operator()<&Transform::S>();
+    r.patch<Transform>(e);
 }
 
-Transform ComposeTransform(const state::Registry &r, state::Entity e, state::Entity frame, std::span<const state::Entity> owned) {
+Affine ComposeTransform(const state::Registry &r, state::Entity e, state::Entity frame, std::span<const state::Entity> owned, LocalPose mode) {
     if (e == frame) return {};
     if (ContainsInIndexOrder(owned, e)) return *WorldTransformOf(r, e);
-    const auto parent = ParentOrNull(r, e);
-    const auto &local = *ComposedLocal(r, e);
-    if (parent == frame) return local;
-    const auto parent_transform = ToMatrix(ComposeTransform(r, parent, frame, owned));
-    return ComposeUnder(&parent_transform, local);
+    const auto parent = TransformParent(r, e);
+    const auto local = LocalAffine(r, e, mode).value_or(Affine{});
+    if (parent == frame || parent == state::Null) return local;
+    return ComposeTransform(r, parent, frame, owned, mode) * local;
 }
 
 namespace {
 // Compose marked nodes and descendants in parent order for each placement and preserve owned subtrees.
 // Reuse source transforms and poses in the absence of local overrides.
 // Read unchanged ancestors from stored world transforms or reconstruct them from local values.
-void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t> dirty, std::span<const state::Entity> owned, std::span<const Transform> sampled = {}, std::span<Transform> output = {}) {
+void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t> dirty, std::span<const state::Entity> owned, std::span<const Transform> sampled = {}, std::span<Affine> output = {}, const state::IndexSet *subset = nullptr) {
     const auto &placed = r.get<const PlacedEntities>(object);
     const auto &block = r.BlockAt(placed.First);
     const auto nodes = std::span{placed.Nodes};
     const auto n = uint32_t(nodes.size());
-    std::vector<uint8_t> above(n, 0u);
-    for (uint32_t k = 0; k < n; ++k) {
-        if (nodes[k].Parent != InvalidOffset && dirty[nodes[k].Parent]) dirty[k] = 1u;
-    }
-    for (uint32_t k = n; k-- > 0;) {
-        if ((dirty[k] || above[k]) && nodes[k].Parent != InvalidOffset && !dirty[nodes[k].Parent]) above[nodes[k].Parent] = 1u;
-    }
     struct Context {
         std::span<const Transform> Placements{};
-        const Transform *Local{};
+        std::optional<Affine> Local, World;
+        uint32_t Parent{InvalidOffset};
         uint32_t Slot{InvalidOffset};
-        bool OwnLocal{}, Owned{}, UnderObject{}, Exact{};
+        bool OwnLocal{}, Owned{}, UnderObject{}, Exact{}, Above{}, Written{};
     };
-    const auto &posed = r.storage<PosedLocal>(), &locals = r.storage<Transform>(), &instances = r.storage<RenderInstance>();
+    const auto &posed = r.storage<PosedLocal>(), &locals = r.storage<Transform>();
     std::vector<Context> context(n);
     for (uint32_t k = 0; k < n; ++k) {
-        if (!dirty[k] && !above[k]) continue;
+        const auto &node = nodes[k];
+        const bool reset = node.At == InvalidOffset && r.all_of<ResetTransform>(node.Source);
+        const auto parent = context[k].Parent = reset ? PlacementFrame(nodes, node) : node.Parent;
+        context[k].UnderObject = !reset && UnderObject(r, node);
+        if (parent != InvalidOffset && dirty[parent]) dirty[k] = 1u;
+    }
+    for (uint32_t k = n; k-- > 0;) {
+        const auto parent = context[k].Parent;
+        if ((dirty[k] || context[k].Above) && parent != InvalidOffset && !dirty[parent]) context[parent].Above = true;
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        if (!dirty[k] && !context[k].Above) continue;
         const auto &node = nodes[k];
         auto &at = context[k];
         const auto first = r.BlockEntity(block, k, 0);
         const auto run = block.First + block.Offset(k, 0);
         if (node.At != InvalidOffset) at.Placements = node.At == OwnPlacement && !sampled.empty() ? sampled : std::span<const Transform>{PlacementsOf(r, node.Source)->Transforms};
-        else at.Local = ComposedLocal(r, node.Source);
+        else at.Local = LocalAffine(r, node.Source);
         at.OwnLocal = node.At == InvalidOffset && (state::RunStores(posed, run, block.Count) || state::RunStores(locals, run, block.Count));
         const auto held = std::ranges::lower_bound(owned, state::Index(first), {}, state::Index);
         at.Owned = held != owned.end() && state::Index(*held) <= state::Index(r.BlockEntity(block, k, block.Count - 1u));
-        if (const auto *ri = instances.at<const RenderInstance>(first); ri && !r.all_of<SubElementOf>(first)) at.Slot = ri->BufferIndex;
-        at.UnderObject = UnderObject(r, node);
+        at.Slot = WorldSlot(r, first);
         // Mark individual writes when composition differs across placements.
-        at.Exact = at.OwnLocal || at.Owned || (node.Parent != InvalidOffset && context[node.Parent].Exact);
+        at.Exact = subset || at.OwnLocal || at.Owned || (at.Parent != InvalidOffset && context[at.Parent].Exact);
     }
     const auto *object_world = WorldTransformOf(r, object);
-    const auto object_matrix = ToMatrix(object_world ? *object_world : ComposeTransform(r, object, state::Null, owned));
+    const auto object_matrix = object_world ? *object_world : ComposeTransform(r, object, state::Null, owned);
     const auto transforms = output.empty() ? r.Resources.get<GpuBuffers>().Instances.GetMutableTransforms() : output;
     auto &worlds = r.storage<WorldTransform>();
     auto &moved = r.Resources.get<SceneChanges>().WorldTransform;
-    std::vector<mat4> matrices(n);
-    std::vector<uint8_t> skipped(n, 0u), written(n, 0u);
-    for (uint32_t p = 0; p < block.Count; ++p) {
+    const auto compose = [&](uint32_t p) {
         for (uint32_t k = 0; k < n; ++k) {
-            if (!dirty[k] && !above[k]) continue;
+            if (!dirty[k] && !context[k].Above) continue;
             const auto &node = nodes[k];
-            const auto &at = context[k];
-            skipped[k] = node.Parent != InvalidOffset && skipped[node.Parent];
-            if (skipped[k]) continue;
+            auto &at = context[k];
+            at.World.reset();
+            const Affine *parent = at.UnderObject ? &object_matrix : nullptr;
+            if (at.Parent != InvalidOffset) {
+                if (!context[at.Parent].World) continue;
+                parent = &*context[at.Parent].World;
+            }
             const auto e = r.BlockEntity(block, k, p);
-            const mat4 *parent = node.Parent != InvalidOffset ? &matrices[node.Parent] : at.UnderObject ? &object_matrix :
-                                                                                                          nullptr;
-            const auto *local = !at.Placements.empty() ? &at.Placements[node.At == OwnPlacement ? p : node.At] : at.OwnLocal ? ComposedLocal(r, e) :
-                                                                                                                               at.Local;
             if (!dirty[k]) {
-                const auto *stored = at.Slot != InvalidOffset ? &transforms[at.Slot + p] : static_cast<const Transform *>(worlds.at<const WorldTransform>(e));
-                if (stored) matrices[k] = ToMatrix(*stored);
-                else if (local) matrices[k] = ToMatrix(ComposeUnder(parent, *local));
-                else skipped[k] = 1u;
-                continue;
-            }
-            if (!local || (at.Owned && ContainsInIndexOrder(owned, e))) {
-                skipped[k] = 1u;
-                continue;
-            }
-            const auto world = ComposeUnder(parent, *local);
-            matrices[k] = ToMatrix(world);
+                const auto *stored = at.Slot != InvalidOffset ? &transforms[at.Slot + p] : static_cast<const Affine *>(worlds.at<const WorldTransform>(e));
+                if (stored) {
+                    at.World = *stored;
+                    continue;
+                }
+            } else if (at.Owned && ContainsInIndexOrder(owned, e)) continue;
+            auto local = at.Local;
+            if (!at.Placements.empty()) local = ToAffine(at.Placements[node.At == OwnPlacement ? p : node.At]);
+            else if (at.OwnLocal) local = LocalAffine(r, e);
+            if (!local) continue;
+            const auto &world = at.World.emplace(parent ? *parent * *local : *local);
+            if (!dirty[k]) continue;
             if (at.Slot != InvalidOffset) transforms[at.Slot + p] = world;
             if (!output.empty()) continue;
             if (at.Slot == InvalidOffset) {
@@ -271,16 +305,21 @@ void ComposeBlock(state::Registry &r, state::Entity object, std::vector<uint8_t>
                 else ::new (worlds.insert(e)) WorldTransform{world};
             }
             if (at.Exact) moved.emplace(e);
-            else written[k] = 1u;
+            else at.Written = true;
         }
-    }
+    };
+    if (subset) subset->ForEachPage(~uint64_t{}, [&](uint32_t page, uint32_t mask) {
+        for (; mask; mask &= mask - 1) compose(page * state::IndexPage + std::countr_zero(mask));
+    });
+    else
+        for (uint32_t p = 0; p < block.Count; ++p) compose(p);
     for (uint32_t k = 0; k < n; ++k) {
-        if (written[k]) state::ForEachRunPage(block.First + block.Offset(k, 0), block.Count, [&](uint32_t page, uint32_t mask) { moved.Mark(page, mask); });
+        if (context[k].Written) state::ForEachRunPage(block.First + block.Offset(k, 0), block.Count, [&](uint32_t page, uint32_t mask) { moved.Mark(page, mask); });
     }
 }
 } // namespace
 
-void ComposePlacementPose(state::Registry &r, state::Entity object, std::span<const Transform> placements, std::span<Transform> output) {
+void ComposePlacementPose(state::Registry &r, state::Entity object, std::span<const Transform> placements, std::span<Affine> output) {
     const auto &placed = r.get<const PlacedEntities>(object);
     if (placements.empty() || output.empty() || r.BlockAt(placed.First).Count != placements.size()) return;
     ComposeBlock(r, object, std::vector<uint8_t>(placed.Nodes.size(), 1), {}, placements, output);
@@ -288,17 +327,34 @@ void ComposePlacementPose(state::Registry &r, state::Entity object, std::span<co
 
 void RecomputeWorldTransforms(state::Registry &r, std::span<const state::Entity> roots, std::span<const state::Entity> owned, std::span<const state::Entity> held, const state::DirtySet *placed_roots) {
     // Compose document entities before placement blocks and update placed bones individually afterward.
-    std::map<state::Entity, std::vector<uint8_t>> blocks;
-    const auto mark = [&](const state::Block &block, uint32_t node) {
-        auto &dirty = blocks[block.Owner];
-        dirty.resize(block.Bases.size());
-        dirty[node] = 1u;
+    struct BlockWork {
+        std::vector<uint8_t> Nodes;
+        state::IndexSet Subset;
+        bool Full{};
+    };
+    std::map<state::Entity, BlockWork> blocks;
+    const auto mark = [&](const state::Block &block, uint32_t node, uint32_t begin = InvalidOffset, uint32_t bits = 0) {
+        auto &work = blocks[block.Owner];
+        work.Nodes.resize(block.Bases.size());
+        work.Nodes[node] = 1u;
+        if (begin == InvalidOffset || block.Count == 1) work.Full = true;
+        if (work.Full) return;
+        const auto page = begin / state::IndexPage, shift = begin % state::IndexPage;
+        work.Subset.Mark(page, bits << shift);
+        if (shift) work.Subset.Mark(page + 1, bits >> (state::IndexPage - shift));
+        work.Full = work.Subset.size() == block.Count;
     };
     std::vector<state::Entity> documents, bones;
     for (const auto root : roots) {
-        if (!state::IsDerived(root)) documents.push_back(root);
-        else if (r.all_of<BoneIndex>(root)) bones.push_back(root);
-        else if (const auto *block = r.valid(root) ? r.BlockOf(root) : nullptr) mark(*block, (state::EntitySlot(root) - block->First) / block->Count);
+        if (!state::IsDerived(root)) {
+            documents.push_back(root);
+            if (const auto *places = r.Places.at<const std::vector<state::Place>>(root))
+                for (auto [first, node] : *places) mark(r.BlockAt(first), node);
+        } else if (r.all_of<BoneIndex>(root)) bones.push_back(root);
+        else if (const auto *block = r.valid(root) ? r.BlockOf(root) : nullptr) {
+            const auto offset = state::EntitySlot(root) - block->First;
+            mark(*block, offset / block->Count, offset % block->Count, 1u);
+        }
     }
     if (placed_roots) {
         // Convert page marks to block node indices using contiguous ranges.
@@ -306,66 +362,65 @@ void RecomputeWorldTransforms(state::Registry &r, std::span<const state::Entity>
             const auto first = state::KindSlot(page * state::IndexPage), from = first + uint32_t(std::countr_zero(mask)) - block.First, to = first + state::IndexPage - uint32_t(std::countl_zero(mask)) - block.First;
             for (auto node = from / block.Count; node * block.Count < to; ++node) {
                 const auto run_from = std::max(from, node * block.Count), run_to = std::min(to, (node + 1u) * block.Count);
-                if ((mask & state::PageBits(block.First + run_from - first, run_to - run_from)) && !r.all_of<BoneIndex>(r.BlockEntity(block, node, 0))) mark(block, node);
+                const auto start = block.First + run_from - first;
+                const auto bits = (mask & state::PageBits(start, run_to - run_from)) >> start;
+                if (bits && !r.all_of<BoneIndex>(r.BlockEntity(block, node, 0))) mark(block, node, run_from - node * block.Count, bits);
             }
         });
     }
-    // Process shallower roots first so parents are current for dirty descendants.
-    struct Root {
-        uint32_t Depth;
-        state::Entity Entity;
-    };
-    static constexpr uint32_t NoParent{UINT32_MAX};
-    struct Pending {
-        state::Entity Entity;
-        uint32_t ParentMatrix;
-    };
-    std::vector<Pending> pending;
-    std::vector<mat4> matrices;
-    std::vector<Root> ordered;
+    // Cache each ancestor path once so chains of animated parents cost linear work.
+    // Registry pages and UMA slots stay in place for the duration of this walk.
+    std::vector<std::pair<state::Entity, const Affine *>> pending;
     const auto &placed = r.Resources.get<const RenderChanges>().InstanceCreated;
-    // Recompose the whole block when its owner moves.
     const auto walk = [&](std::span<const state::Entity> walked) {
-        ordered.clear();
-        for (const auto root : walked) {
-            if (ContainsInIndexOrder(owned, root)) continue;
-            uint32_t depth = 0;
-            for (auto parent = ParentOrNull(r, root); parent != state::Null; parent = ParentOrNull(r, parent)) ++depth;
-            ordered.emplace_back(depth, root);
-        }
-        std::ranges::sort(ordered, {}, [](const auto &root) { return std::pair{root.Depth, state::Index(root.Entity)}; });
-        for (const auto &[_, root] : ordered) {
-            matrices.clear();
-            const auto parent = ParentOrNull(r, root);
-            if (parent != state::Null) {
-                const auto *parent_world = WorldTransformOf(r, parent);
-                matrices.push_back(ToMatrix(parent_world ? *parent_world : ComposeTransform(r, parent, state::Null, owned)));
+        if (walked.empty()) return;
+        state::IndexSet dirty, visited;
+        for (auto e : walked) dirty.emplace(e);
+        const auto update = [&](state::Entity root) {
+            if (!dirty.contains_index(state::Index(root))) return;
+            const auto parent = TransformParent(r, root);
+            const auto *initial = parent == state::Null ? nullptr : WorldTransformOf(r, parent);
+            Affine fallback;
+            if (parent != state::Null && !initial) {
+                fallback = ComposeTransform(r, parent, state::Null, owned);
+                initial = &fallback;
             }
-            pending.push_back({root, parent != state::Null ? 0u : NoParent});
+            pending.emplace_back(root, initial);
             while (!pending.empty()) {
-                const auto [e, parent_matrix] = pending.back();
+                const auto [e, parent_world] = pending.back();
                 pending.pop_back();
-                const auto *local = ComposedLocal(r, e);
+                dirty.erase(e);
+                const auto local = LocalAffine(r, e);
                 if (!local) continue;
-                const auto world = ComposeUnder(parent_matrix == NoParent ? nullptr : &matrices[parent_matrix], *local);
+                const auto world = parent_world ? *parent_world * *local : *local;
                 // Skip unchanged subtrees but always initialize new placements.
                 const auto slot = WorldSlot(r, e);
                 if (const auto *current = placed.contains(e) ? nullptr : WorldTransformAt(r, e, slot); current && *current == world) continue;
-                SetWorldTransformAt(r, e, slot, world);
-                if (!state::IsDerived(e) && r.all_of<PlacedEntities>(e)) blocks[e].assign(r.BlockAt(r.get<const PlacedEntities>(e).First).Bases.size(), 1u);
-                const Children children{&r, e};
-                if (ContainsInIndexOrder(held, e) || children.begin() == children.end()) continue;
-                matrices.push_back(ToMatrix(world));
-                const auto matrix = uint32_t(matrices.size() - 1);
-                for (const auto child : children) {
-                    if (!ContainsInIndexOrder(owned, child)) pending.push_back({child, matrix});
+                const auto *stored = SetWorldTransformAt(r, e, slot, world);
+                if (!state::IsDerived(e) && r.all_of<PlacedEntities>(e)) {
+                    auto &work = blocks[e];
+                    work.Full = true;
+                    work.Nodes.assign(r.get<const PlacedEntities>(e).Nodes.size(), 1u);
+                }
+                if (ContainsInIndexOrder(held, e)) continue;
+                for (const auto child : Children{&r, e}) {
+                    if (!r.all_of<ResetTransform>(child) && !ContainsInIndexOrder(owned, child)) pending.emplace_back(child, stored);
                 }
             }
+        };
+        std::vector<state::Entity> path;
+        for (auto root : walked) {
+            path.clear();
+            for (auto e = root; e != state::Null && !visited.contains_index(state::Index(e)); e = TransformParent(r, e)) {
+                visited.emplace(e);
+                if (dirty.contains_index(state::Index(e)) && !ContainsInIndexOrder(owned, e)) path.push_back(e);
+            }
+            for (auto e : path | std::views::reverse) update(e);
         }
     };
     walk(documents);
-    for (auto &[object, dirty] : blocks) {
-        if (r.valid(object) && r.all_of<PlacedEntities>(object)) ComposeBlock(r, object, std::move(dirty), owned);
+    for (auto &[object, work] : blocks) {
+        if (r.valid(object) && r.all_of<PlacedEntities>(object)) ComposeBlock(r, object, std::move(work.Nodes), owned, {}, {}, work.Full ? nullptr : &work.Subset);
     }
     walk(bones);
 }
@@ -408,21 +463,20 @@ bool SetParentKeepWorld(state::Registry &r, std::span<const state::Entity> child
     std::vector<state::Entity> lineage;
     for (auto e = parent; e != state::Null; e = ParentOrNull(r, e)) lineage.push_back(e);
     bool looped = false;
-    std::vector<state::Entity> linked;
+    // Capture every offset before relinking, even when both a parent and its child are selected.
+    std::vector<std::pair<state::Entity, Affine>> linked;
     linked.reserve(children.size());
-    for (const auto child : children) {
-        if (std::ranges::contains(lineage, child)) looped |= child != parent;
-        else linked.push_back(child);
+    const auto world = ComposeTransform(r, parent, state::Null, owned);
+    const auto inv = Invertible(world) ? std::optional{Inverse(world)} : std::nullopt;
+    for (auto e : children) {
+        if (std::ranges::contains(lineage, e)) looped |= e != parent;
+        else if (r.all_of<ResetTransform>(e)) linked.emplace_back(e, Affine{});
+        else if (!inv) return true;
+        else linked.emplace_back(e, *inv * ComposeTransform(r, TransformParent(r, e), state::Null, owned));
     }
-    if (linked.empty()) return looped;
-
-    const auto parent_world_inv = Inverse(ToMatrix(ComposeTransform(r, parent, state::Null, owned)));
-    std::vector<Transform> locals;
-    locals.reserve(linked.size());
-    for (const auto child : linked) locals.push_back(ToTransform(parent_world_inv * ToMatrix(ComposeTransform(r, child, state::Null, owned))));
-    for (size_t i = 0; i < linked.size(); ++i) {
-        SetParent(r, linked[i], parent);
-        r.emplace_or_replace<Transform>(linked[i], locals[i]);
+    for (const auto &[e, offset] : linked) {
+        SetParent(r, e, parent);
+        OffsetLocal(r, e, offset, 0, {}, true);
     }
     return looped;
 }

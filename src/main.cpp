@@ -1005,7 +1005,7 @@ struct ValidationInputs {
     ImGuiID NavId{};
     bool NavCursorVisible{}, NavHighlightItemUnderNav{};
     bool Capturing{}, Scrubbing{};
-    float PlaybackFrame{};
+    double PlaybackFrame{};
     TimelinePlayback Playback{};
 };
 
@@ -1288,7 +1288,7 @@ bool FrameScene(state::Registry &r, state::Entity viewport, float aspect_ratio) 
     const auto &buffers = r.Resources.get<const GpuBuffers>();
     AABB scene;
     bool any_bounded_instance = false;
-    const auto frame = [&](uint32_t slot, const Transform &world) {
+    const auto frame = [&](uint32_t slot, const Affine &world) {
         any_bounded_instance = true;
         const auto &local = buffers.Instances.GetBounds(slot);
         if (local.Min.x > local.Max.x || local.Min.y > local.Max.y || local.Min.z > local.Max.z) return;
@@ -1309,7 +1309,7 @@ bool FrameScene(state::Registry &r, state::Entity viewport, float aspect_ratio) 
     for (const auto [e, ri, kind] : r.view<const RenderInstance, const ObjectKind>(state::Documents, state::Exclude<Hidden>).each()) {
         if (const auto *world = WorldTransformOf(r, e); kind.Value == ObjectType::Mesh && ri.BufferIndex != UINT32_MAX && world) frame(ri.BufferIndex, *world);
     }
-    const auto worlds = buffers.Instances.TransformBuffer.GetSpan<Transform>();
+    const auto worlds = buffers.Instances.TransformBuffer.GetSpan<Affine>();
     for (const auto &block : r.Blocks) {
         ForEachDrawingNode(r, block, [&](state::Entity first, const RenderInstance &ri) {
             if (!HasMesh(r, ri.Entity) || PlacedHidden(r, first)) return;

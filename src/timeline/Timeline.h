@@ -7,7 +7,7 @@
 // Start-frame and frame-rate changes invalidate baked physics frames.
 struct TimelineRange {
     int StartFrame{1}, EndFrame{250};
-    float Fps{24.f};
+    double Fps{24};
 };
 
 // Playback changes preserve the physics cache.
@@ -39,12 +39,13 @@ struct TimelineView {
 
 // Fractional playback position advanced by Render.
 struct PlaybackFrame {
-    float Value{1.f};
+    double Value{1};
 };
 
 // Frame used to evaluate the current armature, morph, and node poses.
 struct LastEvaluatedFrame {
     int Value{-1};
+    uint32_t Animation{UINT32_MAX};
 };
 
 // Resets playback to the start frame and invalidates the physics cache.

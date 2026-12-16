@@ -332,7 +332,7 @@ struct NaiveExpansion {
         if (const auto *instance = R.try_get<const Instance>(e)) instance->ForEachPlacement([&](auto graph) { Subgraph(graph, scope, world, hidden, placement); });
         const auto *placements = PlacementsOf(R, shown);
         for (uint32_t i = 0; placements && i < placements->Transforms.size(); ++i) {
-            const auto frame = ToMatrix(ComposeUnder(&world, placements->Transforms[i]));
+            const auto frame = world * ToMatrix(placements->Transforms[i]);
             const auto at = e == Object ? i : placement;
             const auto placed = e == Object ? Scope{scope.Placed, i, InvalidOffset}.Below(e, OwnPlacement) : Scope{scope.Placed, scope.Placement, scope.Placed ? scope.Placed->Nodes[scope.Node].Placer : InvalidOffset}.Below(e, i);
             if (placements->Subgraph != state::Null) Subgraph(placements->Subgraph, placed, frame, hidden, at);
@@ -352,8 +352,8 @@ struct NaiveExpansion {
         const auto node = scope.Below(m);
         const auto *block = node.Placed ? &R.BlockAt(node.Placed->First) : nullptr;
         const auto shown = block ? R.BlockEntity(*block, node.Node, node.Placement) : m;
-        const auto *local = ComposedLocal(R, shown);
-        const auto world = local ? ToMatrix(ComposeUnder(&parent, *local)) : parent;
+        const auto local = LocalAffine(R, shown);
+        const auto world = local ? (R.all_of<ResetTransform>(shown) ? I4 : parent) * ToMatrix(*local) : parent;
         Entity(m, shown, node, world, placed_hidden || SourceHidden(shown), placement);
         for (const auto child : Children{&R, m}) {
             if (std::ranges::binary_search(members, child)) Member(child, members, scope, world, placed_hidden, placement);
@@ -368,7 +368,7 @@ inline void CheckInstances(Fixture &f) {
     const auto &r = f.R;
     const auto &buffers = r.Resources.get<const GpuBuffers>();
     const auto records = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
-    const auto transforms = buffers.Instances.TransformBuffer.GetSpan<Transform>();
+    const auto transforms = buffers.Instances.TransformBuffer.GetSpan<Affine>();
     const auto &owners = buffers.Instances.Owners;
     const auto fail = [&](state::Entity e, std::string_view what) {
         std::println("object {} at node {}: {}", state::Index(e), f.P->History.Present.value(), what);

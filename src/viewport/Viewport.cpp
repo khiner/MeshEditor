@@ -267,7 +267,7 @@ constexpr bool BlurredPhase(RenderPhase phase) { return phase == RenderPhase::Bl
 struct BlurSchedule {
     bool Fast;
     uint32_t Count;
-    float Lo, Hi;
+    double Lo, Hi;
     bool operator==(const BlurSchedule &) const = default;
 };
 
@@ -277,12 +277,12 @@ BlurSchedule ScheduleOf(const state::Registry &r, state::Entity viewport) {
     const bool fast = mb.Method == MotionBlurMethod::Fast;
     const auto &range = r.get<const TimelineRange>(state::Document);
     const int current_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
-    const float half = mb.Shutter * 0.5f;
+    const double half = mb.Shutter * 0.5;
     return {
         .Fast = fast,
         .Count = fast ? 2u : MotionBlurSteps(display),
-        .Lo = std::max(float(range.StartFrame), float(current_frame) - half),
-        .Hi = std::min(float(range.EndFrame), float(current_frame) + half),
+        .Lo = std::max(double(range.StartFrame), double(current_frame) - half),
+        .Hi = std::min(double(range.EndFrame), double(current_frame) + half),
     };
 }
 
@@ -291,7 +291,7 @@ BlurSchedule ScheduleOf(const state::Registry &r, state::Entity viewport) {
 struct ShutterGeometry {
     mtl::Buffer Records, Vertices, PointData;
     bool Compatible{};
-    ShutterGeometry(state::Registry &r, std::span<const state::Entity> meshes, double frame, std::span<Transform> output)
+    ShutterGeometry(state::Registry &r, std::span<const state::Entity> meshes, double frame, std::span<Affine> output)
         : Records(r.Resources.get<GpuBuffers>().Ctx, 0), Vertices(Records.Ctx, 0), PointData(Records.Ctx, 0) {
         const auto &store = r.Resources.get<const MeshStore>();
         const auto &arena = store.Arenas().Vertices;
@@ -363,9 +363,9 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     const auto [fast, count, lo, hi] = schedule;
     const auto &range = r.get<const TimelineRange>(state::Document);
     const int current_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
-    const float settled_pf = r.get<const PlaybackFrame>(state::Document).Value;
+    const double settled_pf = r.get<const PlaybackFrame>(state::Document).Value;
 
-    const float last_sample = fast ? hi : lo + (hi - lo) * (1.f - 0.5f / float(count));
+    const double last_sample = fast ? hi : lo + (hi - lo) * (1. - .5 / count);
     physics::BakeThrough(r, int(std::ceil(last_sample)), range.Fps);
 
     auto &buffers = r.Resources.get<GpuBuffers>();
@@ -380,7 +380,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         slots.SetSampler({SlotType::Sampler, live.Samplers.Velocity}, velocity.Texture, velocity.Sampler);
     }
 
-    const auto evaluate_at = [&](float pf, EventPass pass) {
+    const auto evaluate_at = [&](double pf, EventPass pass) {
         {
             const profile::CpuScope scope{"SamplePoses"};
             physics::SamplePosesAtFrame(r, pf);
@@ -389,9 +389,9 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         ProcessComponentEvents(r, pass);
     };
 
-    const auto sample_time = [&](uint32_t i) { return fast ? (i == 0 ? lo : hi) : lo + (hi - lo) * (float(i) + 0.5f) / float(count); };
+    const auto sample_time = [&](uint32_t i) { return fast ? (i == 0 ? lo : hi) : lo + (hi - lo) * (double(i) + 0.5) / count; };
     const auto restore_frame = [&] {
-        evaluate_at(float(current_frame), EventPass::Render);
+        evaluate_at(double(current_frame), EventPass::Render);
         r.edit<PlaybackFrame>(state::Document).Value = settled_pf;
     };
     std::vector<uint32_t> sample_weights;
@@ -468,7 +468,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         if (buffers.BlurPoses.size() < instance) buffers.BlurPoses.emplace_back(buffers.Ctx);
         auto &pose = buffers.BlurPoses[instance - 1u];
         CaptureRenderPose(r, pose, instance > 1u ? &buffers.BlurPoses[instance - 2u] : nullptr);
-        if (!timed.empty() && !geometry.emplace_back(r, timed, time, pose.Transforms.GetMutableSpan<Transform>()).Compatible) {
+        if (!timed.empty() && !geometry.emplace_back(r, timed, time, pose.Transforms.GetMutableSpan<Affine>()).Compatible) {
             geometry.clear();
             restore_frame();
             schedule.Fast = false;

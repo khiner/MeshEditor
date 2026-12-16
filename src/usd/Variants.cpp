@@ -21,9 +21,9 @@ bool SameExceptBindings(Prim a, Prim b) {
     if (content(a) != content(b)) return false;
     const auto objects = [](Prim prim) {
         return Children(Prototype(prim).value_or(prim)) | std::views::filter([](Prim child) {
-            const auto type = TypeName(child);
-            return type != "Material" && type != "Shader" && type != "NodeGraph";
-        });
+                   const auto type = TypeName(child);
+                   return type != "Material" && type != "Shader" && type != "NodeGraph";
+               });
     };
     return std::ranges::equal(objects(a), objects(b), SameExceptBindings);
 }

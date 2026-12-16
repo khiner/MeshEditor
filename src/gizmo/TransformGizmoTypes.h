@@ -18,12 +18,14 @@ struct GizmoTransform : Transform {
 
     using enum TransformGizmo::Mode;
 
-    vec3 AxisDirWs(uint32_t i) const { return Mode == World ? I3[i] : R * I3[i]; }
+    // AxisScale carries the handedness of a mirrored frame on X.
+    vec3 Mirror(vec3 v) const { return S.x < 0 ? vec3{-v.x, v.y, v.z} : v; }
+    vec3 AxisDirWs(uint32_t i) const { return LocalDirToWorld(I3[i]); }
     vec3 LocalDirToWorld(vec3 d_local, bool apply_scale = false) const {
-        if (apply_scale) d_local *= S;
-        return Mode == World ? d_local : R * d_local;
+        if (apply_scale) d_local *= Mirror(S);
+        return Mode == World ? d_local : R * Mirror(d_local);
     }
-    vec3 WorldDirToLocal(vec3 d_ws) const { return Mode == World ? d_ws : Conjugate(R) * d_ws; }
+    vec3 WorldDirToLocal(vec3 d_ws) const { return Mode == World ? d_ws : Mirror(Conjugate(R) * d_ws); }
 };
 
 namespace TransformGizmo {

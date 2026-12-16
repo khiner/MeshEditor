@@ -235,7 +235,7 @@ struct SceneT {
     float4x4 ViewProj() const { return View.ViewProj.Unpack(); }
 
     device const Vertex *Vertices(uint slot) const { return BindlessBuffer(Vertex, B, slot); }
-    device const Transform *Models(uint slot) const { return BindlessBuffer(Transform, B, slot); }
+    device const Affine *Models(uint slot) const { return BindlessBuffer(Affine, B, slot); }
     device const uint *Indices(uint slot) const { return BindlessBuffer(uint, B, slot); }
     device const uchar *Bytes(uint slot) const { return BindlessBuffer(uchar, B, slot); }
     device const uint *FaceTriangles(uint slot) const { return BindlessBuffer(uint, B, slot); }

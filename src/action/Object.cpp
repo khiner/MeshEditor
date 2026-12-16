@@ -2,6 +2,7 @@
 #include "Camera.h"
 #include "Profile.h"
 #include "SortUnique.h"
+#include "TransformMath.h"
 #include "action/Dispatch.h"
 #include "action/Errors.h"
 #include "animation/MorphWeights.h"
@@ -42,7 +43,7 @@ struct MeshCopy {
 state::Entity DuplicateOne(state::Registry &r, state::Entity e, MeshCopy *copy, std::span<const uint32_t> clones) {
     const ObjectCreateInfo create_info{
         .Name = std::string{NameStem(GetName(r, e))},
-        .Transform = *WorldTransformOf(r, e),
+        .Transform = ToTransform(*WorldTransformOf(r, e)),
         .Select = r.all_of<Selected>(e) ? MeshObjectCreateInfo::SelectBehavior::Additive : MeshObjectCreateInfo::SelectBehavior::None,
     };
 
@@ -102,9 +103,9 @@ state::Entity DuplicateLinkedOne(state::Registry &r, state::Entity e) {
         const auto select_behavior = r.all_of<Selected>(e) ? MeshObjectCreateInfo::SelectBehavior::Additive : MeshObjectCreateInfo::SelectBehavior::None;
 
         if (const auto *armature = r.try_get<ArmatureObject>(e)) {
-            return ::AddArmature(r, armature->Entity, {.Name = std::string{NameStem(GetName(r, e))}, .Transform = *WorldTransformOf(r, e), .Select = select_behavior});
+            return ::AddArmature(r, armature->Entity, {.Name = std::string{NameStem(GetName(r, e))}, .Transform = ToTransform(*WorldTransformOf(r, e)), .Select = select_behavior});
         }
-        return ::AddEmpty(r, {.Name = std::string{NameStem(GetName(r, e))}, .Transform = *WorldTransformOf(r, e), .Select = select_behavior});
+        return ::AddEmpty(r, {.Name = std::string{NameStem(GetName(r, e))}, .Transform = ToTransform(*WorldTransformOf(r, e)), .Select = select_behavior});
     }
 
     const auto mesh_entity = r.get<ObjectGeometry>(e).Entity;
@@ -112,7 +113,7 @@ state::Entity DuplicateLinkedOne(state::Registry &r, state::Entity e) {
     EmplaceUniqueName(r, e_new, NameStem(GetName(r, e)));
     r.emplace<ObjectGeometry>(e_new, mesh_entity);
     EmplaceObject(r, e_new, ObjectType::Mesh);
-    const Transform t_new{*WorldTransformOf(r, e)};
+    const Transform t_new{ToTransform(*WorldTransformOf(r, e))};
     r.emplace_or_replace<Transform>(e_new, t_new);
     if (const auto *armature_modifier = r.try_get<ArmatureModifier>(e)) r.emplace<ArmatureModifier>(e_new, *armature_modifier);
     if (const auto *bone_attachment = r.try_get<BoneAttachment>(e)) r.emplace<BoneAttachment>(e_new, *bone_attachment);
@@ -196,7 +197,7 @@ void Apply(state::Registry &r, const Action &action) {
         for (uint32_t i = 0u; i < groups.size(); ++i) {
             const auto src = groups[i].front();
             if (has_instance(src)) {
-                duplicates[i] = {AddInstance(r, r.get<const Instance>(src), {.Name = std::string{NameStem(GetName(r, src))}, .Transform = *WorldTransformOf(r, src), .Select = MeshObjectCreateInfo::SelectBehavior::None})};
+                duplicates[i] = {AddInstance(r, r.get<const Instance>(src), {.Name = std::string{NameStem(GetName(r, src))}, .Transform = ToTransform(*WorldTransformOf(r, src)), .Select = MeshObjectCreateInfo::SelectBehavior::None})};
             } else if (copied(groups[i])) together.push_back(groups[i]);
             else duplicates[i] = {linked ? DuplicateLinkedOne(r, src) : DuplicateOne(r, src, copy_of[i] == InvalidOffset ? nullptr : &copies_of[copy_of[i]], clones)};
         }
@@ -210,7 +211,13 @@ void Apply(state::Registry &r, const Action &action) {
                 // Preserve parent, local transform and containing subgraph.
                 if (const auto parent = ParentOrNull(r, src); m == 0u && parent != state::Null) {
                     ::SetParent(r, duplicate, parent);
+                }
+                if (!copied(groups[i])) {
                     r.replace<Transform>(duplicate, r.get<const Transform>(src));
+                    if (auto *s = r.try_get<const TransformStack>(src)) r.emplace<TransformStack>(duplicate, *s);
+                    if (r.all_of<ResetTransform>(src)) r.emplace<ResetTransform>(duplicate);
+                    if (auto *clips = r.try_get<const AnimationClips>(src)) r.emplace_or_replace<AnimationClips>(duplicate, *clips);
+                    if (auto *edit = r.try_get<const UnkeyedPose>(src)) r.emplace_or_replace<UnkeyedPose>(duplicate, *edit);
                 }
                 if (const auto holder = SubgraphHolding(r, src); holder != state::Null) graph::PlaceInGraph(r, holder, duplicate);
                 if (selects) r.emplace_or_replace<Selected>(duplicate);
@@ -281,14 +288,15 @@ void Apply(state::Registry &r, const Action &action) {
             [&](ParentToActive) {
                 const auto active = FindActiveEntity(r);
                 if (active == state::Null) return;
-                std::vector<std::pair<state::Entity, state::Entity>> targets;
-                for (const auto e : SelectedIn(r))
-                    if (e != active) targets.emplace_back(e, active);
+                std::vector<state::Entity> targets;
+                for (const auto e : SelectedIn(r)) {
+                    if (e == active) continue;
+                    if (ParentCycle(r, e, active)) return Fail(r, "Loop in parents");
+                    targets.push_back(e);
+                }
                 SortUnique(targets);
-                for (const auto [entity, parent] : targets)
-                    if (ParentCycle(r, entity, parent)) return Fail(r, "Loop in parents");
                 const auto owned = r.view<const BodyPoseCache>() | std::ranges::to<std::vector>();
-                for (const auto [entity, parent] : targets) SetParentKeepWorld(r, std::array{entity}, parent, owned);
+                if (SetParentKeepWorld(r, targets, active, owned)) return Fail(r, "Cannot preserve world transforms under a collapsed parent");
             },
             [&](const ClearParent &a) {
                 std::vector<state::Entity> targets;
@@ -301,7 +309,7 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const SetParent &a) {
                 if (!r.all_of<ObjectKind>(a.Entity) || !r.all_of<ObjectKind>(a.Parent) || r.any_of<SubElementOf, BoneIndex>(a.Entity) || r.any_of<SubElementOf, BoneIndex>(a.Parent)) return action::Fail(r, "Parenting requires two scene objects");
                 if (ParentCycle(r, a.Entity, a.Parent)) return Fail(r, "Loop in parents");
-                SetParentKeepWorld(r, std::array{a.Entity}, a.Parent, r.view<const BodyPoseCache>() | std::ranges::to<std::vector>());
+                if (SetParentKeepWorld(r, std::array{a.Entity}, a.Parent, r.view<const BodyPoseCache>() | std::ranges::to<std::vector>())) return Fail(r, "Cannot preserve world transform under a collapsed parent");
             },
             [&](const AddEmpty &a) { ::AddEmpty(r, *a.Info); if (a.Info->BeginTranslate) begin_translate(); },
             [&](const AddArmature &a) {

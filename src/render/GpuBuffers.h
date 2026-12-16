@@ -61,9 +61,9 @@ struct InstanceArena {
 
     const AABB &GetBounds(uint32_t index) const { return reinterpret_cast<const AABB *>(BoundsBuffer.Contents().data())[index]; }
     std::span<AABB> GetMutableBounds(Range range) const { return BoundsBuffer.GetMutableSpan<AABB>(range); }
-    std::span<Transform> GetMutableTransforms() const {
+    std::span<Affine> GetMutableTransforms() const {
         const auto mapped = TransformBuffer.GetMutableRange(0, TransformBuffer.UsedSize);
-        return {reinterpret_cast<Transform *>(mapped.data()), mapped.size() / sizeof(Transform)};
+        return {reinterpret_cast<Affine *>(mapped.data()), mapped.size() / sizeof(Affine)};
     }
 
     // Zeroes the used sizes and the allocator and keeps the GPU allocations for reuse.

@@ -1,21 +1,21 @@
 #pragma once
 
+#include "MeshletShared.metal"
 #include "PointSpan.metal"
 #include "TransformUtils.metal"
-#include "MeshletShared.metal"
 
 inline PointSpan ReadPoint(const thread Scene &scene, DrawData draw, uint control_id) {
     return ReadSpan(scene.B, draw.PointData, control_id, [&](uint i) { return scene.GetLocalPosition(draw, i); });
 }
 
 // Project a radius-expanded Bernstein hull. Crossing the eye requires clipping in the fragment.
-inline float4 PointProxy(const thread Scene &scene, DrawData draw, Transform world, uint control_id, float2 corner) {
+inline float4 PointProxy(const thread Scene &scene, DrawData draw, Affine world, uint control_id, float2 corner) {
     const auto span = ReadPoint(scene, draw, control_id);
     if (!span.Stencil.Valid) return float4(0, 0, -1, 1);
     const auto bounds = span.Bounds();
     const float3 center = (float3(bounds.Min) + float3(bounds.Max)) * .5f;
     const float3 extent = float3(bounds.Max) - center;
-    const auto project = [&](float3 p) { return scene.ViewProj() * float4(apply_object_pending_transform(scene, draw, trs_transform_point(world, p)), 1.f); };
+    const auto project = [&](float3 p) { return scene.ViewProj() * float4(TransformPoint(world, p), 1.f); };
     const float4 h = project(center);
     const float4 pad = abs(project(center + float3(extent.x, 0, 0)) - h) + abs(project(center + float3(0, extent.y, 0)) - h) + abs(project(center + float3(0, 0, extent.z)) - h);
     if (h.w + pad.w <= 0.f) return float4(0, 0, -1, 1);
@@ -43,9 +43,9 @@ inline float4 ControlClip(const thread Scene &scene, DrawData draw, uint v) {
         }
     }
     const float r = PointValue(words, field, i, DefaultPointRadius);
-    const auto p = trs_transform_point(world, scene.GetLocalPosition(draw, v));
+    const auto p = TransformPoint(world, scene.GetLocalPosition(draw, v));
     const float3 eye = scene.View.ScreenPixelScale < 0.f ? transpose(scene.View.ViewRotation.Unpack())[2] : normalize(float3(scene.View.CameraPosition) - p);
-    const float distance = r / length(quat_rotate(quat_conjugate(world.R), eye) / float3(world.S));
+    const float distance = r / length(InverseVector(world, eye));
     const float4 front = clip + scene.ViewProj() * float4(eye * distance, 0.f);
     if (front.w > 0.f) clip.z = min(clip.w, front.z * clip.w / front.w);
     return clip;
@@ -172,7 +172,7 @@ inline float3 PointNormal(const thread PointSpan &span, float3 geometric) {
 }
 
 inline PointSurface TracePoint(const thread Scene &scene, DrawData draw, uint control_id, float2 pixel) {
-    const Transform world = MeshletWorld(scene, draw);
+    const Affine world = MeshletWorld(scene, draw);
     const auto span = ReadPoint(scene, draw, control_id);
     const float2 ndc = pixel / float2(scene.View.ViewportSize) * float2(2, -2) + float2(-1, 1);
     const float4x4 vp = scene.ViewProj();
@@ -185,23 +185,16 @@ inline PointSurface TracePoint(const thread Scene &scene, DrawData draw, uint co
     const float3 offset = axes[0] * xy.x + axes[1] * xy.y;
     const float3 origin = ortho ? camera + offset : camera;
     const float3 direction = ortho ? -axes[2] : offset - axes[2];
-    const bool pending = scene.View.IsTransforming && scene.View.InteractionMode != InteractionMode::Edit && (scene.InstanceState(draw) & STATE_SELECTED);
-    const Transform delta{scene.View.PendingTranslation, scene.View.PendingRotation, scene.View.PendingScale};
-    const float3 pivot = float3(scene.View.PendingPivot);
-    const auto local = [&](float3 p) { return trs_inverse_transform_point(world, pending ? pivot + trs_inverse_transform_point(delta, p - pivot) : p); };
+    const auto local = [&](float3 p) { return InverseTransformPoint(world, p); };
     const float3 o = local(origin), d = local(origin + direction) - o;
-    const float3 s = abs(float3(world.S));
-    const float clip_w = (vp * float4(trs_transform_point(world, span.Position.A), 1)).w;
-    const float tolerance = max(1.e-8f, abs(scene.View.ScreenPixelScale) * clip_w * .2f / max(s.x, max(s.y, s.z)));
+    const float clip_w = (vp * float4(TransformPoint(world, span.Position.A), 1)).w;
+    const float tolerance = max(1.e-8f, abs(scene.View.ScreenPixelScale) * clip_w * .2f / MaxStretch(world));
     const auto hit = IntersectPoint({o, normalize(d), scene.View.CameraNear * length(d), INFINITY}, span, tolerance);
     if (!hit.Valid) return {};
     const float3 p = origin + direction * (hit.Distance / length(d));
     const float4 clip = vp * float4(p, 1);
     const float depth = clip.z / clip.w;
-    const auto normal = [&](float3 n) {
-        const float3 v = trs_transform_normal(world, n);
-        return normalize(pending ? trs_transform_normal(delta, v) : v);
-    };
+    const auto normal = [&](float3 n) { return normalize(TransformNormal(world, n)); };
     const float4 color = PointColor(scene, draw, span, hit.Parameter);
     return {p, normal(PointNormal(span, hit.Normal)), normal(hit.Normal), color, depth, hit.Parameter, depth >= 0.f && depth <= 1.f};
 }

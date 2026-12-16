@@ -23,7 +23,7 @@ inline float4 NonTrianglePosition(
     const thread Scene &scene, MeshletPayloads payloads,
     DrawData draw, MeshletRecord meshlet, uint topology, uint element, uint corner
 ) {
-    const Transform world = MeshletWorld(scene, draw);
+    const Affine world = MeshletWorld(scene, draw);
     const uint source_vertex = NonTriangleVertexId(payloads, meshlet, topology, element, corner);
     if (draw.PointData.Slot != InvalidSlot) return PointProxy(scene, draw, world, source_vertex, PointQuadCorner(corner));
     const float4 clip = MeshletPosition(scene, draw, world, source_vertex);

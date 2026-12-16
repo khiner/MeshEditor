@@ -205,7 +205,7 @@ void RecordSceneCounters(const GpuBuffers &buffers, const Viewport &viewport) {
         profile::RecordCounter("RayQueueUsedBytes", uint64_t(pixels) * rt.Lobes * sizeof(RayLightingSample));
         profile::RecordCounter("RayWorkBytes", rt.Work.Length());
     }
-    profile::RecordCounter("InstanceSlots", buffers.Instances.TransformBuffer.Count<Transform>());
+    profile::RecordCounter("InstanceSlots", buffers.Instances.TransformBuffer.Count<Affine>());
     profile::RecordCounter("MeshletRecords", buffers.Render->Meshlets.Buffer.Count<MeshletRecord>());
     profile::RecordCounter("MeshletInstances", buffers.MeshletInstanceCount);
     profile::RecordCounter("MeshletRecordBytes", buffers.Render->Meshlets.Buffer.UsedSize);
@@ -1034,11 +1034,7 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     signature_view.ViewRotation = mat3{1};
     signature_view.CameraPosition = {};
     signature_view.RayFrame = 0;
-    signature_view.IsTransforming = 0;
-    signature_view.PendingPivot = {};
-    signature_view.PendingTranslation = {};
-    signature_view.PendingRotation = quat{1, 0, 0, 0};
-    signature_view.PendingScale = vec3{1};
+    signature_view.EditingPositions = 0;
     // Exclude transient pattern offsets, queue and list capacities and buffer addresses because resizing preserves shading inputs.
     signature_view.PatternWordSlot = signature_view.PatternFragmentWords = signature_view.FragmentListSlot = signature_view.FragmentEntries = signature_view.FragmentCapacity = 0u;
     std::vector<std::byte> shading;
@@ -1061,7 +1057,7 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     for (const auto values : r.Resources.get<const MaterialPatterns>().Values) append(ShadingRegistry(r).Resources.get<const GpuBuffers>().OpValues.Get(values));
     const auto shading_hash = store::HashBytes(shading);
     shading.clear();
-    const auto light_transforms = buffers.Instances.TransformBuffer.GetSpan<Transform>();
+    const auto light_transforms = buffers.Instances.TransformBuffer.GetSpan<Affine>();
     for (const auto [_, shown] : r.view<const SceneBuffers>().each()) {
         append(shown.Lights.GetSpan<std::byte>());
         for (const auto &light : shown.Lights.GetSpan<LightRecord>())
@@ -2439,7 +2435,6 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         const float s = std::sin(radians), c = std::cos(radians);
         return {c, 0, -s, 0, 1, 0, s, 0, c};
     }();
-    const auto *pending = r.try_get<const PendingTransform>(state::Document);
     const auto &mesh_slots = meshes.Slots();
     const auto &scene_buffers = r.get<const SceneBuffers>(scene);
     const auto &patterns = r.Resources.get<const MaterialPatterns>();
@@ -2469,11 +2464,7 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .Ibl = ibl,
         .InteractionMode = interaction_mode,
         .EditElement = r.get<const EditMode>(state::Document).Value,
-        .IsTransforming = pending ? 1u : 0u,
-        .PendingPivot = pending ? pending->Pivot : vec3{},
-        .PendingTranslation = pending ? pending->Delta.P : vec3{},
-        .PendingRotation = pending ? pending->Delta.R : quat{1, 0, 0, 0},
-        .PendingScale = pending ? pending->Delta.S : vec3{1},
+        .EditingPositions = r.all_of<PendingTransform>(state::Document),
         .LodErrorPixels = settings.RayTracing.Enabled && is_pbr_mode ? 0.f : settings.LodErrorPixels,
         .EdgeSharpnessSlot = mesh_slots.EdgeSharpness,
         .FaceSharpnessSlot = mesh_slots.FaceSharpness,
@@ -2546,7 +2537,7 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     const bool sized_lights = std::ranges::any_of(lights, [](const auto &light) { return IsAreaLight(light.Type) || light.ShadowSize > 0.f; });
     const bool many_shadow_samples = display.Shadows.Samples > 1;
     if (ray_tracing || shadows) {
-        const bool classify = !is_edit_mode && !r.all_of<PendingTransform>(state::Document) && shadows && many_shadow_samples;
+        const bool classify = !is_edit_mode && shadows && many_shadow_samples;
         usage = RayTracingMaterialUsage(meshes, buffers, materials, instance_states, classify);
     }
     if (usage.Traceable) {

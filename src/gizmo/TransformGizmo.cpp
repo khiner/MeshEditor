@@ -670,7 +670,7 @@ void RenderImpl(const GizmoInteraction &g, const ViewFrame &f, const GizmoTransf
                 const auto v_px = WsToPx(f, o_ws + v * r) - o_px;
                 FastEllipse(CirclePositions, o_px, u_px, v_px, dt.RotationAngle >= 0);
             }
-            const uint32_t angle_i = float(FullCircleSegmentCount - 1) * fabsf(dt.RotationAngle) / (2 * std::numbers::pi_v<float>);
+            const uint32_t angle_i = float(FullCircleSegmentCount - 2) * fmodf(fabsf(dt.RotationAngle), 2 * std::numbers::pi_v<float>) / (2 * std::numbers::pi_v<float>);
             const auto angle_circle_pos = CirclePositions[angle_i + 1];
             CirclePositions[angle_i + 1] = o_px;
             dl.AddConvexPolyFilled(CirclePositions, angle_i + 2, Color.RotationActiveFill);
@@ -737,7 +737,8 @@ LocalTransformDelta GetLocalTransformDelta(const ViewFrame &f, const GizmoIntera
 
     const auto a0 = Normalize(mouse_plane_start - ts.P);
     const auto t_ws = Normalize(mouse_plane - ts.P);
-    return {.RotationAngle = acosf(Clamp(Dot(t_ws, a0), -1.f, 1.f)) * -Sign(Dot(t_ws, Cross(a0, vec3{plane})))};
+    const float a = atan2f(-Dot(t_ws, Cross(a0, vec3{plane})), Dot(t_ws, a0));
+    return {.RotationAngle = g.Delta.RotationAngle + std::remainder(a - g.Delta.RotationAngle, 2 * std::numbers::pi_v<float>)};
 }
 
 Transform GetDeltaTransform(const GizmoTransform &ts, const LocalTransformDelta &dt, Interaction interaction, const vec4 &plane, const mat3 &cam_basis, bool snap, vec3 snap_value) {
@@ -777,7 +778,7 @@ Transform GetDeltaTransform(const GizmoTransform &ts, const LocalTransformDelta 
 namespace TransformGizmo {
 std::optional<Result> Interact(GizmoInteraction &g, const GizmoTransform &transform, Config config, const ViewCamera &camera, rect viewport, vec2 mouse_px, std::optional<TransformType> start_screen_transform) {
     g.MousePx = mouse_px;
-    g.Delta = {};
+    if (!g.Start) g.Delta = {};
 
     if (!g.Start && !camera.IsInFront(transform.P)) {
         return {};
@@ -818,6 +819,7 @@ std::optional<Result> Interact(GizmoInteraction &g, const GizmoTransform &transf
         const auto check_axis_key = [&](ImGuiKey key, InteractionOp axis_op) -> bool {
             if (!ImGui::IsKeyPressed(key, false)) return false;
             g.Current->Op = g.Current->Op == axis_op ? (config.Type == TransformGizmo::Type::None ? Action : Screen) : axis_op;
+            g.Delta = {};
             g.Start = {.Transform = g.Start->Transform, .MousePx = mouse_px, .MouseRayWs = mouse_ray_ws, .WorldPerNdc = world_per_ndc};
             g.NumInput.Reset();
             return true;
@@ -868,12 +870,18 @@ std::optional<Result> Interact(GizmoInteraction &g, const GizmoTransform &transf
                 return Result{ts, {.R = AngleAxis(g.Delta.RotationAngle, cam_basis[1])}};
             }
             const auto plane = vec3{BuildPlane(ts.P, GetPlaneNormal(*g.Current, ts, cam_ray))};
-            return Result{ts, {.R = AngleAxis(g.Delta.RotationAngle, Normalize(ts.Mode == Mode::Local ? plane : ts.WorldDirToLocal(plane)))}};
+            const auto axis = Normalize(ts.Mode == Mode::Local ? plane : ts.WorldDirToLocal(plane));
+            return Result{ts, {.R = AngleAxis(g.Delta.RotationAngle, axis)}, axis, g.Delta.RotationAngle};
         }
 
         const auto plane = BuildPlane(ts.P, GetPlaneNormal(*g.Current, ts, cam_ray));
         g.Delta = GetLocalTransformDelta(f, g, ts, *g.Current, mouse_ray_ws, plane);
-        return Result{ts, GetDeltaTransform(ts, g.Delta, *g.Current, plane, cam_basis, config.Snap, config.SnapValue)};
+        auto result = Result{ts, GetDeltaTransform(ts, g.Delta, *g.Current, plane, cam_basis, config.Snap, config.SnapValue)};
+        if (g.Current->Type == TransformType::Rotate && g.Current->Op != InteractionOp::Trackball) {
+            result.Axis = Normalize(ts.Mode == Mode::Local ? vec3{plane} : ts.WorldDirToLocal(vec3{plane}));
+            result.Angle = config.Snap ? Snap(g.Delta.RotationAngle, config.SnapValue.x * std::numbers::pi_v<float> / 180.f) : g.Delta.RotationAngle;
+        }
+        return result;
     }
 
     g.Current = start_screen_transform ?

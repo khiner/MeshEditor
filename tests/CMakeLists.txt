@@ -13,7 +13,7 @@ target_compile_definitions(MeshEditorTests PRIVATE
     MESHEDITOR_BUILD_DIR="${CMAKE_BINARY_DIR}"
     MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
-mesheditor_test(MeshEditorUsdTest UsdStageTest.cpp MeshEditorUsd mesheditor_support)
+mesheditor_test(MeshEditorUsdTest UsdStageTest.cpp MeshEditorEditor mesheditor_support)
 set(usd_oracle_dir "${CMAKE_BINARY_DIR}/usd-oracle")
 target_compile_definitions(MeshEditorUsdTest PRIVATE MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}" MESHEDITOR_USD_ORACLE_DIR="${usd_oracle_dir}")
 

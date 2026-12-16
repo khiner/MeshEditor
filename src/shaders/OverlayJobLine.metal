@@ -1,9 +1,9 @@
 #pragma once
-#include "SceneUBO.metal"
-#include "ObjectExtrasTransform.metal"
-#include "LineQuad.metal"
-#include "gpu/AABB.h"
 #include "BoxWire.metal"
+#include "LineQuad.metal"
+#include "ObjectExtrasTransform.metal"
+#include "SceneUBO.metal"
+#include "gpu/AABB.h"
 #include "gpu/OverlayDispatch.h"
 #include "gpu/OverlayJob.h"
 #include "gpu/OverlayJobDrawPushConstants.h"
@@ -72,7 +72,8 @@ inline float3 ColliderWirePoint(OverlayJob job, uint line, uint end) {
         const uint circle = line / ColliderCircleSegments;
         const float angle = 2.0f * Pi * float(line % ColliderCircleSegments + end) / float(ColliderCircleSegments);
         const float c = cos(angle) * params.x, s = sin(angle) * params.x;
-        return circle == 0u ? float3(c, s, 0) : circle == 1u ? float3(c, 0, s) : float3(0, c, s);
+        return circle == 0u ? float3(c, s, 0) : circle == 1u ? float3(c, 0, s) :
+                                                               float3(0, c, s);
     }
 
     const float radius_top = params.x, radius_bottom = params.y, half_height = params.z * 0.5f;
@@ -99,7 +100,9 @@ inline ExtrasLineVertex ExtrasLineVertexAt(OverlayJob job, uint line, uint end, 
     const float4 params = job.Params;
     if (job.ExtrasKind == ExtrasLineKind::Empty) {
         if (end == 0u) return {float3(0), VCLASS_NONE};
-        return {line == 0u ? float3(1, 0, 0) : line == 1u ? float3(0, 1, 0) : float3(0, 0, -1), VCLASS_NONE};
+        return {line == 0u ? float3(1, 0, 0) : line == 1u ? float3(0, 1, 0) :
+                                                            float3(0, 0, -1),
+                VCLASS_NONE};
     }
     if (job.ExtrasKind == ExtrasLineKind::Camera) {
         const float half_w = params.x, half_h = params.y, depth = params.z;
@@ -170,7 +173,7 @@ inline ExtrasLineVertex ExtrasLineClipVertex(
 ) {
     const uint object_id = BindlessBuffer(InstanceRecord, scene.B, pc.InstanceSlot)[job.InstanceIndex].ObjectId;
     auto vertex_at = ExtrasLineVertexAt(job, line, end, scene.View.LookThroughObjectId != 0u && object_id == scene.View.LookThroughObjectId);
-    const Transform world = scene.Models(pc.ModelSlot)[job.InstanceIndex];
+    const Affine world = scene.Models(pc.ModelSlot)[job.InstanceIndex];
     vertex_at.Position = ObjectExtrasWorldPos(scene, world, vertex_at.Position, vertex_at.Class);
     clip = scene.ViewProj() * float4(vertex_at.Position, 1.0f);
     return vertex_at;
@@ -194,7 +197,7 @@ inline float4 OverlayJobClipVertex(
         vertex_class = ExtrasLineClipVertex(scene, pc, job, element, end, clip).Class;
         return clip;
     }
-    const Transform world = scene.Models(pc.ModelSlot)[job.InstanceIndex];
+    const Affine world = scene.Models(pc.ModelSlot)[job.InstanceIndex];
     float3 local;
     if (job.Kind == OverlayJobKind::Bounds) {
         const AABB bounds = BindlessBuffer(AABB, bindless, pc.BoundsSlot)[job.InstanceIndex];
@@ -208,7 +211,7 @@ inline float4 OverlayJobClipVertex(
         const uint point = BindlessBuffer(uint, bindless, pc.TetEdgeIndexSlot)[job.IndexOffset + element * 2u + end];
         local = float3(BindlessBuffer(packed_float3, bindless, pc.TetPositionSlot)[job.SourceOffset + point]);
     }
-    return scene.ViewProj() * float4(trs_transform_point(world, local), 1.0f);
+    return scene.ViewProj() * float4(TransformPoint(world, local), 1.0f);
 }
 
 [[mesh]] void OverlayJobLineMesh(
@@ -231,11 +234,11 @@ inline float4 OverlayJobClipVertex(
 
     const uint instance_state = uint(scene.InstanceStates(view.InstanceStateSlot)[job.InstanceIndex]);
     float4 color = job.Kind == OverlayJobKind::TetWire ? WireBaseColor(scene) :
-        scene.ObjectSelectionColor(instance_state, WireBaseColor(scene));
+                                                         scene.ObjectSelectionColor(instance_state, WireBaseColor(scene));
     if (job.Kind == OverlayJobKind::Bounds) {
         color = float4(
             (instance_state & STATE_ACTIVE) != 0u ? float3(scene.Theme.Colors.ObjectActive) :
-                                                   float3(scene.Theme.Colors.ObjectSelected),
+                                                    float3(scene.Theme.Colors.ObjectSelected),
             1.0f
         );
     }

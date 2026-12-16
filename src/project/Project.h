@@ -84,9 +84,9 @@ struct Project {
     // With replace set, overwrite a leaf or add a sibling to a node with children.
     // Mark all session reports as read.
     uint32_t Commit(std::string label, std::optional<uint32_t> replace = {});
-    void FinishGesture(EventPass, bool keep_selection = false);
+    void FinishGesture(bool keep_selection = false);
     // Clear drag-start records created by gesture updates.
-    void EndGesture(EventPass);
+    void EndGesture();
     // Start editing from the parent to replace the node on commit.
     bool EditNode(uint32_t node);
     void RestageDraft();

@@ -5,6 +5,15 @@
 #include "Field.h"
 #endif
 
+struct Affine {
+    mat3 Linear DEFAULT(1.f);
+    vec3 P DEFAULT();
+#ifndef __METAL_VERSION__
+    bool operator==(const Affine &) const = default;
+#endif
+};
+static_assert(sizeof(Affine) == 48 && __builtin_offsetof(Affine, Linear) == 0 && __builtin_offsetof(Affine, P) == 36);
+
 struct Transform {
     vec3 P DEFAULT();
     quat R DEFAULT(1, 0, 0, 0);

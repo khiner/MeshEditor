@@ -25,7 +25,7 @@ struct ViewportIcons {
     ViewportIconsShading Shading;
     ViewportIconsMode Mode;
     ViewportIconsElement Element;
-    std::unique_ptr<SvgResource> Overlay, XRay, GoTo;
+    std::unique_ptr<SvgResource> Overlay, XRay, GoTo, Pencil;
     TimelineIcons Timeline;
 };
 

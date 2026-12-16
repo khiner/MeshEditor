@@ -7,22 +7,12 @@
 struct StartPivot {
     vec3 P{};
     quat R{1, 0, 0, 0};
+    bool operator==(const StartPivot &) const = default;
 };
 
+// Mesh edits cook their geometry during a drag. Only the gizmo needs the displacement.
 struct PendingTransform {
-    vec3 Pivot{};
-    quat PivotR{1, 0, 0, 0};
-    Transform Delta{};
-
-    Transform ApplyTo(const Transform &start, bool scale_locked) const {
-        const auto inverse = Conjugate(PivotR);
-        const auto offset = start.P - Pivot;
-        return {
-            Delta.P + Pivot + Rotate(Delta.R, scale_locked ? offset : PivotR * (inverse * offset * Delta.S)),
-            Normalize(Delta.R * start.R),
-            scale_locked ? start.S : Delta.S * start.S,
-        };
-    }
+    vec3 Translation;
 };
 
 struct StartScreenTransform {

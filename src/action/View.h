@@ -5,6 +5,7 @@
 #include "gizmo/TransformGizmoTypes.h"
 #include "gpu/Element.h"
 #include "gpu/WorkspaceLights.h"
+#include "scene/TransformStack.h"
 #include "viewport/ViewportDisplay.h"
 
 namespace action::view {
@@ -73,8 +74,36 @@ struct SetViewCameraTargetDirection {
     state::Entity Viewport;
     vec3 Direction;
 };
+struct EditOp {
+    enum Command : uint8_t { Add,
+                             Pivot,
+                             Value,
+                             Remove,
+                             RemovePair,
+                             Inverse,
+                             Reset,
+                             EulerOrder };
+    state::Entity Entity;
+    uint32_t Index{};
+    Command What;
+    OpKind Kind{};
+    std::vector<double> Data{};
+};
+struct MoveOp {
+    state::Entity Entity;
+    uint32_t From, To;
+};
+struct RenameOp {
+    state::Entity Entity;
+    uint32_t Index;
+    std::string Name;
+};
 struct TransformSelection {
     Transform Delta;
+};
+struct RotateSelection {
+    vec3 Axis;
+    float Angle;
 };
 // Apply staged element motion around the selection pivot on commit.
 struct TransformElements {
@@ -117,7 +146,7 @@ using Action = std::variant<
     SetViewportShading, ToggleXRay, OrbitViewCamera, ZoomViewCamera,
     ResetViewCamera, ResetViewportTheme, ResetNodeTheme, ResetInterfaceTheme, ResetTimelineTheme, ResetPbrLighting, SetWorkspaceLights,
     SetViewCameraTarget, SetViewCameraLens, SetViewCameraTargetDirection,
-    TransformSelection, TransformElements, SetActiveTool, LatchTransform,
+    EditOp, MoveOp, RenameOp, RotateSelection, TransformSelection, TransformElements, SetActiveTool, LatchTransform,
     SetStudioEnvironment, AddViewport, RemoveViewport>;
 
 void Apply(state::Registry &, const Action &);

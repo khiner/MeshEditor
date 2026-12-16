@@ -218,7 +218,7 @@ void detail::Put(AttributeSpec attribute, Datum datum, Time time) {
     else spec.Default.emplace(std::move(datum));
 }
 void SetValue(AttributeSpec attribute, const Value &value, Time time) { detail::Put(attribute, value, time); }
-void Block(AttributeSpec attribute) { detail::Put(attribute, Value{}, {}); }
+void Block(AttributeSpec attribute, Time time) { detail::Put(attribute, Value{}, time); }
 
 bool Export(const Layer &layer, const std::filesystem::path &path, std::span<const std::filesystem::path> files) {
     const auto extension = path.extension();

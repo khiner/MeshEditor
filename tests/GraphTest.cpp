@@ -1223,8 +1223,7 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
             const auto expect_shown = [&] {
                 for (const auto e : AllPlaced(r)) {
                     const auto *posed = r.try_get<const PosedLocal>(PlacedSource(r, e));
-                    expect(r.all_of<PosedLocal>(e) == bool(posed));
-                    if (posed && r.all_of<PosedLocal>(e)) expect(r.get<const PosedLocal>(e).Value == posed->Value);
+                    if (posed) expect(ComposedLocal(r, e) && *ComposedLocal(r, e) == posed->Value);
                 }
             };
             // Restore must preserve Object mode even for objects with sound vertices.
@@ -1323,9 +1322,12 @@ void SubgraphInstances(GraphFixture &f, Fixture &other) {
         f.Do(action::animation::AddAnimation{"Rotation"});
         f.Do(action::animation::InsertKey{{b, animation::Target<&Transform::R>()}});
         f.Do(action::nodes::SetPortValue{instances[0], port, words});
-        expect(r.get<const PosedLocal>(placed(0u, b)).Value.P == own && r.get<const PosedLocal>(placed(1u, b)).Value.P == vec3{3, 0, 0});
+        expect(ComposedLocal(r, placed(0u, b))->P == own && ComposedLocal(r, placed(1u, b))->P == vec3{3, 0, 0});
+        f.Do(action::view::EditOp{b, 0, action::view::EditOp::Pivot});
+        expect(LocalAffine(r, placed(0u, b))->P == own && LocalAffine(r, placed(1u, b))->P == vec3{3, 0, 0});
         f.Undo();
-        expect(r.get<const PosedLocal>(placed(0u, b)).Value.P == vec3{3, 0, 0});
+        f.Undo();
+        expect(ComposedLocal(r, placed(0u, b))->P == vec3{3, 0, 0});
         f.Undo();
         f.Undo();
         f.Do(action::nodes::SetPortValue{instances[0], port, words});
@@ -2307,7 +2309,7 @@ void Timed(GraphFixture &f, const TimedGraph &row) {
     {
         const auto [meshes, nodes] = BuildTimed(f, constant, row.Form);
         for (const auto frame : Frames) {
-            for (const auto [node, time] : replaced) SetLiteral(f, nodes[node], "value", time ? animation::FrameSeconds(r, frame) : float(frame));
+            for (const auto [node, time] : replaced) SetLiteral(f, nodes[node], "value", time ? float(animation::FrameSeconds(r, frame)) : float(frame));
             for (const auto mesh : meshes) expected[frame].push_back(f.Shaped(mesh));
         }
     }

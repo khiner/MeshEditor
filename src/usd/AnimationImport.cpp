@@ -130,7 +130,7 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
     auto &animation = scene.Animation;
     std::vector<std::pair<state::Entity, AnimationChannel>> resolved;
     const auto add = [&](state::Entity e, ChannelTarget target, ChannelField field, std::vector<float> times, std::vector<float> values, const Transform *bone_rest) {
-        AnimationChannel out{.Target = target, .Interp = field == ChannelField::Visible ? AnimationInterpolation::Step : AnimationInterpolation::Linear, .Times = std::move(times), .Values = std::move(values)};
+        AnimationChannel out{.Target = target, .Interp = field == ChannelField::Visible ? AnimationInterpolation::Step : AnimationInterpolation::Linear, .Times = {times.begin(), times.end()}, .Values = std::move(values)};
         if (bone_rest) ConvertBoneChannel(out, *bone_rest, true);
         out.Rest.resize(target.Count);
         if (target.Count == 0 || out.Values.size() != out.Times.size() * target.Count || !animation::ReadField(r, e, target, out.Rest)) return;
@@ -159,6 +159,20 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
         }
         return {};
     };
+    for (size_t i = 0; i < scene.Nodes.size(); ++i) {
+        auto &node = scene.Nodes[i];
+        auto e = objects[i];
+        if (e == state::Null || r.all_of<ArmatureModifier>(e)) continue;
+        if (node.Local.Reset) r.emplace_or_replace<ResetTransform>(e);
+        if (node.Local.Stack) r.emplace_or_replace<TransformStack>(e, std::move(*node.Local.Stack));
+        if (!node.Local.Clips.empty()) {
+            auto &clips = r.get_or_emplace<AnimationClips>(e);
+            for (auto &clip : node.Local.Clips)
+                clips.Ensure(clip.Animation).Channels.append_range(clip.Channels | std::views::as_rvalue);
+            r.patch<AnimationClips>(e);
+        }
+        for (auto &ch : node.Tracks) resolved.emplace_back(e, std::move(ch));
+    }
     for (auto &channel : animation.Channels) {
         if (const auto e = objects[channel.Owner]; e != state::Null) add(e, target_of(e, channel.Field), channel.Field, std::move(channel.Times), std::move(channel.Values), nullptr);
     }
@@ -178,7 +192,7 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
             add(e, target_of(e, channel.Field), channel.Field, std::move(channel.Times), std::move(channel.Values), channel.RestRelative ? nullptr : &armature.Bones[bone].RestLocal);
         }
     }
-    const auto by_mesh = ObjectsByMesh(scene, objects);
+    const auto by_mesh = animation.BlendShapes.empty() ? std::multimap<uint32_t, state::Entity>{} : ObjectsByMesh(scene, objects);
     for (auto &shapes : animation.BlendShapes) {
         if (!shapes.Weights) continue;
         auto &weights = *shapes.Weights;
@@ -212,7 +226,7 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
         r.patch<TimelineRange>(state::Document, [&](TimelineRange &range) {
             range.StartFrame = 1;
             range.EndFrame = 1 + int(std::ceil(seconds * time.FramesPerSecond - 1e-6));
-            range.Fps = float(time.FramesPerSecond);
+            range.Fps = time.FramesPerSecond;
         });
     }
 }

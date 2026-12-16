@@ -1,6 +1,7 @@
 #include "mesh/PositionOperations.h"
 #include "Profile.h"
 #include "SortUnique.h"
+#include "TransformMath.h"
 #include "gpu/FaceAttributeEditPushConstants.h"
 #include "mesh/EdgeChains.h"
 #include "mesh/EdgeSlide.h"
@@ -97,7 +98,7 @@ void RecordPositionPlan(const MeshStore &meshes, const MeshPipelines &pipelines,
         const auto &vertices = selection.Vertices;
         const auto reference = std::ranges::binary_search(vertices, target.Reference) ? target.Reference : vertices.empty() ? InvalidOffset :
                                                                                                                               vertices.front();
-        return RecordLocalMesh(meshes, pipelines, chain, id, vertices, [&meshes, id, selection, direction = Conjugate(target.World.R) * Normalize(options.EdgeSlide->Direction), scale = target.World.S, reference, then = std::move(then)](LocalMesh local) {
+        return RecordLocalMesh(meshes, pipelines, chain, id, vertices, [&meshes, id, selection, direction = Conjugate(RotationOf(target.World)) * Normalize(options.EdgeSlide->Direction), scale = AxisScale(target.World), reference, then = std::move(then)](LocalMesh local) {
             then(std::make_shared<const PositionPlan>(PositionPlan{PlanEdgeSlide(Mesh{meshes, id}, local, selection, direction, scale, reference)}));
         });
     }
@@ -164,8 +165,7 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     if (!zero_moves && factor == 0.f) return {};
     vec3 plane_x{}, plane_y{}, plane_center{};
     float bend_pivot = 0.f;
-    if (transformed && (!Finite(target.World.P) || !Finite(target.World.S) || !ValidPlane(target.World.R, {}, 0.f))) return {};
-    if (transform && (target.World.S.x == 0.f || target.World.S.y == 0.f || target.World.S.z == 0.f)) return {};
+    if (transformed && (!Finite(target.World.P) || !Invertible(target.World))) return {};
     if (warp || bend) {
         const auto rotation = Normalize(warp ? warp->Orientation : bend->Orientation);
         const auto right = rotation * vec3{1, 0, 0}, up = rotation * vec3{0, 1, 0};
@@ -240,13 +240,9 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     }
     if (!planar && operation == PositionEditOp::ShrinkFatten) pc.Faces = listed ? SeedElementWorkHandles(chain.Scratch, face_bound, selection->Faces) : ElementWork{.Count = face_bound};
     std::vector<Range> batches;
-    const auto world = transformed ? target.World : Transform{};
-    const auto inverse = Conjugate(world.R);
-    const auto local_direction = [&](vec3 direction) {
-        auto local = inverse * direction;
-        for (uint32_t axis = 0u; axis < 3u; ++axis) local[axis] = world.S[axis] != 0.f ? local[axis] / world.S[axis] : 0.f;
-        return local;
-    };
+    const auto world = transformed ? target.World : Affine{};
+    const auto inverse = Inverse(world.Linear);
+    const auto local_direction = [&](vec3 direction) { return inverse * direction; };
     if (flatten_direction) {
         pc.Direction = local_direction(direction);
         const float length = Length(pc.Direction);
@@ -256,10 +252,10 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     if (centered) {
         pc.Center = local_direction(center - world.P);
         pc.Direction = local_direction(direction);
-        pc.Gradient = (inverse * gradient) * world.S;
+        pc.Gradient = Transpose(world.Linear) * gradient;
     }
     if (warp || bend) {
-        const PositionPlane plane{(inverse * plane_x) * world.S, (inverse * plane_y) * world.S, local_direction(plane_x), local_direction(plane_y), {Dot(world.P - plane_center, plane_x), Dot(world.P - plane_center, plane_y)}};
+        const PositionPlane plane{Transpose(world.Linear) * plane_x, Transpose(world.Linear) * plane_y, local_direction(plane_x), local_direction(plane_y), {Dot(world.P - plane_center, plane_x), Dot(world.P - plane_center, plane_y)}};
         if (warp) pc.Parameters = chain.Upload(BytesOf(WarpParameters{plane, std::min(warp->Min, warp->Max), std::max(warp->Min, warp->Max)}));
         else pc.Parameters = chain.Upload(BytesOf(BendParameters{plane, bend->Radius, bend_pivot}));
     }
@@ -277,7 +273,7 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
                 pc.ReductionResult = chain.Upload(BytesOf(Length(ref.Positive - ref.Negative)));
             }
         } else {
-            const VertexSlideParameters parameters{inverse * Normalize(slide->Direction), world.S, reference};
+            const VertexSlideParameters parameters{Conjugate(RotationOf(world)) * Normalize(slide->Direction), AxisScale(world), reference};
             pc.Parameters = chain.Upload(BytesOf(parameters));
             if (slide->Even) pc.ReductionResult = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(1u).Offset};
         }
@@ -339,7 +335,6 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     if (transform) {
         auto frame = target.World;
         auto delta = transform->Delta;
-        frame.R = Normalize(frame.R);
         delta.R = Normalize(delta.R);
         TransformPositionParameters parameters{frame, delta, transform->Pivot, transform->Mirror};
         if (point_transform) {

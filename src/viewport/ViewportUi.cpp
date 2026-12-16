@@ -43,7 +43,6 @@
 #include "ui/InterfaceTheme.h"
 #include "ui/InterfaceUi.h"
 #include "viewport/FrameState.h"
-#include "viewport/GizmoDrag.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/RenderExtent.h"
 #include "viewport/ScreenSpace.h"
@@ -492,14 +491,14 @@ bool DrawOperationHandle(state::Registry &r, FrameState &frame, const ViewCamera
         frame.OverlayControlsHovered |= IsItemHovered() || IsItemActive();
     } else {
         Transform value;
-        Transform parameter_frame;
+        auto handle_world = world;
         if (handle->Parameter == H::Transform) {
             const auto &p = r.get<const graph::TransformElements>(node);
             value = p.Delta;
-            parameter_frame = p.Frame;
+            handle_world = world * Inverse(p.Frame);
             const auto before = TransformPoint(p.Frame, support.Center);
             const auto after = p.Pivot + p.Delta.P + p.Delta.R * ((before - p.Pivot) * p.Delta.S);
-            center = TransformPoint(world, InverseTransformPoint(p.Frame, after));
+            center = TransformPoint(handle_world, after);
         } else {
             const auto &p = r.get<const graph::Extrude>(node);
             value.P = (p.AlongNormals ? support.Normal : p.Offset) * p.OffsetScale;
@@ -511,7 +510,8 @@ bool DrawOperationHandle(state::Registry &r, FrameState &frame, const ViewCamera
         const auto &settings = r.get<const TransformGizmoState>(state::Document);
         auto config = settings.Config;
         config.Type = handle->Parameter == H::Transform ? TransformGizmo::Type::Universal : TransformGizmo::Type::Translate;
-        const GizmoTransform placement{{.P = center, .R = world.R * Conjugate(parameter_frame.R)}, settings.Mode};
+        const bool mirrored = Determinant(handle_world.Linear) < 0;
+        const GizmoTransform placement{{.P = center, .R = RotationOf(handle_world), .S = {mirrored ? -1.f : 1.f, 1, 1}}, settings.Mode};
         const auto interaction = TransformGizmo::Interact(gizmo, placement, config, camera, viewport_rect, ToVec2(GetMousePos()) + frame.AccumulatedWrapMouseDelta);
         if (gizmo.Cancelled) {
             gizmo.Cancelled = false;
@@ -520,9 +520,11 @@ bool DrawOperationHandle(state::Registry &r, FrameState &frame, const ViewCamera
         } else if (interaction) {
             const auto &delta = interaction->Delta;
             auto changed = frame.OperationStart->Value;
-            changed.P += parameter_frame.R * (((Conjugate(world.R) * delta.P) / world.S) * parameter_frame.S);
-            const auto relative = parameter_frame.R * Conjugate(world.R);
-            changed.R = Normalize(relative * delta.R * Conjugate(relative) * changed.R);
+            changed.P += InverseTransformDir(handle_world, delta.P);
+            auto rotation = Conjugate(placement.R) * delta.R * placement.R;
+            // Reflecting X reverses rotations about Y and Z.
+            if (mirrored) rotation = {rotation.w, rotation.x, -rotation.y, -rotation.z};
+            changed.R = Normalize(rotation * changed.R);
             changed.S *= delta.S;
             if (handle->Parameter == H::ExtrudeOffset) action::Emit(action::nodes::SetExtrudeOffset{node, changed.P}, action::Phase::Stage);
             else if (gizmo.Current->Type == TransformGizmo::TransformType::Translate) action::Emit(action::UpdateOf<&graph::TransformElements::Delta, &Transform::P>(node, changed.P), action::Phase::Stage);
@@ -1271,14 +1273,13 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
     r.edit<GizmoInteraction>(state::Document).RenderTransform.reset();
     if (!task && !DrawOperationHandle(r, frame, camera, viewport_rect) && r.get<const SelectionFlags>(state::Document).HasTransformTarget) {
         const auto gizmo_active_entity = mode_scope.Bone ? FindActiveBone(r) : FindActiveEntity(r);
-        const auto active_scale = gizmo_active_entity == state::Null ? vec3{1} : WorldTransformOf(r, gizmo_active_entity)->S;
+        const auto active_scale = gizmo_active_entity == state::Null ? vec3{1} : AxisScale(*WorldTransformOf(r, gizmo_active_entity));
         const auto *start_pivot = r.try_get<const StartPivot>(state::Document);
         auto pivot = start_pivot ? *start_pivot : TransformPivot(r);
         if (mode_scope.MeshEdit) {
-            if (const auto *pending = r.try_get<const PendingTransform>(state::Document)) pivot.P += pending->Delta.P;
+            if (const auto *pending = r.try_get<const PendingTransform>(state::Document)) pivot.P += pending->Translation;
         }
 
-        const auto start_transform_view = r.view<const StartTransform>();
         const auto &gizmo_state = r.get<const TransformGizmoState>(state::Document);
         auto gizmo_config = gizmo_state.Config;
         gizmo_config.Type = EffectiveGizmoType(r);
@@ -1300,9 +1301,10 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
             if (mode_scope.MeshEdit) {
                 action::Emit(action::view::TransformElements{td}, action::Phase::Stage);
             } else {
-                action::Emit(action::view::TransformSelection{td}, action::Phase::Stage);
+                if (interact_result->Axis != vec3{}) action::Emit(action::view::RotateSelection{interact_result->Axis, interact_result->Angle}, action::Phase::Stage);
+                else action::Emit(action::view::TransformSelection{td}, action::Phase::Stage);
             }
-        } else if (was_using || !start_transform_view.empty()) {
+        } else if (was_using || start_pivot) {
             action::Commit();
         }
 

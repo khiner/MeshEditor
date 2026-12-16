@@ -2,9 +2,9 @@
 #include "CompactPresent.metal"
 
 #include "Bindless.metal"
+#include "gpu/MeshPrimitiveTopology.h"
 #include "gpu/MeshletGeometryEncoding.h"
 #include "gpu/MeshletRecord.h"
-#include "gpu/MeshPrimitiveTopology.h"
 #include "gpu/PrimitiveRecord.h"
 
 // Cluster payload pointers, offset by the record's range bases.
@@ -28,7 +28,6 @@ inline uint MeshletPrimitiveMaterialIndex(const thread Scene &scene, PrimitiveRe
     return scene.SlotMaterial(primitive.PrimitiveMaterialOffset, instance_offset, primitive.PrimitiveIndex);
 }
 
-
 // Use corner handles for triangle vertices and vertex handles elsewhere.
 inline uint MeshletVertexId(
     const thread Scene &scene, DrawData draw, uint topology, uint source_vertex
@@ -37,7 +36,7 @@ inline uint MeshletVertexId(
     return scene.CornerVertex(draw, source_vertex);
 }
 
-inline Transform MeshletWorld(const thread Scene &scene, DrawData draw) {
+inline Affine MeshletWorld(const thread Scene &scene, DrawData draw) {
     const uint model_slot = scene.View.ModelSlotOverride != InvalidSlot ? scene.View.ModelSlotOverride : draw.ModelSlot;
     return scene.Models(model_slot)[draw.FirstInstance];
 }

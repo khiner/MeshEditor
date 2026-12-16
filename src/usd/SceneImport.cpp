@@ -11,6 +11,7 @@
 #include "action/Errors.h"
 #include "action/Nodes.h"
 #include "action/Object.h"
+#include "animation/Keying.h"
 #include "armature/ArmatureComponents.h"
 #include "armature/BoneConstraint.h"
 #include "gpu/PBRMaterial.h"
@@ -542,7 +543,8 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     }
     auto created = CreateMeshes(r, sources);
     std::vector<state::Entity> mesh_entities(scene.Meshes.size(), state::Null), instancer_meshes;
-    if (splice) for (const auto &[index, mesh] : splice->Meshes) mesh_entities[index] = mesh;
+    if (splice)
+        for (const auto &[index, mesh] : splice->Meshes) mesh_entities[index] = mesh;
     std::map<uint32_t, state::Entity> controllers;
     std::map<std::string, store::Hash128> revision;
     const auto add_source = [&](uint32_t i) {
@@ -600,10 +602,11 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             r.replace<KeptPrims>(e, node.Kept);
             if (const auto *instance = std::get_if<Instance>(&node.Content))
                 r.patch<::Instance>(e, [&](auto &held) { held.Primary().Subgraph = subgraphs[instance->Prototype]; });
-            r.replace<Transform>(e, node.Ops.value_or(ToTransform(node.Transform)));
+            r.remove<TransformStack, StackPose, PosedLocal, UnkeyedPose, ResetTransform, AnimationClips>(e);
+            r.emplace_or_replace<Transform>(e, node.Local.Base);
             return;
         }
-        const ObjectCreateInfo info{.Name = node.Name, .Transform = node.Ops.value_or(ToTransform(node.Transform)), .Select = MeshObjectCreateInfo::SelectBehavior::None, .BeginTranslate = false};
+        const ObjectCreateInfo info{.Name = node.Name, .Transform = node.Local.Base, .Select = MeshObjectCreateInfo::SelectBehavior::None, .BeginTranslate = false};
         const MeshObjectCreateInfo mesh_info{.Name = node.Name, .Transform = info.Transform, .Select = MeshObjectCreateInfo::SelectBehavior::None, .BeginTranslate = false};
         state::Entity e = state::Null;
         if (const auto *mesh = std::get_if<uint32_t>(&node.Content); mesh && mesh_entities[*mesh] != state::Null) {
@@ -862,7 +865,7 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
 
 std::expected<state::Entity, std::string> LoadStage(state::Registry &r, const std::filesystem::path &path) {
     const profile::CpuScope scope{"LoadStage"};
-    const auto stage = Open(path);
+    const auto stage = Open(project::ResolveAsset(r, path));
     if (!stage) return std::unexpected{std::string{"the stage does not open"}};
     auto read = ReadScene(*stage);
     if (!read) return std::unexpected{std::move(read.error())};
@@ -911,6 +914,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
     if (!variant.empty() && !kept->Variants.contains(variant)) return std::unexpected{std::format("the set has no variant {}", variant)};
     if (kept->Selection == variant) return owner;
     const auto file = source->Value;
+    const auto resolved = project::ResolveAsset(r, file);
 
     const auto all = ObjectVariantSets(r);
     const auto target = std::ranges::find_if(all, [&](const auto &s) { return s.Owner == owner && s.Prim == prim && s.Name == set; });
@@ -920,9 +924,9 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
     const auto selecting = [&](const std::string &choice) {
         auto alternate = selections;
         alternate.back().Variant = kept->Source(choice);
-        return Open(file, true, alternate);
+        return Open(resolved, true, alternate);
     };
-    const auto stage = Open(file, true, selections);
+    const auto stage = Open(resolved, true, selections);
     if (!stage) return std::unexpected{std::string{"the stage does not open"}};
 
     // Reread the outermost enclosing SkelRoot to preserve skin bindings.
@@ -985,6 +989,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
             });
             // Retain object animation and key newly added materials.
             scene.Animation = {};
+            scene.Nodes.clear();
             KeyChannels(r, scene, existing, std::move(loader.Channels), HeldName(*stage, "mesheditor:animation").value_or(file.stem().string()), true);
             return owner;
         }
@@ -1038,6 +1043,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         auto &node = scene.Nodes[n];
         const auto e = existing[n];
         if (e == state::Null) continue;
+        if (in_place) existing[n] = state::Null; // Only reinstall animation on nodes whose transform changed.
         if (const auto *data = r.try_get<const KeptPrims>(e); !in_place && data) {
             for (auto &[path, held] : node.Kept.Prims)
                 for (auto &[name, choice] : held.VariantSets)
@@ -1047,20 +1053,54 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         prior[n] = {r.all_of<Selected>(e), r.all_of<Active>(e), v && v->Visible};
         const auto old = PrimAt(*previous, node.Path), next = PrimAt(*stage, node.Path);
         if (!old || !next) continue;
-        const auto &transform = r.get<const Transform>(e);
-        const bool moved = LocalTransform(*old) != LocalTransform(*next);
+        const auto changed = [&] {
+            const auto a = GetArray<Token>(*old, "xformOpOrder"), b = GetArray<Token>(*next, "xformOpOrder");
+            if (a != b) return true;
+            if (!a) return false;
+            for (auto &token : EffectiveOrder(*a)) {
+                const auto key = OpProperty(token);
+                auto x = AttributeOf(*old, key), y = AttributeOf(*next, key);
+                if (bool(x) != bool(y)) return true;
+                if (!x) continue;
+                if (TypeName(*x) != TypeName(*y) || !ValuesEqual(*x, *y)) return true;
+                const auto times = TimeSamples(*x);
+                if (times != TimeSamples(*y) || std::ranges::any_of(times, [&](double t) { return !ValuesEqual(*x, *y, t); })) return true;
+            }
+            return false;
+        };
+        const bool moved = changed();
         const bool toggled = Get<Token>(*old, "visibility") != Get<Token>(*next, "visibility");
-        if (moved) {
-            outgoing.Transforms.emplace(node.Path, transform);
-            if (const auto t = incoming.Transforms.find(node.Path); t != incoming.Transforms.end()) node.Ops = t->second;
-        } else node.Ops = transform;
+        if (moved || !in_place) {
+            LocalTransformData local;
+            if (auto *stack = r.try_get<const TransformStack>(e)) local.Stack = *stack;
+            local.Base = r.get<const Transform>(e);
+            local.Reset = r.all_of<ResetTransform>(e);
+            if (auto *clips = r.try_get<const AnimationClips>(e))
+                for (auto &clip : clips->Clips) {
+                    AnimationClip saved{.Animation = clip.Animation};
+                    for (auto &ch : clip.Channels)
+                        if (ch.Target.Component == state::Key<PosedLocal>()) saved.Channels.push_back(ch);
+                    if (!saved.Channels.empty()) local.Clips.push_back(std::move(saved));
+                }
+            if (moved) outgoing.Transforms.emplace(node.Path, std::move(local));
+            auto saved = incoming.Transforms.find(node.Path);
+            if (!moved || saved != incoming.Transforms.end()) {
+                node.Local = std::move(moved ? saved->second : local);
+                node.Tracks.clear();
+            }
+        }
         if (toggled) {
             outgoing.Visibility.emplace(node.Path, !v || v->Visible);
             if (const auto vis = incoming.Visibility.find(node.Path); vis != incoming.Visibility.end()) node.Invisible = !vis->second;
             prior[n].ExplicitlyVisible = false;
         } else node.Invisible = v && !v->Visible;
         if (in_place) {
-            if (moved) r.replace<Transform>(e, node.Ops.value_or(ToTransform(node.Transform)));
+            if (moved) {
+                r.remove<TransformStack, StackPose, PosedLocal, UnkeyedPose, ResetTransform>(e);
+                animation::RemoveTransformChannels(r, e);
+                r.emplace_or_replace<Transform>(e, node.Local.Base);
+                existing[n] = e;
+            }
             if (toggled) {
                 if (node.Invisible) r.emplace_or_replace<Visibility>(e, 0u);
                 else r.remove<Visibility>(e);
@@ -1089,12 +1129,14 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         else splice.Shapes.emplace(n, source);
     }
     if (in_place) {
+        scene.Animation = {};
+        KeyChannels(r, scene, existing, {}, HeldName(*stage, "mesheditor:animation").value_or(file.stem().string()), true);
         r.patch<KeptPrims>(owner, [&](auto &data) { data.Prims.at(prim).VariantSets.at(set) = std::move(updated); });
         return owner;
     }
     // Preserve the owning object when only its prototype or children change.
     const bool assembly = same_root && std::holds_alternative<std::monostate>(owner_node->Content) && r.get<const ObjectKind>(owner).Value == ObjectType::Empty &&
-                          !r.any_of<::Instance, PhysicsMotion, ColliderShape, PhysicsJoint, TriggerNodes, ObjectMaterialVariants>(owner);
+        !r.any_of<::Instance, PhysicsMotion, ColliderShape, PhysicsJoint, TriggerNodes, ObjectMaterialVariants>(owner);
     if (swap_prototype || assembly) {
         splice.Root = uint32_t(owner_node - scene.Nodes.begin());
         splice.Existing = owner;
@@ -1181,7 +1223,8 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         filters.erase(binding.CollisionFilterEntity);
     }
     for (const auto [_, trigger] : r.view<const TriggerNodes>().each()) filters.erase(trigger.CollisionFilterEntity);
-    for (const auto e : materials) if (r.valid(e)) r.destroy(e);
+    for (const auto e : materials)
+        if (r.valid(e)) r.destroy(e);
     for (const auto e : filters) {
         if (!r.valid(e)) continue;
         const auto &filter = r.get<const CollisionFilter>(e);
@@ -1193,9 +1236,11 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
         for (const auto system : filter.Systems) systems.erase(system);
         for (const auto system : filter.CollideSystems) systems.erase(system);
     }
-    for (const auto e : systems) if (r.valid(e)) r.destroy(e);
+    for (const auto e : systems)
+        if (r.valid(e)) r.destroy(e);
     for (const auto [_, joint] : r.view<const PhysicsJoint>().each()) descriptions.erase(joint.JointDescriptionEntity);
-    for (const auto e : descriptions) if (r.valid(e)) r.destroy(e);
+    for (const auto e : descriptions)
+        if (r.valid(e)) r.destroy(e);
     const bool reuses_geometry = !splice.Meshes.empty() || !splice.Shapes.empty();
     if (!reuses_geometry) ProcessObjectRemovals(r);
     // Collect unused subgraphs after the replacement owns its retained branches.

@@ -224,16 +224,6 @@ void ApplyPendingRequests(state::Registry &r) {
     }
 }
 
-// Return entities with active clips in sorted order.
-std::vector<state::Entity> AnimatedEntities(const state::Registry &r, const state::DirtySet &entities) {
-    std::vector<state::Entity> animated;
-    state::ForEachMarked(r.view<const AnimationClips>(), entities, [&](state::Entity e) {
-        if (animation::ActiveClip(r, r.get<const AnimationClips>(e))) animated.push_back(e);
-    });
-    std::ranges::sort(animated);
-    return animated;
-}
-
 // Bone constraints require world transforms.
 bool HasBoneConstraint(const state::Registry &r, const ArmatureObject &arm_obj) {
     return std::ranges::any_of(arm_obj.BoneEntities, [&](state::Entity b) {
@@ -429,23 +419,24 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         const auto &range = r.get<const TimelineRange>(state::Document);
         const auto &frame_state = r.Resources.get<const FrameState>();
         auto &pf = r.edit<PlaybackFrame>(state::Document).Value;
-        const float step = frame_state.FixedFrameStep ? 1.f : frame_state.DeltaTime * range.Fps;
+        const double step = frame_state.FixedFrameStep ? 1.f : frame_state.DeltaTime * range.Fps;
         pf += playback.Reverse ? -step : step;
-        if (pf > float(range.EndFrame)) pf = float(range.StartFrame);
-        else if (pf < float(range.StartFrame)) pf = float(range.EndFrame);
+        if (pf > float(range.EndFrame)) pf = double(range.StartFrame);
+        else if (pf < float(range.StartFrame)) pf = double(range.EndFrame);
         const auto new_frame = int(std::floor(pf));
         if (new_frame != playback.CurrentFrame) r.patch<TimelinePlayback>(state::Document, [&](auto &p) { p.CurrentFrame = new_frame; });
     }
     // Restore only poses because history supplies the other animated fields.
     const auto &playback = r.get<const TimelinePlayback>(state::Document);
     auto &pf = r.edit<PlaybackFrame>(state::Document).Value;
-    if (pass == EventPass::Restore || (!rendering && !playback.Playing)) pf = float(playback.CurrentFrame);
-    const int evaluated_from = r.edit<LastEvaluatedFrame>(state::Document).Value;
-    const bool anim_advanced = pass != EventPass::Restore && !rendering && (playback.CurrentFrame != evaluated_from || !animation_changes.Edited.empty());
-    const bool restore_poses = pass == EventPass::Restore && (playback.CurrentFrame != evaluated_from || AnyChanged(animation_changes.Edited, scene_changes.TransformDirty));
-    if (anim_advanced || pass == EventPass::Restore) r.edit<LastEvaluatedFrame>(state::Document).Value = playback.CurrentFrame;
+    if (pass == EventPass::Restore || (!rendering && !playback.Playing)) pf = double(playback.CurrentFrame);
+    auto &last = r.edit<LastEvaluatedFrame>(state::Document);
+    const int evaluated_from = last.Value;
+    const auto active = r.get<const Animations>(state::Document).Active;
+    const bool advance = playback.CurrentFrame != evaluated_from || last.Animation != active;
+    if (!rendering) last = {playback.CurrentFrame, active};
     // Display frames start at one and motion blur uses fractional frames.
-    const float eval_seconds = sampling ? std::max(0.f, pf - 1.f) / r.get<const TimelineRange>(state::Document).Fps : animation::FrameSeconds(r, playback.CurrentFrame);
+    const double eval_seconds = sampling ? std::max(0., pf - 1.) / r.get<const TimelineRange>(state::Document).Fps : animation::FrameSeconds(r, playback.CurrentFrame);
     // Only the shading owner updates textures, environments and sampler anisotropy.
     const bool owns_shading = OwnsShading(r);
     // Upload textures after compilation identifies the sampled channels and before geometry evaluation samples them.
@@ -509,11 +500,11 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const bool selection_editing = r.all_of<graph::SelectionEditing>(state::Document);
     if (selection_editing) ApplyPendingRequests(r);
     // Geometry evaluation requires current animated fields, bone deltas and poses.
-    if (anim_advanced || rendering) animation::EvaluateFields(r, eval_seconds);
-    if (anim_advanced) r.clear<UnkeyedPose>();
-    if (anim_advanced || rendering || restore_poses) animation::EvaluatePoses(r, eval_seconds);
-    else animation::EvaluatePoses(r, eval_seconds, AnimatedEntities(r, scene_changes.PoseInputs));
-    if (anim_advanced) redraw();
+    if (advance && !rendering && pass != EventPass::Restore) {
+        r.clear<UnkeyedPose>();
+    }
+    animation::EvaluateOwners(r, eval_seconds, advance || rendering, pass != EventPass::Restore && (advance || rendering || !animation_changes.Edited.empty()));
+    if (advance || !animation_changes.Edited.empty()) redraw();
     // Recompute poses after later input changes and before synchronizing render state.
     r.Resources.get<SceneChanges>().PoseInputs.clear();
     // Update new and changed armatures early only when constraints permit evaluation before world transforms.
@@ -590,7 +581,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     }
     if (!selection_editing) ApplyPendingRequests(r);
     // Evaluate changed poses, including new placements, before synchronizing render state.
-    animation::EvaluatePoses(r, eval_seconds, AnimatedEntities(r, scene_changes.PoseInputs));
+    animation::EvaluateOwners(r, eval_seconds, false, false);
 
     DeriveRenderInstances(r);
     auto sync = SyncModelsBuffers(r);
@@ -702,7 +693,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         };
         std::vector<LightRecord> records;
         std::vector<state::Entity> drawn;
-        const auto slot_count = buffers.Instances.TransformBuffer.Count<Transform>();
+        const auto slot_count = buffers.Instances.TransformBuffer.Count<Affine>();
         for (const auto scene : r.view<const SceneBuffers>()) {
             records.clear();
             drawn.clear();
@@ -1126,28 +1117,28 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             });
             if (!roots.empty() || !later.empty()) {
                 std::vector<state::Entity> held;
-                if (is_edit_mode && FindArmatureObject(r, FindActiveEntity(r)) != state::Null) held = r.view<const StartTransform>() | to<std::vector>();
+                if (is_edit_mode && FindArmatureObject(r, FindActiveEntity(r)) != state::Null) held = r.view<const StartBone>() | to<std::vector>();
                 RecomputeWorldTransforms(r, roots, r.view<const BodyPoseCache>() | to<std::vector>(), held, &later);
             }
         }
         {
             const auto &moved = scene_changes.WorldTransform;
-            std::span<Transform> transforms;
+            std::span<Affine> transforms;
             const auto write = [&](state::Entity e) {
                 const auto *display_scale = r.try_get<const BoneDisplayScale>(e);
                 const auto *ri = display_scale ? r.try_get<const RenderInstance>(e) : nullptr;
                 if (!ri || ri->BufferIndex == UINT32_MAX) return;
                 const auto &wt = *WorldTransformOf(r, e);
                 if (transforms.empty()) transforms = buffers.Instances.GetMutableTransforms();
-                transforms[ri->BufferIndex] = Transform{wt.P, wt.R, vec3{display_scale->Value}};
+                transforms[ri->BufferIndex] = ToAffine(Transform{wt.P, RotationOf(wt), vec3{display_scale->Value}});
                 const auto *joints = r.try_get<const BoneJointEntities>(e);
                 if (!joints) return;
                 const float bone_length = display_scale->Value;
                 const auto place_joint = [&](state::Entity joint, vec3 position) {
-                    if (const auto *jri = joint != state::Null ? r.try_get<const RenderInstance>(joint) : nullptr) transforms[jri->BufferIndex] = Transform{position, {1, 0, 0, 0}, vec3{bone_length * 0.06f}};
+                    if (const auto *jri = joint != state::Null ? r.try_get<const RenderInstance>(joint) : nullptr) transforms[jri->BufferIndex] = Affine{mat3{bone_length * .06f}, position};
                 };
                 place_joint(joints->Head, wt.P);
-                place_joint(joints->Tail, wt.P + wt.R * vec3{0, bone_length, 0});
+                place_joint(joints->Tail, TransformPoint(wt, vec3{0, bone_length, 0}));
             };
             state::ForEachMarked(r.view<const BoneDisplayScale, const RenderInstance>(), moved, write);
             for (const auto e : sync.NewlyInserted) {
@@ -1288,13 +1279,13 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     view.InteractionMode.bind(r).on<Interaction>(On::Create | On::Update);
     view.EditMode.bind(r).on<EditMode>(On::Create | On::Update);
     view.TransformPending.bind(r).on<PendingTransform>(On::Create | On::Update | On::Destroy);
-    view.TransformEnd.bind(r).on<StartTransform>(On::Destroy);
+    view.TransformEnd.bind(r).on<StartPivot>(On::Destroy);
     view.Theme.bind(r).on<ViewportTheme>(On::Create | On::Update);
     view.View.bind(r);
     [&]<typename... Cs>(TypeList<Cs...>) { (view.View.on<Cs>(On::Create | On::Update), ...); }(ViewValues{});
     auto &scene = r.Resources.emplace<SceneChanges>();
     scene.WorldTransform.bind(r).on<BoneDisplayScale>(On::Update);
-    scene.Parent.bind(r).on<SceneParent>(On::Create | On::Update | On::Destroy);
+    scene.Parent.bind(r).on<ResetTransform>(On::Create | On::Destroy).on<SceneParent>(On::Create | On::Update | On::Destroy);
     scene.Hierarchy.bind(r).on<SceneParent>(On::Create | On::Update | On::Destroy).on<SceneChildren>(On::Create | On::Update | On::Destroy);
     scene.Membership.bind(r).on<SceneMembership>(On::Create | On::Update | On::Destroy);
     scene.Names.bind(r).on<Name>(On::Create | On::Destroy);
@@ -1303,11 +1294,15 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     for (auto *set : {&scene.TransformDirty, &scene.TransformDirtyLater}) {
         set->bind(r)
             .on<Transform>(On::Create | On::Update)
+            .on<StackPose>(On::Create | On::Update | On::Destroy)
+            .on<ResetTransform>(On::Create | On::Destroy)
             .on<PosedLocal>(On::Create | On::Update | On::Destroy)
             .on<UnkeyedPose>(On::Create | On::Update | On::Destroy)
             .on<SceneParent>(On::Create | On::Update | On::Destroy);
     }
     scene.PoseInputs.bind(r)
+        .on<AnimationClips>(On::Create | On::Update | On::Destroy)
+        .on<TransformStack>(On::Create | On::Update | On::Destroy)
         .on<Transform>(On::Create | On::Update)
         .on<UnkeyedPose>(On::Create | On::Update | On::Destroy);
     auto &armature = r.Resources.emplace<ArmatureChanges>();

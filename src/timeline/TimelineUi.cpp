@@ -15,6 +15,7 @@
 #include "ui/StatusColors.h"
 
 #include <format>
+#include <imgui_stdlib.h>
 
 using namespace ImGui;
 
@@ -95,28 +96,25 @@ void RenderTimeline(const TimelineRange &range, const TimelinePlayback &playback
         ui::EndIconButtonGroup();
         if (BeginPopup("##PlaybackOptions")) {
             ui::DrawFields<TimelineNavigation>(ui::Edit{r, state::Document});
-            if (animations.Active < animations.Names.size()) {
-                Separator();
-                TextUnformatted("Animation name");
-                static char name[128];
-                if (IsWindowAppearing()) std::snprintf(name, sizeof name, "%s", animations.Names[animations.Active].c_str());
-                SetNextItemWidth(GetFontSize() * 10);
-                InputText("##animation_name", name, sizeof name);
-                if (IsItemDeactivatedAfterEdit()) emit(action::animation::RenameAnimation{animations.Active, name});
-                if (auto *panels = r.Resources.find<PanelsState>()) {
-                    SeparatorText("Targets");
-                    graph::DrawAnimationTargets(r, panels->Nodes, animations.Active);
-                }
-            }
             EndPopup();
         }
     }
 
-    if (!animations.Names.empty()) {
+    if (animations.Active < animations.Names.size()) {
         SetCursorScreenPos(bar_origin);
         SetNextItemWidth(GetFontSize() * 9);
         ui::ChoiceCombo("##animation", animations.Active, std::views::iota(0u, uint32_t(animations.Names.size())), [&](uint32_t i) { return animations.Names[i].empty() ? "(unnamed)" : animations.Names[i].c_str(); }, [&](uint32_t i) { emit(action::animation::SelectAnimation{i}); });
-        SameLine(0, spacing.x);
+        SameLine(0, GetStyle().ItemInnerSpacing.x);
+        if (ui::BeginEditPopup(r, "Edit animation", "Rename the active animation and inspect its targets.")) {
+            auto name = animations.Names[animations.Active];
+            ui::Gesture(InputText("Name", &name, ImGuiInputTextFlags_AutoSelectAll) && interactive, [&] { return action::animation::RenameAnimation{animations.Active, name}; });
+            if (auto *panels = r.Resources.find<PanelsState>()) {
+                SeparatorText("Targets");
+                graph::DrawAnimationTargets(r, panels->Nodes, animations.Active);
+            }
+            EndPopup();
+        }
+        SameLine(0, GetStyle().ItemInnerSpacing.x);
         ui::BeginIconButtonGroup(ImGuiAxis_X, {h, h}, 1, rounding);
         if (ui::IconButton("##add_animation", nullptr)) emit(action::animation::AddAnimation{std::format("Animation {}", animations.Names.size() + 1)});
         ui::Describe("Add animation", "Create a new animation");

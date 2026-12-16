@@ -1,8 +1,8 @@
 #pragma once
-#include "gpu/VisibilityShadingPushConstants.h"
 #include "MeshletNonTriangle.metal"
 #include "VertexTransform.metal"
 #include "gpu/VisibilityId.h"
+#include "gpu/VisibilityShadingPushConstants.h"
 
 constant uint VisibilityBackground = InvalidOffset;
 constant uint VisibilityTriangleMask = (1u << uint(VisibilityId::TriangleBits)) - 1u;
@@ -118,9 +118,10 @@ inline VisibilityCoverageValues DecodeVisibilityCoverage(
     }
     const bool triangle_topology = topology == uint(MeshPrimitiveTopology::Triangle);
     const uint logical_element = resolved.LocalTriangle / 2u;
-    const Transform world = MeshletWorld(scene, resolved.Draw);
+    const Affine world = MeshletWorld(scene, resolved.Draw);
     const uint3 corner_ids = triangle_topology ?
-        MeshletCornerIds(scene.B, resolved.Payloads, resolved.Meshlet, resolved.Draw, resolved.Triangle, resolved.LocalTriangle) : uint3(0u);
+        MeshletCornerIds(scene.B, resolved.Payloads, resolved.Meshlet, resolved.Draw, resolved.Triangle, resolved.LocalTriangle) :
+        uint3(0u);
     struct Corner {
         float4 Clip;
         uint Handle;
@@ -130,13 +131,13 @@ inline VisibilityCoverageValues DecodeVisibilityCoverage(
     const auto load = [&](uint corner) {
         const uint q = line_quad_corner((resolved.LocalTriangle & 1u) * 3u + corner);
         const uint handle = triangle_topology ? corner_ids[corner] :
-            NonTriangleVertexId(resolved.Payloads, resolved.Meshlet, topology, logical_element, q);
+                                                NonTriangleVertexId(resolved.Payloads, resolved.Meshlet, topology, logical_element, q);
         const uint v = triangle_topology ? scene.CornerVertex(resolved.Draw, handle) : handle;
-        const float3 p = apply_object_pending_transform(scene, resolved.Draw, trs_transform_point(world, scene.GetLocalPosition(resolved.Draw, v)));
+        const float3 p = TransformPoint(world, scene.GetLocalPosition(resolved.Draw, v));
         return Corner{
             triangle_topology ? scene.ViewProj() * float4(p, 1.f) : NonTrianglePosition(scene, resolved.Payloads, resolved.Draw, resolved.Meshlet, topology, logical_element, q),
             handle, triangle_topology ? float2(0) : PointQuadCorner(q) * .5f + .5f,
-            triangle_topology ? float3(0) : trs_transform_normal(world, scene.GetVertexNormal(resolved.Draw, v)), p
+            triangle_topology ? float3(0) : TransformNormal(world, scene.GetVertexNormal(resolved.Draw, v)), p
         };
     };
     const auto a = load(0), b = load(1), c = load(2);
@@ -145,13 +146,15 @@ inline VisibilityCoverageValues DecodeVisibilityCoverage(
     return {
         weights,
         color.Slot != InvalidSlot ?
-            PerspectiveValue(weights.Value, scene.CornerColor(color, a.Handle), scene.CornerColor(color, b.Handle), scene.CornerColor(color, c.Handle)) : float4(1.f),
+            PerspectiveValue(weights.Value, scene.CornerColor(color, a.Handle), scene.CornerColor(color, b.Handle), scene.CornerColor(color, c.Handle)) :
+            float4(1.f),
         PerspectiveValue(weights.Value, a.Point, b.Point, c.Point),
         PerspectiveValue(weights.Value, a.Normal, b.Normal, c.Normal),
         PerspectiveValue(weights.Value, a.Position, b.Position, c.Position),
         PerspectiveValue(weights.Dx, a.Position, b.Position, c.Position),
         PerspectiveValue(weights.Dy, a.Position, b.Position, c.Position),
-        float3(0), 0.f,
+        float3(0),
+        0.f,
     };
 }
 
@@ -199,7 +202,8 @@ inline ResolvedVisibility ResolveVisibilityId(
     const Scene scene{bindless, view, theme, workspace};
     const uint topology = MeshletPrimitiveTopology(result.Meshlet);
     const uint logical_element = topology == uint(MeshPrimitiveTopology::Triangle) ?
-        result.LocalTriangle : result.LocalTriangle / 2u;
+        result.LocalTriangle :
+        result.LocalTriangle / 2u;
     result.Triangle = result.Payloads.TriangleIds[result.Meshlet.TriangleOffset + logical_element];
     result.ElementId = topology == uint(MeshPrimitiveTopology::Triangle) ?
         scene.FacePickId(result.Draw, scene.TriangleFace(result.Draw, result.Triangle)) :
@@ -214,9 +218,11 @@ inline void InterpolateTriangle(
     result.V.WorldPosition = PerspectiveValue(weights.Value, corners[0].WorldPosition, corners[1].WorldPosition, corners[2].WorldPosition);
     result.V.WorldNormal = PerspectiveValue(weights.Value, corners[0].WorldNormal, corners[1].WorldNormal, corners[2].WorldNormal);
     result.V.VertexColor = draw.CornerColor.Slot != InvalidSlot ?
-        PerspectiveValue(weights.Value, corners[0].VertexColor, corners[1].VertexColor, corners[2].VertexColor) : float4(1.f);
+        PerspectiveValue(weights.Value, corners[0].VertexColor, corners[1].VertexColor, corners[2].VertexColor) :
+        float4(1.f);
     result.V.WorldTangent = uv_sets && draw.CornerTangent.Slot != InvalidSlot ?
-        PerspectiveValue(weights.Value, corners[0].WorldTangent, corners[1].WorldTangent, corners[2].WorldTangent) : float4(0, 0, 0, 1);
+        PerspectiveValue(weights.Value, corners[0].WorldTangent, corners[1].WorldTangent, corners[2].WorldTangent) :
+        float4(0, 0, 0, 1);
     if (uv_sets > 0u && draw.CornerUvs[0].Slot != InvalidSlot) DecodeUv(result.V.TexCoord0, result.UvDx[0], result.UvDy[0], weights, corners[0].TexCoord0, corners[1].TexCoord0, corners[2].TexCoord0);
     if (uv_sets > 1u && draw.CornerUvs[1].Slot != InvalidSlot) DecodeUv(result.V.TexCoord1, result.UvDx[1], result.UvDy[1], weights, corners[0].TexCoord1, corners[1].TexCoord1, corners[2].TexCoord1);
     if (uv_sets > 2u && draw.CornerUvs[2].Slot != InvalidSlot) DecodeUv(result.V.TexCoord2, result.UvDx[2], result.UvDy[2], weights, corners[0].TexCoord2, corners[1].TexCoord2, corners[2].TexCoord2);
@@ -253,11 +259,12 @@ inline DecodedSurface DecodeVisibilityResolved(
         result.V.WorldPosition = coverage.WorldPosition;
         // Alpha zero marks an unselected instance for fill recoloring during shading.
         result.V.Color = view.InteractionMode == InteractionMode::Object && view.ShowOverlays != 0u ?
-            scene.ObjectSelectionColor(scene.InstanceState(draw), float4(0)) : float4(0);
+            scene.ObjectSelectionColor(scene.InstanceState(draw), float4(0)) :
+            float4(0);
         result.V.VertexColor = coverage.VertexColor;
         result.V.WorldTangent = float4(0, 0, 0, 1);
         result.V.MaterialIndex = MeshletPrimitiveMaterialIndex(scene, primitive, draw.InstanceMaterialOffset);
-        const float3 scale = abs(float3(MeshletWorld(scene, draw).S));
+        const float3 scale = abs(AxisScale(MeshletWorld(scene, draw)));
         result.V.WorldScale = (scale.x + scale.y + scale.z) / 3.f;
         result.ElementId = resolved.ElementId;
         if (draw.PointData.Slot == InvalidSlot) result.Topology = topology;
@@ -270,8 +277,7 @@ inline DecodedSurface DecodeVisibilityResolved(
 
     const MeshletTriangleCorners triangle_corners = ResolveMeshletCorners(scene, draw, resolved.Payloads, meshlet, triangle, resolved.LocalTriangle);
     const auto varyings = [&](uint corner) {
-        return TransformCorner(scene, draw, triangle_corners.CornerIds[corner], triangle_corners.VertexIds[corner],
-                               attributes ? uv_sets : 0u, flat_face, coarse, triangle_corners.CoarseNormal);
+        return TransformCorner(scene, draw, triangle_corners.CornerIds[corner], triangle_corners.VertexIds[corner], attributes ? uv_sets : 0u, flat_face, coarse, triangle_corners.CoarseNormal);
     };
     // Constant corner indices avoid dynamic array indexing in the Metal compiler.
     const MeshVaryings corners[3] = {varyings(0u), varyings(1u), varyings(2u)};
@@ -284,7 +290,7 @@ inline DecodedSurface DecodeVisibilityResolved(
     InterpolateTriangle(result, corners, weights, draw, attributes ? uv_sets : 0u);
     result.PositionDx = PerspectiveValue(weights.Dx, corners[0].WorldPosition, corners[1].WorldPosition, corners[2].WorldPosition);
     result.PositionDy = PerspectiveValue(weights.Dy, corners[0].WorldPosition, corners[1].WorldPosition, corners[2].WorldPosition);
-    const Transform world = MeshletWorld(scene, draw);
+    const Affine world = MeshletWorld(scene, draw);
     const MeshletFaceValues face = coarse ? MeshletCoarseFace(scene, primitive, instance, draw, world) :
                                             MeshletFace(scene, draw, instance, world, triangle, flat_face);
     result.V.FlatWorldNormal = face.FlatWorldNormal;

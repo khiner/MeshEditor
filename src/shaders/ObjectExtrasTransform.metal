@@ -9,7 +9,7 @@ constant uint VCLASS_SCREENSPACE = 3u;
 constant uint VCLASS_GROUNDPOINT = 4u;
 
 template<typename SetT>
-inline float3 ObjectExtrasWorldPos(const thread SceneT<SetT> &scene, Transform world, float3 vert_pos, uint vertex_class) {
+inline float3 ObjectExtrasWorldPos(const thread SceneT<SetT> &scene, Affine world, float3 vert_pos, uint vertex_class) {
     const float3 object_origin = float3(world.P);
     const float3 camera_position = float3(scene.View.CameraPosition);
     if (vertex_class == VCLASS_BILLBOARD || vertex_class == VCLASS_SCREENSPACE) {
@@ -27,7 +27,7 @@ inline float3 ObjectExtrasWorldPos(const thread SceneT<SetT> &scene, Transform w
         return object_origin + (right * vert_pos.x + basis_up * vert_pos.y) * scale;
     }
     if (vertex_class == VCLASS_SPOT_CONE) {
-        const float4x4 M = trs_to_mat4(world);
+        const float4x4 M = ToMatrix(world);
         const float3 world_pos = (M * float4(vert_pos, 1.0f)).xyz;
 
         const float2 perp = float2(vert_pos.y, -vert_pos.x);
@@ -47,11 +47,9 @@ inline float3 ObjectExtrasWorldPos(const thread SceneT<SetT> &scene, Transform w
         return (facing0 == facing1) ? object_origin : world_pos;
     }
     if (vertex_class == VCLASS_GROUNDPOINT) {
-        const float scale = scene.View.ScreenPixelScale > 0.0f
-            ? length(camera_position - object_origin) * scene.View.ScreenPixelScale
-            : -scene.View.ScreenPixelScale;
+        const float scale = scene.View.ScreenPixelScale > 0.0f ? length(camera_position - object_origin) * scene.View.ScreenPixelScale : -scene.View.ScreenPixelScale;
         return float3(object_origin.x + vert_pos.x * scale, object_origin.y * vert_pos.y, object_origin.z + vert_pos.z * scale);
     }
 
-    return trs_transform_point(world, vert_pos);
+    return TransformPoint(world, vert_pos);
 }

@@ -122,7 +122,8 @@ struct PositionReducePushConstants {
 };
 
 struct TransformPositionParameters {
-    Transform Frame, Delta;
+    Affine Frame;
+    Transform Delta;
     vec3 Pivot, Mirror;
     SlotOffset PointData DEFAULT(), Mask DEFAULT(), Blocks DEFAULT();
     uint32_t Align DEFAULT();

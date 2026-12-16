@@ -32,7 +32,7 @@ kernel void PlaceCopies(JOB_TABLE_ARGS(PlaceCopiesJob)) {
     if (!SlotLive(BindlessBuffer(MeshElementBlock, b, pc.MembershipSlot)[address / MeshElementBlockSize], address % MeshElementBlockSize)) return;
     const Transform transform = reinterpret_cast<device const Transform *>(BindlessBuffer(uint, b, pc.Transforms.Slot) + pc.Transforms.Offset)[i / pc.Bound];
     device Vertex &placed = BindlessBufferMutable(Vertex, b, pc.VertexSlot)[address];
-    placed.Position = packed_float3(trs_transform_point(transform, float3(placed.Position)));
+    placed.Position = packed_float3(TransformPoint(transform, float3(placed.Position)));
     if (pc.PointData.Slot == InvalidSlot) return;
     device uint *words = BindlessBufferMutable(uint, b, pc.PointData.Slot) + pc.PointData.Offset;
     const PointGeometry g = *reinterpret_cast<device PointGeometry *>(words);
@@ -44,7 +44,7 @@ kernel void PlaceCopies(JOB_TABLE_ARGS(PlaceCopiesJob)) {
     }
     if (g.Orientation.Offset && i % pc.Bound < g.Orientation.Count / copies) {
         device packed_float3 &n = reinterpret_cast<device packed_float3 *>(words + g.Orientation.Offset)[index(g.Orientation)];
-        n = trs_transform_normal(transform, float3(n));
+        n = TransformNormal(transform, float3(n));
     }
     if (g.Radius.Offset && i % pc.Bound < g.Radius.Count / copies) {
         const float3 scale = abs(float3(transform.S));

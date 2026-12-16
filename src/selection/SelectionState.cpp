@@ -1,6 +1,7 @@
 #include "selection/SelectionState.h"
 
 #include "SortUnique.h"
+#include "TransformMath.h"
 #include "animation/AnimationChanges.h"
 #include "animation/Clips.h"
 #include "armature/ArmatureComponents.h"
@@ -39,8 +40,8 @@ void ComputeRoots(const state::Registry &r, const ModeScope &scope, std::span<co
     }
     out.Roots.clear();
     for (const auto e : selected) {
-        auto parent = ParentOrNull(r, e);
-        while (parent != state::Null && !ContainsInIndexOrder(selected, parent)) parent = ParentOrNull(r, parent);
+        auto parent = TransformParent(r, e);
+        while (parent != state::Null && !ContainsInIndexOrder(selected, parent)) parent = TransformParent(r, parent);
         if (parent == state::Null) out.Roots.push_back(e);
     }
 }
@@ -48,7 +49,7 @@ void ComputeRoots(const state::Registry &r, const ModeScope &scope, std::span<co
 void ComputePivot(const state::Registry &r, const ModeScope &scope, TransformRoots &out) {
     const auto active = scope.Bone ? FindActiveBone(r) : FindActiveEntity(r);
     const auto *active_world = active != state::Null ? WorldTransformOf(r, active) : nullptr;
-    out.PivotRotation = active_world ? active_world->R : quat{1, 0, 0, 0};
+    out.PivotRotation = active_world ? RotationOf(*active_world) : quat{1, 0, 0, 0};
     vec3 sum{};
     uint32_t count = 0;
     // Use the selected head, tip or midpoint for bones and exclude entities outside the scene graph from position averages.
@@ -57,11 +58,12 @@ void ComputePivot(const state::Registry &r, const ModeScope &scope, TransformRoo
         if (!world) continue;
         const auto *parts = scope.BoneEdit ? r.try_get<const BoneSelection>(e) : nullptr;
         if (!parts || parts->Root) {
-            sum += world->P;
+            const auto *stack = out.Roots.size() == 1 ? r.try_get<const StackPose>(e) : nullptr;
+            sum += stack && stack->Pivot ? TransformPoint(ParentWorld(r, e) * stack->Value, *stack->Pivot) : world->P;
             ++count;
         }
         if (parts && parts->Tip) {
-            sum += world->P + Rotate(world->R, vec3{0, r.get<const BoneDisplayScale>(e).Value, 0});
+            sum += world->P + Rotate(RotationOf(*world), vec3{0, r.get<const BoneDisplayScale>(e).Value, 0});
             ++count;
         }
     }
@@ -69,7 +71,9 @@ void ComputePivot(const state::Registry &r, const ModeScope &scope, TransformRoo
 }
 
 bool PivotMoved(const state::Registry &r, const ModeScope &scope, const TransformRoots &roots) {
-    const auto &moved = r.Resources.get<const SceneChanges>().WorldTransform;
+    const auto &scene = r.Resources.get<const SceneChanges>();
+    const auto &moved = scene.WorldTransform;
+    if (roots.Roots.size() == 1 && scene.TransformDirty.contains(roots.Roots.front())) return true;
     if (moved.empty()) return false;
     if (const auto active = scope.Bone ? FindActiveBone(r) : FindActiveEntity(r); active != state::Null && moved.contains(active)) return true;
     if (moved.size() < roots.Roots.size()) return std::ranges::any_of(moved, [&](state::Entity e) { return ContainsInIndexOrder(roots.Roots, e); });
@@ -117,16 +121,15 @@ void ComputeFlags(const state::Registry &r, const ModeScope &scope, std::span<co
 }
 
 void ComputeKeyframes(const state::Registry &r, const ModeScope &scope, std::span<const state::Entity> selected, SelectedKeyframes &out) {
-    const float fps = r.get<const TimelineRange>(state::Document).Fps;
+    const double fps = r.get<const TimelineRange>(state::Document).Fps;
     auto &frames = out.Frames;
     frames.clear();
     const auto append = [&](state::Entity e, auto &&include) {
-        const auto *clips = r.try_get<const AnimationClips>(e);
-        const auto *clip = clips ? animation::ActiveClip(r, *clips) : nullptr;
+        const auto *clip = animation::ActiveClip(r, e);
         if (!clip) return;
         for (const auto &channel : clip->Channels) {
             if (include(channel)) {
-                for (const float t : channel.Times) frames.emplace_back(1.f + t * fps);
+                for (const double t : channel.Times) frames.emplace_back(1. + t * fps);
             }
         }
     };

@@ -8,6 +8,7 @@
 #include "usd/Package.h"
 #include "usd/Physics.h"
 #include "usd/SceneImport.h"
+#include "usd/TransformOps.h"
 
 #include "File.h"
 #include "Path.h"
@@ -184,7 +185,7 @@ std::optional<GprimShape> ShapeOf(const state::Registry &r, state::Entity mesh_e
             if (shade.Mode != graph::ShadeMode::ByAngle || shade.Angle != graph::Shade{}.Angle || shape.Type == "Cube" || shape.Type == "Plane") return {};
         } else if (kind == graph::KindOf<graph::TransformElements>) {
             const auto &t = r.get<const graph::TransformElements>(node);
-            if (t.Delta.P != vec3{0} || t.Delta.S != vec3{1} || t.Pivot != vec3{0} || t.Frame != Transform{} || t.Mirror != vec3{0} || shape.Type == "Cube" || shape.Type == "Sphere") return {};
+            if (t.Delta.P != vec3{0} || t.Delta.S != vec3{1} || t.Pivot != vec3{0} || t.Frame != Affine{} || t.Mirror != vec3{0} || shape.Type == "Cube" || shape.Type == "Sphere") return {};
             const auto axis = AxisOf(t.Delta.R);
             if (!axis || shape.Axis != "Y") return {};
             shape.Axis = *axis;
@@ -292,26 +293,23 @@ struct Writer {
     }
     void Apply(PrimSpec prim, std::string api) const { Apply(prim, std::array{std::move(api)}); }
 
+    double CodeOf(double seconds) const { return StartCode + seconds * CodesPerSecond; }
     // Prefer an integer frame if conversion preserves float seconds.
     double CodeOf(float seconds) const {
         const auto code = StartCode + double(seconds) * CodesPerSecond, frame = std::round(code);
         return float((frame - StartCode) / CodesPerSecond) == seconds ? frame : code;
     }
 
-    std::vector<const AnimationChannel *> ChannelsOf(state::Entity e) const {
-        std::vector<const AnimationChannel *> channels;
-        if (!ActiveAnimation) return channels;
-        const auto *clips = R.try_get<const AnimationClips>(e);
-        const auto *clip = clips ? clips->Find(*ActiveAnimation) : nullptr;
-        if (!clip) return channels;
-        for (const auto &channel : clip->Channels) channels.push_back(&channel);
-        return channels;
+    const AnimationClip *ClipOf(state::Entity e) const {
+        const auto *clips = ActiveAnimation ? R.try_get<const AnimationClips>(e) : nullptr;
+        return clips ? clips->Find(*ActiveAnimation) : nullptr;
+    }
+    auto ChannelsOf(state::Entity e) const {
+        return ::ChannelsOf(ClipOf(e)) | std::views::transform([](const auto &ch) { return &ch; });
     }
     const AnimationChannel *ChannelOf(state::Entity e, const ChannelTarget &target) const {
-        for (const auto *channel : ChannelsOf(e)) {
-            if (channel->Target == target) return channel;
-        }
-        return nullptr;
+        const auto *clip = ClipOf(e);
+        return clip ? clip->Find(target) : nullptr;
     }
     // Use document values without a time and animated or rest values otherwise.
     template<typename C> C At(state::Entity e, C value, std::optional<float> seconds = {}) const {
@@ -330,7 +328,7 @@ struct Writer {
     }
     // Merge key times for linear USD sampling and keep the last key at duplicate times.
     // Sample each spline frame and insert the previous value immediately before each step at the preceding float.
-    std::vector<float> TimesOf(std::span<const AnimationChannel *const> channels) {
+    std::vector<float> TimesOf(const auto &channels) {
         std::vector<float> times;
         for (const auto *channel : channels) {
             if (!channel || channel->Times.empty()) continue;
@@ -350,16 +348,8 @@ struct Writer {
         const double last = StartCode + double(channel.Times.back()) * CodesPerSecond;
         for (double code = std::floor(StartCode + double(channel.Times.front()) * CodesPerSecond) + 1; code < last; ++code) times.push_back(float((code - StartCode) / CodesPerSecond));
     }
-    // Preserve exact values at keys to avoid interpolation rounding.
     static std::vector<float> Evaluate(const AnimationChannel &channel, float seconds) {
-        const auto n = channel.Target.Count;
-        if (const auto after = std::ranges::upper_bound(channel.Times, seconds); after != channel.Times.begin() && *std::prev(after) == seconds) {
-            const auto key = std::prev(after);
-            const bool cubic = channel.Interp == AnimationInterpolation::CubicSpline;
-            const auto first = channel.Values.begin() + (key - channel.Times.begin()) * (cubic ? 3 * n : n) + (cubic ? n : 0);
-            return {first, first + n};
-        }
-        std::vector<float> out(n);
+        std::vector<float> out(channel.Target.Count);
         animation::EvaluateChannel(channel, seconds, out);
         return out;
     }
@@ -452,28 +442,56 @@ struct Writer {
         const double imaginary = double(q.x) * q.x + double(q.y) * q.y + double(q.z) * q.z;
         return {{q.x, q.y, q.z}, double(q.w) * q.w >= imaginary ? std::copysign(std::sqrt(std::max(0.0, 1 - imaginary)), q.w) : double(q.w)};
     }
-    void WriteTransform(PrimSpec prim, state::Entity e, const Transform &rest) {
-        const auto targets = animation::TransformTargets(R, e);
-        const std::array channels{ChannelOf(e, targets[0]), ChannelOf(e, targets[1]), ChannelOf(e, targets[2])};
-        const auto times = TimesOf(channels);
-        std::vector<Token> order, at_rest;
-        // Use the rest value by default and sample keyed operations at merged key times.
-        const auto op = [&](uint32_t k, bool identity, std::string_view name, std::string_view type, const auto &value, auto &&value_of) {
-            if (identity && !channels[k]) return;
-            const auto attribute = Attr(prim, name, type);
-            Set(attribute, value);
-            if (channels[k]) {
-                for (const auto t : times) Set(attribute, value_of(Evaluate(*channels[k], t)), CodeOf(t));
-                if (AtRest(*channels[k], times)) at_rest.push_back({std::string{TransformFields[k]}});
+    void WriteTransform(PrimSpec prim, state::Entity e, const Transform &rest, const TransformStack *local = nullptr, bool reset = false, std::span<const AnimationClip> clips = {}) {
+        std::vector<Token> order;
+        if (reset) order.push_back({"!resetXformStack!"});
+        const auto *clip = e == state::Null ? nullptr : ClipOf(e);
+        for (auto &candidate : clips)
+            if (candidate.Animation == ActiveAnimation) clip = &candidate;
+        const auto emit = [&](const TransformOp &op, std::span<const double> value, const AnimationChannel *channel, bool field) {
+            const auto name = "xformOp:" + op.Name();
+            if (field) order.push_back({name});
+            const auto attr = Attr(prim, name, OpType(op.Kind, op.Precision));
+            const auto write = [&](std::span<const double> v, Time time = {}) {
+                if (v.empty()) return;
+                if (field && op.Kind == OpKind::Orient) Set(attr, ComposableRotation(quat{float(v[3]), float(v[0]), float(v[1]), float(v[2])}), time);
+                else EncodeOp(op, v, [&](const auto &value) { Set(attr, value, time); });
+            };
+            write(value);
+            if (!channel) return;
+            std::array<double, 16> sample;
+            if (channel->Interp != AnimationInterpolation::Linear) {
+                std::array<float, 16> values;
+                const auto v = std::span{values}.first(op.Width());
+                for (auto t : TimesOf(std::array{channel})) {
+                    animation::EvaluateChannel(*channel, t, v);
+                    std::ranges::copy(v, sample.begin());
+                    write(std::span{sample}.first(v.size()), CodeOf(t));
+                }
+                return;
             }
-            order.push_back({std::string{name}});
+            for (size_t i = 0; i < channel->Times.size(); ++i) {
+                const auto t = CodeOf(channel->Times[i]);
+                if (channel->Blocked(i)) Block(attr, t);
+                else write(channel->Key(i, sample), t);
+            }
         };
-        op(0, rest.P == vec3{0}, "xformOp:translate", "double3", Double3{rest.P.x, rest.P.y, rest.P.z}, [](const auto &v) { return Double3{v[0], v[1], v[2]}; });
-        op(1, rest.R == quat{1, 0, 0, 0}, "xformOp:orient", "quatd", ComposableRotation(rest.R), [](const auto &v) { return ComposableRotation(quat{v[3], v[0], v[1], v[2]}); });
-        op(2, rest.S == vec3{1}, "xformOp:scale", "float3", ToFloat3(rest.S), [](const auto &v) { return Float3{v[0], v[1], v[2]}; });
-        if (!order.empty()) PutArray(prim, "xformOpOrder", "token[]", std::span<const Token>{order}, true);
-        // Preserve explicit keys at rest through a custom field list.
-        if (!at_rest.empty()) SetArray(Custom(prim, "keyedAtRest", "token[]"), std::span<const Token>{at_rest});
+        if (local) {
+            for (auto &op : local->Values) emit(op, op.Default, clip ? clip->Find(OpTarget(op)) : nullptr, false);
+            for (auto ref : local->Order) order.push_back({std::string(ref.Inverse ? "!invert!" : "") + "xformOp:" + local->At(ref).Name()});
+        }
+        const auto field = [&](OpKind kind, bool identity, std::initializer_list<double> value) {
+            TransformOp op{uint32_t(CompactOffset(kind)), kind, CompactPrecision(kind)};
+            const auto *channel = clip ? clip->Find(OpTarget(op)) : nullptr;
+            if (identity && !channel) return;
+            if (local)
+                for (unsigned i = 1; local->Contains(kind, op.Suffix); ++i) op.Suffix = "object" + std::to_string(i);
+            emit(op, value, channel, true);
+        };
+        field(OpKind::Translate, rest.P == vec3{}, {rest.P.x, rest.P.y, rest.P.z});
+        field(OpKind::Orient, rest.R == quat{}, {rest.R.x, rest.R.y, rest.R.z, rest.R.w});
+        field(OpKind::Scale, rest.S == vec3{1}, {rest.S.x, rest.S.y, rest.S.z});
+        if (!order.empty() || local) PutArray(prim, "xformOpOrder", "token[]", std::span<const Token>{order}, true);
     }
 
     void WriteVisibility(PrimSpec prim, state::Entity e) {
@@ -1357,7 +1375,7 @@ struct Writer {
     std::string KeptTypeOf(state::Entity e, const std::string &path) const {
         const auto *own = OwnKept(e, path);
         if (!own) return "Xform";
-        if (own->Type.empty() && R.get<const Transform>(e) != Transform{}) return "Xform";
+        if (own->Type.empty() && (R.all_of<TransformStack>(e) || R.get<const Transform>(e) != Transform{})) return "Xform";
         return own->Type;
     }
 
@@ -1393,7 +1411,7 @@ struct Writer {
             job.Type = KeptTypeOf(e, path);
             job.Prototype = PrototypePath(instance->Primary().Subgraph);
             for (const auto &set : instance->Sets) Branches(set, [&](const auto &, auto graph) { PrototypePath(graph); });
-        } else if (!children.empty() && std::ranges::all_of(children, [&](state::Entity child) { return PlacesInstances(child) && R.get<const Transform>(child) == Transform{} && ChildrenOf(child).empty(); })) {
+        } else if (!children.empty() && std::ranges::all_of(children, [&](state::Entity child) { return PlacesInstances(child) && !R.any_of<TransformStack, ResetTransform>(child) && R.get<const Transform>(child) == Transform{} && ChildrenOf(child).empty(); })) {
             if (SharedRows(children)) {
                 job.Kind = Kind::Instancer;
                 job.Parts = std::exchange(children, {});
@@ -1543,7 +1561,10 @@ struct Writer {
         const auto object_prim = DefinePrim(S, job.Path, !split ? type : job.Type.empty() ? "Xform" :
                                                                                             job.Type);
         if (const auto *name = R.try_get<const Name>(e)) PutDisplayName(object_prim, job.Path, name->Value);
-        if (!R.all_of<ArmatureModifier>(e)) WriteTransform(object_prim, e, R.get<const Transform>(e));
+        if (!R.all_of<ArmatureModifier>(e)) {
+            const auto *stack = R.try_get<const TransformStack>(e);
+            WriteTransform(object_prim, e, R.get<const Transform>(e), stack, R.all_of<ResetTransform>(e));
+        }
         WriteVisibility(object_prim, e);
         const auto prim = split ? DefinePrim(S, job.Geometry, type) : object_prim;
         if (split) PutCustom(prim, "partOfParent", "bool", true);
@@ -2138,7 +2159,7 @@ struct Writer {
     std::map<state::Entity, int32_t> FramePlaces{}; // Sibling or root index excluding graph-generated instances
     bool IsFrame(state::Entity e) const {
         if (e == state::Null || !R.valid(e) || !R.all_of<ObjectKind>(e) || R.get<const ObjectKind>(e).Value != ObjectType::Empty) return false;
-        if (R.any_of<PhysicsMotion, ::Instance>(e)) return false;
+        if (R.any_of<PhysicsMotion, ::Instance, TransformStack, ResetTransform>(e)) return false;
         const ::Children children{&R, e};
         return children.begin() == children.end();
     }
@@ -2238,7 +2259,7 @@ struct Writer {
         const bool frame = PhysicsFrames.contains(e);
         const auto *geometry = R.try_get<const ObjectGeometry>(frame ? ParentOrNull(R, e) : e);
         if (!geometry) return {};
-        if (frame && (R.get<const Transform>(e).P != vec3{0} || R.get<const Transform>(e).S != vec3{1})) return {};
+        if (frame && (!R.all_of<Transform>(e) || R.get<const Transform>(e).P != vec3{0} || R.get<const Transform>(e).S != vec3{1})) return {};
         if (kind == Kind::Shape) {
             const auto shape = *ShapeOf(R, geometry->Entity);
             const auto materials = MaterialsOf(geometry->Entity, R.get<const EvaluatedMesh>(geometry->Entity).StoreId);
@@ -2371,7 +2392,7 @@ struct Writer {
         if (motion.AngularDamping != Default.AngularDamping) PutCustom(prim, "angularDamping", "float", motion.AngularDamping);
         // Use parent space for velocities and degrees for angular speed.
         if (const auto *velocity = R.try_get<const PhysicsVelocity>(e); velocity && *velocity != PhysicsVelocity{}) {
-            const auto rotation = R.get<const Transform>(e).R;
+            const auto rotation = RotationOf(*LocalAffine(R, e));
             const bool turned = rotation != quat{1, 0, 0, 0};
             const auto linear = turned ? Rotate(rotation, velocity->Linear) : velocity->Linear;
             const auto angular = turned ? Rotate(rotation, velocity->Angular) / Radians : vec3{Unscaled(velocity->Angular.x, Radians), Unscaled(velocity->Angular.y, Radians), Unscaled(velocity->Angular.z, Radians)};
@@ -2387,7 +2408,7 @@ struct Writer {
     };
     JointSide SideOf(state::Entity frame) const {
         if (!PhysicsFrames.contains(frame)) return {.Body = Paths.contains(frame) ? std::optional{Paths.at(frame)} : std::nullopt};
-        const auto &transform = R.get<const Transform>(frame);
+        const auto transform = ToTransform(*LocalAffine(R, frame));
         const auto parent = ParentOrNull(R, frame);
         return {.Body = parent != state::Null && Paths.contains(parent) ? std::optional{Paths.at(parent)} : std::nullopt, .Position = transform.P, .Rotation = transform.R};
     }
@@ -2843,22 +2864,37 @@ struct Writer {
     }
 
     static void ConvertBranchPrim(Prim prim, KeptPrim &data, const Conversion &conversion) {
-        if (data.Properties.contains("xformOpOrder")) {
-            std::set<double> times;
-            std::erase_if(data.Properties, [&](const auto &entry) {
-                if (!entry.first.starts_with("xformOp:")) return false;
-                for (const auto &[time, _] : entry.second.Samples) times.insert(time);
-                return true;
-            });
-            const auto matrix = [&](Time t) {
-                const auto local = LocalTransform(prim, t);
-                return ScalarValue(Matrix4d{conversion.Transform(local ? local->Rows : Identity4)});
-            };
-            auto &op = data.Properties["xformOp:transform"];
-            op.TypeName = "matrix4d";
-            op.Default = matrix({});
-            for (const auto t : times) op.Samples.emplace(t, matrix(t));
-            data.Properties["xformOpOrder"].Default = Value{.Type = UsdStorageToken, .IsArray = true, .Texts = {"xformOp:transform"}};
+        if (auto order = data.Properties.find("xformOpOrder"); order != data.Properties.end() && order->second.Default) {
+            auto &names = order->second.Default->Texts;
+            decltype(data.Properties) converted;
+            std::map<std::string, std::string> mapped;
+            for (auto &token : names) {
+                const std::string prefix = token.starts_with("!invert!") ? "!invert!" : "";
+                const auto name = token.substr(prefix.size());
+                if (auto i = mapped.find(name); i != mapped.end()) {
+                    token = prefix + i->second;
+                    continue;
+                }
+                const auto attr = AttributeOf(prim, name);
+                if (!attr) continue;
+                auto source = ConvertedOp::From(conversion, name, TypeName(*attr));
+                if (!source) continue;
+                auto property = data.Properties.extract(name);
+                if (!property) continue;
+                auto &held = property.mapped();
+                std::vector<double> v;
+                const auto update = [&](Value &dst, Time t) {
+                    source->Read(conversion, *attr, t, v);
+                    if (!v.empty()) EncodeOp(source->Op, v, [&](const auto &x) { dst = ScalarValue(x); });
+                };
+                if (held.Default) update(*held.Default, {});
+                for (auto &[time, value] : held.Samples) update(value, time);
+                property.key() = "xformOp:" + source->Op.Name();
+                mapped.emplace(name, property.key());
+                token = prefix + property.key();
+                converted.insert(std::move(property));
+            }
+            data.Properties.merge(converted);
         }
         for (auto &[name, property] : data.Properties) {
             if (name != "points" && name != "normals" && name != "positions" && name != "primvars:normals" &&
@@ -2925,8 +2961,8 @@ struct Writer {
             const auto suffix = at.substr(path.size());
             changed[suffix].insert("xformOp");
             const auto site = Below(variant, suffix);
-            WriteTransform(site, state::Null, transform);
-            if (transform == Transform{}) PutArray<Token>(site, "xformOpOrder", "token[]", {}, true);
+            WriteTransform(site, state::Null, transform.Base, transform.Stack ? &*transform.Stack : nullptr, transform.Reset, transform.Clips);
+            if (!transform.Stack && !transform.Reset && transform.Clips.empty() && transform.Base == Transform{}) PutArray<Token>(site, "xformOpOrder", "token[]", {}, true);
         }
         for (const auto &[at, visible] : edits.Visibility) {
             if (!HasPrefix(at, path)) continue;
@@ -2952,7 +2988,8 @@ struct Writer {
             const auto owner = PrimAt(S, target_path);
             if (!owner) return std::unexpected{std::format("Cannot locate variant owner {} in the export", target_path)};
             auto selections = SourceSelections(R, sets, item);
-            const auto source = Open(file, true, selections);
+            const auto resolved = project::ResolveAsset(R, file);
+            const auto source = Open(resolved, true, selections);
             const auto root = source ? PrimAt(*source, path) : std::nullopt;
             if (!root || !std::ranges::contains(VariantSets(*root), item.Name))
                 return std::unexpected{std::format("Cannot export {} on {} without its source {}", item.Name, path, file.string())};
@@ -2994,7 +3031,7 @@ struct Writer {
             const VariantBranch empty;
             for (const auto &[choice, original_name] : definition.Variants) {
                 selections.back().Variant = original_name;
-                const auto stage = Open(file, true, selections);
+                const auto stage = Open(resolved, true, selections);
                 const auto at = stage ? PrimAt(*stage, path) : std::nullopt;
                 if (!at || VariantSelection(*at, item.Name) != selections.back().Variant)
                     return std::unexpected{std::format("Cannot compose {} = {} on {}", item.Name, choice, path)};
@@ -3006,7 +3043,8 @@ struct Writer {
                 const bool stored = instance && R.valid(edits.Prototype);
                 std::string branch_path;
                 if (instance) {
-                    branch_path = stored ? PrototypePaths.at(edits.Prototype) : selected ? prototype : UniquePath("/Prototypes", choice);
+                    branch_path = stored ? PrototypePaths.at(edits.Prototype) : selected ? prototype :
+                                                                                           UniquePath("/Prototypes", choice);
                     if (!selected && !stored) SetSpecifier(DefinePrim(S, branch_path, "Xform"), UsdSpecifierClass);
                     AddReference(variant, "", branch_path);
                 }

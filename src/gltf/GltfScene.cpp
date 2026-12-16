@@ -2140,7 +2140,7 @@ bool ImportAnimations(state::Registry &r, const fastgltf::Asset &asset, const Im
             }
             for (const auto &target : targets) {
                 if (target.Target.Count != n) continue;
-                AnimationChannel out{.Target = target.Target, .Interp = interp, .Times = times, .Values = values, .Rest = target.Rest};
+                AnimationChannel out{.Target = target.Target, .Interp = interp, .Times = {times.begin(), times.end()}, .Values = values, .Rest = target.Target.Component == state::Key<PosedLocal>() ? std::vector<float>{} : target.Rest};
                 if (target.BoneRest) ConvertBoneChannel(out, *target.BoneRest, true);
                 resolved.emplace_back(target.Entity, std::move(out));
             }

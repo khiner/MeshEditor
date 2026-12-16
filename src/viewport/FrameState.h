@@ -4,7 +4,7 @@
 #include "gpu/Transform.h"
 #include "state/Entity.h"
 #include "viewport/RenderView.h"
-#include "viewport/ViewportSchema.h"
+#include "viewport/ViewportInteractionState.h"
 
 using numeric::vec2;
 
@@ -39,12 +39,14 @@ struct BoxSelectDrag {
 // Execution inputs sampled at action boundaries, outside the editable action payload.
 struct ActionInputs {
     state::Entity Scene{state::Null};
-    float DeltaTime{}, PlaybackFrame{};
+    float DeltaTime{};
+    double PlaybackFrame{};
     int CurrentFrame{1};
     bool FixedFrameStep{};
     EventPass Pass{EventPass::Frame};
     vec2 FramebufferScale{1, 1};
     bool Staged{}; // The action applied as a step of an open gesture
+    std::optional<StartPivot> Pivot; // Retain the grab point when playback moves the selection during the drag.
     bool operator==(const ActionInputs &) const = default;
 };
 

@@ -1,9 +1,14 @@
 #include "action/View.h"
 #include "Field.h"
+#include "MoveTo.h"
 #include "TransformMath.h"
 #include "Variant.h"
 #include "action/Bone.h"
+#include "action/Errors.h"
 #include "action/Nodes.h"
+#include "animation/Clips.h"
+#include "animation/Evaluate.h"
+#include "animation/Keying.h"
 #include "armature/ArmatureComponents.h"
 #include "graph/Graph.h"
 #include "graph/NodeTheme.h"
@@ -12,8 +17,10 @@
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
 #include "selection/SelectionState.h"
+#include "timeline/Timeline.h"
 #include "timeline/TimelineTheme.h"
 #include "ui/InterfaceTheme.h"
+#include "viewport/FrameState.h"
 #include "viewport/GizmoDrag.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/ViewCameraOps.h"
@@ -29,6 +36,32 @@ namespace {
 const StartPivot &StartPivotOf(state::Registry &r) {
     if (const auto *pivot = r.try_get<const StartPivot>(state::Document)) return *pivot;
     return r.emplace<StartPivot>(state::Document, TransformPivot(r));
+}
+
+// Gizmo deltas are absolute from the grab. Reset just the edited locals, sampling animation at the live frame.
+void BeginLocalStep(state::Registry &r, state::Entity e, double seconds) {
+    const int frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+    auto *start = r.try_edit<StartLocal>(e);
+    if (!start) {
+        auto &s = r.emplace<StartLocal>(e);
+        s.Rest = r.get<const Transform>(e);
+        if (auto *stack = r.try_get<const TransformStack>(e)) s.Stack = *stack;
+        if (auto *edit = r.try_get<const UnkeyedPose>(e)) s.Pending = *edit;
+        s.Frame = frame;
+        return;
+    }
+    if (start->Frame != frame) start->Pending.reset();
+    r.replace_if_changed(e, start->Rest);
+    const auto restore = [&]<typename T>(const std::optional<T> &value) {
+        if (!value) r.remove<T>(e);
+        else if (r.stores<T>(e)) r.patch<T>(e, [&](T &v) { v = *value; });
+        else r.emplace<T>(e, *value);
+    };
+    restore(start->Stack);
+    restore(start->Pending);
+    if (auto *pose = r.try_edit<PosedLocal>(e)) {
+        if (auto v = animation::EvaluatePose(&start->Rest, ChannelsOf(animation::ActiveClip(r, e)), seconds, r.try_get<const UnkeyedPose>(e))) pose->Value = *v;
+    }
 }
 
 template<typename C> void PatchView(state::Registry &r, state::Entity viewport, auto &&fn) {
@@ -69,7 +102,7 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const EnterLookThroughCamera &a) {
                 const auto e = FindActiveEntity(r);
                 if (e == state::Null || !HasLens(r, e)) return;
-                const auto &wt = *WorldTransformOf(r, e);
+                const auto wt = ToTransform(*WorldTransformOf(r, e));
                 PatchView<ViewCameraState>(r, a.Viewport, [&](ViewCameraState &s) {
                     SetLookThrough(r, s, e);
                     s.Active.AnimateToLookThrough(wt.P, wt.R, 1.f);
@@ -78,7 +111,7 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const ExitLookThroughCamera &a) { PatchView<ViewCameraState>(r, a.Viewport, [](ViewCameraState &s) { ClearLookThrough(s); }); },
             [&](const SetLookThroughCamera &a) {
                 if (!HasLens(r, a.Entity) || !WorldTransformOf(r, a.Entity)) return;
-                const auto &wt = *WorldTransformOf(r, a.Entity);
+                const auto wt = ToTransform(*WorldTransformOf(r, a.Entity));
                 PatchView<ViewCameraState>(r, a.Viewport, [&](ViewCameraState &s) {
                     SetLookThrough(r, s, a.Entity);
                     s.Active = ViewCamera{wt.P, wt.R, *LensOf(r, a.Entity)};
@@ -112,90 +145,145 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const SetViewCameraTarget &a) { PatchCameraStopped(r, a.Viewport, [&](ViewCamera &c) { c.Target = a.Target; }); },
             [&](const SetViewCameraLens &a) { PatchCameraStopped(r, a.Viewport, [&](ViewCamera &c) { c.Data = a.Data; }); },
             [&](const SetViewCameraTargetDirection &a) { PatchCamera(r, a.Viewport, [&](ViewCamera &c) { c.SetTargetDirection(a.Direction); }); },
-            [&](const TransformSelection &a) {
+            [&](const MoveOp &a) {
+                r.patch<TransformStack>(a.Entity, [&](auto &stack) {
+                    MoveTo(stack.Order.begin() + a.From, stack.Order.begin() + a.To);
+                });
+            },
+            [&](const RenameOp &a) {
+                const auto &s = r.get<const TransformStack>(a.Entity);
+                if (a.Index >= s.Order.size()) return;
+                const auto &op = s.At(s.Order[a.Index]);
+                const auto &name = a.Name;
+                if (s.Contains(op.Kind, name)) return;
+                for (auto part : name | std::views::split(':')) {
+                    if (part.empty() || std::isdigit(uint8_t(part.front()))) return;
+                    if (!std::ranges::all_of(part, [](unsigned char c) { return std::isalnum(c) || c == '_'; })) return;
+                }
+                r.patch<TransformStack>(a.Entity, [&](auto &stack) { stack.At(s.Order[a.Index]).Suffix = name; });
+            },
+            [&](const EditOp &a) {
+                const auto e = a.Entity;
+                using enum EditOp::Command;
+                if (a.What == Reset) {
+                    if (r.all_of<ResetTransform>(e)) r.remove<ResetTransform>(e);
+                    else r.emplace<ResetTransform>(e);
+                    return;
+                }
+                if (a.What == Value) {
+                    SetOpValue(r, e, a.Index, a.Data);
+                    return;
+                }
+                auto &s = r.get_or_emplace<TransformStack>(e);
+                const auto i = a.Index;
+                auto &order = s.Order;
+                if (a.What == Add || a.What == Pivot) {
+                    if (a.What == Pivot) {
+                        const bool translated = !order.empty() && s.At(order.front()).Kind == OpKind::Translate;
+                        const auto index = s.Insert(translated ? 1 : 0, OpKind::Translate, "pivot");
+                        order.push_back({index, true});
+                    } else {
+                        const bool pivot = !order.empty() && order.back().Inverse && s.At(order.back()).Kind == OpKind::Translate && s.Paired(order.back());
+                        s.Insert(order.size() - pivot, a.Kind);
+                    }
+                } else if (i < order.size()) {
+                    const auto ref = order[i];
+                    auto &op = s.At(ref);
+                    if (a.What == EulerOrder && HasEulerOrder(op.Kind) && HasEulerOrder(a.Kind)) {
+                        if (!s.Contains(a.Kind, op.Suffix)) op.Kind = a.Kind;
+                    } else if (a.What == Inverse) {
+                        if (!s.Paired(ref)) order.push_back({ref.Index, !ref.Inverse});
+                    } else if (a.What == Remove || a.What == RemovePair) {
+                        if (a.What == RemovePair) std::erase_if(order, [&](auto o) { return o.Index == ref.Index; });
+                        else order.erase(order.begin() + i);
+                        if (!std::ranges::contains(order, ref.Index, &OpRef::Index)) {
+                            ClearOpEdit(r, e, op.Id);
+                            ::animation::RemoveTransformChannels(r, e, op.Id);
+                            s.Values.erase(s.Values.begin() + ref.Index);
+                            for (auto &o : order)
+                                if (o.Index > ref.Index) --o.Index;
+                        }
+                    }
+                }
+                if (order.empty()) r.remove<TransformStack>(e);
+                else r.patch<TransformStack>(e);
+            },
+            [&]<class A>(const A &a)
+                requires(std::same_as<A, TransformSelection> || std::same_as<A, RotateSelection>)
+            {
                 const bool bone_edit_mode = IsBoneEditMode(r);
                 const auto &root_selected = r.get<const TransformRoots>(state::Document).Roots;
 
                 const auto &pivot = StartPivotOf(r);
-                const auto &td = a.Delta;
-                const PendingTransform pending{pivot.P, pivot.R, td};
+                Transform td;
+                if constexpr (std::same_as<A, TransformSelection>) td = a.Delta;
+                else td.R = AngleAxis(a.Angle, a.Axis);
+                const auto seconds = ::animation::CurrentSeconds(r);
+                const auto basis = ToMat3(pivot.R), rotation = ToMat3(td.R);
+                const auto linear = td.S == vec3{1} ? rotation : rotation * basis * ToAffine(Transform{.S = td.S}).Linear * Transpose(basis);
+                const Affine motion{linear, td.P + pivot.P - linear * pivot.P};
 
                 std::vector<std::pair<state::Entity, Transform>> locals;
-                std::vector<std::pair<state::Entity, float>> bone_scales;
                 const auto make_local = [&](state::Entity e, const Transform &world, const Transform &pd) {
                     Transform local{.P = Conjugate(pd.R) * ((world.P - pd.P) / pd.S), .R = Conjugate(pd.R) * world.R, .S = r.all_of<ScaleLocked>(e) ? ComposedLocal(r, e)->S : world.S / pd.S};
                     locals.emplace_back(e, local);
                 };
-                // Use the current world transform until the first drag frame records StartTransform.
-                const auto get_start = [&](state::Entity e) -> std::pair<Transform, Transform> {
-                    if (const auto *st = r.try_get<const StartTransform>(e)) return {st->T, st->ParentDelta};
-                    return {*WorldTransformOf(r, e), ToTransform(GetParentDelta(r, e))};
+                const auto move_bone_point = [&](vec3 p) {
+                    return td.P + pivot.P + Rotate(td.R, pivot.R * (Conjugate(pivot.R) * (p - pivot.P) * td.S));
                 };
-                const auto get_start_bone_length = [&](state::Entity e) -> std::optional<float> {
-                    if (const auto *sbl = r.try_get<const StartBoneLength>(e)) return sbl->Value;
-                    if (const auto *ds = r.try_get<const BoneDisplayScale>(e)) return ds->Value;
-                    return std::nullopt;
-                };
-
-                const auto rot = pivot.R, rT = Conjugate(rot);
                 for (const auto e : root_selected) {
-                    const auto [ts_e, start_pd] = get_start(e);
-
-                    if (bone_edit_mode) {
-                        // Convert to local coordinates with the current parent transform because earlier iterations may have moved it.
-                        const auto pd = ToTransform(GetParentDelta(r, e));
-                        const auto sbl = get_start_bone_length(e);
-                        const auto *parts = r.try_get<BoneSelection>(e);
-                        if (sbl && parts) {
-                            const bool tip_only = parts->Tip && !parts->Root && !parts->Body;
-                            const bool root_only = parts->Root && !parts->Tip && !parts->Body;
-                            if (tip_only || root_only) {
-                                const auto transform_point = [&](vec3 p) { return td.P + pivot.P + Rotate(td.R, rot * (rT * (p - pivot.P) * td.S)); };
-
-                                const float bone_length = *sbl;
-                                const auto start_head = ts_e.P;
-                                const auto start_tail = start_head + Rotate(ts_e.R, vec3{0, bone_length, 0});
-                                const auto new_head = tip_only ? start_head : transform_point(start_head);
-                                const auto new_tail = root_only ? start_tail : transform_point(start_tail);
-                                const auto dir = new_tail - new_head;
-                                const auto new_length = Length(dir);
-                                constexpr float eps = 1e-6f;
-                                const auto new_world_rot = new_length > eps ? Rotation(Normalize(Rotate(ts_e.R, vec3{0, 1, 0})), dir / new_length) * ts_e.R : ts_e.R;
-                                bone_scales.emplace_back(e, std::max(new_length, eps));
-                                make_local(e, {new_head, new_world_rot, ts_e.S}, pd);
-                                continue;
-                            }
+                    if (!bone_edit_mode && !r.all_of<BoneDelta>(e)) {
+                        if (r.Resources.get<FrameState>().GestureOpen) BeginLocalStep(r, e, seconds);
+                        const auto parent = ParentWorld(r, e);
+                        if (!Invertible(parent)) {
+                            action::Fail(r, "Cannot solve a world transform under a collapsed parent. Edit the local operation directly.");
+                            continue;
                         }
-
-                        const auto offset = ts_e.P - pivot.P;
-                        make_local(e, {td.P + pivot.P + Rotate(td.R, rot * (rT * offset * td.S)), Normalize(td.R * ts_e.R), ts_e.S}, pd);
+                        const auto inverse = Inverse(parent);
+                        vec3 turn{};
+                        if constexpr (std::same_as<A, RotateSelection>) {
+                            turn = Normalize(inverse.Linear * a.Axis) * (Determinant(parent.Linear) < 0 ? -a.Angle : a.Angle);
+                        }
+                        auto delta = motion;
+                        if (r.all_of<ScaleLocked>(e)) {
+                            const auto x = TransformPoint(parent, LocalAffine(r, e)->P);
+                            delta.Linear = rotation;
+                            delta.P += (linear - delta.Linear) * x;
+                        }
+                        const auto correction = linear == mat3{1.f} ? Affine{mat3{1.f}, inverse.Linear * td.P} : inverse * delta * parent;
+                        OffsetLocal(r, e, correction, seconds, turn);
                         continue;
                     }
-
-                    const bool frozen = r.all_of<ScaleLocked>(e);
-                    make_local(e, pending.ApplyTo(ts_e, frozen), start_pd);
-                }
-
-                // Capture all start transforms before patching any target.
-                for (const auto &[e, _] : locals) {
-                    if (r.all_of<StartTransform>(e)) continue;
-                    r.emplace<StartTransform>(e, *WorldTransformOf(r, e), ToTransform(GetParentDelta(r, e)));
-                    if (const auto *delta = r.try_get<const BoneDelta>(e)) r.emplace<StartBoneDelta>(e, delta->Value);
-                }
-                for (const auto &[e, _] : bone_scales) {
-                    if (!r.all_of<StartBoneLength>(e)) {
-                        if (const auto *ds = r.try_get<BoneDisplayScale>(e)) r.emplace<StartBoneLength>(e, ds->Value);
+                    // Capture the displayed bone and its unconstrained delta before committing the batch.
+                    const auto *start = r.try_get<const StartBone>(e);
+                    if (!start) start = &r.emplace<StartBone>(e, ToTransform(*WorldTransformOf(r, e)), ToTransform(ParentWorld(r, e)), r.get<const BoneDelta>(e).Value, r.get<const BoneDisplayScale>(e).Value);
+                    const auto &ts_e = start->World;
+                    const auto pd = bone_edit_mode ? ToTransform(ParentWorld(r, e)) : start->Parent;
+                    if (bone_edit_mode) {
+                        const auto &parts = r.get<const BoneSelection>(e);
+                        if (!parts.Body && parts.Tip != parts.Root) {
+                            const float bone_length = start->Length;
+                            const auto start_head = ts_e.P;
+                            const auto start_tail = start_head + Rotate(ts_e.R, vec3{0, bone_length, 0});
+                            const auto new_head = parts.Tip ? start_head : move_bone_point(start_head);
+                            const auto new_tail = parts.Root ? start_tail : move_bone_point(start_tail);
+                            const auto dir = new_tail - new_head;
+                            const auto new_length = Length(dir);
+                            constexpr float eps = 1e-6f;
+                            const auto new_world_rot = new_length > eps ? Rotation(Normalize(Rotate(ts_e.R, vec3{0, 1, 0})), dir / new_length) * ts_e.R : ts_e.R;
+                            r.store<BoneDisplayScale>(e, std::max(new_length, eps));
+                            make_local(e, {new_head, new_world_rot, ts_e.S}, pd);
+                            continue;
+                        }
                     }
+                    const bool frozen = !bone_edit_mode && r.all_of<ScaleLocked>(e);
+                    const auto position = frozen ? td.P + pivot.P + Rotate(td.R, ts_e.P - pivot.P) : move_bone_point(ts_e.P);
+                    make_local(e, {position, Normalize(td.R * ts_e.R), bone_edit_mode || frozen ? ts_e.S : td.S * ts_e.S}, pd);
                 }
-                CommitEditedLocals(r, locals);
-                for (const auto &[e, length] : bone_scales) r.emplace_or_replace<BoneDisplayScale>(e, length);
+
+                if (!locals.empty()) CommitEditedLocals(r, locals);
             },
             [&](const TransformElements &a) {
-                for (const auto &[_, object_entity] : r.get<const EditPrimaries>(state::Document).Transformable) {
-                    if (!r.all_of<StartTransform>(object_entity)) {
-                        r.emplace<StartTransform>(object_entity, *WorldTransformOf(r, object_entity), ToTransform(GetParentDelta(r, object_entity)));
-                    }
-                }
                 const auto &pivot = StartPivotOf(r);
                 const auto &primaries = r.get<const EditPrimaries>(state::Document).Transformable;
                 if (a.Delta != Transform{}) {
@@ -205,7 +293,7 @@ void Apply(state::Registry &r, const Action &action) {
                         if (const auto staged = nodes::StagedResultNode(r, mesh_entity, graph::KindOf<graph::Extrude>); staged != state::Null && a.Delta.R == quat{1.f, 0.f, 0.f, 0.f} && a.Delta.S == vec3{1.f}) {
                             const auto frame = *WorldTransformOf(r, primary->second);
                             r.patch<graph::Extrude>(staged, [&](auto &p) {
-                                p.Offset = (Conjugate(frame.R) * a.Delta.P) / frame.S;
+                                p.Offset = Inverse(frame.Linear) * a.Delta.P;
                                 p.OffsetScale = 1.f;
                                 p.AlongNormals = false;
                             });
@@ -221,7 +309,7 @@ void Apply(state::Registry &r, const Action &action) {
                         r.emplace<graph::StagedNode>(node);
                     }
                 }
-                r.emplace_or_replace<PendingTransform>(state::Document, pivot.P, pivot.R, a.Delta);
+                r.emplace_or_replace<PendingTransform>(state::Document, a.Delta.P);
             },
             [&](const SetActiveTool &a) {
                 using Tool = SetActiveTool::Tool;
@@ -238,19 +326,7 @@ void Apply(state::Registry &r, const Action &action) {
                 }
             },
             [&](const LatchTransform &a) {
-                // Preserve StartTransform and StartBoneLength across latched transform changes.
-                r.remove<PendingTransform>(state::Document);
-                std::vector<std::pair<state::Entity, Transform>> starts;
-                for (const auto [e, st] : r.view<const StartTransform>().each()) {
-                    const auto *current = ComposedLocal(r, e);
-                    if (!current) continue;
-                    const auto &pd = st.ParentDelta;
-                    starts.emplace_back(e, Transform{.P = Conjugate(pd.R) * ((st.T.P - pd.P) / pd.S), .R = Conjugate(pd.R) * st.T.R, .S = r.all_of<ScaleLocked>(e) ? current->S : st.T.S / pd.S});
-                }
-                CommitEditedLocals(r, starts);
-                for (const auto [e, sbl] : r.view<const StartBoneLength>().each()) {
-                    r.emplace_or_replace<BoneDisplayScale>(e, sbl.Value);
-                }
+                // Phase::Cancel has already restored the gesture base.
                 r.emplace_or_replace<StartScreenTransform>(state::Document, a.Value);
             },
             [&](const SetViewportShading &a) {
@@ -265,8 +341,8 @@ void Apply(state::Registry &r, const Action &action) {
                     else d.XRaySolid = !d.XRaySolid;
                 });
             },
-        },
-        action
+            },
+            action
     );
 }
 } // namespace action::view

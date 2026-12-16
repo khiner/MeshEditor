@@ -571,7 +571,7 @@ void ReadPhysics(const Stage &stage, const Conversion &conversion, std::span<con
         if (!folded[c]) continue;
         auto &collider = scene.Physics.Colliders[c];
         auto &guide = scene.Nodes[collider.Node];
-        const auto local = guide.Ops.value_or(ToTransform(guide.Transform));
+        const auto local = guide.Local.Stack ? ToTransform(guide.Transform) : guide.Local.Base;
         auto *box = std::get_if<physics::Box>(&collider.Shape);
         const auto *mesh = std::get_if<uint32_t>(&guide.Content);
         if (guide.Parent == NoIndex || collider.Rotation || bool(mesh) != IsMeshBackedShape(collider.Shape) || local.R != quat{1, 0, 0, 0} || (!box && local.S != vec3{1})) continue;

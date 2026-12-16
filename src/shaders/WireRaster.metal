@@ -1,9 +1,9 @@
 #pragma once
 // Each byte contains one coverage class.
 // Integer maxima make crossing wires deterministic.
-#include "gpu/WireCoverage.h"
 #include "MeshletEditGeometry.metal"
 #include "OverlayOcclusion.metal"
+#include "gpu/WireCoverage.h"
 #include "gpu/WireRasterPushConstants.h"
 
 // Four 8-bit coverage maxima share one word.
@@ -49,7 +49,8 @@ inline bool WireClip(thread float4 &a, thread float4 &b, float2 guard) {
         if (pa[i] < 0.0f) lo = max(lo, pa[i] / (pa[i] - pb[i]));
         if (pb[i] < 0.0f) hi = min(hi, pa[i] / (pa[i] - pb[i]));
     }
-    a = mix(p, q, lo); b = mix(p, q, hi);
+    a = mix(p, q, lo);
+    b = mix(p, q, hi);
     return lo <= hi && a.w > 0.0f && b.w > 0.0f;
 }
 
@@ -122,7 +123,7 @@ kernel void WireRasterKernel(
         if (!span.Stencil.Valid || EditElementHidden(scene, work.Draw, Element::Vertex, v)) return;
         const auto world = MeshletWorld(scene, work.Draw);
         const auto project = [&](float3 p) {
-            return scene.ViewProj() * float4(apply_object_pending_transform(scene, work.Draw, trs_transform_point(world, p)), 1);
+            return scene.ViewProj() * float4(TransformPoint(world, p), 1);
         };
         const auto h = span.Position;
         float4 a = project(h.A);
@@ -133,8 +134,7 @@ kernel void WireRasterKernel(
             return;
         }
         const uint next = span.Basis == PointBasis::Bezier ? span.Stencil.D : span.Stencil.C;
-        const auto scale = abs(float3(world.S));
-        const uint steps = SpanSteps(span, max(1.e-8f, abs(view.ScreenPixelScale) * a.w * .2f / max(scale.x, max(scale.y, scale.z))));
+        const uint steps = SpanSteps(span, max(1.e-8f, abs(view.ScreenPixelScale) * a.w * .2f / MaxStretch(world)));
         for (uint i = 1; i <= steps; ++i) {
             const float4 b = project(EvaluateHull(h, float(i) / steps));
             raster({a, b, InvalidOffset, v, next});

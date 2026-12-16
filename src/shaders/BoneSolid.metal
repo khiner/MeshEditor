@@ -7,9 +7,9 @@
 inline BoneSolidVaryings BoneSolidMeshVertexAt(const thread Scene &scene, DrawData draw, uint vertex_id) {
     const uint idx = scene.ExtrasVertex(draw, vertex_id);
     const Vertex vert = scene.Vertices(draw.VertexSlot)[scene.VertexAddress(draw, idx)];
-    const Transform world = scene.Models(draw.ModelSlot)[draw.FirstInstance];
+    const Affine world = scene.Models(draw.ModelSlot)[draw.FirstInstance];
 
-    const float4x4 M = trs_to_mat4(world);
+    const float4x4 M = ToMatrix(world);
     const float3 world_pos = (M * float4(float3(vert.Position), 1.0f)).xyz;
     const float3x3 M3 = float3x3(M[0].xyz, M[1].xyz, M[2].xyz);
     const float3 view_normal = scene.View.ViewRotation.Unpack() * normalize(M3 * scene.GetVertexNormal(draw, idx));

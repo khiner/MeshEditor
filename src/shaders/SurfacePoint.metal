@@ -91,8 +91,8 @@ inline void WeightedSurfacePoint(const thread SurfaceCorners &corners, const thr
 
 inline void ParticleFields(const thread Scene &scene, DrawData draw, uint v, float t, float3 position, float3 normal, float4 color, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors) {
     const auto world = MeshletWorld(scene, draw);
-    p.Position = trs_inverse_transform_point(world, position);
-    p.Normal = normalize(quat_rotate(quat_conjugate(float4(world.R)), normal) * float3(world.S));
+    p.Position = InverseTransformPoint(world, position);
+    p.Normal = normalize(transpose(world.Linear.Unpack()) * normal);
     p.Color = color;
     const auto span = ReadPoint(scene, draw, v);
     const auto h = span.Position;
@@ -119,7 +119,7 @@ inline void PixelSurfacePoint(const thread Scene &scene, const thread ResolvedVi
     const MeshletRecord meshlet = resolved.Meshlet;
     const bool coarse = MeshletCoarse(meshlet);
     const MeshletTriangleCorners triangle = ResolveMeshletCorners(scene, draw, resolved.Payloads, meshlet, resolved.Triangle, resolved.LocalTriangle);
-    const Transform world = MeshletWorld(scene, draw);
+    const Affine world = MeshletWorld(scene, draw);
     uint sets = 0u;
     for (uint s = 0u; s < 4u; ++s) sets |= uint(draw.CornerUvs[s].Slot != InvalidSlot) << s;
     float4 clip[3];

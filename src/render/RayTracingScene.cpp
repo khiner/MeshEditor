@@ -1,16 +1,17 @@
 #include "render/RayTracingScene.h"
 #include "Profile.h"
+#include "TransformMath.h"
 #include "armature/ArmatureComponents.h"
 #include "gpu/RayEnvironment.h"
 #include "gpu/RayTracingRecord.h"
 #include "mesh/MeshStore.h"
 #include "metal/MetalCpp.h"
-#include "numeric/MatrixMath.h"
 #include "render/GpuBufferOps.h"
 #include "render/ObjectGeometry.h"
 #include "render/Pipelines.h"
 #include "state/Registry.h"
 #include <Metal/MTL4AccelerationStructure.hpp>
+#include <bit>
 #include <map>
 #include <set>
 
@@ -228,7 +229,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     std::vector<uint32_t> position_blocks;
 
     if (pose) out.PoseSnapshotValid = false;
-    const auto transforms = (pose ? pose->Transforms : buffers.Instances.TransformBuffer).GetSpan<Transform>();
+    const auto transforms = (pose ? pose->Transforms : buffers.Instances.TransformBuffer).GetSpan<Affine>();
     const auto meshRecords = meshes.Arenas().Render.MeshRecords.Buffer.GetSpan<MeshRecord>();
     const auto slots = states.empty() ? std::span<const uint32_t>{} : buffers.GpuInstanceSlots.GetSpan<uint32_t>();
     std::vector<MTL::IndirectAccelerationStructureInstanceDescriptor> native;
@@ -379,18 +380,9 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
             history_invalid |= held == out.Versions.end() || held->second.second != cached.HistoryVersion;
         }
         const auto &transform = transforms[slot];
-        const auto rotation = numeric::ToMat3(transform.R);
-        const bool pending = view.IsTransforming && view.InteractionMode != InteractionMode::Edit && (states[slot] & 1u);
-        const auto delta_rotation = numeric::ToMat3(view.PendingRotation);
-        const auto delta = [&](vec3 p) { return delta_rotation * (view.PendingScale * p); };
+        if (!Invertible(transform)) continue;
         MTL::IndirectAccelerationStructureInstanceDescriptor descriptor{};
-        for (uint32_t c = 0; c < 3; ++c) {
-            vec3 axis = rotation[c] * transform.S[c];
-            if (pending) axis = delta(axis);
-            descriptor.transformationMatrix.columns[c] = {axis.x, axis.y, axis.z};
-        }
-        const vec3 translation = pending ? view.PendingPivot + delta(transform.P - view.PendingPivot) + view.PendingTranslation : transform.P;
-        descriptor.transformationMatrix.columns[3] = {translation.x, translation.y, translation.z};
+        descriptor.transformationMatrix = std::bit_cast<decltype(descriptor.transformationMatrix)>(transform);
         uint32_t volume_material = InvalidOffset;
         for (const auto index : meshes.Arenas().PrimitiveMaterials.Get(record->PrimitiveMaterials)) {
             const auto &material = materials[index];

@@ -38,12 +38,11 @@ struct StageTime {
     double Start, End, TimeCodesPerSecond, FramesPerSecond;
     bool HasRange{}; // Includes an explicitly authored single frame.
 
-    float Seconds(double time) const { return float((time - Start) / TimeCodesPerSecond); }
+    double Seconds(double time) const { return (time - Start) / TimeCodesPerSecond; }
 };
 StageTime TimeOf(const Stage &);
 
-// Include splines varying over the stage range.
-bool HasTimeSamplesOrSpline(Attribute, const StageTime &);
+bool HasTimeSamplesOrSpline(Attribute);
 
 // Merge sample times and include each stage frame for splines, setting resampled.
 std::vector<double> SampleTimes(std::span<const std::optional<Attribute>>, const StageTime &, bool &resampled);

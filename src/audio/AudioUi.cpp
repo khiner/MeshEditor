@@ -20,6 +20,7 @@
 #include "selection/SelectionComponents.h"
 #include "ui/ChoiceCombo.h"
 #include "ui/FieldEdit.h"
+#include "ui/InterfaceUi.h"
 #include "viewport/InteractionComponents.h"
 
 #include <format>
@@ -175,27 +176,25 @@ void DrawModalModelSettings(
         ui::DrawFields<TetConfig, &TetConfig::Holes>(tet);
         solve.Draw<&SurfaceSolveConfig::SurfaceSimplificationRatio>();
         if (settings.Solve.Tetrahedralization.Refinement == fastfem::TetRefinement::QualityAndResolution) solve.Draw<&SurfaceSolveConfig::Resolution>();
-        tet.Draw<&TetConfig::Holes>([](const char *label, std::vector<dvec3> &holes) {
-            BeginGroup();
+        tet.Run<&TetConfig::Holes>([](std::vector<dvec3> &holes) {
+            constexpr auto &spec = field::SpecOf<&TetConfig::Holes>;
             bool changed = false;
+            std::optional<size_t> removed;
             for (size_t i = 0; i < holes.size(); ++i) {
                 PushID(int(i));
-                changed |= InputScalarN(label, ImGuiDataType_Double, &holes[i].x, 3);
+                changed |= InputScalarN(spec.Label, ImGuiDataType_Double, &holes[i].x, 3);
+                ui::Describe(spec.Label, spec.Help);
                 SameLine();
-                if (Button("Remove")) {
-                    holes.erase(holes.begin() + i);
-                    changed = true;
-                    PopID();
-                    break;
-                }
+                if (ui::RemoveButton("Remove hole seed", "Remove this point from the list of holes for tetrahedralization.")) removed = i;
                 PopID();
             }
+            if (removed) holes.erase(holes.begin() + *removed);
             if (Button("Add hole seed")) {
                 holes.emplace_back();
                 changed = true;
             }
-            EndGroup();
-            return changed;
+            ui::Describe("Add hole seed", spec.Help);
+            return changed || removed;
         });
     } else {
         ui::DrawFields<SurfaceSolveConfig, &SurfaceSolveConfig::Modal, &SurfaceSolveConfig::Tetrahedralization, &SurfaceSolveConfig::SurfaceSimplificationRatio>(solve);

@@ -16,7 +16,7 @@ using ComputeDriver = Driver<ComputePipeline>;
 struct PositionOperationTarget {
     uint32_t StoreId;
     SelectionSource Selection, Excluded;
-    Transform World{};
+    Affine World{};
     uint32_t Reference{InvalidOffset};
     // Ignore Selection and include all elements.
     bool Every{};

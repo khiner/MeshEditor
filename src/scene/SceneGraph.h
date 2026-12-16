@@ -4,9 +4,14 @@
 #include "state/Registry.h"
 
 struct SceneMembership;
+enum class LocalPose { Evaluated,
+                       Authored };
+std::optional<Affine> LocalAffine(const state::Registry &, state::Entity, LocalPose = LocalPose::Evaluated);
+state::Entity TransformParent(const state::Registry &, state::Entity);
+void OffsetLocal(state::Registry &, state::Entity, const Affine &, double seconds = 0, vec3 turn = {}, bool keepWorld = false);
 
 // Compose a sampled placement block directly into a render pose, leaving live transforms untouched.
-void ComposePlacementPose(state::Registry &, state::Entity object, std::span<const Transform> placements, std::span<Transform> output);
+void ComposePlacementPose(state::Registry &, state::Entity object, std::span<const Transform> placements, std::span<Affine> output);
 
 struct SceneParent {
     state::Entity Parent;
@@ -48,8 +53,7 @@ struct Children {
 // Return depth-first indices by entity or UINT32_MAX for unlinked entities.
 std::vector<uint32_t> SceneOrder(const state::Registry &);
 
-mat4 GetParentDelta(const state::Registry &, state::Entity);
-Transform ComposeUnder(const mat4 *parent_world, const Transform &local);
+Affine ParentWorld(const state::Registry &, state::Entity);
 
 state::Entity ParentOrNull(const state::Registry &, state::Entity);
 
@@ -65,13 +69,13 @@ state::Entity FindAncestorIf(const state::Registry &r, state::Entity e, auto &&p
 }
 
 // Prefer the evaluated pose to the authored Transform.
-const Transform *ComposedLocal(const state::Registry &, state::Entity);
+const Transform *ComposedLocal(const state::Registry &, state::Entity, LocalPose = LocalPose::Evaluated);
 // Require a Transform and write actively animated components to UnkeyedPose and other components to Transform.
 void CommitEditedLocal(state::Registry &, state::Entity, const Transform &edited);
 
 // Use the node itself, an ancestor or null for world space as the reference frame.
 // Require world space for owned nodes with published transforms and sort owned entities by index.
-Transform ComposeTransform(const state::Registry &, state::Entity, state::Entity frame, std::span<const state::Entity> owned);
+Affine ComposeTransform(const state::Registry &, state::Entity, state::Entity frame, std::span<const state::Entity> owned, LocalPose = LocalPose::Evaluated);
 
 // Include local, parent and slot changes in roots and put placed non-bones in `placed_roots` across all placements.
 // Sort owned and held entities by index, skip owned subtrees and update held roots without their descendants.

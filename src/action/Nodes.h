@@ -116,7 +116,7 @@ struct RenamePort {
 struct MovePort {
     state::Entity Subgraph;
     uint16_t Port;
-    uint16_t BeforePort;
+    uint16_t TargetPort;
 };
 struct RemovePort {
     state::Entity Subgraph;

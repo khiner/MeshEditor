@@ -1,14 +1,16 @@
 #pragma once
 
-struct StartTransform {
-    Transform T;
-    Transform ParentDelta;
+#include "scene/TransformStack.h"
+
+// A drag replaces the previous delta on its selected roots. Clips stay live during playback.
+struct StartLocal {
+    Transform Rest;
+    std::optional<TransformStack> Stack;
+    std::optional<UnkeyedPose> Pending;
+    int Frame;
 };
 
-struct StartBoneLength {
-    float Value;
-};
-
-struct StartBoneDelta {
-    Transform Value;
+struct StartBone {
+    Transform World, Parent, Delta;
+    float Length;
 };

@@ -50,13 +50,13 @@ inline constexpr TypeId PhysicsCount = 24;
 inline constexpr TypeId GraphCount = 90;
 inline constexpr TypeId ProjectCount = 2;
 inline constexpr TypeId RenderCount = 42;
-inline constexpr TypeId SceneCount = 22; // Scene domain and the root camera and path types
+inline constexpr TypeId SceneCount = 25; // Scene domain and the root camera and path types
 inline constexpr TypeId SelectionCount = 14;
 inline constexpr TypeId SnapshotCount = 1;
 inline constexpr TypeId TimelineCount = 7;
 inline constexpr TypeId UiCount = 1;
 inline constexpr TypeId UsdCount = 3;
-inline constexpr TypeId ViewportCount = 33; // Viewport domain and the root event, panel and main types
+inline constexpr TypeId ViewportCount = 32; // Viewport domain and the root event, panel and main types
 
 inline constexpr TypeId ActionBase = 0;
 inline constexpr TypeId AnimationBase = ActionBase + ActionCount;

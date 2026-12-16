@@ -89,11 +89,8 @@ Mapping MappingOf(Prim prim) {
     m.Imageable = IsSchema(prim, "Imageable");
     const bool gprim = IsSchema(prim, "Gprim");
     m.Primvars = m.Imageable && (!gprim || IsSchema(prim, "PointBased"));
-    if (const auto order = AttributeOf(prim, "xformOpOrder")) {
-        if (auto ops = GetArray<Token>(*order)) {
-            for (auto &op : *ops) m.Ops.push_back(std::move(op.Text));
-        }
-    }
+    if (const auto ops = GetArray<Token>(prim, "xformOpOrder"))
+        for (const auto &op : EffectiveOrder(*ops)) m.Ops.emplace_back(OpProperty(op));
     const auto add = [&](Names names) { m.Lists.push_back(names); };
     if (gprim) add(GprimNames);
     const auto found = std::ranges::find(TypeNames, type, &std::pair<std::string_view, Names>::first);

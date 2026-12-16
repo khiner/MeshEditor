@@ -76,6 +76,7 @@ std::optional<std::string> BakeConflict(const state::Registry &, state::Entity m
 struct SaveOptions {
     // Reuse materials and textures across meshes with identical baked inputs.
     std::span<const graph::BakedMaterial> Baked{};
+    std::vector<std::string> *Warnings{};
 };
 
 // A failed load preserves the scene.

@@ -12,10 +12,12 @@ template<typename... C> inline constexpr ExcludeList<C...> Exclude{};
 // Views may include inherited values, require stored values or restrict stored values to document entities.
 enum class Listing : uint8_t { Shown,
                                Stored,
-                               Documents };
+                               Documents,
+                               Placements };
 template<Listing L> struct ListingTag {};
 inline constexpr ListingTag<Listing::Stored> Stored{};
 inline constexpr ListingTag<Listing::Documents> Documents{};
+inline constexpr ListingTag<Listing::Placements> Placements{};
 template<typename R, typename Ex, Listing L, typename... C> struct View;
 
 // Intersect required component masks and subtract exclusions per page.
@@ -33,10 +35,11 @@ struct View<R, ExcludeList<X...>, L, C...> : std::ranges::view_interface<View<R,
     template<typename T, bool Shows> uint64_t Occupied(uint32_t word) const { return table<T>().occupied(word) | (Shows ? table<T>().Showing.occupied(word) : 0u); }
     template<typename T, bool Shows> uint32_t Slots(uint32_t page) const { return table<T>().mask(page) | (Shows ? table<T>().Showing.mask(page) : 0u); }
     uint32_t pages() const { return std::min({Pages<C, ListedShowing<C>>()...}); }
-    uint64_t occupied(uint32_t word) const { return (Occupied<C, ListedShowing<C>>(word) & ...) & (L == Listing::Documents ? DocumentPages : ~uint64_t{0}); }
+    uint64_t occupied(uint32_t word) const { return (Occupied<C, ListedShowing<C>>(word) & ...) & (L == Listing::Placements ? ~DocumentPages : L == Listing::Documents ? DocumentPages :
+                                                                                                                                                                         ~uint64_t{0}); }
     uint32_t mask(uint32_t page) const {
-        if constexpr (L == Listing::Documents) {
-            if (IsDerivedIndex(page * Table::PageCount)) return 0u;
+        if constexpr (L == Listing::Documents || L == Listing::Placements) {
+            if (IsDerivedIndex(page * Table::PageCount) != (L == Listing::Placements)) return 0u;
         }
         return (Slots<C, ListedShowing<C>>(page) & ...) & ~(0u | ... | Slots<X, Shown<std::remove_const_t<X>>>(page));
     }
@@ -53,7 +56,7 @@ struct View<R, ExcludeList<X...>, L, C...> : std::ranges::view_interface<View<R,
     Iterator begin() const { return Iterator::Begin(*this); }
     Iterator end() const { return {*this, Iterator::End, 0}; }
     // Use the table directly for one component without exclusions except in document-only views.
-    static constexpr bool Direct = sizeof...(C) == 1 && sizeof...(X) == 0 && L != Listing::Documents;
+    static constexpr bool Direct = sizeof...(C) == 1 && sizeof...(X) == 0 && (L == Listing::Shown || L == Listing::Stored);
     bool empty() const {
         if constexpr (Direct) return table<Driver>().empty() && (!ListedShowing<Driver> || table<Driver>().Showing.empty());
         else return begin() == end();

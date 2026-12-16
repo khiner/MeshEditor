@@ -12,14 +12,15 @@ struct AreaEmitter {
 };
 
 // EEVEE eevee_light.cc prepares world emitter axes and shape radiance once per light.
-inline PreparedAreaLight PrepareAreaLight(LightRecord light, Transform world, uint index) {
+inline PreparedAreaLight PrepareAreaLight(LightRecord light, Affine world, uint index) {
     PreparedAreaLight result{};
-    const float2 half_size = max(float2(light.Size), 0.0f) * abs(float2(world.S.xy)) * 0.5f;
-    if (half_size.x * half_size.y < 0.00001f || light.Intensity <= 0.0f) return result;
-    const float sign_z = world.S.z < 0.0f ? -1.0f : 1.0f;
-    result.Z = quat_rotate(float4(world.R), float3(0, 0, sign_z));
-    result.X = quat_rotate(float4(world.R), float3(half_size.x, 0, 0));
-    result.Y = quat_rotate(float4(world.R), float3(0, half_size.y * sign_z, 0));
+    const auto m = world.Linear.Unpack();
+    const float2 size = max(float2(light.Size), 0.f) * .5f;
+    result.X = m[0] * size.x;
+    result.Y = m[1] * size.y * (determinant(m) < 0 ? -1.f : 1.f);
+    const float3 normal = cross(float3(result.X), float3(result.Y));
+    if (length(normal) < 1e-5f || light.Intensity <= 0.f) return result;
+    result.Z = normalize(normal);
     result.Radiance = eevee_ltc::radiance(light.Intensity, result.X, result.Y, light.Type == LightType::Rectangle);
     result.Valid = 1u;
     result.NoiseRotation = float2(HashMix(index) & 65535u, HashMix(index + 17u) & 65535u) / 65536.0f;
@@ -28,7 +29,7 @@ inline PreparedAreaLight PrepareAreaLight(LightRecord light, Transform world, ui
 
 inline bool PrepareAreaEmitter(const thread Scene &scene, LightRecord light, float3 position, thread AreaEmitter &emitter, uint light_index = InvalidOffset) {
     const uint slot = scene.View.ModelSlotOverride != InvalidSlot ? scene.View.ModelSlotOverride : light.TransformSlotOffset.Slot;
-    const Transform world = scene.Models(slot)[light.TransformSlotOffset.Offset];
+    const Affine world = scene.Models(slot)[light.TransformSlotOffset.Offset];
     emitter.Center = float3(world.P) - position;
     const float falloff = light.Range > 0.0f ? saturate(1.0f - pow(length(emitter.Center) / light.Range, 4.0f)) : 1.0f;
     if (falloff == 0.0f) return false;

@@ -60,7 +60,7 @@ inline std::optional<double> SurfaceCurvature(const state::Registry &r, state::E
         }
         local += double(hit.Weights[i]) * (sharp || !count ? 0.0 : sum / count);
     }
-    const float scale = MeanScale(wt.S);
+    const float scale = MeanScale(AxisScale(wt));
     return scale > 0 ? local / scale : 0.0;
 }
 
@@ -96,7 +96,7 @@ inline const AcousticMaterialProperties &MaterialOf(const state::Registry &r, st
 inline float UniformScaleRatio(const state::Registry &r, state::Entity e, const ModalModes &modes) {
     const auto *world = WorldTransformOf(r, e);
     const float baked = MeanScale(modes.BakedScale);
-    return world && baked > 0 ? std::clamp(MeanScale(world->S) / baked, 0.001f, 1000.f) : 1.f;
+    return world && baked > 0 ? std::clamp(MeanScale(AxisScale(*world)) / baked, 0.001f, 1000.f) : 1.f;
 }
 
 inline vec3 UnitOrZero(vec3 v) {

@@ -1,9 +1,9 @@
 #pragma once
-#include "gpu/MeshletLimit.h"
+#include "LineQuad.metal"
 #include "MeshletResolve.metal"
 #include "SceneUBO.metal"
-#include "LineQuad.metal"
 #include "VertexBlocks.metal"
+#include "gpu/MeshletLimit.h"
 
 constant float NormalIndicatorLengthScale = 0.25f;
 constant uint NormalIndicatorThreads = uint(MeshletLimit::MaxVertices);
@@ -58,12 +58,12 @@ inline void EmitNormalIndicator(
     thread NormalIndicatorOutput output, uint thread_index, uint lane, threadgroup uint *simd_counts,
     const thread Scene &scene, DrawData draw, uint element, bool faces
 ) {
-    const uint present = element != InvalidOffset && !EditElementHidden(scene,draw,faces ? Element::Face : Element::Vertex,element) ? 1u : 0u;
+    const uint present = element != InvalidOffset && !EditElementHidden(scene, draw, faces ? Element::Face : Element::Vertex, element) ? 1u : 0u;
     const uint2 compact = CompactPresent(present, thread_index, lane, simd_counts, NormalIndicatorSimdGroups);
     if (thread_index == 0u) output.set_primitive_count(compact.y * 2u);
     if (present == 0u) return;
 
-    const Transform world = MeshletWorld(scene, draw);
+    const Affine world = MeshletWorld(scene, draw);
     float3 start, end;
     if (faces) FaceNormalSegment(scene, draw, element, start, end);
     else VertexNormalSegment(scene, draw, element, start, end);
@@ -72,7 +72,7 @@ inline void EmitNormalIndicator(
     const float4 color = float4(float3(faces ? colors.FaceNormal : colors.VertexNormal), 1.0f);
     float4 clip[2];
     for (uint endpoint = 0u; endpoint < 2u; ++endpoint) {
-        const float3 world_pos = apply_object_pending_transform(scene, draw, trs_transform_point(world, endpoint == 0u ? start : end));
+        const float3 world_pos = TransformPoint(world, endpoint == 0u ? start : end);
         clip[endpoint] = scene.ViewProj() * float4(world_pos, 1.0f);
     }
     EmitStroke(output, compact.x, scene, clip[0], clip[1], color, true);

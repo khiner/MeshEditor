@@ -1,13 +1,13 @@
 #pragma once
+#include "ArmatureDeform.metal"
 #include "ConnectivityRead.metal"
 #include "CornerNormalOffset.metal"
+#include "MeshletShared.metal"
+#include "MorphDeform.metal"
 #include "SceneUBO.metal"
+#include "TransformUtils.metal"
 #include "Varyings.metal"
 #include "gpu/CornerClassMode.h"
-#include "MorphDeform.metal"
-#include "ArmatureDeform.metal"
-#include "TransformUtils.metal"
-#include "MeshletShared.metal"
 
 // Decode in the deformed corner frame to follow current local geometry.
 inline float3 ApplyNormalOffset(const thread Scene &scene, DrawData draw, uint vertex_id, float3 normal, float2 offset) {
@@ -55,11 +55,11 @@ inline MeshVaryings TransformCorner(
     bool flat = false, bool coarse = false, float3 coarse_normal = float3(0)
 ) {
     const auto world = MeshletWorld(scene, draw);
-    const float3 world_pos = apply_object_pending_transform(scene, draw, trs_transform_point(world, scene.GetLocalPosition(draw, idx)));
+    const float3 world_pos = TransformPoint(world, scene.GetLocalPosition(draw, idx));
     float3 normal(0.f);
     if (!flat) {
         const uint face = coarse ? InvalidOffset : scene.CornerFace(draw, corner);
-        normal = trs_transform_normal(world, CornerNormal(scene, draw, corner, idx, face, coarse, coarse_normal));
+        normal = TransformNormal(world, CornerNormal(scene, draw, corner, idx, face, coarse, coarse_normal));
     }
     float4 world_tangent = float4(0, 0, 0, 1);
     if (uv_sets && draw.CornerTangent.Slot != InvalidSlot) {
@@ -67,7 +67,7 @@ inline MeshVaryings TransformCorner(
         if (dot(t.xyz, t.xyz) > 1e-8f) {
             float3 tangent = normalize(t.xyz), unused(0.f);
             ApplyArmatureDeform(scene, draw, unused, idx, tangent);
-            world_tangent = float4(normalize(trs_transform_normal(world, tangent)), t.w);
+            world_tangent = float4(normalize(TransformNormal(world, tangent)), t.w);
         }
     }
     return {

@@ -155,6 +155,7 @@ mesheditor_library(MeshEditorOps src/ops/Compile.cpp src/ops/Evaluate.cpp src/op
 
 mesheditor_library(MeshEditorScene
     src/animation/Clips.cpp
+    src/scene/TransformStack.cpp
     src/armature/Armature.cpp
     src/scene/Defaults.cpp
     src/scene/Entity.cpp
@@ -231,6 +232,7 @@ mesheditor_library(MeshEditorAssets
     src/gltf/GltfScene.cpp
     src/gltf/AnimationPointers.cpp
     src/gltf/GltfExport.cpp
+    src/gltf/TransformExport.cpp
 )
 
 mesheditor_library(MeshEditorEditor
@@ -339,7 +341,7 @@ target_link_libraries(MeshEditorRender PUBLIC MeshEditorScene PRIVATE MeshEditor
 target_link_libraries(MeshEditorPhysics PUBLIC MeshEditorScene PRIVATE rbp)
 target_include_directories(MeshEditorPhysics PRIVATE ${PROJECT_SOURCE_DIR}/lib/RigidBodyPhysics/tools)
 target_link_libraries(MeshEditorAudio PUBLIC MeshEditorScene PRIVATE mesheditor_serialization FastFEM::FastFEM "-framework Accelerate" "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio")
-target_link_libraries(MeshEditorAssets PUBLIC MeshEditorRender PRIVATE meshoptimizer MeshEditorAudio fastgltf::fastgltf simdjson::simdjson tinyobjloader tinyply mesheditor_image_codecs)
+target_link_libraries(MeshEditorAssets PUBLIC MeshEditorRender PRIVATE "-framework Accelerate" meshoptimizer MeshEditorAudio fastgltf::fastgltf simdjson::simdjson tinyobjloader tinyply mesheditor_image_codecs)
 target_include_directories(MeshEditorAssets SYSTEM PRIVATE lib/tinyobjloader lib/tinyply/source)
 target_include_directories(MeshEditorEditor SYSTEM PUBLIC lib/readerwriterqueue)
 target_link_libraries(MeshEditorEditor PUBLIC MeshEditorProjectStore mesheditor_serialization MeshEditorAssets MeshEditorPhysics MeshEditorAudio MeshEditorOps MeshEditorUsd)

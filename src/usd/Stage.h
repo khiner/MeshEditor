@@ -199,6 +199,12 @@ std::optional<std::string> VariantSelection(Prim, std::string_view set);
 std::optional<Matrix4d> LocalTransform(Prim, Time = {});
 // Check whether quaternion components match OpenUSD composition despite limited real-part precision at small angles.
 bool ComposesAsComponents(const Quatd &);
+// Only the operations after the last reset contribute. Inverse references share the forward property.
+std::span<const Token> EffectiveOrder(std::span<const Token>);
+inline std::string_view OpProperty(const Token &op) {
+    constexpr std::string_view inverse{"!invert!"};
+    return std::string_view{op.Text}.substr(op.Text.starts_with(inverse) ? inverse.size() : 0);
+}
 bool ResetsTransformStack(Prim);
 
 namespace detail {

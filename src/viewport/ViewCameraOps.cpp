@@ -1,5 +1,6 @@
 #include "viewport/ViewCameraOps.h"
 #include "Camera.h"
+#include "TransformMath.h"
 #include "scene/CameraLens.h"
 #include "scene/SceneGraph.h"
 #include "viewport/RenderExtent.h"
@@ -51,5 +52,5 @@ ViewCamera ViewCameraOf(const state::Registry &r, state::Entity viewport) {
         return view;
     }
     const auto &world = *WorldTransformOf(r, camera);
-    return ViewCamera{world.P, world.R, lens};
+    return ViewCamera{world.P, RotationOf(world), lens};
 }

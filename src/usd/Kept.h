@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gpu/Transform.h"
+#include "scene/TransformStack.h"
 #include "state/Entity.h"
 #include "usd/Stage.h"
 #include "usd/UsdSchema.h"
@@ -22,9 +22,17 @@ struct KeptProperty {
     std::map<std::string, Value> Metadata{};
     bool operator==(const KeptProperty &) const = default;
 };
+// A newly read prim and a saved variant use the same editable local transform.
+struct LocalTransformData {
+    Transform Base;
+    std::optional<TransformStack> Stack;
+    bool Reset{};
+    std::vector<AnimationClip> Clips;
+    bool operator==(const LocalTransformData &) const = default;
+};
 // Dormant branches keep document objects out of the active scene. Common paths retain only varying fields.
 struct VariantBranch {
-    std::map<std::string, Transform> Transforms{};
+    std::map<std::string, LocalTransformData> Transforms{};
     std::map<std::string, bool> Visibility{};
     std::map<std::string, state::Entity> Subgraphs{};
     state::Entity Prototype{state::Null};

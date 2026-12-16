@@ -226,7 +226,7 @@ void Wires(GraphFixture &f) {
     f.Do(action::selection::SelectAll{});
     f.Do(action::mesh::Delete{.Mode = action::mesh::DeleteMode::OnlyFaces});
 }
-const Transform &ActiveWorld(const GraphFixture &f) { return *WorldTransformOf(f.R, FindActiveEntity(f.R)); }
+const Affine &ActiveWorld(const GraphFixture &f) { return *WorldTransformOf(f.R, FindActiveEntity(f.R)); }
 void TriangulatedRandomized(GraphFixture &f) {
     f.Do(action::selection::SelectAll{});
     f.Do(action::mesh::SplitFaces{});

@@ -1,3 +1,4 @@
+#include "MoveTo.h"
 #include "Variant.h"
 #include "action/Core.h"
 #include "action/Errors.h"
@@ -794,14 +795,13 @@ void Apply(state::Registry &r, const RenamePort &a) {
 }
 void Apply(state::Registry &r, const MovePort &a) {
     if (!r.all_of<SubgraphInterface>(a.Subgraph)) return Fail(r, "Reorder ports of a subgraph");
-    const auto *port = PortOf(r, a.Subgraph, a.Port), *before = PortOf(r, a.Subgraph, a.BeforePort);
-    if (!port || !before || port->Direction != before->Direction) return Fail(r, "Reorder ports in the same direction");
-    if (a.Port == a.BeforePort) return;
+    const auto &ports = r.get<const SubgraphInterface>(a.Subgraph).Ports;
+    const auto from = std::ranges::find(ports, a.Port, &SubgraphPort::Id), to = std::ranges::find(ports, a.TargetPort, &SubgraphPort::Id);
+    if (from == ports.end() || to == ports.end() || from->Direction != to->Direction) return Fail(r, "Reorder ports in the same direction");
+    if (from == to) return;
     r.patch<SubgraphInterface>(a.Subgraph, [&](auto &interface) {
-        const auto from = std::ranges::find(interface.Ports, a.Port, &SubgraphPort::Id);
-        auto moved = std::move(*from);
-        interface.Ports.erase(from);
-        interface.Ports.insert(std::ranges::find(interface.Ports, a.BeforePort, &SubgraphPort::Id), std::move(moved));
+        auto first = interface.Ports.begin();
+        MoveTo(first + (from - ports.begin()), first + (to - ports.begin()));
     });
 }
 void Apply(state::Registry &r, const RemovePort &a) {

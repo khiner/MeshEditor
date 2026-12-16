@@ -3,6 +3,7 @@
 #include "render/SvgResource.h"
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceTheme.h"
+#include "viewport/ViewportIcons.h"
 
 using namespace ImGui;
 
@@ -64,6 +65,85 @@ bool IconButton(const char *id, const SvgResource *icon, bool active, bool enabl
 void EndIconButtonGroup() {
     IM_ASSERT(Group.Index == Group.Count);
     EndGroup();
+}
+
+bool BeginEditPopup(const state::Registry &r, const char *label, const char *help) {
+    const auto *icons = r.Resources.find<ViewportIcons>();
+    const float h = GetFrameHeight();
+    BeginIconButtonGroup(ImGuiAxis_X, {h, h}, 1, GetStyle().FrameRounding);
+    if (IconButton("##edit", icons ? icons->Pencil.get() : nullptr)) OpenPopup(label);
+    EndIconButtonGroup();
+    Describe(label, help);
+    return BeginPopup(label);
+}
+
+bool RemoveButton(const char *label, const char *help) {
+    const float h = GetFrameHeight();
+    const bool clicked = Button("X", {h, h});
+    Describe(label, help);
+    return clicked;
+}
+
+namespace {
+struct DraggedRow {
+    state::Entity Owner;
+    uint32_t Index;
+};
+} // namespace
+
+float ItemRow::Begin(const char *label, bool has_value, bool keyed) {
+    BeginGroup();
+    const float h = GetFrameHeight(), gap = GetStyle().ItemInnerSpacing.x;
+    ButtonX = GetContentRegionAvail().x - 2 * (h + gap);
+    const float fields = std::max(2 * h, ButtonX - gap - (keyed ? h + gap : 0));
+    const float title = std::min(fields * .5f, std::clamp(fields * .38f, 6 * GetFontSize(), 11 * GetFontSize()));
+    InvisibleButton("##move", {has_value ? title : std::max(h, ButtonX), h});
+    const auto min = GetItemRectMin(), max = GetItemRectMax();
+    const bool moving = IsItemHovered() || IsItemActive();
+    if (moving) SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+    const auto color = GetColorU32(moving ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+    auto *draw = GetWindowDrawList();
+    for (float x : {.28f, .52f})
+        for (float y : {.26f, .5f, .74f}) draw->AddCircleFilled({min.x + x * h, min.y + y * h}, .075f * h, color);
+    const auto text = min + ImVec2{h, GetStyle().FramePadding.y};
+    RenderTextEllipsis(draw, text, max, max.x, label, nullptr, nullptr);
+    if (IsItemHovered()) {
+        static std::string name;
+        name = label;
+        Hovered = {.Label = "Reorder", .Path = name.c_str(), .Help = "Drag the grip or name to move this row."};
+    }
+    if (BeginDragDropSource()) {
+        const DraggedRow row{Owner, Index};
+        SetDragDropPayload(Type, &row, sizeof(row));
+        TextUnformatted(label);
+        EndDragDropSource();
+    }
+    if (has_value) SameLine(0, gap);
+    PushItemWidth(fields - title);
+    return fields - title;
+}
+
+void ItemRow::Buttons() const {
+    PopItemWidth();
+    SameLine(ButtonX, GetStyle().ItemInnerSpacing.x);
+}
+
+std::optional<uint32_t> ItemRow::End() const {
+    EndGroup();
+    std::optional<uint32_t> source;
+    if (BeginDragDropTarget()) {
+        if (const auto *payload = AcceptDragDropPayload(Type, ImGuiDragDropFlags_AcceptPeekOnly)) {
+            const auto &row = *static_cast<const DraggedRow *>(payload->Data);
+            if (row.Owner == Owner && row.Index != Index) {
+                const auto min = GetItemRectMin(), max = GetItemRectMax();
+                const float y = row.Index < Index ? max.y : min.y;
+                GetWindowDrawList()->AddLine({min.x, y}, {max.x, y}, GetColorU32(ImGuiCol_DragDropTarget), 2.f);
+                if (payload->IsDelivery()) source = row.Index;
+            }
+        }
+        EndDragDropTarget();
+    }
+    return source;
 }
 
 void DropdownArrow() {

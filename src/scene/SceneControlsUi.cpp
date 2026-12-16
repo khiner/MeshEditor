@@ -9,6 +9,7 @@
 #include "action/Scene.h"
 #include "action/Selection.h"
 #include "action/View.h"
+#include "animation/Keying.h"
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
 #include "audio/AudioUi.h"
@@ -30,6 +31,7 @@
 #include "selection/SelectionState.h"
 #include "ui/ChoiceCombo.h"
 #include "ui/GoTo.h"
+#include "ui/InterfaceUi.h"
 #include "ui/ItemList.h"
 #include "usd/SceneImport.h"
 #include "viewport/InteractionComponents.h"
@@ -253,38 +255,43 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
         auto &choices = set.Variants;
         if (!branch) choices.insert(choices.begin(), "");
         const auto label = set.PrimPath == owner_path ? set.Name : std::format("{} ({})", set.Name, set.PrimPath.substr(set.PrimPath.rfind('/') + 1u));
-        ui::ChoiceCombo(label.c_str(), set.Selection, choices,
-                        [](const std::string &v) { return v.empty() ? std::string{"None"} : v; },
-                        [&](const std::string &v) { action::Emit(action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>(set.Prim, set.Name, v)}); });
-        if (TreeNode("Edit variants")) {
+        ui::ChoiceCombo("##variant", set.Selection, choices, [](const std::string &v) { return v.empty() ? std::string{"None"} : v; }, [&](const std::string &v) { action::Emit(action::scene::SelectVariant{owner, std::make_unique<action::scene::VariantName>(set.Prim, set.Name, v)}); });
+        const bool material = edits_materials && set.Kind == usd::VariantKind::Material;
+        SameLine(0, GetStyle().ItemInnerSpacing.x);
+        if (ui::BeginEditPopup(r, "Edit variants", "Rename the current variant, add a choice, or remove a variant from this set.")) {
             const auto edit = [&](const std::string &variant, const std::string &rename = {}, const std::string &replacement = {}) {
                 action::Emit(action::scene::EditVariant{owner, std::make_unique<action::scene::VariantEdit>(set.Prim, set.Name, variant, rename, replacement)});
             };
-            const bool material = edits_materials && set.Kind == usd::VariantKind::Material;
-            const auto name_popup = [&](const char *title, bool rename) {
-                if (Button(title)) OpenPopup(title);
-                if (!BeginPopup(title)) return;
-                static std::string name;
-                if (IsWindowAppearing()) {
-                    name = rename ? set.Selection : "";
-                    SetKeyboardFocusHere();
-                }
-                InputText("Variant name", &name, ImGuiInputTextFlags_AutoSelectAll);
-                BeginDisabled(name.empty() || std::ranges::contains(choices, name));
-                if (branch && !rename) {
-                    if (const auto source = subgraph("Add from subgraph"); source != state::Null) define(set.Name, name, source);
-                } else if (Button(rename ? "Rename" : "Add material variant")) {
-                    if (rename) edit(set.Selection, name);
-                    else define(set.Name, name);
+            static std::string name, added;
+            if (IsWindowAppearing()) {
+                name = set.Selection;
+                added.clear();
+            }
+            const auto available = [&](const auto &v) { return !v.empty() && !std::ranges::contains(choices, v); };
+            if (!set.Selection.empty()) {
+                const bool enter = InputText("Name", &name, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+                BeginDisabled(!available(name));
+                if (Button("Rename") || (enter && available(name))) {
+                    edit(set.Selection, name);
                     CloseCurrentPopup();
                 }
                 EndDisabled();
-                EndPopup();
-            };
-            if (!set.Selection.empty()) name_popup("Rename selected...", true);
-            if (branch || material) name_popup(branch ? "Add branch..." : "Add material variant...", false);
+            }
+            if (branch || material) {
+                Separator();
+                InputText("New variant", &added);
+                BeginDisabled(!available(added));
+                if (branch) {
+                    if (const auto source = subgraph("Add from subgraph"); source != state::Null) define(set.Name, added, source);
+                } else if (Button("Add material variant")) {
+                    define(set.Name, added);
+                    CloseCurrentPopup();
+                }
+                EndDisabled();
+            }
+            Separator();
             if (branch && choices.size() == 1) {
-                if (Button("Remove branch set")) edit(set.Selection);
+                if (MenuItem("Remove branch set")) edit(set.Selection);
             } else if (BeginMenu("Remove variant")) {
                 for (const auto &v : choices) {
                     if (v.empty()) continue;
@@ -301,10 +308,13 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
                 }
                 EndMenu();
             }
-            if (material && !set.Selection.empty()) {
-                const auto it = std::ranges::find(data->Sets, set.Name, &MaterialVariantSet::Name);
-                if (const auto selected = it->Variants.find(set.Selection); selected != it->Variants.end()) RenderBindings(r, owner, set.Name, &selected->second);
-            }
+            EndPopup();
+        }
+        SameLine(0, GetStyle().ItemInnerSpacing.x);
+        TextUnformatted(label.c_str());
+        if (material && !set.Selection.empty() && TreeNode("Bindings")) {
+            const auto it = std::ranges::find(data->Sets, set.Name, &MaterialVariantSet::Name);
+            if (const auto selected = it->Variants.find(set.Selection); selected != it->Variants.end()) RenderBindings(r, owner, set.Name, &selected->second);
             TreePop();
         }
         PopID();
@@ -342,6 +352,125 @@ void RenderObjectVariants(const state::Registry &r, state::Entity owner, bool ed
 std::string SceneLabel(const state::Registry &r, state::Entity scene) {
     const auto *index = r.try_get<const SourceIndex>(scene);
     return NamedOr(r.get<const Name>(scene).Value, "Scene ", index ? index->Value : 0u);
+}
+
+void RenderTransformOptions(const state::Registry &r, state::Entity e) {
+    using Edit = action::view::EditOp;
+    static constexpr const char *Labels[]{
+        "Translate", "Translate X", "Translate Y", "Translate Z",
+        "Scale", "Scale X", "Scale Y", "Scale Z",
+        "Rotate X", "Rotate Y", "Rotate Z",
+        "Rotate XYZ", "Rotate XZY", "Rotate YXZ", "Rotate YZX", "Rotate ZXY", "Rotate ZYX",
+        "Rotate (Quaternion)", "Matrix"
+    };
+    bool inherit = !r.all_of<ResetTransform>(e);
+    if (Checkbox("Inherit parent transform", &inherit)) action::Emit(Edit{e, 0, Edit::Reset});
+    ui::Describe("Inherit parent transform", "Move, rotate, and scale with the parent. Turn off to keep the object in the hierarchy while ignoring the parent's transform.");
+
+    auto *stack = r.try_get<const TransformStack>(e);
+    if (!TreeNodeEx("Additional operations", stack ? ImGuiTreeNodeFlags_DefaultOpen : 0)) return;
+    if (auto *pose = r.try_get<const StackPose>(e); pose && pose->SingularInverse)
+        TextWrapped("An inverse operation is undefined at this frame. Its source is singular, so the inverse is skipped.");
+    if (stack) {
+        const auto seconds = animation::CurrentSeconds(r);
+        const auto layout = CommonLayout(*stack);
+        for (uint32_t i = 0; i < stack->Order.size(); ++i) {
+            const auto ref = stack->Order[i];
+            const auto &op = stack->At(ref);
+            const bool pivot = layout && layout->Pivot == &op;
+            const bool paired = stack->Paired(ref);
+            std::string label = pivot ? "Pivot" : Labels[int(op.Kind)];
+            if (op.Kind == OpKind::Orient) label = "Quaternion";
+            if (!op.Suffix.empty() && !(pivot && op.Suffix == "pivot")) label += " (" + op.Suffix + ")";
+            if (ref.Inverse) label = "Inverse of " + label;
+            PushID(int(i));
+            const bool editable = !ref.Inverse || !paired;
+            ui::ItemRow row{e, "TransformOp", i};
+            const float value_width = row.Begin(label.c_str(), editable, true);
+            if (editable) {
+                const auto target = OpTarget(op);
+                const auto key = animation::QueryChannel(r, {e, target}, seconds);
+                auto value = OpValue(r, e, op, seconds);
+                BeginGroup();
+                if (value.empty()) {
+                    TextDisabled("No value");
+                    value = IdentityValue(op.Kind);
+                }
+                const bool matrix = op.Kind == OpKind::Matrix;
+                const int n = matrix ? int(value.size() / 4) : int(value.size());
+                bool changed = false;
+                const ui::KeyTint tint{key};
+                if (op.Kind == OpKind::Orient) {
+                    auto angles = Degrees(EulerAngles(quat{float(value[3]), float(value[0]), float(value[1]), float(value[2])}));
+                    if (DragFloat3("##rotation", &angles.x, .5f, 0, 0, value_width < 13 * GetFontSize() ? "%.3g°" : "%.3f°", ImGuiSliderFlags_NoRoundToFormat)) {
+                        const auto q = FromEulerAngles(Radians(angles));
+                        value = {q.x, q.y, q.z, q.w};
+                        changed = true;
+                    }
+                } else
+                    for (int j = 0; j < (matrix ? 4 : 1); ++j) {
+                        PushID(j);
+                        changed |= DragScalarN("##value", ImGuiDataType_Double, value.data() + j * n, n, IsAngle(op.Kind) ? 1.f : .01f, nullptr, nullptr, "%.9g", ImGuiSliderFlags_NoRoundToFormat);
+                        PopID();
+                    }
+                EndGroup();
+                if (IsItemHovered()) ui::Hovered = {.Label = Labels[int(op.Kind)], .Key = key};
+                ui::Gesture(changed, [&] { return Edit{e, op.Id, Edit::Value, {}, std::move(value)}; });
+                ui::KeyDecorator(r, e, target, key);
+            }
+            row.Buttons();
+            if (ui::BeginEditPopup(r, "Edit operation", "Edit the operation name, linked inverse, or Euler order.")) {
+                auto name = op.Suffix;
+                if (InputTextWithHint("Name", "Optional", &name, ImGuiInputTextFlags_EnterReturnsTrue)) {
+                    action::Emit(action::view::RenameOp{e, i, name});
+                    CloseCurrentPopup();
+                }
+                ui::Describe("Name", "Distinguish operations of the same type. This becomes the USD property suffix. Press Enter to apply.");
+                if (!paired) {
+                    const char *add = ref.Inverse ? "Add linked forward operation" : "Add linked inverse";
+                    if (MenuItem(add)) action::Emit(Edit{e, i, Edit::Inverse});
+                    ui::Describe(add, "Add the opposite operation using the same value and keyframes. Drag it to place other operations between the two.");
+                }
+                if (HasEulerOrder(op.Kind) && BeginMenu("Euler order")) {
+                    TextDisabled("Keep the keyed angles");
+                    for (int k = int(OpKind::RotateXYZ); k <= int(OpKind::RotateZYX); ++k) {
+                        const bool taken = stack->Contains(OpKind(k), op.Suffix);
+                        if (MenuItem(OpNames[k].data() + 6, nullptr, op.Kind == OpKind(k), !taken)) action::Emit(Edit{e, i, Edit::EulerOrder, OpKind(k)});
+                    }
+                    EndMenu();
+                }
+                if (pivot && MenuItem("Remove pivot pair")) action::Emit(Edit{e, i, Edit::RemovePair});
+                EndPopup();
+            }
+            SameLine(0, GetStyle().ItemInnerSpacing.x);
+            if (ui::RemoveButton("Remove operation", paired ? "Remove only this entry. The linked operation keeps its value and keyframes." : "Remove this operation and its keyframes.")) action::Emit(Edit{e, i, Edit::Remove});
+            if (auto from = row.End(); from && *from < stack->Order.size()) action::Emit(action::view::MoveOp{e, *from, i});
+            PopID();
+        }
+    }
+    if (BeginCombo("##operations", "Add operation")) {
+        const auto add = [&](OpKind kind, const char *help) {
+            const char *label = kind == OpKind::RotateXYZ ? "Rotate (Euler)" : Labels[int(kind)];
+            if (Selectable(label)) action::Emit(Edit{e, 0, Edit::Add, kind});
+            ui::Describe(label, help);
+        };
+        add(OpKind::Translate, "Move along X, Y, and Z. Leave an axis at zero to keep it fixed.");
+        add(OpKind::RotateXYZ, "Rotate in degrees, including full turns. Change the XYZ order in the operation menu.");
+        add(OpKind::Orient, "Interpolate between orientations along the shortest arc.");
+        add(OpKind::Scale, "Scale along X, Y, and Z. Leave an axis at one to keep its size.");
+        if (Selectable("Pivot")) action::Emit(Edit{e, 0, Edit::Pivot});
+        ui::Describe("Pivot", "Set the center for rotations and scales between the pivot and its inverse.");
+        add(OpKind::Matrix, "Edit an affine transform directly, including shear.");
+        constexpr auto axis_help = "Give one axis its own keyframes and position in the operation order.";
+        if (BeginMenu("Single axis")) {
+            for (auto first : {OpKind::TranslateX, OpKind::RotateX, OpKind::ScaleX})
+                for (int i = 0; i < 3; ++i) add(OpKind(int(first) + i), axis_help);
+            EndMenu();
+        }
+        ui::Describe("Single axis", axis_help);
+        EndCombo();
+    } else ui::Describe("Add operation", "Add a transform to the list. The order of operations affects the result.");
+    TreePop();
 }
 
 void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
@@ -426,7 +555,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
     const bool is_bone_edit = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit && active_bone_entity != state::Null && r.all_of<BoneDisplayScale>(active_bone_entity);
     if ((is_bone_edit || r.all_of<Transform>(active_entity)) && CollapsingHeader("Transform")) {
         if (is_bone_edit) {
-            const auto &wt = *WorldTransformOf(r, active_bone_entity);
+            const auto wt = ToTransform(*WorldTransformOf(r, active_bone_entity));
             const float bone_length = r.get<BoneDisplayScale>(active_bone_entity).Value;
 
             vec3 head = wt.P;
@@ -452,7 +581,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
                 const auto new_dir = tail - head;
                 if (const auto new_length = Length(new_dir); new_length > 1e-6f) {
                     const auto new_rot = ToQuat(BoneVecRollToMat3(new_dir, roll));
-                    const auto pd = ToTransform(GetParentDelta(r, active_bone_entity));
+                    const auto pd = ToTransform(ParentWorld(r, active_bone_entity));
                     action::Emit(action::bone::SetEditHeadTailRoll{
                         .LocalP = Conjugate(pd.R) * ((head - pd.P) / pd.S),
                         .LocalR = Conjugate(pd.R) * new_rot,
@@ -473,6 +602,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
             if (r.all_of<BoneDelta>(transform_entity)) draw(fields_for(transform_entity).Sub<&BoneDelta::Value>());
             else if (r.all_of<PosedLocal>(transform_entity)) draw(fields_for(transform_entity).Sub<&PosedLocal::Value>());
             else draw(fields_for(transform_entity));
+            if (!is_pose_bone) RenderTransformOptions(r, transform_entity);
         }
         Spacing();
         {
@@ -492,8 +622,20 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
         if (TreeNode("World transform")) {
             const auto &wt = *WorldTransformOf(r, active_entity);
             Text("Position: %.3f, %.3f, %.3f", wt.P.x, wt.P.y, wt.P.z);
-            Text("Rotation: %.3f, %.3f, %.3f, %.3f", wt.R.x, wt.R.y, wt.R.z, wt.R.w);
-            Text("Scale: %.3f, %.3f, %.3f", wt.S.x, wt.S.y, wt.S.z);
+            // Factor the world axes into rotation, upper triangular shear and signed scale.
+            auto t = ToTransform(wt);
+            vec3 shear{};
+            if (Invertible(wt)) {
+                const auto &m = wt.Linear;
+                const vec3 x = m[0] / t.S.x, z = Normalize(Cross(x, m[1])), y = Cross(z, x);
+                t.R = Normalize(ToQuat(mat3{x, y, z}));
+                t.S.y = Dot(y, m[1]);
+                t.S.z = Dot(z, m[2]);
+                shear = {Dot(x, m[1]) / t.S.y, Dot(x, m[2]) / t.S.z, Dot(y, m[2]) / t.S.z};
+            }
+            Text("Rotation: %.3f, %.3f, %.3f, %.3f", t.R.x, t.R.y, t.R.z, t.R.w);
+            Text("Scale: %.3f, %.3f, %.3f", t.S.x, t.S.y, t.S.z);
+            if (Length2(shear) > 1.e-12f) Text("Shear (XY, XZ, YZ): %.6g, %.6g, %.6g", shear.x, shear.y, shear.z);
             TreePop();
         }
     }

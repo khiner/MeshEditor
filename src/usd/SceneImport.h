@@ -44,7 +44,9 @@ inline constexpr std::array<std::string_view, 4> StageExtensions{".usd", ".usda"
 std::expected<state::Entity, std::string> LoadStage(state::Registry &, const std::filesystem::path &);
 // Prefer retained prim paths over names derived from the parent path and object name.
 std::string PrimPathOf(const state::Registry &, state::Entity object);
-enum class VariantKind { Subgraph, Material, Composed };
+enum class VariantKind { Subgraph,
+                         Material,
+                         Composed };
 // Prim identifies a set on the source stage. PrimPath identifies the target in the editor.
 struct ObjectVariantSet {
     state::Entity Owner;

@@ -2,24 +2,27 @@
 // Port of Blender's overlay_armature_shape_outline_vert.glsl.
 // Each edge loads 4 adjacency indices: [adj_left, edge_v0, edge_v1, adj_right].
 #include "BoneUtils.metal"
-#include "MeshletResolve.metal"
 #include "LineQuad.metal"
+#include "MeshletResolve.metal"
 
-struct BoneLineVertex { float4 Position, Color; };
+struct BoneLineVertex {
+    float4 Position, Color;
+};
 
 inline BoneLineVertex DiscardedEdge() {
     return {float4(0, 0, -2, 1), float4(0)};
 }
 
 inline BoneLineVertex BoneWireMeshVertexAt(const thread Scene &scene, DrawData draw, uint vertex_id) {
-    const Transform world = scene.Models(draw.ModelSlot)[draw.FirstInstance];
-    const float4x4 M = trs_to_mat4(world);
+    const Affine world = scene.Models(draw.ModelSlot)[draw.FirstInstance];
+    const float4x4 M = ToMatrix(world);
 
     const float3x3 VR = scene.View.ViewRotation.Unpack();
     const float4x4 MV = float4x4(
-        float4(VR[0], 0), float4(VR[1], 0), float4(VR[2], 0),
-        float4(-(VR * float3(scene.View.CameraPosition)), 1)
-    ) * M;
+                            float4(VR[0], 0), float4(VR[1], 0), float4(VR[2], 0),
+                            float4(-(VR * float3(scene.View.CameraPosition)), 1)
+                        ) *
+        M;
 
     const uint edge_index = vertex_id / 2u;
     const uint vert_in_edge = vertex_id % 2u;

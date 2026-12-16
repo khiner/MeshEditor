@@ -31,7 +31,6 @@ std::vector<std::string> ReadStrings(auto fn, auto... args) {
     return texts;
 }
 
-
 struct ValueBuilder {
     Value Root{};
     Value *Current{&Root};
@@ -154,6 +153,11 @@ std::optional<Relationship> RelationshipOf(Prim prim, std::string_view name) { r
 std::vector<std::string> VariantSets(Prim prim) { return ReadStrings(usd_variant_sets, prim.Owner->Handle.get(), prim.Index); }
 std::vector<std::string> Variants(Prim prim, std::string_view set) { return ReadStrings(usd_variants, prim.Owner->Handle.get(), prim.Index, ToText(set)); }
 std::optional<std::string> VariantSelection(Prim prim, std::string_view set) { return ReadOptionalString(usd_variant_selection, prim.Owner->Handle.get(), prim.Index, ToText(set)); }
+std::span<const Token> EffectiveOrder(std::span<const Token> ops) {
+    for (size_t i = ops.size(); i > 0; --i)
+        if (ops[i - 1].Text == "!resetXformStack!") return ops.subspan(i);
+    return ops;
+}
 bool ComposesAsComponents(const Quatd &q) {
     const auto &[x, y, z] = q.Imaginary;
     const double imaginary = x * x + y * y + z * z;

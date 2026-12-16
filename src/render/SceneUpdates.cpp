@@ -522,7 +522,7 @@ bool SyncShownScenes(state::Registry &r) {
     for (const auto scene : held) {
         if (!std::ranges::binary_search(shown, scene)) changed |= r.remove<SceneBuffers>(scene) != 0u;
     }
-    const auto slot_count = buffers.Instances.TransformBuffer.Count<Transform>();
+    const auto slot_count = buffers.Instances.TransformBuffer.Count<Affine>();
     for (const auto scene : shown) {
         if (r.all_of<SceneBuffers>(scene)) continue;
         changed = true;
