@@ -57,6 +57,24 @@ state::Entity CacheController(const state::Registry &r, state::Entity node) {
         return link->Controller;
     return node;
 }
+state::Entity SurfaceCache(const CookPlan &plan, uint32_t node) {
+    while (node != NoNode && InputsOf(plan, node)) {
+        node = NodeLinks(plan, node).front().FromNode;
+        if (node != NoNode && plan.Nodes[node].Kind == KindOf<GeometryCache> && !plan.Nodes[node].InBuiltinSubgraph) return plan.Nodes[node].Entity;
+    }
+    return state::Null;
+}
+bool ApplyCacheRules(const state::Registry &r, const CookPlan &plan, uint32_t node, SubdivisionSurface &surface) {
+    if (!surface.CacheRules) return false;
+    const auto &rules = r.Resources.get<const CacheReaders>().Rules;
+    const auto it = rules.find(SurfaceCache(plan, node));
+    if (it == rules.end()) return false;
+    surface.Boundary = it->second.Boundary;
+    surface.Triangles = it->second.Triangles;
+    surface.FaceVarying = it->second.FaceVarying;
+    return true;
+}
+
 bool CacheReadsTime(const state::Registry &r, state::Entity node) {
     const auto owner = CacheController(r, node);
     const auto *p = r.try_get<const GeometryCache>(owner);
@@ -189,7 +207,7 @@ uint64_t CacheDomainHash(const MeshStore &store, uint32_t id, Element domain) {
     }
     return hash;
 }
-std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Entity node, double frame, std::optional<double> baseFrame, uint32_t live) {
+std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Entity node, double frame, std::optional<double> baseFrame, uint32_t live, std::span<Vertex> cage) {
     CacheSample sample;
     const auto &link = r.get<const CacheLink>(node);
     if (link.Slot != UINT32_MAX) {
@@ -213,6 +231,11 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
     const auto motion = mode == CacheInterpolation::Source;
     auto &store = r.Resources.get<MeshStore>();
     const auto &arena = store.Arenas().Vertices;
+    const auto base = baseFrame.transform([&](double f) { return CodeAt(r, node, link, f); });
+    if (!cage.empty() && usd::SamplePoints((*reader)->Stage, link.Prim, time, motion, cage, base)) {
+        sample.Refreshed = SourceRefresh{true, false};
+        return sample;
+    }
     if (live != InvalidOffset) {
         const auto set = store.Get(live).Vertices;
         if (!set || !(arena.Set(set).Flags & 1u)) live = InvalidOffset;
@@ -230,7 +253,7 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
                 sample.Refreshed = SourceRefresh{.BoundsOnly = true};
                 return sample;
             }
-        } else if (!baseFrame && link.PointsOnly && usd::SamplePoints((*reader)->Stage, link.Prim, time, motion, arena.Buffer.GetMutableSpan<Vertex>(arena.Dense(set)))) {
+        } else if (link.PointsOnly && usd::SamplePoints((*reader)->Stage, link.Prim, time, motion, arena.Buffer.GetMutableSpan<Vertex>(arena.Dense(set)), base)) {
             sample.Refreshed = SourceRefresh{true, false};
             return sample;
         }
@@ -247,7 +270,6 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
             bindings.emplace(m.Samples.Prim.empty() ? m.Path : m.Samples.Prim, CacheReaders::Reader::Binding{m.Data.Positions.size(), std::move(source.Deform), std::move(source.Morph)});
         }
     }
-    const auto base = baseFrame.transform([&](double f) { return CodeAt(r, node, link, f); });
     auto mesh = usd::SampleMesh((*reader)->Stage, link.Prim, time, motion, base);
     if (!mesh) return std::unexpected{mesh.error()};
     auto &source = sample.Source;
@@ -263,11 +285,8 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
     // Keep one slot per binding even if the current subset is empty. CarryMaterials
     // copies assignments from the live record when the graph publishes the sample.
     source.Primitives.MaterialIndices.resize(mesh->Slots.size());
-    sample.Subdivision = std::move(mesh->Subdivision);
-    if (live != InvalidOffset) {
-        sample.Refreshed = RefreshMeshSource(r, live, source);
-        if (sample.Refreshed && sample.Subdivision) usd::WriteEdgeCreases(store, live, *sample.Subdivision);
-    }
+    if (mesh->Subdivision) r.Resources.get<CacheReaders>().Rules[node] = mesh->Subdivision->Rules;
+    if (live != InvalidOffset) sample.Refreshed = RefreshMeshSource(r, live, source);
     return sample;
 }
 } // namespace graph
@@ -315,12 +334,22 @@ void Apply(state::Registry &r, const EditCache &action) {
         if (link.Controller == node || (edit.Op == Op::Reload && other != node && link.File == old->File)) group.push_back(other);
     if (edit.Op == Op::MakeStatic) {
         std::vector<MeshSource> sources;
-        std::vector<std::optional<usd::Subdivision>> subdivisions;
         for (auto e : group) {
             auto sample = ReadCache(r, e, frame);
             if (!sample) return Fail(r, sample.error());
             sources.push_back(std::move(sample->Source));
-            subdivisions.push_back(std::move(sample->Subdivision));
+        }
+        // Bake the sampled rules along with the control points before disconnecting the cache.
+        if (!batch.Readers.Rules.empty()) {
+            for (const auto [_, plan] : r.view<const CookPlan>().each()) {
+                for (const auto &[i, n] : std::views::enumerate(plan.Nodes)) {
+                    if (n.Kind != KindOf<SubdivisionSurface> || n.InBuiltinSubgraph) continue;
+                    auto surface = r.get<const SubdivisionSurface>(n.Entity);
+                    if (!ApplyCacheRules(r, plan, uint32_t(i), surface)) continue;
+                    surface.CacheRules = false;
+                    r.replace<SubdivisionSurface>(n.Entity, surface);
+                }
+            }
         }
         const auto created = CreateMeshes(r, sources);
         ShadeNewMeshes(r);
@@ -328,7 +357,6 @@ void Apply(state::Registry &r, const EditCache &action) {
         for (size_t i = 0; i < group.size(); ++i) {
             const auto e = group[i];
             const auto record = created[i].StoreId;
-            if (subdivisions[i]) usd::WriteEdgeCreases(store, record, *subdivisions[i]);
             ApplyCornerNormals(store, Mesh{store, record}, created[i].AuthoredCornerNormals, created[i].HeldCornerNormals);
             r.remove<GeometryCache, CacheLink, AnimationClips>(e);
             r.emplace<Source>(e);

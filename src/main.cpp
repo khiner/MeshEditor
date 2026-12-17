@@ -1003,7 +1003,7 @@ struct ValidationInputs {
     std::string FocusedWindow;
     ImGuiID NavId{};
     bool NavCursorVisible{}, NavHighlightItemUnderNav{};
-    bool Capturing{}, Scrubbing{};
+    bool Capturing{}, RenderingStill{}, Scrubbing{};
     double PlaybackFrame{};
     TimelinePlayback Playback{};
 };
@@ -1072,7 +1072,7 @@ ValidationResult RestoreForValidation(
     restored.Resources.get<PanelsState>() = {};
     restored.Resources.get<action::Errors>() = {};
     auto &frame = restored.Resources.get<FrameState>();
-    frame = {.DisplayFramebufferScale = std::bit_cast<vec2>(inputs.FramebufferScale), .Scrubbing = inputs.Scrubbing, .Capturing = inputs.Capturing};
+    frame = {.DisplayFramebufferScale = std::bit_cast<vec2>(inputs.FramebufferScale), .Scrubbing = inputs.Scrubbing, .Capturing = inputs.Capturing, .RenderingStill = inputs.RenderingStill};
     engine.Core->P->Close();
     fs::create_directories(engine.Directory);
     std::error_code asset_ec;
@@ -1219,6 +1219,7 @@ void ValidateRoundTrip(
         .NavCursorVisible = GImGui->NavCursorVisible,
         .NavHighlightItemUnderNav = GImGui->NavHighlightItemUnderNav,
         .Capturing = r.Resources.get<FrameState>().Capturing,
+        .RenderingStill = r.Resources.get<FrameState>().RenderingStill,
         .Scrubbing = r.Resources.get<FrameState>().Scrubbing,
         .PlaybackFrame = r.get<const PlaybackFrame>(state::Document).Value,
         .Playback = r.get<const TimelinePlayback>(state::Document),
@@ -1817,6 +1818,7 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
     r.Resources.get<FrameState>().FixedFrameStep = driver.FixedStep;
     // The viewport determines motion blur support for the active renderer.
     r.Resources.get<FrameState>().Capturing = driver.RecordingMode() && !driver.AudioOnly();
+    r.Resources.get<FrameState>().RenderingStill = driver.ScreenshotMode();
     if (capture.Blur) {
         Perform(r, action::UpdateOf<&ViewportDisplay::MotionBlur>(viewport, capture.Blur));
     }

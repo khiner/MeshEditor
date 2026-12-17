@@ -19,6 +19,7 @@ struct Hash128;
 } // namespace store
 
 struct MeshTopologyTask;
+struct SurfacePose;
 enum class EventPass;
 namespace MTL {
 class Texture;
@@ -44,14 +45,32 @@ struct ShutterSample {
     double BaseFrame;
     std::map<state::Entity, std::vector<int64_t>> Ids;
 };
-// Evaluate time-dependent meshes and their dependencies at the specified frame without publishing.
-// Pass records to `read` in request order and restore mesh storage afterward.
-void ReadAtFrame(state::Registry &, std::span<const state::Entity> meshes, double frame, const std::function<void(std::span<const uint32_t>)> &read, std::span<const state::Entity> cages = {}, ShutterSample *shutter = nullptr);
+namespace graph {
+struct CookPlan;
+}
+// Reuse the dependency order and any plans ending at a control cage across samples.
+// Pass cages in entity order and keep the requested meshes and graphs stable across reads.
+class FrameReader {
+    state::Registry &R;
+    std::span<const state::Entity> Meshes;
+    std::vector<graph::CookPlan> Targets;
+    std::vector<std::pair<state::Entity, const graph::CookPlan *>> Plans;
+
+public:
+    FrameReader(state::Registry &, std::span<const state::Entity> meshes, std::span<const state::Entity> cages = {});
+    FrameReader(const FrameReader &) = delete;
+    ~FrameReader();
+    // Pass records in request order and restore mesh storage afterward.
+    void Read(double frame, const std::function<void(std::span<const uint32_t>)> &, ShutterSample * = nullptr) const;
+};
 // Extract placements from the point records in a transient evaluation.
 std::vector<std::vector<Transform>> ReadPlacements(state::Registry &, std::span<const uint32_t>);
-// Pass first-input records to `read` in request order with InvalidOffset for unavailable results.
-// Use copies for cached inputs subject to later in-place edits and restore mesh storage afterward.
-void ReadNodeInputs(state::Registry &, std::span<const state::Entity> nodes, const std::function<void(std::span<const uint32_t>)> &read);
+bool SurfacePoseOf(const state::Registry &, state::Entity mesh, SurfacePose &);
+bool SampleSurfacePoints(state::Registry &, std::span<const state::Entity> meshes, double frame, double base, uint32_t slot);
+std::optional<uint32_t> SurfaceLevel(const state::Registry &, state::Entity mesh);
+// Resolve the control meshes of terminal surfaces, then restore in-place storage.
+using SurfaceInputs = std::map<state::Entity, uint32_t>;
+void ReadSurfaceInputs(state::Registry &, const std::function<void(SurfaceInputs)> &);
 // Record published transforms for the next pass before clearing registry changes.
 void RecordWorldTransformChanges(state::Registry &);
 // Save the final store hash for single-mesh passes.

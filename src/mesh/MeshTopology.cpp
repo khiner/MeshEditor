@@ -468,10 +468,24 @@ void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t
     const auto read = [&](const NamedAttribute &entry) {
         const auto attribute = meshes.FindAttribute(source, entry.NameView());
         if (attribute == InvalidOffset || meshes.GetAttribute(attribute).Type != entry.Type || meshes.GetAttribute(attribute).Domain != entry.Domain) return NamedAttributeRef{};
-        return std::ranges::find(sources, attribute, &std::pair<uint32_t, NamedAttributeRef>::first)->second;
+        const auto ref = std::ranges::find(sources, attribute, &std::pair<uint32_t, NamedAttributeRef>::first);
+        return ref != sources.end() ? ref->second : NamedAttributeRef{};
     };
     std::vector<TopologyAttribute> attributes;
-    const bool subdivides = job.Op == MeshTopologyOp::Subdivide && (job.Flags & TopologyFlagFacePoints);
+    const bool subdivides = job.Op == MeshTopologyOp::Subdivide && (job.Flags & TopologyFlagSurface);
+    const auto indices = [&](std::string_view channel) {
+        const auto i = FindCornerIndices(meshes, source, channel);
+        return i == InvalidOffset ? NamedAttributeRef{} : read(meshes.GetAttribute(i));
+    };
+    if (subdivides) {
+        job.Interpolation = meshes.Get(source).Interpolation;
+        for (uint32_t set = 0; set < 4; ++set)
+            if (job.CornerAttributes & (MeshAttributeBit_TexCoord0 << set)) job.CornerIndices[set] = indices(UvChannel(set));
+        if (job.CornerAttributes & MeshAttributeBit_Color0) {
+            job.CornerIndices[4] = indices("displayColor");
+            job.CornerIndices[5] = indices("displayOpacity");
+        }
+    }
     const bool creased = subdivides && (job.Flags & TopologyFlagCreased);
     for (uint32_t d = 0u; d < job.AttributeEnds.size(); ++d) {
         meshes.ForEachNamedAttribute(output, [&](uint32_t attribute, const NamedAttribute &entry) {
@@ -483,7 +497,13 @@ void UploadTopologyAttributes(const MeshStore &meshes, uint32_t source, uint32_t
                 if (creased && name == VertexCreaseName) job.CreaseVertexAttribute = index;
             }
             if (attribute == boundary_mask) job.HoleAttribute = index;
-            attributes.push_back({.Type = entry.Type, .Source = read(entry), .Destination = meshes.AttributeRef(attribute), .Default = entry.Default});
+            auto &attr = attributes.emplace_back(TopologyAttribute{.Type = entry.Type, .Source = read(entry), .Destination = meshes.AttributeRef(attribute), .Default = entry.Default});
+            if (subdivides) attr.Interpolation = entry.Interpolation;
+            if (subdivides && entry.Domain == AttributeDomain::Face && name == CageFaceName) attr.IsIndex = 1;
+            if (subdivides && entry.Domain == AttributeDomain::Corner) {
+                if (entry.Type == AttributeType::Int && name.starts_with(CornerIndexPrefix)) attr.IsIndex = 1;
+                else attr.Indices = indices(name);
+            }
         });
         job.AttributeEnds[d] = uint32_t(attributes.size());
     }
@@ -551,7 +571,7 @@ struct MeshTopologyEdit::Closures {
 };
 
 MeshTopologyEdit::MeshTopologyEdit(mtl::ComputeChain &chain, const MeshTopologyTask &task)
-    : Chain{chain}, SourceId{task.SourceId}, StoreId{task.SourceId}, Op{task.Op}, SelectionOutput{task.SelectionOutput}, StoreSelectionSource{task.StoreSelectionSource}, NodeOutputs{task.NodeOutputs}, BoundaryHoleAttribute{task.BoundaryHoleAttribute}, Places{task.Places} {}
+    : Chain{chain}, SourceId{task.SourceId}, StoreId{task.SourceId}, Op{task.Op}, SelectionOutput{task.SelectionOutput}, StoreSelectionSource{task.StoreSelectionSource}, NodeOutputs{task.NodeOutputs}, BoundaryHoleAttribute{task.BoundaryHoleAttribute}, Stencil{task.Stencil}, Places{task.Places} {}
 MeshTopologyEdit::MeshTopologyEdit(MeshTopologyEdit &&) noexcept = default;
 MeshTopologyEdit::~MeshTopologyEdit() = default;
 
@@ -1106,8 +1126,18 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         auto &job = plan.JobOf();
         edit->SourceTriangles = chain.Scratch.Allocate(edit->AddedTriangleCount);
         job.DstTriangleSources = {chain.Scratch.Buffer.Slot, edit->SourceTriangles.Offset};
-        if (plan.ProvenancePairs) job.Provenance = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(2u * plan.ProvenancePairs).Offset};
         plan.NewVertices = meshes.InsertElements(edit->StoreId, D::Vertex, edit->Output->NewCounts[0], &chain.Scratch);
+        if (auto *stencil = edit->Stencil) {
+            // Inputs use compact topology ordinals. Outputs retain the mesh's sparse handles.
+            stencil->Count = job.DstVertexCount;
+            stencil->Span = a.Vertices.LiveBound(meshes.Get(edit->StoreId).Vertices);
+            stencil->Data = stencil->Arena->Allocate(job.SrcVertexCount + 2u * (stencil->Span + plan.ProvenancePairs));
+            stencil->Headers = stencil->Data.Offset + job.SrcVertexCount;
+            if (stencil->Span != stencil->Count) std::ranges::fill(stencil->Arena->GetMutable({stencil->Headers, 2u * stencil->Span}), InvalidOffset);
+            job.Stencil = {stencil->Arena->Buffer.Slot, stencil->Headers};
+            job.Control = stencil->Control;
+            job.Provenance = {job.Stencil.Slot, job.Stencil.Offset + 2u * stencil->Span};
+        } else if (plan.ProvenancePairs) job.Provenance = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(2u * plan.ProvenancePairs).Offset};
         plan.NewFaces = meshes.InsertElements(edit->StoreId, D::Face, edit->Output->NewCounts[1], &chain.Scratch);
         job.DstCornerOffset = meshes.InsertElements(edit->StoreId, D::Halfedge, counts.Halfedges, nullptr).First;
         job.DstTriangleOffset = edit->FirstTriangle = meshes.InsertElements(edit->StoreId, D::Triangle, edit->AddedTriangleCount, nullptr).First;
@@ -1264,6 +1294,9 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         meshes.WriteRecord(edit->StoreId).UnpairedCorners += connected.HalfedgeCount - plan.Neighborhood.Counts[1] - 2u * (state[0] - state[1]) + 2u * (state[2] - state[3]);
         CheckElementWork(chain.Scratch, edit->RetiredEdges);
         normals.push_back({edit->StoreId, edit->Repair->Elements[0], edit->Repair->Counts[0], edit->Repair->Elements[2], edit->Repair->Counts[2]});
+        const auto &job = plan.JobOf();
+        if (job.Op == MeshTopologyOp::Subdivide && (job.Flags & TopologyFlagLimit))
+            normals.back().Limit = {{plan.Jobs->Constants.Source.VertexSlot, 0}, job.SrcConnectivity.Tables.Vertices};
     }
     meshes.PlanCornerClassification(r, chain, classes);
     EncodeDeriveMeshNormals(r, chain, chain.Scratch, normals);

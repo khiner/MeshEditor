@@ -69,7 +69,7 @@ MaterialPreviewScene::ShapeObject LoadShape(state::Registry &b, PreviewShape sha
     MaterialPreviewScene::ShapeObject object{.Shape = shape};
     auto &primitives = file->Primitives;
     const auto subject = [&](uint32_t primitive) { return file->Materials[primitives.MaterialIndices[primitive]].Name == SubjectMaterial; };
-    auto &colors = file->Attrs.Colors0.emplace(std::vector<vec4>(file->Mesh.FaceCount(), vec4{1.f}), SourceDomain::Face).Values;
+    auto &colors = file->Attrs.Colors0.emplace(std::vector<vec4>(file->Mesh.FaceCount(), vec4{1.f}), AttributeDomain::Face).Values;
     file->Attrs.Colors0ComponentCount = 3;
     for (uint32_t face = 0; face < file->Mesh.FaceCount(); ++face) {
         const auto primitive = primitives.ElementPrimitiveIndices[face];

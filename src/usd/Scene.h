@@ -48,6 +48,8 @@ struct Texcoords {
     std::string Name;
     bool Role{false}; // Typed as texture coordinates
     SourceValues<vec2> Values;
+    std::vector<uint32_t> Indices;
+    SurfaceInterpolation Interpolation{};
     std::vector<float> FlippedV; // 1 - v of each value, rounded once from the stored v
 };
 
@@ -58,9 +60,8 @@ enum class MeshKind : uint8_t {
 };
 struct Subdivision {
     SubdivisionRules Rules;
-    std::vector<std::array<uint32_t, 2>> CreaseEdges;
-    std::vector<float> CreaseSharpness;
-    uint32_t Levels{};
+    uint32_t Levels{7}, RenderLevels{7};
+    bool Limit{true}, EditCage{true}, AnimatedRules{};
 };
 struct GeometrySamples {
     std::string Prim;
@@ -194,7 +195,7 @@ inline std::span<const MaterialSlot> MaterialSlotsOf(const Scene &scene, const S
     return {};
 }
 
-bool SamplePoints(const Stage &, std::string_view path, Time, bool motion, std::span<Vertex>);
+bool SamplePoints(const Stage &, std::string_view path, Time, bool motion, std::span<Vertex>, Time base = {});
 std::expected<SceneMesh, std::string> SampleMesh(const Stage &, std::string_view path, double time, bool motion, Time base = {});
 bool UsesOrientationsf(Prim);
 void PartitionInstances(PointInstancer &);

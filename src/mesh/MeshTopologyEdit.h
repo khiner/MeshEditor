@@ -61,6 +61,7 @@ private:
     Element StoreSelectionSource;
     TopologyOutputs NodeOutputs;
     uint32_t BoundaryHoleAttribute;
+    SubdivisionStencil *Stencil;
     bool Places;
     MeshTopologyEdit(mtl::ComputeChain &, const MeshTopologyTask &);
     std::optional<Closures> RecordClosures(state::Registry &, const MeshTopologyTask &, std::optional<PrimitiveListReferences>, const SpatialFaceWork *);

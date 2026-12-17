@@ -32,16 +32,16 @@ struct PreparedMesh {
 // Expand `n` words per corner from the channel domain, with optional wire corners last.
 // Use vertex values for wire corners and zero for other domains.
 template<typename T>
-std::vector<T> GatherCorners(const MeshData &data, SourceDomain domain, std::vector<T> values, uint32_t n, bool wires) {
+std::vector<T> GatherCorners(const MeshData &data, AttributeDomain domain, std::vector<T> values, uint32_t n, bool wires) {
     const auto count = size_t(wires ? data.HalfedgeCount() : data.FaceCorners.size()) * n;
-    if (domain == SourceDomain::Corner) {
+    if (domain == AttributeDomain::Corner) {
         values.resize(count);
         return values;
     }
     std::vector<T> out;
     out.reserve(count);
     const auto append = [&](uint32_t element) { out.insert(out.end(), values.begin() + size_t(element) * n, values.begin() + size_t(element + 1u) * n); };
-    if (domain == SourceDomain::Face) {
+    if (domain == AttributeDomain::Face) {
         for (uint32_t face = 0u; face < data.FaceCount(); ++face) {
             for (uint32_t k = 0u; k < data.FaceSize(face); ++k) append(face);
         }
@@ -63,14 +63,16 @@ std::vector<T> GatherCorners(const MeshData &data, SourceDomain domain, std::vec
 }
 
 template<typename T>
-void PermuteFaces(const MeshData &data, std::span<const uint32_t> faces, SourceDomain domain, std::vector<T> &values, uint32_t n) {
-    if (domain == SourceDomain::Vertex) return;
+void PermuteFaces(const MeshData &data, std::span<const uint32_t> faces, AttributeDomain domain, std::vector<T> &values, uint32_t n) {
+    if (domain == AttributeDomain::Vertex) return;
     std::vector<T> sorted;
     sorted.reserve(values.size());
     for (const auto face : faces) {
-        const auto first = domain == SourceDomain::Face ? face : data.FaceStart(face), count = domain == SourceDomain::Face ? 1u : data.FaceSize(face);
+        const auto first = domain == AttributeDomain::Face ? face : data.FaceStart(face), count = domain == AttributeDomain::Face ? 1u : data.FaceSize(face);
         sorted.insert(sorted.end(), values.begin() + size_t(first) * n, values.begin() + size_t(first + count) * n);
     }
+    // Loose edge values follow all face corners and keep their order.
+    if (domain == AttributeDomain::Edge) sorted.append_range(std::span{values}.subspan(sorted.size()));
     values = std::move(sorted);
 }
 
@@ -93,9 +95,9 @@ void OrderFaces(MeshData &data, MeshAttributes &attrs, MeshPrimitives &primitive
         for_each_channel([&](auto &channel) { PermuteFaces(data, perm, channel.Domain, channel.Values, 1u); });
         for (auto &custom : attrs.Custom) PermuteFaces(data, perm, custom.Domain, custom.Words, AttributeComponents(custom.Type));
         if (auto &shading = attrs.Shading) {
-            PermuteFaces(data, perm, SourceDomain::Face, shading->FlatFaces, 1u);
-            PermuteFaces(data, perm, SourceDomain::Corner, shading->SharpEdges, 1u);
-            if (!shading->CornerNormals.empty()) PermuteFaces(data, perm, SourceDomain::Corner, shading->CornerNormals, 1u);
+            PermuteFaces(data, perm, AttributeDomain::Face, shading->FlatFaces, 1u);
+            PermuteFaces(data, perm, AttributeDomain::Corner, shading->SharpEdges, 1u);
+            if (!shading->CornerNormals.empty()) PermuteFaces(data, perm, AttributeDomain::Corner, shading->CornerNormals, 1u);
         }
         const bool spelled_offsets = !data.FaceOffsets.empty();
         std::vector<uint32_t> sorted_offsets, sorted_corners, sorted_indices;
@@ -117,7 +119,9 @@ void OrderFaces(MeshData &data, MeshAttributes &attrs, MeshPrimitives &primitive
     }
 }
 
-PreparedMesh PrepareMeshSources(MeshData &data, MeshAttributes &attrs) {
+PreparedMesh PrepareMeshSources(MeshSource &source) {
+    auto &data = source.Data;
+    auto &attrs = source.Attrs;
     const auto face_count = data.FaceCount();
     // Tangents, colors and UVs attach to polygon corners before welding rewrites vertex indices.
     PreparedMesh prepared;
@@ -134,11 +138,11 @@ PreparedMesh PrepareMeshSources(MeshData &data, MeshAttributes &attrs) {
         gather_corners(attrs.TexCoords2, prepared.Layers.Uvs[2]);
         gather_corners(attrs.TexCoords3, prepared.Layers.Uvs[3]);
         gather_corners(attrs.Normals, prepared.AuthoredCornerNormals, false);
-        // Preserve face and edge domains and map other attributes to corners.
+        // Only welding changes vertex indices. Otherwise keep vertex and varying fields on vertices.
         for (auto &custom : attrs.Custom) {
-            if (custom.Domain == SourceDomain::Face || custom.Domain == SourceDomain::Edge) continue;
+            if (!source.Weld || custom.Domain != AttributeDomain::Vertex) continue;
             custom.Words = GatherCorners(data, custom.Domain, std::move(custom.Words), AttributeComponents(custom.Type), true);
-            custom.Domain = SourceDomain::Corner;
+            custom.Domain = AttributeDomain::Corner;
         }
     }
     return prepared;
@@ -152,59 +156,51 @@ void CreateCustomAttributes(MeshStore &meshes, uint32_t id, std::span<const Cust
     const auto vertices = a.Vertices.Dense(record.Vertices), corners = a.FaceCorners.Dense(record.FaceCorners), faces = a.FaceTriangles.Dense(record.FaceData);
     const Mesh mesh{meshes, id};
     const auto &c = mesh.GetConnectivity();
-    uint32_t face_corners = 0u;
-    for (const auto f : mesh.faces()) face_corners += c.FaceRange(*f).y - c.FaceRange(*f).x;
+    const auto face_corners = faces.Count ? c.FaceRange(faces.Count - 1).y : 0u;
+    std::vector<uint32_t> first;
     for (const auto &custom : attributes) {
         const auto n = AttributeComponents(custom.Type);
-        std::vector<uint32_t> element_words;
-        bool uniform = custom.Domain == SourceDomain::Corner;
-        if (uniform) {
-            element_words.assign(size_t(vertices.Count) * n, 0u);
-            std::vector<uint8_t> seen(vertices.Count, 0u);
-            const auto corner_vertices = a.FaceCorners.Get(corners);
-            for (uint32_t k = 0u; k < face_corners && uniform; ++k) {
-                const auto v = corner_vertices[k];
-                const auto value = std::span{custom.Words}.subspan(size_t(k) * n, n);
-                const auto stored = std::span{element_words}.subspan(size_t(v) * n, n);
-                if (!seen[v]) std::ranges::copy(value, stored.begin());
-                else uniform = std::ranges::equal(value, stored);
-                seen[v] = 1u;
+        const auto &words = custom.Words;
+        auto domain = custom.Domain;
+        if (domain == AttributeDomain::Corner && custom.Interpolation == SurfaceInterpolation::Automatic) {
+            const auto indices = a.FaceCorners.Get(corners);
+            if (first.empty()) {
+                // Retain the first wire value only for vertices with no incident face.
+                first.assign(vertices.Count, InvalidOffset);
+                for (auto k = corners.Count; k--;) first[indices[k]] = k;
             }
-            // Use the first wire corner value for wire-only vertices.
-            for (uint32_t k = face_corners; uniform && k < corners.Count && size_t(k + 1u) * n <= custom.Words.size(); ++k) {
-                const auto v = corner_vertices[k];
-                if (std::exchange(seen[v], uint8_t{1u})) continue;
-                std::ranges::copy(std::span{custom.Words}.subspan(size_t(k) * n, n), element_words.begin() + size_t(v) * n);
+            domain = AttributeDomain::Vertex;
+            for (uint32_t k = 0; k < face_corners; ++k) {
+                const auto other = first[indices[k]];
+                if (other != k && std::memcmp(&words[size_t(k) * n], &words[size_t(other) * n], n * sizeof(uint32_t))) {
+                    domain = AttributeDomain::Corner;
+                    break;
+                }
             }
         }
-        // Use the last incoming face corner for each edge and append wire values in wire order.
-        if (custom.Domain == SourceDomain::Edge) {
-            element_words.assign(size_t(mesh.EdgeCount()) * n, 0u);
-            const auto copy = [&](uint32_t value, uint32_t h) { std::ranges::copy(std::span{custom.Words}.subspan(size_t(value) * n, n), element_words.begin() + size_t(*c.Edge(he::HH{h})) * n); };
-            for (uint32_t h = 0u; h < face_corners; ++h) copy(h, h);
-            for (uint32_t k = 0u; size_t(face_corners + k + 1u) * n <= custom.Words.size() && face_corners + 2u * k < corners.Count; ++k) copy(face_corners + k, face_corners + 2u * k);
-        }
-        const auto domain = uniform || custom.Domain == SourceDomain::Vertex ? AttributeDomain::Vertex :
-            custom.Domain == SourceDomain::Face                              ? AttributeDomain::Face :
-            custom.Domain == SourceDomain::Edge                              ? AttributeDomain::Edge :
-                                                                               AttributeDomain::Corner;
-        const auto &words = uniform || domain == AttributeDomain::Edge ? element_words : custom.Words;
         const auto count = domain == AttributeDomain::Vertex ? vertices.Count : domain == AttributeDomain::Face ? faces.Count :
-            domain == AttributeDomain::Edge                                                                     ? uint32_t(element_words.size() / n) :
+            domain == AttributeDomain::Edge                                                                     ? mesh.EdgeCount() :
                                                                                                                   corners.Count;
         const std::string_view name{custom.Name.data(), strnlen(custom.Name.data(), custom.Name.size())};
         auto attribute = meshes.FindAttribute(id, name);
-        if (attribute != InvalidOffset && (meshes.GetAttribute(attribute).Domain != domain || meshes.GetAttribute(attribute).Type != custom.Type)) {
+        if (attribute != InvalidOffset && (meshes.GetAttribute(attribute).Domain != domain || meshes.GetAttribute(attribute).Type != custom.Type || meshes.GetAttribute(attribute).Interpolation != custom.Interpolation)) {
             meshes.ReleaseAttribute(attribute);
             attribute = InvalidOffset;
         }
         const bool fresh = attribute == InvalidOffset;
-        if (fresh) attribute = meshes.AddAttribute(id, domain, custom.Type, name).value();
+        if (fresh) attribute = meshes.AddAttribute(id, domain, custom.Type, name, {}, custom.Interpolation).value();
         WithAttributeScalar(custom.Type, [&]<AttributeScalar T>() {
             const auto values = std::make_unique<T[]>(count);
-            for (uint32_t i = 0u; i < std::min(count, uint32_t(words.size() / n)); ++i) {
-                if constexpr (std::same_as<T, bool>) values[i] = words[i] != 0u;
-                else std::memcpy(&values[i], &words[size_t(i) * n], sizeof(T));
+            // Incoming corners address edges, followed by one value per loose edge.
+            const bool edge = domain == AttributeDomain::Edge;
+            const auto end = edge ? face_corners + (corners.Count - face_corners) / 2 : count;
+            for (uint32_t i = 0; i < end; ++i) {
+                const auto src = domain == custom.Domain ? i : first[i];
+                if (src >= words.size() / n) continue;
+                const auto h = i < face_corners ? i : face_corners + 2 * (i - face_corners);
+                const auto dst = edge ? *c.Edge(he::HH{h}) : i;
+                if constexpr (std::same_as<T, bool>) values[dst] = words[src] != 0u;
+                else std::memcpy(&values[dst], &words[size_t(src) * n], sizeof(T));
             }
             if (!fresh) {
                 const auto previous = meshes.AttributeView<T>(attribute);
@@ -337,7 +333,7 @@ std::optional<SourceRefresh> RefreshMeshSource(state::Registry &r, uint32_t id, 
         if (connectivity.FaceRange(f).x != data.FaceStart(f)) return {};
 
     const bool moved = refresh_positions();
-    auto prepared = PrepareMeshSources(data, source.Attrs);
+    auto prepared = PrepareMeshSources(source);
     std::vector<uint32_t> removed;
     store.ForEachNamedAttribute(id, [&](uint32_t i, const NamedAttribute &attr) {
         if (!std::ranges::contains(source.Attrs.Custom, attr.Name, &CustomAttribute::Name)) removed.push_back(i);
@@ -367,7 +363,7 @@ std::vector<CreatedMesh> CreateMeshes(state::Registry &r, std::span<MeshSource> 
         const profile::CpuScope scope{"PrepareMeshes"};
         ParallelFor(uint32_t(sources.size()), [&](uint32_t i) {
             OrderFaces(sources[i].Data, sources[i].Attrs, sources[i].Primitives);
-            prepared[i] = PrepareMeshSources(sources[i].Data, sources[i].Attrs);
+            prepared[i] = PrepareMeshSources(sources[i]);
         });
     }
     // Release host copies before the in-place GPU weld.

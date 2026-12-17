@@ -4,6 +4,7 @@
 #include "animation/Clips.h"
 #include "animation/Fields.h"
 #include "gltf/GltfScene.h"
+#include "graph/Cook.h"
 #include "graph/GeometryCache.h"
 #include "graph/Graph.h"
 #include "image/ImageDecode.h"
@@ -762,6 +763,73 @@ def Xform "Base" {
     expect(Length(WorldTransformOf(r, find("Lever"))->P - vec3{2, 0, 0}) < 1.e-6f);
 }
 
+void AnimatedSurface(Fixture &f, const std::filesystem::path &dir) {
+    WriteFile(dir / "surface.usda", R"(#usda 1.0
+(
+    metersPerUnit = 1
+    startTimeCode = 1
+    endTimeCode = 3
+)
+def Mesh "Sheet" {
+    uniform token subdivisionScheme = "loop"
+    float[] primvars:heat = [0,0,1] (interpolation = "varying")
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0,1,2]
+    point3f[] points.timeSamples = {
+        1: [(0,0,0),(1,0,0),(0,1,0)],
+        3: [(0,0,0),(1,0,0),(0,1,2)]
+    }
+}
+)");
+    f.Do(action::io::Load{dir / "surface.usda"});
+    const auto nodes = f.R.view<const graph::SubdivisionSurface>();
+    if (!expect(nodes.size() == 1u)) return;
+    const auto surface = *nodes.begin(), mesh = f.R.get<const graph::GraphNode>(surface).Graph;
+    const auto faces = [&] { return GetMesh(f.R, mesh).FaceCount(); };
+    expect(faces() == 4u);
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 0u));
+    f.Do(action::timeline::SetFrame{3});
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 1u));
+    const auto raised = GetMesh(f.R, mesh);
+    for (auto v : raised.vertices()) {
+        const auto p = test::Position(raised, v);
+        expect(std::abs(p.z - 2.f * p.y) < 1.e-5f);
+    }
+    // A fifth split crosses the first partially occupied block and leaves a gap in the handles.
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 5u));
+    const auto cooked = f.R.Resources.get<const CookCount>().Nodes;
+    f.Do(action::timeline::SetFrame{2});
+    expect(f.R.Resources.get<const CookCount>().Nodes == cooked);
+    const auto sheet = GetMesh(f.R, mesh);
+    expect(sheet.VertexCount() == 561u);
+    const auto heat = f.Store().FindAttribute(sheet.GetStoreId(), "heat");
+    expect(f.Store().GetAttribute(heat).Domain == AttributeDomain::Vertex && f.Store().AttributeView<float>(heat)[2] == 1.f);
+    for (const auto v : sheet.vertices()) {
+        const auto p = test::Position(sheet, v);
+        expect(std::abs(p.z - p.y) < 1.e-5f);
+    }
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Levels>(surface, 1u));
+    f.Do(action::selection::SelectAll{});
+    f.EnterEdit(Element::Face);
+    expect(faces() == 1u);
+    const auto *preview = f.R.try_get<const graph::GraphPlacements>(mesh);
+    expect(preview && preview->SurfacePreview && GetMesh(f.R, preview->MeshEntity).FaceCount() == 4u);
+    f.Do(action::selection::SelectAll{});
+    const auto preview_mesh = preview->MeshEntity;
+    f.Stage(action::view::TransformElements{{.P = {0.f, 0.f, 1.f}}});
+    f.Stage(action::view::TransformElements{{.P = {0.f, 0.f, 2.f}}});
+    const auto moved = GetMesh(f.R, preview_mesh);
+    for (auto v : moved.vertices()) expect(std::abs(test::Position(moved, v).z - test::Position(moved, v).y - 2.f) < 1.e-5f);
+    f.CommitGesture();
+    f.Do(action::mesh::Extrude{});
+    expect(f.R.get<const graph::GeometryGraph>(mesh).DisplayNode == surface);
+    expect(faces() == 5u);
+    f.Do(action::view::SetInteractionMode{InteractionMode::Object});
+    // Extrusion creates quads. Switching to Catmull-Clark makes the cage valid again.
+    f.Do(action::UpdateOf<&graph::SubdivisionSurface::Scheme>(surface, SubdivisionScheme::CatmullClark));
+    expect(faces() == 18u);
+}
+
 void AnimatedGeometry(Fixture &f, const std::filesystem::path &file) {
     f.Do(action::io::Load{std::filesystem::path{MESHEDITOR_SOURCE_DIR} / "tests/fixtures/usd/animated_geometry.usda"});
     state::Entity source = state::Null;
@@ -1266,6 +1334,7 @@ def Xform "Group" {
         Scenario(f, other, "camera shot", [&](Fixture &f) { CameraShot(f, package.Path); });
         Scenario(f, other, "strands", [&](Fixture &f) { Strands(f, package.Path / "strands.usdc"); });
         Scenario(f, other, "transform operations", [&](Fixture &f) { TransformOperations(f, package.Path / "operations.usdc"); });
+        Scenario(f, other, "animated surface", [&](Fixture &f) { AnimatedSurface(f, package.Path); });
         Scenario(f, other, "animated geometry", [&](Fixture &f) { AnimatedGeometry(f, package.Path / "animated.usdc"); });
         Scenario(f, other, "animated clip", [&](Fixture &f) { AnimatedClip(f, package.Path / "clip.usdz"); });
         Scenario(f, other, "animated topology", [&](Fixture &f) { AnimatedTopology(f, package.Path / "topology.usda"); });

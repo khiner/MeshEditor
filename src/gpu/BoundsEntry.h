@@ -10,5 +10,6 @@ struct BoundsEntry {
     uint32_t VertexBlocksSlot DEFAULT(InvalidSlot);
     uint32_t VertexOwner DEFAULT(InvalidOffset);
     uint32_t BoundsNamespace DEFAULT(InvalidOffset);
+    uint32_t Surface DEFAULT(InvalidOffset);
     SlotOffset VertexRoot DEFAULT(); // The mesh's live vertex bounds, when it has selection state.
 };

@@ -34,10 +34,9 @@ struct SubdivisionPlan {
     uint32_t HoleAttribute;
     bool AddsHoles;
 };
-SubdivisionPlan PlanSubdivision(MeshStore &, uint32_t id, uint32_t levels, const SubdivisionRules &);
+SubdivisionPlan PlanSubdivision(MeshStore &, uint32_t id, uint32_t levels, const SubdivisionRules &, bool limit = false);
 // Delete marked faces after all levels and release any plan-created mask.
-// Return none without marked faces.
-std::optional<MeshTopologyTask> HoleTask(MeshStore &, uint32_t id, uint32_t attribute, bool temporary);
+MeshTopologyTask HoleTask(const MeshStore &, uint32_t id, uint32_t attribute);
 // Require at least four nondegenerate selected vertices for hull replacement.
 std::vector<MeshTopologyTask> ConvexHullTasks(state::Registry &, const Mesh &, const GeometrySelection &);
 // Pass the hull tasks to `then` after submission.

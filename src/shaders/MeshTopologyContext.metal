@@ -235,6 +235,8 @@ struct TopoContext {
     }
     bool SrcSelectedFace(device const MeshTopologyJob &job,uint f) const {
         if (f>=job.SrcFaceCount) return false;
+        if (job.Op == MeshTopologyOp::DeleteFaces && job.Param0Attribute.ValuesSlot != InvalidSlot)
+            return ReadNamedAttribute(B,job.Param0Attribute,AttributeType::Bool,SrcFaceDomain(job).Handle(f)).x != 0u;
         return (job.Flags&TopologyFlagSelectAll) || Scratch()[job.SelectionOffset+job.SrcVertexCount+job.SrcHalfedgeCount+f]!=0u;
     }
 
@@ -396,7 +398,9 @@ inline void TopoCopyAttributes(TopoContext ctx, device const MeshTopologyJob &jo
     const uint2 run = TopoAttributeRun(job, domain);
     for (uint i = run.x; i < run.y; ++i) {
         const TopologyAttribute attribute = TopoAttribute(ctx, job, i);
-        TopoWriteAttribute(ctx, attribute, handle, TopoReadAttribute(ctx, attribute, source));
+        auto value = TopoReadAttribute(ctx, attribute, source);
+        if (domain == AttributeDomain::Face && attribute.IsIndex && value.x == InvalidOffset) value.x = source;
+        TopoWriteAttribute(ctx, attribute, handle, value);
     }
 }
 // Floats blend by weight, and ints and bools take the nearest source.

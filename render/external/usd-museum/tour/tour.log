@@ -10,17 +10,12 @@ Warning: Articulation roots import as joints of their bodies
 Warning: Elliptic cone limits import as a limit about each swing axis
 Warning: Physics scenes after the first are left out
 Warning: AlienPlant prims import as Empties
-Warning: BasisCurves prims without points are left out (2 prims)
 Warning: Blend shape inbetweens are left out
 Warning: Capsules of two radii draw with their bottom radius
-Warning: Cubic BasisCurves are left out (2 prims)
 Warning: Cylinder prims of purpose guide are left out
 Warning: DeptBall prims import as Empties
-Warning: DomeLight_1 prims after the first visible dome are left out
 Warning: Dual quaternion skinning imports as linear skinning (3 prims)
 Warning: FancyLamp prims import as Empties
-Warning: HermiteCurves prims import as Empties
-Warning: Meshes of the loop subdivision scheme import as their polygons
 Warning: Model draw mode bounds is left out, so its models draw their geometry
 Warning: Model draw mode cards is left out, so its models draw their geometry (19 prims)
 Warning: Model draw mode origin is left out, so its models draw their geometry
@@ -31,22 +26,37 @@ Warning: Preliminary_Action prims import as Empties
 Warning: Preliminary_Behavior prims import as Empties
 Warning: Preliminary_Text prims import as Empties
 Warning: Preliminary_Trigger prims import as Empties
+Warning: Projective transform retained with affine display on /museum/cameras/Animation_Wing
+Warning: Projective transform retained with affine display on /museum/cameras/Geometry_Wing
+Warning: Projective transform retained with affine display on /museum/cameras/Highlight_Machine
+Warning: Projective transform retained with affine display on /museum/cameras/Instancing_Wing
+Warning: Projective transform retained with affine display on /museum/cameras/Lights_Wing
+Warning: Projective transform retained with affine display on /museum/cameras/Stop_Cameras_Exposure
+Warning: Projective transform retained with affine display on /museum/cameras/Stop_Materials_Binding
+Warning: Projective transform retained with affine display on /museum/cameras/Stop_Materials_Textures
+Warning: Projective transform retained with affine display on /museum/cameras/Stop_Physics_Machine
+Warning: Projective transform retained with affine display on /museum/cameras/Stop_Stage_Visibility
+Warning: Projective transform retained with affine display on /museum/cameras/tour_cam
+Warning: Projective transform retained with affine display on /museum/wings/lights/shaping/shaping/Pieces/Narrow/Light
+Warning: Projective transform retained with affine display on /museum/wings/lights/shaping/shaping/Pieces/Wide/Light
 Warning: RenderPass prims import as Empties
-Warning: RenderSettings prims import as Empties
+Warning: Sampled a transform spline at the display rate on /museum/wings/foundations/files/encodings/Pieces/Crates/C0_12_0/Crate/Body/Lift
+Warning: Sampled a transform spline at the display rate on /museum/wings/foundations/files/encodings/Pieces/Crates/C0_13_0/Crate/Body/Lift
 Warning: SpatialAudio prims import as Empties
-Warning: Spline-valued attributes are resampled at each frame of the stage's range (2 prims)
 Warning: TetMesh prims import as Empties (2 prims)
 Warning: The SkelAnimation /museum/wings/animation/characters/skinning/Hero/Performer/Anim_HoldPose is read by no skeleton or mesh binding, so it is left out
 Warning: The SkelAnimation /museum/wings/animation/characters/skinning/Hero/Performer/Anim_SoliloquyInPlace is read by no skeleton or mesh binding, so it is left out
 Warning: The SkelAnimation /museum/wings/instancing/crowds/crowds/Audience/Anims/ArmsUp is read by no skeleton or mesh binding, so it is left out
-Warning: Time-sampled points and normals import at the first time the points are sampled, or else at the default time (2 prims)
 Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Jumps/Pieces/Dual/Ride/Piston import at their default values
 Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Jumps/Pieces/Held/Ride/Piston import at their default values
 Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Jumps/Pieces/Regress/Ride/Piston import at their default values
+Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Loops/Pieces/Inner/Ride/Piston import at their default values
 Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Loops/Pieces/Oscillate/Ride/Piston import at their default values
 Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Loops/Pieces/Repeat/Ride/Piston import at their default values
 Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Loops/Pieces/Reset/Ride/Piston import at their default values
 Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Tangents/Pieces/Bounce/Ride/Piston import at their default values
+Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Tangents/Pieces/Hermite/Ride/Piston import at their default values
+Warning: Time-varying shape parameters on /museum/wings/animation/splines/splines/Stands/Tangents/Pieces/Tangents/Ride/Piston import at their default values
 Warning: Time-varying shape parameters on /museum/wings/foundations/model/specifiers/Pieces/Uniform/Spot/Scroll import at their default values
 Warning: Volume prims import as Empties (2 prims)
 Warning: Xform prims below point instancers outside their prototypes are left out (31 prims)
@@ -74,5 +84,5 @@ Warning: Material 'Glass' blends by its opacity in the transparent opacity mode,
 Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
 Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
 Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-VideoRecorder: 2304x1294 @ 24fps -> render/external/usd-museum/tour/tour.mp4
+VideoRecorder: 2304x1296 @ 24fps -> render/external/usd-museum/tour/tour.mp4
 VideoRecorder: wrote 72 frames

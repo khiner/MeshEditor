@@ -12,7 +12,7 @@ namespace {
 vec2 StoredUv(float u, float v) { return {u, 1.f - v}; }
 std::optional<SourceValues<vec2>> CornerUvs(std::vector<vec2> uvs) {
     if (uvs.empty()) return {};
-    return SourceValues<vec2>{std::move(uvs), SourceDomain::Corner};
+    return SourceValues<vec2>{std::move(uvs), AttributeDomain::Corner};
 }
 
 constexpr std::array<std::array<uint32_t, 2>, 4> CellCorners{{{0u, 0u}, {1u, 0u}, {1u, 1u}, {0u, 1u}}};

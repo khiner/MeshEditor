@@ -984,7 +984,7 @@ std::optional<uint32_t> MeshStore::CloneStored(store::Hash128 state, uint32_t so
             if (range.Count) reader.Copy(arena.Buffer, uint64_t(entry.Values.Offset) * Stride, uint64_t(range.Offset) * Stride, uint64_t(range.Count) * Stride);
             return range;
         });
-        AcquireAttribute({.Record = id, .Domain = entry.Domain, .Type = entry.Type, .Name = entry.Name, .Values = values, .Default = entry.Default});
+        AcquireAttribute(entry.WithStorage(id, values));
     }
     if (reader.Failed) {
         Release(id);
@@ -1335,9 +1335,9 @@ std::optional<MeshStore::Change> MeshStore::RestoreRecord(store::Hash128 state, 
         }
         Range values = reuse ? found->second.Values : Range{};
         WithAttributeValues(Buffers.Named, entry.Type, [&](auto &arena) { restore_range(arena, entry.Values, values, entry.Values.Count); });
-        NamedAttribute restored{.Record = id, .Domain = entry.Domain, .Type = entry.Type, .Name = entry.Name, .Values = values, .Default = entry.Default};
+        auto restored = entry.WithStorage(id, values);
         if (reuse) {
-            if (found->second.Values.Offset != values.Offset || found->second.Values.Count != values.Count || found->second.Default != entry.Default) WriteAttribute(found->first) = restored;
+            if (found->second.Values.Offset != values.Offset || found->second.Values.Count != values.Count || found->second.Default != entry.Default || found->second.Interpolation != entry.Interpolation) WriteAttribute(found->first) = restored;
         } else {
             AcquireAttribute(std::move(restored));
         }
@@ -1822,11 +1822,11 @@ uint32_t MeshStore::AcquireAttribute(NamedAttribute &&entry) {
     return attribute;
 }
 
-std::expected<uint32_t, MeshStore::AttributeError> MeshStore::AddAttribute(uint32_t id, AttributeDomain domain, AttributeType type, std::string_view name, AttributeValue fallback) {
+std::expected<uint32_t, MeshStore::AttributeError> MeshStore::AddAttribute(uint32_t id, AttributeDomain domain, AttributeType type, std::string_view name, AttributeValue fallback, SurfaceInterpolation interpolation) {
     if (!Records.at(id).Alive) throw std::invalid_argument("Retired mesh.");
     if (name.empty() || name.size() >= AttributeName{}.size()) return std::unexpected{AttributeError::InvalidName};
     if (FindAttribute(id, name) != InvalidOffset) return std::unexpected{AttributeError::Duplicate};
-    NamedAttribute entry{.Record = id, .Domain = domain, .Type = type, .Name = AttributeNameOf(name), .Default = fallback};
+    NamedAttribute entry{.Record = id, .Domain = domain, .Type = type, .Name = AttributeNameOf(name), .Default = fallback, .Interpolation = interpolation};
     const auto elements = ElementDomainOf(domain);
     const auto blocks = WithDomain(Buffers, elements, [&](const auto &arena) { return arena.HandleBound(DomainSet(Records[id], elements)) / MeshElementBlockSize; });
     WithAttributeValues(Buffers.Named, type, [&](auto &values) {
@@ -1860,7 +1860,7 @@ std::expected<void, MeshStore::AttributeError> MeshStore::RenameAttribute(uint32
 
 std::expected<uint32_t, MeshStore::AttributeError> MeshStore::CopyAttribute(uint32_t attribute, std::string_view name) {
     const auto entry = NamedAttributes.at(attribute);
-    const auto copy = AddAttribute(entry.Record, entry.Domain, entry.Type, name, entry.Default);
+    const auto copy = AddAttribute(entry.Record, entry.Domain, entry.Type, name, entry.Default, entry.Interpolation);
     if (!copy) return copy;
     WithAttributeValues(Buffers.Named, entry.Type, [&](auto &values) {
         const auto to = NamedAttributes[*copy].Values;
@@ -2457,7 +2457,7 @@ uint32_t MeshStore::CreateGenerated(uint32_t source, const GeneratedMesh &m, std
     // Metal overwrites every live value. Clear only the padding in the last block.
     const auto blocks = ElementArena<uint32_t>::BlockCount(m.Vertices);
     GeneratedAttributes(*this, source, [&](uint32_t index, const NamedAttribute &entry) {
-        NamedAttribute out{.Record = id, .Domain = entry.Domain, .Type = entry.Type, .Name = entry.Name};
+        auto out = entry.WithStorage(id);
         WithAttributeValues(Buffers.Named, out.Type, [&](auto &values) {
             out.Values = values.Allocate(blocks);
             values.CaptureWrite(out.Values);
@@ -2515,6 +2515,7 @@ MeshStore::LayerChanges MeshStore::SetMeshLayers(uint32_t id, const MeshData &da
     const uint32_t face_count = data.FaceCount();
 
     auto &record = WriteRecord(id);
+    record.Interpolation = attrs.Interpolation;
     const bool refresh = record.FacePrimitivesReady;
     const bool shade = !refresh || record.HasAuthoredNormals || has_authored_normals || attrs.Shading.has_value();
     bool changed = shade;
@@ -2596,6 +2597,8 @@ uint32_t MeshStore::BeginTopologyOutput(uint32_t source, std::span<const uint32_
     Record record{
         .CornerAttributes = src.CornerAttributes,
         .VertexAttributes = src.VertexAttributes,
+        .Interpolation = src.Interpolation,
+        .SubdivisionLevel = src.SubdivisionLevel,
         .PrimitiveMaterials = Buffers.PrimitiveMaterials.Allocate(uint32_t(materials.size())),
         .FacePrimitivesReady = true,
         .SelectionSummary = Buffers.SelectionSummary.Allocate(1),
@@ -2609,7 +2612,7 @@ uint32_t MeshStore::BeginTopologyOutput(uint32_t source, std::span<const uint32_
     };
     std::ranges::copy(materials, Buffers.PrimitiveMaterials.GetMutable(record.PrimitiveMaterials).begin());
     std::vector<NamedAttribute> attributes;
-    const auto add = [&](uint32_t, const NamedAttribute &entry) { attributes.push_back({.Domain = entry.Domain, .Type = entry.Type, .Name = entry.Name, .Default = entry.Default}); };
+    const auto add = [&](uint32_t, const NamedAttribute &entry) { attributes.push_back(entry.WithStorage()); };
     ForEachNamedAttribute(source, add);
     const auto id = AcquireId(std::move(record));
     WriteSelectionSummary(id) = {};
@@ -2712,7 +2715,7 @@ std::vector<uint32_t> MeshStore::CloneMeshes(CloneCopies &copies, std::span<cons
                 if (range.Count) CaptureCopy(copies, arena.Buffer, sizeof(ArenaValue<std::remove_cvref_t<decltype(arena)>>), entry.Values.Offset, range.Offset, range.Count);
                 return range;
             });
-            AcquireAttribute({.Record = ids[i], .Domain = entry.Domain, .Type = entry.Type, .Name = entry.Name, .Values = values, .Default = entry.Default});
+            AcquireAttribute(entry.WithStorage(ids[i], values));
         }
         for (const auto domain : SelectionDomains) {
             ForEachPairRun(pairs[uint32_t(domain)], [&](uint32_t from, uint32_t to, uint32_t count) {
@@ -2899,6 +2902,12 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
         bool reclassify = false;
         for (const auto &part : parts | std::views::drop(1)) {
             const auto &src = Records.at(part.StoreId);
+            for (uint32_t i = 0; i < record.Interpolation.size(); ++i) {
+                const auto bit = i < 4 ? MeshAttributeBit_TexCoord0 << i : uint32_t(MeshAttributeBit_Color0);
+                if (!(src.CornerAttributes & bit)) continue;
+                if (!(record.CornerAttributes & bit)) record.Interpolation[i] = src.Interpolation[i];
+                else if (record.Interpolation[i] != src.Interpolation[i]) record.Interpolation[i] = SurfaceInterpolation::Automatic;
+            }
             record.CornerAttributes |= src.CornerAttributes;
             record.VertexAttributes |= src.VertexAttributes;
             record.FacePrimitivesReady |= src.FacePrimitivesReady;
@@ -2944,7 +2953,7 @@ std::vector<uint32_t> MeshStore::Concatenate(state::Registry &r, mtl::ComputeCha
         std::vector<NamedAttribute> attributes;
         for (const auto &part : parts) {
             ForEachNamedAttribute(part.StoreId, [&](uint32_t, const NamedAttribute &entry) {
-                if (std::ranges::none_of(attributes, [&](const NamedAttribute &a) { return a.NameView() == entry.NameView(); })) attributes.push_back({.Domain = entry.Domain, .Type = entry.Type, .Name = entry.Name, .Default = entry.Default});
+                if (std::ranges::none_of(attributes, [&](const NamedAttribute &a) { return a.NameView() == entry.NameView(); })) attributes.push_back(entry.WithStorage());
             });
         }
         ForEachArena(Buffers, [&](auto &, const ArenaInfo &, auto &&ranges) {
@@ -3501,6 +3510,7 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
     };
     put(r.CornerAttributes), put(r.VertexAttributes), put(r.FacePrimitivesReady), put(r.VertexPrimitivesReady), put(r.ConnectivityFaceStarts);
     put(r.SkinGroups), put(r.MorphBlocksReady), put(r.MorphTargetCount), put(r.TriangleCount), put(r.UnpairedCorners), put(r.HasAuthoredNormals), put(r.MorphShadingAuthored);
+    put_all(r.Interpolation);
     put_all(r.DefaultMorphWeights);
     const RecordTables tables{Buffers, r};
     const auto put_shape = [&](const auto &table) {
@@ -3552,7 +3562,7 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
     std::ranges::sort(named);
     for (const auto [name, attribute] : named) {
         const auto &entry = NamedAttributes[attribute];
-        put_all(name), put(entry.Domain), put(entry.Type), put(entry.Default);
+        put_all(name), put(entry.Domain), put(entry.Type), put(entry.Default), put(entry.Interpolation);
         WithAttributeScalar(entry.Type, [&]<AttributeScalar T>() {
             const auto view = AttributeView<T>(attribute);
             tables.ForEachLive(ElementDomainOf(entry.Domain), [&](uint32_t handle, uint32_t) { put(view[handle]); });

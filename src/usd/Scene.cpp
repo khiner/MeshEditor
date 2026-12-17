@@ -1,4 +1,5 @@
 #include "usd/Scene.h"
+#include "mesh/EdgeKey.h"
 #include "mesh/PointGeometry.h"
 #include "usd/CameraFields.h"
 #include "usd/Conversion.h"
@@ -170,7 +171,7 @@ GeometrySamples SamplesOf(Prim prim, std::span<const Primvar> primvars = {}) {
         result.WidthsOnly &= widths;
     };
     for (const auto &name : PropertyNames(prim)) {
-        static constexpr std::string_view streams[]{"points", "curveVertexCounts", "tangents", "widths", "faceVertexCounts", "faceVertexIndices", "normals", "holeIndices", "creaseIndices", "creaseLengths", "creaseSharpnesses", "cornerIndices", "cornerSharpnesses", "velocities", "accelerations", "positions", "orientations", "orientationsf", "scales", "angularVelocities", "ids", "protoIndices", "invisibleIds"};
+        static constexpr std::string_view streams[]{"points", "curveVertexCounts", "tangents", "widths", "faceVertexCounts", "faceVertexIndices", "normals", "interpolateBoundary", "faceVaryingLinearInterpolation", "triangleSubdivisionRule", "holeIndices", "creaseIndices", "creaseLengths", "creaseSharpnesses", "cornerIndices", "cornerSharpnesses", "velocities", "accelerations", "positions", "orientations", "orientationsf", "scales", "angularVelocities", "ids", "protoIndices", "invisibleIds"};
         if (!std::ranges::contains(streams, name) && !name.starts_with("mesheditor:")) continue;
         add(AttributeOf(prim, name), name == "points" || name == "velocities" || name == "accelerations", name == "widths");
     }
@@ -210,7 +211,7 @@ struct MeshJob {
     // Convert each subset to a Bool attribute on its element domain.
     struct ElementSet {
         std::string Name;
-        SourceDomain Domain;
+        AttributeDomain Domain;
         Array<int32_t> Indices; // Faces or points, or point pairs for edges
     };
     std::vector<ElementSet> ElementSets;
@@ -523,7 +524,7 @@ struct Reader {
             "interpolateBoundary", "faceVaryingLinearInterpolation", "triangleSubdivisionRule", "creaseIndices", "creaseLengths", "creaseSharpnesses",
             "cornerIndices", "cornerSharpnesses", "holeIndices", "size", "radius", "radiusBottom", "radiusTop", "height", "width", "length", "axis",
             "mesheditor:looseEdges", "mesheditor:edgePrimvars", "mesheditor:flatFaces", "mesheditor:sharpEdges", "mesheditor:normalOffsets",
-            "mesheditor:authoredNormals", "mesheditor:subdivisionLevels"
+            "mesheditor:authoredNormals", "mesheditor:subdivisionLevels", "mesheditor:renderLevels", "mesheditor:limitSurface", "mesheditor:editCage"
         };
         for (const auto name : attributes) {
             if (!same_attribute(AttributeOf(a, name), AttributeOf(b, name))) return false;
@@ -634,7 +635,7 @@ struct Reader {
             }
             // Return the fallback index for missing or unknown tokens.
             const auto token_index = [&](std::span<const std::string_view> tokens, std::string_view name, uint32_t fallback) {
-                const auto found = std::ranges::find(tokens, TokenOf(prim, name, tokens[fallback]));
+                const auto found = std::ranges::find(tokens, Read(prim, name, Token{std::string{tokens[fallback]}}, time).Text);
                 return found == tokens.end() ? fallback : uint32_t(found - tokens.begin());
             };
             const auto scheme = TokenOf(prim, "subdivisionScheme", SubdivisionSchemeTokens[0]);
@@ -645,7 +646,16 @@ struct Reader {
                                                    .FaceVarying = FaceVaryingInterpolation(token_index(FaceVaryingTokens, "faceVaryingLinearInterpolation", 2)),
                                                    .Triangles = TriangleSubdivision(token_index(TriangleSubdivisionTokens, "triangleSubdivisionRule", 0)),
                                                },
-                                               .Levels = uint32_t(std::max(Read<int32_t>(prim, "mesheditor:subdivisionLevels", 0, time), 0))};
+                                               .Levels = std::min(uint32_t(Read<int32_t>(prim, "mesheditor:subdivisionLevels", 7, time)), 7u),
+                                               .RenderLevels = std::min(uint32_t(Read<int32_t>(prim, "mesheditor:renderLevels", 7, time)), 7u),
+                                               .Limit = Read<bool>(prim, "mesheditor:limitSurface", true, time),
+                                               .EditCage = Read<bool>(prim, "mesheditor:editCage", true, time)};
+                mesh.Faceted = mesh.Subdivision->Rules.Scheme == SubdivisionScheme::Bilinear;
+                if (!mesh.Samples.Times.empty())
+                    for (auto name : {"interpolateBoundary", "faceVaryingLinearInterpolation", "triangleSubdivisionRule"}) {
+                        const auto attr = AttributeOf(prim, name);
+                        if (attr && HasTimeSamplesOrSpline(*attr)) mesh.Subdivision->AnimatedRules = true;
+                    }
                 job.CreaseIndices = GetArray<int32_t>(prim, "creaseIndices", time);
                 job.CreaseLengths = GetArray<int32_t>(prim, "creaseLengths", time);
                 job.CreaseSharpness = GetArray<float>(prim, "creaseSharpnesses", time);
@@ -653,7 +663,7 @@ struct Reader {
                 job.CornerSharpness = GetArray<float>(prim, "cornerSharpnesses", time);
                 job.Holes = GetArray<int32_t>(prim, "holeIndices", time);
             } else {
-                if (scheme == "loop") Problem("Meshes of the loop subdivision scheme import as their polygons");
+                if (scheme != "none") Problem(std::format("Unrecognized subdivision scheme {} on {}", scheme, path));
                 // Prefer explicit shading for right-handed meshes because UsdGeomMesh ignores subdivision normals.
                 if (!job.LeftHanded) job.FlatFaces = GetArray<int32_t>(prim, "mesheditor:flatFaces", time);
                 if (job.FlatFaces) {
@@ -700,8 +710,8 @@ struct Reader {
             if (IsElementSet(child)) {
                 const auto element = TokenOf(child, "elementType", "face");
                 if (auto values = GetArray<int32_t>(child, "indices", time)) {
-                    job.ElementSets.push_back({PrimIdentifier(child), element == "point" ? SourceDomain::Vertex : element == "edge" ? SourceDomain::Edge :
-                                                                                                                                      SourceDomain::Face,
+                    job.ElementSets.push_back({PrimIdentifier(child), element == "point" ? AttributeDomain::Vertex : element == "edge" ? AttributeDomain::Edge :
+                                                                                                                                         AttributeDomain::Face,
                                                std::move(*values)});
                 }
                 return;
@@ -1379,14 +1389,14 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
     // Return no domain for interpolation unsupported by the mesh type.
     struct Layout {
         uint32_t Count;
-        SourceDomain Domain;
+        AttributeDomain Domain;
     };
     const auto layout_of = [&](Interpolation interpolation) -> std::optional<Layout> {
         switch (interpolation) {
-            case Interpolation::Constant: return Layout{polygons ? face_count : point_count, polygons ? SourceDomain::Face : SourceDomain::Vertex};
-            case Interpolation::Uniform: return polygons ? std::optional{Layout{face_count, SourceDomain::Face}} : std::nullopt;
-            case Interpolation::Vertex: return Layout{point_count, SourceDomain::Vertex};
-            case Interpolation::FaceVarying: return polygons ? std::optional{Layout{corner_count, SourceDomain::Corner}} : std::nullopt;
+            case Interpolation::Constant: return Layout{polygons ? face_count : point_count, polygons ? AttributeDomain::Face : AttributeDomain::Vertex};
+            case Interpolation::Uniform: return polygons ? std::optional{Layout{face_count, AttributeDomain::Face}} : std::nullopt;
+            case Interpolation::Vertex: return Layout{point_count, AttributeDomain::Vertex};
+            case Interpolation::FaceVarying: return polygons ? std::optional{Layout{corner_count, AttributeDomain::Corner}} : std::nullopt;
         }
         return {};
     };
@@ -1404,7 +1414,7 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
     // Expand indexed primvars directly into their destination, including mixed color and opacity domains.
     const auto expand = [&](const FetchedPrimvar &p, Layout target, auto write) {
         const auto emit = [&](uint32_t e, uint32_t i) { write(e, size_t(p.Indices ? p.Indices->Elements[i] : i) * p.ElementSize); };
-        if (p.Interpolation == Interpolation::Constant || target.Domain != SourceDomain::Corner || (p.Interpolation == Interpolation::FaceVarying && !job.LeftHanded)) {
+        if (p.Interpolation == Interpolation::Constant || target.Domain != AttributeDomain::Corner || (p.Interpolation == Interpolation::FaceVarying && !job.LeftHanded)) {
             for (uint32_t e = 0; e < target.Count; ++e) emit(e, p.Interpolation == Interpolation::Constant ? 0u : e);
             return;
         }
@@ -1415,6 +1425,23 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
                 else emit(e, source_corner(f, e - face_starts[f]));
             }
         }
+    };
+    const auto semantic = [&](const FetchedPrimvar &p) {
+        if (!mesh.Subdivision) return SurfaceInterpolation::Automatic;
+        switch (p.Interpolation) {
+            case Interpolation::Constant: return SurfaceInterpolation::Constant;
+            case Interpolation::Uniform: return SurfaceInterpolation::Uniform;
+            case Interpolation::Vertex: return p.Varying ? SurfaceInterpolation::Varying : SurfaceInterpolation::Vertex;
+            case Interpolation::FaceVarying: return SurfaceInterpolation::FaceVarying;
+        }
+    };
+    const auto sharing = [&](const FetchedPrimvar &p, Layout layout) {
+        std::vector<uint32_t> indices;
+        if (mesh.Subdivision && p.Interpolation == Interpolation::FaceVarying) {
+            indices.resize(layout.Count);
+            expand(p, layout, [&](uint32_t e, size_t v) { indices[e] = uint32_t(v / p.ElementSize); });
+        }
+        return indices;
     };
     const auto components = [](const FetchedPrimvar &p) { return p.Values.Components * p.ElementSize; };
 
@@ -1462,6 +1489,8 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
             auto &colors = mesh.Attrs.Colors0.emplace(std::vector<vec4>(layout->Count, vec4{1, 1, 1, 1}), layout->Domain);
             const auto fill = [&](const FetchedPrimvar &p, uint32_t first, uint32_t n) {
                 if (!valid_layout(p)) return;
+                mesh.Attrs.Interpolation[first ? 5 : 4] = semantic(p);
+                if (semantic(p) == SurfaceInterpolation::FaceVarying) mesh.Attrs.Custom.emplace_back(AttributeNameOf(CornerIndexName(p.Name)), AttributeType::Int, sharing(p, *layout), AttributeDomain::Corner, SurfaceInterpolation::FaceVarying);
                 expand(p, *layout, [&](uint32_t e, size_t v) {
                     for (uint32_t c = 0; c < n; ++c) colors.Values[e][first + c] = Component(p, v, c);
                 });
@@ -1476,32 +1505,55 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
         std::erase_if(job.Primvars, [](const FetchedPrimvar &p) { return p.Name == "displayColor" || p.Name == "displayOpacity"; });
     }
 
+    // Expand sparse USD edge data in the mesh's incoming corner order, followed by loose edges.
+    using EdgeValues = std::unordered_map<uint64_t, uint32_t>;
+    const auto edge_attribute = [&](std::string_view name, AttributeType type, const EdgeValues &values) {
+        auto &words = mesh.Attrs.Custom.emplace_back(AttributeNameOf(name), type, std::vector<uint32_t>{}, AttributeDomain::Edge).Words;
+        words.reserve(corner_count + data.Edges.size());
+        const auto append = [&](uint32_t a, uint32_t b) {
+            const auto it = values.find(EdgeKey(a, b));
+            words.push_back(it == values.end() ? 0u : it->second);
+        };
+        for (uint32_t f = 0; f < face_count; ++f) {
+            const auto face = data.Face(f);
+            auto prev = face.back();
+            for (auto v : face) append(std::exchange(prev, v), v);
+        }
+        for (const auto &[a, b] : data.Edges) append(a, b);
+    };
     if (mesh.Subdivision && job.CreaseIndices && job.CreaseLengths && job.CreaseSharpness) {
-        auto &subdivision = *mesh.Subdivision;
         const auto indices = job.CreaseIndices->Elements;
         const auto lengths = job.CreaseLengths->Elements;
         const auto sharpness = job.CreaseSharpness->Elements;
-        size_t edges = 0;
-        for (const auto length : lengths) edges += size_t(std::max(length - 1, 0));
-        const bool per_edge = sharpness.size() == edges && sharpness.size() != lengths.size();
-        size_t at = 0, edge = 0;
-        for (size_t crease = 0; crease < lengths.size(); ++crease) {
-            const auto length = size_t(std::max(lengths[crease], 0));
-            if (at + length > indices.size()) break;
-            for (size_t k = 1; k < length; ++k, ++edge) {
-                const auto a = indices[at + k - 1], b = indices[at + k];
-                if (a < 0 || b < 0 || uint32_t(a) >= point_count || uint32_t(b) >= point_count) continue;
-                const auto s = per_edge ? sharpness[edge] : crease < sharpness.size() ? sharpness[crease] :
-                                                                                        0.f;
-                subdivision.CreaseEdges.push_back({uint32_t(a), uint32_t(b)});
-                subdivision.CreaseSharpness.push_back(s);
+        const bool per_edge = sharpness.size() + lengths.size() == indices.size();
+        if ((per_edge || sharpness.size() == lengths.size()) && std::ranges::all_of(lengths, [](int32_t n) { return n >= 2; }) &&
+            std::ranges::fold_left(lengths, size_t{}, std::plus{}) == indices.size() && std::ranges::all_of(indices, [&](int32_t v) { return uint32_t(v) < point_count; })) {
+            EdgeValues edges;
+            edges.reserve(indices.size() - lengths.size());
+            size_t at = 0, segment = 0;
+            for (size_t i = 0; i < lengths.size(); ++i) {
+                const auto chain = indices.subspan(at, lengths[i]);
+                for (size_t j = 1; j < chain.size(); ++j, ++segment)
+                    edges[EdgeKey(chain[j - 1], chain[j])] = std::bit_cast<uint32_t>(sharpness[per_edge ? segment : i]);
+                at += chain.size();
             }
-            at += length;
+            if (!edges.empty()) edge_attribute(EdgeCreaseName, AttributeType::Float, edges);
         }
     }
-    const bool corners = job.CornerIndices && job.CornerSharpness && !job.CornerIndices->Elements.empty();
-    const bool holes = job.Holes && !job.Holes->Elements.empty();
+    const auto listed = [&](std::string_view name, AttributeDomain domain, std::span<const int32_t> indices, std::span<const float> weights = {}) {
+        const auto count = domain == AttributeDomain::Vertex ? point_count : face_count;
+        const auto type = weights.empty() ? AttributeType::Bool : AttributeType::Float;
+        auto &words = mesh.Attrs.Custom.emplace_back(AttributeNameOf(name), type, std::vector<uint32_t>(count), domain).Words;
+        for (size_t i = 0; i < indices.size(); ++i)
+            if (uint32_t(indices[i]) < count) words[indices[i]] = weights.empty() ? 1u : std::bit_cast<uint32_t>(weights[i]);
+    };
+    if (mesh.Subdivision) {
+        if (job.CornerIndices && job.CornerSharpness && !job.CornerIndices->Elements.empty() && job.CornerIndices->Elements.size() == job.CornerSharpness->Elements.size())
+            listed(VertexCreaseName, AttributeDomain::Vertex, job.CornerIndices->Elements, job.CornerSharpness->Elements);
+        if (job.Holes && !job.Holes->Elements.empty()) listed(HoleName, AttributeDomain::Face, job.Holes->Elements);
+    }
 
+    const auto taken = [&](std::string_view name) { return std::ranges::contains(mesh.Attrs.Custom, AttributeNameOf(name), &CustomAttribute::Name); };
     std::vector<std::string> left_out;
     for (const auto &p : job.Primvars) {
         const auto n = components(p);
@@ -1511,8 +1563,8 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
             continue;
         }
         // Prefer subdivision attributes on name collisions and import other primvars by name.
-        if ((p.Name == EdgeCreaseName && mesh.Subdivision && !mesh.Subdivision->CreaseEdges.empty()) || (p.Name == VertexCreaseName && corners) || (p.Name == HoleName && holes)) {
-            left_out.push_back(std::format("the primvar {}, whose name the mesh's subdivision attributes give an attribute", p.Name));
+        if (taken(p.Name)) {
+            left_out.push_back(std::format("the primvar {}, whose name conflicts with another attribute", p.Name));
             continue;
         }
         const auto layout = valid_layout(p);
@@ -1521,7 +1573,7 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
             continue;
         }
         if (n == 2u && !integral) {
-            Texcoords texcoords{.Name = p.Name, .Role = p.TexcoordRole, .Values = {std::vector<vec2>(layout->Count), layout->Domain}, .FlippedV = std::vector<float>(layout->Count)};
+            Texcoords texcoords{.Name = p.Name, .Role = p.TexcoordRole, .Values = {std::vector<vec2>(layout->Count), layout->Domain}, .Indices = sharing(p, *layout), .Interpolation = semantic(p), .FlippedV = std::vector<float>(layout->Count)};
             expand(p, *layout, [&](uint32_t e, size_t v) {
                 texcoords.Values.Values[e] = vec2{Component(p, v, 0), Component(p, v, 1)};
                 texcoords.FlippedV[e] = float(1 - Exact(p, v, 1));
@@ -1540,9 +1592,11 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
         expand(p, *layout, [&](uint32_t e, size_t v) {
             for (uint32_t c = 0; c < n; ++c) attribute.Words[size_t(e) * n + c] = word(Component(p, v, c));
         });
-        if (attribute.Domain == SourceDomain::Corner && std::ranges::contains(job.EdgePrimvars, p.Name, &Token::Text)) attribute.Domain = SourceDomain::Edge;
+        if (attribute.Domain == AttributeDomain::Corner && std::ranges::contains(job.EdgePrimvars, p.Name, &Token::Text)) attribute.Domain = AttributeDomain::Edge;
+        if (attribute.Domain != AttributeDomain::Edge) attribute.Interpolation = semantic(p);
+        if (attribute.Interpolation == SurfaceInterpolation::FaceVarying) mesh.Attrs.Custom.emplace_back(AttributeNameOf(CornerIndexName(p.Name)), AttributeType::Int, sharing(p, *layout), AttributeDomain::Corner, SurfaceInterpolation::FaceVarying);
         // Append loose-edge values after corners with zero for missing entries.
-        if (attribute.Domain == SourceDomain::Edge && polygons && !data.Edges.empty()) {
+        if (attribute.Domain == AttributeDomain::Edge && polygons && !data.Edges.empty()) {
             const auto loose = std::ranges::find(job.LooseEdgeValues, p.Name, &std::pair<std::string, FetchedValues>::first);
             const bool held = loose != job.LooseEdgeValues.end() && loose->second.Count() == data.Edges.size() && loose->second.Components == n;
             for (size_t k = 0; k < data.Edges.size(); ++k) {
@@ -1552,48 +1606,17 @@ std::expected<void, std::string> Convert(MeshJob &job, SceneMesh &mesh, const Co
         mesh.Attrs.Custom.push_back(std::move(attribute));
     }
 
-    if (mesh.Subdivision) {
-        const auto listed = [&](std::string_view name, AttributeType type, SourceDomain domain, uint32_t count, std::span<const int32_t> indices, auto &&word) {
-            CustomAttribute attribute{.Name = AttributeNameOf(name), .Type = type, .Words = std::vector<uint32_t>(count, 0u), .Domain = domain};
-            for (size_t i = 0; i < indices.size(); ++i) {
-                if (indices[i] >= 0 && uint32_t(indices[i]) < count) attribute.Words[indices[i]] = word(i);
-            }
-            mesh.Attrs.Custom.push_back(std::move(attribute));
-        };
-        if (corners) listed(VertexCreaseName, AttributeType::Float, SourceDomain::Vertex, point_count, job.CornerIndices->Elements.first(std::min(job.CornerIndices->Elements.size(), job.CornerSharpness->Elements.size())), [&](size_t i) { return std::bit_cast<uint32_t>(job.CornerSharpness->Elements[i]); });
-        if (holes) listed(HoleName, AttributeType::Bool, SourceDomain::Face, face_count, job.Holes->Elements, [](size_t) { return 1u; });
-    }
-
-    // Mark listed elements in a Bool attribute, ordering edges by incoming corner then loose edge.
     for (const auto &set : job.ElementSets) {
-        const auto taken = [&](std::string_view name) { return std::ranges::any_of(mesh.Attrs.Custom, [&](const CustomAttribute &a) { return std::string_view{a.Name.data(), strnlen(a.Name.data(), a.Name.size())} == name; }) || std::ranges::contains(mesh.Texcoords, name, &Texcoords::Name); };
-        if (set.Name.size() >= sizeof(AttributeName) || taken(set.Name)) {
+        if (set.Name.size() >= sizeof(AttributeName) || taken(set.Name) || std::ranges::contains(mesh.Texcoords, set.Name, &Texcoords::Name)) {
             left_out.push_back(std::format("the GeomSubset {}, whose name is too long or names another attribute", set.Name));
             continue;
         }
-        CustomAttribute attribute{.Name = AttributeNameOf(set.Name), .Type = AttributeType::Bool, .Domain = set.Domain};
-        if (set.Domain == SourceDomain::Edge) {
-            std::set<std::pair<uint32_t, uint32_t>> edges;
-            const auto &ends = set.Indices.Elements;
-            for (size_t k = 0; k + 1u < ends.size(); k += 2u) {
-                if (ends[k] >= 0 && ends[k + 1u] >= 0) edges.insert(std::minmax(uint32_t(ends[k]), uint32_t(ends[k + 1u])));
-            }
-            const auto listed = [&](uint32_t a, uint32_t b) { return uint32_t(edges.contains(std::minmax(a, b))); };
-            attribute.Words.assign(corner_count, 0u);
-            const auto indices = job.Indices->Elements;
-            for (uint32_t f = 0; f < face_count; ++f) {
-                const auto n = face_starts[f + 1] - face_starts[f];
-                for (uint32_t k = 0; k < n; ++k) attribute.Words[face_starts[f] + k] = listed(uint32_t(indices[source_corner(f, (k + n - 1u) % n)]), uint32_t(indices[source_corner(f, k)]));
-            }
-            for (const auto &[a, b] : data.Edges) attribute.Words.push_back(listed(a, b));
-        } else {
-            const auto count = set.Domain == SourceDomain::Vertex ? point_count : face_count;
-            attribute.Words.assign(count, 0u);
-            for (const auto i : set.Indices.Elements) {
-                if (i >= 0 && uint32_t(i) < count) attribute.Words[i] = 1u;
-            }
-        }
-        mesh.Attrs.Custom.push_back(std::move(attribute));
+        const auto indices = set.Indices.Elements;
+        if (set.Domain == AttributeDomain::Edge) {
+            EdgeValues edges;
+            for (size_t k = 0; k + 1 < indices.size(); k += 2) edges[EdgeKey(indices[k], indices[k + 1])] = 1u;
+            edge_attribute(set.Name, AttributeType::Bool, edges);
+        } else listed(set.Name, set.Domain, indices);
     }
 
     if (!job.SubsetFaces.empty()) {
@@ -1699,11 +1722,11 @@ std::expected<PointInstancer, std::string> SampleInstances(const Stage &stage, s
     return data;
 }
 
-bool SamplePoints(const Stage &stage, std::string_view path, Time time, bool motion, std::span<Vertex> vertices) {
+bool SamplePoints(const Stage &stage, std::string_view path, Time time, bool motion, std::span<Vertex> vertices, Time base) {
     const auto prim = PrimAt(stage, path);
     if (!prim) return false;
     Motion movement;
-    const auto points = MeshPoints(*prim, time, motion, {}, movement);
+    const auto points = MeshPoints(*prim, time, motion, base, movement);
     if (!points || points->Elements.size() != vertices.size()) return false;
     const Conversion c{.Scale = MetersPerUnit(stage), .ZUp = UpAxis(stage) == "Z"};
     for (size_t i = 0; i < vertices.size(); ++i) vertices[i].Position = movement.Point(c, points->Elements[i], i);

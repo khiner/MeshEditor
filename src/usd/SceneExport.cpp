@@ -200,27 +200,6 @@ std::optional<GprimShape> ShapeOf(const state::Registry &r, state::Entity mesh_e
     return shape;
 }
 
-state::Entity SubdivisionOf(const state::Registry &r, state::Entity mesh_entity) {
-    const auto *graph_info = r.try_get<const graph::GeometryGraph>(mesh_entity);
-    if (!graph_info || !graph_info->DisplayPath.empty() || graph_info->DisplayNode == state::Null) return state::Null;
-    return r.get<const graph::GraphNode>(graph_info->DisplayNode).Kind == graph::KindOf<graph::SubdivisionSurface> ? graph_info->DisplayNode : state::Null;
-}
-struct Cage {
-    uint32_t StoreId;
-    const graph::SubdivisionSurface *Rules;
-};
-// Return the terminal subdivision input from cages or the current record at level zero, if available.
-std::optional<Cage> CageOf(const state::Registry &r, state::Entity mesh_entity, const std::map<state::Entity, uint32_t> &cages) {
-    const auto node = SubdivisionOf(r, mesh_entity);
-    if (node == state::Null) return {};
-    const auto &rules = r.get<const graph::SubdivisionSurface>(node);
-    const auto found = cages.find(mesh_entity);
-    const auto store_id = rules.Levels == 0 ? r.get<const EvaluatedMesh>(mesh_entity).StoreId : found == cages.end() ? InvalidOffset :
-                                                                                                                       found->second;
-    if (store_id == InvalidOffset || !r.Resources.get<const MeshStore>().Get(store_id).Alive) return {};
-    return Cage{store_id, &rules};
-}
-
 std::string_view ExtensionOf(MimeType type) {
     switch (type) {
         case MimeType::JPEG: return ".jpg";
@@ -239,7 +218,11 @@ struct Writer {
     std::span<const graph::BakedMaterial> Baked;
     std::vector<state::Entity> IndexedMaterials; // Material entity by record index.
     std::vector<uint32_t> Order; // Scene order by entity index.
-    std::map<state::Entity, uint32_t> Cages{};
+    const SurfaceInputs &Cages;
+    uint32_t MeshRecordOf(state::Entity mesh) const {
+        const auto cage = Cages.find(mesh);
+        return cage == Cages.end() ? R.get<const EvaluatedMesh>(mesh).StoreId : cage->second;
+    }
     std::vector<std::string> Problems{};
     std::map<state::Entity, std::string> Paths{};
     std::set<std::string, std::less<>> Used{};
@@ -1581,8 +1564,7 @@ struct Writer {
                 case Kind::Xform: return job.Type;
                 case Kind::Mesh: {
                     const auto mesh_entity = R.get<const ObjectGeometry>(e).Entity;
-                    const auto cage = CageOf(R, mesh_entity, Cages);
-                    const Mesh mesh{R.Resources.get<const MeshStore>(), cage ? cage->StoreId : R.get<const EvaluatedMesh>(mesh_entity).StoreId};
+                    const Mesh mesh{R.Resources.get<const MeshStore>(), MeshRecordOf(mesh_entity)};
                     const auto &store = R.Resources.get<const MeshStore>();
                     if (const auto shape = store.Points(mesh.GetStoreId())) {
                         if (shape->Basis == PointBasis::Points) return "Points";
@@ -1671,11 +1653,11 @@ struct Writer {
 
     void WriteMesh(PrimSpec prim, std::optional<PrimSpec> geometry, const std::string &path, state::Entity object) {
         const auto mesh_entity = R.get<const ObjectGeometry>(object).Entity;
-        const auto cage = CageOf(R, mesh_entity, Cages);
-        const auto store_id = cage ? cage->StoreId : R.get<const EvaluatedMesh>(mesh_entity).StoreId;
+        const bool cage = Cages.contains(mesh_entity);
+        const auto store_id = MeshRecordOf(mesh_entity);
         if (geometry) {
             if (Timed.contains(mesh_entity)) AnimatedMeshes.emplace(mesh_entity, *geometry);
-            else WriteMeshData(*geometry, mesh_entity, store_id, cage.has_value());
+            else WriteMeshData(*geometry, mesh_entity, store_id, cage);
         }
         const auto &store = R.Resources.get<const MeshStore>();
         const auto shape = store.Points(store_id);
@@ -1693,17 +1675,22 @@ struct Writer {
             return;
         }
         if (geometry && cage) {
-            const auto &rules = *cage->Rules;
+            const auto &plan = R.get<const graph::CookPlan>(mesh_entity);
+            auto rules = R.get<const graph::SubdivisionSurface>(graph::TerminalSurface(plan));
+            if (!Timed.contains(mesh_entity)) graph::ApplyCacheRules(R, plan, plan.ResultNode, rules);
             PutToken(*geometry, "subdivisionScheme", SubdivisionSchemeTokens[uint32_t(rules.Scheme)]);
             PutToken(*geometry, "interpolateBoundary", BoundaryTokens[uint32_t(rules.Boundary)], false);
             PutToken(*geometry, "faceVaryingLinearInterpolation", FaceVaryingTokens[uint32_t(rules.FaceVarying)], false);
             PutToken(*geometry, "triangleSubdivisionRule", TriangleSubdivisionTokens[uint32_t(rules.Triangles)], false);
             // Export the cage for native refinement and preserve refinement levels separately.
-            if (rules.Levels > 0) PutCustom(*geometry, "subdivisionLevels", "int", int32_t(rules.Levels));
-            WriteSubdivisionAttributes(*geometry, cage->StoreId);
+            if (rules.Levels != graph::SubdivisionSurface::Auto) PutCustom(*geometry, "subdivisionLevels", "int", int32_t(rules.Levels));
+            if (rules.RenderLevels != graph::SubdivisionSurface::Auto) PutCustom(*geometry, "renderLevels", "int", int32_t(rules.RenderLevels));
+            if (!rules.Limit) PutCustom(*geometry, "limitSurface", "bool", false);
+            if (!rules.EditCage) PutCustom(*geometry, "editCage", "bool", false);
+            if (!Timed.contains(mesh_entity)) WriteSubdivisionAttributes(*geometry, store_id);
         } else if (geometry) {
             PutToken(*geometry, "subdivisionScheme", "none");
-            if (SubdivisionOf(R, mesh_entity) != state::Null) Problem("Subdivision Surfaces whose cage mesh storage no longer holds export as their refined mesh");
+            if (graph::TerminalSurface(R, mesh_entity) != state::Null) Problem("A subdivision surface without a valid control mesh exports as polygons");
         }
         WriteSubsets(prim, path, mesh_entity, store_id);
         WriteSkin(prim, path, object, store_id);
@@ -1759,7 +1746,7 @@ struct Writer {
 
     // Preserve point order for each prototype's placements.
     std::expected<void, std::string> WriteAnimationGeometry(state::Registry &r);
-    bool WriteSourceMotion(state::Registry &, PrimSpec, state::Entity, SparseArrays &);
+    bool WriteSourceMotion(state::Registry &, PrimSpec, state::Entity, SparseArrays &, bool cage = false);
     void WriteInstancer(PrimSpec prim, const Job &job) {
         Bind(prim, "prototypes", job.Prototypes);
         if (std::ranges::any_of(job.Parts, [&](auto e) { return Timed.contains(R.get<const ObjectGeometry>(e).Entity); })) {
@@ -2962,18 +2949,27 @@ struct Writer {
         const auto time = TimeOf(*root.Owner);
         Branch branch;
         const Conversion conversion{MetersPerUnit(*root.Owner), UpAxis(*root.Owner) == "Z"};
-        const auto visit = [&](this auto &&self, Prim prim, const std::string &suffix) -> void {
+        const auto visit = [&](this auto &&self, Prim prim, const std::string &suffix, std::string prototype, std::string destination) -> void {
             auto &data = branch.emplace(suffix, ComposedPrim(prim)).first->second;
             if (!IsActive(prim)) data.Metadata["active"] = ScalarValue(false);
             if (conversion.Scale != 1 || conversion.ZUp) ConvertBranchPrim(prim, data, conversion);
             for (auto &[name, property] : data.Properties) {
+                // Prototype identifiers are private to the source stage. Keep internal targets local to this branch.
+                if (!prototype.empty())
+                    for (auto &target : property.Targets)
+                        if (target.starts_with(prototype)) target.replace(0, prototype.size(), destination);
                 if (property.Samples.empty()) continue;
                 for (auto &[code, value] : std::exchange(property.Samples, {}))
                     property.Samples.emplace(StartCode + (code - time.Start) * CodesPerSecond / time.TimeCodesPerSecond, std::move(value));
             }
-            for (const auto child : Children(Prototype(prim).value_or(prim))) self(child, suffix + "/" + PrimIdentifier(child));
+            if (auto source = Prototype(prim)) {
+                prim = *source;
+                prototype = Path(prim) + "/";
+                destination = suffix.empty() ? "" : suffix.substr(1) + "/";
+            }
+            for (const auto child : Children(prim)) self(child, suffix + "/" + PrimIdentifier(child), prototype, destination);
         };
-        visit(root, "");
+        visit(root, "", {}, {});
         return branch;
     }
 
@@ -3056,11 +3052,12 @@ struct Writer {
                     for (const auto &[name, value] : data.Properties) WriteProperty(dest, name, value, remap);
                 }
             };
-            const auto write = [&](PrimSpec site, const std::string &name, const KeptProperty &property, const Stage &stage) {
+            const auto write = [&](PrimSpec site, const std::string &name, const KeptProperty &property, const Stage &stage, const std::string &branch) {
                 if (name.starts_with("material:binding")) {
-                    for (const auto &target : property.Targets) include_material(stage, target);
+                    for (const auto &target : property.Targets)
+                        if (target.starts_with('/')) include_material(stage, target);
                 }
-                WriteProperty(site, name, property, remap);
+                WriteProperty(site, name, property, [&](const auto &target) { return target.starts_with('/') ? remap(target) : Rebased(target, branch); });
             };
             auto &spec = S.Specs[owner->Index];
             const bool instance = item.Instance.empty() && R.all_of<::Instance>(item.Owner) && !spec.References.empty();
@@ -3129,7 +3126,7 @@ struct Writer {
                         }
                         const auto site = dest();
                         if (name.starts_with("material:binding")) Apply(site, "MaterialBindingAPI");
-                        write(site, name, property, *stage);
+                        write(site, name, property, *stage, proxy ? branch_path : target_path);
                     }
                 }
             }
@@ -3156,7 +3153,7 @@ struct Writer {
                 const auto varied = [&](const std::string &name) { return names.contains(PropertyGroup(name)); };
                 if (const auto original = base.find(suffix); !item.Selection.empty() && original != base.end()) {
                     for (const auto &[name, property] : original->second.Properties)
-                        if (varied(name)) write(fallback(), name, property, *source);
+                        if (varied(name)) write(fallback(), name, property, *source, target_path);
                 }
                 const auto properties = S.Specs[from->Index].Properties;
                 for (const auto index : properties) {
@@ -3608,6 +3605,47 @@ struct Writer {
             SetMetadata(attribute, "interpolation", ScalarValue(Token{std::string{interpolation}}));
             return attribute;
         };
+        const auto write_corners = [&](std::string_view channel, std::string_view name, std::string_view type, SurfaceInterpolation mode, auto get) {
+            // Reconstruct the authored domain while it can still represent the edited corners.
+            if (cage && mode != SurfaceInterpolation::Automatic && mode != SurfaceInterpolation::FaceVarying && !halfedges.empty()) {
+                const bool uniform = mode == SurfaceInterpolation::Uniform, constant = mode == SurfaceInterpolation::Constant;
+                std::vector<uint32_t> first(constant ? 1u : uniform ? face_count :
+                                                                      vertex_count,
+                                            InvalidOffset);
+                bool agrees = true;
+                for (uint32_t fi = 0; fi < face_count && agrees; ++fi) {
+                    const auto range = c.FaceRange(faces[fi]);
+                    for (uint32_t h = range.x; h < range.y; ++h) {
+                        auto &prior = first[constant ? 0u : uniform ? fi :
+                                                                      ordinal(corners[c.HalfedgeAddress(h).Value()])];
+                        if (prior == InvalidOffset) prior = h;
+                        else if (get(prior) != get(h)) {
+                            agrees = false;
+                            break;
+                        }
+                    }
+                }
+                if (agrees && !std::ranges::contains(first, InvalidOffset)) return WriteArray(primvar(name, type, constant ? "constant" : uniform ? "uniform" :
+                                                                                                          mode == SurfaceInterpolation::Vertex    ? "vertex" :
+                                                                                                                                                    "varying"),
+                                                                                              first, get);
+            }
+            const auto attr = primvar(name, type, "faceVarying");
+            if (!cage) return WriteArray(attr, halfedges, get);
+            const auto i = FindCornerIndices(meshes, store_id, channel);
+            const auto indices = i != InvalidOffset ? meshes.AttributeView<int32_t>(i) : NamedAttributeView<int32_t>{};
+            // A corner edit can split a previously shared value. Preserve coincident but independent values too.
+            using Bits = std::array<std::byte, sizeof(get(0))>;
+            std::map<std::pair<uint32_t, Bits>, int32_t> ids;
+            std::vector<uint32_t> representatives;
+            WriteArray(Attr(prim, std::format("primvars:{}:indices", name), "int[]"), halfedges, [&](uint32_t h) {
+                const uint32_t key = i == InvalidOffset ? corners[c.HalfedgeAddress(h).Value()] : uint32_t(indices[h]);
+                const auto [it, added] = ids.try_emplace(std::pair{key, std::bit_cast<Bits>(get(h))}, int32_t(ids.size()));
+                if (added) representatives.push_back(h);
+                return it->second;
+            });
+            WriteArray(attr, representatives, get);
+        };
         // Store bitangent handedness in the fourth tangent component.
         if (polygons && record.CornerTangents.Count) {
             const auto view = arenas.CornerTangents.View(record.CornerTangents);
@@ -3628,15 +3666,19 @@ struct Writer {
                 }
             }
             // Compute 1 - v in double for exact float recovery on import.
-            WriteArray(primvar(name, "texCoord2d[]", "faceVarying"), halfedges, [&](uint32_t h) { return Double2{view[h].x, 1.0 - view[h].y}; });
+            write_corners(UvChannel(set), name, "texCoord2d[]", record.Interpolation[set], [&](uint32_t h) { return Double2{view[h].x, 1.0 - view[h].y}; });
         }
         if (record.CornerColors.Count || record.VertexColors.Count) {
             const bool corner = record.CornerColors.Count != 0;
             const auto view = corner ? arenas.CornerColors.View(record.CornerColors) : arenas.VertexColors.View(record.VertexColors);
             const auto &handles = corner ? halfedges : point_vertices;
             const auto domain = corner ? "faceVarying" : "vertex";
-            WriteArray(primvar("displayColor", "color3f[]", domain), handles, [&](uint32_t h) { return Float3{view[h].x, view[h].y, view[h].z}; });
-            WriteArray(primvar("displayOpacity", "float[]", domain), handles, [&](uint32_t h) { return view[h].w; });
+            const auto write_color = [&](std::string_view name, std::string_view type, uint32_t i, auto get) {
+                if (corner) write_corners(name, name, type, record.Interpolation[i], get);
+                else WriteArray(primvar(name, type, domain), handles, get);
+            };
+            write_color("displayColor", "color3f[]", 4, [&](uint32_t h) { return Float3{view[h].x, view[h].y, view[h].z}; });
+            write_color("displayOpacity", "float[]", 5, [&](uint32_t h) { return view[h].w; });
         }
         // Store loose edges as custom point pairs on meshes with faces.
         std::vector<uint32_t> loose_edges;
@@ -3693,8 +3735,11 @@ struct Writer {
                 };
                 constexpr auto storage = StorageOf<decltype(get(0))>;
                 const auto type = storage == UsdStorageFloat3 && name == "displayColor" ? "color3f[]" : std::format("{}[]", StorageNames[storage]);
-                const auto attr = primvar(name, type, vertex ? "vertex" : face ? "uniform" :
-                                                                                 "faceVarying");
+                if (entry.Domain == AttributeDomain::Corner) return write_corners(name, name, type, entry.Interpolation, get);
+                if (cage && entry.Interpolation == SurfaceInterpolation::Constant && !handles.empty() && std::ranges::all_of(handles, [&](auto h) { return get(h) == get(handles.front()); }))
+                    return WriteArray(primvar(name, type, "constant"), std::span{handles}.first(1), get);
+                const auto attr = primvar(name, type, vertex ? (entry.Interpolation == SurfaceInterpolation::Varying ? "varying" : "vertex") : face ? "uniform" :
+                                                                                                                                                      "faceVarying");
                 WriteArray(attr, handles, [&](uint32_t h) { return get(edge ? *c.Edge(he::HH{h}) : h); });
                 if (edge && !loose_edges.empty()) WriteArray(Custom(prim, std::format("looseEdges:{}", name), type), loose_edges, get);
             });
@@ -3769,7 +3814,7 @@ struct Writer {
 
 // Keep the original schedules together. Independently reducing a velocity array
 // would change the brackets used to compute poses between keys.
-bool Writer::WriteSourceMotion(state::Registry &r, PrimSpec destination, state::Entity node, SparseArrays &arrays) {
+bool Writer::WriteSourceMotion(state::Registry &r, PrimSpec destination, state::Entity node, SparseArrays &arrays, bool cage) {
     if (node == state::Null) return true;
     const auto &link = R.get<const graph::CacheLink>(node);
     const auto &p = R.get<const graph::GeometryCache>(node);
@@ -3813,10 +3858,24 @@ bool Writer::WriteSourceMotion(state::Registry &r, PrimSpec destination, state::
     };
     const bool instances = link.Slot != UINT32_MAX;
     if (!instances && !link.PointsOnly) {
-        // A face-varying stream is only equivalent while its original corner order survives conversion.
-        if (AuthoredToken(*prim, "orientation") == "leftHanded") return true;
+        // Keep zero-sharpness entries on an unedited cage. Dropping one changes array interpolation between keys.
+        if (cage) {
+            for (auto name : {"creaseIndices", "creaseLengths", "cornerIndices"})
+                copy.operator()<int32_t>(name, name, "int[]", [](int32_t x) { return x; });
+            for (auto name : {"creaseSharpnesses", "cornerSharpnesses"})
+                copy.operator()<float>(name, name, "float[]", [](float x) { return x; });
+        }
+        // Keep the evaluated point and face schedules together when topology changes.
         const auto counts = AttributeOf(*prim, "faceVertexCounts");
-        if (counts && !TimeSamples(*counts).empty()) return true;
+        if (counts && !TimeSamples(*counts).empty()) return !arrays.Failed;
+    }
+    const auto points = instances ? "positions" : "points";
+    copy.operator()<Float3>(points, points, "point3f[]", [&](Float3 v) { return ToFloat3(c.Point(v)); });
+    copy.operator()<Float3>("velocities", "velocities", "vector3f[]", [&](Float3 v) { return ToFloat3(c.Point(v) * p.Speed); });
+    copy.operator()<Float3>("accelerations", "accelerations", "vector3f[]", [&](Float3 v) { return ToFloat3(c.Point(v) * (p.Speed * p.Speed)); });
+    if (!instances && !link.PointsOnly) {
+        // Winding conversion and material grouping can reorder the corners.
+        if (AuthoredToken(*prim, "orientation") == "leftHanded" || std::ranges::any_of(Children(*prim), [](auto child) { return IsSchema(child, "GeomSubset"); })) return !arrays.Failed;
         const auto copy_indices = [&](std::string name) {
             copy.operator()<int32_t>(name, name, "int[]", [](int32_t x) { return x; });
         };
@@ -3842,10 +3901,6 @@ bool Writer::WriteSourceMotion(state::Registry &r, PrimSpec destination, state::
             if (const auto a = AttributeOf(*prim, "normals"); a && IsAuthored(*a) && !MetadataToken(*a, "interpolation")) metadata.erase("interpolation");
         }
     }
-    const auto points = instances ? "positions" : "points";
-    copy.operator()<Float3>(points, points, "point3f[]", [&](Float3 v) { return ToFloat3(c.Point(v)); });
-    copy.operator()<Float3>("velocities", "velocities", "vector3f[]", [&](Float3 v) { return ToFloat3(c.Point(v) * p.Speed); });
-    copy.operator()<Float3>("accelerations", "accelerations", "vector3f[]", [&](Float3 v) { return ToFloat3(c.Point(v) * (p.Speed * p.Speed)); });
     if (instances) {
         copy.operator()<Float3>("angularVelocities", "angularVelocities", "vector3f[]", [&](Float3 v) { return ToFloat3(c.Direction(v) * p.Speed); });
         copy.operator()<Float3>("scales", "scales", "float3[]", [&](Float3 v) { return ToFloat3(c.ScaleFactors(v)); });
@@ -3909,7 +3964,7 @@ std::expected<void, std::string> Writer::WriteAnimationGeometry(state::Registry 
     std::vector<state::Entity> meshes, cages;
     for (const auto &[mesh, prim] : AnimatedMeshes) {
         meshes.push_back(mesh);
-        if (CageOf(R, mesh, Cages)) cages.push_back(mesh);
+        if (Cages.contains(mesh)) cages.push_back(mesh);
     }
     for (const auto &job : AnimatedInstancers)
         for (auto e : job.Plan.Parts) meshes.push_back(R.get<const ObjectGeometry>(e).Entity);
@@ -3949,8 +4004,9 @@ std::expected<void, std::string> Writer::WriteAnimationGeometry(state::Registry 
     std::string failure;
     const auto &store = R.Resources.get<const MeshStore>();
     const auto &errors = R.Resources.get<const graph::CacheReaders>().Errors;
+    const FrameReader reader{r, meshes, cages};
     for (const auto frame : times) {
-        ReadAtFrame(r, meshes, frame, [&](std::span<const uint32_t> records) {
+        reader.Read(frame, [&](std::span<const uint32_t> records) {
             for (size_t i = 0; i < records.size(); ++i) {
                 if (auto it = errors.find(CacheOf(meshes[i]).Node); it != errors.end()) {
                     failure = it->second;
@@ -3965,9 +4021,19 @@ std::expected<void, std::string> Writer::WriteAnimationGeometry(state::Registry 
             for (const auto &[e, destination] : AnimatedMeshes) {
                 const auto sample = arrays.At(destination);
                 const auto id = records[cursor++];
-                const bool cage = std::ranges::contains(cages, e);
+                const bool cage = Cages.contains(e);
                 WriteMeshData(sample, e, id, cage);
-                if (cage) WriteSubdivisionAttributes(sample, id);
+                if (cage) {
+                    WriteSubdivisionAttributes(sample, id);
+                    const auto &plan = R.get<const graph::CookPlan>(e);
+                    auto p = R.get<const graph::SubdivisionSurface>(graph::TerminalSurface(plan));
+                    if (graph::ApplyCacheRules(R, plan, plan.ResultNode, p)) {
+                        const auto token = [&](std::string_view name, std::string_view value) { Set(Attr(destination, name, "token"), Token{std::string{value}}, frame); };
+                        token("interpolateBoundary", BoundaryTokens[uint32_t(p.Boundary)]);
+                        token("faceVaryingLinearInterpolation", FaceVaryingTokens[uint32_t(p.FaceVarying)]);
+                        token("triangleSubdivisionRule", TriangleSubdivisionTokens[uint32_t(p.Triangles)]);
+                    }
+                }
                 if (const auto it = AnimatedSubsets.find(e); it != AnimatedSubsets.end()) {
                     const auto faces = SubsetFaces(id, it->second.size() + 1);
                     for (auto [subset, slot] : it->second) {
@@ -4034,7 +4100,7 @@ std::expected<void, std::string> Writer::WriteAnimationGeometry(state::Registry 
                 }
                 WritePlacements(arrays.At(destination), rows, source);
             }
-            arrays.FinishFrame(frame); }, cages);
+            arrays.FinishFrame(frame); });
         if (arrays.Failed) return std::unexpected{"Unable to spool animated USD arrays. Check temporary disk space."};
         if (!failure.empty()) return std::unexpected{failure};
     }
@@ -4042,9 +4108,10 @@ std::expected<void, std::string> Writer::WriteAnimationGeometry(state::Registry 
         const auto node = CacheOf(mesh).Node;
         if (node == state::Null) continue;
         // A native subdivision surface exports its input cage, so the cache can still supply the original keys.
-        const auto &graph = R.get<const graph::GeometryGraph>(mesh);
-        const auto output = std::ranges::contains(cages, mesh) ? graph::InputOf(R, graph.DisplayNode, 0).FromNode : graph.DisplayNode;
-        if (graph.DisplayPath.empty() && output == node && !WriteSourceMotion(r, prim, node, arrays)) return std::unexpected{"Cannot export source motion"};
+        const auto &plan = R.get<const graph::CookPlan>(mesh);
+        const bool cage = Cages.contains(mesh);
+        const auto output = cage ? graph::SurfaceInput(plan) : plan.ResultNode;
+        if (output != graph::NoNode && plan.Nodes[output].Entity == node && !WriteSourceMotion(r, prim, node, arrays, cage)) return std::unexpected{"Cannot export source motion"};
     }
     for (const auto &[prim, job, node, preserve] : AnimatedInstancers) {
         if (preserve && !WriteSourceMotion(r, prim, node, arrays)) return std::unexpected{"Cannot export instancer motion"};
@@ -4052,13 +4119,13 @@ std::expected<void, std::string> Writer::WriteAnimationGeometry(state::Registry 
     return {};
 }
 
-std::expected<std::vector<std::string>, std::string> Save(const std::filesystem::path &path, state::Registry &r, const graph::MaterialBake &bake, std::map<state::Entity, uint32_t> cages, uint32_t samples_per_frame, std::set<state::Entity> &unmapped) {
+std::expected<std::vector<std::string>, std::string> Save(const std::filesystem::path &path, state::Registry &r, const graph::MaterialBake &bake, const SurfaceInputs &cages, uint32_t samples_per_frame, std::set<state::Entity> &unmapped) {
     const bool package = path.extension() == ".usdz";
     std::optional<File::TemporaryDirectory> staging;
     if (package && staging.emplace(std::filesystem::temp_directory_path()).Path.empty()) return std::unexpected{"Cannot create USDZ staging directory"};
     const auto dir = package ? staging->Path : path.parent_path();
     Layer stage;
-    Writer w{.R = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Package = package, .Baked = bake.Materials, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = std::move(cages), .Problems = bake.Unbaked, .Unmapped = unmapped};
+    Writer w{.R = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Package = package, .Baked = bake.Materials, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = cages, .Problems = bake.Unbaked, .Unmapped = unmapped};
     for (const auto part : unmapped) w.Problem(std::format("Baked placements for {} because its point edits removed source row keys", GetName(r, part)));
     const auto root = Root(stage);
     const auto range = r.get<const TimelineRange>(state::Document);
@@ -4168,17 +4235,14 @@ std::expected<std::vector<std::string>, std::string> SaveStage(const std::filesy
         for (const auto &[asset, hash] : link.Revision)
             if (std::filesystem::equivalent(path, project::ResolveAsset(r, asset), ec)) return std::unexpected{"This file supplies live geometry. Save to another file or make the geometry static."};
     }
-    // Recover the cage from retained input geometry because subdivision refines in place.
-    std::vector<state::Entity> meshes, nodes;
-    for (const auto [mesh_entity, _] : r.view<const graph::GeometryGraph>().each()) {
-        if (const auto node = SubdivisionOf(r, mesh_entity); node != state::Null && r.get<const graph::SubdivisionSurface>(node).Levels > 0) meshes.push_back(mesh_entity);
-    }
-    std::ranges::sort(meshes);
-    for (const auto mesh_entity : meshes) nodes.push_back(SubdivisionOf(r, mesh_entity));
     std::expected<std::vector<std::string>, std::string> saved;
-    ReadNodeInputs(r, nodes, [&](std::span<const uint32_t> records) {
-        std::map<state::Entity, uint32_t> cages;
-        for (size_t i = 0; i < meshes.size(); ++i) cages.emplace(meshes[i], records[i]);
+    ReadSurfaceInputs(r, [&](SurfaceInputs cages) {
+        const auto &store = r.Resources.get<const MeshStore>();
+        std::erase_if(cages, [&](const auto &entry) {
+            const auto [mesh, id] = entry;
+            const auto *record = store.TryGet(id);
+            return !record || (r.get<const graph::SubdivisionSurface>(graph::TerminalSurface(r, mesh)).Scheme == SubdivisionScheme::Loop && record->TriangleCount != Mesh{store, id}.FaceCount());
+        });
         std::set<state::Entity> unmapped;
         for (;;) {
             const auto before = unmapped.size();

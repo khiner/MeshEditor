@@ -10,6 +10,14 @@ using MeshletSelectEdgePointOutput = metal::mesh<ElementIdVaryings, void, uint(M
 using MeshletSelectFacePointOutput = metal::mesh<ElementIdVaryings, void, uint(MeshletLimit::MaxTriangles) * 3u, uint(MeshletLimit::MaxTriangles) * 3u, metal::topology::point>;
 using MeshletSelectFaceOutput = metal::mesh<FaceIdFragmentVaryings, void, uint(MeshletLimit::MaxTriangles) * 3u, uint(MeshletLimit::MaxTriangles), metal::topology::triangle>;
 
+inline uint EditFacePickId(const thread Scene &scene, const thread MeshletWork &work, uint face) {
+    device const auto &mesh = scene.MeshRecords(scene.View.MeshRecordSlot)[work.Instance.Mesh];
+    const SlotOffset parents = mesh.CageFaces;
+    if (parents.Slot == InvalidSlot || face == InvalidOffset) return scene.FacePickId(work.Draw, face);
+    const uint source = BindlessBuffer(uint, scene.B, parents.Slot)[parents.Offset + face];
+    return HandleAddress<MeshElementBlockSize>(scene.B, mesh.CageTable, source) + 1u;
+}
+
 [[mesh]] void MeshletSelectFaceMesh(
     MeshletSelectFaceOutput output, uint thread_index [[thread_index_in_threadgroup]],
     uint3 group [[threadgroup_position_in_grid]],
@@ -36,7 +44,7 @@ using MeshletSelectFaceOutput = metal::mesh<FaceIdFragmentVaryings, void, uint(M
         const uint index = thread_index * 3u + corner;
         output.set_vertex(index, FaceIdFragmentVaryings{
                                      hidden ? float4(0.0f) : MeshletPosition(scene, work.Draw, world, corners.VertexIds[corner]),
-                                     scene.FacePickId(work.Draw, face),
+                                     EditFacePickId(scene, work, face),
                                      facing,
                                  });
         output.set_index(index, index);
@@ -178,7 +186,7 @@ using MeshletSelectFaceOutput = metal::mesh<FaceIdFragmentVaryings, void, uint(M
     const uint face_id = scene.TriangleFace(work.Draw, source_triangle);
     const Affine world = MeshletWorld(scene, work.Draw);
     for (uint corner = 0u; corner < 3u; ++corner) {
-        ElementIdVaryings out{.Position = MeshletPosition(scene, work.Draw, world, corners.VertexIds[corner]), .PointSize = 1.0f, .ElementId = scene.FacePickId(work.Draw, face_id)};
+        ElementIdVaryings out{.Position = MeshletPosition(scene, work.Draw, world, corners.VertexIds[corner]), .PointSize = 1.0f, .ElementId = EditFacePickId(scene, work, face_id)};
         if (EditElementHidden(scene, work.Draw, Element::Face, face_id)) {
             out.Position = float4(0.f);
             out.PointSize = 0.f;

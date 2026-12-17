@@ -201,6 +201,11 @@ inline uint ClassifyInstanceRange(
     const thread Scene &scene, MeshletCullPushConstants pc, uint instance_slot, CullInstance instance
 ) {
     if (instance.PrimitiveCount == 0u || (instance.Flags & pc.RequiredInstanceFlags) != pc.RequiredInstanceFlags) return 0u;
+    // Face hits resolve through the shaded surface. Edge and vertex edits use cage depth.
+    if (pc.ExactEditGeometry) {
+        if (!pc.PickFaces && (instance.Flags & uint(MeshletInstanceFlag::SurfacePreview))) return 0u;
+        if (pc.PickFaces && (instance.Flags & uint(MeshletInstanceFlag::Surface)) && (instance.Flags & uint(MeshletInstanceFlag::OverlayOnly))) return 0u;
+    }
     // Posed meshlet bounds supersede the instance AABB, which may represent another motion-blur step.
     // The aggregate vertex box omits physical radii. Use the span bounds on each meshlet.
     if (instance.PointSurface || instance.MeshletBoundsNamespace != InvalidOffset) return 1u;
@@ -241,7 +246,7 @@ inline RoutedMeshlet ClassifyMeshlet(
     const bool occluded = !overlay_only && can_occlude && pc.PyramidSamplerSlot != InvalidSlot &&
         MeshletOccluded(scene, pc.PyramidSamplerSlot, world_center, bounds.Ax, bounds.Ay, bounds.Az, EditEdgeMarginPixels(scene, pc));
 
-    if (overlay_only && (pc.RequiredInstanceFlags & uint(MeshletInstanceFlag::ElementSelection)) == 0u) {
+    if (overlay_only && !(pc.ExactEditGeometry && (instance.Flags & uint(MeshletInstanceFlag::Surface))) && (pc.RequiredInstanceFlags & uint(MeshletInstanceFlag::ElementSelection)) == 0u) {
         result.Routes = 0u;
     } else if (mode == MeshletRouteMode::Visibility && !triangle_topology && !instance.PointSurface) {
         result.Routes = 0u;

@@ -83,8 +83,13 @@ inline float4 VisibilityMotion(
                                                   NonTriangleVertexId(resolved.Payloads, resolved.Meshlet, topology, resolved.LocalTriangle / 2u, quad_corner);
                 clip[i] = triangle ? MeshletPosition(scene, draw, current, vertex_id) :
                                      NonTrianglePosition(scene, resolved.Payloads, draw, resolved.Meshlet, topology, resolved.LocalTriangle / 2u, quad_corner);
-                prev_position[i] = ShutterPosition(previous, before_draw, vertex_id);
-                next_position[i] = ShutterPosition(next, after_draw, vertex_id);
+                if (draw.PositionNamespace != InvalidOffset && previous.View.PosedPositionSlot != scene.View.PosedPositionSlot) {
+                    prev_position[i] = TransformPoint(prev, previous.GetLocalPosition(before_draw, vertex_id));
+                    next_position[i] = TransformPoint(after, next.GetLocalPosition(after_draw, vertex_id));
+                } else {
+                    prev_position[i] = ShutterPosition(previous, before_draw, vertex_id);
+                    next_position[i] = ShutterPosition(next, after_draw, vertex_id);
+                }
             }
             const float3 weights = TriangleWeights(uv * float2(scene.View.ViewportSize), clip[0], clip[1], clip[2], float2(scene.View.ViewportSize)).Value;
             prev_world = float4(PerspectiveValue(weights, prev_position[0], prev_position[1], prev_position[2]), 1.0f);

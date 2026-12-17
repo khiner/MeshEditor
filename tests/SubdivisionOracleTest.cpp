@@ -6,7 +6,6 @@
 #include "mesh/Subdivision.h"
 #include "mesh/TopologyOperations.h"
 #include "usd/Scene.h"
-#include "usd/SceneImport.h"
 
 #include <opensubdiv/far/primvarRefiner.h>
 #include <opensubdiv/far/topologyDescriptor.h>
@@ -50,7 +49,7 @@ MeshSource WithCornerValues(MeshData data, auto &&offset) {
             uvs.push_back(vec2{.25f * p.x, .25f * p.y} + offset(center, p));
         }
     }
-    return {.Data = std::move(data), .Attrs = {.TexCoords0 = SourceValues<vec2>{std::move(uvs), SourceDomain::Corner}}};
+    return {.Data = std::move(data), .Attrs = {.TexCoords0 = SourceValues<vec2>{std::move(uvs), AttributeDomain::Corner}}};
 }
 // Split corner values along a single path from the center to the boundary to create a dart.
 MeshSource DartGrid() {
@@ -84,7 +83,9 @@ std::vector<OracleMesh> OracleMeshes() {
     meshes.push_back({"IcoSphere", primitive::CreateMesh(primitive::IcoSphere{.Subdivisions = 1u}, true)});
     meshes.push_back({"Torus", primitive::CreateMesh(primitive::Torus{.MajorSegments = 6u, .MinorSegments = 4u}, true)});
     meshes.push_back({"Circle", primitive::CreateMesh(primitive::Circle{.Segments = 5u}, true)});
-    meshes.push_back({"Creased cube", primitive::CreateMesh(primitive::Cube{}, true), edge_pattern, vertex_pattern});
+    meshes.push_back({"Fan", primitive::CreateMesh(primitive::Circle{.Segments = 5u, .Fill = primitive::FillType::Fan}, true), edge_pattern, vertex_pattern});
+    // Decay the isolated dart too. Far's stationary smooth mask at an infinite dart changes with the reference depth.
+    meshes.push_back({"Creased cube", primitive::CreateMesh(primitive::Cube{}, true), [edge_pattern](uint32_t e) { return std::min(3.7f, edge_pattern(e)); }, vertex_pattern});
     meshes.push_back({"Creased edges", DartGrid(), edge_pattern});
     meshes.push_back({"Creased vertices", primitive::CreateMesh(primitive::Cylinder{.Slices = 5u}, true), {}, vertex_pattern});
     meshes.push_back({"Holes", DartGrid(), {}, {}, {0u, 5u, 10u}});
@@ -100,7 +101,7 @@ struct OracleMode {
         constexpr std::array Boundaries{"none", "edgeOnly", "edgeAndCorner"};
         constexpr std::array FaceVaryings{"none", "cornersOnly", "cornersPlus1", "cornersPlus2", "boundaries", "all"};
         if (Rules.Scheme == SubdivisionScheme::Bilinear) return "bilinear";
-        return std::format("catmullClark {} {} {}", Boundaries[uint32_t(Rules.Boundary)], FaceVaryings[uint32_t(Rules.FaceVarying)], Rules.Triangles == TriangleSubdivision::Smooth ? "smooth" : "catmullClark");
+        return std::format("{} {} {} {}", Rules.Scheme == SubdivisionScheme::Loop ? "loop" : "catmullClark", Boundaries[uint32_t(Rules.Boundary)], FaceVaryings[uint32_t(Rules.FaceVarying)], Rules.Triangles == TriangleSubdivision::Smooth ? "smooth" : "catmullClark");
     }
 };
 std::vector<OracleMode> OracleModes() {
@@ -109,13 +110,14 @@ std::vector<OracleMode> OracleModes() {
         for (uint32_t fvar = 0u; fvar <= uint32_t(FaceVaryingInterpolation::All); ++fvar)
             for (const auto triangles : {TriangleSubdivision::CatmullClark, TriangleSubdivision::Smooth}) {
                 modes.push_back({{SubdivisionScheme::CatmullClark, boundary, FaceVaryingInterpolation(fvar), triangles}});
+                if (triangles == TriangleSubdivision::CatmullClark) modes.push_back({{SubdivisionScheme::Loop, boundary, FaceVaryingInterpolation(fvar)}});
             }
     return modes;
 }
 
 using Uv = std::array<double, 2>;
 struct Refined {
-    std::vector<dvec3> Positions;
+    std::vector<dvec3> Positions, Normals;
     std::vector<std::vector<uint32_t>> Faces;
     std::vector<std::vector<Uv>> Values;
 };
@@ -144,7 +146,7 @@ std::vector<uint32_t> FaceVertexIndices(const Mesh &mesh) {
 }
 
 // Refine without hole faces and match Blender by treating vertices shared by wire edges and faces as infinitely sharp.
-std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const SubdivisionRules &rules, uint32_t levels) {
+std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const SubdivisionRules &rules, uint32_t levels, bool limit) {
     const Mesh mesh{meshes, id};
     const auto &a = meshes.Arenas();
     const auto &record = meshes.Get(id);
@@ -152,14 +154,15 @@ std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const Subdi
     std::vector<int> sizes;
     std::vector<Far::Index> loops, value_indices;
     std::vector<Value> values;
-    std::map<std::tuple<uint32_t, float, float>, Far::Index> value_of;
+    const auto indices = meshes.FindAttribute(id, CornerIndexName(UvChannel(0)));
+    std::map<std::tuple<uint32_t, int32_t, float, float>, Far::Index> value_of;
     for (const auto face : mesh.faces()) {
         sizes.push_back(int(test::Valence(mesh, face)));
         for (const auto h : test::FaceHalfedges(mesh, face)) {
             const auto v = index[mesh.VertexOrdinal(test::ToVertex(mesh, h))];
             loops.push_back(Far::Index(v));
             const auto uv = a.CornerUvs[0].Get(record.CornerUvs[0], *h);
-            const auto [it, inserted] = value_of.try_emplace({v, uv.x, uv.y}, Far::Index(values.size()));
+            const auto [it, inserted] = value_of.try_emplace({v, indices == InvalidOffset ? 0 : meshes.AttributeView<int32_t>(indices)[*h], uv.x, uv.y}, Far::Index(values.size()));
             if (inserted) values.push_back({Uv{uv.x, uv.y}});
             value_indices.push_back(it->second);
         }
@@ -216,9 +219,18 @@ std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const Subdi
     options.SetVtxBoundaryInterpolation(std::array{Sdc::Options::VTX_BOUNDARY_NONE, Sdc::Options::VTX_BOUNDARY_EDGE_ONLY, Sdc::Options::VTX_BOUNDARY_EDGE_AND_CORNER}[uint32_t(rules.Boundary)]);
     options.SetFVarLinearInterpolation(std::array{Sdc::Options::FVAR_LINEAR_NONE, Sdc::Options::FVAR_LINEAR_CORNERS_ONLY, Sdc::Options::FVAR_LINEAR_CORNERS_PLUS1, Sdc::Options::FVAR_LINEAR_CORNERS_PLUS2, Sdc::Options::FVAR_LINEAR_BOUNDARIES, Sdc::Options::FVAR_LINEAR_ALL}[uint32_t(rules.FaceVarying)]);
     options.SetTriangleSubdivision(rules.Triangles == TriangleSubdivision::Smooth ? Sdc::Options::TRI_SUB_SMOOTH : Sdc::Options::TRI_SUB_CATMARK);
-    const auto scheme = rules.Scheme == SubdivisionScheme::Bilinear ? Sdc::SCHEME_BILINEAR : Sdc::SCHEME_CATMARK;
+    const auto scheme = rules.Scheme == SubdivisionScheme::Loop ? Sdc::SCHEME_LOOP : rules.Scheme == SubdivisionScheme::Bilinear ? Sdc::SCHEME_BILINEAR :
+                                                                                                                                   Sdc::SCHEME_CATMARK;
     const std::unique_ptr<Far::TopologyRefiner> refiner{Far::TopologyRefinerFactory<Far::TopologyDescriptor>::Create(descriptor, {scheme, options})};
-    refiner->RefineUniform(Far::TopologyRefiner::UniformOptions{int(levels)});
+    // Far's stationary limit assumes the remaining finite sharpness has decayed.
+    uint32_t depth = levels;
+    if (limit)
+        for (const auto &weights : {crease_weights, corner_weights})
+            for (float w : weights)
+                if (w < 10.f) depth = std::max(depth, uint32_t(std::ceil(w)));
+    Far::TopologyRefiner::UniformOptions refine{int(depth)};
+    refine.fullTopologyInLastLevel = true;
+    refiner->RefineUniform(refine);
     std::vector<Point> points(refiner->GetNumVerticesTotal());
     for (const auto v : mesh.vertices())
         if (const auto i = index[mesh.VertexOrdinal(v)]; i != InvalidOffset) points[i].P = dvec3{test::Position(mesh, v)};
@@ -235,17 +247,49 @@ std::vector<Refined> Reference(const MeshStore &meshes, uint32_t id, const Subdi
         point = next_point;
         value = next_value;
         const auto &topology = refiner->GetLevel(int(level));
+        std::vector<Point> positions, du, dv;
+        std::vector<Value> uv;
+        if (level == levels && limit) {
+            for (auto l = levels; l < depth; ++l) {
+                auto *p = point + refiner->GetLevel(l).GetNumVertices();
+                auto *u = value + refiner->GetLevel(l).GetNumFVarValues(0);
+                primvars.Interpolate(l + 1, point, p);
+                primvars.InterpolateFaceVarying(l + 1, value, u, 0);
+                point = p;
+                value = u;
+            }
+            positions.resize(refiner->GetLevel(depth).GetNumVertices());
+            uv.resize(refiner->GetLevel(depth).GetNumFVarValues(0));
+            du.resize(positions.size());
+            dv.resize(positions.size());
+            primvars.Limit(point, positions, du, dv);
+            primvars.LimitFaceVarying(value, uv);
+            point = positions.data();
+            value = uv.data();
+        }
         Refined &refined = result.emplace_back();
-        for (int v = 0; v < topology.GetNumVertices(); ++v) refined.Positions.push_back(point[v].P);
+        const auto end = level == levels ? depth : level;
+        for (int v = 0; v < topology.GetNumVertices(); ++v) {
+            int child = v;
+            for (auto l = level; l < end; ++l) child = refiner->GetLevel(l).GetVertexChildVertex(child);
+            refined.Positions.push_back(point[child].P);
+            if (!du.empty()) refined.Normals.push_back(Normalize(Cross(du[child].P, dv[child].P)));
+        }
         for (int face = 0; face < topology.GetNumFaces(); ++face) {
             if (topology.IsFaceHole(face)) continue;
             const auto face_vertices = topology.GetFaceVertices(face);
-            const auto face_values = topology.GetFaceFVarValues(face, 0);
             auto &loop = refined.Faces.emplace_back();
             auto &corner_values = refined.Values.emplace_back();
             for (int i = 0; i < face_vertices.size(); ++i) {
                 loop.push_back(uint32_t(face_vertices[i]));
-                corner_values.push_back(value[face_values[i]].V);
+                int f = face, corner = i;
+                for (auto l = level; l < end; ++l) {
+                    const auto &parent = refiner->GetLevel(l);
+                    const auto v = parent.GetVertexChildVertex(parent.GetFaceVertices(f)[corner]);
+                    f = parent.GetFaceChildFaces(f)[corner];
+                    corner = refiner->GetLevel(l + 1).GetFaceVertices(f).FindIndex(v);
+                }
+                corner_values.push_back(value[refiner->GetLevel(end).GetFaceFVarValues(f, 0)[corner]].V);
             }
         }
     }
@@ -262,7 +306,10 @@ Refined Cooked(const MeshStore &meshes, uint32_t id, uint32_t holes = InvalidOff
     const auto index = FaceVertexIndices(mesh);
     Refined refined;
     for (const auto v : mesh.vertices())
-        if (index[mesh.VertexOrdinal(v)] != InvalidOffset) refined.Positions.emplace_back(test::Position(mesh, v));
+        if (index[mesh.VertexOrdinal(v)] != InvalidOffset) {
+            refined.Positions.emplace_back(test::Position(mesh, v));
+            refined.Normals.emplace_back(a.BaseVertexNormals.Buffer.GetSpan<vec3>()[a.Vertices.Address(record.Vertices, ElementHandle{*v}).Value()]);
+        }
     const auto uv = meshes.AttributeView<vec2>(meshes.FindAttribute(id, CornerUv));
     for (const auto face : mesh.faces()) {
         if (holes != InvalidOffset && meshes.AttributeView<bool>(holes)[*face]) continue;
@@ -300,6 +347,11 @@ void ExpectEqual(const Refined &cooked, const Refined &reference, double extent,
         expect(cooked_of[r] != InvalidOffset) << label << "has no vertex at reference vertex" << r << p.x << p.y << p.z;
     }
     if (std::ranges::contains(cooked_of, InvalidOffset)) return;
+    if (!reference.Normals.empty() && (label.starts_with("Torus") || label.starts_with("IcoSphere") || label.starts_with("Fan"))) {
+        double worst = 0;
+        for (auto [v, i] : std::views::enumerate(cooked_of)) worst = std::max(worst, Length(reference.Normals[v] - cooked.Normals[i]));
+        expect(worst < 1e-4) << label << "normal difference" << worst;
+    }
     // Merge points within one hundredth of the tolerance under the lowest output vertex index.
     const double coincident = .01 * tolerance;
     std::vector<uint32_t> point_of(cooked.Positions.size());
@@ -361,18 +413,28 @@ void ExpectRefinesAsReference(GeometryFixture &f, uint32_t id, const Subdivision
         for (const auto face : mesh.faces())
             for (const auto h : test::FaceHalfedges(mesh, face)) meshes.SetAttribute<vec2>(uv, *h, std::array{meshes.Arenas().CornerUvs[0].Get(record.CornerUvs[0], *h)});
     }
-    const auto reference = Reference(meshes, id, rules, levels);
+    if (label == "Dart grid")
+        for (const auto &name : {CornerIndexName(CornerUv), CornerIndexName(UvChannel(0))}) {
+            const Mesh mesh{meshes, id};
+            const auto indices = meshes.AddAttribute(id, AttributeDomain::Corner, AttributeType::Int, name).value();
+            for (const auto face : mesh.faces())
+                for (const auto h : test::FaceHalfedges(mesh, face)) meshes.SetAttribute<int32_t>(indices, *h, std::array{int32_t(*face % 2)});
+        }
+    const bool limit = rules.Scheme != SubdivisionScheme::Bilinear && (label == "IcoSphere" || label == "Torus" || label == "Dart grid" || label == "Creased cube" || label == "Fan");
+    const auto reference = Reference(meshes, id, rules, levels, limit);
     const auto base_level = Cooked(meshes, id, FindSubdivisionAttribute(meshes, id, HoleName));
     const double extent = test::Extent(base_level.Positions);
     double value_extent = 0.0;
     for (const auto &values : base_level.Values)
         for (const auto [u, v] : values) value_extent = std::max({value_extent, std::abs(u), std::abs(v)});
-    const auto plan = PlanSubdivision(meshes, id, levels, rules);
+    const auto plan = PlanSubdivision(meshes, id, levels, rules, limit);
     for (const auto &[level, task] : std::views::enumerate(plan.Levels)) {
         f.Run(task);
-        ExpectEqual(Cooked(f.Store(), id, plan.HoleAttribute), reference[level], extent, value_extent, std::format("{} level {}", label, level + 1u));
+        if (limit && level + 1 == levels) continue;
+        ExpectEqual(Cooked(f.Store(), id, plan.HoleAttribute), reference[std::min(uint32_t(level), levels - 1)], extent, value_extent, std::format("{} level {}", label, level + 1u));
     }
-    if (auto task = HoleTask(f.Store(), id, plan.HoleAttribute, plan.AddsHoles)) f.Run(std::move(*task));
+    if (plan.HoleAttribute != InvalidOffset) f.Run(HoleTask(f.Store(), id, plan.HoleAttribute));
+    if (plan.AddsHoles) meshes.ReleaseAttribute(plan.HoleAttribute);
     const auto final_level = Cooked(f.Store(), id);
     expect(final_level.Faces.size() == reference.back().Faces.size() && Mesh{f.Store(), id}.FaceCount() == reference.back().Faces.size()) << label;
 }
@@ -394,6 +456,7 @@ void RegisterSubdivisionOracleTests() {
     const auto fixture = std::make_shared<std::optional<GeometryFixture>>();
     for (const auto &base : OracleMeshes()) {
         for (const auto &mode : OracleModes()) {
+            if (mode.Rules.Scheme == SubdivisionScheme::Loop && base.Name != "IcoSphere" && base.Name != "Fan") continue;
             boost::ut::test(std::format("subdivision equals OpenSubdiv: {} {}", base.Name, mode.Name())) = [fixture, base, mode] {
                 if (!*fixture) fixture->emplace();
                 auto &f = **fixture;
@@ -413,7 +476,7 @@ void RegisterSubdivisionOracleTests() {
                     if (base.VertexCrease) set(VertexCreaseName, AttributeDomain::Vertex, AttributeType::Float, mesh.VertexCount(), [&](uint32_t i) { return *mesh.VertexAt(i); }, base.VertexCrease);
                     if (!base.Holes.empty()) set(HoleName, AttributeDomain::Face, AttributeType::Bool, mesh.FaceCount(), [&](uint32_t i) { return *mesh.FaceAt(i); }, [&](uint32_t i) { return std::ranges::contains(base.Holes, i); });
                 }
-                ExpectRefinesAsReference(f, id, mode.Rules, Levels, base.Name);
+                ExpectRefinesAsReference(f, id, mode.Rules, base.Name == "Creased cube" || base.Name == "Fan" ? 1u : Levels, base.Name);
                 if (base.Name == "Dart grid") {
                     const auto values = meshes.AttributeView<int32_t>(meshes.FindAttribute(id, HoleName));
                     for (const auto face : Mesh{meshes, id}.faces()) expect(values[*face] == 7);
@@ -434,18 +497,20 @@ void RegisterSubdivisionOracleTests() {
             expect(scene.has_value());
             if (!scene) return;
             uint32_t compared = 0;
+            bool loop = false;
             for (auto &mesh : scene->Meshes) {
                 if (!mesh.Subdivision || mesh.Kind != usd::MeshKind::Polygons || mesh.Data.Positions.empty()) continue;
                 ++compared;
+                loop |= mesh.Subdivision->Rules.Scheme == SubdivisionScheme::Loop;
                 // Use UV set zero for corner values or zeros when absent.
                 const auto corners = mesh.Data.FaceCorners.size();
-                mesh.Attrs.TexCoords0 = mesh.Texcoords.empty() ? SourceValues<vec2>{std::vector<vec2>(corners), SourceDomain::Corner} : std::move(mesh.Texcoords.front().Values);
+                mesh.Attrs.TexCoords0 = mesh.Texcoords.empty() ? SourceValues<vec2>{std::vector<vec2>(corners), AttributeDomain::Corner} : std::move(mesh.Texcoords.front().Values);
                 const auto id = f.Create({.Data = std::move(mesh.Data), .Attrs = std::move(mesh.Attrs)});
-                usd::WriteEdgeCreases(f.Store(), id, *mesh.Subdivision);
                 ExpectRefinesAsReference(f, id, mesh.Subdivision->Rules, CorpusLevels, mesh.Path);
                 f.Store().Release(id);
             }
             expect(compared > 0u);
+            if (std::string_view{stage}.ends_with("museum.usda")) expect(loop);
         };
     }
 }

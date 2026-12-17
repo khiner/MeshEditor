@@ -64,6 +64,7 @@ enum class MeshTopologyOp : uint32_t {
 enum class SubdivisionScheme : uint32_t {
     CatmullClark,
     Bilinear,
+    Loop,
 };
 // None drops the faces at boundary vertices, EdgeOnly creases the boundary edges, and EdgeAndCorner also keeps each corner of one face in place.
 enum class BoundaryInterpolation : uint32_t {
@@ -113,7 +114,9 @@ GPU_CONSTANT uint32_t TopologyFlagDelimitMaterial = 65536u;
 GPU_CONSTANT uint32_t TopologyFlagDelimitSharp = 131072u;
 GPU_CONSTANT uint32_t TopologyFlagDelimitUV = 262144u;
 GPU_CONSTANT uint32_t TopologyFlagListCounts = 524288u; // Store cut counts per edge followed by Manifold partition tables for faces with unequal counts.
-GPU_CONSTANT uint32_t TopologyFlagFacePoints = 1048576u; // Split into one quad per corner using Catmull-Clark masks with the overrides below.
+GPU_CONSTANT uint32_t TopologyFlagSurface = 1048576u; // Whole-mesh subdivision, independent of edit-mode cuts.
+GPU_CONSTANT uint32_t TopologyFlagLimit = 32u;
+GPU_CONSTANT uint32_t TopologyFlagLoop = 16u; // One triangular split per face.
 GPU_CONSTANT uint32_t TopologyFlagBezier = 2097152u; // Project new vertices onto Manifold cubic Bezier patches using derived corner normals.
 // OpenSubdiv overrides for face points default to creased boundaries and linear corner values.
 GPU_CONSTANT uint32_t TopologyFlagCreased = 4194304u; // Source crease attributes present

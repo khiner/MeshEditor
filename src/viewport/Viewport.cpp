@@ -16,6 +16,7 @@
 #include "audio/ContactModel.h"
 #include "audio/SurfaceContact.h"
 #include "gizmo/GizmoInteraction.h"
+#include "gpu/SurfacePose.h"
 #include "graph/Cook.h"
 #include "graph/GeometryCache.h"
 #include "graph/MaterialGraphs.h"
@@ -341,13 +342,24 @@ struct ShutterGeometry {
     bool Compatible{};
     ShutterGeometry(state::Registry &r, std::span<const state::Entity> meshes, double frame, std::span<Affine> output)
         : Records(r.Resources.get<GpuBuffers>().Ctx, 0), Vertices(Records.Ctx, 0), PointData(Records.Ctx, 0) {
+        // A moving cage with skinning needs both sets of controls per sample. Use the full geometry path.
+        SurfacePose pose;
+        for (const auto mesh : meshes) {
+            if (SurfacePoseOf(r, mesh, pose)) return;
+        }
         const auto &store = r.Resources.get<const MeshStore>();
         const auto &arena = store.Arenas().Vertices;
         const auto &records = store.Arenas().Render.MeshRecords.Buffer;
         Records.Update(records.GetSpan<std::byte>());
         Vertices.SetUsedSize(arena.Buffer.GetSpan<std::byte>().size());
         ShutterSample shutter{.BaseFrame = double(r.get<const TimelinePlayback>(state::Document).CurrentFrame)};
-        ReadAtFrame(r, meshes, frame, [&](std::span<const uint32_t> samples) {
+        if (SampleSurfacePoints(r, meshes, frame, shutter.BaseFrame, Vertices.Slot)) {
+            auto captured = Records.GetMutableSpan<MeshRecord>();
+            for (const auto mesh : meshes) captured[r.get<const EvaluatedMesh>(mesh).StoreId].VertexSlot = Vertices.Slot;
+            Compatible = true;
+            return;
+        }
+        FrameReader{r, meshes}.Read(frame, [&](std::span<const uint32_t> samples) {
             auto captured = Records.GetMutableSpan<MeshRecord>();
             std::vector<uint32_t> placed;
             std::unordered_map<const graph::GraphPlacements *, size_t> indices;
@@ -401,7 +413,7 @@ struct ShutterGeometry {
                 captured[id].PointData = {PointData.Slot, offset};
                 offset += data.Count;
             }
-            Compatible = true; }, {}, &shutter);
+            Compatible = true; }, &shutter);
     }
 };
 

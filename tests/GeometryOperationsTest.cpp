@@ -809,7 +809,7 @@ void RegisterGeometryOperationsTests() {
             return source;
         };
         std::vector<TopologyCase> cases{TopologyCases.begin(), TopologyCases.end()};
-        cases.push_back({"CatmullClark", {}, {.Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = TopologyFlagSelectAll | TopologyFlagFacePoints | uint32_t(FaceVaryingInterpolation::All) << TopologyFaceVaryingShift}});
+        cases.push_back({"CatmullClark", {}, {.Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = TopologyFlagSelectAll | TopologyFlagSurface | uint32_t(FaceVaryingInterpolation::All) << TopologyFaceVaryingShift}});
         cases.push_back({"CurvedSubdivide", {}, {.Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = TopologyFlagSelectAll | TopologyFlagBezier}});
         const auto expect_followed = [&](uint32_t result) {
             const auto &meshes = f.Store();

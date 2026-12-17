@@ -1,7 +1,11 @@
 #include "viewport/ViewportRenderGpu.h"
 #include "gpu/FastGiPushConstants.h"
+#include "gpu/SurfacePose.h"
+#include "graph/Cook.h"
 #include "graph/Graph.h"
+#include "mesh/Subdivision.h"
 #include "metal/Gpu.h"
+#include "scene/Instance.h"
 
 #include "Camera.h"
 #include "Profile.h"
@@ -288,7 +292,7 @@ enum class PreludeSlot : uint32_t { PosePrepass,
                                     Count };
 
 struct PreludeSource {
-    uint32_t MeshletJobCount;
+    uint32_t MeshletJobCount, SurfaceOffset, SurfaceSteps, SurfaceTiles;
     std::array<uint32_t, VertexBoundsLevels> FirstTiles;
     uint32_t DeriveGatherFirstTile;
     std::array<uint32_t, uint32_t(PreludeSlot::Count)> Groups;
@@ -324,20 +328,27 @@ void SetPoseNamespaces(auto &out, const PosedNamespaces &pose, uint32_t i) {
 
 // The prelude recorders require scene bindings on the encoder.
 
-void RecordPosePrepass(mtl::ComputeEncoder encoder, const Pipelines &pipelines, const GpuBuffers &buffers, const PreludeSource &source) {
+void RecordPosePrepass(mtl::ComputeEncoder encoder, const Pipelines &pipelines, const GpuBuffers &buffers, const PreludeSource &source, bool positions_only = false) {
     pipelines.PosePrepass.Bind(encoder);
-    const BoundsReducePushConstants pc{
+    BoundsReducePushConstants pc{
         .BoundsEntrySlot = buffers.BoundsReduceEntries.Buffer.Slot,
+        .BoundsSlot = source.SurfaceOffset,
         .TileMapSlot = buffers.SparseBoundsTiles.Slot,
-        .ValuesSlot = buffers.VertexBounds.Values.Buffer.Slot,
+        .ValuesSlot = positions_only ? InvalidSlot : buffers.VertexBounds.Values.Buffer.Slot,
         .NodesSlot = buffers.VertexBounds.Nodes.Buffer.Slot,
         .MembersSlot = buffers.VertexBounds.Members.Slot,
         .FirstTile = source.FirstTiles[0],
     };
-    encode::SetPushConstants(encoder, pc);
     SetThreadgroupMemoryLength(encoder, ThreadgroupMemory::BoundsFoldVector, 0);
     SetThreadgroupMemoryLength(encoder, ThreadgroupMemory::BoundsFoldVector, 1);
-    source.Dispatch(encoder, PreludeSlot::PosePrepass, ThreadgroupSize::Linear256);
+    for (pc.Level = source.SurfaceSteps;; --pc.Level) {
+        pc.FirstTile = pc.Level ? source.SurfaceOffset / 2u - source.SurfaceTiles : source.FirstTiles[0];
+        encode::SetPushConstants(encoder, pc);
+        if (pc.Level) encoder->dispatchThreadgroups(MTL::Size(source.SurfaceTiles, 1, 1), ThreadgroupSize::Linear256);
+        else source.Dispatch(encoder, PreludeSlot::PosePrepass, ThreadgroupSize::Linear256);
+        if (!pc.Level) break;
+        mtl::ComputeBarrier(encoder);
+    }
 }
 
 void RecordNormalDerive(mtl::ComputeEncoder encoder, const mtl::ComputePipeline &pipeline, NormalDerivePushConstants pc, const PreludeSource &source, PreludeSlot slot) {
@@ -425,7 +436,10 @@ void RecordPrelude(mtl::ComputeEncoder compute, const Pipelines &pipelines, cons
 
 PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
     auto &buffers = r.Resources.get<GpuBuffers>();
-    const auto entries = buffers.BoundsReduceEntries.Buffer.GetSpan<BoundsEntry>();
+    const auto entries = buffers.BoundsReduceEntries.Buffer.GetMutableSpan<BoundsEntry>();
+    std::vector<SurfacePose> surfaces;
+    std::vector<uvec2> control_tiles;
+    uint32_t steps = 0, scratch = 0;
     std::array<std::vector<uvec2>, VertexBoundsLevels> bounds;
     std::vector<uvec2> faces, gathers;
     std::vector<PosedMeshletBoundsJob> jobs;
@@ -434,6 +448,23 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
         if (!run.Posed()) {
             bounds.back().push_back({run.Entries.Offset, 0u});
             return;
+        }
+        SurfacePose pose;
+        const bool skin = SurfacePoseOf(r, mesh_entity, pose);
+        for (auto [i, entry] : std::views::enumerate(entries.subspan(run.Entries.Offset, run.Entries.Count))) {
+            entry.Surface = InvalidOffset;
+            if (!skin) continue;
+            entry.Surface = uint32_t(surfaces.size());
+            pose.Scratch = scratch;
+            scratch += 3u * pose.Stride * std::min(pose.Steps, 2u);
+            steps = std::max(steps, pose.Steps);
+            surfaces.push_back(pose);
+            if (run.DeriveEntries.Count) {
+                auto &limit = buffers.NormalDeriveEntries.GetMutable({run.DeriveEntries.Offset + uint32_t(i), 1})[0].Limit;
+                limit = pose.Limit ? LimitSamples{{buffers.SparseBoundsTiles.Slot, pose.Scratch + ((pose.Steps - 1u) & 1u) * 3u * pose.Stride}} : LimitSamples{};
+            }
+            // A hole may retire whole blocks that still contribute to an earlier refinement pass.
+            for (uint32_t tile = 0; tile < TileCount(pose.Stride, 256u); ++tile) control_tiles.emplace_back(run.Entries.Offset + uint32_t(i), tile);
         }
         auto words = buffers.PreludeTiles.Get(run.Tiles);
         const auto take = [&](uint32_t count) {
@@ -469,18 +500,27 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
     }
     r.clear<MeshBoundsDirty>();
     std::array<uint32_t, VertexBoundsLevels> first{};
-    uint32_t tile_count = 0u;
+    // Pack ping-pong positions first so their offsets are final during gather.
+    uint32_t tile_count = (scratch + 1u) / 2u;
     for (uint32_t level = 0u; level < VertexBoundsLevels; ++level) {
         first[level] = tile_count;
         tile_count += uint32_t(bounds[level].size());
     }
-    const auto bounds_tiles = buffers.SparseBoundsTiles.SetCount<uvec2>(tile_count);
+    tile_count += uint32_t(control_tiles.size());
+    const auto bounds_tiles = buffers.SparseBoundsTiles.SetCount<uvec2>(tile_count + uint32_t((surfaces.size() * sizeof(SurfacePose) + 7u) / 8u));
+    if (!surfaces.empty()) {
+        std::ranges::copy(control_tiles, bounds_tiles.begin() + tile_count - control_tiles.size());
+        std::memcpy(bounds_tiles.data() + tile_count, surfaces.data(), surfaces.size() * sizeof(SurfacePose));
+    }
     for (uint32_t level = 0u; level < VertexBoundsLevels; ++level) std::ranges::copy(bounds[level], bounds_tiles.begin() + first[level]);
     const auto derive_tiles = buffers.SparseDeriveTiles.SetCount<uvec2>(uint32_t(faces.size() + gathers.size()));
     std::ranges::copy(gathers, std::ranges::copy(faces, derive_tiles.begin()).out);
     std::ranges::copy(jobs, buffers.SparsePosedMeshletBoundsJobs.SetCount<PosedMeshletBoundsJob>(uint32_t(jobs.size())).begin());
     return {
         uint32_t(jobs.size()),
+        tile_count * 2u,
+        steps,
+        uint32_t(control_tiles.size()),
         first,
         uint32_t(faces.size()),
         {uint32_t(bounds[0].size()), groups, uint32_t(faces.size()), uint32_t(bounds[1].size()), uint32_t(gathers.size()), uint32_t(bounds[2].size()), uint32_t(bounds[3].size())},
@@ -675,6 +715,12 @@ struct DisplayContext {
         : R(r), Buffers(r.Resources.get<const GpuBuffers>()), Meshes(r.Resources.get<const MeshStore>()),
           Displays(r.Resources.get<const GpuSceneState>().Displays), Mode(r.get<const Interaction>(state::Document).Mode),
           Primaries(r.get<const EditPrimaries>(state::Document).All), SelectedMeshes(r.get<const SelectionFlags>(state::Document).Meshes) {
+        if (Mode == InteractionMode::Edit) {
+            for (const auto &[mesh, object] : Primaries) {
+                const auto *placement = r.try_get<const graph::GraphPlacements>(mesh);
+                if (placement && placement->SurfacePreview) Previews.emplace(placement->MeshEntity, object);
+            }
+        }
         if (Mode == InteractionMode::Excite) {
             for (const auto [_, geometry, __] : r.view<const ObjectGeometry, const SoundVertices>().each()) SoundMeshes.insert(geometry.Entity);
         }
@@ -688,6 +734,7 @@ struct DisplayContext {
     const selection::PrimaryEditObjectMap &Primaries;
     const std::vector<state::Entity> &SelectedMeshes;
     std::unordered_set<state::Entity> SoundMeshes;
+    std::unordered_map<state::Entity, state::Entity> Previews;
 
     bool OutlinesArmatureBones(state::Entity armature) const {
         if (Mode == InteractionMode::Edit || Mode == InteractionMode::Pose) return R.all_of<Active>(armature);
@@ -710,6 +757,7 @@ BoundsEntry MeshBoundsEntry(const MeshStore &meshes, uint32_t store_id, const Mo
 struct MeshDisplayState {
     MeshDisplay Display;
     uint8_t Overlays{0};
+    SlotOffset CageFaces, CageTable;
 };
 
 MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_entity, const MeshStore::Record &mb, const PosedLayout *pose) {
@@ -759,6 +807,26 @@ MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_
     const auto set = [&](MeshletInstanceFlag flag) { flags |= uint32_t(flag); };
     const auto draw = [&](VertexOverlay overlay) { vertex_overlays |= uint8_t(1u << uint32_t(overlay)); };
     if (IsSilhouetteEligible(r, mesh_entity)) set(MeshletInstanceFlag::SilhouetteEligible);
+    SlotOffset parents, table;
+    if (auto it = c.Previews.find(mesh_entity); it != c.Previews.end()) {
+        set(MeshletInstanceFlag::SurfacePreview);
+        set(MeshletInstanceFlag::LodPinFinest);
+        if (auto *placed = r.try_get<const PlacedEntities>(it->second)) {
+            const auto &block = r.BlockAt(placed->First);
+            const auto pick = r.BlockEntity(block, 0, 0);
+            const auto *instance = r.try_get<const RenderInstance>(pick);
+            if (instance) {
+                set(MeshletInstanceFlag::ElementSelection);
+                d.PrimaryEditInstanceIndex = instance->BufferIndex;
+                const auto &cage = RecordOf(r, r.get<const ObjectGeometry>(it->second).Entity);
+                const auto faces = meshes.AttributeRef(meshes.FindAttribute(mb.StoreId, CageFaceName));
+                parents = {faces.ValuesSlot, faces.Offset};
+                table = arenas.FaceTriangles.TableRef(cage.FaceData);
+            }
+        }
+    }
+    // Trace shadows against the same tessellation that supplied the visible positions.
+    if (graph::TerminalSurface(r, mesh_entity) != state::Null) set(MeshletInstanceFlag::Surface);
     if (c.Primaries.contains(mesh_entity) || c.Meshes.HasDirtyPositions(mb)) set(MeshletInstanceFlag::LodPinFinest);
     // A click can query another element domain before its mode action applies.
     if (has_primary && meshlets && mesh_record) set(MeshletInstanceFlag::ElementSelection);
@@ -774,7 +842,8 @@ MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_
         if (faces == 0u && !material_face_less) set(MeshletInstanceFlag::MaterialWire);
     }
     const auto *selection_edit = r.try_get<const graph::SelectionEditing>(state::Document);
-    if (armature || joint || (selection_edit && selection_edit->Mesh == mesh_entity)) set(MeshletInstanceFlag::OverlayOnly);
+    const auto *placements = r.try_get<const graph::GraphPlacements>(mesh_entity);
+    if (armature || joint || (selection_edit && selection_edit->Mesh == mesh_entity) || (placements && placements->SurfacePreview)) set(MeshletInstanceFlag::OverlayOnly);
     if (displays.Bones) {
         if (armature) {
             set(MeshletInstanceFlag::Bone);
@@ -795,17 +864,24 @@ MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_
     }
     if (mesh_record && !mb.PointData.Count && faces == 0u && edges == 0u && !has_primary && !shaded_face_less) draw(VertexOverlay::Points);
     d.Flags = flags;
-    return {d, vertex_overlays};
+    return {d, vertex_overlays, parents, table};
 }
 
 void RefreshMeshDisplay(state::Registry &r, const DisplayContext &c, state::Entity mesh_entity, const MeshStore::Record &mb, const PosedLayout *pose) {
-    const auto [display, overlays] = ComputeMeshDisplay(c, mesh_entity, mb, pose);
+    const auto [display, overlays, parents, table] = ComputeMeshDisplay(c, mesh_entity, mb, pose);
     if (overlays) r.emplace_or_replace<MeshVertexOverlays>(mesh_entity, overlays);
     else r.remove<MeshVertexOverlays>(mesh_entity);
     if (mb.RenderTopologies == 0u) return;
     auto &records = r.Resources.get<MeshStore>().Render().MeshRecords;
-    const bool changed = std::memcmp(&records.Get({mb.StoreId, 1u})[0].Display, &display, sizeof(MeshDisplay)) != 0;
-    if (changed) records.GetMutable({mb.StoreId, 1u})[0].Display = display;
+    const auto &old = records.Get({mb.StoreId, 1u})[0];
+    const bool changed = std::memcmp(&old.Display, &display, sizeof(MeshDisplay)) != 0 ||
+        std::memcmp(&old.CageFaces, &parents, sizeof(SlotOffset)) || std::memcmp(&old.CageTable, &table, sizeof(SlotOffset));
+    if (changed) {
+        auto &record = records.GetMutable({mb.StoreId, 1u})[0];
+        record.Display = display;
+        record.CageFaces = parents;
+        record.CageTable = table;
+    }
     const auto &tallies = c.Buffers.FlagTallies;
     const bool sharp = (display.Flags & uint32_t(MeshletInstanceFlag::EditOverlay)) != 0u && c.Meshes.GetEdgeSharpnessSummary(mb.StoreId).Any;
     if (changed || sharp != (mb.StoreId < tallies.size() && tallies[mb.StoreId].SharpEdges)) RetallyMesh(r, mesh_entity);
@@ -959,6 +1035,7 @@ constexpr MeshletInstanceFlag WireFlagOf(const ViewportDisplay &settings) {
 
 constexpr uint32_t LodPinFlagsOf(const ViewportDisplay &settings) {
     auto flags = uint32_t(MeshletInstanceFlag::LodPinFinest) | uint32_t(WireFlagOf(settings));
+    if (settings.Shadows.Enabled && !WorkbenchShading(settings.ViewportShading)) flags |= uint32_t(MeshletInstanceFlag::Surface);
     if (settings.ShowOverlays) {
         flags |= uint32_t(MeshletInstanceFlag::EdgeOverlay);
         if (settings.Selection.FaceNormals) flags |= uint32_t(MeshletInstanceFlag::FaceNormal);
@@ -1132,6 +1209,19 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool prelude_work = !prelude.Empty();
     if (prelude_work) {
         const auto compute = chain.BeginCompute("Prelude", MTL::StageVertex | MTL::StageFragment | MTL::StageDispatch);
+        // A subdivision vertex depends on the entire deformed neighborhood at each shutter endpoint.
+        if (phase == RenderPhase::BlurFast && prelude.SurfaceSteps) {
+            for (uint32_t i = 0; i < 2; ++i) {
+                const auto offset = GpuBuffers::SceneViewUboOffset(i + 1);
+                auto &positions = buffers.ShutterPositions[i];
+                if (!positions) positions.emplace(buffers.Ctx, 0);
+                positions->SetUsedSize(buffers.PosedPositions.Values.Buffer.UsedSize);
+                view_at(offset).PosedPositionSlot = positions->Slot;
+                encode::BindScene(compute, slots, buffers, viewport, offset);
+                RecordPosePrepass(compute, pipelines, buffers, prelude, true);
+                mtl::ComputeBarrier(compute);
+            }
+        }
         encode::BindScene(compute, slots, buffers, viewport, ubo_offset);
         RecordPrelude(compute, pipelines, GetMeshPipelines(r), buffers, meshes, prelude);
         for (const auto [_, other] : r.view<Viewport>().each()) other.OcclusionStale = true;
@@ -2243,6 +2333,7 @@ void RecordMeshletCull(
         pc.RouteMask = config.RouteMask;
         pc.PyramidSamplerSlot = config.PyramidSamplerSlot;
         pc.ExactEditGeometry = config.ExactEditGeometry;
+        pc.PickFaces = config.PickFaces;
         pc.MinEditOverlayDiameterPixels = config.MinEditOverlayDiameterPixels;
         pc.EditOverlayHasSharpEdges = config.EditOverlayHasSharpEdges;
         if (config.EditOutput) pc.CoarseCountSlot = InvalidSlot;
@@ -3013,7 +3104,7 @@ GeometryEditJob PrepareGeometryEdit(state::Registry &r, state::Entity entity, st
 }
 
 // Size batched edit passes from completed footprint counts.
-void RecordGeometryEditBatch(state::Registry &r, mtl::ComputeChain &chain, const GeometryEditJobs &commits) {
+void RecordGeometryEditBatch(state::Registry &r, mtl::ComputeChain &chain, const GeometryEditJobs &commits, std::span<const MeshVertexChanges> changes) {
     const auto &work = r.Resources.get<const GpuBuffers>().GeometryWork;
     const auto &pipelines = GetPipelines(r);
     std::vector<GeometryEditJob> jobs;
@@ -3031,6 +3122,7 @@ void RecordGeometryEditBatch(state::Registry &r, mtl::ComputeChain &chain, const
             .VertexCount = work.Get({job.Normals.Storage.Offset + 5u, 1u})[0],
             .Faces = job.Faces,
             .FaceCount = work.Get({job.Faces.Storage.Offset + 5u, 1u})[0],
+            .Limit = changes[normals.size()].Limit,
         });
     }
     mtl::GatherJobs(chain, &pipelines.GeometryEdit, std::span{jobs}, tiles, [&chain, &pipelines](mtl::JobTable table, auto) {
@@ -3080,16 +3172,16 @@ std::function<void()> RefreshEditedPositions(state::Registry &r, mtl::ComputeCha
     if (changes.empty()) return {};
     const profile::CpuScope scope{"RefreshEditedPositions"};
     GeometryEditJobs jobs;
-    for (const auto &[entity, ranges] : changes) jobs.emplace_back(entity, PrepareGeometryEdit(r, entity, ranges));
+    for (const auto &[entity, ranges, limit] : changes) jobs.emplace_back(entity, PrepareGeometryEdit(r, entity, ranges));
     const bool footprints_pending = std::ranges::any_of(jobs, [&](const auto &job) { return !r.get<const MeshEditWork>(job.first).FootprintReady; });
     PrepareGeometryFootprints(r, chain, jobs);
     // Complete new footprints before host reads for normal capture and retessellation.
     if (footprints_pending) chain.Submit();
-    RecordGeometryEditBatch(r, chain, jobs);
+    RecordGeometryEditBatch(r, chain, jobs, changes);
     auto repair = retessellate ? RetessellateGeometry(r, chain, jobs) : std::function<void()>{};
     auto &scene = r.Resources.get<GpuSceneState>();
     scene.EditPositionsPending = true;
-    for (const auto &[entity, ranges] : changes) {
+    for (const auto &[entity, ranges, limit] : changes) {
         auto &work = r.edit<MeshEditWork>(entity);
         work.Modified = work.PreviewActive = true;
         r.emplace_or_replace<MeshLayoutDirty>(entity);

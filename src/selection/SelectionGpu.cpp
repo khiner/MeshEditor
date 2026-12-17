@@ -164,18 +164,19 @@ std::optional<uint32_t> ReadNearestPickedElement(const GpuBuffers &buffers, uint
 // Only surfaces occlude elements in visibility mode.
 void RecordSelectionVisibility(
     state::Registry &r, const Viewport &viewport, mtl::PassChain &chain, const PixelRect &rect, MeshletRouteMode mode,
-    bool exact_edit_geometry = false
+    Element element = Element::None
 ) {
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto &slots = r.Resources.get<const mtl::BindlessSet>();
     const auto &pipelines = GetPipelines(r);
+    const bool exact_edit_geometry = element != Element::None;
     const uint32_t flags = exact_edit_geometry && r.all_of<graph::SelectionEditing>(state::Document) ? uint32_t(MeshletInstanceFlag::ElementSelection) : 0u;
-    RecordMeshletCull(chain, slots, pipelines, buffers, viewport, {.Mode = mode, .RequiredInstanceFlags = flags, .ExactEditGeometry = exact_edit_geometry});
+    RecordMeshletCull(chain, slots, pipelines, buffers, viewport, {.Mode = mode, .RequiredInstanceFlags = flags, .ExactEditGeometry = exact_edit_geometry, .PickFaces = element == Element::Face});
     RecordMeshletVisibilityPass(chain, slots, pipelines, viewport, buffers, false, false, 0u, rect);
 }
 
 void RunSelectionPass(
-    state::Registry &r, const Viewport &viewport, mtl::PassChain &chain, std::optional<PixelRect> depth_rect, bool exact_depth,
+    state::Registry &r, const Viewport &viewport, mtl::PassChain &chain, std::optional<PixelRect> depth_rect, Element element,
     std::optional<MeshletCullConfig> meshlet_cull, bool pick, auto &&record_draws
 ) {
     const auto &slots = r.Resources.get<const mtl::BindlessSet>();
@@ -183,7 +184,7 @@ void RunSelectionPass(
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto &screen = *viewport.Targets.Screen;
 
-    if (depth_rect) RecordSelectionVisibility(r, viewport, chain, *depth_rect, MeshletRouteMode::Visibility, exact_depth);
+    if (depth_rect) RecordSelectionVisibility(r, viewport, chain, *depth_rect, MeshletRouteMode::Visibility, element);
     if (meshlet_cull && buffers.MeshletInstanceCount > 0) {
         RecordMeshletCull(chain, slots, pipelines, buffers, viewport, *meshlet_cull);
     }
@@ -226,11 +227,12 @@ void RenderElementSelectionPass(
     if (!query_rect) return;
     const auto &primaries = r.get<const EditPrimaries>(state::Document).All;
     RunSelectionPass(
-        r, viewport, chain, xray_selection ? std::nullopt : query_rect, true,
+        r, viewport, chain, xray_selection ? std::nullopt : query_rect, element,
         element == Element::Vertex ? std::nullopt : std::optional{MeshletCullConfig{
                                                         .RequiredInstanceFlags = uint32_t(MeshletInstanceFlag::ElementSelection),
                                                         .RouteMask = 1u << uint32_t(MeshletRoute::OpaqueCullBack),
                                                         .ExactEditGeometry = true,
+                                                        .PickFaces = element == Element::Face,
                                                     }},
         pick.has_value(),
         [&](mtl::RenderEncoder encoder, mtl::Extent2D, bool resolve_id) {
@@ -339,7 +341,7 @@ void RenderSelectionPickPass(state::Registry &r, const Viewport &viewport, mtl::
     const bool sound = sound_object != state::Null;
     const auto sound_rect = sound && pick ? RadiusRect(pick->Px, pick->RadiusSq, viewport.Targets.Screen->ScratchDepth.Extent) : std::nullopt;
     if (sound && !sound_rect) return;
-    RunSelectionPass(r, viewport, chain, sound_rect, false, std::nullopt, pick.has_value(), [&](mtl::RenderEncoder encoder, mtl::Extent2D, bool resolve_id) {
+    RunSelectionPass(r, viewport, chain, sound_rect, Element::None, std::nullopt, pick.has_value(), [&](mtl::RenderEncoder encoder, mtl::Extent2D, bool resolve_id) {
         if (sound) {
             const SelectionElementPushConstants point_pc{MakeElementQuery(sel_slots, {}, {}, pick, resolve_id)};
             selection.ElementRaster(Element::Vertex, false, false).Bind(encoder);

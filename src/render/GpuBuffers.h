@@ -184,6 +184,7 @@ struct GpuBuffers {
     };
 
     std::vector<RenderPose> BlurPoses;
+    std::optional<mtl::Buffer> ShutterPositions[2];
     static constexpr uint32_t SceneViewUboOffset(uint32_t instance) { return uint32_t(ViewUboStride() * instance); }
     // Each canonical view has separate jittered and opaque-layer uniforms.
     static constexpr uint32_t RayViewUboOffset(uint32_t instance) { return SceneViewUboOffset(MaxBlurSteps + 1u + 2u * instance); }

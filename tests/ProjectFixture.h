@@ -13,6 +13,7 @@
 #include "animation/MorphWeights.h"
 #include "armature/ArmatureComponents.h"
 #include "editor/Engine.h"
+#include "gpu/SurfacePose.h"
 #include "graph/Cook.h"
 #include "graph/NodeView.h"
 #include "mesh/MeshComponents.h"
@@ -551,6 +552,9 @@ struct Live {
             for (const auto [entity, models] : f.R.view<const ModelsBuffer>().each()) {
                 const auto *record = TryRecordOf(f.R, entity);
                 if (!record || !record->SkinGroups || record->MorphBlocksReady) continue;
+                // Subdivision skins the cage before refining. Per-vertex LBS only applies to ordinary polygon results.
+                SurfacePose surface;
+                if (SurfacePoseOf(f.R, entity, surface)) continue;
                 const Mesh mesh{meshes, record->StoreId};
                 for (const auto &instance : instances.subspan(models.InstanceRange.Offset, models.InstanceCount)) {
                     const auto root = instance.PositionNamespace != InvalidOffset ? instance.PositionNamespace : mesh_records[instance.Mesh].Display.PositionNamespace;

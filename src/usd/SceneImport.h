@@ -11,11 +11,9 @@
 #include <string_view>
 #include <vector>
 
-struct MeshStore;
 struct MeshSource;
 
 namespace usd {
-struct Subdivision;
 struct SceneMesh;
 struct PointInstancer;
 struct InstancerPoints;
@@ -24,9 +22,6 @@ struct InstancerPoints;
 void AssignUVs(const SceneMesh &, std::span<std::string, 4> names);
 MeshSource TakeMeshSource(SceneMesh &, std::span<std::string, 4> names);
 MeshSource InstanceSource(const PointInstancer &, const InstancerPoints &);
-
-// Use vertex ordinals for crease_edge endpoints.
-void WriteEdgeCreases(MeshStore &, uint32_t store_id, const Subdivision &);
 
 // Keep silhouette error below a pixel for shapes filling the viewport.
 inline constexpr uint32_t ShapeSegments{96};

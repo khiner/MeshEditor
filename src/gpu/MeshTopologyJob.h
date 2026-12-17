@@ -5,6 +5,7 @@
 #include "gpu/ElementWork.h"
 #include "gpu/MeshTopologyOp.h"
 #include "gpu/NamedAttributeRef.h"
+#include "gpu/SurfacePose.h"
 
 GPU_CONSTANT uint32_t TopologyCountQuantities = 5u;
 GPU_CONSTANT uint32_t NoTopologyOutput = 15u;
@@ -12,6 +13,11 @@ GPU_CONSTANT uint32_t NoTopologyOutputs = 0xffffu;
 
 // Populate outputs after the count scan and exact allocation on the host.
 // Arena offsets index the arenas the push constants identify by slot.
+struct RefinePointsJob {
+    SlotOffset Weights, Input, Output, Table, InputTable;
+    uint32_t Count;
+};
+
 struct MeshTopologyJob {
     MeshTopologyOp Op DEFAULT();
     uint32_t Flags DEFAULT();
@@ -126,6 +132,8 @@ struct MeshTopologyJob {
     SlotOffset DstTriangleSources DEFAULT();
     // The count scan sizes source element and weight pairs for blending output vertices and corners with provenance.
     SlotOffset Provenance DEFAULT();
+    SlotOffset Stencil DEFAULT();
+    SurfaceControl Control DEFAULT();
     uint32_t TangentOffset DEFAULT(); // Bezier: per source halfedge its tangent's four floats, then per source halfedge whether it is fixed
     // Store transferred attributes as TopologyAttribute records in domain order.
     // AttributeEnds gives exclusive ends by domain.
@@ -134,6 +142,8 @@ struct MeshTopologyJob {
     // Subdivision uses indices of transferred crease and boundary hole attributes or InvalidOffset.
     uint32_t CreaseEdgeAttribute DEFAULT(InvalidOffset);
     uint32_t CreaseVertexAttribute DEFAULT(InvalidOffset);
+    GpuArray<NamedAttributeRef, 6> CornerIndices DEFAULT();
+    GpuArray<SurfaceInterpolation, 6> Interpolation DEFAULT();
     uint32_t HoleAttribute DEFAULT(InvalidOffset);
     // For non-manifold subdivision, sharpen descendants below the base vertex count according to base topology.
     // Use zero for other jobs.

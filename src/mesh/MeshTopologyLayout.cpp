@@ -40,13 +40,19 @@ MeshStore::TopologyCounts TopologyOutputBounds(const MeshTopologyTask &task, Mes
         case MeshTopologyOp::ExtrudeFacesIndividual: return counts(V + H, 5 * H, F + H);
         case MeshTopologyOp::Wireframe: return counts(4 * V + H, 17 * H, F + 4 * H);
         case MeshTopologyOp::Subdivide: {
+            if (task.Flags & TopologyFlagSurface) {
+                if (task.Flags & TopologyFlagLimit) return source;
+                // Each face produces one quad per corner or four triangles. H includes both ends of wires.
+                const bool loop = task.Flags & TopologyFlagLoop;
+                return counts(V + H + (loop ? 0 : F), 4 * H, loop ? 4 * F : H);
+            }
             const uint64_t c = Cuts(task.Flags, task.Param0);
             const uint64_t width = GpuCount(c + 1);
             const auto rows = GpuCount(width * width), inner = GpuCount(c * c);
             const auto face_rows = GpuCount(uint64_t(rows) * F), hc = GpuCount(H * c);
-            // Allow twice the grid triangle count per quad and one quad per corner for face points.
-            const uint64_t partition = (task.Flags & TopologyFlagListCounts) ? face_rows : 0u, quads = (task.Flags & TopologyFlagFacePoints) ? H : 0u;
-            return counts(V + hc + GpuCount(uint64_t(inner) * F) + F, 4ull * face_rows + H + 2ull * hc + 6ull * partition + 4ull * quads, uint64_t(face_rows) + hc + F + 2ull * partition + quads);
+            // Allow twice the grid triangle count per quad.
+            const uint64_t partition = (task.Flags & TopologyFlagListCounts) ? face_rows : 0u;
+            return counts(V + hc + GpuCount(uint64_t(inner) * F) + F, 4ull * face_rows + H + 2ull * hc + 6ull * partition, uint64_t(face_rows) + hc + F + 2ull * partition);
         }
         case MeshTopologyOp::Triangulate:
         case MeshTopologyOp::SplitNonplanarFaces:

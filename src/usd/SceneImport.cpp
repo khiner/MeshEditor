@@ -86,13 +86,15 @@ MeshSource TakeMeshSource(SceneMesh &mesh, std::span<std::string, 4> names) {
     const std::array sets{&source.Attrs.TexCoords0, &source.Attrs.TexCoords1, &source.Attrs.TexCoords2, &source.Attrs.TexCoords3};
     for (auto &texcoords : mesh.Texcoords) {
         const auto set = std::ranges::find(names, texcoords.Name);
+        if (!texcoords.Indices.empty()) source.Attrs.Custom.emplace_back(AttributeNameOf(CornerIndexName(set == names.end() ? texcoords.Name : UvChannel(uint32_t(set - names.begin())))), AttributeType::Int, std::move(texcoords.Indices), AttributeDomain::Corner, SurfaceInterpolation::FaceVarying);
         if (set == names.end()) {
             const auto bytes = std::as_bytes(std::span{texcoords.Values.Values});
-            auto &attr = source.Attrs.Custom.emplace_back(AttributeNameOf(texcoords.Name), AttributeType::Vec2, std::vector<uint32_t>(bytes.size() / 4), texcoords.Values.Domain);
+            auto &attr = source.Attrs.Custom.emplace_back(AttributeNameOf(texcoords.Name), AttributeType::Vec2, std::vector<uint32_t>(bytes.size() / 4), texcoords.Values.Domain, texcoords.Interpolation);
             if (!bytes.empty()) std::memcpy(attr.Words.data(), bytes.data(), bytes.size());
             continue;
         }
         for (size_t i = 0; i < texcoords.Values.Values.size(); ++i) texcoords.Values.Values[i].y = texcoords.FlippedV[i];
+        source.Attrs.Interpolation[set - names.begin()] = texcoords.Interpolation;
         *sets[set - names.begin()] = std::move(texcoords.Values);
     }
     return source;
@@ -114,27 +116,6 @@ MeshSource InstanceSource(const PointInstancer &data, const InstancerPoints &par
     source.Attrs.Custom.push_back(std::move(rotations));
     source.Attrs.Custom.push_back(std::move(scales));
     return source;
-}
-
-void WriteEdgeCreases(MeshStore &meshes, uint32_t store_id, const Subdivision &subdivision) {
-    if (subdivision.CreaseEdges.empty()) return;
-    std::map<std::pair<uint32_t, uint32_t>, float> sharpness;
-    for (size_t i = 0; i < subdivision.CreaseEdges.size(); ++i) {
-        const auto [a, b] = subdivision.CreaseEdges[i];
-        sharpness[std::minmax(a, b)] = subdivision.CreaseSharpness[i];
-    }
-    const Mesh mesh{meshes, store_id};
-    const auto &connectivity = mesh.GetConnectivity();
-    const auto corners = meshes.Arenas().FaceCorners.Buffer.GetSpan<uint32_t>();
-    const auto to_vertex = [&](Mesh::HH h) { return mesh.VertexOrdinal(Mesh::VH{corners[connectivity.HalfedgeAddress(*h).Value()]}); };
-    const auto attribute = meshes.AddAttribute(store_id, AttributeDomain::Edge, AttributeType::Float, EdgeCreaseName).value();
-    for (const auto e : mesh.edges()) {
-        const auto h = connectivity.EdgeHalfedge(*e);
-        const auto opposite = connectivity.Opposite(h);
-        const auto from = opposite ? to_vertex(opposite) : to_vertex(connectivity.Previous(h));
-        const auto found = sharpness.find(std::minmax(from, to_vertex(h)));
-        if (found != sharpness.end()) meshes.SetAttribute<float>(attribute, *e, std::span{&found->second, 1u});
-    }
 }
 
 namespace {
@@ -604,10 +585,9 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         const auto m = mesh_of_source[i];
         mesh_entities[m] = e;
         if (const auto &subdivision = scene.Meshes[m].Subdivision) {
-            WriteEdgeCreases(r.Resources.get<MeshStore>(), created[i].StoreId, *subdivision);
             const auto node = loader.AppendNode(e, graph::KindOf<graph::SubdivisionSurface>);
             const auto &rules = subdivision->Rules;
-            r.replace<graph::SubdivisionSurface>(node, graph::SubdivisionSurface{.Levels = std::min(subdivision->Levels, uint32_t(field::SpecOf<&graph::SubdivisionSurface::Levels>.Max)), .Scheme = rules.Scheme, .Boundary = rules.Boundary, .FaceVarying = rules.FaceVarying, .Triangles = rules.Triangles});
+            r.replace<graph::SubdivisionSurface>(node, graph::SubdivisionSurface{.Levels = subdivision->Levels, .RenderLevels = subdivision->RenderLevels, .Limit = subdivision->Limit, .EditCage = subdivision->EditCage, .CacheRules = subdivision->AnimatedRules, .Scheme = rules.Scheme, .Boundary = rules.Boundary, .FaceVarying = rules.FaceVarying, .Triangles = rules.Triangles});
         }
     }
 

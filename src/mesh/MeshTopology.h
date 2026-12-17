@@ -1,7 +1,9 @@
 #pragma once
+#include "Range.h"
 
 #include "gpu/MeshTopologyOp.h"
 #include "gpu/NamedAttributeRef.h"
+#include "gpu/SurfacePose.h"
 #include "mesh/GeometrySelection.h"
 #include <functional>
 #include <optional>
@@ -12,6 +14,14 @@ struct TopologyOutput {
     AttributeDomain Domain;
 };
 using TopologyOutputs = std::array<std::optional<TopologyOutput>, MaxTopologyOutputs>;
+
+template<typename T> struct BufferArena;
+struct SubdivisionStencil {
+    BufferArena<uint32_t> *Arena{};
+    Range Data{};
+    uint32_t Count{}, Span{}, Headers{};
+    SurfaceControl Control{};
+};
 
 struct MeshTopologyTask {
     uint32_t SourceId;
@@ -28,6 +38,7 @@ struct MeshTopologyTask {
     // Non-manifold subdivision preserves base vertex descendants below this count at every level.
     uint32_t BaseVertexCount{};
     uint32_t BoundaryHoleAttribute{InvalidOffset}; // Face mask written by the base subdivision level
+    SubdivisionStencil *Stencil{};
     uint32_t TargetVertex{InvalidOffset};
     vec3 TargetPosition{};
     // Apply the transform to copies or the second Boolean operand and use the plane for cutting.

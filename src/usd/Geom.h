@@ -82,7 +82,7 @@ struct SkeletonBinding {
 // Return bindings in first-use order across active, defined prims and instance proxies below SkelRoot.
 std::vector<SkeletonBinding> SkeletonBindings(std::span<const Prim> root_chain);
 
-inline constexpr std::array<std::string_view, 2> SubdivisionSchemeTokens{"catmullClark", "bilinear"};
+inline constexpr std::array<std::string_view, 3> SubdivisionSchemeTokens{"catmullClark", "bilinear", "loop"};
 inline constexpr std::array<std::string_view, 3> BoundaryTokens{"none", "edgeOnly", "edgeAndCorner"};
 inline constexpr std::array<std::string_view, 6> FaceVaryingTokens{"none", "cornersOnly", "cornersPlus1", "cornersPlus2", "boundaries", "all"};
 inline constexpr std::array<std::string_view, 2> TriangleSubdivisionTokens{"catmullClark", "smooth"};

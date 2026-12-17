@@ -265,7 +265,7 @@ void GraphFixture::CheckFreshCooks() {
     }
     std::ranges::sort(drawn);
     if (!drawn.empty()) {
-        ReadAtFrame(R, drawn, R.get<const TimelinePlayback>(state::Document).CurrentFrame, [&](std::span<const uint32_t> records) {
+        FrameReader{R, drawn}.Read(R.get<const TimelinePlayback>(state::Document).CurrentFrame, [&](std::span<const uint32_t> records) {
             for (size_t i = 0; i < drawn.size(); ++i) {
                 const auto fresh = records[i] == InvalidOffset ? Shape{} : Describe(Store(), records[i]);
                 expect(fresh == Shaped(drawn[i])) << "mesh" << state::Index(drawn[i]) << "draws a stale cook";
@@ -1919,7 +1919,7 @@ const std::array<GraphData, 81> DataGraphs{{
     {"LevelSetSphere", {primitive::Cube{}, {{"position"}, {"magnitude"}, {"multiply", {Literal("in2", -1.f)}}, {"add", {Literal("in2", .6f)}}, {KindOf<LevelSet>}}, {{1, 2, 0, "in"}, {2, 3, 0, "in1"}, {3, 4, 0, "in1"}, {4, 5, 0}}, 5}, [](GraphFixture &f, const BuiltGraph &g) { ExpectSphere(f, g.Mesh, .6); }, [](GraphFixture &f, state::Entity mesh) {
          f.Do(UpdateOf<&LevelSet::Level>(f.Node(mesh, 5u), .2f));
          ExpectSphere(f, mesh, .4); }},
-    {"SubdivisionSurfaceCube", {primitive::Cube{}, {{KindOf<SubdivisionSurface>}}, {{0, 1, 0}}, 1, AddHeightHeat}, ExpectCatmullClarkCube, [](GraphFixture &f, state::Entity mesh) {
+    {"SubdivisionSurfaceCube", {primitive::Cube{}, {{KindOf<SubdivisionSurface>, {Set<&SubdivisionSurface::Limit>(false)}}}, {{0, 1, 0}}, 1, AddHeightHeat}, ExpectCatmullClarkCube, [](GraphFixture &f, state::Entity mesh) {
          f.Do(UpdateOf<&SubdivisionSurface::Levels>(f.Node(mesh, 1u), 2u));
          expect(Mesh{f.Store(), f.Output(mesh)}.VertexCount() == 98u);
      }},

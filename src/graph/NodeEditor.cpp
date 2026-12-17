@@ -61,6 +61,8 @@ constexpr const char *FaultTexts[]{
     "The selection does not fit this operation.",
     "A parameter is invalid.",
     "An attribute input is missing or has the wrong type or domain.",
+    "Loop requires triangular faces. Triangulate the input first.",
+    "This subdivision level exceeds the geometry budget. Choose a lower level.",
     "An input mesh is not a closed surface.",
     "A region input leaves the first region's plane.",
     "The boolean produced no geometry.",
@@ -2855,6 +2857,36 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
     VisitKind(kind, [&]<typename K> {
         if constexpr (std::same_as<K, GeometryCache>) {
             if (editable) DrawCache(r, panel, active, page.Mesh, interactive);
+        } else if constexpr (std::same_as<K, SubdivisionSurface>) {
+            const auto &p = a.get<const K>(active);
+            ParameterEdit<K> edit{{}, r, panel, active, p, linked, interactive && editable, nullptr};
+            ui::DrawFields<K, &K::Scheme>(edit);
+            const auto levels = [&]<auto M>(const char *fallback) {
+                const auto label = field::ChainLabel<M>.c_str();
+                edit.template Run<M>([&](uint32_t &v) {
+                    const char *names[]{fallback, "0", "1", "2", "3", "4", "5", "6"};
+                    int i = v == K::Auto ? 0 : int(v + 1);
+                    if (!Combo(label, &i, names, 8)) return false;
+                    v = i ? uint32_t(i - 1) : K::Auto;
+                    return true;
+                });
+                ui::Describe(label, field::ChainSpecOf<M>.Help);
+            };
+            levels.template operator()<&K::Levels>("Auto");
+            levels.template operator()<&K::RenderLevels>(p.Levels == K::Auto ? "Auto" : "Viewport");
+            const auto *plan = r.try_get<const CookPlan>(page.Mesh);
+            if (plan && TerminalSurface(*plan) == active) {
+                ui::DrawFields<K, &K::EditCage>(edit);
+                if (p.Levels == K::Auto)
+                    if (auto n = SurfaceLevel(r, page.Mesh); n && !r.all_of<GraphPlacements>(page.Mesh))
+                        TextDisabled(*n ? "Viewport level %u" : "Cage only (scene budget)", *n);
+            }
+            if (p.CacheRules || (plan && std::ranges::any_of(plan->Nodes, [](const auto &node) { return node.Kind == KindOf<GeometryCache>; }))) ui::DrawFields<K, &K::CacheRules>(edit);
+            if (p.Scheme != SubdivisionScheme::Bilinear) {
+                ui::DrawFields<K, &K::Limit>(edit);
+                if (!p.CacheRules) ui::DrawFields<K, &K::Boundary, &K::FaceVarying>(edit);
+            }
+            if (!p.CacheRules && p.Scheme == SubdivisionScheme::CatmullClark) ui::DrawFields<K, &K::Triangles>(edit);
         } else if constexpr (std::same_as<K, TransformElements>) {
             ParameterEdit<K> edit{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr};
             ui::DrawFields<K, &K::Delta, &K::Pivot, &K::Frame, &K::Mirror>(edit);

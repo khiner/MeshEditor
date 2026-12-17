@@ -3,7 +3,12 @@
 #include "gpu/ConnectivityRef.h"
 #include "gpu/ElementWork.h"
 
+// Finite control points before the final projection, in a mesh read view or packed scratch.
+struct LimitSamples {
+    SlotOffset Positions DEFAULT(), Table DEFAULT();
+};
 struct NormalDeriveEntry {
+    LimitSamples Limit DEFAULT();
     uint32_t PositionNamespace DEFAULT(InvalidOffset);
     SlotOffset Morph DEFAULT();
     uint32_t MorphTargetIndex DEFAULT(), MorphTargetCount DEFAULT();

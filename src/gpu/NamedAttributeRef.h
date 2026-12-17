@@ -23,6 +23,14 @@ inline uint32_t AttributeComponents(AttributeType type) {
     return 1u;
 }
 
+// Corner buffers can represent channels authored on coarser domains.
+enum class SurfaceInterpolation : uint32_t { Automatic,
+                                             Constant,
+                                             Uniform,
+                                             Vertex,
+                                             Varying,
+                                             FaceVarying };
+
 enum class AttributeDomain : uint32_t {
     Vertex,
     Edge,
@@ -40,5 +48,8 @@ struct NamedAttributeRef {
 struct TopologyAttribute {
     AttributeType Type DEFAULT();
     NamedAttributeRef Source DEFAULT(), Destination DEFAULT();
+    NamedAttributeRef Indices DEFAULT();
+    uint32_t IsIndex DEFAULT();
+    SurfaceInterpolation Interpolation DEFAULT();
     GpuArray<uint32_t, 4> Default DEFAULT();
 };

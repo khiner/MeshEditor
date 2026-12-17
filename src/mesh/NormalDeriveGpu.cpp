@@ -124,6 +124,7 @@ void EncodeDeriveMeshNormals(state::Registry &r, mtl::ComputeChain &chain, const
         ids.push_back(change.StoreId);
         if (change.Vertices.Storage.Slot == InvalidSlot || change.Faces.Storage.Slot == InvalidSlot) throw std::invalid_argument("Local normal derivation requires canonical membership.");
         entry->VerticesWork = change.Vertices;
+        entry->Limit = change.Limit;
         entry->FacesWork = change.Faces;
         entry->VertexWorkCount = change.VertexCount;
         entry->FaceWorkCount = change.FaceCount;

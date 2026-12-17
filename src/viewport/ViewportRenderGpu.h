@@ -3,6 +3,7 @@
 #include "Range.h"
 #include "gpu/MeshletRoute.h"
 #include "gpu/MeshletRouteMode.h"
+#include "gpu/NormalDeriveEntry.h"
 #include "metal/Command.h"
 
 #include "state/Entity.h"
@@ -27,6 +28,7 @@ struct ViewportDisplay;
 struct MeshVertexChanges {
     state::Entity Entity;
     std::span<const Range> Ranges;
+    LimitSamples Limit{};
 };
 // Refresh normals, triangulation and edit work for vertex ranges while preserving positions.
 // Submit once for stale footprints before normal capture and retessellation on the host.
@@ -46,7 +48,7 @@ struct MeshletCullConfig {
     uint32_t RouteMask{AllMeshletRoutes()};
     uint32_t UboOffset{0};
     uint32_t PyramidSamplerSlot{InvalidSlot};
-    bool ExactEditGeometry{false};
+    bool ExactEditGeometry{false}, PickFaces{false};
     float MinEditOverlayDiameterPixels{0.0f};
     bool EditOverlayHasSharpEdges{false};
     bool EditOutput{false};

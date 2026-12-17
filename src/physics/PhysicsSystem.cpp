@@ -412,7 +412,7 @@ struct FrameMeshes {
 FrameMeshes ReadFrameMeshes(state::Registry &r, std::vector<state::Entity> meshes, int frame) {
     std::vector<std::vector<vec3>> positions(meshes.size());
     std::vector<std::vector<uint32_t>> triangles(meshes.size());
-    ReadAtFrame(r, meshes, frame, [&](std::span<const uint32_t> records) {
+    FrameReader{r, meshes}.Read(frame, [&](std::span<const uint32_t> records) {
         const auto &store = r.Resources.get<const MeshStore>();
         const auto &pipelines = GetMeshPipelines(r);
         const auto valid = std::views::iota(0u, uint32_t(records.size())) | std::views::filter([&](uint32_t i) { return records[i] != InvalidOffset; }) | std::ranges::to<std::vector>();

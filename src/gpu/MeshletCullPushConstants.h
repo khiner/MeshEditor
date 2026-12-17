@@ -45,6 +45,7 @@ struct MeshletCullPushConstants {
     uint32_t PyramidSamplerSlot DEFAULT(InvalidSlot);
     uint32_t CoarseCountSlot DEFAULT(InvalidSlot);
     uint32_t ExactEditGeometry DEFAULT();
+    uint32_t PickFaces DEFAULT();
     float MinEditOverlayDiameterPixels DEFAULT();
     uint32_t EditOverlayHasSharpEdges DEFAULT();
     uint32_t SourceVisibleSlot DEFAULT(InvalidSlot);

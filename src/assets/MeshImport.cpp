@@ -67,8 +67,8 @@ std::expected<MeshDataWithMaterials, std::string> ReadObj(const std::filesystem:
     // Store positions per vertex and normals and texture coordinates per corner.
     data.Positions.reserve(attrib.vertices.size() / 3u);
     for (size_t i = 0; i + 2u < attrib.vertices.size(); i += 3u) data.Positions.emplace_back(attrib.vertices[i], attrib.vertices[i + 1u], attrib.vertices[i + 2u]);
-    if (!attrib.normals.empty()) attrs.Normals = SourceValues<vec3>{.Domain = SourceDomain::Corner};
-    if (!attrib.texcoords.empty()) attrs.TexCoords0 = SourceValues<vec2>{.Domain = SourceDomain::Corner};
+    if (!attrib.normals.empty()) attrs.Normals = SourceValues<vec3>{.Domain = AttributeDomain::Corner};
+    if (!attrib.texcoords.empty()) attrs.TexCoords0 = SourceValues<vec2>{.Domain = AttributeDomain::Corner};
 
     const auto append_attr = [](auto &dst, const auto &src, int index, auto fallback) {
         constexpr auto N = decltype(fallback)::ComponentCount;

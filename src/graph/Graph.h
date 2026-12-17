@@ -132,7 +132,9 @@ struct Bisect {
     bool ClearInner{}, ClearOuter{};
 };
 struct SubdivisionSurface {
-    uint32_t Levels{1};
+    static constexpr uint32_t Auto = 7;
+    uint32_t Levels{Auto}, RenderLevels{Auto};
+    bool Limit{true}, EditCage{true}, CacheRules{};
     SubdivisionScheme Scheme{SubdivisionScheme::CatmullClark};
     BoundaryInterpolation Boundary{BoundaryInterpolation::EdgeOnly};
     FaceVaryingInterpolation FaceVarying{FaceVaryingInterpolation::Boundaries};
@@ -999,11 +1001,18 @@ bool ObjectReferencesAcyclic(const state::Registry &, std::span<const state::Ent
 void BindDisplay(const state::Registry &, const GeometryGraph &, CookPlan &);
 // Mark transitive dependencies and count required readers per socket.
 void Demand(CookPlan &, std::span<const uint32_t> nodes);
+inline state::Entity TerminalSurface(const CookPlan &plan) {
+    if (plan.ResultNode == NoNode) return state::Null;
+    const auto &node = plan.Nodes[plan.ResultNode];
+    return node.Kind == KindOf<SubdivisionSurface> && !node.InBuiltinSubgraph ? node.Entity : state::Null;
+}
 inline uint16_t InputsOf(const CookPlan &plan, uint32_t node) { return uint16_t(plan.InputFirst[node + 1] - plan.InputFirst[node]); }
 inline std::span<const Socket> NodeSockets(const CookPlan &plan, uint32_t node) {
     return plan.ViewSockets.empty() ? KindSockets(plan.Nodes[node].Kind) : std::span{plan.ViewSockets}.subspan(plan.SocketFirst[node], plan.SocketFirst[node + 1] - plan.SocketFirst[node]);
 }
 inline std::span<const PlanLink> NodeLinks(const CookPlan &plan, uint32_t node) { return std::span{plan.Inputs}.subspan(plan.InputFirst[node], InputsOf(plan, node)); }
+inline uint32_t SurfaceInput(const CookPlan &plan) { return TerminalSurface(plan) == state::Null ? NoNode : NodeLinks(plan, plan.ResultNode).front().FromNode; }
+state::Entity TerminalSurface(const state::Registry &, state::Entity mesh);
 std::optional<uint16_t> BypassInput(uint16_t kind);
 state::Entity ActiveNodeOf(const state::Registry &, state::Entity graph);
 // Orders the nodes by parent, entity and index, and lists each node's occurrence.
@@ -1071,6 +1080,7 @@ struct GraphPlacements {
     state::Entity Subgraph{state::Null}, MeshEntity{state::Null};
     std::vector<Transform> Transforms;
     std::vector<int64_t> SourceIds{};
+    bool SurfacePreview{};
     bool operator==(const GraphPlacements &) const = default;
 };
 
@@ -1091,6 +1101,8 @@ enum class NodeFault : uint8_t {
     Selection,
     Parameter,
     Attribute, // An attribute input is missing or has the wrong type or domain
+    NeedsTriangles,
+    TooLarge,
     NotClosed,
     NotCoplanar, // A region input's face edges leave the first region's plane
     Empty,
@@ -1372,8 +1384,12 @@ template<> inline constexpr field::SpecTable<graph::Extrude> Specs<graph::Extrud
     {&graph::Extrude::Center, field::SpecOf<&action::mesh::Revolve::Center>},
 };
 template<> inline constexpr field::SpecTable<graph::SubdivisionSurface> Specs<graph::SubdivisionSurface>{
-    {&graph::SubdivisionSurface::Levels, {.Min = 0, .Max = 6, .Help = "Number of subdivisions, each quadrupling the face count, with zero showing the cage"}},
-    {&graph::SubdivisionSurface::Scheme, {.Help = "Smooth the surface by Catmull-Clark's masks, or split the faces without moving the surface by bilinear ones"}},
+    {&graph::SubdivisionSurface::Levels, {.Min = 0, .Max = 7, .Label = "Viewport Levels", .Help = "Auto chooses detail within the scene budget. Zero displays the cage."}},
+    {&graph::SubdivisionSurface::RenderLevels, {.Min = 0, .Max = 7, .Label = "Render Levels", .Help = "Use the viewport setting or override the final capture detail."}},
+    {&graph::SubdivisionSurface::CacheRules, {.Widget = FieldWidget::Checkbox, .Label = "Use animated rules", .Help = "Read animated boundary, face-varying and triangle rules from the Geometry Cache at its current time."}},
+    {&graph::SubdivisionSurface::Limit, {.Widget = FieldWidget::Checkbox, .Label = "Limit Surface", .Help = "Place refined vertices on the smooth limit surface."}},
+    {&graph::SubdivisionSurface::EditCage, {.Widget = FieldWidget::Checkbox, .Label = "Edit Cage", .Help = "Insert mesh edits before subdivision while displaying the smooth surface."}},
+    {&graph::SubdivisionSurface::Scheme, {.Help = "Catmull-Clark smooths polygons. Loop smooths triangles. Bilinear splits faces without smoothing."}},
     {&graph::SubdivisionSurface::Boundary, {.Help = "Drop the faces at boundary vertices, crease the boundary edges, or crease the edges and keep each corner of one face in place"}},
     {&graph::SubdivisionSurface::FaceVarying, {.Help = "Choose where texture coordinates and other corner values stay linear instead of smoothing across faces"}},
     {&graph::SubdivisionSurface::Triangles, {.Help = "Weigh the edges of triangles like those of quads, or smooth the shape of triangles"}},

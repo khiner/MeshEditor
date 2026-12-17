@@ -803,9 +803,28 @@ struct Displayed {
     SocketLink Link;
     state::Entity Graph{state::Null};
     NodePath Path;
+    state::Entity Surface{state::Null};
+    void Connect(state::Registry &r, state::Entity mesh, state::Entity node) const {
+        if (Surface == state::Null) Apply(r, SetDisplay{mesh, node, {}, Path});
+        else if (const auto port = ResultSocket(r, node)) Apply(r, action::nodes::Link{Graph, node, *port, Surface, 0u});
+    }
 };
+state::Entity EditingSurface(const state::Registry &r, state::Entity mesh) {
+    const auto node = TerminalSurface(r, mesh);
+    return node != state::Null && r.get<const SubdivisionSurface>(node).EditCage ? node : state::Null;
+}
 Displayed DisplayedGeometry(state::Registry &r, state::Entity mesh_entity) {
     const auto &geometry = r.get<const GeometryGraph>(mesh_entity);
+    if (const auto surface = EditingSurface(r, mesh_entity); surface != state::Null) {
+        const auto input = InputOf(r, surface, 0);
+        if (input.FromNode == state::Null) Fail(r, "Connect a control mesh before editing the cage");
+        return {input, r.get<const GraphNode>(surface).Graph, {}, surface};
+    }
+    if (const auto *plan = r.try_get<const CookPlan>(mesh_entity)) {
+        const auto surface = TerminalSurface(*plan);
+        if (surface != state::Null && r.get<const SubdivisionSurface>(surface).Levels == SubdivisionSurface::Auto)
+            if (const auto level = SurfaceLevel(r, mesh_entity)) r.patch<SubdivisionSurface>(surface, [&](auto &p) { p.Levels = *level; });
+    }
     const auto graph = GraphAlong(r, mesh_entity, geometry.DisplayPath);
     if (graph == state::Null) {
         Fail(r, "Make the built-in subgraph unique to append to its graph");
@@ -817,6 +836,7 @@ Displayed DisplayedGeometry(state::Registry &r, state::Entity mesh_entity) {
     return {};
 }
 state::Entity DisplayedNode(const state::Registry &r, state::Entity mesh_entity) {
+    if (const auto surface = EditingSurface(r, mesh_entity); surface != state::Null) return InputOf(r, surface, 0).FromNode;
     const auto &graph = r.get<const GeometryGraph>(mesh_entity);
     return graph.DisplayNode != state::Null && &RegistryAt(r, graph.DisplayPath) == &r ? graph.DisplayNode : state::Null;
 }
@@ -852,7 +872,7 @@ void Apply(state::Registry &r, const AppendSubgraphNode &a) {
         if (const auto p = first_port([](const auto &port) { return port.Direction == SocketDirection::In && port.Selection; }); p != ports.end()) CaptureUseSelection(r, use, p->Id, mesh_entity);
         r.emplace_or_replace<PublishSelection>(use);
         set_values(use);
-        Apply(r, Action{SetDisplay{mesh_entity, use, {}, displayed.Path}});
+        displayed.Connect(r, mesh_entity, use);
         r.emplace_or_replace<StagedNode>(use);
         r.remove<MeshActiveElement>(mesh_entity);
     }
@@ -865,7 +885,7 @@ state::Entity AppendNode(state::Registry &r, state::Entity mesh_entity, uint16_t
     const auto entity = ActiveNodeOf(r, displayed.Graph);
     if (std::ranges::contains(KindSockets(kind), true, &Socket::Selection)) CaptureSelection(r, entity, mesh_entity);
     Apply(r, Link{displayed.Graph, displayed.Link.FromNode, displayed.Link.FromSocket, entity, 0u});
-    Apply(r, SetDisplay{mesh_entity, entity, {}, displayed.Path});
+    displayed.Connect(r, mesh_entity, entity);
     r.emplace<PublishSelection>(entity);
     return entity;
 }

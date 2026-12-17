@@ -27,6 +27,7 @@ struct LocalNormalWork {
     uint32_t VertexCount;
     ElementWork Faces;
     uint32_t FaceCount;
+    LimitSamples Limit{};
 };
 // Require complete vertex and face membership in `work` before batching local updates.
 void EncodeDeriveMeshNormals(state::Registry &, mtl::ComputeChain &, const BufferArena<uint32_t> &work, std::span<const LocalNormalWork>);

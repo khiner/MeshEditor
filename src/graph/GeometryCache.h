@@ -59,6 +59,7 @@ struct CacheReaders {
     };
     std::map<std::string, File> Files;
     std::vector<Reader> Open;
+    std::map<state::Entity, SubdivisionRules> Rules;
     uint32_t Reading{};
     std::map<state::Entity, std::string> Errors;
 };
@@ -69,6 +70,7 @@ struct CacheReadBatch {
     explicit CacheReadBatch(CacheReaders &readers) : Readers{readers} { ++Readers.Reading; }
     ~CacheReadBatch() {
         if (--Readers.Reading) return;
+        Readers.Rules.clear();
         for (auto &reader : Readers.Open) reader.Held.reset();
     }
 };
@@ -79,15 +81,16 @@ std::expected<const usd::PointInstancer *, std::string> ReadInstances(state::Reg
 std::map<std::string, store::Hash128> CacheRevision(state::Registry &, const usd::Stage &, const std::filesystem::path &);
 state::Entity CacheController(const state::Registry &, state::Entity node);
 bool CacheReadsTime(const state::Registry &, state::Entity node);
+state::Entity SurfaceCache(const CookPlan &, uint32_t node);
+bool ApplyCacheRules(const state::Registry &, const CookPlan &, uint32_t node, SubdivisionSurface &);
 double CodeAt(const state::Registry &, state::Entity node, const CacheLink &, double frame);
 std::vector<uint32_t> PlacementRows(const MeshStore &, uint32_t record);
 uint64_t CacheDomainHash(const MeshStore &, uint32_t id, Element);
 struct CacheSample {
     MeshSource Source;
     std::vector<int64_t> Ids;
-    std::optional<usd::Subdivision> Subdivision;
     std::optional<SourceRefresh> Refreshed;
 };
 // With a live record, refresh matching topology in place. Otherwise supply a new source.
-std::expected<CacheSample, std::string> ReadCache(state::Registry &, state::Entity node, double frame, std::optional<double> baseFrame = {}, uint32_t live = InvalidOffset);
+std::expected<CacheSample, std::string> ReadCache(state::Registry &, state::Entity node, double frame, std::optional<double> baseFrame = {}, uint32_t live = InvalidOffset, std::span<Vertex> cage = {});
 } // namespace graph

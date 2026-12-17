@@ -428,7 +428,13 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     for (const auto e : r.view<const EvaluatedMesh>()) {
         if (!mesh_entity_to_index.contains(e)) mesh_entity_to_index[e] = mesh_count++;
     }
-    for (const auto [_, owned] : r.view<const graph::GraphOwnedMesh>().each()) {
+    std::map<state::Entity, state::Entity> previews;
+    for (const auto [mesh, owned] : r.view<const graph::GraphOwnedMesh>().each()) {
+        const auto *placements = r.try_get<const graph::GraphPlacements>(mesh);
+        if (placements && placements->SurfacePreview) {
+            previews.emplace(mesh, owned.MeshEntity);
+            continue;
+        }
         if (r.valid(owned.MeshEntity) && !mesh_entity_to_index.contains(owned.MeshEntity)) mesh_entity_to_index[owned.MeshEntity] = mesh_count++;
     }
 
@@ -443,8 +449,12 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         const auto mesh = GetMesh(r, entity);
         const auto k = mesh.FaceCount() ? MeshKind::Triangles : mesh.EdgeCount() ? MeshKind::Lines :
                                                                                    MeshKind::Points;
-        if (k == MeshKind::Triangles) g.Triangles.push_back(entity);
-        else if (k == MeshKind::Lines) g.Lines.push_back(entity);
+        if (k == MeshKind::Triangles) {
+            const auto preview = previews.find(entity);
+            g.Triangles.push_back(preview == previews.end() ? entity : preview->second);
+            if (r.Resources.get<const MeshStore>().Get(mesh.GetStoreId()).SkinGroups && graph::TerminalSurface(r, entity) != state::Null)
+                std::println(stderr, "Warning: glTF applies skinning to the refined vertices. Bends may differ from skinning the subdivision cage.");
+        } else if (k == MeshKind::Lines) g.Lines.push_back(entity);
         else g.Points.push_back(entity);
         if (g.Name.empty() && layout) g.Name = layout->Name;
     }
@@ -539,6 +549,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     const auto e = r.BlockEntity(block, k, p);
                     if (parent == InvalidOffset) continue;
                     if (node.At != InvalidOffset) {
+                        if (const auto *geometry = r.try_get<const ObjectGeometry>(node.Source); geometry && previews.contains(geometry->Entity)) continue;
                         nodes.push_back({.Entity = e, .Parent = parent, .Placed = &node});
                     } else if (r.all_of<BoneIndex>(e) || (r.all_of<ObjectKind>(e) && r.all_of<Transform>(e) && !r.all_of<SubElementOf>(e))) {
                         nodes.push_back({.Entity = e, .Instances = {e}, .Parent = parent});

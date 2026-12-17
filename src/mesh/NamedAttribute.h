@@ -52,6 +52,13 @@ struct NamedAttribute {
     AttributeName Name{};
     Range Values{}; // Value blocks in local domain block order
     AttributeValue Default{};
+    SurfaceInterpolation Interpolation{};
+    NamedAttribute WithStorage(uint32_t record = InvalidOffset, Range values = {}) const {
+        auto out = *this;
+        out.Record = record;
+        out.Values = values;
+        return out;
+    }
     std::string_view NameView() const { return {Name.data(), strnlen(Name.data(), Name.size())}; }
 };
 

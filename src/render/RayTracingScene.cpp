@@ -2,6 +2,7 @@
 #include "Profile.h"
 #include "TransformMath.h"
 #include "armature/ArmatureComponents.h"
+#include "gpu/MeshletInstanceFlag.h"
 #include "gpu/RayEnvironment.h"
 #include "gpu/RayTracingRecord.h"
 #include "mesh/MeshStore.h"
@@ -18,7 +19,11 @@
 namespace {
 const MeshStore::Record *TraceableRecord(const MeshStore &meshes, uint32_t id) {
     const auto *record = meshes.TryGet(id);
-    if (record && (record->TriangleCount || (record->PointData.Count && meshes.Arenas().Vertices.Count(record->Vertices)))) return record;
+    if (record && (record->TriangleCount || (record->PointData.Count && meshes.Arenas().Vertices.Count(record->Vertices)))) {
+        const auto flags = meshes.Arenas().Render.MeshRecords.Get({id, 1u})[0].Display.Flags;
+        constexpr auto cage = uint32_t(MeshletInstanceFlag::OverlayOnly) | uint32_t(MeshletInstanceFlag::Surface);
+        if ((flags & cage) != cage) return record;
+    }
     return nullptr;
 }
 

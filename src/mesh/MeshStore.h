@@ -260,6 +260,8 @@ struct MeshStore {
         ElementSetRef Vertices{};
         ElementSetRef FaceData{}; // Shared by FaceRanges, FaceTriangles, FaceSharpness and BaseFaceNormals
         uint32_t CornerAttributes{}, VertexAttributes{};
+        std::array<SurfaceInterpolation, 6> Interpolation{};
+        uint32_t SubdivisionLevel{};
         ElementSetRef EdgeData{};
         ElementSetRef TriangleData{};
         Range PrimitiveMaterials{};
@@ -514,7 +516,7 @@ struct MeshStore {
                                 Duplicate };
     // Use `fallback` for existing elements and future elements without a source.
     // Require a unique name fitting AttributeName including its terminator.
-    std::expected<uint32_t, AttributeError> AddAttribute(uint32_t id, AttributeDomain, AttributeType, std::string_view name, AttributeValue fallback = {});
+    std::expected<uint32_t, AttributeError> AddAttribute(uint32_t id, AttributeDomain, AttributeType, std::string_view name, AttributeValue fallback = {}, SurfaceInterpolation interpolation = {});
     uint32_t FindAttribute(uint32_t id, std::string_view name) const;
     void ReleaseAttribute(uint32_t attribute);
     // Apply AddAttribute naming constraints.

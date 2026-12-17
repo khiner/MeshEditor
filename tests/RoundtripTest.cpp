@@ -24,6 +24,7 @@
 #include "audio/AudioSystem.h"
 #include "gltf/AnimationPointers.h"
 #include "gltf/GltfScene.h"
+#include "graph/Cook.h"
 #include "graph/Graph.h"
 #include "graph/MaterialGraphs.h"
 #include "mesh/MeshComponents.h"
@@ -1030,7 +1031,16 @@ const std::map<std::string_view, std::string_view> NotCompared{
 // Report persistent component differences by name.
 // Match entities by document, unique name paths and material order, then references and finally unique values.
 // Compare source and evaluated mesh contents, decoded sound frames and material values with remapped image slots under component float tolerances.
-std::map<std::string, std::vector<std::string>> DocumentDifferences(const state::Registry &a, const state::Registry &b) {
+std::map<std::string, std::vector<std::string>> DocumentDifferences(state::Registry &a, state::Registry &b) {
+    // Source snapshots hash the entire store. Compare the actual cage independently of the displayed result.
+    const auto cages = [](state::Registry &r) {
+        std::map<state::Entity, MeshContent> result;
+        ReadSurfaceInputs(r, [&](const SurfaceInputs &records) {
+            for (const auto &[mesh, id] : records) result.emplace(mesh, ContentOf(r, id));
+        });
+        return result;
+    };
+    const auto ca = cages(a), cb = cages(b);
     Correspondence c;
     c.Match(state::Document, state::Document);
     const auto paths_a = NamePaths(a), paths_b = NamePaths(b);
@@ -1151,6 +1161,15 @@ std::map<std::string, std::vector<std::string>> DocumentDifferences(const state:
                     return table[id].EqualThrough(&camera, &other, agrees);
                 }
                 if (name == "Armature") return near(ArmatureValues(a.get<const Armature>(ea)), ArmatureValues(b.get<const Armature>(eb)));
+                if (name == "graph::NodeResult" && a.all_of<graph::Source>(ea)) {
+                    const auto x = ca.find(a.get<const graph::GraphNode>(ea).Graph), y = cb.find(b.get<const graph::GraphNode>(eb).Graph);
+                    if (x != ca.end() && y != cb.end()) {
+                        auto ma = a.get<const graph::NodeResult>(ea);
+                        const auto &mb = b.get<const graph::NodeResult>(eb);
+                        ma.State = mb.State;
+                        return near(x->second, y->second) && table[id].EqualThrough(&ma, &mb, agrees);
+                    }
+                }
                 if (name == "graph::SourceState") return near(ContentOf(a, a.get<const graph::SourceState>(ea).StoreId), ContentOf(b, b.get<const graph::SourceState>(eb).StoreId));
                 if (name == "EvaluatedMesh") {
                     const auto &ma = a.get<const EvaluatedMesh>(ea), &mb = b.get<const EvaluatedMesh>(eb);

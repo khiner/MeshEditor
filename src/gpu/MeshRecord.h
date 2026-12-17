@@ -16,6 +16,7 @@ struct MeshRecord {
     uint32_t PrimitiveMaterialOffset DEFAULT(InvalidOffset);
     ElementLayers Layers DEFAULT();
     SlotOffset PointData DEFAULT();
-    // Align each record's display fields to a cache line.
-    GpuArray<uint32_t, 5> Padding DEFAULT();
+    // Face picks on the shaded preview resolve to the editable cage.
+    SlotOffset CageFaces DEFAULT(), CageTable DEFAULT();
+    uint32_t Padding DEFAULT();
 };

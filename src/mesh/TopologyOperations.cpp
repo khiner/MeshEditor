@@ -300,13 +300,21 @@ std::vector<MeshTopologyTask> SmoothSurfaceTasks(const Mesh &mesh, uint32_t cuts
     return tasks;
 }
 
+uint32_t FindCornerIndices(const MeshStore &meshes, uint32_t id, std::string_view channel) {
+    const auto i = meshes.FindAttribute(id, CornerIndexName(channel));
+    if (i == InvalidOffset) return i;
+    const auto &entry = meshes.GetAttribute(i);
+    return entry.Domain == AttributeDomain::Corner && entry.Type == AttributeType::Int ? i : InvalidOffset;
+}
+
 uint32_t FindSubdivisionAttribute(const MeshStore &meshes, uint32_t id, std::string_view name) {
     const auto attribute = meshes.FindAttribute(id, name);
     return attribute != InvalidOffset && IsSubdivisionAttribute(meshes.GetAttribute(attribute)) ? attribute : InvalidOffset;
 }
 
-SubdivisionPlan PlanSubdivision(MeshStore &meshes, uint32_t id, uint32_t levels, const SubdivisionRules &rules) {
-    const bool smooth = rules.Scheme == SubdivisionScheme::CatmullClark;
+SubdivisionPlan PlanSubdivision(MeshStore &meshes, uint32_t id, uint32_t levels, const SubdivisionRules &rules, bool limit) {
+    const bool smooth = rules.Scheme != SubdivisionScheme::Bilinear;
+    const bool loop = rules.Scheme == SubdivisionScheme::Loop;
     const bool holes = smooth && rules.Boundary == BoundaryInterpolation::None;
     auto mask = FindSubdivisionAttribute(meshes, id, HoleName);
     const bool adds = holes && mask == InvalidOffset;
@@ -319,15 +327,20 @@ SubdivisionPlan PlanSubdivision(MeshStore &meshes, uint32_t id, uint32_t levels,
     // More than two incident faces or two with the same winding raise the corner-plus-unpaired count above two per edge.
     const Mesh mesh{meshes, id};
     const bool nonmanifold = smooth && uint64_t(mesh.HalfEdgeCount()) + mesh.GetConnectivity().UnpairedCornerCount > 2ull * mesh.EdgeCount();
-    const uint32_t flags = TopologyFlagSelectAll | TopologyFlagFacePoints | (smooth ? 0u : TopologyFlagBilinear) | (creased ? TopologyFlagCreased : 0u) |
+    const uint32_t flags = TopologyFlagSelectAll | TopologyFlagSurface | (loop ? TopologyFlagLoop : 0u) | (smooth ? 0u : TopologyFlagBilinear) | (creased ? TopologyFlagCreased : 0u) |
         (rules.Boundary == BoundaryInterpolation::EdgeAndCorner ? TopologyFlagSharpCorners : 0u) |
-        (smooth && rules.Triangles == TriangleSubdivision::Smooth ? TopologyFlagSmoothTriangles : 0u) |
+        (smooth && !loop && rules.Triangles == TriangleSubdivision::Smooth ? TopologyFlagSmoothTriangles : 0u) |
         (uint32_t(smooth ? rules.FaceVarying : FaceVaryingInterpolation::All) << TopologyFaceVaryingShift);
     SubdivisionPlan plan{
         .Levels = std::vector<MeshTopologyTask>(levels, {.SourceId = id, .Op = MeshTopologyOp::Subdivide, .Param0 = 1.f, .Flags = flags, .BaseVertexCount = nonmanifold ? mesh.VertexCount() : 0u}),
         .HoleAttribute = mask,
         .AddsHoles = adds,
     };
+    if (limit && smooth && levels) {
+        auto last = plan.Levels.back();
+        last.Flags |= TopologyFlagLimit;
+        plan.Levels.push_back(last);
+    }
     if (holes && !plan.Levels.empty()) {
         plan.Levels.front().Flags |= TopologyFlagBoundaryHoles;
         plan.Levels.front().BoundaryHoleAttribute = mask;
@@ -335,16 +348,9 @@ SubdivisionPlan PlanSubdivision(MeshStore &meshes, uint32_t id, uint32_t levels,
     return plan;
 }
 
-std::optional<MeshTopologyTask> HoleTask(MeshStore &meshes, uint32_t id, uint32_t attribute, bool temporary) {
-    if (attribute == InvalidOffset) return {};
-    const auto holes = meshes.AttributeView<bool>(attribute);
-    std::vector<uint32_t> faces;
-    for (const auto face : Mesh{meshes, id}.faces()) {
-        if (holes[*face]) faces.push_back(*face);
-    }
-    if (temporary) meshes.ReleaseAttribute(attribute);
-    if (faces.empty()) return {};
-    return MeshTopologyTask{.SourceId = id, .Op = MeshTopologyOp::DeleteFaces, .SelectionElement = Element::Face, .Selection = GeometrySelection{.Faces = std::move(faces)}};
+MeshTopologyTask HoleTask(const MeshStore &meshes, uint32_t id, uint32_t attribute) {
+    // Visit all faces on the GPU. The face attribute filters deletion without a CPU selection list.
+    return {.SourceId = id, .Op = MeshTopologyOp::DeleteFaces, .Param0Attribute = meshes.AttributeRef(attribute), .Flags = TopologyFlagSelectAll, .SelectionElement = Element::Face};
 }
 
 namespace {
