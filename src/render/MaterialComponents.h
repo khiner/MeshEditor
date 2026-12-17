@@ -28,13 +28,13 @@ enum class PreviewShape : uint8_t {
 };
 struct MaterialPreview {
     PreviewShape Shape{PreviewShape::Sphere};
-    bool World{false}; // Light the preview with the shown scene's image light.
+    bool World{false};
 
     bool operator==(const MaterialPreview &) const = default;
 };
 template<> inline constexpr field::SpecTable<MaterialPreview> Specs<MaterialPreview>{
     {&MaterialPreview::Shape, {.Help = "Object the preview draws the material on"}},
-    {&MaterialPreview::World, {.Help = "Light the preview with the image light of the active viewport's scene"}},
+    {&MaterialPreview::World, {.Help = "Add the active scene's image light and visible dome lights to the preview lighting"}},
 };
 struct MaterialUvSets {
     std::vector<std::string> Names;

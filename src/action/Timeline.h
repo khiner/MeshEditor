@@ -4,8 +4,10 @@
 #include "timeline/Timeline.h"
 
 namespace action::timeline {
-// Enter presentation view (material-preview shading, overlays off) without starting playback.
-struct EnterPresentation {};
+// Automatic presentation chooses lighting from the capture range.
+struct EnterPresentation {
+    bool ExplicitShading{};
+};
 
 // Record Frame to reproduce the stop position and use Reverse only at playback start.
 struct TogglePlay {

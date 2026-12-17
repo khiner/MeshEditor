@@ -78,6 +78,14 @@ void Destroy(state::Registry &r, std::span<const state::Entity> entities) {
     }
     SortUnique(destroyed);
     const profile::CpuScope component_scope{"DestroyObjectComponents"};
+    for (const auto [owner, links] : r.view<const LightLinks>(state::Stored).each()) {
+        const auto removed = [&](const auto &rule) { return std::ranges::any_of(rule.first, [&](auto e) { return std::ranges::binary_search(destroyed, e); }); };
+        if (std::ranges::any_of(links.Light.Rules, removed) || std::ranges::any_of(links.Shadow.Rules, removed))
+            r.patch<LightLinks>(owner, [&](auto &changed) {
+                std::erase_if(changed.Light.Rules, removed);
+                std::erase_if(changed.Shadow.Rules, removed);
+            });
+    }
     r.destroy(destroyed);
 }
 

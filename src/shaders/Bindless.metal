@@ -190,7 +190,6 @@ inline DrawData ComposeDraw(MeshRecord mesh, InstanceRecord instance, uint insta
     return DrawData{
         .VertexSlot = mesh.VertexSlot,
         .IndexSlotOffset = mesh.IndexSlotOffset,
-        .ModelSlot = mesh.ModelSlot,
         .FirstInstance = instance_slot,
         .TriangleSlot = faces ? mesh.TriangleSlot : InvalidSlot,
         .CornerClassMode = mesh.CornerClassMode,
@@ -235,7 +234,7 @@ struct SceneT {
     float4x4 ViewProj() const { return View.ViewProj.Unpack(); }
 
     device const Vertex *Vertices(uint slot) const { return BindlessBuffer(Vertex, B, slot); }
-    device const Affine *Models(uint slot) const { return BindlessBuffer(Affine, B, slot); }
+    Affine Model(uint instance) const { return BindlessBuffer(Affine, B, View.ModelSlot)[instance]; }
     device const uint *Indices(uint slot) const { return BindlessBuffer(uint, B, slot); }
     device const uchar *Bytes(uint slot) const { return BindlessBuffer(uchar, B, slot); }
     device const uint *FaceTriangles(uint slot) const { return BindlessBuffer(uint, B, slot); }
@@ -246,7 +245,21 @@ struct SceneT {
     device const mat4 *ArmatureDeforms(uint slot) const { return BindlessBuffer(mat4, B, slot); }
     device const MorphTargetVertex *MorphTargets(uint slot) const { return BindlessBuffer(MorphTargetVertex, B, slot); }
     device const float *MorphWeights(uint slot) const { return BindlessBuffer(float, B, slot); }
-    device const LightRecord *Lights(uint slot) const { return BindlessBuffer(LightRecord, B, slot); }
+    // A group contains either a dense bitset or sorted half-open interval boundaries.
+    bool Includes(uint group, uint slot) const {
+        if (!group) return true;
+        if (group == InvalidOffset || slot == InvalidOffset) return false;
+        device const uint *words = &BindlessBuffer(uint, B, View.InstanceLinkSlot)[group];
+        const uint count = *words++;
+        if (!count) return (words[slot >> 5] & (1u << (slot & 31u))) != 0u;
+        uint lo = 0, hi = count >> 1;
+        while (lo < hi) {
+            const uint m = (lo + hi) / 2;
+            if (words[m] <= slot) lo = m + 1;
+            else hi = m;
+        }
+        return ((lo ^ count) & 1u) != 0u;
+    }
     device const PBRMaterial *Materials(uint slot) const { return BindlessBuffer(PBRMaterial, B, slot); }
     uint SlotMaterial(uint mesh_offset, uint instance_offset, uint slot) const {
         if (instance_offset != InvalidOffset) return BindlessBuffer(uint, B, View.InstanceMaterialSlot)[instance_offset + slot];

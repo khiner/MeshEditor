@@ -16,15 +16,22 @@ struct Defaults {
     static ViewportTheme ViewportTheme;
     static CameraOptics Camera;
 
-    static constexpr float SpotOuterAngle{Pi / 4}, SpotBlend{0.15}, LightIntensity{100};
+    static constexpr float SpotBlend{.15f}, LightIntensity{100};
+    static void SetLightType(SceneLight &light, LightType type) {
+        light.Type = type;
+        if (type == LightType::Point || type == LightType::Spot) light.Cone = 0;
+        if (type == LightType::Dome) light.VersionedDome = true;
+        if (type == LightType::Spot && (light.OuterConeAngle == 0 || (light.OuterConeAngle == Pi / 2 && !light.InnerConeAngle))) {
+            light.OuterConeAngle = Pi / 4;
+            light.InnerConeAngle = light.OuterConeAngle * (1 - SpotBlend);
+        }
+        if (type == LightType::Cylinder && !light.Radius) light.Radius = .5f;
+    }
+
     static SceneLight MakeLight(LightType type) {
-        return {
-            .Range = 0.f, // infinite
-            .Color = {1.f, 1.f, 1.f},
-            .Intensity = LightIntensity,
-            .InnerConeAngle = type == LightType::Spot ? SpotOuterAngle * (1.f - SpotBlend) : 0.f,
-            .OuterConeAngle = type == LightType::Spot ? SpotOuterAngle : 0.f,
-            .Type = type,
-        };
+        SceneLight light;
+        SetLightType(light, type);
+        if (type != LightType::Dome) light.Intensity = IsAreaLight(type) ? LightIntensity / Pi : LightIntensity;
+        return light;
     }
 };

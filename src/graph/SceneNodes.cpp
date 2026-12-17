@@ -340,18 +340,9 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
         }
         ui::Describe("Choose environment image", "Light the scene with an equirectangular image.");
         if (const auto *light = r.try_get<const ImageLight>(entity)) {
-            if (const auto *image = std::get_if<EquirectangularImageLight>(&light->Source)) {
+            if (const auto *image = std::get_if<LightTexture>(&light->Source)) {
                 TextWrapped("Environment image: %s", ItemName(r, image->ImageEntity).c_str());
-                if (BeginCombo("Source color space", image->ColorSpace.empty() ? "Automatic" : image->ColorSpace.c_str())) {
-                    for (const auto space : mx::LinearRec709Spaces()) {
-                        if (space == "none") continue;
-                        if (Selectable(space.empty() ? "Automatic" : space.data(), image->ColorSpace == space)) {
-                            action::Emit(action::scene::SetEnvironmentColorSpace{entity, std::string{space}});
-                        }
-                    }
-                    EndCombo();
-                }
-                ui::Describe("Source color space", "Decode the image from its source color space before filtering its lighting.");
+                DrawLightColorSpace(entity, image->ColorSpace);
             }
             ui::Edit{r, entity}.Draw<&ImageLight::Intensity>();
             ui::Edit{r, entity}.Draw<&ImageLight::Tint>();
@@ -517,7 +508,10 @@ void DrawSceneAddMenu(const state::Registry &r, state::Entity graph) {
         if (MenuItem("Empty")) action::Emit(action::object::AddEmpty{info()});
         if (MenuItem("Armature")) action::Emit(action::object::AddArmature{info()});
         if (MenuItem("Camera")) action::Emit(action::object::AddCamera{info()});
-        if (MenuItem("Light")) action::Emit(action::object::AddLight{info()});
+        if (BeginMenu("Light")) {
+            DrawLightMenu(info());
+            EndMenu();
+        }
     }
 }
 

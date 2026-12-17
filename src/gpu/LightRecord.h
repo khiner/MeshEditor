@@ -3,9 +3,17 @@
 #include "gpu/LightType.h"
 #include "gpu/SlotOffset.h"
 
-// Upload SceneLight spot cone angles as cosines.
-struct LightRecord {
-    SlotOffset TransformSlotOffset DEFAULT();
+struct LightBinding {
+    uint32_t Transform DEFAULT();
+    uint32_t Source DEFAULT(), Receivers DEFAULT(), Casters DEFAULT();
+};
+
+struct ShadowStyle {
+    vec3 Color DEFAULT();
+    float Distance DEFAULT(-1), Falloff DEFAULT(), Gamma DEFAULT(1);
+};
+
+struct LightSource {
     float Range DEFAULT();
     vec3 Color DEFAULT();
     float Intensity DEFAULT();
@@ -13,10 +21,22 @@ struct LightRecord {
     float OuterConeCos DEFAULT();
     LightType Type DEFAULT();
     vec2 Size DEFAULT();
-    // Instance mask bits for excluded light and shadow cells
-    uint32_t LightCells DEFAULT(), ShadowCells DEFAULT();
-    float ShadowSize DEFAULT(); // The local sphere radius, or the directional emitter's angular radius in radians
+    float ShadowSize DEFAULT();
+    float Diffuse DEFAULT(1), Specular DEFAULT(1), Focus DEFAULT(), ConeAngle DEFAULT(), Softness DEFAULT();
+    vec3 FocusTint DEFAULT();
+    uint32_t Normalize DEFAULT(), Shadows DEFAULT(), Sampled DEFAULT(), Cone DEFAULT();
+    ShadowStyle Shadow DEFAULT();
+    uint32_t Texture DEFAULT(InvalidSlot), Profile DEFAULT(InvalidSlot);
+    uint32_t Pole DEFAULT(), Distribution DEFAULT(InvalidSlot);
+    float AngleScale DEFAULT(), ProfileGain DEFAULT(1);
 };
+
+#ifdef __METAL_VERSION__
+struct LightRecord {
+    LightBinding Instance;
+    LightSource Source;
+};
+#endif
 
 // Derived once per light and shutter pose, following EEVEE Light::sync preparation.
 struct PreparedAreaLight {

@@ -12,12 +12,6 @@ enum class ChannelField : uint8_t {
     Rotation, // 4, a unit quaternion as x, y, z, w
     Scale, // 3
     Visible, // 1, held between keys
-    Color, // 3
-    Intensity, // 1
-    InnerConeAngle, // 1, in radians
-    OuterConeAngle, // 1, in radians
-    LightRadius, // 1, in meters
-    LightAngularDiameter, // 1, in degrees
     Weights, // One per blend shape
 };
 // Target a scene node, a joint or mesh blend weights.

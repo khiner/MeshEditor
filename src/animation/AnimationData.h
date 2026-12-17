@@ -14,6 +14,7 @@ enum class ValueKind : uint8_t {
     Float,
     Quaternion,
     Bool,
+    Choice,
     Double,
 };
 
@@ -32,6 +33,7 @@ struct ChannelTarget {
     uint16_t Count{0};
     ValueKind Kind{ValueKind::Float};
 
+    bool Held() const { return Kind == ValueKind::Bool || Kind == ValueKind::Choice; }
     bool operator==(const ChannelTarget &) const = default;
 };
 

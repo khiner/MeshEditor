@@ -67,7 +67,12 @@ state::Entity DuplicateOne(state::Registry &r, state::Entity e, MeshCopy *copy, 
             if (auto *planes = r.try_get<const CameraPlanes>(e)) r.store<CameraPlanes>(copy, *planes);
             return copy;
         }
-        if (const auto *light = r.try_get<const SceneLight>(e)) return ::AddLight(r, create_info, *light);
+        if (const auto *light = r.try_get<const SceneLight>(e)) {
+            const auto result = ::AddLight(r, create_info, *light);
+            if (auto *assets = r.try_get<const LightAssets>(e)) r.store<LightAssets>(result, *assets);
+            if (auto *links = r.try_get<const LightLinks>(e)) r.store<LightLinks>(result, *links);
+            return result;
+        }
         return ::AddEmpty(r, create_info);
     }
 
@@ -322,7 +327,7 @@ void Apply(state::Registry &r, const Action &action) {
                 if (a.Info->BeginTranslate) begin_translate();
             },
             [&](const AddCamera &a) { ::AddCamera(r, *a.Info, Defaults::Camera); if (a.Info->BeginTranslate) begin_translate(); },
-            [&](const AddLight &a) { ::AddLight(r, *a.Info); if (a.Info->BeginTranslate) begin_translate(); },
+            [&](const AddLight &a) { ::AddLight(r, *a.Info, Defaults::MakeLight(a.Type)); if (a.Info->BeginTranslate) begin_translate(); },
             [&](const AddMeshPrimitive &a) {
                 ::AddMeshPrimitive(r, a.Parameters, *a.Info);
                 if (a.Info->BeginTranslate) begin_translate();
@@ -423,22 +428,7 @@ void Apply(state::Registry &r, const Action &action) {
             },
             [&](const SetLightType &a) {
                 ForEachComponentTarget<SceneLight>(r, a.Target, [&](auto e) {
-                    r.patch<SceneLight>(e, [&](auto &light) {
-                        auto next = Defaults::MakeLight(a.Type);
-                        next.Color = light.Color;
-                        next.Intensity = light.Intensity;
-                        next.Size = light.Size;
-                        if ((a.Type == LightType::Point || a.Type == LightType::Spot) && (light.Type == LightType::Point || light.Type == LightType::Spot)) next.Radius = light.Radius;
-                        light = next;
-                    });
-                });
-            },
-            [&](const SetSpotCone &a) {
-                ForEachComponentTarget<SceneLight>(r, a.Target, [&](auto e) {
-                    r.patch<SceneLight>(e, [&](auto &light) {
-                        light.OuterConeAngle = a.OuterAngle;
-                        light.InnerConeAngle = a.OuterAngle * (1.f - a.Blend);
-                    });
+                    r.patch<SceneLight>(e, [&](auto &light) { Defaults::SetLightType(light, a.Type); });
                 });
             },
         },

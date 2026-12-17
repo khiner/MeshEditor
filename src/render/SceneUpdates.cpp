@@ -3,6 +3,8 @@
 #include "Profile.h"
 #include "SortUnique.h"
 #include "TransformMath.h"
+#include "animation/Clips.h"
+#include "animation/Fields.h"
 #include "armature/ArmatureComponents.h"
 #include "gpu/LightRecord.h"
 #include "graph/Graph.h"
@@ -44,22 +46,57 @@ bool ParentPlaces(const state::Registry &r, std::span<const PlacedNode> nodes, u
     const auto &parent = nodes[node.Parent];
     return node.At != InvalidOffset || parent.At != InvalidOffset || ParentOrNull(r, node.Source) != parent.Source;
 }
-} // namespace
 
-bool PlacedHidden(const state::Registry &r, state::Entity e) {
-    if (r.all_of<Hidden>(e)) return true;
+bool PlacedHiddenWhen(const state::Registry &r, state::Entity e, const auto &hidden) {
+    if (hidden(e)) return true;
     const auto at = PlacedAtOf(r, e);
     if (!at) return false;
-    if (PlacedHidden(r, at->Owner)) return true;
+    if (PlacedHiddenWhen(r, at->Owner, hidden)) return true;
     // Check sources along placement ancestry only.
     // A part without a parent node is below the node placing its scope.
     const auto nodes = std::span{at->Placed->Nodes};
     auto node = at->Node;
     for (bool places = true; node != InvalidOffset;) {
         const auto &placed = nodes[node];
-        if (places && PlacedHidden(r, placed.Source)) return true;
+        if (places && PlacedHiddenWhen(r, placed.Source, hidden)) return true;
         places = placed.Parent == InvalidOffset || ParentPlaces(r, nodes, node);
         node = placed.Parent != InvalidOffset ? placed.Parent : placed.Placer;
+    }
+    return false;
+}
+
+} // namespace
+
+bool PlacedHidden(const state::Registry &r, state::Entity e) {
+    return PlacedHiddenWhen(r, e, [&](state::Entity node) { return r.all_of<Hidden>(node); });
+}
+
+bool VisibleDuring(const state::Registry &r, state::Entity e, double start, double end) {
+    // Visibility is held. While a source or ancestor hides the object, skip directly
+    // to its next key. A static blocker rules out the entire remaining interval.
+    const auto target = animation::Target<&Visibility::Visible>();
+    double time = start;
+    while (time <= end) {
+        double next = std::numeric_limits<double>::infinity();
+        const auto hidden = [&](state::Entity node) {
+            if (state::IsDerived(node)) return r.all_of<Hidden>(node);
+            for (auto at = node; at != state::Null; at = ParentOrNull(r, at)) {
+                if (const auto *channel = animation::ActiveChannel(r, at, target)) {
+                    float visible{};
+                    animation::EvaluateChannel(*channel, time, {&visible, 1});
+                    if (visible) continue;
+                    auto key = std::ranges::upper_bound(channel->Times, time);
+                    if (key != channel->Times.end()) next = *key;
+                    return true;
+                }
+                if (const auto *v = r.try_get<const Visibility>(at); v && !v->Visible) return true;
+                const auto parent = ParentOrNull(r, at);
+                if (r.all_of<Hidden>(at) && (parent == state::Null || !r.all_of<Hidden>(parent))) return true;
+            }
+            return false;
+        };
+        if (!PlacedHiddenWhen(r, e, hidden)) return true;
+        time = next;
     }
     return false;
 }
@@ -526,7 +563,7 @@ bool SyncShownScenes(state::Registry &r) {
     for (const auto scene : shown) {
         if (r.all_of<SceneBuffers>(scene)) continue;
         changed = true;
-        std::ranges::fill(r.emplace<SceneBuffers>(scene, mtl::Buffer{buffers.Ctx, 0}, mtl::Buffer{buffers.Ctx, sizeof(LightRecord)}, mtl::Buffer{buffers.Ctx, 0}).States.SetCount<uint8_t>(slot_count), uint8_t{0});
+        std::ranges::fill(r.emplace<SceneBuffers>(scene, mtl::Buffer{buffers.Ctx, 0}).States.SetCount<uint8_t>(slot_count), uint8_t{0});
     }
     return changed;
 }

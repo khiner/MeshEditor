@@ -1,5 +1,7 @@
 #include "render/Textures.h"
 #include "metal/AutoreleaseScope.h"
+#include "render/Photometry.h"
+#include <set>
 
 #include "File.h"
 #include "Parallel.h"
@@ -7,6 +9,7 @@
 #include "gpu/Bc6hEncodePushConstants.h"
 #include "gpu/CubeFacePushConstants.h"
 #include "gpu/PrefilterPushConstants.h"
+#include "gpu/RayEnvironment.h"
 #include "image/ImageDecode.h"
 #include "materialx/Library.h"
 #include "metal/Command.h"
@@ -32,6 +35,53 @@
 #include <mutex>
 #include <ranges>
 #include <variant>
+
+// UsdLuxBlackbodyTemperatureAsRgb (OpenUSD 26.11), adapted to D65 at 6500 K and unit luminance.
+vec3 SceneLight::Tint() const {
+    if (!UseTemperature) return Color;
+    static constexpr vec3 colors[]{
+        {4.28349325f, 0.12490120f, 0.00000000f},
+        {3.64002309f, 0.31617882f, 0.00000000f},
+        {3.06619308f, 0.48675524f, 0.00000000f},
+        {2.72433592f, 0.58828185f, 0.00092807f},
+        {2.45168143f, 0.66740428f, 0.02001364f},
+        {2.20475430f, 0.73544313f, 0.07313444f},
+        {2.00103784f, 0.78964260f, 0.13610760f},
+        {1.84023917f, 0.83101734f, 0.19974453f},
+        {1.70813417f, 0.86374136f, 0.26458251f},
+        {1.59826231f, 0.88985286f, 0.32945520f},
+        {1.50564465f, 0.91091429f, 0.39354634f},
+        {1.42682256f, 0.92802899f, 0.45611065f},
+        {1.35906560f, 0.94203380f, 0.51689861f},
+        {1.30037944f, 0.95356482f, 0.57548160f},
+        {1.24915433f, 0.96310008f, 0.63186438f},
+        {1.20416557f, 0.97102618f, 0.68582379f},
+        {1.16441051f, 0.97762983f, 0.73747186f},
+        {1.12909917f, 0.98315568f, 0.78671161f},
+        {1.09757774f, 0.98778279f, 0.83369424f},
+        {1.06931373f, 0.99167163f, 0.87839825f},
+        {1.04386597f, 0.99493745f, 0.92098109f},
+        {1.02051373f, 0.99772422f, 0.96213877f},
+        {1.00000000f, 1.00000000f, 1.00000000f},
+        {0.98140964f, 1.00190542f, 1.03586642f},
+        {0.96367003f, 1.00358162f, 1.07149834f},
+        {0.94778526f, 1.00495749f, 1.10464345f},
+        {0.93321018f, 1.00610180f, 1.13622591f},
+        {0.91976184f, 1.00706298f, 1.16630460f},
+        {0.90739350f, 1.00785315f, 1.19489710f},
+        {0.89591277f, 1.00851075f, 1.22218913f},
+        {0.88529646f, 1.00904401f, 1.24816754f},
+        {0.87540655f, 1.00947900f, 1.27298044f},
+        {0.86621775f, 1.00982286f, 1.29663155f},
+        {0.85762731f, 1.01009410f, 1.31924003f},
+        {0.84961182f, 1.01029836f, 1.34081908f},
+        {0.84133361f, 1.01045354f, 1.36365795f},
+        {0.83505359f, 1.01054938f, 1.38120065f},
+    };
+    const float index = (std::clamp(Temperature, 1000.f, 10000.f) - 1000.f) / 250;
+    const auto i = std::min(uint32_t(index), uint32_t(std::size(colors) - 2));
+    return Color * (colors[i] + (colors[i + 1] - colors[i]) * (index - i));
+}
 
 namespace {
 NS::SharedPtr<MTL::SamplerState> MakeLinearSampler(const mtl::Context &ctx, MTL::SamplerAddressMode address_mode) {
@@ -119,14 +169,14 @@ CubemapMipFacesF32 BuildDiffuseCubemapFromIrradiance(const std::array<vec3, 9> &
     return mip;
 }
 
-CubemapEntry BindCube(const mtl::Context &ctx, mtl::BindlessSet &slots, mtl::Texture image) {
+SampledImage BindImage(const mtl::Context &ctx, mtl::BindlessSet &slots, mtl::Texture image, SlotType type = SlotType::CubeSampler) {
     auto sampler = MakeLinearSampler(ctx, MTL::SamplerAddressModeClampToEdge);
-    const auto slot = slots.Allocate(SlotType::CubeSampler);
-    slots.SetSampler({SlotType::CubeSampler, slot}, *image, sampler.get());
+    const auto slot = slots.Allocate(type);
+    slots.SetSampler({type, slot}, *image, sampler.get());
     return {.Image = std::move(image), .Sampler = std::move(sampler), .SamplerSlot = slot};
 }
 // Uploads square faces whose size halves at each level from the first.
-CubemapEntry CreateCubemapEntryFromMipFacesF32(const mtl::Context &ctx, mtl::BindlessSet &slots, std::span<const CubemapMipFacesF32> mip_faces) {
+SampledImage CreateCubemapEntryFromMipFacesF32(const mtl::Context &ctx, mtl::BindlessSet &slots, std::span<const CubemapMipFacesF32> mip_faces) {
     const uint32_t base_size = mip_faces.front()[0].Width;
     auto image = mtl::CreateTextureCube(ctx, MTL::PixelFormatRGBA16Float, base_size, MTL::TextureUsageShaderRead, uint32_t(mip_faces.size()));
 
@@ -142,7 +192,7 @@ CubemapEntry CreateCubemapEntryFromMipFacesF32(const mtl::Context &ctx, mtl::Bin
         }
     }
 
-    return BindCube(ctx, slots, std::move(image));
+    return BindImage(ctx, slots, std::move(image));
 }
 // Cubemaps of the faces, with the diffuse irradiance from the coefficients or else the last specular level.
 EnvironmentPrefiltered CreateEnvironment(const mtl::Context &ctx, mtl::BindlessSet &slots, std::span<const CubemapMipFacesF32> specular_mips, const std::optional<std::array<vec3, 9>> &irradiance, std::string name) {
@@ -276,32 +326,59 @@ void ReleaseCubeSlots(mtl::BindlessSet &slots, const EnvironmentPrefiltered &env
     slots.Release({SlotType::CubeSampler, environment.SpecularEnv.SamplerSlot});
 }
 void ReleaseImportedSlots(mtl::BindlessSet &slots, const EnvironmentStore &environments) {
+    for (const auto &[_, panel] : environments.Panels)
+        if (panel) slots.Release({SlotType::Sampler, panel->SamplerSlot});
     for (const auto &[_, imported] : environments.Imported) {
         if (imported) ReleaseCubeSlots(slots, *imported);
     }
 }
 } // namespace
 
-void ResetImportedEnvironments(state::Registry &r) {
-    auto &environments = r.Resources.get<EnvironmentStore>();
-    ReleaseImportedSlots(r.Resources.get<mtl::BindlessSet>(), environments);
-    environments.Imported.clear();
+void Reset(EnvironmentStore &store, state::Registry &r) {
+    ReleaseImportedSlots(r.Resources.get<mtl::BindlessSet>(), store);
+    store = {.Hdris = std::move(store.Hdris), .EmptySceneWorld = std::move(store.EmptySceneWorld)};
 }
 
 void ReleaseOrphanEnvironments(state::Registry &r) {
     auto &slots = r.Resources.get<mtl::BindlessSet>();
+    auto &store = r.Resources.get<EnvironmentStore>();
     const auto lights = r.view<const ImageLight>();
-    std::erase_if(r.Resources.get<EnvironmentStore>().Imported, [&](const auto &entry) {
+    std::set<std::pair<state::Entity, std::string_view>> images;
+    std::set<std::string_view> profiles;
+    for (const auto &[_, refs] : r.view<const LightAssets>(state::Stored).each()) {
+        for (const auto &image : refs.Images) images.emplace(image.ImageEntity, image.ColorSpace);
+        profiles.insert(refs.Profiles.begin(), refs.Profiles.end());
+    }
+    const auto referenced = [&](const LightTexture &image) { return images.contains({image.ImageEntity, image.ColorSpace}); };
+    std::erase_if(store.Imported, [&](const auto &entry) {
         if (std::ranges::any_of(lights, [&](state::Entity e) { return r.get<const ImageLight>(e).Source == entry.first; })) return false;
-        if (entry.second) ReleaseCubeSlots(slots, *entry.second);
+        if (const auto *image = std::get_if<LightTexture>(&entry.first); image && referenced(*image)) return false;
+        if (entry.second) {
+            const auto slot = entry.second->SpecularEnv.SamplerSlot;
+            store.Distributions.erase(slot);
+            std::erase(store.PendingDistributions, slot);
+            ReleaseCubeSlots(slots, *entry.second);
+        }
         return true;
     });
+    std::erase_if(store.Panels, [&](const auto &entry) {
+        if (referenced(entry.first)) return false;
+        if (entry.second) {
+            const uint32_t key = ~entry.second->SamplerSlot;
+            store.Distributions.erase(key);
+            std::erase(store.PendingDistributions, key);
+            slots.Release({SlotType::Sampler, entry.second->SamplerSlot});
+        }
+        return true;
+    });
+    std::erase_if(store.Profiles, [&](const auto &entry) { return !profiles.contains(entry.first); });
 }
 
 const EnvironmentPrefiltered &SceneWorld(const EnvironmentStore &environments, const ImageLight *light) {
     if (!light) return environments.EmptySceneWorld;
-    const auto imported = std::ranges::find(environments.Imported, light->Source, [](const auto &entry) -> const ImageLightSource & { return entry.first; });
-    return imported != environments.Imported.end() && imported->second ? *imported->second : environments.EmptySceneWorld;
+    for (const auto &[key, env] : environments.Imported)
+        if (key == light->Source && env) return *env;
+    return environments.EmptySceneWorld;
 }
 
 void ReleaseEnvironmentSamplerSlots(mtl::BindlessSet &slots, const EnvironmentStore &environments) {
@@ -519,31 +596,15 @@ TextureEntry MaterializeTextureEntry(const mtl::Context &ctx, TextureUploadBatch
     return {.ImageEntity = entity, .Slot = slot, .Use = use, .Texture = std::move(texture), .View = std::move(view)};
 }
 
-EnvironmentPrefiltered PrefilterEquirectangular(const mtl::Context &ctx, mtl::BindlessSet &slots, const Pipelines &pipelines, const DecodedImageF32 &decoded, std::string name) {
+// Share the temporary HDR cube and submit all newly referenced maps together.
+void Prefilter(const mtl::Context &ctx, const Pipelines &pipelines, std::span<const EnvironmentUpload> jobs) {
+    if (jobs.empty()) return;
     const mtl::AutoreleaseScope native_scope;
     constexpr auto rgba32f = MTL::PixelFormatRGBA32Float;
-    const uint32_t eq_w = decoded.Width, eq_h = decoded.Height;
-
-    const auto equirect = mtl::CreateTexture2D(ctx, rgba32f, {eq_w, eq_h}, MTL::TextureUsageShaderRead);
-    mtl::Upload(equirect, 0, std::as_bytes(std::span{decoded.Pixels}), eq_w * 4u * sizeof(float));
+    const auto repeat = MakeLinearSampler(ctx, MTL::SamplerAddressModeRepeat);
     const uint32_t raw_size = 512, raw_mips = mtl::MipLevelCount(raw_size, raw_size);
-    const auto raw_cube = mtl::CreateTextureCube(ctx, rgba32f, raw_size, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite, raw_mips);
-    const auto raw_mip_chain = mtl::CreateMipChain(raw_cube);
-    const auto raw_cube_write = mtl::CreateCubeMipView(raw_cube, 0);
-
-    const uint32_t diff_size = 32;
-    auto diff_cube = mtl::CreateTextureCube(ctx, MTL::PixelFormatRGBA16Float, diff_size, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
-    const auto diff_write = mtl::CreateCubeMipView(diff_cube, 0);
-
-    const uint32_t spec_size = 256, spec_mips = mtl::MipLevelCount(spec_size, spec_size);
-    auto spec_cube = mtl::CreateTextureCube(ctx, MTL::PixelFormatRGBA16Float, spec_size, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite, spec_mips);
-    std::vector<mtl::Texture> spec_writes;
-    spec_writes.reserve(spec_mips);
-    for (uint32_t mip = 0; mip < spec_mips; ++mip) {
-        spec_writes.emplace_back(mtl::CreateCubeMipView(spec_cube, mip));
-    }
-
-    const auto equirect_sampler = MakeLinearSampler(ctx, MTL::SamplerAddressModeRepeat);
+    auto raw_cube = mtl::CreateTextureCube(ctx, rgba32f, raw_size, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite, raw_mips);
+    auto raw_mip_chain = mtl::CreateMipChain(raw_cube);
     const auto raw_cube_sampler = MakeLinearSampler(ctx, MTL::SamplerAddressModeClampToEdge);
 
     const auto prefilter_faces = [](
@@ -561,22 +622,51 @@ EnvironmentPrefiltered PrefilterEquirectangular(const mtl::Context &ctx, mtl::Bi
     auto command = ctx.Begin();
     {
         mtl::PassChain chain{command};
-        const auto compute = chain.BeginCompute("EnvironmentPrefilter");
-        prefilter_faces(compute, pipelines.EquirectToCubemap, *equirect, equirect_sampler.get(), *raw_cube_write, CubeFacePushConstants{.FaceSize = raw_size}, raw_size);
-        mtl::ComputeBarrier(compute);
-        mtl::RecordMipmaps(compute, pipelines.MipDownsample, raw_mip_chain);
-        prefilter_faces(compute, pipelines.DiffuseIrradiance, *raw_cube, raw_cube_sampler.get(), *diff_write, CubeFacePushConstants{.FaceSize = diff_size}, diff_size);
+        for (const auto &[equirect, diff_write, spec_writes, mapping] : jobs) {
+            const auto &equirect_sampler = mapping > 1 ? raw_cube_sampler : repeat;
+            const auto diff_size = diff_write.Extent.Width;
+            const auto spec_size = spec_writes.front().Extent.Width;
+            const auto spec_mips = uint32_t(spec_writes.size());
+            const auto compute = chain.BeginCompute("EnvironmentPrefilter", MTL::StageDispatch);
+            prefilter_faces(compute, pipelines.EquirectToCubemap, *equirect, equirect_sampler.get(), *raw_mip_chain.Levels[0], CubeFacePushConstants{raw_size, mapping}, raw_size);
+            mtl::ComputeBarrier(compute);
+            mtl::RecordMipmaps(compute, pipelines.MipDownsample, raw_mip_chain);
+            prefilter_faces(compute, pipelines.DiffuseIrradiance, *raw_cube, raw_cube_sampler.get(), *diff_write, CubeFacePushConstants{.FaceSize = diff_size}, diff_size);
 
-        for (uint32_t mip = 0; mip < spec_mips; ++mip) {
-            const uint32_t mip_face_size = std::max(1u, spec_size >> mip);
-            const PrefilterPushConstants pc{.FaceSize = mip_face_size, .SourceSize = raw_size, .Roughness = float(mip) / float(spec_mips - 1)};
-            prefilter_faces(compute, pipelines.SpecularPrefilter, *raw_cube, raw_cube_sampler.get(), *spec_writes[mip], pc, mip_face_size);
+            for (uint32_t mip = 0; mip < spec_mips; ++mip) {
+                const uint32_t mip_face_size = std::max(1u, spec_size >> mip);
+                const PrefilterPushConstants pc{.FaceSize = mip_face_size, .SourceSize = raw_size, .Roughness = float(mip) / float(spec_mips - 1)};
+                prefilter_faces(compute, pipelines.SpecularPrefilter, *raw_cube, raw_cube_sampler.get(), *spec_writes[mip], pc, mip_face_size);
+            }
         }
     }
-    // Complete GPU work before releasing temporary textures.
     (void)ctx.Run(std::move(command));
+}
 
-    return {.DiffuseEnv = BindCube(ctx, slots, std::move(diff_cube)), .SpecularEnv = BindCube(ctx, slots, std::move(spec_cube)), .Name = std::move(name)};
+EnvironmentPrefiltered PrefilterEquirectangular(const mtl::Context &ctx, mtl::BindlessSet &slots, const Pipelines &pipelines, const DecodedImageF32 &decoded, std::string name, uint32_t mapping = 1, EnvironmentStore *batch = nullptr) {
+    const mtl::AutoreleaseScope native_scope;
+    constexpr auto rgba32f = MTL::PixelFormatRGBA32Float;
+    const uint32_t eq_w = decoded.Width, eq_h = decoded.Height;
+
+    auto equirect = mtl::CreateTexture2D(ctx, rgba32f, {eq_w, eq_h}, MTL::TextureUsageShaderRead);
+    mtl::Upload(equirect, 0, std::as_bytes(std::span{decoded.Pixels}), eq_w * 4u * sizeof(float));
+    const uint32_t diff_size = 32;
+    auto diff_cube = mtl::CreateTextureCube(ctx, MTL::PixelFormatRGBA16Float, diff_size, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
+    auto diff_write = mtl::CreateCubeMipView(diff_cube, 0);
+
+    const uint32_t spec_size = 256, spec_mips = mtl::MipLevelCount(spec_size, spec_size);
+    auto spec_cube = mtl::CreateTextureCube(ctx, MTL::PixelFormatRGBA16Float, spec_size, MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite, spec_mips);
+    std::vector<mtl::Texture> spec_writes;
+    spec_writes.reserve(spec_mips);
+    for (uint32_t mip = 0; mip < spec_mips; ++mip) {
+        spec_writes.emplace_back(mtl::CreateCubeMipView(spec_cube, mip));
+    }
+
+    EnvironmentUpload upload{std::move(equirect), std::move(diff_write), std::move(spec_writes), mapping ? mapping : eq_w * 4 == eq_h * 3 ? 4u :
+                                                                                                                                            1u};
+    if (batch) batch->PendingEnvironments.push_back(std::move(upload));
+    else Prefilter(ctx, pipelines, {&upload, 1});
+    return {.DiffuseEnv = BindImage(ctx, slots, std::move(diff_cube)), .SpecularEnv = BindImage(ctx, slots, std::move(spec_cube)), .Name = std::move(name)};
 }
 
 std::expected<DecodedImageF32, std::string> DecodeImageRgba32f(const state::Registry &r, state::Entity entity, FloatImageSamples samples = FloatImageSamples::Automatic) {
@@ -791,23 +881,101 @@ void ReserveImageSlots(state::Registry &r) {
     });
 }
 
-std::expected<EnvironmentPrefiltered, std::string> MaterializeImageLight(state::Registry &r, const ImageLightSource &source) {
+void FinishEnvironments(state::Registry &r) {
+    auto &pending = r.Resources.get<EnvironmentStore>().PendingEnvironments;
+    if (!pending.empty()) Prefilter(r.Resources.get<const mtl::Context>(), GetPipelines(r), pending);
+    pending.clear();
+}
+
+uint32_t EnvironmentDistribution(state::Registry &r, uint32_t texture) {
+    auto &store = r.Resources.get<EnvironmentStore>();
+    const auto bytes = (DistributionRows(texture) * (RayEnvironmentStride + 1u) + 1u) * sizeof(float);
+    auto [it, inserted] = store.Distributions.try_emplace(texture, r.Resources.get<GpuBuffers>().Ctx, bytes);
+    if (inserted) {
+        it->second.SetUsedSize(bytes);
+        store.PendingDistributions.push_back(texture);
+    }
+    return it->second.Slot;
+}
+
+static std::expected<DecodedImageF32, std::string> LightImage(const state::Registry &r, const LightTexture &light) {
+    const bool explicit_space = !light.ColorSpace.empty() && std::ranges::contains(mx::LinearRec709Spaces(), light.ColorSpace);
+    auto decoded = DecodeImageRgba32f(r, light.ImageEntity, explicit_space ? FloatImageSamples::Stored : FloatImageSamples::Automatic);
+    if (decoded && explicit_space) mx::ToLinearRec709(light.ColorSpace, std::span{decoded->Pixels});
+    return decoded;
+}
+
+std::string ResolveLightAssets(state::Registry &r, state::Entity owner, const SceneLight &light, LightSource &source) {
+    const auto *assets = r.try_get<const LightAssets>(owner);
+    if (!assets) return {};
+    auto &store = r.Resources.get<EnvironmentStore>();
+    std::string error;
+    if (light.Profile && light.Profile <= assets->Profiles.size()) {
+        const auto &key = assets->Profiles[light.Profile - 1];
+        auto [it, inserted] = store.Profiles.try_emplace(key);
+        auto &profile = it->second;
+        if (inserted) {
+            if (auto values = ReadPhotometry(project::ResolveAsset(r, key))) {
+                profile.Data.emplace(r.Resources.get<GpuBuffers>().Ctx, BytesOf(values->Table));
+                profile.Gain = values->Gain;
+            } else error = values.error();
+        }
+        if (profile.Data) {
+            source.Profile = profile.Data->Slot;
+            if (light.NormalizeProfile) source.ProfileGain = profile.Gain;
+        }
+    }
+    if (light.Map && light.Map <= assets->Images.size()) {
+        auto image = assets->Images[light.Map - 1];
+        if (image.ImageEntity == state::Null) return error;
+        if (light.Type == LightType::Dome) {
+            image.Mapping = light.Mapping;
+            if (auto *env = ResolveEnvironment(r, image, error)) {
+                source.Texture = env->SpecularEnv.SamplerSlot;
+                source.Distribution = EnvironmentDistribution(r, source.Texture);
+            } else source.Intensity = 0;
+        } else if (light.Type == LightType::Rectangle) {
+            auto [it, inserted] = store.Panels.try_emplace(image);
+            if (inserted) {
+                if (auto decoded = LightImage(r, image)) {
+                    const auto &ctx = r.Resources.get<const mtl::Context>();
+                    auto &slots = r.Resources.get<mtl::BindlessSet>();
+                    auto tex = mtl::CreateTexture2D(ctx, MTL::PixelFormatRGBA32Float, {decoded->Width, decoded->Height}, MTL::TextureUsageShaderRead);
+                    mtl::Upload(tex, 0, std::as_bytes(std::span{decoded->Pixels}), decoded->Width * 4 * sizeof(float));
+                    it->second = BindImage(ctx, slots, std::move(tex), SlotType::Sampler);
+                } else error = decoded.error();
+            }
+            if (it->second) {
+                source.Texture = it->second->SamplerSlot;
+                source.Distribution = EnvironmentDistribution(r, ~source.Texture);
+            }
+        }
+    }
+    return error;
+}
+
+const EnvironmentPrefiltered *ResolveEnvironment(state::Registry &r, const ImageLightSource &source, std::string &error) {
+    auto &store = r.Resources.get<EnvironmentStore>();
+    for (const auto &[key, env] : store.Imported)
+        if (key == source) return env ? &*env : nullptr;
+    auto &env = store.Imported.emplace_back(source, std::nullopt).second;
     const auto &ctx = r.Resources.get<const mtl::Context>();
     auto &slots = r.Resources.get<mtl::BindlessSet>();
-    return std::visit(
+    auto result = std::visit(
         overloaded{
             [&](const PrefilteredImageLight &light) { return MaterializePrefiltered(r, slots, light); },
-            [&](const EquirectangularImageLight &light) -> std::expected<EnvironmentPrefiltered, std::string> {
-                const bool explicit_space = !light.ColorSpace.empty() && std::ranges::contains(mx::LinearRec709Spaces(), light.ColorSpace);
-                auto decoded = DecodeImageRgba32f(r, light.ImageEntity, explicit_space ? FloatImageSamples::Stored : FloatImageSamples::Automatic);
+            [&](const LightTexture &light) -> std::expected<EnvironmentPrefiltered, std::string> {
+                auto decoded = LightImage(r, light);
                 if (!decoded) return std::unexpected{decoded.error()};
-                if (explicit_space) mx::ToLinearRec709(light.ColorSpace, std::span{decoded->Pixels});
-                return PrefilterEquirectangular(ctx, slots, GetPipelines(r), *decoded, r.get<const Image>(light.ImageEntity).Name);
+                return PrefilterEquirectangular(ctx, slots, GetPipelines(r), *decoded, r.get<const Image>(light.ImageEntity).Name, light.Mapping, &r.Resources.get<EnvironmentStore>());
             },
-            [&](vec3 color) -> std::expected<EnvironmentPrefiltered, std::string> { return BuildFlatColorEnvironment(ctx, slots, color, "World"); },
+            [&](std::monostate) -> std::expected<EnvironmentPrefiltered, std::string> { return BuildFlatColorEnvironment(ctx, slots, vec3{1}, "World"); },
         },
         source
     );
+    if (result) return &env.emplace(std::move(*result));
+    error = result.error();
+    return nullptr;
 }
 
 EnvironmentPrefiltered BuildFlatColorEnvironment(const mtl::Context &ctx, mtl::BindlessSet &slots, vec3 color, std::string name) {
@@ -835,6 +1003,10 @@ void RebuildStudioEnvironments(state::Registry &r) {
     auto &slots = r.Resources.get<mtl::BindlessSet>();
     for (auto &hdri : r.Resources.get<EnvironmentStore>().Hdris) {
         if (!hdri.Prefiltered) continue;
+        auto &store = r.Resources.get<EnvironmentStore>();
+        const auto slot = hdri.Prefiltered->SpecularEnv.SamplerSlot;
+        store.Distributions.erase(slot);
+        std::erase(store.PendingDistributions, slot);
         ReleaseCubeSlots(slots, *hdri.Prefiltered);
         hdri.Prefiltered.reset();
     }
@@ -877,5 +1049,3 @@ void Reset(TextureStore &textures, state::Registry &r) {
     textures.Textures.clear();
     r.Resources.get<mtl::BindlessSet>().Clear(SlotType::Texture);
 }
-
-void Reset(EnvironmentStore &, state::Registry &r) { ResetImportedEnvironments(r); }

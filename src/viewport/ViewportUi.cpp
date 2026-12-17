@@ -950,7 +950,10 @@ void InteractOverlay(state::Registry &r, FrameState &frame, state::Entity viewpo
                 if (MenuItem("Empty")) action::Emit(action::object::AddEmpty{std::make_unique<ObjectCreateInfo>()});
                 if (MenuItem("Armature")) action::Emit(action::object::AddArmature{std::make_unique<ObjectCreateInfo>()});
                 if (MenuItem("Camera")) action::Emit(action::object::AddCamera{.Info = std::make_unique<ObjectCreateInfo>()});
-                if (MenuItem("Light")) action::Emit(action::object::AddLight{std::make_unique<ObjectCreateInfo>()});
+                if (BeginMenu("Light")) {
+                    DrawLightMenu(std::make_unique<ObjectCreateInfo>());
+                    EndMenu();
+                }
             });
             header_menu("Object", [&] { DrawObjectMenu(r); });
         }

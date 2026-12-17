@@ -7,6 +7,7 @@
 #include "Profile.h"
 #include "SortUnique.h"
 #include "Variant.h"
+#include "animation/AnimationChanges.h"
 #include "animation/Keying.h"
 #include "animation/MorphWeights.h"
 #include "armature/ArmatureComponents.h"
@@ -29,6 +30,7 @@
 #include "gpu/OverlayJobCullPushConstants.h"
 #include "gpu/OverlayJobDrawPushConstants.h"
 #include "gpu/PosedMeshletBoundsPushConstants.h"
+#include "gpu/RayEnvironment.h"
 #include "gpu/RayLightingPushConstants.h"
 #include "gpu/RayReconstructPushConstants.h"
 #include "gpu/RayTracingRecord.h"
@@ -124,25 +126,28 @@ ExtrasLine ExtrasGizmoParams(const state::Registry &r, state::Entity object, Obj
 
     const auto &light = r.get<const SceneLight>(object);
     const uint32_t range_lines = light.Range > 0.f ? RangeSegments : 0;
-    if (light.Type == LightType::Point) {
-        return {ExtrasLineKind::LightPoint, vec4{light.Range, 0, 0, 0}, range_lines + HaloLines};
-    }
+    const float radius = light.Ideal || light.Type == LightType::Dome ? 0.f : light.Radius;
+    const auto sphere_lines = radius > 0 ? 3u * SpotSegments : 0u;
+    if (light.Type == LightType::Cylinder)
+        return {ExtrasLineKind::LightCylinder, vec4{light.Range, light.Length * .5f, radius, 0}, range_lines + HaloLines + (radius > 0 ? 2u * SpotSegments + 4u : 1u)};
+    if (light.Type == LightType::Point || light.Type == LightType::Dome)
+        return {ExtrasLineKind::LightPoint, vec4{light.Range, 0, 0, radius}, range_lines + sphere_lines + HaloLines};
     if (light.Type == LightType::Directional) {
         return {ExtrasLineKind::LightDirectional, vec4{light.Range, 0, 0, 0}, 8 * 2 + HaloLines};
     }
     if (IsAreaLight(light.Type)) {
         const bool rectangle = light.Type == LightType::Rectangle;
-        return {rectangle ? ExtrasLineKind::LightRectangle : ExtrasLineKind::LightEllipse, vec4{light.Range, light.Size.x * .5f, light.Size.y * .5f, 0}, range_lines + (rectangle ? 4u : SpotSegments) + 1u + HaloLines};
+        return {rectangle ? ExtrasLineKind::LightRectangle : ExtrasLineKind::LightEllipse, vec4{light.Range, light.Dimensions().x * .5f, light.Dimensions().y * .5f, 0}, range_lines + (rectangle ? 4u : SpotSegments) + 1u + HaloLines};
     }
     constexpr float SpotDepth{2.f};
     const float outer_angle = std::min(light.OuterConeAngle, Radians(89.f));
-    const float inner_angle = std::min(light.InnerConeAngle, outer_angle);
+    const float inner_angle = std::min(light.InnerAngle(), outer_angle);
     const float outer_radius = SpotDepth * std::tan(outer_angle), inner_radius = SpotDepth * std::tan(inner_angle);
     const uint32_t inner_lines = inner_radius > 0.f ? SpotSegments : 0;
     return {
         ExtrasLineKind::LightSpot,
-        vec4{light.Range, outer_radius, inner_radius, 0},
-        range_lines + SpotSegments + inner_lines + SpotSegments + HaloLines,
+        vec4{light.Range, outer_radius, inner_radius, radius},
+        range_lines + sphere_lines + SpotSegments + inner_lines + SpotSegments + HaloLines,
     };
 }
 
@@ -506,7 +511,6 @@ MeshletCullPushConstants MakeMeshletCullSlotsPc(const GpuBuffers &buffers, const
         .Members = buffers.Render->LodMembers.Slots(),
         .ClusterGroupSlot = buffers.Render->ClusterGroups.Buffer.Slot,
         .BoundsSlot = buffers.Instances.BoundsBuffer.Slot,
-        .ModelSlot = buffers.Instances.TransformBuffer.Slot,
         .PosedMeshletBoundsSlot = buffers.PosedMeshletBounds.Values.Buffer.Slot,
         .PosedMeshletBoundsNodesSlot = buffers.PosedMeshletBounds.Nodes.Buffer.Slot,
         .RouteStateSlot = output.Routes.Slot,
@@ -1022,7 +1026,7 @@ void RecordFastGi(mtl::PassChain &chain, const MainPipeline &main, const RenderT
 
 // Hash lighting separately and exclude camera and sample from shading inputs.
 // Include settings, materials, theme, workspace lights, instance states and links, textures, anisotropy and primitive assignments.
-std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r, const Viewport &viewport, const GpuBuffers &buffers, const MeshStore &meshes, const SceneViewUBO &view, std::span<const PBRMaterial> materials, std::span<const std::byte> settings) {
+std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r, const Viewport &viewport, const SceneBuffers &shown, const GpuBuffers &buffers, const MeshStore &meshes, const SceneViewUBO &view, std::span<const PBRMaterial> materials, std::span<const std::byte> settings) {
     auto signature_view = view;
     signature_view.ViewProj = mat4{1};
     signature_view.ViewRotation = mat3{1};
@@ -1031,17 +1035,19 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     signature_view.EditingPositions = 0;
     // Exclude transient pattern offsets, queue and list capacities and buffer addresses because resizing preserves shading inputs.
     signature_view.PatternWordSlot = signature_view.PatternFragmentWords = signature_view.FragmentListSlot = signature_view.FragmentEntries = signature_view.FragmentCapacity = 0u;
-    std::vector<std::byte> shading;
-    const auto append = [&](const auto &value) { shading.append_range(BytesOf(value)); };
+    store::Hash128 hash{};
+    const auto append = [&](const auto &value) {
+        const auto h = store::HashBytes(BytesOf(value));
+        hash = {store::Mix64(hash.A ^ h.A), store::Mix64(hash.B ^ h.B)};
+    };
     append(signature_view);
-    shading.append_range(settings);
+    append(settings);
     append(materials);
+    if (view.SampleLighting && !view.RayInstanceCount) append(buffers.Instances.TransformBuffer.GetSpan<Affine>());
     append(buffers.ViewportThemeUBO.GetSpan<std::byte>());
     append(viewport.WorkspaceLightsUBO.GetSpan<std::byte>());
-    for (const auto [_, shown] : r.view<const SceneBuffers>().each()) {
-        append(shown.States.GetSpan<std::byte>());
-        append(shown.Links.GetSpan<std::byte>());
-    }
+    append(shown.States.GetSpan<std::byte>());
+    append(buffers.LightGroups.GetSpan<std::byte>());
     for (const auto &texture : r.Resources.get<const TextureStore>().Textures) {
         append(std::array{uint64_t(texture.Slot), texture.Texture ? (*texture.Texture)->gpuResourceID()._impl : 0u, texture.View ? (*texture.View)->gpuResourceID()._impl : 0u});
     }
@@ -1049,18 +1055,16 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     append(meshes.Arenas().PrimitiveMaterials.Buffer.GetSpan<std::byte>());
     // Hash pattern values alongside material records.
     for (const auto values : r.Resources.get<const MaterialPatterns>().Values) append(ShadingRegistry(r).Resources.get<const GpuBuffers>().OpValues.Get(values));
-    const auto shading_hash = store::HashBytes(shading);
-    shading.clear();
-    const auto light_transforms = buffers.Instances.TransformBuffer.GetSpan<Affine>();
-    for (const auto [_, shown] : r.view<const SceneBuffers>().each()) {
-        append(shown.Lights.GetSpan<std::byte>());
-        for (const auto &light : shown.Lights.GetSpan<LightRecord>())
-            append(light_transforms[light.TransformSlotOffset.Offset]);
-    }
-    return {shading_hash, store::HashBytes(shading)};
+    const auto shading_hash = std::exchange(hash, {});
+    append(buffers.LightSources.GetSpan<std::byte>());
+    const auto transforms = buffers.Instances.TransformBuffer.GetSpan<Affine>();
+    const auto lights = buffers.LightBindings.GetSpan<LightBinding>(shown.Lights);
+    append(lights);
+    for (const auto &light : lights) append(transforms[light.Transform]);
+    return {shading_hash, hash};
 }
 
-void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassChain &chain, const PreludeSource &prelude, RenderPhase phase, uint32_t ubo_offset, uint32_t sample_weight = 1u, uint32_t sequence = 0) {
+void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassChain &chain, const PreludeSource &prelude, RenderPhase phase, uint32_t ubo_offset, uint32_t sample_weight = 1u, uint32_t sequence = 0, uint32_t max_lights = 0) {
     const profile::CpuScope scope{"RecordRenderCommandBuffer"};
     const bool draw_scene = phase != RenderPhase::BlurResolve;
     const bool draw_overlays = !IsBlurAccumulate(phase);
@@ -1097,11 +1101,10 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool ray_tracing = HasFeature(pbr_features, PbrFeature::RayTracing);
     const bool traces = ray_tracing || HasFeature(pbr_features, PbrFeature::Shadows);
     if (!settings.RayTracing.Enabled) targets.RayTracing.reset();
-    if (!traces) {
-        viewport.Rays.reset();
-        targets.LightTiles.reset();
-        targets.PreparedAreaLights.reset();
-    }
+    if (!traces) viewport.Rays.reset();
+    if (!HasFeature(pbr_features, PbrFeature::TiledLights)) targets.LightTiles.reset();
+    const bool prepare_lights = canonical.SampleLighting || HasFeature(pbr_features, PbrFeature::AreaLights);
+    if (!prepare_lights && phase == RenderPhase::Full) targets.PreparedAreaLights.reset();
     const bool ray_glass = HasFeature(pbr_features, PbrFeature::Transmission);
     const bool traced_diffuse = settings.RayTracing.Diffuse == DiffuseLighting::RayTraced;
     const uint32_t canonical_ubo_offset = ubo_offset;
@@ -1136,10 +1139,29 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
     if (is_edit_mode && std::exchange(scene_state.EditPositionsPending, false)) InvalidateRayPositions(*buffers.RayGeometry, true);
     if (phase == RenderPhase::Prepare) return;
+    auto &envs = r.Resources.get<EnvironmentStore>();
+    if (!envs.PendingDistributions.empty()) {
+        const auto pass = chain.BeginCompute("RayEnvironment", MTL::StageFragment | MTL::StageDispatch);
+        chain.Cmd.SetBuffer(buffers.Ctx.Slots.Table(), 0, 0);
+        for (const auto slot : envs.PendingDistributions) {
+            pipelines.Main.RayEnvironmentRows.Bind(pass);
+            chain.Cmd.SetBytes(slot, 1);
+            chain.Cmd.SetBuffer(*envs.Distributions.at(slot), 0, 8);
+            pass->dispatchThreads({DistributionRows(slot), 1, 1}, {64, 1, 1});
+        }
+        mtl::ComputeBarrier(pass);
+        pipelines.Main.RayEnvironmentMarginal.Bind(pass);
+        for (const auto slot : envs.PendingDistributions) {
+            chain.Cmd.SetBytes(DistributionRows(slot), 1);
+            chain.Cmd.SetBuffer(*envs.Distributions.at(slot), 0, 8);
+            pass->dispatchThreads({1, 1, 1}, {1, 1, 1});
+        }
+        envs.PendingDistributions.clear();
+    }
     uint64_t hit_instances{};
     if (traces && draw_scene) {
         if (!viewport.Rays) viewport.Rays = std::make_unique<RayTracingScene>(chain.Cmd.Ctx, buffers.RayGeometry);
-        hit_instances = viewport.Rays->Build(chain, meshes, buffers, ray_view, materials, instance_states, scene_buffers.Links.GetSpan<uint32_t>(), r, pipelines.Main);
+        hit_instances = viewport.Rays->Build(chain, meshes, buffers, ray_view, materials, instance_states, r, pipelines.Main);
         ray_view.RayInstanceCount = viewport.Rays->InstanceCount();
     }
     ray_view.RayActive = ray_tracing;
@@ -1151,12 +1173,15 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool trace_diffuse_transmission = HasFeature(pbr_features, PbrFeature::DiffuseTrans) && traced_diffuse;
     const bool trace_sheen = HasFeature(pbr_features, PbrFeature::Sheen) && (settings.RayTracing.Reflections || traced_diffuse);
     const bool trace_surface = ray_tracing && draw_scene && meshlet_fill;
-    // Prepare area lights and light tiles for surface ray tracing.
-    const bool trace_lights = traces && draw_scene && meshlet_fill;
+    const bool trace_lights = draw_scene && meshlet_fill && show_rendered;
+    if (IsBlurAccumulate(phase)) {
+        ray_view.LightStrata = sample_weight;
+        ray_view.RayFrame = sequence;
+    }
     // Raster fragments trace shadow rays without ray-traced lighting.
     const bool raster_shadows = !ray_tracing && hit_instances != 0u && HasFeature(pbr_features, PbrFeature::Shadows);
     // Filter sized and area light separately across stationary frames.
-    const bool filter_shadows = raster_shadows && HasFeature(pbr_features, PbrFeature::FilteredShadows) && draw_scene && meshlet_fill && show_fill && show_rendered;
+    const bool filter_shadows = !ray_tracing && HasFeature(pbr_features, PbrFeature::FilteredShadows) && draw_scene && meshlet_fill && show_fill && show_rendered;
     if (!filter_shadows && phase != RenderPhase::BlurResolve) targets.Shadows.reset();
     // Draw filtered opaque surfaces only in the scene pass.
     const bool composite_transmission = transmission_active && phase == RenderPhase::Full && !is_edit_mode && settings.DebugChannel == DebugChannel::None && !filter_shadows;
@@ -1247,7 +1272,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     if (trace_surface) {
         auto &rt = *ray_targets;
         const std::array ray_settings{uint32_t(denoise), uint32_t(traced_diffuse), ray_view.RayFastGI ? uint32_t(settings.RayTracing.FastGiResolution) : 0u};
-        const auto [shading_hash, light_hash] = ShadingHashes(r, viewport, buffers, meshes, ray_view, materials, BytesOf(ray_settings));
+        const auto [shading_hash, light_hash] = ShadingHashes(r, viewport, scene_buffers, buffers, meshes, ray_view, materials, BytesOf(ray_settings));
         object_motion = rt.SceneRevision != viewport.Rays->Revision();
         const bool lighting_changed = rt.LightHash != light_hash;
         scene_changed = object_motion || rt.PreviousCameraProj != camera_view_proj || lighting_changed;
@@ -1276,7 +1301,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         auto &shadow = targets.EnsureShadowResources(chain.Cmd.Ctx);
         const uint32_t frames = std::clamp(settings.Shadows.RefinementFrames, 1u, 4096u);
         const std::array shadow_settings{uint32_t(settings.Shadows.Samples), frames};
-        const std::tuple shaded{ShadingHashes(r, viewport, buffers, meshes, ray_view, materials, BytesOf(shadow_settings)), viewport.Rays->Revision(), viewport.Rays->GeometryRevision(), camera_view_proj};
+        const std::tuple shaded{ShadingHashes(r, viewport, scene_buffers, buffers, meshes, ray_view, materials, BytesOf(shadow_settings)), viewport.Rays ? viewport.Rays->Revision() : 0u, viewport.Rays ? viewport.Rays->GeometryRevision() : 0u, camera_view_proj};
         if (std::exchange(shadow.Shaded, shaded) != shaded || IsBlurAccumulate(phase)) shadow.Frames = 0;
         if (!transparent) shadow.Transparent.reset();
         else if (!shadow.Transparent) {
@@ -1286,7 +1311,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         // Stop averaging after the final refinement sample.
         const uint32_t frame = std::min(shadow.Frames, frames);
         shadow_restart = frame == 0u;
-        ray_view.RayFrame = std::min(frame, frames - 1u);
+        if (!IsBlurAccumulate(phase)) ray_view.RayFrame = std::min(frame, frames - 1u);
         ray_view.ShadowSampleWeight = frame < frames ? 1.f / float(frame + 1u) : 0.f;
         // Narrow the filter as sample count increases to reduce blur.
         shadow_radius = 2.f / std::sqrt(float(ray_view.RayFrame + 1u));
@@ -1296,22 +1321,15 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
 
     const bool film_layer = trace_surface && history_valid && scene_changed && usage.BlendedTransmission;
-    // Both workspace buffers must fit every shutter pose before the first GPU consumer is encoded.
-    const auto max_pose_lights = [&] {
-        uint32_t max_lights = ray_view.LightCount;
-        for (const auto [_, shown] : r.view<const SceneBuffers>().each()) max_lights = std::max(max_lights, shown.Lights.Count<LightRecord>());
-        for (const auto &pose : buffers.BlurPoses)
-            for (const auto &[_, pose_lights] : pose.Lights) max_lights = std::max(max_lights, pose_lights.Count<LightRecord>());
-        return max_lights;
-    };
+    max_lights = std::max(max_lights, ray_view.LightCount);
     const auto reserve_lighting = [&](std::unique_ptr<mtl::Buffer> &buffer, uint64_t bytes) {
         if (!buffer) buffer = std::make_unique<mtl::Buffer>(buffers.Ctx, bytes, mtl::BufferLifetime::Workspace);
-        else buffer->Reserve(bytes);
+        buffer->SetUsedSize(std::max(bytes, buffer->UsedSize));
         return buffer->Slot;
     };
-    if (trace_lights && HasFeature(pbr_features, PbrFeature::AreaLights)) {
+    if (trace_lights && prepare_lights) {
         auto &prepared = targets.PreparedAreaLights;
-        const uint64_t bytes = uint64_t(max_pose_lights()) * sizeof(PreparedAreaLight) + sizeof(AreaShadowBounds);
+        const uint64_t bytes = uint64_t(max_lights) * sizeof(PreparedAreaLight) + sizeof(AreaShadowBounds);
         ray_view.RayAreaLightSlot = reserve_lighting(prepared, bytes);
         const auto prepare = chain.BeginCompute("LightPrepare", MTL::StageAll);
         encode::BindCompute(prepare, main.LightPrepare, slots, buffers, viewport, ubo_offset);
@@ -1319,9 +1337,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         // A reused feature mask may enable lighting in an unlit frame.
         if (ray_view.LightCount) prepare->dispatchThreads({ray_view.LightCount, 1, 1}, {32, 1, 1});
         if (HasFeature(pbr_features, PbrFeature::BoundedAreaShadows)) {
-            const auto *pose = buffers.RenderPoseFor(ray_view);
-            const auto &models = pose ? pose->Transforms : buffers.Instances.TransformBuffer;
-            const AreaShadowBoundsParams params{uint32_t(usage.ComplexCasterSlots.size()), buffers.Instances.BoundsBuffer.Slot, models.Slot, uint32_t(usage.CullOpaqueBackfaces)};
+            const AreaShadowBoundsParams params{uint32_t(usage.ComplexCasterSlots.size()), buffers.Instances.BoundsBuffer.Slot, ray_view.ModelSlot, uint32_t(usage.CullOpaqueBackfaces)};
             profile::RecordCounter("AreaShadowBoundedInstances", usage.ComplexCasterSlots.size());
             main.RayShadowBounds.Bind(prepare);
             prepare.Cmd->SetBuffer(**prepared, uint64_t(ray_view.LightCount) * sizeof(PreparedAreaLight), 1);
@@ -1331,16 +1347,16 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         }
         profile::RecordCounter("PreparedAreaLightBytes", bytes);
     }
-    if (trace_lights && HasFeature(pbr_features, PbrFeature::TiledLights)) {
+    if (trace_lights && ray_view.DomeStart && HasFeature(pbr_features, PbrFeature::TiledLights)) {
         auto &words = targets.LightTiles;
         const uint64_t tiles = uint64_t((main_extent.Width + LightTileSize - 1u) / LightTileSize) * ((main_extent.Height + LightTileSize - 1u) / LightTileSize);
-        const uint64_t bytes = tiles * ((max_pose_lights() + 31u) / 32u) * sizeof(uint32_t);
+        const uint64_t bytes = tiles * ((max_lights + 31u) / 32u) * sizeof(uint32_t);
         ray_view.LightTileSlot = reserve_lighting(words, bytes);
         ray_view.LightTileViewport = ray_view.ViewportSize;
         const auto cull = chain.BeginCompute("LightCull", MTL::StageAll);
         encode::BindCompute(cull, main.LightCull, slots, buffers, viewport, ubo_offset);
         cull.Cmd->SetBuffer(**words, 0, 1);
-        if (ray_view.LightCount) cull->dispatchThreadgroups({tiles * ((ray_view.LightCount + 31u) / 32u), 1, 1}, {32, 1, 1});
+        cull->dispatchThreadgroups({tiles * ((ray_view.DomeStart + 31u) / 32u), 1, 1}, {32, 1, 1});
         profile::RecordCounter("LightTileBytes", bytes);
     }
     const bool has_silhouette = render_silhouette && meshlet_fill;
@@ -1548,11 +1564,13 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         }
     }
     if (shadow) {
-        const auto filter = chain.BeginCompute("ShadowFilter", MTL::StageFragment);
-        pbr->ShadowFilter->Bind(filter);
-        BindTextures(chain.Cmd, 0, {*shadow->Shadowed, *shadow->Unshadowed, *targets.Screen->VisibilityDepth, *targets.Screen->SceneColorImage});
-        filter.Cmd->SetBytes(ShadowFilterPushConstants{Inverse(camera_view_proj), shadow_radius}, BufferIndex_PushConstants);
-        filter->dispatchThreadgroups({(main_extent.Width + 15u) / 16u, (main_extent.Height + 15u) / 16u, 1}, {16, 16, 1});
+        if (!ray_view.SampleLighting) {
+            const auto filter = chain.BeginCompute("ShadowFilter", MTL::StageFragment);
+            pbr->ShadowFilter->Bind(filter);
+            BindTextures(chain.Cmd, 0, {*shadow->Shadowed, *shadow->Unshadowed, *targets.Screen->VisibilityDepth, *targets.Screen->SceneColorImage});
+            filter.Cmd->SetBytes(ShadowFilterPushConstants{Inverse(camera_view_proj), shadow_radius}, BufferIndex_PushConstants);
+            filter->dispatchThreadgroups({(main_extent.Width + 15u) / 16u, (main_extent.Height + 15u) / 16u, 1}, {16, 16, 1});
+        }
         if (transparent) {
             const std::array colors{mtl::LoadColor(*targets.Screen->SceneColorImage)};
             const auto pass = mtl::MakePassDescriptor(colors, mtl::LoadDepth(*targets.Screen->VisibilityDepth));
@@ -1619,7 +1637,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             if (!rt.SampleBase) rt.SampleBase = mtl::CreateTexture2D(chain.Cmd.Ctx, mtl::Format::HdrColor, main_extent, MTL::TextureUsageShaderRead);
             copy_image(MTL::StageDispatch | MTL::StageFragment, targets.Screen->SceneColorImage, rt.SampleBase);
         }
-        const bool glass_direct = (HasFeature(pbr_features, PbrFeature::SceneLights) && ray_view.UseSceneLightsRender && ray_view.LightCount) ||
+        const bool glass_direct = (HasFeature(pbr_features, PbrFeature::SceneLights) && ray_view.LightCount) ||
             std::ranges::any_of(materials, [](const auto &m) {
                                       return !m.Unlit && m.Transmission.Factor > 0.f && (m.Transmission.Factor < 1.f || m.Transmission.Texture.Texture.Slot != InvalidSlot || m.MetallicFactor > 0.f || (m.EmissiveStrength > 0.f && (m.EmissiveFactor.x > 0.f || m.EmissiveFactor.y > 0.f || m.EmissiveFactor.z > 0.f)));
                                   });
@@ -2072,7 +2090,6 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             const float scale = float(main_extent.Width) / float(std::max(logical_extent.x, 1u));
             main.ObjectOrigins.Bind(encoder);
             encode::SetPushConstants(encoder, ObjectOriginPushConstants{
-                                                  .TransformSlot = buffers.Instances.TransformBuffer.Slot,
                                                   .InstanceMapSlot = buffers.GpuInstanceSlots.Slot,
                                                   .RadiusPx = 4.f * scale,
                                                   .OutlinePx = scale,
@@ -2162,7 +2179,6 @@ void DrawOverlayJobs(
                                               .VisibleSlot = buffers.VisibleOverlayJobs.Slot,
                                               .InstanceSlot = buffers.Instances.RecordBuffer.Slot,
                                               .BoundsSlot = buffers.Instances.BoundsBuffer.Slot,
-                                              .ModelSlot = buffers.Instances.TransformBuffer.Slot,
                                               .TetPositionSlot = meshes.Slots().TetPosition,
                                               .TetEdgeIndexSlot = meshes.Slots().TetEdgeIndex,
                                           });
@@ -2379,9 +2395,14 @@ void RecordBlurStepsCommandBuffer(state::Registry &r, state::Entity viewport, mt
     profile::BeginRecording();
     mtl::PassChain chain{command, profile::RecordingTimer()};
     const auto prelude = GatherPrelude(r, true);
+    // Reserve for this view's largest shutter sample before encoding the first consumer.
+    const auto *views = r.get<const Viewport>(viewport).SceneViewUBO.Contents().data();
+    uint32_t max_lights = 0;
+    for (uint32_t i = 1; i <= sample_weights.size(); ++i)
+        max_lights = std::max(max_lights, reinterpret_cast<const SceneViewUBO *>(views + GpuBuffers::SceneViewUboOffset(i))->LightCount);
     uint32_t sequence = 0;
     for (uint32_t i = 0; i < sample_weights.size(); ++i) {
-        RecordPhase(r, viewport, chain, prelude, i == 0 ? RenderPhase::BlurAccumulateFirst : RenderPhase::BlurAccumulate, GpuBuffers::SceneViewUboOffset(i + 1), sample_weights[i], sequence);
+        RecordPhase(r, viewport, chain, prelude, i == 0 ? RenderPhase::BlurAccumulateFirst : RenderPhase::BlurAccumulate, GpuBuffers::SceneViewUboOffset(i + 1), sample_weights[i], sequence, max_lights);
         sequence += sample_weights[i];
     }
     r.edit<Viewport>(viewport).IntegrationWeight = sequence;
@@ -2428,7 +2449,11 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
     const auto scene = SceneOf(r, viewport_entity);
     const auto *image_light = r.try_get<const ImageLight>(scene);
     const auto ibl = use_scene_world ? MakeIblSamplers(SceneWorld(environments, image_light)) : StudioIbl(r, r.get<const StudioEnvironment>(viewport_entity).Name);
-    const vec3 env_intensity = use_scene_world && image_light ? image_light->Intensity * image_light->Tint : vec3{active_lighting.EnvIntensity};
+    const auto &scene_buffers = r.get<const SceneBuffers>(scene);
+    const auto visible = scene_buffers.VisibleLights(use_scene_lights, use_scene_world);
+    const vec3 env_intensity = use_scene_world && image_light ? image_light->Intensity * image_light->Tint :
+        use_scene_world && scene_buffers.HasDome              ? vec3{} :
+                                                                vec3{active_lighting.EnvIntensity};
     const mat3 env_rotation = [&]() -> mat3 {
         if (use_scene_world) return image_light ? ToMat3(image_light->Rotation) : mat3{1.f};
         const float radians = active_lighting.EnvRotationDegrees * (Pi / 180.f);
@@ -2436,7 +2461,6 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         return {c, 0, -s, 0, 1, 0, s, 0, c};
     }();
     const auto &mesh_slots = meshes.Slots();
-    const auto &scene_buffers = r.get<const SceneBuffers>(scene);
     const auto &patterns = r.Resources.get<const MaterialPatterns>();
     SceneViewUBO view{
         .RayMaxRoughness = settings.RayTracing.MaxRoughness,
@@ -2447,11 +2471,14 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .RayGiThickness = settings.RayTracing.FastGiThickness,
         .RayReflections = settings.RayTracing.Reflections,
         .RayTransmissionShadows = settings.Shadows.Transmission,
-        .LightCount = scene_buffers.Lights.Count<LightRecord>(),
-        .LightSlot = scene_buffers.Lights.Slot,
-        .InstanceLinkSlot = scene_buffers.Links.Slot,
-        .EnvironmentShadowCells = use_scene_world ? scene_buffers.EnvironmentShadowCells : 0u,
-        .UseSceneLightsRender = use_scene_lights ? 1u : 0u,
+        .LightCount = visible.Count,
+        .DomeStart = use_scene_lights ? scene_buffers.DomeStart : 0u,
+        .LightSlot = buffers.LightBindings.Slot,
+        .LightSourceSlot = buffers.LightSources.Slot,
+        .SampleLighting = std::ranges::any_of(buffers.LightBindings.GetSpan<LightBinding>(visible), [&](const auto &l) { return buffers.LightSources.GetSpan<LightSource>()[l.Source].Sampled; }),
+        .InstanceLinkSlot = buffers.LightGroups.Slot,
+        .WorldDistribution = settings.RayTracing.Enabled && is_pbr_mode ? EnvironmentDistribution(r, ibl.SpecularEnvSamplerSlot) : InvalidSlot,
+        .LightOffset = visible.Offset,
         .BackfaceCulling = is_pbr_mode                                                         ? BackfaceCullingMode::Material :
             settings.ViewportShading == ViewportShadingMode::Solid && settings.BackfaceCulling ? BackfaceCullingMode::Always :
                                                                                                  BackfaceCullingMode::None,
@@ -2483,6 +2510,7 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .PosedFaceNormalNodesSlot = buffers.PosedFaceNormals.Nodes.Buffer.Slot,
         .PosedMorphNormalDeltaSlot = buffers.PosedMorphNormalDeltas.Values.Buffer.Slot,
         .PosedMorphNormalNodesSlot = buffers.PosedMorphNormalDeltas.Nodes.Buffer.Slot,
+        .ModelSlot = buffers.Instances.TransformBuffer.Slot,
         .MaterialSlot = r.Resources.get<const MaterialRecords>().Slot,
         .InstanceMaterialSlot = buffers.InstanceMaterials.Buffer.Slot,
         .PrimitiveMaterialSlot = mesh_slots.PrimitiveMaterial,
@@ -2554,7 +2582,8 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     const auto instance_states = scene_buffers.States.GetSpan<uint8_t>();
     const auto materials = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
     const auto &lighting = ActivePbrLighting(r, viewport_entity, display);
-    const auto lights = lighting.UseSceneLights ? scene_buffers.Lights.GetSpan<LightRecord>() : std::span<const LightRecord>{};
+    const auto sources = buffers.LightSources.GetSpan<LightSource>();
+    const auto lights = buffers.LightBindings.GetSpan<LightBinding>(scene_buffers.VisibleLights(lighting.UseSceneLights, lighting.UseSceneWorld));
     const bool is_edit_mode = r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit;
     const bool show_rendered = !WorkbenchShading(display.ViewportShading);
     FrameShading shading{.Display = display, .Features = r.Resources.get<const GpuSceneState>().TextureFeatures};
@@ -2562,14 +2591,29 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     auto &usage = shading.Usage;
     // Enable visible material lobes and read computed inputs from pattern words.
     if (show_rendered) features |= scene_buffers.MaterialFeatures;
-    if (lighting.UseSceneLights) features |= PbrFeature::SceneLights;
-    if (std::ranges::any_of(lights, [](const auto &light) { return IsAreaLight(light.Type); })) features |= PbrFeature::AreaLights;
-    if (std::ranges::any_of(lights, [](const auto &light) { return light.LightCells != 0u || light.ShadowCells != 0u; })) features |= PbrFeature::LightLinks;
+    // Visibility can vary across the shutter. Compile for the possible shapes and
+    // relationships once. Each sample supplies its own visible bindings and counts.
+    const bool animated = r.Resources.get<const AnimationChanges>().SceneAnimated && EffectiveMotionBlur(display).Shutter > 0;
+    const bool possible = animated && ((lighting.UseSceneWorld && scene_buffers.HasDome) || (lighting.UseSceneLights && !sources.empty()));
+    if (lighting.UseSceneLights || possible || !lights.empty()) features |= PbrFeature::SceneLights;
+    bool sampled = false, sized_lights = false;
+    for (const auto &binding : lights) {
+        const auto &light = sources[binding.Source];
+        sampled |= light.Sampled != 0;
+        sized_lights |= IsAreaLight(light.Type) || light.ShadowSize > 0;
+        if (light.Profile != InvalidSlot) features |= PbrFeature::EmitterSampling;
+        if (IsAreaLight(light.Type)) features |= PbrFeature::AreaLights;
+        if (binding.Receivers || binding.Casters) features |= PbrFeature::LightLinks;
+        if (lights.size() >= 32 && light.Type != LightType::Directional && light.Range > 0 && std::isfinite(light.Range)) features |= PbrFeature::TiledLights;
+    }
+    if (possible || sampled) features |= PbrFeature::EmitterSampling;
+    if (possible && !r.view<const LightLinks>().empty()) features |= PbrFeature::LightLinks;
+    if (animated && lighting.UseSceneLights && std::ranges::any_of(sources, [](const auto &s) { return IsAreaLight(s.Type); })) features |= PbrFeature::AreaLights;
     if (buffers.DrawsNonTriangles()) features |= PbrFeature::NonTriangleTopology;
-    const bool shadows = show_rendered && display.Shadows.Enabled && display.DebugChannel == DebugChannel::None && !lights.empty();
+    const bool shadows = show_rendered && display.Shadows.Enabled && display.DebugChannel == DebugChannel::None && (possible || !lights.empty());
     const bool ray_tracing = AsksRays(display);
-    const bool sized_lights = std::ranges::any_of(lights, [](const auto &light) { return IsAreaLight(light.Type) || light.ShadowSize > 0.f; });
     const bool many_shadow_samples = display.Shadows.Samples > 1;
+    if (sampled && !ray_tracing && display.Shadows.RefinementFrames > 1 && display.DebugChannel == DebugChannel::None) features |= PbrFeature::FilteredShadows;
     if (ray_tracing || shadows) {
         const bool classify = !is_edit_mode && shadows && many_shadow_samples;
         usage = RayTracingMaterialUsage(meshes, buffers, materials, instance_states, classify);
@@ -2583,9 +2627,6 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
             if (display.RayTracing.Reflections) features |= PbrFeature::TraceReflections;
         }
         if (blended) features |= PbrFeature::AlphaBlend;
-        if (lights.size() >= 32u &&
-            std::ranges::any_of(lights, [](const auto &light) { return light.Type != LightType::Directional && light.Range > 0.f && std::isfinite(light.Range); }))
-            features |= PbrFeature::TiledLights;
         if (shadows) {
             features |= PbrFeature::Shadows;
             // Edit-mode hidden faces require per-hit rejection.

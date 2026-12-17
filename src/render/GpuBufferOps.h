@@ -33,5 +33,5 @@ void ClearInstances(state::Registry &, Range);
 
 // The material records the view draws: those of its motion blur pose, or the live ones.
 std::span<const PBRMaterial> MaterialsFor(const state::Registry &, const SceneViewUBO &);
-// Copies the poses, materials and each shown scene's lights of the scene evaluated at the capture time.
-void CaptureRenderPose(const state::Registry &, GpuBuffers::RenderPose &dst, const GpuBuffers::RenderPose *previous = nullptr);
+// Share unchanged buffers between shutter samples. Geometry evaluation needs its own writable transforms.
+void CaptureRenderPose(const state::Registry &, GpuBuffers::RenderPose &dst, const GpuBuffers::RenderPose *previous, bool edit_transforms);

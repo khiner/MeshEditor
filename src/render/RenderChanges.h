@@ -8,7 +8,7 @@ struct RenderChanges {
     state::DirtySet InstanceCreated;
     state::DirtySet InstanceDestroyed;
     state::DirtySet Materials;
-    state::DirtySet ActiveMaterialVariant, ObjectMaterials, SceneLight;
+    state::DirtySet ActiveMaterialVariant, ObjectMaterials, SceneLight, LightLayout;
     state::DirtySet Textures; // Update for image and material changes or changed op image reads.
     state::DirtySet MorphWeights;
     state::DirtySet SceneLighting;

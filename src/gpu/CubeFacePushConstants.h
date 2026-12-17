@@ -3,5 +3,5 @@
 #include "gpu/Types.h"
 
 struct CubeFacePushConstants {
-    uint32_t FaceSize DEFAULT();
+    uint32_t FaceSize DEFAULT(), Mapping DEFAULT();
 };

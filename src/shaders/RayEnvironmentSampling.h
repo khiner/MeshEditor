@@ -11,17 +11,31 @@ inline uint RayCdfBin(device const float *cdf, uint count, float value) {
     }
     return lo;
 }
-inline float3 SampleRayEnvironment(device const float *cdf, float2 u) {
-    device const float *rows = cdf + RayEnvironmentMarginal;
-    const float row_value = u.y * rows[RayEnvironmentRows];
-    const uint row = RayCdfBin(rows, RayEnvironmentRows, row_value);
+inline float2 SampleMap(device const float *cdf, float2 u, uint count, thread uint &face) {
+    device const float *rows = cdf + count * RayEnvironmentStride;
+    const float row_value = u.y * rows[count];
+    const uint row = RayCdfBin(rows, count, row_value);
     device const float *columns = cdf + row * RayEnvironmentStride;
     const float column_value = u.x * columns[RayEnvironmentSize];
     const uint x = RayCdfBin(columns, RayEnvironmentSize, column_value);
     const float2 within = float2((column_value - columns[x]) / max(columns[x + 1u] - columns[x], 1e-20f), (row_value - rows[row]) / max(rows[row + 1u] - rows[row], 1e-20f));
-    const float2 uv = 2.0f * (float2(x, row % RayEnvironmentSize) + within) / float(RayEnvironmentSize) - 1.0f;
-    const uint face = row / RayEnvironmentSize;
-    return FaceDirection(face, uv);
+    face = row / RayEnvironmentSize;
+    return (float2(x, row % RayEnvironmentSize) + within) / float(RayEnvironmentSize);
+}
+inline float3 SampleRayEnvironment(device const float *cdf, float2 u) {
+    uint face;
+    const float2 uv = SampleMap(cdf, u, RayEnvironmentRows, face);
+    return FaceDirection(face, 2 * uv - 1);
+}
+inline float2 SamplePanel(device const float *cdf, float2 u, float choice, thread float &weight) {
+    uint face;
+    constexpr uint n = RayEnvironmentSize;
+    const float2 uv = choice < .75f ? SampleMap(cdf, u, n, face) : u;
+    const uint2 p = min(uint2(uv * float(n)), uint2(n - 1));
+    device const float *row = cdf + p.y * RayEnvironmentStride;
+    const float density = (row[p.x + 1] - row[p.x]) * float(n * n) / cdf[n * RayEnvironmentStride + n];
+    weight = 1.f / (.25f + .75f * density);
+    return uv;
 }
 inline float RayEnvironmentPdf(device const float *cdf, float3 d) {
     const float3 a = abs(d);

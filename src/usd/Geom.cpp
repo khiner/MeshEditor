@@ -41,15 +41,42 @@ std::vector<std::string_view> Elements(std::string_view path) {
     return elements;
 }
 // The path operator `//` matches any sequence of elements.
-bool PatternMatches(std::string_view pattern, std::span<const std::string_view> path) {
-    // Treat braced predicates as matching any prim.
+bool PatternMatches(std::string_view pattern, std::span<const std::string_view> path, const Membership &membership) {
+    const auto matches = [&](std::string_view element, size_t index) {
+        const auto brace = element.find('{');
+        if (brace == std::string_view::npos) return Glob(element, path[index]);
+        if (brace && !Glob(element.substr(0, brace), path[index])) return false;
+        std::string location;
+        for (size_t i = 0; i <= index; ++i) {
+            location += '/';
+            location += path[i];
+        }
+        const auto prim = PrimAt(*membership.Owner, location);
+        if (!prim) return false;
+        auto predicate = element.substr(brace + 1);
+        if (predicate.ends_with('}')) predicate.remove_suffix(1);
+        if (predicate == "defined") return SpecifierOf(*prim) == UsdSpecifierDef;
+        if (predicate == "abstract") return SpecifierOf(*prim) == UsdSpecifierClass;
+        if (predicate == "instance") return bool(Prototype(*prim));
+        const auto split = predicate.find_first_of(":(");
+        if (split != std::string_view::npos) {
+            const auto name = predicate.substr(0, split);
+            auto arg = predicate.substr(split + 1);
+            if (arg.ends_with(')')) arg.remove_suffix(1);
+            if (arg.starts_with('"') && arg.ends_with('"') && arg.size() >= 2) arg = arg.substr(1, arg.size() - 2);
+            if (name == "isa") return IsSchema(*prim, arg);
+            if (name == "kind") return MetadataToken(*prim, "kind") == arg;
+            if (name == "hasAPI") return std::ranges::contains(ApiSchemas(*prim), arg);
+        }
+        membership.Unsupported = predicate;
+        return false;
+    };
     bool any_run_next{false};
     std::vector<std::pair<std::string_view, bool>> steps;
     size_t i = pattern.starts_with('/') ? 1u : 0u;
     while (i <= pattern.size()) {
         const auto slash = std::min(pattern.find('/', i), pattern.size());
         auto element = pattern.substr(i, slash - i);
-        if (const auto brace = element.find('{'); brace != std::string_view::npos) element = element.substr(0, brace).empty() ? std::string_view{"*"} : element.substr(0, brace);
         if (element.empty()) any_run_next = true;
         else steps.emplace_back(element, std::exchange(any_run_next, false));
         if (slash == pattern.size()) break;
@@ -59,7 +86,7 @@ bool PatternMatches(std::string_view pattern, std::span<const std::string_view> 
         if (step == steps.size()) return at == path.size() || any_run_next;
         const auto &[element, run] = steps[step];
         for (size_t start = at; start < path.size(); ++start) {
-            if (Glob(element, path[start]) && self(self, step + 1u, start + 1u)) return true;
+            if (matches(element, start) && self(self, step + 1u, start + 1u)) return true;
             if (!run) break;
         }
         return false;
@@ -70,6 +97,9 @@ bool PatternMatches(std::string_view pattern, std::span<const std::string_view> 
 struct ExpressionMatch {
     std::string_view Text;
     std::span<const std::string_view> Path;
+    const Membership &Query;
+    std::string_view Owner;
+    const ExpressionMatch *Parent{};
     size_t At{0};
 
     void Skip() {
@@ -91,11 +121,34 @@ struct ExpressionMatch {
         const auto start = At;
         int depth = 0;
         while (At < Text.size() && (depth > 0 || (!std::isspace(uint8_t(Text[At])) && !std::string_view{"+&-()"}.contains(Text[At])))) {
-            depth += Text[At] == '{' ? 1 : Text[At] == '}' ? -1 :
-                                                             0;
+            if (Text[At] == '{' || Text[At] == '[') ++depth;
+            if (Text[At] == '}' || Text[At] == ']') --depth;
             ++At;
         }
-        return At > start && PatternMatches(Text.substr(start, At - start), Path);
+        const auto token = Text.substr(start, At - start);
+        if (token.starts_with('%')) {
+            for (const auto *ancestor = Parent; ancestor; ancestor = ancestor->Parent)
+                if (ancestor->Text == Text && ancestor->Owner == Owner) {
+                    Query.Unsupported = token;
+                    return false;
+                }
+            const auto split = token.rfind(':');
+            if (split == std::string_view::npos) {
+                Query.Unsupported = token;
+                return false;
+            }
+            auto owner = split == 1 ? Owner : token.substr(1, split - 1);
+            const auto prim = PrimAt(*Query.Owner, owner);
+            const auto attr = prim ? AttributeOf(*prim, std::format("collection:{}:membershipExpression", token.substr(split + 1))) : std::nullopt;
+            if (attr)
+                if (const auto nested = Get<PathExpression>(*attr)) {
+                    ExpressionMatch sub{nested->Text, Path, Query, owner, this};
+                    return sub.Union();
+                }
+            Query.Unsupported = token;
+            return false;
+        }
+        return At > start && PatternMatches(token, Path, Query);
     }
     bool Intersection() {
         bool value = Primary();
@@ -117,44 +170,64 @@ struct ExpressionMatch {
         bool value = Difference();
         for (Skip(); At < Text.size() && Text[At] != ')'; Skip()) {
             if (Text[At] == '+') ++At;
+            const auto before = At;
             value = Difference() || value;
+            if (At == before) {
+                Query.Unsupported = Text;
+                break;
+            }
         }
         return value;
     }
 };
 
-void AddMembership(const Stage &stage, std::string_view prim_path, std::string_view name, Membership &membership, uint32_t depth, bool light_link = false) {
+struct CollectionRef {
+    std::string_view Path, Name;
+    const CollectionRef *Parent{};
+};
+void AddMembership(const Stage &stage, CollectionRef ref, Membership &membership, bool light_link = false) {
+    const auto &[prim_path, name, parent] = ref;
+    for (auto p = parent; p; p = p->Parent)
+        if (p->Path == prim_path && p->Name == name) {
+            membership.Unsupported = std::format("{}.collection:{}", prim_path, name);
+            return;
+        }
     const auto prim = PrimAt(stage, prim_path);
     // Include both applied CollectionAPI instances and PhysicsCollisionGroup's built-in colliders collection.
-    if (!prim || depth > 64u) return;
+    if (!prim) return;
     if (!light_link && !std::ranges::contains(ApiSchemas(*prim), std::format("CollectionAPI:{}", name)) && !(name == "colliders" && TypeName(*prim) == "PhysicsCollisionGroup")) return;
     const auto prefix = std::format("collection:{}:", name);
     const auto rule_text = AuthoredToken(*prim, prefix + "expansionRule").value_or("expandPrims");
     const auto rule = rule_text == "explicitOnly" ? Expansion::ExplicitOnly : rule_text == "expandPrimsAndProperties" ? Expansion::ExpandPrimsAndProperties :
                                                                                                                         Expansion::ExpandPrims;
-    bool named{false};
+    membership.Owner = &stage;
+    if (!parent) {
+        membership.PrimPath = prim_path;
+        membership.ExplicitOnly = rule == Expansion::ExplicitOnly;
+    }
     const auto root = AttributeOf(*prim, prefix + "includeRoot");
-    if (root && IsAuthored(*root) ? Get<bool>(*root).value_or(false) : light_link) {
-        membership.Rules.insert_or_assign("/", rule);
-        named = true;
+    const bool include_root = root && IsAuthored(*root) ? Get<bool>(*root).value_or(false) : light_link;
+    const auto targets = [&](const std::string &property) {
+        const auto rel = RelationshipOf(*prim, prefix + property);
+        return rel ? Targets(*rel) : std::vector<std::string>{};
+    };
+    const auto mode = AuthoredToken(*prim, prefix + "mode").value_or("automatic");
+    const auto includes = targets("includes"), excludes = targets("excludes");
+    if (mode == "expression" || (mode == "automatic" && !include_root && includes.empty() && excludes.empty())) {
+        if (const auto expression = AttributeOf(*prim, prefix + "membershipExpression"))
+            if (auto value = Get<PathExpression>(*expression)) membership.Expressions.push_back(std::move(value->Text));
+        return;
     }
-    if (const auto includes = RelationshipOf(*prim, prefix + "includes")) {
-        for (const auto &target : Targets(*includes)) {
-            const std::string_view path{target};
-            if (const auto at = path.find(".collection:"); at != std::string_view::npos) AddMembership(stage, path.substr(0, at), path.substr(at + 12), membership, depth + 1u);
-            else membership.Rules.insert_or_assign(std::string{path}, rule);
-            named = true;
-        }
+    if (rule != Expansion::ExplicitOnly && include_root) membership.Rules.insert_or_assign("/", rule);
+    for (const auto &target : includes) {
+        const std::string_view path{target};
+        if (const auto at = path.find(".collection:"); at != std::string_view::npos) AddMembership(stage, {path.substr(0, at), path.substr(at + 12), &ref}, membership);
+        else membership.Rules.insert_or_assign(target, rule);
     }
-    if (const auto excludes = RelationshipOf(*prim, prefix + "excludes")) {
-        for (const auto &target : Targets(*excludes)) {
-            membership.Rules.insert_or_assign(target, Expansion::Exclude);
-            named = true;
-        }
-    }
-    if (named || rule == Expansion::ExplicitOnly) return;
-    if (const auto expression = AttributeOf(*prim, prefix + "membershipExpression")) {
-        if (auto value = Get<PathExpression>(*expression)) membership.Expressions.push_back(std::move(value->Text));
+    for (const auto &target : excludes) {
+        if (rule != Expansion::ExplicitOnly && std::ranges::none_of(membership.Rules, [&](const auto &item) { return HasPrefix(target, item.first); }))
+            membership.Rules.insert_or_assign("/", rule);
+        membership.Rules.insert_or_assign(target, Expansion::Exclude);
     }
 }
 
@@ -239,24 +312,29 @@ bool CollectionIncludes(const Stage &stage, std::string_view collection, std::st
     const auto at = collection.find(".collection:");
     if (at == std::string_view::npos) return false;
     Membership membership;
-    AddMembership(stage, collection.substr(0, at), collection.substr(at + 12), membership, 0u);
+    AddMembership(stage, {collection.substr(0, at), collection.substr(at + 12)}, membership);
     return Includes(membership, path);
 }
 Membership LightLinkMembership(const Stage &stage, std::string_view light_path, std::string_view name) {
     Membership membership;
-    AddMembership(stage, light_path, name, membership, 0u, true);
+    AddMembership(stage, {light_path, name}, membership, true);
     return membership;
 }
 bool Includes(const Membership &membership, std::string_view path) {
     // Prefer the longest matching ancestor path including the prim itself.
-    const std::pair<const std::string, Expansion> *found = nullptr;
-    for (const auto &entry : membership.Rules) {
-        if (HasPrefix(path, entry.first) && (!found || entry.first.size() > found->first.size())) found = &entry;
+    if (membership.Rules.empty() && membership.Expressions.empty()) return false;
+    for (auto ancestor = path; !ancestor.empty();) {
+        if (auto it = membership.Rules.find(ancestor); it != membership.Rules.end())
+            return it->second != Expansion::Exclude && (it->second != Expansion::ExplicitOnly || ancestor == path);
+        if (ancestor == "/") break;
+        const auto slash = ancestor.rfind('/');
+        if (slash == std::string_view::npos) break;
+        ancestor = ancestor.substr(0, std::max<size_t>(1, slash));
     }
-    if (found) return found->second != Expansion::Exclude && (found->second != Expansion::ExplicitOnly || found->first == path);
+    if (membership.Expressions.empty()) return false;
     const auto elements = Elements(path);
     return std::ranges::any_of(membership.Expressions, [&](std::string_view text) {
-        ExpressionMatch match{text, elements};
+        ExpressionMatch match{text, elements, membership, membership.PrimPath};
         return match.Union();
     });
 }

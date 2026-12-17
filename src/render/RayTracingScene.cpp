@@ -71,12 +71,12 @@ void InvalidateRayPositions(RayGeometryCache &cache, bool canonical_geometry) {
 struct RayTracingScene::Storage {
     Storage(const mtl::Context &ctx, std::shared_ptr<RayGeometryCache> cache)
         : Context(ctx), Cache(std::move(cache)), Generation(Cache->Generation), CanonicalRevision(Cache->CanonicalRevision), PositionRevision(Cache->PositionRevision),
-          Environment(ctx, RayEnvironmentCount * sizeof(float) + sizeof(RayMediumState)) { CameraMedia() = {}; }
+          Environment(ctx, sizeof(RayMediumState)) { CameraMedia() = {}; }
     ~Storage() {
         if (Generation != Cache->Generation) return;
         for (const auto &[key, _] : Versions) Cache->Release(key);
     }
-    RayMediumState &CameraMedia() { return *reinterpret_cast<RayMediumState *>(Environment.Contents().data() + RayEnvironmentCount * sizeof(float)); }
+    RayMediumState &CameraMedia() { return *reinterpret_cast<RayMediumState *>(Environment.Contents().data()); }
     const mtl::Context &Context;
     std::shared_ptr<RayGeometryCache> Cache;
     std::map<RayGeometryCache::Key, std::pair<uint64_t, uint64_t>> Versions;
@@ -183,7 +183,7 @@ void RayTracingScene::Bind(mtl::Command &cmd, uint64_t hit_instances) const {
     cmd.SetBuffer(*Data->Environment, 0, 8);
     cmd.SetBuffer(*Data->Motion, 0, 10);
 }
-uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, const GpuBuffers &buffers, const SceneViewUBO &view, std::span<const PBRMaterial> materials, std::span<const uint8_t> states, std::span<const uint32_t> link_cells, const state::Registry &registry, const MainPipeline &pipelines) {
+uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, const GpuBuffers &buffers, const SceneViewUBO &view, std::span<const PBRMaterial> materials, std::span<const uint8_t> states, const state::Registry &registry, const MainPipeline &pipelines) {
     const profile::CpuScope scope{"BuildRayTracingScene"};
     // Frame submissions complete before the next frame mutates the shared scene arenas.
     auto &out = *Data;
@@ -206,15 +206,6 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     uint32_t builds{}, refits{};
     bool geometry_updated{}, history_invalid = canonical_geometry_changed, has_pose{};
     out.DeformationHistory = out.CapturePose = false;
-    const auto environment = chain.BeginCompute("RayEnvironment", MTL::StageFragment | MTL::StageDispatch);
-    pipelines.RayEnvironmentRows.Bind(environment);
-    chain.Cmd.SetBuffer(buffers.Ctx.Slots.Table(), 0, 0);
-    chain.Cmd.SetBytes(view.Ibl.SpecularEnvSamplerSlot, 1);
-    chain.Cmd.SetBuffer(*out.Environment, 0, 8);
-    environment->dispatchThreads({RayEnvironmentRows, 1, 1}, {64, 1, 1});
-    mtl::ComputeBarrier(environment);
-    pipelines.RayEnvironmentMarginal.Bind(environment);
-    environment->dispatchThreads({1, 1, 1}, {1, 1, 1});
     const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
     const auto *pose = buffers.RenderPoseFor(view);
     // Share BLAS for identical deformation inputs but preserve per-instance transforms, hit identities and position history.
@@ -222,14 +213,14 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     for (const auto [_, armature] : registry.view<const ArmaturePoseState>().each())
         for (const auto range : armature.GpuDeformRanges)
             if (range.Count) armature_counts.emplace(range.Offset, range.Count);
-    const auto armature_values = (pose ? pose->ArmatureDeform : buffers.ArmatureDeformBuffer.Buffer).GetSpan<mat4>();
-    const auto morph_values = (pose ? pose->MorphWeights : buffers.MorphWeightBuffer.Buffer).GetSpan<float>();
+    const auto armature_values = (pose ? *pose->ArmatureDeform : buffers.ArmatureDeformBuffer.Buffer).GetSpan<mat4>();
+    const auto morph_values = (pose ? *pose->MorphWeights : buffers.MorphWeightBuffer.Buffer).GetSpan<float>();
     std::map<std::pair<uint32_t, std::vector<std::byte>>, uint32_t> pose_equivalents;
     std::set<std::pair<uint32_t, uint32_t>> position_roots;
     std::vector<uint32_t> position_blocks;
 
     if (pose) out.PoseSnapshotValid = false;
-    const auto transforms = (pose ? pose->Transforms : buffers.Instances.TransformBuffer).GetSpan<Affine>();
+    const auto transforms = (pose ? *pose->Transforms : buffers.Instances.TransformBuffer).GetSpan<Affine>();
     const auto meshRecords = meshes.Arenas().Render.MeshRecords.Buffer.GetSpan<MeshRecord>();
     const auto slots = states.empty() ? std::span<const uint32_t>{} : buffers.GpuInstanceSlots.GetSpan<uint32_t>();
     std::vector<MTL::IndirectAccelerationStructureInstanceDescriptor> native;
@@ -391,8 +382,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
                 break;
             }
         }
-        const uint32_t cell = slot < link_cells.size() ? link_cells[slot] : 0u;
-        descriptor.mask = (cell != 0u ? cell : 1u) | (volume_material != InvalidOffset ? 2u : 0u);
+        descriptor.mask = 1u | (volume_material != InvalidOffset ? 2u : 0u);
         const auto [options, first_options] = instance_options.try_emplace(std::pair{instance.Mesh, instance.MaterialOffset});
         if (first_options) {
             // Edit-mode hidden faces need `RayHitAccepted` to reject them.

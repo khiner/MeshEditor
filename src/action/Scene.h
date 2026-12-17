@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <string>
 #include <variant>
+#include <vector>
 
 enum class BindingPurpose : uint8_t;
 
@@ -28,9 +29,20 @@ struct UnlinkSelected {
     Target Target{OnSelected{}};
 };
 
+struct EditLightLink {
+    state::Entity Owner;
+    bool Casters;
+    enum Op : uint8_t { Root,
+                        Set,
+                        Selection,
+                        Remove } Operation;
+    bool Include;
+    std::vector<state::Entity> Route;
+};
 struct SetEnvironmentImage {
     state::Entity Scene;
     std::filesystem::path Path;
+    bool Profile{};
 };
 struct SetEnvironmentColorSpace {
     state::Entity Scene;
@@ -70,7 +82,7 @@ struct BindVariantMaterial {
     std::optional<state::Entity> Material;
 };
 
-using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, SetEnvironmentImage, SetEnvironmentColorSpace, DefineVariant, SelectVariant, BindVariantMaterial, EditVariant>;
+using Action = std::variant<Add, Remove, LinkSelected, UnlinkSelected, EditLightLink, SetEnvironmentImage, SetEnvironmentColorSpace, DefineVariant, SelectVariant, BindVariantMaterial, EditVariant>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::scene

@@ -7,7 +7,8 @@
 #include "scene/WorldTransform.h"
 
 #include <span>
-
+struct SceneLight;
+struct Visibility;
 struct Material;
 
 namespace state {
@@ -33,11 +34,17 @@ template<typename C> consteval state::TypeKey StoreOf() {
     else return state::Key<C>();
 }
 
+template<class C, class F>
+concept KeyableMember = KeyableField<F> || (std::same_as<F, uint32_t> && (std::same_as<C, SceneLight> || std::same_as<C, Visibility> || std::same_as<C, CameraOptics>));
+
 template<auto... Ms>
-    requires KeyableField<action::detail::last_field<Ms...>>
+    requires KeyableMember<action::detail::first_class<Ms...>, action::detail::last_field<Ms...>>
 ChannelTarget Target() {
     using F = action::detail::last_field<Ms...>;
-    return {StoreOf<action::detail::first_class<Ms...>>(), action::detail::FieldOffset<Ms...>(), FieldCount<F>(), FieldKind<F>()};
+    using C = action::detail::first_class<Ms...>;
+    const auto offset = action::detail::FieldOffset<Ms...>();
+    if constexpr (std::same_as<F, uint32_t>) return {StoreOf<C>(), offset, 1, std::same_as<C, SceneLight> ? ValueKind::Choice : ValueKind::Bool};
+    else return {StoreOf<C>(), offset, FieldCount<F>(), FieldKind<F>()};
 }
 
 std::array<ChannelTarget, 3> TextureTransformTargets(const PBRMaterial &, const TextureInfo &);
@@ -47,7 +54,6 @@ ChannelTarget WeightsTarget(const state::Registry &, state::Entity);
 
 std::array<ChannelTarget, 3> TransformTargets(const state::Registry &, state::Entity);
 
-inline ChannelTarget ProjectionTarget() { return {state::Key<CameraOptics>(), offsetof(CameraOptics, Parallel), 1, ValueKind::Bool}; }
 const std::byte *FieldData(const state::Registry &, state::Entity, const ChannelTarget &);
 double SampleDouble(const AnimationChannel &, std::optional<double>);
 void ApplyField(std::byte *record, const AnimationChannel &, std::optional<double>);

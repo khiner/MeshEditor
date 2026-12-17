@@ -1,6 +1,7 @@
 #include "usd/SceneImport.h"
 #include "usd/AnimationImport.h"
 #include "usd/AudioImport.h"
+#include "usd/LightFields.h"
 #include "usd/PhysicsImport.h"
 #include "usd/Scene.h"
 
@@ -51,6 +52,26 @@
 #include <set>
 
 namespace usd {
+void DisconnectLightInput(state::Registry &r, state::Entity e, uint32_t offset) {
+    if (!r.all_of<KeptPrims>(e)) return;
+    const auto &light = r.get<const SceneLight>(e);
+    std::string name;
+    const auto match = [&]<auto M>(std::string_view input, auto...) {
+        if (action::detail::FieldOffset<M>() == offset) name = input;
+    };
+    LightFields(light, 1, match);
+    match.template operator()<&SceneLight::Profile>("inputs:shaping:ies:file");
+    match.template operator()<&SceneLight::Map>("inputs:texture:file");
+    match.template operator()<&SceneLight::Mapping>("inputs:texture:format");
+    match.template operator()<&SceneLight::Pole>("poleAxis");
+    if (name.empty()) return;
+    for (const auto &[path, prim] : r.get<const KeptPrims>(e).Prims) {
+        if (prim.Properties.contains(name)) {
+            r.edit<KeptPrims>(e).Prims.at(path).Properties.erase(name);
+            break;
+        }
+    }
+}
 void AssignUVs(const SceneMesh &mesh, std::span<std::string, 4> names) {
     for (const auto &texcoords : mesh.Texcoords) {
         if (!texcoords.Role || std::ranges::contains(names, texcoords.Name)) continue;
@@ -369,9 +390,11 @@ PrimitiveParameters ParametersOf(const Shape &shape) {
     return primitive::Cube{};
 }
 LinkCollection ToLinkCollection(const Link &link, std::span<const state::Entity> objects) {
-    LinkCollection collection{.IncludeRoot = link.IncludeRoot};
-    for (const auto [n, included] : link.Rules) {
-        if (objects[n] != state::Null) collection.Rules.emplace(objects[n], included);
+    LinkCollection collection{.IncludeRoot = link.IncludeRoot, .Expression = link.Expression, .ExplicitOnly = link.ExplicitOnly};
+    for (const auto &[nodes, include] : link.Rules) {
+        std::vector<state::Entity> route;
+        for (auto n : nodes) route.push_back(objects[n]);
+        if (!std::ranges::contains(route, state::Null)) collection.Rules.emplace(std::move(route), include);
     }
     return collection;
 }
@@ -641,6 +664,14 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
             if (first_camera == state::Null && node.Prototype == NoIndex) first_camera = e;
         } else if (const auto *light = std::get_if<Light>(&node.Content)) {
             e = AddLight(r, info, light->Value);
+            if (light->Value.Type == LightType::Dome) r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = 1.f;
+            if (!light->Images.empty() || !light->Profiles.empty()) {
+                LightAssets assets;
+                for (const auto &path : light->Images)
+                    assets.Images.emplace_back(graph::ImportImage(r, loader.Context, path, light->Image).Image, light->ColorSpace);
+                for (const auto &path : light->Profiles) assets.Profiles.push_back(project::AssetReference(r, path).string());
+                r.emplace<LightAssets>(e, std::move(assets));
+            }
         } else if (const auto *instance = std::get_if<Instance>(&node.Content)) {
             ::Instance held;
             if (instance->Sets.empty()) held.Base.Subgraph = subgraphs[instance->Prototype];
@@ -907,18 +938,10 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
     if (scene.DomeLight) {
         const auto &dome = *scene.DomeLight;
         const auto acting = FrameScene(r);
-        ImageLight light{.Rotation = Normalize(ToQuat(dome.Environment)), .Intensity = dome.Intensity, .Source = dome.Color * dome.Intensity};
-        if (!dome.File.empty()) {
-            light.Source = EquirectangularImageLight{graph::ImportImage(r, loader.Context, dome.File, dome.Image).Image, dome.ColorSpace};
-            light.Tint = dome.Color;
-        } else {
-            light.Intensity = 1;
-        }
+        ImageLight light{.Rotation = Normalize(ToQuat(dome.Environment)), .Intensity = dome.Intensity, .Tint = dome.Color};
+        if (!dome.File.empty()) light.Source = LightTexture{graph::ImportImage(r, loader.Context, dome.File, dome.Image).Image, dome.ColorSpace};
         r.emplace_or_replace<ImageLight>(acting, std::move(light));
-        if (dome.ShadowLink == Link{}) r.remove<LightLinks>(acting);
-        else r.emplace_or_replace<LightLinks>(acting, LightLinks{.Shadow = ToLinkCollection(dome.ShadowLink, objects)});
         scene_kept.insert(dome.Kept.Prims.begin(), dome.Kept.Prims.end());
-        ResetImportedEnvironments(r);
         r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = 1.f;
     }
     if (!scene_kept.empty()) {
@@ -1363,7 +1386,7 @@ std::expected<state::Entity, std::string> SelectVariant(state::Registry &r, stat
     for (const auto &[frame, parent] : retained) {
         if (const auto to = moved.find(parent); to != moved.end()) SetParent(r, frame, to->second);
     }
-    Repoint<CameraOptics, RenderOutputs, LightLinks, ObjectMaterialVariants, BoneConstraints, TriggerNodes, CollisionExclusions, PhysicsJoint, ViewCameraState>(r, moved);
+    Repoint<CameraOptics, RenderOutputs, LightAssets, LightLinks, ObjectMaterialVariants, BoneConstraints, TriggerNodes, CollisionExclusions, PhysicsJoint, ViewCameraState>(r, moved);
     const auto current = moved.find(owner);
     return current == moved.end() ? state::Null : current->second;
 }

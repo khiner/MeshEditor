@@ -42,6 +42,10 @@ enum class Expansion : uint8_t {
 };
 // Merge nested collection rules and retain path expressions for collections without named paths.
 struct Membership {
+    const Stage *Owner{};
+    std::string PrimPath;
+    bool ExplicitOnly{};
+    mutable std::string Unsupported;
     std::map<std::string, Expansion, std::less<>> Rules;
     std::vector<std::string> Expressions;
 };

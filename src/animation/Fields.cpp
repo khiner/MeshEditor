@@ -84,7 +84,8 @@ bool ReadField(const state::Registry &r, state::Entity e, const ChannelTarget &t
     if (target.Kind == ValueKind::Double || out.size() != target.Count) return false;
     const auto *field = FieldData(r, e, target);
     if (!field) return false;
-    if (target.Kind == ValueKind::Bool) out.front() = *reinterpret_cast<const uint32_t *>(field) != 0;
+    if (target.Kind == ValueKind::Choice) out.front() = float(*reinterpret_cast<const uint32_t *>(field));
+    else if (target.Kind == ValueKind::Bool) out.front() = *reinterpret_cast<const uint32_t *>(field) != 0;
     else std::memcpy(out.data(), field, out.size_bytes());
     return true;
 }
@@ -116,8 +117,9 @@ struct FieldSample {
             value = sample;
         }
         if (value.size() != ch.Target.Count) return {};
-        if (ch.Target.Kind != ValueKind::Bool) return std::as_bytes(value);
-        Flag = value.front() != 0;
+        if (ch.Target.Kind == ValueKind::Choice) Flag = uint32_t(value.front());
+        else if (ch.Target.Kind == ValueKind::Bool) Flag = value.front() != 0;
+        else return std::as_bytes(value);
         return std::as_bytes(std::span{&Flag, 1});
     }
 };

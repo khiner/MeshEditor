@@ -193,6 +193,7 @@ mesheditor_library(MeshEditorRender
     src/render/SceneUpdates.cpp
     src/render/Image.cpp
     src/render/Textures.cpp
+    src/render/Photometry.cpp
     src/render/ViewportSubmission.cpp
     src/selection/SelectionGpu.cpp
     src/selection/SelectionState.cpp

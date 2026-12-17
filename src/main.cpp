@@ -1799,8 +1799,8 @@ CaptureDriver BeginCaptureSession(state::Registry &r, const CaptureRequest &capt
     // Reset a playing document to its starting frame because capture starts playback after recording begins.
     if (driver.Presenting() && r.get<const TimelinePlayback>(state::Document).Playing) Perform(r, action::timeline::CancelPlay{});
     // Preserve the editor view for benchmark frames and screenshots.
-    if (driver.Presenting() && capture.BenchFrames == 0) Perform(r, action::timeline::EnterPresentation{});
     const auto viewport = FirstViewport(r);
+    if (driver.Presenting() && capture.BenchFrames == 0) Perform(r, action::timeline::EnterPresentation{capture.Shading.has_value() || ExactOutput(r, viewport)});
     const auto apply = [&]<auto group, auto... fields>(const auto &settings) {
         (Perform(r, action::UpdateOf<group, fields>(viewport, settings.*fields)), ...);
     };

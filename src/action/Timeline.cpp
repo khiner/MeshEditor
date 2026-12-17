@@ -1,6 +1,8 @@
 #include "action/Timeline.h"
 #include "Variant.h"
+#include "animation/Keying.h"
 #include "render/LightComponents.h"
+#include "render/SceneUpdates.h"
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionState.h"
@@ -20,10 +22,19 @@ int WrapFrame(int frame, const TimelineRange &range) {
 
 void Apply(state::Registry &r, const Action &action) {
     // Present the scene next frame with authored lighting when available.
-    const auto enter_presentation = [&] {
+    const auto enter_presentation = [&](EnterPresentation request) {
         const auto scene = FrameScene(r);
-        const bool explicit_ibl = r.all_of<ImageLight>(scene);
-        const bool scene_lights = std::ranges::any_of(r.view<const SceneLight>(), [&](state::Entity e) { return InScene(r, e, scene); });
+        const auto &range = r.get<const TimelineRange>(state::Document);
+        const auto start = ::animation::FrameSeconds(r, range.StartFrame), end = ::animation::FrameSeconds(r, range.EndFrame);
+        bool explicit_ibl = r.all_of<ImageLight>(scene), scene_lights = false;
+        for (const auto &[e, light] : r.view<const SceneLight>().each()) {
+            if (!InScene(r, e, scene) || (!request.ExplicitShading && !VisibleDuring(r, e, start, end))) continue;
+            if (light.Type == LightType::Dome) {
+                explicit_ibl = true;
+                break;
+            }
+            scene_lights = true;
+        }
         const auto lighting = explicit_ibl ? PresentationLighting::SceneImageLight :
             scene_lights                   ? PresentationLighting::SceneLights :
                                              PresentationLighting::MaterialPreview;
@@ -39,7 +50,7 @@ void Apply(state::Registry &r, const Action &action) {
     };
     std::visit(
         overloaded{
-            [&](EnterPresentation) { enter_presentation(); },
+            enter_presentation,
             [&](const TogglePlay &a) {
                 r.patch<TimelinePlayback>(state::Document, [&](auto &p) {
                     p.Playing = !p.Playing;

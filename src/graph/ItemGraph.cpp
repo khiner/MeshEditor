@@ -208,12 +208,19 @@ void Apply(state::Registry &r, const DeleteItems &a) {
                     const auto reads = [&](const auto &image) { return image.second.ImageEntity == e; };
                     if (std::ranges::any_of(r.get<const Op>(op).Images, reads)) r.patch<Op>(op, [&](Op &edited) { std::erase_if(edited.Images, reads); });
                 }
+                // Preserve animation indices when the referenced image is removed.
+                for (const auto &[owner, assets] : r.view<const LightAssets>(state::Stored).each())
+                    if (std::ranges::contains(assets.Images, e, &LightTexture::ImageEntity))
+                        r.patch<LightAssets>(owner, [&](auto &refs) {
+                            for (auto &image : refs.Images)
+                                if (image.ImageEntity == e) image.ImageEntity = state::Null;
+                        });
                 for (const auto scene : SortedEntities(r.view<const ImageLight>())) {
                     auto light = r.get<const ImageLight>(scene);
                     if (auto *prefiltered = std::get_if<PrefilteredImageLight>(&light.Source)) {
                         for (auto &faces : prefiltered->SpecularImagesByMip) std::ranges::replace(faces, e, state::Null);
-                    } else if (auto *equirectangular = std::get_if<EquirectangularImageLight>(&light.Source); equirectangular && equirectangular->ImageEntity == e) {
-                        equirectangular->ImageEntity = state::Null;
+                    } else if (auto *texture = std::get_if<LightTexture>(&light.Source); texture && texture->ImageEntity == e) {
+                        light.Source = std::monostate{};
                     }
                     if (light != r.get<const ImageLight>(scene)) r.replace<ImageLight>(scene, std::move(light));
                 }

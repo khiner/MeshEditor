@@ -22,10 +22,6 @@ struct SetLightType {
     LightType Type;
     Target Target{OnActive{}};
 };
-struct SetSpotCone {
-    float OuterAngle, Blend;
-    Target Target{OnActive{}};
-};
 // Preserve view size at the distance to the origin when switching projection.
 struct SetProjection {
     bool Orthographic;
@@ -91,6 +87,7 @@ struct AddCamera {
 };
 struct AddLight {
     std::unique_ptr<ObjectCreateInfo> Info;
+    LightType Type{LightType::Point};
 };
 struct AddMeshPrimitive {
     PrimitiveParameters Parameters;
@@ -138,7 +135,7 @@ using Action = std::variant<
     SetMaterialSlotSelection, SetMaterialAssignment,
     AddMaterial, AddImage,
     UpdateMaterial<float>, UpdateMaterial<vec2>, UpdateMaterial<vec3>, UpdateMaterial<vec4>, UpdateMaterial<uint16_t>, UpdateMaterial<uint32_t>, UpdateMaterial<MaterialAlphaMode>, UpdateMaterial<ThicknessShape>, UpdateMaterial<SurfaceModel>, UpdateMaterial<ColorChannel>,
-    SetLightType, SetSpotCone, SetProjection, EditPlanes, AddOutput, EditOutput, SetActiveOutput>;
+    SetLightType, SetProjection, EditPlanes, AddOutput, EditOutput, SetActiveOutput>;
 
 void Apply(state::Registry &, const Action &);
 // Copy both geometry graph and drawn record.

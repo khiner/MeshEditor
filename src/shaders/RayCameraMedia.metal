@@ -40,5 +40,5 @@ kernel void RayCameraMedia(
             r.min_distance = nextafter(hit.distance, INFINITY);
         }
     }
-    *reinterpret_cast<device RayMediumState *>(environment + RayEnvironmentCount) = media;
+    *reinterpret_cast<device RayMediumState *>(environment) = media;
 }

@@ -19,10 +19,17 @@
 #include "timeline/Timeline.h"
 #include "timeline/TimelineTheme.h"
 #include "ui/InterfaceTheme.h"
+#include "usd/LightFields.h"
 #include "viewport/InteractionComponents.h"
 #include "viewport/ViewportInteractionState.h"
 
 namespace action {
+template<> struct UpdateTraits<SceneLight> : ComponentUpdateTraits<SceneLight> {
+    static void Write(state::Registry &r, state::Entity e, uint16_t offset, const void *src, size_t size) {
+        usd::DisconnectLightInput(r, e, offset);
+        ComponentUpdateTraits<SceneLight>::Write(r, e, offset, src, size);
+    }
+};
 namespace {
 struct UpdateEntry {
     state::TypeKey Key;

@@ -8,6 +8,7 @@
 constant bool TiledLights [[function_constant(uint(PbrFeature::TiledLights))]];
 constant bool EnableSceneLights [[function_constant(uint(PbrFeature::SceneLights))]];
 constant bool EnableAreaLights [[function_constant(uint(PbrFeature::AreaLights))]];
+constant bool EmitterSampling [[function_constant(uint(PbrFeature::EmitterSampling))]];
 constant bool EnableLightLinks [[function_constant(uint(PbrFeature::LightLinks))]];
 constant bool EnableShadows [[function_constant(uint(PbrFeature::Shadows))]];
 constant bool FilterShadows [[function_constant(uint(PbrFeature::FilteredShadows))]];
@@ -104,7 +105,6 @@ struct PbrContext {
     }
 
     // The link cell bit of the surface's instance, or zero outside every link cell.
-    uint LinkCell() const { return InstanceSlot == InvalidOffset ? 0u : BindlessBuffer(uint, S.B, S.View.InstanceLinkSlot)[InstanceSlot]; }
 
     float3 ViewDirection() const { return Secondary ? Outgoing : normalize(TowardViewer(S.View, In.WorldPosition)); }
 

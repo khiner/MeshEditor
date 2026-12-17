@@ -31,11 +31,11 @@ inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view
     if (shadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(view)) shadow_noise = ctx.LightLut.read(NoisePixel(view, uint2(ctx.In.Position.xy)), 0u).xy;
     uint rng = 0u;
     float3 direct(0), shadowed(0), unshadowed(0);
-    ForEachLight(scene, view, ctx, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
+    ForEachLight(scene, view, ctx, cl, ctx.LightLut, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
         float3 visibility(1);
-        bool sampled_light = false;
+        bool sampled_light = record.Source.Sampled != 0;
         if (shadows && !LightVisibility(scene, ctx, rays, cl, record, light, rng, true, shadow_noise, sample, visibility, sampled_light)) return;
-        const PbrLightColor l = ReflectLight(cl, light, area, ctx.LightLut, true);
+        const PbrLightColor l = ReflectLight(cl, light, area, ctx.LightLut, true, record.Source.Diffuse, record.Source.Specular);
         const float3 reflected = l.Diffuse + l.Glossy;
         if (filter && sampled_light) {
             unshadowed += reflected;
@@ -100,6 +100,7 @@ fragment FilteredSurface PbrVisibilityFilteredFragment(VISIBILITY_FRAGMENT_ARGS,
     const float2 encoded = EncodeRayNormal(normal);
     const float weight = view.ShadowSampleWeight;
     const float3 mean = weight > 0.0f ? shadowed.rgb + (sampled.Shadowed - shadowed.rgb) * weight : shadowed.rgb;
+    if (view.SampleLighting) return {color + float4(mean, 0), float4(mean, 0), float4(0)};
     return {color, float4(mean, encoded.x), float4(sampled.Unshadowed, encoded.y)};
 }
 

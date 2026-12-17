@@ -4,6 +4,7 @@
 #include "animation/Fields.h"
 #include "state/Registry.h"
 #include "timeline/Timeline.h"
+#include "usd/LightFields.h"
 
 #include <cmath>
 
@@ -129,6 +130,7 @@ void InsertKeys(state::Registry &r, std::span<const KeyTarget> keys, double seco
         if (key.Target.Kind == ValueKind::Double || (op && op->Precision == OpPrecision::Double)) SetKey(*channel, seconds, sample, channel->Wide);
         else if (op) SetKey(*channel, seconds, sample, channel->Values);
         else SetKey(*channel, seconds, value, channel->Values);
+        if (key.Target.Component == state::Key<SceneLight>()) usd::DisconnectLightInput(r, key.Entity, key.Target.Offset);
         if (key.Target.Component == state::Key<PosedLocal>()) ClearOpEdit(r, key.Entity, key.Target.Offset);
     }
     if (owner != state::Null) r.patch<AnimationClips>(owner);

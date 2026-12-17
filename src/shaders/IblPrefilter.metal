@@ -27,7 +27,19 @@ kernel void EquirectToCubemapKernel(
     const float lat = asin(clamp(dir.y, -1.0f, 1.0f)) / PI + 0.5f;
 
     // Equirect images put V=0 at the north pole, and lat 0 is the south pole.
-    const float4 color = equirect_map.sample(equirect_sampler, float2(lon, 1.0f - lat), level(0.0f));
+    float2 st(lon, 1 - lat);
+    if (pc.Mapping == 2 || pc.Mapping == 3) {
+        const float radius = pc.Mapping == 2 ? sqrt((1 - dir.x) * .5f) : acos(clamp(dir.x, -1.f, 1.f)) / PI;
+        st = .5f + .5f * radius * float2(-dir.z, -dir.y) / max(length(dir.yz), 1.e-8f);
+    } else if (pc.Mapping == 4) {
+        // Vertical cross with +Z at the center and -Z folded under the bottom.
+        const float3 v(-dir.z, dir.y, dir.x), a = abs(v);
+        if (a.x >= a.y && a.x >= a.z) st = float2(v.x > 0 ? 2.5f : .5f, 1.5f) + .5f * float2(v.x > 0 ? -v.z : v.z, -v.y) / a.x;
+        else if (a.y >= a.z) st = float2(1.5f, v.y > 0 ? .5f : 2.5f) + .5f * float2(v.x, v.y > 0 ? v.z : -v.z) / a.y;
+        else st = float2(1.5f, v.z > 0 ? 1.5f : 3.5f) + .5f * float2(v.x, v.z > 0 ? -v.y : v.y) / a.z;
+        st /= float2(3, 4);
+    }
+    const float4 color = equirect_map.sample(equirect_sampler, st, level(0.0f));
     // Clamp inputs to the largest finite half for filtered cubemaps.
     cube_face.write(min(color, 65504.0f), uint2(px), face);
 }

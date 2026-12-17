@@ -285,79 +285,144 @@ bool PoseBones(state::Registry &r, state::Entity arm_obj_entity, bool edit_mode)
     return changed;
 }
 
-// Group instances by identical sets of excluding links, with one mask bit per group above the plain and volume bits.
-// Light links exclude surfaces from illumination and shadow links exclude them from shadow tests.
-struct LinkCells {
-    std::vector<uint32_t> Slots; // Cell bit per slot, empty without exclusions
-    uint32_t EnvironmentShadowCells{};
-    std::vector<std::string> Unlinked; // Treat links beyond capacity as unlinked
-};
-constexpr uint32_t FirstLinkCellBit{2}, LinkCellCapacity{30};
+// Encode exceptions to the root rule once for every distinct set of targets.
+// Offset zero includes every slot. InvalidOffset includes none.
+struct LightGroups {
+    const state::Registry &R;
+    uint32_t Slots;
+    std::vector<uint32_t> Words;
+    std::map<std::tuple<bool, bool, std::map<state::Entity, bool>>, uint32_t> Groups;
+    std::vector<uint32_t> Exceptions;
 
-// Light and shadow records use light order.
-LinkCells LinkCellsOf(const state::Registry &r, state::Entity scene, std::span<const state::Entity> lights, std::span<LightRecord> records, uint32_t slot_count) {
-    struct Link {
-        const LinkCollection *Collection;
-        uint32_t Light; // Light index or light count for the environment
-        bool Shadow;
-    };
-    std::vector<Link> links;
-    for (uint32_t i = 0; i < lights.size(); ++i) {
-        if (const auto *of = r.try_get<const LightLinks>(lights[i])) {
-            if (of->Light != LinkCollection{}) links.push_back({&of->Light, i, false});
-            if (!of->Shadow.IncludeRoot && std::ranges::none_of(of->Shadow.Rules, [](const auto &rule) { return rule.second; })) records[i].ShadowCells = ~0u;
-            else if (of->Shadow != LinkCollection{}) links.push_back({&of->Shadow, i, true});
-        }
-    }
-    if (const auto *of = r.try_get<const LightLinks>(scene); of && of->Shadow != LinkCollection{}) links.push_back({&of->Shadow, uint32_t(lights.size()), true});
-    LinkCells cells;
-    if (links.empty()) return cells;
-
-    std::vector<state::Entity> objects(slot_count, state::Null);
-    for (const auto [e, render] : r.view<const RenderInstance>().each()) {
-        if (render.BufferIndex < slot_count) objects[render.BufferIndex] = e;
-    }
-    // Preserve link order within each slot.
-    std::vector<std::vector<uint32_t>> signatures(slot_count);
-    for (uint32_t l = 0; l < links.size(); ++l) {
-        const auto &collection = *links[l].Collection;
-        auto next = signatures;
-        for (uint32_t slot = 0; slot < slot_count; ++slot) {
-            bool included = collection.IncludeRoot;
-            for (auto e = objects[slot]; e != state::Null; e = ParentOrNull(r, e)) {
-                if (const auto rule = collection.Rules.find(e); rule != collection.Rules.end()) {
-                    included = rule->second;
+    uint32_t Add(state::Entity owner, const LinkCollection &collection) {
+        const auto all = collection.IncludeRoot;
+        const auto fallback = all ? 0u : InvalidOffset;
+        if (collection.Rules.empty()) return fallback;
+        const auto placement = PlacedAtOf(R, owner);
+        std::map<state::Entity, bool> rules;
+        for (const auto &[route, include] : collection.Rules) {
+            auto current = route.front();
+            if (placement) current = PlacedFor(R, placement->Owner, current, placement->Placement, placement->Placed->Nodes[placement->Node].Placer);
+            for (auto source : std::span{route}.subspan(1)) {
+                const auto at = PlacedAtOf(R, current);
+                current = at ? PlacedFor(R, at->Owner, source, at->Placement, at->Node) : PlacedFor(R, current, source);
+                if (current == source) {
+                    current = state::Null;
                     break;
                 }
             }
-            if (objects[slot] != state::Null && !included) next[slot].push_back(l);
+            if (current != state::Null) rules[current] = include;
         }
-        std::set<std::vector<uint32_t>> distinct;
-        for (const auto &signature : next) {
-            if (!signature.empty()) distinct.insert(signature);
+        const auto [it, fresh] = Groups.try_emplace(std::tuple{all, collection.ExplicitOnly, std::move(rules)}, fallback);
+        auto &offset = it->second;
+        if (!fresh) return offset;
+        const auto &targets = std::get<2>(it->first);
+        Exceptions.clear();
+        const auto visit = [&](this const auto &self, state::Entity e) -> void {
+            if (const auto *instance = R.try_get<const RenderInstance>(e); instance && instance->BufferIndex < Slots)
+                Exceptions.push_back(instance->BufferIndex);
+            if (collection.ExplicitOnly) return;
+            const auto child = [&](state::Entity c) { if (!targets.contains(c)) self(c); };
+            for (auto c : Children{&R, e}) child(c);
+            ForEachPlacedRoot(R, e, child);
+        };
+        for (const auto &[e, include] : targets)
+            if (include != all && R.valid(e)) visit(e);
+        if (Exceptions.empty()) return offset;
+        SortUnique(Exceptions);
+        if (Words.empty()) Words.push_back(0);
+        offset = uint32_t(Words.size());
+        Words.push_back(0);
+        for (const auto slot : Exceptions) {
+            if (Words.back() == slot && Words.size() > offset + 1u) Words.back()++;
+            else Words.insert(Words.end(), {slot, slot + 1u});
         }
-        if (distinct.size() > LinkCellCapacity) {
-            const auto &link = links[l];
-            const auto owner = link.Light == lights.size() ? std::format("the image light of scene '{}'", GetName(r, scene)) : std::format("light '{}'", GetName(r, lights[link.Light]));
-            cells.Unlinked.push_back(std::format("the {} link of {}", link.Shadow ? "shadow" : "light", owner));
-            continue;
+        const auto count = uint32_t(Words.size()) - offset - 1u;
+        if (count <= (Slots + 31u) / 32u) Words[offset] = count * 2u + uint32_t(all);
+        else {
+            Words.resize(offset + 1u);
+            Words.resize(Words.size() + (Slots + 31u) / 32u, all ? ~0u : 0u);
+            for (const auto slot : Exceptions) Words[offset + 1u + slot / 32u] ^= 1u << (slot % 32u);
         }
-        signatures = std::move(next);
+        return offset;
     }
-    std::map<std::vector<uint32_t>, uint32_t> bits;
-    cells.Slots.assign(slot_count, 0u);
-    for (uint32_t slot = 0; slot < slot_count; ++slot) {
-        if (!signatures[slot].empty()) cells.Slots[slot] = bits.try_emplace(signatures[slot], 1u << (FirstLinkCellBit + uint32_t(bits.size()))).first->second;
+};
+
+LightSource LightParameters(state::Registry &r, state::Entity e) {
+    const auto &light = r.get<const SceneLight>(e);
+    const auto type = light.Type;
+    const bool cone = light.HasCone();
+    const bool shaped = cone || light.Focus > 0 || light.Profile || light.Map;
+    const float radius = light.Ideal ? 0 : std::max(0.f, light.Radius);
+    const bool sampled = IsAreaLight(type) ? shaped : type == LightType::Directional ? light.AngularDiameter > 0 :
+                                                                                       type == LightType::Cylinder || type == LightType::Dome || radius > 0;
+    LightSource result{
+        .Range = light.Range,
+        .Color = light.Tint(),
+        .Intensity = light.Gain(),
+        .InnerConeCos = std::cos(light.InnerAngle()),
+        .OuterConeCos = std::cos(light.OuterConeAngle),
+        .Type = type,
+        .Size = type == LightType::Cylinder ? vec2{light.Length, radius} : light.Dimensions(),
+        .ShadowSize = type == LightType::Directional ? numeric::Radians(std::clamp(light.AngularDiameter, 0.f, 360.f) * .5f) : radius,
+        .Diffuse = light.Diffuse,
+        .Specular = light.Specular,
+        .Focus = light.Focus,
+        .ConeAngle = light.OuterConeAngle,
+        .Softness = light.Softness,
+        .FocusTint = light.FocusTint,
+        .Normalize = light.Normalize,
+        .Shadows = light.Shadows,
+        .Sampled = sampled,
+        .Cone = cone ? light.SmoothCone ? 2u : 1u : 0u,
+        .Shadow = {light.ShadowColor, light.ShadowDistance, light.Falloff, light.FalloffGamma},
+        .Pole = uint32_t(light.Pole),
+        .AngleScale = light.AngleScale,
+    };
+    if (light.Map || light.Profile) {
+        const auto error = ResolveLightAssets(r, PlacedSource(r, e), light, result);
+        if (!error.empty()) action::Fail(r, error);
     }
-    if (bits.empty()) cells.Slots.clear();
-    for (const auto &[signature, bit] : bits) {
-        for (const auto l : signature) {
-            const auto &link = links[l];
-            if (link.Light == lights.size()) cells.EnvironmentShadowCells |= bit;
-            else (link.Shadow ? records[link.Light].ShadowCells : records[link.Light].LightCells) |= bit;
+    return result;
+}
+
+void LayoutLights(state::Registry &r, GpuBuffers &buffers) {
+    auto &indices = buffers.LightIndices;
+    indices.clear();
+    auto lights = SortedEntities(r.view<const SceneLight, const ObjectGeometry, const RenderInstance>());
+    const auto source = [&](state::Entity e) { return r.stores<SceneLight>(e) ? e : r.BaseOf(e); };
+    for (auto e : lights) indices.try_emplace(source(e), uint32_t(indices.size()));
+    auto values = buffers.LightSources.SetCount<LightSource>(uint32_t(indices.size()));
+    for (const auto &[e, i] : indices) values[i] = LightParameters(r, e);
+    // Partition once for every viewport. Group membership uses global instance slots.
+    std::stable_partition(lights.begin(), lights.end(), [&](auto e) { return r.get<const SceneLight>(e).Type != LightType::Dome; });
+    LightGroups groups{r, buffers.Instances.TransformBuffer.Count<Affine>()};
+    uint32_t count = 0;
+    for (auto scene : SortedEntities(r.view<const SceneBuffers>())) {
+        auto &shown = r.edit<SceneBuffers>(scene);
+        auto bindings = buffers.LightBindings.SetCount<LightBinding>(count + uint32_t(lights.size()));
+        shown.Lights.Offset = count;
+        shown.DomeStart = 0;
+        shown.HasDome = false;
+        for (auto e : lights) {
+            if (!InScene(r, e, scene)) continue;
+            const auto index = indices.at(source(e));
+            const bool dome = values[index].Type == LightType::Dome;
+            shown.HasDome |= dome;
+            const auto slot = r.get<const RenderInstance>(e).BufferIndex;
+            if (slot == InvalidOffset || PlacedHidden(r, e)) continue;
+            if (!dome) ++shown.DomeStart;
+            auto &binding = bindings[count++];
+            binding = {slot, index};
+            if (const auto *links = r.try_get<const LightLinks>(PlacedSource(r, e))) {
+                binding.Receivers = groups.Add(e, links->Light);
+                binding.Casters = groups.Add(e, links->Shadow);
+            }
         }
+        shown.Lights.Count = count - shown.Lights.Offset;
     }
-    return cells;
+    buffers.LightBindings.SetUsedSize(count * sizeof(LightBinding));
+    std::ranges::copy(groups.Words, buffers.LightGroups.SetCount<uint32_t>(uint32_t(groups.Words.size())).begin());
 }
 
 } // namespace
@@ -380,7 +445,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     auto &meshes = r.Resources.get<MeshStore>();
     auto &render = meshes.Render();
     auto &textures = r.Resources.get<TextureStore>();
-    auto &environments = r.Resources.get<EnvironmentStore>();
     const auto &selection_changes = r.Resources.get<const SelectionChanges>();
     const auto &viewport_changes = r.Resources.get<const ViewportChanges>();
     const auto &scene_changes = r.Resources.get<const SceneChanges>();
@@ -573,17 +637,6 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         request();
     }
 
-    if (owns_shading && !render_changes.SceneLighting.empty()) ReleaseOrphanEnvironments(r);
-    // Cache each image light source once, including failures that produce an empty world.
-    for (const auto scene : r.view<const SceneBuffers, const ImageLight>()) {
-        if (!owns_shading) break;
-        const auto &source = r.get<const ImageLight>(scene).Source;
-        if (std::ranges::contains(environments.Imported, source, [](const auto &entry) -> const ImageLightSource & { return entry.first; })) continue;
-        request();
-        auto environment = MaterializeImageLight(r, source);
-        if (!environment) action::Fail(r, std::format("Cannot load the image light: {}", environment.error()));
-        environments.Imported.emplace_back(source, environment ? std::optional{std::move(*environment)} : std::nullopt);
-    }
     if (!selection_editing) ApplyPendingRequests(r);
     // Evaluate changed poses, including new placements, before synchronizing render state.
     animation::EvaluateOwners(r, eval_seconds, false, false);
@@ -690,48 +743,36 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         request();
     }
 
-    if (scenes_changed || sync.SlotsChanged ||
-        AnyChanged(render_changes.SceneLight, render_changes.InstanceVisibility, render_changes.InstanceDestroyed, scene_changes.Hierarchy, scene_changes.Membership)) {
-        const auto light_entities = SortedEntities(r.view<const SceneLight, const ObjectGeometry, const RenderInstance>());
-        const auto same_shape = [](const LightRecord &a, const LightRecord &b) {
-            return a.Type == b.Type && a.Size == b.Size && a.Range == b.Range && a.InnerConeCos == b.InnerConeCos && a.OuterConeCos == b.OuterConeCos;
-        };
-        std::vector<LightRecord> records;
-        std::vector<state::Entity> drawn;
-        const auto slot_count = buffers.Instances.TransformBuffer.Count<Affine>();
-        for (const auto scene : r.view<const SceneBuffers>()) {
-            records.clear();
-            drawn.clear();
-            for (const auto entity : light_entities) {
-                const auto slot = r.get<const RenderInstance>(entity).BufferIndex;
-                if (slot == UINT32_MAX || HiddenIn(r, entity, scene)) continue;
-                drawn.push_back(entity);
-                const auto &light = r.get<const SceneLight>(entity);
-                records.push_back({
-                    .TransformSlotOffset = {buffers.Instances.TransformBuffer.Slot, slot},
-                    .Range = light.Range,
-                    .Color = light.Color,
-                    .Intensity = light.Intensity,
-                    .InnerConeCos = std::cos(light.InnerConeAngle),
-                    .OuterConeCos = std::cos(light.OuterConeAngle),
-                    .Type = light.Type,
-                    .Size = light.Size,
-                    .ShadowSize = light.Type == LightType::Directional ? numeric::Radians(std::clamp(light.AngularDiameter, 0.f, 360.f) * 0.5f) : light.Radius,
-                });
-            }
-            auto cells = LinkCellsOf(r, scene, drawn, records, slot_count);
-            auto &shown = r.edit<SceneBuffers>(scene);
-            if (!std::ranges::equal(shown.Lights.GetSpan<LightRecord>(), records, same_shape)) scene_state.OverlayJobsDirty = true;
-            std::ranges::copy(records, shown.Lights.SetCount<LightRecord>(uint32_t(records.size())).begin());
-            std::ranges::copy(cells.Slots, shown.Links.SetCount<uint32_t>(uint32_t(cells.Slots.size())).begin());
-            shown.EnvironmentShadowCells = cells.EnvironmentShadowCells;
-            if (cells.Unlinked != shown.UnlinkedCollections) {
-                for (const auto &link : cells.Unlinked) action::Warn(r, std::format("{} takes no link cell, since a scene holds at most {} distinct sets of linked objects. It acts as if it linked every object.", link, LinkCellCapacity));
-                shown.UnlinkedCollections = std::move(cells.Unlinked);
-            }
+    if (owns_shading && (scenes_changed || !render_changes.SceneLighting.empty())) {
+        if (!render_changes.SceneLighting.empty()) ReleaseOrphanEnvironments(r);
+        for (const auto scene : r.view<const SceneBuffers, const ImageLight>()) {
+            std::string error;
+            ResolveEnvironment(r, r.get<const ImageLight>(scene).Source, error);
+            if (!error.empty()) action::Fail(r, std::format("Cannot load the image light: {}", error));
         }
-        request();
     }
+    bool layout = scenes_changed || sync.SlotsChanged || AnyChanged(render_changes.LightLayout, render_changes.InstanceVisibility, render_changes.InstanceDestroyed, scene_changes.Hierarchy, scene_changes.Membership);
+    if (!layout) {
+        for (auto e : render_changes.SceneLight) {
+            const auto it = buffers.LightIndices.find(e);
+            if (it == buffers.LightIndices.end()) continue;
+            auto &old = buffers.LightSources.GetMutableSpan<LightSource>({it->second, 1}).front();
+            // Only a move across the dome boundary changes the binding order.
+            if ((old.Type == LightType::Dome) != (r.get<const SceneLight>(e).Type == LightType::Dome)) {
+                layout = true;
+                break;
+            }
+            const auto next = LightParameters(r, e);
+            scene_state.OverlayJobsDirty |= old.Type != next.Type || old.Size != next.Size || old.Range != next.Range || old.InnerConeCos != next.InnerConeCos || old.OuterConeCos != next.OuterConeCos || old.ShadowSize != next.ShadowSize;
+            old = next;
+        }
+    }
+    if (layout) {
+        LayoutLights(r, buffers);
+        scene_state.OverlayJobsDirty = true;
+    }
+    if (layout || !render_changes.SceneLight.empty()) request();
+    FinishEnvironments(r);
 
     if (!viewport_changes.TransformEnd.empty() && r.get<const Interaction>(state::Document).Mode == InteractionMode::Edit && FindArmatureObject(r, FindActiveEntity(r)) == state::Null) {
         r.remove<PendingTransform>(state::Document);
@@ -1285,9 +1326,10 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     render.ObjectMaterials.bind(r).on<ObjectMaterialVariants>(On::Create | On::Update | On::Destroy);
     render.ActiveMaterialVariant.bind(r).on<MaterialVariants>(On::Create | On::Update);
     render.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy).on<Material>(On::Destroy).on<graph::Op>(On::Create | On::Update | On::Destroy);
-    render.SceneLight.bind(r).on<SceneLight>(On::Create | On::Update).on<LightLinks>(On::Create | On::Update | On::Destroy).on<RenderInstance>(On::Create).on<Hidden>(On::Destroy);
+    render.SceneLight.bind(r).on<SceneLight>(On::Update).on<LightAssets>(On::Create | On::Update | On::Destroy);
+    render.LightLayout.bind(r).on<SceneLight>(On::Create | On::Destroy).on<LightLinks>(On::Create | On::Update | On::Destroy).on<RenderInstance>(On::Create).on<Hidden>(On::Destroy);
     render.MorphWeights.bind(r);
-    render.SceneLighting.bind(r).on<ImageLight>(On::Create | On::Update);
+    render.SceneLighting.bind(r).on<ImageLight>(On::Create | On::Update | On::Destroy).on<LightAssets>(On::Create | On::Update | On::Destroy);
     render.CameraLens.bind(r).on<CameraOptics>(On::Create | On::Update).on<CameraPlanes>(On::Create | On::Update | On::Destroy).on<RenderOutputs>(On::Create | On::Update | On::Destroy);
     auto &view = r.Resources.emplace<ViewportChanges>();
     view.InteractionMode.bind(r).on<Interaction>(On::Create | On::Update);

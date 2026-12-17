@@ -216,7 +216,7 @@ void BuildChunk(state::Registry &r, mtl::ComputeChain &chain, std::span<MeshletB
         if (!source.Owner) gathered_work.push_back(materials);
         if (uint64_t(n) * work.Endpoints > UINT32_MAX) throw std::length_error("Meshlet output exceeds arena address space.");
         const MeshletBuildJob job{
-            .Mesh = BuildMeshRecord(buffers, meshes, mb.StoreId),
+            .Mesh = BuildMeshRecord(meshes, mb.StoreId),
             .Topology = source.Topology,
             .ElementCount = n,
             .PrimitiveCount = source.Owner && n ? 1u : 0u,

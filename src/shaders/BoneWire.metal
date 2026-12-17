@@ -14,7 +14,7 @@ inline BoneLineVertex DiscardedEdge() {
 }
 
 inline BoneLineVertex BoneWireMeshVertexAt(const thread Scene &scene, DrawData draw, uint vertex_id) {
-    const Affine world = scene.Models(draw.ModelSlot)[draw.FirstInstance];
+    const Affine world = scene.Model(draw.FirstInstance);
     const float4x4 M = ToMatrix(world);
 
     const float3x3 VR = scene.View.ViewRotation.Unpack();

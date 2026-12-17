@@ -25,6 +25,7 @@
 #include "render/RenderSchema.h"
 #include "render/VertexBoundsStore.h"
 
+#include <map>
 struct RayGeometryCache;
 
 // EEVEE lookup tables from res/eevee/utility.bin
@@ -44,11 +45,16 @@ struct SceneBuffers {
     // Store one state byte per instance slot with the hidden bit set outside the scene.
     // Use zero for unused slots.
     mtl::Buffer States;
-    mtl::Buffer Lights;
-    // The link cell bit of each instance slot, empty when no light of the scene has a link.
-    mtl::Buffer Links;
-    uint32_t EnvironmentShadowCells{}; // The link cells the environment's shadow link excludes
-    std::vector<std::string> UnlinkedCollections; // The links past the cell capacity, which act as if unlinked
+    // This scene's range in the shared binding buffer, with dome lights last.
+    Range Lights;
+    uint32_t DomeStart{};
+    bool HasDome{};
+
+    Range VisibleLights(bool lights, bool world) const {
+        const auto start = lights ? 0u : DomeStart;
+        return {Lights.Offset + start, (world ? Lights.Count : DomeStart) - start};
+    }
+
     // Compute PbrFeature bits from records and computed inputs of visible materials.
     // Include Patterns for any visible material with computed inputs.
     PbrFeatureMask MaterialFeatures{};
@@ -110,6 +116,8 @@ struct GpuBuffers {
     BufferArena<mat4> ArmatureDeformBuffer{Ctx};
     BufferArena<float> MorphWeightBuffer{Ctx};
     InstanceArena Instances;
+    mtl::Buffer LightSources{Ctx, sizeof(LightSource)}, LightBindings{Ctx, sizeof(LightBinding)}, LightGroups{Ctx, 0};
+    std::map<state::Entity, uint32_t> LightIndices;
     BufferArena<uint32_t> InstanceMaterials{Ctx};
     // Scenes with SceneBuffers at the previous sync
     uint32_t ShownSceneCount{};
@@ -161,21 +169,16 @@ struct GpuBuffers {
     );
 
     struct RenderPose {
-        RenderPose(mtl::BufferContext &ctx)
-            : Transforms(ctx, 0),
-              ArmatureDeform(ctx, 0),
-              MorphWeights(ctx, 0) {}
+        std::shared_ptr<mtl::Buffer> Transforms, ArmatureDeform, MorphWeights, Materials, Sources, Lights, Links;
+        bool operator==(const RenderPose &) const = default;
 
-        mtl::Buffer Transforms, ArmatureDeform, MorphWeights;
-        std::shared_ptr<mtl::Buffer> Materials;
-        std::vector<std::pair<state::Entity, mtl::Buffer>> Lights;
-
-        const mtl::Buffer &LightsOf(state::Entity scene) const { return std::ranges::find(Lights, scene, &std::pair<state::Entity, mtl::Buffer>::first)->second; }
-        void ApplyTo(::SceneViewUBO &view, state::Entity scene) const {
-            view.ModelSlotOverride = Transforms.Slot;
-            view.ArmatureDeformSlot = ArmatureDeform.Slot;
-            view.MorphWeightsSlot = MorphWeights.Slot;
-            view.LightSlot = LightsOf(scene).Slot;
+        void ApplyTo(::SceneViewUBO &view) const {
+            view.ModelSlot = Transforms->Slot;
+            view.ArmatureDeformSlot = ArmatureDeform->Slot;
+            view.MorphWeightsSlot = MorphWeights->Slot;
+            view.LightSlot = Lights->Slot;
+            view.InstanceLinkSlot = Links->Slot;
+            view.LightSourceSlot = Sources->Slot;
             view.MaterialSlot = Materials->Slot;
         }
     };

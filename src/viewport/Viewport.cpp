@@ -472,7 +472,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         for (auto &request : group) {
             auto &[viewport, view, weights] = request;
             auto sample = SampleView(r, request, i, count, seconds(i), stationary && !settled && !fast);
-            if (pose) pose->ApplyTo(sample, SceneOf(r, viewport));
+            if (pose) pose->ApplyTo(sample);
             if (geometry) sample.MeshRecordSlot = geometry->Records.Slot;
             auto &ubo = r.edit<Viewport>(viewport).SceneViewUBO;
             const auto previous = GpuBuffers::SceneViewUboOffset(weights.size());
@@ -525,29 +525,20 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     std::vector<ShutterGeometry> geometry;
     const auto poses = !fast && lo == hi ? 1u : count;
     buffers.BlurPoses.reserve(poses);
-    const auto same_buffer = [](const mtl::Buffer &a, const mtl::Buffer &b) {
-        return std::ranges::equal(a.GetSpan<std::byte>(), b.GetSpan<std::byte>());
-    };
-    const auto unchanged = [&](const GpuBuffers::RenderPose &pose) {
-        return same_buffer(pose.Transforms, buffers.Instances.TransformBuffer) &&
-            same_buffer(pose.ArmatureDeform, buffers.ArmatureDeformBuffer.Buffer) &&
-            same_buffer(pose.MorphWeights, buffers.MorphWeightBuffer.Buffer) &&
-            same_buffer(*pose.Materials, r.Resources.get<const MaterialRecords>()) &&
-            std::ranges::all_of(pose.Lights, [&](const auto &lights) { return same_buffer(lights.second, r.get<const SceneBuffers>(lights.first).Lights); });
-    };
     size_t captured = 0;
     for (uint32_t i = 0; i < poses; ++i) {
         const auto time = sample_time(i);
         evaluate_at(time, EventPass::Sample);
         const auto *previous = captured ? &buffers.BlurPoses[captured - 1] : nullptr;
-        if (!fast && previous && unchanged(*previous)) {
+        if (captured == buffers.BlurPoses.size()) buffers.BlurPoses.emplace_back();
+        auto &pose = buffers.BlurPoses[captured];
+        CaptureRenderPose(r, pose, previous, !timed.empty());
+        if (!fast && previous && pose == *previous) {
             append(i, previous, true);
             continue;
         }
-        if (captured == buffers.BlurPoses.size()) buffers.BlurPoses.emplace_back(buffers.Ctx);
-        auto &pose = buffers.BlurPoses[captured++];
-        CaptureRenderPose(r, pose, previous);
-        if (!timed.empty() && !geometry.emplace_back(r, timed, time, pose.Transforms.GetMutableSpan<Affine>()).Compatible) {
+        ++captured;
+        if (!timed.empty() && !geometry.emplace_back(r, timed, time, pose.Transforms->GetMutableSpan<Affine>()).Compatible) {
             geometry.clear();
             restore_frame();
             schedule.Fast = false;

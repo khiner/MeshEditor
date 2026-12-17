@@ -56,6 +56,7 @@
 #include "scene/SceneGraph.h"
 #include "timeline/Timeline.h"
 #include "usd/CameraFields.h"
+#include "usd/LightFields.h"
 
 #include <cmath>
 #include <format>
@@ -482,7 +483,7 @@ struct Writer {
 
     void WriteVisibility(PrimSpec prim, state::Entity e) {
         const auto *visibility = R.try_get<const Visibility>(e);
-        const auto *channel = ChannelOf(e, {state::Key<Visibility>(), offsetof(Visibility, Visible), 1, ValueKind::Bool});
+        const auto *channel = ChannelOf(e, ::animation::Target<&Visibility::Visible>());
         const bool visible = !visibility || At(e, *visibility).Visible;
         if (visible && !channel) return;
         const auto attribute = Attr(prim, "visibility", "token", false);
@@ -534,45 +535,56 @@ struct Writer {
             Problem("Sampled nonlinear target focus for USD interpolation");
     }
 
+    // Author a property from one field, or two when USD combines independently keyed values.
+    AttributeSpec WriteField(PrimSpec prim, std::string_view name, std::string_view type, const auto &base, const AnimationChannel *a, const AnimationChannel *b, auto value, bool nonlinear = false) {
+        auto attr = MakeAttribute(prim, name, type, name.starts_with(MeshEditorNamespace), false);
+        Set(attr, value(base));
+        if (!a && !b) return attr;
+        const auto sample = [&](double time) {
+            auto v = base;
+            if (a) animation::ApplyChannel(v, *a, time);
+            if (b) animation::ApplyChannel(v, *b, time);
+            return value(v);
+        };
+        const auto put = [&](double t, auto v) { Set(attr, v, CodeOf(t)); };
+        const auto &channel = a ? *a : *b;
+        std::vector<double> merged;
+        const bool refine = std::same_as<decltype(value(base)), float> && (b || nonlinear || channel.Interp == AnimationInterpolation::CubicSpline);
+        if (refine || (a && b)) {
+            for (const auto *ch : {a, b})
+                if (ch) animation::AppendTimes(merged, *ch);
+            if constexpr (std::same_as<decltype(value(base)), float>) {
+                if (refine && channel.Blocks.empty() && (!b || b->Blocks.empty())) {
+                    if (animation::Refine(merged, sample, put)) Problem(std::format("Sampled nonlinear {} for USD interpolation", name));
+                    return attr;
+                }
+            }
+            SortUnique(merged);
+        }
+        const auto &times = merged.empty() ? channel.Times : merged;
+        for (size_t i = 0; i < times.size(); ++i) {
+            const auto t = times[i];
+            const auto blocked = [&](const AnimationChannel *ch) {
+                if (!ch || ch->Blocks.empty()) return false;
+                const auto j = std::ranges::upper_bound(ch->Times, t) - ch->Times.begin();
+                return ch->Blocked(j ? j - 1 : 0);
+            };
+            if (i && merged.empty() && channel.Interp == AnimationInterpolation::Step && !channel.Target.Held() && !channel.Blocked(i - 1))
+                Set(attr, sample(times[i - 1]), std::nextafter(CodeOf(t), CodeOf(times[i - 1])));
+            if (blocked(a) || blocked(b)) Block(attr, CodeOf(t));
+            else put(t, sample(t));
+        }
+        return attr;
+    }
+
     void WriteCamera(PrimSpec prim, state::Entity e) {
         using C = CameraOptics;
         const auto base = At(e, R.get<const C>(e));
         if (!base.Horizontal) PutCustom(prim, "aspectRatio", "float", 0.f);
         if (!std::isfinite(base.FarClip)) PutCustom(prim, "farClip", "float", base.FarClip);
 
-        const auto write = [&](std::string_view name, std::string_view type, const AnimationChannel *a, const AnimationChannel *b, auto value) {
-            auto attr = Attr(prim, name, type);
-            Set(attr, value(base));
-            if (!a && !b) return;
-            std::vector<double> times;
-            for (const auto *ch : {a, b})
-                if (ch) animation::AppendTimes(times, *ch);
-            const auto sample = [&](double time) {
-                auto c = base;
-                if (a) animation::ApplyChannel(c, *a, time);
-                if (b) animation::ApplyChannel(c, *b, time);
-                return value(c);
-            };
-            const auto blocked = [&](const AnimationChannel *ch, double t) {
-                if (!ch || ch->Blocks.empty()) return false;
-                const auto i = std::ranges::upper_bound(ch->Times, t) - ch->Times.begin();
-                return ch->Blocked(i ? i - 1 : 0);
-            };
-            if constexpr (std::same_as<decltype(value(base)), float>) {
-                if ((b || base.Angular || (a && a->Interp == AnimationInterpolation::CubicSpline)) && (!a || a->Blocks.empty()) && (!b || b->Blocks.empty())) {
-                    if (animation::Refine(times, sample, [&](double t, float v) { Set(attr, v, CodeOf(t)); }))
-                        Problem(std::format("Sampled nonlinear camera {} for USD interpolation", name));
-                    return;
-                }
-            }
-            SortUnique(times);
-            for (double t : times) {
-                if (blocked(a, t) || blocked(b, t)) Block(attr, CodeOf(t));
-                else Set(attr, sample(t), CodeOf(t));
-            }
-        };
-        write("projection", "token", ChannelOf(e, animation::ProjectionTarget()), nullptr, [](const C &c) { return Token{c.Parallel ? "orthographic" : "perspective"}; });
-        write("clippingRange", "float2", ChannelOf(e, animation::Target<&C::NearClip>()), ChannelOf(e, animation::Target<&C::FarClip>()), [](const C &c) {
+        WriteField(prim, "projection", "token", base, ChannelOf(e, animation::Target<&CameraOptics::Parallel>()), nullptr, [](const C &c) { return Token{c.Parallel ? "orthographic" : "perspective"}; });
+        WriteField(prim, "clippingRange", "float2", base, ChannelOf(e, animation::Target<&C::NearClip>()), ChannelOf(e, animation::Target<&C::FarClip>()), [](const C &c) {
             return Float2{c.NearClip, std::isfinite(c.FarClip) ? c.FarClip : float(CameraFarClip)};
         });
         CameraScalars(1, CodesPerSecond, [&]<auto M>(std::string_view name, double scale, auto fallback) {
@@ -580,11 +592,10 @@ struct Writer {
             using T = decltype(fallback);
             const auto *key = ChannelOf(e, animation::Target<M>());
             const auto *height = base.Angular && (name == "focalLength" || name == "horizontalAperture") ? ChannelOf(e, animation::Target<&C::HalfHeight>()) : nullptr;
-            write(name, std::same_as<T, double> ? "double" : "float", key, height, [&](const C &c) {
+            WriteField(prim, name, std::same_as<T, double> ? "double" : "float", base, key, height, [&](const C &c) {
                 const double v = name == "focalLength" ? c.FocalLength() : name == "horizontalAperture" ? c.HalfWidth() :
                                                                                                           c.*M;
-                return T(v / scale);
-            });
+                return T(v / scale); }, base.Angular);
         });
         if (const auto *planes = R.try_get<const CameraPlanes>(e)) {
             auto attr = Attr(prim, "clippingPlanes", "float4[]");
@@ -598,99 +609,101 @@ struct Writer {
         }
     }
 
-    static std::string_view LightTypeOf(const SceneLight &light) {
-        switch (light.Type) {
-            case LightType::Directional: return "DistantLight";
-            case LightType::Rectangle: return "RectLight";
-            case LightType::Ellipse: return "DiskLight";
-            default: return "SphereLight";
-        }
-    }
-    // A sphere's projected disc contributes one quarter of normalized intensity.
-    static float RadianceOf(const SceneLight &light) {
-        if (IsAreaLight(light.Type)) {
-            return Solve(double(light.Intensity) / std::numbers::pi, [&](float radiance) { return float(std::numbers::pi * radiance) == light.Intensity; });
-        }
-        return light.Type != LightType::Directional && light.Radius > 0.f ? light.Intensity * 4.f : light.Intensity;
+    static bool VersionedDome(const SceneLight &light) { return light.VersionedDome || light.Pole != DomePole::Scene; }
+    std::string_view LightTypeOf(state::Entity e) {
+        const auto &light = R.get<const SceneLight>(e);
+        return light.Type == LightType::Dome && VersionedDome(light) ? "DomeLight_1" : LightTypes[uint32_t(light.Type)];
     }
     void WriteLink(PrimSpec prim, std::string_view name, const LinkCollection &link) {
         if (link == LinkCollection{}) return;
-        std::vector<std::string> includes, excludes;
-        for (const auto &[object, included] : link.Rules) {
-            if (const auto found = Paths.find(object); found != Paths.end()) (included ? includes : excludes).push_back(found->second);
+        if (!link.Expression.empty()) {
+            Put(prim, std::format("collection:{}:mode", name), "token", Token{"expression"}, true);
+            Put(prim, std::format("collection:{}:membershipExpression", name), "pathExpression", PathExpression{link.Expression}, true);
+            return;
         }
+        if (link.ExplicitOnly) Put(prim, std::format("collection:{}:expansionRule", name), "token", Token{"explicitOnly"}, true);
+        std::vector<std::string> includes, excludes;
+        for (const auto &[route, included] : link.Rules) {
+            if (!Paths.contains(route.front())) continue;
+            auto path = Paths.at(route.front());
+            for (size_t i = 1; i < route.size(); ++i) {
+                const auto *instance = R.try_get<const ::Instance>(route[i - 1]);
+                if (!instance || !Paths.contains(route[i])) {
+                    path.clear();
+                    break;
+                }
+                const auto base = PrototypePaths.find(instance->Primary().Subgraph);
+                if (base == PrototypePaths.end() || !Paths.at(route[i]).starts_with(base->second + "/")) {
+                    path.clear();
+                    break;
+                }
+                path += Paths.at(route[i]).substr(base->second.size());
+            }
+            if (!path.empty()) (included ? includes : excludes).push_back(path);
+        }
+        // An exclusion outside all includes implies an implicit root in USD.
+        if (!link.IncludeRoot) std::erase_if(excludes, [&](const std::string &path) {
+            return std::ranges::none_of(includes, [&](const auto &ancestor) { return path.starts_with(ancestor + "/"); });
+        });
         Put(prim, std::format("collection:{}:includeRoot", name), "bool", link.IncludeRoot, true);
         if (!includes.empty()) Bind(prim, std::format("collection:{}:includes", name), includes);
         if (!excludes.empty()) Bind(prim, std::format("collection:{}:excludes", name), excludes);
     }
-    void WriteLinks(PrimSpec prim, state::Entity e) {
-        const auto *links = R.try_get<const LightLinks>(e);
-        if (!links) return;
-        WriteLink(prim, "lightLink", links->Light);
-        // Disable shadows if the shadow link excludes all objects.
-        if (links->Shadow == LinkCollection{.IncludeRoot = false}) {
-            Apply(prim, "ShadowAPI");
-            Put(prim, "inputs:shadow:enable", "bool", false);
-        } else {
+    void WriteLight(PrimSpec prim, state::Entity e) {
+        using L = SceneLight;
+        const auto light = At(e, R.get<const L>(e));
+        if (const auto *links = R.try_get<const LightLinks>(e)) {
+            WriteLink(prim, "lightLink", links->Light);
             WriteLink(prim, "shadowLink", links->Shadow);
         }
-    }
-    void WriteLight(PrimSpec prim, state::Entity e) {
-        const auto light = At(e, R.get<const SceneLight>(e));
-        Apply(prim, "ShapingAPI");
-        WriteLinks(prim, e);
-        const auto color = Attr(prim, "inputs:color", "color3f"), intensity = Attr(prim, "inputs:intensity", "float");
-        SetMetadata(color, "colorSpace", ScalarValue(Token{"lin_rec709_scene"}));
-        Set(color, ToFloat3(light.Color));
-        Set(intensity, RadianceOf(light));
-        // Preserve range in a custom attribute because UsdLux lacks one.
-        if (light.Range > 0) PutCustom(prim, "range", "float", light.Range);
-        Put(prim, "inputs:normalize", "bool", true);
-        if (IsAreaLight(light.Type)) {
-            if (light.Type == LightType::Rectangle) {
-                Put(prim, "inputs:width", "float", light.Size.x);
-                Put(prim, "inputs:height", "float", light.Size.y);
-            } else {
-                Put(prim, "inputs:radius", "float", light.Size.x / 2.f);
-                if (light.Size.x != light.Size.y) PutCustom(prim, "height", "float", light.Size.y);
-            }
-        } else {
-            const bool distant = light.Type == LightType::Directional;
-            const auto field = distant ? &SceneLight::AngularDiameter : &SceneLight::Radius;
-            const auto size = Attr(prim, distant ? "inputs:angle" : "inputs:radius", "float");
-            const auto keys = TimesOf(std::array{ChannelOf(e, distant ? animation::Target<&SceneLight::AngularDiameter>() : animation::Target<&SceneLight::Radius>())});
-            Set(size, light.*field);
-            if (!distant && keys.empty() && light.Radius == 0.f) Put(prim, "treatAsPoint", "bool", true);
-            for (const auto t : keys) {
-                const auto at = At(e, light, t);
-                const auto code = CodeOf(t);
-                Set(size, at.*field, code);
-                if (!distant) Set(intensity, RadianceOf(at), code);
-            }
-        }
-        // Return cone degrees and softness corresponding to inner and outer angles.
-        std::optional<std::array<AttributeSpec, 2>> cone;
-        if (light.Type == LightType::Spot) cone = std::array{Attr(prim, "inputs:shaping:cone:angle", "float"), Attr(prim, "inputs:shaping:cone:softness", "float")};
-        const auto write_cone = [&](const SceneLight &at, Time time = {}) {
-            if (!cone) return;
-            const auto [inner, outer] = std::pair{at.InnerConeAngle, at.OuterConeAngle};
-            const float degrees = Solve(double(outer) * 180 / std::numbers::pi, [&](float a) { return float(a * std::numbers::pi / 180) == outer; });
-            const double radians = degrees * std::numbers::pi / 180;
-            const float softness = radians > 0 ? Solve(1 - inner / radians, [&](float s) { return float(radians * (1 - double(s))) == inner; }) : 0.f;
-            const auto &[angle, spread] = *cone;
-            Set(angle, degrees, time);
-            Set(spread, softness, time);
+        bool shaping = false, shadow = false;
+        auto write = [&]<auto M>(std::string_view name, std::string_view type, auto convert, bool skip = false) -> std::optional<AttributeSpec> {
+            const auto *ch = ChannelOf(e, animation::Target<M>());
+            if (!ch && skip) return {};
+            shaping |= name.starts_with("inputs:shaping:");
+            shadow |= name.starts_with("inputs:shadow:");
+            const auto attr = WriteField(prim, name, type, light, ch, nullptr, [&](const L &l) { return convert(l.*M); });
+            if (type == "color3f") SetMetadata(attr, "colorSpace", ScalarValue(Token{"lin_rec709_scene"}));
+            return attr;
         };
-        write_cone(light);
-        const auto color_channel = ChannelOf(e, animation::Target<&SceneLight::Color>()), intensity_channel = ChannelOf(e, animation::Target<&SceneLight::Intensity>());
-        const auto inner = ChannelOf(e, animation::Target<&SceneLight::InnerConeAngle>()), outer = ChannelOf(e, animation::Target<&SceneLight::OuterConeAngle>());
-        for (const auto t : TimesOf(std::array{color_channel, intensity_channel, inner, outer})) {
-            const auto at = At(e, light, t);
-            const auto code = CodeOf(t);
-            Set(color, ToFloat3(at.Color), code);
-            Set(intensity, RadianceOf(at), code);
-            write_cone(at, code);
+        LightFields(light, 1, [&]<auto M>(std::string_view name, auto fallback, double scale) {
+            const bool optional = name.starts_with("inputs:shaping:") || name.starts_with("inputs:shadow:") || name == "mesheditor:range";
+            const bool skip = optional && light.*M == fallback && name != "inputs:shaping:cone:angle" && name != "mesheditor:innerAngle";
+            if constexpr (std::same_as<decltype(fallback), vec3>) write.template operator()<M>(name, "color3f", [](vec3 c) { return ToFloat3(c); }, skip);
+            else if constexpr (std::same_as<decltype(fallback), bool>) write.template operator()<M>(name, "bool", [](uint32_t b) { return bool(b); }, skip);
+            else write.template operator()<M>(name, "float", [&](float f) { return scale == 1 ? f : Solve(double(f) / scale, [&](float x) { return float(x * scale) == f; }); }, skip);
+        });
+        if (light.HasCone() && !light.SmoothCone) {
+            WriteField(prim, "inputs:shaping:cone:softness", "float", light, ChannelOf(e, animation::Target<&L::InnerConeAngle>()), ChannelOf(e, animation::Target<&L::OuterConeAngle>()), [](const L &l) { return l.OuterConeAngle > 0 ? std::clamp(1 - l.InnerConeAngle / l.OuterConeAngle, 0.f, 1.f) : 0.f; }, true);
         }
+        if (const auto *assets = R.try_get<const LightAssets>(e)) {
+            const auto asset = [&](const std::string &file) { return AssetPath{file.empty() ? std::string{} : AssetOf(file), ""}; };
+            const auto profile = [&](uint32_t i) {
+                if (!i) return AssetPath{"", ""};
+                const auto file = project::ResolveAsset(R, assets->Profiles.at(i - 1)).string();
+                if (!Package) return asset(file);
+                Problem("USDZ cannot embed the external photometric profile " + file);
+                return AssetPath{file, ""};
+            };
+            write.template operator()<&L::Profile>("inputs:shaping:ies:file", "asset", profile, !light.Profile);
+            if (!assets->Images.empty() && light.UsesImage()) {
+                const auto file = [&](uint32_t i) { return i ? ImageFileOf(assets->Images.at(i - 1).ImageEntity) : std::string{}; };
+                if (auto map = write.template operator()<&L::Map>("inputs:texture:file", "asset", [&](uint32_t i) { return asset(file(i)); }, !light.Map)) {
+                    const auto &space = assets->Images.at(light.Map ? light.Map - 1 : 0).ColorSpace;
+                    if (!space.empty()) SetMetadata(*map, "colorSpace", ScalarValue(Token{std::string{mx::ColorInteropName(space)}}));
+                    if (auto image = file(light.Map); !image.empty()) PutHeldImage(prim, image);
+                }
+            }
+        }
+        if (light.Type == LightType::Dome) {
+            write.template operator()<&L::Mapping>("inputs:texture:format", "token", [](uint32_t i) { return Token{std::string{LightMaps[i]}}; });
+            if (VersionedDome(light)) Put(prim, "poleAxis", "token", Token{std::string{DomePoles[uint32_t(light.Pole)]}}, true);
+        }
+        if (shaping) {
+            Apply(prim, "ShapingAPI");
+            if (!light.HasCone()) Put(prim, "inputs:shaping:cone:angle", "float", 180.f);
+        }
+        if (shadow) Apply(prim, "ShadowAPI");
     }
 
     void WriteDome(state::Entity scene) {
@@ -705,15 +718,14 @@ struct Writer {
         }
         Used.insert(path);
         const auto prim = DefinePrim(S, path, "DomeLight");
-        WriteLinks(prim, scene);
-        // Invert the light rotation and apply Ry(90°) to undo the import transform Ry(90°) R⁻¹.
-        const mat3 environment = ToMat3(light->Rotation);
-        const mat3 ry{{0, 0, -1}, {0, 1, 0}, {1, 0, 0}};
-        const auto rotation = Normalize(ToQuat(Transpose(environment) * ry));
+        PutCustom(prim, "sceneWorld", "bool", true);
+        Apply(prim, "ShadowAPI");
+        Put(prim, "inputs:shadow:enable", "bool", false);
+        const auto rotation = Normalize(ToQuat(Transpose(ToMat3(light->Rotation)) * DomeToImage));
         WriteTransform(prim, state::Null, Transform{.R = rotation});
         const auto color = Attr(prim, "inputs:color", "color3f");
         SetMetadata(color, "colorSpace", ScalarValue(Token{"lin_rec709_scene"}));
-        const auto *image = std::get_if<EquirectangularImageLight>(&light->Source);
+        const auto *image = std::get_if<LightTexture>(&light->Source);
         if (image) {
             const auto file = ImageFileOf(image->ImageEntity);
             const auto texture = Attr(prim, "inputs:texture:file", "asset");
@@ -721,8 +733,8 @@ struct Writer {
             if (!image->ColorSpace.empty()) SetMetadata(texture, "colorSpace", ScalarValue(Token{std::string{mx::ColorInteropName(image->ColorSpace)}}));
             PutHeldImage(prim, file);
         }
-        Put(prim, "inputs:intensity", "float", image ? light->Intensity : 1.f);
-        Set(color, ToFloat3(image ? light->Tint : std::get<vec3>(light->Source)));
+        Put(prim, "inputs:intensity", "float", light->Intensity);
+        Set(color, ToFloat3(light->Tint));
     }
 
     std::string ImageFileOf(state::Entity entity) const {
@@ -1581,7 +1593,7 @@ struct Writer {
                 }
                 case Kind::Shape: return std::string{ShapeOf(R, R.get<const ObjectGeometry>(e).Entity)->Type};
                 case Kind::Camera: return "Camera";
-                case Kind::Light: return std::string{LightTypeOf(R.get<const SceneLight>(e))};
+                case Kind::Light: return std::string{LightTypeOf(e)};
                 case Kind::Instance: return job.Type;
                 case Kind::Instancer: return "PointInstancer";
                 case Kind::Skeleton: return SkeletonPaths.at(e) == job.Path ? "Skeleton" : job.Type;

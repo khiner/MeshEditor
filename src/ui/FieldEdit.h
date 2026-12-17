@@ -63,7 +63,7 @@ std::optional<action::Target> FieldGesture(bool changed, bool selection, bool de
 // Return a zero-count target for fields unavailable to animation.
 template<auto... Ms>
 ChannelTarget Channel() {
-    if constexpr (animation::KeyableField<action::detail::last_field<Ms...>>) {
+    if constexpr (requires { animation::Target<Ms...>(); }) {
         if (const auto target = animation::Target<Ms...>(); animation::IsChannelStore(target.Component)) return target;
     }
     return {};

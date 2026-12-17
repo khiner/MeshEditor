@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Range.h"
 #include "metal/Image.h"
 #include "numeric/uvec2.h"
 #include "render/LightComponents.h"
@@ -37,6 +38,7 @@ struct MaterialPreviewScene {
 
     std::unique_ptr<state::Registry, Close> R;
     state::Entity Viewport{state::Null}, Floor{state::Null};
+    Range DomeTransforms;
     std::optional<ShapeObject> Shape;
     std::optional<Subject> Asked; // Current UI subject for submission
     std::optional<Drawn> Shown; // Last submitted preview subject

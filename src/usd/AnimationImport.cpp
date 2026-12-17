@@ -137,18 +137,11 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
         resolved.emplace_back(e, std::move(out));
     };
     const auto target_of = [&](state::Entity e, ChannelField field) -> ChannelTarget {
-        using animation::Target;
         switch (field) {
             case ChannelField::Translation: return animation::TransformTargets(r, e)[0];
             case ChannelField::Rotation: return animation::TransformTargets(r, e)[1];
             case ChannelField::Scale: return animation::TransformTargets(r, e)[2];
-            case ChannelField::Visible: return {state::Key<Visibility>(), offsetof(Visibility, Visible), 1, ValueKind::Bool};
-            case ChannelField::Color: return Target<&SceneLight::Color>();
-            case ChannelField::Intensity: return Target<&SceneLight::Intensity>();
-            case ChannelField::InnerConeAngle: return Target<&SceneLight::InnerConeAngle>();
-            case ChannelField::OuterConeAngle: return Target<&SceneLight::OuterConeAngle>();
-            case ChannelField::LightRadius: return Target<&SceneLight::Radius>();
-            case ChannelField::LightAngularDiameter: return Target<&SceneLight::AngularDiameter>();
+            case ChannelField::Visible: return ::animation::Target<&Visibility::Visible>();
             case ChannelField::Weights: return animation::WeightsTarget(r, e);
         }
         return {};

@@ -41,12 +41,14 @@ enum class PbrFeature : uint32_t {
     Fuzz,
     // Read computed UDIM alpha directly during ray tracing.
     TiledAlpha,
-    // Exclude link cells in both light evaluation and shadow ray masks.
+    // Filter direct receivers and shadow casters independently.
     LightLinks,
     // Trace scene light shadows in raster shading.
     Shadows,
     // Separate shadowed and unshadowed contributions from sized and area lights for filtering.
     FilteredShadows,
+    // Sample extended emitters and measured profiles.
+    EmitterSampling,
     // These two select pipelines on the CPU.
     BoundedAreaShadows,
     RayTracing,

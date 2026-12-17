@@ -5,6 +5,7 @@
 #include "graph/ItemGraph.h"
 #include "materialx/Library.h"
 #include "object/ObjectOps.h"
+#include "project/Assets.h"
 #include "render/Image.h"
 #include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
@@ -12,6 +13,7 @@
 #include "scene/Instance.h"
 #include "scene/SceneGraph.h"
 #include "usd/Kept.h"
+#include "usd/LightFields.h"
 #include "usd/SceneImport.h"
 #include "viewport/ViewportEvents.h"
 #include "viewport/ViewportScene.h"
@@ -53,22 +55,58 @@ state::Entity SelectSource(state::Registry &r, state::Entity owner, const std::s
 void Apply(state::Registry &r, const Action &action) {
     std::visit(
         overloaded{
+            [&](const EditLightLink &a) {
+                if (!r.all_of<SceneLight>(a.Owner)) return;
+                auto &links = r.get_or_emplace<LightLinks>(a.Owner);
+                auto &group = a.Casters ? links.Shadow : links.Light;
+                group.Expression.clear();
+                switch (a.Operation) {
+                    case EditLightLink::Root:
+                        group.IncludeRoot = a.Include;
+                        group.ExplicitOnly = false;
+                        break;
+                    case EditLightLink::Set:
+                        if (!a.Route.empty() && a.Route.front() != a.Owner) group.Rules[a.Route] = a.Include;
+                        break;
+                    case EditLightLink::Remove: group.Rules.erase(a.Route); break;
+                    case EditLightLink::Selection:
+                        for (auto e : SelectedIn(r))
+                            if (e != a.Owner && r.all_of<ObjectKind>(e)) group.Rules[{e}] = a.Include;
+                        break;
+                }
+                if (links == LightLinks{}) r.remove<LightLinks>(a.Owner);
+                else r.patch<LightLinks>(a.Owner);
+            },
             [&](const SetEnvironmentImage &a) {
-                if (!r.all_of<Scene>(a.Scene)) return;
-                const auto image = AddImageFile(r, a.Path);
-                if (!image) return Fail(r, image.error());
-                auto light = r.all_of<ImageLight>(a.Scene) ? r.get<const ImageLight>(a.Scene) : ImageLight{};
-                light.Source = EquirectangularImageLight{*image};
-                r.emplace_or_replace<ImageLight>(a.Scene, std::move(light));
-                r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = 1.f;
+                if (!r.all_of<SceneLight>(a.Scene) && !r.all_of<Scene>(a.Scene)) return;
+                state::Entity image = state::Null;
+                if (!a.Profile) {
+                    auto loaded = AddImageFile(r, a.Path);
+                    if (!loaded) return Fail(r, loaded.error());
+                    image = *loaded;
+                }
+                if (r.all_of<Scene>(a.Scene)) {
+                    r.get_or_emplace<ImageLight>(a.Scene);
+                    r.patch<ImageLight>(a.Scene, [&](auto &light) { light.Source = LightTexture{image}; });
+                    r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = 1.f;
+                    return;
+                }
+                uint32_t index;
+                r.get_or_emplace<LightAssets>(a.Scene);
+                r.patch<LightAssets>(a.Scene, [&](auto &assets) {
+                    index = a.Profile ? LightAssets::Index(assets.Profiles, project::AssetReference(r, a.Path).string()) :
+                                        LightAssets::Index(assets.Images, LightTexture{image}, &LightTexture::ImageEntity);
+                });
+                usd::DisconnectLightInput(r, a.Scene, a.Profile ? offsetof(SceneLight, Profile) : offsetof(SceneLight, Map));
+                r.patch<SceneLight>(a.Scene, [&](SceneLight &light) { (a.Profile ? light.Profile : light.Map) = index; });
             },
             [&](const SetEnvironmentColorSpace &a) {
-                const auto *light = r.try_get<const ImageLight>(a.Scene);
-                if (!light) return;
-                const auto *image = std::get_if<EquirectangularImageLight>(&light->Source);
                 const auto space = mx::SpaceName(a.ColorSpace);
-                if (!image || image->ColorSpace == space || !std::ranges::contains(mx::LinearRec709Spaces(), space)) return;
-                r.patch<ImageLight>(a.Scene, [&](ImageLight &changed) { std::get<EquirectangularImageLight>(changed.Source).ColorSpace = space; });
+                if (!std::ranges::contains(mx::LinearRec709Spaces(), space)) return;
+                if (const auto *light = r.try_get<const SceneLight>(a.Scene)) {
+                    if (light->Map) r.patch<LightAssets>(a.Scene, [&](auto &refs) { refs.Images.at(light->Map - 1).ColorSpace = space; });
+                } else if (const auto *world = r.try_get<const ImageLight>(a.Scene); world && std::holds_alternative<LightTexture>(world->Source))
+                    r.patch<ImageLight>(a.Scene, [&](auto &changed) { std::get<LightTexture>(changed.Source).ColorSpace = space; });
             },
             [&](const DefineVariant &a) {
                 if (!a.Name || !r.all_of<ObjectKind>(a.Owner)) return;

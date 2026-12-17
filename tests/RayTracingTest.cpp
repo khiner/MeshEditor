@@ -95,8 +95,9 @@ void Load(Fixture &f, FixtureScene scene, const char *path, mtl::Extent2D extent
     } else if (scene == FixtureScene::Glass || scene == FixtureScene::MixedGlass) {
         const auto light = *f.R.view<const SceneLight>().begin();
         f.Do(action::object::SetLightType{LightType::Rectangle, light});
-        f.Do(action::UpdateOf<&SceneLight::Size>(light, vec2{2.5f, 1.5f}));
-        f.Do(action::UpdateOf<&SceneLight::Intensity>(light, 500.f));
+        f.Do(action::UpdateOf<&SceneLight::Width>(light, 2.5f));
+        f.Do(action::UpdateOf<&SceneLight::Height>(light, 1.5f));
+        f.Do(action::UpdateOf<&SceneLight::Intensity>(light, 500.f / std::numbers::pi_v<float>));
         f.Do(action::UpdateOf<&ViewportDisplay::Shadows, &ShadowSettings::Samples>(viewport, 4u));
         if (scene == FixtureScene::MixedGlass) {
             const auto glass = NamedMaterial(f, "Clear glass");
@@ -106,11 +107,12 @@ void Load(Fixture &f, FixtureScene scene, const char *path, mtl::Extent2D extent
     } else if (scene == FixtureScene::Lights64 || scene == FixtureScene::Blocker || scene == FixtureScene::Emitter) {
         const auto light = *f.R.view<const SceneLight>().begin();
         f.Do(action::object::SetLightType{LightType::Rectangle, light});
-        f.Do(action::UpdateOf<&SceneLight::Size>(light, vec2{2.f, 2.f}));
+        f.Do(action::UpdateOf<&SceneLight::Width>(light, 2.f));
+        f.Do(action::UpdateOf<&SceneLight::Height>(light, 2.f));
         f.Do(action::UpdateOf<&RenderedLighting::Value, &PBRViewportLighting::EnvIntensity>(viewport, 0.f));
         if (scene == FixtureScene::Lights64) {
             // Divide the original power among 64 coincident lights.
-            f.Do(action::UpdateOf<&SceneLight::Intensity>(light, 100.f / 64));
+            f.Do(action::UpdateOf<&SceneLight::Intensity>(light, 100.f / (64 * std::numbers::pi_v<float>)));
             f.Do(action::selection::Select{light});
             for (int i = 1; i < 64; ++i) f.Do(action::object::Duplicate{});
         } else {
@@ -247,6 +249,7 @@ void TestRayTracing() {
                 const auto soft = CaptureImage(f, 1).Pixels;
                 for (const auto e : SortedEntities(f.R.view<const SceneLight>())) {
                     const auto light = f.R.get<const SceneLight>(e);
+                    if (light.Type == LightType::Dome) continue;
                     if (light.Type == LightType::Directional) f.Do(action::UpdateOf<&SceneLight::AngularDiameter>(e, 0.f));
                     else f.Do(action::UpdateOf<&SceneLight::Radius>(e, 0.f));
                     const auto hard = CaptureImage(f, 1).Pixels;
@@ -254,9 +257,8 @@ void TestRayTracing() {
                     for (size_t i = 0; i < soft.size(); i += 4) {
                         if (std::abs(int(soft[i]) - int(hard[i])) > 3) ++changed;
                     }
-                    const auto *links = f.R.try_get<const LightLinks>(e);
-                    if (links && links->Shadow == LinkCollection{.IncludeRoot = false}) boost::ut::expect(changed == 0u) << GetName(f.R, e) << "changed shadow pixels" << changed;
-                    else boost::ut::expect(changed > 20u) << GetName(f.R, e) << "changed shadow pixels" << changed;
+                    // A finite emitter changes incident light even with visibility disabled.
+                    boost::ut::expect(changed > 20u) << GetName(f.R, e) << "changed lighting pixels" << changed;
                     if (light.Type == LightType::Directional) f.Do(action::UpdateOf<&SceneLight::AngularDiameter>(e, light.AngularDiameter));
                     else f.Do(action::UpdateOf<&SceneLight::Radius>(e, light.Radius));
                 }

@@ -67,7 +67,7 @@ bool Sample(const AnimationChannel &ch, double time, const std::vector<T> &data,
     if (ch.Blocked(i)) return false;
     const bool cubic = ch.Interp == AnimationInterpolation::CubicSpline;
     const auto ptr = [&](size_t k) { return data.data() + ch.ValueOffset(k); };
-    if (time <= ch.Times[i] || j == ch.Times.size() || ch.Blocked(j) || ch.Interp == AnimationInterpolation::Step || ch.Target.Kind == ValueKind::Bool) {
+    if (time <= ch.Times[i] || j == ch.Times.size() || ch.Blocked(j) || ch.Interp == AnimationInterpolation::Step || ch.Target.Held()) {
         std::copy_n(ptr(i), n, out.begin());
         return true;
     }

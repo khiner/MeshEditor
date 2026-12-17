@@ -7,7 +7,6 @@
 struct DrawData {
     uint32_t VertexSlot DEFAULT(InvalidSlot);
     SlotOffset IndexSlotOffset DEFAULT(); // Corner vertex handles, or an extras record's bone and joint index run
-    uint32_t ModelSlot DEFAULT(InvalidSlot);
     uint32_t FirstInstance DEFAULT();
     uint32_t TriangleSlot DEFAULT(InvalidSlot);
     uint32_t CornerClassMode DEFAULT(InvalidOffset);

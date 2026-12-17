@@ -28,7 +28,7 @@ void BuildGpuMeshlets(state::Registry &, mtl::ComputeChain &, std::span<MeshletB
 // Compute the count before seeding because it excludes elements of owned sources.
 uint64_t MeshletBuildScratchWords(const MeshStore &, std::span<const MeshletBuildSource>);
 
-MeshRecord BuildMeshRecord(const GpuBuffers &, const MeshStore &, uint32_t store_id);
+MeshRecord BuildMeshRecord(const MeshStore &, uint32_t store_id);
 void RefreshMeshBinding(state::Registry &, uint32_t store_id);
 // Rebind meshes affected by restored records and record refreshes for the caller to submit.
 // For sorted deferred meshes, defer position-only changes to the mesh refresh returned by DeferredRestore.

@@ -1059,9 +1059,11 @@ void CheckMaterialOwnership(Fixture &f) {
 }
 
 void CheckLoadedLighting(Fixture &f) {
-    const auto scene = FrameScene(f.R);
+    const auto dome = *f.R.view<const LightAssets>().begin();
     const auto sky_blue = [&]() {
-        const auto &world = SceneWorld(f.R.Resources.get<const EnvironmentStore>(), f.R.try_get<const ImageLight>(scene));
+        const auto &assets = f.R.get<const LightAssets>(dome);
+        const ImageLight sky{.Source = assets.Images.front()};
+        const auto &world = SceneWorld(f.R.Resources.get<const EnvironmentStore>(), &sky);
         expect(world.Name == "package_texture.png");
         const auto &cube = world.SpecularEnv.Image;
         const auto &ctx = f.R.Resources.get<const mtl::Context>();
@@ -1069,14 +1071,13 @@ void CheckLoadedLighting(Fixture &f) {
         expect(mtl::CopyTextureRegion(ctx, cube, cube.Extent.Width / 2, cube.Extent.Height / 2, {1, 1}, *texel, 256));
         return float(reinterpret_cast<const _Float16 *>(texel.Contents().data())[2]);
     };
-    const auto *image_light = f.R.try_get<const ImageLight>(scene);
-    const auto *source_light = image_light ? std::get_if<EquirectangularImageLight>(&image_light->Source) : nullptr;
-    if (expect(source_light && source_light->ColorSpace == mx::SrgbTexture)) {
-        expect(std::holds_alternative<std::string>(f.R.get<const Image>(source_light->ImageEntity).Source));
+    const auto &assets = f.R.get<const LightAssets>(dome);
+    if (expect(assets.Images.front().ColorSpace == mx::SrgbTexture)) {
+        expect(std::holds_alternative<std::string>(f.R.get<const Image>(assets.Images.front().ImageEntity).Source));
         const auto check_blue = [&](float value) { expect(std::abs(sky_blue() - value) < .0005f); };
         constexpr float decoded_blue = 0.2158605f, stored_blue = 128.f / 255.f;
         check_blue(decoded_blue);
-        f.Do(action::scene::SetEnvironmentColorSpace{scene, "lin_rec709"});
+        f.Do(action::scene::SetEnvironmentColorSpace{dome, "lin_rec709"});
         check_blue(stored_blue);
         f.Undo();
         check_blue(decoded_blue);
@@ -1094,12 +1095,10 @@ void CheckLoadedLighting(Fixture &f) {
     f.Do(action::timeline::SetFrame{1});
     expect(spot().Type == LightType::Spot && spot().Radius == .1f && sun().AngularDiameter == 10.f);
     expect(std::abs(spot().Color.x - .21404114f) < 1e-6f);
-    expect(std::abs(spot().Intensity - float(10 * std::numbers::pi * .2 * .2)) < 1e-6f);
-    expect(std::abs(sun().Intensity - float(5 * std::numbers::pi * std::pow(std::sin(std::numbers::pi / 36), 2))) < 1e-6f);
+    expect(spot().Intensity == 5.f && spot().Exposure == 1.f && sun().Intensity == 5.f);
     f.Do(action::timeline::SetFrame{25});
     expect(spot().Radius == .2f && sun().AngularDiameter == 240.f);
-    expect(std::abs(spot().Intensity - float(10 * std::numbers::pi * .4 * .4)) < 1e-6f);
-    expect(std::abs(sun().Intensity - float(6.25 * std::numbers::pi)) < 2e-6f);
+    expect(spot().Gain() == 10.f && sun().Intensity == 5.f);
     f.Do(action::UpdateOf<&SceneLight::Radius>(bulb_entity, .3f));
     f.Do(action::animation::InsertKey{{bulb_entity, animation::Target<&SceneLight::Radius>()}});
     f.Do(action::timeline::SetFrame{1});

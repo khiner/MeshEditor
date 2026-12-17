@@ -705,6 +705,14 @@ void MaterialPreviews(GraphFixture &f) {
             for (size_t b = a + 1u; b < shapes.size(); ++b) expect(shapes[a] != shapes[b]);
         SetField(f, material, Offset(&PBRMaterial::BaseColorFactor), vec4{.1f, .1f, .9f, 1.f});
         expect(FirstStronger(PreviewImage(f, material)));
+        const auto dome = f.Add(action::object::AddLight{std::make_unique<ObjectCreateInfo>(), LightType::Dome});
+        f.Do(action::UpdateOf<&SceneLight::Intensity>(dome, 20.f));
+        f.Do(action::UpdateOf<&SceneLight::Color>(dome, vec3{1, 0, 0}));
+        expect(FirstStronger(PreviewImage(f, material)));
+        f.Do(action::UpdateOf<&MaterialPreview::World>(material, true));
+        expect(!FirstStronger(PreviewImage(f, material)));
+        f.Do(action::UpdateOf<&SceneLight::Color>(dome, vec3{0, 0, 1}));
+        expect(FirstStronger(PreviewImage(f, material)));
         const auto built = Build(f, TintCube(AttributeDomain::Vertex));
         MaterialView(f);
         f.Do(action::object::AddMaterial{0u, built.Mesh});

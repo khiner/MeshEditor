@@ -14,4 +14,5 @@ enum class ExtrasLineKind : uint32_t {
     ColliderCapsule = 8,
     LightRectangle = 9,
     LightEllipse = 10,
+    LightCylinder = 11,
 };

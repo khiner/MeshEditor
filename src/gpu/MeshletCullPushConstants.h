@@ -33,7 +33,6 @@ struct MeshletCullPushConstants {
     SetArenaSlots Primitives DEFAULT(), Nodes DEFAULT(), Groups DEFAULT(), Meshlets DEFAULT(), Members DEFAULT();
     uint32_t ClusterGroupSlot DEFAULT(InvalidSlot);
     uint32_t BoundsSlot DEFAULT();
-    uint32_t ModelSlot DEFAULT();
     uint32_t PosedMeshletBoundsSlot DEFAULT();
     uint32_t PosedMeshletBoundsNodesSlot DEFAULT();
     uint32_t RouteStateSlot DEFAULT();

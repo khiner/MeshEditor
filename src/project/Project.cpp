@@ -390,7 +390,10 @@ void Project::AfterRestore() {
     // Restored image nodes retain texture slots but dependent image lights require decoding again.
     if (images_changed) {
         ReserveImageSlots(R);
-        ResetImportedEnvironments(R);
+        Reset(R.Resources.get<EnvironmentStore>(), R);
+        auto &render = R.Resources.get<RenderChanges>();
+        render.SceneLighting.emplace(state::Document);
+        render.LightLayout.emplace(state::Document);
     }
     auto &buffers = R.Resources.get<GpuBuffers>();
     const bool materials_changed = !R.Resources.get<MaterialRecords>().History()->Trie.TakeChanged().empty();

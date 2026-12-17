@@ -133,6 +133,8 @@ void Reset(MaterialRecords &materials, state::Registry &) {
 
 void Reset(GpuBuffers &b, state::Registry &) {
     b.ShownSceneCount = 0;
+    b.LightSources.UsedSize = b.LightBindings.UsedSize = b.LightGroups.UsedSize = 0;
+    b.LightIndices.clear();
     b.InstanceMaterials.Reset();
     b.PosedPositions.Reset();
     b.PosedMorphNormalDeltas.Reset();
@@ -226,8 +228,9 @@ void GpuBuffers::EnsureMeshletVisibilityCapacity(
 }
 
 const GpuBuffers::RenderPose *GpuBuffers::RenderPoseFor(const SceneViewUBO &view) const {
-    if (view.ModelSlotOverride == InvalidSlot) return nullptr;
-    const auto pose = std::ranges::find_if(BlurPoses, [&](const auto &p) { return p.Transforms.Slot == view.ModelSlotOverride; });
+    if (view.ModelSlot == Instances.TransformBuffer.Slot) return nullptr;
+    const auto pose = std::ranges::find_if(BlurPoses, [&](const auto &p) { return p.Transforms->Slot == view.ModelSlot && p.Materials->Slot == view.MaterialSlot &&
+                                                                               p.ArmatureDeform->Slot == view.ArmatureDeformSlot && p.MorphWeights->Slot == view.MorphWeightsSlot; });
     if (pose == BlurPoses.end()) throw std::runtime_error("Missing captured render pose");
     return &*pose;
 }
@@ -238,31 +241,27 @@ std::span<const PBRMaterial> MaterialsFor(const state::Registry &r, const SceneV
     return (pose ? *pose->Materials : materials).GetSpan<PBRMaterial>();
 }
 
-void CaptureRenderPose(const state::Registry &r, GpuBuffers::RenderPose &dst, const GpuBuffers::RenderPose *previous) {
-    static constexpr auto copy_whole = [](const mtl::Buffer &src, mtl::Buffer &dst) {
-        dst.Reserve(src.UsedSize);
-        dst.Update(src.Contents().subspan(0, src.UsedSize));
-        dst.UsedSize = src.UsedSize;
-    };
+void CaptureRenderPose(const state::Registry &r, GpuBuffers::RenderPose &dst, const GpuBuffers::RenderPose *previous, bool edit_transforms) {
     const auto &buffers = r.Resources.get<const GpuBuffers>();
-    copy_whole(buffers.Instances.TransformBuffer, dst.Transforms);
-    copy_whole(buffers.ArmatureDeformBuffer.Buffer, dst.ArmatureDeform);
-    copy_whole(buffers.MorphWeightBuffer.Buffer, dst.MorphWeights);
-    const auto &materials = r.Resources.get<const MaterialRecords>();
-    const auto material_bytes = materials.GetSpan<std::byte>();
-    const auto matches = [&](const auto &snapshot) {
-        return snapshot && std::ranges::equal(snapshot->template GetSpan<std::byte>(), material_bytes);
+    using Pose = GpuBuffers::RenderPose;
+    const auto capture = [&](const mtl::Buffer &source, std::shared_ptr<mtl::Buffer> Pose::*member, bool writable = false) {
+        auto &held = dst.*member;
+        const auto data = source.GetSpan<std::byte>();
+        const auto matches = [&](const auto &snapshot) { return snapshot && std::ranges::equal(data, snapshot->template GetSpan<std::byte>()); };
+        if (!writable && previous && matches(previous->*member)) {
+            held = previous->*member;
+            return;
+        }
+        if (!writable && matches(held)) return;
+        if (!held || held.use_count() != 1) held = std::make_shared<mtl::Buffer>(buffers.Ctx, 0);
+        held->SetUsedSize(data.size());
+        held->Update(data);
     };
-    if (previous && matches(previous->Materials)) dst.Materials = previous->Materials;
-    else if (!matches(dst.Materials)) {
-        if (!dst.Materials || dst.Materials.use_count() != 1) dst.Materials = std::make_shared<mtl::Buffer>(dst.Transforms.Ctx, 0);
-        copy_whole(materials, *dst.Materials);
-    }
-    // A pose keeps the light buffer of each scene that stays shown.
-    std::erase_if(dst.Lights, [&](const auto &lights) { return !r.valid(lights.first) || !r.all_of<SceneBuffers>(lights.first); });
-    for (const auto [scene, shown] : r.view<const SceneBuffers>().each()) {
-        auto held = std::ranges::find(dst.Lights, scene, &std::pair<state::Entity, mtl::Buffer>::first);
-        if (held == dst.Lights.end()) held = dst.Lights.emplace(held, scene, mtl::Buffer{dst.Transforms.Ctx, 0});
-        copy_whole(shown.Lights, held->second);
-    }
+    capture(buffers.Instances.TransformBuffer, &Pose::Transforms, edit_transforms);
+    capture(buffers.ArmatureDeformBuffer.Buffer, &Pose::ArmatureDeform);
+    capture(buffers.MorphWeightBuffer.Buffer, &Pose::MorphWeights);
+    capture(r.Resources.get<const MaterialRecords>(), &Pose::Materials);
+    capture(buffers.LightSources, &Pose::Sources);
+    capture(buffers.LightBindings, &Pose::Lights);
+    capture(buffers.LightGroups, &Pose::Links);
 }

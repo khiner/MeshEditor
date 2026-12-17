@@ -121,7 +121,7 @@ inline bool MeshletConeVisible(
 
 inline OrientedBounds InstanceBounds(const thread Scene &scene, MeshletCullPushConstants pc, uint instance_slot) {
     const AABB bounds = BindlessBuffer(AABB, scene.B, pc.BoundsSlot)[instance_slot];
-    return TransformBounds(bounds, scene.Models(pc.ModelSlot)[instance_slot]);
+    return TransformBounds(bounds, scene.Model(instance_slot));
 }
 
 // Each pose stores bounds at stable canonical cluster keys.
@@ -219,7 +219,7 @@ inline RoutedMeshlet ClassifyMeshlet(
 ) {
     RoutedMeshlet result{0u, false};
     const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, scene.B, pc.MeshletSlot)[candidate.MeshletAddress];
-    const Affine world = scene.Models(pc.ModelSlot)[instance_slot];
+    const Affine world = scene.Model(instance_slot);
     if (!LodClusterVisible(scene, pc, meshlet, world, InstanceFinestOnly(scene, pc, instance), group_table)) return result;
     result.Coarse = meshlet.RefinedGroup != InvalidOffset;
     const MeshletBounds bounds = ResolveMeshletBounds(scene, pc, candidate, instance_slot, instance, meshlet, world);
@@ -343,7 +343,7 @@ inline uint SilhouetteRoutes(
     const uint route = SourceSurfaceRoute(scene.B, pc, i);
     if (route == uint(MeshletRoute::Blend) || route == uint(MeshletRoute::Transmission)) return 1u << route;
     const MeshletRecord meshlet = BindlessBuffer(MeshletRecord, scene.B, pc.MeshletSlot)[entry.MeshletAddress];
-    const MeshletBounds bounds = ResolveMeshletBounds(scene, pc, entry, instance_slot, instance, meshlet, scene.Models(pc.ModelSlot)[instance_slot]);
+    const MeshletBounds bounds = ResolveMeshletBounds(scene, pc, entry, instance_slot, instance, meshlet, scene.Model(instance_slot));
     const bool hidden = !bounds.Valid ||
         !BoxPastPyramid(scene, pc.PyramidSamplerSlot, bounds.Center, bounds.Ax, bounds.Ay, bounds.Az, 0.0f, true);
     return hidden ? 1u << route : 0u;
@@ -408,7 +408,7 @@ inline LodWork ResolveLodNode(const thread Scene &scene, MeshletCullPushConstant
     const uint instance_slot = BindlessBuffer(uint, scene.B, pc.InstanceMapSlot)[entry.Instance];
     if (instance_slot == InvalidOffset || entry.NodeAddress == InvalidOffset) return {};
     const LodNode node = BindlessBuffer(LodNode, scene.B, pc.LodNodeSlot)[entry.NodeAddress];
-    if (!LodNodeVisible(scene, node, scene.Models(pc.ModelSlot)[instance_slot])) return {};
+    if (!LodNodeVisible(scene, node, scene.Model(instance_slot))) return {};
     // The final level emits the complete range of nodes deeper than the recorded depth.
     if (pc.LodFinalLevel != 0u) {
         const uint count = node.Members == InvalidOffset ? 0u : node.MeshletCount;

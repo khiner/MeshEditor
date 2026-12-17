@@ -40,7 +40,7 @@ std::vector<PointerRow> BuildRows() {
         {"/nodes/{}/scale", Node, Target<&Transform::S>()},
         {"/nodes/{}/weights", Node, {state::Key<MorphWeightRange>(), 0, 0, ValueKind::Float}},
         {"/nodes/{}/weights/{}", Node, {state::Key<MorphWeightRange>(), 0, 1, ValueKind::Float}},
-        {"/nodes/{}/extensions/KHR_node_visibility/visible", Node, {state::Key<Visibility>(), offsetof(Visibility, Visible), 1, ValueKind::Bool}},
+        {"/nodes/{}/extensions/KHR_node_visibility/visible", Node, ::animation::Target<&Visibility::Visible>()},
         {"/materials/{}/pbrMetallicRoughness/baseColorFactor", Material, Target<&PBRMaterial::BaseColorFactor>()},
         {"/materials/{}/pbrMetallicRoughness/metallicFactor", Material, Target<&PBRMaterial::MetallicFactor>()},
         {"/materials/{}/pbrMetallicRoughness/roughnessFactor", Material, Target<&PBRMaterial::RoughnessFactor>()},

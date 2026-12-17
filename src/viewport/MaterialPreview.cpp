@@ -16,7 +16,7 @@
 #include "numeric/Angles.h"
 #include "numeric/QuaternionMath.h"
 #include "object/ObjectOps.h"
-#include "render/GpuBuffers.h"
+#include "render/GpuBufferOps.h"
 #include "render/Pipelines.h"
 #include "render/SceneUpdates.h"
 #include "state/Registry.h"
@@ -99,8 +99,8 @@ void Build(state::Registry &r, MaterialPreviewScene &preview) {
     constexpr auto Unselected = MeshObjectCreateInfo::SelectBehavior::None;
     preview.Floor = AddMesh(b, CreateMesh(b, Floor()).StoreId, {.Name = "Floor", .Select = Unselected, .Scene = scene}).second;
     // Use Blender area light watts as lumens here because both renderers divide flux by π times area.
-    AddLight(b, {.Name = "SquaredLight", .Transform = {.P = YUp(vec3{-1.0845f, -.5092f, .466f}), .R = YUpRotation(vec3{-9.86f, -76.24f, 35.11f})}, .Select = Unselected, .Scene = scene}, SceneLight{.Intensity = 8.f, .Type = LightType::Rectangle, .Size = {.4f, .4f}});
-    AddLight(b, {.Name = "CircularLight", .Transform = {.P = YUp(vec3{.9256f, -1.1602f, 1.0034f}), .R = YUpRotation(vec3{22.21f, 55.36f, -23.f})}, .Select = Unselected, .Scene = scene}, SceneLight{.Intensity = 54.978f, .Type = LightType::Ellipse, .Size = {.33f, .33f}});
+    AddLight(b, {.Name = "SquaredLight", .Transform = {.P = YUp(vec3{-1.0845f, -.5092f, .466f}), .R = YUpRotation(vec3{-9.86f, -76.24f, 35.11f})}, .Select = Unselected, .Scene = scene}, SceneLight{.Intensity = 8.f / std::numbers::pi_v<float>, .Type = LightType::Rectangle, .Width = .4f, .Height = .4f});
+    AddLight(b, {.Name = "CircularLight", .Transform = {.P = YUp(vec3{.9256f, -1.1602f, 1.0034f}), .R = YUpRotation(vec3{22.21f, 55.36f, -23.f})}, .Select = Unselected, .Scene = scene}, SceneLight{.Intensity = 54.978f / std::numbers::pi_v<float>, .Type = LightType::Ellipse, .Width = .33f, .Height = .33f});
     // A 100 mm lens on a 32 mm sensor.
     const vec3 eye = YUp(vec3{.9236f, .0009f, .7248f}), toward = YUp(vec3{-.8367f, 0, -.5477f});
     b.patch<ViewCameraState>(preview.Viewport, [&](ViewCameraState &view) {
@@ -113,6 +113,48 @@ void Build(state::Registry &r, MaterialPreviewScene &preview) {
         // Trace a diffuse bounce to illuminate unlit faces from the floor.
         display.RayTracing.Diffuse = DiffuseLighting::RayTraced;
     });
+}
+
+// Append the active scene's evaluated domes after the preview rig. The two registries
+// share texture and distribution slots, but instance indices and light links are local.
+void SyncDomes(const state::Registry &r, MaterialPreviewScene &preview, const SceneBuffers *world) {
+    auto &b = *preview.R;
+    auto &scene = b.edit<SceneBuffers>(SceneOf(b, preview.Viewport));
+    const auto &owner = r.Resources.get<const GpuBuffers>();
+    const auto domes = owner.LightBindings.GetSpan<LightBinding>(world ? world->VisibleLights(false, true) : Range{});
+    const auto count = uint32_t(domes.size());
+    auto &slots = preview.DomeTransforms;
+    const bool has_dome = world && world->HasDome;
+    const bool layout = slots.Count != count || scene.Lights.Count != scene.DomeStart + count;
+    bool changed = layout || scene.HasDome != has_dome;
+    if (!changed && !count) return;
+    auto &buffers = b.Resources.get<GpuBuffers>();
+    const auto first = uint32_t(buffers.LightIndices.size());
+    if (slots.Count != count) {
+        if (slots.Count) FreeInstances(b, slots);
+        slots = AllocateInstances(b, count);
+    }
+    if (layout) {
+        scene.Lights.Count = scene.DomeStart + count;
+        auto lights = buffers.LightBindings.SetCount<LightBinding>(scene.Lights.Count).subspan(scene.DomeStart);
+        buffers.LightSources.SetCount<LightSource>(first + count);
+        for (uint32_t i = 0; i < count; ++i) lights[i] = {slots.Offset + i, first + i};
+    }
+
+    const auto sources = owner.LightSources.GetSpan<LightSource>();
+    const auto transforms = owner.Instances.TransformBuffer.GetSpan<Affine>();
+    auto values = buffers.LightSources.GetMutableSpan<LightSource>({first, count});
+    auto models = buffers.Instances.TransformBuffer.GetMutableSpan<Affine>(slots);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &source = sources[domes[i].Source];
+        const auto &model = transforms[domes[i].Transform];
+        if (!layout && models[i] == model && std::ranges::equal(BytesOf(values[i]), BytesOf(source))) continue;
+        values[i] = source;
+        models[i] = model;
+        changed = true;
+    }
+    scene.HasDome = has_dome;
+    if (changed) RequestFrame(b, preview.Viewport);
 }
 
 void SetShape(MaterialPreviewScene &preview, PreviewShape shape) {
@@ -178,7 +220,8 @@ void SubmitMaterialPreview(state::Registry &r) {
     auto &b = *preview->R;
     const auto settings = r.get<const MaterialPreview>(subject->Material);
     const auto active = FindActiveViewport(r);
-    const auto *world = settings.World && active != state::Null ? r.try_get<const ImageLight>(SceneOf(r, active)) : nullptr;
+    const auto source = settings.World && active != state::Null ? SceneOf(r, active) : state::Null;
+    const auto *world = source != state::Null ? r.try_get<const ImageLight>(source) : nullptr;
     MaterialPreviewScene::Drawn drawn{std::move(*subject), settings, world ? std::optional{*world} : std::nullopt, graph::MaterialsRevision(r)};
     if (preview->Shown != drawn) {
         // Show node output as unlit base color on the default record.
@@ -201,6 +244,7 @@ void SubmitMaterialPreview(state::Registry &r) {
         preview->Shown = std::move(drawn);
     }
     ProcessComponentEvents(b);
+    SyncDomes(r, *preview, source != state::Null ? r.try_get<const SceneBuffers>(source) : nullptr);
     SubmitViewports(b);
 }
 

@@ -3,6 +3,7 @@
 #include "usd/CameraFields.h"
 #include "usd/Conversion.h"
 #include "usd/Geom.h"
+#include "usd/LightFields.h"
 #include "usd/TransformOps.h"
 
 #include "Parallel.h"
@@ -218,7 +219,6 @@ struct MeshJob {
 
 // Append Cylinder_1 and Capsule_1 after ShapeType values.
 constexpr std::array ShapeTypes{"Cube", "Sphere", "Cylinder", "Cone", "Capsule", "Plane", "Cylinder_1", "Capsule_1"};
-constexpr std::array LightTypes{"DistantLight", "SphereLight", "RectLight", "DiskLight", "CylinderLight"};
 
 struct Reader {
     const Stage &S;
@@ -238,7 +238,6 @@ struct Reader {
     StageTime Timing;
     Time Sample{}, Base{};
     bool UseMotion{true};
-    bool Sampling{false}; // Sample reads repeat default-time diagnostics.
     // Expand instances under or containing a SkelRoot at instance paths for skinning.
     std::vector<SkeletonBinding> Bindings;
     uint32_t SkelRootDepth{0};
@@ -250,12 +249,11 @@ struct Reader {
     std::vector<std::array<std::string, 3>> SkeletalPrims;
     std::map<std::string, bool, std::less<>> ColorMultiplied;
     std::vector<std::pair<std::string, uint32_t>> LightPrims;
-    std::string DomePath;
     std::string Root;
     bool Reached{false};
 
     void Problem(std::string text) {
-        if (!Sampling) ++ProblemCounts[std::move(text)];
+        ++ProblemCounts[std::move(text)];
     }
 
     // Inherit the nearest model:drawMode.
@@ -292,12 +290,17 @@ struct Reader {
     // Read each ordered attribute once. A paired inverse shares the same value and schedule.
     void ReadTransform(Prim prim, SceneNode &node) {
         const auto order = GetArray<Token>(prim, "xformOpOrder");
-        if (!order) return;
+        const auto ops = order ? EffectiveOrder(*order) : std::span<const Token>{};
+        node.Local.Reset = order && ops.size() != order->size();
+        // Converted transforms map between two converted bases. Optics and emitters have
+        // intrinsic local axes, so restore their frame and cancel it for inheriting children.
+        const auto frame = C.ZUp && (TypeName(prim) == "Camera" || std::ranges::contains(LightTypes, TypeName(prim)));
+        const auto parent_frame = C.ZUp && !node.Local.Reset && node.Parent != NoIndex &&
+            (std::holds_alternative<SceneCamera>(Out.Nodes[node.Parent].Content) || std::holds_alternative<Light>(Out.Nodes[node.Parent].Content));
+        if (ops.empty() && frame == parent_frame) return;
         TransformStack stack;
-        const auto ops = EffectiveOrder(*order);
-        node.Local.Reset = ops.size() != order->size();
         std::vector<std::string_view> names;
-        bool compact = !ops.empty();
+        bool compact = !frame && !parent_frame && !ops.empty();
         Transform trs;
         int prior = -1;
         for (const auto &token : ops) {
@@ -382,6 +385,12 @@ struct Reader {
             }
             stack.Values.push_back(std::move(op));
         }
+        const auto rotate = [&](size_t pos, double degrees) {
+            const auto i = stack.Insert(pos, OpKind::RotateX, "upAxis");
+            stack.Values[i].Default = {degrees};
+        };
+        if (parent_frame) rotate(0, 90);
+        if (frame) rotate(stack.Order.size(), -90);
         if (compact) {
             node.Local.Base = trs;
             for (auto &ch : node.Tracks) {
@@ -762,30 +771,46 @@ struct Reader {
         return shape;
     }
 
+    // Optics and emitters share attribute timing. Convert after reading each independent authored value.
+    template<class T>
+    void ReadField(Prim prim, SceneNode &node, bool &resampled, std::string_view name, ChannelTarget target, auto &field, auto convert, T fallback) {
+        auto attr = AttributeOf(prim, name);
+        if (attr && name.starts_with("inputs:") && !Connections(*attr).empty()) {
+            const auto source = SourceOf(prim, name);
+            if (const auto *input = std::get_if<Property>(&source)) {
+                if (input->Name != name || Path(input->Owner) != Path(prim)) attr = AttributeOf(input->Owner, input->Name);
+                else Problem(std::format("Unresolved light connection {}.{} uses its local value", node.Path, name));
+            } else Problem(std::format("Light connection {}.{} is retained with its local fallback", node.Path, name));
+        }
+        const auto get = [&](Time t) { return attr ? Get<T>(*attr, t) : std::nullopt; };
+        field = convert(get({}).value_or(fallback));
+        if (!attr) return;
+        const auto times = SampleTimes(std::array{attr}, Timing, resampled);
+        if (times.empty()) return;
+        AnimationChannel ch{.Target = target};
+        if (target.Held()) ch.Interp = AnimationInterpolation::Step;
+        const auto append = [](auto &dst, auto value) {
+            if constexpr (std::same_as<decltype(value), vec3>) dst.insert(dst.end(), {value.x, value.y, value.z});
+            else dst.push_back(float(value));
+        };
+        if constexpr (std::same_as<T, double>) ch.WideRest = field;
+        else append(ch.Rest, field);
+        for (double t : times) {
+            auto v = get(t);
+            if (!v) ch.Blocks.push_back(uint32_t(ch.Times.size()));
+            ch.Times.push_back(Timing.Seconds(t));
+            const auto sample = convert(v.value_or(fallback));
+            if constexpr (std::same_as<T, double>) ch.Wide.push_back(sample);
+            else append(ch.Values, sample);
+        }
+        node.Tracks.push_back(std::move(ch));
+    }
+
     void ReadCamera(Prim prim, SceneNode &node, bool &resampled) {
         auto &shot = std::get<SceneCamera>(node.Content);
         auto &camera = shot.Optics;
-        auto read = [&]<class T>(std::string_view name, ChannelTarget target, auto &field, auto convert, T fallback) {
-            auto attr = AttributeOf(prim, name);
-            const auto get = [&](Time t) { return attr ? Get<T>(*attr, t) : std::nullopt; };
-            field = convert(get({}).value_or(fallback));
-            if (!attr) return;
-            const auto times = SampleTimes(std::array{attr}, Timing, resampled);
-            if (times.empty()) return;
-            AnimationChannel ch{.Target = target};
-            if constexpr (std::same_as<T, double>) ch.WideRest = field;
-            else ch.Rest.push_back(float(field));
-            for (double t : times) {
-                auto v = get(t);
-                if (!v) ch.Blocks.push_back(uint32_t(ch.Times.size()));
-                ch.Times.push_back(Timing.Seconds(t));
-                const auto sample = convert(v.value_or(fallback));
-                if constexpr (std::same_as<T, double>) ch.Wide.push_back(sample);
-                else ch.Values.push_back(float(sample));
-            }
-            node.Tracks.push_back(std::move(ch));
-        };
-        read("projection", animation::ProjectionTarget(), camera.Parallel, [](const Token &v) { return v.Text == "orthographic"; }, Token{"perspective"});
+        const auto read = [&](auto &&...args) { ReadField(prim, node, resampled, args...); };
+        read("projection", animation::Target<&CameraOptics::Parallel>(), camera.Parallel, [](const Token &v) { return v.Text == "orthographic"; }, Token{"perspective"});
         CameraScalars(C.Scale, Timing.TimeCodesPerSecond, [&]<auto M>(std::string_view name, double scale, auto fallback) {
             read(name, animation::Target<M>(), camera.*M, [=](auto v) { return v * scale; }, fallback);
         });
@@ -810,183 +835,145 @@ struct Reader {
         }
     }
 
-    // Convert to linear Rec. 709 and apply the optional temperature tint.
-    vec3 LightColor(Prim prim, Time time = {}) {
-        auto color = Read<Float3>(prim, "inputs:color", Float3{1, 1, 1}, time);
-        if (const auto attribute = AttributeOf(prim, "inputs:color")) {
-            const auto space = ColorSpaceOf(prim, *attribute);
-            if (const auto converted = mx::ToLinearRec709(mx::SpaceName(space), {color[0], color[1], color[2]})) color = {(*converted)[0], (*converted)[1], (*converted)[2]};
-            else Problem(std::format("Light colors in color space '{}' read as linear Rec. 709", space));
+    vec3 LinearColor(Prim prim, std::string_view name, Float3 c) {
+        if (const auto attr = AttributeOf(prim, name)) {
+            const auto space = ColorSpaceOf(prim, *attr);
+            if (const auto linear = mx::ToLinearRec709(mx::SpaceName(space), {c[0], c[1], c[2]})) return {(*linear)[0], (*linear)[1], (*linear)[2]};
+            Problem(std::format("Light colors in color space '{}' read as linear Rec. 709", space));
         }
-        vec3 result{color[0], color[1], color[2]};
-        if (Read<bool>(prim, "inputs:enableColorTemperature", false, time)) result = result * BlackbodyColor(Read<float>(prim, "inputs:colorTemperature", 6500, time));
-        return result;
-    }
-    // Return blackbody color at unit luminance in linear Rec. 709.
-    static vec3 BlackbodyColor(float kelvin) {
-        // Integrate Planck's law using the Wyman, Sloan and Shirley fit to CIE 1931.
-        const auto g = [](double x, double mu, double s1, double s2) { const double t = (x - mu) / (x < mu ? s1 : s2); return std::exp(-0.5 * t * t); };
-        double X = 0, Y = 0, Z = 0;
-        for (double nm = 380; nm <= 780; nm += 5) {
-            const double l = nm * 1e-9, planck = 1.0 / (std::pow(l, 5) * (std::exp(0.0143877735 / (l * double(std::max(kelvin, 100.f)))) - 1));
-            X += planck * (1.056 * g(nm, 599.8, 37.9, 31.0) + 0.362 * g(nm, 442.0, 16.0, 26.7) - 0.065 * g(nm, 501.1, 20.4, 26.2));
-            Y += planck * (0.821 * g(nm, 568.8, 46.9, 40.5) + 0.286 * g(nm, 530.9, 16.3, 31.1));
-            Z += planck * (1.217 * g(nm, 437.0, 11.8, 36.0) + 0.681 * g(nm, 459.0, 26.0, 13.8));
-        }
-        const double r = 3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z, gr = -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z, b = 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z;
-        return vec3{float(std::max(r, 0.0) / Y), float(std::max(gr, 0.0) / Y), float(std::max(b, 0.0) / Y)};
+        return {c[0], c[1], c[2]};
     }
 
-    double LightRadius(Prim prim, Time time, bool as_point) const {
-        return as_point ? 0 : std::max(Read<float>(prim, "inputs:radius", 0.5f, time), 0.f) * C.Scale;
-    }
-    static float LightAngularDiameter(Prim prim, Time time) {
-        return std::clamp(Read<float>(prim, "inputs:angle", 0.53f, time), 0.f, 360.f);
-    }
-
-    std::optional<SceneLight> ReadLight(Prim prim, std::string_view type, Time time = {}) {
-        const double s = C.Scale;
-        const bool normalize = Read<bool>(prim, "inputs:normalize", false, time);
-        const double radiance = Read<float>(prim, "inputs:intensity", type == "DistantLight" ? 50000.f : 1.f, time) * std::exp2(Read<float>(prim, "inputs:exposure", 0, time));
-        SceneLight light{.Range = float(Read<float>(prim, "mesheditor:range", 0, time) * s), .Color = LightColor(prim, time), .Intensity = 0};
-        if (type == "DistantLight") {
-            light.Type = LightType::Directional;
-            light.AngularDiameter = LightAngularDiameter(prim, time);
-            const double half = light.AngularDiameter * std::numbers::pi / 360;
-            const double sine = std::sin(half);
-            const double factor = half == 0 ? 1 : std::numbers::pi * (half <= std::numbers::pi / 2 ? sine * sine : 2 - sine * sine);
-            light.Intensity = float(normalize ? radiance : radiance * factor);
-        } else if (type == "SphereLight") {
-            const double local_radius = LightRadius(prim, time, Read<bool>(prim, "treatAsPoint", false, time));
-            light.Radius = float(local_radius);
-            // The projected disc is one quarter of the sphere's surface area.
-            light.Intensity = float(normalize && local_radius != 0 ? radiance * 0.25 : radiance);
-            if (!normalize && local_radius != 0) {
-                auto world = Stack.back().World;
-                if (time) {
-                    world = Identity4;
-                    for (const auto &parent : Stack) {
-                        if (ResetsTransformStack(parent.P)) world = Identity4;
-                        if (const auto local = LocalTransform(parent.P, time)) world = Multiply(world, std::bit_cast<Matrix4>(local->Rows));
-                    }
-                }
-                // The renderer represents an anisotropically scaled sphere by its largest radius.
-                const double scale = std::max({std::hypot(world[0], world[1], world[2]), std::hypot(world[4], world[5], world[6]), std::hypot(world[8], world[9], world[10])});
-                const double radius = local_radius * scale;
-                light.Intensity = float(radiance * std::numbers::pi * radius * radius);
+    void ReadLight(Prim prim, std::string_view type, SceneNode &node, bool &resampled) {
+        auto &data = std::get<Light>(node.Content);
+        auto &light = data.Value;
+        const auto authored = [&](std::string_view name) {
+            auto attr = AttributeOf(prim, name);
+            return attr && IsAuthored(*attr);
+        };
+        // ShapingAPI defaults to a 90° cone. An explicit full sphere lets focus and IES work without a cone.
+        const auto angle = AttributeOf(prim, "inputs:shaping:cone:angle");
+        const bool cone = authored("inputs:shaping:cone:softness") ||
+            (angle && IsAuthored(*angle) ? Get<float>(*angle) != 180.f || HasTimeSamplesOrSpline(*angle) || !Connections(*angle).empty() :
+                                           std::ranges::contains(ApiSchemas(prim), "ShapingAPI"));
+        light.VersionedDome = type == "DomeLight_1";
+        light.Type = light.VersionedDome ? LightType::Dome : LightType(std::ranges::find(LightTypes, type) - LightTypes);
+        if (light.Type == LightType::Point && cone) light.Type = LightType::Spot;
+        light.Cone = cone && light.Type != LightType::Spot;
+        light.SmoothCone = cone && !authored("mesheditor:innerAngle");
+        light.Circular = light.Type == LightType::Ellipse && !authored("mesheditor:height");
+        LightFields(light, C.Scale, [&]<auto M>(std::string_view name, auto fallback, double factor) {
+            const auto target = animation::Target<M>();
+            if constexpr (std::same_as<decltype(fallback), vec3>)
+                ReadField(prim, node, resampled, name, target, light.*M, [&](auto c) { return LinearColor(prim, name, c); }, Float3{fallback.x, fallback.y, fallback.z});
+            else ReadField(prim, node, resampled, name, target, light.*M, [&](auto v) { return v < 0 && (name == "inputs:shadow:distance" || name == "inputs:shadow:falloff") ? double(v) : double(v) * factor; }, fallback);
+        });
+        const auto asset = [&]<auto M>(std::string_view name, auto &paths) {
+            ReadField(prim, node, resampled, name, animation::Target<M>(), light.*M, [&](const AssetPath &path) {
+                if (path.Authored.empty()) return 0u;
+                return LightAssets::Index(paths, path.Resolved.empty() ? path.Authored : path.Resolved); }, AssetPath{});
+        };
+        asset.template operator()<&SceneLight::Profile>("inputs:shaping:ies:file", data.Profiles);
+        if (light.UsesImage()) {
+            asset.template operator()<&SceneLight::Map>("inputs:texture:file", data.Images);
+            if (const auto texture = AttributeOf(prim, "inputs:texture:file")) data.ColorSpace = mx::SpaceName(ColorSpaceOf(prim, *texture));
+            data.Image = HeldImageOf(prim);
+        }
+        if (light.Type == LightType::Dome) {
+            const auto index = [&](std::string_view name, const auto &choices, const Token &v) {
+                const auto it = std::ranges::find(choices, v.Text);
+                if (it != std::end(choices)) return uint32_t(it - std::begin(choices));
+                Problem(std::format("Unknown {} value {}", name, v.Text));
+                return 0u;
+            };
+            ReadField(prim, node, resampled, "inputs:texture:format", animation::Target<&SceneLight::Mapping>(), light.Mapping, [&](const Token &v) { return index("inputs:texture:format", LightMaps, v); }, Token{"automatic"});
+            if (light.VersionedDome) {
+                light.Pole = DomePole(index("poleAxis", DomePoles, Read<Token>(prim, "poleAxis", Token{"scene"})));
+                if (light.Pole == DomePole::Scene && C.ZUp) light.Pole = DomePole::Z;
             }
-            const auto cone = AttributeOf(prim, "inputs:shaping:cone:angle");
-            if (cone && IsAuthored(*cone)) {
-                const double outer = Read<float>(prim, "inputs:shaping:cone:angle", 90, time) * std::numbers::pi / 180;
-                if (outer < std::numbers::pi / 2) {
-                    light.Type = LightType::Spot;
-                    light.OuterConeAngle = float(outer);
-                    light.InnerConeAngle = float(outer * (1 - std::clamp(double(Read<float>(prim, "inputs:shaping:cone:softness", 0, time)), 0.0, 1.0)));
-                }
-            }
-        } else if (type == "RectLight" || type == "DiskLight") {
-            const bool rect = type == "RectLight";
-            const double width = rect ? Read<float>(prim, "inputs:width", 1, time) * s : Read<float>(prim, "inputs:radius", 0.5f, time) * 2 * s;
-            const double height = Read<float>(prim, rect ? "inputs:height" : "mesheditor:height", rect ? 1.f : float(width / s), time) * s;
-            const double area = rect ? width * height : std::numbers::pi * width * height / 4;
-            light.Type = rect ? LightType::Rectangle : LightType::Ellipse;
-            light.Size = {float(width), float(height)};
-            light.Intensity = float(std::numbers::pi * radiance * (normalize ? 1 : area));
-            if (const auto texture = AttributeOf(prim, "inputs:texture:file"); texture && IsAuthored(*texture)) Problem("Rect light textures are left out");
-        } else if (type == "CylinderLight") {
-            // Approximate cylinder flux with a one-sided rectangle of length × diameter facing -Z.
-            const double length = Read<float>(prim, "inputs:length", 1, time) * s, radius = Read<float>(prim, "inputs:radius", 0.5f, time) * s;
-            light.Type = LightType::Rectangle;
-            light.Size = {float(length), float(2 * radius)};
-            light.Intensity = float(std::numbers::pi * radiance * (normalize ? 1 : 2 * std::numbers::pi * radius * length));
-            Problem("Cylinder lights import as rectangle lights of the same flux");
-        } else {
-            return {};
         }
-        return light;
     }
 
-    void ReadDome(Prim prim, const std::string &type) {
-        if (std::ranges::any_of(Stack, &Pending::Invisible)) return Problem(std::format("Invisible {} prims are left out", type));
-        if (Out.DomeLight) return Problem(std::format("{} prims after the first visible dome are left out", type));
-        // Use local Y except for DomeLight_1 with an explicit or inherited Z pole.
-        const auto pole = type == "DomeLight_1" ? TokenOf(prim, "poleAxis", "scene") : std::string{"Y"};
-        const bool pole_z = pole == "Z" || (pole == "scene" && C.ZUp);
+    // Only a static, top-level world can retain scene ownership after an external edit.
+    bool SceneWorld(Prim prim) {
+        if (Out.DomeLight || !Read<bool>(prim, "mesheditor:sceneWorld", false) || Stack.size() != 1 || CurrentPrototype != NoIndex ||
+            Stack.back().Invisible || !Children(prim).empty() || !VariantSets(prim).empty() || Read<bool>(prim, "inputs:shadow:enable", true)) return false;
+        for (const auto &name : PropertyNames(prim)) {
+            if (const auto attr = AttributeOf(prim, name); attr && IsAuthored(*attr)) {
+                if (HasTimeSamplesOrSpline(*attr) || !Connections(*attr).empty()) return false;
+                if (name.starts_with("collection:") || (name.starts_with("inputs:") && name != "inputs:color" && name != "inputs:intensity" && name != "inputs:texture:file" && name != "inputs:shadow:enable")) return false;
+            } else if (const auto rel = RelationshipOf(prim, name); rel && IsAuthored(*rel)) return false;
+        }
+        return true;
+    }
+
+    void ReadDome(Prim prim) {
         const auto texture = AttributeOf(prim, "inputs:texture:file");
         const auto file = texture ? Get<AssetPath>(*texture) : std::nullopt;
         const auto space = file && !file->Authored.empty() ? mx::SpaceName(ColorSpaceOf(prim, *texture)) : std::string{};
         if (!std::ranges::contains(mx::LinearRec709Spaces(), space)) Problem(std::format("Dome light texture color space '{}' uses automatic decoding", space));
-        const auto format = TokenOf(prim, "inputs:texture:format", "automatic");
-        if (format != "automatic" && format != "latlong") Problem(std::format("Dome light textures of format {} read as latlong", format));
-        // Sample at Ry(90°) R⁻¹ A⁻¹ d for world direction d and dome rotation R.
-        // The rotation maps USD longitudes 0 and π/2 at +Z and +X to +X and -Z.
         const auto &world = Stack.back().World;
-        std::array<vec3, 3> axes;
-        for (int c = 0; c < 3; ++c) axes[c] = Normalize(vec3{float(world[c * 4]), float(world[c * 4 + 1]), float(world[c * 4 + 2])});
-        const auto environment = [&](vec3 d) {
-            const vec3 usd = C.ZUp ? vec3{d.x, -d.z, d.y} : d;
-            const vec3 local{Dot(axes[0], usd), Dot(axes[1], usd), Dot(axes[2], usd)};
-            // For Z poles replace Y with Z and Z with -Y.
-            const vec3 pole_y = pole_z ? vec3{local.x, local.z, -local.y} : local;
-            return vec3{pole_y.z, pole_y.y, -pole_y.x};
-        };
-        DomePath = Path(prim);
+        mat3 frame;
+        for (int c = 0; c < 3; ++c) frame[c] = Normalize(C.Direction({float(world[c * 4]), float(world[c * 4 + 1]), float(world[c * 4 + 2])}));
         Out.DomeLight = Dome{
             .File = file ? file->Resolved : std::string{},
             .ColorSpace = space,
             .Image = HeldImageOf(prim),
-            .Color = LightColor(prim),
-            .Intensity = float(Read<float>(prim, "inputs:intensity", 1) * std::exp2(Read<float>(prim, "inputs:exposure", 0))),
-            .Environment = mat3{environment({1, 0, 0}), environment({0, 1, 0}), environment({0, 0, 1})},
+            .Color = LinearColor(prim, "inputs:color", Read<Float3>(prim, "inputs:color", {1, 1, 1})),
+            .Intensity = Read<float>(prim, "inputs:intensity", 1),
+            .Environment = DomeToImage * Transpose(frame),
             .Kept = {{{Path(prim), Keep(prim, *NamesOf(std::span{&prim, 1u}).front())}}},
         };
         if (file && !file->Authored.empty() && file->Resolved.empty()) Problem(std::format("The dome light texture '{}' does not resolve", file->Authored));
     }
 
     // Preserve prim membership outside prototypes through node rules.
-    Link ReadLink(std::string_view light_path, std::string_view name) {
+    Link ReadLink(std::string_view light_path, std::string_view name, std::vector<std::vector<uint32_t>> &parts) {
         const auto membership = LightLinkMembership(S, light_path, name);
         const auto &rules = membership.Rules;
         if (membership.Expressions.empty() && rules.size() == 1u && rules.begin()->first == "/" && rules.begin()->second == Expansion::ExpandPrims) return {};
-        Link link{.IncludeRoot = Includes(membership, "/")};
-        std::vector<bool> included(Out.Nodes.size());
+        Link link{.IncludeRoot = Includes(membership, "/"), .ExplicitOnly = membership.ExplicitOnly};
+        if (membership.Expressions.size() == 1 && rules.empty()) link.Expression = membership.Expressions.front();
+        if (parts.empty() && !Out.Prototypes.empty()) {
+            parts.resize(Out.Prototypes.size());
+            for (uint32_t n = 0; n < Out.Nodes.size(); ++n)
+                if (const auto proto = Out.Nodes[n].Prototype; proto != NoIndex) parts[proto].push_back(n);
+        }
+        std::vector<bool> included(Out.Nodes.size()), proxy(Out.Nodes.size());
+        std::vector<uint32_t> route;
+        const auto visit = [&](this const auto &self, uint32_t n, const std::string &path, bool inherited) -> void {
+            const auto &node = Out.Nodes[n];
+            const bool value = Includes(membership, path);
+            (route.empty() ? included : proxy)[n] = value;
+            route.push_back(n);
+            if (value != (inherited && !link.ExplicitOnly) || rules.contains(path)) link.Rules.emplace(route, value);
+            if (const auto *instance = std::get_if<Instance>(&node.Content); instance && instance->Prototype < Out.Prototypes.size()) {
+                const auto &prefix = Out.Prototypes[instance->Prototype].Path;
+                const auto next = rules.lower_bound(path + "/");
+                if (!membership.Expressions.empty() || (next != rules.end() && next->first.starts_with(path + "/"))) {
+                    for (uint32_t child : parts[instance->Prototype]) {
+                        const auto &part = Out.Nodes[child];
+                        if (part.Path.size() <= prefix.size()) continue;
+                        self(child, path + part.Path.substr(prefix.size()), part.Parent == NoIndex ? value : bool(proxy[part.Parent]));
+                    }
+                }
+            }
+            route.pop_back();
+        };
         for (uint32_t n = 0; n < Out.Nodes.size(); ++n) {
             const auto &node = Out.Nodes[n];
-            if (node.Prototype != NoIndex) continue;
-            included[n] = Includes(membership, node.Path);
-            if (included[n] != (node.Parent == NoIndex ? link.IncludeRoot : bool(included[node.Parent]))) link.Rules.emplace_back(n, included[n]);
+            visit(n, node.Path, node.Parent == NoIndex ? link.IncludeRoot : bool(included[node.Parent]));
         }
-        for (const auto &[path, _] : rules) {
-            const auto holds = [&](const SceneNode &node) { return (std::holds_alternative<Instance>(node.Content) || std::holds_alternative<PointInstancer>(node.Content)) && path.starts_with(node.Path + "/"); };
-            if (std::ranges::any_of(Out.Nodes, holds)) Problem("Light links to prims inside instances are left out");
-        }
+        if (!membership.Unsupported.empty()) Problem(std::format("Unsupported collection predicate or reference '{}' on {}", membership.Unsupported, light_path));
         return link;
     }
-    bool CastsShadows(std::string_view light_path) {
-        const auto prim = PrimAt(S, light_path);
-        if (!prim) return true;
-        const auto enable = AttributeOf(*prim, "inputs:shadow:enable");
-        if (enable && !TimeSamples(*enable).empty()) Problem(std::format("Time-varying shadow:enable on {} imports at its default value", light_path));
-        if (std::ranges::any_of(std::array{"inputs:shadow:color", "inputs:shadow:distance", "inputs:shadow:falloff", "inputs:shadow:falloffGamma"}, [&](const char *name) {
-                const auto attribute = AttributeOf(*prim, name);
-                return attribute && IsAuthored(*attribute);
-            })) Problem("Light shadow colors, distances and falloffs are left out");
-        return Read<bool>(*prim, "inputs:shadow:enable", true);
-    }
     void ReadLinks() {
+        std::vector<std::vector<uint32_t>> parts;
         for (const auto &[path, node] : LightPrims) {
             auto &light = std::get<Light>(Out.Nodes[node].Content);
-            light.LightLink = ReadLink(path, "lightLink");
-            light.ShadowLink = ReadLink(path, "shadowLink");
-            if (Out.Nodes[node].Prototype != NoIndex && (light.LightLink != Link{} || light.ShadowLink != Link{})) {
-                Problem("Links of lights in instance prototypes are left out");
-                light.LightLink = light.ShadowLink = {};
-            }
-            if (!CastsShadows(path)) light.ShadowLink = {.IncludeRoot = false};
+            light.LightLink = ReadLink(path, "lightLink", parts);
+            light.ShadowLink = ReadLink(path, "shadowLink", parts);
         }
-        if (!Out.DomeLight) return;
-        Out.DomeLight->ShadowLink = CastsShadows(DomePath) ? ReadLink(DomePath, "shadowLink") : Link{.IncludeRoot = false};
-        if (ReadLink(DomePath, "lightLink") != Link{}) Problem("Dome light light links are left out, so the dome lights every surface");
     }
 
     void ReadPointInstancer(Prim prim, uint32_t node) {
@@ -1022,59 +1009,10 @@ struct Reader {
             for (const auto t : times) visible.push_back(Get<Token>(*visibility, t).value_or(Token{}).Text == "invisible" ? 0.f : 1.f);
             add(ChannelField::Visible, times, std::move(visible), std::array{Out.Nodes[node].Invisible ? 0.f : 1.f});
         }
-        const auto sample = [&](std::initializer_list<std::string_view> names, auto &&read, std::vector<std::optional<Attribute>> attributes = {}) {
-            for (const auto name : names) attributes.push_back(AttributeOf(prim, name));
-            const auto times = SampleTimes(attributes, Timing, resampled);
-            Sampling = true;
-            for (const auto t : times) read(t);
-            Sampling = false;
-            return times;
-        };
         const auto &content = Out.Nodes[node].Content;
         if (std::holds_alternative<SceneCamera>(content)) ReadCamera(prim, Out.Nodes[node], resampled);
-        else if (const auto *light = std::get_if<Light>(&content)) {
-            const auto rest = light->Value;
-            std::vector<std::optional<Attribute>> shape_transforms;
-            const auto normalization = type == "SphereLight" ? AttributeOf(prim, "inputs:normalize") : std::nullopt;
-            if (type == "SphereLight" && (!Read<bool>(prim, "inputs:normalize", false) || (normalization && !TimeSamples(*normalization).empty()))) {
-                for (const auto &parent : Stack) {
-                    if (ResetsTransformStack(parent.P)) shape_transforms.clear();
-                    shape_transforms.append_range(TransformAttributes(parent.P));
-                }
-            }
-            std::vector<float> color, intensity, inner, outer;
-            const auto times = sample(
-                {"inputs:intensity", "inputs:exposure", "inputs:color", "inputs:enableColorTemperature", "inputs:colorTemperature", "inputs:normalize", "inputs:angle", "inputs:radius", "treatAsPoint", "inputs:width", "inputs:height", "inputs:length", "inputs:shaping:cone:angle", "inputs:shaping:cone:softness"},
-                [&](double t) {
-                    const auto l = ReadLight(prim, type, t).value_or(rest);
-                    color.append_range(std::array{l.Color.x, l.Color.y, l.Color.z});
-                    intensity.push_back(l.Intensity);
-                    inner.push_back(l.InnerConeAngle);
-                    outer.push_back(l.OuterConeAngle);
-                },
-                std::move(shape_transforms)
-            );
-            add(ChannelField::Color, times, std::move(color), std::array{rest.Color.x, rest.Color.y, rest.Color.z});
-            add(ChannelField::Intensity, times, std::move(intensity), std::array{rest.Intensity});
-            if (rest.Type == LightType::Spot) {
-                add(ChannelField::InnerConeAngle, times, std::move(inner), std::array{rest.InnerConeAngle});
-                add(ChannelField::OuterConeAngle, times, std::move(outer), std::array{rest.OuterConeAngle});
-            }
-            if (type == "SphereLight") {
-                std::vector<float> radius;
-                bool has_sphere = !Read<bool>(prim, "treatAsPoint", false);
-                const auto size_times = sample({"inputs:radius", "treatAsPoint"}, [&](double t) {
-                    const bool as_point = Read<bool>(prim, "treatAsPoint", false, t);
-                    radius.push_back(float(LightRadius(prim, t, as_point)));
-                    has_sphere |= !as_point;
-                });
-                if (has_sphere) add(ChannelField::LightRadius, size_times, std::move(radius), std::array{rest.Radius}, true);
-            } else if (type == "DistantLight") {
-                std::vector<float> angle;
-                const auto size_times = sample({"inputs:angle"}, [&](double t) { angle.push_back(LightAngularDiameter(prim, t)); });
-                add(ChannelField::LightAngularDiameter, size_times, std::move(angle), std::array{rest.AngularDiameter}, true);
-            }
-        } else if (std::holds_alternative<Shape>(content)) {
+        else if (std::holds_alternative<Light>(content)) ReadLight(prim, type, Out.Nodes[node], resampled);
+        else if (std::holds_alternative<Shape>(content)) {
             constexpr std::array names{"size", "radius", "radiusTop", "radiusBottom", "height", "width", "length", "axis"};
             if (std::ranges::any_of(names, [&](const char *name) {
                     const auto attribute = AttributeOf(prim, name);
@@ -1255,14 +1193,12 @@ struct Reader {
             node.GeometrySource = Out.Nodes[owner].Path;
         } else if (type == "Camera") {
             node_here().Content = SceneCamera{};
-        } else if (std::ranges::contains(LightTypes, type)) {
-            if (auto light = ReadLight(prim, type)) {
-                node_here().Content = Light{.Value = *light};
-                LightPrims.emplace_back(Path(prim), Stack.back().Node);
-            }
-        } else if (type == "DomeLight" || type == "DomeLight_1") {
-            ReadDome(prim, type);
+        } else if (type == "DomeLight" && SceneWorld(prim)) {
+            ReadDome(prim);
             hold_kept = false;
+        } else if (std::ranges::contains(LightTypes, type)) {
+            node_here().Content = Light{};
+            LightPrims.emplace_back(Path(prim), Stack.back().Node);
         } else if (type == "PointInstancer") {
             node_here();
             ReadPointInstancer(prim, Stack.back().Node);

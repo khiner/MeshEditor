@@ -58,6 +58,8 @@ bool SyncViewportRenderResources(state::Registry &, state::Entity viewport, nume
 // Test Hidden and, for placed entities, PlacedHidden on the owner and placement sources at every depth.
 // Parent visibility is local to each object's scene.
 bool PlacedHidden(const state::Registry &, state::Entity);
+// Include the visibility held at the start and end of the shot.
+bool VisibleDuring(const state::Registry &, state::Entity, double start, double end);
 // Whether the node draws hidden in the scene: PlacedHidden, or outside the scene.
 bool HiddenIn(const state::Registry &, state::Entity, state::Entity scene);
 // Return Selected and Active bits for the object or its placement according to SelectionOwner.

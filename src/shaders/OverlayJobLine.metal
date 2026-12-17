@@ -135,6 +135,25 @@ inline ExtrasLineVertex ExtrasLineVertexAt(OverlayJob job, uint line, uint end, 
     if (line < range_lines) return {CirclePoint(line, end, LightRangeSegments, range, 0.0f), VCLASS_BILLBOARD};
 
     uint local = line - range_lines;
+    if (job.ExtrasKind == ExtrasLineKind::LightCylinder) {
+        const uint rings = params.z > 0 ? 2u * SpotConeSegments : 0u;
+        if (local < rings) {
+            const float2 yz = CirclePoint(local % SpotConeSegments, end, SpotConeSegments, params.z, 0).xy;
+            return {float3(local < SpotConeSegments ? -params.y : params.y, yz), VCLASS_NONE};
+        }
+        local -= rings;
+        const uint edges = rings ? 4u : 1u;
+        if (local < edges) return {float3(end ? params.y : -params.y, CirclePoint(local, 0, 4, params.z, 0).xy), VCLASS_NONE};
+        local -= edges;
+    } else if ((job.ExtrasKind == ExtrasLineKind::LightPoint || job.ExtrasKind == ExtrasLineKind::LightSpot) && params.w > 0) {
+        if (local < 3u * SpotConeSegments) {
+            const float3 p = CirclePoint(local % SpotConeSegments, end, SpotConeSegments, params.w, 0);
+            return {local < SpotConeSegments ? p : local < 2u * SpotConeSegments ? p.yzx :
+                                                                                   p.zxy,
+                    VCLASS_NONE};
+        }
+        local -= 3u * SpotConeSegments;
+    }
     if (job.ExtrasKind == ExtrasLineKind::LightRectangle || job.ExtrasKind == ExtrasLineKind::LightEllipse) {
         const bool rectangle = job.ExtrasKind == ExtrasLineKind::LightRectangle;
         const uint outline = rectangle ? 4u : SpotConeSegments;
@@ -179,7 +198,7 @@ inline ExtrasLineVertex ExtrasLineClipVertex(
 ) {
     const uint object_id = BindlessBuffer(InstanceRecord, scene.B, pc.InstanceSlot)[job.InstanceIndex].ObjectId;
     auto vertex_at = ExtrasLineVertexAt(job, line, end, scene.View.LookThroughObjectId != 0u && object_id == scene.View.LookThroughObjectId);
-    const Affine world = scene.Models(pc.ModelSlot)[job.InstanceIndex];
+    const Affine world = scene.Model(job.InstanceIndex);
     vertex_at.Position = ObjectExtrasWorldPos(scene, world, vertex_at.Position, vertex_at.Class);
     clip = scene.ViewProj() * float4(vertex_at.Position, 1.0f);
     return vertex_at;
@@ -203,7 +222,7 @@ inline float4 OverlayJobClipVertex(
         vertex_class = ExtrasLineClipVertex(scene, pc, job, element, end, clip).Class;
         return clip;
     }
-    const Affine world = scene.Models(pc.ModelSlot)[job.InstanceIndex];
+    const Affine world = scene.Model(job.InstanceIndex);
     float3 local;
     if (job.Kind == OverlayJobKind::Bounds) {
         const AABB bounds = BindlessBuffer(AABB, bindless, pc.BoundsSlot)[job.InstanceIndex];

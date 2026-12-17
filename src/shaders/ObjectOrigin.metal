@@ -25,7 +25,7 @@ vertex ObjectOriginVaryings ObjectOriginVertex(
     if ((state & (STATE_SELECTED | STATE_ACTIVE)) == 0u || (state & STATE_HIDDEN) != 0u) return culled;
     const uint mesh = scene.InstanceRecords(view.InstanceRecordSlot)[slot].Mesh;
     if (mesh != InvalidOffset && (scene.MeshRecords(view.MeshRecordSlot)[mesh].Display.Flags & uint(MeshletInstanceFlag::OverlayOnly)) != 0u) return culled;
-    const float4 clip = scene.ViewProj() * float4(float3(scene.Models(pc.TransformSlot)[slot].P), 1.0f);
+    const float4 clip = scene.ViewProj() * float4(float3(scene.Model(slot).P), 1.0f);
     if (clip.w <= 0.0f) return culled;
     const float2 offset = OriginCorners[vertex_id] * (pc.RadiusPx + 1.0f);
     constant ViewportThemeColors &colors = scene.Theme.Colors;

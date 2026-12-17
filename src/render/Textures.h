@@ -1,12 +1,14 @@
 #pragma once
 
 #include "gpu/IblSamplers.h"
+#include "metal/Buffer.h"
 #include "metal/Image.h"
 #include "render/LightComponents.h"
 
 #include "state/Entity.h"
 #include <expected>
 #include <filesystem>
+#include <map>
 #include <optional>
 
 namespace mtl {
@@ -49,16 +51,21 @@ struct TextureStore {
     TextureStore &operator=(TextureStore &&) = default;
 };
 
-struct CubemapEntry {
+struct SampledImage {
     mtl::Texture Image;
     NS::SharedPtr<MTL::SamplerState> Sampler;
     uint32_t SamplerSlot;
 };
 
 struct EnvironmentPrefiltered {
-    CubemapEntry DiffuseEnv; // 32×32, 1 mip
-    CubemapEntry SpecularEnv; // 256×256, 9 mips (sheen reuses this)
+    SampledImage DiffuseEnv; // 32×32, 1 mip
+    SampledImage SpecularEnv; // 256×256, 9 mips (sheen reuses this)
     std::string Name;
+};
+
+struct PhotometricProfile {
+    std::optional<mtl::Buffer> Data;
+    float Gain{};
 };
 
 struct HdriEntry {
@@ -67,23 +74,31 @@ struct HdriEntry {
     std::optional<EnvironmentPrefiltered> Prefiltered;
 };
 
+struct EnvironmentUpload {
+    mtl::Texture Source, Diffuse;
+    std::vector<mtl::Texture> Specular;
+    uint32_t Mapping;
+};
 struct EnvironmentStore {
     std::vector<HdriEntry> Hdris;
     // Cache each environment used by a shown scene or none on load failure.
     std::vector<std::pair<ImageLightSource, std::optional<EnvironmentPrefiltered>>> Imported;
+    std::map<LightTexture, std::optional<SampledImage>> Panels;
+    std::map<std::string, PhotometricProfile, std::less<>> Profiles;
+    std::map<uint32_t, mtl::Buffer> Distributions;
+    std::vector<uint32_t> PendingDistributions;
+    std::vector<EnvironmentUpload> PendingEnvironments;
     EnvironmentPrefiltered EmptySceneWorld; // 1x1 flat-color cubemap, the world of a scene without an image light.
-
-    EnvironmentStore() = default;
-    EnvironmentStore(const EnvironmentStore &) = delete;
-    EnvironmentStore &operator=(const EnvironmentStore &) = delete;
-    EnvironmentStore(EnvironmentStore &&) = default;
-    EnvironmentStore &operator=(EnvironmentStore &&) = default;
 };
 
 // Clamp a requested anisotropy to the device limit (1 when unsupported).
 float ClampMaxAnisotropy(float requested);
 // Apply maximum anisotropy only to samplers filtering across mip levels.
 void BuildSamplers(const mtl::Context &, mtl::BindlessSet &, TextureStore &, float max_anisotropy);
+struct LightSource;
+void FinishEnvironments(state::Registry &);
+uint32_t EnvironmentDistribution(state::Registry &, uint32_t texture);
+std::string ResolveLightAssets(state::Registry &, state::Entity, const SceneLight &, LightSource &);
 void ReleaseEnvironmentSamplerSlots(mtl::BindlessSet &, const EnvironmentStore &);
 
 // Synchronous mip-0 readback in the image's native RGBA8/BGRA8 order.
@@ -103,10 +118,8 @@ struct TextureSync {
 TextureSync SyncTextures(state::Registry &, std::span<const ImageRead> op_reads, std::span<const state::Entity> alpha_images);
 // Release unused texture slots and textures whose image lost its slot.
 void ReserveImageSlots(state::Registry &);
-// Decodes and prefilters the image light's source into cubemaps at two new cube sampler slots.
-std::expected<EnvironmentPrefiltered, std::string> MaterializeImageLight(state::Registry &, const ImageLightSource &);
-// Release imported environments to reload sources on next use.
-void ResetImportedEnvironments(state::Registry &);
+// Cache each world or dome once, including failures.
+const EnvironmentPrefiltered *ResolveEnvironment(state::Registry &, const ImageLightSource &, std::string &error);
 // Release environments no longer referenced by image lights.
 void ReleaseOrphanEnvironments(state::Registry &);
 // Return the loaded environment or the empty world.

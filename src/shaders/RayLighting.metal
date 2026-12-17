@@ -75,38 +75,6 @@ inline RayClosureWeights GlassWeights(const thread eevee_glass::Closure &cl) {
     return {float4(cl.Reflection, cl.Roughness), float4(cl.Transmission, cl.roughness(1u)), float4(EncodeRayNormal(cl.N), cl.Roughness, cl.Thickness)};
 }
 
-// Glossy reflection of the scene lights by a surface whose glass closure carries transmission and diffuse light.
-inline float4 ShadeGlassDirect(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt) {
-    float4 base_color, unlit;
-    if (ShadeUnlit<false>(scene, scene.View, ctx, uint(MeshPrimitiveTopology::Triangle), float2(0), base_color, unlit)) return unlit;
-    const PbrClosure cl = EvaluatePbrMaterial<false>(scene, scene.View, ctx, base_color, rt.Lut);
-    const PbrAreaTerms area = AreaTerms(scene.View, cl, rt.Lut);
-    uint rng = RaySeed(scene, ctx);
-    float3 direct(0);
-    ForEachLight(scene, scene.View, ctx, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
-        if (ShadowLight(scene, ctx, rt, cl, record, light, rng, false, float2(0))) direct += ReflectLight(cl, light, area, rt.Lut, false).Glossy;
-    });
-    return PbrSurfaceColor<false>(scene, scene.View, ctx, cl, direct, ctx.Occlusion(*cl.Material).Value);
-}
-
-// Scene lights and image-based lighting of the part of a surface outside its glass closure.
-// EEVEE light_eval_single shares visibility across the material closures.
-inline float4 ShadeGlassSurface(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, float glass_fraction) {
-    float4 base_color, unlit;
-    if (ShadeUnlit<false>(scene, scene.View, ctx, uint(MeshPrimitiveTopology::Triangle), float2(0), base_color, unlit)) return unlit;
-    const PbrClosure cl = EvaluatePbrMaterial<false>(scene, scene.View, ctx, base_color, rt.Lut);
-    const PbrAreaTerms area = AreaTerms(scene.View, cl, rt.Lut);
-    uint rng = RaySeed(scene, ctx);
-    float3 direct(0);
-    ForEachLight(scene, scene.View, ctx, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
-        if (!ShadowLight(scene, ctx, rt, cl, record, light, rng, false, float2(0))) return;
-        const PbrLightColor l = ReflectLight(cl, light, area, rt.Lut, true);
-        direct += l.Diffuse * (1.0f - glass_fraction) + l.Glossy;
-    });
-    const PbrImageLight image = ImageLight(scene, scene.View, ctx, cl);
-    return PbrSurfaceColor<false>(scene, scene.View, ctx, cl, direct + (image.Diffuse + image.Glossy) * (1.0f - glass_fraction), image.Occlusion);
-}
-
 // Inlining breaks GPU compilation of PbrRaySpecial with transmission, alpha blending and no scene lights.
 __attribute__((noinline)) float3 ShadeCoverageLayer(const thread Scene &scene, const thread RayScene &rt, const thread DecodedSurface &surface, float3 direction, float footprint, float coverage, bool allow_feedback, uint pattern_word) {
     device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[surface.V.MaterialIndex];
@@ -124,9 +92,8 @@ __attribute__((noinline)) float3 ShadeCoverageLayer(const thread Scene &scene, c
         const float4 reflected = eevee_glass::generate(cl, 0u, float2(0), origin);
         const float4 refracted = eevee_glass::generate(cl, 1u, float2(0), origin);
         color = cl.Reflection * getSpecularSample(scene, reflected.xyz, cl.Roughness * float(max(scene.View.Ibl.SpecularEnvMipCount, 1u) - 1u)).rgb;
-        if (dot(refracted.xyz, refracted.xyz) > 0.0f) color += cl.Transmission * getSpecularSample(scene, refracted.xyz, cl.roughness(1u) * float(max(scene.View.Ibl.SpecularEnvMipCount, 1u) - 1u)).rgb;
-        if (cl.Fraction < 1.0f) color += ShadeGlassSurface(scene, ctx, rt, cl.Fraction).rgb;
-        else color += ShadeGlassDirect(scene, ctx, rt).rgb;
+        if (dot(refracted.xyz, refracted.xyz) > 0.0f) color += cl.Transmission * (getSpecularSample(scene, refracted.xyz, cl.roughness(1u) * float(max(scene.View.Ibl.SpecularEnvMipCount, 1u) - 1u)).rgb + DomeBackground(scene, refracted.xyz, cl.roughness(1u), surface.InstanceSlot));
+        color += ShadeSecondary(scene, ctx, uint(MeshPrimitiveTopology::Triangle), float2(0), rt, cl.Fraction).rgb;
     } else if (coverage > 0.0f) {
         const bool cached = rt.HistoryValid && allow_feedback && RayCameraState(rt).Count == 0u && dot(surface.GeometricNormal, -direction) * dot(surface.GeometricNormal, float3(scene.View.CameraPosition) - surface.V.WorldPosition) > 0.0f && coverage >= 1.0f &&
             RayFeedback(rt.Feedback, rt.HistoryGeometry, rt.HistoryNormal, rt.HistoryMaterial, rt.Motion, rt.PreviousViewProj, rt.PreviousClipToWorld, rt.ApplyMotion,
@@ -144,13 +111,6 @@ inline float RayBlendAlpha(const thread Scene &scene, const thread DecodedSurfac
         if (ctx.Computes(PbrInput::Alpha)) return ctx.Computed(PbrInput::Alpha) * surface.V.VertexColor.a;
     }
     return RaySurfaceAlpha(scene, surface, m);
-}
-// The environment light along a ray past its first surface, when the environment's shadow link excludes that surface's link cell.
-inline float3 LinkedEnvironment(const thread Scene &scene, const thread RayScene &rt, const thread DecodedSurface &surface, float3 direction) {
-    const uint cells = scene.View.EnvironmentShadowCells;
-    if (cells == 0u || (cells & BindlessBuffer(uint, scene.B, scene.View.InstanceLinkSlot)[surface.InstanceSlot]) == 0u) return float3(0);
-    const float3 origin = RayOrigin(surface.V.WorldPosition, surface.GeometricNormal, direction);
-    return RayOccluded(scene, rt.Geometry(~cells), origin, direction, INFINITY, false, false) ? float3(0) : getSpecularSample(scene, direction, 0.0f).rgb;
 }
 struct RayCameraPixel {
     uint2 Pixel;
@@ -174,17 +134,19 @@ inline uint LayerPatternWord(const thread Scene &scene, const thread RayScene &r
 // Secondary lighting uses native shading at the Metal geometry hit.
 // Use pattern_word for first-surface inputs and data reads for deeper surfaces.
 // Read computed inputs for all camera hits including identity from the pixel fragment list.
-inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene &rt, DecodedSurface surface, float3 direction, float footprint, const thread RayMediumState *initial_media, float initial_distance, thread float *camera_hole = nullptr, uint pattern_word = 0u, const thread RayCameraPixel *camera = nullptr, uint4 identity = uint4(InvalidOffset)) {
+inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene &rt, DecodedSurface surface, float3 direction, float footprint, const thread RayMediumState *initial_media, float initial_distance, thread float *camera_hole = nullptr, uint pattern_word = 0u, const thread RayCameraPixel *camera = nullptr, uint4 identity = uint4(InvalidOffset), uint transmission_receiver = InvalidOffset) {
     float3 result(0), throughput = initial_media ? RayMediumAttenuation(scene, *initial_media, initial_distance) : float3(1);
     float uncovered = 1.0f;
     if (camera_hole) *camera_hole = 0.0f;
     for (uint depth = 0u; depth < 64u; ++depth) {
         if (!surface.Valid) {
             if (camera_hole) *camera_hole = uncovered;
-            else result += throughput * getSpecularSample(scene, direction, 0.0f).rgb;
+            else {
+                result += throughput * getSpecularSample(scene, direction, 0.0f).rgb;
+                if (transmission_receiver != InvalidOffset) result += throughput * DomeBackground(scene, direction, 0.f, transmission_receiver);
+            }
             break;
         }
-        if (!camera_hole && depth == 0u) result += throughput * LinkedEnvironment(scene, rt, surface, direction);
         device const PBRMaterial &m = scene.Materials(scene.View.MaterialSlot)[surface.V.MaterialIndex];
         const uint word = depth == 0u && pattern_word != 0u ? pattern_word : camera && identity.x != InvalidOffset ? LayerPatternWord(scene, rt, *camera, identity, surface.V.MaterialIndex) :
                                                                                                                      0u;
@@ -214,41 +176,6 @@ inline void DeferPatternHit(device uint *hits, device RayLightingSample &sample,
     hits[PatternHitEntries + 2u * at + 1u] = hit.w;
 }
 
-// Selection probabilities of the lobes a traced ray samples, in proportion to their weighted albedos.
-// Transmitted is the fraction of diffuse samples that pass through the surface.
-struct RayLobeWeights {
-    float Diffuse, Specular, Sheen, Coat, Transmitted, Fuzz;
-};
-__attribute__((always_inline)) inline RayLobeWeights SampleWeights(const thread PbrClosure &cl, float reflection_weight) {
-    constexpr float3 Average(1.0f / 3.0f);
-    const float reflected = TraceDiffuse ? dot(cl.DiffuseWeight, Average) : 0.0f;
-    const float transmitted = TraceDiffuse ? dot(cl.DiffuseTransmissionWeight, Average) : 0.0f;
-    const bool glossy = reflection_weight > 0.0f;
-    const float specular = glossy ? dot(cl.SpecularAlbedo, Average) : 0.0f;
-    const float sheen = glossy && cl.HasSheen ? dot(cl.SheenWeight, Average) * cl.SheenAlbedo : 0.0f;
-    const float coat = glossy && cl.HasClearcoat ? cl.CoatAlbedo : 0.0f;
-    const float fuzz = EnableFuzz && glossy && cl.HasFuzz ? dot(cl.FuzzWeight, Average) * cl.FuzzAlbedo : 0.0f;
-    const float diffuse = reflected + transmitted, total = diffuse + specular + sheen + coat + fuzz;
-    const float scale = total > 0.0f ? 1.0f / total : 0.0f;
-    return {diffuse * scale, specular * scale, sheen * scale, coat * scale, diffuse > 0.0f ? transmitted / diffuse : 0.0f, fuzz * scale};
-}
-__attribute__((always_inline)) inline float SamplePdf(const thread PbrClosure &cl, RayLobeWeights weights, float3 L) {
-    return (weights.Diffuse > 0.0f ? weights.Diffuse * DiffusePdf(cl.N, L, weights.Transmitted) : 0.0f) +
-        (weights.Specular > 0.0f ? weights.Specular * GgxPdf(cl.N, cl.V, L, GgxAlpha(cl.Roughness)) : 0.0f) +
-        (weights.Sheen > 0.0f ? weights.Sheen * SheenPdf(cl.N, L) : 0.0f) +
-        (weights.Coat > 0.0f ? weights.Coat * GgxPdf(cl.ClearcoatN, cl.V, L, GgxAlpha(cl.ClearcoatRoughness)) : 0.0f) +
-        (EnableFuzz && weights.Fuzz > 0.0f ? weights.Fuzz * FuzzDistribution(cl.N, cl.V, L, cl.FuzzRoughness) : 0.0f);
-}
-// Samples a direction from the lobe that `component` selects, or returns zero for a sample the lobe rejects.
-__attribute__((always_inline)) inline float3 SampleLobe(const thread PbrClosure &cl, RayLobeWeights weights, float2 u, float component) {
-    if (component < weights.Diffuse) return DiffuseSample(cl.N, u, component < weights.Diffuse * weights.Transmitted);
-    if (component < weights.Diffuse + weights.Sheen) return SheenSample(cl.N, u);
-    if (EnableFuzz && component < weights.Diffuse + weights.Sheen + weights.Fuzz) return FuzzSample(cl.N, cl.V, cl.FuzzRoughness, u);
-    const bool coat = component >= weights.Diffuse + weights.Sheen + weights.Fuzz + weights.Specular;
-    const float3 n = coat ? cl.ClearcoatN : cl.N;
-    const auto sample = GgxSample(n, cl.V, GgxAlpha(coat ? cl.ClearcoatRoughness : cl.Roughness), u);
-    return sample.pdf > 0.0f ? sample.direction : float3(0);
-}
 // Check the sampled direction against the lobe's side of the geometric surface.
 __attribute__((always_inline)) inline bool SampleFacing(const thread PbrContext &ctx, const thread PbrClosure &cl, float3 L) {
     const bool transmitted = TraceDiffuse && cl.DiffuseTransmission > 0.0f && dot(cl.N, L) < 0.0f;
@@ -274,7 +201,7 @@ inline float3 ShadeIndirect(const thread Scene &scene, const thread PbrContext &
     roughness = TraceRoughness(cl);
     const float reflection_weight = TracedReflection(roughness, view);
     const uint ray_count = (reflection_weight > 0.0f || TraceDiffuse) ? max(sample_count, 1u) : 0u;
-    const RayLobeWeights weights = SampleWeights(cl, reflection_weight);
+    const RayLobeWeights weights = SampleWeights(cl, reflection_weight, TraceDiffuse);
     const AreaEmitter no_emitter{};
     uint rng = RaySeed(scene, ctx);
     float3 ray_color(0);
@@ -283,8 +210,8 @@ inline float3 ShadeIndirect(const thread Scene &scene, const thread PbrContext &
         const float component = RayRandom(rng);
         float3 L = SampleLobe(cl, weights, u, component);
         const float environment_weight = any(float3(view.EnvIntensity) > 0.0f) && (weights.Diffuse > 0.0f || weights.Sheen > 0.0f || weights.Fuzz > 0.0f || cl.Roughness > 0.15f) ? 0.5f : 0.0f;
-        if (RayRandom(rng) < environment_weight) L = transpose(view.EnvRotation.Unpack()) * SampleRayEnvironment(rt.Environment, float2(RayRandom(rng), RayRandom(rng)));
-        const float pdf = (1.0f - environment_weight) * SamplePdf(cl, weights, L) + environment_weight * RayEnvironmentPdf(rt.Environment, view.EnvRotation.Unpack() * L);
+        if (RayRandom(rng) < environment_weight) L = transpose(view.EnvRotation.Unpack()) * SampleRayEnvironment(BindlessBuffer(float, scene.B, view.WorldDistribution), float2(RayRandom(rng), RayRandom(rng)));
+        const float pdf = (1.0f - environment_weight) * SamplePdf(cl, weights, L) + environment_weight * RayEnvironmentPdf(BindlessBuffer(float, scene.B, view.WorldDistribution), view.EnvRotation.Unpack() * L);
         if (pdf <= 0.0f || !SampleFacing(ctx, cl, L)) continue;
         const PbrLightColor l = ReflectLight(cl, PbrLight{L, L, float3(1.0f / (float(ray_count) * pdf)), false, no_emitter}, PbrAreaTerms{}, rt.Lut, TraceDiffuse);
         const float3 throughput = l.Diffuse + l.Glossy * reflection_weight;
@@ -306,7 +233,7 @@ inline void ShadeReuse(const thread Scene &scene, const thread PbrContext &ctx, 
     constant SceneViewUBO &view = scene.View;
     const float reflection_weight = TracedReflection(TraceRoughness(cl), view);
     const uint ray_count = (reflection_weight > 0.0f || TraceDiffuse) ? reuse.Count : 0u;
-    const RayLobeWeights weights = SampleWeights(cl, reflection_weight);
+    const RayLobeWeights weights = SampleWeights(cl, reflection_weight, TraceDiffuse);
     const AreaEmitter no_emitter{};
     const float coverage = SurfaceCoverage(*cl.Material, base_color);
     for (uint i = 0u; i < ray_count; ++i) {
@@ -438,17 +365,7 @@ inline float4 ShadeDirect(const thread Scene &scene, const thread PbrContext &ct
     device const PBRMaterial &material = *cl.Material;
     roughness = TraceRoughness(cl);
     const float reflection_weight = TracedReflection(roughness, view);
-    const PbrAreaTerms area = AreaTerms(view, cl, rt.Lut);
-    float2 shadow_blue_noise{};
-    if (EnableShadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(view) && !ctx.Secondary) shadow_blue_noise = rt.Lut.read(NoisePixel(view, uint2(ctx.In.Position.xy)), 0u).xy;
-    uint rng = RaySeed(scene, ctx);
-    float3 direct(0);
-    ForEachLight(scene, scene.View, ctx, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
-        if (!ShadowLight(scene, ctx, rt, cl, record, light, rng, true, shadow_blue_noise)) return;
-        const PbrLightColor l = ReflectLight(cl, light, area, rt.Lut, true);
-        direct += l.Diffuse + l.Glossy;
-    });
-
+    const float3 direct = DirectLighting(scene, ctx, rt, cl, true);
     float ao = 1.0f;
     float3 indirect_color(0);
     if (opaque) {
@@ -868,8 +785,8 @@ kernel void PbrRayGenerate(
             ctx.Opaque = true;
             device const auto &material = scene.Materials(view.MaterialSlot)[decoded.V.MaterialIndex];
             float3 direct(0);
-            if (cl.Fraction < 1.0f) direct = ShadeGlassSurface(scene, ctx, rays, cl.Fraction).rgb;
-            else if ((EnableSceneLights && view.UseSceneLightsRender && view.LightCount) || any(float3(material.EmissiveFactor) > 0.0f)) direct = ShadeGlassDirect(scene, ctx, rays).rgb;
+            if (cl.Fraction < 1 || SceneLightCount(view) || any(float3(material.EmissiveFactor) > 0))
+                direct = ShadeSecondary(scene, ctx, uint(MeshPrimitiveTopology::Triangle), float2(0), rays, cl.Fraction).rgb;
             direct_lighting.write(float4(direct, 1), pixel);
         }
         for (uint lobe = 0u; lobe < 2u; ++lobe) {
@@ -962,7 +879,13 @@ kernel void PbrRayShade(
         if (EnablePatterns && !PatternResume && !cached && hit.Valid && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[hit.V.MaterialIndex].Program.Index != InvalidOffset) {
             return DeferPatternHit(pattern_hits, pattern_queue[queue_index], queue_index, hit_identity);
         }
-        if (!cached) incoming = TraceRayRadiance(scene, rays, hit, ray.xyz, origin.w, glass ? nullptr : &camera_media, hit.Valid ? length(hit.V.WorldPosition - position.xyz) : INFINITY, nullptr, PatternResume ? PatternRingWord(view, listed) : 0u);
+        if (!cached) {
+            // Reflection already samples the sky with the direct lights. Glass transmission follows the refracted path.
+            const uint receiver = glass && lobe && view.LightCount > view.DomeStart ?
+                DecodeVisibility(float2(pixel) + .5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets).InstanceSlot :
+                InvalidOffset;
+            incoming = TraceRayRadiance(scene, rays, hit, ray.xyz, origin.w, glass ? nullptr : &camera_media, hit.Valid ? length(hit.V.WorldPosition - position.xyz) : INFINITY, nullptr, PatternResume ? PatternRingWord(view, listed) : 0u, nullptr, uint4(InvalidOffset), receiver);
+        }
         incoming *= view.Exposure;
         if (!glass) incoming *= RayMediumAttenuation(scene, camera_media, length(float3(view.CameraPosition) - position.xyz));
         if (hit.Valid) {

@@ -139,23 +139,66 @@ fastgltf::Camera ConvertCameraToFg(const CameraOptics &optics, std::string_view 
     return camera;
 }
 
-void OverlayRest(const state::Registry &r, state::Entity e, auto &record) {
+template<class T> T RestOf(const state::Registry &r, state::Entity e, T record) {
     if (const auto *clips = r.try_get<const AnimationClips>(e))
         for (const auto &clip : clips->Clips)
             for (const auto &channel : clip.Channels) animation::ApplyChannel(record, channel);
+    return record;
+}
+template<class T> T RestOf(const state::Registry &r, state::Entity e) { return RestOf(r, e, r.get<const T>(e)); }
+
+// Use far-field candela for a bulb and on-axis illuminance for a sun.
+float PunctualIntensity(const SceneLight &l) {
+    constexpr float pi = std::numbers::pi_v<float>;
+    float k = std::max(0.f, l.Gain());
+    if (l.Type == LightType::Directional && l.AngularDiameter > 0) {
+        const float a = std::clamp(l.AngularDiameter, 0.f, 360.f) * pi / 360;
+        const float sin2 = std::sin(a) * std::sin(a);
+        if (a > pi / 2) return k * (l.Normalize ? 1 / (2 - sin2) : pi);
+        if (!l.Normalize) k *= pi * sin2;
+    } else if (l.Type != LightType::Directional && !l.Ideal && l.Radius > 0)
+        k *= l.Normalize ? .25f : pi * l.Radius * l.Radius;
+    return k;
+}
+float SpotAngle(const SceneLight &l) { return std::clamp(l.OuterConeAngle, 1.e-6f, std::numbers::pi_v<float> / 2); }
+float SpotInner(const SceneLight &l) { return std::clamp(l.InnerAngle(), 0.f, std::nextafter(SpotAngle(l), 0.f)); }
+
+// KHR_lights_punctual bounds RGB to [0,1]. Use one scale per light across clips so
+// linear color ramps stay linear and a color edit doesn't require intensity keys.
+float LightColorScale(const state::Registry &r, state::Entity entity, SceneLight peak) {
+    bool varies = false;
+    if (const auto *clips = r.try_get<const AnimationClips>(entity)) {
+        for (const auto &clip : clips->Clips) {
+            varies |= clip.Find(animation::Target<&SceneLight::UseTemperature>()) || (peak.UseTemperature && clip.Find(animation::Target<&SceneLight::Temperature>()));
+            if (const auto *rgb = clip.Find(animation::Target<&SceneLight::Color>())) {
+                for (size_t i = 0; i < rgb->Times.size(); ++i) {
+                    const auto *v = rgb->Values.data() + rgb->ValueOffset(i);
+                    peak.Color = Max(peak.Color, vec3{v[0], v[1], v[2]});
+                }
+            }
+        }
+    }
+    // The largest component of the blackbody table is red at 1000 K.
+    if (varies) {
+        peak.Color = vec3{std::max({peak.Color.x, peak.Color.y, peak.Color.z})};
+        peak.UseTemperature = 1;
+        peak.Temperature = 1000;
+    }
+    const auto color = peak.Tint();
+    return std::max({1.f, color.x, color.y, color.z});
 }
 
-fastgltf::Light ConvertLightToFg(const SceneLight &pl, std::string_view name) {
+fastgltf::Light ConvertLightToFg(const SceneLight &pl, float scale, std::string_view name) {
     const auto type = pl.Type == LightType::Point ? fastgltf::LightType::Point : pl.Type == LightType::Spot ? fastgltf::LightType::Spot :
                                                                                                               fastgltf::LightType::Directional;
     const bool is_spot = type == fastgltf::LightType::Spot;
     return {
         .type = type,
-        .color = std::bit_cast<fastgltf::math::nvec3>(pl.Color),
-        .intensity = pl.Intensity,
+        .color = std::bit_cast<fastgltf::math::nvec3>(Clamp(pl.Tint() / scale, 0.f, 1.f)),
+        .intensity = PunctualIntensity(pl) * scale,
         .range = (type != fastgltf::LightType::Directional && pl.Range > 0) ? fastgltf::optional<fastgltf::num>{pl.Range} : fastgltf::optional<fastgltf::num>{},
-        .innerConeAngle = is_spot ? fastgltf::optional<fastgltf::num>{pl.InnerConeAngle} : fastgltf::optional<fastgltf::num>{},
-        .outerConeAngle = is_spot ? fastgltf::optional<fastgltf::num>{pl.OuterConeAngle} : fastgltf::optional<fastgltf::num>{},
+        .innerConeAngle = is_spot ? fastgltf::optional<fastgltf::num>{SpotInner(pl)} : fastgltf::optional<fastgltf::num>{},
+        .outerConeAngle = is_spot ? fastgltf::optional<fastgltf::num>{SpotAngle(pl)} : fastgltf::optional<fastgltf::num>{},
         .name = std::string{name},
     };
 }
@@ -420,8 +463,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     // Export area light nodes without lights because KHR_lights_punctual supports only directional, point and spot lights.
     std::vector<state::Entity> light_entities;
     for (const auto [e, light] : r.view<const SceneLight>().each()) {
-        if (!IsAreaLight(light.Type)) light_entities.emplace_back(e);
-        else std::println(stderr, "Warning: light '{}' is an area light, which glTF cannot store. Its node exports without a light.", GetName(r, e));
+        if (IsPunctual(light.Type)) light_entities.emplace_back(e);
+        else std::println(stderr, "Warning: light '{}' has no glTF punctual representation. Its node exports without a light.", GetName(r, e));
     }
     const auto light_entities_ordered = ordered_by_source(light_entities, node_of(&GltfNode::Light));
     std::unordered_map<state::Entity, uint32_t> camera_entity_to_index, light_entity_to_index;
@@ -561,6 +604,19 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     }
 
     fastgltf::Asset asset;
+    std::vector<float> light_scales;
+    light_scales.reserve(light_entities_ordered.size());
+    asset.lights.reserve(light_entities_ordered.size());
+    for (const auto entity : light_entities_ordered) {
+        const auto *node = r.try_get<const GltfNode>(entity);
+        const auto pl = RestOf<SceneLight>(r, entity);
+        if (pl.SmoothCone || pl.Focus || pl.Profile || pl.Diffuse != 1 || pl.Specular != 1 || !pl.Shadows || pl.ShadowDistance >= 0 || pl.ShadowColor != vec3{} || r.all_of<LightLinks>(entity))
+            std::println(stderr, "Warning: glTF uses punctual cone falloff and omits light shaping, influence and shadow rules on '{}'.", GetName(r, entity));
+        if (pl.Type == LightType::Directional ? pl.AngularDiameter > 0 : !pl.Ideal && pl.Radius > 0) std::println(stderr, "Warning: light '{}' exports with zero size because glTF punctual lights have no size.", GetName(r, entity));
+        light_scales.push_back(LightColorScale(r, entity, pl));
+        asset.lights.emplace_back(ConvertLightToFg(pl, light_scales.back(), node ? node->LightName : std::string_view{}));
+    }
+
     asset.defaultScene = 0;
     const auto mark_hidden = [&](this const auto &self, uint32_t ni) -> bool {
         auto &node = nodes[ni];
@@ -573,11 +629,6 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     };
     const auto scenes_ordered = OrderedScenes(r);
     const auto acting_scene = FrameScene(r);
-    const auto rest_image_light = [&](state::Entity scene) {
-        auto light = r.get<const ImageLight>(scene);
-        OverlayRest(r, scene, light);
-        return light;
-    };
     // Share image lights only when rest state and animation match.
     std::vector<state::Entity> image_light_scenes;
     for (const auto scene : scenes_ordered) {
@@ -602,11 +653,11 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             std::println(stderr, "Warning: the image light of scene '{}' lacks a face image. The scene exports without an image light.", GetName(r, scene));
             continue;
         }
-        const auto rest = rest_image_light(scene);
+        const auto rest = RestOf<ImageLight>(r, scene);
         const auto *clips = r.try_get<const AnimationClips>(scene);
         const auto first = std::ranges::find_if(image_light_scenes, [&](state::Entity other) {
             const auto *other_clips = r.try_get<const AnimationClips>(other);
-            return rest_image_light(other) == rest && (clips && other_clips ? clips->Clips == other_clips->Clips : clips == other_clips);
+            return RestOf<ImageLight>(r, other) == rest && (clips && other_clips ? clips->Clips == other_clips->Clips : clips == other_clips);
         });
         out.imageBasedLightIndex = size_t(first - image_light_scenes.begin());
         if (first == image_light_scenes.end()) image_light_scenes.emplace_back(scene);
@@ -1052,9 +1103,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     };
     // Use the source record with rest values for animated properties.
     const auto rest_record = [&](uint32_t i) {
-        auto pbr = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[i];
-        OverlayRest(r, material_entities[i], pbr);
-        return GltfModelOf(pbr).Record;
+        const auto &pbr = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[i];
+        return GltfModelOf(RestOf(r, material_entities[i], pbr)).Record;
     };
     const auto meta_of = [&](state::Entity entity) -> const MaterialSourceMeta & {
         const auto *source_meta = r.try_get<const MaterialSourceMeta>(entity);
@@ -1180,53 +1230,78 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             return fastgltf::AnimationChannel{.samplerIndex = 0, .path = fastgltf::AnimationPath::Pointer, .pointer = std::vformat(row.Template, std::make_format_args(index, element))};
         };
         for (const auto entity : SortedEntities(r.view<const AnimationClips>())) {
+            const auto camera = camera_entity_to_index.find(entity), lamp = light_entity_to_index.find(entity);
+            const auto optics = camera == camera_entity_to_index.end() ? CameraOptics{} : RestOf<CameraOptics>(r, entity);
+            const auto light = lamp == light_entity_to_index.end() ? SceneLight{} : RestOf<SceneLight>(r, entity);
             for (const auto &clip : r.get<const AnimationClips>(entity).Clips) {
                 if (clip.Animation >= animation_names.size()) continue;
-                const auto *camera = r.try_get<const CameraOptics>(entity);
-                auto optics = camera ? *camera : CameraOptics{};
-                if (camera) {
-                    for (auto &ch : clip.Channels) animation::ApplyChannel(optics, ch, {});
-                    const auto emit = [&](ChannelTarget target, auto evaluate, ChannelTarget other) {
-                        const auto it = camera_entity_to_index.find(entity);
-                        const auto *row = gltf::RowOf(target, optics.Parallel);
-                        if (!row || it == camera_entity_to_index.end()) return;
-                        const std::array drivers{clip.Find(target), clip.Find(other)};
-                        std::vector<float> keys;
+                // Sample a derived glTF property at the union of its inputs' keys.
+                std::vector<ChannelTarget> converted;
+                const auto convert = [&](const auto &base, uint32_t index, ChannelTarget target, auto evaluate, auto... inputs) {
+                    const std::array drivers{clip.Find(target), clip.Find(inputs)...};
+                    std::vector<float> keys;
+                    for (auto *ch : drivers)
+                        if (ch) animation::AppendTimes(keys, *ch);
+                    if (keys.empty()) return;
+                    const auto sample = [&](float t) {
+                        auto value = base;
                         for (auto *ch : drivers)
-                            if (ch) animation::AppendTimes(keys, *ch);
-                        if (keys.empty()) return;
-                        const auto sample = [&](float time) {
-                            auto value = optics;
-                            for (auto *ch : drivers)
-                                if (ch) animation::ApplyChannel(value, *ch, time);
-                            return evaluate(value);
-                        };
-                        AnimationChannel converted{.Target = target};
-                        animation::Refine(keys, sample, [&](float t, float v) {
-                            converted.Times.push_back(t);
-                            converted.Values.push_back(v);
-                        });
-                        uses_animation_pointer = true;
-                        push_channel(clip.Animation, pointer_channel(*row, it->second), converted);
+                            if (ch) animation::ApplyChannel(value, *ch, t);
+                        return evaluate(value);
                     };
+                    AnimationChannel out{.Target = target};
+                    animation::Refine(keys, sample, [&](float t, auto v) {
+                        out.Times.push_back(t);
+                        if constexpr (std::same_as<decltype(v), float>) out.Values.push_back(v);
+                        else
+                            for (uint32_t i = 0; i < target.Count; ++i) out.Values.push_back(v[i]);
+                    });
+                    converted.push_back(target);
+                    uses_animation_pointer = true;
+                    push_channel(clip.Animation, pointer_channel(*gltf::RowOf(target, optics.Parallel), index), out);
+                };
+                using animation::Target;
+                if (camera != camera_entity_to_index.end()) {
                     using C = CameraOptics;
-                    const auto lens = animation::Target<&C::Lens>(), height = animation::Target<&C::HalfHeight>(), width = animation::Target<&C::Horizontal>();
+                    const auto lens = Target<&C::Lens>(), height = Target<&C::HalfHeight>(), width = Target<&C::Horizontal>();
                     if (!optics.Angular && !optics.Parallel) {
-                        emit(lens, [](auto &v) { return v.Angle(); }, height);
-                        if (optics.Horizontal) emit(width, [](auto &v) { return v.Horizontal / v.HalfHeight; }, height);
+                        convert(optics, camera->second, lens, [](auto &v) { return v.Angle(); }, height);
+                        if (optics.Horizontal) convert(optics, camera->second, width, [](auto &v) { return v.Horizontal / v.HalfHeight; }, height);
+                        else converted.push_back(width);
                     } else if (optics.Angular && optics.Parallel) {
-                        emit(width, [](auto &v) { return v.HalfWidth(); }, height);
+                        convert(optics, camera->second, width, [](auto &v) { return v.HalfWidth(); }, height);
                     }
-                    if (clip.Find(animation::ProjectionTarget())) std::println(stderr, "Warning: glTF uses the default projection of '{}' throughout the animation.", GetName(r, entity));
+                    if (clip.Find(Target<&C::Parallel>())) std::println(stderr, "Warning: glTF uses the default projection of '{}' throughout the animation.", GetName(r, entity));
                     if (optics.Angular == bool(optics.Parallel) && (clip.Find(lens) || clip.Find(width) || clip.Find(height)))
                         std::println(stderr, "Warning: sampled camera framing on '{}' for glTF.", GetName(r, entity));
                 }
-                for (const auto &source : clip.Channels) {
-                    if (source.Target.Component == state::Key<CameraOptics>()) {
-                        const auto offset = source.Target.Offset;
-                        if (offset == offsetof(CameraOptics, Lens) && (optics.Parallel || !optics.Angular)) continue;
-                        if (offset == offsetof(CameraOptics, Horizontal) && optics.Angular == bool(optics.Parallel)) continue;
+                if (lamp != light_entity_to_index.end()) {
+                    using L = SceneLight;
+                    const auto index = lamp->second;
+                    const auto intensity = Target<&L::Intensity>(), exposure = Target<&L::Exposure>(), radius = Target<&L::Radius>(),
+                               diameter = Target<&L::AngularDiameter>(), ideal = Target<&L::Ideal>(), norm = Target<&L::Normalize>(),
+                               color = Target<&L::Color>(), temperature = Target<&L::Temperature>(), kelvin = Target<&L::UseTemperature>(),
+                               outer = Target<&L::OuterConeAngle>(), inner = Target<&L::InnerConeAngle>(), softness = Target<&L::Softness>(), smooth = Target<&L::SmoothCone>();
+                    const auto scale = light_scales[index];
+                    const auto negative = [&](ChannelTarget target) {
+                        const auto *ch = clip.Find(target);
+                        if (!ch) return false;
+                        for (size_t i = 0; i < ch->Times.size(); ++i)
+                            for (float v : std::span{ch->Values}.subspan(ch->ValueOffset(i), target.Count))
+                                if (v < 0) return true;
+                        return false;
+                    };
+                    if (scale != 1 || light.UseTemperature || clip.Find(kelvin) || negative(color))
+                        convert(light, index, color, [scale](const L &l) { return Clamp(l.Tint() / scale, 0.f, 1.f); }, temperature, kelvin);
+                    if (scale != 1 || light.Exposure || light.Radius || light.AngularDiameter || clip.Find(exposure) || clip.Find(radius) || clip.Find(diameter) || clip.Find(ideal) || clip.Find(norm) || negative(intensity))
+                        convert(light, index, intensity, [scale](const L &l) { return PunctualIntensity(l) * scale; }, exposure, diameter, radius, ideal, norm);
+                    if (light.Type == LightType::Spot && (light.SmoothCone || clip.Find(smooth) || light.OuterConeAngle > std::numbers::pi_v<float> / 2)) {
+                        convert(light, index, inner, SpotInner, outer, smooth, softness);
+                        convert(light, index, outer, SpotAngle);
                     }
+                }
+                for (const auto &source : clip.Channels) {
+                    if (std::ranges::contains(converted, source.Target)) continue;
                     if (StackChannel(source.Target) || source.Times.empty() || source.Target.Count == 0) continue;
                     const auto *row = gltf::RowOf(source.Target, optics.Parallel);
                     if (!row) continue;
@@ -1254,10 +1329,14 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                             if (const auto *material = r.try_get<const Material>(entity); material && material_indices[material->Index]) target = pointer_channel(*row, *material_indices[material->Index]);
                             break;
                         case gltf::PointerSpace::Camera:
-                            if (const auto it = camera_entity_to_index.find(entity); it != camera_entity_to_index.end()) target = pointer_channel(*row, it->second);
+                            if (camera != camera_entity_to_index.end()) target = pointer_channel(*row, camera->second);
                             break;
                         case gltf::PointerSpace::Light:
-                            if (const auto it = light_entity_to_index.find(entity); it != light_entity_to_index.end()) target = pointer_channel(*row, it->second);
+                            if (lamp == light_entity_to_index.end()) break;
+                            // A type change can leave keys on fields absent from the exported light.
+                            if (light.Type == LightType::Directional && source.Target == Target<&SceneLight::Range>()) continue;
+                            if (light.Type != LightType::Spot && (source.Target == Target<&SceneLight::InnerConeAngle>() || source.Target == Target<&SceneLight::OuterConeAngle>())) continue;
+                            target = pointer_channel(*row, lamp->second);
                             break;
                         case gltf::PointerSpace::ImageLight:
                             if (const auto it = std::ranges::find(image_light_scenes, entity); it != image_light_scenes.end()) target = pointer_channel(*row, size_t(it - image_light_scenes.begin()));
@@ -1711,21 +1790,11 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     asset.cameras.reserve(camera_entities_ordered.size());
     for (const auto entity : camera_entities_ordered) {
         const auto *node = r.try_get<const GltfNode>(entity);
-        auto optics = r.get<const CameraOptics>(entity);
-        OverlayRest(r, entity, optics);
+        const auto optics = RestOf<CameraOptics>(r, entity);
         if (optics.ShiftX || optics.ShiftY || optics.FStop || optics.Open || optics.Close || optics.Gain() != 1 || r.all_of<CameraPlanes>(entity))
             std::println(stderr, "Warning: glTF omits lens shift, extra clipping planes, focus blur, exposure and shutter on camera '{}'.", GetName(r, entity));
         asset.cameras.emplace_back(ConvertCameraToFg(optics, node ? node->CameraName : std::string_view{}));
     }
-    asset.lights.reserve(light_entities_ordered.size());
-    for (const auto entity : light_entities_ordered) {
-        const auto *node = r.try_get<const GltfNode>(entity);
-        auto pl = r.get<const SceneLight>(entity);
-        OverlayRest(r, entity, pl);
-        if (pl.Radius > 0.f || pl.AngularDiameter > 0.f) std::println(stderr, "Warning: light '{}' exports with zero size because glTF punctual lights have no size.", GetName(r, entity));
-        asset.lights.emplace_back(ConvertLightToFg(pl, node ? node->LightName : std::string_view{}));
-    }
-
     using ShapeKey = std::tuple<uint8_t, float, float, float, float>;
     using ShapeData = decltype(fastgltf::Shape::data);
     const auto to_fg_shape = [](const PhysicsShape &s) -> std::optional<ShapeData> {
@@ -1855,13 +1924,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     };
     // Prefer rest Visibility and use parent-relative hiding otherwise.
     const auto visible_of = [&](const ExportNode &export_node, state::Entity object) {
-        bool visible = !export_node.Hidden || (export_node.Parent && nodes[*export_node.Parent].Hidden);
-        if (const auto *visibility = object != state::Null ? r.try_get<const Visibility>(object) : nullptr) {
-            auto flag = *visibility;
-            OverlayRest(r, object, flag);
-            visible = flag.Visible != 0;
-        }
-        return visible;
+        if (object != state::Null && r.all_of<Visibility>(object)) return RestOf<Visibility>(r, object).Visible != 0;
+        return !export_node.Hidden || (export_node.Parent && nodes[*export_node.Parent].Hidden);
     };
     for (const auto &export_node : nodes) {
         const auto entity = export_node.Entity;
@@ -2127,7 +2191,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     }
 
     for (const auto se : image_light_scenes) {
-        const auto light = rest_image_light(se);
+        const auto light = RestOf<ImageLight>(r, se);
         const auto &src_ibl = std::get<PrefilteredImageLight>(light.Source);
         auto &ibl = asset.imageBasedLights.emplace_back(fastgltf::ImageBasedLight{
             .specularImageSize = src_ibl.SpecularImageSize,

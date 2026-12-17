@@ -899,14 +899,7 @@ CameraOptics ConvertCamera(const fastgltf::Camera &cam) {
 }
 
 SceneLight ConvertLight(const fastgltf::Light &light) {
-    SceneLight pl{
-        .Range = 0.f,
-        .Color = ToVec3(light.color),
-        .Intensity = light.intensity,
-        .InnerConeAngle = 0.f,
-        .OuterConeAngle = 0.f,
-        .Type = LightType::Point,
-    };
+    SceneLight pl{.Color = ToVec3(light.color), .Intensity = light.intensity};
     switch (light.type) {
         case fastgltf::LightType::Directional:
             pl.Type = LightType::Directional;
@@ -2258,8 +2251,6 @@ std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &sourc
     }
     const bool imported_animation = ImportAnimations(r, asset, objects, armatures.Objects, materials.EntityByGltfMaterial, scene_entities);
 
-    // Reload visible scene lights after releasing replaced environments.
-    ResetImportedEnvironments(r);
     r.get_or_emplace<PendingViewSetup>(state::Document).WorldOpacity = r.all_of<ImageLight>(acting) ? 1.f : 0.f;
 
     {

@@ -37,6 +37,5 @@ inline uint MeshletVertexId(
 }
 
 inline Affine MeshletWorld(const thread Scene &scene, DrawData draw) {
-    const uint model_slot = scene.View.ModelSlotOverride != InvalidSlot ? scene.View.ModelSlotOverride : draw.ModelSlot;
-    return scene.Models(model_slot)[draw.FirstInstance];
+    return scene.Model(draw.FirstInstance);
 }

@@ -100,15 +100,13 @@ struct Shape {
 };
 
 // Use the nearest node or ancestor rule for light links and IncludeRoot otherwise.
-struct Link {
-    bool IncludeRoot{true};
-    std::vector<std::pair<uint32_t, bool>> Rules;
-
-    bool operator==(const Link &) const = default;
-};
+using Link = LightCollection<uint32_t>;
 struct Light {
     SceneLight Value;
     Link LightLink, ShadowLink;
+    std::vector<std::string> Images, Profiles;
+    std::string ColorSpace;
+    HeldImage Image;
 };
 // Use the dome's latlong texture or constant color scaled by intensity.
 struct Dome {
@@ -118,7 +116,6 @@ struct Dome {
     vec3 Color;
     float Intensity;
     mat3 Environment; // World to equirectangular lookup direction
-    Link ShadowLink;
     KeptPrims Kept;
 };
 

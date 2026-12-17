@@ -1,5 +1,6 @@
 #include "scene/SceneControlsUi.h"
 #include "Camera.h"
+#include "FileDialog.h"
 #include "Path.h"
 #include "SortUnique.h"
 #include "TransformMath.h"
@@ -19,6 +20,7 @@
 #include "gpu/PbrFeature.h"
 #include "graph/Graph.h"
 #include "graph/ItemGraph.h"
+#include "materialx/Library.h"
 #include "physics/PhysicsUi.h"
 #include "render/GpuBufferOps.h"
 #include "render/Image.h"
@@ -94,10 +96,19 @@ bool RenderCameraLensEditor(CameraLens &camera, float distance, float viewport_a
     return changed;
 }
 
+auto ScaledFloat(const char *name, float factor, const char *format, float min = 0.f) {
+    return [=](const char *, float &v) {
+        float displayed = v * factor;
+        if (!DragFloat(name, &displayed, .05f, min, FLT_MAX, format, ImGuiSliderFlags_AlwaysClamp)) return false;
+        v = displayed / factor;
+        return true;
+    };
+}
+
 void RenderCameraLensFields(state::Registry &r, state::Entity entity, bool explicit_target) {
     using C = CameraOptics;
     const auto &camera = r.get<const C>(entity);
-    const auto projection = animation::ProjectionTarget();
+    const auto projection = animation::Target<&CameraOptics::Parallel>();
     {
         ui::KeyTint tint{ui::QueryKey(r, entity, projection)};
         int mode = int(camera.Parallel);
@@ -107,18 +118,10 @@ void RenderCameraLensFields(state::Registry &r, state::Entity entity, bool expli
     }
     ui::KeyDecorator(r, entity, projection);
     ui::Edit fields{r, explicit_target ? std::optional{entity} : std::nullopt};
-    const auto scaled = [](const char *name, float factor, const char *format, float min = 0.f) {
-        return [=](const char *, float &v) {
-            float displayed = v * factor;
-            if (!DragFloat(name, &displayed, .05f, min, FLT_MAX, format, ImGuiSliderFlags_AlwaysClamp)) return false;
-            v = displayed / factor;
-            return true;
-        };
-    };
     if (camera.Parallel) {
         if (camera.Angular) fields.Draw<&C::Horizontal>("Aspect ratio");
-        else fields.Draw<&C::Horizontal>(scaled("X Mag", 1, "%.5g m", 1.e-8f));
-        fields.Draw<&C::HalfHeight>(scaled("Y Mag", 1, "%.5g m", 1.e-8f));
+        else fields.Draw<&C::Horizontal>(ScaledFloat("X Mag", 1, "%.5g m", 1.e-8f));
+        fields.Draw<&C::HalfHeight>(ScaledFloat("Y Mag", 1, "%.5g m", 1.e-8f));
     } else {
         fields.Draw<&C::Lens>([&](const char *, float &v) {
             auto degrees = Degrees(camera.Angle());
@@ -134,16 +137,16 @@ void RenderCameraLensFields(state::Registry &r, state::Entity entity, bool expli
     if (TreeNode("Lens")) {
         fields.Draw<&C::Lens>([&](const char *, float &v) {
             float f = camera.FocalLength();
-            if (!scaled("Focal length", 1000, "%.5g mm", .001f)("", f)) return false;
+            if (!ScaledFloat("Focal length", 1000, "%.5g mm", .001f)("", f)) return false;
             v = camera.Angular ? 2.f * std::atan(camera.HalfHeight / f) : f;
             return true;
         });
         if (!camera.Parallel) {
-            if (camera.Horizontal) fields.Draw<&C::Horizontal>(scaled("Gate width", camera.Angular ? 2000 * camera.HalfHeight : 2000, "%.5g mm", .001f));
-            fields.Draw<&C::HalfHeight>(scaled("Gate height", 2000, "%.5g mm", .001f));
+            if (camera.Horizontal) fields.Draw<&C::Horizontal>(ScaledFloat("Gate width", camera.Angular ? 2000 * camera.HalfHeight : 2000, "%.5g mm", .001f));
+            fields.Draw<&C::HalfHeight>(ScaledFloat("Gate height", 2000, "%.5g mm", .001f));
         }
-        fields.Draw<&C::ShiftX>(scaled("Horizontal offset", 1000, "%.5g mm", -FLT_MAX));
-        fields.Draw<&C::ShiftY>(scaled("Vertical offset", 1000, "%.5g mm", -FLT_MAX));
+        fields.Draw<&C::ShiftX>(ScaledFloat("Horizontal offset", 1000, "%.5g mm", -FLT_MAX));
+        fields.Draw<&C::ShiftY>(ScaledFloat("Vertical offset", 1000, "%.5g mm", -FLT_MAX));
         TreePop();
     }
     if (TreeNode("Clipping")) {
@@ -574,6 +577,92 @@ void RenderTransformOptions(const state::Registry &r, state::Entity e) {
     TreePop();
 }
 
+void DrawLightMenu(std::unique_ptr<ObjectCreateInfo> info) {
+    for (auto type : field::EnumValues<LightType>)
+        if (MenuItem(field::EnumLabel(type))) action::Emit(action::object::AddLight{std::move(info), type});
+}
+
+void DrawLightColorSpace(state::Entity owner, const std::string &current) {
+    if (BeginCombo("Source color space", current.empty() ? "Automatic" : current.c_str())) {
+        for (const auto space : mx::LinearRec709Spaces())
+            if (space != "none" && Selectable(space.empty() ? "Automatic" : space.data(), current == space))
+                action::Emit(action::scene::SetEnvironmentColorSpace{owner, std::string{space}});
+        EndCombo();
+    }
+    ui::Describe("Source color space", "Decode the image from its source color space before filtering its lighting.");
+}
+
+static void LightRules(const state::Registry &r, state::Entity owner, bool casters) {
+    const char *label = casters ? "Shadow casters" : "Receivers";
+    if (!TreeNode(label)) return;
+    using Edit = action::scene::EditLightLink;
+    const auto edit = [&](Edit::Op op, bool included, std::vector<state::Entity> route = {}) {
+        action::Emit(Edit{owner, casters, op, included, std::move(route)});
+    };
+    const auto *links = r.try_get<const LightLinks>(owner);
+    static const LinkCollection empty;
+    const auto &group = links ? (casters ? links->Shadow : links->Light) : empty;
+    if (!group.Expression.empty()) {
+        TextWrapped("%s", group.Expression.c_str());
+        TextWrapped("Editing replaces the expression with its current object rules.");
+    }
+    if (group.ExplicitOnly) TextDisabled("Explicit objects only");
+    int root = group.IncludeRoot;
+    if (Combo("Default", &root, "None\0All\0")) edit(Edit::Root, root);
+    ui::Describe("Default", "Apply this rule wherever the object or an ancestor has no explicit rule. A closer rule takes precedence.");
+    int row = 0;
+    for (const auto &[route, included] : group.Rules) {
+        PushID(row++);
+        if (ui::BeginEditPopup(r, "Edit rule", group.ExplicitOnly ? "Choose whether to include this object." : "Choose whether to include this object and its descendants.")) {
+            if (Selectable("Include", included)) edit(Edit::Set, true, route);
+            if (Selectable("Exclude", !included)) edit(Edit::Set, false, route);
+            EndPopup();
+        }
+        SameLine();
+        if (ui::RemoveButton("Clear rule", "Resume the inherited rule for this subtree.")) edit(Edit::Remove, false, route);
+        SameLine();
+        auto text = std::string{included ? "Include  " : "Exclude  "};
+        for (auto part : route) {
+            if (part != route.front()) text += " / ";
+            text += GetName(r, part);
+        }
+        if (Selectable(text.c_str())) action::Emit(action::selection::Select{route.back()});
+        PopID();
+    }
+    for (bool include : {true, false}) {
+        const auto *name = include ? "Include" : "Exclude";
+        PushID(name);
+        if (Button("Selection")) edit(Edit::Selection, include);
+        SameLine();
+        if (BeginCombo(name, "Choose object")) {
+            std::vector<state::Entity> key(1);
+            for (auto e : SortedEntities(r.view<const ObjectKind>(state::Documents))) {
+                if (e == owner || r.any_of<SubElementOf, BoneIndex>(e)) continue;
+                bool current = group.IncludeRoot;
+                for (auto at = e; at != state::Null; at = group.ExplicitOnly ? state::Null : ParentOrNull(r, at)) {
+                    key.front() = at;
+                    if (auto it = group.Rules.find(key); it != group.Rules.end()) {
+                        current = it->second;
+                        break;
+                    }
+                }
+                PushID(int(state::Integral(e)));
+                if (Selectable(GetName(r, e).c_str(), current == include)) edit(Edit::Set, include, {e});
+                PopID();
+            }
+            EndCombo();
+        }
+        if (BeginDragDropTarget()) {
+            if (const auto *payload = AcceptDragDropPayload("ObjectTreeItem"))
+                edit(Edit::Set, include, {*static_cast<const state::Entity *>(payload->Data)});
+            EndDragDropTarget();
+        }
+        ui::Describe(name, "Choose an object or drop it here from the object tree. Checkmarks show effective membership including inherited rules.");
+        PopID();
+    }
+    TreePop();
+}
+
 void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
     // Edit the active object or the whole selection with Alt in the viewport scene.
     const bool explicit_target = FindActiveEntity(r) != active_entity;
@@ -845,32 +934,105 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
         CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen)) {
         const auto &light = r.get<const SceneLight>(active_entity);
         auto fields = fields_for(active_entity);
-        const char *const type_names[]{"Directional", "Point", "Spot", "Rectangle", "Ellipse"};
-        if (auto type_i = int(light.Type); Combo("Type", &type_i, type_names, IM_ARRAYSIZE(type_names))) {
-            action::Emit(action::object::SetLightType{LightType(type_i), target_for(active_entity)});
+        ui::ActionField("Type", light.Type, [&](LightType type) { return action::object::SetLightType{type, target_for(active_entity)}; }, field::SpecOf<&SceneLight::Type>);
+        using L = SceneLight;
+        fields.Draw<&L::Color>();
+        fields.Draw<&L::UseTemperature>();
+        if (light.UseTemperature) {
+            fields.Draw<&L::Temperature>();
+            const auto c = light.Tint();
+            ColorButton("##tint", {c.x, c.y, c.z, 1}, ImGuiColorEditFlags_NoTooltip);
         }
-        fields.Draw<&SceneLight::Color>();
-        fields.Draw<&SceneLight::Intensity>(IsAreaLight(light.Type) ? "Flux (lm)" : "Intensity");
-        if (IsAreaLight(light.Type)) fields.Draw<&SceneLight::Size>("Size");
-        else if (light.Type == LightType::Directional) fields.Draw<&SceneLight::AngularDiameter>("Angular diameter");
-        else fields.Draw<&SceneLight::Radius>();
-        if (light.Type != LightType::Directional) {
-            bool infinite_range = light.Range <= 0.f;
-            if (Checkbox("Infinite range", &infinite_range)) fields.Set<&SceneLight::Range>(infinite_range ? 0.f : 100.f);
-            if (!infinite_range) fields.Draw<&SceneLight::Range>();
+        const auto type = light.Type;
+        const bool dome = type == LightType::Dome, sun = type == LightType::Directional;
+        const bool point = type == LightType::Point || type == LightType::Spot;
+        const bool ideal = (point || type == LightType::Cylinder) && (light.Ideal || light.Radius == 0);
+        if (light.Normalize && !sun && !ideal && !dome) fields.Draw<&L::Intensity>(ScaledFloat("Power", std::numbers::pi_v<float>, "%.5g lm"));
+        else fields.Draw<&L::Intensity>(dome ? "Intensity" : sun && (light.Normalize || light.AngularDiameter == 0) ? "Intensity (lux)" :
+                                            ideal                                                                   ? "Intensity (cd)" :
+                                                                                                                      "Luminance (cd/m²)");
+        fields.Draw<&L::Exposure>();
+        if (!dome) fields.Draw<&L::Normalize>();
+        if (type == LightType::Ellipse) fields.Draw<&L::Circular>();
+        if (light.UsesDimensions()) {
+            fields.Draw<&L::Width>();
+            fields.Draw<&L::Height>();
+        } else if (sun) fields.Draw<&L::AngularDiameter>();
+        else if (!dome) {
+            if (type == LightType::Cylinder) fields.Draw<&L::Length>();
+            if (type != LightType::Ellipse) fields.Draw<&L::Ideal>(point ? "Treat as point" : "Treat as line");
+            fields.Draw<&L::Radius>();
         }
-        if (light.Type == LightType::Spot) {
-            constexpr float MaxCone = std::numbers::pi_v<float> / 2.f;
-            float outer = std::clamp(light.OuterConeAngle, 0.f, MaxCone);
-            const float inner = std::clamp(light.InnerConeAngle, 0.f, outer);
-            float blend = outer > 1e-4f ? std::clamp(1.f - inner / outer, 0.f, 1.f) : 0.f;
-            const bool size_changed = SliderAngle("Size", &outer, 0.f, 90.f, "%.1f deg");
-            ui::KeyDecorator(r, active_entity, animation::Target<&SceneLight::OuterConeAngle>());
-            const bool blend_changed = SliderFloat("Blend", &blend, 0.f, 1.f, "%.2f");
-            ui::KeyDecorator(r, active_entity, animation::Target<&SceneLight::InnerConeAngle>());
-            ui::Gesture(size_changed || blend_changed, [&] {
-                return action::object::SetSpotCone{std::clamp(outer, 0.f, MaxCone), std::clamp(blend, 0.f, 1.f), target_for(active_entity)};
+        if (!dome && !sun) fields.Draw<&L::Range>();
+        const auto *assets = r.try_get<const LightAssets>(active_entity);
+        const auto file = [&]<auto M>(const char *label) {
+            constexpr bool profile = M == &L::Profile;
+            const uint32_t count = !assets ? 0u : uint32_t(profile ? assets->Profiles.size() : assets->Images.size());
+            const auto name = [&](uint32_t i) -> std::string {
+                if (i == count + 1) return "Open file…";
+                if (!i || i > count) return "None";
+                if constexpr (profile) return std::filesystem::path{assets->Profiles[i - 1]}.filename().string();
+                const auto e = assets->Images[i - 1].ImageEntity;
+                return e == state::Null ? "None" : graph::ItemName(r, e);
+            };
+            const auto choices = [&] {
+                std::vector<uint32_t> options{0};
+                for (uint32_t i = 1; i <= count; ++i)
+                    if (profile || assets->Images[i - 1].ImageEntity != state::Null) options.push_back(i);
+                options.push_back(count + 1);
+                return options;
+            };
+            ui::Edit{r, active_entity}.Draw<M>([&](const char *, uint32_t &v) {
+                const auto before = v;
+                ui::ChoiceCombo(label, v, choices, name, [&](uint32_t i) {
+                    if (i <= count) v = i;
+                    else FileDialog::ShowOpen(profile ? "ies" : ImageFileExtensions, [owner = active_entity](const auto &path) { action::Emit(action::scene::SetEnvironmentImage{owner, path, profile}); });
+                });
+                return v != before;
             });
+        };
+        if (light.UsesImage()) {
+            file.operator()<&L::Map>("Image");
+            if (light.Map && assets && light.Map <= assets->Images.size() && assets->Images[light.Map - 1].ImageEntity != state::Null) {
+                DrawLightColorSpace(active_entity, assets->Images[light.Map - 1].ColorSpace);
+                if (dome) fields.Draw<&L::Mapping>([](const char *label, uint32_t &v) {
+                    static constexpr const char *names[]{"Automatic", "Latitude / longitude", "Mirrored ball", "Angular", "Vertical cross"};
+                    return ui::DrawChoice(label, v, std::array{0u, 1u, 2u, 3u, 4u}, names);
+                });
+            }
+            if (dome) fields.Draw<&L::Pole>();
+        }
+        if (TreeNode("Shaping")) {
+            if (!point) fields.Draw<&L::Cone>();
+            if (light.HasCone()) {
+                fields.Draw<&L::OuterConeAngle>();
+                fields.Draw<&L::SmoothCone>();
+                if (light.SmoothCone) fields.Draw<&L::Softness>();
+                else fields.Draw<&L::InnerConeAngle>();
+            }
+            fields.Draw<&L::Focus>();
+            fields.Draw<&L::FocusTint>();
+            file.operator()<&L::Profile>("IES profile");
+            if (light.Profile) {
+                fields.Draw<&L::AngleScale>();
+                fields.Draw<&L::NormalizeProfile>();
+            }
+            TreePop();
+        }
+        if (TreeNode("Influence")) {
+            fields.Draw<&L::Diffuse>();
+            fields.Draw<&L::Specular>();
+            LightRules(r, active_entity, false);
+            LightRules(r, active_entity, true);
+            TreePop();
+        }
+        fields.Draw<&L::Shadows>();
+        if (light.Shadows && TreeNode("Shadow settings")) {
+            fields.Draw<&L::ShadowColor>();
+            fields.Draw<&L::ShadowDistance>();
+            fields.Draw<&L::Falloff>();
+            fields.Draw<&L::FalloffGamma>();
+            TreePop();
         }
     }
     if (const auto *geometry = r.try_get<ObjectGeometry>(active_entity); geometry && HasMesh(r, geometry->Entity)) {
@@ -1358,6 +1520,11 @@ static void RenderObjectTree(state::Registry &r) {
         SetCursorPosX(row_x + float(row.Depth) * indent);
         SetNextItemSelectionUserData(ToSelectionUserData(e));
         const bool open = TreeNodeEx(reinterpret_cast<void *>(uintptr_t(uint32_t(e))), flags, "%s", GetName(r, e).c_str());
+        if (BeginDragDropSource()) {
+            SetDragDropPayload("ObjectTreeItem", &e, sizeof(e));
+            TextUnformatted(GetName(r, e).c_str());
+            EndDragDropSource();
+        }
         if (row.HasChildren && open != outliner.Open.contains(e)) toggled.push_back(e);
         SameLine();
         if (const auto type_suffix = GetEntityTypeName(e); r.any_of<Active, BoneActive>(e)) {

@@ -192,8 +192,8 @@ struct PBRViewportLighting {
 };
 // Clamp exposure to ±10 EV for finite scaling.
 template<> inline constexpr field::SpecTable<PBRViewportLighting> Specs<PBRViewportLighting>{
-    {&PBRViewportLighting::UseSceneLights, {.Label = "Scene lights", .Help = "Light with the scene's punctual lights"}},
-    {&PBRViewportLighting::UseSceneWorld, {.Label = "Scene world", .Help = "Light with the scene's image-based light instead of a studio environment"}},
+    {&PBRViewportLighting::UseSceneLights, {.Label = "Scene lights", .Help = "Use the scene's direct lights, including area lights"}},
+    {&PBRViewportLighting::UseSceneWorld, {.Label = "Scene world", .Help = "Use the scene's image light and visible dome lights in place of the studio environment"}},
     {&PBRViewportLighting::EnvIntensity, {.Min = 0, .Max = 2, .Label = "Intensity", .Help = "Multiplier on the studio environment's lighting"}},
     {&PBRViewportLighting::EnvRotationDegrees, {.Min = -180, .Max = 180, .Unit = FieldUnit::Degrees, .Label = "Rotation", .Help = "Rotation of the studio environment about the vertical axis"}},
     {&PBRViewportLighting::BackgroundBlur, {.Min = 0, .Max = 1, .Label = "Blur", .Help = "Blur of the background environment"}},

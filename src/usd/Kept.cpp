@@ -20,12 +20,12 @@ constexpr std::string_view AxialNames[]{"radius", "height", "axis"};
 constexpr std::string_view TwoRadiiNames[]{"radiusTop", "radiusBottom", "height", "axis"};
 constexpr std::string_view PlaneNames[]{"width", "length", "axis"};
 constexpr std::string_view CameraNames[]{"projection", "focalLength", "horizontalAperture", "verticalAperture", "clippingRange", "clippingPlanes", "horizontalApertureOffset", "verticalApertureOffset", "fStop", "focusDistance", "shutter:open", "shutter:close", "exposure", "exposure:iso", "exposure:time", "exposure:fStop", "exposure:responsivity"};
-constexpr std::string_view LightNames[]{"inputs:intensity", "inputs:exposure", "inputs:color", "inputs:enableColorTemperature", "inputs:colorTemperature", "inputs:normalize", "inputs:shadow:enable"};
+constexpr std::string_view LightNames[]{"inputs:intensity", "inputs:exposure", "inputs:color", "inputs:enableColorTemperature", "inputs:colorTemperature", "inputs:normalize", "inputs:diffuse", "inputs:specular", "inputs:shadow:enable", "inputs:shadow:color", "inputs:shadow:distance", "inputs:shadow:falloff", "inputs:shadow:falloffGamma", "inputs:shaping:cone:angle", "inputs:shaping:cone:softness", "inputs:shaping:focus", "inputs:shaping:focusTint", "inputs:shaping:ies:file", "inputs:shaping:ies:angleScale", "inputs:shaping:ies:normalize"};
 constexpr std::string_view DistantNames[]{"inputs:angle"};
-constexpr std::string_view SphereLightNames[]{"inputs:radius", "treatAsPoint", "inputs:shaping:cone:angle", "inputs:shaping:cone:softness"};
-constexpr std::string_view RectNames[]{"inputs:width", "inputs:height"};
+constexpr std::string_view SphereLightNames[]{"inputs:radius", "treatAsPoint"};
+constexpr std::string_view RectNames[]{"inputs:width", "inputs:height", "inputs:texture:file"};
 constexpr std::string_view DiskNames[]{"inputs:radius"};
-constexpr std::string_view CylinderLightNames[]{"inputs:length", "inputs:radius"};
+constexpr std::string_view CylinderLightNames[]{"inputs:length", "inputs:radius", "treatAsLine"};
 constexpr std::string_view DomeNames[]{"inputs:texture:file", "inputs:texture:format", "poleAxis"};
 constexpr std::string_view InstancerNames[]{"extent", "prototypes", "protoIndices", "positions", "scales", "orientations", "orientationsf", "ids", "invisibleIds"};
 constexpr std::string_view SubsetNames[]{"indices", "elementType", "familyName"};
@@ -43,13 +43,13 @@ constexpr std::string_view SkelAnimationNames[]{"joints", "translations", "rotat
 constexpr std::string_view BlendShapeNames[]{"offsets", "normalOffsets", "pointIndices"};
 constexpr std::string_view SkelBindingNames[]{"skel:skeleton", "skel:animationSource", "skel:joints", "skel:blendShapes", "skel:blendShapeTargets", "primvars:skel:jointIndices", "primvars:skel:jointWeights", "primvars:skel:geomBindTransform", "primvars:skel:skinningMethod"};
 constexpr std::pair<std::string_view, Names> TypeNames[]{{"Mesh", MeshNames}, {"BasisCurves", CurveNames}, {"HermiteCurves", CurveNames}, {"Points", PointNames}, {"Cube", CubeNames}, {"Sphere", SphereNames}, {"Cylinder", AxialNames}, {"Cone", AxialNames}, {"Capsule", AxialNames}, {"Cylinder_1", TwoRadiiNames}, {"Capsule_1", TwoRadiiNames}, {"Plane", PlaneNames}, {"Camera", CameraNames}, {"DistantLight", DistantNames}, {"SphereLight", SphereLightNames}, {"RectLight", RectNames}, {"DiskLight", DiskNames}, {"CylinderLight", CylinderLightNames}, {"DomeLight", DomeNames}, {"DomeLight_1", DomeNames}, {"PointInstancer", InstancerNames}, {"Skeleton", SkeletonNames}, {"SkelAnimation", SkelAnimationNames}, {"BlendShape", BlendShapeNames}, {"PhysicsScene", PhysicsSceneNames}, {"PhysicsCollisionGroup", GroupNames}};
-constexpr std::string_view InterpretedApis[]{"MaterialBindingAPI", "ShapingAPI", "SkelBindingAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "PhysicsFilteredPairsAPI"};
+constexpr std::string_view InterpretedApis[]{"MaterialBindingAPI", "ShapingAPI", "ShadowAPI", "SkelBindingAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "PhysicsFilteredPairsAPI"};
 
 struct Mapping {
     std::string Type;
     std::vector<std::string> Apis, Ops;
     std::vector<Names> Lists;
-    bool All{false}, Imageable{false}, Primvars{false}, Group{false}, Light{false}, Dome{false};
+    bool All{false}, Imageable{false}, Primvars{false}, Group{false}, Light{false};
     Prim Owner;
 
     bool Has(std::string_view api) const { return std::ranges::contains(Apis, api); }
@@ -64,8 +64,7 @@ struct Mapping {
         if (std::ranges::any_of(Lists, [&](Names names) { return std::ranges::contains(names, name); })) return true;
         if (IsPhysicsJoint(Type) && (name.starts_with("limit:") || name.starts_with("drive:"))) return true;
         if (Group && name.starts_with("collection:colliders:")) return true;
-        // Preserve dome links because MeshEditor illuminates every surface with the dome.
-        if ((Light || Dome) && name.starts_with("collection:shadowLink:")) return true;
+        if (Light && name.starts_with("collection:shadowLink:")) return true;
         if (Light && name.starts_with("collection:lightLink:")) return true;
         // Map numeric primvars to point-based gprims through inheritance and preserve string and token primvars separately.
         if (Primvars && name.starts_with("primvars:")) {
@@ -98,9 +97,8 @@ Mapping MappingOf(Prim prim) {
     else if (type == "GeomSubset" && TokenOf(prim, "familyName") == "materialBind") add(SubsetNames);
     else if (type == "GeomSubset" && IsElementSet(prim)) add(ElementSetNames);
     else if (IsPhysicsJoint(type)) add(JointNames);
-    m.Dome = type == "DomeLight" || type == "DomeLight_1";
-    m.Light = found != std::ranges::end(TypeNames) && type.ends_with("Light") && !m.Dome;
-    if (m.Light || m.Dome) add(LightNames);
+    m.Light = found != std::ranges::end(TypeNames) && (type.ends_with("Light") || type == "DomeLight_1");
+    if (m.Light) add(LightNames);
     m.Group = type == "PhysicsCollisionGroup";
     if (m.Has("SkelBindingAPI")) add(SkelBindingNames);
     if (m.Has("PhysicsRigidBodyAPI")) add(BodyNames);
@@ -176,7 +174,15 @@ KeptPrim Keep(Prim prim, std::span<const std::string> property_names, bool unrea
     if (mapping.Type == "PointInstancer") kept.Metadata.erase("inactiveIds");
     ReadProperties(prim, property_names, kept, [&](const std::string &name) {
         if (unread && (name == "velocities" || name == "accelerations" || name == "angularVelocities")) return false;
-        return mapping.Maps(name);
+        if (!mapping.Maps(name)) return false;
+        // Only the relationship survives here. Editable light fields own the values and samples.
+        if (mapping.Light && name.starts_with("inputs:")) {
+            if (auto attr = AttributeOf(prim, name); attr && IsAuthored(*attr)) {
+                auto targets = Connections(*attr);
+                if (!targets.empty()) kept.Properties.emplace(name, KeptProperty{.TypeName = TypeName(*attr), .Targets = std::move(targets)});
+            }
+        }
+        return true;
     });
     return kept;
 }

@@ -27,13 +27,13 @@ struct SceneViewUBO {
     uint32_t RayActive DEFAULT();
     uint32_t RayInstanceCount DEFAULT();
     uint32_t RayTransmissionShadows DEFAULT();
-    uint32_t LightCount DEFAULT();
+    uint32_t LightCount DEFAULT(), DomeStart DEFAULT();
     uint32_t LightSlot DEFAULT();
-    // The link cell bit of each instance slot, or zero for an instance no link excludes.
+    uint32_t LightSourceSlot DEFAULT();
+    uint32_t SampleLighting DEFAULT(), LightStrata DEFAULT(1);
     uint32_t InstanceLinkSlot DEFAULT(InvalidSlot);
-    // Environment light passes through excluded shadow link cells.
-    uint32_t EnvironmentShadowCells DEFAULT();
-    uint32_t UseSceneLightsRender DEFAULT();
+    uint32_t WorldDistribution DEFAULT(InvalidSlot);
+    uint32_t LightOffset DEFAULT();
     BackfaceCullingMode BackfaceCulling DEFAULT(BackfaceCullingMode::None);
     vec3 EnvIntensity DEFAULT(); // In each linear color channel
     float Exposure DEFAULT();
@@ -67,7 +67,7 @@ struct SceneViewUBO {
     // Weighted authored morph-normal deltas keyed by canonical vertex.
     uint32_t PosedMorphNormalDeltaSlot DEFAULT();
     uint32_t PosedMorphNormalNodesSlot DEFAULT();
-    uint32_t ModelSlotOverride DEFAULT(InvalidSlot);
+    uint32_t ModelSlot DEFAULT(InvalidSlot);
     uint32_t MaterialSlot DEFAULT();
     uint32_t InstanceMaterialSlot DEFAULT(InvalidSlot);
     uint32_t PrimitiveMaterialSlot DEFAULT();

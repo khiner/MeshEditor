@@ -74,7 +74,7 @@ PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats,
     const char *raster_library = raster_shadows && HasFeature(mask, PbrFeature::BoundedAreaShadows) ? "PbrBounded.metal" : "pbr.metal";
     const auto raster_function = [&](const char *name, PbrFeatureMask features) { return PbrFunction(name, features, raster_library, raster_shadows); };
     // Filtered surfaces write their color, and their sized and area lights' shadowed and unshadowed light.
-    const bool filtered = raster_shadows && HasFeature(mask, PbrFeature::FilteredShadows);
+    const bool filtered = HasFeature(mask, PbrFeature::FilteredShadows);
     const PassFormats filtered_formats{{formats.Color.front(), Format::HdrColor, Format::HdrColor}, formats.Depth};
     const auto visibility = [&](PbrFeatureMask features, bool filter) {
         if (filter) return mtl::MakeRenderPipeline(libraries, FunctionRef{"TexQuad.metal", "TexQuadVertex"}, raster_function("PbrVisibilityFilteredFragment", features), filtered_formats, std::vector<BlendState>{Blend, NoBlend, NoBlend}, DepthOff);

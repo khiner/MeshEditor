@@ -3,7 +3,7 @@
 #include "state/Registry.h"
 
 // Draw bone and joint faces of extras records with instance transforms and resolve handles through the vertex table.
-MeshRecord BuildMeshRecord(const GpuBuffers &buffers, const MeshStore &meshes, uint32_t store_id) {
+MeshRecord BuildMeshRecord(const MeshStore &meshes, uint32_t store_id) {
     const auto &record = meshes.Get(store_id);
     const auto &arenas = meshes.Arenas();
     const auto &render = meshes.Render();
@@ -12,14 +12,12 @@ MeshRecord BuildMeshRecord(const GpuBuffers &buffers, const MeshStore &meshes, u
             .VertexSlot = arenas.Vertices.Buffer.Slot,
             .IndexSlotOffset = {render.ExtrasFaces.Buffer.Slot, record.ExtrasFaces.Offset},
             .AuxIndices = {render.ExtrasEdges.Buffer.Slot, record.ExtrasEdges.Offset},
-            .ModelSlot = buffers.Instances.TransformBuffer.Slot,
             .Connectivity = {.Tables = meshes.GetElementTables(store_id)},
         };
     }
     return {
         .VertexSlot = arenas.Vertices.Buffer.Slot,
         .IndexSlotOffset = {arenas.FaceCorners.Buffer.Slot, 0u},
-        .ModelSlot = buffers.Instances.TransformBuffer.Slot,
         .TriangleSlot = arenas.FaceTriangles.Count(record.FaceData) ? arenas.Triangles.Buffer.Slot : InvalidSlot,
         .CornerClassMode = meshes.GetCornerClassMode(store_id),
         .Connectivity = meshes.GetConnectivityRef(store_id),
@@ -35,7 +33,7 @@ void RefreshMeshBinding(state::Registry &r, uint32_t store_id) {
     auto &meshes = r.Resources.get<MeshStore>();
     const auto *record = meshes.TryGet(store_id);
     if (!record || record->RenderTopologies == 0u) return;
-    meshes.Render().MeshRecords.GetMutable({store_id, 1u})[0] = BuildMeshRecord(r.Resources.get<const GpuBuffers>(), meshes, store_id);
+    meshes.Render().MeshRecords.GetMutable({store_id, 1u})[0] = BuildMeshRecord(meshes, store_id);
 }
 
 MeshletBuildInputs CaptureMeshletInputs(const Mesh &mesh, const MeshStore &meshes, TriangleCorners triangle_corners) {

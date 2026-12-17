@@ -17,7 +17,7 @@ struct PbrAreaTerms {
 };
 __attribute__((always_inline)) inline PbrAreaTerms AreaTerms(constant SceneViewUBO &view, const thread PbrClosure &cl, texture2d_array<float> lut) {
     PbrAreaTerms area{};
-    if (EnableAreaLights && EnableSceneLights && view.UseSceneLightsRender && view.LightCount) {
+    if (EnableAreaLights && EnableSceneLights && view.DomeStart) {
         area.Diffuse = eevee_ltc::diffuse(cl.N, dot(cl.N, cl.V) < 0.0f ? -cl.V : cl.V);
         area.Specular = eevee_ltc::ggx(lut, cl.N, cl.V, cl.Roughness);
         if (cl.DiffuseTransmission > 0.0f) area.Back = eevee_ltc::diffuse(-cl.N, dot(cl.N, cl.V) > 0.0f ? -cl.V : cl.V);
@@ -31,9 +31,9 @@ __attribute__((always_inline)) inline PbrAreaTerms AreaTerms(constant SceneViewU
 struct PbrLightColor {
     float3 Diffuse, Glossy;
 };
-__attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread PbrClosure &cl, const thread PbrLight &light, const thread PbrAreaTerms &area, texture2d_array<float> lut, bool diffuse) {
+__attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread PbrClosure &cl, const thread PbrLight &light, const thread PbrAreaTerms &area, texture2d_array<float> lut, bool diffuse, float diffuse_gain = 1, float specular_gain = 1) {
     const float3 n = cl.N, v = cl.V, L = light.L;
-    float3 l_diffuse(0), l_glossy;
+    float3 l_diffuse(0), l_glossy, transmitted(0);
     if (light.Area) {
         const thread AreaEmitter &emitter = light.Emitter;
         const float diffuse_area = AreaIntegral(lut, emitter, area.Diffuse);
@@ -42,7 +42,7 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
             if (cl.DiffuseTransmission > 0.0f) l_diffuse += cl.DiffuseTransmissionWeight * AreaIntegral(lut, emitter, area.Back);
             if (cl.Transmission > 0.0f) {
                 device const PBRMaterial &material = *cl.Material;
-                l_diffuse += cl.TransmissionWeight * AreaTransmission(lut, emitter, n, v, cl.Roughness, cl.Ior, material.Volume.Shape == ThicknessShape::Slab ? -cl.Thickness : cl.Thickness);
+                transmitted = cl.TransmissionWeight * AreaTransmission(lut, emitter, n, v, cl.Roughness, cl.Ior, material.Volume.Shape == ThicknessShape::Slab ? -cl.Thickness : cl.Thickness);
             }
         }
         l_glossy = cl.SpecularAlbedo * AreaIntegral(lut, emitter, area.Specular);
@@ -58,7 +58,7 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
             if (EnableDiffuseRoughness && cl.DiffuseRoughness > 0.0f) l_diffuse = cl.DiffuseWeight * EonValue(cl.DiffuseAlbedo, cl.DiffuseRoughness, NdotL, cl.NdotV, dot(L, v)) / max(EonAlbedo(cl.DiffuseAlbedo, cl.DiffuseRoughness, cl.NdotV), 1e-6f);
             else l_diffuse = cl.DiffuseWeight * DiffuseValue(n, L);
             if (cl.DiffuseTransmission > 0.0f) l_diffuse += cl.DiffuseTransmissionWeight * DiffuseValue(-n, L);
-            if (cl.Transmission > 0.0f) l_diffuse += cl.TransmissionWeight * TransmissionValue(n, v, safeNormalize(light.ToLight - cl.TransmissionRay, L), alpha, cl.Ior);
+            if (cl.Transmission > 0.0f) transmitted = cl.TransmissionWeight * TransmissionValue(n, v, safeNormalize(light.ToLight - cl.TransmissionRay, L), alpha, cl.Ior);
         }
         const float specular = !cl.HasAnisotropy ? GgxValue(alpha, NdotL, cl.NdotV, NdotH) :
             EnableOpenPbr && cl.OpenPbr          ? OpenPbrAnisotropicValue(cl.AnisotropicAlpha, n, v, L, h, cl.AnisotropicT, cl.AnisotropicB, NdotL) :
@@ -71,7 +71,7 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
             l_glossy += GgxValue(GgxAlpha(cl.ClearcoatRoughness), clampedDot(n_cc, L), cl.ClearcoatNdotV, clampedDot(n_cc, h)) * F_Schlick(float3(cl.CoatF0), float3(cl.CoatF90), VdotH);
         }
     }
-    return {l_diffuse * light.Radiance, l_glossy * light.Radiance};
+    return {(l_diffuse * diffuse_gain + transmitted * specular_gain) * light.Radiance, l_glossy * specular_gain * light.Radiance};
 }
 
 // Occlusion applies to the layers beneath the coat.
@@ -125,16 +125,6 @@ inline float3 SampledShadowTransmittance(const thread Scene &scene, const thread
     return float3(!AreaRayOccluded(scene, geometry, origin, direction, maximum));
 }
 
-template<bool WrapSingle, typename Visibility>
-inline float3 AverageShadowSamples(float2 noise, uint count, Visibility visibility_at) {
-    float3 visibility(0);
-    for (uint i = 0; i < count; ++i) {
-        const float2 u = WrapSingle || count > 1u ? fract(noise + eevee_denoise::hammersley(i, count)) : noise;
-        visibility += visibility_at(u);
-    }
-    return visibility / float(count);
-}
-
 #ifdef BOUNDED_AREA_SHADOWS
 #include "AreaShadowConnection.h"
 #endif
@@ -146,17 +136,23 @@ inline float3 AreaShadowVisibility(const thread Scene &scene, const thread RaySc
     const AreaShadowBounds bounds = *reinterpret_cast<device const AreaShadowBounds *>(lights + scene.View.LightCount);
     const bool clear = media.Count == 0u && AreaConnectionClear(position, emitter.Center, abs(emitter.X) + abs(emitter.Y), bounds);
 #endif
-    return AverageShadowSamples<true>(noise, count, [&](float2 u) {
+    float3 visibility(0);
+    for (uint i = 0; i < count; ++i) {
+        const float2 u = fract(noise + eevee_denoise::hammersley(i, count));
         const float2 sample = eevee_ltc::sample_shape(u, emitter.Rectangle);
         const float3 target = emitter.Center + (emitter.X * sample.x + emitter.Y * sample.y);
         const float3 direction = normalize(target);
         const float3 origin = RayOrigin(position, normal, direction);
         const float maximum = length(target) - distance(origin, position);
 #ifdef BOUNDED_AREA_SHADOWS
-        if (clear) return float3(!RayOpaqueOccluded(geometry.Acceleration, origin, direction, maximum, bounds.CullBackfaces != 0u, mask));
+        if (clear && !mask) {
+            visibility += float3(!RayOpaqueOccluded(geometry.Acceleration, origin, direction, maximum, bounds.CullBackfaces != 0u, ~0u));
+            continue;
+        }
 #endif
-        return SampledShadowTransmittance(scene, geometry, origin, direction, maximum, media);
-    });
+        visibility += SampledShadowTransmittance(scene, geometry, origin, direction, maximum, media);
+    }
+    return visibility / float(count);
 }
 
 __attribute__((always_inline)) inline uint RaySeed(const thread Scene &scene, const thread PbrContext &ctx) {
@@ -164,78 +160,35 @@ __attribute__((always_inline)) inline uint RaySeed(const thread Scene &scene, co
     return RayHash(as_type<uint>(position.x) ^ RayHash(as_type<uint>(position.y)) ^ RayHash(as_type<uint>(position.z))) ^ RayHash(scene.View.RayFrame + ctx.SampleOffset);
 }
 
-__attribute__((noinline)) float3 SizedShadowVisibility(
-    const thread Scene &scene, const thread RayScene &rt, float3 to_light, float3 light_direction, float3 position, float3 normal,
-    float radius, bool distant, float2 noise, uint shadow_mask, RayMediumState media
-) {
-    constant SceneViewUBO &view = scene.View;
-    const float center_distance = distant ? 0.0f : length(to_light);
-    const bool inside = !distant && center_distance < radius;
-    const float sin_half = distant ? sin(radius * 0.5f) : 0.0f;
-    const float sin_cone = distant || inside ? 0.0f : min(radius / center_distance, 1.0f);
-    // Sample directions uniformly in the solid angle of the emitter.
-    const float cone = distant ? 2.0f * sin_half * sin_half : inside ? 2.0f :
-                                                                       sin_cone * sin_cone / (1.0f + sqrt(1.0f - sin_cone * sin_cone));
-    const float3x3 frame = eevee_ltc::from_up_axis(light_direction);
-    const uint count = MultipleShadowSamples ? clamp(view.RayShadowSamples, 1u, 64u) : 1u;
-    const RayGeometry geometry = rt.Geometry(shadow_mask);
-    return AverageShadowSamples<false>(noise, count, [&](float2 u) {
-        const float delta = u.x * cone;
-        const float theta = u.y * (2.0f * M_PI_F);
-        const float sine = sqrt(delta * (2.0f - delta)), cosine = 1.0f - delta;
-        const float3 direction = frame * float3(sine * cos(theta), sine * sin(theta), cosine);
-        const float3 origin = RayOrigin(position, normal, direction);
-        float maximum = INFINITY;
-        if (!distant) {
-            const float projection = center_distance * cosine;
-            const float chord = sqrt(max(0.0f, radius * radius - center_distance * center_distance * sine * sine));
-            maximum = projection + (inside ? chord : -chord) - distance(origin, position);
-        }
-        return maximum <= 0.0f ? float3(1) : SampledShadowTransmittance(scene, geometry, origin, direction, maximum, media);
-    });
+__attribute__((noinline)) float3 StyledVisibility(const thread Scene &scene, const thread RayGeometry &geometry, float3 origin, float3 direction, float maximum, RayMediumState media, const thread ShadowStyle &style, float offset) {
+    return RayTransmittance(scene, geometry, origin, direction, maximum, scene.View.RayTransmissionShadows, media, &style, offset);
 }
 
-// Mark sized and area lights as sampled and leave radiance unscaled when trace is false.
-// Scale radiance in place for reproducible glass pixels across ray-traced frames.
-// Returns false for a light that cannot reach the closure.
-// The primary pass of a camera pixel shares `primary_noise` across lights when each light takes one shadow ray.
 __attribute__((always_inline)) inline bool LightVisibility(
     const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, LightRecord record, const thread PbrLight &light,
     thread uint &rng, bool primary, float2 primary_noise, bool trace, thread float3 &radiance, thread bool &sampled
 ) {
-    sampled = false;
-    if (!EnableShadows) return true;
+    sampled = record.Source.Sampled != 0;
+    if (!EnableShadows || !record.Source.Shadows || record.Instance.Casters == InvalidOffset || !scene.View.RayInstanceCount) return true;
     constant SceneViewUBO &view = scene.View;
     const thread MeshVaryings &in = ctx.In;
     // Reject zero-contribution punctual lights before tracing their visibility.
     if (all(light.Radiance == float3(0)) ||
         (!light.Area && dot(cl.N, light.L) <= 0.0f && (!cl.HasClearcoat || dot(cl.ClearcoatN, light.L) <= 0.0f) &&
          cl.DiffuseTransmission == 0.0f && cl.Transmission == 0.0f)) return false;
-    const bool distant = record.Type == LightType::Directional;
-    float radius = record.ShadowSize;
-    if (!light.Area && !distant && radius > 0.0f) {
-        const uint model_slot = view.ModelSlotOverride != InvalidSlot ? view.ModelSlotOverride : record.TransformSlotOffset.Slot;
-        const float3 scale = abs(AxisScale(scene.Models(model_slot)[record.TransformSlotOffset.Offset]));
-        radius *= max3(scale.x, scale.y, scale.z);
-    }
-    const bool sized = !light.Area && radius > 0.0f;
-    sampled = light.Area || sized;
+    const bool distant = record.Source.Type == LightType::Directional || record.Source.Type == LightType::Dome;
+    const ShadowStyle style = record.Source.Shadow;
+    if (style.Distance == 0) return true;
+    sampled |= light.Area;
     if (sampled && !trace) return true;
     float2 noise{};
-    if (light.Area || sized) {
+    if (light.Area) {
         // EEVEE combines a per-pixel blue-noise tile with a temporal sequence.
-        const float2 rotation = light.Area ? light.Emitter.NoiseRotation : float2(0);
-        noise = ctx.Secondary ? float2(RayRandom(rng), RayRandom(rng)) : fract(((!light.Area || !primary || MultipleShadowSamples || EnableTransmission || EnableAlphaBlend) ? rt.Lut.read(NoisePixel(view, uint2(in.Position.xy)), 0u).xy : primary_noise) + rotation + RaySampleOffset(view.RayFrame + ctx.SampleOffset));
+        const auto blue = primary && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend ? primary_noise : rt.Lut.read(NoisePixel(view, uint2(in.Position.xy)), 0u).xy;
+        noise = ctx.Secondary ? float2(RayRandom(rng), RayRandom(rng)) : fract(blue + light.Emitter.NoiseRotation + RaySampleOffset(view.RayFrame + ctx.SampleOffset));
     }
-    const uint shadow_mask = EnableLightLinks ? ~record.ShadowCells : ~0u;
-    if (shadow_mask == 0u) return true;
-    if (sized) {
-        RayMediumState media{};
-        if (EnableTransmission && ctx.Media) media = *ctx.Media;
-        radiance *= SizedShadowVisibility(scene, rt, light.ToLight, light.L, in.WorldPosition, ctx.GeometricNormal, radius, distant, noise, shadow_mask, media);
-        return true;
-    }
-    if (MultipleShadowSamples && light.Area) {
+    const uint shadow_mask = record.Instance.Casters;
+    if (MultipleShadowSamples && light.Area && style.Distance < 0 && all(float3(style.Color) == 0)) {
         RayMediumState media{};
         if (ctx.Media) media = *ctx.Media;
         radiance *= AreaShadowVisibility(scene, rt, in.WorldPosition, ctx.GeometricNormal, light.Emitter, noise, media, shadow_mask);
@@ -247,57 +200,89 @@ __attribute__((always_inline)) inline bool LightVisibility(
         }
         const float3 shadow_direction = light.Area ? normalize(shadow_vector) : light.L;
         const float3 origin = RayOrigin(in.WorldPosition, ctx.GeometricNormal, shadow_direction);
-        const float maximum = distant ? INFINITY : length(shadow_vector) - distance(origin, in.WorldPosition);
+        const float offset = dot(origin - in.WorldPosition, shadow_direction);
+        const float maximum = min(distant ? INFINITY : length(shadow_vector), style.Distance < 0 ? INFINITY : style.Distance) - offset;
+        if (maximum <= 0) return true;
         const RayGeometry shadow_geometry = rt.Geometry(shadow_mask);
-        if (EnableTransmission || EnableAlphaBlend) {
-            RayMediumState media{};
-            if (ctx.Media) media = *ctx.Media;
-            radiance *= EnableTransmission ? RayTransmittance(scene, shadow_geometry, origin, shadow_direction, maximum, view.RayTransmissionShadows, media) : RayTransmittance<false>(scene, shadow_geometry, origin, shadow_direction, maximum, false);
+        if ((style.Falloff > 0 && style.Distance > 0) || any(float3(style.Color) != 0)) {
+            radiance *= StyledVisibility(scene, shadow_geometry, origin, shadow_direction, maximum, ctx.Media ? *ctx.Media : RayMediumState{}, style, offset);
         }
 #ifdef FILTER_AREA_SHADOWS
-        else {
-            const bool lit = !RayOccluded(scene, shadow_geometry, origin, shadow_direction, maximum, OpaqueShadows, CullShadowBackfaces);
-            if (primary && light.Area)
-                radiance *= ctx.ShadowNeighbors.visibility(lit);
-            else if (!lit) radiance = float3(0);
+        else if (primary && light.Area && !EnableTransmission && !EnableAlphaBlend) {
+            radiance *= ctx.ShadowNeighbors.visibility(!RayOccluded(scene, shadow_geometry, origin, shadow_direction, maximum, OpaqueShadows, CullShadowBackfaces));
         }
-#else
-        else if (RayOccluded(scene, shadow_geometry, origin, shadow_direction, maximum, OpaqueShadows, CullShadowBackfaces))
-            radiance = float3(0);
 #endif
+        else radiance *= SampledShadowTransmittance(scene, shadow_geometry, origin, shadow_direction, maximum, ctx.Media ? *ctx.Media : RayMediumState{});
     }
     return true;
 }
 
-// Returns false for a light that cannot reach the closure.
-__attribute__((always_inline)) inline bool ShadowLight(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, LightRecord record, thread PbrLight &light, thread uint &rng, bool primary, float2 primary_noise) {
-    bool sampled;
-    return LightVisibility(scene, ctx, rt, cl, record, light, rng, primary, primary_noise, true, light.Radiance, sampled);
-}
+__attribute__((always_inline)) inline uint SceneLightCount(constant SceneViewUBO &view) { return EnableSceneLights ? view.LightCount : 0u; }
 
-__attribute__((always_inline)) inline uint SceneLightCount(constant SceneViewUBO &view) { return EnableSceneLights && view.UseSceneLightsRender != 0u ? view.LightCount : 0u; }
+#include "Emitter.h"
 
-// Calls `shade(record, light)` for each scene light that reaches the closure.
+// The same endpoint drives radiance, BSDF and visibility in every shading pass.
 template<typename Shade>
-__attribute__((always_inline)) inline void ForEachLight(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, Shade shade) {
+__attribute__((always_inline)) inline void ForEachLight(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread PbrClosure &cl, texture2d_array<float> lut, Shade shade) {
     const float3 position = ctx.In.WorldPosition;
-    const uint light_count = SceneLightCount(view);
-    device const LightRecord *lights = scene.Lights(view.LightSlot);
-    auto light_iterator = TiledLightIterator::make(scene, position, light_count, TiledLights);
-    for (uint i = light_iterator.next(TiledLights); i < light_count; i = light_iterator.next(TiledLights)) {
-        float3 L{}, point_to_light{}, light_intensity{};
+    if (!SceneLightCount(view)) return;
+    auto it = TiledLightIterator::make(scene, position, view.DomeStart, TiledLights);
+    // Share the directional sample budget across skies. A random cyclic start gives every
+    // dome the same inclusion probability, even when there are more skies than samples.
+    const uint samples = max(view.RayShadowSamples, 1u) * max(view.LightStrata, 1u);
+    const uint domes = EmitterSampling ? view.LightCount - view.DomeStart : 0;
+    const uint first = domes > 1 ? RayHash(RaySeed(scene, ctx)) % domes : 0;
+    uint sky = 0;
+    for (;;) {
+        uint i = sky ? view.DomeStart : it.next(TiledLights);
+        uint count = samples;
+        if (i >= view.DomeStart) {
+            if (sky >= min(samples, domes)) break;
+            i = view.DomeStart + (first + sky) % domes;
+            count = samples / domes + uint(sky < samples % domes);
+            ++sky;
+        }
+        const auto record = LightAt(scene.B, view, i);
+        if (EnableLightLinks && !scene.Includes(record.Instance.Receivers, ctx.InstanceSlot)) continue;
+        const auto s = record.Source;
+        if (s.Intensity <= 0) continue;
+        const auto world = scene.Model(record.Instance.Transform);
+        const bool sampled = EmitterSampling && s.Sampled != 0;
+        const bool area = EnableAreaLights && IsAreaLight(s.Type) && !sampled;
         AreaEmitter emitter{};
-        const LightRecord record = lights[i];
-        if (EnableLightLinks && record.LightCells != 0u && (record.LightCells & ctx.LinkCell()) != 0u) continue;
-        const bool area = EnableAreaLights && IsAreaLight(record.Type);
-        if (area) {
-            if (!PrepareAreaEmitter(scene, record, position, emitter, i)) continue;
-            point_to_light = emitter.Center;
-            L = normalize(point_to_light);
-            light_intensity = emitter.Radiance;
-        } else light_intensity = getLightIntensity(scene, record, position, L, point_to_light);
-        PbrLight light{L, point_to_light, light_intensity, area, emitter};
-        shade(record, light);
+        if (area && !PrepareAreaEmitter(scene, s, float3(world.P) - position, emitter, i)) continue;
+        if (!sampled) count = 1;
+        float2 noise{};
+        uint seed = RaySeed(scene, ctx) ^ RayHash(i);
+        if (sampled) {
+            noise = ctx.Secondary ? float2(RayRandom(seed), RayRandom(seed)) :
+                                    fract(lut.read(NoisePixel(view, uint2(ctx.In.Position.xy)), 0u).xy + RaySampleOffset(view.RayFrame + ctx.SampleOffset));
+        }
+        for (uint k = 0; k < count; ++k) {
+            float3 L{}, target{}, intensity{};
+            if (sampled) {
+                const auto p = BindlessBuffer(PreparedAreaLight, scene.B, view.RayAreaLightSlot)[i];
+                const float2 u = fract(noise + float2(p.NoiseRotation) + eevee_denoise::hammersley(k, count));
+                intensity = EmitterSample(scene, s, p, world, position, cl, u, RayRandom(seed), L, target) * (sky ? float(domes) / float(samples) : 1.f / float(count));
+            } else if (area) {
+                target = emitter.Center;
+                L = normalize(target);
+                intensity = emitter.Radiance;
+            } else {
+                const float3 axis = getLightEmissionDirection(world);
+                const bool sun = s.Type == LightType::Directional;
+                target = sun ? -axis : float3(world.P) - position;
+                L = safeNormalize(target, -axis);
+                const float d = max(length(target), LIGHT_EPSILON);
+                const float attenuation = sun ? 1.f : LightFalloff(s.Range, d) / (d * d);
+                intensity = attenuation * s.Intensity * float3(s.Color);
+                if (s.Cone || s.Focus > 0 || s.Profile != InvalidSlot)
+                    intensity *= AngularEmission(scene, s, world.Linear.Unpack(), axis, -L, EmitterSampling);
+            }
+            if (!any(intensity > 0)) continue;
+            PbrLight light{L, target, intensity, area, emitter};
+            shade(record, light);
+        }
     }
 }
 
@@ -384,19 +369,30 @@ __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene 
     return float4(color, base_color.a);
 }
 
-// Scene lights with ray-traced shadows and image-based lighting, for secondary hits and for surfaces off the deferred path.
-inline float4 ShadeSecondary(const thread Scene &scene, const thread PbrContext &ctx, uint topology, float2 point_coord, const thread RayScene &rt) {
+// Direct contributions for primary and secondary rays. The glass closure supplies
+// transmission and indirect reflection for its fraction of the surface.
+__attribute__((always_inline)) inline float3 DirectLighting(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, bool primary, float glass = 0) {
+    const auto area = AreaTerms(scene.View, cl, rt.Lut);
+    float2 noise{};
+    if (primary && EnableShadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(scene.View) && !ctx.Secondary)
+        noise = rt.Lut.read(NoisePixel(scene.View, uint2(ctx.In.Position.xy)), 0u).xy;
+    uint rng = RaySeed(scene, ctx);
+    float3 direct(0);
+    ForEachLight(scene, scene.View, ctx, cl, rt.Lut, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
+        bool sampled;
+        if (!LightVisibility(scene, ctx, rt, cl, record, light, rng, primary, noise, true, light.Radiance, sampled)) return;
+        const auto l = ReflectLight(cl, light, area, rt.Lut, glass < 1, record.Source.Diffuse, record.Source.Specular);
+        direct += l.Diffuse * (1 - glass) + l.Glossy;
+    });
+    return direct;
+}
+
+inline float4 ShadeSecondary(const thread Scene &scene, const thread PbrContext &ctx, uint topology, float2 point_coord, const thread RayScene &rt, float glass = 0) {
     float4 base_color, unlit;
     if (ShadeUnlit<false>(scene, scene.View, ctx, topology, point_coord, base_color, unlit)) return unlit;
     const PbrClosure cl = EvaluatePbrMaterial<false>(scene, scene.View, ctx, base_color, rt.Lut);
-    const PbrAreaTerms area = AreaTerms(scene.View, cl, rt.Lut);
-    uint rng = RaySeed(scene, ctx);
-    float3 direct(0);
-    ForEachLight(scene, scene.View, ctx, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
-        if (!ShadowLight(scene, ctx, rt, cl, record, light, rng, false, float2(0))) return;
-        const PbrLightColor l = ReflectLight(cl, light, area, rt.Lut, true);
-        direct += l.Diffuse + l.Glossy;
-    });
-    const PbrImageLight image = ImageLight(scene, scene.View, ctx, cl);
-    return PbrSurfaceColor<false>(scene, scene.View, ctx, cl, direct + image.Diffuse + image.Glossy, image.Occlusion);
+    const float3 direct = DirectLighting(scene, ctx, rt, cl, false, glass);
+    if (glass >= 1) return PbrSurfaceColor<false>(scene, scene.View, ctx, cl, direct, ctx.Occlusion(*cl.Material).Value);
+    const auto image = ImageLight(scene, scene.View, ctx, cl);
+    return PbrSurfaceColor<false>(scene, scene.View, ctx, cl, direct + (image.Diffuse + image.Glossy) * (1 - glass), image.Occlusion);
 }
