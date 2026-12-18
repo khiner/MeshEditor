@@ -112,7 +112,7 @@ std::shared_ptr<const PositionPlan> PlanPositions(const MeshStore &meshes, const
 } // namespace
 
 std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshes, MeshPipelines &pipelines, mtl::ComputeChain &chain, const PositionOperationTarget &target, PositionEditOp operation, float factor, uint32_t repeat, const PositionOperationOptions &options, const PositionPlan *plan) {
-    const auto &[axes, requested_flags, direction, gradient, center, warp, bend, randomize, slide, edge_slide, symmetry, curve, circle, transform, placement, input, sphere_radius] = options;
+    const auto &[axes, requested_flags, direction, gradient, center, warp, bend, randomize, slide, edge_slide, symmetry, curve, circle, transform, placement, input, destination, sphere_radius] = options;
     uint32_t flags = requested_flags;
     const auto *program = std::get_if<PositionProgram>(&input);
     if (!repeat || axes > 7u || uint32_t(operation) > uint32_t(PositionEditOp::Place)) return {};
@@ -232,6 +232,12 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
         .Flags = flags,
         .Operation = operation,
     };
+    if (destination) {
+        const auto &record = meshes.Get(id);
+        const auto *layer = FindLayer(record.Shapes, destination);
+        if (!layer) return {};
+        pc.Shape = {meshes.Arenas().Morph.Ref(record.Morph), layer->Layer, record.MorphTargetCount};
+    }
     if (const auto *attribute = std::get_if<NamedAttributeRef>(&input)) pc.Input = *attribute;
     if (placement) {
         pc.Input = placement->First;
@@ -367,7 +373,10 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
     }
     if (statistics) pc.ReductionBlocks = {chain.Scratch.Buffer.Slot, partials.Offset};
     pc.Positions = {chain.Scratch.Buffer.Slot, chain.Scratch.Allocate(3u * pc.Count).Offset};
-    for (const auto run : runs) vertex_arena.ForEachAddressRun(vertex_set, ElementHandle{run.Offset}, run.Count, [&](Range addresses) { vertex_arena.Buffer.CaptureWrite(uint64_t(addresses.Offset) * sizeof(Vertex), uint64_t(addresses.Count) * sizeof(Vertex)); });
+    if (pc.Shape.Count) {
+        for (const auto run : runs) meshes.Arenas().Morph.Capture(meshes.Get(id).Morph, run, pc.Shape.Count);
+    } else
+        for (const auto run : runs) vertex_arena.ForEachAddressRun(vertex_set, ElementHandle{run.Offset}, run.Count, [&](Range addresses) { vertex_arena.Buffer.CaptureWrite(uint64_t(addresses.Offset) * sizeof(Vertex), uint64_t(addresses.Count) * sizeof(Vertex)); });
     PositionOperationChange change{std::move(vertices), std::move(runs), !listed || point_transform};
     profile::RecordCounter("PositionEditVertices", pc.Count);
     profile::RecordCounter("PositionEditPlanes", pc.PlaneCount);
@@ -401,7 +410,7 @@ std::optional<PositionOperationChange> EncodePositionOperations(MeshStore &meshe
         if (program && !program->Images.empty()) called.Call.Program.Images = chain.Upload(std::as_bytes(std::span{program->Images}), alignof(OpImageTexture));
         return called;
     }();
-    const EditedVerticesJob written{.Handles = pc.Handles, .Positions = pc.Positions, .VertexTable = pc.Connectivity.Tables.Vertices, .Count = pc.Count, .VertexSlot = pc.VertexSlot};
+    const EditedVerticesJob written{.Handles = pc.Handles, .Positions = pc.Positions, .VertexTable = pc.Connectivity.Tables.Vertices, .Count = pc.Count, .VertexSlot = pc.VertexSlot, .Shape = pc.Shape};
     for (uint32_t step = 0u; step < repeat; ++step) {
         if (program) mtl::GatherPass(chain, *program->Driver, called, pc.Count);
         else if (edge_chains) chain.Threads(pipelines[gather], pc, pc.ChainCount);

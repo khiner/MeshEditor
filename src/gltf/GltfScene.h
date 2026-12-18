@@ -82,7 +82,7 @@ struct SaveOptions {
 // A failed load preserves the scene.
 // The default roots join the current scene and other scenes remain separate.
 std::expected<LoadResult, LoadError> LoadGltf(const std::filesystem::path &, state::Registry &);
-std::expected<void, std::string> SaveGltf(const std::filesystem::path &, const state::Registry &, SaveOptions = {});
+std::expected<void, std::string> SaveGltf(const std::filesystem::path &, state::Registry &, SaveOptions = {});
 
 // Parses with import extensions, loads external buffers, and decodes meshopt buffer views.
 std::expected<fastgltf::Asset, LoadError> ParseGltfAsset(const std::filesystem::path &);

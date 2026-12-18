@@ -44,7 +44,8 @@ void RegisterRenderStoreHandlers(state::Registry &r) {
         if (!r.Restoring) r.Resources.emplace<PendingObjectRemovals>().InstanceRanges.push_back(r.get<const ModelsBuffer>(e).InstanceRange);
     }>();
     r.on_destroy<ArmaturePoseState, [](state::Registry &r, state::Entity e) {
-        r.Resources.emplace<PendingObjectRemovals>().DeformRanges.append_range(r.get<const ArmaturePoseState>(e).GpuDeformRanges);
+        auto &pending = r.Resources.emplace<PendingObjectRemovals>().DeformRanges;
+        for (const auto &ranges : r.get<const ArmaturePoseState>(e).Palettes) pending.append_range(ranges);
     }>();
     // Skip releases on restore because history restores the allocator.
     // Preserve the source range for placed entities.

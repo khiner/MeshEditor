@@ -2,6 +2,9 @@
 
 #include "gpu/Types.h"
 
+// The palette uses 64-byte entries, leaving the high address bit available for the method.
+GPU_CONSTANT uint32_t DualQuaternionBit = 0x80000000u;
+
 struct InstanceRecord {
     uint32_t Mesh DEFAULT(InvalidOffset);
     uint32_t ObjectId DEFAULT();

@@ -17,6 +17,7 @@ ModeScope ScopeOf(const state::Registry &);
 // Each edited mesh's primary object, in Edit mode only.
 struct EditPrimaries {
     selection::PrimaryEditObjectMap All, Transformable;
+    vec3 SelectedShapeOffset{};
 };
 
 // Choose one visible selected object per mesh, preferring the active object and then the lowest ID.

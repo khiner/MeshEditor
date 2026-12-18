@@ -18,6 +18,8 @@ double FrameSeconds(const state::Registry &, int frame);
 struct ChannelState {
     bool HasChannel{}, KeyAtFrame{}, Changed{};
 };
+void ResizeWeightChannels(state::Registry &, state::Entity, std::optional<uint32_t> removed);
+std::vector<ChannelState> WeightChannels(const state::Registry &, state::Entity, std::span<const float>);
 ChannelState QueryChannel(const state::Registry &, const KeyTarget &, double seconds);
 
 // Publish once per owner, including edits to multiple operations on one object.

@@ -16,6 +16,7 @@ struct ArmatureBone {
     std::optional<uint32_t> JointNodeIndex;
     std::string Name;
     Transform RestLocal;
+    std::optional<mat4> Bind;
     mat4 RestWorld{I4}, InvRestWorld{I4};
     uint32_t ParentIndex{InvalidBoneIndex}, FirstChild{InvalidBoneIndex}, NextSibling{InvalidBoneIndex};
 };
@@ -26,6 +27,7 @@ struct ArmatureImportedSkin {
     std::string Name;
     std::vector<uint32_t> OrderedJointNodeIndices;
     std::vector<mat4> InverseBindMatrices;
+    mat4 GeometryBind{I4};
 };
 
 struct Armature {
@@ -58,7 +60,7 @@ Transform AbsoluteToDelta(const Transform &rest, const Transform &absolute);
 void ConvertBoneChannel(AnimationChannel &, const Transform &rest, bool to_delta);
 
 // Write bone_pose_world[bone_for_j] * inverse_bind[j] per joint j of skin_slot, or I4 for unmapped joints.
-void ComputeDeformMatrices(const Armature &, uint32_t skin_slot, std::span<const mat4> bone_pose_world, std::span<mat4> out);
+void ComputeDeformMatrices(const Armature &, uint32_t skin_slot, std::span<const mat4> bone_pose_world, std::span<mat4> out, bool dual = false);
 
 // Apply constraints in order in armature space while preserving local scale.
 // Skip targets without world transforms.

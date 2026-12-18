@@ -1598,14 +1598,15 @@ void LinkedSkinPoses(GraphFixture &f) {
         const auto &a = r.get<const ArmaturePoseState>(first), &b = r.get<const ArmaturePoseState>(second);
         const auto &layout = r.get<const PosedLayout>(r.get<const ObjectGeometry>(skinned).Entity);
         expect(std::ranges::contains(layout.Armatures, first) && std::ranges::contains(layout.Armatures, second));
-        expect(!a.GpuDeformRanges.empty() && a.GpuDeformRanges.size() == b.GpuDeformRanges.size()) << fatal;
+        const auto &ranges = a.Palettes[modifier.DualQuaternion], &other = b.Palettes[modifier.DualQuaternion];
+        expect(!ranges.empty() && ranges.size() == other.size()) << fatal;
         const auto &buffers = r.Resources.get<const GpuBuffers>();
-        for (uint32_t skin = 0; skin < a.GpuDeformRanges.size(); ++skin) {
-            expect(a.GpuDeformRanges[skin].Offset != b.GpuDeformRanges[skin].Offset);
-            const auto one = buffers.ArmatureDeformBuffer.Get(a.GpuDeformRanges[skin]);
-            const auto two = buffers.ArmatureDeformBuffer.Get(b.GpuDeformRanges[skin]);
+        for (uint32_t skin = 0; skin < ranges.size(); ++skin) {
+            expect(ranges[skin].Offset != other[skin].Offset);
+            const auto one = buffers.ArmatureDeformBuffer.Get(ranges[skin]);
+            const auto two = buffers.ArmatureDeformBuffer.Get(other[skin]);
             std::vector<mat4> expected(two.size());
-            ComputeDeformMatrices(r.get<const Armature>(modifier.ArmatureEntity), skin, b.BonePoseWorld, expected);
+            ComputeDeformMatrices(r.get<const Armature>(modifier.ArmatureEntity), skin, b.BonePoseWorld, expected, modifier.DualQuaternion);
             expect(std::ranges::equal(two, expected));
             expect(!std::ranges::equal(one, two));
         }

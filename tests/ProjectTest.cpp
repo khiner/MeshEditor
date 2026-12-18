@@ -480,7 +480,7 @@ void IncrementalLayout(Fixture &f) {
     const auto skinned = *r.view<const ArmatureModifier>().begin();
     f.Do(action::selection::Select{skinned});
     f.Add(action::object::DuplicateLinked{});
-    expect(r.get<const BoundsRun>(r.get<const ObjectGeometry>(skinned).Entity).Entries.Count == 2u);
+    expect(r.get<const BoundsRun>(r.get<const ObjectGeometry>(skinned).Entity).Entries.Count == 1u);
     const auto cube = f.AddCube();
     f.Add(action::object::Duplicate{});
     f.Do(action::object::SetVisible{false});
@@ -618,6 +618,147 @@ auto SaveAndOpenUsd(Fixture &f, const std::filesystem::path &file) {
 
 float FlagCornerX(Fixture &f, state::Entity mesh) {
     return VertexPositions(f.Store(), f.R.get<const EvaluatedMesh>(mesh).StoreId, std::array{2u}).front().x;
+}
+
+void SkinningMethods(Fixture &f, const std::filesystem::path &dir) {
+    WriteFile(dir / "skin.usda", R"(#usda 1.0
+(
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def SkelRoot "Rig" (prepend apiSchemas = ["SkelBindingAPI"]) {
+    rel skel:skeleton = </Rig/Skel>
+    uniform token primvars:skel:skinningMethod = "dualQuaternion"
+    def Skeleton "Skel" {
+        uniform token[] joints = ["A", "B"]
+        uniform matrix4d[] bindTransforms = [((1,0,0,0),(0,1,0,0),(0,0,1,0),(0,0,0,1)),((1,0,0,0),(0,1,0,0),(0,0,1,0),(0,0,0,1))]
+        uniform matrix4d[] restTransforms = [((1,0,0,0),(0,1,0,0),(0,0,1,0),(0,0,0,1)),((0,1,0,0),(-2,0,0,0),(0,0,1,0),(0,0,0,1))]
+    }
+    def Mesh "Tri" (prepend apiSchemas = ["SkelBindingAPI"]) {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0,1,2]
+        point3f[] points = [(0,0,0),(1,0,0),(0,1,0)]
+        uniform token subdivisionScheme = "none"
+        uniform token[] skel:joints = ["B","A"]
+        matrix4d primvars:skel:geomBindTransform = ((1,0,0,0),(0,1,0,0),(0,0,1,0),(1,0,0,1))
+        int[] primvars:skel:jointIndices = [0,1,0,1,1] (
+            elementSize = 5
+            interpolation = "constant"
+        )
+        float[] primvars:skel:jointWeights = [0.25,0.125,0.25,0.125,0.25] (
+            elementSize = 5
+            interpolation = "constant"
+        )
+    }
+}
+)");
+    f.Do(action::io::Load{dir / "skin.usda"});
+    const auto object = f.R.view<const ArmatureModifier>().front();
+    if (!expect(object != state::Null)) return;
+    const auto mesh = f.R.get<const ObjectGeometry>(object).Entity;
+    // OpenUSD ComputeSkinnedPoints on the last vertex, including the geometry bind and scaled joint.
+    const auto check = [&](bool dual, vec3 expected) {
+        expect(f.R.get<const ArmatureModifier>(object).DualQuaternion == dual);
+        if (!Render) return;
+        f.Image();
+        const auto &record = RecordOf(f.R, mesh);
+        const auto &buffers = f.R.Resources.get<const GpuBuffers>();
+        const auto root = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>()[f.R.get<const RenderInstance>(object).BufferIndex].PositionNamespace;
+        const auto actual = buffers.PosedPositions.View(root)[f.Store().Arenas().Vertices.Address(record.Vertices, ElementHandle{2}).Value()];
+        expect(numeric::Length(actual - expected) < 1e-5f) << actual.x << actual.y;
+    };
+    check(true, {-.35355338f, 1.767767f, 0});
+    f.Do(action::UpdateOf<&ArmatureModifier::DualQuaternion>(object, false));
+    check(false, {-.5f, 1, 0});
+    f.Undo();
+    check(true, {-.35355338f, 1.767767f, 0});
+    f.Do(action::selection::Select{object});
+    f.Add(action::object::DuplicateLinked{});
+    f.Do(action::UpdateOf<&ArmatureModifier::DualQuaternion>(object, false));
+    expect(f.R.get<const BoundsRun>(mesh).Entries.Count == 2u);
+}
+
+void ShapeEditing(Fixture &f, const std::filesystem::path &dir) {
+    const auto object = f.AddCube(), mesh = f.R.get<const ObjectGeometry>(object).Entity;
+    const auto record = [&]() -> const auto & { return RecordOf(f.R, mesh); };
+    const auto add = [&](uint32_t parent, std::string name, float weight) {
+        const auto id = record().NextShape;
+        f.Do(action::animation::EditShape{mesh, 0, parent, std::make_unique<std::string>(name), weight});
+        return id;
+    };
+    const auto primary = add(0, "Jaw", 1);
+    f.Do(action::animation::SculptShape{mesh, primary});
+    f.Do(action::selection::SelectAll{});
+    f.Stage(action::view::TransformElements{{.P = {0, 1, 0}}});
+    f.CommitGesture();
+    expect(std::abs(EditSelectionCenter(f.R).y - 1.f) < 1e-5f);
+    f.Do(action::view::SetInteractionMode{InteractionMode::Object});
+    const auto round = add(primary, "Round", .5f);
+    const auto delta = [&](uint32_t l) { return f.Store().Arenas().Morph.Get(record().Morph, 0, l, record().MorphTargetCount).PositionDelta.y; };
+    if (!expect(record().MorphTargetCount == 2u)) return;
+    expect(delta(0) == 1.f && delta(1) == .5f);
+    f.Do(action::animation::SetWeight{object, 0, .5f});
+    add(0, "Blink", 1);
+    f.Do(action::animation::InsertKey{{object, animation::WeightsTarget(f.R, object)}});
+    f.Do(action::timeline::SetFrame{2});
+    f.Do(action::animation::SetWeight{object, 0, .75f});
+    f.Do(action::animation::RecordChanged{});
+    const auto *clip = animation::ActiveClip(f.R, object);
+    if (!expect(clip && clip->Find(WeightTarget(0)) && clip->Find(WeightTarget(1)))) return;
+    expect(clip->Find(WeightTarget(0))->Times.size() == 2u && clip->Find(WeightTarget(1))->Times.size() == 1u);
+    f.Do(action::animation::InsertKey{{object, animation::WeightsTarget(f.R, object)}});
+    expect(animation::ActiveClip(f.R, object)->Channels.size() == 2u);
+    f.Do(action::animation::EditShape{mesh, primary, 0, std::make_unique<std::string>(), 0, true});
+    expect(record().MorphTargetCount == 1 && record().Shapes.front().Primary.Name == "Blink");
+    expect(animation::ActiveClip(f.R, object)->Find(WeightTarget(0))->Times.size() == 2u);
+    f.Undo();
+    f.Do(action::animation::EditShape{mesh, round, primary, std::make_unique<std::string>(), 0, true});
+    expect(record().MorphTargetCount == 2u);
+    f.Undo();
+    expect(record().MorphTargetCount == 3u && delta(1) == .5f);
+    const auto source = f.R.get<const graph::GeometryGraph>(mesh).DisplayNode;
+    f.Do(action::nodes::AddNode{mesh, action::nodes::KindNode{graph::KindOf<graph::SubdivisionSurface>}});
+    const auto sub = graph::NodesOf(f.R, mesh).back();
+    f.Do(action::nodes::Link{mesh, source, *graph::ResultSocket(f.R, source), sub, 0});
+    f.Do(action::nodes::SetDisplay{mesh, sub});
+    expect(record().CageDeform && !record().Morph.Count);
+    f.Do(action::animation::EditShape{mesh, round, primary, std::make_unique<std::string>("Round"), .6f});
+    expect(record().Shapes[0].Inbetweens[0].Weight == .6f);
+    f.Do(action::animation::SculptShape{mesh, round});
+    expect(!record().CageDeform && delta(1) == .5f);
+    const auto previewY = [&] {
+        const auto preview = GetMesh(f.R, f.R.get<const graph::GraphPlacements>(mesh).MeshEntity);
+        float sum = 0;
+        for (const auto v : preview.vertices()) sum += test::Position(preview, v).y;
+        return sum / preview.VertexCount();
+    };
+    expect(std::abs(previewY() - .5f) < 1e-5f);
+    f.Do(action::selection::SelectAll{});
+    f.Stage(action::view::TransformElements{{.P = {0, .125f, 0}}});
+    f.Stage(action::view::TransformElements{{.P = {0, .25f, 0}}});
+    expect(std::abs(previewY() - .75f) < 1e-5f);
+    f.CommitGesture();
+    expect(gltf::SaveGltf(dir / "editing.glb", f.R).has_value());
+    const auto vertices = GetMesh(f.R, f.R.get<const graph::GraphPlacements>(mesh).MeshEntity).VertexCount();
+    f.Do(action::nodes::FreezeGraph{mesh});
+    expect(!f.R.all_of<graph::GraphPlacements>(mesh) && GetMesh(f.R, mesh).VertexCount() == vertices && record().Morph.Count);
+    f.Undo();
+    f.Do(action::view::SetInteractionMode{InteractionMode::Object});
+    expect(gltf::SaveGltf(dir / "shape.glb", f.R).has_value());
+    f.Do(action::nodes::FreezeGraph{mesh});
+    expect(!record().CageDeform && record().Morph.Count && std::abs(delta(0) - 1.f) < 1e-5f);
+    f.Undo();
+    const auto stage = SaveAndOpenUsd(f, dir / "jaw.usda");
+    if (!expect(stage.has_value())) return;
+    f.Do(action::io::Load{dir / "jaw.usda"});
+    for (const auto [e, weights, geometry] : f.R.view<const MorphWeightRange, const ObjectGeometry>().each()) {
+        if (e == object) continue;
+        const auto &shapes = RecordOf(f.R, geometry.Entity).Shapes;
+        if (!expect(weights.Weights.Count == 2 && shapes.size() == 2 && shapes[0].Inbetweens.size() == 1)) return;
+        expect(shapes[0].Inbetweens[0].Name == "Round");
+        return;
+    }
+    expect(false);
 }
 
 void CameraShot(Fixture &f, const std::filesystem::path &dir) {
@@ -1331,6 +1472,8 @@ def Xform "Group" {
     {
         const TestDir package{"/tmp/mesheditor-scratch/loaded-documents"};
         std::filesystem::create_directories(package.Path);
+        Scenario(f, other, "skinning methods", [&](Fixture &f) { SkinningMethods(f, package.Path); });
+        Scenario(f, other, "shape editing", [&](Fixture &f) { ShapeEditing(f, package.Path); });
         Scenario(f, other, "camera shot", [&](Fixture &f) { CameraShot(f, package.Path); });
         Scenario(f, other, "strands", [&](Fixture &f) { Strands(f, package.Path / "strands.usdc"); });
         Scenario(f, other, "transform operations", [&](Fixture &f) { TransformOperations(f, package.Path / "operations.usdc"); });

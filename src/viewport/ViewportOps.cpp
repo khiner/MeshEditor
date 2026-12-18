@@ -31,6 +31,7 @@ bool SetInteractionMode(state::Registry &r, InteractionMode mode) {
     const bool active_is_armature = active_arm != state::Null;
     if (!CanEnterInteractionMode(r, mode, active_is_armature)) return false;
 
+    if (current_mode == InteractionMode::Edit) r.replace<ShapeTarget>(state::Document);
     r.clear<VertexForce>();
     auto &meshes = r.Resources.get<MeshStore>();
     std::vector<ElementRange> initialize_selection;

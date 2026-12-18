@@ -483,7 +483,7 @@ void UpdateMorphShadingAuthored(MeshStore &meshes, const Mesh &mesh, std::span<c
     const auto &record = meshes.Get(id);
     const auto &arenas = meshes.Arenas();
     meshes.SetMorphShadingAuthored(id, false);
-    if (!record.HasAuthoredNormals || record.TriangleCount == 0 || record.MorphTargetCount == 0) return;
+    if (!record.HasAuthoredNormals || record.TriangleCount == 0 || record.StoredTargets() == 0) return;
     bool has_authored_delta = false;
     arenas.Vertices.ForEach(record.Vertices, [&](ElementHandle handle, ElementAddress) {
         for (uint32_t target = 0; target < record.MorphTargetCount && !has_authored_delta; ++target) {

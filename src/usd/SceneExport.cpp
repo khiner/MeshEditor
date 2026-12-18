@@ -18,6 +18,7 @@
 #include "animation/Clips.h"
 #include "animation/Evaluate.h"
 #include "animation/Fields.h"
+#include "animation/MorphWeights.h"
 #include "animation/Refine.h"
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
@@ -1451,7 +1452,7 @@ struct Writer {
         // Wrap geometry with children or guide colliders in an Xform and unrigged morph targets in a SkelRoot.
         // Use the object name for unnamed mesh prims.
         const bool gprim = job.Kind == Kind::Mesh || job.Kind == Kind::Shape;
-        const bool morph_root = job.Kind == Kind::Mesh && !R.all_of<ArmatureModifier>(e) && MorphTargetCount(R.get<const EvaluatedMesh>(R.get<const ObjectGeometry>(e).Entity).StoreId) > 0u;
+        const bool morph_root = job.Kind == Kind::Mesh && !R.all_of<ArmatureModifier>(e) && R.Resources.get<const MeshStore>().Get(MeshRecordOf(R.get<const ObjectGeometry>(e).Entity)).StoredTargets() > 0u;
         if (morph_root) job.Type = "SkelRoot";
         if (gprim && (!children.empty() || HoldsGuide(e, job.Kind) || morph_root)) {
             if (std::ranges::any_of(children, [&](state::Entity child) { return R.get<const ObjectKind>(child).Value == ObjectType::Mesh; })) Problem("Meshes with child meshes export as an Xform over their gprim, which loads as one more object");
@@ -1841,6 +1842,8 @@ struct Writer {
                 if (const auto bone = armature.JointOrderToBoneIndex[0][k]; bone != InvalidBoneIndex) bind[bone] = k < skin.InverseBindMatrices.size() ? InverseAffine(ToMatrix4(skin.InverseBindMatrices[k])) : Matrix4{Identity4};
             }
         }
+        for (uint32_t i = 0; i < n; ++i)
+            if (armature.Bones[i].Bind) bind[i] = ToMatrix4(*armature.Bones[i].Bind);
         Binds[e] = bind;
         // Unanimated joints use rest transforms.
         const auto rest_of = [&](uint32_t i) { return armature.Bones[i].RestLocal; };
@@ -1940,9 +1943,11 @@ struct Writer {
     std::map<state::Entity, std::vector<Matrix4>> Binds{};
 
     void WriteSkin(PrimSpec prim, const std::string &path, state::Entity object, uint32_t store_id) {
+        const auto &meshes = R.Resources.get<const MeshStore>();
+        const auto &record = meshes.Get(store_id);
         const auto *modifier = R.try_get<const ArmatureModifier>(object);
         if (!modifier) {
-            if (MorphTargetCount(store_id) == 0u) return;
+            if (record.StoredTargets() == 0u) return;
             // For blend shapes without an armature, bind a sibling skeleton with one joint at the origin for weights.
             const auto skeleton_path = UniquePath(std::string_view{path}.substr(0, path.rfind('/')), "Skel");
             const auto skeleton = DefinePrim(S, skeleton_path, "Skeleton");
@@ -1959,24 +1964,16 @@ struct Writer {
         }
         const auto skeleton = SkeletonPaths.find(modifier->ArmatureObjectEntity);
         if (skeleton == SkeletonPaths.end()) return;
-        const auto &meshes = R.Resources.get<const MeshStore>();
-        const auto &record = meshes.Get(store_id);
         const auto &armature = R.get<const Armature>(modifier->ArmatureEntity);
         Apply(prim, "SkelBindingAPI");
         Bind(prim, "skel:skeleton", std::array{skeleton->second});
         if (!record.SkinGroups || modifier->SkinSlot >= armature.Skins.size()) return;
         const auto &skin = armature.Skins[modifier->SkinSlot];
         const auto bone_of = modifier->SkinSlot < armature.JointOrderToBoneIndex.size() ? armature.JointOrderToBoneIndex[modifier->SkinSlot] : std::vector<uint32_t>(skin.OrderedJointNodeIndices.size(), InvalidBoneIndex);
-        // The first skin defines skeleton bind transforms and therefore has identity geometry binding.
+        if (modifier->DualQuaternion) Put(prim, "primvars:skel:skinningMethod", "token", Token{"dualQuaternion"});
         const auto &bind = Binds.at(modifier->ArmatureObjectEntity);
-        Matrix4 geom_bind{Identity4};
+        Matrix4 geom_bind = ToMatrix4(skin.GeometryBind);
         const auto inverse_bind = [&](uint32_t k) { return k < skin.InverseBindMatrices.size() ? skin.InverseBindMatrices[k] : I4; };
-        for (uint32_t k = 0; modifier->SkinSlot != 0 && k < bone_of.size(); ++k) {
-            if (bone_of[k] != InvalidBoneIndex) {
-                geom_bind = Multiply(bind[bone_of[k]], ToMatrix4(inverse_bind(k)));
-                break;
-            }
-        }
         // Write an explicit joint list for nondefault order and index point influences into it.
         const bool listed = !std::ranges::equal(bone_of, std::views::iota(0u, uint32_t(bind.size())));
         if (listed) {
@@ -1987,12 +1984,24 @@ struct Writer {
         std::vector<mat4> inverse_binds(bone_of.size());
         bool held_inverse_binds = false;
         for (uint32_t k = 0; k < bone_of.size(); ++k) {
-            inverse_binds[k] = bone_of[k] == InvalidBoneIndex ? I4 : ToMat4(Multiply(InverseAffine(bind[bone_of[k]]), geom_bind));
+            inverse_binds[k] = bone_of[k] == InvalidBoneIndex ? I4 : ToMat4(InverseAffine(bind[bone_of[k]]));
             const auto held = inverse_bind(k);
             if (std::memcmp(&inverse_binds[k], &held, sizeof(mat4)) == 0) continue;
             inverse_binds[k] = held;
             held_inverse_binds = true;
         }
+        // glTF can fold a different geometry bind into each skin's inverse binds.
+        // Recover the same correction on subsequent USD saves, including after a rest-pose edit.
+        if (held_inverse_binds) {
+            for (uint32_t k = 0; k < bone_of.size(); ++k) {
+                if (bone_of[k] == InvalidBoneIndex) continue;
+                const auto correction = Multiply(bind[bone_of[k]], ToMatrix4(inverse_bind(k)));
+                if (!std::ranges::equal(correction, Identity4, [](double a, double b) { return std::abs(a - b) < 1.e-6; }))
+                    geom_bind = Multiply(correction, geom_bind);
+                break;
+            }
+        }
+        if (geom_bind != ToMatrix4(skin.GeometryBind)) Put(prim, "mesheditor:geometryBind", "matrix4d", std::bit_cast<Matrix4d>(ToMatrix4(skin.GeometryBind)));
         if (held_inverse_binds) SetArray(Custom(prim, "inverseBindMatrices", "matrix4d[]"), std::span<const Matrix4d>{inverse_binds | std::views::transform([](const mat4 &m) { return std::bit_cast<Matrix4d>(ToMatrix4(m)); }) | std::ranges::to<std::vector>()});
         const Mesh mesh{meshes, store_id};
         const auto &arenas = meshes.Arenas();
@@ -2001,33 +2010,42 @@ struct Writer {
         const auto groups = record.SkinGroups;
         // Use a common influence count through the last occupied slot across all points.
         uint32_t influences = 1;
+        const auto first = vertex_count ? **mesh.vertices().begin() : 0u;
+        bool constant = vertex_count > 0;
         for (const auto v : mesh.vertices()) {
             for (uint32_t g = 0; g < groups; ++g) {
                 const auto &deform = arenas.Skin.Get(record.Skin, *v, g, groups);
+                if (constant) {
+                    const auto &initial = arenas.Skin.Get(record.Skin, first, g, groups);
+                    constant = initial.Joints == deform.Joints && initial.Weights == deform.Weights;
+                }
                 for (uint32_t k = 4; k-- > 0 && 4 * g + k >= influences;) {
                     if (joint_of(deform.Joints[k]) != 0 || deform.Weights[k] != 0) influences = 4 * g + k + 1;
                 }
             }
         }
+        const size_t entries = (constant ? 1 : size_t(vertex_count)) * influences;
         const auto element = [&](AttributeSpec attribute) {
-            SetMetadata(attribute, "interpolation", ScalarValue(Token{"vertex"}));
+            SetMetadata(attribute, "interpolation", ScalarValue(Token{constant ? "constant" : "vertex"}));
             SetMetadata(attribute, "elementSize", ScalarValue(int32_t(influences)));
             return attribute;
         };
-        FillArray<int32_t>(element(Attr(prim, "primvars:skel:jointIndices", "int[]")), size_t(vertex_count) * influences, [&](std::span<int32_t> out) {
+        FillArray<int32_t>(element(Attr(prim, "primvars:skel:jointIndices", "int[]")), entries, [&](std::span<int32_t> out) {
             uint32_t i = 0;
             for (const auto v : mesh.vertices()) {
                 for (uint32_t k = 0; k < influences; ++k) out[i * influences + k] = joint_of(arenas.Skin.Get(record.Skin, *v, k / 4u, groups).Joints[k % 4u]);
+                if (constant) break;
                 ++i;
             }
         });
-        FillArray<float>(element(Attr(prim, "primvars:skel:jointWeights", "float[]")), size_t(vertex_count) * influences, [&](std::span<float> out) {
+        FillArray<float>(element(Attr(prim, "primvars:skel:jointWeights", "float[]")), entries, [&](std::span<float> out) {
             uint32_t i = 0;
             std::vector<vec4> weights(groups);
             for (const auto v : mesh.vertices()) {
                 for (uint32_t g = 0; g < groups; ++g) weights[g] = arenas.Skin.Get(record.Skin, *v, g, groups).Weights;
                 LoadableWeights(weights);
                 for (uint32_t k = 0; k < influences; ++k) out[i * influences + k] = weights[k / 4u][k % 4u];
+                if (constant) break;
                 ++i;
             }
         });
@@ -2037,6 +2055,7 @@ struct Writer {
 
     // Choose the nearest scale yielding exact weights after import renormalization.
     static void LoadableWeights(std::span<vec4> w) {
+        if (WeightScale(w) == 1.f) return;
         std::vector<vec4> x(w.size());
         const auto scaled = [&](float inv) {
             for (size_t g = 0; g < w.size(); ++g) {
@@ -2087,38 +2106,69 @@ struct Writer {
         return {{x[0], x[1], x[2]}, x[3]};
     }
 
-    uint32_t MorphTargetCount(uint32_t store_id) const {
-        const auto &record = R.Resources.get<const MeshStore>().Get(store_id);
-        return record.MorphBlocksReady ? record.MorphTargetCount : 0u;
-    }
     void WriteBlendShapes(PrimSpec prim, const std::string &path, state::Entity object, uint32_t store_id, state::Entity armature_object) {
         const auto &meshes = R.Resources.get<const MeshStore>();
         const auto &record = meshes.Get(store_id);
-        const auto count = MorphTargetCount(store_id);
+        const auto count = record.StoredTargets();
         if (count == 0) return;
         const Mesh mesh{meshes, store_id};
-        const auto &arenas = meshes.Arenas();
         std::vector<Token> names;
-        std::vector<std::string> targets;
-        for (uint32_t t = 0; t < count; ++t) {
-            const auto shape_path = UniquePath(path, std::format("Shape{}", t));
+        auto &used = WeightNames[armature_object];
+        const auto *binding = R.try_get<const MorphWeightRange>(object);
+        auto &paths = ShapePaths[store_id];
+        const auto &layers = meshes.Arenas().Morph;
+        for (uint32_t t = 0; t < record.Shapes.size(); ++t) {
+            const auto &family = record.Shapes[t];
+            const auto &primary = family.Primary;
+            const auto &base = binding && t < binding->Channels.size() && !binding->Channels[t].empty() ? binding->Channels[t] : primary.Name;
+            std::string token = base;
+            for (uint32_t k = 1; !used.insert(token).second; ++k) token = std::format("{}_{}", base, k);
+            names.push_back({std::move(token)});
+            if (t < paths.size()) continue;
+            const auto shape_path = UniquePath(path, primary.Name);
             const auto shape = DefinePrim(S, shape_path, "BlendShape");
-            const auto vertex_count = mesh.VertexCount();
-            FillArray<Float3>(Attr(shape, "offsets", "vector3f[]", true), vertex_count, [&](std::span<Float3> out) {
-                uint32_t i = 0;
-                for (const auto v : mesh.vertices()) out[i++] = ToFloat3(arenas.Morph.Get(record.Morph, *v, t, count).PositionDelta);
+            std::vector<int32_t> indices;
+            int32_t index = 0;
+            for (const auto v : mesh.vertices()) {
+                bool any = false;
+                family.EachLayer([&](const auto &l) {
+                    const auto &d = layers.Get(record.Morph, *v, l.Layer, count);
+                    any |= d.PositionDelta != vec3{} || d.NormalDelta != vec3{};
+                });
+                if (any) indices.push_back(index);
+                ++index;
+            }
+            const bool sparse = !indices.empty() && indices.size() * 4 < mesh.VertexCount() * 3;
+            if (sparse) PutArray(shape, "pointIndices", "int[]", std::span<const int32_t>{indices}, true);
+            family.EachLayer([&](const ShapeLayer &l) {
+                const bool main = l.Layer == primary.Layer;
+                const auto name = main ? std::string{"offsets"} : "inbetweens:" + l.Name;
+                const auto write = [&](bool normals) {
+                    auto attr = Attr(shape, normals ? (main ? "normalOffsets" : name + ":normalOffsets") : name, "vector3f[]", true);
+                    if (!main && !normals) SetMetadata(attr, "weight", ScalarValue(l.Weight));
+                    FillArray<Float3>(attr, sparse ? indices.size() : mesh.VertexCount(), [&](auto out) {
+                        size_t i = 0;
+                        int32_t j = 0;
+                        for (const auto v : mesh.vertices()) {
+                            if (sparse && (i == indices.size() || indices[i] != j++)) continue;
+                            const auto &d = layers.Get(record.Morph, *v, l.Layer, count);
+                            out[i++] = ToFloat3(normals ? d.NormalDelta : d.PositionDelta);
+                        }
+                    });
+                };
+                write(false);
+                if (l.Normals) write(true);
             });
-            FillArray<Float3>(Attr(shape, "normalOffsets", "vector3f[]", true), vertex_count, [&](std::span<Float3> out) {
-                uint32_t i = 0;
-                for (const auto v : mesh.vertices()) out[i++] = ToFloat3(arenas.Morph.Get(record.Morph, *v, t, count).NormalDelta);
-            });
-            names.push_back({std::format("{}_{}", PrimName(GetName(R, object)), t)});
-            targets.push_back(shape_path);
+            paths.push_back(shape_path);
         }
         PutArray(prim, "skel:blendShapes", "token[]", std::span<const Token>{names}, true);
-        Bind(prim, "skel:blendShapeTargets", targets);
-        BlendShapes[armature_object].push_back({object, std::move(names), record.DefaultMorphWeights});
+        Bind(prim, "skel:blendShapeTargets", paths);
+        auto defaults = record.DefaultMorphWeights;
+        animation::ReadField(R, object, animation::WeightsTarget(R, object), defaults);
+        BlendShapes[armature_object].push_back({object, std::move(names), std::move(defaults)});
     }
+    std::map<uint32_t, std::vector<std::string>> ShapePaths;
+    std::map<state::Entity, std::set<std::string>> WeightNames;
     struct ShapeWeights {
         state::Entity Object;
         std::vector<Token> Names;
@@ -2145,22 +2195,27 @@ struct Writer {
             std::vector<Token> names;
             std::vector<float> defaults;
             std::vector<const AnimationChannel *> channels;
+            std::vector<size_t> offsets;
             for (const auto &shape : shapes) {
+                const auto first = names.size();
                 names.append_range(shape.Names);
                 defaults.append_range(shape.Defaults);
                 defaults.resize(names.size());
-                channels.push_back(ChannelOf(shape.Object, animation::WeightsTarget(R, shape.Object)));
+                for (const auto *ch : ChannelsOf(shape.Object)) {
+                    if (ch->Target.Component != state::Key<MorphWeightRange>()) continue;
+                    const auto offset = first + ch->Target.Offset / sizeof(float);
+                    if (offset + ch->Target.Count > defaults.size()) continue;
+                    if (ch->Rest.size() == ch->Target.Count) std::ranges::copy(ch->Rest, defaults.begin() + offset);
+                    channels.push_back(ch);
+                    offsets.push_back(offset);
+                }
             }
             PutArray(animation, "blendShapes", "token[]", std::span<const Token>{names}, true);
             const auto weights = Attr(animation, "blendShapeWeights", "float[]");
             SetArray(weights, std::span<const float>{defaults});
+            auto values = defaults;
             for (const auto time : TimesOf(channels)) {
-                std::vector<float> values;
-                for (size_t k = 0; k < shapes.size(); ++k) {
-                    const auto first = values.size();
-                    if (channels[k]) values.append_range(Evaluate(*channels[k], time));
-                    values.resize(first + shapes[k].Names.size(), 0.f);
-                }
+                for (size_t i = 0; i < channels.size(); ++i) animation::EvaluateChannel(*channels[i], time, std::span{values}.subspan(offsets[i], channels[i]->Target.Count));
                 SetArray(weights, std::span<const float>{values}, CodeOf(time));
             }
         }

@@ -22,41 +22,13 @@
 #include <ranges>
 
 namespace usd {
-namespace {
-// Assign one slot per combination of geomBindTransform, joint list and inverse bind matrices, retaining its first skin.
-std::pair<std::vector<uint32_t>, std::vector<const SceneSkin *>> SkinSlots(const SceneAnimation &animation, uint32_t skeleton) {
-    std::vector<uint32_t> slots(animation.Skins.size(), NoIndex);
-    std::vector<const SceneSkin *> firsts;
-    for (uint32_t k = 0; k < animation.Skins.size(); ++k) {
-        const auto &skin = animation.Skins[k];
-        if (skin.Skeleton != skeleton) continue;
-        auto found = std::ranges::find_if(firsts, [&](const SceneSkin *first) { return first->GeomBind == skin.GeomBind && first->Joints == skin.Joints && first->InverseBinds == skin.InverseBinds; });
-        if (found == firsts.end()) found = firsts.insert(firsts.end(), &skin);
-        slots[k] = uint32_t(found - firsts.begin());
-    }
-    return {std::move(slots), std::move(firsts)};
-}
-
-std::multimap<uint32_t, state::Entity> ObjectsByMesh(const Scene &scene, std::span<const state::Entity> objects) {
-    std::multimap<uint32_t, state::Entity> by_mesh;
-    for (uint32_t n = 0; n < scene.Nodes.size(); ++n) {
-        if (const auto *mesh = std::get_if<uint32_t>(&scene.Nodes[n].Content); mesh && objects[n] != state::Null) by_mesh.emplace(*mesh, objects[n]);
-    }
-    return by_mesh;
-}
-std::vector<state::Entity> ObjectsOf(const std::multimap<uint32_t, state::Entity> &by_mesh, uint32_t mesh) {
-    const auto [first, last] = by_mesh.equal_range(mesh);
-    return std::ranges::subrange(first, last) | std::views::values | std::ranges::to<std::vector>();
-}
-} // namespace
-
 void AttachDeform(Scene &scene, uint32_t mesh, MeshSource &source) {
     auto &animation = scene.Animation;
     const auto &m = scene.Meshes[mesh];
     if (m.Skin != NoIndex) source.Deform = std::move(animation.Skins[m.Skin].Deform);
     if (m.BlendShapes != NoIndex) {
         auto &targets = animation.BlendShapes[m.BlendShapes].Targets;
-        source.Morph = MorphTargetData{.TargetCount = targets.TargetCount, .PositionDeltas = std::move(targets.PositionDeltas), .NormalDeltas = std::move(targets.NormalDeltas), .DefaultWeights = targets.DefaultWeights};
+        source.Morph = MorphTargetData{.TargetCount = targets.TargetCount, .DefaultWeights = targets.DefaultWeights, .Shapes = std::move(targets.Shapes), .Sparse = std::move(targets.Sparse)};
     }
 }
 
@@ -69,17 +41,16 @@ state::Entity AddSkeleton(state::Registry &r, const SceneAnimation &animation, u
         const auto parent = skeleton.Parents[j];
         bones.push_back(armature.AddBone(skeleton.Names[j], parent == NoIndex ? std::nullopt : std::optional{bones[parent]}, skeleton.Rest[j], j));
     }
-    // Apply geomBindTransform after the indexed skin bind transform unless explicit inverse bind matrices override it.
-    const auto [_, firsts] = SkinSlots(animation, s);
-    for (uint32_t b = 0; b < firsts.size(); ++b) {
-        const auto &first = *firsts[b];
-        ArmatureImportedSkin skin{.SkinIndex = b, .Name = firsts.size() > 1 ? std::format("{} {}", prim_name, b) : std::string{prim_name}};
+    for (uint32_t j = 0; j < skeleton.Bind.size(); ++j) armature.Bones[j].Bind = ToMat4(skeleton.Bind[j]);
+    for (const auto index : skeleton.SkinSlots) {
+        const auto &first = animation.Skins[index];
+        ArmatureImportedSkin skin{.SkinIndex = first.Slot, .Name = std::string{prim_name}, .GeometryBind = ToMat4(first.GeomBind)};
         const auto joints = first.Joints.empty() ? uint32_t(skeleton.Joints.size()) : uint32_t(first.Joints.size());
         for (uint32_t k = 0; k < joints; ++k) {
             const auto joint = first.Joints.empty() ? int32_t(k) : first.Joints[k];
             skin.OrderedJointNodeIndices.push_back(joint < 0 ? NoIndex : uint32_t(joint));
             skin.InverseBindMatrices.push_back(ToMat4(!first.InverseBinds.empty() ? first.InverseBinds[k] : joint < 0 ? Identity4 :
-                                                                                                                        Multiply(InverseAffine(skeleton.Bind[joint]), first.GeomBind)));
+                                                                                                                        InverseAffine(skeleton.Bind[joint])));
         }
         armature.Skins.push_back(std::move(skin));
     }
@@ -89,27 +60,22 @@ state::Entity AddSkeleton(state::Registry &r, const SceneAnimation &animation, u
 
 void SkinMeshes(state::Registry &r, const Scene &scene, std::span<const state::Entity> objects) {
     const auto &animation = scene.Animation;
-    const auto by_mesh = ObjectsByMesh(scene, objects);
-    for (uint32_t s = 0; s < animation.Skeletons.size(); ++s) {
-        const auto armature_object = objects[animation.Skeletons[s].Node];
-        const auto *armature = armature_object == state::Null ? nullptr : r.try_get<const ArmatureObject>(armature_object);
+
+    // Skinned points use skeleton space.
+    for (const auto &skin : animation.Skins) {
+        const auto object = objects[skin.Node], armature = objects[animation.Skeletons[skin.Skeleton].Node];
+        if (object == state::Null || armature == state::Null) continue;
+        r.emplace_or_replace<ArmatureModifier>(object, r.get<const ArmatureObject>(armature).Entity, armature, skin.Slot, skin.DualQuaternion);
+        r.emplace_or_replace<Transform>(object, Transform{});
+        if (ParentOrNull(r, object) != armature) SetParent(r, object, armature);
+    }
+    for (const auto &skeleton : animation.Skeletons) {
+        const auto object = objects[skeleton.Node];
+        if (object == state::Null || skeleton.Constraints.empty()) continue;
+        const auto *armature = r.try_get<const ArmatureObject>(object);
         if (!armature) continue;
-        const auto data_entity = armature->Entity;
-        const auto [slots, _] = SkinSlots(animation, s);
-        // Skinned points use skeleton space.
-        std::vector<state::Entity> skinned;
-        for (uint32_t k = 0; k < animation.Skins.size(); ++k) {
-            const auto object = objects[animation.Skins[k].Node];
-            if (slots[k] == NoIndex || object == state::Null) continue;
-            r.emplace_or_replace<ArmatureModifier>(object, data_entity, armature_object, slots[k]);
-            r.emplace_or_replace<Transform>(object, Transform{});
-            skinned.push_back(object);
-        }
-        for (const auto object : skinned) {
-            if (ParentOrNull(r, object) != armature_object) SetParent(r, object, armature_object);
-        }
-        const auto &bones = r.get<const Armature>(data_entity).Bones;
-        for (const auto &constraint : animation.Skeletons[s].Constraints) {
+        const auto &bones = r.get<const Armature>(armature->Entity).Bones;
+        for (const auto &constraint : skeleton.Constraints) {
             const auto bone = std::ranges::find(bones, std::optional{constraint.Joint}, &ArmatureBone::JointNodeIndex);
             if (bone == bones.end()) continue;
             const auto target = std::ranges::find(scene.Nodes, constraint.Target, &SceneNode::Path);
@@ -121,8 +87,15 @@ void SkinMeshes(state::Registry &r, const Scene &scene, std::span<const state::E
         }
     }
     auto &weight_buffer = r.Resources.get<GpuBuffers>().MorphWeightBuffer;
+    for (const auto &shapes : animation.BlendShapes)
+        if (objects[shapes.Node] != state::Null) weight_buffer.PlanAdditional(shapes.Names.size());
+    weight_buffer.CommitPlanned();
     for (const auto &shapes : animation.BlendShapes) {
-        for (const auto object : ObjectsOf(by_mesh, shapes.Mesh)) r.emplace<MorphWeightRange>(object, weight_buffer.Allocate(std::span<const float>{shapes.Targets.DefaultWeights}));
+        if (const auto object = objects[shapes.Node]; object != state::Null) {
+            const auto &names = animation.BlendShapes[scene.Meshes[shapes.Mesh].BlendShapes].Names;
+            auto &binding = r.emplace<MorphWeightRange>(object, weight_buffer.Allocate(std::span<const float>{shapes.Targets.DefaultWeights}));
+            if (names != shapes.Names) binding.Channels = shapes.Names;
+        }
     }
 }
 
@@ -179,16 +152,11 @@ void KeyChannels(state::Registry &r, Scene &scene, std::span<const state::Entity
             add(e, target_of(e, channel.Field), channel.Field, std::move(channel.Times), std::move(channel.Values), channel.RestRelative ? nullptr : &armature.Bones[bone].RestLocal);
         }
     }
-    const auto by_mesh = animation.BlendShapes.empty() ? std::multimap<uint32_t, state::Entity>{} : ObjectsByMesh(scene, objects);
     for (auto &shapes : animation.BlendShapes) {
-        if (!shapes.Weights) continue;
+        const auto object = objects[shapes.Node];
+        if (!shapes.Weights || object == state::Null) continue;
         auto &weights = *shapes.Weights;
-        const auto mesh_objects = ObjectsOf(by_mesh, shapes.Mesh);
-        for (size_t i = 0; i < mesh_objects.size(); ++i) {
-            const auto object = mesh_objects[i];
-            if (i + 1 < mesh_objects.size()) add(object, animation::WeightsTarget(r, object), weights.Field, weights.Times, weights.Values, nullptr);
-            else add(object, animation::WeightsTarget(r, object), weights.Field, std::move(weights.Times), std::move(weights.Values), nullptr);
-        }
+        add(object, animation::WeightsTarget(r, object), weights.Field, std::move(weights.Times), std::move(weights.Values), nullptr);
     }
     for (auto &[material, channel] : material_channels) {
         channel.Rest.resize(channel.Target.Count);

@@ -6,6 +6,7 @@
 #include "mesh/Subdivision.h"
 #include "metal/Gpu.h"
 #include "scene/Instance.h"
+#include <numeric>
 
 #include "Camera.h"
 #include "Profile.h"
@@ -239,43 +240,6 @@ void RecordSceneCounters(const GpuBuffers &buffers, const Viewport &viewport) {
     profile::RecordCounter("GraphicsFootprintBytes", mtl::GraphicsFootprintBytes());
 }
 
-struct MeshDeform {
-    uint32_t SkinGroups{0}, ArmatureDeformOffset{InvalidOffset}, MorphDeformOffset{InvalidOffset};
-    uint32_t MorphTargetCount{0};
-    std::vector<state::Entity> Armatures;
-    // Index by instance slot with InvalidOffset for missing deformations and an empty table when all are absent.
-    std::vector<uint32_t> ArmatureOffsets, WeightOffsets;
-    bool PerInstance() const { return !ArmatureOffsets.empty() || !WeightOffsets.empty(); }
-};
-
-MeshDeform DeformOf(const state::Registry &r, const GpuBuffers &buffers, const MeshStore::Record &record, const ModelsBuffer &models) {
-    MeshDeform deform;
-    const auto owners = std::span{buffers.Instances.Owners}.subspan(models.InstanceRange.Offset, models.InstanceCount);
-    for (uint32_t i = 0u; i < owners.size(); ++i) {
-        const auto instance = owners[i];
-        if (const auto *modifier = record.SkinGroups ? r.try_get<const ArmatureModifier>(instance) : nullptr) {
-            const auto *pose_state = r.try_get<const ArmaturePoseState>(modifier->ArmatureObjectEntity);
-            if (pose_state && modifier->SkinSlot < pose_state->GpuDeformRanges.size()) {
-                const auto offset = pose_state->GpuDeformRanges[modifier->SkinSlot].Offset;
-                if (deform.SkinGroups == 0u) {
-                    deform.SkinGroups = record.SkinGroups;
-                    deform.ArmatureDeformOffset = offset;
-                }
-                if (!std::ranges::contains(deform.Armatures, modifier->ArmatureObjectEntity)) deform.Armatures.push_back(modifier->ArmatureObjectEntity);
-                if (deform.ArmatureOffsets.empty()) deform.ArmatureOffsets.assign(owners.size(), InvalidOffset);
-                deform.ArmatureOffsets[i] = offset;
-            }
-        }
-        if (const auto *weights = record.MorphBlocksReady ? r.try_get<const MorphWeightRange>(instance) : nullptr) {
-            deform.MorphDeformOffset = 0u;
-            deform.MorphTargetCount = record.MorphTargetCount;
-            if (deform.WeightOffsets.empty()) deform.WeightOffsets.assign(owners.size(), InvalidOffset);
-            deform.WeightOffsets[i] = weights->Weights.Offset;
-        }
-    }
-    return deform;
-}
-
 constexpr float MinEditOverlayDiameterPixels{2.0f};
 
 // Threadgroup memory lengths must be 16-byte multiples.
@@ -316,14 +280,6 @@ std::vector<uint32_t> PoseElementBlocks(const ElementArena<T> &arena, ElementSet
 std::vector<uint32_t> SectorBlocks(const MeshStore &meshes, uint32_t store_id) {
     const auto &record = meshes.Get(store_id);
     return record.NormalSectors.Count ? PoseElementBlocks(meshes.Arenas().FaceCorners, record.FaceCorners) : std::vector<uint32_t>{};
-}
-
-void SetPoseNamespaces(auto &out, const PosedNamespaces &pose, uint32_t i) {
-    const auto normals = pose.NormalsAt(i).value_or(PosedNamespaces::NormalNamespaces{});
-    out.PositionNamespace = pose.PositionNamespace(i);
-    out.VertexNormalNamespace = normals.Vertex;
-    out.SectorNamespace = normals.Sector;
-    out.FaceNormalNamespace = normals.Face;
 }
 
 // The prelude recorders require scene bindings on the encoder.
@@ -760,7 +716,7 @@ struct MeshDisplayState {
     SlotOffset CageFaces, CageTable;
 };
 
-MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_entity, const MeshStore::Record &mb, const PosedLayout *pose) {
+MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_entity, const MeshStore::Record &mb) {
     const auto &r = c.R;
     const auto &meshes = c.Meshes;
     MeshDisplay d{
@@ -770,16 +726,10 @@ MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_
         .MeshletSet = mb.MeshletData.Index,
         .MemberSet = mb.MemberData.Index,
         .PrimitiveCount = c.Meshes.PrimitiveCount(mb),
-        .MorphDeformOffset = pose ? pose->MorphDeformOffset : InvalidOffset,
-        .SkinGroups = pose ? pose->SkinGroups : 0u,
-        .MorphTargetCount = pose ? pose->MorphTargetCount : 0u,
+        .SkinGroups = mb.SkinGroups,
+        .MorphTargetCount = mb.MorphTargetCount,
         .Payloads = PayloadBasesOf(mb),
     };
-    if (pose && !pose->Namespaces.PerInstance) {
-        SetPoseNamespaces(d, pose->Namespaces, 0);
-        d.MeshletBoundsNamespace = pose->Namespaces.MeshletBoundsNamespace(0);
-        d.MorphNormalNamespace = pose->Namespaces.MorphNormalNamespace(0);
-    }
     const bool mesh_record = DrawsMesh(r, mesh_entity);
     const auto &arenas = meshes.Arenas();
     const uint32_t faces = mesh_record ? arenas.FaceTriangles.Count(mb.FaceData) : 0u, edges = mesh_record ? arenas.EdgeHalfedges.Count(mb.EdgeData) : 0u;
@@ -867,8 +817,8 @@ MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_
     return {d, vertex_overlays, parents, table};
 }
 
-void RefreshMeshDisplay(state::Registry &r, const DisplayContext &c, state::Entity mesh_entity, const MeshStore::Record &mb, const PosedLayout *pose) {
-    const auto [display, overlays, parents, table] = ComputeMeshDisplay(c, mesh_entity, mb, pose);
+void RefreshMeshDisplay(state::Registry &r, const DisplayContext &c, state::Entity mesh_entity, const MeshStore::Record &mb) {
+    const auto [display, overlays, parents, table] = ComputeMeshDisplay(c, mesh_entity, mb);
     if (overlays) r.emplace_or_replace<MeshVertexOverlays>(mesh_entity, overlays);
     else r.remove<MeshVertexOverlays>(mesh_entity);
     if (mb.RenderTopologies == 0u) return;
@@ -906,11 +856,10 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
     const auto *models = r.try_get<const ModelsBuffer>(mesh_entity);
     const auto *record = models && DrawsMesh(r, mesh_entity) ? TryRecordOf(r, mesh_entity) : nullptr;
     const auto *old_pose = r.try_get<const PosedLayout>(mesh_entity);
-    const bool was_apart = old_pose && old_pose->Namespaces.PerInstance;
     const auto reset_records = [&] {
-        if (!was_apart || !models) return;
+        if (!old_pose || !models) return;
         for (auto &instance_record : buffers.Instances.RecordBuffer.GetMutableSpan<InstanceRecord>({models->InstanceRange.Offset, models->InstanceCount})) {
-            instance_record = {.Mesh = instance_record.Mesh, .ObjectId = instance_record.ObjectId, .ExcitedVertex = instance_record.ExcitedVertex};
+            instance_record = {.Mesh = instance_record.Mesh, .ObjectId = instance_record.ObjectId, .MaterialOffset = instance_record.MaterialOffset, .MaterialLodPinned = instance_record.MaterialLodPinned, .ExcitedVertex = instance_record.ExcitedVertex};
         }
     };
     if (!record) {
@@ -919,53 +868,76 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
         return;
     }
     const auto store_id = record->StoreId;
-    const auto deform = edit_mode ? MeshDeform{} : DeformOf(r, buffers, *record, *models);
-    const bool per_instance = deform.PerInstance();
-    const uint32_t count = per_instance ? models->InstanceCount : 1u;
-    const bool posed = models->InstanceCount > 0u && (deform.SkinGroups != 0u || deform.MorphDeformOffset != InvalidOffset);
-
     const bool new_run = !r.all_of<BoundsRun>(mesh_entity);
     auto run = new_run ? BoundsRun{} : r.get<const BoundsRun>(mesh_entity);
     run.BoundsKeys = {};
     run.FaceBlocks = run.VertexBlocks = run.MeshletJobs = 0u;
     std::vector<uint32_t> words;
     std::optional<NormalDeriveEntry> derive_entry;
-    PosedLayout pose{
-        .Namespaces = {.FirstInstance = models->InstanceRange.Offset, .PerInstance = per_instance},
-        .SkinGroups = deform.SkinGroups,
-        .MorphDeformOffset = deform.MorphDeformOffset,
-        .MorphTargetCount = deform.MorphTargetCount,
-        .Armatures = deform.Armatures,
-    };
+    PosedLayout pose;
+    auto &indices = pose.VertexBounds; // Replace the grouping indices with their roots after scatter.
+    std::span<InstanceRecord> records;
+    std::span<const uint32_t> bounds, positions, morph_normals, vertex_normals, sectors, face_normals, meshlet_bounds;
+    std::vector<uint32_t> first, sizes;
+    const auto &target = r.get<const ShapeTarget>(state::Document);
+    const bool sculpt = edit_mode && target.Mesh == mesh_entity && FindLayer(record->Shapes, target.Id);
+    bool morphed = false;
+    if (models->InstanceCount && (sculpt || (!edit_mode && (record->SkinGroups || record->MorphTargetCount)))) {
+        const Range slots{models->InstanceRange.Offset, models->InstanceCount};
+        const auto owners = std::span{buffers.Instances.Owners}.subspan(slots.Offset, slots.Count);
+        records = buffers.Instances.RecordBuffer.GetMutableSpan<InstanceRecord>(slots);
+        std::unordered_map<uint64_t, uint32_t> poses;
+        indices.reserve(slots.Count);
+        for (uint32_t i = 0; i < slots.Count; ++i) {
+            auto &instance = records[i];
+            auto &arm = instance.ArmatureDeformOffset, &weights = instance.MorphWeightsOffset;
+            arm = weights = InvalidOffset;
+            const auto *modifier = !edit_mode && record->SkinGroups ? r.try_get<const ArmatureModifier>(owners[i]) : nullptr;
+            if (const auto *state = modifier ? r.try_get<const ArmaturePoseState>(modifier->ArmatureObjectEntity) : nullptr) {
+                if (const auto range = state->Palette(*modifier); range.Count) {
+                    arm = range.Offset | (modifier->DualQuaternion ? DualQuaternionBit : 0u);
+                }
+            }
+            if (sculpt) weights = 0;
+            else if (record->MorphTargetCount) {
+                if (const auto *binding = r.try_get<const MorphWeightRange>(owners[i])) weights = ShapeListOffset(binding->Weights.Offset);
+            }
+            morphed |= weights != InvalidOffset;
+            const auto [it, added] = poses.try_emplace((uint64_t(arm) << 32) | weights, uint32_t(first.size()));
+            if (added) {
+                if (arm != InvalidOffset) pose.Armatures.push_back(modifier->ArmatureObjectEntity);
+                first.push_back(i);
+                sizes.push_back(0);
+            }
+            indices.push_back(it->second);
+            ++sizes[it->second];
+        }
+        SortUnique(pose.Armatures);
+    }
+    const bool posed = morphed || !pose.Armatures.empty();
+    const uint32_t count = posed ? uint32_t(first.size()) : 1u;
     if (posed) {
-        auto &namespaces = pose.Namespaces;
         const auto &arena = meshes.Arenas().Vertices;
         const auto set = record->Vertices;
         const auto vertex_revision = set ? arena.Set(set).Revision : 0u;
         const auto vertex_blocks = PoseElementBlocks(arena, set);
         const auto vertex_bounds = buffers.VertexBounds.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks);
-        namespaces.VertexBoundsNamespaces.assign(vertex_bounds.Roots.begin(), vertex_bounds.Roots.end());
+        bounds = vertex_bounds.Roots;
         for (uint32_t level = 0u; level < VertexBoundsLevels; ++level) {
             run.BoundsKeys[level] = uint32_t(vertex_bounds.Nodes[level].size());
             words.append_range(vertex_bounds.Nodes[level]);
         }
-        const bool authored_morph = deform.MorphDeformOffset != InvalidOffset && record->MorphShadingAuthored;
-        const auto positions = buffers.PosedPositions.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks);
-        namespaces.PositionNamespaces.assign(positions.Roots.begin(), positions.Roots.end());
-        if (authored_morph) {
-            const auto deltas = buffers.PosedMorphNormalDeltas.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks);
-            namespaces.MorphNormalNamespaces.assign(deltas.Roots.begin(), deltas.Roots.end());
-        } else {
-            buffers.PosedMorphNormalDeltas.Release(mesh_entity);
-        }
+        const bool authored_morph = morphed && record->MorphShadingAuthored;
+        positions = buffers.PosedPositions.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks).Roots;
+        if (authored_morph) morph_normals = buffers.PosedMorphNormalDeltas.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks).Roots;
+        else buffers.PosedMorphNormalDeltas.Release(mesh_entity);
         if (!authored_morph) derive_entry = MakeDeriveEntryInputs(meshes, store_id);
         if (derive_entry) {
-            const auto vertex_normals = buffers.PosedVertexNormals.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks);
+            vertex_normals = buffers.PosedVertexNormals.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks).Roots;
             const auto &faces = meshes.Arenas().FaceTriangles;
             const auto face_blocks = PoseElementBlocks(faces, record->FaceData);
-            const auto face_normals = buffers.PosedFaceNormals.Prepare(mesh_entity, store_id, faces.Set(record->FaceData).Revision, count, face_blocks);
-            const auto sectors = buffers.PosedSectors.Prepare(mesh_entity, store_id, meshes.GetDerived(store_id).NormalRevision, count, SectorBlocks(meshes, store_id));
-            for (uint32_t i = 0u; i < count; ++i) namespaces.Normals.push_back({vertex_normals.Roots[i], sectors.Roots[i], face_normals.Roots[i]});
+            face_normals = buffers.PosedFaceNormals.Prepare(mesh_entity, store_id, faces.Set(record->FaceData).Revision, count, face_blocks).Roots;
+            sectors = buffers.PosedSectors.Prepare(mesh_entity, store_id, meshes.GetDerived(store_id).NormalRevision, count, SectorBlocks(meshes, store_id)).Roots;
             run.FaceBlocks = uint32_t(face_blocks.size());
             run.VertexBlocks = uint32_t(vertex_blocks.size());
             words.append_range(face_blocks);
@@ -986,40 +958,57 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
             ++run.MeshletJobs;
         });
         SortUnique(meshlet_blocks);
-        const auto meshlet_bounds = buffers.PosedMeshletBounds.Prepare(mesh_entity, store_id, record->MeshletRevision, count, meshlet_blocks, record->RenderTopologies);
-        namespaces.MeshletBoundsNamespaces.assign(meshlet_bounds.Roots.begin(), meshlet_bounds.Roots.end());
+        meshlet_bounds = buffers.PosedMeshletBounds.Prepare(mesh_entity, store_id, record->MeshletRevision, count, meshlet_blocks, record->RenderTopologies).Roots;
     } else if (old_pose) {
         ReleasePoses(buffers, mesh_entity);
     }
 
     ResizeRange(buffers.BoundsReduceEntries, run.Entries, count);
     ResizeRange(buffers.NormalDeriveEntries, run.DeriveEntries, derive_entry ? count : 0u);
+    const bool scatter = posed && count > 1 && count < indices.size() && !std::ranges::is_sorted(indices);
+    const uint32_t start = uint32_t(words.size());
+    std::vector<uint32_t> offsets;
+    if (scatter) {
+        offsets.resize(count);
+        std::exclusive_scan(sizes.begin(), sizes.end(), offsets.begin(), start);
+        auto next = offsets;
+        words.resize(start + indices.size());
+        for (uint32_t i = 0; i < indices.size(); ++i) words[next[indices[i]]++] = models->InstanceRange.Offset + i;
+    }
     ResizeRange(buffers.PreludeTiles, run.Tiles, uint32_t(words.size()));
     std::ranges::copy(words, buffers.PreludeTiles.GetMutable(run.Tiles).begin());
     auto entry = MeshBoundsEntry(meshes, store_id, *models);
-    if (per_instance) entry.InstanceCount = 1u;
+
+    const auto set_roots = [&](auto &out, uint32_t i) {
+        out.PositionNamespace = positions[i];
+        out.VertexNormalNamespace = vertex_normals.empty() ? InvalidOffset : vertex_normals[i];
+        out.SectorNamespace = sectors.empty() ? InvalidOffset : sectors[i];
+        out.FaceNormalNamespace = face_normals.empty() ? InvalidOffset : face_normals[i];
+    };
     const auto entries = buffers.BoundsReduceEntries.GetMutable(run.Entries);
     const auto derive_entries = derive_entry ? buffers.NormalDeriveEntries.GetMutable(run.DeriveEntries) : std::span<NormalDeriveEntry>{};
-    const auto instance_records = posed && per_instance ? buffers.Instances.RecordBuffer.GetMutableSpan<InstanceRecord>({models->InstanceRange.Offset, models->InstanceCount}) : std::span<InstanceRecord>{};
+
     for (uint32_t i = 0u; i < count; ++i) {
         auto &instance_entry = entries[i] = entry;
-        if (per_instance) instance_entry.FirstInstance += i;
-        if (posed) instance_entry.BoundsNamespace = pose.Namespaces.VertexBoundsNamespace(i);
+        if (posed) {
+            instance_entry.BoundsNamespace = bounds[i];
+            instance_entry.FirstInstance += first[i];
+            instance_entry.InstanceCount = sizes[i];
+            if (scatter) instance_entry.Instances = {buffers.PreludeTiles.Buffer.Slot, run.Tiles.Offset + offsets[i]};
+        }
         if (derive_entry) {
             derive_entries[i] = *derive_entry;
-            SetPoseNamespaces(derive_entries[i], pose.Namespaces, i);
-        }
-        if (posed && per_instance) {
-            auto &instance_record = instance_records[i];
-            const auto armature = deform.ArmatureOffsets.empty() ? InvalidOffset : deform.ArmatureOffsets[i];
-            instance_record.ArmatureDeformOffset = armature != InvalidOffset ? armature : deform.ArmatureDeformOffset;
-            instance_record.MorphWeightsOffset = deform.WeightOffsets.empty() ? InvalidOffset : deform.WeightOffsets[i];
-            SetPoseNamespaces(instance_record, pose.Namespaces, i);
-            instance_record.MorphNormalNamespace = pose.Namespaces.MorphNormalNamespace(i);
-            instance_record.MeshletBoundsNamespace = pose.Namespaces.MeshletBoundsNamespace(i);
+            set_roots(derive_entries[i], i);
         }
     }
-    if (!(posed && per_instance)) reset_records();
+    if (posed) {
+        for (auto [instance, i] : std::views::zip(records, indices)) {
+            set_roots(instance, i);
+            instance.MorphNormalNamespace = morph_normals.empty() ? InvalidOffset : morph_normals[i];
+            instance.MeshletBoundsNamespace = meshlet_bounds[i];
+            i = bounds[i];
+        }
+    } else reset_records();
     r.emplace_or_replace<BoundsRun>(mesh_entity, run);
     if (new_run || old_pose || posed) r.emplace_or_replace<MeshDisplayDirty>(mesh_entity);
     if (posed) r.emplace_or_replace<PosedLayout>(mesh_entity, std::move(pose));
@@ -2454,8 +2443,7 @@ void DrawVertexBlocks(
         .MinDiameterPixels = min_diameter_pixels,
     };
     if (const auto *posed = r.try_get<const PosedLayout>(mesh_entity)) {
-        const auto &pose = posed->Namespaces;
-        pc.BoundsNamespace = pose.VertexBoundsNamespace(pose.PerInstance ? instance - pose.FirstInstance : 0u);
+        pc.BoundsNamespace = posed->VertexBounds.at(instance - r.get<const ModelsBuffer>(mesh_entity).InstanceRange.Offset);
         pc.BoundsNodesSlot = buffers.VertexBounds.Nodes.Buffer.Slot;
         pc.BoundsValuesSlot = buffers.VertexBounds.Values.Buffer.Slot;
         pc.BoundsMembersSlot = buffers.VertexBounds.Members.Slot;
@@ -2590,7 +2578,7 @@ SceneViewUBO SceneViewOf(state::Registry &r, state::Entity viewport_entity, cons
         .BaseFaceNormalSlot = mesh_slots.BaseFaceNormal,
         .FaceTriangleStartSlot = mesh_slots.FaceTriangleStart,
         .ArmatureDeformSlot = buffers.ArmatureDeformBuffer.Buffer.Slot,
-        .MorphWeightsSlot = buffers.MorphWeightBuffer.Buffer.Slot,
+        .MorphWeightsSlot = buffers.ActiveShapes.Slot,
         .PosedPositionSlot = buffers.PosedPositions.Values.Buffer.Slot,
         .PosedPositionNodesSlot = buffers.PosedPositions.Nodes.Buffer.Slot,
         .PosedVertexNormalSlot = buffers.PosedVertexNormals.Values.Buffer.Slot,
@@ -2884,7 +2872,7 @@ void UpdateAuthoredMorphShading(state::Registry &r, mtl::ComputeChain &chain, st
         const auto store_id = *DrawnStoreId(r, entity);
         const Mesh mesh{meshes, store_id};
         const auto &record = meshes.Get(store_id);
-        const auto target_count = record.MorphTargetCount;
+        const auto target_count = record.StoredTargets();
         if (target_count == 0 || !record.HasAuthoredNormals) continue;
         const auto entry_inputs = MakeDeriveEntryInputs(meshes, store_id);
         if (!entry_inputs) continue;
@@ -3254,6 +3242,6 @@ void ReleaseMeshLayout(state::Registry &r, state::Entity mesh_entity) {
 void RefreshMeshDisplays(state::Registry &r) {
     const DisplayContext context{r};
     for (const auto mesh_entity : r.view<const MeshDisplayDirty>() | std::ranges::to<std::vector>()) {
-        if (const auto *mb = TryRecordOf(r, mesh_entity)) RefreshMeshDisplay(r, context, mesh_entity, *mb, r.try_get<const PosedLayout>(mesh_entity));
+        if (const auto *mb = TryRecordOf(r, mesh_entity)) RefreshMeshDisplay(r, context, mesh_entity, *mb);
     }
 }

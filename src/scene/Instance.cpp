@@ -685,7 +685,7 @@ void OwnResources(state::Registry &r, std::span<const SourceCopy> copies, std::v
     auto &morph_weights = r.Resources.get<GpuBuffers>().MorphWeightBuffer;
     const auto map = [&](state::Entity e) { return CopyFor(copies, e); };
     for (const auto &pair : copies) {
-        if (const auto *weights = r.try_get<const MorphWeightRange>(pair.CopyEntity)) r.replace<MorphWeightRange>(pair.CopyEntity, morph_weights.Clone(weights->Weights));
+        if (const auto *weights = r.try_get<const MorphWeightRange>(pair.CopyEntity)) r.replace<MorphWeightRange>(pair.CopyEntity, morph_weights.Clone(weights->Weights), weights->Channels);
     }
     std::vector<SourceCopy> geometries, armatures;
     for (const auto &pair : copies) {

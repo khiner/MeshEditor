@@ -690,7 +690,7 @@ void DropCompiledShaders(mtl::Gpu &gpu) {
 
 void SetupDocument(state::Registry &r) {
     const auto defaults = [&]<typename... Cs>(TypeList<Cs...>) { (r.emplace_or_replace<Cs>(state::Document), ...); };
-    defaults(TypeList<ActiveViewport, Interaction, EditMode>{});
+    defaults(TypeList<ActiveViewport, Interaction, EditMode, ShapeTarget>{});
     r.emplace_or_replace<ViewportTheme>(state::Document, Defaults::ViewportTheme);
     defaults(TypeList<graph::NodeTheme, InterfaceTheme, TimelineTheme, TransformGizmoState, AnisotropicFilter>{});
     physics::ApplySimulationSettings(r, r.emplace_or_replace<PhysicsSimulationSettings>(state::Document));

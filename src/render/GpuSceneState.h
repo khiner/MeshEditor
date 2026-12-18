@@ -4,30 +4,8 @@
 #include "gpu/PbrFeature.h"
 #include "render/RenderSchema.h"
 
-struct PosedNamespaces {
-    struct NormalNamespaces {
-        uint32_t Vertex{InvalidOffset}, Sector{InvalidOffset}, Face{InvalidOffset};
-        bool operator==(const NormalNamespaces &) const = default;
-    };
-    uint32_t FirstInstance{};
-    bool PerInstance{};
-    std::vector<uint32_t> PositionNamespaces, MorphNormalNamespaces, MeshletBoundsNamespaces, VertexBoundsNamespaces;
-    std::vector<NormalNamespaces> Normals;
-    bool operator==(const PosedNamespaces &) const = default;
-
-    uint32_t PositionNamespace(uint32_t i) const { return PositionNamespaces.at(i); }
-    uint32_t MorphNormalNamespace(uint32_t i) const { return MorphNormalNamespaces.empty() ? InvalidOffset : MorphNormalNamespaces.at(i); }
-    uint32_t MeshletBoundsNamespace(uint32_t i) const { return MeshletBoundsNamespaces.at(i); }
-    uint32_t VertexBoundsNamespace(uint32_t i) const { return VertexBoundsNamespaces.at(i); }
-    std::optional<NormalNamespaces> NormalsAt(uint32_t i) const {
-        return Normals.empty() ? std::nullopt : std::optional{Normals.at(i)};
-    }
-};
-
 struct PosedLayout {
-    PosedNamespaces Namespaces;
-    // Use zero skin groups and InvalidOffset morph offsets for absent deformations.
-    uint32_t SkinGroups{0}, MorphDeformOffset{InvalidOffset}, MorphTargetCount{0};
+    std::vector<uint32_t> VertexBounds; // Indexed by local instance for vertex overlays.
     std::vector<state::Entity> Armatures;
 };
 

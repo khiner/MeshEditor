@@ -364,6 +364,60 @@ class Dumper:
                         "null" if mapper is None or mapper.IsNull() else "identity" if mapper.IsIdentity() else "sparse" if mapper.IsSparse() else "remap",
                         self.array("token", order) if order is not None else "-"))
                     self.influences(target, query.GetJointOrder())
+                    self.deformation(target, query)
+
+    # Evaluate the composed cage in skeleton space, including the channel remap.
+    def deformation(self, target, query):
+        prim = target.GetPrim()
+        path = self.map_path(prim.GetPath())
+        method = target.GetSkinningMethod()
+        order = target.GetBlendShapeOrder() or []
+        self.lines.append("~ deformation %s method %s shapes %s" % (path, method, self.array("token", order)))
+        if not prim.IsA(UsdGeom.PointBased):
+            return
+        geom = UsdGeom.PointBased(prim)
+        anim = query.GetAnimQuery()
+        shapes = UsdSkel.BlendShapeQuery(UsdSkel.BindingAPI(prim)) if order else None
+        times = [self.stage.GetStartTimeCode(), self.stage.GetEndTimeCode()]
+        if anim:
+            times.extend(anim.GetJointTransformTimeSamples())
+            times.extend(anim.GetBlendShapeWeightTimeSamples())
+        times = sorted(set(times))
+        mapping = {name: i for i, name in enumerate(anim.GetBlendShapeOrder() or [])} if anim else {}
+        if shapes:
+            indices = shapes.ComputeBlendShapePointIndices()
+            offsets = shapes.ComputeSubShapePointOffsets()
+        for t in sorted({times[0], times[len(times)//2], times[-1]}):
+            points = geom.GetPointsAttr().Get(t)
+            if not points:
+                continue
+            label = "~ deformed %s %s " % (path, number(t))
+            if shapes and mapping:
+                sample = anim.ComputeBlendShapeWeights(t)
+                weights = Vt.FloatArray([sample[mapping[k]] if mapping.get(k, len(sample)) < len(sample) else 0 for k in order])
+                coeff, channels, layers = shapes.ComputeSubShapeWeights(weights)
+                self.lines.append(label + "layers " + " ".join("%d/%d=%s" % (i, j, number(w)) for i, j, w in zip(channels, layers, coeff) if w))
+                if not shapes.ComputeDeformedPoints(coeff, channels, layers, indices, offsets, points):
+                    continue
+            if target.HasJointInfluences():
+                transforms = query.ComputeSkinningTransforms(t)
+                if not target.ComputeSkinnedPoints(transforms, points, t):
+                    continue
+                # Skin authored vertex normals independently of any shape offsets.
+                normals = geom.GetNormalsAttr().Get(t)
+                if normals and len(normals) == len(points) and geom.GetNormalsInterpolation() in ("vertex", "varying"):
+                    joints, weights = target.ComputeVaryingJointInfluences(len(points), t)
+                    local = target.GetJointOrder()
+                    if local is not None:
+                        slots = {name: i for i, name in enumerate(query.GetJointOrder())}
+                        transforms = [transforms[slots[name]] if name in slots else Gf.Matrix4d(1) for name in local]
+                    def normal_matrix(m):
+                        return m.ExtractRotationMatrix().GetInverse().GetTranspose()
+                    palette = Vt.Matrix3dArray([normal_matrix(m) for m in transforms])
+                    if UsdSkel.SkinNormals(method, normal_matrix(target.GetGeomBindTransform(t)), palette,
+                                           joints, weights, target.GetNumInfluencesPerComponent(), normals):
+                        self.lines.append(label + "skinNormals " + self.array("float3", normals))
+            self.lines.append(label + "points " + self.array("float3", points))
 
     # Print bind, rest and sampled joint-local transforms in full with nine digits.
     def pose(self, skeleton, query):

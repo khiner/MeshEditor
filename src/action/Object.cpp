@@ -84,7 +84,7 @@ state::Entity DuplicateOne(state::Registry &r, state::Entity e, MeshCopy *copy, 
     const auto duplicate = ::AddMeshObject(r, copy->Copy, info);
     if (const auto *armature_modifier = r.try_get<ArmatureModifier>(e)) r.emplace<ArmatureModifier>(duplicate, *armature_modifier);
     if (const auto *bone_attachment = r.try_get<BoneAttachment>(e)) r.emplace<BoneAttachment>(duplicate, *bone_attachment);
-    if (const auto *weights = r.try_get<const MorphWeightRange>(e)) r.emplace<MorphWeightRange>(duplicate, r.Resources.get<GpuBuffers>().MorphWeightBuffer.Clone(weights->Weights));
+    if (const auto *weights = r.try_get<const MorphWeightRange>(e)) r.emplace<MorphWeightRange>(duplicate, r.Resources.get<GpuBuffers>().MorphWeightBuffer.Clone(weights->Weights), weights->Channels);
     return duplicate;
 }
 
@@ -126,7 +126,7 @@ state::Entity DuplicateLinkedOne(state::Registry &r, state::Entity e) {
     r.emplace_or_replace<Transform>(e_new, t_new);
     if (const auto *armature_modifier = r.try_get<ArmatureModifier>(e)) r.emplace<ArmatureModifier>(e_new, *armature_modifier);
     if (const auto *bone_attachment = r.try_get<BoneAttachment>(e)) r.emplace<BoneAttachment>(e_new, *bone_attachment);
-    if (const auto *weights = r.try_get<const MorphWeightRange>(e)) r.emplace<MorphWeightRange>(e_new, r.Resources.get<GpuBuffers>().MorphWeightBuffer.Clone(weights->Weights));
+    if (const auto *weights = r.try_get<const MorphWeightRange>(e)) r.emplace<MorphWeightRange>(e_new, r.Resources.get<GpuBuffers>().MorphWeightBuffer.Clone(weights->Weights), weights->Channels);
 
     r.emplace<Selected>(e_new);
 

@@ -215,18 +215,29 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     const auto *pose = buffers.RenderPoseFor(view);
     // Share BLAS for identical deformation inputs but preserve per-instance transforms, hit identities and position history.
     std::map<uint32_t, uint32_t> armature_counts;
-    for (const auto [_, armature] : registry.view<const ArmaturePoseState>().each())
-        for (const auto range : armature.GpuDeformRanges)
-            if (range.Count) armature_counts.emplace(range.Offset, range.Count);
+    for (const auto [_, armature] : registry.view<const ArmaturePoseState>().each()) {
+        for (const auto &[dual, ranges] : std::views::enumerate(armature.Palettes))
+            for (const auto range : ranges)
+                if (range.Count) armature_counts.emplace(range.Offset | (dual ? DualQuaternionBit : 0u), range.Count);
+    }
     const auto armature_values = (pose ? *pose->ArmatureDeform : buffers.ArmatureDeformBuffer.Buffer).GetSpan<mat4>();
-    const auto morph_values = (pose ? *pose->MorphWeights : buffers.MorphWeightBuffer.Buffer).GetSpan<float>();
-    std::map<std::pair<uint32_t, std::vector<std::byte>>, uint32_t> pose_equivalents;
-    std::set<std::pair<uint32_t, uint32_t>> position_roots;
+    const auto morph_values = (pose ? *pose->MorphWeights : buffers.ActiveShapes).GetSpan<uint32_t>();
+    struct Inputs {
+        uint32_t Mesh, Method;
+        std::span<const std::byte> Skin, Morph;
+        bool operator<(const Inputs &b) const {
+            if (Mesh != b.Mesh) return Mesh < b.Mesh;
+            if (Method != b.Method) return Method < b.Method;
+            if (const auto cmp = std::lexicographical_compare_three_way(Skin.begin(), Skin.end(), b.Skin.begin(), b.Skin.end()); cmp != 0) return cmp < 0;
+            return std::ranges::lexicographical_compare(Morph, b.Morph);
+        }
+    };
+    std::map<Inputs, uint32_t> pose_equivalents;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> position_roots;
     std::vector<uint32_t> position_blocks;
 
     if (pose) out.PoseSnapshotValid = false;
     const auto transforms = (pose ? *pose->Transforms : buffers.Instances.TransformBuffer).GetSpan<Affine>();
-    const auto meshRecords = meshes.Arenas().Render.MeshRecords.Buffer.GetSpan<MeshRecord>();
     const auto slots = states.empty() ? std::span<const uint32_t>{} : buffers.GpuInstanceSlots.GetSpan<uint32_t>();
     std::vector<MTL::IndirectAccelerationStructureInstanceDescriptor> native;
     std::vector<RayTracingInstance> mappings;
@@ -254,22 +265,19 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         if (instance.Mesh == InvalidOffset || (states[slot] & InstanceStateHidden)) continue;
         const auto *record = TraceableRecord(meshes, instance.Mesh);
         if (!record) continue;
-        const auto root = instance.PositionNamespace != InvalidOffset ? instance.PositionNamespace : meshRecords[instance.Mesh].Display.PositionNamespace;
+        const auto root = instance.PositionNamespace;
         uint32_t geometry_root = root;
         if (root != InvalidOffset) {
-            const auto &display = meshRecords[instance.Mesh].Display;
-            const auto matrix_count = armature_counts.find(instance.ArmatureDeformOffset);
-            const bool skinned = display.SkinGroups != 0u;
-            const bool morphed = display.MorphDeformOffset != InvalidOffset;
-            if ((!skinned || matrix_count != armature_counts.end()) && (!morphed || instance.MorphWeightsOffset != InvalidOffset)) {
-                std::vector<std::byte> inputs;
-                const std::array counts{skinned ? matrix_count->second : 0u, morphed ? display.MorphTargetCount : 0u};
-                inputs.append_range(BytesOf(counts));
-                if (skinned) inputs.append_range(std::as_bytes(armature_values.subspan(instance.ArmatureDeformOffset, counts[0])));
-                if (morphed) inputs.append_range(std::as_bytes(morph_values.subspan(instance.MorphWeightsOffset, counts[1])));
-                if (skinned || morphed) geometry_root = pose_equivalents.try_emplace(std::pair{instance.Mesh, std::move(inputs)}, root).first->second;
-            }
-            if (position_roots.emplace(instance.Mesh, root).second) {
+            auto [entry, inserted] = position_roots.try_emplace({instance.Mesh, root}, root);
+            if (!inserted) geometry_root = entry->second;
+            else {
+                const auto matrix_count = armature_counts.find(instance.ArmatureDeformOffset);
+                Inputs inputs{instance.Mesh, instance.ArmatureDeformOffset & DualQuaternionBit, {}, {}};
+                if (matrix_count != armature_counts.end()) inputs.Skin = std::as_bytes(armature_values.subspan(instance.ArmatureDeformOffset & ~DualQuaternionBit, matrix_count->second));
+                const auto weights = instance.MorphWeightsOffset;
+                if (weights != InvalidOffset) inputs.Morph = std::as_bytes(morph_values.subspan(weights, 1 + 2 * morph_values[weights]));
+                if (!inputs.Skin.empty() || !inputs.Morph.empty()) geometry_root = pose_equivalents.try_emplace(inputs, root).first->second;
+                entry->second = geometry_root;
                 const auto positions = buffers.PosedPositions.View(root);
                 for (const auto block : meshes.GetBlockList(instance.Mesh, MeshStore::ElementDomain::Vertex).Blocks)
                     position_blocks.push_back(positions.Index(block * 256u) / 256u);
@@ -513,7 +521,7 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
             const mat3 linear{vec3{delta[0]}, vec3{delta[1]}, vec3{delta[2]}};
             const auto slot = mappings[i].InstanceSlot;
             const auto &instance = instances[slot];
-            const bool deformed = instance.PositionNamespace != InvalidOffset || meshRecords[instance.Mesh].Display.PositionNamespace != InvalidOffset;
+            const bool deformed = instance.PositionNamespace != InvalidOffset;
             motion[slot] = {delta, numeric::Transpose(numeric::Inverse(linear)), deformed ? RayMotionDeformed : RayMotionRigid, motion[slot].Identity};
             out.DeformationHistory |= deformed;
         }

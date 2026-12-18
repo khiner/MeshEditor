@@ -2032,8 +2032,7 @@ bool ImportAnimations(state::Registry &r, const fastgltf::Asset &asset, const Im
                     auto target = animation::WeightsTarget(r, it->second);
                     if (element) {
                         if (*element >= target.Count) break;
-                        target.Offset = uint16_t(*element * sizeof(float));
-                        target.Count = 1;
+                        target = WeightTarget(*element);
                     }
                     targets.emplace_back(it->second, target);
                     break;

@@ -273,11 +273,15 @@ struct MeshStore {
         Range PointData{};
         uint32_t PointNormalCount{};
         uint32_t SkinGroups{0}; // Groups of four joint influences per vertex, zero without skin
-        bool MorphBlocksReady{false};
+        bool CageDeform{}; // Terminal surface deformation reads control blocks through its refinement stencils.
+        uint32_t StoredSkinGroups() const { return CageDeform ? 0 : SkinGroups; }
+        uint32_t StoredTargets() const { return CageDeform ? 0 : MorphTargetCount; }
         uint32_t MorphTargetCount{0};
         uint32_t TriangleCount{0};
         bool HasAuthoredNormals{false};
         std::vector<float> DefaultMorphWeights{};
+        std::vector<BlendShape> Shapes{};
+        uint32_t NextShape{1};
         // Cover domain handle bounds and leave absent layer ranges empty.
         Range FacePrimitives{}, VertexPrimitives{}, Skin{}, Morph{}, CustomNormals{}, CornerTangents{}, CornerColors{}, VertexColors{};
         std::array<Range, 4> CornerUvs{};
@@ -398,6 +402,15 @@ struct MeshStore {
     void CommitReserves();
 
     uint32_t CreateMeshSource(const MeshData &);
+    bool DefineShape(uint32_t id, uint32_t target, uint32_t parent, std::string_view name, float weight, bool remove);
+    // The topology read view has captured these layers for the first subdivision stencil.
+    void UseCageDeform(uint32_t id) {
+        auto &record = WriteRecord(id);
+        Buffers.Skin.Release(record.Skin);
+        Buffers.Morph.Release(record.Morph);
+        record.CageDeform = true;
+        record.MorphShadingAuthored = false;
+    }
     void CreateDeformSource(uint32_t id, const std::optional<ArmatureDeformData> &, const std::optional<MorphTargetData> &);
     void ShrinkMeshSource(uint32_t id, uint32_t welded_vertices);
     // Reserve up to one edge per halfedge in source order and omit `face_offsets` for GPU-written starts.

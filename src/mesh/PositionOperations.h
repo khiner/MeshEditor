@@ -83,6 +83,7 @@ struct PositionOperationOptions {
     // Use a vertex attribute or first program output for positions or for smoothing, shrink/fatten and randomization factors.
     // Default to `factor` for scalar inputs.
     std::variant<std::monostate, NamedAttributeRef, PositionProgram> Input;
+    uint32_t Shape{};
     std::optional<float> SphereRadius{}; // Default to the mean distance of selected vertices
 };
 struct PositionOperationChange {

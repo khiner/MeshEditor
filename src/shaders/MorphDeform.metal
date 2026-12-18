@@ -1,29 +1,19 @@
 #pragma once
-#include "Bindless.metal"
+#include "ArmatureDeform.metal"
 
-// `weights_slot` selects current, shutter-open, or shutter-close pose weights.
-template<typename SetT>
-inline void ApplyMorphDeform(const thread SceneT<SetT> &scene, DrawData draw, thread float3 &position, uint vertex_index, uint weights_slot) {
-    if (draw.MorphDeformOffset == InvalidOffset) return;
-
-    for (uint t = 0; t < draw.MorphTargetCount; ++t) {
-        const float weight = scene.MorphWeights(weights_slot)[draw.MorphWeightsOffset + t];
-        if (weight == 0.0f) continue;
-        const MorphTargetVertex target=scene.MorphTargets(draw.Morph.Slot)[LayerEntryIndex(draw.Morph,vertex_index,t,draw.MorphTargetCount)];
-        position += weight * float3(target.PositionDelta);
+// Each captured pose carries its own active layer list and count.
+template<bool Shading = false, typename SetT>
+inline float3 DeformPoint(const thread SceneT<SetT> &scene, DrawData draw, float3 p, uint vertex_index, thread float3 &normal_delta) {
+    if (draw.Morph.Slot != InvalidSlot && draw.MorphWeightsOffset != InvalidOffset) {
+        device const float *entries = scene.MorphWeights(scene.View.MorphWeightsSlot) + draw.MorphWeightsOffset;
+        const uint count = as_type<uint>(entries[0]);
+        for (uint i = 0; i < count; ++i) {
+            const uint layer = as_type<uint>(entries[1 + 2 * i]);
+            const float w = entries[2 + 2 * i];
+            const auto target = scene.MorphTargets(draw.Morph.Slot)[LayerEntryIndex(draw.Morph, vertex_index, layer, draw.MorphTargetCount)];
+            p += w * float3(target.PositionDelta);
+            if (Shading && draw.MorphShadingAuthored) normal_delta += w * float3(target.NormalDelta);
+        }
     }
-}
-
-template<typename SetT>
-inline void ApplyMorphDeform(const thread SceneT<SetT> &scene, DrawData draw, thread float3 &position, thread float3 &normal_delta, uint vertex_index) {
-    if (draw.MorphDeformOffset == InvalidOffset) return;
-
-    const bool authored = draw.MorphShadingAuthored != 0u;
-    for (uint t = 0; t < draw.MorphTargetCount; ++t) {
-        const float weight = scene.MorphWeights(scene.View.MorphWeightsSlot)[draw.MorphWeightsOffset + t];
-        if (weight == 0.0f) continue;
-        const MorphTargetVertex target=scene.MorphTargets(draw.Morph.Slot)[LayerEntryIndex(draw.Morph,vertex_index,t,draw.MorphTargetCount)];
-        position += weight * float3(target.PositionDelta);
-        if (authored) normal_delta += weight * float3(target.NormalDelta);
-    }
+    return ApplyArmatureDeform(scene, draw, p, vertex_index);
 }

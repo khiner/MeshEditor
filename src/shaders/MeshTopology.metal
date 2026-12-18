@@ -1448,7 +1448,8 @@ kernel void RefinePoints(JOB_TABLE_ARGS(RefinePointsJob)) {
     device const packed_float3 *src = reinterpret_cast<device const packed_float3 *>(BindlessBuffer(uint,b,pc.Input.Slot)+pc.Input.Offset);
     const uint at = pc.Table.Slot == InvalidSlot ? d : Resolve<MeshElementBlockSize>(BindlessBuffer(uint,b,pc.Table.Slot)+pc.Table.Offset,d);
     reinterpret_cast<device packed_float3 *>(BindlessBufferMutable(uint,b,pc.Output.Slot)+pc.Output.Offset)[at] = weights.Evaluate(d,[&](uint v) {
-        return src[pc.InputTable.Slot == InvalidSlot ? v : HandleAddress<MeshElementBlockSize>(b,pc.InputTable,v)];
+        const uint address = pc.InputTable.Slot == InvalidSlot ? v : HandleAddress<MeshElementBlockSize>(b,pc.InputTable,v);
+        return ShapePosition(b, pc.Shape, v, float3(src[address]));
     });
 }
 
@@ -1489,7 +1490,11 @@ kernel void TopologyGatherVertices(TOPOLOGY_ARGS) {
     if (job.Op != MeshTopologyOp::MergeCollapse || !ctx.SrcSelectedVertex(job, first)) {
         const auto src = ctx.SrcVertices(job);
         const bool merged = TopologyIsMerge(job.Op) && first == job.TargetVertex;
-        const float3 base = merged ? float3(job.TargetPosition) : sources.Blend([&](uint v) { return float3(src[v].Position); });
+        const float3 base = merged ? float3(job.TargetPosition) : sources.Blend([&](uint v) {
+            float3 p = src[v].Position;
+            if (job.Control.PreviewLayer != InvalidOffset) p += float3(ctx.SrcMorphTarget(job,v,job.Control.PreviewLayer).PositionDelta);
+            return p;
+        });
         float3 position = base;
         float first_scalar = 0.f, second_scalar = 0.f;
         if (job.Op == MeshTopologyOp::InsetRegion) {
@@ -1540,10 +1545,11 @@ kernel void TopologyGatherVertices(TOPOLOGY_ARGS) {
         BindlessBufferMutable(uint,bindless,to.Slot)[to.Offset+ctx.DstVertexDomain(job).Handle(d)]=
             job.PrimitiveWork.Storage.Slot!=InvalidSlot ? WorkRank(bindless,job.PrimitiveWork,primitive) : primitive;
     }
-    for (uint g = 0u; g < job.SkinGroups; ++g) {
+    const bool propagate = !job.Control.Span && job.Control.PreviewLayer == InvalidOffset;
+    if (propagate) for (uint g = 0u; g < job.SkinGroups; ++g) {
         ctx.SetDstSkin(job,d,g,second ? BoneDeformVertex{} : ctx.SrcBoneDeform(job,nearest,g));
     }
-    if (job.MorphTargetCount) {
+    if (propagate && job.MorphTargetCount) {
         for (uint k = 0u; k < job.MorphTargetCount; ++k) {
             if (second) {
                 ctx.SetDstMorphTarget(job,d,k,MorphTargetVertex{});

@@ -1,4 +1,5 @@
 #include "animation/Keying.h"
+#include "animation/MorphWeights.h"
 
 #include "animation/Clips.h"
 #include "animation/Fields.h"
@@ -21,6 +22,17 @@ std::pair<size_t, bool> FindKey(std::span<const double> times, double seconds) {
     return {i, i < times.size() && times[i] - seconds <= KeyEpsilon};
 }
 
+void SplitWeights(AnimationClip &clip, std::optional<double> at = {}) {
+    for (auto &channel : clip.Channels) {
+        if (channel.Target.Component != state::Key<MorphWeightRange>() || channel.Target.Count <= 1) continue;
+        if (at && !FindKey(channel.Times, *at).second) return;
+        auto packed = std::move(channel);
+        channel = WeightComponent(packed, 0);
+        for (uint32_t i = 1; i < packed.Target.Count; ++i) clip.Channels.push_back(WeightComponent(packed, i));
+        return;
+    }
+}
+
 void SetKey(AnimationChannel &channel, double seconds, const auto &value, auto &data) {
     const auto n = uint32_t(value.size());
     const auto [i, replace] = FindKey(channel.Times, seconds);
@@ -36,11 +48,15 @@ void SetKey(AnimationChannel &channel, double seconds, const auto &value, auto &
     std::ranges::copy(value, data.begin() + channel.ValueOffset(i));
 }
 
-void EraseChannels(state::Registry &r, state::Entity e, AnimationClips &clips, auto match) {
-    for (auto &clip : clips.Clips) std::erase_if(clip.Channels, match);
+void PublishClips(state::Registry &r, state::Entity e, AnimationClips &clips) {
     std::erase_if(clips.Clips, [](const auto &clip) { return clip.Channels.empty(); });
     if (clips.Clips.empty()) r.remove<AnimationClips>(e);
     else r.patch<AnimationClips>(e);
+}
+
+void EraseChannels(state::Registry &r, state::Entity e, AnimationClips &clips, auto match) {
+    for (auto &clip : clips.Clips) std::erase_if(clip.Channels, match);
+    PublishClips(r, e, clips);
 }
 
 // Missing fields count as unchanged.
@@ -70,11 +86,34 @@ void ForEachChanged(const state::Registry &r, double seconds, auto &&fn) {
     std::vector<float> scratch;
     for (const auto [entity, clips] : r.view<const AnimationClips>(state::Stored).each()) {
         for (const auto &channel : ChannelsOf(ActiveClip(r, clips))) {
-            if (FieldChanged(r, entity, channel, seconds, scratch) && fn(KeyTarget{entity, channel.Target})) return;
+            if (!FieldChanged(r, entity, channel, seconds, scratch)) continue;
+            const auto &target = channel.Target;
+            if (target.Component != state::Key<MorphWeightRange>() || target.Count == 1) {
+                if (fn(KeyTarget{entity, target})) return;
+                continue;
+            }
+            // FieldChanged leaves the current and sampled values side by side. Auto-key only the edited weights.
+            for (uint32_t i = 0; i < target.Count; ++i) {
+                const auto scalar = WeightTarget(target.Offset / sizeof(float) + i);
+                if (!SameValue(scalar, {&scratch[i], 1}, {&scratch[target.Count + i], 1}) && fn(KeyTarget{entity, scalar})) return;
+            }
         }
     }
 }
 } // namespace
+
+void ResizeWeightChannels(state::Registry &r, state::Entity object, std::optional<uint32_t> removed) {
+    auto *clips = r.try_edit<AnimationClips>(object);
+    if (!clips) return;
+    for (auto &clip : clips->Clips) {
+        SplitWeights(clip);
+        if (!removed) continue;
+        std::erase_if(clip.Channels, [&](const auto &ch) { return ch.Target == WeightTarget(*removed); });
+        for (auto &ch : clip.Channels)
+            if (ch.Target.Component == state::Key<MorphWeightRange>() && ch.Target.Offset > *removed * sizeof(float)) ch.Target.Offset -= sizeof(float);
+    }
+    PublishClips(r, object, *clips);
+}
 
 double CurrentSeconds(const state::Registry &r) {
     return FrameSeconds(r, r.get<const TimelinePlayback>(state::Document).CurrentFrame);
@@ -88,6 +127,22 @@ ChannelState QueryChannel(const state::Registry &r, const KeyTarget &key, double
     if (!channel) return {};
     std::vector<float> scratch;
     return {.HasChannel = true, .KeyAtFrame = FindKey(channel->Times, seconds).second, .Changed = FieldChanged(r, key.Entity, *channel, seconds, scratch)};
+}
+
+std::vector<ChannelState> WeightChannels(const state::Registry &r, state::Entity e, std::span<const float> values) {
+    std::vector<ChannelState> result(values.size());
+    const auto seconds = CurrentSeconds(r);
+    std::vector<float> sample;
+    for (const auto &channel : ChannelsOf(ActiveClip(r, e))) {
+        if (channel.Target.Component != state::Key<MorphWeightRange>()) continue;
+        const auto first = channel.Target.Offset / sizeof(float);
+        if (first + channel.Target.Count > values.size()) continue;
+        sample.resize(channel.Target.Count);
+        EvaluateChannel(channel, seconds, sample);
+        const bool keyed = FindKey(channel.Times, seconds).second;
+        for (uint32_t i = 0; i < sample.size(); ++i) result[first + i] = {true, keyed, !SameValue(WeightTarget(first + i), values.subspan(first + i, 1), {&sample[i], 1})};
+    }
+    return result;
 }
 
 void InsertKeys(state::Registry &r, std::span<const KeyTarget> keys, double seconds) {
@@ -121,15 +176,22 @@ void InsertKeys(state::Registry &r, std::span<const KeyTarget> keys, double seco
             }
             clip = &r.get_or_emplace<AnimationClips>(owner).Ensure(r.get<const Animations>(state::Document).Active);
         }
-        auto *channel = clip->Find(key.Target);
-        if (!channel) {
-            channel = &clip->Channels.emplace_back(AnimationChannel{.Target = key.Target});
-            if (key.Target.Kind == ValueKind::Double) channel->WideRest = sample[0];
-            else if (key.Target.Component != state::Key<PosedLocal>()) channel->Rest = value;
-        }
-        if (key.Target.Kind == ValueKind::Double || (op && op->Precision == OpPrecision::Double)) SetKey(*channel, seconds, sample, channel->Wide);
-        else if (op) SetKey(*channel, seconds, sample, channel->Values);
-        else SetKey(*channel, seconds, value, channel->Values);
+        const auto insert = [&](const ChannelTarget &target, std::span<const float> fields) {
+            auto *channel = clip->Find(target);
+            if (!channel) {
+                channel = &clip->Channels.emplace_back(AnimationChannel{.Target = target});
+                if (target.Kind == ValueKind::Double) channel->WideRest = sample[0];
+                else if (target.Component != state::Key<PosedLocal>()) channel->Rest.assign_range(fields);
+            }
+            if (target.Kind == ValueKind::Double || (op && op->Precision == OpPrecision::Double)) SetKey(*channel, seconds, sample, channel->Wide);
+            else if (op) SetKey(*channel, seconds, sample, channel->Values);
+            else SetKey(*channel, seconds, fields, channel->Values);
+        };
+        const bool weights = key.Target.Component == state::Key<MorphWeightRange>();
+        if (weights && key.Target.Count == 1) SplitWeights(*clip);
+        if (weights && key.Target.Count > 1 && std::ranges::any_of(clip->Channels, [&](const auto &ch) { return ch.Target.Component == key.Target.Component && ch.Target.Count == 1; })) {
+            for (uint32_t i = 0; i < key.Target.Count; ++i) insert(WeightTarget(key.Target.Offset / sizeof(float) + i), {&value[i], 1});
+        } else insert(key.Target, value);
         if (key.Target.Component == state::Key<SceneLight>()) usd::DisconnectLightInput(r, key.Entity, key.Target.Offset);
         if (key.Target.Component == state::Key<PosedLocal>()) ClearOpEdit(r, key.Entity, key.Target.Offset);
     }
@@ -140,9 +202,11 @@ void DeleteKeys(state::Registry &r, state::Entity entity, const std::optional<Ch
     auto *clips = r.try_edit<AnimationClips>(entity);
     auto *clip = clips ? clips->Find(r.get<const Animations>(state::Document).Active) : nullptr;
     if (!clip) return;
+    const bool weights = target && target->Component == state::Key<MorphWeightRange>();
+    if (weights && target->Count == 1) SplitWeights(*clip, seconds);
     bool changed = false;
     for (auto &ch : clip->Channels) {
-        if (target && ch.Target != *target) continue;
+        if (target && ch.Target != *target && !(weights && target->Count > 1 && ch.Target.Component == target->Component && ch.Target.Offset / sizeof(float) < target->Count)) continue;
         const auto [i, found] = FindKey(ch.Times, seconds);
         if (!found) continue;
         const auto erase = [&](auto &data) {

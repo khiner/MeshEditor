@@ -89,6 +89,7 @@ struct CookPass {
     bool Capture{};
     uint32_t SurfaceShare{1};
     std::set<state::Entity> Cages;
+    ShapeTarget ShapeCage{};
     std::map<state::Entity, uint32_t> Previews;
     std::unique_ptr<BufferArena<uint32_t>> Weights;
     std::map<state::Entity, SurfaceMotion> Motion;
@@ -868,6 +869,7 @@ void DeleteVertices(state::Registry &r, std::span<const uint32_t> ids) {
 }
 // Measure from `reference` or the first selected vertex.
 Outcome Reposition(state::Registry &r, uint32_t id, const Masks &masks, PositionEditOp op, float factor, uint32_t repeat, const PositionOperationOptions &options = {}, const Affine &world = {}, uint32_t reference = InvalidOffset) {
+    if (options.Shape && !FindLayer(r.Resources.get<const MeshStore>().Get(id).Shapes, options.Shape)) return std::unexpected(NodeFault::Parameter);
     const PositionOperationTarget target{.StoreId = id, .Selection = masks.In ? SelectionSource{*masks.In} : SelectionSource{}, .World = world, .Reference = reference, .Every = !masks.In};
     EditPositions(r, masks, target, op, factor, repeat, options);
     return id;
@@ -1284,7 +1286,7 @@ Outcome Run(state::Registry &r, const SubdivisionSurface &p, uint32_t id, const 
     const bool editing = displayed && surfaces.Cages.contains(terminal);
     const bool render = displayed && surfaces.Capture && (!editing || p.EditCage);
     const auto requested = render && p.RenderLevels != SubdivisionSurface::Auto ? p.RenderLevels : p.Levels;
-    const bool cage = requested && editing && p.EditCage;
+    const bool cage = requested && editing && (p.EditCage || surfaces.ShapeCage.Mesh == terminal);
     const auto input = id;
     if (cage) id = CloneOnRound(r, m.Round, id);
     return PlanAfterRound(m, input, [&r, p, id, input, m, terminal, displayed, cage, render, levels = requested] mutable -> Outcome {
@@ -1304,7 +1306,8 @@ Outcome Run(state::Registry &r, const SubdivisionSurface &p, uint32_t id, const 
         const uint64_t corners = uint64_t(record.TriangleCount) + 2ull * mesh.FaceCount();
         if (p.Scheme == SubdivisionScheme::Loop && corners != 3ull * mesh.FaceCount()) return unchanged(std::unexpected(NodeFault::NeedsTriangles));
         // Estimate the materialized mesh and topology scratch before reserving blocks.
-        const uint64_t face_bytes = 1024 + 16 * record.SkinGroups + 32 * record.MorphTargetCount;
+        const auto *preview_layer = cage && pass.ShapeCage.Mesh == terminal ? FindLayer(record.Shapes, pass.ShapeCage.Id) : nullptr;
+        const uint64_t face_bytes = displayed && (!cage || preview_layer) ? 1024 : 1024 + 16 * record.SkinGroups + 32 * record.MorphTargetCount;
         const uint64_t first = p.Scheme == SubdivisionScheme::Loop ? 4ull * mesh.FaceCount() : corners;
         const auto cost = [&](uint32_t n) { return n ? (first * face_bytes) << (2u * (n - 1)) : 0ull; };
         if (levels == SubdivisionSurface::Auto) {
@@ -1318,7 +1321,8 @@ Outcome Run(state::Registry &r, const SubdivisionSurface &p, uint32_t id, const 
             pass.Previews[terminal] = id;
             // The first split records each parent face. Subsequent levels inherit it like a face set.
             (void)meshes.AddAttribute(id, AttributeDomain::Face, AttributeType::Int, CageFaceName, {InvalidOffset}).value();
-        } else if (displayed) meshes.WriteRecord(id).SubdivisionLevel = levels;
+        }
+        if (displayed) meshes.WriteRecord(id).SubdivisionLevel = levels;
         auto plan = PlanSubdivision(meshes, id, levels, {p.Scheme, p.Boundary, p.FaceVarying, p.Triangles}, p.Limit);
         if (displayed) {
             const auto &graph = r.get<const CookPlan>(terminal);
@@ -1327,14 +1331,15 @@ Outcome Run(state::Registry &r, const SubdivisionSurface &p, uint32_t id, const 
             const auto *link = source != state::Null && !graph.Nodes[input].InBuiltinSubgraph ? r.try_get<const CacheLink>(source) : nullptr;
             const bool moving = !cage && plan.HoleAttribute == InvalidOffset && link && link->PointsOnly && link->Slot == UINT32_MAX;
             const bool deform = !cage && (record.SkinGroups || record.MorphTargetCount);
-            if (moving || deform || (cage && plan.HoleAttribute == InvalidOffset)) {
+            if (moving || deform || preview_layer || (cage && plan.HoleAttribute == InvalidOffset)) {
                 if (!pass.Weights) pass.Weights = std::make_unique<BufferArena<uint32_t>>(meshes.BufferContext());
                 auto &motion = pass.Motion[terminal];
                 motion.Limit = plan.Levels.size() > levels;
-                motion.Preview = cage;
+                motion.Preview = cage && plan.HoleAttribute == InvalidOffset;
                 motion.Source = moving ? source : state::Null;
                 motion.CageSize = mesh.VertexCount();
                 motion.Stages.resize(plan.Levels.size());
+                if (preview_layer) motion.Stages.front().Control.PreviewLayer = preview_layer->Layer;
                 if (deform) {
                     // LayerEntryIndex addresses complete blocks. Align the three typed regions in the shared word arena.
                     const auto span = meshes.Arenas().Vertices.LiveBound(record.Vertices);
@@ -1646,10 +1651,16 @@ Outcome Run(state::Registry &r, const Shade &p, uint32_t id, const Masks &m) {
     if (p.Mode == ShadeMode::ByAngle) return EditSharpness(r, id, m, GeometrySelection{}, EditSharpnessOperation::SmoothByAngle, false, p.Angle);
     return EditSharpness(r, id, m, GeometrySelection{}, p.Mode == ShadeMode::Smooth ? EditSharpnessOperation::SmoothAll : EditSharpnessOperation::SetAllFaces, p.Mode == ShadeMode::Flat);
 }
+Outcome Run(state::Registry &r, const DefineShape &p, uint32_t id, const Masks &m) {
+    return PlanAfterRound(m, id, [&r, id, p]() -> Outcome {
+        if (!r.Resources.get<MeshStore>().DefineShape(id, p.Id, p.Parent, p.Name.data(), p.Weight, p.Remove)) return std::unexpected(NodeFault::Parameter);
+        return id;
+    });
+}
 Outcome Run(state::Registry &r, const TransformElements &p, uint32_t id, const Masks &m) {
     const bool mirrors = Dot(p.Mirror, p.Mirror) > 0.f;
     if (p.Delta == Transform{} && !mirrors) return id;
-    return Reposition(r, id, m, PositionEditOp::Transform, 1.f, 1u, {.Transform = PositionTransform{p.Delta, p.Pivot, mirrors ? Normalize(p.Mirror) : vec3{}, p.AlignHandles}}, p.Frame);
+    return Reposition(r, id, m, PositionEditOp::Transform, 1.f, 1u, {.Transform = PositionTransform{p.Delta, p.Pivot, mirrors ? Normalize(p.Mirror) : vec3{}, p.AlignHandles}, .Shape = p.Shape}, p.Frame);
 }
 Outcome Run(state::Registry &r, MeshToPoints, uint32_t id, const Masks &m) {
     if (const auto shape = r.Resources.get<const MeshStore>().Points(id)) {
@@ -1677,7 +1688,7 @@ Outcome Run(state::Registry &r, const SetPosition &p, uint32_t id, uint32_t attr
     const auto &meshes = r.Resources.get<const MeshStore>();
     if (!program && (attribute == InvalidOffset || !ElementParameter(meshes, attribute, AttributeDomain::Vertex, AttributeType::Vec3))) return std::unexpected(NodeFault::Attribute);
     using Input = decltype(PositionOperationOptions::Input);
-    return Reposition(r, id, m, PositionEditOp::Attribute, 1.f, 1u, {.Flags = p.Offset ? PositionEditAttributeOffset : 0u, .Input = program ? Input{*program} : Input{meshes.AttributeRef(attribute)}});
+    return Reposition(r, id, m, PositionEditOp::Attribute, 1.f, 1u, {.Flags = p.Offset ? PositionEditAttributeOffset : 0u, .Input = program ? Input{*program} : Input{meshes.AttributeRef(attribute)}, .Shape = p.Shape});
 }
 
 std::string_view NameOf(const AttributeName &name) { return {name.data(), strnlen(name.data(), name.size())}; }
@@ -3075,7 +3086,7 @@ Outcome RunKind(state::Registry &r, state::Entity mesh, const CookPlan &plan, st
             ApplyCacheRules(r, plan, node, p);
             // A cage-only export may end on an earlier subdivision node with its own level.
             if (node == plan.ResultNode && (mode == RunMode::Transient || mode == RunMode::RebuildSurface) && &plan == r.try_get<const CookPlan>(mesh)) {
-                p.Levels = SurfaceLevel(r, mesh).value_or(p.Levels);
+                if (const auto *surface = TryRecordOf(r, SurfaceMesh(r, mesh))) p.Levels = surface->SubdivisionLevel;
                 p.RenderLevels = SubdivisionSurface::Auto;
             }
             edited = Run(r, p, id, masks, node == plan.ResultNode && (mode == RunMode::Publish || mode == RunMode::RebuildSurface) ? mesh : state::Null);
@@ -4048,7 +4059,11 @@ void CookChains(state::Registry &r, CookRound &round, std::span<ChainCook> cooks
             const auto entity = r.get<const GraphOwnedMesh>(run.Mesh).MeshEntity;
             const auto &vertices = meshes.Arenas().Vertices;
             points.Cage = {vertices.Buffer.Slot, 0};
-            points.Move(entity, r.get<const MeshHandle>(entity).StoreId, &r.Resources.get<const CookPass>().Motion.at(run.Mesh), vertices.TableRef(meshes.Get(run.Record).Vertices));
+            const auto &motion = r.Resources.get<const CookPass>().Motion.at(run.Mesh);
+            const auto &record = meshes.Get(run.Record);
+            points.Move(entity, r.get<const MeshHandle>(entity).StoreId, &motion, vertices.TableRef(record.Vertices));
+            if (const auto layer = motion.Stages.front().Control.PreviewLayer; layer != InvalidOffset)
+                points.Levels.front().back().Shape = {meshes.Arenas().Morph.Ref(record.Morph), layer, record.MorphTargetCount};
         }
         FinishChain(r, run);
     }
@@ -5071,6 +5086,13 @@ void SettleChanges(state::Registry &r, EventPass pass) {
             if (geometry && r.all_of<GeometryGraph>(geometry->Entity)) editing.insert(geometry->Entity);
         }
     }
+    const auto shape_cage = r.get<const ShapeTarget>(state::Document);
+    if (shape_cage != surfaces.ShapeCage) {
+        for (auto e : {surfaces.ShapeCage.Mesh, shape_cage.Mesh})
+            if (r.valid(e))
+                if (const auto node = TerminalSurface(r, e); node != state::Null && r.valid(node)) changes.Inputs.emplace(node);
+        surfaces.ShapeCage = shape_cage;
+    }
     if (editing != surfaces.Cages) {
         const auto changed = [&](state::Entity mesh) {
             if (const auto *plan = r.valid(mesh) ? r.try_get<const CookPlan>(mesh) : nullptr)
@@ -5647,6 +5669,43 @@ FrameReader::FrameReader(state::Registry &r, std::span<const state::Entity> mesh
 void FrameReader::Read(double frame, const std::function<void(std::span<const uint32_t>)> &read, ShutterSample *shutter) const {
     using namespace graph;
     EvaluateAndRestore(R, Plans, frame, RunMode::Transient, [&](const auto &records) { read(Meshes | std::views::transform([&](state::Entity e) { return records.at(e); }) | std::ranges::to<std::vector>()); }, shutter);
+}
+
+state::Entity SurfaceMesh(const state::Registry &r, state::Entity mesh) {
+    const auto *preview = r.try_get<const graph::GraphPlacements>(mesh);
+    return preview && preview->SurfacePreview ? preview->MeshEntity : mesh;
+}
+
+bool MatchesSurface(const state::Registry &r, state::Entity mesh, uint32_t id) {
+    if (id == InvalidOffset) return false;
+    const auto &store = r.Resources.get<const MeshStore>();
+    const auto &before = RecordOf(r, mesh), &after = store.Get(id);
+    return after.StoredTargets() == before.MorphTargetCount && after.StoredSkinGroups() == before.SkinGroups &&
+        Mesh{store, id}.VertexCount() == GetMesh(r, SurfaceMesh(r, mesh)).VertexCount();
+}
+
+// Freezing turns the displayed surface into a polygon source, which needs its own vertex layers.
+bool MaterializeSurface(state::Registry &r, state::Entity mesh) {
+    using namespace graph;
+    auto &store = r.Resources.get<MeshStore>();
+    const auto prior = r.get<const EvaluatedMesh>(mesh).StoreId;
+    const bool preview = SurfaceMesh(r, mesh) != mesh;
+    if (!preview && !store.Get(prior).CageDeform) return true;
+    auto ops = PassAt(r, r.get<const TimelinePlayback>(state::Document).CurrentFrame);
+    const auto &plan = r.get<const CookPlan>(mesh);
+    PrepareOpPrograms(r, ops, mesh, plan);
+    if (!ops.Programs.empty()) ops::LinkCompiled(r, ops::GetDrivers(r));
+    const auto id = Evaluate(r, mesh, plan, ops, {}, RunMode::Transient);
+    if (!MatchesSurface(r, mesh, id)) {
+        if (id != InvalidOffset && id != prior) store.Release(id);
+        return false;
+    }
+    CarryMaterials(store, prior, id);
+    if (preview) r.remove<GraphPlacements, GraphOwnedMesh>(mesh);
+    r.Resources.get<CookPass>().Forget(mesh);
+    PublishCooked(r, mesh, id, {}, false, true);
+    if (prior != id) store.Release(prior);
+    return true;
 }
 
 bool SurfacePoseOf(const state::Registry &r, state::Entity mesh, SurfacePose &pose) {

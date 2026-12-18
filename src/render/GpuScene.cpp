@@ -26,6 +26,7 @@ MeshRecord BuildMeshRecord(const MeshStore &meshes, uint32_t store_id) {
         .PrimitiveMaterialOffset = OffsetOrInvalid(record.PrimitiveMaterials),
         .Layers = meshes.Layers(store_id),
         .PointData = meshes.PointBinding(record),
+        .SkinShadingAuthored = record.HasAuthoredNormals || record.CustomNormals.Count ? 1u : 0u,
     };
 }
 

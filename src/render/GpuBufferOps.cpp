@@ -160,6 +160,7 @@ void Reset(GpuBuffers &b, state::Registry &) {
     b.VisibleOverlayJobs.UsedSize = 0;
     b.ArmatureDeformBuffer.Reset();
     b.MorphWeightBuffer.Reset();
+    b.ActiveShapes.SetUsedSize(0);
     b.OpValues.Reset();
     b.Instances.Reset();
     b.Ctx.ReclaimRetiredBuffers();
@@ -259,7 +260,7 @@ void CaptureRenderPose(const state::Registry &r, GpuBuffers::RenderPose &dst, co
     };
     capture(buffers.Instances.TransformBuffer, &Pose::Transforms, edit_transforms);
     capture(buffers.ArmatureDeformBuffer.Buffer, &Pose::ArmatureDeform);
-    capture(buffers.MorphWeightBuffer.Buffer, &Pose::MorphWeights);
+    capture(buffers.ActiveShapes, &Pose::MorphWeights);
     capture(r.Resources.get<const MaterialRecords>(), &Pose::Materials);
     capture(buffers.LightSources, &Pose::Sources);
     capture(buffers.LightBindings, &Pose::Lights);

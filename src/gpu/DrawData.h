@@ -20,11 +20,10 @@ struct DrawData {
     EditSelectionStorage Selection DEFAULT();
     uint32_t SkinGroups DEFAULT(); // Groups of four joint influences per vertex, zero without an armature
     uint32_t ArmatureDeformOffset DEFAULT(InvalidOffset);
-    uint32_t MorphDeformOffset DEFAULT(InvalidOffset);
     uint32_t MorphWeightsOffset DEFAULT(InvalidOffset);
     uint32_t MorphTargetCount DEFAULT();
     // Authored morph normals combine base normals with weighted authored deltas.
-    uint32_t MorphShadingAuthored DEFAULT();
+    uint32_t MorphShadingAuthored DEFAULT(), SkinShadingAuthored DEFAULT();
     // Current-pose values keyed by vertex, sector root and face arena addresses.
     uint32_t PositionNamespace DEFAULT(InvalidOffset);
     uint32_t MorphNormalNamespace DEFAULT(InvalidOffset);

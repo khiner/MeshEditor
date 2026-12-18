@@ -275,7 +275,7 @@ void Apply(state::Registry &r, const Action &action) {
                             if (r.all_of<MaterialGraph>(a.Graph)) return fail("Add op nodes to a material's graph");
                             bool added = false, operable = !spec.Operation;
                             VisitKind(spec.Kind, [&]<typename K> {
-                                added = Kind<K>.Added;
+                                added = Kind<K>.Added || std::same_as<K, DefineShape>;
                                 if constexpr (Operated<K>) operable |= spec.Operation && std::ranges::contains(field::EnumValues<decltype(K::Operation)>, decltype(K::Operation)(*spec.Operation));
                             });
                             if (!added) return fail("Add an op node by its MaterialX node, and a Surface node with a material's graph");
@@ -548,7 +548,8 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto *evaluated = r.all_of<GeometryGraph>(a.MeshEntity) ? r.try_get<const EvaluatedMesh>(a.MeshEntity) : nullptr;
                 if (!evaluated) return;
                 // Capture the displayed record as the new Source state at step end.
-                const auto record = evaluated->StoreId;
+                if (!MaterializeSurface(r, a.MeshEntity)) return Fail(r, "Could not freeze the displayed surface with its skin and blend shapes");
+                const auto record = r.get<const EvaluatedMesh>(a.MeshEntity).StoreId;
                 const auto nodes = NodesOf(r, a.MeshEntity);
                 // Convert placements to child instances or mesh objects under every drawing object.
                 // Detach the owned mesh before deleting the nodes to preserve these objects' geometry.
@@ -811,11 +812,11 @@ struct Displayed {
 };
 state::Entity EditingSurface(const state::Registry &r, state::Entity mesh) {
     const auto node = TerminalSurface(r, mesh);
-    return node != state::Null && r.get<const SubdivisionSurface>(node).EditCage ? node : state::Null;
+    return node != state::Null && (r.get<const SubdivisionSurface>(node).EditCage || r.get<const ShapeTarget>(state::Document).Mesh == mesh) ? node : state::Null;
 }
-Displayed DisplayedGeometry(state::Registry &r, state::Entity mesh_entity) {
+Displayed DisplayedGeometry(state::Registry &r, state::Entity mesh_entity, bool cage = false) {
     const auto &geometry = r.get<const GeometryGraph>(mesh_entity);
-    if (const auto surface = EditingSurface(r, mesh_entity); surface != state::Null) {
+    if (const auto surface = cage ? TerminalSurface(r, mesh_entity) : EditingSurface(r, mesh_entity); surface != state::Null) {
         const auto input = InputOf(r, surface, 0);
         if (input.FromNode == state::Null) Fail(r, "Connect a control mesh before editing the cage");
         return {input, r.get<const GraphNode>(surface).Graph, {}, surface};
@@ -879,7 +880,7 @@ void Apply(state::Registry &r, const AppendSubgraphNode &a) {
 }
 
 state::Entity AppendNode(state::Registry &r, state::Entity mesh_entity, uint16_t kind) {
-    const auto displayed = DisplayedGeometry(r, mesh_entity);
+    const auto displayed = DisplayedGeometry(r, mesh_entity, kind == KindOf<DefineShape>);
     if (displayed.Link.FromNode == state::Null) return state::Null;
     Apply(r, Action{AddNode{displayed.Graph, KindNode{kind}}});
     const auto entity = ActiveNodeOf(r, displayed.Graph);

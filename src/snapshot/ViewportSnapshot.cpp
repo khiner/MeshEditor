@@ -27,7 +27,7 @@ template<> ViewCameraState CopyNative(const ViewCameraState &source) {
 void RegisterViewport(Tables &tables) {
     Classify(
         tables,
-        TypeList<ViewportTheme, InterfaceTheme, Interaction, EditMode, AnisotropicFilter, TransformGizmoState, ViewportScene, PlacementSelection>{},
+        TypeList<ViewportTheme, InterfaceTheme, Interaction, EditMode, ShapeTarget, AnisotropicFilter, TransformGizmoState, ViewportScene, PlacementSelection>{},
         Concat(TypeList<ActiveViewport, ActionInputs>{}, ViewValues{}),
         TypeList<
             Viewport, AdditiveBoxSelectBaseline, ExciteSelectionBaseline,

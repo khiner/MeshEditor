@@ -70,6 +70,7 @@ struct SkinTarget {
     Prim Target;
     std::string Path; // Use proxy paths below instances.
     Matrix4d GeomBind;
+    std::vector<Primvar> SkinPrimvars;
     std::optional<std::vector<std::string>> Joints;
     std::vector<int32_t> JointMap; // Target-to-skeleton joint indices or empty for matching orders.
 };

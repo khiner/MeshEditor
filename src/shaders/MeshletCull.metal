@@ -46,15 +46,13 @@ inline CullInstance ResolveCullInstance(const thread Scene &scene, MeshletCullPu
     const uint state = uint(scene.InstanceStates(scene.View.InstanceStateSlot)[instance_slot]);
     if (record.Mesh == InvalidOffset || (state & STATE_HIDDEN) != 0u) return {InvalidOffset, 0u, 0u, InvalidOffset, InvalidOffset, false, false};
     device const MeshDisplay &display = scene.MeshRecords(scene.View.MeshRecordSlot)[record.Mesh].Display;
-    const bool deformed = record.ArmatureDeformOffset != InvalidOffset || display.MorphDeformOffset != InvalidOffset ||
-        PoseNamespace(record.PositionNamespace, display.PositionNamespace) != InvalidOffset;
     return {
         record.Mesh,
         InstanceFlags(display.Flags, display.PrimaryEditInstanceIndex, instance_slot, state),
         display.PrimitiveCount,
-        PoseNamespace(record.MeshletBoundsNamespace, display.MeshletBoundsNamespace),
+        record.MeshletBoundsNamespace,
         record.MaterialOffset,
-        deformed,
+        record.PositionNamespace != InvalidOffset,
         record.MaterialLodPinned != 0u,
         scene.MeshRecords(scene.View.MeshRecordSlot)[record.Mesh].PointData.Slot != InvalidSlot,
     };

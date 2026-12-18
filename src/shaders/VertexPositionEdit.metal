@@ -6,7 +6,10 @@
 #include "gpu/VertexPositionEditPushConstants.h"
 
 inline uint EditVertexAddress(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return HandleAddress<MeshElementBlockSize>(b, pc.Connectivity.Tables.Vertices, v); }
-inline float3 EditPosition(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return float3(BindlessBuffer(Vertex, b, pc.VertexSlot)[EditVertexAddress(b, pc, v)].Position); }
+inline float3 EditPosition(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) {
+    const float3 p = BindlessBuffer(Vertex, b, pc.VertexSlot)[EditVertexAddress(b, pc, v)].Position;
+    return ShapePosition(b, pc.Shape, v, p);
+}
 inline float3 EditFaceNormal(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint f) { return float3(BindlessBuffer(packed_float3, b, pc.FaceNormalSlot)[HandleAddress<MeshElementBlockSize>(b, pc.Connectivity.Tables.Faces, f)]); }
 inline float3 EditVertexNormal(device const BindlessSet &b, constant VertexPositionEditPushConstants &pc, uint v) { return float3(BindlessBuffer(packed_float3, b, pc.VertexNormalSlot)[EditVertexAddress(b, pc, v)]); }
 // Read the per-vertex Input attribute or use the constant factor when absent.
@@ -421,5 +424,9 @@ kernel void WriteEditedPositions(JOB_TABLE_ARGS(EditedVerticesJob)) {
     if (i >= job.Count) return;
     const uint v = BindlessBuffer(uint, b, job.Handles.Slot)[job.Handles.Offset + i];
     const auto positions = reinterpret_cast<device const packed_float3 *>(BindlessBuffer(uint, b, job.Positions.Slot) + job.Positions.Offset);
-    BindlessBufferMutable(Vertex, b, job.VertexSlot)[HandleAddress<MeshElementBlockSize>(b, job.VertexTable, v)].Position = positions[i];
+    device auto &base = BindlessBufferMutable(Vertex, b, job.VertexSlot)[HandleAddress<MeshElementBlockSize>(b, job.VertexTable, v)];
+    if (job.Shape.Count) {
+        const uint index = LayerEntryIndex(job.Shape.Morph, v, job.Shape.Layer, job.Shape.Count);
+        BindlessBufferMutable(MorphTargetVertex, b, job.Shape.Morph.Slot)[index].PositionDelta = float3(positions[i]) - float3(base.Position);
+    } else base.Position = positions[i];
 }

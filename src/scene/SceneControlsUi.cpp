@@ -4,6 +4,7 @@
 #include "Path.h"
 #include "SortUnique.h"
 #include "TransformMath.h"
+#include "action/Animation.h"
 #include "action/Audio.h"
 #include "action/Bone.h"
 #include "action/Object.h"
@@ -11,6 +12,7 @@
 #include "action/Selection.h"
 #include "action/View.h"
 #include "animation/Keying.h"
+#include "animation/MorphWeights.h"
 #include "armature/Armature.h"
 #include "armature/ArmatureComponents.h"
 #include "audio/AudioUi.h"
@@ -663,6 +665,99 @@ static void LightRules(const state::Registry &r, state::Entity owner, bool caste
     TreePop();
 }
 
+void RenderBlendShapes(const state::Registry &r, state::Entity object, state::Entity mesh) {
+    using namespace action::animation;
+    const auto *record = TryRecordOf(r, mesh);
+    if (!record || !r.all_of<graph::GeometryGraph>(mesh) || !CollapsingHeader("Blend Shapes")) return;
+    const auto *range = r.try_get<const MorphWeightRange>(object);
+    const auto values = range ? r.Resources.get<const GpuBuffers>().MorphWeightBuffer.Get(range->Weights) : std::span<const float>{record->DefaultMorphWeights};
+    const auto channels = ::animation::WeightChannels(r, object, values);
+    const auto &current = r.get<const ShapeTarget>(state::Document);
+    const auto edit = [&](uint32_t id, uint32_t parent, std::string name, float weight = 1) {
+        action::Emit(EditShape{mesh, id, parent, std::make_unique<std::string>(std::move(name)), weight});
+    };
+    const auto next_name = [&](std::string_view base, const auto &layers) {
+        for (auto i = record->NextShape;; ++i) {
+            auto name = std::format("{}{}", base, i);
+            if (!std::ranges::contains(layers, name, &ShapeLayer::Name)) return name;
+        }
+    };
+    const auto buttons = [&](const ShapeLayer &l, uint32_t parent) {
+        SameLine();
+        if (ui::BeginEditPopup(r, "Edit shape", "Edit this shape on the shared control mesh, or change its name.")) {
+            static std::string name;
+            static float w;
+            if (IsWindowAppearing()) {
+                name = l.Name;
+                w = l.Weight;
+            }
+            const bool enter = InputText("Name", &name, ImGuiInputTextFlags_EnterReturnsTrue);
+            if (parent) DragFloat("Threshold", &w, .005f);
+            BeginDisabled(name.empty());
+            if (Button("Apply") || (enter && !name.empty())) {
+                edit(l.Id, parent, name, w);
+                CloseCurrentPopup();
+            }
+            EndDisabled();
+            if (!parent && MenuItem("Reset weight")) {
+                const auto i = std::ranges::find_if(record->Shapes, [&](const auto &s) { return s.Primary.Id == l.Id; }) - record->Shapes.begin();
+                action::Emit(SetWeight{object, uint32_t(i), record->DefaultMorphWeights[i]});
+            }
+            if (MenuItem("Edit on cage")) action::Emit(SculptShape{mesh, l.Id});
+            ui::Describe("Edit on cage", "Isolate this shape in Edit mode. Vertex transforms change its offsets on every object using this mesh.");
+            EndPopup();
+        }
+        SameLine();
+        if (ui::RemoveButton("Remove shape", "Remove this target from the shared mesh. Removing a primary also removes its inbetweens and keys.")) action::Emit(EditShape{mesh, l.Id, parent, std::make_unique<std::string>(), 1, true});
+    };
+    if (current.Mesh == mesh)
+        if (const auto *l = FindLayer(record->Shapes, current.Id)) {
+            Text("Editing %s", l->Name.c_str());
+            SameLine();
+            if (Button("Edit base")) action::Emit(SculptShape{mesh, 0});
+        }
+    for (uint32_t i = 0; i < record->Shapes.size() && i < values.size(); ++i) {
+        const auto &shape = record->Shapes[i];
+        const auto &main = shape.Primary;
+        PushID(int(main.Id));
+        const bool open = TreeNodeEx("##details", ImGuiTreeNodeFlags_SpanLabelWidth, "%s", main.Name.c_str());
+        SameLine();
+        const auto target = WeightTarget(i);
+        const auto key = channels[i];
+        {
+            ui::KeyTint tint{key};
+            auto w = values[i];
+            SetNextItemWidth(std::max(45.f, GetContentRegionAvail().x - 4 * GetFrameHeight()));
+            const bool changed = DragFloat("##weight", &w, .005f, 0, 0, "%.4g", ImGuiSliderFlags_NoRoundToFormat);
+            ui::Describe("Weight", "Set the object's blend shape weight. Zero is neutral. One applies the primary shape.");
+            ui::Gesture(changed, [&] { return SetWeight{object, i, w}; });
+        }
+        ui::KeyDecorator(r, object, target, key);
+        buttons(main, 0);
+        if (open) {
+            for (const auto &l : shape.Inbetweens) {
+                PushID(int(l.Id));
+                Text("%s   %.6g", l.Name.c_str(), l.Weight);
+                buttons(l, main.Id);
+                PopID();
+            }
+            if (Button("Add inbetween")) {
+                float w = values[i];
+                if (!shape.CanInsert(w)) {
+                    w = .5f;
+                    while (!shape.CanInsert(w)) w += .125f;
+                }
+                edit(0, main.Id, next_name("Inbetween", shape.Inbetweens), w);
+            }
+            ui::Describe("Add inbetween", "Start from the interpolated shape at the current weight, or an unused threshold if that weight is taken.");
+            TreePop();
+        }
+        PopID();
+    }
+    if (Button("Add shape")) edit(0, 0, next_name("Shape", record->Shapes | std::views::transform(&BlendShape::Primary)));
+    ui::Describe("Add shape", "Add a neutral target to the shared mesh. Use its pencil to edit vertices on the cage.");
+}
+
 void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
     // Edit the active object or the whole selection with Alt in the viewport scene.
     const bool explicit_target = FindActiveEntity(r) != active_entity;
@@ -719,6 +814,9 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
         Text("Geometry: %s", GetName(r, geometry->Entity).c_str());
     }
     if (const auto *armature_modifier = r.try_get<ArmatureModifier>(active_entity)) {
+        int method = armature_modifier->DualQuaternion;
+        if (Combo("Skinning", &method, "Linear\0Dual Quaternion\0")) action::Emit(action::UpdateOf<&ArmatureModifier::DualQuaternion>(active_entity, bool(method)));
+        if (IsItemHovered()) ui::Hovered = {.Label = "Skinning", .Help = "Dual Quaternion reduces volume loss when bones twist. Linear blends joint matrices."};
         Text("Armature data: %s", GetName(r, armature_modifier->ArmatureEntity).c_str());
         if (armature_modifier->ArmatureObjectEntity != state::Null) {
             Text("Armature object: %s", GetName(r, armature_modifier->ArmatureObjectEntity).c_str());
@@ -829,6 +927,7 @@ void RenderEntityControls(state::Registry &r, state::Entity active_entity) {
             TreePop();
         }
     }
+    if (is_mesh_object) RenderBlendShapes(r, active_entity, active_geometry->Entity);
     if (active_bone_entity != state::Null && CollapsingHeader("Bone Constraints")) {
         PushID("BoneConstraints");
         const auto *constraints = r.try_get<const BoneConstraints>(active_bone_entity);

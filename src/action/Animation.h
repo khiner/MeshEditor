@@ -17,6 +17,22 @@ struct InsertKey {
 struct DeleteKey {
     KeyScope Keys;
 };
+struct SetWeight {
+    state::Entity Object;
+    uint32_t Index;
+    float Value;
+};
+struct EditShape {
+    state::Entity Mesh;
+    uint32_t Id{}, Parent{};
+    std::unique_ptr<std::string> Name;
+    float Weight{1};
+    bool Remove{};
+};
+struct SculptShape {
+    state::Entity Mesh;
+    uint32_t Id;
+};
 struct RecordChanged {};
 struct AddAnimation {
     std::string Name;
@@ -30,7 +46,7 @@ struct SelectAnimation {
     uint32_t Index;
 };
 
-using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation>;
+using Action = std::variant<InsertKey, DeleteKey, RecordChanged, AddAnimation, RenameAnimation, SelectAnimation, SetWeight, EditShape, SculptShape>;
 
 void Apply(state::Registry &, const Action &);
 } // namespace action::animation

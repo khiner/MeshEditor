@@ -217,21 +217,32 @@ inline void CheckLayout(Fixture &f) {
             fail("a mesh that objects draw has no bounds run");
             continue;
         }
-        bool deformed = false;
+        const auto &target = r.get<const ShapeTarget>(state::Document);
+        bool deformed = edit && target.Mesh == entity && FindLayer(record->Shapes, target.Id);
         if (!edit) {
             for (const auto object : std::span{buffers.Instances.Owners}.subspan(models.InstanceRange.Offset, models.InstanceCount)) {
                 const auto *modifier = record->SkinGroups ? r.try_get<const ArmatureModifier>(object) : nullptr;
                 const auto *pose_state = modifier ? r.try_get<const ArmaturePoseState>(modifier->ArmatureObjectEntity) : nullptr;
-                deformed |= pose_state && modifier->SkinSlot < pose_state->GpuDeformRanges.size();
-                deformed |= record->MorphBlocksReady && r.all_of<MorphWeightRange>(object);
+                deformed |= pose_state && pose_state->Palette(*modifier).Count;
+                deformed |= record->MorphTargetCount && r.all_of<MorphWeightRange>(object);
             }
         }
-        const uint32_t count = deformed ? models.InstanceCount : 1u;
+        std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> groups;
+        const auto records = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
+        for (uint32_t i = 0; i < models.InstanceCount; ++i) {
+            const auto slot = models.InstanceRange.Offset + i;
+            groups[{records[slot].ArmatureDeformOffset, records[slot].MorphWeightsOffset}].push_back(slot);
+        }
+        const uint32_t count = deformed ? uint32_t(groups.size()) : 1u;
         if (run->Entries.Count != count) fail("entry count");
         if (run->Posed() != deformed || r.all_of<PosedLayout>(entity) != deformed) fail("posedness");
         const auto entries = buffers.BoundsReduceEntries.Get(run->Entries);
         for (uint32_t i = 0u; i < entries.size(); ++i) {
-            if (entries[i].FirstInstance != models.InstanceRange.Offset + (deformed ? i : 0u) || entries[i].InstanceCount != (deformed ? 1u : models.InstanceCount)) fail("entry instances");
+            if (deformed) {
+                const auto &instance = records[entries[i].FirstInstance];
+                const auto &slots = groups.at({instance.ArmatureDeformOffset, instance.MorphWeightsOffset});
+                if (entries[i].FirstInstance != slots.front() || entries[i].InstanceCount != slots.size()) fail("entry instances");
+            } else if (entries[i].FirstInstance != models.InstanceRange.Offset || entries[i].InstanceCount != models.InstanceCount) fail("entry instances");
             if (entries[i].VertexOwner != record->Vertices.Index) fail("entry vertex owner");
         }
         runs[0].push_back(run->Entries);
@@ -248,7 +259,7 @@ inline void CheckLayout(Fixture &f) {
             arena.ForEachBlock(set, [&](uint32_t, const auto &) { ++blocks; });
             return blocks;
         };
-        const bool authored_morph = r.get<const PosedLayout>(entity).MorphDeformOffset != InvalidOffset && record->MorphShadingAuthored;
+        const bool authored_morph = record->MorphShadingAuthored && std::ranges::any_of(groups, [](const auto &g) { return g.first.second != InvalidOffset; });
         const bool derive = !authored_morph && MakeDeriveEntryInputs(meshes, record->StoreId).has_value();
         uint32_t jobs = 0u;
         meshes.ForEachPrimitive(*record, [&](ElementHandle, const PrimitiveRecord &primitive) {
@@ -262,7 +273,7 @@ inline void CheckLayout(Fixture &f) {
         if (run->MeshletJobs != jobs) fail("posed meshlet jobs");
         if (run->BoundsKeys[0] != vertex_blocks || run->BoundsKeys[3] != 1u) fail("bounds keys");
         const auto words = std::accumulate(run->BoundsKeys.begin(), run->BoundsKeys.end(), 0u) + run->FaceBlocks + run->VertexBlocks + 2u * run->MeshletJobs;
-        if (run->Tiles.Count != words) fail("tile words");
+        if (run->Tiles.Count != words + (entries.front().Instances.Slot != InvalidSlot ? models.InstanceCount : 0u)) fail("tile words");
     }
     for (auto &ranges : runs) {
         std::erase_if(ranges, [](Range range) { return range.Count == 0u; });
@@ -547,18 +558,17 @@ struct Live {
         if (framed && !edit) {
             const auto &buffers = f.R.Resources.get<const GpuBuffers>();
             const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
-            const auto mesh_records = meshes.Arenas().Render.MeshRecords.Buffer.GetSpan<MeshRecord>();
             const auto matrices = buffers.ArmatureDeformBuffer.Buffer.GetSpan<mat4>();
             for (const auto [entity, models] : f.R.view<const ModelsBuffer>().each()) {
                 const auto *record = TryRecordOf(f.R, entity);
-                if (!record || !record->SkinGroups || record->MorphBlocksReady) continue;
+                if (!record || !record->SkinGroups || record->MorphTargetCount) continue;
                 // Subdivision skins the cage before refining. Per-vertex LBS only applies to ordinary polygon results.
                 SurfacePose surface;
                 if (SurfacePoseOf(f.R, entity, surface)) continue;
                 const Mesh mesh{meshes, record->StoreId};
                 for (const auto &instance : instances.subspan(models.InstanceRange.Offset, models.InstanceCount)) {
-                    const auto root = instance.PositionNamespace != InvalidOffset ? instance.PositionNamespace : mesh_records[instance.Mesh].Display.PositionNamespace;
-                    if (instance.ArmatureDeformOffset == InvalidOffset || root == InvalidOffset) continue;
+                    const auto root = instance.PositionNamespace;
+                    if ((instance.ArmatureDeformOffset & DualQuaternionBit) || root == InvalidOffset) continue;
                     const auto posed = buffers.PosedPositions.View(root);
                     for (const auto v : mesh.vertices()) {
                         const auto position = test::Position(mesh, v);

@@ -989,13 +989,13 @@ MeshContent ContentOf(const state::Registry &r, uint32_t store_id) {
             m.Joints.push_back(deform.Joints);
             m.Weights.push_back(deform.Weights);
         }
-        if (!record.MorphBlocksReady) continue;
+        if (!record.MorphTargetCount) continue;
         for (uint32_t t = 0; t < record.MorphTargetCount; ++t) {
             const auto &delta = arenas.Morph.Get(record.Morph, *v, t, record.MorphTargetCount);
             m.MorphDeltas.insert(m.MorphDeltas.end(), {delta.PositionDelta, delta.NormalDelta});
         }
     }
-    if (record.MorphBlocksReady) m.MorphWeights = record.DefaultMorphWeights;
+    if (record.MorphTargetCount) m.MorphWeights = record.DefaultMorphWeights;
     return m;
 }
 

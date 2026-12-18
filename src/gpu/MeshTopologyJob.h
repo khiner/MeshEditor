@@ -4,6 +4,7 @@
 #include "gpu/ElementLayers.h"
 #include "gpu/ElementWork.h"
 #include "gpu/MeshTopologyOp.h"
+#include "gpu/MorphTargetVertex.h"
 #include "gpu/NamedAttributeRef.h"
 #include "gpu/SurfacePose.h"
 
@@ -16,6 +17,7 @@ GPU_CONSTANT uint32_t NoTopologyOutputs = 0xffffu;
 struct RefinePointsJob {
     SlotOffset Weights, Input, Output, Table, InputTable;
     uint32_t Count;
+    ShapeDestination Shape DEFAULT();
 };
 
 struct MeshTopologyJob {

@@ -272,12 +272,12 @@ MeshTopologyJob TopologyJob(const MeshStore &meshes, const MeshTopologyTask &tas
         .SourceLayers = src.CornerAttributes | src.VertexAttributes << 16u,
         .Simplify = task.Simplify,
         .SelectionElement = task.SelectionElement,
-        .SkinGroups = src.SkinGroups,
+        .SkinGroups = src.StoredSkinGroups(),
         .HasVertexPrimitives = uint32_t(src.VertexPrimitivesReady),
         .CornerAttributes = src.CornerAttributes,
         .VertexAttributes = src.VertexAttributes,
         .ListOffset = OffsetOrInvalid(list),
-        .MorphTargetCount = src.MorphBlocksReady ? src.MorphTargetCount : 0u,
+        .MorphTargetCount = src.StoredTargets(),
         .CollapseCount = collapse_count,
         .CollapseVertices = collapse_vertices,
         .BaseVertexCount = task.BaseVertexCount,
@@ -1126,6 +1126,7 @@ void MeshTopologyEdit::PublishAll(state::Registry &r, std::span<MeshTopologyEdit
         auto &job = plan.JobOf();
         edit->SourceTriangles = chain.Scratch.Allocate(edit->AddedTriangleCount);
         job.DstTriangleSources = {chain.Scratch.Buffer.Slot, edit->SourceTriangles.Offset};
+        if (edit->Stencil && (edit->Stencil->Control.Span || edit->Stencil->Control.PreviewLayer != InvalidOffset)) meshes.UseCageDeform(edit->StoreId);
         plan.NewVertices = meshes.InsertElements(edit->StoreId, D::Vertex, edit->Output->NewCounts[0], &chain.Scratch);
         if (auto *stencil = edit->Stencil) {
             // Inputs use compact topology ordinals. Outputs retain the mesh's sparse handles.

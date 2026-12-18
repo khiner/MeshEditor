@@ -59,6 +59,7 @@ struct Mapping {
             for (const auto stream : {"points", "positions", "velocities", "accelerations", "angularVelocities"})
                 if (const auto a = AttributeOf(Owner, stream); a && !TimeSamples(*a).empty()) return true;
         }
+        if (Type == "BlendShape" && name.starts_with("inbetweens:")) return true;
         if (Imageable && (name == "visibility" || name == "extentsHint")) return true;
         if (name == "xformOpOrder" || std::ranges::contains(Ops, name)) return true;
         if (std::ranges::any_of(Lists, [&](Names names) { return std::ranges::contains(names, name); })) return true;

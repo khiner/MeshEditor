@@ -115,6 +115,7 @@ struct GpuBuffers {
     mtl::Buffer GpuInstanceSlots;
     BufferArena<mat4> ArmatureDeformBuffer{Ctx};
     BufferArena<float> MorphWeightBuffer{Ctx};
+    mtl::Buffer ActiveShapes{Ctx, 0};
     InstanceArena Instances;
     mtl::Buffer LightSources{Ctx, sizeof(LightSource)}, LightBindings{Ctx, sizeof(LightBinding)}, LightGroups{Ctx, 0};
     std::map<state::Entity, uint32_t> LightIndices;

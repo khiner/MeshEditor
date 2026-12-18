@@ -2,6 +2,7 @@
 
 #include "gpu/ConnectivityRef.h"
 #include "gpu/ElementWork.h"
+#include "gpu/MorphTargetVertex.h"
 #include "gpu/OpDriver.h"
 #include "gpu/Transform.h"
 
@@ -65,6 +66,7 @@ struct VertexPositionEditPushConstants {
     NamedAttributeRef Input DEFAULT(); // Read vec3 for Attribute and Place, a float for other modes or Factor without an attribute.
     NamedAttributeRef SecondInput DEFAULT();
     float SecondFactor DEFAULT();
+    ShapeDestination Shape DEFAULT();
 };
 
 // List live handles from Blocks before updating their positions from Positions.
@@ -74,6 +76,7 @@ struct EditedVerticesJob {
     SlotOffset VertexTable DEFAULT();
     uint32_t Count DEFAULT();
     uint32_t VertexSlot DEFAULT(InvalidSlot);
+    ShapeDestination Shape DEFAULT();
 };
 // Allocate one tile per vertex block for listing and per EditedVerticesTile handles for writing.
 GPU_CONSTANT uint32_t EditedVerticesTile = 256u;

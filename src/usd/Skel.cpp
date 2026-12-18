@@ -77,7 +77,7 @@ void ReadJointChannels(Prim animation, SceneSkeleton &skeleton, const Conversion
     else read.template operator()<Half3>(*scales, ChannelField::Scale, false, [&](const Half3 &s, std::vector<float> &out) { scale({float(s[0]), float(s[1]), float(s[2])}, out); });
 }
 
-void ReadBlendShapes(const Stage &stage, const SkinTarget &target, MeshRef mesh, uint32_t skeleton_index, const Conversion &C, SceneAnimation &animation, const std::function<void(std::string)> &problem) {
+void ReadBlendShapes(const Stage &stage, const SkinTarget &target, MeshRef mesh, std::set<uint32_t> &shaped, uint32_t skeleton_index, const Conversion &C, SceneAnimation &animation, const std::function<void(std::string)> &problem) {
     const auto &skeleton = animation.Skeletons[skeleton_index];
     auto names = Tokens(target.Target, "skel:blendShapes");
     const auto relationship = RelationshipOf(target.Target, "skel:blendShapeTargets");
@@ -85,29 +85,76 @@ void ReadBlendShapes(const Stage &stage, const SkinTarget &target, MeshRef mesh,
     if (names.empty() && paths.empty()) return;
     if (names.size() != paths.size()) return problem(std::format("The mesh {} names {} blend shapes and targets {}, so its blend shapes are left out", target.Path, names.size(), paths.size()));
     const auto count = uint32_t(names.size()), points = mesh.Points;
-    SceneBlendShapes shapes{.Mesh = mesh.Mesh, .Skeleton = skeleton_index, .Names = std::move(names), .Paths = paths, .Targets = {.TargetCount = count, .PositionDeltas = std::vector<vec3>(size_t(count) * points)}};
-    for (uint32_t s = 0; s < count; ++s) {
-        const auto shape = PrimAt(stage, paths[s]);
-        if (!shape || !IsSchema(*shape, "BlendShape")) {
-            problem(std::format("The blend shape target {} is no BlendShape prim, so it is left out", paths[s]));
-            continue;
+    SceneBlendShapes shapes{.Mesh = mesh.Mesh, .Skeleton = skeleton_index, .Node = mesh.Node, .Names = std::move(names), .Paths = paths};
+    auto &data = shapes.Targets;
+    // Geometry is shared. The binding's animation source and channel order belong to the object.
+    if (shaped.insert(mesh.Mesh).second) {
+        for (uint32_t s = 0; s < count; ++s) {
+            auto &family = data.Shapes.emplace_back();
+            family.Primary = {s + 1, s, shapes.Names[s]};
+            const auto shape = PrimAt(stage, paths[s]);
+            const auto invalid = [&](std::string_view name) { problem(std::format("Invalid blend shape {}.{} on {}", paths[s], name, target.Path)); };
+            if (!shape || !IsSchema(*shape, "BlendShape")) {
+                invalid("offsets");
+                continue;
+            }
+            const auto index_attr = AttributeOf(*shape, "pointIndices");
+            const bool indexed = index_attr && IsAuthored(*index_attr);
+            const auto indices = indexed ? GetArray<int32_t>(*index_attr) : std::nullopt;
+            if (indexed && (!indices || std::ranges::any_of(indices->Elements, [&](int32_t i) { return uint32_t(i) >= points; }))) {
+                invalid("pointIndices");
+                continue;
+            }
+            const auto n = indices && !indices->Elements.empty() ? indices->Elements.size() : size_t(points);
+            const auto read = [&](ShapeLayer &layer, const std::string &name) {
+                const auto offsets = GetArray<Float3>(*shape, name);
+                const auto normals = GetArray<Float3>(*shape, name == "offsets" ? "normalOffsets" : name + ":normalOffsets");
+                if (!offsets || offsets->Elements.size() != n || (normals && !normals->Elements.empty() && normals->Elements.size() != n)) {
+                    invalid(name);
+                    return false;
+                }
+                layer.Normals = normals && !normals->Elements.empty();
+                auto &sparse = data.Sparse.emplace_back();
+                sparse.Layer = layer.Layer;
+                if (indices) sparse.Indices.assign_range(indices->Elements);
+                sparse.Values.reserve(n);
+                const auto finite = [](vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+                for (size_t i = 0; i < n; ++i) {
+                    const auto &d = sparse.Values.emplace_back(C.Point(offsets->Elements[i]), layer.Normals ? C.Direction(normals->Elements[i]) : vec3{});
+                    if (!finite(d.PositionDelta) || !finite(d.NormalDelta)) {
+                        data.Sparse.pop_back();
+                        invalid(name);
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (!read(family.Primary, "offsets")) continue;
+            for (const auto &name : PropertyNames(*shape)) {
+                if (!name.starts_with("inbetweens:") || (name.ends_with(":normalOffsets") && name != "inbetweens:normalOffsets")) continue;
+                const auto attr = AttributeOf(*shape, name);
+                if (!attr) continue;
+                const auto meta = Metadata(*attr, "weight");
+                if (!meta || meta->Type != UsdStorageFloat || meta->Bytes.size() != sizeof(float)) {
+                    invalid(name);
+                    continue;
+                }
+                float w;
+                std::memcpy(&w, meta->Bytes.data(), sizeof(w));
+                if (!family.CanInsert(w)) {
+                    invalid(name);
+                    continue;
+                }
+                const auto l = count + data.TargetCount;
+                ShapeLayer layer{l + 1, l, name.substr(11), w};
+                if (read(layer, name)) {
+                    family.Inbetweens.push_back(std::move(layer));
+                    ++data.TargetCount;
+                }
+            }
+            std::ranges::sort(family.Inbetweens, {}, &ShapeLayer::Weight);
         }
-        const auto offsets = GetArray<Float3>(*shape, "offsets");
-        const auto normals = GetArray<Float3>(*shape, "normalOffsets");
-        const auto indices_attribute = AttributeOf(*shape, "pointIndices");
-        const auto indices = indices_attribute && IsAuthored(*indices_attribute) ? GetArray<int32_t>(*indices_attribute) : std::nullopt;
-        const auto n = indices ? indices->Elements.size() : size_t(points);
-        if (!offsets || offsets->Elements.size() != n || (normals && !normals->Elements.empty() && normals->Elements.size() != n) || (indices && std::ranges::any_of(indices->Elements, [&](int32_t i) { return i < 0 || uint32_t(i) >= points; }))) {
-            problem(std::format("The blend shape {} has offsets that do not match its points, so it is left out", paths[s]));
-            continue;
-        }
-        const bool with_normals = normals && !normals->Elements.empty();
-        if (with_normals && shapes.Targets.NormalDeltas.empty()) shapes.Targets.NormalDeltas.resize(size_t(count) * points);
-        for (size_t i = 0; i < n; ++i) {
-            const auto at = size_t(s) * points + (indices ? uint32_t(indices->Elements[i]) : i);
-            shapes.Targets.PositionDeltas[at] = C.Point(offsets->Elements[i]);
-            if (with_normals) shapes.Targets.NormalDeltas[at] = C.Direction(normals->Elements[i]);
-        }
+        data.TargetCount += count;
     }
     // Map blend weights by name with zero for missing shapes.
     shapes.Targets.DefaultWeights.assign(count, 0.f);
@@ -118,7 +165,7 @@ void ReadBlendShapes(const Stage &stage, const SkinTarget &target, MeshRef mesh,
         const auto shape_of = JointMap(shapes.Names, weighed);
         const auto weights_at = [&](Time t, std::vector<float> &out) {
             const auto weights = GetArray<float>(*weights_attribute, t);
-            if (!weights || weights->Elements.size() != weighed.size()) return false;
+            if (!weights || weights->Elements.size() != weighed.size() || !std::ranges::all_of(weights->Elements, [](float v) { return std::isfinite(v); })) return false;
             for (const auto a : shape_of) out.push_back(a < 0 ? 0.f : weights->Elements[a]);
             return true;
         };
@@ -229,16 +276,17 @@ void ReadSkins(const Stage &stage, std::span<const SkeletonBinding> bindings, co
         uint32_t Skin;
         Array<int32_t> Indices;
         Array<float> Weights;
+        std::optional<Array<int32_t>> IndexMap, WeightMap;
         uint32_t Influences;
-        bool Constant;
-        std::vector<int32_t> JointMap; // Skeleton index per target joint, empty for matching orders.
         uint32_t JointCount, Points;
-        bool Unmapped{false}; // Influence references a missing joint.
+        std::string_view Path;
+        bool Unmapped{}, Repaired{};
     };
     std::vector<Job> jobs;
     std::set<std::string, std::less<>> skinned;
     std::map<std::string_view, uint32_t> skeleton_by_path;
     for (uint32_t s = 0; s < animation.Skeletons.size(); ++s) skeleton_by_path.emplace(animation.Skeletons[s].Path, s);
+    std::set<uint32_t> meshes, shaped;
     for (const auto &binding : bindings) {
         const auto found = skeleton_by_path.find(binding.Path);
         if (found == skeleton_by_path.end()) continue;
@@ -246,24 +294,35 @@ void ReadSkins(const Stage &stage, std::span<const SkeletonBinding> bindings, co
         for (const auto &target : binding.Targets) {
             if (!skinned.insert(target.Path).second) continue;
             const auto mesh = mesh_of(target.Path);
-            const auto primvars = PrimvarsOf(std::span{&target.Target, 1u});
+            const auto &primvars = target.SkinPrimvars;
             const auto indices = std::ranges::find(primvars, std::string_view{"skel:jointIndices"}, &Primvar::Name), weights = std::ranges::find(primvars, std::string_view{"skel:jointWeights"}, &Primvar::Name);
+            if ((indices == primvars.end()) != (weights == primvars.end())) problem(std::format("Incomplete joint influences on {}", target.Path));
             if (indices != primvars.end() && weights != primvars.end()) {
                 auto index_array = GetArray<int32_t>(indices->Value);
                 auto weight_array = GetArray<float>(weights->Value);
                 const auto influences = std::max(indices->ElementSize, 1u);
                 const bool constant = indices->Interpolation == "constant";
                 const size_t expected = constant ? influences : size_t(mesh ? mesh->Points : 0u) * influences;
+                auto index_map = indices->Indices ? GetArray<int32_t>(*indices->Indices) : std::nullopt;
+                auto weight_map = weights->Indices ? GetArray<int32_t>(*weights->Indices) : std::nullopt;
+                const auto valid = [&](const auto &values, const auto &map) {
+                    if (!values) return false;
+                    const size_t n = values->Elements.size();
+                    if (!map) return n == expected;
+                    return n % influences == 0 && map->Elements.size() == expected / influences &&
+                        std::ranges::all_of(map->Elements, [&](int32_t j) { return j >= 0 && size_t(j) < n / influences; });
+                };
                 if (!mesh) {
                     problem(std::format("{} prims are left out of skinning", TypeName(target.Target)));
-                } else if (!index_array || !weight_array || indices->Interpolation != weights->Interpolation || weights->ElementSize != indices->ElementSize || (!constant && indices->Interpolation != "vertex") || index_array->Elements.size() != expected || weight_array->Elements.size() != expected) {
+                } else if ((target.Joints && target.Joints->empty()) || indices->Interpolation != weights->Interpolation || weights->ElementSize != indices->ElementSize || (!constant && indices->Interpolation != "vertex") || !valid(index_array, index_map) || !valid(weight_array, weight_map)) {
                     problem(std::format("The skinned mesh {} has joint influences that do not match its points, so it is not skinned", target.Path));
                 } else {
-                    if (TokenOf(target.Target, "primvars:skel:skinningMethod", "classicLinear") == "dualQuaternion") problem("Dual quaternion skinning imports as linear skinning");
+                    const auto method_attr = std::ranges::find(primvars, "skel:skinningMethod", &Primvar::Name);
+                    const auto method = method_attr == primvars.end() ? std::string{"classicLinear"} : Get<Token>(method_attr->Value).value_or(Token{"classicLinear"}).Text;
+                    if (method != "classicLinear" && method != "dualQuaternion") problem(std::format("Unknown skinning method {} on {}, using linear", method, target.Path));
                     const auto joint_count = uint32_t(target.Joints ? target.Joints->size() : skeleton.Joints.size());
-                    // Use the first gprim's influences on shared meshes.
-                    if (std::ranges::none_of(animation.Skins, [&](const SceneSkin &skin) { return skin.Mesh == mesh->Mesh; })) {
-                        jobs.push_back({uint32_t(animation.Skins.size()), std::move(*index_array), std::move(*weight_array), influences, constant, target.JointMap, joint_count, mesh->Points});
+                    if (meshes.insert(mesh->Mesh).second) {
+                        jobs.push_back({uint32_t(animation.Skins.size()), std::move(*index_array), std::move(*weight_array), std::move(index_map), std::move(weight_map), influences, joint_count, constant ? 1u : mesh->Points, target.Path});
                     }
                     // Avoid inversion rounding by using preserved inverse bind matrices.
                     const auto inverse_binds = GetArray<Matrix4d>(target.Target, "mesheditor:inverseBindMatrices");
@@ -271,29 +330,46 @@ void ReadSkins(const Stage &stage, std::span<const SkeletonBinding> bindings, co
                         .Mesh = mesh->Mesh,
                         .Node = mesh->Node,
                         .Skeleton = found->second,
-                        .GeomBind = C.Transform(std::bit_cast<Matrix4>(target.GeomBind.Rows)),
+                        .GeomBind = C.Transform(std::bit_cast<Matrix4>(Get<Matrix4d>(target.Target, "mesheditor:geometryBind").value_or(target.GeomBind).Rows)),
+                        .DualQuaternion = method == "dualQuaternion",
                         .Joints = target.JointMap,
                         .InverseBinds = inverse_binds && inverse_binds->Elements.size() == joint_count ? inverse_binds->Elements | std::views::transform([&](const Matrix4d &m) { return C.Transform(std::bit_cast<Matrix4>(m.Rows)); }) | std::ranges::to<std::vector>() : std::vector<Matrix4>{},
                     });
                 }
             }
-            if (mesh && std::ranges::none_of(animation.BlendShapes, [&](const SceneBlendShapes &shapes) { return shapes.Mesh == mesh->Mesh; })) ReadBlendShapes(stage, target, *mesh, found->second, C, animation, problem);
+            if (mesh) ReadBlendShapes(stage, target, *mesh, shaped, found->second, C, animation, problem);
         }
     }
-    // Preserve influence order and repeat constant influences at every point.
+    for (uint32_t i = 0; i < animation.Skins.size(); ++i) {
+        auto &skin = animation.Skins[i];
+        auto &list = animation.Skeletons[skin.Skeleton].SkinSlots;
+        const auto at = std::ranges::find_if(list, [&](auto j) {
+            const auto &other = animation.Skins[j];
+            return other.GeomBind == skin.GeomBind && other.Joints == skin.Joints && other.InverseBinds == skin.InverseBinds;
+        });
+        skin.Slot = uint32_t(at - list.begin());
+        if (at == list.end()) list.push_back(i);
+    }
+    // Keep constant influences compact until creating editable vertex layers.
     ParallelFor(uint32_t(jobs.size()), [&](uint32_t i) {
         auto &job = jobs[i];
-        auto &deform = animation.Skins[job.Skin].Deform;
+        auto &skin = animation.Skins[job.Skin];
+        auto &deform = skin.Deform;
         deform.Groups = (job.Influences + 3u) / 4u;
         deform.Joints.assign(size_t(job.Points) * deform.Groups, uvec4{0});
         deform.Weights.assign(size_t(job.Points) * deform.Groups, vec4{0});
         for (uint32_t p = 0; p < job.Points; ++p) {
-            const size_t from = job.Constant ? 0u : size_t(p) * job.Influences, to = size_t(p) * deform.Groups;
+            const auto from = [&](const auto &map) { return (map ? size_t(map->Elements[p]) : p) * job.Influences; };
+            const auto ji = from(job.IndexMap), wi = from(job.WeightMap), to = size_t(p) * deform.Groups;
             uint32_t n = 0;
             for (uint32_t k = 0; k < job.Influences; ++k) {
-                const auto joint = job.Indices.Elements[from + k];
-                const auto weight = job.Weights.Elements[from + k];
-                if (SkeletonJoint(joint, job.JointCount, job.JointMap) >= 0) {
+                const auto joint = job.Indices.Elements[ji + k];
+                const auto weight = job.Weights.Elements[wi + k];
+                if (!std::isfinite(weight) || weight < -std::numeric_limits<float>::epsilon()) {
+                    job.Repaired = true;
+                    continue;
+                }
+                if (SkeletonJoint(joint, job.JointCount, skin.Joints) >= 0) {
                     deform.Joints[to + n / 4u][n % 4u] = uint32_t(joint);
                     deform.Weights[to + n / 4u][n % 4u] = weight;
                     ++n;
@@ -301,11 +377,17 @@ void ReadSkins(const Stage &stage, std::span<const SkeletonBinding> bindings, co
                     job.Unmapped |= weight != 0.f;
                 }
             }
-            NormalizeWeights(std::span{deform.Weights}.subspan(to, deform.Groups));
+            const auto point = std::span{deform.Weights}.subspan(to, deform.Groups);
+            const float scale = WeightScale(point);
+            if (scale != 1) {
+                job.Repaired = true;
+                for (auto &w : point) w *= scale;
+            }
         }
     });
     for (const auto &job : jobs) {
-        if (job.Unmapped) problem("Weights on joints a skinned mesh's skeleton lacks are left out");
+        if (job.Unmapped) problem(std::format("Weights on missing joints of {} are left out", job.Path));
+        if (job.Repaired) problem(std::format("Invalid or unnormalized weights on {} were repaired", job.Path));
     }
 }
 } // namespace usd

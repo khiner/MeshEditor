@@ -7,8 +7,8 @@
 // Exclude derived caches to avoid nondeterministic map order.
 // Use static because zpp::bits locates serialize by argument-dependent lookup, which skips anonymous namespaces.
 
-static constexpr auto serialize(auto &archive, const ArmatureBone &b) { return archive(b.Id, b.ParentBoneId, b.JointNodeIndex, b.Name, b.RestLocal); }
-static constexpr auto serialize(auto &archive, ArmatureBone &b) { return archive(b.Id, b.ParentBoneId, b.JointNodeIndex, b.Name, b.RestLocal); }
+static constexpr auto serialize(auto &archive, const ArmatureBone &b) { return archive(b.Id, b.ParentBoneId, b.JointNodeIndex, b.Name, b.RestLocal, b.Bind); }
+static constexpr auto serialize(auto &archive, ArmatureBone &b) { return archive(b.Id, b.ParentBoneId, b.JointNodeIndex, b.Name, b.RestLocal, b.Bind); }
 
 static constexpr auto serialize(auto &archive, const Armature &a) { return archive(a.Version, a.NextBoneId, a.Bones, a.Skins); }
 static constexpr auto serialize(auto &archive, Armature &a) {
@@ -26,7 +26,7 @@ namespace snapshot::detail {
 template<> Armature CopyNative(const Armature &source) {
     Armature result{.Version = source.Version, .NextBoneId = source.NextBoneId, .Skins = source.Skins};
     result.Bones.reserve(source.Bones.size());
-    for (const auto &b : source.Bones) result.Bones.push_back({b.Id, b.ParentBoneId, b.JointNodeIndex, b.Name, b.RestLocal});
+    for (const auto &b : source.Bones) result.Bones.push_back({b.Id, b.ParentBoneId, b.JointNodeIndex, b.Name, b.RestLocal, b.Bind});
     return result;
 }
 template<> void PrepareNative(Armature &value) { value.RebuildCaches(); }

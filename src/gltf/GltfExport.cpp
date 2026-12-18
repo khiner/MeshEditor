@@ -1,6 +1,7 @@
 #include "GltfConvert.h"
 #include "GltfScene.h"
 #include "MaterialTable.h"
+#include "SortUnique.h"
 #include "TransformExport.h"
 #include "project/Assets.h"
 #include "render/LightComponents.h"
@@ -146,6 +147,86 @@ template<class T> T RestOf(const state::Registry &r, state::Entity e, T record) 
     return record;
 }
 template<class T> T RestOf(const state::Registry &r, state::Entity e) { return RestOf(r, e, r.get<const T>(e)); }
+
+std::vector<float> LayerWeights(const MeshStore::Record &record, std::span<const float> values) {
+    std::vector<float> result(record.MorphTargetCount);
+    ResolveShapes(record.Shapes, values, [&](auto l, float w) { result[l] = w; });
+    return result;
+}
+
+// A logical cubic is cubic on each side of a knot. Split at every crossing, including return crossings after overshoot.
+AnimationChannel LayerTrack(std::span<const BlendShape> shapes, uint32_t count, const AnimationChannel &source) {
+    const auto width = source.Target.Count;
+    const bool cubic = source.Interp == AnimationInterpolation::CubicSpline;
+    AnimationChannel out{.Target = {source.Target.Component, 0, uint16_t(count)}, .Interp = source.Interp, .Times = source.Times};
+    for (size_t k = 1; source.Interp != AnimationInterpolation::Step && k < source.Times.size(); ++k) {
+        const double start = source.Times[k - 1], dt = source.Times[k] - start;
+        if (dt <= 0) continue;
+        for (uint32_t j = 0; j < width; ++j) {
+            const auto &shape = shapes[j];
+            if (shape.Inbetweens.empty()) continue;
+            const auto i0 = source.ValueOffset(k - 1) + j, i1 = source.ValueOffset(k) + j;
+            const double p = source.Values[i0], diff = source.Values[i1] - p;
+            const double v = cubic ? source.Values[i0 + width] * dt : diff, u = cubic ? source.Values[i1 - width] * dt : diff;
+            const double a = cubic ? v + u - 2 * diff : 0, b = cubic ? 3 * diff - 2 * v - u : 0;
+            const auto eval = [&](double t) { return ((a * t + b) * t + v) * t + p; };
+            std::array<double, 4> cuts{0, 1};
+            size_t n = 2;
+            const auto cut = [&](double t) {
+                if (t > 0 && t < 1) cuts[n++] = t;
+            };
+            if (a != 0 && b * b >= 3 * a * v) {
+                const auto d = std::sqrt(b * b - 3 * a * v);
+                cut((-b - d) / (3 * a));
+                cut((-b + d) / (3 * a));
+            } else if (a == 0 && b != 0) cut(-v / (2 * b));
+            std::sort(cuts.begin(), cuts.begin() + n);
+            const auto split = [&](double w) {
+                for (size_t i = 1; i < n; ++i) {
+                    double l = cuts[i - 1], h = cuts[i], lo = eval(l), hi = eval(h);
+                    if (w < std::min(lo, hi) || w > std::max(lo, hi) || lo == hi) continue;
+                    if (!cubic) l = (w - p) / diff;
+                    else
+                        for (int step = 0; step < 45; ++step) {
+                            const auto mid = (l + h) * .5;
+                            if ((eval(mid) < w) == (lo < hi)) l = mid;
+                            else h = mid;
+                        }
+                    const float time = float(start + l * dt);
+                    if (time > float(start) && time < float(start + dt)) out.Times.push_back(time);
+                }
+            };
+            if (shape.Inbetweens.front().Weight < 0) split(0);
+            if (shape.Inbetweens.back().Weight > 1) split(1);
+            for (const auto &layer : shape.Inbetweens) split(layer.Weight);
+        }
+    }
+    SortUnique(out.Times);
+    out.Values.resize(out.Times.size() * (cubic ? 3 : 1) * count);
+    std::vector<float> values(width);
+    const auto sample = [&](double seconds, std::span<float> weights) {
+        animation::EvaluateChannel(source, seconds, values);
+        std::ranges::fill(weights, 0.f);
+        ResolveShapes(shapes, values, [&](auto l, float w) { weights[l] = w; });
+    };
+    for (size_t k = 0; k < out.Times.size(); ++k) sample(out.Times[k], std::span{out.Values}.subspan(out.ValueOffset(k), count));
+    if (cubic) {
+        // Recover independent endpoint derivatives from the two interior samples of each cubic segment.
+        std::vector<float> x(count), y(count);
+        for (size_t k = 1; k < out.Times.size(); ++k) {
+            const double t = out.Times[k - 1], dt = out.Times[k] - t;
+            sample(t + dt / 3, x);
+            sample(t + 2 * dt / 3, y);
+            for (size_t i = 0; i < count; ++i) {
+                const auto a = out.ValueOffset(k - 1) + i, b = out.ValueOffset(k) + i;
+                const double p = out.Values[a], q = out.Values[b];
+                out.Values[a + count] = float((-11 * p + 18 * x[i] - 9 * y[i] + 2 * q) / (2 * dt));
+                out.Values[b - count] = float((11 * q - 18 * y[i] + 9 * x[i] - 2 * p) / (2 * dt));
+            }
+        }
+    }
+    return out;
+}
 
 // Use far-field candela for a bulb and on-axis illuminance for a sun.
 float PunctualIntensity(const SceneLight &l) {
@@ -394,7 +475,11 @@ std::optional<std::string> BakeConflict(const state::Registry &r, state::Entity 
     return {};
 }
 
-std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, const state::Registry &r, SaveOptions options) {
+static std::expected<void, std::string> WriteGltf(const std::filesystem::path &path, const state::Registry &r, SaveOptions options, const SurfaceInputs &surfaces) {
+    const auto mesh_of = [&](state::Entity e) {
+        const auto it = surfaces.find(e);
+        return it == surfaces.end() ? GetMesh(r, e) : Mesh{r.Resources.get<const MeshStore>(), it->second};
+    };
     const profile::CpuScope scope{"SaveGltf"};
     const auto authored = [&](state::Entity e) {
         if (r.all_of<TransformStack>(e)) return ToTransform(*LocalAffine(r, e, LocalPose::Authored));
@@ -428,13 +513,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     for (const auto e : r.view<const EvaluatedMesh>()) {
         if (!mesh_entity_to_index.contains(e)) mesh_entity_to_index[e] = mesh_count++;
     }
-    std::map<state::Entity, state::Entity> previews;
     for (const auto [mesh, owned] : r.view<const graph::GraphOwnedMesh>().each()) {
-        const auto *placements = r.try_get<const graph::GraphPlacements>(mesh);
-        if (placements && placements->SurfacePreview) {
-            previews.emplace(mesh, owned.MeshEntity);
-            continue;
-        }
+        if (SurfaceMesh(r, mesh) != mesh) continue;
         if (r.valid(owned.MeshEntity) && !mesh_entity_to_index.contains(owned.MeshEntity)) mesh_entity_to_index[owned.MeshEntity] = mesh_count++;
     }
 
@@ -446,12 +526,11 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     for (const auto &[entity, idx] : mesh_entity_to_index) {
         auto &g = mesh_groups[idx];
         const auto *layout = r.try_get<const MeshSourceLayout>(entity);
-        const auto mesh = GetMesh(r, entity);
+        const auto mesh = mesh_of(entity);
         const auto k = mesh.FaceCount() ? MeshKind::Triangles : mesh.EdgeCount() ? MeshKind::Lines :
                                                                                    MeshKind::Points;
         if (k == MeshKind::Triangles) {
-            const auto preview = previews.find(entity);
-            g.Triangles.push_back(preview == previews.end() ? entity : preview->second);
+            g.Triangles.push_back(surfaces.contains(entity) ? entity : SurfaceMesh(r, entity));
             if (r.Resources.get<const MeshStore>().Get(mesh.GetStoreId()).SkinGroups && graph::TerminalSurface(r, entity) != state::Null)
                 std::println(stderr, "Warning: glTF applies skinning to the refined vertices. Bends may differ from skinning the subdivision cage.");
         } else if (k == MeshKind::Lines) g.Lines.push_back(entity);
@@ -549,7 +628,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     const auto e = r.BlockEntity(block, k, p);
                     if (parent == InvalidOffset) continue;
                     if (node.At != InvalidOffset) {
-                        if (const auto *geometry = r.try_get<const ObjectGeometry>(node.Source); geometry && previews.contains(geometry->Entity)) continue;
+                        if (const auto *geometry = r.try_get<const ObjectGeometry>(node.Source); geometry && SurfaceMesh(r, geometry->Entity) != geometry->Entity) continue;
                         nodes.push_back({.Entity = e, .Parent = parent, .Placed = &node});
                     } else if (r.all_of<BoneIndex>(e) || (r.all_of<ObjectKind>(e) && r.all_of<Transform>(e) && !r.all_of<SubElementOf>(e))) {
                         nodes.push_back({.Entity = e, .Instances = {e}, .Parent = parent});
@@ -1128,7 +1207,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     for (const auto &group : mesh_groups) {
         for (const auto entity : group.Triangles) {
             const auto baked = [&](uint32_t index) { return std::ranges::any_of(options.Baked, [&](const graph::BakedMaterial &b) { return b.Mesh == entity && r.get<const Material>(b.Material).Index == index; }); };
-            for (const auto index : arenas.PrimitiveMaterials.Get(meshes.Get(GetMesh(r, entity).GetStoreId()).PrimitiveMaterials)) {
+            for (const auto index : arenas.PrimitiveMaterials.Get(meshes.Get(mesh_of(entity).GetStoreId()).PrimitiveMaterials)) {
                 if (index < material_count && !baked(index)) exported[index] = true;
             }
             if (const auto *variant_mappings = r.try_get<const MaterialVariantMappings>(entity)) {
@@ -1141,7 +1220,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         }
         for (const auto *entities : {&group.Lines, &group.Points}) {
             for (const auto entity : *entities) {
-                for (const auto index : arenas.PrimitiveMaterials.Get(meshes.Get(GetMesh(r, entity).GetStoreId()).PrimitiveMaterials)) {
+                for (const auto index : arenas.PrimitiveMaterials.Get(meshes.Get(mesh_of(entity).GetStoreId()).PrimitiveMaterials)) {
                     if (index < material_count) exported[index] = true;
                 }
             }
@@ -1330,10 +1409,33 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                                 if (!arm || index >= arm->Bones.size()) break;
                                 ConvertBoneChannel(bone.emplace(source), arm->Bones[index].RestLocal, false);
                             }
-                            const bool weights = source.Target.Component == state::Key<MorphWeightRange>();
+                            if (source.Target.Component == state::Key<MorphWeightRange>()) {
+                                const auto &mesh = RecordOf(r, r.get<const ObjectGeometry>(entity).Entity);
+                                const auto first = source.Target.Offset / sizeof(float);
+                                if (first + source.Target.Count > mesh.Shapes.size()) continue;
+                                if (source.Target.Count == mesh.Shapes.size()) {
+                                    target = fastgltf::AnimationChannel{.samplerIndex = 0, .nodeIndex = node, .path = fastgltf::AnimationPath::Weights};
+                                    if (mesh.MorphTargetCount == mesh.Shapes.size()) break;
+                                    push_channel(clip.Animation, std::move(*target), LayerTrack(mesh.Shapes, mesh.MorphTargetCount, source));
+                                } else {
+                                    const auto &shape = mesh.Shapes[first];
+                                    if (shape.Inbetweens.empty()) {
+                                        target = pointer_channel(*row, node, shape.Primary.Layer);
+                                        break;
+                                    }
+                                    // Evaluate just this family, then address its layers in the exported mesh.
+                                    auto local = shape;
+                                    uint32_t n = 0;
+                                    local.EachLayer([&](auto &l) { l.Layer = n++; });
+                                    const auto track = LayerTrack({&local, 1}, n, source);
+                                    uses_animation_pointer = true;
+                                    n = 0;
+                                    shape.EachLayer([&](const auto &l) { push_channel(clip.Animation, pointer_channel(*row, node, l.Layer), WeightComponent(track, n++)); });
+                                }
+                                continue;
+                            }
                             if (source.Target.Component == state::Key<Visibility>()) target = pointer_channel(*row, node);
-                            else if (weights && source.Target.Count == 1 && r.get<const MorphWeightRange>(entity).Weights.Count > 1) target = pointer_channel(*row, node, source.Target.Offset / sizeof(float));
-                            else target = fastgltf::AnimationChannel{.samplerIndex = 0, .nodeIndex = node, .path = weights ? fastgltf::AnimationPath::Weights : gltf::NodePath(*row)};
+                            else target = fastgltf::AnimationChannel{.samplerIndex = 0, .nodeIndex = node, .path = gltf::NodePath(*row)};
                             break;
                         }
                         case gltf::PointerSpace::Material:
@@ -1371,14 +1473,14 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     for (const auto &group : mesh_groups) {
         for (const auto entity : group.Triangles) {
             read_of.emplace(entity, uint32_t(triangle_ids.size()));
-            const auto mesh = GetMesh(r, entity);
+            const auto mesh = mesh_of(entity);
             triangle_ids.push_back(mesh.GetStoreId());
             triangle_faces.push_back(HandleList(mesh.faces()));
         }
         for (const auto *entities : {&group.Lines, &group.Points}) {
             for (const auto entity : *entities) {
                 read_of.emplace(entity, uint32_t(loose_ids.size()));
-                const auto mesh = GetMesh(r, entity);
+                const auto mesh = mesh_of(entity);
                 loose_ids.push_back(mesh.GetStoreId());
                 loose_edges.push_back(HandleList(mesh.edges()));
                 loose_vertices.push_back(meshes.Get(mesh.GetStoreId()).HasAuthoredNormals ? HandleList(mesh.vertices()) : std::vector<uint32_t>{});
@@ -1424,7 +1526,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         };
 
         for (const auto entity : group.Triangles) {
-            const auto &mesh = GetMesh(r, entity);
+            const auto &mesh = mesh_of(entity);
             const auto store_id = mesh.GetStoreId();
             const auto &record = meshes.Get(store_id);
             const auto total_vcount = mesh.VertexCount();
@@ -1514,8 +1616,8 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 }
             }
 
-            const uint32_t skin_groups = total_vcount > 0 ? record.SkinGroups : 0u;
-            const uint32_t target_count = record.MorphBlocksReady && total_vcount > 0 ? record.MorphTargetCount : 0u;
+            const uint32_t skin_groups = total_vcount > 0 ? record.StoredSkinGroups() : 0u;
+            const uint32_t target_count = total_vcount > 0 ? record.StoredTargets() : 0u;
             // A nonzero delta implies source data because CreateMesh zero-fills missing normal deltas.
             bool has_normal_deltas = false;
             for (uint32_t t = 0; t < target_count && !has_normal_deltas; ++t) {
@@ -1523,7 +1625,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                     has_normal_deltas = arenas.Morph.Get(record.Morph, vertex_handles[i], t, target_count).NormalDelta != vec3{0};
                 }
             }
-            const bool has_tangent_deltas = !layout.MorphTangentDeltas.empty();
+            const bool has_tangent_deltas = !layout.MorphTangentDeltas.empty() && layout.MorphTangentDeltas.size() == size_t(total_vcount) * target_count;
 
             uint32_t any_flags = 0;
             for (const auto f : layout.AttributeFlags) any_flags |= f;
@@ -1691,7 +1793,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
                 });
             }
 
-            const auto &dw = meshes.Get(store_id).DefaultMorphWeights;
+            const auto dw = LayerWeights(record, record.DefaultMorphWeights);
             if (!dw.empty()) {
                 default_weights.reserve(dw.size());
                 for (const auto w : dw) default_weights.emplace_back(w);
@@ -1701,7 +1803,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         for (const auto *entities : {&group.Lines, &group.Points}) {
             const bool lines = entities == &group.Lines;
             for (const auto entity : *entities) {
-                const auto &mesh = GetMesh(r, entity);
+                const auto &mesh = mesh_of(entity);
                 const auto read = read_of.at(entity);
                 const auto &positions = loose_positions[read];
                 if (positions.empty() || (lines && mesh.EdgeCount() == 0)) continue;
@@ -1790,6 +1892,11 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             }
             const auto ibm = [&]() -> fastgltf::optional<size_t> {
                 if (skin.InverseBindMatrices.empty()) return {};
+                if (skin.GeometryBind != I4) {
+                    auto matrices = skin.InverseBindMatrices;
+                    for (auto &m : matrices) m = m * skin.GeometryBind;
+                    return AddDataAccessor(std::span<const mat4>(matrices));
+                }
                 return AddDataAccessor(std::span<const mat4>(skin.InverseBindMatrices));
             }();
             skin_remap[{binding.Object, binding.Slot}] = asset.skins.size();
@@ -1975,6 +2082,7 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
         if (const auto cit = camera_entity_to_index.find(entity); cit != camera_entity_to_index.end()) camera_index = cit->second;
         if (const auto lit = light_entity_to_index.find(entity); lit != light_entity_to_index.end()) light_index = lit->second;
         if (const auto *am = r.try_get<const ArmatureModifier>(entity)) {
+            if (am->DualQuaternion) std::println(stderr, "Warning: glTF uses linear skinning for '{}'.", GetName(r, entity));
             if (const auto *arm = r.try_get<const Armature>(am->ArmatureEntity); arm && am->SkinSlot < arm->Skins.size()) {
                 if (const auto sit = skin_remap.find({am->ArmatureObjectEntity, am->SkinSlot}); sit != skin_remap.end()) skin_index = sit->second;
             }
@@ -2199,6 +2307,19 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
             .audioRigidBody = audio_rigid_body,
             .name = node_name(entity),
         });
+        if (mesh_index && r.all_of<MorphWeightRange, ObjectGeometry>(entity)) {
+            const auto &record = RecordOf(r, r.get<const ObjectGeometry>(entity).Entity);
+            auto defaults = record.DefaultMorphWeights;
+            if (animation::ReadField(r, entity, animation::WeightsTarget(r, entity), defaults)) {
+                if (const auto *clips = r.try_get<const AnimationClips>(entity))
+                    for (const auto &clip : clips->Clips)
+                        for (const auto &ch : clip.Channels)
+                            if (ch.Target.Component == state::Key<MorphWeightRange>() && ch.Target.Offset / sizeof(float) + ch.Rest.size() <= defaults.size())
+                                std::ranges::copy(ch.Rest, defaults.begin() + ch.Target.Offset / sizeof(float));
+                if (defaults != record.DefaultMorphWeights || record.Shapes.size() != record.MorphTargetCount)
+                    asset.nodes.back().weights.assign_range(LayerWeights(record, defaults));
+            }
+        }
     }
 
     for (const auto se : image_light_scenes) {
@@ -2288,4 +2409,23 @@ std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, con
     return {};
 }
 
+std::expected<void, std::string> SaveGltf(const std::filesystem::path &path, state::Registry &r, SaveOptions options) {
+    std::vector<state::Entity> meshes;
+    for (const auto e : r.view<const EvaluatedMesh>())
+        if (RecordOf(r, SurfaceMesh(r, e)).CageDeform) meshes.push_back(e);
+    if (meshes.empty()) return WriteGltf(path, r, options, {});
+    std::expected<void, std::string> result;
+    FrameReader{r, meshes}.Read(r.get<const TimelinePlayback>(state::Document).CurrentFrame, [&](std::span<const uint32_t> ids) {
+        SurfaceInputs surfaces;
+        for (const auto &[e, id] : std::views::zip(meshes, ids)) {
+            if (!MatchesSurface(r, e, id)) {
+                result = std::unexpected{"Could not refine the animated control mesh"};
+                return;
+            }
+            surfaces.emplace(e, id);
+        }
+        result = WriteGltf(path, r, options, surfaces);
+    });
+    return result;
+}
 } // namespace gltf

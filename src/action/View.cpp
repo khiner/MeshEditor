@@ -306,7 +306,8 @@ void Apply(state::Registry &r, const Action &action) {
                         }
                         const auto node = nodes::AppendNode(r, mesh_entity, graph::KindOf<graph::TransformElements>);
                         if (node == state::Null) return;
-                        r.replace<graph::TransformElements>(node, a.Delta, pivot.P, *WorldTransformOf(r, primary->second));
+                        const auto &target = r.get<const ShapeTarget>(state::Document);
+                        r.replace<graph::TransformElements>(node, a.Delta, pivot.P, *WorldTransformOf(r, primary->second), vec3{}, false, target.Mesh == mesh_entity ? target.Id : 0u);
                         r.emplace<graph::StagedNode>(node);
                     }
                 }

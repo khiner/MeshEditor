@@ -26,9 +26,7 @@ kernel void PosePrepassKernel(
         float3 pos;
         float3 morph_normal_delta = 0.f;
         const auto deform = [&](DrawData data,float3 point) {
-            float3 normal = 0.f;
-            ApplyMorphDeform(scene,data,point,morph_normal_delta,i);
-            return ApplyArmatureDeform(scene,data,point,i,normal);
+            return DeformPoint<true>(scene,data,point,i,morph_normal_delta);
         };
         if (entry.Surface == InvalidOffset) {
             pos = deform(draw, float3(scene.Vertices(draw.VertexSlot)[vertex_id].Position));

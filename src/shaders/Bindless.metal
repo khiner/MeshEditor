@@ -120,6 +120,11 @@ template<typename T> inline ElementValues<T> WriteElements(device const Bindless
 inline uint LayerEntryIndex(SlotOffset layer, uint handle, uint entry, uint entries) {
     return layer.Offset + (handle / MeshElementBlockSize * entries + entry) * MeshElementBlockSize + handle % MeshElementBlockSize;
 }
+inline float3 ShapePosition(device const BindlessSet &b, ShapeDestination shape, uint handle, float3 base) {
+    if (!shape.Count) return base;
+    const uint index = LayerEntryIndex(shape.Morph, handle, shape.Layer, shape.Count);
+    return base + float3(BindlessBuffer(MorphTargetVertex, b, shape.Morph.Slot)[index].PositionDelta);
+}
 inline uint4 ReadNamedAttribute(device const BindlessSet &b, NamedAttributeRef attribute, AttributeType type, uint handle) {
     const uint index = attribute.Offset + handle;
     device const uint *words = BindlessBuffer(uint, b, attribute.ValuesSlot);
@@ -163,11 +168,6 @@ inline uint TriangleFaceHandle(device const BindlessSet &b, ConnectivityRef conn
     return BindlessBuffer(uint, b, connectivity.HalfedgeFacesSlot)[HandleAddress<MeshElementBlockSize>(b, connectivity.Tables.Halfedges, h)];
 }
 
-// Prefer per-instance deformation over the mesh's shared pose.
-inline uint PoseNamespace(uint instance_namespace, uint mesh_namespace) {
-    return instance_namespace != InvalidOffset ? instance_namespace : mesh_namespace;
-}
-
 // Combine mesh flags and selection-based Silhouette, restricting primary-only flags to the primary instance.
 inline uint InstanceFlags(uint mesh_flags, uint primary_edit_instance, uint instance_slot, uint instance_state) {
     const uint primary_only = uint(MeshletInstanceFlag::ElementSelection) | uint(MeshletInstanceFlag::EditOverlay);
@@ -200,17 +200,17 @@ inline DrawData ComposeDraw(MeshRecord mesh, InstanceRecord instance, uint insta
         .Connectivity = mesh.Connectivity,
         .FaceCount = mesh.FaceCount,
         .Selection = selection ? display.Selection : NoEditSelection,
-        .SkinGroups = display.SkinGroups,
+        .SkinGroups = instance.ArmatureDeformOffset == InvalidOffset ? 0u : display.SkinGroups,
         .ArmatureDeformOffset = instance.ArmatureDeformOffset,
-        .MorphDeformOffset = display.MorphDeformOffset,
         .MorphWeightsOffset = instance.MorphWeightsOffset,
         .MorphTargetCount = display.MorphTargetCount,
-        .MorphShadingAuthored = mesh.MorphShadingAuthored != 0u && display.MorphDeformOffset != InvalidOffset ? 1u : 0u,
-        .PositionNamespace = PoseNamespace(instance.PositionNamespace, display.PositionNamespace),
-        .MorphNormalNamespace = PoseNamespace(instance.MorphNormalNamespace, display.MorphNormalNamespace),
-        .VertexNormalNamespace = PoseNamespace(instance.VertexNormalNamespace, display.VertexNormalNamespace),
-        .SectorNamespace = PoseNamespace(instance.SectorNamespace, display.SectorNamespace),
-        .FaceNormalNamespace = PoseNamespace(instance.FaceNormalNamespace, display.FaceNormalNamespace),
+        .MorphShadingAuthored = mesh.MorphShadingAuthored != 0u && instance.MorphWeightsOffset != InvalidOffset ? 1u : 0u,
+        .SkinShadingAuthored = mesh.SkinShadingAuthored,
+        .PositionNamespace = instance.PositionNamespace,
+        .MorphNormalNamespace = instance.MorphNormalNamespace,
+        .VertexNormalNamespace = instance.VertexNormalNamespace,
+        .SectorNamespace = instance.SectorNamespace,
+        .FaceNormalNamespace = instance.FaceNormalNamespace,
         .InstanceMaterialOffset = instance.MaterialOffset,
         .PrimitiveMaterialOffset = mesh.PrimitiveMaterialOffset,
         .ElementPrimitives = faces ? layers.FacePrimitives : layers.VertexPrimitives,

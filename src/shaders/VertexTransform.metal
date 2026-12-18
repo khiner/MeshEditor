@@ -21,6 +21,10 @@ inline float3 CornerNormal(
     const thread Scene &scene, DrawData draw, uint vertex_id, uint idx, uint face_id,
     bool coarse, float3 coarse_normal
 ) {
+    const bool authored = draw.MorphShadingAuthored != 0u || (draw.SkinGroups && draw.Skin.Slot != InvalidSlot && draw.SkinShadingAuthored);
+    if (authored) {
+        draw.VertexNormalNamespace = draw.FaceNormalNamespace = draw.SectorNamespace = draw.PositionNamespace = InvalidOffset;
+    }
     const bool mixed = draw.CornerClassMode == uint(CornerClassMode::Mixed);
     const uint source_face = mixed ? scene.CornerFace(draw, vertex_id) : InvalidOffset;
     const bool flat = draw.CornerClassMode == uint(CornerClassMode::UniformFace) ||
@@ -28,7 +32,8 @@ inline float3 CornerNormal(
     const uint root = mixed && !flat ? CornerSectorRoot(scene.B, draw.CornerSectors, vertex_id) : InvalidOffset;
     float3 normal;
     if (flat) {
-        normal = coarse ? coarse_normal : scene.GetFaceNormal(draw, face_id);
+        if (coarse) return coarse_normal; // Already computed from posed vertices.
+        normal = scene.GetFaceNormal(draw, face_id);
     } else if (root == InvalidOffset) {
         normal = scene.GetVertexNormal(draw, idx);
     } else {
@@ -45,7 +50,7 @@ inline float3 CornerNormal(
     if (draw.MorphShadingAuthored != 0u) {
         normal = NormalizeOrZero(normal + float3(scene.PosedMorphNormalDeltas(scene.View.PosedMorphNormalDeltaSlot)[PoseAttributeIndex(scene.B, scene.View.PosedMorphNormalNodesSlot, draw.MorphNormalNamespace, scene.VertexAddress(draw, idx))]));
     }
-    return normal;
+    return authored ? NormalizeOrZero(ApplyArmatureDeform<SkinVector::Normal>(scene, draw, normal, idx)) : normal;
 }
 
 // Fetch the vertex channels shared by raster and ray triangle hits.
@@ -65,9 +70,11 @@ inline MeshVaryings TransformCorner(
     if (uv_sets && draw.CornerTangent.Slot != InvalidSlot) {
         const float4 t = scene.CornerTangent(draw.CornerTangent, corner);
         if (dot(t.xyz, t.xyz) > 1e-8f) {
-            float3 tangent = normalize(t.xyz), unused(0.f);
-            ApplyArmatureDeform(scene, draw, unused, idx, tangent);
-            world_tangent = float4(normalize(TransformNormal(world, tangent)), t.w);
+            if (!draw.SkinGroups && draw.MorphWeightsOffset == InvalidOffset) world_tangent = float4(normalize(TransformNormal(world, normalize(t.xyz))), t.w);
+            else {
+                const float3 tangent = world.Linear.Unpack() * ApplyArmatureDeform<SkinVector::Direction>(scene, draw, t.xyz, idx);
+                world_tangent = float4(NormalizeOrZero(tangent - normal * dot(normal, tangent)), determinant(world.Linear.Unpack()) < 0 ? -t.w : t.w);
+            }
         }
     }
     return {

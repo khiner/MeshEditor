@@ -32,6 +32,7 @@ struct BoneActive {};
 struct ArmatureModifier {
     state::Entity ArmatureEntity, ArmatureObjectEntity;
     uint32_t SkinSlot{0};
+    bool DualQuaternion{};
 };
 
 struct BoneIndex {
@@ -57,5 +58,9 @@ struct BoneDelta {
 // Derived on each armature object from its bone deltas and the shared rest pose.
 struct ArmaturePoseState {
     std::vector<mat4> BonePoseWorld;
-    std::vector<Range> GpuDeformRanges;
+    std::array<std::vector<Range>, 2> Palettes; // Linear, dual quaternion
+    Range Palette(const ArmatureModifier &m) const {
+        const auto &ranges = Palettes[m.DualQuaternion];
+        return m.SkinSlot < ranges.size() ? ranges[m.SkinSlot] : Range{};
+    }
 };

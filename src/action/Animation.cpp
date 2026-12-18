@@ -1,4 +1,15 @@
 #include "action/Animation.h"
+#include "action/Errors.h"
+#include "action/Nodes.h"
+#include "animation/MorphWeights.h"
+#include "gltf/GltfScene.h"
+#include "graph/Graph.h"
+#include "mesh/MeshStore.h"
+#include "render/GpuBuffers.h"
+#include "render/GpuSceneState.h"
+#include "render/ObjectGeometry.h"
+#include "render/RenderChanges.h"
+#include "viewport/ViewportOps.h"
 
 #include "action/ScopeResolve.h"
 #include "animation/Clips.h"
@@ -12,6 +23,79 @@
 namespace action::animation {
 namespace {
 using ::animation::KeyTarget;
+
+void ChangeShape(state::Registry &r, const EditShape &a) {
+    const auto *record = TryRecordOf(r, a.Mesh);
+    if (!record) return;
+    const auto &shapes = record->Shapes;
+    const auto parent = std::ranges::find_if(shapes, [&](const auto &s) { return s.Primary.Id == (a.Parent ? a.Parent : a.Id); });
+    if ((a.Remove && !a.Id) || ((a.Id || a.Parent) && parent == shapes.end())) return Fail(r, "Choose an existing shape");
+    const auto child = [&](uint32_t id) { return std::ranges::find(parent->Inbetweens, id, &ShapeLayer::Id); };
+    if (a.Parent && a.Id && child(a.Id) == parent->Inbetweens.end()) return Fail(r, "Choose a shape in this family");
+    const std::string_view name = a.Name ? *a.Name : std::string_view{};
+    if (!a.Remove) {
+        if (name.empty() || name.size() >= AttributeName{}.size()) return Fail(r, "Enter a shape name of up to 63 bytes");
+        const auto duplicate = [&](const ShapeLayer &l) { return l.Id != a.Id && l.Name == name; };
+        if (a.Parent) {
+            if (!parent->CanInsert(a.Weight, a.Id)) return Fail(r, "Choose a unique threshold other than zero or one");
+            if (name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") != std::string::npos || std::isdigit(static_cast<unsigned char>(name.front()))) return Fail(r, "Use an identifier for the inbetween name");
+            if (std::ranges::any_of(parent->Inbetweens, duplicate)) return Fail(r, "Choose a unique inbetween name");
+        } else if (std::ranges::any_of(shapes, [&](const auto &s) { return duplicate(s.Primary); })) return Fail(r, "Choose a unique shape name");
+    }
+    const auto id = a.Id ? a.Id : record->NextShape;
+    const auto index = uint32_t(parent - shapes.begin());
+    const auto edit = r.get<const ShapeTarget>(state::Document);
+    const bool clear = a.Remove && edit.Mesh == a.Mesh && (edit.Id == id || (!a.Parent && child(edit.Id) != parent->Inbetweens.end()));
+    const auto node = nodes::AppendNode(r, a.Mesh, graph::KindOf<graph::DefineShape>);
+    if (node == state::Null) return;
+    r.replace<graph::DefineShape>(node, id, a.Parent, AttributeNameOf(name), a.Weight, a.Remove);
+    if (clear) r.replace<ShapeTarget>(state::Document);
+    r.emplace_or_replace<MeshLayoutDirty>(a.Mesh);
+    if (a.Id && !a.Remove) return;
+    if (const auto *layout = r.try_get<const MeshSourceLayout>(a.Mesh); layout && !layout->MorphTangentDeltas.empty() && record->MorphTargetCount) {
+        r.patch<MeshSourceLayout>(a.Mesh, [&](auto &data) {
+            auto &values = data.MorphTangentDeltas;
+            const auto count = values.size() / record->MorphTargetCount;
+            if (a.Remove) {
+                std::vector<uint32_t> layers;
+                parent->EachLayer([&](const auto &l) { if (!a.Parent || l.Id == id) layers.push_back(l.Layer); });
+                std::ranges::sort(layers, std::greater{});
+                for (auto l : layers) values.erase(values.begin() + count * l, values.begin() + count * (l + 1));
+            } else {
+                const auto start = values.size();
+                values.resize(start + count);
+                if (a.Parent) parent->Resolve(a.Weight, [&](auto l, float w) {
+                    for (size_t i = 0; i < count; ++i) values[start + i] += values[l * count + i] * w;
+                });
+            }
+        });
+    }
+    if (a.Parent) return;
+    auto &arena = r.Resources.get<GpuBuffers>().MorphWeightBuffer;
+    std::vector<state::Entity> users;
+    for (const auto [e, geometry] : r.view<const ObjectGeometry>(state::Documents).each())
+        if (geometry.Entity == a.Mesh) users.push_back(e);
+    arena.ReserveAdditional(users.size() * (shapes.size() + 1));
+    const auto resize = [&](auto &items) {
+        items.resize(shapes.size());
+        if (a.Remove) items.erase(items.begin() + index);
+        else items.emplace_back();
+    };
+    std::vector<float> weights;
+    for (const auto object : users) {
+        if (a.Remove && shapes.size() == 1) r.remove<MorphWeightRange>(object);
+        else {
+            auto &binding = r.get_or_emplace<MorphWeightRange>(object);
+            if (binding.Weights.Count) weights.assign_range(arena.Get(binding.Weights));
+            else weights = record->DefaultMorphWeights;
+            resize(weights);
+            if (!binding.Channels.empty()) resize(binding.Channels);
+            arena.Update(binding.Weights, weights);
+            r.patch<MorphWeightRange>(object);
+        }
+        ::animation::ResizeWeightChannels(r, object, a.Remove ? std::optional{index} : std::nullopt);
+    }
+}
 
 void ForEachKeyOwner(const state::Registry &r, const Target &target, auto &&fn) {
     if (r.get<const Interaction>(state::Document).Mode == InteractionMode::Pose) {
@@ -43,6 +127,23 @@ void Apply(state::Registry &r, const Action &action) {
             [&](const DeleteKey &a) {
                 const double seconds = ::animation::CurrentSeconds(r);
                 ForEachKeyOwner(r, a.Keys.Target, [&](auto e) { ::animation::DeleteKeys(r, e, a.Keys.Channel, seconds); });
+            },
+            [&](const EditShape &a) { ChangeShape(r, a); },
+            [&](const SetWeight &a) {
+                if (!std::isfinite(a.Value)) return;
+                const auto *w = r.try_get<const MorphWeightRange>(a.Object);
+                if (!w || a.Index >= w->Weights.Count) return;
+                r.Resources.get<GpuBuffers>().MorphWeightBuffer.GetMutable(w->Weights)[a.Index] = a.Value;
+                r.Resources.get<RenderChanges>().MorphWeights.emplace(a.Object);
+            },
+            [&](const SculptShape &a) {
+                const auto *record = TryRecordOf(r, a.Mesh);
+                if (!record || (a.Id && !FindLayer(record->Shapes, a.Id))) return;
+                if (a.Id && r.get<const Interaction>(state::Document).Mode != InteractionMode::Edit && !SetInteractionMode(r, InteractionMode::Edit)) return;
+                const auto prev = r.get<const ShapeTarget>(state::Document);
+                if (r.valid(prev.Mesh)) r.emplace_or_replace<MeshLayoutDirty>(prev.Mesh);
+                r.replace<ShapeTarget>(state::Document, a.Id ? a.Mesh : state::Null, a.Id);
+                r.emplace_or_replace<MeshLayoutDirty>(a.Mesh);
             },
             [&](RecordChanged) { ::animation::RecordChanged(r, ::animation::CurrentSeconds(r)); },
             [&](const AddAnimation &a) {

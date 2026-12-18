@@ -2887,13 +2887,39 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
                 if (!p.CacheRules) ui::DrawFields<K, &K::Boundary, &K::FaceVarying>(edit);
             }
             if (!p.CacheRules && p.Scheme == SubdivisionScheme::CatmullClark) ui::DrawFields<K, &K::Triangles>(edit);
-        } else if constexpr (std::same_as<K, TransformElements>) {
+        } else if constexpr (std::same_as<K, DefineShape>) {
+            const auto &p = a.get<const K>(active);
+            Text("%s %s", p.Remove ? "Remove" : "Define", p.Name.data());
+            if (p.Parent && !p.Remove) Text("Threshold %.6g", p.Weight);
+            TextDisabled("Manage shapes in Blend Shapes");
+        } else if constexpr (std::same_as<K, TransformElements> || std::same_as<K, SetPosition>) {
             ParameterEdit<K> edit{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr};
-            ui::DrawFields<K, &K::Delta, &K::Pivot, &K::Frame, &K::Mirror>(edit);
-            if (const auto id = DrawnStoreId(r, page.Mesh)) {
-                const auto &store = r.Resources.get<const MeshStore>();
-                const auto shape = store.Points(*id);
-                if (shape && shape->Basis == PointBasis::Bezier) ui::DrawFields<K, &K::AlignHandles>(edit);
+            if (const auto *record = TryRecordOf(r, page.Mesh); record && (!record->Shapes.empty() || edit.Value.Shape)) {
+                const auto *layer = FindLayer(record->Shapes, edit.Value.Shape);
+                if (BeginCombo("Destination", layer ? layer->Name.c_str() : edit.Value.Shape ? "Missing shape" :
+                                                                                               "Base")) {
+                    const auto item = [&](const char *name, uint32_t id) {
+                        PushID(int(id));
+                        if (Selectable(name, id == edit.Value.Shape)) action::Emit(action::UpdateOf<&K::Shape>(active, id));
+                        PopID();
+                    };
+                    item("Base", 0);
+                    for (const auto &shape : record->Shapes) {
+                        item(shape.Primary.Name.c_str(), shape.Primary.Id);
+                        for (const auto &v : shape.Inbetweens) item((shape.Primary.Name + " / " + v.Name).c_str(), v.Id);
+                    }
+                    EndCombo();
+                }
+                ui::Describe("Destination", "Write positions to the base mesh or to one blend shape on its control mesh.");
+            }
+            if constexpr (std::same_as<K, SetPosition>) ui::DrawFields<K, &K::Offset>(edit);
+            else {
+                ui::DrawFields<K, &K::Delta, &K::Pivot, &K::Frame, &K::Mirror>(edit);
+                if (const auto id = DrawnStoreId(r, page.Mesh)) {
+                    const auto &store = r.Resources.get<const MeshStore>();
+                    const auto shape = store.Points(*id);
+                    if (shape && shape->Basis == PointBasis::Bezier) ui::DrawFields<K, &K::AlignHandles>(edit);
+                }
             }
         } else if constexpr (!std::is_empty_v<K> && !std::same_as<K, Op> && !std::same_as<K, SubgraphNode>) ui::DrawFields<K>(ParameterEdit<K>{{}, r, panel, active, a.get<const K>(active), linked, interactive && editable, nullptr});
     });

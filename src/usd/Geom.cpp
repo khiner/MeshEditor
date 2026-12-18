@@ -435,9 +435,8 @@ std::vector<SkeletonBinding> SkeletonBindings(std::span<const Prim> root_chain) 
         Prim Skeleton;
         std::string Path;
     };
-    const auto skeleton_of = [&](Prim prim) -> std::optional<Bound> {
-        const auto relationship = RelationshipOf(prim, "skel:skeleton");
-        const auto targets = relationship ? Targets(*relationship) : std::vector<std::string>{};
+    const auto skeleton_of = [&](const Relationship &relationship) -> std::optional<Bound> {
+        const auto targets = Targets(relationship);
         if (targets.empty()) return {};
         // Resolve missing targets as prototype proxies only below instances.
         std::string_view path{targets.front()};
@@ -461,7 +460,7 @@ std::vector<SkeletonBinding> SkeletonBindings(std::span<const Prim> root_chain) 
     };
     std::vector<Prim> chain;
     const auto bind = [&](Prim prim, Inherited inherited) {
-        if (auto skeleton = skeleton_of(prim)) inherited.Skeleton = std::move(skeleton);
+        if (const auto rel = RelationshipOf(prim, "skel:skeleton"); rel && IsAuthored(*rel)) inherited.Skeleton = skeleton_of(*rel);
         if (auto joints = joints_of(prim, "skel:joints")) inherited.Joints = std::move(joints);
         return inherited;
     };
@@ -489,6 +488,8 @@ std::vector<SkeletonBinding> SkeletonBindings(std::span<const Prim> root_chain) 
                         target.JointMap.push_back(at == binding.Joints.end() ? -1 : int32_t(at - binding.Joints.begin()));
                     }
                 }
+                for (const auto &p : primvars)
+                    if (p.Name.starts_with("skel:")) target.SkinPrimvars.push_back(p);
                 binding.Targets.push_back(std::move(target));
             }
         }

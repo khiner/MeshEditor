@@ -20,7 +20,7 @@ kernel void PosedMeshletBoundsKernel(
     if (meshlet_address == InvalidOffset) return;
     const InstanceRecord instance = scene.InstanceRecords(view.InstanceRecordSlot)[instance_id];
     const MeshRecord mesh = scene.MeshRecords(view.MeshRecordSlot)[instance.Mesh];
-    const uint destination = PoseAttributeIndex(bindless,pc.PosedMeshletBoundsNodesSlot,PoseNamespace(instance.MeshletBoundsNamespace,mesh.Display.MeshletBoundsNamespace),meshlet_address);
+    const uint destination = PoseAttributeIndex(bindless,pc.PosedMeshletBoundsNodesSlot,instance.MeshletBoundsNamespace,meshlet_address);
     if (destination == InvalidOffset) return;
     const MeshletRecord meshlet = BindlessBuffer(MeshletRecord,bindless,pc.MeshletSlot)[meshlet_address];
     const DrawData draw = ComposeDraw(mesh, instance, instance_id);

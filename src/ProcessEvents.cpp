@@ -664,33 +664,34 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         return created;
     }();
 
-    {
-        uint32_t total_joints = 0;
-        std::vector<state::Entity> pending_armatures;
-        for (const auto [arm_obj_entity, arm_obj_comp] : r.view<const ArmatureObject>().each()) {
-            const auto *pose_state = r.try_edit<ArmaturePoseState>(arm_obj_entity);
-            if (!pose_state || !pose_state->GpuDeformRanges.empty()) continue;
-            const auto *armature = r.try_get<const Armature>(arm_obj_comp.Entity);
-            if (armature && !armature->Skins.empty()) {
-                for (const auto &skin : armature->Skins) total_joints += skin.OrderedJointNodeIndices.size();
-                pending_armatures.emplace_back(arm_obj_entity);
-            }
+    if (!created_pose_armatures.empty() || !armature_changes.SkinBinding.empty()) {
+        std::vector<Range *> requests;
+        std::unordered_set<const Range *> used;
+        auto &arena = buffers.ArmatureDeformBuffer;
+        for (const auto [object, modifier] : r.view<const ArmatureModifier>().each()) {
+            auto *pose = r.try_edit<ArmaturePoseState>(modifier.ArmatureObjectEntity);
+            const auto *data = r.try_get<const Armature>(modifier.ArmatureEntity);
+            if (!pose || !data || modifier.SkinSlot >= data->Skins.size()) continue;
+            auto &ranges = pose->Palettes[modifier.DualQuaternion];
+            ranges.resize(data->Skins.size());
+            auto &range = ranges[modifier.SkinSlot];
+            if (!used.insert(&range).second || range.Count) continue;
+            const auto count = uint32_t(data->Skins[modifier.SkinSlot].OrderedJointNodeIndices.size()) + uint32_t(modifier.DualQuaternion);
+            if (!count) continue;
+            range.Count = count;
+            arena.PlanAdditional(count);
+            requests.push_back(&range);
+            deformed_armatures.push_back(modifier.ArmatureObjectEntity);
         }
-        buffers.ArmatureDeformBuffer.ReserveAdditional(total_joints);
-        for (const auto arm_obj_entity : pending_armatures) {
-            auto &pose_state = r.edit<ArmaturePoseState>(arm_obj_entity);
-            const auto &armature = r.get<const Armature>(r.get<const ArmatureObject>(arm_obj_entity).Entity);
-            pose_state.GpuDeformRanges.reserve(armature.Skins.size());
-            for (const auto &skin : armature.Skins) {
-                pose_state.GpuDeformRanges.emplace_back(buffers.ArmatureDeformBuffer.Allocate(skin.OrderedJointNodeIndices.size()));
-            }
+        std::vector<Range> retired;
+        for (auto [_, pose] : r.view<ArmaturePoseState>().each()) {
+            for (auto &ranges : pose.Palettes)
+                for (auto &range : ranges)
+                    if (range.Count && !used.contains(&range)) retired.push_back(std::exchange(range, Range{}));
         }
-        if (!pending_armatures.empty()) {
-            for (const auto [_, geometry, modifier] : r.view<const ObjectGeometry, const ArmatureModifier>().each()) {
-                if (std::ranges::contains(pending_armatures, modifier.ArmatureObjectEntity)) r.emplace_or_replace<MeshLayoutDirty>(geometry.Entity);
-            }
-            request();
-        }
+        arena.Release(std::move(retired));
+        arena.CommitPlanned();
+        for (auto *range : requests) *range = arena.Allocate(range->Count);
     }
 
     std::unordered_set<state::Entity> dirty_sound_selection_meshes;
@@ -1025,7 +1026,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     const bool mode_changed = !viewport_changes.InteractionMode.empty();
     if (mode_changed) {
         for (const auto [_, geometry, __] : r.view<const ObjectGeometry, const ArmatureModifier>().each()) r.emplace_or_replace<MeshLayoutDirty>(geometry.Entity);
-        for (const auto [_, geometry, __] : r.view<const ObjectGeometry, const MorphWeightRange>().each()) r.emplace_or_replace<MeshLayoutDirty>(geometry.Entity);
+        for (const auto [_, geometry, __] : r.view<const ObjectGeometry, const MorphWeightRange>(state::Stored).each()) r.emplace_or_replace<MeshLayoutDirty>(geometry.Entity);
         request();
         for (const auto [_, geometry, __] : r.view<const ObjectGeometry, const SoundVertices>().each()) {
             r.emplace_or_replace<MeshDisplayDirty>(geometry.Entity);
@@ -1048,12 +1049,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         }
     }
     if (!render_changes.Materials.empty()) request();
-    if (!render_changes.MorphWeights.empty()) {
-        for (const auto [mesh_entity, pose] : r.view<const PosedLayout>().each()) {
-            if (pose.MorphDeformOffset != InvalidOffset) r.emplace_or_replace<MeshBoundsDirty>(mesh_entity);
-        }
-        redraw();
-    }
+    if (!render_changes.MorphWeights.empty()) redraw();
     {
         const bool is_object_mode = interaction_mode == InteractionMode::Object;
         for (const auto arm_obj_entity : bone_state_dirty) {
@@ -1150,9 +1146,9 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             if (!pose_state) continue;
             if (!is_edit_mode) {
                 const auto &armature = r.get<const Armature>(r.get<const ArmatureObject>(arm_obj_entity).Entity);
-                for (uint32_t s = 0; s < pose_state->GpuDeformRanges.size(); ++s) {
-                    ComputeDeformMatrices(armature, s, pose_state->BonePoseWorld, buffers.ArmatureDeformBuffer.GetMutable(pose_state->GpuDeformRanges[s]));
-                }
+                for (const auto &[dual, ranges] : std::views::enumerate(pose_state->Palettes))
+                    for (const auto &[slot, range] : std::views::enumerate(ranges))
+                        if (range.Count) ComputeDeformMatrices(armature, slot, pose_state->BonePoseWorld, buffers.ArmatureDeformBuffer.GetMutable(range), dual);
                 synced_armatures.push_back(arm_obj_entity);
             }
             redraw();
@@ -1256,6 +1252,43 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         scene_state.EditPositionsPending = is_edit_mode;
         scene_state.EditSelectionDirty = false;
         request();
+    }
+    if (!render_changes.MorphWeights.empty() || !r.view<const MeshLayoutDirty>().empty()) {
+        auto &buffer = buffers.MorphWeightBuffer;
+        const auto entries = buffers.ActiveShapes.SetCount<uint32_t>(ShapeListOffset(buffer.Buffer.Count<float>()));
+        const auto target = r.get<const ShapeTarget>(state::Document);
+        entries[0] = 0;
+        if (target.Id && r.valid(target.Mesh))
+            if (const auto *record = TryRecordOf(r, target.Mesh))
+                if (const auto *layer = FindLayer(record->Shapes, target.Id)) {
+                    entries[0] = 1;
+                    entries[1] = layer->Layer;
+                    entries[2] = std::bit_cast<uint32_t>(1.f);
+                }
+        if (!rendering && pass != EventPass::Restore && target.Id && !entries[0]) r.replace<ShapeTarget>(state::Document);
+        auto &changed = r.Resources.get<RenderChanges>().MorphWeights;
+        const bool all = changed.contains(state::Document);
+        if (all || !r.view<const MeshLayoutDirty>().empty()) {
+            for (const auto [object, geometry, weights] : r.view<const ObjectGeometry, const MorphWeightRange>(state::Stored).each())
+                if (all || r.all_of<MeshLayoutDirty>(geometry.Entity)) changed.emplace(object);
+        }
+        for (const auto object : changed) {
+            const auto *geometry = r.try_get<const ObjectGeometry>(object);
+            const auto *weights = r.try_get<const MorphWeightRange>(object);
+            if (!geometry || !weights || !weights->Weights.Count) continue;
+            const auto *record = TryRecordOf(r, geometry->Entity);
+            if (!record || !record->MorphTargetCount) continue;
+            auto *dst = entries.data() + ShapeListOffset(weights->Weights.Offset);
+            uint32_t n = 0;
+            ResolveShapes(record->Shapes, buffer.Get(weights->Weights), [&](uint32_t layer, float weight) {
+                if (layer >= record->MorphTargetCount) return;
+                dst[2 * n + 1] = layer;
+                dst[2 * n + 2] = std::bit_cast<uint32_t>(weight);
+                ++n;
+            });
+            dst[0] = n;
+            r.emplace_or_replace<MeshBoundsDirty>(geometry->Entity);
+        }
     }
     if (!r.view<const MeshLayoutDirty>().empty()) {
         LayOutMeshes(r);

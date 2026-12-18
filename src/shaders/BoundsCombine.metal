@@ -38,7 +38,9 @@ kernel void BoundsCombineKernel(
         if (destination != InvalidOffset) BindlessBufferMutable(AABB,bindless,pc.ValuesSlot)[destination]=box;
     }
     if (pc.Level == VertexBoundsLevels-1u) {
-        for (uint k=tid; k<entry.InstanceCount; k+=256u)
-            BindlessBufferMutable(AABB,bindless,pc.BoundsSlot)[entry.FirstInstance+k]=box;
+        for (uint k=tid; k<entry.InstanceCount; k+=256u){
+            const uint slot=entry.Instances.Slot==InvalidSlot ? entry.FirstInstance+k : BindlessBuffer(uint,bindless,entry.Instances.Slot)[entry.Instances.Offset+k];
+            BindlessBufferMutable(AABB,bindless,pc.BoundsSlot)[slot]=box;
+        }
     }
 }

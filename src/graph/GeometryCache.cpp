@@ -258,9 +258,29 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
             return sample;
         }
     }
+    auto mesh = usd::SampleMesh((*reader)->Stage, link.Prim, time, motion, base);
+    if (!mesh) return std::unexpected{mesh.error()};
+    auto &source = sample.Source;
+    auto names = link.Texcoords;
+    source = usd::TakeMeshSource(*mesh, names);
+    // Keep one slot per binding even if the current subset is empty. CarryMaterials
+    // copies assignments from the live record when the graph publishes the sample.
+    source.Primitives.MaterialIndices.resize(mesh->Slots.size());
+    if (mesh->Subdivision) r.Resources.get<CacheReaders>().Rules[node] = mesh->Subdivision->Rules;
+    if (live != InvalidOffset) sample.Refreshed = RefreshMeshSource(r, live, source);
+    if (sample.Refreshed || !link.Deformed) return sample;
     auto &bindings = (*reader)->Bindings;
-    if (link.Deformed && !bindings.contains(link.Prim)) {
-        auto scene = usd::ReadScene((*reader)->Stage);
+    if (!bindings.contains(link.Prim)) {
+        const auto &stage = (*reader)->Stage;
+        std::string_view root = link.Prim;
+        while (!root.empty()) {
+            const auto end = root.rfind('/');
+            if (!end || end == root.npos) return std::unexpected{"Missing SkelRoot for geometry cache"};
+            root = root.substr(0, end);
+            const auto prim = usd::PrimAt(stage, root);
+            if (prim && usd::IsSchema(*prim, "SkelRoot")) break;
+        }
+        auto scene = usd::ReadScene(stage, root);
         if (!scene) return std::unexpected{scene.error()};
         for (uint32_t i = 0; i < scene->Meshes.size(); ++i) {
             const auto &m = scene->Meshes[i];
@@ -270,23 +290,11 @@ std::expected<CacheSample, std::string> ReadCache(state::Registry &r, state::Ent
             bindings.emplace(m.Samples.Prim.empty() ? m.Path : m.Samples.Prim, CacheReaders::Reader::Binding{m.Data.Positions.size(), std::move(source.Deform), std::move(source.Morph)});
         }
     }
-    auto mesh = usd::SampleMesh((*reader)->Stage, link.Prim, time, motion, base);
-    if (!mesh) return std::unexpected{mesh.error()};
-    auto &source = sample.Source;
-    auto names = link.Texcoords;
-    source = usd::TakeMeshSource(*mesh, names);
-    if (link.Deformed) {
-        const auto binding = bindings.find(link.Prim);
-        if (binding == bindings.end() || binding->second.Count != source.Data.Positions.size())
-            return std::unexpected{"Vertex count does not match the skin or blend shapes"};
-        source.Deform = binding->second.Deform;
-        source.Morph = binding->second.Morph;
-    }
-    // Keep one slot per binding even if the current subset is empty. CarryMaterials
-    // copies assignments from the live record when the graph publishes the sample.
-    source.Primitives.MaterialIndices.resize(mesh->Slots.size());
-    if (mesh->Subdivision) r.Resources.get<CacheReaders>().Rules[node] = mesh->Subdivision->Rules;
-    if (live != InvalidOffset) sample.Refreshed = RefreshMeshSource(r, live, source);
+    const auto binding = bindings.find(link.Prim);
+    if (binding == bindings.end() || binding->second.Count != source.Data.Positions.size())
+        return std::unexpected{"Vertex count does not match the skin or blend shapes"};
+    source.Deform = binding->second.Deform;
+    source.Morph = binding->second.Morph;
     return sample;
 }
 } // namespace graph

@@ -289,6 +289,20 @@ std::vector<state::Entity> UpdateSelectionState(state::Registry &r) {
         primaries = std::move(next);
     }
 
+    // Editing a shape leaves the mesh's persistent rest-space aggregates intact.
+    const auto &target = r.get<const ShapeTarget>(state::Document);
+    if (scope.MeshEdit && target.Id && r.valid(target.Mesh) && (flags_changed || element_flags_changed || r.all_of<MeshLayoutDirty>(target.Mesh))) {
+        auto &offset = r.edit<EditPrimaries>(state::Document).SelectedShapeOffset;
+        offset = {};
+        if (const auto *record = TryRecordOf(r, target.Mesh); record && record->StoredTargets()) {
+            if (const auto *layer = FindLayer(record->Shapes, target.Id)) {
+                const auto &store = r.Resources.get<const MeshStore>();
+                store.GetSelectedElements(record->StoreId, Element::Vertex).ForEach([&](uint32_t v) {
+                    offset += store.Arenas().Morph.Get(record->Morph, v, layer->Layer, record->MorphTargetCount).PositionDelta;
+                });
+            }
+        }
+    }
     if (roots_changed) ComputeRoots(r, scope, selected, r.edit<TransformRoots>(state::Document));
     // Preserve the initial pivot throughout the gesture.
     if (roots_changed || AnyChanged(viewport_changes.TransformEnd) ||

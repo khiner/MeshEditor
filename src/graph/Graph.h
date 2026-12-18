@@ -82,8 +82,16 @@ struct Bake {
     uint32_t Margin{16};
 };
 
+struct DefineShape {
+    uint32_t Id{}, Parent{};
+    AttributeName Name{};
+    float Weight{1};
+    bool Remove{};
+};
+
 struct SetPosition {
     bool Offset{true};
+    uint32_t Shape{};
 };
 
 // Apply Delta about Pivot in Frame space to selected vertices or all vertices by default.
@@ -94,6 +102,7 @@ struct TransformElements {
     Affine Frame{};
     vec3 Mirror{};
     bool AlignHandles{};
+    uint32_t Shape{};
 };
 
 // Frame maps mesh-local positions into the coordinate space for these operations.
@@ -335,7 +344,7 @@ using NodeKinds = TypeList<
     action::mesh::ConvexHull, action::mesh::Simplify, action::mesh::RecalculateNormals, action::mesh::ConnectVertices, action::mesh::Fill, action::mesh::BridgeEdgeLoops, action::mesh::GridFill,
     action::mesh::EdgeRotate, action::mesh::BeautifyFaces, action::mesh::Unsubdivide, Knife, action::mesh::CycleCornerAttribute, MarkSharp, Shade, TransformElements,
     StoreNamedAttribute, Capture, StoreSelection, Bake, SetPosition,
-    SetRadius, ReverseCurves, SubdivideCurve, CurveToPoints, CurveToMesh, PointsToCurves, SetCurveTangent, MeshToPoints, InstanceOnPoints, RealizeInstances, ObjectInfo, SubgraphNode, Op, Surface>;
+    SetRadius, ReverseCurves, SubdivideCurve, CurveToPoints, CurveToMesh, PointsToCurves, SetCurveTangent, MeshToPoints, InstanceOnPoints, RealizeInstances, ObjectInfo, SubgraphNode, Op, Surface, DefineShape>;
 template<typename K>
 concept Operated = requires { requires std::is_enum_v<decltype(K::Operation)>; };
 
@@ -516,6 +525,7 @@ template<> inline constexpr KindSpec Kind<action::mesh::Unsubdivide>{.Help = "Re
 template<> inline constexpr KindSpec Kind<Knife>{.Sockets = detail::KnifeSockets, .Help = "Cuts every edge whose projection in a view crosses a screen segment"};
 template<> inline constexpr KindSpec Kind<action::mesh::CycleCornerAttribute>{.Natural = Element::Face, .Help = "Shifts or reverses the UVs or colors around the corners of the selected faces"};
 template<> inline constexpr KindSpec Kind<MarkSharp>{.Natural = Element::Edge, .Help = "Marks the selected edges sharp or smooth, or shades the selected faces flat or smooth"};
+template<> inline constexpr KindSpec Kind<DefineShape>{.Sockets = detail::WholeSockets, .Added = false, .Help = "Adds, changes or removes a blend shape or inbetween on the control mesh"};
 template<> inline constexpr KindSpec Kind<Shade>{.Sockets = detail::WholeSockets, .Help = "Shades every face flat, smooth, or smooth with sharp edges where adjacent faces meet at more than Angle"};
 template<> inline constexpr KindSpec Kind<TransformElements>{.Help = "Moves, rotates, and scales the selected vertices, all by default, around a pivot, after reflecting them across a mirror plane through it"};
 template<> inline constexpr KindSpec Kind<StoreNamedAttribute>{.Sockets = detail::StoreSockets, .Group = KindGroup::Attributes, .Help = "Writes the Value input to the named attribute of the geometry"};

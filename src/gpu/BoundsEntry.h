@@ -6,6 +6,7 @@
 struct BoundsEntry {
     uint32_t FirstInstance DEFAULT();
     uint32_t InstanceCount DEFAULT();
+    SlotOffset Instances DEFAULT(); // Noncontiguous slots sharing the same pose.
     EditSelectionStorage Selection DEFAULT();
     uint32_t VertexBlocksSlot DEFAULT(InvalidSlot);
     uint32_t VertexOwner DEFAULT(InvalidOffset);

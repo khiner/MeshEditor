@@ -6,6 +6,7 @@
 #include "mesh/PageFootprint.h"
 #include "mesh/ScratchPasses.h"
 #include "metal/Dispatch.h"
+#include <format>
 
 #include "Profile.h"
 #include "SortUnique.h"
@@ -92,7 +93,7 @@ void ForEachLayer(auto &b, auto &&f) {
     using enum MeshStore::ChangeBits;
     f(b.FacePrimitives, LayerInfo{Domain::Face, AttributesChanged, "FacePrimitive"}, [](const R &r) { return uint32_t(r.FacePrimitivesReady); }, [](auto &r) { return &r.FacePrimitives; });
     f(b.VertexPrimitives, LayerInfo{Domain::Vertex, AttributesChanged, "VertexPrimitive"}, [](const R &r) { return uint32_t(r.VertexPrimitivesReady); }, [](auto &r) { return &r.VertexPrimitives; });
-    f(b.Skin, LayerInfo{Domain::Vertex, AttributesChanged, "Skin"}, [](const R &r) { return r.SkinGroups; }, [](auto &r) { return &r.Skin; });
+    f(b.Skin, LayerInfo{Domain::Vertex, AttributesChanged, "Skin"}, [](const R &r) { return r.StoredSkinGroups(); }, [](auto &r) { return &r.Skin; });
     f(b.CustomNormals, LayerInfo{Domain::Halfedge, AttributesChanged, "CustomNormal"}, [](const R &r) { return uint32_t((r.CornerAttributes & MeshAttributeBit_Normal) != 0u); }, [](auto &r) { return &r.CustomNormals; });
     f(b.CornerTangents, LayerInfo{Domain::Halfedge, AttributesChanged, "CornerTangent"}, [](const R &r) { return uint32_t((r.CornerAttributes & MeshAttributeBit_Tangent) != 0u); }, [](auto &r) { return &r.CornerTangents; });
     f(b.CornerColors, LayerInfo{Domain::Halfedge, AttributesChanged, "CornerColor"}, [](const R &r) { return uint32_t((r.CornerAttributes & MeshAttributeBit_Color0) != 0u); }, [](auto &r) { return &r.CornerColors; });
@@ -101,7 +102,7 @@ void ForEachLayer(auto &b, auto &&f) {
     for (uint32_t i = 0; i < 4; ++i) {
         f(b.CornerUvs[i], LayerInfo{Domain::Halfedge, AttributesChanged, UvNames[i]}, [i](const R &r) { return uint32_t((r.CornerAttributes & (MeshAttributeBit_TexCoord0 << i)) != 0u); }, [i](auto &r) { return &r.CornerUvs[i]; });
     }
-    f(b.Morph, LayerInfo{Domain::Vertex, DeformChanged, "Morph"}, [](const R &r) { return r.MorphBlocksReady ? r.MorphTargetCount : 0u; }, [](auto &r) { return &r.Morph; });
+    f(b.Morph, LayerInfo{Domain::Vertex, DeformChanged, "Morph"}, [](const R &r) { return r.StoredTargets(); }, [](auto &r) { return &r.Morph; });
     f(b.CornerSectors, LayerInfo{Domain::Halfedge, 0u, "CornerSector"}, [](const R &r) { return uint32_t(r.CornerSectors.Count != 0u); }, [](auto &r) { return &r.CornerSectors; });
     f(b.NormalSectors, LayerInfo{Domain::Halfedge, 0u, "NormalSector"}, [](const R &r) { return uint32_t(r.NormalSectors.Count != 0u); }, [](auto &r) { return &r.NormalSectors; });
     constexpr std::array OwnerNames{"ElementMeshlets0", "ElementMeshlets1", "ElementMeshlets2"};
@@ -1468,8 +1469,8 @@ void MeshStore::CaptureWeldWrite(uint32_t id) {
     CaptureRange(Buffers.Vertices, record.Vertices);
     CaptureRange(Buffers.FaceCorners, record.FaceCorners);
     const Range vertices{0u, Buffers.Vertices.Count(record.Vertices)};
-    Buffers.Skin.Capture(record.Skin, vertices, record.SkinGroups);
-    Buffers.Morph.Capture(record.Morph, vertices, record.MorphTargetCount);
+    Buffers.Skin.Capture(record.Skin, vertices, record.StoredSkinGroups());
+    Buffers.Morph.Capture(record.Morph, vertices, record.StoredTargets());
 }
 
 MeshStore::Record &MeshStore::WriteRecord(uint32_t id) {
@@ -1774,8 +1775,8 @@ ElementLayers MeshStore::Layers(uint32_t id) const {
     return {
         .FacePrimitives = b.FacePrimitives.Ref(r.FacePrimitives),
         .VertexPrimitives = b.VertexPrimitives.Ref(r.VertexPrimitives),
-        .Skin = b.Skin.Ref(r.Skin),
-        .Morph = b.Morph.Ref(r.Morph),
+        .Skin = r.CageDeform ? SlotOffset{} : b.Skin.Ref(r.Skin),
+        .Morph = r.CageDeform ? SlotOffset{} : b.Morph.Ref(r.Morph),
         .CornerTangent = b.CornerTangents.Ref(r.CornerTangents),
         .CornerColor = b.CornerColors.Ref(r.CornerColors),
         .VertexColor = b.VertexColors.Ref(r.VertexColors),
@@ -2293,6 +2294,88 @@ uint32_t MeshStore::CreateMeshSource(const MeshData &data) {
     return id;
 }
 
+bool MeshStore::DefineShape(uint32_t id, uint32_t target, uint32_t parent, std::string_view name, float weight, bool remove) {
+    auto &r = WriteRecord(id);
+    const uint32_t old = r.MorphTargetCount;
+    auto &shapes = r.Shapes;
+    const auto family = std::ranges::find_if(shapes, [&](const auto &s) { return s.Primary.Id == (parent ? parent : target); });
+    std::array<std::pair<uint32_t, float>, 2> mix{};
+    uint32_t n = 0;
+    if (!target || (remove && family == shapes.end())) return false;
+    if (parent) {
+        if (family == shapes.end()) return false;
+        auto &items = family->Inbetweens;
+        const auto at = std::ranges::find(items, target, &ShapeLayer::Id);
+        if (remove) {
+            if (at == items.end()) return false;
+            items.erase(at);
+        } else {
+            if (!family->CanInsert(weight, target)) return false;
+            const bool insert = at == items.end();
+            if (insert) family->Resolve(weight, [&](auto l, float w) { mix[n++] = {l, w}; });
+            const bool normals = family->Primary.Normals || std::ranges::any_of(items, &ShapeLayer::Normals);
+            if (insert) items.push_back({target, old, std::string{name}, weight, normals});
+            else {
+                at->Name = name;
+                at->Weight = weight;
+            }
+            std::ranges::sort(items, {}, &ShapeLayer::Weight);
+            if (!insert) return true;
+        }
+    } else if (remove) {
+        r.DefaultMorphWeights.erase(r.DefaultMorphWeights.begin() + (family - shapes.begin()));
+        shapes.erase(family);
+    } else if (family != shapes.end()) {
+        family->Primary.Name = name;
+        return true;
+    } else {
+        shapes.push_back({{target, old, std::string{name}}, {}});
+        r.DefaultMorphWeights.push_back(0.f);
+    }
+    r.NextShape = std::max(r.NextShape, target + 1);
+    uint32_t count = old + 1;
+    std::vector<uint32_t> mapping;
+    if (remove) {
+        // Compact surviving layers in physical order so the same blocks can be reused.
+        mapping.resize(old, InvalidOffset);
+        for (auto &s : shapes) s.EachLayer([&](auto &l) { mapping[l.Layer] = 0; });
+        count = 0;
+        for (auto &l : mapping)
+            if (l != InvalidOffset) l = count++;
+        for (auto &s : shapes) s.EachLayer([&](auto &l) { l.Layer = mapping[l.Layer]; });
+    }
+    auto &m = Buffers.Morph;
+    const uint32_t blocks = TileCount(Buffers.Vertices.LiveBound(r.Vertices), MeshElementBlockSize);
+    auto next = remove ? r.Morph : m.Values.Allocate(blocks * count);
+    if (count && blocks) {
+        const auto src = m.Values.Get(r.Morph);
+        const auto dst = m.Values.GetMutable(next);
+        for (uint32_t b = 0; b < blocks; ++b) {
+            if (remove) {
+                for (uint32_t i = 0; i < old; ++i)
+                    if (mapping[i] != InvalidOffset) dst[b * count + mapping[i]] = src[b * old + i];
+            } else {
+                if (old) std::copy_n(src.begin() + b * old, old, dst.begin() + b * count);
+                auto &out = dst[b * count + old];
+                out.fill({});
+                for (uint32_t k = 0; k < n; ++k) {
+                    const auto &[l, w] = mix[k];
+                    const auto &in = src[b * old + l];
+                    for (uint32_t i = 0; i < MeshElementBlockSize; ++i) {
+                        out[i].PositionDelta += w * in[i].PositionDelta;
+                        out[i].NormalDelta += w * in[i].NormalDelta;
+                    }
+                }
+            }
+        }
+    }
+    if (remove) m.Values.Shrink(next, blocks * count);
+    else m.Release(r.Morph);
+    r.Morph = next;
+    r.MorphTargetCount = count;
+    return true;
+}
+
 void MeshStore::CreateDeformSource(uint32_t id, const std::optional<ArmatureDeformData> &deform, const std::optional<MorphTargetData> &morph) {
     auto &record = WriteRecord(id);
     const auto vertex_count = Buffers.Vertices.Count(record.Vertices);
@@ -2303,7 +2386,7 @@ void MeshStore::CreateDeformSource(uint32_t id, const std::optional<ArmatureDefo
         const auto skin = Buffers.Skin.Values.Buffer.GetMutableSpan<BoneDeformVertex>({record.Skin.Offset * MeshElementBlockSize, record.Skin.Count * MeshElementBlockSize});
         for (uint32_t v = 0; v < vertex_count; ++v) {
             for (uint32_t g = 0; g < record.SkinGroups; ++g) {
-                const auto i = size_t(v) * deform->Groups + g;
+                const auto i = deform->Joints.size() == deform->Groups ? g : size_t(v) * deform->Groups + g;
                 skin[ElementAttribute<BoneDeformVertex>::Index({0u, 0u}, v, g, record.SkinGroups)] = {.Joints = deform->Joints[i], .Weights = deform->Weights[i]};
             }
         }
@@ -2311,14 +2394,26 @@ void MeshStore::CreateDeformSource(uint32_t id, const std::optional<ArmatureDefo
     if (morph && morph->TargetCount > 0) {
         record.MorphTargetCount = morph->TargetCount;
         const bool has_normal_deltas = !morph->NormalDeltas.empty();
-        std::vector<MorphTargetVertex> targets(uint64_t(vertex_count) * record.MorphTargetCount);
-        for (size_t i = 0; i < targets.size(); ++i) {
-            targets[i] = {.PositionDelta = morph->PositionDeltas[i], .NormalDelta = has_normal_deltas ? morph->NormalDeltas[i] : vec3{0}};
-        }
-        Buffers.Morph.Initialize(record.Morph, vertex_count, targets, record.MorphTargetCount);
-        record.MorphBlocksReady = true;
+        Buffers.Morph.Initialize(record.Morph, vertex_count, {}, record.MorphTargetCount);
+        const auto targets = Buffers.Morph.Values.Buffer.GetMutableSpan<MorphTargetVertex>({record.Morph.Offset * MeshElementBlockSize, record.Morph.Count * MeshElementBlockSize});
+        for (const auto &layer : morph->Sparse)
+            for (uint32_t i = 0; i < layer.Values.size(); ++i) {
+                const auto v = layer.Indices.empty() ? i : uint32_t(layer.Indices[i]);
+                targets[ElementAttribute<MorphTargetVertex>::Index({0u, 0u}, v, layer.Layer, record.MorphTargetCount)] = layer.Values[i];
+            }
+        if (!morph->PositionDeltas.empty())
+            for (uint32_t l = 0; l < record.MorphTargetCount; ++l)
+                for (uint32_t v = 0; v < vertex_count; ++v) {
+                    const auto i = size_t(l) * vertex_count + v;
+                    targets[ElementAttribute<MorphTargetVertex>::Index({0u, 0u}, v, l, record.MorphTargetCount)] = {morph->PositionDeltas[i], has_normal_deltas ? morph->NormalDeltas[i] : vec3{}};
+                }
+        record.Shapes = morph->Shapes;
+        record.NextShape = record.MorphTargetCount + 1;
+        if (record.Shapes.empty())
+            for (uint32_t l = 0; l < record.MorphTargetCount; ++l)
+                record.Shapes.push_back({{l + 1, l, std::format("Shape{}", l), 1, has_normal_deltas}, {}});
         record.DefaultMorphWeights = morph->DefaultWeights;
-        record.DefaultMorphWeights.resize(record.MorphTargetCount, 0.f);
+        record.DefaultMorphWeights.resize(record.Shapes.size(), 0.f);
     }
 }
 
@@ -2604,10 +2699,12 @@ uint32_t MeshStore::BeginTopologyOutput(uint32_t source, std::span<const uint32_
         .SelectionSummary = Buffers.SelectionSummary.Allocate(1),
         .ConnectivityFaceStarts = true,
         .SkinGroups = src.SkinGroups,
-        .MorphBlocksReady = src.MorphBlocksReady,
+        .CageDeform = src.CageDeform,
         .MorphTargetCount = src.MorphTargetCount,
         .HasAuthoredNormals = src.HasAuthoredNormals,
         .DefaultMorphWeights = src.DefaultMorphWeights,
+        .Shapes = src.Shapes,
+        .NextShape = src.NextShape,
         .Alive = true,
     };
     std::ranges::copy(materials, Buffers.PrimitiveMaterials.GetMutable(record.PrimitiveMaterials).begin());
@@ -3509,9 +3606,23 @@ store::Hash128 MeshStore::CanonicalHash(uint32_t id) const {
         bytes.insert(bytes.end(), view.begin(), view.end());
     };
     put(r.CornerAttributes), put(r.VertexAttributes), put(r.FacePrimitivesReady), put(r.VertexPrimitivesReady), put(r.ConnectivityFaceStarts);
-    put(r.SkinGroups), put(r.MorphBlocksReady), put(r.MorphTargetCount), put(r.TriangleCount), put(r.UnpairedCorners), put(r.HasAuthoredNormals), put(r.MorphShadingAuthored);
+    put(r.SkinGroups), put(r.CageDeform), put(r.MorphTargetCount), put(r.TriangleCount), put(r.UnpairedCorners), put(r.HasAuthoredNormals), put(r.MorphShadingAuthored);
     put_all(r.Interpolation);
     put_all(r.DefaultMorphWeights);
+    const auto put_layer = [&](const ShapeLayer &layer) {
+        put(layer.Id);
+        put(layer.Layer);
+        put_all(layer.Name);
+        put(layer.Weight);
+        put(layer.Normals);
+    };
+    put(r.NextShape);
+    put(r.Shapes.size());
+    for (const auto &shape : r.Shapes) {
+        put_layer(shape.Primary);
+        put(shape.Inbetweens.size());
+        for (const auto &layer : shape.Inbetweens) put_layer(layer);
+    }
     const RecordTables tables{Buffers, r};
     const auto put_shape = [&](const auto &table) {
         put(uint32_t(table.Entries.size()));

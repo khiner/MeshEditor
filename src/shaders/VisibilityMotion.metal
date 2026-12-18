@@ -8,10 +8,8 @@ inline bool SameTransform(Affine a, Affine b) {
 
 inline float3 ShutterLocalPosition(const thread Scene &scene, DrawData draw, uint vertex_id) {
     float3 position = float3(scene.Vertices(draw.VertexSlot)[scene.VertexAddress(draw, vertex_id)].Position);
-    ApplyMorphDeform(scene, draw, position, vertex_id, scene.View.MorphWeightsSlot);
-    float3 normal = float3(0.0f);
-    position = ApplyArmatureDeform(scene, draw, position, vertex_id, normal);
-    return position;
+    float3 unused=0;
+    return DeformPoint(scene,draw,position,vertex_id,unused);
 }
 
 inline float3 ShutterPosition(const thread Scene &scene, DrawData draw, uint vertex_id) {
@@ -48,7 +46,7 @@ inline float4 VisibilityMotion(
         };
         sample_draw(previous, before_draw);
         sample_draw(next, after_draw);
-        const bool deformed = draw.SkinGroups != 0u || draw.MorphDeformOffset != InvalidOffset ||
+        const bool deformed = draw.SkinGroups != 0u || draw.MorphWeightsOffset != InvalidOffset ||
             before_draw.VertexSlot != draw.VertexSlot || after_draw.VertexSlot != draw.VertexSlot ||
             before_draw.PointData.Slot != draw.PointData.Slot || after_draw.PointData.Slot != draw.PointData.Slot;
         if (!deformed && SameTransform(current, prev) && SameTransform(current, after)) {

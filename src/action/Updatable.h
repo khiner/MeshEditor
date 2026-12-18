@@ -17,6 +17,7 @@ struct ModalSoundControls;
 struct ModalTuning;
 struct Animations;
 struct ImageLight;
+struct ArmatureModifier;
 struct BoneDelta;
 struct OrbitToActive;
 struct CameraOptics;
@@ -38,7 +39,7 @@ struct TimelineTheme;
 
 namespace action {
 using UpdatableComponents = TypeList<
-    Transform, PosedLocal, BoneDelta, TransformGizmoState, OrbitToActive,
+    Transform, PosedLocal, BoneDelta, ArmatureModifier, TransformGizmoState, OrbitToActive,
     ViewportDisplay, AnisotropicFilter, ViewportTheme, InterfaceTheme, TimelineTheme, TimelineNavigation, MaterialPreviewLighting, RenderedLighting,
     SceneLight, ImageLight, CameraOptics, MaterialVariants, MaterialPreview,
     Animations,

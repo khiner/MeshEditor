@@ -668,7 +668,7 @@ std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, 
     const bool z_up = usd::UpAxis(stage) == "Z";
     const double scale = usd::MetersPerUnit(stage);
     std::map<std::string, std::vector<std::pair<std::string, std::string>>, std::less<>> poses;
-    std::map<std::string, std::string, std::less<>> joints, influences;
+    std::map<std::string, std::string, std::less<>> joints, influences, methods;
     for (const auto line : Split(dump, '\n')) {
         if (line.starts_with("~ pose ")) {
             const auto rest = line.substr(7u);
@@ -677,6 +677,10 @@ std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, 
         } else if (line.starts_with("~ skeleton ") && line.contains(" joints ")) {
             const auto rest = line.substr(11u);
             joints.emplace(rest.substr(0, rest.find(' ')), rest.substr(rest.find(" joints ") + 8u));
+        } else if (line.starts_with("~ deformation ")) {
+            const auto rest = line.substr(14u);
+            const auto split = rest.find(" method ");
+            methods.emplace(rest.substr(0, split), rest.substr(split + 8, rest.find(" shapes ") - split - 8));
         } else if (line.starts_with("~ influences ")) {
             const auto rest = line.substr(13u);
             influences.emplace(rest.substr(0, rest.find(' ')), rest.substr(rest.find(' ') + 1u));
@@ -719,7 +723,9 @@ std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, 
     for (const auto prim : usd::Children(usd::Root(stage))) bindings.append_range(usd::SkeletonBindings(std::array{prim}));
     std::set<std::string_view> skinned;
     for (const auto &skin : animation.Skins) {
-        const auto &path = scene.Meshes[skin.Mesh].Path;
+        const auto &node = scene.Nodes[skin.Node];
+        const auto &path = node.GprimPath.empty() ? node.Path : node.GprimPath;
+        if (const auto method = find(methods, path); method != methods.end() && skin.DualQuaternion != (method->second == "dualQuaternion")) return std::format("skin {} should use {}", path, method->second);
         const auto found = find(influences, path);
         if (found == influences.end()) return std::format("skin {} is no skin of the dump", path);
         skinned.insert(found->first);
@@ -729,7 +735,7 @@ std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, 
             if (const auto t = std::ranges::find(b.Targets, path, &usd::SkinTarget::Path); t != b.Targets.end()) std::tie(binding, target) = std::pair{&b, &*t};
         }
         if (!target) return std::format("skin {} is no skinned prim of the stage", path);
-        const auto primvars = usd::PrimvarsOf(std::span{&target->Target, 1u});
+        const auto &primvars = target->SkinPrimvars;
         const auto indices = std::ranges::find(primvars, std::string_view{"skel:jointIndices"}, &usd::Primvar::Name), weights = std::ranges::find(primvars, std::string_view{"skel:jointWeights"}, &usd::Primvar::Name);
         if (indices == primvars.end() || weights == primvars.end()) return std::format("skin {} lacks joint indices or weights", path);
         const auto index_array = usd::GetArray<int32_t>(indices->Value);
@@ -738,10 +744,12 @@ std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, 
         const auto n = std::max(indices->ElementSize, 1u);
         const bool constant = indices->Interpolation == "constant";
         const auto joint_count = uint32_t(target->Joints ? target->Joints->size() : binding->Joints.size());
-        const auto groups = skin.Deform.Groups;
-        const auto points = skin.Deform.Joints.size() / groups;
+        const auto &deform = animation.Skins[scene.Meshes[skin.Mesh].Skin].Deform;
+        const auto groups = deform.Groups;
+        const auto points = scene.Meshes[skin.Mesh].Data.Positions.size();
+        const auto count = constant ? groups : points * groups;
         if (skin.Joints != target->JointMap) return std::format("skin {} holds joints other than its skeleton joints", path);
-        if (groups != (n + 3u) / 4u || points != scene.Meshes[skin.Mesh].Data.Positions.size() || skin.Deform.Weights.size() != points * groups) return std::format("skin {} holds {} influences for {} points", path, skin.Deform.Joints.size(), scene.Meshes[skin.Mesh].Data.Positions.size());
+        if (groups != (n + 3u) / 4u || deform.Joints.size() != count || deform.Weights.size() != count) return std::format("skin {} holds {} influences for {} points", path, deform.Joints.size(), points);
         std::vector<int32_t> joints;
         std::vector<float> joint_weights;
         std::vector<uvec4> held_joints(groups);
@@ -760,7 +768,7 @@ std::string AnimationDifference(std::string_view dump, const usd::Stage &stage, 
                 }
             }
             NormalizeWeights(held_weights);
-            if (!std::ranges::equal(held_joints, std::span{skin.Deform.Joints}.subspan(p * groups, groups)) || !std::ranges::equal(held_weights, std::span{skin.Deform.Weights}.subspan(p * groups, groups))) return std::format("skin {} point {} holds influences other than its own", path, p);
+            if (!std::ranges::equal(held_joints, std::span{deform.Joints}.subspan(constant ? 0u : p * groups, groups)) || !std::ranges::equal(held_weights, std::span{deform.Weights}.subspan(constant ? 0u : p * groups, groups))) return std::format("skin {} point {} holds influences other than its own", path, p);
         }
         const auto actual = std::format("{} {} {}", n, Hash(std::as_bytes(std::span{joints})), Hash(std::as_bytes(std::span{joint_weights})));
         if (actual != found->second) return std::format("skin {} influences read {} where the dump gives {}", path, actual, found->second);

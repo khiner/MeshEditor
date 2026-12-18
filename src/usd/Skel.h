@@ -29,6 +29,7 @@ struct SceneSkeleton {
     std::vector<Matrix4> Bind; // In the skeleton's space
     std::vector<Channel> Channels;
     std::string Animation; // Empty path for unbound animations
+    std::vector<uint32_t> SkinSlots; // First binding for each joint order, geometry bind and inverse bind set
     std::vector<SceneBoneConstraint> Constraints; // In each joint's stack order
 };
 
@@ -37,13 +38,15 @@ struct SceneSkin {
     uint32_t Node;
     uint32_t Skeleton;
     Matrix4 GeomBind;
+    bool DualQuaternion{};
+    uint32_t Slot{};
     std::vector<int32_t> Joints; // Map skin to skeleton indices with -1 for missing joints and an empty map for identical lists.
     std::vector<Matrix4> InverseBinds; // Optional explicit inverse bind matrices per skin joint.
     ArmatureDeformData Deform;
 };
 
 struct SceneBlendShapes {
-    uint32_t Mesh, Skeleton;
+    uint32_t Mesh, Skeleton, Node;
     std::vector<std::string> Names;
     std::vector<std::string> Paths;
     MorphTargetData Targets;

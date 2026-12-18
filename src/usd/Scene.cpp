@@ -230,7 +230,11 @@ struct Reader {
         uint32_t Index;
         std::vector<Prim> Chain;
     };
-    std::map<std::string, std::vector<GeometryRead>, std::less<>> MeshBySource, ShapeBySource;
+    // Weight repair depends on which joint slots exist, independent of their order in the skeleton.
+    using JointSlots = std::pair<size_t, std::vector<uint32_t>>; // Count and missing slots
+    std::map<std::string_view, JointSlots> SlotsByPath;
+    std::map<std::pair<std::string, JointSlots>, std::vector<GeometryRead>> MeshBySource;
+    std::map<std::string, std::vector<GeometryRead>, std::less<>> ShapeBySource;
     std::map<std::string, std::pair<uint32_t, uint32_t>, std::less<>> Gprims;
     std::map<std::string, uint32_t, std::less<>> PrototypeByPath;
     std::map<std::string, uint32_t, std::less<>> ProblemCounts;
@@ -519,6 +523,11 @@ struct Reader {
         };
         const auto a = source.back(), b = target.back();
         if (TypeName(a) != TypeName(b)) return false;
+        const auto shape_targets = [](Prim p) {
+            const auto rel = RelationshipOf(p, "skel:blendShapeTargets");
+            return rel ? Targets(*rel) : std::vector<std::string>{};
+        };
+        if (shape_targets(a) != shape_targets(b)) return false;
         constexpr std::array attributes{
             "points", "normals", "orientation", "faceVertexCounts", "faceVertexIndices", "curveVertexCounts", "type", "basis", "wrap", "tangents", "ids", "widths", "subdivisionScheme",
             "interpolateBoundary", "faceVaryingLinearInterpolation", "triangleSubdivisionRule", "creaseIndices", "creaseLengths", "creaseSharpnesses",
@@ -531,7 +540,7 @@ struct Reader {
         }
         const auto primvars = PrimvarsOf(source, NamesOf(source)), other_primvars = PrimvarsOf(target, NamesOf(target));
         // Store bind transforms per placement and joint indices and weights per geometry.
-        const auto geometry_primvar = [](const Primvar &p) { return p.Name != "skel:geomBindTransform"; };
+        const auto geometry_primvar = [](const Primvar &p) { return p.Name != "skel:geomBindTransform" && p.Name != "skel:skinningMethod"; };
         if (!std::ranges::equal(primvars | std::views::filter(geometry_primvar), other_primvars | std::views::filter(geometry_primvar), [&](const Primvar &p, const Primvar &q) {
                 if (p.Name != q.Name || p.Interpolation != q.Interpolation || p.ElementSize != q.ElementSize || !same_attribute(p.Value, q.Value) || !same_attribute(p.Indices, q.Indices)) return false;
                 const auto loose = std::format("mesheditor:looseEdges:{}", p.Name);
@@ -572,7 +581,8 @@ struct Reader {
         auto samples = !Sample ? SamplesOf(prim, primvars) : GeometrySamples{};
         if (!samples.Times.empty()) samples.Prim = PrototypeInstancePath(path);
         const auto source = Sample || !samples.Times.empty() ? path : GeometryKey(path);
-        auto &placements = MeshBySource[source];
+        const auto slots = SlotsByPath.find(path);
+        auto &placements = MeshBySource[{source, slots == SlotsByPath.end() ? JointSlots{} : slots->second}];
         for (const auto &[mesh_index, chain] : placements) {
             if (SameGeometry(chain, Chain)) {
                 node.Content = mesh_index;
@@ -1133,7 +1143,14 @@ struct Reader {
             ++SkelRootDepth;
             for (auto &binding : SkeletonBindings(Chain)) {
                 binding.Path = ProxyPath(std::move(binding.Path));
-                for (auto &target : binding.Targets) target.Path = ProxyPath(std::move(target.Path));
+                for (auto &target : binding.Targets) {
+                    target.Path = ProxyPath(std::move(target.Path));
+                    if (!std::ranges::contains(target.SkinPrimvars, "skel:jointIndices", &Primvar::Name)) continue;
+                    auto &[count, missing] = SlotsByPath[target.Path];
+                    count = target.Joints ? target.Joints->size() : binding.Joints.size();
+                    for (uint32_t i = 0; i < target.JointMap.size(); ++i)
+                        if (target.JointMap[i] < 0) missing.push_back(i);
+                }
                 Bindings.push_back(std::move(binding));
             }
         }
@@ -1250,7 +1267,6 @@ struct Reader {
             }
         } else if (type == "SkelAnimation" || type == "BlendShape") {
             SkeletalPrims.push_back({type, Path(prim), ProxyPath(Path(prim))});
-            if (type == "BlendShape" && std::ranges::any_of(PropertyNames(prim), [](const std::string &name) { return name.starts_with("inbetweens:"); })) Problem("Blend shape inbetweens are left out");
             visit_children = hold_kept = false;
         } else if (type == "GeometryLight" || type == "PortalLight") {
             Problem(std::format("{} prims are left out", type));
@@ -1798,20 +1814,24 @@ std::expected<Scene, std::string> ReadScene(const Stage &stage, std::string_view
     for (uint32_t s = 0; s < scene.Animation.Skeletons.size(); ++s) {
         const auto &skeleton = scene.Animation.Skeletons[s];
         const auto of_skeleton = [s](const auto &x) { return x.Skeleton == s; };
-        if (!std::ranges::any_of(scene.Animation.BlendShapes, of_skeleton) || std::ranges::any_of(scene.Animation.Skins, of_skeleton)) continue;
+        if (!skeleton.SkinSlots.empty() || !std::ranges::any_of(scene.Animation.BlendShapes, of_skeleton)) continue;
         if (skeleton.Joints.size() > 1u || !skeleton.Channels.empty() || std::ranges::any_of(skeleton.Rest, [](const Transform &t) { return t != Transform{}; })) continue;
         if (std::ranges::contains(scene.Nodes, skeleton.Node, &SceneNode::Parent)) continue;
         scene.Nodes[skeleton.Node].Content = std::monostate{};
         scene.Nodes[skeleton.Node].Dropped = true;
     }
-    // Use the first skin on a shared mesh.
-    for (uint32_t k = scene.Animation.Skins.size(); k-- > 0;) scene.Meshes[scene.Animation.Skins[k].Mesh].Skin = k;
-    for (uint32_t k = 0; k < scene.Animation.BlendShapes.size(); ++k) scene.Meshes[scene.Animation.BlendShapes[k].Mesh].BlendShapes = k;
-    // Skinned meshes use skeleton transforms and omit local transform channels.
-    std::erase_if(scene.Animation.Channels, [&](const Channel &channel) {
-        const auto *mesh = std::get_if<uint32_t>(&scene.Nodes[channel.Owner].Content);
-        return mesh && scene.Meshes[*mesh].Skin != NoIndex && channel.Field <= ChannelField::Scale;
-    });
+    // Only the geometry source owns vertex blocks. Placement and animation follow each bound node.
+    std::vector<bool> skinned(scene.Nodes.size());
+    for (uint32_t i = 0; i < scene.Animation.Skins.size(); ++i) {
+        const auto &skin = scene.Animation.Skins[i];
+        if (!skin.Deform.Joints.empty()) scene.Meshes[skin.Mesh].Skin = i;
+        skinned[skin.Node] = true;
+    }
+    for (uint32_t i = 0; i < scene.Animation.BlendShapes.size(); ++i) {
+        const auto &shapes = scene.Animation.BlendShapes[i];
+        if (shapes.Targets.TargetCount) scene.Meshes[shapes.Mesh].BlendShapes = i;
+    }
+    std::erase_if(scene.Animation.Channels, [&](const Channel &channel) { return channel.Field <= ChannelField::Scale && skinned[channel.Owner]; });
     ReadPhysics(stage, reader.C, reader.PhysicsPrims, scene);
     ReadAudio(stage, reader.C, reader.SoundPrims, scene);
     ReadVariants(stage, reader.VariantPrims, scene);

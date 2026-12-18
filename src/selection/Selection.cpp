@@ -47,11 +47,13 @@ vec3 EditSelectionCenter(const state::Registry &r) {
     const auto element = r.get<const EditMode>(state::Document).Value;
     vec3 center{};
     uint32_t vertex_count = 0;
-    for (const auto &[mesh_entity, object_entity] : r.get<const EditPrimaries>(state::Document).Transformable) {
+    const auto &primaries = r.get<const EditPrimaries>(state::Document);
+    const auto &target = r.get<const ShapeTarget>(state::Document);
+    for (const auto &[mesh_entity, object_entity] : primaries.Transformable) {
         const auto *stats = GetElementSelectionSummary(r, mesh_entity, element);
         if (!stats || stats->SelectedVertexCount == 0) continue;
         const auto &world = *WorldTransformOf(r, object_entity);
-        center += float(stats->SelectedVertexCount) * world.P + world.Linear * stats->PositionSum;
+        center += float(stats->SelectedVertexCount) * world.P + world.Linear * (stats->PositionSum + (target.Mesh == mesh_entity ? primaries.SelectedShapeOffset : vec3{}));
         vertex_count += stats->SelectedVertexCount;
     }
     return vertex_count > 0 ? center / float(vertex_count) : center;
