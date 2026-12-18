@@ -55,6 +55,8 @@ std::optional<uint32_t> DeclarationNamed(const mx::Library &lib, std::string_vie
 }
 // Resolve `info:id` against MaterialX declarations, including those for UsdShade.
 std::optional<uint32_t> DeclarationOf(const mx::Library &lib, std::string_view id) {
+    // MaterialX 1.38 used this id for the scalar-scale overload (MaterialXCore/Version.cpp).
+    if (id == "ND_normalmap") id = "ND_normalmap_float";
     if (const auto declaration = DeclarationNamed(lib, id)) return declaration;
     // Use the default version for native UsdShade shaders.
     if (id == "UsdPreviewSurface" || id == "UsdUVTexture" || id == "UsdTransform2d") return mx::NodeDeclarations(lib, id).front();
@@ -582,7 +584,7 @@ struct Analysis {
                 if (!index) return Unknown{};
                 component = uint32_t(index->V[0]);
             }
-            return Component(source, component);
+            return Component(source, component, mx::Words(out_type));
         }
         if (op.starts_with("combine")) return Combine(node, scope);
         if (op == "UsdTransform2d") {
@@ -711,8 +713,13 @@ struct Analysis {
         converted.Count = count;
         return converted;
     }
-    Expr Component(const Expr &source, uint32_t component) {
-        if (const auto *n = std::get_if<Number>(&source)) return component < n->V.size() ? Expr{Number{{n->V[component]}}} : Expr{Unknown{}};
+    Expr Component(const Expr &source, uint32_t component, uint32_t width) {
+        if (const auto *n = std::get_if<Number>(&source)) {
+            // Extract returns one vector from a matrix or one scalar from a vector.
+            if (component >= n->V.size() / width) return Unknown{};
+            const auto first = n->V.begin() + component * width;
+            return Number{{first, first + width}};
+        }
         if (const auto *uv = std::get_if<Coordinates>(&source)) {
             if (component > 1u) return Unknown{};
             const auto *row = &uv->M[component * 3u];

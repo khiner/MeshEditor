@@ -56,7 +56,7 @@ enum class SurfaceLobeKind : uint32_t { Diffuse,
                                         Dielectric };
 struct SurfaceLobe {
     SurfaceLobeKind Kind;
-    uint32_t Color, Weight, Normal, Roughness, Ior, Tangent;
+    uint32_t Color, Weight, Normal, Roughness, Ior, Tangent, Retroreflective;
     uint32_t Factors, Count;
 };
 enum class SurfaceFactorKind : uint32_t { Mix,
@@ -67,7 +67,7 @@ enum class SurfaceFactorKind : uint32_t { Mix,
                                           Filter };
 enum class SurfaceFilter : uint32_t { Opaque,
                                       Clear,
-                                      Dielectric,
+                                      Lobe,
                                       Mix,
                                       Add,
                                       Layer };

@@ -22,11 +22,12 @@ struct NativeSource {
     std::string_view Code{};
 };
 constexpr Domains WeightedDomains{DomainBit(Domain::Texel) | DomainBit(Domain::Surface)};
-constexpr std::array<NativeSource, 18> NativeSources{{
+constexpr std::array<NativeSource, 19> NativeSources{{
     {"elementindex", MeshDomains, {}, OpNeedsIndex, "{}.Index"},
     {"position", DomainBit(Domain::Vertex), WeightedDomains, OpNeedsPosition, "{}.Position"},
     {"normal", DomainBit(Domain::Vertex) | DomainBit(Domain::Face) | DomainBit(Domain::Corner), WeightedDomains, OpNeedsNormal, "normalize({}.Normal)"},
-    {"tangent", DomainBit(Domain::Corner), WeightedDomains, OpNeedsTangent, "normalize({}.Tangent)"},
+    {"tangent", DomainBit(Domain::Corner), WeightedDomains, OpNeedsTangent, "normalize({}.Tangent.xyz)"},
+    {"bitangent", DomainBit(Domain::Corner), WeightedDomains, OpNeedsTangent | OpNeedsNormal, "OpTangent({}, false, true)"},
     {"texcoord", DomainBit(Domain::Corner), WeightedDomains | DomainBit(Domain::Uv)},
     {"geomcolor", DomainBit(Domain::Vertex) | DomainBit(Domain::Corner), WeightedDomains}, // Color storage domain varies by record
     {"geompropvalue", MeshDomains, WeightedDomains},
@@ -295,7 +296,7 @@ void EmitFunction(Emitter &e, uint32_t declaration, std::span<const Arg> in, aut
 }
 
 // Read unavailable native values through a split attribute on the storage domain or fail without one.
-// Meshes lack a unique world transform, excluding world space.
+// Only a surface sample identifies the instance whose world transform applies.
 void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<const Arg> in, const std::string &result) {
     const auto &d = e.Lib.Declarations[declaration];
     const auto input = [&](std::string_view name) -> const Arg * {
@@ -306,7 +307,7 @@ void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<con
         const auto *arg = input(name);
         return arg && arg->Text == "world";
     };
-    if (world("space") || world("fromspace") != world("tospace")) {
+    if ((world("space") && e.Domain != Domain::Surface) || world("fromspace") != world("tospace")) {
         e.Failed = Fault::Unavailable;
         return;
     }
@@ -334,6 +335,12 @@ void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<con
     const auto value = [&]() -> std::string {
         if (!source->Code.empty()) {
             e.Needs |= source->Needs;
+            if (world("space")) {
+                if (node == "position") return std::format("TransformPoint(*{0}.World, {0}.Position)", p);
+                if (node == "normal") return std::format("normalize(TransformNormal(*{0}.World, {0}.Normal))", p);
+                e.Needs |= OpNeedsNormal;
+                return std::format("OpTangent({}, true, {})", p, node == "bitangent");
+            }
             return std::vformat(source->Code, std::make_format_args(p));
         }
         if (node == "texcoord") {
@@ -472,6 +479,14 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
     Emitter e{lib, domain, graph.Colors};
     Program program{};
     std::vector<NodeFault> faults;
+    // Lowering can leave unused branches, including surface-only inputs in a flat texture bake.
+    std::vector<bool> used(graph.Nodes.size());
+    for (const auto output : graph.Outputs) used[output.Node] = true;
+    for (size_t n = graph.Nodes.size(); n-- > 0;) {
+        if (!used[n]) continue;
+        for (const auto &input : graph.Nodes[n].Inputs)
+            if (const auto *link = std::get_if<Link>(&input.Source)) used[link->Node] = true;
+    }
     // Omit outputs for faulted nodes and their dependents.
     std::vector<std::optional<std::vector<Arg>>> node_outputs(graph.Nodes.size());
     std::vector<std::vector<mx::Type>> output_types(graph.Nodes.size());
@@ -485,6 +500,7 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
         return Arg{.Code = name, .Recipe = recipe};
     };
     for (uint32_t n = 0; n < graph.Nodes.size(); ++n) {
+        if (!used[n]) continue;
         const auto &node = graph.Nodes[n];
         e.Node = n;
         std::vector<mx::TypedInput> typed;

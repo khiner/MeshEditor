@@ -1,5 +1,6 @@
 #include "File.h"
 #include "Parallel.h"
+#include "Paths.h"
 #include "RunSuites.h"
 #include "TestPaths.h"
 #include "TransformMath.h"
@@ -493,6 +494,12 @@ std::vector<std::string> Comparable(std::string_view dump, bool materialx) {
             skipping = false;
         }
         if (materialx && !in_prims && (line.starts_with("  defaultPrim ") || line.starts_with("  meta "))) continue;
+        // Without a scale, both MaterialX normalmap overloads apply unit scale.
+        // USDKit can report the 1.38 scalar id where OpenUSD picks the vector overload.
+        if (line == R"(    default = "ND_normalmap_vector2")" && !lines.empty() && lines.back().starts_with("  attr info:id ")) {
+            const auto rest = dump.substr(view.data() - dump.data());
+            if (!rest.substr(0, rest.find("\nprim ")).contains("\n  attr inputs:scale ")) line = R"(    default = "ND_normalmap")";
+        }
         if (!skipping && !line.empty()) lines.push_back(std::move(line));
     }
     return lines;
@@ -1299,6 +1306,7 @@ int main(int argc, const char **argv) {
         if (argc == 3 && first == "--usd-worker") RunWorker(argv[2]);
         boost::ut::cfg<boost::ut::override> = {.filter = first};
     }
+    Paths::Init(MESHEDITOR_BUILD_DIR, MESHEDITOR_BUILD_DIR);
     return RunSuites();
 }
 

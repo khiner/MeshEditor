@@ -54,8 +54,8 @@ inline void SurfaceElements(thread OpPoint &p, device const BindlessSet &b, devi
 
 // The point fields a program reads at perspective weights over a triangle's corners, in its object's space.
 struct SurfaceCorners {
-    float3 Position[3], Normal[3], Tangent[3];
-    float4 Color[3];
+    float3 Position[3], Normal[3];
+    float4 Tangent[3], Color[3];
 };
 inline void SurfaceFields(const thread SurfaceCorners &corners, uint needs, float3 weights, thread OpPoint &p) {
     if (needs & OpNeedsPosition) p.Position = PerspectiveValue(weights, corners.Position[0], corners.Position[1], corners.Position[2]);
@@ -97,7 +97,7 @@ inline void ParticleFields(const thread Scene &scene, DrawData draw, uint v, flo
     const auto span = ReadPoint(scene, draw, v);
     const auto h = span.Position;
     const float u = 1.f - t;
-    p.Tangent = (h.B - h.A) * (u * u) + (h.C - h.B) * (2.f * t * u) + (h.D - h.C) * (t * t);
+    p.Tangent = float4((h.B - h.A) * (u * u) + (h.C - h.B) * (2.f * t * u) + (h.D - h.C) * (t * t), 1);
     if (attributes) {
         const uint a = span.Basis == PointBasis::Bezier ? span.Stencil.D : span.Stencil.C;
         SurfaceElements(p, scene.B, attributes, uint3(InvalidOffset), uint3(v, a, v), InvalidOffset, float3(u, t, 0));
@@ -111,6 +111,7 @@ inline void ParticleFields(const thread Scene &scene, DrawData draw, uint v, flo
 inline void PixelSurfacePoint(const thread Scene &scene, const thread ResolvedVisibility &resolved, float2 pixel, uint needs, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
     if (!(needs & (OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsColor | OpNeedsTexcoords)) && !attributes) return;
     const DrawData draw = resolved.Draw;
+    p.World = BindlessBuffer(Affine, scene.B, scene.View.ModelSlot) + draw.FirstInstance;
     if (draw.PointData.Slot != InvalidSlot) {
         const auto hit = TracePoint(scene, draw, resolved.Triangle, pixel);
         ParticleFields(scene, draw, resolved.Triangle, hit.Parameter, hit.Position, hit.Normal, hit.Color, attributes, p, neighbors);
@@ -131,7 +132,7 @@ inline void PixelSurfacePoint(const thread Scene &scene, const thread ResolvedVi
         for (uint s = 0u; s < 4u && (needs & OpNeedsTexcoords); ++s) uvs[s][c] = (sets >> s) & 1u ? scene.CornerUv(draw.CornerUvs[s], corner) : float2(0);
         if (needs & OpNeedsPosition) corners.Position[c] = scene.GetLocalPosition(draw, vertex_id);
         if (needs & OpNeedsNormal) corners.Normal[c] = CornerNormal(scene, draw, corner, vertex_id, coarse ? InvalidOffset : scene.CornerFace(draw, corner), coarse, triangle.CoarseNormal);
-        if (needs & OpNeedsTangent) corners.Tangent[c] = draw.CornerTangent.Slot != InvalidSlot ? scene.CornerTangent(draw.CornerTangent, corner).xyz : float3(0.0f);
+        if (needs & OpNeedsTangent) corners.Tangent[c] = draw.CornerTangent.Slot != InvalidSlot ? scene.CornerTangent(draw.CornerTangent, corner) : float4(0.0f);
         if (needs & OpNeedsColor) corners.Color[c] = draw.CornerColor.Slot != InvalidSlot ? scene.CornerColor(draw.CornerColor, corner) : float4(1.0f);
     }
     const PerspectiveWeights weights = TriangleWeights(pixel, clip[0], clip[1], clip[2], float2(scene.View.ViewportSize));
@@ -147,6 +148,7 @@ inline void HitSurfacePoint(const thread Scene &scene, const thread RayGeometry 
     if (!(needs & (OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsColor | OpNeedsTexcoords)) && !attributes) return;
     const RayTriangle triangle = ResolveRayTriangle(scene, geometry, hit.x, hit.y);
     const DrawData draw = triangle.Draw;
+    p.World = BindlessBuffer(Affine, scene.B, scene.View.ModelSlot) + draw.FirstInstance;
     const float2 barycentric = as_type<float2>(hit.zw);
     if (draw.PointData.Slot != InvalidSlot) {
         const auto surface = RayPointSurface(scene, triangle, barycentric);
@@ -161,7 +163,7 @@ inline void HitSurfacePoint(const thread Scene &scene, const thread RayGeometry 
         vertex_ids[c] = vertex_id;
         if (needs & OpNeedsPosition) corners.Position[c] = scene.GetLocalPosition(draw, vertex_id);
         if (needs & OpNeedsNormal) corners.Normal[c] = CornerNormal(scene, draw, corner, vertex_id, scene.CornerFace(draw, corner), false, float3(0.0f));
-        if (needs & OpNeedsTangent) corners.Tangent[c] = draw.CornerTangent.Slot != InvalidSlot ? scene.CornerTangent(draw.CornerTangent, corner).xyz : float3(0.0f);
+        if (needs & OpNeedsTangent) corners.Tangent[c] = draw.CornerTangent.Slot != InvalidSlot ? scene.CornerTangent(draw.CornerTangent, corner) : float4(0.0f);
         if (needs & OpNeedsColor) corners.Color[c] = draw.CornerColor.Slot != InvalidSlot ? scene.CornerColor(draw.CornerColor, corner) : float4(1.0f);
     }
     SurfaceFields(corners, needs, float3(1.0f - barycentric.x - barycentric.y, barycentric), p);

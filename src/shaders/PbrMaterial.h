@@ -323,20 +323,16 @@ struct PbrClosure {
 // Iterate the compiled lobes in place. Keep only one lobe's angular parameters live at a time.
 struct SurfaceTerm {
     SurfaceLobeKind Kind;
-    float3 N, T, B, Color;
+    float3 N, T, B, V, Color;
     float NdotV, Roughness;
     float2 Alpha;
-    float Ior, Albedo, MultipleScatter;
+    float Ior, Albedo, Compensation;
 
     bool Glossy() const { return Kind == SurfaceLobeKind::Dielectric; }
     bool Back() const { return Kind == SurfaceLobeKind::Translucent; }
-    float Compensation(float f) const { return 1 + f * MultipleScatter; }
-    float Directional(float vh) const {
-        return Albedo * Compensation(DielectricFresnel(vh, 1 / Ior));
-    }
-    float3 Energy() const { return Color * (Glossy() ? Directional(NdotV) : Albedo); }
+    float3 Energy() const { return Color * Albedo; }
     float Weight() const { return dot(abs(Energy()), float3(1.0f / 3)); }
-    float Pdf(float3 v, float3 l) const { return Glossy() ? GgxPdf(N, v, l, GgxAlpha(Roughness)) : DiffusePdf(N, l, 0); }
+    float Pdf(float3 l) const { return Glossy() ? GgxPdf(N, V, l, GgxAlpha(Roughness)) : DiffusePdf(N, l, 0); }
 };
 
 struct SurfaceTerms {
@@ -378,6 +374,7 @@ struct SurfaceTerms {
         t.Albedo = 1;
         t.Roughness = 0;
         if (t.Glossy()) {
+            t.V = l.Retroreflective != InvalidOffset && as_type<uint>(*Read(l.Retroreflective)) ? reflect(-V, n) : V;
             const float3 x = l.Tangent == InvalidOffset ? T : Vector(l.Tangent);
             t.T = safeNormalize(x - n * dot(x, n), safeNormalize(cross(B, n), T));
             t.B = cross(n, t.T);
@@ -388,8 +385,9 @@ struct SurfaceTerms {
             t.Ior = max(1e-6f, *Read(l.Ior));
             const float2 terms = MaterialXGgxTerms(t.NdotV, alpha);
             const float f0 = sq((t.Ior - 1) / (t.Ior + 1));
-            t.Albedo = f0 * terms.x + terms.y;
-            t.MultipleScatter = 1 / max(terms.x + terms.y, 1e-6f) - 1;
+            // MaterialX uses the hemispherical average Fresnel for GGX multiple scattering.
+            t.Compensation = 1 + (f0 + (1 - f0) / 21) * (1 / max(terms.x + terms.y, 1e-6f) - 1);
+            t.Albedo = (f0 * terms.x + terms.y) * t.Compensation;
         } else if (l.Roughness != InvalidOffset) {
             t.Roughness = *Read(l.Roughness);
             // MaterialX pbrlib's directional albedo fit for qualitative Oren-Nayar.
@@ -398,20 +396,20 @@ struct SurfaceTerms {
         }
         return t;
     }
-    float Coat(uint i, float vh) const {
-        const auto coat = Lobe(i);
-        const auto g = Angular(coat);
-        return 1 - max(*Read(coat.Weight), 0.f) * g.Directional(vh < 0 ? g.NdotV : vh);
+    float Coat(uint i) const {
+        const auto l = Lobe(i);
+        const float weight = max(*Read(l.Weight), 0.f);
+        return 1 - weight * (l.Kind == SurfaceLobeKind::Dielectric ? Angular(l).Albedo : 1.f);
     }
     // Keep composite coat attenuation out of the register footprint of ordinary lobes.
-    __attribute__((noinline)) float Filter(uint offset, float vh) const {
+    __attribute__((noinline)) float Filter(uint offset) const {
         float live[32];
         uint n = 0;
         const uint end = offset + 1 + Table[offset];
         for (uint j = offset + 1; j < end; j += 2) {
             const auto kind = SurfaceFilter(Table[j] & 255);
             const uint arg = Table[j + 1];
-            if (kind == SurfaceFilter::Dielectric) live[n++] = Coat(arg, vh);
+            if (kind == SurfaceFilter::Lobe) live[n++] = Coat(arg);
             else if (kind == SurfaceFilter::Clear || kind == SurfaceFilter::Opaque) live[n++] = float(kind == SurfaceFilter::Clear);
             else {
                 const float b = live[--n], a = live[n - 1];
@@ -421,12 +419,12 @@ struct SurfaceTerms {
         }
         return live[0];
     }
-    float3 Weighted(SurfaceLobe l, float3 color, float vh) const {
+    float3 Weighted(SurfaceLobe l, float3 color) const {
         const auto factors = reinterpret_cast<device const SurfaceFactor *>(Table + l.Factors);
         for (uint j = 0; j < l.Count; ++j) {
             const auto f = factors[j];
-            if (f.Kind == SurfaceFactorKind::Coat) color *= Coat(f.Source, vh);
-            else if (f.Kind == SurfaceFactorKind::Filter) color *= Filter(f.Source, vh);
+            if (f.Kind == SurfaceFactorKind::Coat) color *= Coat(f.Source);
+            else if (f.Kind == SurfaceFactorKind::Filter) color *= Filter(f.Source);
             else if (f.Kind == SurfaceFactorKind::Color) color *= saturate(Vector(f.Source));
             else {
                 const float w = *Read(f.Source);
@@ -435,17 +433,12 @@ struct SurfaceTerms {
         }
         return color;
     }
-    SurfaceTerm Get(uint i, float vh = -1, thread float *sample_weight = nullptr) const {
+    SurfaceTerm Get(uint i) const {
         const auto l = Lobe(i);
         auto t = Angular(l);
         const float3 color = Vector(l.Color);
         const float3 base = (t.Glossy() ? max(color, 0.f) : color) * max(*Read(l.Weight), 0.f);
-        // Selection uses view attenuation even when the evaluated response uses the half vector.
-        if (sample_weight) {
-            t.Color = Weighted(l, base, -1);
-            *sample_weight = t.Weight();
-        }
-        t.Color = Weighted(l, base, vh);
+        t.Color = Weighted(l, base);
         return t;
     }
 };

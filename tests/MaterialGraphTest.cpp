@@ -977,9 +977,10 @@ void TestMaterialGraphs() {
             <oren_nayar_diffuse_bsdf name="green" type="BSDF"><input name="color" type="color3" value="0,1,0"/><input name="roughness" type="float" value="0.7"/></oren_nayar_diffuse_bsdf>
             <time name="clock" type="float"/>
             <mix name="paint" type="BSDF"><input name="fg" type="BSDF" nodename="red"/><input name="bg" type="BSDF" nodename="green"/><input name="mix" type="float" nodename="clock"/></mix>
-            <dielectric_bsdf name="glaze" type="BSDF"/>
-            <translucent_bsdf name="back" type="BSDF"><input name="weight" type="float" value="0.15"/></translucent_bsdf>
-            <add name="base" type="BSDF"><input name="in1" type="BSDF" nodename="paint"/><input name="in2" type="BSDF" nodename="back"/></add>
+            <dielectric_bsdf name="glaze" type="BSDF"><input name="retroreflective" type="boolean" value="true"/></dielectric_bsdf>
+            <flake3d name="flakes" type="multioutput"/>
+            <translucent_bsdf name="back" type="BSDF"><input name="weight" type="float" nodename="flakes" output="rand"/></translucent_bsdf>
+            <layer name="base" type="BSDF"><input name="top" type="BSDF" nodename="back"/><input name="base" type="BSDF" nodename="paint"/></layer>
             <layer name="finish" type="BSDF"><input name="top" type="BSDF" nodename="glaze"/><input name="base" type="BSDF" nodename="base"/></layer>
             <uniform_edf name="light" type="EDF"><input name="color" type="color3" value="0,0,0.1"/></uniform_edf>
             <surface name="s" type="surfaceshader"><input name="bsdf" type="BSDF" nodename="finish"/><input name="edf" type="EDF" nodename="light"/></surface>
@@ -989,7 +990,7 @@ void TestMaterialGraphs() {
         for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
         const auto image = f.Image();
         const auto *program = f.R.try_get<const MaterialProgram>(material);
-        expect(program && program->Program && program->Words == 1 && !program->Surface.empty());
+        expect(program && program->Program && program->Words == 2 && !program->Surface.empty());
         if (LoadMaterialX(h, reload.Dir.Path, f, material)) expect(h.Image() == image);
         f.Do(action::timeline::SetFrame{12});
         const auto mixed = f.Image();

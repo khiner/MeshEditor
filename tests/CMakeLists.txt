@@ -15,13 +15,16 @@ target_compile_definitions(MeshEditorTests PRIVATE
 
 mesheditor_test(MeshEditorUsdTest UsdStageTest.cpp MeshEditorEditor mesheditor_support)
 set(usd_oracle_dir "${CMAKE_BINARY_DIR}/usd-oracle")
-target_compile_definitions(MeshEditorUsdTest PRIVATE MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}" MESHEDITOR_USD_ORACLE_DIR="${usd_oracle_dir}")
+target_compile_definitions(MeshEditorUsdTest PRIVATE
+    MESHEDITOR_BUILD_DIR="${CMAKE_BINARY_DIR}" MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}" MESHEDITOR_USD_ORACLE_DIR="${usd_oracle_dir}")
 
-# Compare stage imports with OpenUSD dumps regenerated on corpus, script or OpenUSD build changes.
+# Compare stage imports with OpenUSD dumps regenerated when scenes, MaterialX definitions, the script or OpenUSD change.
 set(MESHEDITOR_USD_ORACLE "${CMAKE_SOURCE_DIR}/../blender/lib/macos_arm64" CACHE PATH "Blender library folder whose OpenUSD Python build dumps the stage test's references")
 if(EXISTS "${MESHEDITOR_USD_ORACLE}/python/bin/python3.13")
     file(GLOB usd_oracle_libraries LIST_DIRECTORIES true "${MESHEDITOR_USD_ORACLE}/*/lib")
     list(JOIN usd_oracle_libraries ":" usd_oracle_library_path)
+    set(mtlx_dir "${CMAKE_SOURCE_DIR}/lib/materialx/libraries")
+    file(GLOB_RECURSE mtlx_definitions CONFIGURE_DEPENDS "${mtlx_dir}/*.mtlx")
     set(usd_oracle_stamps "")
     foreach(corpus tests/fixtures/usd external/usd-assets external/usd-museum)
         if(corpus MATCHES "^external/")
@@ -30,9 +33,11 @@ if(EXISTS "${MESHEDITOR_USD_ORACLE}/python/bin/python3.13")
             file(GLOB_RECURSE inputs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/${corpus}/*")
         endif()
         add_custom_command(OUTPUT "${usd_oracle_dir}/${corpus}.stamp"
-            COMMAND ${CMAKE_COMMAND} -E env "DYLD_LIBRARY_PATH=${usd_oracle_library_path}" "${MESHEDITOR_USD_ORACLE}/python/bin/python3.13" -I "${CMAKE_SOURCE_DIR}/script/UsdOracle.py" "${CMAKE_SOURCE_DIR}" "${corpus}" "${usd_oracle_dir}"
+            COMMAND ${CMAKE_COMMAND} -E env "DYLD_LIBRARY_PATH=${usd_oracle_library_path}"
+                "PXR_MTLX_STDLIB_SEARCH_PATHS=${mtlx_dir}"
+                "${MESHEDITOR_USD_ORACLE}/python/bin/python3.13" -I "${CMAKE_SOURCE_DIR}/script/UsdOracle.py" "${CMAKE_SOURCE_DIR}" "${corpus}" "${usd_oracle_dir}"
             COMMAND ${CMAKE_COMMAND} -E touch "${usd_oracle_dir}/${corpus}.stamp"
-            DEPENDS ${inputs} "${CMAKE_SOURCE_DIR}/script/UsdOracle.py" "${MESHEDITOR_USD_ORACLE}/usd/lib/libusd_ms.dylib"
+            DEPENDS ${inputs} ${mtlx_definitions} "${CMAKE_SOURCE_DIR}/script/UsdOracle.py" "${MESHEDITOR_USD_ORACLE}/usd/lib/libusd_ms.dylib"
             COMMENT "Dumping ${corpus} through OpenUSD"
             VERBATIM)
         list(APPEND usd_oracle_stamps "${usd_oracle_dir}/${corpus}.stamp")

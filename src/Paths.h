@@ -7,6 +7,7 @@ namespace Paths {
 void Init(std::filesystem::path base, std::filesystem::path user_data);
 
 const std::filesystem::path &Base();
+std::filesystem::path MaterialX();
 const std::filesystem::path &Res();
 // Return the resolved parent of Res(), the repository root in a build.
 const std::filesystem::path &Repo();

@@ -26,7 +26,7 @@ __attribute__((always_inline)) inline float SamplePdf(const thread PbrClosure &c
         for (uint i = 0; i < terms.Count(); ++i) {
             const auto t = terms.Get(i);
             if ((t.Glossy() ? weights.Specular : weights.Diffuse) <= 0) continue;
-            pdf += t.Weight() * t.Pdf(cl.V, L);
+            pdf += t.Weight() * t.Pdf(L);
         }
         return weights.Total > 0 ? pdf / weights.Total : 0;
     }
@@ -47,7 +47,7 @@ __attribute__((always_inline)) inline float3 SampleLobe(const thread PbrClosure 
             target -= t.Weight();
             if (target >= 0) continue;
             if (!t.Glossy()) return DiffuseSample(t.N, u, false);
-            const auto sample = GgxSample(t.N, cl.V, GgxAlpha(t.Roughness), u);
+            const auto sample = GgxSample(t.N, t.V, GgxAlpha(t.Roughness), u);
             return sample.pdf > 0 ? sample.direction : float3(0);
         }
         return float3(0);

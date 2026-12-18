@@ -1,5 +1,22 @@
 #pragma once
 #include "gpu/OpPoint.h"
+#include "TRSUtils.metal"
+
+// Build the frame only for programs that read it. Use the same fallback axis as surface shading.
+inline float3 OpTangent(const thread OpPoint &p, bool world, bool bitangent) {
+    float3 n = world ? TransformNormal(*p.World, p.Normal) : p.Normal;
+    n = normalize(n);
+    float3 t = world ? p.World->Linear.Unpack() * p.Tangent.xyz : p.Tangent.xyz;
+    t -= n * dot(n, t);
+    float sign = p.Tangent.w < 0 ? -1.f : 1.f;
+    if (world && determinant(p.World->Linear.Unpack()) < 0) sign = -sign;
+    if (dot(t, t) < 1e-12f) {
+        t = cross(abs(n.y) < .999f ? float3(0, 1, 0) : float3(1, 0, 0), n);
+        sign = 1;
+    }
+    t = normalize(t);
+    return bitangent ? sign * cross(n, t) : t;
+}
 
 inline float OpLoad(float, device const uint *words, uint index) { return as_type<float>(words[index]); }
 template<int N> inline vec<float, N> OpLoad(vec<float, N>, device const uint *words, uint index) {

@@ -38,13 +38,15 @@ struct OpImageTexture {
     uint64_t Texture{};
 };
 #else
+struct Affine;
 struct OpImageTexture; // Defined by the source that samples images
 
 // A mesh domain point uses Elements[0].
 // Weight the three triangle corners in Elements and their Vertices for texels and surface points.
 // Texel neighbors correspond to the next texel along each axis.
 struct OpPoint {
-    float3 Position, Normal, Tangent;
+    float3 Position, Normal;
+    float4 Tangent; // xyz and handedness
     float2 Texcoords[4]; // With V up
     float4 Color;
     int Index; // The element's ordinal among its record's live elements of the domain
@@ -56,6 +58,7 @@ struct OpPoint {
     device const OpAttributeRef *Attributes; // The program's named attributes in its order, and no values slot for an absent one
     uint Vertices[3];
     device const OpImageTexture *Images;
+    device const Affine *World; // Instance transform for surface programs
     thread const OpPoint *Neighbors;
     // A surface point's texture coordinates in each set with V down, then their derivatives along x in each set, then along y.
     thread const float2 *SurfaceTexcoords;

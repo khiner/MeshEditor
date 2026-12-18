@@ -108,8 +108,9 @@ DeclarationStatement Statement(const ref::NodeDef &d) {
     }
     for (const auto &output : d.getActiveOutputs()) {
         const auto &text = output->getAttribute("default");
-        const auto value = text.empty() ? nullptr : ref::Value::createValueFromStrings(text, output->getType());
-        statement.Outputs.push_back({output->getName(), output->getType(), ReferenceValue(output->getType(), value), output->getIsUniform(), std::string{}});
+        const auto geomprop = d.getDocument()->getGeomPropDef(text);
+        const auto value = text.empty() || geomprop ? nullptr : ref::Value::createValueFromStrings(text, output->getType());
+        statement.Outputs.push_back({output->getName(), output->getType(), ReferenceValue(output->getType(), value), output->getIsUniform(), geomprop ? text : std::string{}});
     }
     return statement;
 }

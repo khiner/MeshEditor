@@ -232,7 +232,10 @@ std::expected<std::vector<Document>, std::string> ReadDocuments(const fs::path &
 std::expected<Port, std::string> ParsePort(const xml::Element &e, bool input, const std::map<std::string, uint32_t, std::less<>> &geomprops) {
     const auto type = ParseType(xml::Find(e, "type"));
     if (!type) return Fail(std::format("port '{}' has unknown type '{}'", xml::Find(e, "name"), xml::Find(e, "type")));
-    auto default_value = ParseValue(*type, xml::Find(e, input ? "value" : "default"));
+    const auto value = xml::Find(e, input ? "value" : "default");
+    // An output default can name a geometric property, as in the flake nodes' world normal.
+    const bool geometric = !input && geomprops.contains(value);
+    auto default_value = ParseValue(*type, geometric ? std::string_view{} : value);
     auto enum_values = ParseValues(*type, xml::Find(e, "enumvalues"));
     auto ui_min = ParseOptionalValue(*type, xml::Find(e, "uimin"));
     auto ui_max = ParseOptionalValue(*type, xml::Find(e, "uimax"));
@@ -241,7 +244,7 @@ std::expected<Port, std::string> ParsePort(const xml::Element &e, bool input, co
     for (const auto &error : {default_value.error_or({}), enum_values.error_or({}), ui_min.error_or({}), ui_max.error_or({}), ui_soft_min.error_or({}), ui_soft_max.error_or({})}) {
         if (!error.empty()) return Fail(std::format("port '{}': {}", xml::Find(e, "name"), error));
     }
-    const auto geomprop_name = xml::Find(e, "defaultgeomprop");
+    const auto geomprop_name = geometric ? value : xml::Find(e, "defaultgeomprop");
     const auto geomprop = geomprops.find(geomprop_name);
     if (!geomprop_name.empty() && geomprop == geomprops.end()) return Fail(std::format("port '{}' reads unknown geometric property '{}'", xml::Find(e, "name"), geomprop_name));
     std::vector<std::string> enum_names;
@@ -918,7 +921,7 @@ void AddLibraryFolder(fs::path folder) { AddedFolders().push_back(std::move(fold
 
 const Library &Libraries() {
     static const Library library = [] {
-        const auto standard = Paths::Base() / "materialx";
+        const auto standard = Paths::MaterialX();
         std::vector folders{standard / "stdlib", standard / "cmlib", standard / "nprlib", standard / "pbrlib", standard / "bxdf", standard / "bxdf" / "translation", Paths::Res() / "nodes"};
         folders.append_range(AddedFolders());
         auto loaded = Load(folders);
@@ -1062,7 +1065,9 @@ constexpr std::array<float, 9> Ap1{1.705050992658f, -0.130256417507f, -0.0240033
 constexpr std::array<float, 9> AdobeRgb{1.39835574f, 0.f, 0.f, -0.398355744f, 1.f, -0.0429289893f, 0.f, 0.f, 1.04292899f};
 constexpr std::array<float, 9> DisplayP3{1.22493029f, -0.04205868f, -0.01964128f, -0.22492968f, 1.04205894f, -0.07864794f, 0.00000006f, -0.00000001f, 1.09828925f};
 constexpr std::array<float, 9> Rec2020{1.660491002f, -0.124550475f, -0.018150763f, -0.587641139f, 1.132899897f, -0.100578898f, -0.072849863f, -0.008349423f, 1.118729661f};
-constexpr std::array<Conversion, 15> Conversions{{
+constexpr std::array<float, 9> Ap0{2.521686186744f, -0.276479914230f, -0.015378064966f, -1.134130988240f, 1.372719087668f, -0.152975335867f, -0.387555198504f, -0.096239173438f, 1.16835340083f};
+constexpr std::array<float, 9> XyzD65{3.240969941905f, -0.969243636281f, 0.055630079697f, -1.53738317757f, 1.875967501508f, -0.203976958889f, -0.498610760293f, 0.041555057407f, 1.056971514243f};
+constexpr std::array<Conversion, 18> Conversions{{
     {"", "", Transfer::Linear, 1.f, Identity},
     {"lin_rec709", "lin_rec709_scene", Transfer::Linear, 1.f, Identity},
     {"raw", "raw", Transfer::Linear, 1.f, Identity},
@@ -1071,7 +1076,10 @@ constexpr std::array<Conversion, 15> Conversions{{
     {"g18_rec709", "g18_rec709_scene", Transfer::Gamma, 1.8f, Identity},
     {"g22_rec709", "g22_rec709_scene", Transfer::Gamma, 2.2f, Identity},
     {"rec709_display", "rec709_display", Transfer::Gamma, 2.4f, Identity},
+    {"lin_ap0_scene", "lin_ap0_scene", Transfer::Linear, 1.f, Ap0},
+    {"lin_ciexyzd65_scene", "lin_ciexyzd65_scene", Transfer::Linear, 1.f, XyzD65},
     {"acescg", "lin_ap1_scene", Transfer::Linear, 1.f, Ap1},
+    {"srgb_ap1_scene", "srgb_ap1_scene", Transfer::Srgb, 1.f, Ap1},
     {"g22_ap1", "g22_ap1_scene", Transfer::Gamma, 2.2f, Ap1},
     {"lin_adobergb", "lin_adobergb_scene", Transfer::Linear, 1.f, AdobeRgb},
     {"adobergb", "g22_adobergb_scene", Transfer::Gamma, 563.f / 256.f, AdobeRgb},

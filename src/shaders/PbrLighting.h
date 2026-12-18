@@ -40,31 +40,29 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
     float3 l_diffuse(0), l_glossy(0), transmitted(0);
     if (cl.HasSurface()) {
         const SurfaceTerms terms(cl);
-        const float3 h = safeNormalize(L + v, n);
-        const float vh = clampedDot(v, h);
         const bool traced = pdf != nullptr;
         const bool glossy = !traced || TracedReflection(cl.Roughness, cl.Surface->S.View) > 0;
         const bool back = traced && dot(cl.Surface->GeometricNormal, L) * dot(cl.Surface->GeometricNormal, v) < 0;
         for (uint i = 0; i < terms.Count(); ++i) {
-            float weight;
-            const auto t = terms.Get(i, light.Area ? -1 : vh, traced ? &weight : nullptr);
+            const auto t = terms.Get(i);
             if (!(t.Glossy() ? glossy : diffuse)) continue;
             if (traced) {
-                *pdf += weight * t.Pdf(v, L);
+                *pdf += t.Weight() * t.Pdf(L);
                 if (t.Back() != back) continue;
             }
             if (light.Area) {
-                if (t.Glossy()) l_glossy += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::ggx(lut, t.N, v, t.Roughness));
+                if (t.Glossy()) l_glossy += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::ggx(lut, t.N, t.V, t.Roughness));
                 else l_diffuse += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::diffuse(t.N, t.Back() ? -v : v));
                 continue;
             }
             const float nl = clampedDot(t.N, L);
             if (nl <= 0) continue;
             if (t.Glossy()) {
+                const float3 h = safeNormalize(L + t.V, t.N);
                 const float d = D_GGX_anisotropic(dot(t.N, h), dot(t.T, h), dot(t.B, h), t.Alpha.x, t.Alpha.y);
-                const float f = DielectricFresnel(vh, 1 / t.Ior);
+                const float f = DielectricFresnel(clampedDot(t.V, h), 1 / t.Ior);
                 const float weight = traced ? TracedReflection(t.Roughness, cl.Surface->S.View) : 1;
-                l_glossy += t.Color * (d * V_GGX(nl, t.NdotV, sq(t.Roughness)) * nl * f * t.Compensation(f) * weight);
+                l_glossy += t.Color * (d * V_GGX(nl, t.NdotV, sq(t.Roughness)) * nl * f * t.Compensation * weight);
             } else {
                 const float s = max(clampedDot(v, L) - nl * t.NdotV, 0.0f);
                 const float r = sq(t.Roughness);
@@ -128,8 +126,8 @@ __attribute__((always_inline)) inline PbrImageLight ImageLight(const thread Scen
             } else {
                 const float weight = untraced ? 1 - TracedReflection(t.Roughness, view) : 1;
                 if (weight <= 0) continue;
-                const float3 radiance = t.Alpha.x == t.Alpha.y ? GgxEnvironment(scene, t.N, cl.V, t.Roughness) :
-                    getIBLRadianceAnisotropy(scene, t.N, cl.V, t.Roughness, 1 - min(t.Alpha.x,t.Alpha.y) / max(t.Alpha.x,t.Alpha.y), t.Alpha.x > t.Alpha.y ? t.B : t.T);
+                const float3 radiance = t.Alpha.x == t.Alpha.y ? GgxEnvironment(scene, t.N, t.V, t.Roughness) :
+                    getIBLRadianceAnisotropy(scene, t.N, t.V, t.Roughness, 1 - min(t.Alpha.x,t.Alpha.y) / max(t.Alpha.x,t.Alpha.y), t.Alpha.x > t.Alpha.y ? t.B : t.T);
                 glossy += t.Energy() * weight * radiance;
             }
         }

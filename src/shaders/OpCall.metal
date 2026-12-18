@@ -72,7 +72,7 @@ inline float3 OpCornerNormal(device const BindlessSet &b, OpGeometry g, Connecti
 }
 
 // A corner's tangent, and zero without tangents.
-inline float3 OpCornerTangent(device const BindlessSet &b, OpGeometry g, uint corner) { return g.Tangents.Slot == InvalidSlot ? float3(0.0f) : float3(BindlessBuffer(packed_float4, b, g.Tangents.Slot)[g.Tangents.Offset + corner].xyz); }
+inline float4 OpCornerTangent(device const BindlessSet &b, OpGeometry g, uint corner) { return g.Tangents.Slot == InvalidSlot ? float4(0.0f) : float4(BindlessBuffer(packed_float4, b, g.Tangents.Slot)[g.Tangents.Offset + corner]); }
 // A corner's coordinates in the texture coordinate set with V up, and zero for an absent set.
 inline float2 OpCornerTexcoord(device const BindlessSet &b, SlotOffset uvs, uint corner) {
     if (uvs.Slot == InvalidSlot) return float2(0.0f);
@@ -125,7 +125,8 @@ inline OpPoint OpTrianglePoint(device const BindlessSet &b, constant OpCall &cal
         p.Vertices[c] = conn.VertexOf(corners[c]);
     }
     p.Vertex = p.Vertices[0];
-    p.Position = p.Normal = p.Tangent = float3(0.0f);
+    p.Position = p.Normal = float3(0.0f);
+    p.Tangent = float4(0.0f);
     p.Color = float4(0.0f);
     for (uint s = 0u; s < 4u; ++s) p.Texcoords[s] = float2(0.0f);
     for (uint c = 0u; c < 3u; ++c) {

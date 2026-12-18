@@ -238,6 +238,8 @@ std::optional<uint32_t> LowerDistributions(OpGraph &graph, std::span<const uint1
             if (bsdf && table) {
                 if (!(x && y) || (name != "add" && !mix)) continue;
                 const auto &lhs = branches[a], &rhs = branches[b];
+                // Adding two partially covering lobes also adds their coverage.
+                if (!mix && lhs.Given("weight")) continue;
                 if (lhs.Given("normal") != rhs.Given("normal") || lhs.Get("weight") != rhs.Get("weight") || lhs.Given("roughness") != rhs.Given("roughness")) continue;
                 if (!std::holds_alternative<Link>(*x) && !std::holds_alternative<Link>(*y) && !(mix && std::holds_alternative<Link>(n.Get("mix")))) continue;
             }
@@ -310,7 +312,7 @@ std::optional<uint32_t> LowerDistributions(OpGraph &graph, std::span<const uint1
     constexpr uint32_t Opaque = 0, Clear = 1;
     std::vector<Pass> passes{{Filter::Opaque}, {Filter::Clear}};
     const auto coat = [&](uint32_t id) -> SurfaceFactor {
-        if (passes[id].Kind == Filter::Dielectric) return {Factor::Coat, passes[id].Source};
+        if (passes[id].Kind == Filter::Lobe) return {Factor::Coat, passes[id].Source};
         const auto start = uint32_t(data.size());
         data.push_back(0);
         const auto write = [&](this const auto &self, uint32_t i) -> void {
@@ -363,10 +365,10 @@ std::optional<uint32_t> LowerDistributions(OpGraph &graph, std::span<const uint1
         const bool glossy = name == "dielectric_bsdf";
         const auto kind = glossy ? SurfaceLobeKind::Dielectric : n.Color ? SurfaceLobeKind::Diffuse :
                                                                            SurfaceLobeKind::Translucent;
-        lobes.push_back({kind, ref(n.Color ? *n.Color : n.Get(glossy ? "tint" : "color"), Type::Color3), ref(n.Get("weight")), ref(n.Given("normal"), Type::Vector3), glossy ? ref(n.Get("roughness"), Type::Vector2) : ref(n.Given("roughness")), glossy ? ref(n.Get("ior")) : InvalidOffset, ref(n.Given("tangent"), Type::Vector3), uint32_t(data.size()), uint32_t(path.size())});
+        lobes.push_back({kind, ref(n.Color ? *n.Color : n.Get(glossy ? "tint" : "color"), Type::Color3), ref(n.Get("weight")), ref(n.Given("normal"), Type::Vector3), glossy ? ref(n.Get("roughness"), Type::Vector2) : ref(n.Given("roughness")), glossy ? ref(n.Get("ior")) : InvalidOffset, ref(n.Given("tangent"), Type::Vector3), ref(n.Given("retroreflective"), Type::Boolean), uint32_t(data.size()), uint32_t(path.size())});
         for (const auto &f : path | std::views::reverse) AppendWords(data, f);
-        if (!need_pass || !glossy) return Opaque;
-        passes.push_back({Filter::Dielectric, uint32_t(lobes.size() - 1)});
+        if (!need_pass || (!glossy && !n.Given("weight"))) return Opaque;
+        passes.push_back({Filter::Lobe, uint32_t(lobes.size() - 1)});
         return uint32_t(passes.size() - 1);
     };
     const auto edf = ref(emission, Type::Color3);
