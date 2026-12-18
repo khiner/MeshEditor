@@ -8,6 +8,7 @@
 #include "render/RenderSchema.h"
 
 #include <memory>
+#include <unordered_map>
 
 struct GpuBuffers;
 struct PBRMaterial;
@@ -20,7 +21,8 @@ struct Registry;
 // Create pattern, ray hit, covered surface and fragment pipelines on first use of a patterned material.
 struct PatternPasses {
     mtl::ComputePipeline Classify, Arguments, HitArguments, UnderList;
-    mtl::ComputeDriver &Driver, &HitDriver, &FragmentDriver;
+    mtl::ComputeDriver &HitDriver, &FragmentDriver;
+    std::unordered_map<uint32_t, mtl::ComputeDriver *> Primary{};
 };
 
 // Follow Count material patterns in record order with their lookup tables.
@@ -29,6 +31,7 @@ struct MaterialPatterns {
     uint32_t Count{};
     std::vector<Range> Values;
     uint32_t Words{};
+    uint32_t CommonNeeds{InvalidOffset}; // All programs use these inputs, or InvalidOffset for a mixed set.
 };
 void Reset(MaterialPatterns &, state::Registry &);
 // Omit patterns when all material inputs are static.

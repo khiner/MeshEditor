@@ -1292,18 +1292,17 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         view->FragmentCapacity = lists ? lists->Capacity : 0u;
     }
     auto &gpu = r.Resources.get<mtl::Gpu>();
+    const auto pattern_driver = [&](const char *name, std::vector<mtl::FunctionConstant> constants = {}) -> mtl::ComputeDriver & {
+        mtl::FunctionRef function{.Path = "SurfacePattern.metal", .Name = name, .Constants = std::move(constants), .BinaryLinking = true};
+        return mtl::AddDriver(gpu.get<mtl::ProgramRegistry>(), [&libraries = gpu.get<mtl::LibraryCache>(), function = std::move(function)](const NS::Array *functions) {
+            return mtl::ComputePipeline{libraries, function, functions};
+        });
+    };
     if (pattern_targets && !gpu.find<PatternPasses>()) {
-        auto &libraries = gpu.get<mtl::LibraryCache>();
-        auto &programs = gpu.get<mtl::ProgramRegistry>();
-        const auto driver = [&](const char *name) -> mtl::ComputeDriver & {
-            return mtl::AddDriver(programs, [&libraries, name](const NS::Array *functions) {
-                return mtl::ComputePipeline{libraries, {.Path = "SurfacePattern.metal", .Name = name, .BinaryLinking = true}, functions};
-            });
-        };
-        const auto kernel = [&](const char *name) { return mtl::ComputePipeline{libraries, {"SurfacePattern.metal", name}}; };
+        const auto kernel = [&](const char *name) { return mtl::ComputePipeline{gpu.get<mtl::LibraryCache>(), {"SurfacePattern.metal", name}}; };
         gpu.emplace<PatternPasses>(
             kernel("SurfacePatternClassify"), kernel("SurfacePatternArguments"), kernel("SurfacePatternHitArguments"), kernel("SurfacePatternUnderList"),
-            driver("SurfacePatternDriver"), driver("SurfacePatternHitDriver"), driver("SurfacePatternFragmentDriver")
+            pattern_driver("SurfacePatternHitDriver"), pattern_driver("SurfacePatternFragmentDriver")
         );
     }
     const auto *pbr = show_rendered ? &pipelines.Main.Compiler.Variant(pbr_features) : nullptr;
@@ -1509,7 +1508,9 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
     // Evaluate pattern words before shading the visibility image.
     if (pattern_targets && need_visibility) {
-        const auto &passes = gpu.get<const PatternPasses>();
+        auto &passes = gpu.get<PatternPasses>();
+        auto &primary = passes.Primary[patterns.CommonNeeds];
+        if (!primary) primary = &pattern_driver("SurfacePatternDriver", {{0, MTL::DataTypeUInt, patterns.CommonNeeds}});
         const auto &work = pattern_targets->Work;
         chain.BeginBlit(MTL::StageFragment)->fillBuffer(*work, NS::Range::Make(0, sizeof(uint32_t)), 0);
         const auto compute = chain.BeginCompute("SurfacePattern", MTL::StageFragment | MTL::StageBlit);
@@ -1523,7 +1524,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         passes.Arguments.Bind(compute);
         compute->dispatchThreads({1, 1, 1}, {1, 1, 1});
         mtl::ComputeBarrier(compute);
-        mtl::Bind(compute, passes.Driver, BufferIndex_Programs);
+        mtl::Bind(compute, *primary, BufferIndex_Programs);
         compute->dispatchThreadgroups(work.Address() + sizeof(uint32_t), {64, 1, 1});
     }
     const bool build_pyramid = show_fill && phase == RenderPhase::Full && cull_scene_meshlets;

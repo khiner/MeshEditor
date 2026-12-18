@@ -15,6 +15,7 @@ class BinaryFunction;
 } // namespace MTL4
 
 namespace mtl {
+struct ProgramRegistry;
 // Table entry i identifies program i for compute or fragment calls.
 template<typename P> struct Driver {
     // Use handles from the same pipeline state for every linked program.
@@ -22,9 +23,10 @@ template<typename P> struct Driver {
         P Pipeline;
         Resident<MTL::VisibleFunctionTable> Table;
     };
+    const ProgramRegistry &Registry;
     std::function<P(const NS::Array *)> Make;
     // Retain replaced pipelines through completion of commands that bind them.
-    std::shared_ptr<const Linked> Current{};
+    mutable std::shared_ptr<const Linked> Current{};
 };
 using ComputeDriver = Driver<ComputePipeline>;
 using RenderDriver = Driver<RenderPipeline>;
@@ -48,9 +50,9 @@ struct ProgramRegistry {
     std::deque<RenderDriver> RenderDrivers;
 };
 
-// Return source indices after compiling new programs and linking them into every driver.
+// Compile new programs together and invalidate linked drivers until their next use.
 std::vector<uint32_t> AddPrograms(ProgramRegistry &, std::span<const std::string> sources);
-// Rebuild the pipeline with make whenever programs are added.
+// Link a pipeline and its table together with make.
 // Enable BinaryLinking on the pipeline function reference.
 ComputeDriver &AddDriver(ProgramRegistry &, std::function<ComputePipeline(const NS::Array *)> make);
 RenderDriver &AddDriver(ProgramRegistry &, std::function<RenderPipeline(const NS::Array *)> make);

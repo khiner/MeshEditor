@@ -838,6 +838,7 @@ kernel void LobeIntegrals(uint i [[thread_position_in_grid]], device const float
     const float roughness = cases[i].x, mu = cases[i].y;
     const float3 v{sqrt(1.0f - mu * mu), 0.0f, mu};
     const float2 inverse = ZeltnerInverse(mu, roughness);
+    const EonLobe white_lobe = PrepareEon(float3(1.0f), roughness, mu), gray_lobe = PrepareEon(float3(0.5f), roughness, mu);
     // The polar steps are dense at grazing angles, where a smooth fuzz lobe peaks.
     constexpr uint Polar = 2048u, Azimuth = 512u;
     float white = 0.0f, gray = 0.0f, fuzz = 0.0f, fuzz_cosine = 0.0f;
@@ -847,8 +848,8 @@ kernel void LobeIntegrals(uint i [[thread_position_in_grid]], device const float
         for (uint p = 0u; p < Azimuth; ++p) {
             const float phi = 2.0f * M_PI_F * (float(p) + 0.5f) / float(Azimuth);
             const float3 l{s * cos(phi), s * sin(phi), c};
-            white += EonValue(float3(1.0f), roughness, c, mu, dot(l, v)).x * dw;
-            gray += EonValue(float3(0.5f), roughness, c, mu, dot(l, v)).x * dw;
+            white += white_lobe.Value(c, mu, dot(l, v)).x * dw;
+            gray += gray_lobe.Value(c, mu, dot(l, v)).x * dw;
             const float d = ZeltnerDistribution(l, inverse);
             fuzz += d * dw;
             fuzz_cosine += d * c * dw;
@@ -861,7 +862,7 @@ kernel void LobeIntegrals(uint i [[thread_position_in_grid]], device const float
         const float2 u{(float(k) + 0.5f) / float(Samples), float(h >> 8) / 16777216.0f};
         const float radius = sqrt(u.x), phi = 2.0f * M_PI_F * u.y;
         const float3 l{radius * cos(phi), radius * sin(phi), sqrt(max(0.0f, 1.0f - u.x))};
-        gray_sampled += EonValue(float3(0.5f), roughness, l.z, mu, dot(l, v)).x / (max(l.z, 1e-7f) / M_PI_F);
+        gray_sampled += gray_lobe.Value(l.z, mu, dot(l, v)).x / (max(l.z, 1e-7f) / M_PI_F);
         float pdf;
         const float3 w = ZeltnerSample(u, inverse, pdf);
         fuzz_sampled += w.z;
@@ -891,7 +892,7 @@ kernel void LobeIntegrals(uint i [[thread_position_in_grid]], device const float
     constexpr sampler linear(coord::normalized, address::clamp_to_edge, filter::linear);
     const float3 table = lut.sample(linear, float2(roughness, sqrt(saturate(1.0f - mu))) * (63.0f / 64.0f) + (0.5f / 64.0f), 1u, level(0)).xyz;
     device float *o = out + i * 16u;
-    o[0] = white; o[1] = EonAlbedo(float3(1.0f), roughness, mu).x; o[2] = gray; o[3] = EonAlbedo(float3(0.5f), roughness, mu).x;
+    o[0] = white; o[1] = white_lobe.Albedo.x; o[2] = gray; o[3] = gray_lobe.Albedo.x;
     o[4] = fuzz; o[5] = fuzz_cosine; o[6] = gray_sampled / float(Samples); o[7] = fuzz_sampled / float(Samples);
     o[8] = mismatch; o[9] = max3(abs(tinted.x - schlick.x), abs(tinted.y - schlick.y), abs(tinted.z - schlick.z)) / max3(schlick.x, schlick.y, schlick.z);
     o[10] = terms.x; o[11] = terms.y; o[12] = terms.z; o[13] = table.x; o[14] = table.y; o[15] = table.z;

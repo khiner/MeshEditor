@@ -11,6 +11,7 @@ void Reset(MaterialPatterns &patterns, state::Registry &) {
     patterns.Count = 0u;
     patterns.Values.clear();
     patterns.Words = 0u;
+    patterns.CommonNeeds = InvalidOffset;
 }
 
 std::span<const MaterialPattern> PatternRecords(const MaterialPatterns &patterns) {

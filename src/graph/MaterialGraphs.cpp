@@ -422,6 +422,8 @@ bool WritePatterns(state::Registry &r) {
             }
         }
         if (block) patterns.Values.push_back(block->Block);
+        if (!patterns.Words) patterns.CommonNeeds = program.Needs;
+        else if (patterns.CommonNeeds != program.Needs) patterns.CommonNeeds = InvalidOffset;
         patterns.Words = std::max(patterns.Words, program.Words);
     };
     for (const auto [material, program, record] : programs.each()) {

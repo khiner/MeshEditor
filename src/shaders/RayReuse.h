@@ -9,7 +9,7 @@
 struct RaySpatialReuse {
     texture2d<float, access::read> Guide, Samples, Incident, Validity;
     depth2d<float, access::read> Depth;
-    int2 Extent, Center, GridOffset;
+    int2 Extent, LastCell, Center, GridOffset;
     int Step;
     uint Count;
     float2x2 Rotation;
@@ -24,12 +24,12 @@ struct RaySpatialReuse {
         using namespace eevee_denoise;
         float2 xi = hammersley(index, Count);
         xi.y *= 1.0f - Random / float(Count);
-        const int2 cell = Center / Step + int2(floor(Rotation * sample_disk(xi) + 0.5f));
-        if (any(cell < 0) || any(cell >= (Extent + Step - 1) / Step)) return false;
+        const int2 cell = Center + int2(floor(Rotation * sample_disk(xi) + 0.5f));
+        if (any(uint2(cell) > uint2(LastCell))) return false;
         const int2 p = min(cell * Step + GridOffset, Extent - 1);
-        const float4 g = Guide.read(uint2(p)), data = Samples.read(uint2(p) / uint(Step));
+        const float4 g = Guide.read(uint2(p)), data = Samples.read(uint2(cell));
         if (Validity.read(uint2(p)).a == 0.0f || g.w != Material || g.z < 0.0f || data.w <= 0.0f) return false;
-        const float4 incoming = Incident.read(uint2(p) / uint(Step));
+        const float4 incoming = Incident.read(uint2(cell));
         const float3 neighbor = RayWorldPoint(float2(p), Depth.read(uint2(p)), float2(Extent), ClipToWorld);
         direction = normalize(data.xyz * incoming.w + (neighbor - World) * Bias);
         Radiance = incoming.rgb;

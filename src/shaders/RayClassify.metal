@@ -12,7 +12,7 @@ kernel void RayClassify(texture2d<float, access::read> guide [[texture(1)]], dep
     const uint step = view.RayStep;
     const uint frame = view.RayFrame + pc.SampleOffset;
     const uint2 offset = RayGridOffset(frame, step);
-    const uint2 cell = (pixel / step) * step;
+    const uint2 cell = pixel & ~(step - 1u);
     const uint2 center = min(cell + offset, extent - 1u);
     const float4 g = guide.read(pixel), cg = guide.read(center);
     const bool active_pixel = RayGuideActive(g, view.RayFastGI, view.RayReflections, view.RayMaxRoughness);
@@ -59,7 +59,7 @@ kernel void RayClassify(texture2d<float, access::read> guide [[texture(1)]], dep
         sample = (RayGuideRoughness(g) <= 0.08f && !RayGuideGlass(g)) || all(pixel == center) || !active_center || g.w != cg.w || dot(normal, DecodeRayNormal(g.xy)) < 0.98f || abs(RayGuideRoughness(g) - RayGuideRoughness(cg)) > 0.05f;
         if (pc.QuincunxGlass && RayGuideSmoothGlass(g)) {
             // The second sample is half a cell away in each axis.
-            const uint2 opposite = (offset + step / 2u) % step;
+            const uint2 opposite = (offset + step / 2u) & (step - 1u);
             sample |= all(pixel == min(cell + opposite, extent - 1u));
         }
         if (g.z >= 4.0f) sample = all(pixel == center) || !active_center || g.w != cg.w;

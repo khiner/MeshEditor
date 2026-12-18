@@ -29,7 +29,9 @@ inline bool RayLobeEmpty(float4 guide, uint lobe, texture2d<float, access::read>
     return RayGuideDeferred(guide) && lobe < 2u && all(weights.read(pixel).rgb == float3(0));
 }
 inline float2 RaySampleOffset(uint frame) { return float2(frame) * float2(0.754877666f, 0.569840296f); }
-inline uint2 RayGridOffset(uint frame, uint step) { return uint2(frame % step, (frame / step) % step); }
+// Full, half and quarter grids have power-of-two steps.
+inline uint2 RayGridCell(uint2 pixel, uint step) { return pixel >> ctz(step); }
+inline uint2 RayGridOffset(uint frame, uint step) { return uint2(frame, frame >> ctz(step)) & (step - 1u); }
 inline uint2 RayGridCenter(uint2 cell, uint frame, uint step, uint2 extent) {
     return min(cell * step + RayGridOffset(frame, step), extent - 1u);
 }

@@ -53,7 +53,6 @@ kernel void RayReconstruct(
     const int2 offset = int2(RayGridOffset(pc.Frame, uint(step)));
     const float2 grid = (float2(pixel) - float2(offset)) / float(step);
     const float2 random = fract(lut.read(NoisePixel(view, pixel), 0u).zw + RaySampleOffset(pc.Frame));
-    const int2 center = min(clamp(int2(floor(grid)) + int2(fract(grid) > random), int2(0), (extent - 1) / step) * step + offset, extent - 1);
     const float3 world = RayWorldPoint(float2(pixel), depth.read(pixel), float2(extent), pc.ClipToWorld.Unpack());
     const float3 normal = DecodeRayNormal(g.xy);
     const Scene scene{bindless, view, theme, workspace};
@@ -75,7 +74,8 @@ kernel void RayReconstruct(
         const float bias = max(0.2f, saturate((0.75f - roughness) / (0.75f - 0.3f)));
         RaySpatialReuse reuse{guide, ray_samples, incident, validity, depth};
         reuse.Extent = extent;
-        reuse.Center = center;
+        reuse.LastCell = int2(RayGridCell(size - 1u, uint(step)));
+        reuse.Center = clamp(int2(floor(grid)) + int2(fract(grid) > random), int2(0), reuse.LastCell);
         reuse.GridOffset = offset;
         reuse.Step = step;
         reuse.Count = count;
@@ -104,9 +104,10 @@ kernel void RayReconstruct(
                     if (luminance > 0.0f) reuse.Accumulate(reuse.Radiance * value / luminance * scale, luminance);
                 }
             } else {
+                const DeferredSharedLobe lobe{DecodeRayNormal(closure_normal.read(pixel).xy), RayGuideRoughness(g), pc.Lobe ? DeferredKind::Diffuse : DeferredKind::Ggx, 0};
                 for (uint i = 0; i < count; ++i) {
                     float3 direction;
-                    if (reuse.Sample(i, direction)) reuse.Accumulate(reuse.Radiance, DeferredSharedPdf({DecodeRayNormal(closure_normal.read(pixel).xy), RayGuideRoughness(g), pc.Lobe ? DeferredKind::Diffuse : DeferredKind::Ggx, 0}, v, direction));
+                    if (reuse.Sample(i, direction)) reuse.Accumulate(reuse.Radiance, DeferredSharedPdf(lobe, v, direction));
                 }
             }
         } else if (RayGuideGlass(g)) {

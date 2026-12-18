@@ -192,14 +192,13 @@ inline float SurfaceCoverage(device const PBRMaterial &m, float4 base_color) { r
 
 // Return coverage-weighted radiance reflected toward the camera.
 // The first ray's hit distance goes to `hit_distance`, negative for a miss, and the last ray's sample to `sample`.
-inline float3 ShadeIndirect(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, uint sample_count, thread float &roughness, thread float &hit_distance, thread RayReuseSample &sample) {
+inline float3 ShadeIndirect(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, uint sample_count, thread float &hit_distance, thread RayReuseSample &sample) {
     float4 base_color, unlit;
     if (ShadeUnlit<false>(scene, scene.View, ctx, uint(MeshPrimitiveTopology::Triangle), float2(0), base_color, unlit)) return float3(0);
     const PbrClosure cl = EvaluatePbrMaterial<false>(scene, scene.View, ctx, base_color, rt.Lut);
     constant SceneViewUBO &view = scene.View;
     const float3 position = ctx.In.WorldPosition;
-    roughness = TraceRoughness(cl);
-    const float reflection_weight = TracedReflection(roughness, view);
+    const float reflection_weight = TracedReflection(TraceRoughness(cl), view);
     const uint ray_count = (reflection_weight > 0.0f || TraceDiffuse) ? max(sample_count, 1u) : 0u;
     const RayLobeWeights weights = SampleWeights(cl, reflection_weight, TraceDiffuse);
     const AreaEmitter no_emitter{};
@@ -247,12 +246,6 @@ inline void ShadeReuse(const thread Scene &scene, const thread PbrContext &ctx, 
     }
 }
 
-// Shade anisotropic reflections per sample without a dedicated lobe sample and handle OpenPBR fuzz and rough diffuse outside deferred shading.
-inline bool DeferredOpaque(device const PBRMaterial &m) {
-    const bool open_pbr = EnableOpenPbr && m.Model == SurfaceModel::OpenPbr;
-    return !m.Unlit && m.Transmission.Factor == 0.0f && !(EnableAnisotropy && m.Anisotropy.Strength != 0.0f) &&
-        !(open_pbr && ((EnableFuzz && m.OpenPbr.FuzzWeight > 0.0f) || (EnableDiffuseRoughness && m.OpenPbr.DiffuseRoughness > 0.0f)));
-}
 // Multiply traced GGX and diffuse reflections by their deferred closure weights.
 struct DeferredClosure {
     float3 N, Reflection, Diffuse;
@@ -454,7 +447,12 @@ inline float4 ShadeRayPixel(const thread Scene &scene, const thread RayScene &ra
 #ifdef FILTER_AREA_SHADOWS
     ctx.ShadowNeighbors = ShadowNeighborhood::make(visibility_id, uint2(decoded.V.Position.xy), lane);
 #endif
-    const bool deferred = DeferredOpaque(material);
+    // Keep the same sample representation across the material, even where the graph evaluates to zero.
+    const bool anisotropic = EnableAnisotropy && (material.Anisotropy.Strength != 0.0f || ctx.Computes(PbrInput::AnisotropyStrength));
+    const bool open_pbr = EnableOpenPbr && material.Model == SurfaceModel::OpenPbr;
+    const bool fuzz = open_pbr && EnableFuzz && material.OpenPbr.FuzzWeight > 0.0f;
+    const bool rough_diffuse = open_pbr && EnableDiffuseRoughness && material.OpenPbr.DiffuseRoughness > 0.0f;
+    const bool deferred = !material.Unlit && !RayNeedsSpecialShading(anisotropic, fuzz, rough_diffuse, TraceDiffuse);
     DeferredClosure opaque{};
     float roughness = -1.0f;
     const float4 base = ShadeDirect(scene, ctx, rays, deferred ? &opaque : nullptr, TraceExtraLobes && deferred ? &weights : nullptr, roughness);
@@ -494,29 +492,18 @@ inline float4 ShadeRayPixel(const thread Scene &scene, const thread RayScene &ra
     return float4(color * coverage + walked * (1.0f - coverage), 1.0f - hole * (1.0f - coverage));
 }
 
-// Trace indirect light and write the guide for a camera pixel outside deferred shading.
-// A blended glass surface returns the light through its coverage layers and their uncovered fraction in `camera_hole`.
-inline float3 TraceRayPixel(const thread Scene &scene, const thread RayScene &rays, const thread DecodedSurface &decoded, constant RayLightingPushConstants &pc, thread float4 &guide, thread float &hit_distance, thread float &camera_hole, thread RayReuseSample &sample, uint pattern_word) {
+// The primary pass has already classified the surface and marked blended glass in the guide.
+inline float3 TraceRayPixel(const thread Scene &scene, const thread RayScene &rays, const thread DecodedSurface &decoded, constant RayLightingPushConstants &pc, bool blended, thread float &hit_distance, thread float &camera_hole, thread RayReuseSample &sample, uint pattern_word) {
     PbrContext ctx{scene, decoded.V};
     ctx.SampleOffset = pc.SampleOffset;
     ctx.SetSurface(decoded, pattern_word);
     const RayMediumState camera_media = RayCameraState(rays);
     ctx.Media = &camera_media;
-    if (NonTriangleTopology && decoded.Topology != uint(MeshPrimitiveTopology::Triangle)) {
-        guide = float4(0, 0, -1, 0);
-        return float3(0);
-    }
-    device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[decoded.V.MaterialIndex];
-    bool blended;
-    if (RayTransparentGuide(ctx, decoded, material, blended, guide)) {
-        if (!blended) return float3(0);
+    if (blended) {
         const RayCameraPixel camera{uint2(decoded.V.Position.xy), pc.Visibility};
         return scene.View.Exposure * TraceRayRadiance(scene, rays, decoded, -ctx.ViewDirection(), max(length(decoded.PositionDx), length(decoded.PositionDy)), &camera_media, distance(float3(scene.View.CameraPosition), decoded.V.WorldPosition), &camera_hole, pattern_word, &camera);
     }
-    float roughness = -1.0f;
-    const float3 radiance = ShadeIndirect(scene, ctx, rays, pc.SingleSample ? 1u : scene.View.RaySamples, roughness, hit_distance, sample);
-    if (!TraceDiffuse && !(scene.View.RayFastGI && DeferredOpaque(material)) && TracedReflection(roughness, scene.View) == 0.0f) roughness = -1.0f;
-    guide = float4(EncodeRayNormal(decoded.GeometricNormal), roughness, float(decoded.V.MaterialIndex));
+    const float3 radiance = ShadeIndirect(scene, ctx, rays, pc.SingleSample ? 1u : scene.View.RaySamples, hit_distance, sample);
     const float3 attenuation = RayMediumAttenuation(scene, camera_media, distance(float3(scene.View.CameraPosition), decoded.V.WorldPosition));
     sample.IncidentDistance.rgb *= attenuation;
     return radiance * attenuation;
@@ -719,21 +706,23 @@ kernel void PbrRaySpecial(
 ) {
     if (index >= work[0]) return;
     const uint2 pixel = RayWorkPixel(work, index, visibility.get_width());
-    if (RayGuideDeferred(guide_image.read(pixel))) return;
+    const float4 guide = guide_image.read(pixel);
+    if (RayGuideDeferred(guide)) return;
     const Scene scene{bindless, view, theme, workspace};
     const RayScene rays{acceleration, instances, intersections, environment, lut, feedback, history_geometry, history_normal, history_material, motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
-    float4 guide{};
+    const bool blended = EnableAlphaBlend && EnableTransmission && guide.w < 0.0f;
     float hit_distance = -2.0f;
     float hole = 0.0f;
     RayReuseSample sample{};
-    const float3 radiance = TraceRayPixel(scene, rays, decoded, pc, guide, hit_distance, hole, sample, PixelPatternWord(view, decoded.Topology, pixel));
-    if (guide.w >= 0.0f) {
+    const float3 radiance = TraceRayPixel(scene, rays, decoded, pc, blended, hit_distance, hole, sample, PixelPatternWord(view, decoded.Topology, pixel));
+    if (!blended) {
         const uint step = view.RayStep, frame = view.RayFrame + pc.SampleOffset;
-        const uint2 center = RayGridCenter(pixel / step, frame, step, uint2(visibility.get_width(), visibility.get_height()));
+        const uint2 cell = RayGridCell(pixel, step);
+        const uint2 center = RayGridCenter(cell, frame, step, uint2(visibility.get_width(), visibility.get_height()));
         if (all(pixel == center)) {
-            ray_samples.write(sample.DirectionPdf, pixel / step);
-            incident.write(sample.IncidentDistance, pixel / step);
+            ray_samples.write(sample.DirectionPdf, cell);
+            incident.write(sample.IncidentDistance, cell);
         }
         hit_image.write(float4(hit_distance), pixel);
     }
@@ -901,14 +890,15 @@ kernel void PbrRayShade(
         if (lobe) transmission_hit.write(float4(hit_distance), pixel);
         else hit_image.write(float4(hit_distance), pixel);
         const uint step = view.RayStep, frame = view.RayFrame + pc.SampleOffset;
-        const uint2 center = RayGridCenter(pixel / step, frame, step, uint2(visibility.get_width(), visibility.get_height()));
+        const uint2 cell = RayGridCell(pixel, step);
+        const uint2 center = RayGridCenter(cell, frame, step, uint2(visibility.get_width(), visibility.get_height()));
         if (all(pixel == center)) {
             if (lobe) {
-                transmission_samples.write(ray, pixel / step);
-                transmission_incident.write(float4(incoming, distance), pixel / step);
+                transmission_samples.write(ray, cell);
+                transmission_incident.write(float4(incoming, distance), cell);
             } else {
-                ray_samples.write(ray, pixel / step);
-                incident.write(float4(incoming, distance), pixel / step);
+                ray_samples.write(ray, cell);
+                incident.write(float4(incoming, distance), cell);
             }
         }
     }

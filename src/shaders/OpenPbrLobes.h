@@ -15,25 +15,26 @@ inline float EonSingleAlbedo(float mu, float roughness) {
     const float g = s * (acos(c) - s * c) + 2.0f * ((s / c) * (1.0f - s * s * s) - s) / 3.0f;
     return a + b * g / M_PI_F;
 }
-inline float EonSingleAverage(float roughness) {
-    const float a = 1.0f / (1.0f + EonFujii1 * roughness);
-    return a * (1.0f + EonFujii2 * roughness);
+// Prepare the view-dependent terms once for all lights and reused directions.
+struct EonLobe {
+    float Roughness, Loss;
+    float3 Color, Multiple, Albedo;
+
+    float3 Value(float NdotL, float NdotV, float LdotV) const {
+        if (NdotL <= 0.0f) return float3(0);
+        const float s = LdotV - NdotL * NdotV;
+        const float stinv = s > 0.0f ? s / max(max(NdotL, NdotV), 1e-6f) : s;
+        const float3 single = Color * (1.0f + Roughness * stinv) / (1.0f + EonFujii1 * Roughness);
+        const float3 multiple = Multiple * max(1e-7f, 1.0f - EonSingleAlbedo(NdotL, Roughness)) / Loss;
+        return (single + multiple) * NdotL / M_PI_F;
+    }
+};
+inline EonLobe PrepareEon(float3 color, float roughness, float NdotV) {
+    const float single = EonSingleAlbedo(NdotV, roughness);
+    const float average = (1.0f / (1.0f + EonFujii1 * roughness)) * (1.0f + EonFujii2 * roughness);
+    const float3 multiple = color * color * average / (1.0f - color * max(0.0f, 1.0f - average));
+    return {roughness, max(1e-7f, 1.0f - average), color, multiple * max(1e-7f, 1.0f - single), mix(multiple, color, single)};
 }
-// Restore lost single-scattering energy with multiple scattering.
-inline float3 EonMultipleColor(float3 color, float roughness) {
-    const float average = EonSingleAverage(roughness);
-    return color * color * average / (1.0f - color * max(0.0f, 1.0f - average));
-}
-inline float3 EonValue(float3 color, float roughness, float NdotL, float NdotV, float LdotV) {
-    if (NdotL <= 0.0f) return float3(0);
-    const float s = LdotV - NdotL * NdotV;
-    const float stinv = s > 0.0f ? s / max(max(NdotL, NdotV), 1e-6f) : s;
-    const float3 single = color * (1.0f + roughness * stinv) / (1.0f + EonFujii1 * roughness);
-    const float average = EonSingleAverage(roughness);
-    const float3 multiple = EonMultipleColor(color, roughness) * max(1e-7f, 1.0f - EonSingleAlbedo(NdotV, roughness)) * max(1e-7f, 1.0f - EonSingleAlbedo(NdotL, roughness)) / max(1e-7f, 1.0f - average);
-    return (single + multiple) * NdotL / M_PI_F;
-}
-inline float3 EonAlbedo(float3 color, float roughness, float NdotV) { return mix(EonMultipleColor(color, roughness), color, EonSingleAlbedo(NdotV, roughness)); }
 
 // Align the transformed cosine frame in Zeltner sheen with the projected view direction.
 // Its distribution integrates to one over the hemisphere, and the lobe's value is the distribution times the directional albedo.

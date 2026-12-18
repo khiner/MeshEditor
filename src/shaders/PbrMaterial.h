@@ -302,13 +302,13 @@ struct PbrClosure {
     float CoatThroughput; // The part of the light the coat passes to the layers beneath, including emission
 
     bool OpenPbr;
-    float DiffuseRoughness; // Use DiffuseAlbedo for EON color and directional albedo for view-dependent weight.
-    float3 DiffuseAlbedo;
+    EonLobe Eon;
     float3 SpecularF82; // The F82-tint coefficient of the base GGX lobe, with its weight and multiple scattering
     float2 AnisotropicAlpha; // The GGX alphas along the anisotropy direction and across it
     bool HasFuzz;
     float3 FuzzWeight;
-    float FuzzRoughness, FuzzAlbedo; // The directional albedo of the fuzz lobe before its weight
+    float FuzzAlbedo;
+    FuzzLobe Fuzz;
     float3 EmissionTint; // The part of the emission the coat passes
 };
 
@@ -355,10 +355,11 @@ inline void LayerOpenPbr(thread PbrClosure &cl, const thread PbrContext &ctx, de
     float base = 1.0f;
     cl.HasFuzz = EnableFuzz && o.FuzzWeight > 0.0f && any(cl.SheenColor > float3(0.0f));
     cl.FuzzWeight = float3(0);
-    cl.FuzzRoughness = cl.FuzzAlbedo = 0.0f;
+    cl.FuzzAlbedo = 0.0f;
+    cl.Fuzz = {};
     if (cl.HasFuzz) {
-        cl.FuzzRoughness = ZeltnerRoughness(cl.SheenRoughness);
-        cl.FuzzAlbedo = ZeltnerAlbedo(cl.NdotV, cl.FuzzRoughness);
+        cl.FuzzAlbedo = ZeltnerAlbedo(cl.NdotV, cl.SheenRoughness);
+        cl.Fuzz = {eevee_ltc::from_incident_vector(cl.N, cl.V), ZeltnerInverse(cl.NdotV, cl.SheenRoughness)};
         cl.FuzzWeight = o.FuzzWeight * cl.SheenColor;
         base = 1.0f - o.FuzzWeight * cl.FuzzAlbedo;
     }
@@ -398,9 +399,9 @@ inline void LayerOpenPbr(thread PbrClosure &cl, const thread PbrContext &ctx, de
     // Split thin-wall subsurface diffuse light between reflection and transmission by anisotropy.
     const float g = o.SubsurfaceAnisotropy;
     const bool split = EnableDiffuseTrans && subsurface > 0.0f && m.Volume.ThicknessFactor == 0.0f;
-    cl.DiffuseAlbedo = split ? (1.0f - subsurface) * base_color + subsurface * subsurface_color * (0.5f - 0.5f * g) : mix(base_color, subsurface_color, subsurface);
-    cl.DiffuseRoughness = EnableDiffuseRoughness ? saturate(o.DiffuseRoughness) : 0.0f;
-    cl.DiffuseWeight = opaque * (cl.DiffuseRoughness > 0.0f ? EonAlbedo(cl.DiffuseAlbedo, cl.DiffuseRoughness, cl.NdotV) : cl.DiffuseAlbedo);
+    const float3 diffuse_color = split ? (1.0f - subsurface) * base_color + subsurface * subsurface_color * (0.5f - 0.5f * g) : mix(base_color, subsurface_color, subsurface);
+    if (EnableDiffuseRoughness && o.DiffuseRoughness > 0.0f) cl.Eon = PrepareEon(diffuse_color, saturate(o.DiffuseRoughness), cl.NdotV);
+    cl.DiffuseWeight = opaque * (cl.Eon.Roughness > 0.0f ? cl.Eon.Albedo : diffuse_color);
     cl.DiffuseTransmission = split ? subsurface : 0.0f;
     cl.DiffuseTransmissionColor = subsurface_color;
     cl.DiffuseTransmissionWeight = split ? opaque * subsurface * subsurface_color * (0.5f + 0.5f * g) : float3(0);
@@ -496,7 +497,7 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
     cl.Roughness = mr.y;
     const bool open_pbr = EnableOpenPbr && material.Model == SurfaceModel::OpenPbr;
     cl.OpenPbr = open_pbr;
-    cl.DiffuseRoughness = 0.0f;
+    cl.Eon = {};
     cl.SpecularF82 = float3(0);
     cl.HasFuzz = false;
     cl.EmissionTint = float3(1);

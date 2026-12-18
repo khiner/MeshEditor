@@ -24,13 +24,13 @@ __attribute__((always_inline)) inline float SamplePdf(const thread PbrClosure &c
         (weights.Specular > 0.0f ? weights.Specular * GgxPdf(cl.N, cl.V, L, GgxAlpha(cl.Roughness)) : 0.0f) +
         (weights.Sheen > 0.0f ? weights.Sheen * SheenPdf(cl.N, L) : 0.0f) +
         (weights.Coat > 0.0f ? weights.Coat * GgxPdf(cl.ClearcoatN, cl.V, L, GgxAlpha(cl.ClearcoatRoughness)) : 0.0f) +
-        (EnableFuzz && weights.Fuzz > 0.0f ? weights.Fuzz * FuzzDistribution(cl.N, cl.V, L, cl.FuzzRoughness) : 0.0f);
+        (EnableFuzz && cl.HasFuzz ? weights.Fuzz * cl.Fuzz.Distribution(L) : 0.0f);
 }
 // Samples a direction from the lobe that `component` selects, or returns zero for a sample the lobe rejects.
 __attribute__((always_inline)) inline float3 SampleLobe(const thread PbrClosure &cl, RayLobeWeights weights, float2 u, float component) {
     if (component < weights.Diffuse) return DiffuseSample(cl.N, u, component < weights.Diffuse * weights.Transmitted);
     if (component < weights.Diffuse + weights.Sheen) return SheenSample(cl.N, u);
-    if (EnableFuzz && component < weights.Diffuse + weights.Sheen + weights.Fuzz) return FuzzSample(cl.N, cl.V, cl.FuzzRoughness, u);
+    if (EnableFuzz && component < weights.Diffuse + weights.Sheen + weights.Fuzz) return cl.Fuzz.Sample(u);
     const bool coat = component >= weights.Diffuse + weights.Sheen + weights.Fuzz + weights.Specular;
     const float3 n = coat ? cl.ClearcoatN : cl.N;
     const auto sample = GgxSample(n, cl.V, GgxAlpha(coat ? cl.ClearcoatRoughness : cl.Roughness), u);

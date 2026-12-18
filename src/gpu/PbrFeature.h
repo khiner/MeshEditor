@@ -54,6 +54,12 @@ enum class PbrFeature : uint32_t {
     RayTracing,
 };
 
+// Check the drawn features when scheduling and the material inputs when shading.
+// Rough diffuse only needs directional evaluation when tracing a diffuse bounce.
+inline bool RayNeedsSpecialShading(bool anisotropy, bool fuzz, bool rough_diffuse, bool trace_diffuse) {
+    return anisotropy || fuzz || (rough_diffuse && trace_diffuse);
+}
+
 #ifndef __METAL_VERSION__
 using PbrFeatureMask = uint64_t;
 constexpr PbrFeatureMask FeatureBit(PbrFeature f) { return uint64_t(1) << uint32_t(f); }

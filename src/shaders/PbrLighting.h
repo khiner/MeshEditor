@@ -22,7 +22,7 @@ __attribute__((always_inline)) inline PbrAreaTerms AreaTerms(constant SceneViewU
         area.Specular = eevee_ltc::ggx(lut, cl.N, cl.V, cl.Roughness);
         if (cl.DiffuseTransmission > 0.0f) area.Back = eevee_ltc::diffuse(-cl.N, dot(cl.N, cl.V) > 0.0f ? -cl.V : cl.V);
         if (cl.HasClearcoat) area.Coat = eevee_ltc::ggx(lut, cl.ClearcoatN, cl.V, cl.ClearcoatRoughness);
-        if (EnableFuzz && cl.HasFuzz) area.Fuzz = FuzzLtc(cl.N, cl.V, cl.FuzzRoughness);
+        if (EnableFuzz && cl.HasFuzz) area.Fuzz = cl.Fuzz.Ltc();
     }
     return area;
 }
@@ -55,7 +55,7 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
         const float alpha = GgxAlpha(cl.Roughness);
         if (diffuse) {
             // Normalize the EON lobe by its directional albedo.
-            if (EnableDiffuseRoughness && cl.DiffuseRoughness > 0.0f) l_diffuse = cl.DiffuseWeight * EonValue(cl.DiffuseAlbedo, cl.DiffuseRoughness, NdotL, cl.NdotV, dot(L, v)) / max(EonAlbedo(cl.DiffuseAlbedo, cl.DiffuseRoughness, cl.NdotV), 1e-6f);
+            if (EnableDiffuseRoughness && cl.Eon.Roughness > 0.0f) l_diffuse = cl.DiffuseWeight * cl.Eon.Value(NdotL, cl.NdotV, dot(L, v)) / max(cl.Eon.Albedo, 1e-6f);
             else l_diffuse = cl.DiffuseWeight * DiffuseValue(n, L);
             if (cl.DiffuseTransmission > 0.0f) l_diffuse += cl.DiffuseTransmissionWeight * DiffuseValue(-n, L);
             if (cl.Transmission > 0.0f) transmitted = cl.TransmissionWeight * TransmissionValue(n, v, safeNormalize(light.ToLight - cl.TransmissionRay, L), alpha, cl.Ior);
@@ -65,7 +65,7 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
                                                    GgxAnisotropicValue(alpha, cl.AnisotropyStrength, n, v, L, h, cl.AnisotropicT, cl.AnisotropicB, NdotL);
         l_glossy = specular * (EnableMetalTint && cl.OpenPbr ? F82Fresnel(cl.SpecularF0, cl.SpecularF90, cl.SpecularF82, VdotH) : F_Schlick(cl.SpecularF0, cl.SpecularF90, VdotH));
         if (cl.HasSheen) l_glossy += cl.SheenWeight * SheenValue(cl.SheenAlpha, NdotL, cl.NdotV, NdotH);
-        if (EnableFuzz && cl.HasFuzz) l_glossy += cl.FuzzWeight * cl.FuzzAlbedo * FuzzDistribution(n, v, L, cl.FuzzRoughness);
+        if (EnableFuzz && cl.HasFuzz) l_glossy += cl.FuzzWeight * cl.FuzzAlbedo * cl.Fuzz.Distribution(L);
         if (cl.HasClearcoat) {
             const float3 n_cc = cl.ClearcoatN;
             l_glossy += GgxValue(GgxAlpha(cl.ClearcoatRoughness), clampedDot(n_cc, L), cl.ClearcoatNdotV, clampedDot(n_cc, h)) * F_Schlick(float3(cl.CoatF0), float3(cl.CoatF90), VdotH);

@@ -75,7 +75,8 @@ NS::SharedPtr<MTL::VisibleFunctionTable> NewTable(MTL::RenderPipelineState *stat
     return NS::TransferPtr(state->newVisibleFunctionTable(descriptor, MTL::RenderStageFragment));
 }
 
-template<typename P> void Link(const ProgramRegistry &registry, Driver<P> &driver) {
+template<typename P> void Link(const Driver<P> &driver) {
+    const auto &registry = driver.Registry;
     const AutoreleaseScope pool;
     const auto count = uint32_t(registry.Functions.size());
     std::vector<const NS::Object *> functions;
@@ -113,30 +114,32 @@ std::vector<uint32_t> AddPrograms(ProgramRegistry &registry, std::span<const std
     }
     if (added.empty()) return indices;
     for (auto &function : CompilePrograms(registry, added)) registry.Functions.push_back(std::move(function));
-    for (auto &driver : registry.ComputeDrivers) Link(registry, driver);
-    for (auto &driver : registry.RenderDrivers) Link(registry, driver);
+    for (auto &driver : registry.ComputeDrivers) driver.Current.reset();
+    for (auto &driver : registry.RenderDrivers) driver.Current.reset();
     return indices;
 }
 
 ComputeDriver &AddDriver(ProgramRegistry &registry, std::function<ComputePipeline(const NS::Array *)> make) {
-    auto &driver = registry.ComputeDrivers.emplace_back(std::move(make));
-    Link(registry, driver);
+    auto &driver = registry.ComputeDrivers.emplace_back(registry, std::move(make));
+    Link(driver);
     return driver;
 }
 
 RenderDriver &AddDriver(ProgramRegistry &registry, std::function<RenderPipeline(const NS::Array *)> make) {
-    auto &driver = registry.RenderDrivers.emplace_back(std::move(make));
-    Link(registry, driver);
+    auto &driver = registry.RenderDrivers.emplace_back(registry, std::move(make));
+    Link(driver);
     return driver;
 }
 
 void Bind(ComputeEncoder encoder, const ComputeDriver &driver, uint32_t index) {
+    if (!driver.Current) Link(driver);
     driver.Current->Pipeline.Bind(encoder);
     encoder.Cmd->Arguments()->setResource(driver.Current->Table->gpuResourceID(), index);
     encoder.Cmd->Keep(driver.Current);
 }
 
 void Bind(RenderEncoder encoder, const RenderDriver &driver, uint32_t index) {
+    if (!driver.Current) Link(driver);
     driver.Current->Pipeline.Bind(encoder);
     encoder.Cmd->FragmentArguments()->setResource(driver.Current->Table->gpuResourceID(), index);
     encoder.Cmd->Keep(driver.Current);

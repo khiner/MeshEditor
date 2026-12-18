@@ -124,19 +124,22 @@ inline float SheenPdf(float3 n, float3 l) { return dot(n, l) > 0.0f ? 0.5f / M_P
 
 // Project the view direction v onto the surface for the local x axis of Zeltner's sheen about n.
 // Use the diffuse prefiltered environment and sample the exact distribution.
-inline float3x3 FuzzFrame(float3 n, float3 v) { return eevee_ltc::from_incident_vector(n, v); }
-inline float FuzzDistribution(float3 n, float3 v, float3 l, float roughness) {
-    return dot(n, l) > 0.0f ? ZeltnerDistribution(transpose(FuzzFrame(n, v)) * l, ZeltnerInverse(saturate(dot(n, v)), roughness)) : 0.0f;
-}
-inline float3 FuzzSample(float3 n, float3 v, float roughness, float2 u) {
-    float pdf;
-    return FuzzFrame(n, v) * ZeltnerSample(u, ZeltnerInverse(saturate(dot(n, v)), roughness), pdf);
-}
-inline eevee_ltc::LTCData FuzzLtc(float3 n, float3 v, float roughness) {
-    const float2 inverse = ZeltnerInverse(saturate(dot(n, v)), roughness);
-    const float3x3 transform(float3(inverse.x, 0, 0), float3(0, inverse.x, 0), float3(inverse.y, 0, 1));
-    return {transform * transpose(FuzzFrame(n, v)), 1.0f, eevee_ltc::LTCFormFactorType::OneSidedCosineSphereClipped};
-}
+struct FuzzLobe {
+    float3x3 Frame;
+    float2 Inverse;
+
+    float Distribution(float3 l) const {
+        return dot(Frame[2], l) > 0.0f ? ZeltnerDistribution(transpose(Frame) * l, Inverse) : 0.0f;
+    }
+    float3 Sample(float2 u) const {
+        float pdf;
+        return Frame * ZeltnerSample(u, Inverse, pdf);
+    }
+    eevee_ltc::LTCData Ltc() const {
+        const float3x3 transform(float3(Inverse.x, 0, 0), float3(0, Inverse.x, 0), float3(Inverse.y, 0, 1));
+        return {transform * transpose(Frame), 1.0f, eevee_ltc::LTCFormFactorType::OneSidedCosineSphereClipped};
+    }
+};
 
 // Specular transmission: the GGX distribution of the light direction mirrored through the surface, without a Fresnel factor.
 inline float TransmissionValue(float3 n, float3 v, float3 l, float alpha, float ior) {

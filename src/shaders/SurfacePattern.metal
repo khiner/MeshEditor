@@ -34,12 +34,13 @@ kernel void SurfacePatternArguments(device uint *work [[buffer(BufferIndex_Patte
     work[2] = work[3] = 1u;
 }
 
-inline void CallSurfacePattern(uint id, uint2 pixel, uint word, OpPrograms programs, device const BindlessSet &bindless, constant SceneViewUBO &view, constant ViewportThemeUbo &theme, constant WorkspaceLights &workspace, VisibilityShadingPushConstants pc) {
+inline void CallSurfacePattern(uint id, uint2 pixel, uint word, OpPrograms programs, device const BindlessSet &bindless, constant SceneViewUBO &view, constant ViewportThemeUbo &theme, constant WorkspaceLights &workspace, VisibilityShadingPushConstants pc, uint needs = InvalidOffset) {
     const ResolvedVisibility resolved = ResolveVisibilityId(id, bindless, view, theme, workspace, pc);
     if (!resolved.Valid || (resolved.Draw.PointData.Slot == InvalidSlot && MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle))) return;
     const Scene scene{bindless, view, theme, workspace};
-    const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[SurfaceMaterialIndex(scene, resolved)];
+    MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[SurfaceMaterialIndex(scene, resolved)];
     if (pattern.Program.Index == InvalidOffset) return;
+    if (needs != InvalidOffset) pattern.Program.Needs = needs;
     OpPoint p, neighbors[2];
     float2 texcoords[12];
     PatternPoint(p, bindless, view, pattern, neighbors, texcoords);
@@ -47,6 +48,7 @@ inline void CallSurfacePattern(uint id, uint2 pixel, uint word, OpPrograms progr
     CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless, view.PatternWordSlot) + word);
 }
 
+constant uint PrimaryNeeds [[function_constant(0)]];
 kernel void SurfacePatternDriver(
     uint thread_id [[thread_position_in_grid]],
     texture2d<uint, access::read> visibility [[texture(0)]],
@@ -58,7 +60,7 @@ kernel void SurfacePatternDriver(
     if (thread_id >= work[0]) return;
     const uint width = visibility.get_width(), at = work[SurfacePatternPixels + thread_id];
     const uint2 pixel(at % width, at / width);
-    CallSurfacePattern(visibility.read(pixel).r, pixel, PatternPixelWord(view, pixel), programs, bindless, view, theme, workspace, pc);
+    CallSurfacePattern(visibility.read(pixel).r, pixel, PatternPixelWord(view, pixel), programs, bindless, view, theme, workspace, pc, PrimaryNeeds);
 }
 
 // Write each fragment's material outputs in order at its entry using the triangle surface under its pixel.
