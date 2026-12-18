@@ -20,11 +20,12 @@ struct KeptPrim;
 } // namespace usd
 
 namespace graph {
-// Share programs across matching graph shapes and omit Program on faults.
+// Inputs is zero on faults. Uniform surfaces omit the per-hit numeric program.
 // Base indexes the material's value block and Attributes follows attribute table order.
 struct MaterialProgram {
     std::optional<uint32_t> Program;
     uint32_t Needs{}, Inputs{}, Words{}, Base{};
+    std::vector<uint32_t> Surface;
     std::vector<ImageRead> Images;
     std::vector<state::Entity> AlphaImages;
     std::vector<ops::Attribute> Attributes;
@@ -54,7 +55,7 @@ struct MaterialXAuthoring {
     std::vector<MaterialXInputChannel> Channels;
     std::map<uint32_t, const usd::KeptPrim *> ShaderMetadata;
 };
-// Export a MaterialX graph using surface_unlit, open_pbr_surface or gltf_pbr.
+// Export a MaterialX graph using surface, surface_unlit, open_pbr_surface or gltf_pbr.
 // Preserve linked inputs, texture transforms, UV sets, addressing and channels and use material values elsewhere.
 // Keep animated transforms at all values for stable graph structure.
 // Inline subgraphs and pass blur inputs through.

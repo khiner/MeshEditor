@@ -18,17 +18,6 @@ std::span<const MaterialPattern> PatternRecords(const MaterialPatterns &patterns
     return patterns.Records ? patterns.Records->GetSpan<MaterialPattern>({0u, patterns.Count}) : std::span<const MaterialPattern>{};
 }
 
-PbrFeatureMask PatternFeatures(uint32_t inputs) {
-    const auto any = [&](std::initializer_list<PbrInput> of) { return std::ranges::any_of(of, [&](PbrInput input) { return (inputs >> uint32_t(input)) & 1u; }); };
-    PbrFeatureMask features = FeatureBit(PbrFeature::Patterns);
-    if (any({PbrInput::Clearcoat, PbrInput::ClearcoatRoughness, PbrInput::ClearcoatNormal})) features |= PbrFeature::Clearcoat;
-    if (any({PbrInput::SheenColor, PbrInput::SheenRoughness})) features |= PbrFeature::Sheen;
-    if (any({PbrInput::Iridescence, PbrInput::IridescenceThickness})) features |= PbrFeature::Iridescence;
-    if (any({PbrInput::AnisotropyStrength, PbrInput::AnisotropyRotation})) features |= PbrFeature::Anisotropy;
-    if (any({PbrInput::SubsurfaceWeight})) features |= PbrFeature::DiffuseTrans;
-    return features;
-}
-
 uint32_t PatternLodAttributes(const MaterialPattern &pattern, bool authored_tangents) {
     constexpr uint32_t Texcoords = MeshAttributeBit_TexCoord0 | MeshAttributeBit_TexCoord1 | MeshAttributeBit_TexCoord2 | MeshAttributeBit_TexCoord3;
     const auto needs = pattern.Program.Needs;
@@ -47,21 +36,27 @@ PbrFeatureMask DrawnMaterialFeatures(const MaterialPatterns &patterns, const Mes
     PbrFeatureMask features{};
     std::vector<bool> shaded(materials.size());
     uint32_t inputs = 0u;
-    bool patterned = false;
     for (const auto &[mesh, override_offset] : drawn) {
         const auto *record = meshes.TryGet(mesh);
         if (!record || !record->TriangleCount) continue;
         ForEachTriangleMaterial(meshes, buffers, *record, override_offset, [&](uint32_t index) {
             if (index < materials.size()) shaded[index] = true;
-            if (index >= records.size() || records[index].Program.Index == InvalidOffset) return;
-            inputs |= records[index].Inputs;
-            patterned = true;
-            if (records[index].Alpha) features |= PbrFeature::TiledAlpha;
         });
     }
-    for (uint32_t index = 0; index < shaded.size(); ++index) {
-        if (shaded[index]) features |= PbrFeaturesOf(materials[index]);
+    for (uint32_t i = 0; i < shaded.size(); ++i) {
+        if (!shaded[i]) continue;
+        features |= PbrFeaturesOf(materials[i]);
+        if (i >= records.size()) continue;
+        inputs |= records[i].Inputs;
+        if (records[i].Program.Index != InvalidOffset) features |= PbrFeature::Patterns;
+        if (records[i].Alpha) features |= PbrFeature::TiledAlpha;
     }
-    if (patterned) features |= PatternFeatures(inputs);
+    const auto any = [&](std::initializer_list<PbrInput> of) { return std::ranges::any_of(of, [&](PbrInput input) { return (inputs >> uint32_t(input)) & 1u; }); };
+    if (inputs & DistributionInputs) features |= PbrFeature::MaterialXSurface;
+    if (any({PbrInput::Clearcoat, PbrInput::ClearcoatRoughness, PbrInput::ClearcoatNormal})) features |= PbrFeature::Clearcoat;
+    if (any({PbrInput::SheenColor, PbrInput::SheenRoughness})) features |= PbrFeature::Sheen;
+    if (any({PbrInput::Iridescence, PbrInput::IridescenceThickness})) features |= PbrFeature::Iridescence;
+    if (any({PbrInput::AnisotropyStrength, PbrInput::AnisotropyRotation})) features |= PbrFeature::Anisotropy;
+    if (any({PbrInput::SubsurfaceWeight})) features |= PbrFeature::DiffuseTrans;
     return features;
 }

@@ -30,8 +30,11 @@ enum class Type : uint8_t {
     VolumeShader,
     LightShader,
     Material,
+    Bsdf,
+    Edf,
     MultiOutput,
 };
+constexpr bool Distribution(Type type) { return type == Type::Bsdf || type == Type::Edf; }
 std::string_view Name(Type);
 // Return the 32-bit word count or zero for types without Metal values.
 uint32_t Words(Type);

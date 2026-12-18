@@ -1193,12 +1193,16 @@ struct Builder {
         const auto *definition = DefinitionOf(d.Node);
         std::vector<mx::TypedInput> typed;
         for (const auto &port : d.Inputs) {
-            if (mx::Words(port.Type) || port.Type == mx::Type::Filename || port.Type == mx::Type::String) typed.push_back({port.Name, port.Type});
+            if (mx::Words(port.Type) || mx::Distribution(port.Type) || port.Type == mx::Type::Filename || port.Type == mx::Type::String) typed.push_back({port.Name, port.Type});
         }
         const auto resolved = definition ? ops::Resolve(Lib, d.Node, typed, definition->StoresOutput ? std::optional{d.Outputs.front().Type} : std::nullopt) : std::nullopt;
         return Expressible.emplace(declaration, resolved && resolved->Declaration == declaration).first->second;
     }
     Emitted Emit(uint32_t scope, const mx::Source &source, mx::Type type, std::string_view color_space = {}) {
+        if (mx::Distribution(type)) {
+            if (const auto *link = std::get_if<mx::NodeOutput>(&source)) return OpOutput(scope, link->Node, link->Output);
+            return {};
+        }
         const auto expr = A.Source(scope, source, type, color_space);
         if (const auto *n = std::get_if<Number>(&expr); n && mx::Words(type)) return Literal{type, WordsOf(*n, type)};
         if (const auto *text = std::get_if<Text>(&expr)) return *text;
@@ -1397,7 +1401,7 @@ struct Builder {
         const auto scaled = Make("multiply", {{"in1", value("in")}, {"in2", value("scale")}}, mx::Type::Vector2);
         return Make("add", {{"in1", Make("rotate2d", {{"in", scaled}, {"amount", rotation}}, mx::Type::Vector2)}, {"in2", value("translation")}}, mx::Type::Vector2);
     }
-    Emitted OpOutput(uint32_t scope, uint32_t node_index, uint32_t output) {
+    Link OpOutput(uint32_t scope, uint32_t node_index, uint32_t output) {
         const auto &node = A.NodesOf(scope)[node_index];
         const auto &d = Lib.Declarations[node.Declaration];
         auto found = Ops.find({scope, node_index});
@@ -1406,6 +1410,11 @@ struct Builder {
             std::optional<Text> file;
             for (const auto &input : node.Inputs) {
                 const auto &port = d.Inputs[input.Input];
+                // An explicit nodedef default has the same editable control as an omitted one.
+                if (mx::Distribution(d.Outputs[output].Type)) {
+                    const auto *value = std::get_if<mx::Value>(&input.Source);
+                    if (value && *value == port.Default && !Net.SampledPorts.contains({node_index, input.Input})) continue;
+                }
                 auto emitted = Emit(scope, input.Source, port.Type, input.ColorSpace);
                 if (const auto *text = std::get_if<Text>(&emitted); text && port.Type == mx::Type::Filename) file = *text;
                 inputs.emplace_back(input.Input, std::move(emitted));
@@ -1431,13 +1440,16 @@ struct Builder {
         return Link{{found->second.Op, OutputSocket(d, output)}, d.Outputs[output].Type};
     }
 
-    void LinkSurface(PbrInput input, std::string_view name) {
+    void EnsureSurface() {
         if (SurfaceNode == state::Null) {
             R.emplace<MaterialGraph>(Material);
             R.emplace<GraphNodes>(Material);
             SurfaceNode = CreateNode(R, KindOf<graph::Surface>);
             AddToGraph(R, Material, {SurfaceNode, KindOf<graph::Surface>}, std::vector<SocketLink>(InputCount[KindOf<graph::Surface>]));
         }
+    }
+    void LinkSurface(PbrInput input, std::string_view name) {
+        EnsureSurface();
         const auto &source = Surface.at(std::string{name});
         const bool world_normal = (input == PbrInput::Normal || input == PbrInput::ClearcoatNormal) && !TangentNormal;
         if (!world_normal) {
@@ -1497,6 +1509,15 @@ std::expected<void, std::string> Translate(Builder &b) {
         return {};
     }
     b.OpacityBlends = true;
+    if (d.Name == "ND_surface") {
+        auto &m = b.RecordValue;
+        m.MetallicFactor = 0.f;
+        m.Specular.Factor = 0.f;
+        m.BaseColorFactor = {0.f, 0.f, 0.f, 1.f};
+        b.Surface.at("alpha").Source = SourceOrDefault(d, surface, mx::PortOf(d, "opacity"));
+        keep_unread([](auto, const auto &port) { return mx::Distribution(port.Type) || port.Name == "opacity"; });
+        return {};
+    }
     if (d.Node == "UsdPreviewSurface") {
         b.TangentNormal = true;
         const auto map = [&](std::string_view gltf_input, std::string_view input) {
@@ -1896,6 +1917,15 @@ std::expected<ImportedMaterial, std::string> Build(state::Registry &r, MaterialI
         }
     }
     if (!metadata.Prims.empty()) r.emplace<usd::KeptPrims>(b.Material, std::move(metadata));
+    const auto &surface = b.Net.Nodes[b.Net.Surface];
+    if (b.Lib.Declarations[surface.Declaration].Name == "ND_surface") {
+        b.EnsureSurface();
+        for (const auto socket : {detail::BsdfSocket, detail::EdfSocket}) {
+            const auto *source = SetSource(b.Lib, surface, detail::SurfaceSockets[socket].Name);
+            if (const auto *link = source ? std::get_if<mx::NodeOutput>(source) : nullptr)
+                SetInput(r, b.SurfaceNode, socket, b.OpOutput(Network, link->Node, link->Output).From);
+        }
+    }
     for (const auto &[input, name] : b.Computed) b.LinkSurface(input, name);
     if (b.SurfaceNode != state::Null) {
         LayoutGraphValues(r, b.Material);
@@ -1910,7 +1940,6 @@ std::expected<ImportedMaterial, std::string> Build(state::Registry &r, MaterialI
     if (std::ranges::any_of(std::views::iota(0u, uint32_t(b.Sets.size())), [&](uint32_t i) { return b.Sets[i] != UvSetName(i); })) r.emplace<MaterialUvSets>(b.Material, b.Sets);
     // Preserve displacement as source data only.
     if (!b.Net.Displacement.empty()) b.Unmapped.push_back({.Name = "displacement", .Type = "displacementshader", .Text = b.Net.Displacement, .Connected = true});
-    const auto &surface = b.Net.Nodes[b.Net.Surface];
     // Displacement alone requires no shader name.
     const bool shader_inputs = std::ranges::any_of(b.Unmapped, [](const SourceInput &input) { return input.Name != "displacement"; });
     if (!b.Unmapped.empty()) r.emplace<MaterialSource>(b.Material, shader_inputs ? b.Lib.Declarations[surface.Declaration].Name : std::string{}, b.Unmapped);

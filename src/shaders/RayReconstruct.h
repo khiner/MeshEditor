@@ -3,7 +3,7 @@
  * Metal integration of Blender 222853b0d7e eevee_ray_denoise.bsl.hh spatial_main.
  */
 #pragma once
-kernel void RayReconstruct(
+[[max_total_threads_per_threadgroup(64)]] kernel void RayReconstruct(
     texture2d<float, access::read> radiance [[texture(0)]],
     texture2d<float, access::read> guide [[texture(1)]],
     depth2d<float, access::read> depth [[texture(2)]],
@@ -31,25 +31,31 @@ kernel void RayReconstruct(
     const uint2 pixel = RayTilePixel(work[group.x], local, size.x);
     if (any(pixel >= size)) return;
     const float4 g = guide.read(pixel);
+    const uint lobe_index = RayLightingLobeCount(EnableTransmission, TraceDiffuse) > 1u ? pc.Lobe : 0u;
+    // Only special shading reconstructs a material from visibility. All other active guides carry prepared lobes.
+    const bool special = HasDirectionalRays();
+    const bool prepared = !special || RayGuideDeferred(g);
     if (!RayLobeActive(g, pc)) {
         output.write(float4(0), pixel);
         info.write(float4(0), pixel);
         return;
     }
-    if (RayLobeEmpty(g, pc.Lobe, closure_weight, pixel)) {
+    if (RayLobeEmpty(g, lobe_index, closure_weight, pixel)) {
         output.write(float4(0), pixel);
         info.write(float4(0, depth.read(pixel), 0, 0), pixel);
         return;
     }
-    const float4 own = validity.read(pixel).a > 0.0f ? radiance.read(pixel) : float4(0);
-    if (g.w < 0.0f) {
+    // The regular gather needs the center radiance only if every neighbor misses.
+    const auto center = [&] { return validity.read(pixel).a > 0.0f ? radiance.read(pixel) : float4(0); };
+    if (EnableTransmission && EnableAlphaBlend && g.w < 0.0f) {
+        const float4 own = center();
         output.write(float4(own.rgb, clamp(own.a - 1.0f, 0.0f, 1.0f)), pixel);
         info.write(float4(0, depth.read(pixel), 0, 0), pixel);
         return;
     }
     const int2 extent = int2(radiance.get_width(), radiance.get_height());
-    const float roughness = RayGuideDeferred(g) ? closure_weight.read(pixel).a : RayGuideRoughness(g);
-    const int step = roughness <= 0.08f && !RayGuideDeferred(g) ? 1 : int(pc.Step);
+    const float roughness = prepared ? closure_weight.read(pixel).a : RayGuideRoughness(g);
+    const int step = roughness <= 0.08f && !prepared ? 1 : int(pc.Step);
     const int2 offset = int2(RayGridOffset(pc.Frame, uint(step)));
     const float2 grid = (float2(pixel) - float2(offset)) / float(step);
     const float2 random = fract(lut.read(NoisePixel(view, pixel), 0u).zw + RaySampleOffset(pc.Frame));
@@ -58,7 +64,7 @@ kernel void RayReconstruct(
     const Scene scene{bindless, view, theme, workspace};
     const RayScene rays{acceleration, instances, intersections, environment, lut};
     // A reflection ray that carries several lobes reconstructs by their values at every roughness.
-    const bool ratio = pc.Denoise != 0u && ((TraceExtraLobes && pc.Lobe == 0u && RayGuideSharedReflection(g)) || roughness > (RayGuideGlass(g) ? 0.02f : 0.08f));
+    const bool ratio = pc.Denoise != 0u && ((TraceExtraLobes && lobe_index == 0u && RayGuideSharedReflection(g)) || roughness > (RayGuideGlass(g) ? 0.02f : 0.08f));
     float3 sum(0), moment(0);
     float weight_sum = 0, closest = 1e10f;
     if (ratio) {
@@ -86,12 +92,12 @@ kernel void RayReconstruct(
         reuse.World = world;
         reuse.ClipToWorld = pc.ClipToWorld.Unpack();
         reuse.Closest = 1e10f;
-        if (g.z >= 4.0f) {
+        if ((!special && !EnableTransmission) || g.z >= 4.0f) {
             const float3 v = normalize(TowardViewer(view, world));
             if (TraceExtraLobes) {
                 // Weight samples by summed ray lobe values and normalize their color by the ray weight.
                 const float3 total = closure_weight.read(pixel).rgb;
-                const DeferredRay ray = DeferredLobes(view, pc.Lobe, pixel, g, v, closure_weight, closure_normal, coat_weight, coat_normal, diffuse_transmission_weight, sheen_weight);
+                const DeferredRay ray = DeferredLobes(view, lobe_index, pixel, g, v, closure_weight, closure_normal, coat_weight, coat_normal, diffuse_transmission_weight, sheen_weight);
                 constexpr float3 Average(1.0f / 3.0f);
                 float3 carried(0);
                 for (uint k = 0u; k < ray.Count; ++k) carried += ray.Weights[k];
@@ -104,13 +110,13 @@ kernel void RayReconstruct(
                     if (luminance > 0.0f) reuse.Accumulate(reuse.Radiance * value / luminance * scale, luminance);
                 }
             } else {
-                const DeferredSharedLobe lobe{DecodeRayNormal(closure_normal.read(pixel).xy), RayGuideRoughness(g), pc.Lobe ? DeferredKind::Diffuse : DeferredKind::Ggx, 0};
+                const DeferredSharedLobe lobe{DecodeRayNormal(closure_normal.read(pixel).xy), RayGuideRoughness(g), lobe_index ? DeferredKind::Diffuse : DeferredKind::Ggx, 0};
                 for (uint i = 0; i < count; ++i) {
                     float3 direction;
                     if (reuse.Sample(i, direction)) reuse.Accumulate(reuse.Radiance, DeferredSharedPdf(lobe, v, direction));
                 }
             }
-        } else if (RayGuideGlass(g)) {
+        } else if (EnableTransmission && RayGuideGlass(g)) {
             // EEVEE reconstruction reads prepared closure data instead of evaluating the material again.
             const float4 shape = glass_shape.read(pixel);
             eevee_glass::Closure cl{};
@@ -127,9 +133,9 @@ kernel void RayReconstruct(
             cl.Ior = max(ctx.Ior(scene.Materials(view.MaterialSlot)[surface.MaterialIndex]), 1.0f);
             for (uint i = 0; i < count; ++i) {
                 float3 direction;
-                if (reuse.Sample(i, direction)) reuse.Accumulate(reuse.Radiance, eevee_glass::pdf(cl, pc.Lobe, direction));
+                if (reuse.Sample(i, direction)) reuse.Accumulate(reuse.Radiance, eevee_glass::pdf(cl, lobe_index, direction));
             }
-        } else {
+        } else if (special) {
             const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
             PbrContext ctx{scene, decoded.V};
             ctx.SetSurface(decoded, PixelPatternWord(view, decoded.Topology, pixel));
@@ -166,7 +172,7 @@ kernel void RayReconstruct(
     }
     if (weight_sum <= 0.0f) {
         // Full-resolution boundary samples are valid even if their regular-grid neighbors are not.
-        sum = to_log(own.rgb);
+        sum = to_log(center().rgb);
         moment = sum * sum;
         weight_sum = 1.0f;
         const float d = hit.read(pixel).x;

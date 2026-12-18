@@ -40,6 +40,7 @@ struct RayDeformedSurface {
 static_assert(sizeof(RayDeformedSurface) == 32);
 
 // Transient primary-ray data shared by generation and secondary lighting.
+// For directional responses OriginFootprint holds the surface position and PositionFlags.xyz holds the RGB weight.
 struct RayLightingSample {
     vec4 DirectionPdf DEFAULT();
     vec4 OriginFootprint DEFAULT();

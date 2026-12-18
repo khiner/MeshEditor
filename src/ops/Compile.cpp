@@ -567,9 +567,10 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
         }
         const auto type = output_types[node][output];
         const auto output_word_count = mx::Words(type);
+        // Surface hits write contiguous words without the element driver's array of output bindings.
         if (domain != Domain::Point && !StorageOf(type)) {
             faults.push_back({node, Fault::Unstored});
-        } else if (program.Outputs.size() == OpMaxOutputs || output_words + output_word_count > OpMaxOutputWords) {
+        } else if ((domain != Domain::Surface && program.Outputs.size() == OpMaxOutputs) || output_words + output_word_count > OpMaxOutputWords) {
             faults.push_back({node, Fault::OutputLimit});
         } else {
             const auto name = std::format("o{}", program.Outputs.size());

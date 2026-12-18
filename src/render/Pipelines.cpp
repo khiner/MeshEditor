@@ -110,8 +110,7 @@ PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats,
                 variant.OpaqueLayer = kernel("PbrOpaqueLayer", mask);
             }
         }
-        const bool special = RayNeedsSpecialShading(HasFeature(mask, PbrFeature::Anisotropy), HasFeature(mask, PbrFeature::Fuzz), HasFeature(mask, PbrFeature::DiffuseRoughness), HasFeature(mask, PbrFeature::TraceDiffuse));
-        if (special || (transmission && HasFeature(mask, PbrFeature::AlphaBlend))) variant.Special = kernel("PbrRaySpecial", triangles);
+        if (transmission && HasFeature(mask, PbrFeature::AlphaBlend)) variant.Special = kernel("PbrRaySpecial", triangles);
         variant.Generate = kernel("PbrRayGenerate", triangles);
         variant.Shade = kernel("PbrRayShade", triangles & ~FeatureBit(PbrFeature::OpaqueReceiver));
         if (HasFeature(mask, PbrFeature::Patterns)) variant.ShadeResume = kernel("PbrRayShade", (triangles & ~FeatureBit(PbrFeature::OpaqueReceiver)) | PbrFeature::PatternResume);

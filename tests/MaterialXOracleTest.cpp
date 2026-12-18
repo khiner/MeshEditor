@@ -553,12 +553,12 @@ const boost::ut::suite MaterialXOracle = [] {
         const auto &lib = mx::Libraries();
         const auto &library = ReferenceLibrary();
         auto names = lib.Declarations | std::views::transform(&mx::Declaration::Name) | std::ranges::to<std::vector>();
-        // Exclude declarations with closure parameters.
+        // Compare every ordinary declaration and each supported distribution against the reference library.
         const auto closure = [](const ref::NodeDefPtr &d) {
             return std::ranges::any_of(d->getActiveInputs(), [](const auto &p) { return p->getType() == "BSDF" || p->getType() == "EDF" || p->getType() == "VDF"; }) ||
                 std::ranges::any_of(d->getActiveOutputs(), [](const auto &p) { return p->getType() == "BSDF" || p->getType() == "EDF" || p->getType() == "VDF"; });
         };
-        auto reference_names = library->getNodeDefs() | std::views::filter([&](const auto &d) { return !closure(d); }) | std::views::transform([](const auto &d) { return d->getName(); }) | std::ranges::to<std::vector>();
+        auto reference_names = library->getNodeDefs() | std::views::filter([&](const auto &d) { return !closure(d) || lib.DeclarationsByName.contains(d->getName()); }) | std::views::transform([](const auto &d) { return d->getName(); }) | std::ranges::to<std::vector>();
         std::ranges::sort(names);
         std::ranges::sort(reference_names);
         expect(names == reference_names);

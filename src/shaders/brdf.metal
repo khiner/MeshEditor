@@ -5,6 +5,17 @@ using namespace metal;
 
 constant float Pi = 3.14159265358979323846f;
 
+inline float DielectricFresnel(float cosine, float eta) {
+    if (eta == 1.0f) return 0.0f;
+    cosine = clamp(cosine, 0.0f, 1.0f);
+    const float sin2 = eta * eta * max(0.0f, 1.0f - cosine * cosine);
+    if (sin2 >= 1.0f) return 1.0f;
+    const float transmitted = sqrt(1.0f - sin2);
+    const float rs = (eta * cosine - transmitted) / (eta * cosine + transmitted);
+    const float rp = (cosine - eta * transmitted) / (cosine + eta * transmitted);
+    return 0.5f * (rs * rs + rp * rp);
+}
+
 inline float3 F_Schlick(float3 f0, float3 f90, float VdotH) { return f0 + (f90 - f0) * pow(clamp(1.0 - VdotH, 0.0, 1.0), 5.0); }
 
 inline float V_GGX(float NdotL, float NdotV, float alpha_roughness) {

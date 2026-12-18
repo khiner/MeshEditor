@@ -49,6 +49,7 @@ enum class PbrFeature : uint32_t {
     FilteredShadows,
     // Sample extended emitters and measured profiles.
     EmitterSampling,
+    MaterialXSurface,
     // These two select pipelines on the CPU.
     BoundedAreaShadows,
     RayTracing,

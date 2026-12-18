@@ -286,6 +286,8 @@ constexpr AttributeType StorageOf(DataType type) {
         case DataType::Geometry:
         case DataType::Instances:
         case DataType::Image:
+        case DataType::Bsdf:
+        case DataType::Edf:
         case DataType::Reference: break;
     }
     std::unreachable();
@@ -438,7 +440,10 @@ inline constexpr Socket SurfaceSockets[]{
     {Color3, In, Varying, false, "subsurface_color"},
     {Color3, In, Varying, false, "coat_color"},
     {Float, In, Varying, false, "ior"},
+    {TypeBit(DataType::Bsdf), In, Varying, false, "bsdf"},
+    {TypeBit(DataType::Edf), In, Varying, false, "edf"},
 };
+inline constexpr uint16_t BsdfSocket = std::size(SurfaceSockets) - 2u, EdfSocket = BsdfSocket + 1u;
 
 } // namespace detail
 
@@ -1120,6 +1125,7 @@ enum class NodeFault : uint8_t {
     Unresolved, // No matching declaration for these input types
     NoValue, // An op node's output is a string, filename, shader or material
     Unavailable, // Unavailable data on the consumer domain
+    Distribution,
     Coordinates, // A filter's input field reads more than one set of texture coordinates
     Ambiguous, // Ambiguous source across multiple domains
     Unstored, // Missing attribute storage type on the consumer domain

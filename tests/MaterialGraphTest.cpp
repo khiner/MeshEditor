@@ -968,5 +968,47 @@ void TestMaterialGraphs() {
     ValuePreviews(f);
     ExportRoundTrips(f, g, h);
     MaterialXDocuments(f, h);
+    boost::ut::test("materialx distribution graph") = [&] {
+        const Scratch scratch{f, "distribution"}, reload{h, "distribution-reload"};
+        MaterialCube(f);
+        MaterialCube(h);
+        LoadText(f, scratch.Dir.Path / "layer.mtlx", R"(<materialx version="1.39">
+            <oren_nayar_diffuse_bsdf name="red" type="BSDF"><input name="color" type="color3" value="1,0,0"/></oren_nayar_diffuse_bsdf>
+            <oren_nayar_diffuse_bsdf name="green" type="BSDF"><input name="color" type="color3" value="0,1,0"/><input name="roughness" type="float" value="0.7"/></oren_nayar_diffuse_bsdf>
+            <time name="clock" type="float"/>
+            <mix name="paint" type="BSDF"><input name="fg" type="BSDF" nodename="red"/><input name="bg" type="BSDF" nodename="green"/><input name="mix" type="float" nodename="clock"/></mix>
+            <dielectric_bsdf name="glaze" type="BSDF"/>
+            <translucent_bsdf name="back" type="BSDF"><input name="weight" type="float" value="0.15"/></translucent_bsdf>
+            <add name="base" type="BSDF"><input name="in1" type="BSDF" nodename="paint"/><input name="in2" type="BSDF" nodename="back"/></add>
+            <layer name="finish" type="BSDF"><input name="top" type="BSDF" nodename="glaze"/><input name="base" type="BSDF" nodename="base"/></layer>
+            <uniform_edf name="light" type="EDF"><input name="color" type="color3" value="0,0,0.1"/></uniform_edf>
+            <surface name="s" type="surfaceshader"><input name="bsdf" type="BSDF" nodename="finish"/><input name="edf" type="EDF" nodename="light"/></surface>
+            <surfacematerial name="m" type="material"><input name="surfaceshader" type="surfaceshader" nodename="s"/></surfacematerial>
+        </materialx>)");
+        const auto material = NewestMaterial(f);
+        for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
+        const auto image = f.Image();
+        const auto *program = f.R.try_get<const MaterialProgram>(material);
+        expect(program && program->Program && program->Words == 1 && !program->Surface.empty());
+        if (LoadMaterialX(h, reload.Dir.Path, f, material)) expect(h.Image() == image);
+        f.Do(action::timeline::SetFrame{12});
+        const auto mixed = f.Image();
+        expect(mixed != image);
+        for (const auto [node, op] : f.R.view<const Op>().each())
+            if (op.Node == "uniform_edf") {
+                SetConstant(f, node, "color", {1, 0, 0});
+                break;
+            }
+        expect(f.Image() != mixed);
+        f.Undo();
+        expect(f.Image() == mixed);
+        const auto usd = scratch.Dir.Path / "layer.usda";
+        f.Do(action::io::SaveUsd{.Path = usd});
+        const Scratch read{g, "distribution-usd"};
+        MaterialView(g);
+        expect(LoadReporting(g, usd).empty());
+        g.Do(action::timeline::SetFrame{12});
+        expect(g.Image() == mixed);
+    };
     OpenPbrLobes(f);
 }

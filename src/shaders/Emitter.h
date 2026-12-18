@@ -4,7 +4,7 @@
 // Selection probabilities of the lobes a traced ray samples, in proportion to their weighted albedos.
 // Transmitted is the fraction of diffuse samples that pass through the surface.
 struct RayLobeWeights {
-    float Diffuse, Specular, Sheen, Coat, Transmitted, Fuzz;
+    float Diffuse, Specular, Sheen, Coat, Transmitted, Fuzz, Total;
 };
 __attribute__((always_inline)) inline RayLobeWeights SampleWeights(const thread PbrClosure &cl, float reflection_weight, bool diffuse_enabled) {
     constexpr float3 Average(1.0f / 3.0f);
@@ -17,9 +17,19 @@ __attribute__((always_inline)) inline RayLobeWeights SampleWeights(const thread 
     const float fuzz = EnableFuzz && glossy && cl.HasFuzz ? dot(cl.FuzzWeight, Average) * cl.FuzzAlbedo : 0.0f;
     const float diffuse = reflected + transmitted, total = diffuse + specular + sheen + coat + fuzz;
     const float scale = total > 0.0f ? 1.0f / total : 0.0f;
-    return {diffuse * scale, specular * scale, sheen * scale, coat * scale, diffuse > 0.0f ? transmitted / diffuse : 0.0f, fuzz * scale};
+    return {diffuse * scale, specular * scale, sheen * scale, coat * scale, diffuse > 0.0f ? transmitted / diffuse : 0.0f, fuzz * scale, total};
 }
 __attribute__((always_inline)) inline float SamplePdf(const thread PbrClosure &cl, RayLobeWeights weights, float3 L) {
+    if (cl.HasSurface()) {
+        const SurfaceTerms terms(cl);
+        float pdf = 0;
+        for (uint i = 0; i < terms.Count(); ++i) {
+            const auto t = terms.Get(i);
+            if ((t.Glossy() ? weights.Specular : weights.Diffuse) <= 0) continue;
+            pdf += t.Weight() * t.Pdf(cl.V, L);
+        }
+        return weights.Total > 0 ? pdf / weights.Total : 0;
+    }
     return (weights.Diffuse > 0.0f ? weights.Diffuse * DiffusePdf(cl.N, L, weights.Transmitted) : 0.0f) +
         (weights.Specular > 0.0f ? weights.Specular * GgxPdf(cl.N, cl.V, L, GgxAlpha(cl.Roughness)) : 0.0f) +
         (weights.Sheen > 0.0f ? weights.Sheen * SheenPdf(cl.N, L) : 0.0f) +
@@ -28,6 +38,20 @@ __attribute__((always_inline)) inline float SamplePdf(const thread PbrClosure &c
 }
 // Samples a direction from the lobe that `component` selects, or returns zero for a sample the lobe rejects.
 __attribute__((always_inline)) inline float3 SampleLobe(const thread PbrClosure &cl, RayLobeWeights weights, float2 u, float component) {
+    if (cl.HasSurface()) {
+        const SurfaceTerms terms(cl);
+        float target = component * weights.Total;
+        for (uint i = 0; i < terms.Count(); ++i) {
+            const auto t = terms.Get(i);
+            if ((t.Glossy() ? weights.Specular : weights.Diffuse) <= 0) continue;
+            target -= t.Weight();
+            if (target >= 0) continue;
+            if (!t.Glossy()) return DiffuseSample(t.N, u, false);
+            const auto sample = GgxSample(t.N, cl.V, GgxAlpha(t.Roughness), u);
+            return sample.pdf > 0 ? sample.direction : float3(0);
+        }
+        return float3(0);
+    }
     if (component < weights.Diffuse) return DiffuseSample(cl.N, u, component < weights.Diffuse * weights.Transmitted);
     if (component < weights.Diffuse + weights.Sheen) return SheenSample(cl.N, u);
     if (EnableFuzz && component < weights.Diffuse + weights.Sheen + weights.Fuzz) return cl.Fuzz.Sample(u);
@@ -60,9 +84,7 @@ __attribute__((noinline)) float3 EmitterSample(const thread Scene &scene, LightS
         const auto frame = DomeFrame(m, s.Pole);
         const auto weights = SampleWeights(cl, 1, true);
         const bool mapped = s.Texture != InvalidSlot;
-        const float proposal = (weights.Diffuse + weights.Specular + weights.Sheen + weights.Coat + weights.Fuzz) == 0 ? 1.f :
-            mapped                                                                                                     ? .5f :
-                                                                                                                         .125f;
+        const float proposal = weights.Total == 0 ? 1.f : mapped ? .5f : .125f;
         if (choice < proposal) L = mapped ? frame * SampleRayEnvironment(BindlessBuffer(float, scene.B, s.Distribution), u) : SampleCap(float3(0, 1, 0), u, 2);
         else L = SampleLobe(cl, weights, u, (choice - proposal) / (1 - proposal));
         if (dot(L, L) == 0) return float3(0);

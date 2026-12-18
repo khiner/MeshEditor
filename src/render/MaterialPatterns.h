@@ -36,8 +36,6 @@ struct MaterialPatterns {
 void Reset(MaterialPatterns &, state::Registry &);
 // Omit patterns when all material inputs are static.
 std::span<const MaterialPattern> PatternRecords(const MaterialPatterns &);
-// Derive active lobes from the PbrInput mask of computed inputs.
-PbrFeatureMask PatternFeatures(uint32_t inputs);
 // Preserve pattern attributes in coarse clusters, including tangents with authored_tangents.
 uint32_t PatternLodAttributes(const MaterialPattern &, bool authored_tangents);
 

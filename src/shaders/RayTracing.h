@@ -381,17 +381,6 @@ inline float3x3 RayFrame(float3 n) {
 }
 
 // Use incident IOR divided by transmitted IOR for eta and orient the normal toward the incident medium.
-inline float RayDielectricFresnel(float cosine, float eta) {
-    if (eta == 1.0f) return 0.0f;
-    cosine = clamp(cosine, 0.0f, 1.0f);
-    const float sin2 = eta * eta * max(0.0f, 1.0f - cosine * cosine);
-    if (sin2 >= 1.0f) return 1.0f;
-    const float transmitted = sqrt(1.0f - sin2);
-    const float rs = (eta * cosine - transmitted) / (eta * cosine + transmitted);
-    const float rp = (cosine - eta * transmitted) / (cosine + eta * transmitted);
-    return 0.5f * (rs * rs + rp * rp);
-}
-
 inline device const RayMediumState &RayCameraState(const thread RayScene &rt) {
     return *reinterpret_cast<device const RayMediumState *>(rt.Environment);
 }
@@ -503,7 +492,7 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
             if (material.BaseColorTexture.Slot != InvalidSlot) tint *= RaySurfaceTexel(scene, surface, material.BaseColorTexture).rgb;
             // Use exterior incidence on both sides for straight rays without internal focusing or total internal reflection.
             const float cosine = abs(dot(surface.GeometricNormal, direction));
-            float3 f = RayDielectricFresnel(cosine, 1.0f / material.Ior);
+            float3 f = DielectricFresnel(cosine, 1.0f / material.Ior);
             // A thin film mixes in its reflectance by its weight, as on the shaded surface.
             if (EnableIridescence && material.Iridescence.Factor > 0.0f) {
                 float weight = material.Iridescence.Factor, thickness = material.Iridescence.ThicknessMaximum;

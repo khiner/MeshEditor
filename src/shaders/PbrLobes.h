@@ -32,6 +32,14 @@ inline float OpenPbrAnisotropicValue(float2 alpha, float3 n, float3 v, float3 l,
 inline float3 GgxAlbedoTerms(texture2d_array<float> lut, float roughness, float NdotV) {
     return eevee_glass::lut2(lut, float2(roughness, sqrt(saturate(1.0f - NdotV))), 1u).xyz;
 }
+// MaterialX pbrlib's rational fit for the GGX directional albedo at F0 and F90.
+inline float2 MaterialXGgxTerms(float x, float y) {
+    const float4 a = float4(0.1003f, 0.9345f, 1, 1) + x * (float4(-0.6303f, -2.323f, -1.765f, 0.2281f) + x * float4(29.34f, 1.424f, 28.96f, 13.08f));
+    const float4 b = float4(9.748f, 2.229f, 8.263f, 15.94f) + x * (float4(-2.038f, -3.748f, 11.53f, -55.83f) + x * float4(-26.44f, 1.436f, -36.11f, 54.9f));
+    const float4 c = float4(-8.245f, -0.7684f, -7.507f, 41.26f) + x * (float4(19.99f, 0.2913f, 15.86f, 300.2f) + x * float4(-5.448f, 0.6286f, 33.37f, -285.1f));
+    const float4 fit = a + y * (b + y * c);
+    return saturate(fit.xy / fit.zw);
+}
 // Estimate multiple scattering from the hemispherical average Fresnel term.
 inline float3 GgxCompensation(float3 f0, float3 f90, float2 terms) {
     return 1.0f / (1.0f - (1.0f - terms.x - terms.y) * (f0 + (f90 - f0) / 21.0f));

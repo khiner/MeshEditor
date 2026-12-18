@@ -2,7 +2,11 @@
 #include "EeveeDenoise.h"
 #include "LightCullingLib.h"
 #include "PbrMaterial.h"
+#include "RayGuide.h"
 #include "tonemapping.metal"
+
+// Return zero reflection weight when scene reflections are disabled.
+inline float TracedReflection(float roughness, constant SceneViewUBO &view) { return TraceReflections ? RayReflectionWeight(roughness, view.RayMaxRoughness) : 0.0f; }
 
 // An area light carries its emitter, and `L` points to its center.
 struct PbrLight {
@@ -17,7 +21,7 @@ struct PbrAreaTerms {
 };
 __attribute__((always_inline)) inline PbrAreaTerms AreaTerms(constant SceneViewUBO &view, const thread PbrClosure &cl, texture2d_array<float> lut) {
     PbrAreaTerms area{};
-    if (EnableAreaLights && EnableSceneLights && view.DomeStart) {
+    if (EnableAreaLights && EnableSceneLights && view.DomeStart && !cl.HasSurface()) {
         area.Diffuse = eevee_ltc::diffuse(cl.N, dot(cl.N, cl.V) < 0.0f ? -cl.V : cl.V);
         area.Specular = eevee_ltc::ggx(lut, cl.N, cl.V, cl.Roughness);
         if (cl.DiffuseTransmission > 0.0f) area.Back = eevee_ltc::diffuse(-cl.N, dot(cl.N, cl.V) > 0.0f ? -cl.V : cl.V);
@@ -31,10 +35,44 @@ __attribute__((always_inline)) inline PbrAreaTerms AreaTerms(constant SceneViewU
 struct PbrLightColor {
     float3 Diffuse, Glossy;
 };
-__attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread PbrClosure &cl, const thread PbrLight &light, const thread PbrAreaTerms &area, texture2d_array<float> lut, bool diffuse, float diffuse_gain = 1, float specular_gain = 1) {
+__attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread PbrClosure &cl, const thread PbrLight &light, const thread PbrAreaTerms &area, texture2d_array<float> lut, bool diffuse, float diffuse_gain = 1, float specular_gain = 1, thread float *pdf = nullptr) {
     const float3 n = cl.N, v = cl.V, L = light.L;
-    float3 l_diffuse(0), l_glossy, transmitted(0);
-    if (light.Area) {
+    float3 l_diffuse(0), l_glossy(0), transmitted(0);
+    if (cl.HasSurface()) {
+        const SurfaceTerms terms(cl);
+        const float3 h = safeNormalize(L + v, n);
+        const float vh = clampedDot(v, h);
+        const bool traced = pdf != nullptr;
+        const bool glossy = !traced || TracedReflection(cl.Roughness, cl.Surface->S.View) > 0;
+        const bool back = traced && dot(cl.Surface->GeometricNormal, L) * dot(cl.Surface->GeometricNormal, v) < 0;
+        for (uint i = 0; i < terms.Count(); ++i) {
+            float weight;
+            const auto t = terms.Get(i, light.Area ? -1 : vh, traced ? &weight : nullptr);
+            if (!(t.Glossy() ? glossy : diffuse)) continue;
+            if (traced) {
+                *pdf += weight * t.Pdf(v, L);
+                if (t.Back() != back) continue;
+            }
+            if (light.Area) {
+                if (t.Glossy()) l_glossy += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::ggx(lut, t.N, v, t.Roughness));
+                else l_diffuse += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::diffuse(t.N, t.Back() ? -v : v));
+                continue;
+            }
+            const float nl = clampedDot(t.N, L);
+            if (nl <= 0) continue;
+            if (t.Glossy()) {
+                const float d = D_GGX_anisotropic(dot(t.N, h), dot(t.T, h), dot(t.B, h), t.Alpha.x, t.Alpha.y);
+                const float f = DielectricFresnel(vh, 1 / t.Ior);
+                const float weight = traced ? TracedReflection(t.Roughness, cl.Surface->S.View) : 1;
+                l_glossy += t.Color * (d * V_GGX(nl, t.NdotV, sq(t.Roughness)) * nl * f * t.Compensation(f) * weight);
+            } else {
+                const float s = max(clampedDot(v, L) - nl * t.NdotV, 0.0f);
+                const float r = sq(t.Roughness);
+                const float oren = 1 - 0.5f * r / (r + 0.33f) + 0.45f * r / (r + 0.09f) * s / max(nl, t.NdotV);
+                l_diffuse += t.Color * (oren * nl / Pi);
+            }
+        }
+    } else if (light.Area) {
         const thread AreaEmitter &emitter = light.Emitter;
         const float diffuse_area = AreaIntegral(lut, emitter, area.Diffuse);
         if (diffuse) {
@@ -79,7 +117,24 @@ struct PbrImageLight {
     float3 Diffuse, Glossy;
     float Occlusion;
 };
-__attribute__((always_inline)) inline PbrImageLight ImageLight(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread PbrClosure &cl) {
+__attribute__((always_inline)) inline PbrImageLight ImageLight(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread PbrClosure &cl, bool untraced = false) {
+    if (cl.HasSurface()) {
+        const SurfaceTerms terms(cl);
+        float3 diffuse(0), glossy(0);
+        for (uint i = 0; i < terms.Count(); ++i) {
+            const auto t = terms.Get(i);
+            if (!t.Glossy()) {
+                if (!untraced || !TraceDiffuse) diffuse += t.Energy() * DiffuseEnvironment(scene, t.N);
+            } else {
+                const float weight = untraced ? 1 - TracedReflection(t.Roughness, view) : 1;
+                if (weight <= 0) continue;
+                const float3 radiance = t.Alpha.x == t.Alpha.y ? GgxEnvironment(scene, t.N, cl.V, t.Roughness) :
+                    getIBLRadianceAnisotropy(scene, t.N, cl.V, t.Roughness, 1 - min(t.Alpha.x,t.Alpha.y) / max(t.Alpha.x,t.Alpha.y), t.Alpha.x > t.Alpha.y ? t.B : t.T);
+                glossy += t.Energy() * weight * radiance;
+            }
+        }
+        return {diffuse, glossy, 1};
+    }
     device const PBRMaterial &material = *cl.Material;
     const float3 n = cl.N, v = cl.V;
     const float3 irradiance = DiffuseEnvironment(scene, n);
@@ -174,7 +229,7 @@ __attribute__((always_inline)) inline bool LightVisibility(
     const thread MeshVaryings &in = ctx.In;
     // Reject zero-contribution punctual lights before tracing their visibility.
     if (all(light.Radiance == float3(0)) ||
-        (!light.Area && dot(cl.N, light.L) <= 0.0f && (!cl.HasClearcoat || dot(cl.ClearcoatN, light.L) <= 0.0f) &&
+        (!cl.HasSurface() && !light.Area && dot(cl.N, light.L) <= 0.0f && (!cl.HasClearcoat || dot(cl.ClearcoatN, light.L) <= 0.0f) &&
          cl.DiffuseTransmission == 0.0f && cl.Transmission == 0.0f)) return false;
     const bool distant = record.Source.Type == LightType::Directional || record.Source.Type == LightType::Dome;
     const ShadowStyle style = record.Source.Shadow;
@@ -308,7 +363,8 @@ __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene 
     float3 emissive = float3(material.EmissiveFactor) * material.EmissiveStrength;
     if (ctx.Samples(material.EmissiveTexture, PbrInput::Emissive)) emissive *= ctx.SampleTexture(material.EmissiveTexture).rgb;
     if (ctx.Computes(PbrInput::Emissive)) emissive = ctx.Computed3(PbrInput::Emissive) * material.EmissiveStrength;
-    if (EnableOpenPbr && cl.OpenPbr) emissive *= cl.EmissionTint;
+    if (cl.HasSurface()) emissive = SurfaceTerms(cl).Emission();
+    else if (EnableOpenPbr && cl.OpenPbr) emissive *= cl.EmissionTint;
     else if (cl.HasClearcoat) emissive *= cl.CoatThroughput;
     color += emissive;
 

@@ -17,7 +17,9 @@ enum class DataType : uint8_t { Float,
                                 Geometry,
                                 Instances,
                                 Image,
-                                Reference };
+                                Reference,
+                                Bsdf,
+                                Edf };
 struct NumericValue {
     AttributeValue Words{};
     DataType Type{DataType::Float};

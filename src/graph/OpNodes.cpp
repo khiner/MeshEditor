@@ -25,6 +25,8 @@ constexpr TypePair ValueTypes[]{
     {DataType::Matrix33, mx::Type::Matrix33},
     {DataType::Matrix44, mx::Type::Matrix44},
     {DataType::Image, mx::Type::Filename},
+    {DataType::Bsdf, mx::Type::Bsdf},
+    {DataType::Edf, mx::Type::Edf},
 };
 constexpr std::array StoredOps{
     StoredOp{"selection", StoredDomainRule::Selection, StoredJob::Selection},
@@ -44,7 +46,7 @@ bool HasValues(const mx::Declaration &d) {
     return !d.Outputs.empty() && std::ranges::none_of(d.Outputs, [](const mx::Port &port) { return mx::MetalType(port.Type).empty(); });
 }
 bool HasResults(const mx::Declaration &d) {
-    return !d.Outputs.empty() && std::ranges::all_of(d.Outputs, [](const mx::Port &port) { return !mx::MetalType(port.Type).empty() || port.Type == mx::Type::Filename; });
+    return !d.Outputs.empty() && std::ranges::all_of(d.Outputs, [](const mx::Port &port) { return !mx::MetalType(port.Type).empty() || port.Type == mx::Type::Filename || mx::Distribution(port.Type); });
 }
 // Return the intersection of supported domains and include native dependencies.
 ops::Domains AddNativeReads(const mx::Library &lib, uint32_t declaration, OpDefinition &definition) {
@@ -95,6 +97,7 @@ std::optional<OpDefinition> Define(std::string_view node) {
                                                                   AddNativeReads(lib, d, definition);
         definition.Source |= domains != ops::AllDomains;
         if (HasValues(declaration)) definition.Domains |= domains;
+        else if (std::ranges::any_of(declaration.Outputs, [](const auto &p) { return mx::Distribution(p.Type); })) definition.Domains |= ops::DomainBit(ops::Domain::Surface);
     }
     const auto signature = [&](uint32_t d) {
         std::vector<std::pair<std::string_view, mx::Type>> types;
@@ -297,7 +300,7 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
                 const auto in = std::ranges::find(given[n], std::string_view{port.Name}, &mx::TypedInput::Name);
                 if (in == given[n].end()) {
                     const auto *value = std::get_if<std::vector<uint32_t>>(&port.Default);
-                    if (!port.DefaultGeomProp && value && !value->empty()) add(n, port.Name, port.Type, OpSlotKind::Default, *value);
+                    if (!port.DefaultGeomProp && value && !value->empty() && !mx::Distribution(lib.Declarations[*resolved.Declaration].Outputs.front().Type)) add(n, port.Name, port.Type, OpSlotKind::Default, *value);
                     continue;
                 }
                 if (!socket || in->Type == mx::Type::Filename) continue; // Embed text in programs and resolve images through the table

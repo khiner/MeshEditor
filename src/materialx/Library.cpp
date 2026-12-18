@@ -19,7 +19,7 @@ struct TypeInfo {
     uint32_t Words;
     std::string_view MetalType;
 };
-constexpr std::array<TypeInfo, 18> Types{{
+constexpr std::array<TypeInfo, 20> Types{{
     {"boolean", 1, "bool"},
     {"integer", 1, "int"},
     {"float", 1, "float"},
@@ -37,6 +37,8 @@ constexpr std::array<TypeInfo, 18> Types{{
     {"volumeshader", 0, ""},
     {"lightshader", 0, ""},
     {"material", 0, ""},
+    {"BSDF", 0, ""},
+    {"EDF", 0, ""},
     {"multioutput", 0, ""},
 }};
 
@@ -753,13 +755,29 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
             geomprop_elements.push_back(&e);
         }
     }
-    // Skip declarations, graphs and implementations that pass closures.
+    // Only expose distributions with a lowering in the surface compiler.
+    constexpr std::string_view supported[]{
+        "ND_surface",
+        "ND_oren_nayar_diffuse_bsdf",
+        "ND_dielectric_bsdf",
+        "ND_translucent_bsdf",
+        "ND_uniform_edf",
+        "ND_layer_bsdf",
+        "ND_mix_bsdf",
+        "ND_mix_edf",
+        "ND_add_bsdf",
+        "ND_add_edf",
+        "ND_multiply_bsdfC",
+        "ND_multiply_bsdfF",
+        "ND_multiply_edfC",
+        "ND_multiply_edfF",
+    };
     std::set<std::string_view, std::less<>> closures;
     std::vector<std::pair<uint32_t, std::string_view>> inherits;
     for (const auto &document : definitions) {
         for (const auto &e : document.Root.Children) {
             if (e.Name != "nodedef") continue;
-            if (PassesClosure(e)) {
+            if (PassesClosure(e) && !std::ranges::contains(supported, xml::Find(e, "name"))) {
                 closures.insert(xml::Find(e, "name"));
                 continue;
             }

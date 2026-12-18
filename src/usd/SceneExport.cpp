@@ -105,10 +105,11 @@ void MultiplyDisplayColor(mx::MaterialDocument &document, bool opacity) {
     const auto &lib = mx::Libraries();
     const auto &shader = lib.Declarations[lib.DeclarationsByName.at(document.Shader)];
     const bool unlit = document.Shader == "ND_surface_unlit";
-    const std::string_view opacity_input = unlit ? "opacity" : document.Shader == "ND_open_pbr_surface_surfaceshader" ? "geometry_opacity" :
-                                                                                                                        "alpha";
+    const std::string_view opacity_input = unlit || document.Shader == "ND_surface" ? "opacity" : document.Shader == "ND_open_pbr_surface_surfaceshader" ? "geometry_opacity" :
+                                                                                                                                                           "alpha";
     for (const auto &[input, primvar, type] : {std::tuple{std::string_view{unlit ? "emission_color" : "base_color"}, "displayColor", mx::Type::Color3}, {opacity_input, "displayOpacity", mx::Type::Float}}) {
         if (type == mx::Type::Float && !opacity) continue;
+        if (type == mx::Type::Color3 && document.Shader == "ND_surface") continue;
         auto surface = std::ranges::find(document.Surface, input, &mx::SurfaceInput::Name);
         if (surface == document.Surface.end()) surface = document.Surface.insert(surface, {std::string{input}, type, shader.Inputs[mx::PortOf(shader, input)].Default});
         const auto suffix = type == mx::Type::Color3 ? "color3" : "float";
@@ -216,7 +217,7 @@ struct Writer {
     Layer &S;
     std::filesystem::path Dir;
     bool Package;
-    std::span<const graph::BakedMaterial> Baked;
+    std::map<std::tuple<state::Entity, state::Entity, PbrInput>, const graph::BakedInput *> Baked;
     std::vector<state::Entity> IndexedMaterials; // Material entity by record index.
     std::vector<uint32_t> Order; // Scene order by entity index.
     const SurfaceInputs &Cages;
@@ -1124,55 +1125,41 @@ struct Writer {
         const auto channel_name = [](ColorChannel c) { return c == ColorChannel::Red ? "r" : c == ColorChannel::Green ? "g" :
                                                            c == ColorChannel::Blue                                    ? "b" :
                                                                                                                         "a"; };
-        const graph::BakedMaterial *baked = nullptr;
-        for (const auto &b : Baked) {
-            if (b.Material == material_entity && (b.Mesh == mesh || b.Mesh == state::Null)) baked = &b;
-        }
-        const auto baked_file = [&](PbrInput input) -> std::optional<std::pair<std::string, uint32_t>> {
-            if (!baked) return {};
-            for (const auto &held : baked->Inputs) {
-                if (held->Input != input) continue;
-                std::vector<std::byte> rgba(size_t(held->Width) * held->Height * 4u);
-                for (size_t i = 0; i < size_t(held->Width) * held->Height; ++i) {
-                    for (uint32_t c = 0; c < 4; ++c) {
-                        const float v = c < held->Components ? held->Texels[i * held->Components + c] : c == 3 ? 1.f :
-                                                                                                                 held->Texels[i * held->Components];
-                        rgba[i * 4 + c] = std::byte(uint8_t(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f));
-                    }
+        const auto color_input = [&](PbrInput input, const char *name, const TextureInfo &image, Float4 scale) {
+            if (const auto found = Baked.find({material_entity, mesh, input}); found != Baked.end()) {
+                const auto &held = *found->second;
+                const auto &rgb = held.Texels;
+                if (held.Width == 1) {
+                    put(name, "color3f", Float3{rgb[0], rgb[1], rgb[2]});
+                    return;
                 }
-                const auto png = EncodeImagePngRgba8(rgba, held->Width, held->Height, "baked input");
-                if (!png) {
-                    Problem(png.error());
-                    return {};
+                std::vector<std::byte> rgba(size_t(held.Width) * held.Height * 4u, std::byte{255});
+                for (size_t i = 0; i < rgb.size(); ++i) rgba[i + i / 3] = std::byte(uint8_t(std::clamp(rgb[i], 0.f, 1.f) * 255.f + 0.5f));
+                const auto png = EncodeImagePngRgba8(rgba, held.Width, held.Height, "baked input");
+                if (!png) Problem(png.error());
+                else if (const auto asset = WriteAsset(std::format("{}_{}.png", PrimName(R.get<const Material>(material_entity).Name), uint32_t(input)), *png); !asset.empty()) {
+                    const auto file = (Dir / asset).lexically_normal().string();
+                    Files.emplace(file, asset);
+                    connect(name, "color3f", texture(file, reader(0), {}, false, {1, 1, 1, 1}, {}), "rgb");
+                    return;
                 }
-                const auto name = std::format("{}_{}.png", PrimName(R.get<const Material>(material_entity).Name), uint32_t(input));
-                const auto asset = WriteAsset(name, *png);
-                if (asset.empty()) return {};
-                const auto file = (Dir / asset).lexically_normal().string();
-                Files.emplace(file, asset);
-                return std::pair{file, held->Components};
             }
-            return {};
+            if (const auto file = image_of(image); !file.empty()) {
+                const auto t = texture(file, coordinates(image), UnpackSampling(image.Sampling), true, scale, {});
+                connect(name, "color3f", t, "rgb");
+                if (input == PbrInput::BaseColor && m.AlphaMode != MaterialAlphaMode::Opaque) connect("opacity", "float", t, "a");
+            } else put(name, "color3f", Float3{scale[0], scale[1], scale[2]});
         };
-        const auto color = m.BaseColorFactor;
         // Represent unlit color as emission with zero diffuse and specular response.
-        const auto *color_input = m.Unlit ? "emissiveColor" : "diffuseColor";
-        if (const auto bake = baked_file(PbrInput::BaseColor)) {
-            connect(color_input, "color3f", texture(bake->first, reader(0), {}, false, {1, 1, 1, 1}, {0, 0, 0, 0}), "rgb");
-        } else if (const auto file = image_of(m.BaseColorTexture); !file.empty()) {
-            const auto t = texture(file, coordinates(m.BaseColorTexture), UnpackSampling(m.BaseColorTexture.Sampling), true, {color.x, color.y, color.z, color.w}, {0, 0, 0, 0});
-            connect(color_input, "color3f", t, "rgb");
-            if (m.AlphaMode != MaterialAlphaMode::Opaque) connect("opacity", "float", t, "a");
-        } else {
-            put(color_input, "color3f", Float3{color.x, color.y, color.z});
-        }
+        SetConnections(Attr(material, "outputs:surface", "token"), std::array{std::format("{}.outputs:surface", surface_path)});
+        const auto color = m.BaseColorFactor;
+        color_input(PbrInput::BaseColor, m.Unlit ? "emissiveColor" : "diffuseColor", m.BaseColorTexture, {color.x, color.y, color.z, color.w});
         if (m.AlphaMode == MaterialAlphaMode::Mask) put("opacityThreshold", "float", m.AlphaCutoff);
         if (m.AlphaMode != MaterialAlphaMode::Opaque && !AttributeOf(surface, "inputs:opacity")) put("opacity", "float", color.w);
         if (m.Unlit) {
             put("diffuseColor", "color3f", Float3{0, 0, 0});
             put("useSpecularWorkflow", "int", 1);
             put("specularColor", "color3f", Float3{0, 0, 0});
-            SetConnections(Attr(material, "outputs:surface", "token"), std::array{std::format("{}.outputs:surface", surface_path)});
             return;
         }
         const auto mr = m.MetallicTexture.Texture;
@@ -1192,15 +1179,10 @@ struct Writer {
             connect("occlusion", "float", texture(file, coordinates(m.OcclusionTexture.Texture), UnpackSampling(m.OcclusionTexture.Texture.Sampling), false, {s, s, s, s}, {1 - s, 1 - s, 1 - s, 1 - s}), channel_name(m.OcclusionTexture.Channel));
         }
         const auto emissive = m.EmissiveFactor * m.EmissiveStrength;
-        if (const auto file = image_of(m.EmissiveTexture); !file.empty()) {
-            connect("emissiveColor", "color3f", texture(file, coordinates(m.EmissiveTexture), UnpackSampling(m.EmissiveTexture.Sampling), true, {emissive.x, emissive.y, emissive.z, 1}, {0, 0, 0, 0}), "rgb");
-        } else {
-            put("emissiveColor", "color3f", ToFloat3(emissive));
-        }
+        color_input(PbrInput::Emissive, "emissiveColor", m.EmissiveTexture, {emissive.x, emissive.y, emissive.z, 1});
         put("ior", "float", m.Ior);
         put("clearcoat", "float", m.Clearcoat.Factor);
         put("clearcoatRoughness", "float", m.Clearcoat.RoughnessFactor);
-        SetConnections(Attr(material, "outputs:surface", "token"), std::array{std::format("{}.outputs:surface", surface_path)});
     }
 
     // Preserve document material order through a relationship and unbound sides through a custom attribute.
@@ -4180,7 +4162,9 @@ std::expected<std::vector<std::string>, std::string> Save(const std::filesystem:
     if (package && staging.emplace(std::filesystem::temp_directory_path()).Path.empty()) return std::unexpected{"Cannot create USDZ staging directory"};
     const auto dir = package ? staging->Path : path.parent_path();
     Layer stage;
-    Writer w{.R = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Package = package, .Baked = bake.Materials, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = cages, .Problems = bake.Unbaked, .Unmapped = unmapped};
+    Writer w{.R = r, .S = stage, .Dir = dir.empty() ? std::filesystem::path{"."} : dir, .Package = package, .IndexedMaterials = MaterialsByIndex(r), .Order = SceneOrder(r), .Cages = cages, .Problems = bake.Unbaked, .Unmapped = unmapped};
+    for (const auto &material : bake.Materials)
+        for (const auto &input : material.Inputs) w.Baked.emplace(std::tuple{material.Material, material.Mesh, input->Input}, input.get());
     for (const auto part : unmapped) w.Problem(std::format("Baked placements for {} because its point edits removed source row keys", GetName(r, part)));
     const auto root = Root(stage);
     const auto range = r.get<const TimelineRange>(state::Document);

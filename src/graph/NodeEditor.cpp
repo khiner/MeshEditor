@@ -70,6 +70,7 @@ constexpr const char *FaultTexts[]{
     "No declaration of this node takes its input types.",
     "The node's output is not a value.",
     "The node reads what its consumer's domain lacks.",
+    "This combination of MaterialX scattering or emission functions is unsupported.",
     "The node blurs a field of one set of texture coordinates, and its input reads more, so the node passes it unblurred.",
     "The node reads what several domains store, none of them its consumer's. Add a Convert Domain node to choose the domain it reads on.",
     "The output has no attribute type on its consumer's domain.",
@@ -86,7 +87,7 @@ std::string FaultText(const state::Registry &a, state::Entity node, NodeFault fa
     return std::format("No attribute \"{}\" of this type. The node outputs its default.", name != texts.end() ? name->second : std::string{});
 }
 
-constexpr const char *DataTypeNames[]{"Float", "2D Vector", "Vector", "4D Vector", "Color", "Color with Alpha", "3x3 Matrix", "4x4 Matrix", "Integer", "Boolean", "Geometry", "Instances", "Image", "Reference"};
+constexpr const char *DataTypeNames[]{"Float", "2D Vector", "Vector", "4D Vector", "Color", "Color with Alpha", "3x3 Matrix", "4x4 Matrix", "Integer", "Boolean", "Geometry", "Instances", "Image", "Reference", "BSDF", "EDF"};
 static_assert(std::size(DataTypeNames) == field::EnumCount<DataType>);
 const char *LabelOf(Socket socket) {
     if (socket.Name) return socket.Name;
@@ -94,7 +95,7 @@ const char *LabelOf(Socket socket) {
     if (socket.Types & NumericTypes) return socket.Varies ? "Attribute" : "Value";
     return DataTypeNames[std::countr_zero(socket.Types)];
 }
-constexpr vec4 C::*TypeColors[]{&C::FloatSocket, &C::MixedSocket, &C::VectorSocket, &C::Vector4Socket, &C::ColorSocket, &C::ColorSocket, &C::MatrixSocket, &C::MatrixSocket, &C::IntegerSocket, &C::BooleanSocket, &C::GeometrySocket, &C::InstancesSocket, &C::ImageSocket, &C::MixedSocket};
+constexpr vec4 C::*TypeColors[]{&C::FloatSocket, &C::MixedSocket, &C::VectorSocket, &C::Vector4Socket, &C::ColorSocket, &C::ColorSocket, &C::MatrixSocket, &C::MatrixSocket, &C::IntegerSocket, &C::BooleanSocket, &C::GeometrySocket, &C::InstancesSocket, &C::ImageSocket, &C::MixedSocket, &C::GeometrySocket, &C::ColorSocket};
 static_assert(std::size(TypeColors) == field::EnumCount<DataType>);
 vec4 SocketColor(const C &colors, DataTypes types) { return std::has_single_bit(types) ? colors.*TypeColors[std::countr_zero(types)] : colors.MixedSocket; }
 
@@ -326,10 +327,10 @@ const char *OpDoc(std::string_view node, std::optional<uint32_t> declaration) {
     return nullptr;
 }
 
-std::array<std::string, 2u << field::EnumCount<DataType>> SocketTypeTexts;
 const char *SocketTypeText(Socket socket) {
     const bool input = socket.Direction == SocketDirection::In;
-    auto &text = SocketTypeTexts[(input ? 0u : 1u << field::EnumCount<DataType>)+socket.Types];
+    static std::unordered_map<DataTypes, std::string> texts[2];
+    auto &text = texts[input][socket.Types];
     if (!text.empty()) return text.c_str();
     text = input ? "Input, " : "Output, ";
     if (socket.Types == NumericTypes) {
@@ -2541,6 +2542,9 @@ void DrawOp(const state::Registry &r, NodesPanel &panel, const NodeView &view, u
                 if (Checkbox("sRGB", &srgb) && interactive) action::Emit(set_input(name, ImageRead{read.ImageEntity, srgb}));
                 if (IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui::Hovered = {.Label = "sRGB", .Path = label, .Help = "Decode the image's values from sRGB to linear."};
             }
+        } else if (mx::Distribution(type)) {
+            TextDisabled("%s (%s)", label, TypeTitle(type));
+            hovered("Connect a distribution to this socket");
         } else if (literal == op.Literals.end() && port.DefaultGeomProp) {
             TextDisabled("%s: %s", label, lib.GeomProps[*port.DefaultGeomProp].Name.c_str());
             hovered("Reads this geometric property while unlinked");
