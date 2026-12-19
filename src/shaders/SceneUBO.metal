@@ -9,7 +9,7 @@ inline bool CullBackfaces(constant SceneViewUBO &view, uint double_sided) {
 }
 
 inline uint VisibilityDoubleSided(constant SceneViewUBO &view, PBRMaterial material) {
-    return material.DoubleSided || (view.RayActive && Transmissive(material) && material.Volume.ThicknessFactor > 0.0f);
+    return material.DoubleSided || (view.RayActive && SolidMedium(material));
 }
 
 inline int BackfaceCullFacing(constant SceneViewUBO &view, uint double_sided, float3 scale) {

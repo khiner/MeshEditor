@@ -18,25 +18,6 @@ inline device const OpAttributeRef *PatternAttributes(device const BindlessSet &
     const uint table = mesh < directory[0] && directory[2u + mesh] != InvalidOffset ? directory[2u + mesh] : directory[1];
     return reinterpret_cast<device const OpAttributeRef *>(OpWords(b, SlotOffset{attributes.Slot, table}));
 }
-// Initialize pattern points with the view's timeline frame and time before supplying surface coordinates and neighbors.
-inline void PatternPoint(thread OpPoint &p, device const BindlessSet &b, constant SceneViewUBO &view, MaterialPattern pattern, thread OpPoint *neighbors, thread float2 *texcoords) {
-    OpStart(p, b, pattern.Program, view.PatternFrame, view.PatternTime);
-    p.SurfaceTexcoords = texcoords;
-    p.Neighbors = neighbors;
-}
-inline void CallPattern(OpPrograms programs, device const BindlessSet &b, MaterialPattern pattern, thread OpPoint &p, device uint *words) {
-    p.SurfaceOutput = words;
-    OpRun(programs, b, pattern.Program, p, nullptr);
-}
-// Offset selected texture sets by one derivative along axis for each neighbor.
-inline void NeighborTexcoords(thread OpPoint &neighbor, const thread float2 *texcoords, uint axis, uint sets, uint needs) {
-    for (uint s = 0u; s < 4u && (needs & OpNeedsTexcoords); ++s) {
-        if (!((sets >> s) & 1u)) continue;
-        const float2 uv = texcoords[s] + texcoords[(axis + 1u) * 4u + s];
-        neighbor.Texcoords[s] = float2(uv.x, 1.0f - uv.y);
-    }
-}
-
 // Supply weighted corners, vertices and face for named attribute reads.
 inline void SurfaceElements(thread OpPoint &p, device const BindlessSet &b, device const OpAttributeRef *attributes, uint3 corners, uint3 vertices, uint face, float3 weights) {
     p.Buffers = &b.Buffer[0];
@@ -62,36 +43,72 @@ inline void SurfaceFields(const thread SurfaceCorners &corners, uint needs, floa
     if (needs & OpNeedsColor) p.Color = PerspectiveValue(weights, corners.Color[0], corners.Color[1], corners.Color[2]);
 }
 
-// Interpolate fields selected by needs with perspective correction at this pixel and the next pixel along each axis.
-// Index uvs by corner and texture set with one presence bit per set in sets.
-// Store V-down coordinates then x and y derivatives, using zero for missing sets.
-// The neighbors share the point's elements, frame, time and image table.
-inline void WeightedSurfacePoint(const thread SurfaceCorners &corners, const thread float2 (&uvs)[4][3], uint sets, PerspectiveWeights weights, uint needs, bool attributes, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
+inline float HitFootprint(float3 dx, float3 dy, float footprint) { return footprint / max(min(length(dx), length(dy)), 1e-6f); }
+
+// Raster samples use pixel derivatives. Ray samples use barycentric coordinates and a world-space footprint.
+// Fetch each requested field once and use the same interpolation for the center and its neighbors.
+template<bool Ray>
+inline void TriangleSurfacePoint(const thread Scene &scene, DrawData draw, MeshletTriangleCorners triangle, bool coarse, float2 coordinate, float footprint, uint needs, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
+    const auto world = *p.World;
+    if (Ray && !(needs & (OpNeedsTexcoords | OpNeedsNeighbors))) footprint = 0.f;
+    float4 positions[3];
+    SurfaceCorners corners;
+    for (uint c = 0u; c < 3u; ++c) {
+        const uint corner = triangle.CornerIds[c], vertex_id = triangle.VertexIds[c];
+        if (!Ray || footprint > 0 || (needs & OpNeedsPosition)) {
+            corners.Position[c] = scene.GetLocalPosition(draw, vertex_id);
+            positions[c] = float4(TransformPoint(world, corners.Position[c]), 1.f);
+            if constexpr (!Ray) positions[c] = scene.ViewProj() * positions[c];
+        }
+        if (needs & OpNeedsNormal) corners.Normal[c] = CornerNormal(scene, draw, corner, vertex_id, coarse ? InvalidOffset : scene.CornerFace(draw, corner), coarse, triangle.CoarseNormal);
+        if (needs & OpNeedsTangent) corners.Tangent[c] = draw.CornerTangent.Slot != InvalidSlot ? scene.CornerTangent(draw.CornerTangent, corner) : float4(0.0f);
+        if (needs & OpNeedsColor) corners.Color[c] = draw.CornerColor.Slot != InvalidSlot ? scene.CornerColor(draw.CornerColor, corner) : float4(1.0f);
+    }
+    PerspectiveWeights weights;
+    if constexpr (Ray) {
+        weights = {float3(1.f - coordinate.x - coordinate.y, coordinate), float3(-1, 1, 0), float3(-1, 0, 1)};
+        if (footprint > 0) footprint = HitFootprint(positions[1].xyz - positions[0].xyz, positions[2].xyz - positions[0].xyz, footprint);
+    } else {
+        weights = TriangleWeights(coordinate, positions[0], positions[1], positions[2], float2(scene.View.ViewportSize));
+    }
+    if (attributes) SurfaceElements(p, scene.B, attributes, triangle.CornerIds, triangle.VertexIds, scene.CornerFace(draw, triangle.CornerIds[0]), weights.Value);
     SurfaceFields(corners, needs, weights.Value, p);
     for (uint s = 0u; s < 4u && (needs & OpNeedsTexcoords); ++s) {
         texcoords[s] = texcoords[4u + s] = texcoords[8u + s] = p.Texcoords[s] = float2(0.0f);
-        if (!((sets >> s) & 1u)) continue;
-        DecodeUv(texcoords[s], texcoords[4u + s], texcoords[8u + s], weights, uvs[s][0], uvs[s][1], uvs[s][2]);
+        if (draw.CornerUvs[s].Slot == InvalidSlot) continue;
+        const auto uv = [&](uint i) { return scene.CornerUv(draw.CornerUvs[s], triangle.CornerIds[i]); };
+        DecodeUv(texcoords[s], texcoords[4u + s], texcoords[8u + s], weights, uv(0), uv(1), uv(2));
+        if constexpr (Ray) {
+            texcoords[4u + s] *= footprint;
+            texcoords[8u + s] *= footprint;
+        }
         p.Texcoords[s] = float2(texcoords[s].x, 1.0f - texcoords[s].y);
     }
     if (!(needs & OpNeedsNeighbors)) return;
     for (uint axis = 0u; axis < 2u; ++axis) {
         thread OpPoint &neighbor = neighbors[axis];
         neighbor = p;
-        const float3 adjacent = weights.Value + (axis == 0u ? weights.Dx : weights.Dy);
+        const float3 adjacent = weights.Value + (axis == 0u ? weights.Dx : weights.Dy) * footprint;
         SurfaceFields(corners, needs, adjacent, neighbor);
         if (attributes) {
             for (uint c = 0u; c < 3u; ++c) neighbor.Weights[c] = adjacent[c];
         }
-        NeighborTexcoords(neighbor, texcoords, axis, sets, needs);
+        for (uint s = 0u; s < 4u && (needs & OpNeedsTexcoords); ++s) {
+            if (draw.CornerUvs[s].Slot == InvalidSlot) continue;
+            const float2 uv = texcoords[s] + texcoords[(axis + 1u) * 4u + s];
+            neighbor.Texcoords[s] = float2(uv.x, 1.0f - uv.y);
+        }
     }
 }
 
-inline void ParticleFields(const thread Scene &scene, DrawData draw, uint v, float t, float3 position, float3 normal, float4 color, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors) {
+inline void ParticleFields(const thread Scene &scene, DrawData draw, uint v, float t, float3 position, float3 normal, float4 color, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors, uint needs, thread float2 *texcoords) {
     const auto world = MeshletWorld(scene, draw);
     p.Position = InverseTransformPoint(world, position);
     p.Normal = normalize(transpose(world.Linear.Unpack()) * normal);
     p.Color = color;
+    // Points have no corner UVs. Use the same missing-set values as triangle patterns.
+    if (needs & OpNeedsTexcoords)
+        for (uint s = 0; s < 4; ++s) texcoords[s] = texcoords[4 + s] = texcoords[8 + s] = p.Texcoords[s] = 0.f;
     const auto span = ReadPoint(scene, draw, v);
     const auto h = span.Position;
     const float u = 1.f - t;
@@ -100,44 +117,49 @@ inline void ParticleFields(const thread Scene &scene, DrawData draw, uint v, flo
         const uint a = span.Basis == PointBasis::Bezier ? span.Stencil.D : span.Stencil.C;
         SurfaceElements(p, scene.B, attributes, uint3(InvalidOffset), uint3(v, a, v), InvalidOffset, float3(u, t, 0));
     }
-    if (neighbors) neighbors[0] = neighbors[1] = p;
+    if (needs & OpNeedsNeighbors) neighbors[0] = neighbors[1] = p;
 }
 
-// Populate visible fields selected by needs and the next pixel along each axis.
-// Use decoded V-down coordinates followed by x and y derivatives.
-// Include weighted corners for named attribute reads.
-inline void PixelSurfacePoint(const thread Scene &scene, const thread ResolvedVisibility &resolved, float2 pixel, uint needs, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
+// Keep the neighbors and coordinate derivatives alive through the indirect call.
+struct SurfaceSample {
+    OpPoint Point, Neighbors[2];
+    float2 Texcoords[12];
+};
+template<bool Ray, typename Hit>
+inline void PrepareSurface(thread SurfaceSample &sample, const thread Scene &scene, MaterialPattern pattern, const thread Hit &hit, float2 coordinate, float footprint) {
+    thread auto &p = sample.Point;
+    OpStart(p, scene.B, pattern.Program, scene.View.PatternFrame, scene.View.PatternTime);
+    p.SurfaceTexcoords = sample.Texcoords;
+    p.Neighbors = sample.Neighbors;
+    const uint needs = pattern.Program.Needs;
+    uint mesh;
+    if constexpr (Ray) mesh = hit.Mesh;
+    else mesh = hit.Instance.Mesh;
+    const auto attributes = PatternAttributes(scene.B, pattern, mesh);
     if (!(needs & (OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsColor | OpNeedsTexcoords)) && !attributes) return;
-    const DrawData draw = resolved.Draw;
+    const thread auto &draw = hit.Draw;
     p.World = BindlessBuffer(Affine, scene.B, scene.View.ModelSlot) + draw.FirstInstance;
     if (draw.PointData.Slot != InvalidSlot) {
-        const auto hit = TracePoint(scene, draw, resolved.Triangle, pixel);
-        ParticleFields(scene, draw, resolved.Triangle, hit.Parameter, hit.Position, hit.Normal, hit.Color, attributes, p, neighbors);
+        if constexpr (Ray) {
+            const auto surface = RayPointSurface(scene, hit, coordinate);
+            ParticleFields(scene, draw, hit.Triangle, coordinate.x, surface.V.WorldPosition, surface.V.WorldNormal, surface.V.VertexColor, attributes, p, sample.Neighbors, needs, sample.Texcoords);
+        } else {
+            const auto point = TracePoint(scene, draw, hit.Triangle, coordinate);
+            ParticleFields(scene, draw, hit.Triangle, point.Parameter, point.Position, point.Normal, point.Color, attributes, p, sample.Neighbors, needs, sample.Texcoords);
+        }
         return;
     }
-    const MeshletRecord meshlet = resolved.Meshlet;
-    const bool coarse = MeshletCoarse(meshlet);
-    const MeshletTriangleCorners triangle = ResolveMeshletCorners(scene, draw, resolved.Payloads, meshlet, resolved.Triangle, resolved.LocalTriangle);
-    const Affine world = MeshletWorld(scene, draw);
-    uint sets = 0u;
-    for (uint s = 0u; s < 4u; ++s) sets |= uint(draw.CornerUvs[s].Slot != InvalidSlot) << s;
-    float4 clip[3];
-    float2 uvs[4][3];
-    SurfaceCorners corners;
-    for (uint c = 0u; c < 3u; ++c) {
-        const uint corner = triangle.CornerIds[c], vertex_id = triangle.VertexIds[c];
-        clip[c] = MeshletPosition(scene, draw, world, vertex_id);
-        for (uint s = 0u; s < 4u && (needs & OpNeedsTexcoords); ++s) uvs[s][c] = (sets >> s) & 1u ? scene.CornerUv(draw.CornerUvs[s], corner) : float2(0);
-        if (needs & OpNeedsPosition) corners.Position[c] = scene.GetLocalPosition(draw, vertex_id);
-        if (needs & OpNeedsNormal) corners.Normal[c] = CornerNormal(scene, draw, corner, vertex_id, coarse ? InvalidOffset : scene.CornerFace(draw, corner), coarse, triangle.CoarseNormal);
-        if (needs & OpNeedsTangent) corners.Tangent[c] = draw.CornerTangent.Slot != InvalidSlot ? scene.CornerTangent(draw.CornerTangent, corner) : float4(0.0f);
-        if (needs & OpNeedsColor) corners.Color[c] = draw.CornerColor.Slot != InvalidSlot ? scene.CornerColor(draw.CornerColor, corner) : float4(1.0f);
+    MeshletTriangleCorners corners{};
+    bool coarse = false;
+    if constexpr (Ray) {
+        for (uint i = 0; i < 3; ++i) {
+            const uint corner = hit.Corner(scene, i);
+            corners.CornerIds[i] = corner;
+            corners.VertexIds[i] = scene.CornerVertex(draw, corner);
+        }
+    } else {
+        coarse = MeshletCoarse(hit.Meshlet);
+        corners = ResolveMeshletCorners(scene, draw, hit.Payloads, hit.Meshlet, hit.Triangle, hit.LocalTriangle);
     }
-    const PerspectiveWeights weights = TriangleWeights(pixel, clip[0], clip[1], clip[2], float2(scene.View.ViewportSize));
-    if (attributes) SurfaceElements(p, scene.B, attributes, triangle.CornerIds, triangle.VertexIds, scene.CornerFace(draw, triangle.CornerIds[0]), weights.Value);
-    WeightedSurfacePoint(corners, uvs, sets, weights, needs, attributes != nullptr, p, neighbors, texcoords);
+    TriangleSurfacePoint<Ray>(scene, draw, corners, coarse, coordinate, footprint, needs, attributes, p, sample.Neighbors, sample.Texcoords);
 }
-
-// Evaluate fields selected by needs in object space at the hit instance, primitive and barycentric coordinates.
-// Offset texture neighbors by one ray footprint along the surface derivatives for filtering.
-// `texcoords` takes each set's coordinates with V down, then their derivatives toward each neighbor.

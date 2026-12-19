@@ -59,11 +59,20 @@ struct Node {
     std::vector<Input> Inputs;
     bool operator==(const Node &) const = default;
 };
+// Surface programs can consume intermediate numeric results locally and store only the
+// compiled coefficients that the integrators need at the hit.
+struct SurfaceCode {
+    uint32_t FirstLocal{}, Needs{};
+    std::string Body;
+    std::vector<std::pair<mx::Type, std::string>> Results;
+    bool operator==(const SurfaceCode &) const = default;
+};
 // Each node links only to nodes before it.
 struct Graph {
     std::vector<Node> Nodes;
     std::vector<Link> Outputs;
     Domain Colors{Domain::Corner};
+    std::optional<SurfaceCode> Surface;
     bool operator==(const Graph &) const = default;
 };
 
@@ -118,7 +127,7 @@ struct Program {
     uint32_t Needs; // Required point fields
     std::vector<mx::Type> Outputs; // Written as consecutive words
 };
-std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &, const Graph &, Domain, const Program *surface = nullptr);
+std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &, const Graph &, Domain, const std::vector<Attribute> *surface_attributes = nullptr);
 
 // Return none for matrices and types without Metal values.
 std::optional<AttributeType> StorageOf(mx::Type);

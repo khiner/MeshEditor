@@ -15,7 +15,7 @@ namespace Format = mtl::Format;
 
 struct PbrVariant {
     PbrFeatureMask Mask;
-    std::optional<mtl::ComputePipeline> RayDirect, RayDirectFiltered, PreparePrimary, GlassWeights, Special, Generate, Shade, ShadeOpaque, OpaqueLayer, Reconstruct;
+    std::optional<mtl::ComputePipeline> CameraMedia, RayDirect, RayDirectFiltered, PreparePrimary, GlassWeights, Special, Generate, Shade, ShadeOpaque, OpaqueLayer, Reconstruct;
     // Resume shading after the hit driver computes first-surface inputs.
     std::optional<mtl::ComputePipeline> ShadeResume, ShadeOpaqueResume;
     mtl::RenderPipeline Visibility;
@@ -74,7 +74,7 @@ struct MainPipeline {
     mtl::RenderPipeline ViewportComposite;
     mtl::RenderPipeline MotionBlurAccumulate, MotionBlurGather;
     mtl::ComputePipeline FastGiDepth, FastGiDepthReduce, FastGiSetup, FastGiReduce, FastGiScan, FastGiDenoise, FastGiResolve;
-    mtl::ComputePipeline RayCameraMedia, RayDeformation, RayTemporal, LightCull, LightPrepare, RayShadowBounds, RayBilateral, RayAccumulate, RayFilmReproject, RayFilmReprojectLayer, RayPointBounds, RayEnvironmentRows, RayEnvironmentMarginal, RayClassify, RayDispatch, RayReset;
+    mtl::ComputePipeline RayDeformation, RayTemporal, LightCull, LightPrepare, RayShadowBounds, RayBilateral, RayAccumulate, RayFilmReproject, RayFilmReprojectLayer, RayPointBounds, RayEnvironmentRows, RayEnvironmentMarginal, RayClassify, RayDispatch, RayReset;
     mtl::ComputePipeline MotionBlurTilesFlatten, MotionBlurTilesDilate;
     mtl::RenderPipeline WorkspaceVisibility, WorkspaceTransparent;
     mtl::RenderPipeline TransparencyInit, TransparencyResolve;

@@ -24,6 +24,7 @@ GPU_CONSTANT uint32_t BufferIndex_SceneView = 2;
 GPU_CONSTANT uint32_t BufferIndex_ViewportTheme = 3;
 GPU_CONSTANT uint32_t BufferIndex_WorkspaceLights = 4;
 GPU_CONSTANT uint32_t BufferIndex_Programs = 5;
+GPU_CONSTANT uint32_t BufferIndex_BoundaryPrograms = 14;
 GPU_CONSTANT uint32_t BufferIndex_Intersections = 15;
 
 #ifdef __METAL_VERSION__

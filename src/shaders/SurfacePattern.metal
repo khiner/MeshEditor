@@ -54,6 +54,17 @@ inline device uint *PatternOutput(device const BindlessSet &b, constant SceneVie
     return words + address;
 }
 
+template<bool Ray, typename Hit>
+inline void CallPattern(OpPrograms programs, const thread Scene &scene, MaterialPattern pattern, const thread Hit &hit, float2 coordinate, device uint *words, float footprint = 1.f, float3 outgoing = 0.f) {
+    if (!words) return;
+    SurfaceSample sample;
+    PrepareSurface<Ray>(sample, scene, pattern, hit, coordinate, footprint);
+    thread auto &p = sample.Point;
+    if (pattern.Program.Needs & OpNeedsView) p.ViewDirection = Ray ? outgoing : normalize(TowardViewer(scene.View, TransformPoint(*p.World, p.Position)));
+    p.SurfaceOutput = words;
+    OpRun(programs, scene.B, pattern.Program, p, nullptr);
+}
+
 inline void CallSurfacePattern(uint id, uint2 pixel, uint word, OpPrograms programs, device const BindlessSet &bindless, constant SceneViewUBO &view, constant ViewportThemeUbo &theme, constant WorkspaceLights &workspace, VisibilityShadingPushConstants pc, uint needs = InvalidOffset) {
     const ResolvedVisibility resolved = ResolveVisibilityId(id, bindless, view, theme, workspace, pc);
     if (!resolved.Valid || (resolved.Draw.PointData.Slot == InvalidSlot && MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle))) return;
@@ -61,13 +72,8 @@ inline void CallSurfacePattern(uint id, uint2 pixel, uint word, OpPrograms progr
     MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[SurfaceMaterialIndex(scene, resolved)];
     if (pattern.Program.Index == InvalidOffset) return;
     auto out = PatternOutput(bindless, view, word, pattern.Words, false);
-    if (!out) return;
     if (needs != InvalidOffset) pattern.Program.Needs = needs;
-    OpPoint p, neighbors[2];
-    float2 texcoords[12];
-    PatternPoint(p, bindless, view, pattern, neighbors, texcoords);
-    PixelSurfacePoint(scene, resolved, float2(pixel) + 0.5f, pattern.Program.Needs, PatternAttributes(bindless, pattern, resolved.Instance.Mesh), p, neighbors, texcoords);
-    CallPattern(programs, bindless, pattern, p, out);
+    CallPattern<false>(programs, scene, pattern, resolved, float2(pixel) + 0.5f, out);
 }
 
 constant uint PrimaryNeeds [[function_constant(PrimaryNeedsConstant)]];
@@ -145,13 +151,8 @@ kernel void SurfacePatternHitDriver(
     const Scene scene{bindless, view, theme, workspace};
     const RayGeometry geometry{acceleration, instances};
     const uint4 hit = PatternHitIdentity(sample, entry.y);
-    const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[ResolveRayTriangle(scene, geometry, hit.x, hit.y).Material(scene)];
-    OpPoint p, neighbors[2];
-    float2 texcoords[12];
-    PatternPoint(p, bindless, view, pattern, neighbors, texcoords);
+    const auto triangle = ResolveRayTriangle(scene, geometry, hit.x, hit.y);
+    const MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[triangle.Material(scene)];
     auto out = PatternOutput(bindless, view, PatternRingWord(view, listed), pattern.Words, true);
-    if (!out) return;
-    const uint mesh = scene.InstanceRecords(view.InstanceRecordSlot)[instances[hit.x].InstanceSlot].Mesh;
-    HitSurfacePoint(scene, geometry, hit, sample.OriginFootprint.w, pattern.Program.Needs, PatternAttributes(bindless, pattern, mesh), p, neighbors, texcoords);
-    CallPattern(programs, bindless, pattern, p, out);
+    CallPattern<true>(programs, scene, pattern, triangle, as_type<float2>(hit.zw), out, sample.OriginFootprint.w, -sample.DirectionPdf.xyz);
 }

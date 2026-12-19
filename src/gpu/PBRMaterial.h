@@ -47,7 +47,7 @@ struct PBRMaterial {
     float Displacement DEFAULT();
     uint32_t GraphInputs DEFAULT();
 };
-GPU_CONSTANT uint32_t GraphTransmission = 1, GraphOpacity = 2, GraphDirectMask = 4, GraphDistribution = 8;
+GPU_CONSTANT uint32_t GraphTransmission = 1, GraphOpacity = 2, GraphDirectMask = 4, GraphDistribution = 8, GraphMedium = 16, GraphDiffuseTransmission = 32;
 #ifdef __METAL_VERSION__
 using MaterialRead = PBRMaterial;
 #else
@@ -65,7 +65,15 @@ inline bool UnlitSurface(MaterialRead m) {
     return m.Model == SurfaceModel::Gltf && m.Unlit && !(m.GraphInputs & GraphDistribution);
 }
 inline bool Transmissive(MaterialRead m) {
-    return !(m.GraphInputs & GraphDistribution) && m.Model != SurfaceModel::UsdPreview && !UnlitSurface(m) && ((m.GraphInputs & GraphTransmission) || m.Transmission.Factor > 0.f);
+    if (m.GraphInputs & GraphDistribution) return m.GraphInputs & GraphTransmission;
+    return m.Model != SurfaceModel::UsdPreview && !UnlitSurface(m) && ((m.GraphInputs & GraphTransmission) || m.Transmission.Factor > 0.f);
+}
+inline bool SolidMedium(MaterialRead m) {
+    return Transmissive(m) && ((m.GraphInputs & GraphMedium) || (!(m.GraphInputs & GraphDistribution) && m.Volume.ThicknessFactor > 0.f));
+}
+// Arbitrary lobes keep their own normals, widths and sampling probabilities.
+inline bool DeferredGlass(MaterialRead m) {
+    return Transmissive(m) && !(m.GraphInputs & GraphDistribution);
 }
 #ifdef __METAL_VERSION__
 inline bool TransparentSurface(device const PBRMaterial &m) {

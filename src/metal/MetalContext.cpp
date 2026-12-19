@@ -48,6 +48,7 @@ template<typename T> Resident<T>::~Resident() {
 }
 template struct Resident<MTL::Buffer>;
 template struct Resident<MTL::Texture>;
+template struct Resident<MTL::Heap>;
 template struct Resident<MTL::AccelerationStructure>;
 template struct Resident<MTL::VisibleFunctionTable>;
 template struct Resident<MTL::IntersectionFunctionTable>;

@@ -2,7 +2,7 @@
 #include "AreaLight.h"
 #include "EeveeDiffuse.h"
 #include "EeveeGlass.h"
-#include "OpenPbrLobes.h"
+#include "MaterialX.h"
 #include "ibl.metal"
 
 // Define BSDF × cosine, directional albedo, prefiltered environment, area-light transform, sample and probability per lobe.
@@ -10,17 +10,27 @@
 
 inline float GgxAlpha(float roughness) { return max(roughness * roughness, 1e-3f); }
 
-inline float GgxReflection(float3 h, float2 alpha, float nl, float nv) {
-    nv = max(nv, 1e-6f);
-    alpha = max(alpha, 1e-3f);
-    return nl > 0 ? pbrlib::mx_ggx_NDF(h, alpha) * pbrlib::mx_ggx_smith_G2(nl, nv, pbrlib::mx_average_alpha(alpha)) / (4.f * nv) : 0.f;
+inline float ZeltnerAlbedo(float nv, float roughness) {
+    return pbrlib::mx_zeltner_sheen_dir_albedo(nv, clamp(roughness, 0.01f, 1.f));
 }
-inline float GgxValue(float alpha, float nl, float nv, float nh) {
-    return GgxReflection(float3(sqrt(saturate(1.f - nh * nh)), 0, nh), float2(alpha), nl, nv);
+inline float2 ZeltnerInverse(float nv, float roughness) {
+    const float y = clamp(roughness, 0.01f, 1.f);
+    return {pbrlib::mx_zeltner_sheen_ltc_aInv(nv, y), pbrlib::mx_zeltner_sheen_ltc_bInv(nv, y)};
 }
-inline float GgxAnisotropicValue(float2 alpha, float3 n, float3 v, float3 h, float3 t, float3 b, float nl) {
-    return GgxReflection(float3(dot(t, h), dot(b, h), dot(n, h)), alpha, nl, dot(n, v));
-}
+struct FuzzLobe {
+    float3 N, V;
+    float NdotV, Roughness;
+    float Distribution(float3 l) const {
+        return dot(N, l) > 0.f ? pbrlib::mx_zeltner_sheen_brdf(l, V, N, NdotV, clamp(Roughness, .01f, 1.f)) : 0.f;
+    }
+    float3 Sample(float2 u, thread float &pdf) const {
+        return pbrlib::mx_zeltner_sheen_importance_sample(float2(u.y, 1.f - u.x), V, N, Roughness, pdf);
+    }
+    float3 Sample(float2 u) const {
+        float pdf;
+        return Sample(u, pdf);
+    }
+};
 
 inline float3 GgxEnvironment(const thread Scene &scene, float3 n, float3 v, float roughness) { return getIBLRadianceGGX(scene, n, v, roughness); }
 
@@ -28,15 +38,30 @@ inline float3 GgxEnvironment(const thread Scene &scene, float3 n, float3 v, floa
 // A reflection below the surface has zero probability.
 inline eevee_microfacet::BsdfSample GgxSample(float3 n, float3 v, float alpha, float2 u) {
     const float3x3 frame = RayFrame(n);
-    const float phi = 2.0f * M_PI_F * u.y;
-    auto sample = eevee_microfacet::bxdf_ggx_sample_reflection(float3(u.x, cos(phi), sin(phi)), transpose(frame) * v, alpha, true);
+    auto sample = eevee_microfacet::SampleReflection(u, transpose(frame) * v, alpha);
     sample.direction = frame * sample.direction;
-    if (dot(n, sample.direction) <= 0.0f) sample.pdf = 0.0f;
     return sample;
 }
-inline float GgxPdf(float3 n, float3 v, float3 l, float alpha) { return dot(n, l) > 0.0f ? eevee_microfacet::bxdf_ggx_eval_reflection(n, l, v, alpha, true).pdf : 0.0f; }
+inline float GgxPdf(float3 n, float3 v, float3 l, float alpha) { return eevee_microfacet::ReflectionPdf(n, l, v, alpha); }
 
-inline float DiffuseValue(float3 n, float3 l) { return saturate(dot(n, l)) / M_PI_F; }
+// Keep the bounded cap for isotropic reflections. Others use the exact two-axis slope distribution.
+struct GgxProposal {
+    float3 N, V, T;
+    float2 Alpha;
+    float Ior = 0;
+    bool Bounded() const { return Ior == 0.f && Alpha.x == Alpha.y; }
+    float3x3 Frame() const { return float3x3(T, cross(N, T), N); }
+    eevee_microfacet::VisibleGgx Visible() const { return {transpose(Frame()) * V, max(Alpha, 1e-3f), Ior}; }
+    float3 Sample(float2 u) const {
+        if (!Bounded()) return Frame() * Visible().Direction(u);
+        const auto sample = GgxSample(N, V, max(Alpha.x, 1e-3f), u);
+        return sample.pdf > 0.f ? sample.direction : float3(0);
+    }
+    float Pdf(float3 l) const {
+        return Bounded() ? GgxPdf(N, V, l, max(Alpha.x, 1e-3f)) : Visible().Evaluate(transpose(Frame()) * l).pdf;
+    }
+};
+
 inline float3 DiffuseEnvironment(const thread Scene &scene, float3 n) { return getDiffuseLight(scene, n); }
 // Samples the cosine-weighted hemisphere about `n`, or about `-n` for transmission.
 inline float3 DiffuseSample(float3 n, float2 u, bool transmission) { return RayFrame(n) * eevee_diffuse::sample(u, transmission); }
@@ -69,5 +94,7 @@ inline float TransmissionValue(float3 n, float3 v, float3 l, float alpha, float 
     const float3 l_mirror = normalize(l + 2.0f * n * dot(-l, n));
     const float3 h = normalize(l_mirror + v);
     const float nl = saturate(dot(n, l_mirror));
-    return nl > 0.f ? GgxValue(alpha_t, nl, saturate(dot(n, v)), saturate(dot(n, h))) / nl : 0.f;
+    const float nv = max(dot(n, v), 1e-6f), nh = saturate(dot(n, h));
+    const float width = max(alpha_t, 1e-3f);
+    return nl > 0.f ? eevee_microfacet::bxdf_ggx_D(nh, width) * pbrlib::mx_ggx_smith_G2(nl, nv, width) / (4.f * nv * nl) : 0.f;
 }

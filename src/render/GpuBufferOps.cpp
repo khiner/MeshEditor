@@ -109,7 +109,7 @@ GpuBuffers::GpuBuffers(mtl::BufferContext &ctx, const mtl::Texture &eevee_lut)
       ObjectBoxBitset{Ctx, sizeof(uint32_t), mtl::NoSlot{}},
       ElementPickKey{Ctx, sizeof(uint32_t), mtl::NoSlot{}},
       ElementPickId{Ctx, sizeof(uint32_t), mtl::NoSlot{}},
-      RayGeometry{MakeRayGeometryCache()} {}
+      RayGeometry{MakeRayGeometryCache(Ctx)} {}
 
 EeveeLut::EeveeLut(const mtl::Context &ctx) {
     constexpr size_t Layer = 64 * 64 * 4 * sizeof(_Float16);
@@ -134,6 +134,7 @@ void Reset(GpuBuffers &b, state::Registry &) {
     b.LightSources.UsedSize = b.LightBindings.UsedSize = b.LightGroups.UsedSize = 0;
     b.LightIndices.clear();
     b.InstanceMaterials.Reset();
+    b.InstanceMaterialHash = {};
     b.PosedPositions.Reset();
     b.PosedMorphNormalDeltas.Reset();
     b.PosedVertexNormals.Reset();

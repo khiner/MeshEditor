@@ -31,7 +31,7 @@ struct Drivers {
     const MeshPipelines &Pipelines;
     mtl::ComputeDriver *Texels{}, *Grid{};
     std::unordered_map<store::Hash128, Compiled, store::Hash128Hasher> Programs{}; // Graph and domain hash
-    std::vector<store::Hash128> Unlinked{};
+    std::vector<decltype(Programs)::value_type *> Unlinked{};
 };
 // Initialize the registry and drivers on first use.
 Drivers &GetDrivers(state::Registry &);
@@ -41,7 +41,7 @@ Compiled &CompileShared(Drivers &, const Graph &, Domain);
 // Use vertices without faces and corners otherwise.
 Domain ColorDomain(const MeshStore &, uint32_t id);
 // Link all unindexed programs together.
-void LinkCompiled(state::Registry &, Drivers &);
+void LinkCompiled(Drivers &);
 
 AttributeDomain AttributeDomainOf(Domain);
 Domain DomainOf(AttributeDomain);

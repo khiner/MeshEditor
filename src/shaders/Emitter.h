@@ -19,6 +19,10 @@ __attribute__((always_inline)) inline RayLobeWeights SampleWeights(const thread 
     const float scale = total > 0.0f ? 1.0f / total : 0.0f;
     return {diffuse * scale, specular * scale, sheen * scale, coat * scale, diffuse > 0.0f ? transmitted / diffuse : 0.0f, fuzz * scale, total};
 }
+inline GgxProposal ReflectionProposal(const thread PbrClosure &cl, bool coat) {
+    if (coat) return {cl.ClearcoatN, cl.V, cl.CoatT, EnableAnisotropy && cl.OpenPbr ? cl.CoatAlpha : float2(GgxAlpha(cl.ClearcoatRoughness))};
+    return {cl.N, cl.V, cl.AnisotropicT, cl.HasAnisotropy ? cl.AnisotropicAlpha : float2(GgxAlpha(cl.Roughness))};
+}
 __attribute__((always_inline)) inline float SamplePdf(const thread PbrClosure &cl, RayLobeWeights weights, float3 L) {
     if (cl.HasSurface()) {
         const SurfaceTerms terms(cl);
@@ -31,9 +35,9 @@ __attribute__((always_inline)) inline float SamplePdf(const thread PbrClosure &c
         return weights.Total > 0 ? pdf / weights.Total : 0;
     }
     return (weights.Diffuse > 0.0f ? weights.Diffuse * DiffusePdf(cl.N, L, weights.Transmitted) : 0.0f) +
-        (weights.Specular > 0.0f ? weights.Specular * GgxPdf(cl.N, cl.V, L, GgxAlpha(cl.Roughness)) : 0.0f) +
+        (weights.Specular > 0.0f ? weights.Specular * ReflectionProposal(cl, false).Pdf(L) : 0.0f) +
         (weights.Sheen > 0.0f ? weights.Sheen * SheenPdf(cl.N, L) : 0.0f) +
-        (weights.Coat > 0.0f ? weights.Coat * GgxPdf(cl.ClearcoatN, cl.V, L, GgxAlpha(cl.ClearcoatRoughness)) : 0.0f) +
+        (weights.Coat > 0.0f ? weights.Coat * ReflectionProposal(cl, true).Pdf(L) : 0.0f) +
         (EnableFuzz && cl.HasFuzz ? weights.Fuzz * cl.Fuzz.Distribution(L) : 0.0f);
 }
 // Samples a direction from the lobe that `component` selects, or returns zero for a sample the lobe rejects.
@@ -46,16 +50,7 @@ __attribute__((always_inline)) inline float3 SampleLobe(const thread PbrClosure 
             if ((t.Glossy() ? weights.Specular : weights.Diffuse) <= 0) continue;
             target -= t.Weight();
             if (target >= 0) continue;
-            if (!t.Glossy()) return DiffuseSample(t.N, u, false);
-            if (t.Cloth()) return t.Kind == SurfaceLobeKind::Fuzz ? t.Fuzz().Sample(u) : SheenSample(t.N, u);
-            if (t.Refract) {
-                const auto frame = RayFrame(t.N);
-                const float phi = 2.f * M_PI_F * u.y;
-                const auto transmission = eevee_microfacet::bxdf_ggx_sample_refraction(float3(u.x, cos(phi), sin(phi)), transpose(frame) * t.V, GgxAlpha(t.Roughness), t.Ior, {0.f}, true);
-                return transmission.pdf > 0 ? frame * transmission.direction : float3(0);
-            }
-            const auto sample = GgxSample(t.N, t.V, GgxAlpha(t.Roughness), u);
-            return sample.pdf > 0 ? sample.direction : float3(0);
+            return t.Sample(u);
         }
         return float3(0);
     }
@@ -63,9 +58,7 @@ __attribute__((always_inline)) inline float3 SampleLobe(const thread PbrClosure 
     if (component < weights.Diffuse + weights.Sheen) return SheenSample(cl.N, u);
     if (EnableFuzz && component < weights.Diffuse + weights.Sheen + weights.Fuzz) return cl.Fuzz.Sample(u);
     const bool coat = component >= weights.Diffuse + weights.Sheen + weights.Fuzz + weights.Specular;
-    const float3 n = coat ? cl.ClearcoatN : cl.N;
-    const auto sample = GgxSample(n, cl.V, GgxAlpha(coat ? cl.ClearcoatRoughness : cl.Roughness), u);
-    return sample.pdf > 0.0f ? sample.direction : float3(0);
+    return ReflectionProposal(cl, coat).Sample(u);
 }
 // Uniform solid angle about the central ray. Store 1-cos(a) directly for small angular diameters.
 inline float3 SampleCap(float3 axis, float2 u, float extent) {
@@ -142,7 +135,7 @@ __attribute__((noinline)) float3 SampleDirectEmitter(const thread Scene &scene, 
 
 // Return incident light divided by its sampling density. Receiver cosine belongs to the closure.
 __attribute__((always_inline)) inline float3 EmitterSample(const thread Scene &scene, LightSource s, PreparedAreaLight p, Affine world, float3 position, const thread PbrClosure &cl, float2 u, float choice, thread float3 &L, thread float3 &target) {
-    if (s.Type != LightType::Dome) return SampleDirectEmitter(scene, s, p, world, position, u, choice, L, target);
+    if (!DomeSampling || s.Type != LightType::Dome) return SampleDirectEmitter(scene, s, p, world, position, u, choice, L, target);
     if (!p.Valid) return float3(0);
     const auto m = world.Linear.Unpack();
     float3 color = s.Intensity * float3(s.Color);
@@ -152,7 +145,7 @@ __attribute__((always_inline)) inline float3 EmitterSample(const thread Scene &s
     const float proposal = weights.Total == 0 ? 1.f : mapped ? .5f : .125f;
     if (choice < proposal) L = mapped ? frame * SampleRayEnvironment(BindlessBuffer(float, scene.B, s.Distribution), u) : SampleCap(float3(0, 1, 0), u, 2);
     else L = SampleLobe(cl, weights, u, (choice - proposal) / (1 - proposal));
-    if (dot(L, L) == 0) return float3(0);
+    if (dot(L, L) == 0 || BehindSurface(cl, L)) return float3(0);
     const float3 local = transpose(frame) * L;
     const float map_pdf = mapped ? RayEnvironmentPdf(BindlessBuffer(float, scene.B, s.Distribution), local) : .25f / M_PI_F;
     const float pdf = mix(SamplePdf(cl, weights, L), map_pdf, proposal);

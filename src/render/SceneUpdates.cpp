@@ -27,6 +27,7 @@
 #include "render/ObjectGeometry.h"
 #include "render/RenderChanges.h"
 #include "render/RenderStores.h"
+#include "render/SurfaceFields.h"
 #include "scene/Entity.h"
 #include "scene/Instance.h"
 #include "scene/SceneChanges.h"
@@ -314,6 +315,7 @@ void SyncInstanceMaterials(state::Registry &r) {
     const bool has_bindings = !r.view<const ObjectMaterialVariants>().empty();
     if (!has_bindings && !buffers.InstanceMaterials.Buffer.UsedSize) return;
     buffers.InstanceMaterials.Reset();
+    buffers.InstanceMaterialHash = {};
     const auto &meshes = r.Resources.get<const MeshStore>();
     const auto records = buffers.Instances.RecordBuffer.GetMutableSpan<InstanceRecord>();
     const auto &scene = r.Resources.get<const GpuSceneState>();
@@ -377,6 +379,10 @@ void SyncInstanceMaterials(state::Registry &r) {
         }
         if (!changed) continue;
         record.MaterialOffset = buffers.InstanceMaterials.Allocate(material_indices).Offset;
+        // The packed list can stay identical when an override moves to another instance.
+        const store::Term term{placement.BufferIndex, store::HashBytes(std::as_bytes(std::span{material_indices}))};
+        buffers.InstanceMaterialHash.A += term.L0;
+        buffers.InstanceMaterialHash.B += term.L1;
         const bool tangents = (mesh.CornerAttributes & MeshAttributeBit_Tangent) != 0u;
         const auto required = [&](uint32_t material) {
             return material < scene.RequiredMaterialAttributes.size() ? scene.RequiredMaterialAttributes[material][tangents] :
@@ -398,15 +404,49 @@ void SyncInstanceMaterials(state::Registry &r) {
     }
 }
 
+// Identify inputs that can switch lobes between shutter samples or timeline frames.
+// Index by component so a channel can cover part of a field or multiple fields.
+static uint64_t AnimatedInputs(const AnimationClip &clip) {
+    static const auto inputs = [] {
+        std::array<uint64_t, sizeof(PBRMaterial) / sizeof(float)> slots{};
+        for (uint32_t i = 0; i < uint32_t(PbrInput::Count); ++i) {
+            VisitSurfaceField(PbrInput(i), [&]<PbrInput Id, auto Value, auto Texture = nullptr, auto... Parent>() {
+                if constexpr (Value != nullptr) {
+                    const auto start = action::detail::FieldOffset<Parent..., Value>() / sizeof(float);
+                    for (size_t j = 0; j < sizeof(field::Type<Value>) / sizeof(float); ++j) slots[start + j] |= PbrInputBit(Id);
+                }
+            });
+        }
+        slots[offsetof(PBRMaterial, SpecularWorkflow) / sizeof(float)] = PbrInputBit(PbrInput::Metallic);
+        return slots;
+    }();
+    uint64_t mask{};
+    for (const auto &channel : clip.Channels) {
+        const auto &target = channel.Target;
+        if (target.Component != animation::StoreOf<PBRMaterial>()) continue;
+        for (uint32_t j = 0; j < target.Count; ++j) mask |= inputs[target.Offset / sizeof(float) + j];
+    }
+    return mask;
+}
+
 void DeriveMaterialFeatures(state::Registry &r) {
     r.Resources.get<GpuSceneState>().TextureFeatures = TextureFeatures(r);
     const auto &patterns = r.Resources.get<const MaterialPatterns>();
     const auto &meshes = r.Resources.get<const MeshStore>();
-    const auto &buffers = r.Resources.get<const GpuBuffers>();
+    auto &buffers = r.Resources.get<GpuBuffers>();
     const auto materials = GetMaterials(r);
+    std::vector<uint64_t> animated;
+    for (const auto [_, material, clips] : r.view<const Material, const AnimationClips>().each()) {
+        const auto *clip = animation::ActiveClip(r, clips);
+        if (!clip) continue;
+        if (animated.empty()) animated.resize(materials.size());
+        animated[material.Index] = AnimatedInputs(*clip);
+    }
     for (const auto scene : r.view<const SceneBuffers>()) {
         auto &shown = r.edit<SceneBuffers>(scene);
-        shown.Materials = DrawnMaterials(patterns, meshes, buffers, materials, shown.States.GetSpan<uint8_t>());
+        auto usage = DrawnMaterials(patterns, meshes, buffers, materials, shown.States.GetSpan<uint8_t>(), animated);
+        if (shown.Materials.Intersection != usage.Intersection) ++buffers.RayLayoutRevision;
+        shown.Materials = std::move(usage);
     }
 }
 

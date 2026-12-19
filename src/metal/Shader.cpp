@@ -18,6 +18,11 @@ void LibraryCache::Clear() {
     ++Epoch;
 }
 
+void IntersectionTables::Bind(MTL4::ArgumentTable *arguments) const {
+    arguments->setResource(Table->gpuResourceID(), BufferIndex_Intersections);
+    if (Programs) arguments->setResource(Programs->gpuResourceID(), BufferIndex_BoundaryPrograms);
+}
+
 void RenderPipeline::Bind(RenderEncoder encoder) const {
     auto &state = encoder.Cmd->State;
     if (state.Pipeline != PipelineState.get()) {
@@ -28,7 +33,7 @@ void RenderPipeline::Bind(RenderEncoder encoder) const {
         encoder->setDepthStencilState(DepthStencilState.get());
         state.DepthStencil = DepthStencilState.get();
     }
-    if (Intersections) encoder.Cmd->FragmentArguments()->setResource(Intersections->Handle->gpuResourceID(), BufferIndex_Intersections);
+    if (Intersections) Intersections->Bind(encoder.Cmd->FragmentArguments());
 }
 
 void ComputePipeline::Bind(ComputeEncoder encoder) const {
@@ -36,7 +41,7 @@ void ComputePipeline::Bind(ComputeEncoder encoder) const {
     if (state.Pipeline == PipelineState.get()) return;
     encoder->setComputePipelineState(PipelineState.get());
     state.Pipeline = PipelineState.get();
-    if (Intersections) encoder.Cmd->Arguments()->setResource(Intersections->Handle->gpuResourceID(), BufferIndex_Intersections);
+    if (Intersections) Intersections->Bind(encoder.Cmd->Arguments());
 }
 
 namespace {
@@ -118,27 +123,22 @@ NS::SharedPtr<MTL4::StaticLinkingDescriptor> MakeIntersectionLinking(LibraryCach
 }
 
 // Modify residency for new tables only on the pipeline binding thread.
-std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> MakeIntersectionTable(const LibraryCache &cache, const FunctionRef &ref, auto *state, auto... stage) {
+std::shared_ptr<const IntersectionTables> MakeIntersectionTable(const LibraryCache &cache, const FunctionRef &ref, auto *state, auto... stage) {
     if (ref.Intersection.empty() || !cache.BindsPipelines()) return {};
     const auto descriptor = NS::TransferPtr(MTL::IntersectionFunctionTableDescriptor::alloc()->init());
     descriptor->setFunctionCount(2);
     auto table = NS::TransferPtr(state->newIntersectionFunctionTable(descriptor.get(), stage...));
     table->setFunction(state->functionHandle(Str(ref.Intersection).get(), stage...), 0);
     table->setFunction(state->functionHandle(Str("RayPointAccepted").get(), stage...), 1);
+    auto linked = std::make_shared<IntersectionTables>();
     if (ref.Programs) {
-        struct Linked {
-            Resident<MTL::IntersectionFunctionTable> Table;
-            Resident<MTL::VisibleFunctionTable> Programs;
-        };
-        auto linked = std::make_shared<Linked>();
         ref.Programs->Bind.emplace_back([linked, state, table = std::move(table)](const ProgramRegistry &registry) mutable {
             linked->Programs = registry.Table(state);
             table->setVisibleFunctionTable(linked->Programs.get(), 0);
             linked->Table = {registry.Ctx, std::move(table)};
         });
-        return {linked, &linked->Table};
-    }
-    return std::make_shared<const Resident<MTL::IntersectionFunctionTable>>(cache.Ctx, std::move(table));
+    } else linked->Table = {cache.Ctx, std::move(table)};
+    return linked;
 }
 
 // Return an empty archive for a missing or rejected file.

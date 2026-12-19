@@ -94,6 +94,7 @@ PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats,
         variant.ShadowFilter.emplace(libraries, FunctionRef{"ShadowFilter.metal", "ShadowFilterKernel"});
     }
     if (HasFeature(mask, PbrFeature::RayTracing)) {
+        if (transmission) variant.CameraMedia.emplace(libraries, PbrFunction("RayCameraMedia", mask, "RayCameraMedia.metal", coverage != nullptr, coverage));
         const auto triangles = mask & ~FeatureBit(PbrFeature::NonTriangleTopology);
         const auto kernel = [&](const char *name, PbrFeatureMask features, const char *library = "RayLighting.metal") {
             return mtl::ComputePipeline{libraries, PbrFunction(name, features, library, true, coverage)};
@@ -232,7 +233,6 @@ MainPipeline::MainPipeline(mtl::LibraryCache &libraries)
       FastGiScan{libraries, {"FastGI.metal", "FastGiScan"}},
       FastGiDenoise{libraries, {"FastGI.metal", "FastGiDenoise"}},
       FastGiResolve{libraries, {"FastGI.metal", "FastGiResolve"}},
-      RayCameraMedia{libraries, {"RayCameraMedia.metal", "RayCameraMedia"}},
       RayDeformation{libraries, {"RayDeformation.metal", "RayDeformation"}},
       RayTemporal{libraries, {"RayTemporal.metal", "RayTemporal"}},
       LightCull{libraries, {"LightCulling.metal", "LightCull"}},

@@ -32,7 +32,8 @@ struct MaterialProgram {
     std::vector<ImageRead> Images;
     std::vector<state::Entity> AlphaImages;
     std::vector<ops::Attribute> Attributes;
-    uint32_t Coverage{};
+    uint32_t Flags{};
+    BoundaryProgram Coverage, Optics;
     // UDIM tile slots index Images.
     std::optional<std::pair<PatternAlpha, std::vector<PatternAlphaTile>>> Alpha;
 };

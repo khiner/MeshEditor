@@ -21,6 +21,7 @@
 #include "gpu/ViewportTheme.h"
 #include "gpu/VisibleMeshlet.h"
 #include "metal/Image.h"
+#include "project/store/Hash.h"
 #include "render/PoseAttributeStore.h"
 #include "render/RenderSchema.h"
 #include "render/VertexBoundsStore.h"
@@ -43,6 +44,9 @@ void Reset(MaterialRecords &, state::Registry &);
 // Shared by all viewports of a scene, independent of their lighting and shadow settings.
 struct MaterialUsage {
     PbrFeatureMask Features{};
+    uint32_t PatternWords{}, CommonNeeds{InvalidOffset};
+    // Only changes in intersection behavior require updating the instance descriptors.
+    std::vector<uint8_t> Intersection;
     bool Coverage{}, BlendedTransmission{}, Opaque{}, Traceable{};
     bool OpaqueShadows{}, GlassDirect{};
     // The other casters share one opaque triangle culling policy.
@@ -128,6 +132,7 @@ struct GpuBuffers {
     mtl::Buffer LightSources{Ctx, sizeof(LightSource)}, LightBindings{Ctx, sizeof(LightBinding)}, LightGroups{Ctx, 0};
     std::map<state::Entity, uint32_t> LightIndices;
     BufferArena<uint32_t> InstanceMaterials{Ctx};
+    store::Hash128 InstanceMaterialHash{};
     // Scenes with SceneBuffers at the previous sync
     uint32_t ShownSceneCount{};
 
@@ -232,6 +237,7 @@ struct GpuBuffers {
     mtl::Buffer WireCoverageBuffer{Ctx, 0};
     // Share bottom-level structures, indices and triangle handles across viewport ray scenes.
     std::shared_ptr<RayGeometryCache> RayGeometry;
+    uint64_t RayLayoutRevision{};
 };
 
 // Resets every per-scene arena, table, and tally to the scene-load baseline, keeping the GPU allocations.

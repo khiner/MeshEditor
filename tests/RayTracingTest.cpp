@@ -314,7 +314,8 @@ void TestRayTracing() {
         f.Do(action::selection::Select{cube});
         f.Do(action::view::SetInteractionMode{InteractionMode::Edit});
         f.Do(action::selection::SelectAll{});
-        f.Do(action::view::TransformSelection{Transform{.P = {0, .5f, 0}}});
+        f.Stage(action::view::TransformElements{{.P = {0, .5f, 0}}});
+        f.CommitGesture();
         f.Do(action::view::SetInteractionMode{InteractionMode::Object});
         const auto after = images();
         boost::ut::expect(after[0] == after[1]);

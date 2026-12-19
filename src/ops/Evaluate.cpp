@@ -103,6 +103,15 @@ store::Hash128 ShapeOf(const Graph &graph, Domain domain) {
             );
         }
     }
+    if (graph.Surface) {
+        put(graph.Surface->FirstLocal);
+        put(graph.Surface->Needs);
+        put_text(graph.Surface->Body);
+        for (const auto &[type, value] : graph.Surface->Results) {
+            put(type);
+            put_text(value);
+        }
+    }
     for (const auto &output : graph.Outputs) put(output);
     return store::HashBytes(shape);
 }
@@ -112,23 +121,27 @@ Domain ColorDomain(const MeshStore &meshes, uint32_t id) { return BlocksOf(meshe
 Compiled &CompileShared(Drivers &drivers, const Graph &graph, Domain domain) {
     const auto hash = ShapeOf(graph, domain);
     if (const auto found = drivers.Programs.find(hash); found != drivers.Programs.end()) return found->second;
-    drivers.Unlinked.push_back(hash);
-    return drivers.Programs.emplace(hash, Compiled{Compile(mx::Libraries(), graph, domain)}).first->second;
+    auto &entry = *drivers.Programs.emplace(hash, Compiled{Compile(mx::Libraries(), graph, domain)}).first;
+    if (entry.second.Program) drivers.Unlinked.push_back(&entry);
+    return entry.second;
 }
 
-void LinkCompiled(state::Registry &r, Drivers &drivers) {
-    std::vector<Compiled *> pending;
-    std::vector<std::string> sources;
-    for (const auto &hash : drivers.Unlinked) {
-        auto &compiled = drivers.Programs.at(hash);
-        if (!compiled.Program) continue;
-        pending.push_back(&compiled);
-        sources.push_back(compiled.Program->Source);
-    }
-    drivers.Unlinked.clear();
+void LinkCompiled(Drivers &drivers) {
+    auto &pending = drivers.Unlinked;
     if (pending.empty()) return;
-    const auto indices = mtl::AddPrograms(r.Resources.get<mtl::Gpu>().get<mtl::ProgramRegistry>(), sources);
-    for (size_t i = 0; i < pending.size(); ++i) pending[i]->Index = indices[i];
+    // Only the input and output layout is needed after Metal consumes the source.
+    std::vector<std::string> sources;
+    sources.reserve(pending.size());
+    for (auto *entry : pending) sources.push_back(std::move(entry->second.Program->Source));
+    try {
+        const auto indices = mtl::AddPrograms(drivers.Registry, sources);
+        for (size_t i = 0; i < pending.size(); ++i) pending[i]->second.Index = indices[i];
+    } catch (...) {
+        for (auto *entry : pending) drivers.Programs.erase(entry->first);
+        pending.clear();
+        throw;
+    }
+    pending.clear();
 }
 
 AttributeDomain AttributeDomainOf(Domain domain) {

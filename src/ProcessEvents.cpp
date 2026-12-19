@@ -46,6 +46,7 @@
 #include "render/MeshletBoundsRefit.h"
 #include "render/ObjectGeometry.h"
 #include "render/Pipelines.h"
+#include "render/RayTracingScene.h"
 #include "render/RenderChanges.h"
 #include "render/Textures.h"
 #include "scene/Instance.h"
@@ -937,8 +938,11 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         request();
     }
     // Reuse position edits between frames during gestures and playback.
-    if (!is_edit_mode && (!r.view<const MeshletPositionsDirty>().empty() || (!deferred && (!r.view<const MeshEditWork>().empty() || !r.view<const ClusterLodDirty>().empty())))) {
+    const bool refit_geometry = !r.view<const MeshletPositionsDirty>().empty();
+    if (!is_edit_mode && (refit_geometry || (!deferred && (!r.view<const MeshEditWork>().empty() || !r.view<const ClusterLodDirty>().empty())))) {
         auto edited = r.view<const MeshletPositionsDirty>() | to<std::vector>();
+        for (auto e : edited)
+            if (const auto id = DrawnStoreId(r, e)) InvalidateRayPositions(*buffers.RayGeometry, *id, true);
         if (!edited.empty() || !r.view<const ClusterLodDirty>().empty()) {
             StageDirtyPositionMeshlets(r, chain, edited);
             construct();
@@ -1291,7 +1295,8 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             r.emplace_or_replace<MeshBoundsDirty>(geometry->Entity);
         }
     }
-    if (!r.view<const MeshLayoutDirty>().empty()) {
+    const bool mesh_layout = !r.view<const MeshLayoutDirty>().empty();
+    if (mesh_layout) {
         LayOutMeshes(r);
         request();
     }
@@ -1322,6 +1327,17 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     if (shading_changed) {
         SyncInstanceMaterials(r);
         DeriveMaterialFeatures(r);
+    }
+    if (sync.SlotsChanged || scenes_changed || mode_changed || mesh_layout || displays_refreshed || refit_geometry ||
+        AnyChanged(mesh_changes.Geometry, mesh_changes.Material, render_changes.InstanceVisibility, render_changes.InstanceDestroyed, scene_changes.Hierarchy, scene_changes.Membership, render_changes.ActiveMaterialVariant, render_changes.ObjectMaterials)) {
+        ++buffers.RayLayoutRevision;
+    } else if (!scene_changes.WorldTransform.empty()) {
+        for (const auto [_, viewport] : r.view<const Viewport>().each()) {
+            if (!viewport.Rays) continue;
+            state::ForEachMarked(r.view<const RenderInstance>(), scene_changes.WorldTransform, [&](state::Entity e) {
+                viewport.Rays->TransformChanged(r.get<const RenderInstance>(e).BufferIndex);
+            });
+        }
     }
     for (const auto viewport : viewport_changes.View) RequestFrame(r, viewport);
     RecordWorldTransformChanges(r);

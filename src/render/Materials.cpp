@@ -41,15 +41,28 @@ const mx::Port *SurfacePort(SurfaceModel model, PbrInput input) {
 }
 
 PbrFeatureMask PbrFeaturesOf(const PBRMaterial &mat, uint64_t connections) {
-    if (connections & FusedBase) return FeatureBit(PbrFeature::LayeredBase);
-    if (connections & DistributionInputs) return FeatureBit(PbrFeature::MaterialXSurface);
+    if (connections & LayeredInputs) return FeatureBit(PbrFeature::LayeredBase);
+    PbrFeatureMask mask{};
+    constexpr auto optical_depth = PbrInputBit(PbrInput::AttenuationColor) | PbrInputBit(PbrInput::AttenuationDistance) | PbrInputBit(PbrInput::Scatter);
+    const bool volume = SolidMedium(mat) || ((Transmissive(mat) || (connections & PbrInputBit(PbrInput::Transmission))) && (mat.Volume.ThicknessFactor > 0.f || (connections & PbrInputBit(PbrInput::Thickness))));
+    if (volume && ((mat.GraphInputs & GraphDistribution) || (connections & optical_depth) || (mat.Volume.AttenuationDistance > 0 && (mat.Volume.AttenuationColor != vec3{1} || mat.OpenPbr.TransmissionScatter != vec3{}))))
+        mask |= PbrFeature::Extinction;
+    if (Transmissive(mat)) mask |= PbrFeature::Transmission;
+    if (connections & DistributionInputs) {
+        mask |= PbrFeature::MaterialXSurface;
+        if (mat.GraphInputs & GraphDiffuseTransmission) mask |= PbrFeature::DiffuseTrans;
+        return mask;
+    }
     if (UnlitSurface(mat)) return 0;
     // A connected input can activate its lobe even when the stored weight is zero.
     const auto linked = [&](PbrInput input) { return (connections & PbrInputBit(input)) != 0; };
-    PbrFeatureMask mask{};
+    const bool specular = mat.Model == SurfaceModel::UsdPreview && mat.SpecularWorkflow;
+    if ((!specular && mat.MetallicFactor > 0.f) || linked(PbrInput::Metallic)) mask |= PbrFeature::Metal;
+    if (specular || mat.MetallicFactor < 1.f || mat.MetallicTexture.Texture.Slot != InvalidSlot || mat.RoughnessTexture.Texture.Slot != InvalidSlot || linked(PbrInput::Metallic))
+        mask |= PbrFeature::Dielectric;
     if (mat.Clearcoat.Factor > 0.f || linked(PbrInput::Clearcoat)) mask |= PbrFeature::Clearcoat;
     if (mat.Model == SurfaceModel::UsdPreview) return mask | PbrFeature::UsdPreview;
-    if (Transmissive(mat) || linked(PbrInput::Transmission)) mask |= PbrFeature::Transmission;
+    if (linked(PbrInput::Transmission)) mask |= PbrFeature::Transmission;
     if (mat.Iridescence.Factor > 0.f || linked(PbrInput::Iridescence)) mask |= PbrFeature::Iridescence;
     if (mat.Anisotropy.Strength != 0.f || mat.OpenPbr.CoatAnisotropy != 0.f || linked(PbrInput::AnisotropyStrength)) mask |= PbrFeature::Anisotropy;
     if (mat.Model == SurfaceModel::OpenPbr) {
@@ -57,9 +70,6 @@ PbrFeatureMask PbrFeaturesOf(const PBRMaterial &mat, uint64_t connections) {
         if (linked(PbrInput::CoatAnisotropy)) mask |= PbrFeature::Anisotropy;
         if (mat.OpenPbr.SubsurfaceWeight > 0.f || mat.OpenPbr.TransmissionScatter != vec3{} || linked(PbrInput::SubsurfaceWeight) || linked(PbrInput::Scatter)) mask |= PbrFeature::DiffuseTrans;
         if (mat.OpenPbr.DiffuseRoughness > 0.f || linked(PbrInput::DiffuseRoughness)) mask |= PbrFeature::DiffuseRoughness;
-        const bool metal = mat.MetallicFactor > 0.f || linked(PbrInput::Metallic);
-        const bool tinted = mat.Specular.ColorFactor != vec3{1.f} || mat.Specular.ColorTexture.Slot != InvalidSlot || mat.Specular.Factor != 1.f || mat.Specular.Texture.Texture.Slot != InvalidSlot || linked(PbrInput::Specular) || linked(PbrInput::SpecularColor);
-        if (metal && tinted) mask |= PbrFeature::MetalTint;
         if (mat.OpenPbr.FuzzWeight > 0.f || linked(PbrInput::FuzzWeight)) mask |= PbrFeature::Fuzz;
     } else {
         if (mat.DiffuseTransmission.Factor > 0.f || linked(PbrInput::DiffuseTransmission)) mask |= PbrFeature::DiffuseTrans;

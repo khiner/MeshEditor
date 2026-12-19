@@ -29,8 +29,10 @@
     X(TextureChannels, TextureChannelsConstant) /* Read separate metallic and opacity maps or remapped scalar channels. */                     \
     X(TangentFrame, TangentFrame)                                                                                                              \
     X(OpenPbr, EnableOpenPbr)                                                                                                                  \
+    X(Extinction, EnableExtinction)                                                                                                            \
     X(DiffuseRoughness, EnableDiffuseRoughness)                                                                                                \
-    X(MetalTint, EnableMetalTint) /* F82 tint for metal edges. */                                                                              \
+    X(Metal, EnableMetal)                                                                                                                      \
+    X(Dielectric, EnableDielectric)                                                                                                            \
     X(Fuzz, EnableFuzz) /* Zeltner sheen. */                                                                                                   \
     X(TiledAlpha, EnableTiledAlpha) /* Read UDIM alpha directly on ray hits. */                                                                \
     X(LightLinks, EnableLightLinks)                                                                                                            \
@@ -46,6 +48,7 @@
     X(UnlitOnly, UnlitOnly)                                                                                                                    \
     X(GraphCoverage, EnableGraphCoverage)                                                                                                      \
     X(LayeredBase, EnableLayeredBase)                                                                                                          \
+    X(DomeSampling, DomeSampling)                                                                                                              \
     X(Debug, EnableDebug)
 
 enum class PbrFeature : uint32_t {

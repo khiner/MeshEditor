@@ -2249,7 +2249,7 @@ void EvaluateSingles(state::Registry &r, std::span<SingleWork> work) {
     }
     if (std::ranges::any_of(work, [](const SingleWork &cook) { return std::ranges::any_of(cook.Singles, &Single::Program); })) {
         auto &drivers = ops::GetDrivers(r);
-        ops::LinkCompiled(r, drivers);
+        ops::LinkCompiled(drivers);
         mtl::ComputeChain chain{r.Resources.get<MeshStore>().BufferContext()};
         std::vector<std::vector<Range>> results;
         for (auto &[plan, values, cook, singles, mismatched] : work) {
@@ -2449,7 +2449,7 @@ std::optional<uint32_t> EvaluateSplit(state::Registry &r, const CookPlan &plan, 
 // Report compile faults and missing fields or properties.
 // Use the default value for missing geompropvalue attributes.
 std::optional<std::vector<OpAttributeRef>> ResolveReads(state::Registry &r, const CookPlan &plan, std::span<const SocketValue> values, uint32_t id, OpCook &cook, const OpProgram &program, FieldWork &work) {
-    ops::LinkCompiled(r, ops::GetDrivers(r));
+    ops::LinkCompiled(ops::GetDrivers(r));
     std::vector<GraphFault> faults;
     if (!program.Compiled->Program) {
         ApplyFaults(r, cook, plan, program, faults);
@@ -2896,7 +2896,7 @@ std::expected<ImageValue, NodeFault> BakeNode(state::Registry &r, const CookPlan
     auto &drivers = ops::GetDrivers(r);
     const auto compile = [&](ops::Graph graph) -> const ops::Compiled * {
         const auto &compiled = ops::CompileShared(drivers, graph, ops::Domain::Texel);
-        ops::LinkCompiled(r, drivers);
+        ops::LinkCompiled(drivers);
         return &compiled;
     };
     const auto constant = [&](mx::Type type, std::vector<uint32_t> words) { return compile({.Nodes = {{.Op = std::string{"dot"}, .Inputs = {{"in", ops::Literal{type, std::move(words)}}}}}, .Outputs = {{0u, 0u}}}); };
@@ -2983,7 +2983,7 @@ std::expected<ImageValue, NodeFault> FilterNode(state::Registry &r, const CookPl
             input.Components == 3u                                                          ? mx::Type::Color3 :
                                                                                               mx::Type::Color4;
         const auto &compiled = ops::CompileShared(drivers, {.Nodes = {ImageLookup(type, 0u)}, .Outputs = {{0u, 0u}}}, ops::Domain::Uv);
-        ops::LinkCompiled(r, drivers);
+        ops::LinkCompiled(drivers);
         return blur(compiled, {}, {input.Texture}, texels(input.Width), texels(input.Height));
     }
     if (!NodeSockets(plan, node)[definition.Inputs].Varies || !(size > 0.f)) return none();
@@ -2995,7 +2995,7 @@ std::expected<ImageValue, NodeFault> FilterNode(state::Registry &r, const CookPl
         return std::unexpected{NodeFault::Coordinates};
     }
     const auto &program = ProgramOf(r, cook.Pass, cook.Shape, plan, cook.Layout, node, requests.front(), cook.Unheld);
-    ops::LinkCompiled(r, drivers);
+    ops::LinkCompiled(drivers);
     const auto &compiled = *program.Compiled;
     if (!compiled.Program) {
         none();
@@ -5070,7 +5070,7 @@ void EvaluateAndRestore(state::Registry &r, std::span<const std::pair<state::Ent
     auto pass = PassAt(r, frame);
     pass.Shutter = shutter;
     for (const auto [mesh, plan] : plans) PrepareOpPrograms(r, pass, mesh, *plan);
-    if (!pass.Programs.empty()) ops::LinkCompiled(r, ops::GetDrivers(r));
+    if (!pass.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
     for (const auto [mesh, plan] : plans) pass.Records.emplace(mesh, Evaluate(r, mesh, *plan, pass, {}, mode));
     read(std::as_const(pass.Records));
 }
@@ -5341,7 +5341,7 @@ void SettleChanges(state::Registry &r, EventPass pass) {
             TransientMeshes guard{r};
             ChainBatch batch{store.BufferContext()};
             for (auto mesh : rebuild) PrepareOpPrograms(r, ops, mesh, r.get<const CookPlan>(mesh));
-            if (!ops.Programs.empty()) ops::LinkCompiled(r, ops::GetDrivers(r));
+            if (!ops.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
             for (auto mesh : rebuild) Evaluate(r, mesh, r.get<const CookPlan>(mesh), ops, {}, RunMode::RebuildSurface, &batch);
             CookBatch(r, batch);
         }
@@ -5496,7 +5496,7 @@ void SettleChanges(state::Registry &r, EventPass pass) {
     // Derive new-mesh shading before cooking dependent graphs.
     ShadeNewMeshes(r);
     for (const auto e : order) PrepareOpPrograms(r, ops, e, r.get<const CookPlan>(e));
-    if (!ops.Programs.empty()) ops::LinkCompiled(r, ops::GetDrivers(r));
+    if (!ops.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
     auto &store = r.Resources.get<MeshStore>();
     auto &errors = r.Resources.get<CacheReaders>().Errors;
     std::vector<std::pair<state::Entity, bool>> refreshed;
@@ -5702,7 +5702,7 @@ bool MaterializeSurface(state::Registry &r, state::Entity mesh) {
     auto ops = PassAt(r, r.get<const TimelinePlayback>(state::Document).CurrentFrame);
     const auto &plan = r.get<const CookPlan>(mesh);
     PrepareOpPrograms(r, ops, mesh, plan);
-    if (!ops.Programs.empty()) ops::LinkCompiled(r, ops::GetDrivers(r));
+    if (!ops.Programs.empty()) ops::LinkCompiled(ops::GetDrivers(r));
     const auto id = Evaluate(r, mesh, plan, ops, {}, RunMode::Transient);
     if (!MatchesSurface(r, mesh, id)) {
         if (id != InvalidOffset && id != prior) store.Release(id);

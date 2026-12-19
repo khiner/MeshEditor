@@ -17,7 +17,7 @@ enum class PbrInput : uint32_t {
 };
 static_assert(uint32_t(PbrInput::Count) <= 61);
 constexpr uint64_t PbrInputBit(PbrInput input) { return uint64_t(1) << uint32_t(input); }
-GPU_CONSTANT uint64_t FusedBase = uint64_t(1) << 63;
+GPU_CONSTANT uint64_t LayeredInputs = uint64_t(1) << 63;
 struct SurfaceBase {
     uint32_t Color, F0, Metal, Roughness, Perceptual;
 };
@@ -32,7 +32,7 @@ GPU_CONSTANT uint64_t PbrInputTriples = 0
 // Surface lobes share numeric signals. References index the value block, hit words or declaration defaults.
 // The header immediately precedes the image table. Parameters and lobes precede the header.
 struct SurfaceHeader {
-    uint32_t Count, Emission, Medium, Words; // Words excludes the header itself.
+    uint32_t Count, Emission, Medium, Words, Extinction; // Words excludes the header itself.
 };
 GPU_CONSTANT uint32_t SurfaceHit = 1u << 31;
 GPU_CONSTANT uint32_t SurfaceDefault = 1u << 30;
@@ -48,44 +48,32 @@ struct SurfaceLobe {
     SurfaceLobeKind Kind;
     uint32_t Color, Weight, Normal, Roughness, Ior, Tangent, Retroreflective;
     uint32_t Compensation, Film, FilmIor, Extinction, Color82, Color90, Exponent;
-    uint32_t Transmission, Radius, Anisotropy, Factors, Count;
-};
-struct SurfaceEmission {
-    uint32_t Color, Factors, Count;
-};
-struct SurfaceSchlick {
-    uint32_t Color0, Color90, Exponent;
-};
-enum class SurfaceFactorKind : uint32_t { Mix,
-                                          Complement,
-                                          Scalar,
-                                          Color,
-                                          Coat,
-                                          Filter,
-                                          Schlick,
-                                          Medium,
-                                          EmissionScale,
-                                          EmissionColor };
-enum class SurfaceFilter : uint32_t { Opaque,
-                                      Clear,
-                                      Lobe,
-                                      Mix,
-                                      Add,
-                                      Layer };
-struct SurfaceFactor {
-    SurfaceFactorKind Kind;
-    uint32_t Source;
+    // Factors are scalar hit offsets unless tagged with SurfaceHit for an RGB multiplier.
+    uint32_t Transmission, Radius, Anisotropy, Factor;
 };
 
 // Use InvalidOffset for materials without a program.
 // For programs with named attributes, store the mesh record count followed by each record's table offset in words.
 // Alpha is zero, a PatternAlpha offset or a tagged coverage program index.
 GPU_CONSTANT uint32_t ProceduralAlpha = 1u << 31;
+// Ordered like the inspector inputs, with only the connected boundary values stored.
+GPU_CONSTANT uint64_t OpticalInputs = PbrInputBit(PbrInput::BaseColor) | PbrInputBit(PbrInput::Metallic) |
+    PbrInputBit(PbrInput::Transmission) | PbrInputBit(PbrInput::Ior) | PbrInputBit(PbrInput::Thickness) |
+    PbrInputBit(PbrInput::Iridescence) | PbrInputBit(PbrInput::IridescenceThickness) | PbrInputBit(PbrInput::FilmIor) |
+    PbrInputBit(PbrInput::AttenuationColor) | PbrInputBit(PbrInput::AttenuationDistance) | PbrInputBit(PbrInput::Scatter) | PbrInputBit(PbrInput::ScatterAnisotropy);
+GPU_CONSTANT uint32_t OpticalWords = 18;
+#ifndef __METAL_VERSION__
+static_assert(OpticalWords == std::popcount(OpticalInputs) + 2 * std::popcount(OpticalInputs & PbrInputTriples));
+#endif
+struct BoundaryProgram {
+    uint32_t Index DEFAULT(InvalidOffset), Needs DEFAULT();
+};
 struct MaterialPattern {
     OpProgramRef Program DEFAULT();
     uint64_t Inputs DEFAULT(); // A bit per PbrInput
     uint32_t Words DEFAULT();
-    uint32_t Alpha DEFAULT();
+    uint32_t Alpha DEFAULT(), AlphaNeeds DEFAULT();
+    BoundaryProgram Optics DEFAULT();
 };
 
 // Rays can read a scaled and biased UDIM channel directly.

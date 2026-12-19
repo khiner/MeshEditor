@@ -123,7 +123,13 @@ std::vector<uint32_t> AddPrograms(ProgramRegistry &registry, std::span<const std
         indices.push_back(it->second);
     }
     if (added.empty()) return indices;
-    for (auto &function : CompilePrograms(registry, added)) registry.Functions.push_back(std::move(function));
+    try {
+        for (auto &function : CompilePrograms(registry, added)) registry.Functions.push_back(std::move(function));
+    } catch (...) {
+        registry.Functions.resize(linked);
+        std::erase_if(registry.Indices, [&](const auto &entry) { return entry.second >= linked; });
+        throw;
+    }
     for (auto &driver : registry.ComputeDrivers) driver.Current.reset();
     for (auto &driver : registry.RenderDrivers) driver.Current.reset();
     return indices;

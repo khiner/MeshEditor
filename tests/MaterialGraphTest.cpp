@@ -270,7 +270,7 @@ GraphEquivalence TextureRow(std::string name, const TextureCase &c, bool ray) {
 struct AlikeMaterials {
     const char *Stage;
     std::vector<std::string> Names;
-    int Tolerance;
+    int Tolerance, RayTolerance{Tolerance};
 };
 const std::array<AlikeMaterials, 6> AlikeStages{{
     // Decode the same height field from normal maps with different layouts, scales and biases.
@@ -280,7 +280,8 @@ const std::array<AlikeMaterials, 6> AlikeStages{{
     {"tests/fixtures/usd/materials.usda", {"PackedOpacity", "SplitOpacity"}, 0},
     // Compare a tagged color with an equivalent texture tagged via ColorSpaceAPI.
     {"tests/fixtures/usd/materials.usda", {"ValueLinAp1", "TaggedLinAp1"}, 0},
-    {"tests/fixtures/usd/materials.usda", {"ValueSrgbP3", "TaggedSrgbP3"}, 0},
+    // The GPU texture transfer curve and CPU literal conversion can round a reflected pixel one code apart.
+    {"tests/fixtures/usd/materials.usda", {"ValueSrgbP3", "TaggedSrgbP3"}, 0, 1},
     // Permute constant components using two matrix inputs.
     {"tests/fixtures/usd/materials.usda", {"PlainColor", "TurnedColor"}, 0},
 }};
@@ -356,7 +357,6 @@ std::vector<GraphEquivalence> GraphEquivalences() {
     }
     rows.push_back(TextureRow("ray texture base_color", textures.front(), true));
     // Use a single blended plane per camera ray for transmission.
-    // Vary roughness because shadow tint depends on stored inputs and ignores roughness.
     rows.push_back(ConstantRow("ray blended transmission", {"roughness", PbrInput::Roughness, Offset(&PBRMaterial::RoughnessFactor), {.35f}, {.9f}}, [](GraphFixture &f) {
         const auto material = MaterialCube(f, primitive::Plane{.HalfExtents = {1.5f, 1.5f}}, {0, 0, .5f});
         Blend(f, material);
@@ -371,6 +371,17 @@ std::vector<GraphEquivalence> GraphEquivalences() {
         SetField(f, glass, Offset(&PBRMaterial::RoughnessFactor), 0.f);
         SetField(f, glass, Offset(&PBRMaterial::DoubleSided), 1u);
         return material; }, true));
+    rows.push_back(ConstantRow("ray nested glass", {"attenuation", PbrInput::AttenuationColor, Nested<Volume>(&PBRMaterial::Volume, &Volume::AttenuationColor), {.25f, .5f, 1.f}, {1.f, .5f, .25f}}, [](GraphFixture &f) {
+        MaterialCube(f);
+        const auto shell = [&](float radius) {
+            const auto m = MaterialCube(f, primitive::Cube{.HalfExtents = vec3(radius)});
+            SetField(f, m, Nested<Transmission>(&PBRMaterial::Transmission, &Transmission::Factor), 1.f);
+            SetField(f, m, Nested<Volume>(&PBRMaterial::Volume, &Volume::ThicknessFactor), 1.f);
+            SetField(f, m, Nested<Volume>(&PBRMaterial::Volume, &Volume::AttenuationDistance), 10.f);
+            return m;
+        };
+        shell(40);
+        return shell(20); }, true));
     // Compare stored vertex and corner attributes with direct evaluation at pixels, transparent fragments and ray hits after upstream edits.
     // Also recompile the opaque vertex case.
     for (const auto domain : {AttributeDomain::Vertex, AttributeDomain::Corner}) {
@@ -416,7 +427,7 @@ std::vector<GraphEquivalence> GraphEquivalences() {
             };
         };
         for (const auto &name : alike.Names | std::views::drop(1)) {
-            for (const bool ray : {false, true}) rows.push_back({.Name = std::format("{}{} as {}", ray ? "ray " : "", name, alike.Names.front()), .Reference = drawn(alike.Names.front()), .Graphed = drawn(name), .Ray = ray, .Tolerance = alike.Tolerance});
+            for (const bool ray : {false, true}) rows.push_back({.Name = std::format("{}{} as {}", ray ? "ray " : "", name, alike.Names.front()), .Reference = drawn(alike.Names.front()), .Graphed = drawn(name), .Ray = ray, .Tolerance = ray ? alike.RayTolerance : alike.Tolerance});
         }
     }
     return rows;
@@ -834,22 +845,32 @@ inline uint LobeHash(uint x) {
 kernel void LobeIntegrals(uint i [[thread_position_in_grid]], device const float2 *cases [[buffer(0)]], device float *out [[buffer(1)]]) {
     const float roughness = cases[i].x, mu = cases[i].y;
     const float3 v{sqrt(1.0f - mu * mu), 0.0f, mu};
-    const FuzzLobe lobe{float3(0,0,1), v, mu, roughness};
-    const EonLobe white_lobe = PrepareEon(float3(1.0f), roughness, mu), gray_lobe = PrepareEon(float3(0.5f), roughness, mu);
-    // The polar steps are dense at grazing angles, where a smooth fuzz lobe peaks.
+    const float3 n(0,0,1);
+    const auto eon = [&](float3 l, float color) {
+        pbrlib::BSDF b;
+        pbrlib::mx_oren_nayar_diffuse_bsdf({CLOSURE_TYPE_REFLECTION, l, v, n, {}, 1.f}, 1, color, roughness, n, true, b);
+        return b.response.x;
+    };
+    // Concentrate quadrature near both grazing fuzz and normal-incidence refraction peaks.
     constexpr uint Polar = 2048u, Azimuth = 512u;
     float white = 0.0f, gray = 0.0f, fuzz = 0.0f, fuzz_cosine = 0.0f;
+    // Rejected proposals (including total internal reflection) contribute zero in both integrals.
+    const float a = .22f + .55f * roughness;
+    const eevee_microfacet::VisibleGgx reflection{v, float2(.5f * a, a), 0};
+    const eevee_microfacet::VisibleGgx transmission{v, float2(a, .8f * a), mu < .5f ? .72f : 1.55f};
+    float3 integrated(0), sampled(0);
     for (uint t = 0u; t < Polar; ++t) {
-        const float x = (float(t) + 0.5f) / float(Polar), c = x * x, s = sqrt(1.0f - c * c);
-        const float dw = 2.0f * x / float(Polar) * 2.0f * M_PI_F / float(Azimuth);
+        const float x = (float(t) + 0.5f) / float(Polar), c = x * x * (3.f - 2.f * x), s = sqrt(1.0f - c * c);
+        const float dw = 6.f * x * (1.f - x) / float(Polar) * 2.0f * M_PI_F / float(Azimuth);
         for (uint p = 0u; p < Azimuth; ++p) {
             const float phi = 2.0f * M_PI_F * (float(p) + 0.5f) / float(Azimuth);
             const float3 l{s * cos(phi), s * sin(phi), c};
-            white += white_lobe.Value(c, mu, dot(l, v)).x * dw;
-            gray += gray_lobe.Value(c, mu, dot(l, v)).x * dw;
-            const float d = lobe.Distribution(l);
+            white += eon(l, 1.f) * dw;
+            gray += eon(l, .5f) * dw;
+            const float d = pbrlib::mx_zeltner_sheen_brdf(l, v, n, mu, max(roughness, .01f));
             fuzz += d * dw;
             fuzz_cosine += d * c * dw;
+            integrated += dw * float3(eevee_microfacet::ReflectionPdf(n, l, v, a), reflection.Evaluate(l).pdf, transmission.Evaluate(-l).pdf);
         }
     }
     constexpr uint Samples = 1u << 18;
@@ -859,17 +880,20 @@ kernel void LobeIntegrals(uint i [[thread_position_in_grid]], device const float
         const float2 u{(float(k) + 0.5f) / float(Samples), float(h >> 8) / 16777216.0f};
         const float radius = sqrt(u.x), phi = 2.0f * M_PI_F * u.y;
         const float3 l{radius * cos(phi), radius * sin(phi), sqrt(max(0.0f, 1.0f - u.x))};
-        gray_sampled += gray_lobe.Value(l.z, mu, dot(l, v)).x / (max(l.z, 1e-7f) / M_PI_F);
+        gray_sampled += eon(l, .5f) / (max(l.z, 1e-7f) / M_PI_F);
         float pdf;
-        const float3 w = lobe.Sample(u, pdf);
+        const float3 w = pbrlib::mx_zeltner_sheen_importance_sample(float2(u.y, 1.f - u.x), v, n, roughness, pdf);
         fuzz_sampled += w.z;
-        const float d = lobe.Distribution(w);
+        sampled += float3(eevee_microfacet::SampleReflection(u, v, a).pdf > 0.f, reflection.Direction(u).z > 0.f, transmission.Direction(u).z < 0.f);
+        const float d = pbrlib::mx_zeltner_sheen_brdf(w, v, n, mu, max(roughness, .01f));
         if (d > 1e-4f) mismatch = max(mismatch, abs(pdf - d) / d);
     }
     const float3 f0(0.5f, 0.2f, 0.9f), tint(0.3f, 1.0f, 0.6f);
     const float3 tinted = pbrlib::mx_fresnel_hoffman_schlick(1.f / 7.f, pbrlib::mx_init_fresnel_schlick(f0, tint, 1, 5, 0, 1)), schlick = pbrlib::mx_fresnel_schlick(1.f / 7.f, f0, float3(1)) * tint;
-    device float *o = out + i * 10u;
-    o[0] = white; o[1] = white_lobe.Albedo.x; o[2] = gray; o[3] = gray_lobe.Albedo.x;
+    device float *o = out + i * 13u;
+    const float3 delta = abs(integrated - sampled / float(Samples));
+    o[10] = delta.x; o[11] = delta.y; o[12] = delta.z;
+    o[0] = white; o[1] = pbrlib::mx_oren_nayar_compensated_diffuse_dir_albedo(mu, roughness, 1.f).x; o[2] = gray; o[3] = pbrlib::mx_oren_nayar_compensated_diffuse_dir_albedo(mu, roughness, .5f).x;
     o[4] = fuzz; o[5] = fuzz_cosine; o[6] = gray_sampled / float(Samples); o[7] = fuzz_sampled / float(Samples);
     o[8] = mismatch; o[9] = max3(abs(tinted.x - schlick.x), abs(tinted.y - schlick.y), abs(tinted.z - schlick.z)) / max3(schlick.x, schlick.y, schlick.z);
 }
@@ -884,7 +908,7 @@ void OpenPbrLobes(GraphFixture &f) {
             for (const float mu : {.05f, .2f, .4f, .6f, .8f, 1.f}) cases.push_back({roughness, mu});
         }
         const mtl::AutoreleaseScope pool;
-        const auto text = msl::Load(Paths::Shaders(), "OpenPbrLobes.h").Text + std::string{LobeKernel};
+        const auto text = msl::Load(Paths::Shaders(), "EeveeMicrofacet.h").Text + std::string{LobeKernel};
         NS::Error *error = nullptr;
         const auto options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
         options->setMathMode(MTL::MathModeSafe);
@@ -899,7 +923,7 @@ void OpenPbrLobes(GraphFixture &f) {
         const auto pipeline = NS::TransferPtr(f.R.Resources.get<const mtl::LibraryCache>().PipelineCompiler()->newComputePipelineState(descriptor.get(), nullptr, &error));
         expect(pipeline.get() != nullptr);
         if (!pipeline) return;
-        const mtl::ResidentBuffer inputs{ctx, cases.size() * sizeof(cases[0])}, outputs{ctx, cases.size() * 10u * sizeof(float)};
+        const mtl::ResidentBuffer inputs{ctx, cases.size() * sizeof(cases[0])}, outputs{ctx, cases.size() * 13u * sizeof(float)};
         std::memcpy(inputs.Contents().data(), cases.data(), cases.size() * sizeof(cases[0]));
         auto command = ctx.Begin();
         {
@@ -913,7 +937,7 @@ void OpenPbrLobes(GraphFixture &f) {
         expect(ctx.Run(std::move(command)).Error.empty());
         const auto *out = reinterpret_cast<const float *>(outputs.Contents().data());
         for (size_t i = 0; i < cases.size(); ++i) {
-            const auto *o = out + i * 10u;
+            const auto *o = out + i * 13u;
             const auto at = std::format("roughness {} cosine {}", cases[i][0], cases[i][1]);
             expect(std::abs(o[0] - 1.f) < 5e-3f && std::abs(o[1] - 1.f) < 1e-5f) << at;
             expect(std::abs(o[2] - o[3]) < 5e-3f) << at;
@@ -922,6 +946,7 @@ void OpenPbrLobes(GraphFixture &f) {
             expect(std::abs(o[7] - o[5]) < 1e-2f) << at;
             expect(o[8] < 1e-3f) << at;
             expect(o[9] < 1e-5f) << at;
+            expect(std::max({o[10], o[11], o[12]}) < .01f) << at << o[10] << o[11] << o[12];
         }
     };
 }
@@ -979,6 +1004,31 @@ void TestMaterialGraphs() {
         expect(f.Image() == hidden);
         expect(std::ranges::any_of(g.R.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>(), [](const auto &r) { return r.Model == SurfaceModel::UsdPreview && r.Displacement == .25f; }));
     };
+    boost::ut::test("materialx shared glass boundary") = [&] {
+        const Scratch scratch{f, "boundary"};
+        MaterialCube(f, primitive::Cube{.HalfExtents = vec3(20)});
+        LoadText(f, scratch.Dir.Path / "glass.mtlx", R"(<materialx version="1.39">
+          <dielectric_bsdf name="glass" type="BSDF"><input name="scatter_mode" type="string" value="RT"/></dielectric_bsdf>
+          <anisotropic_vdf name="red" type="VDF"><input name="absorption" type="vector3" value="0,1,1"/></anisotropic_vdf>
+          <anisotropic_vdf name="blue" type="VDF"><input name="absorption" type="vector3" value="1,1,0"/></anisotropic_vdf>
+          <layer name="a" type="BSDF"><input name="top" type="BSDF" nodename="glass"/><input name="base" type="VDF" nodename="red"/></layer>
+          <layer name="b" type="BSDF"><input name="top" type="BSDF" nodename="glass"/><input name="base" type="VDF" nodename="blue"/></layer>
+          <mix name="tint" type="BSDF"><input name="fg" type="BSDF" nodename="a"/><input name="bg" type="BSDF" nodename="b"/><input name="mix" type="float" value="0"/></mix>
+          <uniform_edf name="light" type="EDF"><input name="color" type="color3" value="0.01,0,0"/></uniform_edf>
+          <multiply name="glow" type="EDF"><input name="in1" type="EDF" nodename="light"/><input name="in2" type="float" value="0.5"/></multiply>
+          <surface name="s" type="surfaceshader"><input name="bsdf" type="BSDF" nodename="tint"/><input name="edf" type="EDF" nodename="glow"/></surface>
+          <surfacematerial name="Glass" type="material"><input name="surfaceshader" type="surfaceshader" nodename="s"/></surfacematerial>
+        </materialx>)");
+        const auto material = NewestMaterial(f);
+        for (const auto mesh : SortedEntities(f.R.view<const EvaluatedMesh>())) f.Do(action::object::SetMaterialAssignment{0u, material, mesh});
+        MaterialCube(f);
+        MirrorFloor(f);
+        const auto blue = RayImage(f);
+        for (const auto [node, op] : f.R.view<const Op>().each())
+            if (op.Node == "mix") SetConstant(f, node, "mix", {1});
+        const auto red = RayImage(f);
+        expect(Difference(red, blue) > 64);
+    };
     boost::ut::test("materialx metallic base") = [&] {
         const Scratch scratch{f, "metallic"}, named{g, "metallic-named"};
         MaterialCube(f);
@@ -1002,7 +1052,7 @@ void TestMaterialGraphs() {
             for (const auto mesh : SortedEntities(fixture->R.view<const EvaluatedMesh>())) fixture->Do(action::object::SetMaterialAssignment{0u, NewestMaterial(*fixture), mesh});
         const auto image = f.Image();
         const auto *program = f.R.try_get<const MaterialProgram>(NewestMaterial(f));
-        expect(program && (program->Inputs & FusedBase) && !program->Program);
+        expect(program && (program->Inputs & LayeredInputs) && !program->Program);
         expect(Difference(image, g.Image()) <= 1);
     };
     boost::ut::test("materialx distribution graph") = [&] {

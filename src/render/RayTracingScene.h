@@ -15,9 +15,9 @@ struct SceneViewUBO;
 
 // Share mesh acceleration structures, indices and triangle handles across viewport ray scenes.
 struct RayGeometryCache;
-std::shared_ptr<RayGeometryCache> MakeRayGeometryCache();
-// Mark posed positions and, with canonical_geometry, canonical positions on every mesh.
-void InvalidateRayPositions(RayGeometryCache &, bool canonical_geometry = false);
+std::shared_ptr<RayGeometryCache> MakeRayGeometryCache(mtl::BufferContext &);
+// Mark changed position data once per mesh, across viewports and instances.
+void InvalidateRayPositions(RayGeometryCache &, uint32_t mesh, bool canonical_geometry = false);
 
 // Reference canonical position arenas and derive only indices and hit mappings.
 class RayTracingScene {
@@ -32,6 +32,9 @@ public:
     bool HasDeformationHistory() const;
     void BindPreviousPositions(mtl::Command &) const;
     void CapturePositions(mtl::PassChain &, const GpuBuffers &);
+    void TransformChanged(uint32_t slot);
+    // Zero skips the pass. Otherwise reserve a visited bit per volume.
+    uint32_t UpdateCameraMedia(const SceneViewUBO &, bool shading_changed);
     bool PreviousCameraInsideMedium() const;
     uint32_t InstanceCount() const;
     uint64_t Revision() const;

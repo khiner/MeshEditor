@@ -255,7 +255,7 @@ inline RoutedMeshlet ClassifyMeshlet(
         const MeshletRoute opaque_route = triangle_topology ? OpaqueVisibilityRoute(cull_backfaces, world) : MeshletRoute::Coverage;
         if (mode == MeshletRouteMode::Visibility || mode == MeshletRouteMode::Selection) {
             result.Routes = RouteBit(alpha_mask ? MeshletRoute::Coverage : opaque_route);
-        } else if (LayeredCoverage(material) && !(scene.View.RayActive && (!triangle_topology || (Transmissive(material))))) {
+        } else if (LayeredCoverage(material) && (!scene.View.RayActive || ((triangle_topology || instance.PointSurface) && !DeferredGlass(material)))) {
             result.Routes = RouteBit(MeshletRoute::Blend);
         } else if (mode == MeshletRouteMode::Material) {
             result.Routes = RouteBit(alpha_mask ? MeshletRoute::Coverage : opaque_route);

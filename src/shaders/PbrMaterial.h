@@ -287,23 +287,17 @@ struct PbrClosure {
 
     // Layering by directional albedo at the view direction, with the coat over the sheen over the metal and dielectric mix.
     float3 DiffuseWeight, DiffuseTransmissionWeight, TransmissionWeight;
-    float3 SpecularF0, SpecularF90, SpecularAlbedo; // The base GGX lobe, with its weight and multiple scattering
-    float3 SheenWeight;
-    float SheenAlpha, SheenAlbedo; // The directional albedo of the sheen lobe before its weight
-    float CoatScale, CoatIor, CoatAlbedo;
+    float3 SpecularAlbedo, SheenWeight;
+    float CoatAlbedo;
     float2 CoatAlpha;
     float3 CoatT;
-    float3 Dielectric, Conductor, Eta, Extinction;
-    float3 BaseFilm, MetalFilm;
-    pbrlib::FresnelData BaseFilmData, MetalFilmData;
+    pbrlib::DirectInputs Direct;
     pbrlib::Volume Medium;
-    float VolumeDistance, Opacity, DiffuseRoughness;
-    float3 EonWeight, OrenWeight;
+    float VolumeDistance, Opacity;
+    float3 DiffuseScatter;
     const thread PbrContext *Surface;
     bool HasSurface() const { return EnableMaterialXSurface && Surface; }
-    bool OpenPbr;
-    EonLobe Eon;
-    float3 SpecularF82;
+    bool OpenPbr, LayeredBase;
     float2 AnisotropicAlpha; // The GGX alphas along the anisotropy direction and across it
     bool HasFuzz;
     float3 FuzzWeight;
@@ -354,7 +348,7 @@ struct SurfaceTerm {
     float NdotV, Roughness;
     float2 Alpha;
     float Ior, Exponent, Film, FilmIor;
-    float3 Albedo, Compensation, F0, F90, F82, Eta, Extinction;
+    float3 Albedo, F0, F90, F82, Eta, Extinction;
     bool Refract, Compensated;
     bool Cloth() const { return Kind == SurfaceLobeKind::Sheen || Kind == SurfaceLobeKind::Fuzz; }
     bool Glossy() const { return Kind >= SurfaceLobeKind::Sheen; }
@@ -368,10 +362,15 @@ struct SurfaceTerm {
     }
     float3 Fresnel(float cosine) const { return pbrlib::mx_compute_fresnel(cosine, FresnelData()); }
     float Weight() const { return dot(abs(Energy()), float3(1.0f / 3)); }
+    GgxProposal Proposal() const { return {N, V, T, Alpha, Refract ? Ior : 0.f}; }
+    float3 Sample(float2 u) const {
+        if (!Glossy()) return DiffuseSample(N, u, false);
+        if (Cloth()) return Kind == SurfaceLobeKind::Fuzz ? Fuzz().Sample(u) : SheenSample(N, u);
+        return Proposal().Sample(u);
+    }
     float Pdf(float3 l) const {
-        if (Refract) return eevee_microfacet::bxdf_ggx_eval_refraction(N, l, V, GgxAlpha(Roughness), Ior, {0.f}, true).pdf;
         if (Cloth()) return Kind == SurfaceLobeKind::Fuzz ? Fuzz().Distribution(l) : SheenPdf(N, l);
-        return Glossy() ? GgxPdf(N, V, l, GgxAlpha(Roughness)) : DiffusePdf(N, l, 0);
+        return Glossy() ? Proposal().Pdf(l) : DiffusePdf(N, l, 0);
     }
 };
 
@@ -399,15 +398,7 @@ struct SurfaceTerms {
         B = cl.Normal.b;
     }
     uint Count() const { return Header->Count; }
-    float3 Emission() const {
-        const auto end = reinterpret_cast<device const SurfaceEmission *>(reinterpret_cast<device const SurfaceLobe *>(Header) - Count());
-        float3 radiance(0);
-        for (uint i = 0; i < Header->Emission; ++i) {
-            const auto e = (end - Header->Emission)[i];
-            radiance += Weighted(e.Factors, e.Count, Vector(e.Color), false);
-        }
-        return radiance;
-    }
+    float3 Emission() const { return Header->Emission == InvalidOffset ? float3(0) : Vector(Header->Emission); }
     device const float *Read(uint source) const {
         if (source & SurfaceHit) return Hit + (source ^ SurfaceHit);
         if (source & SurfaceDefault) return reinterpret_cast<device const float *>(Table + (source ^ SurfaceDefault));
@@ -435,9 +426,9 @@ struct SurfaceTerms {
             t.Roughness = saturate(*Read(l.Roughness));
             t.Albedo = t.Kind == SurfaceLobeKind::Fuzz ? ZeltnerAlbedo(t.NdotV, t.Roughness) : pbrlib::mx_imageworks_sheen_dir_albedo(t.NdotV, t.Roughness);
         } else if (t.Glossy()) {
-            t.V = l.Retroreflective != InvalidOffset && as_type<uint>(*Read(l.Retroreflective)) ? reflect(-V, n) : V;
+            t.V = !t.Refract && l.Retroreflective != InvalidOffset && as_type<uint>(*Read(l.Retroreflective)) ? reflect(-V, n) : V;
             const float3 x = l.Tangent == InvalidOffset ? T : Vector(l.Tangent);
-            t.T = safeNormalize(x - n * dot(x, n), safeNormalize(cross(B, n), T));
+            t.T = safeNormalize(x - n * dot(x, n), RayFrame(n)[0]);
             t.B = cross(n, t.T);
             const auto a = Read(l.Roughness);
             t.Alpha = clamp(float2(a[0], a[1]), 1e-6f, 1.0f);
@@ -463,81 +454,17 @@ struct SurfaceTerms {
                 t.FilmIor = *Read(l.FilmIor);
             }
             const auto fd = t.FresnelData();
-            t.Compensation = pbrlib::mx_ggx_energy_compensation(t.NdotV, alpha, fd);
-            t.Albedo = pbrlib::mx_ggx_dir_albedo(t.NdotV, alpha, fd) * t.Compensation;
+            t.Albedo = pbrlib::mx_ggx_dir_albedo(t.NdotV, alpha, fd) * pbrlib::mx_ggx_energy_compensation(t.NdotV, alpha, fd);
             if (t.Refract) t.Albedo = saturate(1.f - t.Albedo);
         } else if (l.Roughness != InvalidOffset) {
             t.Roughness = *Read(l.Roughness);
             if (t.Compensated) {
-                t.Albedo = PrepareEon(Vector(l.Color), t.Roughness, t.NdotV).Albedo;
+                t.Albedo = pbrlib::mx_oren_nayar_compensated_diffuse_dir_albedo(t.NdotV, t.Roughness, Vector(l.Color));
                 return t;
             }
             t.Albedo = pbrlib::mx_oren_nayar_diffuse_dir_albedo(t.NdotV, t.Roughness);
         }
         return t;
-    }
-    float Coat(uint i) const {
-        const auto l = Lobe(i);
-        const float weight = max(*Read(l.Weight), 0.f);
-        if (l.Kind < SurfaceLobeKind::Sheen || l.Kind == SurfaceLobeKind::Conductor) return 1.f - weight;
-        const auto t = Angular(l);
-        if (t.Cloth()) return 1.f - weight * t.Albedo.x;
-        using namespace pbrlib;
-        const ClosureData data{CLOSURE_TYPE_INDIRECT, {}, t.V, t.N};
-        BSDF b;
-        if (t.Kind == SurfaceLobeKind::Dielectric)
-            mx_dielectric_bsdf(data, weight, 1, t.Ior, t.Alpha, false, t.Film, t.FilmIor, t.N, t.T, 0, 0, b);
-        else mx_generalized_schlick_bsdf(data, weight, t.F0, t.F82, t.F90, t.Exponent, t.Alpha, false, t.Film, t.FilmIor, t.N, t.T, 0, 0, b);
-        return b.throughput.x;
-    }
-    // Keep composite coat attenuation out of the register footprint of ordinary lobes.
-    __attribute__((noinline)) float Filter(uint offset) const {
-        float live[32];
-        uint n = 0;
-        const uint end = offset + 1 + Table[offset];
-        for (uint j = offset + 1; j < end; j += 2) {
-            const auto kind = SurfaceFilter(Table[j] & 255);
-            const uint arg = Table[j + 1];
-            if (kind == SurfaceFilter::Lobe) live[n++] = Coat(arg);
-            else if (kind == SurfaceFilter::Clear || kind == SurfaceFilter::Opaque) live[n++] = float(kind == SurfaceFilter::Clear);
-            else {
-                const float b = live[--n], a = live[n - 1];
-                using namespace pbrlib;
-                const BSDF left{0, a}, right{0, b};
-                BSDF result;
-                if (kind == SurfaceFilter::Add) mx_add_bsdf({}, left, right, result);
-                else if (kind == SurfaceFilter::Layer) mx_layer_bsdf({}, left, right, result);
-                else if (Table[j] >> 8) mx_mix_bsdf({}, right, left, *Read(arg), result);
-                else mx_mix_bsdf({}, left, right, *Read(arg), result);
-                live[n - 1] = result.throughput.x;
-            }
-        }
-        return live[0];
-    }
-    float3 Weighted(uint offset, uint count, float3 color, bool transmission) const {
-        const auto factors = reinterpret_cast<device const SurfaceFactor *>(Table + offset);
-        for (uint j = 0; j < count; ++j) {
-            const auto f = factors[j];
-            if (f.Kind == SurfaceFactorKind::Schlick) {
-                const auto s = *reinterpret_cast<device const SurfaceSchlick *>(Table + f.Source);
-                color *= pbrlib::mx_fresnel_schlick(abs(dot(N, V)), Vector(s.Color0), Vector(s.Color90), *Read(s.Exponent));
-            } else if (f.Kind == SurfaceFactorKind::Medium) {
-                if (transmission) {
-                    const float3 sigma = Vector(Table[f.Source]) + Vector(Table[f.Source + 1]) * (1.f - *Read(Table[f.Source + 2]));
-                    color *= exp(-max(sigma, 0.f) * Distance);
-                }
-            } else if (f.Kind == SurfaceFactorKind::Coat) color *= Coat(f.Source);
-            else if (f.Kind == SurfaceFactorKind::Filter) color *= Filter(f.Source);
-            else if (f.Kind == SurfaceFactorKind::Color) color *= saturate(Vector(f.Source));
-            else if (f.Kind == SurfaceFactorKind::EmissionColor) color *= Vector(f.Source);
-            else if (f.Kind == SurfaceFactorKind::EmissionScale) color *= *Read(f.Source);
-            else {
-                const float w = *Read(f.Source);
-                color *= f.Kind == SurfaceFactorKind::Scalar ? saturate(w) : f.Kind == SurfaceFactorKind::Mix ? w :
-                                                                                                                1 - w;
-            }
-        }
-        return color;
     }
     float3 Radius(SurfaceLobe l) const { return Vector(l.Radius) * Scale; }
     SurfaceTerm Get(uint i, bool spatial = false) const {
@@ -545,7 +472,9 @@ struct SurfaceTerms {
         auto t = Angular(l);
         const float3 color = t.Compensated || l.Kind == SurfaceLobeKind::Schlick || l.Kind == SurfaceLobeKind::Conductor ? float3(1) : Vector(l.Color);
         const float3 base = (t.Glossy() ? max(color, 0.f) : color) * max(*Read(l.Weight), 0.f);
-        t.Color = Weighted(l.Factors, l.Count, base, t.Refract);
+        t.Color = base;
+        if (l.Factor != InvalidOffset) t.Color *= l.Factor & SurfaceHit ? Vector(l.Factor) : float3(Hit[l.Factor]);
+        if (t.Refract && Header->Extinction != InvalidOffset) t.Color *= exp(-Vector(Header->Extinction) * Distance);
         if (l.Kind == SurfaceLobeKind::Subsurface) {
             const float3 radius = Radius(l);
             if (Spatial) t.Color = select(float3(0), t.Color, (radius > 0.f) == bool3(spatial));
@@ -560,7 +489,7 @@ struct SurfaceTerms {
 
 // The library supplies the response to unit illumination. Retain distinct angular functions
 // for direct lights, but one integrated weight per sampling distribution for area and image lights.
-template<bool Coat, bool Metal>
+template<bool Coat>
 __attribute__((always_inline)) inline void AddReflection(thread PbrClosure &cl, float3 response, float2 alpha, pbrlib::FresnelData fd) {
     using namespace pbrlib;
     const float nv = max(Coat ? cl.ClearcoatNdotV : cl.NdotV, 1e-6f);
@@ -568,58 +497,10 @@ __attribute__((always_inline)) inline void AddReflection(thread PbrClosure &cl, 
     if constexpr (Coat) {
         cl.CoatAlpha = alpha;
         cl.CoatAlbedo = response.x * mx_ggx_dir_albedo(nv, width, fd).x;
-        cl.CoatScale = response.x;
-        cl.CoatIor = fd.model == FRESNEL_MODEL_DIELECTRIC ? fd.ior.x : fd.F0.x;
-        return;
-    }
-    cl.AnisotropicAlpha = alpha;
-    if (EnableIridescence && fd.airy) {
-        if (any(response > 0.f)) {
-            cl.SpecularAlbedo += response * mx_ggx_dir_albedo(nv, width, fd);
-            if constexpr (Metal) {
-                cl.MetalFilm = response;
-                cl.MetalFilmData = fd;
-            } else {
-                cl.BaseFilm = response;
-                cl.BaseFilmData = fd;
-            }
-        }
-        return;
-    }
-    cl.SpecularAlbedo += response * mx_ggx_dir_albedo(nv, width, fd);
-    if (fd.model == FRESNEL_MODEL_DIELECTRIC) {
-        cl.Dielectric += response;
-    } else if (fd.model == FRESNEL_MODEL_CONDUCTOR) {
-        cl.Conductor = response;
-        cl.Eta = fd.ior;
-        cl.Extinction = fd.extinction;
     } else {
-        cl.SpecularF0 += response * fd.F0;
-        cl.SpecularF90 += response * fd.F90;
-        if (EnableMetalTint && cl.OpenPbr) cl.SpecularF82 = fd.F82;
+        cl.AnisotropicAlpha = alpha;
+        if (!fd.airy || any(response > 0.f)) cl.SpecularAlbedo += response * mx_ggx_dir_albedo(nv, width, fd);
     }
-}
-__attribute__((always_inline)) inline float3 ReflectionFresnel(const thread PbrClosure &cl, float cosine) {
-    using namespace pbrlib;
-    float3 value = EnableMetalTint && cl.OpenPbr ?
-        mx_fresnel_hoffman_schlick(cosine, mx_init_fresnel_schlick(cl.SpecularF0, cl.SpecularF82, cl.SpecularF90, 5, 0, 1)) :
-        mx_fresnel_schlick(cosine, cl.SpecularF0, cl.SpecularF90);
-    if (EnableOpenPbr && cl.OpenPbr) value += cl.Dielectric * mx_fresnel_dielectric(cosine, cl.Ior);
-    if (EnableUsdPreview && any(cl.Conductor > 0.f)) value += cl.Conductor * mx_fresnel_conductor(cosine, cl.Eta, cl.Extinction);
-    if (EnableIridescence && cl.Iridescence > 0.f) {
-        if (any(cl.BaseFilm > 0.f)) value += cl.BaseFilm * mx_fresnel_airy(cosine, cl.BaseFilmData);
-        if (any(cl.MetalFilm > 0.f)) value += cl.MetalFilm * mx_fresnel_airy(cosine, cl.MetalFilmData);
-    }
-    return value;
-}
-__attribute__((always_inline)) inline void AddDiffuse(thread PbrClosure &cl, float3 response, float3 color, float roughness, bool compensated) {
-    cl.DiffuseWeight += response;
-    if (!EnableDiffuseRoughness || roughness <= 0.f) return;
-    cl.DiffuseRoughness = roughness;
-    if (compensated) {
-        cl.Eon = PrepareEon(color, roughness, cl.NdotV);
-        cl.EonWeight = response;
-    } else cl.OrenWeight = response;
 }
 __attribute__((always_inline)) inline void AddSubsurface(thread PbrClosure &cl, float3 weight, float3 radius, float g) {
     if (!EnableDiffuseTrans || !any(weight > 0.f)) return;
@@ -630,7 +511,8 @@ __attribute__((always_inline)) inline void AddSubsurface(thread PbrClosure &cl, 
         cl.ScatterWeight = select(float3(0), weight, radius > 0.f);
         weight -= cl.ScatterWeight;
     }
-    cl.DiffuseWeight += weight * (1.f - through);
+    cl.DiffuseScatter = weight * (1.f - through);
+    cl.DiffuseWeight += cl.DiffuseScatter;
     cl.DiffuseTransmissionWeight += weight * through;
 }
 __attribute__((always_inline)) inline void AddSheen(thread PbrClosure &cl, float3 response, float roughness, int mode) {
@@ -642,11 +524,7 @@ __attribute__((always_inline)) inline void AddSheen(thread PbrClosure &cl, float
         }
     } else {
         cl.HasSheen = EnableSheen && any(response > 0.f);
-        if (cl.HasSheen) {
-            cl.SheenAlpha = roughness;
-            cl.SheenAlbedo = pbrlib::mx_imageworks_sheen_dir_albedo(cl.NdotV, roughness);
-            cl.SheenWeight = response;
-        }
+        if (cl.HasSheen) cl.SheenWeight = response;
     }
 }
 #include "SurfaceGraphs.h"
@@ -735,13 +613,16 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
 
     const float3 v = ctx.ViewDirection();
     const NormalInfo normal_info = ctx.GetNormalInfo<Fragment>(material);
-    const float3 n = normal_info.n;
+    // Keep light rejection, sampling and the library response on the same hemisphere
+    // even when a normal map turns a grazing normal away from the viewer.
+    const float3 n = pbrlib::mx_forward_facing_normal(normal_info.n, v);
     cl.V = v;
     cl.Normal = normal_info;
     cl.N = n;
     cl.NdotV = clampedDot(n, v);
 
-    if (EnableLayeredBase && ctx.Compiled(FusedBase)) {
+    if (EnableLayeredBase && ctx.Compiled(LayeredInputs)) {
+        cl.LayeredBase = true;
         cl.Surface = &ctx;
         const SurfaceTerms terms(cl);
         const auto inputs = reinterpret_cast<device const SurfaceBase *>(terms.Header)[-1];
@@ -752,7 +633,7 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
         cl.Roughness = inputs.Perceptual ? saturate(width) : sqrt(clamp(width, 1e-6f, 1.f));
         cl.SpecularWeight = 1;
         cl.SpecularColor = saturate(terms.Vector(inputs.F0));
-        surfaces::gltf_pbr<true>(cl, ctx, 0);
+        surfaces::layered_base(cl, ctx, 0);
         return cl;
     }
     if (ctx.Distribution()) {
@@ -780,7 +661,7 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
     const float2 mr = clamp(ctx.MetallicRoughness(material), 0.0f, 1.0f);
     const bool preview = UsesPreview(material);
     const bool specular_workflow = preview && material.SpecularWorkflow;
-    cl.Metallic = specular_workflow ? 0.f : mr.x;
+    cl.Metallic = !EnableMetal || specular_workflow ? 0.f : EnableDielectric ? mr.x : 1.f;
     cl.Roughness = mr.y;
     const bool open_pbr = UsesOpenPbr(material);
     cl.OpenPbr = open_pbr;
@@ -817,14 +698,14 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
         if (preview) cl.ClearcoatN = cl.N;
         else if (TangentFrame && (ctx.Computes(PbrInput::ClearcoatNormal) || material.Clearcoat.NormalTexture.Slot != InvalidSlot)) {
             const auto ntex = ctx.NormalMap(PbrInput::ClearcoatNormal, material.Clearcoat.NormalTexture, material.Clearcoat.NormalScale);
-            cl.ClearcoatN = normalize(GetNormalMapTBN(normal_info.t, normal_info.b, normal_info.ng, material.Clearcoat.NormalTexture.UvRotation) * ntex);
+            cl.ClearcoatN = pbrlib::mx_forward_facing_normal(normalize(GetNormalMapTBN(normal_info.t, normal_info.b, normal_info.ng, material.Clearcoat.NormalTexture.UvRotation) * ntex), v);
         }
         cl.ClearcoatNdotV = clampedDot(cl.ClearcoatN, v);
     }
     cl.HasClearcoat = EnableClearcoat && cl.Clearcoat > 0.0f;
     if (EnableAnisotropy && open_pbr && cl.HasClearcoat) {
         const auto tangent = ctx.Value(PbrInput::CoatTangent, normal_info.t);
-        cl.CoatT = safeNormalize(tangent - cl.ClearcoatN * dot(tangent, cl.ClearcoatN), normal_info.t);
+        cl.CoatT = safeNormalize(tangent - cl.ClearcoatN * dot(tangent, cl.ClearcoatN), RayFrame(cl.ClearcoatN)[0]);
     }
     cl.AnisotropyDirection = float2(1.0f, 0.0f);
     if (EnableAnisotropy) {
@@ -844,7 +725,8 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
         if (ctx.Computes(PbrInput::AnisotropyStrength)) cl.AnisotropyStrength = ctx.Computed(PbrInput::AnisotropyStrength);
         cl.AnisotropyStrength = clamp(cl.AnisotropyStrength, 0.0f, 1.0f);
         // AnisotropicB uses the geometric normal to match the reference implementation.
-        cl.AnisotropicT = normalize(float3x3(normal_info.t, normal_info.b, normal_info.n) * float3(cl.AnisotropyDirection, 0.0f));
+        const auto direction = float3x3(normal_info.t, normal_info.b, normal_info.n) * float3(cl.AnisotropyDirection, 0.0f);
+        cl.AnisotropicT = safeNormalize(direction - n * dot(n, direction), RayFrame(n)[0]);
         if (ctx.Computes(PbrInput::Tangent)) {
             const auto t = ctx.Computed3(PbrInput::Tangent);
             cl.AnisotropicT = safeNormalize(t - n * dot(t, n), cl.AnisotropicT);
@@ -863,10 +745,11 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
         surfaces::open_pbr_surface(cl, ctx, emission);
         cl.Roughness = sqrt(pbrlib::mx_average_alpha(cl.AnisotropicAlpha));
         if (!Glass && EnableDiffuseTrans && cl.Transmission > 0.f && cl.Thickness > 0.f) {
-            const float3 remaining = Unscattered(cl.Medium.Scattering, cl.Medium.Anisotropy, cl.Thickness);
+            const float3 remaining = Beam(cl.Medium.Scattering, cl.Thickness);
             const auto scattered = cl.TransmissionWeight * (1.f - remaining);
             cl.TransmissionWeight *= remaining;
             cl.DiffuseTransmissionWeight += scattered * (.5f + .5f * cl.Medium.Anisotropy);
+            cl.DiffuseScatter += scattered * (.5f - .5f * cl.Medium.Anisotropy);
             cl.DiffuseWeight += scattered * (.5f - .5f * cl.Medium.Anisotropy);
         }
         cl.DiffuseTransmission = any(cl.DiffuseTransmissionWeight > 0.f) ? 1.f : 0.f;

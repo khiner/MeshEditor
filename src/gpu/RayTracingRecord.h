@@ -12,13 +12,13 @@ struct RayTracingInstance {
     uint64_t Triangles DEFAULT();
 #endif
     uint32_t InstanceSlot DEFAULT();
-    uint32_t VolumeMaterial DEFAULT(InvalidOffset);
+    uint32_t VolumeIndex DEFAULT(InvalidOffset);
 };
 
 GPU_CONSTANT uint32_t RayMediumCapacity = 12u;
 struct RayMediumState {
     uint32_t Count DEFAULT();
-    GpuArray<uint32_t, RayMediumCapacity> Materials DEFAULT();
+    GpuArray<vec3, RayMediumCapacity> Extinction DEFAULT();
     GpuArray<uint32_t, RayMediumCapacity> Objects DEFAULT();
 };
 

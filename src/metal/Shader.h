@@ -101,6 +101,11 @@ private:
 
 struct ProgramRegistry;
 // Retain the linked binaries across compilation. Bind their tables on the render thread.
+struct IntersectionTables {
+    Resident<MTL::IntersectionFunctionTable> Table;
+    Resident<MTL::VisibleFunctionTable> Programs;
+    void Bind(MTL4::ArgumentTable *) const;
+};
 struct IntersectionPrograms {
     NS::SharedPtr<NS::Array> Binaries;
     std::vector<std::function<void(const ProgramRegistry &)>> Bind;
@@ -154,7 +159,7 @@ struct RenderPipeline {
     NS::SharedPtr<MTL::RenderPipelineState> PipelineState;
     NS::SharedPtr<MTL::DepthStencilState> DepthStencilState;
     // Bind the fragment intersection table at BufferIndex_Intersections except in write mode.
-    std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> Intersections;
+    std::shared_ptr<const IntersectionTables> Intersections;
 };
 
 // Link binary functions in the fragment stage outside the archive.
@@ -175,7 +180,7 @@ struct ComputePipeline {
 
     NS::SharedPtr<MTL::ComputePipelineState> PipelineState;
     // Bind the intersection table at BufferIndex_Intersections except in write mode.
-    std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> Intersections;
+    std::shared_ptr<const IntersectionTables> Intersections;
 };
 
 } // namespace mtl

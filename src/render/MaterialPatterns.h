@@ -32,8 +32,6 @@ struct MaterialPatterns {
     store::Hash128 Hash{};
     uint32_t Count{};
     std::vector<Range> Values;
-    uint32_t Words{};
-    uint32_t CommonNeeds{InvalidOffset}; // All programs use these inputs, or InvalidOffset for a mixed set.
 };
 void Reset(MaterialPatterns &, state::Registry &);
 // Omit patterns when all material inputs are static.
@@ -42,4 +40,4 @@ std::span<const MaterialPattern> PatternRecords(const MaterialPatterns &);
 uint32_t PatternLodAttributes(const MaterialPattern &, bool authored_tangents);
 
 bool NeedsGlassLighting(const PBRMaterial &, uint64_t inputs);
-MaterialUsage DrawnMaterials(const MaterialPatterns &, const MeshStore &, const GpuBuffers &, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states);
+MaterialUsage DrawnMaterials(const MaterialPatterns &, const MeshStore &, const GpuBuffers &, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states, std::span<const uint64_t> animated);

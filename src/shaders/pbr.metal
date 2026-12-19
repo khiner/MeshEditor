@@ -52,9 +52,9 @@ inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view
 }
 
 // Bind raster shadow-ray arguments for frames with shadow-casting scene lights.
-#define RASTER_RAY_ARGS instance_acceleration_structure acceleration [[buffer(5), function_constant(EnableShadows)]], device const RayTracingInstance *instances [[buffer(6), function_constant(EnableShadows)]], RayIntersections intersections [[buffer(BufferIndex_Intersections), function_constant(EnableShadows)]], texture2d_array<float> light_lut [[texture(15)]]
+#define RASTER_RAY_ARGS instance_acceleration_structure acceleration [[buffer(5), function_constant(EnableShadows)]], device const RayTracingInstance *instances [[buffer(6), function_constant(EnableShadows)]], BOUNDARY_PROGRAMS, RayIntersections intersections [[buffer(BufferIndex_Intersections), function_constant(EnableShadows)]], texture2d_array<float> light_lut [[texture(15)]]
 #define RASTER_RAYS \
-    RayScene { acceleration, instances, intersections, nullptr, light_lut }
+    RayScene { acceleration, instances, intersections, programs, nullptr, light_lut }
 
 #define VISIBILITY_FRAGMENT_ARGS QuadVaryings quad [[stage_in]], texture2d<uint, access::read> visibility [[texture(0)]], SCENE_ARGS, constant VisibilityShadingPushConstants &pc [[buffer(BufferIndex_PushConstants)]], RASTER_RAY_ARGS
 

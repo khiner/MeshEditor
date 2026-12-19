@@ -46,39 +46,37 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
         for (uint i = 0; i < terms.Count(); ++i) {
             const auto t = terms.Get(i);
             if (!(t.Glossy() ? glossy : diffuse)) continue;
+            // ImageLight supplies the complement for each glossy lobe, including cloth and transmission.
+            const float traced_weight = traced && t.Glossy() ? TracedReflection(t.Roughness, cl.Surface->S.View) : 1.f;
+
+            if (t.Refract) {
+                const auto proposal = t.Proposal();
+                const auto b = proposal.Visible().Evaluate(transpose(proposal.Frame()) * L);
+                if (traced) *pdf += t.Weight() * b.pdf;
+                if (!traced || back) l_glossy += t.Energy() * b.throughput * traced_weight;
+                continue;
+            }
             if (traced) {
                 *pdf += t.Weight() * t.Pdf(L);
                 if (t.Back() != back) continue;
-            }
-            if (t.Refract) {
-                if (dot(t.N, L) < 0) {
-                    const auto b = eevee_microfacet::bxdf_ggx_eval_refraction(t.N, L, t.V, GgxAlpha(t.Roughness), t.Ior, {0.f}, true);
-                    l_glossy += t.Energy() * b.throughput;
-                }
-                continue;
             }
             if (light.Area) {
                 if (t.Glossy()) l_glossy += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::ggx(lut, t.N, t.V, t.Roughness));
                 else l_diffuse += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::diffuse(t.N, t.Back() ? -v : v));
                 continue;
             }
-            const float nl = clampedDot(t.N, L);
-            if (nl <= 0) continue;
-            if (t.Cloth()) {
-                if (t.Kind == SurfaceLobeKind::Fuzz) l_glossy += t.Energy() * t.Fuzz().Distribution(L);
-                else l_glossy += t.Color * SheenValue(t.Roughness, nl, t.NdotV, clampedDot(t.N, normalize(L + v)));
-            } else if (t.Compensated) {
-                l_diffuse += t.Color * PrepareEon(terms.Vector(terms.Lobe(i).Color), t.Roughness, t.NdotV).Value(nl, t.NdotV, dot(L, v));
-            } else if (t.Glossy()) {
-                const float3 h = safeNormalize(L + t.V, t.N);
-                const float specular = GgxAnisotropicValue(t.Alpha, t.N, t.V, h, t.T, t.B, nl);
-                const float3 f = t.Fresnel(clampedDot(t.V, h));
-                const float weight = traced ? TracedReflection(t.Roughness, cl.Surface->S.View) : 1;
-                l_glossy += t.Color * (specular * f * t.Compensation * weight);
-            } else {
-                const float oren = pbrlib::mx_oren_nayar_diffuse(t.NdotV, nl, clampedDot(v, L), t.Roughness);
-                l_diffuse += t.Color * (oren * nl / M_PI_F);
-            }
+            if (dot(t.N, L) <= 0.f) continue;
+            using namespace pbrlib;
+            const ClosureData data{CLOSURE_TYPE_REFLECTION, L, t.Glossy() ? t.V : v, t.N, {}, 1.f};
+            BSDF b;
+            if (t.Cloth()) mx_sheen_bsdf(data, 1, 1, t.Roughness, t.N, int(t.Kind == SurfaceLobeKind::Fuzz), b);
+            else if (t.Kind == SurfaceLobeKind::Dielectric) mx_dielectric_bsdf(data, 1, 1, t.Ior, t.Alpha, false, t.Film, t.FilmIor, t.N, t.T, 0, 0, b);
+            else if (t.Kind == SurfaceLobeKind::Conductor) mx_conductor_bsdf(data, 1, t.Eta, t.Extinction, t.Alpha, false, t.Film, t.FilmIor, t.N, t.T, 0, b);
+            else if (t.Kind == SurfaceLobeKind::Schlick) mx_generalized_schlick_bsdf(data, 1, t.F0, t.F82, t.F90, t.Exponent, t.Alpha, false, t.Film, t.FilmIor, t.N, t.T, 0, 0, b);
+            else if (t.Back()) mx_translucent_bsdf(data, 1, 1, -t.N, b);
+            else mx_oren_nayar_diffuse_bsdf(data, 1, t.Compensated ? terms.Vector(terms.Lobe(i).Color) : float3(1), t.Roughness, t.N, t.Compensated, b);
+            if (t.Glossy()) l_glossy += t.Color * b.response * traced_weight;
+            else l_diffuse += t.Color * b.response;
         }
     } else if (light.Area) {
         const thread AreaEmitter &emitter = light.Emitter;
@@ -96,29 +94,22 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
         if (cl.HasClearcoat) l_glossy += cl.CoatAlbedo * AreaIntegral(lut, emitter, area.Coat);
         if (EnableFuzz && cl.HasFuzz) l_glossy += cl.FuzzWeight * AreaIntegral(lut, emitter, area.Fuzz);
     } else {
-        const float3 h = EnableDiffuseTrans ? safeNormalize(L + v, n) : normalize(L + v);
-        const float NdotL = clampedDot(n, L), NdotH = clampedDot(n, h), VdotH = clampedDot(v, h);
-        const float alpha = GgxAlpha(cl.Roughness);
+        if (cl.OpenPbr) surfaces::open_pbr_surface_direct(cl, L, diffuse, l_diffuse, l_glossy);
+        else if (EnableLayeredBase && cl.LayeredBase) surfaces::layered_base_direct(cl, L, diffuse, l_diffuse, l_glossy);
+        else if (UsesPreview(*cl.Material)) surfaces::UsdPreviewSurface_direct(cl, L, diffuse, l_diffuse, l_glossy);
+        else surfaces::gltf_pbr_direct(cl, L, diffuse, l_diffuse, l_glossy);
         if (diffuse) {
-            l_diffuse = cl.DiffuseWeight * DiffuseValue(n, L);
-            if (EnableDiffuseRoughness && cl.DiffuseRoughness > 0.f && NdotL > 0.f) {
-                const float lv = dot(L, v), r = cl.DiffuseRoughness;
-                const float oren = pbrlib::mx_oren_nayar_diffuse(cl.NdotV, NdotL, lv, r) / pbrlib::mx_oren_nayar_diffuse_dir_albedo(cl.NdotV, r);
-                l_diffuse += ((oren - 1.f) * cl.OrenWeight - cl.EonWeight) * (NdotL / M_PI_F) + cl.EonWeight * cl.Eon.Value(NdotL, cl.NdotV, lv) / max(cl.Eon.Albedo, 1e-6f);
+            using namespace pbrlib;
+            const ClosureData data{CLOSURE_TYPE_REFLECTION, L, v, n, {}, 1.f};
+            BSDF b;
+            if (dot(n, L) > 0.f) {
+                mx_oren_nayar_diffuse_bsdf(data, 1, cl.OpenPbr && EnableDiffuseRoughness ? cl.DiffuseScatter : cl.DiffuseWeight, 0, n, false, b);
+                l_diffuse += b.response;
+            } else if (cl.DiffuseTransmission > 0.f) {
+                mx_translucent_bsdf(data, 1, cl.DiffuseTransmissionWeight, n, b);
+                l_diffuse += b.response;
             }
-            if (cl.DiffuseTransmission > 0.0f) l_diffuse += cl.DiffuseTransmissionWeight * DiffuseValue(-n, L);
-            if (cl.Transmission > 0.0f) transmitted = cl.TransmissionWeight * TransmissionValue(n, v, safeNormalize(light.ToLight - cl.TransmissionRay, L), alpha, cl.Ior);
-        }
-        const float specular = cl.HasAnisotropy ? GgxAnisotropicValue(cl.AnisotropicAlpha, n, v, h, cl.AnisotropicT, cl.AnisotropicB, NdotL) : GgxValue(alpha, NdotL, cl.NdotV, NdotH);
-        l_glossy = specular * ReflectionFresnel(cl, VdotH);
-        if (cl.HasSheen) l_glossy += cl.SheenWeight * (SheenValue(cl.SheenAlpha, NdotL, cl.NdotV, NdotH) / max(cl.SheenAlbedo, 1e-6f));
-        if (EnableFuzz && cl.HasFuzz) l_glossy += cl.FuzzWeight * cl.Fuzz.Distribution(L);
-        if (cl.HasClearcoat) {
-            const float3 n_cc = cl.ClearcoatN;
-            const auto coat = EnableAnisotropy && cl.OpenPbr && cl.CoatAlpha.x != cl.CoatAlpha.y ?
-                GgxAnisotropicValue(cl.CoatAlpha, n_cc, v, h, cl.CoatT, cross(n_cc, cl.CoatT), clampedDot(n_cc, L)) :
-                GgxValue(GgxAlpha(cl.ClearcoatRoughness), clampedDot(n_cc, L), cl.ClearcoatNdotV, clampedDot(n_cc, h));
-            l_glossy += coat * cl.CoatScale * (UsesPreview(*cl.Material) ? pbrlib::mx_fresnel_schlick(VdotH, cl.CoatIor) : pbrlib::mx_fresnel_dielectric(VdotH, cl.CoatIor));
+            if (cl.Transmission > 0.0f) transmitted = cl.TransmissionWeight * TransmissionValue(n, v, safeNormalize(light.ToLight - cl.TransmissionRay, L), GgxAlpha(cl.Roughness), cl.Ior);
         }
     }
     return {(l_diffuse * diffuse_gain + transmitted * specular_gain) * light.Radiance, l_glossy * specular_gain * light.Radiance};
@@ -191,7 +182,7 @@ __attribute__((noinline)) bool AreaRayOccluded(const thread Scene &scene, const 
 inline float3 SampledShadowTransmittance(const thread Scene &scene, const thread RayGeometry &geometry, float3 origin, float3 direction, float maximum, const thread RayMediumState &media) {
     if (EnableTransmission) {
         const bool transmit = scene.View.RayTransmissionShadows;
-        return media.Count == 0u ? AreaRayTransmittanceEmpty(scene, geometry, origin, direction, maximum, transmit) : AreaRayTransmittance(scene, geometry, origin, direction, maximum, transmit, media);
+        return !EnableExtinction || media.Count == 0u ? AreaRayTransmittanceEmpty(scene, geometry, origin, direction, maximum, transmit) : AreaRayTransmittance(scene, geometry, origin, direction, maximum, transmit, media);
     }
     if (EnableAlphaBlend) return AreaRayTransmittance<false>(scene, geometry, origin, direction, maximum, false);
     return float3(!AreaRayOccluded(scene, geometry, origin, direction, maximum));
@@ -236,6 +227,11 @@ __attribute__((noinline)) float3 StyledVisibility(const thread Scene &scene, con
     return RayTransmittance(scene, geometry, origin, direction, maximum, scene.View.RayTransmissionShadows, media, &style, offset);
 }
 
+// A layered graph can have independent lobe normals on either side of the surface.
+inline bool BehindSurface(const thread PbrClosure &cl, float3 L) {
+    return !cl.HasSurface() && dot(cl.N, L) <= 0.f && (!cl.HasClearcoat || dot(cl.ClearcoatN, L) <= 0.f) && cl.DiffuseTransmission == 0.f && cl.Transmission == 0.f;
+}
+
 __attribute__((always_inline)) inline bool LightVisibility(
     const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, LightRecord record, const thread PbrLight &light,
     thread uint &rng, bool primary, float2 primary_noise, bool trace, thread float3 &radiance, thread bool &sampled
@@ -245,9 +241,7 @@ __attribute__((always_inline)) inline bool LightVisibility(
     constant SceneViewUBO &view = scene.View;
     const thread MeshVaryings &in = ctx.In;
     // Reject zero-contribution punctual lights before tracing their visibility.
-    if (all(light.Radiance == float3(0)) ||
-        (!cl.HasSurface() && !light.Area && dot(cl.N, light.L) <= 0.0f && (!cl.HasClearcoat || dot(cl.ClearcoatN, light.L) <= 0.0f) &&
-         cl.DiffuseTransmission == 0.0f && cl.Transmission == 0.0f)) return false;
+    if (all(light.Radiance == float3(0)) || (!light.Area && BehindSurface(cl, light.L))) return false;
     const bool distant = record.Source.Type == LightType::Directional || record.Source.Type == LightType::Dome;
     const ShadowStyle style = record.Source.Shadow;
     if (style.Distance == 0) return true;
@@ -303,7 +297,7 @@ __attribute__((always_inline)) inline void ForEachLight(const thread Scene &scen
     // Share the directional sample budget across skies. A random cyclic start gives every
     // dome the same inclusion probability, even when there are more skies than samples.
     const uint samples = max(view.RayShadowSamples, 1u) * max(view.LightStrata, 1u);
-    const uint domes = EmitterSampling ? view.LightCount - view.DomeStart : 0;
+    const uint domes = DomeSampling ? view.LightCount - view.DomeStart : 0;
     const uint first = domes > 1 ? RayHash(RaySeed(scene, ctx)) % domes : 0;
     uint sky = 0;
     for (;;) {
@@ -475,7 +469,7 @@ __attribute__((noinline)) float3 ScatterLight(const thread Scene &scene, const t
     ForEachLight(scene, scene.View, entry, diffuse, rt.Lut, [&](LightRecord record, thread PbrLight &sample) {
         bool sampled;
         if (!LightVisibility(scene, entry, rt, diffuse, record, sample, rng, false, 0.f, true, sample.Radiance, sampled)) return;
-        const float response = sample.Area ? AreaIntegral(rt.Lut, sample.Emitter, eevee_ltc::diffuse(n, n)) : DiffuseValue(n, sample.L);
+        const float response = sample.Area ? AreaIntegral(rt.Lut, sample.Emitter, eevee_ltc::diffuse(n, n)) : DiffusePdf(n, sample.L, 0);
         light += sample.Radiance * (response * record.Source.Diffuse);
     });
     return weight * light;

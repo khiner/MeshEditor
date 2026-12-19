@@ -55,9 +55,9 @@ __attribute__((always_inline)) inline eevee_glass::Closure PrepareGlass(const th
                 const auto hit = ObjectBoundary(ctx, rt, ray{RayOrigin(cl.Position, ctx.GeometricNormal, l), l, 0.f, INFINITY});
                 if (hit.Distance > 0.f) distance = hit.Distance;
             }
-            cl.Transmission *= VolumeAttenuation(medium, distance);
+            cl.Transmission *= Beam(medium.Absorption, distance);
             if (EnableDiffuseTrans) {
-                const float3 remaining = Unscattered(medium.Scattering, medium.Anisotropy, distance);
+                const float3 remaining = Beam(medium.Scattering, distance);
                 scattered = cl.Transmission * (1.f - remaining);
                 cl.Transmission *= remaining;
             }
@@ -95,10 +95,10 @@ __attribute__((noinline)) float3 ShadeCoverageLayer(const thread Scene &scene, c
     ctx.SetSurface(surface, pattern_word);
     ctx.Secondary = ctx.Opaque = true;
     ctx.Outgoing = -direction;
-    ctx.Footprint = HitFootprint(surface, footprint);
+    ctx.Footprint = HitFootprint(surface.PositionDx, surface.PositionDy, footprint);
 
     float3 color(0);
-    if (EnableTransmission && Transmissive(m)) {
+    if (EnableTransmission && DeferredGlass(m)) {
         // Secondary deferred glass uses the environment probe, as EEVEE's probe fallback does.
         const auto cl = PrepareGlass(ctx, rt, &color);
         float3 origin;
@@ -125,7 +125,7 @@ inline float RayBlendAlpha(const thread Scene &scene, const thread DecodedSurfac
             return DeferredMask(m) ? step(m.AlphaCutoff, alpha) : alpha;
         }
     }
-    return RaySurfaceAlpha(scene, surface, m);
+    return RayOpacity(scene, m, surface.V.VertexColor.a, RayUv(surface.V, m.OpacityTexture.Texture.TexCoord));
 }
 struct RayCameraPixel {
     uint2 Pixel;
@@ -150,7 +150,7 @@ inline uint LayerPatternWord(const thread Scene &scene, const thread RayScene &r
 // Use pattern_word for first-surface inputs and data reads for deeper surfaces.
 // Read computed inputs for all camera hits including identity from the pixel fragment list.
 inline float3 TraceRayRadiance(const thread Scene &scene, const thread RayScene &rt, DecodedSurface surface, float3 direction, float footprint, const thread RayMediumState *initial_media, float initial_distance, thread float *camera_hole = nullptr, uint pattern_word = 0u, const thread RayCameraPixel *camera = nullptr, uint4 identity = uint4(InvalidOffset), uint transmission_receiver = InvalidOffset) {
-    float3 result(0), throughput = initial_media ? RayMediumAttenuation(scene, *initial_media, initial_distance) : float3(1);
+    float3 result(0), throughput = initial_media ? RayMediumAttenuation(*initial_media, initial_distance) : float3(1);
     float uncovered = 1.0f, continued_alpha = 1.0f;
     // Camera rays have the pixel's fragment list. Deeper secondary hits have no
     // pattern words, so evaluate their coverage in the intersection function.
@@ -281,13 +281,12 @@ struct DeferredClosure {
     float Roughness;
 };
 // Returns the direction of a ray of a diffuse or GGX lobe about `n`, and its inverse probability.
-// GGX samples skip the grazing part of the cap.
 inline float4 DeferredSample(float3 n, float roughness, float3 v, bool diffuse, float2 noise) {
     if (diffuse) {
         const float3 direction = DiffuseSample(n, noise, false);
         return float4(direction, M_PI_F / max(dot(n, direction), 1e-8f));
     }
-    const auto sample = GgxSample(n, v, GgxAlpha(roughness), float2(1.0f - noise.x * 0.92f, noise.y));
+    const auto sample = GgxSample(n, v, GgxAlpha(roughness), float2(1.0f - noise.x, noise.y));
     return float4(sample.direction, sample.pdf > 0.0f ? 1.0f / sample.pdf : 0.0f);
 }
 
@@ -434,7 +433,7 @@ inline float4 ShadeDirect(const thread Scene &scene, const thread PbrContext &ct
 // Return true after writing the guide for a glass surface.
 __attribute__((always_inline)) inline bool RayTransparentGuide(const thread PbrContext &ctx, const thread DecodedSurface &decoded, device const PBRMaterial &material, thread bool &blended, thread float4 &guide) {
     guide = float4(0);
-    const bool glass = EnableTransmission && Transmissive(material);
+    const bool glass = EnableTransmission && DeferredGlass(material);
     blended = glass && EnableAlphaBlend && LayeredCoverage(material);
     if (glass) {
         // Glass transport is independent of the opaque reflection/GI controls.
@@ -463,7 +462,7 @@ inline float4 ShadeRayPixel(const thread Scene &scene, const thread RayScene &ra
         guide = float4(0, 0, -1, 0);
         ctx.GeometricNormal = ShadingWorldNormal(decoded.V);
         const float4 color = ShadeSecondary(scene, ctx, decoded.Topology, decoded.PointCoord, rays);
-        const float3 attenuation = RayMediumAttenuation(scene, camera_media, distance(float3(scene.View.CameraPosition), decoded.V.WorldPosition));
+        const float3 attenuation = RayMediumAttenuation(camera_media, distance(float3(scene.View.CameraPosition), decoded.V.WorldPosition));
         return float4(color.rgb * attenuation, color.a);
     }
     device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[decoded.V.MaterialIndex];
@@ -511,7 +510,7 @@ inline float4 ShadeRayPixel(const thread Scene &scene, const thread RayScene &ra
             weights.Transmission.rgb += weights.DiffuseTransmission.rgb + (TraceDiffuse ? weights.Sheen.rgb : float3(0));
         }
     }
-    const float3 position = decoded.V.WorldPosition, color = base.rgb * RayMediumAttenuation(scene, camera_media, distance(float3(scene.View.CameraPosition), position));
+    const float3 position = decoded.V.WorldPosition, color = base.rgb * RayMediumAttenuation(camera_media, distance(float3(scene.View.CameraPosition), position));
     if (coverage >= 1.0f) return float4(color, coverage);
     // Continue through the uncovered fraction from the next surface.
     const float3 direction = -ctx.ViewDirection();
@@ -522,7 +521,7 @@ inline float4 ShadeRayPixel(const thread Scene &scene, const thread RayScene &ra
     return float4(color * foreground + walked * (1.0f - coverage), 1.0f - hole * (1.0f - coverage));
 }
 
-#define RAY_KERNEL_ARGS SCENE_ARGS, instance_acceleration_structure acceleration [[buffer(5)]], device const RayTracingInstance *instances [[buffer(6)]], RayIntersections intersections [[buffer(BufferIndex_Intersections)]], device const float *environment [[buffer(8)]], texture2d_array<float> lut [[texture(15)]]
+#define RAY_KERNEL_ARGS SCENE_ARGS, instance_acceleration_structure acceleration [[buffer(5)]], device const RayTracingInstance *instances [[buffer(6)]], BOUNDARY_PROGRAMS, RayIntersections intersections [[buffer(BufferIndex_Intersections)]], device const float *environment [[buffer(8)]], texture2d_array<float> lut [[texture(15)]]
 #define RAY_HISTORY_ARGS texture2d<float, access::read> feedback [[texture(16)]], texture2d<float, access::read> history_geometry [[texture(17)]], texture2d<float, access::read> history_normal [[texture(18)]], texture2d<uint, access::read> history_material [[texture(19)]], device const RayMotionTransform *motion [[buffer(10)]]
 
 kernel void PbrOpaqueLayer(
@@ -547,7 +546,7 @@ kernel void PbrOpaqueLayer(
     // Skip caching surfaces with computed inputs to evaluate them at ray hits.
     if (EnablePatterns && BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[decoded.V.MaterialIndex].Program.Index != InvalidOffset) return;
     const Scene scene{bindless, view, theme, workspace};
-    const RayScene rays{acceleration, instances, intersections, environment, lut};
+    const RayScene rays{acceleration, instances, intersections, programs, environment, lut};
     PbrContext ctx{scene, decoded.V};
     ctx.SetSurface(decoded, 0u);
     ctx.Secondary = ctx.Opaque = true;
@@ -587,7 +586,7 @@ kernel void PbrRayDirect(
     device uint *work [[buffer(9)]],
     constant RayLightingPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    const RayScene rays{acceleration, instances, intersections, environment, lut};
+    const RayScene rays{acceleration, instances, intersections, programs, environment, lut};
     // Inside a medium, prepare glass once and compact the opaque primary pixels.
     const bool compact = EnableTransmission && RayCameraState(rays).Count != 0u;
     if (PreparePrimary && !compact) {
@@ -627,7 +626,7 @@ kernel void PbrRayDirect(
     const Scene scene{bindless, view, theme, workspace};
     if (PreparePrimary) {
         device const PBRMaterial &material = scene.Materials(view.MaterialSlot)[decoded.V.MaterialIndex];
-        if (!Transmissive(material)) {
+        if (!DeferredGlass(material)) {
             RayAppendPixel(work, pixel.y * visibility.get_width() + pixel.x, true);
             return;
         }
@@ -691,7 +690,7 @@ kernel void PbrRayGlassWeights(
     texture2d<float, access::write> glass_shape [[texture(21)]],
     constant RayLightingPushConstants &pc [[buffer(BufferIndex_PushConstants)]]
 ) {
-    const RayScene rays{acceleration, instances, intersections, environment, lut};
+    const RayScene rays{acceleration, instances, intersections, programs, environment, lut};
     if (RayCameraState(rays).Count != 0u || !RayGuideGlass(guide_image.read(pixel))) return;
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
     const Scene scene{bindless, view, theme, workspace};
@@ -719,7 +718,7 @@ kernel void PbrRaySpecial(
     const float4 guide = guide_image.read(pixel);
     if (guide.w >= 0) return;
     const Scene scene{bindless, view, theme, workspace};
-    const RayScene rays{acceleration, instances, intersections, environment, lut, feedback, history_geometry, history_normal, history_material, motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
+    const RayScene rays{acceleration, instances, intersections, programs, environment, lut, feedback, history_geometry, history_normal, history_material, motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
     const RayCameraPixel camera{pixel, pc.Visibility};
     const RayMediumState media = RayCameraState(rays);
@@ -752,7 +751,7 @@ kernel void PbrRayGenerate(
     const bool directional = HasDirectionalRays() && !RayGuideDeferred(guide);
     if (!RayGuideDeferred(guide) && (!directional || guide.w < 0)) return;
     const Scene scene{bindless, view, theme, workspace};
-    const RayScene rays{acceleration, instances, intersections, environment, lut};
+    const RayScene rays{acceleration, instances, intersections, programs, environment, lut};
     const auto decoded = DecodeVisibility(float2(pixel) + 0.5f, visibility, bindless, view, theme, workspace, pc.Visibility, ShadedUvSets);
     PbrContext ctx{scene, decoded.V};
     ctx.SetSurface(decoded, PixelPatternWord(view, decoded.Topology, pixel));
@@ -846,7 +845,7 @@ kernel void PbrRayShade(
     float hit_distance = active ? -1.0f : -2.0f;
     if (valid) {
         const Scene scene{bindless, view, theme, workspace};
-        RayScene rays{acceleration, instances, intersections, environment, lut, feedback, history_geometry, history_normal, history_material, motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
+        RayScene rays{acceleration, instances, intersections, programs, environment, lut, feedback, history_geometry, history_normal, history_material, motion, pc.HistoryValid, pc.ApplyMotion, pc.PreviousViewProj.Unpack(), pc.PreviousClipToWorld.Unpack()};
         if (EnableOpaqueReceiver) {
             rays.OpaqueRadiance = opaque_radiance;
             rays.OpaqueGeometry = opaque_geometry;
@@ -880,7 +879,7 @@ kernel void PbrRayShade(
             incoming = TraceRayRadiance(scene, rays, hit, ray.xyz, origin.w, glass ? nullptr : &camera_media, hit.Valid ? distance : INFINITY, nullptr, PatternResume ? PatternRingWord(view, listed) : 0u, nullptr, uint4(InvalidOffset), receiver);
         }
         incoming *= view.Exposure;
-        if (!glass) incoming *= RayMediumAttenuation(scene, camera_media, length(float3(view.CameraPosition) - position.xyz));
+        if (!glass) incoming *= RayMediumAttenuation(camera_media, length(float3(view.CameraPosition) - position.xyz));
     }
     const float count = pc.SingleSample ? 1.0f : float(max(view.RaySamples, 1u));
     const float3 previous = pc.StagedSample ? (lobe ? transmission.read(pixel).rgb : radiance_image.read(pixel).rgb) : float3(0);
