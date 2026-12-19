@@ -4,6 +4,26 @@
 
 #include "gpu/PBRMaterial.h"
 
+// Mesh defaults are shared. Each override belongs to one instance.
+template<class T>
+struct MeshMaterialCache {
+    explicit MeshMaterialCache(const MeshStore &meshes) : Defaults(meshes.Render().MeshRecords.Buffer.Count<MeshRecord>()) {}
+    T Get(const InstanceRecord &instance, auto &&evaluate) {
+        if (instance.MaterialOffset != InvalidOffset) return evaluate();
+        auto &entry = Defaults[instance.Mesh];
+        if (!entry) entry = evaluate();
+        return *entry;
+    }
+    std::vector<std::optional<T>> Defaults;
+};
+
+inline bool Traceable(const MeshStore &meshes, const MeshStore::Record &mesh) {
+    if (!mesh.TriangleCount && !(mesh.PointData.Count && meshes.Arenas().Vertices.Count(mesh.Vertices))) return false;
+    const auto flags = meshes.Arenas().Render.MeshRecords.Get({mesh.StoreId, 1u})[0].Display.Flags;
+    constexpr auto cage = uint32_t(MeshletInstanceFlag::OverlayOnly) | uint32_t(MeshletInstanceFlag::Surface);
+    return (flags & cage) != cage;
+}
+
 inline std::span<const uint32_t> InstancePrimitiveMaterials(const MeshStore &meshes, const GpuBuffers &buffers, Range assignments, uint32_t override_offset) {
     if (override_offset != InvalidOffset) return buffers.InstanceMaterials.Get({override_offset, assignments.Count});
     return meshes.Arenas().PrimitiveMaterials.Get(assignments);

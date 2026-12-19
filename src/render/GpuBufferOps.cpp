@@ -112,17 +112,15 @@ GpuBuffers::GpuBuffers(mtl::BufferContext &ctx, const mtl::Texture &eevee_lut)
       RayGeometry{MakeRayGeometryCache()} {}
 
 EeveeLut::EeveeLut(const mtl::Context &ctx) {
-    constexpr size_t size = 19u * 64u * 64u * 4u * sizeof(float);
-    std::vector<float> values(size / sizeof(float));
-    std::ifstream input(Paths::Res() / "eevee/utility.bin", std::ios::binary);
-    if (!input.read(reinterpret_cast<char *>(values.data()), size) || input.peek() != std::char_traits<char>::eof()) {
-        throw std::runtime_error("Invalid EEVEE utility table");
-    }
-    Texture = mtl::CreateTexture2DArray(ctx, MTL::PixelFormatRGBA16Float, {64, 64}, 19, MTL::TextureUsageShaderRead);
-    std::array<_Float16, 64 * 64 * 4> layer;
-    for (uint32_t z = 0; z < 19; ++z) {
-        for (size_t i = 0; i < layer.size(); ++i) layer[i] = _Float16(values[z * layer.size() + i]);
-        mtl::Upload(Texture, 0, std::as_bytes(std::span{layer}), 64 * 4 * sizeof(_Float16), z);
+    constexpr size_t Layer = 64 * 64 * 4 * sizeof(_Float16);
+    std::array<std::byte, Layer> slice;
+    std::ifstream input(Paths::Res() / "eevee/utility.bin", std::ios::binary | std::ios::ate);
+    if (input.tellg() != 3 * Layer) throw std::runtime_error("Invalid EEVEE utility table");
+    input.seekg(0);
+    Texture = mtl::CreateTexture2DArray(ctx, MTL::PixelFormatRGBA16Float, {64, 64}, 3, MTL::TextureUsageShaderRead);
+    for (uint32_t z = 0; z < 3; ++z) {
+        if (!input.read(reinterpret_cast<char *>(slice.data()), Layer)) throw std::runtime_error("Unable to read EEVEE utility table");
+        mtl::Upload(Texture, 0, slice, 64 * 4 * sizeof(_Float16), z);
     }
 }
 

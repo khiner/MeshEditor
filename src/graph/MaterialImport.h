@@ -31,6 +31,8 @@ struct ShadeNetwork;
 // Share images by file and reuse prefetched networks and headers.
 struct MaterialImport {
     std::string DocumentColorSpace;
+    // Per-material assignment of named UV readers shared by all placements.
+    std::map<std::string, std::map<std::string, uint32_t>, std::less<>> Texcoords;
     std::map<std::string, ImportedMaterial, std::less<>> Materials; // By Material prim path
     std::map<std::string, ImportedImage, std::less<>> Images; // By resolved file
     std::map<std::string, std::shared_ptr<const ShadeNetwork>, std::less<>> Networks; // By Material prim path
@@ -42,6 +44,7 @@ struct MaterialImport {
 const ImportedImage &ImportImage(state::Registry &, MaterialImport &, const std::string &file, const usd::HeldImage & = {});
 // Read material networks and prefetch their image headers.
 void ReadNetworks(MaterialImport &, std::span<const usd::Prim> materials);
+void AssignTextureSets(MaterialImport &, std::span<const std::vector<std::string_view>> bindings);
 // Reuse existing imports by Material prim and represent inputs exactly with record fields or op nodes.
 // Report unsupported inputs and unresolved textures as action warnings.
 std::expected<ImportedMaterial, std::string> ImportMaterial(state::Registry &, usd::Prim material, MaterialImport &);

@@ -32,9 +32,10 @@ enum class Type : uint8_t {
     Material,
     Bsdf,
     Edf,
+    Vdf,
     MultiOutput,
 };
-constexpr bool Distribution(Type type) { return type == Type::Bsdf || type == Type::Edf; }
+constexpr bool Distribution(Type type) { return type == Type::Bsdf || type == Type::Edf || type == Type::Vdf; }
 std::string_view Name(Type);
 // Return the 32-bit word count or zero for types without Metal values.
 uint32_t Words(Type);
@@ -54,12 +55,13 @@ struct Port {
     std::vector<Value> EnumValues;
     // An unconnected input reads this geometric property instead of `Default`.
     std::optional<uint32_t> DefaultGeomProp; // Index into Library::GeomProps
-    std::string UiName, Doc;
+    std::string UiName, Doc, UiFolder, Unit;
+    bool Advanced{};
     std::optional<Value> UiMin, UiMax, UiSoftMin, UiSoftMax;
 };
 
 struct Declaration {
-    std::string Name, Node, NodeGroup, Doc;
+    std::string Name, Node, NodeGroup, Doc, Version;
     std::vector<Port> Inputs, Outputs;
 };
 
@@ -143,6 +145,8 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
 
 // MaterialX's stdlib, cmlib, nprlib, pbrlib, bxdf and translation nodes with MeshEditor's own nodes, and any added folders, loaded on first use.
 const Library &Libraries();
+// Load the selected renderer entry points and their dependencies through the library's Metal translator.
+std::vector<uint32_t> LoadShaderFunctions(Library &, const std::filesystem::path &libraries, std::span<const std::string_view> functions);
 // Register extra folders before first use to load them after MeshEditor's nodes.
 void AddLibraryFolder(std::filesystem::path);
 
@@ -175,7 +179,7 @@ struct MaterialDocument {
     bool operator==(const MaterialDocument &) const = default;
 };
 // Additional named glTF properties outside gltf_pbr.
-inline constexpr std::array GltfExtensionInputs{TypedInput{"dispersion", Type::Float}, TypedInput{"diffuse_transmission", Type::Float}, TypedInput{"diffuse_transmission_color", Type::Color3}};
+inline constexpr std::array GltfExtensionInputs{TypedInput{"diffuse_transmission", Type::Float}, TypedInput{"diffuse_transmission_color", Type::Color3}};
 // Extra editable inputs for surface_unlit.
 inline constexpr std::array UnlitExtensionInputs{
     TypedInput{"alpha_cutoff", Type::Float},

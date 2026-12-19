@@ -118,7 +118,7 @@ inline float AreaTransmission(texture2d_array<float> table, const thread AreaEmi
     if (dot(R, R) == 0.0f) return 0.0f;
     const float nv = dot(-N, R);
     const float2 uv = float2(perceived, sqrt(saturate(1.0f - nv))) * (63.0f / 64.0f) + (0.5f / 64.0f);
-    const float4 p = table.sample(eevee_ltc::linear_sampler, uv, 18u, level(0));
+    const float4 p = table.sample(eevee_ltc::linear_sampler, uv, 2u, level(0));
     const float3x3 inverse(float3(p.x, 0, p.y), float3(0, 1, 0), float3(p.z, 0, p.w));
     const float3 frame_v = dot(-N, V) < -0.999999f ? -V : V;
     const eevee_ltc::LTCData data{inverse * transpose(eevee_ltc::from_incident_vector(-N, frame_v)), saturate((perceived - 0.15f) * 2.5f), eevee_ltc::LTCFormFactorType::OneSidedCosineSphereClipped};

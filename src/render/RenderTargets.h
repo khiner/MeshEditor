@@ -159,6 +159,8 @@ struct RenderTargets {
         uint32_t RaySamples;
         uint32_t Ring;
         uint32_t FragmentWords;
+        uint32_t Base{}, Capacity{}, Limit{};
+        bool Recorded{}, Overflowed{};
     };
     std::unique_ptr<PatternResourcesT> Patterns;
 

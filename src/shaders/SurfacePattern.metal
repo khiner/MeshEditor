@@ -1,7 +1,7 @@
 // Match lit-pass relaxed math for surface decoding while preserving Inf and NaN behavior.
 #pragma METAL fp math_mode(relaxed)
 #include "OpCall.metal"
-#include "SurfacePoint.metal"
+#include "RayPatternHits.h"
 #include "gpu/FragmentList.h"
 
 // Reserve once per nonempty SIMD group for pixels with computed material inputs.
@@ -34,21 +34,43 @@ kernel void SurfacePatternArguments(device uint *work [[buffer(BufferIndex_Patte
     work[2] = work[3] = 1u;
 }
 
+// Reserve one contiguous block per active SIMD group. Rays reuse the tail after each resume.
+inline device uint *PatternOutput(device const BindlessSet &b, constant SceneViewUBO &view, uint entry, uint count, bool ray) {
+    auto words = BindlessBufferMutable(uint, b, view.PatternWordSlot);
+    if (!view.PatternBase) return words + entry;
+    const uint rank = simd_prefix_exclusive_sum(count);
+    const uint total = simd_sum(count);
+    auto counters = reinterpret_cast<device atomic_uint *>(words);
+    uint start = 0;
+    if (simd_is_first()) start = atomic_fetch_add_explicit(counters + uint(ray), total, memory_order_relaxed);
+    start = simd_broadcast_first(start);
+    if (start > view.PatternCapacity || total > view.PatternCapacity - start) {
+        if (simd_is_first()) atomic_store_explicit(counters + 2, 1u, memory_order_relaxed);
+        words[entry] = 0;
+        return nullptr;
+    }
+    const auto address = view.PatternBase + start + rank;
+    words[entry] = address;
+    return words + address;
+}
+
 inline void CallSurfacePattern(uint id, uint2 pixel, uint word, OpPrograms programs, device const BindlessSet &bindless, constant SceneViewUBO &view, constant ViewportThemeUbo &theme, constant WorkspaceLights &workspace, VisibilityShadingPushConstants pc, uint needs = InvalidOffset) {
     const ResolvedVisibility resolved = ResolveVisibilityId(id, bindless, view, theme, workspace, pc);
     if (!resolved.Valid || (resolved.Draw.PointData.Slot == InvalidSlot && MeshletPrimitiveTopology(resolved.Meshlet) != uint(MeshPrimitiveTopology::Triangle))) return;
     const Scene scene{bindless, view, theme, workspace};
     MaterialPattern pattern = BindlessBuffer(MaterialPattern, bindless, view.PatternSlot)[SurfaceMaterialIndex(scene, resolved)];
     if (pattern.Program.Index == InvalidOffset) return;
+    auto out = PatternOutput(bindless, view, word, pattern.Words, false);
+    if (!out) return;
     if (needs != InvalidOffset) pattern.Program.Needs = needs;
     OpPoint p, neighbors[2];
     float2 texcoords[12];
     PatternPoint(p, bindless, view, pattern, neighbors, texcoords);
     PixelSurfacePoint(scene, resolved, float2(pixel) + 0.5f, pattern.Program.Needs, PatternAttributes(bindless, pattern, resolved.Instance.Mesh), p, neighbors, texcoords);
-    CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless, view.PatternWordSlot) + word);
+    CallPattern(programs, bindless, pattern, p, out);
 }
 
-constant uint PrimaryNeeds [[function_constant(0)]];
+constant uint PrimaryNeeds [[function_constant(PrimaryNeedsConstant)]];
 kernel void SurfacePatternDriver(
     uint thread_id [[thread_position_in_grid]],
     texture2d<uint, access::read> visibility [[texture(0)]],
@@ -95,7 +117,11 @@ kernel void SurfacePatternUnderList(
 }
 
 // Writes the dispatch arguments of the ray samples a hit kernel listed, and clears the list for the next hit kernel.
-kernel void SurfacePatternHitArguments(device uint *hits [[buffer(BufferIndex_PatternHits)]]) {
+kernel void SurfacePatternHitArguments(SCENE_ARGS, device uint *hits [[buffer(BufferIndex_PatternHits)]]) {
+    if (view.PatternBase) {
+        auto words = BindlessBufferMutable(uint, bindless, view.PatternWordSlot);
+        words[1] = words[0];
+    }
     const uint count = hits[0];
     hits[PatternHitsListed] = count;
     hits[1] = (count + 63u) / 64u;
@@ -123,7 +149,9 @@ kernel void SurfacePatternHitDriver(
     OpPoint p, neighbors[2];
     float2 texcoords[12];
     PatternPoint(p, bindless, view, pattern, neighbors, texcoords);
+    auto out = PatternOutput(bindless, view, PatternRingWord(view, listed), pattern.Words, true);
+    if (!out) return;
     const uint mesh = scene.InstanceRecords(view.InstanceRecordSlot)[instances[hit.x].InstanceSlot].Mesh;
     HitSurfacePoint(scene, geometry, hit, sample.OriginFootprint.w, pattern.Program.Needs, PatternAttributes(bindless, pattern, mesh), p, neighbors, texcoords);
-    CallPattern(programs, bindless, pattern, p, BindlessBufferMutable(uint, bindless, view.PatternWordSlot) + PatternRingWord(view, listed));
+    CallPattern(programs, bindless, pattern, p, out);
 }

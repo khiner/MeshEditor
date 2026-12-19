@@ -162,17 +162,17 @@ Drivers &GetDrivers(state::Registry &r) {
     return r.Resources.get<mtl::Gpu>().emplace<Drivers>(add(MeshPass::OpElements), add(MeshPass::OpMasks), add(MeshPass::OpPositions), add(MeshPass::OpPoint), programs, pipelines);
 }
 
+OpAttributeRef AttributeRef(const MeshStore &meshes, Domain domain, uint32_t attribute) {
+    if (attribute == InvalidOffset) return {};
+    const auto held = DomainOf(meshes.GetAttribute(attribute).Domain);
+    if (held == StoringDomain(domain)) return {meshes.AttributeRef(attribute), Weighted(domain) ? OpElement::Corners : OpElement::Own};
+    if (!Through(held, domain)) return {};
+    const auto element = held == Domain::Vertex ? (Weighted(domain) ? OpElement::Vertices : OpElement::Vertex) : OpElement::Face;
+    return {meshes.AttributeRef(attribute), element};
+}
+
 std::vector<OpAttributeRef> AttributeTable(const MeshStore &meshes, Domain domain, std::span<const uint32_t> attributes) {
-    std::vector<OpAttributeRef> table;
-    const bool weighted = Weighted(domain);
-    for (const auto attribute : attributes) {
-        const auto held = attribute == InvalidOffset ? StoringDomain(domain) : DomainOf(meshes.GetAttribute(attribute).Domain);
-        const auto element = held == StoringDomain(domain) ? (weighted ? OpElement::Corners : OpElement::Own) : !Through(held, domain) ? std::optional<OpElement>{} :
-            held == Domain::Vertex                                                                                                     ? (weighted ? OpElement::Vertices : OpElement::Vertex) :
-                                                                                                                                         OpElement::Face;
-        table.push_back(attribute != InvalidOffset && element ? OpAttributeRef{meshes.AttributeRef(attribute), *element} : OpAttributeRef{});
-    }
-    return table;
+    return attributes | std::views::transform([&](uint32_t a) { return AttributeRef(meshes, domain, a); }) | std::ranges::to<std::vector>();
 }
 
 void RecordElements(mtl::ComputeChain &chain, const Drivers &drivers, const MeshStore &meshes, uint32_t id, Domain domain, const Compiled &compiled, SlotOffset values, std::span<const OpAttributeRef> attributes, std::span<const OpImageTexture> images, std::span<const NamedAttributeRef> outputs, float frame, float time) {

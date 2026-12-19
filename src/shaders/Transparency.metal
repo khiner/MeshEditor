@@ -27,10 +27,10 @@ inline float4 CompositeTransparency(TransparencyValues values, float4 under, thr
     transmittance = exp(-float(values.Tail.a));
     const float tail_alpha = 1.0f - transmittance;
     float4 color = under;
-    if (values.Tail.a > 0.0f) color = float4(float3(values.Tail.rgb) * tail_alpha, tail_alpha) + transmittance * color;
+    color = float4(float3(values.Tail.rgb) * (values.Tail.a > 0.h ? tail_alpha / float(values.Tail.a) : 1.f), tail_alpha) + transmittance * color;
     for (uint i = TransparencyLayers; i > 0u; --i) {
         const float4 layer = float4(values.Colors[i - 1u]);
-        if (layer.a > 0.0f) {
+        if (isfinite(values.Depths[i - 1u])) {
             color = layer + (1.0f - layer.a) * color;
             transmittance *= 1.0f - layer.a;
         }
@@ -59,13 +59,10 @@ inline TransparencyStore StoreTransparencyLayer(TransparencyValues values, half4
     }
     if (isfinite(depth)) {
         const float alpha = float(incoming.a);
-        if (alpha > 0.0f) {
-            // Use optical density for color weighting and transmittance to fit Metal's 64-byte sample limit.
-            const float weight = -log(max(1.0f - alpha, 1e-6f));
-            const float total = float(values.Tail.a) + weight;
-            const float3 mean = mix(float3(values.Tail.rgb), float3(incoming.rgb) / alpha, weight / total);
-            values.Tail = half4(float4(mean, min(total, 65504.0f)));
-        }
+        // Accumulate radiance times optical density. The weight/alpha limit at zero is one.
+        const float weight = -log(max(1.f - alpha, 1e-6f));
+        const float scale = alpha > 0.f ? weight / alpha : 1.f;
+        values.Tail = half4(float4(values.Tail) + float4(float3(incoming.rgb) * scale, weight));
     }
     return {values};
 }

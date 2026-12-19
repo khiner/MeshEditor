@@ -1,6 +1,5 @@
 #pragma once
 #include "OpCall.metal"
-#include "RayPatternHits.h"
 #include "VisibilityDecode.metal"
 #include "gpu/MaterialPattern.h"
 #include "gpu/OpPoint.h"
@@ -25,10 +24,9 @@ inline void PatternPoint(thread OpPoint &p, device const BindlessSet &b, constan
     p.SurfaceTexcoords = texcoords;
     p.Neighbors = neighbors;
 }
-inline void CallPattern(OpPrograms programs, device const BindlessSet &b, MaterialPattern pattern, const thread OpPoint &p, device uint *words) {
-    uint out[OpMaxOutputWords];
-    OpRun(programs, b, pattern.Program, p, out);
-    for (uint c = 0u; c < pattern.Words; ++c) words[c] = out[c];
+inline void CallPattern(OpPrograms programs, device const BindlessSet &b, MaterialPattern pattern, thread OpPoint &p, device uint *words) {
+    p.SurfaceOutput = words;
+    OpRun(programs, b, pattern.Program, p, nullptr);
 }
 // Offset selected texture sets by one derivative along axis for each neighbor.
 inline void NeighborTexcoords(thread OpPoint &neighbor, const thread float2 *texcoords, uint axis, uint sets, uint needs) {
@@ -143,51 +141,3 @@ inline void PixelSurfacePoint(const thread Scene &scene, const thread ResolvedVi
 // Evaluate fields selected by needs in object space at the hit instance, primitive and barycentric coordinates.
 // Offset texture neighbors by one ray footprint along the surface derivatives for filtering.
 // `texcoords` takes each set's coordinates with V down, then their derivatives toward each neighbor.
-// Include weighted corners for named attribute reads.
-inline void HitSurfacePoint(const thread Scene &scene, const thread RayGeometry &geometry, uint4 hit, float ray_footprint, uint needs, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
-    if (!(needs & (OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsColor | OpNeedsTexcoords)) && !attributes) return;
-    const RayTriangle triangle = ResolveRayTriangle(scene, geometry, hit.x, hit.y);
-    const DrawData draw = triangle.Draw;
-    p.World = BindlessBuffer(Affine, scene.B, scene.View.ModelSlot) + draw.FirstInstance;
-    const float2 barycentric = as_type<float2>(hit.zw);
-    if (draw.PointData.Slot != InvalidSlot) {
-        const auto surface = RayPointSurface(scene, triangle, barycentric);
-        ParticleFields(scene, draw, triangle.Triangle, barycentric.x, surface.V.WorldPosition, surface.V.WorldNormal, surface.V.VertexColor, attributes, p, neighbors);
-        return;
-    }
-    SurfaceCorners corners;
-    uint3 corner_ids, vertex_ids;
-    for (uint c = 0u; c < 3u; ++c) {
-        const uint corner = TriangleCornerHandle(scene.B, draw.TriangleSlot, draw.Connectivity, triangle.Triangle, c), vertex_id = scene.CornerVertex(draw, corner);
-        corner_ids[c] = corner;
-        vertex_ids[c] = vertex_id;
-        if (needs & OpNeedsPosition) corners.Position[c] = scene.GetLocalPosition(draw, vertex_id);
-        if (needs & OpNeedsNormal) corners.Normal[c] = CornerNormal(scene, draw, corner, vertex_id, scene.CornerFace(draw, corner), false, float3(0.0f));
-        if (needs & OpNeedsTangent) corners.Tangent[c] = draw.CornerTangent.Slot != InvalidSlot ? scene.CornerTangent(draw.CornerTangent, corner) : float4(0.0f);
-        if (needs & OpNeedsColor) corners.Color[c] = draw.CornerColor.Slot != InvalidSlot ? scene.CornerColor(draw.CornerColor, corner) : float4(1.0f);
-    }
-    SurfaceFields(corners, needs, float3(1.0f - barycentric.x - barycentric.y, barycentric), p);
-    if (attributes) SurfaceElements(p, scene.B, attributes, corner_ids, vertex_ids, scene.CornerFace(draw, corner_ids[0]), float3(1.0f - barycentric.x - barycentric.y, barycentric));
-    if (!(needs & (OpNeedsTexcoords | OpNeedsNeighbors))) return;
-    // Sample material textures with the decoded surface coordinates and derivatives.
-    const DecodedSurface surface = DecodeRaySurface(scene, geometry, hit.x, hit.y, barycentric);
-    const float footprint = HitFootprint(surface, ray_footprint);
-    const float2 sets[4]{surface.V.TexCoord0, surface.V.TexCoord1, surface.V.TexCoord2, surface.V.TexCoord3};
-    for (uint s = 0u; s < 4u && (needs & OpNeedsTexcoords); ++s) {
-        texcoords[s] = sets[s];
-        texcoords[4u + s] = surface.UvDx[s] * footprint;
-        texcoords[8u + s] = surface.UvDy[s] * footprint;
-        p.Texcoords[s] = float2(sets[s].x, 1.0f - sets[s].y);
-    }
-    if (!(needs & OpNeedsNeighbors)) return;
-    for (uint axis = 0u; axis < 2u; ++axis) {
-        thread OpPoint &neighbor = neighbors[axis];
-        neighbor = p;
-        if (needs & OpNeedsPosition) neighbor.Position = p.Position + (corners.Position[axis + 1u] - corners.Position[0]) * footprint;
-        if (attributes) {
-            neighbor.Weights[0] -= footprint;
-            neighbor.Weights[axis + 1u] += footprint;
-        }
-        NeighborTexcoords(neighbor, texcoords, axis, 0xFu, needs);
-    }
-}

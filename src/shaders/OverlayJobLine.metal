@@ -25,7 +25,7 @@ struct ExtrasLineVertex {
 };
 
 inline float3 CirclePoint(uint segment, uint end, uint segments, float radius, float z) {
-    const float angle = 2.0f * Pi * float(segment + end) / float(segments);
+    const float angle = 2.0f * M_PI_F * float(segment + end) / float(segments);
     return float3(radius * cos(angle), radius * sin(angle), z);
 }
 
@@ -44,7 +44,7 @@ inline ExtrasLineVertex LightHaloVertex(uint line, uint end) {
 
 inline float3 ColliderCapPoint(uint line, uint end) {
     if (line < ColliderCircleSegments) {
-        const float angle = 2.0f * Pi * float(line + end) / float(ColliderCircleSegments);
+        const float angle = 2.0f * M_PI_F * float(line + end) / float(ColliderCircleSegments);
         return float3(cos(angle), 0.0f, sin(angle));
     }
     const uint arc = (line - ColliderCircleSegments) / ColliderArcSegments;
@@ -57,7 +57,7 @@ inline float3 ColliderCapPoint(uint line, uint end) {
 }
 
 inline float3 ColliderRingPoint(uint segment, uint end, float radius, float height) {
-    const float angle = 2.0f * Pi * float(segment + end) / float(ColliderCircleSegments);
+    const float angle = 2.0f * M_PI_F * float(segment + end) / float(ColliderCircleSegments);
     return float3(cos(angle) * radius, height, sin(angle) * radius);
 }
 
@@ -70,7 +70,7 @@ inline float3 ColliderWirePoint(OverlayJob job, uint line, uint end) {
     }
     if (job.ExtrasKind == ExtrasLineKind::ColliderSphere) {
         const uint circle = line / ColliderCircleSegments;
-        const float angle = 2.0f * Pi * float(line % ColliderCircleSegments + end) / float(ColliderCircleSegments);
+        const float angle = 2.0f * M_PI_F * float(line % ColliderCircleSegments + end) / float(ColliderCircleSegments);
         const float c = cos(angle) * params.x, s = sin(angle) * params.x;
         return circle == 0u ? float3(c, s, 0) : circle == 1u ? float3(c, 0, s) :
                                                                float3(0, c, s);
@@ -170,7 +170,7 @@ inline ExtrasLineVertex ExtrasLineVertexAt(OverlayJob job, uint line, uint end, 
         if (local < ray_count * 2u) {
             const uint ray = local / 2u;
             const bool outer = (local % 2u) == 1u;
-            const float angle = 2.0f * Pi * float(ray) / float(ray_count);
+            const float angle = 2.0f * M_PI_F * float(ray) / float(ray_count);
             const float2 dir = float2(cos(angle), sin(angle));
             const float distance = outer ? (end == 0u ? 18.0f : 20.0f) : (end == 0u ? 14.0f : 16.0f);
             return {float3(dir * distance, 0.0f), VCLASS_SCREENSPACE};
@@ -184,7 +184,7 @@ inline ExtrasLineVertex ExtrasLineVertexAt(OverlayJob job, uint line, uint end, 
         local -= inner_lines;
         if (local < SpotConeSegments) {
             if (end == 0u) return {float3(0), VCLASS_NONE};
-            const float angle = 2.0f * Pi * float(local) / float(SpotConeSegments);
+            const float angle = 2.0f * M_PI_F * float(local) / float(SpotConeSegments);
             return {float3(outer_radius * cos(angle), outer_radius * sin(angle), -SpotConeDepth), VCLASS_SPOT_CONE};
         }
         local -= SpotConeSegments;

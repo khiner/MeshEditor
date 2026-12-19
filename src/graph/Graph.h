@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/InteractionMode.h"
+#include "gpu/SurfaceInputs.h"
 #include "graph/InlineSelection.h"
 #include "graph/ItemGraph.h"
 
@@ -265,7 +266,7 @@ template<> inline constexpr auto ObjectInput<ObjectInfo> = &ObjectInfo::Object;
 template<> inline constexpr auto ObjectInput<Boolean> = &Boolean::Space;
 template<> inline constexpr auto ObjectInput<InstanceOnPoints> = &InstanceOnPoints::Subgraph;
 
-using DataTypes = uint16_t;
+using DataTypes = uint32_t;
 constexpr DataTypes TypeBit(DataType type) { return DataTypes(1u << uint32_t(type)); }
 inline constexpr DataTypes NumericTypes = TypeBit(DataType::Float) | TypeBit(DataType::Vec2) | TypeBit(DataType::Vec3) | TypeBit(DataType::Vec4) | TypeBit(DataType::Color3) | TypeBit(DataType::Color4) | TypeBit(DataType::Int) | TypeBit(DataType::Bool);
 inline constexpr DataTypes MatrixTypes = TypeBit(DataType::Matrix33) | TypeBit(DataType::Matrix44);
@@ -287,6 +288,7 @@ constexpr AttributeType StorageOf(DataType type) {
         case DataType::Instances:
         case DataType::Image:
         case DataType::Bsdf:
+        case DataType::Vdf:
         case DataType::Edf:
         case DataType::Reference: break;
     }
@@ -417,30 +419,11 @@ inline constexpr Socket RealizeSockets[]{{Instances, In, Single, true}, {Geometr
 // Broadcast a scalar to all color components and copy color components to normals.
 inline constexpr DataTypes Color3{Float | Vec3 | TypeBit(DataType::Color3)}, Normal3{Vec3 | TypeBit(DataType::Color3)};
 inline constexpr Socket SurfaceSockets[]{
-    {Color3, In, Varying, false, "base_color"},
-    {Float, In, Varying, false, "metallic"},
-    {Float, In, Varying, false, "roughness"},
-    {Normal3, In, Varying, false, "normal"},
-    {Float, In, Varying, false, "occlusion"},
-    {Float, In, Varying, false, "specular"},
-    {Color3, In, Varying, false, "specular_color"},
-    {Float, In, Varying, false, "alpha"},
-    {Float, In, Varying, false, "iridescence"},
-    {Float, In, Varying, false, "iridescence_thickness"},
-    {Color3, In, Varying, false, "sheen_color"},
-    {Float, In, Varying, false, "sheen_roughness"},
-    {Float, In, Varying, false, "clearcoat"},
-    {Float, In, Varying, false, "clearcoat_roughness"},
-    {Normal3, In, Varying, false, "clearcoat_normal"},
-    {Color3, In, Varying, false, "emissive"},
-    {Float, In, Varying, false, "thickness"},
-    {Float, In, Varying, false, "anisotropy_strength"},
-    {Float, In, Varying, false, "anisotropy_rotation"},
-    {Float, In, Varying, false, "subsurface_weight"},
-    {Color3, In, Varying, false, "subsurface_color"},
-    {Color3, In, Varying, false, "coat_color"},
-    {Float, In, Varying, false, "ior"},
-    {TypeBit(DataType::Bsdf), In, Varying, false, "bsdf"},
+#define SURFACE_INPUT(id, shape, gltf, open, usd, ...) {shape, In, Varying, false, sizeof(gltf) > 1 ? gltf : sizeof(open) > 1 ? open : \
+                                                                                                                                usd},
+    SURFACE_INPUTS(SURFACE_INPUT)
+#undef SURFACE_INPUT
+        {TypeBit(DataType::Bsdf), In, Varying, false, "bsdf"},
     {TypeBit(DataType::Edf), In, Varying, false, "edf"},
 };
 inline constexpr uint16_t BsdfSocket = std::size(SurfaceSockets) - 2u, EdfSocket = BsdfSocket + 1u;
@@ -552,7 +535,7 @@ template<> inline constexpr KindSpec Kind<ObjectInfo>{.Sockets = detail::SourceS
 // Subgraphs define the sockets of op and subgraph nodes.
 template<> inline constexpr KindSpec Kind<SubgraphNode>{.Sockets = {}, .Help = "Uses a subgraph, whose ports are its inputs and outputs"};
 template<> inline constexpr KindSpec Kind<Op>{.Sockets = {}, .Group = KindGroup::Math, .Added = false, .Help = "Evaluates a MaterialX node on its inputs"};
-template<> inline constexpr KindSpec Kind<Surface>{.Sockets = detail::SurfaceSockets, .Added = false, .Help = "Computes the material's linked inputs at each surface point, and the material's own values set the rest. Transmission, and alpha in alpha masks and shadows, always take the material's values, since they decide visibility before the graph runs."};
+template<> inline constexpr KindSpec Kind<Surface>{.Sockets = detail::SurfaceSockets, .Added = false, .Help = "Computes the material's linked inputs at each surface point, and the material's own values set the rest. Linked values override the corresponding controls."};
 
 namespace detail {
 template<typename F> constexpr DataTypes TypesOf() {
@@ -1125,7 +1108,6 @@ enum class NodeFault : uint8_t {
     Unresolved, // No matching declaration for these input types
     NoValue, // An op node's output is a string, filename, shader or material
     Unavailable, // Unavailable data on the consumer domain
-    Distribution,
     Coordinates, // A filter's input field reads more than one set of texture coordinates
     Ambiguous, // Ambiguous source across multiple domains
     Unstored, // Missing attribute storage type on the consumer domain
@@ -1259,9 +1241,8 @@ template<typename... T> void Drop(auto &r, std::span<const state::Entity> path) 
 }
 struct StagedNode {}; // Preview node editable by subsequent steps
 
-// Word ranges distinguish op literals, declaration defaults, port constants, nested literals and field defaults.
+// Word ranges distinguish op literals, port constants, nested literals and field defaults.
 enum class OpSlotKind : uint8_t { Literal,
-                                  Default,
                                   Constant,
                                   Copy,
                                   Read };

@@ -78,19 +78,29 @@ NS::SharedPtr<MTL::VisibleFunctionTable> NewTable(MTL::RenderPipelineState *stat
 template<typename P> void Link(const Driver<P> &driver) {
     const auto &registry = driver.Registry;
     const AutoreleaseScope pool;
+    auto pipeline = driver.Make(registry.Binaries());
+    auto table = registry.Table(pipeline.PipelineState.get());
+    driver.Current = std::make_shared<const typename Driver<P>::Linked>(std::move(pipeline), std::move(table));
+}
+Resident<MTL::VisibleFunctionTable> MakeTable(const ProgramRegistry &registry, auto *state) {
     const auto count = uint32_t(registry.Functions.size());
-    std::vector<const NS::Object *> functions;
-    for (const auto &function : registry.Functions) functions.push_back(function.get());
-    auto pipeline = driver.Make(count ? NS::Array::array(functions.data(), functions.size()) : nullptr);
     const auto descriptor = NS::TransferPtr(MTL::VisibleFunctionTableDescriptor::alloc()->init());
     descriptor->setFunctionCount(std::max(count, 1u));
-    auto table = NewTable(pipeline.PipelineState.get(), descriptor.get());
+    auto table = NewTable(state, descriptor.get());
     std::vector<const MTL::FunctionHandle *> handles;
-    for (const auto &function : registry.Functions) handles.push_back(Handle(pipeline.PipelineState.get(), function.get()));
+    for (const auto &function : registry.Functions) handles.push_back(Handle(state, function.get()));
     table->setFunctions(handles.data(), NS::Range{0u, count});
-    driver.Current = std::make_shared<const typename Driver<P>::Linked>(std::move(pipeline), Resident{registry.Ctx, std::move(table)});
+    return {registry.Ctx, std::move(table)};
 }
 } // namespace
+
+NS::Array *ProgramRegistry::Binaries() const {
+    std::vector<const NS::Object *> functions;
+    for (const auto &function : Functions) functions.push_back(function.get());
+    return functions.empty() ? nullptr : NS::Array::array(functions.data(), functions.size());
+}
+Resident<MTL::VisibleFunctionTable> ProgramRegistry::Table(MTL::ComputePipelineState *state) const { return MakeTable(*this, state); }
+Resident<MTL::VisibleFunctionTable> ProgramRegistry::Table(MTL::RenderPipelineState *state) const { return MakeTable(*this, state); }
 
 ProgramRegistry::ProgramRegistry(const Context &ctx, std::optional<MTL::MathMode> math_mode) : Ctx(ctx), MathMode(math_mode) {
     const AutoreleaseScope pool;

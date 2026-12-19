@@ -1,48 +1,12 @@
 /* SPDX-FileCopyrightText: 2017-2026 Blender Authors
  * SPDX-License-Identifier: GPL-2.0-or-later
- * Metal port of Blender 222853b0d7e: eevee_bxdf_microfacet, eevee_bxdf_lut_lib,
- * eevee_nodetree_lib::bsdf_lut, eevee_ray_generate and eevee_thickness_lib.
+ * Metal port of Blender 222853b0d7e: eevee_bxdf_microfacet, eevee_ray_generate and eevee_thickness_lib.
  */
 #pragma once
 #include "EeveeMicrofacet.h"
 #include "RayTracing.h"
 namespace eevee_glass {
 inline float square(float x) { return x * x; }
-inline float4 lut2(texture2d_array<float> table, float2 uv, uint layer) {
-    constexpr sampler linear_sampler(coord::normalized, address::clamp_to_edge, filter::linear);
-    return table.sample(linear_sampler, uv * (63.0f / 64.0f) + (0.5f / 64.0f), layer, level(0));
-}
-inline float4 lut3(texture2d_array<float> table, float2 uv, float roughness) {
-    const float z = saturate(roughness) * 16.0f;
-    return mix(lut2(table, uv, 2u + min(uint(z), 15u)), lut2(table, uv, 2u + min(uint(z) + 1u, 15u)), fract(z));
-}
-inline float reflection_f90(float ior) { return ior >= 1.0f ? saturate(2.33f / 0.33f * (ior - 1.0f) / (ior + 1.0f)) : 1.0f; }
-inline void weights(texture2d_array<float> table, float nv, float roughness, float ior, float3 tint, float3 f0_color, float3 f90, thread float3 &reflection, thread float3 &transmission) {
-    // With equal refractive indices only film reflection contributes and transmission preserves direction.
-    if (ior == 1.0f) {
-        const float2 terms = lut2(table, float2(roughness, sqrt(saturate(1.0f - nv))), 1u).xy;
-        reflection = f0_color * terms.x + f90 * terms.y;
-        transmission = (1.0f - reflection) * tint;
-        return;
-    }
-    const float f0 = (ior - 1.0f) / (ior + 1.0f);
-    float3 data;
-    if (ior > 1.0f) {
-        data.xy = lut2(table, float2(roughness, sqrt(saturate(1.0f - nv))), 1u).xy;
-        data.z = lut3(table, float2(sqrt(f0), sqrt(saturate(1.0f - nv))), roughness).w;
-    } else {
-        const float critical = sqrt(1.0f - ior * ior), delta = nv - critical;
-        const float y = delta / (delta > 0.0f ? 1.0f - critical : critical);
-        data = lut3(table, float2(ior * ior, 0.5f * y + 0.5f), roughness).xyz;
-    }
-    reflection = f0_color * data.x + f90 * data.y;
-    transmission = (1.0f - f0_color) * data.z * tint;
-    const float ess = f0 * f0 * data.x + data.y + (1.0f - f0 * f0) * data.z;
-    const float3 average = all(tint == float3(0)) ? f0_color + (f90 - f0_color) / 21.0f : tint;
-    const float3 compensation = 1.0f / (1.0f - (1.0f - ess) * average);
-    reflection *= compensation;
-    transmission *= compensation;
-}
 inline float apparent_roughness(float roughness, float ior) {
     return roughness * sqrt(ior > 1.0f ? 1.0f - 1.0f / ior : saturate(1.0f - ior) * 0.64f);
 }
@@ -52,10 +16,11 @@ inline float3 dominant_transmission(float3 n, float3 v, float ior, float roughne
 }
 struct Closure {
     float3 N, V, Position, Reflection, Transmission;
-    float Roughness, Ior, Thickness, Fraction;
+    float Roughness, Ior, Thickness;
+    float3 direction() const { return dominant_transmission(N, V, Ior, apparent_roughness(Roughness, Ior)); }
     void amend(thread float3 &n, thread float3 &v, thread float3 &origin) const {
         if (Thickness == 0.0f) return;
-        const float3 l = dominant_transmission(N, V, Ior, apparent_roughness(Roughness, Ior));
+        const float3 l = direction();
         const auto hit = eevee_microfacet::Thickness{Thickness}.shape_intersect(N, l);
         n = -hit.hit_N;
         origin += hit.hit_P;
@@ -63,7 +28,7 @@ struct Closure {
     }
     float transmission_distance() const {
         if (Thickness == 0.0f) return 0.0f;
-        const float3 l = dominant_transmission(N, V, Ior, apparent_roughness(Roughness, Ior));
+        const float3 l = direction();
         const float cosine = dot(l, -N);
         return Thickness > 0.0f ? cosine * Thickness : -Thickness / cosine;
     }

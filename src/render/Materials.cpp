@@ -1,36 +1,75 @@
+#include "gpu/MaterialPattern.h"
 #include "gpu/PbrFeature.h"
+#include "materialx/Surface.h"
 #include "mesh/MeshStore.h"
 #include "render/GpuBuffers.h"
 #include "render/MaterialComponents.h"
 #include "render/MaterialTextureSchema.h"
 #include "state/Registry.h"
-
+#include <bit>
 #include <cmath>
 #include <format>
 
-uint32_t PbrFeaturesOf(const PBRMaterial &mat) {
-    PbrFeatureMask mask{0};
-    if (mat.Transmission.Factor > 0.f || mat.Transmission.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::Transmission;
-    if (mat.Clearcoat.Factor > 0.f || mat.Clearcoat.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::Clearcoat;
+std::string_view SurfaceInputName(PbrInput input, SurfaceModel model) { return mx::SurfaceInputs[size_t(input)].Names[size_t(model)]; }
+
+const mx::Declaration &SurfaceDeclaration(SurfaceModel model) {
+    const auto &lib = mx::Libraries();
+    return lib.Declarations[mx::NodeDeclarations(lib, mx::SurfaceShaders[size_t(model)]).front()];
+}
+
+const mx::Port *SurfacePort(SurfaceModel model, PbrInput input) {
+    static const std::array extensions{
+        mx::Port{.Name = std::string{mx::GltfExtensionInputs[0].Name}, .Type = mx::Type::Float, .UiName = "Weight", .UiFolder = "Diffuse transmission"},
+        mx::Port{.Name = std::string{mx::GltfExtensionInputs[1].Name}, .Type = mx::Type::Color3, .UiName = "Color", .UiFolder = "Diffuse transmission"},
+    };
+    static const auto ports = [] {
+        std::array<std::array<const mx::Port *, size_t(PbrInput::Count)>, mx::SurfaceShaders.size()> result{};
+        for (size_t m = 0; m < result.size(); ++m) {
+            const auto &d = SurfaceDeclaration(SurfaceModel(m));
+            for (size_t i = 0; i < result[m].size(); ++i) {
+                const auto name = SurfaceInputName(PbrInput(i), SurfaceModel(m));
+                if (name.empty()) continue;
+                const auto port = mx::PortOf(d, name);
+                if (port < d.Inputs.size()) result[m][i] = &d.Inputs[port];
+                else if (auto it = std::ranges::find(extensions, name, &mx::Port::Name); it != extensions.end()) result[m][i] = &*it;
+                if (!result[m][i] || result[m][i]->Type != mx::SurfaceInputs[i].Type) throw std::runtime_error(std::format("Unexpected surface input {}.{}", d.Node, name));
+            }
+        }
+        return result;
+    }();
+    return ports[size_t(model)][size_t(input)];
+}
+
+PbrFeatureMask PbrFeaturesOf(const PBRMaterial &mat, uint64_t connections) {
+    if (connections & FusedBase) return FeatureBit(PbrFeature::LayeredBase);
+    if (connections & DistributionInputs) return FeatureBit(PbrFeature::MaterialXSurface);
+    if (UnlitSurface(mat)) return 0;
+    // A connected input can activate its lobe even when the stored weight is zero.
+    const auto linked = [&](PbrInput input) { return (connections & PbrInputBit(input)) != 0; };
+    PbrFeatureMask mask{};
+    if (mat.Clearcoat.Factor > 0.f || linked(PbrInput::Clearcoat)) mask |= PbrFeature::Clearcoat;
+    if (mat.Model == SurfaceModel::UsdPreview) return mask | PbrFeature::UsdPreview;
+    if (Transmissive(mat) || linked(PbrInput::Transmission)) mask |= PbrFeature::Transmission;
+    if (mat.Iridescence.Factor > 0.f || linked(PbrInput::Iridescence)) mask |= PbrFeature::Iridescence;
+    if (mat.Anisotropy.Strength != 0.f || mat.OpenPbr.CoatAnisotropy != 0.f || linked(PbrInput::AnisotropyStrength)) mask |= PbrFeature::Anisotropy;
     if (mat.Model == SurfaceModel::OpenPbr) {
         mask |= PbrFeature::OpenPbr;
-        if (mat.OpenPbr.SubsurfaceWeight > 0.f && mat.Volume.ThicknessFactor == 0.f) mask |= PbrFeature::DiffuseTrans;
-        if (mat.OpenPbr.DiffuseRoughness > 0.f) mask |= PbrFeature::DiffuseRoughness;
-        // The metal's edge tint is the specular color times the specular weight.
-        const bool metal = mat.MetallicFactor > 0.f, tinted = mat.Specular.ColorFactor != vec3{1.f} || mat.Specular.ColorTexture.Slot != InvalidSlot || mat.Specular.Factor != 1.f || mat.Specular.Texture.Texture.Slot != InvalidSlot;
+        if (linked(PbrInput::CoatAnisotropy)) mask |= PbrFeature::Anisotropy;
+        if (mat.OpenPbr.SubsurfaceWeight > 0.f || mat.OpenPbr.TransmissionScatter != vec3{} || linked(PbrInput::SubsurfaceWeight) || linked(PbrInput::Scatter)) mask |= PbrFeature::DiffuseTrans;
+        if (mat.OpenPbr.DiffuseRoughness > 0.f || linked(PbrInput::DiffuseRoughness)) mask |= PbrFeature::DiffuseRoughness;
+        const bool metal = mat.MetallicFactor > 0.f || linked(PbrInput::Metallic);
+        const bool tinted = mat.Specular.ColorFactor != vec3{1.f} || mat.Specular.ColorTexture.Slot != InvalidSlot || mat.Specular.Factor != 1.f || mat.Specular.Texture.Texture.Slot != InvalidSlot || linked(PbrInput::Specular) || linked(PbrInput::SpecularColor);
         if (metal && tinted) mask |= PbrFeature::MetalTint;
-        if (mat.OpenPbr.FuzzWeight > 0.f) mask |= PbrFeature::Fuzz;
+        if (mat.OpenPbr.FuzzWeight > 0.f || linked(PbrInput::FuzzWeight)) mask |= PbrFeature::Fuzz;
     } else {
-        if (mat.DiffuseTransmission.Factor > 0.f || mat.DiffuseTransmission.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::DiffuseTrans;
-        if (mat.Sheen.RoughnessFactor > 0.f || mat.Sheen.ColorTexture.Slot != InvalidSlot) mask |= PbrFeature::Sheen;
+        if (mat.DiffuseTransmission.Factor > 0.f || linked(PbrInput::DiffuseTransmission)) mask |= PbrFeature::DiffuseTrans;
+        if (mat.Sheen.ColorFactor != vec3{} || linked(PbrInput::SheenColor)) mask |= PbrFeature::Sheen;
     }
-    if (mat.Anisotropy.Strength != 0.f || mat.Anisotropy.Texture.Slot != InvalidSlot) mask |= PbrFeature::Anisotropy;
-    if (mat.Iridescence.Factor > 0.f || mat.Iridescence.Texture.Texture.Slot != InvalidSlot) mask |= PbrFeature::Iridescence;
     return mask;
 }
 
 GltfModel GltfModelOf(const PBRMaterial &m) {
-    if (m.Model != SurfaceModel::OpenPbr) return {m, {}};
+    if (m.Model == SurfaceModel::Gltf) return {m, {}};
     const auto &o = m.OpenPbr;
     GltfModel gltf{m, {}};
     auto &g = gltf.Record;
@@ -39,6 +78,30 @@ GltfModel GltfModelOf(const PBRMaterial &m) {
     };
     g.Model = SurfaceModel::Gltf;
     g.OpenPbr = {};
+    g.Unlit = 0;
+    g.DiffuseTransmission = {};
+    if (m.Model == SurfaceModel::UsdPreview) {
+        g.Transmission = {};
+        g.Sheen = {};
+        g.Anisotropy = {};
+        g.Iridescence = {};
+        g.Volume = {};
+        g.Dispersion = 0.f;
+        g.Clearcoat.NormalTexture = {};
+        if (m.SpecularWorkflow) {
+            g.MetallicFactor = 0.f;
+            g.MetallicTexture = {};
+            const float ratio = (m.Ior - 1.f) / (m.Ior + 1.f);
+            if (ratio != 0.f) g.Specular.ColorFactor /= ratio * ratio;
+            lost(true, "USD specular workflow");
+        } else g.Specular = {};
+        g.EmissiveStrength = 1.f;
+        lost(m.OcclusionStrength != 1.f, "occlusion multiplier");
+        lost(m.Displacement != 0.f, "displacement");
+        lost(!m.Presence && m.AlphaMode == MaterialAlphaMode::Blend, "transparent reflection and emission");
+        g.Presence = g.SpecularWorkflow = 0;
+        return gltf;
+    }
     // The base weight scales the base color of the diffuse and metal lobes, as glTF's base color does.
     for (uint32_t c = 0; c < 3; ++c) g.BaseColorFactor[c] = m.BaseColorFactor[c] * o.BaseWeight;
     // Account for coat roughening of the underlying specular lobe absent in glTF.

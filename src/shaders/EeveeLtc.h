@@ -63,7 +63,7 @@ inline LTCData diffuse(float3 N, float3 V) {
 }
 inline LTCData ggx(texture2d_array<float> table, float3 N, float3 V, float roughness) {
     const float2 uv = float2(roughness, sqrt(saturate(1.0f - dot(N, V)))) * (63.0f / 64.0f) + (0.5f / 64.0f);
-    const float4 p = table.sample(linear_sampler, uv, 18u, level(0));
+    const float4 p = table.sample(linear_sampler, uv, 2u, level(0));
     const float3x3 Minv(float3(p.x, 0, p.y), float3(0, 1, 0), float3(p.z, 0, p.w));
     return {Minv * transpose(from_incident_vector(N, V)), saturate((roughness - 0.15f) * 2.5f), LTCFormFactorType::OneSidedCosineSphereClipped};
 }

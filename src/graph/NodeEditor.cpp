@@ -1,6 +1,8 @@
 #include "graph/NodeEditor.h"
 #include "SortUnique.h"
 #include "graph/BuiltinSubgraphs.h"
+#include "materialx/Surface.h"
+#include "render/SurfaceFields.h"
 #include "scene/Entity.h"
 #include "scene/SceneGraph.h"
 
@@ -20,12 +22,14 @@
 #include "mesh/Mesh.h"
 #include "metal/ImGuiTexture.h"
 #include "metal/MetalContext.h"
+#include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "selection/SelectionComponents.h"
 #include "timeline/Timeline.h"
 #include "ui/ChoiceCombo.h"
 #include "ui/FieldEdit.h"
 #include "ui/InterfaceUi.h"
+#include "ui/MaterialEdit.h"
 #include "viewport/FrameState.h"
 #include "viewport/MaterialPreview.h"
 #include "viewport/ViewportConsumerFence.h"
@@ -70,7 +74,6 @@ constexpr const char *FaultTexts[]{
     "No declaration of this node takes its input types.",
     "The node's output is not a value.",
     "The node reads what its consumer's domain lacks.",
-    "This combination of MaterialX scattering or emission functions is unsupported.",
     "The node blurs a field of one set of texture coordinates, and its input reads more, so the node passes it unblurred.",
     "The node reads what several domains store, none of them its consumer's. Add a Convert Domain node to choose the domain it reads on.",
     "The output has no attribute type on its consumer's domain.",
@@ -87,7 +90,7 @@ std::string FaultText(const state::Registry &a, state::Entity node, NodeFault fa
     return std::format("No attribute \"{}\" of this type. The node outputs its default.", name != texts.end() ? name->second : std::string{});
 }
 
-constexpr const char *DataTypeNames[]{"Float", "2D Vector", "Vector", "4D Vector", "Color", "Color with Alpha", "3x3 Matrix", "4x4 Matrix", "Integer", "Boolean", "Geometry", "Instances", "Image", "Reference", "BSDF", "EDF"};
+constexpr const char *DataTypeNames[]{"Float", "2D Vector", "Vector", "4D Vector", "Color", "Color with Alpha", "3x3 Matrix", "4x4 Matrix", "Integer", "Boolean", "Geometry", "Instances", "Image", "Reference", "BSDF", "EDF", "VDF"};
 static_assert(std::size(DataTypeNames) == field::EnumCount<DataType>);
 const char *LabelOf(Socket socket) {
     if (socket.Name) return socket.Name;
@@ -95,7 +98,7 @@ const char *LabelOf(Socket socket) {
     if (socket.Types & NumericTypes) return socket.Varies ? "Attribute" : "Value";
     return DataTypeNames[std::countr_zero(socket.Types)];
 }
-constexpr vec4 C::*TypeColors[]{&C::FloatSocket, &C::MixedSocket, &C::VectorSocket, &C::Vector4Socket, &C::ColorSocket, &C::ColorSocket, &C::MatrixSocket, &C::MatrixSocket, &C::IntegerSocket, &C::BooleanSocket, &C::GeometrySocket, &C::InstancesSocket, &C::ImageSocket, &C::MixedSocket, &C::GeometrySocket, &C::ColorSocket};
+constexpr vec4 C::*TypeColors[]{&C::FloatSocket, &C::MixedSocket, &C::VectorSocket, &C::Vector4Socket, &C::ColorSocket, &C::ColorSocket, &C::MatrixSocket, &C::MatrixSocket, &C::IntegerSocket, &C::BooleanSocket, &C::GeometrySocket, &C::InstancesSocket, &C::ImageSocket, &C::MixedSocket, &C::GeometrySocket, &C::ColorSocket, &C::VectorSocket};
 static_assert(std::size(TypeColors) == field::EnumCount<DataType>);
 vec4 SocketColor(const C &colors, DataTypes types) { return std::has_single_bit(types) ? colors.*TypeColors[std::countr_zero(types)] : colors.MixedSocket; }
 
@@ -453,7 +456,21 @@ NodeView GeometryPage(const state::Registry &r, const UseCounts &uses, state::En
         type_title = KindTitles[kind];
         const auto *op = kind == KindOf<Op> ? FindOp(a.get<const Op>(entity).Node) : nullptr;
         const auto sockets = NodeSockets(view, n);
-        for (uint16_t s = 0; s < sockets.size(); ++s) view.Labels.emplace_back(op ? op->Labels[s] : LabelOf(sockets[s]));
+        for (uint16_t s = 0; s < sockets.size(); ++s) {
+            if (kind == KindOf<Surface> && s < detail::BsdfSocket) {
+                const auto model = GetMaterials(r)[MaterialIndexOf(r, root)].Model;
+                const auto *port = SurfacePort(model, PbrInput(s));
+                if (!port && !LinksInto(view, n, s)) {
+                    view.Labels.emplace_back();
+                    continue;
+                }
+                if (port && !port->UiName.empty()) {
+                    view.Labels.push_back(port->UiName);
+                    continue;
+                }
+            }
+            view.Labels.emplace_back(op ? op->Labels[s] : LabelOf(sockets[s]));
+        }
     }
     const auto *compiled = r.try_get<const CookPlan>(root);
     ResolveOps(r, view, path, compiled ? *compiled : Compile(r, root));
@@ -507,13 +524,17 @@ struct InputRows {
     uint16_t ClosedCount() const { return Shown + uint16_t(Tray > 0u); }
     uint16_t OpenCount() const { return Shown + Tray; }
 };
-InputRows RowsOf(uint16_t inputs, auto &&in_tray) {
+bool VisibleSocket(const NodeView &view, uint32_t node, uint16_t socket) {
+    return view.Nodes[node].Kind != KindOf<Surface> || *LabelOf(view, node, socket);
+}
+InputRows RowsOf(uint16_t inputs, auto &&in_tray, auto &&visible) {
     InputRows rows{std::vector<uint16_t>(inputs), std::vector<uint16_t>(inputs)};
     for (uint16_t s = 0u; s < inputs; ++s) {
-        if (!in_tray(s)) rows.Closed[s] = rows.Open[s] = rows.Shown++;
+        if (!visible(s)) rows.Closed[s] = rows.Open[s] = UINT16_MAX;
+        else if (!in_tray(s)) rows.Closed[s] = rows.Open[s] = rows.Shown++;
     }
     for (uint16_t s = 0u; s < inputs; ++s) {
-        if (!in_tray(s)) continue;
+        if (!visible(s) || !in_tray(s)) continue;
         rows.Closed[s] = rows.Shown;
         rows.Open[s] = rows.Shown + rows.Tray++;
     }
@@ -534,7 +555,8 @@ Box BoxOf(const NodeTheme &theme, float cell, const char *title, std::span<const
     };
     const auto label_cells = [&](uint16_t s) { return text_cells(label(s), s < inputs && rows.Open[s] >= rows.Shown ? theme.Sizes.ParameterIndent : 0.f); };
     std::vector<uint32_t> left(std::max<uint32_t>(rows.OpenCount(), outputs));
-    for (uint16_t s = 0u; s < inputs; ++s) left[rows.Open[s]] = label_cells(s);
+    for (uint16_t s = 0u; s < inputs; ++s)
+        if (rows.Open[s] != UINT16_MAX) left[rows.Open[s]] = label_cells(s);
     if (rows.Tray > 0u) left[rows.Shown] = std::max(left[rows.Shown], text_cells(tray, 0.f));
     const bool in = rows.ClosedCount() > 0u, out = outputs > 0u;
     uint32_t width = CellsOf(cell, CalcTextSize(title).x + (theme.Sizes.Margin + theme.Sizes.TitlePadding) * 2.f);
@@ -853,7 +875,7 @@ bool Measure(NodePage &page, const NodeTheme &theme, float cell, bool restyled) 
     std::vector<Box> boxes;
     uint64_t content = count;
     for (uint32_t n = 0u; n < count; ++n) {
-        const auto &rows = page.Rows.emplace_back(RowsOf(InputsOf(view, n), [&](uint16_t s) { return InTray(view, n, s); }));
+        const auto &rows = page.Rows.emplace_back(RowsOf(InputsOf(view, n), [&](uint16_t s) { return InTray(view, n, s); }, [&](uint16_t s) { return VisibleSocket(view, n, s); }));
         const auto sockets = NodeSockets(view, n);
         const auto tray = TrayLinks(view, n);
         auto text = Mix(Mix(0u, view.Nodes[n].Title), tray);
@@ -1164,6 +1186,7 @@ Hit HitTest(const PageScreen &graph, ImVec2 mouse) {
         const auto inputs = InputsOf(view, n);
         const auto all = NodeSockets(view, n);
         for (uint16_t s = 0u; s < all.size(); ++s) {
+            if (!VisibleSocket(view, n, s)) continue;
             if (s < inputs && closed && InTray(view, n, s)) continue;
             const auto at = SocketAt(graph, n, s);
             if (!near(at, all[s].Multi ? MultiHalf * graph.Step : 0.f)) continue;
@@ -1209,6 +1232,7 @@ std::vector<uint16_t> LinkingSockets(const state::Registry &r, const PageScreen 
     const auto inputs = InputsOf(view, node);
     std::vector<uint16_t> sockets;
     for (uint16_t s = 0u; s < NodeSockets(view, node).size(); ++s) {
+        if (!VisibleSocket(view, node, s)) continue;
         if (s < inputs ? tray && !InTray(view, node, s) : tray) continue;
         if (Accepts(r, view, held_node, held_socket, node, s)) sockets.push_back(s);
     }
@@ -1391,6 +1415,7 @@ Dock DockOf(const state::Registry &r, const PageScreen &graph, uint32_t held, Im
     const auto inputs = InputsOf(view, node);
     std::optional<uint16_t> under;
     for (uint16_t s = input ? 0u : inputs; s < (input ? inputs : uint16_t(NodeSockets(view, node).size())); ++s) {
+        if (!VisibleSocket(view, node, s)) continue;
         const bool in_closed_tray = input && node != graph.Expanded && InTray(view, node, s);
         if (!in_closed_tray && RowAt(graph, SocketAt(graph, node, s).y) == y) under = s;
     }
@@ -2106,6 +2131,7 @@ void DrawCanvas(const state::Registry &r, FrameState &frame, NodesPanel &panel, 
             draw.AddRect(tray.Min, tray.Max, U32(colors.Outline), rounding, theme.Sizes.OutlineWidth);
         }
         for (uint16_t s = 0u; s < uint16_t(sockets.size()); ++s) {
+            if (!VisibleSocket(view, n, s)) continue;
             const bool parameter = s < inputs && InTray(view, n, s);
             if (parameter && !expanded) continue;
             const auto at = SocketAt(graph, n, s);
@@ -2251,7 +2277,7 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
     ParameterEdit<K, Prefix..., More...> Sub() const { return {{}, R, Panel, Node, Value, Linked, Interactive, nullptr}; }
 
     template<auto... Ms>
-    auto Read() const { return ui::ReadChain<Prefix..., Ms...>(Value); }
+    auto Read() const { return field::Get<Prefix..., Ms...>(Value); }
 
     template<auto... Ms>
     bool Run(auto widget, bool delta_capable = false) {
@@ -2273,7 +2299,7 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
         const char *label = field::ChainLabel<Prefix..., M>.c_str();
         if constexpr (std::same_as<F, AttributeName>) {
             Status = nullptr;
-            TextField(Panel, label, ui::ReadChain<Prefix..., M>(Value).data(), [&](std::string name) {
+            TextField(Panel, label, field::Get<Prefix..., M>(Value).data(), [&](std::string name) {
                 if (Interactive) action::Emit(action::nodes::SetAttributeName{Node, std::move(name)});
             });
         } else if constexpr (std::same_as<F, mat3>) {
@@ -2284,7 +2310,7 @@ struct ParameterEdit : ui::FieldWidgets<Prefix...> {
             }
         } else if constexpr (std::same_as<F, mat4>) {
             Status = nullptr;
-            const auto &m = ui::ReadChain<Prefix..., M>(Value);
+            const auto &m = field::Get<Prefix..., M>(Value);
             for (int row = 0; row < 4; ++row) {
                 std::array values{m[0][row], m[1][row], m[2][row], m[3][row]};
                 PushID(row);
@@ -2413,6 +2439,25 @@ std::vector<uint32_t> ConvertLiteral(mx::Type from, std::span<const uint32_t> wo
     return converted;
 }
 
+FieldSpec PortSpec(mx::Type type, const mx::Port &port) {
+    const bool described = port.Type == type;
+    constexpr auto Infinity = std::numeric_limits<double>::infinity();
+    const auto bound = [&](const std::optional<mx::Value> &value, double none) {
+        const auto *bound_words = described && value ? std::get_if<std::vector<uint32_t>>(&*value) : nullptr;
+        if (!bound_words || bound_words->empty()) return none;
+        return type == mx::Type::Integer ? double(std::bit_cast<int32_t>(bound_words->front())) : double(std::bit_cast<float>(bound_words->front()));
+    };
+    const bool color = type == mx::Type::Color3 || type == mx::Type::Color4;
+    return FieldSpec{
+        .Min = bound(port.UiMin, -Infinity),
+        .Max = bound(port.UiMax, Infinity),
+        .SoftMin = bound(port.UiSoftMin, -Infinity),
+        .SoftMax = bound(port.UiSoftMax, Infinity),
+        .Speed = type == mx::Type::Integer ? 1.f : .01f,
+        .Widget = color ? FieldWidget::Color : FieldWidget::Auto,
+    };
+}
+
 // Return whether editing changed the literal's words.
 bool DrawLiteral(const char *label, mx::Type type, std::span<uint32_t> words, const mx::Port &port) {
     const bool described = port.Type == type;
@@ -2432,21 +2477,7 @@ bool DrawLiteral(const char *label, mx::Type type, std::span<uint32_t> words, co
             changed = true; });
         return changed;
     }
-    constexpr auto Infinity = std::numeric_limits<double>::infinity();
-    const auto bound = [&](const std::optional<mx::Value> &value, double none) {
-        const auto *bound_words = described && value ? std::get_if<std::vector<uint32_t>>(&*value) : nullptr;
-        if (!bound_words || bound_words->empty()) return none;
-        return type == mx::Type::Integer ? double(std::bit_cast<int32_t>(bound_words->front())) : double(std::bit_cast<float>(bound_words->front()));
-    };
-    const bool color = type == mx::Type::Color3 || type == mx::Type::Color4;
-    const FieldSpec spec{
-        .Min = bound(port.UiMin, -Infinity),
-        .Max = bound(port.UiMax, Infinity),
-        .SoftMin = bound(port.UiSoftMin, -Infinity),
-        .SoftMax = bound(port.UiSoftMax, Infinity),
-        .Speed = type == mx::Type::Integer ? 1.f : .01f,
-        .Widget = color ? FieldWidget::Color : FieldWidget::Auto,
-    };
+    const auto spec = PortSpec(type, port);
     const auto edit = [&]<typename T> {
         T value;
         std::memcpy(&value, words.data(), sizeof(T));
@@ -2934,6 +2965,7 @@ void DrawParameters(state::Registry &r, NodesPanel &panel, const NodePage &page,
         auto path = page.Path;
         if (kind == KindOf<Op>) path.push_back(active);
         DrawMaterialPreview(r, page.Root, path);
+        if (kind == KindOf<Surface>) DrawSurfaceInputs(r, panel, page.Root);
     }
     DrawInlineSelection(r, page, node, interactive);
     EndDisabled();
@@ -2956,6 +2988,127 @@ void SettleCanvas(const state::Registry &r, NodesPanel &panel) {
     panel.Expanded = UINT32_MAX;
 }
 } // namespace
+
+void DrawSurfaceInputs(state::Registry &r, NodesPanel &panel, state::Entity material) {
+    auto edit = ui::MaterialEdit{r, material};
+    const auto model = edit.Read<&PBRMaterial::Model>();
+    const auto surface = r.all_of<MaterialGraph>(material) ? SurfaceNodeOf(r, material) : state::Null;
+    const auto linked = [&](PbrInput input) { return surface == state::Null ? state::Null : InputOf(r, surface, uint16_t(input)).FromNode; };
+    const bool custom = linked(PbrInput(detail::BsdfSocket)) != state::Null || linked(PbrInput(detail::EdfSocket)) != state::Null;
+    const bool preview = model == SurfaceModel::UsdPreview;
+    using M = PBRMaterial;
+    if (!custom) {
+        edit.Draw<&M::Model>([&](const char *, SurfaceModel &selected) {
+            constexpr const char *names[]{"glTF PBR", "OpenPBR", "USD Preview Surface"};
+            bool changed = false;
+            if (BeginCombo("Surface", names[size_t(selected)])) {
+                for (uint32_t i = 0; i < std::size(names); ++i) {
+                    const auto next = SurfaceModel(i);
+                    bool allowed = true;
+                    for (uint32_t j = 0; surface != state::Null && j < uint32_t(PbrInput::Count); ++j)
+                        if (!SurfacePort(next, PbrInput(j)) && linked(PbrInput(j)) != state::Null) allowed = false;
+                    if (Selectable(names[i], selected == next, allowed ? 0 : ImGuiSelectableFlags_Disabled)) {
+                        selected = next;
+                        changed = true;
+                    }
+                    if (!allowed) ui::Describe("Incompatible surface", "Disconnect inputs unavailable on this surface before changing the model.");
+                }
+                EndCombo();
+            }
+            return changed;
+        });
+        if (preview) edit.Draw<&M::SpecularWorkflow>();
+    }
+    std::vector<const ::Image *> images;
+    const auto draw = [&](PbrInput input, const mx::Port &port) {
+        const auto from = linked(input);
+        const char *label = port.UiName.empty() ? port.Name.c_str() : port.UiName.c_str();
+        if (from != state::Null) {
+            TextUnformatted(label);
+            SameLine();
+            if (SmallButton(NodeTitle(r, from).c_str())) {
+                EnterGraph(panel, material);
+                action::Emit(action::nodes::SelectItems{material, from, {from}});
+            }
+            ui::Describe("Source", "Select the node that supplies this input.");
+            SameLine();
+            if (SmallButton("X")) action::Emit(action::nodes::Unlink{material, surface, uint16_t(input)});
+            ui::Describe("Disconnect", "Remove this connection and use the material's own value.");
+            return;
+        }
+        const auto field = [&]<PbrInput Id, auto Value, auto Texture = nullptr, auto... Parent>() {
+            if constexpr (Value == nullptr) TextDisabled("%s (geometry)", label);
+            else {
+                edit.Draw<Parent..., Value>([&](const char *, auto &v) {
+                    using T = std::remove_cvref_t<decltype(v)>;
+                    if constexpr (std::same_as<T, vec2>) return ui::DrawField(label, v, field::ChainSpecOf<Parent..., Value>);
+                    else if constexpr (Id == PbrInput::Alpha) return ui::DrawField(label, v.w, PortSpec(port.Type, port));
+                    else if constexpr (Id == PbrInput::BaseColor) {
+                        vec3 rgb{v};
+                        if (!ui::DrawField(label, rgb, PortSpec(port.Type, port))) return false;
+                        v = vec4{rgb, v.w};
+                        return true;
+                    } else return ui::DrawField(label, v, PortSpec(port.Type, port));
+                });
+                if (!port.Doc.empty()) ui::Describe(label, port.Doc.c_str());
+                if constexpr (Texture != nullptr) ui::DrawMaterialTexture(edit.Sub<Parent..., Texture>(), images);
+            }
+        };
+        VisitSurfaceField(input, field);
+    };
+    struct Group {
+        std::string Name;
+        std::vector<PbrInput> Inputs;
+    };
+    static const auto groups = [] {
+        std::array<std::vector<Group>, mx::SurfaceShaders.size()> result;
+        for (size_t m = 0; m < result.size(); ++m)
+            for (uint32_t i = 0; i < uint32_t(PbrInput::Count); ++i) {
+                const auto *port = SurfacePort(SurfaceModel(m), PbrInput(i));
+                if (!port) continue;
+                const auto &name = port->UiFolder;
+                auto it = std::ranges::find(result[m], name, &Group::Name);
+                if (it == result[m].end()) it = result[m].insert(it, Group{name});
+                it->Inputs.push_back(PbrInput(i));
+            }
+        return result;
+    }();
+    const auto &folders = groups[size_t(model)];
+    for (const auto &group : folders) {
+        if (custom && !std::ranges::contains(group.Inputs, PbrInput::Alpha)) continue;
+        if (!group.Name.empty() && !TreeNodeEx(group.Name.c_str(), &group == &folders.front() ? ImGuiTreeNodeFlags_DefaultOpen : 0)) continue;
+        for (bool advanced : {false, true}) {
+            bool opened = false;
+            for (const auto input : group.Inputs) {
+                if (custom && input != PbrInput::Alpha) continue;
+                const auto &port = *SurfacePort(model, input);
+                if (port.Advanced != advanced) continue;
+                if (preview && (input == PbrInput::Metallic || input == PbrInput::SpecularColor) && (input == PbrInput::Metallic) == bool(edit.Read<&M::SpecularWorkflow>())) continue;
+                if (advanced && !opened && !(opened = TreeNode("Advanced"))) break;
+                PushID(int(input));
+                draw(input, port);
+                PopID();
+            }
+            if (opened) TreePop();
+        }
+        if (!group.Name.empty()) TreePop();
+    }
+    if (preview) {
+        edit.Draw<&M::AlphaCutoff>("Opacity threshold");
+        BeginDisabled(edit.Read<&M::AlphaCutoff>() > 0.f);
+        edit.Draw<&M::Presence>();
+        EndDisabled();
+    } else if (model == SurfaceModel::Gltf) {
+        edit.Draw<&M::AlphaMode>();
+        if (edit.Read<&M::AlphaMode>() == MaterialAlphaMode::Mask) edit.Draw<&M::AlphaCutoff>();
+        if (!custom) {
+            edit.Draw<&M::Iridescence, &Iridescence::ThicknessMinimum>();
+            edit.Draw<&M::Volume, &Volume::Shape>();
+            edit.Draw<&M::Unlit>();
+        }
+    } else edit.Draw<&M::Volume, &Volume::ThicknessFactor>("Thickness");
+    edit.Draw<&M::DoubleSided>();
+}
 
 void DrawMaterialPreview(state::Registry &r, state::Entity material, std::span<const state::Entity> path) {
     SeparatorText("Preview");

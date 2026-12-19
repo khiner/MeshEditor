@@ -12,7 +12,7 @@ GPU_CONSTANT uint32_t OpNeedsIndex = 1u << 5;
 GPU_CONSTANT uint32_t OpNeedsImages = 1u << 6;
 GPU_CONSTANT uint32_t OpNeedsNeighbors = 1u << 7;
 
-// OpMaxOutputWords limits total 32-bit words across all outputs.
+// The element drivers use a fixed temporary. Surface programs write directly into their hit.
 GPU_CONSTANT uint32_t OpMaxOutputs = 8u;
 GPU_CONSTANT uint32_t OpMaxOutputWords = 32u;
 
@@ -62,5 +62,6 @@ struct OpPoint {
     thread const OpPoint *Neighbors;
     // A surface point's texture coordinates in each set with V down, then their derivatives along x in each set, then along y.
     thread const float2 *SurfaceTexcoords;
+    device uint *SurfaceOutput;
 };
 #endif

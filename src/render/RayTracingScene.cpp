@@ -2,7 +2,6 @@
 #include "Profile.h"
 #include "TransformMath.h"
 #include "armature/ArmatureComponents.h"
-#include "gpu/MeshletInstanceFlag.h"
 #include "gpu/RayEnvironment.h"
 #include "gpu/RayTracingRecord.h"
 #include "mesh/MeshStore.h"
@@ -14,19 +13,8 @@
 #include <Metal/MTL4AccelerationStructure.hpp>
 #include <bit>
 #include <map>
-#include <set>
 
 namespace {
-const MeshStore::Record *TraceableRecord(const MeshStore &meshes, uint32_t id) {
-    const auto *record = meshes.TryGet(id);
-    if (record && (record->TriangleCount || (record->PointData.Count && meshes.Arenas().Vertices.Count(record->Vertices)))) {
-        const auto flags = meshes.Arenas().Render.MeshRecords.Get({id, 1u})[0].Display.Flags;
-        constexpr auto cage = uint32_t(MeshletInstanceFlag::OverlayOnly) | uint32_t(MeshletInstanceFlag::Surface);
-        if ((flags & cage) != cage) return record;
-    }
-    return nullptr;
-}
-
 struct Structure {
     mtl::Resident<MTL::AccelerationStructure> Handle;
     mtl::ResidentBuffer Scratch;
@@ -134,53 +122,6 @@ uint32_t RayTracingScene::InstanceCount() const { return Data->Top && Data->Inst
 uint64_t RayTracingScene::Revision() const { return Data->Revision; }
 uint64_t RayTracingScene::GeometryRevision() const { return Data->GeometryRevision; }
 
-RayTracingMaterials RayTracingMaterialUsage(const MeshStore &meshes, const GpuBuffers &buffers, std::span<const PBRMaterial> materials, std::span<const uint8_t> states, bool classify_casters) {
-    RayTracingMaterials usage;
-    if (states.empty()) return {};
-    const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
-    enum class Casters { None,
-                         SingleSided,
-                         DoubleSided,
-                         Complex };
-    std::map<std::pair<uint32_t, uint32_t>, Casters> checked;
-    bool single_sided = false, double_sided = false;
-    for (const auto slot : buffers.GpuInstanceSlots.GetSpan<uint32_t>()) {
-        const auto mesh = instances[slot].Mesh;
-        if (mesh == InvalidOffset || (states[slot] & InstanceStateHidden)) continue;
-        const auto override_offset = instances[slot].MaterialOffset;
-        auto [entry, first] = checked.try_emplace(std::pair{mesh, override_offset}, Casters::None);
-        if (!first) {
-            if (entry->second == Casters::Complex) usage.ComplexCasterSlots.push_back(slot);
-            continue;
-        }
-        const auto *record = TraceableRecord(meshes, mesh);
-        if (!record) continue;
-        usage.Traceable = true;
-        if (record->PointData.Count) usage.OpaqueSingleSided = usage.OpaqueDoubleSided = false;
-        ForEachTriangleMaterial(meshes, buffers, *record, override_offset, [&](uint32_t index) {
-            const auto &material = materials[index];
-            if (material.AlphaMode == MaterialAlphaMode::Blend) {
-                if (!material.Unlit && material.Transmission.Factor > 0.f) usage.BlendedTransmission = true;
-                else usage.Coverage = true;
-            }
-            usage.OpaqueSingleSided &= material.AlphaMode == MaterialAlphaMode::Opaque && !material.DoubleSided;
-            usage.OpaqueDoubleSided &= material.AlphaMode == MaterialAlphaMode::Opaque && material.DoubleSided;
-            const bool opaque = material.AlphaMode == MaterialAlphaMode::Opaque && (material.Unlit || material.Transmission.Factor == 0.f);
-            usage.Opaque |= opaque;
-            if (classify_casters) {
-                const auto kind = !opaque || record->PointData.Count ? Casters::Complex : material.DoubleSided ? Casters::DoubleSided :
-                                                                                                                 Casters::SingleSided;
-                entry->second = entry->second == Casters::None || entry->second == kind ? kind : Casters::Complex;
-            }
-        });
-        if (entry->second == Casters::Complex) usage.ComplexCasterSlots.push_back(slot);
-        single_sided |= entry->second == Casters::SingleSided;
-        double_sided |= entry->second == Casters::DoubleSided;
-    }
-    if (single_sided == double_sided) usage.ComplexCasterSlots.clear();
-    usage.CullOpaqueBackfaces = single_sided;
-    return usage;
-}
 void RayTracingScene::Bind(mtl::Command &cmd, uint64_t hit_instances) const {
     cmd.Arguments()->setResource(Data->Top->Handle->gpuResourceID(), 5);
     cmd.FragmentArguments()->setResource(Data->Top->Handle->gpuResourceID(), 5);
@@ -242,9 +183,12 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     std::vector<MTL::IndirectAccelerationStructureInstanceDescriptor> native;
     std::vector<RayTracingInstance> mappings;
     decltype(out.Versions) used_geometry;
-    // The options of each mesh's instances under each material override.
     // For opaque instances match RayHitAccepted with hardware back-face culling.
-    std::map<std::pair<uint32_t, uint32_t>, MTL::AccelerationStructureInstanceOptions> instance_options;
+    struct InstanceOptions {
+        uint32_t Volume;
+        bool Opaque, Cull;
+    };
+    MeshMaterialCache<InstanceOptions> instance_options{meshes};
     uint64_t ray_triangles{};
     struct PendingBuild {
         Structure *Target;
@@ -263,8 +207,8 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
     for (const auto slot : slots) {
         const auto &instance = instances[slot];
         if (instance.Mesh == InvalidOffset || (states[slot] & InstanceStateHidden)) continue;
-        const auto *record = TraceableRecord(meshes, instance.Mesh);
-        if (!record) continue;
+        const auto *record = meshes.TryGet(instance.Mesh);
+        if (!record || !Traceable(meshes, *record)) continue;
         const auto root = instance.PositionNamespace;
         uint32_t geometry_root = root;
         if (root != InvalidOffset) {
@@ -387,34 +331,27 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
         if (!Invertible(transform)) continue;
         MTL::IndirectAccelerationStructureInstanceDescriptor descriptor{};
         descriptor.transformationMatrix = std::bit_cast<decltype(descriptor.transformationMatrix)>(transform);
-        uint32_t volume_material = InvalidOffset;
-        for (const auto index : meshes.Arenas().PrimitiveMaterials.Get(record->PrimitiveMaterials)) {
-            const auto &material = materials[index];
-            if (!material.Unlit && material.Transmission.Factor > 0.f && material.Volume.ThicknessFactor > 0.f) {
-                volume_material = index;
-                break;
-            }
-        }
-        descriptor.mask = 1u | (volume_material != InvalidOffset ? 2u : 0u);
-        const auto [options, first_options] = instance_options.try_emplace(std::pair{instance.Mesh, instance.MaterialOffset});
-        if (first_options) {
+        const auto [volume, opaque, cull] = instance_options.Get(instance, [&] {
+            uint32_t volume = InvalidOffset;
             // Edit-mode hidden faces need `RayHitAccepted` to reject them.
             // Opaque instances require uniform sidedness for hardware culling.
             bool opaque = !points && view.InteractionMode != InteractionMode::Edit, cull = !points, double_sided = true;
             ForEachTriangleMaterial(meshes, buffers, *record, instance.MaterialOffset, [&](uint32_t index) {
                 const auto &material = materials[index];
-                const bool transmissive = !material.Unlit && material.Transmission.Factor > 0.f;
+                const bool transmissive = Transmissive(material);
                 opaque &= material.AlphaMode == MaterialAlphaMode::Opaque && !transmissive;
-                cull &= !material.DoubleSided && !(transmissive && material.Volume.ThicknessFactor > 0.f);
+                if (transmissive && material.Volume.ThicknessFactor > 0.f && volume == InvalidOffset) volume = index;
+                cull &= !material.DoubleSided && volume == InvalidOffset;
                 double_sided &= material.DoubleSided;
             });
-            options->second = (opaque && (cull || double_sided) ? MTL::AccelerationStructureInstanceOptionOpaque : MTL::AccelerationStructureInstanceOptionNonOpaque) |
-                (cull ? MTL::AccelerationStructureInstanceOptionNone : MTL::AccelerationStructureInstanceOptionDisableTriangleCulling);
-        }
-        descriptor.options = options->second;
+            return InstanceOptions{volume, opaque && (cull || double_sided), cull};
+        });
+        descriptor.mask = 1u | (volume != InvalidOffset ? 2u : 0u);
+        descriptor.options = (opaque ? MTL::AccelerationStructureInstanceOptionOpaque : MTL::AccelerationStructureInstanceOptionNonOpaque) |
+            (cull ? MTL::AccelerationStructureInstanceOptionNone : MTL::AccelerationStructureInstanceOptionDisableTriangleCulling);
         descriptor.accelerationStructureID = cached.Acceleration->Handle->gpuResourceID();
         native.push_back(descriptor);
-        mappings.push_back({points ? 0u : cached.Triangles.Address(), slot, volume_material});
+        mappings.push_back({points ? 0u : cached.Triangles.Address(), slot, volume});
     }
     if (point_count) {
         const auto bytes = std::as_bytes(std::span{point_jobs});

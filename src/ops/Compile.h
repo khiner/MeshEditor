@@ -118,7 +118,7 @@ struct Program {
     uint32_t Needs; // Required point fields
     std::vector<mx::Type> Outputs; // Written as consecutive words
 };
-std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &, const Graph &, Domain);
+std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &, const Graph &, Domain, const Program *surface = nullptr);
 
 // Return none for matrices and types without Metal values.
 std::optional<AttributeType> StorageOf(mx::Type);

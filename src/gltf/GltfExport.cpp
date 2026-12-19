@@ -5,6 +5,7 @@
 #include "TransformExport.h"
 #include "project/Assets.h"
 #include "render/LightComponents.h"
+#include "render/SurfaceFields.h"
 #include "scene/Instance.h"
 #include "timeline/Timeline.h"
 
@@ -309,70 +310,49 @@ uint8_t ChannelByte(float value, bool srgb) {
 }
 
 enum class BakedMap { Unit,
+                      Uniform,
                       Bounded,
                       Range,
                       Normal,
                       Direction };
-// Factors depend on the input maximum and the channel divisor.
 struct BakedTarget {
     uint32_t Slot, Channel;
     BakedMap Map;
     uint16_t Extension;
-    void (*Factors)(PBRMaterial &, float largest, float divisor);
 };
 BakedTarget BakedTargetOf(PbrInput input) {
     using Meta = MaterialSourceMeta;
     switch (input) {
-        case PbrInput::BaseColor:
-            return {MTS_BaseColor, 0u, BakedMap::Unit, 0u, [](PBRMaterial &m, float, float) { m.BaseColorFactor = vec4{1, 1, 1, m.BaseColorFactor.w}; }};
-        case PbrInput::Metallic:
-            return {MTS_MetallicRoughness, 2u, BakedMap::Unit, 0u, [](PBRMaterial &m, float, float) { m.MetallicFactor = 1; }};
-        case PbrInput::Roughness:
-            return {MTS_MetallicRoughness, 1u, BakedMap::Unit, 0u, [](PBRMaterial &m, float, float) { m.RoughnessFactor = 1; }};
-        case PbrInput::Normal:
-            return {MTS_Normal, 0u, BakedMap::Normal, 0u, [](PBRMaterial &m, float, float) { m.NormalScale = vec2{1}; }};
-        case PbrInput::Occlusion:
-            return {MTS_Occlusion, 0u, BakedMap::Unit, 0u, [](PBRMaterial &m, float, float) { m.OcclusionStrength = 1; }};
-        case PbrInput::Specular:
-            return {MTS_Specular, 3u, BakedMap::Unit, Meta::ExtSpecular, [](PBRMaterial &m, float, float) { m.Specular.Factor = 1; }};
-        case PbrInput::SpecularColor:
-            return {MTS_SpecularColor, 0u, BakedMap::Bounded, Meta::ExtSpecular, [](PBRMaterial &m, float, float divisor) { m.Specular.ColorFactor = vec3{divisor}; }};
-        case PbrInput::Alpha:
-            return {MTS_BaseColor, 3u, BakedMap::Unit, 0u, [](PBRMaterial &m, float, float) { m.BaseColorFactor.w = 1; }};
-        case PbrInput::Iridescence:
-            return {MTS_Iridescence, 0u, BakedMap::Unit, Meta::ExtIridescence, [](PBRMaterial &m, float, float) { m.Iridescence.Factor = 1; }};
-        case PbrInput::IridescenceThickness:
-            return {MTS_IridescenceThickness, 1u, BakedMap::Range, Meta::ExtIridescence, [](PBRMaterial &m, float largest, float) {
-                        m.Iridescence.ThicknessMinimum = 0;
-                        m.Iridescence.ThicknessMaximum = largest;
-                    }};
-        case PbrInput::SheenColor:
-            return {MTS_SheenColor, 0u, BakedMap::Unit, Meta::ExtSheen, [](PBRMaterial &m, float, float) { m.Sheen.ColorFactor = vec3{1}; }};
-        case PbrInput::SheenRoughness:
-            return {MTS_SheenRoughness, 3u, BakedMap::Unit, Meta::ExtSheen, [](PBRMaterial &m, float, float) { m.Sheen.RoughnessFactor = 1; }};
-        case PbrInput::Clearcoat:
-            return {MTS_Clearcoat, 0u, BakedMap::Unit, Meta::ExtClearcoat, [](PBRMaterial &m, float, float) { m.Clearcoat.Factor = 1; }};
-        case PbrInput::ClearcoatRoughness:
-            return {MTS_ClearcoatRoughness, 1u, BakedMap::Unit, Meta::ExtClearcoat, [](PBRMaterial &m, float, float) { m.Clearcoat.RoughnessFactor = 1; }};
-        case PbrInput::ClearcoatNormal:
-            return {MTS_ClearcoatNormal, 0u, BakedMap::Normal, Meta::ExtClearcoat, [](PBRMaterial &m, float, float) { m.Clearcoat.NormalScale = vec2{1}; }};
-        case PbrInput::Emissive:
-            return {MTS_Emissive, 0u, BakedMap::Bounded, 0u, [](PBRMaterial &m, float, float divisor) {
-                        m.EmissiveFactor = vec3{1};
-                        m.EmissiveStrength *= divisor;
-                    }};
-        case PbrInput::Thickness:
-            return {MTS_VolumeThickness, 1u, BakedMap::Range, Meta::ExtVolume, [](PBRMaterial &m, float largest, float) { m.Volume.ThicknessFactor = largest; }};
-        case PbrInput::AnisotropyStrength:
-            return {MTS_Anisotropy, 2u, BakedMap::Unit, Meta::ExtAnisotropy, [](PBRMaterial &m, float, float) { m.Anisotropy.Strength = 1; }};
+        case PbrInput::BaseColor: return {MTS_BaseColor, 0u, BakedMap::Unit, 0u};
+        case PbrInput::Metallic: return {MTS_MetallicRoughness, 2u, BakedMap::Unit, 0u};
+        case PbrInput::Roughness: return {MTS_MetallicRoughness, 1u, BakedMap::Unit, 0u};
+        case PbrInput::Normal: return {MTS_Normal, 0u, BakedMap::Normal, 0u};
+        case PbrInput::Occlusion: return {MTS_Occlusion, 0u, BakedMap::Unit, 0u};
+        case PbrInput::Specular: return {MTS_Specular, 3u, BakedMap::Unit, Meta::ExtSpecular};
+        case PbrInput::SpecularColor: return {MTS_SpecularColor, 0u, BakedMap::Bounded, Meta::ExtSpecular};
+        case PbrInput::Alpha: return {MTS_BaseColor, 3u, BakedMap::Unit, 0u};
+        case PbrInput::Iridescence: return {MTS_Iridescence, 0u, BakedMap::Unit, Meta::ExtIridescence};
+        case PbrInput::IridescenceThickness: return {MTS_IridescenceThickness, 1u, BakedMap::Range, Meta::ExtIridescence};
+        case PbrInput::SheenColor: return {MTS_SheenColor, 0u, BakedMap::Unit, Meta::ExtSheen};
+        case PbrInput::SheenRoughness: return {MTS_SheenRoughness, 3u, BakedMap::Unit, Meta::ExtSheen};
+        case PbrInput::Clearcoat: return {MTS_Clearcoat, 0u, BakedMap::Unit, Meta::ExtClearcoat};
+        case PbrInput::ClearcoatRoughness: return {MTS_ClearcoatRoughness, 1u, BakedMap::Unit, Meta::ExtClearcoat};
+        case PbrInput::ClearcoatNormal: return {MTS_ClearcoatNormal, 0u, BakedMap::Normal, Meta::ExtClearcoat};
+        case PbrInput::Emissive: return {MTS_Emissive, 0u, BakedMap::Bounded, 0u};
+        case PbrInput::Thickness: return {MTS_VolumeThickness, 1u, BakedMap::Range, Meta::ExtVolume};
+        case PbrInput::AnisotropyStrength: return {MTS_Anisotropy, 2u, BakedMap::Unit, Meta::ExtAnisotropy};
         // Bake direction rotation into the texture.
-        case PbrInput::AnisotropyRotation:
-            return {MTS_Anisotropy, 0u, BakedMap::Direction, Meta::ExtAnisotropy, [](PBRMaterial &m, float, float) { m.Anisotropy.Rotation = 0; }};
-        case PbrInput::SubsurfaceWeight:
-        case PbrInput::SubsurfaceColor:
-        case PbrInput::CoatColor:
-        case PbrInput::Ior:
-        case PbrInput::Count: std::unreachable();
+        case PbrInput::AnisotropyRotation: return {MTS_Anisotropy, 0u, BakedMap::Direction, Meta::ExtAnisotropy};
+        case PbrInput::Transmission: return {MTS_Transmission, 0u, BakedMap::Unit, Meta::ExtTransmission};
+        case PbrInput::DiffuseTransmission: return {MTS_DiffuseTransmission, 3u, BakedMap::Unit, Meta::ExtDiffuseTransmission};
+        case PbrInput::DiffuseTransmissionColor: return {MTS_DiffuseTransmissionColor, 0u, BakedMap::Unit, Meta::ExtDiffuseTransmission};
+        case PbrInput::Ior: return {MTS_Count, 0u, BakedMap::Uniform, Meta::ExtIor};
+        case PbrInput::FilmIor: return {MTS_Count, 0u, BakedMap::Uniform, Meta::ExtIridescence};
+        case PbrInput::EmissiveStrength: return {MTS_Count, 0u, BakedMap::Uniform, Meta::ExtEmissiveStrength};
+        case PbrInput::Dispersion: return {MTS_Count, 0u, BakedMap::Uniform, Meta::ExtDispersion};
+        case PbrInput::AttenuationDistance: return {MTS_Count, 0u, BakedMap::Uniform, Meta::ExtVolume};
+        case PbrInput::AttenuationColor: return {MTS_Count, 0u, BakedMap::Uniform, Meta::ExtVolume};
+        default: return {MTS_Count};
     }
 }
 
@@ -389,6 +369,8 @@ std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const graph::BakedMateri
     for (const auto &held : baked.Inputs) {
         const auto &input = *held;
         const auto target = BakedTargetOf(input.Input);
+        meta.ExtensionPresence |= target.Extension;
+        if (target.Slot == MTS_Count) continue;
         auto it = std::ranges::find(images, target.Slot, &std::pair<uint32_t, PackedImage>::first);
         if (it == images.end()) it = images.insert(images.end(), {target.Slot, PackedImage{std::vector<uint8_t>(size_t(input.Width) * input.Height * 4u, 255u), input.Width, input.Height, {}}});
         it->second.Inputs.push_back(&input);
@@ -411,8 +393,14 @@ std::vector<std::pair<uint32_t, PackedImage>> PackBaked(const graph::BakedMateri
                 for (uint32_t c = 0; c < input.Components; ++c) texel[c] = ChannelByte(value[c] / divisor, srgb && target.Channel + c < 3u);
             }
         }
-        target.Factors(pbr, largest, divisor);
-        meta.ExtensionPresence |= target.Extension;
+        // Keep HDR gain on emission strength and map thickness from zero to its full range.
+        if (input.Input == PbrInput::IridescenceThickness) pbr.Iridescence.ThicknessMinimum = 0;
+        if (input.Input == PbrInput::Emissive) pbr.EmissiveStrength *= divisor;
+        float scale = divisor;
+        if (target.Map == BakedMap::Range) scale = largest;
+        if (target.Map == BakedMap::Direction) scale = 0.f;
+        if (input.Input == PbrInput::Emissive) scale = 1.f;
+        VisitSurfaceValue(pbr, input.Input, [&]<class T>(T &factor, auto *) { factor = T{scale}; });
     }
     // Default anisotropy direction corresponds to zero rotation.
     if (computes(PbrInput::AnisotropyStrength) && !computes(PbrInput::AnisotropyRotation)) {
@@ -462,6 +450,12 @@ std::vector<RepackedSlot> RepackedSlots(PBRMaterial &m) {
     return slots;
 }
 } // namespace
+
+BakeStorage StorageOf(PbrInput input) {
+    const auto target = BakedTargetOf(input);
+    if (target.Slot != MTS_Count) return BakeStorage::Texture;
+    return target.Map == BakedMap::Uniform ? BakeStorage::Uniform : BakeStorage::None;
+}
 
 std::optional<std::string> BakeConflict(const state::Registry &r, state::Entity material, std::span<const PbrInput> computed) {
     const auto &record = r.get<const Material>(material);
@@ -1108,7 +1102,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
             .emissiveFactor = std::bit_cast<fastgltf::math::nvec3>(pbr.EmissiveFactor),
             .alphaMode = FromAlphaMode(pbr.AlphaMode),
             .doubleSided = pbr.DoubleSided != 0u,
-            .unlit = pbr.Unlit != 0u,
+            .unlit = UnlitSurface(pbr),
             .alphaCutoff = pbr.AlphaCutoff,
             .name = std::move(name),
         };
@@ -1191,10 +1185,18 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         }
         return {};
     };
-    // Use the source record with rest values for animated properties.
-    const auto rest_record = [&](uint32_t i) {
-        const auto &pbr = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[i];
-        return GltfModelOf(RestOf(r, material_entities[i], pbr)).Record;
+    // Apply uniform overrides before converting units and scaling HDR texture factors.
+    const auto rest_record = [&](uint32_t i, std::span<const graph::BakedInput *const> inputs = {}) {
+        auto pbr = RestOf(r, material_entities[i], r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>()[i]);
+        for (const auto *input : inputs) {
+            if (StorageOf(input->Input) != BakeStorage::Uniform) continue;
+            VisitSurfaceValue(pbr, input->Input, [&]<class T>(T &field, auto *) {
+                const auto &v = input->Texels;
+                if constexpr (std::same_as<T, vec3>) field = {v[0], v[1], v[2]};
+                else if constexpr (std::same_as<T, float>) field = v[0];
+            });
+        }
+        return GltfModelOf(pbr).Record;
     };
     const auto meta_of = [&](state::Entity entity) -> const MaterialSourceMeta & {
         const auto *source_meta = r.try_get<const MaterialSourceMeta>(entity);
@@ -1248,7 +1250,7 @@ static std::expected<void, std::string> WriteGltf(const std::filesystem::path &p
         const auto [exported, added] = baked_materials.try_emplace(inputs, asset.materials.size());
         baked_indices[{baked.Mesh, index}] = exported->second;
         if (!added) continue;
-        auto pbr = rest_record(index);
+        auto pbr = rest_record(index, inputs);
         auto meta = meta_of(baked.Material);
         auto written = NoWrittenSlots;
         const auto &name = r.get<const Material>(baked.Material).Name;

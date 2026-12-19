@@ -28,16 +28,16 @@ inline uint CoveredMeshletSlot(
     const uint topology = MeshletPrimitiveTopology(resolved.Meshlet);
     const uint material_index = MeshletPrimitiveMaterialIndex(scene, resolved.Primitive, resolved.Draw.InstanceMaterialOffset);
     device const PBRMaterial &material = scene.Materials(view.MaterialSlot)[material_index];
-    if (opaque_layer && ((material.AlphaMode != MaterialAlphaMode::Opaque && !(motion_layer && material.AlphaMode == MaterialAlphaMode::Mask)) || (!material.Unlit && material.Transmission.Factor > 0.0f))) discard_fragment();
+    if (opaque_layer && ((material.AlphaMode != MaterialAlphaMode::Opaque && !(motion_layer && material.AlphaMode == MaterialAlphaMode::Mask)) || (Transmissive(material)))) discard_fragment();
     const bool cull_backfaces = CullBackfaces(view, VisibilityDoubleSided(view, material));
     if (topology == uint(MeshPrimitiveTopology::Triangle)) {
         const float3 scale = AxisScale(MeshletWorld(scene, resolved.Draw));
         const bool authored_front_facing = scale.x * scale.y * scale.z < 0.0f ? !front_facing : front_facing;
         if (cull_backfaces && !authored_front_facing) discard_fragment();
     }
-    const bool alpha_mask = material.AlphaMode == MaterialAlphaMode::Mask || (blend_coverage && material.AlphaMode == MaterialAlphaMode::Blend);
-    const bool transmission_mask = transmission && material.Unlit == 0u &&
-        material.Transmission.Factor > 0.0f;
+    const bool alpha_mask = (material.AlphaMode == MaterialAlphaMode::Mask && !DeferredMask(material)) ||
+        (blend_coverage && material.AlphaMode == MaterialAlphaMode::Blend && !(material.GraphInputs & GraphOpacity) && !TransparentSurface(material));
+    const bool transmission_mask = transmission && Transmissive(material);
     const bool point_coverage = topology == uint(MeshPrimitiveTopology::Point);
     if (!view.ClipPlaneCount && !alpha_mask && !transmission_mask && !point_coverage) return resolved.Draw.FirstInstance;
     // A blended triangle without an opacity texture or corner colors has its material's alpha everywhere.
@@ -69,7 +69,7 @@ inline uint CoveredMeshletSlot(
         if (material.AlphaMode == MaterialAlphaMode::Mask ? alpha < material.AlphaCutoff : alpha <= 0.0f) discard_fragment();
     }
     if (transmission_mask) {
-        float transmission = material.Transmission.Factor;
+        float transmission = (material.GraphInputs & GraphTransmission) ? 1.f : material.Transmission.Factor;
         if (material.Transmission.Texture.Texture.Slot != InvalidSlot) {
             transmission *= VisibilitySampleTexture(scene, resolved, coverage, material.Transmission.Texture.Texture)[uint(material.Transmission.Texture.Channel)];
         }

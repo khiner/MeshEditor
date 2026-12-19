@@ -37,8 +37,13 @@ template<typename C> consteval state::TypeKey StoreOf() {
 template<class C, class F>
 concept KeyableMember = KeyableField<F> || (std::same_as<F, uint32_t> && (std::same_as<C, SceneLight> || std::same_as<C, Visibility> || std::same_as<C, CameraOptics>));
 
+template<auto Member> constexpr bool MaterialChoice = [] {
+    if constexpr (std::same_as<decltype(Member), uint32_t PBRMaterial::*>) return Member == &PBRMaterial::Presence || Member == &PBRMaterial::SpecularWorkflow;
+    else return false;
+}();
+
 template<auto... Ms>
-    requires KeyableMember<action::detail::first_class<Ms...>, action::detail::last_field<Ms...>>
+    requires(KeyableMember<action::detail::first_class<Ms...>, action::detail::last_field<Ms...>> || (MaterialChoice<Ms> || ...))
 ChannelTarget Target() {
     using F = action::detail::last_field<Ms...>;
     using C = action::detail::first_class<Ms...>;

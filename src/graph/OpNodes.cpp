@@ -27,6 +27,7 @@ constexpr TypePair ValueTypes[]{
     {DataType::Image, mx::Type::Filename},
     {DataType::Bsdf, mx::Type::Bsdf},
     {DataType::Edf, mx::Type::Edf},
+    {DataType::Vdf, mx::Type::Vdf},
 };
 constexpr std::array StoredOps{
     StoredOp{"selection", StoredDomainRule::Selection, StoredJob::Selection},
@@ -286,7 +287,7 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
         if (node.Parent == NoNode) return std::pair{OpSlotKind::Literal, std::vector<uint32_t>{}};
         return std::pair{OpSlotKind::Copy, std::vector<uint32_t>{std::from_range, LiteralWords(Authored(r, node), node.Entity, input, type)}};
     };
-    // Follow compiler slot order, then append field defaults, native defaults and unused literals.
+    // Follow compiler slot order, then append field defaults and unused literals.
     for (uint32_t n = 0; n < plan.Nodes.size(); ++n) {
         if (!IsOp(plan, n)) continue;
         const auto &op = Authored(r, plan.Nodes[n]).get<const Op>(plan.Nodes[n].Entity);
@@ -298,11 +299,7 @@ OpLayout LayoutOf(const state::Registry &r, const CookPlan &plan) {
             for (const auto &port : lib.Declarations[*resolved.Declaration].Inputs) {
                 const auto socket = InputSocket(*definition, port.Name);
                 const auto in = std::ranges::find(given[n], std::string_view{port.Name}, &mx::TypedInput::Name);
-                if (in == given[n].end()) {
-                    const auto *value = std::get_if<std::vector<uint32_t>>(&port.Default);
-                    if (!port.DefaultGeomProp && value && !value->empty() && !mx::Distribution(lib.Declarations[*resolved.Declaration].Outputs.front().Type)) add(n, port.Name, port.Type, OpSlotKind::Default, *value);
-                    continue;
-                }
+                if (in == given[n].end()) continue;
                 if (!socket || in->Type == mx::Type::Filename) continue; // Embed text in programs and resolve images through the table
                 const auto &link = plan.Inputs[plan.InputFirst[n] + *socket];
                 if (link.FromNode == NoNode && link.Constant) {
@@ -541,10 +538,6 @@ OpGraph OpGraphOf(const state::Registry &r, const CookPlan &plan, const OpLayout
                 // Unresolved nodes lack constant slots and produce a program fault.
                 node.Inputs.push_back({name, slot ? ops::Source{ops::Word{type, slot->Offset}} : ops::Literal{type, std::vector<uint32_t>(mx::Words(type))}});
             }
-        }
-        if (!image && !filter) {
-            for (const auto &slot : slots)
-                if (slot.Kind == OpSlotKind::Default) node.Inputs.push_back({slot.Input, ops::Word{slot.Type, slot.Offset}});
         }
         // Ignore filter text when sampling its output.
         if (!filter) {

@@ -16,7 +16,7 @@ inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view
     if (ShadeUnlit<Fragment, true>(scene, view, ctx, topology, point_coord, base_color, unlit)) return unlit;
     // Skip lighting for fragments with zero coverage.
     if constexpr (!Fragment)
-        if (base_color.a <= 0.0f && scene.Materials(view.MaterialSlot)[ctx.In.MaterialIndex].AlphaMode != MaterialAlphaMode::Mask) return float4(0.0f);
+        if (base_color.a <= 0.0f && !TransparentSurface(scene.Materials(view.MaterialSlot)[ctx.In.MaterialIndex])) return float4(0.0f);
     const PbrClosure cl = EvaluatePbrMaterial<Fragment>(scene, view, ctx, base_color, ctx.LightLut);
     const PbrAreaTerms area = AreaTerms(view, cl, ctx.LightLut);
     const bool filter = Filtered && FilterShadows;
@@ -43,7 +43,7 @@ inline float4 ShadeRaster(const thread Scene &scene, constant SceneViewUBO &view
         } else direct += reflected * visibility;
     });
     const PbrImageLight image = ImageLight(scene, view, ctx, cl);
-    const float4 color = PbrSurfaceColor<Fragment, true>(scene, view, ctx, cl, direct + image.Diffuse + image.Glossy, image.Occlusion);
+    const float4 color = PbrSurfaceColor(scene, view, ctx, cl, direct + image.Diffuse + image.Glossy, image.Occlusion);
     if (filter) {
         const float scale = PbrSurfaceScale(scene, view, ctx);
         sampled = {shadowed * scale, unshadowed * scale};
@@ -118,8 +118,10 @@ kernel void PbrTransparentShade(uint entry [[thread_position_in_grid]], SCENE_AR
         float3 normal;
         const uint pattern_word = EnablePatterns && decoded.Topology == uint(MeshPrimitiveTopology::Triangle) ? PatternFragmentWord(view, entry) : 0u;
         color = ShadeDecoded<false, false>(Scene{bindless, view, theme, workspace}, decoded, pattern_word, RASTER_RAYS, sampled, normal);
+        device const PBRMaterial &material = BindlessBuffer(PBRMaterial, bindless, view.MaterialSlot)[decoded.V.MaterialIndex];
+        color.rgb *= ForegroundWeight(material, color.a);
     }
-    const uint2 stored = as_type<uint2>(color.a > 0.0f ? half4(float4(color.rgb * color.a, color.a)) : half4(-1.0h));
+    const uint2 stored = as_type<uint2>(any(color != 0.f) ? half4(color) : half4(-1.0h));
     listed[2] = stored.x;
     listed[3] = stored.y;
 }

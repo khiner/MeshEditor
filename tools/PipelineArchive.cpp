@@ -13,7 +13,7 @@ void CreateBuiltinPipelines(mtl::LibraryCache &cache) {
     Pipelines render{cache};
     // Use featureless studio and scene lighting variants including opaque single-sided shadows for scene lights.
     const auto scene_lights = FeatureBit(PbrFeature::SceneLights);
-    for (const auto mask : {PbrFeatureMask{}, scene_lights, scene_lights | PbrFeature::Shadows | PbrFeature::OpaqueShadows | PbrFeature::CullShadowBackfaces}) (void)render.Main.Compiler.Variant(mask);
+    for (const auto mask : {PbrFeatureMask{}, scene_lights, scene_lights | PbrFeature::Shadows | PbrFeature::OpaqueShadows | PbrFeature::CullShadowBackfaces}) (void)render.Main.Compiler.StaticVariant(mask);
     (void)mtl::ImGuiPipeline(cache, mtl::Format::Color);
 }
 } // namespace

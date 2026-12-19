@@ -1,6 +1,7 @@
 #include "metal/Shader.h"
 #include "gpu/BindlessBindings.h"
 #include "metal/AutoreleaseScope.h"
+#include "metal/Program.h"
 
 #include "metal/MetalCpp.h"
 
@@ -124,6 +125,19 @@ std::shared_ptr<const Resident<MTL::IntersectionFunctionTable>> MakeIntersection
     auto table = NS::TransferPtr(state->newIntersectionFunctionTable(descriptor.get(), stage...));
     table->setFunction(state->functionHandle(Str(ref.Intersection).get(), stage...), 0);
     table->setFunction(state->functionHandle(Str("RayPointAccepted").get(), stage...), 1);
+    if (ref.Programs) {
+        struct Linked {
+            Resident<MTL::IntersectionFunctionTable> Table;
+            Resident<MTL::VisibleFunctionTable> Programs;
+        };
+        auto linked = std::make_shared<Linked>();
+        ref.Programs->Bind.emplace_back([linked, state, table = std::move(table)](const ProgramRegistry &registry) mutable {
+            linked->Programs = registry.Table(state);
+            table->setVisibleFunctionTable(linked->Programs.get(), 0);
+            linked->Table = {registry.Ctx, std::move(table)};
+        });
+        return {linked, &linked->Table};
+    }
     return std::make_shared<const Resident<MTL::IntersectionFunctionTable>>(cache.Ctx, std::move(table));
 }
 
@@ -345,7 +359,8 @@ RenderPipeline MakeRenderPipeline(
     if (fragment) {
         fragment_function = MakeFunctionDescriptor(cache, *fragment);
         descriptor->setFragmentFunctionDescriptor(fragment_function.get());
-        descriptor->setSupportFragmentBinaryLinking(fragment->BinaryLinking);
+        if (fragment->Programs) fragment_functions = fragment->Programs->Binaries.get();
+        descriptor->setSupportFragmentBinaryLinking(fragment->BinaryLinking || fragment_functions);
         if (const auto linking = MakeIntersectionLinking(cache, *fragment)) descriptor->setFragmentStaticLinkingDescriptor(linking.get());
     }
     ConfigureColorAttachments(descriptor->colorAttachments(), formats, blends);
@@ -398,7 +413,8 @@ ComputePipeline::ComputePipeline(LibraryCache &cache, FunctionRef fn, const NS::
     descriptor->setLabel(Str(fn.Name).get());
     const auto function = MakeFunctionDescriptor(cache, fn);
     descriptor->setComputeFunctionDescriptor(function.get());
-    descriptor->setSupportBinaryLinking(fn.BinaryLinking);
+    if (fn.Programs) functions = fn.Programs->Binaries.get();
+    descriptor->setSupportBinaryLinking(fn.BinaryLinking || functions);
     if (const auto linking = MakeIntersectionLinking(cache, fn)) descriptor->setStaticLinkingDescriptor(linking.get());
     NS::Error *error = nullptr;
     if (!functions) PipelineState = cache.FindComputePipeline(descriptor.get());

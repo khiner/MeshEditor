@@ -2562,7 +2562,14 @@ std::optional<AttributeValue> SingleOf(const state::Registry &r, const CookPlan 
     const std::string_view name{NodeSockets(plan, node)[socket].Name};
     const auto slot = std::ranges::find_if(cook.Layout.Slots, [&](const OpLayout::Slot &s) { return s.Node == node && s.Input == name && s.Kind != OpSlotKind::Read; });
     AttributeValue words{};
-    std::ranges::copy(r.Resources.get<const GpuBuffers>().OpValues.Get({cook.Values.Offset + slot->Offset, mx::Words(slot->Type)}), words.begin());
+    if (slot == cook.Layout.Slots.end()) {
+        // Omitted inputs have no value slot. Use the resolved overload's default.
+        const auto &decl = mx::Libraries().Declarations[*cook.Layout.Nodes[node].Declaration];
+        const auto &port = decl.Inputs[mx::PortOf(decl, name)];
+        const auto *value = std::get_if<std::vector<uint32_t>>(&port.Default);
+        if (!value || value->size() != mx::Words(port.Type)) return {};
+        std::ranges::copy(*value, words.begin());
+    } else std::ranges::copy(r.Resources.get<const GpuBuffers>().OpValues.Get({cook.Values.Offset + slot->Offset, mx::Words(slot->Type)}), words.begin());
     return words;
 }
 // Write to a temporary on the output domain and broadcast scalar inputs over the input domain.
@@ -2605,6 +2612,7 @@ void EvaluateStored(state::Registry &r, const CookPlan &plan, std::vector<Socket
     auto field = attributes[0];
     if (fielded && link.FromNode == NoNode) {
         const auto words = SingleOf(r, plan, values, cook, node, 0u);
+        if (!words) return fail(NodeFault::Parameter);
         field = TemporaryOf(meshes, id, work, TemporaryName(node, 0u), ops::AttributeDomainOf(input_domain), storage, *words);
     }
     if (fielded && field == InvalidOffset) return;

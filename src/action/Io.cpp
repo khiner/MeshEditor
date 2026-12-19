@@ -96,7 +96,7 @@ void Apply(state::Registry &r, const Action &action) {
                 } else Fail(r, std::format("Unsupported file format: '{}'", ext));
             },
             [&](const SaveGltf &a) {
-                const auto bake = graph::BakeMaterialInputs(r, a.BakeSize, "glTF", "it exports");
+                const auto bake = graph::BakeMaterialInputs(r, a.BakeSize, SurfaceModel::Gltf);
                 std::vector<std::string> warnings;
                 if (auto save = gltf::SaveGltf(a.Path, r, {.Baked = bake.Materials, .Warnings = &warnings}); !save) {
                     return Fail(r, std::format("Error saving glTF file '{}': {}", a.Path.string(), save.error()));
@@ -110,7 +110,7 @@ void Apply(state::Registry &r, const Action &action) {
                 }
             },
             [&](const SaveUsd &a) {
-                const auto bake = graph::BakeMaterialInputs(r, a.BakeSize, "UsdPreviewSurface", "its preview surface exports");
+                const auto bake = graph::BakeMaterialInputs(r, a.BakeSize, SurfaceModel::UsdPreview);
                 const auto save = usd::SaveStage(a.Path, r, bake, a.SamplesPerFrame);
                 if (!save) return Fail(r, std::format("Error saving USD file '{}': {}", a.Path.string(), save.error()));
                 for (const auto &problem : *save) Fail(r, std::format("Saved USD file '{}': {}", a.Path.string(), problem));

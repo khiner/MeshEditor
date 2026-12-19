@@ -47,6 +47,7 @@ AttributeDomain AttributeDomainOf(Domain);
 Domain DomainOf(AttributeDomain);
 
 // Resolve attributes directly or through incident vertices and faces and omit the value slot for InvalidOffset.
+OpAttributeRef AttributeRef(const MeshStore &, Domain, uint32_t attribute);
 std::vector<OpAttributeRef> AttributeTable(const MeshStore &, Domain, std::span<const uint32_t> attributes);
 // Write one value per live element to each corresponding output attribute.
 void RecordElements(mtl::ComputeChain &, const Drivers &, const MeshStore &, uint32_t id, Domain, const Compiled &, SlotOffset values, std::span<const OpAttributeRef> attributes, std::span<const OpImageTexture> images, std::span<const NamedAttributeRef> outputs, float frame, float time);

@@ -217,8 +217,9 @@ template<typename T> consteval std::string_view TypeNameView() {
 } // namespace detail
 template<typename T> inline constexpr auto TypeName = fixed_string<detail::TypeNameView<T>().size() + 1>{detail::TypeNameView<T>()};
 
-template<auto M> auto &Get(auto &obj) {
-    if constexpr (IsAt<std::remove_cv_t<decltype(M)>>) {
+template<auto M, auto... Rest> auto &Get(auto &obj) {
+    if constexpr (sizeof...(Rest)) return Get<Rest...>(Get<M>(obj));
+    else if constexpr (IsAt<std::remove_cv_t<decltype(M)>>) {
         auto &[... members] = obj;
         return members...[std::remove_cv_t<decltype(M)>::Index];
     } else {

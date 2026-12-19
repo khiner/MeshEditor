@@ -1,6 +1,7 @@
 #pragma once
-#include "IridescenceBRDF.metal"
+#include "MaterialX.h"
 #include "RayHistory.h"
+#include "SurfacePoint.metal"
 #include "TiledAlpha.h"
 #include "VisibilityDecode.metal"
 #include "gpu/Hash.h"
@@ -10,20 +11,13 @@
 #include <metal_raytracing>
 using namespace raytracing;
 
-constant bool TexturesConstant [[function_constant(uint(PbrFeature::Textures))]];
-constant bool UvSetsConstant [[function_constant(uint(PbrFeature::UvSets))]];
 // Select 0, 1 or 4 coordinate sets by Textures and UvSets and use 4 for unspecialized pipelines.
 constant uint ShadedUvSets = !is_function_constant_defined(TexturesConstant) ? 4u : !TexturesConstant ? 0u :
     UvSetsConstant                                                                                    ? 4u :
                                                                                                         1u;
-constant bool TextureChannelsConstant [[function_constant(uint(PbrFeature::TextureChannels))]];
 // Enable separate channels and metallic and opacity textures with TextureChannels or unspecialized pipelines.
 // Otherwise use glTF channels with metallic in roughness and opacity in base color.
 constant bool ReadsChannels = !is_function_constant_defined(TextureChannelsConstant) || TextureChannelsConstant;
-constant bool EnableIridescence [[function_constant(uint(PbrFeature::Iridescence))]];
-constant bool EnableOpenPbr [[function_constant(uint(PbrFeature::OpenPbr))]];
-constant bool EnableTiledAlpha [[function_constant(uint(PbrFeature::TiledAlpha))]];
-constant bool EnableAlphaBlend [[function_constant(uint(PbrFeature::AlphaBlend))]];
 
 // Return thin film thickness in nanometers.
 // A film without thickness has no weight.
@@ -40,6 +34,8 @@ using RayIntersections = intersection_function_table<triangle_data, instancing>;
 enum class RayHitMode : uint {
     Nearest,
     SkipTransmission,
+    Continue,
+    Shadow,
     Gather,
     GatherPastGlass,
     Glass,
@@ -78,7 +74,8 @@ struct RayHitFilter {
     constant WorkspaceLights *Workspace;
     RayGeometry Geometry;
     RayHitMode Mode;
-    // Sum −log2 of uncovered fractions in integer RayDepthUnit steps for order independence.
+    // Gather sums −log2 of uncovered fractions in RayDepthUnit steps.
+    // A continuation carries coverage. A nearest shadow hit packs coverage and transmission.
     uint Depth;
     // The instance and primitive of a triangle the ray passes through, or invalid for none.
     uint2 Passed;
@@ -227,6 +224,74 @@ constant float RayDepthUnit = 1.0f / 65536.0f;
 // Treat remaining light at or below 2⁻²⁴ as zero.
 constant uint RayOpaqueDepth = 24u << 16u;
 inline float RayGatheredTransmittance(const thread RayHitFilter &filter) { return filter.Depth >= RayOpaqueDepth ? 0.0f : exp2(-float(filter.Depth) * RayDepthUnit); }
+// Filter textures over the projected ray footprint using surface derivatives.
+inline float HitFootprint(const thread DecodedSurface &surface, float footprint) { return footprint / max(min(length(surface.PositionDx), length(surface.PositionDy)), 1e-6f); }
+// Include weighted corners for named attribute reads.
+inline void HitSurfacePoint(const thread Scene &scene, const thread RayGeometry &geometry, uint4 hit, float ray_footprint, uint needs, device const OpAttributeRef *attributes, thread OpPoint &p, thread OpPoint *neighbors, thread float2 *texcoords) {
+    if (!(needs & (OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsColor | OpNeedsTexcoords)) && !attributes) return;
+    const RayTriangle triangle = ResolveRayTriangle(scene, geometry, hit.x, hit.y);
+    const DrawData draw = triangle.Draw;
+    p.World = BindlessBuffer(Affine, scene.B, scene.View.ModelSlot) + draw.FirstInstance;
+    const float2 barycentric = as_type<float2>(hit.zw);
+    if (draw.PointData.Slot != InvalidSlot) {
+        const auto surface = RayPointSurface(scene, triangle, barycentric);
+        ParticleFields(scene, draw, triangle.Triangle, barycentric.x, surface.V.WorldPosition, surface.V.WorldNormal, surface.V.VertexColor, attributes, p, neighbors);
+        return;
+    }
+    SurfaceCorners corners;
+    uint3 corner_ids, vertex_ids;
+    for (uint c = 0u; c < 3u; ++c) {
+        const uint corner = TriangleCornerHandle(scene.B, draw.TriangleSlot, draw.Connectivity, triangle.Triangle, c), vertex_id = scene.CornerVertex(draw, corner);
+        corner_ids[c] = corner;
+        vertex_ids[c] = vertex_id;
+        if (needs & OpNeedsPosition) corners.Position[c] = scene.GetLocalPosition(draw, vertex_id);
+        if (needs & OpNeedsNormal) corners.Normal[c] = CornerNormal(scene, draw, corner, vertex_id, scene.CornerFace(draw, corner), false, float3(0.0f));
+        if (needs & OpNeedsTangent) corners.Tangent[c] = draw.CornerTangent.Slot != InvalidSlot ? scene.CornerTangent(draw.CornerTangent, corner) : float4(0.0f);
+        if (needs & OpNeedsColor) corners.Color[c] = draw.CornerColor.Slot != InvalidSlot ? scene.CornerColor(draw.CornerColor, corner) : float4(1.0f);
+    }
+    SurfaceFields(corners, needs, float3(1.0f - barycentric.x - barycentric.y, barycentric), p);
+    if (attributes) SurfaceElements(p, scene.B, attributes, corner_ids, vertex_ids, scene.CornerFace(draw, corner_ids[0]), float3(1.0f - barycentric.x - barycentric.y, barycentric));
+    if (!(needs & (OpNeedsTexcoords | OpNeedsNeighbors))) return;
+    // Sample material textures with the decoded surface coordinates and derivatives.
+    const DecodedSurface surface = DecodeRaySurface(scene, geometry, hit.x, hit.y, barycentric);
+    const float footprint = HitFootprint(surface, ray_footprint);
+    const float2 sets[4]{surface.V.TexCoord0, surface.V.TexCoord1, surface.V.TexCoord2, surface.V.TexCoord3};
+    for (uint s = 0u; s < 4u && (needs & OpNeedsTexcoords); ++s) {
+        texcoords[s] = sets[s];
+        texcoords[4u + s] = surface.UvDx[s] * footprint;
+        texcoords[8u + s] = surface.UvDy[s] * footprint;
+        p.Texcoords[s] = float2(sets[s].x, 1.0f - sets[s].y);
+    }
+    if (!(needs & OpNeedsNeighbors)) return;
+    for (uint axis = 0u; axis < 2u; ++axis) {
+        thread OpPoint &neighbor = neighbors[axis];
+        neighbor = p;
+        if (needs & OpNeedsPosition) neighbor.Position = p.Position + (corners.Position[axis + 1u] - corners.Position[0]) * footprint;
+        if (attributes) {
+            neighbor.Weights[0] -= footprint;
+            neighbor.Weights[axis + 1u] += footprint;
+        }
+        NeighborTexcoords(neighbor, texcoords, axis, 0xFu, needs);
+    }
+}
+
+constant bool GraphCoverage = is_function_constant_defined(EnableGraphCoverage) && EnableGraphCoverage;
+inline bool ProceduralCoverage(device const PBRMaterial &m) {
+    return GraphCoverage && (m.GraphInputs & (GraphOpacity | GraphDirectMask)) == GraphOpacity && m.AlphaMode != MaterialAlphaMode::Opaque;
+}
+inline float2 RayGraphCoverage(OpPrograms programs, const thread Scene &scene, const thread RayGeometry &rt, uint instance, uint primitive, float2 barycentric, uint material) {
+    MaterialPattern pattern = BindlessBuffer(MaterialPattern, scene.B, scene.View.PatternSlot)[material];
+    pattern.Program.Index = pattern.Alpha ^ ProceduralAlpha;
+    OpPoint p, neighbors[2];
+    float2 texcoords[12];
+    PatternPoint(p, scene.B, scene.View, pattern, neighbors, texcoords);
+    const uint mesh = scene.InstanceRecords(scene.View.InstanceRecordSlot)[rt.Instances[instance].InstanceSlot].Mesh;
+    HitSurfacePoint(scene, rt, uint4(instance, primitive, as_type<uint2>(barycentric)), 0.f, pattern.Program.Needs | OpNeedsColor, PatternAttributes(scene.B, pattern, mesh), p, neighbors, texcoords);
+    uint values[2]{};
+    OpRun(programs, scene.B, pattern.Program, p, values);
+    const bool opacity = (pattern.Inputs & (1ul << uint(PbrInput::Alpha))) != 0;
+    return float2(opacity ? as_type<float>(values[0]) * p.Color.a : 1.f, as_type<float>(values[uint(opacity)]));
+}
 // The alpha of a layer a ray crosses, from the material's pattern data, its factor alone, or else the decoded surface.
 inline float RayLayerAlpha(const thread Scene &scene, const thread RayGeometry &rt, const thread RayTriangle &triangle, uint instance, uint primitive, float2 barycentric, uint material_index, device const PBRMaterial &material) {
     const uint tiled = RayTiledAlphaWord(scene, material_index);
@@ -236,19 +301,36 @@ inline float RayLayerAlpha(const thread Scene &scene, const thread RayGeometry &
 }
 // End gathering at opaque layers, masked layers meeting the cutoff and full-coverage blended layers.
 // A blended layer adds -log2 of its uncovered part to the ray's depth.
-inline bool RayGatherLayer(const thread Scene &scene, const thread RayGeometry &rt, const thread RayTriangle &triangle, uint instance, uint primitive, float2 barycentric, uint material_index, device const PBRMaterial &material, bool transmissive, RayHitMode mode, thread uint &depth) {
-    const bool glass = transmissive && mode != RayHitMode::Gather;
-    if (glass != (mode == RayHitMode::Glass)) return false;
-    if (material.AlphaMode == MaterialAlphaMode::Opaque) return true;
-    const float alpha = RayLayerAlpha(scene, rt, triangle, instance, primitive, barycentric, material_index, material);
-    if (material.AlphaMode == MaterialAlphaMode::Mask || glass) return material.AlphaMode != MaterialAlphaMode::Mask || alpha >= material.AlphaCutoff;
-    const float uncovered = 1.0f - saturate(alpha);
-    depth = uncovered <= 0.0f ? RayOpaqueDepth : min(depth + uint(rint(-log2(uncovered) / RayDepthUnit)), RayOpaqueDepth);
-    return depth >= RayOpaqueDepth;
+inline bool RayAcceptLayer(OpPrograms programs, const thread Scene &scene, const thread RayGeometry &rt, const thread RayTriangle &triangle, uint instance, uint primitive, float2 barycentric, uint index, device const PBRMaterial &m, ray_data RayHitFilter &filter) {
+    const auto mode = filter.Mode;
+    if (mode < RayHitMode::Continue) {
+        if (mode == RayHitMode::SkipTransmission && Transmissive(m)) return false;
+        return m.AlphaMode != MaterialAlphaMode::Mask || DeferredMask(m) || RayLayerAlpha(scene, rt, triangle, instance, primitive, barycentric, index, m) >= m.AlphaCutoff;
+    }
+    const bool nearest = mode == RayHitMode::Shadow || mode == RayHitMode::Glass;
+    if (mode >= RayHitMode::Gather && (Transmissive(m) && mode != RayHitMode::Gather) != (mode == RayHitMode::Glass)) return false;
+    const bool opacity = ProceduralCoverage(m);
+    const bool transmission = nearest && GraphCoverage && (m.GraphInputs & GraphTransmission);
+    float2 values(1);
+    if (opacity || transmission) values = RayGraphCoverage(programs, scene, rt, instance, primitive, barycentric, index);
+    if (m.AlphaMode == MaterialAlphaMode::Mask || (!nearest && m.AlphaMode == MaterialAlphaMode::Blend)) {
+        const float alpha = opacity ? values.x : RayLayerAlpha(scene, rt, triangle, instance, primitive, barycentric, index, m);
+        if (m.AlphaMode == MaterialAlphaMode::Mask) {
+            if (alpha < m.AlphaCutoff) return false;
+        } else if (mode == RayHitMode::Continue) {
+            filter.Depth = as_type<uint>(saturate(alpha));
+        } else {
+            const float uncovered = 1.f - saturate(alpha);
+            filter.Depth = uncovered <= 0.f ? RayOpaqueDepth : min(filter.Depth + uint(rint(-log2(uncovered) / RayDepthUnit)), RayOpaqueDepth);
+            return filter.Depth >= RayOpaqueDepth;
+        }
+    }
+    if (nearest && (opacity || transmission)) filter.Depth = as_type<uint>(half2(saturate(values)));
+    return true;
 }
 // Test every crossing to preserve coincident triangles behind rejected hits.
 [[intersection(triangle, triangle_data, instancing)]]
-bool RayHitAccepted(uint instance [[instance_id]], uint primitive [[primitive_id]], float2 barycentric [[barycentric_coord]], bool front [[front_facing]], ray_data RayHitFilter &filter [[payload]]) {
+bool RayHitAccepted(uint instance [[instance_id]], uint primitive [[primitive_id]], float2 barycentric [[barycentric_coord]], bool front [[front_facing]], ray_data RayHitFilter &filter [[payload]], OpPrograms programs [[buffer(0)]]) {
     if (all(filter.Passed == uint2(instance, primitive))) return false;
     const Scene scene{*filter.B, *filter.View, *filter.Theme, *filter.Workspace};
     const RayGeometry geometry = filter.Geometry;
@@ -257,23 +339,15 @@ bool RayHitAccepted(uint instance [[instance_id]], uint primitive [[primitive_id
     if (RayElementHidden(scene, triangle)) return false;
     const uint material_index = triangle.Material(scene);
     device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[material_index];
-    const bool transmissive = !material.Unlit && material.Transmission.Factor > 0.0f;
-    if (filter.Mode == RayHitMode::SkipTransmission && transmissive) return false;
-    if (!front && !material.DoubleSided && !(transmissive && material.Volume.ThicknessFactor > 0.0f)) return false;
-    if (filter.Mode >= RayHitMode::Gather) {
-        uint depth = filter.Depth;
-        const bool accepted = RayGatherLayer(scene, geometry, triangle, instance, primitive, barycentric, material_index, material, transmissive, filter.Mode, depth);
-        filter.Depth = depth;
-        return accepted;
-    }
-    return material.AlphaMode != MaterialAlphaMode::Mask || RayLayerAlpha(scene, geometry, triangle, instance, primitive, barycentric, material_index, material) >= material.AlphaCutoff;
+    if (!front && !material.DoubleSided && !(Transmissive(material) && material.Volume.ThicknessFactor > 0.0f)) return false;
+    return RayAcceptLayer(programs, scene, geometry, triangle, instance, primitive, barycentric, material_index, material, filter);
 }
 struct PointIntersection {
     bool Accepted [[accept_intersection]];
     float Distance [[distance]];
 };
 [[intersection(bounding_box, triangle_data, instancing)]]
-PointIntersection RayPointAccepted(uint instance [[instance_id]], uint primitive [[primitive_id]], float3 origin [[origin]], float3 direction [[direction]], float minimum [[min_distance]], float maximum [[max_distance]], ray_data RayHitFilter &filter [[payload]]) {
+PointIntersection RayPointAccepted(uint instance [[instance_id]], uint primitive [[primitive_id]], float3 origin [[origin]], float3 direction [[direction]], float minimum [[min_distance]], float maximum [[max_distance]], ray_data RayHitFilter &filter [[payload]], OpPrograms programs [[buffer(0)]]) {
     if (all(filter.Passed == uint2(instance, primitive))) return {};
     const Scene scene{*filter.B, *filter.View, *filter.Theme, *filter.Workspace};
     const RayGeometry geometry = filter.Geometry;
@@ -287,15 +361,8 @@ PointIntersection RayPointAccepted(uint instance [[instance_id]], uint primitive
     if (!hit.Valid) return {};
     const uint index = surface.Material(scene);
     device const auto &material = scene.Materials(scene.View.MaterialSlot)[index];
-    const bool transmissive = !material.Unlit && material.Transmission.Factor > 0.f;
-    if (filter.Mode == RayHitMode::SkipTransmission && transmissive) return {};
     const auto coordinates = PointCoordinates(hit);
-    if (filter.Mode >= RayHitMode::Gather) {
-        uint depth = filter.Depth;
-        const bool accept = RayGatherLayer(scene, geometry, surface, instance, primitive, coordinates, index, material, transmissive, filter.Mode, depth);
-        filter.Depth = depth;
-        if (!accept) return {};
-    } else if (material.AlphaMode == MaterialAlphaMode::Mask && RayLayerAlpha(scene, geometry, surface, instance, primitive, coordinates, index, material) < material.AlphaCutoff) return {};
+    if (!RayAcceptLayer(programs, scene, geometry, surface, instance, primitive, coordinates, index, material, filter)) return {};
     filter.PointCoordinates = coordinates;
     return {true, hit.Distance / scale};
 }
@@ -310,11 +377,13 @@ inline auto RayAcceptedHit(ray r, thread RayHitFilter &filter, bool any = false)
     query.accept_any_intersection(any);
     return query.intersect(r, filter.Geometry.Acceleration, ~0u, filter.Geometry.Intersections, filter);
 }
-inline RayHit TraceRayHit(const thread Scene &scene, const thread RayScene &rt, float3 origin, float3 direction, bool skip_transmission = false, thread float3 *cached_light = nullptr, thread bool *cache_hit = nullptr) {
+inline RayHit TraceRayHit(const thread Scene &scene, const thread RayScene &rt, float3 origin, float3 direction, bool skip_transmission = false, thread float *coverage = nullptr, thread float3 *cached_light = nullptr, thread bool *cache_hit = nullptr) {
     const RayGeometry geometry = rt.Geometry();
-    RayHitFilter filter = MakeRayHitFilter(scene, geometry, skip_transmission ? RayHitMode::SkipTransmission : RayHitMode::Nearest);
+    RayHitFilter filter = MakeRayHitFilter(scene, geometry, coverage ? RayHitMode::Continue : skip_transmission ? RayHitMode::SkipTransmission :
+                                                                                                                  RayHitMode::Nearest);
     const auto hit = RayAcceptedHit(ray{origin, direction, 0.0f, INFINITY}, filter);
     if (hit.type == intersection_type::none) return {};
+    if (coverage) *coverage = as_type<float>(filter.Depth);
     if (hit.type == intersection_type::bounding_box) {
         const float2 coords = filter.PointCoordinates;
         auto decoded = RayPointSurface(scene, ResolveRayTriangle(scene, geometry, hit.instance_id, hit.primitive_id), coords);
@@ -367,7 +436,7 @@ inline bool RayOccluded(const thread Scene &scene, const thread RayGeometry &rt,
     if (opaque && !rt.Casters) return RayOpaqueOccluded(rt.Acceleration, origin, direction, maximum, cull_backfaces, ~0u);
     if (maximum <= 0.0f) return false;
     if (RayOpaqueInstanceHit(scene, rt, origin, direction, maximum)) return true;
-    RayHitFilter filter = MakeRayHitFilter(scene, rt);
+    RayHitFilter filter = MakeRayHitFilter(scene, rt, RayHitMode::Shadow);
     return RayAcceptedHit(ray{origin, direction, 0.0f, maximum}, filter, true).type != intersection_type::none;
 }
 inline uint RayHash(uint x) { return HashMix(x); }
@@ -384,12 +453,29 @@ inline float3x3 RayFrame(float3 n) {
 inline device const RayMediumState &RayCameraState(const thread RayScene &rt) {
     return *reinterpret_cast<device const RayMediumState *>(rt.Environment);
 }
+inline float3 applyVolumeAttenuation(float3 radiance, float dist, float3 color, float depth) {
+    if (depth <= 0.f || dist <= 0.f) return radiance;
+    color = saturate(color);
+    return radiance * (isinf(dist) ? select(float3(0), float3(1), color >= 1.f) : pow(color, float3(dist / depth)));
+}
+inline float3 Unscattered(float3 scatter, float g, float dist) {
+    const float3 extinction = max(scatter, 0.f) * (1.f - clamp(g, -1.f, 1.f));
+    return isinf(dist) ? select(float3(1), float3(0), extinction > 0.f) : exp(-extinction * dist);
+}
+inline float3 VolumeAttenuation(pbrlib::Volume medium, float dist) {
+    return isinf(dist) ? select(float3(1), float3(0), medium.Absorption > 0.f) : exp(-medium.Absorption * dist);
+}
+inline float3 SegmentAttenuation(device const PBRMaterial &m, float dist) {
+    const auto color = float3(m.Volume.AttenuationColor);
+    if (EnableOpenPbr && m.Model == SurfaceModel::OpenPbr) {
+        const auto medium = pbrlib::OpenPbrMedium(color, m.Volume.AttenuationDistance, m.OpenPbr.TransmissionScatter, m.OpenPbr.TransmissionScatterAnisotropy);
+        return VolumeAttenuation(medium, dist) * Unscattered(medium.Scattering, medium.Anisotropy, dist);
+    }
+    return applyVolumeAttenuation(float3(1), dist, color, m.Volume.AttenuationDistance);
+}
 inline float3 RayMediumAttenuation(const thread Scene &scene, const thread RayMediumState &media, float length) {
-    if (media.Count == 0u || length <= 0.0f) return float3(1);
-    device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[media.Materials[media.Count - 1u]];
-    if (material.Volume.AttenuationDistance <= 0.0f) return float3(1);
-    const float3 color = clamp(float3(material.Volume.AttenuationColor), 0.0f, 1.0f);
-    return isinf(length) ? select(float3(0), float3(1), color >= 1.0f) : pow(color, float3(length / material.Volume.AttenuationDistance));
+    if (media.Count == 0u || length <= 0.f) return float3(1);
+    return SegmentAttenuation(scene.Materials(scene.View.MaterialSlot)[media.Materials[media.Count - 1u]], length);
 }
 inline uint RayMediumFind(const thread RayMediumState &media, uint object) {
     uint found = media.Count;
@@ -421,7 +507,7 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
             else return float3(RayGatheredTransmittance(filter));
         }
         filter.Mode = RayHitMode::Glass;
-    } else filter.Mode = RayHitMode::Nearest;
+    } else filter.Mode = RayHitMode::Shadow;
     float3 weight(RayGatheredTransmittance(filter));
     float previous = 0.0f;
     ray r{origin, direction, 0.0f, maximum};
@@ -442,7 +528,7 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
         const thread DrawData &draw = triangle.Draw;
         const uint material_index = triangle.Material(scene);
         device const PBRMaterial &material = scene.Materials(scene.View.MaterialSlot)[material_index];
-        const bool glass = Glass && !material.Unlit && material.Transmission.Factor > 0.0f;
+        const bool glass = Glass && Transmissive(material);
         const bool solid = glass && material.Volume.ThicknessFactor > 0.0f;
         const bool blend = material.AlphaMode == MaterialAlphaMode::Blend;
         if (!style && (!glass || !transmit_glass) && !blend && material.AlphaMode != MaterialAlphaMode::Mask) return float3(0);
@@ -466,8 +552,8 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
                 surface.GeometricNormal = RayGeometricNormal(scene, draw, positions[1] - positions[0], positions[2] - positions[0]);
             }
         } else surface = DecodeRaySurface(scene, rt, hit.instance_id, hit.primitive_id, hit.triangle_barycentric_coord);
-        const float alpha = material.AlphaMode == MaterialAlphaMode::Opaque ? 1.0f :
-                                                                              clamp(tiled && draw.PointData.Slot == InvalidSlot ? RayTiledAlpha(scene, triangle, hit.triangle_barycentric_coord, material_index, tiled) : RaySurfaceAlpha(scene, surface, material), 0.0f, 1.0f);
+        const float alpha = ProceduralCoverage(material) ? float(as_type<half2>(filter.Depth).x) : material.AlphaMode == MaterialAlphaMode::Opaque ? 1.0f :
+                                                                                                                                                     clamp(tiled && draw.PointData.Slot == InvalidSlot ? RayTiledAlpha(scene, triangle, hit.triangle_barycentric_coord, material_index, tiled) : RaySurfaceAlpha(scene, surface, material), 0.0f, 1.0f);
         if (blend && alpha == 0.0f) continue;
         const float segment = hit.distance - previous;
         if constexpr (Glass) weight *= RayMediumAttenuation(scene, media, segment);
@@ -484,23 +570,25 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
             weight *= 1 - alpha * block;
         } else {
             float metallic = material.MetallicFactor;
-            float transmission = material.Transmission.Factor;
+            const bool linked = GraphCoverage && (material.GraphInputs & GraphTransmission);
+            float transmission = linked ? float(as_type<half2>(filter.Depth).y) : material.Transmission.Factor;
             float3 tint = material.BaseColorFactor.rgb * surface.V.VertexColor.rgb;
             if (material.MetallicTexture.Texture.Slot != InvalidSlot) metallic *= RaySurfaceChannel(scene, surface, material.MetallicTexture, ColorChannel::Blue);
             transmission *= 1.0f - saturate(metallic);
-            if (material.Transmission.Texture.Texture.Slot != InvalidSlot) transmission *= RaySurfaceChannel(scene, surface, material.Transmission.Texture, ColorChannel::Red);
+            if (!linked && material.Transmission.Texture.Texture.Slot != InvalidSlot) transmission *= RaySurfaceChannel(scene, surface, material.Transmission.Texture, ColorChannel::Red);
             if (material.BaseColorTexture.Slot != InvalidSlot) tint *= RaySurfaceTexel(scene, surface, material.BaseColorTexture).rgb;
+            if (EnableOpenPbr && material.Model == SurfaceModel::OpenPbr)
+                tint = material.Volume.AttenuationDistance > 0.f ? float3(1) : float3(material.Volume.AttenuationColor);
             // Use exterior incidence on both sides for straight rays without internal focusing or total internal reflection.
             const float cosine = abs(dot(surface.GeometricNormal, direction));
-            float3 f = DielectricFresnel(cosine, 1.0f / material.Ior);
+            float3 f = pbrlib::mx_fresnel_dielectric(cosine, material.Ior);
             // A thin film mixes in its reflectance by its weight, as on the shaded surface.
             if (EnableIridescence && material.Iridescence.Factor > 0.0f) {
                 float weight = material.Iridescence.Factor, thickness = material.Iridescence.ThicknessMaximum;
                 if (material.Iridescence.Texture.Texture.Slot != InvalidSlot) weight *= RaySurfaceChannel(scene, surface, material.Iridescence.Texture, ColorChannel::Red);
                 if (material.Iridescence.ThicknessTexture.Texture.Slot != InvalidSlot) thickness = mix(material.Iridescence.ThicknessMinimum, material.Iridescence.ThicknessMaximum, RaySurfaceChannel(scene, surface, material.Iridescence.ThicknessTexture, ColorChannel::Green));
                 const float2 film = ThinFilmOf(material, weight, thickness);
-                const float r0 = (material.Ior - 1.0f) / (material.Ior + 1.0f);
-                if (film.x > 0.0f) f = mix(f, evalIridescence(1.0f, material.Iridescence.Ior, cosine, film.y, float3(r0 * r0)), film.x);
+                if (film.x > 0.0f) f = mix(f, pbrlib::mx_fresnel_airy(cosine, pbrlib::mx_init_fresnel_dielectric(material.Ior, film.y, material.Iridescence.Ior)), film.x);
             }
             const float3 reflection = solid ? f : 2.0f * f / (1.0f + f);
             const float3 passed = saturate(transmission) * tint * (1.0f - reflection);
@@ -513,8 +601,7 @@ inline float3 RayTransmittance(const thread Scene &scene, const thread RayGeomet
                     media.Objects[media.Count++] = surface.ObjectId;
                 } else if (!entering) {
                     const uint found = RayMediumFind(media, surface.ObjectId);
-                    if (found == media.Count && material.Volume.AttenuationDistance > 0.0f)
-                        weight *= pow(float3(material.Volume.AttenuationColor), float3(segment / material.Volume.AttenuationDistance));
+                    if (found == media.Count) weight *= SegmentAttenuation(material, segment);
                     RayMediumRemove(media, found);
                 }
             }

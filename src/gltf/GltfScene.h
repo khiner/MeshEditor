@@ -70,6 +70,10 @@ struct LoadResult {
     bool ImportedAnimation{false};
 };
 
+enum class BakeStorage { None,
+                         Uniform,
+                         Texture };
+BakeStorage StorageOf(PbrInput);
 // Return a conflict if another input needs its own texture in a shared computed slot.
 std::optional<std::string> BakeConflict(const state::Registry &, state::Entity material, std::span<const PbrInput> computed);
 

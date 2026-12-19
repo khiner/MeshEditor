@@ -3,6 +3,7 @@
 #include "gpu/EditOverlayConstant.h"
 #include "gpu/MeshletVisibilityConstant.h"
 #include "gpu/RayTemporalConstant.h"
+#include "metal/AutoreleaseScope.h"
 #include "metal/Gpu.h"
 #include "state/Registry.h"
 
@@ -30,8 +31,8 @@ RenderPipeline CreateMeshPipeline(
 }
 
 // `traces` links the function that accepts the triangles its rays cross.
-FunctionRef PbrFunction(const char *name, PbrFeatureMask mask, const char *library = "pbr.metal", bool traces = false) {
-    FunctionRef function{.Path = library, .Name = name, .Intersection = traces ? "RayHitAccepted" : ""};
+FunctionRef PbrFunction(const char *name, PbrFeatureMask mask, const char *library, bool traces, mtl::IntersectionPrograms *coverage) {
+    FunctionRef function{.Path = library, .Name = name, .Intersection = traces ? "RayHitAccepted" : "", .Programs = traces ? coverage : nullptr};
     for (uint32_t index = 0; index < uint32_t(PbrFeature::BoundedAreaShadows); ++index)
         function.Constants.push_back(BoolConstant(index, HasFeature(mask, PbrFeature(index))));
     return function;
@@ -67,12 +68,12 @@ RenderPipeline MeshletElementRaster(mtl::LibraryCache &libraries, FunctionRef me
         FunctionRef{"SelectionElementPick.metal", "SelectionElementPickFragment"};
     return CreateMeshPipeline(libraries, fragment, SelectionFormats(), {}, xray ? DepthOff : DepthTestNoWriteGreaterEqual, std::move(mesh));
 }
-PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats, PbrFeatureMask mask) {
+PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats, PbrFeatureMask mask, mtl::IntersectionPrograms *coverage = nullptr) {
     // In raster shading, trace shadow rays with direct access to computed alpha.
     const bool raster_shadows = HasFeature(mask, PbrFeature::Shadows) && !HasFeature(mask, PbrFeature::RayTracing);
     const auto raster = mask & ~(FeatureBit(PbrFeature::TraceDiffuse) | PbrFeature::TraceReflections | (raster_shadows ? PbrFeatureMask{} : FeatureBit(PbrFeature::Shadows) | PbrFeature::TiledAlpha));
     const char *raster_library = raster_shadows && HasFeature(mask, PbrFeature::BoundedAreaShadows) ? "PbrBounded.metal" : "pbr.metal";
-    const auto raster_function = [&](const char *name, PbrFeatureMask features) { return PbrFunction(name, features, raster_library, raster_shadows); };
+    const auto raster_function = [&](const char *name, PbrFeatureMask features) { return PbrFunction(name, features, raster_library, raster_shadows, coverage); };
     // Filtered surfaces write their color, and their sized and area lights' shadowed and unshadowed light.
     const bool filtered = HasFeature(mask, PbrFeature::FilteredShadows);
     const PassFormats filtered_formats{{formats.Color.front(), Format::HdrColor, Format::HdrColor}, formats.Depth};
@@ -95,7 +96,7 @@ PbrVariant MakeVariant(mtl::LibraryCache &libraries, const PassFormats &formats,
     if (HasFeature(mask, PbrFeature::RayTracing)) {
         const auto triangles = mask & ~FeatureBit(PbrFeature::NonTriangleTopology);
         const auto kernel = [&](const char *name, PbrFeatureMask features, const char *library = "RayLighting.metal") {
-            return mtl::ComputePipeline{libraries, PbrFunction(name, features, library, true)};
+            return mtl::ComputePipeline{libraries, PbrFunction(name, features, library, true, coverage)};
         };
         variant.RayDirect = kernel("PbrRayDirect", mask, HasFeature(mask, PbrFeature::BoundedAreaShadows) ? "RayDirectBounded.metal" : "RayLighting.metal");
         if (HasFeature(mask, PbrFeature::AreaLights) && HasFeature(mask, PbrFeature::Shadows) && !HasFeature(mask, PbrFeature::MultipleShadowSamples) && !transmission && !HasFeature(mask, PbrFeature::AlphaBlend)) {
@@ -139,7 +140,31 @@ std::optional<PbrVariant> PbrCompiler::Load(PbrFeatureMask mask) {
     return variant;
 }
 
-const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask) {
+std::vector<uint32_t> PbrCompiler::AddCoverage(std::span<const std::string> sources) {
+    if (!Coverage) Coverage = std::make_unique<mtl::ProgramRegistry>(Libraries.Ctx);
+    const auto count = Coverage->Functions.size();
+    auto indices = mtl::AddPrograms(*Coverage, sources);
+    if (count != Coverage->Functions.size()) Linked.clear();
+    return indices;
+}
+
+const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask, mtl::Command &command) {
+    // Dynamically linked functions are outside the static pipeline archive.
+    // Hold their tables and pipeline states until all commands using them finish.
+    if (HasFeature(mask, PbrFeature::GraphCoverage)) {
+        if (!Linked.contains(mask)) {
+            Pending pending{mask, {NS::RetainPtr(Coverage->Binaries())}};
+            pending.Variant = std::make_shared<const PbrVariant>(MakeVariant(Libraries, SceneFormats, mask, &pending.Programs));
+            Finish(std::move(pending));
+        }
+        const auto &variant = Linked.at(mask);
+        command.Keep(variant);
+        return *variant;
+    }
+    return StaticVariant(mask);
+}
+
+const PbrVariant &PbrCompiler::StaticVariant(PbrFeatureMask mask) {
     auto it = std::ranges::find(Variants, mask, &PbrVariant::Mask);
     if (it == Variants.end()) {
         auto variant = Load(mask);
@@ -149,20 +174,41 @@ const PbrVariant &PbrCompiler::Variant(PbrFeatureMask mask) {
     return *it;
 }
 
+void PbrCompiler::Finish(Pending pending) {
+    if (!pending.Variant) {
+        Compiled.push_back(pending.Mask);
+        return;
+    }
+    // New programs invalidate tables linked against a shorter list.
+    if (pending.Programs.Binaries->count() != Coverage->Functions.size()) return;
+    for (const auto &bind : pending.Programs.Bind) bind(*Coverage);
+    Linked.emplace(pending.Mask, std::move(pending.Variant));
+}
+
 bool PbrCompiler::Ready(PbrFeatureMask mask) {
-    if (!Background || std::ranges::contains(Variants, mask, &PbrVariant::Mask)) return true;
+    if (!Background || Linked.contains(mask) || std::ranges::contains(Variants, mask, &PbrVariant::Mask)) return true;
     if (Compile.valid()) {
         if (Compiling()) return false;
-        Compiled.push_back(Compile.get());
+        Finish(Compile.get());
     }
-    if (auto variant = Load(mask)) {
-        Variants.push_back(std::move(*variant));
-        return true;
+    Pending pending{mask};
+    if (HasFeature(mask, PbrFeature::GraphCoverage)) {
+        if (Linked.contains(mask)) return true;
+        pending.Programs.Binaries = NS::RetainPtr(Coverage->Binaries());
+    } else {
+        if (auto variant = Load(mask)) {
+            Variants.push_back(std::move(*variant));
+            return true;
+        }
+        if (std::ranges::contains(Compiled, mask)) return true;
     }
-    if (std::ranges::contains(Compiled, mask)) return true;
-    Compile = std::async(std::launch::async, [&libraries = Libraries, formats = SceneFormats, mask] {
-        CompileVariant(libraries, formats, mask);
-        return mask;
+    Compile = std::async(std::launch::async, [&libraries = Libraries, formats = SceneFormats, job = std::move(pending)]() mutable {
+        const mtl::AutoreleaseScope pool;
+        if (job.Programs.Binaries) {
+            auto cache = libraries.BackgroundCache();
+            job.Variant = std::make_shared<const PbrVariant>(MakeVariant(cache, formats, job.Mask, &job.Programs));
+        } else CompileVariant(libraries, formats, job.Mask);
+        return std::move(job);
     });
     return false;
 }

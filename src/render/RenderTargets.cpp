@@ -122,20 +122,47 @@ RenderTargets::PatternResourcesT *RenderTargets::EnsurePatternResources(const mt
         Patterns = std::make_unique<PatternResourcesT>(ctx, extent, ray_samples);
         Patterns->Words = std::move(words);
     }
-    Patterns->Ring = PatternWordsHeader + extent.Width * extent.Height * stride;
-    Patterns->FragmentWords = Patterns->Ring + ray_samples * stride;
-    uint32_t capacity = 0u;
+    auto &p = *Patterns;
+    const uint64_t words = MaxBufferWords(ctx);
+    const bool packed = stride > DirectPatternWords;
+    if (!packed) p.Overflowed = false;
+    const uint32_t step = packed ? 1 : stride;
+    const uint64_t pixels = uint64_t(extent.Width) * extent.Height;
+    const auto ring = PatternWordsHeader + pixels * step;
+    const auto fragments = ring + uint64_t(ray_samples) * step;
+    const auto minimum = packed ? stride : 0u;
+    if (fragments + minimum > words) throw std::length_error("Surface inputs exceed Metal's buffer size limit.");
+    p.Ring = uint32_t(ring);
+    p.FragmentWords = uint32_t(fragments);
+    uint32_t capacity = 0;
     if (Fragments) {
-        const auto words = MaxBufferWords(ctx);
-        const auto limit = words > Patterns->FragmentWords ? std::min<uint64_t>((words - Patterns->FragmentWords) / stride, std::numeric_limits<uint32_t>::max()) : 0u;
-        Fragments->Limit = std::min(Fragments->Limit, uint32_t(limit));
+        Fragments->Limit = std::min(Fragments->Limit, uint32_t((words - fragments - minimum) / step));
         capacity = Fragments->Capacity = std::min(Fragments->Capacity, Fragments->Limit);
     }
-    ReserveWords(Patterns->Words, buffers, uint64_t(Patterns->FragmentWords) + uint64_t(capacity) * stride);
+    const auto end = fragments + uint64_t(capacity) * step;
+    p.Base = packed ? uint32_t(end) : 0;
+    p.Limit = uint32_t(words - end);
+    // Start with one word per pixel. The existing frame completion grows the buffer and replays overflowed work.
+    p.Capacity = packed ? std::clamp(p.Capacity ? p.Capacity : uint32_t(pixels), stride, p.Limit) : 0;
+    ReserveWords(p.Words, buffers, end + p.Capacity);
     return Patterns.get();
 }
 
 RenderTargets::FragmentFit RenderTargets::FitFragmentLists() {
+    if (Patterns && std::exchange(Patterns->Recorded, false)) {
+        auto &p = *Patterns;
+        p.Overflowed = p.Words->GetSpan<uint32_t>({2, 1})[0] != 0;
+        if (p.Overflowed) {
+            if (p.Capacity == p.Limit) {
+                p.Overflowed = false;
+                return FragmentFit::Exhausted;
+            }
+            p.Capacity = uint32_t(std::min(uint64_t(p.Capacity) * 2, uint64_t(p.Limit)));
+            if (RayTracing) RayTracing->Frames = RayTracing->SampleIndex = RayTracing->JitterIndex = 0u;
+            if (Shadows) Shadows->Frames = 0u;
+            return FragmentFit::Overflowed;
+        }
+    }
     if (!Fragments) return FragmentFit::Held;
     Fragments->Overflowed = false;
     if (!std::exchange(Fragments->Listed, false)) return FragmentFit::Held;

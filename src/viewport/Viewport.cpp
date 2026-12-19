@@ -239,7 +239,7 @@ void ReconcileWorkspace(state::Registry &r) {
 }
 namespace {
 RenderView StepViewport(state::Registry &r, state::Entity viewport) {
-    const auto view = CurrentRenderView(r, viewport);
+    auto view = CurrentRenderView(r, viewport);
     if (const auto &live = r.get<const Viewport>(viewport); live.RenderedScene != SceneOf(r, viewport) || live.FrameView != view) RequestFrame(r, viewport);
     StepShading(r, viewport, view.Display);
     if (SyncViewportRenderResources(r, viewport, uvec2{view.Extent.x, view.Extent.y})) RequestFrame(r, viewport);

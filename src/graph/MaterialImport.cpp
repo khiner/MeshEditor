@@ -12,6 +12,7 @@
 #include "project/Assets.h"
 #include "render/MaterialComponents.h"
 #include "render/MaterialTextureSchema.h"
+#include "render/SurfaceFields.h"
 #include "state/Registry.h"
 #include "usd/Animation.h"
 #include "usd/Kept.h"
@@ -35,6 +36,7 @@ struct ShadeNetwork {
     std::vector<mx::GraphNode> Nodes; // Each named by its prim's path
     std::vector<bool> Inlined; // By node
     uint32_t Surface;
+    bool ZeroDisplacement{};
     std::string Displacement; // Displacement output path relative to the material
     std::map<std::string, SampledInput> Sampled; // By attribute path
     std::map<std::pair<uint32_t, uint32_t>, std::string> SampledPorts;
@@ -321,6 +323,9 @@ std::expected<ShadeNetwork, std::string> ReadNetwork(usd::Prim material, const I
         const auto source = usd::SourceOf(material, name);
         if (const auto *output = std::get_if<usd::ShaderOutput>(&source); output && reader.Net.Displacement.empty()) {
             const auto shader = usd::Path(output->Owner);
+            const auto displacement = usd::AttributeOf(output->Owner, "inputs:displacement");
+            reader.Net.ZeroDisplacement = usd::Get<usd::Token>(output->Owner, "info:id").value_or(usd::Token{}).Text == "UsdPreviewSurface" &&
+                (!displacement || (usd::Connections(*displacement).empty() && usd::TimeSamples(*displacement).empty() && usd::Get<float>(*displacement) == 0.f));
             reader.Net.Displacement = std::format("{}.{}", shader.starts_with(path + "/") ? shader.substr(path.size() + 1u) : shader, output->Name);
         }
     }
@@ -937,6 +942,48 @@ void ReadNetworks(MaterialImport &context, std::span<const usd::Prim> materials)
     for (auto &file_heads : heads) context.Heads.insert(std::make_move_iterator(file_heads.begin()), std::make_move_iterator(file_heads.end()));
 }
 
+// Color only names that occur together. Numbered sets keep their authored indices.
+// A reader that does not fit uses a named attribute instead of aliasing another UV set.
+void AssignTextureSets(MaterialImport &context, std::span<const std::vector<std::string_view>> bindings) {
+    const auto &lib = mx::Libraries();
+    for (const auto &[path, network] : context.Networks) {
+        Analysis analysis{lib, *network};
+        for (uint32_t i = 0; i < network->Nodes.size(); ++i) {
+            const auto &node = network->Nodes[i];
+            const auto &decl = lib.Declarations[node.Declaration];
+            if (decl.Node == "texcoord" || decl.Node == "geompropvalue") {
+                if (const auto uv = Get<Coordinates>(analysis.Output(Network, i, 0))) context.Texcoords[path].emplace(uv->Set, InvalidOffset);
+            } else if (decl.Node == "image" && !SetSource(lib, node, "texcoord")) context.Texcoords[path].emplace(UvSetName(0), InvalidOffset);
+        }
+    }
+    // Each node in the conflict graph represents one name within a material.
+    using Slots = std::map<std::string, uint32_t>;
+    std::map<Slots *, std::vector<size_t>> readers;
+    std::vector<std::array<std::string, MeshStore::MaxUvSets>> names(bindings.size());
+    for (size_t i = 0; i < bindings.size(); ++i)
+        for (const auto path : bindings[i])
+            if (auto it = context.Texcoords.find(path); it != context.Texcoords.end()) readers[&it->second].push_back(i);
+    for (bool numbered : {true, false}) {
+        for (auto &[path, slots] : context.Texcoords) {
+            auto &meshes = readers[&slots];
+            for (auto &[name, slot] : slots) {
+                uint32_t index = 0;
+                while (index < MeshStore::MaxUvSets && UvSetName(index) != name) ++index;
+                if ((index < MeshStore::MaxUvSets) != numbered) continue;
+                if (!numbered) {
+                    for (index = 0; index < MeshStore::MaxUvSets; ++index) {
+                        if (std::ranges::any_of(slots, [&](const auto &p) { return p.first != name && p.second == index; })) continue;
+                        if (std::ranges::all_of(meshes, [&](size_t i) { return names[i][index].empty() || names[i][index] == name; })) break;
+                    }
+                }
+                slot = index;
+                if (index < MeshStore::MaxUvSets)
+                    for (auto i : meshes) names[i][index] = name;
+            }
+        }
+    }
+}
+
 namespace {
 struct SurfaceSource {
     std::optional<mx::Source> Source;
@@ -953,11 +1000,11 @@ struct Builder {
     bool OpenPbrSource{}; // Use OpenPbr for open_pbr_surface and standard_surface
     std::vector<SourceInput> Unmapped;
     bool TangentNormal{}; // UsdPreviewSurface supplies tangent-space normals
-    std::optional<float> SpecularScale; // Specular color divided by dielectric reflectance from IOR
-    std::optional<float> Cutoff; // UsdPreviewSurface's opacity threshold, or surface_unlit's alpha cutoff extension
+    std::optional<float> Cutoff; // surface_unlit's alpha cutoff extension
     bool OpacityBlends{}; // Blend for opacity below one
     bool Unlit{};
-    bool Presence{}; // Opacity affects all lighting in presence mode and only diffuse lighting in transparent mode
+
+    const std::map<std::string, uint32_t> *Assigned{};
     std::vector<std::string> Sets; // Primvar names by coordinate set
     std::vector<std::string> Problems;
 
@@ -967,6 +1014,14 @@ struct Builder {
 
     // Allocate up to four UV sets.
     std::optional<uint32_t> SetIndex(const std::string &name) {
+        if (Assigned) {
+            if (auto i = Assigned->find(name); i != Assigned->end()) {
+                if (i->second >= MeshStore::MaxUvSets) return {};
+                if (Sets.size() <= i->second) Sets.resize(i->second + 1);
+                Sets[i->second] = name;
+                return i->second;
+            }
+        }
         if (const auto found = std::ranges::find(Sets, name); found != Sets.end()) return uint32_t(found - Sets.begin());
         // Reserve explicitly numbered sets before assigning remaining names to free indices.
         auto index = std::ranges::find_if(std::views::iota(0u, MeshStore::MaxUvSets), [&](uint32_t i) { return UvSetName(i) == name; });
@@ -1025,33 +1080,41 @@ struct Builder {
     // Omit op connections for inputs represented directly in the record.
     std::vector<std::pair<PbrInput, std::string>> Computed;
 
-    void Scalar(std::string_view name, PbrInput input, float &factor, TextureChannel *texture) {
-        if (!IsSet(name)) return;
+    void ReadInput(std::string_view name, PbrInput input, float &factor, TextureChannel *texture) {
         const auto expr = Analyze(name);
+        const bool gltf = RecordValue.Model == SurfaceModel::Gltf;
+        const bool occlusion = gltf && input == PbrInput::Occlusion;
+        const bool thickness = input == PbrInput::IridescenceThickness;
         if (const auto *n = std::get_if<Number>(&expr)) {
-            factor = n->V[0];
+            // glTF interpolates from white to the sample, so only white is representable without a texture.
+            if (!occlusion) factor = n->V[0];
+            else if (n->V[0] != 1.f) Computed.emplace_back(input, name);
             return;
         }
-        if (const auto *t = std::get_if<Texels>(&expr); t && texture && t->Count == 1u && t->Bias[0] == 0.f) {
+        if (const auto *t = std::get_if<Texels>(&expr); t && texture && t->Count == 1u && (thickness || t->Bias[0] == (occlusion ? 1.f - t->Scale[0] : 0.f))) {
+            // Texture reads use the original channel. The material applies the scale and bias.
             if (const auto info = Read(*t, texture->Texture)) {
                 *texture = {*info, ColorChannel(t->Channel[0])};
                 factor = t->Scale[0];
+                if (thickness) {
+                    RecordValue.Iridescence.ThicknessMinimum = t->Bias[0];
+                    factor += t->Bias[0];
+                }
                 return;
             }
         }
-        Computed.emplace_back(input, std::string{name});
+        Computed.emplace_back(input, name);
     }
-    void Color(std::string_view name, PbrInput input, vec3 &factor, TextureInfo *texture, float scale = 1.f) {
-        if (!IsSet(name)) return;
+    void ReadInput(std::string_view name, PbrInput input, vec3 &factor, TextureInfo *texture) {
         const auto expr = Analyze(name);
         if (const auto *n = std::get_if<Number>(&expr)) {
-            factor = vec3{n->V[0] * scale, n->V[1] * scale, n->V[2] * scale};
+            factor = vec3{n->V[0], n->V[1], n->V[2]};
             return;
         }
         if (const auto *t = std::get_if<Texels>(&expr); t && texture && Rgb(*t) && t->Bias[0] == 0.f && t->Bias[1] == 0.f && t->Bias[2] == 0.f) {
             if (const auto info = Read(*t, *texture)) {
                 *texture = *info;
-                factor = vec3{t->Scale[0] * scale, t->Scale[1] * scale, t->Scale[2] * scale};
+                factor = vec3{t->Scale[0], t->Scale[1], t->Scale[2]};
                 return;
             }
         }
@@ -1059,8 +1122,8 @@ struct Builder {
     }
 
     // Use a normal texture and scale for representable normalmap nodes and the graph otherwise.
-    void Normal(std::string_view name, PbrInput input, vec2 &scale, TextureInfo &texture) {
-        if (!IsSet(name)) return;
+    void ReadInput(std::string_view name, PbrInput input, vec2 &scale, TextureInfo *image) {
+        auto &texture = *image;
         const auto expr = Analyze(name);
         if (TangentNormal) {
             if (const auto *n = std::get_if<Number>(&expr); n && n->V == std::vector<float>{0, 0, 1}) return;
@@ -1211,7 +1274,11 @@ struct Builder {
             return {};
         }
         const auto expr = A.Source(scope, source, type, color_space);
-        if (const auto *n = std::get_if<Number>(&expr); n && mx::Words(type)) return Literal{type, WordsOf(*n, type)};
+        // Keep authored numeric nodes shared across graph branches, even if all their current inputs are uniform.
+        if (const auto *n = std::get_if<Number>(&expr); n && mx::Words(type)) {
+            const auto *link = std::get_if<mx::NodeOutput>(&source);
+            if (!link || scope != Network || !OpSelects(Net.Nodes[link->Node].Declaration)) return Literal{type, WordsOf(*n, type)};
+        }
         if (const auto *text = std::get_if<Text>(&expr)) return *text;
         // Use the mesh's UV set index for coordinate primvars.
         if (const auto *uv = std::get_if<Coordinates>(&expr); uv && type == mx::Type::Vector2 && uv->M == std::array<float, 6>{1, 0, 0, 0, 1, 0}) {
@@ -1489,12 +1556,11 @@ struct Builder {
     }
 };
 
-// Map UsdPreviewSurface and surface_unlit to gltf_pbr and standard_surface to open_pbr_surface.
+// Resolve the surface interface, adapting surface_unlit and standard_surface to the editable models.
 std::expected<void, std::string> Translate(Builder &b) {
     const auto &lib = b.Lib;
     auto &net = b.Net;
-    const auto gltf = *DeclarationNamed(lib, "ND_gltf_pbr_surfaceshader");
-    for (const auto &port : lib.Declarations[gltf].Inputs) b.Surface.emplace(port.Name, SurfaceSource{{}, port.Type});
+    for (const auto &port : SurfaceDeclaration(SurfaceModel::Gltf).Inputs) b.Surface.emplace(port.Name, SurfaceSource{{}, port.Type});
     const auto surface = net.Nodes[net.Surface];
     const auto &d = lib.Declarations[surface.Declaration];
     // Retain unsupported source inputs only for nondefault values.
@@ -1511,8 +1577,7 @@ std::expected<void, std::string> Translate(Builder &b) {
             const auto found = std::ranges::find(surface.Extensions, e, &mx::GraphInput::Input);
             b.Surface.emplace(mx::GltfExtensionInputs[e].Name, SurfaceSource{found == surface.Extensions.end() ? std::nullopt : std::optional{found->Source}, mx::GltfExtensionInputs[e].Type});
         }
-        if (const auto tangent = SetSource(lib, surface, "tangent")) b.Keep("tangent", *tangent, mx::Type::Vector3);
-        b.Surface.at("tangent").Source.reset();
+
         return {};
     }
     b.OpacityBlends = true;
@@ -1527,36 +1592,23 @@ std::expected<void, std::string> Translate(Builder &b) {
     }
     if (d.Node == "UsdPreviewSurface") {
         b.TangentNormal = true;
-        const auto map = [&](std::string_view gltf_input, std::string_view input) {
-            b.Surface.at(std::string{gltf_input}).Source = SourceOrDefault(d, surface, mx::PortOf(d, input));
-        };
+        b.Surface.clear();
+        for (uint32_t i = 0; i < d.Inputs.size(); ++i) {
+            const auto &port = d.Inputs[i];
+            b.Surface.emplace(port.Name, SurfaceSource{SourceOrDefault(d, surface, i), port.Type});
+        }
         const auto number = [&](std::string_view input) {
             const auto value = b.A.Input(Network, surface, mx::PortOf(d, input));
             const auto *n = std::get_if<Number>(&value);
             return n ? std::optional{n->V[0]} : std::nullopt;
         };
-        for (const auto &[gltf_input, input] : {std::pair{"base_color", "diffuseColor"}, {"emissive", "emissiveColor"}, {"roughness", "roughness"}, {"clearcoat", "clearcoat"}, {"clearcoat_roughness", "clearcoatRoughness"}, {"alpha", "opacity"}, {"ior", "ior"}, {"occlusion", "occlusion"}}) map(gltf_input, input);
-        if (SetSource(lib, surface, "normal")) map("normal", "normal");
-        // Scale IOR reflectance to match specular workflow reflectance at normal incidence.
-        const auto workflow = number("useSpecularWorkflow");
-        if (!workflow) return std::unexpected{"its useSpecularWorkflow input is not constant"};
-        if (*workflow != 0.f) {
-            b.Surface.at("metallic").Source = mx::Source{mx::Value{Words{std::bit_cast<uint32_t>(0.f)}}};
-            map("specular_color", "specularColor");
-            const auto ior = number("ior");
-            if (!ior) return std::unexpected{"its ior input is not constant"};
-            const float f0 = std::pow((*ior - 1.f) / (*ior + 1.f), 2.f);
-            b.SpecularScale = f0 > 0.f ? 1.f / f0 : 1.f;
-        } else {
-            map("metallic", "metallic");
-        }
-        const auto threshold = number("opacityThreshold");
-        if (!threshold) return std::unexpected{"its opacityThreshold input is not constant"};
-        if (*threshold > 0.f) b.Cutoff = *threshold;
-        const auto mode = number("opacityMode");
-        if (!mode) return std::unexpected{"its opacityMode input is not constant"};
-        b.Presence = *mode == 1.f;
-        keep_unread([](uint32_t, const mx::Port &port) { return port.Name != "displacement"; });
+        auto &m = b.RecordValue;
+        m.Model = SurfaceModel::UsdPreview;
+        const auto workflow = number("useSpecularWorkflow"), threshold = number("opacityThreshold"), mode = number("opacityMode");
+        if (!workflow || !threshold || !mode) return std::unexpected{"the workflow, opacity mode and threshold must be uniform"};
+        m.SpecularWorkflow = *workflow != 0.f;
+        m.Presence = *mode == 1.f;
+        m.AlphaCutoff = *threshold;
         return {};
     }
     if (d.Node == "surface_unlit") {
@@ -1631,67 +1683,11 @@ std::expected<void, std::string> Translate(Builder &b) {
         auto &input = b.Surface.at(port.Name);
         if (!input.Source && !port.DefaultGeomProp) input.Source = mx::Source{port.Default};
     }
-    for (const auto *tangent : {"geometry_tangent", "geometry_coat_tangent"}) {
-        if (const auto &input = b.Surface.at(tangent); input.Source) b.Keep(tangent, *input.Source, input.Type);
-    }
     return {};
 }
 
 // Preserve record values for missing or unnamed source inputs.
 void ReadModel(Builder &b, PBRMaterial &m) {
-    const bool open = b.OpenPbrSource;
-    const auto scalar = [&](PbrInput input, float &factor, TextureChannel *texture) { b.Scalar(SurfaceInputName(input, open), input, factor, texture); };
-    const auto color = [&](PbrInput input, vec3 &factor, TextureInfo *texture, float scale = 1.f) { b.Color(SurfaceInputName(input, open), input, factor, texture, scale); };
-    const auto normal = [&](PbrInput input, vec2 &scale, TextureInfo &texture) { b.Normal(SurfaceInputName(input, open), input, scale, texture); };
-    if (open) m.Model = SurfaceModel::OpenPbr;
-    color(PbrInput::BaseColor, reinterpret_cast<vec3 &>(m.BaseColorFactor), &m.BaseColorTexture);
-    scalar(PbrInput::Metallic, m.MetallicFactor, &m.MetallicTexture);
-    scalar(PbrInput::Roughness, m.RoughnessFactor, &m.RoughnessTexture);
-    normal(PbrInput::Normal, m.NormalScale, m.NormalTexture);
-    // Occlusion scale = strength, bias = 1 − strength.
-    if (b.IsSet("occlusion")) {
-        const auto expr = b.Analyze("occlusion");
-        const auto *n = std::get_if<Number>(&expr);
-        const auto *t = std::get_if<Texels>(&expr);
-        const auto read = t && t->Count == 1u && t->Bias[0] == 1.f - t->Scale[0] ? b.Read(Texels{t->Sample, 1u, t->Channel}, m.OcclusionTexture.Texture) : std::nullopt;
-        if (read) {
-            m.OcclusionTexture = {*read, ColorChannel(t->Channel[0])};
-            m.OcclusionStrength = t->Scale[0];
-        } else if (!n || n->V[0] != 1.f) {
-            b.Computed.emplace_back(PbrInput::Occlusion, "occlusion");
-        }
-    }
-    b.Scalar(open ? "transmission_weight" : "transmission", PbrInput::Count, m.Transmission.Factor, &m.Transmission.Texture);
-    b.Scalar("diffuse_transmission", PbrInput::Count, m.DiffuseTransmission.Factor, &m.DiffuseTransmission.Texture);
-    b.Color("diffuse_transmission_color", PbrInput::Count, m.DiffuseTransmission.ColorFactor, &m.DiffuseTransmission.ColorTexture);
-    scalar(PbrInput::Specular, m.Specular.Factor, &m.Specular.Texture);
-    color(PbrInput::SpecularColor, m.Specular.ColorFactor, &m.Specular.ColorTexture, b.SpecularScale.value_or(1.f));
-    scalar(PbrInput::Alpha, m.BaseColorFactor.w, &m.OpacityTexture);
-    scalar(PbrInput::Iridescence, m.Iridescence.Factor, &m.Iridescence.Texture);
-    // Thickness scale = maximum − minimum, bias = minimum.
-    if (open) {
-        scalar(PbrInput::IridescenceThickness, m.Iridescence.ThicknessMaximum, nullptr);
-    } else if (b.IsSet("iridescence_thickness")) {
-        const auto expr = b.Analyze("iridescence_thickness");
-        const auto *t = std::get_if<Texels>(&expr);
-        const auto read = t && t->Count == 1u ? b.Read(Texels{t->Sample, 1u, t->Channel}, m.Iridescence.ThicknessTexture.Texture) : std::nullopt;
-        if (const auto *n = std::get_if<Number>(&expr)) {
-            m.Iridescence.ThicknessMaximum = n->V[0];
-        } else if (read) {
-            m.Iridescence.ThicknessTexture = {*read, ColorChannel(t->Channel[0])};
-            m.Iridescence.ThicknessMinimum = t->Bias[0];
-            m.Iridescence.ThicknessMaximum = t->Bias[0] + t->Scale[0];
-        } else {
-            b.Computed.emplace_back(PbrInput::IridescenceThickness, "iridescence_thickness");
-        }
-    }
-    color(PbrInput::SheenColor, m.Sheen.ColorFactor, &m.Sheen.ColorTexture);
-    scalar(PbrInput::SheenRoughness, m.Sheen.RoughnessFactor, &m.Sheen.RoughnessTexture);
-    scalar(PbrInput::Clearcoat, m.Clearcoat.Factor, &m.Clearcoat.Texture);
-    scalar(PbrInput::ClearcoatRoughness, m.Clearcoat.RoughnessFactor, &m.Clearcoat.RoughnessTexture);
-    normal(PbrInput::ClearcoatNormal, m.Clearcoat.NormalScale, m.Clearcoat.NormalTexture);
-    color(PbrInput::Emissive, m.EmissiveFactor, &m.EmissiveTexture);
-    scalar(PbrInput::Thickness, m.Volume.ThicknessFactor, &m.Volume.ThicknessTexture);
     // Read anisotropy direction from red and green in [0, 1] and strength from blue.
     if (b.IsSet("anisotropy_strength") && b.IsSet("anisotropy_rotation")) {
         const auto strength = b.Analyze("anisotropy_strength"), rotation = b.Analyze("anisotropy_rotation");
@@ -1700,20 +1696,22 @@ void ReadModel(Builder &b, PBRMaterial &m) {
         if (t && angle && t->Sample == angle->Sample && t->Count == 1u && t->Channel[0] == 2u && t->Bias[0] == 0.f) {
             if (const auto read = b.Read(Texels{t->Sample, 3u}, m.Anisotropy.Texture)) {
                 m.Anisotropy = {.Strength = t->Scale[0], .Rotation = angle->Offset, .Texture = *read};
-                return;
             }
         }
     }
-    scalar(PbrInput::AnisotropyStrength, m.Anisotropy.Strength, nullptr);
-    scalar(PbrInput::AnisotropyRotation, m.Anisotropy.Rotation, nullptr);
-    scalar(PbrInput::SubsurfaceWeight, m.OpenPbr.SubsurfaceWeight, nullptr);
-    color(PbrInput::SubsurfaceColor, m.OpenPbr.SubsurfaceColor, nullptr);
-    color(PbrInput::CoatColor, m.OpenPbr.CoatColor, nullptr);
+    for (uint32_t i = 0; i < uint32_t(PbrInput::Count); ++i) {
+        const auto input = PbrInput(i);
+        const auto name = SurfaceInputName(input, m.Model);
+        if (name.empty() || !b.IsSet(name)) continue;
+        if (input == PbrInput::Tangent || input == PbrInput::CoatTangent) b.Computed.emplace_back(input, name);
+        else if (m.Anisotropy.Texture.Slot != InvalidSlot && (input == PbrInput::AnisotropyStrength || input == PbrInput::AnisotropyRotation)) continue;
+        else VisitSurfaceValue(m, input, [&](auto &value, auto *texture) { b.ReadInput(name, input, value, texture); });
+    }
 }
 
 // Remove default-one displayColor and displayOpacity factors to avoid multiplying mesh colors twice.
 void TakeDisplayColor(Builder &b) {
-    for (const auto &[input, primvar] : {std::pair{std::string_view{"base_color"}, "displayColor"}, {SurfaceInputName(PbrInput::Alpha, b.OpenPbrSource), "displayOpacity"}}) {
+    for (const auto &[input, primvar] : {std::pair{SurfaceInputName(PbrInput::BaseColor, b.RecordValue.Model), "displayColor"}, {SurfaceInputName(PbrInput::Alpha, b.RecordValue.Model), "displayOpacity"}}) {
         const auto surface = b.Surface.find(input);
         if (surface == b.Surface.end() || !surface->second.Source) continue;
         auto &source = surface->second.Source;
@@ -1737,6 +1735,7 @@ void TakeDisplayColor(Builder &b) {
 
 std::expected<PBRMaterial, std::string> Record(Builder &b) {
     if (const auto translated = Translate(b); !translated) return std::unexpected{std::format("Material '{}': {}", b.Net.Name, translated.error())};
+    if (b.OpenPbrSource) b.RecordValue.Model = SurfaceModel::OpenPbr;
     TakeDisplayColor(b);
 
     // Render both sides because geometry controls face culling.
@@ -1752,60 +1751,26 @@ std::expected<PBRMaterial, std::string> Record(Builder &b) {
             b.Keep(name, *b.Surface.at(std::string{name}).Source, b.Surface.at(std::string{name}).Type);
         }
     };
-    const auto alpha_input = SurfaceInputName(PbrInput::Alpha, b.OpenPbrSource);
-    const auto transmission_input = b.OpenPbrSource ? "transmission_weight" : "transmission";
-    b.Scalar(SurfaceInputName(PbrInput::Ior, b.OpenPbrSource), PbrInput::Ior, m.Ior, nullptr);
+    const auto alpha_input = SurfaceInputName(PbrInput::Alpha, b.RecordValue.Model);
     if (b.OpenPbrSource) {
-        auto &o = m.OpenPbr;
-        uniform("thin_film_ior", m.Iridescence.Ior);
-        uniform("emission_luminance", m.EmissiveStrength);
-        uniform("transmission_depth", m.Volume.AttenuationDistance);
-        uniform("transmission_color", m.Volume.AttenuationColor);
-        uniform("transmission_dispersion_scale", m.Dispersion);
-        uniform("transmission_dispersion_abbe_number", o.DispersionAbbe);
-        uniform("base_weight", o.BaseWeight);
-        uniform("base_diffuse_roughness", o.DiffuseRoughness);
-        uniform("coat_ior", o.CoatIor);
-        uniform("coat_roughness_anisotropy", o.CoatAnisotropy);
-        uniform("coat_darkening", o.CoatDarkening);
-        uniform("fuzz_weight", o.FuzzWeight);
-        uniform("subsurface_radius", o.SubsurfaceRadius);
-        uniform("subsurface_radius_scale", o.SubsurfaceRadiusScale);
-        uniform("subsurface_scatter_anisotropy", o.SubsurfaceAnisotropy);
-        uniform("transmission_scatter", o.TransmissionScatter);
-        uniform("transmission_scatter_anisotropy", o.TransmissionScatterAnisotropy);
         // Closed volumes supply thickness for raster refraction and ray-traced media.
         float thin = 0.f;
         uniform("geometry_thin_walled", thin);
         m.Volume.ThicknessFactor = thin != 0.f ? 0.f : 1.f;
-    } else {
-        uniform("dispersion", m.Dispersion);
-        uniform("iridescence_ior", m.Iridescence.Ior);
-        uniform("emissive_strength", m.EmissiveStrength);
-        uniform("attenuation_distance", m.Volume.AttenuationDistance);
-        uniform("attenuation_color", m.Volume.AttenuationColor);
+    } else if (m.Model != SurfaceModel::UsdPreview) {
         uniform("alpha_cutoff", m.AlphaCutoff);
         float alpha_mode = 0.f;
         uniform("alpha_mode", alpha_mode);
         m.AlphaMode = MaterialAlphaMode(uint32_t(alpha_mode));
     }
     // Apply alpha cutoff when present and blend partial opacity otherwise.
-    if (b.OpacityBlends) {
+    if (m.Model != SurfaceModel::Gltf) {
+        m.AlphaMode = SurfaceAlphaMode(m, !b.Constant(alpha_input));
+    } else if (b.OpacityBlends) {
         const auto opacity = b.Constant(alpha_input);
         m.AlphaMode = b.Cutoff ? MaterialAlphaMode::Mask : opacity && (*opacity)[0] == 1.f ? MaterialAlphaMode::Opaque :
                                                                                              MaterialAlphaMode::Blend;
         if (b.Cutoff) m.AlphaCutoff = *b.Cutoff;
-        // UsdPreviewSurface presence mode scales all lighting.
-        if (b.TangentNormal && m.AlphaMode == MaterialAlphaMode::Blend && !b.Presence) b.Problems.push_back("blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode");
-    }
-    // Omit transmission without a corresponding record field or Surface input.
-    if (const auto transmission = std::ranges::find(b.Computed, std::string_view{transmission_input}, [](const auto &c) { return std::string_view{c.second}; }); transmission != b.Computed.end()) {
-        b.Keep(transmission_input, *b.Surface.at(transmission_input).Source, mx::Type::Float);
-        b.Computed.erase(transmission);
-    }
-    // Export extensions representable as values or scaled textures.
-    for (const auto &[name, type] : mx::GltfExtensionInputs) {
-        if (std::erase_if(b.Computed, [&](const auto &c) { return c.second == name; }) > 0u) b.Problems.push_back(std::format("leaves out its {}, which is not a value or a scaled texture", name));
     }
     return m;
 }
@@ -1814,7 +1779,10 @@ void ForEachKeyableField(const PBRMaterial &root, const auto &value, auto &&f) {
     field::ForEach(value, [&](const auto &member, auto) {
         using F = std::remove_cvref_t<decltype(member)>;
         if constexpr (animation::KeyableField<F>) f(ChannelTarget{animation::StoreOf<PBRMaterial>(), uint16_t(reinterpret_cast<const std::byte *>(&member) - reinterpret_cast<const std::byte *>(&root)), animation::FieldCount<F>(), animation::FieldKind<F>()});
-        else if constexpr (field::Walkable<F>) ForEachKeyableField(root, member, f);
+        else if constexpr (std::same_as<F, uint32_t>) {
+            if (&member == &root.SpecularWorkflow || &member == &root.Presence)
+                f(ChannelTarget{animation::StoreOf<PBRMaterial>(), uint16_t(reinterpret_cast<const std::byte *>(&member) - reinterpret_cast<const std::byte *>(&root)), 1, ValueKind::Bool});
+        } else if constexpr (field::Walkable<F>) ForEachKeyableField(root, member, f);
     });
 }
 float FloatAt(const PBRMaterial &m, size_t offset) {
@@ -1832,6 +1800,7 @@ std::vector<AnimationChannel> KeyInputs(state::Registry &r, MaterialImport &cont
         auto at = ReadNetwork(material, [&](const std::string &path) { return sampled(path) ? usd::Time{time} : usd::Time{}; }, context.DocumentColorSpace);
         if (!at) return base;
         Builder b{.R = r, .Context = context, .Net = std::move(*at)};
+        if (auto i = context.Texcoords.find(usd::Path(material)); i != context.Texcoords.end()) b.Assigned = &i->second;
         return Record(b).value_or(base);
     };
     const auto differs = [&](const PBRMaterial &m, const ChannelTarget &target, const PBRMaterial &from) {
@@ -1890,7 +1859,7 @@ std::vector<AnimationChannel> KeyInputs(state::Registry &r, MaterialImport &cont
         if (has_uv_channel(target) || !std::ranges::any_of(records, [&](const PBRMaterial &m) { return differs(m, target, base); })) return;
         AnimationChannel channel{.Target = target, .Times = {seconds.begin(), seconds.end()}};
         for (const auto &m : records)
-            for (uint16_t c = 0; c < target.Count; ++c) channel.Values.push_back(FloatAt(m, target.Offset + c * sizeof(float)));
+            for (uint16_t c = 0; c < target.Count; ++c) channel.Values.push_back(target.Held() ? float(FloatAt(m, target.Offset) != 0.f) : FloatAt(m, target.Offset + c * sizeof(float)));
         if (rotations.contains(target.Offset)) {
             constexpr double Turn = 2 * std::numbers::pi;
             for (size_t i = 1; i < channel.Values.size(); ++i) channel.Values[i] = float(channel.Values[i] + std::round((double(channel.Values[i - 1]) - channel.Values[i]) / Turn) * Turn);
@@ -1903,6 +1872,7 @@ std::vector<AnimationChannel> KeyInputs(state::Registry &r, MaterialImport &cont
 std::expected<ImportedMaterial, std::string> Build(state::Registry &r, MaterialImport &context, usd::Prim material, ShadeNetwork network) {
     auto surface_metadata = network.ShaderMetadata.extract(network.Surface);
     Builder b{.R = r, .Context = context, .Net = std::move(network)};
+    if (auto i = context.Texcoords.find(usd::Path(material)); i != context.Texcoords.end()) b.Assigned = &i->second;
     const auto m = Record(b);
     if (!m) return std::unexpected{m.error()};
     auto channels = b.Net.Sampled.empty() ? std::vector<AnimationChannel>{} : KeyInputs(r, context, material, b.Net, *m, b.UvChannels);
@@ -1940,17 +1910,19 @@ std::expected<ImportedMaterial, std::string> Build(state::Registry &r, MaterialI
     }
     // Anisotropic surfaces require UV set zero for the default tangent even without textures.
     if (b.Sets.empty() && (m->Anisotropy.Strength != 0.f || std::ranges::contains(b.Computed, PbrInput::AnisotropyStrength, &std::pair<PbrInput, std::string>::first))) b.Sets.resize(1u);
-    for (uint32_t i = 0; i < b.Sets.size(); ++i) {
-        if (b.Sets[i].empty()) b.Sets[i] = UvSetName(i);
-    }
-    // Omit standard UV names.
-    if (std::ranges::any_of(std::views::iota(0u, uint32_t(b.Sets.size())), [&](uint32_t i) { return b.Sets[i] != UvSetName(i); })) r.emplace<MaterialUvSets>(b.Material, b.Sets);
+    if (!b.Assigned)
+        for (uint32_t i = 0; i < b.Sets.size(); ++i) {
+            if (b.Sets[i].empty()) b.Sets[i] = UvSetName(i);
+        }
+    // Empty slots reserve no name. Only nonstandard primvar names need a component.
+    if (std::ranges::any_of(std::views::iota(0u, uint32_t(b.Sets.size())), [&](uint32_t i) { return !b.Sets[i].empty() && b.Sets[i] != UvSetName(i); })) r.emplace<MaterialUvSets>(b.Material, b.Sets);
     // Preserve displacement as source data only.
     if (!b.Net.Displacement.empty()) b.Unmapped.push_back({.Name = "displacement", .Type = "displacementshader", .Text = b.Net.Displacement, .Connected = true});
     // Displacement alone requires no shader name.
     const bool shader_inputs = std::ranges::any_of(b.Unmapped, [](const SourceInput &input) { return input.Name != "displacement"; });
     if (!b.Unmapped.empty()) r.emplace<MaterialSource>(b.Material, shader_inputs ? b.Lib.Declarations[surface.Declaration].Name : std::string{}, b.Unmapped);
-    for (const auto &kept : b.Unmapped) action::Warn(r, std::format("Material '{}' has input '{}', which it does not compute", b.Net.Name, kept.Name));
+    for (const auto &kept : b.Unmapped)
+        if (kept.Name != "displacement" || !b.Net.ZeroDisplacement) action::Warn(r, std::format("Material '{}' has input '{}', which it does not compute", b.Net.Name, kept.Name));
     for (const auto &file : b.A.MissingFiles) action::Warn(r, std::format("Material '{}' reads the missing texture '{}', which reads as its default", b.Net.Name, file));
     for (const auto &space : b.Net.UnconvertedSpaces) action::Warn(r, std::format("Material '{}' reads color space '{}', which it reads as the working space", b.Net.Name, space));
     for (const auto &problem : b.Problems) action::Warn(r, std::format("Material '{}' {}", b.Net.Name, problem));

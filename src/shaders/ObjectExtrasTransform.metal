@@ -1,6 +1,5 @@
 #pragma once
 #include "SceneUBO.metal"
-#include "brdf.metal"
 
 constant uint VCLASS_NONE = 0u;
 constant uint VCLASS_BILLBOARD = 1u;
@@ -31,7 +30,7 @@ inline float3 ObjectExtrasWorldPos(const thread SceneT<SetT> &scene, Affine worl
         const float3 world_pos = (M * float4(vert_pos, 1.0f)).xyz;
 
         const float2 perp = float2(vert_pos.y, -vert_pos.x);
-        const float incr_angle = (360.0f / 32.0f) * (Pi / 180.0f);
+        const float incr_angle = (360.0f / 32.0f) * (M_PI_F / 180.0f);
         const float2 slope = float2(cos(incr_angle), sin(incr_angle));
         const float3 p0 = (M * float4(vert_pos.xy * slope.x + perp * slope.y, vert_pos.z, 1.0f)).xyz;
         const float3 p1 = (M * float4(vert_pos.xy * slope.x - perp * slope.y, vert_pos.z, 1.0f)).xyz;

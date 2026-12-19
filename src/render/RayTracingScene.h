@@ -13,16 +13,6 @@ struct PBRMaterial;
 struct MainPipeline;
 struct SceneViewUBO;
 
-struct RayTracingMaterials {
-    bool Coverage{}, BlendedTransmission{}, Opaque{};
-    bool Traceable{};
-    // All casters outside these instances obey the same opaque triangle culling policy.
-    std::vector<uint32_t> ComplexCasterSlots;
-    bool CullOpaqueBackfaces{};
-    bool OpaqueSingleSided{true}, OpaqueDoubleSided{true};
-};
-RayTracingMaterials RayTracingMaterialUsage(const MeshStore &, const GpuBuffers &, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states, bool classify_casters);
-
 // Share mesh acceleration structures, indices and triangle handles across viewport ray scenes.
 struct RayGeometryCache;
 std::shared_ptr<RayGeometryCache> MakeRayGeometryCache();

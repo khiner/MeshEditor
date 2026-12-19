@@ -110,6 +110,7 @@ struct SceneViewUBO {
     uint32_t PatternSlot DEFAULT(InvalidSlot);
     uint32_t PatternWordSlot DEFAULT(InvalidSlot);
     uint32_t PatternStride DEFAULT();
+    uint32_t PatternBase DEFAULT(), PatternCapacity DEFAULT();
     float PatternFrame DEFAULT(), PatternTime DEFAULT();
     uint32_t PatternRing DEFAULT(), PatternFragmentWords DEFAULT();
     // See FragmentListHeader for the buffer layout.

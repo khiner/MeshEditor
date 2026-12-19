@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/OpPoint.h"
+#include "gpu/SurfaceInputs.h"
 
 #ifdef __METAL_VERSION__
 #include "gpu/SceneViewUBO.h"
@@ -8,63 +9,63 @@
 #include <bit>
 #endif
 
-// Assign one input mask bit per gltf_pbr socket in Surface order.
-// Store computed words in the same order.
 enum class PbrInput : uint32_t {
-    BaseColor,
-    Metallic,
-    Roughness,
-    Normal, // The shading normal in the tangent frame, as a normal texture's texel maps to [-1, 1]
-    Occlusion, // The factor on the light beneath the coat
-    Specular,
-    SpecularColor,
-    Alpha, // Coverage, which alpha blending reads
-    Iridescence,
-    IridescenceThickness, // In nanometers
-    SheenColor,
-    SheenRoughness,
-    Clearcoat,
-    ClearcoatRoughness,
-    ClearcoatNormal, // In the tangent frame, as Normal
-    Emissive,
-    Thickness, // In the mesh's space
-    AnisotropyStrength,
-    AnisotropyRotation, // In radians, counterclockwise from the tangent
-    // OpenPbr-specific inputs
-    SubsurfaceWeight,
-    SubsurfaceColor,
-    CoatColor,
-    Ior, // The index of refraction, which both models read
-    Count,
+#define SURFACE_INPUT(id, shape, gltf, open, usd, ...) id,
+    SURFACE_INPUTS(SURFACE_INPUT)
+#undef SURFACE_INPUT
+        Count,
 };
-// BSDF and EDF follow the numeric sockets. Neither contributes words to the numeric input layout.
-GPU_CONSTANT uint32_t DistributionInputs = 3u << uint32_t(PbrInput::Count);
-// Three-word inputs, with one word for all others
-GPU_CONSTANT uint32_t PbrInputTriples = (1u << uint32_t(PbrInput::BaseColor)) | (1u << uint32_t(PbrInput::Normal)) | (1u << uint32_t(PbrInput::SpecularColor)) |
-    (1u << uint32_t(PbrInput::SheenColor)) | (1u << uint32_t(PbrInput::ClearcoatNormal)) | (1u << uint32_t(PbrInput::Emissive)) | (1u << uint32_t(PbrInput::SubsurfaceColor)) |
-    (1u << uint32_t(PbrInput::CoatColor));
+static_assert(uint32_t(PbrInput::Count) <= 61);
+constexpr uint64_t PbrInputBit(PbrInput input) { return uint64_t(1) << uint32_t(input); }
+GPU_CONSTANT uint64_t FusedBase = uint64_t(1) << 63;
+struct SurfaceBase {
+    uint32_t Color, F0, Metal, Roughness, Perceptual;
+};
+GPU_CONSTANT uint64_t DistributionInputs = uint64_t(3) << uint32_t(PbrInput::Count);
+GPU_CONSTANT uint32_t SurfaceWidthFloat = 1, SurfaceWidthColor3 = 3, SurfaceWidthNormal3 = 3;
+GPU_CONSTANT uint64_t PbrInputTriples = 0
+#define SURFACE_INPUT(id, shape, gltf, open, usd, ...) | (uint64_t(SurfaceWidth##shape == 3) << uint32_t(PbrInput::id))
+    SURFACE_INPUTS(SURFACE_INPUT)
+#undef SURFACE_INPUT
+    ;
 
 // Surface lobes share numeric signals. References index the value block, hit words or declaration defaults.
 // The header immediately precedes the image table. Parameters and lobes precede the header.
 struct SurfaceHeader {
-    uint32_t Count, Emission, Words; // Words excludes the header itself.
+    uint32_t Count, Emission, Medium, Words; // Words excludes the header itself.
 };
 GPU_CONSTANT uint32_t SurfaceHit = 1u << 31;
 GPU_CONSTANT uint32_t SurfaceDefault = 1u << 30;
 enum class SurfaceLobeKind : uint32_t { Diffuse,
                                         Translucent,
-                                        Dielectric };
+                                        Subsurface,
+                                        Sheen,
+                                        Fuzz,
+                                        Dielectric,
+                                        Schlick,
+                                        Conductor };
 struct SurfaceLobe {
     SurfaceLobeKind Kind;
     uint32_t Color, Weight, Normal, Roughness, Ior, Tangent, Retroreflective;
-    uint32_t Factors, Count;
+    uint32_t Compensation, Film, FilmIor, Extinction, Color82, Color90, Exponent;
+    uint32_t Transmission, Radius, Anisotropy, Factors, Count;
+};
+struct SurfaceEmission {
+    uint32_t Color, Factors, Count;
+};
+struct SurfaceSchlick {
+    uint32_t Color0, Color90, Exponent;
 };
 enum class SurfaceFactorKind : uint32_t { Mix,
                                           Complement,
                                           Scalar,
                                           Color,
                                           Coat,
-                                          Filter };
+                                          Filter,
+                                          Schlick,
+                                          Medium,
+                                          EmissionScale,
+                                          EmissionColor };
 enum class SurfaceFilter : uint32_t { Opaque,
                                       Clear,
                                       Lobe,
@@ -78,10 +79,11 @@ struct SurfaceFactor {
 
 // Use InvalidOffset for materials without a program.
 // For programs with named attributes, store the mesh record count followed by each record's table offset in words.
-// Alpha indexes PatternAlpha in record words, or zero if rays cannot read alpha directly.
+// Alpha is zero, a PatternAlpha offset or a tagged coverage program index.
+GPU_CONSTANT uint32_t ProceduralAlpha = 1u << 31;
 struct MaterialPattern {
     OpProgramRef Program DEFAULT();
-    uint32_t Inputs DEFAULT(); // A bit per PbrInput
+    uint64_t Inputs DEFAULT(); // A bit per PbrInput
     uint32_t Words DEFAULT();
     uint32_t Alpha DEFAULT();
 };
@@ -99,13 +101,15 @@ struct PatternAlphaTile {
     uint32_t Number, Slot, Sampling, Default;
 };
 
-// Follow the header with pixel words at the widest pattern stride, then ray sample words and any listed fragment words.
+// Narrow outputs use direct addressing. For wide outputs each entry indexes a packed block.
+// Header words count persistent and reusable hit words, then record overflow across all ray batches.
 GPU_CONSTANT uint32_t PatternWordsHeader = 4u;
+GPU_CONSTANT uint32_t DirectPatternWords = 8u; // Up to two RGBA values without a dependent load.
 
-inline uint32_t PbrInputWord(uint32_t inputs, PbrInput input) {
-    const uint32_t before = inputs & ((1u << uint32_t(input)) - 1u);
+inline uint32_t PbrInputWord(uint64_t inputs, PbrInput input) {
+    const uint64_t before = inputs & (PbrInputBit(input) - 1u);
 #ifdef __METAL_VERSION__
-    return popcount(before) + 2u * popcount(before & PbrInputTriples);
+    return uint(popcount(before) + 2u * popcount(before & PbrInputTriples));
 #else
     return uint32_t(std::popcount(before) + 2 * std::popcount(before & PbrInputTriples));
 #endif

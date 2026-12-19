@@ -40,6 +40,16 @@ struct MaterialRecords : mtl::Buffer {
 };
 void Reset(MaterialRecords &, state::Registry &);
 
+// Shared by all viewports of a scene, independent of their lighting and shadow settings.
+struct MaterialUsage {
+    PbrFeatureMask Features{};
+    bool Coverage{}, BlendedTransmission{}, Opaque{}, Traceable{};
+    bool OpaqueShadows{}, GlassDirect{};
+    // The other casters share one opaque triangle culling policy.
+    std::vector<uint32_t> ComplexCasterSlots;
+    bool CullOpaqueBackfaces{};
+};
+
 // Store SceneBuffers only on scenes visible in a viewport.
 struct SceneBuffers {
     // Store one state byte per instance slot with the hidden bit set outside the scene.
@@ -55,9 +65,7 @@ struct SceneBuffers {
         return {Lights.Offset + start, (world ? Lights.Count : DomeStart) - start};
     }
 
-    // Compute PbrFeature bits from records and computed inputs of visible materials.
-    // Include Patterns for any visible material with computed inputs.
-    PbrFeatureMask MaterialFeatures{};
+    MaterialUsage Materials{};
 };
 
 // Use one RangeAllocator for common offsets across instance buffers.

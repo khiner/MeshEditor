@@ -129,4 +129,12 @@ struct GltfModel {
 // Preserve glTF records and convert OpenPbr by reversing MaterialX's glTF translation.
 GltfModel GltfModelOf(const PBRMaterial &);
 
-uint32_t PbrFeaturesOf(const PBRMaterial &);
+namespace mx {
+struct Declaration;
+struct Port;
+} // namespace mx
+enum class PbrInput : uint32_t;
+const mx::Declaration &SurfaceDeclaration(SurfaceModel);
+const mx::Port *SurfacePort(SurfaceModel, PbrInput);
+std::string_view SurfaceInputName(PbrInput, SurfaceModel);
+uint64_t PbrFeaturesOf(const PBRMaterial &, uint64_t connections);

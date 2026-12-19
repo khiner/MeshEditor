@@ -42,8 +42,43 @@ struct PBRMaterial {
     Iridescence Iridescence DEFAULT();
     SurfaceModel Model DEFAULT(SurfaceModel::Gltf);
     OpenPbr OpenPbr DEFAULT();
+    uint32_t SpecularWorkflow DEFAULT();
+    uint32_t Presence DEFAULT();
+    float Displacement DEFAULT();
+    uint32_t GraphInputs DEFAULT();
 };
-#ifndef __METAL_VERSION__
+GPU_CONSTANT uint32_t GraphTransmission = 1, GraphOpacity = 2, GraphDirectMask = 4, GraphDistribution = 8;
+#ifdef __METAL_VERSION__
+using MaterialRead = PBRMaterial;
+#else
+using MaterialRead = const PBRMaterial &;
+#endif
+
+// Arbitrary graph cutouts need the computed hit value. Defer them to the existing coverage layers.
+inline bool DeferredMask(MaterialRead m) {
+    return m.AlphaMode == MaterialAlphaMode::Mask && (m.GraphInputs & (GraphOpacity | GraphDirectMask)) == GraphOpacity;
+}
+inline bool LayeredCoverage(MaterialRead m) {
+    return m.AlphaMode == MaterialAlphaMode::Blend || DeferredMask(m);
+}
+inline bool UnlitSurface(MaterialRead m) {
+    return m.Model == SurfaceModel::Gltf && m.Unlit && !(m.GraphInputs & GraphDistribution);
+}
+inline bool Transmissive(MaterialRead m) {
+    return !(m.GraphInputs & GraphDistribution) && m.Model != SurfaceModel::UsdPreview && !UnlitSurface(m) && ((m.GraphInputs & GraphTransmission) || m.Transmission.Factor > 0.f);
+}
+#ifdef __METAL_VERSION__
+inline bool TransparentSurface(device const PBRMaterial &m) {
+    return m.Model == SurfaceModel::UsdPreview && !m.Presence && m.AlphaMode == MaterialAlphaMode::Blend;
+}
+inline float ForegroundWeight(device const PBRMaterial &m, float coverage) {
+    return TransparentSurface(m) ? 1.0f : coverage;
+}
+#else
+inline MaterialAlphaMode SurfaceAlphaMode(const PBRMaterial &m, bool linked) {
+    if (m.Model == SurfaceModel::UsdPreview && m.AlphaCutoff > 0.f) return MaterialAlphaMode::Mask;
+    return linked || m.OpacityTexture.Texture.Slot != InvalidSlot || m.BaseColorFactor.w < 1.f ? MaterialAlphaMode::Blend : MaterialAlphaMode::Opaque;
+}
 template<> inline constexpr field::SpecTable<PBRMaterial> Specs<PBRMaterial>{
     {&PBRMaterial::BaseColorFactor, {.Widget = FieldWidget::Color, .Label = "Base color", .Help = "Multiplier on the base color texture. Alpha is coverage, multiplied by the opacity texture."}},
     {&PBRMaterial::BaseColorTexture, {.Help = "sRGB base color, multiplied by the base color factor"}},
@@ -73,7 +108,10 @@ template<> inline constexpr field::SpecTable<PBRMaterial> Specs<PBRMaterial>{
     {&PBRMaterial::Clearcoat, {.Help = "Clear reflective layer over the base material (KHR_materials_clearcoat)"}},
     {&PBRMaterial::Anisotropy, {.Help = "Directional stretching of specular highlights, as in brushed metal (KHR_materials_anisotropy)"}},
     {&PBRMaterial::Iridescence, {.Help = "Thin-film interference that shifts color with view angle (KHR_materials_iridescence)"}},
-    {&PBRMaterial::Model, {.Help = "The model whose inputs the fields hold: glTF's, or open_pbr_surface's with its own units in the shared fields"}},
+    {&PBRMaterial::SpecularWorkflow, {.Widget = FieldWidget::Checkbox, .Label = "Specular workflow", .Help = "Use the RGB specular color at normal incidence and white at grazing angles. Metallic has no effect in this workflow."}},
+    {&PBRMaterial::Displacement, {.Help = "Height exported to the USD displacement output. The viewport shows the undisplaced geometry."}},
+    {&PBRMaterial::Presence, {.Widget = FieldWidget::Checkbox, .Label = "Presence", .Help = "Scale the entire surface by opacity. When off, reflection and emission remain visible. A positive opacity threshold overrides this choice."}},
+    {&PBRMaterial::Model, {.Help = "The surface definition supplies the parameters and units"}},
     {&PBRMaterial::OpenPbr, {.Help = "The open_pbr_surface inputs glTF has no field for, which the OpenPbr model reads"}},
 };
 #endif

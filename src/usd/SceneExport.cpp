@@ -105,9 +105,13 @@ void MultiplyDisplayColor(mx::MaterialDocument &document, bool opacity) {
     const auto &lib = mx::Libraries();
     const auto &shader = lib.Declarations[lib.DeclarationsByName.at(document.Shader)];
     const bool unlit = document.Shader == "ND_surface_unlit";
-    const std::string_view opacity_input = unlit || document.Shader == "ND_surface" ? "opacity" : document.Shader == "ND_open_pbr_surface_surfaceshader" ? "geometry_opacity" :
-                                                                                                                                                           "alpha";
-    for (const auto &[input, primvar, type] : {std::tuple{std::string_view{unlit ? "emission_color" : "base_color"}, "displayColor", mx::Type::Color3}, {opacity_input, "displayOpacity", mx::Type::Float}}) {
+    const bool preview = document.Shader == "ND_UsdPreviewSurface_surfaceshader";
+    const std::string_view color_input = unlit ? "emission_color" : preview ? "diffuseColor" :
+                                                                              "base_color";
+    const std::string_view opacity_input = unlit || document.Shader == "ND_surface" || preview ? "opacity" :
+        document.Shader == "ND_open_pbr_surface_surfaceshader"                                 ? "geometry_opacity" :
+                                                                                                 "alpha";
+    for (const auto &[input, primvar, type] : {std::tuple{color_input, "displayColor", mx::Type::Color3}, {opacity_input, "displayOpacity", mx::Type::Float}}) {
         if (type == mx::Type::Float && !opacity) continue;
         if (type == mx::Type::Color3 && document.Shader == "ND_surface") continue;
         auto surface = std::ranges::find(document.Surface, input, &mx::SurfaceInput::Name);
@@ -809,60 +813,16 @@ struct Writer {
         times.erase(std::ranges::unique(times).begin(), times.end());
         std::vector<std::pair<double, PBRMaterial>> keyed_records;
         for (const auto seconds : times) keyed_records.emplace_back(CodeOf(seconds), At(material, rest, seconds));
-        // Export only a preview for glTF records fully represented by preview inputs and textures without graphs, source shaders, color sets or keys.
-        const bool preview_only = [&] {
-            const auto &r = rest;
-            const bool opaque = r.AlphaMode == MaterialAlphaMode::Opaque;
-            if (r.Model != SurfaceModel::Gltf || r.Unlit || r.AlphaMode == MaterialAlphaMode::Blend || (!opaque && r.AlphaCutoff <= 0) || !channels.empty() || R.any_of<graph::MaterialGraph, MaterialSource>(material) || ColoredMaterials.contains(material) || (metadata && metadata->Prims.size() > metadata->Prims.count(""))) return false;
-            bool black = false;
-            const auto file = [&](const TextureInfo &t) { return t.Slot != InvalidSlot && !ImageFileOf(ImageAt(R, t.Slot)).empty(); };
-            // UsdUVTexture uses linear filtering and an opaque black border.
-            const auto read = [&](const TextureInfo &t, bool srgb) {
-                const auto s = UnpackSampling(t.Sampling);
-                black |= s.WrapS == TextureWrap::ClampToBlack || s.WrapT == TextureWrap::ClampToBlack;
-                return TextureInfo{.Slot = t.Slot, .TexCoord = t.TexCoord, .Sampling = PackSampling({s.WrapS, s.WrapT, TextureFilter::Linear, TextureFilter::Linear, MipFilter::Linear, srgb})};
-            };
-            PBRMaterial p{.BaseColorFactor = {r.BaseColorFactor.x, r.BaseColorFactor.y, r.BaseColorFactor.z, opaque ? 1.f : r.BaseColorFactor.w}, .DoubleSided = r.DoubleSided};
-            if (file(r.BaseColorTexture)) {
-                p.BaseColorTexture = read(r.BaseColorTexture, true);
-                if (!opaque) p.OpacityTexture = {p.BaseColorTexture, ColorChannel::Alpha};
-            }
-            p.MetallicFactor = r.MetallicFactor;
-            p.RoughnessFactor = r.RoughnessFactor;
-            if (const auto &t = r.MetallicTexture.Texture; file(t)) {
-                const std::array scale{r.MetallicFactor, r.RoughnessFactor, r.MetallicFactor, 1.f};
-                p.MetallicTexture = {read(t, false), r.MetallicTexture.Channel};
-                p.MetallicFactor = scale[uint32_t(r.MetallicTexture.Channel)];
-                if (r.RoughnessTexture.Texture.Slot == t.Slot) {
-                    p.RoughnessTexture = {read(t, false), r.RoughnessTexture.Channel};
-                    p.RoughnessFactor = scale[uint32_t(r.RoughnessTexture.Channel)];
-                }
-            }
-            if (file(r.NormalTexture)) {
-                p.NormalTexture = read(r.NormalTexture, false);
-                p.NormalScale = r.NormalScale;
-            }
-            if (file(r.OcclusionTexture.Texture)) {
-                p.OcclusionTexture = {read(r.OcclusionTexture.Texture, false), r.OcclusionTexture.Channel};
-                p.OcclusionStrength = r.OcclusionStrength;
-            }
-            p.EmissiveFactor = r.EmissiveFactor * r.EmissiveStrength;
-            if (file(r.EmissiveTexture)) p.EmissiveTexture = read(r.EmissiveTexture, true);
-            if (!opaque) {
-                p.AlphaMode = r.AlphaMode;
-                p.AlphaCutoff = r.AlphaCutoff;
-            }
-            p.Ior = r.Ior;
-            p.Clearcoat.Factor = r.Clearcoat.Factor;
-            p.Clearcoat.RoughnessFactor = r.Clearcoat.RoughnessFactor;
-            // Compare raw fields for missing images because both networks ignore them.
-            ForEachTexture(r, [&](const TextureInfo &t) {
-                auto &read_t = *reinterpret_cast<TextureInfo *>(reinterpret_cast<std::byte *>(&p) + (reinterpret_cast<const std::byte *>(&t) - reinterpret_cast<const std::byte *>(&r)));
-                if (t.Slot == InvalidSlot && read_t.Slot == InvalidSlot) read_t = t;
-            });
-            return !black && std::memcmp(&p, &r, sizeof p) == 0;
-        }();
-        if (!preview_only) {
+        // A native preview is sufficient for static, directly bound USD parameters.
+        bool exact_preview = rest.Model == SurfaceModel::UsdPreview;
+        if (exact_preview) ForEachTexture(rest, [&](const TextureInfo &t) {
+            if (t.Slot == InvalidSlot) return;
+            const auto sampling = UnpackSampling(t.Sampling);
+            exact_preview &= sampling.MagFilter == TextureFilter::Linear && sampling.MinFilter == TextureFilter::Linear && sampling.Mip == MipFilter::Linear &&
+                t.UvRotation == 0 && t.UvOffset == vec2{0} && t.UvScale == vec2{1};
+        });
+        if (!exact_preview || !channels.empty() || R.any_of<graph::MaterialGraph, MaterialSource>(material) ||
+            ColoredMaterials.contains(material) || (metadata && metadata->Prims.size() > metadata->Prims.count(""))) {
             graph::MaterialXAuthoring authoring;
             if (auto document = graph::MaterialXOf(R, material, rest, &authoring)) {
                 std::vector<std::pair<double, mx::MaterialDocument>> keyed;
@@ -1009,8 +969,17 @@ struct Writer {
                 }
             }
         }
-        // Preserve the displacement path with a default UsdPreviewSurface for zero displacement.
-        if (const auto displacement = source ? std::ranges::find(source->Inputs, "displacement", &SourceInput::Name) : std::vector<SourceInput>::const_iterator{}; source && displacement != source->Inputs.end()) {
+        // A computed height can feed both the MaterialX network and the native USD terminal.
+        if (document.Shader == "ND_UsdPreviewSurface_surfaceshader") {
+            const auto d = std::ranges::find_if(document.Surface, [](const auto &s) { return s.Name == "displacement"; });
+            if (d != document.Surface.end() && std::holds_alternative<uint32_t>(d->Source)) {
+                const auto preview_path = path + "/PreviewSurface";
+                const auto preview = Shader(preview_path, "UsdPreviewSurface");
+                SetConnections(Attr(preview, "inputs:displacement", "float"), std::array{outputs[std::get<uint32_t>(d->Source)]});
+                Attr(preview, "outputs:displacement", "token");
+                SetConnections(Attr(material, "outputs:displacement", "token"), std::array{preview_path + ".outputs:displacement"});
+            }
+        } else if (const auto displacement = source ? std::ranges::find(source->Inputs, "displacement", &SourceInput::Name) : std::vector<SourceInput>::const_iterator{}; source && displacement != source->Inputs.end()) {
             const auto dot = displacement->Text.rfind('.');
             const auto shader_path = displacement->Text.starts_with('/') ? displacement->Text.substr(0, dot) : std::format("{}/{}", path, displacement->Text.substr(0, dot));
             if (dot != std::string::npos && displacement->Text.substr(dot + 1u) == "outputs:displacement") {
@@ -1045,9 +1014,9 @@ struct Writer {
 
     // Use UsdUVTexture for source and baked preview inputs and sample transforms at key times.
     void WritePreview(PrimSpec material, const std::string &path, state::Entity material_entity, state::Entity mesh, const PBRMaterial &rest, std::span<const std::pair<double, PBRMaterial>> keyed) {
-        const auto model = GltfModelOf(rest);
+        const auto model = rest.Model == SurfaceModel::UsdPreview ? GltfModel{rest, {}} : GltfModelOf(rest);
         const auto &m = model.Record;
-        const auto keyed_models = keyed | std::views::transform([](const auto &k) { return std::pair{k.first, GltfModelOf(k.second).Record}; }) | std::ranges::to<std::vector>();
+        const auto keyed_models = keyed | std::views::transform([](const auto &k) { return std::pair{k.first, k.second.Model == SurfaceModel::UsdPreview ? k.second : GltfModelOf(k.second).Record}; }) | std::ranges::to<std::vector>();
         const auto surface_path = std::format("{}/PreviewSurface", path);
         const auto surface = Shader(surface_path, "UsdPreviewSurface");
         Attr(surface, "outputs:surface", "token");
@@ -1125,64 +1094,117 @@ struct Writer {
         const auto channel_name = [](ColorChannel c) { return c == ColorChannel::Red ? "r" : c == ColorChannel::Green ? "g" :
                                                            c == ColorChannel::Blue                                    ? "b" :
                                                                                                                         "a"; };
-        const auto color_input = [&](PbrInput input, const char *name, const TextureInfo &image, Float4 scale) {
-            if (const auto found = Baked.find({material_entity, mesh, input}); found != Baked.end()) {
-                const auto &held = *found->second;
-                const auto &rgb = held.Texels;
-                if (held.Width == 1) {
-                    put(name, "color3f", Float3{rgb[0], rgb[1], rgb[2]});
-                    return;
-                }
-                std::vector<std::byte> rgba(size_t(held.Width) * held.Height * 4u, std::byte{255});
-                for (size_t i = 0; i < rgb.size(); ++i) rgba[i + i / 3] = std::byte(uint8_t(std::clamp(rgb[i], 0.f, 1.f) * 255.f + 0.5f));
-                const auto png = EncodeImagePngRgba8(rgba, held.Width, held.Height, "baked input");
-                if (!png) Problem(png.error());
-                else if (const auto asset = WriteAsset(std::format("{}_{}.png", PrimName(R.get<const Material>(material_entity).Name), uint32_t(input)), *png); !asset.empty()) {
-                    const auto file = (Dir / asset).lexically_normal().string();
-                    Files.emplace(file, asset);
-                    connect(name, "color3f", texture(file, reader(0), {}, false, {1, 1, 1, 1}, {}), "rgb");
-                    return;
-                }
-            }
-            if (const auto file = image_of(image); !file.empty()) {
-                const auto t = texture(file, coordinates(image), UnpackSampling(image.Sampling), true, scale, {});
-                connect(name, "color3f", t, "rgb");
-                if (input == PbrInput::BaseColor && m.AlphaMode != MaterialAlphaMode::Opaque) connect("opacity", "float", t, "a");
-            } else put(name, "color3f", Float3{scale[0], scale[1], scale[2]});
+        const auto animate = [&](PrimSpec prim, std::string_view name, const char *type, auto value) {
+            const auto rest_value = value(m);
+            if (std::ranges::all_of(keyed_models, [&](const auto &k) { return value(k.second) == rest_value; })) return;
+            const auto attribute = Attr(prim, std::format("inputs:{}", name), type);
+            Set(attribute, rest_value);
+            for (const auto &[code, at] : keyed_models) Set(attribute, value(at), code);
         };
-        // Represent unlit color as emission with zero diffuse and specular response.
+        const auto literal = [&](std::string_view name, const char *type, auto value) {
+            put(name, type, value(m));
+            animate(surface, name, type, value);
+        };
+        // The MaterialX network keeps the graph. Give preview-only readers its evaluated inputs.
+        const auto baked = [&](PbrInput input, std::string_view name, const char *type) {
+            const auto found = Baked.find({material_entity, mesh, input});
+            if (found == Baked.end()) return false;
+            const auto &held = *found->second;
+            const auto &values = held.Texels;
+            const bool scalar = held.Components == 1;
+            if (held.Width == 1) {
+                if (scalar) put(name, type, values[0]);
+                else put(name, type, Float3{values[0], values[1], values[2]});
+                return true;
+            }
+            // Encode signed normals and HDR emission in a linear PNG with a scale and bias.
+            const auto [lo, hi] = std::ranges::minmax(values);
+            const float bias = std::min(lo, 0.f), scale = std::max(hi, 1.f) - bias;
+            std::vector<std::byte> rgba(size_t(held.Width) * held.Height * 4u, std::byte{255});
+            for (size_t i = 0; i < values.size(); ++i) {
+                const float unit = std::clamp((values[i] - bias) / scale, 0.f, 1.f);
+                rgba[4 * (i / held.Components) + i % held.Components] = std::byte(uint8_t(unit * 255.f + 0.5f));
+            }
+            const auto png = EncodeImagePngRgba8(rgba, held.Width, held.Height, "baked input");
+            if (!png) {
+                Problem(png.error());
+                return false;
+            }
+            const auto asset = WriteAsset(std::format("{}_{}.png", PrimName(R.get<const Material>(material_entity).Name), uint32_t(input)), *png);
+            if (asset.empty()) return false;
+            const auto file = (Dir / asset).lexically_normal().string();
+            Files.emplace(file, asset);
+            connect(name, type, texture(file, reader(0), {}, false, {scale, scale, scale, 1}, {bias, bias, bias, 0}), scalar ? "r" : "rgb");
+            return true;
+        };
+        const auto mapped = [&](std::string_view name, const char *type, const TextureInfo &image, std::string_view channel, auto scale, auto bias) {
+            const auto file = image_of(image);
+            if (file.empty()) return false;
+            const auto sampling = UnpackSampling(image.Sampling);
+            const auto path = texture(file, coordinates(image), sampling, sampling.Srgb, scale(m), bias(m));
+            const auto prim = *PrimAt(S, path);
+            animate(prim, "scale", "float4", scale);
+            animate(prim, "bias", "float4", bias);
+            connect(name, type, path, channel);
+            return true;
+        };
+        const auto zero = [](const auto &) { return Float4{}; };
+        const auto color_input = [&](PbrInput input, const char *name, const TextureInfo &image, auto value) {
+            if (baked(input, name, "color3f")) return;
+            const auto scale = [&](const auto &x) {
+                const auto c = value(x);
+                return Float4{c.x, c.y, c.z, 1};
+            };
+            if (!mapped(name, "color3f", image, "rgb", scale, zero))
+                literal(name, "color3f", [&](const auto &x) { const auto c = value(x); return Float3{c.x, c.y, c.z}; });
+        };
+        const auto scalar = [&](PbrInput input, const TextureChannel &channel, auto value) {
+            const auto name = SurfaceInputName(input, SurfaceModel::UsdPreview);
+            if (baked(input, name, "float")) return;
+            const auto scale = [&](const auto &x) {
+                const float v = value(x);
+                return Float4{v, v, v, v};
+            };
+            if (!mapped(name, "float", channel.Texture, channel_name(channel.Channel), scale, zero)) literal(name, "float", value);
+        };
         SetConnections(Attr(material, "outputs:surface", "token"), std::array{std::format("{}.outputs:surface", surface_path)});
-        const auto color = m.BaseColorFactor;
-        color_input(PbrInput::BaseColor, m.Unlit ? "emissiveColor" : "diffuseColor", m.BaseColorTexture, {color.x, color.y, color.z, color.w});
-        if (m.AlphaMode == MaterialAlphaMode::Mask) put("opacityThreshold", "float", m.AlphaCutoff);
-        if (m.AlphaMode != MaterialAlphaMode::Opaque && !AttributeOf(surface, "inputs:opacity")) put("opacity", "float", color.w);
-        if (m.Unlit) {
+        const bool unlit = UnlitSurface(m);
+        const bool preview = m.Model == SurfaceModel::UsdPreview;
+        color_input(PbrInput::BaseColor, unlit ? "emissiveColor" : "diffuseColor", m.BaseColorTexture, [](const auto &x) { return x.BaseColorFactor; });
+        if (preview || m.AlphaMode == MaterialAlphaMode::Mask) literal("opacityThreshold", "float", [](const auto &x) { return x.AlphaCutoff; });
+        if (preview || m.AlphaMode != MaterialAlphaMode::Opaque) scalar(PbrInput::Alpha, m.OpacityTexture, [](const auto &x) { return x.BaseColorFactor.w; });
+        if (preview ? m.Presence != 0 : m.AlphaMode == MaterialAlphaMode::Blend) Put(surface, "inputs:opacityMode", "token", Token{"presence"});
+        if (preview) {
+            literal("useSpecularWorkflow", "int", [](const auto &x) { return int(x.SpecularWorkflow); });
+            animate(surface, "opacityMode", "token", [](const auto &x) { return Token{x.Presence ? "presence" : "transparent"}; });
+            const auto *source = R.try_get<const MaterialSource>(material_entity);
+            if (m.Displacement != 0.f || (source && std::ranges::contains(source->Inputs, "displacement", &SourceInput::Name)) ||
+                std::ranges::any_of(keyed, [](const auto &k) { return k.second.Displacement != 0.f; })) {
+                literal("displacement", "float", [](const auto &x) { return x.Displacement; });
+                Attr(surface, "outputs:displacement", "token");
+                SetConnections(Attr(material, "outputs:displacement", "token"), std::array{surface_path + ".outputs:displacement"});
+            }
+            color_input(PbrInput::SpecularColor, "specularColor", m.Specular.ColorTexture, [](const auto &x) { return x.Specular.ColorFactor; });
+        }
+        if (unlit) {
             put("diffuseColor", "color3f", Float3{0, 0, 0});
             put("useSpecularWorkflow", "int", 1);
             put("specularColor", "color3f", Float3{0, 0, 0});
             return;
         }
-        const auto mr = m.MetallicTexture.Texture;
-        if (const auto file = image_of(mr); !file.empty()) {
-            const auto t = texture(file, coordinates(m.MetallicTexture.Texture), UnpackSampling(mr.Sampling), false, {m.MetallicFactor, m.RoughnessFactor, m.MetallicFactor, 1}, {0, 0, 0, 0});
-            connect("metallic", "float", t, channel_name(m.MetallicTexture.Channel));
-            if (m.RoughnessTexture.Texture.Slot == mr.Slot) connect("roughness", "float", t, channel_name(m.RoughnessTexture.Channel));
-        } else {
-            put("metallic", "float", m.MetallicFactor);
+        scalar(PbrInput::Metallic, m.MetallicTexture, [](const auto &x) { return x.MetallicFactor; });
+        scalar(PbrInput::Roughness, m.RoughnessTexture, [](const auto &x) { return x.RoughnessFactor; });
+        if (!baked(PbrInput::Normal, "normal", "normal3f"))
+            mapped("normal", "normal3f", m.NormalTexture, "rgb", [](const auto &x) { return Float4{2 * x.NormalScale.x, 2 * x.NormalScale.y, 2, 1}; }, [](const auto &x) { return Float4{-x.NormalScale.x, -x.NormalScale.y, -1, 0}; });
+        if (preview) scalar(PbrInput::Occlusion, m.OcclusionTexture, [](const auto &x) { return x.OcclusionStrength; });
+        else if (!baked(PbrInput::Occlusion, "occlusion", "float")) {
+            const auto uniform = [](float s) { return Float4{s, s, s, s}; };
+            mapped("occlusion", "float", m.OcclusionTexture.Texture, channel_name(m.OcclusionTexture.Channel), [&](const auto &x) { return uniform(x.OcclusionStrength); }, [&](const auto &x) { return uniform(1 - x.OcclusionStrength); });
         }
-        if (!AttributeOf(surface, "inputs:roughness")) put("roughness", "float", m.RoughnessFactor);
-        if (const auto file = image_of(m.NormalTexture); !file.empty()) {
-            connect("normal", "normal3f", texture(file, coordinates(m.NormalTexture), UnpackSampling(m.NormalTexture.Sampling), false, {2 * m.NormalScale.x, 2 * m.NormalScale.y, 2, 1}, {-m.NormalScale.x, -m.NormalScale.y, -1, 0}), "rgb");
-        }
-        if (const auto file = image_of(m.OcclusionTexture.Texture); !file.empty()) {
-            const float s = m.OcclusionStrength;
-            connect("occlusion", "float", texture(file, coordinates(m.OcclusionTexture.Texture), UnpackSampling(m.OcclusionTexture.Texture.Sampling), false, {s, s, s, s}, {1 - s, 1 - s, 1 - s, 1 - s}), channel_name(m.OcclusionTexture.Channel));
-        }
-        const auto emissive = m.EmissiveFactor * m.EmissiveStrength;
-        color_input(PbrInput::Emissive, "emissiveColor", m.EmissiveTexture, {emissive.x, emissive.y, emissive.z, 1});
-        put("ior", "float", m.Ior);
-        put("clearcoat", "float", m.Clearcoat.Factor);
-        put("clearcoatRoughness", "float", m.Clearcoat.RoughnessFactor);
+        color_input(PbrInput::Emissive, "emissiveColor", m.EmissiveTexture, [&](const auto &x) { return preview ? x.EmissiveFactor : x.EmissiveFactor * x.EmissiveStrength; });
+        if (!baked(PbrInput::Ior, "ior", "float")) literal("ior", "float", [](const auto &x) { return x.Ior; });
+        scalar(PbrInput::Clearcoat, m.Clearcoat.Texture, [](const auto &x) { return x.Clearcoat.Factor; });
+        scalar(PbrInput::ClearcoatRoughness, m.Clearcoat.RoughnessTexture, [](const auto &x) { return x.Clearcoat.RoughnessFactor; });
     }
 
     // Preserve document material order through a relationship and unbound sides through a custom attribute.
@@ -3694,14 +3716,16 @@ struct Writer {
         for (uint32_t set = 0; set < MeshStore::MaxUvSets; ++set) {
             if (!record.CornerUvs[set].Count) continue;
             const auto view = arenas.CornerUvs[set].View(record.CornerUvs[set]);
-            std::string name = set == 0 ? "st" : std::format("st{}", set);
-            for (const auto material : materials) {
-                const auto *uv_sets = material != state::Null ? R.try_get<const MaterialUvSets>(material) : nullptr;
-                if (uv_sets && set < uv_sets->Names.size() && !uv_sets->Names[set].empty()) {
-                    name = uv_sets->Names[set];
-                    break;
+            std::string name = UvSetName(set);
+            if (const auto *assigned = R.try_get<const MaterialUvSets>(mesh_entity); assigned && set < assigned->Names.size() && !assigned->Names[set].empty()) name = assigned->Names[set];
+            else
+                for (const auto material : materials) {
+                    const auto *uv_sets = material != state::Null ? R.try_get<const MaterialUvSets>(material) : nullptr;
+                    if (uv_sets && set < uv_sets->Names.size() && !uv_sets->Names[set].empty()) {
+                        name = uv_sets->Names[set];
+                        break;
+                    }
                 }
-            }
             // Compute 1 - v in double for exact float recovery on import.
             write_corners(UvChannel(set), name, "texCoord2d[]", record.Interpolation[set], [&](uint32_t h) { return Double2{view[h].x, 1.0 - view[h].y}; });
         }

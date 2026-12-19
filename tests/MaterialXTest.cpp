@@ -16,7 +16,8 @@ std::string Join(const std::vector<std::string> &parts) {
 }
 
 // Omit parameters for inputs without a Metal representation because native implementations never read them.
-std::string Function(const mx::Declaration &d, const auto &implementation) {
+std::string Function(const mx::Library &lib, uint32_t index, std::vector<uint32_t> &definitions) {
+    const auto &d = lib.Declarations[index];
     std::vector<std::string> parameters, arguments, results;
     for (const auto &input : d.Inputs) {
         const auto type = mx::MetalType(input.Type);
@@ -28,7 +29,7 @@ std::string Function(const mx::Declaration &d, const auto &implementation) {
         results.push_back(std::format("r{}", o));
         declarations += std::format("    {} {};\n", mx::MetalType(d.Outputs[o].Type), results.back());
     }
-    return std::format("{} {}({}) {{\n{}{}\n    return r0;\n}}\n", mx::MetalType(d.Outputs[0].Type), d.Name, Join(parameters), declarations, mx::Call(d, implementation, arguments, results));
+    return std::format("{} {}({}) {{\n{}{}\n    return r0;\n}}\n", mx::MetalType(d.Outputs[0].Type), d.Name, Join(parameters), declarations, mx::Call(lib, index, arguments, results, definitions));
 }
 
 std::string CompileError(const mtl::Context &ctx, const std::string &source) {
@@ -74,17 +75,13 @@ const boost::ut::suite MaterialX = [] {
         const auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         const mtl::Context ctx;
         const auto &lib = mx::Libraries();
-        std::string all;
+        std::vector<uint32_t> definitions;
+        std::string functions;
         for (uint32_t i = 0; i < lib.Declarations.size(); ++i) {
-            std::visit(
-                overloaded{
-                    [&](const mx::InlineExpression &e) { all += mx::MetalSource(lib, e.Definitions) + Function(lib.Declarations[i], e); },
-                    [&](const mx::FunctionCall &call) { all += mx::MetalSource(lib, call.Definitions) + Function(lib.Declarations[i], call); },
-                    [](const auto &) {},
-                },
-                lib.Implementations[i]
-            );
+            const auto &impl = lib.Implementations[i];
+            if (std::holds_alternative<mx::InlineExpression>(impl) || std::holds_alternative<mx::FunctionCall>(impl)) functions += Function(lib, i, definitions);
         }
+        const auto all = mx::MetalSource(lib, definitions) + functions;
         expect(eq(CompileError(ctx, all), std::string{}));
     };
 };

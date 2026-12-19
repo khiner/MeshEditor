@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <bit>
 #include <format>
+#include <ranges>
 
 namespace ops {
 namespace {
@@ -135,6 +136,9 @@ struct Emitter {
     std::vector<Attribute> Attributes{};
     uint32_t Needs{}, Temporaries{};
     std::optional<Fault> Failed{};
+    std::map<uint32_t, mx::FlatGraph> Templates{};
+    std::map<uint32_t, std::vector<uint32_t>> Expressions{};
+    std::map<std::pair<mx::Type, uint32_t>, Arg> Reads{};
     Graph Recipe{};
     std::vector<uint32_t> RecipeNodes{}; // Originating graph node per recipe node
     std::vector<std::vector<std::string>> RecipeCodes{}; // Output expressions at the current point
@@ -368,27 +372,18 @@ void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<con
 
 // Propagate point dependencies from native nodes and their inputs.
 void EmitDeclaration(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<const Arg> in, std::span<const std::string> results) {
-    const auto &d = e.Lib.Declarations[declaration];
     for (const auto &arg : in) {
         if (const auto *link = std::get_if<Link>(&arg.Recipe); link && e.RecipeVaries[link->Node]) e.RecipeVaries[recipe] = true;
     }
-    std::vector<std::string> codes;
-    for (const auto &arg : in) codes.push_back(arg.Code);
-    std::visit(
-        overloaded{
-            [&](const mx::Native &) { EmitNative(e, declaration, recipe, in, results.front()); },
-            [](const mx::Graph &) { std::unreachable(); }, // All graphs are already inline
-            [&](const auto &call) {
-                e.Definitions.append_range(call.Definitions);
-                e.Body += std::format("    {}\n", mx::Call(d, call, codes, results));
-            },
-        },
-        e.Lib.Implementations[declaration]
-    );
+    if (std::holds_alternative<mx::Native>(e.Lib.Implementations[declaration])) return EmitNative(e, declaration, recipe, in, results.front());
+    const auto codes = in | std::views::transform(&Arg::Code) | std::ranges::to<std::vector>();
+    e.Body += std::format("    {}\n", mx::Call(e.Lib, declaration, codes, results, e.Definitions));
 }
 
 std::vector<Arg> Instantiate(Emitter &e, uint32_t declaration, std::span<const Arg> args) {
-    const auto flat = mx::Flatten(e.Lib, declaration);
+    auto [entry, inserted] = e.Templates.try_emplace(declaration);
+    if (inserted) entry->second = mx::Flatten(e.Lib, declaration);
+    const auto &flat = entry->second;
     std::vector<std::vector<Arg>> outputs(flat.Nodes.size());
     const auto arg = [&](const mx::Source &source, mx::Type type) {
         return std::visit(
@@ -409,12 +404,21 @@ std::vector<Arg> Instantiate(Emitter &e, uint32_t declaration, std::span<const A
             in.push_back(arg(node.Inputs[i], d.Inputs[i].Type));
             recipe.Inputs.push_back({d.Inputs[i].Name, in.back().Recipe});
         }
-        const auto recipe_node = AddRecipe(e, std::move(recipe)).Node;
-        auto results = DeclareResults(e, d);
-        EmitDeclaration(e, node.Declaration, recipe_node, in, results);
-        if (e.Failed) return {};
-        e.RecipeCodes[recipe_node] = results;
-        for (uint32_t o = 0; o < results.size(); ++o) outputs[n].push_back({.Code = std::move(results[o]), .Recipe = Link{recipe_node, o}});
+        // Compare resolved sources, including image slots and value addresses. Equal current values can animate independently.
+        auto &expressions = e.Expressions[node.Declaration];
+        const auto same = std::ranges::find_if(expressions, [&](uint32_t i) { return e.Recipe.Nodes[i] == recipe; });
+        uint32_t id;
+        if (same != expressions.end()) id = *same;
+        else {
+            id = AddRecipe(e, std::move(recipe)).Node;
+            auto results = DeclareResults(e, d);
+            EmitDeclaration(e, node.Declaration, id, in, results);
+            if (e.Failed) return {};
+            e.RecipeCodes[id] = std::move(results);
+            expressions.push_back(id);
+        }
+        const auto &results = e.RecipeCodes[id];
+        for (uint32_t o = 0; o < results.size(); ++o) outputs[n].push_back({.Code = results[o], .Recipe = Link{id, o}});
     }
     std::vector<Arg> result;
     for (size_t o = 0; o < flat.Outputs.size(); ++o) result.push_back(arg(flat.Outputs[o], e.Lib.Declarations[declaration].Outputs[o].Type));
@@ -475,8 +479,10 @@ DomainReduction DefaultReduction(AttributeType type, Domain from, Domain to) {
     return bounding ? DomainReduction::Any : DomainReduction::All;
 }
 
-std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, const Graph &graph, Domain domain) {
+std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, const Graph &graph, Domain domain, const Program *surface) {
     Emitter e{lib, domain, graph.Colors};
+    // Shadow rays share the full surface attribute layout and return just opacity to the calling thread.
+    if (surface) e.Attributes = surface->Attributes;
     Program program{};
     std::vector<NodeFault> faults;
     // Lowering can leave unused branches, including surface-only inputs in a flat texture bake.
@@ -492,12 +498,14 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
     std::vector<std::vector<mx::Type>> output_types(graph.Nodes.size());
     uint32_t reads = 0; // Number word names in read order
     const auto read_word = [&](Word word) {
+        auto [read, added] = e.Reads.try_emplace({word.Type, word.Offset});
+        if (!added) return read->second;
         const auto name = std::format("s{}", reads++);
         e.Body += std::format("    const {} {} = {};\n", mx::MetalType(word.Type), name, ValueCode(word.Type, [&](uint32_t i) { return std::format("v[{}]", word.Offset + i); }));
         // Represent split source words with dot nodes.
         const auto recipe = AddRecipe(e, {.Op = std::string{"dot"}, .Inputs = {{"in", word}}});
         e.RecipeCodes[recipe.Node] = {name};
-        return Arg{.Code = name, .Recipe = recipe};
+        return read->second = Arg{.Code = name, .Recipe = recipe};
     };
     for (uint32_t n = 0; n < graph.Nodes.size(); ++n) {
         if (!used[n]) continue;
@@ -586,7 +594,7 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
         // Surface hits write contiguous words without the element driver's array of output bindings.
         if (domain != Domain::Point && !StorageOf(type)) {
             faults.push_back({node, Fault::Unstored});
-        } else if ((domain != Domain::Surface && program.Outputs.size() == OpMaxOutputs) || output_words + output_word_count > OpMaxOutputWords) {
+        } else if (domain != Domain::Surface && (program.Outputs.size() == OpMaxOutputs || output_words + output_word_count > OpMaxOutputWords)) {
             faults.push_back({node, Fault::OutputLimit});
         } else {
             const auto name = std::format("o{}", program.Outputs.size());
@@ -599,7 +607,7 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
     program.Attributes = std::move(e.Attributes);
     program.Needs = e.Needs;
     const auto *images = e.Needs & OpNeedsImages ? &ImagePrelude() : nullptr;
-    program.Source = std::format("{}{}[[visible]] void ProgramFunction(const thread OpPoint &p, device const uint *v, thread uint *out) {{\n{}{}}}\n", mx::MetalSource(lib, e.Definitions, images ? std::string_view{*images} : std::string_view{}), Prelude(), e.Body, writes);
+    program.Source = std::format("{}{}[[visible]] void ProgramFunction(const thread OpPoint &p, device const uint *v, thread uint *{}) {{\n{}{}{}}}\n", mx::MetalSource(lib, e.Definitions, images ? std::string_view{*images} : std::string_view{}), Prelude(), domain == Domain::Surface && !surface ? "" : "out", domain == Domain::Surface && !surface ? "    device uint *out = p.SurfaceOutput;\n" : "", e.Body, writes);
     return program;
 }
 

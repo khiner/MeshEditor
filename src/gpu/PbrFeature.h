@@ -2,58 +2,71 @@
 #include "gpu/Types.h"
 
 // Each shader function-constant index is its bit position in the pipeline key.
+#define PBR_FEATURES(X)                                                                                                                        \
+    X(SceneLights, EnableSceneLights)                                                                                                          \
+    X(Transmission, EnableTransmission)                                                                                                        \
+    X(DiffuseTrans, EnableDiffuseTrans)                                                                                                        \
+    X(Clearcoat, EnableClearcoat)                                                                                                              \
+    X(Sheen, EnableSheen)                                                                                                                      \
+    X(Anisotropy, EnableAnisotropy)                                                                                                            \
+    X(Iridescence, EnableIridescence)                                                                                                          \
+    X(AlphaBlend, EnableAlphaBlend)                                                                                                            \
+    X(OpaqueReceiver, EnableOpaqueReceiver)                                                                                                    \
+    X(AreaLights, EnableAreaLights)                                                                                                            \
+    X(OpaqueShadows, OpaqueShadows)                                                                                                            \
+    X(CullShadowBackfaces, CullShadowBackfaces)                                                                                                \
+    X(TiledLights, TiledLights)                                                                                                                \
+    X(MultipleShadowSamples, MultipleShadowSamples)                                                                                            \
+    X(TransmissionPrepass, TransmissionPrepass) /* Omit transmission materials and exposure to avoid sampling the attachment being written. */ \
+    X(NonTriangleTopology, NonTriangleTopology)                                                                                                \
+    X(TraceDiffuse, TraceDiffuse)                                                                                                              \
+    X(TraceReflections, TraceReflections)                                                                                                      \
+    X(PreparePrimary, PreparePrimary)                                                                                                          \
+    X(Patterns, EnablePatterns)                                                                                                                \
+    X(PatternResume, PatternResume) /* Resume after the hit driver evaluates the first surface. */                                             \
+    X(Textures, TexturesConstant)                                                                                                              \
+    X(UvSets, UvSetsConstant)                                                                                                                  \
+    X(TextureChannels, TextureChannelsConstant) /* Read separate metallic and opacity maps or remapped scalar channels. */                     \
+    X(TangentFrame, TangentFrame)                                                                                                              \
+    X(OpenPbr, EnableOpenPbr)                                                                                                                  \
+    X(DiffuseRoughness, EnableDiffuseRoughness)                                                                                                \
+    X(MetalTint, EnableMetalTint) /* F82 tint for metal edges. */                                                                              \
+    X(Fuzz, EnableFuzz) /* Zeltner sheen. */                                                                                                   \
+    X(TiledAlpha, EnableTiledAlpha) /* Read UDIM alpha directly on ray hits. */                                                                \
+    X(LightLinks, EnableLightLinks)                                                                                                            \
+    X(Shadows, EnableShadows)                                                                                                                  \
+    X(FilteredShadows, FilterShadows) /* Separate shadowed and unshadowed light for filtering. */                                              \
+    X(EmitterSampling, EmitterSampling)                                                                                                        \
+    X(MaterialXSurface, EnableMaterialXSurface)                                                                                                \
+    X(UsdPreview, EnableUsdPreview)                                                                                                            \
+    X(MixedModels, MixedModels)                                                                                                                \
+    X(PatternScalars, PatternScalars)                                                                                                          \
+    X(PatternVectors, PatternVectors)                                                                                                          \
+    X(PackedPatterns, PackedPatterns)                                                                                                          \
+    X(UnlitOnly, UnlitOnly)                                                                                                                    \
+    X(GraphCoverage, EnableGraphCoverage)                                                                                                      \
+    X(LayeredBase, EnableLayeredBase)                                                                                                          \
+    X(Debug, EnableDebug)
+
 enum class PbrFeature : uint32_t {
-    SceneLights,
-    Transmission,
-    DiffuseTrans,
-    Clearcoat,
-    Sheen,
-    Anisotropy,
-    Iridescence,
-    AlphaBlend,
-    OpaqueReceiver,
-    AreaLights,
-    OpaqueShadows,
-    CullShadowBackfaces,
-    TiledLights,
-    MultipleShadowSamples,
-    TransmissionPrepass,
-    NonTriangleTopology,
-    TraceDiffuse,
-    TraceReflections,
-    PreparePrimary,
-    // Read computed material inputs from pattern words.
-    // Resume shading samples after the hit driver evaluates the first surface.
-    Patterns,
-    PatternResume,
-    // Decode only the texture coordinate sets in use.
-    Textures,
-    UvSets,
-    // Enable custom channels for separate metallic and roughness maps, nonstandard coverage sources or channel remapping.
-    TextureChannels,
-    // Use OpenPbr coat IOR, color and darkening, base weight, specular weight and color over dielectric Fresnel, subsurface light and transmission color.
-    OpenPbr,
-    // Use energy-compensated Oren-Nayar shading for rough diffuse.
-    DiffuseRoughness,
-    // Use F82-tint Fresnel for tinted metal edges.
-    MetalTint,
-    // Use Zeltner sheen for fuzz.
-    Fuzz,
-    // Read computed UDIM alpha directly during ray tracing.
-    TiledAlpha,
-    // Filter direct receivers and shadow casters independently.
-    LightLinks,
-    // Trace scene light shadows in raster shading.
-    Shadows,
-    // Separate shadowed and unshadowed contributions from sized and area lights for filtering.
-    FilteredShadows,
-    // Sample extended emitters and measured profiles.
-    EmitterSampling,
-    MaterialXSurface,
+#define FEATURE_BIT(bit, symbol) bit,
+    PBR_FEATURES(FEATURE_BIT)
+#undef FEATURE_BIT
     // These two select pipelines on the CPU.
     BoundedAreaShadows,
     RayTracing,
 };
+
+#ifdef __METAL_VERSION__
+#define FEATURE_CONSTANT(bit, symbol) constant bool symbol [[function_constant(uint(PbrFeature::bit))]];
+PBR_FEATURES(FEATURE_CONSTANT)
+#undef FEATURE_CONSTANT
+#endif
+#undef PBR_FEATURES
+
+// The surface pattern driver specializes its input mask outside the 64 feature bits.
+GPU_CONSTANT uint32_t PrimaryNeedsConstant = 64;
+static_assert(uint32_t(PbrFeature::RayTracing) < PrimaryNeedsConstant);
 
 // Check the drawn features when scheduling and the material inputs when shading.
 // Rough diffuse only needs directional evaluation when tracing a diffuse bounce.

@@ -45,6 +45,7 @@ struct LibraryCache {
     LibraryCache(LibraryCache &&) noexcept;
 
     MTL::Library *Get(const std::filesystem::path &relative_path, const std::vector<std::string> &defines = {});
+    LibraryCache BackgroundCache() const { return {Ctx, ShadersDir}; }
     // Independent read-only cache of the same archive, for background pipeline creation.
     std::unique_ptr<LibraryCache> PrewarmCache() const;
     // Return true only if the set or cache archive supplied every requested pipeline.
@@ -98,6 +99,12 @@ private:
     uint32_t BinaryLibraries{}, SourceLibraries{};
 };
 
+struct ProgramRegistry;
+// Retain the linked binaries across compilation. Bind their tables on the render thread.
+struct IntersectionPrograms {
+    NS::SharedPtr<NS::Array> Binaries;
+    std::vector<std::function<void(const ProgramRegistry &)>> Bind;
+};
 struct FunctionRef {
     std::filesystem::path Path; // Relative to the shaders directory.
     std::string Name;
@@ -107,6 +114,7 @@ struct FunctionRef {
     bool BinaryLinking{false};
     // Link the intersection function from the same library as the calling compute or fragment function.
     std::string Intersection{};
+    IntersectionPrograms *Programs{};
 };
 
 struct PassFormats {

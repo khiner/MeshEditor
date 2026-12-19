@@ -12,9 +12,9 @@ __attribute__((always_inline)) inline RayLobeWeights SampleWeights(const thread 
     const float transmitted = diffuse_enabled ? dot(cl.DiffuseTransmissionWeight, Average) : 0.0f;
     const bool glossy = reflection_weight > 0.0f;
     const float specular = glossy ? dot(cl.SpecularAlbedo, Average) : 0.0f;
-    const float sheen = glossy && cl.HasSheen ? dot(cl.SheenWeight, Average) * cl.SheenAlbedo : 0.0f;
+    const float sheen = glossy && cl.HasSheen ? dot(cl.SheenWeight, Average) : 0.0f;
     const float coat = glossy && cl.HasClearcoat ? cl.CoatAlbedo : 0.0f;
-    const float fuzz = EnableFuzz && glossy && cl.HasFuzz ? dot(cl.FuzzWeight, Average) * cl.FuzzAlbedo : 0.0f;
+    const float fuzz = EnableFuzz && glossy && cl.HasFuzz ? dot(cl.FuzzWeight, Average) : 0.0f;
     const float diffuse = reflected + transmitted, total = diffuse + specular + sheen + coat + fuzz;
     const float scale = total > 0.0f ? 1.0f / total : 0.0f;
     return {diffuse * scale, specular * scale, sheen * scale, coat * scale, diffuse > 0.0f ? transmitted / diffuse : 0.0f, fuzz * scale, total};
@@ -47,6 +47,13 @@ __attribute__((always_inline)) inline float3 SampleLobe(const thread PbrClosure 
             target -= t.Weight();
             if (target >= 0) continue;
             if (!t.Glossy()) return DiffuseSample(t.N, u, false);
+            if (t.Cloth()) return t.Kind == SurfaceLobeKind::Fuzz ? t.Fuzz().Sample(u) : SheenSample(t.N, u);
+            if (t.Refract) {
+                const auto frame = RayFrame(t.N);
+                const float phi = 2.f * M_PI_F * u.y;
+                const auto transmission = eevee_microfacet::bxdf_ggx_sample_refraction(float3(u.x, cos(phi), sin(phi)), transpose(frame) * t.V, GgxAlpha(t.Roughness), t.Ior, {0.f}, true);
+                return transmission.pdf > 0 ? frame * transmission.direction : float3(0);
+            }
             const auto sample = GgxSample(t.N, t.V, GgxAlpha(t.Roughness), u);
             return sample.pdf > 0 ? sample.direction : float3(0);
         }
@@ -66,8 +73,8 @@ inline float3 SampleCap(float3 axis, float2 u, float extent) {
     return RayFrame(axis) * float3(r * cos(t), r * sin(t), 1 - h);
 }
 
-// Return incident light divided by its sampling density. Receiver cosine belongs to the closure.
-__attribute__((noinline)) float3 EmitterSample(const thread Scene &scene, LightSource s, PreparedAreaLight p, Affine world, float3 position, const thread PbrClosure &cl, float2 u, float choice, thread float3 &L, thread float3 &target) {
+// Keep direct emitter sampling separate from shadow traversal without passing the surface closure across a call.
+__attribute__((noinline)) float3 SampleDirectEmitter(const thread Scene &scene, LightSource s, PreparedAreaLight p, Affine world, float3 position, float2 u, float choice, thread float3 &L, thread float3 &target) {
     if (!p.Valid) return float3(0);
     const auto m = world.Linear.Unpack();
     float3 axis = getLightEmissionDirection(world);
@@ -80,21 +87,6 @@ __attribute__((noinline)) float3 EmitterSample(const thread Scene &scene, LightS
         const float c = cos(.5f * a);
         color *= !s.Normalize ? 4 * M_PI_F * h * h : a <= M_PI_F * .5f ? 1 / (c * c) :
                                                                          4 * h * h / (1 + cos(a) * cos(a));
-    } else if (s.Type == LightType::Dome) {
-        const auto frame = DomeFrame(m, s.Pole);
-        const auto weights = SampleWeights(cl, 1, true);
-        const bool mapped = s.Texture != InvalidSlot;
-        const float proposal = weights.Total == 0 ? 1.f : mapped ? .5f : .125f;
-        if (choice < proposal) L = mapped ? frame * SampleRayEnvironment(BindlessBuffer(float, scene.B, s.Distribution), u) : SampleCap(float3(0, 1, 0), u, 2);
-        else L = SampleLobe(cl, weights, u, (choice - proposal) / (1 - proposal));
-        if (dot(L, L) == 0) return float3(0);
-        const float3 local = transpose(frame) * L;
-        const float map_pdf = mapped ? RayEnvironmentPdf(BindlessBuffer(float, scene.B, s.Distribution), local) : .25f / M_PI_F;
-        const float pdf = mix(SamplePdf(cl, weights, L), map_pdf, proposal);
-        if (pdf <= 0) return float3(0);
-        if (mapped) color *= scene.SampleCubeLod(s.Texture, local, 0).rgb;
-        color /= pdf;
-        target = L;
     } else {
         const float3 x = p.X, y = p.Y, z = p.Z;
         if (p.Valid == 2u) {
@@ -146,4 +138,27 @@ __attribute__((noinline)) float3 EmitterSample(const thread Scene &scene, LightS
         color *= LightFalloff(s.Range, length(center));
     }
     return color * AngularEmission(scene, s, m, axis, -L);
+}
+
+// Return incident light divided by its sampling density. Receiver cosine belongs to the closure.
+__attribute__((always_inline)) inline float3 EmitterSample(const thread Scene &scene, LightSource s, PreparedAreaLight p, Affine world, float3 position, const thread PbrClosure &cl, float2 u, float choice, thread float3 &L, thread float3 &target) {
+    if (s.Type != LightType::Dome) return SampleDirectEmitter(scene, s, p, world, position, u, choice, L, target);
+    if (!p.Valid) return float3(0);
+    const auto m = world.Linear.Unpack();
+    float3 color = s.Intensity * float3(s.Color);
+    const auto frame = DomeFrame(m, s.Pole);
+    const auto weights = SampleWeights(cl, 1, true);
+    const bool mapped = s.Texture != InvalidSlot;
+    const float proposal = weights.Total == 0 ? 1.f : mapped ? .5f : .125f;
+    if (choice < proposal) L = mapped ? frame * SampleRayEnvironment(BindlessBuffer(float, scene.B, s.Distribution), u) : SampleCap(float3(0, 1, 0), u, 2);
+    else L = SampleLobe(cl, weights, u, (choice - proposal) / (1 - proposal));
+    if (dot(L, L) == 0) return float3(0);
+    const float3 local = transpose(frame) * L;
+    const float map_pdf = mapped ? RayEnvironmentPdf(BindlessBuffer(float, scene.B, s.Distribution), local) : .25f / M_PI_F;
+    const float pdf = mix(SamplePdf(cl, weights, L), map_pdf, proposal);
+    if (pdf <= 0) return float3(0);
+    if (mapped) color *= scene.SampleCubeLod(s.Texture, local, 0).rgb;
+    color /= pdf;
+    target = L;
+    return color * AngularEmission(scene, s, m, getLightEmissionDirection(world), -L);
 }

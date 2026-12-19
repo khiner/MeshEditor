@@ -19,7 +19,7 @@ struct TypeInfo {
     uint32_t Words;
     std::string_view MetalType;
 };
-constexpr std::array<TypeInfo, 20> Types{{
+constexpr std::array<TypeInfo, 21> Types{{
     {"boolean", 1, "bool"},
     {"integer", 1, "int"},
     {"float", 1, "float"},
@@ -39,6 +39,7 @@ constexpr std::array<TypeInfo, 20> Types{{
     {"material", 0, ""},
     {"BSDF", 0, ""},
     {"EDF", 0, ""},
+    {"VDF", 0, ""},
     {"multioutput", 0, ""},
 }};
 
@@ -259,6 +260,9 @@ std::expected<Port, std::string> ParsePort(const xml::Element &e, bool input, co
         .DefaultGeomProp = geomprop_name.empty() ? std::nullopt : std::optional{geomprop->second},
         .UiName = std::string{xml::Find(e, "uiname")},
         .Doc = std::string{xml::Find(e, "doc")},
+        .UiFolder = std::string{xml::Find(e, "uifolder")},
+        .Unit = std::string{xml::Find(e, "unit")},
+        .Advanced = xml::Find(e, "uiadvanced") == "true",
         .UiMin = std::move(*ui_min),
         .UiMax = std::move(*ui_max),
         .UiSoftMin = std::move(*ui_soft_min),
@@ -272,6 +276,7 @@ std::expected<Declaration, std::string> ParseDeclaration(const xml::Element &e, 
         .Node = std::string{xml::Find(e, "node")},
         .NodeGroup = std::string{xml::Find(e, "nodegroup")},
         .Doc = std::string{xml::Find(e, "doc")},
+        .Version = std::string{xml::Find(e, "version")},
     };
     for (const auto &child : e.Children) {
         if (child.Name != "input" && child.Name != "output") continue;
@@ -765,6 +770,13 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
         "ND_dielectric_bsdf",
         "ND_translucent_bsdf",
         "ND_uniform_edf",
+        "ND_generalized_schlick_edf",
+        "ND_conductor_bsdf",
+        "ND_generalized_schlick_bsdf",
+        "ND_subsurface_bsdf",
+        "ND_sheen_bsdf",
+        "ND_anisotropic_vdf",
+        "ND_layer_vdf",
         "ND_layer_bsdf",
         "ND_mix_bsdf",
         "ND_mix_edf",
@@ -775,12 +787,16 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
         "ND_multiply_edfC",
         "ND_multiply_edfF",
     };
+    std::set<std::string_view> composites;
+    for (const auto &document : definitions)
+        for (const auto &e : document.Root.Children)
+            if (e.Name == "nodegraph" && !xml::Find(e, "nodedef").empty()) composites.emplace(xml::Find(e, "nodedef"));
     std::set<std::string_view, std::less<>> closures;
     std::vector<std::pair<uint32_t, std::string_view>> inherits;
     for (const auto &document : definitions) {
         for (const auto &e : document.Root.Children) {
             if (e.Name != "nodedef") continue;
-            if (PassesClosure(e) && !std::ranges::contains(supported, xml::Find(e, "name"))) {
+            if (PassesClosure(e) && !composites.contains(xml::Find(e, "name")) && !std::ranges::contains(supported, xml::Find(e, "name"))) {
                 closures.insert(xml::Find(e, "name"));
                 continue;
             }
@@ -858,8 +874,8 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
             if (e.Name != "nodegraph" || xml::Find(e, "nodedef").empty() || closures.contains(xml::Find(e, "nodedef"))) continue;
             const auto declaration = lib.DeclarationsByName.find(xml::Find(e, "nodedef"));
             if (declaration == lib.DeclarationsByName.end()) return Fail(std::format("{}: graph {} defines unknown declaration {}", document.Path.string(), xml::Find(e, "name"), xml::Find(e, "nodedef")));
-            // MeshEditor evaluates shaders directly because their graphs produce closures.
-            if (PassesClosure(e)) continue;
+            const auto &node = lib.Declarations[declaration->second].Node;
+            if (node == "disney_principled") continue; // Uses Burley diffuse.
             if (graphs[declaration->second]) return Fail(std::format("{} has several graph definitions", declaration->first));
             auto graph = ParseGraph(lib, e, lib.Declarations[declaration->second]);
             if (!graph) return Fail(std::format("{}: graph {}: {}", document.Path.string(), xml::Find(e, "name"), graph.error()));
@@ -899,6 +915,8 @@ std::expected<Library, std::string> Load(std::span<const std::filesystem::path> 
                 return std::move(*graphs[i]);
             }
             if (named_native && has_source && !implementation->File.empty()) return function(true).transform([&](std::vector<uint32_t> overloads) -> Implementation { return Native{std::move(overloads), implementation->Function}; });
+            // The surface compiler emits these calls with its own lighting context.
+            if (Distribution(d.Outputs.front().Type) && implementation) return Native{.Function = implementation->Function};
             if (named_native || passes_non_value) return Native{};
             if (!has_source) return Fail(std::format("{} has no implementation", d.Name));
             if (!implementation->Source.empty()) return ParseExpression(d, implementation->Source, math);
@@ -922,7 +940,7 @@ void AddLibraryFolder(fs::path folder) { AddedFolders().push_back(std::move(fold
 const Library &Libraries() {
     static const Library library = [] {
         const auto standard = Paths::MaterialX();
-        std::vector folders{standard / "stdlib", standard / "cmlib", standard / "nprlib", standard / "pbrlib", standard / "bxdf", standard / "bxdf" / "translation", Paths::Res() / "nodes"};
+        std::vector folders{standard / "stdlib", standard / "cmlib", standard / "nprlib", standard / "pbrlib", standard / "bxdf", standard / "bxdf" / "lama", standard / "bxdf" / "translation", Paths::Res() / "nodes"};
         folders.append_range(AddedFolders());
         auto loaded = Load(folders);
         if (!loaded) throw std::runtime_error(std::format("Failed to load the node libraries: {}", loaded.error()));
@@ -934,6 +952,27 @@ const Library &Libraries() {
 std::span<const uint32_t> NodeDeclarations(const Library &lib, std::string_view node) {
     const auto it = lib.DeclarationsByNode.find(node);
     return it == lib.DeclarationsByNode.end() ? std::span<const uint32_t>{} : std::span{it->second};
+}
+
+std::vector<uint32_t> LoadShaderFunctions(Library &lib, const fs::path &libraries, std::span<const std::string_view> functions) {
+    Loaded loaded;
+    const auto load = [&](const fs::path &path) {
+        auto result = LoadFile(lib, loaded, path);
+        if (!result) throw std::runtime_error(result.error());
+        return *result;
+    };
+    loaded.Math = load(libraries / "stdlib/genmsl/lib/mx_math.metal");
+    const auto dir = libraries / "pbrlib/genglsl";
+    std::vector<uint32_t> result;
+    for (const auto name : functions) {
+        const auto file = dir / (std::string{name} + ".glsl");
+        if (fs::exists(file)) load(file);
+        const auto before = result.size();
+        for (uint32_t i = 0; i < loaded.Names.size(); ++i)
+            if (loaded.Names[i] == name) result.push_back(i);
+        if (before == result.size()) throw std::runtime_error(std::format("Missing shader function {}", name));
+    }
+    return result;
 }
 
 uint32_t PortOf(const Declaration &d, std::string_view input) { return uint32_t(std::ranges::find(d.Inputs, input, &Port::Name) - d.Inputs.begin()); }

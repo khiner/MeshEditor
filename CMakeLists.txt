@@ -55,6 +55,7 @@ foreach(dst IN LISTS SHADER_LINKS)
 endforeach()
 file(GLOB SHADER_SOURCE_FILES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/shaders/*")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/shader-libraries")
+set(SURFACE_SHADERS "${CMAKE_BINARY_DIR}/shaders/MaterialX.h" "${CMAKE_BINARY_DIR}/shaders/SurfaceGraphs.h")
 set(METAL_LIBRARIES)
 foreach(src IN LISTS SHADER_SOURCE_FILES)
     get_filename_component(name "${src}" NAME)
@@ -68,9 +69,9 @@ foreach(src IN LISTS SHADER_SOURCE_FILES)
         set(library "${CMAKE_BINARY_DIR}/shaders/${stem}.metallib")
         add_custom_command(OUTPUT "${air}"
             COMMAND xcrun metal -Wno-everything -c -std=metal3.2
-                -I "${CMAKE_SOURCE_DIR}/src/shaders" -I "${CMAKE_SOURCE_DIR}/src"
+                -I "${CMAKE_BINARY_DIR}/shaders" -I "${CMAKE_SOURCE_DIR}/src/shaders" -I "${CMAKE_SOURCE_DIR}/src"
                 -MMD -MF "${air}.d" "${src}" -o "${air}"
-            DEPENDS "${src}"
+            DEPENDS "${src}" ${SURFACE_SHADERS}
             DEPFILE "${air}.d"
             VERBATIM)
         add_custom_command(OUTPUT "${library}"
@@ -100,6 +101,20 @@ endif()
 
 include(cmake/Libraries.cmake)
 
+add_executable(MeshEditorSurfaceShaders tools/SurfaceShaders.cpp)
+mesheditor_compile_policy(MeshEditorSurfaceShaders)
+target_link_libraries(MeshEditorSurfaceShaders PRIVATE MeshEditorMaterialX)
+file(GLOB_RECURSE MATERIALX_SOURCES CONFIGURE_DEPENDS
+    "lib/materialx/libraries/*.mtlx" "lib/materialx/libraries/*.glsl" "lib/materialx/libraries/*.metal")
+add_custom_command(OUTPUT ${SURFACE_SHADERS}
+    COMMAND MeshEditorSurfaceShaders "${MATERIALX_LIBRARIES_DEST}"
+        "${CMAKE_BINARY_DIR}/shader-libraries/MaterialX.h" "${CMAKE_BINARY_DIR}/shader-libraries/SurfaceGraphs.h"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_BINARY_DIR}/shader-libraries/MaterialX.h" "${CMAKE_BINARY_DIR}/shader-libraries/SurfaceGraphs.h"
+        "${CMAKE_BINARY_DIR}/shaders"
+    DEPENDS MeshEditorSurfaceShaders ${MATERIALX_SOURCES}
+    VERBATIM)
+
 add_executable(MeshEditorPipelineArchive tools/PipelineArchive.cpp)
 mesheditor_compile_policy(MeshEditorPipelineArchive)
 target_link_libraries(MeshEditorPipelineArchive PRIVATE MeshEditorRender)
@@ -110,7 +125,7 @@ file(GLOB_RECURSE PIPELINE_SHADER_FILES CONFIGURE_DEPENDS
 add_custom_command(OUTPUT "${PIPELINE_ARCHIVE_STAMP}"
     BYPRODUCTS "${PIPELINE_ARCHIVE}"
     COMMAND MeshEditorPipelineArchive "${CMAKE_BINARY_DIR}/shaders" "${PIPELINE_ARCHIVE}" "${PIPELINE_ARCHIVE_STAMP}"
-    DEPENDS MeshEditorPipelineArchive ${PIPELINE_SHADER_FILES}
+    DEPENDS MeshEditorPipelineArchive ${PIPELINE_SHADER_FILES} ${SURFACE_SHADERS}
         src/metal/Shader.cpp src/mesh/MeshPipelines.cpp src/render/Pipelines.cpp
     COMMENT "Precompiling Metal pipelines for cold startup"
     VERBATIM)

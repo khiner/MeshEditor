@@ -12,8 +12,6 @@ struct FrameShading {
     // Last display with available pipelines and its specialization features
     ViewportDisplay Display;
     PbrFeatureMask Features{};
-    // Last requested frame
-    RayTracingMaterials Usage;
 };
 
 struct Viewport {

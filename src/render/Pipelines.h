@@ -35,19 +35,30 @@ struct PbrCompiler {
     PbrCompiler(mtl::LibraryCache &, mtl::PassFormats scene);
 
     // The variant for the mask, compiled on first use.
-    const PbrVariant &Variant(PbrFeatureMask);
+    const PbrVariant &Variant(PbrFeatureMask, mtl::Command &);
+    const PbrVariant &StaticVariant(PbrFeatureMask);
     // Return whether Variant can avoid a long compile, always true without Background.
     // Compile missing masks one at a time in the background.
     bool Ready(PbrFeatureMask);
     bool Compiling() const;
+    bool CanReuse(PbrFeatureMask mask) const { return !HasFeature(mask, PbrFeature::GraphCoverage) || Linked.contains(mask); }
 
     bool Background{false};
+    std::vector<uint32_t> AddCoverage(std::span<const std::string>);
 
 private:
+    std::unique_ptr<mtl::ProgramRegistry> Coverage;
+    std::unordered_map<PbrFeatureMask, std::shared_ptr<const PbrVariant>> Linked;
     mtl::LibraryCache &Libraries;
     mtl::PassFormats SceneFormats;
     std::vector<PbrVariant> Variants;
-    std::future<PbrFeatureMask> Compile;
+    struct Pending {
+        PbrFeatureMask Mask;
+        mtl::IntersectionPrograms Programs;
+        std::shared_ptr<const PbrVariant> Variant;
+    };
+    std::future<Pending> Compile;
+    void Finish(Pending);
     std::vector<PbrFeatureMask> Compiled;
 
     // The variant from its archive, or empty when the archive does not supply every pipeline.

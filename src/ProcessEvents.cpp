@@ -605,6 +605,7 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
     sync_textures();
     SettleGeometryGraphs(r, pass);
     graph::SettleMaterialGraphs(r);
+    if (owns_shading) state::ForEachMarked(r.view<const Material>(), render_changes.Materials, [&](state::Entity material) { graph::UpdateSurfaceModes(r, material); });
     if (pass != EventPass::Restore) CollectUnplacedSubgraphs(r);
     PublishSubgraphInstances(r, pass == EventPass::Restore);
     ProcessObjectRemovals(r);

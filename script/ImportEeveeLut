@@ -27,18 +27,14 @@ def table(name, count):
     return values
 blue = table('blue_noise', 4096 * 4)
 brdf = table('brdf_ggx', 4096 * 3)
-bsdf = table('bsdf_ggx', 16 * 4096 * 3)
-btdf = table('btdf_ggx', 16 * 4096)
 disk = table('ltc_disk_integral', 4096)
 values = blue[:]
 for i in range(4096):
     values.extend(brdf[3*i:3*i+3] + [disk[i]])
-for i in range(16*4096):
-    values.extend(bsdf[3*i:3*i+3] + [btdf[i]])
 values.extend(table('ltc_mat_ggx', 4096 * 4))
 output = Path(__file__).resolve().parents[1] / 'res/eevee'
 output.mkdir(exist_ok=True)
-data = struct.pack('<' + 'f' * len(values), *values)
+data = struct.pack('<' + 'e' * len(values), *values)
 if args.verify:
     assert (output / 'utility.bin').read_bytes() == data, 'Packed EEVEE tables differ from upstream'
 else:
@@ -52,7 +48,7 @@ provenance = {
     'ltc_source_sha256': hashlib.sha256(ltc_bytes).hexdigest(),
     'ltc_adaptations': ['Metal texture/address-space syntax and utility layer layout',
                         'Use squared cross product instead of 1-dot^2 in the edge denominator to avoid FP32 cancellation'],
-    'layout': 'Little endian float4[19][64][64]: blue_noise; brdf_ggx RGB and ltc_disk_integral A; bsdf_ggx RGB and btdf_ggx A (16 layers); ltc_mat_ggx'
+    'layout': 'Little endian half4[3][64][64]: blue_noise; brdf_ggx RGB and ltc_disk_integral A; ltc_mat_ggx'
 }
 if args.verify:
     assert json.loads((output / 'provenance.json').read_text()) == provenance, 'EEVEE provenance metadata differs'
@@ -64,6 +60,11 @@ production = (output.parents[1] / 'src/shaders/EeveeMicrofacet.h').read_text()
 functions = ['bxdf_ggx_D', 'bxdf_ggx_smith_G1', 'bxdf_ggx_sample_reflection', 'bxdf_ggx_sample_vndf',
              'bxdf_ggx_sample_refraction', 'bxdf_ggx_eval_reflection', 'bxdf_ggx_eval_refraction',
              'bxdf_ggx_perceived_roughness_transmission', 'bxdf_ggx_dominant_direction_transmission']
+def tokens(source):
+    # Compare the shader equations independently of comments and clang-format layout.
+    code = re.sub(r'//[^\n]*|/\*.*?\*/', ' ', source, flags=re.S)
+    return ' '.join(re.findall(r'\w+|\+\+|--|[+\-*/<>=!]=|&&|\|\||\S', code))
+
 for name in functions:
     match = re.search(r'^(?:float3|float|BsdfSample|BsdfEval) ' + name + r'\(', upstream, re.M)
     assert match, name
@@ -75,7 +76,7 @@ for name in functions:
     body = upstream[match.start():end].replace('float &G_V', 'thread float &G_V').replace('M_PI ', 'M_PI_F ')
     # The Blender reflection evaluator includes a disabled early return.
     active = re.sub(r'  if \(NV <= 0\.0f\) \{\n#if 0[^\n]*\n.*?^#endif\n  \}\n', '', body, flags=re.M | re.S)
-    assert active in production, 'Production equation changed: ' + name
+    assert tokens(active) in tokens(production), 'Production equation changed: ' + name
 print('Verified packed tables and nine copied microfacet functions at ' + revision)
 
 # Verify the LTC integration equations after only syntax/resource-layout adaptation.
@@ -92,9 +93,9 @@ ltc = ltc.replace('float theta_sintheta = (x > 0.0f) ? v : 0.5f * rsqrt(max(1.0f
   // for nearly antipodal corners at a large emitter's boundary.
   const float3 edge = cross(v1, v2);
   float theta_sintheta = (x > 0.0f) ? v : 0.5f * rsqrt(max(dot(edge, edge), 1e-7f)) - v;''').replace('return cross(v1, v2) * theta_sintheta;', 'return edge * theta_sintheta;')
-assert ltc in (output.parents[1] / 'src/shaders/EeveeLtc.h').read_text(), 'LTC integration equations changed'
+assert tokens(ltc) in tokens((output.parents[1] / 'src/shaders/EeveeLtc.h').read_text()), 'LTC integration equations changed'
 print('Verified LTC rectangle, ellipse, cubic solver, edge integral and horizon attenuation equations')
 
 frame_source = pinned('source/blender/gpu/shaders/common/gpu_shader_math_matrix_construct.bsl.hh').decode()
 frame = frame_source[frame_source.index('float3x3 from_up_axis'):].split('/** \\} */', 1)[0]
-assert frame in (output.parents[1] / 'src/shaders/EeveeLtc.h').read_text(), 'LTC incident frame equations changed'
+assert tokens(frame) in tokens((output.parents[1] / 'src/shaders/EeveeLtc.h').read_text()), 'LTC incident frame equations changed'

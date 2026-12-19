@@ -4,6 +4,7 @@
 #include "render/GpuBufferOps.h"
 #include "render/Image.h"
 #include "render/MaterialComponents.h"
+#include "ui/ChoiceCombo.h"
 #include "ui/FieldEdit.h"
 
 #include <format>
@@ -28,7 +29,7 @@ struct MaterialEdit : FieldWidgets<Prefix...> {
     }
 
     template<auto... Ms>
-    auto Read() const { return ReadChain<Prefix..., Ms...>(GetMaterials(R)[Index]); }
+    auto Read() const { return field::Get<Prefix..., Ms...>(GetMaterials(R)[Index]); }
 
     template<auto... Ms>
     bool Run(auto widget, bool = false) {
@@ -46,48 +47,35 @@ struct MaterialEdit : FieldWidgets<Prefix...> {
 MaterialEdit(state::Registry &, state::Entity) -> MaterialEdit<>;
 
 namespace detail {
-template<auto... Prefix>
-void DrawTextureSlot(MaterialEdit<Prefix...> &e, const char *label, const char *help) {
-    std::vector<std::pair<uint32_t, std::string>> images;
-    const state::Registry &r = e.R;
-    for (const auto [_, image] : r.view<const Image>().each()) images.emplace_back(image.Slot, image.Name.empty() ? std::format("Image {}", image.Slot) : image.Name);
-    std::ranges::sort(images);
-    e.template Run<&TextureInfo::Slot>([&](uint32_t &slot) {
-        const auto match = std::ranges::find(images, slot, &std::pair<uint32_t, std::string>::first);
-        const auto preview = match != images.end() ? match->second :
-            slot == InvalidSlot                    ? std::string{"None"} :
-                                                     std::format("Missing image {}", slot);
-        const bool open = ImGui::BeginCombo(label, preview.c_str());
-        if (ImGui::IsItemHovered()) {
-            Hovered = {
-                .Label = label,
-                .Path = field::ChainPath<Prefix..., &TextureInfo::Slot>.c_str(),
-                .Type = field::TypeName<uint32_t>.c_str(),
-                .Help = help,
-                .Spec = &field::ChainSpecOf<Prefix..., &TextureInfo::Slot>,
-                .Key = detail::RunKey,
-            };
+// Share the slot order across all fields. Empty, closed pickers need no image list.
+inline bool TextureChoice(const state::Registry &r, uint32_t &slot, std::vector<const ::Image *> &images) {
+    const auto choices = [&]() -> const auto & {
+        if (images.empty()) {
+            images.push_back(nullptr);
+            for (const auto [_, image] : r.view<const ::Image>().each()) images.push_back(&image);
+            std::ranges::sort(images.begin() + 1, images.end(), {}, &::Image::Slot);
         }
-        if (!open) return false;
-        bool changed = false;
-        if (ImGui::Selectable("None", slot == InvalidSlot)) {
-            slot = InvalidSlot;
-            changed = true;
-        }
-        for (const auto &[image_slot, name] : images) {
-            ImGui::PushID(int(image_slot));
-            if (ImGui::Selectable(name.c_str(), slot == image_slot)) {
-                slot = image_slot;
-                changed = true;
-            }
-            ImGui::PopID();
-        }
-        ImGui::EndCombo();
-        return changed;
-    });
+        return images;
+    };
+    const ::Image missing{.Slot = slot};
+    const ::Image *current = nullptr;
+    if (slot != InvalidSlot) {
+        const auto &list = choices();
+        const auto it = std::ranges::lower_bound(list.begin() + 1, list.end(), slot, {}, &::Image::Slot);
+        current = it != list.end() && (*it)->Slot == slot ? *it : &missing;
+    }
+    const auto name = [&](const ::Image *image) {
+        if (!image) return std::string{"None"};
+        if (image == &missing) return std::format("Missing image {}", slot);
+        return image->Name.empty() ? std::format("Image {}", image->Slot) : image->Name;
+    };
+    const auto before = slot;
+    ChoiceCombo("Texture", current, choices, name, [&](const ::Image *image) { slot = image ? image->Slot : InvalidSlot; });
+    return slot != before;
 }
 template<auto... Prefix>
-void DrawTextureSampling(MaterialEdit<Prefix...> &e) {
+void DrawTextureRead(MaterialEdit<Prefix...> &e) {
+    e.template Draw<&TextureInfo::TexCoord>();
     e.template Draw<&TextureInfo::Sampling>([](const char *, uint16_t &bits) {
         auto sampling = UnpackSampling(bits);
         bool changed = false;
@@ -98,31 +86,28 @@ void DrawTextureSampling(MaterialEdit<Prefix...> &e) {
         if (changed) bits = PackSampling(sampling);
         return changed;
     });
-}
-template<auto... Prefix>
-void DrawTextureRead(MaterialEdit<Prefix...> &e) {
-    e.template Draw<&TextureInfo::TexCoord>();
-    DrawTextureSampling(e);
     e.template Draw<&TextureInfo::UvOffset>();
     e.template Draw<&TextureInfo::UvScale>();
     e.template Draw<&TextureInfo::UvRotation>();
 }
 } // namespace detail
 
-template<auto... Prefix>
-void DrawEditor(MaterialEdit<Prefix...> &e, std::type_identity<TextureInfo>) {
-    detail::DrawTextureSlot(e, field::ChainLabel<Prefix...>.c_str(), field::ChainSpecOf<Prefix...>.Help);
-    ImGui::Indent();
-    detail::DrawTextureRead(e);
-    ImGui::Unindent();
-}
-template<auto... Prefix>
-void DrawEditor(MaterialEdit<Prefix...> &e, std::type_identity<TextureChannel>) {
-    auto texture = e.template Sub<&TextureChannel::Texture>();
-    detail::DrawTextureSlot(texture, field::ChainLabel<Prefix...>.c_str(), field::ChainSpecOf<Prefix...>.Help);
-    ImGui::Indent();
-    e.template Draw<&TextureChannel::Channel>();
-    detail::DrawTextureRead(texture);
-    ImGui::Unindent();
+template<auto... Members>
+void DrawMaterialTexture(MaterialEdit<Members...> value, std::vector<const ::Image *> &images) {
+    constexpr bool channel = std::same_as<action::detail::last_field<Members...>, TextureChannel>;
+    auto texture = [&] {
+        if constexpr (channel) return value.template Sub<&TextureChannel::Texture>();
+        else return value;
+    }();
+    texture.template Draw<&TextureInfo::Slot>([&](const char *, uint32_t &slot) { return detail::TextureChoice(texture.R, slot, images); });
+    if (ImGui::IsItemHovered()) {
+        Hovered.Label = "Texture";
+        Hovered.Help = field::ChainSpecOf<Members...>.Help;
+    }
+    if (texture.template Read<&TextureInfo::Slot>() != InvalidSlot && ImGui::TreeNode("Mapping")) {
+        if constexpr (channel) value.template Draw<&TextureChannel::Channel>();
+        detail::DrawTextureRead(texture);
+        ImGui::TreePop();
+    }
 }
 } // namespace ui

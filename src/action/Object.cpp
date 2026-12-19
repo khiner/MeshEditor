@@ -337,6 +337,7 @@ void Apply(state::Registry &r, const Action &action) {
                 const auto *material = r.valid(a.Material) ? r.try_get<const Material>(a.Material) : nullptr;
                 if (!material) return Fail(r, "The material does not exist");
                 r.Resources.get<MaterialRecords>().Update(std::as_bytes(std::span{&a.Value, 1}), uint64_t(material->Index) * sizeof(PBRMaterial) + a.Offset);
+                if constexpr (std::same_as<T, SurfaceModel>) r.Resources.get<graph::GraphChanges>().Pages.emplace(a.Material);
                 r.Resources.get<RenderChanges>().Materials.emplace(a.Material);
                 // Present unsigned texture slot fields as references on the document page.
                 if constexpr (std::same_as<T, uint32_t>) r.Resources.get<graph::GraphChanges>().Pages.emplace(state::Document);

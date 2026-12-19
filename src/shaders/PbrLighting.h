@@ -26,7 +26,7 @@ __attribute__((always_inline)) inline PbrAreaTerms AreaTerms(constant SceneViewU
         area.Specular = eevee_ltc::ggx(lut, cl.N, cl.V, cl.Roughness);
         if (cl.DiffuseTransmission > 0.0f) area.Back = eevee_ltc::diffuse(-cl.N, dot(cl.N, cl.V) > 0.0f ? -cl.V : cl.V);
         if (cl.HasClearcoat) area.Coat = eevee_ltc::ggx(lut, cl.ClearcoatN, cl.V, cl.ClearcoatRoughness);
-        if (EnableFuzz && cl.HasFuzz) area.Fuzz = cl.Fuzz.Ltc();
+        if (EnableFuzz && cl.HasFuzz) area.Fuzz = FuzzLtc(cl.Fuzz);
     }
     return area;
 }
@@ -50,6 +50,13 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
                 *pdf += t.Weight() * t.Pdf(L);
                 if (t.Back() != back) continue;
             }
+            if (t.Refract) {
+                if (dot(t.N, L) < 0) {
+                    const auto b = eevee_microfacet::bxdf_ggx_eval_refraction(t.N, L, t.V, GgxAlpha(t.Roughness), t.Ior, {0.f}, true);
+                    l_glossy += t.Energy() * b.throughput;
+                }
+                continue;
+            }
             if (light.Area) {
                 if (t.Glossy()) l_glossy += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::ggx(lut, t.N, t.V, t.Roughness));
                 else l_diffuse += t.Energy() * AreaIntegral(lut, light.Emitter, eevee_ltc::diffuse(t.N, t.Back() ? -v : v));
@@ -57,17 +64,20 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
             }
             const float nl = clampedDot(t.N, L);
             if (nl <= 0) continue;
-            if (t.Glossy()) {
+            if (t.Cloth()) {
+                if (t.Kind == SurfaceLobeKind::Fuzz) l_glossy += t.Energy() * t.Fuzz().Distribution(L);
+                else l_glossy += t.Color * SheenValue(t.Roughness, nl, t.NdotV, clampedDot(t.N, normalize(L + v)));
+            } else if (t.Compensated) {
+                l_diffuse += t.Color * PrepareEon(terms.Vector(terms.Lobe(i).Color), t.Roughness, t.NdotV).Value(nl, t.NdotV, dot(L, v));
+            } else if (t.Glossy()) {
                 const float3 h = safeNormalize(L + t.V, t.N);
-                const float d = D_GGX_anisotropic(dot(t.N, h), dot(t.T, h), dot(t.B, h), t.Alpha.x, t.Alpha.y);
-                const float f = DielectricFresnel(clampedDot(t.V, h), 1 / t.Ior);
+                const float specular = GgxAnisotropicValue(t.Alpha, t.N, t.V, h, t.T, t.B, nl);
+                const float3 f = t.Fresnel(clampedDot(t.V, h));
                 const float weight = traced ? TracedReflection(t.Roughness, cl.Surface->S.View) : 1;
-                l_glossy += t.Color * (d * V_GGX(nl, t.NdotV, sq(t.Roughness)) * nl * f * t.Compensation * weight);
+                l_glossy += t.Color * (specular * f * t.Compensation * weight);
             } else {
-                const float s = max(clampedDot(v, L) - nl * t.NdotV, 0.0f);
-                const float r = sq(t.Roughness);
-                const float oren = 1 - 0.5f * r / (r + 0.33f) + 0.45f * r / (r + 0.09f) * s / max(nl, t.NdotV);
-                l_diffuse += t.Color * (oren * nl / Pi);
+                const float oren = pbrlib::mx_oren_nayar_diffuse(t.NdotV, nl, clampedDot(v, L), t.Roughness);
+                l_diffuse += t.Color * (oren * nl / M_PI_F);
             }
         }
     } else if (light.Area) {
@@ -82,29 +92,33 @@ __attribute__((always_inline)) inline PbrLightColor ReflectLight(const thread Pb
             }
         }
         l_glossy = cl.SpecularAlbedo * AreaIntegral(lut, emitter, area.Specular);
-        if (cl.HasSheen) l_glossy += cl.SheenWeight * cl.SheenAlbedo * diffuse_area;
+        if (cl.HasSheen) l_glossy += cl.SheenWeight * diffuse_area;
         if (cl.HasClearcoat) l_glossy += cl.CoatAlbedo * AreaIntegral(lut, emitter, area.Coat);
-        if (EnableFuzz && cl.HasFuzz) l_glossy += cl.FuzzWeight * cl.FuzzAlbedo * AreaIntegral(lut, emitter, area.Fuzz);
+        if (EnableFuzz && cl.HasFuzz) l_glossy += cl.FuzzWeight * AreaIntegral(lut, emitter, area.Fuzz);
     } else {
         const float3 h = EnableDiffuseTrans ? safeNormalize(L + v, n) : normalize(L + v);
         const float NdotL = clampedDot(n, L), NdotH = clampedDot(n, h), VdotH = clampedDot(v, h);
         const float alpha = GgxAlpha(cl.Roughness);
         if (diffuse) {
-            // Normalize the EON lobe by its directional albedo.
-            if (EnableDiffuseRoughness && cl.Eon.Roughness > 0.0f) l_diffuse = cl.DiffuseWeight * cl.Eon.Value(NdotL, cl.NdotV, dot(L, v)) / max(cl.Eon.Albedo, 1e-6f);
-            else l_diffuse = cl.DiffuseWeight * DiffuseValue(n, L);
+            l_diffuse = cl.DiffuseWeight * DiffuseValue(n, L);
+            if (EnableDiffuseRoughness && cl.DiffuseRoughness > 0.f && NdotL > 0.f) {
+                const float lv = dot(L, v), r = cl.DiffuseRoughness;
+                const float oren = pbrlib::mx_oren_nayar_diffuse(cl.NdotV, NdotL, lv, r) / pbrlib::mx_oren_nayar_diffuse_dir_albedo(cl.NdotV, r);
+                l_diffuse += ((oren - 1.f) * cl.OrenWeight - cl.EonWeight) * (NdotL / M_PI_F) + cl.EonWeight * cl.Eon.Value(NdotL, cl.NdotV, lv) / max(cl.Eon.Albedo, 1e-6f);
+            }
             if (cl.DiffuseTransmission > 0.0f) l_diffuse += cl.DiffuseTransmissionWeight * DiffuseValue(-n, L);
             if (cl.Transmission > 0.0f) transmitted = cl.TransmissionWeight * TransmissionValue(n, v, safeNormalize(light.ToLight - cl.TransmissionRay, L), alpha, cl.Ior);
         }
-        const float specular = !cl.HasAnisotropy ? GgxValue(alpha, NdotL, cl.NdotV, NdotH) :
-            EnableOpenPbr && cl.OpenPbr          ? OpenPbrAnisotropicValue(cl.AnisotropicAlpha, n, v, L, h, cl.AnisotropicT, cl.AnisotropicB, NdotL) :
-                                                   GgxAnisotropicValue(alpha, cl.AnisotropyStrength, n, v, L, h, cl.AnisotropicT, cl.AnisotropicB, NdotL);
-        l_glossy = specular * (EnableMetalTint && cl.OpenPbr ? F82Fresnel(cl.SpecularF0, cl.SpecularF90, cl.SpecularF82, VdotH) : F_Schlick(cl.SpecularF0, cl.SpecularF90, VdotH));
-        if (cl.HasSheen) l_glossy += cl.SheenWeight * SheenValue(cl.SheenAlpha, NdotL, cl.NdotV, NdotH);
-        if (EnableFuzz && cl.HasFuzz) l_glossy += cl.FuzzWeight * cl.FuzzAlbedo * cl.Fuzz.Distribution(L);
+        const float specular = cl.HasAnisotropy ? GgxAnisotropicValue(cl.AnisotropicAlpha, n, v, h, cl.AnisotropicT, cl.AnisotropicB, NdotL) : GgxValue(alpha, NdotL, cl.NdotV, NdotH);
+        l_glossy = specular * ReflectionFresnel(cl, VdotH);
+        if (cl.HasSheen) l_glossy += cl.SheenWeight * (SheenValue(cl.SheenAlpha, NdotL, cl.NdotV, NdotH) / max(cl.SheenAlbedo, 1e-6f));
+        if (EnableFuzz && cl.HasFuzz) l_glossy += cl.FuzzWeight * cl.Fuzz.Distribution(L);
         if (cl.HasClearcoat) {
             const float3 n_cc = cl.ClearcoatN;
-            l_glossy += GgxValue(GgxAlpha(cl.ClearcoatRoughness), clampedDot(n_cc, L), cl.ClearcoatNdotV, clampedDot(n_cc, h)) * F_Schlick(float3(cl.CoatF0), float3(cl.CoatF90), VdotH);
+            const auto coat = EnableAnisotropy && cl.OpenPbr && cl.CoatAlpha.x != cl.CoatAlpha.y ?
+                GgxAnisotropicValue(cl.CoatAlpha, n_cc, v, h, cl.CoatT, cross(n_cc, cl.CoatT), clampedDot(n_cc, L)) :
+                GgxValue(GgxAlpha(cl.ClearcoatRoughness), clampedDot(n_cc, L), cl.ClearcoatNdotV, clampedDot(n_cc, h));
+            l_glossy += coat * cl.CoatScale * (UsesPreview(*cl.Material) ? pbrlib::mx_fresnel_schlick(VdotH, cl.CoatIor) : pbrlib::mx_fresnel_dielectric(VdotH, cl.CoatIor));
         }
     }
     return {(l_diffuse * diffuse_gain + transmitted * specular_gain) * light.Radiance, l_glossy * specular_gain * light.Radiance};
@@ -126,8 +140,13 @@ __attribute__((always_inline)) inline PbrImageLight ImageLight(const thread Scen
             } else {
                 const float weight = untraced ? 1 - TracedReflection(t.Roughness, view) : 1;
                 if (weight <= 0) continue;
+                if (t.Refract) {
+                    const auto direction = refract(-t.V, t.N, 1.f / t.Ior);
+                    if (dot(direction, direction) > 0) glossy += t.Energy() * weight * getSpecularSample(scene, direction, t.Roughness * float(max(view.Ibl.SpecularEnvMipCount, 1u) - 1u)).rgb;
+                    continue;
+                }
                 const float3 radiance = t.Alpha.x == t.Alpha.y ? GgxEnvironment(scene, t.N, t.V, t.Roughness) :
-                    getIBLRadianceAnisotropy(scene, t.N, t.V, t.Roughness, 1 - min(t.Alpha.x,t.Alpha.y) / max(t.Alpha.x,t.Alpha.y), t.Alpha.x > t.Alpha.y ? t.B : t.T);
+                                                                 getIBLRadianceAnisotropy(scene, t.N, t.V, t.Roughness, 1 - min(t.Alpha.x, t.Alpha.y) / max(t.Alpha.x, t.Alpha.y), t.Alpha.x > t.Alpha.y ? t.B : t.T);
                 glossy += t.Energy() * weight * radiance;
             }
         }
@@ -141,16 +160,16 @@ __attribute__((always_inline)) inline PbrImageLight ImageLight(const thread Scen
     if (cl.Transmission > 0.0f) {
         const bool real = !TransmissionPrepass && view.UseRealTransmission != 0u && view.TransmissionFramebufferSamplerSlot != InvalidSlot;
         // glTF dispersion is twenty times the OpenPBR dispersion scale divided by its Abbe number.
-        const float dispersion = EnableOpenPbr && cl.OpenPbr ? 20.0f * material.Dispersion / max(material.OpenPbr.DispersionAbbe, 1e-6f) : material.Dispersion;
+        const float dispersion = EnableOpenPbr && cl.OpenPbr ? 20.0f * ctx.Value(PbrInput::Dispersion, material.Dispersion) / max(ctx.Value(PbrInput::DispersionAbbe, material.OpenPbr.DispersionAbbe), 1e-6f) : ctx.Value(PbrInput::Dispersion, material.Dispersion);
         diffuse += cl.TransmissionWeight * getVolumeRefraction(scene, n, v, ctx.In.WorldPosition, cl.Thickness, cl.Roughness, cl.Ior, dispersion, real);
     }
     float3 glossy = cl.SpecularAlbedo * (cl.HasAnisotropy ? getIBLRadianceAnisotropy(scene, n, v, cl.Roughness, cl.AnisotropyStrength, cl.AnisotropicB) : GgxEnvironment(scene, n, v, cl.Roughness));
-    if (cl.HasSheen) glossy += cl.SheenWeight * cl.SheenAlbedo * irradiance;
+    if (cl.HasSheen) glossy += cl.SheenWeight * irradiance;
     const PbrOcclusion occlusion = ctx.Occlusion(material);
     diffuse *= occlusion.Scale;
     glossy *= occlusion.Scale;
     if (cl.HasClearcoat) glossy += cl.CoatAlbedo * GgxEnvironment(scene, cl.ClearcoatN, v, cl.ClearcoatRoughness);
-    if (EnableFuzz && cl.HasFuzz) glossy += cl.FuzzWeight * cl.FuzzAlbedo * irradiance;
+    if (EnableFuzz && cl.HasFuzz) glossy += cl.FuzzWeight * irradiance;
     return {diffuse, glossy, occlusion.Value};
 }
 
@@ -265,7 +284,8 @@ __attribute__((always_inline)) inline bool LightVisibility(
             radiance *= ctx.ShadowNeighbors.visibility(!RayOccluded(scene, shadow_geometry, origin, shadow_direction, maximum, OpaqueShadows, CullShadowBackfaces));
         }
 #endif
-        else radiance *= SampledShadowTransmittance(scene, shadow_geometry, origin, shadow_direction, maximum, ctx.Media ? *ctx.Media : RayMediumState{});
+        else
+            radiance *= SampledShadowTransmittance(scene, shadow_geometry, origin, shadow_direction, maximum, ctx.Media ? *ctx.Media : RayMediumState{});
     }
     return true;
 }
@@ -352,30 +372,16 @@ inline float PbrSurfaceScale(const thread Scene &scene, constant SceneViewUBO &v
     return exposure * (1.0f - FaceOverlay(scene, view, ctx.In.FaceOverlayFlags).a);
 }
 
-// Discard masked fragments during rasterization and return zero coverage for listed fragments.
-template<bool Fragment, bool Culls = Fragment>
 __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene &scene, constant SceneViewUBO &view, const thread PbrContext &ctx, const thread PbrClosure &cl, float3 color, float ao) {
     const thread MeshVaryings &in = ctx.In;
     device const PBRMaterial &material = *cl.Material;
     float4 base_color = cl.BaseColor;
-    float3 emissive = float3(material.EmissiveFactor) * material.EmissiveStrength;
-    if (ctx.Samples(material.EmissiveTexture, PbrInput::Emissive)) emissive *= ctx.SampleTexture(material.EmissiveTexture).rgb;
-    if (ctx.Computes(PbrInput::Emissive)) emissive = ctx.Computed3(PbrInput::Emissive) * material.EmissiveStrength;
-    if (cl.HasSurface()) emissive = SurfaceTerms(cl).Emission();
-    else if (EnableOpenPbr && cl.OpenPbr) emissive *= cl.EmissionTint;
-    else if (cl.HasClearcoat) emissive *= cl.CoatThroughput;
+    // Transparent USD surfaces carry coverage separately from the foreground radiance.
+    if (material.AlphaMode == MaterialAlphaMode::Blend && !TransparentSurface(material)) base_color.a = cl.Opacity;
+    const float3 emissive = cl.HasSurface() ? SurfaceTerms(cl).Emission() : cl.Emission;
     color += emissive;
 
-    if (material.AlphaMode == MaterialAlphaMode::Mask) {
-        if constexpr (Culls)
-            if (!ctx.Secondary && base_color.a < material.AlphaCutoff) {
-                if constexpr (Fragment) discard_fragment();
-                else return float4(0.0f);
-            }
-        base_color.a = 1.0f;
-    }
-
-    if (view.DebugChannel != DebugChannel::None) {
+    if (EnableDebug && view.DebugChannel != DebugChannel::None) {
         const NormalInfo normal_info = cl.Normal;
         float3 dbg = float3(0.0f);
         switch (view.DebugChannel) {
@@ -409,7 +415,7 @@ __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene 
             case DebugChannel::DiffuseTransmissionColor: dbg = linearTosRGB(cl.DiffuseTransmissionColor); break;
             case DebugChannel::IridescenceFactor: dbg = float3(cl.Iridescence); break;
             // Iridescence thickness normalizes to the reference implementation's 1200 nm range.
-            case DebugChannel::IridescenceThickness: dbg = float3(cl.IridescenceThickness / 1200.0f); break;
+            case DebugChannel::IridescenceThickness: dbg = float3(cl.IridescenceThickness / (cl.OpenPbr ? 1.2f : 1200.f)); break;
             case DebugChannel::AnisotropyStrength: dbg = float3(cl.AnisotropyStrength); break;
             case DebugChannel::AnisotropyDirection: dbg = float3((cl.AnisotropyDirection + 1.0f) * 0.5f, 0.0f); break;
         }
@@ -423,9 +429,61 @@ __attribute__((always_inline)) inline float4 PbrSurfaceColor(const thread Scene 
     return float4(color, base_color.a);
 }
 
+// MaterialX PBR, Normalized Diffusion Profile. The radial density 2πr R(r)
+// mixes exponentials of means radius and 3 * radius with probabilities 1/4 and 3/4.
+// All three channels share one projection and one lighting sample. Choose the face by
+// optical thickness and divide by the joint mixture density of distance and face.
+__attribute__((noinline)) float3 ScatterLight(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, float3 weight, float3 radius, float3 through, float thickness, uint rng) {
+    const float3 d = max(radius, 1.e-7f);
+    const uint channel = min(uint(3.f * RayRandom(rng)), 2u);
+    const bool back = RayRandom(rng) < through[channel];
+    const float u = RayRandom(rng);
+    const float r = -log(1.f - u) * d[channel] * (RayRandom(rng) < .25f ? 1.f : 3.f);
+    const float3 density = (exp(-r / d) + exp(-r / (3.f * d))) / d * (back ? through : 1.f - through);
+    weight *= density / max(dot(density, float3(1.f / 3.f)), 1.e-20f);
+    if (!any(weight > 0.f)) return float3(0);
+    const float angle = 2.f * M_PI_F * RayRandom(rng);
+    const float3 normal = back ? -ctx.GeometricNormal : ctx.GeometricNormal;
+    const float3 offset = RayFrame(normal) * float3(r * cos(angle), r * sin(angle), 0);
+    const float span = max(2.f * r, 1.e-4f * ctx.In.WorldScale);
+    const float3 center = ctx.In.WorldPosition + normal * (back ? thickness : 0.f);
+    const auto hit = ObjectBoundary(ctx, rt, ray{center + offset + normal * span, -normal, 0.f, span * 2.f});
+    MeshVaryings point{};
+    point.WorldPosition = center;
+    float3 ng = normal, n = normal;
+    if (hit.Distance > 0.f) {
+        const auto sample = DecodeRaySurface(scene, rt.Geometry(), hit.Instance, hit.Primitive, hit.Barycentric);
+        if (dot(normal, sample.GeometricNormal) > 0.f) {
+            point.WorldPosition = sample.V.WorldPosition;
+            ng = sample.GeometricNormal;
+            n = safeNormalize(ShadingWorldNormal(sample.V), ng);
+            if (dot(n, ng) < 0.f) n = -n;
+        }
+    }
+    PbrContext entry{scene, point};
+    entry.InstanceSlot = ctx.InstanceSlot;
+    entry.Secondary = true;
+    entry.GeometricNormal = ng;
+    entry.Outgoing = n;
+    entry.SampleOffset = ctx.SampleOffset;
+    entry.Media = ctx.Media;
+    PbrClosure diffuse{};
+    diffuse.N = diffuse.V = n;
+    diffuse.NdotV = 1;
+    diffuse.DiffuseWeight = 1;
+    float3 light = DiffuseEnvironment(scene, n);
+    ForEachLight(scene, scene.View, entry, diffuse, rt.Lut, [&](LightRecord record, thread PbrLight &sample) {
+        bool sampled;
+        if (!LightVisibility(scene, entry, rt, diffuse, record, sample, rng, false, 0.f, true, sample.Radiance, sampled)) return;
+        const float response = sample.Area ? AreaIntegral(rt.Lut, sample.Emitter, eevee_ltc::diffuse(n, n)) : DiffuseValue(n, sample.L);
+        light += sample.Radiance * (response * record.Source.Diffuse);
+    });
+    return weight * light;
+}
+
 // Direct contributions for primary and secondary rays. The glass closure supplies
 // transmission and indirect reflection for its fraction of the surface.
-__attribute__((always_inline)) inline float3 DirectLighting(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, bool primary, float glass = 0) {
+__attribute__((always_inline)) inline float3 DirectLighting(const thread Scene &scene, const thread PbrContext &ctx, const thread RayScene &rt, const thread PbrClosure &cl, bool primary) {
     const auto area = AreaTerms(scene.View, cl, rt.Lut);
     float2 noise{};
     if (primary && EnableShadows && !MultipleShadowSamples && !EnableTransmission && !EnableAlphaBlend && EnableAreaLights && SceneLightCount(scene.View) && !ctx.Secondary)
@@ -435,18 +493,32 @@ __attribute__((always_inline)) inline float3 DirectLighting(const thread Scene &
     ForEachLight(scene, scene.View, ctx, cl, rt.Lut, [&](LightRecord record, thread PbrLight &light) __attribute__((always_inline)) {
         bool sampled;
         if (!LightVisibility(scene, ctx, rt, cl, record, light, rng, primary, noise, true, light.Radiance, sampled)) return;
-        const auto l = ReflectLight(cl, light, area, rt.Lut, glass < 1, record.Source.Diffuse, record.Source.Specular);
-        direct += l.Diffuse * (1 - glass) + l.Glossy;
+        const auto l = ReflectLight(cl, light, area, rt.Lut, true, record.Source.Diffuse, record.Source.Specular);
+        direct += l.Diffuse + l.Glossy;
     });
+    if (cl.Spatial) {
+        if (EnableOpenPbr && EnableDiffuseTrans && any(cl.ScatterWeight > 0.f))
+            direct += ScatterLight(scene, ctx, rt, cl.ScatterWeight, cl.ScatterRadius, cl.ScatterThrough, cl.Thickness, rng);
+        if (cl.HasSurface() && cl.Thickness > 0.f) {
+            const SurfaceTerms terms(cl);
+            for (uint i = 0; i < terms.Count(); ++i) {
+                const auto l = terms.Lobe(i);
+                if (l.Kind == SurfaceLobeKind::Subsurface && !l.Transmission) {
+                    const float3 radius = terms.Radius(l);
+                    const auto through = DiffuseThrough(cl.Thickness, radius, *terms.Read(l.Anisotropy));
+                    direct += ScatterLight(scene, ctx, rt, terms.Get(i, true).Color, radius, through, cl.Thickness, rng);
+                }
+            }
+        }
+    }
     return direct;
 }
 
-inline float4 ShadeSecondary(const thread Scene &scene, const thread PbrContext &ctx, uint topology, float2 point_coord, const thread RayScene &rt, float glass = 0) {
+inline float4 ShadeSecondary(const thread Scene &scene, const thread PbrContext &ctx, uint topology, float2 point_coord, const thread RayScene &rt) {
     float4 base_color, unlit;
     if (ShadeUnlit<false>(scene, scene.View, ctx, topology, point_coord, base_color, unlit)) return unlit;
-    const PbrClosure cl = EvaluatePbrMaterial<false>(scene, scene.View, ctx, base_color, rt.Lut);
-    const float3 direct = DirectLighting(scene, ctx, rt, cl, false, glass);
-    if (glass >= 1) return PbrSurfaceColor<false>(scene, scene.View, ctx, cl, direct, ctx.Occlusion(*cl.Material).Value);
+    const PbrClosure cl = EvaluatePbrMaterial<false>(scene, scene.View, ctx, base_color, rt.Lut, &rt);
+    const float3 direct = DirectLighting(scene, ctx, rt, cl, false);
     const auto image = ImageLight(scene, scene.View, ctx, cl);
-    return PbrSurfaceColor<false>(scene, scene.View, ctx, cl, direct + (image.Diffuse + image.Glossy) * (1 - glass), image.Occlusion);
+    return PbrSurfaceColor(scene, scene.View, ctx, cl, direct + image.Diffuse + image.Glossy, image.Occlusion);
 }

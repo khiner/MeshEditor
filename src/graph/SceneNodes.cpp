@@ -2,6 +2,7 @@
 #include "SortUnique.h"
 #include "action/Dispatch.h"
 #include "action/Io.h"
+#include "action/Object.h"
 #include "action/Physics.h"
 #include "action/Scene.h"
 #include "action/Selection.h"
@@ -10,13 +11,14 @@
 #include "materialx/Library.h"
 #include "physics/PhysicsUi.h"
 #include "render/Image.h"
+#include "render/LightComponents.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 #include "scene/Instance.h"
 #include "scene/SceneControlsUi.h"
 #include "scene/SceneGraph.h"
 #include "selection/SelectionComponents.h"
-#include "ui/MaterialEdit.h"
+#include "ui/FieldEdit.h"
 
 #include <imgui_stdlib.h>
 #include <numeric>
@@ -301,7 +303,7 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
                 action::Emit(action::nodes::AddMaterialGraph{entity});
                 EnterGraph(panel, entity);
             }
-            ui::Describe("Add node graph", "Compute the material's inputs with a node graph. Unlinked inputs, transmission, and alpha in masks and shadows keep the values below.");
+            ui::Describe("Add node graph", "Compute the material's inputs with a node graph. Link a socket to override its value below.");
         }
         SameLine();
         if (Button("Export MaterialX")) {
@@ -309,10 +311,7 @@ void DrawNodeProperties(state::Registry &r, NodesPanel &panel, state::Entity ent
         }
         ui::Describe("Export MaterialX", "Write the material, its textures and its node graph as a MaterialX document.");
         DrawMaterialPreview(r, entity, {});
-        auto edit = ui::MaterialEdit{r, entity};
-        // Preserve the source model because shared fields use model-specific values and units.
-        if (edit.Read<&PBRMaterial::Model>() == SurfaceModel::OpenPbr) ui::DrawFields<PBRMaterial, &PBRMaterial::Model>(edit);
-        else ui::DrawFields<PBRMaterial, &PBRMaterial::Model, &PBRMaterial::OpenPbr>(edit);
+        DrawSurfaceInputs(r, panel, entity);
         DrawUsers(r, panel, entity);
     } else if (const auto *image = r.try_get<const ::Image>(entity)) {
         if (const auto *path = std::get_if<std::string>(&image->Source)) TextWrapped("Source: %s", path->c_str());

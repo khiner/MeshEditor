@@ -1100,7 +1100,7 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     signature_view.RayFrame = 0;
     signature_view.EditingPositions = 0;
     // Exclude transient pattern offsets, queue and list capacities and buffer addresses because resizing preserves shading inputs.
-    signature_view.PatternWordSlot = signature_view.PatternFragmentWords = signature_view.FragmentListSlot = signature_view.FragmentEntries = signature_view.FragmentCapacity = 0u;
+    signature_view.PatternCapacity = signature_view.PatternBase = signature_view.PatternWordSlot = signature_view.PatternFragmentWords = signature_view.FragmentListSlot = signature_view.FragmentEntries = signature_view.FragmentCapacity = 0u;
     store::Hash128 hash{};
     const auto append = [&](const auto &value) {
         const auto h = store::HashBytes(BytesOf(value));
@@ -1119,8 +1119,10 @@ std::pair<store::Hash128, store::Hash128> ShadingHashes(const state::Registry &r
     }
     append(r.Resources.get<const ActiveSamplerAnisotropy>().Value);
     append(meshes.Arenas().PrimitiveMaterials.Buffer.GetSpan<std::byte>());
-    // Hash pattern values alongside material records.
-    for (const auto values : r.Resources.get<const MaterialPatterns>().Values) append(ShadingRegistry(r).Resources.get<const GpuBuffers>().OpValues.Get(values));
+    const auto &patterns = r.Resources.get<const MaterialPatterns>();
+    append(patterns.Hash);
+    const auto &values = ShadingRegistry(r).Resources.get<const GpuBuffers>().OpValues;
+    for (const auto range : patterns.Values) append(values.Get(range));
     const auto shading_hash = std::exchange(hash, {});
     append(buffers.LightSources.GetSpan<std::byte>());
     const auto transforms = buffers.Instances.TransformBuffer.GetSpan<Affine>();
@@ -1160,7 +1162,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool show_overlays = viewport.Overlays && settings.ShowOverlays;
     auto &scene_state = r.Resources.get<GpuSceneState>();
     const auto pbr_features = viewport.Shading.Features;
-    const auto &usage = viewport.Shading.Usage;
+    const auto &usage = scene_buffers.Materials;
     const auto view_at = [&](uint32_t offset) -> SceneViewUBO & { return *reinterpret_cast<SceneViewUBO *>(viewport.SceneViewUBO.Contents().data() + offset); };
     auto &canonical = view_at(ubo_offset);
     const auto materials = MaterialsFor(r, canonical);
@@ -1268,7 +1270,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     auto &patterns = r.Resources.get<MaterialPatterns>();
     const auto main_extent = targets.Screen->SceneColorImage.Extent;
     const bool xray_fill = xray && show_fill && meshlet_fill;
-    const bool transparent = xray_fill || (!ray_tracing && show_rendered && (real_transmission || std::ranges::any_of(r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>(), [](const auto &m) { return m.AlphaMode == MaterialAlphaMode::Blend; })));
+    const bool transparent = xray_fill || (!ray_tracing && show_rendered && (real_transmission || std::ranges::any_of(r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>(), [](const auto &m) { return LayeredCoverage(m); })));
     const bool shade_transparent = transparent && show_fill && meshlet_fill && draw_scene && show_rendered;
     const bool patterned = HasFeature(pbr_features, PbrFeature::Patterns) && patterns.Words != 0u;
     // Supply pattern inputs for ray hits behind blended surfaces.
@@ -1282,7 +1284,10 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     for (auto *view : {&canonical, &ray_view}) {
         view->PixelWidth = main_extent.Width;
         view->PatternWordSlot = pattern_targets ? pattern_targets->Words->Slot : InvalidSlot;
-        view->PatternStride = pattern_targets ? patterns.Words : 0u;
+        view->PatternBase = pattern_targets ? pattern_targets->Base : 0u;
+        view->PatternCapacity = pattern_targets ? pattern_targets->Capacity : 0u;
+        view->PatternStride = view->PatternBase ? 1u : pattern_targets ? patterns.Words :
+                                                                         0u;
         view->PatternFrame = pattern_targets ? float(timeline_frame) : 0.f;
         view->PatternTime = pattern_targets ? animation::FrameSeconds(r, timeline_frame) : 0.f;
         view->PatternRing = pattern_targets ? pattern_targets->Ring : 0u;
@@ -1305,7 +1310,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             pattern_driver("SurfacePatternHitDriver"), pattern_driver("SurfacePatternFragmentDriver")
         );
     }
-    const auto *pbr = show_rendered ? &pipelines.Main.Compiler.Variant(pbr_features) : nullptr;
+    const auto *pbr = show_rendered ? &pipelines.Main.Compiler.Variant(pbr_features, chain.Cmd) : nullptr;
     const auto &main = pipelines.Main;
     // Schedule caching from the previous medium state and validate each lookup against current GPU state.
     const bool opaque_layer = pbr && pbr->OpaqueLayer && viewport.Rays->PreviousCameraInsideMedium();
@@ -1439,6 +1444,10 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     }
     const bool has_silhouette = render_silhouette && meshlet_fill;
     const bool need_visibility = meshlet_fill && (show_fill || has_silhouette || overlay_scene_depth);
+    if (pattern_targets && pattern_targets->Base && need_visibility) {
+        pattern_targets->Recorded = true;
+        chain.BeginBlit(MTL::StageDispatch)->fillBuffer(**pattern_targets->Words, NS::Range::Make(0, PatternWordsHeader * sizeof(uint32_t)), 0);
+    }
     const auto wire_flag = uint32_t(WireFlagOf(settings));
     const bool wire_meshlets = draw_overlays && viewport.Overlays && buffers.FlagWork(wire_flag).Meshlets > 0u;
     const uint64_t bone_meshlets = draw_overlays && show_overlays && settings.Overlays.Bones ?
@@ -1510,7 +1519,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     if (pattern_targets && need_visibility) {
         auto &passes = gpu.get<PatternPasses>();
         auto &primary = passes.Primary[patterns.CommonNeeds];
-        if (!primary) primary = &pattern_driver("SurfacePatternDriver", {{0, MTL::DataTypeUInt, patterns.CommonNeeds}});
+        if (!primary) primary = &pattern_driver("SurfacePatternDriver", {{PrimaryNeedsConstant, MTL::DataTypeUInt, patterns.CommonNeeds}});
         const auto &work = pattern_targets->Work;
         chain.BeginBlit(MTL::StageFragment)->fillBuffer(*work, NS::Range::Make(0, sizeof(uint32_t)), 0);
         const auto compute = chain.BeginCompute("SurfacePattern", MTL::StageFragment | MTL::StageBlit);
@@ -1717,11 +1726,16 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
             if (!rt.SampleBase) rt.SampleBase = mtl::CreateTexture2D(chain.Cmd.Ctx, mtl::Format::HdrColor, main_extent, MTL::TextureUsageShaderRead);
             copy_image(MTL::StageDispatch | MTL::StageFragment, targets.Screen->SceneColorImage, rt.SampleBase);
         }
-        const bool glass_direct = (HasFeature(pbr_features, PbrFeature::SceneLights) && ray_view.LightCount) ||
-            std::ranges::any_of(materials, [](const auto &m) {
-                                      return !m.Unlit && m.Transmission.Factor > 0.f && (m.Transmission.Factor < 1.f || m.Transmission.Texture.Texture.Slot != InvalidSlot || m.MetallicFactor > 0.f || (m.EmissiveStrength > 0.f && (m.EmissiveFactor.x > 0.f || m.EmissiveFactor.y > 0.f || m.EmissiveFactor.z > 0.f)));
-                                  });
-        const uint32_t lobes = ray_lobes + uint32_t(ray_glass && glass_direct);
+        const auto glass_direct = [&] {
+            if (HasFeature(pbr_features, PbrFeature::SceneLights) && ray_view.LightCount) return true;
+            if (canonical.MaterialSlot == r.Resources.get<const MaterialRecords>().Slot) return usage.GlassDirect;
+            // A captured shutter sample can have different material values.
+            const auto records = PatternRecords(patterns);
+            for (size_t i = 0; i < materials.size(); ++i)
+                if (NeedsGlassLighting(materials[i], i < records.size() ? records[i].Inputs : 0)) return true;
+            return false;
+        };
+        const uint32_t lobes = ray_lobes + uint32_t(ray_glass && glass_direct());
         const auto tiles = RayTileOffset(main_extent.Width, main_extent.Height);
         const auto diffuse_tiles = !ray_glass && ray_lobes == 2u ? RayTileEnd(main_extent.Width, main_extent.Height) : 0u;
         // Reuse queue storage for one deformed surface per pixel between shading and accumulation.
@@ -2657,10 +2671,7 @@ bool AsksRays(const ViewportDisplay &display) { return !WorkbenchShading(display
 
 FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, const ViewportDisplay &display) {
     const auto &buffers = r.Resources.get<const GpuBuffers>();
-    const auto &meshes = r.Resources.get<const MeshStore>();
     const auto &scene_buffers = r.get<const SceneBuffers>(SceneOf(r, viewport_entity));
-    const auto instance_states = scene_buffers.States.GetSpan<uint8_t>();
-    const auto materials = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
     const auto &lighting = ActivePbrLighting(r, viewport_entity, display);
     const auto sources = buffers.LightSources.GetSpan<LightSource>();
     const auto lights = buffers.LightBindings.GetSpan<LightBinding>(scene_buffers.VisibleLights(lighting.UseSceneLights, lighting.UseSceneWorld));
@@ -2668,9 +2679,11 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     const bool show_rendered = !WorkbenchShading(display.ViewportShading);
     FrameShading shading{.Display = display, .Features = r.Resources.get<const GpuSceneState>().TextureFeatures};
     auto &features = shading.Features;
-    auto &usage = shading.Usage;
+    const auto &usage = scene_buffers.Materials;
     // Enable visible material lobes and read computed inputs from pattern words.
-    if (show_rendered) features |= scene_buffers.MaterialFeatures;
+    if (show_rendered) features |= usage.Features;
+    if (display.DebugChannel != DebugChannel::None) features |= PbrFeature::Debug;
+    if (display.DebugChannel != DebugChannel::None || buffers.DrawsNonTriangles()) features &= ~FeatureBit(PbrFeature::UnlitOnly);
     // Visibility can vary across the shutter. Compile for the possible shapes and
     // relationships once. Each sample supplies its own visible bindings and counts.
     const bool animated = r.Resources.get<const AnimationChanges>().SceneAnimated && EffectiveMotionBlur(display).Shutter > 0;
@@ -2694,11 +2707,7 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
     const bool ray_tracing = AsksRays(display);
     const bool many_shadow_samples = display.Shadows.Samples > 1;
     if (sampled && !ray_tracing && display.Shadows.RefinementFrames > 1 && display.DebugChannel == DebugChannel::None) features |= PbrFeature::FilteredShadows;
-    if (ray_tracing || shadows) {
-        const bool classify = !is_edit_mode && shadows && many_shadow_samples;
-        usage = RayTracingMaterialUsage(meshes, buffers, materials, instance_states, classify);
-    }
-    if (usage.Traceable) {
+    if ((ray_tracing || shadows) && usage.Traceable) {
         const bool blended = usage.Coverage || usage.BlendedTransmission;
         if (ray_tracing) {
             features |= PbrFeature::RayTracing;
@@ -2710,26 +2719,26 @@ FrameShading ShadingOf(const state::Registry &r, state::Entity viewport_entity, 
         if (shadows) {
             features |= PbrFeature::Shadows;
             // Edit-mode hidden faces require per-hit rejection.
-            if (!is_edit_mode && !HasFeature(features, PbrFeature::Transmission) && (usage.OpaqueSingleSided || usage.OpaqueDoubleSided)) {
+            if (!is_edit_mode && !HasFeature(features, PbrFeature::Transmission) && usage.OpaqueShadows) {
                 features |= PbrFeature::OpaqueShadows;
-                if (usage.OpaqueSingleSided) features |= PbrFeature::CullShadowBackfaces;
+                if (usage.CullOpaqueBackfaces) features |= PbrFeature::CullShadowBackfaces;
             }
             // Refine filtered raster shadows of sized and area lights over stationary frames.
             if (!ray_tracing && sized_lights && display.Shadows.RefinementFrames > 1u) features |= PbrFeature::FilteredShadows;
             if (many_shadow_samples && sized_lights) {
                 features |= PbrFeature::MultipleShadowSamples;
-                if (HasFeature(features, PbrFeature::AreaLights) && (blended || HasFeature(features, PbrFeature::Transmission)) && !usage.ComplexCasterSlots.empty()) features |= PbrFeature::BoundedAreaShadows;
+                if (!is_edit_mode && HasFeature(features, PbrFeature::AreaLights) && (blended || HasFeature(features, PbrFeature::Transmission)) && !usage.ComplexCasterSlots.empty()) features |= PbrFeature::BoundedAreaShadows;
             }
         }
     } else {
         // Only rays read a computed alpha as data.
-        features &= ~FeatureBit(PbrFeature::TiledAlpha);
+        features &= ~(FeatureBit(PbrFeature::TiledAlpha) | PbrFeature::GraphCoverage);
     }
     return shading;
 }
 } // namespace
 
-void StepShading(state::Registry &r, state::Entity viewport_entity, const ViewportDisplay &frame) {
+void StepShading(state::Registry &r, state::Entity viewport_entity, ViewportDisplay &frame) {
     auto &compiler = GetPipelines(r).Main.Compiler;
     // Request another viewport frame after compilation.
     if (const auto &live = r.get<const Viewport>(viewport_entity); !live.RenderRequested && (!live.Compiling || compiler.Compiling())) return;
@@ -2739,12 +2748,19 @@ void StepShading(state::Registry &r, state::Entity viewport_entity, const Viewpo
     auto &viewport = r.edit<Viewport>(viewport_entity);
     if (viewport.Compiling && ready) RequestFrame(r, viewport_entity);
     viewport.Compiling = !ready;
-    // Reuse the last matching display and features until the requested display is available.
-    if (!ready || frame != asked) {
-        if (frame != asked) shading = ShadingOf(r, viewport_entity, frame);
-        shading.Display = viewport.Shading.Display;
-        shading.Features = viewport.Shading.Features;
+    if (!ready) {
+        // Reuse the previous pipeline only while its function table and hit storage still match.
+        const auto &previous = viewport.Shading;
+        if (previous.Display != asked) shading = ShadingOf(r, viewport_entity, previous.Display);
+        constexpr auto storage = FeatureBit(PbrFeature::Patterns) | PbrFeature::PackedPatterns;
+        if (compiler.CanReuse(previous.Features) && !((previous.Features ^ shading.Features) & storage)) {
+            shading.Features = previous.Features;
+        } else {
+            shading = {.Display = asked};
+            shading.Display.ViewportShading = ViewportShadingMode::Solid;
+        }
     }
+    frame = shading.Display;
     viewport.Shading = std::move(shading);
 }
 

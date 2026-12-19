@@ -120,12 +120,6 @@ void Gesture(bool changed, auto &&make) {
     }
 }
 
-template<auto M, auto... Rest>
-decltype(auto) ReadChain(auto &obj) {
-    if constexpr (sizeof...(Rest) == 0) return field::Get<M>(obj);
-    else return ReadChain<Rest...>(field::Get<M>(obj));
-}
-
 template<typename F>
 consteval ImGuiDataType ImGuiDt() {
     if constexpr (std::same_as<F, int8_t>) return ImGuiDataType_S8;
@@ -416,7 +410,7 @@ struct Edit : FieldWidgets<Prefix...> {
     template<auto... Ms>
     auto Read() const {
         using C = action::detail::first_class<Prefix..., Ms...>;
-        return ReadChain<Prefix..., Ms...>(R.template get<const C>(ReadFrom<C>()));
+        return field::Get<Prefix..., Ms...>(R.template get<const C>(ReadFrom<C>()));
     }
 
     template<auto... Ms>
@@ -426,7 +420,7 @@ struct Edit : FieldWidgets<Prefix...> {
         const auto entity = ReadFrom<C>();
         const graph::PromotedField promoted{entity, state::Key<C>(), action::detail::FieldOffset<Prefix..., Ms...>()};
         return detail::RunField(
-            R, entity, detail::Channel<Prefix..., Ms...>(), ReadChain<Prefix..., Ms...>(R.template get<const C>(entity)), widget,
+            R, entity, detail::Channel<Prefix..., Ms...>(), field::Get<Prefix..., Ms...>(R.template get<const C>(entity)), widget,
             !E, delta_capable && action::DeltaField<Field>,
             [&](action::Target gesture, const Field &v) { action::Emit(action::UpdateOf<Prefix..., Ms...>(Recorded(gesture), v), action::Phase::Stage); }, &promoted
         );
@@ -457,7 +451,7 @@ struct PatchEdit : FieldWidgets<Prefix...> {
     }
 
     template<auto... Ms>
-    auto Read() const { return ReadChain<Prefix..., Ms...>(Current); }
+    auto Read() const { return field::Get<Prefix..., Ms...>(Current); }
 
     template<auto... Ms>
     bool Run(auto widget, bool = false) {
@@ -484,11 +478,11 @@ struct ValueEdit : FieldWidgets<Prefix...> {
     ValueEdit<T, Prefix..., More...> Sub() const { return {Value, Changed, Finished}; }
 
     template<auto... Ms>
-    auto Read() const { return ReadChain<Prefix..., Ms...>(Value); }
+    auto Read() const { return field::Get<Prefix..., Ms...>(Value); }
 
     template<auto... Ms>
     bool Run(auto widget, bool = false) {
-        const bool changed = widget(ReadChain<Prefix..., Ms...>(Value));
+        const bool changed = widget(field::Get<Prefix..., Ms...>(Value));
         if (Finished) NoteGesture(changed, Changed, *Finished);
         else Changed |= changed;
         return changed;
@@ -496,7 +490,7 @@ struct ValueEdit : FieldWidgets<Prefix...> {
 
     template<auto... Ms>
     void Set(action::detail::last_field<Prefix..., Ms...> value) {
-        ReadChain<Prefix..., Ms...>(Value) = std::move(value);
+        field::Get<Prefix..., Ms...>(Value) = std::move(value);
         Changed = true;
     }
 };

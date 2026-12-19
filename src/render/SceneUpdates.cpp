@@ -275,7 +275,11 @@ void RepointMeshInstances(state::Registry &r, std::span<const state::Entity> mes
 
 uint32_t MaterialAttributes(const state::Registry &r, uint32_t material, uint32_t debug_channels, bool authored_tangents) {
     const auto patterns = PatternRecords(r.Resources.get<const MaterialPatterns>());
-    return MaterialLodAttributes(GetMaterials(r)[material], debug_channels, authored_tangents) | (material < patterns.size() ? PatternLodAttributes(patterns[material], authored_tangents) : 0u);
+    const auto *pattern = material < patterns.size() ? &patterns[material] : nullptr;
+    constexpr auto FrameInputs = PbrInputBit(PbrInput::Normal) | PbrInputBit(PbrInput::ClearcoatNormal) | PbrInputBit(PbrInput::AnisotropyStrength) | PbrInputBit(PbrInput::AnisotropyRotation) |
+        PbrInputBit(PbrInput::CoatAnisotropy) | DistributionInputs;
+    const bool frame = pattern && (pattern->Inputs & FrameInputs);
+    return MaterialLodAttributes(GetMaterials(r)[material], debug_channels, authored_tangents, frame) | (pattern ? PatternLodAttributes(*pattern, authored_tangents) : 0u);
 }
 
 bool RefreshMaterialLodAttributes(state::Registry &r) {
@@ -292,19 +296,16 @@ namespace {
 // Use Textures for any coordinate set, UvSets beyond the first and TextureChannels for layouts differing from glTF.
 PbrFeatureMask TextureFeatures(const state::Registry &r) {
     constexpr uint32_t LaterSets = MeshAttributeBit_TexCoord1 | MeshAttributeBit_TexCoord2 | MeshAttributeBit_TexCoord3;
-    // Derive normal and anisotropy frames from surface tangents or normal texture coordinates.
-    constexpr uint32_t FrameInputs = (1u << uint32_t(PbrInput::Normal)) | (1u << uint32_t(PbrInput::ClearcoatNormal)) | (1u << uint32_t(PbrInput::AnisotropyStrength)) | (1u << uint32_t(PbrInput::AnisotropyRotation));
     const auto debug = r.Resources.get<const GpuSceneState>().Displays.DebugChannels;
-    const auto patterns = PatternRecords(r.Resources.get<const MaterialPatterns>());
     const auto materials = GetMaterials(r);
     uint32_t attributes = 0u;
-    for (uint32_t i = 0; i < materials.size() && !(attributes & LaterSets); ++i) {
+    for (uint32_t i = 0; i < materials.size(); ++i) {
         attributes |= MaterialAttributes(r, i, debug, true);
-        if (i < patterns.size() && (patterns[i].Inputs & FrameInputs)) attributes |= uint32_t(MeshAttributeBit_TexCoord0) << std::min(uint32_t(materials[i].NormalTexture.TexCoord), 3u);
+        if ((attributes & LaterSets) && (attributes & MeshAttributeBit_Tangent)) break;
     }
     const bool channels = !std::ranges::all_of(materials, PacksLikeGltf);
     return (attributes & (MeshAttributeBit_TexCoord0 | LaterSets) ? FeatureBit(PbrFeature::Textures) : 0u) | (attributes & LaterSets ? FeatureBit(PbrFeature::UvSets) : 0u) |
-        (channels ? FeatureBit(PbrFeature::TextureChannels) : 0u);
+        (attributes & MeshAttributeBit_Tangent ? FeatureBit(PbrFeature::TangentFrame) : 0u) | (channels ? FeatureBit(PbrFeature::TextureChannels) : 0u);
 }
 } // namespace
 
@@ -405,7 +406,7 @@ void DeriveMaterialFeatures(state::Registry &r) {
     const auto materials = GetMaterials(r);
     for (const auto scene : r.view<const SceneBuffers>()) {
         auto &shown = r.edit<SceneBuffers>(scene);
-        shown.MaterialFeatures = DrawnMaterialFeatures(patterns, meshes, buffers, materials, shown.States.GetSpan<uint8_t>());
+        shown.Materials = DrawnMaterials(patterns, meshes, buffers, materials, shown.States.GetSpan<uint8_t>());
     }
 }
 

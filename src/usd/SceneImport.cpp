@@ -265,6 +265,14 @@ struct Loader {
         }
         const auto builds = [](const MaterialPrim &material, bool double_sided) { return material.Sides[double_sided] && !material.Loaded[double_sided]; };
         graph::ReadNetworks(Context, ordered | std::views::filter([&](const auto *entry) { return builds(entry->second, false) || builds(entry->second, true); }) | std::views::transform([](const auto *entry) { return *entry->second.Handle; }) | std::ranges::to<std::vector>());
+        std::vector<std::vector<std::string_view>> bindings(In.Meshes.size());
+        for (size_t i = 0; i < In.Meshes.size(); ++i)
+            for (const auto &slot : In.Meshes[i].Slots)
+                for (const auto &path : slot.Opinions)
+                    if (path) bindings[i].push_back(*path);
+        for (const auto &use : uses)
+            if (use.Mesh != NoIndex) bindings[use.Mesh].push_back(use.Path);
+        graph::AssignTextureSets(Context, bindings);
         for (auto *entry : ordered) {
             auto &[path, material] = *entry;
             for (const bool double_sided : {false, true}) {
@@ -584,6 +592,9 @@ std::pair<std::vector<state::Entity>, state::Entity> Import(state::Registry &r, 
         }
         const auto m = mesh_of_source[i];
         mesh_entities[m] = e;
+        if (scene.Meshes[m].Samples.Times.empty() && std::ranges::any_of(std::views::iota(0u, MeshStore::MaxUvSets), [&](uint32_t i) {
+                return !uv_names[m][i].empty() && uv_names[m][i] != UvSetName(i);
+            })) r.emplace<MaterialUvSets>(e, std::vector<std::string>{std::from_range, uv_names[m]});
         if (const auto &subdivision = scene.Meshes[m].Subdivision) {
             const auto node = loader.AppendNode(e, graph::KindOf<graph::SubdivisionSurface>);
             const auto &rules = subdivision->Rules;

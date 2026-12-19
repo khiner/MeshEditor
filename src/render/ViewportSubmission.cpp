@@ -44,7 +44,7 @@ bool ViewportImageReady(const Viewport &viewport) {
 
 bool ViewportOverflowed(const Viewport &viewport) {
     const auto &targets = viewport.Targets;
-    return (targets.Fragments && targets.Fragments->Overflowed) || (targets.RayTracing && targets.RayTracing->Overflowed);
+    return (targets.Patterns && targets.Patterns->Overflowed) || (targets.Fragments && targets.Fragments->Overflowed) || (targets.RayTracing && targets.RayTracing->Overflowed);
 }
 
 void CompleteViewportImages(state::Registry &r) {
@@ -82,10 +82,11 @@ void WaitForRender(state::Registry &r) {
     resources.InFlight = 0u;
     // Redraw after growing overflowed fragment lists or ray queues.
     for (const auto viewport : r.view<Viewport>()) {
-        if (r.get<const Viewport>(viewport).Targets.Fragments) {
+        const auto &targets = r.get<const Viewport>(viewport).Targets;
+        if (targets.Fragments || (targets.Patterns && targets.Patterns->Recorded)) {
             const auto fit = r.edit<Viewport>(viewport).Targets.FitFragmentLists();
             if (fit == RenderTargets::FragmentFit::Overflowed) r.edit<Viewport>(viewport).RenderRequested = true;
-            else if (fit == RenderTargets::FragmentFit::Exhausted) action::Fail(r, "The transparent surfaces in view have more fragments than the fragment lists can hold, so some are left out.");
+            else if (fit == RenderTargets::FragmentFit::Exhausted) action::Fail(r, "Surface inputs or transparent fragments exceeded the GPU buffer size limit.");
         }
         if (r.get<const Viewport>(viewport).Targets.RayTracing && r.edit<Viewport>(viewport).Targets.FitRayQueue()) r.edit<Viewport>(viewport).RenderRequested = true;
     }

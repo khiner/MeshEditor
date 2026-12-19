@@ -12,6 +12,7 @@
 #include <vector>
 
 struct PBRMaterial;
+enum class SurfaceModel : uint32_t;
 namespace state {
 struct Registry;
 } // namespace state
@@ -24,16 +25,21 @@ namespace graph {
 // Base indexes the material's value block and Attributes follows attribute table order.
 struct MaterialProgram {
     std::optional<uint32_t> Program;
-    uint32_t Needs{}, Inputs{}, Words{}, Base{};
+    uint32_t Needs{};
+    uint64_t Inputs{};
+    uint32_t Words{}, Base{};
     std::vector<uint32_t> Surface;
     std::vector<ImageRead> Images;
     std::vector<state::Entity> AlphaImages;
     std::vector<ops::Attribute> Attributes;
+    uint32_t Coverage{};
     // UDIM tile slots index Images.
     std::optional<std::pair<PatternAlpha, std::vector<PatternAlphaTile>>> Alpha;
 };
 
 void RegisterMaterialGraphHandlers(state::Registry &);
+// Resolve coverage and transmission once after graph compilation and material edits.
+void UpdateSurfaceModes(state::Registry &, state::Entity material);
 // Invalidate previews after changing material or subgraph literals.
 void NoteMaterialValues(state::Registry &);
 // Refresh pattern image tables after texture changes.
@@ -45,8 +51,7 @@ bool HasPreviewValue(state::Registry &, state::Entity material, std::span<const 
 // Use the first output at `path` as the borrower's default base color.
 // Disable computation for an empty path, incompatible output or failed program.
 void ShowNodeValue(state::Registry &, state::Registry &borrower, state::Entity material, std::span<const state::Entity> path);
-// Return the gltf_pbr or open_pbr_surface input name, or an empty name for unsupported inputs.
-std::string_view SurfaceInputName(PbrInput, bool open_pbr);
+
 struct MaterialXInputChannel {
     uint32_t Node, Port;
     ChannelTarget Target;
@@ -55,7 +60,7 @@ struct MaterialXAuthoring {
     std::vector<MaterialXInputChannel> Channels;
     std::map<uint32_t, const usd::KeptPrim *> ShaderMetadata;
 };
-// Export a MaterialX graph using surface, surface_unlit, open_pbr_surface or gltf_pbr.
+// Export a MaterialX graph using surface, surface_unlit, open_pbr_surface, gltf_pbr or UsdPreviewSurface.
 // Preserve linked inputs, texture transforms, UV sets, addressing and channels and use material values elsewhere.
 // Keep animated transforms at all values for stable graph structure.
 // Inline subgraphs and pass blur inputs through.
@@ -82,8 +87,8 @@ struct MaterialBake {
 };
 // Bake `size` by `size` textures over UV set zero, sharing mesh-independent bakes over the unit square.
 // Extend the nearest layout value beyond mesh boundaries for mip filtering.
-// Report missing UVs, unsupported texel evaluations, texture conflicts and inputs absent from `surface_format` using `exported`.
-MaterialBake BakeMaterialInputs(state::Registry &, uint32_t size, std::string_view surface_format, std::string_view exported);
+// Report missing UVs, unsupported texel evaluations, texture conflicts and inputs the target cannot represent.
+MaterialBake BakeMaterialInputs(state::Registry &, uint32_t size, SurfaceModel target);
 // Recompile changed graphs, retain faults and update patterns for all materials when any input is computed.
 void SettleMaterialGraphs(state::Registry &);
 void ResetPrograms(state::Registry &);

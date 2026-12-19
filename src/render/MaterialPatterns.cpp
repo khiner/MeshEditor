@@ -1,18 +1,11 @@
 #include "render/MaterialPatterns.h"
-#include "SortUnique.h"
 #include "gpu/MeshAttributeBit.h"
 #include "mesh/MeshStore.h"
 #include "render/GpuBufferOps.h"
 #include "render/MaterialComponents.h"
 #include "render/ObjectGeometry.h"
 
-void Reset(MaterialPatterns &patterns, state::Registry &) {
-    patterns.Records.reset();
-    patterns.Count = 0u;
-    patterns.Values.clear();
-    patterns.Words = 0u;
-    patterns.CommonNeeds = InvalidOffset;
-}
+void Reset(MaterialPatterns &patterns, state::Registry &) { patterns = {}; }
 
 std::span<const MaterialPattern> PatternRecords(const MaterialPatterns &patterns) {
     return patterns.Records ? patterns.Records->GetSpan<MaterialPattern>({0u, patterns.Count}) : std::span<const MaterialPattern>{};
@@ -24,39 +17,83 @@ uint32_t PatternLodAttributes(const MaterialPattern &pattern, bool authored_tang
     return (needs & OpNeedsTexcoords ? Texcoords : 0u) | (authored_tangents && (needs & OpNeedsTangent) ? uint32_t(MeshAttributeBit_Tangent) : 0u);
 }
 
-PbrFeatureMask DrawnMaterialFeatures(const MaterialPatterns &patterns, const MeshStore &meshes, const GpuBuffers &buffers, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states) {
+// Glass rays carry base reflection and transmission. Reconstruct remaining lobes separately.
+bool NeedsGlassLighting(const PBRMaterial &m, uint64_t inputs) {
+    if (!Transmissive(m)) return false;
+    if (inputs || m.Transmission.Factor < 1.f || m.Transmission.Texture.Texture.Slot != InvalidSlot || m.MetallicFactor > 0.f || m.Clearcoat.Factor > 0.f) return true;
+    if (m.EmissiveStrength > 0.f && m.EmissiveFactor != vec3{}) return true;
+    return m.Model == SurfaceModel::OpenPbr ? m.OpenPbr.FuzzWeight > 0.f || m.OpenPbr.TransmissionScatter != vec3{} : m.Sheen.ColorFactor != vec3{};
+}
+
+MaterialUsage DrawnMaterials(const MaterialPatterns &patterns, const MeshStore &meshes, const GpuBuffers &buffers, std::span<const PBRMaterial> materials, std::span<const uint8_t> instance_states) {
     if (instance_states.empty()) return {};
     const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
-    std::vector<std::pair<uint32_t, uint32_t>> drawn;
-    for (const auto slot : buffers.GpuInstanceSlots.GetSpan<uint32_t>()) {
-        if (const auto mesh = instances[slot].Mesh; mesh != InvalidOffset && !(instance_states[slot] & InstanceStateHidden)) drawn.emplace_back(mesh, instances[slot].MaterialOffset);
-    }
-    SortUnique(drawn);
-    const auto records = PatternRecords(patterns);
-    PbrFeatureMask features{};
+    MaterialUsage usage;
+    // Mixed sidedness and non-opaque casters both require per-hit evaluation.
+    constexpr uint8_t Single = 1, Double = 2, Complex = Single | Double;
+    MeshMaterialCache<uint8_t> casters{meshes};
+    std::vector<uint32_t> complex;
+    uint8_t simple = 0;
     std::vector<bool> shaded(materials.size());
-    uint32_t inputs = 0u;
-    for (const auto &[mesh, override_offset] : drawn) {
-        const auto *record = meshes.TryGet(mesh);
-        if (!record || !record->TriangleCount) continue;
-        ForEachTriangleMaterial(meshes, buffers, *record, override_offset, [&](uint32_t index) {
-            if (index < materials.size()) shaded[index] = true;
+    for (const auto slot : buffers.GpuInstanceSlots.GetSpan<uint32_t>()) {
+        const auto &instance = instances[slot];
+        if (instance.Mesh == InvalidOffset || (instance_states[slot] & InstanceStateHidden)) continue;
+        const auto *mesh = meshes.TryGet(instance.Mesh);
+        if (!mesh) continue;
+        const auto kind = casters.Get(instance, [&]() -> uint8_t {
+            const bool trace = Traceable(meshes, *mesh);
+            if (!trace && !mesh->TriangleCount) return 0;
+            usage.Traceable |= trace;
+            uint8_t sides = trace && mesh->PointData.Count ? Complex : 0;
+            ForEachTriangleMaterial(meshes, buffers, *mesh, instance.MaterialOffset, [&](uint32_t i) {
+                if (i >= materials.size()) return;
+                if (mesh->TriangleCount) shaded[i] = true;
+                if (!trace) return;
+                const auto &m = materials[i];
+                const bool glass = Transmissive(m), opaque = m.AlphaMode == MaterialAlphaMode::Opaque;
+                if (LayeredCoverage(m)) {
+                    if (glass) usage.BlendedTransmission = true;
+                    else usage.Coverage = true;
+                }
+                usage.Opaque |= opaque && !glass;
+                if (!opaque || glass) sides = Complex;
+                else sides |= m.DoubleSided ? Double : Single;
+            });
+            return sides;
         });
+        if (kind == Complex) complex.push_back(slot);
+        else simple |= kind;
     }
+    if (simple == Single || simple == Double) {
+        usage.CullOpaqueBackfaces = simple == Single;
+        usage.OpaqueShadows = complex.empty();
+        usage.ComplexCasterSlots = std::move(complex);
+    }
+
+    auto &features = usage.Features;
+    const auto records = PatternRecords(patterns);
+    bool unlit = true;
+    uint32_t models = 0;
+    uint64_t inputs = 0;
     for (uint32_t i = 0; i < shaded.size(); ++i) {
         if (!shaded[i]) continue;
-        features |= PbrFeaturesOf(materials[i]);
+        const auto &m = materials[i];
+        const auto linked = i < records.size() ? records[i].Inputs : 0;
+        unlit &= UnlitSurface(m);
+        models |= 1u << uint32_t(m.Model);
+        features |= PbrFeaturesOf(m, linked);
+        if (!usage.GlassDirect) usage.GlassDirect = NeedsGlassLighting(m, linked);
         if (i >= records.size()) continue;
-        inputs |= records[i].Inputs;
-        if (records[i].Program.Index != InvalidOffset) features |= PbrFeature::Patterns;
-        if (records[i].Alpha) features |= PbrFeature::TiledAlpha;
+        if (records[i].Program.Index != InvalidOffset) {
+            features |= PbrFeature::Patterns;
+            inputs |= linked;
+        }
+        if (records[i].Alpha && (m.AlphaMode != MaterialAlphaMode::Opaque || (m.GraphInputs & GraphTransmission))) features |= (records[i].Alpha & ProceduralAlpha) ? PbrFeature::GraphCoverage : PbrFeature::TiledAlpha;
     }
-    const auto any = [&](std::initializer_list<PbrInput> of) { return std::ranges::any_of(of, [&](PbrInput input) { return (inputs >> uint32_t(input)) & 1u; }); };
-    if (inputs & DistributionInputs) features |= PbrFeature::MaterialXSurface;
-    if (any({PbrInput::Clearcoat, PbrInput::ClearcoatRoughness, PbrInput::ClearcoatNormal})) features |= PbrFeature::Clearcoat;
-    if (any({PbrInput::SheenColor, PbrInput::SheenRoughness})) features |= PbrFeature::Sheen;
-    if (any({PbrInput::Iridescence, PbrInput::IridescenceThickness})) features |= PbrFeature::Iridescence;
-    if (any({PbrInput::AnisotropyStrength, PbrInput::AnisotropyRotation})) features |= PbrFeature::Anisotropy;
-    if (any({PbrInput::SubsurfaceWeight})) features |= PbrFeature::DiffuseTrans;
-    return features;
+    if (unlit && models) features |= PbrFeature::UnlitOnly;
+    if (std::popcount(models) > 1) features |= PbrFeature::MixedModels;
+    if (inputs & PbrInputTriples) features |= PbrFeature::PatternVectors;
+    if (inputs & ~(PbrInputTriples | DistributionInputs | FusedBase)) features |= PbrFeature::PatternScalars;
+    if (HasFeature(features, PbrFeature::Patterns) && patterns.Words > DirectPatternWords) features |= PbrFeature::PackedPatterns;
+    return usage;
 }

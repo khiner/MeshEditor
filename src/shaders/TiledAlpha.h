@@ -4,7 +4,8 @@
 
 // Return zero for materials without direct computed alpha.
 inline uint TiledAlphaWord(const thread Scene &scene, uint material) {
-    return scene.View.PatternSlot != InvalidSlot ? BindlessBuffer(MaterialPattern, scene.B, scene.View.PatternSlot)[material].Alpha : 0u;
+    const uint word = scene.View.PatternSlot != InvalidSlot ? BindlessBuffer(MaterialPattern, scene.B, scene.View.PatternSlot)[material].Alpha : 0u;
+    return word & ProceduralAlpha ? 0u : word;
 }
 // A material's computed alpha read of UDIM tiles, with its tiles and the values of the material's pattern.
 struct TiledAlphaRead {
@@ -22,13 +23,14 @@ inline TiledAlphaRead TiledAlphaOf(const thread Scene &scene, uint material, uin
     };
 }
 // The texture coordinate set the read takes its coordinates from.
-inline uint TiledAlphaSet(const thread TiledAlphaRead &tiled) { return min(tiled.Values[tiled.Read.Set], 3u); }
+inline uint TiledAlphaSet(const thread TiledAlphaRead &tiled) { return tiled.Read.Tiles ? min(tiled.Values[tiled.Read.Set], 3u) : 0u; }
 // The alpha at texture coordinates of the read's set as stored, with V up as the pattern reads them.
 // Sample in stored tile coordinates with unchanged derivatives.
 template<typename Sample>
 inline float TiledAlpha(const thread TiledAlphaRead &tiled, float2 stored, Sample sample) {
     const PatternAlpha read = tiled.Read;
     device const uint *values = tiled.Values;
+    if (!read.Tiles) return as_type<float>(values[read.Fallback]);
     const float2 uv = float2(stored.x, 1.0f - stored.y);
     const float2 whole = floor(float2(uv[min(values[read.U], 1u)], uv[min(values[read.V], 1u)]));
     const float number = whole.x + whole.y * as_type<float>(values[read.Columns]) + as_type<float>(values[read.First]);

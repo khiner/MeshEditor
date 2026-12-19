@@ -96,7 +96,7 @@ constexpr bool IsBlurAccumulate(RenderPhase p) { return p == RenderPhase::BlurAc
 SceneViewUBO SceneViewOf(state::Registry &, state::Entity viewport, const RenderView &, uint32_t sample = 0, const CameraOptics *optics = nullptr, double seconds = 0);
 // Write view uniforms to instance zero alongside workspace lights.
 // Reuse the last display and feature mask during background pipeline compilation.
-void StepShading(state::Registry &, state::Entity viewport, const ViewportDisplay &frame);
+void StepShading(state::Registry &, state::Entity viewport, ViewportDisplay &frame);
 void WriteViewUniforms(state::Registry &, state::Entity viewport, const RenderView &);
 
 // Size shared scratch for the largest viewport with an image before recording to prevent growth during flight.

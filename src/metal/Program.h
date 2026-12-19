@@ -40,6 +40,9 @@ struct ProgramRegistry {
     ProgramRegistry(const ProgramRegistry &) = delete;
     ProgramRegistry &operator=(const ProgramRegistry &) = delete;
 
+    NS::Array *Binaries() const;
+    Resident<MTL::VisibleFunctionTable> Table(MTL::ComputePipelineState *) const;
+    Resident<MTL::VisibleFunctionTable> Table(MTL::RenderPipelineState *) const;
     const Context &Ctx;
     std::optional<MTL::MathMode> MathMode; // The math mode programs compile with, and Metal's default when empty
     NS::SharedPtr<MTL4::Compiler> Compiler;
