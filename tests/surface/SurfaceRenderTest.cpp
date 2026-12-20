@@ -131,8 +131,7 @@ int main() {
         const std::span whole{signal};
         expect(AllFinite(whole));
         expect(Peak(whole) > 0.f);
-        // Five T60 intervals reduce amplitude to 1e-15 of peak, below the absolute floating-point residual near 1e-12.
-        // Set the bound above this residual and below the observed self-oscillation at 1e4 times the uncoupled response.
+        // Allow for floating-point residuals after five T60 intervals.
         expect(Peak(whole.last(BlockSize)) < Peak(whole) * 1e-8f) << Peak(whole) << Peak(whole.last(BlockSize));
     };
 
@@ -152,15 +151,15 @@ int main() {
 
     "a silent contact leaves a strike alone"_test = [] {
         const auto render = [](bool voice) {
-            Scene scene{1, 200, 0.2f, 1};
+            // Use unit-amplitude mode shapes so the uncoupled renderer's audibility cutoff is negligible relative to the peak.
+            Scene scene{1, 200, 0.2f, 1, 0.f, SampleRate, 100.f};
             scene.Strike(1.f);
             const auto silent = SilentContact();
             return scene.Render(16, BlockSize, voice ? &silent : nullptr);
         };
         const auto without = render(false), with = render(true);
         expect(Peak(without) > 0.f);
-        // Radiation gains across ka increase sensitivity to summation order.
-        // The measured difference was 1.2e-4 of peak even with coupling disabled.
+        // The two renderers sum the modes in different orders.
         expect(MaxDifference(without, with) < Peak(without) * 5e-4f);
     };
 

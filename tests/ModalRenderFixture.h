@@ -58,8 +58,9 @@ struct ModalScene {
         RenderModal(Audio, discard.data(), BlockSize);
     }
 
+    // A single sample excites every mode without attenuating the high frequencies.
     void Strike(float impulse) {
-        for (const auto o : Objects) EnqueueModalEvent(Audio, ImpactEvent(o, impulse));
+        for (const auto o : Objects) EnqueueModalEvent(Audio, ImpactEvent(o, impulse, 0, 1.f));
     }
 
     std::vector<float> Render(uint32_t blocks, uint32_t frames) {

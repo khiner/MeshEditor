@@ -1427,9 +1427,9 @@ const FixtureCheck FixtureChecks[]{
          expect(fatal(node != state::Null));
          const auto mesh_entity = r.get<const ObjectGeometry>(node).Entity;
          const auto inherited = MeshMaterialNormalMap(r, mesh_entity);
-         const auto expected_image = TextureImageIndex(r, 2);
-         expect(fatal(inherited.has_value() && expected_image.has_value())) << "material normal map not resolved";
-         expect(inherited->Image == *expected_image) << "wrong material normal map";
+         const auto &textures = r.get<const gltf::SourceAssets>(state::Document).Textures;
+         expect(fatal(inherited.has_value() && textures.size() > 2 && !textures[2].Images.empty())) << "material normal map not resolved";
+         expect(inherited->ImageEntity == textures[2].Images.front()) << "wrong material normal map";
          UpdateSurfaceRelief(r, node, mesh_entity, true);
          const auto *relief = r.try_get<const SurfaceRelief>(node);
          expect(fatal(relief != nullptr)) << "no relief derived from the material's normal map";

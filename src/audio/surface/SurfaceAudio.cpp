@@ -187,7 +187,7 @@ SideTracks ResolveSideTracks(const state::Registry &r, ModalAudio &m, const Sust
     const auto *memo = r.try_get<const SurfaceFinishKey>(node);
     const uint64_t finish_key = authored ? (memo ? memo->Value : FinishTrackKey(*authored)) : default_key;
     const auto *node_transform = WorldTransformOf(r, node);
-    const float node_scale = node_transform ? MeanScale(node_transform->S) : 0.f;
+    const float node_scale = node_transform ? MeanScale(AxisScale(*node_transform)) : 0.f;
     // Both tracks advance the same distance per sample at a given sweep speed.
     const float step = Length(side.SweepVelocity) / sample_rate;
 
