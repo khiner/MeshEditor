@@ -93,7 +93,20 @@ target_compile_definitions(MeshEditorProjectTest PRIVATE
     MESHEDITOR_BUILD_DIR="${CMAKE_BINARY_DIR}" MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 rbp_copy_shaders(MeshEditorProjectTest)
 
-mesheditor_test(MeshEditorGeometryTest GeometryOperationsTest.cpp MeshEditorEditor meshoptimizer manifold opensubdiv_far)
+# Configure the reference libraries on the first geometry test build. Ninja tracks subsequent changes.
+set(geometry_dir "${CMAKE_CURRENT_BINARY_DIR}/geometry")
+set(geometry_oracles "${geometry_dir}/libmanifold.a" "${geometry_dir}/libopensubdiv_far.a")
+add_custom_command(OUTPUT "${geometry_dir}/CMakeCache.txt"
+    COMMAND ${CMAKE_COMMAND} -G "${CMAKE_GENERATOR}" -S "${CMAKE_CURRENT_SOURCE_DIR}/geometry" -B "${geometry_dir}"
+        "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}" "-DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}"
+    VERBATIM)
+add_custom_target(GeometryOracles
+    COMMAND ${CMAKE_COMMAND} --build "${geometry_dir}" --target manifold opensubdiv_far
+    DEPENDS "${geometry_dir}/CMakeCache.txt" BYPRODUCTS ${geometry_oracles})
+
+mesheditor_test(MeshEditorGeometryTest GeometryOperationsTest.cpp MeshEditorEditor meshoptimizer ${geometry_oracles})
+add_dependencies(MeshEditorGeometryTest GeometryOracles)
+target_include_directories(MeshEditorGeometryTest SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/lib/manifold/include" "${CMAKE_SOURCE_DIR}/lib/opensubdiv")
 target_sources(MeshEditorGeometryTest PRIVATE ClusterLodTest.cpp ManifoldOracleTest.cpp MetalBufferTest.cpp ProgramTest.cpp SubdivisionOracleTest.cpp)
 target_compile_definitions(MeshEditorGeometryTest PRIVATE MESHEDITOR_BUILD_DIR="${CMAKE_BINARY_DIR}" MESHEDITOR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 rbp_copy_shaders(MeshEditorGeometryTest)

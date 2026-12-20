@@ -48,21 +48,6 @@ set(FASTGLTF_ENABLE_INSTALL OFF CACHE BOOL "" FORCE) # We provide our own simdjs
 add_subdirectory(fastgltf)
 target_compile_options(fastgltf PRIVATE -w)
 
-# Only the geometry test links this reference for solid operations.
-set(MANIFOLD_TEST OFF CACHE BOOL "" FORCE)
-set(MANIFOLD_CBIND OFF CACHE BOOL "" FORCE)
-set(MANIFOLD_DOWNLOADS OFF CACHE BOOL "" FORCE)
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-add_subdirectory(manifold EXCLUDE_FROM_ALL)
-
-# The geometry test uses only OpenSubdiv's topology and primvar refiners as references.
-foreach(option EXAMPLES TUTORIALS REGRESSION PTEX DOC OMP TBB CUDA OPENCL CLEW OPENGL METAL DX TESTS GLTESTS GLFW MACOS_FRAMEWORK)
-    set(NO_${option} ON CACHE BOOL "" FORCE)
-endforeach()
-add_subdirectory(opensubdiv EXCLUDE_FROM_ALL)
-add_library(opensubdiv_far STATIC EXCLUDE_FROM_ALL $<TARGET_OBJECTS:sdc_obj> $<TARGET_OBJECTS:vtr_obj> $<TARGET_OBJECTS:far_obj>)
-target_include_directories(opensubdiv_far SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/opensubdiv)
-
 # Only the MaterialX oracle test links the reference Metal shader generator for op nodes.
 foreach(option PYTHON VIEWER GRAPH_EDITOR GEN_OSL GEN_MDL RENDER TESTS USE_CCACHE)
     set(MATERIALX_BUILD_${option} OFF CACHE BOOL "" FORCE)
