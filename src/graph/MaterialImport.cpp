@@ -36,8 +36,8 @@ struct ShadeNetwork {
     std::vector<mx::GraphNode> Nodes; // Each named by its prim's path
     std::vector<bool> Inlined; // By node
     uint32_t Surface;
-    bool ZeroDisplacement{};
-    std::string Displacement; // Displacement output path relative to the material
+    std::optional<uint32_t> Displacement;
+    std::string DisplacementError;
     std::map<std::string, SampledInput> Sampled; // By attribute path
     std::map<std::pair<uint32_t, uint32_t>, std::string> SampledPorts;
     std::map<uint32_t, usd::KeptPrim> ShaderMetadata;
@@ -193,7 +193,7 @@ struct NetworkReader {
     std::map<std::string, uint32_t, std::less<>> Nodes; // Prim indices change across lookups
     std::string Error;
 
-    std::optional<uint32_t> Node(usd::Prim shader) {
+    std::optional<uint32_t> Node(usd::Prim shader, std::optional<mx::Type> terminal = {}) {
         auto path = usd::Path(shader);
         if (const auto found = Nodes.find(path); found != Nodes.end()) return found->second;
         const auto id_attribute = usd::AttributeOf(shader, "info:id");
@@ -203,12 +203,16 @@ struct NetworkReader {
             Error = id ? std::format("Shader '{}' has no MaterialX declaration for its id '{}'", usd::Path(shader), id->Text) : std::format("Shader '{}' has no info:id", usd::Path(shader));
             return {};
         }
+        const auto &d = Lib.Declarations[*declaration];
+        if (terminal == mx::Type::DisplacementShader && d.Node != "UsdPreviewSurface" && d.Node != "displacement" && d.Name != "ND_mix_displacementshader" && d.Name != "ND_dot_displacementshader") {
+            Error = std::format("Shader '{}' is not a supported displacement shader", path);
+            return {};
+        }
         const auto index = uint32_t(Net.Nodes.size());
         Nodes.emplace(path, index);
         Net.Nodes.push_back({.Name = std::move(path), .Declaration = *declaration});
         Net.Inlined.push_back(false);
         if (auto kept = KeepShadingPrim(shader); usd::HoldsData(kept)) Net.ShaderMetadata.emplace(index, std::move(kept));
-        const auto &d = Lib.Declarations[*declaration];
         // Default metadata-based texture wrapping to black because imported files lack wrap metadata.
         const bool usd_texture = id->Text == "UsdUVTexture";
         std::vector<mx::GraphInput> inputs, extension_inputs;
@@ -217,6 +221,7 @@ struct NetworkReader {
         for (uint32_t p = 0; p < d.Inputs.size() + extensions.size(); ++p) {
             const bool extension = p >= d.Inputs.size();
             const auto port = extension ? extensions[p - d.Inputs.size()] : mx::TypedInput{d.Inputs[p].Name, d.Inputs[p].Type};
+            if (terminal == mx::Type::SurfaceShader && d.Node == "UsdPreviewSurface" && port.Name == "displacement") continue;
             const auto name = extension ? std::format("{}{}", usd::MeshEditorNamespace, port.Name) : std::format("inputs:{}", port.Name);
             const auto source = usd::SourceOf(shader, name);
             std::optional<mx::Source> read;
@@ -312,22 +317,27 @@ struct NetworkReader {
 };
 
 std::expected<ShadeNetwork, std::string> ReadNetwork(usd::Prim material, const InputTimes &when, std::string_view document_color_space) {
-    const auto surface = usd::SurfaceOf(material);
-    if (!surface) return std::unexpected{std::format("Material '{}' has no surface shader", usd::Path(material))};
-    const auto path = usd::Path(material);
     NetworkReader reader{mx::Libraries(), when, document_color_space, {.Name = usd::DisplayName(material)}};
-    const auto node = reader.Node(surface->Owner);
-    if (!node) return std::unexpected{std::move(reader.Error)};
-    reader.Net.Surface = *node;
+    // Resolve displacement first. A broken branch must not discard the surface or block a usable universal output.
     for (const std::string_view name : {"outputs:mtlx:displacement", "outputs:displacement"}) {
         const auto source = usd::SourceOf(material, name);
-        if (const auto *output = std::get_if<usd::ShaderOutput>(&source); output && reader.Net.Displacement.empty()) {
-            const auto shader = usd::Path(output->Owner);
-            const auto displacement = usd::AttributeOf(output->Owner, "inputs:displacement");
-            reader.Net.ZeroDisplacement = usd::Get<usd::Token>(output->Owner, "info:id").value_or(usd::Token{}).Text == "UsdPreviewSurface" &&
-                (!displacement || (usd::Connections(*displacement).empty() && usd::TimeSamples(*displacement).empty() && usd::Get<float>(*displacement) == 0.f));
-            reader.Net.Displacement = std::format("{}.{}", shader.starts_with(path + "/") ? shader.substr(path.size() + 1u) : shader, output->Name);
-        }
+        const auto *output = std::get_if<usd::ShaderOutput>(&source);
+        if (!output) continue;
+        reader.Net.Displacement = reader.Node(output->Owner, mx::Type::DisplacementShader);
+        if (reader.Net.Displacement) break;
+        reader.Nodes.clear();
+        reader.Net = {.Name = usd::DisplayName(material), .DisplacementError = std::move(reader.Error)};
+    }
+    if (const auto surface = usd::SurfaceOf(material)) {
+        const auto node = reader.Node(surface->Owner, mx::Type::SurfaceShader);
+        if (!node) return std::unexpected{std::move(reader.Error)};
+        reader.Net.Surface = *node;
+    } else {
+        if (!reader.Net.Displacement) return std::unexpected{std::format("Material '{}' has no surface shader", usd::Path(material))};
+        // A displacement-only material gets the default preview surface.
+        reader.Net.Surface = uint32_t(reader.Net.Nodes.size());
+        reader.Net.Nodes.push_back({.Name = "surface", .Declaration = *DeclarationOf(reader.Lib, "UsdPreviewSurface")});
+        reader.Net.Inlined.push_back(false);
     }
     return std::move(reader.Net);
 }
@@ -1701,6 +1711,7 @@ void ReadModel(Builder &b, PBRMaterial &m) {
     }
     for (uint32_t i = 0; i < uint32_t(PbrInput::Count); ++i) {
         const auto input = PbrInput(i);
+        if (input == PbrInput::Displacement) continue;
         const auto name = SurfaceInputName(input, m.Model);
         if (name.empty() || !b.IsSet(name)) continue;
         if (input == PbrInput::Tangent || input == PbrInput::CoatTangent) b.Computed.emplace_back(input, name);
@@ -1733,6 +1744,69 @@ void TakeDisplayColor(Builder &b) {
     }
 }
 
+// Reduce displacement shaders to one numeric field so they use the regular material graph compiler.
+void ReadDisplacement(Builder &b, uint32_t terminal) {
+    auto &m = b.RecordValue;
+    const auto node = [&](std::string_view declaration, std::vector<mx::GraphInput> inputs) -> mx::Source {
+        const auto index = uint32_t(b.Net.Nodes.size());
+        b.Net.Nodes.push_back({.Name = std::format("displacement_{}", index), .Declaration = *DeclarationNamed(b.Lib, declaration), .Inputs = std::move(inputs)});
+        b.Net.Inlined.push_back(false);
+        return mx::NodeOutput{index, 0};
+    };
+    struct Field {
+        mx::Source Value{mx::Value{Words{0}}};
+        mx::Type Type{mx::Type::Float};
+    };
+    std::map<uint32_t, Field> fields;
+    const auto read = [&](this auto &self, uint32_t i) -> Field {
+        const auto [it, fresh] = fields.try_emplace(i);
+        auto &field = it->second;
+        if (!fresh) return field;
+        const auto &d = b.Lib.Declarations[b.Net.Nodes[i].Declaration];
+        const auto source = [&](std::string_view name) { return SourceOrDefault(d, b.Net.Nodes[i], mx::PortOf(d, name)); };
+        const auto branch = [&](std::string_view name) {
+            const auto input = source(name);
+            const auto *link = std::get_if<mx::NodeOutput>(&input);
+            return link ? self(link->Node) : Field{};
+        };
+        if (d.Node == "dot") return field = branch("in");
+        if (d.Node == "mix") {
+            auto fg = branch("fg"), bg = branch("bg");
+            if (fg.Type != bg.Type) {
+                auto &scalar = fg.Type == mx::Type::Float ? fg : bg;
+                scalar = {node("ND_combine3_vector3", {{2, scalar.Value}}), mx::Type::Vector3};
+            }
+            return field = {node(fg.Type == mx::Type::Float ? "ND_mix_float" : "ND_mix_vector3", {{0, fg.Value}, {1, bg.Value}, {2, source("mix")}}), fg.Type};
+        }
+        if (d.Node != "displacement" && d.Node != "UsdPreviewSurface") return field;
+        field = {source("displacement"), d.Inputs[mx::PortOf(d, "displacement")].Type};
+        if (d.Node == "displacement") {
+            const auto factor = source("scale");
+            if (const auto *literal = std::get_if<mx::Value>(&factor); literal && i == terminal)
+                m.DisplacementScale = std::bit_cast<float>(std::get<Words>(*literal)[0]);
+            else if (factor != mx::Source{d.Inputs[mx::PortOf(d, "scale")].Default})
+                field.Value = node(field.Type == mx::Type::Float ? "ND_multiply_float" : "ND_multiply_vector3FA", {{0, field.Value}, {1, factor}});
+        }
+        return field;
+    };
+    auto [value, type] = read(terminal);
+    // dPdu and dPdv inherit the conversion of positions to meters. Only normal distances need scaling.
+    const auto units = b.Context.MetersPerUnit;
+    if (const auto *literal = std::get_if<mx::Value>(&value)) {
+        const auto &words = std::get<Words>(*literal);
+        if (type == mx::Type::Vector3) m.DisplacementUV = {std::bit_cast<float>(words[0]), std::bit_cast<float>(words[1])};
+        m.Displacement = std::bit_cast<float>(words.back()) * units;
+        return;
+    }
+    if (type == mx::Type::Float) m.DisplacementScale *= units;
+    else if (units != 1.f) {
+        const mx::Value conversion{Words{std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(1.f), std::bit_cast<uint32_t>(units)}};
+        value = node("ND_multiply_vector3", {{0, std::move(value)}, {1, conversion}});
+    }
+    b.Surface["displacement"] = {std::move(value), type};
+    b.Computed.emplace_back(PbrInput::Displacement, "displacement");
+}
+
 std::expected<PBRMaterial, std::string> Record(Builder &b) {
     if (const auto translated = Translate(b); !translated) return std::unexpected{std::format("Material '{}': {}", b.Net.Name, translated.error())};
     if (b.OpenPbrSource) b.RecordValue.Model = SurfaceModel::OpenPbr;
@@ -1741,6 +1815,7 @@ std::expected<PBRMaterial, std::string> Record(Builder &b) {
     // Render both sides because geometry controls face culling.
     auto &m = b.RecordValue;
     ReadModel(b, m);
+    if (b.Net.Displacement) ReadDisplacement(b, *b.Net.Displacement);
     m.Unlit = b.Unlit ? 1u : 0u;
     const auto uniform = [&](std::string_view name, auto &field) {
         if (!b.IsSet(name)) return;
@@ -1916,13 +1991,11 @@ std::expected<ImportedMaterial, std::string> Build(state::Registry &r, MaterialI
         }
     // Empty slots reserve no name. Only nonstandard primvar names need a component.
     if (std::ranges::any_of(std::views::iota(0u, uint32_t(b.Sets.size())), [&](uint32_t i) { return !b.Sets[i].empty() && b.Sets[i] != UvSetName(i); })) r.emplace<MaterialUvSets>(b.Material, b.Sets);
-    // Preserve displacement as source data only.
-    if (!b.Net.Displacement.empty()) b.Unmapped.push_back({.Name = "displacement", .Type = "displacementshader", .Text = b.Net.Displacement, .Connected = true});
-    // Displacement alone requires no shader name.
-    const bool shader_inputs = std::ranges::any_of(b.Unmapped, [](const SourceInput &input) { return input.Name != "displacement"; });
-    if (!b.Unmapped.empty()) r.emplace<MaterialSource>(b.Material, shader_inputs ? b.Lib.Declarations[surface.Declaration].Name : std::string{}, b.Unmapped);
+    if (!b.Unmapped.empty()) r.emplace<MaterialSource>(b.Material, b.Lib.Declarations[surface.Declaration].Name, b.Unmapped);
+    if (!b.Net.Displacement && !b.Net.DisplacementError.empty())
+        action::Warn(r, std::format("Material '{}' imports without displacement. {}", b.Net.Name, b.Net.DisplacementError));
     for (const auto &kept : b.Unmapped)
-        if (kept.Name != "displacement" || !b.Net.ZeroDisplacement) action::Warn(r, std::format("Material '{}' has input '{}', which it does not compute", b.Net.Name, kept.Name));
+        action::Warn(r, std::format("Material '{}' has input '{}', which it does not compute", b.Net.Name, kept.Name));
     for (const auto &file : b.A.MissingFiles) action::Warn(r, std::format("Material '{}' reads the missing texture '{}', which reads as its default", b.Net.Name, file));
     for (const auto &space : b.Net.UnconvertedSpaces) action::Warn(r, std::format("Material '{}' reads color space '{}', which it reads as the working space", b.Net.Name, space));
     for (const auto &problem : b.Problems) action::Warn(r, std::format("Material '{}' {}", b.Net.Name, problem));

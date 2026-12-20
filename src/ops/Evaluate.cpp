@@ -77,6 +77,7 @@ store::Hash128 ShapeOf(const Graph &graph, Domain domain) {
     };
     put(domain);
     put(graph.Colors);
+    put(graph.ThreadOutput);
     for (const auto &node : graph.Nodes) {
         put(node.Op.index());
         if (const auto *name = std::get_if<std::string>(&node.Op)) put_text(*name);

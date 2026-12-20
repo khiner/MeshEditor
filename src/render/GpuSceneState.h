@@ -1,8 +1,20 @@
 #pragma once
 
+#include "Range.h"
 #include "gpu/ElementWork.h"
 #include "gpu/PbrFeature.h"
 #include "render/RenderSchema.h"
+#include "state/Entity.h"
+#include <array>
+
+namespace state {
+struct Registry;
+} // namespace state
+
+struct MeshDisplacement {
+    uint32_t Needs{};
+    bool PerInstance{};
+};
 
 struct PosedLayout {
     std::vector<uint32_t> VertexBounds; // Indexed by local instance for vertex overlays.
@@ -69,6 +81,9 @@ struct DisplayUnion {
 struct GpuSceneState {
     // Required LOD attributes per material, without and with authored tangents.
     std::vector<std::array<uint32_t, 2>> RequiredMaterialAttributes;
+    uint64_t PatternRevision{};
+    uint32_t DisplacementNeeds{};
+    bool HasDisplacementValues{}, AnimatedDisplacement{};
     DisplayUnion Displays{};
     PbrFeatureMask TextureFeatures{};
     bool EditPositionsPending{};

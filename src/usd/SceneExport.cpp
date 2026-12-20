@@ -829,7 +829,8 @@ struct Writer {
             exact_preview &= sampling.MagFilter == TextureFilter::Linear && sampling.MinFilter == TextureFilter::Linear && sampling.Mip == MipFilter::Linear &&
                 t.UvRotation == 0 && t.UvOffset == vec2{0} && t.UvScale == vec2{1};
         });
-        if (!exact_preview || !channels.empty() || R.any_of<graph::MaterialGraph, MaterialSource>(material) ||
+        bool literal_displacement = false;
+        if (!exact_preview || HasDisplacementValue(rest) || rest.DisplacementScale != 1.f || !channels.empty() || R.any_of<graph::MaterialGraph, MaterialSource>(material) ||
             ColoredMaterials.contains(material) || (metadata && metadata->Prims.size() > metadata->Prims.count(""))) {
             graph::MaterialXAuthoring authoring;
             if (auto document = graph::MaterialXOf(R, material, rest, &authoring)) {
@@ -845,12 +846,13 @@ struct Writer {
                     MultiplyDisplayColor(*document, rest.AlphaMode != MaterialAlphaMode::Opaque);
                     for (auto &[code, keyed_document] : keyed) MultiplyDisplayColor(keyed_document, rest.AlphaMode != MaterialAlphaMode::Opaque);
                 }
+                if (const auto &d = document->Displacement; !d.empty()) literal_displacement = d.front().Type == mx::Type::Float && std::holds_alternative<mx::Value>(d.front().Source);
                 WriteNetwork(prim, path, *document, R.try_get<const MaterialSource>(material), R.all_of<graph::MaterialGraph>(material), keyed, channels, authoring, metadata);
             } else {
                 Problem(std::format("The material {} exports without its MaterialX network: {}", m.Name, document.error()));
             }
         }
-        WritePreview(prim, path, material, mesh, rest, keyed_records);
+        WritePreview(prim, path, material, mesh, rest, keyed_records, literal_displacement);
         return path;
     }
 
@@ -893,7 +895,9 @@ struct Writer {
                 return a.Declaration == b.Declaration && std::ranges::equal(a.Inputs, b.Inputs, [](const mx::GraphInput &x, const mx::GraphInput &y) { return x.Input == y.Input && x.Source.index() == y.Source.index(); });
             };
             const auto surface_match = [](const mx::SurfaceInput &a, const mx::SurfaceInput &b) { return a.Name == b.Name && a.Type == b.Type && a.Source.index() == b.Source.index(); };
-            return other.Shader == document.Shader && other.Outputs == document.Outputs && std::ranges::equal(other.Graph.Nodes, graph.Nodes, inputs_match) && std::ranges::equal(other.Surface, document.Surface, surface_match) &&
+            return other.Shader == document.Shader && other.Outputs == document.Outputs &&
+                std::ranges::equal(other.Graph.Nodes, graph.Nodes, inputs_match) && std::ranges::equal(other.Surface, document.Surface, surface_match) &&
+                std::ranges::equal(other.Displacement, document.Displacement, surface_match) &&
                 std::ranges::equal(other.Extensions, document.Extensions, surface_match);
         };
         if (!std::ranges::all_of(keyed, [&](const auto &k) { return same_shape(k.second); })) {
@@ -956,19 +960,19 @@ struct Writer {
         Attr(surface, "outputs:out", "token");
         const auto &surface_ports = std::ranges::find(lib.Declarations, document.Shader, &mx::Declaration::Name)->Inputs;
         // Use custom attributes for extension inputs with the same graph outputs and samples as standard inputs.
-        for (const bool extension : {false, true}) {
-            const auto inputs = extension ? &mx::MaterialDocument::Extensions : &mx::MaterialDocument::Surface;
+        const auto write_inputs = [&](PrimSpec shader, auto inputs) {
+            const bool extension = inputs == &mx::MaterialDocument::Extensions;
             for (uint32_t i = 0; i < (document.*inputs).size(); ++i) {
                 const auto &s = (document.*inputs)[i];
                 const auto value_in = [&](const mx::MaterialDocument &k) -> const mx::Value & { return std::get<mx::Value>((k.*inputs)[i].Source); };
                 const auto *value = std::get_if<mx::Value>(&s.Source);
                 const bool animated = value && varies(*value, value_in);
-                if (!extension && value && !animated && s.Name != "iridescence_thickness") {
+                if (inputs == &mx::MaterialDocument::Surface && value && !animated && s.Name != "iridescence_thickness") {
                     const auto port = std::ranges::find(surface_ports, s.Name, &mx::Port::Name);
                     if (port != surface_ports.end() && *value == port->Default) continue;
                 }
                 const auto type = ShadeTypeName(s.Type);
-                const auto attribute = extension ? Custom(surface, s.Name, type) : Attr(surface, std::format("inputs:{}", s.Name), type);
+                const auto attribute = extension ? Custom(shader, s.Name, type) : Attr(shader, std::format("inputs:{}", s.Name), type);
                 if (value) {
                     if (const auto shade = extension ? ShadeValue(s.Type, *value) : literal(s.Type, *value)) SetValue(attribute, *shade);
                     if (animated) write_keys(attribute, s.Type, value_in);
@@ -976,32 +980,19 @@ struct Writer {
                     SetConnections(attribute, std::array{outputs[std::get<uint32_t>(s.Source)]});
                 }
             }
-        }
-        // A computed height can feed both the MaterialX network and the native USD terminal.
-        if (document.Shader == "ND_UsdPreviewSurface_surfaceshader") {
-            const auto d = std::ranges::find_if(document.Surface, [](const auto &s) { return s.Name == "displacement"; });
-            if (d != document.Surface.end() && std::holds_alternative<uint32_t>(d->Source)) {
-                const auto preview_path = path + "/PreviewSurface";
-                const auto preview = Shader(preview_path, "UsdPreviewSurface");
-                SetConnections(Attr(preview, "inputs:displacement", "float"), std::array{outputs[std::get<uint32_t>(d->Source)]});
-                Attr(preview, "outputs:displacement", "token");
-                SetConnections(Attr(material, "outputs:displacement", "token"), std::array{preview_path + ".outputs:displacement"});
-            }
-        } else if (const auto displacement = source ? std::ranges::find(source->Inputs, "displacement", &SourceInput::Name) : std::vector<SourceInput>::const_iterator{}; source && displacement != source->Inputs.end()) {
-            const auto dot = displacement->Text.rfind('.');
-            const auto shader_path = displacement->Text.starts_with('/') ? displacement->Text.substr(0, dot) : std::format("{}/{}", path, displacement->Text.substr(0, dot));
-            if (dot != std::string::npos && displacement->Text.substr(dot + 1u) == "outputs:displacement") {
-                const auto prim = PrimAt(S, shader_path) ? *PrimAt(S, shader_path) : Shader(shader_path, "UsdPreviewSurface");
-                Attr(prim, "outputs:displacement", "token");
-                SetConnections(Attr(material, "outputs:displacement", "token"), std::array{std::format("{}.outputs:displacement", shader_path)});
-            } else {
-                Problem(std::format("The material {} exports without its displacement {}", document.Name, displacement->Text));
-            }
+        };
+        write_inputs(surface, &mx::MaterialDocument::Surface);
+        write_inputs(surface, &mx::MaterialDocument::Extensions);
+        if (!document.Displacement.empty()) {
+            const auto disp_path = path + "/Displacement";
+            const auto disp = Shader(disp_path, document.Displacement.front().Type == mx::Type::Float ? "ND_displacement_float" : "ND_displacement_vector3");
+            write_inputs(disp, &mx::MaterialDocument::Displacement);
+            Attr(disp, "outputs:displacement", "token");
+            SetConnections(Attr(material, "outputs:mtlx:displacement", "token"), std::array{disp_path + ".outputs:displacement"});
         }
         // Preserve uncomputed shader values without their connections.
         if (source && source->Shader == document.Shader) {
             for (const auto &kept : source->Inputs) {
-                if (kept.Name == "displacement") continue;
                 if (kept.Connected) {
                     Problem(std::format("The material {} exports without the connection of its input {}, which it does not compute", document.Name, kept.Name));
                     continue;
@@ -1021,7 +1012,7 @@ struct Writer {
     }
 
     // Use UsdUVTexture for source and baked preview inputs and sample transforms at key times.
-    void WritePreview(PrimSpec material, const std::string &path, state::Entity material_entity, state::Entity mesh, const PBRMaterial &rest, std::span<const std::pair<double, PBRMaterial>> keyed) {
+    void WritePreview(PrimSpec material, const std::string &path, state::Entity material_entity, state::Entity mesh, const PBRMaterial &rest, std::span<const std::pair<double, PBRMaterial>> keyed, bool literal_displacement) {
         const auto model = rest.Model == SurfaceModel::UsdPreview ? GltfModel{rest, {}} : GltfModelOf(rest);
         const auto &m = model.Record;
         const auto keyed_models = keyed | std::views::transform([](const auto &k) { return std::pair{k.first, k.second.Model == SurfaceModel::UsdPreview ? k.second : GltfModelOf(k.second).Record}; }) | std::ranges::to<std::vector>();
@@ -1085,16 +1076,25 @@ struct Writer {
             write("translation", "float2", translation);
             return std::format("{}.outputs:result", transform_path);
         };
-        const auto texture = [&](const std::string &file, const std::string &st, TextureSampling sampling, bool srgb, Float4 scale, Float4 bias) {
+        const auto animate = [&](PrimSpec prim, std::string_view name, const char *type, auto value) {
+            const auto rest_value = value(m);
+            if (std::ranges::all_of(keyed_models, [&](const auto &k) { return value(k.second) == rest_value; })) return;
+            const auto attribute = Attr(prim, std::format("inputs:{}", name), type);
+            Set(attribute, rest_value);
+            for (const auto &[code, at] : keyed_models) Set(attribute, value(at), code);
+        };
+        const auto texture = [&](const std::string &file, const std::string &st, TextureSampling sampling, auto scale, auto bias) {
             const auto texture_path = std::format("{}/Texture{}", path, textures++);
             const auto prim = Shader(texture_path, "UsdUVTexture");
             Put(prim, "inputs:file", "asset", AssetPath{AssetOf(file), ""});
             PutHeldImage(prim, file);
-            PutToken(prim, "inputs:sourceColorSpace", srgb ? "sRGB" : "raw", false);
+            PutToken(prim, "inputs:sourceColorSpace", sampling.Srgb ? "sRGB" : "raw", false);
             PutToken(prim, "inputs:wrapS", wrap_token(sampling.WrapS), false);
             PutToken(prim, "inputs:wrapT", wrap_token(sampling.WrapT), false);
-            if (scale != Float4{1, 1, 1, 1}) Put(prim, "inputs:scale", "float4", scale);
-            if (bias != Float4{0, 0, 0, 0}) Put(prim, "inputs:bias", "float4", bias);
+            if (const auto s = scale(m); s != Float4{1, 1, 1, 1}) Put(prim, "inputs:scale", "float4", s);
+            if (const auto b = bias(m); b != Float4{}) Put(prim, "inputs:bias", "float4", b);
+            animate(prim, "scale", "float4", scale);
+            animate(prim, "bias", "float4", bias);
             SetConnections(Attr(prim, "inputs:st", "float2"), std::array{st});
             return texture_path;
         };
@@ -1106,13 +1106,6 @@ struct Writer {
         const auto channel_name = [](ColorChannel c) { return c == ColorChannel::Red ? "r" : c == ColorChannel::Green ? "g" :
                                                            c == ColorChannel::Blue                                    ? "b" :
                                                                                                                         "a"; };
-        const auto animate = [&](PrimSpec prim, std::string_view name, const char *type, auto value) {
-            const auto rest_value = value(m);
-            if (std::ranges::all_of(keyed_models, [&](const auto &k) { return value(k.second) == rest_value; })) return;
-            const auto attribute = Attr(prim, std::format("inputs:{}", name), type);
-            Set(attribute, rest_value);
-            for (const auto &[code, at] : keyed_models) Set(attribute, value(at), code);
-        };
         const auto literal = [&](std::string_view name, const char *type, auto value) {
             put(name, type, value(m));
             animate(surface, name, type, value);
@@ -1130,8 +1123,9 @@ struct Writer {
             const auto &held = *found->second;
             const auto &values = held.Texels;
             const bool scalar = held.Components == 1;
+            const auto factor = [&](const auto &record) { return input == PbrInput::Displacement ? record.DisplacementScale : 1.f; };
             if (held.Width == 1) {
-                if (scalar) put(name, type, values[0]);
+                if (scalar) literal(name, type, [&](const auto &record) { return values[0] * factor(record); });
                 else put(name, type, Float3{values[0], values[1], values[2]});
                 return true;
             }
@@ -1152,18 +1146,19 @@ struct Writer {
             if (asset.empty()) return false;
             const auto file = (Dir / asset).lexically_normal().string();
             Files.emplace(file, asset);
-            connect(name, type, texture(file, reader(0), {}, false, {scale, scale, scale, 1}, {bias, bias, bias, 0}), scalar ? "r" : "rgb");
+            const auto scaled = [&](float value, float alpha) {
+                return [&, value, alpha](const auto &record) {
+                    const float s = value * factor(record);
+                    return Float4{s, s, s, alpha};
+                };
+            };
+            connect(name, type, texture(file, reader(0), {}, scaled(scale, 1), scaled(bias, 0)), scalar ? "r" : "rgb");
             return true;
         };
         const auto mapped = [&](std::string_view name, const char *type, const TextureInfo &image, std::string_view channel, auto scale, auto bias) {
             const auto file = image_of(image);
             if (file.empty()) return false;
-            const auto sampling = UnpackSampling(image.Sampling);
-            const auto path = texture(file, coordinates(image), sampling, sampling.Srgb, scale(m), bias(m));
-            const auto prim = *PrimAt(S, path);
-            animate(prim, "scale", "float4", scale);
-            animate(prim, "bias", "float4", bias);
-            connect(name, type, path, channel);
+            connect(name, type, texture(file, coordinates(image), UnpackSampling(image.Sampling), scale, bias), channel);
             return true;
         };
         const auto zero = [](const auto &) { return Float4{}; };
@@ -1186,6 +1181,11 @@ struct Writer {
             if (!mapped(name, "float", channel.Texture, channel_name(channel.Channel), scale, zero)) literal(name, "float", value);
         };
         SetConnections(Attr(material, "outputs:surface", "token"), std::array{std::format("{}.outputs:surface", surface_path)});
+        if (literal_displacement || baked(PbrInput::Displacement, "displacement", "float")) {
+            if (literal_displacement) literal("displacement", "float", [](const auto &x) { return x.Displacement * x.DisplacementScale; });
+            Attr(surface, "outputs:displacement", "token");
+            SetConnections(Attr(material, "outputs:displacement", "token"), std::array{surface_path + ".outputs:displacement"});
+        }
         const bool unlit = UnlitSurface(m);
         const bool preview = m.Model == SurfaceModel::UsdPreview;
         color_input(PbrInput::BaseColor, unlit ? "emissiveColor" : "diffuseColor", m.BaseColorTexture, [](const auto &x) { return x.BaseColorFactor; });
@@ -1195,13 +1195,6 @@ struct Writer {
         if (preview) {
             literal("useSpecularWorkflow", "int", [](const auto &x) { return int(x.SpecularWorkflow); });
             animate(surface, "opacityMode", "token", [](const auto &x) { return Token{x.Presence ? "presence" : "transparent"}; });
-            const auto *source = R.try_get<const MaterialSource>(material_entity);
-            if (m.Displacement != 0.f || (source && std::ranges::contains(source->Inputs, "displacement", &SourceInput::Name)) ||
-                std::ranges::any_of(keyed, [](const auto &k) { return k.second.Displacement != 0.f; })) {
-                literal("displacement", "float", [](const auto &x) { return x.Displacement; });
-                Attr(surface, "outputs:displacement", "token");
-                SetConnections(Attr(material, "outputs:displacement", "token"), std::array{surface_path + ".outputs:displacement"});
-            }
             color_input(PbrInput::SpecularColor, "specularColor", m.Specular.ColorTexture, [](const auto &x) { return x.Specular.ColorFactor; });
         }
         if (unlit) {

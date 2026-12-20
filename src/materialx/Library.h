@@ -175,6 +175,7 @@ struct MaterialDocument {
     mx::Graph Graph;
     std::vector<std::pair<std::string, Type>> Outputs;
     std::vector<SurfaceInput> Surface;
+    std::vector<SurfaceInput> Displacement;
     std::vector<SurfaceInput> Extensions; // MaterialX omits these shader extension values.
     bool operator==(const MaterialDocument &) const = default;
 };

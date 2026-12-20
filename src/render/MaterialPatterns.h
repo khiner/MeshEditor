@@ -31,11 +31,15 @@ struct MaterialPatterns {
     std::unique_ptr<mtl::Buffer> Records;
     store::Hash128 Hash{};
     uint32_t Count{}, AttributeStart{InvalidOffset};
+    bool HasDisplacement{}; // A second table of Count records follows the surface table.
     std::vector<Range> Values;
 };
 void Reset(MaterialPatterns &, state::Registry &);
 // Omit patterns when all material inputs are static.
 std::span<const MaterialPattern> PatternRecords(const MaterialPatterns &);
+inline std::span<const MaterialPattern> DisplacementRecords(const MaterialPatterns &p) {
+    return p.HasDisplacement ? p.Records->GetSpan<MaterialPattern>({p.Count, p.Count}) : std::span<const MaterialPattern>{};
+}
 // Preserve pattern attributes in coarse clusters, including tangents with authored_tangents.
 uint32_t PatternLodAttributes(const MaterialPattern &, bool authored_tangents);
 

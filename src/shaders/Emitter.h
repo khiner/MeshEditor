@@ -142,7 +142,8 @@ __attribute__((always_inline)) inline float3 EmitterSample(const thread Scene &s
     const auto frame = DomeFrame(m, s.Pole);
     const auto weights = SampleWeights(cl, 1, true);
     const bool mapped = s.Texture != InvalidSlot;
-    const float proposal = weights.Total == 0 ? 1.f : mapped ? .5f : .125f;
+    const float proposal = weights.Total == 0 ? 1.f : mapped ? .5f :
+                                                               .125f;
     if (choice < proposal) L = mapped ? frame * SampleRayEnvironment(BindlessBuffer(float, scene.B, s.Distribution), u) : SampleCap(float3(0, 1, 0), u, 2);
     else L = SampleLobe(cl, weights, u, (choice - proposal) / (1 - proposal));
     if (dot(L, L) == 0 || BehindSurface(cl, L)) return float3(0);

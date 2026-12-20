@@ -12,6 +12,8 @@ GPU_CONSTANT uint32_t OpNeedsIndex = 1u << 5;
 GPU_CONSTANT uint32_t OpNeedsImages = 1u << 6;
 GPU_CONSTANT uint32_t OpNeedsNeighbors = 1u << 7;
 GPU_CONSTANT uint32_t OpNeedsView = 1u << 8;
+GPU_CONSTANT uint32_t OpNeedsWorld = 1u << 9;
+GPU_CONSTANT uint32_t OpNeedsTime = 1u << 10;
 
 // The element drivers use a fixed temporary. Surface programs write directly into their hit.
 GPU_CONSTANT uint32_t OpMaxOutputs = 8u;

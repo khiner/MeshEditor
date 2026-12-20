@@ -13,7 +13,7 @@ struct KeyTarget {
 
 // Convert a frame to seconds at the viewport frame rate.
 double CurrentSeconds(const state::Registry &);
-double FrameSeconds(const state::Registry &, int frame);
+double FrameSeconds(const state::Registry &, double frame);
 
 struct ChannelState {
     bool HasChannel{}, KeyAtFrame{}, Changed{};

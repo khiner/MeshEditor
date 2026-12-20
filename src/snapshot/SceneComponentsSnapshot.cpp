@@ -26,7 +26,7 @@ void RegisterScene(Tables &tables) {
         TypeList<>{},
         TypeList<
             StackPose, PlacedEntities, RenderInstance, WorldTransform, ModelsBuffer, LastEvaluatedFrame, PlaybackFrame,
-            PosedLayout, MeshEditWork, MeshVertexOverlays, BoundsRun, TalliedRecord,
+            PosedLayout, MeshDisplacement, MeshEditWork, MeshVertexOverlays, BoundsRun, TalliedRecord,
             MeshletPositionsDirty, ClusterLodDirty, ClusterLodDemand, MeshDisplayDirty, MeshLayoutDirty, MeshBoundsDirty, SceneBuffers>{}
     );
 }

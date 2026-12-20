@@ -165,7 +165,7 @@ struct Loader {
     const Scene &In;
     const std::filesystem::path &File;
     bool Splice{false}; // Reuse document materials for bound prims and display colors in subtree reads.
-    graph::MaterialImport Context{};
+    graph::MaterialImport Context{.MetersPerUnit = float(MetersPerUnit(S))};
     struct MaterialPrim {
         std::optional<Prim> Handle;
         PrimPath Source{};

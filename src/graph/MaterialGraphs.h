@@ -9,6 +9,7 @@
 #include "state/Entity.h"
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -24,15 +25,18 @@ struct KeptPrim;
 namespace graph {
 // Inputs is zero on faults. Uniform surfaces omit the per-hit numeric program.
 // Base indexes the material's value block and Attributes follows attribute table order.
-struct MaterialProgram {
+struct MaterialCode {
     std::optional<uint32_t> Program;
     uint32_t Needs{};
     uint64_t Inputs{};
     uint32_t Words{}, Base{};
-    std::vector<uint32_t> Surface;
     std::vector<ImageRead> Images;
-    std::vector<state::Entity> AlphaImages;
     std::vector<ops::Attribute> Attributes;
+};
+struct MaterialProgram : MaterialCode {
+    std::unique_ptr<MaterialCode> Displacement;
+    std::vector<uint32_t> Surface;
+    std::vector<state::Entity> AlphaImages;
     uint32_t Flags{};
     BoundaryProgram Coverage, Optics;
     // UDIM tile slots index Images.

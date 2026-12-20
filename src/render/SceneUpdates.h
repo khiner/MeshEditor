@@ -29,6 +29,7 @@ uint32_t MaterialAttributes(const state::Registry &, uint32_t material, uint32_t
 bool RefreshMaterialLodAttributes(state::Registry &);
 // Derive document texture features and active lobes per shown scene from visible instances.
 void SyncInstanceMaterials(state::Registry &);
+void SyncDisplacement(state::Registry &, bool bindings_changed, bool patterns_changed, bool time_changed, bool moved);
 void DeriveMaterialFeatures(state::Registry &);
 // Refreshes primitive dependencies and records the refit of coarse groups those changes invalidate.
 void RefreshClusterLodAttributes(state::Registry &, mtl::ComputeChain &, std::span<const state::Entity>);

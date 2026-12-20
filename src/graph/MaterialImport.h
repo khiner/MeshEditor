@@ -30,6 +30,7 @@ struct ImportedImage {
 struct ShadeNetwork;
 // Share images by file and reuse prefetched networks and headers.
 struct MaterialImport {
+    float MetersPerUnit{1.f};
     std::string DocumentColorSpace;
     // Per-material assignment of named UV readers shared by all placements.
     std::map<std::string, std::map<std::string, uint32_t>, std::less<>> Texcoords;

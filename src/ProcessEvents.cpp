@@ -1296,6 +1296,14 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
             r.emplace_or_replace<MeshBoundsDirty>(geometry->Entity);
         }
     }
+    const bool bindings_changed = shading_changed || !r.view<const MeshLayoutDirty>().empty() || !render_changes.ObjectMaterials.empty();
+    if (bindings_changed) SyncInstanceMaterials(r);
+    // Literal edits update the existing GPU value block without changing the compiled program or its bindings.
+    const auto revision = graph::MaterialsRevision(r);
+    const bool patterns_changed = std::exchange(scene_state.PatternRevision, revision) != revision;
+    const bool rate_changed = animation_changes.KeyframeSources.contains(state::Document);
+    if (!bindings_changed && (patterns_changed || rate_changed)) redraw();
+    SyncDisplacement(r, bindings_changed || mode_changed, patterns_changed, advance || rendering || rate_changed, !scene_changes.WorldTransform.empty());
     const bool mesh_layout = !r.view<const MeshLayoutDirty>().empty();
     if (mesh_layout) {
         LayOutMeshes(r);
@@ -1325,10 +1333,10 @@ void ProcessComponentEvents(state::Registry &r, EventPass pass) {
         UpdateAudioContacts(r);
     }
     if (!render_changes.ObjectMaterials.empty()) request();
-    if (shading_changed) {
-        SyncInstanceMaterials(r);
+    // Editing a clip can change shutter sampling without changing the value at the current frame.
+    if (shading_changed || animation_changes.Edited.contains(state::Document) ||
+        std::ranges::any_of(animation_changes.Edited.Documents(), [&](state::Entity e) { return r.valid(e) && r.all_of<Material>(e); }))
         DeriveMaterialFeatures(r);
-    }
     if (sync.SlotsChanged || scenes_changed || mode_changed || mesh_layout || displays_refreshed || refit_geometry ||
         AnyChanged(mesh_changes.Geometry, mesh_changes.Material, render_changes.InstanceVisibility, render_changes.InstanceDestroyed, scene_changes.Hierarchy, scene_changes.Membership, render_changes.ActiveMaterialVariant, render_changes.ObjectMaterials)) {
         ++buffers.RayLayoutRevision;
@@ -1373,7 +1381,7 @@ void RegisterSceneComponentHandlers(state::Registry &r) {
     render.InstanceVisibility.bind(r).on<ObjectGeometry>(On::Create | On::Update | On::Destroy).on<Hidden>(On::Create | On::Destroy);
     render.InstanceCreated.bind(r).on<RenderInstance>(On::Create);
     render.InstanceDestroyed.bind(r).on<RenderInstance>(On::Destroy);
-    render.Materials.bind(r);
+    render.Materials.bind(r).on<Material>(On::Create);
     render.ObjectMaterials.bind(r).on<ObjectMaterialVariants>(On::Create | On::Update | On::Destroy);
     render.ActiveMaterialVariant.bind(r).on<MaterialVariants>(On::Create | On::Update);
     render.Textures.bind(r).on<Image>(On::Create | On::Update | On::Destroy).on<Material>(On::Destroy).on<graph::Op>(On::Create | On::Update | On::Destroy);

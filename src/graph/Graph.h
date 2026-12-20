@@ -419,8 +419,8 @@ inline constexpr Socket RealizeSockets[]{{Instances, In, Single, true}, {Geometr
 // Broadcast a scalar to all color components and copy color components to normals.
 inline constexpr DataTypes Color3{Float | Vec3 | TypeBit(DataType::Color3)}, Normal3{Vec3 | TypeBit(DataType::Color3)};
 inline constexpr Socket SurfaceSockets[]{
-#define SURFACE_INPUT(id, shape, gltf, open, usd, ...) {shape, In, Varying, false, sizeof(gltf) > 1 ? gltf : sizeof(open) > 1 ? open : \
-                                                                                                                                usd},
+#define SURFACE_INPUT(id, shape, gltf, open, usd, ...) {(std::string_view{usd} == "displacement" ? Float | Vec3 : shape), In, Varying, false, sizeof(gltf) > 1 ? gltf : sizeof(open) > 1 ? open : \
+                                                                                                                                                                                           usd},
     SURFACE_INPUTS(SURFACE_INPUT)
 #undef SURFACE_INPUT
         {TypeBit(DataType::Bsdf), In, Varying, false, "bsdf"},

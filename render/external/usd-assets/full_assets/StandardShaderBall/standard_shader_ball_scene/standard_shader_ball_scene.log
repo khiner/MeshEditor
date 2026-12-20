@@ -1,4 +1,3 @@
-Warning: Material 'glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
 Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.webp
 Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.example_material-mtlx_bubblegum.webp
 Saved screenshot: render/external/usd-assets/full_assets/StandardShaderBall/standard_shader_ball_scene/standard_shader_ball_scene.example_material-mtlx_glass.webp

@@ -12,6 +12,8 @@
 
 #include "gpu/PBRMaterial.h"
 
+inline bool HasDisplacementValue(const PBRMaterial &m) { return m.Displacement != 0.f || m.DisplacementUV != vec2{}; }
+
 // Index 0 is the default record for primitives without a material and has no node.
 struct Material {
     uint32_t Index;
@@ -50,7 +52,6 @@ struct SourceInput {
     bool operator==(const SourceInput &) const = default;
 };
 // Preserve the MaterialX shader declaration and unevaluated inputs by name.
-// Store displacement separately under displacement with an empty shader for displacement alone.
 struct MaterialSource {
     std::string Shader;
     std::vector<SourceInput> Inputs;

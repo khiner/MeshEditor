@@ -28,7 +28,10 @@ kernel void PosePrepassKernel(
         const auto deform = [&](DrawData data,float3 point) {
             return DeformPoint<true>(scene,data,point,i,morph_normal_delta);
         };
-        if (entry.Surface == InvalidOffset) {
+        if (pc.Displacement) {
+            device const auto *points = reinterpret_cast<device const packed_float3 *>(BindlessBuffer(uint,bindless,pc.TileMapSlot)+pc.Displacement);
+            pos = float3(points[group_id*MeshElementBlockSize+local_id]);
+        } else if (entry.Surface == InvalidOffset) {
             pos = deform(draw, float3(scene.Vertices(draw.VertexSlot)[vertex_id].Position));
         } else {
             device uint *words = BindlessBufferMutable(uint,bindless,pc.TileMapSlot);

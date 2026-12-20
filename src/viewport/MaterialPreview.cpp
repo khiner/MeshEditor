@@ -7,6 +7,7 @@
 #include "gpu/PBRMaterial.h"
 #include "graph/MaterialGraphs.h"
 #include "mesh/Mesh.h"
+#include "mesh/MeshChanges.h"
 #include "mesh/MeshComponents.h"
 #include "mesh/MeshCreate.h"
 #include "mesh/MeshStore.h"
@@ -20,6 +21,7 @@
 #include "render/Pipelines.h"
 #include "render/SceneUpdates.h"
 #include "state/Registry.h"
+#include "timeline/Timeline.h"
 #include "viewport/FrameState.h"
 #include "viewport/RenderExtent.h"
 #include "viewport/ViewCamera.h"
@@ -233,15 +235,22 @@ void SubmitMaterialPreview(state::Registry &r) {
         graph::ShowNodeValue(r, b, drawn.Subject.Material, drawn.Subject.Path);
         if (const auto scene = SceneOf(b, preview->Viewport); drawn.World) b.emplace_or_replace<ImageLight>(scene, *drawn.World);
         else b.remove<ImageLight>(scene);
-        // A mesh draws once the event pass derives its record.
-        ProcessComponentEvents(b);
         const auto &shape = *preview->Shape;
+        if (!b.all_of<EvaluatedMesh>(shape.Mesh)) ProcessComponentEvents(b);
         const auto record = value ? 0u : r.get<const Material>(drawn.Subject.Material).Index;
         auto materials = b.Resources.get<MeshStore>().EditPrimitiveMaterials(*DrawnStoreId(b, shape.Mesh));
         for (const auto primitive : shape.Subject) materials[primitive] = record;
-        DeriveMaterialFeatures(b);
+        // Publish the assignment through the same displacement, layout and shading updates as document meshes.
+        b.Resources.get<MeshChanges>().Material.emplace(shape.Mesh);
         RequestFrame(b, preview->Viewport);
         preview->Shown = std::move(drawn);
+    }
+    const auto &shown = preview->Shown->Subject;
+    const auto *program = r.try_get<const graph::MaterialProgram>(shown.Material);
+    if (!shown.Path.empty() || (program && ((program->Needs | (program->Displacement ? program->Displacement->Needs : 0u)) & OpNeedsTime))) {
+        b.edit<TimelinePlayback>(state::Document).CurrentFrame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+        const auto fps = r.get<const TimelineRange>(state::Document).Fps;
+        if (b.get<const TimelineRange>(state::Document).Fps != fps) b.patch<TimelineRange>(state::Document, [&](auto &range) { range.Fps = fps; });
     }
     ProcessComponentEvents(b);
     SyncDomes(r, *preview, source != state::Null ? r.try_get<const SceneBuffers>(source) : nullptr);

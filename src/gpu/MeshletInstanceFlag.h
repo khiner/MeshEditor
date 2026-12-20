@@ -33,4 +33,5 @@ enum class MeshletInstanceFlag : uint32_t {
     VertexNormal = 32768u,
     Surface = 65536u,
     SurfacePreview = 131072u,
+    Displaced = 262144u,
 };

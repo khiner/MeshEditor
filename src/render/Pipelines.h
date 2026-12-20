@@ -124,6 +124,7 @@ struct Pipelines {
     SelectionFragmentPipeline SelectionFragment;
     mtl::ComputePipeline VisibilityObjectSelection, OutlineOccluderSeed, GeometryEdit, FinalizeElementWork;
     mtl::ComputePipeline PosePrepass;
+    mtl::ComputeDriver *Displace{};
     mtl::ComputePipeline PosedMeshletBounds;
     mtl::ComputePipeline BoundsCombine;
     mtl::ComputePipeline WireRaster;

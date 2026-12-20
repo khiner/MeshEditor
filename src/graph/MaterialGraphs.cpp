@@ -108,27 +108,27 @@ std::vector<uint32_t> FiltersOf(const state::Registry &r, const CookPlan &plan) 
         if (IsFilterOp(r, plan, n)) filters.push_back(n);
     return filters;
 }
-SurfaceLinks LinksOf(const state::Registry &r, state::Entity material, bool authoring = false) {
+SurfaceLinks LinksOf(const state::Registry &r, state::Entity material) {
     SurfaceLinks links{.Plan = Plan(r, material)};
     const auto &plan = links.Plan;
     links.Layout = LayoutOf(r, plan);
     links.Filters = FiltersOf(r, plan);
     links.Surface = IndexOf(plan, SurfaceNodeOf(r, material));
     for (uint16_t s = 0; links.Surface != NoNode && s < std::size(detail::SurfaceSockets); ++s) {
-        if (!authoring && s == uint16_t(PbrInput::Displacement)) continue;
         const auto &link = plan.Inputs[plan.InputFirst[links.Surface] + s];
         if (link.FromNode == NoNode || !IsInlineOp(r, plan, link.FromNode)) continue;
         const auto type = OutputType(r, plan, links.Layout, link.FromNode, link.FromSocket);
         const auto target = SurfaceInputType(s);
         if ((mx::Distribution(target) || (type && mx::Distribution(*type))) && type != target) links.Mismatch = true;
         if (!type) continue;
+        if (s == uint16_t(PbrInput::Displacement)) links.Mismatch |= *type != mx::Type::Float && *type != mx::Type::Vector3;
+        else if (*type != target) links.Conversions |= uint64_t(1) << s;
         links.Outputs.emplace_back(link.FromNode, link.FromSocket);
         links.Sockets.push_back(s);
         links.Inputs |= uint64_t(1) << s;
-        if (*type != target) links.Conversions |= uint64_t(1) << s;
     }
-    // Surface accepts either a named model's fields or distributions with optional opacity.
-    if (links.Inputs & DistributionInputs) links.Mismatch |= (links.Inputs & ~(DistributionInputs | PbrInputBit(PbrInput::Alpha))) != 0;
+    // Opacity and displacement apply to both named models and distribution graphs.
+    if (links.Inputs & DistributionInputs) links.Mismatch |= (links.Inputs & ~(DistributionInputs | PbrInputBit(PbrInput::Alpha) | PbrInputBit(PbrInput::Displacement))) != 0;
     return links;
 }
 
@@ -149,7 +149,7 @@ const ops::Source *SourceOf(const ops::Node &node, std::string_view name) {
 
 struct CompiledMaterial {
     state::Entity Material;
-    const ops::Compiled *Compiled{};
+    const ops::Compiled *Compiled{}, *Displacement{};
     MaterialProgram Program;
     ops::SurfaceCode Optics;
     std::vector<ops::Link> OpticalOutputs;
@@ -766,31 +766,54 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         r.remove<MaterialProgram>(material);
         return {};
     }
-    CompiledMaterial m{.Material = material, .Program = {.Inputs = links.Inputs}};
+    CompiledMaterial m{.Material = material};
+    auto &kept = m.Program;
+    const auto compile = [&](const OpGraph &source, MaterialCode &code) -> const ops::Compiled * {
+        const auto &compiled = ops::CompileShared(ops::GetDrivers(r), source.Graph, ops::Domain::Surface);
+        if (!compiled.Program) {
+            KeepFaults(r, plan, source, compiled.Program.error());
+            return nullptr;
+        }
+        const auto &program = *compiled.Program;
+        code.Base = source.Base;
+        code.Needs = program.Needs;
+        for (const auto type : program.Outputs) code.Words += mx::Words(type);
+        code.Attributes = program.Attributes;
+        const auto alpha = ReadsImageAlpha(source.Graph, source.Images.size());
+        for (uint32_t i = 0; i < source.Images.size(); ++i) {
+            const auto &read = source.Images[i].Read;
+            code.Images.push_back(read);
+            if (alpha[i] && read.ImageEntity != state::Null) kept.AlphaImages.push_back(read.ImageEntity);
+        }
+        return &compiled;
+    };
+    constexpr auto displacement = PbrInputBit(PbrInput::Displacement);
+    if (links.Inputs & displacement) {
+        const auto i = std::popcount(links.Inputs & (displacement - 1u));
+        auto field = SurfaceGraph(r, links, nullptr, i);
+        field.Graph.ThreadOutput = true;
+        MaterialCode code;
+        m.Displacement = compile(field, code);
+        if (m.Displacement) kept.Displacement = std::make_unique<MaterialCode>(std::move(code));
+        links.Outputs.erase(links.Outputs.begin() + i);
+        links.Sockets.erase(links.Sockets.begin() + i);
+        links.Inputs &= ~displacement;
+        if (links.Outputs.empty()) return m;
+    }
+    kept.Inputs = links.Inputs;
     auto source = SurfaceGraph(r, links, &m);
     auto &graph = source.Graph;
-    auto &kept = m.Program;
-    kept.Base = source.Base;
     if (!graph.Outputs.empty() || graph.Surface) {
-        m.Compiled = &ops::CompileShared(ops::GetDrivers(r), graph, ops::Domain::Surface);
-        const auto &program = m.Compiled->Program;
-        if (!program) {
-            KeepFaults(r, plan, source, program.error());
-            return CompiledMaterial{.Material = material};
+        m.Compiled = compile(source, kept);
+        if (!m.Compiled) {
+            kept = {.Displacement = std::move(kept.Displacement), .AlphaImages = std::move(kept.AlphaImages)};
+            return m;
         }
-        kept.Needs = program->Needs;
-        for (const auto type : program->Outputs) kept.Words += mx::Words(type);
-        const auto alpha = ReadsImageAlpha(graph, source.Images.size());
-        for (uint32_t i = 0; i < source.Images.size(); ++i) {
-            kept.Images.push_back(source.Images[i].Read);
-            if (alpha[i] && source.Images[i].Read.ImageEntity != state::Null) kept.AlphaImages.push_back(source.Images[i].Read.ImageEntity);
-        }
-        kept.Attributes = program->Attributes;
     }
     // Cutouts are tested on candidates. Evaluate optical properties only on the selected boundary.
     const auto outputs = std::exchange(graph.Outputs, {});
     graph.Surface.reset();
-    const auto compile = [&] {
+    const auto boundary = [&] {
         auto program = ops::Compile(mx::Libraries(), graph, ops::Domain::Surface, &kept.Attributes).value();
         coverage.push_back(std::move(program.Source));
         return BoundaryProgram{uint32_t(coverage.size() - 1), program.Needs};
@@ -799,7 +822,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
         graph.Outputs.clear();
         for (uint64_t bits = inputs & kept.Inputs; bits; bits &= bits - 1)
             graph.Outputs.push_back(outputs[std::popcount(kept.Inputs & ((bits & -bits) - 1))]);
-        return compile();
+        return boundary();
     };
     constexpr auto opacity = PbrInputBit(PbrInput::Alpha);
     if (kept.Inputs & opacity) {
@@ -809,7 +832,7 @@ std::optional<CompiledMaterial> CompileMaterial(state::Registry &r, state::Entit
     if (kept.Flags & GraphTransmission) {
         graph.Surface = std::move(m.Optics);
         graph.Outputs = std::move(m.OpticalOutputs);
-        kept.Optics = compile();
+        kept.Optics = boundary();
     } else if (kept.Inputs & OpticalInputs) kept.Optics = slice(OpticalInputs);
     return m;
 }
@@ -820,10 +843,11 @@ void CompileMaterials(state::Registry &r, std::span<const state::Entity> materia
     std::vector<std::string> coverage;
     for (const auto material : materials)
         if (auto program = CompileMaterial(r, material, coverage)) compiled.push_back(std::move(*program));
-    if (std::ranges::any_of(compiled, &CompiledMaterial::Compiled)) ops::LinkCompiled(ops::GetDrivers(r));
+    if (std::ranges::any_of(compiled, [](const auto &m) { return m.Compiled || m.Displacement; })) ops::LinkCompiled(ops::GetDrivers(r));
     const auto indices = coverage.empty() ? std::vector<uint32_t>{} : GetPipelines(r).Main.Compiler.AddCoverage(coverage);
     for (auto &m : compiled) {
         if (m.Compiled) m.Program.Program = *m.Compiled->Index;
+        if (m.Displacement) m.Program.Displacement->Program = *m.Displacement->Index;
         for (auto *part : {&m.Program.Coverage, &m.Program.Optics})
             if (part->Index != InvalidOffset) part->Index = indices[part->Index];
         r.emplace_or_replace<MaterialProgram>(m.Material, std::move(m.Program));
@@ -834,9 +858,12 @@ void CompileMaterials(state::Registry &r, std::span<const state::Entity> materia
 void ForEachPattern(const state::Registry &r, auto &&visit) {
     const auto count = r.Resources.get<const MaterialPatterns>().Count;
     const auto &value = r.Resources.get<const MaterialGraphChanges>().Value;
-    for (const auto [material, program, record] : ShadingRegistry(r).view<const MaterialProgram, const Material>().each())
-        if (program.Inputs && record.Index < count && (!value || record.Index)) visit(material, program, record.Index);
-    if (value) visit(value->Material, value->Program, 0u);
+    for (const auto [material, program, record] : ShadingRegistry(r).view<const MaterialProgram, const Material>().each()) {
+        if (record.Index >= count || (value && !record.Index)) continue;
+        if (program.Inputs) visit(material, program, record.Index, program);
+        if (program.Displacement) visit(material, *program.Displacement, record.Index + count, program);
+    }
+    if (value) visit(value->Material, value->Program, 0u, value->Program);
 }
 
 bool WritePatterns(state::Registry &r) {
@@ -844,48 +871,50 @@ bool WritePatterns(state::Registry &r) {
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto &m = ShadingRegistry(r);
     const auto value_slot = m.Resources.get<const GpuBuffers>().OpValues.Buffer.Slot;
-    const auto programs = m.view<const MaterialProgram, const Material>();
     auto &changes = r.Resources.get<MaterialGraphChanges>();
-    const auto &value = changes.Value;
     // Preserve program-free records for frames using previous shading features.
-    if (!patterns.Records && !value && std::ranges::none_of(programs, [&](state::Entity e) { return m.get<const MaterialProgram>(e).Inputs != 0; })) return false;
+    const auto programs = m.view<const MaterialProgram, const Material>();
+    patterns.HasDisplacement = std::ranges::any_of(programs, [&](state::Entity e) { return bool(m.get<const MaterialProgram>(e).Displacement); });
+    if (!patterns.Records && !changes.Value && !patterns.HasDisplacement && std::ranges::none_of(programs, [&](state::Entity e) { return m.get<const MaterialProgram>(e).Inputs != 0; })) return false;
     const auto count = r.Resources.get<const MaterialRecords>().Count<PBRMaterial>();
     patterns.Count = count;
     patterns.Values.clear();
     bool named = false;
     if (!patterns.Records) patterns.Records = std::make_unique<mtl::Buffer>(buffers.Ctx, 0);
     auto &records = *patterns.Records;
-    std::ranges::fill(records.SetCount<MaterialPattern>(count), MaterialPattern{});
+    std::ranges::fill(records.SetCount<MaterialPattern>(patterns.HasDisplacement ? 2u * count : count), MaterialPattern{});
     const auto append = [&](const auto &v) { records.Update(BytesOf(v), records.UsedSize); };
-    ForEachPattern(r, [&](state::Entity material, const MaterialProgram &program, uint32_t index) {
+    ForEachPattern(r, [&](state::Entity material, const MaterialCode &program, uint32_t index, const MaterialProgram &surface) {
         const auto *block = m.try_get<const OpValueBlock>(material);
         MaterialPattern pattern{
             .Program = {.Index = program.Program.value_or(InvalidOffset), .Needs = program.Needs, .Values = {value_slot, (block ? block->Block.Offset : 0u) + program.Base}},
             .Inputs = program.Inputs,
             .Words = program.Words,
         };
-        append(program.Surface);
+        if (index < count) append(surface.Surface);
         pattern.Program.Images = {records.Slot, records.Count<uint32_t>()};
         for (const auto &image : program.Images) append(DocumentImage(m, image).Texture);
         named |= !program.Attributes.empty();
-        // Use texture slots for ray alpha tiles and omit slots for missing textures.
-        pattern.Optics = program.Optics;
-        if (program.Coverage.Index != InvalidOffset) {
-            pattern.Alpha = ProceduralAlpha | program.Coverage.Index;
-            pattern.AlphaNeeds = program.Coverage.Needs;
-        }
-        if (program.Alpha) {
-            const auto &[alpha, tiles] = *program.Alpha;
-            pattern.Alpha = records.Count<uint32_t>();
-            append(alpha);
-            for (auto tile : tiles) {
-                const auto &read = program.Images[tile.Slot];
-                tile.Slot = DocumentImage(m, read).Texture.Texture ? m.get<const Image>(read.ImageEntity).Slot : InvalidSlot;
-                append(tile);
+        if (index < count) {
+            // Use texture slots for ray alpha tiles and omit slots for missing textures.
+            pattern.Optics = surface.Optics;
+            if (surface.Coverage.Index != InvalidOffset) {
+                pattern.Alpha = ProceduralAlpha | surface.Coverage.Index;
+                pattern.AlphaNeeds = surface.Coverage.Needs;
+            }
+            if (surface.Alpha) {
+                const auto &[alpha, tiles] = *surface.Alpha;
+                pattern.Alpha = records.Count<uint32_t>();
+                append(alpha);
+                for (auto tile : tiles) {
+                    const auto &read = surface.Images[tile.Slot];
+                    tile.Slot = DocumentImage(m, read).Texture.Texture ? m.get<const Image>(read.ImageEntity).Slot : InvalidSlot;
+                    append(tile);
+                }
             }
         }
         records.Update(BytesOf(pattern), index * sizeof(MaterialPattern));
-        if (block) patterns.Values.push_back(block->Block);
+        if (block && (index < count || !surface.Inputs)) patterns.Values.push_back(block->Block);
     });
     patterns.AttributeStart = named ? records.Count<uint32_t>() : InvalidOffset;
     if (named) changes.Meshes.emplace(state::Document);
@@ -974,7 +1003,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
     const auto &lib = mx::Libraries();
     // MaterialX and USD identifiers permit letters, digits and underscores with a nondigit first.
     const auto name = usd::PrimName(r.get<const Material>(material).Name);
-    const auto links = r.all_of<MaterialGraph>(material) ? LinksOf(r, material, true) : SurfaceLinks{.Surface = NoNode};
+    const auto links = r.all_of<MaterialGraph>(material) ? LinksOf(r, material) : SurfaceLinks{.Surface = NoNode};
     if (links.Mismatch) return std::unexpected{"Incompatible MaterialX surface input"};
     const auto &plan = links.Plan;
     const auto graph = OpGraphOf(r, plan, links.Layout, links.Outputs, links.Filters);
@@ -1046,6 +1075,11 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         const auto &from = graph.Graph.Outputs[o];
         const mx::NodeOutput output{index[from.Node], from.Output};
         const std::string input{detail::SurfaceSockets[socket].Name};
+        if (socket == uint16_t(PbrInput::Displacement)) {
+            const auto type = output_type(output);
+            document.Displacement.push_back({input, type, graph_output(input, type, output)});
+            continue;
+        }
         const auto type = SurfaceInputType(socket);
         computed[socket] = graph_output(input, type, converted(output, output_type(output), type, "convert_" + input));
     }
@@ -1145,6 +1179,16 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
         nodes.push_back({.Name = std::format("{}_map", name), .Declaration = declaration, .Inputs = {{PortOf(lib.Declarations[declaration], "in"), encoded}}});
         return {uint32_t(nodes.size() - 1u), 0u};
     };
+    // Keep the shader's input types stable across samples, including zero height and unit scale.
+    const auto animated = [&](size_t offset) { return std::ranges::contains(keyed, offset, &ChannelTarget::Offset); };
+    const bool scaled = record.DisplacementScale != 1.f || animated(offsetof(PBRMaterial, DisplacementScale));
+    auto &displacement = document.Displacement;
+    if (displacement.empty()) {
+        const auto uv = record.DisplacementUV;
+        if (uv != vec2{} || animated(offsetof(PBRMaterial, DisplacementUV))) displacement.push_back({"displacement", mx::Type::Vector3, words(uv.x, uv.y, record.Displacement)});
+        else if (scaled || record.Displacement != 0.f || animated(offsetof(PBRMaterial, Displacement))) displacement.push_back({"displacement", mx::Type::Float, words(record.Displacement)});
+    }
+    if (scaled) displacement.push_back({"scale", mx::Type::Float, words(record.DisplacementScale)});
     const bool preview = record.Model == SurfaceModel::UsdPreview;
     const bool open = record.Model == SurfaceModel::OpenPbr;
     const bool distributions = links.Inputs & DistributionInputs;
@@ -1161,6 +1205,7 @@ std::expected<mx::MaterialDocument, std::string> MaterialXOf(const state::Regist
     // Prefer connected outputs, then scaled texture samples, then field values.
     for (uint32_t s = 0; s < uint32_t(PbrInput::Count); ++s) {
         const auto p = PbrInput(s);
+        if (p == PbrInput::Displacement) continue;
         auto name = SurfaceInputName(p, record.Model);
         if (name.empty()) continue;
         bool extension = p == PbrInput::DiffuseTransmission || p == PbrInput::DiffuseTransmissionColor;
@@ -1280,7 +1325,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, SurfaceModel 
         std::shared_ptr<const BakedInput> Shared;
     };
     std::map<state::Entity, std::vector<BakingInput>> bakings;
-    const auto compile = [&](state::Entity material, std::vector<BakingInput> &baking) {
+    const auto compile = [&](state::Entity material, const MaterialProgram &program, std::vector<BakingInput> &baking) {
         const auto links = LinksOf(r, material);
         const auto *block = r.try_get<const OpValueBlock>(material);
         const auto base = block ? block->Block.Offset : 0u;
@@ -1289,9 +1334,16 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, SurfaceModel 
             // Flat exports can carry the diffuse and emission colors of a distribution graph.
             const auto input = source == detail::BsdfSocket ? PbrInput::BaseColor : source == detail::EdfSocket ? PbrInput::Emissive :
                                                                                                                   PbrInput(source);
+            if (input == PbrInput::Displacement) {
+                // Only scalar fields independent of instance transforms can be baked for a shared preview.
+                if (!preview || !program.Displacement || program.Displacement->Words != 1u || (program.Displacement->Needs & OpNeedsWorld)) continue;
+            }
             if (preview) {
                 if (SurfaceInputName(input, target).empty()) continue;
-                if (auto read = PreviewPrimvar(r, links, o)) {
+                // A direct primvar connection has nowhere to apply an additional scale.
+                const bool direct = input != PbrInput::Displacement ||
+                    (GetMaterials(r)[r.get<const Material>(material).Index].DisplacementScale == 1.f && !animation::ActiveChannel(r, material, animation::Target<&PBRMaterial::DisplacementScale>()));
+                if (auto read = direct ? PreviewPrimvar(r, links, o) : std::nullopt) {
                     bake.Primvars.emplace(std::pair{material, input}, std::move(*read));
                     continue;
                 }
@@ -1307,7 +1359,7 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, SurfaceModel 
             // Bake once over the unit square for inputs depending only on UV set zero.
             constexpr uint32_t MeshFields = OpNeedsPosition | OpNeedsNormal | OpNeedsTangent | OpNeedsColor | OpNeedsIndex;
             const bool grid = !(compiled.Program->Needs & MeshFields) && compiled.Program->Attributes.empty() && ReadsFirstTexcoords(r, links.Plan, graph);
-            const bool uniform = grid && !compiled.Program->Needs;
+            const bool uniform = grid && !(compiled.Program->Needs & ~OpNeedsTime);
             const auto storage = preview ? (uniform ? gltf::BakeStorage::Uniform : gltf::BakeStorage::Texture) : gltf::StorageOf(input);
             if (storage == gltf::BakeStorage::None || (storage == gltf::BakeStorage::Uniform && !uniform)) {
                 bake.Unbaked.push_back(std::format("Material '{}' computes its {}, which glTF does not hold{}, so it exports with the stored value", r.get<const Material>(material).Name, detail::SurfaceSockets[uint16_t(input)].Name, storage == gltf::BakeStorage::Uniform ? " as a texture" : ""));
@@ -1335,9 +1387,9 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, SurfaceModel 
         for (const auto index : indices) {
             const auto material = index < materials.size() ? materials[index] : state::Null;
             const auto *program = material != state::Null ? r.try_get<const MaterialProgram>(material) : nullptr;
-            if (!program || !program->Inputs) continue;
+            if (!program || (!program->Inputs && (!preview || !program->Displacement))) continue;
             auto [it, first] = bakings.try_emplace(material);
-            if (first) compile(material, it->second);
+            if (first) compile(material, *program, it->second);
             if (record.TriangleCount && !it->second.empty()) bake.Materials.push_back({material, mesh});
         }
     }
@@ -1373,15 +1425,20 @@ MaterialBake BakeMaterialInputs(state::Registry &r, uint32_t size, SurfaceModel 
         const auto id = GetMesh(r, mesh).GetStoreId();
         const bool uvs = meshes.Get(id).CornerUvs[0].Count != 0;
         auto &jobs = bakings.at(material);
+        bool missing_uvs = false;
         for (auto &job : jobs) {
-            if (!uvs && (!job.Grid || job.Extent > 1)) continue;
+            if (!uvs && (!job.Grid || job.Extent > 1)) {
+                // The MaterialX terminal holds the complete displacement even on geometry without a UV atlas.
+                missing_uvs |= job.Input != PbrInput::Displacement;
+                continue;
+            }
             if (!job.Grid) inputs.push_back(bake_input(job, mesh, id));
             else {
                 if (!job.Shared) job.Shared = bake_input(job, mesh, id);
                 inputs.push_back(job.Shared);
             }
         }
-        if (inputs.size() != jobs.size()) bake.Unbaked.push_back(std::format("Mesh '{}' has no texture coordinates, so material '{}' uses its values for inputs requiring textures", GetName(r, mesh), r.get<const Material>(material).Name));
+        if (missing_uvs) bake.Unbaked.push_back(std::format("Mesh '{}' has no texture coordinates, so material '{}' uses its values for inputs requiring textures", GetName(r, mesh), r.get<const Material>(material).Name));
     }
     std::erase_if(bake.Materials, [](const BakedMaterial &b) { return b.Inputs.empty(); });
     batch.Submit();
@@ -1519,7 +1576,7 @@ void SyncPatternAttributes(state::Registry &r, bool slots_changed) {
     if (!r.view<const GraphPlacements>().empty())
         for (const auto &[_, placed] : r.view<const PlacedEntities>().each()) bind(placed);
 
-    ForEachPattern(r, [&](state::Entity, const MaterialProgram &program, uint32_t index) {
+    ForEachPattern(r, [&](state::Entity, const MaterialCode &program, uint32_t index, const MaterialProgram &) {
         if (program.Attributes.empty()) return;
         const auto width = uint32_t(program.Attributes.size());
         const auto first = buffer.Append(width);
@@ -1581,7 +1638,7 @@ void ShowNodeValue(state::Registry &r, state::Registry &borrower, state::Entity 
         const auto &compiled = ops::CompileShared(drivers, graph.Graph, ops::Domain::Surface);
         ops::LinkCompiled(drivers);
         if (compiled.Program) {
-            value.emplace(material, MaterialProgram{.Program = *compiled.Index, .Needs = compiled.Program->Needs, .Inputs = PbrInputBit(PbrInput::BaseColor), .Words = 3u, .Base = graph.Base, .Images = graph.Images | std::views::transform(&OpImage::Read) | std::ranges::to<std::vector>(), .Attributes = compiled.Program->Attributes});
+            value.emplace(material, MaterialProgram{{.Program = *compiled.Index, .Needs = compiled.Program->Needs, .Inputs = PbrInputBit(PbrInput::BaseColor), .Words = 3u, .Base = graph.Base, .Images = graph.Images | std::views::transform(&OpImage::Read) | std::ranges::to<std::vector>(), .Attributes = compiled.Program->Attributes}});
         }
     }
     if (WritePatterns(borrower)) borrower.Resources.get<RenderChanges>().Materials.emplace(state::Document);

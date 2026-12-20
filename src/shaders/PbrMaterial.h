@@ -661,7 +661,8 @@ __attribute__((always_inline)) inline PbrClosure EvaluatePbrMaterial(const threa
     const float2 mr = clamp(ctx.MetallicRoughness(material), 0.0f, 1.0f);
     const bool preview = UsesPreview(material);
     const bool specular_workflow = preview && material.SpecularWorkflow;
-    cl.Metallic = !EnableMetal || specular_workflow ? 0.f : EnableDielectric ? mr.x : 1.f;
+    cl.Metallic = !EnableMetal || specular_workflow ? 0.f : EnableDielectric ? mr.x :
+                                                                               1.f;
     cl.Roughness = mr.y;
     const bool open_pbr = UsesOpenPbr(material);
     cl.OpenPbr = open_pbr;

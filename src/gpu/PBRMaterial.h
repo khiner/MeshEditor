@@ -45,6 +45,8 @@ struct PBRMaterial {
     uint32_t SpecularWorkflow DEFAULT();
     uint32_t Presence DEFAULT();
     float Displacement DEFAULT();
+    float DisplacementScale DEFAULT(1);
+    vec2 DisplacementUV DEFAULT(0);
     uint32_t GraphInputs DEFAULT();
 };
 GPU_CONSTANT uint32_t GraphTransmission = 1, GraphOpacity = 2, GraphDirectMask = 4, GraphDistribution = 8, GraphMedium = 16, GraphDiffuseTransmission = 32;
@@ -117,7 +119,9 @@ template<> inline constexpr field::SpecTable<PBRMaterial> Specs<PBRMaterial>{
     {&PBRMaterial::Anisotropy, {.Help = "Directional stretching of specular highlights, as in brushed metal (KHR_materials_anisotropy)"}},
     {&PBRMaterial::Iridescence, {.Help = "Thin-film interference that shifts color with view angle (KHR_materials_iridescence)"}},
     {&PBRMaterial::SpecularWorkflow, {.Widget = FieldWidget::Checkbox, .Label = "Specular workflow", .Help = "Use the RGB specular color at normal incidence and white at grazing angles. Metallic has no effect in this workflow."}},
-    {&PBRMaterial::Displacement, {.Help = "Height exported to the USD displacement output. The viewport shows the undisplaced geometry."}},
+    {&PBRMaterial::Displacement, {.Help = "Move surface vertices along their normals in object space. Use subdivision for finer detail. A vector input uses the surface tangent frame."}},
+    {&PBRMaterial::DisplacementUV, {.Label = "Tangent offset", .Help = "Move vertices along the surface derivatives of the first UV set. The two components are measured in UV units."}},
+    {&PBRMaterial::DisplacementScale, {.Label = "Displacement scale", .Help = "Multiply the displacement before moving vertices. Negative values reverse the direction."}},
     {&PBRMaterial::Presence, {.Widget = FieldWidget::Checkbox, .Label = "Presence", .Help = "Scale the entire surface by opacity. When off, reflection and emission remain visible. A positive opacity threshold overrides this choice."}},
     {&PBRMaterial::Model, {.Help = "The surface definition supplies the parameters and units"}},
     {&PBRMaterial::OpenPbr, {.Help = "The open_pbr_surface inputs glTF has no field for, which the OpenPbr model reads"}},

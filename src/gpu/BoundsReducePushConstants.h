@@ -12,4 +12,5 @@ struct BoundsReducePushConstants {
     uint32_t MembersSlot DEFAULT();
     uint32_t FirstTile DEFAULT();
     uint32_t Level DEFAULT();
+    uint32_t Displacement DEFAULT(); // Word offset of displaced positions in the tile buffer, or zero for the base pose.
 };

@@ -118,8 +118,8 @@ void ResizeWeightChannels(state::Registry &r, state::Entity object, std::optiona
 double CurrentSeconds(const state::Registry &r) {
     return FrameSeconds(r, r.get<const TimelinePlayback>(state::Document).CurrentFrame);
 }
-double FrameSeconds(const state::Registry &r, int frame) {
-    return double(std::max(0, frame - 1)) / r.get<const TimelineRange>(state::Document).Fps;
+double FrameSeconds(const state::Registry &r, double frame) {
+    return std::max(0., frame - 1.) / r.get<const TimelineRange>(state::Document).Fps;
 }
 
 ChannelState QueryChannel(const state::Registry &r, const KeyTarget &key, double seconds) {

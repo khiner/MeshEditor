@@ -385,7 +385,8 @@ uint64_t RayTracingScene::Build(mtl::PassChain &chain, const MeshStore &meshes, 
                 if (matrix_count != armature_counts.end()) inputs.Skin = std::as_bytes(armature_values.subspan(instance.ArmatureDeformOffset & ~DualQuaternionBit, matrix_count->second));
                 const auto weights = instance.MorphWeightsOffset;
                 if (weights != InvalidOffset) inputs.Morph = std::as_bytes(morph_values.subspan(weights, 1 + 2 * morph_values[weights]));
-                if (!inputs.Skin.empty() || !inputs.Morph.empty()) geometry_root = pose_equivalents.try_emplace(inputs, root).first->second;
+                const auto display = meshes.Render().MeshRecords.Get({instance.Mesh, 1u})[0].Display.Flags;
+                if (!(display & uint32_t(MeshletInstanceFlag::Displaced)) && (!inputs.Skin.empty() || !inputs.Morph.empty())) geometry_root = pose_equivalents.try_emplace(inputs, root).first->second;
                 entry->second = geometry_root;
                 const auto positions = buffers.PosedPositions.View(root);
                 for (const auto block : meshes.GetBlockList(instance.Mesh, MeshStore::ElementDomain::Vertex).Blocks)

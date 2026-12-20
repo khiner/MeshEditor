@@ -3036,6 +3036,11 @@ void DrawSurfaceInputs(state::Registry &r, NodesPanel &panel, state::Entity mate
             ui::Describe("Disconnect", "Remove this connection and use the material's own value.");
             return;
         }
+        if (input == PbrInput::Displacement) {
+            edit.Draw<&M::Displacement>();
+            edit.Draw<&M::DisplacementUV>();
+            return;
+        }
         const auto field = [&]<PbrInput Id, auto Value, auto Texture = nullptr, auto... Parent>() {
             if constexpr (Value == nullptr) TextDisabled("%s (geometry)", label);
             else {
@@ -3066,27 +3071,29 @@ void DrawSurfaceInputs(state::Registry &r, NodesPanel &panel, state::Entity mate
             for (uint32_t i = 0; i < uint32_t(PbrInput::Count); ++i) {
                 const auto *port = SurfacePort(SurfaceModel(m), PbrInput(i));
                 if (!port) continue;
-                const auto &name = port->UiFolder;
+                const auto name = PbrInput(i) == PbrInput::Displacement ? "Displacement" : port->UiFolder;
                 auto it = std::ranges::find(result[m], name, &Group::Name);
                 if (it == result[m].end()) it = result[m].insert(it, Group{name});
                 it->Inputs.push_back(PbrInput(i));
             }
         return result;
     }();
+    const auto visible = [custom](PbrInput input) { return !custom || input == PbrInput::Alpha || input == PbrInput::Displacement; };
     const auto &folders = groups[size_t(model)];
     for (const auto &group : folders) {
-        if (custom && !std::ranges::contains(group.Inputs, PbrInput::Alpha)) continue;
+        if (std::ranges::none_of(group.Inputs, visible)) continue;
         if (!group.Name.empty() && !TreeNodeEx(group.Name.c_str(), &group == &folders.front() ? ImGuiTreeNodeFlags_DefaultOpen : 0)) continue;
         for (bool advanced : {false, true}) {
             bool opened = false;
             for (const auto input : group.Inputs) {
-                if (custom && input != PbrInput::Alpha) continue;
+                if (!visible(input)) continue;
                 const auto &port = *SurfacePort(model, input);
                 if (port.Advanced != advanced) continue;
                 if (preview && (input == PbrInput::Metallic || input == PbrInput::SpecularColor) && (input == PbrInput::Metallic) == bool(edit.Read<&M::SpecularWorkflow>())) continue;
                 if (advanced && !opened && !(opened = TreeNode("Advanced"))) break;
                 PushID(int(input));
                 draw(input, port);
+                if (input == PbrInput::Displacement) edit.Draw<&M::DisplacementScale>();
                 PopID();
             }
             if (opened) TreePop();

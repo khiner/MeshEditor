@@ -73,6 +73,7 @@ struct Graph {
     std::vector<Link> Outputs;
     Domain Colors{Domain::Corner};
     std::optional<SurfaceCode> Surface;
+    bool ThreadOutput{}; // A geometry pass consumes surface values in the calling thread.
     bool operator==(const Graph &) const = default;
 };
 

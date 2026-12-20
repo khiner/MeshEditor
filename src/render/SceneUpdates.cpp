@@ -280,14 +280,26 @@ uint32_t MaterialAttributes(const state::Registry &r, uint32_t material, uint32_
     constexpr auto FrameInputs = PbrInputBit(PbrInput::Normal) | PbrInputBit(PbrInput::ClearcoatNormal) | PbrInputBit(PbrInput::AnisotropyStrength) | PbrInputBit(PbrInput::AnisotropyRotation) |
         PbrInputBit(PbrInput::CoatAnisotropy) | DistributionInputs;
     const bool frame = pattern && (pattern->Inputs & FrameInputs);
-    return MaterialLodAttributes(GetMaterials(r)[material], debug_channels, authored_tangents, frame) | (pattern ? PatternLodAttributes(*pattern, authored_tangents) : 0u);
+    const auto &m = GetMaterials(r)[material];
+    const auto displacement = DisplacementRecords(r.Resources.get<const MaterialPatterns>());
+    uint32_t attributes = MaterialLodAttributes(m, debug_channels, authored_tangents, frame);
+    if (pattern) attributes |= PatternLodAttributes(*pattern, authored_tangents);
+    if (material < displacement.size()) attributes |= PatternLodAttributes(displacement[material], authored_tangents);
+    if (m.DisplacementUV != vec2{} || (material < displacement.size() && displacement[material].Words == 3u)) attributes |= MeshAttributeBit_TexCoord0;
+    return attributes;
 }
 
 bool RefreshMaterialLodAttributes(state::Registry &r) {
-    const auto debug = r.Resources.get<const GpuSceneState>().Displays.DebugChannels;
-    std::vector<std::array<uint32_t, 2>> required(GetMaterials(r).size());
-    for (uint32_t i = 0; i < required.size(); ++i) required[i] = {MaterialAttributes(r, i, debug, false), MaterialAttributes(r, i, debug, true)};
-    auto &cached = r.Resources.get<GpuSceneState>().RequiredMaterialAttributes;
+    auto &scene = r.Resources.get<GpuSceneState>();
+    const auto debug = scene.Displays.DebugChannels;
+    const auto materials = GetMaterials(r);
+    scene.HasDisplacementValues = false;
+    std::vector<std::array<uint32_t, 2>> required(materials.size());
+    for (uint32_t i = 0; i < required.size(); ++i) {
+        scene.HasDisplacementValues |= HasDisplacementValue(materials[i]) && materials[i].DisplacementScale != 0.f;
+        required[i] = {MaterialAttributes(r, i, debug, false), MaterialAttributes(r, i, debug, true)};
+    }
+    auto &cached = scene.RequiredMaterialAttributes;
     if (required == cached) return false;
     cached = std::move(required);
     return true;
@@ -309,6 +321,60 @@ PbrFeatureMask TextureFeatures(const state::Registry &r) {
         (attributes & MeshAttributeBit_Tangent ? FeatureBit(PbrFeature::TangentFrame) : 0u) | (channels ? FeatureBit(PbrFeature::TextureChannels) : 0u);
 }
 } // namespace
+
+void SyncDisplacement(state::Registry &r, bool bindings_changed, bool patterns_changed, bool time_changed, bool moved) {
+    auto &scene = r.Resources.get<GpuSceneState>();
+    const auto active = r.view<const MeshDisplacement>();
+    if (!bindings_changed) {
+        const auto changed = (time_changed ? OpNeedsTime : 0u) | (moved ? OpNeedsWorld : 0u);
+        if (!patterns_changed && !(changed & scene.DisplacementNeeds)) return;
+        for (const auto [e, use] : active.each()) {
+            if (!patterns_changed && !(use.Needs & changed)) continue;
+            if (use.PerInstance && (use.Needs & changed & OpNeedsWorld)) r.emplace_or_replace<MeshLayoutDirty>(e);
+            else r.emplace_or_replace<MeshBoundsDirty>(e);
+        }
+        return;
+    }
+    const auto programs = DisplacementRecords(r.Resources.get<const MaterialPatterns>());
+    const bool enabled = (!programs.empty() || scene.HasDisplacementValues) && r.get<const Interaction>(state::Document).Mode != InteractionMode::Edit;
+    if (!enabled && active.empty()) return;
+    const auto materials = GetMaterials(r);
+    const auto &meshes = r.Resources.get<const MeshStore>();
+    const auto &buffers = r.Resources.get<const GpuBuffers>();
+    const auto instances = buffers.Instances.RecordBuffer.GetSpan<InstanceRecord>();
+    scene.DisplacementNeeds = 0;
+    for (const auto [e, models] : r.view<const ModelsBuffer>().each()) {
+        const auto *mesh = enabled && models.InstanceCount ? TryRecordOf(r, e) : nullptr;
+        MeshDisplacement use;
+        bool displaced = false;
+        if (mesh && mesh->TriangleCount) {
+            bool defaults = false;
+            const auto count = buffers.InstanceMaterials.Buffer.UsedSize ? models.InstanceCount : 1u;
+            for (const auto &in : instances.subspan(models.InstanceRange.Offset, count)) {
+                use.PerInstance |= in.MaterialOffset != InvalidOffset;
+                if (in.MaterialOffset == InvalidOffset && std::exchange(defaults, true)) continue;
+                ForEachTriangleMaterial(meshes, buffers, *mesh, in.MaterialOffset, [&](uint32_t index) {
+                    if (index >= materials.size() || materials[index].DisplacementScale == 0.f) return;
+                    if (index < programs.size() && programs[index].Program.Index != InvalidOffset) {
+                        displaced = true;
+                        const auto &program = programs[index].Program;
+                        use.Needs |= program.Needs;
+                        use.PerInstance |= program.Attributes.Slot != InvalidSlot || (program.Needs & OpNeedsWorld);
+                    } else displaced |= HasDisplacementValue(materials[index]);
+                });
+            }
+        }
+        const auto *old = r.try_get<const MeshDisplacement>(e);
+        if (!displaced && !old) continue;
+        use.PerInstance &= models.InstanceCount > 1;
+        if (!displaced || !old || old->PerInstance || use.PerInstance) r.emplace_or_replace<MeshLayoutDirty>(e);
+        else r.emplace_or_replace<MeshBoundsDirty>(e);
+        if (displaced) {
+            r.emplace_or_replace<MeshDisplacement>(e, use);
+            scene.DisplacementNeeds |= use.Needs;
+        } else r.remove<MeshDisplacement>(e);
+    }
+}
 
 void SyncInstanceMaterials(state::Registry &r) {
     auto &buffers = r.Resources.get<GpuBuffers>();
@@ -414,9 +480,10 @@ static uint64_t AnimatedInputs(const AnimationClip &clip) {
                 if constexpr (Value != nullptr) {
                     const auto start = action::detail::FieldOffset<Parent..., Value>() / sizeof(float);
                     for (size_t j = 0; j < sizeof(field::Type<Value>) / sizeof(float); ++j) slots[start + j] |= PbrInputBit(Id);
-                }
-            });
+                } });
         }
+        for (size_t i = 0; i < 2; ++i) slots[offsetof(PBRMaterial, DisplacementUV) / sizeof(float) + i] = PbrInputBit(PbrInput::Displacement);
+        slots[offsetof(PBRMaterial, DisplacementScale) / sizeof(float)] = PbrInputBit(PbrInput::Displacement);
         slots[offsetof(PBRMaterial, SpecularWorkflow) / sizeof(float)] = PbrInputBit(PbrInput::Metallic);
         return slots;
     }();
@@ -442,6 +509,7 @@ void DeriveMaterialFeatures(state::Registry &r) {
         if (animated.empty()) animated.resize(materials.size());
         animated[material.Index] = AnimatedInputs(*clip);
     }
+    r.Resources.get<GpuSceneState>().AnimatedDisplacement = std::ranges::any_of(animated, [](uint64_t inputs) { return inputs & PbrInputBit(PbrInput::Displacement); });
     for (const auto scene : r.view<const SceneBuffers>()) {
         auto &shown = r.edit<SceneBuffers>(scene);
         auto usage = DrawnMaterials(patterns, meshes, buffers, materials, shown.States.GetSpan<uint8_t>(), animated);

@@ -32,8 +32,8 @@ constexpr std::array<NativeSource, 19> NativeSources{{
     {"texcoord", DomainBit(Domain::Corner), WeightedDomains | DomainBit(Domain::Uv)},
     {"geomcolor", DomainBit(Domain::Vertex) | DomainBit(Domain::Corner), WeightedDomains}, // Color storage domain varies by record
     {"geompropvalue", MeshDomains, WeightedDomains},
-    {"frame", AllDomains, {}, 0u, "{}.Frame"},
-    {"time", AllDomains, {}, 0u, "{}.Time"},
+    {"frame", AllDomains, {}, OpNeedsTime, "{}.Frame"},
+    {"time", AllDomains, {}, OpNeedsTime, "{}.Time"},
     {"transformpoint", AllDomains},
     {"transformvector", AllDomains},
     {"transformnormal", AllDomains},
@@ -340,6 +340,7 @@ void EmitNative(Emitter &e, uint32_t declaration, uint32_t recipe, std::span<con
         if (!source->Code.empty()) {
             e.Needs |= source->Needs;
             if (world("space")) {
+                e.Needs |= OpNeedsWorld;
                 if (node == "position") return std::format("TransformPoint(*{0}.World, {0}.Position)", p);
                 if (node == "normal") return std::format("normalize(TransformNormal(*{0}.World, {0}.Normal))", p);
                 e.Needs |= OpNeedsNormal;
@@ -598,7 +599,7 @@ std::expected<Program, std::vector<NodeFault>> Compile(const mx::Library &lib, c
     program.Attributes = std::move(e.Attributes);
     program.Needs = e.Needs;
     const auto *images = e.Needs & OpNeedsImages ? &ImagePrelude() : nullptr;
-    const bool device_output = domain == Domain::Surface && !surface_attributes;
+    const bool device_output = domain == Domain::Surface && !surface_attributes && !graph.ThreadOutput;
     program.Source += std::format("{}{}[[visible]] void ProgramFunction(const thread OpPoint &p, device const uint *v, thread uint *{}) {{\n{}{}{}}}\n", mx::MetalSource(lib, e.Definitions, images ? std::string_view{*images} : std::string_view{}), Prelude(), device_output ? "" : "out", device_output ? "    device uint *out = p.SurfaceOutput;\n" : "", e.Body, writes);
     return program;
 }

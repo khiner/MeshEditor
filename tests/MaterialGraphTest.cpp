@@ -100,6 +100,7 @@ struct ConstantCase {
 std::vector<ConstantCase> ConstantCases() {
     return {
         {"base_color", PbrInput::BaseColor, Offset(&PBRMaterial::BaseColorFactor), {.2f, .5f, .8f}, {.9f, .1f, .1f}},
+        {"displacement", PbrInput::Displacement, Offset(&PBRMaterial::Displacement), {.2f}, {-.1f}},
         {"metallic", PbrInput::Metallic, Offset(&PBRMaterial::MetallicFactor), {.7f}, {.1f}},
         {"roughness", PbrInput::Roughness, Offset(&PBRMaterial::RoughnessFactor), {.35f}, {.9f}},
         {"specular", PbrInput::Specular, Nested<Specular>(&PBRMaterial::Specular, &Specular::Factor), {.4f}, {1.f}},
@@ -547,6 +548,10 @@ std::vector<ExportCase> ExportCases() {
         AddImage(f, Textures / "NormalTangentTest_BaseColor.png");
         AddImage(f, Textures / "NormalTangentTest_Normal.png");
     };
+    cases.push_back({.Name = "vector displacement", .Graph = [](GraphFixture &f, state::Entity m) {
+                         LinkInput(f, m, f.Append(m, "constant", {Literal("value", vec3{.001f, 0, .005f})}), PbrInput::Displacement);
+                     },
+                     .Gltf = false});
     cases.push_back({"position base_color", {}, [](GraphFixture &f, state::Entity m) { LinkInput(f, m, PositionColor(f, m), PbrInput::BaseColor); }, 2u});
     cases.push_back({"image emissive", textures, [](GraphFixture &f, state::Entity m) {
                          LinkInput(f, m, Image(f, m, {ImageNamed(f, "NormalTangentTest_BaseColor.png"), true}, mx::Type::Color3), PbrInput::Emissive);

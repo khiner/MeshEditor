@@ -8,6 +8,7 @@
 #include "SortUnique.h"
 #include "Variant.h"
 #include "action/Errors.h"
+#include "animation/Fields.h"
 #include "audio/AcousticMaterial.h"
 #include "audio/RealImpact.h"
 #include "audio/RealImpactComponents.h"
@@ -105,8 +106,16 @@ void Apply(state::Registry &r, const Action &action) {
                 if (!r.view<const ObjectMaterialVariants>().empty()) Warn(r, "glTF saves the mesh materials and document material variants. Object material bindings and variant sets require USD.");
                 for (const auto &unbaked : bake.Unbaked) Fail(r, std::format("Saved glTF file '{}': {}", a.Path.string(), unbaked));
                 const auto records = r.Resources.get<const MaterialRecords>().GetSpan<PBRMaterial>();
-                for (const auto [_, material] : r.view<const Material>().each()) {
-                    for (const auto &input : GltfModelOf(records[material.Index]).Lost) Fail(r, std::format("Saved glTF file '{}': material '{}' has input '{}', which glTF holds only approximately", a.Path.string(), material.Name, input));
+                for (const auto [entity, material] : r.view<const Material>().each()) {
+                    const auto &m = records[material.Index];
+                    const auto *program = r.try_get<const graph::MaterialProgram>(entity);
+                    const auto *clips = r.try_get<const AnimationClips>(entity);
+                    const bool keyed = clips && std::ranges::any_of(clips->Clips, [](const auto &clip) {
+                                           return clip.Find(animation::Target<&PBRMaterial::Displacement>()) || clip.Find(animation::Target<&PBRMaterial::DisplacementUV>());
+                                       });
+                    if (keyed || HasDisplacementValue(m) || (program && program->Displacement))
+                        Fail(r, std::format("Saved glTF file '{}'. Material '{}' lost its displacement, which glTF does not hold", a.Path.string(), material.Name));
+                    for (const auto &input : GltfModelOf(m).Lost) Fail(r, std::format("Saved glTF file '{}': material '{}' has input '{}', which glTF holds only approximately", a.Path.string(), material.Name, input));
                 }
             },
             [&](const SaveUsd &a) {

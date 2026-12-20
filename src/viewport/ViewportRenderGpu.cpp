@@ -259,6 +259,9 @@ struct PreludeSource {
     uint32_t MeshletJobCount, SurfaceOffset, SurfaceSteps, SurfaceTiles;
     std::array<uint32_t, VertexBoundsLevels> FirstTiles;
     uint32_t DeriveGatherFirstTile;
+    Range Displacement; // Scratch word offset and number of tiles at the start of level zero.
+    uint32_t DisplacementBase;
+    bool DisplacedDeformation;
     std::array<uint32_t, uint32_t(PreludeSlot::Count)> Groups;
 
     bool Has(PreludeSlot slot) const { return Groups[uint32_t(slot)] > 0u; }
@@ -284,35 +287,6 @@ std::vector<uint32_t> SectorBlocks(const MeshStore &meshes, uint32_t store_id) {
 
 // The prelude recorders require scene bindings on the encoder.
 
-void RecordPosePrepass(mtl::ComputeEncoder encoder, const Pipelines &pipelines, const GpuBuffers &buffers, const PreludeSource &source, bool positions_only = false) {
-    pipelines.PosePrepass.Bind(encoder);
-    BoundsReducePushConstants pc{
-        .BoundsEntrySlot = buffers.BoundsReduceEntries.Buffer.Slot,
-        .BoundsSlot = source.SurfaceOffset,
-        .TileMapSlot = buffers.SparseBoundsTiles.Slot,
-        .ValuesSlot = positions_only ? InvalidSlot : buffers.VertexBounds.Values.Buffer.Slot,
-        .NodesSlot = buffers.VertexBounds.Nodes.Buffer.Slot,
-        .MembersSlot = buffers.VertexBounds.Members.Slot,
-        .FirstTile = source.FirstTiles[0],
-    };
-    SetThreadgroupMemoryLength(encoder, ThreadgroupMemory::BoundsFoldVector, 0);
-    SetThreadgroupMemoryLength(encoder, ThreadgroupMemory::BoundsFoldVector, 1);
-    for (pc.Level = source.SurfaceSteps;; --pc.Level) {
-        pc.FirstTile = pc.Level ? source.SurfaceOffset / 2u - source.SurfaceTiles : source.FirstTiles[0];
-        encode::SetPushConstants(encoder, pc);
-        if (pc.Level) encoder->dispatchThreadgroups(MTL::Size(source.SurfaceTiles, 1, 1), ThreadgroupSize::Linear256);
-        else source.Dispatch(encoder, PreludeSlot::PosePrepass, ThreadgroupSize::Linear256);
-        if (!pc.Level) break;
-        mtl::ComputeBarrier(encoder);
-    }
-}
-
-void RecordNormalDerive(mtl::ComputeEncoder encoder, const mtl::ComputePipeline &pipeline, NormalDerivePushConstants pc, const PreludeSource &source, PreludeSlot slot) {
-    pipeline.Bind(encoder);
-    encode::SetPushConstants(encoder, pc);
-    source.Dispatch(encoder, slot, ThreadgroupSize::Linear256);
-}
-
 NormalDerivePushConstants MakeNormalDerivePc(const GpuBuffers &buffers, const MeshStore &meshes) {
     return {
         .EntriesSlot = buffers.NormalDeriveEntries.Buffer.Slot,
@@ -329,6 +303,56 @@ NormalDerivePushConstants MakeNormalDerivePc(const GpuBuffers &buffers, const Me
         .FaceNormalNodesSlot = buffers.PosedFaceNormals.Nodes.Buffer.Slot,
         .BaseFaceNormalSlot = meshes.Slots().BaseFaceNormal,
     };
+}
+
+void RecordPosedNormals(mtl::ComputeEncoder compute, const MeshPipelines &mesh_pipelines, const GpuBuffers &buffers, const MeshStore &meshes, const PreludeSource &source, uint32_t positions = InvalidSlot) {
+    if (!source.Has(PreludeSlot::DeriveFaces)) return;
+    auto pc = MakeNormalDerivePc(buffers, meshes);
+    if (positions != InvalidSlot) pc.PositionSlot = positions;
+    mesh_pipelines[MeshPass::VertexNormalDerive].Bind(compute);
+    for (auto slot : {PreludeSlot::DeriveFaces, PreludeSlot::DeriveGather}) {
+        encode::SetPushConstants(compute, pc);
+        source.Dispatch(compute, slot, ThreadgroupSize::Linear256);
+        mtl::ComputeBarrier(compute);
+        pc.Phase = 1u;
+        pc.FirstTile = source.DeriveGatherFirstTile;
+    }
+}
+
+void RecordPosePrepass(mtl::ComputeEncoder encoder, const Pipelines &pipelines, const MeshPipelines &mesh_pipelines, const GpuBuffers &buffers, const MeshStore &meshes, const PreludeSource &source, uint32_t shutter_positions = InvalidSlot) {
+    BoundsReducePushConstants pc{
+        .BoundsEntrySlot = buffers.BoundsReduceEntries.Buffer.Slot,
+        .BoundsSlot = source.SurfaceOffset,
+        .TileMapSlot = buffers.SparseBoundsTiles.Slot,
+        .ValuesSlot = shutter_positions != InvalidSlot ? InvalidSlot : buffers.VertexBounds.Values.Buffer.Slot,
+        .NodesSlot = buffers.VertexBounds.Nodes.Buffer.Slot,
+        .MembersSlot = buffers.VertexBounds.Members.Slot,
+    };
+    const auto pose = [&](uint32_t first, uint32_t count) {
+        if (!count) return;
+        pipelines.PosePrepass.Bind(encoder);
+        SetThreadgroupMemoryLength(encoder, ThreadgroupMemory::BoundsFoldVector, 0);
+        SetThreadgroupMemoryLength(encoder, ThreadgroupMemory::BoundsFoldVector, 1);
+        pc.FirstTile = first;
+        encode::SetPushConstants(encoder, pc);
+        encoder->dispatchThreadgroups(MTL::Size(count, 1, 1), ThreadgroupSize::Linear256);
+        mtl::ComputeBarrier(encoder);
+    };
+    for (pc.Level = source.SurfaceSteps; pc.Level; --pc.Level) pose(source.SurfaceOffset / 2u - source.SurfaceTiles, source.SurfaceTiles);
+    // Static displacement reads the original mesh directly. Only deformed inputs need a base pose and normals.
+    const auto [scratch, tiles] = source.Displacement;
+    const auto skip = source.DisplacedDeformation ? 0u : tiles;
+    pose(source.FirstTiles[0] + skip, source.Groups[uint32_t(PreludeSlot::PosePrepass)] - skip);
+    if (!tiles) return;
+    if (source.DisplacedDeformation) RecordPosedNormals(encoder, mesh_pipelines, buffers, meshes, source, shutter_positions);
+    pc.FirstTile = source.FirstTiles[0];
+    pc.BoundsSlot = source.DisplacementBase;
+    pc.Displacement = scratch;
+    mtl::Bind(encoder, *pipelines.Displace, BufferIndex_Programs);
+    encode::SetPushConstants(encoder, pc);
+    encoder->dispatchThreadgroups(MTL::Size(tiles, 1, 1), ThreadgroupSize::Linear256);
+    mtl::ComputeBarrier(encoder);
+    pose(pc.FirstTile, tiles);
 }
 
 void RecordBoundsPass(mtl::ComputeEncoder encoder, const mtl::ComputePipeline &pipeline, const GpuBuffers &buffers, uint32_t level, const PreludeSource &source, PreludeSlot slot) {
@@ -366,20 +390,8 @@ void RecordPosedMeshletBounds(mtl::ComputeEncoder encoder, const Pipelines &pipe
 
 // Bindless dependencies require explicit barriers between pose and bounds levels.
 void RecordPrelude(mtl::ComputeEncoder compute, const Pipelines &pipelines, const MeshPipelines &mesh_pipelines, const GpuBuffers &buffers, const MeshStore &meshes, const PreludeSource &source) {
-    if (source.Has(PreludeSlot::PosePrepass)) {
-        RecordPosePrepass(compute, pipelines, buffers, source);
-        mtl::ComputeBarrier(compute);
-    }
-    if (source.Has(PreludeSlot::DeriveFaces)) {
-        auto derive = MakeNormalDerivePc(buffers, meshes);
-        const auto &normal_pipeline = mesh_pipelines[MeshPass::VertexNormalDerive];
-        RecordNormalDerive(compute, normal_pipeline, derive, source, PreludeSlot::DeriveFaces);
-        mtl::ComputeBarrier(compute);
-        derive.Phase = 1u;
-        derive.FirstTile = source.DeriveGatherFirstTile;
-        RecordNormalDerive(compute, normal_pipeline, derive, source, PreludeSlot::DeriveGather);
-        mtl::ComputeBarrier(compute);
-    }
+    if (source.Has(PreludeSlot::PosePrepass)) RecordPosePrepass(compute, pipelines, mesh_pipelines, buffers, meshes, source);
+    RecordPosedNormals(compute, mesh_pipelines, buffers, meshes, source);
     if (source.Has(PreludeSlot::PosedMeshletBounds)) RecordPosedMeshletBounds(compute, pipelines, buffers, source);
     if (source.Has(PreludeSlot::BoundsLevel3)) {
         RecordBoundsPass(compute, pipelines.BoundsCombine, buffers, 1u, source, PreludeSlot::BoundsLevel1);
@@ -394,8 +406,9 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
     auto &buffers = r.Resources.get<GpuBuffers>();
     const auto entries = buffers.BoundsReduceEntries.Buffer.GetMutableSpan<BoundsEntry>();
     std::vector<SurfacePose> surfaces;
-    std::vector<uvec2> control_tiles;
+    std::vector<uvec2> control_tiles, displacement;
     uint32_t steps = 0, scratch = 0;
+    bool displaced_deformation = false;
     std::array<std::vector<uvec2>, VertexBoundsLevels> bounds;
     std::vector<uvec2> faces, gathers;
     std::vector<PosedMeshletBoundsJob> jobs;
@@ -405,9 +418,12 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
             bounds.back().push_back({run.Entries.Offset, 0u});
             return;
         }
-        if (const auto id = DrawnStoreId(r, mesh_entity)) InvalidateRayPositions(*buffers.RayGeometry, *id);
+        const auto &record = RecordOf(r, mesh_entity);
+        InvalidateRayPositions(*buffers.RayGeometry, record.StoreId);
         SurfacePose pose;
         const bool skin = SurfacePoseOf(r, mesh_entity, pose);
+        const bool displaced = r.all_of<MeshDisplacement>(mesh_entity);
+        displaced_deformation |= displaced && (skin || record.SkinGroups || record.MorphTargetCount);
         for (auto [i, entry] : std::views::enumerate(entries.subspan(run.Entries.Offset, run.Entries.Count))) {
             entry.Surface = InvalidOffset;
             if (!skin) continue;
@@ -418,7 +434,7 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
             surfaces.push_back(pose);
             if (run.DeriveEntries.Count) {
                 auto &limit = buffers.NormalDeriveEntries.GetMutable({run.DeriveEntries.Offset + uint32_t(i), 1})[0].Limit;
-                limit = pose.Limit ? LimitSamples{{buffers.SparseBoundsTiles.Slot, pose.Scratch + ((pose.Steps - 1u) & 1u) * 3u * pose.Stride}} : LimitSamples{};
+                limit = pose.Limit && !displaced ? LimitSamples{{buffers.SparseBoundsTiles.Slot, pose.Scratch + ((pose.Steps - 1u) & 1u) * 3u * pose.Stride}} : LimitSamples{};
             }
             // A hole may retire whole blocks that still contribute to an earlier refinement pass.
             for (uint32_t tile = 0; tile < TileCount(pose.Stride, 256u); ++tile) control_tiles.emplace_back(run.Entries.Offset + uint32_t(i), tile);
@@ -431,8 +447,9 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
         };
         for (uint32_t level = 0u; level < VertexBoundsLevels; ++level) {
             const auto keys = take(run.BoundsKeys[level]);
+            auto &tiles = displaced && !level ? displacement : bounds[level];
             for (uint32_t i = 0u; i < run.Entries.Count; ++i) {
-                for (const auto key : keys) bounds[level].push_back({run.Entries.Offset + i, key});
+                for (const auto key : keys) tiles.push_back({run.Entries.Offset + i, key});
             }
         }
         const auto face_blocks = take(run.FaceBlocks), vertex_blocks = take(run.VertexBlocks);
@@ -443,7 +460,6 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
         const auto job_words = take(2u * run.MeshletJobs);
         if (job_words.empty()) return;
         // Pose only the first instance per shared pose and bounds namespace.
-        const auto &record = RecordOf(r, mesh_entity);
         for (const auto &entry : entries.subspan(run.Entries.Offset, run.Entries.Count)) {
             for (uint32_t j = 0u; j < job_words.size(); j += 2u) {
                 jobs.push_back({groups, job_words[j + 1u], entry.FirstInstance, job_words[j], record.MemberData.Index, record.MeshletData.Index});
@@ -458,18 +474,22 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
     r.clear<MeshBoundsDirty>();
     std::array<uint32_t, VertexBoundsLevels> first{};
     // Pack ping-pong positions first so their offsets are final during gather.
-    uint32_t tile_count = (scratch + 1u) / 2u;
+    const auto displaced_tiles = uint32_t(displacement.size());
+    uint32_t tile_count = (scratch + 1u) / 2u + displaced_tiles;
     for (uint32_t level = 0u; level < VertexBoundsLevels; ++level) {
         first[level] = tile_count;
         tile_count += uint32_t(bounds[level].size());
     }
     tile_count += uint32_t(control_tiles.size());
-    const auto bounds_tiles = buffers.SparseBoundsTiles.SetCount<uvec2>(tile_count + uint32_t((surfaces.size() * sizeof(SurfacePose) + 7u) / 8u));
+    const Range displaced{tile_count * 2u + uint32_t(surfaces.size() * sizeof(SurfacePose) / 4u), displaced_tiles};
+    const auto bounds_tiles = buffers.SparseBoundsTiles.SetCount<uvec2>((displaced.Offset + 1u) / 2u + displaced.Count * MeshElementBlockSize * 3u / 2u);
     if (!surfaces.empty()) {
         std::ranges::copy(control_tiles, bounds_tiles.begin() + tile_count - control_tiles.size());
         std::memcpy(bounds_tiles.data() + tile_count, surfaces.data(), surfaces.size() * sizeof(SurfacePose));
     }
     for (uint32_t level = 0u; level < VertexBoundsLevels; ++level) std::ranges::copy(bounds[level], bounds_tiles.begin() + first[level]);
+    first[0] -= displaced_tiles;
+    std::ranges::copy(displacement, bounds_tiles.begin() + first[0]);
     const auto derive_tiles = buffers.SparseDeriveTiles.SetCount<uvec2>(uint32_t(faces.size() + gathers.size()));
     std::ranges::copy(gathers, std::ranges::copy(faces, derive_tiles.begin()).out);
     std::ranges::copy(jobs, buffers.SparsePosedMeshletBoundsJobs.SetCount<PosedMeshletBoundsJob>(uint32_t(jobs.size())).begin());
@@ -480,7 +500,10 @@ PreludeSource GatherPrelude(state::Registry &r, bool every_posed) {
         uint32_t(control_tiles.size()),
         first,
         uint32_t(faces.size()),
-        {uint32_t(bounds[0].size()), groups, uint32_t(faces.size()), uint32_t(bounds[1].size()), uint32_t(gathers.size()), uint32_t(bounds[2].size()), uint32_t(bounds[3].size())},
+        displaced,
+        uint32_t(DisplacementRecords(r.Resources.get<const MaterialPatterns>()).size()),
+        displaced_deformation,
+        {uint32_t(bounds[0].size()) + displaced.Count, groups, uint32_t(faces.size()), uint32_t(bounds[1].size()), uint32_t(gathers.size()), uint32_t(bounds[2].size()), uint32_t(bounds[3].size())},
     };
 }
 
@@ -814,6 +837,7 @@ MeshDisplayState ComputeMeshDisplay(const DisplayContext &c, state::Entity mesh_
         if (meshlets) draw(VertexOverlay::SoundPoints);
     }
     if (mesh_record && !mb.PointData.Count && faces == 0u && edges == 0u && !has_primary && !shaded_face_less) draw(VertexOverlay::Points);
+    if (r.all_of<MeshDisplacement>(mesh_entity)) flags |= uint32_t(MeshletInstanceFlag::Displaced);
     d.Flags = flags;
     return {d, vertex_overlays, parents, table};
 }
@@ -829,6 +853,10 @@ void RefreshMeshDisplay(state::Registry &r, const DisplayContext &c, state::Enti
         std::memcmp(&old.CageFaces, &parents, sizeof(SlotOffset)) || std::memcmp(&old.CageTable, &table, sizeof(SlotOffset));
     if (changed) {
         auto &record = records.GetMutable({mb.StoreId, 1u})[0];
+        // Authored skin and morph normals describe the undisplaced pose.
+        const bool displaced = display.Flags & uint32_t(MeshletInstanceFlag::Displaced);
+        record.MorphShadingAuthored = !displaced && mb.MorphShadingAuthored;
+        record.SkinShadingAuthored = !displaced && (mb.HasAuthoredNormals || mb.CustomNormals.Count);
         record.Display = display;
         record.CageFaces = parents;
         record.CageTable = table;
@@ -848,6 +876,47 @@ void ResizeRange(auto &arena, Range &range, uint32_t count) {
     if (range.Count == count) return;
     arena.Release(range);
     range = arena.Allocate(count);
+}
+
+// Include only the material slots and placement values read by displacement.
+// Equal inputs on repeated placements share one pose and one acceleration structure.
+void DisplacementKey(const state::Registry &r, const MeshStore &meshes, const MeshStore::Record &record, const GpuBuffers &buffers, uint32_t slot, uint32_t override_offset, std::vector<uint32_t> &key) {
+    const auto &patterns = r.Resources.get<const MaterialPatterns>();
+    const auto programs = DisplacementRecords(patterns);
+    const auto materials = GetMaterials(r);
+    ForEachTriangleMaterial(meshes, buffers, record, override_offset, [&](uint32_t i) {
+        const auto *pattern = i < programs.size() && programs[i].Program.Index != InvalidOffset && materials[i].DisplacementScale != 0.f ? &programs[i] : nullptr;
+        key.push_back(pattern ? i : InvalidOffset);
+        if (!pattern) {
+            const auto offset = i < materials.size() ? vec3{materials[i].DisplacementUV, materials[i].Displacement} * materials[i].DisplacementScale : vec3{};
+            key.append_range(std::bit_cast<std::array<uint32_t, 3>>(offset));
+            return;
+        }
+        if (pattern->Program.Needs & OpNeedsWorld) {
+            const auto &world = buffers.Instances.TransformBuffer.GetSpan<Affine>()[slot];
+            key.append_range(std::bit_cast<std::array<uint32_t, sizeof(Affine) / sizeof(uint32_t)>>(world));
+        }
+        if (pattern->Program.Attributes.Slot == InvalidSlot) return;
+        const auto words = patterns.Records->GetSpan<uint32_t>();
+        const auto binding = reinterpret_cast<const PatternBinding *>(words.data() + pattern->BindingOffset)[slot];
+        const auto *table = words.data() + pattern->Program.Attributes.Offset;
+        const auto *row = reinterpret_cast<const OpAttributeRef *>(table + 1) + binding.Row * table[0];
+        for (const auto &a : std::span{row, table[0]}) {
+            key.push_back(uint32_t(a.Element));
+            if (a.Element != OpElement::Placement && a.Element != OpElement::Constant) continue;
+            const auto at = a.Values.Offset + (a.Element == OpElement::Placement ? binding.Point : 0u);
+            const auto &arenas = meshes.Arenas().Named;
+            for (const auto type : AttributeTypes) {
+                if (WithAttributeScalar(type, [&]<typename T>() {
+                        const auto &values = ValuesOf<T>(arenas);
+                        if (values.Buffer.Slot != a.Values.ValuesSlot) return false;
+                        const NamedAttributeView<T> view{values.Buffer.template GetSpan<AttributeBlock<T>>()};
+                        key.append_range(Words(view[at]));
+                        return true;
+                    })) break;
+            }
+        }
+    });
 }
 
 void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
@@ -882,12 +951,15 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
     std::vector<uint32_t> first, sizes;
     const auto &target = r.get<const ShapeTarget>(state::Document);
     const bool sculpt = edit_mode && target.Mesh == mesh_entity && FindLayer(record->Shapes, target.Id);
+    const auto *displaced = r.try_get<const MeshDisplacement>(mesh_entity);
     bool morphed = false;
-    if (models->InstanceCount && (sculpt || (!edit_mode && (record->SkinGroups || record->MorphTargetCount)))) {
+    if (models->InstanceCount && (displaced || sculpt || (!edit_mode && (record->SkinGroups || record->MorphTargetCount)))) {
         const Range slots{models->InstanceRange.Offset, models->InstanceCount};
         const auto owners = std::span{buffers.Instances.Owners}.subspan(slots.Offset, slots.Count);
         records = buffers.Instances.RecordBuffer.GetMutableSpan<InstanceRecord>(slots);
         std::unordered_map<uint64_t, uint32_t> poses;
+        std::map<std::vector<uint32_t>, uint32_t> displaced_poses;
+        std::vector<uint32_t> key;
         indices.reserve(slots.Count);
         for (uint32_t i = 0; i < slots.Count; ++i) {
             auto &instance = records[i];
@@ -904,18 +976,24 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
                 if (const auto *binding = r.try_get<const MorphWeightRange>(owners[i])) weights = ShapeListOffset(binding->Weights.Offset);
             }
             morphed |= weights != InvalidOffset;
-            const auto [it, added] = poses.try_emplace((uint64_t(arm) << 32) | weights, uint32_t(first.size()));
-            if (added) {
+            const auto next = uint32_t(first.size());
+            uint32_t group;
+            if (displaced && displaced->PerInstance) {
+                key.assign({arm, weights});
+                DisplacementKey(r, meshes, *record, buffers, slots.Offset + i, instance.MaterialOffset, key);
+                group = displaced_poses.try_emplace(key, next).first->second;
+            } else group = poses.try_emplace((uint64_t(arm) << 32) | weights, next).first->second;
+            if (group == next) {
                 if (arm != InvalidOffset) pose.Armatures.push_back(modifier->ArmatureObjectEntity);
                 first.push_back(i);
                 sizes.push_back(0);
             }
-            indices.push_back(it->second);
-            ++sizes[it->second];
+            indices.push_back(group);
+            ++sizes[group];
         }
         SortUnique(pose.Armatures);
     }
-    const bool posed = morphed || !pose.Armatures.empty();
+    const bool posed = displaced || morphed || !pose.Armatures.empty();
     const uint32_t count = posed ? uint32_t(first.size()) : 1u;
     if (posed) {
         const auto &arena = meshes.Arenas().Vertices;
@@ -928,7 +1006,7 @@ void LayOutMesh(state::Registry &r, bool edit_mode, state::Entity mesh_entity) {
             run.BoundsKeys[level] = uint32_t(vertex_bounds.Nodes[level].size());
             words.append_range(vertex_bounds.Nodes[level]);
         }
-        const bool authored_morph = morphed && record->MorphShadingAuthored;
+        const bool authored_morph = !displaced && morphed && record->MorphShadingAuthored;
         positions = buffers.PosedPositions.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks).Roots;
         if (authored_morph) morph_normals = buffers.PosedMorphNormalDeltas.Prepare(mesh_entity, store_id, vertex_revision, count, vertex_blocks).Roots;
         else buffers.PosedMorphNormalDeltas.Release(mesh_entity);
@@ -1198,12 +1276,22 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     const bool transmission_active = real_transmission && targets.Transmission;
     const bool meshlet_fill = buffers.MeshletInstanceCount > 0;
 
+    auto &gpu = r.Resources.get<mtl::Gpu>();
+    const auto pattern_driver = [&](mtl::FunctionRef function) -> mtl::ComputeDriver & {
+        auto &libraries = gpu.get<mtl::LibraryCache>();
+        function.BinaryLinking = true;
+        return mtl::AddDriver(gpu.emplace<mtl::ProgramRegistry>(libraries.Ctx), [&libraries, function = std::move(function)](const NS::Array *functions) {
+            return mtl::ComputePipeline{libraries, function, functions};
+        });
+    };
+
     // Update changed poses and bounds before culling and all poses at every blur sample.
     const bool prelude_work = !prelude.Empty();
     if (prelude_work) {
         const auto compute = chain.BeginCompute("Prelude", MTL::StageVertex | MTL::StageFragment | MTL::StageDispatch);
-        // A subdivision vertex depends on the entire deformed neighborhood at each shutter endpoint.
-        if (phase == RenderPhase::BlurFast && prelude.SurfaceSteps) {
+        if (prelude.Displacement.Count && !pipelines.Displace) pipelines.Displace = &pattern_driver({"Displacement.metal", "Displace"});
+        // Subdivision and displacement depend on the neighborhood at each shutter endpoint.
+        if (phase == RenderPhase::BlurFast && (prelude.SurfaceSteps || prelude.Displacement.Count)) {
             for (uint32_t i = 0; i < 2; ++i) {
                 const auto offset = GpuBuffers::SceneViewUboOffset(i + 1);
                 auto &positions = buffers.ShutterPositions[i];
@@ -1211,8 +1299,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
                 positions->SetUsedSize(buffers.PosedPositions.Values.Buffer.UsedSize);
                 view_at(offset).PosedPositionSlot = positions->Slot;
                 encode::BindScene(compute, slots, buffers, viewport, offset);
-                RecordPosePrepass(compute, pipelines, buffers, prelude, true);
-                mtl::ComputeBarrier(compute);
+                RecordPosePrepass(compute, pipelines, GetMeshPipelines(r), buffers, meshes, prelude, positions->Slot);
             }
         }
         encode::BindScene(compute, slots, buffers, viewport, ubo_offset);
@@ -1282,7 +1369,10 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     auto *const lists = targets.EnsureFragmentLists(r.Resources.get<const mtl::Context>(), buffers.Ctx, shade_transparent || ray_lists || (phase == RenderPhase::BlurResolve && targets.Fragments));
     // The ray kernels list at most one sample for each entry of the ray queue.
     auto *const pattern_targets = targets.EnsurePatternResources(r.Resources.get<const mtl::Context>(), buffers.Ctx, patterned ? usage.PatternWords : 0u, ray_targets ? ray_targets->RayCapacity * ray_lobes : 0u);
-    const auto timeline_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+    const bool timed_displacement = scene_state.DisplacementNeeds & OpNeedsTime;
+    const bool pattern_time = pattern_targets || timed_displacement;
+    const double timeline_frame = timed_displacement && IsBlurAccumulate(phase) ? r.get<const PlaybackFrame>(state::Document).Value : r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+    const float seconds = pattern_time ? animation::FrameSeconds(r, timeline_frame) : 0.f;
     for (auto *view : {&canonical, &ray_view}) {
         view->PixelWidth = main_extent.Width;
         view->PatternWordSlot = pattern_targets ? pattern_targets->Words->Slot : InvalidSlot;
@@ -1290,26 +1380,19 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
         view->PatternCapacity = pattern_targets ? pattern_targets->Capacity : 0u;
         view->PatternStride = view->PatternBase ? 1u : pattern_targets ? usage.PatternWords :
                                                                          0u;
-        view->PatternFrame = pattern_targets ? float(timeline_frame) : 0.f;
-        view->PatternTime = pattern_targets ? animation::FrameSeconds(r, timeline_frame) : 0.f;
+        view->PatternFrame = pattern_time ? float(timeline_frame) : 0.f;
+        view->PatternTime = seconds;
         view->PatternRing = pattern_targets ? pattern_targets->Ring : 0u;
         view->PatternFragmentWords = pattern_targets ? pattern_targets->FragmentWords : 0u;
         view->FragmentListSlot = lists ? lists->Words->Slot : InvalidSlot;
         view->FragmentEntries = lists ? lists->Entries : 0u;
         view->FragmentCapacity = lists ? lists->Capacity : 0u;
     }
-    auto &gpu = r.Resources.get<mtl::Gpu>();
-    const auto pattern_driver = [&](const char *name, std::vector<mtl::FunctionConstant> constants = {}) -> mtl::ComputeDriver & {
-        mtl::FunctionRef function{.Path = "SurfacePattern.metal", .Name = name, .Constants = std::move(constants), .BinaryLinking = true};
-        return mtl::AddDriver(gpu.get<mtl::ProgramRegistry>(), [&libraries = gpu.get<mtl::LibraryCache>(), function = std::move(function)](const NS::Array *functions) {
-            return mtl::ComputePipeline{libraries, function, functions};
-        });
-    };
     if (pattern_targets && !gpu.find<PatternPasses>()) {
         const auto kernel = [&](const char *name) { return mtl::ComputePipeline{gpu.get<mtl::LibraryCache>(), {"SurfacePattern.metal", name}}; };
         gpu.emplace<PatternPasses>(
             kernel("SurfacePatternClassify"), kernel("SurfacePatternArguments"), kernel("SurfacePatternHitArguments"), kernel("SurfacePatternUnderList"),
-            pattern_driver("SurfacePatternHitDriver"), pattern_driver("SurfacePatternFragmentDriver")
+            pattern_driver({"SurfacePattern.metal", "SurfacePatternHitDriver"}), pattern_driver({"SurfacePattern.metal", "SurfacePatternFragmentDriver"})
         );
     }
     const auto *pbr = show_rendered ? &pipelines.Main.Compiler.Variant(pbr_features, chain.Cmd) : nullptr;
@@ -1522,7 +1605,7 @@ void RecordPhase(state::Registry &r, state::Entity viewport_entity, mtl::PassCha
     if (pattern_targets && need_visibility) {
         auto &passes = gpu.get<PatternPasses>();
         auto &primary = passes.Primary[usage.CommonNeeds];
-        if (!primary) primary = &pattern_driver("SurfacePatternDriver", {{PrimaryNeedsConstant, MTL::DataTypeUInt, usage.CommonNeeds}});
+        if (!primary) primary = &pattern_driver({"SurfacePattern.metal", "SurfacePatternDriver", {{PrimaryNeedsConstant, MTL::DataTypeUInt, usage.CommonNeeds}}});
         const auto &work = pattern_targets->Work;
         chain.BeginBlit(MTL::StageFragment)->fillBuffer(*work, NS::Range::Make(0, sizeof(uint32_t)), 0);
         const auto compute = chain.BeginCompute("SurfacePattern", MTL::StageFragment | MTL::StageBlit);

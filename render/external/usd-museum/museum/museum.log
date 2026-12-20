@@ -10,11 +10,9 @@ Warning: Articulation roots import as joints of their bodies
 Warning: Elliptic cone limits import as a limit about each swing axis
 Warning: Physics scenes after the first are left out
 Warning: AlienPlant prims import as Empties
-Warning: Blend shape inbetweens are left out
 Warning: Capsules of two radii draw with their bottom radius
 Warning: Cylinder prims of purpose guide are left out
 Warning: DeptBall prims import as Empties
-Warning: Dual quaternion skinning imports as linear skinning (3 prims)
 Warning: FancyLamp prims import as Empties
 Warning: Model draw mode bounds is left out, so its models draw their geometry
 Warning: Model draw mode cards is left out, so its models draw their geometry (19 prims)
@@ -50,28 +48,7 @@ Warning: Time-varying shape parameters on /museum/wings/foundations/model/specif
 Warning: Volume prims import as Empties (2 prims)
 Warning: Xform prims below point instancers outside their prototypes are left out (31 prims)
 Warning: Xform prims of purpose proxy are left out
-Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'AssetInfo_Ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'Ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'Ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
 Warning: Shader '/museum/wings/materials/surfaces/networks/Pieces/asset/Looks/Flat/Flat' has no info:id, so the gprims that bind it take their display color
 Warning: Shader '/museum/wings/materials/surfaces/networks/Pieces/code/Looks/Flat/Flat' has no info:id, so the gprims that bind it take their display color
-Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'Glass' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
-Warning: Material 'ghost' blends by its opacity in the transparent opacity mode, which leaves the specular and emissive response unscaled, and reads as the presence mode
 VideoRecorder: 2304x1296 @ 24fps -> render/external/usd-museum/museum/museum.mp4
 VideoRecorder: wrote 72 frames

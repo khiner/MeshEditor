@@ -416,13 +416,22 @@ struct ShutterGeometry {
 void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::span<ViewRequest> group) {
     const mtl::AutoreleaseScope native_scope;
     const auto &ctx = r.Resources.get<const mtl::Context>();
+    // Shader values and animated placement attributes can change the grouping of poses during a shutter.
+    const auto &scene = r.Resources.get<const GpuSceneState>();
+    const int current_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
+    const bool settled = schedule.Lo == current_frame && schedule.Hi == current_frame;
+    auto timed = settled ? std::vector<state::Entity>{} : TimeDependentMeshes(r);
+    std::erase_if(timed, [&](state::Entity e) { return !r.any_of<EvaluatedMesh, graph::GraphPlacements>(e); });
+    const bool sample_material = (!timed.empty() && !r.view<const MeshDisplacement>().empty()) || scene.AnimatedDisplacement || (scene.DisplacementNeeds & (OpNeedsTime | OpNeedsWorld));
+    if (schedule.Fast && sample_material) {
+        schedule.Fast = false;
+        schedule.Count = MotionBlurSteps(group.front().View.Display);
+    }
     const auto [fast, count, lo, hi] = schedule;
     const auto &range = r.get<const TimelineRange>(state::Document);
-    const int current_frame = r.get<const TimelinePlayback>(state::Document).CurrentFrame;
     const double settled_pf = r.get<const PlaybackFrame>(state::Document).Value;
 
     const double last_sample = fast ? hi : lo + (hi - lo) * (1. - .5 / count);
-    const bool settled = lo == current_frame && hi == current_frame;
     if (!settled && last_sample <= range.EndFrame) physics::BakeThrough(r, int(std::ceil(last_sample)), range.Fps);
 
     auto &buffers = r.Resources.get<GpuBuffers>();
@@ -471,10 +480,9 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
         WaitForRender(r);
     };
 
-    auto timed = settled ? std::vector<state::Entity>{} : TimeDependentMeshes(r);
-    std::erase_if(timed, [&](state::Entity e) { return !r.any_of<EvaluatedMesh, graph::GraphPlacements>(e); });
     // Bind the live scene throughout an aperture sweep. Only the small view records vary.
-    const bool stationary = settled || (timed.empty() && r.view<const PhysicsBodyHandle>().empty() && !r.Resources.get<const AnimationChanges>().SceneAnimated);
+    const bool sample_fields = !settled && sample_material;
+    const bool stationary = settled || (!sample_fields && timed.empty() && r.view<const PhysicsBodyHandle>().empty() && !r.Resources.get<const AnimationChanges>().SceneAnimated);
     // Each output coalesces identical views independently. Distinct aperture positions can share a pose.
     const auto append = [&](uint32_t i, const GpuBuffers::RenderPose *pose, bool same_pose, const ShutterGeometry *geometry = nullptr) {
         for (auto &request : group) {
@@ -506,7 +514,7 @@ void RenderMotionBlurredFrames(state::Registry &r, BlurSchedule schedule, std::s
     }
     // A shutter sample may have its own connectivity, shading streams and placement blocks.
     // Publish one pose at a time, then restore the settled document before resolving overlays.
-    if (!fast && !timed.empty()) {
+    if (!fast && (sample_fields || !timed.empty())) {
         auto &session = project::Session(r);
         auto pin = session.History.Pin();
         auto workspace = session.Entities.Workspace.Pin();

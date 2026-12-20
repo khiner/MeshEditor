@@ -1035,16 +1035,22 @@ std::string WriteMaterial(const Library &lib, const MaterialDocument &material, 
     const auto shader_name = "SR_" + material.Name;
     const auto declaration = std::ranges::find(lib.Declarations, material.Shader, &Declaration::Name);
     xml::Element shader{.Name = declaration->Node, .Attributes = {{"name", shader_name}, {"type", "surfaceshader"}, {"nodedef", material.Shader}}};
-    for (const auto &input : material.Surface) {
-        if (const auto *value = std::get_if<Value>(&input.Source)) {
-            shader.Children.push_back(InputElement(input.Name, input.Type, {{"value", FormatValue(input.Type, *value)}}));
-            continue;
-        }
-        shader.Children.push_back(InputElement(input.Name, input.Type, {{"nodegraph", graph.Name}, {"output", material.Outputs[std::get<uint32_t>(input.Source)].first}}));
-    }
+    const auto terminal = [&](const SurfaceInput &input) {
+        if (const auto *value = std::get_if<Value>(&input.Source))
+            return InputElement(input.Name, input.Type, {{"value", FormatValue(input.Type, *value)}});
+        return InputElement(input.Name, input.Type, {{"nodegraph", graph.Name}, {"output", material.Outputs[std::get<uint32_t>(input.Source)].first}});
+    };
+    for (const auto &input : material.Surface) shader.Children.push_back(terminal(input));
     root.Children.push_back(std::move(shader));
     xml::Element surface_material{.Name = "surfacematerial", .Attributes = {{"name", material.Name}, {"type", "material"}, {"nodedef", "ND_surfacematerial"}}};
     surface_material.Children.push_back(InputElement("surfaceshader", Type::SurfaceShader, {{"nodename", shader_name}}));
+    if (!material.Displacement.empty()) {
+        const auto name = "DS_" + material.Name;
+        xml::Element node{.Name = "displacement", .Attributes = {{"name", name}, {"type", "displacementshader"}}};
+        for (const auto &input : material.Displacement) node.Children.push_back(terminal(input));
+        root.Children.push_back(std::move(node));
+        surface_material.Children.push_back(InputElement("displacementshader", Type::DisplacementShader, {{"nodename", name}}));
+    }
     root.Children.push_back(std::move(surface_material));
     return xml::Write(root);
 }

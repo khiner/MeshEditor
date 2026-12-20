@@ -1,0 +1,93 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Material "Height"
+    {
+        token outputs:surface.connect = </World/Height/Surface.outputs:surface>
+        token outputs:displacement.connect = </World/Height/Surface.outputs:displacement>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.18, 0.45, 0.75)
+            float inputs:displacement.connect = </World/Height/Noise.outputs:out>
+            token outputs:surface
+            token outputs:displacement
+        }
+
+        def Shader "Noise"
+        {
+            uniform token info:id = "ND_fractal3d_float"
+            float inputs:amplitude = 0.32
+            float outputs:out
+        }
+    }
+
+    def Material "Vector"
+    {
+        token outputs:mtlx:surface.connect = </World/Vector/Surface.outputs:out>
+        token outputs:mtlx:displacement.connect = </World/Vector/Displacement.outputs:out>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+            color3f inputs:base_color = (0.85, 0.38, 0.15)
+            token outputs:out
+        }
+
+        def Shader "Displacement"
+        {
+            uniform token info:id = "ND_displacement_vector3"
+            float3 inputs:displacement.connect = </World/Vector/Noise.outputs:out>
+            float inputs:scale = 0.2
+            token outputs:out
+        }
+
+        def Shader "Noise"
+        {
+            uniform token info:id = "ND_fractal3d_vector3"
+            float3 inputs:amplitude = (0.28, 0.28, 1)
+            float3 outputs:out
+        }
+    }
+
+    def Sphere "ScalarDisplacement" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        double radius = 0.9
+        rel material:binding = </World/Height>
+        double3 xformOp:translate = (-1.04, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Sphere "VectorDisplacement" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        double radius = 0.9
+        rel material:binding = </World/Vector>
+        double3 xformOp:translate = (1.04, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def SphereLight "Key"
+    {
+        float inputs:intensity = 130
+        float inputs:radius = 0.35
+        double3 xformOp:translate = (1.5, 3, 3)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Camera "Camera"
+    {
+        float2 clippingRange = (0.1, 100)
+        float focalLength = 50
+        float horizontalAperture = 36
+        float verticalAperture = 20.25
+        double3 xformOp:translate = (0, 0, 6.9)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}

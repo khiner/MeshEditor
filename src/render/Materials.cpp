@@ -37,7 +37,7 @@ const mx::Port *SurfacePort(SurfaceModel model, PbrInput input) {
         }
         return result;
     }();
-    return ports[size_t(model)][size_t(input)];
+    return ports[size_t(input == PbrInput::Displacement ? SurfaceModel::UsdPreview : model)][size_t(input)];
 }
 
 PbrFeatureMask PbrFeaturesOf(const PBRMaterial &mat, uint64_t connections) {
@@ -107,7 +107,6 @@ GltfModel GltfModelOf(const PBRMaterial &m) {
         } else g.Specular = {};
         g.EmissiveStrength = 1.f;
         lost(m.OcclusionStrength != 1.f, "occlusion multiplier");
-        lost(m.Displacement != 0.f, "displacement");
         lost(!m.Presence && m.AlphaMode == MaterialAlphaMode::Blend, "transparent reflection and emission");
         g.Presence = g.SpecularWorkflow = 0;
         return gltf;
